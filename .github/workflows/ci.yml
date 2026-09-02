@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[vllm]" ruff
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: python -m unittest discover -s tests -v
+      - run: >-
+          mirage fit-map
+          --proxy examples/calibration-proxy.jsonl
+          --target examples/calibration-target.jsonl
+          --manifest examples/manifest.json
+          --output /tmp/mirage-example.map.json
+      - run: >-
+          mirage simulate
+          --proxy examples/proxy.jsonl
+          --target examples/target.jsonl
+          --manifest examples/manifest.json
+          --execution-map /tmp/mirage-example.map.json
+          --budgets 2KiB,4KiB,8KiB
+          --windows 1,4
+          --output /tmp/mirage-example.json

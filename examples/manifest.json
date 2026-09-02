@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "target": {"id": "demo-target", "sha256": "demo-target-hash"},
+  "proxy": {"id": "demo-proxy", "sha256": "demo-proxy-hash"},
+  "experts": [
+    {"layer_id": 0, "expert_id": 0, "resident_bytes": 1024},
+    {"layer_id": 0, "expert_id": 1, "resident_bytes": 1024},
+    {"layer_id": 0, "expert_id": 2, "resident_bytes": 1024},
+    {"layer_id": 0, "expert_id": 3, "resident_bytes": 1024},
+    {"layer_id": 1, "expert_id": 1, "resident_bytes": 1024},
+    {"layer_id": 1, "expert_id": 2, "resident_bytes": 1024},
+    {"layer_id": 1, "expert_id": 3, "resident_bytes": 1024}
+  ]
+}
