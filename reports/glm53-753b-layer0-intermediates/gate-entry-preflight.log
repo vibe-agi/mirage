@@ -1,0 +1,13 @@
+usage: qualify.py [-h] --build-sha256 BUILD_SHA256 --capture CAPTURE CAPTURE
+                  --capture-sha256 CAPTURE_SHA256 CAPTURE_SHA256
+
+Main-only companion gate: authenticated original calls vs real Package
+history. The native child receives only its Activation path. Captures and
+expected states are comparison-only parent inputs; no Python is part of the
+native execution.
+
+options:
+  -h, --help            show this help message and exit
+  --build-sha256 BUILD_SHA256
+  --capture CAPTURE CAPTURE
+  --capture-sha256 CAPTURE_SHA256 CAPTURE_SHA256

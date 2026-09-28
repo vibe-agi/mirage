@@ -1,0 +1,276 @@
+INFO 09-15 17:24:37 [model.py:679] Resolved architecture: GlmMoeDsaForCausalLM
+INFO 09-15 17:24:37 [model.py:1973] Using max model len 128
+INFO 09-15 17:24:38 [scheduler.py:242] Chunked prefill is enabled with max_num_batched_tokens=128.
+WARNING 09-15 17:24:38 [vllm.py:1267] Enforce eager set, disabling torch.compile and CUDAGraphs. This is equivalent to setting -cc.mode=none -cc.cudagraph_mode=none
+WARNING 09-15 17:24:38 [vllm.py:1339] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+INFO 09-15 17:24:38 [kernel.py:306] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'])
+INFO 09-15 17:24:38 [vllm.py:1518] Cudagraph is disabled under eager mode
+INFO 09-15 17:24:38 [compilation.py:329] Enabled custom fusions: norm_quant, act_quant
+INFO 09-15 17:24:38 [parallel_state.py:1638] world_size=1 rank=0 local_rank=0 distributed_init_method=tcp://127.0.0.1:57097 backend=nccl
+INFO 09-15 17:24:38 [parallel_state.py:1982] rank 0 in world size 1 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, EP rank 0, EPLB rank N/A
+INFO 09-15 17:24:38 [deep_gemm.py:191] deep_gemm not found in site-packages, trying vendored vllm.third_party.deep_gemm
+INFO 09-15 17:24:38 [__init__.py:662] Selected DeepGemmFp8BlockScaledMMKernel for Fp8LinearMethod
+INFO 09-15 17:24:38 [deep_gemm.py:136] DeepGEMM E8M0 enabled on current platform.
+INFO 09-15 17:24:38 [cuda.py:536] Using FLASHINFER_MLA_SPARSE_SM120 attention backend out of potential backends: ['FLASHINFER_MLA_SPARSE_SM120'].
+INFO 09-15 17:24:38 [mla_attention.py:475] Using fp8_ds_mla KV cache format for FLASHINFER_MLA_SPARSE_SM120 backend.
+WARNING 09-15 17:24:38 [mla_attention.py:551] Sparse MLA impl has no dense-MHA prefill path; using the top-k MQA path only.
+Generated kernel code:
+// Includes' hash value: 78be963706e282fa550e309ea6156790
+
+#include <deep_gemm/impls/smxx_layout.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&transpose_and_pack_fp32_into_ue8m0<
+        512, 48, 4, 1, false
+    >);
+};
+
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-c437f748-f04c7162-bab7ab5a
+Running NVCC command: cd /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp && /usr/local/cuda/bin/nvcc /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-c437f748-f04c7162-bab7ab5a/kernel.cu -cubin -o /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-c437f748-f04c7162-bab7ab5a/kernel.cubin -std=c++20 --diag-suppress=39,161,174,177,186,940 --ptxas-options=--register-usage-level=10 --ptxas-options=--verbose,--warn-on-local-memory-usage -I/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include -gencode=arch=compute_120f,code=sm_120f --compiler-options=-fPIC,-O3,-fconcepts,-Wno-deprecated-declarations,-Wno-abi -O3 --expt-relaxed-constexpr --expt-extended-lambda
+ptxas warning : Local memory used for function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj4ELj1ELb0EEEvPfPjjPKjj', size of stack frame: 24 bytes
+ptxas info    : 178 bytes gmem
+ptxas info    : Compiling entry function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj4ELj1ELb0EEEvPfPjjPKjj' for 'sm_120f'
+ptxas info    : Function properties for _ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj4ELj1ELb0EEEvPfPjjPKjj
+    24 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 24 bytes cumulative stack size
+ptxas info    : Compile time = 3.848 ms
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache
+Loading CUBIN: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cubin
+Load time (/out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c): 0.24 ms
+Launch kernel with {598, 1} x 512, shared memory: 768 bytes, cluster: 1, pdl: 0, stream: 0
+Generated kernel code:
+// Includes' hash value: 78be963706e282fa550e309ea6156790
+
+#include <deep_gemm/impls/smxx_layout.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&transpose_and_pack_fp32_into_ue8m0<
+        512, 48, 16, 1, false
+    >);
+};
+
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-27d75d80-3731bda2-5e5001cb
+Running NVCC command: cd /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp && /usr/local/cuda/bin/nvcc /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-27d75d80-3731bda2-5e5001cb/kernel.cu -cubin -o /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-27d75d80-3731bda2-5e5001cb/kernel.cubin -std=c++20 --diag-suppress=39,161,174,177,186,940 --ptxas-options=--register-usage-level=10 --ptxas-options=--verbose,--warn-on-local-memory-usage -I/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include -gencode=arch=compute_120f,code=sm_120f --compiler-options=-fPIC,-O3,-fconcepts,-Wno-deprecated-declarations,-Wno-abi -O3 --expt-relaxed-constexpr --expt-extended-lambda
+ptxas warning : Local memory used for function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj16ELj1ELb0EEEvPfPjjPKjj', size of stack frame: 24 bytes
+ptxas info    : 178 bytes gmem
+ptxas info    : Compiling entry function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj16ELj1ELb0EEEvPfPjjPKjj' for 'sm_120f'
+ptxas info    : Function properties for _ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj16ELj1ELb0EEEvPfPjjPKjj
+    24 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 34 registers, used 1 barriers, 24 bytes cumulative stack size
+ptxas info    : Compile time = 4.236 ms
+Loading CUBIN: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cubin
+Load time (/out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b): 0.15 ms
+Launch kernel with {86, 1} x 512, shared memory: 3072 bytes, cluster: 1, pdl: 0, stream: 0
+Generated kernel code:
+// Includes' hash value: 78be963706e282fa550e309ea6156790
+
+#include <deep_gemm/impls/smxx_layout.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&transpose_and_pack_fp32_into_ue8m0<
+        512, 48, 48, 1, false
+    >);
+};
+
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-1413e339-ec8bd1bb-a374080d
+Running NVCC command: cd /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp && /usr/local/cuda/bin/nvcc /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-1413e339-ec8bd1bb-a374080d/kernel.cu -cubin -o /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-1413e339-ec8bd1bb-a374080d/kernel.cubin -std=c++20 --diag-suppress=39,161,174,177,186,940 --ptxas-options=--register-usage-level=10 --ptxas-options=--verbose,--warn-on-local-memory-usage -I/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include -gencode=arch=compute_120f,code=sm_120f --compiler-options=-fPIC,-O3,-fconcepts,-Wno-deprecated-declarations,-Wno-abi -O3 --expt-relaxed-constexpr --expt-extended-lambda
+ptxas warning : Local memory used for function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj48ELj1ELb0EEEvPfPjjPKjj', size of stack frame: 24 bytes
+ptxas info    : 178 bytes gmem
+ptxas info    : Compiling entry function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj48ELj1ELb0EEEvPfPjjPKjj' for 'sm_120f'
+ptxas info    : Function properties for _ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj48ELj1ELb0EEEvPfPjjPKjj
+    24 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 24 bytes cumulative stack size
+ptxas info    : Compile time = 6.410 ms
+Loading CUBIN: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cubin
+Load time (/out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050): 0.17 ms
+Launch kernel with {55, 1} x 512, shared memory: 9216 bytes, cluster: 1, pdl: 0, stream: 0
+Generated kernel code:
+// Includes' hash value: 78be963706e282fa550e309ea6156790
+
+#include <deep_gemm/impls/smxx_layout.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&transpose_and_pack_fp32_into_ue8m0<
+        512, 48, 16, 1, false
+    >);
+};
+
+Launch kernel with {342, 1} x 512, shared memory: 3072 bytes, cluster: 1, pdl: 0, stream: 0
+Generated kernel code:
+// Includes' hash value: 78be963706e282fa550e309ea6156790
+
+#include <deep_gemm/impls/smxx_layout.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&transpose_and_pack_fp32_into_ue8m0<
+        512, 48, 128, 1, false
+    >);
+};
+
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-cd5f7dcc-fca564ed-6c253e34
+Running NVCC command: cd /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp && /usr/local/cuda/bin/nvcc /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-cd5f7dcc-fca564ed-6c253e34/kernel.cu -cubin -o /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-cd5f7dcc-fca564ed-6c253e34/kernel.cubin -std=c++20 --diag-suppress=39,161,174,177,186,940 --ptxas-options=--register-usage-level=10 --ptxas-options=--verbose,--warn-on-local-memory-usage -I/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include -gencode=arch=compute_120f,code=sm_120f --compiler-options=-fPIC,-O3,-fconcepts,-Wno-deprecated-declarations,-Wno-abi -O3 --expt-relaxed-constexpr --expt-extended-lambda
+ptxas warning : Local memory used for function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj128ELj1ELb0EEEvPfPjjPKjj', size of stack frame: 24 bytes
+ptxas info    : 178 bytes gmem
+ptxas info    : Compiling entry function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj128ELj1ELb0EEEvPfPjjPKjj' for 'sm_120f'
+ptxas info    : Function properties for _ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj128ELj1ELb0EEEvPfPjjPKjj
+    24 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 35 registers, used 1 barriers, 24 bytes cumulative stack size
+ptxas info    : Compile time = 8.344 ms
+Loading CUBIN: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cubin
+Load time (/out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a): 0.16 ms
+Launch kernel with {128, 1} x 512, shared memory: 24576 bytes, cluster: 1, pdl: 0, stream: 0
+Generated kernel code:
+// Includes' hash value: 78be963706e282fa550e309ea6156790
+
+#include <deep_gemm/impls/smxx_layout.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&transpose_and_pack_fp32_into_ue8m0<
+        512, 48, 48, 1, false
+    >);
+};
+
+Launch kernel with {512, 1} x 512, shared memory: 9216 bytes, cluster: 1, pdl: 0, stream: 0
+Generated kernel code:
+// Includes' hash value: 78be963706e282fa550e309ea6156790
+
+#include <deep_gemm/impls/smxx_layout.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&transpose_and_pack_fp32_into_ue8m0<
+        512, 48, 96, 1, false
+    >);
+};
+
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-84dea152-db08e041-7e955daa
+Running NVCC command: cd /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp && /usr/local/cuda/bin/nvcc /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-84dea152-db08e041-7e955daa/kernel.cu -cubin -o /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-84dea152-db08e041-7e955daa/kernel.cubin -std=c++20 --diag-suppress=39,161,174,177,186,940 --ptxas-options=--register-usage-level=10 --ptxas-options=--verbose,--warn-on-local-memory-usage -I/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include -gencode=arch=compute_120f,code=sm_120f --compiler-options=-fPIC,-O3,-fconcepts,-Wno-deprecated-declarations,-Wno-abi -O3 --expt-relaxed-constexpr --expt-extended-lambda
+ptxas warning : Local memory used for function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj96ELj1ELb0EEEvPfPjjPKjj', size of stack frame: 24 bytes
+ptxas info    : 178 bytes gmem
+ptxas info    : Compiling entry function '_ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj96ELj1ELb0EEEvPfPjjPKjj' for 'sm_120f'
+ptxas info    : Function properties for _ZN9deep_gemm34transpose_and_pack_fp32_into_ue8m0ILj512ELj48ELj96ELj1ELb0EEEvPfPjjPKjj
+    24 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 24 bytes cumulative stack size
+ptxas info    : Compile time = 8.596 ms
+Loading CUBIN: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cubin
+Load time (/out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa): 0.17 ms
+Launch kernel with {128, 1} x 512, shared memory: 18432 bytes, cluster: 1, pdl: 0, stream: 0
+GemmDesc(gemm_type=0, kernel_type=0, m=512, n=28672, k=512, num_groups=1, major_a=0, major_b=0, mma_kind=1, a_dtype=Float8_e4m3fn, b_dtype=Float8_e4m3fn, cd_dtype=BFloat16, with_accumulation=0, num_sms=48, tc_util=100, compiled_dims=nk, ensure_zero_padding=1, expected_m=0, expected_n=0, expected_k=0, expected_num_groups=0): GemmConfig(layout=Layout(swap_ab=0, block_m=128, block_n=128, block_k=128, cluster_m=1, cluster_n=1), storage_config=StorageConfig(load_block_m=128, load_block_n=128, store_block_m=128, store_block_n=0, swizzle_a_mode=128, swizzle_b_mode=128, swizzle_cd_mode=128), pipeline_config=PipelineConfig(smem_size=100608, num_stages=2), launch_config=LaunchConfig(num_sms=48, num_sms_per_cluster=1, num_threads=384, num_tma_threads=128, num_math_threads=256, num_non_epilogue_threads=0, num_epilogue_threads=0), split_k=1), LayoutInfo(num_waves=19, last_wave_util=32, num_cycles=224222)
+Making TMA desc: global memory: 512 512, shared memory: 128 128, outer stride: 512, swizzle: 128 (base: 0), elem size: 1, pointer: 272357901991936
+Making TMA desc: global memory: 512 28672, shared memory: 128 128, outer stride: 512, swizzle: 128 (base: 0), elem size: 1, pointer: 13709082624
+Making TMA desc: global memory: 512 1, shared memory: 128 1, outer stride: 512, swizzle: 0 (base: 0), elem size: 4, pointer: 13708051968
+Making TMA desc: global memory: 28672 1, shared memory: 128 1, outer stride: 28672, swizzle: 0 (base: 0), elem size: 4, pointer: 13708861952
+Making TMA desc: global memory: 28672 512, shared memory: 64 128, outer stride: 28672, swizzle: 128 (base: 0), elem size: 2, pointer: 272364503826432
+Generated kernel code:
+// Includes' hash value: 84c76c8f84f4feb366915885ec5d3803
+
+#include <deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&sm120_fp8_fp4_gemm_1d1d_impl<
+        0, 28672, 512,
+        128, 128,
+        1,
+        128, 128, 128,
+        128, 128,
+        128,
+        2,
+        128, 256,
+        48,
+        GemmType::Normal, false,
+        cutlass::bfloat16_t,
+        epilogue::transform::EpilogueIdentity,
+        false,
+        false,
+        false,
+        true,
+        false,
+        128,
+        1
+    >);
+};
+
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-6e7da164-e6666b5f-7a4fcdc0
+Running NVCC command: cd /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp && /usr/local/cuda/bin/nvcc /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-6e7da164-e6666b5f-7a4fcdc0/kernel.cu -cubin -o /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-6e7da164-e6666b5f-7a4fcdc0/kernel.cubin -std=c++20 --diag-suppress=39,161,174,177,186,940 --ptxas-options=--register-usage-level=10 --ptxas-options=--verbose,--warn-on-local-memory-usage -I/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include -gencode=arch=compute_120f,code=sm_120f --compiler-options=-fPIC,-O3,-fconcepts,-Wno-deprecated-declarations,-Wno-abi -O3 --expt-relaxed-constexpr --expt-extended-lambda
+ptxas info    : 10 bytes gmem
+ptxas info    : Compiling entry function '_ZN9deep_gemm28sm120_fp8_fp4_gemm_1d1d_implILj0ELj28672ELj512ELj128ELj128ELj1ELj128ELj128ELj128ELj128ELj128ELj128ELj2ELj128ELj256ELj48ELNS_8GemmTypeE0ELb0EN7cutlass10bfloat16_tENS_8epilogue9transform16EpilogueIdentityELb0ELb0ELb0ELb1ELb0ELj128ELj1EEEvPT17_PKS7_P13__nv_fp8_e4m3SC_PiP14CUtensorMap_stPfjjjjjjSE_SE_SE_SE_SE_' for 'sm_120f'
+ptxas info    : Function properties for _ZN9deep_gemm28sm120_fp8_fp4_gemm_1d1d_implILj0ELj28672ELj512ELj128ELj128ELj1ELj128ELj128ELj128ELj128ELj128ELj128ELj2ELj128ELj256ELj48ELNS_8GemmTypeE0ELb0EN7cutlass10bfloat16_tENS_8epilogue9transform16EpilogueIdentityELb0ELb0ELb0ELb1ELb0ELj128ELj1EEEvPT17_PKS7_P13__nv_fp8_e4m3SC_PiP14CUtensorMap_stPfjjjjjjSE_SE_SE_SE_SE_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 168 registers, used 9 barriers
+ptxas info    : Compile time = 47.542 ms
+Loading CUBIN: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cubin
+Load time (/out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80): 0.19 ms
+Launch kernel with {48, 1} x 384, shared memory: 100608 bytes, cluster: 1, pdl: 0, stream: 0
+MIRAGE_Q_B_MEASUREMENT_BEGIN
+GemmDesc(gemm_type=0, kernel_type=0, m=4096, n=2, k=2048, num_groups=1, major_a=0, major_b=0, mma_kind=1, a_dtype=Float8_e4m3fn, b_dtype=Float8_e4m3fn, cd_dtype=BFloat16, with_accumulation=0, num_sms=48, tc_util=100, compiled_dims=nk, ensure_zero_padding=1, expected_m=0, expected_n=0, expected_k=0, expected_num_groups=0): GemmConfig(layout=Layout(swap_ab=0, block_m=128, block_n=16, block_k=64, cluster_m=1, cluster_n=1), storage_config=StorageConfig(load_block_m=128, load_block_n=16, store_block_m=128, store_block_n=0, swizzle_a_mode=64, swizzle_b_mode=64, swizzle_cd_mode=0), pipeline_config=PipelineConfig(smem_size=98816, num_stages=10), launch_config=LaunchConfig(num_sms=48, num_sms_per_cluster=1, num_threads=384, num_tma_threads=128, num_math_threads=256, num_non_epilogue_threads=0, num_epilogue_threads=0), split_k=1), LayoutInfo(num_waves=1, last_wave_util=32, num_cycles=25291)
+Making TMA desc: global memory: 2048 4096, shared memory: 64 128, outer stride: 2048, swizzle: 64 (base: 0), elem size: 1, pointer: 13868466176
+Making TMA desc: global memory: 2048 2, shared memory: 64 16, outer stride: 2048, swizzle: 64 (base: 0), elem size: 1, pointer: 13708051456
+Making TMA desc: global memory: 4096 4, shared memory: 128 1, outer stride: 4096, swizzle: 0 (base: 0), elem size: 4, pointer: 13708976640
+Making TMA desc: global memory: 4 4, shared memory: 16 1, outer stride: 4, swizzle: 0 (base: 0), elem size: 4, pointer: 13708050944
+Making TMA desc: global memory: 4096 4096, shared memory: 16 128, outer stride: 4096, swizzle: 0 (base: 0), elem size: 2, pointer: 13709042176
+Generated kernel code:
+// Includes' hash value: 84c76c8f84f4feb366915885ec5d3803
+
+#include <deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh>
+
+using namespace deep_gemm;
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&sm120_fp8_fp4_gemm_1d1d_impl<
+        0, 2, 2048,
+        128, 128,
+        1,
+        128, 16, 64,
+        64, 64,
+        0,
+        10,
+        128, 256,
+        48,
+        GemmType::Normal, false,
+        cutlass::bfloat16_t,
+        epilogue::transform::EpilogueIdentity,
+        false,
+        false,
+        false,
+        true,
+        false,
+        128,
+        1
+    >);
+};
+
+Create directory: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-462fcb43-1fb05748-b233b6b8
+Running NVCC command: cd /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp && /usr/local/cuda/bin/nvcc /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-462fcb43-1fb05748-b233b6b8/kernel.cu -cubin -o /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/tmp/56-462fcb43-1fb05748-b233b6b8/kernel.cubin -std=c++20 --diag-suppress=39,161,174,177,186,940 --ptxas-options=--register-usage-level=10 --ptxas-options=--verbose,--warn-on-local-memory-usage -I/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include -gencode=arch=compute_120f,code=sm_120f --compiler-options=-fPIC,-O3,-fconcepts,-Wno-deprecated-declarations,-Wno-abi -O3 --expt-relaxed-constexpr --expt-extended-lambda
+/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh(104): warning #179-D: right operand of "%" is zero
+          and (BLOCK_N * sizeof(cd_dtype_t)) % kSwizzleCDMode == 0;
+                                             ^
+          detected during instantiation of "void deep_gemm::sm120_fp8_fp4_gemm_1d1d_impl<SHAPE_M,SHAPE_N,SHAPE_K,kGranKA,kGranKB,kNumGroups,BLOCK_M,BLOCK_N,BLOCK_K,kSwizzleAMode,kSwizzleBMode,kSwizzleCDMode,kNumStages,kNumTMAThreads,kNumMathThreads,kNumSMs,kGemmType,kWithAccumulation,cd_dtype_t,epilogue_type_t,kIsFP4,kBIsFP4,kAIsFP4,kBKMajor,kKGroupedConstantStride,kEpiSubM,kSplitKFactor>(cd_dtype_t *, const cd_dtype_t *, __nv_fp8_e4m3 *, __nv_fp8_e4m3 *, int *, cute::TmaDescriptor *, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, cute::TmaDescriptor, cute::TmaDescriptor, cute::TmaDescriptor, cute::TmaDescriptor, cute::TmaDescriptor) [with SHAPE_M=0U, SHAPE_N=2U, SHAPE_K=2048U, kGranKA=128U, kGranKB=128U, kNumGroups=1U, BLOCK_M=128U, BLOCK_N=16U, BLOCK_K=64U, kSwizzleAMode=64U, kSwizzleBMode=64U, kSwizzleCDMode=0U, kNumStages=10U, kNumTMAThreads=128U, kNumMathThreads=256U, kNumSMs=48U, kGemmType=deep_gemm::GemmType::Normal, kWithAccumulation=false, cd_dtype_t=cutlass::bfloat16_t, epilogue_type_t=deep_gemm::epilogue::transform::EpilogueIdentity, kIsFP4=false, kBIsFP4=false, kAIsFP4=false, kBKMajor=true, kKGroupedConstantStride=false, kEpiSubM=128U, kSplitKFactor=1U]" 
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+ptxas info    : 10 bytes gmem
+ptxas info    : Compiling entry function '_ZN9deep_gemm28sm120_fp8_fp4_gemm_1d1d_implILj0ELj2ELj2048ELj128ELj128ELj1ELj128ELj16ELj64ELj64ELj64ELj0ELj10ELj128ELj256ELj48ELNS_8GemmTypeE0ELb0EN7cutlass10bfloat16_tENS_8epilogue9transform16EpilogueIdentityELb0ELb0ELb0ELb1ELb0ELj128ELj1EEEvPT17_PKS7_P13__nv_fp8_e4m3SC_PiP14CUtensorMap_stPfjjjjjjSE_SE_SE_SE_SE_' for 'sm_120f'
+ptxas info    : Function properties for _ZN9deep_gemm28sm120_fp8_fp4_gemm_1d1d_implILj0ELj2ELj2048ELj128ELj128ELj1ELj128ELj16ELj64ELj64ELj64ELj0ELj10ELj128ELj256ELj48ELNS_8GemmTypeE0ELb0EN7cutlass10bfloat16_tENS_8epilogue9transform16EpilogueIdentityELb0ELb0ELb0ELb1ELb0ELj128ELj1EEEvPT17_PKS7_P13__nv_fp8_e4m3SC_PiP14CUtensorMap_stPfjjjjjjSE_SE_SE_SE_SE_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 168 registers, used 1 barriers
+ptxas info    : Compile time = 41.628 ms
+Loading CUBIN: /out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cubin
+Load time (/out/.indexer_q_b-b.indexer_q_b-fy9yltdk/deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b): 0.24 ms
+Launch kernel with {48, 1} x 384, shared memory: 98816 bytes, cluster: 1, pdl: 0, stream: 0
+MIRAGE_Q_B_MEASUREMENT_END

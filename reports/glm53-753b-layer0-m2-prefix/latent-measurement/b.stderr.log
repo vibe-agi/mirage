@@ -1,0 +1,185 @@
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasCreate_v2(cublasContext**) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x21441e60)
+i! Time: 2026-09-15T19:26:18 elapsed from start 0.516667 minutes or 31.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x(nil))
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetStream_v2(cublasHandle_t, cudaStream_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  streamId: type=SOME TYPE; val=POINTER (IN HEX:0x(nil))
+i! Time: 2026-09-15T19:26:18 elapsed from start 0.516667 minutes or 31.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetWorkspace_v2(cublasHandle_t, void*, size_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  workspace: type=void; val=POINTER (IN HEX:0x0xe4a8e8000000)
+i!  workspaceSizeInBytes: type=SOME TYPE; val=33554432
+i! Time: 2026-09-15T19:26:18 elapsed from start 0.516667 minutes or 31.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetMathMode(cublasHandle_t, cublasMath_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=CUBLAS_DEFAULT_MATH(0)
+i! Time: 2026-09-15T19:26:18 elapsed from start 0.516667 minutes or 31.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetMathMode(cublasHandle_t, cublasMath_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=CUBLAS_DEFAULT_MATH(0)
+i! Time: 2026-09-15T19:26:18 elapsed from start 0.516667 minutes or 31.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasGetMathMode(cublasHandle_t, cublasMath_t*) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=POINTER (IN HEX:0x0xffffeea3e790)
+i! Time: 2026-09-15T19:26:18 elapsed from start 0.516667 minutes or 31.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasGemmEx(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const void*, const void*, cudaDataType, int, const void*, cudaDataType, int, const void*, void*, cudaDataType, int, cublasComputeType_t, cublasGemmAlgo_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  transa: type=cublasOperation_t; val=CUBLAS_OP_T(1)
+i!  transb: type=cublasOperation_t; val=CUBLAS_OP_N(0)
+i!  m: type=int; val=160
+i!  n: type=int; val=2
+i!  k: type=int; val=6144
+i!  alpha: type=void; val=POINTER (IN HEX:0x0xffffeea3e6e8)
+i!  A: type=void; val=POINTER (IN HEX:0x0x33c400000)
+i!  Atype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  lda: type=int; val=6144
+i!  B: type=void; val=POINTER (IN HEX:0x0x333012a00)
+i!  Btype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  ldb: type=int; val=6144
+i!  beta: type=void; val=POINTER (IN HEX:0x0xffffeea3e6ec)
+i!  C: type=void; val=POINTER (IN HEX:0x0x333000000)
+i!  Ctype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  ldc: type=int; val=160
+i!  computeType: type=cublasComputeType_t; val=CUBLAS_COMPUTE_32F(68)
+i!  algo: type=SOME TYPE; val=CUBLAS_GEMM_DEFAULT_TENSOR_OP(99)
+i! Time: 2026-09-15T19:26:18 elapsed from start 0.516667 minutes or 31.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetMathMode(cublasHandle_t, cublasMath_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=CUBLAS_DEFAULT_MATH(0)
+i! Time: 2026-09-15T19:26:18 elapsed from start 0.516667 minutes or 31.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+MIRAGE_LATENT_BMM_M2_Q_BEGIN
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetStream_v2(cublasHandle_t, cudaStream_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  streamId: type=SOME TYPE; val=POINTER (IN HEX:0x(nil))
+i! Time: 2026-09-15T19:26:19 elapsed from start 0.533333 minutes or 32.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetWorkspace_v2(cublasHandle_t, void*, size_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  workspace: type=void; val=POINTER (IN HEX:0x0xe4a8e8000000)
+i!  workspaceSizeInBytes: type=SOME TYPE; val=33554432
+i! Time: 2026-09-15T19:26:19 elapsed from start 0.533333 minutes or 32.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetMathMode(cublasHandle_t, cublasMath_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=CUBLAS_DEFAULT_MATH(0)
+i! Time: 2026-09-15T19:26:19 elapsed from start 0.533333 minutes or 32.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasGetMathMode(cublasHandle_t, cublasMath_t*) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=POINTER (IN HEX:0x0xffffeea3fd40)
+i! Time: 2026-09-15T19:26:19 elapsed from start 0.533333 minutes or 32.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const void*, const void*, cudaDataType, int, long long int, const void*, cudaDataType, int, long long int, const void*, void*, cudaDataType, int, long long int, int, cublasComputeType_t, cublasGemmAlgo_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  transa: type=cublasOperation_t; val=CUBLAS_OP_T(1)
+i!  transb: type=cublasOperation_t; val=CUBLAS_OP_N(0)
+i!  m: type=int; val=512
+i!  n: type=int; val=2
+i!  k: type=int; val=192
+i!  alpha: type=void; val=POINTER (IN HEX:0x0xffffeea3fd10)
+i!  A: type=void; val=POINTER (IN HEX:0x0xe4a8cd800000)
+i!  Atype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  lda: type=int; val=28672
+i!  strideA: type=SOME TYPE; val=448
+i!  B: type=void; val=POINTER (IN HEX:0x0x333070800)
+i!  Btype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  ldb: type=int; val=16384
+i!  strideB: type=SOME TYPE; val=256
+i!  beta: type=void; val=POINTER (IN HEX:0x0xffffeea3fd14)
+i!  C: type=void; val=POINTER (IN HEX:0x0x3331d4200)
+i!  Ctype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  ldc: type=int; val=512
+i!  strideC: type=SOME TYPE; val=1024
+i!  batchCount: type=int; val=64
+i!  computeType: type=cublasComputeType_t; val=CUBLAS_COMPUTE_32F(68)
+i!  algo: type=SOME TYPE; val=CUBLAS_GEMM_DEFAULT_TENSOR_OP(99)
+i! Time: 2026-09-15T19:26:19 elapsed from start 0.533333 minutes or 32.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasGetMathMode(cublasHandle_t, cublasMath_t*) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=POINTER (IN HEX:0x0xffffeea3faac)
+i! Time: 2026-09-15T19:26:19 elapsed from start 0.533333 minutes or 32.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+MIRAGE_LATENT_BMM_M2_Q_END
+MIRAGE_LATENT_BMM_M2_VALUE_BEGIN
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetStream_v2(cublasHandle_t, cudaStream_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  streamId: type=SOME TYPE; val=POINTER (IN HEX:0x(nil))
+i! Time: 2026-09-15T19:26:21 elapsed from start 0.566667 minutes or 34.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetWorkspace_v2(cublasHandle_t, void*, size_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  workspace: type=void; val=POINTER (IN HEX:0x0xe4a8e8000000)
+i!  workspaceSizeInBytes: type=SOME TYPE; val=33554432
+i! Time: 2026-09-15T19:26:21 elapsed from start 0.566667 minutes or 34.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasSetMathMode(cublasHandle_t, cublasMath_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=CUBLAS_DEFAULT_MATH(0)
+i! Time: 2026-09-15T19:26:21 elapsed from start 0.566667 minutes or 34.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasGetMathMode(cublasHandle_t, cublasMath_t*) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=POINTER (IN HEX:0x0xffffeea404d0)
+i! Time: 2026-09-15T19:26:21 elapsed from start 0.566667 minutes or 34.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const void*, const void*, cudaDataType, int, long long int, const void*, cudaDataType, int, long long int, const void*, void*, cudaDataType, int, long long int, int, cublasComputeType_t, cublasGemmAlgo_t) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  transa: type=cublasOperation_t; val=CUBLAS_OP_N(0)
+i!  transb: type=cublasOperation_t; val=CUBLAS_OP_N(0)
+i!  m: type=int; val=256
+i!  n: type=int; val=2
+i!  k: type=int; val=512
+i!  alpha: type=void; val=POINTER (IN HEX:0x0xffffeea404a0)
+i!  A: type=void; val=POINTER (IN HEX:0x0xe4a8cd800180)
+i!  Atype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  lda: type=int; val=28672
+i!  strideA: type=SOME TYPE; val=448
+i!  B: type=void; val=POINTER (IN HEX:0x0xe4a764e24000)
+i!  Btype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  ldb: type=int; val=32768
+i!  strideB: type=SOME TYPE; val=512
+i!  beta: type=void; val=POINTER (IN HEX:0x0xffffeea404a4)
+i!  C: type=void; val=POINTER (IN HEX:0x0x333060800)
+i!  Ctype: type=cudaDataType_t; val=CUDA_R_16BF(14)
+i!  ldc: type=int; val=16384
+i!  strideC: type=SOME TYPE; val=256
+i!  batchCount: type=int; val=64
+i!  computeType: type=cublasComputeType_t; val=CUBLAS_COMPUTE_32F(68)
+i!  algo: type=SOME TYPE; val=CUBLAS_GEMM_DEFAULT_TENSOR_OP(99)
+i! Time: 2026-09-15T19:26:21 elapsed from start 0.566667 minutes or 34.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+I! cuBLAS (v13.1.1) function cublasStatus_t cublasGetMathMode(cublasHandle_t, cublasMath_t*) called:
+i!  handle: type=cublasHandle_t; val=POINTER (IN HEX:0x0x26e7bea0)
+i!  mode: type=cublasMath_t; val=POINTER (IN HEX:0x0xffffeea4023c)
+i! Time: 2026-09-15T19:26:21 elapsed from start 0.566667 minutes or 34.000000 seconds
+i!Process=56; Thread=251431630378784; GPU=0; Handle=POINTER (IN HEX:0x0x26e7bea0); StreamId=POINTER (IN HEX:0x(nil)) (defaultStream); MathMode=CUBLAS_DEFAULT_MATH
+i! COMPILED WITH: GNU GCC/G++ / 8.3.0
+MIRAGE_LATENT_BMM_M2_VALUE_END

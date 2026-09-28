@@ -1,0 +1,52 @@
+{
+  "allocation_modes": [
+    "guarded",
+    "exact"
+  ],
+  "capacity": 2,
+  "case": "c2-t2",
+  "command": [
+    "/build/sanitized/mirage_glm_moe_dsa_sparse_mla_native_probe",
+    "2",
+    "2",
+    "2048"
+  ],
+  "device_memcheck": false,
+  "expected_outputs_uploaded": false,
+  "failure": "Command '['/build/sanitized/mirage_glm_moe_dsa_sparse_mla_native_probe', '2', '2', '2048']' timed out after 300 seconds",
+  "full_layer_qualified": false,
+  "input_bytes": 1549312,
+  "input_sha256": "14c14e68d1ca94769e78b6cbc45a63a7fb3513d4c8e3ce8698a8b77df1c3ee5a",
+  "instances": 2,
+  "model_runtime_qualified": false,
+  "numerical_gate_passed": false,
+  "plugin_launches": 200,
+  "position": 2048,
+  "probe_sha256": "d5d8f20c5b0aa778ae1b64c3d6f72638ddd2469392aa3598ced8f47d5ea954e2",
+  "references": {
+    "m1": "68d82b4136345397d9ddb103cfcd076d9d8f4c6932e79a951067c2fd3b7ddb8f",
+    "m2": [
+      "ac30d61f5a5bc7cf163b1d6ed6082406f240c7f547ebad3da4c5a7ac6941a515",
+      "c8c7799857b58019b2ff3845cdd730b483018eb0728cb58f60e64f5f21de45de"
+    ]
+  },
+  "schema_version": 1,
+  "source_sha256": {
+    "runtime/backends/deepgemm_aot/tools/aot_freeze_support.py": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+    "runtime/backends/glm_moe_dsa_resident/sparse_mla/CMakeLists.txt": "47700111a3f1c06da6647449d7c07af02785a6e0aa9cb25a1c821e71b961b336",
+    "runtime/backends/glm_moe_dsa_resident/sparse_mla/cuda/attention_m1.cu": "3f22cff336cfe7b50deb63325d40214181b7edcad20f539670e0be05cdaeb710",
+    "runtime/backends/glm_moe_dsa_resident/sparse_mla/cuda/metadata_m1.cu": "2e6a7c35373aa20db5e8313f6aa7f5111b48618775257f168cb804c19e3ab061",
+    "runtime/backends/glm_moe_dsa_resident/sparse_mla/include/mirage/backends/glm_moe_dsa_resident/sparse_mla_plugin.hpp": "9479270961190e19ae0deb4a20560b54429941866f887c6d4461e1322368bcbc",
+    "runtime/backends/glm_moe_dsa_resident/sparse_mla/src/plugin.cpp": "1c2875482323fd7fb9a60e094f364812d862d397758d32a2ee71d0ee85b0efd3",
+    "runtime/backends/glm_moe_dsa_resident/sparse_mla/tools/attest_build.py": "127710f2f14f8e05af7aed2c8d37db25b866b958b120cb66cb6afdb3d578cb79",
+    "runtime/backends/glm_moe_dsa_resident/sparse_mla/tools/native_probe.cpp": "8824f880ffb8fde42b10f1616c73233f87629d102e232e3c8fc37924ab6a0ad1",
+    "runtime/backends/glm_moe_dsa_resident/sparse_mla/tools/verify_m2_probe.py": "97bef8338425c8a0c3aac42c860448f62df39863f84defabfc6d17306783d929",
+    "runtime/experiments/glm_moe_dsa/full_generation_reference/capture.py": "996652f989c7281dd77f7c74081808cea7cc537a0d552ab36c85962208dd5465",
+    "src/mirage/io_reader.py": "aed58d6107ef2cc52c7bf9cdab41567f36b472268ee543f3b5bcd8c8d5461749"
+  },
+  "status": "failed",
+  "stream_execution": "alternating synchronized",
+  "streams": 2,
+  "tokens": 2,
+  "workspace_bytes": 4211456
+}

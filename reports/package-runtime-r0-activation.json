@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "runtime_abi": "mirage-package-runtime-v1",
+  "package_count": 2,
+  "expert_count": 288,
+  "owner_count": 2,
+  "arena_slots": 8,
+  "demand_slots": 2,
+  "demand_slots": 2,
+  "arena_slot_bytes": 25174016,
+  "io_mode": "io-uring-direct",
+  "queue_depth": 8,
+  "fixed_files_required": true,
+  "fixed_buffers_required": true,
+  "kernel_ids": [
+    "glm5-next-fp8-block128-swiglu-w8a8-pilot-v1"
+  ],
+  "duplicate_expert_keys": 0,
+  "validation": "passed"
+}

@@ -1,0 +1,101 @@
+{
+  "abi_parameters": [
+    7,
+    12
+  ],
+  "actual_launch": {
+    "compiled_attributes": [
+      {
+        "binary_version": 121,
+        "max_dynamic_shared_bytes": 128,
+        "max_threads_per_block": 32,
+        "ptx_version": 120,
+        "registers": 20,
+        "static_shared_bytes": 0
+      },
+      {
+        "binary_version": 121,
+        "max_dynamic_shared_bytes": 76804,
+        "max_threads_per_block": 384,
+        "ptx_version": 120,
+        "registers": 168,
+        "static_shared_bytes": 0
+      }
+    ],
+    "launches": [
+      {
+        "block": [
+          32,
+          1,
+          1
+        ],
+        "entry": "_ZN9deep_gemm5sched31sm120_paged_mqa_logits_metadataILj32ELj128ELj48ELb0EEEvjjbjPKjS3_Pj",
+        "grid": [
+          1,
+          1,
+          1
+        ],
+        "parameters": 7,
+        "shared_bytes": 128
+      },
+      {
+        "block": [
+          384,
+          1,
+          1
+        ],
+        "entry": "_ZN9deep_gemm26sm120_fp8_paged_mqa_logitsILj2ELj32ELj128ELj64ELb1ELb0ELj2ELj3ELj128ELj128ELj256EfEEvjjjPKjPT10_S2_S2_S2_14CUtensorMap_stS5_S5_S5_",
+        "grid": [
+          48,
+          1,
+          1
+        ],
+        "parameters": 12,
+        "shared_bytes": 76804
+      }
+    ],
+    "tma_maps": 4
+  },
+  "causal_outputs_exact": true,
+  "generated_sources_equal": true,
+  "limits": "Original upstream scheduler/logits call admission only; no native Plugin, complete-layer or performance claim.",
+  "runs": {
+    "a": {
+      "causal_logits_sha256": "c7d1b4fc75198d229fb599e4f2c2c217af6f729a3d269431be3de50e60832a47",
+      "deepgemm_native_sha256": "0f8e9775f382275489fa4114c3ba47fef8077bff8fb97ef81cebd9173783b949",
+      "generated_cubin_sha256": [
+        "1dbd0b968dc261c61ada4e6451826edf5682eed168e0160d2675d6f0e94a2c9b",
+        "5501799143e8cb7c330bec171826f9a27328ca73c682e43f692caeb1fc4030a5"
+      ],
+      "receipt_sha256": "54c493e1339b1fa45432d3152373b38877a09ddbc9497c90d3516a0659279ea8",
+      "schedule_sha256": "61b57700db6e6a87d4fc59e0fef6bce0f52fc75fdbdd1e893698b328dd510437",
+      "trace_sha256": "1229d7660d4b875c77ba609d0c6530a38771bc09afa4fb7bb7626e9f7a5dc756"
+    },
+    "b": {
+      "causal_logits_sha256": "c7d1b4fc75198d229fb599e4f2c2c217af6f729a3d269431be3de50e60832a47",
+      "deepgemm_native_sha256": "0f8e9775f382275489fa4114c3ba47fef8077bff8fb97ef81cebd9173783b949",
+      "generated_cubin_sha256": [
+        "48425deb4abfeeabd6ca45d8e19b2964165b9af3bd2154127c2100b707daefc5",
+        "f6ceff9a316f09cef4fe2f520fab2fe6a385c96e3f4872f6f02baa5eefc7af70"
+      ],
+      "receipt_sha256": "96228dd0baa6264a16cbeb4301d946946edcb8e57db4d186bb9c79a0bb9bc3a7",
+      "schedule_sha256": "61b57700db6e6a87d4fc59e0fef6bce0f52fc75fdbdd1e893698b328dd510437",
+      "trace_sha256": "8953f12af82b7d70745d4c11e7135461f3b03affa77ada500c866209a458f01e"
+    }
+  },
+  "runtime_binding_stride": {
+    "cache_page": 8448,
+    "logits": 2304,
+    "pages": 33
+  },
+  "self_test_negative_guards": [
+    "logits stride",
+    "TMA address",
+    "ABI",
+    "attributes"
+  ],
+  "status": "actual-deepgemm-attention-m2-rechecked",
+  "tma_raw_maps": 4,
+  "trace_library_sha256": "9fff9579bb5a1e4dc92161ce1b95310cf406aa2b19d3eb79b1e0cd74ff7bf943",
+  "worker_profile_sha256": "c5aac5895b146506c72240ea8a467a283fdd7be98a062806ecd370ff5a82a9d1"
+}

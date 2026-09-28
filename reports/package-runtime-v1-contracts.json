@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "execution_package_schema": 1,
+  "runtime_abi": "mirage-package-runtime-v1",
+  "compiler_id": "mirage-glm-fp8-expert-compiler-v1",
+  "kernel_plugin_abi": 1,
+  "kernel_id": "glm5-next-fp8-block128-swiglu-w8a8-pilot-v1",
+  "quantization_id": "fp8-e4m3-block128-dynamic-w8a8",
+  "target_sm": "sm_121",
+  "source_layout_sha256": "bff4bfe3df64a6708fc1a9ecac745e32a6961152cfa3da2f57c3665801da740c",
+  "owners": 2,
+  "experts": 288,
+  "blocks_per_owner": 144,
+  "alignment": 4096,
+  "pack_gap_bytes": 0,
+  "arena_slots": 8,
+  "arena_slot_bytes": 25174016,
+  "bytes_per_top8": 201392128,
+  "queue_depth": 8,
+  "activation_prewarm_blocks": 8,
+  "owner_packages": [
+    {
+      "index_sha256": "81b87e49edd92557ae59904548f389eeadcf315ab6d05270239919bded75be82",
+      "pack_sha256": "83b552162ad5453673f2cd76b033ece8c68ef57f76bfafecbf84da9ecdc082e0",
+      "pack_bytes": 3625058304
+    },
+    {
+      "index_sha256": "7165edb04b779624aae46df3ef3219b0f00fd3612f8210e28e3272ba94405520",
+      "pack_sha256": "04a3c52a800835083a9a31ad66d6b31e36859ad43bcb08c01e2ece07aff4c4b5",
+      "pack_bytes": 3625058304
+    }
+  ]
+}

@@ -22,19 +22,41 @@ def decode_response(
 ) -> tuple[RouteEvent, ...]:
     """Decode one non-streaming vLLM response into route events."""
     try:
+        response = json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        raise MirageError(f"{path}: invalid response JSON: {exc.msg}") from exc
+    return decode_response_object(
+        response,
+        source=str(path),
+        request_id=request_id,
+        layers=layers,
+        choice_index=choice_index,
+        token_start=token_start,
+        token_count=token_count,
+    )
+
+
+def decode_response_object(
+    response: object,
+    *,
+    source: str,
+    request_id: str,
+    layers: tuple[int, ...],
+    choice_index: int = 0,
+    token_start: int = 0,
+    token_count: int | None = None,
+) -> tuple[RouteEvent, ...]:
+    """Decode one parsed non-streaming vLLM response into route events."""
+    try:
         import numpy as np
     except ImportError as exc:
         raise MirageError(
             "vLLM response import requires numpy; install mirage-runtime[vllm]"
         ) from exc
 
-    try:
-        response = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
-        raise MirageError(f"{path}: invalid response JSON: {exc.msg}") from exc
     choices = response.get("choices") if isinstance(response, dict) else None
     if not isinstance(choices, list):
-        raise MirageError(f"{path}: response has no choices array")
+        raise MirageError(f"{source}: response has no choices array")
     choice = next(
         (
             item
@@ -44,21 +66,21 @@ def decode_response(
         None,
     )
     if choice is None:
-        raise MirageError(f"{path}: choice index {choice_index} is absent")
+        raise MirageError(f"{source}: choice index {choice_index} is absent")
     encoded = choice.get("routed_experts")
     if not isinstance(encoded, str) or not encoded:
         raise MirageError(
-            f"{path}: choice has no routed_experts; start vLLM with "
+            f"{source}: choice has no routed_experts; start vLLM with "
             "--enable-return-routed-experts"
         )
     try:
         payload = base64.b64decode(encoded, validate=True)
         routes = np.load(io.BytesIO(payload), allow_pickle=False)
     except Exception as exc:
-        raise MirageError(f"{path}: invalid routed_experts payload: {exc}") from exc
+        raise MirageError(f"{source}: invalid routed_experts payload: {exc}") from exc
     if routes.ndim != 3 or routes.dtype.kind not in ("i", "u"):
         raise MirageError(
-            f"{path}: expected integer [tokens,layers,top_k], got "
+            f"{source}: expected integer [tokens,layers,top_k], got "
             f"shape={routes.shape} dtype={routes.dtype}"
         )
     if not request_id:
@@ -82,7 +104,7 @@ def decode_response(
             expert_ids = tuple(int(value) for value in routes[token_index, layer_id])
             if len(expert_ids) != len(set(expert_ids)):
                 raise MirageError(
-                    f"{path}: duplicate routed Expert at token={token_index} "
+                    f"{source}: duplicate routed Expert at token={token_index} "
                     f"layer={layer_id}: {expert_ids}"
                 )
             top_k = len(expert_ids)
@@ -97,5 +119,5 @@ def decode_response(
                 )
             )
     if not events:
-        raise MirageError(f"{path}: selected token range contains no route events")
+        raise MirageError(f"{source}: selected token range contains no route events")
     return tuple(events)

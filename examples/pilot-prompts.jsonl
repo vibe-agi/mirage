@@ -1,0 +1,8 @@
+{"request_id":"pilot-zh-reasoning","prompt":"请逐步分析：一个三位数的各位数字之和为12，百位比十位大2，个位是十位的两倍。求这个三位数。"}
+{"request_id":"pilot-en-reasoning","prompt":"A box contains red, blue, and green balls. Derive the probability of drawing two balls of different colors without replacement, using symbolic counts r, b, and g."}
+{"request_id":"pilot-code-python","prompt":"Implement an LRU cache in Python without functools. Explain the invariants, then provide type-annotated code and three edge-case tests."}
+{"request_id":"pilot-code-rust","prompt":"Review a Rust design for a bounded multi-producer single-consumer queue. Focus on ownership, wakeups, shutdown semantics, and backpressure."}
+{"request_id":"pilot-math","prompt":"Prove that the square root of 2 is irrational, then explain which step fails if 2 is replaced by 4."}
+{"request_id":"pilot-debug","prompt":"A distributed inference request succeeds for one turn but fails on the second because prior messages are encoded as structured content arrays. Diagnose the protocol mismatch and propose a compatibility fix."}
+{"request_id":"pilot-summary","prompt":"Summarize the tradeoffs among eager loading, demand paging, predictive prefetching, and expert ownership for a mixture-of-experts inference runtime."}
+{"request_id":"pilot-planning","prompt":"Design a falsifiable experiment to test whether a four-bit MoE model can predict the expert routing path of the corresponding FP8 model under a fixed memory budget."}

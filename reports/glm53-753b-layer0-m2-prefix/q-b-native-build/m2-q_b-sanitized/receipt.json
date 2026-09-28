@@ -1,0 +1,988 @@
+{
+  "allocation_modes": [
+    "guarded",
+    "exact-sized"
+  ],
+  "build_artifacts": {
+    "gemm": {
+      "attestation": {
+        "allocated_sections_equal_to_original_verified": false,
+        "attester_source_sha256": "2f036a7fa4d49784fa6385dd29954f3d45d0bc84a61c7f1b06086387ee48f57d",
+        "base_header_hashes_sha256": "6218bf31d9f712b132c3b5afa54f63f36095eebfb6d5a5129a0bed371622de54",
+        "binary": {
+          "elf_arch": "sm_120",
+          "embedded_ptx": false
+        },
+        "build_policy": {
+          "added_nvcc_flag": "--frandom-seed=0xea281c6",
+          "compiler_command_observed_by_attester": false,
+          "original_measurement_cubin_byte_identity_required": false,
+          "original_oracle_changed": false,
+          "resolved_source_path": "/source/runtime/backends/glm_moe_dsa_resident/q_b/cuda/gemm_m1.cu",
+          "same_resolved_source_path_required_for_repeated_builds": true
+        },
+        "compiler_sha256": "fbb111f057786ddd10ba723d993cc7dd43abf978b6baa32fedd3c9d806dc79e1",
+        "compiler_version": "13.0.88",
+        "cubin_bytes": 71304,
+        "cubin_sha256": "931ee04100915d7eb8a48830f6e4c07af94d0b591d5551c238c80ecb2a5a3ce3",
+        "entry_symbols": [
+          "_ZN9deep_gemm28sm120_fp8_fp4_gemm_1d1d_implILj0ELj1ELj2048ELj128ELj128ELj1ELj128ELj16ELj64ELj64ELj64ELj0ELj10ELj128ELj256ELj48ELNS_8GemmTypeE0ELb0EN7cutlass10bfloat16_tENS_8epilogue9transform16EpilogueIdentityELb0ELb0ELb0ELb1ELb0ELj128ELj1EEEvPT17_PKS7_P13__nv_fp8_e4m3SC_PiP14CUtensorMap_stPfjjjjjjSE_SE_SE_SE_SE_"
+        ],
+        "header_override": {
+          "admitter_source_sha256": "25104330235df5bdc4b9c6a1b8d49a75b7e4a680efdfcba72e0dc4f9b337891c",
+          "base_inventory_verified": false,
+          "compiler_command_observed": false,
+          "kind": "sm120-stage-release-header-override",
+          "license": {
+            "bytes": 1065,
+            "path": "LICENSE.deepgemm.txt",
+            "sha256": "6c73a30c14a2938abaa6afe98ebb19e6d81dac5bd4ace0cb05c61c20afa37b85"
+          },
+          "modified_header": {
+            "bytes": 84452,
+            "path": "include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh",
+            "sha256": "e54e82782793b5bb2431616fcc504c445de9e339739c68105120de120168e022"
+          },
+          "numerical_acceptance": false,
+          "original_header": {
+            "bytes": 84359,
+            "path": "deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh",
+            "sha256": "21b18f54b16fdc4903638471ffc7c6185b52d94de3006e984d70749a979d4aef"
+          },
+          "patch": {
+            "bytes": 405,
+            "path": "sm120-math-stage-release.patch",
+            "sha256": "04f56f43b7baa34ef9c0f02343952ca2ef4bb7579ed10635bc83fe38abecd1c5"
+          },
+          "schema_version": 1,
+          "upstream_revision": "8b1392b978f5a03c828dd1711090d7fb50958b8a"
+        },
+        "helper_source_sha256": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "kind": "q-b-private-module-build",
+        "measurement_sha256": "cf93a1520c0b19402db76f8f994567135616000219279c43ea7826c69afaf01b",
+        "module": "gemm",
+        "native_header_hashes_sha256": "a386a86948969abb1f303555af05e580eb6901de31023296e54b87650a870538",
+        "numerical_acceptance": false,
+        "repeat_build_byte_identity_verified": false,
+        "schema_version": 1,
+        "scope": "source/header/ELF/entry admission; command/repeat/code-section and native numerical/memory gates are separate",
+        "source_sha256": "ea281c6d40cff1f8afa029dfaf4c93da5f2dbb400b4de7865893c678a1bc05e6"
+      },
+      "attestation_sha256": "5a1c6bc76135f123653782b3f9f5ea1d923d284c0948200f7ad9f586e7ebdf18"
+    },
+    "gemm_m2": {
+      "attestation": {
+        "allocated_sections_equal_to_original_verified": false,
+        "attester_source_sha256": "2f036a7fa4d49784fa6385dd29954f3d45d0bc84a61c7f1b06086387ee48f57d",
+        "base_header_hashes_sha256": "6218bf31d9f712b132c3b5afa54f63f36095eebfb6d5a5129a0bed371622de54",
+        "binary": {
+          "elf_arch": "sm_120",
+          "embedded_ptx": false
+        },
+        "build_policy": {
+          "added_nvcc_flag": "--frandom-seed=0xf616c41",
+          "compiler_command_observed_by_attester": false,
+          "original_measurement_cubin_byte_identity_required": false,
+          "original_oracle_changed": false,
+          "resolved_source_path": "/source/runtime/backends/glm_moe_dsa_resident/q_b/cuda/gemm_m2.cu",
+          "same_resolved_source_path_required_for_repeated_builds": true
+        },
+        "compiler_sha256": "fbb111f057786ddd10ba723d993cc7dd43abf978b6baa32fedd3c9d806dc79e1",
+        "compiler_version": "13.0.88",
+        "cubin_bytes": 73048,
+        "cubin_sha256": "e7e93646e9297c6f6b59357d97613d379b3604098018d8ecc8d7a40ec149be61",
+        "entry_symbols": [
+          "_ZN9deep_gemm28sm120_fp8_fp4_gemm_1d1d_implILj0ELj2ELj2048ELj128ELj128ELj1ELj128ELj16ELj64ELj64ELj64ELj0ELj10ELj128ELj256ELj48ELNS_8GemmTypeE0ELb0EN7cutlass10bfloat16_tENS_8epilogue9transform16EpilogueIdentityELb0ELb0ELb0ELb1ELb0ELj128ELj1EEEvPT17_PKS7_P13__nv_fp8_e4m3SC_PiP14CUtensorMap_stPfjjjjjjSE_SE_SE_SE_SE_"
+        ],
+        "header_override": {
+          "admitter_source_sha256": "25104330235df5bdc4b9c6a1b8d49a75b7e4a680efdfcba72e0dc4f9b337891c",
+          "base_inventory_verified": false,
+          "compiler_command_observed": false,
+          "kind": "sm120-stage-release-header-override",
+          "license": {
+            "bytes": 1065,
+            "path": "LICENSE.deepgemm.txt",
+            "sha256": "6c73a30c14a2938abaa6afe98ebb19e6d81dac5bd4ace0cb05c61c20afa37b85"
+          },
+          "modified_header": {
+            "bytes": 84452,
+            "path": "include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh",
+            "sha256": "e54e82782793b5bb2431616fcc504c445de9e339739c68105120de120168e022"
+          },
+          "numerical_acceptance": false,
+          "original_header": {
+            "bytes": 84359,
+            "path": "deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh",
+            "sha256": "21b18f54b16fdc4903638471ffc7c6185b52d94de3006e984d70749a979d4aef"
+          },
+          "patch": {
+            "bytes": 405,
+            "path": "sm120-math-stage-release.patch",
+            "sha256": "04f56f43b7baa34ef9c0f02343952ca2ef4bb7579ed10635bc83fe38abecd1c5"
+          },
+          "schema_version": 1,
+          "upstream_revision": "8b1392b978f5a03c828dd1711090d7fb50958b8a"
+        },
+        "helper_source_sha256": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "kind": "q-b-private-module-build",
+        "measurement_sha256": "c9c39ab39f39df468a645a6ff52983bacc4f0e0165b761704e0f755341913f39",
+        "measurement_sha256_by_run": {
+          "indexer_q_b-a": "617da99433b39d2876fea3b78b027b22aba0f107f6c2e2e7b06fc3dac1ae0ede",
+          "indexer_q_b-b": "2d68934e958bfc0667e8eaed9b6d5da43251666c404c24b4de7015201a95d8b3",
+          "q_b-a": "c9c39ab39f39df468a645a6ff52983bacc4f0e0165b761704e0f755341913f39",
+          "q_b-b": "bda15c6c424e22b29a80fa2c67ecba3b0286d09d51a433f3ebc7672d090316cb"
+        },
+        "module": "gemm",
+        "native_header_hashes_sha256": "a386a86948969abb1f303555af05e580eb6901de31023296e54b87650a870538",
+        "numerical_acceptance": false,
+        "repeat_build_byte_identity_verified": false,
+        "schema_version": 1,
+        "scope": "source/header/ELF/entry admission; command/repeat/code-section and native numerical/memory gates are separate",
+        "source_sha256": "f616c4147d8e64a58f16894379e850901758c497f108287c8bb0032517207f86",
+        "tokens": 2
+      },
+      "attestation_sha256": "79bcb1228d10dcf5e3d8fa6d58bcdb7c2da03bc596d1d94cff3a848fd9ca56d5"
+    },
+    "quant": {
+      "attestation": {
+        "allocated_sections_equal_to_original_verified": false,
+        "attester_source_sha256": "2f036a7fa4d49784fa6385dd29954f3d45d0bc84a61c7f1b06086387ee48f57d",
+        "base_header_hashes_sha256": null,
+        "binary": {
+          "elf_arch": "sm_120",
+          "embedded_ptx": false
+        },
+        "build_policy": null,
+        "compiler_sha256": "fbb111f057786ddd10ba723d993cc7dd43abf978b6baa32fedd3c9d806dc79e1",
+        "compiler_version": "13.0.88",
+        "cubin_bytes": 28336,
+        "cubin_sha256": "386509620d0c87ccabbb8719e8fa59ca6f19a98e4ff86c481751aa802e31d775",
+        "entry_symbols": [
+          "mirage_glm_shared_add_m1",
+          "mirage_glm_shared_quantize_hidden_m1",
+          "mirage_glm_shared_swiglu_quantize_m1"
+        ],
+        "header_override": null,
+        "helper_source_sha256": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "kind": "q-b-private-module-build",
+        "measurement_sha256": "cf93a1520c0b19402db76f8f994567135616000219279c43ea7826c69afaf01b",
+        "module": "quant",
+        "native_header_hashes_sha256": null,
+        "numerical_acceptance": false,
+        "repeat_build_byte_identity_verified": false,
+        "schema_version": 1,
+        "scope": "source/header/ELF/entry admission; command/repeat/code-section and native numerical/memory gates are separate",
+        "source_sha256": "d77d109c71d985be4222d278eb687cb054a9fddf0e1c15eaad07581097c3cc03"
+      },
+      "attestation_sha256": "47261002883117ebe845773f5e6d5dda31260d8534c7ec95fd6235cafb245b50"
+    },
+    "quant_m2": {
+      "attestation": {
+        "allocated_sections_equal_to_original_verified": false,
+        "attester_source_sha256": "2f036a7fa4d49784fa6385dd29954f3d45d0bc84a61c7f1b06086387ee48f57d",
+        "base_header_hashes_sha256": null,
+        "binary": {
+          "elf_arch": "sm_120",
+          "embedded_ptx": false
+        },
+        "build_policy": null,
+        "compiler_sha256": "fbb111f057786ddd10ba723d993cc7dd43abf978b6baa32fedd3c9d806dc79e1",
+        "compiler_version": "13.0.88",
+        "cubin_bytes": 13136,
+        "cubin_sha256": "c286a3b4774b1fc3c1fe89c7f5102828fe807ef09e1ce01c3073a739fdcf9a2f",
+        "entry_symbols": [
+          "mirage_glm_q_b_quantize_hidden_m2"
+        ],
+        "header_override": null,
+        "helper_source_sha256": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "kind": "q-b-private-module-build",
+        "measurement_sha256": "c9c39ab39f39df468a645a6ff52983bacc4f0e0165b761704e0f755341913f39",
+        "measurement_sha256_by_run": {
+          "indexer_q_b-a": "617da99433b39d2876fea3b78b027b22aba0f107f6c2e2e7b06fc3dac1ae0ede",
+          "indexer_q_b-b": "2d68934e958bfc0667e8eaed9b6d5da43251666c404c24b4de7015201a95d8b3",
+          "q_b-a": "c9c39ab39f39df468a645a6ff52983bacc4f0e0165b761704e0f755341913f39",
+          "q_b-b": "bda15c6c424e22b29a80fa2c67ecba3b0286d09d51a433f3ebc7672d090316cb"
+        },
+        "module": "quant",
+        "native_header_hashes_sha256": null,
+        "numerical_acceptance": false,
+        "repeat_build_byte_identity_verified": false,
+        "schema_version": 1,
+        "scope": "source/header/ELF/entry admission; command/repeat/code-section and native numerical/memory gates are separate",
+        "source_sha256": "e5c963345a464228a35ce8d5916c08a0a507178a73861ffb410ed1658603fa7b",
+        "tokens": 2
+      },
+      "attestation_sha256": "29bcd92e10f81170de17f1b61cb1b03060f06a1f70563379591ab1ce80f07fe7"
+    }
+  },
+  "build_command_observed": false,
+  "comparisons": {
+    "input_fp8": {
+      "bitwise_equal": true,
+      "gate_passed": true
+    },
+    "input_scale": {
+      "bitwise_equal": true,
+      "gate_passed": true
+    },
+    "q_output": {
+      "all_finite": true,
+      "bitwise_equal": true,
+      "cosine_similarity": 1.0,
+      "gate_passed": true,
+      "max_abs": 0.0,
+      "normalized_rmse": 0.0
+    }
+  },
+  "compute_sanitizer": null,
+  "descriptor_capacity": 2,
+  "device_memcheck": false,
+  "embedded_cubin_linkage_verified_by_this_tool": false,
+  "expected_outputs_uploaded": false,
+  "full_layer_qualified": false,
+  "gates": {
+    "complete_64_byte_scale_exact": true,
+    "q_all_finite": true,
+    "q_bitwise_equality_required": true,
+    "quantized_input_byte_exact": true
+  },
+  "guard_bytes": 256,
+  "input_artifacts": {
+    "candidate_input_scale": {
+      "all_padding_zero": true,
+      "bytes": 64,
+      "dtype": "torch.int32",
+      "element_strides": [
+        1,
+        4
+      ],
+      "file": "candidate_input_scale.bin",
+      "mathematical_bytes": 32,
+      "padding_bytes": 32,
+      "prepared_not_observed": true,
+      "role": "candidate_input_scale",
+      "sha256": "3602d088a251f914d02eab53dcfe7c982e2299e904528f411280dc980657c338",
+      "shape": [
+        2,
+        4
+      ],
+      "uploaded_to_oracle": false
+    },
+    "input_fp8": {
+      "byte_order": "physical-storage",
+      "bytes": 4096,
+      "device": "cuda:0",
+      "device_pointer": 13708051456,
+      "dtype": "torch.float8_e4m3fn",
+      "element_strides": [
+        2048,
+        1
+      ],
+      "file": "input_fp8.bin",
+      "finite": true,
+      "role": "input_fp8",
+      "sha256": "7341633a14eecaf260e037e628d9c02ff60e9cc9b06b5972671710d14b8127ae",
+      "shape": [
+        2,
+        2048
+      ],
+      "storage_base_pointer": 13708051456,
+      "storage_bytes": 4096,
+      "storage_offset": 0
+    },
+    "normalized_q_c": {
+      "byte_order": "physical-storage",
+      "bytes": 8192,
+      "device": "cuda:0",
+      "device_pointer": 13706985472,
+      "dtype": "torch.bfloat16",
+      "element_strides": [
+        2048,
+        1
+      ],
+      "file": "normalized_q_c.bin",
+      "finite": true,
+      "role": "normalized_q_c",
+      "sha256": "3a1a798aca59ffcc01b66c6b1b07fd9ea20b5083420a5b105f606395f2c5e12e",
+      "shape": [
+        2,
+        2048
+      ],
+      "storage_base_pointer": 13706985472,
+      "storage_bytes": 8192,
+      "storage_offset": 0
+    },
+    "oracle_input_scale": {
+      "byte_order": "physical-storage",
+      "bytes": 56,
+      "device": "cuda:0",
+      "device_pointer": 13708050944,
+      "dtype": "torch.int32",
+      "element_strides": [
+        1,
+        4
+      ],
+      "file": "oracle_input_scale.bin",
+      "finite": null,
+      "role": "oracle_input_scale",
+      "sha256": "2ff2f122c6d58f6d980306474d6488328d1c66d995ecb99c3323316dddee77e6",
+      "shape": [
+        2,
+        4
+      ],
+      "storage_base_pointer": 13708050944,
+      "storage_bytes": 56,
+      "storage_offset": 0
+    },
+    "q_nope": {
+      "byte_order": "logical-contiguous",
+      "bytes": 49152,
+      "device": "cuda:0",
+      "device_pointer": 13708069376,
+      "dtype": "torch.bfloat16",
+      "element_strides": [
+        16384,
+        256,
+        1
+      ],
+      "file": "q_nope.bin",
+      "finite": true,
+      "role": "q_nope",
+      "sha256": "5d96be6c87f098491eff696c5558aad9fb3b8bf8a96ade9c4df2c289320cb702",
+      "shape": [
+        2,
+        64,
+        192
+      ],
+      "storage_base_pointer": 13708069376,
+      "storage_bytes": 65536,
+      "storage_offset": 0
+    },
+    "q_output": {
+      "byte_order": "physical-storage",
+      "bytes": 65536,
+      "device": "cuda:0",
+      "device_pointer": 13708069376,
+      "dtype": "torch.bfloat16",
+      "element_strides": [
+        16384,
+        256,
+        1
+      ],
+      "file": "q_output.bin",
+      "finite": true,
+      "role": "q_output",
+      "sha256": "63df3dc1950d61ea9d5a7d7e2e4be302ba8a03c5068b1b1d221e3330a93c4372",
+      "shape": [
+        2,
+        64,
+        256
+      ],
+      "storage_base_pointer": 13708069376,
+      "storage_bytes": 65536,
+      "storage_offset": 0
+    },
+    "q_pe": {
+      "byte_order": "logical-contiguous",
+      "bytes": 16384,
+      "device": "cuda:0",
+      "device_pointer": 13708069760,
+      "dtype": "torch.bfloat16",
+      "element_strides": [
+        16384,
+        256,
+        1
+      ],
+      "file": "q_pe.bin",
+      "finite": true,
+      "role": "q_pe",
+      "sha256": "5be2c56ba004268d94e78f8bb305a2427acaf7be9bbd6ed3a9aa4c4013fca1fd",
+      "shape": [
+        2,
+        64,
+        64
+      ],
+      "storage_base_pointer": 13708069376,
+      "storage_bytes": 65536,
+      "storage_offset": 192
+    },
+    "weight": {
+      "byte_order": "physical-storage",
+      "bytes": 33554432,
+      "device": "cuda:0",
+      "device_pointer": 13906214912,
+      "dtype": "torch.float8_e4m3fn",
+      "element_strides": [
+        2048,
+        1
+      ],
+      "file": "weight.bin",
+      "finite": true,
+      "role": "weight",
+      "sha256": "9a8dd99233621cf016d54ecb339ea6d71607aff60549062358df4c55ec471552",
+      "shape": [
+        16384,
+        2048
+      ],
+      "storage_base_pointer": 13906214912,
+      "storage_bytes": 33554432,
+      "storage_offset": 0
+    },
+    "weight_scale": {
+      "byte_order": "physical-storage",
+      "bytes": 262144,
+      "device": "cuda:0",
+      "device_pointer": 13708173824,
+      "dtype": "torch.int32",
+      "element_strides": [
+        1,
+        16384
+      ],
+      "file": "weight_scale.bin",
+      "finite": null,
+      "role": "weight_scale",
+      "sha256": "a5fc2623087496918d822820b0a75e4db3b82b1fe9c60581aec4c065c09b7954",
+      "shape": [
+        16384,
+        4
+      ],
+      "storage_base_pointer": 13708173824,
+      "storage_bytes": 262144,
+      "storage_offset": 0
+    }
+  },
+  "input_bytes": 33824768,
+  "input_sha256": "649811f4e8a7d5582a568173e5b19a94886b81c29857ee8fe3a7ad3d96125c07",
+  "instances": 2,
+  "launch_allocation_trace": false,
+  "measurement_sha256": "c9c39ab39f39df468a645a6ff52983bacc4f0e0165b761704e0f755341913f39",
+  "model_runtime_qualified": false,
+  "native_scale_padding_bytes": 32,
+  "native_scale_storage_bytes": 64,
+  "norm_input_binding": {
+    "artifact": {
+      "bytes": 8192,
+      "dtype": "BF16",
+      "element_strides": [
+        2048,
+        1
+      ],
+      "file": "normalized-q-c.bin",
+      "sha256": "3a1a798aca59ffcc01b66c6b1b07fd9ea20b5083420a5b105f606395f2c5e12e",
+      "shape": [
+        2,
+        2048
+      ]
+    },
+    "expected_model_root_sha256": "1a28dd005b11bb32729ced6d8ecd520f3f5f9ced6a31798202fb33e44a3a3ee4",
+    "fixture": {
+      "positions": [
+        2048,
+        2049
+      ],
+      "prefix_length": 2048,
+      "slot_mapping": [
+        2048,
+        2049
+      ],
+      "token_ids": [
+        358,
+        2776
+      ]
+    },
+    "package_scope": "readonly prefix-1 weights; no M2 Plan execution",
+    "physical_view": {
+      "element_strides": [
+        2048,
+        1
+      ],
+      "storage_bytes": 8192,
+      "storage_offset": 0
+    },
+    "receipt_sha256": "df47d010cb621daca4756695a34d59d8d845bd051cf962dc7e2c11b81fca4c36",
+    "runner_sha256": "6808e01bb4fef8f2b5dd284693c6a92e09231addb6c8cebf9484a40c59fd40e3",
+    "worker_reference_profile": {
+      "attention_patch_qualification": {
+        "differences": [
+          "SM12x index_kpool page size restricted to 64",
+          "PDL support restricted to major versions 9 and 10"
+        ],
+        "installed_sha256": "654e62487ecc059feefe204897012622ec4ea85907775d37b9dde5fec47e3e7e",
+        "isolated_norm_approval_reused": false,
+        "path": "vllm/platforms/cuda.py",
+        "status": "pending",
+        "upstream_sha256": "3e8e250f07800c418d6ec88e5161938b44accd0c819fa15f70c5454b62ad7815"
+      },
+      "deep_gemm_pdl": {
+        "entry_deep_gemm_pdl": false,
+        "installed_platform_predicate": false,
+        "qualification_only_override": false,
+        "requested_enabled": false
+      },
+      "effective_ir_op_priority": {
+        "fused_add_rms_norm": [
+          "vllm_c",
+          "native"
+        ],
+        "rms_norm": [
+          "vllm_c",
+          "native"
+        ]
+      },
+      "full_layer_qualified": false,
+      "ir_enable_torch_wrap": false,
+      "kernel_config.ir_op_priority": {
+        "fused_add_rms_norm": [
+          "vllm_c",
+          "native"
+        ],
+        "rms_norm": [
+          "vllm_c",
+          "native"
+        ]
+      },
+      "runtime": {
+        "VLLM_FLOAT32_MATMUL_PRECISION": "highest",
+        "batch_invariant": false,
+        "cache_config.block_size": 64,
+        "compute_capability": [
+          12,
+          1
+        ],
+        "cuda_matmul_allow_bf16_reduced_precision_reduction": true,
+        "cuda_matmul_allow_tf32": false,
+        "deep_gemm.get_pdl": false,
+        "deep_gemm.platform_is_arch_support_pdl": false,
+        "device_index": 0,
+        "device_type": "cuda",
+        "dtype": "torch.bfloat16",
+        "enforce_eager": true,
+        "float32_matmul_precision": "highest",
+        "hf_text_config.index_kpool": null,
+        "indexer_block_alignment": null,
+        "model_config.is_hybrid": false,
+        "native_tensor_parallel_size": 1,
+        "pipeline_parallel_size": 1,
+        "platform.is_arch_support_pdl": false,
+        "tensor_parallel_size": 1,
+        "torch_cuda_version": "13.0",
+        "torch_version": "2.13.0+cu130",
+        "vllm_version": "0.1.dev20051+g487ecf187"
+      },
+      "scope": "offline Worker profile diagnostics; not a full-layer Oracle approval",
+      "sources": {
+        "deep_gemm": {
+          "loaded_native_path": "/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/_C.cpython-312-aarch64-linux-gnu.so",
+          "module": "vllm.third_party.deep_gemm",
+          "module_file": "/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/__init__.py",
+          "module_file_sha256": "05075513e4ddff743bd5d13745cc2c2e4600ae890b0114f5df2094292c4460f9",
+          "native_artifact": {
+            "bytes": 1462344,
+            "path": "vllm/third_party/deep_gemm/_C.cpython-312-aarch64-linux-gnu.so",
+            "sha256": "0f8e9775f382275489fa4114c3ba47fef8077bff8fb97ef81cebd9173783b949"
+          },
+          "wrapper_function_source_sha256": {
+            "_import_deep_gemm": "78805dc9c797a18c0207f64ddab0cd6c5adf1d60cc5483c20c8dced74210c859",
+            "_lazy_init": "d2797b927dc67297794623360ea56460ca9dbd8d1a67caccf23fdea5602f9585"
+          },
+          "wrapper_source": {
+            "expected_bytes": 28051,
+            "expected_sha256": "ad35146abb793b6d3e05cb4accb2dbd114b54ef9cc68b11e644f6374e28a954b",
+            "observed_bytes": 28051,
+            "observed_sha256": "ad35146abb793b6d3e05cb4accb2dbd114b54ef9cc68b11e644f6374e28a954b",
+            "path": "vllm/utils/deep_gemm.py",
+            "reason": null,
+            "status": "equal"
+          }
+        },
+        "helper_source_sha256": {
+          "aot_freeze_support": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+          "bind_reference_image": "1675a0f0c48480706c734c67de44dbf82cdeb46bb2ab6b1b70c83e3443697b9d",
+          "capture_official": "d8db7eadf94d867d97757df35ae08970aedf0be56f993b246839bf1a0323d0f3",
+          "norm_oracle_pins": "fb03588073250b85352fca4fb592a48e13777a64d864e3f8dd56ae5d3d261cfe",
+          "reference_profile": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245"
+        },
+        "image_binding_sha256": "112390f952f2aad1832aa58ad633488812feeafa840cc745424b4ec398c68851",
+        "image_id": "sha256:6d19a1f1449fbd5a7a4fa525136311b9b3f5ce4c1e4e717d6823e625e1dcbdfa",
+        "installed_source_files": {
+          "vllm/config/kernel.py": "469b72759d4ada114ca01c4f2e80d2ce7d3d5c6a57d78b71209cc7bec1a2994e",
+          "vllm/config/vllm.py": "e535d12d22ee5c0ba06b255fcda4332a88bd74786f296921efcffb4a131b5adb",
+          "vllm/ir/op.py": "fd0355b398c0d96235bb6aba0c9c08f73c199429bd8ec2aed227178c297c1eb2",
+          "vllm/ir/ops/layernorm.py": "65d33dcb96404ddde273acf84ef901151a8155a2cffc144bdd0c49fe1d576a22",
+          "vllm/kernels/vllm_c.py": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1",
+          "vllm/model_executor/custom_op.py": "967b74c14b8a8e69af8828300414fbd3a6954ec573a253ca0f67aa02b0ed473f",
+          "vllm/model_executor/layers/layernorm.py": "3460eba01758849027bb59b8592626406e33ab25b23d2def729bb0ec42afce67",
+          "vllm/model_executor/model_loader/weight_utils.py": "b42ff2bd9301c4034592598f86a03df7d60a9fc7e13576054deb44bce9ceccf7",
+          "vllm/models/common/ops/fused_allreduce_rms_norm.py": "036e07b212f3154fb58a26da97c18015315cc736f89097eac1b733456d4c3e4c",
+          "vllm/models/deepseek_v32/nvidia/model.py": "e3b329da4d411ae9ef54043a3a664dc5defef1271a9aae4ff77267165a9e8574",
+          "vllm/platforms/cuda.py": "654e62487ecc059feefe204897012622ec4ea85907775d37b9dde5fec47e3e7e",
+          "vllm/v1/worker/gpu_worker.py": "b2e580d74e7259ff2cbc82dabf38a43409ea5584d143880436583d9fc1ceedf1",
+          "vllm/v1/worker/worker_base.py": "7da44338c2645ebf03d23394e452b31a8e3da1011fd1b42fcfcccfe99551b3fe"
+        },
+        "ir_priority_function": {
+          "installed_function_sha256": "e76566e9930f7123b9608ed1fef3d43b5c2dd91c55ba8cc7c82b7ef7cb25f3c2",
+          "qualified_name": "CudaPlatformBase.get_default_ir_op_priority",
+          "source_file": "vllm/platforms/cuda.py",
+          "unchanged": true,
+          "upstream_function_sha256": "e76566e9930f7123b9608ed1fef3d43b5c2dd91c55ba8cc7c82b7ef7cb25f3c2"
+        },
+        "native_library": {
+          "bytes": 76336536,
+          "path": "vllm/_C_stable_libtorch.abi3.so",
+          "sha256": "cd14cceedf7799afff915fcfe52afb051b5d6c7e9040bd936bc8ad23bb5d4ae0"
+        },
+        "native_library_loaded_path": "/usr/local/lib/python3.12/dist-packages/vllm/_C_stable_libtorch.abi3.so",
+        "norm_provider_callables": {
+          "fused_add_rms_norm": {
+            "function_source_sha256": "e2c884062c2852eec4efdff6c3b656f49b2114f0213dbd031883c21f57a98af2",
+            "provider": "vllm_c",
+            "source_file": "vllm/kernels/vllm_c.py",
+            "source_file_sha256": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1"
+          },
+          "rms_norm": {
+            "function_source_sha256": "e7799acd7c07e2df8502ed202990530997527ae03c2f13bcb0b05ca72b740448",
+            "provider": "vllm_c",
+            "source_file": "vllm/kernels/vllm_c.py",
+            "source_file_sha256": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1"
+          }
+        },
+        "upstream_source_files": {
+          "csrc/libtorch_stable/layernorm_kernels.cu": "2041b5da8fa2e2868c1ef6133a46d4ae85ffdbc599a8a5da0c5e66cb91c573f6",
+          "vllm/config/kernel.py": "469b72759d4ada114ca01c4f2e80d2ce7d3d5c6a57d78b71209cc7bec1a2994e",
+          "vllm/config/vllm.py": "e535d12d22ee5c0ba06b255fcda4332a88bd74786f296921efcffb4a131b5adb",
+          "vllm/ir/op.py": "fd0355b398c0d96235bb6aba0c9c08f73c199429bd8ec2aed227178c297c1eb2",
+          "vllm/ir/ops/layernorm.py": "65d33dcb96404ddde273acf84ef901151a8155a2cffc144bdd0c49fe1d576a22",
+          "vllm/kernels/vllm_c.py": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1",
+          "vllm/model_executor/custom_op.py": "967b74c14b8a8e69af8828300414fbd3a6954ec573a253ca0f67aa02b0ed473f",
+          "vllm/model_executor/layers/layernorm.py": "3460eba01758849027bb59b8592626406e33ab25b23d2def729bb0ec42afce67",
+          "vllm/model_executor/model_loader/weight_utils.py": "b42ff2bd9301c4034592598f86a03df7d60a9fc7e13576054deb44bce9ceccf7",
+          "vllm/models/common/ops/fused_allreduce_rms_norm.py": "036e07b212f3154fb58a26da97c18015315cc736f89097eac1b733456d4c3e4c",
+          "vllm/models/deepseek_v32/nvidia/model.py": "e3b329da4d411ae9ef54043a3a664dc5defef1271a9aae4ff77267165a9e8574",
+          "vllm/platforms/cuda.py": "3e8e250f07800c418d6ec88e5161938b44accd0c819fa15f70c5454b62ad7815",
+          "vllm/v1/worker/gpu_worker.py": "b2e580d74e7259ff2cbc82dabf38a43409ea5584d143880436583d9fc1ceedf1",
+          "vllm/v1/worker/worker_base.py": "7da44338c2645ebf03d23394e452b31a8e3da1011fd1b42fcfcccfe99551b3fe"
+        },
+        "vllm_revision": "487ecf187d3dfe74d2cf6119a92881dba403c219"
+      }
+    }
+  },
+  "numerical_gate_passed": true,
+  "oracle_scale_span_bytes": 56,
+  "oracle_scale_storage_modified": false,
+  "oracle_weight_copies_uploaded": false,
+  "package": {
+    "expert_block_count": 0,
+    "expert_pack_bytes": 0,
+    "expert_package_count": 0,
+    "identity": {
+      "accumulation_dtype": "fp32",
+      "checkpoint_storage_dtype": "fp8",
+      "compute_dtype": "bf16",
+      "graph_sha256": "60afd63608b863a8806806db4b7b1ca6064c8f931a33a47cbb851e2e8fa69bd2",
+      "graph_variant": "base-text-greedy-no-mtp-prefix-1-v1",
+      "kernel_plugin_abi": 1,
+      "model_id": "zai-org/GLM-5.3",
+      "revision": "187fb9fff6319062325ff825627ef6db084d9bc6",
+      "router_scoring_dtype": "fp32",
+      "source_layout_sha256": "395d1b9e5efbd01780a774f9461668ee70cc61a611d0479a05ada9b44bcfcbbb",
+      "target_sm": "sm_121",
+      "tokenizer_sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d"
+    },
+    "model_index_sha256": "1a28dd005b11bb32729ced6d8ecd520f3f5f9ced6a31798202fb33e44a3a3ee4",
+    "plan_nodes": 18,
+    "plan_sha256": "3b79243aea539947d67c710ed3d406db23de753c77bbc3a71f7c8b5fd025f0ba",
+    "resident_index_sha256": "90ec059ab701b467c675a82ab2a9857f337dd84f81f13da94a41b83dbf68b953",
+    "resident_pack_bytes": 4225957888,
+    "resident_views": 25,
+    "routed_domains": 0
+  },
+  "package_operands": {
+    "weight": {
+      "raw_sha256": "9a8dd99233621cf016d54ecb339ea6d71607aff60549062358df4c55ec471552",
+      "read_bytes": 33554432,
+      "view": {
+        "alignment": 4096,
+        "bytes": 33554432,
+        "dtype": "fp8_e4m3",
+        "element_bytes": 1,
+        "element_strides": [
+          2048,
+          1
+        ],
+        "length": 33554432,
+        "offset": 1921425408,
+        "sha256": "9a8dd99233621cf016d54ecb339ea6d71607aff60549062358df4c55ec471552",
+        "shape": [
+          16384,
+          2048
+        ],
+        "source_set_sha256": "134bb8ecbfc4c0c97aa5e6f934bc880c54178192a325c003719ae89c6f6c506d",
+        "sources": [
+          {
+            "length": 33554432,
+            "name": "model.layers.0.self_attn.q_b_proj.weight",
+            "offset": 4174724696,
+            "sha256": "81451cdd72935a43c214ff41db8df2bb1a3cd082e794bc63d7577b5b8f86215c",
+            "shard": "model-00001-of-00141.safetensors"
+          },
+          {
+            "length": 8192,
+            "name": "model.layers.0.self_attn.q_b_proj.weight_scale_inv",
+            "offset": 111576,
+            "sha256": "53182831f95cda5d121cd5fa9a0182f3c20e76ea23ee75a52ecf6987c85f0bd0",
+            "shard": "model-00001-of-00141.safetensors"
+          }
+        ],
+        "view_id": "resident.layer.0.q_b.weight"
+      },
+      "view_relative_offset": 0
+    },
+    "weight_scale": {
+      "raw_sha256": "a5fc2623087496918d822820b0a75e4db3b82b1fe9c60581aec4c065c09b7954",
+      "read_bytes": 262144,
+      "view": {
+        "alignment": 4096,
+        "bytes": 262144,
+        "dtype": "int32",
+        "element_bytes": 4,
+        "element_strides": [
+          1,
+          16384
+        ],
+        "length": 262144,
+        "offset": 1954979840,
+        "sha256": "a5fc2623087496918d822820b0a75e4db3b82b1fe9c60581aec4c065c09b7954",
+        "shape": [
+          16384,
+          4
+        ],
+        "source_set_sha256": "134bb8ecbfc4c0c97aa5e6f934bc880c54178192a325c003719ae89c6f6c506d",
+        "sources": [
+          {
+            "length": 33554432,
+            "name": "model.layers.0.self_attn.q_b_proj.weight",
+            "offset": 4174724696,
+            "sha256": "81451cdd72935a43c214ff41db8df2bb1a3cd082e794bc63d7577b5b8f86215c",
+            "shard": "model-00001-of-00141.safetensors"
+          },
+          {
+            "length": 8192,
+            "name": "model.layers.0.self_attn.q_b_proj.weight_scale_inv",
+            "offset": 111576,
+            "sha256": "53182831f95cda5d121cd5fa9a0182f3c20e76ea23ee75a52ecf6987c85f0bd0",
+            "shard": "model-00001-of-00141.safetensors"
+          }
+        ],
+        "view_id": "resident.layer.0.q_b.inverse_scale"
+      },
+      "view_relative_offset": 0
+    }
+  },
+  "plugin_launches": 100,
+  "probe_sha256": "c811acd52c253722f226bbfb2f5c89c08dc95a018130e6fec6a57594dfa64d0c",
+  "raw_artifacts": {
+    "input_fp8": {
+      "bytes": 4096,
+      "sha256": "7341633a14eecaf260e037e628d9c02ff60e9cc9b06b5972671710d14b8127ae"
+    },
+    "input_scale": {
+      "bytes": 64,
+      "sha256": "3602d088a251f914d02eab53dcfe7c982e2299e904528f411280dc980657c338"
+    },
+    "q_output": {
+      "bytes": 65536,
+      "sha256": "63df3dc1950d61ea9d5a7d7e2e4be302ba8a03c5068b1b1d221e3330a93c4372"
+    }
+  },
+  "readonly_allocations_exact_size": true,
+  "readonly_full_readback": true,
+  "reference_worker_profile": {
+    "attention_patch_qualification": {
+      "differences": [
+        "SM12x index_kpool page size restricted to 64",
+        "PDL support restricted to major versions 9 and 10"
+      ],
+      "installed_sha256": "654e62487ecc059feefe204897012622ec4ea85907775d37b9dde5fec47e3e7e",
+      "isolated_norm_approval_reused": false,
+      "path": "vllm/platforms/cuda.py",
+      "status": "pending",
+      "upstream_sha256": "3e8e250f07800c418d6ec88e5161938b44accd0c819fa15f70c5454b62ad7815"
+    },
+    "deep_gemm_pdl": {
+      "entry_deep_gemm_pdl": false,
+      "installed_platform_predicate": false,
+      "qualification_only_override": false,
+      "requested_enabled": false
+    },
+    "effective_ir_op_priority": {
+      "fused_add_rms_norm": [
+        "vllm_c",
+        "native"
+      ],
+      "rms_norm": [
+        "vllm_c",
+        "native"
+      ]
+    },
+    "full_layer_qualified": false,
+    "ir_enable_torch_wrap": false,
+    "kernel_config.ir_op_priority": {
+      "fused_add_rms_norm": [
+        "vllm_c",
+        "native"
+      ],
+      "rms_norm": [
+        "vllm_c",
+        "native"
+      ]
+    },
+    "runtime": {
+      "VLLM_FLOAT32_MATMUL_PRECISION": "highest",
+      "batch_invariant": false,
+      "cache_config.block_size": 64,
+      "compute_capability": [
+        12,
+        1
+      ],
+      "cuda_matmul_allow_bf16_reduced_precision_reduction": true,
+      "cuda_matmul_allow_tf32": false,
+      "deep_gemm.get_pdl": false,
+      "deep_gemm.platform_is_arch_support_pdl": false,
+      "device_index": 0,
+      "device_type": "cuda",
+      "dtype": "torch.bfloat16",
+      "enforce_eager": true,
+      "float32_matmul_precision": "highest",
+      "hf_text_config.index_kpool": null,
+      "indexer_block_alignment": null,
+      "model_config.is_hybrid": false,
+      "native_tensor_parallel_size": 1,
+      "pipeline_parallel_size": 1,
+      "platform.is_arch_support_pdl": false,
+      "tensor_parallel_size": 1,
+      "torch_cuda_version": "13.0",
+      "torch_version": "2.13.0+cu130",
+      "vllm_version": "0.1.dev20051+g487ecf187"
+    },
+    "scope": "offline Worker profile diagnostics; not a full-layer Oracle approval",
+    "sources": {
+      "deep_gemm": {
+        "loaded_native_path": "/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/_C.cpython-312-aarch64-linux-gnu.so",
+        "module": "vllm.third_party.deep_gemm",
+        "module_file": "/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/__init__.py",
+        "module_file_sha256": "05075513e4ddff743bd5d13745cc2c2e4600ae890b0114f5df2094292c4460f9",
+        "native_artifact": {
+          "bytes": 1462344,
+          "path": "vllm/third_party/deep_gemm/_C.cpython-312-aarch64-linux-gnu.so",
+          "sha256": "0f8e9775f382275489fa4114c3ba47fef8077bff8fb97ef81cebd9173783b949"
+        },
+        "wrapper_function_source_sha256": {
+          "_import_deep_gemm": "78805dc9c797a18c0207f64ddab0cd6c5adf1d60cc5483c20c8dced74210c859",
+          "_lazy_init": "d2797b927dc67297794623360ea56460ca9dbd8d1a67caccf23fdea5602f9585"
+        },
+        "wrapper_source": {
+          "expected_bytes": 28051,
+          "expected_sha256": "ad35146abb793b6d3e05cb4accb2dbd114b54ef9cc68b11e644f6374e28a954b",
+          "observed_bytes": 28051,
+          "observed_sha256": "ad35146abb793b6d3e05cb4accb2dbd114b54ef9cc68b11e644f6374e28a954b",
+          "path": "vllm/utils/deep_gemm.py",
+          "reason": null,
+          "status": "equal"
+        }
+      },
+      "helper_source_sha256": {
+        "aot_freeze_support": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "bind_reference_image": "1675a0f0c48480706c734c67de44dbf82cdeb46bb2ab6b1b70c83e3443697b9d",
+        "capture_official": "d8db7eadf94d867d97757df35ae08970aedf0be56f993b246839bf1a0323d0f3",
+        "norm_oracle_pins": "fb03588073250b85352fca4fb592a48e13777a64d864e3f8dd56ae5d3d261cfe",
+        "reference_profile": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245"
+      },
+      "image_binding_sha256": "112390f952f2aad1832aa58ad633488812feeafa840cc745424b4ec398c68851",
+      "image_id": "sha256:6d19a1f1449fbd5a7a4fa525136311b9b3f5ce4c1e4e717d6823e625e1dcbdfa",
+      "installed_source_files": {
+        "vllm/config/kernel.py": "469b72759d4ada114ca01c4f2e80d2ce7d3d5c6a57d78b71209cc7bec1a2994e",
+        "vllm/config/vllm.py": "e535d12d22ee5c0ba06b255fcda4332a88bd74786f296921efcffb4a131b5adb",
+        "vllm/ir/op.py": "fd0355b398c0d96235bb6aba0c9c08f73c199429bd8ec2aed227178c297c1eb2",
+        "vllm/ir/ops/layernorm.py": "65d33dcb96404ddde273acf84ef901151a8155a2cffc144bdd0c49fe1d576a22",
+        "vllm/kernels/vllm_c.py": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1",
+        "vllm/model_executor/custom_op.py": "967b74c14b8a8e69af8828300414fbd3a6954ec573a253ca0f67aa02b0ed473f",
+        "vllm/model_executor/layers/layernorm.py": "3460eba01758849027bb59b8592626406e33ab25b23d2def729bb0ec42afce67",
+        "vllm/model_executor/model_loader/weight_utils.py": "b42ff2bd9301c4034592598f86a03df7d60a9fc7e13576054deb44bce9ceccf7",
+        "vllm/models/common/ops/fused_allreduce_rms_norm.py": "036e07b212f3154fb58a26da97c18015315cc736f89097eac1b733456d4c3e4c",
+        "vllm/models/deepseek_v32/nvidia/model.py": "e3b329da4d411ae9ef54043a3a664dc5defef1271a9aae4ff77267165a9e8574",
+        "vllm/platforms/cuda.py": "654e62487ecc059feefe204897012622ec4ea85907775d37b9dde5fec47e3e7e",
+        "vllm/v1/worker/gpu_worker.py": "b2e580d74e7259ff2cbc82dabf38a43409ea5584d143880436583d9fc1ceedf1",
+        "vllm/v1/worker/worker_base.py": "7da44338c2645ebf03d23394e452b31a8e3da1011fd1b42fcfcccfe99551b3fe"
+      },
+      "ir_priority_function": {
+        "installed_function_sha256": "e76566e9930f7123b9608ed1fef3d43b5c2dd91c55ba8cc7c82b7ef7cb25f3c2",
+        "qualified_name": "CudaPlatformBase.get_default_ir_op_priority",
+        "source_file": "vllm/platforms/cuda.py",
+        "unchanged": true,
+        "upstream_function_sha256": "e76566e9930f7123b9608ed1fef3d43b5c2dd91c55ba8cc7c82b7ef7cb25f3c2"
+      },
+      "native_library": {
+        "bytes": 76336536,
+        "path": "vllm/_C_stable_libtorch.abi3.so",
+        "sha256": "cd14cceedf7799afff915fcfe52afb051b5d6c7e9040bd936bc8ad23bb5d4ae0"
+      },
+      "native_library_loaded_path": "/usr/local/lib/python3.12/dist-packages/vllm/_C_stable_libtorch.abi3.so",
+      "norm_provider_callables": {
+        "fused_add_rms_norm": {
+          "function_source_sha256": "e2c884062c2852eec4efdff6c3b656f49b2114f0213dbd031883c21f57a98af2",
+          "provider": "vllm_c",
+          "source_file": "vllm/kernels/vllm_c.py",
+          "source_file_sha256": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1"
+        },
+        "rms_norm": {
+          "function_source_sha256": "e7799acd7c07e2df8502ed202990530997527ae03c2f13bcb0b05ca72b740448",
+          "provider": "vllm_c",
+          "source_file": "vllm/kernels/vllm_c.py",
+          "source_file_sha256": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1"
+        }
+      },
+      "upstream_source_files": {
+        "csrc/libtorch_stable/layernorm_kernels.cu": "2041b5da8fa2e2868c1ef6133a46d4ae85ffdbc599a8a5da0c5e66cb91c573f6",
+        "vllm/config/kernel.py": "469b72759d4ada114ca01c4f2e80d2ce7d3d5c6a57d78b71209cc7bec1a2994e",
+        "vllm/config/vllm.py": "e535d12d22ee5c0ba06b255fcda4332a88bd74786f296921efcffb4a131b5adb",
+        "vllm/ir/op.py": "fd0355b398c0d96235bb6aba0c9c08f73c199429bd8ec2aed227178c297c1eb2",
+        "vllm/ir/ops/layernorm.py": "65d33dcb96404ddde273acf84ef901151a8155a2cffc144bdd0c49fe1d576a22",
+        "vllm/kernels/vllm_c.py": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1",
+        "vllm/model_executor/custom_op.py": "967b74c14b8a8e69af8828300414fbd3a6954ec573a253ca0f67aa02b0ed473f",
+        "vllm/model_executor/layers/layernorm.py": "3460eba01758849027bb59b8592626406e33ab25b23d2def729bb0ec42afce67",
+        "vllm/model_executor/model_loader/weight_utils.py": "b42ff2bd9301c4034592598f86a03df7d60a9fc7e13576054deb44bce9ceccf7",
+        "vllm/models/common/ops/fused_allreduce_rms_norm.py": "036e07b212f3154fb58a26da97c18015315cc736f89097eac1b733456d4c3e4c",
+        "vllm/models/deepseek_v32/nvidia/model.py": "e3b329da4d411ae9ef54043a3a664dc5defef1271a9aae4ff77267165a9e8574",
+        "vllm/platforms/cuda.py": "3e8e250f07800c418d6ec88e5161938b44accd0c819fa15f70c5454b62ad7815",
+        "vllm/v1/worker/gpu_worker.py": "b2e580d74e7259ff2cbc82dabf38a43409ea5584d143880436583d9fc1ceedf1",
+        "vllm/v1/worker/worker_base.py": "7da44338c2645ebf03d23394e452b31a8e3da1011fd1b42fcfcccfe99551b3fe"
+      },
+      "vllm_revision": "487ecf187d3dfe74d2cf6119a92881dba403c219"
+    }
+  },
+  "result_sha256": "cfb9e60dba77c934d2e788fd5cc0077b76a041e7d15535c2f9ed96a858330ae8",
+  "schema_version": 1,
+  "scope": "isolated q_b Resident Plugin on actual Package W/SF; not old Plan workspace admission or complete layer",
+  "source_sha256": {
+    "../cuda/shared_m1_glue.cu": "d77d109c71d985be4222d278eb687cb054a9fddf0e1c15eaad07581097c3cc03",
+    "CMakeLists.txt": "2a2fe04e2ba750db5679a81aedd29ce3a7a07235a4f1eff103d4ac7a6708499e",
+    "aot_freeze_support": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+    "cuda/gemm_m1.cu": "ea281c6d40cff1f8afa029dfaf4c93da5f2dbb400b4de7865893c678a1bc05e6",
+    "cuda/gemm_m2.cu": "f616c4147d8e64a58f16894379e850901758c497f108287c8bb0032517207f86",
+    "cuda/quant_m2.cu": "e5c963345a464228a35ce8d5916c08a0a507178a73861ffb410ed1658603fa7b",
+    "include/mirage/backends/glm_moe_dsa_resident/q_b_plugin.hpp": "90ae0e3cd953407639b3d789c18901234bde090c045f04e41d35f4bde66a20bc",
+    "indexer_q_b_probe": "0b72b0c3aee41a2a73109e891bf447b16482aef14a05e5e80b7059fb7fb69bdf",
+    "q_b_probe": "8c30abf46f57fd5d23e312903065ab4c4a07a83de649156436491cafed34298f",
+    "qkv_a_probe": "a4431523cef9f999d63e0b6fc0ee5f84be176cc5b63c3431e5b642f9b868de8f",
+    "src/plugin.cpp": "549a6c95b4504c8ba9b36c59ea5ca7f144a4cb304ef0b3ff338d41ac17428447",
+    "tools/attest_build.py": "2f036a7fa4d49784fa6385dd29954f3d45d0bc84a61c7f1b06086387ee48f57d",
+    "tools/native_probe.cpp": "f473bb20b31bdbda637d98cb387c5ffb9e07a8e2bda68dd6f0fb1e10c45141ea",
+    "tools/verify_native_probe.py": "3fb3ad74ee219956073d18cf1ef9062363405892ec8387b182a15f972dcb3eac",
+    "verify_latent_bmm_native": "5bc739f5a050164eaba316ca6436c865194206c63b78fef11a2d5ea33af47cfc",
+    "verify_resident_operand_oracle": "a7813b2f694539b9c32817ae3be11bef5baf90f689595aab60ec8872e60bac49"
+  },
+  "streams": 1,
+  "tokens": 2,
+  "unhooked_chain": false,
+  "workspace_bytes": 4160
+}

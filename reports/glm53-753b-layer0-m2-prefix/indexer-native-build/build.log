@@ -1,0 +1,94 @@
+-- The CXX compiler identification is GNU 13.3.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Found CUDAToolkit: /usr/local/cuda/targets/sbsa-linux/include;/usr/local/cuda/targets/sbsa-linux/include/cccl (found suitable version "13.0.88", minimum required is "13.0")
+-- Found Python3: /usr/bin/python3.12 (found version "3.12.3") found components: Interpreter
+-- Configuring done (0.4s)
+-- Generating done (0.0s)
+-- Build files have been written to: /build/release
+[ 15%] Generating selector_logits_cubin.hpp, selector_logits_admission.json
+[ 15%] Generating selector_logits_m2_cubin.hpp, selector_logits_m2_admission.json
+[ 23%] Generating selector_topk_cubin.hpp, selector_topk_admission.json
+[ 38%] Generating selector_metadata.cubin
+[ 38%] Generating selector_schedule_cubin.hpp, selector_schedule_admission.json
+[ 46%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_indexer_select_plugin_contract_test.dir/src/plugin.cpp.o
+[ 53%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_indexer_select_plugin_contract_test.dir/tests/plugin_contract_test.cpp.o
+[ 61%] Generating selector_metadata_cubin.hpp, selector_metadata_admission.json
+[ 69%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_indexer_select_plugin.dir/src/plugin.cpp.o
+[ 76%] Linking CXX executable mirage_glm_moe_dsa_indexer_select_plugin_contract_test
+[ 76%] Built target mirage_glm_moe_dsa_indexer_select_plugin_contract_test
+[ 84%] Linking CXX static library libmirage_glm_moe_dsa_indexer_select_plugin.a
+[ 84%] Built target mirage_glm_moe_dsa_indexer_select_plugin
+[ 92%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_indexer_select_native_probe.dir/tools/native_probe.cpp.o
+[100%] Linking CXX executable mirage_glm_moe_dsa_indexer_select_native_probe
+[100%] Built target mirage_glm_moe_dsa_indexer_select_native_probe
+Test project /build/release
+    Start 1: mirage_glm_moe_dsa_indexer_select_plugin_contract_test
+1/1 Test #1: mirage_glm_moe_dsa_indexer_select_plugin_contract_test ...   Passed    0.00 sec
+
+100% tests passed out of 1
+
+Total Test time (real) =   0.00 sec
+eb0b197aaafa3bfc30b7f281c43c1902add3f18fec3c31626d59ac07e739888c  /build/release/mirage_glm_moe_dsa_indexer_select_native_probe
+	linux-vdso.so.1 (0x0000e256c343b000)
+	libcuda.so.1 => not found
+	libstdc++.so.6 => /lib/aarch64-linux-gnu/libstdc++.so.6 (0x0000e256c2f10000)
+	libgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000e256c2ed0000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000e256c2d10000)
+	/lib/ld-linux-aarch64.so.1 (0x0000e256c33f0000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000e256c2c60000)
+-- The CXX compiler identification is GNU 13.3.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Found CUDAToolkit: /usr/local/cuda/targets/sbsa-linux/include;/usr/local/cuda/targets/sbsa-linux/include/cccl (found suitable version "13.0.88", minimum required is "13.0")
+-- Found Python3: /usr/bin/python3.12 (found version "3.12.3") found components: Interpreter
+-- Configuring done (0.4s)
+-- Generating done (0.0s)
+-- Build files have been written to: /build/sanitized
+[  7%] Generating selector_topk_cubin.hpp, selector_topk_admission.json
+[ 15%] Generating selector_logits_m2_cubin.hpp, selector_logits_m2_admission.json
+[ 23%] Generating selector_metadata.cubin
+[ 30%] Generating selector_schedule_cubin.hpp, selector_schedule_admission.json
+[ 38%] Generating selector_logits_cubin.hpp, selector_logits_admission.json
+[ 46%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_indexer_select_plugin_contract_test.dir/src/plugin.cpp.o
+[ 53%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_indexer_select_plugin_contract_test.dir/tests/plugin_contract_test.cpp.o
+[ 61%] Generating selector_metadata_cubin.hpp, selector_metadata_admission.json
+[ 69%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_indexer_select_plugin.dir/src/plugin.cpp.o
+[ 76%] Linking CXX executable mirage_glm_moe_dsa_indexer_select_plugin_contract_test
+[ 76%] Built target mirage_glm_moe_dsa_indexer_select_plugin_contract_test
+[ 84%] Linking CXX static library libmirage_glm_moe_dsa_indexer_select_plugin.a
+[ 84%] Built target mirage_glm_moe_dsa_indexer_select_plugin
+[ 92%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_indexer_select_native_probe.dir/tools/native_probe.cpp.o
+[100%] Linking CXX executable mirage_glm_moe_dsa_indexer_select_native_probe
+[100%] Built target mirage_glm_moe_dsa_indexer_select_native_probe
+Test project /build/sanitized
+    Start 1: mirage_glm_moe_dsa_indexer_select_plugin_contract_test
+1/1 Test #1: mirage_glm_moe_dsa_indexer_select_plugin_contract_test ...   Passed    0.02 sec
+
+100% tests passed out of 1
+
+Total Test time (real) =   0.02 sec
+e5de5f6bc9477072bc50748ec725676096ad84da7d8686b878b94b0b2e25569b  /build/sanitized/mirage_glm_moe_dsa_indexer_select_native_probe
+	linux-vdso.so.1 (0x0000f4bb379ca000)
+	libasan.so.8 => /lib/aarch64-linux-gnu/libasan.so.8 (0x0000f4bb36fb0000)
+	libcuda.so.1 => not found
+	libstdc++.so.6 => /lib/aarch64-linux-gnu/libstdc++.so.6 (0x0000f4bb36d20000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000f4bb36c70000)
+	libubsan.so.1 => /lib/aarch64-linux-gnu/libubsan.so.1 (0x0000f4bb36600000)
+	libgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000f4bb365c0000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000f4bb36400000)
+	/lib/ld-linux-aarch64.so.1 (0x0000f4bb37980000)
+4e346a7b60a01552bd9bf4bbc6c862e11eb851559c3da3572293345de6aaed75  /usr/local/cuda/lib64/libcublas.so.13
+930418840b747413584867cb7167dd5911dcf4184135589e0334527e9abbac9f  /usr/local/cuda/lib64/libcublasLt.so.13

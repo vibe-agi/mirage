@@ -1,0 +1,12 @@
+g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Copyright (C) 2023 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+e1c30962e9046fc1665329529c1af3b3207f4e4d8c11ca530ec2109c731bb9f2  /source/reports/glm53-753b-layer0-m2-prefix/deepgemm-attention-trace.cpp
+9fff9579bb5a1e4dc92161ce1b95310cf406aa2b19d3eb79b1e0cd74ff7bf943  /out/deepgemm-attention-trace.so
+a55e03ccab21830f5b9d1ca7a02ecd59c557e0d54c769a181ad1140a3cff8ac1  /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libcupti.so.13
+28d1995d602631c146a246a3328e07f3f632aceb2bfd75981a9a705c4d04c68c  /usr/local/lib/python3.12/dist-packages/nvidia/cu13/include/generated_cuda_meta.h
+8d203d94c8be9af5ed34db316a4fd483c66a5b946c6bf91b5c77e12eff9511de  /usr/local/lib/python3.12/dist-packages/nvidia/cu13/include/cupti_driver_cbid.h
+b2f82221fb03ecb2b2a27afa2d64284babdf49fee1a3a2811258d473285e1105  /usr/local/lib/python3.12/dist-packages/nvidia/cu13/include/cupti_callbacks.h
+64025f81a9d6d2b10e9e11654f3523e5b046d01b883f0b9ca474e463274b80d4  /usr/local/cuda/include/cuda.h

@@ -1,0 +1,10 @@
+--- a/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh
++++ b/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh
+@@ -662,6 +662,7 @@
+                 }
+ 
+                 // Release stage
++                cutlass::arch::NamedBarrier(kNumMathThreads, 1).arrive_and_wait_unaligned();
+                 if (lane_idx == 0)
+                     empty_barriers[stage]->arrive();
+             }); // kb_inner (cute::for_each)

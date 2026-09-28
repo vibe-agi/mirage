@@ -1,0 +1,2849 @@
+{
+  "audit_source_sha256": "9adb779f1f58b702084cc8eafba79e50470ec9a4400c7d3bb68a3e0cc8eb9ee9",
+  "complete_96GiB_resource_ledger": false,
+  "complete_C4": false,
+  "fixed_p0_gate_passed": true,
+  "frozen_build_source": {
+    "build_log_sha256": "c193034aa8e112a1b54603e4f4d6594dab79fcbd057e70441090d54b8bf45a6b",
+    "build_script_sha256": "82be31962b6c15589395d0e3b62b26e0296c55d60a49f74a88fa05aa63685410",
+    "canonical_map_sha256": "39f2660393c5482809fc0232a62e247697eadebf750005081ffd154749a8dd7c",
+    "current_native_runtime_and_build_code_identical": true,
+    "file_count": 585,
+    "full_file_map_in_retained_audit": true,
+    "older_unused_offline_capture_files_not_consumed_by_build_or_online_runtime": {
+      "runtime/experiments/glm_moe_dsa/prefix_extra_capture.py": {
+        "current": "4798b78730987dda81a5996d48941d302929e3d3780e4442acf8da5779d3a821",
+        "frozen": "ef4ffea2cfebb913f0dfe6ffc9685296a3f58b23a5ea0b1e63c215d01ca1537c"
+      },
+      "runtime/experiments/glm_moe_dsa/test_prefix_extra_capture.py": {
+        "current": "8edb338b363c3d23e6ab2380af779ced36e84f1bc34f05b0bcf422e86076731b",
+        "frozen": "61ded856b950a1e540f4890b3167c0ed2249aadfbe5ed1b587869f8361a46862"
+      }
+    },
+    "run_script_sha256": "5971cacdbe14c323c8210988cc92109c66a9974fdbf549095e9cd4ce7d0c350c"
+  },
+  "full_retained_audit_sha256": "9f4b2e6dccbe165eb29e3fba6952c3f2ddae2a79f21511e6e266734ace5f11b0",
+  "kind": "main-w13-candidate-normal-prefix3-p0-audit",
+  "model_root_sha256": "a59b9e6a413a0c587035602fcdb869a4f061d278093a9229a9b072d9094c7552",
+  "normal_target_has_workspace_snapshot_probe": false,
+  "normal_target_retains_original_35_role_observer": true,
+  "plan_sha256": "256540f4ca3a6285445f76d41824431927509cdfd15c381e0d2707b5fd13e810",
+  "positions_1_through_64_executed": false,
+  "prefix3_main_source_sha256": "727d7a198fa162f5179956ce79374b6b450960ab79e8c86d517a8ce08af5c361",
+  "prior_fixed_repeat_audit_sha256": "44233088973b24fb020124298592861d15d6523a217bf9129f6db8e738be7213",
+  "reference_extra_sha256": "b614d6ce6bfefdecd029d42181500c52391a0698b5264ebf7837eba3851f7718",
+  "routed_root_sha256": "f62eb5a67fb7d3bbf69b09e1ec70264c0d0d5235e0a889b3fd449faacf47476e",
+  "runs": [
+    {
+      "actual_producer_consumer_identity_order_verified": true,
+      "artifacts": {
+        "binary.sha256": {
+          "bytes": 153,
+          "sha256": "53a3dcfd9bcff4edcc6ec7f9faaae561d1031f89d2cd0284772ee8ebf47f33c8"
+        },
+        "native.bin": {
+          "bytes": 974920,
+          "sha256": "f28e5fc359521218ad10ff23d8422f054ebbcde31ea38cb5fa992e336f74911e"
+        },
+        "stderr.log": {
+          "bytes": 2329,
+          "sha256": "2611d077f097a911abcba87b7b7476173e1dd1657f4b5fa7c5d3a0da885cb0ff"
+        }
+      },
+      "binary_sha256": "df8c113f805ad9faf9c2d923ce3cf3106d292128b1b16b3572da5062dd56d02c",
+      "execution": {
+        "complete_C4": false,
+        "frame_bytes": 974920,
+        "numerical_gate_passed": false,
+        "observations": [
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 1,
+              "order": 49,
+              "pointer": 279664598898688,
+              "position": 0,
+              "session_id": 1,
+              "stream": 219520566478240
+            },
+            "copies": 35,
+            "epoch": 1,
+            "launches": 60,
+            "lifecycle": 0,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 1,
+              "order": 37,
+              "pointer": 279664598898688,
+              "position": 0,
+              "session_id": 1,
+              "stream": 219520566478240
+            },
+            "replay": 0,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 1,
+            "shared_captures": 1,
+            "stream": 219520566478240
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 2,
+              "order": 49,
+              "pointer": 279664598898688,
+              "position": 0,
+              "session_id": 1,
+              "stream": 219520566478240
+            },
+            "copies": 35,
+            "epoch": 2,
+            "launches": 60,
+            "lifecycle": 0,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 2,
+              "order": 37,
+              "pointer": 279664598898688,
+              "position": 0,
+              "session_id": 1,
+              "stream": 219520566478240
+            },
+            "replay": 1,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 1,
+            "shared_captures": 1,
+            "stream": 219520566478240
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 3,
+              "order": 49,
+              "pointer": 279664598898688,
+              "position": 0,
+              "session_id": 2,
+              "stream": 219520566478240
+            },
+            "copies": 35,
+            "epoch": 3,
+            "launches": 60,
+            "lifecycle": 1,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 3,
+              "order": 37,
+              "pointer": 279664598898688,
+              "position": 0,
+              "session_id": 2,
+              "stream": 219520566478240
+            },
+            "replay": 0,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 2,
+            "shared_captures": 1,
+            "stream": 219520566478240
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 4,
+              "order": 49,
+              "pointer": 279664598898688,
+              "position": 0,
+              "session_id": 2,
+              "stream": 219520566478240
+            },
+            "copies": 35,
+            "epoch": 4,
+            "launches": 60,
+            "lifecycle": 1,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 4,
+              "order": 37,
+              "pointer": 279664598898688,
+              "position": 0,
+              "session_id": 2,
+              "stream": 219520566478240
+            },
+            "replay": 1,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 2,
+            "shared_captures": 1,
+            "stream": 219520566478240
+          }
+        ],
+        "platform_resources_retired": true,
+        "position": 0,
+        "resets": 2,
+        "sessions": 2,
+        "steps": 4
+      },
+      "mode": "release",
+      "numerical": {
+        "byte_exact": true,
+        "bytes": 974920,
+        "complete_C4": false,
+        "difference_order": "output packing, not CUDA operation order",
+        "expected_only": true,
+        "extra_receipt_sha256": "b614d6ce6bfefdecd029d42181500c52391a0698b5264ebf7837eba3851f7718",
+        "first_divergence": null,
+        "live_producer_lifetime_proven": false,
+        "native_execution_performed": false,
+        "native_input_authorized": false,
+        "original_archive_sha256": "67188427dea5ab4839d0ebc05573b43b545eddec4b5959605e344ca9349ce856",
+        "original_receipt_sha256": "52c23f08dc5d8b8cd3abb5f62e305eb709a33297c6080b694ed65e4074c38b64",
+        "position": 0,
+        "producer_execution_proven_by_comparator": false,
+        "reference_authentication": "sha_bound_original_and_paired_extra_bytes",
+        "roles": [
+          {
+            "actual_sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "input_hidden",
+            "sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4080280,
+            "source_tensor": "position.0.layer.0.input_hidden",
+            "wire_offset": 0
+          },
+          {
+            "actual_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "hidden",
+            "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4067992,
+            "source_tensor": "position.0.layer.0.hidden",
+            "wire_offset": 12288
+          },
+          {
+            "actual_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "residual",
+            "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4092568,
+            "source_tensor": "position.0.layer.0.residual",
+            "wire_offset": 24576
+          },
+          {
+            "actual_sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 0,
+            "role": "model.layers.0.self_attn.attn",
+            "sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25633432,
+            "source_tensor": "position.0.layer.0.model.layers.0.self_attn.attn",
+            "wire_offset": 36864
+          },
+          {
+            "actual_sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 0,
+            "role": "model.layers.0.self_attn.indexer.k_cache",
+            "sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25717400,
+            "source_tensor": "position.0.layer.0.model.layers.0.self_attn.indexer.k_cache",
+            "wire_offset": 120832
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 0,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 332312,
+            "source_tensor": "position.0.layer.0.topk",
+            "wire_offset": 137728
+          },
+          {
+            "actual_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "input_hidden",
+            "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4117144,
+            "source_tensor": "position.0.layer.1.input_hidden",
+            "wire_offset": 145920
+          },
+          {
+            "actual_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "input_residual",
+            "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4129432,
+            "source_tensor": "position.0.layer.1.input_residual",
+            "wire_offset": 158208
+          },
+          {
+            "actual_sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "hidden",
+            "sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4104856,
+            "source_tensor": "position.0.layer.1.hidden",
+            "wire_offset": 170496
+          },
+          {
+            "actual_sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "residual",
+            "sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4141720,
+            "source_tensor": "position.0.layer.1.residual",
+            "wire_offset": 182784
+          },
+          {
+            "actual_sha256": "50bba23fcbc5c803da4d80277268d70676f43e0d5798703919a019354c6a58c8",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 1,
+            "role": "model.layers.1.self_attn.attn",
+            "sha256": "50bba23fcbc5c803da4d80277268d70676f43e0d5798703919a019354c6a58c8",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25734296,
+            "source_tensor": "position.0.layer.1.model.layers.1.self_attn.attn",
+            "wire_offset": 195072
+          },
+          {
+            "actual_sha256": "203636a8ab7793153ab7d2545b9dd2d6fa1328b770358a60822b530b0ed0b155",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 1,
+            "role": "model.layers.1.self_attn.indexer.k_cache",
+            "sha256": "203636a8ab7793153ab7d2545b9dd2d6fa1328b770358a60822b530b0ed0b155",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25818264,
+            "source_tensor": "position.0.layer.1.model.layers.1.self_attn.indexer.k_cache",
+            "wire_offset": 279040
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 1,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 340504,
+            "source_tensor": "position.0.layer.1.topk",
+            "wire_offset": 295936
+          },
+          {
+            "actual_sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "input_hidden",
+            "sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4166296,
+            "source_tensor": "position.0.layer.2.input_hidden",
+            "wire_offset": 304128
+          },
+          {
+            "actual_sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "input_residual",
+            "sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4178584,
+            "source_tensor": "position.0.layer.2.input_residual",
+            "wire_offset": 316416
+          },
+          {
+            "actual_sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "hidden",
+            "sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4154008,
+            "source_tensor": "position.0.layer.2.hidden",
+            "wire_offset": 328704
+          },
+          {
+            "actual_sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "residual",
+            "sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4190872,
+            "source_tensor": "position.0.layer.2.residual",
+            "wire_offset": 340992
+          },
+          {
+            "actual_sha256": "686fa47337d21ff62386c3518e9fba421726b4328eac7a05dd07ddd4d78b5d9e",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 2,
+            "role": "model.layers.2.self_attn.attn",
+            "sha256": "686fa47337d21ff62386c3518e9fba421726b4328eac7a05dd07ddd4d78b5d9e",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25835160,
+            "source_tensor": "position.0.layer.2.model.layers.2.self_attn.attn",
+            "wire_offset": 353280
+          },
+          {
+            "actual_sha256": "d3aaa8fb6d878f34a69f2fd252177c5e4f8b82d592811c37047aedc9f62ae0a9",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 2,
+            "role": "model.layers.2.self_attn.indexer.k_cache",
+            "sha256": "d3aaa8fb6d878f34a69f2fd252177c5e4f8b82d592811c37047aedc9f62ae0a9",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25919128,
+            "source_tensor": "position.0.layer.2.model.layers.2.self_attn.indexer.k_cache",
+            "wire_offset": 437248
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 2,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 348696,
+            "source_tensor": "position.0.layer.2.topk",
+            "wire_offset": 454144
+          },
+          {
+            "actual_sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "input_hidden",
+            "sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4215448,
+            "source_tensor": "position.0.layer.3.input_hidden",
+            "wire_offset": 462336
+          },
+          {
+            "actual_sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "input_residual",
+            "sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4227736,
+            "source_tensor": "position.0.layer.3.input_residual",
+            "wire_offset": 474624
+          },
+          {
+            "actual_sha256": "1343b871787a27f364054ec36ba8e30848d44b18091560b7f9fcc8f4892e843a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "hidden",
+            "sha256": "1343b871787a27f364054ec36ba8e30848d44b18091560b7f9fcc8f4892e843a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4203160,
+            "source_tensor": "position.0.layer.3.hidden",
+            "wire_offset": 486912
+          },
+          {
+            "actual_sha256": "34fe1df6daf20faba24db471ba2b7d2f2572c183ba2439d6ad71044ff7f160df",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "residual",
+            "sha256": "34fe1df6daf20faba24db471ba2b7d2f2572c183ba2439d6ad71044ff7f160df",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4240024,
+            "source_tensor": "position.0.layer.3.residual",
+            "wire_offset": 499200
+          },
+          {
+            "actual_sha256": "da0f2dda3ff40d668e3077da7a899a62ac3efa240929b79bc5dbdfdc60a9ad53",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 3,
+            "role": "model.layers.3.self_attn.attn",
+            "sha256": "da0f2dda3ff40d668e3077da7a899a62ac3efa240929b79bc5dbdfdc60a9ad53",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25936024,
+            "source_tensor": "position.0.layer.3.model.layers.3.self_attn.attn",
+            "wire_offset": 511488
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 3,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 356920,
+            "source_tensor": "position.0.layer.3.topk",
+            "wire_offset": 595456
+          },
+          {
+            "actual_sha256": "3c486c0aa188a142e6d89a7e95bc754c939ad6e8ff395cc035082f451fb17616",
+            "byte_exact": true,
+            "bytes": 32,
+            "dtype": "I32",
+            "element_strides": [
+              8,
+              1
+            ],
+            "layer": 3,
+            "role": "route_ids",
+            "sha256": "3c486c0aa188a142e6d89a7e95bc754c939ad6e8ff395cc035082f451fb17616",
+            "shape": [
+              1,
+              8
+            ],
+            "source_file_offset": 356888,
+            "source_tensor": "position.0.layer.3.route_ids",
+            "wire_offset": 603648
+          },
+          {
+            "actual_sha256": "f3cc103136423a57975750907ebc1d367e2985ac6338976d4d5a439f50323f4a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "reset_residual_diagnostic",
+            "sha256": "f3cc103136423a57975750907ebc1d367e2985ac6338976d4d5a439f50323f4a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "p0_session_reset_diagnostic",
+            "wire_offset": 603680
+          },
+          {
+            "actual_sha256": "b9d12d67162f62ac19e7a6c22b1589e597c934344182f62c27b142bb00a3e888",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "ffn_input",
+            "sha256": "b9d12d67162f62ac19e7a6c22b1589e597c934344182f62c27b142bb00a3e888",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "ffn_input",
+            "wire_offset": 615968
+          },
+          {
+            "actual_sha256": "82f4a3025229dd11987ff033cfba33ccf1721b0a6b7eeb49647c4017afe8976e",
+            "byte_exact": true,
+            "bytes": 32,
+            "dtype": "F32",
+            "element_strides": [
+              8,
+              1
+            ],
+            "layer": 3,
+            "role": "route_weights",
+            "sha256": "82f4a3025229dd11987ff033cfba33ccf1721b0a6b7eeb49647c4017afe8976e",
+            "shape": [
+              1,
+              8
+            ],
+            "source_file_offset": null,
+            "source_tensor": "route_weights",
+            "wire_offset": 628256
+          },
+          {
+            "actual_sha256": "3ff5e1ec3458dd858d97928acb241596da7c4bbeba219a7372d3eeef5b35b024",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "routed_expert_output",
+            "sha256": "3ff5e1ec3458dd858d97928acb241596da7c4bbeba219a7372d3eeef5b35b024",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "routed_output",
+            "wire_offset": 628288
+          },
+          {
+            "actual_sha256": "564b46ec42de7f94b7e3ab9a53f7e057824f330378cd568490191c0d250dfc12",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "shared_expert_output",
+            "sha256": "564b46ec42de7f94b7e3ab9a53f7e057824f330378cd568490191c0d250dfc12",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "shared_output",
+            "wire_offset": 640576
+          },
+          {
+            "actual_sha256": "b4ae36f3796c3cecf3439087070082b42037fadcc137ec4b87f0ef333a412bbc",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": -1,
+            "role": "model.final_norm",
+            "sha256": "b4ae36f3796c3cecf3439087070082b42037fadcc137ec4b87f0ef333a412bbc",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "final_norm",
+            "wire_offset": 652864
+          },
+          {
+            "actual_sha256": "135fdf25b5655c10c82a35261d7bd3a2b7ab98f344444d8cc0b6d32e7ef6b5a4",
+            "byte_exact": true,
+            "bytes": 309760,
+            "dtype": "BF16",
+            "element_strides": [
+              154880,
+              1
+            ],
+            "layer": -1,
+            "role": "logits",
+            "sha256": "135fdf25b5655c10c82a35261d7bd3a2b7ab98f344444d8cc0b6d32e7ef6b5a4",
+            "shape": [
+              1,
+              154880
+            ],
+            "source_file_offset": null,
+            "source_tensor": "all_logits",
+            "wire_offset": 665152
+          },
+          {
+            "actual_sha256": "5eb6da0e0e522104c6d50b0748e6893762f7f2c00a7163a46ccbb535bfd61a0d",
+            "byte_exact": true,
+            "bytes": 8,
+            "dtype": "I64",
+            "element_strides": [
+              1
+            ],
+            "layer": -1,
+            "role": "greedy",
+            "sha256": "5eb6da0e0e522104c6d50b0748e6893762f7f2c00a7163a46ccbb535bfd61a0d",
+            "shape": [
+              1
+            ],
+            "source_file_offset": null,
+            "source_tensor": "greedy",
+            "wire_offset": 974912
+          }
+        ],
+        "sha256": "f28e5fc359521218ad10ff23d8422f054ebbcde31ea38cb5fa992e336f74911e",
+        "supplied_token_id": 42,
+        "tail_is_prefix_diagnostic_not_full_model_prediction": true,
+        "worker_profile_sha256": "c5aac5895b146506c72240ea8a467a283fdd7be98a062806ecd370ff5a82a9d1"
+      }
+    },
+    {
+      "actual_producer_consumer_identity_order_verified": true,
+      "artifacts": {
+        "binary.sha256": {
+          "bytes": 155,
+          "sha256": "cda8527eb0b30790a46e8f8eb109916c651f7d2c0fc47a8f1df2bef894e0eaf3"
+        },
+        "native.bin": {
+          "bytes": 974920,
+          "sha256": "f28e5fc359521218ad10ff23d8422f054ebbcde31ea38cb5fa992e336f74911e"
+        },
+        "stderr.log": {
+          "bytes": 2317,
+          "sha256": "e25857c3665b863ef05d6b5fe0ba59ad617511878172b17adc0156bcd0950ae6"
+        }
+      },
+      "binary_sha256": "b98c6974f92d9fc25513ce5e5e716d9da7a14f754196bdcbba3ec71ef994a655",
+      "execution": {
+        "complete_C4": false,
+        "frame_bytes": 974920,
+        "numerical_gate_passed": false,
+        "observations": [
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 1,
+              "order": 49,
+              "pointer": 264932861073408,
+              "position": 0,
+              "session_id": 1,
+              "stream": 88098369604528
+            },
+            "copies": 35,
+            "epoch": 1,
+            "launches": 60,
+            "lifecycle": 0,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 1,
+              "order": 37,
+              "pointer": 264932861073408,
+              "position": 0,
+              "session_id": 1,
+              "stream": 88098369604528
+            },
+            "replay": 0,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 1,
+            "shared_captures": 1,
+            "stream": 88098369604528
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 2,
+              "order": 49,
+              "pointer": 264932861073408,
+              "position": 0,
+              "session_id": 1,
+              "stream": 88098369604528
+            },
+            "copies": 35,
+            "epoch": 2,
+            "launches": 60,
+            "lifecycle": 0,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 2,
+              "order": 37,
+              "pointer": 264932861073408,
+              "position": 0,
+              "session_id": 1,
+              "stream": 88098369604528
+            },
+            "replay": 1,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 1,
+            "shared_captures": 1,
+            "stream": 88098369604528
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 3,
+              "order": 49,
+              "pointer": 264932861073408,
+              "position": 0,
+              "session_id": 2,
+              "stream": 88098369604528
+            },
+            "copies": 35,
+            "epoch": 3,
+            "launches": 60,
+            "lifecycle": 1,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 3,
+              "order": 37,
+              "pointer": 264932861073408,
+              "position": 0,
+              "session_id": 2,
+              "stream": 88098369604528
+            },
+            "replay": 0,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 2,
+            "shared_captures": 1,
+            "stream": 88098369604528
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 4,
+              "order": 49,
+              "pointer": 264932861073408,
+              "position": 0,
+              "session_id": 2,
+              "stream": 88098369604528
+            },
+            "copies": 35,
+            "epoch": 4,
+            "launches": 60,
+            "lifecycle": 1,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 4,
+              "order": 37,
+              "pointer": 264932861073408,
+              "position": 0,
+              "session_id": 2,
+              "stream": 88098369604528
+            },
+            "replay": 1,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 2,
+            "shared_captures": 1,
+            "stream": 88098369604528
+          }
+        ],
+        "platform_resources_retired": true,
+        "position": 0,
+        "resets": 2,
+        "sessions": 2,
+        "steps": 4
+      },
+      "mode": "sanitized",
+      "numerical": {
+        "byte_exact": true,
+        "bytes": 974920,
+        "complete_C4": false,
+        "difference_order": "output packing, not CUDA operation order",
+        "expected_only": true,
+        "extra_receipt_sha256": "b614d6ce6bfefdecd029d42181500c52391a0698b5264ebf7837eba3851f7718",
+        "first_divergence": null,
+        "live_producer_lifetime_proven": false,
+        "native_execution_performed": false,
+        "native_input_authorized": false,
+        "original_archive_sha256": "67188427dea5ab4839d0ebc05573b43b545eddec4b5959605e344ca9349ce856",
+        "original_receipt_sha256": "52c23f08dc5d8b8cd3abb5f62e305eb709a33297c6080b694ed65e4074c38b64",
+        "position": 0,
+        "producer_execution_proven_by_comparator": false,
+        "reference_authentication": "sha_bound_original_and_paired_extra_bytes",
+        "roles": [
+          {
+            "actual_sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "input_hidden",
+            "sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4080280,
+            "source_tensor": "position.0.layer.0.input_hidden",
+            "wire_offset": 0
+          },
+          {
+            "actual_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "hidden",
+            "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4067992,
+            "source_tensor": "position.0.layer.0.hidden",
+            "wire_offset": 12288
+          },
+          {
+            "actual_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "residual",
+            "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4092568,
+            "source_tensor": "position.0.layer.0.residual",
+            "wire_offset": 24576
+          },
+          {
+            "actual_sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 0,
+            "role": "model.layers.0.self_attn.attn",
+            "sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25633432,
+            "source_tensor": "position.0.layer.0.model.layers.0.self_attn.attn",
+            "wire_offset": 36864
+          },
+          {
+            "actual_sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 0,
+            "role": "model.layers.0.self_attn.indexer.k_cache",
+            "sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25717400,
+            "source_tensor": "position.0.layer.0.model.layers.0.self_attn.indexer.k_cache",
+            "wire_offset": 120832
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 0,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 332312,
+            "source_tensor": "position.0.layer.0.topk",
+            "wire_offset": 137728
+          },
+          {
+            "actual_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "input_hidden",
+            "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4117144,
+            "source_tensor": "position.0.layer.1.input_hidden",
+            "wire_offset": 145920
+          },
+          {
+            "actual_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "input_residual",
+            "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4129432,
+            "source_tensor": "position.0.layer.1.input_residual",
+            "wire_offset": 158208
+          },
+          {
+            "actual_sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "hidden",
+            "sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4104856,
+            "source_tensor": "position.0.layer.1.hidden",
+            "wire_offset": 170496
+          },
+          {
+            "actual_sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "residual",
+            "sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4141720,
+            "source_tensor": "position.0.layer.1.residual",
+            "wire_offset": 182784
+          },
+          {
+            "actual_sha256": "50bba23fcbc5c803da4d80277268d70676f43e0d5798703919a019354c6a58c8",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 1,
+            "role": "model.layers.1.self_attn.attn",
+            "sha256": "50bba23fcbc5c803da4d80277268d70676f43e0d5798703919a019354c6a58c8",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25734296,
+            "source_tensor": "position.0.layer.1.model.layers.1.self_attn.attn",
+            "wire_offset": 195072
+          },
+          {
+            "actual_sha256": "203636a8ab7793153ab7d2545b9dd2d6fa1328b770358a60822b530b0ed0b155",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 1,
+            "role": "model.layers.1.self_attn.indexer.k_cache",
+            "sha256": "203636a8ab7793153ab7d2545b9dd2d6fa1328b770358a60822b530b0ed0b155",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25818264,
+            "source_tensor": "position.0.layer.1.model.layers.1.self_attn.indexer.k_cache",
+            "wire_offset": 279040
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 1,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 340504,
+            "source_tensor": "position.0.layer.1.topk",
+            "wire_offset": 295936
+          },
+          {
+            "actual_sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "input_hidden",
+            "sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4166296,
+            "source_tensor": "position.0.layer.2.input_hidden",
+            "wire_offset": 304128
+          },
+          {
+            "actual_sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "input_residual",
+            "sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4178584,
+            "source_tensor": "position.0.layer.2.input_residual",
+            "wire_offset": 316416
+          },
+          {
+            "actual_sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "hidden",
+            "sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4154008,
+            "source_tensor": "position.0.layer.2.hidden",
+            "wire_offset": 328704
+          },
+          {
+            "actual_sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "residual",
+            "sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4190872,
+            "source_tensor": "position.0.layer.2.residual",
+            "wire_offset": 340992
+          },
+          {
+            "actual_sha256": "686fa47337d21ff62386c3518e9fba421726b4328eac7a05dd07ddd4d78b5d9e",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 2,
+            "role": "model.layers.2.self_attn.attn",
+            "sha256": "686fa47337d21ff62386c3518e9fba421726b4328eac7a05dd07ddd4d78b5d9e",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25835160,
+            "source_tensor": "position.0.layer.2.model.layers.2.self_attn.attn",
+            "wire_offset": 353280
+          },
+          {
+            "actual_sha256": "d3aaa8fb6d878f34a69f2fd252177c5e4f8b82d592811c37047aedc9f62ae0a9",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 2,
+            "role": "model.layers.2.self_attn.indexer.k_cache",
+            "sha256": "d3aaa8fb6d878f34a69f2fd252177c5e4f8b82d592811c37047aedc9f62ae0a9",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25919128,
+            "source_tensor": "position.0.layer.2.model.layers.2.self_attn.indexer.k_cache",
+            "wire_offset": 437248
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 2,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 348696,
+            "source_tensor": "position.0.layer.2.topk",
+            "wire_offset": 454144
+          },
+          {
+            "actual_sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "input_hidden",
+            "sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4215448,
+            "source_tensor": "position.0.layer.3.input_hidden",
+            "wire_offset": 462336
+          },
+          {
+            "actual_sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "input_residual",
+            "sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4227736,
+            "source_tensor": "position.0.layer.3.input_residual",
+            "wire_offset": 474624
+          },
+          {
+            "actual_sha256": "1343b871787a27f364054ec36ba8e30848d44b18091560b7f9fcc8f4892e843a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "hidden",
+            "sha256": "1343b871787a27f364054ec36ba8e30848d44b18091560b7f9fcc8f4892e843a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4203160,
+            "source_tensor": "position.0.layer.3.hidden",
+            "wire_offset": 486912
+          },
+          {
+            "actual_sha256": "34fe1df6daf20faba24db471ba2b7d2f2572c183ba2439d6ad71044ff7f160df",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "residual",
+            "sha256": "34fe1df6daf20faba24db471ba2b7d2f2572c183ba2439d6ad71044ff7f160df",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4240024,
+            "source_tensor": "position.0.layer.3.residual",
+            "wire_offset": 499200
+          },
+          {
+            "actual_sha256": "da0f2dda3ff40d668e3077da7a899a62ac3efa240929b79bc5dbdfdc60a9ad53",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 3,
+            "role": "model.layers.3.self_attn.attn",
+            "sha256": "da0f2dda3ff40d668e3077da7a899a62ac3efa240929b79bc5dbdfdc60a9ad53",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25936024,
+            "source_tensor": "position.0.layer.3.model.layers.3.self_attn.attn",
+            "wire_offset": 511488
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 3,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 356920,
+            "source_tensor": "position.0.layer.3.topk",
+            "wire_offset": 595456
+          },
+          {
+            "actual_sha256": "3c486c0aa188a142e6d89a7e95bc754c939ad6e8ff395cc035082f451fb17616",
+            "byte_exact": true,
+            "bytes": 32,
+            "dtype": "I32",
+            "element_strides": [
+              8,
+              1
+            ],
+            "layer": 3,
+            "role": "route_ids",
+            "sha256": "3c486c0aa188a142e6d89a7e95bc754c939ad6e8ff395cc035082f451fb17616",
+            "shape": [
+              1,
+              8
+            ],
+            "source_file_offset": 356888,
+            "source_tensor": "position.0.layer.3.route_ids",
+            "wire_offset": 603648
+          },
+          {
+            "actual_sha256": "f3cc103136423a57975750907ebc1d367e2985ac6338976d4d5a439f50323f4a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "reset_residual_diagnostic",
+            "sha256": "f3cc103136423a57975750907ebc1d367e2985ac6338976d4d5a439f50323f4a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "p0_session_reset_diagnostic",
+            "wire_offset": 603680
+          },
+          {
+            "actual_sha256": "b9d12d67162f62ac19e7a6c22b1589e597c934344182f62c27b142bb00a3e888",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "ffn_input",
+            "sha256": "b9d12d67162f62ac19e7a6c22b1589e597c934344182f62c27b142bb00a3e888",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "ffn_input",
+            "wire_offset": 615968
+          },
+          {
+            "actual_sha256": "82f4a3025229dd11987ff033cfba33ccf1721b0a6b7eeb49647c4017afe8976e",
+            "byte_exact": true,
+            "bytes": 32,
+            "dtype": "F32",
+            "element_strides": [
+              8,
+              1
+            ],
+            "layer": 3,
+            "role": "route_weights",
+            "sha256": "82f4a3025229dd11987ff033cfba33ccf1721b0a6b7eeb49647c4017afe8976e",
+            "shape": [
+              1,
+              8
+            ],
+            "source_file_offset": null,
+            "source_tensor": "route_weights",
+            "wire_offset": 628256
+          },
+          {
+            "actual_sha256": "3ff5e1ec3458dd858d97928acb241596da7c4bbeba219a7372d3eeef5b35b024",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "routed_expert_output",
+            "sha256": "3ff5e1ec3458dd858d97928acb241596da7c4bbeba219a7372d3eeef5b35b024",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "routed_output",
+            "wire_offset": 628288
+          },
+          {
+            "actual_sha256": "564b46ec42de7f94b7e3ab9a53f7e057824f330378cd568490191c0d250dfc12",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "shared_expert_output",
+            "sha256": "564b46ec42de7f94b7e3ab9a53f7e057824f330378cd568490191c0d250dfc12",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "shared_output",
+            "wire_offset": 640576
+          },
+          {
+            "actual_sha256": "b4ae36f3796c3cecf3439087070082b42037fadcc137ec4b87f0ef333a412bbc",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": -1,
+            "role": "model.final_norm",
+            "sha256": "b4ae36f3796c3cecf3439087070082b42037fadcc137ec4b87f0ef333a412bbc",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "final_norm",
+            "wire_offset": 652864
+          },
+          {
+            "actual_sha256": "135fdf25b5655c10c82a35261d7bd3a2b7ab98f344444d8cc0b6d32e7ef6b5a4",
+            "byte_exact": true,
+            "bytes": 309760,
+            "dtype": "BF16",
+            "element_strides": [
+              154880,
+              1
+            ],
+            "layer": -1,
+            "role": "logits",
+            "sha256": "135fdf25b5655c10c82a35261d7bd3a2b7ab98f344444d8cc0b6d32e7ef6b5a4",
+            "shape": [
+              1,
+              154880
+            ],
+            "source_file_offset": null,
+            "source_tensor": "all_logits",
+            "wire_offset": 665152
+          },
+          {
+            "actual_sha256": "5eb6da0e0e522104c6d50b0748e6893762f7f2c00a7163a46ccbb535bfd61a0d",
+            "byte_exact": true,
+            "bytes": 8,
+            "dtype": "I64",
+            "element_strides": [
+              1
+            ],
+            "layer": -1,
+            "role": "greedy",
+            "sha256": "5eb6da0e0e522104c6d50b0748e6893762f7f2c00a7163a46ccbb535bfd61a0d",
+            "shape": [
+              1
+            ],
+            "source_file_offset": null,
+            "source_tensor": "greedy",
+            "wire_offset": 974912
+          }
+        ],
+        "sha256": "f28e5fc359521218ad10ff23d8422f054ebbcde31ea38cb5fa992e336f74911e",
+        "supplied_token_id": 42,
+        "tail_is_prefix_diagnostic_not_full_model_prediction": true,
+        "worker_profile_sha256": "c5aac5895b146506c72240ea8a467a283fdd7be98a062806ecd370ff5a82a9d1"
+      }
+    },
+    {
+      "actual_producer_consumer_identity_order_verified": true,
+      "artifacts": {
+        "binary.sha256": {
+          "bytes": 153,
+          "sha256": "53a3dcfd9bcff4edcc6ec7f9faaae561d1031f89d2cd0284772ee8ebf47f33c8"
+        },
+        "device.log": {
+          "bytes": 118,
+          "sha256": "be43266a7d902f3876c503fc344bb7ca8b0dc750da7ca06ce64389b6b8a019db"
+        },
+        "native.bin": {
+          "bytes": 974920,
+          "sha256": "f28e5fc359521218ad10ff23d8422f054ebbcde31ea38cb5fa992e336f74911e"
+        },
+        "stderr.log": {
+          "bytes": 2329,
+          "sha256": "6dd91e84ae906be6e9264172ea308eb328a07e31fdd6e98f20c985746b78a2a0"
+        }
+      },
+      "binary_sha256": "df8c113f805ad9faf9c2d923ce3cf3106d292128b1b16b3572da5062dd56d02c",
+      "execution": {
+        "complete_C4": false,
+        "frame_bytes": 974920,
+        "numerical_gate_passed": false,
+        "observations": [
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 1,
+              "order": 49,
+              "pointer": 271990041794560,
+              "position": 0,
+              "session_id": 1,
+              "stream": 212740710384144
+            },
+            "copies": 35,
+            "epoch": 1,
+            "launches": 60,
+            "lifecycle": 0,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 1,
+              "order": 37,
+              "pointer": 271990041794560,
+              "position": 0,
+              "session_id": 1,
+              "stream": 212740710384144
+            },
+            "replay": 0,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 1,
+            "shared_captures": 1,
+            "stream": 212740710384144
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 2,
+              "order": 49,
+              "pointer": 271990041794560,
+              "position": 0,
+              "session_id": 1,
+              "stream": 212740710384144
+            },
+            "copies": 35,
+            "epoch": 2,
+            "launches": 60,
+            "lifecycle": 0,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 2,
+              "order": 37,
+              "pointer": 271990041794560,
+              "position": 0,
+              "session_id": 1,
+              "stream": 212740710384144
+            },
+            "replay": 1,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 1,
+            "shared_captures": 1,
+            "stream": 212740710384144
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 3,
+              "order": 49,
+              "pointer": 271990041794560,
+              "position": 0,
+              "session_id": 2,
+              "stream": 212740710384144
+            },
+            "copies": 35,
+            "epoch": 3,
+            "launches": 60,
+            "lifecycle": 1,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 3,
+              "order": 37,
+              "pointer": 271990041794560,
+              "position": 0,
+              "session_id": 2,
+              "stream": 212740710384144
+            },
+            "replay": 0,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 2,
+            "shared_captures": 1,
+            "stream": 212740710384144
+          },
+          {
+            "consumer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 4,
+              "order": 49,
+              "pointer": 271990041794560,
+              "position": 0,
+              "session_id": 2,
+              "stream": 212740710384144
+            },
+            "copies": 35,
+            "epoch": 4,
+            "launches": 60,
+            "lifecycle": 1,
+            "position": 0,
+            "producer": {
+              "buffer_id": "activation.layer.2.selected_positions",
+              "bytes": 8192,
+              "epoch": 4,
+              "order": 37,
+              "pointer": 271990041794560,
+              "position": 0,
+              "session_id": 2,
+              "stream": 212740710384144
+            },
+            "replay": 1,
+            "resident_launches": 59,
+            "routed_launches": 1,
+            "session_id": 2,
+            "shared_captures": 1,
+            "stream": 212740710384144
+          }
+        ],
+        "platform_resources_retired": true,
+        "position": 0,
+        "resets": 2,
+        "sessions": 2,
+        "steps": 4
+      },
+      "mode": "memcheck",
+      "numerical": {
+        "byte_exact": true,
+        "bytes": 974920,
+        "complete_C4": false,
+        "difference_order": "output packing, not CUDA operation order",
+        "expected_only": true,
+        "extra_receipt_sha256": "b614d6ce6bfefdecd029d42181500c52391a0698b5264ebf7837eba3851f7718",
+        "first_divergence": null,
+        "live_producer_lifetime_proven": false,
+        "native_execution_performed": false,
+        "native_input_authorized": false,
+        "original_archive_sha256": "67188427dea5ab4839d0ebc05573b43b545eddec4b5959605e344ca9349ce856",
+        "original_receipt_sha256": "52c23f08dc5d8b8cd3abb5f62e305eb709a33297c6080b694ed65e4074c38b64",
+        "position": 0,
+        "producer_execution_proven_by_comparator": false,
+        "reference_authentication": "sha_bound_original_and_paired_extra_bytes",
+        "roles": [
+          {
+            "actual_sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "input_hidden",
+            "sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4080280,
+            "source_tensor": "position.0.layer.0.input_hidden",
+            "wire_offset": 0
+          },
+          {
+            "actual_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "hidden",
+            "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4067992,
+            "source_tensor": "position.0.layer.0.hidden",
+            "wire_offset": 12288
+          },
+          {
+            "actual_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "residual",
+            "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4092568,
+            "source_tensor": "position.0.layer.0.residual",
+            "wire_offset": 24576
+          },
+          {
+            "actual_sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 0,
+            "role": "model.layers.0.self_attn.attn",
+            "sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25633432,
+            "source_tensor": "position.0.layer.0.model.layers.0.self_attn.attn",
+            "wire_offset": 36864
+          },
+          {
+            "actual_sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 0,
+            "role": "model.layers.0.self_attn.indexer.k_cache",
+            "sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25717400,
+            "source_tensor": "position.0.layer.0.model.layers.0.self_attn.indexer.k_cache",
+            "wire_offset": 120832
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 0,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 332312,
+            "source_tensor": "position.0.layer.0.topk",
+            "wire_offset": 137728
+          },
+          {
+            "actual_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "input_hidden",
+            "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4117144,
+            "source_tensor": "position.0.layer.1.input_hidden",
+            "wire_offset": 145920
+          },
+          {
+            "actual_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "input_residual",
+            "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4129432,
+            "source_tensor": "position.0.layer.1.input_residual",
+            "wire_offset": 158208
+          },
+          {
+            "actual_sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "hidden",
+            "sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4104856,
+            "source_tensor": "position.0.layer.1.hidden",
+            "wire_offset": 170496
+          },
+          {
+            "actual_sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 1,
+            "role": "residual",
+            "sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4141720,
+            "source_tensor": "position.0.layer.1.residual",
+            "wire_offset": 182784
+          },
+          {
+            "actual_sha256": "50bba23fcbc5c803da4d80277268d70676f43e0d5798703919a019354c6a58c8",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 1,
+            "role": "model.layers.1.self_attn.attn",
+            "sha256": "50bba23fcbc5c803da4d80277268d70676f43e0d5798703919a019354c6a58c8",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25734296,
+            "source_tensor": "position.0.layer.1.model.layers.1.self_attn.attn",
+            "wire_offset": 195072
+          },
+          {
+            "actual_sha256": "203636a8ab7793153ab7d2545b9dd2d6fa1328b770358a60822b530b0ed0b155",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 1,
+            "role": "model.layers.1.self_attn.indexer.k_cache",
+            "sha256": "203636a8ab7793153ab7d2545b9dd2d6fa1328b770358a60822b530b0ed0b155",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25818264,
+            "source_tensor": "position.0.layer.1.model.layers.1.self_attn.indexer.k_cache",
+            "wire_offset": 279040
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 1,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 340504,
+            "source_tensor": "position.0.layer.1.topk",
+            "wire_offset": 295936
+          },
+          {
+            "actual_sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "input_hidden",
+            "sha256": "4314aa26b4c2b112444056e5f916c84f14d82a513e9e224fe833a5a2af78082a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4166296,
+            "source_tensor": "position.0.layer.2.input_hidden",
+            "wire_offset": 304128
+          },
+          {
+            "actual_sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "input_residual",
+            "sha256": "a1f9bd2a1836aea93dac22cc62aa22b46a4e7d95e061e8cfdb0e8dce4fac97e1",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4178584,
+            "source_tensor": "position.0.layer.2.input_residual",
+            "wire_offset": 316416
+          },
+          {
+            "actual_sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "hidden",
+            "sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4154008,
+            "source_tensor": "position.0.layer.2.hidden",
+            "wire_offset": 328704
+          },
+          {
+            "actual_sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 2,
+            "role": "residual",
+            "sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4190872,
+            "source_tensor": "position.0.layer.2.residual",
+            "wire_offset": 340992
+          },
+          {
+            "actual_sha256": "686fa47337d21ff62386c3518e9fba421726b4328eac7a05dd07ddd4d78b5d9e",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 2,
+            "role": "model.layers.2.self_attn.attn",
+            "sha256": "686fa47337d21ff62386c3518e9fba421726b4328eac7a05dd07ddd4d78b5d9e",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25835160,
+            "source_tensor": "position.0.layer.2.model.layers.2.self_attn.attn",
+            "wire_offset": 353280
+          },
+          {
+            "actual_sha256": "d3aaa8fb6d878f34a69f2fd252177c5e4f8b82d592811c37047aedc9f62ae0a9",
+            "byte_exact": true,
+            "bytes": 16896,
+            "dtype": "U8",
+            "element_strides": [
+              8448,
+              132,
+              1
+            ],
+            "layer": 2,
+            "role": "model.layers.2.self_attn.indexer.k_cache",
+            "sha256": "d3aaa8fb6d878f34a69f2fd252177c5e4f8b82d592811c37047aedc9f62ae0a9",
+            "shape": [
+              2,
+              64,
+              132
+            ],
+            "source_file_offset": 25919128,
+            "source_tensor": "position.0.layer.2.model.layers.2.self_attn.indexer.k_cache",
+            "wire_offset": 437248
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 2,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 348696,
+            "source_tensor": "position.0.layer.2.topk",
+            "wire_offset": 454144
+          },
+          {
+            "actual_sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "input_hidden",
+            "sha256": "33720a6dc01dd32760d30f3ac6785ef2e36dbb47a41e24ad505325c29fc70ae7",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4215448,
+            "source_tensor": "position.0.layer.3.input_hidden",
+            "wire_offset": 462336
+          },
+          {
+            "actual_sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "input_residual",
+            "sha256": "8c5f9ab335de4e8c2559414284e709e19ed8464a7d7196f2a2ef0ce72879fad9",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4227736,
+            "source_tensor": "position.0.layer.3.input_residual",
+            "wire_offset": 474624
+          },
+          {
+            "actual_sha256": "1343b871787a27f364054ec36ba8e30848d44b18091560b7f9fcc8f4892e843a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "hidden",
+            "sha256": "1343b871787a27f364054ec36ba8e30848d44b18091560b7f9fcc8f4892e843a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4203160,
+            "source_tensor": "position.0.layer.3.hidden",
+            "wire_offset": 486912
+          },
+          {
+            "actual_sha256": "34fe1df6daf20faba24db471ba2b7d2f2572c183ba2439d6ad71044ff7f160df",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "residual",
+            "sha256": "34fe1df6daf20faba24db471ba2b7d2f2572c183ba2439d6ad71044ff7f160df",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": 4240024,
+            "source_tensor": "position.0.layer.3.residual",
+            "wire_offset": 499200
+          },
+          {
+            "actual_sha256": "da0f2dda3ff40d668e3077da7a899a62ac3efa240929b79bc5dbdfdc60a9ad53",
+            "byte_exact": true,
+            "bytes": 83968,
+            "dtype": "U8",
+            "element_strides": [
+              41984,
+              656,
+              1
+            ],
+            "layer": 3,
+            "role": "model.layers.3.self_attn.attn",
+            "sha256": "da0f2dda3ff40d668e3077da7a899a62ac3efa240929b79bc5dbdfdc60a9ad53",
+            "shape": [
+              2,
+              64,
+              656
+            ],
+            "source_file_offset": 25936024,
+            "source_tensor": "position.0.layer.3.model.layers.3.self_attn.attn",
+            "wire_offset": 511488
+          },
+          {
+            "actual_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "byte_exact": true,
+            "bytes": 8192,
+            "dtype": "I32",
+            "element_strides": [
+              2048,
+              1
+            ],
+            "layer": 3,
+            "role": "topk",
+            "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+            "shape": [
+              1,
+              2048
+            ],
+            "source_file_offset": 356920,
+            "source_tensor": "position.0.layer.3.topk",
+            "wire_offset": 595456
+          },
+          {
+            "actual_sha256": "3c486c0aa188a142e6d89a7e95bc754c939ad6e8ff395cc035082f451fb17616",
+            "byte_exact": true,
+            "bytes": 32,
+            "dtype": "I32",
+            "element_strides": [
+              8,
+              1
+            ],
+            "layer": 3,
+            "role": "route_ids",
+            "sha256": "3c486c0aa188a142e6d89a7e95bc754c939ad6e8ff395cc035082f451fb17616",
+            "shape": [
+              1,
+              8
+            ],
+            "source_file_offset": 356888,
+            "source_tensor": "position.0.layer.3.route_ids",
+            "wire_offset": 603648
+          },
+          {
+            "actual_sha256": "f3cc103136423a57975750907ebc1d367e2985ac6338976d4d5a439f50323f4a",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 0,
+            "role": "reset_residual_diagnostic",
+            "sha256": "f3cc103136423a57975750907ebc1d367e2985ac6338976d4d5a439f50323f4a",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "p0_session_reset_diagnostic",
+            "wire_offset": 603680
+          },
+          {
+            "actual_sha256": "b9d12d67162f62ac19e7a6c22b1589e597c934344182f62c27b142bb00a3e888",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "ffn_input",
+            "sha256": "b9d12d67162f62ac19e7a6c22b1589e597c934344182f62c27b142bb00a3e888",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "ffn_input",
+            "wire_offset": 615968
+          },
+          {
+            "actual_sha256": "82f4a3025229dd11987ff033cfba33ccf1721b0a6b7eeb49647c4017afe8976e",
+            "byte_exact": true,
+            "bytes": 32,
+            "dtype": "F32",
+            "element_strides": [
+              8,
+              1
+            ],
+            "layer": 3,
+            "role": "route_weights",
+            "sha256": "82f4a3025229dd11987ff033cfba33ccf1721b0a6b7eeb49647c4017afe8976e",
+            "shape": [
+              1,
+              8
+            ],
+            "source_file_offset": null,
+            "source_tensor": "route_weights",
+            "wire_offset": 628256
+          },
+          {
+            "actual_sha256": "3ff5e1ec3458dd858d97928acb241596da7c4bbeba219a7372d3eeef5b35b024",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "routed_expert_output",
+            "sha256": "3ff5e1ec3458dd858d97928acb241596da7c4bbeba219a7372d3eeef5b35b024",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "routed_output",
+            "wire_offset": 628288
+          },
+          {
+            "actual_sha256": "564b46ec42de7f94b7e3ab9a53f7e057824f330378cd568490191c0d250dfc12",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": 3,
+            "role": "shared_expert_output",
+            "sha256": "564b46ec42de7f94b7e3ab9a53f7e057824f330378cd568490191c0d250dfc12",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "shared_output",
+            "wire_offset": 640576
+          },
+          {
+            "actual_sha256": "b4ae36f3796c3cecf3439087070082b42037fadcc137ec4b87f0ef333a412bbc",
+            "byte_exact": true,
+            "bytes": 12288,
+            "dtype": "BF16",
+            "element_strides": [
+              6144,
+              1
+            ],
+            "layer": -1,
+            "role": "model.final_norm",
+            "sha256": "b4ae36f3796c3cecf3439087070082b42037fadcc137ec4b87f0ef333a412bbc",
+            "shape": [
+              1,
+              6144
+            ],
+            "source_file_offset": null,
+            "source_tensor": "final_norm",
+            "wire_offset": 652864
+          },
+          {
+            "actual_sha256": "135fdf25b5655c10c82a35261d7bd3a2b7ab98f344444d8cc0b6d32e7ef6b5a4",
+            "byte_exact": true,
+            "bytes": 309760,
+            "dtype": "BF16",
+            "element_strides": [
+              154880,
+              1
+            ],
+            "layer": -1,
+            "role": "logits",
+            "sha256": "135fdf25b5655c10c82a35261d7bd3a2b7ab98f344444d8cc0b6d32e7ef6b5a4",
+            "shape": [
+              1,
+              154880
+            ],
+            "source_file_offset": null,
+            "source_tensor": "all_logits",
+            "wire_offset": 665152
+          },
+          {
+            "actual_sha256": "5eb6da0e0e522104c6d50b0748e6893762f7f2c00a7163a46ccbb535bfd61a0d",
+            "byte_exact": true,
+            "bytes": 8,
+            "dtype": "I64",
+            "element_strides": [
+              1
+            ],
+            "layer": -1,
+            "role": "greedy",
+            "sha256": "5eb6da0e0e522104c6d50b0748e6893762f7f2c00a7163a46ccbb535bfd61a0d",
+            "shape": [
+              1
+            ],
+            "source_file_offset": null,
+            "source_tensor": "greedy",
+            "wire_offset": 974912
+          }
+        ],
+        "sha256": "f28e5fc359521218ad10ff23d8422f054ebbcde31ea38cb5fa992e336f74911e",
+        "supplied_token_id": 42,
+        "tail_is_prefix_diagnostic_not_full_model_prediction": true,
+        "worker_profile_sha256": "c5aac5895b146506c72240ea8a467a283fdd7be98a062806ecd370ff5a82a9d1"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "tests": {
+    "release": {
+      "actual_test_count": 47,
+      "junit_sha256": "34f6b84ea6fc5efbb1fa5d7ac3f06a162881554172e279e932dc156d3aed0d21",
+      "log_sha256": "c8ab9be2e689309c16de75c4376c3d78ba107872614f5a7b136acdfb8a5acf76",
+      "names": [
+        "mirage_arena_test",
+        "mirage_kernel_plugin_test",
+        "mirage_sha256_test",
+        "mirage_package_activation_test",
+        "mirage_io_uring_recovery_test",
+        "mirage_model_package_plan_test",
+        "mirage_model_package_native_test",
+        "mirage_model_runtime_candidate_test",
+        "mirage_package_runtime_adapter_test",
+        "mirage_model_package_routed_test",
+        "mirage_cuda_execution_platform_test",
+        "mirage_cuda_runtime_smoke_test",
+        "mirage_glm_moe_dsa_norm_plugin_contract_test",
+        "mirage_glm_moe_dsa_token_io_plugin_contract_test",
+        "mirage_glm_moe_dsa_qkv_a_plugin_contract_test",
+        "mirage_glm_moe_dsa_q_b_plugin_contract_test",
+        "mirage_glm_moe_dsa_kw_plugin_contract_test",
+        "mirage_glm_moe_dsa_latent_bmm_plugin_contract_test",
+        "mirage_glm_moe_dsa_norm_rope_plugin_contract_test",
+        "mirage_glm_moe_dsa_query_rope_plugin_contract_test",
+        "mirage_glm_moe_dsa_sparse_mla_plugin_contract_test",
+        "mirage_glm_moe_dsa_attention_output_plugin_contract_test",
+        "mirage_glm_moe_dsa_dense_ffn_plugin_contract_test",
+        "mirage_glm_moe_dsa_indexer_select_plugin_contract_test",
+        "mirage_glm_moe_dsa_lm_head_plugin_contract_test",
+        "mirage_deepgemm_aot_routed_contract_test",
+        "mirage_deepgemm_aot_routed_receipt_test",
+        "mirage_deepgemm_aot_routed_executor_test",
+        "mirage_deepgemm_aot_routed_backend_test",
+        "mirage_deepgemm_aot_routed_factory_test",
+        "mirage_glm_moe_dsa_resident_contract_test",
+        "mirage_glm_moe_dsa_shared_executor_test",
+        "mirage_glm_moe_dsa_router_semantics_test",
+        "mirage_glm_moe_dsa_resident_plugin_contract_test",
+        "mirage_glm_moe_dsa_shared_driver_test",
+        "mirage_glm_moe_dsa_shared_fixture_test",
+        "mirage_glm_moe_dsa_router_comparison_test",
+        "mirage_glm_moe_dsa_resident_cuda_test",
+        "mirage_glm53_bridge_plan_extraction_test",
+        "mirage_glm53_layer3_bridge_runtime_test",
+        "mirage_glm53_native_bridge_cli_test",
+        "mirage_glm_moe_dsa_prefix3_probe_test",
+        "mirage_glm_moe_dsa_prefix3_routed_workspace_probe_test",
+        "mirage_glm_moe_dsa_layer0_state_probe_test",
+        "mirage_glm_moe_dsa_layer0_intermediate_probe_test",
+        "mirage_glm_moe_dsa_layer0_producer_negative_test",
+        "mirage_glm_moe_dsa_layer0_producer_negative_adversarial_test"
+      ]
+    },
+    "sanitized": {
+      "actual_test_count": 47,
+      "junit_sha256": "d773c9ad3f24933142bf88a689801d2109fff5d8ad040a3615ca513ff6f78fe9",
+      "log_sha256": "3a8f9ee3b2f0991f1ff38edff1bd1c1d4d4c545d1234d8f8cfe534df3f8c2faa",
+      "names": [
+        "mirage_arena_test",
+        "mirage_kernel_plugin_test",
+        "mirage_sha256_test",
+        "mirage_package_activation_test",
+        "mirage_io_uring_recovery_test",
+        "mirage_model_package_plan_test",
+        "mirage_model_package_native_test",
+        "mirage_model_runtime_candidate_test",
+        "mirage_package_runtime_adapter_test",
+        "mirage_model_package_routed_test",
+        "mirage_cuda_execution_platform_test",
+        "mirage_cuda_runtime_smoke_test",
+        "mirage_glm_moe_dsa_norm_plugin_contract_test",
+        "mirage_glm_moe_dsa_token_io_plugin_contract_test",
+        "mirage_glm_moe_dsa_qkv_a_plugin_contract_test",
+        "mirage_glm_moe_dsa_q_b_plugin_contract_test",
+        "mirage_glm_moe_dsa_kw_plugin_contract_test",
+        "mirage_glm_moe_dsa_latent_bmm_plugin_contract_test",
+        "mirage_glm_moe_dsa_norm_rope_plugin_contract_test",
+        "mirage_glm_moe_dsa_query_rope_plugin_contract_test",
+        "mirage_glm_moe_dsa_sparse_mla_plugin_contract_test",
+        "mirage_glm_moe_dsa_attention_output_plugin_contract_test",
+        "mirage_glm_moe_dsa_dense_ffn_plugin_contract_test",
+        "mirage_glm_moe_dsa_indexer_select_plugin_contract_test",
+        "mirage_glm_moe_dsa_lm_head_plugin_contract_test",
+        "mirage_deepgemm_aot_routed_contract_test",
+        "mirage_deepgemm_aot_routed_receipt_test",
+        "mirage_deepgemm_aot_routed_executor_test",
+        "mirage_deepgemm_aot_routed_backend_test",
+        "mirage_deepgemm_aot_routed_factory_test",
+        "mirage_glm_moe_dsa_resident_contract_test",
+        "mirage_glm_moe_dsa_shared_executor_test",
+        "mirage_glm_moe_dsa_router_semantics_test",
+        "mirage_glm_moe_dsa_resident_plugin_contract_test",
+        "mirage_glm_moe_dsa_shared_driver_test",
+        "mirage_glm_moe_dsa_shared_fixture_test",
+        "mirage_glm_moe_dsa_router_comparison_test",
+        "mirage_glm_moe_dsa_resident_cuda_test",
+        "mirage_glm53_bridge_plan_extraction_test",
+        "mirage_glm53_layer3_bridge_runtime_test",
+        "mirage_glm53_native_bridge_cli_test",
+        "mirage_glm_moe_dsa_prefix3_probe_test",
+        "mirage_glm_moe_dsa_prefix3_routed_workspace_probe_test",
+        "mirage_glm_moe_dsa_layer0_state_probe_test",
+        "mirage_glm_moe_dsa_layer0_intermediate_probe_test",
+        "mirage_glm_moe_dsa_layer0_producer_negative_test",
+        "mirage_glm_moe_dsa_layer0_producer_negative_adversarial_test"
+      ]
+    }
+  },
+  "w13_receipt_sha256": "264a7e48d096fc2dc7aaea03c47391fff32e3c745e568c2979c4832df69b4532",
+  "w2_receipt_sha256": "5a0aa41d15b13b38b6f5c16e26544457b976566e4ee3a74d7fa10506910523eb"
+}

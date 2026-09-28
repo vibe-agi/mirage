@@ -1,0 +1,11 @@
+	linux-vdso.so.1 (0x0000e3fdecece000)
+	libcuda.so.1 => /lib/aarch64-linux-gnu/libcuda.so.1 (0x0000e3fde71b0000)
+	libstdc++.so.6 => /lib/aarch64-linux-gnu/libstdc++.so.6 (0x0000e3fde6f20000)
+	libgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000e3fde6ee0000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000e3fde6d20000)
+	/lib/ld-linux-aarch64.so.1 (0x0000e3fdece80000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000e3fde6c70000)
+	libdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000e3fde6c40000)
+	librt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000e3fde6c10000)
+	libpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000e3fde6be0000)
+accepted: /build/c2-t2-memcheck

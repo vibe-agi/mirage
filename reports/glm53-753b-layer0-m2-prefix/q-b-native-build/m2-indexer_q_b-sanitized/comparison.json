@@ -1,0 +1,42 @@
+{
+  "comparisons": {
+    "index_q": {
+      "all_finite": true,
+      "bitwise_equal": true,
+      "cosine_similarity": 1.0,
+      "gate_passed": true,
+      "max_abs": 0.0,
+      "normalized_rmse": 0.0
+    },
+    "input_fp8": {
+      "bitwise_equal": true,
+      "gate_passed": true
+    },
+    "input_scale": {
+      "bitwise_equal": true,
+      "gate_passed": true
+    }
+  },
+  "gates": {
+    "complete_64_byte_scale_exact": true,
+    "q_all_finite": true,
+    "q_bitwise_equality_required": true,
+    "quantized_input_byte_exact": true
+  },
+  "numerical_gate_passed": true,
+  "raw_artifacts": {
+    "index_q": {
+      "bytes": 16384,
+      "sha256": "26821289e272fb68a8073fc63073dbd462780fb05008f95da2c9f1a0112985e8"
+    },
+    "input_fp8": {
+      "bytes": 4096,
+      "sha256": "7341633a14eecaf260e037e628d9c02ff60e9cc9b06b5972671710d14b8127ae"
+    },
+    "input_scale": {
+      "bytes": 64,
+      "sha256": "3602d088a251f914d02eab53dcfe7c982e2299e904528f411280dc980657c338"
+    }
+  },
+  "result_sha256": "f68dfbc339e4f964fcae22146e11971a846d7a715cfd288d2da7328fce72667f"
+}

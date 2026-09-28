@@ -1,0 +1,103 @@
+{
+  "allocation_modes": [
+    "guarded",
+    "exact"
+  ],
+  "capacity": 2,
+  "case": "c2-t2",
+  "command": [
+    "/build/sanitized/mirage_glm_moe_dsa_indexer_select_native_probe",
+    "2",
+    "2",
+    "2048"
+  ],
+  "comparison_scope": "causal logits, complete schedule/lengths/table/selected, inactive and tail sentinels",
+  "device_memcheck": false,
+  "expected_outputs_uploaded": false,
+  "full_layer_qualified": false,
+  "input_bytes": 287232,
+  "input_sha256": "17138f917a3ad537d74880e6fa19cfdd9ed21ee1552d9dccc2bdeabe7952e8f1",
+  "instances": 2,
+  "model_runtime_qualified": false,
+  "native_output": {
+    "bytes": 41728,
+    "sha256": "74a0d6cfffe77a8639dfda8362c23ae1774f1bc6b30d2e50705ac1cf738b0233"
+  },
+  "numerical_gate_passed": true,
+  "plugin_launches": 200,
+  "position": 2048,
+  "probe_sha256": "e5de5f6bc9477072bc50748ec725676096ad84da7d8686b878b94b0b2e25569b",
+  "references": {
+    "m1": "68d82b4136345397d9ddb103cfcd076d9d8f4c6932e79a951067c2fd3b7ddb8f",
+    "m2": [
+      "ac30d61f5a5bc7cf163b1d6ed6082406f240c7f547ebad3da4c5a7ac6941a515",
+      "c8c7799857b58019b2ff3845cdd730b483018eb0728cb58f60e64f5f21de45de"
+    ]
+  },
+  "regions": {
+    "block_table": {
+      "bitwise_equal": true,
+      "bytes": 132,
+      "offset": 25008,
+      "sha256": "095f3c52fb992a24a2f78459c5215ddac4069c7af43530d5cf6e3e32eadf9b61"
+    },
+    "lengths": {
+      "bitwise_equal": true,
+      "bytes": 8,
+      "offset": 25000,
+      "sha256": "36bc49238e7215ff6ac8e0a100fec7a511924ad0bb11ef95f880165f7e88b03d"
+    },
+    "logits_row_0": {
+      "bitwise_equal": true,
+      "bytes": 8196,
+      "offset": 0,
+      "sha256": "101db94d4066d87180fa6d540d9dff766fc36e85023b1b3c764cb0d573bb8617"
+    },
+    "logits_row_1": {
+      "bitwise_equal": true,
+      "bytes": 8200,
+      "offset": 9216,
+      "sha256": "ec7a8518a2016cefa024ba60ad3ef97a0b47df3e8899e91c764980d8f449faac"
+    },
+    "schedule": {
+      "bitwise_equal": true,
+      "bytes": 392,
+      "offset": 24608,
+      "sha256": "61b57700db6e6a87d4fc59e0fef6bce0f52fc75fdbdd1e893698b328dd510437"
+    },
+    "selected_positions": {
+      "bitwise_equal": true,
+      "bytes": 16384,
+      "offset": 25344,
+      "sha256": "29c126287ec6d7e1813e38921405e64aafcb641404323a7df66b61784cca43c7"
+    },
+    "workspace_tail": {
+      "bitwise_equal": true,
+      "bytes": 204,
+      "offset": 25140,
+      "sha256": "7700c66c47a12269914bb0912470d4b862450f187c46d5054b175906a0c19a23"
+    }
+  },
+  "returncode": 0,
+  "schema_version": 1,
+  "source_sha256": {
+    "runtime/backends/deepgemm_aot/tools/aot_freeze_support.py": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+    "runtime/backends/glm_moe_dsa_resident/indexer_select/CMakeLists.txt": "fdbb93a4aff84bf35585bcbc890f129fee91f114bf64ffd4f040d4c8226ef988",
+    "runtime/backends/glm_moe_dsa_resident/indexer_select/cuda/metadata.cu": "699e40079dbf09d280fb623229009d65b1bd263a78a5f5fd74dfa7f9aba7b236",
+    "runtime/backends/glm_moe_dsa_resident/indexer_select/include/mirage/backends/glm_moe_dsa_resident/indexer_select_plugin.hpp": "2ca18d9aefa471e84ed0e45475e8adb342eb8b2baee963cbe86e32fbe24de3b6",
+    "runtime/backends/glm_moe_dsa_resident/indexer_select/src/plugin.cpp": "2c63186396771085682971ff52353347c3cb584f9316891cd890dc47915dcb25",
+    "runtime/backends/glm_moe_dsa_resident/indexer_select/tools/admit_cubin.py": "c341f4ffe102b2fa9c6c3a1f20f02f1c66e539c9c317f9fd200566a73d2c4dd7",
+    "runtime/backends/glm_moe_dsa_resident/indexer_select/tools/native_probe.cpp": "f377ef55c07ebbb69c46648aec29f2529bc018efd392a8203ec69bfd570dbfce",
+    "runtime/backends/glm_moe_dsa_resident/indexer_select/tools/verify_m2_probe.py": "bb937eddee14bfbc99bbd25cb91a1d95702b031987bdf75b0c8f6cf14e760ff0",
+    "runtime/experiments/glm_moe_dsa/full_generation_reference/capture.py": "996652f989c7281dd77f7c74081808cea7cc537a0d552ab36c85962208dd5465",
+    "runtime/experiments/glm_moe_dsa/indexer_topk_probe/support.py": "0d151bdd48c096e52084d8ff4a4b4d59b028b860fafca1f71720add44c000ab1",
+    "src/mirage/io_reader.py": "aed58d6107ef2cc52c7bf9cdab41567f36b472268ee543f3b5bcd8c8d5461749"
+  },
+  "status": "accepted",
+  "stream_execution": "alternating synchronized",
+  "streams": 2,
+  "tokens": 2,
+  "uncompared_scope": "active TopK rowstate and active-row noncausal logits padding; full raw retained",
+  "uncompared_workspace_bytes": 8212,
+  "workspace_bytes": 25344
+}

@@ -1,0 +1,24 @@
+MIRAGE_MLA_LAUNCH name=_ZN10flashinfer16sparse_mla_sm12031sparse_mla_decode_dsv3_2_kernelIL9ModelType2ELi64ELi2048ELi64EEEvPK13__nv_bfloat16PKhPKiPS3_PfS9_iiifm grid=2,4,32 block=288,1,1 shared=98608 stream=(nil)
+MIRAGE_MLA_PARAM index=0 offset=0 size=8 hex=0000e0640fea0000
+MIRAGE_MLA_PARAM index=1 offset=8 size=8 hex=00005e3c03000000
+MIRAGE_MLA_PARAM index=2 offset=16 size=8 hex=00821f640fea0000
+MIRAGE_MLA_PARAM index=3 offset=24 size=8 hex=000000650fea0000
+MIRAGE_MLA_PARAM index=4 offset=32 size=8 hex=000040650fea0000
+MIRAGE_MLA_PARAM index=5 offset=40 size=8 hex=000e003303000000
+MIRAGE_MLA_PARAM index=6 offset=48 size=4 hex=02000000
+MIRAGE_MLA_PARAM index=7 offset=52 size=4 hex=20000000
+MIRAGE_MLA_PARAM index=8 offset=56 size=4 hex=06000000
+MIRAGE_MLA_PARAM index=9 offset=60 size=4 hex=0000803d
+MIRAGE_MLA_PARAM index=10 offset=64 size=8 hex=00a4000000000000
+MIRAGE_MLA_ABI valid=1 parameters=11
+MIRAGE_MLA_RETURN status=0
+MIRAGE_MLA_LAUNCH name=_ZN10flashinfer16sparse_mla_sm12035sparse_mla_decode_dsv4_merge_kernelILi64ELi512ELi64ELi8EEEvPK13__nv_bfloat16PKfPS2_PfS6_ii grid=2,64,1 block=64,1,1 shared=128 stream=(nil)
+MIRAGE_MLA_PARAM index=0 offset=0 size=8 hex=000000650fea0000
+MIRAGE_MLA_PARAM index=1 offset=8 size=8 hex=000040650fea0000
+MIRAGE_MLA_PARAM index=2 offset=16 size=8 hex=0040e2640fea0000
+MIRAGE_MLA_PARAM index=3 offset=24 size=8 hex=000a003303000000
+MIRAGE_MLA_PARAM index=4 offset=32 size=8 hex=0000000000000000
+MIRAGE_MLA_PARAM index=5 offset=40 size=4 hex=02000000
+MIRAGE_MLA_PARAM index=6 offset=44 size=4 hex=20000000
+MIRAGE_MLA_ABI valid=1 parameters=7
+MIRAGE_MLA_RETURN status=0

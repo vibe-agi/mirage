@@ -1,0 +1,241 @@
+{
+  "build_sha256": "c9bfb1312a3e626dadeefa2384e8fc94dd68fd80388c595b1fd75b1d2b09c9e8",
+  "completed": true,
+  "concurrent_probe_qualified": false,
+  "full_memory_ledger_qualified": false,
+  "full_model_qualified": false,
+  "full_online_purity_trace_qualified": false,
+  "gate_source_sha256": "7d9f5ab8e5db4ada8fca6cd6ffb637f15a7e90d2ad8c0570d8b0ad8cf9be1389",
+  "kind": "main-real-package-layer0-state-gate",
+  "model_index_sha256": "7a46f36fa0e301e01cdd040be5172e744e469474040abc5c0e5f8422419fb2c5",
+  "nonzero_positions_qualified": false,
+  "offline_helper_only_transition": [
+    "614829fda3288c179183ea997c7c3f4759716987c67681bfe72e7e233e91885b",
+    "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380"
+  ],
+  "only_uploaded_inputs": {
+    "position": 0,
+    "token_id": 42
+  },
+  "p6_complete": false,
+  "plan_sha256": "16105dc933667b84cc36a1ff348f2f99f79f0a4e6187db4f9c1ddcc159aac6e6",
+  "position0_internal_state_qualified": true,
+  "previous_public_gate_sha256": "509f3cb98c0ade38d7d0c9d3ddeec43c5052836d308c2765e51e05003f8d605e",
+  "reference_tensors_uploaded": false,
+  "rows": [
+    {
+      "binary_sha256": "944f5b2b92c0fe2426a198c66667365a508739d47e0044e5da0fd644be5c297d",
+      "bytes": 322056,
+      "command": [
+        "/candidate/build-complete/release/experiments/glm_moe_dsa/layer0_runtime/mirage_glm_moe_dsa_layer0_native",
+        "/work/prefix0-layer0-workspaces/activation.json"
+      ],
+      "lifecycle": true,
+      "memcheck": false,
+      "mode": "release",
+      "observed": false,
+      "passed": true,
+      "public_outputs_byte_exact": true,
+      "returncode": 0,
+      "sha256": "d6e2734f01ac0614c1963fbb631740262c14e08f7f0fb294f0b6a60a01b85209",
+      "state_comparisons": {}
+    },
+    {
+      "binary_sha256": "9bcca05b1ac3d03275133db4bfb9a5ee783459c09aca3aa9835bd055da482eb4",
+      "bytes": 322056,
+      "command": [
+        "/candidate/build-complete/sanitized/experiments/glm_moe_dsa/layer0_runtime/mirage_glm_moe_dsa_layer0_native",
+        "/work/prefix0-layer0-workspaces/activation.json"
+      ],
+      "lifecycle": true,
+      "memcheck": false,
+      "mode": "sanitized",
+      "observed": false,
+      "passed": true,
+      "public_outputs_byte_exact": true,
+      "returncode": 0,
+      "sha256": "d6e2734f01ac0614c1963fbb631740262c14e08f7f0fb294f0b6a60a01b85209",
+      "state_comparisons": {}
+    },
+    {
+      "binary_sha256": "d71d0b5f78f0ab12695f0868fe4b26e9e7ac0276fe611e3c2ba6afa2d052926c",
+      "bytes": 467976,
+      "command": [
+        "/candidate/build-complete/release/experiments/glm_moe_dsa/layer0_runtime/mirage_glm_moe_dsa_layer0_state_probe",
+        "/work/prefix0-layer0-workspaces/activation.json"
+      ],
+      "lifecycle": true,
+      "memcheck": false,
+      "mode": "release",
+      "observed": true,
+      "passed": true,
+      "public_outputs_byte_exact": true,
+      "returncode": 0,
+      "sha256": "4e6b99e6ebaf06fef7e7fe92d7934504486e18ea746fae2c2c46ab2ab3061e1e",
+      "state_comparisons": {
+        "hidden": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+          "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1"
+        },
+        "input_hidden": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+          "sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e"
+        },
+        "model.layers.0.self_attn.attn": {
+          "byte_exact": true,
+          "bytes": 83968,
+          "expected_sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+          "sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248"
+        },
+        "model.layers.0.self_attn.indexer.k_cache": {
+          "byte_exact": true,
+          "bytes": 16896,
+          "expected_sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+          "sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c"
+        },
+        "residual": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+          "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb"
+        },
+        "topk": {
+          "byte_exact": true,
+          "bytes": 8192,
+          "expected_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+          "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005"
+        }
+      }
+    },
+    {
+      "binary_sha256": "b2f3e12854fe7a207e598d1d5971c7c31e1c19e4a195ea496740977021ae5637",
+      "bytes": 467976,
+      "command": [
+        "/candidate/build-complete/sanitized/experiments/glm_moe_dsa/layer0_runtime/mirage_glm_moe_dsa_layer0_state_probe",
+        "/work/prefix0-layer0-workspaces/activation.json"
+      ],
+      "lifecycle": true,
+      "memcheck": false,
+      "mode": "sanitized",
+      "observed": true,
+      "passed": true,
+      "public_outputs_byte_exact": true,
+      "returncode": 0,
+      "sha256": "4e6b99e6ebaf06fef7e7fe92d7934504486e18ea746fae2c2c46ab2ab3061e1e",
+      "state_comparisons": {
+        "hidden": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+          "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1"
+        },
+        "input_hidden": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+          "sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e"
+        },
+        "model.layers.0.self_attn.attn": {
+          "byte_exact": true,
+          "bytes": 83968,
+          "expected_sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+          "sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248"
+        },
+        "model.layers.0.self_attn.indexer.k_cache": {
+          "byte_exact": true,
+          "bytes": 16896,
+          "expected_sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+          "sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c"
+        },
+        "residual": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+          "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb"
+        },
+        "topk": {
+          "byte_exact": true,
+          "bytes": 8192,
+          "expected_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+          "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005"
+        }
+      }
+    },
+    {
+      "binary_sha256": "d71d0b5f78f0ab12695f0868fe4b26e9e7ac0276fe611e3c2ba6afa2d052926c",
+      "bytes": 467976,
+      "command": [
+        "/old-sanitizer/compute-sanitizer",
+        "--tool",
+        "memcheck",
+        "--padding",
+        "128",
+        "--leak-check",
+        "full",
+        "--error-exitcode",
+        "99",
+        "--log-file",
+        "/candidate/native-gate/release-observed-memcheck/memcheck.log",
+        "/candidate/build-complete/release/experiments/glm_moe_dsa/layer0_runtime/mirage_glm_moe_dsa_layer0_state_probe",
+        "/work/prefix0-layer0-workspaces/activation.json"
+      ],
+      "lifecycle": true,
+      "memcheck": true,
+      "memcheck_log_sha256": "be43266a7d902f3876c503fc344bb7ca8b0dc750da7ca06ce64389b6b8a019db",
+      "mode": "release",
+      "observed": true,
+      "passed": true,
+      "public_outputs_byte_exact": true,
+      "returncode": 0,
+      "sha256": "4e6b99e6ebaf06fef7e7fe92d7934504486e18ea746fae2c2c46ab2ab3061e1e",
+      "state_comparisons": {
+        "hidden": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1",
+          "sha256": "6fd60f36bf060a29be86f8952035c9418b45e483d5650a1b86be31b0900389b1"
+        },
+        "input_hidden": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e",
+          "sha256": "cce5c62f763c04cdc16d762a1f0cf8f0d20dcbcb1622c3fc3787681e2821a98e"
+        },
+        "model.layers.0.self_attn.attn": {
+          "byte_exact": true,
+          "bytes": 83968,
+          "expected_sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248",
+          "sha256": "730e70efc90d4f63ac7451ff1a82029d2aa849019b2502ab8534bc77859f6248"
+        },
+        "model.layers.0.self_attn.indexer.k_cache": {
+          "byte_exact": true,
+          "bytes": 16896,
+          "expected_sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c",
+          "sha256": "779d801f0b509a90e4c562e7c5d83077c3bf6687b08be6192529bf0130c2457c"
+        },
+        "residual": {
+          "byte_exact": true,
+          "bytes": 12288,
+          "expected_sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb",
+          "sha256": "83d549b5c24744acae75d14bcc69c43ea4aded82869c71225d55c00f159573bb"
+        },
+        "topk": {
+          "byte_exact": true,
+          "bytes": 8192,
+          "expected_sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005",
+          "sha256": "5ac016058df4d721ed2c7d636c198e66a20def64f582181c9b0ff2067c908005"
+        }
+      },
+      "zero_device_errors_and_leaks": true
+    }
+  ],
+  "same_numerical_profile": true,
+  "schema_version": 1,
+  "scope": "single sequential caller; four complete position0 steps per process; prefix head diagnostic only",
+  "state_reference_sha256": "fa85755002e3b3176e890f4f8f42faffb29ed84ab6df8cdb16e4e595de77fdb8",
+  "worker_reference_sha256": "52c23f08dc5d8b8cd3abb5f62e305eb709a33297c6080b694ed65e4074c38b64"
+}

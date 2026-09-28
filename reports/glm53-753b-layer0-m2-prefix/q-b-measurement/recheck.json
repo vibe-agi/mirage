@@ -1,0 +1,511 @@
+{
+  "aot_accepted": false,
+  "complete_frozen_profile_sha256": "c5aac5895b146506c72240ea8a467a283fdd7be98a062806ecd370ff5a82a9d1",
+  "full_layer_accepted": false,
+  "gpu_execution": false,
+  "native_parity_accepted": false,
+  "pairs": [
+    {
+      "all_generated_sources_exact": true,
+      "cubins": [
+        {
+          "a_sha256": "47527b74ba4ccf8373d63cf26d19228ea5c4684e95779729ae5aaccae90d450e",
+          "b_sha256": "2d9611607832c2f10a23b8ca87be6c4f212a4f86c79babeadaa74ad6692d9966",
+          "byte_exact": false,
+          "different_byte_count": 176,
+          "equal_after_string_table_local_name_normalization": true,
+          "file": "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cubin"
+        },
+        {
+          "a_sha256": "f98f835c0a53ef6608eea064752f7053ec6f1567bdf69955c3dab49ded537dde",
+          "b_sha256": "347f5bd196ca5706020d3a67c07aa74049710e6643d5503a72aef11b548ff6fa",
+          "byte_exact": false,
+          "different_byte_count": 176,
+          "equal_after_string_table_local_name_normalization": true,
+          "file": "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cubin"
+        },
+        {
+          "a_sha256": "64060b2e79040ab2df2b5c9006cf40aedc5bacc27ddc283acdfe14fd5662cfd7",
+          "b_sha256": "64060b2e79040ab2df2b5c9006cf40aedc5bacc27ddc283acdfe14fd5662cfd7",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cubin"
+        },
+        {
+          "a_sha256": "f09c1ce44ff63c3c1020801b19bb0f539f806ed333a35e82ab7b3f578206939d",
+          "b_sha256": "f09c1ce44ff63c3c1020801b19bb0f539f806ed333a35e82ab7b3f578206939d",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cubin"
+        },
+        {
+          "a_sha256": "27d51bc46c6c61e1df90bca89bc477c2d03a6d6968ea12371601c28dd0161754",
+          "b_sha256": "27d51bc46c6c61e1df90bca89bc477c2d03a6d6968ea12371601c28dd0161754",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cubin"
+        },
+        {
+          "a_sha256": "50624c963cbc235b18dbc34ace4af5bb92f68d3462d353b64284c7f16a4cde88",
+          "b_sha256": "50624c963cbc235b18dbc34ace4af5bb92f68d3462d353b64284c7f16a4cde88",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cubin"
+        },
+        {
+          "a_sha256": "609446360598e512685790c879af3665a94ec04d07192f1d483e4063ece316d5",
+          "b_sha256": "609446360598e512685790c879af3665a94ec04d07192f1d483e4063ece316d5",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cubin"
+        }
+      ],
+      "declared_weight_provenance_exact": true,
+      "operation": "q_b",
+      "retained_raw_byte_exact": true
+    },
+    {
+      "all_generated_sources_exact": true,
+      "cubins": [
+        {
+          "a_sha256": "dbedc143d6c93900f0b22e26391d8a4d473e9893d695ba3f5b4b0d257e3f2a0c",
+          "b_sha256": "f5ccfc7413c12ed31bc3d0ada54659c3244e613926d3af7b51a65bd1e627ac76",
+          "byte_exact": false,
+          "different_byte_count": 176,
+          "equal_after_string_table_local_name_normalization": true,
+          "file": "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cubin"
+        },
+        {
+          "a_sha256": "b386db8d0bc21fe62d9036730019f47e6ddb5ae9501514de40b4484a326d3de1",
+          "b_sha256": "e7f5388cbd665348b467589c5306c1a4641d6e9f9627d563290478979d27b1ed",
+          "byte_exact": false,
+          "different_byte_count": 176,
+          "equal_after_string_table_local_name_normalization": true,
+          "file": "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cubin"
+        },
+        {
+          "a_sha256": "64060b2e79040ab2df2b5c9006cf40aedc5bacc27ddc283acdfe14fd5662cfd7",
+          "b_sha256": "64060b2e79040ab2df2b5c9006cf40aedc5bacc27ddc283acdfe14fd5662cfd7",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cubin"
+        },
+        {
+          "a_sha256": "f09c1ce44ff63c3c1020801b19bb0f539f806ed333a35e82ab7b3f578206939d",
+          "b_sha256": "f09c1ce44ff63c3c1020801b19bb0f539f806ed333a35e82ab7b3f578206939d",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cubin"
+        },
+        {
+          "a_sha256": "27d51bc46c6c61e1df90bca89bc477c2d03a6d6968ea12371601c28dd0161754",
+          "b_sha256": "27d51bc46c6c61e1df90bca89bc477c2d03a6d6968ea12371601c28dd0161754",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cubin"
+        },
+        {
+          "a_sha256": "50624c963cbc235b18dbc34ace4af5bb92f68d3462d353b64284c7f16a4cde88",
+          "b_sha256": "50624c963cbc235b18dbc34ace4af5bb92f68d3462d353b64284c7f16a4cde88",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cubin"
+        },
+        {
+          "a_sha256": "609446360598e512685790c879af3665a94ec04d07192f1d483e4063ece316d5",
+          "b_sha256": "609446360598e512685790c879af3665a94ec04d07192f1d483e4063ece316d5",
+          "byte_exact": true,
+          "different_byte_count": 0,
+          "file": "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cubin"
+        }
+      ],
+      "declared_weight_provenance_exact": true,
+      "operation": "indexer_q_b",
+      "retained_raw_byte_exact": true
+    }
+  ],
+  "pending": [
+    "AOT freeze and local-symbol binding/Driver ABI qualification",
+    "native Plugin numerical parity and memory-safety execution",
+    "original Norm receipts and vendor trees are not rehashed here; their frozen bindings/manifests are checked",
+    "any omitted weight bytes are listed per run as pending_local_weight_rehash"
+  ],
+  "performance_claim": false,
+  "runner_sha256": "37d7880dbc0afcdbfb0c4e48e2be350055a8cce415cb1199bdd8956944a24142",
+  "runs": [
+    {
+      "api_shape_mnk": [
+        2,
+        16384,
+        2048
+      ],
+      "candidate_tma_scale_bytes": 64,
+      "cd_tma_extent_is_not_an_allocation_size": true,
+      "effective_shape_mnk": [
+        16384,
+        2,
+        2048
+      ],
+      "file_sha256": {
+        "candidate_input_scale.bin": "3602d088a251f914d02eab53dcfe7c982e2299e904528f411280dc980657c338",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cu": "f616c4147d8e64a58f16894379e850901758c497f108287c8bb0032517207f86",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cubin": "47527b74ba4ccf8373d63cf26d19228ea5c4684e95779729ae5aaccae90d450e",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cu": "f29fe3e509851e49527e653c2b735995bf56a3d41e65d3bf02e7d7aaab614eaf",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cubin": "f98f835c0a53ef6608eea064752f7053ec6f1567bdf69955c3dab49ded537dde",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cu": "2e744da3a4f73df8511e848ecbec9107489f56d93c4e68963df71a2b7d760bd5",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cubin": "64060b2e79040ab2df2b5c9006cf40aedc5bacc27ddc283acdfe14fd5662cfd7",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cu": "ce3e55f9315796dec5ad2a8e14c8b87e9cff28106d9b1e71406e983acd4fdc37",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cubin": "f09c1ce44ff63c3c1020801b19bb0f539f806ed333a35e82ab7b3f578206939d",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cu": "1f266bcebe38ece9c321792b601893738dc9417e8b954f5610a2b21f7ea24b8b",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cubin": "27d51bc46c6c61e1df90bca89bc477c2d03a6d6968ea12371601c28dd0161754",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cu": "2829c3d867f4fbf795c2650e75186bcdf0763623e02175c6a897fb2c50f238b5",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cubin": "50624c963cbc235b18dbc34ace4af5bb92f68d3462d353b64284c7f16a4cde88",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cu": "3fc4ea8575226d5cae0ebf4a3678ced6af60e2659e3a02197612e3437500ae5d",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cubin": "609446360598e512685790c879af3665a94ec04d07192f1d483e4063ece316d5",
+        "input_fp8.bin": "7341633a14eecaf260e037e628d9c02ff60e9cc9b06b5972671710d14b8127ae",
+        "normalized_q_c.bin": "3a1a798aca59ffcc01b66c6b1b07fd9ea20b5083420a5b105f606395f2c5e12e",
+        "oracle_input_scale.bin": "2ff2f122c6d58f6d980306474d6488328d1c66d995ecb99c3323316dddee77e6",
+        "q_nope.bin": "5d96be6c87f098491eff696c5558aad9fb3b8bf8a96ade9c4df2c289320cb702",
+        "q_output.bin": "63df3dc1950d61ea9d5a7d7e2e4be302ba8a03c5068b1b1d221e3330a93c4372",
+        "q_pe.bin": "5be2c56ba004268d94e78f8bb305a2427acaf7be9bbd6ed3a9aa4c4013fca1fd",
+        "worker.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "worker.stdout.log": "85280bab85259f66ab89e15541d67e288eda62d5640546b9b5a0448ebef7197c"
+      },
+      "launches": [
+        {
+          "block": [
+            384,
+            1,
+            1
+          ],
+          "cluster": 1,
+          "grid": [
+            48,
+            1,
+            1
+          ],
+          "pdl": false,
+          "shared_memory_bytes": 98816,
+          "stream_id": 0
+        }
+      ],
+      "locally_rehashed_raw_roles": [
+        "candidate_input_scale",
+        "input_fp8",
+        "normalized_q_c",
+        "oracle_input_scale",
+        "q_nope",
+        "q_output",
+        "q_pe"
+      ],
+      "name": "q_b-a",
+      "oracle_scale_span_bytes": 56,
+      "output_bytes": 65536,
+      "pending_local_weight_rehash": [
+        "weight",
+        "weight_scale"
+      ],
+      "receipt_sha256": "c9c39ab39f39df468a645a6ff52983bacc4f0e0165b761704e0f755341913f39",
+      "source_sha256": {
+        "runtime/backends/deepgemm_aot/tools/aot_freeze_support.py": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "runtime/experiments/glm_moe_dsa/layer_forward_probe.py": "7877d9dcb5812f0b1fff82bf29c293376ee4a660cd0b142ad98109b28a45d073",
+        "runtime/experiments/glm_moe_dsa/layer_load_probe.py": "8236dec469467d5c10276874c898970a03b98c75923b68f8ae5926f4ee80d365",
+        "runtime/experiments/glm_moe_dsa/q_b_probe.py": "8c30abf46f57fd5d23e312903065ab4c4a07a83de649156436491cafed34298f",
+        "runtime/experiments/glm_moe_dsa/qkv_a_probe.py": "a4431523cef9f999d63e0b6fc0ee5f84be176cc5b63c3431e5b642f9b868de8f",
+        "runtime/experiments/glm_moe_dsa/reference_profile.py": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245",
+        "runtime/experiments/glm_moe_dsa/verify_resident_operand_oracle.py": "a7813b2f694539b9c32817ae3be11bef5baf90f689595aab60ec8872e60bac49"
+      },
+      "split_k": 1,
+      "tma_descriptor_extent_bytes": [
+        33554432,
+        4096,
+        262144,
+        64,
+        536870912
+      ],
+      "worker_sha256": "972f92d9d736bc721e572b9e2bb09f6c3d469eea9de6aaa18687a553a1cf85b3",
+      "workspace_bytes": 0
+    },
+    {
+      "api_shape_mnk": [
+        2,
+        16384,
+        2048
+      ],
+      "candidate_tma_scale_bytes": 64,
+      "cd_tma_extent_is_not_an_allocation_size": true,
+      "effective_shape_mnk": [
+        16384,
+        2,
+        2048
+      ],
+      "file_sha256": {
+        "candidate_input_scale.bin": "3602d088a251f914d02eab53dcfe7c982e2299e904528f411280dc980657c338",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cu": "f616c4147d8e64a58f16894379e850901758c497f108287c8bb0032517207f86",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cubin": "2d9611607832c2f10a23b8ca87be6c4f212a4f86c79babeadaa74ad6692d9966",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cu": "f29fe3e509851e49527e653c2b735995bf56a3d41e65d3bf02e7d7aaab614eaf",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cubin": "347f5bd196ca5706020d3a67c07aa74049710e6643d5503a72aef11b548ff6fa",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cu": "2e744da3a4f73df8511e848ecbec9107489f56d93c4e68963df71a2b7d760bd5",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cubin": "64060b2e79040ab2df2b5c9006cf40aedc5bacc27ddc283acdfe14fd5662cfd7",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cu": "ce3e55f9315796dec5ad2a8e14c8b87e9cff28106d9b1e71406e983acd4fdc37",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cubin": "f09c1ce44ff63c3c1020801b19bb0f539f806ed333a35e82ab7b3f578206939d",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cu": "1f266bcebe38ece9c321792b601893738dc9417e8b954f5610a2b21f7ea24b8b",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cubin": "27d51bc46c6c61e1df90bca89bc477c2d03a6d6968ea12371601c28dd0161754",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cu": "2829c3d867f4fbf795c2650e75186bcdf0763623e02175c6a897fb2c50f238b5",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cubin": "50624c963cbc235b18dbc34ace4af5bb92f68d3462d353b64284c7f16a4cde88",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cu": "3fc4ea8575226d5cae0ebf4a3678ced6af60e2659e3a02197612e3437500ae5d",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cubin": "609446360598e512685790c879af3665a94ec04d07192f1d483e4063ece316d5",
+        "input_fp8.bin": "7341633a14eecaf260e037e628d9c02ff60e9cc9b06b5972671710d14b8127ae",
+        "normalized_q_c.bin": "3a1a798aca59ffcc01b66c6b1b07fd9ea20b5083420a5b105f606395f2c5e12e",
+        "oracle_input_scale.bin": "2ff2f122c6d58f6d980306474d6488328d1c66d995ecb99c3323316dddee77e6",
+        "q_nope.bin": "5d96be6c87f098491eff696c5558aad9fb3b8bf8a96ade9c4df2c289320cb702",
+        "q_output.bin": "63df3dc1950d61ea9d5a7d7e2e4be302ba8a03c5068b1b1d221e3330a93c4372",
+        "q_pe.bin": "5be2c56ba004268d94e78f8bb305a2427acaf7be9bbd6ed3a9aa4c4013fca1fd",
+        "worker.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "worker.stdout.log": "fa3d178f346df33dfbcb05a3774dd2bc04a6138ee42f4d836dfafd6c2f0c351f"
+      },
+      "launches": [
+        {
+          "block": [
+            384,
+            1,
+            1
+          ],
+          "cluster": 1,
+          "grid": [
+            48,
+            1,
+            1
+          ],
+          "pdl": false,
+          "shared_memory_bytes": 98816,
+          "stream_id": 0
+        }
+      ],
+      "locally_rehashed_raw_roles": [
+        "candidate_input_scale",
+        "input_fp8",
+        "normalized_q_c",
+        "oracle_input_scale",
+        "q_nope",
+        "q_output",
+        "q_pe"
+      ],
+      "name": "q_b-b",
+      "oracle_scale_span_bytes": 56,
+      "output_bytes": 65536,
+      "pending_local_weight_rehash": [
+        "weight",
+        "weight_scale"
+      ],
+      "receipt_sha256": "bda15c6c424e22b29a80fa2c67ecba3b0286d09d51a433f3ebc7672d090316cb",
+      "source_sha256": {
+        "runtime/backends/deepgemm_aot/tools/aot_freeze_support.py": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "runtime/experiments/glm_moe_dsa/layer_forward_probe.py": "7877d9dcb5812f0b1fff82bf29c293376ee4a660cd0b142ad98109b28a45d073",
+        "runtime/experiments/glm_moe_dsa/layer_load_probe.py": "8236dec469467d5c10276874c898970a03b98c75923b68f8ae5926f4ee80d365",
+        "runtime/experiments/glm_moe_dsa/q_b_probe.py": "8c30abf46f57fd5d23e312903065ab4c4a07a83de649156436491cafed34298f",
+        "runtime/experiments/glm_moe_dsa/qkv_a_probe.py": "a4431523cef9f999d63e0b6fc0ee5f84be176cc5b63c3431e5b642f9b868de8f",
+        "runtime/experiments/glm_moe_dsa/reference_profile.py": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245",
+        "runtime/experiments/glm_moe_dsa/verify_resident_operand_oracle.py": "a7813b2f694539b9c32817ae3be11bef5baf90f689595aab60ec8872e60bac49"
+      },
+      "split_k": 1,
+      "tma_descriptor_extent_bytes": [
+        33554432,
+        4096,
+        262144,
+        64,
+        536870912
+      ],
+      "worker_sha256": "03c176fbd0775f49b1c9d9e92c8b444c4ede1d0fc1eef634e39f9fc88ac1bd0c",
+      "workspace_bytes": 0
+    },
+    {
+      "api_shape_mnk": [
+        2,
+        4096,
+        2048
+      ],
+      "candidate_tma_scale_bytes": 64,
+      "cd_tma_extent_is_not_an_allocation_size": true,
+      "effective_shape_mnk": [
+        4096,
+        2,
+        2048
+      ],
+      "file_sha256": {
+        "candidate_input_scale.bin": "3602d088a251f914d02eab53dcfe7c982e2299e904528f411280dc980657c338",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cu": "f616c4147d8e64a58f16894379e850901758c497f108287c8bb0032517207f86",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cubin": "dbedc143d6c93900f0b22e26391d8a4d473e9893d695ba3f5b4b0d257e3f2a0c",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.elf.txt": "89f298aade46734ec425eb9307dc2c41448d9818d293ae5e59dddc70827236e8",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cu": "f29fe3e509851e49527e653c2b735995bf56a3d41e65d3bf02e7d7aaab614eaf",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cubin": "b386db8d0bc21fe62d9036730019f47e6ddb5ae9501514de40b4484a326d3de1",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cu": "2e744da3a4f73df8511e848ecbec9107489f56d93c4e68963df71a2b7d760bd5",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cubin": "64060b2e79040ab2df2b5c9006cf40aedc5bacc27ddc283acdfe14fd5662cfd7",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cu": "ce3e55f9315796dec5ad2a8e14c8b87e9cff28106d9b1e71406e983acd4fdc37",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cubin": "f09c1ce44ff63c3c1020801b19bb0f539f806ed333a35e82ab7b3f578206939d",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cu": "1f266bcebe38ece9c321792b601893738dc9417e8b954f5610a2b21f7ea24b8b",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cubin": "27d51bc46c6c61e1df90bca89bc477c2d03a6d6968ea12371601c28dd0161754",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cu": "2829c3d867f4fbf795c2650e75186bcdf0763623e02175c6a897fb2c50f238b5",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cubin": "50624c963cbc235b18dbc34ace4af5bb92f68d3462d353b64284c7f16a4cde88",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cu": "3fc4ea8575226d5cae0ebf4a3678ced6af60e2659e3a02197612e3437500ae5d",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cubin": "609446360598e512685790c879af3665a94ec04d07192f1d483e4063ece316d5",
+        "index_q.bin": "26821289e272fb68a8073fc63073dbd462780fb05008f95da2c9f1a0112985e8",
+        "input_fp8.bin": "7341633a14eecaf260e037e628d9c02ff60e9cc9b06b5972671710d14b8127ae",
+        "normalized_q_c.bin": "3a1a798aca59ffcc01b66c6b1b07fd9ea20b5083420a5b105f606395f2c5e12e",
+        "oracle_input_scale.bin": "2ff2f122c6d58f6d980306474d6488328d1c66d995ecb99c3323316dddee77e6",
+        "worker.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "worker.stdout.log": "4e56bfa5f998e0af7934bf21afd693d5e0a19460bcfd32e3600063213e6151e5"
+      },
+      "launches": [
+        {
+          "block": [
+            384,
+            1,
+            1
+          ],
+          "cluster": 1,
+          "grid": [
+            48,
+            1,
+            1
+          ],
+          "pdl": false,
+          "shared_memory_bytes": 98816,
+          "stream_id": 0
+        }
+      ],
+      "locally_rehashed_raw_roles": [
+        "candidate_input_scale",
+        "index_q",
+        "input_fp8",
+        "normalized_q_c",
+        "oracle_input_scale"
+      ],
+      "name": "indexer_q_b-a",
+      "oracle_scale_span_bytes": 56,
+      "output_bytes": 16384,
+      "pending_local_weight_rehash": [
+        "weight",
+        "weight_scale"
+      ],
+      "receipt_sha256": "617da99433b39d2876fea3b78b027b22aba0f107f6c2e2e7b06fc3dac1ae0ede",
+      "source_sha256": {
+        "runtime/backends/deepgemm_aot/tools/aot_freeze_support.py": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "runtime/experiments/glm_moe_dsa/indexer_q_b_probe.py": "0b72b0c3aee41a2a73109e891bf447b16482aef14a05e5e80b7059fb7fb69bdf",
+        "runtime/experiments/glm_moe_dsa/layer_forward_probe.py": "7877d9dcb5812f0b1fff82bf29c293376ee4a660cd0b142ad98109b28a45d073",
+        "runtime/experiments/glm_moe_dsa/layer_load_probe.py": "8236dec469467d5c10276874c898970a03b98c75923b68f8ae5926f4ee80d365",
+        "runtime/experiments/glm_moe_dsa/q_b_probe.py": "8c30abf46f57fd5d23e312903065ab4c4a07a83de649156436491cafed34298f",
+        "runtime/experiments/glm_moe_dsa/qkv_a_probe.py": "a4431523cef9f999d63e0b6fc0ee5f84be176cc5b63c3431e5b642f9b868de8f",
+        "runtime/experiments/glm_moe_dsa/reference_profile.py": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245",
+        "runtime/experiments/glm_moe_dsa/verify_resident_operand_oracle.py": "a7813b2f694539b9c32817ae3be11bef5baf90f689595aab60ec8872e60bac49"
+      },
+      "split_k": 1,
+      "tma_descriptor_extent_bytes": [
+        8388608,
+        4096,
+        65536,
+        64,
+        33554432
+      ],
+      "worker_sha256": "b369c15de449acd58b998d63749edb711ef345b4adee1fb35b4805a33348d049",
+      "workspace_bytes": 0
+    },
+    {
+      "api_shape_mnk": [
+        2,
+        4096,
+        2048
+      ],
+      "candidate_tma_scale_bytes": 64,
+      "cd_tma_extent_is_not_an_allocation_size": true,
+      "effective_shape_mnk": [
+        4096,
+        2,
+        2048
+      ],
+      "file_sha256": {
+        "candidate_input_scale.bin": "3602d088a251f914d02eab53dcfe7c982e2299e904528f411280dc980657c338",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cu": "f616c4147d8e64a58f16894379e850901758c497f108287c8bb0032517207f86",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.cubin": "f5ccfc7413c12ed31bc3d0ada54659c3244e613926d3af7b51a65bd1e627ac76",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.2db2f2425d9f014a15514bae985ef33b/kernel.elf.txt": "14c2cfd60ab9257935a2b245d551960b73ccecb36817c5eaafe9d91579f1d4fe",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cu": "f29fe3e509851e49527e653c2b735995bf56a3d41e65d3bf02e7d7aaab614eaf",
+        "deepgemm-cache/cache/kernel.sm120_fp8_fp4_gemm_1d1d.ce15af134466d1d960033d85b79e9b80/kernel.cubin": "e7f5388cbd665348b467589c5306c1a4641d6e9f9627d563290478979d27b1ed",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cu": "2e744da3a4f73df8511e848ecbec9107489f56d93c4e68963df71a2b7d760bd5",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.0dd7905ca7db63cdf3941b05f492572a/kernel.cubin": "64060b2e79040ab2df2b5c9006cf40aedc5bacc27ddc283acdfe14fd5662cfd7",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cu": "ce3e55f9315796dec5ad2a8e14c8b87e9cff28106d9b1e71406e983acd4fdc37",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.1a30d0b2082c6ea9e8fbbd63e44e710c/kernel.cubin": "f09c1ce44ff63c3c1020801b19bb0f539f806ed333a35e82ab7b3f578206939d",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cu": "1f266bcebe38ece9c321792b601893738dc9417e8b954f5610a2b21f7ea24b8b",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.82685c002cb37fd6a299325b9e2b2050/kernel.cubin": "27d51bc46c6c61e1df90bca89bc477c2d03a6d6968ea12371601c28dd0161754",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cu": "2829c3d867f4fbf795c2650e75186bcdf0763623e02175c6a897fb2c50f238b5",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.979ecce8b8bdbac2bdd06216b0cc779b/kernel.cubin": "50624c963cbc235b18dbc34ace4af5bb92f68d3462d353b64284c7f16a4cde88",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cu": "3fc4ea8575226d5cae0ebf4a3678ced6af60e2659e3a02197612e3437500ae5d",
+        "deepgemm-cache/cache/kernel.transpose_and_pack_fp32_into_ue8m0.a3542582068bdafce799620a085d9caa/kernel.cubin": "609446360598e512685790c879af3665a94ec04d07192f1d483e4063ece316d5",
+        "index_q.bin": "26821289e272fb68a8073fc63073dbd462780fb05008f95da2c9f1a0112985e8",
+        "input_fp8.bin": "7341633a14eecaf260e037e628d9c02ff60e9cc9b06b5972671710d14b8127ae",
+        "normalized_q_c.bin": "3a1a798aca59ffcc01b66c6b1b07fd9ea20b5083420a5b105f606395f2c5e12e",
+        "oracle_input_scale.bin": "2ff2f122c6d58f6d980306474d6488328d1c66d995ecb99c3323316dddee77e6",
+        "worker.stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "worker.stdout.log": "143ccd10eb661a159a731c0f3d9cbfa969eba6d004d5395deac4ecae35e45443"
+      },
+      "launches": [
+        {
+          "block": [
+            384,
+            1,
+            1
+          ],
+          "cluster": 1,
+          "grid": [
+            48,
+            1,
+            1
+          ],
+          "pdl": false,
+          "shared_memory_bytes": 98816,
+          "stream_id": 0
+        }
+      ],
+      "locally_rehashed_raw_roles": [
+        "candidate_input_scale",
+        "index_q",
+        "input_fp8",
+        "normalized_q_c",
+        "oracle_input_scale"
+      ],
+      "name": "indexer_q_b-b",
+      "oracle_scale_span_bytes": 56,
+      "output_bytes": 16384,
+      "pending_local_weight_rehash": [
+        "weight",
+        "weight_scale"
+      ],
+      "receipt_sha256": "2d68934e958bfc0667e8eaed9b6d5da43251666c404c24b4de7015201a95d8b3",
+      "source_sha256": {
+        "runtime/backends/deepgemm_aot/tools/aot_freeze_support.py": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "runtime/experiments/glm_moe_dsa/indexer_q_b_probe.py": "0b72b0c3aee41a2a73109e891bf447b16482aef14a05e5e80b7059fb7fb69bdf",
+        "runtime/experiments/glm_moe_dsa/layer_forward_probe.py": "7877d9dcb5812f0b1fff82bf29c293376ee4a660cd0b142ad98109b28a45d073",
+        "runtime/experiments/glm_moe_dsa/layer_load_probe.py": "8236dec469467d5c10276874c898970a03b98c75923b68f8ae5926f4ee80d365",
+        "runtime/experiments/glm_moe_dsa/q_b_probe.py": "8c30abf46f57fd5d23e312903065ab4c4a07a83de649156436491cafed34298f",
+        "runtime/experiments/glm_moe_dsa/qkv_a_probe.py": "a4431523cef9f999d63e0b6fc0ee5f84be176cc5b63c3431e5b642f9b868de8f",
+        "runtime/experiments/glm_moe_dsa/reference_profile.py": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245",
+        "runtime/experiments/glm_moe_dsa/verify_resident_operand_oracle.py": "a7813b2f694539b9c32817ae3be11bef5baf90f689595aab60ec8872e60bac49"
+      },
+      "split_k": 1,
+      "tma_descriptor_extent_bytes": [
+        8388608,
+        4096,
+        65536,
+        64,
+        33554432
+      ],
+      "worker_sha256": "1f41701c4641ec9c10598d676583c0d5c1284d278a759793f247b2a33881bc66",
+      "workspace_bytes": 0
+    }
+  ],
+  "self_test_rejected": [
+    "candidate padding",
+    "output split",
+    "reported split-K"
+  ],
+  "status": "retained-measurements-rechecked"
+}

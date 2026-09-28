@@ -1,0 +1,101 @@
+{
+  "packages": {
+    "owner_a": {
+      "blocks": 144,
+      "index_sha256": "07cd8ec52321b0abbb91f74fe4d39f396ace1ba7440509b0cfb55209ef91ab6b",
+      "kernel_abi": "glm5-next-fp8-block128-swiglu-w8a8-pilot-v1",
+      "owner": "spark-a",
+      "pack_bytes": 3625058304,
+      "pack_sha256": "83b552162ad5453673f2cd76b033ece8c68ef57f76bfafecbf84da9ecdc082e0",
+      "quantization": {
+        "activation": "dynamic",
+        "format": "e4m3",
+        "method": "fp8",
+        "weight_block_size": [
+          128,
+          128
+        ]
+      },
+      "scope": "expert-layer-pilot",
+      "target_sm": "sm_121",
+      "workspace": {
+        "activation_quantized_bytes": 2048,
+        "activation_scale_bytes": 64,
+        "bytes_per_token": 16384,
+        "expert_activation_bytes": 8192,
+        "input_quantized_bytes": 4096,
+        "input_scale_bytes": 128,
+        "layout_id": "dynamic-fp8-grouped-v1",
+        "max_tokens": 1
+      }
+    },
+    "owner_b": {
+      "blocks": 144,
+      "index_sha256": "86d45e64cf2d463f7ca057ffc85e0e738ec6a19a27684a570793b51028551986",
+      "kernel_abi": "glm5-next-fp8-block128-swiglu-w8a8-pilot-v1",
+      "owner": "spark-b",
+      "pack_bytes": 3625058304,
+      "pack_sha256": "04a3c52a800835083a9a31ad66d6b31e36859ad43bcb08c01e2ece07aff4c4b5",
+      "quantization": {
+        "activation": "dynamic",
+        "format": "e4m3",
+        "method": "fp8",
+        "weight_block_size": [
+          128,
+          128
+        ]
+      },
+      "scope": "expert-layer-pilot",
+      "target_sm": "sm_121",
+      "workspace": {
+        "activation_quantized_bytes": 2048,
+        "activation_scale_bytes": 64,
+        "bytes_per_token": 16384,
+        "expert_activation_bytes": 8192,
+        "input_quantized_bytes": 4096,
+        "input_scale_bytes": 128,
+        "layout_id": "dynamic-fp8-grouped-v1",
+        "max_tokens": 1
+      }
+    },
+    "shared": {
+      "blocks": 1,
+      "index_sha256": "5c9290484181d82c842b54e7a4e574ef4b7840c05b08459200fb3cb117ffb70c",
+      "kernel_abi": "glm5-next-fp8-block128-swiglu-w8a8-pilot-v1",
+      "owner": "resident",
+      "pack_bytes": 25174016,
+      "pack_sha256": "436815f6ca6150cdbd6291f8ba295b9ecaabf894192811522155776a3ca65976",
+      "quantization": {
+        "activation": "dynamic",
+        "format": "e4m3",
+        "method": "fp8",
+        "weight_block_size": [
+          128,
+          128
+        ]
+      },
+      "scope": "resident-shared-expert-pilot",
+      "target_sm": "sm_121",
+      "workspace": {
+        "activation_quantized_bytes": 2048,
+        "activation_scale_bytes": 64,
+        "bytes_per_token": 16384,
+        "expert_activation_bytes": 8192,
+        "input_quantized_bytes": 4096,
+        "input_scale_bytes": 128,
+        "layout_id": "dynamic-fp8-grouped-v1",
+        "max_tokens": 1
+      }
+    }
+  },
+  "router": {
+    "accumulation_dtype": "F32",
+    "compute_dtype": "F32",
+    "image_sha256": "d1c85810156e3f07406fd92ab1661671c5f5f8383c75461a8047fbdcd7375962",
+    "index_sha256": "b39c1a64e3d98a85a3e02e739ac1a1aae495f6e0f5b26e3250576f61e223a17d",
+    "kernel_abi": "glm-sigmoid-topk-router-bf16-fp32acc-v1",
+    "storage_dtype": "BF16",
+    "target_sm": "sm_121"
+  },
+  "schema_version": 1
+}

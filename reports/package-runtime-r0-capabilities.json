@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "node_class": "DGX Spark",
+  "kernel": "6.17.0-1029-nvidia",
+  "architecture": "aarch64",
+  "gpu": "NVIDIA GB10",
+  "cuda_compiler": "13.0.88",
+  "cxx_compiler": "GCC 13.3.0",
+  "filesystem": "ext4",
+  "mount_options": [
+    "rw",
+    "relatime",
+    "errors=remount-ro"
+  ],
+  "nvme_model": "SAMSUNG MZALC4T0HBL1-00B07",
+  "io_uring_disabled": 0,
+  "memlock_kib": 15950092,
+  "probe": {
+    "io_uring_setup": true,
+    "fixed_files": true,
+    "fixed_buffers": true,
+    "read_fixed": true,
+    "direct_io": true,
+    "cuda_host_registered": true,
+    "cuda_device_pointer": true,
+    "arena_allocation": "posix_memalign+cudaHostRegisterMapped",
+    "features": 262143,
+    "submission_entries": 8,
+    "completion_entries": 16,
+    "bytes": 25174016,
+    "returned_bytes": 25174016
+  }
+}

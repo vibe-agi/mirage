@@ -1,0 +1,11 @@
+	linux-vdso.so.1 (0x0000e1465eb6c000)
+	libcuda.so.1 => /lib/aarch64-linux-gnu/libcuda.so.1 (0x0000e14658e60000)
+	libstdc++.so.6 => /lib/aarch64-linux-gnu/libstdc++.so.6 (0x0000e14658bd0000)
+	libgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000e14658b90000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000e146589d0000)
+	/lib/ld-linux-aarch64.so.1 (0x0000e1465eb30000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000e14658920000)
+	libdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000e146588f0000)
+	librt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000e146588c0000)
+	libpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000e14658890000)
+accepted: /build/c1-t1-release

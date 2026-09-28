@@ -48,3 +48,9 @@ Do not use `path_recall` alone as a GO criterion.
 
 Only held-out requests count. Results from the mapping calibration requests are
 training diagnostics, not evidence for a GO decision.
+
+Before fitting, run `mirage compare-routes` on paired traces. Its
+`exact_top_k_rate` and `top_k_recall` should be inspected by layer and absolute
+position bucket. `candidate_ceiling_recall` uses every captured Proxy Top-N
+candidate and shows how much a wider candidate list could recover without a
+learned model.

@@ -1,0 +1,28 @@
+#pragma once
+
+#include "activated_model.hpp"
+
+#include <nlohmann/json_fwd.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <utility>
+
+namespace mirage::model_runtime_candidate {
+
+using ExpertPoolKey = std::pair<std::string, std::string>;
+
+// Activation-only projection, not an online model/parser dependency. The
+// caller verifies the package identity tree and retains the source file FDs.
+// This function validates the serialized descriptors and their Resident view
+// closure, preserving declared order and the index's physical offsets. The
+// resulting Plan still passes ModelRuntime's graph/Plugin admission before any
+// session can run. Pool order is the order of the caller's ExpertStore vector.
+[[nodiscard]] PlanSpec project_model_plan_v1(
+    const nlohmann::json& plan, const nlohmann::json& resident_index,
+    std::span<const ExpertPoolKey> pools, std::size_t max_sessions,
+    std::uint64_t max_positions);
+
+}  // namespace mirage::model_runtime_candidate

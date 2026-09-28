@@ -1,0 +1,8 @@
+{
+  "blocks": 1,
+  "pack_bytes": 25174016,
+  "pack_sha256": "436815f6ca6150cdbd6291f8ba295b9ecaabf894192811522155776a3ca65976",
+  "package_sha256": "5c9290484181d82c842b54e7a4e574ef4b7840c05b08459200fb3cb117ffb70c",
+  "verified_blocks": 1,
+  "verified_tensor_views": 4
+}

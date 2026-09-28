@@ -1,0 +1,325 @@
+{
+  "activation_open_calls": 1,
+  "cache_control": "fadvise-dontneed",
+  "experts": [
+    {
+      "expert_id": 0,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 1,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 2,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 3,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 4,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 5,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 6,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 7,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 8,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 9,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 10,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 11,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 12,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 13,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 14,
+      "layer_id": 3
+    },
+    {
+      "expert_id": 15,
+      "layer_id": 3
+    }
+  ],
+  "file_identity": {
+    "ctime_ns": 1788361619048573305,
+    "device": 66306,
+    "inode": 2229390,
+    "mtime_ns": 1788361619017573418,
+    "size": 402780160
+  },
+  "first_pass_latency": {
+    "max_ns": 22160195,
+    "min_ns": 20545753,
+    "p50_ns": 20897004,
+    "p95_ns": 22160195,
+    "samples": 16
+  },
+  "index_sha256": "a0016fad9d60f4d08cfa5ba62f964fcfcc36d07c98738263d343116723692a1f",
+  "layout_sha256": "bff4bfe3df64a6708fc1a9ecac745e32a6961152cfa3da2f57c3665801da740c",
+  "model_id": "zai-org/GLM-5.3-Flash",
+  "owner": "spark-a",
+  "pack_sha256": "6a943f8a1467d322b47664692c5ff31b11e9a6aa2c9576e7e36fc946f5f87f4b",
+  "reader_mode": "buffered-pread",
+  "repeat_latency": {
+    "max_ns": 39220345,
+    "min_ns": 20953628,
+    "p50_ns": 21619792,
+    "p95_ns": 35322562,
+    "samples": 96
+  },
+  "revision": "03eb5366286afd40d2221b1d9c63a6dd1ba4832e",
+  "rounds": [
+    {
+      "cpu_ns": 110551120,
+      "duration_ns": 336847763,
+      "index": 0,
+      "open_calls": 0,
+      "operation_latency_ns": [
+        22160195,
+        20545753,
+        21368334,
+        20896987,
+        20862859,
+        20909835,
+        20897004,
+        20895819,
+        20889739,
+        20924524,
+        21011180,
+        21053196,
+        20851435,
+        20862411,
+        21081036,
+        21614944
+      ],
+      "operations": 16,
+      "phase": "first-pass",
+      "read_amplification": 1.0,
+      "read_calls": 96,
+      "returned_bytes": 402751488,
+      "submitted_bytes": 402751488,
+      "useful_bytes": 402751488,
+      "useful_bytes_per_second": 1195648397.403785
+    },
+    {
+      "cpu_ns": 137311664,
+      "duration_ns": 348947724,
+      "index": 1,
+      "open_calls": 0,
+      "operation_latency_ns": [
+        22846231,
+        21574207,
+        22757143,
+        21524495,
+        22934583,
+        21153405,
+        21583871,
+        21884961,
+        21532591,
+        21605728,
+        21626015,
+        21589392,
+        21555263,
+        21501839,
+        21671680,
+        21586976
+      ],
+      "operations": 16,
+      "phase": "repeat",
+      "read_amplification": 1.0,
+      "read_calls": 96,
+      "returned_bytes": 402751488,
+      "submitted_bytes": 402751488,
+      "useful_bytes": 402751488,
+      "useful_bytes_per_second": 1154188608.49197
+    },
+    {
+      "cpu_ns": 132137856,
+      "duration_ns": 345285053,
+      "index": 2,
+      "open_calls": 0,
+      "operation_latency_ns": [
+        22546821,
+        21565680,
+        22133955,
+        21545344,
+        21597552,
+        21506767,
+        21588016,
+        21492639,
+        21502976,
+        21524447,
+        21632672,
+        21569056,
+        21566016,
+        21494239,
+        21052301,
+        20953628
+      ],
+      "operations": 16,
+      "phase": "repeat",
+      "read_amplification": 1.0,
+      "read_calls": 96,
+      "returned_bytes": 402751488,
+      "submitted_bytes": 402751488,
+      "useful_bytes": 402751488,
+      "useful_bytes_per_second": 1166431864.0517578
+    },
+    {
+      "cpu_ns": 137395776,
+      "duration_ns": 346969464,
+      "index": 3,
+      "open_calls": 0,
+      "operation_latency_ns": [
+        22814455,
+        21619792,
+        22119092,
+        21563135,
+        21584128,
+        21507072,
+        21584096,
+        21518111,
+        21597264,
+        21499551,
+        21626305,
+        21587967,
+        21558000,
+        21500912,
+        21673024,
+        21604000
+      ],
+      "operations": 16,
+      "phase": "repeat",
+      "read_amplification": 1.0,
+      "read_calls": 96,
+      "returned_bytes": 402751488,
+      "submitted_bytes": 402751488,
+      "useful_bytes": 402751488,
+      "useful_bytes_per_second": 1160769260.0868185
+    },
+    {
+      "cpu_ns": 137213600,
+      "duration_ns": 347547677,
+      "index": 4,
+      "open_calls": 0,
+      "operation_latency_ns": [
+        22584453,
+        21628321,
+        22129011,
+        21551343,
+        21581488,
+        21947490,
+        21687169,
+        21587568,
+        21600560,
+        21597008,
+        21741696,
+        21614432,
+        21526785,
+        21485631,
+        21689873,
+        21579217
+      ],
+      "operations": 16,
+      "phase": "repeat",
+      "read_amplification": 1.0,
+      "read_calls": 96,
+      "returned_bytes": 402751488,
+      "submitted_bytes": 402751488,
+      "useful_bytes": 402751488,
+      "useful_bytes_per_second": 1158838095.183125
+    },
+    {
+      "cpu_ns": 142440944,
+      "duration_ns": 446388223,
+      "index": 5,
+      "open_calls": 0,
+      "operation_latency_ns": [
+        22546918,
+        21636848,
+        23278267,
+        21596288,
+        21585073,
+        21502768,
+        21497856,
+        26178507,
+        32374977,
+        33254774,
+        35891269,
+        34326733,
+        34556781,
+        32373473,
+        33749960,
+        30015475
+      ],
+      "operations": 16,
+      "phase": "repeat",
+      "read_amplification": 1.0,
+      "read_calls": 96,
+      "returned_bytes": 402751488,
+      "submitted_bytes": 402751488,
+      "useful_bytes": 402751488,
+      "useful_bytes_per_second": 902244878.4451914
+    },
+    {
+      "cpu_ns": 148646416,
+      "duration_ns": 542508908,
+      "index": 6,
+      "open_calls": 0,
+      "operation_latency_ns": [
+        36765290,
+        33106949,
+        35322562,
+        31258842,
+        33101781,
+        34773823,
+        39220345,
+        34526541,
+        32892180,
+        34529790,
+        33176117,
+        33925882,
+        33051124,
+        33199798,
+        27519157,
+        36116679
+      ],
+      "operations": 16,
+      "phase": "repeat",
+      "read_amplification": 1.0,
+      "read_calls": 96,
+      "returned_bytes": 402751488,
+      "submitted_bytes": 402751488,
+      "useful_bytes": 402751488,
+      "useful_bytes_per_second": 742386866.0235898
+    }
+  ],
+  "schema_version": 1
+}

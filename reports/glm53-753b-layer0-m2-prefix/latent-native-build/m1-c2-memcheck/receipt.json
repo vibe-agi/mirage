@@ -1,0 +1,373 @@
+{
+  "capacity": 2,
+  "comparison_helper_sha256": "5bc739f5a050164eaba316ca6436c865194206c63b78fef11a2d5ea33af47cfc",
+  "comparisons": {
+    "q": {
+      "all_finite": true,
+      "bitwise_equal": true,
+      "cosine_similarity": 1.0,
+      "gate_passed": true,
+      "max_abs": 0.0,
+      "normalized_rmse": 0.0
+    },
+    "value": {
+      "all_finite": true,
+      "bitwise_equal": true,
+      "cosine_similarity": 1.0,
+      "gate_passed": true,
+      "max_abs": 0.0,
+      "normalized_rmse": 0.0
+    }
+  },
+  "compute_sanitizer": {
+    "log_sha256": "be43266a7d902f3876c503fc344bb7ca8b0dc750da7ca06ce64389b6b8a019db",
+    "padding_bytes": 128,
+    "tool_sha256": "7a7fcdefb67042731daf021478176f4919e1843d0b10cb697af28a7d8a3d108b"
+  },
+  "device_memcheck": true,
+  "expected_outputs_uploaded": false,
+  "full_capacity_result_sha256": "2c65c83f89210b9eae5f71e61a149ef3ece1fe521daba67f3a160d4c02d47ea7",
+  "full_layer_qualified": false,
+  "gates": {
+    "bitwise_equality_required": false,
+    "cosine_similarity_min": 0.9999,
+    "normalized_rmse_max": 0.01
+  },
+  "guard_bytes": 256,
+  "historical_measurement_reader_sha256": "d4f34de21fc5416211dcce37cca899225a9b0e9f691f7389dcc44051109d35a9",
+  "inactive_output_rows_unchanged": true,
+  "input_artifacts": {
+    "q_latent_bmm.a.storage": {
+      "bytes": 32768,
+      "sha256": "4ca950c1726de14f6ed13041683a5357a6aca933be3d284b68beacf03cbf33bd"
+    },
+    "q_latent_bmm.b.storage": {
+      "bytes": 29360128,
+      "sha256": "80a33b45fd4e3f7119b3eb5b4e1ce843e402e11f3f070489ef4e36eebef9fb1e"
+    },
+    "q_latent_bmm.output.logical": {
+      "bytes": 65536,
+      "sha256": "4c4db2ca357a344c42e9cd9b77733dd52c0d76fcab2c2ef8b97eb9d043e6cc47"
+    },
+    "value_latent_bmm.a.storage": {
+      "bytes": 65536,
+      "sha256": "53381fdf76342ab87580e279adf03bae6045088e982b3f4bbfbb85b047641c8c"
+    },
+    "value_latent_bmm.output.logical": {
+      "bytes": 32768,
+      "sha256": "736a70692272c5f7ea7d84977bfcc9fb07181242fdcb3ec9c7ee77e0fca41719"
+    },
+    "w_uk_t": {
+      "bytes": 12582912,
+      "sha256": "598b6100a066b526a95a048d936fb60f03ff1ba1e7e5c11ff80e36795f6882b0"
+    },
+    "w_uv": {
+      "bytes": 16777216,
+      "sha256": "c51fc018bc1ae865f64f1f3947364595ed53b759914e6bfc04057b33ed250497"
+    }
+  },
+  "input_bytes": 29556736,
+  "input_sha256": "409f24f6c19f7ca3cbcc624e12fe18ff511bfbb5bb2c4e0fdc8fc9b050d89f8f",
+  "instances": 2,
+  "launch_allocation_trace": false,
+  "measurement_sha256": "8c87880226e1a6d8e1d4d4a0ad56524c09b37cff5ee1ace97c63e8ec34bde064",
+  "model_runtime_qualified": false,
+  "numerical_gate_passed": true,
+  "observed_weight_storage_uploaded": false,
+  "package": {
+    "expert_block_count": 0,
+    "expert_pack_bytes": 0,
+    "expert_package_count": 0,
+    "identity": {
+      "accumulation_dtype": "fp32",
+      "checkpoint_storage_dtype": "fp8",
+      "compute_dtype": "bf16",
+      "graph_sha256": "60afd63608b863a8806806db4b7b1ca6064c8f931a33a47cbb851e2e8fa69bd2",
+      "graph_variant": "base-text-greedy-no-mtp-prefix-1-v1",
+      "kernel_plugin_abi": 1,
+      "model_id": "zai-org/GLM-5.3",
+      "revision": "187fb9fff6319062325ff825627ef6db084d9bc6",
+      "router_scoring_dtype": "fp32",
+      "source_layout_sha256": "395d1b9e5efbd01780a774f9461668ee70cc61a611d0479a05ada9b44bcfcbbb",
+      "target_sm": "sm_121",
+      "tokenizer_sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d"
+    },
+    "model_index_sha256": "1a28dd005b11bb32729ced6d8ecd520f3f5f9ced6a31798202fb33e44a3a3ee4",
+    "plan_nodes": 18,
+    "plan_sha256": "3b79243aea539947d67c710ed3d406db23de753c77bbc3a71f7c8b5fd025f0ba",
+    "resident_index_sha256": "90ec059ab701b467c675a82ab2a9857f337dd84f81f13da94a41b83dbf68b953",
+    "resident_pack_bytes": 4225957888,
+    "resident_views": 25,
+    "routed_domains": 0
+  },
+  "package_operands": [
+    {
+      "alignment": 4096,
+      "bytes": 12582912,
+      "dtype": "bf16",
+      "element_bytes": 2,
+      "element_strides": [
+        98304,
+        512,
+        1
+      ],
+      "length": 12582912,
+      "offset": 1955241984,
+      "sha256": "598b6100a066b526a95a048d936fb60f03ff1ba1e7e5c11ff80e36795f6882b0",
+      "shape": [
+        64,
+        192,
+        512
+      ],
+      "source_set_sha256": "52125fe78dd6d571a12eb9eb99fad4cec10a4c613ad51d82e4773d890aa3752a",
+      "sources": [
+        {
+          "length": 14680064,
+          "name": "model.layers.0.self_attn.kv_b_proj.weight",
+          "offset": 4046798424,
+          "sha256": "c00b873c3fbeed02d17a6b8ad345d0d00d4f92772e8a5dd828648e352d4b617e",
+          "shard": "model-00001-of-00141.safetensors"
+        },
+        {
+          "length": 3584,
+          "name": "model.layers.0.self_attn.kv_b_proj.weight_scale_inv",
+          "offset": 80344,
+          "sha256": "b45723964ad335d906bf27963c7a1dea151996dc84a5b8ed20c1cba8f12a28f7",
+          "shard": "model-00001-of-00141.safetensors"
+        }
+      ],
+      "view_id": "resident.layer.0.w_uk_t"
+    },
+    {
+      "alignment": 4096,
+      "bytes": 16777216,
+      "dtype": "bf16",
+      "element_bytes": 2,
+      "element_strides": [
+        131072,
+        256,
+        1
+      ],
+      "length": 16777216,
+      "offset": 1976279040,
+      "sha256": "c51fc018bc1ae865f64f1f3947364595ed53b759914e6bfc04057b33ed250497",
+      "shape": [
+        64,
+        512,
+        256
+      ],
+      "source_set_sha256": "52125fe78dd6d571a12eb9eb99fad4cec10a4c613ad51d82e4773d890aa3752a",
+      "sources": [
+        {
+          "length": 14680064,
+          "name": "model.layers.0.self_attn.kv_b_proj.weight",
+          "offset": 4046798424,
+          "sha256": "c00b873c3fbeed02d17a6b8ad345d0d00d4f92772e8a5dd828648e352d4b617e",
+          "shard": "model-00001-of-00141.safetensors"
+        },
+        {
+          "length": 3584,
+          "name": "model.layers.0.self_attn.kv_b_proj.weight_scale_inv",
+          "offset": 80344,
+          "sha256": "b45723964ad335d906bf27963c7a1dea151996dc84a5b8ed20c1cba8f12a28f7",
+          "shard": "model-00001-of-00141.safetensors"
+        }
+      ],
+      "view_id": "resident.layer.0.w_uv"
+    }
+  ],
+  "package_reader_sha256": "a7813b2f694539b9c32817ae3be11bef5baf90f689595aab60ec8872e60bac49",
+  "plugin_launches": 8,
+  "probe_sha256": "0cf981ec476c525a2fc1a92652283e74bcc1024c7c5ec411f8a182aee9e5e01f",
+  "raw_artifacts": {
+    "q": {
+      "bytes": 65536,
+      "sha256": "4c4db2ca357a344c42e9cd9b77733dd52c0d76fcab2c2ef8b97eb9d043e6cc47"
+    },
+    "value": {
+      "bytes": 32768,
+      "sha256": "736a70692272c5f7ea7d84977bfcc9fb07181242fdcb3ec9c7ee77e0fca41719"
+    }
+  },
+  "readonly_allocations_exact_size": true,
+  "readonly_full_readback": true,
+  "reference_worker_profile": {
+    "attention_patch_qualification": {
+      "differences": [
+        "SM12x index_kpool page size restricted to 64",
+        "PDL support restricted to major versions 9 and 10"
+      ],
+      "installed_sha256": "654e62487ecc059feefe204897012622ec4ea85907775d37b9dde5fec47e3e7e",
+      "isolated_norm_approval_reused": false,
+      "path": "vllm/platforms/cuda.py",
+      "status": "pending",
+      "upstream_sha256": "3e8e250f07800c418d6ec88e5161938b44accd0c819fa15f70c5454b62ad7815"
+    },
+    "deep_gemm_pdl": {
+      "entry_deep_gemm_pdl": false,
+      "installed_platform_predicate": false,
+      "qualification_only_override": false,
+      "requested_enabled": false
+    },
+    "effective_ir_op_priority": {
+      "fused_add_rms_norm": [
+        "vllm_c",
+        "native"
+      ],
+      "rms_norm": [
+        "vllm_c",
+        "native"
+      ]
+    },
+    "full_layer_qualified": false,
+    "ir_enable_torch_wrap": false,
+    "kernel_config.ir_op_priority": {
+      "fused_add_rms_norm": [
+        "vllm_c",
+        "native"
+      ],
+      "rms_norm": [
+        "vllm_c",
+        "native"
+      ]
+    },
+    "runtime": {
+      "VLLM_FLOAT32_MATMUL_PRECISION": "highest",
+      "batch_invariant": false,
+      "cache_config.block_size": 64,
+      "compute_capability": [
+        12,
+        1
+      ],
+      "cuda_matmul_allow_bf16_reduced_precision_reduction": true,
+      "cuda_matmul_allow_tf32": false,
+      "deep_gemm.get_pdl": false,
+      "deep_gemm.platform_is_arch_support_pdl": false,
+      "device_index": 0,
+      "device_type": "cuda",
+      "dtype": "torch.bfloat16",
+      "enforce_eager": true,
+      "float32_matmul_precision": "highest",
+      "hf_text_config.index_kpool": null,
+      "indexer_block_alignment": null,
+      "model_config.is_hybrid": false,
+      "native_tensor_parallel_size": 1,
+      "pipeline_parallel_size": 1,
+      "platform.is_arch_support_pdl": false,
+      "tensor_parallel_size": 1,
+      "torch_cuda_version": "13.0",
+      "torch_version": "2.13.0+cu130",
+      "vllm_version": "0.1.dev20051+g487ecf187"
+    },
+    "scope": "offline Worker profile diagnostics; not a full-layer Oracle approval",
+    "sources": {
+      "deep_gemm": {
+        "loaded_native_path": "/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/_C.cpython-312-aarch64-linux-gnu.so",
+        "module": "vllm.third_party.deep_gemm",
+        "module_file": "/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/__init__.py",
+        "module_file_sha256": "05075513e4ddff743bd5d13745cc2c2e4600ae890b0114f5df2094292c4460f9",
+        "native_artifact": {
+          "bytes": 1462344,
+          "path": "vllm/third_party/deep_gemm/_C.cpython-312-aarch64-linux-gnu.so",
+          "sha256": "0f8e9775f382275489fa4114c3ba47fef8077bff8fb97ef81cebd9173783b949"
+        },
+        "wrapper_function_source_sha256": {
+          "_import_deep_gemm": "78805dc9c797a18c0207f64ddab0cd6c5adf1d60cc5483c20c8dced74210c859",
+          "_lazy_init": "d2797b927dc67297794623360ea56460ca9dbd8d1a67caccf23fdea5602f9585"
+        },
+        "wrapper_source": {
+          "expected_bytes": 28051,
+          "expected_sha256": "ad35146abb793b6d3e05cb4accb2dbd114b54ef9cc68b11e644f6374e28a954b",
+          "observed_bytes": 28051,
+          "observed_sha256": "ad35146abb793b6d3e05cb4accb2dbd114b54ef9cc68b11e644f6374e28a954b",
+          "path": "vllm/utils/deep_gemm.py",
+          "reason": null,
+          "status": "equal"
+        }
+      },
+      "helper_source_sha256": {
+        "aot_freeze_support": "e15f2f924e1b40e8637a56932b1a93cf28ea33c81276b26c5ca59b226700e380",
+        "bind_reference_image": "1675a0f0c48480706c734c67de44dbf82cdeb46bb2ab6b1b70c83e3443697b9d",
+        "capture_official": "d8db7eadf94d867d97757df35ae08970aedf0be56f993b246839bf1a0323d0f3",
+        "norm_oracle_pins": "fb03588073250b85352fca4fb592a48e13777a64d864e3f8dd56ae5d3d261cfe",
+        "reference_profile": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245"
+      },
+      "image_binding_sha256": "112390f952f2aad1832aa58ad633488812feeafa840cc745424b4ec398c68851",
+      "image_id": "sha256:6d19a1f1449fbd5a7a4fa525136311b9b3f5ce4c1e4e717d6823e625e1dcbdfa",
+      "installed_source_files": {
+        "vllm/config/kernel.py": "469b72759d4ada114ca01c4f2e80d2ce7d3d5c6a57d78b71209cc7bec1a2994e",
+        "vllm/config/vllm.py": "e535d12d22ee5c0ba06b255fcda4332a88bd74786f296921efcffb4a131b5adb",
+        "vllm/ir/op.py": "fd0355b398c0d96235bb6aba0c9c08f73c199429bd8ec2aed227178c297c1eb2",
+        "vllm/ir/ops/layernorm.py": "65d33dcb96404ddde273acf84ef901151a8155a2cffc144bdd0c49fe1d576a22",
+        "vllm/kernels/vllm_c.py": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1",
+        "vllm/model_executor/custom_op.py": "967b74c14b8a8e69af8828300414fbd3a6954ec573a253ca0f67aa02b0ed473f",
+        "vllm/model_executor/layers/layernorm.py": "3460eba01758849027bb59b8592626406e33ab25b23d2def729bb0ec42afce67",
+        "vllm/model_executor/model_loader/weight_utils.py": "b42ff2bd9301c4034592598f86a03df7d60a9fc7e13576054deb44bce9ceccf7",
+        "vllm/models/common/ops/fused_allreduce_rms_norm.py": "036e07b212f3154fb58a26da97c18015315cc736f89097eac1b733456d4c3e4c",
+        "vllm/models/deepseek_v32/nvidia/model.py": "e3b329da4d411ae9ef54043a3a664dc5defef1271a9aae4ff77267165a9e8574",
+        "vllm/platforms/cuda.py": "654e62487ecc059feefe204897012622ec4ea85907775d37b9dde5fec47e3e7e",
+        "vllm/v1/worker/gpu_worker.py": "b2e580d74e7259ff2cbc82dabf38a43409ea5584d143880436583d9fc1ceedf1",
+        "vllm/v1/worker/worker_base.py": "7da44338c2645ebf03d23394e452b31a8e3da1011fd1b42fcfcccfe99551b3fe"
+      },
+      "ir_priority_function": {
+        "installed_function_sha256": "e76566e9930f7123b9608ed1fef3d43b5c2dd91c55ba8cc7c82b7ef7cb25f3c2",
+        "qualified_name": "CudaPlatformBase.get_default_ir_op_priority",
+        "source_file": "vllm/platforms/cuda.py",
+        "unchanged": true,
+        "upstream_function_sha256": "e76566e9930f7123b9608ed1fef3d43b5c2dd91c55ba8cc7c82b7ef7cb25f3c2"
+      },
+      "native_library": {
+        "bytes": 76336536,
+        "path": "vllm/_C_stable_libtorch.abi3.so",
+        "sha256": "cd14cceedf7799afff915fcfe52afb051b5d6c7e9040bd936bc8ad23bb5d4ae0"
+      },
+      "native_library_loaded_path": "/usr/local/lib/python3.12/dist-packages/vllm/_C_stable_libtorch.abi3.so",
+      "norm_provider_callables": {
+        "fused_add_rms_norm": {
+          "function_source_sha256": "e2c884062c2852eec4efdff6c3b656f49b2114f0213dbd031883c21f57a98af2",
+          "provider": "vllm_c",
+          "source_file": "vllm/kernels/vllm_c.py",
+          "source_file_sha256": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1"
+        },
+        "rms_norm": {
+          "function_source_sha256": "e7799acd7c07e2df8502ed202990530997527ae03c2f13bcb0b05ca72b740448",
+          "provider": "vllm_c",
+          "source_file": "vllm/kernels/vllm_c.py",
+          "source_file_sha256": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1"
+        }
+      },
+      "upstream_source_files": {
+        "csrc/libtorch_stable/layernorm_kernels.cu": "2041b5da8fa2e2868c1ef6133a46d4ae85ffdbc599a8a5da0c5e66cb91c573f6",
+        "vllm/config/kernel.py": "469b72759d4ada114ca01c4f2e80d2ce7d3d5c6a57d78b71209cc7bec1a2994e",
+        "vllm/config/vllm.py": "e535d12d22ee5c0ba06b255fcda4332a88bd74786f296921efcffb4a131b5adb",
+        "vllm/ir/op.py": "fd0355b398c0d96235bb6aba0c9c08f73c199429bd8ec2aed227178c297c1eb2",
+        "vllm/ir/ops/layernorm.py": "65d33dcb96404ddde273acf84ef901151a8155a2cffc144bdd0c49fe1d576a22",
+        "vllm/kernels/vllm_c.py": "ef37e71736807026f0b8ad187155b63f147984c03d287a78790ef8f8ed642ec1",
+        "vllm/model_executor/custom_op.py": "967b74c14b8a8e69af8828300414fbd3a6954ec573a253ca0f67aa02b0ed473f",
+        "vllm/model_executor/layers/layernorm.py": "3460eba01758849027bb59b8592626406e33ab25b23d2def729bb0ec42afce67",
+        "vllm/model_executor/model_loader/weight_utils.py": "b42ff2bd9301c4034592598f86a03df7d60a9fc7e13576054deb44bce9ceccf7",
+        "vllm/models/common/ops/fused_allreduce_rms_norm.py": "036e07b212f3154fb58a26da97c18015315cc736f89097eac1b733456d4c3e4c",
+        "vllm/models/deepseek_v32/nvidia/model.py": "e3b329da4d411ae9ef54043a3a664dc5defef1271a9aae4ff77267165a9e8574",
+        "vllm/platforms/cuda.py": "3e8e250f07800c418d6ec88e5161938b44accd0c819fa15f70c5454b62ad7815",
+        "vllm/v1/worker/gpu_worker.py": "b2e580d74e7259ff2cbc82dabf38a43409ea5584d143880436583d9fc1ceedf1",
+        "vllm/v1/worker/worker_base.py": "7da44338c2645ebf03d23394e452b31a8e3da1011fd1b42fcfcccfe99551b3fe"
+      },
+      "vllm_revision": "487ecf187d3dfe74d2cf6119a92881dba403c219"
+    }
+  },
+  "result_sha256": "493d39be61176fcaf3c187e03d1d2f33aa9898f89759c86813f6633ab5fddf1b",
+  "rounds": 2,
+  "schema_version": 1,
+  "scope": "isolated two-ID Resident Plugin with actual Package operands; no observed-layout replay or complete layer",
+  "source_sha256": {
+    "include/mirage/backends/glm_moe_dsa_resident/latent_bmm_plugin.hpp": "5cb1b37d934c4f97f7583baf13d5f04ae95c5e8d3a803370d84b74498bd38ae6",
+    "src/plugin.cpp": "f9b73f8c026c14cab1ae52e8115e5be67913f1befcc282fd25013d2c4a738387",
+    "tools/native_probe.cpp": "6551d1ce631367776455529db92f586b7b237c341b95aa7f1058cc2ea337e330",
+    "tools/verify_native_probe.py": "e96be7a3dd0bd31a1f304d606e503df34484b701d725be821a89b9d31b6abe7e"
+  },
+  "streams": 2,
+  "tokens": 1,
+  "unhooked_chain": false,
+  "vendor_workspace_intermediate_oracle": false,
+  "workspace_bytes": 33554432
+}

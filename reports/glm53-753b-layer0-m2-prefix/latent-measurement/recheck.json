@@ -1,0 +1,231 @@
+{
+  "all_28_artifacts_byte_exact": true,
+  "alpha_beta_values_observed": false,
+  "full_layer_qualified": false,
+  "internal_kernel_or_minimum_scratch_claimed": false,
+  "library_binaries_locally_rehashed": false,
+  "library_binding": "source-pinned observer hashes of live Head mappings in frozen image/profile",
+  "native_plugin_parity_claimed": false,
+  "package_weights_locally_compared": false,
+  "performance_claimed": false,
+  "q_input_storage_sha256": "63df3dc1950d61ea9d5a7d7e2e4be302ba8a03c5068b1b1d221e3330a93c4372",
+  "runs": {
+    "a": {
+      "artifact_bytes": 88927776,
+      "artifacts": 28,
+      "calls": [
+        {
+          "alpha_pointer": 281474319120864,
+          "api_order": [
+            "cublasSetStream_v2",
+            "cublasSetWorkspace_v2",
+            "cublasSetMathMode",
+            "cublasGetMathMode",
+            "cublasGemmStridedBatchedEx",
+            "cublasGetMathMode"
+          ],
+          "beta_pointer": 281474319120868,
+          "handle": 1370443472,
+          "marker_region_sha256": "3f963801b8079b2756e385abc00bbccf34abc4f65b78dcc14b2126b4a07a03f7",
+          "operand_pointers_joined": true,
+          "operation": "q_latent_bmm",
+          "parameters": {
+            "Atype": "CUDA_R_16BF(14)",
+            "Btype": "CUDA_R_16BF(14)",
+            "Ctype": "CUDA_R_16BF(14)",
+            "algo": "CUBLAS_GEMM_DEFAULT_TENSOR_OP(99)",
+            "batchCount": 64,
+            "computeType": "CUBLAS_COMPUTE_32F(68)",
+            "k": 192,
+            "lda": 28672,
+            "ldb": 16384,
+            "ldc": 512,
+            "m": 512,
+            "n": 2,
+            "strideA": 448,
+            "strideB": 256,
+            "strideC": 1024,
+            "transa": "CUBLAS_OP_T(1)",
+            "transb": "CUBLAS_OP_N(0)"
+          },
+          "stream": 0,
+          "workspace_bytes": 33554432,
+          "workspace_pointer": 255082536894464
+        },
+        {
+          "alpha_pointer": 281474319122800,
+          "api_order": [
+            "cublasSetStream_v2",
+            "cublasSetWorkspace_v2",
+            "cublasSetMathMode",
+            "cublasGetMathMode",
+            "cublasGemmStridedBatchedEx",
+            "cublasGetMathMode"
+          ],
+          "beta_pointer": 281474319122804,
+          "handle": 1370443472,
+          "marker_region_sha256": "635296c26f3eacf8927f9098e197cbd28a4135e185f5e48520dd7e66e53a83eb",
+          "operand_pointers_joined": true,
+          "operation": "value_latent_bmm",
+          "parameters": {
+            "Atype": "CUDA_R_16BF(14)",
+            "Btype": "CUDA_R_16BF(14)",
+            "Ctype": "CUDA_R_16BF(14)",
+            "algo": "CUBLAS_GEMM_DEFAULT_TENSOR_OP(99)",
+            "batchCount": 64,
+            "computeType": "CUBLAS_COMPUTE_32F(68)",
+            "k": 512,
+            "lda": 28672,
+            "ldb": 32768,
+            "ldc": 16384,
+            "m": 256,
+            "n": 2,
+            "strideA": 448,
+            "strideB": 512,
+            "strideC": 256,
+            "transa": "CUBLAS_OP_N(0)",
+            "transb": "CUBLAS_OP_N(0)"
+          },
+          "stream": 0,
+          "workspace_bytes": 33554432,
+          "workspace_pointer": 255082536894464
+        }
+      ],
+      "helper_source_sha256": {
+        "boundary": "a54ab1f70fb37722758edd2f9bcb7d159848ea02c8a344aa6fc3f36e444a119c",
+        "capture": "0316ecdad1bdbf6def019ac42072b5415627d541b9b07b2433e33a3f091db59b",
+        "layer_forward_probe": "7877d9dcb5812f0b1fff82bf29c293376ee4a660cd0b142ad98109b28a45d073",
+        "layer_load_probe": "8236dec469467d5c10276874c898970a03b98c75923b68f8ae5926f4ee80d365",
+        "norm_rope_probe": "e089fa48cd3a50b0b3cb583fa7fac15e9613a5792fc3cb05c5c79752170d4891",
+        "reference_profile": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245"
+      },
+      "memory": {
+        "allocated_bytes": 1070156800,
+        "peak_allocated_bytes": 2405697536,
+        "peak_reserved_bytes": 4068474880,
+        "reserved_bytes": 1195376640,
+        "rss_bytes": 2319319040
+      },
+      "receipt_sha256": "2421f0b80cb3093863b814da6b29097a254c7a2d5b3a779e98d4f321cb81d1fb",
+      "reference_receipt_sha256": "df47d010cb621daca4756695a34d59d8d845bd051cf962dc7e2c11b81fca4c36",
+      "source_sha256": {
+        "target_batch_reference/latent_bmm_suffix.py": "dede13274119e6b4b4e9468f3802f5ec5b72a7b816008af6e00099d3fb0991c2",
+        "target_batch_reference/norm_rope_suffix.py": "1055682a83fcd136c7c638eb1c995da47a1a10807a954d3e5366ab8412b9573c"
+      },
+      "stderr_sha256": "7d0170627db7a6474be01c97eaf24c14275157625312bcda71f6437bb2b16f4d"
+    },
+    "b": {
+      "artifact_bytes": 88927776,
+      "artifacts": 28,
+      "calls": [
+        {
+          "alpha_pointer": 281474685467920,
+          "api_order": [
+            "cublasSetStream_v2",
+            "cublasSetWorkspace_v2",
+            "cublasSetMathMode",
+            "cublasGetMathMode",
+            "cublasGemmStridedBatchedEx",
+            "cublasGetMathMode"
+          ],
+          "beta_pointer": 281474685467924,
+          "handle": 652721824,
+          "marker_region_sha256": "e8a603b71ec6aba4a090ce9bf6e1d7e71a671b854ea5f480d015b4e76a894962",
+          "operand_pointers_joined": true,
+          "operation": "q_latent_bmm",
+          "parameters": {
+            "Atype": "CUDA_R_16BF(14)",
+            "Btype": "CUDA_R_16BF(14)",
+            "Ctype": "CUDA_R_16BF(14)",
+            "algo": "CUBLAS_GEMM_DEFAULT_TENSOR_OP(99)",
+            "batchCount": 64,
+            "computeType": "CUBLAS_COMPUTE_32F(68)",
+            "k": 192,
+            "lda": 28672,
+            "ldb": 16384,
+            "ldc": 512,
+            "m": 512,
+            "n": 2,
+            "strideA": 448,
+            "strideB": 256,
+            "strideC": 1024,
+            "transa": "CUBLAS_OP_T(1)",
+            "transb": "CUBLAS_OP_N(0)"
+          },
+          "stream": 0,
+          "workspace_bytes": 33554432,
+          "workspace_pointer": 251414097952768
+        },
+        {
+          "alpha_pointer": 281474685469856,
+          "api_order": [
+            "cublasSetStream_v2",
+            "cublasSetWorkspace_v2",
+            "cublasSetMathMode",
+            "cublasGetMathMode",
+            "cublasGemmStridedBatchedEx",
+            "cublasGetMathMode"
+          ],
+          "beta_pointer": 281474685469860,
+          "handle": 652721824,
+          "marker_region_sha256": "af6cf1a6726c4c3d9dda6328ab45338a1b7fbbac03ecba4645c7666c2473f0d7",
+          "operand_pointers_joined": true,
+          "operation": "value_latent_bmm",
+          "parameters": {
+            "Atype": "CUDA_R_16BF(14)",
+            "Btype": "CUDA_R_16BF(14)",
+            "Ctype": "CUDA_R_16BF(14)",
+            "algo": "CUBLAS_GEMM_DEFAULT_TENSOR_OP(99)",
+            "batchCount": 64,
+            "computeType": "CUBLAS_COMPUTE_32F(68)",
+            "k": 512,
+            "lda": 28672,
+            "ldb": 32768,
+            "ldc": 16384,
+            "m": 256,
+            "n": 2,
+            "strideA": 448,
+            "strideB": 512,
+            "strideC": 256,
+            "transa": "CUBLAS_OP_N(0)",
+            "transb": "CUBLAS_OP_N(0)"
+          },
+          "stream": 0,
+          "workspace_bytes": 33554432,
+          "workspace_pointer": 251414097952768
+        }
+      ],
+      "helper_source_sha256": {
+        "boundary": "a54ab1f70fb37722758edd2f9bcb7d159848ea02c8a344aa6fc3f36e444a119c",
+        "capture": "0316ecdad1bdbf6def019ac42072b5415627d541b9b07b2433e33a3f091db59b",
+        "layer_forward_probe": "7877d9dcb5812f0b1fff82bf29c293376ee4a660cd0b142ad98109b28a45d073",
+        "layer_load_probe": "8236dec469467d5c10276874c898970a03b98c75923b68f8ae5926f4ee80d365",
+        "norm_rope_probe": "e089fa48cd3a50b0b3cb583fa7fac15e9613a5792fc3cb05c5c79752170d4891",
+        "reference_profile": "37bd4308080e3c6c270b6280f83ea4cf1bb8fbf7f328b1f25b09bb01afd7f245"
+      },
+      "memory": {
+        "allocated_bytes": 1070156800,
+        "peak_allocated_bytes": 2405697536,
+        "peak_reserved_bytes": 4068474880,
+        "reserved_bytes": 1195376640,
+        "rss_bytes": 2325921792
+      },
+      "receipt_sha256": "ea9c0a5b2093e11952be5f89c24c666448aac383bcf214069db3def1e5f36a36",
+      "reference_receipt_sha256": "854d71fbde6d029f5aedae40e072fbcf422e9b7dc138d18635a07aa6d98d736a",
+      "source_sha256": {
+        "target_batch_reference/latent_bmm_suffix.py": "dede13274119e6b4b4e9468f3802f5ec5b72a7b816008af6e00099d3fb0991c2",
+        "target_batch_reference/norm_rope_suffix.py": "1055682a83fcd136c7c638eb1c995da47a1a10807a954d3e5366ab8412b9573c"
+      },
+      "stderr_sha256": "387117ef4c87717262c67e2d61b8ab700048e04f2b2e30e7bc42270a17c4a177"
+    }
+  },
+  "self_test": [
+    "corrupt raw/hash",
+    "corrupt actual log ldc",
+    "wrong A=weight pointer"
+  ],
+  "six_logical_storage_views_per_run_exact": true,
+  "status": "fixed-latent-measurement-rechecked",
+  "whole_suffix_comparison_matches_frozen_receipts": true,
+  "worker_profile_sha256": "c5aac5895b146506c72240ea8a467a283fdd7be98a062806ecd370ff5a82a9d1"
+}

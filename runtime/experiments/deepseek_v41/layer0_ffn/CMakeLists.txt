@@ -1,0 +1,172 @@
+cmake_minimum_required(VERSION 3.24)
+
+if(NOT TARGET mirage_deepseek_v41_ffn_plugin OR
+   NOT TARGET mirage_model_runtime_candidate OR
+   NOT TARGET mirage_cuda_execution_platform)
+  message(FATAL_ERROR "DeepSeek layer0 FFN requires its native Plugin and integrated Runtime")
+endif()
+
+if(NOT TARGET mirage_full_target_token_driver)
+  add_library(mirage_full_target_token_driver STATIC
+    ../../glm_moe_dsa/full_target_runtime/generation.cpp)
+  target_compile_features(mirage_full_target_token_driver PUBLIC cxx_std_20)
+  target_include_directories(mirage_full_target_token_driver PUBLIC
+    ../../glm_moe_dsa/full_target_runtime)
+  target_link_libraries(mirage_full_target_token_driver PUBLIC
+    mirage_model_runtime_candidate)
+  target_compile_options(mirage_full_target_token_driver PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+if(NOT TARGET mirage_full_target_generation_test)
+  add_executable(mirage_full_target_generation_test
+    ../../glm_moe_dsa/full_target_runtime/generation_test.cpp)
+  target_link_libraries(mirage_full_target_generation_test PRIVATE
+    mirage_full_target_token_driver)
+  target_compile_options(mirage_full_target_generation_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME mirage_full_target_generation_test
+    COMMAND mirage_full_target_generation_test)
+  set_tests_properties(mirage_full_target_generation_test PROPERTIES TIMEOUT 30)
+endif()
+
+add_executable(mirage_deepseek_v41_layer0_ffn native_main.cpp)
+target_compile_features(mirage_deepseek_v41_layer0_ffn PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_layer0_ffn PRIVATE
+  ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src)
+target_link_libraries(mirage_deepseek_v41_layer0_ffn PRIVATE
+  mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
+  mirage_cuda_execution_platform mirage_cuda_runtime_api
+  mirage_package_runtime CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_layer0_ffn PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+add_library(mirage_deepseek_v41_route_wire STATIC ../dual_node/route_wire.cpp)
+target_link_libraries(mirage_deepseek_v41_route_wire PUBLIC mirage_expert_transport)
+target_compile_options(mirage_deepseek_v41_route_wire PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_executable(mirage_deepseek_v41_route_wire_test ../dual_node/route_wire_test.cpp)
+target_link_libraries(mirage_deepseek_v41_route_wire_test PRIVATE
+  mirage_deepseek_v41_route_wire)
+target_compile_features(mirage_deepseek_v41_route_wire_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_route_wire_test PRIVATE
+  ../../../modules/expert_transport)
+target_compile_options(mirage_deepseek_v41_route_wire_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_route_wire_test
+  COMMAND mirage_deepseek_v41_route_wire_test)
+set_tests_properties(mirage_deepseek_v41_route_wire_test PROPERTIES TIMEOUT 30)
+
+add_library(mirage_deepseek_v41_owner_executor STATIC ../dual_node/owner_executor.cpp)
+target_link_libraries(mirage_deepseek_v41_owner_executor PUBLIC
+  mirage_deepseek_v41_route_wire mirage_package_runtime
+  PRIVATE mirage_deepseek_v41_ffn_plugin CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_owner_executor PRIVATE
+  -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion)
+
+add_executable(mirage_deepseek_v41_owner_executor_harness
+  ../dual_node/owner_executor_harness.cpp)
+target_link_libraries(mirage_deepseek_v41_owner_executor_harness PRIVATE
+  mirage_deepseek_v41_owner_executor mirage_deepseek_v41_ffn_plugin
+  mirage_package_runtime CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_owner_executor_harness PRIVATE
+  -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion)
+
+add_library(mirage_deepseek_v41_cluster_store STATIC
+  ../dual_node/cluster_store.cpp)
+target_include_directories(mirage_deepseek_v41_cluster_store PRIVATE ../../../src)
+target_link_libraries(mirage_deepseek_v41_cluster_store PUBLIC
+  mirage_model_runtime_candidate
+  PRIVATE mirage_deepseek_v41_owner_executor mirage_deepseek_v41_ffn_plugin
+  mirage_sha256 CUDA::cuda_driver nlohmann_json::nlohmann_json)
+target_compile_options(mirage_deepseek_v41_cluster_store PRIVATE
+  -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion)
+
+add_executable(mirage_deepseek_v41_owner_worker
+  ../dual_node/owner_worker_main.cpp)
+target_link_libraries(mirage_deepseek_v41_owner_worker PRIVATE
+  mirage_deepseek_v41_cluster_store)
+target_compile_options(mirage_deepseek_v41_owner_worker PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+# Real lifecycle and authenticated framing; only Owner/Driver/connect are fake.
+# Numerical acceptance stays in the native OwnerExecutor and full-model gates.
+add_executable(mirage_deepseek_v41_cluster_store_lifecycle_test
+  ../dual_node/cluster_store_lifecycle_test.cpp)
+target_include_directories(mirage_deepseek_v41_cluster_store_lifecycle_test BEFORE PRIVATE
+  ../../../backends/deepgemm_aot/tests/fakes ../../../src
+  ../../../backends/deepseek_v41_ffn/include)
+target_link_libraries(mirage_deepseek_v41_cluster_store_lifecycle_test PRIVATE
+  mirage_model_runtime_candidate mirage_deepseek_v41_route_wire
+  mirage_sha256 nlohmann_json::nlohmann_json Threads::Threads)
+target_compile_options(mirage_deepseek_v41_cluster_store_lifecycle_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_cluster_store_lifecycle_test
+  COMMAND mirage_deepseek_v41_cluster_store_lifecycle_test)
+set_tests_properties(mirage_deepseek_v41_cluster_store_lifecycle_test PROPERTIES TIMEOUT 30)
+
+add_executable(mirage_deepseek_v41_owner_subset_harness
+  ../dual_node/owner_subset_harness.cpp)
+target_compile_features(mirage_deepseek_v41_owner_subset_harness PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_owner_subset_harness PRIVATE
+  ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src)
+target_link_libraries(mirage_deepseek_v41_owner_subset_harness PRIVATE
+  mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
+  mirage_cuda_execution_platform mirage_cuda_runtime_api
+  mirage_package_runtime CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_owner_subset_harness PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(mirage_deepseek_v41_layer2_full ../layer2_full/native_main.cpp)
+target_compile_features(mirage_deepseek_v41_layer2_full PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_layer2_full PRIVATE
+  ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src)
+target_link_libraries(mirage_deepseek_v41_layer2_full PRIVATE
+  mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
+  mirage_cuda_execution_platform mirage_cuda_runtime_api
+  mirage_package_runtime CUDA::cuda_driver nlohmann_json::nlohmann_json)
+target_compile_options(mirage_deepseek_v41_layer2_full PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(mirage_deepseek_v41_layer3_reuse ../layer2_full/native_main.cpp)
+target_compile_features(mirage_deepseek_v41_layer3_reuse PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_layer3_reuse PRIVATE
+  ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src)
+target_link_libraries(mirage_deepseek_v41_layer3_reuse PRIVATE
+  mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
+  mirage_cuda_execution_platform mirage_cuda_runtime_api
+  mirage_package_runtime CUDA::cuda_driver nlohmann_json::nlohmann_json)
+target_compile_options(mirage_deepseek_v41_layer3_reuse PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(mirage_deepseek_v41_layer24_reindex ../layer2_full/native_main.cpp)
+target_compile_features(mirage_deepseek_v41_layer24_reindex PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_layer24_reindex PRIVATE
+  ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src)
+target_link_libraries(mirage_deepseek_v41_layer24_reindex PRIVATE
+  mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
+  mirage_cuda_execution_platform mirage_cuda_runtime_api
+  mirage_package_runtime CUDA::cuda_driver nlohmann_json::nlohmann_json)
+target_compile_options(mirage_deepseek_v41_layer24_reindex PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(mirage_deepseek_v41_layer24_indexer
+  ../layer24_reindex/indexer_main.cu)
+target_link_libraries(mirage_deepseek_v41_layer24_indexer PRIVATE
+  CUDA::cuda_driver CUDA::cublas CUDA::cudart)
+target_compile_options(mirage_deepseek_v41_layer24_indexer PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+
+add_executable(mirage_deepseek_v41_full_target
+  ../full_target_build/native_main.cpp)
+target_compile_features(mirage_deepseek_v41_full_target PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_full_target PRIVATE
+  ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src)
+target_link_libraries(mirage_deepseek_v41_full_target PRIVATE
+  mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
+  mirage_deepseek_v41_cluster_store
+  mirage_token_backend_service
+  mirage_full_target_token_driver
+  mirage_cuda_execution_platform mirage_cuda_runtime_api
+  mirage_package_runtime CUDA::cuda_driver nlohmann_json::nlohmann_json)
+target_compile_options(mirage_deepseek_v41_full_target PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)

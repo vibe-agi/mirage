@@ -1,0 +1,44 @@
+{
+  "comparisons": {
+    "index_q": {
+      "all_finite": true,
+      "bitwise_equal": true,
+      "cosine_similarity": 1.0,
+      "gate_passed": true,
+      "max_abs": 0.0,
+      "normalized_rmse": 0.0
+    },
+    "input_fp8": {
+      "bitwise_equal": true,
+      "gate_passed": true
+    },
+    "input_scale": {
+      "bitwise_equal": true,
+      "gate_passed": true
+    }
+  },
+  "gates": {
+    "complete_64_byte_scale_exact": true,
+    "q_all_finite": true,
+    "q_bitwise_equality_required": false,
+    "q_cosine_similarity_min": 0.9999,
+    "q_normalized_rmse_max": 0.01,
+    "quantized_input_byte_exact": true
+  },
+  "numerical_gate_passed": true,
+  "raw_artifacts": {
+    "index_q": {
+      "bytes": 8192,
+      "sha256": "8c32aa0bdbc4777fc27c0a28b88a167f3b564d841a0f9876cc2e769c26ae7d32"
+    },
+    "input_fp8": {
+      "bytes": 2048,
+      "sha256": "a29f077c82abc81bef2b8f653ca4afd332c8e8046cac25a696016456a8c893b7"
+    },
+    "input_scale": {
+      "bytes": 64,
+      "sha256": "2927fb48cc9310b3ba5da588dad14e0e0e8d1f98d579480a53d6a9a356b4a457"
+    }
+  },
+  "result_sha256": "1e1b2003b2e9fa3af5bf7ba93cf4759ff09d5112bed24631f7bb4de7aa6e5226"
+}

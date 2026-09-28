@@ -1,0 +1,36 @@
+-- The CXX compiler identification is GNU 13.3.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Found CUDAToolkit: /usr/local/cuda/targets/sbsa-linux/include;/usr/local/cuda/targets/sbsa-linux/include/cccl (found suitable version "13.0.88", minimum required is "13.0")
+-- Configuring done (0.3s)
+-- Generating done (0.0s)
+-- Build files have been written to: /build/trace-build
+[ 14%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin_contract_test.dir/tests/plugin_contract_test.cpp.o
+[ 28%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin_contract_test.dir/src/plugin.cpp.o
+[ 42%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin.dir/src/plugin.cpp.o
+[ 57%] Linking CXX static library libmirage_glm_moe_dsa_latent_bmm_plugin.a
+[ 57%] Built target mirage_glm_moe_dsa_latent_bmm_plugin
+[ 71%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_native_probe.dir/tools/native_probe.cpp.o
+[ 85%] Linking CXX executable mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+[ 85%] Built target mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+[100%] Linking CXX executable mirage_glm_moe_dsa_latent_bmm_native_probe
+[100%] Built target mirage_glm_moe_dsa_latent_bmm_native_probe
+Test project /build/trace-build
+    Start 1: mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+1/1 Test #1: mirage_glm_moe_dsa_latent_bmm_plugin_contract_test ...   Passed    0.01 sec
+
+100% tests passed out of 1
+
+Total Test time (real) =   0.01 sec
+3b94970b5d58ecef173b1d026abae2785f049f3bfd3106803a2f1163e4c26295  /build/trace-build/mirage_glm_moe_dsa_latent_bmm_native_probe
+NVIDIA Nsight Systems version 2025.3.2.474-253236389321v0
+unrecognised option '--cuda-skip-some-api-calls=false'
+
+usage: nsys profile [<args>] [application] [<application args>]
+Try 'nsys profile --help' for more information.

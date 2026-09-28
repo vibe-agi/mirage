@@ -1,0 +1,90 @@
+-- The CXX compiler identification is GNU 13.3.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Found CUDAToolkit: /usr/local/cuda/targets/sbsa-linux/include;/usr/local/cuda/targets/sbsa-linux/include/cccl (found suitable version "13.0.88", minimum required is "13.0")
+-- Configuring done (0.3s)
+-- Generating done (0.0s)
+-- Build files have been written to: /build/release
+[ 14%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin_contract_test.dir/tests/plugin_contract_test.cpp.o
+[ 28%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin_contract_test.dir/src/plugin.cpp.o
+[ 42%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin.dir/src/plugin.cpp.o
+[ 57%] Linking CXX static library libmirage_glm_moe_dsa_latent_bmm_plugin.a
+[ 57%] Built target mirage_glm_moe_dsa_latent_bmm_plugin
+[ 71%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_native_probe.dir/tools/native_probe.cpp.o
+[ 85%] Linking CXX executable mirage_glm_moe_dsa_latent_bmm_native_probe
+[ 85%] Built target mirage_glm_moe_dsa_latent_bmm_native_probe
+[100%] Linking CXX executable mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+[100%] Built target mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+Test project /build/release
+    Start 1: mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+1/1 Test #1: mirage_glm_moe_dsa_latent_bmm_plugin_contract_test ...   Passed    0.01 sec
+
+100% tests passed out of 1
+
+Total Test time (real) =   0.01 sec
+0cf981ec476c525a2fc1a92652283e74bcc1024c7c5ec411f8a182aee9e5e01f  /build/release/mirage_glm_moe_dsa_latent_bmm_native_probe
+	linux-vdso.so.1 (0x0000fa57d889f000)
+	libcuda.so.1 => not found
+	libcublas.so.13 => /usr/local/cuda/lib64/libcublas.so.13 (0x0000fa57d4ce0000)
+	libstdc++.so.6 => /lib/aarch64-linux-gnu/libstdc++.so.6 (0x0000fa57d4a50000)
+	libgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000fa57d4a10000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000fa57d4850000)
+	/lib/ld-linux-aarch64.so.1 (0x0000fa57d8850000)
+	libcublasLt.so.13 => /usr/local/cuda/lib64/libcublasLt.so.13 (0x0000fa57a9b50000)
+	librt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000fa57a9b20000)
+	libpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000fa57a9af0000)
+	libdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000fa57a9ac0000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000fa57a9a10000)
+-- The CXX compiler identification is GNU 13.3.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Found CUDAToolkit: /usr/local/cuda/targets/sbsa-linux/include;/usr/local/cuda/targets/sbsa-linux/include/cccl (found suitable version "13.0.88", minimum required is "13.0")
+-- Configuring done (0.3s)
+-- Generating done (0.0s)
+-- Build files have been written to: /build/sanitized
+[ 14%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin.dir/src/plugin.cpp.o
+[ 28%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin_contract_test.dir/src/plugin.cpp.o
+[ 42%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_plugin_contract_test.dir/tests/plugin_contract_test.cpp.o
+[ 57%] Linking CXX executable mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+[ 71%] Linking CXX static library libmirage_glm_moe_dsa_latent_bmm_plugin.a
+[ 71%] Built target mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+[ 71%] Built target mirage_glm_moe_dsa_latent_bmm_plugin
+[ 85%] Building CXX object CMakeFiles/mirage_glm_moe_dsa_latent_bmm_native_probe.dir/tools/native_probe.cpp.o
+[100%] Linking CXX executable mirage_glm_moe_dsa_latent_bmm_native_probe
+[100%] Built target mirage_glm_moe_dsa_latent_bmm_native_probe
+Test project /build/sanitized
+    Start 1: mirage_glm_moe_dsa_latent_bmm_plugin_contract_test
+1/1 Test #1: mirage_glm_moe_dsa_latent_bmm_plugin_contract_test ...   Passed    0.03 sec
+
+100% tests passed out of 1
+
+Total Test time (real) =   0.03 sec
+c94d2999952a0fc49da1d2b28cbfd098b6210bfbd42a44acf4222c764d8d03c4  /build/sanitized/mirage_glm_moe_dsa_latent_bmm_native_probe
+	linux-vdso.so.1 (0x0000f2d838c9c000)
+	libasan.so.8 => /lib/aarch64-linux-gnu/libasan.so.8 (0x0000f2d838410000)
+	libcuda.so.1 => not found
+	libcublas.so.13 => /usr/local/cuda/lib64/libcublas.so.13 (0x0000f2d8348d0000)
+	libcublasLt.so.13 => /usr/local/cuda/lib64/libcublasLt.so.13 (0x0000f2d809bd0000)
+	libstdc++.so.6 => /lib/aarch64-linux-gnu/libstdc++.so.6 (0x0000f2d809940000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000f2d809890000)
+	libubsan.so.1 => /lib/aarch64-linux-gnu/libubsan.so.1 (0x0000f2d809220000)
+	libgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000f2d8091e0000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000f2d809020000)
+	/lib/ld-linux-aarch64.so.1 (0x0000f2d838c60000)
+	librt.so.1 => /lib/aarch64-linux-gnu/librt.so.1 (0x0000f2d808ff0000)
+	libpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000f2d808fc0000)
+	libdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000f2d808f90000)
+4e346a7b60a01552bd9bf4bbc6c862e11eb851559c3da3572293345de6aaed75  /usr/local/cuda/lib64/libcublas.so.13
+930418840b747413584867cb7167dd5911dcf4184135589e0334527e9abbac9f  /usr/local/cuda/lib64/libcublasLt.so.13

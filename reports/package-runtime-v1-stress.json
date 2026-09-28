@@ -1,0 +1,1 @@
+{"schema_version":1,"result":"passed","synchronous_stress_cycles":10000,"synchronous_faults":10100,"synchronous_reads":10100,"synchronous_rss_delta_pages":0,"ring_batches":1000,"ring_reads":3030,"ring_rss_delta_pages":0}

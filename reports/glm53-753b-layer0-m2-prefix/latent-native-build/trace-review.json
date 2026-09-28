@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "scope": "isolated actual C2/T2 latent BMM Plugin; not full layer or performance",
+  "review_method": "Main readonly SQLite queries and full native-output comparison",
+  "sqlite_sha256": "6d7f616a1693b3dc58c5d9a0339e316245e9253be3cd369bd658d04f7f2b8c87",
+  "trace_sha256": "a061296997c810b63f0d3b8444db30416d04bb579485fe9908f3e1665efe6408",
+  "receipt_sha256": "fb8460f39c48ae2a6f79e77eed06727f771aea8b4f47cf58a195be303c4fcc9c",
+  "probe_sha256": "3b94970b5d58ecef173b1d026abae2785f049f3bfd3106803a2f1163e4c26295",
+  "native_result_sha256": "42a8b4c1808e57210f5150cb53d49be09db67b1c979065b93cff14aa3fcacfb1",
+  "all_196608_raw_bytes_match_original": true,
+  "capture": {
+    "cuda_skip_some_api_calls": false,
+    "gpu_memory_usage": true,
+    "activation_ranges": 2,
+    "online_ranges": 8,
+    "unclosed_online_ranges": 0,
+    "CUDA_DISABLE_PTX_JIT": "1",
+    "CUDA_CACHE_DISABLE": "1",
+    "memory_cgroup_gib": 96,
+    "seccomp": "unconfined"
+  },
+  "online": {
+    "association": "same globalTid and CPU API contained in NVTX; correlationId plus kernel.globalPid=(globalTid & -16777216)",
+    "api_counts": {
+      "cuCtxGetCurrent": 16,
+      "cuKernelGetFunction": 8,
+      "cuLaunchKernel": 8,
+      "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags": 8,
+      "cudaDeviceGetAttribute_v5000": 8,
+      "cudaGetDevice_v3020": 8
+    },
+    "cuda_api_calls": 56,
+    "nonzero_cuda_api_returns": 0,
+    "allocation_free_load_or_synchronization_api_calls": 0,
+    "gpu_memory_events_between_first_and_last_online": 0,
+    "gpu_kernel_launches": 8,
+    "kernels_per_online_range": 1,
+    "stream_ids": [15, 16],
+    "stream_flags": [2, 2]
+  },
+  "diagnostic_limits": [
+    "No-CUDA/No-NVTX warnings belong to Python verifier PID224, not native child PID237.",
+    "Native child reports Unified Memory tracing unsupported; no UMA migration/page-fault conclusion is made.",
+    "Activation still contains CUDA allocations and library loading outside the online ranges.",
+    "The harness synchronizes and copies results between launch ranges; only the launch ranges are asserted synchronization-free.",
+    "This trace does not prove absence of host malloc, all file access, or a complete unique-UMA ledger.",
+    "Instrumented kernel durations are not used as throughput or latency measurements."
+  ]
+}
