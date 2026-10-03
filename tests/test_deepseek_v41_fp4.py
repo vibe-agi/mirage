@@ -11,6 +11,8 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from frozen_metadata import read_frozen
+
 from mirage.adapters.deepseek_v41 import inspect_deepseek_v41
 from mirage.adapters.deepseek_v41_fp4 import (
     DeepseekV41Fp4ExpertBlockCompiler,
@@ -202,9 +204,13 @@ def official_inspection(value: dict) -> ModelInspection:
 class DeepseekV41OfficialContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        evidence = Path(__file__).parents[1] / "reports/deepseek-v41-flash-admission-20260919"
-        cls.config = json.loads((evidence / "bounded-inputs/reference/config.json").read_bytes())
-        cls.inspection = official_inspection(json.loads((evidence / "inspection.json").read_bytes()))
+        evidence = "deepseek-v41-flash-admission-20260919"
+        cls.config = json.loads(
+            read_frozen(f"{evidence}/bounded-inputs/reference/config.json")
+        )
+        cls.inspection = official_inspection(
+            json.loads(read_frozen(f"{evidence}/inspection.json"))
+        )
 
     def test_complete_official_inventory_is_consumed_once(self):
         contract = inspect_deepseek_v41(self.config, self.inspection)

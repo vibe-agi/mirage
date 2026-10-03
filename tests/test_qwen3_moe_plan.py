@@ -8,18 +8,20 @@ from __future__ import annotations
 import hashlib
 import json
 import unittest
-from pathlib import Path
+
+from frozen_metadata import read_frozen
 
 from mirage.adapters.qwen3_moe_fp8_contract import inspect_qwen3_moe_fp8
+from mirage.errors import MirageError
 from mirage.inspection import ModelInspection, TensorRecord
 from mirage.model import ExpertKey
 from mirage.model_package import validate_model_plan
-from mirage.errors import MirageError
 
 
 def official_contract():
-    root = Path(__file__).resolve().parents[1] / "reports/qwen3-fully-resident-control/metadata"
-    raw = (root / "tensor-inventory-full.json").read_bytes()
+    raw = read_frozen(
+        "qwen3-fully-resident-control/metadata/tensor-inventory-full.json"
+    )
     if hashlib.sha256(raw).hexdigest() != "89b7b8d035998feedee0aa8c4ebeb3c89b0c71402fb548cef5a1fa133bb50391":
         raise AssertionError("frozen complete source inventory changed")
     data = json.loads(raw)
@@ -44,7 +46,7 @@ def official_contract():
                                for e in data["experts"]},
         shard_file_bytes={}, tensor_records=records, warnings=tuple(data["warnings"]),
     )
-    config_raw = (root / "config.json").read_bytes()
+    config_raw = read_frozen("qwen3-fully-resident-control/metadata/config.json")
     if hashlib.sha256(config_raw).hexdigest() != "d33c579e6a0f520344712e22dfb9d6fa49ed23e43ce3f32f12daea43597eddae":
         raise AssertionError("frozen control config changed")
     return inspect_qwen3_moe_fp8(json.loads(config_raw), inspection)

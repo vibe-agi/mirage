@@ -1,16 +1,18 @@
 """Offline byte-reuse seam: no checkpoint/compiler or CUDA test doubles."""
 import hashlib
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+
+from frozen_metadata import materialize_frozen
 
 TOOLS = Path(__file__).resolve().parents[1] / "runtime/experiments/qwen3_moe/resident_control"
 sys.path.insert(0, str(TOOLS))
 from specialize_package import copy_pack, proofs
 
-PROOF_ROOT = Path(__file__).resolve().parents[1] / "reports/qwen3-fully-resident-control/batch-check-3"
+PROOF_PREFIX = "qwen3-fully-resident-control/batch-check-3"
 PROOF_NAMES = ("routed-65.json", "routed-1024.json", "qkv.json", "attention_output.json", "gqa-batch.json",
                "basic-native-17/comparison.json", "basic-native-1024/comparison.json", "basic-native-1/comparison.json")
 
@@ -22,11 +24,12 @@ class BatchProofAdmissionTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="qwen-proof-admission-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.original = {name: (PROOF_ROOT / name).read_bytes() for name in PROOF_NAMES}
-        for name, raw in self.original.items():
-            target = self.root / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw)
+        self.original = {
+            name: materialize_frozen(
+                f"{PROOF_PREFIX}/{name}", self.root / name
+            ).read_bytes()
+            for name in PROOF_NAMES
+        }
 
     def reject_changed(self, name, change):
         value = json.loads(self.original[name])

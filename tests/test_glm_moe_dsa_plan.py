@@ -4,7 +4,8 @@ import hashlib
 import json
 import unittest
 from dataclasses import replace
-from pathlib import Path
+
+from frozen_metadata import read_frozen
 
 from mirage.adapters.glm_moe_dsa import GlmMoeDsaCompilerAdapter
 from mirage.compiler import ModelPlanCompileRequest
@@ -15,10 +16,9 @@ from mirage.model_package import validate_model_plan
 def official_request(
     *, max_positions: int = 128, token_capacity: int = 1
 ) -> ModelPlanCompileRequest:
-    reports = Path(__file__).resolve().parents[1] / "reports"
-    payload = (reports / "glm53-753b-fp8-native-graph.json").read_bytes()
+    payload = read_frozen("glm53-753b-fp8-native-graph.json")
     identity = json.loads(
-        (reports / "glm53-753b-model-plan-contracts.json").read_bytes()
+        read_frozen("glm53-753b-model-plan-contracts.json")
     )["variants"][0]["identity"]
     return ModelPlanCompileRequest(
         graph=json.loads(payload),

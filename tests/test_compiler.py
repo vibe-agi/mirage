@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from frozen_metadata import read_frozen
 from test_execution_package import _fixture, _router_inspection
 from test_glm_moe_dsa_compiler import _glm_moe_dsa_fixture
 from test_model_package import _plan
@@ -170,9 +171,7 @@ class CompilerRegistryTest(unittest.TestCase):
         )
 
     def test_official_glm_moe_dsa_graph_compiles_complete_model_plan(self) -> None:
-        repository = Path(__file__).resolve().parents[1]
-        graph_path = repository / "reports" / "glm53-753b-fp8-native-graph.json"
-        graph_payload = graph_path.read_bytes()
+        graph_payload = read_frozen("glm53-753b-fp8-native-graph.json")
         graph = json.loads(graph_payload)
         adapter = GlmMoeDsaCompilerAdapter()
         plan = adapter.compile_model_plan(
@@ -216,9 +215,7 @@ class CompilerRegistryTest(unittest.TestCase):
         self.assertEqual(sum(view["bytes"] for view in k_norm_views), 21_504)
 
     def test_official_bf16_plan_accounts_for_resident_load_time_casts(self) -> None:
-        repository = Path(__file__).resolve().parents[1]
-        graph_path = repository / "reports" / "glm53-753b-fp8-native-graph.json"
-        graph_payload = graph_path.read_bytes()
+        graph_payload = read_frozen("glm53-753b-fp8-native-graph.json")
         graph = json.loads(graph_payload)
         plan = GlmMoeDsaCompilerAdapter().compile_model_plan(
             ModelPlanCompileRequest(

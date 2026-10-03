@@ -12,6 +12,10 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+from frozen_metadata import read_frozen
+from test_deepseek_v41_fp4 import official_inspection
+from test_model_package import _build_package, _write_activation, _write_json
+
 from mirage.adapters.deepseek_v41 import inspect_deepseek_v41
 from mirage.adapters.deepseek_v41_budget import deepseek_v41_memory_budget
 from mirage.adapters.deepseek_v41_plan import (
@@ -40,10 +44,8 @@ from mirage.rule_h import (
     validate_memory_budget,
 )
 from mirage.source_reader import SourceTensorPayload
-from test_deepseek_v41_fp4 import official_inspection
-from test_model_package import _build_package, _write_activation, _write_json
 
-EVIDENCE = Path(__file__).parents[1] / "reports/deepseek-v41-flash-admission-20260919"
+EVIDENCE = "deepseek-v41-flash-admission-20260919"
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 REVISION = "dba1be0a40aa45a94ad051997016db3960a90277"
 DESIGN_MEM_TOTAL = 127_600_752 * 1024  # GB10 /proc/meminfo, design §3.2
@@ -73,15 +75,14 @@ def _plans(contract, positions=131_072):
     )
 
 
-@unittest.skipUnless(EVIDENCE.is_dir(), "official V4.1 header inventory is not present")
 class DeepseekV41RankPackageTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         config = json.loads(
-            (EVIDENCE / "bounded-inputs/reference/config.json").read_bytes()
+            read_frozen(f"{EVIDENCE}/bounded-inputs/reference/config.json")
         )
         cls.inspection = official_inspection(
-            json.loads((EVIDENCE / "inspection.json").read_bytes())
+            json.loads(read_frozen(f"{EVIDENCE}/inspection.json"))
         )
         cls.contract = inspect_deepseek_v41(config, cls.inspection)
         cls.plans = _plans(cls.contract)

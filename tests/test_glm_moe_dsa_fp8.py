@@ -3,12 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import unittest
-from pathlib import Path
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover - optional Build dependency
     np = None
+
+from frozen_metadata import read_frozen
 
 from mirage.adapters.glm_moe_dsa_fp8 import (
     combine_deepgemm_scales,
@@ -21,12 +22,7 @@ from mirage.errors import MirageError
 class GlmMoeDsaFp8TransformTest(unittest.TestCase):
     @staticmethod
     def _oracle_report():
-        path = (
-            Path(__file__).resolve().parents[1]
-            / "reports"
-            / "glm53-753b-fp8-transform-oracle.json"
-        )
-        return json.loads(path.read_bytes())
+        return json.loads(read_frozen("glm53-753b-fp8-transform-oracle.json"))
 
     def _oracle_input(self):
         assert np is not None

@@ -1,0 +1,175 @@
+{
+  "binary_sha256": "59a168b70f83d6444f5b7b88290bad6fd14216b6420abd076208ba3e23853f68",
+  "cases": [
+    {
+      "case": "initialize_residual_rmsnorm-varying-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "cfa11d8803e3933e4278cc1317bceefb1fe70f5d155a11b794c4839bcd05e5fa",
+          "bytes": 4194304,
+          "equal": true,
+          "expected_sha256": "cfa11d8803e3933e4278cc1317bceefb1fe70f5d155a11b794c4839bcd05e5fa",
+          "file": "output0.bin",
+          "first_different_byte": null
+        },
+        {
+          "actual_sha256": "a8dd860ccc35f3d17116dbba4472bc1daee3cd5b6655156c7e858a6a5b83cda3",
+          "bytes": 4194304,
+          "equal": true,
+          "expected_sha256": "a8dd860ccc35f3d17116dbba4472bc1daee3cd5b6655156c7e858a6a5b83cda3",
+          "file": "state0.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "case": "input_residual_rmsnorm-varying-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "0e79f53ec46fa6c9c946a88aa37e8e0e4a2803fb377d2bb84f3779760b38036a",
+          "bytes": 4194304,
+          "equal": true,
+          "expected_sha256": "0e79f53ec46fa6c9c946a88aa37e8e0e4a2803fb377d2bb84f3779760b38036a",
+          "file": "output0.bin",
+          "first_different_byte": null
+        },
+        {
+          "actual_sha256": "91a59cbabe1432a97c92ac89a246bce5699af250678fa255b05f6cc7cc2ee012",
+          "bytes": 4194304,
+          "equal": true,
+          "expected_sha256": "91a59cbabe1432a97c92ac89a246bce5699af250678fa255b05f6cc7cc2ee012",
+          "file": "state0.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "case": "post_attention_residual_rmsnorm-varying-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "0e79f53ec46fa6c9c946a88aa37e8e0e4a2803fb377d2bb84f3779760b38036a",
+          "bytes": 4194304,
+          "equal": true,
+          "expected_sha256": "0e79f53ec46fa6c9c946a88aa37e8e0e4a2803fb377d2bb84f3779760b38036a",
+          "file": "output0.bin",
+          "first_different_byte": null
+        },
+        {
+          "actual_sha256": "91a59cbabe1432a97c92ac89a246bce5699af250678fa255b05f6cc7cc2ee012",
+          "bytes": 4194304,
+          "equal": true,
+          "expected_sha256": "91a59cbabe1432a97c92ac89a246bce5699af250678fa255b05f6cc7cc2ee012",
+          "file": "state0.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "case": "final_rmsnorm-varying-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "63b2e2218d18692b021f69496c3af28f22d41186577a5234876de65e07a9ed8e",
+          "bytes": 4096,
+          "equal": true,
+          "expected_sha256": "63b2e2218d18692b021f69496c3af28f22d41186577a5234876de65e07a9ed8e",
+          "file": "output0.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "case": "top8-varying-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "bcc3ac1e8ce7e65d4a7684f879285dd4cb215cb5f56f4828b23e44f1437d412e",
+          "bytes": 32768,
+          "equal": true,
+          "expected_sha256": "bcc3ac1e8ce7e65d4a7684f879285dd4cb215cb5f56f4828b23e44f1437d412e",
+          "file": "output0.bin",
+          "first_different_byte": null
+        },
+        {
+          "actual_sha256": "010ed9106ed2ec27bb7bf36bad41da9a47ff233df0d690b76c2b899fad5eaeb1",
+          "bytes": 32768,
+          "equal": true,
+          "expected_sha256": "010ed9106ed2ec27bb7bf36bad41da9a47ff233df0d690b76c2b899fad5eaeb1",
+          "file": "output1.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "case": "embedding-0-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "abceb10178d2cf6ecd96401d5aa23f1c364d25061a4a14cb3c13ad39e17b49e2",
+          "bytes": 4194304,
+          "equal": true,
+          "expected_sha256": "abceb10178d2cf6ecd96401d5aa23f1c364d25061a4a14cb3c13ad39e17b49e2",
+          "file": "output0.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "case": "greedy-first_tie-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+          "bytes": 8,
+          "equal": true,
+          "expected_sha256": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+          "file": "output0.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "case": "router_gate-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "5a84897fa346c64e6f1dd24375c550e54eaef23fe228f6667a155e9cb7162abd",
+          "bytes": 262144,
+          "equal": true,
+          "expected_sha256": "5a84897fa346c64e6f1dd24375c550e54eaef23fe228f6667a155e9cb7162abd",
+          "file": "output0.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    },
+    {
+      "case": "lm_head-c1024-t17",
+      "checks": [
+        {
+          "actual_sha256": "e9583a086a1ed5a71df61f6d6b389674856c477280e22a38174569bc7d695b75",
+          "bytes": 303872,
+          "equal": true,
+          "expected_sha256": "e9583a086a1ed5a71df61f6d6b389674856c477280e22a38174569bc7d695b75",
+          "file": "output0.bin",
+          "first_different_byte": null
+        }
+      ],
+      "exit": 0,
+      "passed": true
+    }
+  ],
+  "full_model": false,
+  "passed": true,
+  "reference_sha256": "c1f54982b8e86a98b533bb4a1f4160095934c74ea9be9291037bff08b03cd569"
+}

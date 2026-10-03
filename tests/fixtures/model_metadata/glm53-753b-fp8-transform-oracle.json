@@ -1,0 +1,85 @@
+{
+  "fixture": {
+    "block_shape": [
+      128,
+      128
+    ],
+    "scale_dtype": "F32_LE",
+    "scale_hex": "acc5273782a8fb3717b7d13852499d396f12833aa69b443b0ad7233c8fc2f53c",
+    "scale_shape": [
+      1,
+      8
+    ],
+    "weight_dtype": "F8_E4M3",
+    "weight_generator": "((flat_index * 73 + 19) % 254); 127 -> 126",
+    "weight_sha256": "d9fa71675aebc20c9cc5febffe7fb404aedcd9a3c4da4047cdb996ba63829b76",
+    "weight_shape": [
+      128,
+      1024
+    ]
+  },
+  "kind": "glm-moe-dsa-fp8-transform-oracle",
+  "output": {
+    "scale": {
+      "bytes": 1024,
+      "dtype": "I32_LE",
+      "element_strides": [
+        1,
+        128
+      ],
+      "layout_id": "deepgemm-mn-major-packed-ue8m0-v1",
+      "logical_prefix_hex": "6f7072747677797a6f7072747677797a6f7072747677797a6f7072747677797a6f7072747677797a6f7072747677797a6f7072747677797a6f7072747677797a",
+      "logical_sha256": "19a25d482d8166f59377c9253a7d0cda67373bcc306f083241016ee07621f677",
+      "physical_prefix_hex": "6f7072746f7072746f7072746f7072746f7072746f7072746f7072746f7072746f7072746f7072746f7072746f7072746f7072746f7072746f7072746f707274",
+      "physical_sha256": "de1fde658395e872b5048f5c4041572adbde01dfe234c4c8a1e8cb4ab5945847",
+      "shape": [
+        128,
+        2
+      ]
+    },
+    "weight": {
+      "bytes": 131072,
+      "dtype": "F8_E4M3",
+      "element_strides": [
+        1024,
+        1
+      ],
+      "physical_prefix_hex": "0e58a1e93481c6115aa2ec3883c9145da6f03a85cc1861a9f23d87d01a62acf54189d21d66b0f9428cd52169b2014690d9226cb5034992da2670b9054c95de29",
+      "physical_sha256": "cab7fe8c011bf708a87bbe01f7fbcb1d45c2e0b2e14a356fd3afbed8f98482dc",
+      "shape": [
+        128,
+        1024
+      ]
+    }
+  },
+  "reference": {
+    "container_image": "ghcr.io/miaai-lab/glm-5.3-flash-2x-dgx-sparks:exl3",
+    "container_image_id": "sha256:6d19a1f1449fbd5a7a4fa525136311b9b3f5ce4c1e4e717d6823e625e1dcbdfa",
+    "cuda_capability": [
+      12,
+      1
+    ],
+    "cuda_device": "NVIDIA GB10",
+    "deepgemm_native": {
+      "bytes": 1462344,
+      "filename": "_C.cpython-312-aarch64-linux-gnu.so",
+      "sha256": "0f8e9775f382275489fa4114c3ba47fef8077bff8fb97ef81cebd9173783b949"
+    },
+    "sources": [
+      {
+        "bytes": 48393,
+        "path": "model_executor/layers/quantization/utils/fp8_utils.py",
+        "sha256": "ba29e79fa8ef4060b49111257550643223dbc8047ccde09ca66cb601d279bd90"
+      },
+      {
+        "bytes": 28051,
+        "path": "utils/deep_gemm.py",
+        "sha256": "ad35146abb793b6d3e05cb4accb2dbd114b54ef9cc68b11e644f6374e28a954b"
+      }
+    ],
+    "torch_version": "2.13.0+cu130",
+    "vllm_version": "0.1.dev20051+g487ecf187"
+  },
+  "schema_version": 1,
+  "status": "pass"
+}

@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "fixtures": {
+    "glm53-753b-fp8-native-graph.json": {
+      "repository_file": "tests/fixtures/model_metadata/glm53-753b-fp8-native-graph.json",
+      "compression": "none",
+      "raw_bytes": 31446,
+      "raw_sha256": "9e44e039587301fcb4f07961b4eb39e586e09d486be4a066aa5b5c560c1c7404",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/Code/github/vibe-agi/mirage-claude/reports/glm53-753b-fp8-native-graph.json"
+      }
+    },
+    "glm53-753b-model-plan-contracts.json": {
+      "repository_file": "tests/fixtures/model_metadata/glm53-753b-model-plan-contracts.json",
+      "compression": "none",
+      "raw_bytes": 7263,
+      "raw_sha256": "eaa10edf5cf5456e7654b0ab80f41cf04a180868c77471bd87d310ef165309c1",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/Code/github/vibe-agi/mirage-claude/reports/glm53-753b-model-plan-contracts.json"
+      }
+    },
+    "glm53-753b-fp8-transform-oracle.json": {
+      "repository_file": "tests/fixtures/model_metadata/glm53-753b-fp8-transform-oracle.json",
+      "compression": "none",
+      "raw_bytes": 2701,
+      "raw_sha256": "ad2f3e348c7f699970c9b8d751302fb0efa371a514ae7d75f560f3b586115578",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/Code/github/vibe-agi/mirage-claude/reports/glm53-753b-fp8-transform-oracle.json"
+      }
+    },
+    "deepseek-v41-flash-admission-20260919/inspection.json": {
+      "repository_file": "tests/fixtures/model_metadata/deepseek-v41-flash-admission-20260919/inspection.json.gz",
+      "compression": "gzip",
+      "raw_bytes": 32885996,
+      "raw_sha256": "058d08f10bf7bbf8011e6fb31d2f034dbf06c69bed2aa443c31eb65d29c03ae4",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/Code/github/vibe-agi/mirage-claude/reports/deepseek-v41-flash-admission-20260919/inspection.json"
+      }
+    },
+    "deepseek-v41-flash-admission-20260919/bounded-inputs/reference/config.json": {
+      "repository_file": "tests/fixtures/model_metadata/deepseek-v41-flash-admission-20260919/bounded-inputs/reference/config.json",
+      "compression": "none",
+      "raw_bytes": 3311,
+      "raw_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/Code/github/vibe-agi/mirage-claude/reports/deepseek-v41-flash-admission-20260919/bounded-inputs/reference/config.json"
+      }
+    },
+    "qwen3-fully-resident-control/metadata/tensor-inventory-full.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/metadata/tensor-inventory-full.json.gz",
+      "compression": "gzip",
+      "raw_bytes": 9902503,
+      "raw_sha256": "89b7b8d035998feedee0aa8c4ebeb3c89b0c71402fb548cef5a1fa133bb50391",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-resident.awf8sp/tensor-inventory-full.json"
+      }
+    },
+    "qwen3-fully-resident-control/metadata/config.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/metadata/config.json",
+      "compression": "none",
+      "raw_bytes": 7156,
+      "raw_sha256": "d33c579e6a0f520344712e22dfb9d6fa49ed23e43ce3f32f12daea43597eddae",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.cache/huggingface/hub/models--Qwen--Qwen3-30B-A3B-FP8/snapshots/d206ba732169f29bb77fbf80fc2c4b81d4d30782/config.json"
+      }
+    },
+    "qwen3-fully-resident-control/batch-check-3/routed-65.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/batch-check-3/routed-65.json",
+      "compression": "none",
+      "raw_bytes": 256,
+      "raw_sha256": "2b94c6c2fc5f997bf3559f8415a443fe5fd9d814c42310321286d790bf83469e",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-native.eNaX8s/batch-check-3/routed-65.json"
+      }
+    },
+    "qwen3-fully-resident-control/batch-check-3/routed-1024.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/batch-check-3/routed-1024.json",
+      "compression": "none",
+      "raw_bytes": 258,
+      "raw_sha256": "cc1721e9a06354a0d061a508c968548677948dc2a306bc002ef17d32bb74ee10",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-native.eNaX8s/batch-check-3/routed-1024.json"
+      }
+    },
+    "qwen3-fully-resident-control/batch-check-3/qkv.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/batch-check-3/qkv.json",
+      "compression": "none",
+      "raw_bytes": 238,
+      "raw_sha256": "59224537f0030f58318b42b30db35aa03b741427efaede6f19b1ae568d0cf14f",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-native.eNaX8s/batch-check-3/qkv.json"
+      }
+    },
+    "qwen3-fully-resident-control/batch-check-3/attention_output.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/batch-check-3/attention_output.json",
+      "compression": "none",
+      "raw_bytes": 251,
+      "raw_sha256": "426342e5115ef330448e9ca71d1323492da4b0547909b3a2b29539df12770683",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-native.eNaX8s/batch-check-3/attention_output.json"
+      }
+    },
+    "qwen3-fully-resident-control/batch-check-3/gqa-batch.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/batch-check-3/gqa-batch.json",
+      "compression": "none",
+      "raw_bytes": 560,
+      "raw_sha256": "88bbd61bbd29a66871e9776a62020a7f2fe3db35ae4406e8acda0e88ac0996e1",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-native.eNaX8s/batch-check-3/gqa-batch.json"
+      }
+    },
+    "qwen3-fully-resident-control/batch-check-3/basic-native-17/comparison.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/batch-check-3/basic-native-17/comparison.json",
+      "compression": "none",
+      "raw_bytes": 5741,
+      "raw_sha256": "769ffdbc3238bea39685b4222c1db70b1ec3ef01bbe8d4609947eeb415d789c9",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-native.eNaX8s/batch-check-3/basic-native-17/comparison.json"
+      }
+    },
+    "qwen3-fully-resident-control/batch-check-3/basic-native-1024/comparison.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/batch-check-3/basic-native-1024/comparison.json",
+      "compression": "none",
+      "raw_bytes": 5759,
+      "raw_sha256": "16167baf6c83de8d8e85ddaa2b841fa1bf6739641b9f68815db7e26119897f6a",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-native.eNaX8s/batch-check-3/basic-native-1024/comparison.json"
+      }
+    },
+    "qwen3-fully-resident-control/batch-check-3/basic-native-1/comparison.json": {
+      "repository_file": "tests/fixtures/model_metadata/qwen3-fully-resident-control/batch-check-3/basic-native-1/comparison.json",
+      "compression": "none",
+      "raw_bytes": 5732,
+      "raw_sha256": "4373e048ef3c9b16ec451396adca35d89ccfd5c850d70c7ba1dbed367fa9d9df",
+      "recovery_source": {
+        "host": "spark-2a59",
+        "path": "/home/null/.local/share/mirage/experiments/qwen3-native.eNaX8s/batch-check-3/basic-native-1/comparison.json"
+      }
+    }
+  }
+}
