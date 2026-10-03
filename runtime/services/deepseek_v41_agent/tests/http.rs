@@ -1402,3 +1402,46 @@ async fn v41_a_side_request_sharing_only_the_system_block_of_a_longer_conversati
     assert_eq!(health["slots"][0]["tokens"].as_u64().unwrap(), history, "{health}");
     assert_eq!(health["slots"][0]["main"], true, "{health}");
 }
+
+#[tokio::test]
+async fn authentication_and_memory_guard_reject_before_body_polling() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for config in [
+        ServiceConfig { api_key: Some("secret".into()), ..test_config() },
+        ServiceConfig { mem_floor: Some(u64::MAX), ..test_config() },
+    ] {
+        let auth = config.api_key.is_some();
+        let h = harness_with(replies(&["ok"]), mock_config(), config);
+        for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/messages/count_tokens"] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let counter = polls.clone();
+            let body = Body::from_stream(async_stream::stream! {
+                counter.fetch_add(1, Ordering::SeqCst);
+                yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{}"));
+            });
+            let response = h.app.clone().oneshot(Request::post(path).body(body).unwrap()).await.unwrap();
+            assert_eq!(polls.load(Ordering::SeqCst), 0, "{path}");
+            if auth { assert_eq!(response.status(), StatusCode::UNAUTHORIZED); }
+            else { assert!(matches!(response.status().as_u16(), 529 | 503)); }
+        }
+    }
+}
+
+#[tokio::test]
+async fn preprocessing_errors_and_context_refusals_return_all_capacity() {
+    let h = harness_with(replies(&["ok"]), MockConfig { slots: vec![128], ..mock_config() }, test_config());
+    for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/messages/count_tokens"] {
+        let response = h.app.clone().oneshot(Request::post(path).body(Body::from("{")).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        if !path.ends_with("count_tokens") {
+            let body = if path == "/v1/responses" { json!({"model":"m", "input":"x".repeat(256)}) } else { json!({"model":"m", "max_tokens":1, "messages":[{"role":"user", "content":"x".repeat(256)}]}) };
+            let (status, _) = post(&h.app, path, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, _) = post(&h.app, "/v1/messages", json!({"model":"m", "max_tokens":1, "messages":[{"role":"user", "content":"hi"}]})).await;
+        assert_eq!(status, StatusCode::OK, "capacity recovered after {path}");
+        let reservations: Vec<_> = (0..h.service.engine().admission_capacity())
+            .map(|_| h.service.engine().try_reserve().unwrap()).collect();
+        drop(reservations);
+    }
+}

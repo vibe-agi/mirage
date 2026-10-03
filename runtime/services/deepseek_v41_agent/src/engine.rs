@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// FNV-1a 64 offset basis; the digest of an empty history.
 pub const DIGEST_SEED: u64 = 0xcbf2_9ce4_8422_2325;
@@ -393,10 +393,18 @@ struct State {
     backend_stats: Option<serde_json::Value>,
 }
 
+/// A single generation reservation. It can only be submitted once, and its
+/// shared backing owner may outlive a cancelled HTTP caller in blocking work.
+pub struct AdmissionPermit {
+    owner: std::sync::Weak<Engine>,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
 pub struct Engine {
     backend: Arc<dyn SessionBackend>,
     config: EngineConfig,
     permits: Arc<Semaphore>,
+    reservations: Arc<Semaphore>,
     waiting: AtomicUsize,
     running: AtomicBool,
     state: Mutex<State>,
@@ -429,6 +437,7 @@ impl Engine {
         let slots = backend.info().slots.iter().map(|&c| Slot::new(c)).collect();
         Arc::new(Self {
             backend,
+            reservations: Arc::new(Semaphore::new(config.max_queue.saturating_add(1))),
             config,
             permits: Arc::new(Semaphore::new(1)),
             waiting: AtomicUsize::new(0),
@@ -510,12 +519,36 @@ impl Engine {
         self.backend.failure()
     }
 
+    /// One executing request plus the configured waiting capacity.
+    pub fn admission_capacity(&self) -> usize { self.config.max_queue.saturating_add(1) }
+
+    pub fn try_reserve(self: &Arc<Self>) -> Result<AdmissionPermit, SubmitError> {
+        if !self.backend.is_healthy() {
+            return Err(SubmitError::Unavailable(
+                self.backend.failure().unwrap_or_else(|| "model backend exited".into()),
+            ));
+        }
+        let permit = self.reservations.clone().try_acquire_owned()
+            .map_err(|_| SubmitError::QueueFull { depth: self.config.max_queue })?;
+        Ok(AdmissionPermit { owner: Arc::downgrade(self), _permit: Arc::new(permit) })
+    }
+
     /// Validate and enqueue a job. Events arrive on the returned receiver;
     /// dropping it cancels the job (dequeue or backend cancel).
     pub fn submit(
         self: &Arc<Self>,
         job: Job,
     ) -> Result<mpsc::UnboundedReceiver<JobEvent>, SubmitError> {
+        let permit = self.try_reserve()?;
+        self.submit_reserved(job, permit)
+    }
+
+    pub fn submit_reserved(
+        self: &Arc<Self>,
+        job: Job,
+        permit: AdmissionPermit,
+    ) -> Result<mpsc::UnboundedReceiver<JobEvent>, SubmitError> {
+        assert!(std::sync::Weak::ptr_eq(&permit.owner, &Arc::downgrade(self)), "reservation belongs to another engine");
         if job.prompt.is_empty() {
             return Err(SubmitError::EmptyPrompt);
         }
@@ -533,14 +566,13 @@ impl Engine {
                 capacity,
             });
         }
-        let depth = self.waiting.fetch_add(1, Ordering::SeqCst);
-        if depth >= self.config.max_queue {
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
-            return Err(SubmitError::QueueFull { depth });
-        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::unbounded_channel();
         let engine = self.clone();
-        tokio::spawn(async move { engine.run(job, tx).await });
+        tokio::spawn(async move {
+            let _reservation = permit;
+            engine.run(job, tx).await;
+        });
         Ok(rx)
     }
 
@@ -743,6 +775,10 @@ impl Engine {
                 }
             }
         };
+        if !self.backend.is_healthy() {
+            let _ = tx.send(JobEvent::Failed(self.backend.failure().unwrap_or_else(|| "model backend exited".into())));
+            return;
+        }
         self.running.store(true, Ordering::SeqCst);
         let queued_ms = queued_at.elapsed().as_millis() as u64;
         let plan = self.plan(&job);

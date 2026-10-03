@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_stream::stream;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -70,7 +70,8 @@ use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt};
 
-use crate::engine::{Engine, Job, JobEvent, RequestClass, Sampling, StopReason, SubmitError};
+use crate::admission::{PreprocessBudget, PreprocessLease};
+use crate::engine::{AdmissionPermit, Engine, Job, JobEvent, RequestClass, Sampling, StopReason, SubmitError};
 use crate::expert_stats;
 use crate::protocol::{
     self, ErrorKind, Hints, Protocol, anthropic_input_and_max_tokens, anthropic_prompt_too_long,
@@ -130,6 +131,10 @@ pub struct ServiceConfig {
     /// Rule H: refuse new requests while `MemAvailable` is below this many
     /// bytes (`None` = no check).
     pub mem_floor: Option<u64>,
+    /// Aggregate body and rendered-segment bytes held during preprocessing.
+    pub preprocess_max_bytes: usize,
+    /// Maximum concurrent parse/render/tokenize stages.
+    pub preprocess_concurrency: usize,
     /// Debugging aid: write every rendered prompt (with the V4.1 official
     /// message list) to this directory as `<n>-prompt.json`. Contains prompts.
     pub dump_prompts: Option<std::path::PathBuf>,
@@ -169,6 +174,8 @@ impl ServiceConfig {
             default_seed: None,
             force_greedy: false,
             mem_floor: None,
+            preprocess_max_bytes: 67_108_864,
+            preprocess_concurrency: 1,
             dump_prompts: None,
             log_capture: None,
         }
@@ -195,6 +202,15 @@ fn env_parse<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
 impl ServiceConfig {
     pub fn from_env(card: &ModelCard) -> Result<Self, String> {
         let mut config = Self::for_card(card);
+        for (name, target) in [
+            ("MIRAGE_PREPROCESS_MAX_BYTES", &mut config.preprocess_max_bytes),
+            ("MIRAGE_PREPROCESS_CONCURRENCY", &mut config.preprocess_concurrency),
+        ] {
+            if let Some(value) = env_parse::<usize>(name)? {
+                if value == 0 { return Err(format!("{name} must be greater than zero")); }
+                *target = value;
+            }
+        }
         if let Ok(model) = std::env::var("MIRAGE_SERVED_MODEL") {
             if !model.is_empty() {
                 config.served_model = model;
@@ -322,6 +338,9 @@ struct Inner {
     card: &'static ModelCard,
     engine: Arc<Engine>,
     tokenizer: Arc<Tokenizer>,
+    preprocess: Arc<PreprocessBudget>,
+    #[cfg(test)]
+    encode_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     eos_id: u32,
     think_end_id: Option<u32>,
     config: ServiceConfig,
@@ -526,6 +545,18 @@ struct Prepared {
     custom_tools: HashSet<String>,
 }
 
+type Tokenized = (Vec<u32>, usize, Vec<usize>);
+
+/// Keep parsed input charged and heavy work bounded until it is converted into
+/// the small amount of state needed to generate the response.
+struct Preprocessed {
+    prepared: Prepared,
+    tokenized: Tokenized,
+    lease: PreprocessLease,
+    heavy: tokio::sync::OwnedSemaphorePermit,
+    reservation: Option<AdmissionPermit>,
+}
+
 enum Admission {
     Ready {
         prompt: Vec<u32>,
@@ -545,6 +576,10 @@ impl V4Service {
         tokenizer: Arc<Tokenizer>,
         config: ServiceConfig,
     ) -> Result<Self, String> {
+        if config.preprocess_max_bytes == 0 || config.preprocess_concurrency == 0 {
+            return Err("preprocessing limits must be greater than zero".into());
+        }
+        let preprocess = PreprocessBudget::new(engine.admission_capacity(), config.preprocess_max_bytes, config.preprocess_concurrency);
         let eos_id = tokenizer
             .token_to_id(card.eos)
             .ok_or("tokenizer has no DeepSeek EOS token")?;
@@ -570,6 +605,9 @@ impl V4Service {
                 splice: SpliceStore::new(config.splice, 512),
                 engine,
                 tokenizer,
+                preprocess,
+                #[cfg(test)]
+                encode_hook: Mutex::new(None),
                 eos_id,
                 think_end_id,
                 config,
@@ -581,6 +619,48 @@ impl V4Service {
                 prompt_dumps: AtomicU64::new(1),
             }),
         })
+    }
+
+    /// Reserve before polling a body. All large temporaries and all permits
+    /// move into the blocking closure, so dropping its JoinHandle cannot
+    /// release capacity while the tokenizer is still running.
+    async fn preprocess(
+        &self,
+        protocol: Protocol,
+        headers: HeaderMap,
+        body: Body,
+        count: bool,
+        prepare: fn(&V4Service, &HeaderMap, &[u8]) -> Result<Prepared, Response>,
+    ) -> Result<Preprocessed, Response> {
+        self.authorize(protocol, &headers)?;
+        let meta = Meta {
+            protocol, id: "admission".into(), model: self.inner.config.served_model.clone(),
+            stream: false, thinking: false, effort: None, started: Instant::now(),
+            sampling: None, class: RequestClass::Main, agent: false,
+        };
+        if let Some(response) = self.memory_guard(&meta) { return Err(response); }
+        let reservation = if count { None } else {
+            Some(self.inner.engine.try_reserve().map_err(|error| self.submit_error(&meta, error))?)
+        };
+        let mut lease = self.inner.preprocess.try_enter().map_err(|error| self.submit_error(&meta, error))?;
+        let heavy = lease.acquire_heavy().await.map_err(|error| self.submit_error(&meta, error))?;
+        let mut stream = body.into_data_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| error_response(protocol, ErrorKind::InvalidRequest, &error.to_string()))?;
+            if chunk.len() > (64 * 1024 * 1024usize).saturating_sub(bytes.len()) {
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, "Failed to buffer the request body: length limit exceeded").into_response());
+            }
+            lease.try_charge(chunk.len()).map_err(|error| self.submit_error(&meta, error))?;
+            bytes.extend_from_slice(&chunk);
+        }
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _heavy = heavy;
+            let prepared = prepare(&service, &headers, &bytes)?;
+            let tokenized = service.render_and_tokenize(&prepared, &mut lease)?;
+            Ok(Preprocessed { prepared, tokenized, lease, heavy: _heavy, reservation })
+        }).await.map_err(|error| error_response(protocol, ErrorKind::Internal, &error.to_string()))?
     }
 
     pub fn card(&self) -> &'static ModelCard {
@@ -728,7 +808,7 @@ impl V4Service {
     /// The prompt tokens, the number of spliced assistant turns, and the token
     /// positions of the shared-prefix boundaries (the rollback points the
     /// backend may keep a checkpoint at).
-    fn tokenize_segments(&self, segments: &[Segment]) -> Result<(Vec<u32>, usize, Vec<usize>), String> {
+    fn tokenize_segments(&self, segments: &[Segment]) -> Result<Tokenized, String> {
         let tokenizer = &self.inner.tokenizer;
         let mut tokens = Vec::new();
         let mut text = String::new();
@@ -736,6 +816,8 @@ impl V4Service {
         let mut boundaries = Vec::new();
         let flush = |text: &mut String, tokens: &mut Vec<u32>| -> Result<(), String> {
             if !text.is_empty() {
+                #[cfg(test)]
+                if let Some(hook) = self.inner.encode_hook.lock().expect("encode hook").clone() { hook(); }
                 let encoding = tokenizer
                     .encode(text.as_str(), false)
                     .map_err(|error| format!("cannot tokenize prompt: {error}"))?;
@@ -771,10 +853,11 @@ impl V4Service {
         Ok((tokens, spliced, boundaries))
     }
 
-    async fn render_and_tokenize(
+    fn render_and_tokenize(
         &self,
         prepared: &Prepared,
-    ) -> Result<(Vec<u32>, usize, Vec<usize>), Response> {
+        lease: &mut PreprocessLease,
+    ) -> Result<Tokenized, Response> {
         let config = &self.inner.config;
         let protocol = prepared.meta.protocol;
         let conversation = &prepared.request.conversation;
@@ -783,11 +866,16 @@ impl V4Service {
             .card
             .render_prompt_segments(conversation, config.drop_thinking, prepared.effort, config.images)
             .map_err(|error| error_response(protocol, ErrorKind::InvalidRequest, &error))?;
+        for segment in &segments {
+            let bytes = match segment {
+                Segment::Text(text) => text.len(),
+                Segment::AssistantBody { text, canonical } => text.len().saturating_add(canonical.len()),
+                Segment::Boundary => 0,
+            };
+            lease.try_charge(bytes).map_err(|error| self.submit_error(&prepared.meta, error))?;
+        }
         self.dump_prompt(prepared, &segments);
-        let service = self.clone();
-        tokio::task::spawn_blocking(move || service.tokenize_segments(&segments))
-            .await
-            .map_err(|error| error_response(protocol, ErrorKind::Internal, &error.to_string()))?
+        self.tokenize_segments(&segments)
             .map_err(|error| error_response(protocol, ErrorKind::Internal, &error))
     }
 
@@ -799,11 +887,8 @@ impl V4Service {
     }
 
     /// Capacity and max-token policy. Returns the prompt and output budget.
-    async fn admit(&self, prepared: &Prepared) -> Admission {
-        let (prompt, spliced, rollback_points) = match self.render_and_tokenize(prepared).await {
-            Ok(result) => result,
-            Err(response) => return Admission::Reject(response),
-        };
+    fn admit(&self, prepared: &Prepared, tokenized: Tokenized) -> Admission {
+        let (prompt, spliced, rollback_points) = tokenized;
         let config = &self.inner.config;
         let meta = &prepared.meta;
         let explicit = prepared
@@ -982,7 +1067,7 @@ impl V4Service {
     /// Run an admitted request and build the protocol response.
     async fn respond<I, R>(
         &self,
-        prepared: Prepared,
+        work: Preprocessed,
         generator: I,
         error_event: Arc<dyn Fn(ErrorKind, &str) -> Event + Send + Sync>,
         keepalive: Event,
@@ -993,7 +1078,8 @@ impl V4Service {
         I::Chunk: Serialize + Send + 'static,
         R: ProtocolResponse<ChunkGenerator = I> + Serialize,
     {
-        let (prompt, max_new_tokens, spliced, rollback_points) = match self.admit(&prepared).await {
+        let Preprocessed { prepared, tokenized, lease, heavy, reservation } = work;
+        let (prompt, max_new_tokens, spliced, rollback_points) = match self.admit(&prepared, tokenized) {
             Admission::Ready {
                 prompt,
                 max_new_tokens,
@@ -1007,6 +1093,7 @@ impl V4Service {
             request,
             hints,
             class,
+            custom_tools,
             ..
         } = prepared;
         meta.sampling = self.sampling(
@@ -1033,7 +1120,7 @@ impl V4Service {
             sampling: meta.sampling,
             rollback_points,
         };
-        let rx = match self.inner.engine.submit(job) {
+        let rx = match self.inner.engine.submit_reserved(job, reservation.expect("generation reservation")) {
             Ok(rx) => rx,
             Err(error) => return self.submit_error(&meta, error),
         };
@@ -1047,6 +1134,11 @@ impl V4Service {
             request.parsing_options,
         )
         .with_tokenizer(self.inner.tokenizer.clone());
+        drop(request.conversation);
+        drop(hints);
+        drop(custom_tools);
+        drop(lease);
+        drop(heavy);
         let processed = processor.process(inference_stream(rx, tap.clone()));
         let service = self.clone();
 
@@ -1196,7 +1288,7 @@ impl V4Service {
         );
     }
 
-    fn dump(&self, path: &str, headers: &HeaderMap, body: &Bytes) {
+    fn dump(&self, path: &str, headers: &HeaderMap, body: &[u8]) {
         let Some(dir) = &self.inner.config.dump_requests else {
             return;
         };
@@ -1220,7 +1312,7 @@ impl V4Service {
     }
 }
 
-fn parse_body(protocol: Protocol, body: &Bytes) -> Result<Value, Response> {
+fn parse_body(protocol: Protocol, body: &[u8]) -> Result<Value, Response> {
     serde_json::from_slice(body).map_err(|error| {
         error_response(
             protocol,
@@ -1276,45 +1368,13 @@ fn responses_failed_stream(meta: &Meta, code: &str, message: &str) -> Response {
 async fn anthropic_messages(
     State(service): State<V4Service>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    let protocol = Protocol::Anthropic;
-    if let Err(response) = service.authorize(protocol, &headers) {
-        return response;
-    }
-    service.dump("/v1/messages", &headers, &body);
-    let mut value = match parse_body(protocol, &body) {
-        Ok(value) => value,
+    let work = match service.preprocess(Protocol::Anthropic, headers, body, false, prepare_anthropic_messages).await {
+        Ok(result) => result,
         Err(response) => return response,
     };
-    let mut hints = match protocol::normalize_anthropic(
-        &mut value,
-        service.inner.config.strip_attribution,
-        header(&headers, "x-claude-code-session-id"),
-    ) {
-        Ok(hints) => hints,
-        Err(message) => return error_response(protocol, ErrorKind::InvalidRequest, &message),
-    };
-    // Each subagent conversation keeps its own side slot (engine `plan`).
-    hints.agent = header(&headers, "x-claude-code-agent-id").map(str::to_string);
-    let class = match header(&headers, "x-claude-code-request-class") {
-        Some("auxiliary") => RequestClass::Auxiliary,
-        _ => RequestClass::Main,
-    };
-    let input: MessagesRequest = match deserialize(protocol, value) {
-        Ok(input) => input,
-        Err(response) => return response,
-    };
-    let model = match service.resolve_model(protocol, &input.model) {
-        Ok(model) => model,
-        Err(response) => return response,
-    };
-    let request = match input.convert(service.conversion_options()) {
-        Ok(request) => request,
-        Err(error) => return V4Service::conversion_error(protocol, error),
-    };
-    let meta = service.meta(protocol, "msg_", model, hints.stream);
-    let prepared = service.finish_prepare(meta, request, hints, class, false);
+    let prepared = &work.prepared;
     let generator = MessagesRequest::chunk_generator(
         &prepared.request,
         prepared.meta.id.clone(),
@@ -1322,81 +1382,32 @@ async fn anthropic_messages(
     );
     let ping = || Event::default().event("ping").data(r#"{"type": "ping"}"#);
     service
-        .respond::<_, MessagesResponse>(prepared, generator, Arc::new(anthropic_error_event), ping(), ping())
+        .respond::<_, MessagesResponse>(work, generator, Arc::new(anthropic_error_event), ping(), ping())
         .await
 }
 
 async fn anthropic_count_tokens(
     State(service): State<V4Service>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    let protocol = Protocol::Anthropic;
-    if let Err(response) = service.authorize(protocol, &headers) {
-        return response;
-    }
-    let mut value = match parse_body(protocol, &body) {
-        Ok(value) => value,
+    let work = match service.preprocess(Protocol::Anthropic, headers, body, true, prepare_anthropic_count_tokens).await {
+        Ok(result) => result,
         Err(response) => return response,
     };
-    service.dump("/v1/messages/count_tokens", &headers, &body);
-    let hints = match protocol::normalize_anthropic(&mut value, service.inner.config.strip_attribution, None) {
-        Ok(hints) => hints,
-        Err(message) => return error_response(protocol, ErrorKind::InvalidRequest, &message),
-    };
-    let input: MessagesRequest = match deserialize(protocol, value) {
-        Ok(input) => input,
-        Err(response) => return response,
-    };
-    let model = match service.resolve_model(protocol, &input.model) {
-        Ok(model) => model,
-        Err(response) => return response,
-    };
-    let request = match input.convert(service.conversion_options()) {
-        Ok(request) => request,
-        Err(error) => return V4Service::conversion_error(protocol, error),
-    };
-    let meta = service.meta(protocol, "count_", model, false);
-    let prepared = service.finish_prepare(meta, request, hints, RequestClass::Main, false);
-    match service.render_and_tokenize(&prepared).await {
-        Ok((tokens, _, _)) => Json(json!({"input_tokens": tokens.len()})).into_response(),
-        Err(response) => response,
-    }
+    Json(json!({"input_tokens": work.tokenized.0.len()})).into_response()
 }
 
 async fn chat_completions(
     State(service): State<V4Service>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    let protocol = Protocol::Chat;
-    if let Err(response) = service.authorize(protocol, &headers) {
-        return response;
-    }
-    let mut value = match parse_body(protocol, &body) {
-        Ok(value) => value,
+    let work = match service.preprocess(Protocol::Chat, headers, body, false, prepare_chat_completions).await {
+        Ok(result) => result,
         Err(response) => return response,
     };
-    service.dump("/v1/chat/completions", &headers, &body);
-    let hints = match protocol::normalize_chat(&mut value) {
-        Ok(hints) => hints,
-        Err(message) => return error_response(protocol, ErrorKind::InvalidRequest, &message),
-    };
-    let input: ChatCompletionRequest = match deserialize(protocol, value) {
-        Ok(input) => input,
-        Err(response) => return response,
-    };
-    let model = match service.resolve_model(protocol, &input.model) {
-        Ok(model) => model,
-        Err(response) => return response,
-    };
-    let include_usage = input.include_usage();
-    let request = match input.convert(service.conversion_options()) {
-        Ok(request) => request,
-        Err(error) => return V4Service::conversion_error(protocol, error),
-    };
-    let meta = service.meta(protocol, "chatcmpl-", model, hints.stream);
-    let prepared = service.finish_prepare(meta, request, hints, RequestClass::Main, include_usage);
+    let prepared = &work.prepared;
     let generator = ChatCompletionRequest::chunk_generator(
         &prepared.request,
         prepared.meta.id.clone(),
@@ -1421,7 +1432,7 @@ async fn chat_completions(
     });
     service
         .respond::<_, ChatCompletionResponse>(
-            prepared,
+            work,
             generator,
             error_event,
             keepalive,
@@ -1433,43 +1444,19 @@ async fn chat_completions(
 async fn responses(
     State(service): State<V4Service>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    let protocol = Protocol::Responses;
-    if let Err(response) = service.authorize(protocol, &headers) {
-        return response;
-    }
-    let mut value = match parse_body(protocol, &body) {
-        Ok(value) => value,
+    let work = match service.preprocess(Protocol::Responses, headers, body, false, prepare_responses).await {
+        Ok(result) => result,
         Err(response) => return response,
     };
-    service.dump("/v1/responses", &headers, &body);
-    let hints = match protocol::normalize_responses(&mut value) {
-        Ok(hints) => hints,
-        Err(message) => return error_response(protocol, ErrorKind::InvalidRequest, &message),
-    };
-    let input: ResponsesRequest = match deserialize(protocol, value) {
-        Ok(input) => input,
-        Err(response) => return response,
-    };
-    let model = match service.resolve_model(protocol, &input.model) {
-        Ok(model) => model,
-        Err(response) => return response,
-    };
-    let mut custom_tools = input.custom_tool_names();
-    let request = match input.convert(service.conversion_options()) {
-        Ok(request) => request,
-        Err(error) => return V4Service::conversion_error(protocol, error),
-    };
-    let meta = service.meta(protocol, "resp_", model, hints.stream);
-    let mut prepared = service.finish_prepare(meta, request, hints, RequestClass::Main, false);
-    custom_tools.extend(prepared.custom_tools.drain());
+    let prepared = &work.prepared;
     let generator = ResponsesRequest::chunk_generator(
         &prepared.request,
         prepared.meta.id.clone(),
         prepared.meta.model.clone(),
     )
-    .with_custom_tool_names(custom_tools);
+    .with_custom_tool_names(prepared.custom_tools.clone());
     let failure_meta = prepared.meta.clone();
     let error_event = Arc::new(move |_kind: ErrorKind, message: &str| {
         Event::default().event("response.failed").data(
@@ -1482,7 +1469,7 @@ async fn responses(
     });
     let keepalive = || Event::default().event("keepalive").data(r#"{"type":"keepalive"}"#);
     service
-        .respond::<_, ResponsesResponse>(prepared, generator, error_event, keepalive(), keepalive())
+        .respond::<_, ResponsesResponse>(work, generator, error_event, keepalive(), keepalive())
         .await
 }
 
@@ -1601,4 +1588,204 @@ pub fn router(service: V4Service) -> Router {
         .fallback(not_found)
         .with_state(service)
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+}
+
+fn prepare_anthropic_messages(service: &V4Service, headers: &HeaderMap, body: &[u8]) -> Result<Prepared, Response> {
+    let protocol = Protocol::Anthropic;
+    service.dump("/v1/messages", headers, body);
+    let mut value = match parse_body(protocol, body) {
+        Ok(value) => value,
+        Err(response) => return Err(response),
+    };
+    let mut hints = match protocol::normalize_anthropic(
+        &mut value,
+        service.inner.config.strip_attribution,
+        header(&headers, "x-claude-code-session-id"),
+    ) {
+        Ok(hints) => hints,
+        Err(message) => return Err(error_response(protocol, ErrorKind::InvalidRequest, &message)),
+    };
+    // Each subagent conversation keeps its own side slot (engine `plan`).
+    hints.agent = header(&headers, "x-claude-code-agent-id").map(str::to_string);
+    let class = match header(&headers, "x-claude-code-request-class") {
+        Some("auxiliary") => RequestClass::Auxiliary,
+        _ => RequestClass::Main,
+    };
+    let input: MessagesRequest = match deserialize(protocol, value) {
+        Ok(input) => input,
+        Err(response) => return Err(response),
+    };
+    let model = match service.resolve_model(protocol, &input.model) {
+        Ok(model) => model,
+        Err(response) => return Err(response),
+    };
+    let request = match input.convert(service.conversion_options()) {
+        Ok(request) => request,
+        Err(error) => return Err(V4Service::conversion_error(protocol, error)),
+    };
+    let meta = service.meta(protocol, "msg_", model, hints.stream);
+    let prepared = service.finish_prepare(meta, request, hints, class, false);
+    Ok(prepared)
+}
+
+fn prepare_anthropic_count_tokens(service: &V4Service, headers: &HeaderMap, body: &[u8]) -> Result<Prepared, Response> {
+    let protocol = Protocol::Anthropic;
+    let mut value = match parse_body(protocol, body) {
+        Ok(value) => value,
+        Err(response) => return Err(response),
+    };
+    service.dump("/v1/messages/count_tokens", headers, body);
+    let hints = match protocol::normalize_anthropic(&mut value, service.inner.config.strip_attribution, None) {
+        Ok(hints) => hints,
+        Err(message) => return Err(error_response(protocol, ErrorKind::InvalidRequest, &message)),
+    };
+    let input: MessagesRequest = match deserialize(protocol, value) {
+        Ok(input) => input,
+        Err(response) => return Err(response),
+    };
+    let model = match service.resolve_model(protocol, &input.model) {
+        Ok(model) => model,
+        Err(response) => return Err(response),
+    };
+    let request = match input.convert(service.conversion_options()) {
+        Ok(request) => request,
+        Err(error) => return Err(V4Service::conversion_error(protocol, error)),
+    };
+    let meta = service.meta(protocol, "count_", model, false);
+    let prepared = service.finish_prepare(meta, request, hints, RequestClass::Main, false);
+    Ok(prepared)
+}
+
+fn prepare_chat_completions(service: &V4Service, headers: &HeaderMap, body: &[u8]) -> Result<Prepared, Response> {
+    let protocol = Protocol::Chat;
+    let mut value = match parse_body(protocol, body) {
+        Ok(value) => value,
+        Err(response) => return Err(response),
+    };
+    service.dump("/v1/chat/completions", headers, body);
+    let hints = match protocol::normalize_chat(&mut value) {
+        Ok(hints) => hints,
+        Err(message) => return Err(error_response(protocol, ErrorKind::InvalidRequest, &message)),
+    };
+    let input: ChatCompletionRequest = match deserialize(protocol, value) {
+        Ok(input) => input,
+        Err(response) => return Err(response),
+    };
+    let model = match service.resolve_model(protocol, &input.model) {
+        Ok(model) => model,
+        Err(response) => return Err(response),
+    };
+    let include_usage = input.include_usage();
+    let request = match input.convert(service.conversion_options()) {
+        Ok(request) => request,
+        Err(error) => return Err(V4Service::conversion_error(protocol, error)),
+    };
+    let meta = service.meta(protocol, "chatcmpl-", model, hints.stream);
+    let prepared = service.finish_prepare(meta, request, hints, RequestClass::Main, include_usage);
+    Ok(prepared)
+}
+
+fn prepare_responses(service: &V4Service, headers: &HeaderMap, body: &[u8]) -> Result<Prepared, Response> {
+    let protocol = Protocol::Responses;
+    let mut value = match parse_body(protocol, body) {
+        Ok(value) => value,
+        Err(response) => return Err(response),
+    };
+    service.dump("/v1/responses", headers, body);
+    let hints = match protocol::normalize_responses(&mut value) {
+        Ok(hints) => hints,
+        Err(message) => return Err(error_response(protocol, ErrorKind::InvalidRequest, &message)),
+    };
+    let input: ResponsesRequest = match deserialize(protocol, value) {
+        Ok(input) => input,
+        Err(response) => return Err(response),
+    };
+    let model = match service.resolve_model(protocol, &input.model) {
+        Ok(model) => model,
+        Err(response) => return Err(response),
+    };
+    let mut custom_tools = input.custom_tool_names();
+    let request = match input.convert(service.conversion_options()) {
+        Ok(request) => request,
+        Err(error) => return Err(V4Service::conversion_error(protocol, error)),
+    };
+    let meta = service.meta(protocol, "resp_", model, hints.stream);
+    let mut prepared = service.finish_prepare(meta, request, hints, RequestClass::Main, false);
+    custom_tools.extend(prepared.custom_tools.drain());
+    prepared.custom_tools = custom_tools;
+    Ok(prepared)
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use std::sync::{Condvar, atomic::{AtomicBool, AtomicUsize}};
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use crate::{engine::EngineConfig, mock::{MockBackend, MockConfig}, model_card::DEEPSEEK_V41_FLASH, testing::byte_level_tokenizer};
+
+    struct Release(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detached_tokenizer_keeps_bytes_heavy_and_generation_until_it_finishes() {
+        for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/messages/count_tokens"] {
+            let engine = Engine::new(Arc::new(MockBackend::new(MockConfig { slots: vec![65536], vocab_size: 512, ..MockConfig::default() }, Arc::new(|_| vec![32]))), EngineConfig { max_queue: 1, ..EngineConfig::default() });
+            let config = ServiceConfig { preprocess_max_bytes: 4096, log_requests: false, ..ServiceConfig::for_card(&DEEPSEEK_V41_FLASH) };
+            let service = V4Service::new(&DEEPSEEK_V41_FLASH, engine.clone(), Arc::new(byte_level_tokenizer()), config).unwrap();
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Release(gate.clone()); // Even a failed assertion releases the blocking task.
+            let first = AtomicBool::new(true);
+            let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+            *service.inner.encode_hook.lock().unwrap() = Some(Arc::new(move || {
+                if first.swap(false, Ordering::SeqCst) {
+                    entered_tx.send(()).unwrap();
+                    let mut ready = gate.0.lock().unwrap();
+                    while !*ready { ready = gate.1.wait(ready).unwrap(); }
+                }
+            }));
+            let app = router(service.clone());
+            let value = if path == "/v1/responses" { json!({"model":"m", "input":"hello", "max_output_tokens":2}) } else { json!({"model":"m", "max_tokens":2, "messages":[{"role":"user", "content":"hello"}]}) };
+            let first = tokio::spawn(app.clone().oneshot(Request::post(path).body(Body::from(value.to_string())).unwrap()));
+            tokio::time::timeout(Duration::from_secs(2), entered_rx.recv()).await.unwrap().unwrap();
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+
+            let reservation = engine.try_reserve().unwrap();
+            if path.ends_with("count_tokens") { assert!(engine.try_reserve().is_ok()); }
+            else { assert!(engine.try_reserve().is_err(), "detached generation still owns admission: {path}"); }
+            drop(reservation);
+            let mut probe = service.inner.preprocess.try_enter().unwrap();
+            assert!(probe.try_charge(4096).is_err(), "detached task still holds body/render bytes: {path}");
+            assert!(tokio::time::timeout(Duration::from_millis(25), probe.acquire_heavy()).await.is_err(), "detached tokenizer still owns heavy permit: {path}");
+            drop(probe);
+
+            let polls = Arc::new(AtomicUsize::new(0));
+            let poll_counter = polls.clone();
+            let second_body = Body::from_stream(stream! {
+                poll_counter.fetch_add(1, Ordering::SeqCst);
+                yield Ok::<_, Infallible>(axum::body::Bytes::from(json!({"model":"m", "messages":[{"role":"user", "content":"next"}]}).to_string()));
+            });
+            let mut second = tokio::spawn(app.clone().oneshot(Request::post("/v1/messages/count_tokens").body(second_body).unwrap()));
+            assert!(tokio::time::timeout(Duration::from_millis(25), &mut second).await.is_err());
+            assert_eq!(polls.load(Ordering::SeqCst), 0, "heavy waiter must not read its body: {path}");
+            for cheap in ["/healthz", "/v1/models"] {
+                let response = tokio::time::timeout(Duration::from_secs(1), app.clone().oneshot(Request::get(cheap).body(Body::empty()).unwrap())).await.unwrap().unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+            drop(release);
+            let response = tokio::time::timeout(Duration::from_secs(2), second).await.unwrap().unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            let a = engine.try_reserve().unwrap();
+            let b = engine.try_reserve().unwrap();
+            drop((a, b));
+            service.inner.preprocess.try_enter().unwrap().try_charge(4096).unwrap();
+        }
+    }
 }

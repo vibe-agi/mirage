@@ -6,6 +6,7 @@
 //! DeepSeek-V4.1-Flash ([`dsv41`], the default) or DeepSeek-V4-Flash-0731
 //! ([`dsv4`]).
 
+pub mod admission;
 pub mod dsv4;
 pub mod dsv41;
 pub mod engine;
