@@ -855,43 +855,132 @@ void ExpertStore::io_loop() noexcept {
 
 // -------------------------------------------------------------- acquire --
 
-void ExpertStore::pin_demand_page_locked(DemandContext& context, DemandPage& entry) {
-  entry.token = arena_.pin(entry.page, context.admission == ExpertAdmission::cache, true);
-  note_use_locked(entry.token.slot);
-  entry.pinned = true;
-  entry.wait = PageWait::ready;
-  if (context.admission == ExpertAdmission::cache) promote_locked(entry.page);
+// Reserve the whole required set while holding the store mutex. Existing
+// pages are pinned first, so a later placement cannot evict a required hit.
+// No read, promotion, claim or access statistic is published until it fits.
+bool ExpertStore::reserve_required_locked(const std::size_t context_index) {
+  auto& context = demands_[context_index];
+  bool evicted = false;
+  for (std::size_t item = 0; item < context.unique; ++item) {
+    auto& entry = context.pages[item];
+    if (entry.optional) continue;
+    const auto state = arena_.page(entry.page);
+    if (state.state == PageState::ready || state.state == PageState::loading) {
+      entry.token = arena_.pin(entry.page, false, false);
+      entry.pinned = true;
+      entry.wait = state.state == PageState::ready ? PageWait::ready : PageWait::io;
+    }
+  }
+  for (std::size_t item = 0; item < context.unique; ++item) {
+    auto& entry = context.pages[item];
+    if (entry.optional || entry.pinned) continue;
+    // A queued prefetch/stream read keeps its owner and accounting. Retry
+    // after its owner places or cancels it instead of replacing its request.
+    if (arena_.page(entry.page).state != PageState::queued) {
+      if (const auto ticket = place_locked(entry.page, context.admission, true)) {
+        entry.token = LeaseToken{ticket->page, ticket->slot, ticket->generation};
+        entry.reserved = true;
+        invalidate_locked(ticket->evicted_page);
+        // This eviction is real even if a later reservation cannot fit.
+        // Account for a discarded guess now rather than at I/O submission.
+        auto& io = slot_io_[ticket->slot];
+        if (ticket->evicted_page.has_value() && io.unused_spec) {
+          ++(io.prefill_spec ? stats_.prefill_spec_wasted : stats_.spec_wasted);
+          io.unused_spec = false;
+        }
+        evicted = evicted || ticket->evicted_page.has_value();
+        continue;
+      }
+    }
+    release_reservations_locked(context_index);
+    // Rollback can turn an evicted cache slot into a free slot usable by a
+    // queued stream read. Let its original owner place it and wake waiters
+    // whose feasible capacity changed; mere temporary pins need no wakeup.
+    start_pending_locked();
+    if (evicted) ready_changed_.notify_all();
+    if (urgent_.count != 0 || bulk_.count != 0) wake_io_locked();
+    return false;
+  }
+  return true;
 }
 
-void ExpertStore::issue_demand_page_locked(const std::size_t context_index,
-                                           const std::size_t page_index) {
+void ExpertStore::release_reservations_locked(const std::size_t context_index) {
   auto& context = demands_[context_index];
-  auto& entry = context.pages[page_index];
-  const auto metric = context.read_count;
-  if (issue_locked(entry.page, context.admission, ReadOrigin::demand,
-                   static_cast<std::uint32_t>(context_index), context.epoch, metric,
-                   page_index)) {
-    ++context.read_count;
-    entry.token = arena_.pin(entry.page, false, true);
-    entry.pinned = true;
-    entry.wait = PageWait::io;
-  } else {
+  for (std::size_t item = 0; item < context.unique; ++item) {
+    auto& entry = context.pages[item];
+    if (entry.reserved) {
+      static_cast<void>(arena_.fail_fault(
+          FaultTicket{entry.token.page, entry.token.slot, entry.token.generation, std::nullopt}));
+      entry.reserved = false;
+    }
+    if (entry.pinned) static_cast<void>(arena_.unpin(entry.token));
+    entry.pinned = false;
     entry.wait = PageWait::queued;
   }
-  context.admission == ExpertAdmission::cache ? ++counters_.cache_misses
-                                              : ++counters_.stream_misses;
-  ++stats_.decode_misses;
+}
+
+void ExpertStore::issue_reserved_locked(const std::size_t context_index) {
+  auto& context = demands_[context_index];
+  for (std::size_t item = 0; item < context.unique; ++item) {
+    auto& entry = context.pages[item];
+    if (entry.optional) continue;
+    if (entry.reserved) {
+      const FaultTicket ticket{entry.token.page, entry.token.slot,
+                               entry.token.generation, std::nullopt};
+      start_read_locked(ticket, context.admission, ReadOrigin::demand,
+                        static_cast<std::uint32_t>(context_index), context.epoch,
+                        context.read_count++);
+      entry.reserved = false;  // the I/O thread now owns the fault
+      entry.token = arena_.pin(entry.page, false, true);
+      entry.pinned = true;
+      entry.wait = PageWait::io;
+      context.admission == ExpertAdmission::cache ? ++counters_.cache_misses
+                                                  : ++counters_.stream_misses;
+      ++stats_.decode_misses;
+    } else {
+      note_use_locked(entry.token.slot);
+      static_cast<void>(arena_.unprotect(entry.page));
+      if (entry.wait == PageWait::io) {
+        promote_speculation_locked(entry.token.slot);
+        ++counters_.coalesced;
+        ++stats_.decode_inflight;
+      } else if (arena_.region(entry.token.slot) == SlotRegion::cache) {
+        if (context.admission == ExpertAdmission::cache) arena_.touch(entry.page);
+        ++counters_.cache_hits;
+        ++stats_.decode_hits;
+      } else {
+        ++counters_.ring_hits;
+        ++stats_.decode_ring_hits;
+      }
+    }
+  }
+  // Optional pages may only consume resources after every required page is
+  // secured. Their eviction during reservation is reported as absence.
+  for (std::size_t item = 0; item < context.unique; ++item) {
+    auto& entry = context.pages[item];
+    if (!entry.optional) continue;
+    if (arena_.page(entry.page).state == PageState::ready) {
+      entry.token = arena_.pin(entry.page, false, true);
+      entry.pinned = true;
+      entry.wait = PageWait::ready;
+      note_use_locked(entry.token.slot);
+    } else {
+      entry.wait = PageWait::absent;
+      ++stats_.decode_resident_only_absent;
+    }
+  }
+  for (std::size_t item = 0; item < context.unique; ++item) {
+    const auto& entry = context.pages[item];
+    if (!entry.optional && entry.wait == PageWait::ready &&
+        context.admission == ExpertAdmission::cache &&
+        arena_.region(entry.token.slot) == SlotRegion::ring) promote_locked(entry.page);
+  }
 }
 
 void ExpertStore::cleanup_demand_locked(const std::size_t context_index) noexcept {
   auto& context = demands_[context_index];
-  bool freed = false;
   try {
-    for (std::size_t index = 0; index < context.unique; ++index) {
-      auto& entry = context.pages[index];
-      if (entry.pinned) freed = arena_.unpin(entry.token) || freed;
-      entry.pinned = false;
-    }
+    release_reservations_locked(context_index);
   } catch (...) {
     std::terminate();
   }
@@ -910,8 +999,9 @@ void ExpertStore::cleanup_demand_locked(const std::size_t context_index) noexcep
   context.read_bytes = 0;
   context.io_elapsed_ns = 0;
   context.in_use = false;
+  ready_changed_.notify_all();
   try {
-    if (freed) start_pending_locked();
+    start_pending_locked();
   } catch (...) {
     std::terminate();
   }
@@ -1009,25 +1099,21 @@ std::size_t ExpertStore::acquire(const std::span<const ExpertKey> keys,
         }
       }
     }
-    // Fail fast rather than deadlock on its own pins (resident-only cache hits
-    // stay pinned while the required misses look for victims).
+    // Reject sets that cannot fit even without competing demand pins.
     if (required_unique != 0) {
       std::size_t outside_cache = 0;
-      std::size_t optional_cache = 0;
       for (std::size_t item = 0; item < context.unique; ++item) {
         const auto state = arena_.page(context.pages[item].page);
         const bool in_cache =
             state.state == PageState::ready && arena_.region(state.slot) == SlotRegion::cache;
-        if (context.pages[item].optional) {
-          optional_cache += in_cache ? 1 : 0;
-        } else {
+        if (!context.pages[item].optional) {
           outside_cache += in_cache ? 0 : 1;
         }
       }
       const auto capacity = admission == ExpertAdmission::cache
                                 ? catalog_.settings.arena_slots
                                 : catalog_.settings.stream_slots + arena_.free_cache_slots();
-      if ((admission == ExpertAdmission::cache ? required_unique + optional_cache
+      if ((admission == ExpertAdmission::cache ? required_unique
                                                : outside_cache) > capacity) {
         fail(RuntimeErrorCode::resource_exhausted,
              admission == ExpertAdmission::cache
@@ -1035,80 +1121,14 @@ std::size_t ExpertStore::acquire(const std::span<const ExpertKey> keys,
                  : "streamed Demand Set is larger than the streaming ring");
       }
     }
-    // Pin every resident cache page and every loading page before any fault
-    // may choose an eviction victim; then resident-only ring pages, then
-    // required ring pages (promotion may evict); then read what is missing.
-    // Resident-only pages are pinned in place (no LRU touch, no promotion) or
-    // are absent: never waited for, never read.
-    std::size_t absent = 0;
-    for (std::size_t item = 0; item < context.unique; ++item) {
-      auto& entry = context.pages[item];
-      const auto state = arena_.page(entry.page);
-      const bool cached =
-          state.state == PageState::ready && arena_.region(state.slot) == SlotRegion::cache;
-      if (entry.optional) {
-        if (cached) {
-          entry.token = arena_.pin(entry.page, false, true);
-          entry.pinned = true;
-          entry.wait = PageWait::ready;
-          note_use_locked(state.slot);
-        } else if (state.state != PageState::ready) {
-          entry.wait = PageWait::absent;
-          ++absent;
-        }
-        continue;
-      }
-      if (cached) {
-        entry.token = arena_.pin(entry.page, admission == ExpertAdmission::cache, true);
-        entry.pinned = true;
-        entry.wait = PageWait::ready;
-        note_use_locked(state.slot);
-        ++counters_.cache_hits;
-        ++stats_.decode_hits;
-      } else if (state.state == PageState::loading) {
-        entry.token = arena_.pin(entry.page, false, true);
-        entry.pinned = true;
-        entry.wait = PageWait::io;
-        note_use_locked(state.slot);
-        promote_speculation_locked(state.slot);  // still queued behind demand: now demand
-        ++counters_.coalesced;
-        ++stats_.decode_inflight;
+    while (!reserve_required_locked(index)) {
+      waited = true;
+      ready_changed_.wait(lock);
+      if (shutting_down_) {
+        fail(RuntimeErrorCode::shutting_down, "PackageRuntime shut down during Expert reservation");
       }
     }
-    stats_.decode_resident_only_absent += absent;
-    for (std::size_t item = 0; item < context.unique; ++item) {
-      auto& entry = context.pages[item];
-      if (!entry.optional || entry.pinned || entry.wait == PageWait::absent) continue;
-      const auto state = arena_.page(entry.page);  // ready in the ring
-      entry.token = arena_.pin(entry.page, false, true);
-      entry.pinned = true;
-      entry.wait = PageWait::ready;
-      note_use_locked(state.slot);
-    }
-    for (std::size_t item = 0; item < context.unique; ++item) {
-      auto& entry = context.pages[item];
-      if (entry.pinned || entry.optional) continue;
-      if (arena_.page(entry.page).state == PageState::ready) {
-        pin_demand_page_locked(context, entry);
-        ++counters_.ring_hits;
-        ++stats_.decode_ring_hits;
-      }
-    }
-    for (std::size_t item = 0; item < context.unique; ++item) {
-      auto& entry = context.pages[item];
-      if (entry.pinned || entry.optional) continue;
-      const auto state = arena_.page(entry.page).state;
-      if (state == PageState::queued) {
-        entry.wait = PageWait::queued;
-        ++counters_.coalesced;
-        ++stats_.decode_inflight;
-        continue;
-      }
-      if (!allow_io) {
-        fail(RuntimeErrorCode::unavailable_expert, "Expert is not resident and I/O is not allowed");
-      }
-      issue_demand_page_locked(index, item);
-    }
+    issue_reserved_locked(index);
     if (urgent_.count != 0 || bulk_.count != 0) wake_io_locked();
     for (;;) {
       if (shutting_down_) {
@@ -1138,23 +1158,8 @@ std::size_t ExpertStore::acquire(const std::span<const ExpertKey> keys,
           }
           continue;
         }
-        if (state.state == PageState::ready) {
-          pin_demand_page_locked(context, entry);
-          continue;
-        }
-        done = false;
-        if (state.state == PageState::loading) {
-          entry.token = arena_.pin(entry.page, false, true);
-          entry.pinned = true;
-          entry.wait = PageWait::io;
-          note_use_locked(state.slot);
-        } else if (state.state == PageState::absent) {
-          if (!allow_io) {
-            fail(RuntimeErrorCode::unavailable_expert, "Expert is not resident and I/O is not allowed");
-          }
-          issue_demand_page_locked(index, item);
-          if (urgent_.count != 0 || bulk_.count != 0) wake_io_locked();
-        }
+        // Every required page owns either a resident pin or a submitted read.
+        std::terminate();
       }
       if (done) break;
       waited = true;
@@ -1427,6 +1432,7 @@ void ExpertStore::release_stream_layer(const std::uint32_t layer_id) noexcept {
   } catch (...) {
     std::terminate();
   }
+  ready_changed_.notify_all();
   if (urgent_.count != 0 || bulk_.count != 0) wake_io_locked();
 }
 

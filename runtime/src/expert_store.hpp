@@ -46,6 +46,7 @@ struct DemandPage {
   PageWait wait{PageWait::queued};
   bool pinned{false};
   bool optional{false};  // resident-only: no key of the required part names it
+  bool reserved{false};  // token owns an unissued fault (no external I/O yet)
 };
 
 // A bounded acquire_set context. Allocated once at activation; the Lease Set
@@ -319,7 +320,6 @@ class ExpertStore {
   void start_pending_locked();
   void issue_prewarm_locked();
   void promote_locked(std::size_t page);
-  void pin_demand_page_locked(DemandContext& context, DemandPage& entry);
   StreamStep stream_step_locked(std::size_t page, bool issue);
   // The consumer's current layer (decode acquire_set or a stream call): a queued
   // speculative read for a layer that is not ahead of it is dropped unread.
@@ -329,7 +329,9 @@ class ExpertStore {
   void count_stream_locked(std::size_t page) noexcept;
   [[nodiscard]] LeasedExpert stream_lease_locked(ExpertKey key, std::size_t page) const noexcept;
   void note_stream_wait_locked(std::chrono::steady_clock::time_point begin, bool waited) noexcept;
-  void issue_demand_page_locked(std::size_t context_index, std::size_t page_index);
+  bool reserve_required_locked(std::size_t context_index);
+  void issue_reserved_locked(std::size_t context_index);
+  void release_reservations_locked(std::size_t context_index);
   void cleanup_demand_locked(std::size_t context_index) noexcept;
   [[nodiscard]] const LayerRange* layer_range(std::uint32_t layer_id) const noexcept;
   [[nodiscard]] PrefetchRecord& record(PrefetchId id);

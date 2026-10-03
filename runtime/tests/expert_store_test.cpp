@@ -514,6 +514,244 @@ void test_acquire_waits_only_for_its_own_keys() {
   store.drop_prefetch(id);
 }
 
+template <typename Predicate>
+bool bounded_wait(Predicate predicate) {
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (!predicate() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  return predicate();
+}
+
+void test_complete_demand_reservations(const bool stream = false) {
+  Fixture fixture(stream ? Options{3, 2, 1, 2, 2, EngineKind::memory, {}}
+                         : Options{1, 4, 2, 0, 2, EngineKind::memory, {1}});
+  const auto admission = stream ? ExpertAdmission::stream : ExpertAdmission::cache;
+  auto& store = fixture.store();
+  auto& engine = fixture.memory();
+  if (stream) fixture.acquire_release({{2, 0}});  // leave only the ring usable
+  fixture.acquire_release({{0, 0}}, admission);
+  engine.hold(1);
+  d::ExpertStore::PrefetchId prefetch{};
+  if (stream) prefetch = store.prefetch(std::vector<ExpertKey>{{0, 1}}, admission);
+  else store.start_prewarm();
+  require(bounded_wait([&] { return engine.queued() == 1; }), "background read did not start");
+  const std::vector<ExpertKey> first{{0, 0}, stream ? ExpertKey{1, 0} : ExpertKey{0, 2}};
+  const std::vector<ExpertKey> second{{0, 1}, stream ? ExpertKey{1, 1} : ExpertKey{0, 3}};
+  std::atomic<int> completed{0}, failed{0};
+  std::atomic<int> start{0};
+  auto acquire = [&](const auto& keys, int turn) {
+    while (start.load() < turn) std::this_thread::yield();
+    std::size_t context = d::no_index;
+    try {
+      context = store.acquire(keys, admission, true);
+      for (const auto& entry : std::span(store.demand(context).entries.data(), keys.size()))
+        fixture.check_block(entry);
+      store.release(context);
+      context = d::no_index;
+      ++completed;
+    } catch (...) {
+      if (context != d::no_index) store.release(context);
+      ++failed;
+    }
+  };
+  std::thread a([&] { acquire(first, 1); }), b([&] { acquire(second, 2); });
+  allocations = 0;
+  count_allocations = true;
+  start = 1;
+  const bool first_waiting = bounded_wait([&] { return store.counters().demand_contexts == 1; });
+  start = 2;
+  const bool waiting = bounded_wait([&] { return store.counters().demand_contexts == 2; });
+  engine.release(1);
+  const bool finished = bounded_wait([&] { return completed.load() + failed.load() == 2; });
+  count_allocations = false;
+  if (!finished) store.shutdown();
+  a.join();
+  b.join();
+  require(first_waiting && waiting && finished && completed == 2 && failed == 0,
+          "partial demand reservations prevented concurrent progress (2s watchdog)");
+  require(allocations == 0, "concurrent reservations allocated after activation");
+  if (stream) store.drop_prefetch(prefetch);
+  require(store.counters().arena.pinned == 0 && store.idle(), "reservations leaked pins");
+}
+
+// Three admitted requests share one read; a failing owner must leave that
+// read valid for the other two, including after its context is reused.
+void test_shared_reservations_and_failed_owner() {
+  for (const bool fail_owner : {false, true}) {
+    Fixture fixture({1, 4, 4, 0, 3, EngineKind::memory, {}});
+    auto& store = fixture.store();
+    auto& engine = fixture.memory();
+    engine.hold(0);
+    engine.hold(1);
+    if (fail_owner) engine.fail(1);
+    const std::vector<ExpertKey> keys[] = {{{0, 0}, {0, 1}}, {{0, 0}, {0, 2}}, {{0, 0}, {0, 3}}};
+    std::atomic<int> completed{0}, failed{0}, unexpected{0};
+    auto acquire = [&](const int index) {
+      std::size_t context = d::no_index;
+      try {
+        context = store.acquire(keys[index], ExpertAdmission::cache, true);
+        for (std::size_t key = 0; key < 2; ++key) fixture.check_block(store.demand(context).entries[key]);
+        store.release(context);
+        context = d::no_index;
+        ++completed;
+      } catch (const mirage::RuntimeError& error) {
+        if (error.code() == RuntimeErrorCode::io_failure) ++failed;
+        else ++unexpected;
+      } catch (...) {
+        if (context != d::no_index) store.release(context);
+        ++unexpected;
+      }
+    };
+    std::thread owner([&] { acquire(0); });
+    const bool owner_started = bounded_wait([&] { return engine.submitted() == 2; });
+    std::thread second([&] { acquire(1); }), third([&] { acquire(2); });
+    const bool shared = bounded_wait([&] {
+      return store.counters().demand_contexts == 3 && engine.submitted() == 4;
+    });
+    engine.release(1);
+    const bool owner_failed = !fail_owner || bounded_wait([&] { return failed.load() == 1; });
+    const bool retained = store.page(0).state == mirage::PageState::loading && completed == 0;
+    const bool reusable = !fail_owner || bounded_wait([&] {
+      return store.page(2).state == mirage::PageState::ready;
+    });
+    const std::vector<ExpertKey> reused_key{{0, 2}};
+    const auto reused = fail_owner ? store.acquire_resident(reused_key) : d::no_index;
+    engine.release(0);
+    const bool finished = bounded_wait([&] { return completed + failed + unexpected == 3; });
+    if (!finished) store.shutdown();
+    owner.join(); second.join(); third.join();
+    bool reused_intact = true;
+    if (reused != d::no_index) {
+      fixture.check_block(store.demand(reused).entries[0]);
+      reused_intact = store.demand(reused).read_count == 0 && store.demand(reused).read_bytes == 0;
+      store.release(reused);
+    }
+    require(owner_started && shared && owner_failed && retained && reusable && reused_intact &&
+                (!fail_owner || reused != d::no_index) && finished && unexpected == 0,
+            "shared read ownership was lost on failure or concurrent acquisition");
+    require(completed == (fail_owner ? 2 : 3) && failed == (fail_owner ? 1 : 0),
+            "shared demand outcomes differ");
+    require(engine.submitted() == 4 && store.idle(), "shared requests duplicated reads or leaked pins");
+    if (fail_owner) {
+      engine.heal(1);
+      require(fixture.acquire_release(keys[0]) == 1, "next request did not recover the failed page");
+    }
+  }
+}
+
+void test_rollback_preserves_queued_prefetch_owner() {
+  Fixture fixture({3, 2, 2, 2, 2, EngineKind::memory, {}});
+  auto& store = fixture.store();
+  fixture.acquire_release({{0, 0}, {0, 1}});
+  const auto stream_first = store.acquire_stream({1, 0});
+  const auto stream_second = store.acquire_stream({1, 1});
+  const std::vector<ExpertKey> pending{{2, 1}}, keys{{2, 0}, {2, 1}};
+  const auto prefetch = store.prefetch(pending, ExpertAdmission::stream);
+  require(store.counters().arena.queued == 1, "prefetch did not queue behind stream pins");
+  std::atomic<int> completed{0}, failed{0};
+  std::thread demand([&] {
+    std::size_t context = d::no_index;
+    try {
+      context = store.acquire(keys, ExpertAdmission::cache, true);
+      fixture.check_block(store.demand(context).entries[0]);
+      fixture.check_block(store.demand(context).entries[1]);
+      require(store.demand(context).read_count == 1, "demand stole queued prefetch accounting");
+      store.release(context);
+      context = d::no_index;
+      ++completed;
+    } catch (...) {
+      if (context != d::no_index) store.release(context);
+      ++failed;
+    }
+  });
+  const bool finished = bounded_wait([&] { return completed + failed == 1; });
+  if (!finished) store.shutdown();
+  demand.join();
+  fixture.check_block(stream_first);
+  fixture.check_block(stream_second);
+  const auto status = store.prefetch_status(prefetch);
+  store.release_stream_layer(1);
+  store.drop_prefetch(prefetch);
+  require(finished && completed == 1 && failed == 0 && status.issued == 1 &&
+              status.completed == 1 && status.failed == 0,
+          "rollback stranded a queued prefetch or lost shared I/O ownership");
+  require(store.idle(), "queued prefetch overlap leaked reservations");
+}
+
+void test_blocked_reservation_allows_independent_progress(const bool layer_pin = false) {
+  Fixture fixture({1, 4, 3, 0, 3, EngineKind::memory, {}});
+  auto& store = fixture.store();
+  const std::vector<ExpertKey> resident{{0, 0}}, whole{{0, 1}, {0, 2}, {0, 3}}, small{{0, 1}};
+  fixture.acquire_release(resident);
+  const auto lease = layer_pin ? d::no_index : store.acquire(resident, ExpertAdmission::cache, true);
+  const auto held = layer_pin ? store.acquire_stream(resident[0]) : store.demand(lease).entries[0];
+  std::atomic<int> completed{0}, failed{0};
+  auto acquire = [&](const auto& keys) {
+    std::size_t context = d::no_index;
+    try {
+      context = store.acquire(keys, ExpertAdmission::cache, true);
+      for (std::size_t key = 0; key < keys.size(); ++key)
+        fixture.check_block(store.demand(context).entries[key]);
+      store.release(context);
+      context = d::no_index;
+      ++completed;
+    } catch (...) {
+      if (context != d::no_index) store.release(context);
+      ++failed;
+    }
+  };
+  std::thread blocked([&] { acquire(whole); });
+  const bool waiting = bounded_wait([&] { return store.counters().demand_contexts == (layer_pin ? 1U : 2U); });
+  const bool no_partial_io = fixture.memory().submitted() == 1;
+  std::thread independent([&] { acquire(small); });
+  const bool progressed = bounded_wait([&] { return completed.load() == 1; });
+  fixture.check_block(held);
+  // Either form of cache pin release must wake the blocked reservation.
+  if (layer_pin) store.release_stream_layer(0);
+  else store.release(lease);
+  const bool finished = bounded_wait([&] { return completed + failed == 2; });
+  if (!finished) store.shutdown();
+  blocked.join(); independent.join();
+  require(waiting && no_partial_io && progressed && finished && completed == 2 && failed == 0,
+          "blocked reservation issued partial I/O or blocked a feasible independent request");
+  require(store.idle(), "independent progress leaked pins or reservations");
+}
+
+void test_shutdown_wakes_reservation_and_io_waiters() {
+  Fixture fixture({1, 4, 2, 0, 3, EngineKind::memory, {}});
+  auto& store = fixture.store();
+  auto& engine = fixture.memory();
+  // An already-delivered lease must remain valid through shutdown.
+  const std::vector<ExpertKey> resident{{0, 0}};
+  const auto lease = store.acquire(resident, ExpertAdmission::cache, true);
+  engine.hold(1);
+  const std::vector<ExpertKey> shared{{0, 1}}, blocked{{0, 2}, {0, 3}};
+  std::atomic<int> shutdown{0}, unexpected{0};
+  auto acquire = [&](const auto& keys) {
+    try {
+      const auto context = store.acquire(keys, ExpertAdmission::cache, true);
+      store.release(context);
+      ++unexpected;
+    } catch (const mirage::RuntimeError& error) {
+      if (error.code() == RuntimeErrorCode::shutting_down) ++shutdown;
+      else ++unexpected;
+    } catch (...) { ++unexpected; }
+  };
+  std::thread first([&] { acquire(shared); });
+  const bool started = bounded_wait([&] { return engine.queued() == 1; });
+  std::thread second([&] { acquire(blocked); });
+  const bool waiting = bounded_wait([&] { return store.counters().demand_contexts == 3; });
+  store.shutdown();
+  const bool awakened = bounded_wait([&] { return shutdown + unexpected == 2; });
+  engine.release(1);
+  first.join(); second.join();
+  fixture.check_block(store.demand(lease).entries[0]);
+  store.release(lease);
+  require(started && waiting && awakened && shutdown == 2 && unexpected == 0,
+          "shutdown did not wake all reservation and I/O waiters");
+  require(bounded_wait([&] { return store.idle(); }), "shutdown leaked pins or I/O");
+}
+
 void test_layer_streaming_pins_and_release() {
   // The V8 prefill pattern: prefetch(L+1) while acquiring L, release_layer(L).
   Fixture fixture({5, 8, 4, 8, 2, EngineKind::memory, {}});
@@ -1244,30 +1482,26 @@ void test_resident_only_tail() {
   require(store.idle(), "the resident-only set left state behind");
 }
 
-// A resident-only Block stays pinned while a required miss of the same set
-// evicts; with no victim left the set fails fast instead of deadlocking.
-void test_resident_only_pins_survive_required_eviction() {
-  {
-    Fixture fixture({2, 8, 3, 8, 2, EngineKind::memory, {}});
+// Required resources take precedence over optional cache residents. Every
+// optional block returned still owns a real pin and correct bytes.
+void test_required_reservations_precede_optional_pins() {
+  for (const std::size_t cache : {2U, 3U}) {
+    Fixture fixture({2, 8, cache, 8, 2, EngineKind::memory, {}});
     auto& store = fixture.store();
-    for (std::uint32_t expert = 0; expert < 3; ++expert) fixture.acquire_release({{0, expert}});
-    const std::vector<ExpertKey> keys{{0, 3}, {0, 0}, {0, 1}};
+    for (std::uint32_t expert = 0; expert < cache; ++expert)
+      fixture.acquire_release({{0, expert}});
+    const std::vector<ExpertKey> keys{{0, 3}, {0, 0}, {0, 1}, {0, 3}};
     const auto context = store.acquire(keys, ExpertAdmission::cache, true, 1);
     const auto& demand = store.demand(context);
-    for (std::size_t index = 0; index < keys.size(); ++index) fixture.check_block(demand.entries[index]);
-    require(store.page(fixture.page({0, 2})).state == mirage::PageState::absent,
-            "the miss did not evict the only unpinned Block");
+    fixture.check_block(demand.entries[0]);
+    fixture.check_block(demand.entries[3]);  // required + optional duplicate
+    require(demand.entries[0].device_block == demand.entries[3].device_block,
+            "required/optional overlap did not share a pin");
+    require(demand.entries[1].device_block == nullptr, "optional LRU blocked required eviction");
+    for (const auto& entry : std::span(demand.entries.data(), keys.size()))
+      if (entry.device_block != nullptr) fixture.check_block(entry);
     store.release(context);
-  }
-  {
-    Fixture fixture({2, 8, 2, 8, 2, EngineKind::memory, {}});
-    auto& store = fixture.store();
-    fixture.acquire_release({{0, 0}});
-    fixture.acquire_release({{0, 1}});
-    const std::vector<ExpertKey> keys{{0, 3}, {0, 0}, {0, 1}};
-    require_error([&] { static_cast<void>(store.acquire(keys, ExpertAdmission::cache, true, 1)); },
-                  RuntimeErrorCode::resource_exhausted, "a set without a victim did not fail fast");
-    require(store.idle() && fixture.memory().submitted() == 2, "the failed set left state or read");
+    require(store.idle(), "optional overlap leaked a reservation");
   }
 }
 
@@ -1532,6 +1766,14 @@ void run(const char* name, Test test) {
 int main(int argc, char** argv) {
   const bool require_io_uring = argc == 2 && std::string_view(argv[1]) == "--require-io-uring";
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "--repeat-reservations") {
+      for (int iteration = 0; iteration < 100; ++iteration) {
+        test_complete_demand_reservations();
+        test_complete_demand_reservations(true);
+      }
+      std::cout << "complete demand reservations: 100/100, correct bytes, zero pins, zero allocations\n";
+      return EXIT_SUCCESS;
+    }
     run("test_lru_hits_misses_and_eviction_order", test_lru_hits_misses_and_eviction_order);
     run("test_unknown_key_fails_before_any_read", test_unknown_key_fails_before_any_read);
     run("test_scan_through_ring_leaves_cache_untouched", test_scan_through_ring_leaves_cache_untouched);
@@ -1540,6 +1782,13 @@ int main(int argc, char** argv) {
     run("test_cold_start_streams_into_free_cache_slots_without_eviction", test_cold_start_streams_into_free_cache_slots_without_eviction);
     run("test_prefetch_accounting_and_non_blocking", test_prefetch_accounting_and_non_blocking);
     run("test_acquire_waits_only_for_its_own_keys", test_acquire_waits_only_for_its_own_keys);
+    run("test_complete_demand_reservations", [] { test_complete_demand_reservations(); });
+    run("test_complete_stream_reservations", [] { test_complete_demand_reservations(true); });
+    run("test_shared_reservations_and_failed_owner", test_shared_reservations_and_failed_owner);
+    run("test_rollback_preserves_queued_prefetch_owner", test_rollback_preserves_queued_prefetch_owner);
+    run("test_blocked_reservation_allows_independent_progress", [] { test_blocked_reservation_allows_independent_progress(); });
+    run("test_stream_layer_release_wakes_reservation", [] { test_blocked_reservation_allows_independent_progress(true); });
+    run("test_shutdown_wakes_reservation_and_io_waiters", test_shutdown_wakes_reservation_and_io_waiters);
     run("test_layer_streaming_pins_and_release", test_layer_streaming_pins_and_release);
     run("test_ring_backpressure_queues_prefetch_until_release", test_ring_backpressure_queues_prefetch_until_release);
     run("test_ring_exhausted_by_pins_fails_fast", test_ring_exhausted_by_pins_fails_fast);
@@ -1564,8 +1813,8 @@ int main(int argc, char** argv) {
     run("test_statistics_limiter_pauses_and_throttle", test_statistics_limiter_pauses_and_throttle);
     run("test_counters_json_delta_and_words", test_counters_json_delta_and_words);
     run("test_resident_only_tail", test_resident_only_tail);
-    run("test_resident_only_pins_survive_required_eviction",
-        test_resident_only_pins_survive_required_eviction);
+    run("test_required_reservations_precede_optional_pins",
+        test_required_reservations_precede_optional_pins);
     run("test_acquire_resident_never_throws", test_acquire_resident_never_throws);
     run("test_try_and_any_stream", test_try_and_any_stream);
     run("test_prefill_speculation", test_prefill_speculation);
