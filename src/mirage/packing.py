@@ -75,9 +75,10 @@ class _PackReceipt:
     pack_bytes: int
     data_bytes: int
     padding_bytes: int
+    durable_prefix_sha256: str
 
     def to_dict(self) -> dict[str, object]:
-        return {"schema_version": 1, **asdict(self)}
+        return {"schema_version": 2, **asdict(self)}
 
 
 def _align(value: int, alignment: int) -> int:
@@ -128,8 +129,17 @@ def _load_receipt(path: Path, expected: _PackReceipt) -> _PackReceipt:
         value = json.loads(path.read_text())
     except json.JSONDecodeError as exc:
         raise MirageError(f"invalid pack receipt: {exc.msg}") from exc
-    if not isinstance(value, dict) or value.get("schema_version") != 1:
-        raise MirageError("pack receipt schema_version must be 1")
+    if isinstance(value, dict) and value.get("schema_version") == 1:
+        raise MirageError(
+            "pack receipt schema_version 1 cannot authenticate the durable prefix; "
+            "rebuild in a new output directory"
+        )
+    if (
+        not isinstance(value, dict)
+        or type(value.get("schema_version")) is not int
+        or value.get("schema_version") != 2
+    ):
+        raise MirageError("pack receipt schema_version must be 2")
     identity_fields = (
         "model_id",
         "revision",
@@ -152,6 +162,15 @@ def _load_receipt(path: Path, expected: _PackReceipt) -> _PackReceipt:
         if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
             raise MirageError(f"pack receipt {field} must be non-negative integer")
         integers[field] = raw
+    durable_prefix_sha256 = value.get("durable_prefix_sha256")
+    if (
+        not isinstance(durable_prefix_sha256, str)
+        or len(durable_prefix_sha256) != 64
+        or any(char not in "0123456789abcdefABCDEF" for char in durable_prefix_sha256)
+    ):
+        raise MirageError(
+            "pack receipt durable_prefix_sha256 must be 64 hexadecimal characters"
+        )
     return _PackReceipt(
         model_id=expected.model_id,
         revision=expected.revision,
@@ -159,6 +178,7 @@ def _load_receipt(path: Path, expected: _PackReceipt) -> _PackReceipt:
         owner=expected.owner,
         alignment=expected.alignment,
         ranges_sha256=expected.ranges_sha256,
+        durable_prefix_sha256=durable_prefix_sha256.lower(),
         **integers,
     )
 
@@ -348,6 +368,7 @@ def pack_owner(
         pack_bytes=0,
         data_bytes=0,
         padding_bytes=0,
+        durable_prefix_sha256=hashlib.sha256().hexdigest(),
     )
     if partial_path.exists() != receipt_path.exists():
         raise MirageError(
@@ -368,9 +389,11 @@ def pack_owner(
             raise MirageError("pack receipt byte accounting is inconsistent")
         if partial_path.stat().st_size < receipt.pack_bytes:
             raise MirageError("partial pack is shorter than its receipt")
+        digest = _hash_prefix(partial_path, receipt.pack_bytes)
+        if digest.hexdigest() != receipt.durable_prefix_sha256:
+            raise MirageError("partial pack durable prefix SHA-256 differs from receipt")
         with partial_path.open("r+b") as stream:
             stream.truncate(receipt.pack_bytes)
-        digest = _hash_prefix(partial_path, receipt.pack_bytes)
     else:
         with partial_path.open("xb") as stream:
             stream.flush()
@@ -431,6 +454,7 @@ def pack_owner(
                     pack_bytes=pack_offset,
                     data_bytes=data_bytes,
                     padding_bytes=padding_bytes,
+                    durable_prefix_sha256=digest.hexdigest(),
                 )
                 _write_json_atomic(receipt_path, receipt.to_dict())
         destination.flush()
