@@ -593,13 +593,13 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   std::size_t max_run_tokens() const override { return replica_.max_run_tokens(); }
   void reset() override {
     replica_.reset(slot_);
-    lookup_.reset();
+    if (speculate_) lookup_.reset();
   }
   // Exact rollback: restore the best checkpoint <= position; the engine
   // replays the kept tokens above it (prefill contract R makes that exact).
   std::uint64_t truncate(std::uint64_t position) override {
     const auto restored = replica_.truncate(slot_, position);
-    lookup_.truncate(static_cast<std::size_t>(restored));
+    if (speculate_) lookup_.truncate(static_cast<std::size_t>(restored));
     return restored;
   }
   void mark_rollback_point(std::uint64_t position, model_service::RollbackHint kind) override {
@@ -617,17 +617,19 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     if (origin == nullptr || &origin->replica_ != &replica_)
       throw std::runtime_error(replica_.hooks().label + " fork source is not a slot of this session");
     const auto restored = replica_.fork(slot_, origin->slot_, position);
-    lookup_.reset();
-    lookup_.append(origin->lookup_.tokens().first(std::min<std::size_t>(restored, origin->lookup_.size())));
+    if (speculate_) {
+      lookup_.reset();
+      lookup_.append(origin->lookup_.tokens().first(std::min<std::size_t>(restored, origin->lookup_.size())));
+    }
     return restored;
   }
   std::int64_t run(std::span<const std::int64_t> tokens, bool want_token) override {
     if (want_token && tokens.size() == 1)
       if (const auto served = replica_.take_pending(slot_, tokens[0])) {
-        lookup_.append(tokens[0]);
+        if (speculate_) lookup_.append(tokens[0]);
         return *served;
       }
-    lookup_.append(tokens);
+    if (speculate_) lookup_.append(tokens);
     if (speculate_ && want_token && tokens.size() == 1) {
       draft_.resize(lookup_.config().k);
       const auto count = lookup_.draft(draft_);

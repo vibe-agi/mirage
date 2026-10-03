@@ -48,13 +48,29 @@ void drafter_cases() {
       const std::uint64_t alphabet = 2 + rng() % 6;
       for (int step = 0; step < 600; ++step) {
         if (rng() % 50 == 0 && !history.empty()) {  // rollback / prefix reuse
-          const std::size_t keep = rng() % (history.size() + 1);
+          const std::size_t keep = rng() % 3 == 0 ? 0 : rng() % (history.size() + 1);
           history.resize(keep);
           lookup.truncate(keep);
         } else {
           const auto token = static_cast<std::int64_t>(rng() % alphabet);
           history.push_back(token);
           lookup.append(token);
+        }
+        if (rng() % 31 == 0) {  // fork a prefix, then accepted pending inputs
+          auto fork = lookup;
+          auto fork_history = history;
+          const auto keep = rng() % (history.size() + 1);
+          fork.truncate(keep);
+          fork_history.resize(keep);
+          for (int accepted = 0; accepted < 4; ++accepted) {
+            const auto token = static_cast<std::int64_t>(rng() % alphabet);
+            fork.append(token);
+            fork_history.push_back(token);
+            std::vector<std::int64_t> fork_out(config.k);
+            fork_out.resize(fork.draft(fork_out));
+            expect(fork_out == reference(fork_history, config), "fork/replayed inputs equal direct scan");
+            ++checks;
+          }
         }
         std::vector<std::int64_t> out(config.k + 3, -1);
         const auto count = lookup.draft(out);

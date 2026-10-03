@@ -695,6 +695,10 @@ Stream copy_session(bool speculative, bool sampled, bool truncating) {
     static_cast<void>(side_slot.fork_from(main_slot, 39));  // a fork, then the side slot generates
     generate(side_slot, sequence(4, 2), 33);
     generate(main_slot, sequence(2, 8), 9);                // back to the main slot
+    check(main_slot.truncate(0) == 0, "slot truncate(0) empties checkpoint and lookup history");
+    generate(main_slot, sequence(30, 6), 40);
+    check(side_slot.fork_from(main_slot, 0) == 0, "slot fork at zero empties prior lookup history");
+    generate(side_slot, sequence(30, 7), 40);
     leader.close();
   } catch (const std::exception& error) {
     result.error = std::string("leader: ") + error.what();

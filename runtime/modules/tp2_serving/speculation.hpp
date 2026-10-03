@@ -33,8 +33,8 @@ struct DraftConfig final {
 
 // Incremental prompt-lookup index over a token history that grows by append()
 // and shrinks by truncate() (rollback, prefix reuse). Entries are positions of
-// n-gram ends; a stale entry (its position was truncated and rewritten) is
-// detected by comparing the n tokens and skipped, so truncate() is O(1).
+// n-gram ends; truncation removes the indexed tail and reclaims excess capacity.
+// Append indexes only new positions, never rebuilding the retained prefix.
 class PromptLookup final {
  public:
   explicit PromptLookup(DraftConfig config = {}) : config_(config) {
@@ -57,13 +57,35 @@ class PromptLookup final {
   // Keep the first `length` tokens.
   void truncate(std::size_t length) {
     if (length >= tokens_.size()) return;
+    if (length == 0) {
+      reset();
+      return;
+    }
+    // Ends are ordered within each hash bucket. Remove the tail while its
+    // tokens still exist, so each end can find the same key as on append.
+    while (indexed_ > length) {
+      const std::size_t end = --indexed_;
+      for (std::size_t n = config_.nmin; n <= config_.nmax && n <= end + 1; ++n) {
+        auto& map = maps_[n];
+        const auto gram = std::span<const std::int64_t>(tokens_).subspan(end + 1 - n, n);
+        const auto found = map.find(hash(gram));
+        auto& ends = found->second;
+        ends.pop_back();
+        if (ends.empty()) map.erase(found);
+        else reclaim_capacity(ends);
+      }
+    }
     tokens_.resize(length);
-    indexed_ = std::min(indexed_, length);
+    reclaim_capacity(tokens_);
+    for (auto& map : maps_) {
+      if (map.empty()) Index{}.swap(map);
+      else if (map.bucket_count() / 4 > map.size()) map.rehash(map.size());
+    }
   }
   void reset() {
-    tokens_.clear();
+    std::vector<std::int64_t>{}.swap(tokens_);
     indexed_ = 0;
-    for (auto& map : maps_) map.clear();
+    for (auto& map : maps_) Index{}.swap(map);
   }
 
   // Writes the draft (<= k tokens) to `out` and returns its length (0: none).
@@ -81,7 +103,7 @@ class PromptLookup final {
           const std::size_t end = *entry;
           if (end + 1 >= length || end + 1 < n) continue;
           if (!std::equal(suffix.begin(), suffix.end(), tokens_.begin() + static_cast<std::ptrdiff_t>(end + 1 - n)))
-            continue;  // stale (truncated and rewritten) or a hash collision
+            continue;  // a hash collision
           const std::size_t count = std::min(want, length - 1 - end);
           std::copy_n(tokens_.begin() + static_cast<std::ptrdiff_t>(end + 1), count, out.begin());
           return count;
@@ -93,7 +115,13 @@ class PromptLookup final {
   }
 
  private:
+  using Index = std::unordered_map<std::uint64_t, std::vector<std::size_t>>;
   static constexpr std::size_t max_n = 8;
+  template <class T>
+  static void reclaim_capacity(std::vector<T>& values) {
+    // Geometric slack avoids copying a long retained prefix on every rollback.
+    if (values.capacity() / 4 > values.size()) std::vector<T>(values).swap(values);
+  }
   static std::uint64_t hash(std::span<const std::int64_t> gram) noexcept {
     std::uint64_t h = 0xcbf29ce484222325ULL ^ gram.size();
     for (const auto token : gram) {
@@ -116,7 +144,7 @@ class PromptLookup final {
   DraftConfig config_;
   std::vector<std::int64_t> tokens_;
   std::size_t indexed_{};  // n-grams ending at positions < indexed_ are in the maps
-  std::vector<std::unordered_map<std::uint64_t, std::vector<std::size_t>>> maps_;
+  std::vector<Index> maps_;
 };
 
 // The acceptance rule. inputs: d_0 .. d_{w-1}; drawn: t_0 .. t_{w-1}; valid: the

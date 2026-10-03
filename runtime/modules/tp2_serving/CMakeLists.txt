@@ -30,3 +30,10 @@ target_link_libraries(mirage_tp2_speculation_test PRIVATE mirage_tp2_serving)
 target_compile_options(mirage_tp2_speculation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_tp2_speculation_test COMMAND mirage_tp2_speculation_test)
 set_tests_properties(mirage_tp2_speculation_test PROPERTIES TIMEOUT 60)
+
+# Separate process: global allocation tracking measures real lookup/slot state.
+add_executable(mirage_tp2_lookup_memory_test tests/lookup_memory_test.cpp)
+target_link_libraries(mirage_tp2_lookup_memory_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_lookup_memory_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_tp2_lookup_memory_test COMMAND mirage_tp2_lookup_memory_test)
+set_tests_properties(mirage_tp2_lookup_memory_test PROPERTIES TIMEOUT 120)
