@@ -74,12 +74,18 @@ struct EndpointConfig final {
 // d_0 .. d_{w-1}, (last drawn token: flag session_check_greedy), (three
 // sampling words: flag session_sample)]; its rows stay provisional. COMMIT
 // (1024): values = [e, t_0 .. t_{e-1}]: keep the verify's rows 0 .. e-1 (rank 1
-// checks e against its own acceptance bound and the drawn tokens).
+// checks e against its own acceptance bound and the drawn tokens). HEALTH
+// (2048): no payload; HEALTH_REPLY (4096), rank 1 -> 0, has exactly three
+// words [available_bytes, refuse_0_or_1, cancel_0_or_1], flags=0, same position.
 inline constexpr std::uint32_t session_reset = 1, session_run = 2, session_truncate = 3,
                                session_close = 4, session_chunk = 8,
                                session_checkpoint = 16, session_select = 32,
                                session_model = 64, session_prefill = 128, session_fork = 256,
-                               session_verify = 512, session_commit = 1024;
+                               session_verify = 512, session_commit = 1024,
+                               session_health = 2048, session_health_reply = 4096;
+// Authenticated domain: forward frames retain their word count; replies use
+// a distinct direction bit plus the exact word count.
+inline constexpr std::uint32_t session_reply_domain = 1U << 31;
 // MODEL flags reserved for per-request statistics (counters of the serving
 // layer; model extensions use other flags; empty payload):
 // session_stats_begin: each rank snapshots its counters (a request starts);
@@ -111,6 +117,10 @@ class ControlLink {
                     std::span<const std::int64_t> values) = 0;
   // Rank 1 only: blocks (idle-cheap) until rank 0's next command.
   virtual Command receive() = 0;
+  // Rank 1 -> rank 0; synchronous health exchanges share the existing reader.
+  virtual void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
+                     std::span<const std::int64_t> values) = 0;
+  virtual Command receive_reply() = 0;
 };
 
 // Multi-frame commands of any length (rank 0) and their reassembly (rank 1;
@@ -128,8 +138,15 @@ class SessionLink final : public ControlLink {
   void send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
             std::span<const std::int64_t> values) override;
   Command receive() override;
+  void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
+             std::span<const std::int64_t> values) override;
+  Command receive_reply() override;
 
  private:
+  // Host tests borrow an already connected TCP fd; the fixture owns its lifetime.
+  // Production construction always performs PeerConnection endpoint validation.
+  friend struct SessionLinkTestAccess;
+  SessionLink(const EndpointConfig& config, std::uint32_t rank, int connected_fd);
   std::unique_ptr<wire::PeerConnection> connect();
   [[nodiscard]] wire::FrameHeader header(std::uint64_t sequence, std::uint32_t opcode,
                                          std::uint32_t flags, std::uint64_t position,
@@ -139,7 +156,9 @@ class SessionLink final : public ControlLink {
   std::uint32_t rank_{};
   std::atomic_bool cancelled_{false};
   std::unique_ptr<wire::PeerConnection> connection_;
+  int fd_{-1};
   std::uint64_t sequence_{16};
+  std::uint64_t reply_sequence_{16};
   std::vector<std::int64_t> receive_buffer_ = std::vector<std::int64_t>(session_max_values);
 };
 
@@ -154,6 +173,9 @@ class LoopbackLink final {
     void send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
               std::span<const std::int64_t> values) override;
     Command receive() override;
+    void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
+               std::span<const std::int64_t> values) override;
+    Command receive_reply() override;
 
    private:
     LoopbackLink& owner_;
@@ -161,13 +183,13 @@ class LoopbackLink final {
   };
 
   [[nodiscard]] End& end(std::uint32_t rank) { return rank == 0 ? leader_ : follower_; }
-  // Unblocks a waiting follower with a failure (the leader thread failed).
+  // Unblocks either direction with a failure.
   void abort() noexcept;
 
  private:
   std::mutex mutex_;
   std::condition_variable ready_;
-  std::deque<Command> queue_;
+  std::deque<Command> queue_, replies_;
   bool aborted_{};
   End leader_{*this, 0}, follower_{*this, 1};
 };

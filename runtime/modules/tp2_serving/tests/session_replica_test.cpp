@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -378,6 +379,7 @@ void memory_guard() {
         return admissions.fetch_add(1) == 0 ? 10 * gib : 7 * gib;
       },
       std::chrono::milliseconds(1));
+  tp2::MemoryGuard worker_guard({}, "worker", std::cerr, [] { return 10 * gib; });
   tp2::LoopbackLink link;
   ToyModel leader_model, follower_model;
   ToyStates leader_states{leader_model}, follower_states{follower_model};
@@ -386,9 +388,10 @@ void memory_guard() {
   std::string follower_error;
   std::thread thread([&] {
     try {
-      follower.follow(link.end(1));
+      follower.follow(link.end(1), &worker_guard);
     } catch (const std::exception& error) {
       follower_error = error.what();
+      link.abort();
     }
   });
   std::istringstream input(
@@ -425,6 +428,219 @@ void memory_guard() {
         "H4 refuses r2 through the service");
   if (failures != 0) std::fprintf(stderr, "service events:\n%s\nlog:\n%s\n", output.str().substr(0, 1500).c_str(), log.str().c_str());
   check(leader_model.tokens == follower_model.tokens, "H4 ranks stay in lockstep");
+}
+
+// Worker-only admission regression: real replicas, control link and stdio service.
+void worker_memory_admission() {
+  constexpr std::uint64_t gib = 1ULL << 30;
+  for (const auto available : {7 * gib, 5 * gib}) {
+    std::ostringstream head_log, worker_log;
+    tp2::MemoryGuard head_guard({}, "head", head_log, [] { return 10 * gib; });
+    tp2::MemoryGuard worker_guard({}, "worker", worker_log, [=] { return available; });
+    tp2::LoopbackLink link;
+    ToyModel head_model, worker_model;
+    ToyStates head_states{head_model}, worker_states{worker_model};
+    Replica head(head_states, &link.end(0), hooks(head_model, head_states, true));
+    Replica worker(worker_states, nullptr, hooks(worker_model, worker_states, true));
+    std::string worker_error;
+    std::uint64_t worker_steps{};
+    std::thread thread([&] {
+      try { worker_steps = worker.follow(link.end(1), &worker_guard); }
+      catch (const std::exception& error) { worker_error = error.what(); link.abort(); }
+    });
+    std::istringstream input(R"({"schema_version":2,"op":"generate","request_id":"worker-low","slot":0,"keep":0,"keep_digest":"cbf29ce484222325","append":[1,2,3],"eos_ids":[99999],"max_new_tokens":200})" "\n");
+    std::ostringstream output, log;
+    try {
+      tp2::serve_leader(head, "toy", 100000, {}, input, output, log, &head_guard);
+      head.close();
+    } catch (...) { link.abort(); thread.join(); throw; }
+    thread.join();
+    const bool rejected = output.str().find("\"event\":\"error\"") != std::string::npos;
+    const auto forward_steps = head.steps() + worker_steps;
+    const bool histories_unchanged = head_model.tokens.empty() && worker_model.tokens.empty();
+    std::cerr << "worker-only " << available / gib << " GiB: rejected=" << rejected
+              << " forward_steps=" << forward_steps << " histories_unchanged=" << histories_unchanged << '\n';
+    assert(worker_error.empty());
+    assert(rejected && forward_steps == 0 && histories_unchanged);
+  }
+}
+
+// Memory changes happen in the Worker model hook, making the run boundary
+// deterministic without replacing replica, service, link, or guard behavior.
+void worker_memory_cancellation() {
+  constexpr std::uint64_t gib = 1ULL << 30;
+  for (const bool layer_major : {false, true})
+  for (const int mode : {0, 1, 2, 3}) {
+    std::atomic<std::uint64_t> available{mode == 3 ? 8 * gib : 10 * gib};
+    std::ostringstream head_log, worker_log;
+    tp2::MemoryGuard head_guard({}, "head", head_log, [] { return 10 * gib; });
+    tp2::MemoryGuard worker_guard({}, "worker", worker_log, [&] { return available.load(); });
+    tp2::LoopbackLink link;
+    ToyModel head_model, worker_model;
+    ToyStates head_states{head_model}, worker_states{worker_model};
+    auto wh = hooks(worker_model, worker_states, layer_major);
+    auto hh = hooks(head_model, head_states, layer_major);
+    wh.max_run_tokens = hh.max_run_tokens = 7;
+    std::atomic_bool recovering{false};
+    const auto step = wh.step;
+    wh.step = [&](std::int64_t token, bool want) {
+      const auto result = step(token, want);
+      if (!recovering && worker_model.forwards >= 5) available = (mode == 3 ? 6 : 5) * gib;
+      return result;
+    };
+    const auto chunk = wh.chunk;
+    wh.chunk = [&](std::span<const std::int64_t> tokens) {
+      chunk(tokens);
+      if (!recovering && (mode == 1 || mode == 2)) available = 5 * gib;
+    };
+    if (wh.prefill) {
+      const auto prefill = wh.prefill;
+      wh.prefill = [&, prefill](auto tokens, auto checkpoints) {
+        prefill(tokens, checkpoints);
+        if (!recovering && (mode == 1 || mode == 2)) available = 5 * gib;
+      };
+    }
+    Replica head(head_states, &link.end(0), std::move(hh));
+    Replica worker(worker_states, nullptr, std::move(wh));
+    std::string worker_error;
+    std::uint64_t worker_steps{};
+    std::thread thread([&] {
+      try { worker_steps = worker.follow(link.end(1), &worker_guard); }
+      catch (const std::exception& error) { worker_error = error.what(); link.abort(); }
+    });
+    tp2::ReplicaSlotModel<ToyStates> slot(head, 0, &head_guard);
+    service::SessionEngine engine({&slot}, 100000);
+    std::atomic_bool cancel{false};
+    head_guard.watch(&cancel);
+    service::GenerateCommand command{"memory", 0, 0, service::history_digest_seed,
+                                     sequence(mode == 2 ? 20 : 3, 1), {99999}, 200};
+    try {
+      const auto result = engine.generate(command, {}, cancel);
+      // Barrier before inspecting the Worker model even on the old implementation.
+      static_cast<void>(head.peer_memory());
+      auto worker_digest = service::history_digest_seed;
+      for (const auto token : worker_model.tokens) worker_digest = service::history_digest_push(worker_digest, token);
+      const auto leader_digest = engine.digest(0);
+      std::cerr << "worker drop mode=" << mode << " completion_tokens=" << result.completion_tokens
+                << " cancelled=" << (result.stop == service::SessionStopReason::cancelled) << '\n';
+      if (mode == 3) {
+        assert(result.stop == service::SessionStopReason::max_new_tokens && result.completion_tokens == 200);
+      } else {
+        assert(result.stop == service::SessionStopReason::cancelled && result.completion_tokens < 200 &&
+               leader_digest == worker_digest);
+        if (mode == 1 || mode == 2) assert(result.completion_tokens == 0);
+        if (mode == 2) assert(result.position == 7);
+      }
+      assert(head_model.tokens == worker_model.tokens);
+      recovering = true; // Worker is waiting for its next command after the barrier.
+      available = 10 * gib;
+      head_guard.watch(nullptr);
+      cancel = false;
+      head_guard.watch(&cancel);
+      command.max_new_tokens = 2;
+      const auto recovered = engine.generate(command, {}, cancel);
+      assert(recovered.stop == service::SessionStopReason::max_new_tokens && recovered.completion_tokens == 2);
+      head.close();
+    } catch (...) { head_guard.watch(nullptr); link.abort(); thread.join(); throw; }
+    head_guard.watch(nullptr);
+    thread.join();
+    assert(worker_error.empty() && head.steps() == worker_steps && head_model.tokens == worker_model.tokens);
+  }
+}
+
+void missing_worker_guard() {
+  tp2::LoopbackLink link;
+  ToyModel model;
+  ToyStates states{model};
+  Replica worker(states, nullptr, hooks(model, states, false));
+  link.end(0).send(tp2::session_health, 0, 0, {});
+  bool failed = false;
+  try { worker.follow(link.end(1)); }
+  catch (const std::runtime_error& error) {
+    failed = std::string(error.what()).find("requires a Worker memory guard") != std::string::npos;
+  }
+  assert(failed && model.tokens.empty() && worker.steps() == 0);
+}
+
+void malformed_health_request() {
+  for (const unsigned mode : {0, 1, 2, 3, 4}) {
+    tp2::LoopbackLink link;
+    ToyModel model;
+    ToyStates states{model};
+    Replica worker(states, nullptr, hooks(model, states, false));
+    std::ostringstream log;
+    tp2::MemoryGuard guard({}, "worker", log, [=] {
+      return mode == 4 ? std::numeric_limits<std::uint64_t>::max() : 10ULL << 30;
+    });
+    const std::vector<std::int64_t> payload = mode == 2 ? std::vector<std::int64_t>{1} : std::vector<std::int64_t>{};
+    link.end(0).send(tp2::session_health, mode == 0 ? 1 : mode == 1 ? tp2::session_continued : 0,
+                     mode == 3 ? 1 : 0, payload);
+    bool failed = false;
+    try { worker.follow(link.end(1), &guard); }
+    catch (const std::runtime_error&) { failed = true; }
+    assert(failed && worker.steps() == 0 && model.tokens.empty());
+  }
+}
+
+void single_rank_memory() {
+  constexpr std::uint64_t gib = 1ULL << 30;
+  std::atomic<std::uint64_t> available{7 * gib};
+  std::ostringstream log;
+  tp2::MemoryGuard guard({}, "single", log, [&] { return available.load(); }, std::chrono::milliseconds(1));
+  ToyModel model;
+  ToyStates states{model};
+  Replica replica(states, nullptr, hooks(model, states, false));
+  tp2::ReplicaSlotModel<ToyStates> slot(replica, 0, &guard);
+  service::SessionEngine engine({&slot}, 100000);
+  service::GenerateCommand command{"single", 0, 0, service::history_digest_seed, {1, 2, 3}, {99999}, 2};
+  std::atomic_bool cancel{false};
+  guard.watch(&cancel);
+  bool rejected = false;
+  try { static_cast<void>(engine.generate(command, {}, cancel)); }
+  catch (const service::RequestRejected&) { rejected = true; }
+  assert(rejected && replica.steps() == 0 && engine.history(0).empty() && !replica.peer_memory());
+  available = 8 * gib;
+  assert(!guard.sample().refuse);
+  const auto result = engine.generate(command, {}, cancel);
+  assert(result.stop == service::SessionStopReason::max_new_tokens);
+  available = 6 * gib;
+  assert(!guard.sample().cancel);
+  // Remote observation affects only the currently watched request.
+  guard.observe_peer({5 * gib, true, true});
+  assert(cancel);
+  guard.watch(nullptr);
+  std::atomic_bool next{false};
+  guard.observe_peer({5 * gib, true, true});
+  guard.watch(&next);
+  assert(!next);
+  guard.watch(nullptr);
+}
+
+// Each host retains its independent fatal floor, even without an active request.
+void memory_abort() {
+  std::array<int, 2> ready{};
+  assert(::pipe(ready.data()) == 0);
+  const pid_t child = ::fork();
+  assert(child >= 0);
+  if (child == 0) {
+    ::close(ready[0]);
+    std::atomic<std::uint64_t> available{4ULL << 30};
+    tp2::MemoryGuard guard({}, "memory abort test", std::cerr, [&] { return available.load(); },
+                           std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20)); // exactly 4 GiB survives
+    const char survived = 1;
+    assert(::write(ready[1], &survived, 1) == 1);
+    available = 3ULL << 30;
+    ::sleep(5);
+    std::_Exit(10);
+  }
+  ::close(ready[1]);
+  char survived{};
+  assert(::read(ready[0], &survived, 1) == 1 && survived == 1);
+  ::close(ready[0]);
+  int status{};
+  assert(::waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 3);
 }
 
 // Fail-stop: a child arms a FailStop (200 ms grace) and then idles as a rank
@@ -635,6 +851,184 @@ tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative) {
   return value;
 }
 
+void pending_verify_memory() {
+  constexpr std::uint64_t gib = 1ULL << 30;
+  std::atomic<std::uint64_t> head_available{10 * gib}, worker_available{10 * gib};
+  std::ostringstream head_log, worker_log;
+  tp2::MemoryGuard head_guard({}, "head", head_log, [&] { return head_available.load(); });
+  tp2::MemoryGuard worker_guard({}, "worker", worker_log, [&] { return worker_available.load(); });
+  tp2::LoopbackLink link;
+  CopyModel head_model, worker_model;
+  CopyStates head_states{head_model}, worker_states{worker_model};
+  tp2::SessionReplica<CopyStates> head(head_states, &link.end(0), copy_hooks(head_model, true));
+  tp2::SessionReplica<CopyStates> worker(worker_states, nullptr, copy_hooks(worker_model, true));
+  std::exception_ptr error;
+  std::uint64_t proof{};
+  std::thread thread([&] {
+    try { proof = worker.follow(link.end(1), &worker_guard); }
+    catch (...) { error = std::current_exception(); link.abort(); }
+  });
+  try {
+    const std::array<std::int64_t, 3> inputs{1, 2, 3};
+    const auto next = head.verify(0, inputs, std::nullopt);
+    assert(head.peer_memory()->available == 10 * gib);
+    const auto before = head_model.tokens;
+    const auto steps = head.steps();
+    tp2::ReplicaSlotModel<CopyStates> slot(head, 0, &head_guard);
+    for (const bool local : {false, true}) {
+      (local ? head_available : worker_available) = 7 * gib;
+      bool refused = false;
+      try { slot.set_sampling({}); }
+      catch (const service::RequestRejected&) { refused = true; }
+      static_cast<void>(head.peer_memory());
+      assert(refused && head_model.pending == 3 && worker_model.pending == 3 &&
+             head.steps() == steps && head_model.tokens == before && worker_model.tokens == before);
+      head_available = worker_available = 10 * gib;
+    }
+    // Querying a pending verify never commits it; an admitted request does.
+    slot.set_sampling({});
+    static_cast<void>(head.peer_memory());
+    assert(head_model.pending == 0 && worker_model.pending == 0 && head_model.tokens.size() == 1);
+    static_cast<void>(slot.run(std::span(&next, 1), true)); // preserves the greedy-token proof
+    head.close();
+  } catch (...) { link.abort(); thread.join(); throw; }
+  thread.join();
+  if (error) std::rethrow_exception(error);
+  assert(head.steps() == proof && head_model.tokens == worker_model.tokens);
+}
+
+void pending_verify_cancellation() {
+  constexpr std::uint64_t gib = 1ULL << 30;
+  std::atomic<std::uint64_t> available{10 * gib};
+  std::ostringstream head_log, worker_log;
+  tp2::MemoryGuard head_guard({}, "head", head_log, [] { return 10 * gib; });
+  tp2::MemoryGuard worker_guard({}, "worker", worker_log, [&] { return available.load(); });
+  tp2::LoopbackLink link;
+  CopyModel head_model, worker_model;
+  CopyStates head_states{head_model}, worker_states{worker_model};
+  auto wh = copy_hooks(worker_model, true);
+  const auto verify = wh.verify;
+  wh.verify = [&](auto inputs, const auto& sampling) {
+    auto result = verify(inputs, sampling);
+    available = 5 * gib;
+    return result;
+  };
+  tp2::SessionReplica<CopyStates> head(head_states, &link.end(0), copy_hooks(head_model, true));
+  tp2::SessionReplica<CopyStates> worker(worker_states, nullptr, std::move(wh));
+  std::exception_ptr error;
+  std::uint64_t proof{};
+  std::thread thread([&] {
+    try { proof = worker.follow(link.end(1), &worker_guard); }
+    catch (...) { error = std::current_exception(); link.abort(); }
+  });
+  tp2::SpeculationConfig spec;
+  spec.enabled = true;
+  tp2::ReplicaSlotModel<CopyStates> slot(head, 0, &head_guard, spec);
+  service::SessionEngine engine({&slot}, 100000);
+  std::atomic_bool cancel{false};
+  head_guard.watch(&cancel);
+  try {
+    service::GenerateCommand command{"verify-memory", 0, 0, service::history_digest_seed,
+                                     sequence(30, 5), {99999}, 200};
+    const auto result = engine.generate(command, {}, cancel);
+    assert(head.verifies() > 0 && head_model.pending > 0);
+    assert(result.stop == service::SessionStopReason::cancelled && result.completion_tokens < 200);
+    static_cast<void>(head.peer_memory());
+    assert(head_model.pending == worker_model.pending && head_model.tokens == worker_model.tokens);
+    // The usual resolve boundary (stats/new admitted request/close) commits only
+    // served rows. Cancellation and the health query leave provisional rows alone.
+    head.resolve();
+    static_cast<void>(head.peer_memory());
+    auto digest = service::history_digest_seed;
+    for (auto token : worker_model.tokens) digest = service::history_digest_push(digest, token);
+    assert(digest == result.digest && head_model.tokens == worker_model.tokens);
+    assert(std::equal(engine.history(0).begin(), engine.history(0).end(), head_model.tokens.begin(), head_model.tokens.end()));
+    available = 10 * gib;
+    cancel = false;
+    command.append = {1, 2, 3};
+    command.max_new_tokens = 1;
+    assert(engine.generate(command, {}, cancel).stop == service::SessionStopReason::max_new_tokens);
+    head.close();
+  } catch (...) { head_guard.watch(nullptr); link.abort(); thread.join(); throw; }
+  head_guard.watch(nullptr);
+  thread.join();
+  if (error) std::rethrow_exception(error);
+  assert(head.steps() == proof && head_model.tokens == worker_model.tokens);
+}
+
+// The stdio boundary must preserve a populated slot and a pending verify on
+// refusal, including when request_begin would normally send a stats command.
+void stdio_pending_refusal() {
+  constexpr std::uint64_t gib = 1ULL << 30;
+  std::atomic<std::uint64_t> available{10 * gib};
+  std::ostringstream head_log, worker_log;
+  tp2::MemoryGuard head_guard({}, "head", head_log, [] { return 10 * gib; });
+  tp2::MemoryGuard worker_guard({}, "worker", worker_log, [&] { return available.load(); });
+  tp2::LoopbackLink link;
+  CopyModel hm, wm;
+  CopyStates hs{hm}, ws{wm};
+  auto hh = copy_hooks(hm, true), wh = copy_hooks(wm, true);
+  wh.extension = [](const tp2::Command&) {};
+  const auto verify = wh.verify;
+  wh.verify = [&](auto inputs, const auto& sampling) {
+    auto result = verify(inputs, sampling);
+    available = 5 * gib;
+    return result;
+  };
+  tp2::SessionReplica<CopyStates> head(hs, &link.end(0), std::move(hh));
+  tp2::SessionReplica<CopyStates> worker(ws, nullptr, std::move(wh));
+  std::exception_ptr error;
+  std::uint64_t proof{};
+  std::thread thread([&] {
+    try { proof = worker.follow(link.end(1), &worker_guard); }
+    catch (...) { error = std::current_exception(); link.abort(); }
+  });
+  tp2::SpeculationConfig spec;
+  spec.enabled = true;
+  tp2::ReplicaSlotModel<CopyStates> slot(head, 0, &head_guard, spec);
+  service::SessionEngine engine({&slot}, 100000);
+  service::SessionBackendInfo info{"copy", 100000, {4000}, true, 9};
+  info.watch_request = [&](std::atomic_bool* cancel) { head_guard.watch(cancel); };
+  unsigned begins{};
+  info.request_begin = [&](std::string_view) { ++begins; head.send_model(tp2::session_stats_begin, {}); };
+  const auto request = [](const char* id, const std::vector<std::int64_t>& prompt, unsigned count) {
+    std::ostringstream line;
+    line << R"({"schema_version":2,"op":"generate","request_id":")" << id
+         << R"(","slot":0,"keep":0,"keep_digest":"cbf29ce484222325","append":[)";
+    for (std::size_t i = 0; i < prompt.size(); ++i) line << (i ? "," : "") << prompt[i];
+    line << R"(],"eos_ids":[99999],"max_new_tokens":)" << count << "}\n";
+    return line.str();
+  };
+  const auto serve = [&](const std::string& request) {
+    std::istringstream input(request);
+    std::ostringstream output;
+    service::serve_session_stdio(engine, info, input, output);
+    return output.str();
+  };
+  try {
+    assert(serve(request("first", sequence(30, 5), 200)).find(R"("stop_reason":"cancelled")") != std::string::npos);
+    static_cast<void>(head.peer_memory());
+    assert(begins == 1 && hm.pending > 0 && !engine.history(0).empty());
+    const auto tokens = hm.tokens;
+    const auto history = std::vector<std::int64_t>(engine.history(0).begin(), engine.history(0).end());
+    const auto digest = engine.digest(0), steps = head.steps(), pending = hm.pending;
+    assert(serve(request("refused", {1, 2, 3}, 2)).find(R"("event":"error")") != std::string::npos);
+    static_cast<void>(head.peer_memory());
+    const bool histories_unchanged = hm.tokens == tokens && wm.tokens == tokens &&
+        std::equal(engine.history(0).begin(), engine.history(0).end(), history.begin(), history.end());
+    assert(histories_unchanged && engine.digest(0) == digest && head.steps() == steps &&
+           hm.pending == pending && wm.pending == pending && begins == 1);
+    available = 10 * gib;
+    assert(serve(request("recovered", {1, 2, 3}, 1)).find(R"("stop_reason":"max_new_tokens")") != std::string::npos);
+    assert(begins == 2);
+    head.close();
+  } catch (...) { head_guard.watch(nullptr); link.abort(); thread.join(); throw; }
+  head_guard.watch(nullptr);
+  thread.join();
+  if (error) std::rethrow_exception(error);
+  assert(head.steps() == proof && hm.tokens == wm.tokens);
+}
+
 struct Stream {
   std::vector<std::int64_t> tokens;
   std::vector<std::int64_t> history;
@@ -748,13 +1142,24 @@ void speculation_scenarios() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "stdio") { stdio_pending_refusal(); return 0; }
+  if (argc > 1) { worker_memory_cancellation(); return 0; }
+  memory_abort();
   fail_stop();
   peer_close_probe();
   long_commands();
   run_scenario(false);
   run_scenario(true);
   memory_guard();
+  missing_worker_guard();
+  malformed_health_request();
+  single_rank_memory();
+  pending_verify_memory();
+  pending_verify_cancellation();
+  stdio_pending_refusal();
+  worker_memory_admission();
+  worker_memory_cancellation();
   speculation_scenarios();
   if (failures != 0) return 1;
   std::printf("tp2 session replica test passed\n");

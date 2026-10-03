@@ -3,8 +3,8 @@
 // slot (SessionEngine reports an error), below `cancel` the running request is
 // cancelled (it ends as "cancelled" with a consistent history), below `abort`
 // the process exits at once, which fails the peer rank's control link and
-// collectives too. Rank 0 refuses and cancels; every rank watches for abort on
-// its own host. Limits: MIRAGE_TP2_H4_{REFUSE,CANCEL,ABORT}_GIB (default
+// collectives too. Rank 0 coordinates refusal/cancellation from both hosts;
+// every rank watches for abort on its own host. Limits: MIRAGE_TP2_H4_{REFUSE,CANCEL,ABORT}_GIB (default
 // 8 / 6 / 4 GiB; refuse = the Rule H host floor, mirage.rule_h.OS_FLOOR_BYTES).
 #pragma once
 
@@ -41,6 +41,12 @@ inline std::uint64_t mem_available_bytes() {
 
 class MemoryGuard final {
  public:
+  struct Snapshot final {
+    std::uint64_t available;
+    bool refuse;
+    bool cancel;
+  };
+
   struct Limits final {
     std::uint64_t refuse{8ULL << 30}, cancel{6ULL << 30}, abort{4ULL << 30};
   };
@@ -83,6 +89,17 @@ class MemoryGuard final {
   }
   MemoryGuard(const MemoryGuard&) = delete;
   MemoryGuard& operator=(const MemoryGuard&) = delete;
+
+  [[nodiscard]] Snapshot sample() const {
+    const auto available = available_();
+    return {available, available < limits_.refuse, available < limits_.cancel};
+  }
+
+  // Only the currently watched request is affected; a later request starts fresh.
+  void observe_peer(const Snapshot& peer) {
+    std::lock_guard lock(mutex_);
+    if (peer.cancel && active_) active_->store(true, std::memory_order_release);
+  }
 
   // Rank 0, before a request touches its slot.
   void admit() const {

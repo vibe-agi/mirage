@@ -1,0 +1,226 @@
+// Real authenticated TCP frames: only the peer's policy/model are substituted.
+#include "session_replica.hpp"
+
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <exception>
+#include <iostream>
+#include <optional>
+#include <thread>
+
+namespace tp2 = mirage::tp2_serving;
+namespace wire = mirage::expert_transport;
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+namespace mirage::tp2_serving {
+struct SessionLinkTestAccess {
+  static std::unique_ptr<SessionLink> attach(const EndpointConfig& config, std::uint32_t rank, int fd) {
+    return std::unique_ptr<SessionLink>(new SessionLink(config, rank, fd));
+  }
+};
+} // namespace mirage::tp2_serving
+
+namespace {
+struct States {
+  enum class Kind { periodic };
+  std::optional<Kind> wanted(std::uint64_t) const { return std::nullopt; }
+};
+
+tp2::ReplicaHooks hooks() {
+  tp2::ReplicaHooks result;
+  result.position = [] { return 23; };
+  result.poisoned = [] { return false; };
+  result.step = [](std::int64_t, bool) { return -1; };
+  return result;
+}
+
+struct Listener {
+  int fd{::socket(AF_INET, SOCK_STREAM, 0)};
+  std::uint16_t port{};
+  Listener() {
+    assert(fd >= 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    assert(::listen(fd, 1) == 0);
+    socklen_t size = sizeof(address);
+    assert(::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    port = ntohs(address.sin_port);
+    assert(port > 1024);
+  }
+  ~Listener() { if (fd >= 0) ::close(fd); }
+};
+
+// The fixture owns real localhost TCP sockets; the private seam only skips
+// production address establishment, never framing, authentication or direction.
+struct TcpPair {
+  Listener listener;
+  int client{::socket(AF_INET, SOCK_STREAM, 0)}, server{-1};
+  TcpPair() {
+    assert(client >= 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(listener.port);
+    assert(::connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    server = ::accept(listener.fd, nullptr, nullptr);
+    assert(server >= 0 && wire::prepare_socket(client) && wire::prepare_socket(server));
+  }
+  ~TcpPair() { ::close(client); if (server >= 0) ::close(server); }
+};
+
+tp2::EndpointConfig config(std::uint16_t port) {
+  tp2::EndpointConfig result{{"127.0.0.1", "127.0.0.1", static_cast<std::uint16_t>(port - 1)}};
+  result.key.fill(std::byte{0x31});
+  result.deployment.fill(std::byte{0x42});
+  result.connection.fill(std::byte{0x53});
+  return result;
+}
+
+void tcp_fault(const std::string& fault) {
+  TcpPair pair;
+  const auto endpoint = config(pair.listener.port);
+  std::exception_ptr error;
+  std::thread peer([&] {
+    const int fd = pair.server;
+    try {
+      std::atomic_bool cancelled{false};
+      std::array<std::int64_t, 8> buffer{};
+      constexpr wire::FrameLimits limits{sizeof(buffer), 0, 0};
+      const int rounds = fault == "replay" ? 2 : 1;
+      for (int round = 0; round < rounds; ++round) {
+        const auto request = wire::receive_frame(fd, endpoint.key,
+            std::as_writable_bytes(std::span(buffer)), limits, Clock::now() + 2s, cancelled);
+        assert(request.status == wire::IoStatus::success && request.payload_bytes == 0);
+        assert(request.header.sequence == 16U + round && request.header.domain == 0 &&
+               request.header.owner == tp2::session_health && request.header.position == 23);
+        if (fault == "closed") break;
+        wire::FrameHeader reply{wire::MessageKind::execute, endpoint.deployment, endpoint.connection,
+                               16, 0, 23, tp2::session_health_reply, 0,
+                               tp2::session_reply_domain | 3U, 0, 0, wire::RemoteStatus::success};
+        std::vector<std::int64_t> words{10LL << 30, 0, 0};
+        if (fault == "direction") reply.domain = 3;
+        if (fault == "domain_count") reply.domain = tp2::session_reply_domain | 4U;
+        if (fault == "sequence") reply.sequence = 17;
+        if (fault == "position") reply.position = 24;
+        if (fault == "deployment") reply.deployment[0] ^= std::byte{1};
+        if (fault == "connection") reply.connection[0] ^= std::byte{1};
+        if (fault == "session") reply.session_id = 1;
+        if (fault == "opcode") reply.owner = tp2::session_run;
+        if (fault == "flags") reply.node = 1;
+        if (fault == "kind") reply.kind = wire::MessageKind::result;
+        if (fault == "short") words.pop_back();
+        if (fault == "long") words.push_back(0);
+        if (fault == "negative") words[0] = -1;
+        if (fault == "refuse") words[1] = 2;
+        if (fault == "cancel") words[2] = -1;
+        auto key = endpoint.key;
+        if (fault == "authentication") key[0] ^= std::byte{1};
+        assert(wire::send_frame(fd, key, reply, std::as_bytes(std::span(words)),
+                               limits, Clock::now() + 2s, cancelled) == wire::IoStatus::success);
+      }
+    } catch (...) { error = std::current_exception(); }
+    ::shutdown(fd, SHUT_RDWR);
+  });
+  bool failed = false;
+  const auto start = Clock::now();
+  {
+    auto link = tp2::SessionLinkTestAccess::attach(endpoint, 0, pair.client);
+    States states;
+    tp2::SessionReplica<States> replica(states, link.get(), hooks());
+    try {
+      if (fault == "replay") {
+        const auto healthy = replica.peer_memory();
+        assert(healthy && healthy->available == 10ULL << 30 && !healthy->refuse && !healthy->cancel);
+      }
+      static_cast<void>(replica.peer_memory());
+    } catch (const std::runtime_error&) { failed = true; }
+    assert(replica.position() == 23 && replica.steps() == 0);
+  }
+  peer.join();
+  if (error) std::rethrow_exception(error);
+  assert(failed && Clock::now() - start < 5s);
+  std::cout << "authenticated TCP rejected " << fault << '\n';
+}
+
+void tcp_roundtrip() {
+  TcpPair pair;
+  const auto endpoint = config(pair.listener.port);
+  std::exception_ptr error;
+  std::thread worker([&] {
+    try {
+      auto link = tp2::SessionLinkTestAccess::attach(endpoint, 1, pair.server);
+      for (int i = 0; i < 3; ++i) {
+        const auto command = link->receive();
+        assert(command.opcode == tp2::session_health && command.position == 23 && command.values.empty());
+        const std::array<std::int64_t, 3> words{(10LL - i) << 30, 0, 0};
+        link->reply(tp2::session_health_reply, 0, command.position, words);
+        const auto next = link->receive();
+        assert(next.opcode == tp2::session_checkpoint && next.position == 23);
+      }
+    } catch (...) { error = std::current_exception(); }
+  });
+  {
+    auto link = tp2::SessionLinkTestAccess::attach(endpoint, 0, pair.client);
+    States states;
+    tp2::SessionReplica<States> replica(states, link.get(), hooks());
+    for (int i = 0; i < 3; ++i) {
+      const auto health = replica.peer_memory();
+      assert(health && health->available == static_cast<std::uint64_t>(10 - i) << 30);
+      link->send(tp2::session_checkpoint, 0, 23, {});
+    }
+    assert(replica.steps() == 0 && replica.position() == 23);
+  }
+  worker.join();
+  if (error) std::rethrow_exception(error);
+}
+
+void production_endpoint_rejection() {
+  std::atomic_bool cancelled{false};
+  bool rejected = false;
+  try {
+    wire::PeerConnection peer(false, {"127.0.0.1", "127.0.0.2", 12345}, Clock::now() + 1s, cancelled);
+  } catch (const std::runtime_error& error) {
+    rejected = std::string(error.what()).find("RFC1918") != std::string::npos;
+  }
+  assert(rejected);
+}
+
+void loopback_abort() {
+  tp2::LoopbackLink link;
+  std::atomic<unsigned> started{}, failed{};
+  std::thread forward([&] {
+    ++started;
+    try { static_cast<void>(link.end(1).receive()); }
+    catch (const std::runtime_error&) { ++failed; }
+  });
+  std::thread reverse([&] {
+    ++started;
+    try { static_cast<void>(link.end(0).receive_reply()); }
+    catch (const std::runtime_error&) { ++failed; }
+  });
+  while (started != 2) std::this_thread::yield();
+  link.abort();
+  forward.join();
+  reverse.join();
+  assert(failed == 2);
+}
+} // namespace
+
+int main() {
+  ::alarm(25); // A protocol regression must fail in finite time, including deadlocks.
+  production_endpoint_rejection();
+  tcp_roundtrip();
+  for (const auto* fault : {"direction", "domain_count", "sequence", "replay", "position", "deployment",
+                            "connection", "session", "opcode", "flags", "kind", "short", "long",
+                            "negative", "refuse", "cancel", "authentication", "closed"}) tcp_fault(fault);
+  loopback_abort();
+  std::cout << "tp2 memory protocol test passed\n";
+}

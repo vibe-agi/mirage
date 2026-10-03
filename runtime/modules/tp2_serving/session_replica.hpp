@@ -29,6 +29,7 @@
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -229,6 +230,22 @@ class SessionReplica final {
     return want_token ? step(tokens.back(), true, sampling) : -1;
   }
 
+  // A synchronous observation at the current (possibly provisional) position.
+  // Never resolve a pending verify or change steps, tokens, or close proof here.
+  [[nodiscard]] std::optional<MemoryGuard::Snapshot> peer_memory() {
+    if (!link_) return std::nullopt;
+    const auto at = position();
+    link_->send(session_health, 0, at, {});
+    const auto reply = link_->receive_reply();
+    require(reply.opcode == session_health_reply && reply.flags == 0 && reply.position == at &&
+                reply.values.size() == 3 && reply.values[0] >= 0 &&
+                (reply.values[1] == 0 || reply.values[1] == 1) &&
+                (reply.values[2] == 0 || reply.values[2] == 1),
+            "session health reply differs");
+    return MemoryGuard::Snapshot{static_cast<std::uint64_t>(reply.values[0]),
+                                 reply.values[1] != 0, reply.values[2] != 0};
+  }
+
   void close() {
     resolve();
     send(session_close, 0, {});
@@ -319,7 +336,7 @@ class SessionReplica final {
 
   // ---- rank 1: replay rank 0's commands until close; returns the step count
   // (the close proof both ranks must agree on). -------------------------------
-  std::uint64_t follow(ControlLink& link) {
+  std::uint64_t follow(ControlLink& link, const MemoryGuard* guard = nullptr) {
     for (;;) {
       auto command = receive_long(link);
       const auto& values = command.values;
@@ -338,6 +355,17 @@ class SessionReplica final {
         continue;
       }
       require(position() == command.position, "TP2 ranks disagree on the session position");
+      if (command.opcode == session_health) {
+        require(values.empty() && command.flags == 0, "session health request differs");
+        require(guard != nullptr, "session health requires a Worker memory guard");
+        const auto memory = guard->sample();
+        require(memory.available <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
+                "session health available bytes exceed the wire range");
+        const std::array<std::int64_t, 3> reply{static_cast<std::int64_t>(memory.available),
+                                                memory.refuse, memory.cancel};
+        link.reply(session_health_reply, 0, position(), reply);
+        continue;
+      }
       if (command.opcode == session_select) {
         require(values.size() == 1 && values[0] >= 0 && command.flags == 0,
                 "session select differs");
@@ -584,7 +612,7 @@ class ReplicaSlotModel final : public model_service::SlotModel {
  public:
   using Replica = SessionReplica<States>;
   // `guard` (optional): Memory Rule H4 admission of every request.
-  ReplicaSlotModel(Replica& replica, std::size_t slot, const MemoryGuard* guard = nullptr,
+  ReplicaSlotModel(Replica& replica, std::size_t slot, MemoryGuard* guard = nullptr,
                    SpeculationConfig speculation = {})
       : replica_(replica), slot_(slot), guard_(guard),
         speculate_(speculation.enabled && replica.can_speculate()), lookup_(speculation.draft) {}
@@ -627,6 +655,7 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     if (want_token && tokens.size() == 1)
       if (const auto served = replica_.take_pending(slot_, tokens[0])) {
         if (speculate_) lookup_.append(tokens[0]);
+        observe_memory();
         return *served;
       }
     if (speculate_) lookup_.append(tokens);
@@ -636,25 +665,41 @@ class ReplicaSlotModel final : public model_service::SlotModel {
       if (count != 0) {
         inputs_.assign(1, tokens[0]);
         inputs_.insert(inputs_.end(), draft_.begin(), draft_.begin() + static_cast<std::ptrdiff_t>(count));
-        return replica_.verify(slot_, inputs_, sampling_);
+        const auto result = replica_.verify(slot_, inputs_, sampling_);
+        observe_memory();
+        return result;
       }
     }
-    return replica_.run(slot_, tokens, want_token, sampling_);
+    const auto result = replica_.run(slot_, tokens, want_token, sampling_);
+    observe_memory();
+    return result;
   }
   bool supports_sampling() const override { return replica_.can_sample(); }
   // The engine's first call of every request, before it touches the slot:
   // Memory Rule H4 refuses new work here.
   void set_sampling(const model_service::SamplingParams& sampling) override {
-    replica_.resolve();  // a request ends any verify still serving tokens
-    if (guard_) guard_->admit();
+    // Reject before resolving an old verify, changing sampling, or touching a slot.
+    if (guard_) {
+      guard_->admit();
+      if (const auto peer = replica_.peer_memory(); peer && peer->refuse)
+        throw model_service::RequestRejected("Memory Rule H4: Worker refuses new work");
+    }
+    replica_.resolve();  // an admitted request ends any verify still serving tokens
     const auto& encode = replica_.hooks().encode;
     sampling_ = encode ? encode(sampling) : std::nullopt;
   }
 
  private:
+  void observe_memory() {
+    // Query only after the entire run completed on both ranks. A pending
+    // verify remains provisional; the engine stops at its normal boundary.
+    if (guard_)
+      if (const auto peer = replica_.peer_memory()) guard_->observe_peer(*peer);
+  }
+
   Replica& replica_;
   std::size_t slot_;
-  const MemoryGuard* guard_;
+  MemoryGuard* guard_;
   std::optional<SamplingWords> sampling_;
   bool speculate_;
   PromptLookup lookup_;  // the slot's history as fed through run()

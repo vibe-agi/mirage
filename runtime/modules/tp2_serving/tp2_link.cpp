@@ -73,13 +73,18 @@ bool peer_closed(int fd) noexcept {
 }
 
 SessionLink::SessionLink(const EndpointConfig& config, std::uint32_t rank)
-    : config_(config), rank_(rank), connection_(connect()) {}
+    : config_(config), rank_(rank), connection_(connect()), fd_(connection_->fd()) {}
+
+SessionLink::SessionLink(const EndpointConfig& config, std::uint32_t rank, int connected_fd)
+    : config_(config), rank_(rank), fd_(connected_fd) {
+  require(connected_fd >= 0 && rank <= 1, "TP2 borrowed session endpoint differs");
+}
 
 void SessionLink::send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                        std::span<const std::int64_t> values) {
   require(rank_ == 0 && values.size() <= session_max_values, "TP2 session command differs");
   const auto sealed = header(sequence_++, opcode, flags, position, values.size());
-  require(wire::send_frame(connection_->fd(), config_.key, sealed, std::as_bytes(values),
+  require(wire::send_frame(fd_, config_.key, sealed, std::as_bytes(values),
                            session_limits, frame_deadline(), cancelled_) ==
               wire::IoStatus::success,
           "TP2 session command send failed");
@@ -90,7 +95,7 @@ Command SessionLink::receive() {
   require(rank_ == 1, "TP2 session commands flow from rank 0 to rank 1");
   auto& buffer = receive_buffer_;
   const auto frame = wire::receive_frame(
-      connection_->fd(), config_.key, std::as_writable_bytes(std::span(buffer)),
+      fd_, config_.key, std::as_writable_bytes(std::span(buffer)),
       session_limits, Clock::now() + std::chrono::hours(24 * 365), cancelled_);
   require(frame.status == wire::IoStatus::success &&
               frame.payload_bytes % sizeof(std::int64_t) == 0,
@@ -102,6 +107,32 @@ Command SessionLink::receive() {
   return {frame.header.owner, frame.header.node, frame.header.position,
           std::vector<std::int64_t>(buffer.begin(),
                                     buffer.begin() + static_cast<std::ptrdiff_t>(count))};
+}
+
+void SessionLink::reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
+                        std::span<const std::int64_t> values) {
+  require(rank_ == 1 && values.size() <= session_max_values, "TP2 session reply differs");
+  auto sealed = header(reply_sequence_++, opcode, flags, position, values.size());
+  sealed.domain |= session_reply_domain;
+  require(wire::send_frame(fd_, config_.key, sealed, std::as_bytes(values),
+                           session_limits, frame_deadline(), cancelled_) == wire::IoStatus::success,
+          "TP2 session reply send failed");
+}
+
+Command SessionLink::receive_reply() {
+  require(rank_ == 0, "TP2 session replies flow from rank 1 to rank 0");
+  auto& buffer = receive_buffer_;
+  const auto frame = wire::receive_frame(
+      fd_, config_.key, std::as_writable_bytes(std::span(buffer)),
+      session_limits, frame_deadline(), cancelled_);
+  require(frame.status == wire::IoStatus::success &&
+              frame.payload_bytes == 3 * sizeof(std::int64_t),
+          "TP2 session reply receive failed");
+  auto expected = header(reply_sequence_++, session_health_reply, 0, frame.header.position, 3);
+  expected.domain |= session_reply_domain;
+  require(frame.header == expected, "TP2 session reply identity differs");
+  return {frame.header.owner, frame.header.node, frame.header.position,
+          std::vector<std::int64_t>(buffer.begin(), buffer.begin() + 3)};
 }
 
 std::unique_ptr<wire::PeerConnection> SessionLink::connect() {
@@ -140,6 +171,8 @@ void send_long(ControlLink& link, std::uint32_t opcode, std::uint32_t flags,
 
 Command receive_long(ControlLink& link) {
   auto command = link.receive();
+  require(command.opcode != session_health || (command.flags == 0 && command.values.empty()),
+          "TP2 session health request differs");
   while ((command.flags & session_continued) != 0) {
     auto next = link.receive();
     require(next.opcode == command.opcode && next.position == command.position &&
@@ -161,16 +194,38 @@ void LoopbackLink::End::send(std::uint32_t opcode, std::uint32_t flags,
     owner_.queue_.push_back({opcode, flags, position,
                              std::vector<std::int64_t>(values.begin(), values.end())});
   }
-  owner_.ready_.notify_one();
+  owner_.ready_.notify_all();
 }
 
 Command LoopbackLink::End::receive() {
   require(rank_ == 1, "TP2 session commands flow from rank 0 to rank 1");
   std::unique_lock lock(owner_.mutex_);
   owner_.ready_.wait(lock, [&] { return owner_.aborted_ || !owner_.queue_.empty(); });
-  require(!owner_.queue_.empty(), "TP2 loopback session link aborted");
+  require(!owner_.aborted_, "TP2 loopback session link aborted");
   auto command = std::move(owner_.queue_.front());
   owner_.queue_.pop_front();
+  return command;
+}
+
+void LoopbackLink::End::reply(std::uint32_t opcode, std::uint32_t flags,
+                              std::uint64_t position, std::span<const std::int64_t> values) {
+  require(rank_ == 1 && values.size() <= session_max_values, "TP2 session reply differs");
+  {
+    const std::lock_guard lock(owner_.mutex_);
+    require(!owner_.aborted_, "TP2 loopback session link aborted");
+    owner_.replies_.push_back({opcode, flags, position,
+                              std::vector<std::int64_t>(values.begin(), values.end())});
+  }
+  owner_.ready_.notify_all();
+}
+
+Command LoopbackLink::End::receive_reply() {
+  require(rank_ == 0, "TP2 session replies flow from rank 1 to rank 0");
+  std::unique_lock lock(owner_.mutex_);
+  owner_.ready_.wait(lock, [&] { return owner_.aborted_ || !owner_.replies_.empty(); });
+  require(!owner_.aborted_, "TP2 loopback session link aborted");
+  auto command = std::move(owner_.replies_.front());
+  owner_.replies_.pop_front();
   return command;
 }
 

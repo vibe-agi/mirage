@@ -507,8 +507,9 @@ void stdio_transcript() {
   require(tokens == 3, "transcript token count differs");
   require(terminal == std::vector<std::string>({"r1:done", "r2:error", "r3:error", ":error"}),
           "transcript terminal events differ");
-  // r2's rejection emptied the slot (the frontend mirrors every error).
-  require(engine.history(0).empty(), "rejected request did not empty the slot");
+  // Rejection precedes mutation and preserves r1's committed history.
+  require(engine.history(0).size() == 6 && slot.state.size() == 6 && slot.resets == 0,
+          "rejected request changed the existing slot");
 }
 
 std::vector<nlohmann::json> serve(service::SessionEngine& engine, const std::string& requests) {
@@ -522,7 +523,7 @@ std::vector<nlohmann::json> serve(service::SessionEngine& engine, const std::str
   return events;
 }
 
-// Optional per-request statistics: begin before every request, a JSON object
+// Optional per-request statistics: begin after admission of each request, a JSON object
 // on `done` only; malformed or non-object statistics are dropped.
 void request_statistics_ride_on_done() {
   FakeSlot slot(64);
@@ -562,7 +563,7 @@ void request_statistics_ride_on_done() {
     auto event = mirage::detail::parse_strict_json(text);
     if (event.at("event") == "done" || event.at("event") == "error") terminal.push_back(event);
   }
-  require(terminal.size() == 5 && begins == 5 && ends == 4 && ids == "aabbccbaddd",
+  require(terminal.size() == 5 && begins == 4 && ends == 4 && ids == "aabbccdd",
           "statistics hooks ran differently");
   require(terminal[0].at("stats").at("expert_store").at("request").at(0).at("decode").at("misses") == 1 &&
               terminal[0].at("stats").at("expert_store").at("request").at(1).is_null(),

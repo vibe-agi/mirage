@@ -200,6 +200,9 @@ bool SessionEngine::prefill(std::size_t slot, std::span<const std::int64_t> toke
     for (const auto token : span) history.push(token);
     if (want_last && last) greedy = result;
     offset += count;
+    // The model may observe peer memory at the completed run boundary. Keep
+    // the executed history, including the final chunk, before stopping.
+    if (cancel.load(std::memory_order_acquire)) return false;
     if (observer.progress && Clock::now() - reported >= std::chrono::seconds(1)) {
       observer.progress(history.tokens.size());
       reported = Clock::now();
@@ -238,6 +241,7 @@ GenerateResult SessionEngine::generate(const GenerateCommand& command,
   reject_unless(command.sampling.greedy() || model.supports_sampling(),
                 "sampling is not supported by this model");
   model.set_sampling(command.sampling);
+  if (observer.admitted) observer.admitted();
 
   GenerateResult result;
   result.reused = command.keep;
@@ -313,6 +317,7 @@ GenerateResult SessionEngine::generate(const GenerateCommand& command,
     return finish(SessionStopReason::cancelled);
   if (observer.prefilled) observer.prefilled(result.reused, history.tokens.size());
   for (;;) {
+    if (cancel.load(std::memory_order_acquire)) return finish(SessionStopReason::cancelled);
     if (std::find(command.eos_ids.begin(), command.eos_ids.end(), next) !=
         command.eos_ids.end())
       return finish(SessionStopReason::eos);
@@ -486,7 +491,7 @@ void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
         return true;
       };
       if (info.watch_request) info.watch_request(pending.cancel.get());
-      if (info.request_begin) info.request_begin(id);
+      observer.admitted = [&] { if (info.request_begin) info.request_begin(id); };
       try {
         const auto result = engine.generate(pending.command, observer, *pending.cancel);
         auto done = event("done");
@@ -508,8 +513,14 @@ void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
           }
         }
         write(done);
+      } catch (const RequestRejected& failure) {
+        // Admission failed before any model/history mutation. Preserve the
+        // existing slot (including a provisional verify awaiting resolution).
+        auto error = event("error");
+        error["message"] = failure.what();
+        write(error);
       } catch (const std::exception& failure) {
-        // Every error leaves the slot empty; the frontend mirrors that.
+        // Actual model failures leave state unknown: recover an empty slot.
         if (pending.command.slot < engine.slot_count()) engine.recover(pending.command.slot);
         auto error = event("error");
         error["message"] = failure.what();

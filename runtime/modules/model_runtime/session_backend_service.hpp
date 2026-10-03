@@ -159,6 +159,8 @@ struct GenerateObserver final {
   std::function<void(std::size_t position)> progress;
   // Returns false when the sink failed; generation then stops as cancelled.
   std::function<bool(std::int64_t token)> token;
+  // After validation and set_sampling admission, before prompt/history mutation.
+  std::function<void()> admitted{};
 };
 
 // A request the engine refused before touching model state (bad digest,
@@ -224,7 +226,7 @@ struct SessionBackendInfo final {
   // cancel it (e.g. Memory Rule H4); the request then ends as "cancelled".
   std::function<void(std::atomic_bool* cancel)> watch_request{};
   // Optional per-request statistics (counters only, nothing per token):
-  // request_begin(id) runs right before the engine starts a request,
+  // request_begin(id) runs after admission, before prompt/history mutation,
   // request_stats(id) right after it finished with `done`; a JSON object it
   // returns rides on that `done` as "stats" (empty or not an object: none).
   // Neither may throw; a failed request (`error`) carries no statistics.

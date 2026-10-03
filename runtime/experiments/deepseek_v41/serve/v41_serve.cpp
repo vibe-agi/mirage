@@ -1664,7 +1664,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     const auto speculation = speculation_from_environment();
     require(!speculation.enabled || replica.can_speculate(),
             "MIRAGE_V41_SPECULATE=1 needs the verify path (this build has none)");
-    if (rank.rank == 1) return replica.follow(*link);
+    if (rank.rank == 1) return replica.follow(*link, guard);
     warm_up_session(replica);
     const auto steps = tp2::serve_leader(
         replica, model_id, vocab,
@@ -1881,7 +1881,7 @@ int run_cluster(const Arguments& args) {
     if (args.prefill_gate) {
       proof = run_prefill_gate(*runtime, inputs);
     } else if (args.serve) {
-      // Memory Rule H4 on this host: rank 0 refuses and cancels, every rank aborts.
+      // Memory Rule H4 on this host: either host can refuse or cancel; every rank independently aborts.
       tp2::MemoryGuard guard(tp2::MemoryGuard::limits_from_environment(),
                              "V4.1 TP2 rank " + std::to_string(rank), std::cerr);
       std::unique_ptr<tp2::SessionLink> link =
@@ -1960,7 +1960,7 @@ int run_loopback(const Arguments& args) {
         proofs[rank] = run_prefill_gate(*ranks[rank], inputs);
       } else if (args.serve) {
         proofs[rank] = run_session(*ranks[rank], &link.end(rank), inputs,
-                                   rank == 0 && guard ? &*guard : nullptr, fail);
+                                   guard ? &*guard : nullptr, fail);
       } else {
         results[rank] = run_generation(*ranks[rank], args.prompt, args.new_tokens,
                                        generate_passes());

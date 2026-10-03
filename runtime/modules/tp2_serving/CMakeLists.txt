@@ -19,7 +19,7 @@ target_compile_options(mirage_tp2_serving PRIVATE -Wall -Wextra -Wpedantic -Werr
 # fail-stop exit (a forked child) and the TCP close probe.
 add_executable(mirage_tp2_serving_test tests/session_replica_test.cpp)
 target_link_libraries(mirage_tp2_serving_test PRIVATE mirage_tp2_serving)
-target_compile_options(mirage_tp2_serving_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_compile_options(mirage_tp2_serving_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
 add_test(NAME mirage_tp2_serving_test COMMAND mirage_tp2_serving_test)
 set_tests_properties(mirage_tp2_serving_test PROPERTIES TIMEOUT 60)
 
@@ -37,3 +37,10 @@ target_link_libraries(mirage_tp2_lookup_memory_test PRIVATE mirage_tp2_serving)
 target_compile_options(mirage_tp2_lookup_memory_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_tp2_lookup_memory_test COMMAND mirage_tp2_lookup_memory_test)
 set_tests_properties(mirage_tp2_lookup_memory_test PROPERTIES TIMEOUT 120)
+
+# Actual authenticated TCP health replies and fail-closed protocol faults.
+add_executable(mirage_tp2_memory_protocol_test tests/memory_protocol_test.cpp)
+target_link_libraries(mirage_tp2_memory_protocol_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_memory_protocol_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+add_test(NAME mirage_tp2_memory_protocol_test COMMAND mirage_tp2_memory_protocol_test)
+set_tests_properties(mirage_tp2_memory_protocol_test PROPERTIES TIMEOUT 30)
