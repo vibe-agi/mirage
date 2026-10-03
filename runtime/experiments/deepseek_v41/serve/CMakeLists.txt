@@ -28,8 +28,14 @@ set_tests_properties(mirage_deepseek_v41_prefill_plan_test PROPERTIES TIMEOUT 12
 add_executable(mirage_deepseek_v41_prefill_driver_test tests/prefill_driver_test.cpp)
 target_link_libraries(mirage_deepseek_v41_prefill_driver_test PRIVATE mirage_deepseek_v41_prefill_driver Threads::Threads)
 target_compile_options(mirage_deepseek_v41_prefill_driver_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-add_test(NAME mirage_deepseek_v41_prefill_driver_test COMMAND mirage_deepseek_v41_prefill_driver_test)
-set_tests_properties(mirage_deepseek_v41_prefill_driver_test PROPERTIES TIMEOUT 600)
+# Keep the full exact case inventory, but give each independent group the
+# original deadline. Serial execution avoids competing with other host tests.
+foreach(group IN ITEMS equivalence-plain equivalence-overlap remaining)
+  add_test(NAME mirage_deepseek_v41_prefill_driver_test_${group}
+    COMMAND mirage_deepseek_v41_prefill_driver_test ${group})
+  set_tests_properties(mirage_deepseek_v41_prefill_driver_test_${group}
+    PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
+endforeach()
 
 # V4.1 session-state layout (v41_session_state.hpp, V11): exact rollback + aux
 # slot; host only. Its sources arrive with V11's patch (either order applies).

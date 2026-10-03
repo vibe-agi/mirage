@@ -1190,7 +1190,7 @@ void test_case(const Case& item, World& world) {
               static_cast<unsigned long long>(runs[1].results[0].expert_calls));
 }
 
-void test_equivalence(World& world) {
+void test_equivalence(World& world, const std::string& group) {
   std::vector<Case> cases;
   const auto add = [&](Case item) { cases.push_back(std::move(item)); };
   // Short prompts, one and two tokens, state-only runs.
@@ -1237,13 +1237,21 @@ void test_equivalence(World& world) {
     item.lookahead = index % 2 == 0;  // half of them with the lookahead too
     cases.push_back(std::move(item));
   }
-  for (const auto& item : cases) test_case(item, world);
+  std::size_t tested = 0;
+  for (const auto& item : cases) {
+    if (group == "equivalence-plain" && item.overlap) continue;
+    if (group == "equivalence-overlap" && !item.overlap) continue;
+    test_case(item, world);
+    ++tested;
+  }
   expect(idle_owner_total > 0, "no FFN layer left an owner without rows (the idle-owner path went untested)");
-  expect(ready_first_total > 0 && out_of_order_total > 0 && launches_total > 0,
-         "arrival order untested: no ready-first block, no out-of-order completion or no launch()");
-  expect(speculations_total > 0, "prefill lookahead untested: no speculation issued");
+  if (group != "equivalence-plain") {
+    expect(ready_first_total > 0 && out_of_order_total > 0 && launches_total > 0,
+           "arrival order untested: no ready-first block, no out-of-order completion or no launch()");
+    expect(speculations_total > 0, "prefill lookahead untested: no speculation issued");
+  }
   std::printf("equivalence: %zu cases x (stepwise, layer-major, CED) x 2 ranks; %llu owner-layers without rows\n",
-              cases.size(), static_cast<unsigned long long>(idle_owner_total));
+              tested, static_cast<unsigned long long>(idle_owner_total));
 }
 
 // A mutated plan (a shrunk window prefix, a capture moved after a later span,
@@ -1925,16 +1933,25 @@ void test_adapters() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const std::string group = argc == 1 ? "all" : argv[1];
+  if (argc > 2 || (group != "all" && group != "equivalence-plain" && group != "equivalence-overlap" &&
+                   group != "remaining")) {
+    std::fprintf(stderr, "usage: %s [all|equivalence-plain|equivalence-overlap|remaining]\n", argv[0]);
+    return 1;
+  }
   World world;
   try {
-    test_equivalence(world);
-    test_mutations(world);
-    test_abort(world);
-    test_probe(world);
-    test_spans(world);
-    test_session_checkpoints();
-    test_adapters();
+    if (group == "all" || group == "equivalence-plain" || group == "equivalence-overlap")
+      test_equivalence(world, group);
+    if (group == "all" || group == "remaining") {
+      test_mutations(world);
+      test_abort(world);
+      test_probe(world);
+      test_spans(world);
+      test_session_checkpoints();
+      test_adapters();
+    }
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL: exception %s\n", error.what());
     return 1;
