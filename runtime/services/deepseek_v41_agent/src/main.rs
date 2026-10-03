@@ -126,8 +126,7 @@ async fn serve(card: &'static ModelCard, address: SocketAddr) -> Result<(), Box<
     .await
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let address: SocketAddr = std::env::var("SERVER_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8888".to_string())
         .parse()?;
@@ -139,4 +138,79 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
     serve(card, address).await
+}
+
+fn run<F>(future: F) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
+{
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(future);
+    // HTTP/backend cleanup already consumed its shutdown budget. Do not let
+    // Runtime::drop add an unbounded wait for detached spawn_blocking work.
+    // Those threads may continue until the binary exits; they are not cancelled.
+    runtime.shutdown_timeout(Duration::ZERO);
+    result
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run(async_main())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    #[test]
+    fn shutdown_runtime_does_not_wait_for_blocking_work() {
+        for outcome in ["ok", "error"] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::shutdown_runtime_child", "--ignored"])
+                .env("MIRAGE_TEST_SHUTDOWN_OUTCOME", outcome)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if start.elapsed() > Duration::from_secs(2) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let status = status.expect("runtime drop waited for live blocking work; child killed/reaped");
+            assert_eq!(status.code(), Some(if outcome == "ok" { 0 } else { 17 }));
+        }
+    }
+
+    #[test]
+    #[ignore = "launched only by the watchdog parent test"]
+    fn shutdown_runtime_child() {
+        let outcome = std::env::var("MIRAGE_TEST_SHUTDOWN_OUTCOME").expect("watchdog parent only");
+        let result = run(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                tx.send(()).unwrap();
+                loop {
+                    std::thread::park();
+                }
+            });
+            rx.await.unwrap();
+            if outcome == "error" {
+                Err("shutdown failure".into())
+            } else {
+                Ok(())
+            }
+        });
+        std::process::exit(if result.is_err() { 17 } else { 0 });
+    }
 }

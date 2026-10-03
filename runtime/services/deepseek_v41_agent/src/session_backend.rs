@@ -562,6 +562,7 @@ pub struct StdioSessionBackend {
     info: BackendInfo,
     /// Lines for the backend's stdin, with the request id of generate lines.
     commands: Mutex<Option<mpsc::UnboundedSender<(String, Option<String>)>>>,
+    close_input: Arc<Notify>,
     liveness: Arc<Liveness>,
     /// The exit status once the watcher reaped the child (`Ok` = success).
     exit: watch::Receiver<Option<Result<(), String>>>,
@@ -628,11 +629,25 @@ impl StdioSessionBackend {
         }
 
         let (command_tx, mut command_rx) = mpsc::unbounded_channel::<(String, Option<String>)>();
+        let close_input = Arc::new(Notify::new());
         {
             let liveness = liveness.clone();
+            let close_input = close_input.clone();
             tokio::spawn(async move {
                 let mut writer = BufWriter::new(stdin);
-                while let Some((line, request)) = command_rx.recv().await {
+                loop {
+                    let command = tokio::select! {
+                        biased;
+                        _ = close_input.notified() => {
+                            // Active cancellation handles own sender clones.
+                            // Close the receiver explicitly, then drain already
+                            // accepted commands before closing backend stdin.
+                            command_rx.close();
+                            command_rx.recv().await
+                        }
+                        command = command_rx.recv() => command,
+                    };
+                    let Some((line, request)) = command else { break };
                     let written = async {
                         writer.write_all(line.as_bytes()).await?;
                         writer.write_all(b"\n").await?;
@@ -713,6 +728,7 @@ impl StdioSessionBackend {
         Ok(Self {
             info,
             commands: Mutex::new(Some(command_tx)),
+            close_input,
             liveness,
             exit: exit_rx,
             kill,
@@ -723,6 +739,7 @@ impl StdioSessionBackend {
     pub async fn shutdown(&self) -> Result<(), String> {
         self.liveness.closing.store(true, Ordering::SeqCst);
         self.commands.lock().expect("backend commands").take();
+        self.close_input.notify_one();
         let mut exit = self.exit.clone();
         // Owned copies only: a watch `Ref` must not live across an await.
         let waited = tokio::time::timeout(
@@ -736,8 +753,20 @@ impl StdioSessionBackend {
             Ok(Err(_)) => Err("model backend watcher ended without an exit status".into()),
             Err(_) => {
                 self.kill.notify_one();
-                let _ = exit.wait_for(|status| status.is_some()).await;
-                Err("model backend did not exit within 120 s; killed".into())
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    exit.wait_for(|status| status.is_some()),
+                ).await {
+                    Ok(Ok(status)) => {
+                        let detail = match status.as_ref().expect("exit status") {
+                            Ok(()) => "backend exited successfully".to_string(),
+                            Err(error) => error.clone(),
+                        };
+                        Err(format!("model backend did not exit within 120 s; kill requested; {detail}"))
+                    }
+                    Ok(Err(_)) => Err("model backend did not exit within 120 s; kill requested but watcher ended without an exit status".into()),
+                    Err(_) => Err("model backend did not exit within 120 s; kill requested but reap exceeded 5 s".into()),
+                }
             }
         }
     }
@@ -841,6 +870,82 @@ impl SessionBackend for StdioSessionBackend {
 mod tests {
     use super::*;
     use crate::engine::digest;
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_bounds_reap_after_kill() {
+        // A watcher that stays alive but never publishes an exit status.
+        let (_exit_tx, exit) = watch::channel(None);
+        let backend = StdioSessionBackend {
+            info: parse_ready(r#"{"event":"backend_ready","schema_version":2,"model":"test","vocab_size":2,"slots":[{"max_positions":8}],"rollback":"exact","prefill_chunk":1}"#).unwrap(),
+            commands: Mutex::new(None),
+            close_input: Arc::new(Notify::new()),
+            liveness: Arc::new(Liveness {
+                healthy: AtomicBool::new(true),
+                failure: Mutex::new(None),
+                closing: AtomicBool::new(false),
+                route: Mutex::new(None),
+                activity: Mutex::new(Activity::default()),
+            }),
+            exit,
+            kill: Arc::new(Notify::new()),
+        };
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(126), backend.shutdown()).await;
+        assert!(matches!(&result, Ok(Err(message)) if message.contains("reap")), "{result:?}");
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(125));
+        tokio::time::timeout(std::time::Duration::ZERO, backend.kill.notified()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_kills_and_reaps_an_unresponsive_child() {
+        let ready = r#"{"event":"backend_ready","schema_version":2,"model":"test","vocab_size":2,"slots":[{"max_positions":8}],"rollback":"exact","prefill_chunk":1}"#;
+        let script = format!("printf '%s\\n' '{ready}'; exec sleep 30");
+        let backend = StdioSessionBackend::spawn(Path::new("/bin/sh"), &["-c".into(), script]).await.unwrap();
+        tokio::time::pause();
+        let shutdown = backend.shutdown();
+        tokio::pin!(shutdown);
+        // Register the graceful wait without letting paused time auto-advance
+        // while waiting for the real OS child. Only advance the 120 s grace.
+        tokio::select! {
+            biased;
+            result = &mut shutdown => panic!("unexpected shutdown: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        tokio::time::advance(std::time::Duration::from_secs(120)).await;
+        tokio::time::resume();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), shutdown).await.unwrap();
+        assert!(matches!(result, Err(message) if message.contains("120 s") && message.contains("signal: 9")));
+        assert!(matches!(backend.exit_status(), Some(Err(message)) if message.contains("signal: 9")));
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_input_while_cancel_handle_is_alive() {
+        let ready = r#"{"event":"backend_ready","schema_version":2,"model":"test","vocab_size":2,"slots":[{"max_positions":8}],"rollback":"exact","prefill_chunk":1}"#;
+        let script = format!("printf '%s\\n' '{ready}'; while read -r line; do :; done");
+        let backend = StdioSessionBackend::spawn(Path::new("/bin/sh"), &["-c".into(), script]).await.unwrap();
+        let run = backend.start(BackendRequest {
+            request_id: "shutdown".into(),
+            slot: 0,
+            keep: 0,
+            keep_digest: digest(&[]),
+            append: vec![0],
+            eos_ids: vec![1],
+            max_new_tokens: 1,
+            sampling: None,
+            rollback_points: Vec::new(),
+            fork_from: None,
+        }).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), backend.shutdown()).await;
+        if result.is_err() {
+            backend.kill.notify_one();
+            let mut exit = backend.exit.clone();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), exit.wait_for(|status| status.is_some())).await;
+        }
+        assert!(matches!(result, Ok(Ok(()))), "shutdown retained stdin through cancellation sender: {result:?}");
+        assert_eq!(backend.exit_status(), Some(Ok(())));
+        // This sender-owning closure remains alive throughout exit and reap.
+        (run.cancel)();
+    }
 
     #[test]
     fn wire_round_trip_and_strict_identity() {
