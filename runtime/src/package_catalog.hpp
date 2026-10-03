@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace mirage::detail {
@@ -20,12 +23,20 @@ class UniqueFd {
  public:
   UniqueFd() noexcept = default;
   explicit UniqueFd(int descriptor) noexcept : descriptor_(descriptor) {}
-  ~UniqueFd();
+  ~UniqueFd() {
+    if (descriptor_ >= 0) ::close(descriptor_);
+  }
 
   UniqueFd(const UniqueFd&) = delete;
   UniqueFd& operator=(const UniqueFd&) = delete;
-  UniqueFd(UniqueFd&& other) noexcept;
-  UniqueFd& operator=(UniqueFd&& other) noexcept;
+  UniqueFd(UniqueFd&& other) noexcept : descriptor_(std::exchange(other.descriptor_, -1)) {}
+  UniqueFd& operator=(UniqueFd&& other) noexcept {
+    if (this != &other) {
+      if (descriptor_ >= 0) ::close(descriptor_);
+      descriptor_ = std::exchange(other.descriptor_, -1);
+    }
+    return *this;
+  }
 
   [[nodiscard]] int get() const noexcept { return descriptor_; }
 
@@ -88,7 +99,7 @@ enum class BufferRegistration : std::uint8_t { required, preferred, disabled };
 enum class FaultIntegrity : std::uint8_t { retained_fd, sha256 };
 
 struct ActivationSettings {
-  std::size_t arena_slots;
+  std::size_t arena_slots;  // LRU cache slots
   std::size_t demand_slots;
   std::size_t queue_depth;
   std::size_t prewarm_blocks;
@@ -96,7 +107,19 @@ struct ActivationSettings {
   bool register_files;
   BufferRegistration register_buffers;
   FaultIntegrity fault_integrity;
+  std::size_t stream_slots{0};  // scan-resistant streaming ring slots
+  // Owner filter: only Expert IDs in [begin, end) of every layer are admitted.
+  std::uint64_t expert_id_begin{0};
+  std::uint64_t expert_id_end{std::uint64_t{1} << 32U};
 };
+
+// Bounded I/O rule shared by both Activation entrances: one demand wave may
+// fault every slot, so the queue must cover min(cache + ring slots, 65536).
+[[nodiscard]] inline std::size_t required_queue_depth(
+    const ActivationSettings& settings) noexcept {
+  const auto slots = settings.arena_slots + settings.stream_slots;
+  return slots < (std::size_t{1} << 16U) ? slots : (std::size_t{1} << 16U);
+}
 
 struct TargetIdentity {
   std::string model_id;
@@ -120,8 +143,24 @@ struct PackageCatalog {
   KernelContract kernel;
   ActivationSettings settings;
   std::vector<BoundPackage> packages;
-  std::vector<ExpertRecord> experts;
+  std::vector<ExpertRecord> experts;  // admitted (owner-filtered), by key
+  std::vector<ExpertKey> prewarm_order;  // popularity profile order, or empty
 };
+
+// Prewarm popularity profile (schema mirage-expert-profile-v1, written by the
+// routing-profile tools). The owners[] entry whose [expert_id_begin,
+// expert_id_end) equals the pool's admitted ID range supplies `order`, most
+// popular first. Rejects another model/revision, a missing entry, an ID
+// outside the range or a duplicate key; other fields are informational.
+[[nodiscard]] std::vector<ExpertKey> parse_expert_profile(
+    std::string_view payload, std::string_view model_id, std::string_view revision,
+    std::uint64_t expert_id_begin, std::uint64_t expert_id_end);
+// The admitted Expert-ID range of a catalog: the owner filter when set,
+// otherwise [smallest, largest + 1) of its Expert IDs.
+[[nodiscard]] std::pair<std::uint64_t, std::uint64_t> admitted_expert_ids(
+    const PackageCatalog& catalog) noexcept;
+// Reads the profile (bounded) and sets catalog.prewarm_order.
+void load_prewarm_profile(PackageCatalog& catalog, const std::filesystem::path& profile);
 
 [[nodiscard]] PackageCatalog admit_package_catalog(
     TargetIdentity target, ActivationSettings settings,

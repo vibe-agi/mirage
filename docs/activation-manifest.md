@@ -74,9 +74,31 @@ there is never a silent fallback. `fault=retained-fd` trusts content that was fu
 verified when its Local Binding was published and relies on the retained descriptor
 and unchanged filesystem identity. `fault=sha256` additionally checks a block before
 publication and is intended for diagnosis because it adds work to the Fault path.
-`prewarm_blocks` defaults to zero. A positive value materializes that many
-catalog-ordered Experts during Runtime Activation, records the startup I/O
-separately, and may populate the initial Arena. It never changes Target routing.
+`prewarm_blocks` defaults to zero. A positive value reads that many Experts into
+free cache slots after `PackageRuntime::start_prewarm()` (asynchronous, never at
+Activation), in the order of the optional `io.prewarm_profile` (see the Model
+Activation document), else in key order. It never evicts and never changes
+Target routing.
+
+## Expert store v2 fields (optional)
+
+```json
+"arena": {"slots": 4862, "demand_slots": 2, "stream_slots": 192,
+          "expert_id_range": [0, 192]},
+"io": {"mode": "io-uring-direct", "queue_depth": 5054, "prewarm_blocks": 4862,
+       "prewarm_profile": "profile.json", "register_files": true,
+       "register_buffers": "disabled"}
+```
+
+- `slots` is the LRU cache; `stream_slots` (default 0) is the scan-resistant
+  streaming ring in the same Arena allocation. A ring must hold every admitted
+  Expert of one layer, because a layer-major prefill pins a layer until
+  `release_stream_layer`.
+- `expert_id_range` (default: all) is the owner filter `[begin, end)`: every
+  block is still validated, but only these Expert IDs of every layer get a page,
+  so any other key fails with `unavailable_expert` before a read.
+- `queue_depth` must be at least `min(slots + stream_slots, 65536)`: every slot
+  may hold one outstanding read.
 
 Offline validation command:
 

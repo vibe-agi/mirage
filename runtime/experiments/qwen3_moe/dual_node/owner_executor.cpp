@@ -284,7 +284,7 @@ struct OwnerExecutor::Impl final {
     check_running();
     check_cancelled(cancelled);
     const auto begin = Clock::now();
-    lease.value = runtime->acquire(std::span(keys).first(count));
+    lease.value = runtime->acquire_set(std::span(keys).first(count));
     const auto acquired = Clock::now();
     const auto entries = lease.value.experts();
     require(entries.size() == count, "Qwen actual Lease cardinality differs");

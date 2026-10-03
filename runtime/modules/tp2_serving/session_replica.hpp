@@ -1,0 +1,731 @@
+// Protocol-v2 session serving for a two-rank (TP2) model, shared by the
+// DeepSeek-V4-0731 harness and the DeepSeek-V4.1 server. One persistent
+// ModelSession per rank carries the logical slots of a model-specific state
+// store (`States`, e.g. deepseek_v4_state::SessionStates: slot selection,
+// reset, checkpoints, exact rollback). Rank 0 serves the JSON-lines protocol
+// (SessionEngine in session_backend_service.hpp) and sends every state change
+// to rank 1 over a ControlLink before applying it locally; rank 1 replays the
+// same calls (follow()) so both ranks stay in collective lockstep, and checks
+// that both produced the same token (greedy or sampled) and position. A
+// sampled step carries the sampling parameters (three words), so the follower
+// draws with the same parameters from bit-identical logits.
+//
+// States must provide (see v4_session_state.hpp): fork(t, s, p), slot_count(), capacity(s),
+// active(), select(s), reset(s, full), best(s, p), restore(p),
+// wanted(p) -> std::optional<Kind>, next_boundary(from, to), checkpoint(Kind),
+// hint(s, p, Kind), lost(s), exact_rollback(), and the describe() statistics
+// (checkpoint_bytes, checkpoint_limit, interval, aux_bytes, scratch_bytes).
+#pragma once
+
+#include "memory_guard.hpp"
+#include "session_backend_service.hpp"
+#include "speculation.hpp"
+#include "tp2_link.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace mirage::tp2_serving {
+
+// Model-specific encoding of one request's sampling parameters (three words
+// on the control link); std::nullopt = greedy.
+using SamplingWords = std::array<std::int64_t, 3>;
+
+// Checkpoint kinds on the link (the state store's enum values).
+inline constexpr std::int64_t checkpoint_turn = 1, checkpoint_shared_prefix = 2;
+
+struct ReplicaHooks final {
+  // The session position and whether its last step failed (the runtime then
+  // requires a full reset).
+  std::function<std::uint64_t()> position;
+  std::function<bool()> poisoned;
+  // One forward of `token` at the session position. Returns the greedy token
+  // when want_token, else -1 (the model may then skip terminal output work).
+  std::function<std::int64_t(std::int64_t token, bool want_token)> step;
+  // One state-only prefill chunk of 2..max_run_tokens tokens (empty: the
+  // model runs one token per forward).
+  std::function<void(std::span<const std::int64_t> tokens)> chunk;
+  std::size_t max_run_tokens{1};
+  // Draw from the last step's logits at the (already advanced) position
+  // (empty: greedy only).
+  std::function<std::int64_t(const SamplingWords& words, std::uint64_t position)> draw;
+  // The frontend's sampling parameters as words (empty or nullopt: greedy).
+  std::function<std::optional<SamplingWords>(const model_service::SamplingParams&)> encode;
+  // Optional layer-major prefill of a multi-token prompt body (the prompt
+  // without its last token, which stays an ordinary step) at the session
+  // position P, run identically on both ranks (session_prefill).
+  // `checkpoints` are the (position, kind) pairs the state store wants in
+  // (P, P + tokens.size()] (one wanted at P is taken before the hook); the
+  // hook captures and registers them. The Engram look-back context before P
+  // is the model's own state (state.engram.token_cache). With the hook,
+  // max_run_tokens is the prefill capacity.
+  std::function<void(std::span<const std::int64_t> tokens,
+                     std::span<const std::pair<std::uint64_t, std::int64_t>> checkpoints)>
+      prefill;
+  // Speculative verify (optional; docs/plans/deepseek-v41-speculative-decode.md
+  // §8.1). verify: one forward of `inputs` (2 .. max_verify_rows rows: the next
+  // input, then draft tokens) at the session position; its rows stay
+  // provisional (the position is then start + rows). Returns the tokens drawn
+  // from rows 0 .. J-1, J >= 1 the rows both ranks computed exactly (row 0
+  // always), each the token step() + draw() return at that row's position
+  // (sampling words as for draw(); nullopt: greedy). commit: keep rows 0 ..
+  // accepted-1 of that verify (position = start + accepted), drop the rest.
+  std::function<std::vector<std::int64_t>(std::span<const std::int64_t> inputs,
+                                          const std::optional<SamplingWords>& sampling)>
+      verify;
+  std::function<void(std::size_t accepted)> commit;
+  std::size_t max_verify_rows{0};  // < 2: no speculation
+  // Model-defined commands (session_model): rank 0 calls
+  // SessionReplica::send_model and acts locally; rank 1 runs `extension` with
+  // the assembled command.
+  std::function<void(const Command& command)> extension;
+  // Error/log prefix ("V4", "V4.1").
+  std::string label{"TP2"};
+};
+
+template <class States>
+class SessionReplica final {
+ public:
+  using Kind = typename std::decay_t<decltype(std::declval<States&>().wanted(0))>::value_type;
+
+  // `link`: rank 0's link to rank 1 (null on rank 1 and on a single rank).
+  SessionReplica(States& states, ControlLink* link, ReplicaHooks hooks)
+      : states_(states), link_(link), hooks_(std::move(hooks)) {
+    require(static_cast<bool>(hooks_.position) && static_cast<bool>(hooks_.poisoned) &&
+                static_cast<bool>(hooks_.step) && hooks_.max_run_tokens >= 1 &&
+                (hooks_.max_run_tokens == 1 || static_cast<bool>(hooks_.chunk) ||
+                 static_cast<bool>(hooks_.prefill)),
+            "session replica hooks differ");
+  }
+
+  [[nodiscard]] States& states() noexcept { return states_; }
+  [[nodiscard]] const States& states() const noexcept { return states_; }
+  [[nodiscard]] std::uint64_t position() const { return hooks_.position(); }
+  [[nodiscard]] std::uint64_t steps() const noexcept { return steps_; }
+  [[nodiscard]] bool can_sample() const noexcept { return static_cast<bool>(hooks_.draw); }
+  [[nodiscard]] bool can_speculate() const noexcept {
+    return hooks_.max_verify_rows >= 2 && static_cast<bool>(hooks_.verify) && static_cast<bool>(hooks_.commit);
+  }
+  // Speculation counters (rank 0): verify forwards, rows run, rows kept; rows
+  // the hook returned (usable: rows >= 1 hit resident-only Experts), and
+  // verifies whose first drafted input equals t_0 (drafter right about row 1).
+  [[nodiscard]] std::uint64_t verifies() const noexcept { return verifies_; }
+  [[nodiscard]] std::uint64_t verify_rows() const noexcept { return verify_rows_; }
+  [[nodiscard]] std::uint64_t kept_rows() const noexcept { return kept_rows_; }
+  [[nodiscard]] std::uint64_t usable_rows() const noexcept { return usable_rows_; }
+  [[nodiscard]] std::uint64_t draft_hits() const noexcept { return draft_hits_; }
+  [[nodiscard]] const ReplicaHooks& hooks() const noexcept { return hooks_; }
+  // With chunked prefill a run of up to the chunk capacity is one state-only
+  // chunk (plus the last token as an ordinary step when a token is due).
+  [[nodiscard]] std::size_t max_run_tokens() const {
+    return hooks_.prefill ? hooks_.max_run_tokens
+                          : std::min<std::size_t>(hooks_.max_run_tokens, session_max_values);
+  }
+  // Called after every step that produced a token.
+  std::function<void()> on_token_step;
+
+  void describe(std::ostream& out) const {
+    out << hooks_.label << " session slots=" << states_.slot_count()
+        << " main_positions=" << states_.capacity(0);
+    if (states_.slot_count() > 1) {
+      // Rule H: each side slot costs its parked prefix and its checkpoints.
+      const auto per_slot = states_.aux_bytes() + states_.checkpoint_limit(1) * states_.checkpoint_bytes();
+      out << " side_slots=" << states_.slot_count() - 1 << " side_positions=" << states_.capacity(1)
+          << " per_slot_bytes=" << per_slot << " aux_prefix_bytes=" << states_.aux_bytes()
+          << " swap_scratch_bytes=" << states_.scratch_bytes();
+    }
+    out << " rollback=" << (states_.exact_rollback() ? "exact" : "recompute")
+        << " checkpoint_bytes=" << states_.checkpoint_bytes()
+        << " checkpoints=" << states_.checkpoint_limit(0);
+    if (states_.slot_count() > 1) out << "+" << states_.checkpoint_limit(1);
+    out << " interval=" << states_.interval() << std::endl;
+  }
+
+  // ---- rank 0 -------------------------------------------------------------
+  void select(std::size_t slot) {
+    resolve();
+    if (slot == states_.active()) return;
+    send(session_select, 0, {static_cast<std::int64_t>(slot)});
+    states_.select(slot);
+    last_token_ = -1;
+  }
+
+  // `zero_all`: zero every buffer (as after a failed step) even when the
+  // session is healthy.
+  void reset(std::size_t slot, bool zero_all = false) {
+    resolve();
+    const bool full = zero_all || hooks_.poisoned();
+    send(session_reset, full ? session_full_reset : 0U, {static_cast<std::int64_t>(slot)});
+    states_.reset(slot, full);
+    last_token_ = -1;
+  }
+
+  // Start `target` from `source`'s state: the source's best checkpoint at or
+  // below `position` (none, or a lost source: the target is emptied). Returns
+  // that position; the engine replays the source's history above it.
+  std::uint64_t fork(std::size_t target, std::size_t source, std::uint64_t position) {
+    resolve();
+    const auto from = states_.lost(source) ? 0 : states_.best(source, position);
+    send(session_fork, 0,
+         {static_cast<std::int64_t>(target), static_cast<std::int64_t>(source), static_cast<std::int64_t>(from)});
+    states_.fork(target, source, from);
+    last_token_ = -1;
+    return from;
+  }
+
+  // Restore the slot's best checkpoint at or below `position` (the engine
+  // replays the rest). Returns the restored position (0: the slot was emptied).
+  std::uint64_t truncate(std::size_t slot, std::uint64_t position) {
+    resolve();
+    select(slot);
+    require(position < this->position(), "rollback target differs");
+    const auto restored = states_.best(slot, position);
+    send(session_truncate, 0, {static_cast<std::int64_t>(restored)});
+    states_.restore(restored);
+    last_token_ = -1;
+    return restored;
+  }
+
+  // `tokens` at the slot's position: state-only prefill pieces split at wanted
+  // checkpoint positions (the engine's rollback point, periodic positions),
+  // then the last token as an ordinary step when a token is wanted.
+  std::int64_t run(std::size_t slot, std::span<const std::int64_t> tokens, bool want_token,
+                   const std::optional<SamplingWords>& sampling) {
+    resolve();
+    select(slot);
+    require(!tokens.empty() && tokens.size() <= max_run_tokens() &&
+                position() + tokens.size() <= states_.capacity(slot),
+            "session run exceeds its slot");
+    const auto body = want_token ? tokens.first(tokens.size() - 1) : tokens;
+    if (hooks_.prefill && body.size() > 1) {
+      layer_major(body);
+      return want_token ? step(tokens.back(), true, sampling) : -1;
+    }
+    for (std::size_t offset = 0;;) {
+      if (const auto kind = states_.wanted(position())) {
+        send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
+        states_.checkpoint(*kind);
+      }
+      if (offset == body.size()) break;
+      const auto at = position();
+      const auto count =
+          static_cast<std::size_t>(states_.next_boundary(at, at + (body.size() - offset)) - at);
+      state_only(body.subspan(offset, count));
+      offset += count;
+    }
+    return want_token ? step(tokens.back(), true, sampling) : -1;
+  }
+
+  void close() {
+    resolve();
+    send(session_close, 0, {});
+  }
+
+  // ---- speculative verify (rank 0) ----------------------------------------
+  // One verify forward of `inputs` (the slot's next input, then the draft) at
+  // the slot's position: a checkpoint wanted there is taken first, and the rows
+  // are capped at the slot's capacity and at the next wanted checkpoint
+  // boundary, so checkpoints land where sequential steps would put them.
+  // Returns t_0; the rows the acceptance rule keeps are served by
+  // take_pending() while the caller feeds exactly the drafted inputs, and are
+  // committed (with the unused rows dropped) by the first other call.
+  std::int64_t verify(std::size_t slot, std::span<const std::int64_t> inputs,
+                      const std::optional<SamplingWords>& sampling) {
+    select(slot);
+    require(can_speculate() && inputs.size() >= 2 && position() + 1 <= states_.capacity(slot),
+            "speculative verify differs");
+    if (const auto kind = states_.wanted(position())) {
+      send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
+      states_.checkpoint(*kind);
+    }
+    const auto at = position();
+    std::size_t rows = std::min({inputs.size(), hooks_.max_verify_rows,
+                                 static_cast<std::size_t>(states_.capacity(slot) - at)});
+    rows = std::min<std::size_t>(rows, states_.next_boundary(at, at + rows) - at);
+    if (rows < 2) return step(inputs[0], true, sampling);
+    const auto used = inputs.first(rows);
+    const bool sample = sampling.has_value();
+    const bool check = last_token_ >= 0;
+    if (link_) {
+      payload_.assign(1, static_cast<std::int64_t>(rows));
+      payload_.insert(payload_.end(), used.begin(), used.end());
+      if (check) payload_.push_back(last_token_);
+      if (sample) payload_.insert(payload_.end(), sampling->begin(), sampling->end());
+      send_long(*link_, session_verify, (check ? session_check_greedy : 0U) | (sample ? session_sample : 0U), at,
+                payload_);
+    }
+    last_token_ = -1;
+    auto drawn = hooks_.verify(used, sampling);
+    require(!drawn.empty() && drawn.size() <= rows, "verify returned no rows");
+    pending_.emplace(Pending{slot, std::vector<std::int64_t>(used.begin(), used.end()), std::move(drawn), 0, 1});
+    pending_->bound = accepted_rows(pending_->inputs, pending_->drawn_padded(), pending_->drawn.size());
+    ++verifies_;
+    verify_rows_ += rows;
+    usable_rows_ += pending_->drawn.size();
+    if (pending_->inputs[1] == pending_->drawn[0]) ++draft_hits_;
+    ++steps_;
+    if (on_token_step) on_token_step();
+    return pending_->drawn[0];
+  }
+  // The token a sequential step would return for `token` at the slot's
+  // position, when it is the next drafted input the last verify already ran
+  // and accepted (the caller fed exactly t_{served-1}); nullopt otherwise.
+  [[nodiscard]] std::optional<std::int64_t> take_pending(std::size_t slot, std::int64_t token) {
+    if (!pending_ || pending_->slot != slot || pending_->served >= pending_->bound ||
+        token != pending_->inputs[pending_->served])
+      return std::nullopt;
+    const auto result = pending_->drawn[pending_->served++];
+    if (on_token_step) on_token_step();
+    return result;
+  }
+  // Commit the last verify's served rows (rank 1 replays it); a no-op without one.
+  void resolve() {
+    if (!pending_) return;
+    const auto kept = pending_->served;
+    if (link_) {
+      payload_.assign(1, static_cast<std::int64_t>(kept));
+      payload_.insert(payload_.end(), pending_->drawn.begin(),
+                      pending_->drawn.begin() + static_cast<std::ptrdiff_t>(kept));
+      send_long(*link_, session_commit, 0, position(), payload_);
+    }
+    const auto last = pending_->drawn[kept - 1];
+    pending_.reset();
+    hooks_.commit(kept);
+    kept_rows_ += kept;
+    last_token_ = last;
+  }
+
+  // A model-defined command to rank 1 (the caller then acts locally). Rank 0
+  // forgets its last drawn token exactly as rank 1 does on receipt, so the
+  // next step's greedy check stays consistent on both ranks.
+  void send_model(std::uint32_t flags, std::span<const std::int64_t> values) {
+    resolve();
+    if (link_) send_long(*link_, session_model, flags, position(), values);
+    last_token_ = -1;
+  }
+
+  // ---- rank 1: replay rank 0's commands until close; returns the step count
+  // (the close proof both ranks must agree on). -------------------------------
+  std::uint64_t follow(ControlLink& link) {
+    for (;;) {
+      auto command = receive_long(link);
+      const auto& values = command.values;
+      if (command.opcode == session_close) {
+        require(values.empty() && position() == command.position,
+                "TP2 ranks disagree on the final session position");
+        return steps_;
+      }
+      if (command.opcode == session_reset) {
+        require(values.size() == 1 && values[0] >= 0 &&
+                    (command.flags & ~session_full_reset) == 0,
+                "session reset differs");
+        states_.reset(static_cast<std::size_t>(values[0]),
+                      (command.flags & session_full_reset) != 0);
+        last_token_ = -1;
+        continue;
+      }
+      require(position() == command.position, "TP2 ranks disagree on the session position");
+      if (command.opcode == session_select) {
+        require(values.size() == 1 && values[0] >= 0 && command.flags == 0,
+                "session select differs");
+        states_.select(static_cast<std::size_t>(values[0]));
+        last_token_ = -1;
+        continue;
+      }
+      if (command.opcode == session_fork) {
+        require(values.size() == 3 && values[0] >= 0 && values[1] >= 0 && values[2] >= 0 &&
+                    command.flags == 0,
+                "session fork differs");
+        states_.fork(static_cast<std::size_t>(values[0]), static_cast<std::size_t>(values[1]),
+                     static_cast<std::uint64_t>(values[2]));
+        last_token_ = -1;
+        continue;
+      }
+      if (command.opcode == session_truncate) {
+        require(values.size() == 1 && values[0] >= 0 && command.flags == 0,
+                "session truncate differs");
+        states_.restore(static_cast<std::uint64_t>(values[0]));
+        last_token_ = -1;
+        continue;
+      }
+      if (command.opcode == session_checkpoint) {
+        require(values.size() == 1 && values[0] >= 0 && values[0] <= 2 && command.flags == 0,
+                "session checkpoint differs");
+        states_.checkpoint(static_cast<Kind>(values[0]));
+        continue;
+      }
+      if (command.opcode == session_model) {
+        require(static_cast<bool>(hooks_.extension), "session model command has no handler");
+        hooks_.extension(command);
+        last_token_ = -1;
+        continue;
+      }
+      if (command.opcode == session_prefill) {
+        require(static_cast<bool>(hooks_.prefill) && !values.empty() && values[0] >= 0 &&
+                    static_cast<std::uint64_t>(values[0]) * 2 + 1 < values.size() &&
+                    command.flags == 0,
+                "session prefill differs (both ranks need the same prefill setting)");
+        const auto count = static_cast<std::size_t>(values[0]);
+        checkpoints_.clear();
+        for (std::size_t index = 0; index < count; ++index)
+          checkpoints_.emplace_back(static_cast<std::uint64_t>(values[1 + 2 * index]),
+                                    values[2 + 2 * index]);
+        hooks_.prefill(std::span<const std::int64_t>(values).subspan(1 + 2 * count),
+                       checkpoints_);
+        last_token_ = -1;
+        ++steps_;
+        continue;
+      }
+      if (command.opcode == session_verify) {
+        const bool vcheck = (command.flags & session_check_greedy) != 0;
+        const bool vsample = (command.flags & session_sample) != 0;
+        require(can_speculate() && !values.empty() && values[0] >= 2 &&
+                    static_cast<std::size_t>(values[0]) <= hooks_.max_verify_rows &&
+                    values.size() == 1U + static_cast<std::size_t>(values[0]) + (vcheck ? 1U : 0U) +
+                                         (vsample ? 3U : 0U) &&
+                    (command.flags & ~(session_check_greedy | session_sample)) == 0 && !pending_,
+                "session verify differs (both ranks need the same speculation setting)");
+        const auto rows = static_cast<std::size_t>(values[0]);
+        const auto inputs = std::span<const std::int64_t>(values).subspan(1, rows);
+        if (vcheck) require(values[1 + rows] == last_token_, "TP2 ranks drew different tokens");
+        std::optional<SamplingWords> words;
+        if (vsample) {
+          words.emplace();
+          std::copy_n(values.begin() + static_cast<std::ptrdiff_t>(1 + rows + (vcheck ? 1 : 0)), 3, words->begin());
+        }
+        last_token_ = -1;
+        auto drawn = hooks_.verify(inputs, words);
+        require(!drawn.empty() && drawn.size() <= rows, "verify returned no rows");
+        pending_.emplace(Pending{states_.active(), std::vector<std::int64_t>(inputs.begin(), inputs.end()),
+                                 std::move(drawn), 0, 0});
+        pending_->bound = accepted_rows(pending_->inputs, pending_->drawn_padded(), pending_->drawn.size());
+        ++steps_;
+        continue;
+      }
+      if (command.opcode == session_commit) {
+        require(pending_.has_value() && !values.empty() && values[0] >= 1 &&
+                    static_cast<std::size_t>(values[0]) <= pending_->bound &&
+                    values.size() == 1U + static_cast<std::size_t>(values[0]) && command.flags == 0,
+                "session commit differs");
+        const auto kept = static_cast<std::size_t>(values[0]);
+        require(std::equal(values.begin() + 1, values.end(), pending_->drawn.begin()),
+                "TP2 ranks drew different tokens");
+        const auto last = pending_->drawn[kept - 1];
+        pending_.reset();
+        hooks_.commit(kept);
+        last_token_ = last;
+        continue;
+      }
+      if (command.opcode == session_chunk) {
+        require(static_cast<bool>(hooks_.chunk) && !values.empty() && command.flags == 0,
+                "session chunk differs (both ranks need the same prefill chunk setting)");
+        hooks_.chunk(values);
+        last_token_ = -1;
+        ++steps_;
+        continue;
+      }
+      const bool check = (command.flags & session_check_greedy) != 0;
+      const bool sample = (command.flags & session_sample) != 0;
+      const bool want = (command.flags & session_want_greedy) != 0;
+      require(command.opcode == session_run && (command.flags & ~7U) == 0 &&
+                  values.size() == 1U + (check ? 1U : 0U) + (sample ? 3U : 0U) &&
+                  (!sample || want),
+              "session follower command differs");
+      if (check) require(values[1] == last_token_, "TP2 ranks drew different tokens");
+      require(!sample || can_sample(), "session follower cannot sample");
+      auto token = hooks_.step(values[0], want);
+      if (sample) {
+        SamplingWords words{};
+        std::copy_n(values.begin() + (check ? 2 : 1), 3, words.begin());
+        token = hooks_.draw(words, position());
+      }
+      last_token_ = want ? token : -1;
+      ++steps_;
+    }
+  }
+
+ private:
+  void require(bool condition, const std::string& why) const {
+    if (!condition) throw std::runtime_error(hooks_.label + " " + why);
+  }
+
+  void send(std::uint32_t opcode, std::uint32_t flags,
+            std::initializer_list<std::int64_t> values) {
+    if (link_)
+      link_->send(opcode, flags, position(),
+                  std::span<const std::int64_t>(values.begin(), values.size()));
+  }
+
+  void state_only(std::span<const std::int64_t> tokens) {
+    if (tokens.size() == 1) {
+      step(tokens[0], false, std::nullopt);
+      return;
+    }
+    require(static_cast<bool>(hooks_.chunk), "session runs one token per forward");
+    // One state-only chunk; rank 1 replays the same chunk from the link.
+    if (link_) link_->send(session_chunk, 0, position(), tokens);
+    hooks_.chunk(tokens);
+    last_token_ = -1;
+    ++steps_;
+  }
+
+  // Layer-major prefill of `body` (>= 2 tokens). A checkpoint wanted at P is
+  // taken here as before; the hook gets the ones wanted in (P, P + body].
+  void layer_major(std::span<const std::int64_t> body) {
+    const auto begin = position(), end = begin + body.size();
+    if (const auto kind = states_.wanted(begin)) {
+      send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
+      states_.checkpoint(*kind);
+    }
+    checkpoints_.clear();
+    for (auto at = states_.next_boundary(begin, end);; at = states_.next_boundary(at, end)) {
+      if (const auto kind = states_.wanted(at))
+        checkpoints_.emplace_back(at, static_cast<std::int64_t>(*kind));
+      if (at == end) break;
+    }
+    if (link_) {
+      payload_.clear();
+      payload_.push_back(static_cast<std::int64_t>(checkpoints_.size()));
+      for (const auto& [at, kind] : checkpoints_) {
+        payload_.push_back(static_cast<std::int64_t>(at));
+        payload_.push_back(kind);
+      }
+      payload_.insert(payload_.end(), body.begin(), body.end());
+      send_long(*link_, session_prefill, 0, begin, payload_);
+    }
+    hooks_.prefill(body, checkpoints_);
+    last_token_ = -1;
+    ++steps_;
+  }
+
+  // One token. A wanted token is drawn with the request's sampling
+  // parameters (the last row of a chunked prefill arrives here too).
+  std::int64_t step(std::int64_t token, bool want_token,
+                    const std::optional<SamplingWords>& sampling) {
+    const bool sample = want_token && sampling.has_value();
+    if (link_) {
+      std::array<std::int64_t, 5> values{token};
+      std::size_t count = 1;
+      const bool check = last_token_ >= 0;
+      if (check) values[count++] = last_token_;
+      if (sample) {
+        std::copy(sampling->begin(), sampling->end(), values.begin() + count);
+        count += 3;
+      }
+      link_->send(session_run,
+                  (want_token ? session_want_greedy : 0U) | (check ? session_check_greedy : 0U) |
+                      (sample ? session_sample : 0U),
+                  position(), std::span<const std::int64_t>(values.data(), count));
+    }
+    last_token_ = -1;
+    auto result = hooks_.step(token, want_token);
+    if (sample) result = hooks_.draw(*sampling, position());
+    if (want_token) {
+      last_token_ = result;
+      if (on_token_step) on_token_step();
+    }
+    ++steps_;
+    return result;
+  }
+
+  States& states_;
+  ControlLink* link_;
+  ReplicaHooks hooks_;
+  // Last token returned by a step that wanted one (greedy or sampled).
+  std::int64_t last_token_{-1};
+  std::uint64_t steps_{};
+  std::vector<std::pair<std::uint64_t, std::int64_t>> checkpoints_;
+  std::vector<std::int64_t> payload_;
+  // The last verify until its commit: inputs d_0 .., drawn t_0 .. t_{J-1},
+  // bound = the rows the acceptance rule keeps, served = rows returned so far
+  // (rank 0; rank 1 learns the kept count from COMMIT).
+  struct Pending final {
+    std::size_t slot{};
+    std::vector<std::int64_t> inputs, drawn;
+    std::size_t bound{}, served{};
+    // drawn, padded to the input count (rows >= J are never compared: J bounds the rule).
+    [[nodiscard]] std::vector<std::int64_t> drawn_padded() const {
+      auto result = drawn;
+      result.resize(inputs.size(), -1);
+      return result;
+    }
+  };
+  std::optional<Pending> pending_;
+  std::uint64_t verifies_{}, verify_rows_{}, kept_rows_{}, usable_rows_{}, draft_hits_{};
+};
+
+// Output-invariant speculative decoding of a slot (speculation.hpp; off by
+// default): k draft tokens from prompt lookup over the slot's history.
+struct SpeculationConfig final {
+  bool enabled{false};
+  DraftConfig draft{2, 5, 3};
+};
+
+// One logical slot of the replica for the generic SessionEngine.
+// With speculation, a one-token step whose history has a prompt-lookup draft
+// runs as one verify forward; the engine's next calls that feed exactly the
+// accepted drafted tokens are answered from it (no forward), and anything else
+// commits it first. The engine sees exactly the tokens sequential steps return.
+template <class States>
+class ReplicaSlotModel final : public model_service::SlotModel {
+ public:
+  using Replica = SessionReplica<States>;
+  // `guard` (optional): Memory Rule H4 admission of every request.
+  ReplicaSlotModel(Replica& replica, std::size_t slot, const MemoryGuard* guard = nullptr,
+                   SpeculationConfig speculation = {})
+      : replica_(replica), slot_(slot), guard_(guard),
+        speculate_(speculation.enabled && replica.can_speculate()), lookup_(speculation.draft) {}
+
+  std::uint64_t max_positions() const override { return replica_.states().capacity(slot_); }
+  std::size_t max_run_tokens() const override { return replica_.max_run_tokens(); }
+  void reset() override {
+    replica_.reset(slot_);
+    lookup_.reset();
+  }
+  // Exact rollback: restore the best checkpoint <= position; the engine
+  // replays the kept tokens above it (prefill contract R makes that exact).
+  std::uint64_t truncate(std::uint64_t position) override {
+    const auto restored = replica_.truncate(slot_, position);
+    lookup_.truncate(static_cast<std::size_t>(restored));
+    return restored;
+  }
+  void mark_rollback_point(std::uint64_t position, model_service::RollbackHint kind) override {
+    replica_.states().hint(slot_, position,
+                           static_cast<typename Replica::Kind>(
+                               kind == model_service::RollbackHint::shared_prefix
+                                   ? checkpoint_shared_prefix
+                                   : checkpoint_turn));
+  }
+  bool state_lost() const override { return replica_.states().lost(slot_); }
+  // A slot of the same session starts from another's checkpoint (FORK).
+  bool supports_fork() const override { return true; }
+  std::uint64_t fork_from(model_service::SlotModel& source, std::uint64_t position) override {
+    const auto* origin = dynamic_cast<const ReplicaSlotModel*>(&source);
+    if (origin == nullptr || &origin->replica_ != &replica_)
+      throw std::runtime_error(replica_.hooks().label + " fork source is not a slot of this session");
+    const auto restored = replica_.fork(slot_, origin->slot_, position);
+    lookup_.reset();
+    lookup_.append(origin->lookup_.tokens().first(std::min<std::size_t>(restored, origin->lookup_.size())));
+    return restored;
+  }
+  std::int64_t run(std::span<const std::int64_t> tokens, bool want_token) override {
+    if (want_token && tokens.size() == 1)
+      if (const auto served = replica_.take_pending(slot_, tokens[0])) {
+        lookup_.append(tokens[0]);
+        return *served;
+      }
+    lookup_.append(tokens);
+    if (speculate_ && want_token && tokens.size() == 1) {
+      draft_.resize(lookup_.config().k);
+      const auto count = lookup_.draft(draft_);
+      if (count != 0) {
+        inputs_.assign(1, tokens[0]);
+        inputs_.insert(inputs_.end(), draft_.begin(), draft_.begin() + static_cast<std::ptrdiff_t>(count));
+        return replica_.verify(slot_, inputs_, sampling_);
+      }
+    }
+    return replica_.run(slot_, tokens, want_token, sampling_);
+  }
+  bool supports_sampling() const override { return replica_.can_sample(); }
+  // The engine's first call of every request, before it touches the slot:
+  // Memory Rule H4 refuses new work here.
+  void set_sampling(const model_service::SamplingParams& sampling) override {
+    replica_.resolve();  // a request ends any verify still serving tokens
+    if (guard_) guard_->admit();
+    const auto& encode = replica_.hooks().encode;
+    sampling_ = encode ? encode(sampling) : std::nullopt;
+  }
+
+ private:
+  Replica& replica_;
+  std::size_t slot_;
+  const MemoryGuard* guard_;
+  std::optional<SamplingWords> sampling_;
+  bool speculate_;
+  PromptLookup lookup_;  // the slot's history as fed through run()
+  std::vector<std::int64_t> draft_, inputs_;
+};
+
+// Rank 0, before serving: one request through every serving path on slot 0,
+// replayed by rank 1 over the control link like any other. `prompt` without
+// its last token runs as a prefill (layer-major or one state-only chunk), the
+// last token as a greedy step, then one sampled step when the model samples;
+// a reset that zeroes every buffer ends it. The lazy allocations of those
+// paths (communicator connections, module loads, kernel local memory, library
+// workspaces) then happen before the ready line, where Memory Rule H accounts
+// for them. `prompt`: 3..max_run_tokens() tokens. Its steps count towards the
+// close proof on both ranks alike.
+template <class States>
+void warm_up(SessionReplica<States>& replica, std::span<const std::int64_t> prompt) {
+  if (prompt.size() < 3 || prompt.size() > replica.max_run_tokens() ||
+      prompt.size() > replica.states().capacity(0))
+    throw std::runtime_error(replica.hooks().label + " warm-up prompt differs");
+  const auto token = replica.run(0, prompt, true, std::nullopt);
+  if (replica.can_sample() && replica.hooks().encode) {
+    model_service::SamplingParams sampling;
+    sampling.temperature = 1.0F;
+    sampling.top_p = 0.95F;
+    sampling.seed = 1;
+    if (const auto words = replica.hooks().encode(sampling))
+      static_cast<void>(replica.run(0, std::span(&token, 1), true, words));
+  }
+  replica.reset(0, true);
+}
+
+// Rank 0: every slot of `replica` behind one SessionEngine, protocol v2 on
+// input/output until EOF; `ready_line` is printed to `log` once the engine
+// exists. `guard` (optional): Memory Rule H4 (refuse / cancel). `request_begin`
+// / `request_stats` (optional): per-request statistics on `done`
+// (SessionBackendInfo). Returns the step count (the proof rank 1's follow()
+// returns); the caller then closes the control link (replica.close()).
+template <class States>
+std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& model_id,
+                           std::uint64_t vocab,
+                           const std::function<void(std::ostream&, const std::vector<std::uint64_t>&)>&
+                               ready_line,
+                           std::istream& input, std::ostream& output, std::ostream& log,
+                           MemoryGuard* guard = nullptr,
+                           std::function<void(std::string_view)> request_begin = {},
+                           std::function<std::string(std::string_view)> request_stats = {},
+                           SpeculationConfig speculation = {}) {
+  std::vector<std::unique_ptr<ReplicaSlotModel<States>>> models;
+  std::vector<model_service::SlotModel*> slots;
+  std::vector<std::uint64_t> positions;
+  for (std::size_t slot = 0; slot < replica.states().slot_count(); ++slot) {
+    models.push_back(std::make_unique<ReplicaSlotModel<States>>(replica, slot, guard, speculation));
+    slots.push_back(models.back().get());
+    positions.push_back(replica.states().capacity(slot));
+  }
+  model_service::SessionEngine engine(slots, vocab);
+  if (ready_line) ready_line(log, positions);
+  model_service::SessionBackendInfo info{model_id, vocab, positions,
+                                         replica.states().exact_rollback(),
+                                         replica.max_run_tokens()};
+  if (guard) info.watch_request = [guard](std::atomic_bool* cancel) { guard->watch(cancel); };
+  info.request_begin = std::move(request_begin);
+  info.request_stats = std::move(request_stats);
+  // The loop's flags die with it (also on an exception): the guard lets go first.
+  struct Unwatch final {
+    MemoryGuard* guard;
+    ~Unwatch() {
+      if (guard) guard->watch(nullptr);
+    }
+  } unwatch{guard};
+  model_service::serve_session_stdio(engine, info, input, output);
+  return replica.steps();
+}
+
+}  // namespace mirage::tp2_serving

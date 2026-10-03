@@ -44,6 +44,7 @@ struct RuntimeState {
   std::size_t launches{0};
   std::size_t releases{0};
   std::size_t shutdowns{0};
+  std::size_t prewarm_starts{0};
 };
 
 std::shared_ptr<RuntimeState> activated_state;
@@ -83,8 +84,8 @@ void PackageRuntime::validate_routed_node(
   }
 }
 
-ExpertLeaseSet PackageRuntime::acquire(
-    const std::span<const ExpertKey> demand) {
+ExpertLeaseSet PackageRuntime::acquire_set(
+    const std::span<const ExpertKey> demand, const ExpertAdmission) {
   ++state_->acquisitions;
   if (state_->acquire_error.has_value()) {
     const auto code = *state_->acquire_error;
@@ -111,7 +112,16 @@ ExpertLeaseSet PackageRuntime::acquire(
   return ExpertLeaseSet(state_, 0);
 }
 
+// Every fake Block is resident, so the resident-only tail behaves as required.
+ExpertLeaseSet PackageRuntime::acquire_set(const std::span<const ExpertKey> demand,
+                                           const std::size_t,
+                                           const ExpertAdmission admission) {
+  return acquire_set(demand, admission);
+}
+
 RuntimeSnapshot PackageRuntime::snapshot() const { return state_->snapshot; }
+
+void PackageRuntime::start_prewarm() { ++state_->prewarm_starts; }
 
 void PackageRuntime::shutdown() noexcept {
   if (state_ == nullptr) return;
@@ -240,6 +250,9 @@ void test_contract_and_delegation() {
               contract.session_capacity == 2 &&
               contract.supports_routed_launch,
           "adapter did not preserve the immutable PackageRuntime contract");
+
+  require(fixture.state->prewarm_starts == 1,
+          "adapter did not start the pool's asynchronous prewarm once");
 
   const mirage::ResidentNodeDescriptorV1 node{};
   const mirage::RoutedDomainDescriptorV1 domain{};

@@ -5,6 +5,117 @@
 保留通用 Runtime、源码、测试、许可证及小型历史说明，清除 GLM 数据大文件。
 不 commit / push，不把清理动作冒称旧 Goal 已完成。
 
+## 2026-09-29 阶段 A 进展（V4-0731 对齐线迁移过来的两项）
+
+用户目标顺序：先在全常驻的 V4-0731 上追平并超越 vLLM，再让本模型按需加载 Expert 跑好。
+V4-0731 线上已验证有效、可直接迁移到 V4.1 的两项已在工作树实现：
+
+- Router 并行 top-6：原 `deepseek_v41_router_top6` 单线程串行扫 384 个 Expert；新 kernel
+  384 线程各算一个 Expert 的唯一名次（分数降序、同分低 ID 优先、NaN/-inf 永不入选、
+  原 warp shuffle 求和顺序），由 CMake 从源码编译（sm_121 ELF，无 PTX）。Head 上
+  114,688 组随机/对抗用例对冻结 glue cubin 逐位一致（ids/score/selection/weight 全 0 失配），
+  每次 launch 127.04 µs → 6.15 µs。
+- Resident device 放置：`native_main.cpp` 新增 opt-in `MIRAGE_V41_RESIDENT_DEVICE_COPY`
+  （activation 期 `cuMemAlloc` + 拷贝 + 逐块回读，放置后释放 mapped 源镜像）；V4-0731 上
+  同一做法带来 +13.5%。需要 `activation-devcopy.json`（ceiling +14 GiB）。
+
+尚未做：512 位置续写门和双机门在新二进制下的复跑。Expert Arena 仍是 mapped host 内存，按需换入的
+device Arena、GPU 侧查页表与预取属于阶段 B。
+
+**阶段 A 实测**（2026-09-29 08:35–08:55，Head 中央执行，`/tmp/mirage-dsv41-c16-qualified-v3`）：
+
+- 运行方式：qualified-v3 根目录中 5 个大文件（resident/experts pack 与两个 Engram 分片）是 0 字节的
+  挂载占位文件。运行时须把 `/tmp/mirage-dsv41-full-target-v2/model/...` 的同 inode 文件 bind mount
+  上去，与 `mirage-dsv41-c16-candidate-*` 容器的挂载一致，否则 Binding 报
+  `stale Model Binding file identity`。
+- 回归门在 mapped Resident（A）和 device Resident（B）下都通过：c1 3 个、c2 6 个、c16 24 个、
+  generation16 1 个冻结输出逐位一致。device copy 放置 12,546,117,632 B，回读逐字节一致。
+- 续写门 A/B：reset 后 36 个 capture 逐位一致，冻结 C16 前缀保持不变。
+- warm C1（100% 命中的 reset 回放），3 轮交错：
+
+  | 配置 | r1 | r2 | r3 | 中位 |
+  | --- | ---: | ---: | ---: | ---: |
+  | A mapped Resident + 并行 Router | 176.96 | 178.62 | 179.40 | 178.62 ms |
+  | B device Resident + 并行 Router | 168.42 | 168.52 | 167.67 | **168.42 ms（−5.7%）** |
+
+  对照 184.85 ms 的旧基线，A 列的差距来自并行 Router。
+- generation16 A/B 序列相同，greedy 27318；warm 360.3 → 351.6 ms。
+- device Resident 在 V4.1 上只省 5.7%，而 V4-0731 上省了约 14%。原因是 V4.1 的时间主要花在
+  FP4 routed（Expert Arena 仍在 mapped 内存）和 FP8 shared（18–40 个 CTA，受延迟限制）。
+- **FP8 M=1 孪生**已合入工作树（子任务）：
+  - 覆盖 shared_up/down、q_a、q_b、kv、wo_b、index_q、engram_wkv 共 8 种投影。
+  - 288 组用例、2,101,248 个 BF16 输出对冻结 cubin 0 失配，compute-sanitizer 干净。
+  - 单独测速快 1.6–3.8 倍，估计每 token 省约 23.6 ms。
+  - tokens == 1 时启用，`MIRAGE_V41_AOT_FP8_GEMM=1` 回退。
+  - 整模型验证（stage14v，09:02–09:08，device Resident）：
+    - 回归门 c1/c2/c16/generation16 冻结输出逐位一致；续写门 36 个 capture 逐位一致；
+    - Head 上 FP8 孪生 CTest 为 192 组、1,400,832 个值 0 失配，Router top-6 门也通过；
+    - warm C1 两轮交错：孪生 147.48 / 140.59 ms，AOT 171.12 / 171.34 ms，约 **−16%**；
+    - generation16 序列不变，warm 331.8 ms（不开孪生时 351.6 ms）。
+  - **V4.1 warm decode 累计**：184.85 ms（旧基线）→ 168.42 ms（device Resident + 并行 Router）→
+    约 144 ms（再加 FP8 孪生）/token。
+- **FP4 routed M=1 孪生**（子任务，已合入）：
+  - 实现：`cuda/fp4_gemv_m1.{cu,cuh}`，每个 token 的 12 个 gate/up GEMV 合成一次 launch；6 个 down GEMV
+    与按 expert 顺序的 FP32 累加合成一次 launch。
+  - 适用条件：tokens == 1 且不开逐 expert trace。`MIRAGE_V41_AOT_FP4_GEMM=1` 回退。
+  - 对冻结 cubin：82,250 组用例、560,896,000 个值 0 失配，负对照可检出。
+  - routed 阶段每 token 每层 1879.5 → 494.1 µs，已到带宽上限（约 244 GB/s）。
+- **FP4 孪生接入双机 owner-subset 路径**（子任务，2026-09-29 13:55 合入）：
+  - `launch_twin_token` 支持 1–6 个 route，由 C1 路径和 owner-subset 共用。
+  - owner-subset 在 tokens == 1 时走孪生：沿用原循环的按 expert id 插入排序和 `slot = ordinal % 6`，
+    结果累加到单个 FP32 partial。0 个 route 时保持已清零的 partial；tokens > 1 仍走原来的 AOT 路径。
+  - 与原循环唯一的差别是 combine 末尾多一次 `rank0 + (+0)`，结果仍逐位相同：rank0 从 +0 开始、不做 FTZ，
+    不会出现 −0。
+  - Worker GPU 验证：
+    - CTest 通过；
+    - 250 轮 stress 共 133,000 组、820,736,000 个值，0 失配，其中 owner-subset A/B 占 49,000 组
+      （两个 owner × 0–6 个 route，capacity 1 和 16）；
+    - 负对照可检出。
+  - tokens = 1、L2 冷时的中位耗时：
+
+    | 入口 | AOT | 孪生 | 加速 |
+    | --- | ---: | ---: | ---: |
+    | owner-subset，1 route | 319.0 µs | 106.9 µs | 2.98× |
+    | owner-subset，3 route | 947.7 µs | 263.7 µs | 3.59× |
+    | owner-subset，6 route | 1893.9 µs | 509.3 µs | 3.72× |
+    | `launch_routed` | 1904.9 µs | 500.1 µs | 3.81× |
+
+  - 双机整模型门和 decode 计时还没跑，要排在 V4-0731 服务线的 GPU 作业之后。
+- **FP8 + FP4 孪生整模型**（stage16v/16w，09:13–10:01，device Resident）：
+  - 回归门 c1/c2/c16/generation16 冻结输出逐位一致，续写门也通过。带 trace 的用例仍走 AOT FP4，
+    generation16 走孪生。
+  - warm C1，两轮交错：
+
+    | 配置 | r1 | r2 |
+    | --- | ---: | ---: |
+    | 全 AOT | 168.83 | 170.38 ms |
+    | 只开 FP8 孪生 | 145.66 | 148.79 ms |
+    | **FP8 + FP4 孪生** | **92.16** | **92.79 ms** |
+
+  - 三种配置两轮共 6 次的 final_hidden/logits/greedy 逐字节相同（digest `5bf092c5cb94`）。
+  - generation16 序列不变，warm 271.2 ms。
+  - **V4.1 全命中 warm decode：184.85 → 92.5 ms/token（5.4 → 10.8 tok/s，约 2 倍）。**
+  - 之后大头是：FP32 LM head 11.5 ms（可改 bf16 存储）、o_lora 分组 GEMV 11.5 ms（已接近带宽），
+    以及阶段 B 的缺页 I/O。
+- **阶段 B 第一次计量**（stage17v，12:43–12:50，Head 中央执行，device Resident + 两个孪生，`direct-pread`）：
+  - 负载 W2：prompt 671,4787，再生成 128 token，两次结果一致；序列 digest `92eecee1`，greedy 18524。
+  - `native_main` 新增输出每步耗时（`generation_step_ms`），以及可选的逐 dispatch 时间线
+    （`MIRAGE_V41_EXPERT_TIMELINE=文件`）。
+  - decode 每步均值约 204 ms、中位约 183 ms，平均每步 43 次缺页，最后 32 步降到 27 次、约 167 ms。
+    线性拟合：每步 ≈ 110–120 ms + 约 2.0 ms × 缺页次数，相当于每个 18.8 MB 的 expert 约 9.4 GB/s。
+  - 129 步共 5,905 次缺页、111 GB。结束时 4,096 个 slot 已满，开始驱逐。
+  - io-uring-direct 的兄弟 activation 被加载器拒绝（"retained Catalog activation settings are invalid"），
+    要查清组合约束后再测。
+  - 设计分析与分级计划见 scratchpad `v41_phaseB_design.md`：io_uring、双机两块 NVMe、Arena 扩容、
+    shared 与缺页重叠、异步预取。
+- warm C1 profile（stage13v，device Resident、不含 FP8 孪生，GPU 忙 163.5 ms / 171.5 ms）：
+  - FP4 routed：gemm_up 480 次 × 127.7 µs = 61.3 ms，gemm_down 15.5 ms；
+  - FP8：共 55.3 ms，已由孪生处理；
+  - FP32 LM head：cuBLAS gemvx 11.7 ms。权重是 bf16 提升上来的 FP32，改用 bf16 存储加上 FP32
+    累加的孪生可逐位不变地减半；
+  - 一组 cuBLAS gemvx（grid 256×32）：80 次，共 11.9 ms。
+  - 下一步：FP4 孪生加 6 路合批（子任务在做），然后是 LM head。
+
 ## Target 与不变约束
 
 - 官方 `deepseek-ai/DeepSeek-V4.1-Flash`，revision

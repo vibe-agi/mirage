@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
     registry.register_routed_expert_plugin(routed_plugin(),
         std::make_shared<const RoutedActivationInput>(RoutedActivationInput{context->context,context}));
     auto runtime=PackageRuntime::activate(argv[1],registry);
+    runtime->wait_prewarm();  // prewarm is asynchronous; the Window needs layer0 resident
     const auto initial=runtime->snapshot();
     need(initial.expert_pages==6144 && initial.ready_pages==128 && initial.arena_slots==128 && initial.pinned_pages==0,
          "probe requires unchanged full catalog with actual layer0/128 Experts prewarmed");
@@ -129,7 +130,7 @@ int main(int argc, char** argv) {
     runtime->validate_routed_node(node,domain);
     {
       std::array<ExpertKey,8> keys;for(unsigned i=0;i<8;++i)keys[i]={0,i};
-      auto lease=runtime->acquire(keys);
+      auto lease=runtime->acquire_set(keys);
       Bytes actual(block_bytes);
       for(unsigned i=0;i<8;++i) {
         cuda(cuMemcpyDtoH(actual.data(),reinterpret_cast<CUdeviceptr>(lease.experts()[i].device_block),block_bytes),"read admitted Block");
@@ -207,7 +208,7 @@ int main(int argc, char** argv) {
     cuda(cuMemcpyHtoD(device_inputs[1]->pointer,high.data(),32),"select high Expert IDs");
     std::array<ExpertKey,8> high_keys;for(unsigned i=0;i<8;++i)high_keys[i]={0,static_cast<std::uint32_t>(high[i])};
     {
-      auto lease=runtime->acquire(high_keys);std::array<RoutedExpertBindingV1,8> bindings;
+      auto lease=runtime->acquire_set(high_keys);std::array<RoutedExpertBindingV1,8> bindings;
       for(unsigned i=0;i<8;++i){const auto& b=lease.experts()[i];bindings[i]={b.key.layer_id,b.key.expert_id,b.page_index,b.generation,b.device_block,b.block_bytes};}
       RoutedExpertLaunchV1 legacy{&node,&domain,bindings.data(),8,ip,op,nullptr,nullptr,arguments.workspace,work_bytes,1,1,0,stream.stream};
       reset();lease.launch_routed(legacy);collect(true);
@@ -266,7 +267,7 @@ int main(int argc, char** argv) {
     {
       std::array<ExpertKey,8> keys;
       for(unsigned ordinal=0;ordinal<8;++ordinal)keys[ordinal]={0,static_cast<std::uint32_t>(low[ordinal])};
-      auto lease=runtime->acquire(keys);
+      auto lease=runtime->acquire_set(keys);
       std::array<CUdeviceptr,8> addresses{};
       std::array<DevicePageEntry,8> saved{};
       for(unsigned ordinal=0;ordinal<8;++ordinal){
@@ -311,7 +312,7 @@ int main(int argc, char** argv) {
     window=ResidentExpertWindow{};
     {
       std::array<ExpertKey,8> keys;for(unsigned i=0;i<8;++i)keys[i]={0,i};
-      auto lease=runtime->acquire(keys);Bytes actual(block_bytes);
+      auto lease=runtime->acquire_set(keys);Bytes actual(block_bytes);
       for(unsigned i=0;i<8;++i){
         cuda(cuMemcpyDtoH(actual.data(),reinterpret_cast<CUdeviceptr>(lease.experts()[i].device_block),block_bytes),"read final Oracle Block");
         same(actual.data(),blocks[i].data(),block_bytes,"Oracle Block changed during replay");

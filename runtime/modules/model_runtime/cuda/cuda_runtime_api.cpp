@@ -166,6 +166,12 @@ class RuntimeCudaApi final : public CudaApi {
     return result(cudaStreamSynchronize(stream_from(stream)));
   }
 
+  bool supports_stream_wait() const noexcept override { return true; }
+  CudaCallResult stream_wait_event(const std::uintptr_t stream,
+                                   const std::uintptr_t event) noexcept override {
+    return result(cudaStreamWaitEvent(stream_from(stream), event_from(event), 0));
+  }
+
 #ifdef MIRAGE_CUDA_GRAPH_RUNTIME
   bool supports_graphs() const noexcept override { return true; }
   CudaCallResult graph_begin(std::uintptr_t stream) noexcept override {
@@ -180,7 +186,10 @@ class RuntimeCudaApi final : public CudaApi {
       return result(ended);
     }
     cudaGraphExec_t executable = nullptr;
-    const auto created = cudaGraphInstantiateWithFlags(&executable, graph, 0);
+    // Kernel nodes keep the priority of the stream they were captured from
+    // (default-priority streams give the default, as without the flag).
+    const auto created = cudaGraphInstantiateWithFlags(
+        &executable, graph, cudaGraphInstantiateFlagUseNodePriority);
     // A failed destruction cannot be reported as recoverable: ownership of
     // the captured Graph is no longer provably retired, nor safe to retry.
     if (cudaGraphDestroy(graph) != cudaSuccess) std::terminate();

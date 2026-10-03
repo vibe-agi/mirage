@@ -405,7 +405,7 @@ void run_generated_capacity(
     for (std::size_t index = 0; index < top_k; ++index) {
       demand[index] = {0, static_cast<std::uint32_t>(test.experts[index])};
     }
-    DrainedLease lease(pool.acquire(demand), stream.cuda());
+    DrainedLease lease(pool.acquire_set(demand), stream.cuda());
     const auto leased = lease.value.experts();
     require(leased.size() == top_k,
             "generated case did not acquire six real Expert Leases");
@@ -639,7 +639,7 @@ int main(int argc, char** argv) try {
     for (std::size_t ordinal = 0; ordinal < top_k; ++ordinal) {
       demand[ordinal] = {0, static_cast<std::uint32_t>(oracle_ids[ordinal])};
     }
-    DrainedLease lease(pool->acquire(demand), stream.cuda());
+    DrainedLease lease(pool->acquire_set(demand), stream.cuda());
     const auto leased = lease.value.experts();
     require(leased.size() == top_k,
             "PackageRuntime did not return the six official Expert Leases");

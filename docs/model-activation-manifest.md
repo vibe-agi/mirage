@@ -75,10 +75,36 @@ quantization document, workspace document, and Plugin ABI.
   the number of available Blocks.
 - `demand_slots` is the number of concurrently live acquire/Lease contexts. It
   is not a Top-K value and does not count Experts.
-- `prewarm_blocks` fills at most that many slots during activation and never
-  changes Target routing.
+- `prewarm_blocks` fills at most that many free cache slots, asynchronously
+  after `PackageRuntime::start_prewarm()` (call it once startup is done, e.g.
+  after NCCL initialization), in `prewarm_profile` order when present. Prewarm
+  never evicts and never changes Target routing.
+- `stream_slots` (optional, default 0) adds the scan-resistant streaming ring to
+  the same Arena. Prefill-streamed Experts (`ExpertAdmission::stream`) are read
+  only into the ring (or into a free cache slot while the cache is not yet full)
+  and never evict a cache slot; a streamed hit does not change LRU order. A ring
+  must hold every admitted Expert of one layer (V4.1: 192).
+- `expert_id_range` (optional `[begin, end)`) is the owner filter for a pool
+  that sees more Expert IDs than its host owns (e.g. the Head's full pack view:
+  `[0, 192)`); blocks outside it are validated but never admitted. Each Plan
+  domain then covers exactly its IDs inside the range.
+- `prewarm_profile` (optional path) names a `mirage-expert-profile-v1` file:
+  `{"schema", "model_id", "revision", "owners": [{"expert_id_begin",
+  "expert_id_end", "order": [[layer, expert], ...]}]}`, most popular first. The
+  entry whose ID range equals the pool's admitted range is used; another
+  model/revision, a duplicate key or an out-of-range ID fails activation.
 - `queue_depth` must cover one maximum Arena fault wave. A smaller queue would
-  make a legal cold demand impossible to submit as one bounded operation.
+  make a legal cold demand impossible to submit as one bounded operation. The
+  native Loader and retained Catalog enforce
+  `queue_depth >= min(slots + stream_slots, 65536)` for every pool in both I/O
+  modes (so an Arena above 32768 slots cannot be admitted); `io-uring-direct`
+  also requires `register_files: true`.
+  `register_buffers: required` registers the whole Arena as one fixed buffer,
+  which Linux rejects above 1 GiB, so real Arenas use `disabled`. The process
+  must be allowed the io_uring syscalls (a container needs, for example,
+  `seccomp=unconfined`). `mirage derive-activation-io --manifest A --output B`
+  writes such a sibling Activation without editing `A`; `--check` reports the
+  native admission errors of an existing manifest.
 
 Multiple pools allow one graph to use different Expert layouts or kernels. The
 manifest must cover every Plan pool exactly once and cannot invent an unused
@@ -111,6 +137,15 @@ session, using the maximum node workspace above. The v1 ledger field
 launches still allocate separate workspace per demand/slot; that allocation is
 not present in the ModelRuntime routed path and must not be counted again.
 Direct I/O writes into the registered Arena, so v1 has no second staging allocation.
+
+The Arena term counts `slots + stream_slots`. The native Loader's own ledger is
+peak-aware: when a Resident factory releases its mapped source after placement,
+the check is `max(source + placement, placement + pools + sessions + factories)
+<= cuda_uma_ceiling_bytes`, and Memory Rule H1 additionally requires that
+known peak `+ 16 GiB <= MemTotal` (read from `/proc/meminfo`); either
+violation fails activation. `mirage size-activation` derives slots and
+the ceiling from the Rule H budget; `mirage.cache_sizing.expert_store_bytes`
+gives the Expert store's exact ledger term (Arena, Page Table, metadata).
 
 `minimum_cuda_uma_bytes` is a checked lower bound, not a claim about total
 process RSS. Native container/vector/string, CUDA context, allocator, driver,

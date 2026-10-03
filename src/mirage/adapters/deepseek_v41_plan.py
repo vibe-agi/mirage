@@ -1,4 +1,29 @@
-"""DeepSeek-V4.1 Flash text/decode graph at the Model Plan v1 seam."""
+"""DeepSeek-V4.1 Flash rank-local text/decode graph at the Model Plan v1 seam.
+
+Decision D1 (docs/plans/deepseek-v41-agent-design.md): SPMD TP2/EP2 with the
+official ``world_size=2`` layout.  Each rank gets its own Plan; both Plans have
+the same nodes, buffers and view order.  Every tensor the official model
+splits (``ColumnParallelLinear``/``RowParallelLinear``/``ParallelEmbedding``/
+``ParallelHead``/per-rank ``attn_sink``) appears as ONE local view
+``resident.<checkpoint name>.rank{r}``; every replicated tensor keeps its
+central view ID.  Rank ``r`` executes routed Experts ``[192r, 192r + 192)`` of
+each 384-Expert domain (``owned_expert_start``/``owned_expert_count``).
+
+S5 (docs/plans/deepseek-v41-long-context.md §10): the Indexer's ``wq_b``
+(+ scale) and ``weights_proj`` of the 8 index sources are ColumnParallel in the
+official model, but both rank Plans hold them whole (+22,302,720 B per rank), so
+in prefill either rank computes the all-reduced index score of all 32 index heads
+for its own query rows and only the top-k lists cross the link (query split).
+Decode is unchanged: it reads its own half, the contiguous slice at rank offset
+``r``, and all-reduces scores as before.  The ``full``/``reindex`` attention
+kernels carry this ``index32`` operand contract.
+
+Storage pair (S5): every rank view keeps the checkpoint's own dtype.  ``wo_a`` is
+the FP8 E4M3 weight with its 32x32 UE8M0 block scales (rank r: weight rows
+[4096r, 4096r + 4096), scale rows [128r, 128r + 128)), not convert.py's BF16; the
+LM head is its BF16 vocab half, not the official FP32 head.  Both conversions are
+exact and replayed by the ``.v2`` kernels, so the official arithmetic is kept.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +36,11 @@ from ..errors import MirageError
 from ..model_package import MODEL_PLAN_KIND_V1, validate_model_plan
 from .deepseek_v41 import DeepseekV41Contract, DeepseekV41SourceTensor
 
+DEEPSEEK_V41_TP_WORLD = 2
+# Admitted serving capacities (design §3.6 / §4.4 U4); every RoPE table is a
+# prefix of the proven 1,048,576-row literal.
+DEEPSEEK_V41_POSITION_CAPACITIES = (65_536, 131_072, 1_048_576)
+
 _DTYPE = {
     "BF16": ("bf16", 2),
     "F32": ("fp32", 4),
@@ -19,81 +49,61 @@ _DTYPE = {
 }
 _EXPERT_KERNEL = "deepseek_v41.fp4_routed_expert.v1"
 _EXPERT_QUANTIZATION = "fp4-e2m1-ue8m0-group32-v1"
+# The full/reindex kernels take the whole Indexer wq_b/weights_proj (S5).
+_INDEX_REPLICATED_KINDS = frozenset(("full", "reindex"))
 _ATTENTION_KERNEL = {
-    "window": "deepseek_v41.attention.window.tp2_h16x2.v1",
-    "full": "deepseek_v41.attention.full.tp2_h16x2.v1",
-    "reindex": "deepseek_v41.attention.reindex.tp2_h16x2.v1",
-    "reuse": "deepseek_v41.attention.reuse.tp2_h16x2.v1",
+    kind: (f"deepseek_v41.attention.{kind}.tp2_local_h16x2_index32.v2"
+           if kind in _INDEX_REPLICATED_KINDS else
+           f"deepseek_v41.attention.{kind}.tp2_local_h16x2.v2")
+    for kind in ("window", "full", "reindex", "reuse")
 }
+_EMBEDDING_KERNEL = "deepseek_v41.embedding.tp2_local.v1"
+_ENGRAM_KERNEL = "deepseek_v41.engram_streamed.tp2_local.v1"
+_LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp2_local.v2"
+# Resident sources that never enter a rank Package: routed Experts live in the
+# Expert pools, Engram tables are random-access artifacts, bias_vl is vision.
+_NON_RESIDENT_ROLES = frozenset(("engram.embed.weight", "engram.embed.scale", "router.bias_vl"))
 
 
-def deepseek_v41_workspace_bytes(token_capacity: int = 1) -> dict[str, int]:
-    """Return the selected sm_121 Plugin's exact per-node workspace contract."""
-    if type(token_capacity) is not int or token_capacity not in (1, 2, 16):
-        raise MirageError("DeepSeek selected native Plugin admits only C1/C2/C16")
-    if token_capacity == 16:
-        return {
-            "deepseek_v41.ngram_hash.v1": 6_400,
-            "deepseek_v41.embedding_expand.v1": 0,
-            "deepseek_v41.engram_streamed.v1": 2_097_152,
-            "deepseek_v41.attention.window.tp2_h16x2.v1": 38_206_720,
-            "deepseek_v41.attention.full.tp2_h16x2.v1": 38_625_792,
-            "deepseek_v41.attention.reindex.tp2_h16x2.v1": 38_916_608,
-            "deepseek_v41.attention.reuse.tp2_h16x2.v1": 38_240_512,
-            "deepseek_v41.ffn_prepare.v1": 34_866_688,
-            "deepseek_v41.router_sqrtsoftplus_top6.v1": 33_628_160,
-            _EXPERT_KERNEL: 839_680,
-            "deepseek_v41.fp8_shared_expert.v1": 512_000,
-            "deepseek_v41.ffn_finish.v1": 0,
-            "deepseek_v41.final_norm.v1": 0,
-            "deepseek_v41.lm_head.v1": 33_882_112,
-            "deepseek_v41.greedy_argmax.v1": 0,
-        }
-    attention = 5 * 1024**2
+def deepseek_v41_workspace_bytes() -> dict[str, int]:
+    """Exact per-session C1 workspace of every node kernel (Memory Rule H1/H3).
+
+    These are the selected sm_121 rank-local Plugin's declared, context-length
+    independent scratch sizes; the Plugin rejects any other value at node
+    validation, and the Runtime allocates them once at activation (H2).
+    """
+    # 4 MiB BLAS + V3's own buffers + V4's decode-layer helper declared for the
+    # largest admitted capacity (mirage_v41_decode_layer_workspace_bytes(2^20)
+    # = 3,486,464 B), so the value does not grow with context (H3).
+    attention = 8 * 1024**2
     return {
         "deepseek_v41.ngram_hash.v1": 1024,
-        "deepseek_v41.embedding_expand.v1": 0,
-        "deepseek_v41.engram_streamed.v1": token_capacity * 128 * 1024,
+        _EMBEDDING_KERNEL: 0,
+        _ENGRAM_KERNEL: 128 * 1024,
         **{kernel: attention for kernel in _ATTENTION_KERNEL.values()},
         "deepseek_v41.ffn_prepare.v1": 5 * 1024**2,
-        "deepseek_v41.router_sqrtsoftplus_top6.v1": 4 * 1024**2 + token_capacity * 4_608,
-        _EXPERT_KERNEL: token_capacity * 52_480,
-        "deepseek_v41.fp8_shared_expert.v1": token_capacity * 32_000,
+        "deepseek_v41.router_sqrtsoftplus_top6.v1": 4 * 1024**2 + 4_608,
+        _EXPERT_KERNEL: 52_480,
+        "deepseek_v41.fp8_shared_expert.v1": 32_000,
         "deepseek_v41.ffn_finish.v1": 0,
         "deepseek_v41.final_norm.v1": 0,
-        "deepseek_v41.lm_head.v1": 4 * 1024**2,
+        _LM_HEAD_KERNEL: 0,  # the BF16 twin needs no conversion buffer or cuBLAS workspace
         "deepseek_v41.greedy_argmax.v1": 0,
     }
 
 
-def compile_deepseek_v41_text_plan(
-    contract: DeepseekV41Contract,
-    *,
-    model_id: str,
-    revision: str,
-    tokenizer_sha256: str,
-    workspace_bytes: Mapping[str, int],
-    max_positions: int = 1_048_576,
-    max_sessions: int = 1,
-    target_sm: str = "sm_121",
-    token_capacity: int = 1,
-) -> dict[str, object]:
-    """Compile the complete 40-layer text graph; native workspace facts stay external."""
-    if not isinstance(contract, DeepseekV41Contract):
-        raise MirageError("DeepSeek Plan requires its validated source-family contract")
-    if (type(token_capacity) is not int or token_capacity not in (1, 2, 16) or
-            max_sessions != 1 or target_sm != "sm_121"):
-        raise MirageError("DeepSeek selected native Plan requires C1/C2/C16, one session and sm_121")
-    if (type(max_positions) is not int or max_positions < contract.sliding_window or
-            max_positions > contract.max_position_embeddings):
-        raise MirageError("DeepSeek Plan position capacity is outside the selected native range")
-    if type(workspace_bytes) is not dict:
-        raise MirageError("DeepSeek Plan requires an explicit workspace map")
-    for kernel, size in workspace_bytes.items():
-        if (type(kernel) is not str or not kernel or type(size) is not int or size < 0 or
-                size > (1 << 63) - 1):
-            raise MirageError("DeepSeek Plan workspace facts are malformed")
+def deepseek_v41_rank_graph_variant(tp_rank: int) -> str:
+    _rank(tp_rank)
+    return f"deepseek-v41-flash-text-decode-tp2-rank{tp_rank}"
 
+
+def _rank(tp_rank: object) -> int:
+    if type(tp_rank) is not int or not 0 <= tp_rank < DEEPSEEK_V41_TP_WORLD:
+        raise MirageError("DeepSeek rank Plan requires tp_rank 0 or 1")
+    return tp_rank
+
+
+def _check_official_contract(contract: DeepseekV41Contract) -> None:
     expected = (
         contract.hidden_size == 5120 and contract.intermediate_size == 2304 and
         contract.num_hidden_layers == 40 and contract.num_attention_heads == 64 and
@@ -117,6 +127,42 @@ def compile_deepseek_v41_text_plan(
     )
     if not expected:
         raise MirageError("DeepSeek dimensions/semantics have no selected native Plugin instance")
+
+
+def compile_deepseek_v41_rank_plan(
+    contract: DeepseekV41Contract,
+    *,
+    tp_rank: int,
+    model_id: str,
+    revision: str,
+    tokenizer_sha256: str,
+    max_positions: int,
+    workspace_bytes: Mapping[str, int] | None = None,
+    target_sm: str = "sm_121",
+) -> dict[str, object]:
+    """Compile rank ``tp_rank``'s complete 40-layer C1 text graph."""
+    if not isinstance(contract, DeepseekV41Contract):
+        raise MirageError("DeepSeek Plan requires its validated source-family contract")
+    rank = _rank(tp_rank)
+    if target_sm != "sm_121":
+        raise MirageError("DeepSeek rank Plan requires sm_121")
+    if (type(max_positions) is not int or
+            max_positions not in DEEPSEEK_V41_POSITION_CAPACITIES or
+            max_positions > contract.max_position_embeddings):
+        raise MirageError("DeepSeek Plan position capacity must be 65,536, 131,072 or 1,048,576")
+    if workspace_bytes is None:
+        workspace_bytes = deepseek_v41_workspace_bytes()
+    if type(workspace_bytes) is not dict:
+        raise MirageError("DeepSeek Plan requires an explicit workspace map")
+    for kernel, size in workspace_bytes.items():
+        if (type(kernel) is not str or not kernel or type(size) is not int or size < 0 or
+                size > (1 << 63) - 1):
+            raise MirageError("DeepSeek Plan workspace facts are malformed")
+    _check_official_contract(contract)
+    token_capacity = 1
+    experts = contract.expert.num_experts
+    owned = experts // DEEPSEEK_V41_TP_WORLD
+    vocab_part = contract.vocab_size // DEEPSEEK_V41_TP_WORLD
 
     buffers: list[dict[str, object]] = []
     views: list[dict[str, object]] = []
@@ -164,7 +210,7 @@ def compile_deepseek_v41_text_plan(
     selected: dict[tuple[int | None, str], DeepseekV41SourceTensor] = {}
     for source in contract.source_tensors:
         if (source.scope != "text" or source.role.startswith("expert.") or
-                source.role in {"engram.embed.weight", "engram.embed.scale", "router.bias_vl"}):
+                source.role in _NON_RESIDENT_ROLES):
             continue
         key = (source.layer_id, source.role)
         if key in selected:
@@ -191,29 +237,28 @@ def compile_deepseek_v41_text_plan(
         source = take(layer, role)
         return view("resident." + source.tensor.name, source_dtype(source), source.tensor.shape)
 
-    def split(layer: int, role: str, axis: int) -> tuple[str, str]:
+    def local(layer: int | None, role: str, axis: int) -> str:
+        """This rank's half along ``axis`` (official Column/Row/vocab split), checkpoint dtype."""
         source = take(layer, role)
-        dtype = source_dtype(source)
         shape = list(source.tensor.shape)
-        if not 0 <= axis < len(shape) or shape[axis] % 2:
+        if not 0 <= axis < len(shape) or shape[axis] % DEEPSEEK_V41_TP_WORLD:
             raise MirageError(f"DeepSeek TP2 source shape differs: {source.tensor.name}")
-        shape[axis] //= 2
-        return tuple(view(f"resident.{source.tensor.name}.rank{rank}", dtype, shape)
-                     for rank in range(2))
+        shape[axis] //= DEEPSEEK_V41_TP_WORLD
+        return view(f"resident.{source.tensor.name}.rank{rank}", source_dtype(source), shape)
 
-    def split_pair(layer: int, weight_role: str, scale_role: str, axis: int) -> list[str]:
-        weight = split(layer, weight_role, axis)
-        scale = split(layer, scale_role, axis)
-        return [weight[0], scale[0], weight[1], scale[1]]
+    def local_pair(layer: int, weight_role: str, scale_role: str, axis: int) -> list[str]:
+        return [local(layer, weight_role, axis), local(layer, scale_role, axis)]
 
-    def wo_a(layer: int) -> tuple[str, str]:
-        weight = take(layer, "attention.wo_a.weight")
-        scale = take(layer, "attention.wo_a.scale")
-        if (source_dtype(weight) != "fp8_e4m3" or source_dtype(scale) != "uint8" or
-                weight.tensor.shape != (8192, 4096) or scale.tensor.shape != (256, 128)):
-            raise MirageError(f"DeepSeek wo_a conversion source differs: layer={layer}")
-        return tuple(view(f"resident.{weight.tensor.name}.rank{rank}", "bf16", (4096, 4096))
-                     for rank in range(2))
+    def wo_a(layer: int) -> list[str]:
+        weight = selected.get((layer, "attention.wo_a.weight"))
+        scale = selected.get((layer, "attention.wo_a.scale"))
+        if (weight is None or scale is None or source_dtype(weight) != "fp8_e4m3" or
+                source_dtype(scale) != "uint8" or weight.tensor.shape != (8192, 4096) or
+                scale.tensor.shape != (256, 128)):
+            raise MirageError(f"DeepSeek wo_a storage source differs: layer={layer}")
+        # ColumnParallelLinear keeps output rows [4096r, 4096r + 4096) = this
+        # rank's four o-groups; the 32x32 block scales split with them.
+        return local_pair(layer, "attention.wo_a.weight", "attention.wo_a.scale", 0)
 
     def promote_fp32(layer: int | None, role: str) -> str:
         source = take(layer, role)
@@ -221,17 +266,22 @@ def compile_deepseek_v41_text_plan(
             raise MirageError(f"DeepSeek FP32 promotion source differs: {source.tensor.name}")
         return view("resident." + source.tensor.name, "fp32", source.tensor.shape)
 
+    def index_query(layer: int) -> list[str]:
+        # S5: both halves on every rank (official row order, index heads 0..31).
+        return [identity(layer, "indexer.wq_b.weight"), identity(layer, "indexer.wq_b.scale"),
+                identity(layer, "indexer.weights_proj")]
+
     def attention_operands(layer: int, kind: str) -> list[str]:
         result = [
             identity(layer, "hc.attn.fn"), identity(layer, "hc.attn.scale"),
             identity(layer, "hc.attn.base"), identity(layer, "attn_norm"),
             identity(layer, "attention.wq_a.weight"),
             identity(layer, "attention.wq_a.scale"), identity(layer, "attention.q_norm"),
-            *split_pair(layer, "attention.wq_b.weight", "attention.wq_b.scale", 0),
+            *local_pair(layer, "attention.wq_b.weight", "attention.wq_b.scale", 0),
             identity(layer, "attention.wkv.weight"),
             identity(layer, "attention.wkv.scale"), identity(layer, "attention.kv_norm"),
-            *split(layer, "attention.sink", 0), *wo_a(layer),
-            *split_pair(layer, "attention.wo_b.weight", "attention.wo_b.scale", 1),
+            local(layer, "attention.sink", 0), *wo_a(layer),
+            *local_pair(layer, "attention.wo_b.weight", "attention.wo_b.scale", 1),
         ]
         if kind == "full":
             result += [
@@ -242,21 +292,15 @@ def compile_deepseek_v41_text_plan(
             ]
             if contract.compress_ratios[layer] > 1:
                 result.append(promote_fp32(layer, "compressor.wgate"))
-            result += [
-                *split_pair(layer, "indexer.wq_b.weight", "indexer.wq_b.scale", 0),
-                *split(layer, "indexer.weights_proj", 0), identity(layer, "indexer.wk"),
-                identity(layer, "indexer.k_norm"),
-            ]
+            result += [*index_query(layer), identity(layer, "indexer.wk"),
+                       identity(layer, "indexer.k_norm")]
         elif kind == "reindex":
-            result += [
-                *split_pair(layer, "indexer.wq_b.weight", "indexer.wq_b.scale", 0),
-                *split(layer, "indexer.weights_proj", 0),
-            ]
+            result += index_query(layer)
         if kind != "window":
             result.append(generated["rope_compressed"])
-        expected_count = ({"window": 22, "reuse": 23, "reindex": 29}[kind]
+        expected_count = ({"window": 17, "reuse": 18, "reindex": 21}[kind]
                           if kind != "full" else
-                          33 + int(contract.compress_ratios[layer] > 1))
+                          25 + int(contract.compress_ratios[layer] > 1))
         if len(result) != expected_count:
             raise MirageError(f"DeepSeek {kind} attention operand closure differs")
         return result
@@ -279,8 +323,8 @@ def compile_deepseek_v41_text_plan(
 
     hidden = buffer("activation.embedding", "bf16", (token_capacity, 4, 5120))
     pre_mix = buffer("activation.pre_mix.initial", "fp32", (token_capacity, 4))
-    node("embedding", "deepseek_v41.embedding_expand.v1", [token], [hidden, pre_mix],
-         operands=[identity(None, "embedding.weight")])
+    node("embedding", _EMBEDDING_KERNEL, [token], [hidden, pre_mix],
+         operands=[local(None, "embedding.weight", 0)])
 
     window_states = {
         layer: buffer(f"state.layer.{layer}.window_kv", "bf16", (128, 512),
@@ -308,7 +352,10 @@ def compile_deepseek_v41_text_plan(
         layer: buffer(f"state.layer.{layer}.index_topk", "int32", (token_capacity, 512),
                       storage="session-state") for layer in contract.index_source_layers
     }
-    candidates = buffer("state.layer.20.candidates", "uint8", (token_capacity, max_positions),
+    # Layer 20's candidate set for the current step: the top candidate_topk_blocks
+    # block ids plus their count (V4's decode-layer helper); O(1) in context.
+    candidates = buffer("state.layer.20.candidates", "int32",
+                        (token_capacity, contract.candidate_topk_blocks + 1),
                         storage="session-state")
 
     def latest(sources: tuple[int, ...], layer: int) -> int:
@@ -320,7 +367,9 @@ def compile_deepseek_v41_text_plan(
             engram_hidden = buffer(f"activation.{prefix}.engram", "bf16",
                                    (token_capacity, 4, 5120))
             hash_input = hash_buffers[contract.engram_layer_ids.index(layer)]
-            node(f"{prefix}.engram", "deepseek_v41.engram_streamed.v1",
+            # Rank 0 reads both tables' rows; rank 1 contributes +0 to the BF16
+            # all-reduce, which reproduces the official value + 0 exactly.
+            node(f"{prefix}.engram", _ENGRAM_KERNEL,
                  [hidden, hash_input], [engram_hidden], operands=[
                      identity(layer, role) for role in (
                          "engram.wkv.weight", "engram.wkv.scale",
@@ -374,9 +423,8 @@ def compile_deepseek_v41_text_plan(
                       [ffn_input], [route_ids, route_weights], kind="router",
                       operands=[identity(layer, "router.weight"),
                                 identity(layer, "router.bias")])
-        # The reference accumulates local Expert rows and the cross-rank
-        # all-reduce in FP32, adds the BF16 shared Expert, then casts once.
-        # Keeping this buffer BF16 would introduce an extra rounding step.
+        # Owned Experts accumulate an FP32 partial in ascending ID; the FP32
+        # all-reduce of both partials precedes the BF16 shared add and cast.
         routed = buffer(f"activation.{prefix}.routed", "fp32", (token_capacity, 5120))
         expert = node(f"{prefix}.experts", _EXPERT_KERNEL,
                       [ffn_input, route_ids, route_weights], [routed], kind="routed-expert")
@@ -395,7 +443,9 @@ def compile_deepseek_v41_text_plan(
         domains.append({"domain_id": f"{prefix}.routed", "layer_id": layer,
                         "router_node_id": router, "expert_node_id": expert,
                         "route_ids_buffer": route_ids, "route_weights_buffer": route_weights,
-                        "expert_id_start": 0, "expert_count": 384, "top_k": 6,
+                        "expert_id_start": 0, "expert_count": experts,
+                        "owned_expert_start": rank * owned, "owned_expert_count": owned,
+                        "top_k": contract.expert.top_k,
                         "expert_kernel_id": _EXPERT_KERNEL,
                         "expert_kernel_plugin_abi": 1,
                         "quantization_id": _EXPERT_QUANTIZATION})
@@ -404,9 +454,12 @@ def compile_deepseek_v41_text_plan(
     final = buffer("output.final_hidden", "bf16", (token_capacity, 5120), storage="output")
     node("final_norm", "deepseek_v41.final_norm.v1", [hidden, pre_mix], [final],
          operands=[identity(None, "final_norm.weight")])
-    logits = buffer("output.logits", "fp32", (token_capacity, 129280), storage="output")
-    node("lm_head", "deepseek_v41.lm_head.v1", [final], [logits],
-         operands=[promote_fp32(None, "lm_head.weight")])
+    # Local vocab half in the checkpoint's BF16; the Plugin computes the official
+    # FP32 logits (exact promotion), writes them at column 64640r and all-gathers
+    # the other half in place.
+    logits = buffer("output.logits", "fp32", (token_capacity, contract.vocab_size), storage="output")
+    node("lm_head", _LM_HEAD_KERNEL, [final], [logits],
+         operands=[local(None, "lm_head.weight", 0)])
     greedy = buffer("output.greedy_token", "int64", (token_capacity,), storage="output")
     node("greedy", "deepseek_v41.greedy_argmax.v1", [logits], [greedy])
 
@@ -433,10 +486,22 @@ def compile_deepseek_v41_text_plan(
 
     graph = {
         "config_canonical_sha256": contract.config_canonical_sha256,
-        "provider_contract": {"tp_world_size": 2, "execution_topology": "central-tp2-sequential-v1",
-                              "local_heads": 32,
-                              "csa2_head_chunk": 16, "csa2_launches_per_rank": 2,
-                              "engram_row_store": "verified-random-access-artifact-v1"},
+        "provider_contract": {
+            "execution_topology": "spmd-tp2-ep2-v1",
+            "tp_world_size": DEEPSEEK_V41_TP_WORLD, "tp_rank": rank,
+            "local_heads": contract.num_attention_heads // DEEPSEEK_V41_TP_WORLD,
+            "csa2_head_chunk": 16, "csa2_launches_per_rank": 2,
+            "local_index_heads": contract.index_n_heads // DEEPSEEK_V41_TP_WORLD,
+            "local_o_groups": contract.o_groups // DEEPSEEK_V41_TP_WORLD,
+            "vocab_shard": [rank * vocab_part, vocab_part],
+            "expert_owner_range": [rank * owned, owned],
+            "collectives": {
+                "embedding": "bf16-all-reduce", "engram_rows": "bf16-all-reduce",
+                "index_score": "bf16-all-reduce", "wo_b": "fp32-all-reduce",
+                "routed_experts": "fp32-all-reduce", "lm_head": "fp32-all-gather"},
+            "engram_row_store": ("verified-random-access-artifact-v1" if rank == 0
+                                 else "peer-contributes-zero-v1"),
+        },
         "buffers": buffers, "resident_operands": views, "nodes": nodes,
         "routed_domains": domains,
     }
@@ -447,14 +512,12 @@ def compile_deepseek_v41_text_plan(
         "identity": {"model_id": model_id, "revision": revision,
                      "source_layout_sha256": contract.source_layout_sha256,
                      "graph_sha256": graph_sha,
-                     "graph_variant": ("deepseek-v41-flash-text-decode-central-tp2"
-                                       if token_capacity == 1 else
-                                       f"deepseek-v41-flash-text-prefill-c{token_capacity}-central-tp2"),
+                     "graph_variant": deepseek_v41_rank_graph_variant(rank),
                      "target_sm": target_sm, "kernel_plugin_abi": 1,
                      "checkpoint_storage_dtype": "fp8-fp4-mixed",
                      "compute_dtype": "bf16", "accumulation_dtype": "fp32",
                      "router_scoring_dtype": "fp32", "tokenizer_sha256": tokenizer_sha256},
-        "limits": {"max_sessions": max_sessions, "max_positions": max_positions,
+        "limits": {"max_sessions": 1, "max_positions": max_positions,
                    "vocab_size": contract.vocab_size},
         "buffers": buffers, "resident_operands": views, "nodes": nodes,
         "routed_domains": domains,

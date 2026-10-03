@@ -1,0 +1,2629 @@
+// Zero-tolerance gates of the V4.1 prefill attention side (module V5,
+// cuda/prefill_v41.hpp) against the C1 decode path of src/plugin.cpp.
+//
+//  components  every M-row twin against the decode kernel or cuBLAS call it
+//              replaces, per row: the gemvx GEMVs (compressor fp32 512 x 5120
+//              Tx 32, ratio-1 wkv bf16 Tx 16, index wk, weights_proj, the wo_a
+//              groups vs the decode's batch-4 call), the mHC mixes (cuBLAS
+//              dot/reduce + scale_mhc + Sinkhorn cubin), the RoPE twins (YaRN
+//              table / base 10000, forward / inverse, index heads), the CSA2
+//              sparse twin vs the cubin, hc_post in place, the FP8 GEMM twin vs
+//              the admitted fp8_gemm cubins (and their row invariance), and the
+//              row invariance of the act_quant cubins.
+//  anchor      the composed decode step used below against the real Plugin C1
+//              attention + ffn_prepare nodes (outputs and every state byte,
+//              including the Plugin's per-step index list / candidate mask).
+//  layers      the whole attention side, two emulated TP ranks (host threads,
+//              own state copies, in-place all-reduce hook with NCCL stream
+//              semantics) against M steps of the composed C1 decode (both
+//              rank halves in one step, as the central Plugin): every output
+//              row (HC residual, next pre-mix, FFN post/comb/input), every
+//              cross-layer list / candidate row (the decode step's top-512 list
+//              and layer-20 candidate blocks at that row) and every session
+//              state byte (window rings, compressed KV, index keys, ratio-2
+//              tails). Chains: [0], [1], [2, 3], [14], [20, 21, 24]; p0 in {0,
+//              1000, 1001 (odd), 20000}; M in {1, 17, 256, 4096}, a split-span
+//              case and CED row classes; --p0=131000,1048000 --rows=1,17,256 for
+//              long contexts. The Indexer query split (S5) is on: each rank
+//              scores the rows it owns (owner(p) = (p / 2048) % 2) with V4's
+//              fused scorer and the ranks all-gather the lists; the decode
+//              reference keeps the decode's arithmetic (both ranks' partial
+//              scores, then the emulated BF16 all-reduce). Layer 20's candidate
+//              rows are compared on their owner and must stay untouched (-1) on
+//              the other rank.
+//  bench       rank 0 of TP2 with the collectives left out, spans of 4096 rows
+//              (--bench, --bench-null-scorer).
+//
+// Usage: v41_prefill_attention_test [--quick] [--components] [--anchor] [--layers]
+//        [--chain=20,21,24] [--p0=0,1000] [--rows=1,17] [--bench]
+//        [--bench-null-scorer] [--workspace]
+#include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mirage/kernel_plugin.hpp"
+#include "prefill_internal_v41.hpp"
+#include "prefill_v41.hpp"
+
+#include "deepseek_v41_ffn_csa2.hpp"
+#include "deepseek_v41_ffn_glue.hpp"
+#include "deepseek_v41_ffn_mhc.hpp"
+#include "deepseek_v41_ffn_quant_compressed_kv_inplace.hpp"
+#include "deepseek_v41_ffn_quant_hidden.hpp"
+#include "deepseek_v41_ffn_quant_index_k_inplace.hpp"
+#include "deepseek_v41_ffn_quant_kv_inplace.hpp"
+#include "deepseek_v41_ffn_quant_o_lora.hpp"
+#include "deepseek_v41_ffn_quant_q_lora.hpp"
+#include "deepseek_v41_ffn_reindex.hpp"
+
+#include <cublas_v2.h>
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(const void*, const void*, void*, const void*, const void*,
+                                                       int, int, cudaStream_t);
+
+namespace {
+
+namespace e = mirage::backends::deepseek_v41_ffn::embedded;
+namespace pf = mirage_v41_prefill;
+
+// ------------------------------------------------------------------ utilities
+void ck(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
+}
+void ck(CUresult status, const char* what) {
+  if (status != CUDA_SUCCESS) {
+    const char* name = nullptr;
+    cuGetErrorName(status, &name);
+    throw std::runtime_error(std::string(what) + ": " + (name ? name : "CUresult"));
+  }
+}
+void cb(cublasStatus_t status, const char* what) {
+  if (status != CUBLAS_STATUS_SUCCESS)
+    throw std::runtime_error(std::string(what) + ": cuBLAS " + std::to_string(static_cast<int>(status)));
+}
+#define CK(x) ck((x), #x)
+#define CB(x) cb((x), #x)
+
+struct Buffer {
+  void* p{};
+  std::size_t bytes{};
+  Buffer() = default;
+  explicit Buffer(std::size_t n) : bytes(n) {
+    if (n != 0) CK(cudaMalloc(&p, n));
+  }
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
+  Buffer(Buffer&& o) noexcept : p(o.p), bytes(o.bytes) {
+    o.p = nullptr;
+    o.bytes = 0;
+  }
+  Buffer& operator=(Buffer&& o) noexcept {
+    std::swap(p, o.p);
+    std::swap(bytes, o.bytes);
+    return *this;
+  }
+  ~Buffer() {
+    if (p != nullptr) cudaFree(p);
+  }
+  template <class T>
+  T* as() const {
+    return static_cast<T*>(p);
+  }
+};
+
+__device__ __forceinline__ std::uint64_t mix64(std::uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+__device__ __forceinline__ float uniform(std::uint64_t seed, std::uint64_t i, float lo, float hi) {
+  const std::uint64_t h = mix64(seed * 0x100000001b3ULL + i);
+  const float u = static_cast<float>(h >> 40) * (1.0F / 16777216.0F);
+  return lo + (hi - lo) * u;
+}
+__global__ void fill_bf16(__nv_bfloat16* p, std::size_t n, std::uint64_t seed, float lo, float hi) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    p[i] = __float2bfloat16_rn(uniform(seed, i, lo, hi));
+}
+__global__ void fill_f32(float* p, std::size_t n, std::uint64_t seed, float lo, float hi) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    p[i] = uniform(seed, i, lo, hi);
+}
+__global__ void fill_fp8(unsigned char* p, std::size_t n, std::uint64_t seed, float range) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    p[i] = __nv_cvt_float_to_fp8(uniform(seed, i, -range, range), __NV_SATFINITE, __NV_E4M3);
+}
+__global__ void fill_u8(unsigned char* p, std::size_t n, std::uint64_t seed, int lo, int hi) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    p[i] = static_cast<unsigned char>(lo + static_cast<int>(mix64(seed * 31 + i) % static_cast<std::uint64_t>(hi - lo + 1)));
+}
+__global__ void fill_i32(int* p, std::size_t n, std::uint64_t seed) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    p[i] = static_cast<int>(mix64(seed * 17 + i) & 0x7fffffff);
+}
+constexpr unsigned kFillGrid = 1024;
+void rand_bf16(void* p, std::size_t n, std::uint64_t seed, float lo, float hi) {
+  fill_bf16<<<kFillGrid, 256>>>(static_cast<__nv_bfloat16*>(p), n, seed, lo, hi);
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+}
+void rand_f32(void* p, std::size_t n, std::uint64_t seed, float lo, float hi) {
+  fill_f32<<<kFillGrid, 256>>>(static_cast<float*>(p), n, seed, lo, hi);
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+}
+void rand_fp8(void* p, std::size_t n, std::uint64_t seed, float range) {
+  fill_fp8<<<kFillGrid, 256>>>(static_cast<unsigned char*>(p), n, seed, range);
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+}
+void rand_u8(void* p, std::size_t n, std::uint64_t seed, int lo, int hi) {
+  fill_u8<<<kFillGrid, 256>>>(static_cast<unsigned char*>(p), n, seed, lo, hi);
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+}
+// wo_a's package fold (S5 storage pair): BF16_RN(float(E4M3) * 2^(s - 127)) per 32 x 32 block of
+// [4096][4096] (written here independently of the kernels under test).
+__global__ void fold_wo_a_kernel(const unsigned char* q, const unsigned char* scale, __nv_bfloat16* out) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < 4096ULL * 4096;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    const std::size_t row = i / 4096, column = i % 4096;
+    const __half value(__nv_cvt_fp8_to_halfraw(q[i], __NV_E4M3));
+    const int e = scale[(row / 32) * 128 + column / 32];
+    const float s = e == 255 ? __int_as_float(0x7fc00000) : ldexpf(1.0F, e - 127);
+    out[i] = __float2bfloat16_rn(__fmul_rn(__half2float(value), s));
+  }
+}
+void fold_wo_a(const void* q, const void* scale, void* out) {
+  fold_wo_a_kernel<<<kFillGrid, 256>>>(static_cast<const unsigned char*>(q), static_cast<const unsigned char*>(scale),
+                                       static_cast<__nv_bfloat16*>(out));
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+}
+void rand_i32(void* p, std::size_t n, std::uint64_t seed) {
+  fill_i32<<<kFillGrid, 256>>>(static_cast<int*>(p), n, seed);
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+}
+
+std::vector<unsigned char> download(const void* p, std::size_t bytes) {
+  std::vector<unsigned char> h(bytes);
+  if (bytes != 0) CK(cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
+  return h;
+}
+
+// Gate bookkeeping.
+struct Gates {
+  int passed = 0, failed = 0;
+  void record(const std::string& name, std::size_t mismatches, std::size_t total, const std::string& detail = "") {
+    if (mismatches == 0) ++passed;
+    else ++failed;
+    std::printf("%s %s: %zu / %zu bytes differ%s%s\n", mismatches == 0 ? "PASS" : "FAIL", name.c_str(), mismatches,
+                total, detail.empty() ? "" : " ", detail.c_str());
+    std::fflush(stdout);
+  }
+  void compare(const std::string& name, const void* a, const void* b, std::size_t bytes, std::size_t element = 2) {
+    const auto x = download(a, bytes), y = download(b, bytes);
+    std::size_t bad = 0, first = bytes;
+    for (std::size_t i = 0; i < bytes; ++i)
+      if (x[i] != y[i]) {
+        ++bad;
+        if (first == bytes) first = i;
+      }
+    std::string detail;
+    if (bad != 0) detail = "(first at byte " + std::to_string(first) + ", element " + std::to_string(first / element) + ")";
+    record(name, bad, bytes, detail);
+  }
+};
+
+// ------------------------------------------------------- the decode kernels
+struct Decode {
+  CUmodule glue{}, mhc{}, q_hidden{}, q_q_lora{}, q_o_lora{}, q_kv{}, q_comp{}, q_index{}, csa2{}, reindex{};
+  CUfunction bf16_to_fp32{}, scale_mhc{}, hc_pre{}, rmsnorm{}, sum_pair{}, hc_post{}, rope{},
+      base_rope{}, index_rope{}, pool{}, mhc_split{}, act_hidden{}, act_q_lora{}, act_o_lora{}, act_kv{},
+      fp4_comp{}, fp4_index{}, sparse{}, scale_weights{};
+  cublasHandle_t blas{};
+  Buffer blas_ws;
+  Decode() {
+    auto load = [](CUmodule& m, const unsigned char* image, const char* name, CUfunction& f, unsigned shared) {
+      if (m == nullptr) CK(cuModuleLoadData(&m, image));
+      CK(cuModuleGetFunction(&f, m, name));
+      if (shared != 0) CK(cuFuncSetAttribute(f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, static_cast<int>(shared)));
+    };
+    load(glue, e::glue_cubin, "deepseek_v41_bf16_to_fp32", bf16_to_fp32, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_scale_mhc", scale_mhc, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_hc_pre", hc_pre, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_rmsnorm", rmsnorm, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_sum_bf16_pair", sum_pair, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_hc_post", hc_post, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_rope", rope, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_base_rope", base_rope, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_index_rope", index_rope, 0);
+    load(glue, e::glue_cubin, "deepseek_v41_compressor_pool_norm", pool, 0);
+    load(mhc, e::mhc_cubin, "hc_split_sinkhorn_kernel__kernel", mhc_split, 0);
+    load(q_hidden, e::quant_hidden_cubin, "act_quant_kernel__kernel", act_hidden, 2048);
+    load(q_q_lora, e::quant_q_lora_cubin, "act_quant_kernel__kernel", act_q_lora, 2048);
+    load(q_o_lora, e::quant_o_lora_cubin, "act_quant_kernel__kernel", act_o_lora, 2048);
+    load(q_kv, e::quant_kv_inplace_cubin, "act_quant_kernel__kernel", act_kv, 2048);
+    load(q_comp, e::quant_compressed_kv_inplace_cubin, "fp4_quant_kernel__kernel", fp4_comp, 2048);
+    load(q_index, e::quant_index_k_inplace_cubin, "fp4_quant_kernel__kernel", fp4_index, 2048);
+    load(csa2, e::csa2_cubin, "sparse_attn_kernel__kernel", sparse, 86016);
+    load(reindex, e::reindex_cubin, "deepseek_v41_scale_index_weights", scale_weights, 0);
+    // The Plugin's handle state (prepare_blas / configure_blas): pedantic math,
+    // no atomics, the 4 MiB workspace of a C1 node.
+    CB(cublasCreate(&blas));
+    CB(cublasSetMathMode(blas, CUBLAS_PEDANTIC_MATH));
+    CB(cublasSetAtomicsMode(blas, CUBLAS_ATOMICS_NOT_ALLOWED));
+    blas_ws = Buffer(4u << 20);
+    CB(cublasSetWorkspace(blas, blas_ws.p, 4u << 20));
+  }
+  ~Decode() {
+    if (blas != nullptr) cublasDestroy(blas);
+    for (CUmodule m : {glue, mhc, q_hidden, q_q_lora, q_o_lora, q_kv, q_comp, q_index, csa2, reindex})
+      if (m != nullptr) cuModuleUnload(m);
+  }
+  void launch(CUfunction f, dim3 grid, dim3 block, unsigned shared, cudaStream_t s, std::initializer_list<void*> args) {
+    std::vector<void*> a(args);
+    CK(cuLaunchKernel(f, grid.x, grid.y, grid.z, block.x, block.y, block.z, shared, reinterpret_cast<CUstream>(s),
+                      a.data(), nullptr));
+  }
+  // plugin.cpp launch_quant (tokens == 1 unless rows given).
+  void quant(CUfunction f, const void* in, void* out, void* scale, unsigned groups, cudaStream_t s, int rows = 1) {
+    CUdeviceptr pi = reinterpret_cast<CUdeviceptr>(in), po = reinterpret_cast<CUdeviceptr>(out),
+                ps = reinterpret_cast<CUdeviceptr>(scale);
+    launch(f, dim3((rows + 31) / 32, groups), dim3(128), 2048, s, {&ps, &pi, &po, &rows});
+  }
+  // plugin.cpp launch_fp8_gemm at tokens == 1: the M = 1 twin.
+  void fp8(const void* in, const void* w, void* out, const void* in_scale, const void* w_scale, int n, int k,
+           cudaStream_t s) {
+    CK(mirage_deepseek_v41_fp8_gemv_m1(in, w, out, in_scale, w_scale, n, k, s));
+  }
+  void set_stream(cudaStream_t s) { CB(cublasSetStream(blas, s)); }
+  // plugin.cpp launch_mhc (tokens == 1).
+  void mhc_mixes(const void* hc, const float* fn, const float* scale, const float* base, float* flat, float* mixes,
+                 float* pre, float* post, float* comb, cudaStream_t s) {
+    CUdeviceptr ph = reinterpret_cast<CUdeviceptr>(hc), pf = reinterpret_cast<CUdeviceptr>(flat);
+    int n = 20480;
+    launch(bf16_to_fp32, dim3((n + 255) / 256), dim3(256), 0, s, {&ph, &pf, &n});
+    const float alpha = 1.0F, beta = 0.0F;
+    CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, 24, 1, 20480, &alpha, fn, CUDA_R_32F, 20480, flat, CUDA_R_32F,
+                    20480, &beta, mixes, CUDA_R_32F, 24, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+    CUdeviceptr pm = reinterpret_cast<CUdeviceptr>(mixes);
+    int flat_elements = 20480;
+    launch(scale_mhc, dim3(1), dim3(512, 1), 0, s, {&pf, &pm, &flat_elements});
+    CUdeviceptr pc = reinterpret_cast<CUdeviceptr>(comb), pb = reinterpret_cast<CUdeviceptr>(base),
+                psc = reinterpret_cast<CUdeviceptr>(scale), ppo = reinterpret_cast<CUdeviceptr>(post),
+                ppr = reinterpret_cast<CUdeviceptr>(pre);
+    int tokens = 1;
+    launch(mhc_split, dim3(1), dim3(64), 96, s, {&pc, &pb, &psc, &pm, &ppo, &ppr, &tokens});
+  }
+  void pre(const void* hc, const float* p, void* out, cudaStream_t s) {
+    CUdeviceptr a = reinterpret_cast<CUdeviceptr>(hc), b = reinterpret_cast<CUdeviceptr>(p),
+                c = reinterpret_cast<CUdeviceptr>(out);
+    launch(hc_pre, dim3(20, 1), dim3(256), 0, s, {&a, &b, &c});
+  }
+  void norm(const void* in, const void* w, void* out, int elements, cudaStream_t s) {
+    CUdeviceptr a = reinterpret_cast<CUdeviceptr>(in), b = reinterpret_cast<CUdeviceptr>(w),
+                c = reinterpret_cast<CUdeviceptr>(out);
+    launch(rmsnorm, dim3(1), dim3(512, 1), 0, s, {&a, &b, &c, &elements});
+  }
+  void bf16_gemv(const void* in, const void* w, void* out, int rows, int columns) {
+    const float alpha = 1.0F, beta = 0.0F;
+    CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, 1, columns, &alpha, w, CUDA_R_16BF, columns, in, CUDA_R_16BF,
+                    columns, &beta, out, CUDA_R_16BF, rows, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+  }
+  void fp32_gemv(const void* in, const void* w, void* out, int rows, int columns) {
+    const float alpha = 1.0F, beta = 0.0F;
+    CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, 1, columns, &alpha, w, CUDA_R_32F, columns, in, CUDA_R_32F,
+                    columns, &beta, out, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+  }
+  void grouped_gemv(const void* in, const void* w, void* out) {  // wo_a, tokens == 1
+    const float alpha = 1.0F, beta = 0.0F;
+    CB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, 1024, 1, 4096, &alpha, w, CUDA_R_16BF, 4096,
+                                  1024LL * 4096, in, CUDA_R_16BF, 4096, 4096, &beta, out, CUDA_R_16BF, 1024, 1024, 4,
+                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+  }
+  void rope_step(void* values, const float* table, int position, int heads, bool inverse, cudaStream_t s) {
+    CUdeviceptr v = reinterpret_cast<CUdeviceptr>(values);
+    int direction = inverse ? 1 : 0;
+    if (table != nullptr) {
+      CUdeviceptr t = reinterpret_cast<CUdeviceptr>(table);
+      launch(rope, dim3((heads * 32 + 255) / 256), dim3(256), 0, s, {&v, &t, &position, &heads, &direction});
+    } else {
+      launch(base_rope, dim3((heads + 7) / 8), dim3(256), 0, s, {&v, &position, &heads, &direction});
+    }
+  }
+  void index_rope_step(void* values, const float* table, int position, int heads, cudaStream_t s) {
+    CUdeviceptr v = reinterpret_cast<CUdeviceptr>(values), t = reinterpret_cast<CUdeviceptr>(table);
+    launch(index_rope, dim3((heads * 32 + 255) / 256), dim3(256), 0, s, {&v, &t, &position, &heads});
+  }
+  void pool_step(const float* kv, const float* score, const void* w, void* out, cudaStream_t s) {
+    CUdeviceptr a = reinterpret_cast<CUdeviceptr>(kv), b = reinterpret_cast<CUdeviceptr>(score),
+                c = reinterpret_cast<CUdeviceptr>(w), d = reinterpret_cast<CUdeviceptr>(out);
+    launch(pool, dim3(1), dim3(256), 0, s, {&a, &b, &c, &d});
+  }
+  void csa2_step(const void* q, const void* kv, const float* sink, const int* topk, void* out, int kv_tokens,
+                 int topk_count, cudaStream_t s) {
+    CUdeviceptr pq = reinterpret_cast<CUdeviceptr>(q), pk = reinterpret_cast<CUdeviceptr>(kv),
+                ps = reinterpret_cast<CUdeviceptr>(sink), pt = reinterpret_cast<CUdeviceptr>(topk),
+                po = reinterpret_cast<CUdeviceptr>(out);
+    int batch = 1, queries = 1;
+    launch(sparse, dim3(1), dim3(256), 86016, s, {&ps, &pk, &po, &pq, &pt, &batch, &queries, &kv_tokens, &topk_count});
+  }
+};
+
+// ---------------------------------------------------------------- Indexer ops
+// The prefill scores with V4's fused entries (query split); the decode
+// reference calls V4's per-rank partial scores and emulates the BF16 all-reduce.
+#ifndef MIRAGE_V41_PREFILL_WITH_V4_INDEXER
+#error "the V5 gates need module V4's Indexer functions (v41_long_context_sources)"
+#endif
+}  // namespace
+#include "mirage/backends/deepseek_v41_ffn/candidates_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/indexer_score_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/long_context_v41.h"
+namespace {
+const MirageV41IndexerOps& test_ops() {
+  static const MirageV41IndexerOps ops{mirage_v41_indexer_scores, mirage_v41_indexer_scores_candidates,
+                                       mirage_v41_candidate_scratch_bytes, mirage_v41_candidate_blocks,
+                                       mirage_v41_index_topk_scratch_bytes, mirage_v41_index_topk};
+  return ops;
+}
+constexpr const char* kOpsName = "V4 long-context Indexer (R-idx; prefill: fused scorer, query split)";
+// The S5 row owner (prefill_v41.hpp).
+int owner_of(long long position) { return static_cast<int>((position / 2048) % 2); }
+
+// ---------------------------------------------------------------- the model
+struct LayerWeights {
+  int layer{};
+  Buffer arena;
+  float *hc_attn_fn{}, *hc_attn_scale{}, *hc_attn_base{}, *hc_ffn_fn{}, *hc_ffn_scale{}, *hc_ffn_base{};
+  void *attn_norm{}, *q_norm{}, *kv_norm{}, *ffn_norm{};
+  void *wq_a{}, *wq_a_scale{}, *wkv{}, *wkv_scale{};
+  // wo_a: the BF16 fold of wo_a8 / wo_a_scale (the decode references' and central nodes' operand);
+  // the prefill reads wo_a8 / wo_a_scale (S5 storage pair).
+  std::array<void*, 2> wq_b{}, wq_b_scale{}, wo_a{}, wo_a8{}, wo_a_scale{}, wo_b{}, wo_b_scale{}, iwq_b{},
+      iwq_b_scale{}, wproj{};
+  std::array<float*, 2> sink{};
+  void *comp_wkv{}, *comp_wgate{}, *comp_norm{}, *wk{}, *k_norm{};
+};
+
+struct Kind {
+  int ratio;
+  bool kv_source, index_source, candidate_source, uses_candidates;
+};
+Kind kind_of(int layer) {
+  Kind k{};
+  k.ratio = layer < 2 ? 0 : layer < 20 ? 2 : 1;
+  k.kv_source = layer == 2 || layer == 8 || layer == 14 || layer == 20;
+  k.index_source = k.kv_source || layer == 24 || layer == 28 || layer == 32 || layer == 36;
+  k.candidate_source = layer == 20;
+  k.uses_candidates = layer == 24 || layer == 28 || layer == 32 || layer == 36;
+  return k;
+}
+
+LayerWeights make_weights(int layer, std::uint64_t seed) {
+  const Kind kind = kind_of(layer);
+  LayerWeights w;
+  w.layer = layer;
+  std::size_t at = 0;
+  std::vector<std::pair<void**, std::size_t>> plan;
+  auto add = [&](void** slot, std::size_t bytes) {
+    plan.emplace_back(slot, at);
+    at = (at + bytes + 255) & ~std::size_t{255};
+  };
+  add(reinterpret_cast<void**>(&w.hc_attn_fn), 24 * 20480 * 4);
+  add(reinterpret_cast<void**>(&w.hc_attn_scale), 3 * 4);
+  add(reinterpret_cast<void**>(&w.hc_attn_base), 24 * 4);
+  add(reinterpret_cast<void**>(&w.hc_ffn_fn), 24 * 20480 * 4);
+  add(reinterpret_cast<void**>(&w.hc_ffn_scale), 3 * 4);
+  add(reinterpret_cast<void**>(&w.hc_ffn_base), 24 * 4);
+  add(&w.attn_norm, 5120 * 2);
+  add(&w.q_norm, 1280 * 2);
+  add(&w.kv_norm, 512 * 2);
+  add(&w.ffn_norm, 5120 * 2);
+  add(&w.wq_a, 1280 * 5120);
+  add(&w.wq_a_scale, 40 * 160);
+  add(&w.wkv, 512 * 5120);
+  add(&w.wkv_scale, 16 * 160);
+  for (int r = 0; r < 2; ++r) {
+    add(&w.wq_b[r], 16384 * 1280);
+    add(&w.wq_b_scale[r], 512 * 40);
+    add(reinterpret_cast<void**>(&w.sink[r]), 32 * 4);
+    add(&w.wo_a[r], 4ULL * 1024 * 4096 * 2);
+    add(&w.wo_a8[r], 4096ULL * 4096);
+    add(&w.wo_a_scale[r], 128 * 128);
+    add(&w.wo_b[r], 5120 * 4096);
+    add(&w.wo_b_scale[r], 160 * 128);
+  }
+  if (kind.index_source) {  // full tensors: half r = rank r's decode operand (contiguous)
+    for (int r = 0; r < 2; ++r) add(&w.iwq_b[r], 2048 * 1280);
+    for (int r = 0; r < 2; ++r) add(&w.iwq_b_scale[r], 64 * 40);
+    for (int r = 0; r < 2; ++r) add(&w.wproj[r], 16 * 5120 * 2);
+  }
+  if (kind.kv_source) {
+    add(&w.comp_wkv, kind.ratio == 2 ? 512 * 5120 * 4 : 512 * 5120 * 2);
+    if (kind.ratio == 2) add(&w.comp_wgate, 512 * 5120 * 4);
+    add(&w.comp_norm, 512 * 2);
+    add(&w.wk, 128 * 512 * 2);
+    add(&w.k_norm, 128 * 2);
+  }
+  w.arena = Buffer(at);
+  for (auto& [slot, offset] : plan) *slot = static_cast<unsigned char*>(w.arena.p) + offset;
+  if (kind.index_source &&
+      (static_cast<unsigned char*>(w.iwq_b[1]) != static_cast<unsigned char*>(w.iwq_b[0]) + 2048 * 1280 ||
+       static_cast<unsigned char*>(w.iwq_b_scale[1]) != static_cast<unsigned char*>(w.iwq_b_scale[0]) + 64 * 40 ||
+       static_cast<unsigned char*>(w.wproj[1]) != static_cast<unsigned char*>(w.wproj[0]) + 16 * 5120 * 2))
+    throw std::runtime_error("the index projection halves are not contiguous");
+  std::uint64_t s = seed * 1000;
+  rand_f32(w.hc_attn_fn, 24 * 20480, ++s, -0.01F, 0.01F);
+  rand_f32(w.hc_attn_scale, 3, ++s, 0.5F, 1.0F);
+  rand_f32(w.hc_attn_base, 24, ++s, -0.5F, 0.5F);
+  rand_f32(w.hc_ffn_fn, 24 * 20480, ++s, -0.01F, 0.01F);
+  rand_f32(w.hc_ffn_scale, 3, ++s, 0.5F, 1.0F);
+  rand_f32(w.hc_ffn_base, 24, ++s, -0.5F, 0.5F);
+  rand_bf16(w.attn_norm, 5120, ++s, 0.8F, 1.2F);
+  rand_bf16(w.q_norm, 1280, ++s, 0.8F, 1.2F);
+  rand_bf16(w.kv_norm, 512, ++s, 0.8F, 1.2F);
+  rand_bf16(w.ffn_norm, 5120, ++s, 0.8F, 1.2F);
+  rand_fp8(w.wq_a, 1280 * 5120, ++s, 2.0F);
+  rand_u8(w.wq_a_scale, 40 * 160, ++s, 120, 122);
+  rand_fp8(w.wkv, 512 * 5120, ++s, 2.0F);
+  rand_u8(w.wkv_scale, 16 * 160, ++s, 120, 122);
+  for (int r = 0; r < 2; ++r) {
+    rand_fp8(w.wq_b[r], 16384 * 1280, ++s, 2.0F);
+    rand_u8(w.wq_b_scale[r], 512 * 40, ++s, 120, 122);
+    rand_f32(w.sink[r], 32, ++s, -1.0F, 1.0F);
+    rand_fp8(w.wo_a8[r], 4096ULL * 4096, ++s, 2.0F);
+    rand_u8(w.wo_a_scale[r], 128 * 128, ++s, 118, 124);
+    fold_wo_a(w.wo_a8[r], w.wo_a_scale[r], w.wo_a[r]);
+    rand_fp8(w.wo_b[r], 5120 * 4096, ++s, 2.0F);
+    rand_u8(w.wo_b_scale[r], 160 * 128, ++s, 118, 121);
+    if (kind.index_source) {
+      rand_fp8(w.iwq_b[r], 2048 * 1280, ++s, 2.0F);
+      rand_u8(w.iwq_b_scale[r], 64 * 40, ++s, 120, 122);
+      rand_bf16(w.wproj[r], 16 * 5120, ++s, -0.05F, 0.05F);
+    }
+  }
+  if (kind.kv_source) {
+    if (kind.ratio == 2) {
+      rand_f32(w.comp_wkv, 512 * 5120, ++s, -0.02F, 0.02F);
+      rand_f32(w.comp_wgate, 512 * 5120, ++s, -0.02F, 0.02F);
+    } else {
+      rand_bf16(w.comp_wkv, 512 * 5120, ++s, -0.02F, 0.02F);
+    }
+    rand_bf16(w.comp_norm, 512, ++s, 0.8F, 1.2F);
+    rand_bf16(w.wk, 128 * 512, ++s, -0.05F, 0.05F);
+    rand_bf16(w.k_norm, 128, ++s, 0.8F, 1.2F);
+  }
+  CK(cudaDeviceSynchronize());
+  return w;
+}
+
+// YaRN table of the compressed layers (official precompute_freqs_cis, rope dim 64,
+// original 65536, theta 160000, factor 16, beta 32 / 1), fp32 [positions][32][2].
+Buffer make_rope_table(int positions) {
+  const int dim = 64;
+  const double base = 160000.0, factor = 16.0, original = 65536.0;
+  auto corrected = [&](double rotations) {
+    return dim * std::log(original / (rotations * 2 * M_PI)) / (2 * std::log(base));
+  };
+  const double low = std::max(std::floor(corrected(32.0)), 0.0);
+  const double high = std::min(std::ceil(corrected(1.0)), static_cast<double>(dim - 1));
+  std::vector<float> freqs(32);
+  for (int i = 0; i < 32; ++i) {
+    const float f = static_cast<float>(1.0 / std::pow(base, (2.0 * i) / dim));
+    const float ramp = std::clamp(static_cast<float>((i - low) / std::max(high - low, 1e-3)), 0.0F, 1.0F);
+    const float smooth = 1.0F - ramp;
+    freqs[i] = f / static_cast<float>(factor) * (1.0F - smooth) + f * smooth;
+  }
+  std::vector<float> table(static_cast<std::size_t>(positions) * 64);
+  for (int p = 0; p < positions; ++p)
+    for (int i = 0; i < 32; ++i) {
+      const float angle = static_cast<float>(p) * freqs[i];
+      table[(static_cast<std::size_t>(p) * 32 + i) * 2] = std::cos(angle);
+      table[(static_cast<std::size_t>(p) * 32 + i) * 2 + 1] = std::sin(angle);
+    }
+  Buffer b(table.size() * 4);
+  CK(cudaMemcpy(b.p, table.data(), table.size() * 4, cudaMemcpyHostToDevice));
+  CK(cudaDeviceSynchronize());  // a pageable upload may return before its DMA lands
+  return b;
+}
+
+// Session state of one chain (the KV source's arrays are shared by its layers).
+struct ChainState {
+  std::map<int, Buffer> rings;  // layer -> bf16 [128][512]
+  Buffer kv, index, kv_tail, score_tail, topk, cand;
+  int capacity{};
+  void init(const std::vector<int>& chain, int capacity_rows, std::uint64_t seed) {
+    capacity = capacity_rows;
+    for (int layer : chain) {
+      rings[layer] = Buffer(128 * 512 * 2);
+      rand_bf16(rings[layer].p, 128 * 512, seed * 7 + layer, -1.0F, 1.0F);
+    }
+    if (capacity > 0) {
+      kv = Buffer(static_cast<std::size_t>(capacity) * 1024);
+      index = Buffer(static_cast<std::size_t>(capacity) * 256);
+      kv_tail = Buffer(2 * 512 * 4);
+      score_tail = Buffer(2 * 512 * 4);
+      topk = Buffer(512 * 4);
+      cand = Buffer(static_cast<std::size_t>(capacity));
+      rand_bf16(kv.p, static_cast<std::size_t>(capacity) * 512, seed * 11, -1.0F, 1.0F);
+      rand_bf16(index.p, static_cast<std::size_t>(capacity) * 128, seed * 13, -1.0F, 1.0F);
+      rand_f32(kv_tail.p, 1024, seed * 17, -1.0F, 1.0F);
+      rand_f32(score_tail.p, 1024, seed * 19, -1.0F, 1.0F);
+      rand_i32(topk.p, 512, seed * 23);
+      rand_u8(cand.p, static_cast<std::size_t>(capacity), seed * 29, 0, 255);
+    }
+    CK(cudaDeviceSynchronize());
+  }
+  void copy_from(const ChainState& o) {
+    for (auto& [layer, ring] : o.rings) {
+      if (rings.find(layer) == rings.end()) rings[layer] = Buffer(ring.bytes);
+      CK(cudaMemcpy(rings[layer].p, ring.p, ring.bytes, cudaMemcpyDeviceToDevice));
+    }
+    capacity = o.capacity;
+    auto copy = [](Buffer& d, const Buffer& s) {
+      if (s.bytes == 0) return;
+      if (d.bytes != s.bytes) d = Buffer(s.bytes);
+      CK(cudaMemcpy(d.p, s.p, s.bytes, cudaMemcpyDeviceToDevice));
+    };
+    copy(kv, o.kv);
+    copy(index, o.index);
+    copy(kv_tail, o.kv_tail);
+    copy(score_tail, o.score_tail);
+    copy(topk, o.topk);
+    copy(cand, o.cand);
+    // Device-to-device cudaMemcpy returns before the copy is done, and the
+    // gates' streams are non-blocking (they do not wait for the legacy stream).
+    CK(cudaDeviceSynchronize());
+  }
+};
+
+// ------------------------------------------------ the composed C1 decode step
+// Mirrors src/plugin.cpp launch_resident (attention + ffn_prepare, tokens == 1)
+// with both rank halves; long contexts (c > 512) use the Indexer ops.
+struct DecodeScratch {
+  Buffer flat, mixes, pre, post, comb, x, x_fp8, x_scale, q_a, qn, q_fp8, q_scale, kv_scale, cin, comp_scale;
+  std::array<Buffer, 2> q, att, olora, ofp8, oscale, partial, iq, iq_scale, wts, scores;
+  Buffer score_sum, combined, list_ref, attn_out, index_scale_scratch, counts, cand_scratch, topk_scratch;
+  DecodeScratch(int max_keys, const MirageV41IndexerOps& ops) {
+    counts = Buffer(256);
+    cand_scratch = Buffer(std::max<std::size_t>(256, ops.candidate_scratch_bytes(1, max_keys)));
+    topk_scratch = Buffer(std::max<std::size_t>(256, ops.index_topk_scratch_bytes(1, max_keys)));
+    flat = Buffer(20480 * 4);
+    mixes = Buffer(24 * 4);
+    pre = Buffer(16);
+    post = Buffer(16);
+    comb = Buffer(64);
+    x = Buffer(5120 * 2);
+    x_fp8 = Buffer(5120);
+    x_scale = Buffer(160);
+    q_a = Buffer(1280 * 2);
+    qn = Buffer(1280 * 2);
+    q_fp8 = Buffer(1280);
+    q_scale = Buffer(40);
+    kv_scale = Buffer(16);
+    cin = Buffer(5120 * 4);
+    comp_scale = Buffer(64);
+    for (int r = 0; r < 2; ++r) {
+      q[r] = Buffer(16384 * 2);
+      att[r] = Buffer(16384 * 2);
+      olora[r] = Buffer(4096 * 2);
+      ofp8[r] = Buffer(4096);
+      oscale[r] = Buffer(128);
+      partial[r] = Buffer(5120 * 2);
+      iq[r] = Buffer(2048 * 2);
+      iq_scale[r] = Buffer(64);
+      wts[r] = Buffer(64);
+      scores[r] = Buffer(static_cast<std::size_t>(std::max(max_keys, 16384) + 8) * 2);
+    }
+    score_sum = Buffer(static_cast<std::size_t>(std::max(max_keys, 16384) + 8) * 2);
+    combined = Buffer(641 * 1024);
+    list_ref = Buffer(641 * 4);
+    attn_out = Buffer(5120 * 2);
+  }
+};
+
+// The Plugin's index_topk state (list + window offset, -1 padded) and its
+// layer-20 candidate mask over the first c positions.
+__global__ void decode_state_kernel(const int* list, const int* blocks, int position, int ratio, int* topk_state,
+                                    unsigned char* candidate_state) {
+  const int c = (position + 1) / ratio;
+  const int offset = position == 0 ? 1 : 128;
+  const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (tid < 512) topk_state[tid] = list[tid] >= 0 ? list[tid] + offset : -1;
+  if (candidate_state == nullptr || blocks == nullptr) return;
+  for (int t = tid; t < c; t += static_cast<int>(gridDim.x * blockDim.x)) {
+    const int b = t / 8;
+    int lo = 0, hi = 2048;
+    while (lo < hi) {
+      const int mid = (lo + hi) / 2;
+      const int v = blocks[mid];
+      if (v >= 0 && v < b) lo = mid + 1;
+      else hi = mid;
+    }
+    candidate_state[t] = lo < 2048 && blocks[lo] == b ? 1 : 0;
+  }
+}
+
+__global__ void sum_bf16_scores(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int n) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < n) out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(a[i]), __bfloat162float(b[i])));
+}
+// Gather the sparse KV rows of one decode query in list order (window slots
+// oldest first, then the selected compressed rows); list_ref = identity with
+// the decode's -1 entries.
+__global__ void gather_rows(const uint4* ring, const uint4* kv_cache, const int* list, int position, int ratio,
+                            uint4* combined, int* list_ref) {
+  const int e = static_cast<int>(blockIdx.x);
+  const int window = position == 0 ? 1 : 128;
+  const int compressed = ratio == 0 ? 0 : min(512, (position + 1) / ratio);
+  const uint4* source = nullptr;
+  if (e < window) {
+    const int q = position == 0 ? 0 : position - 127 + e;
+    if (q >= 0) source = ring + static_cast<std::size_t>(q % 128) * 64;
+  } else if (e < window + compressed) {
+    source = kv_cache + static_cast<std::size_t>(list[e - window]) * 64;
+  }
+  if (threadIdx.x == 0) list_ref[e] = source != nullptr ? e : -1;
+  if (source != nullptr) combined[static_cast<std::size_t>(e) * 64 + threadIdx.x] = source[threadIdx.x];
+}
+
+struct StepIO {
+  const void* hc_in;        // bf16 [4][5120]
+  const float* pre_in;      // fp32 [4]
+  void* residual;           // bf16 [4][5120]
+  float* next_pre;          // fp32 [4]
+  float* ffn_post;          // fp32 [4]
+  float* ffn_comb;          // fp32 [16]
+  void* ffn_input;          // bf16 [5120]
+  int* list;                // int32 [512] cross-layer list row of this position
+  int* cand;                // int32 [2048] layer-20 candidate row of this position
+};
+
+void decode_step(Decode& d, const LayerWeights& w, ChainState& state, const float* rope_table, int p, const StepIO& io,
+                 DecodeScratch& t, const MirageV41IndexerOps& ops, cudaStream_t s) {
+  const Kind kind = kind_of(w.layer);
+  d.set_stream(s);
+  // Attention mHC; hc_pre + attn_norm; act_quant.
+  d.mhc_mixes(io.hc_in, w.hc_attn_fn, w.hc_attn_scale, w.hc_attn_base, t.flat.as<float>(), t.mixes.as<float>(),
+              t.pre.as<float>(), t.post.as<float>(), t.comb.as<float>(), s);
+  d.pre(io.hc_in, io.pre_in, t.x.p, s);
+  d.norm(t.x.p, w.attn_norm, t.x.p, 5120, s);
+  d.quant(d.act_hidden, t.x.p, t.x_fp8.p, t.x_scale.p, 160, s);
+  d.fp8(t.x_fp8.p, w.wq_a, t.q_a.p, t.x_scale.p, w.wq_a_scale, 1280, 5120, s);
+  d.norm(t.q_a.p, w.q_norm, t.qn.p, 1280, s);
+  d.quant(d.act_q_lora, t.qn.p, t.q_fp8.p, t.q_scale.p, 40, s);
+  for (int r = 0; r < 2; ++r) d.fp8(t.q_fp8.p, w.wq_b[r], t.q[r].p, t.q_scale.p, w.wq_b_scale[r], 16384, 1280, s);
+  auto* ring = state.rings.at(w.layer).as<unsigned char>();
+  void* kv_slot = ring + static_cast<std::size_t>(p % 128) * 1024;
+  d.fp8(t.x_fp8.p, w.wkv, kv_slot, t.x_scale.p, w.wkv_scale, 512, 5120, s);
+  d.norm(kv_slot, w.kv_norm, kv_slot, 512, s);
+  const float* table = kind.ratio == 0 ? nullptr : rope_table;
+  for (int r = 0; r < 2; ++r) d.rope_step(t.q[r].p, table, p, 32, false, s);
+  d.rope_step(kv_slot, table, p, 1, false, s);
+  d.quant(d.act_kv, kv_slot, kv_slot, t.kv_scale.p, 16, s);
+  // Compressor + index keys (KV sources).
+  auto* kv_cache = state.kv.as<unsigned char>();
+  auto* index_cache = state.index.as<unsigned char>();
+  if (kind.kv_source) {
+    int row = -1;
+    if (kind.ratio == 2) {
+      CUdeviceptr src = reinterpret_cast<CUdeviceptr>(t.x.p), dst = reinterpret_cast<CUdeviceptr>(t.cin.p);
+      int n = 5120;
+      d.launch(d.bf16_to_fp32, dim3(20), dim3(256), 0, s, {&src, &dst, &n});
+      const int slot = p % 2;
+      d.fp32_gemv(t.cin.p, w.comp_wkv, state.kv_tail.as<float>() + slot * 512, 512, 5120);
+      d.fp32_gemv(t.cin.p, w.comp_wgate, state.score_tail.as<float>() + slot * 512, 512, 5120);
+      if (p % 2 == 1) {
+        row = p / 2;
+        d.pool_step(state.kv_tail.as<float>(), state.score_tail.as<float>(), w.comp_norm,
+                    kv_cache + static_cast<std::size_t>(row) * 1024, s);
+      }
+    } else {
+      row = p;
+      void* out = kv_cache + static_cast<std::size_t>(row) * 1024;
+      d.bf16_gemv(t.x.p, w.comp_wkv, out, 512, 5120);
+      d.norm(out, w.comp_norm, out, 512, s);
+    }
+    if (row >= 0) {
+      void* comp = kv_cache + static_cast<std::size_t>(row) * 1024;
+      void* key = index_cache + static_cast<std::size_t>(row) * 256;
+      const int position = row * kind.ratio;
+      d.bf16_gemv(comp, w.wk, key, 128, 512);
+      d.norm(key, w.k_norm, key, 128, s);
+      d.index_rope_step(key, rope_table, position, 1, s);
+      d.quant(d.fp4_index, key, key, t.comp_scale.p, 4, s);
+      d.rope_step(comp, rope_table, position, 1, false, s);
+      d.quant(d.fp4_comp, comp, comp, t.comp_scale.p, 32, s);
+    }
+  }
+  // Lists: index sources run V4's decode sequence (both rank partials, the BF16
+  // all-reduce, [layer 20: candidate blocks], top-k); reuse layers read their
+  // source's row of this position.
+  if (kind.index_source) {
+    const int c = (p + 1) / kind.ratio;
+    const int stride = kind.uses_candidates ? 2048 * 8 : (c + 7) / 8 * 8;
+    int* counts = t.counts.as<int>();
+    if (kind.uses_candidates) CK(pf::count_blocks(io.cand, 1, counts + 1, s));
+    for (int r = 0; r < 2; ++r) {
+      d.fp8(t.q_fp8.p, w.iwq_b[r], t.iq[r].p, t.q_scale.p, w.iwq_b_scale[r], 2048, 1280, s);
+      d.index_rope_step(t.iq[r].p, rope_table, p, 16, s);
+      d.quant(d.fp4_index, t.iq[r].p, t.iq[r].p, t.iq_scale[r].p, 4, s, 16);
+      d.bf16_gemv(t.x.p, w.wproj[r], t.wts[r].p, 16, 5120);
+      if (kind.uses_candidates)
+        CK(mirage_v41_indexer_partial_scores_candidates(t.iq[r].p, t.wts[r].p, 1, state.index.p, c, kind.ratio,
+                                                        nullptr, p, io.cand, 2048, counts + 1, 2048, t.scores[r].p,
+                                                        stride, s));
+      else
+        CK(mirage_v41_indexer_partial_scores(t.iq[r].p, t.wts[r].p, 1, state.index.p, c, kind.ratio, nullptr, p, 0,
+                                             c, t.scores[r].p, stride, s));
+    }
+    const int n = kind.uses_candidates ? stride : c;
+    if (n > 0) {
+      sum_bf16_scores<<<(n + 255) / 256, 256, 0, s>>>(t.scores[0].as<__nv_bfloat16>(), t.scores[1].as<__nv_bfloat16>(),
+                                                      t.score_sum.as<__nv_bfloat16>(), n);
+      CK(cudaGetLastError());
+    }
+    if (kind.candidate_source) {
+      CK(ops.candidate_blocks(t.score_sum.p, stride, 1, c, kind.ratio, nullptr, p, t.cand_scratch.p,
+                              t.cand_scratch.bytes, io.cand, 2048, counts, s));
+      CK(pf::pad_after_counts(io.cand, 2048, counts, 1, s));
+    }
+    CK(ops.index_topk(t.score_sum.p, stride, kind.uses_candidates ? io.cand : nullptr, 2048,
+                      kind.uses_candidates ? counts + 1 : nullptr, 1, c, kind.ratio, nullptr, p, t.topk_scratch.p,
+                      t.topk_scratch.bytes, io.list, 512, counts, s));
+    CK(pf::pad_after_counts(io.list, 512, counts, 1, s));
+    // The Plugin's per-step index-list / candidate-mask state (compared by the anchor only).
+    decode_state_kernel<<<64, 256, 0, s>>>(io.list, kind.candidate_source ? io.cand : nullptr, p, kind.ratio,
+                                           state.topk.as<int>(), kind.candidate_source ? state.cand.as<unsigned char>() : nullptr);
+    CK(cudaGetLastError());
+  }
+  // Sparse attention over the gathered rows (list order), both ranks, two chunks.
+  const int window = p == 0 ? 1 : 128;
+  const int width = window + (kind.ratio == 0 ? 0 : std::min(512, (p + 1) / kind.ratio));
+  gather_rows<<<width, 64, 0, s>>>(reinterpret_cast<const uint4*>(ring), reinterpret_cast<const uint4*>(kv_cache),
+                                   io.list, p, kind.ratio, t.combined.as<uint4>(), t.list_ref.as<int>());
+  CK(cudaGetLastError());
+  for (int r = 0; r < 2; ++r) {
+    for (int chunk = 0; chunk < 2; ++chunk)
+      d.csa2_step(t.q[r].as<unsigned char>() + chunk * 16 * 1024, t.combined.p, w.sink[r] + chunk * 16,
+                  t.list_ref.as<int>(), t.att[r].as<unsigned char>() + chunk * 16 * 1024, width, width, s);
+    d.rope_step(t.att[r].p, table, p, 32, true, s);
+    d.grouped_gemv(t.att[r].p, w.wo_a[r], t.olora[r].p);
+    d.quant(d.act_o_lora, t.olora[r].p, t.ofp8[r].p, t.oscale[r].p, 128, s);
+    d.fp8(t.ofp8[r].p, w.wo_b[r], t.partial[r].p, t.oscale[r].p, w.wo_b_scale[r], 5120, 4096, s);
+  }
+  {
+    CUdeviceptr a = reinterpret_cast<CUdeviceptr>(t.partial[0].p), b = reinterpret_cast<CUdeviceptr>(t.partial[1].p),
+                c = reinterpret_cast<CUdeviceptr>(t.attn_out.p);
+    d.launch(d.sum_pair, dim3(20, 1), dim3(256), 0, s, {&a, &b, &c});
+    CUdeviceptr v = reinterpret_cast<CUdeviceptr>(t.attn_out.p), res = reinterpret_cast<CUdeviceptr>(io.hc_in),
+                po = reinterpret_cast<CUdeviceptr>(t.post.p), co = reinterpret_cast<CUdeviceptr>(t.comb.p),
+                out = reinterpret_cast<CUdeviceptr>(io.residual);
+    d.launch(d.hc_post, dim3(80, 1), dim3(256), 0, s, {&v, &res, &po, &co, &out});
+  }
+  // ffn_prepare: mixes of the residual -> next pre / post / comb; ffn_input.
+  d.mhc_mixes(io.residual, w.hc_ffn_fn, w.hc_ffn_scale, w.hc_ffn_base, t.flat.as<float>(), t.mixes.as<float>(),
+              io.next_pre, io.ffn_post, io.ffn_comb, s);
+  d.pre(io.residual, t.pre.as<float>(), io.ffn_input, s);
+  d.norm(io.ffn_input, w.ffn_norm, io.ffn_input, 5120, s);
+}
+
+// ------------------------------------------------- emulated TP2 collectives
+__global__ void sum_into(const void* a, const void* b, void* out, std::size_t n, int dtype) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    if (dtype == 1) {
+      static_cast<float*>(out)[i] = __fadd_rn(static_cast<const float*>(a)[i], static_cast<const float*>(b)[i]);
+    } else {
+      const float x = __bfloat162float(static_cast<const __nv_bfloat16*>(a)[i]);
+      const float y = __bfloat162float(static_cast<const __nv_bfloat16*>(b)[i]);
+      static_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16_rn(__fadd_rn(x, y));
+    }
+  }
+}
+
+struct Tp2 {
+  std::mutex m;
+  std::condition_variable cv;
+  int arrived = 0;
+  unsigned generation = 0;
+  std::array<void*, 2> data{};
+  std::array<cudaEvent_t, 2> ready{}, summed{};
+  std::array<Buffer, 2> scratch;
+  std::size_t calls = 0, gathers = 0;
+  explicit Tp2(std::size_t scratch_bytes) {
+    for (int r = 0; r < 2; ++r) {
+      CK(cudaEventCreateWithFlags(&ready[r], cudaEventDisableTiming));
+      CK(cudaEventCreateWithFlags(&summed[r], cudaEventDisableTiming));
+      scratch[r] = Buffer(scratch_bytes);
+    }
+  }
+  ~Tp2() {
+    for (int r = 0; r < 2; ++r) {
+      cudaEventDestroy(ready[r]);
+      cudaEventDestroy(summed[r]);
+    }
+  }
+  void barrier() {
+    std::unique_lock lock(m);
+    const unsigned g = generation;
+    if (++arrived == 2) {
+      arrived = 0;
+      ++generation;
+      cv.notify_all();
+    } else {
+      cv.wait(lock, [&] { return generation != g; });
+    }
+  }
+};
+struct RankHook {
+  Tp2* tp;
+  int rank;
+};
+bool emulated_all_reduce(void* opaque, void* data, std::size_t count, int dtype, cudaStream_t stream) {
+  auto* h = static_cast<RankHook*>(opaque);
+  Tp2& tp = *h->tp;
+  const int r = h->rank, o = 1 - r;
+  const std::size_t bytes = count * (dtype == 1 ? 4 : 2);
+  if (bytes > tp.scratch[r].bytes) return false;
+  tp.data[r] = data;
+  if (cudaEventRecord(tp.ready[r], stream) != cudaSuccess) return false;
+  tp.barrier();  // both pointers and both ready events are published
+  if (cudaStreamWaitEvent(stream, tp.ready[o]) != cudaSuccess) return false;
+  sum_into<<<1024, 256, 0, stream>>>(tp.data[0], tp.data[1], tp.scratch[r].p, count, dtype);
+  if (cudaEventRecord(tp.summed[r], stream) != cudaSuccess) return false;
+  tp.barrier();  // both ranks have read both inputs
+  if (cudaStreamWaitEvent(stream, tp.summed[o]) != cudaSuccess) return false;
+  if (r == 0) ++tp.calls;
+  return cudaMemcpyAsync(data, tp.scratch[r].p, bytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+}
+
+bool emulated_all_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream_t stream) {
+  auto* h = static_cast<RankHook*>(opaque);
+  Tp2& tp = *h->tp;
+  const int r = h->rank, o = 1 - r;
+  if (part_bytes % 4 != 0) return false;
+  tp.data[r] = data;
+  if (cudaEventRecord(tp.ready[r], stream) != cudaSuccess) return false;
+  tp.barrier();  // both pointers and both ready events are published
+  if (cudaStreamWaitEvent(stream, tp.ready[o]) != cudaSuccess) return false;
+  // The other rank's part, from its buffer into the same place of ours.
+  if (cudaMemcpyAsync(static_cast<unsigned char*>(data) + o * part_bytes,
+                      static_cast<const unsigned char*>(tp.data[o]) + o * part_bytes, part_bytes,
+                      cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+      cudaEventRecord(tp.summed[r], stream) != cudaSuccess)
+    return false;
+  tp.barrier();  // both copies are enqueued
+  if (r == 0) ++tp.gathers;
+  // Neither rank reuses its part before the other has copied it.
+  return cudaStreamWaitEvent(stream, tp.summed[o]) == cudaSuccess;
+}
+// One rank of TP2 with the collectives left out (bench).
+bool no_all_reduce(void*, void*, std::size_t, int, cudaStream_t) { return true; }
+bool no_all_gather(void*, void*, std::size_t, cudaStream_t) { return true; }
+
+// ----------------------------------------------------------- per-rank prefill
+struct RankRows {
+  Buffer hc, pre, ffn_input, ffn_post, ffn_comb, lists, cand, workspace;
+};
+
+MirageV41PrefillAttentionV1 attention_args(const LayerWeights& w, int rank, ChainState& st, const float* rope,
+                                           RankRows& rows, int row0, int p0, int count, void* workspace,
+                                           std::size_t workspace_bytes) {
+  const Kind kind = kind_of(w.layer);
+  MirageV41PrefillAttentionV1 a{};
+  a.layer = w.layer;
+  a.rank = rank;
+  a.position = p0;
+  a.rows = count;
+  a.hc = rows.hc.as<unsigned char>() + static_cast<std::size_t>(row0) * 40960;
+  a.pre = rows.pre.as<float>() + static_cast<std::size_t>(row0) * 4;
+  a.ffn_input = rows.ffn_input.as<unsigned char>() + static_cast<std::size_t>(row0) * 10240;
+  a.ffn_post = rows.ffn_post.as<float>() + static_cast<std::size_t>(row0) * 4;
+  a.ffn_comb = rows.ffn_comb.as<float>() + static_cast<std::size_t>(row0) * 16;
+  a.lists = rows.lists.as<int>() + static_cast<std::size_t>(row0) * 512;
+  a.candidates = rows.cand.as<int>() + static_cast<std::size_t>(row0) * 2048;
+  a.hc_attn_fn = w.hc_attn_fn;
+  a.hc_attn_scale = w.hc_attn_scale;
+  a.hc_attn_base = w.hc_attn_base;
+  a.attn_norm = w.attn_norm;
+  a.wq_a = w.wq_a;
+  a.wq_a_scale = w.wq_a_scale;
+  a.q_norm = w.q_norm;
+  a.wkv = w.wkv;
+  a.wkv_scale = w.wkv_scale;
+  a.kv_norm = w.kv_norm;
+  a.rope = kind.ratio == 0 ? nullptr : rope;
+  a.compressor_wkv = w.comp_wkv;
+  a.compressor_wgate = w.comp_wgate;
+  a.compressor_norm = w.comp_norm;
+  a.index_wk = w.wk;
+  a.index_k_norm = w.k_norm;
+  a.hc_ffn_fn = w.hc_ffn_fn;
+  a.hc_ffn_scale = w.hc_ffn_scale;
+  a.hc_ffn_base = w.hc_ffn_base;
+  a.ffn_norm = w.ffn_norm;
+  a.wq_b = w.wq_b[rank];
+  a.wq_b_scale = w.wq_b_scale[rank];
+  a.attn_sink = w.sink[rank];
+  a.wo_a = w.wo_a8[rank];
+  a.wo_a_scale = w.wo_a_scale[rank];
+  a.wo_b = w.wo_b[rank];
+  a.wo_b_scale = w.wo_b_scale[rank];
+  a.index_wq_b = w.iwq_b[0];  // both halves (the full tensors)
+  a.index_wq_b_scale = w.iwq_b_scale[0];
+  a.weights_proj = w.wproj[0];
+  a.window = st.rings.at(w.layer).p;
+  a.kv_cache = st.kv.p;
+  a.index_cache = st.index.p;
+  a.capacity = st.capacity;
+  a.kv_tail = st.kv_tail.as<float>();
+  a.score_tail = st.score_tail.as<float>();
+  a.workspace = workspace;
+  a.workspace_bytes = workspace_bytes;
+  a.indexer = &test_ops();
+  return a;
+}
+
+// --------------------------------------------------------------- components
+void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick) {
+  cudaStream_t s;
+  CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  d.set_stream(s);
+  const std::vector<int> row_counts = quick ? std::vector<int>{1, 37, 300} : std::vector<int>{1, 37, 300, 4096};
+  const int max_rows = row_counts.back();
+  // gemvx twins vs cuBLAS n = 1 per row.
+  struct Shape {
+    const char* name;
+    int outputs, k, tx;
+    bool w32, y16;
+  };
+  const Shape shapes[] = {{"gemvx compressor fp32 512x5120 Tx32", 512, 5120, 32, true, false},
+                          {"gemvx ratio-1 wkv bf16 512x5120 Tx16", 512, 5120, 16, false, true},
+                          {"gemvx index wk 128x512 Tx32 V16", 128, 512, 0, false, true},
+                          {"gemvx weights_proj 16x5120 Tx32", 16, 5120, 32, false, true},
+                          {"gemvx weights_proj 16x5120 Tx32 (again)", 16, 5120, 32, false, true}};
+  for (const Shape& sh : shapes) {
+    Buffer w(static_cast<std::size_t>(sh.outputs) * sh.k * (sh.w32 ? 4 : 2));
+    Buffer x(static_cast<std::size_t>(max_rows) * sh.k * 2), x32(static_cast<std::size_t>(max_rows) * sh.k * 4);
+    const std::size_t ybytes = static_cast<std::size_t>(max_rows) * sh.outputs * (sh.y16 ? 2 : 4);
+    Buffer y_ref(ybytes), y(ybytes);
+    if (sh.w32) rand_f32(w.p, static_cast<std::size_t>(sh.outputs) * sh.k, 11, -0.05F, 0.05F);
+    else rand_bf16(w.p, static_cast<std::size_t>(sh.outputs) * sh.k, 11, -0.05F, 0.05F);
+    rand_bf16(x.p, static_cast<std::size_t>(max_rows) * sh.k, 12, -2.0F, 2.0F);
+    CK(pf::bf16_to_fp32(x.p, x32.as<float>(), static_cast<long long>(max_rows) * sh.k, s));
+    for (int r = 0; r < max_rows; ++r) {
+      const float alpha = 1.0F, beta = 0.0F;
+      if (sh.w32)
+        CB(cublasGemmEx(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, sh.outputs, 1, sh.k, &alpha, w.p, CUDA_R_32F, sh.k,
+                        x32.as<float>() + static_cast<std::size_t>(r) * sh.k, CUDA_R_32F, sh.k, &beta,
+                        y_ref.as<float>() + static_cast<std::size_t>(r) * sh.outputs, CUDA_R_32F, sh.outputs,
+                        CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+      else if (sh.outputs == 1024)
+        CB(cublasGemmStridedBatchedEx(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, 1024, 1, 4096, &alpha, w.p, CUDA_R_16BF, 4096,
+                                      0, x.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 4096, CUDA_R_16BF, 4096,
+                                      4096, &beta, y_ref.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 1024,
+                                      CUDA_R_16BF, 1024, 1024, 1, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+      else
+        CB(cublasGemmEx(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, sh.outputs, 1, sh.k, &alpha, w.p, CUDA_R_16BF, sh.k,
+                        x.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * sh.k, CUDA_R_16BF, sh.k, &beta,
+                        y_ref.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * sh.outputs, CUDA_R_16BF, sh.outputs,
+                        CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+    }
+    for (int rows : row_counts) {
+      CK(cudaMemsetAsync(y.p, 0xff, ybytes, s));
+      if (sh.tx == 0)
+        CK(pf::gemvx_v16(x.p, sh.k, w.p, y.p, sh.outputs, rows, sh.outputs, sh.k, s));
+      else
+        CK(pf::gemvx(x.p, sh.k, w.p, sh.w32, y.p, sh.outputs, sh.y16, rows, sh.outputs, sh.k, sh.tx, s));
+      CK(cudaStreamSynchronize(s));
+      g.compare(std::string(sh.name) + " rows=" + std::to_string(rows), y.p, y_ref.p,
+                static_cast<std::size_t>(rows) * sh.outputs * (sh.y16 ? 2 : 4), sh.y16 ? 2 : 4);
+    }
+  }
+  // wo_a: the decode's exact call (plugin launch_bf16_grouped_gemv, tokens == 1:
+  // strided-batched n = 1 over the 4 local groups, COMPUTE_32F) per token vs
+  // the twin per group (x rows [4][4096] per token, y [4][1024]).
+  {
+    Buffer w(4ULL * 1024 * 4096 * 2), x(static_cast<std::size_t>(max_rows) * 16384 * 2);
+    const std::size_t ybytes = static_cast<std::size_t>(max_rows) * 4096 * 2;
+    Buffer y_ref(ybytes), y(ybytes);
+    rand_bf16(w.p, 4ULL * 1024 * 4096, 13, -0.03F, 0.03F);
+    rand_bf16(x.p, static_cast<std::size_t>(max_rows) * 16384, 14, -2.0F, 2.0F);
+    for (int r = 0; r < max_rows; ++r)
+      d.grouped_gemv(x.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 16384, w.p,
+                     y_ref.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 4096);
+    for (int rows : row_counts) {
+      CK(cudaMemsetAsync(y.p, 0xff, ybytes, s));
+      for (int gidx = 0; gidx < 4; ++gidx)
+        CK(pf::gemvx(x.as<__nv_bfloat16>() + gidx * 4096, 16384,
+                     w.as<__nv_bfloat16>() + static_cast<std::size_t>(gidx) * 1024 * 4096, false,
+                     y.as<__nv_bfloat16>() + gidx * 1024, 4096, true, rows, 1024, 4096, 32, s));
+      CK(cudaStreamSynchronize(s));
+      g.compare("gemvx wo_a 4 groups vs the decode's batched call rows=" + std::to_string(rows), y.p, y_ref.p,
+                static_cast<std::size_t>(rows) * 4096 * 2);
+    }
+  }
+  // wo_a on its E4M3 storage (S5 pair), staged FP8 in the gemvx tile: vs the
+  // decode's batched cuBLAS call on the BF16 fold (the package's former operand),
+  // and vs V3's decode twin mirage_v41_wo_a_fp8 per row (the C1 node). Scales
+  // cover 2^-127 (UE8M0 0), 255 (NaN) and the normal range.
+  {
+    Buffer w8(4096ULL * 4096), ws(128 * 128), wf(4096ULL * 4096 * 2), x(static_cast<std::size_t>(max_rows) * 16384 * 2);
+    const std::size_t ybytes = static_cast<std::size_t>(max_rows) * 4096 * 2;
+    Buffer y_ref(ybytes), y_dec(ybytes), y(ybytes);
+    rand_fp8(w8.p, 4096ULL * 4096, 15, 2.0F);
+    rand_u8(ws.p, 128 * 128, 16, 100, 140);
+    {
+      std::vector<unsigned char> special(128 * 128);
+      CK(cudaMemcpy(special.data(), ws.p, special.size(), cudaMemcpyDeviceToHost));
+      special[5] = 0;  // 2^-127 (subnormal scale)
+      special[128 * 77 + 3] = 1;
+      special[128 * 100 + 90] = 254;
+      CK(cudaMemcpy(ws.p, special.data(), special.size(), cudaMemcpyHostToDevice));
+      CK(cudaDeviceSynchronize());
+    }
+    fold_wo_a(w8.p, ws.p, wf.p);
+    rand_bf16(x.p, static_cast<std::size_t>(max_rows) * 16384, 17, -2.0F, 2.0F);
+    for (int r = 0; r < max_rows; ++r)
+      d.grouped_gemv(x.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 16384, wf.p,
+                     y_ref.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 4096);
+    const int decode_rows = std::min(max_rows, 300);
+    for (int r = 0; r < decode_rows; ++r)
+      CK(mirage_v41_wo_a_fp8(x.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 16384, w8.p, ws.p,
+                             y_dec.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 4096, s));
+    CK(cudaStreamSynchronize(s));
+    g.compare("decode twin mirage_v41_wo_a_fp8 vs the batched call on the fold (reference sanity)", y_dec.p, y_ref.p,
+              static_cast<std::size_t>(decode_rows) * 4096 * 2);
+    std::vector<int> counts = row_counts;
+    for (int extra : {2, 3, 5, 8, 47, 49}) counts.push_back(extra);
+    for (int rows : counts) {
+      if (rows > max_rows) continue;
+      CK(cudaMemsetAsync(y.p, 0xff, ybytes, s));
+      for (int gidx = 0; gidx < 4; ++gidx)
+        CK(pf::gemvx_fp8(x.as<__nv_bfloat16>() + gidx * 4096, 16384,
+                         w8.as<unsigned char>() + static_cast<std::size_t>(gidx) * 1024 * 4096,
+                         ws.as<unsigned char>() + static_cast<std::size_t>(gidx) * 32 * 128, 128,
+                         y.as<__nv_bfloat16>() + gidx * 1024, 4096, rows, 1024, 4096, s));
+      CK(cudaStreamSynchronize(s));
+      g.compare("gemvx_fp8 wo_a 4 groups vs the decode's batched call on the fold rows=" + std::to_string(rows), y.p,
+                y_ref.p, static_cast<std::size_t>(rows) * 4096 * 2);
+      if (rows <= decode_rows)
+        g.compare("gemvx_fp8 wo_a vs the decode twin mirage_v41_wo_a_fp8 rows=" + std::to_string(rows), y.p,
+                  y_dec.p, static_cast<std::size_t>(rows) * 4096 * 2);
+    }
+    // A NaN block (UE8M0 255): vs the decode twin and vs the former path (the
+    // BF16 fold through the BF16 gemvx tile), whose NaN arithmetic is the same.
+    {
+      std::vector<unsigned char> special(128 * 128);
+      CK(cudaMemcpy(special.data(), ws.p, special.size(), cudaMemcpyDeviceToHost));
+      special[128 * 40 + 7] = 255;
+      CK(cudaMemcpy(ws.p, special.data(), special.size(), cudaMemcpyHostToDevice));
+      CK(cudaDeviceSynchronize());
+      fold_wo_a(w8.p, ws.p, wf.p);
+      const int nan_rows = std::min(max_rows, 37);
+      const std::size_t bytes = static_cast<std::size_t>(nan_rows) * 4096 * 2;
+      for (int r = 0; r < nan_rows; ++r)
+        CK(mirage_v41_wo_a_fp8(x.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 16384, w8.p, ws.p,
+                               y_dec.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 4096, s));
+      for (int gidx = 0; gidx < 4; ++gidx) {
+        CK(pf::gemvx(x.as<__nv_bfloat16>() + gidx * 4096, 16384,
+                     wf.as<__nv_bfloat16>() + static_cast<std::size_t>(gidx) * 1024 * 4096, false,
+                     y_ref.as<__nv_bfloat16>() + gidx * 1024, 4096, true, nan_rows, 1024, 4096, 32, s));
+        CK(pf::gemvx_fp8(x.as<__nv_bfloat16>() + gidx * 4096, 16384,
+                         w8.as<unsigned char>() + static_cast<std::size_t>(gidx) * 1024 * 4096,
+                         ws.as<unsigned char>() + static_cast<std::size_t>(gidx) * 32 * 128, 128,
+                         y.as<__nv_bfloat16>() + gidx * 1024, 4096, nan_rows, 1024, 4096, s));
+      }
+      CK(cudaStreamSynchronize(s));
+      g.compare("gemvx_fp8 wo_a NaN block vs the decode twin", y.p, y_dec.p, bytes);
+      g.compare("gemvx_fp8 wo_a NaN block vs the BF16 fold path", y.p, y_ref.p, bytes);
+    }
+  }
+  // mHC mixes vs launch_mhc per row.
+  {
+    Buffer hc(static_cast<std::size_t>(max_rows) * 40960), fn(24 * 20480 * 4), sc(12), base(96);
+    rand_bf16(hc.p, static_cast<std::size_t>(max_rows) * 20480, 21, -3.0F, 3.0F);
+    rand_f32(fn.p, 24 * 20480, 22, -0.02F, 0.02F);
+    rand_f32(sc.p, 3, 23, 0.3F, 1.2F);
+    rand_f32(base.p, 24, 24, -1.0F, 1.0F);
+    Buffer pre_r(max_rows * 16), post_r(max_rows * 16), comb_r(max_rows * 64), flat(20480 * 4), mixes(96);
+    for (int r = 0; r < max_rows; ++r)
+      d.mhc_mixes(hc.as<unsigned char>() + static_cast<std::size_t>(r) * 40960, fn.as<float>(), sc.as<float>(),
+                  base.as<float>(), flat.as<float>(), mixes.as<float>(), pre_r.as<float>() + r * 4,
+                  post_r.as<float>() + r * 4, comb_r.as<float>() + r * 16, s);
+    Buffer scratch(pf::mhc_scratch_floats(max_rows) * 4), pre(max_rows * 16), post(max_rows * 16),
+        comb(max_rows * 64);
+    for (int rows : row_counts) {
+      CK(cudaMemsetAsync(pre.p, 0xff, pre.bytes, s));
+      CK(pf::mhc_mixes(*k, hc.p, fn.as<float>(), sc.as<float>(), base.as<float>(), scratch.as<float>(), pre.as<float>(),
+                       post.as<float>(), comb.as<float>(), rows, s));
+      CK(cudaStreamSynchronize(s));
+      const std::string tag = " rows=" + std::to_string(rows);
+      g.compare("mHC pre" + tag, pre.p, pre_r.p, static_cast<std::size_t>(rows) * 16, 4);
+      g.compare("mHC post" + tag, post.p, post_r.p, static_cast<std::size_t>(rows) * 16, 4);
+      g.compare("mHC comb" + tag, comb.p, comb_r.p, static_cast<std::size_t>(rows) * 64, 4);
+    }
+  }
+  // RoPE twins vs glue per row (q copy to chunk-major + inverse in place, kv, index heads).
+  {
+    const int rows = std::min(max_rows, 300);
+    const int p0 = 70000;
+    Buffer table = make_rope_table(p0 + rows + 1);
+    for (int use_table = 0; use_table < 2; ++use_table) {
+      const float* t = use_table ? table.as<float>() : nullptr;
+      Buffer q(static_cast<std::size_t>(rows) * 32768), q_ref(static_cast<std::size_t>(rows) * 32768),
+          qc(static_cast<std::size_t>(rows) * 32768);
+      rand_bf16(q.p, static_cast<std::size_t>(rows) * 16384, 31 + use_table, -4.0F, 4.0F);
+      CK(cudaMemcpyAsync(q_ref.p, q.p, q.bytes, cudaMemcpyDeviceToDevice, s));
+      for (int r = 0; r < rows; ++r) d.rope_step(q_ref.as<unsigned char>() + static_cast<std::size_t>(r) * 32768, t, p0 + r, 32, false, s);
+      CK(pf::rope_rows(q.p, 16384, 8192, qc.p, 8192, static_cast<long long>(rows) * 8192, 32, t, p0, 1, rows, false, s));
+      Buffer expected(q.bytes);  // q_ref permuted to [2][rows][16][512]
+      for (int chunk = 0; chunk < 2; ++chunk)
+        CK(cudaMemcpy2DAsync(expected.as<unsigned char>() + static_cast<std::size_t>(chunk) * rows * 16384, 16384,
+                             q_ref.as<unsigned char>() + chunk * 16384, 32768, 16384, rows, cudaMemcpyDeviceToDevice, s));
+      CK(cudaStreamSynchronize(s));
+      g.compare(std::string("RoPE q forward -> chunk-major ") + (use_table ? "table" : "base10000"), qc.p, expected.p,
+                q.bytes);
+      for (int r = 0; r < rows; ++r) d.rope_step(q_ref.as<unsigned char>() + static_cast<std::size_t>(r) * 32768, t, p0 + r, 32, true, s);
+      CK(pf::rope_rows(q.p, 16384, 8192, q.p, 16384, 8192, 32, t, p0, 1, rows, false, s));
+      CK(pf::rope_rows(q.p, 16384, 8192, q.p, 16384, 8192, 32, t, p0, 1, rows, true, s));
+      CK(cudaStreamSynchronize(s));
+      g.compare(std::string("RoPE q forward+inverse in place ") + (use_table ? "table" : "base10000"), q.p, q_ref.p,
+                q.bytes);
+    }
+    Buffer iq(static_cast<std::size_t>(rows) * 4096), iq_ref(static_cast<std::size_t>(rows) * 4096);
+    rand_bf16(iq.p, static_cast<std::size_t>(rows) * 2048, 41, -4.0F, 4.0F);
+    CK(cudaMemcpyAsync(iq_ref.p, iq.p, iq.bytes, cudaMemcpyDeviceToDevice, s));
+    for (int r = 0; r < rows; ++r) d.index_rope_step(iq_ref.as<unsigned char>() + static_cast<std::size_t>(r) * 4096, table.as<float>(), p0 + r, 16, s);
+    CK(pf::index_rope_rows(iq.p, 16, table.as<float>(), p0, 1, rows, s));
+    CK(cudaStreamSynchronize(s));
+    g.compare("index RoPE 16 heads", iq.p, iq_ref.p, iq.bytes);
+  }
+  // Sparse attention twin (two KV bases, per-query length) vs the admitted CSA2
+  // cubin per query and chunk on gathered rows (the decode's list order).
+  {
+    struct SparseCase {
+      int p0, rows, ratio;
+    };
+    const SparseCase cases[] = {{0, 70, 1}, {0, 70, 2}, {3, 40, 1}, {100, 60, 2}, {1001, 50, 2},
+                                {20000, 48, 1}, {20001, 40, 2}, {0, 1, 0}, {5, 130, 0}};
+    for (const SparseCase& sc : cases) {
+      const int ratio = sc.ratio;
+      const int span = sc.rows;  // every span row is a query (no CED rows)
+      const int capacity = ratio == 0 ? 1 : (sc.p0 + span) / ratio + 8;
+      Buffer window((128 + static_cast<std::size_t>(span)) * 1024), kv(static_cast<std::size_t>(capacity) * 1024);
+      Buffer q(static_cast<std::size_t>(span) * 32768), out(q.bytes), ref(q.bytes), sink(128);
+      Buffer lists(static_cast<std::size_t>(span) * 2048), scratch(pf::sparse_scratch_bytes(span));
+      rand_bf16(window.p, (128 + static_cast<std::size_t>(span)) * 512, 81 + sc.p0, -2.0F, 2.0F);
+      rand_bf16(kv.p, static_cast<std::size_t>(capacity) * 512, 82 + sc.p0, -2.0F, 2.0F);
+      rand_bf16(q.p, static_cast<std::size_t>(span) * 16384, 83 + sc.p0, -1.0F, 1.0F);
+      rand_f32(sink.p, 32, 84, -2.0F, 2.0F);
+      // Random ascending compressed lists of min(512, c) rows < c per query.
+      std::vector<int> host_lists(static_cast<std::size_t>(span) * 512, -1);
+      std::mt19937 rng(static_cast<unsigned>(91 + sc.p0 + 7 * ratio));
+      for (int i = 0; i < span && ratio != 0; ++i) {
+        const int c = (sc.p0 + i + 1) / ratio;
+        const int count = std::min(512, c);
+        std::vector<int> pick;
+        if (c <= 512) {
+          for (int j = 0; j < c; ++j) pick.push_back(j);
+        } else {
+          std::vector<char> used(static_cast<std::size_t>(c), 0);
+          while (static_cast<int>(pick.size()) < count) {
+            const int j = static_cast<int>(rng() % static_cast<unsigned>(c));
+            if (!used[j]) {
+              used[j] = 1;
+              pick.push_back(j);
+            }
+          }
+          std::sort(pick.begin(), pick.end());
+        }
+        for (int j = 0; j < count; ++j) host_lists[static_cast<std::size_t>(i) * 512 + j] = pick[j];
+      }
+      CK(cudaMemcpy(lists.p, host_lists.data(), lists.bytes, cudaMemcpyHostToDevice));
+      CK(cudaDeviceSynchronize());  // the upload lands before the non-blocking stream reads it
+      pf::SparseArgs sa{};
+      sa.p0 = sc.p0;
+      sa.rows = span;
+      sa.window_position0 = sc.p0;
+      sa.ratio = ratio;
+      sa.window = window.p;
+      sa.kv_cache = ratio == 0 ? nullptr : kv.p;
+      sa.capacity = ratio == 0 ? 0 : capacity;
+      sa.lists = ratio == 0 ? nullptr : lists.as<int>();
+      sa.q = q.p;
+      sa.sink = sink.as<float>();
+      sa.out = out.p;
+      sa.indices = scratch.as<int>();
+      CK(pf::sparse_attention(*k, sa, s));
+      // Reference: the decode's rows gathered in list order, the cubin per query and chunk.
+      Buffer combined(641 * 1024), list_ref(641 * 4);
+      for (int i = 0; i < span; ++i) {
+        const int p = sc.p0 + i;
+        const int window_n = p == 0 ? 1 : 128;
+        const int compressed = ratio == 0 ? 0 : std::min(512, (p + 1) / ratio);
+        const int width = window_n + compressed;
+        std::vector<int> idx(static_cast<std::size_t>(width), -1);
+        std::vector<const void*> src(static_cast<std::size_t>(width), nullptr);
+        for (int e = 0; e < width; ++e) {
+          if (e < window_n) {
+            const int qpos = p == 0 ? 0 : p - 127 + e;
+            if (qpos < 0) continue;
+            const std::size_t row = qpos >= sc.p0 ? 128 + static_cast<std::size_t>(qpos - sc.p0)
+                                                  : static_cast<std::size_t>(qpos % 128);
+            src[e] = window.as<unsigned char>() + row * 1024;
+          } else {
+            const int key = host_lists[static_cast<std::size_t>(i) * 512 + (e - window_n)];
+            src[e] = kv.as<unsigned char>() + static_cast<std::size_t>(key) * 1024;
+          }
+          idx[e] = e;
+        }
+        for (int e = 0; e < width; ++e)
+          if (src[e] != nullptr)
+            CK(cudaMemcpyAsync(combined.as<unsigned char>() + static_cast<std::size_t>(e) * 1024, src[e], 1024,
+                               cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(list_ref.p, idx.data(), static_cast<std::size_t>(width) * 4, cudaMemcpyHostToDevice, s));
+        for (int chunk = 0; chunk < 2; ++chunk) {
+          const std::size_t offset = (static_cast<std::size_t>(chunk) * span + i) * 16384;
+          d.csa2_step(q.as<unsigned char>() + offset, combined.p, sink.as<float>() + chunk * 16, list_ref.as<int>(),
+                      ref.as<unsigned char>() + offset, width, width, s);
+        }
+        CK(cudaStreamSynchronize(s));
+      }
+      g.compare("sparse twin vs CSA2 cubin p0=" + std::to_string(sc.p0) + " rows=" + std::to_string(span) +
+                    " ratio=" + std::to_string(ratio),
+                out.p, ref.p, out.bytes);
+    }
+  }
+  // Final rows (verify spans) vs the decode's final_norm node per row: glue
+  // hc_pre (tokens == 1) then rmsnorm in place (one 512-thread CTA), w = 1..8.
+  {
+    Buffer hc(8 * 40960), pre(8 * 16), weight(5120 * 2), out(8 * 10240), ref(8 * 10240);
+    rand_bf16(hc.p, 8 * 20480, 61, -3.0F, 3.0F);
+    rand_f32(pre.p, 8 * 4, 62, 0.0F, 1.0F);
+    rand_bf16(weight.p, 5120, 63, 0.5F, 1.5F);
+    for (int r = 0; r < 8; ++r) {
+      void* row = ref.as<unsigned char>() + static_cast<std::size_t>(r) * 10240;
+      d.pre(hc.as<unsigned char>() + static_cast<std::size_t>(r) * 40960, pre.as<float>() + r * 4, row, s);
+      d.norm(row, weight.p, row, 5120, s);
+    }
+    for (int w = 1; w <= 8; ++w) {
+      CK(cudaMemsetAsync(out.p, 0xff, out.bytes, s));
+      CK(mirage_v41_prefill_final_rows(k, hc.p, pre.as<float>(), weight.p, out.p, w, s));
+      CK(cudaStreamSynchronize(s));
+      g.compare("final rows vs the decode final_norm node w=" + std::to_string(w), out.p, ref.p,
+                static_cast<std::size_t>(w) * 10240);
+    }
+  }
+  // hc_post in place vs the glue kernel per row.
+  {
+    const int rows = std::min(max_rows, 300);
+    Buffer hc(static_cast<std::size_t>(rows) * 40960), hc_ref(static_cast<std::size_t>(rows) * 40960),
+        branch(static_cast<std::size_t>(rows) * 10240), post(rows * 16), comb(rows * 64), out(hc.bytes);
+    rand_bf16(hc.p, static_cast<std::size_t>(rows) * 20480, 51, -3.0F, 3.0F);
+    rand_bf16(branch.p, static_cast<std::size_t>(rows) * 5120, 52, -3.0F, 3.0F);
+    rand_f32(post.p, rows * 4, 54, 0.0F, 2.0F);
+    rand_f32(comb.p, rows * 16, 55, 0.0F, 1.0F);
+    CK(cudaMemcpyAsync(hc_ref.p, hc.p, hc.bytes, cudaMemcpyDeviceToDevice, s));
+    for (int r = 0; r < rows; ++r) {
+      CUdeviceptr res = reinterpret_cast<CUdeviceptr>(hc_ref.as<unsigned char>() + static_cast<std::size_t>(r) * 40960),
+                  po = reinterpret_cast<CUdeviceptr>(post.as<float>() + r * 4),
+                  co = reinterpret_cast<CUdeviceptr>(comb.as<float>() + r * 16),
+                  o = reinterpret_cast<CUdeviceptr>(out.as<unsigned char>() + static_cast<std::size_t>(r) * 40960),
+                  v = reinterpret_cast<CUdeviceptr>(branch.as<unsigned char>() + static_cast<std::size_t>(r) * 10240);
+      d.launch(d.hc_post, dim3(80, 1), dim3(256), 0, s, {&v, &res, &po, &co, &o});
+    }
+    CK(pf::hc_post_inplace(branch.p, hc_ref.p, post.as<float>(), comb.as<float>(), rows, s));
+    CK(cudaStreamSynchronize(s));
+    g.compare("hc_post in place", hc_ref.p, out.p, hc.bytes);
+  }
+  // Admitted cubins at M rows vs the decode's M = 1 launches (row invariance):
+  // FP8 GEMMs (M = 1 twin) and act_quant.
+  {
+    struct G {
+      const char* name;
+      CUfunction f;
+      int n, kk;
+    };
+    const G gemms[] = {{"q_a", k->gemm_q_a, 1280, 5120}, {"q_b", k->gemm_q_b, 16384, 1280},
+                       {"kv", k->gemm_kv, 512, 5120}, {"wo_b", k->gemm_wo_b, 5120, 4096},
+                       {"index_q", k->gemm_index_q, 2048, 1280}};
+    const int rows = std::min(max_rows, 300);
+    for (const G& gm : gemms) {
+      Buffer a(static_cast<std::size_t>(rows) * gm.kk), as(static_cast<std::size_t>(rows) * gm.kk / 32),
+          b(static_cast<std::size_t>(gm.n) * gm.kk), bs(static_cast<std::size_t>(gm.n / 32) * (gm.kk / 32)),
+          c(static_cast<std::size_t>(rows) * gm.n * 2), c_ref(static_cast<std::size_t>(rows) * gm.n * 2);
+      rand_fp8(a.p, a.bytes, 61, 448.0F);
+      rand_u8(as.p, as.bytes, 62, 110, 130);
+      rand_fp8(b.p, b.bytes, 63, 448.0F);
+      rand_u8(bs.p, bs.bytes, 64, 110, 125);
+      for (int r = 0; r < rows; ++r)
+        d.fp8(a.as<unsigned char>() + static_cast<std::size_t>(r) * gm.kk, b.p,
+              c_ref.as<unsigned char>() + static_cast<std::size_t>(r) * gm.n * 2,
+              as.as<unsigned char>() + static_cast<std::size_t>(r) * gm.kk / 32, bs.p, gm.n, gm.kk, s);
+      CK(pf::fp8_gemm(gm.f, a.p, b.p, c.p, as.p, bs.p, gm.n / 128, rows, s));
+      CK(cudaStreamSynchronize(s));
+      g.compare(std::string("fp8 cubin ") + gm.name + " rows=" + std::to_string(rows) + " vs M=1 twin per row", c.p,
+                c_ref.p, c.bytes);
+      // The M-row twin (prefill_fp8_gemm_v41.cu) vs the cubin at M rows, plain
+      // and (q_b) written chunk-major; scales include 0x00 / 0xff / extremes.
+      Buffer scratch(pf::fp8_gemm_scratch_bytes(rows, gm.kk)), c_twin(c.bytes);
+      for (int variant = 0; variant < 2; ++variant) {
+        if (variant == 1) {
+          rand_u8(as.p, as.bytes, 65, 0, 255);
+          rand_u8(bs.p, bs.bytes, 66, 100, 140);
+          CK(pf::fp8_gemm(gm.f, a.p, b.p, c.p, as.p, bs.p, gm.n / 128, rows, s));
+        }
+        CK(cudaMemsetAsync(c_twin.p, 0x5a, c_twin.bytes, s));
+        CK(pf::fp8_gemm_rows(a.p, as.p, b.p, bs.p, c_twin.p, gm.n, gm.n, 0, rows, gm.n, gm.kk, scratch.p, s));
+        CK(cudaStreamSynchronize(s));
+        g.compare(std::string("fp8 twin ") + gm.name + (variant ? " (special scales)" : "") + " rows=" +
+                      std::to_string(rows) + " vs cubin",
+                  c_twin.p, c.p, c.bytes);
+        // Small M (rows <= 16: the split-chain schedule) and its edge, vs the
+        // cubin's rows (row-invariant, checked above against the M = 1 twin).
+        for (int small : {1, 2, 3, 5, 8, 15, 16, 17}) {
+          if (small > rows) continue;
+          const std::size_t bytes = static_cast<std::size_t>(small) * gm.n * 2;
+          CK(cudaMemsetAsync(c_twin.p, 0x5a, c_twin.bytes, s));
+          CK(pf::fp8_gemm_rows(a.p, as.p, b.p, bs.p, c_twin.p, gm.n, gm.n, 0, small, gm.n, gm.kk, scratch.p, s));
+          CK(cudaStreamSynchronize(s));
+          g.compare(std::string("fp8 twin ") + gm.name + (variant ? " (special scales)" : "") + " small rows=" +
+                        std::to_string(small) + " vs cubin",
+                    c_twin.p, c.p, bytes);
+          if (gm.n == 16384) {  // chunk-major at small M
+            Buffer chunked(bytes), expected(bytes);
+            CK(pf::fp8_gemm_rows(a.p, as.p, b.p, bs.p, chunked.p, 8192, 8192, static_cast<long long>(small) * 8192,
+                                 small, gm.n, gm.kk, scratch.p, s));
+            for (int chunk = 0; chunk < 2; ++chunk)
+              CK(cudaMemcpy2DAsync(expected.as<unsigned char>() + static_cast<std::size_t>(chunk) * small * 16384,
+                                   16384, c.as<unsigned char>() + chunk * 16384, 32768, 16384, small,
+                                   cudaMemcpyDeviceToDevice, s));
+            CK(cudaStreamSynchronize(s));
+            g.compare(std::string("fp8 twin q_b chunk-major small rows=") + std::to_string(small) +
+                          (variant ? " (special scales)" : ""),
+                      chunked.p, expected.p, bytes);
+          }
+        }
+        if (gm.n == 16384) {
+          Buffer chunked(c.bytes), expected(c.bytes);
+          CK(pf::fp8_gemm_rows(a.p, as.p, b.p, bs.p, chunked.p, 8192, 8192, static_cast<long long>(rows) * 8192, rows,
+                               gm.n, gm.kk, scratch.p, s));
+          for (int chunk = 0; chunk < 2; ++chunk)
+            CK(cudaMemcpy2DAsync(expected.as<unsigned char>() + static_cast<std::size_t>(chunk) * rows * 16384, 16384,
+                                 c.as<unsigned char>() + chunk * 16384, 32768, 16384, rows, cudaMemcpyDeviceToDevice, s));
+          CK(cudaStreamSynchronize(s));
+          g.compare(std::string("fp8 twin q_b chunk-major") + (variant ? " (special scales)" : ""), chunked.p,
+                    expected.p, c.bytes);
+        }
+      }
+    }
+    Buffer x(static_cast<std::size_t>(rows) * 10240), q8(static_cast<std::size_t>(rows) * 5120),
+        qs(static_cast<std::size_t>(rows) * 160), q8r(static_cast<std::size_t>(rows) * 5120),
+        qsr(static_cast<std::size_t>(rows) * 160);
+    rand_bf16(x.p, static_cast<std::size_t>(rows) * 5120, 71, -30.0F, 30.0F);
+    for (int r = 0; r < rows; ++r)
+      d.quant(d.act_hidden, x.as<unsigned char>() + static_cast<std::size_t>(r) * 10240,
+              q8r.as<unsigned char>() + static_cast<std::size_t>(r) * 5120,
+              qsr.as<unsigned char>() + static_cast<std::size_t>(r) * 160, 160, s);
+    CK(pf::act_quant(k->act_hidden, x.p, q8.p, qs.p, 160, rows, s));
+    CK(cudaStreamSynchronize(s));
+    g.compare("act_quant hidden rows vs per row (fp8)", q8.p, q8r.p, q8.bytes, 1);
+    g.compare("act_quant hidden rows vs per row (scale)", qs.p, qsr.p, qs.bytes, 1);
+  }
+  CK(cudaStreamDestroy(s));
+}
+
+std::map<std::string, std::vector<unsigned char>> snapshot(const ChainState& st) {
+  std::map<std::string, std::vector<unsigned char>> out;
+  for (auto& [layer, ring] : st.rings) out["ring" + std::to_string(layer)] = download(ring.p, ring.bytes);
+  if (st.capacity > 0) {
+    out["kv"] = download(st.kv.p, st.kv.bytes);
+    out["index"] = download(st.index.p, st.index.bytes);
+    out["kv_tail"] = download(st.kv_tail.p, st.kv_tail.bytes);
+    out["score_tail"] = download(st.score_tail.p, st.score_tail.bytes);
+    out["topk"] = download(st.topk.p, st.topk.bytes);
+    out["cand"] = download(st.cand.p, st.cand.bytes);
+  }
+  return out;
+}
+
+std::size_t diff_bytes(const std::vector<unsigned char>& a, const unsigned char* b, std::size_t n, std::size_t* first) {
+  std::size_t bad = 0;
+  *first = n;
+  for (std::size_t i = 0; i < n; ++i)
+    if (a[i] != b[i]) {
+      if (bad == 0) *first = i;
+      ++bad;
+    }
+  return bad;
+}
+
+// ------------------------------------------------ anchor: the central Plugin
+// The composed decode step (decode_step) against the real Plugin C1 path
+// (resident_plugin(): attention + ffn_prepare nodes, both rank halves) inside
+// its position limits: every output and every state byte after the steps.
+namespace plugin_anchor {
+using mirage::ResidentNodeDescriptorV1;
+using mirage::ResidentOperandDescriptorV1;
+using mirage::RuntimeTensorDescriptorV1;
+using mirage::ScalarType;
+
+template <class T>
+T view(ScalarType dt, std::size_t element, std::initializer_list<std::int64_t> shape) {
+  T v{};
+  v.dtype = dt;
+  v.rank = static_cast<std::uint32_t>(shape.size());
+  std::size_t count = 1;
+  int i = 0;
+  for (std::int64_t d : shape) {
+    v.shape[i++] = d;
+    count *= static_cast<std::size_t>(d);
+  }
+  std::int64_t stride = 1;
+  for (int j = static_cast<int>(shape.size()) - 1; j >= 0; --j) {
+    v.element_strides[j] = stride;
+    stride *= v.shape[j];
+  }
+  v.bytes = count * element;
+  return v;
+}
+RuntimeTensorDescriptorV1 tensor(const char* id, ScalarType dt, std::size_t element,
+                                 std::initializer_list<std::int64_t> shape) {
+  auto v = view<RuntimeTensorDescriptorV1>(dt, element, shape);
+  v.buffer_id = id;
+  return v;
+}
+ResidentOperandDescriptorV1 operand(ScalarType dt, std::size_t element, std::initializer_list<std::int64_t> shape) {
+  auto v = view<ResidentOperandDescriptorV1>(dt, element, shape);
+  v.view_id = "anchor";
+  v.offset = 0;
+  return v;
+}
+
+struct Node {
+  std::string op, kernel;
+  std::vector<RuntimeTensorDescriptorV1> inputs, outputs, states;
+  std::vector<ResidentOperandDescriptorV1> operands;
+  std::vector<const void*> operand_ptrs;
+  std::vector<void*> state_ptrs;
+  ResidentNodeDescriptorV1 desc{};
+  void finish(std::size_t workspace) {
+    desc.operation_id = op.c_str();
+    desc.kernel_id = kernel.c_str();
+    desc.target_sm = "sm_121";
+    desc.workspace_bytes = workspace;
+    desc.workspace_alignment = 256;
+    desc.inputs = inputs.data();
+    desc.input_count = inputs.size();
+    desc.outputs = outputs.data();
+    desc.output_count = outputs.size();
+    desc.mutable_state = states.empty() ? nullptr : states.data();
+    desc.mutable_state_count = states.size();
+    desc.resident_operands = operands.data();
+    desc.resident_operand_count = operands.size();
+  }
+};
+
+constexpr ScalarType F32 = ScalarType::fp32, B16 = ScalarType::bf16, F8 = ScalarType::fp8_e4m3, U8 = ScalarType::uint8,
+                     I32 = ScalarType::int32;
+
+void attention_node(Node& n, const LayerWeights& w, ChainState& st, const float* rope, int state_rows) {
+  const Kind kind = kind_of(w.layer);
+  const int layer = w.layer;
+  n.op = "layer." + std::to_string(layer) + ".attention";
+  const bool full = kind.kv_source, reindex = kind.uses_candidates, reuse = kind.ratio != 0 && !kind.index_source;
+  n.kernel = kind.ratio == 0 ? "deepseek_v41.attention.window.tp2_h16x2.v1"
+             : full          ? "deepseek_v41.attention.full.tp2_h16x2.v1"
+             : reindex       ? "deepseek_v41.attention.reindex.tp2_h16x2.v1"
+                             : "deepseek_v41.attention.reuse.tp2_h16x2.v1";
+  n.inputs = {tensor("hc", B16, 2, {1, 4, 5120}), tensor("pre", F32, 4, {1, 4})};
+  n.outputs = {tensor("out", B16, 2, {1, 4, 5120}), tensor("pre_out", F32, 4, {1, 4})};
+  auto add = [&](const void* p, ResidentOperandDescriptorV1 d) {
+    n.operands.push_back(d);
+    n.operand_ptrs.push_back(p);
+  };
+  add(w.hc_attn_fn, operand(F32, 4, {24, 20480}));
+  add(w.hc_attn_scale, operand(F32, 4, {3}));
+  add(w.hc_attn_base, operand(F32, 4, {24}));
+  add(w.attn_norm, operand(B16, 2, {5120}));
+  add(w.wq_a, operand(F8, 1, {1280, 5120}));
+  add(w.wq_a_scale, operand(U8, 1, {40, 160}));
+  add(w.q_norm, operand(B16, 2, {1280}));
+  for (int r = 0; r < 2; ++r) {
+    add(w.wq_b[r], operand(F8, 1, {16384, 1280}));
+    add(w.wq_b_scale[r], operand(U8, 1, {512, 40}));
+  }
+  add(w.wkv, operand(F8, 1, {512, 5120}));
+  add(w.wkv_scale, operand(U8, 1, {16, 160}));
+  add(w.kv_norm, operand(B16, 2, {512}));
+  add(w.sink[0], operand(F32, 4, {32}));
+  add(w.sink[1], operand(F32, 4, {32}));
+  add(w.wo_a[0], operand(B16, 2, {4096, 4096}));
+  add(w.wo_a[1], operand(B16, 2, {4096, 4096}));
+  for (int r = 0; r < 2; ++r) {
+    add(w.wo_b[r], operand(F8, 1, {5120, 4096}));
+    add(w.wo_b_scale[r], operand(U8, 1, {160, 128}));
+  }
+  const std::int64_t rope_rows = static_cast<std::int64_t>(state_rows) * (kind.ratio == 1 ? 1 : 2);
+  auto index_operands = [&] {
+    for (int r = 0; r < 2; ++r) {
+      add(w.iwq_b[r], operand(F8, 1, {2048, 1280}));
+      add(w.iwq_b_scale[r], operand(U8, 1, {64, 40}));
+    }
+    add(w.wproj[0], operand(B16, 2, {16, 5120}));
+    add(w.wproj[1], operand(B16, 2, {16, 5120}));
+  };
+  if (full && kind.ratio == 2) {
+    add(w.comp_norm, operand(B16, 2, {512}));
+    add(w.comp_wkv, operand(F32, 4, {512, 5120}));
+    add(w.comp_wgate, operand(F32, 4, {512, 5120}));
+    index_operands();
+    add(w.wk, operand(B16, 2, {128, 512}));
+    add(w.k_norm, operand(B16, 2, {128}));
+    add(rope, operand(F32, 4, {rope_rows, 32, 2}));
+  } else if (full) {
+    add(w.comp_norm, operand(B16, 2, {512}));
+    add(w.comp_wkv, operand(B16, 2, {512, 5120}));
+    index_operands();
+    add(w.wk, operand(B16, 2, {128, 512}));
+    add(w.k_norm, operand(B16, 2, {128}));
+    add(rope, operand(F32, 4, {rope_rows, 32, 2}));
+  } else if (reindex) {
+    index_operands();
+    add(rope, operand(F32, 4, {rope_rows, 32, 2}));
+  } else if (reuse) {
+    add(rope, operand(F32, 4, {rope_rows, 32, 2}));
+  }
+  auto state = [&](void* p, RuntimeTensorDescriptorV1 d) {
+    n.states.push_back(d);
+    n.state_ptrs.push_back(p);
+  };
+  state(st.rings.at(layer).p, tensor("ring", B16, 2, {128, 512}));
+  if (kind.ratio != 0) state(st.kv.p, tensor("kv", B16, 2, {state_rows, 512}));
+  if (full && kind.ratio == 2) {
+    state(st.index.p, tensor("index", B16, 2, {state_rows, 128}));
+    state(st.kv_tail.p, tensor("kv_tail", F32, 4, {2, 512}));
+    state(st.score_tail.p, tensor("score_tail", F32, 4, {2, 512}));
+    state(st.topk.p, tensor("topk", I32, 4, {1, 512}));
+  } else if (full) {
+    state(st.index.p, tensor("index", B16, 2, {state_rows, 128}));
+    state(st.topk.p, tensor("topk", I32, 4, {1, 512}));
+    state(st.cand.p, tensor("cand", U8, 1, {1, state_rows}));
+  } else if (reindex) {
+    state(st.topk.p, tensor("topk", I32, 4, {1, 512}));
+    state(st.index.p, tensor("index", B16, 2, {state_rows, 128}));
+    state(st.cand.p, tensor("cand", U8, 1, {1, state_rows}));
+  } else if (reuse) {
+    state(st.topk.p, tensor("topk", I32, 4, {1, 512}));
+  }
+  n.finish(5U * 1024U * 1024U);
+}
+
+void ffn_node(Node& n, const LayerWeights& w) {
+  n.op = "layer." + std::to_string(w.layer) + ".ffn_prepare";
+  n.kernel = "deepseek_v41.ffn_prepare.v1";
+  n.inputs = {tensor("residual", B16, 2, {1, 4, 5120}), tensor("attn_pre", F32, 4, {1, 4})};
+  n.outputs = {tensor("ffn_input", B16, 2, {1, 5120}), tensor("next_pre", F32, 4, {1, 4}),
+               tensor("post", F32, 4, {1, 4}), tensor("comb", F32, 4, {1, 4, 4})};
+  n.operands = {operand(F32, 4, {24, 20480}), operand(F32, 4, {3}), operand(F32, 4, {24}), operand(B16, 2, {5120})};
+  n.operand_ptrs = {w.hc_ffn_fn, w.hc_ffn_scale, w.hc_ffn_base, w.ffn_norm};
+  n.finish(5U * 1024U * 1024U);
+}
+
+void run(Gates& g, Decode& d, const std::vector<int>& chain, int p0, int steps, std::uint64_t seed) {
+  const int ratio = kind_of(chain.front()).ratio;
+  const int state_rows = 1024;
+  std::printf("-- anchor chain [");
+  for (int l : chain) std::printf(" %d", l);
+  std::printf(" ] p0=%d steps=%d (Plugin C1)\n", p0, steps);
+  std::fflush(stdout);
+  std::vector<LayerWeights> weights;
+  for (int l : chain) weights.push_back(make_weights(l, seed + l));
+  Buffer rope = make_rope_table(state_rows * 2);
+  ChainState initial;
+  initial.init(chain, ratio == 0 ? 0 : state_rows, seed);
+  std::map<int, Buffer> hc_in, pre_in;
+  for (int l : chain) {
+    hc_in[l] = Buffer(static_cast<std::size_t>(steps) * 40960);
+    pre_in[l] = Buffer(static_cast<std::size_t>(steps) * 16);
+    rand_bf16(hc_in[l].p, static_cast<std::size_t>(steps) * 20480, seed * 101 + l, -1.0F, 1.0F);
+    rand_f32(pre_in[l].p, static_cast<std::size_t>(steps) * 4, seed * 103 + l, 0.1F, 0.9F);
+  }
+  ChainState ref, plug;
+  ref.copy_from(initial);
+  plug.copy_from(initial);
+  std::vector<std::unique_ptr<Node>> nodes;
+  for (std::size_t li = 0; li < chain.size(); ++li) {
+    nodes.push_back(std::make_unique<Node>());
+    attention_node(*nodes.back(), weights[li], plug, rope.as<float>(), state_rows);
+    nodes.push_back(std::make_unique<Node>());
+    ffn_node(*nodes.back(), weights[li]);
+  }
+  std::vector<const ResidentNodeDescriptorV1*> descs;
+  for (auto& n : nodes) descs.push_back(&n->desc);
+  CUcontext context{};
+  CK(cuCtxGetCurrent(&context));
+  mirage::backends::deepseek_v41_ffn::ActivationInput act{};
+  act.expected_context = context;
+  static int owner_token = 0;
+  act.context_owner = std::shared_ptr<const void>(&owner_token, [](const void*) {});
+  const auto& plugin = mirage::backends::deepseek_v41_ffn::resident_plugin();
+  const char* reason = nullptr;
+  void* instance = plugin.create(&act, descs.data(), descs.size(), &reason);
+  if (instance == nullptr) throw std::runtime_error(std::string("plugin create: ") + (reason ? reason : "?"));
+  cudaStream_t s;
+  CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  Buffer workspace(5U * 1024U * 1024U);
+  Buffer p_out(40960), p_pre(16), p_ffn(10240), p_next(16), p_post(16), p_comb(64);
+  Buffer r_out(40960), r_next(16), r_post(16), r_comb(64), r_ffn(10240);
+  Buffer lists(static_cast<std::size_t>(steps) * 2048), cand(static_cast<std::size_t>(steps) * 8192);
+  const MirageV41IndexerOps& ops = test_ops();
+  DecodeScratch t(state_rows + 16, ops);
+  std::size_t bad = 0, total = 0;
+  std::string first_bad;
+  auto cmp = [&](const std::string& name, const void* a, const void* b, std::size_t bytes) {
+    const auto x = download(a, bytes), y = download(b, bytes);
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < bytes; ++i) n += x[i] != y[i];
+    if (n != 0 && first_bad.empty()) first_bad = name + " (" + std::to_string(n) + " bytes)";
+    bad += n;
+    total += bytes;
+  };
+  for (int i = 0; i < steps; ++i) {
+    const int p = p0 + i;
+    for (std::size_t li = 0; li < chain.size(); ++li) {
+      const int l = chain[li];
+      const void* hc = hc_in[l].as<unsigned char>() + static_cast<std::size_t>(i) * 40960;
+      const float* pre = pre_in[l].as<float>() + i * 4;
+      Node& an = *nodes[li * 2];
+      Node& fnode = *nodes[li * 2 + 1];
+      std::array<const void*, 2> a_in{hc, pre};
+      std::array<void*, 2> a_out{p_out.p, p_pre.p};
+      mirage::ResidentLaunchV1 la{};
+      la.descriptor = &an.desc;
+      la.inputs = a_in.data();
+      la.outputs = a_out.data();
+      la.mutable_state = an.state_ptrs.data();
+      la.resident_operands = an.operand_ptrs.data();
+      la.workspace = workspace.p;
+      la.tokens = 1;
+      la.position = static_cast<std::uint64_t>(p);
+      la.stream = s;
+      const std::int32_t sa = plugin.launch(instance, &la);
+      if (sa != 0)
+        throw std::runtime_error("plugin attention launch status " + std::to_string(sa) + " layer " +
+                                 std::to_string(l) + " p " + std::to_string(p));
+      std::array<const void*, 2> f_in{p_out.p, p_pre.p};
+      std::array<void*, 4> f_out{p_ffn.p, p_next.p, p_post.p, p_comb.p};
+      mirage::ResidentLaunchV1 lf{};
+      lf.descriptor = &fnode.desc;
+      lf.inputs = f_in.data();
+      lf.outputs = f_out.data();
+      lf.mutable_state = nullptr;
+      lf.resident_operands = fnode.operand_ptrs.data();
+      lf.workspace = workspace.p;
+      lf.tokens = 1;
+      lf.position = static_cast<std::uint64_t>(p);
+      lf.stream = s;
+      const std::int32_t sf = plugin.launch(instance, &lf);
+      if (sf != 0) throw std::runtime_error("plugin ffn_prepare launch status " + std::to_string(sf));
+      StepIO io{};
+      io.hc_in = hc;
+      io.pre_in = pre;
+      io.residual = r_out.p;
+      io.next_pre = r_next.as<float>();
+      io.ffn_post = r_post.as<float>();
+      io.ffn_comb = r_comb.as<float>();
+      io.ffn_input = r_ffn.p;
+      io.list = lists.as<int>() + static_cast<std::size_t>(i) * 512;
+      io.cand = cand.as<int>() + static_cast<std::size_t>(i) * 2048;
+      decode_step(d, weights[li], ref, rope.as<float>(), p, io, t, ops, s);
+      CK(cudaStreamSynchronize(s));
+      const std::string tag = "layer " + std::to_string(l) + " p " + std::to_string(p) + " ";
+      cmp(tag + "residual", p_out.p, r_out.p, 40960);
+      cmp(tag + "next pre", p_next.p, r_next.p, 16);
+      cmp(tag + "ffn post", p_post.p, r_post.p, 16);
+      cmp(tag + "ffn comb", p_comb.p, r_comb.p, 64);
+      cmp(tag + "ffn input", p_ffn.p, r_ffn.p, 10240);
+    }
+  }
+  const auto a = snapshot(plug), b = snapshot(ref);
+  for (auto& [name, bytes] : a) {
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < bytes.size(); ++i) n += bytes[i] != b.at(name)[i];
+    if (n != 0 && first_bad.empty()) first_bad = "state " + name + " (" + std::to_string(n) + " bytes)";
+    bad += n;
+    total += bytes.size();
+  }
+  std::string label = "anchor Plugin C1 == composed decode, chain [";
+  for (int l : chain) label += " " + std::to_string(l);
+  label += " ] p0=" + std::to_string(p0) + " steps=" + std::to_string(steps) + " (outputs + states)";
+  g.record(label, bad, total, first_bad.empty() ? "" : "(first: " + first_bad + ")");
+  plugin.destroy(instance);
+  CK(cudaStreamDestroy(s));
+}
+}  // namespace plugin_anchor
+
+// ----------------------------------------------------------------- layer gate
+struct Case {
+  std::vector<int> chain;
+  int p0;
+  std::vector<int> row_counts;  // prefix lengths compared (each a fresh run from the initial state)
+  std::vector<int> split;       // extra run: spans of these sizes (sum = max rows); empty: none
+  // extra run (V8 CED row classes): one span of max rows, per chain layer
+  // {project_rows, window_end}; only the full rows' outputs are defined.
+  std::vector<std::array<int, 2>> ced;
+};
+
+struct Recorded {
+  // per layer of the chain, per step: outputs; per step lists / candidates (index sources)
+  std::map<int, std::vector<unsigned char>> residual, next_pre, ffn_post, ffn_comb, ffn_input, lists, cand;
+  // state snapshots after n steps
+  std::map<int, std::map<std::string, std::vector<unsigned char>>> states;
+};
+
+void run_case(Gates& g, const MirageV41Prefill* k, Decode& d, const Case& c, std::uint64_t seed) {
+  const int max_rows = *std::max_element(c.row_counts.begin(), c.row_counts.end());
+  const int ratio = kind_of(c.chain.front()).ratio;
+  const int positions = c.p0 + max_rows + 2;
+  const int capacity = ratio == 0 ? 0 : positions / ratio + 8;
+  std::printf("-- chain [");
+  for (int l : c.chain) std::printf(" %d", l);
+  std::printf(" ] p0=%d rows<=%d\n", c.p0, max_rows);
+  std::fflush(stdout);
+  std::vector<LayerWeights> weights;
+  for (int l : c.chain) weights.push_back(make_weights(l, seed + l));
+  Buffer rope = make_rope_table(positions + 1);
+  ChainState initial;
+  initial.init(c.chain, capacity, seed);
+  // Inputs per layer: hc rows and pre-mix rows.
+  std::map<int, Buffer> hc_in, pre_in;
+  for (int l : c.chain) {
+    hc_in[l] = Buffer(static_cast<std::size_t>(max_rows) * 40960);
+    pre_in[l] = Buffer(static_cast<std::size_t>(max_rows) * 16);
+    rand_bf16(hc_in[l].p, static_cast<std::size_t>(max_rows) * 20480, seed * 101 + l, -1.0F, 1.0F);
+    rand_f32(pre_in[l].p, static_cast<std::size_t>(max_rows) * 4, seed * 103 + l, 0.1F, 0.9F);
+  }
+  const MirageV41IndexerOps& ops = test_ops();
+  // ---- the decode: max_rows steps, recording outputs and snapshots.
+  Recorded rec;
+  {
+    ChainState st;
+    st.copy_from(initial);
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    DecodeScratch t(capacity + 16, ops);
+    Buffer residual(40960), next_pre(16), ffn_post(16), ffn_comb(64), ffn_input(10240);
+    Buffer lists(static_cast<std::size_t>(max_rows) * 2048), cand(static_cast<std::size_t>(max_rows) * 8192);
+    CK(cudaMemsetAsync(lists.p, 0xff, lists.bytes, s));
+    CK(cudaMemsetAsync(cand.p, 0xff, cand.bytes, s));
+    // The list / candidate rows each index source leaves for its position (the
+    // shared rows are overwritten by the next source of the chain).
+    std::map<int, Buffer> layer_lists, layer_cand;
+    for (int l : c.chain) {
+      layer_lists[l] = Buffer(lists.bytes);
+      layer_cand[l] = Buffer(cand.bytes);
+      CK(cudaMemsetAsync(layer_lists[l].p, 0xff, lists.bytes, s));
+      CK(cudaMemsetAsync(layer_cand[l].p, 0xff, cand.bytes, s));
+    }
+    for (int l : c.chain) {
+      rec.residual[l].resize(static_cast<std::size_t>(max_rows) * 40960);
+      rec.next_pre[l].resize(static_cast<std::size_t>(max_rows) * 16);
+      rec.ffn_post[l].resize(static_cast<std::size_t>(max_rows) * 16);
+      rec.ffn_comb[l].resize(static_cast<std::size_t>(max_rows) * 64);
+      rec.ffn_input[l].resize(static_cast<std::size_t>(max_rows) * 10240);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < max_rows; ++i) {
+      const int p = c.p0 + i;
+      for (std::size_t li = 0; li < c.chain.size(); ++li) {
+        const int l = c.chain[li];
+        StepIO io{};
+        io.hc_in = hc_in[l].as<unsigned char>() + static_cast<std::size_t>(i) * 40960;
+        io.pre_in = pre_in[l].as<float>() + i * 4;
+        io.residual = residual.p;
+        io.next_pre = next_pre.as<float>();
+        io.ffn_post = ffn_post.as<float>();
+        io.ffn_comb = ffn_comb.as<float>();
+        io.ffn_input = ffn_input.p;
+        io.list = lists.as<int>() + static_cast<std::size_t>(i) * 512;
+        io.cand = cand.as<int>() + static_cast<std::size_t>(i) * 2048;
+        decode_step(d, weights[li], st, rope.as<float>(), p, io, t, ops, s);
+        CK(cudaMemcpyAsync(rec.residual[l].data() + static_cast<std::size_t>(i) * 40960, residual.p, 40960,
+                           cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.next_pre[l].data() + i * 16, next_pre.p, 16, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.ffn_post[l].data() + i * 16, ffn_post.p, 16, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.ffn_comb[l].data() + i * 64, ffn_comb.p, 64, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.ffn_input[l].data() + static_cast<std::size_t>(i) * 10240, ffn_input.p, 10240,
+                           cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(layer_lists[l].as<int>() + static_cast<std::size_t>(i) * 512, io.list, 2048,
+                           cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(layer_cand[l].as<int>() + static_cast<std::size_t>(i) * 2048, io.cand, 8192,
+                           cudaMemcpyDeviceToDevice, s));
+      }
+      if (std::find(c.row_counts.begin(), c.row_counts.end(), i + 1) != c.row_counts.end()) {
+        CK(cudaStreamSynchronize(s));
+        rec.states[i + 1] = snapshot(st);
+      }
+    }
+    CK(cudaStreamSynchronize(s));
+    for (int l : c.chain) {
+      rec.lists[l] = download(layer_lists[l].p, layer_lists[l].bytes);
+      rec.cand[l] = download(layer_cand[l].p, layer_cand[l].bytes);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::printf("   decode reference: %d steps x %zu layers in %.1f ms\n", max_rows, c.chain.size(), ms);
+    CK(cudaStreamDestroy(s));
+  }
+  // ---- the prefill: two emulated ranks, one run per compared prefix length.
+  struct Run {
+    std::vector<int> spans;
+    std::vector<std::array<int, 2>> classes;
+  };
+  std::vector<Run> runs;
+  for (int n : c.row_counts) runs.push_back({{n}, {}});
+  if (!c.split.empty()) runs.push_back({c.split, {}});
+  if (!c.ced.empty()) runs.push_back({{max_rows}, c.ced});
+  std::size_t workspace_bytes = 0;
+  for (int l : c.chain)
+    workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, max_rows));
+  Tp2 tp(kMirageV41ScoreTileBytes + 64);  // the largest all-reduce: one score tile or WO-B rows
+  for (const auto& run : runs) {
+    const auto& spans = run.spans;
+    int total = 0;
+    for (int n : spans) total += n;
+    std::array<ChainState, 2> st;
+    std::array<RankRows, 2> rows;
+    for (int r = 0; r < 2; ++r) {
+      st[r].copy_from(initial);
+      rows[r].hc = Buffer(static_cast<std::size_t>(total) * 40960 * c.chain.size());
+      rows[r].pre = Buffer(static_cast<std::size_t>(total) * 16 * c.chain.size());
+      rows[r].ffn_input = Buffer(static_cast<std::size_t>(total) * 10240);
+      rows[r].ffn_post = Buffer(static_cast<std::size_t>(total) * 16);
+      rows[r].ffn_comb = Buffer(static_cast<std::size_t>(total) * 64);
+      rows[r].lists = Buffer(static_cast<std::size_t>(total) * 2048);
+      rows[r].cand = Buffer(static_cast<std::size_t>(total) * 8192);
+      rows[r].workspace = Buffer(workspace_bytes);
+      CK(cudaMemset(rows[r].lists.p, 0xff, rows[r].lists.bytes));
+      CK(cudaMemset(rows[r].cand.p, 0xff, rows[r].cand.bytes));
+      for (std::size_t li = 0; li < c.chain.size(); ++li) {
+        CK(cudaMemcpy(rows[r].hc.as<unsigned char>() + li * static_cast<std::size_t>(total) * 40960,
+                      hc_in[c.chain[li]].p, static_cast<std::size_t>(total) * 40960, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(rows[r].pre.as<unsigned char>() + li * static_cast<std::size_t>(total) * 16, pre_in[c.chain[li]].p,
+                      static_cast<std::size_t>(total) * 16, cudaMemcpyDeviceToDevice));
+      }
+    }
+    // The memsets and device-to-device copies above run on the legacy stream and
+    // return early; the ranks' streams are non-blocking, so wait for them here.
+    CK(cudaDeviceSynchronize());
+    // Per-layer outputs are compared after each layer (ffn buffers are shared by
+    // the layers of a rank), so the ranks run layer by layer.
+    std::string label = "p0=" + std::to_string(c.p0) + " M=" + std::to_string(total);
+    if (spans.size() > 1) {
+      label += " spans=";
+      for (std::size_t i = 0; i < spans.size(); ++i) label += (i ? "+" : "") + std::to_string(spans[i]);
+    }
+    if (!run.classes.empty()) label += " CED";
+    std::array<double, 2> ms{};
+    for (std::size_t li = 0; li < c.chain.size(); ++li) {
+      const int l = c.chain[li];
+      std::array<std::string, 2> errors;
+      auto rank_main = [&](int r) {
+        try {
+          CK(cudaSetDevice(0));
+          cudaStream_t s;
+          CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+          RankHook hook{&tp, r};
+          const auto start = std::chrono::steady_clock::now();
+          int row0 = 0;
+          for (int n : spans) {
+            RankRows& rr = rows[r];
+            MirageV41PrefillAttentionV1 a =
+                attention_args(weights[li], r, st[r], rope.as<float>(), rr, row0, c.p0 + row0, n, rr.workspace.p,
+                               rr.workspace.bytes);
+            a.hc = rr.hc.as<unsigned char>() + (li * static_cast<std::size_t>(total) + row0) * 40960;
+            a.pre = rr.pre.as<float>() + (li * static_cast<std::size_t>(total) + row0) * 4;
+            a.all_reduce = emulated_all_reduce;
+            a.all_gather = emulated_all_gather;
+            a.collective = &hook;
+            if (!run.classes.empty()) {
+              a.project_rows = run.classes[li][0];
+              a.window_end = run.classes[li][1];
+            }
+            CK(mirage_v41_prefill_attention(k, &a, s));
+            row0 += n;
+          }
+          CK(cudaStreamSynchronize(s));
+          ms[r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+          CK(cudaStreamDestroy(s));
+        } catch (const std::exception& ex) {
+          errors[r] = ex.what();
+        }
+      };
+      std::thread t0(rank_main, 0), t1(rank_main, 1);
+      t0.join();
+      t1.join();
+      for (int r = 0; r < 2; ++r)
+        if (!errors[r].empty()) throw std::runtime_error("rank " + std::to_string(r) + ": " + errors[r]);
+      // Compare this layer's outputs of both ranks with the decode steps.
+      for (int r = 0; r < 2; ++r) {
+        const std::string tag = "layer " + std::to_string(l) + " " + label + " rank " + std::to_string(r) + " ";
+        // Full rows [w, total) are defined; CED window / projection rows keep
+        // their HC stream row and pre-mix untouched.
+        const int w = run.classes.empty() ? 0 : run.classes[li][1];
+        auto cmp_rows = [&](const std::string& name, const std::vector<unsigned char>& ref, const void* dev,
+                            std::size_t row_bytes) {
+          const auto got = download(static_cast<const unsigned char*>(dev) + w * row_bytes, (total - w) * row_bytes);
+          std::vector<unsigned char> want(ref.begin() + static_cast<std::ptrdiff_t>(w * row_bytes),
+                                          ref.begin() + static_cast<std::ptrdiff_t>(total * row_bytes));
+          std::size_t first = 0;
+          const std::size_t bad = diff_bytes(want, got.data(), got.size(), &first);
+          g.record(tag + name, bad, got.size(), bad ? "(first byte " + std::to_string(first) + ")" : "");
+        };
+        const auto* hc_rows = rows[r].hc.as<unsigned char>() + li * static_cast<std::size_t>(total) * 40960;
+        const auto* pre_rows = rows[r].pre.as<unsigned char>() + li * static_cast<std::size_t>(total) * 16;
+        cmp_rows("hc residual", rec.residual[l], hc_rows, 40960);
+        cmp_rows("next pre", rec.next_pre[l], pre_rows, 16);
+        cmp_rows("ffn post", rec.ffn_post[l], rows[r].ffn_post.p, 16);
+        cmp_rows("ffn comb", rec.ffn_comb[l], rows[r].ffn_comb.p, 64);
+        cmp_rows("ffn input", rec.ffn_input[l], rows[r].ffn_input.p, 10240);
+        const Kind kind = kind_of(l);
+        if (kind.index_source) cmp_rows("lists", rec.lists[l], rows[r].lists.p, 2048);
+        if (kind.candidate_source) {
+          // Rows rank r owns == the decode; the other rank's rows untouched (-1).
+          const auto got = download(rows[r].cand.p, static_cast<std::size_t>(total) * 8192);
+          std::size_t owned_bad = 0, owned_bytes = 0, other_bad = 0, other_bytes = 0;
+          for (int i = w; i < total; ++i) {
+            const unsigned char* row = got.data() + static_cast<std::size_t>(i) * 8192;
+            if (owner_of(static_cast<long long>(c.p0) + i) == r) {
+              const unsigned char* want = rec.cand[l].data() + static_cast<std::size_t>(i) * 8192;
+              for (int b = 0; b < 8192; ++b) owned_bad += row[b] != want[b];
+              owned_bytes += 8192;
+            } else {
+              for (int b = 0; b < 8192; ++b) other_bad += row[b] != 0xff;
+              other_bytes += 8192;
+            }
+          }
+          g.record(tag + "candidates (owned rows)", owned_bad, owned_bytes);
+          g.record(tag + "candidates untouched (other rank's rows)", other_bad, other_bytes);
+        }
+        if (w > 0) {
+          g.compare(tag + "CED rows keep the HC stream", hc_rows, hc_in[l].p, static_cast<std::size_t>(w) * 40960);
+          g.compare(tag + "CED rows keep the pre-mix", pre_rows, pre_in[l].p, static_cast<std::size_t>(w) * 16, 4);
+        }
+      }
+      std::printf("   layer %d %s: rank0 %.1f ms, rank1 %.1f ms\n", l, label.c_str(), ms[0], ms[1]);
+    }
+    // State after the run == the decode after `total` steps.
+    const auto& ref_state = rec.states.at(total);
+    for (int r = 0; r < 2; ++r) {
+      const auto got = snapshot(st[r]);
+      for (auto& [name, bytes] : ref_state) {
+        if (name == "topk" || name == "cand") continue;  // per-step decode workspace (V4 layout)
+        std::size_t first = 0;
+        const std::size_t bad = diff_bytes(bytes, got.at(name).data(), bytes.size(), &first);
+        g.record("state " + name + " " + label + " rank " + std::to_string(r), bad, bytes.size(),
+                 bad ? "(first byte " + std::to_string(first) + ")" : "");
+      }
+    }
+  }
+  // World 1 (no hooks): one GPU scores the rows of both owners. Its WO-B output
+  // is one rank's partial, so the rank-independent results are compared: every
+  // list row, layer 20's candidate rows, every state byte (one span, all rows).
+  {
+    ChainState st1;
+    st1.copy_from(initial);
+    RankRows rr;
+    rr.hc = Buffer(static_cast<std::size_t>(max_rows) * 40960);
+    rr.pre = Buffer(static_cast<std::size_t>(max_rows) * 16);
+    rr.ffn_input = Buffer(static_cast<std::size_t>(max_rows) * 10240);
+    rr.ffn_post = Buffer(static_cast<std::size_t>(max_rows) * 16);
+    rr.ffn_comb = Buffer(static_cast<std::size_t>(max_rows) * 64);
+    rr.lists = Buffer(static_cast<std::size_t>(max_rows) * 2048);
+    rr.cand = Buffer(static_cast<std::size_t>(max_rows) * 8192);
+    rr.workspace = Buffer(workspace_bytes);
+    CK(cudaMemset(rr.lists.p, 0xff, rr.lists.bytes));
+    CK(cudaMemset(rr.cand.p, 0xff, rr.cand.bytes));
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    const std::string label = "p0=" + std::to_string(c.p0) + " M=" + std::to_string(max_rows) + " world 1 ";
+    for (std::size_t li = 0; li < c.chain.size(); ++li) {
+      const int l = c.chain[li];
+      CK(cudaMemcpy(rr.hc.p, hc_in[l].p, rr.hc.bytes, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(rr.pre.p, pre_in[l].p, rr.pre.bytes, cudaMemcpyDeviceToDevice));
+      CK(cudaDeviceSynchronize());  // legacy-stream copies vs the non-blocking stream
+      MirageV41PrefillAttentionV1 a = attention_args(weights[li], 0, st1, rope.as<float>(), rr, 0, c.p0, max_rows,
+                                                     rr.workspace.p, rr.workspace.bytes);
+      CK(mirage_v41_prefill_attention(k, &a, s));
+      CK(cudaStreamSynchronize(s));
+      const Kind kind = kind_of(l);
+      const std::string tag = "layer " + std::to_string(l) + " " + label;
+      auto cmp = [&](const std::string& name, const Buffer& dev, const std::vector<unsigned char>& want) {
+        const auto got = download(dev.p, dev.bytes);
+        std::size_t first = 0;
+        const std::size_t bad = diff_bytes(want, got.data(), got.size(), &first);
+        g.record(tag + name, bad, got.size(), bad ? "(first byte " + std::to_string(first) + ")" : "");
+      };
+      if (kind.index_source) cmp("lists", rr.lists, rec.lists[l]);
+      if (kind.candidate_source) cmp("candidates", rr.cand, rec.cand[l]);
+    }
+    CK(cudaStreamDestroy(s));
+    const auto got = snapshot(st1);
+    for (auto& [name, bytes] : rec.states.at(max_rows)) {
+      if (name == "topk" || name == "cand") continue;
+      std::size_t first = 0;
+      const std::size_t bad = diff_bytes(bytes, got.at(name).data(), bytes.size(), &first);
+      g.record("state " + name + " " + label, bad, bytes.size(), bad ? "(first byte " + std::to_string(first) + ")" : "");
+    }
+  }
+}
+
+// ------------------------------------------------------------ verify spans
+// Speculative verify (V3): a span of w <= 5 full rows mid-session, journaled.
+// For every j in 0..w: row j's HC input at every layer of the chain is poisoned
+// (NaN / +Inf / -Inf; j == w: no poison), both ranks run the span with a
+// journal, rows < j must equal the decode steps (outputs, lists, owned
+// candidates), then journal_restore(accepted = j) must leave every session
+// state byte equal to the stepwise decode after j steps.
+__global__ void poison_row(__nv_bfloat16* row, int n) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < n) row[i] = __ushort_as_bfloat16(i % 3 == 0 ? 0x7fc0 : i % 3 == 1 ? 0x7f80 : 0xff80);
+}
+
+void spec_case(Gates& g, const MirageV41Prefill* k, Decode& d, const std::vector<int>& chain, int p0, int w,
+               std::uint64_t seed) {
+  const int ratio = kind_of(chain.front()).ratio;
+  const int positions = p0 + w + 2;
+  const int capacity = ratio == 0 ? 0 : positions / ratio + 8;
+  std::printf("-- verify chain [");
+  for (int l : chain) std::printf(" %d", l);
+  std::printf(" ] p0=%d w=%d\n", p0, w);
+  std::fflush(stdout);
+  std::vector<LayerWeights> weights;
+  for (int l : chain) weights.push_back(make_weights(l, seed + l));
+  Buffer rope = make_rope_table(positions + 1);
+  ChainState initial;
+  initial.init(chain, capacity, seed);
+  std::map<int, Buffer> hc_in, pre_in;
+  for (int l : chain) {
+    hc_in[l] = Buffer(static_cast<std::size_t>(w) * 40960);
+    pre_in[l] = Buffer(static_cast<std::size_t>(w) * 16);
+    rand_bf16(hc_in[l].p, static_cast<std::size_t>(w) * 20480, seed * 101 + l, -1.0F, 1.0F);
+    rand_f32(pre_in[l].p, static_cast<std::size_t>(w) * 4, seed * 103 + l, 0.1F, 0.9F);
+  }
+  const MirageV41IndexerOps& ops = test_ops();
+  // ---- the decode: w steps; outputs per layer and row, states after 0..w steps
+  Recorded rec;
+  {
+    ChainState st;
+    st.copy_from(initial);
+    rec.states[0] = snapshot(st);
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    DecodeScratch t(capacity + 16, ops);
+    Buffer residual(40960), next_pre(16), ffn_post(16), ffn_comb(64), ffn_input(10240);
+    Buffer lists(static_cast<std::size_t>(w) * 2048), cand(static_cast<std::size_t>(w) * 8192);
+    CK(cudaMemsetAsync(lists.p, 0xff, lists.bytes, s));
+    CK(cudaMemsetAsync(cand.p, 0xff, cand.bytes, s));
+    for (int l : chain) {
+      rec.residual[l].resize(static_cast<std::size_t>(w) * 40960);
+      rec.next_pre[l].resize(static_cast<std::size_t>(w) * 16);
+      rec.ffn_post[l].resize(static_cast<std::size_t>(w) * 16);
+      rec.ffn_comb[l].resize(static_cast<std::size_t>(w) * 64);
+      rec.ffn_input[l].resize(static_cast<std::size_t>(w) * 10240);
+      rec.lists[l].resize(static_cast<std::size_t>(w) * 2048);
+      rec.cand[l].resize(static_cast<std::size_t>(w) * 8192);
+    }
+    for (int i = 0; i < w; ++i) {
+      for (std::size_t li = 0; li < chain.size(); ++li) {
+        const int l = chain[li];
+        StepIO io{};
+        io.hc_in = hc_in[l].as<unsigned char>() + static_cast<std::size_t>(i) * 40960;
+        io.pre_in = pre_in[l].as<float>() + i * 4;
+        io.residual = residual.p;
+        io.next_pre = next_pre.as<float>();
+        io.ffn_post = ffn_post.as<float>();
+        io.ffn_comb = ffn_comb.as<float>();
+        io.ffn_input = ffn_input.p;
+        io.list = lists.as<int>() + static_cast<std::size_t>(i) * 512;
+        io.cand = cand.as<int>() + static_cast<std::size_t>(i) * 2048;
+        decode_step(d, weights[li], st, rope.as<float>(), p0 + i, io, t, ops, s);
+        CK(cudaMemcpyAsync(rec.residual[l].data() + static_cast<std::size_t>(i) * 40960, residual.p, 40960,
+                           cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.next_pre[l].data() + i * 16, next_pre.p, 16, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.ffn_post[l].data() + i * 16, ffn_post.p, 16, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.ffn_comb[l].data() + i * 64, ffn_comb.p, 64, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.ffn_input[l].data() + static_cast<std::size_t>(i) * 10240, ffn_input.p, 10240,
+                           cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.lists[l].data() + static_cast<std::size_t>(i) * 2048, io.list, 2048,
+                           cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(rec.cand[l].data() + static_cast<std::size_t>(i) * 8192, io.cand, 8192,
+                           cudaMemcpyDeviceToHost, s));
+      }
+      CK(cudaStreamSynchronize(s));
+      rec.states[i + 1] = snapshot(st);
+    }
+    CK(cudaStreamDestroy(s));
+  }
+  std::size_t workspace_bytes = 0, journal_bytes = 0;
+  for (int l : chain) {
+    workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, w));
+    journal_bytes = std::max<std::size_t>(journal_bytes, mirage_v41_prefill_journal_bytes(l, w));
+  }
+  Tp2 tp(kMirageV41ScoreTileBytes + 64);
+  for (int j = 0; j <= w; ++j) {
+    std::array<ChainState, 2> st;
+    std::array<RankRows, 2> rows;
+    std::array<std::vector<Buffer>, 2> journals;
+    for (int r = 0; r < 2; ++r) {
+      st[r].copy_from(initial);
+      rows[r].hc = Buffer(static_cast<std::size_t>(w) * 40960 * chain.size());
+      rows[r].pre = Buffer(static_cast<std::size_t>(w) * 16 * chain.size());
+      rows[r].ffn_input = Buffer(static_cast<std::size_t>(w) * 10240);
+      rows[r].ffn_post = Buffer(static_cast<std::size_t>(w) * 16);
+      rows[r].ffn_comb = Buffer(static_cast<std::size_t>(w) * 64);
+      rows[r].lists = Buffer(static_cast<std::size_t>(w) * 2048);
+      rows[r].cand = Buffer(static_cast<std::size_t>(w) * 8192);
+      rows[r].workspace = Buffer(workspace_bytes);
+      CK(cudaMemset(rows[r].lists.p, 0xff, rows[r].lists.bytes));
+      CK(cudaMemset(rows[r].cand.p, 0xff, rows[r].cand.bytes));
+      for (std::size_t li = 0; li < chain.size(); ++li) {
+        auto* hc = rows[r].hc.as<unsigned char>() + li * static_cast<std::size_t>(w) * 40960;
+        CK(cudaMemcpy(hc, hc_in[chain[li]].p, static_cast<std::size_t>(w) * 40960, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(rows[r].pre.as<unsigned char>() + li * static_cast<std::size_t>(w) * 16, pre_in[chain[li]].p,
+                      static_cast<std::size_t>(w) * 16, cudaMemcpyDeviceToDevice));
+        if (j < w) {
+          poison_row<<<80, 256>>>(reinterpret_cast<__nv_bfloat16*>(hc + static_cast<std::size_t>(j) * 40960), 20480);
+          CK(cudaGetLastError());
+        }
+        journals[r].emplace_back(journal_bytes);
+      }
+    }
+    CK(cudaDeviceSynchronize());  // legacy-stream staging vs the ranks' non-blocking streams
+    const std::string label = "verify p0=" + std::to_string(p0) + " w=" + std::to_string(w) +
+                              (j < w ? " poisoned row " + std::to_string(j) : std::string(" clean"));
+    std::array<std::string, 2> errors;
+    auto rank_main = [&](int r) {
+      try {
+        CK(cudaSetDevice(0));
+        cudaStream_t s;
+        CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        RankHook hook{&tp, r};
+        for (std::size_t li = 0; li < chain.size(); ++li) {  // layer-major
+          MirageV41PrefillAttentionV1 a = attention_args(weights[li], r, st[r], rope.as<float>(), rows[r], 0, p0, w,
+                                                         rows[r].workspace.p, rows[r].workspace.bytes);
+          a.hc = rows[r].hc.as<unsigned char>() + li * static_cast<std::size_t>(w) * 40960;
+          a.pre = rows[r].pre.as<float>() + li * static_cast<std::size_t>(w) * 4;
+          a.all_reduce = emulated_all_reduce;
+          a.all_gather = emulated_all_gather;
+          a.collective = &hook;
+          a.journal = journals[r][li].p;
+          a.journal_bytes = journals[r][li].bytes;
+          CK(mirage_v41_prefill_attention(k, &a, s));
+          CK(cudaStreamSynchronize(s));
+        }
+        CK(cudaStreamDestroy(s));
+      } catch (const std::exception& ex) {
+        errors[r] = ex.what();
+      }
+    };
+    // Each rank runs the whole chain (layer-major); each layer has its own hc /
+    // pre rows, the ffn / lists / candidate buffers hold the last writer's rows.
+    std::thread t0(rank_main, 0), t1(rank_main, 1);
+    t0.join();
+    t1.join();
+    for (int r = 0; r < 2; ++r)
+      if (!errors[r].empty()) throw std::runtime_error("rank " + std::to_string(r) + ": " + errors[r]);
+    const int good = j;  // rows [0, good) must equal the decode
+    for (int r = 0; r < 2; ++r) {
+      auto cmp_prefix = [&](const std::string& name, const std::vector<unsigned char>& ref, const void* dev,
+                            std::size_t row_bytes, std::size_t ref_offset_rows = 0) {
+        if (good == 0) return;
+        const auto got = download(dev, static_cast<std::size_t>(good) * row_bytes);
+        std::vector<unsigned char> want(ref.begin() + static_cast<std::ptrdiff_t>(ref_offset_rows * row_bytes),
+                                        ref.begin() + static_cast<std::ptrdiff_t>((ref_offset_rows + good) * row_bytes));
+        std::size_t first = 0;
+        const std::size_t bad = diff_bytes(want, got.data(), got.size(), &first);
+        g.record("layer chain " + label + " rank " + std::to_string(r) + " " + name, bad, got.size(),
+                 bad ? "(first byte " + std::to_string(first) + ")" : "");
+      };
+      for (std::size_t li = 0; li < chain.size(); ++li) {
+        const int l = chain[li];
+        cmp_prefix("L" + std::to_string(l) + " hc residual", rec.residual[l],
+                   rows[r].hc.as<unsigned char>() + li * static_cast<std::size_t>(w) * 40960, 40960);
+        cmp_prefix("L" + std::to_string(l) + " next pre", rec.next_pre[l],
+                   rows[r].pre.as<unsigned char>() + li * static_cast<std::size_t>(w) * 16, 16);
+      }
+      const int last = chain.back();
+      cmp_prefix("L" + std::to_string(last) + " ffn input", rec.ffn_input[last], rows[r].ffn_input.p, 10240);
+      cmp_prefix("L" + std::to_string(last) + " ffn post", rec.ffn_post[last], rows[r].ffn_post.p, 16);
+      cmp_prefix("L" + std::to_string(last) + " ffn comb", rec.ffn_comb[last], rows[r].ffn_comb.p, 64);
+      int last_index = -1, cand_layer = -1;
+      for (int l : chain) {
+        if (kind_of(l).index_source) last_index = l;
+        if (kind_of(l).candidate_source) cand_layer = l;
+      }
+      if (last_index >= 0) cmp_prefix("L" + std::to_string(last_index) + " lists", rec.lists[last_index], rows[r].lists.p, 2048);
+      if (cand_layer >= 0 && good > 0) {
+        const auto got = download(rows[r].cand.p, static_cast<std::size_t>(good) * 8192);
+        std::size_t bad = 0, bytes = 0;
+        for (int i = 0; i < good; ++i) {
+          if (owner_of(static_cast<long long>(p0) + i) != r) continue;
+          for (int b = 0; b < 8192; ++b)
+            bad += got[static_cast<std::size_t>(i) * 8192 + b] != rec.cand[cand_layer][static_cast<std::size_t>(i) * 8192 + b];
+          bytes += 8192;
+        }
+        g.record("layer chain " + label + " rank " + std::to_string(r) + " L20 candidates (owned)", bad, bytes);
+      }
+    }
+    // Roll back to `good` accepted rows; the state must equal the stepwise decode.
+    for (int r = 0; r < 2; ++r) {
+      cudaStream_t s;
+      CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+      for (std::size_t li = 0; li < chain.size(); ++li) {
+        MirageV41PrefillAttentionV1 a = attention_args(weights[li], r, st[r], rope.as<float>(), rows[r], 0, p0, w,
+                                                       rows[r].workspace.p, rows[r].workspace.bytes);
+        a.journal = journals[r][li].p;
+        a.journal_bytes = journals[r][li].bytes;
+        CK(mirage_v41_prefill_journal_restore(&a, good, s));
+      }
+      CK(cudaStreamSynchronize(s));
+      CK(cudaStreamDestroy(s));
+      const auto got = snapshot(st[r]);
+      for (auto& [name, bytes] : rec.states.at(good)) {
+        if (name == "topk" || name == "cand") continue;  // per-step decode workspace
+        std::size_t first = 0;
+        const std::size_t bad = diff_bytes(bytes, got.at(name).data(), bytes.size(), &first);
+        g.record("state " + name + " " + label + " restored to " + std::to_string(good) + " rank " + std::to_string(r),
+                 bad, bytes.size(), bad ? "(first byte " + std::to_string(first) + ")" : "");
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------------- bench
+// Rank 0 of TP2 with the collectives left out (no-op hooks: it scores the rows
+// it owns, as in serving), spans of 4096 rows: M = 4096 at p0 = 0 and a
+// 32,768-row super-chunk (8 spans at p0 = 0, 4096, .., 28672).
+// --bench-null-scorer skips the dense scores (the R-idx scorer is V4's), which
+// isolates the attention side's own cost.
+cudaError_t null_score(const void*, const void*, const void*, const void*, int, const void*, int, int, const void*,
+                       long long, int, int, void*, int, cudaStream_t) {
+  return cudaSuccess;
+}
+
+void bench(const MirageV41Prefill* k, bool null_scorer) {
+  const int span = 4096, spans = 8, positions = span * spans;
+  const std::vector<std::vector<int>> chains = {{0}, {2, 3}, {20, 21, 24}};
+  MirageV41IndexerOps ops = test_ops();
+  if (null_scorer) ops.scores = null_score;
+  std::map<int, std::pair<double, double>> result;  // layer -> (us/row at p0 0, us/row over 32K)
+  for (const auto& chain : chains) {
+    const int ratio = kind_of(chain.front()).ratio;
+    std::vector<LayerWeights> weights;
+    for (int l : chain) weights.push_back(make_weights(l, 99 + l));
+    Buffer rope = make_rope_table(positions + 2);
+    ChainState st;
+    st.init(chain, ratio == 0 ? 0 : positions / ratio + 8, 3);
+    std::size_t workspace_bytes = 0;
+    for (int l : chain)
+      workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, span));
+    RankRows rows;
+    rows.hc = Buffer(static_cast<std::size_t>(span) * 40960 * chain.size());
+    rows.pre = Buffer(static_cast<std::size_t>(span) * 16 * chain.size());
+    rows.ffn_input = Buffer(static_cast<std::size_t>(span) * 10240);
+    rows.ffn_post = Buffer(static_cast<std::size_t>(span) * 16);
+    rows.ffn_comb = Buffer(static_cast<std::size_t>(span) * 64);
+    rows.lists = Buffer(static_cast<std::size_t>(span) * 2048);
+    rows.cand = Buffer(static_cast<std::size_t>(span) * 8192);
+    rows.workspace = Buffer(workspace_bytes);
+    rand_bf16(rows.hc.p, rows.hc.bytes / 2, 5, -1.0F, 1.0F);
+    rand_f32(rows.pre.p, rows.pre.bytes / 4, 6, 0.1F, 0.9F);
+    std::printf("bench chain [");
+    for (int l : chain) std::printf(" %d", l);
+    std::printf(" ] workspace %.1f MiB (%zu B/row at 4096 rows)\n", workspace_bytes / 1048576.0,
+                workspace_bytes / span);
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    std::map<int, double> first, total;
+    for (int warm = 0; warm < 2; ++warm) {
+      for (int sp = 0; sp < (warm == 0 ? 1 : spans); ++sp) {
+        const int p0 = sp * span;
+        for (std::size_t li = 0; li < chain.size(); ++li) {
+          MirageV41PrefillAttentionV1 args =
+              attention_args(weights[li], 0, st, rope.as<float>(), rows, 0, p0, span, rows.workspace.p, workspace_bytes);
+          args.hc = rows.hc.as<unsigned char>() + li * static_cast<std::size_t>(span) * 40960;
+          args.pre = rows.pre.as<float>() + li * static_cast<std::size_t>(span) * 4;
+          args.indexer = &ops;
+          args.all_reduce = no_all_reduce;
+          args.all_gather = no_all_gather;
+          CK(cudaEventRecord(a, s));
+          CK(mirage_v41_prefill_attention(k, &args, s));
+          CK(cudaEventRecord(b, s));
+          CK(cudaEventSynchronize(b));
+          float ms = 0;
+          CK(cudaEventElapsedTime(&ms, a, b));
+          if (warm == 1) {
+            if (sp == 0) first[chain[li]] = ms;
+            total[chain[li]] += ms;
+          }
+        }
+      }
+    }
+    for (int l : chain) {
+      result[l] = {first[l] * 1000.0 / span, total[l] * 1000.0 / positions};
+      std::printf("  layer %2d: M=4096 p0=0 %.2f us/row (%.1f ms); 32K super-chunk %.2f us/row (%.1f ms)\n", l,
+                  result[l].first, first[l], result[l].second, total[l]);
+    }
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    CK(cudaStreamDestroy(s));
+  }
+  // The 40-layer mix: window 0-1, ratio-2 sources 2/8/14, ratio-2 reuse (15),
+  // layer 20, index sources 24/28/32/36 (as 24), ratio-1 reuse (15, as 21).
+  const std::array<std::pair<int, int>, 6> mix{{{0, 2}, {2, 3}, {3, 15}, {20, 1}, {24, 4}, {21, 15}}};
+  double m4096 = 0, m32k = 0;
+  for (auto [layer, count] : mix) {
+    m4096 += result[layer].first * count;
+    m32k += result[layer].second * count;
+  }
+  std::printf("bench weighted over 40 layers (rank 0 of TP2, collectives excluded, %s%s): M=4096 %.2f "
+              "us/row-layer; 32K super-chunk %.2f us/row-layer\n",
+              kOpsName, null_scorer ? ", scorer skipped" : "", m4096 / 40, m32k / 40);
+}
+
+// Small spans (speculative verify, short turns): rank 0 of TP2 with no-op
+// hooks, one span of w full rows per layer at p0 (the state is rewritten in
+// place each repetition; timing only). Per layer: the stream time of the call as
+// launched (host launch gaps included) and of the same call replayed as a CUDA
+// graph (launch overhead removed), median of 20.
+void bench_small(const MirageV41Prefill* k) {
+  const std::vector<std::vector<int>> chains = {{0}, {2, 3}, {20, 21, 24}};
+  const std::vector<int> positions = {0, 16384, 65536};
+  const std::vector<int> widths = {1, 3, 5, 8};
+  const MirageV41IndexerOps& ops = test_ops();
+  std::map<std::tuple<int, int, int>, std::pair<double, double>> result;  // (p0, w, layer) -> (eager, graph) us
+  for (const auto& chain : chains) {
+    const int ratio = kind_of(chain.front()).ratio;
+    std::vector<LayerWeights> weights;
+    for (int l : chain) weights.push_back(make_weights(l, 99 + l));
+    const int max_position = positions.back() + 16;
+    Buffer rope = make_rope_table(max_position + 2);
+    ChainState st;
+    st.init(chain, ratio == 0 ? 0 : max_position / ratio + 8, 3);
+    std::size_t workspace_bytes = 0;
+    for (int l : chain)
+      workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, 8));
+    RankRows rows;
+    rows.hc = Buffer(8ULL * 40960 * chain.size());
+    rows.pre = Buffer(8ULL * 16 * chain.size());
+    rows.ffn_input = Buffer(8ULL * 10240);
+    rows.ffn_post = Buffer(8ULL * 16);
+    rows.ffn_comb = Buffer(8ULL * 64);
+    rows.lists = Buffer(8ULL * 2048);
+    rows.cand = Buffer(8ULL * 8192);
+    rows.workspace = Buffer(workspace_bytes);
+    rand_bf16(rows.hc.p, rows.hc.bytes / 2, 5, -1.0F, 1.0F);
+    rand_f32(rows.pre.p, rows.pre.bytes / 4, 6, 0.1F, 0.9F);
+    CK(cudaMemset(rows.cand.p, 0xff, rows.cand.bytes));
+    CK(cudaDeviceSynchronize());
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    auto median = [](std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    for (int p0 : positions)
+      for (int w : widths)
+        for (std::size_t li = 0; li < chain.size(); ++li) {
+          // The hc / pre rows are overwritten in place by each call; their values
+          // only matter for the timing through NaN-free arithmetic.
+          MirageV41PrefillAttentionV1 args =
+              attention_args(weights[li], 0, st, rope.as<float>(), rows, 0, p0, w, rows.workspace.p, workspace_bytes);
+          args.hc = rows.hc.as<unsigned char>() + li * 8ULL * 40960;
+          args.pre = rows.pre.as<float>() + li * 8ULL * 4;
+          args.indexer = &ops;
+          args.all_reduce = no_all_reduce;
+          args.all_gather = no_all_gather;
+          for (int warm = 0; warm < 2; ++warm) CK(mirage_v41_prefill_attention(k, &args, s));
+          std::vector<double> eager, graphed;
+          for (int rep = 0; rep < 20; ++rep) {
+            CK(cudaStreamSynchronize(s));
+            CK(cudaEventRecord(a, s));
+            CK(mirage_v41_prefill_attention(k, &args, s));
+            CK(cudaEventRecord(b, s));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            eager.push_back(ms * 1000.0);
+          }
+          cudaGraph_t graph{};
+          cudaGraphExec_t exec{};
+          CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+          const cudaError_t captured = mirage_v41_prefill_attention(k, &args, s);
+          CK(cudaStreamEndCapture(s, &graph));
+          CK(captured);
+          CK(cudaGraphInstantiate(&exec, graph, 0));
+          for (int rep = 0; rep < 22; ++rep) {
+            CK(cudaEventRecord(a, s));
+            CK(cudaGraphLaunch(exec, s));
+            CK(cudaEventRecord(b, s));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            if (rep >= 2) graphed.push_back(ms * 1000.0);
+          }
+          CK(cudaGraphExecDestroy(exec));
+          CK(cudaGraphDestroy(graph));
+          const auto key = std::make_tuple(p0, w, chain[li]);
+          result[key] = {median(eager), median(graphed)};
+          std::printf("bench-small layer %2d p0=%6d w=%d: eager %8.1f us, graph %8.1f us\n", chain[li], p0, w,
+                      result[key].first, result[key].second);
+          std::fflush(stdout);
+        }
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    CK(cudaStreamDestroy(s));
+  }
+  // The 40-layer mix as in bench(): 0 (x2), 2 (x3), 3 (x15), 20 (x1), 24 (x4), 21 (x15).
+  const std::array<std::pair<int, int>, 6> mix{{{0, 2}, {2, 3}, {3, 15}, {20, 1}, {24, 4}, {21, 15}}};
+  for (int p0 : positions)
+    for (int w : widths) {
+      double eager = 0, graphed = 0;
+      for (auto [layer, count] : mix) {
+        eager += result[std::make_tuple(p0, w, layer)].first * count;
+        graphed += result[std::make_tuple(p0, w, layer)].second * count;
+      }
+      std::printf("bench-small 40 layers (rank 0 of TP2, collectives excluded) p0=%6d w=%d: eager %.2f ms, graph "
+                  "%.2f ms\n",
+                  p0, w, eager / 1000.0, graphed / 1000.0);
+    }
+}
+
+std::vector<int> parse_list(const std::string& s) {
+  std::vector<int> v;
+  std::stringstream in(s);
+  std::string item;
+  while (std::getline(in, item, ',')) v.push_back(std::stoi(item));
+  return v;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
+       verify = false, small_bench = false;
+  std::vector<std::vector<int>> chains = {{0}, {1}, {2, 3}, {14}, {20, 21, 24}};
+  std::vector<int> p0s = {0, 1000, 1001, 20000};
+  std::vector<int> rows = {1, 17, 256, 4096};
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--quick") quick = true;
+    else if (a == "--components") layers = anchor = false;
+    else if (a == "--layers") components = anchor = false;
+    else if (a == "--anchor") components = layers = false;
+    else if (a == "--verify") verify = true, components = layers = anchor = false;
+    else if (a == "--bench-small") small_bench = true, components = layers = anchor = false;
+    else if (a == "--bench") run_bench = true, components = layers = anchor = false;
+    else if (a == "--bench-null-scorer") run_bench = null_scorer = true, components = layers = anchor = false;
+    else if (a.rfind("--chain=", 0) == 0) chains = {parse_list(a.substr(8))};
+    else if (a.rfind("--p0=", 0) == 0) p0s = parse_list(a.substr(5));
+    else if (a.rfind("--rows=", 0) == 0) rows = parse_list(a.substr(7));
+    else if (a == "--workspace") {
+      // Host only: the span workspace per layer (V8 sizes its phase region with it).
+      unsigned long long widest = 0;
+      for (int layer = 0; layer < 40; ++layer) {
+        const unsigned long long w4096 = mirage_v41_prefill_attention_workspace(layer, 4096),
+                                 w2048 = mirage_v41_prefill_attention_workspace(layer, 2048),
+                                 w1 = mirage_v41_prefill_attention_workspace(layer, 1);
+        widest = std::max(widest, w4096);
+        std::printf("workspace layer %2d: M=1 %llu B, M=2048 %llu B, M=4096 %llu B (%.1f MiB; %.1f B/row over 2048..4096)\n",
+                    layer, w1, w2048, w4096, w4096 / 1048576.0, (w4096 - w2048) / 2048.0);
+      }
+      std::printf("workspace max over layers at M=4096: %llu B (%.1f MiB)\n", widest, widest / 1048576.0);
+      return 0;
+    }
+  }
+  if (quick) {
+    p0s = {0, 1001, 131000};  // 131000: rank 0 owns no row at M <= 72, both ranks at M = 300
+    rows = {1, 17, 300};
+  }
+  try {
+    CK(cudaSetDevice(0));
+    CK(cudaFree(nullptr));
+    const char* reason = nullptr;
+    MirageV41Prefill* k = mirage_v41_prefill_create(&reason);
+    if (k == nullptr) throw std::runtime_error(reason ? reason : "create failed");
+    Decode d;
+    Gates g;
+    std::printf("Indexer ops: %s\n", kOpsName);
+    if (components) component_gates(g, k, d, quick);
+    if (anchor) {
+      // Inside the Plugin's C1 limits (ratio 1: p <= 512; ratio 2: p <= 1023).
+      for (const auto& chain : chains) {
+        plugin_anchor::run(g, d, chain, 0, quick ? 17 : 64, 5);
+        if (kind_of(chain.front()).ratio == 2) plugin_anchor::run(g, d, chain, 1000, 17, 6);
+        if (kind_of(chain.front()).ratio == 1 && !quick) plugin_anchor::run(g, d, chain, 450, 62, 7);
+      }
+    }
+    if (layers) {
+      for (const auto& chain : chains)
+        for (int p0 : p0s) {
+          const int ratio = kind_of(chain.front()).ratio;
+          if (p0 % 2 == 1 && ratio != 2) continue;  // the odd start matters for ratio 2 only
+          Case c{chain, p0, rows, {}, {}};
+          const int max_rows = *std::max_element(rows.begin(), rows.end());
+          if (max_rows >= 64) c.split = {max_rows / 4 + 1, max_rows / 2, max_rows - max_rows / 4 - 1 - max_rows / 2};
+          // CED row classes (V8): layer 20 projects its first rows, then window
+          // rows (>= 128 before the first full row), deeper layers start later.
+          if (chain == std::vector<int>{20, 21, 24} && max_rows >= 300) {
+            const int project = max_rows / 16, full20 = project + 130 + max_rows / 16;
+            c.ced = {{project, full20}, {0, full20 + max_rows / 32}, {0, full20 + max_rows / 16}};
+          }
+          run_case(g, k, d, c, 7 + static_cast<std::uint64_t>(p0));
+        }
+    }
+    if (verify) {
+      // Verify spans (V3's speculative decode): ring wrap, ratio-2 group edges,
+      // the S5 owner boundary, long positions; w = 5 with rejection after every
+      // row, and w = 1..4 against the decode as plain spans.
+      const bool p0_given = p0s != std::vector<int>{0, 1000, 1001, 20000};
+      const std::vector<int> verify_p0 = p0_given ? p0s : std::vector<int>{0, 1, 125, 126, 127, 254, 1022, 2045, 2046,
+                                                                           2047, 4094, 20095, 131070};
+      for (const auto& chain : chains)
+        for (int p0 : verify_p0) {
+          run_case(g, k, d, Case{chain, p0, {1, 2, 3, 4}, {}, {}}, 31 + static_cast<std::uint64_t>(p0));
+          spec_case(g, k, d, chain, p0, 5, 37 + static_cast<std::uint64_t>(p0));
+        }
+    }
+    if (run_bench) bench(k, null_scorer);
+    if (small_bench) bench_small(k);
+    mirage_v41_prefill_destroy(k);
+    std::printf("v41_prefill_attention_test: %d passed, %d failed\n", g.passed, g.failed);
+    return g.failed == 0 ? 0 : 1;
+  } catch (const std::exception& ex) {
+    std::printf("v41_prefill_attention_test: error: %s\n", ex.what());
+    return 2;
+  }
+}

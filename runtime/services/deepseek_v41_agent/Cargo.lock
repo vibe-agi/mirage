@@ -1066,6 +1066,7 @@ dependencies = [
  "async-stream",
  "axum",
  "deepseek-recipe",
+ "deepseek-recipe-core",
  "deepseek-recipe-encoding",
  "serde",
  "serde_json",
@@ -1073,6 +1074,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-stream",
+ "tower",
 ]
 
 [[package]]

@@ -182,6 +182,8 @@ int main(int argc, char** argv) try {
        "upload hidden");
   cuda(cuMemcpyHtoD(routed.value, routed_raw.data(), routed_raw.size()),
        "upload routed FP32 result");
+  // Pageable uploads may still be in flight; the non-blocking stream must not race them.
+  cuda(cuCtxSynchronize(), "drain uploads before Plugin launches");
   const void* shared_inputs[]{reinterpret_cast<const void*>(hidden.value)};
   void* shared_outputs[]{reinterpret_cast<void*>(shared.value)};
   const void* shared_operands[]{

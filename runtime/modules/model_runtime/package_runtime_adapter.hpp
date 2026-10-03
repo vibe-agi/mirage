@@ -31,6 +31,11 @@ class PackageRuntimeExpertStore final : public ExpertStorePort {
   // Local-only operations, also used by the shared local dispatch helper.
   void acquire(std::size_t session_slot, std::span<const ExpertKey> demand,
                const std::atomic_bool& cancelled);
+  // Speculative verify: demand[0, required) as acquire, demand[required, size)
+  // resident-only (PackageRuntime::acquire_set(keys, required)): an absent one
+  // has a nullptr device_block in experts().
+  void acquire(std::size_t session_slot, std::span<const ExpertKey> demand,
+               std::size_t required, const std::atomic_bool& cancelled);
   [[nodiscard]] std::span<const LeasedExpert> experts(
       std::size_t session_slot) const noexcept;
   void launch_routed(std::size_t session_slot,

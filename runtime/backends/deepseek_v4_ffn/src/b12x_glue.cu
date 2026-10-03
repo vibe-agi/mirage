@@ -5,17 +5,29 @@
 extern "C" __global__ void mirage_deepseek_v4_checked_routes(
     const std::int32_t* ids, const float* weights, std::int32_t* safe_ids,
     float* safe_weights, std::uint32_t* status) {
-  // Six values: one lane avoids an extra inter-thread reduction/barrier.
+  // Six values: one lane avoids an extra inter-thread reduction/barrier. All
+  // loads are issued up front (the checks are pure logic on the same values),
+  // so the lane waits for one memory round trip instead of a dependent chain.
   if (threadIdx.x != 0) return;
-  bool valid = *status == 0;
+  const bool clean = *status == 0;
+  std::int32_t id[6];
+  float weight[6];
+#pragma unroll
   for (int i = 0; i < 6; ++i) {
-    valid = valid && ids[i] >= 0 && ids[i] < 256 && isfinite(weights[i]);
-    for (int j = 0; j < i; ++j) valid = valid && ids[i] != ids[j];
+    id[i] = ids[i];
+    weight[i] = weights[i];
+  }
+  bool valid = clean;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    valid = valid && id[i] >= 0 && id[i] < 256 && isfinite(weight[i]);
+    for (int j = 0; j < i; ++j) valid = valid && id[i] != id[j];
   }
   if (!valid) atomicOr(status, 1U);
+#pragma unroll
   for (int i = 0; i < 6; ++i) {
-    safe_ids[i] = valid ? ids[i] : i;
-    safe_weights[i] = valid ? weights[i] : 0.0F;
+    safe_ids[i] = valid ? id[i] : i;
+    safe_weights[i] = valid ? weight[i] : 0.0F;
   }
 }
 

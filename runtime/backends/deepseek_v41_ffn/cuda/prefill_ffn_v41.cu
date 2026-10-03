@@ -1,0 +1,2255 @@
+// DeepSeek-V4.1 prefill FFN side for M rows on one rank (module V6). Contract
+// and entry points: prefill_ffn_v41.cuh. Every per-element operation is the
+// decode path's (C1) own; only the schedule differs:
+//
+//  * Router logits: the V4-0731 decode-order gemvx twin (prefill_gemvx.cu,
+//    Tx = 32), compiled into this TU with renamed C entries. Probed on GB10
+//    (cuBLAS 13.1.1): the decode's cublasGemmEx(T, N, 384, 1, 5120, BF16, BF16,
+//    FP32, COMPUTE_32F_PEDANTIC) is the Tx = 32 strided chain for workspace 0,
+//    4 MiB and 32 MiB alike. Selection: router_top6.cuh verbatim (renamed).
+//  * act_quant (quant_hidden / quant_swiglu cubins, 1x32 blocks): amax of |x|
+//    from +0 (fmaxf, order-free), clamp 1e-4, scale = 2^ceil(log2(amax *
+//    fl(1/448))), E4M3 satfinite of clamp(x / scale, -448, 448); the scale byte
+//    is __nv_cvt_float_to_e8m0(scale, satfinite, +inf rounding) and the GEMMs
+//    read it back as e << 23 (0 -> 2^-127, 255 -> NaN).
+//  * GEMMs (gemm_up / gemm_down FP4 cubins and the fp8 twins): per output
+//    element acc = +0; for every 32-wide K block in order: C = QMMA.16832.F32.
+//    E4M3.E4M3(A row, B column, RZ); t = FMUL(C, sa); acc = FFMA(t, sb, acc);
+//    out = BF16 RN. FP4 E2M1 is widened to E4M3 by the decode twin's table. The
+//    A row / B column may sit in any MMA slot: probed on GB10, 0 mismatches over
+//    4,096 cases x 128 slot placements (edge codes, NaN / Inf neighbours).
+//  * SwiGLU: the glue kernels' source expressions, compiled with the glue's
+//    flags (-O3, no fast math), so the `1.0F + expf(-g)` contraction into the
+//    exp's final FFMA is the same (checked in SASS).
+//  * y: per row +0, then FADD of the BF16 down output of every owned route in
+//    ascending Expert id (the owner-subset decode's memset + add_bf16_to_fp32).
+//
+// Schedule: the rank's owned Experts arrive in any order and are launched in
+// grouped GEMMs over pieces (Expert, pair range); pairs (row, Expert) are
+// numbered by (Expert, row). Up: one CTA = one piece's <= 128 pairs x 64 gate +
+// 64 up columns, fused weighted SwiGLU + act_quant into launch-local h rows.
+// Down: one CTA = <= 128 pairs x 128 columns -> BF16 pair outputs in a ring of
+// max_wave_pairs slots (pair % ring). Combine (side stream): once the lowest
+// uncombined Experts are all launched, per row y += their pair outputs in
+// ascending Expert id; a pair is launched only inside [first uncombined pair,
+// + ring), so no live slot is ever overwritten. 16 warps share a 3-stage
+// cp.async activation ring and cooperatively stream / convert the weight
+// columns (FP4 -> E4M3) into double-buffered shared memory.
+#include "prefill_ffn_v41.cuh"
+
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <atomic>
+#include <iterator>
+#include <new>
+
+// ---- Router logits: the V4-0731 decode-order gemvx twin, renamed ----------
+#define mirage_deepseek_v4_prefill_gemvx_fast mirage_v41_router_gemvx_fast
+#define mirage_deepseek_v4_prefill_gemvx_pair mirage_v41_router_gemvx_pair
+#define mirage_deepseek_v4_prefill_gemvx_prepare mirage_v41_router_gemvx_prepare
+#include "../../deepseek_v4_ffn/src/prefill_gemvx.cu"
+#undef mirage_deepseek_v4_prefill_gemvx_fast
+#undef mirage_deepseek_v4_prefill_gemvx_pair
+#undef mirage_deepseek_v4_prefill_gemvx_prepare
+
+// ---- Router selection: the decode's parallel top-6 kernel, renamed --------
+#define deepseek_v41_router_top6_parallel mirage_v41_prefill_router_top6
+#include "router_top6.cuh"
+#undef deepseek_v41_router_top6_parallel
+
+namespace v41_prefill {
+
+constexpr int kHidden = MIRAGE_V41_PREFILL_HIDDEN;  // 5120
+constexpr int kInter = MIRAGE_V41_PREFILL_INTER;    // 2304
+constexpr int kExperts = MIRAGE_V41_PREFILL_EXPERTS;
+constexpr int kOwned = MIRAGE_V41_PREFILL_OWNED;
+constexpr int kTopK = MIRAGE_V41_PREFILL_TOP_K;
+constexpr int kMaxRows = MIRAGE_V41_PREFILL_MAX_ROWS;
+constexpr int kMaxIntervals = MIRAGE_V41_PREFILL_MAX_INTERVALS;
+// Package block layout of one routed Expert (w1, w1 scale, w2, w2 scale, w3,
+// w3 scale): FP4 [N][K / 2] and UE8M0 [N][K / 32].
+constexpr std::size_t kW1 = 0, kS1 = 5'898'240, kW2 = 6'266'880, kS2 = 12'165'120,
+                      kW3 = 12'533'760, kS3 = 18'432'000;
+static_assert(kS3 + 2304 * 160 == MIRAGE_V41_EXPERT_BLOCK_BYTES);
+
+// ------------------------------------------------------------------ helpers
+__device__ __forceinline__ float e8m0_to_float(unsigned bits) {
+  unsigned value = bits << 23;
+  value = bits == 0U ? 0x00400000U : value;
+  value = bits == 255U ? 0x7fff0000U : value;
+  return __uint_as_float(value);
+}
+
+// Eight FP4 codes (low 16 bits: k 4q..4q+3, high 16 bits: k 16+4q..) to the
+// two E4M3 B-fragment registers (fp4_gemv_m1.cu's table).
+__device__ __forceinline__ void fp4x8_to_e4m3(unsigned w, unsigned& lo, unsigned& hi) {
+  constexpr unsigned table_lo = 0x3c383000U;  // 0, 0.5, 1, 1.5
+  constexpr unsigned table_hi = 0x4c484440U;  // 2, 3, 4, 6
+  const unsigned magnitude = w & 0x77777777U;
+  const unsigned negative = (w >> 1) & 0x44444444U;
+  lo = __byte_perm(table_lo, table_hi, magnitude) | __byte_perm(0U, 0x80808080U, negative);
+  hi = __byte_perm(table_lo, table_hi, magnitude >> 16) |
+       __byte_perm(0U, 0x80808080U, negative >> 16);
+}
+
+// cute::SM89_16x8x32_F32E4M3E4M3F32_TN with C = 0 (RZ), as the admitted cubins.
+__device__ __forceinline__ void mma_e4m3(float (&d)[4], const unsigned (&a)[4], unsigned b0,
+                                         unsigned b1) {
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+      "{%8,%9}, {%10,%10,%10,%10};\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(0.0F));
+}
+
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], unsigned address) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(address));
+}
+
+__device__ __forceinline__ unsigned smem_address(const void* pointer) {
+  return static_cast<unsigned>(__cvta_generic_to_shared(pointer));
+}
+
+// 16-byte cp.async; bytes = 0 zero-fills the destination.
+__device__ __forceinline__ void cp_async16(unsigned destination, const void* source, int bytes) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(destination), "l"(source),
+               "r"(bytes)
+               : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+
+// Streaming 16-byte weight load (read once per CTA: no L1 allocation).
+__device__ __forceinline__ uint4 load_stream(const void* global) {
+  uint4 v;
+  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(global));
+  return v;
+}
+__device__ __forceinline__ unsigned load_stream32(const void* global) {
+  unsigned v;
+  asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(v) : "l"(global));
+  return v;
+}
+
+__device__ __forceinline__ float bf16_bits_to_float(unsigned bits16) {
+  return __uint_as_float(bits16 << 16);
+}
+__device__ __forceinline__ float bf16_round(float value) {
+  return __bfloat162float(__float2bfloat16_rn(value));
+}
+__device__ __forceinline__ unsigned bf16_pair(float low, float high) {
+  return static_cast<unsigned>(__bfloat16_as_ushort(__float2bfloat16_rn(low))) |
+         (static_cast<unsigned>(__bfloat16_as_ushort(__float2bfloat16_rn(high))) << 16);
+}
+
+// ---- act_quant (the admitted TileLang act_quant_kernel, block 32) --------
+// The admitted source's literals 0x1.a36e2eb1c432dp-14f (1e-4) and
+// 0x1.2492492492492p-9f (1/448) as the floats they round to.
+__device__ __forceinline__ float act_quant_scale(float amax) {
+  const float v = fmaxf(amax, __uint_as_float(0x38d1b717U)) * __uint_as_float(0x3b124925U);
+  const unsigned bits = __float_as_uint(v);
+  const int biased =
+      static_cast<int>(((bits >> 23) & 255U) - 127U + ((bits & 0x7fffffU) != 0U ? 1U : 0U)) + 127;
+  return __int_as_float(biased << 23);
+}
+__device__ __forceinline__ unsigned act_quant_pair(float a, float b, float scale) {
+  const float2 clamped = make_float2(fminf(fmaxf(__fdiv_rn(a, scale), -448.0F), 448.0F),
+                                     fminf(fmaxf(__fdiv_rn(b, scale), -448.0F), 448.0F));
+  return __nv_cvt_float2_to_fp8x2(clamped, __NV_SATFINITE, __NV_E4M3);
+}
+__device__ __forceinline__ unsigned act_quant_byte(float scale) {
+  return __nv_cvt_float_to_e8m0(scale, __NV_SATFINITE, cudaRoundPosInf);
+}
+// Four values of a 32-wide block held by 8 consecutive lanes (lane & 7 = the
+// quarter): E4M3 word, the block's scale byte and its GEMM-side float.
+__device__ __forceinline__ unsigned act_quant4(const float (&v)[4], unsigned& byte,
+                                               float& scale_float) {
+  float amax = 0.0F;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(v[i]));
+#pragma unroll
+  for (int distance = 4; distance != 0; distance /= 2)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, distance));
+  const float scale = act_quant_scale(amax);
+  byte = act_quant_byte(scale);
+  scale_float = e8m0_to_float(byte);
+  return act_quant_pair(v[0], v[1], scale) | (act_quant_pair(v[2], v[3], scale) << 16);
+}
+
+// ---- SwiGLU: glue.cu deepseek_v41_weighted_swiglu / deepseek_v41_swiglu ---
+// Same source expressions and compile flags as the admitted glue cubin.
+__device__ __forceinline__ float weighted_swiglu(float gate, float up, float weight) {
+  const float gate_value = fminf(gate, 10.0F);
+  const float up_value = fminf(fmaxf(up, -10.0F), 10.0F);
+  const float activation = __fmul_rn(gate_value / (1.0F + expf(-gate_value)), up_value);
+  return __fmul_rn(weight, activation);
+}
+__device__ __forceinline__ float plain_swiglu(float gate, float up) {
+  const float gate_value = fminf(gate, 10.0F);
+  const float up_value = fminf(fmaxf(up, -10.0F), 10.0F);
+  return (gate_value / (1.0F + expf(-gate_value))) * up_value;
+}
+
+// ------------------------------------------------------------------ act_quant rows
+// One thread = 4 consecutive BF16 of a row; 8 lanes = one 32-wide block.
+__global__ void __launch_bounds__(256) act_quant_kernel(const __nv_bfloat16* __restrict__ x,
+                                                        const int32_t* __restrict__ row_ids,
+                                                        int rows, int columns,
+                                                        uint8_t* __restrict__ fp8,
+                                                        float* __restrict__ scale,
+                                                        uint8_t* __restrict__ scale_bytes) {
+  const int quads = columns / 4;
+  const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const bool active = index < static_cast<long long>(rows) * quads;
+  const long long row = active ? index / quads : 0;
+  const int quad = active ? static_cast<int>(index % quads) : 0;
+  const long long source = row_ids != nullptr ? row_ids[row] : row;
+  uint2 raw = make_uint2(0U, 0U);
+  if (active) raw = *reinterpret_cast<const uint2*>(x + source * columns + 4LL * quad);
+  const float v[4]{bf16_bits_to_float(raw.x & 0xffffU), bf16_bits_to_float(raw.x >> 16),
+                   bf16_bits_to_float(raw.y & 0xffffU), bf16_bits_to_float(raw.y >> 16)};
+  unsigned byte;
+  float scale_float;
+  const unsigned word = act_quant4(v, byte, scale_float);  // whole warp (shuffles)
+  if (!active) return;
+  *reinterpret_cast<unsigned*>(fp8 + row * columns + 4LL * quad) = word;
+  if ((quad & 7) == 0) {
+    const long long block = row * (columns / 32) + quad / 8;
+    scale[block] = scale_float;
+    if (scale_bytes != nullptr) scale_bytes[block] = static_cast<uint8_t>(byte);
+  }
+}
+
+// ------------------------------------------------------------------ route plan
+struct Intervals {
+  int begin[kMaxIntervals];
+  int offset[kMaxIntervals + 1];  // compact index of each interval's first row
+  int count;
+};
+
+__global__ void expand_rows_kernel(const __grid_constant__ Intervals intervals,
+                                   int32_t* __restrict__ row_ids) {
+  const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (index >= intervals.offset[intervals.count]) return;
+  int i = 0;
+  while (i + 1 < intervals.count && intervals.offset[i + 1] <= index) ++i;
+  row_ids[index] = intervals.begin[i] + (index - intervals.offset[i]);
+}
+
+// Mapped host block of a context: counts [0, 192), route check status [192],
+// publication flag [193], route ids of spans of <= kSpanRows rows from
+// kHostRoutes on ([rows][6]).
+constexpr int kHostStatus = kOwned;
+constexpr int kHostFlag = kOwned + 1;
+constexpr int kHostRoutes = 256;
+constexpr int kSpanRows = MIRAGE_V41_PREFILL_SPAN_ROWS;
+constexpr int kHostWords = kHostRoutes + kSpanRows * kTopK;
+
+// route(): this owner's counts, the status word and (span_words > 0) the route
+// ids into the mapped host block, then the call's sequence number in the flag
+// word after a system-scope fence: once the host sees the flag, the rest is
+// visible.
+__global__ void __launch_bounds__(256) publish_route_kernel(const uint32_t* __restrict__ counts,
+                                                            const uint32_t* __restrict__ status,
+                                                            const int32_t* __restrict__ route_ids, int span_words,
+                                                            uint32_t* host, uint32_t sequence) {
+  volatile uint32_t* out = host;
+  for (int i = static_cast<int>(threadIdx.x); i < kOwned; i += static_cast<int>(blockDim.x)) out[i] = counts[i];
+  for (int i = static_cast<int>(threadIdx.x); i < span_words; i += static_cast<int>(blockDim.x))
+    out[kHostRoutes + i] = static_cast<uint32_t>(route_ids[i]);
+  if (threadIdx.x == 0) out[kHostStatus] = *status;
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) out[kHostFlag] = sequence;
+}
+
+// Skipped Experts (expert(id, nullptr)): their pairs' ring slots = +0, so the
+// ordered combine adds exactly +0 (y + +0 == y: partial sums from +0 are never -0).
+__global__ void __launch_bounds__(320) zero_pairs_kernel(uint16_t* __restrict__ pair_out, int ring, int pair0) {
+  const int pair = pair0 + static_cast<int>(blockIdx.x);
+  uint4* target = reinterpret_cast<uint4*>(pair_out + static_cast<std::size_t>(pair % ring) * kHidden +
+                                           16 * static_cast<int>(threadIdx.x));
+  target[0] = make_uint4(0U, 0U, 0U, 0U);
+  target[1] = make_uint4(0U, 0U, 0U, 0U);
+}
+
+// predict(): this owner's per-Expert counts of speculative routes (no route
+// check; ids outside the owner are skipped).
+__global__ void __launch_bounds__(256) predict_counts_kernel(const int32_t* __restrict__ route_ids, int routes,
+                                                             int owner, uint32_t* __restrict__ counts) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= routes) return;
+  const int local = route_ids[i] - owner * kOwned;
+  if (local >= 0 && local < kOwned) atomicAdd(counts + local, 1U);
+}
+
+// The decode route check (ids in [0, 384), distinct in the row) and this owner's
+// counts. status bit 0: a bad route.
+__global__ void __launch_bounds__(256) validate_rows_kernel(const int32_t* __restrict__ route_ids,
+                                                            int rows, int owner,
+                                                            uint32_t* __restrict__ counts,
+                                                            int32_t* __restrict__ row_count,
+                                                            uint32_t* __restrict__ status) {
+  const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= rows) return;
+  int ids[kTopK];
+#pragma unroll
+  for (int s = 0; s < kTopK; ++s) ids[s] = route_ids[row * kTopK + s];
+  bool bad = false;
+  int local = 0;
+#pragma unroll
+  for (int s = 0; s < kTopK; ++s) {
+    bad |= ids[s] < 0 || ids[s] >= kExperts;
+#pragma unroll
+    for (int t = 0; t < s; ++t) bad |= ids[s] == ids[t];
+  }
+  if (bad) {  // the layer fails; the row is not placed
+    atomicOr(status, 1U);
+    row_count[row] = -1;
+    return;
+  }
+#pragma unroll
+  for (int s = 0; s < kTopK; ++s) {
+    const int e = ids[s] - owner * kOwned;
+    if (e >= 0 && e < kOwned) {
+      ++local;
+      atomicAdd(counts + e, 1U);
+    }
+  }
+  row_count[row] = local;
+}
+
+__global__ void scan_counts_kernel(const uint32_t* __restrict__ counts, int32_t* __restrict__ offsets) {
+  __shared__ int32_t values[kOwned];
+  const int t = static_cast<int>(threadIdx.x);
+  if (t < kOwned) values[t] = static_cast<int32_t>(counts[t]);
+  __syncthreads();
+  if (t == 0) {
+    int32_t sum = 0;
+    for (int e = 0; e < kOwned; ++e) {
+      offsets[e] = sum;
+      sum += values[e];
+    }
+    offsets[kOwned] = sum;
+  }
+}
+
+// CTA e places the pairs of owned Expert e in ascending row order:
+// pair_row / pair_weight / pair_rank (index among the row's owned routes in
+// ascending id) and row_pair[row][rank].
+__global__ void __launch_bounds__(256) place_pairs_kernel(
+    const int32_t* __restrict__ route_ids, const float* __restrict__ route_weights, int rows, int owner,
+    const int32_t* __restrict__ offsets, const int32_t* __restrict__ row_count, int32_t* __restrict__ pair_row,
+    float* __restrict__ pair_weight, int32_t* __restrict__ pair_rank, int32_t* __restrict__ row_pair) {
+  __shared__ int warp_totals[8];
+  const int local = static_cast<int>(blockIdx.x);
+  const int expert = owner * kOwned + local;
+  const int lane = static_cast<int>(threadIdx.x & 31), warp = static_cast<int>(threadIdx.x >> 5);
+  int base = offsets[local];
+  for (int chunk = 0; chunk < rows; chunk += 256) {
+    const int row = chunk + static_cast<int>(threadIdx.x);
+    int slot = -1, rank = 0;
+    if (row < rows && row_count[row] > 0) {
+#pragma unroll
+      for (int s = 0; s < kTopK; ++s) {
+        const int id = route_ids[row * kTopK + s];
+        if (id == expert) slot = s;
+        rank += id >= owner * kOwned && id < expert;
+      }
+    }
+    const unsigned ballot = __ballot_sync(0xffffffffU, slot >= 0);
+    if (lane == 0) warp_totals[warp] = __popc(ballot);
+    __syncthreads();
+    int before = 0, total = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      before += w < warp ? warp_totals[w] : 0;
+      total += warp_totals[w];
+    }
+    if (slot >= 0) {
+      const int pair = base + before + __popc(ballot & ((1U << lane) - 1U));
+      pair_row[pair] = row;
+      pair_weight[pair] = route_weights[row * kTopK + slot];
+      pair_rank[pair] = rank;
+      row_pair[row * kTopK + rank] = pair;
+    }
+    base += total;
+    __syncthreads();
+  }
+}
+
+// Tiny layers (<= kSmallRows rows): expand_rows + validate_rows + scan_counts +
+// place_pairs + zero_rows (y of rows without an owned route) + publish_route
+// in one CTA, with the same results (integers; pairs numbered by (Expert,
+// row)); given routes are copied into the workspace here as well.
+constexpr int kSmallRows = 16;
+__global__ void __launch_bounds__(256) plan_small_kernel(
+    const __grid_constant__ Intervals intervals, const int32_t* __restrict__ source_ids,
+    const float* __restrict__ source_weights, int rows, int owner, int32_t* __restrict__ row_ids,
+    int32_t* __restrict__ route_ids, float* __restrict__ route_weights, uint32_t* __restrict__ counts_out,
+    int32_t* __restrict__ offsets_out, uint32_t* __restrict__ status_out, int32_t* __restrict__ row_count,
+    int32_t* __restrict__ pair_row, float* __restrict__ pair_weight, int32_t* __restrict__ pair_rank,
+    int32_t* __restrict__ row_pair, float* __restrict__ y, uint32_t* host, uint32_t sequence) {
+  __shared__ uint32_t counts[kOwned];
+  __shared__ int32_t offsets[kOwned + 1];
+  __shared__ int32_t local_count[kSmallRows];
+  __shared__ int32_t ids[kSmallRows * kTopK];
+  __shared__ uint32_t bad;
+  const int t = static_cast<int>(threadIdx.x);
+  if (t < kOwned) counts[t] = 0U;
+  if (t == 0) bad = 0U;
+  if (t < rows * kTopK) {
+    ids[t] = source_ids[t];
+    if (source_ids != route_ids) {
+      route_ids[t] = source_ids[t];
+      route_weights[t] = source_weights[t];
+    }
+  }
+  __syncthreads();
+  if (t < rows) {
+    int i = 0;
+    while (i + 1 < intervals.count && intervals.offset[i + 1] <= t) ++i;
+    row_ids[t] = intervals.begin[i] + (t - intervals.offset[i]);
+    bool wrong = false;
+#pragma unroll
+    for (int s = 0; s < kTopK; ++s) {
+      wrong |= ids[t * kTopK + s] < 0 || ids[t * kTopK + s] >= kExperts;
+#pragma unroll
+      for (int u = 0; u < s; ++u) wrong |= ids[t * kTopK + s] == ids[t * kTopK + u];
+    }
+    int local = -1;
+    if (wrong) {
+      atomicOr(&bad, 1U);
+    } else {
+      local = 0;
+#pragma unroll
+      for (int s = 0; s < kTopK; ++s) {
+        const int e = ids[t * kTopK + s] - owner * kOwned;
+        if (e >= 0 && e < kOwned) {
+          ++local;
+          atomicAdd(&counts[e], 1U);
+        }
+      }
+    }
+    local_count[t] = local;
+    row_count[t] = local;
+  }
+  __syncthreads();
+  if (t == 0) {
+    int32_t sum = 0;
+    for (int e = 0; e < kOwned; ++e) {
+      offsets[e] = sum;
+      sum += static_cast<int32_t>(counts[e]);
+    }
+    offsets[kOwned] = sum;
+  }
+  __syncthreads();
+  if (t < kOwned) {
+    counts_out[t] = counts[t];
+    offsets_out[t] = offsets[t];
+  }
+  if (t == 0) {
+    offsets_out[kOwned] = offsets[kOwned];
+    *status_out = bad;
+  }
+  if (t < kOwned && counts[t] != 0U) {  // Expert t's pairs in ascending row order
+    const int expert = owner * kOwned + t;
+    int pair = offsets[t];
+    for (int row = 0; row < rows; ++row) {
+      if (local_count[row] <= 0) continue;
+      int slot = -1, rank = 0;
+#pragma unroll
+      for (int s = 0; s < kTopK; ++s) {
+        const int id = ids[row * kTopK + s];
+        if (id == expert) slot = s;
+        rank += id >= owner * kOwned && id < expert;
+      }
+      if (slot < 0) continue;
+      pair_row[pair] = row;
+      pair_weight[pair] = source_weights[row * kTopK + slot];
+      pair_rank[pair] = rank;
+      row_pair[row * kTopK + rank] = pair;
+      ++pair;
+    }
+  }
+  for (int i = t; i < rows * (kHidden / 4); i += static_cast<int>(blockDim.x))
+    if (local_count[i / (kHidden / 4)] == 0) reinterpret_cast<float4*>(y)[i] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+  // Publication (publish_route_kernel).
+  volatile uint32_t* out = host;
+  for (int i = t; i < kOwned; i += static_cast<int>(blockDim.x)) out[i] = counts[i];
+  const int span_words = rows <= kSpanRows ? rows * kTopK : 0;
+  for (int i = t; i < span_words; i += static_cast<int>(blockDim.x)) out[kHostRoutes + i] = static_cast<uint32_t>(ids[i]);
+  if (t == 0) out[kHostStatus] = bad;
+  __threadfence_system();
+  __syncthreads();
+  if (t == 0) out[kHostFlag] = sequence;
+}
+
+// ------------------------------------------------------------------ grouped GEMM
+constexpr int kMaxWaveExperts = kOwned;
+// One launch: pair ranges [pair_begin, pair_end) of owned Experts in any
+// order (pairs are numbered by (Expert, row)); each range's pairs use the
+// launch-local h rows h_begin + (pair - pair_begin). Passed by value (~4 KB of
+// kernel parameters).
+struct Wave {
+  const uint8_t* block[kMaxWaveExperts];
+  int pair_begin[kMaxWaveExperts];      // absolute pair index
+  int pair_end[kMaxWaveExperts];
+  int h_begin[kMaxWaveExperts];         // launch-local h row of pair_begin
+  int tile_begin[kMaxWaveExperts + 1];  // m-tile prefix; [experts] = total
+  int experts;
+};
+
+struct GemmArgs {
+  const uint8_t* a;        // E4M3 activations [a rows][K]
+  const float* a_scale;    // [a rows][K / 32]
+  const int32_t* a_row;    // pair -> a row; null: a_local ? the h row : the pair
+  int a_local;
+  int out_ring;            // down output row: pair % out_ring (0: the pair itself)
+  // Shared Expert (FP8) weights; routed ones come from Wave::block.
+  const uint8_t* w0;       // gate (up GEMM) or down
+  const uint8_t* s0;
+  const uint8_t* w1;       // up (up GEMM)
+  const uint8_t* s1;
+  // Up GEMM epilogue.
+  const float* pair_weight;  // null: unweighted SwiGLU (shared Expert)
+  uint8_t* h;                // E4M3 [out rows][2304]
+  float* h_scale;            // [out rows][72]
+  uint16_t* debug_gate;      // optional BF16 [out rows][2304]
+  uint16_t* debug_up;
+  uint16_t* debug_h;
+  // Down GEMM epilogue.
+  uint16_t* out;             // BF16 [out rows][5120]
+  // Rasterization: 0 = n-tiles fastest (a routed Expert's weights stay in L2
+  // across its few m-tiles); g > 0 = groups of g n-tiles sweep every m-tile
+  // (the shared Expert's many m-tiles reuse a group's weight slices from L2).
+  int n_group;
+};
+
+// CTA shapes: 16 warps (<= 128 registers), each warp (16 MT) pairs x 32 B
+// columns (4 m16n8 tiles), WM x WN warps. BM = pairs per CTA.
+template <int BM_>
+struct TileConfig;
+template <>
+struct TileConfig<128> {
+  static constexpr int WM = 4, MT = 2;
+};
+template <>
+struct TileConfig<64> {
+  static constexpr int WM = 4, MT = 1;
+};
+
+template <int BM_, bool Fp4, bool UpGemm>
+struct GemmShape {
+  static constexpr int kThreads = 512, kWarps = 16;
+  static constexpr int BM = BM_;
+  static constexpr int WM = TileConfig<BM>::WM, MT = TileConfig<BM>::MT, WN = kWarps / WM;
+  static_assert(WM * MT * 16 == BM && kWarps % WM == 0);
+  // B columns per CTA; the up GEMM's are 16 WN gate columns then the same 16 WN
+  // up columns (a warp owns 16 of each, so SwiGLU pairs stay in its registers).
+  static constexpr int BN = 32 * WN;
+  static constexpr int kOutColumns = UpGemm ? 16 * WN : BN;  // per matrix
+  static constexpr int kNTiles = (UpGemm ? kInter : kHidden) / kOutColumns;
+  static constexpr int K = UpGemm ? kHidden : kInter;
+  static constexpr int kStages = K / 128;  // 128 K (4 blocks of 32) per stage
+  static constexpr int kRing = 3;          // cp.async stages of A
+  // A stage: E4M3 rows (16-byte chunks swizzled by row & 7) + FP32 scales
+  // [row][4]; B stage: E4M3 columns (swizzled by column & 7) + FP32 scales
+  // [kb][column]; B is double buffered.
+  static constexpr int kAStage = BM * 128 + BM * 16;
+  static constexpr int kBStage = BN * 128 + BN * 16;
+  static constexpr int kBOffset = kRing * kAStage;
+  static constexpr int kRowsOffset = kBOffset + 2 * kBStage;
+  static constexpr int kSmemBytes = kRowsOffset + BM * 4;
+  // B streaming: 16-byte chunks per column and stage (FP4 64 B, FP8 128 B).
+  static constexpr int kChunksPerColumn = Fp4 ? 4 : 8;
+  static constexpr int kBLoads = BN * kChunksPerColumn / kThreads;
+  static_assert(BN * kChunksPerColumn % kThreads == 0 && BN <= kThreads);
+  // Epilogue staging over the A / B buffers: up h BF16 [BM][16 WN], down BF16 [BM][BN].
+  static constexpr int kStagePitch = (UpGemm ? 16 * WN : BN) * 2 + 16;
+  static_assert(BM * kStagePitch <= kRowsOffset, "epilogue staging");
+  static_assert(kSmemBytes <= 101376, "shared memory");
+  static_assert(K % 128 == 0 && kStages >= 2);
+};
+
+// Column (within the CTA's B tile) of m16n8 tile j of warp column wn.
+template <class S>
+__device__ __forceinline__ int b_column(int wn, int j) {
+  if constexpr (S::kOutColumns != S::BN) return (j >> 1) * (16 * S::WN) + 16 * wn + 8 * (j & 1);
+  else return 32 * wn + 8 * j;
+}
+
+template <int BM, bool Fp4, bool UpGemm>
+__global__ void __launch_bounds__(512, 1) ffn_gemm_kernel(const __grid_constant__ GemmArgs args,
+                                                          const __grid_constant__ Wave wave) {
+  using S = GemmShape<BM, Fp4, UpGemm>;
+  constexpr int K = S::K, MT = S::MT, BN = S::BN;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, q = lane & 3;
+  const int wm = warp / S::WN, wn = warp % S::WN;
+
+  // ---- tile -> Expert, pair range
+  int m_tile = static_cast<int>(blockIdx.y), n_tile = static_cast<int>(blockIdx.x);
+  if (args.n_group > 0) {
+    const int linear = n_tile + m_tile * static_cast<int>(gridDim.x);
+    const int per_group = args.n_group * static_cast<int>(gridDim.y);
+    const int within = linear % per_group;
+    m_tile = within / args.n_group;
+    n_tile = (linear / per_group) * args.n_group + within % args.n_group;
+  }
+  int lo = 0, hi = wave.experts;  // last e with tile_begin[e] <= m_tile
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) >> 1;
+    if (wave.tile_begin[mid] <= m_tile) lo = mid;
+    else hi = mid;
+  }
+  const int expert = lo;
+  const int p0 = wave.pair_begin[expert] + (m_tile - wave.tile_begin[expert]) * BM;
+  const int p1 = min(p0 + BM, wave.pair_end[expert]);
+  const int h0 = wave.h_begin[expert] + (p0 - wave.pair_begin[expert]);  // h row of p0
+  const int n0 = n_tile * S::kOutColumns;
+
+  int32_t* rows_s = reinterpret_cast<int32_t*>(smem + S::kRowsOffset);
+  for (int r = tid; r < BM; r += S::kThreads) {
+    const int p = p0 + r;
+    rows_s[r] = p < p1 ? (args.a_row != nullptr ? args.a_row[p] : args.a_local ? h0 + r : p) : -1;
+  }
+
+  // ---- weights: [N][K] rows (FP4: K / 2 bytes) and UE8M0 scale rows (FP4:
+  // per column [N][K / 32]; FP8: per 32 columns [N / 32][K / 32]).
+  constexpr int kRowBytes = Fp4 ? K / 2 : K;
+  constexpr int kScaleRow = K / 32;
+  constexpr int kChunks = S::kChunksPerColumn, kLoads = S::kBLoads;
+  const uint8_t* w_base[2];
+  const uint8_t* s_base[2];
+  if constexpr (Fp4) {
+    const uint8_t* block = wave.block[expert];
+    w_base[0] = block + (UpGemm ? kW1 : kW2);
+    w_base[1] = block + (UpGemm ? kW3 : kW2);
+    s_base[0] = block + (UpGemm ? kS1 : kS2);
+    s_base[1] = block + (UpGemm ? kS3 : kS2);
+  } else {
+    w_base[0] = args.w0;
+    w_base[1] = UpGemm ? args.w1 : args.w0;
+    s_base[0] = args.s0;
+    s_base[1] = UpGemm ? args.s1 : args.s0;
+  }
+  // B column c of the CTA -> (matrix, weight row).
+  auto b_source = [&](int column, int& matrix, int& row) {
+    if constexpr (UpGemm) {
+      matrix = column >= 16 * S::WN;
+      row = n0 + column - matrix * 16 * S::WN;
+    } else {
+      matrix = 0;
+      row = n0 + column;
+    }
+  };
+
+  // ---- per-thread copy plans, fixed over the K stages
+  // B: 16-byte chunks c = tid + 512 i (column c / kChunks, part c % kChunks):
+  // global source at stage 0 and the E4M3 destination in a B stage (FP4 part
+  // p = K block p -> E4M3 chunks 2p, 2p + 1 = dst ^ 16; FP8 part p -> chunk p).
+  const uint8_t* b_src[kLoads];
+  unsigned b_dst[kLoads];
+#pragma unroll
+  for (int i = 0; i < kLoads; ++i) {
+    const int c = tid + S::kThreads * i;
+    const int column = c / kChunks, part = c % kChunks;
+    int matrix, row;
+    b_source(column, matrix, row);
+    b_src[i] = w_base[matrix] + static_cast<std::size_t>(row) * kRowBytes + part * 16;
+    b_dst[i] = static_cast<unsigned>(column * 128 + (((Fp4 ? 2 * part : part) ^ (column & 7)) << 4));
+  }
+  const uint8_t* bs_src = nullptr;  // the column's 4 scale bytes of a stage (tid < BN)
+  if (tid < BN) {
+    int matrix, row;
+    b_source(tid, matrix, row);
+    bs_src = s_base[matrix] + static_cast<std::size_t>(Fp4 ? row : row / 32) * kScaleRow;
+  }
+  __syncthreads();  // rows_s
+  // A: chunks c = tid + 512 i (row c / 8, part tid % 8; rows 64 apart), and
+  // the row's 4 scales of a stage (tid < BM).
+  constexpr int kAIters = (BM * 8 + S::kThreads - 1) / S::kThreads;
+  const uint8_t* a_src[kAIters];
+  int a_bytes[kAIters];
+#pragma unroll
+  for (int i = 0; i < kAIters; ++i) {
+    const int c = tid + S::kThreads * i;
+    const int row = c < BM * 8 ? rows_s[c >> 3] : -1;
+    a_src[i] = row >= 0 ? args.a + static_cast<std::size_t>(row) * K + (tid & 7) * 16 : args.a;
+    a_bytes[i] = row >= 0 ? 16 : 0;
+  }
+  const unsigned a_dst = static_cast<unsigned>((tid >> 3) * 128 + (((tid & 7) ^ ((tid >> 3) & 7)) << 4));
+  const bool a_scale_thread = tid < BM;
+  const int a_scale_row = a_scale_thread ? rows_s[tid] : -1;
+  const float* as_src =
+      a_scale_row >= 0 ? args.a_scale + static_cast<std::size_t>(a_scale_row) * (K / 32) : args.a_scale;
+  const int as_bytes = a_scale_row >= 0 ? 16 : 0;
+
+  const unsigned smem_u = smem_address(smem);
+  auto issue_a = [&](int stage, int ring) {
+    const unsigned base = smem_u + static_cast<unsigned>(ring * S::kAStage);
+#pragma unroll
+    for (int i = 0; i < kAIters; ++i)
+      if (tid + S::kThreads * i < BM * 8)
+        cp_async16(base + a_dst + i * (S::kThreads / 8) * 128, a_src[i] + stage * 128, a_bytes[i]);
+    if (a_scale_thread) cp_async16(base + BM * 128 + tid * 16, as_src + stage * 4, as_bytes);
+  };
+
+  struct BRegs {
+    uint4 v[kLoads];
+    unsigned scale;
+  };
+  auto load_b = [&](int stage, BRegs& r) {
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) r.v[i] = load_stream(b_src[i] + stage * (kChunks * 16));
+    r.scale = tid < BN ? load_stream32(bs_src + stage * 4) : 0U;
+  };
+  // The FP4 -> E4M3 tables pinned in registers (not rematerialized per use).
+  unsigned table_lo, table_hi;
+  asm volatile("mov.b32 %0, 0x3c383000;" : "=r"(table_lo));
+  asm volatile("mov.b32 %0, 0x4c484440;" : "=r"(table_hi));
+  auto widen = [&](unsigned w, unsigned& lo, unsigned& hi) {
+    const unsigned magnitude = w & 0x77777777U;
+    const unsigned negative = (w >> 1) & 0x44444444U;
+    lo = __byte_perm(table_lo, table_hi, magnitude) | __byte_perm(0U, 0x80808080U, negative);
+    hi = __byte_perm(table_lo, table_hi, magnitude >> 16) | __byte_perm(0U, 0x80808080U, negative >> 16);
+  };
+  // Half h of every chunk into B buffer `buffer` (FP4: E4M3 chunk 2p + h; FP8:
+  // the chunks i with i % 2 == h).
+  auto store_b_half = [&](const BRegs& r, int buffer, int h) {
+    uint8_t* b_stage = smem + S::kBOffset + buffer * S::kBStage;
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+      if constexpr (Fp4) {
+        uint4 out;
+        widen(h ? r.v[i].z : r.v[i].x, out.x, out.y);
+        widen(h ? r.v[i].w : r.v[i].y, out.z, out.w);
+        *reinterpret_cast<uint4*>(b_stage + (b_dst[i] ^ static_cast<unsigned>(h << 4))) = out;
+      } else {
+        if (i % 2 == h || (kLoads == 1 && h == 0)) *reinterpret_cast<uint4*>(b_stage + b_dst[i]) = r.v[i];
+      }
+    }
+  };
+  auto store_b_scales = [&](const BRegs& r, int buffer) {
+    if (tid < BN) {
+      float* scales = reinterpret_cast<float*>(smem + S::kBOffset + buffer * S::kBStage + BN * 128);
+#pragma unroll
+      for (int kb = 0; kb < 4; ++kb) scales[kb * BN + tid] = e8m0_to_float((r.scale >> (8 * kb)) & 255U);
+    }
+  };
+
+  float acc[MT][4][4];
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0F;
+
+  // ---- prologue: B(0) straight into buffer 0, B(1) / B(2) in the two register
+  // sets; A(0), A(1) in flight.
+  BRegs set0, set1;
+  load_b(0, set0);
+  store_b_half(set0, 0, 0);
+  store_b_half(set0, 0, 1);
+  store_b_scales(set0, 0);
+  load_b(1, set0);
+  load_b(2, set1);
+  issue_a(0, 0);
+  cp_async_commit();
+  issue_a(1, 1);
+  cp_async_commit();
+
+  // ---- fragment addressing (byte offsets inside a stage)
+  const int a_row0 = wm * MT * 16;
+  const unsigned a_frag = static_cast<unsigned>((a_row0 + (lane & 7) + 8 * ((lane >> 3) & 1)) * 128);
+  const int a_hi = lane >> 4, lo7 = lane & 7;
+  const int b_matrix = lane >> 3;
+  const unsigned b_frag0 = static_cast<unsigned>((b_column<S>(wn, b_matrix >> 1) + lo7) * 128);
+  const unsigned b_frag1 = static_cast<unsigned>((b_column<S>(wn, 2 + (b_matrix >> 1)) + lo7) * 128);
+  const int b_hi = b_matrix & 1;
+  const float* sa_thread = reinterpret_cast<const float*>(smem + BM * 128) + (a_row0 + g) * 4;
+  const float* sb_thread =
+      reinterpret_cast<const float*>(smem + S::kBOffset + BN * 128) + b_column<S>(wn, 0) + 2 * q;
+
+  // One K stage: the MMAs of `stage` interleaved with storing B(stage + 1)
+  // from `regs`, which then load B(stage + 3).
+  auto step = [&](int stage, int ring, BRegs& regs) {
+    cp_async_wait<S::kRing - 2>();
+    __syncthreads();  // A(stage), B(stage) visible; the buffers of stage - 1 are free
+    if (stage + 2 < S::kStages) issue_a(stage + 2, ring == 0 ? 2 : ring - 1);
+    cp_async_commit();
+    const unsigned a_address = smem_u + static_cast<unsigned>(ring * S::kAStage);
+    const unsigned b_address = smem_u + static_cast<unsigned>(S::kBOffset + (stage & 1) * S::kBStage);
+    const float* sa = sa_thread + ring * (S::kAStage / 4);
+    const float* sb = sb_thread + (stage & 1) * (S::kBStage / 4);
+    const int next = (stage + 1) & 1;
+    const bool store_next = stage + 1 < S::kStages;
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+      unsigned b[4][2];
+      const unsigned b_chunk = static_cast<unsigned>(((2 * kb + b_hi) ^ lo7) << 4);
+      {
+        unsigned r[4];
+        ldsm_x4(r, b_address + b_frag0 + b_chunk);
+        b[0][0] = r[0];
+        b[0][1] = r[1];
+        b[1][0] = r[2];
+        b[1][1] = r[3];
+        ldsm_x4(r, b_address + b_frag1 + b_chunk);
+        b[2][0] = r[0];
+        b[2][1] = r[1];
+        b[3][0] = r[2];
+        b[3][1] = r[3];
+      }
+      float2 sbv[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        sbv[j] = *reinterpret_cast<const float2*>(sb + kb * BN + (b_column<S>(0, j) - b_column<S>(0, 0)));
+      const unsigned a_chunk = static_cast<unsigned>(((2 * kb + a_hi) ^ lo7) << 4);
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        unsigned a[4];
+        ldsm_x4(a, a_address + a_frag + i * 16 * 128 + a_chunk);
+        const float sa0 = sa[i * 64 + kb];
+        const float sa1 = sa[i * 64 + 32 + kb];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float d[4];
+          mma_e4m3(d, a, b[j][0], b[j][1]);
+          acc[i][j][0] = __fmaf_rn(__fmul_rn(d[0], sa0), sbv[j].x, acc[i][j][0]);
+          acc[i][j][1] = __fmaf_rn(__fmul_rn(d[1], sa0), sbv[j].y, acc[i][j][1]);
+          acc[i][j][2] = __fmaf_rn(__fmul_rn(d[2], sa1), sbv[j].x, acc[i][j][2]);
+          acc[i][j][3] = __fmaf_rn(__fmul_rn(d[3], sa1), sbv[j].y, acc[i][j][3]);
+        }
+      }
+      if (store_next) {
+        if (kb == 0) store_b_half(regs, next, 0);
+        if (kb == 1) store_b_half(regs, next, 1);
+        if (kb == 2) store_b_scales(regs, next);
+      }
+      if (kb == 3 && stage + 3 < S::kStages) load_b(stage + 3, regs);
+    }
+  };
+  static_assert(S::kStages % 2 == 0 && S::kRing == 3);
+  int ring = 0;
+  for (int stage = 0; stage < S::kStages; stage += 2) {
+    step(stage, ring, set0);
+    ring = ring == 2 ? 0 : ring + 1;
+    step(stage + 1, ring, set1);
+    ring = ring == 2 ? 0 : ring + 1;
+  }
+  cp_async_wait<0>();
+  __syncthreads();  // A / B buffers are free for the epilogue staging
+
+  if constexpr (UpGemm) {
+    // ---- gate (tiles 0, 1) / up (tiles 2, 3) -> (weighted) SwiGLU -> BF16 h tile
+    uint8_t* h_tile = smem;
+#pragma unroll
+    for (int i = 0; i < MT; ++i) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int r = a_row0 + 16 * i + g + 8 * half;
+        const int p = p0 + r;
+        if (p >= p1) continue;
+        const float weight = args.pair_weight != nullptr ? args.pair_weight[p] : 1.0F;
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+          float h[2];
+#pragma unroll
+          for (int c = 0; c < 2; ++c) {
+            const float gate = bf16_round(acc[i][jj][2 * half + c]);
+            const float up = bf16_round(acc[i][jj + 2][2 * half + c]);
+            h[c] = args.pair_weight != nullptr ? weighted_swiglu(gate, up, weight) : plain_swiglu(gate, up);
+          }
+          const int column = 16 * wn + 8 * jj + 2 * q;  // within the CTA's gate columns
+          const unsigned packed = bf16_pair(h[0], h[1]);
+          *reinterpret_cast<unsigned*>(h_tile + r * S::kStagePitch + column * 2) = packed;
+          const std::size_t o = static_cast<std::size_t>(p) * kInter + n0 + column;  // debug: absolute pair
+          if (args.debug_gate != nullptr)
+            *reinterpret_cast<unsigned*>(args.debug_gate + o) =
+                bf16_pair(acc[i][jj][2 * half], acc[i][jj][2 * half + 1]);
+          if (args.debug_up != nullptr)
+            *reinterpret_cast<unsigned*>(args.debug_up + o) =
+                bf16_pair(acc[i][jj + 2][2 * half], acc[i][jj + 2][2 * half + 1]);
+          if (args.debug_h != nullptr) *reinterpret_cast<unsigned*>(args.debug_h + o) = packed;
+        }
+      }
+    }
+    __syncthreads();
+    // ---- act_quant of the 32-wide blocks: 8 lanes per block, 4 blocks per warp
+    constexpr int kBlocks = S::kOutColumns / 32;
+    const int tasks = (p1 - p0) * kBlocks;
+    for (int base_task = warp * 4; base_task < BM * kBlocks; base_task += S::kWarps * 4) {
+      const int task = base_task + (lane >> 3);
+      const int r = task / kBlocks, b = task % kBlocks, quarter = lane & 7;
+      uint2 raw = make_uint2(0U, 0U);
+      if (task < tasks)
+        raw = *reinterpret_cast<const uint2*>(h_tile + r * S::kStagePitch + (32 * b + 4 * quarter) * 2);
+      const float v[4]{bf16_bits_to_float(raw.x & 0xffffU), bf16_bits_to_float(raw.x >> 16),
+                       bf16_bits_to_float(raw.y & 0xffffU), bf16_bits_to_float(raw.y >> 16)};
+      unsigned byte;
+      float scale_float;
+      const unsigned word = act_quant4(v, byte, scale_float);
+      if (task < tasks) {
+        const std::size_t row = static_cast<std::size_t>(h0 + r);
+        *reinterpret_cast<unsigned*>(args.h + row * kInter + n0 + 32 * b + 4 * quarter) = word;
+        if (quarter == 0) args.h_scale[row * (kInter / 32) + n0 / 32 + b] = scale_float;
+      }
+    }
+  } else {
+    // ---- BF16 down outputs, staged for 16-byte row stores
+    uint8_t* tile = smem;
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int r = a_row0 + 16 * i + g + 8 * half;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          *reinterpret_cast<unsigned*>(tile + r * S::kStagePitch + (b_column<S>(wn, j) + 2 * q) * 2) =
+              bf16_pair(acc[i][j][2 * half], acc[i][j][2 * half + 1]);
+      }
+    __syncthreads();
+    const int rows = p1 - p0;
+    constexpr int kChunks = BN / 8;  // 16-byte chunks per row
+    for (int c = tid; c < rows * kChunks; c += S::kThreads) {
+      const int r = c / kChunks, part = c % kChunks;
+      const uint4 v = *reinterpret_cast<const uint4*>(tile + r * S::kStagePitch + part * 16);
+      const int pair = p0 + r;
+      const int row = args.out_ring != 0 ? pair % args.out_ring : pair;
+      *reinterpret_cast<uint4*>(args.out + static_cast<std::size_t>(row) * kHidden + n0 + part * 8) = v;
+    }
+  }
+}
+
+// ------------------------------------------------------------------ small-M rows path
+// Layers whose owned Experts hold <= 16 pairs each (verify spans, tiny prefill
+// turns) and shared Experts of <= 16 rows run these kernels instead of the
+// grouped GEMM. Schedule of the decode twins (fp4_gemv_m1.cu warp_columns,
+// fp8_gemv_m1.cu): one warp owns 8 output columns over the whole K, streams its
+// 8 weight rows into registers two 8-block steps ahead and transposes them
+// through a private 2-slot shared buffer. The piece's r <= R pairs sit in MMA A
+// rows 0..r-1 (row g: a0 / a2, row g + 8: a1 / a3; rows beyond r are zero), the
+// rows the twins leave zero. An MMA output element depends only on its own A
+// row and B column (slot invariance probed on GB10), so every element sees the
+// twin's products in the same k slots and the same chain
+// acc = FFMA(FMUL(C, sa), sb, acc), K blocks ascending, then BF16 RN. A rows
+// are staged CTA-wide one step at a time (3-step cp.async ring). Up: 8 warps =
+// 32 gate + 32 up columns, then the grouped epilogue's arithmetic (BF16 gate /
+// up, (weighted) SwiGLU, BF16, act_quant of the 32-wide block). Down: 4 warps
+// = 32 output columns, BF16 into the ring slot (routed) or the row (shared).
+constexpr int kRowsStepKb = 8;  // K blocks per step
+constexpr int kRowsRing = 3;    // A steps in flight
+constexpr int kSmallPairs = 16;  // most pairs of one Expert (piece) on this path
+
+template <int K, bool Fp4, bool Up, int R>
+struct RowsShape {
+  static_assert(R == 8 || R == 16);
+  static constexpr int kWarps = Up ? 8 : 4;
+  static constexpr int kThreads = kWarps * 32;
+  static constexpr int kSteps = K / (32 * kRowsStepKb);
+  static constexpr int kTiles = (Up ? kInter : kHidden) / 32;  // CTAs per piece
+  static constexpr int kARow = 32 * kRowsStepKb + 16;          // bytes per A row and step (+16 pad)
+  static constexpr int kASlot = R * kARow;
+  static constexpr int kSStride = 12;                          // floats per A scale row (8 used)
+  static constexpr int kSSlot = R * kSStride * 4;
+  static constexpr int kWRow = (Fp4 ? 16 : 32) * kRowsStepKb + 16;  // weight bytes per row and step (+16)
+  static constexpr int kWSlot = 8 * kWRow;
+  static constexpr int kWarpBytes = 2 * kWSlot + (Fp4 ? 64 * 4 : 0);  // FP4: + converted weight scales
+  static constexpr int kSOffset = kRowsRing * kASlot;
+  static constexpr int kWOffset = kSOffset + kRowsRing * kSSlot;
+  static constexpr int kBScaleOffset = kWOffset + kWarps * kWarpBytes;  // FP8: [Up ? 2 : 1][K / 32] floats
+  static constexpr int kRowsOffset = kBScaleOffset + (Fp4 ? 0 : (Up ? 2 : 1) * (K / 32) * 4);
+  static constexpr int kSmemBytes = kRowsOffset + R * 4;
+  static_assert(!Up || 2 * R * 32 * 4 <= kSOffset, "gate / up staging over the A ring");
+  static_assert(K % (32 * kRowsStepKb) == 0 && kSteps >= 2 && kSOffset % 16 == 0 && kWOffset % 16 == 0);
+  static_assert(kSmemBytes <= 101376, "shared memory");
+};
+
+template <int K, bool Fp4, bool Up, int R>
+__global__ void __launch_bounds__(RowsShape<K, Fp4, Up, R>::kThreads)
+    rows_gemm_kernel(const __grid_constant__ GemmArgs args, const __grid_constant__ Wave wave) {
+  using S = RowsShape<K, Fp4, Up, R>;
+  extern __shared__ __align__(1024) uint8_t smem[];  // as ffn_gemm_kernel (one declaration per TU)
+  const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const int group = lane >> 2, quad = lane & 3;
+  const int piece = static_cast<int>(blockIdx.x) / S::kTiles;
+  const int col0 = (static_cast<int>(blockIdx.x) % S::kTiles) * 32;
+  const int p0 = wave.pair_begin[piece];
+  const int rows = wave.pair_end[piece] - p0;  // 1..R
+  const int h0 = wave.h_begin[piece];
+  int32_t* a_rows = reinterpret_cast<int32_t*>(smem + S::kRowsOffset);
+  if (tid < R)
+    a_rows[tid] = tid < rows ? (args.a_row != nullptr ? args.a_row[p0 + tid] : args.a_local ? h0 + tid : p0 + tid)
+                             : -1;
+  // This warp's 8 columns of one matrix (up: warps 0-3 gate, 4-7 up).
+  const int matrix = Up ? warp >> 2 : 0;
+  const int column0 = col0 + 8 * (Up ? (warp & 3) : warp);
+  const uint8_t* weights;
+  const uint8_t* weight_scales;
+  if constexpr (Fp4) {
+    const uint8_t* block = wave.block[piece];
+    weights = block + (Up ? (matrix != 0 ? kW3 : kW1) : kW2);
+    weight_scales = block + (Up ? (matrix != 0 ? kS3 : kS1) : kS2);
+  } else {
+    weights = matrix != 0 ? args.w1 : args.w0;
+    weight_scales = matrix != 0 ? args.s1 : args.s0;
+  }
+  float* b_scale = reinterpret_cast<float*>(smem + S::kBScaleOffset);  // FP8: the CTA's 32-column group(s)
+  if constexpr (!Fp4) {
+    for (int i = tid; i < (Up ? 2 : 1) * (K / 32); i += S::kThreads) {
+      const int m = i / (K / 32), kb = i % (K / 32);
+      b_scale[i] = e8m0_to_float(__ldg((m != 0 ? args.s1 : args.s0) + static_cast<std::size_t>(col0 / 32) * (K / 32) + kb));
+    }
+  }
+  __syncthreads();  // a_rows, FP8 weight scales
+
+  // ---- A: the piece's rows, one step (8 K blocks: 256 B + 8 scales) per ring slot
+  auto issue_a = [&](int step) {
+    uint8_t* a_slot = smem + (step % kRowsRing) * S::kASlot;
+    float* s_slot = reinterpret_cast<float*>(smem + S::kSOffset + (step % kRowsRing) * S::kSSlot);
+    constexpr int kAChunks = R * 16, kSChunks = R * 2;
+    for (int c = tid; c < kAChunks + kSChunks; c += S::kThreads) {
+      if (c < kAChunks) {
+        const int r = c >> 4, part = c & 15, row = a_rows[r];
+        const uint8_t* source = row >= 0 ? args.a + static_cast<std::size_t>(row) * K + step * 256 + part * 16 : args.a;
+        cp_async16(smem_address(a_slot + r * S::kARow + part * 16), source, row >= 0 ? 16 : 0);
+      } else {
+        const int r = (c - kAChunks) >> 1, half = (c - kAChunks) & 1, row = a_rows[r];
+        const float* source =
+            row >= 0 ? args.a_scale + static_cast<std::size_t>(row) * (K / 32) + step * 8 + half * 4 : args.a_scale;
+        cp_async16(smem_address(s_slot + r * S::kSStride + half * 4), source, row >= 0 ? 16 : 0);
+      }
+    }
+  };
+
+  // ---- weights: the twins' per-warp streaming (two steps ahead in registers)
+  uint8_t* warp_buffer = smem + S::kWOffset + warp * S::kWarpBytes;
+  struct Step {
+    uint4 v[Fp4 ? 2 : 4];
+    unsigned s[2];
+  };
+  auto load_w = [&](int step) {
+    Step x{};
+    if constexpr (Fp4) {  // 16 B chunk lane % 8 of rows lane / 8 and 4 + lane / 8; scales (row, kb lane % 8)
+      const uint8_t* b = weights + static_cast<std::size_t>(column0 + (lane >> 3)) * (K / 2) + (lane & 7) * 16 + step * 128;
+      x.v[0] = load_stream(b);
+      x.v[1] = load_stream(b + 4 * (K / 2));
+      const uint8_t* s = weight_scales + static_cast<std::size_t>(column0 + (lane >> 3)) * (K / 32) + (lane & 7) + step * 8;
+      x.s[0] = __ldg(s);
+      x.s[1] = __ldg(s + 4 * (K / 32));
+    } else {  // 8 rows x 256 B: chunk lane + 32 i = (row c / 16, part c % 16)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int c = lane + 32 * i;
+        x.v[i] = load_stream(weights + static_cast<std::size_t>(column0 + (c >> 4)) * K + step * 256 + (c & 15) * 16);
+      }
+    }
+    return x;
+  };
+  auto store_w = [&](const Step& x, int step) {
+    uint8_t* slot = warp_buffer + (step & 1) * S::kWSlot;
+    if constexpr (Fp4) {
+      const int copy_row = lane >> 3, chunk = lane & 7;
+      *reinterpret_cast<uint4*>(slot + copy_row * S::kWRow + chunk * 16) = x.v[0];
+      *reinterpret_cast<uint4*>(slot + (copy_row + 4) * S::kWRow + chunk * 16) = x.v[1];
+      // Scale of (row v / 8, kb v % 8) for v = lane (+32) -> layout quad, kb, row parity.
+      float* scratch = reinterpret_cast<float*>(warp_buffer + 2 * S::kWSlot);
+      scratch[(copy_row >> 1) * 16 + chunk * 2 + (copy_row & 1)] = e8m0_to_float(x.s[0]);
+      scratch[((copy_row + 4) >> 1) * 16 + chunk * 2 + (copy_row & 1)] = e8m0_to_float(x.s[1]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int c = lane + 32 * i;
+        *reinterpret_cast<uint4*>(slot + (c >> 4) * S::kWRow + (c & 15) * 16) = x.v[i];
+      }
+    }
+  };
+
+  issue_a(0);
+  cp_async_commit();
+  issue_a(1);
+  cp_async_commit();
+  Step current = load_w(0), ahead = load_w(1);
+  float acc[4]{};  // row g: columns 2q, 2q + 1; row g + 8: the same
+  const int b_read = group * S::kWRow + 4 * (quad >> 1);  // FP4 fragment unit pair
+  const unsigned halves = (quad & 1) != 0 ? 0x7632U : 0x5410U;
+  for (int step = 0; step < S::kSteps; ++step) {
+    cp_async_wait<1>();  // A step `step` (this thread's copies)
+    __syncthreads();     // ... every thread's; A slot (step - 1) % 3 and weight slot step & 1 are free
+    if (step + 2 < S::kSteps) issue_a(step + 2);
+    cp_async_commit();
+    store_w(current, step);
+    current = ahead;
+    if (step + 2 < S::kSteps) ahead = load_w(step + 2);
+    __syncwarp();  // the step's weights (and FP4 scales) are visible to the warp
+    const uint8_t* a_slot = smem + (step % kRowsRing) * S::kASlot;
+    const float* s_slot = reinterpret_cast<const float*>(smem + S::kSOffset + (step % kRowsRing) * S::kSSlot);
+    const uint8_t* w_slot = warp_buffer + (step & 1) * S::kWSlot;
+    const auto* a_low = reinterpret_cast<const unsigned*>(a_slot + group * S::kARow);
+    const float* sa_low = s_slot + group * S::kSStride;
+    float scale_b0[kRowsStepKb]{}, scale_b1[kRowsStepKb]{};
+    if constexpr (Fp4) {
+      const float* scratch = reinterpret_cast<const float*>(warp_buffer + 2 * S::kWSlot);
+      float4 sb[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) sb[i] = reinterpret_cast<const float4*>(scratch)[quad * 4 + i];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        scale_b0[2 * i] = sb[i].x;
+        scale_b0[2 * i + 1] = sb[i].z;
+        scale_b1[2 * i] = sb[i].y;
+        scale_b1[2 * i + 1] = sb[i].w;
+      }
+    } else {
+#pragma unroll
+      for (int kb = 0; kb < kRowsStepKb; ++kb)
+        scale_b0[kb] = scale_b1[kb] = b_scale[matrix * (K / 32) + step * kRowsStepKb + kb];
+    }
+#pragma unroll
+    for (int kb = 0; kb < kRowsStepKb; ++kb) {
+      unsigned a[4]{a_low[kb * 8 + quad], 0U, a_low[kb * 8 + 4 + quad], 0U};
+      if constexpr (R == 16) {
+        const auto* a_high = reinterpret_cast<const unsigned*>(a_slot + (group + 8) * S::kARow);
+        a[1] = a_high[kb * 8 + quad];
+        a[3] = a_high[kb * 8 + 4 + quad];
+      }
+      unsigned b0, b1;
+      if constexpr (Fp4) {
+        const unsigned first = *reinterpret_cast<const unsigned*>(w_slot + b_read + kb * 16);
+        const unsigned second = *reinterpret_cast<const unsigned*>(w_slot + b_read + kb * 16 + 8);
+        fp4x8_to_e4m3(__byte_perm(first, second, halves), b0, b1);
+      } else {
+        const auto* b_row = reinterpret_cast<const unsigned*>(w_slot + group * S::kWRow);
+        b0 = b_row[kb * 8 + quad];
+        b1 = b_row[kb * 8 + 4 + quad];
+      }
+      float d[4];
+      mma_e4m3(d, a, b0, b1);
+      const float sa = sa_low[kb];
+      acc[0] = __fmaf_rn(__fmul_rn(d[0], sa), scale_b0[kb], acc[0]);
+      acc[1] = __fmaf_rn(__fmul_rn(d[1], sa), scale_b1[kb], acc[1]);
+      if constexpr (R == 16) {
+        const float sa_high = s_slot[(group + 8) * S::kSStride + kb];
+        acc[2] = __fmaf_rn(__fmul_rn(d[2], sa_high), scale_b0[kb], acc[2]);
+        acc[3] = __fmaf_rn(__fmul_rn(d[3], sa_high), scale_b1[kb], acc[3]);
+      }
+    }
+  }
+  cp_async_wait<0>();
+  __syncthreads();  // every warp is done with the A ring (the up epilogue stages over it)
+
+  if constexpr (Up) {
+    // ---- BF16 gate / up [2][R][32] -> (weighted) SwiGLU -> BF16 -> act_quant per row
+    float* stage = reinterpret_cast<float*>(smem);
+    const int column = 8 * (warp & 3) + 2 * quad;
+    if (group < rows) {
+      stage[(matrix * R + group) * 32 + column] = bf16_round(acc[0]);
+      stage[(matrix * R + group) * 32 + column + 1] = bf16_round(acc[1]);
+    }
+    if constexpr (R == 16) {
+      if (group + 8 < rows) {
+        stage[(matrix * R + group + 8) * 32 + column] = bf16_round(acc[2]);
+        stage[(matrix * R + group + 8) * 32 + column + 1] = bf16_round(acc[3]);
+      }
+    }
+    __syncthreads();
+    if (tid < R * 8) {  // whole warps: 8 lanes = one row's 32-wide block (act_quant4 shuffles inside them)
+      const int r = tid >> 3, quarter = tid & 7;
+      const bool valid = r < rows;
+      const int p = p0 + r;
+      const float weight = valid && args.pair_weight != nullptr ? args.pair_weight[p] : 1.0F;
+      float gate[4]{}, up[4]{}, v[4]{};
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        gate[c] = stage[r * 32 + 4 * quarter + c];
+        up[c] = stage[(R + r) * 32 + 4 * quarter + c];
+        v[c] = bf16_round(args.pair_weight != nullptr ? weighted_swiglu(gate[c], up[c], weight)
+                                                      : plain_swiglu(gate[c], up[c]));
+      }
+      unsigned byte;
+      float scale_float;
+      const unsigned word = act_quant4(v, byte, scale_float);
+      if (valid) {
+        const std::size_t h_row = static_cast<std::size_t>(h0 + r);
+        *reinterpret_cast<unsigned*>(args.h + h_row * kInter + col0 + 4 * quarter) = word;
+        if (quarter == 0) args.h_scale[h_row * (kInter / 32) + col0 / 32] = scale_float;
+        const std::size_t o = static_cast<std::size_t>(p) * kInter + col0 + 4 * quarter;  // debug: absolute pair
+        auto bits = [](float a, float b) { return (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000U); };
+        if (args.debug_gate != nullptr) {
+          *reinterpret_cast<unsigned*>(args.debug_gate + o) = bits(gate[0], gate[1]);
+          *reinterpret_cast<unsigned*>(args.debug_gate + o + 2) = bits(gate[2], gate[3]);
+        }
+        if (args.debug_up != nullptr) {
+          *reinterpret_cast<unsigned*>(args.debug_up + o) = bits(up[0], up[1]);
+          *reinterpret_cast<unsigned*>(args.debug_up + o + 2) = bits(up[2], up[3]);
+        }
+        if (args.debug_h != nullptr) {
+          *reinterpret_cast<unsigned*>(args.debug_h + o) = bits(v[0], v[1]);
+          *reinterpret_cast<unsigned*>(args.debug_h + o + 2) = bits(v[2], v[3]);
+        }
+      }
+    }
+  } else {
+    // ---- BF16 outputs of rows g and g + 8, columns 2q, 2q + 1
+    const int column = column0 + 2 * quad;
+    auto out_row = [&](int r) {
+      const int p = p0 + r;
+      return static_cast<std::size_t>(args.out_ring != 0 ? p % args.out_ring : p);
+    };
+    if (group < rows)
+      *reinterpret_cast<unsigned*>(args.out + out_row(group) * kHidden + column) = bf16_pair(acc[0], acc[1]);
+    if constexpr (R == 16) {
+      if (group + 8 < rows)
+        *reinterpret_cast<unsigned*>(args.out + out_row(group + 8) * kHidden + column) = bf16_pair(acc[2], acc[3]);
+    }
+  }
+}
+
+// ------------------------------------------------------------------ combine / finish
+// Pairs [pair0, pair_end) = the next owned Experts in ascending id whose pair
+// outputs are all in the ring (slot = pair % ring). Per row (its first pair in
+// the range leads): y = (first owned route ? +0 : y) + the range's BF16 pair
+// outputs in ascending Expert id -- the decode's order however the Experts
+// arrived and were launched.
+__global__ void __launch_bounds__(320) combine_kernel(const int32_t* __restrict__ pair_row,
+                                                      const int32_t* __restrict__ pair_rank,
+                                                      const int32_t* __restrict__ row_pair,
+                                                      const int32_t* __restrict__ row_count,
+                                                      const uint16_t* __restrict__ pair_out, int ring,
+                                                      int pair0, int pair_end, float* __restrict__ y) {
+  const int p = pair0 + static_cast<int>(blockIdx.x);
+  const int row = pair_row[p], rank = pair_rank[p];
+  if (rank > 0 && row_pair[row * kTopK + rank - 1] >= pair0) return;
+  const int column = 16 * static_cast<int>(threadIdx.x);
+  float* target = y + static_cast<std::size_t>(row) * kHidden + column;
+  float acc[16];
+  if (rank == 0) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0F;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; i += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(target + i);
+      acc[i] = v.x;
+      acc[i + 1] = v.y;
+      acc[i + 2] = v.z;
+      acc[i + 3] = v.w;
+    }
+  }
+  const int count = row_count[row];
+  for (int j = rank; j < count; ++j) {
+    const int pair = row_pair[row * kTopK + j];
+    if (pair >= pair_end) break;
+    const uint16_t* source = pair_out + static_cast<std::size_t>(pair % ring) * kHidden + column;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint4 v = *reinterpret_cast<const uint4*>(source + 8 * h);
+      const unsigned words[4]{v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        acc[8 * h + 2 * w] = __fadd_rn(acc[8 * h + 2 * w], bf16_bits_to_float(words[w] & 0xffffU));
+        acc[8 * h + 2 * w + 1] = __fadd_rn(acc[8 * h + 2 * w + 1], bf16_bits_to_float(words[w] >> 16));
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 16; i += 4)
+    *reinterpret_cast<float4*>(target + i) = make_float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
+}
+
+// Rows without an owned route: the decode's memset (+0).
+__global__ void __launch_bounds__(320) zero_rows_kernel(const int32_t* __restrict__ row_count,
+                                                        float* __restrict__ y) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row_count[row] != 0) return;
+  float4* target = reinterpret_cast<float4*>(y + static_cast<std::size_t>(row) * kHidden) + 4 * threadIdx.x;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) target[i] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+}
+
+// branch = bf16(y + shared) (deepseek_v41_combine / ffn_finish); with hc the
+// ffn_finish hc_post of all four copies of the thread's columns (in place ok).
+__global__ void __launch_bounds__(256) finish_kernel(const float* __restrict__ y,
+                                                     const uint16_t* __restrict__ shared,
+                                                     const int32_t* __restrict__ row_ids,
+                                                     MirageV41PrefillHc hc, uint16_t* branch_out) {
+  const int compact = static_cast<int>(blockIdx.y);
+  const int column = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) * 2;
+  if (column >= kHidden) return;
+  const std::size_t row = static_cast<std::size_t>(row_ids[compact]);
+  const float2 routed = *reinterpret_cast<const float2*>(y + static_cast<std::size_t>(compact) * kHidden + column);
+  const unsigned shared_pair =
+      *reinterpret_cast<const unsigned*>(shared + static_cast<std::size_t>(compact) * kHidden + column);
+  const float branch[2]{bf16_round(__fadd_rn(routed.x, bf16_bits_to_float(shared_pair & 0xffffU))),
+                        bf16_round(__fadd_rn(routed.y, bf16_bits_to_float(shared_pair >> 16)))};
+  if (hc.output == nullptr) {
+    *reinterpret_cast<unsigned*>(branch_out + row * kHidden + column) = bf16_pair(branch[0], branch[1]);
+    return;
+  }
+  const uint16_t* residual = static_cast<const uint16_t*>(hc.residual) + row * 4 * kHidden;
+  const float* post = hc.post + row * 4;
+  const float* comb = hc.comb + row * 16;
+  float res[4][2];
+#pragma unroll
+  for (int source = 0; source < 4; ++source) {
+    const unsigned pair = *reinterpret_cast<const unsigned*>(residual + source * kHidden + column);
+    res[source][0] = bf16_bits_to_float(pair & 0xffffU);
+    res[source][1] = bf16_bits_to_float(pair >> 16);
+  }
+  unsigned out[4];
+#pragma unroll
+  for (int destination = 0; destination < 4; ++destination) {
+    float value[2];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      float residual_sum = 0.0F;
+#pragma unroll
+      for (int source = 0; source < 4; ++source)
+        residual_sum = __fadd_rn(residual_sum, __fmul_rn(comb[source * 4 + destination], res[source][c]));
+      value[c] = __fadd_rn(__fmul_rn(post[destination], branch[c]), residual_sum);
+    }
+    out[destination] = bf16_pair(value[0], value[1]);
+  }
+  uint16_t* output = static_cast<uint16_t*>(hc.output) + row * 4 * kHidden;
+#pragma unroll
+  for (int destination = 0; destination < 4; ++destination)
+    *reinterpret_cast<unsigned*>(output + destination * kHidden + column) = out[destination];
+}
+
+// ------------------------------------------------------------------ host side
+constexpr std::size_t align256(std::size_t value) { return (value + 255) & ~std::size_t{255}; }
+
+struct Layout {
+  std::size_t row_ids, route_ids, route_weights, x_fp8, x_scale, counts, offsets, status, row_count,
+      row_pair, pair_row, pair_weight, pair_rank, h, h_scale, pair_out, shared, y, total;
+  std::size_t logits;  // aliases pair_out (only used during route)
+};
+
+// Per super-chunk row: routes, E4M3 x + FP32 scales, pair bookkeeping (6
+// pairs), shared Expert output (BF16) and y (FP32); per ring pair: h (E4M3 +
+// FP32 scales, launch-local) and the BF16 down output (slot pair % ring). Nothing survives a layer.
+Layout layout(int max_rows, int max_wave_pairs) {
+  const std::size_t rows = static_cast<std::size_t>(max_rows);
+  const std::size_t pairs = rows * kTopK;
+  const std::size_t wave = static_cast<std::size_t>(max_wave_pairs);
+  Layout l{};
+  std::size_t at = 0;
+  auto take = [&](std::size_t bytes) {
+    const std::size_t here = at;
+    at += align256(bytes);
+    return here;
+  };
+  l.row_ids = take(rows * 4);
+  l.route_ids = take(rows * kTopK * 4);
+  l.route_weights = take(rows * kTopK * 4);
+  l.x_fp8 = take(rows * kHidden);
+  l.x_scale = take(rows * (kHidden / 32) * 4);
+  l.counts = take(kOwned * 4);
+  l.offsets = take((kOwned + 1) * 4);
+  l.status = take(4);
+  l.row_count = take(rows * 4);
+  l.row_pair = take(rows * kTopK * 4);
+  l.pair_row = take(pairs * 4);
+  l.pair_weight = take(pairs * 4);
+  l.pair_rank = take(pairs * 4);
+  // h / h_scale also hold the shared Expert's intermediate, <= wave rows at a time.
+  l.h = take(wave * kInter);
+  l.h_scale = take(wave * (kInter / 32) * 4);
+  l.pair_out = take(std::max(wave * kHidden * 2, rows * kExperts * 4));
+  l.logits = l.pair_out;
+  l.shared = take(rows * kHidden * 2);
+  l.y = take(rows * kHidden * 4);
+  l.total = at;
+  return l;
+}
+
+template <int BM, bool Fp4, bool UpGemm>
+cudaError_t opt_in_gemm() {
+  return cudaFuncSetAttribute(ffn_gemm_kernel<BM, Fp4, UpGemm>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              GemmShape<BM, Fp4, UpGemm>::kSmemBytes);
+}
+
+// bm: pairs per CTA (64 or 128).
+template <bool Fp4, bool UpGemm>
+cudaError_t launch_gemm(int bm, const GemmArgs& args, const Wave& wave, int tiles, cudaStream_t stream) {
+  if (tiles <= 0) return cudaSuccess;
+  switch (bm) {
+#define MIRAGE_V41_GEMM_CASE(M)                                                                     \
+  case M: {                                                                                         \
+    using S = GemmShape<M, Fp4, UpGemm>;                                                            \
+    ffn_gemm_kernel<M, Fp4, UpGemm><<<dim3(S::kNTiles, static_cast<unsigned>(tiles)), S::kThreads,  \
+                                      S::kSmemBytes, stream>>>(args, wave);                         \
+    return cudaGetLastError();                                                                      \
+  }
+    MIRAGE_V41_GEMM_CASE(64)
+    MIRAGE_V41_GEMM_CASE(128)
+#undef MIRAGE_V41_GEMM_CASE
+    default:
+      return cudaErrorInvalidValue;
+  }
+}
+
+template <bool Fp4, bool Up, int R>
+cudaError_t opt_in_rows() {
+  constexpr int K = Up ? kHidden : kInter;
+  return cudaFuncSetAttribute(rows_gemm_kernel<K, Fp4, Up, R>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              RowsShape<K, Fp4, Up, R>::kSmemBytes);
+}
+
+// Rows kernels over every piece of `wave` (each piece <= rows pairs).
+template <bool Fp4, bool Up>
+cudaError_t launch_rows(int rows, const GemmArgs& args, const Wave& wave, cudaStream_t stream) {
+  if (wave.experts <= 0) return cudaSuccess;
+  constexpr int K = Up ? kHidden : kInter;
+  if (rows <= 8) {
+    using S = RowsShape<K, Fp4, Up, 8>;
+    rows_gemm_kernel<K, Fp4, Up, 8><<<static_cast<unsigned>(wave.experts * S::kTiles), S::kThreads, S::kSmemBytes,
+                                      stream>>>(args, wave);
+  } else if (rows <= 16) {
+    using S = RowsShape<K, Fp4, Up, 16>;
+    rows_gemm_kernel<K, Fp4, Up, 16><<<static_cast<unsigned>(wave.experts * S::kTiles), S::kThreads, S::kSmemBytes,
+                                       stream>>>(args, wave);
+  } else {
+    return cudaErrorInvalidValue;
+  }
+  return cudaGetLastError();
+}
+
+// The shared Expert's n-tile group: a third (up) / a quarter (down) of the
+// n-tiles, so a group's weight slices (~8 MB of FP8) stay in L2 while every
+// m-tile passes, and each activation row is read 3-4 times.
+template <bool UpGemm>
+int shared_n_group(int bm) {
+  const int tiles = bm == 128 ? GemmShape<128, false, UpGemm>::kNTiles : GemmShape<64, false, UpGemm>::kNTiles;
+  const int groups = UpGemm ? 3 : 4;
+  return tiles % groups == 0 ? tiles / groups : 0;
+}
+
+// Pairs per CTA from the average pairs per Expert of a wave (GB10: 64 wins
+// while the wave streams weights, <= 2K rows; 128 from ~8K rows).
+int choose_bm(int pairs, int experts, int forced) {
+  if (forced != 0) return forced;
+  const int average = experts > 0 ? pairs / experts : 0;
+  return average >= 64 ? 128 : 64;
+}
+
+}  // namespace v41_prefill
+
+// ------------------------------------------------------------------ context
+struct MirageV41PrefillFfn {
+  int max_rows{}, max_wave_pairs{}, wave_target{}, owner{};
+  int layer_target{};  // this layer's auto-launch threshold
+  uint8_t* workspace{};
+  v41_prefill::Layout at{};
+  // Mapped pinned block (v41_prefill::kHost*): counts, status, span route ids, flag.
+  uint32_t* host{};
+  uint32_t* host_device{};
+  uint32_t sequence{};  // route() calls; the flag the publish kernel writes
+  cudaEvent_t counted{};
+  // Side stream: a combine overlaps the next launch's up GEMM; the
+  // replicated shared Expert runs there from partial() on (it overlaps the
+  // caller's all-reduce of y); finish() joins it.
+  cudaStream_t side{};
+  cudaEvent_t down_done{}, combine_done{}, side_done{};
+  // predict(): its own stream (never behind the caller's queued GEMMs).
+  cudaStream_t predict{};
+  // Current layer.
+  bool routed{}, partial_done{};
+  bool pending{}, pending_empty{};  // route enqueued, not yet consumed (poll / route())
+  int rows{};
+  const MirageV41PrefillFfnWeights* weights{};
+  uint32_t counts[v41_prefill::kOwned]{};
+  int offsets[v41_prefill::kOwned + 1]{};
+  // Arrival bookkeeping. Experts arrive in any order; their not yet launched
+  // pairs [launch_begin, offsets[e + 1]) wait in the queue. Pair outputs live
+  // in a ring of max_wave_pairs slots (slot = pair % max_wave_pairs): a pair can
+  // be launched only inside the window [combined, combined + max_wave_pairs),
+  // `combined` = the first pair not yet added to y (all lower Experts done).
+  bool arrived[v41_prefill::kOwned]{};
+  const void* block[v41_prefill::kOwned]{};
+  int launch_begin[v41_prefill::kOwned]{};  // first pair of e not yet launched
+  int queued_pairs{};                        // arrived, not yet launched
+  int combined{};                            // pairs [0, combined) are in y
+  int frontier{};                            // the owned Expert holding pair `combined`
+  int waves{};
+  // Test hooks (null in serving): debug copies of the up GEMM's BF16 values.
+  uint16_t* debug_gate{};
+  uint16_t* debug_up{};
+  uint16_t* debug_h{};
+  int forced_bm{};  // bench hook: pairs per GEMM tile (0: automatic)
+  // Small-M path (test / bench hook small_path(): off keeps the grouped GEMM,
+  // the general planning kernels and the side-stream combines).
+  bool small_enabled{true};
+  int small_rows{};   // this layer's rows kernels: 0 (grouped GEMM), 8 or 16 pairs per Expert at most
+  bool one_stream{};  // tiny layer: folded planning, combines on the caller's stream
+
+  template <class T>
+  T* ptr(std::size_t offset) const {
+    return reinterpret_cast<T*>(workspace + offset);
+  }
+};
+
+namespace v41_prefill {
+
+cudaError_t prepare_kernels() {
+  cudaError_t status = cudaSuccess;
+  for (cudaError_t s :
+       {opt_in_gemm<64, true, true>(), opt_in_gemm<128, true, true>(), opt_in_gemm<64, true, false>(),
+        opt_in_gemm<128, true, false>(), opt_in_gemm<64, false, true>(), opt_in_gemm<128, false, true>(),
+        opt_in_gemm<64, false, false>(), opt_in_gemm<128, false, false>(), mirage_v41_router_gemvx_prepare(),
+        opt_in_rows<true, true, 8>(), opt_in_rows<true, true, 16>(), opt_in_rows<true, false, 8>(),
+        opt_in_rows<true, false, 16>(), opt_in_rows<false, true, 8>(), opt_in_rows<false, true, 16>(),
+        opt_in_rows<false, false, 8>(), opt_in_rows<false, false, 16>()})
+    if (s != cudaSuccess) status = s;
+  return status;
+}
+
+// Shared Expert (FP8, replicated) over the compact rows, in chunks of at most
+// max_wave_pairs rows: up (+ SwiGLU + act_quant) into the wave h buffers, down
+// into ffn->shared.
+cudaError_t launch_shared(MirageV41PrefillFfn* f, cudaStream_t stream) {
+  if (f->small_enabled && f->rows <= kSmallPairs) {  // the FP8 twin's schedule over <= 16 rows
+    Wave wave{};
+    wave.experts = 1;
+    wave.pair_begin[0] = 0;
+    wave.pair_end[0] = f->rows;
+    wave.h_begin[0] = 0;
+    GemmArgs up{};
+    up.a = f->ptr<uint8_t>(f->at.x_fp8);
+    up.a_scale = f->ptr<float>(f->at.x_scale);
+    up.w0 = static_cast<const uint8_t*>(f->weights->shared_w1);
+    up.s0 = static_cast<const uint8_t*>(f->weights->shared_w1_scale);
+    up.w1 = static_cast<const uint8_t*>(f->weights->shared_w3);
+    up.s1 = static_cast<const uint8_t*>(f->weights->shared_w3_scale);
+    up.h = f->ptr<uint8_t>(f->at.h);
+    up.h_scale = f->ptr<float>(f->at.h_scale);
+    cudaError_t status = launch_rows<false, true>(f->rows, up, wave, stream);
+    if (status != cudaSuccess) return status;
+    GemmArgs down{};
+    down.a = f->ptr<uint8_t>(f->at.h);
+    down.a_scale = f->ptr<float>(f->at.h_scale);
+    down.a_local = 1;
+    down.w0 = static_cast<const uint8_t*>(f->weights->shared_w2);
+    down.s0 = static_cast<const uint8_t*>(f->weights->shared_w2_scale);
+    down.out = f->ptr<uint16_t>(f->at.shared);
+    return launch_rows<false, false>(f->rows, down, wave, stream);
+  }
+  for (int first = 0; first < f->rows; first += f->max_wave_pairs) {
+    const int rows = std::min(f->max_wave_pairs, f->rows - first);
+    const int bm = f->forced_bm != 0 ? f->forced_bm : rows >= 512 ? 128 : 64;
+    const int tiles = (rows + bm - 1) / bm;
+    Wave wave{};
+    wave.experts = 1;
+    wave.pair_begin[0] = first;
+    wave.pair_end[0] = first + rows;
+    wave.h_begin[0] = 0;
+    wave.tile_begin[0] = 0;
+    wave.tile_begin[1] = tiles;
+    GemmArgs up{};
+    up.a = f->ptr<uint8_t>(f->at.x_fp8);
+    up.a_scale = f->ptr<float>(f->at.x_scale);
+    // a row = compact row (the pair); h row = compact row - first
+    up.w0 = static_cast<const uint8_t*>(f->weights->shared_w1);
+    up.s0 = static_cast<const uint8_t*>(f->weights->shared_w1_scale);
+    up.w1 = static_cast<const uint8_t*>(f->weights->shared_w3);
+    up.s1 = static_cast<const uint8_t*>(f->weights->shared_w3_scale);
+    up.h = f->ptr<uint8_t>(f->at.h);
+    up.h_scale = f->ptr<float>(f->at.h_scale);
+    up.n_group = shared_n_group<true>(bm);
+    cudaError_t status = launch_gemm<false, true>(bm, up, wave, tiles, stream);
+    if (status != cudaSuccess) return status;
+    GemmArgs down{};
+    down.a = f->ptr<uint8_t>(f->at.h);
+    down.a_scale = f->ptr<float>(f->at.h_scale);
+    down.a_local = 1;  // a row = h row; shared row = compact row (out_ring 0)
+    down.w0 = static_cast<const uint8_t*>(f->weights->shared_w2);
+    down.s0 = static_cast<const uint8_t*>(f->weights->shared_w2_scale);
+    down.out = f->ptr<uint16_t>(f->at.shared);
+    down.n_group = shared_n_group<false>(bm);
+    status = launch_gemm<false, false>(bm, down, wave, tiles, stream);
+    if (status != cudaSuccess) return status;
+  }
+  return cudaSuccess;
+}
+
+// One grouped launch over the pieces of `wave` (up + down into the ring).
+cudaError_t launch_wave(MirageV41PrefillFfn* f, Wave& wave, int pairs, cudaStream_t stream) {
+  if (f->small_rows != 0) {  // every piece <= small_rows pairs: the twins' schedule
+    GemmArgs up{};
+    up.a = f->ptr<uint8_t>(f->at.x_fp8);
+    up.a_scale = f->ptr<float>(f->at.x_scale);
+    up.a_row = f->ptr<int32_t>(f->at.pair_row);
+    up.pair_weight = f->ptr<float>(f->at.pair_weight);
+    up.h = f->ptr<uint8_t>(f->at.h);
+    up.h_scale = f->ptr<float>(f->at.h_scale);
+    up.debug_gate = f->debug_gate;
+    up.debug_up = f->debug_up;
+    up.debug_h = f->debug_h;
+    cudaError_t status = launch_rows<true, true>(f->small_rows, up, wave, stream);
+    if (status != cudaSuccess) return status;
+    GemmArgs down{};
+    down.a = f->ptr<uint8_t>(f->at.h);
+    down.a_scale = f->ptr<float>(f->at.h_scale);
+    down.a_local = 1;
+    down.out_ring = f->max_wave_pairs;
+    down.out = f->ptr<uint16_t>(f->at.pair_out);
+    if (!f->one_stream && (status = cudaStreamWaitEvent(stream, f->combine_done, 0)) != cudaSuccess) return status;
+    status = launch_rows<true, false>(f->small_rows, down, wave, stream);
+    if (status == cudaSuccess) ++f->waves;
+    return status;
+  }
+  const int bm = choose_bm(pairs, wave.experts, f->forced_bm);
+  int tiles = 0;
+  for (int i = 0; i < wave.experts; ++i) {
+    wave.tile_begin[i] = tiles;
+    tiles += (wave.pair_end[i] - wave.pair_begin[i] + bm - 1) / bm;
+  }
+  wave.tile_begin[wave.experts] = tiles;
+  GemmArgs up{};
+  up.a = f->ptr<uint8_t>(f->at.x_fp8);
+  up.a_scale = f->ptr<float>(f->at.x_scale);
+  up.a_row = f->ptr<int32_t>(f->at.pair_row);
+  up.pair_weight = f->ptr<float>(f->at.pair_weight);
+  up.h = f->ptr<uint8_t>(f->at.h);
+  up.h_scale = f->ptr<float>(f->at.h_scale);
+  up.debug_gate = f->debug_gate;
+  up.debug_up = f->debug_up;
+  up.debug_h = f->debug_h;
+  cudaError_t status = launch_gemm<true, true>(bm, up, wave, tiles, stream);
+  if (status != cudaSuccess) return status;
+  GemmArgs down{};
+  down.a = f->ptr<uint8_t>(f->at.h);
+  down.a_scale = f->ptr<float>(f->at.h_scale);
+  down.a_local = 1;
+  down.out_ring = f->max_wave_pairs;
+  down.out = f->ptr<uint16_t>(f->at.pair_out);
+  // Ring slots of pairs combined just before may still be read by the side stream.
+  if ((status = cudaStreamWaitEvent(stream, f->combine_done, 0)) != cudaSuccess) return status;
+  status = launch_gemm<true, false>(bm, down, wave, tiles, stream);
+  if (status == cudaSuccess) ++f->waves;
+  return status;
+}
+
+// Adds to y every pair of the ascending run of fully launched owned Experts
+// that starts at the frontier (one combine on the side stream).
+cudaError_t advance(MirageV41PrefillFfn* f, cudaStream_t stream) {
+  const int first = f->combined;
+  while (f->frontier < kOwned &&
+         (f->counts[f->frontier] == 0 || (f->arrived[f->frontier] &&
+                                          f->launch_begin[f->frontier] == f->offsets[f->frontier + 1]))) {
+    ++f->frontier;
+  }
+  int last = f->frontier < kOwned ? f->offsets[f->frontier] : f->offsets[kOwned];
+  // A frontier Expert larger than the ring is combined in launched pieces.
+  if (f->frontier < kOwned && f->arrived[f->frontier]) last = f->launch_begin[f->frontier];
+  if (last == first) return cudaSuccess;
+  cudaError_t status;
+  // Tiny layers combine on the caller's stream (no cross-stream hop per launch).
+  const cudaStream_t combine_stream = f->one_stream ? stream : f->side;
+  if (!f->one_stream && ((status = cudaEventRecord(f->down_done, stream)) != cudaSuccess ||
+                         (status = cudaStreamWaitEvent(f->side, f->down_done, 0)) != cudaSuccess))
+    return status;
+  combine_kernel<<<static_cast<unsigned>(last - first), 320, 0, combine_stream>>>(
+      f->ptr<int32_t>(f->at.pair_row), f->ptr<int32_t>(f->at.pair_rank), f->ptr<int32_t>(f->at.row_pair),
+      f->ptr<int32_t>(f->at.row_count), f->ptr<uint16_t>(f->at.pair_out), f->max_wave_pairs, first, last,
+      f->ptr<float>(f->at.y));
+  if ((status = cudaGetLastError()) == cudaSuccess) status = cudaEventRecord(f->combine_done, combine_stream);
+  f->combined = last;
+  return status;
+}
+
+// Launches every queued pair that fits the ring window, in launches of at most
+// max_wave_pairs pairs (ascending Expert order inside, which keeps the frontier
+// moving), combining the completed ascending prefix after each launch. Pairs
+// beyond the window stay queued until the frontier reaches them.
+cudaError_t launch_queued(MirageV41PrefillFfn* f, cudaStream_t stream) {
+  for (;;) {
+    Wave wave{};
+    int pairs = 0, zeroed = 0;
+    const int window = f->combined + f->max_wave_pairs;
+    for (int e = 0; e < kOwned && pairs < f->max_wave_pairs; ++e) {
+      if (!f->arrived[e]) continue;
+      const int begin = f->launch_begin[e], end = std::min(f->offsets[e + 1], window);
+      if (begin >= end) continue;
+      if (f->block[e] == nullptr) {  // skipped: +0 into its ring slots, no GEMM
+        // Ring slots of pairs combined just before may still be read by the side stream.
+        if (zeroed == 0)
+          if (cudaError_t status = cudaStreamWaitEvent(stream, f->combine_done, 0); status != cudaSuccess)
+            return status;
+        zero_pairs_kernel<<<static_cast<unsigned>(end - begin), 320, 0, stream>>>(f->ptr<uint16_t>(f->at.pair_out),
+                                                                                f->max_wave_pairs, begin);
+        if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+        zeroed += end - begin;
+        f->launch_begin[e] = end;
+        f->queued_pairs -= end - begin;
+        continue;
+      }
+      const int take = std::min(end - begin, f->max_wave_pairs - pairs);
+      wave.block[wave.experts] = static_cast<const uint8_t*>(f->block[e]);
+      wave.pair_begin[wave.experts] = begin;
+      wave.pair_end[wave.experts] = begin + take;
+      wave.h_begin[wave.experts] = pairs;
+      ++wave.experts;
+      pairs += take;
+      f->launch_begin[e] = begin + take;
+      f->queued_pairs -= take;
+    }
+    if (pairs == 0 && zeroed == 0) return cudaSuccess;
+    if (pairs > 0)
+      if (cudaError_t status = launch_wave(f, wave, pairs, stream); status != cudaSuccess) return status;
+    if (cudaError_t status = advance(f, stream); status != cudaSuccess) return status;
+  }
+}
+
+void reset_layer(MirageV41PrefillFfn* f) {
+  f->routed = false;
+  f->partial_done = false;
+  f->pending = false;
+  f->pending_empty = false;
+  f->small_rows = 0;
+  f->one_stream = false;
+  f->rows = 0;
+  f->weights = nullptr;
+  std::fill(std::begin(f->arrived), std::end(f->arrived), false);
+  f->queued_pairs = 0;
+  f->combined = 0;
+  f->frontier = 0;
+  f->waves = 0;
+}
+
+}  // namespace v41_prefill
+
+// ------------------------------------------------------------------ C entries
+extern "C" size_t mirage_v41_prefill_ffn_workspace_bytes(int max_rows, int max_wave_pairs) {
+  if (max_rows <= 0 || max_rows > v41_prefill::kMaxRows || max_wave_pairs < 1024 ||
+      max_wave_pairs > v41_prefill::kMaxRows * v41_prefill::kTopK)
+    return 0;
+  return v41_prefill::layout(max_rows, max_wave_pairs).total;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_create(int max_rows, int max_wave_pairs, int wave_target_pairs,
+                                                     int owner, void* workspace, size_t workspace_bytes,
+                                                     MirageV41PrefillFfn** out) {
+  if (out == nullptr) return cudaErrorInvalidValue;
+  *out = nullptr;
+  const std::size_t need = mirage_v41_prefill_ffn_workspace_bytes(max_rows, max_wave_pairs);
+  if (need == 0 || workspace == nullptr || workspace_bytes < need || (owner != 0 && owner != 1) ||
+      reinterpret_cast<std::uintptr_t>(workspace) % 256 != 0 || wave_target_pairs < 0)
+    return cudaErrorInvalidValue;
+  if (const cudaError_t status = v41_prefill::prepare_kernels(); status != cudaSuccess) return status;
+  auto* f = new (std::nothrow) MirageV41PrefillFfn{};
+  if (f == nullptr) return cudaErrorMemoryAllocation;
+  f->max_rows = max_rows;
+  f->max_wave_pairs = max_wave_pairs;
+  f->wave_target = wave_target_pairs;
+  f->owner = owner;
+  f->workspace = static_cast<uint8_t*>(workspace);
+  f->at = v41_prefill::layout(max_rows, max_wave_pairs);
+  // Mapped: route()'s publish kernel writes counts / status / span ids and the
+  // sequence flag straight into it (route_poll() reads them without a sync).
+  cudaError_t status = cudaHostAlloc(reinterpret_cast<void**>(&f->host), v41_prefill::kHostWords * sizeof(uint32_t),
+                                     cudaHostAllocMapped);
+  if (status == cudaSuccess) {
+    std::memset(f->host, 0, v41_prefill::kHostWords * sizeof(uint32_t));
+    status = cudaHostGetDevicePointer(reinterpret_cast<void**>(&f->host_device), f->host, 0);
+  }
+  if (status == cudaSuccess) status = cudaEventCreateWithFlags(&f->counted, cudaEventDisableTiming);
+  int least = 0, greatest = 0;
+  if (status == cudaSuccess) status = cudaDeviceGetStreamPriorityRange(&least, &greatest);
+  if (status == cudaSuccess) status = cudaStreamCreateWithPriority(&f->side, cudaStreamNonBlocking, greatest);
+  if (status == cudaSuccess) status = cudaStreamCreateWithPriority(&f->predict, cudaStreamNonBlocking, greatest);
+  for (cudaEvent_t* event : {&f->down_done, &f->combine_done, &f->side_done})
+    if (status == cudaSuccess) status = cudaEventCreateWithFlags(event, cudaEventDisableTiming);
+  if (status != cudaSuccess) {
+    mirage_v41_prefill_ffn_destroy(f);
+    return status;
+  }
+  *out = f;
+  return cudaSuccess;
+}
+
+extern "C" void mirage_v41_prefill_ffn_destroy(MirageV41PrefillFfn* ffn) {
+  if (ffn == nullptr) return;
+  for (cudaEvent_t event : {ffn->counted, ffn->down_done, ffn->combine_done, ffn->side_done})
+    if (event != nullptr) cudaEventDestroy(event);
+  if (ffn->side != nullptr) cudaStreamDestroy(ffn->side);
+  if (ffn->predict != nullptr) cudaStreamDestroy(ffn->predict);
+  if (ffn->host != nullptr) cudaFreeHost(ffn->host);
+  delete ffn;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_router_rows(const void* x, const void* weight, const float* bias,
+                                                      int rows, float* logits, int32_t* route_ids,
+                                                      float* route_weights, cudaStream_t stream) {
+  if (rows <= 0) return rows == 0 ? cudaSuccess : cudaErrorInvalidValue;
+  if (x == nullptr || weight == nullptr || bias == nullptr || logits == nullptr || route_ids == nullptr ||
+      route_weights == nullptr)
+    return cudaErrorInvalidValue;
+  cudaError_t status = mirage_v41_router_gemvx_fast(x, v41_prefill::kHidden, weight, v41_prefill::kHidden, logits,
+                                                    v41_prefill::kExperts, rows, v41_prefill::kExperts,
+                                                    v41_prefill::kHidden, 32, 0, stream);
+  if (status != cudaSuccess) return status;
+  // The selection kernel only rewrites each Expert's own logit slot with its
+  // score / selection score after reading it, so both scratch views alias it.
+  mirage_v41_prefill_router_top6<<<static_cast<unsigned>(rows), 384, 0, stream>>>(logits, bias, logits, logits,
+                                                                                  route_ids, route_weights);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t mirage_v41_prefill_act_quant_rows(const void* x, int rows, int columns, uint8_t* fp8,
+                                                         float* scale, uint8_t* scale_bytes,
+                                                         cudaStream_t stream) {
+  if (rows <= 0) return rows == 0 ? cudaSuccess : cudaErrorInvalidValue;
+  if (x == nullptr || fp8 == nullptr || scale == nullptr || columns <= 0 || columns % 32 != 0)
+    return cudaErrorInvalidValue;
+  const long long threads = static_cast<long long>(rows) * (columns / 4);
+  v41_prefill::act_quant_kernel<<<static_cast<unsigned>((threads + 255) / 256), 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(x), nullptr, rows, columns, fp8, scale, scale_bytes);
+  return cudaGetLastError();
+}
+
+namespace v41_prefill {
+// Enqueues a layer's routing (Router or given routes, act_quant, route check,
+// pair placement) and its publication into the mapped host block; no host sync.
+cudaError_t enqueue_route(MirageV41PrefillFfn* f, const MirageV41PrefillFfnWeights* weights, const void* x,
+                          const MirageV41RowInterval* rows, int intervals, const int32_t* given_ids,
+                          const float* given_weights, cudaStream_t stream) {
+  if (f == nullptr || weights == nullptr || x == nullptr || intervals < 0 ||
+      intervals > kMaxIntervals || (intervals > 0 && rows == nullptr) ||
+      (given_ids == nullptr && (weights->router_weight == nullptr || weights->router_bias == nullptr)) ||
+      weights->shared_w1 == nullptr || weights->shared_w1_scale == nullptr ||
+      weights->shared_w3 == nullptr || weights->shared_w3_scale == nullptr || weights->shared_w2 == nullptr ||
+      weights->shared_w2_scale == nullptr)
+    return cudaErrorInvalidValue;
+  reset_layer(f);
+  // Side-stream work of an earlier layer (combines, shared Expert) reads and
+  // writes this workspace: order the new layer after it even if that layer
+  // never reached finish().
+  if (const cudaError_t status = cudaStreamWaitEvent(stream, f->combine_done, 0); status != cudaSuccess)
+    return status;
+  if (const cudaError_t status = cudaStreamWaitEvent(stream, f->side_done, 0); status != cudaSuccess)
+    return status;
+  Intervals list{};
+  int total = 0;
+  for (int i = 0; i < intervals; ++i) {
+    if (rows[i].begin < 0 || rows[i].end <= rows[i].begin ||
+        (i > 0 && rows[i].begin < rows[i - 1].end))
+      return cudaErrorInvalidValue;
+    list.begin[i] = rows[i].begin;
+    list.offset[i] = total;
+    total += rows[i].end - rows[i].begin;
+    if (total > f->max_rows) return cudaErrorInvalidValue;
+  }
+  list.offset[intervals] = total;
+  list.count = intervals;
+  f->rows = total;
+  f->weights = weights;
+  std::memset(f->counts, 0, sizeof(f->counts));
+  if (total == 0) {  // nothing to publish: consumed at once
+    f->pending = true;
+    f->pending_empty = true;
+    return cudaSuccess;
+  }
+  auto* row_ids = f->ptr<int32_t>(f->at.row_ids);
+  auto* route_ids = f->ptr<int32_t>(f->at.route_ids);
+  auto* route_weights = f->ptr<float>(f->at.route_weights);
+  auto* logits = f->ptr<float>(f->at.logits);
+  if (f->small_enabled && total <= kSmallRows) {
+    // Tiny layer: Router, ONE planning CTA (it also publishes), act_quant.
+    f->one_stream = true;
+    cudaError_t status = cudaSuccess;
+    if (given_ids == nullptr) {
+      const auto* xb = static_cast<const uint8_t*>(x);
+      for (int i = 0; i < intervals && status == cudaSuccess; ++i)
+        status = mirage_v41_router_gemvx_fast(xb + static_cast<std::size_t>(rows[i].begin) * kHidden * 2, kHidden,
+                                              weights->router_weight, kHidden,
+                                              logits + static_cast<std::size_t>(list.offset[i]) * kExperts, kExperts,
+                                              rows[i].end - rows[i].begin, kExperts, kHidden, 32, 0, stream);
+      if (status != cudaSuccess) return status;
+      mirage_v41_prefill_router_top6<<<static_cast<unsigned>(total), 384, 0, stream>>>(
+          logits, weights->router_bias, logits, logits, route_ids, route_weights);
+      if ((status = cudaGetLastError()) != cudaSuccess) return status;
+    }
+    ++f->sequence;
+    plan_small_kernel<<<1, 256, 0, stream>>>(
+        list, given_ids != nullptr ? given_ids : route_ids, given_ids != nullptr ? given_weights : route_weights,
+        total, f->owner, row_ids, route_ids, route_weights, f->ptr<uint32_t>(f->at.counts),
+        f->ptr<int32_t>(f->at.offsets), f->ptr<uint32_t>(f->at.status), f->ptr<int32_t>(f->at.row_count),
+        f->ptr<int32_t>(f->at.pair_row), f->ptr<float>(f->at.pair_weight), f->ptr<int32_t>(f->at.pair_rank),
+        f->ptr<int32_t>(f->at.row_pair), f->ptr<float>(f->at.y), f->host_device, f->sequence);
+    if ((status = cudaGetLastError()) != cudaSuccess) return status;
+    const long long quads = static_cast<long long>(total) * (kHidden / 4);
+    act_quant_kernel<<<static_cast<unsigned>((quads + 255) / 256), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x), row_ids, total, kHidden, f->ptr<uint8_t>(f->at.x_fp8),
+        f->ptr<float>(f->at.x_scale), nullptr);
+    if ((status = cudaGetLastError()) != cudaSuccess || (status = cudaEventRecord(f->counted, stream)) != cudaSuccess)
+      return status;
+    f->pending = true;
+    return cudaSuccess;
+  }
+  expand_rows_kernel<<<(total + 255) / 256, 256, 0, stream>>>(list, row_ids);
+  cudaError_t status = cudaGetLastError();
+  if (given_ids != nullptr) {
+    if (status == cudaSuccess)
+      status = cudaMemcpyAsync(route_ids, given_ids, static_cast<std::size_t>(total) * kTopK * 4,
+                               cudaMemcpyDeviceToDevice, stream);
+    if (status == cudaSuccess)
+      status = cudaMemcpyAsync(route_weights, given_weights, static_cast<std::size_t>(total) * kTopK * 4,
+                               cudaMemcpyDeviceToDevice, stream);
+    if (status != cudaSuccess) return status;
+  } else {
+    // Router: per interval (contiguous x rows), then the selection over all rows.
+    const auto* xb = static_cast<const uint8_t*>(x);
+    for (int i = 0; i < intervals && status == cudaSuccess; ++i)
+      status = mirage_v41_router_gemvx_fast(xb + static_cast<std::size_t>(rows[i].begin) * kHidden * 2, kHidden,
+                                            weights->router_weight, kHidden,
+                                            logits + static_cast<std::size_t>(list.offset[i]) * kExperts, kExperts,
+                                            rows[i].end - rows[i].begin, kExperts, kHidden, 32, 0, stream);
+    if (status != cudaSuccess) return status;
+    mirage_v41_prefill_router_top6<<<static_cast<unsigned>(total), 384, 0, stream>>>(
+        logits, weights->router_bias, logits, logits, route_ids, route_weights);
+  }
+  const long long quads = static_cast<long long>(total) * (kHidden / 4);
+  act_quant_kernel<<<static_cast<unsigned>((quads + 255) / 256), 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(x), row_ids, total, kHidden, f->ptr<uint8_t>(f->at.x_fp8),
+      f->ptr<float>(f->at.x_scale), nullptr);
+  // Route check, counts, pair placement.
+  auto* device_counts = f->ptr<uint32_t>(f->at.counts);
+  auto* status_word = f->ptr<uint32_t>(f->at.status);
+  if ((status = cudaGetLastError()) != cudaSuccess ||
+      (status = cudaMemsetAsync(device_counts, 0, kOwned * 4, stream)) != cudaSuccess ||
+      (status = cudaMemsetAsync(status_word, 0, 4, stream)) != cudaSuccess)
+    return status;
+  validate_rows_kernel<<<(total + 255) / 256, 256, 0, stream>>>(route_ids, total, f->owner, device_counts,
+                                                                f->ptr<int32_t>(f->at.row_count), status_word);
+  scan_counts_kernel<<<1, 256, 0, stream>>>(device_counts, f->ptr<int32_t>(f->at.offsets));
+  place_pairs_kernel<<<kOwned, 256, 0, stream>>>(
+      route_ids, route_weights, total, f->owner, f->ptr<int32_t>(f->at.offsets), f->ptr<int32_t>(f->at.row_count),
+      f->ptr<int32_t>(f->at.pair_row), f->ptr<float>(f->at.pair_weight), f->ptr<int32_t>(f->at.pair_rank),
+      f->ptr<int32_t>(f->at.row_pair));
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  ++f->sequence;
+  publish_route_kernel<<<1, 256, 0, stream>>>(device_counts, status_word, route_ids,
+                                              total <= kSpanRows ? total * kTopK : 0, f->host_device, f->sequence);
+  if ((status = cudaGetLastError()) != cudaSuccess || (status = cudaEventRecord(f->counted, stream)) != cudaSuccess)
+    return status;
+  f->pending = true;
+  return cudaSuccess;
+}
+
+// The published routing of the pending layer -> host counts / offsets (and the
+// span's route ids); the layer is routed afterwards.
+cudaError_t consume_route(MirageV41PrefillFfn* f, uint32_t* counts, int32_t* ids) {
+  f->pending = false;
+  if (!f->pending_empty && f->host[kHostStatus] != 0) return cudaErrorInvalidValue;  // decode route check failed
+  int sum = 0;
+  for (int e = 0; e < kOwned; ++e) {
+    f->counts[e] = f->pending_empty ? 0U : f->host[e];
+    counts[e] = f->counts[e];
+    f->offsets[e] = sum;
+    sum += static_cast<int>(f->counts[e]);
+  }
+  f->offsets[kOwned] = sum;
+  // Rows kernels when every owned Expert holds <= 16 pairs (8-row variant up
+  // to 8): a function of this layer's counts only, so every launch of the layer
+  // (any arrival order, any slicing) takes the same path.
+  uint32_t most = 0U;
+  for (int e = 0; e < kOwned; ++e) most = std::max(most, f->counts[e]);
+  f->small_rows = !f->small_enabled || most > static_cast<uint32_t>(kSmallPairs) ? 0 : most <= 8U ? 8 : 16;
+  if (ids != nullptr && f->rows > 0)
+    std::memcpy(ids, f->host + kHostRoutes, static_cast<std::size_t>(f->rows) * kTopK * sizeof(int32_t));
+  // Automatic (0): about four launches per layer, at least 2048 pairs each.
+  f->layer_target = f->wave_target != 0 ? f->wave_target
+                                        : std::min(f->max_wave_pairs, std::max(2048, (sum + 3) / 4));
+  f->routed = true;
+  return cudaSuccess;
+}
+
+// The flag word, acquire (orders the reads of the published words after it).
+bool published(MirageV41PrefillFfn* f) {
+  return std::atomic_ref<uint32_t>(f->host[kHostFlag]).load(std::memory_order_acquire) == f->sequence;
+}
+
+// Blocking route(): enqueue, wait for the publication's event, consume.
+cudaError_t route_blocking(MirageV41PrefillFfn* f, const MirageV41PrefillFfnWeights* weights, const void* x,
+                           const MirageV41RowInterval* rows, int intervals, const int32_t* given_ids,
+                           const float* given_weights, uint32_t* counts, cudaStream_t stream) {
+  if (counts == nullptr) return cudaErrorInvalidValue;
+  if (cudaError_t status = enqueue_route(f, weights, x, rows, intervals, given_ids, given_weights, stream);
+      status != cudaSuccess)
+    return status;
+  if (!f->pending_empty) {
+    if (cudaError_t status = cudaEventSynchronize(f->counted); status != cudaSuccess) return status;
+    if (!published(f)) return cudaErrorUnknown;  // the publish kernel completed: cannot happen
+  }
+  return consume_route(f, counts, nullptr);
+}
+}  // namespace v41_prefill
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_route(MirageV41PrefillFfn* f, const MirageV41PrefillFfnWeights* weights,
+                                                    const void* x, const MirageV41RowInterval* rows, int intervals,
+                                                    uint32_t* counts, cudaStream_t stream) {
+  return v41_prefill::route_blocking(f, weights, x, rows, intervals, nullptr, nullptr, counts, stream);
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_route_with(MirageV41PrefillFfn* f,
+                                                         const MirageV41PrefillFfnWeights* weights, const void* x,
+                                                         const MirageV41RowInterval* rows, int intervals,
+                                                         const int32_t* route_ids, const float* route_weights,
+                                                         uint32_t* counts, cudaStream_t stream) {
+  if (route_ids == nullptr || route_weights == nullptr) return cudaErrorInvalidValue;
+  return v41_prefill::route_blocking(f, weights, x, rows, intervals, route_ids, route_weights, counts, stream);
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_route_async(MirageV41PrefillFfn* f,
+                                                          const MirageV41PrefillFfnWeights* weights, const void* x,
+                                                          const MirageV41RowInterval* rows, int intervals,
+                                                          cudaStream_t stream) {
+  return v41_prefill::enqueue_route(f, weights, x, rows, intervals, nullptr, nullptr, stream);
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_route_with_async(MirageV41PrefillFfn* f,
+                                                               const MirageV41PrefillFfnWeights* weights,
+                                                               const void* x, const MirageV41RowInterval* rows,
+                                                               int intervals, const int32_t* route_ids,
+                                                               const float* route_weights, cudaStream_t stream) {
+  if (route_ids == nullptr || route_weights == nullptr) return cudaErrorInvalidValue;
+  return v41_prefill::enqueue_route(f, weights, x, rows, intervals, route_ids, route_weights, stream);
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_route_poll(MirageV41PrefillFfn* f, uint32_t* counts, int32_t* ids,
+                                                         int* ready) {
+  using namespace v41_prefill;
+  if (f == nullptr || counts == nullptr || ready == nullptr || !f->pending ||
+      (ids != nullptr && f->rows > kSpanRows))
+    return cudaErrorInvalidValue;
+  *ready = 0;
+  if (!f->pending_empty && !published(f)) {
+    // Not yet: surface a failed launch instead of an endless poll.
+    const cudaError_t query = cudaEventQuery(f->counted);
+    if (query == cudaErrorNotReady) return cudaSuccess;
+    if (query != cudaSuccess) return query;
+    if (!published(f)) return cudaErrorUnknown;  // the publish kernel completed: cannot happen
+  }
+  *ready = 1;
+  return consume_route(f, counts, ids);
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_expert(MirageV41PrefillFfn* f, uint32_t expert, const void* block,
+                                                     cudaStream_t stream) {
+  using namespace v41_prefill;
+  if (f == nullptr || !f->routed || reinterpret_cast<std::uintptr_t>(block) % 4096 != 0)
+    return cudaErrorInvalidValue;  // block == nullptr: skip the Expert (its pairs add +0)
+  const int local = static_cast<int>(expert) - f->owner * kOwned;
+  if (local < 0 || local >= kOwned || f->counts[local] == 0 || f->arrived[local]) return cudaErrorInvalidValue;
+  f->arrived[local] = true;
+  f->block[local] = block;
+  f->launch_begin[local] = f->offsets[local];
+  f->queued_pairs += static_cast<int>(f->counts[local]);
+  return f->queued_pairs >= f->layer_target ? launch_queued(f, stream) : cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_launch(MirageV41PrefillFfn* f, cudaStream_t stream) {
+  if (f == nullptr || !f->routed) return cudaErrorInvalidValue;
+  return v41_prefill::launch_queued(f, stream);
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_predict(MirageV41PrefillFfn* f, const MirageV41PrefillFfnWeights* next,
+                                                      const void* x, const MirageV41RowInterval* rows, int intervals,
+                                                      uint32_t* counts) {
+  using namespace v41_prefill;
+  if (f == nullptr || !f->routed || f->partial_done || next == nullptr || next->router_weight == nullptr ||
+      next->router_bias == nullptr || x == nullptr || counts == nullptr || intervals < 0 ||
+      intervals > kMaxIntervals || (intervals > 0 && rows == nullptr))
+    return cudaErrorInvalidValue;
+  int offset[kMaxIntervals + 1]{};
+  int total = 0;
+  for (int i = 0; i < intervals; ++i) {
+    if (rows[i].begin < 0 || rows[i].end <= rows[i].begin || (i > 0 && rows[i].begin < rows[i - 1].end))
+      return cudaErrorInvalidValue;
+    offset[i] = total;
+    total += rows[i].end - rows[i].begin;
+    if (total > f->max_rows) return cudaErrorInvalidValue;
+  }
+  std::memset(counts, 0, kOwned * sizeof(uint32_t));
+  if (total == 0 || f->rows == 0) return cudaSuccess;
+  // Scratch: the shared Expert's output rows, unused from route() (which has
+  // synchronized on everything before it) until partial() starts the shared
+  // Expert. max_rows x 10 KB >> total x (1,536 B logits + 48 B routes) + 768 B.
+  uint8_t* scratch = f->ptr<uint8_t>(f->at.shared);
+  auto* logits = reinterpret_cast<float*>(scratch);
+  scratch += align256(static_cast<std::size_t>(total) * kExperts * 4);
+  auto* route_ids = reinterpret_cast<int32_t*>(scratch);
+  scratch += align256(static_cast<std::size_t>(total) * kTopK * 4);
+  auto* route_weights = reinterpret_cast<float*>(scratch);
+  scratch += align256(static_cast<std::size_t>(total) * kTopK * 4);
+  auto* device_counts = reinterpret_cast<uint32_t*>(scratch);
+  cudaStream_t s = f->predict;
+  // route()'s completion (it synchronized on `counted`): x is the input it read.
+  cudaError_t status = cudaStreamWaitEvent(s, f->counted, 0);
+  const auto* xb = static_cast<const uint8_t*>(x);
+  for (int i = 0; i < intervals && status == cudaSuccess; ++i)
+    status = mirage_v41_router_gemvx_fast(xb + static_cast<std::size_t>(rows[i].begin) * kHidden * 2, kHidden,
+                                          next->router_weight, kHidden,
+                                          logits + static_cast<std::size_t>(offset[i]) * kExperts, kExperts,
+                                          rows[i].end - rows[i].begin, kExperts, kHidden, 32, 0, s);
+  if (status == cudaSuccess) {
+    mirage_v41_prefill_router_top6<<<static_cast<unsigned>(total), 384, 0, s>>>(logits, next->router_bias, logits,
+                                                                                logits, route_ids, route_weights);
+    status = cudaGetLastError();
+  }
+  if (status == cudaSuccess) status = cudaMemsetAsync(device_counts, 0, kOwned * 4, s);
+  if (status == cudaSuccess) {
+    predict_counts_kernel<<<(total * kTopK + 255) / 256, 256, 0, s>>>(route_ids, total * kTopK, f->owner,
+                                                                      device_counts);
+    status = cudaGetLastError();
+  }
+  if (status == cudaSuccess)
+    status = cudaMemcpyAsync(f->host, device_counts, kOwned * 4, cudaMemcpyDeviceToHost, s);
+  // Always drain: partial()'s shared Expert reuses the scratch.
+  const cudaError_t drained = cudaStreamSynchronize(s);
+  if (status == cudaSuccess) status = drained;
+  if (status != cudaSuccess) return status;
+  std::memcpy(counts, f->host, kOwned * sizeof(uint32_t));
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, float** y, size_t* count,
+                                                      cudaStream_t stream) {
+  using namespace v41_prefill;
+  if (f == nullptr || !f->routed || y == nullptr || count == nullptr) return cudaErrorInvalidValue;
+  // Every queued pair fits once the frontier reaches it: drain in window steps.
+  while (f->queued_pairs > 0) {
+    const int before = f->queued_pairs;
+    if (cudaError_t status = launch_queued(f, stream); status != cudaSuccess) return status;
+    if (f->queued_pairs == before) return cudaErrorInvalidValue;  // stuck: the frontier Expert never arrived
+  }
+  if (f->combined != f->offsets[kOwned]) return cudaErrorInvalidValue;  // an Expert with rows never arrived
+  if (f->rows > 0) {
+    cudaError_t status = cudaSuccess;
+    if (!f->one_stream) {  // tiny layers: plan_small_kernel wrote these rows' +0
+      zero_rows_kernel<<<static_cast<unsigned>(f->rows), 320, 0, stream>>>(f->ptr<int32_t>(f->at.row_count),
+                                                                          f->ptr<float>(f->at.y));
+      status = cudaGetLastError();
+    }
+    // The shared Expert reuses the wave h buffers: after the last down GEMM
+    // (the side stream is behind it already when there were waves).
+    if (status == cudaSuccess) status = cudaEventRecord(f->down_done, stream);
+    if (status == cudaSuccess) status = cudaStreamWaitEvent(f->side, f->down_done, 0);
+    if (status == cudaSuccess) status = launch_shared(f, f->side);
+    if (status == cudaSuccess) status = cudaEventRecord(f->side_done, f->side);
+    // y is complete in `stream` order once the last combine has run.
+    if (status == cudaSuccess) status = cudaStreamWaitEvent(stream, f->combine_done, 0);
+    if (status != cudaSuccess) return status;
+  }
+  *y = f->ptr<float>(f->at.y);
+  *count = static_cast<size_t>(f->rows) * kHidden;
+  f->partial_done = true;
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_finish(MirageV41PrefillFfn* f, const MirageV41PrefillHc* hc,
+                                                     void* branch, cudaStream_t stream) {
+  using namespace v41_prefill;
+  if (f == nullptr || !f->partial_done || (hc == nullptr && branch == nullptr) ||
+      (hc != nullptr && (hc->residual == nullptr || hc->post == nullptr || hc->comb == nullptr ||
+                         hc->output == nullptr)))
+    return cudaErrorInvalidValue;
+  if (f->rows > 0) {
+    if (cudaError_t status = cudaStreamWaitEvent(stream, f->side_done, 0); status != cudaSuccess) return status;
+    MirageV41PrefillHc view{};
+    if (hc != nullptr) view = *hc;
+    finish_kernel<<<dim3(kHidden / 2 / 256, static_cast<unsigned>(f->rows)), 256, 0, stream>>>(
+        f->ptr<float>(f->at.y), f->ptr<uint16_t>(f->at.shared), f->ptr<int32_t>(f->at.row_ids), view,
+        static_cast<uint16_t*>(branch));
+    if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+  }
+  reset_layer(f);
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_debug(const MirageV41PrefillFfn* f, MirageV41PrefillFfnDebug* out) {
+  if (f == nullptr || out == nullptr) return cudaErrorInvalidValue;
+  out->rows = f->rows;
+  out->row_ids = f->ptr<int32_t>(f->at.row_ids);
+  out->route_ids = f->ptr<int32_t>(f->at.route_ids);
+  out->route_weights = f->ptr<float>(f->at.route_weights);
+  out->x_fp8 = f->ptr<uint8_t>(f->at.x_fp8);
+  out->x_scale = f->ptr<float>(f->at.x_scale);
+  out->shared = f->ptr<uint16_t>(f->at.shared);
+  out->y = f->ptr<float>(f->at.y);
+  out->pair_row = f->ptr<int32_t>(f->at.pair_row);
+  out->row_pair = f->ptr<int32_t>(f->at.row_pair);
+  out->row_count = f->ptr<int32_t>(f->at.row_count);
+  out->h = f->ptr<uint8_t>(f->at.h);
+  out->h_scale = f->ptr<float>(f->at.h_scale);
+  out->pair_out = f->ptr<uint16_t>(f->at.pair_out);
+  out->total_pairs = f->offsets[v41_prefill::kOwned];
+  out->waves = f->waves;
+  out->small_rows = f->small_rows;
+  out->one_stream = f->one_stream ? 1 : 0;
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_debug_capture(MirageV41PrefillFfn* f, uint16_t* gate, uint16_t* up,
+                                                            uint16_t* h) {
+  if (f == nullptr) return cudaErrorInvalidValue;
+  f->debug_gate = gate;
+  f->debug_up = up;
+  f->debug_h = h;
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_small_path(MirageV41PrefillFfn* f, int enabled) {
+  if (f == nullptr || (enabled != 0 && enabled != 1) || f->pending || f->routed) return cudaErrorInvalidValue;
+  f->small_enabled = enabled != 0;
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_tile_rows(MirageV41PrefillFfn* f, int rows) {
+  if (f == nullptr || (rows != 0 && rows != 64 && rows != 128)) return cudaErrorInvalidValue;
+  f->forced_bm = rows;
+  return cudaSuccess;
+}
+
+namespace v41_prefill {
+__global__ void swiglu_probe_kernel(const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up,
+                                    const float* __restrict__ weight, uint16_t* __restrict__ out,
+                                    long long count) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const float g = bf16_bits_to_float(gate[i]), u = bf16_bits_to_float(up[i]);
+  const float h = weight != nullptr ? weighted_swiglu(g, u, weight[i]) : plain_swiglu(g, u);
+  out[i] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
+}
+}  // namespace v41_prefill
+
+extern "C" cudaError_t mirage_v41_prefill_swiglu_probe(const uint16_t* gate, const uint16_t* up, const float* weight,
+                                                       uint16_t* out, long long count, cudaStream_t stream) {
+  if (count <= 0) return count == 0 ? cudaSuccess : cudaErrorInvalidValue;
+  if (gate == nullptr || up == nullptr || out == nullptr) return cudaErrorInvalidValue;
+  v41_prefill::swiglu_probe_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(gate, up, weight,
+                                                                                                  out, count);
+  return cudaGetLastError();
+}

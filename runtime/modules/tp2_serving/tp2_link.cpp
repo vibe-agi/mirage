@@ -1,0 +1,185 @@
+#include "tp2_link.hpp"
+
+#include <poll.h>
+#include <sys/socket.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+
+namespace mirage::tp2_serving {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+void require(bool condition, const char* why) {
+  if (!condition) throw std::runtime_error(why);
+}
+
+constexpr wire::FrameLimits session_limits{session_max_values * sizeof(std::int64_t), 0, 0};
+
+}  // namespace
+
+EndpointConfig endpoint_config(const char* local, const char* peer, const char* encoded_port,
+                               const char* key, const char* deployment,
+                               const char* connection) {
+  unsigned port{};
+  const auto* end = encoded_port + std::strlen(encoded_port);
+  const auto parsed = std::from_chars(encoded_port, end, port);
+  require(parsed.ec == std::errc{} && parsed.ptr == end && port >= 1024 && port <= 65535,
+          "TP2 cluster port differs");
+  return {{local, peer, static_cast<std::uint16_t>(port)},
+          wire::private_key(key), wire::parse_digest(deployment),
+          wire::parse_digest(connection)};
+}
+
+std::chrono::seconds activation_timeout() {
+  static const std::chrono::seconds value = [] {
+    const char* text = std::getenv("MIRAGE_TP2_ACTIVATION_DEADLINE_S");
+    if (!text || !*text) return std::chrono::seconds(300);
+    const std::string_view view(text);
+    std::uint64_t seconds{};
+    const auto parsed = std::from_chars(view.data(), view.data() + view.size(), seconds);
+    require(parsed.ec == std::errc{} && parsed.ptr == view.data() + view.size() &&
+                seconds >= 1 && seconds <= 24 * 3600,
+            "MIRAGE_TP2_ACTIVATION_DEADLINE_S must be 1..86400 seconds");
+    return std::chrono::seconds(seconds);
+  }();
+  return value;
+}
+
+wire::Deadline activation_deadline() { return Clock::now() + activation_timeout(); }
+
+wire::Deadline frame_deadline() { return Clock::now() + std::chrono::seconds(300); }
+
+bool peer_closed(int fd) noexcept {
+  if (fd < 0) return true;
+  pollfd item{fd, static_cast<short>(POLLIN | POLLRDHUP), 0};
+  if (::poll(&item, 1, 0) <= 0) return false;
+  // TCP reports the peer's close as POLLIN | POLLRDHUP (recv 0), a reset or a
+  // socket pair as POLLHUP / POLLERR.
+  if ((item.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)) != 0) return true;
+  if ((item.revents & POLLIN) == 0) return false;
+  char byte{};
+  const auto peeked = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+  return peeked == 0 ||
+         (peeked < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+SessionLink::SessionLink(const EndpointConfig& config, std::uint32_t rank)
+    : config_(config), rank_(rank), connection_(connect()) {}
+
+void SessionLink::send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
+                       std::span<const std::int64_t> values) {
+  require(rank_ == 0 && values.size() <= session_max_values, "TP2 session command differs");
+  const auto sealed = header(sequence_++, opcode, flags, position, values.size());
+  require(wire::send_frame(connection_->fd(), config_.key, sealed, std::as_bytes(values),
+                           session_limits, frame_deadline(), cancelled_) ==
+              wire::IoStatus::success,
+          "TP2 session command send failed");
+}
+
+// Idle-cheap (poll-based) wait for the next leader step; no busy polling.
+Command SessionLink::receive() {
+  require(rank_ == 1, "TP2 session commands flow from rank 0 to rank 1");
+  auto& buffer = receive_buffer_;
+  const auto frame = wire::receive_frame(
+      connection_->fd(), config_.key, std::as_writable_bytes(std::span(buffer)),
+      session_limits, Clock::now() + std::chrono::hours(24 * 365), cancelled_);
+  require(frame.status == wire::IoStatus::success &&
+              frame.payload_bytes % sizeof(std::int64_t) == 0,
+          "TP2 session command receive failed");
+  const auto count = frame.payload_bytes / sizeof(std::int64_t);
+  require(frame.header == header(sequence_++, frame.header.owner, frame.header.node,
+                                 frame.header.position, count),
+          "TP2 session command identity differs");
+  return {frame.header.owner, frame.header.node, frame.header.position,
+          std::vector<std::int64_t>(buffer.begin(),
+                                    buffer.begin() + static_cast<std::ptrdiff_t>(count))};
+}
+
+std::unique_ptr<wire::PeerConnection> SessionLink::connect() {
+  require(config_.endpoint.port < 65535, "TP2 session control port differs");
+  const wire::PeerEndpoint endpoint{config_.endpoint.local_ip, config_.endpoint.peer_ip,
+                                    static_cast<std::uint16_t>(config_.endpoint.port + 1)};
+  const auto until = Clock::now() + std::chrono::minutes(30);
+  for (;;) {
+    try {
+      return std::make_unique<wire::PeerConnection>(rank_ == 1, endpoint, until, cancelled_);
+    } catch (const std::exception&) {
+      if (rank_ == 1 || Clock::now() >= until) throw;
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+  }
+}
+
+wire::FrameHeader SessionLink::header(std::uint64_t sequence, std::uint32_t opcode,
+                                      std::uint32_t flags, std::uint64_t position,
+                                      std::size_t count) const {
+  return {wire::MessageKind::execute, config_.deployment, config_.connection, sequence,
+          0, position, opcode, flags, static_cast<std::uint32_t>(count), 0, 0,
+          wire::RemoteStatus::success};
+}
+
+void send_long(ControlLink& link, std::uint32_t opcode, std::uint32_t flags,
+               std::uint64_t position, std::span<const std::int64_t> values) {
+  require((flags & session_continued) == 0, "TP2 session command flags differ");
+  do {
+    const auto count = std::min(values.size(), session_max_values);
+    const bool more = count < values.size();
+    link.send(opcode, flags | (more ? session_continued : 0U), position, values.first(count));
+    values = values.subspan(count);
+  } while (!values.empty());
+}
+
+Command receive_long(ControlLink& link) {
+  auto command = link.receive();
+  while ((command.flags & session_continued) != 0) {
+    auto next = link.receive();
+    require(next.opcode == command.opcode && next.position == command.position &&
+                (next.flags & ~session_continued) == (command.flags & ~session_continued),
+            "TP2 session multi-frame command differs");
+    command.values.insert(command.values.end(), next.values.begin(), next.values.end());
+    command.flags = next.flags;
+  }
+  return command;
+}
+
+void LoopbackLink::End::send(std::uint32_t opcode, std::uint32_t flags,
+                             std::uint64_t position,
+                             std::span<const std::int64_t> values) {
+  require(rank_ == 0 && values.size() <= session_max_values, "TP2 session command differs");
+  {
+    const std::lock_guard lock(owner_.mutex_);
+    require(!owner_.aborted_, "TP2 loopback session link aborted");
+    owner_.queue_.push_back({opcode, flags, position,
+                             std::vector<std::int64_t>(values.begin(), values.end())});
+  }
+  owner_.ready_.notify_one();
+}
+
+Command LoopbackLink::End::receive() {
+  require(rank_ == 1, "TP2 session commands flow from rank 0 to rank 1");
+  std::unique_lock lock(owner_.mutex_);
+  owner_.ready_.wait(lock, [&] { return owner_.aborted_ || !owner_.queue_.empty(); });
+  require(!owner_.queue_.empty(), "TP2 loopback session link aborted");
+  auto command = std::move(owner_.queue_.front());
+  owner_.queue_.pop_front();
+  return command;
+}
+
+void LoopbackLink::abort() noexcept {
+  {
+    const std::lock_guard lock(mutex_);
+    aborted_ = true;
+  }
+  ready_.notify_all();
+}
+
+}  // namespace mirage::tp2_serving

@@ -93,7 +93,109 @@ int main() try {
   --views[15].bytes;check(false);++views[15].bytes;
   --views[15].element_strides[2];check(false);++views[15].element_strides[2];
   node.kernel_id="deepseek_v4.window_prepare_c1_fp8_woa_tp2.v1";check(false);
-  std::cout << "projection contract: BF16/FP32 and rejected extent/stride/dtype PASS\n";
+  // Fused WQ-A/WKV: one N=1536 launch needs WKV rows/scales right after WQ-A.
+  node.kernel_id="deepseek_v4.window_prepare_c1_fp8_wo_qkva_tp2.v1";check(false);
+  views[4].offset=1<<20; views[9].offset=views[4].offset+4194304;
+  views[5].offset=1<<24; views[10].offset=views[5].offset+256;
+  check(true);
+  views[9].offset+=256;check(false);views[9].offset-=256;
+  views[10].offset+=256;check(false);views[10].offset-=256;
+  node.kernel_id="deepseek_v4.window_prepare_c1_fp8_wo_tp2.v1";check(true);
+
+  const auto rank3=[](const char* name, ScalarType dtype, std::int64_t rows,
+                      std::int64_t columns) {
+    ResidentOperandDescriptorV1 v{};
+    v.view_id=name; v.dtype=dtype; v.rank=3;
+    v.shape[0]=2; v.shape[1]=rows; v.shape[2]=columns;
+    v.element_strides[0]=rows*columns; v.element_strides[1]=columns;
+    v.element_strides[2]=1; v.bytes=static_cast<std::size_t>(2*rows*columns);
+    return v;
+  };
+  std::array shared_views{
+      rank3("layers.0.ffn.shared_experts.w13.weight_tp2",ScalarType::fp8_e4m3,2048,4096),
+      rank3("layers.0.ffn.shared_experts.w13.scale_tp2",ScalarType::uint8,16,32),
+      rank3("layers.0.ffn.shared_experts.w2.weight",ScalarType::fp8_e4m3,4096,1024),
+      rank3("layers.0.ffn.shared_experts.w2.scale",ScalarType::uint8,32,8)};
+  ResidentNodeDescriptorV1 shared{"layer.0.shared",
+      "deepseek_v4.fp8_shared_expert_tp2_w13.v1","sm_121",18'944,256,
+      &input,1,&input,1,nullptr,0,shared_views.data(),shared_views.size()};
+  const auto check_shared=[&](bool expected) {
+    const char* reason{};
+    if (backends::deepseek_v4_ffn::shared_ffn_plugin().validate(&shared, &reason) !=
+        expected) throw std::runtime_error("shared gate/up descriptor admission differs");
+  };
+  check_shared(true);
+  shared_views[0].shape[1]=1024;check_shared(false);shared_views[0].shape[1]=2048;
+  --shared_views[1].bytes;check_shared(false);++shared_views[1].bytes;
+  shared_views[0].view_id="layers.0.ffn.shared_experts.w1.weight";check_shared(false);
+  shared_views[0].view_id="layers.0.ffn.shared_experts.w13.weight_tp2";
+  --shared.resident_operand_count;check_shared(false);++shared.resident_operand_count;
+  shared.kernel_id="deepseek_v4.fp8_shared_expert_tp2.v1";check_shared(false);
+
+  // BF16 routed partial: the combine and the routed node both declare it; the
+  // FP32-input combine ids and FP32-accumulating routed paths keep FP32.
+  RuntimeTensorDescriptorV1 routed_bf16{"routed",8192,ScalarType::bf16,2,{1,4096},{4096,1}};
+  RuntimeTensorDescriptorV1 routed_fp32{"routed",16384,ScalarType::fp32,2,{1,4096},{4096,1}};
+  std::array combine_inputs{routed_bf16, input};
+  ResidentNodeDescriptorV1 combine{"layer.0.ffn_combine",
+      "deepseek_v4.ffn_combine_tp2_bf16.v1","sm_121",0,256,
+      combine_inputs.data(),2,&input,1,nullptr,0,nullptr,0};
+  const auto check_combine=[&](bool expected) {
+    const char* reason{};
+    if (backends::deepseek_v4_ffn::shared_ffn_plugin().validate(&combine, &reason) !=
+        expected) throw std::runtime_error("BF16 combine descriptor admission differs");
+  };
+  check_combine(true);
+  combine_inputs[0]=routed_fp32;check_combine(false);
+  combine.kernel_id="deepseek_v4.ffn_combine_tp2.v1";check_combine(true);
+  combine_inputs[0]=routed_bf16;check_combine(false);
+  combine.kernel_id="deepseek_v4.ffn_combine_tp2_bf16.v1";
+  --combine_inputs[0].bytes;check_combine(false);++combine_inputs[0].bytes;
+
+  RuntimeTensorDescriptorV1 ids{"route_ids",24,ScalarType::int32,2,{1,6},{6,1}};
+  RuntimeTensorDescriptorV1 weights_in{"route_weights",24,ScalarType::fp32,2,{1,6},{6,1}};
+  std::array routed_inputs{input, ids, weights_in};
+  RuntimeTensorDescriptorV1 routed_out=routed_bf16;
+  ResidentNodeDescriptorV1 experts{"layer.0.experts",
+      "deepseek_v4.fp4_routed_expert.v1","sm_121",65'536,256,
+      routed_inputs.data(),3,&routed_out,1,nullptr,0,nullptr,0};
+  RoutedDomainDescriptorV1 domain{0,0,256,6};
+  const auto check_routed=[&](bool expected) {
+    const char* reason{};
+    if (backends::deepseek_v4_ffn::routed_plugin().validate_node(
+            nullptr, &experts, &domain, &reason) != expected)
+      throw std::runtime_error("routed BF16/FP32 output admission differs");
+  };
+  check_routed(true);
+  routed_out=routed_fp32;check_routed(true);
+  routed_out.bytes=8192;check_routed(false);
+  routed_out=routed_bf16;routed_out.dtype=ScalarType::fp8_e4m3;check_routed(false);
+
+  // Local vocab argmax keeps the lm_head/greedy ports; only the ids change.
+  {
+    RuntimeTensorDescriptorV1 head_in{"final",8192,ScalarType::bf16,2,{1,4096},{4096,1}};
+    RuntimeTensorDescriptorV1 logits{"logits",129280*4,ScalarType::fp32,2,{1,129280},{129280,1}};
+    RuntimeTensorDescriptorV1 token{"token",8,ScalarType::int64,1,{1},{1}};
+    ResidentOperandDescriptorV1 head{"resident.head.weight",0,values*2,ScalarType::bf16,2,
+                                     {129280,4096},{4096,1}};
+    ResidentNodeDescriptorV1 local_head{"lm_head","deepseek_v4.lm_head_local_argmax.v1",
+        "sm_121",4'451'840,256,&head_in,1,&logits,1,nullptr,0,&head,1};
+    ResidentNodeDescriptorV1 local_greedy{"greedy","deepseek_v4.greedy_from_local.v1",
+        "sm_121",0,256,&logits,1,&token,1,nullptr,0,nullptr,0};
+    const auto check_local=[&](const ResidentNodeDescriptorV1& item, bool expected) {
+      const char* reason{};
+      if (backends::deepseek_v4_ffn::layer_shell_plugin().validate(&item, &reason) !=
+          expected) throw std::runtime_error("local argmax descriptor admission differs");
+    };
+    check_local(local_head,true);
+    check_local(local_greedy,true);
+    logits.dtype=ScalarType::bf16;check_local(local_head,false);check_local(local_greedy,false);
+    logits.dtype=ScalarType::fp32;
+    local_head.operation_id="greedy";check_local(local_head,false);
+  }
+  std::cout << "projection contract: BF16/FP32, fused WQ-A/WKV and gate/up, "
+               "BF16 routed partial, local argmax, "
+               "rejected extent/stride/dtype/placement PASS\n";
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
   return 1;

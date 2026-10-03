@@ -2,13 +2,38 @@
 
 #include "model_package_loader.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 
 namespace mirage::experiments::deepseek_v41::dual_node {
+
+// Diagnostic copy of one successful ordered-layer dispatch. Owner 0 is the
+// Head's local subset, owner 1 is what the Worker reported on the wire; the
+// remaining fields are Head-side wall times of the same dispatch.
+struct OwnerDispatchMetrics final {
+  std::uint64_t routes{};
+  std::uint64_t unique_faults{};
+  std::uint64_t fault_bytes{};
+  std::uint64_t unique_hits{};
+  std::uint64_t acquire_ns{};
+  std::uint64_t compute_readback_ns{};
+};
+
+struct ClusterDispatchRecord final {
+  std::uint32_t layer{};
+  std::uint32_t tokens{};
+  std::array<OwnerDispatchMetrics, 2> owners{};
+  std::uint64_t input_readback_ns{};
+  std::uint64_t send_ns{};
+  std::uint64_t receive_wait_ns{};
+  std::uint64_t partial_upload_add_completion_ns{};
+  std::uint64_t dispatch_ns{};
+};
 
 // Private two-node exact routed store. The Head adopts the already admitted
 // pool; the Worker activates its independently pinned owner-only package. Its
@@ -39,6 +64,9 @@ class ClusterStore final : public model_runtime_candidate::ExpertStorePort {
   void finish();
   // Cumulative successful owner requests, including explicit R=0 completions.
   [[nodiscard]] std::string statistics() const;
+  // The most recent successful dispatch. Read it on the dispatching thread
+  // after dispatch_routed returns (the store admits one serialized caller).
+  [[nodiscard]] ClusterDispatchRecord last_dispatch() const noexcept;
 
  private:
   struct Impl;

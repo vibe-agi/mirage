@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import json
 import math
 from copy import deepcopy
@@ -21,6 +22,20 @@ _DTYPE = {"BF16": ("bf16", 2), "F32": ("fp32", 4),
 def _require(value: bool, reason: str) -> None:
     if not value:
         raise MirageError(reason)
+
+
+# Long-context capacities (docs/plans/deepseek-v4-0731-long-context.md):
+# powers of two from 512 through the model's 1,048,576 positions. Their Plans
+# keep one shared YaRN table per layout for both compressed families, size
+# every compressed state from the capacity and give every prepare node the
+# long-context workspace (the ratio-4 layout plus the device cursor, index
+# list, Indexer scores and long sparse-Attention scratch).
+LONG_CONTEXT_CAPACITIES = tuple(1 << bits for bits in range(9, 21))
+LONG_CONTEXT_WORKSPACE_BYTES = 8_100_096
+
+
+def _long_capacity(positions: int | None) -> bool:
+    return positions in LONG_CONTEXT_CAPACITIES
 
 
 def _compile_deepseek_v4_ffn_plan(
@@ -213,11 +228,26 @@ def _compile_deepseek_v4_layer_plan(
     model_id: str = "deepseek-ai/DeepSeek-V4-Flash-0731",
     revision: str = "official-0731",
     tokenizer_sha256: str = "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+    positions: int | None = None,
 ) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
-    """Compile one bounded layer for its selected compression family."""
+    """Compile one bounded layer for its selected compression family.
+
+    ``positions`` selects the admitted position capacity. ``None`` keeps the
+    legacy bounded graphs (p16 for window/ratio-4, p128 for ratio-128) exactly;
+    256 widens the RoPE tables and compressed-row states for a p256 Package;
+    a long-context capacity (512 .. 1,048,576) sizes them for that many
+    positions with the shared YaRN table and the long-context workspace.
+    """
     _require(type(layer_id) is int and 0 <= layer_id < contract.num_hidden_layers and
              ratio in (0, 4, 128) and contract.compress_ratios[layer_id] == ratio,
              "V4 layer compression family differs")
+    _require(positions is None or positions == 256 or
+             (_long_capacity(positions) and positions <= contract.max_positions),
+             "V4 position capacity must be the legacy default or 256, or a "
+             "long-context power of two from 512 to max_position_embeddings")
+    long_context = _long_capacity(positions)
+    capacity = ((16 if ratio == 4 else 128 if ratio == 128 else 16)
+                if positions is None else positions)
     _require((contract.num_attention_heads, contract.head_dim,
               contract.rope_head_dim, contract.q_lora_rank, contract.o_lora_rank,
               contract.o_groups, contract.sliding_window, contract.index_heads,
@@ -324,13 +354,17 @@ def _compile_deepseek_v4_layer_plan(
             fp32("indexer.compressor.wgate"),
         ])
     if ratio:
-        rope_positions = 16 if ratio == 4 else 128
-        identifier = (f"resident.deepseek_v4.ratio{ratio}_rope_frequencies_"
+        rope_positions = ((16 if ratio == 4 else 128)
+                          if positions is None else capacity)
+        # Both compressed families use the same compress_rope_theta YaRN
+        # table; a long-context Plan shares one copy between them.
+        family = "yarn" if long_context else f"ratio{ratio}"
+        identifier = (f"resident.deepseek_v4.{family}_rope_frequencies_"
                       f"p{rope_positions}")
         prepare_views.append(descriptor(
             identifier, "fp32", (rope_positions, 32, 2)))
         prepare_recipes.append(ResidentBuildRecipe(
-            identifier, f"ratio{ratio}-rope-frequencies-p{rope_positions}",
+            identifier, f"{family}-rope-frequencies-p{rope_positions}",
             (identifier,), ()))
         prepare_operands.append(identifier)
     if ratio == 4:
@@ -407,13 +441,13 @@ def _compile_deepseek_v4_layer_plan(
              "storage": "session-state", "alignment": 256,
              "live_from": 0, "live_through": 0, "initialization": "zero"},
             {"buffer_id": "state.compressed_kv", "dtype": "bf16",
-             "element_bytes": 2, "shape": [4, 512],
-             "element_strides": [512, 1], "bytes": 4096,
+             "element_bytes": 2, "shape": [capacity // 4, 512],
+             "element_strides": [512, 1], "bytes": capacity // 4 * 1024,
              "storage": "session-state", "alignment": 256,
              "live_from": 0, "live_through": 0, "initialization": "zero"},
             {"buffer_id": "state.indexer_kv", "dtype": "bf16",
-             "element_bytes": 2, "shape": [4, 128],
-             "element_strides": [128, 1], "bytes": 1024,
+             "element_bytes": 2, "shape": [capacity // 4, 128],
+             "element_strides": [128, 1], "bytes": capacity // 4 * 256,
              "storage": "session-state", "alignment": 256,
             "live_from": 0, "live_through": 0, "initialization": "zero"},
         ])
@@ -430,8 +464,8 @@ def _compile_deepseek_v4_layer_plan(
              "storage": "session-state", "alignment": 256,
              "live_from": 0, "live_through": 0, "initialization": "zero"},
             {"buffer_id": "state.compressed_kv", "dtype": "bf16",
-             "element_bytes": 2, "shape": [1, 512],
-             "element_strides": [512, 1], "bytes": 1024,
+             "element_bytes": 2, "shape": [capacity // 128, 512],
+             "element_strides": [512, 1], "bytes": capacity // 128 * 1024,
              "storage": "session-state", "alignment": 256,
              "live_from": 0, "live_through": 0, "initialization": "zero"},
         ])
@@ -458,7 +492,8 @@ def _compile_deepseek_v4_layer_plan(
                           if ratio == 128 else
                           ["state.window_kv"]),
         "resident_views": prepare_operands,
-        "workspace_bytes": (5_743_360 if ratio == 4 else
+        "workspace_bytes": (LONG_CONTEXT_WORKSPACE_BYTES if long_context else
+                            5_743_360 if ratio == 4 else
                             5_660_928 if ratio else 4_451_840),
         "workspace_alignment": 256}
     finish_node = {
@@ -474,7 +509,7 @@ def _compile_deepseek_v4_layer_plan(
     plan["nodes"] = nodes
     plan["resident_operands"] = [*prepare_views, *plan["resident_operands"]]
     plan["outputs"]["final_hidden_buffer"] = "output.layer"
-    plan["limits"]["max_positions"] = 16 if ratio == 4 else 128 if ratio == 128 else 16
+    plan["limits"]["max_positions"] = capacity
     plan["identity"]["graph_variant"] = (
         f"deepseek-v4-layer{layer_id}-ratio{ratio}-c1-p"
         f"{plan['limits']['max_positions']}-exact")
@@ -512,10 +547,12 @@ def compile_deepseek_v4_window_layer_plan(
     model_id: str = "deepseek-ai/DeepSeek-V4-Flash-0731",
     revision: str = "official-0731",
     tokenizer_sha256: str = "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+    positions: int | None = None,
 ) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
     return _compile_deepseek_v4_layer_plan(
         contract, layer_id=layer_id, ratio=0, model_id=model_id,
-        revision=revision, tokenizer_sha256=tokenizer_sha256)
+        revision=revision, tokenizer_sha256=tokenizer_sha256,
+        positions=positions)
 
 
 def compile_deepseek_v4_ratio4_layer_plan(
@@ -523,10 +560,12 @@ def compile_deepseek_v4_ratio4_layer_plan(
     model_id: str = "deepseek-ai/DeepSeek-V4-Flash-0731",
     revision: str = "official-0731",
     tokenizer_sha256: str = "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+    positions: int | None = None,
 ) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
     return _compile_deepseek_v4_layer_plan(
         contract, layer_id=layer_id, ratio=4, model_id=model_id,
-        revision=revision, tokenizer_sha256=tokenizer_sha256)
+        revision=revision, tokenizer_sha256=tokenizer_sha256,
+        positions=positions)
 
 
 def compile_deepseek_v4_ratio128_layer_plan(
@@ -534,10 +573,12 @@ def compile_deepseek_v4_ratio128_layer_plan(
     model_id: str = "deepseek-ai/DeepSeek-V4-Flash-0731",
     revision: str = "official-0731",
     tokenizer_sha256: str = "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+    positions: int | None = None,
 ) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
     return _compile_deepseek_v4_layer_plan(
         contract, layer_id=layer_id, ratio=128, model_id=model_id,
-        revision=revision, tokenizer_sha256=tokenizer_sha256)
+        revision=revision, tokenizer_sha256=tokenizer_sha256,
+        positions=positions)
 
 
 def _compose_deepseek_v4_prefix(
@@ -714,6 +755,7 @@ def compile_deepseek_v4_text_plan(
     model_id: str = "deepseek-ai/DeepSeek-V4-Flash-0731",
     revision: str = "official-0731",
     tokenizer_sha256: str = "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+    positions: int | None = None,
 ) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
     """Compile the complete detected text schedule, including token endcaps."""
     compilers = {
@@ -723,10 +765,11 @@ def compile_deepseek_v4_text_plan(
     }
     parts = [compilers[ratio](
         contract, layer_id=layer, model_id=model_id, revision=revision,
-        tokenizer_sha256=tokenizer_sha256)
+        tokenizer_sha256=tokenizer_sha256, positions=positions)
              for layer, ratio in enumerate(contract.compress_ratios)]
     plan, recipes = _compose_deepseek_v4_prefix(
-        contract, parts, "deepseek-v4-text-c1-p16-exact")
+        contract, parts,
+        f"deepseek-v4-text-c1-p{16 if positions is None else positions}-exact")
 
     global_roles = {
         item.role: item.tensor for item in contract.source_tensors
@@ -1052,13 +1095,20 @@ def specialize_deepseek_v4_fp8_woa_tp2(
             "view_id": scales, "dtype": "int32", "element_bytes": 4,
             "shape": [8, 1024, 8], "element_strides": [8192, 1, 1024], "bytes": 262144})
         compiled[scales] = ResidentBuildRecipe(scales, "wo-a-scale-deepgemm", (scales,), (scale,))
-        rotary = f"resident.deepseek_v4.{family}_cos_sin_p128"
+        # 128 rows cover the legacy p16/p128 graphs; a p256 Plan needs 256; a
+        # long-context Plan one row per position, with a single YaRN table for
+        # both compressed families.
+        capacity = int(plan["limits"]["max_positions"])
+        long_context = _long_capacity(capacity)
+        rows = capacity if long_context else 256 if capacity > 128 else 128
+        table_family = ("yarn" if long_context and family != "window" else family)
+        rotary = f"resident.deepseek_v4.{table_family}_cos_sin_p{rows}"
         if rotary not in compiled:
             result["resident_operands"].append({
                 "view_id": rotary, "dtype": "fp32", "element_bytes": 4,
-                "shape": [128, 64], "element_strides": [64, 1], "bytes": 32768})
+                "shape": [rows, 64], "element_strides": [64, 1], "bytes": rows * 256})
             compiled[rotary] = ResidentBuildRecipe(
-                rotary, f"{family}-cos-sin-p128", (rotary,), ())
+                rotary, f"{table_family}-cos-sin-p{rows}", (rotary,), ())
         node["resident_views"].extend([scales, rotary])
         if row_parallel_wob:
             for index, suffix, dtype, shape, strides, size, transform in (
@@ -1092,6 +1142,368 @@ def specialize_deepseek_v4_fp8_woa_tp2(
     return result, tuple(compiled[v["view_id"]] for v in result["resident_operands"])
 
 
+_FUSED_QKV_A_KERNELS = {
+    f"deepseek_v4.{family}_prepare_c1_fp8_wo_tp2.v1":
+        f"deepseek_v4.{family}_prepare_c1_fp8_wo_qkva_tp2.v1"
+    for family in ("window", "ratio4", "ratio128")
+}
+
+
+_BF16_ROUTED_COMBINE = "deepseek_v4.ffn_combine_tp2_bf16.v1"
+_LOCAL_ARGMAX_KERNELS = {
+    "deepseek_v4.lm_head.v1": "deepseek_v4.lm_head_local_argmax.v1",
+    "deepseek_v4.greedy_argmax.v1": "deepseek_v4.greedy_from_local.v1",
+}
+
+
+def _rehash_deepseek_v4_plan(plan: dict[str, object], parent: dict[str, object],
+                             suffix: str, provider: str) -> None:
+    identity = plan["identity"]
+    identity["graph_variant"] += suffix
+    graph = {"parent_graph_sha256": parent["identity"]["graph_sha256"],
+             "provider": provider, "buffers": plan["buffers"],
+             "resident_operands": plan["resident_operands"],
+             "nodes": plan["nodes"], "routed_domains": plan["routed_domains"]}
+    identity["graph_sha256"] = hashlib.sha256(json.dumps(
+        graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def specialize_deepseek_v4_bf16_routed_output(
+    plan: dict[str, object], recipes: tuple[ResidentBuildRecipe, ...],
+) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
+    """Keep the B12X routed partial in BF16 instead of widening it to FP32.
+
+    The packed TP kernel already produces BF16; the local FFN combine widens
+    each element losslessly before the FP32 add, so every output bit is the
+    same as with the FP32 buffer. Requires the fused-projection serving Plan.
+    """
+    validate_model_plan(plan)
+    result = deepcopy(plan)
+    buffers = {item["buffer_id"]: item for item in result["buffers"]}
+    combines = [node for node in result["nodes"]
+                if str(node["operation_id"]).endswith(".ffn_combine")]
+    prepares = [node for node in result["nodes"]
+                if str(node["operation_id"]).endswith(".prepare")]
+    _require(combines and len(combines) == len(prepares) and
+             all(node["kernel_id"] == "deepseek_v4.ffn_combine_tp2.v1"
+                 for node in combines) and
+             all(node["kernel_id"] in _FUSED_QKV_A_KERNELS.values()
+                 for node in prepares),
+             "V4 BF16 routed output requires the fused-projection TP2 Plan")
+    routed_ids: list[str] = []
+    for node in combines:
+        node["kernel_id"] = _BF16_ROUTED_COMBINE
+        routed_ids.append(node["inputs"][0])
+    experts = [node for node in result["nodes"] if node["node_kind"] == "routed-expert"]
+    _require(len(experts) == len(combines) and
+             [node["outputs"][0] for node in experts] == routed_ids,
+             "V4 routed output/combine closure differs")
+    for identifier in routed_ids:
+        item = buffers[identifier]
+        _require(item["dtype"] == "fp32" and item["shape"] == [1, 4096] and
+                 item["bytes"] == 4 * 4096, "V4 routed buffer differs")
+        item.update(dtype="bf16", element_bytes=2, bytes=2 * 4096)
+    _rehash_deepseek_v4_plan(result, plan, "-bf16-routed",
+                             "bf16-routed-partial-tp2-v1")
+    validate_model_plan(result)
+    return result, recipes
+
+
+def specialize_deepseek_v4_local_argmax(
+    plan: dict[str, object], recipes: tuple[ResidentBuildRecipe, ...],
+) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
+    """Reduce (max, index) per vocab shard instead of all-reducing FP32 logits.
+
+    Text Plan and TP2 only. The logits buffer keeps its declared shape, but
+    under this variant only its first four floats are defined after lm_head.
+    """
+    validate_model_plan(plan)
+    result = deepcopy(plan)
+    by_op = {node["operation_id"]: node for node in result["nodes"]}
+    _require("lm_head" in by_op and "greedy" in by_op and
+             "-tp2-local-ffn-reduce" in str(result["identity"]["graph_variant"]) and
+             by_op["lm_head"]["kernel_id"] in _LOCAL_ARGMAX_KERNELS and
+             by_op["greedy"]["kernel_id"] in _LOCAL_ARGMAX_KERNELS,
+             "V4 local argmax requires the TP2 text Plan")
+    for name in ("lm_head", "greedy"):
+        by_op[name]["kernel_id"] = _LOCAL_ARGMAX_KERNELS[by_op[name]["kernel_id"]]
+    _rehash_deepseek_v4_plan(result, plan, "-local-argmax",
+                             "local-vocab-argmax-tp2-v1")
+    validate_model_plan(result)
+    return result, recipes
+
+
+def specialize_deepseek_v4_fused_input_projections(
+    plan: dict[str, object], recipes: tuple[ResidentBuildRecipe, ...],
+) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
+    """Launch each same-input FP8 projection pair once without changing a bit.
+
+    Shared gate/up become one rank-major ``[w1_r; w3_r]`` view for a single
+    N=2048 launch. WQ-A/WKV keep their operand slots; WKV rows and scales are
+    placed directly after WQ-A so the Plugin can verify adjacency and issue a
+    single N=1536 launch. Every output row keeps its original K reduction.
+    """
+    validate_model_plan(plan)
+    result = deepcopy(plan)
+    by_id = {recipe.recipe_id: recipe for recipe in recipes}
+    views = {view["view_id"]: view for view in result["resident_operands"]}
+    _require(len(by_id) == len(recipes) and
+             all(recipe.view_ids == (recipe.recipe_id,) for recipe in recipes) and
+             list(by_id) == list(views),
+             "V4 fused projection recipe closure differs")
+    shared_nodes = [node for node in result["nodes"]
+                    if node["kernel_id"] == "deepseek_v4.fp8_shared_expert_tp2.v1"]
+    prepare_nodes = [node for node in result["nodes"]
+                     if str(node["operation_id"]).endswith(".prepare")]
+    _require(shared_nodes and len(shared_nodes) == len(prepare_nodes) and
+             all(node["kernel_id"] in _FUSED_QKV_A_KERNELS for node in prepare_nodes),
+             "V4 fused projections require the serving TP2 WO Plan")
+    replaced: dict[str, tuple[dict[str, object], ResidentBuildRecipe]] = {}
+    removed: set[str] = set()
+    for node in shared_nodes:
+        w1, s1, w2, s2, w3, s3 = node["resident_views"]
+        fused = []
+        for gate, up, suffix, shape, dtype, source_dtype in (
+                (w1, w3, "weight", (2, 2048, 4096), "fp8_e4m3", "F8_E4M3"),
+                (s1, s3, "scale", (2, 16, 32), "uint8", "F8_E8M0")):
+            gate_recipe, up_recipe = by_id[gate], by_id[up]
+            half = [shape[0], shape[1] // 2, shape[2]]
+            _require(gate.endswith(f"shared_experts.w1.{suffix}") and
+                     up.endswith(f"shared_experts.w3.{suffix}") and
+                     gate_recipe.transform_id == up_recipe.transform_id == "identity" and
+                     len(gate_recipe.sources) == len(up_recipe.sources) == 1 and
+                     gate_recipe.sources[0].shape == up_recipe.sources[0].shape ==
+                     (shape[1], shape[2]) and
+                     gate_recipe.sources[0].dtype == up_recipe.sources[0].dtype ==
+                     source_dtype and views[gate]["shape"] == views[up]["shape"] == half,
+                     "V4 shared gate/up source family differs")
+            identifier = gate.removesuffix(f"w1.{suffix}") + f"w13.{suffix}_tp2"
+            replaced[gate] = (
+                {"view_id": identifier, "dtype": dtype, "element_bytes": 1,
+                 "shape": list(shape),
+                 "element_strides": [shape[1] * shape[2], shape[2], 1],
+                 "bytes": math.prod(shape)},
+                ResidentBuildRecipe(identifier, "tp2-gate-up-rows", (identifier,),
+                                    (gate_recipe.sources[0], up_recipe.sources[0])))
+            removed.add(up)
+            fused.append(identifier)
+        node["resident_views"] = [fused[0], fused[1], w2, s2]
+        node["kernel_id"] = "deepseek_v4.fp8_shared_expert_tp2_w13.v1"
+    follows: dict[str, str] = {}
+    for node in prepare_nodes:
+        resident = node["resident_views"]
+        _require(resident[4].endswith("attn.wq_a.weight") and
+                 resident[5].endswith("attn.wq_a.scale") and
+                 resident[9].endswith("attn.wkv.weight") and
+                 resident[10].endswith("attn.wkv.scale") and
+                 [views[resident[index]]["shape"] for index in (4, 5, 9, 10)] ==
+                 [[1024, 4096], [8, 32], [512, 4096], [4, 32]] and
+                 all(by_id[resident[index]].transform_id == "identity"
+                     for index in (4, 5, 9, 10)),
+                 "V4 WQ-A/WKV operand family differs")
+        follows[resident[4]] = resident[9]
+        follows[resident[5]] = resident[10]
+        node["kernel_id"] = _FUSED_QKV_A_KERNELS[node["kernel_id"]]
+    moved = set(follows.values())
+    operands: list[dict[str, object]] = []
+    compiled: list[ResidentBuildRecipe] = []
+    for view in result["resident_operands"]:
+        identifier = view["view_id"]
+        if identifier in removed or identifier in moved:
+            continue
+        if identifier in replaced:
+            fused_view, recipe = replaced[identifier]
+            operands.append(fused_view)
+            compiled.append(recipe)
+            continue
+        operands.append(view)
+        compiled.append(by_id[identifier])
+        if identifier in follows:
+            operands.append(views[follows[identifier]])
+            compiled.append(by_id[follows[identifier]])
+    result["resident_operands"] = operands
+    identity = result["identity"]
+    identity["graph_variant"] += "-fused-input-projections"
+    graph = {"parent_graph_sha256": plan["identity"]["graph_sha256"],
+             "provider": "fused-same-input-fp8-projections-tp2-v1",
+             "resident_operands": operands, "nodes": result["nodes"]}
+    identity["graph_sha256"] = hashlib.sha256(json.dumps(
+        graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    validate_model_plan(result)
+    return result, tuple(compiled)
+
+
+def _relive_buffers(result: dict[str, object]) -> None:
+    """Recompute buffer liveness after a schedule-only reorder."""
+    reordered = result["nodes"]
+    producers: dict[str, int] = {}
+    consumers = {item["buffer_id"]: [] for item in result["buffers"]}
+    for index, node in enumerate(reordered):
+        for value in node["outputs"]:
+            producers[value] = index
+        for value in [*node["inputs"], *node["mutable_state"]]:
+            consumers[value].append(index)
+    for value in result["outputs"].values():
+        consumers[value].append(len(reordered))
+    for item in result["buffers"]:
+        identifier = item["buffer_id"]
+        start = (0 if item["storage"] in {"input", "session-state"}
+                 else producers[identifier])
+        item["live_from"] = start
+        item["live_through"] = max([start, *consumers[identifier]])
+
+
+def _reschedule_shared(
+    plan: dict[str, object], *, before: str, suffix: str, schedule: str,
+) -> dict[str, object]:
+    validate_model_plan(plan)
+    _require(not any(str(plan["identity"]["graph_variant"]).endswith(item)
+                     for item in ("-shared-before-experts", "-shared-before-router")),
+             "V4 Plan already schedules the shared FFN early")
+    result = deepcopy(plan)
+    nodes = result["nodes"]
+    by_id = {node["node_id"]: node for node in nodes}
+    prefixes = [node["node_id"].removesuffix(".experts")
+                for node in nodes if str(node["node_id"]).endswith(".experts")]
+    _require(prefixes, "V4 Plan has no routed Expert nodes")
+    for prefix in prefixes:
+        order = [nodes.index(by_id[f"{prefix}.{name}"])
+                 for name in ("router", "experts", "shared", "ffn_combine")]
+        _require(order == sorted(order) and order[2] == order[1] + 1 and
+                 order[3] == order[2] + 1,
+                 "V4 layer FFN node order differs")
+    reordered: list[dict[str, object]] = []
+    shared_ids = {f"{prefix}.shared" for prefix in prefixes}
+    for node in nodes:
+        node_id = str(node["node_id"])
+        if node_id in shared_ids:
+            continue
+        if node_id.endswith(f".{before}"):
+            prefix = node_id.removesuffix(f".{before}")
+            shared = by_id[f"{prefix}.shared"]
+            # The shared FFN only reads the layer input; the Router dependency was
+            # an ordering artifact. Its producer (prepare) stays a dependency.
+            shared["dependencies"] = [item for item in shared["dependencies"]
+                                      if item != f"{prefix}.router"]
+            reordered.append(shared)
+        reordered.append(node)
+    _require(len(reordered) == len(nodes), "V4 FFN reorder lost a node")
+    result["nodes"] = reordered
+    _relive_buffers(result)
+    identity = result["identity"]
+    identity["graph_variant"] += suffix
+    graph = {"parent_graph_sha256": plan["identity"]["graph_sha256"],
+             "schedule": schedule,
+             "buffers": result["buffers"], "nodes": result["nodes"]}
+    identity["graph_sha256"] = hashlib.sha256(json.dumps(
+        graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    validate_model_plan(result)
+    return result
+
+
+def specialize_deepseek_v4_shared_before_experts(
+    plan: dict[str, object], recipes: tuple[ResidentBuildRecipe, ...],
+) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
+    """Issue each layer's shared FFN before its routed Experts.
+
+    Kernels, operands and buffers are untouched; only the execution order and
+    the derived liveness bookkeeping change. A Plugin may then fork the shared
+    FFN onto a side stream while the Router runs and join it before the routed
+    Expert launch, without ever overlapping the B12X kernel.
+    """
+    return _reschedule_shared(
+        plan, before="experts", suffix="-shared-before-experts",
+        schedule="shared-ffn-before-routed-experts-v1"), recipes
+
+
+def specialize_deepseek_v4_shared_before_router(
+    plan: dict[str, object], recipes: tuple[ResidentBuildRecipe, ...],
+) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
+    """Issue each layer's shared FFN before its Router.
+
+    Same schedule-only change as shared-before-experts, one node earlier: a
+    Plugin that forks the shared FFN onto a side stream now overlaps it with
+    the whole Router chain (and, if the fork is joined at the FFN combine, the
+    routed Experts too).
+    """
+    return _reschedule_shared(
+        plan, before="router", suffix="-shared-before-router",
+        schedule="shared-ffn-before-router-v1"), recipes
+
+
+_CONTIGUOUS_KV_ROWS = {"ratio4": 1152, "ratio128": 160}
+
+
+def specialize_deepseek_v4_contiguous_kv(
+    plan: dict[str, object], recipes: tuple[ResidentBuildRecipe, ...],
+) -> tuple[dict[str, object], tuple[ResidentBuildRecipe, ...]]:
+    """Keep window and compressed KV rows of one compressed layer in one state.
+
+    Sparse attention reads rows only through its index list, so the Plugin can
+    hand the session state straight to the kernel instead of copying window
+    and compressed rows into workspace every token. Row contents, commit
+    positions and the row limit passed to the kernel (1152 / 160) are unchanged;
+    window layers keep their [128, 512] state. Resident operands are untouched.
+    """
+    validate_model_plan(plan)
+    _require(not str(plan["identity"]["graph_variant"]).endswith("-contiguous-kv"),
+             "V4 Plan already keeps contiguous KV state")
+    result = deepcopy(plan)
+    buffers = {view["buffer_id"]: view for view in result["buffers"]}
+    removed: set[str] = set()
+    families = 0
+    for node in result["nodes"]:
+        kernel = str(node["kernel_id"])
+        family = ("ratio4" if ".ratio4_prepare_" in kernel else
+                  "ratio128" if ".ratio128_prepare_" in kernel else None)
+        if family is None:
+            continue
+        state = list(node["mutable_state"])
+        compressed_index = 5 if family == "ratio4" else 3
+        _require(len(state) == (7 if family == "ratio4" else 4) and
+                 str(state[0]).endswith("state.window_kv") and
+                 str(state[compressed_index]).endswith("state.compressed_kv"),
+                 "V4 compressed layer state closure differs")
+        window, compressed = buffers[state[0]], buffers[state[compressed_index]]
+        capacity = int(plan["limits"]["max_positions"])
+        long_rows = capacity // (4 if family == "ratio4" else 128)
+        long_context = _long_capacity(capacity)
+        _require(window["dtype"] == "bf16" and window["shape"] == [128, 512] and
+                 window["storage"] == "session-state" and
+                 window["initialization"] == "zero" and
+                 compressed["dtype"] == "bf16" and
+                 compressed["shape"] in (
+                     [[long_rows, 512]] if long_context else
+                     [[4, 512], [64, 512]] if family == "ratio4" else
+                     [[1, 512], [2, 512]]) and
+                 compressed["storage"] == "session-state",
+                 "V4 KV state buffers differ")
+        # Legacy rows keep 1152 / 160; long-context state holds the window
+        # ring and every compressed row of the capacity.
+        rows = 128 + long_rows if long_context else _CONTIGUOUS_KV_ROWS[family]
+        window.update(shape=[rows, 512], element_strides=[512, 1], bytes=rows * 512 * 2)
+        removed.add(str(state[compressed_index]))
+        del state[compressed_index]
+        node["mutable_state"] = state
+        families += 1
+    _require(families, "V4 Plan has no compressed-attention layer")
+    for node in result["nodes"]:
+        _require(not (removed & set(map(str, [*node["inputs"], *node["outputs"],
+                                              *node["mutable_state"]]))),
+                 "V4 compressed KV buffer has another consumer")
+    result["buffers"] = [view for view in result["buffers"]
+                         if view["buffer_id"] not in removed]
+    identity = result["identity"]
+    identity["graph_variant"] += "-contiguous-kv"
+    graph = {"parent_graph_sha256": plan["identity"]["graph_sha256"],
+             "provider": "contiguous-window-compressed-kv-state-v1",
+             "buffers": result["buffers"], "nodes": result["nodes"]}
+    identity["graph_sha256"] = hashlib.sha256(json.dumps(
+        graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    validate_model_plan(result)
+    return result, tuple(recipes)
+
+
 @dataclass(frozen=True)
 class DeepseekV4ResidentCompiler:
     recipes: dict[str, ResidentBuildRecipe]
@@ -1099,29 +1511,41 @@ class DeepseekV4ResidentCompiler:
     def __call__(self, recipe, sources):
         _require(self.recipes.get(recipe.recipe_id) == recipe,
                  "undeclared V4 FFN Resident recipe")
-        if recipe.transform_id in {"window-cos-sin-p128", "ratio4-cos-sin-p128",
-                                   "ratio128-cos-sin-p128"}:
-            _require(len(recipe.view_ids) == 1 and not recipe.sources and not sources,
+        rotary = re.fullmatch(r"(window|ratio4|ratio128|yarn)-cos-sin-p(\d+)",
+                              recipe.transform_id)
+        if rotary:
+            rows = int(rotary.group(2))
+            _require(len(recipe.view_ids) == 1 and not recipe.sources and not sources and
+                     ((rotary.group(1) != "yarn" and rows in (128, 256)) or
+                      (rotary.group(1) in ("yarn", "window") and _long_capacity(rows))),
                      "WO-A rotary recipe differs")
             import torch
             _require(torch.cuda.is_available(), "WO-A rotary Build requires CUDA")
-            if recipe.transform_id == "window-cos-sin-p128":
+            if rotary.group(1) == "window":
                 f = 1.0 / (10000.0 ** (torch.arange(32, device="cuda").float() / 32))
-                phase = torch.outer(torch.arange(128, device="cuda").float(), f)
+                phase = torch.outer(torch.arange(rows, device="cuda").float(), f)
                 table = torch.cat((phase.cos(), phase.sin()), -1).contiguous().cpu()
                 payload = table.view(torch.uint8).numpy().tobytes()
             else:
-                # Reuse the admitted YaRN Build and only change its physical layout.
+                # Reuse the admitted YaRN Build and only change its physical
+                # layout; row i is independent of the table length.
                 legacy = ResidentBuildRecipe(recipe.recipe_id,
-                    "ratio128-rope-frequencies-p128", recipe.view_ids, ())
+                    f"ratio128-rope-frequencies-p{rows}", recipe.view_ids, ())
                 compiler = DeepseekV4ResidentCompiler({legacy.recipe_id: legacy})
                 raw = compiler(legacy, ())[0].payload
-                table = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(128, 32, 2)
+                table = torch.frombuffer(bytearray(raw), dtype=torch.float32).reshape(rows, 32, 2)
                 payload = table.transpose(1, 2).contiguous().view(torch.uint8).numpy().tobytes()
             return (CompiledResidentView(recipe.view_ids[0], payload),)
         rope_positions = {"ratio4-rope-frequencies-p16": 16,
-                          "ratio128-rope-frequencies-p128": 128}.get(
+                          "ratio4-rope-frequencies-p256": 256,
+                          "ratio128-rope-frequencies-p128": 128,
+                          "ratio128-rope-frequencies-p256": 256}.get(
                               recipe.transform_id)
+        long_table = re.fullmatch(r"(?:yarn|ratio128)-rope-frequencies-p(\d+)",
+                                  recipe.transform_id)
+        if rope_positions is None and long_table and _long_capacity(int(long_table.group(1))):
+            # Same YaRN formula; row i does not depend on the table length.
+            rope_positions = int(long_table.group(1))
         if rope_positions is not None:
             _require(len(recipe.view_ids) == 1 and not recipe.sources and
                      not sources, "V4 ratio-4 RoPE recipe differs")
@@ -1207,6 +1631,20 @@ class DeepseekV4ResidentCompiler:
                 target += rank_bytes
                 result[target:target + half] = source[begin + half:begin + columns]
             payload = bytes(result)
+        elif recipe.transform_id == "tp2-gate-up-rows":
+            # Rank-major [w1_r; w3_r]: byte-identical rows, one launch per rank.
+            _require(len(sources) == 2 and
+                     recipe.sources[0].dtype == recipe.sources[1].dtype and
+                     recipe.sources[0].dtype in {"F8_E4M3", "F8_E8M0"} and
+                     recipe.sources[0].shape == recipe.sources[1].shape and
+                     recipe.sources[0].shape in {(2048, 4096), (16, 32)},
+                     "V4 TP2 gate/up source differs")
+            rows, columns = recipe.sources[0].shape
+            gate, up = sources[0].payload, sources[1].payload
+            _require(len(gate) == len(up) == rows * columns,
+                     "V4 TP2 gate/up payload differs")
+            half = rows // 2 * columns
+            payload = gate[:half] + up[:half] + gate[half:] + up[half:]
         else:
             _require(recipe.transform_id == "wo-a-dequant-bf16" and
                      len(recipe.sources) == len(sources) == 2,

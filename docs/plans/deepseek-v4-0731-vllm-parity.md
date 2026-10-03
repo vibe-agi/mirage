@@ -4,7 +4,417 @@
 `deepseek-ai/DeepSeek-V4-Flash-0731` 在两台 DGX Spark 上的全常驻执行对齐；
 不扩建通用基础设施，不切换模型，不用 MTP、并发或缓存命中掩盖标量引擎差距。
 
-## 2026-09-28 交接快照（优先于下方历史阶段描述）
+## 2026-09-28 晚间进展（本轮，优先于下方上午交接快照）
+
+本轮只做逐位不变的提交/放置优化，未改任何 kernel 数学；每项都过了
+layer 0/2/3 真实 Package → ModelRuntime 的零容差 sequential oracle（两 rank、
+serial/graph/graph+overlap）。全模型测速为同 Package、同 seed=671、16-token、
+Graph 模式、三组交错；序列均为旧 Mirage 序列（第 7 token 仍与 vLLM 分歧），
+计时区 faults=0、filesystem_bytes=0。
+
+| 配置（累积） | 三次 warm decode tok/s | 中位数 | 相对 baseline |
+| --- | ---: | ---: | ---: |
+| baseline 135d287 | 18.63 / 18.70 / 18.77 | 18.70 | — |
+| cand2：测速路径关闭 trace 拷贝；Router top-k 并行化；WO-A 前 set_position/16 KB memset 删除 | 19.79 / 19.84 / 19.87 | 19.84 | +6.1% |
+| cand2 + Resident 权重 activation 期拷入 device 内存 | 22.52 / 22.58 / 22.60 | 22.58 | +20.8% |
+
+改动与依据：
+
+- 旧测速二进制无条件传入调试 trace 指针，每 token 约 850 次 D2D、50 MB 拷贝
+  都算在成绩里；`--generate/--prefill-scalar/--smoke/--serve-stdio` 现在传空指针，
+  Oracle 模式不变。
+- `learned_route` 原为单线程串行扫 256 个 Expert（65 µs/层 × 40 层 ≈ 2.6 ms/token）；
+  新实现 256 线程各算一个 Expert 的 rank，保持"分数降序、同分 id 小者优先、
+  NaN/-inf 不入选"和原 warp shuffle 求和顺序，116,000 组随机/对抗用例四个输出
+  逐位一致，compute-sanitizer 无错误；新 CTest `mirage_deepseek_v4_router_topk_test`。
+- Resident pack 原走 `MemoryKind::host_mapped`（`cudaHostRegister`），同一 WO
+  DeepGEMM kernel 比 vLLM 慢约 30%（104.5 vs 77.9 µs）。V4 harness 新增 opt-in
+  `MIRAGE_V4_RESIDENT_DEVICE_COPY`：activation 期 `cuMemAlloc` + 拷贝 + 逐字节回读，
+  沿用 Qwen `ResidentImageFactory` 先例，不是 launch-time 分配；Activation Manifest
+  需把 `cuda_uma_ceiling_bytes` 提高 10 GiB（DGX 上各 Package 旁的
+  `activation-devcopy.json`）。loader 仍保留 mapped 源镜像，后续可在通用层释放。
+
+cand3b（cand2 之上）：HC 的 scale_mixes+sinkhorn、hc_pre+rmsnorm 各融成一个 kernel
+（20,725,000 值 0 失配，含 TileLang sinkhorn 的 SASS 级 expf/FMA 复现）；shared
+gate+up 合成一次 N=2048 launch、wq_a+wkv 合成一次 N=1536 launch（复用现有 cubin，
+M=1 时 N 只出现在受 `row < M` 保护的 C 寻址中），需要新的 `-fused-input-projections`
+Package（resident pack 字节数不变 8,958,681,088，两机 plan_sha256 一致）。
+layer 0/2/3 × serial/graph/graph+overlap 共 9 组新 Package 零容差门 + 2 组旧 Package
+兼容门全部通过（两 rank）；两机 CTest 24/24（含新增 router/HC 单测）。
+
+第二轮交错测速（同上口径；每次运行前在两机 drop page cache + compact，原因见下）：
+
+| 配置 | 三次 tok/s | 中位数 | 相对 cand2+device |
+| --- | ---: | ---: | ---: |
+| cand2 + device 放置（锚点） | 22.52 / 22.52 / 22.60 | 22.52 | — |
+| cand3b + 旧 Package + device（= HC 融合） | 22.91 / 22.83 / 22.85 | 22.85 | +1.5% |
+| cand3b + 融合投影 Package + device | 23.97 / 23.91 / 23.82 | **23.91** | +6.2% |
+
+23.91 tok/s 为 vLLM FP8-KV control（26.216）的 **91.2%**，首次过 90% 阶段门；仍是
+p16 有界图上的 16-token 口径，256-token 正式门和真 Prefill 尚未做。相对上午
+baseline 18.70 累计 +27.9%。
+
+测量环境注意：两机各拷贝 147 GB expert pack 之后的首个运行，cand2+device 只测到
+17.68 tok/s（同 binary、同 Package、序列一致），下一运行 22.96，`echo 3 >
+drop_caches; echo 1 > compact_memory` 后回到 22.64。UMA 上回收几十 GB page cache
+与 90 GB GPU 分配同时发生时会争用带宽；此后每次计时前统一清缓存，且不与
+Package 构建、sanitizer 构建或大文件传输并发。
+
+attention overlap（`MIRAGE_V4_ATTENTION_OVERLAP`）在融合投影 Package 上的交错 A/B
+（cand3b + device 放置，三轮，清缓存）：
+
+| 变体 | 三次 tok/s | 中位数 |
+| --- | ---: | ---: |
+| graph | 23.85 / 24.03 / 23.83 | 23.85 |
+| graph + attention overlap | 24.79 / 24.77 / 24.90 | **24.79** |
+
++3.9%，超过 3% 保留门，采用。上一版 overlap 候选未过门，是因为当时 wkv 在辅助流
+上排在 compressor 之后；融合投影后 wkv 随 wq_a 在主流一次发射，辅助流只剩
+compressor 尾部，两路更均衡。24.79 = vLLM 26.216 的 94.6%。
+
+cand4b（cand4 + indexer cache 槽位修复）：两机 CTest 26/26；4 组旧/qkva Package 兼容门 +
+12 组全开关 layer Package 零容差门（serial/graph/graph+overlap × shared overlap 开关）全部
+通过。修复的 bug：KV 连续化后 ratio4 prepare 只有 6 个 mutable state，而
+`score_ratio4_indices` 仍读 `states[6]`（越界野指针，GPU 执行失败）。
+
+第三轮交错测速（cand4b，device 放置，graph + attention overlap，三轮清缓存；同时记录
+含 token 上传/回读的整循环 wall 口径 `warm_loop_tok_s`，两口径差 <0.03%）：
+
+| 配置 | 三次 tok/s | 中位数 | 备注 |
+| --- | ---: | ---: | --- |
+| A：qkva Package | 24.95 / 24.82 / 24.86 | **24.86** | 6/6 次运行序列正确，**当前采用** |
+| B：全开关 Package | 25.20 / 25.03 / 失败 | — | 第 3 轮冷/暖两遍生成不一致，偶发非确定性，不采用 |
+| C：全开关 + shared∥router 侧流 | 24.81 / 24.91 / 25.03 | 24.91 | 低于 B，侧流不采用 |
+
+B 独有、且 layer 门覆盖不到的特性（contiguous-kv 的整模型组合、Plan 顺序
+router→shared→experts、BF16 routed、只在 full Package 里的 local argmax）之一存在偶发
+问题，正在复现与二分。24.86 = vLLM 26.216 的 94.8%。
+
+B 的复现（2026-09-29 凌晨，cand4b + 全开关 Package，每次运行前清缓存）：8 次有效运行
+全部序列正确（`7380b861`），未复现失败。
+
+| 变体 | tok/s |
+| --- | --- |
+| graph + overlap + device 放置 | 24.98 / 24.97 / 25.02 |
+| graph + device 放置 | 24.15 / 24.29 / 24.04 |
+| graph + overlap + mapped Resident | 22.51 / 22.41 |
+
+另有 1 次运行在启动时被测试脚本改动打断，不计入。累计 B 全开关 11 次有效运行、1 次失败；
+失败那次两 rank 同时报 cold/warm 序列不同，但旧 harness 没有打印两条序列。harness 现在
+失配时打印两条序列，并新增不计时的压力模式：`MIRAGE_V4_GENERATE_REPEATS=N`
+在同一 session 里重放 N 遍，逐遍与 cold 序列比较；再加 `MIRAGE_V4_GENERATE_REOPEN=1`
+时，每遍重新开 session、重新捕获 graph。一次加载就能检几十遍。在复现或排除之前，
+仍采用 A。
+
+**非确定性已复现，而且不限于 B（2026-09-29 04:00–04:50）。** 压力模式另外对每一步的
+final hidden 做 FNV 哈希，所以任何数值差异都能抓到，不只是 argmax 翻转。结果如下
+（cand4c/cand5，graph，device 放置，16 token 一遍）：
+
+| 配置 | 遍数 | hidden 不同的遍数 | token 不同的遍数 | 首个不同 step |
+| --- | ---: | ---: | ---: | --- |
+| B graph+overlap | 42 | — | 1 | 6 |
+| B graph+overlap | 100 | 2 | 2 | 3、6 |
+| B graph（无 attention overlap） | 100 | 1 | 1 | 1（序列从第 2 个 token 起完全不同） |
+| B graph+overlap，每遍重开 session | 22 + 50 | — / 1 | 1 / 1 | 6 |
+| A graph+overlap | 42 | — | 0 | — |
+| A graph+overlap | 100 | **6** | 2 | 7、7、10、13、14、15 |
+
+合计约 3% 的遍出现数值差异。其余遍 16 步的 hidden 全部逐位相同，所以这是罕见的竞态，
+不是每次都有的累加顺序噪声。已排除的方向：
+- B 独有特性：A 同样出现。
+- compressor 侧流：无 attention overlap 时同样出现。
+- PDL：DeepGEMM 在任何 TMA 读之前调用 `cudaGridDependencySynchronize`；WO-A quant 在读
+  `w.sparse` 之前执行 `griddepcontrol.wait`。
+
+第 7 个 token 是 16038 / 6287 / 11534 三者近乎平局（vLLM 取 6287），最容易翻转。但也见过
+第 2 个 token 就大幅偏离的情况，所以扰动有时很大。
+
+当前头号嫌疑是 B12X W4A16 fused MoE（b12x 0.15.3，A、B 共用）的网格级 sense-reversal
+屏障：非最后到达的 CTA 用 relaxed `atom.global.add` 计数，之前没有 release fence。只有
+最后到达者做了 `membar.gl`。因此一个 CTA 刚写的 fc1 tile，可能在别的 CTA 越过屏障读取时
+仍未对全 GPU 可见。fc1 与 fc2 共用同一块 `fc` 缓冲，而且跨 43 层复用，读到的会是旧值。
+
+单独压测：同一层权重，两组输入交替，两台机各 2×60,000 次发射，全部逐位一致。所以孤立
+运行时复现不了。已用同一 b12x 源码加一行 `threadfence()` 重新冻结：
+- 冻结工具链可复现。原版重新冻结出来的 4 个产物与已接纳的逐字节相同。
+- 加 fence 版只有 `fused.o` 不同（`1c142f14…`，多 48 字节），头文件与 Top-K sum 不变。
+
+CMake 同时接受两个 fused object。全模型验证（fenced，A/B 各 150 遍）正在进行。
+
+**更可能的根因在 harness。** 代码审查发现，generate 循环、压力 pass 和 Oracle 循环每一步都用
+`cuMemcpyHtoD` 从 pageable 栈变量上传 token，走的是 legacy 默认流。随后 graph 在 non-blocking
+的 session stream 上发射，两者之间没有任何排序。按 CUDA 文档，pageable H2D 拷进 staging 就会
+返回，DMA 未必完成。所以 embedding 偶尔会读到上一步的 token，例如 step 1 读到种子 671，第 2 个
+token 就大幅偏离。这与所有观察一致：罕见、与配置和 overlap 无关、有时扰动很大。服务路径每次
+上传后都做 `synchronize_inputs`，不受影响。
+
+harness 现在在上传与计时起点之间加 `cuCtxSynchronize()`，`warm_decode` 口径不变。
+
+**已证实。** cand6h 用的是 admitted B12X（未加 fence），只加了这次同步：
+
+| 配置 | 遍数 | token 失配 | hidden 失配 | warm_decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| A graph+overlap | 150 | 0 | 0 | 25.38 |
+| B graph+overlap | 150 | 0 | 0 | 25.58 |
+
+修复前 A 为 6/100。若问题仍在，150 遍全过的概率约为 1e-4。所以非确定性来自 harness，runtime
+和各 kernel 是确定的；服务路径一直有同步，不受影响。B 配置因此不再有正确性顾虑。
+
+B12X 屏障 fence 不是这个问题的原因。它在内存模型上仍是更严谨的写法，fenced 冻结产物保留
+待定，不影响默认构建。
+
+## 2026-09-29 凌晨：逐位不变的 kernel 替换（cand5 / cand6）
+
+Profile 与关键路径分析（stage7 的 sqlite，Mirage 与 vLLM 逐层对照）：43 层合计 Mirage 37.36 ms，
+vLLM 31.94 ms，多出 +5.42 ms。层内两边 GPU 空闲都只有约 0.5 ms，差距全是多出的 kernel 时间。
+各层均值的主要差距如下（ratio4 / ratio128）：
+
+| 差距来源 | µs/层 |
+| --- | --- |
+| Q 路 | +109 / +43。qkv_a 12 CTA，与 compressor GEMV 抢带宽时 163 µs，单独 48 µs |
+| shared expert 串行 | +94 / +95。vLLM 与 router 链并发 |
+| join 之后的 indexer | +65（仅 ratio4） |
+| act_quant | 每步 172 次、共 879 µs 在关键路径上；vLLM 为 202 µs |
+
+改动全部逐位不变。以下每项都与冻结 cubin 在随机和边界输入上逐字节比较，并跑了 11 组
+layer 0/2/3 零容差门（qkva、旧、全开关三种 Package；serial、graph、graph+overlap）：
+
+- **act_quant 单行孪生**（cand5）：`graph_glue.cu` 的 `act_quant_row` / `act_fake_quant_kv` 覆盖
+  hidden 4096、q 1024、kv 448、wo 8192、shared 1024/2048 六种形状。
+  - 另有三个融合：`hc_pre_norm`+quant、weighted_rmsnorm(1024)+quant_q、kv_norm_rope+quant_kv。
+  - 约 5,000 万个值 0 失配，Inf/NaN 输入也一致（scale 走 `__nv_fp8_e8m0` 同一转换）。
+  - 单次发射 6.15 → 2.05 µs。
+  - `MIRAGE_V4_AOT_ACT_QUANT=1` 回退到冻结 cubin。
+- **M=1 fp8 GEMM 孪生**（cand6，`fp8_gemv.cu`）：每个输出列使用同一条
+  `mma.sync.m16n8k32.e4m3` 链、同一片段位置、同一 `fma(C, sa*sb, acc)` 推进。
+  - 每 warp 8 列，4 级 cp.async 环，让 N=1536 用 48 个 CTA 而不是 12 个。
+  - 7 种调用形状 0 失配。
+  - L2 热微基准：qkva/wq_a/wkv/w13 为 24.6 → 8–10 µs；wq_b 为 14.0 → 16.4 µs（更慢）。
+  - `MIRAGE_V4_AOT_FP8_GEMM=1` 回退。
+
+测速用新的**进程内 A/B**：`MIRAGE_V4_AB_VARIANTS` 按变体掩码切换 kernel，每轮重开 session、
+重新捕获 graph，交错计时，并校验 token 与 hidden 哈希。配置 A 每变体 6 轮的中位数：
+
+| 变体 | tok/s |
+| --- | ---: |
+| AOT act_quant + AOT fp8_gemm（等价 cand4c） | 24.90 |
+| act_quant 孪生（cand5） | 25.27（+1.5%） |
+| + fp8 GEMM 孪生（cand6） | 25.27（持平；按 kernel 的 profile 待看） |
+
+跨进程两轮复核（cand4c vs cand6）：24.88 / 24.77 vs 24.97 / **25.37**，约 +1.4%；25.37 为 vLLM
+26.216 的 96.8%。
+
+配置 B 中 shared 与 router / experts 并行都没有收益（25.57 / 25.50 / 25.50）。原因是 shared 的
+launch 在 fork 后立刻 join，从未真正并行，已修复待重测。另外 B12X 144 个 CTA 带网格屏障，
+几乎占满 SM，能否与 shared 真正并行也有疑问。
+
+**后续测量（cand6h/cand7，2026-09-29 06:00–06:20）：**
+
+- **shared 真正并行。** fork 后不在 launch 内 join，改由 routed launch 或 FFN combine 负责 join。
+  进程内 6 轮中位数：
+  - 关：25.50
+  - join 在 routed launch：25.46
+  - **shared 与 routed Experts 并行（join 在 combine）：25.73（+0.9%）**
+
+  每轮都稳定领先，0 失配。进一步把 shared 排到 router 之前需要新的 Plan 顺序：
+  `specialize_deepseek_v4_shared_before_router`，构建开关 `--shared-before-router`，已有单测。
+  p16/p256 全量包已在两机构建（SBR，plan_sha256 `3211c83a…`）。
+- **fp8 GEMM 孪生的 profile 结论**（cand6h，AOT 对孪生，同一二进制）：
+  - K=4096 的小 grid 形状收益大：qkva 126.6 → 73.7 µs，w13 58.5 → 50.2 µs。
+  - 但 qkva 腾出的带宽被主流拿走，侧流上 compressor 的 cuBLAS GEMV 变慢：1024 行 63 → 91 µs，
+    512 行 35 → 62 µs，侧流成了关键路径。
+  - K=1024 的 wq_b 在孪生下更慢（85.8 → 107.3 µs）。
+  - 因此 cand7 只对 K=4096 形状用孪生，变体位 128 可强制全用。
+- **graph 对无 graph**（进程内）：24.81 对 23.31，+6.4%。
+- **cuBLAS gemvx 已逐位复刻**（subagent 读 cublasLt 13.1.1 的 sm_120 SASS；GB10 上与 cuBLAS
+  对比 175/175 逐位一致）：
+  - 每行由 Tx 个线程承担。线程 t 从 +0 起，按 k = t, t+Tx, … 升序做 `fma(A, x, acc)`。
+  - 然后在 shared memory 里做对半树 `s[t] + s[t+w/2]`，输出 `fma(α, s, +0) + 0`。
+  - cuBLAS 选 Tx 的规则：m ≥ 16384 与 768–1024 用 16；≤448 与 1536–8192 用 32；512–640 用
+    (16, 8)。
+  - HC 的 `dot_kernel` + `reduce_1Block` 两段式也已复刻。
+- **LM head 孪生**：`bf16_gemv.cu`，16 字节行加载并经 per-warp tile 转置，算术相同。64640×4096
+  分片从 3.10 ms 降到 2.28 ms，已到纯读带宽上限（2.31 ms）。约省 0.8 ms/token，在 cand8 中
+  验证；`MIRAGE_V4_AOT_LM_HEAD=1` 或变体位 256 回退到 cuBLAS。
+  - cand8 单测：m ∈ {64640, 129280, 1024}（Tx16）与 {256, 4096}（Tx32）× 四类数据，全部逐位
+    一致；两机 29/29 CTest 通过。微基准（Head）cuBLAS 3009 µs，孪生 2183 µs。
+  - **整模型进程内 A/B**（stage17c，SBR Package + shared overlap，8 轮交错）：孪生中位
+    **26.57**，cuBLAS 26.03，**+2.1%**。孪生最慢一轮 26.41，仍快于 cuBLAS 最快一轮 26.12。
+    两 rank 的 token 与逐步 hidden 哈希 0 失配，序列 md5 `7380b861`。注意变体 0/256 都清掉了
+    位 4，即这两组 shared 没有与 Experts 并行。
+  - 同一进程首个 session（默认开关，含 shared 与 Experts 并行）：warm decode **27.03 tok/s**
+    （554.8 ms / 15 token），cold 首 token 40.5–67.7 ms。旧 vLLM 对照为 26.216，同日对照见
+    stage19。
+
+**SBR（shared FFN 排到 router 之前，cand8，stage18，2026-09-29 07:21–08:06）：**
+
+- 零容差门 6/6 通过（SBR layer Package）：
+  - layer 0/2/3 graph+overlap（shared overlap + shared 与 Experts 并行）；
+  - layer 2 graph+overlap 不开两种 shared 并行；
+  - layer 3 serial；layer 2 graph + shared overlap。
+- 压力：60 次重复生成，token 与逐步 hidden 哈希 0 失配，warm decode 27.01 tok/s。
+- 跨进程 3 轮交错（device copy，shared overlap + shared 与 Experts 并行，每次运行前清 cache）：
+
+  | 配置 | r1 | r2 | r3 | 中位 |
+  | --- | ---: | ---: | ---: | ---: |
+  | B（all Package） | 26.24 | 26.41 | 26.33 | 26.33 |
+  | **SBR Package** | 26.80 | 26.77 | 26.85 | **26.80**（+1.8%） |
+
+  16 token 口径下，SBR 比旧 vLLM 16-token 对照（26.19）快 2.3%。
+- **256-token（p256 SBR Package，3 次）：25.64 / 25.66 / 25.53 tok/s，中位 25.64**。
+  - prefix16 与 p16 序列一致，256 token md5 `3dc8163a`，三次相同。
+  - 这个数比 vLLM 的 256-token 对照 26.216 **慢 2.2%**。vLLM 从 16 token 到 256 token 不变
+    （26.19 → 26.216），Mirage 却从 26.8 降到 25.6。
+  - 原因待查：stage18b 会测 p256 Package 只跑 16 token 的速度，并对 256-token 运行做 nsys，
+    按位置统计每步时间和逐 kernel 早晚对比。
+  - **正式门以 256-token 为准，所以此时对齐尚未达成。**
+- **同日 vLLM FP8-KV 对照**（stage19，2026-09-29 08:18，按 2026-09-28 的启动参数重建容器；
+  prompt `[671]`，greedy，1 次预热 + 3 次，取中位）：
+
+  | tokens | vLLM 各次 steady tok/s | vLLM 中位 | Mirage cand8 SBR 中位 | Mirage / vLLM |
+  | ---: | --- | ---: | ---: | ---: |
+  | 16 | 26.03 / 26.33 / 26.24 | 26.24 | 26.80 | **+2.1%** |
+  | 256 | 26.01 / 26.06 / 26.01 | 26.01 | 25.64 | **−1.4%** |
+
+  vLLM 自己从 16 到 256 token 也慢了 0.9%，Mirage 慢了 4.3%。vLLM 的 256-token 序列在第 7 个
+  token 与 Mirage 分叉（vLLM 6287，Mirage 16038；这里是三方近似平票，此前已记录）。之后两边
+  生成不同的续写，但每步工作量相同。Mirage 的序列与官方参考逐位一致。
+- **p256 变慢的原因**（stage18b，cand8）：
+  - p256 Package 只跑 16 token：26.55 tok/s，比 p16 Package 慢 0.9%。这部分来自固定容量：
+    sparse attention 的 topk 为 128+64，Indexer 按 64 行打分。
+  - 256-token 运行的 nsys 按 16 步分桶，每步从 38.66 ms（第 0–15 步）涨到 41.56 ms（第
+    240–255 步）。增长几乎全部来自两个 kernel：
+    - `ratio4_scored_indices`：3.5 → 84.4 µs/次，21 次/步，末段 +1.70 ms/步。它由单个线程对
+      count = (p+1)/4 行做选择排序，复杂度 O(count²)。
+    - `sparse_attn_kernel`：30.4 → 56.3 µs，43 次/步，末段 +1.11 ms/步。它只有一个 CTA，窗口和
+      压缩行变为有效后，每个 16 行块都要真正加载 KV。
+  - 修复：`ratio4_scored_indices` 改为每个线程并行计算自己的名次。没有 NaN 时，（分数降序、同分
+    行号降序）是严格全序，结果与原选择排序逐位相同；出现 NaN 时仍走原选择排序。已有的
+    `position_kernels_test` 在 capacity 4/64 的全部位置上与冻结 cubin 比对。sparse attention
+    的逐位孪生（双缓冲 KV、跳过全遮蔽块）由子任务开发。
+
+**cand8 SBR profile 关键路径**（子任务分析，全文见 scratchpad `cp18/REPORT.md`）：
+
+| 每层 µs | Mirage cand8 | vLLM | 差 |
+| --- | ---: | ---: | ---: |
+| ratio4 | 916.4 | 814.4 | +102.0 |
+| ratio128 | 745.0 | 691.2 | +53.7 |
+
+- ratio4 的 compressor 侧分支是关键路径：
+  - join 等待 41.8 µs；
+  - wq_b 发射前还有 20.3 µs 停顿，因为 cuBLAS gemvx g256 每块 164 寄存器，占满寄存器堆；
+  - join 之后 Indexer 还有 66.4 µs。
+- FFN（SBR）：
+  - router 链从 28 µs 涨到 55.6 µs，`learned_route`/`checked_routes` 与 w13 并行时慢 4–5 倍；
+  - B12X 慢 10.5%；
+  - shared down-GEMM 与 B12X 争 SM，要等 66–70 µs 才能上 SM。
+- 整层带宽利用约 160 GB/s，字节下限约 26 ms/步，实测 38.3 ms。
+
+**cand9 合集（2026-09-29 上午，全部逐位不变，验证见 stage20h）**：
+
+| 改动 | 开关 / A/B 位 | 单测 |
+| --- | --- | --- |
+| compressor 投影改为一次 grouped gemvx 孪生：ratio4 为 1024/1024/256/256，ratio128 为 512×2，Tx 按 cuBLAS 规则 | `MIRAGE_V4_AOT_COMPRESSOR_GEMV`；位 512 回 cuBLAS | 两组 × 4 类数据 0 失配。L2 冷：ratio4 134.9 → 107.5 µs，ratio128 57.7 → 40.1 µs |
+| ratio4 的 Indexer query（index WQ-B + rope + hadamard + quant）挪到 compressor join 之前，放在主流上；侧分支的 pooled index 行改用 index_logits 暂存 | `MIRAGE_V4_INDEX_AFTER_JOIN`；位 1024 回旧顺序 | layer 门 |
+| ratio4 compressor 侧流改用最高优先级（-5）；graph 按节点优先级实例化（`cudaGraphInstantiateFlagUseNodePriority`，通用 runtime，默认优先级下行为不变） | `MIRAGE_V4_SIDE_PRIORITY`；位 2048 | 探针：捕获节点保留 -5，高优先级分支 80 µs 完成（普通优先级 875 µs） |
+| compressor 行在两个 TP rank 间对半切，第二个 NCCL communicator 在侧流上做原位 all-gather（Tx 仍按完整 m 取） | `MIRAGE_V4_SPLIT_COMPRESSOR=1`；位 4096 关 | layer 门 |
+| `checked_routes`/`hash_route` 先一次发出全部 load | 无开关（输出相同） | layer 门 |
+| `ratio4_scored_indices`：单线程选择排序改为每线程并行算名次；出现 NaN 时仍走原选择排序 | 无开关 | `position_kernels_test` 对冻结 cubin，capacity 4/64 全部位置通过 |
+| HC 系数链 4 次 launch 合成 2 次：点积孪生直接读 bf16 state，再做 reduce_1Block 孪生 + scale/sinkhorn | `MIRAGE_V4_AOT_HC_COEFF`；位 131072 回旧链 | `hc_coeff_test` 480 组 0 失配；14.4 → 10.3 µs/链 |
+| sparse attention 孪生：2 个 cluster × 8 CTA、cp.async 双缓冲、全遮蔽块照原样处理（NaN、±0 与 cubin 一致） | `MIRAGE_V4_AOT_SPARSE`；位 8192 回 cubin | 25,200 组 0 字节失配；23.6–39.6 → 4.4–5.8 µs |
+| L2 预取道：HC 时预取 WQ-A\|WKV，sparse 前预取 WO-A，WO-A 时预取 WO-B | `MIRAGE_V4_L2_PREFETCH=mask`（默认关）；位 14/15/16 | 微基准：12 MiB 预取使后续 16 MiB 流读 54 → 28 µs |
+
+stage20h（cand9 二进制 `/tmp/mirage-v4-cand9-20260929`，10:02–11:xx）：
+
+- 两机构建，Head 31/31 CTest。
+- 零容差 layer 门 16/16 全过（SBR Package）。覆盖默认配置、侧流优先级、TP 切分（graph、serial，
+  以及切分 + 优先级）、L2 预取 7（layer 0/2/3）和旧调度，含 graph、serial、graph+overlap 各路径。
+- 压力（切分开）：60 次，token 与逐步 hidden 哈希 0 失配，warm decode **29.20 tok/s**。
+- **256-token（p256 SBR）：切分开 29.08 tok/s，切分关 28.01。** md5 `3dc8163a`，与 cand8 相同。
+- 进程内 A/B（16 token，都开位 4，每组 8 轮取中位，全部 0 失配）：
+
+  | 变体 | 含义 | tok/s | 相对默认 |
+  | --- | --- | ---: | ---: |
+  | 4 | 新默认（含切分，不预取） | 29.10 | — |
+  | 4100 | 不切分 | 28.09 | 切分 **+3.6%** |
+  | 516 | cuBLAS compressor（不切分） | 27.74 | grouped 孪生 +1.3%（对 4100） |
+  | 1028 | Indexer 在 join 之后 | 28.66 | 提前 **+1.5%** |
+  | 2052 | 侧流最高优先级 | 29.07 | ≈0，不采用 |
+  | 5636 | cand8 的调度 | 27.59 | 调度合计 **+5.5%** |
+  | 131076 | 不融合的 HC 链 | 28.87 | HC 融合 +0.8% |
+  | 8196 | cubin sparse attention | 28.37 | sparse 孪生 **+2.6%** |
+  | 132 | K=1024 也用 fp8 孪生 | 28.68 | −1.4%，不采用 |
+  | 16388 | L2 预取 WQ-A\|WKV | 29.36 | +0.9% |
+  | 32772 | L2 预取 WO-A | 29.15 | +0.2% |
+  | 49156 | 预取两者 | 29.65 | +1.9% |
+  | **114692** | **三处全部预取** | **29.89** | **+2.7%** |
+
+- 跨进程交错（cand9 开切分、不预取；device copy；每次运行前清 cache）：
+
+  | tokens | cand8 | cand9 | 提升 | 对同日 vLLM |
+  | ---: | --- | --- | ---: | ---: |
+  | 16 | 26.81 / 26.96 / 26.72（中位 26.81） | 29.39 / 29.13 / 29.27（中位 **29.27**） | +9.2% | +11.5%（vLLM 26.24） |
+  | 256 | 25.73 / 25.68 | 28.92 / 29.10（约 **29.01**） | +12.9% | +11.5%（vLLM 26.01） |
+
+  所有运行的序列 md5 都与参考一致（16 token 为 `7380b861`，256 token 为 `3dc8163a`）。
+- 结论：最终配置为 cand9 + `MIRAGE_V4_SPLIT_COMPRESSOR=1` + `MIRAGE_V4_L2_PREFETCH=7`。
+
+**正式复核（stage21，11:32–12:41，最终配置）**：
+
+- 压力：16 token 60 次、256 token 5 次，token 与逐步 hidden 哈希全部 0 失配；warm decode 分别为 30.19
+  和 29.92 tok/s。
+- 三轮交错，每次运行前清 cache：
+
+  | tokens | 最终配置 | cand8 | 同日 vLLM（12:38 重测） | Mirage / vLLM |
+  | ---: | --- | --- | ---: | ---: |
+  | **256** | **29.91 / 29.92 / 29.91** | 25.71 / 25.73 / 25.73 | 26.36 | **+13.5%** |
+  | 16 | 30.08 / 29.97 / 29.76（中位 29.97） | — | 26.22 | **+14.3%** |
+
+  序列 md5：256 token 为 `3dc8163a`，16 token 为 `7380b861`，每次都与参考一致。
+- **结论：V4-0731 全常驻 TP2 decode 在正式 256-token 口径下比同日 vLLM 快 13.5%，且与冻结参考逐位
+  一致。"对齐并超越 vLLM" 的目标达成。**
+- 同日 vLLM prefill 探针（原始 token prompt，流式）：
+
+  | prompt | TTFT | prefill tok/s | 之后 decode tok/s |
+  | ---: | ---: | ---: | ---: |
+  | 2,048 | 1.28 s | 1598 | 31.7 |
+  | 8,192 | 3.78 s | 2166 | 27.4 |
+  | 32,768 | 21.8 s | 1504 | 26.6 |
+  | 131,072 | 74.5 s | 1759 | 29.8 |
+
+  这是 agent 服务工程中 prefill 的对标目标（见 `deepseek-v4-0731-agent-serving.md`）。
+
+ASan/UBSan（RelWithDebInfo + `-fsanitize=address,undefined`，cand4 源码）层门：
+qkva Package 的 layer 0/2/3 graph+overlap 与旧 Package 的 layer 2 serial 四组，两 rank
+exit 0、数值门通过、0 sanitizer 错误。Graph 变体只报 libcuda 在 `cuGraphUpload` 内部
+保留的 200 字节（`cudaGraphExecDestroy` 后驱动不释放，Mirage 侧模板 graph/exec 释放
+路径核对完整），已加带注释的 LSan suppression；LeakSanitizer 在 atexit 钩子里
+`_exit` 会吞掉 stdout 缓冲，harness 判定行改为显式 flush。
+
+cand4（cand3b 之上，五个并行子任务合并，全部逐位不变，待 GPU 验证）：KV 窗口与
+压缩行合并为一块 state（去掉每 token 80 次 D2D）、Q/KV 的 norm+rope 融合、routed
+输出直接 BF16、LM head local argmax（16 字节 all-reduce 代替 517 KB）、shared FFN
+与 router 链并行且不与 B12X 重叠（Plan 顺序改为 router → shared → experts）、
+device copy 后释放 mapped 源镜像、plugin 拒绝时报 node/kernel_id、launch 路径不再
+每次 cuInit、256-position Package 支持（p16 Plan 逐字节不变）。结果见后续追加。
+
+DeepGEMM provider 迁移的准备（未执行，代码在工作区外的 worktree 补丁中）：按 WO-B 链路
+解码出 packed-UE8M0 激活量化、`[K/512][M]` int32 scale words、每个编译期 M 一个 cubin、
+5 个 TMA 描述符 + PDL 的通用化；修正后的预期只有约 1.5–2 ms/token（约 4%）：wq_b
+（16 MB，107.7 → 约 80 µs）是唯一大项，indexer wq_b 约 0.3 ms，shared 合计 ≤0.3 ms，
+而 wq_a+wkv 的融合 launch（45 µs）已经快于 vLLM 的 DeepGEMM 实例。这是数值契约
+变化（累加顺序不同），需要像 WO-A 那样单独绑定 provider 参考；在 cand4 的新
+profile 出来之前不执行。
+
+同工作量 vLLM/Mirage 逐算子对照（已有 sqlite，未新跑）：vLLM 每 step 1,764 个
+kernel，10.6 ms 重叠几乎全部来自 Q 路 ∥ compressor/indexer 路和 shared ∥ router
+链的跨流并发，PDL 只占 0.65 ms；vLLM 同输入投影全部融合，所有 FP8 线性层用
+DeepGEMM sm120 1d1d；LM head 后 AllGather 再 1 个 CTA argmax，并非 local argmax。
+剩余大项依次为：wq_b/shared/compressor 等 provider（数值会变，需按 WO-A 先例
+单独冻结 provider 参考）、indexer 移到 join 之前、Q/KV norm/rope/quant 融合、
+sparse attention split-KV。
+
+## 2026-09-28 交接快照（上午；优先于下方历史阶段描述）
 
 当前是源码 checkpoint，不是验收完成或正式发布。两机均已构建最新代码；
 模型为 V4 **0731**、43 层、H4096、每层 E256、实际 Top-6、TP2。

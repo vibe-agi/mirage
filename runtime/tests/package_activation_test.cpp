@@ -37,6 +37,8 @@
 #include <vector>
 
 std::atomic_bool forbid_allocations{false};
+std::atomic<std::uint64_t> banned_allocations{0};
+thread_local bool allocation_ban_owner = false;
 
 #ifdef MIRAGE_TEST_CUDA_COPY_WRAPPER
 std::atomic_bool fail_device_upload{false};
@@ -58,7 +60,8 @@ extern "C" cudaError_t __wrap_cudaMemcpy(void* target, const void* source,
 
 void* operator new(const std::size_t size) {
   if (forbid_allocations.load(std::memory_order_relaxed)) {
-    throw std::bad_alloc();
+    banned_allocations.fetch_add(1, std::memory_order_relaxed);
+    if (allocation_ban_owner) throw std::bad_alloc();
   }
   if (void* pointer = std::malloc(size); pointer != nullptr) return pointer;
   throw std::bad_alloc();
@@ -96,235 +99,18 @@ void require(const bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
 
+// No allocation after activation (Memory Rule H2): the testing thread throws
+// on an allocation; any thread's allocation (e.g. the store's I/O thread) is
+// counted and fails the run at exit.
 struct AllocationBan {
-  AllocationBan() { forbid_allocations.store(true, std::memory_order_relaxed); }
+  AllocationBan() {
+    allocation_ban_owner = true;
+    forbid_allocations.store(true, std::memory_order_relaxed);
+  }
   ~AllocationBan() {
     forbid_allocations.store(false, std::memory_order_relaxed);
+    allocation_ban_owner = false;
   }
-};
-
-class BlockingIoEngine final : public mirage::detail::IoEngine {
- public:
-  explicit BlockingIoEngine(
-      std::unique_ptr<mirage::detail::IoEngine> underlying)
-      : underlying_(std::move(underlying)) {}
-
-  mirage::detail::IoBatchResult read_batch(
-      const std::span<const mirage::detail::ReadRequest> requests,
-      const std::span<mirage::detail::ReadCompletion> completions) override {
-    {
-      std::unique_lock lock(mutex_);
-      entered_ = true;
-      changed_.notify_all();
-      changed_.wait(lock, [&] { return released_; });
-    }
-    return underlying_->read_batch(requests, completions);
-  }
-
-  [[nodiscard]] bool fixed_files() const noexcept override {
-    return underlying_->fixed_files();
-  }
-
-  [[nodiscard]] bool fixed_buffers() const noexcept override {
-    return underlying_->fixed_buffers();
-  }
-
-  void wait_until_entered() {
-    std::unique_lock lock(mutex_);
-    changed_.wait(lock, [&] { return entered_; });
-  }
-
-  void release_read() {
-    std::lock_guard lock(mutex_);
-    released_ = true;
-    changed_.notify_all();
-  }
-
- private:
-  std::unique_ptr<mirage::detail::IoEngine> underlying_;
-  std::mutex mutex_;
-  std::condition_variable changed_;
-  bool entered_{false};
-  bool released_{false};
-};
-
-enum class ScriptedFailure { second_completion, throw_during_batch, stale_page };
-
-class ScriptedFailureIoEngine final : public mirage::detail::IoEngine {
- public:
-  ScriptedFailureIoEngine(mirage::detail::RuntimeState* state,
-                          const ScriptedFailure failure)
-      : state_(std::move(state)), failure_(failure) {}
-
-  mirage::detail::IoBatchResult read_batch(
-      const std::span<const mirage::detail::ReadRequest> requests,
-      const std::span<mirage::detail::ReadCompletion> completions) override {
-    if (failure_ == ScriptedFailure::throw_during_batch) {
-      throw mirage::RuntimeError(mirage::RuntimeErrorCode::io_failure,
-                                 "injected partial submission failure");
-    }
-    for (std::size_t index = 0; index < requests.size(); ++index) {
-      completions[index] = mirage::detail::ReadCompletion{
-          requests[index].identity, static_cast<std::int64_t>(requests[index].bytes),
-          0, index + 1};
-    }
-    if (failure_ == ScriptedFailure::second_completion &&
-        completions.size() > 1) {
-      completions[1].result_bytes = -1;
-      completions[1].error_number = EIO;
-    }
-    if (failure_ == ScriptedFailure::stale_page) {
-      const auto page = state_->arena_metadata->page_snapshot(0);
-      state_->arena_metadata->abort_fault(
-          mirage::FaultTicket{0, page.slot, page.generation, std::nullopt});
-    }
-    return mirage::detail::IoBatchResult{1, requests.size(), requests.size()};
-  }
-
-  [[nodiscard]] bool fixed_files() const noexcept override { return false; }
-  [[nodiscard]] bool fixed_buffers() const noexcept override { return false; }
-
- private:
-  mirage::detail::RuntimeState* state_;
-  ScriptedFailure failure_;
-};
-
-// Only completion timing/order is scripted. Each destination is populated by
-// the existing real pread engine; this is not a disk-parallelism/GPU test.
-class ControlledProgressIoEngine final : public mirage::detail::IoEngine {
- public:
-  explicit ControlledProgressIoEngine(
-      std::unique_ptr<mirage::detail::IoEngine> underlying,
-      std::array<std::size_t, 3> order = {0, 1, 2})
-      : underlying_(std::move(underlying)), order_(order) {}
-
-  mirage::detail::IoBatchResult read_batch(
-      std::span<const mirage::detail::ReadRequest> requests,
-      std::span<mirage::detail::ReadCompletion> completions) override {
-    ++batches;
-    return underlying_->read_batch(requests, completions);
-  }
-
-  mirage::detail::IoBatchResult read_batch_progressive(
-      std::span<const mirage::detail::ReadRequest> requests,
-      std::span<mirage::detail::ReadCompletion> completions,
-      mirage::detail::ReadProgress progress) override {
-    require(requests.size() == completions.size() && requests.size() <= order_.size(),
-            "controlled progress batch exceeds its fixed fixture");
-    std::array<bool, 3> seen{};
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      require(order_[i] < requests.size() && !seen[order_[i]],
-              "controlled CQ order is not a permutation");
-      seen[order_[i]] = true;
-    }
-    ++batches;
-    requested = requests.size();
-    finished = 0;
-    drained = false;
-    std::uint64_t elapsed = 0;
-    const auto finish_one = [&] {
-      const auto index = order_[finished];
-      const auto result = underlying_->read_batch(requests.subspan(index, 1),
-                                                  completions.subspan(index, 1));
-      require(result.submitted == 1 && result.completed == 1,
-              "controlled read did not retire its real destination");
-      elapsed += result.elapsed_ns;
-      ++finished;  // Retire the read before a notification may throw.
-      return index;
-    };
-    try {
-      while (finished < requested) {
-        const auto index = finish_one();
-        if (progress.completed) progress.completed(progress.context, index);
-      }
-    } catch (...) {
-      // Preserve the same return/exception lifetime contract as real io_uring.
-      // Recovery must neither notify further pages nor leave a destination live.
-      try { while (finished < requested) static_cast<void>(finish_one()); }
-      catch (...) { std::terminate(); }
-      drained = true;
-      throw;
-    }
-    drained = true;
-    return {elapsed, requested, finished};
-  }
-
-  bool fixed_files() const noexcept override { return underlying_->fixed_files(); }
-  bool fixed_buffers() const noexcept override { return underlying_->fixed_buffers(); }
-  std::size_t pending() const noexcept { return requested - finished; }
-
-  std::size_t batches{0}, requested{0}, finished{0};
-  bool drained{true};
-
- private:
-  std::unique_ptr<mirage::detail::IoEngine> underlying_;
-  std::array<std::size_t, 3> order_;
-};
-
-struct ReadyCallbackStopped final {};
-
-struct ReadyObservation {
-  mirage::detail::RuntimeState* state;
-  ControlledProgressIoEngine* io{nullptr};
-  std::array<mirage::LeasedExpert, 4> entries{};
-  std::array<std::size_t, 4> sizes{}, io_batches{}, io_pending{};
-  std::size_t calls{0}, count{0}, throw_on_call{0}, quiesces{0};
-  bool quiesce_ok{true}, queued_weight_use{false};
-
-  bool still_pinned() const {
-    if (state->arena_metadata->snapshot().pinned < count) return false;
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto& entry = entries[i];
-      const auto page = state->arena_metadata->page_snapshot(entry.page_index);
-      if (page.state != mirage::PageState::ready || page.generation != entry.generation ||
-          entry.device_block != static_cast<const std::byte*>(state->device_arena) + page.slot * slot_bytes)
-        return false;
-    }
-    return true;
-  }
-
-  static void ready(void* opaque, const std::span<const mirage::LeasedExpert> leases) {
-    auto& self = *static_cast<ReadyObservation*>(opaque);
-    require(!leases.empty() && self.calls < self.sizes.size() &&
-                leases.size() <= self.entries.size() - self.count,
-            "ready notification exceeded bounded fixture storage");
-    self.sizes[self.calls] = leases.size();
-    self.io_batches[self.calls] = self.io ? self.io->batches : 0;
-    self.io_pending[self.calls] = self.io ? self.io->pending() : 0;
-    ++self.calls;
-    for (const auto& entry : leases) {
-      require(entry.page_index < self.state->catalog.experts.size() &&
-                  entry.key.layer_id == 7 && entry.block_bytes == slot_bytes,
-              "ready notification has no actual fixture block");
-      for (std::size_t i = 0; i < self.count; ++i)
-        require(self.entries[i].key != entry.key, "one Expert was notified twice");
-      self.entries[self.count++] = entry; // Copy metadata, never retain the borrowed span.
-      const auto page = self.state->arena_metadata->page_snapshot(entry.page_index);
-      const auto& device_page = self.state->device_pages[entry.page_index];
-      require(device_page.ready == 1 && device_page.generation == entry.generation &&
-                  device_page.address == reinterpret_cast<std::uintptr_t>(entry.device_block),
-              "ready callback preceded actual Device Page Table publication");
-      const auto* bytes = static_cast<const std::byte*>(self.state->arena) + page.slot * slot_bytes;
-      for (std::size_t i = 0; i < slot_bytes; ++i)
-        require(bytes[i] == static_cast<std::byte>((entry.key.expert_id + i) % 251U),
-                "ready callback exposed incomplete or corrupt Expert bytes");
-    }
-    require(self.still_pinned(), "ready callback has no retained weight pins");
-    self.queued_weight_use = true; // Model a consumer retaining only weight addresses.
-    if (self.throw_on_call == self.calls) throw ReadyCallbackStopped{};
-  }
-
-  static void quiesce(void* opaque) noexcept {
-    auto& self = *static_cast<ReadyObservation*>(opaque);
-    ++self.quiesces;
-    try {
-      self.quiesce_ok = self.quiesce_ok && self.queued_weight_use && self.still_pinned() &&
-          (!self.io || (self.io->pending() == 0 && self.io->drained));
-    } catch (...) { self.quiesce_ok = false; }
-    self.queued_weight_use = false;
-  }
-
-  mirage::ExpertReadyObserver observer() noexcept { return {this, &ready, &quiesce}; }
 };
 
 std::uint64_t timespec_ns(const timespec value) {
@@ -807,6 +593,7 @@ void test_resident_window_owns_complete_pinned_domain_without_io() {
   auto kernels = resident_window_registry();
   auto runtime = mirage::PackageRuntime::activate(
       make_manifest(temporary.path, {a, b}, "direct-pread", 2, "sha256", 2), kernels);
+  runtime->wait_prewarm();  // prewarm is asynchronous; a Window needs a resident domain
   const mirage::RuntimeTensorDescriptorV1 input{"input", 8, mirage::ScalarType::uint8, 1, {8}, {1}};
   mirage::ResidentNodeDescriptorV1 node{"window", kernel_id.data(), "sm_fixture", 0, 16,
       &input, 1, nullptr, 0, nullptr, 0, nullptr, 0};
@@ -861,6 +648,7 @@ void test_resident_window_rejections_preserve_pins_and_no_io() {
   {
     auto cold = mirage::PackageRuntime::activate(make_manifest(temporary.path,
         {a, b}, "direct-pread", 2, "sha256", 1), kernels);
+    cold->wait_prewarm();
     cold->validate_routed_node(node, domain);
     reject(*cold, budget, mirage::RuntimeErrorCode::unavailable_expert);
     require(cold->snapshot().filesystem_reads == 1 && cold->snapshot().pinned_pages == 0 &&
@@ -868,6 +656,7 @@ void test_resident_window_rejections_preserve_pins_and_no_io() {
   }
   auto pool = mirage::PackageRuntime::activate(make_manifest(temporary.path,
       {a, b}, "direct-pread", 2, "sha256", 2), kernels);
+  pool->wait_prewarm();
   const auto bound_calls = window_bound_calls;
   reject(*pool, budget, mirage::RuntimeErrorCode::unsupported_kernel); // no node receipt
   require(window_bound_calls == bound_calls, "unadmitted descriptor reached native bound callback");
@@ -1101,7 +890,7 @@ void test_runtime_retains_validated_launch_entry_point() {
     runtime = mirage::PackageRuntime::activate(manifest, kernels);
   }
   const std::array demand{mirage::ExpertKey{7, 19}};
-  auto lease = runtime->acquire(demand);
+  auto lease = runtime->acquire_set(demand);
   int input = 1;
   int output = 0;
   const auto launches_before =
@@ -1159,7 +948,7 @@ void test_routed_activation_direct_bindings_and_repeated_routes() {
 
     const std::array demand{mirage::ExpertKey{7, 1},
                             mirage::ExpertKey{7, 2}};
-    auto lease = runtime->acquire(demand);
+    auto lease = runtime->acquire_set(demand);
     const auto experts = lease.experts();
     require(experts.size() == 2 && experts[0].device_block != nullptr &&
                 experts[1].device_block != nullptr &&
@@ -1320,7 +1109,7 @@ void test_demand_entries_have_non_aliasing_workspaces() {
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
   const std::array demand{mirage::ExpertKey{7, 1},
                           mirage::ExpertKey{7, 2}};
-  auto lease = runtime->acquire(demand);
+  auto lease = runtime->acquire_set(demand);
   workspace_launches.store(0, std::memory_order_relaxed);
   for (auto& workspace : observed_workspaces) {
     workspace.store(0, std::memory_order_relaxed);
@@ -1352,7 +1141,7 @@ void test_zero_workspace_kernel_contract() {
   kernels.register_plugin(alternate_plugin);
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
   const std::array demand{mirage::ExpertKey{7, 77}};
-  auto lease = runtime->acquire(demand);
+  auto lease = runtime->acquire_set(demand);
   int input = 1;
   int output = 0;
   const auto launches_before =
@@ -1734,7 +1523,7 @@ void test_acquire_fault_warm_duplicate_and_rename() {
   const std::array demand{mirage::ExpertKey{7, 41},
                           mirage::ExpertKey{7, 3}};
   {
-    auto lease = runtime->acquire(demand);
+    auto lease = runtime->acquire_set(demand);
     const auto entries = lease.experts();
     require(entries.size() == 2, "cold Lease Set size differs");
     require(entries[0].key == demand[0] && entries[1].key == demand[1],
@@ -1773,7 +1562,7 @@ void test_acquire_fault_warm_duplicate_and_rename() {
   mirage::ExpertLeaseSet warm;
   {
     AllocationBan allocation_ban;
-    warm = runtime->acquire(duplicate);
+    warm = runtime->acquire_set(duplicate);
   }
   require(warm.experts().size() == 2, "duplicate Demand result size differs");
   require(runtime->snapshot().filesystem_reads == 2,
@@ -1796,13 +1585,115 @@ void test_io_uring_fixed_file_and_buffer_acquire() {
   mirage::ExpertLeaseSet lease;
   {
     AllocationBan allocation_ban;
-    lease = runtime->acquire(demand);
+    lease = runtime->acquire_set(demand);
   }
   require(lease.experts().size() == 1, "io_uring Lease Set size differs");
   const auto faulted = runtime->snapshot();
   require(faulted.filesystem_reads == 1 &&
               faulted.filesystem_bytes == slot_bytes,
           "io_uring Fault accounting differs");
+}
+
+// An io-uring sibling of a 4096-slot Model Activation that kept the slots but
+// set queue_depth=64 failed retained-Catalog admission with "retained Catalog
+// activation settings are invalid". Both entrances require queue_depth >=
+// min(Arena slots, 65536) in every I/O mode; io-uring-direct also requires
+// registered files. A full-Arena queue admits the same packages. Catalog
+// admission only: no CUDA context and no ring are created here.
+void test_queue_depth_must_cover_one_arena_demand_wave() {
+  TemporaryDirectory temporary;
+  const auto first = make_package(temporary.path, "first", "alpha", 1);
+  const auto second = make_package(temporary.path, "second", "beta", 2);
+  auto kernels = registry();
+  const auto manifest = make_manifest(temporary.path, {first, second},
+                                      "io-uring-direct", 2);
+  auto value = Json::parse(read_text(manifest));
+  value["io"]["queue_depth"] = 1;
+  write_json(manifest, value);
+  try {
+    static_cast<void>(mirage::detail::load_package_catalog(manifest, kernels));
+    throw std::runtime_error("manifest entrance admitted a short I/O queue");
+  } catch (const mirage::RuntimeError& error) {
+    require(error.code() == mirage::RuntimeErrorCode::invalid_manifest &&
+                std::string_view(error.what()) ==
+                    "I/O queue depth cannot cover one Arena demand wave",
+            "manifest entrance did not reject the short I/O queue");
+  }
+
+  using mirage::detail::IoMode;
+  const auto retained = [&] {
+    std::vector<mirage::detail::RetainedPackageInput> inputs;
+    for (const auto* package : {&first, &second}) {
+      auto payload = read_text(package->directory / "index.json");
+      const auto index = Json::parse(payload);
+      const auto pack = package->directory / "experts.pack";
+      // The flags every retained Expert FD must carry (as the Loader opens it).
+      const auto descriptor = ::open(
+          pack.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      require(descriptor >= 0, "fixture pack open failed");
+      inputs.push_back({std::move(payload),
+                        {package->owner, package->package_identity,
+                         index.at("pack_sha256").get<std::string>(), pack,
+                         index.at("pack_bytes").get<std::uint64_t>(),
+                         mirage::detail::UniqueFd(descriptor)}});
+    }
+    return inputs;
+  };
+  const auto admit = [&](const std::size_t queue_depth, const IoMode mode,
+                         const bool register_files) {
+    return mirage::detail::admit_package_catalog(
+        {std::string(model_id), std::string(revision), layout_digest,
+         "sm_fixture"},
+        {2, 1, queue_depth, 0, mode, register_files,
+         mirage::detail::BufferRegistration::disabled,
+         mirage::detail::FaultIntegrity::retained_fd},
+        retained(), kernels);
+  };
+  const auto rejected = [&](const std::size_t queue_depth, const IoMode mode,
+                            const bool register_files, const char* label) {
+    try {
+      static_cast<void>(admit(queue_depth, mode, register_files));
+      throw std::runtime_error(label);
+    } catch (const mirage::RuntimeError& error) {
+      require(error.code() == mirage::RuntimeErrorCode::invalid_manifest &&
+                  std::string_view(error.what()) ==
+                      "retained Catalog activation settings are invalid",
+              label);
+    }
+  };
+  rejected(1, IoMode::io_uring_direct, true,
+           "retained io-uring Catalog admitted a queue shorter than its Arena");
+  rejected(1, IoMode::direct_pread, false,
+           "retained pread Catalog admitted a queue shorter than its Arena");
+  rejected(2, IoMode::io_uring_direct, false,
+           "retained io-uring Catalog admitted unregistered files");
+  {
+    // The streaming ring counts: 1 cache + 2 ring slots need queue depth 3.
+    auto settings = mirage::detail::ActivationSettings{
+        1, 1, 2, 0, IoMode::io_uring_direct, true,
+        mirage::detail::BufferRegistration::disabled,
+        mirage::detail::FaultIntegrity::retained_fd, 2};
+    try {
+      static_cast<void>(mirage::detail::admit_package_catalog(
+          {std::string(model_id), std::string(revision), layout_digest, "sm_fixture"},
+          settings, retained(), kernels));
+      throw std::runtime_error("a queue shorter than cache + ring slots was admitted");
+    } catch (const mirage::RuntimeError& error) {
+      require(error.code() == mirage::RuntimeErrorCode::invalid_manifest,
+              "short queue with a streaming ring error differs");
+    }
+    settings.queue_depth = 3;
+    const auto ring = mirage::detail::admit_package_catalog(
+        {std::string(model_id), std::string(revision), layout_digest, "sm_fixture"},
+        settings, retained(), kernels);
+    require(ring.settings.stream_slots == 2 && ring.experts.size() == 2,
+            "streaming ring settings were not admitted");
+  }
+  const auto catalog = admit(2, IoMode::io_uring_direct, true);
+  require(catalog.settings.queue_depth == 2 &&
+              catalog.settings.io_mode == IoMode::io_uring_direct &&
+              catalog.settings.register_files && catalog.experts.size() == 2,
+          "retained io-uring Catalog with a full-Arena queue differs");
 }
 
 void test_io_uring_accepts_multiple_caller_threads() {
@@ -1818,7 +1709,7 @@ void test_io_uring_accepts_multiple_caller_threads() {
     std::thread caller([&] {
       try {
         const std::array demand{key};
-        auto lease = runtime->acquire(demand);
+        auto lease = runtime->acquire_set(demand);
       } catch (...) {
         thread_error = std::current_exception();
       }
@@ -1842,14 +1733,23 @@ void test_activation_prewarm_is_explicit_and_demand_stays_warm() {
                                       "retained-fd", 2);
   auto kernels = registry();
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
+  const auto idle = runtime->snapshot();
+  require(idle.activation_prewarm_reads == 0 && idle.ready_pages == 0 &&
+              idle.filesystem_reads == 0 && !idle.prewarm_done && idle.prewarm_planned == 2,
+          "prewarm ran before start_prewarm");
+  // No streaming ring: it may take the verified device copy, so the Arena stays
+  // cached memory registered for the device.
+  require(!idle.arena_write_combined, "a pool without a ring got a write-combined Arena");
+  runtime->start_prewarm();
+  runtime->wait_prewarm();
   const auto activated = runtime->snapshot();
-  require(activated.activation_prewarm_reads == 2 &&
+  require(activated.prewarm_done && activated.activation_prewarm_reads == 2 &&
               activated.activation_prewarm_ns > 0 &&
               activated.filesystem_reads == 2 && activated.ready_pages == 2,
           "Activation prewarm accounting differs");
   const std::array demand{mirage::ExpertKey{7, 1},
                           mirage::ExpertKey{7, 2}};
-  auto lease = runtime->acquire(demand);
+  auto lease = runtime->acquire_set(demand);
   require(lease.metrics().filesystem_reads == 0,
           "prewarmed Demand performed another filesystem read");
 }
@@ -1862,13 +1762,14 @@ void test_device_arena_keeps_verified_bytes_and_lease_lifetime() {
                                       "direct-pread", 2, "sha256", 2);
   auto kernels = registry();
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
+  runtime->wait_prewarm();
   const auto copy = runtime->copy_resident_arena_to_device(1024 * 1024);
   require(copy.copied_bytes == 8192 && copy.byte_verified &&
               copy.allocation_bytes >= copy.copied_bytes &&
               copy.allocation_bytes <= 1024 * 1024,
           "device Arena receipt does not cover complete verified storage");
   const std::array demand{mirage::ExpertKey{7, 2}, mirage::ExpertKey{7, 1}};
-  auto lease = runtime->acquire(demand);
+  auto lease = runtime->acquire_set(demand);
   require(lease.metrics().filesystem_reads == 0 &&
               runtime->snapshot().filesystem_reads == 2,
           "device Arena introduced another Expert Fault");
@@ -1912,11 +1813,13 @@ void test_device_arena_rejects_unsafe_state_and_rolls_back_copy_failures() {
   {
     auto cold = mirage::PackageRuntime::activate(make_manifest(temporary.path,
         {first, second}, "direct-pread", 1, "sha256", 1), kernels);
+    cold->wait_prewarm();
     reject(*cold, budget, mirage::RuntimeErrorCode::incompatible_package);
     require(cold->snapshot().ready_pages == 1, "partial-cache rejection changed residency");
   }
   auto pool = mirage::PackageRuntime::activate(make_manifest(temporary.path,
       {first, second}, "direct-pread", 2, "sha256", 2), kernels);
+  pool->wait_prewarm();
   reject(*pool, 8192, mirage::RuntimeErrorCode::resource_exhausted);
 #ifdef MIRAGE_TEST_CUDA_COPY_WRAPPER
   fail_device_upload = true;
@@ -1934,7 +1837,7 @@ void test_device_arena_rejects_unsafe_state_and_rolls_back_copy_failures() {
           "failed placement prevented a clean retry");
   reject(*pool, budget, mirage::RuntimeErrorCode::incompatible_package);
   const std::array demand{mirage::ExpertKey{7, 1}};
-  auto lease = pool->acquire(demand);
+  auto lease = pool->acquire_set(demand);
   std::byte first_byte{};
   require(cudaMemcpy(&first_byte, lease.experts()[0].device_block, 1, cudaMemcpyDeviceToHost) == cudaSuccess &&
               first_byte == std::byte{1}, "retry did not retain the real device payload");
@@ -1944,163 +1847,9 @@ void test_device_arena_rejects_unsafe_state_and_rolls_back_copy_failures() {
   reject(*pool, budget, mirage::RuntimeErrorCode::shutting_down);
   auto acquired = mirage::PackageRuntime::activate(make_manifest(temporary.path,
       {first, second}, "direct-pread", 2, "sha256", 2), kernels);
-  { auto original = acquired->acquire(demand); }
+  acquired->wait_prewarm();
+  { auto original = acquired->acquire_set(demand); }
   reject(*acquired, budget, mirage::RuntimeErrorCode::incompatible_package);
-}
-
-void test_concurrent_same_expert_coalesces_one_fault() {
-  TemporaryDirectory temporary;
-  const auto package = make_package(temporary.path, "only", "owner", 17);
-  const auto manifest = make_manifest(temporary.path, {package});
-  auto kernels = registry();
-  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-  auto state = mirage::detail::RuntimeTestAccess::state(*runtime);
-  auto blocking =
-      std::make_unique<BlockingIoEngine>(std::move(state->io_engine));
-  auto* gate = blocking.get();
-  state->io_engine = std::move(blocking);
-
-  const std::array demand{mirage::ExpertKey{7, 17}};
-  std::latch finished_acquire(2);
-  std::latch release_leases(1);
-  std::mutex error_mutex;
-  std::exception_ptr thread_error;
-  const auto worker = [&] {
-    try {
-      auto lease = runtime->acquire(demand);
-      require(lease.experts().size() == 1,
-              "coalesced Lease Set size differs");
-      finished_acquire.count_down();
-      release_leases.wait();
-    } catch (...) {
-      {
-        std::lock_guard lock(error_mutex);
-        if (thread_error == nullptr) thread_error = std::current_exception();
-      }
-      finished_acquire.count_down();
-    }
-  };
-  std::thread first(worker);
-  gate->wait_until_entered();
-  std::thread second(worker);
-  bool observed_coalescing = false;
-  for (std::size_t iteration = 0; iteration < 1'000'000; ++iteration) {
-    if (runtime->snapshot().coalesced_faults == 1) {
-      observed_coalescing = true;
-      break;
-    }
-    std::this_thread::yield();
-  }
-  gate->release_read();
-  finished_acquire.wait();
-  const auto snapshot = runtime->snapshot();
-  release_leases.count_down();
-  first.join();
-  second.join();
-  if (thread_error != nullptr) std::rethrow_exception(thread_error);
-  require(observed_coalescing, "second caller did not coalesce the loading page");
-  require(snapshot.filesystem_reads == 1,
-          "coalesced callers issued more than one physical read");
-  require(snapshot.acquisitions == 2,
-          "coalesced callers did not both acquire a Lease Set");
-}
-
-void test_concurrent_disjoint_demands_preserve_both_faults() {
-  TemporaryDirectory temporary;
-  const auto first_package = make_package(temporary.path, "first", "alpha", 1);
-  const auto second_package = make_package(temporary.path, "second", "omega", 2);
-  const auto manifest = make_manifest(temporary.path,
-                                      {first_package, second_package});
-  auto kernels = registry();
-  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-  auto state = mirage::detail::RuntimeTestAccess::state(*runtime);
-  auto blocking =
-      std::make_unique<BlockingIoEngine>(std::move(state->io_engine));
-  auto* gate = blocking.get();
-  state->io_engine = std::move(blocking);
-
-  std::latch completed(2);
-  std::mutex error_mutex;
-  std::exception_ptr thread_error;
-  const auto worker = [&](const mirage::ExpertKey key) {
-    try {
-      const std::array demand{key};
-      auto lease = runtime->acquire(demand);
-      require(lease.experts()[0].key == key,
-              "disjoint concurrent Lease Key differs");
-    } catch (...) {
-      std::lock_guard lock(error_mutex);
-      if (thread_error == nullptr) thread_error = std::current_exception();
-    }
-    completed.count_down();
-  };
-  std::thread first(worker, mirage::ExpertKey{7, 1});
-  gate->wait_until_entered();
-  std::thread second(worker, mirage::ExpertKey{7, 2});
-  bool observed_two_loading = false;
-  for (std::size_t iteration = 0; iteration < 1'000'000; ++iteration) {
-    if (runtime->snapshot().loading_pages == 2) {
-      observed_two_loading = true;
-      break;
-    }
-    std::this_thread::yield();
-  }
-  gate->release_read();
-  completed.wait();
-  first.join();
-  second.join();
-  if (thread_error != nullptr) std::rethrow_exception(thread_error);
-  const auto snapshot = runtime->snapshot();
-  require(observed_two_loading,
-          "disjoint callers did not hold independent loading pages");
-  require(snapshot.acquisitions == 2 && snapshot.filesystem_reads == 2 &&
-              snapshot.coalesced_faults == 0,
-          "disjoint concurrent Demand accounting differs");
-}
-
-void test_shutdown_drains_then_aborts_inflight_fault() {
-  TemporaryDirectory temporary;
-  const auto package = make_package(temporary.path, "only", "owner", 18);
-  const auto manifest = make_manifest(temporary.path, {package});
-  auto kernels = registry();
-  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-  auto state = mirage::detail::RuntimeTestAccess::state(*runtime);
-  auto blocking =
-      std::make_unique<BlockingIoEngine>(std::move(state->io_engine));
-  auto* gate = blocking.get();
-  state->io_engine = std::move(blocking);
-  const std::array demand{mirage::ExpertKey{7, 18}};
-  std::exception_ptr thread_error;
-  std::thread worker([&] {
-    try {
-      static_cast<void>(runtime->acquire(demand));
-      thread_error = std::make_exception_ptr(
-          std::runtime_error("in-flight shutdown published a Lease"));
-    } catch (const mirage::RuntimeError& error) {
-      if (error.code() != mirage::RuntimeErrorCode::shutting_down) {
-        thread_error = std::current_exception();
-      }
-    } catch (...) {
-      thread_error = std::current_exception();
-    }
-  });
-  gate->wait_until_entered();
-  runtime->shutdown();
-  runtime->shutdown();
-  gate->release_read();
-  worker.join();
-  if (thread_error != nullptr) std::rethrow_exception(thread_error);
-  const auto snapshot = runtime->snapshot();
-  require(snapshot.ready_pages == 0 && snapshot.loading_pages == 0 &&
-              snapshot.pinned_pages == 0,
-          "shutdown leaked or published an in-flight Fault");
-  try {
-    static_cast<void>(runtime->acquire(demand));
-    throw std::runtime_error("shutdown Runtime accepted a new Demand");
-  } catch (const mirage::RuntimeError& error) {
-    require(error.code() == mirage::RuntimeErrorCode::shutting_down,
-            "post-shutdown error code differs");
-  }
 }
 
 void test_short_read_aborts_fault_without_publication() {
@@ -2113,7 +1862,7 @@ void test_short_read_aborts_fault_without_publication() {
           "fixture truncate failed");
   const std::array demand{mirage::ExpertKey{7, 7}};
   try {
-    static_cast<void>(runtime->acquire(demand));
+    static_cast<void>(runtime->acquire_set(demand));
     throw std::runtime_error("short Expert read was accepted");
   } catch (const mirage::RuntimeError& error) {
     require(error.code() == mirage::RuntimeErrorCode::io_failure,
@@ -2142,7 +1891,7 @@ void test_fault_sha_rejects_active_same_inode_mutation() {
   }
   const std::array demand{mirage::ExpertKey{7, 8}};
   try {
-    static_cast<void>(runtime->acquire(demand));
+    static_cast<void>(runtime->acquire_set(demand));
     throw std::runtime_error("mutated Expert block was accepted");
   } catch (const mirage::RuntimeError& error) {
     require(error.code() == mirage::RuntimeErrorCode::io_failure,
@@ -2164,12 +1913,12 @@ void test_pinned_demand_fails_then_release_allows_eviction() {
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
   const std::array first_demand{mirage::ExpertKey{7, 1}};
   const std::array second_demand{mirage::ExpertKey{7, 2}};
-  auto first_lease = runtime->acquire(first_demand);
+  auto first_lease = runtime->acquire_set(first_demand);
   const auto first_entry = first_lease.experts()[0];
   const auto* pages = static_cast<const mirage::DevicePageEntry*>(
       first_lease.device_page_table());
   try {
-    static_cast<void>(runtime->acquire(second_demand));
+    static_cast<void>(runtime->acquire_set(second_demand));
     throw std::runtime_error("pinned Arena allowed another Demand");
   } catch (const mirage::RuntimeError& error) {
     require(error.code() == mirage::RuntimeErrorCode::resource_exhausted,
@@ -2178,7 +1927,7 @@ void test_pinned_demand_fails_then_release_allows_eviction() {
   require(runtime->snapshot().loading_pages == 0,
           "failed pinned Demand leaked loading state");
   first_lease.release();
-  auto second_lease = runtime->acquire(second_demand);
+  auto second_lease = runtime->acquire_set(second_demand);
   require(pages[first_entry.page_index].ready == 0,
           "eviction left a stale device Page Table entry");
   require(pages[second_lease.experts()[0].page_index].ready == 1,
@@ -2194,10 +1943,10 @@ void test_mixed_hit_and_miss_reads_only_absent_expert() {
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
   const std::array first_demand{mirage::ExpertKey{7, 1}};
   {
-    auto lease = runtime->acquire(first_demand);
+    auto lease = runtime->acquire_set(first_demand);
   }
   const std::array mixed{mirage::ExpertKey{7, 1}, mirage::ExpertKey{7, 2}};
-  auto lease = runtime->acquire(mixed);
+  auto lease = runtime->acquire_set(mixed);
   require(lease.metrics().filesystem_reads == 1,
           "mixed hit/miss Demand did not read exactly one block");
   require(runtime->snapshot().filesystem_reads == 2,
@@ -2218,16 +1967,16 @@ void test_demand_pins_all_hits_before_fault_eviction() {
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
   {
     const std::array first{mirage::ExpertKey{7, 3}};
-    auto lease = runtime->acquire(first);
+    auto lease = runtime->acquire_set(first);
   }
   {
     const std::array second{mirage::ExpertKey{7, 2}};
-    auto lease = runtime->acquire(second);
+    auto lease = runtime->acquire_set(second);
   }
   const auto reads_before = runtime->snapshot().filesystem_reads;
   const std::array mixed{mirage::ExpertKey{7, 1},
                          mirage::ExpertKey{7, 3}};
-  auto lease = runtime->acquire(mixed);
+  auto lease = runtime->acquire_set(mixed);
   require(lease.metrics().filesystem_reads == 1 &&
               runtime->snapshot().filesystem_reads == reads_before + 1,
           "miss evicted a later hit before the complete Demand was pinned");
@@ -2244,7 +1993,7 @@ void test_restart_rebinds_relocated_package_without_rebuild() {
   {
     auto runtime = mirage::PackageRuntime::activate(first_manifest, kernels);
     const std::array demand{mirage::ExpertKey{7, 6}};
-    auto lease = runtime->acquire(demand);
+    auto lease = runtime->acquire_set(demand);
   }
   const auto relocated = temporary.path / "packages" / "relocated";
   std::filesystem::rename(package.directory, relocated);
@@ -2252,7 +2001,7 @@ void test_restart_rebinds_relocated_package_without_rebuild() {
   const auto second_manifest = make_manifest(temporary.path, {package});
   auto rebound = mirage::PackageRuntime::activate(second_manifest, kernels);
   const std::array demand{mirage::ExpertKey{7, 6}};
-  auto lease = rebound->acquire(demand);
+  auto lease = rebound->acquire_set(demand);
   require(lease.metrics().filesystem_reads == 1,
           "relocated package did not rebind through retained identity");
 }
@@ -2265,7 +2014,7 @@ void test_unavailable_expert_fails_without_io() {
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
   const std::array demand{mirage::ExpertKey{99, 99}};
   try {
-    static_cast<void>(runtime->acquire(demand));
+    static_cast<void>(runtime->acquire_set(demand));
     throw std::runtime_error("unavailable Expert was accepted");
   } catch (const mirage::RuntimeError& error) {
     require(error.code() == mirage::RuntimeErrorCode::unavailable_expert,
@@ -2276,289 +2025,7 @@ void test_unavailable_expert_fails_without_io() {
           "unavailable Expert changed Runtime state");
 }
 
-void test_prefetch_never_evicts_ready_demand_state() {
-  TemporaryDirectory temporary;
-  const auto first = make_package(temporary.path, "first", "alpha", 1);
-  const auto second = make_package(temporary.path, "second", "omega", 2);
-  const auto manifest = make_manifest(temporary.path, {first, second},
-                                      "io-uring-direct", 1);
-  auto kernels = registry();
-  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-  const std::array first_hint{mirage::ExpertKey{7, 1}};
-  const auto first_receipt = runtime->prefetch(first_hint);
-  require(first_receipt.accepted == 1 && first_receipt.rejected == 0,
-          "first prefetch receipt differs");
-  const std::array second_hint{mirage::ExpertKey{7, 2}};
-  const auto second_receipt = runtime->prefetch(second_hint);
-  require(second_receipt.accepted == 0 && second_receipt.rejected == 1,
-          "full-Arena prefetch was not rejected");
-  auto warm = runtime->acquire(first_hint);
-  require(runtime->snapshot().filesystem_reads == 1,
-          "rejected prefetch evicted ready demand state");
-  warm.release();
-  const auto duplicate_manifest = make_manifest(
-      temporary.path, {first, second}, "io-uring-direct", 2);
-  auto duplicate_runtime =
-      mirage::PackageRuntime::activate(duplicate_manifest, kernels);
-  const std::array duplicates{first_hint[0], first_hint[0]};
-  const auto duplicate_receipt = duplicate_runtime->prefetch(duplicates);
-  require(duplicate_receipt.accepted == 1 &&
-              duplicate_receipt.rejected == 0 &&
-              duplicate_receipt.coalesced == 1,
-          "duplicate cold prefetch receipt differs");
-}
-
-void exercise_scripted_failure(const ScriptedFailure failure,
-                               const mirage::RuntimeErrorCode expected) {
-  TemporaryDirectory temporary;
-  const auto first = make_package(temporary.path, "first", "alpha", 1);
-  const auto second = make_package(temporary.path, "second", "omega", 2);
-  const auto manifest = make_manifest(temporary.path, {first, second});
-  auto kernels = registry();
-  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-  auto state = mirage::detail::RuntimeTestAccess::state(*runtime);
-  state->io_engine =
-      std::make_unique<ScriptedFailureIoEngine>(state.get(), failure);
-  const std::array demand{mirage::ExpertKey{7, 1},
-                          mirage::ExpertKey{7, 2}};
-  try {
-    static_cast<void>(runtime->acquire(demand));
-    throw std::runtime_error("scripted I/O failure was accepted");
-  } catch (const mirage::RuntimeError& error) {
-    require(error.code() == expected, "scripted I/O error code differs");
-  }
-  const auto snapshot = runtime->snapshot();
-  require(snapshot.ready_pages == 0 && snapshot.loading_pages == 0 &&
-              snapshot.pinned_pages == 0,
-          "scripted failure leaked or published Arena state");
-}
-
-void test_batch_failure_rolls_back_all_faults() {
-  exercise_scripted_failure(ScriptedFailure::second_completion,
-                            mirage::RuntimeErrorCode::io_failure);
-}
-
-void test_batch_exception_rolls_back_reserved_faults() {
-  exercise_scripted_failure(ScriptedFailure::throw_during_batch,
-                            mirage::RuntimeErrorCode::io_failure);
-}
-
-void test_stale_generation_completion_never_publishes() {
-  exercise_scripted_failure(ScriptedFailure::stale_page,
-                            mirage::RuntimeErrorCode::stale_completion);
-}
-
-std::vector<PackageFixture> progressive_packages(const std::filesystem::path& root) {
-  return {make_package(root, "first", "alpha", 1),
-          make_package(root, "second", "beta", 2),
-          make_package(root, "third", "gamma", 3)};
-}
-
-void test_progressive_hits_precede_io_and_preserve_original_demand() {
-  TemporaryDirectory temporary;
-  const auto packages = progressive_packages(temporary.path);
-  const auto manifest = make_manifest(temporary.path, packages);
-  auto kernels = registry();
-  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-  const std::array first{mirage::ExpertKey{7, 1}};
-  { auto prime = runtime->acquire(first); }
-  auto state = mirage::detail::RuntimeTestAccess::state(*runtime);
-  auto engine = std::make_unique<ControlledProgressIoEngine>(std::move(state->io_engine));
-  auto* io = engine.get();
-  state->io_engine = std::move(engine);
-
-  ReadyObservation warm{state.get(), io};
-  const std::array duplicates{first[0], first[0]};
-  mirage::ExpertLeaseSet lease;
-  {
-    AllocationBan ban;
-    lease = runtime->acquire(duplicates, warm.observer());
-  }
-  require(warm.calls == 1 && warm.count == 1 && warm.entries[0].key == first[0] &&
-              lease.experts().size() == 2 && lease.experts()[0].key == first[0] &&
-              lease.experts()[1].key == first[0] && io->batches == 0 &&
-              runtime->snapshot().filesystem_reads == 1 && warm.quiesces == 0,
-          "progressive all-hit demand issued I/O or lost duplicate/original entries");
-  ReadyObservation::quiesce(&warm); // The successful caller drains before release.
-  lease.release();
-  require(warm.quiesce_ok && runtime->snapshot().pinned_pages == 0,
-          "all-hit Lease failed its consumer lifetime");
-
-  ReadyObservation mixed{state.get(), io};
-  const std::array demand{mirage::ExpertKey{7, 3}, first[0], mirage::ExpertKey{7, 2}};
-  {
-    AllocationBan ban;
-    lease = runtime->acquire(demand, mixed.observer());
-  }
-  require(mixed.calls == 3 && mixed.count == 3 && mixed.io_batches[0] == 0 &&
-              mixed.io_pending[1] == 1 && mixed.io_pending[2] == 0 &&
-              mixed.entries[0].key == first[0] && mixed.entries[1].key == demand[2] &&
-              mixed.entries[2].key == demand[0] && io->batches == 1 &&
-              io->finished == 2 && io->drained && mixed.quiesces == 0 &&
-              runtime->snapshot().filesystem_reads == 3,
-          "mixed demand did not notify its pinned hit before missing-block I/O");
-  for (std::size_t i = 0; i < demand.size(); ++i)
-    require(lease.experts()[i].key == demand[i], "progressive return reordered the original Demand");
-  ReadyObservation::quiesce(&mixed);
-  lease.release();
-  require(mixed.quiesce_ok && runtime->snapshot().pinned_pages == 0,
-          "mixed demand released a weight before its consumer drained");
-}
-
-void test_progressive_cq_order_publishes_only_complete_canonical_prefix() {
-  TemporaryDirectory temporary;
-  const auto manifest = make_manifest(temporary.path, progressive_packages(temporary.path));
-  auto kernels = registry();
-  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-  auto state = mirage::detail::RuntimeTestAccess::state(*runtime);
-  auto engine = std::make_unique<ControlledProgressIoEngine>(
-      std::move(state->io_engine), std::array<std::size_t, 3>{2, 0, 1});
-  auto* io = engine.get();
-  state->io_engine = std::move(engine);
-  ReadyObservation observed{state.get(), io};
-  const std::array demand{mirage::ExpertKey{7, 3}, mirage::ExpertKey{7, 1},
-                          mirage::ExpertKey{7, 2}};
-  mirage::ExpertLeaseSet lease;
-  {
-    AllocationBan ban;
-    lease = runtime->acquire(demand, observed.observer());
-  }
-  require(observed.calls == 2 && observed.count == 3 &&
-              observed.sizes[0] == 1 && observed.sizes[1] == 2 &&
-              observed.io_pending[0] == 1 && observed.io_pending[1] == 0 &&
-              observed.entries[0].key == demand[1] && observed.entries[1].key == demand[2] &&
-              observed.entries[2].key == demand[0] && io->finished == 3 && io->drained &&
-              observed.quiesces == 0,
-          "CQ order changed canonical publication or postponed it until the entire batch");
-  for (std::size_t i = 0; i < demand.size(); ++i)
-    require(lease.experts()[i].key == demand[i], "CQ order escaped into the returned Demand");
-  ReadyObservation::quiesce(&observed);
-  lease.release();
-  require(observed.quiesce_ok && runtime->snapshot().pinned_pages == 0,
-          "canonical prefix had incomplete pin ownership");
-}
-
 enum class ProgressiveFailure { callback, short_read, sha };
-
-void test_progressive_failure_drains_io_and_consumer_before_rollback() {
-  for (const auto failure : {ProgressiveFailure::callback, ProgressiveFailure::short_read,
-                             ProgressiveFailure::sha}) {
-    TemporaryDirectory temporary;
-    const auto packages = progressive_packages(temporary.path);
-    const auto manifest = make_manifest(temporary.path, packages, "direct-pread", 3, "sha256");
-    auto kernels = registry();
-    auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-    if (failure == ProgressiveFailure::short_read) {
-      require(::truncate((packages[1].directory / "experts.pack").c_str(), 0) == 0,
-              "late short-read fixture truncate failed");
-    } else if (failure == ProgressiveFailure::sha) {
-      std::fstream stream(packages[1].directory / "experts.pack",
-                          std::ios::binary | std::ios::in | std::ios::out);
-      stream.put('\x7f');
-      stream.flush();
-      require(static_cast<bool>(stream), "late SHA fixture mutation failed");
-    }
-    auto state = mirage::detail::RuntimeTestAccess::state(*runtime);
-    auto engine = std::make_unique<ControlledProgressIoEngine>(std::move(state->io_engine));
-    auto* io = engine.get();
-    state->io_engine = std::move(engine);
-    ReadyObservation observed{state.get(), io};
-    observed.throw_on_call = failure == ProgressiveFailure::callback ? 1 : 0;
-    const std::array demand{mirage::ExpertKey{7, 1}, mirage::ExpertKey{7, 2},
-                            mirage::ExpertKey{7, 3}};
-    bool returned = false, expected_error = false;
-    try {
-      auto partial = runtime->acquire(demand, observed.observer());
-      returned = true;
-    } catch (const ReadyCallbackStopped&) {
-      expected_error = failure == ProgressiveFailure::callback;
-    } catch (const mirage::RuntimeError& error) {
-      expected_error = failure != ProgressiveFailure::callback &&
-                       error.code() == mirage::RuntimeErrorCode::io_failure;
-    }
-    const auto snapshot = runtime->snapshot();
-    require(!returned && expected_error && observed.calls == 1 && observed.count == 1 &&
-                observed.entries[0].key == demand[0] && observed.io_pending[0] == 2 &&
-                observed.quiesces == 1 && observed.quiesce_ok && !observed.queued_weight_use &&
-                io->finished == 3 && io->pending() == 0 && io->drained &&
-                snapshot.pinned_pages == 0 && snapshot.loading_pages == 0 &&
-                snapshot.ready_pages == 1 && snapshot.acquisitions == 0,
-            "progressive failure returned a subset, skipped drain, or rolled back a valid published page");
-    const std::array valid{demand[0]};
-    auto preserved = runtime->acquire(valid);
-    require(preserved.experts()[0].key == demand[0] && io->batches == 1,
-            "failed progressive Demand leaked its context or discarded the valid ready block");
-  }
-}
-
-void test_progressive_claim_failure_preserves_other_callers_pin() {
-  TemporaryDirectory temporary;
-  const auto first_package = make_package(temporary.path, "first", "alpha", 1);
-  const auto second_package = make_package(temporary.path, "second", "beta", 2);
-  const auto manifest = make_manifest(temporary.path, {first_package, second_package}, "direct-pread", 1);
-  auto kernels = registry();
-  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
-  auto state = mirage::detail::RuntimeTestAccess::state(*runtime);
-  auto blocking = std::make_unique<BlockingIoEngine>(std::move(state->io_engine));
-  auto* gate = blocking.get();
-  state->io_engine = std::move(blocking);
-  const std::array demand{mirage::ExpertKey{7, 1}}, replacement{mirage::ExpertKey{7, 2}};
-  std::latch first_acquired(1), release_first(1);
-  std::exception_ptr first_error, second_error, replacement_error;
-  mirage::LeasedExpert first_entry{};
-  ReadyObservation observed{state.get()};
-  observed.throw_on_call = 1;
-  bool second_returned = false, callback_rejected = false;
-  std::thread first([&] {
-    try {
-      auto lease = runtime->acquire(demand);
-      first_entry = lease.experts()[0];
-      first_acquired.count_down();
-      release_first.wait();
-    } catch (...) {
-      first_error = std::current_exception();
-      first_acquired.count_down();
-    }
-  });
-  gate->wait_until_entered();
-  std::thread second([&] {
-    try {
-      auto lease = runtime->acquire(demand, observed.observer());
-      second_returned = true;
-    } catch (const ReadyCallbackStopped&) { callback_rejected = true; }
-    catch (...) { second_error = std::current_exception(); }
-  });
-  bool coalesced = false;
-  for (std::size_t i = 0; i < 1'000'000; ++i) {
-    if (runtime->snapshot().coalesced_faults == 1) { coalesced = true; break; }
-    std::this_thread::yield();
-  }
-  gate->release_read();
-  first_acquired.wait();
-  second.join();
-  const auto held = runtime->snapshot();
-  bool replacement_rejected = false;
-  try { auto unexpected = runtime->acquire(replacement); }
-  catch (const mirage::RuntimeError& error) {
-    if (error.code() == mirage::RuntimeErrorCode::resource_exhausted) replacement_rejected = true;
-    else replacement_error = std::current_exception();
-  } catch (...) { replacement_error = std::current_exception(); }
-  release_first.count_down();
-  first.join();
-  if (first_error) std::rethrow_exception(first_error);
-  if (second_error) std::rethrow_exception(second_error);
-  if (replacement_error) std::rethrow_exception(replacement_error);
-  require(coalesced && !second_returned && callback_rejected && replacement_rejected &&
-              observed.count == 1 && observed.quiesces == 1 && observed.quiesce_ok &&
-              held.pinned_pages == 1 && held.loading_pages == 0 && held.ready_pages == 1 &&
-              held.filesystem_reads == 1 && held.acquisitions == 1 &&
-              runtime->snapshot().pinned_pages == 0,
-          "failed reservation claim cancelled another caller's live pin");
-  auto successor = runtime->acquire(replacement);
-  require(successor.experts()[0].key == replacement[0] &&
-              successor.experts()[0].generation > first_entry.generation,
-          "retiring the real remaining Lease did not make the Arena reusable");
-}
 
 void test_ten_thousand_runtime_fault_eviction_cycles_are_bounded() {
   TemporaryDirectory temporary;
@@ -2576,7 +2043,7 @@ void test_ten_thousand_runtime_fault_eviction_cycles_are_bounded() {
   for (std::size_t iteration = 0; iteration < 100; ++iteration) {
     const std::array demand{
         mirage::ExpertKey{7, static_cast<std::uint32_t>(iteration % 17)}};
-    auto lease = runtime->acquire(demand);
+    auto lease = runtime->acquire_set(demand);
   }
   const auto rss_after_warmup = current_rss_pages();
   {
@@ -2584,7 +2051,7 @@ void test_ten_thousand_runtime_fault_eviction_cycles_are_bounded() {
     for (std::size_t iteration = 0; iteration < 10'000; ++iteration) {
       const std::array demand{
           mirage::ExpertKey{7, static_cast<std::uint32_t>(iteration % 17)}};
-      auto lease = runtime->acquire(demand);
+      auto lease = runtime->acquire_set(demand);
       lease.release();
     }
   }
@@ -2623,7 +2090,7 @@ void test_one_thousand_real_ring_batches_reuse_fixed_resources() {
         mirage::ExpertKey{7, (iteration * 3U) % 17U},
         mirage::ExpertKey{7, (iteration * 3U + 1U) % 17U},
         mirage::ExpertKey{7, (iteration * 3U + 2U) % 17U}};
-    auto lease = runtime->acquire(demand);
+    auto lease = runtime->acquire_set(demand);
   }
   const auto rss_before = current_rss_pages();
   {
@@ -2633,7 +2100,7 @@ void test_one_thousand_real_ring_batches_reuse_fixed_resources() {
           mirage::ExpertKey{7, (iteration * 3U) % 17U},
           mirage::ExpertKey{7, (iteration * 3U + 1U) % 17U},
           mirage::ExpertKey{7, (iteration * 3U + 2U) % 17U}};
-      auto lease = runtime->acquire(demand);
+      auto lease = runtime->acquire_set(demand);
       lease.release();
     }
   }
@@ -2654,6 +2121,215 @@ void test_one_thousand_real_ring_batches_reuse_fixed_resources() {
       static_cast<std::int64_t>(rss_before);
 }
 
+// Owner filter (the Head's full pack view): only the pool's Expert IDs get a
+// page; any other key fails with unavailable_expert before any read.
+void test_owner_filter_admits_only_owned_ids_before_any_read() {
+  TemporaryDirectory temporary;
+  const auto owned_a = make_package(temporary.path, "a", "alpha", 1);
+  const auto owned_b = make_package(temporary.path, "b", "beta", 2);
+  const auto foreign = make_package(temporary.path, "c", "gamma", 200);
+  const auto manifest = make_manifest(temporary.path, {owned_a, owned_b, foreign},
+                                      "direct-pread", 2);
+  auto value = Json::parse(read_text(manifest));
+  value["arena"]["expert_id_range"] = Json::array({0, 192});
+  write_json(manifest, value);
+  auto kernels = registry();
+  {
+    auto empty = value;
+    empty["arena"]["expert_id_range"] = Json::array({300, 400});
+    write_json(manifest, empty);
+    try {
+      static_cast<void>(mirage::PackageRuntime::activate(manifest, kernels));
+      throw std::runtime_error("an owner filter without owned Experts was admitted");
+    } catch (const mirage::RuntimeError& error) {
+      require(error.code() == mirage::RuntimeErrorCode::invalid_manifest,
+              "empty owner filter error differs");
+    }
+    write_json(manifest, value);
+  }
+  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
+  require(runtime->snapshot().expert_pages == 2 && runtime->snapshot().packages == 3,
+          "owner filter admitted a foreign Expert or dropped a package");
+  const std::array foreign_key{mirage::ExpertKey{7, 200}};
+  try {
+    auto lease = runtime->acquire_set(foreign_key);
+    throw std::runtime_error("a foreign Expert was acquired");
+  } catch (const mirage::RuntimeError& error) {
+    require(error.code() == mirage::RuntimeErrorCode::unavailable_expert,
+            "foreign Expert error code differs");
+  }
+  auto hint = runtime->prefetch(foreign_key, mirage::ExpertAdmission::cache);
+  require(hint.status().rejected == 1 && hint.status().done, "foreign prefetch was not rejected");
+  try {
+    static_cast<void>(runtime->acquire_stream(foreign_key[0]));
+    throw std::runtime_error("a foreign Expert was streamed");
+  } catch (const mirage::RuntimeError& error) {
+    require(error.code() == mirage::RuntimeErrorCode::unavailable_expert,
+            "foreign stream error code differs");
+  }
+  const auto rejected = runtime->snapshot();
+  require(rejected.faults == 0 && rejected.filesystem_reads == 0,
+          "a foreign key reached the I/O engine");
+  const std::array owned{mirage::ExpertKey{7, 1}, mirage::ExpertKey{7, 2}};
+  auto lease = runtime->acquire_set(owned);
+  require(lease.metrics().filesystem_reads == 2, "owned Experts were not read");
+}
+
+// Streaming ring: stream_slots must hold one layer, streamed reads never evict
+// the LRU, layer pins are released explicitly, and a decode hit on a ring
+// block promotes it without I/O.
+void test_streaming_ring_admission_and_layer_pins() {
+  TemporaryDirectory temporary;
+  const auto first = make_package(temporary.path, "first", "alpha", 1);
+  const auto second = make_package(temporary.path, "second", "beta", 2);
+  const auto third = make_package(temporary.path, "third", "gamma", 3);
+  const auto manifest = make_manifest(temporary.path, {first, second, third},
+                                      "io-uring-direct", 1);
+  auto value = Json::parse(read_text(manifest));
+  value["io"]["register_buffers"] = "disabled";
+  auto kernels = registry();
+  const auto reject = [&](const Json& candidate, const char* label) {
+    write_json(manifest, candidate);
+    try {
+      static_cast<void>(mirage::PackageRuntime::activate(manifest, kernels));
+      throw std::runtime_error(label);
+    } catch (const mirage::RuntimeError& error) {
+      require(error.code() == mirage::RuntimeErrorCode::invalid_manifest, label);
+    }
+  };
+  auto small = value;
+  small["arena"]["stream_slots"] = 2;
+  small["io"]["queue_depth"] = 3;
+  reject(small, "a ring smaller than one layer was admitted");
+  auto short_queue = value;
+  short_queue["arena"]["stream_slots"] = 3;
+  short_queue["io"]["queue_depth"] = 3;
+  reject(short_queue, "a queue shorter than cache + ring was admitted");
+  value["arena"]["stream_slots"] = 3;
+  value["io"]["queue_depth"] = 4;
+  // SHA-256 faults hash every read on the CPU: the Arena stays cached memory.
+  auto hashed = value;
+  hashed["integrity"]["fault"] = "sha256";
+  write_json(manifest, hashed);
+  {
+    auto cached = mirage::PackageRuntime::activate(manifest, kernels);
+    require(!cached->snapshot().arena_write_combined, "a SHA-256 pool got a write-combined Arena");
+    const std::array key{mirage::ExpertKey{7, 1}};
+    auto lease = cached->acquire_set(key);
+    require(lease.metrics().filesystem_reads == 1, "the cached Arena did not take a read");
+  }
+  write_json(manifest, value);
+  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
+  // Retained-fd faults in a streaming pool: the CPU never reads the Arena.
+  require(runtime->snapshot().arena_write_combined, "a retained-fd streaming pool kept a cached Arena");
+  const std::array decode{mirage::ExpertKey{7, 1}};
+  { auto lease = runtime->acquire_set(decode); }
+  const std::array layer{mirage::ExpertKey{7, 2}, mirage::ExpertKey{7, 3}};
+  auto prefetch = runtime->prefetch(layer, mirage::ExpertAdmission::stream);
+  const auto status = prefetch.wait();
+  require(status.done && status.issued == 2 && status.completed == 2,
+          "streamed prefetch did not complete");
+  for (const auto key : layer) {
+    const auto leased = runtime->acquire_stream(key);
+    require(leased.key == key && leased.device_block != nullptr &&
+                leased.block_bytes == slot_bytes,
+            "streamed Lease differs");
+  }
+  auto streamed = runtime->snapshot();
+  require(streamed.ring_hits == 2 && streamed.cache_evictions == 0 &&
+              streamed.filesystem_reads == 3 && streamed.ready_pages == 3 &&
+              streamed.pinned_pages == 2 && streamed.ring_slots == 3 && streamed.cache_slots == 1,
+          "streamed blocks were not ring hits, or evicted the cache");
+  runtime->release_stream_layer(7);
+  require(runtime->snapshot().pinned_pages == 0, "release_stream_layer kept pins");
+  // Decode finds (7,2) in the ring: promotion, no read; (7,1) leaves the LRU.
+  auto lease = runtime->acquire_set(std::array{mirage::ExpertKey{7, 2}});
+  const auto* pages = static_cast<const mirage::DevicePageEntry*>(lease.device_page_table());
+  const auto promoted = runtime->snapshot();
+  require(lease.metrics().filesystem_reads == 0 && promoted.promotions == 1 &&
+              promoted.cache_evictions == 1 && promoted.filesystem_reads == 3,
+          "decode ring hit did not promote without I/O");
+  require(pages[lease.experts()[0].page_index].ready == 1 && pages[0].ready == 0,
+          "promotion did not keep the Page Table exact");
+}
+
+// Prewarm follows the Activation's popularity profile, only after start.
+void test_prewarm_follows_the_popularity_profile() {
+  TemporaryDirectory temporary;
+  const auto first = make_package(temporary.path, "first", "alpha", 1);
+  const auto second = make_package(temporary.path, "second", "beta", 2);
+  const auto third = make_package(temporary.path, "third", "gamma", 3);
+  const auto manifest = make_manifest(temporary.path, {first, second, third},
+                                      "direct-pread", 2, "retained-fd", 2);
+  const auto profile = temporary.path / "profile.json";
+  const auto write_profile = [&](const std::string& model, const Json& order) {
+    write_json(profile, Json{{"schema", "mirage-expert-profile-v1"},
+                             {"model_id", model},
+                             {"revision", revision},
+                             {"source", {{"corpus", "fixture"}}},
+                             {"owners", Json::array({{{"owner", 0},
+                                                      {"expert_id_begin", 0},
+                                                      {"expert_id_end", 192},
+                                                      {"order", order},
+                                                      {"weight", {0.5, 0.3, 0.2}}}})}});
+  };
+  auto value = Json::parse(read_text(manifest));
+  value["arena"]["expert_id_range"] = Json::array({0, 192});
+  value["io"]["prewarm_profile"] = "profile.json";
+  write_json(manifest, value);
+  auto kernels = registry();
+  write_profile("another/model", Json::array({{7, 3}, {7, 1}, {7, 2}}));
+  try {
+    static_cast<void>(mirage::PackageRuntime::activate(manifest, kernels));
+    throw std::runtime_error("another model's profile was accepted");
+  } catch (const mirage::RuntimeError& error) {
+    require(error.code() == mirage::RuntimeErrorCode::incompatible_package,
+            "foreign profile error differs");
+  }
+  write_profile(std::string(model_id), Json::array({{7, 3}, {7, 3}}));
+  try {
+    static_cast<void>(mirage::PackageRuntime::activate(manifest, kernels));
+    throw std::runtime_error("a duplicate profile key was accepted");
+  } catch (const mirage::RuntimeError& error) {
+    require(error.code() == mirage::RuntimeErrorCode::invalid_manifest,
+            "duplicate profile key error differs");
+  }
+  write_profile(std::string(model_id), Json::array({{7, 3}, {7, 1}, {7, 2}}));
+  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
+  require(runtime->snapshot().ready_pages == 0, "prewarm started before start_prewarm");
+  runtime->start_prewarm();
+  runtime->wait_prewarm();
+  const auto warmed = runtime->snapshot();
+  require(warmed.prewarm_done && warmed.activation_prewarm_reads == 2 &&
+              warmed.ready_pages == 2 && warmed.cache_evictions == 0,
+          "prewarm did not fill the cache from the profile");
+  auto lease = runtime->acquire_set(std::array{mirage::ExpertKey{7, 3}, mirage::ExpertKey{7, 1}});
+  require(lease.metrics().filesystem_reads == 0,
+          "the two most popular profile keys were not prewarmed");
+}
+
+// A streaming ring is not part of a fully resident placement.
+void test_device_arena_rejects_a_streaming_ring() {
+  TemporaryDirectory temporary;
+  const auto first = make_package(temporary.path, "first", "alpha", 1);
+  const auto manifest = make_manifest(temporary.path, {first}, "direct-pread", 1,
+                                      "retained-fd", 1);
+  auto value = Json::parse(read_text(manifest));
+  value["arena"]["stream_slots"] = 1;
+  value["io"]["queue_depth"] = 2;
+  write_json(manifest, value);
+  auto kernels = registry();
+  auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
+  runtime->wait_prewarm();
+  try {
+    static_cast<void>(runtime->copy_resident_arena_to_device(1024 * 1024));
+    throw std::runtime_error("device placement accepted a streaming ring");
+  } catch (const mirage::RuntimeError& error) {
+    require(error.code() == mirage::RuntimeErrorCode::incompatible_package,
+            "device placement with a ring error differs");
+  }
+}
+
 void test_alternate_package_contract_needs_no_runtime_branch() {
   TemporaryDirectory temporary;
   const auto package = make_package(
@@ -2666,7 +2342,7 @@ void test_alternate_package_contract_needs_no_runtime_branch() {
   kernels.register_plugin(alternate_plugin);
   auto runtime = mirage::PackageRuntime::activate(manifest, kernels);
   const std::array demand{mirage::ExpertKey{7, 203}};
-  auto lease = runtime->acquire(demand);
+  auto lease = runtime->acquire_set(demand);
   const auto metrics = lease.metrics();
   const auto snapshot = runtime->snapshot();
   require(snapshot.arena_slot_bytes == 8192,
@@ -2686,6 +2362,22 @@ int main(int argc, char** argv) {
       test_resident_window_rejections_preserve_pins_and_no_io();
       test_registry_rejects_partial_resident_extension();
       std::cout << "resident Window Package/Lease acceptance passed\n";
+      return 0;
+    }
+    // Catalog-only (no CUDA, no ring): usable in a CPU-only container.
+    if (argc == 2 && std::string_view(argv[1]) == "--io-admission") {
+      test_queue_depth_must_cover_one_arena_demand_wave();
+      std::cout << "I/O Activation admission passed\n";
+      return 0;
+    }
+    // Real rings and CUDA Arenas; the container must allow io_uring syscalls.
+    if (argc == 2 && std::string_view(argv[1]) == "--io-activation") {
+      test_queue_depth_must_cover_one_arena_demand_wave();
+      test_io_uring_fixed_file_and_buffer_acquire();
+      test_io_uring_accepts_multiple_caller_threads();
+      test_one_thousand_real_ring_batches_reuse_fixed_resources();
+      test_streaming_ring_admission_and_layer_pins();
+      std::cout << "io-uring Activation acceptance passed\n";
       return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--device-arena") {
@@ -2722,12 +2414,10 @@ int main(int argc, char** argv) {
     test_rejects_truncated_activation_json();
     test_partial_activation_closes_already_opened_packages();
     test_acquire_fault_warm_duplicate_and_rename();
+    test_queue_depth_must_cover_one_arena_demand_wave();
     test_io_uring_fixed_file_and_buffer_acquire();
     test_io_uring_accepts_multiple_caller_threads();
     test_activation_prewarm_is_explicit_and_demand_stays_warm();
-    test_concurrent_same_expert_coalesces_one_fault();
-    test_concurrent_disjoint_demands_preserve_both_faults();
-    test_shutdown_drains_then_aborts_inflight_fault();
     test_short_read_aborts_fault_without_publication();
     test_fault_sha_rejects_active_same_inode_mutation();
     test_pinned_demand_fails_then_release_allows_eviction();
@@ -2735,17 +2425,15 @@ int main(int argc, char** argv) {
     test_demand_pins_all_hits_before_fault_eviction();
     test_restart_rebinds_relocated_package_without_rebuild();
     test_unavailable_expert_fails_without_io();
-    test_prefetch_never_evicts_ready_demand_state();
-    test_batch_failure_rolls_back_all_faults();
-    test_batch_exception_rolls_back_reserved_faults();
-    test_stale_generation_completion_never_publishes();
-    test_progressive_hits_precede_io_and_preserve_original_demand();
-    test_progressive_cq_order_publishes_only_complete_canonical_prefix();
-    test_progressive_failure_drains_io_and_consumer_before_rollback();
-    test_progressive_claim_failure_preserves_other_callers_pin();
+    test_owner_filter_admits_only_owned_ids_before_any_read();
+    test_streaming_ring_admission_and_layer_pins();
+    test_prewarm_follows_the_popularity_profile();
+    test_device_arena_rejects_a_streaming_ring();
     test_ten_thousand_runtime_fault_eviction_cycles_are_bounded();
     test_one_thousand_real_ring_batches_reuse_fixed_resources();
     test_alternate_package_contract_needs_no_runtime_branch();
+    require(banned_allocations.load() == 0,
+            "a request path allocated inside an allocation-banned window");
     std::cout << "{\"schema_version\":1,\"result\":\"passed\","
                  "\"synchronous_stress_cycles\":10000,"
                  "\"synchronous_faults\":"

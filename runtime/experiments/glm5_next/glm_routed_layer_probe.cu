@@ -321,6 +321,7 @@ int main(int argc, char** argv) {
     nvtxRangePop();
     const auto prewarm_stop = std::chrono::steady_clock::now();
     runtime = mirage::PackageRuntime::activate(argv[1], kernel_registry);
+    runtime->wait_prewarm();  // prewarm is asynchronous; report it complete
     const auto activation_state = runtime->snapshot();
 
     std::vector<mirage::ExpertKey> demand;
@@ -330,7 +331,7 @@ int main(int argc, char** argv) {
     }
     const auto materialize_start = std::chrono::steady_clock::now();
     nvtxRangePushA("expert_fault_batch");
-    auto cold_lease = runtime->acquire(demand);
+    auto cold_lease = runtime->acquire_set(demand);
     nvtxRangePop();
     const auto materialize_stop = std::chrono::steady_clock::now();
     const auto cold_runtime = runtime->snapshot();
@@ -431,7 +432,7 @@ int main(int argc, char** argv) {
                "clear warm output");
     const auto warm_start = std::chrono::steady_clock::now();
     nvtxRangePushA("warm_layer_execute");
-    auto warm_lease = runtime->acquire(demand);
+    auto warm_lease = runtime->acquire_set(demand);
     for (std::size_t route_index = 0; route_index < top_k; ++route_index) {
       warm_lease.launch(route_index, device_input, device_expert_output, 1,
                         nullptr);

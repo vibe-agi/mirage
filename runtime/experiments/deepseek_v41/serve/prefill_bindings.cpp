@@ -1,0 +1,1318 @@
+#include "prefill_bindings.hpp"
+
+#include "prefill_checkpoints.hpp"
+#include "v41_session_state.hpp"
+
+#include "model_runtime.hpp"
+#include "mirage/package_runtime.hpp"
+#include "mirage/backends/deepseek_v41_ffn/candidates_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
+#include "mirage/backends/deepseek_v41_ffn/indexer_score_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/long_context_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/prefill_engram_v41.h"
+#include "prefill_ffn_v41.cuh"
+#include "prefill_v41.hpp"
+#include "span_head.hpp"
+
+static_assert(mirage::experiments::deepseek_v41::serve::max_span_rows == MIRAGE_V41_PREFILL_SPAN_ROWS,
+              "the driver's span rows differ from V6's route-poll rows");
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <iostream>
+#include <ostream>
+#include <span>
+#include <stdexcept>
+#include <streambuf>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+extern "C" cudaError_t mirage_v41_bindings_embed_rows(const long long* tokens, int rows, const void* table,
+                                                      long long vocab_begin, long long vocab_rows, void* out,
+                                                      cudaStream_t stream);
+extern "C" cudaError_t mirage_v41_bindings_expand_rows(const void* in, int rows, void* hc, float* pre,
+                                                       cudaStream_t stream);
+
+namespace mirage::experiments::deepseek_v41::serve {
+
+namespace {
+
+namespace model = mirage::model_runtime_candidate;
+namespace native = mirage::backends::deepseek_v41_ffn;
+namespace v4st = mirage::experiments::deepseek_v4_state;
+
+constexpr std::uint32_t layer_count = 40;
+constexpr std::size_t hidden = 5120;
+constexpr std::size_t vocab = 129280;
+constexpr std::uint64_t vocab_half = 64640;
+constexpr std::size_t engram_elements = 24 * 256;      // BF16 row elements per token (6144)
+constexpr std::size_t engram_raw_bytes = 24 * (256 + 8);  // e4m3 weight + ue8m0 scale per token
+constexpr int wave_pairs = 16384;                      // V6 max_wave_pairs (V6 default)
+
+void check(bool ok, const std::string& what) {
+  if (!ok) throw std::runtime_error("V4.1 prefill binding: " + what);
+}
+void cu(CUresult status, const char* what) {
+  if (status != CUDA_SUCCESS)
+    throw std::runtime_error(std::string("V4.1 prefill binding: ") + what + " (CUDA driver error " +
+                             std::to_string(static_cast<int>(status)) + ")");
+}
+void rt(cudaError_t status, const char* what) {
+  if (status != cudaSuccess)
+    throw std::runtime_error(std::string("V4.1 prefill binding: ") + what + ": " + cudaGetErrorString(status));
+}
+
+int ratio_of(std::uint32_t layer) { return layer < 2 ? 0 : layer < 20 ? 2 : 1; }
+bool kv_source(std::uint32_t layer) { return layer == 2 || layer == 8 || layer == 14 || layer == 20; }
+bool index_source(std::uint32_t layer) {
+  return kv_source(layer) || layer == 24 || layer == 28 || layer == 32 || layer == 36;
+}
+std::uint32_t kv_source_of(std::uint32_t layer) {
+  std::uint32_t source = 0;
+  for (const std::uint32_t item : {2U, 8U, 14U, 20U})
+    if (item <= layer) source = item;
+  return source;
+}
+
+// ---- TP2 collective over the harness's C hooks ------------------------------
+class HookCollective final : public CollectivePort {
+ public:
+  HookCollective(const CollectiveHooks& hooks, std::uint32_t rank, CUstream stream)
+      : hooks_(hooks), rank_(rank), stream_(stream) {
+    check(hooks_.all_reduce_bf16 && hooks_.all_reduce_fp32 && hooks_.all_gather_fp32 && rank_ < 2,
+          "collective hooks are missing");
+  }
+  [[nodiscard]] std::uint32_t rank() const override { return rank_; }
+  [[nodiscard]] std::uint32_t world() const override { return 2; }
+  void all_reduce_fp32(void* data, std::size_t count) override {
+    reduce(hooks_.all_reduce_fp32, data, count, 4, "FP32 all-reduce");
+  }
+  void all_reduce_bf16(void* data, std::size_t count) override {
+    reduce(hooks_.all_reduce_bf16, data, count, 2, "BF16 all-reduce");
+  }
+  // In place: this rank's part at data + rank * bytes; afterwards both parts
+  // on both ranks. The FP32 hook only copies words, so any 4-byte data (the
+  // S5 int32 top-k lists) arrives byte for byte.
+  void all_gather(void* data, std::size_t bytes) override {
+    check(bytes % 4 == 0 && (hooks_.max_words == 0 || bytes / 4 <= hooks_.max_words),
+          "all-gather exceeds the collective's capacity");
+    if (bytes == 0) return;
+    auto* output = static_cast<unsigned char*>(data);
+    check(hooks_.all_gather_fp32(hooks_.opaque, output + rank_ * bytes, output, bytes / 4, stream_),
+          "TP2 all-gather failed");
+  }
+  void abort() noexcept override {
+    if (!hooks_.abort) return;
+    try {
+      hooks_.abort();
+    } catch (...) {
+    }
+  }
+
+ private:
+  // Element-wise sums split exactly; both ranks split identically (equal
+  // counts). `max_words` bounds the element count of one call for every kind:
+  // LoopbackCollective rejects count > capacity_words for BF16 too.
+  void reduce(bool (*function)(void*, const void*, void*, std::size_t, void*) noexcept, void* data,
+              std::size_t count, std::size_t element, const char* what) {
+    if (count == 0) return;
+    const std::size_t step = hooks_.max_words ? hooks_.max_words : count;
+    auto* bytes = static_cast<unsigned char*>(data);
+    for (std::size_t at = 0; at < count; at += step) {
+      auto* piece = bytes + at * element;
+      check(function(hooks_.opaque, piece, piece, std::min(step, count - at), stream_),
+            std::string("TP2 ") + what + " failed");
+    }
+  }
+
+  CollectiveHooks hooks_;
+  std::uint32_t rank_;
+  CUstream stream_;
+};
+
+// V5's collective hooks: the port's collective (its stream is the port's).
+bool attention_reduce(void* opaque, void* data, std::size_t count, int dtype, cudaStream_t) {
+  try {
+    auto& collective = *static_cast<CollectivePort*>(opaque);
+    if (dtype == 0)
+      collective.all_reduce_bf16(data, count);
+    else
+      collective.all_reduce_fp32(data, count);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+// S5 query split: in place, rank r's part at data + r * part_bytes (its owned
+// rows' int32 top-k lists); afterwards both parts on both ranks, byte-exact.
+bool attention_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream_t) {
+  try {
+    static_cast<CollectivePort*>(opaque)->all_gather(data, part_bytes);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+// ---- Resident views and session state by id ----------------------------------
+class Views final {
+ public:
+  Views(const model::ModelRuntime& runtime, model::ModelSession& session, std::uint32_t rank)
+      : runtime_(runtime), rank_(rank) {
+    for (std::size_t index = 0; index < session.state_count(); ++index)
+      states_.emplace(session.state_id(index), session.state(index));
+  }
+  // A Resident view of exactly `bytes` bytes (0: any size).
+  [[nodiscard]] const void* resident(const std::string& id, std::size_t bytes) const {
+    const auto view = runtime_.resident_view(id);
+    check(view.device != nullptr && (bytes == 0 || view.bytes == bytes),
+          "Resident view " + id + " differs (" + std::to_string(view.bytes) + " B, expected " +
+              std::to_string(bytes) + ")");
+    return view.device;
+  }
+  [[nodiscard]] model::BufferView resident_view(const std::string& id) const { return runtime_.resident_view(id); }
+  // "resident.layers.<index>.<name>"
+  [[nodiscard]] const void* layer(std::uint32_t index, const std::string& name, std::size_t bytes) const {
+    return resident("resident.layers." + std::to_string(index) + "." + name, bytes);
+  }
+  // This rank's half ("resident.layers.<index>.<name>.rank<r>").
+  [[nodiscard]] const void* local(std::uint32_t index, const std::string& name, std::size_t bytes) const {
+    return layer(index, name + ".rank" + std::to_string(rank_), bytes);
+  }
+  [[nodiscard]] const model::BufferView* state(const std::string& id) const {
+    const auto found = states_.find(id);
+    return found == states_.end() || found->second.device == nullptr ? nullptr : &found->second;
+  }
+  [[nodiscard]] const model::BufferView& required_state(const std::string& id) const {
+    const auto* view = state(id);
+    check(view != nullptr, "session state " + id + " is missing");
+    return *view;
+  }
+
+ private:
+  const model::ModelRuntime& runtime_;
+  std::uint32_t rank_;
+  std::map<std::string, model::BufferView> states_;
+};
+
+// ---- the ModelPort of one rank -------------------------------------------------
+class V41Model final : public ModelPort {
+ public:
+  V41Model(const PrefillGateInputs& inputs, model::ModelSession& session, const PrefillConfig& config,
+           const WorkspaceModel& workspace_model, CUstream stream)
+      : session_(session),
+        rank_(inputs.rank),
+        stream_(stream),
+        config_(config),
+        layout_(chunk_layout(config, workspace_model)) {
+    check(config_.layers == layer_count && config_.super_chunk_rows <= MIRAGE_V41_PREFILL_MAX_ROWS &&
+              config_.sub_chunk_rows <= config_.super_chunk_rows,
+          "prefill configuration differs from V4.1's");
+    const Views views(*inputs.runtime, session_, rank_);
+    bind_layers(views);
+    embed_table_ = views.resident("resident.embed.weight.rank" + std::to_string(rank_), vocab_half * hidden * 2);
+    token_map_.resize(vocab);
+    const auto map_view = views.resident_view("resident.engram.token_map");
+    check(map_view.bytes == vocab * sizeof(std::int32_t), "resident.engram.token_map differs");
+    cu(cuMemcpyDtoH(token_map_.data(), reinterpret_cast<CUdeviceptr>(map_view.device), map_view.bytes),
+       "token map download failed");
+    if (const auto* cache = views.state("state.engram.token_cache")) {
+      check(cache->bytes >= config_.max_positions * sizeof(std::int64_t), "state.engram.token_cache differs");
+      token_cache_ = static_cast<std::int64_t*>(cache->device);
+    }
+    allocate();
+    create_modules(inputs);
+    // V3's span head (§8.1 (B)/(C)): final rows, the w-row LM head over this
+    // rank's BF16 vocab half, one all-gather with the ranks' valid rows.
+    span_head_ = std::make_unique<SpanHeadStage>(
+        attention_module_, views.resident("resident.norm.weight", hidden * 2),
+        views.resident("resident.head.weight.rank" + std::to_string(rank_), vocab_half * hidden * 2), rank_,
+        stream_);
+  }
+
+  ~V41Model() override {
+    if (stream_) static_cast<void>(cuStreamSynchronize(stream_));
+    for (auto* event : fences_)
+      if (event) static_cast<void>(cuEventDestroy(event));
+    if (engram_staged_) static_cast<void>(cuEventDestroy(engram_staged_));
+    if (ffn_) mirage_v41_prefill_ffn_destroy(ffn_);
+    if (attention_module_) mirage_v41_prefill_destroy(attention_module_);
+    if (engram_module_) mirage_v41_prefill_engram_destroy(engram_module_);
+    for (auto* host : {static_cast<void*>(pinned_tokens_), static_cast<void*>(pinned_cache_),
+                       static_cast<void*>(pinned_engram_)})
+      if (host) static_cast<void>(cuMemFreeHost(host));
+    if (tokens_device_) static_cast<void>(cuMemFree(tokens_device_));
+    if (journal_) static_cast<void>(cuMemFree(journal_));
+    if (workspace_) static_cast<void>(cuMemFree(workspace_));
+  }
+  V41Model(const V41Model&) = delete;
+  V41Model& operator=(const V41Model&) = delete;
+
+  // ---- ModelPort ----
+  void engram_prefetch(std::uint64_t position, std::span<const std::int64_t> tokens) override {
+    check(tokens.size() <= config_.super_chunk_rows && position + tokens.size() <= config_.max_positions,
+          "request exceeds the binding's token staging");
+    // The session's n-gram token cache holds compressed ids (token_map[id]), as
+    // the decode's engram.hash node writes them.
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+      check(tokens[index] >= 0 && static_cast<std::size_t>(tokens[index]) < vocab, "token outside the vocabulary");
+      pinned_cache_[index] = token_map_[static_cast<std::size_t>(tokens[index])];
+      tokens32_[index] = static_cast<std::int32_t>(tokens[index]);
+    }
+    std::array<std::int64_t, 3> context{};
+    const auto look_back = static_cast<std::size_t>(std::min<std::uint64_t>(position, 3));
+    if (token_cache_ != nullptr && look_back != 0) {
+      cu(cuStreamSynchronize(stream_), "prefill stream failed");
+      cu(cuMemcpyDtoH(context.data(), reinterpret_cast<CUdeviceptr>(token_cache_ + (position - look_back)),
+                      look_back * sizeof(std::int64_t)),
+         "token-cache look-back download failed");
+    }
+    if (token_cache_ != nullptr && !tokens.empty())
+      cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(token_cache_ + position), pinned_cache_,
+                           tokens.size() * sizeof(std::int64_t), stream_),
+         "token-cache upload failed");
+    if (service_ == nullptr) return;  // rank 1 adds +0 to the rows
+    std::string reason;
+    const std::span<const std::int32_t> ids(tokens32_.data(), tokens.size());
+    const bool ok = token_cache_ != nullptr
+                        ? service_->submit_compressed(position, std::span<const std::int64_t>(context).first(look_back),
+                                                      ids, &reason)
+                        : service_->submit(position, {}, ids, &reason);
+    check(ok, "Engram submit failed: " + reason);
+  }
+
+  void begin_chunk(RowInterval rows) override {
+    check(rows.size() >= 1 && rows.size() <= config_.super_chunk_rows, "super-chunk exceeds the workspace");
+    chunk_ = rows;
+    journaling_ = verify_armed_;  // only the verify span begin_verify announced
+    verify_armed_ = false;
+    check(!journaling_ || (rows.begin == verify_position_ && rows.size() == verify_rows_), "verify span rows differ");
+  }
+
+  // The decode's embedding node for many rows: this rank's vocab-half row or
+  // +0, the BF16 all-reduce, four identical HC copies and pre {1, 0, 0, 0}.
+  void embed(RowInterval rows, std::span<const std::int64_t> tokens, CollectivePort& collective) override {
+    const auto count = rows.size();
+    check(rows.begin == chunk_.begin && rows.end == chunk_.end && tokens.size() == count, "embedding rows differ");
+    std::copy(tokens.begin(), tokens.end(), pinned_tokens_);
+    cu(cuMemcpyHtoDAsync(tokens_device_, pinned_tokens_, count * sizeof(std::int64_t), stream_),
+       "token upload failed");
+    auto* scratch = array(layout_.ffn_input, 0);  // free until layer 0's attention writes it
+    rt(mirage_v41_bindings_embed_rows(reinterpret_cast<const long long*>(tokens_device_), static_cast<int>(count),
+                                      embed_table_, static_cast<long long>(rank_ * vocab_half),
+                                      static_cast<long long>(vocab_half), scratch, stream_),
+       "embedding launch failed");
+    collective.all_reduce_bf16(scratch, count * hidden);
+    rt(mirage_v41_bindings_expand_rows(scratch, static_cast<int>(count), array(layout_.hc, 0),
+                                       static_cast<float*>(array(layout_.pre, 0)), stream_),
+       "embedding expand failed");
+  }
+
+  void engram(std::uint32_t layer, RowInterval rows, CollectivePort& collective) override {
+    check(layer == 1 || layer == 14, "Engram at a layer without Engram");
+    const auto table = layer == 1 ? 0 : 1;
+    const auto count = rows.size();
+    check(count >= 1 && count <= config_.sub_chunk_rows && rows.begin >= chunk_.begin && rows.end <= chunk_.end,
+          "Engram rows differ");
+    auto* phase = static_cast<std::byte*>(array_base(layout_.phase));
+    void* table_rows = phase + engram_rows_at_;
+    if (service_ != nullptr) {
+      // The single pinned staging must not be refilled before its last upload
+      // landed (an event after that upload, not a stream synchronize: the
+      // fill's reads overlap the queued GPU work).
+      if (engram_staged_pending_) cu(cuEventSynchronize(engram_staged_), "Engram staging upload failed");
+      std::string reason;
+      check(service_->fill(table, rows.begin, count, pinned_engram_, pinned_engram_ + count * engram_elements,
+                           &reason),
+            "Engram fill failed: " + reason);
+      service_->release(table, rows.end);
+      cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(phase + engram_staging_at_), pinned_engram_,
+                           count * engram_raw_bytes, stream_),
+         "Engram staging upload failed");
+      cu(cuEventRecord(engram_staged_, stream_), "Engram staging event failed");
+      engram_staged_pending_ = true;
+      rt(mirage_v41_prefill_engram_rows(engram_module_, phase + engram_staging_at_,
+                                        phase + engram_staging_at_ + count * engram_elements, static_cast<int>(count),
+                                        table_rows, stream_),
+         "Engram rows failed");
+    } else {
+      cu(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(table_rows), 0, count * engram_elements * 2, stream_),
+         "Engram +0 rows failed");
+    }
+    collective.all_reduce_bf16(table_rows, count * engram_elements);
+    auto args = engram_[static_cast<std::size_t>(table)];
+    args.rows = static_cast<int>(count);
+    args.table_rows = table_rows;
+    args.hc = array(layout_.hc, rows.begin - chunk_.begin);
+    args.workspace = phase + engram_workspace_at_;
+    args.workspace_bytes = engram_workspace_bytes_;
+    rt(mirage_v41_prefill_engram_gate(engram_module_, &args, stream_), "Engram gate failed");
+  }
+
+  void attention(std::uint32_t layer, const AttentionSpan& span, CollectivePort& collective) override {
+    check(layer < layer_count && span.begin >= chunk_.begin && span.end <= chunk_.end && span.begin < span.end,
+          "attention span differs");
+    auto args = attention_[layer];
+    const auto row = span.begin - chunk_.begin;
+    args.position = static_cast<int>(span.begin);
+    args.rows = static_cast<int>(span.end - span.begin);
+    args.project_rows = static_cast<int>(span.window - span.begin);
+    args.window_end = static_cast<int>(span.full - span.begin);
+    args.hc = array(layout_.hc, row);
+    args.pre = static_cast<float*>(array(layout_.pre, row));
+    args.ffn_input = array(layout_.ffn_input, row);
+    args.ffn_fp8 = nullptr;  // V6 quantizes the FFN input itself
+    args.ffn_scale = nullptr;
+    args.ffn_post = static_cast<float*>(array(layout_.ffn_post, row));
+    args.ffn_comb = static_cast<float*>(array(layout_.ffn_comb, row));
+    args.lists = static_cast<int*>(array(layout_.topk_lists, row));
+    args.candidates = static_cast<int*>(array(layout_.candidates, row));
+    args.workspace = array_base(layout_.phase);
+    args.workspace_bytes = layout_.phase_bytes;
+    args.all_reduce = attention_reduce;  // WO-B partials
+    args.all_gather = attention_gather;  // S5: the owned rows' top-k lists
+    args.collective = &collective;
+    args.indexer = &indexer_;
+    if (journaling_) {
+      // V5 v5c: the call first saves what the span overwrites; the same args
+      // roll it back in rollback_verify.
+      check(span.begin == chunk_.begin && span.end == chunk_.end, "a verify span is one attention call per layer");
+      args.journal = reinterpret_cast<void*>(journal_ + journal_at_[layer]);
+      args.journal_bytes = journal_bytes_[layer];
+      verify_args_[layer] = args;
+    }
+    rt(mirage_v41_prefill_attention(attention_module_, &args, stream_), "V5 attention failed");
+  }
+
+  void route(std::uint32_t layer, std::span<const RowInterval> rows, std::span<std::uint32_t> counts) override {
+    check(layer < layer_count && rows.size() <= intervals_.size() && counts.size() == MIRAGE_V41_PREFILL_OWNED,
+          "FFN rows differ");
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+      check(rows[index].begin >= chunk_.begin && rows[index].end <= chunk_.end, "FFN rows outside the super-chunk");
+      intervals_[index] = {static_cast<std::int32_t>(rows[index].begin - chunk_.begin),
+                           static_cast<std::int32_t>(rows[index].end - chunk_.begin)};
+    }
+    rt(mirage_v41_prefill_ffn_route(ffn_, &ffn_weights_[layer], array(layout_.ffn_input, 0), intervals_.data(),
+                                    static_cast<int>(rows.size()), counts.data(), stream_),
+       "V6 route failed");
+  }
+
+  // Small-span Router (V6 route_async + route_poll): the counts and the
+  // [rows][6] ids come through the mapped publication; the host spins on the
+  // flag (no stream synchronize, no D2H copies).
+  void route_span(std::uint32_t layer, RowInterval rows, std::span<std::uint32_t> counts,
+                  std::span<std::int32_t> ids) override {
+    check(layer < layer_count && rows.begin == chunk_.begin && rows.end == chunk_.end &&
+              rows.size() <= MIRAGE_V41_PREFILL_SPAN_ROWS && counts.size() == MIRAGE_V41_PREFILL_OWNED &&
+              ids.size() == rows.size() * 6,
+          "span route rows differ");
+    intervals_[0] = {0, static_cast<std::int32_t>(rows.size())};
+    rt(mirage_v41_prefill_ffn_route_async(ffn_, &ffn_weights_[layer], array(layout_.ffn_input, 0), intervals_.data(),
+                                          1, stream_),
+       "V6 route_async failed");
+    int ready = 0;
+    for (;;) {
+      rt(mirage_v41_prefill_ffn_route_poll(ffn_, counts.data(), ids.data(), &ready), "V6 route_poll failed");
+      if (ready) return;
+      std::this_thread::yield();
+    }
+  }
+
+  // Verify spans: V5's per-layer journal (armed here, written by the span's
+  // attention calls) and the span's Engram token-cache entries.
+  void begin_verify(std::uint64_t position, std::size_t rows) override {
+    check(rows >= 1 && rows <= max_span_rows && position + rows <= config_.max_positions, "verify span differs");
+    verify_armed_ = true;
+    verify_position_ = position;
+    verify_rows_ = rows;
+    if (token_cache_ != nullptr)
+      cu(cuMemcpyDtoDAsync(token_cache_save_, reinterpret_cast<CUdeviceptr>(token_cache_ + position),
+                           rows * sizeof(std::int64_t), stream_),
+         "token-cache save failed");
+  }
+  void rollback_verify(std::size_t accepted) override {
+    check(journaling_ && accepted >= 1 && accepted <= verify_rows_, "rollback without a journaled verify span");
+    for (std::uint32_t layer = 0; layer < layer_count; ++layer)
+      rt(mirage_v41_prefill_journal_restore(&verify_args_[layer], static_cast<int>(accepted), stream_),
+         "V5 journal restore failed");
+    if (token_cache_ != nullptr && accepted < verify_rows_)
+      cu(cuMemcpyDtoDAsync(reinterpret_cast<CUdeviceptr>(token_cache_ + verify_position_ + accepted),
+                           token_cache_save_ + accepted * sizeof(std::int64_t),
+                           (verify_rows_ - accepted) * sizeof(std::int64_t), stream_),
+         "token-cache restore failed");
+    journaling_ = false;
+  }
+
+  // The span's end-of-layer point: the layer's Expert blocks are free for
+  // their set's release once the event passed.
+  void fence(std::uint32_t layer) override {
+    check(layer < layer_count, "fence layer differs");
+    cu(cuEventRecord(fences_[layer], stream_), "fence record failed");
+  }
+  void wait_fence(std::uint32_t layer) override {
+    check(layer < layer_count, "fence layer differs");
+    cu(cuEventSynchronize(fences_[layer]), "fence wait failed (the layer's device work failed)");
+  }
+
+  // V3 (§8.1 (B)/(C)): final_rows + the w-row LM head + the one all-gather with
+  // the ranks' valid rows. Until V3's span-head stage is linked, spans fail
+  // closed here (after their layers; the driver unwinds the sets).
+  SpanHead span_head(RowInterval rows, std::size_t valid_rows, CollectivePort& collective) override {
+    check(span_head_ != nullptr && rows.begin >= chunk_.begin && rows.end <= chunk_.end && rows.end > rows.begin,
+          "span head rows differ");
+    const auto row = rows.begin - chunk_.begin;
+    const auto result = span_head_->run(array(layout_.hc, row), static_cast<const float*>(array(layout_.pre, row)),
+                                        static_cast<std::size_t>(rows.end - rows.begin), valid_rows, collective);
+    return {result.logits, result.usable_rows, SpanHeadStage::vocab * sizeof(float)};
+  }
+
+  // Prefill lookahead (speculative only): layer + 1's Router over this layer's
+  // FFN input and rows (V6 predict: its own stream, one host wait on its Router
+  // work; valid between route() and partial(); never touches the layer's state).
+  bool predict(std::uint32_t layer, std::span<const RowInterval> rows, std::span<std::uint32_t> counts) override {
+    if (layer + 1 >= layer_count) return false;
+    check(rows.size() <= intervals_.size() && counts.size() == MIRAGE_V41_PREFILL_OWNED, "predicted rows differ");
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+      check(rows[index].begin >= chunk_.begin && rows[index].end <= chunk_.end, "predicted rows outside the chunk");
+      intervals_[index] = {static_cast<std::int32_t>(rows[index].begin - chunk_.begin),
+                           static_cast<std::int32_t>(rows[index].end - chunk_.begin)};
+    }
+    rt(mirage_v41_prefill_ffn_predict(ffn_, &ffn_weights_[layer + 1], array(layout_.ffn_input, 0), intervals_.data(),
+                                      static_cast<int>(rows.size()), counts.data()),
+       "V6 predict failed");
+    return true;
+  }
+
+  // Any order (V6 arrival-order ABI); y stays in ascending Expert id.
+  void expert(std::uint32_t, std::uint32_t expert, const void* weights) override {
+    rt(mirage_v41_prefill_ffn_expert(ffn_, expert, weights, stream_), "V6 Expert failed");
+  }
+  void launch(std::uint32_t) override { rt(mirage_v41_prefill_ffn_launch(ffn_, stream_), "V6 launch failed"); }
+
+  void combine(std::uint32_t, std::span<const RowInterval>, CollectivePort& collective) override {
+    float* y{};
+    std::size_t count{};
+    rt(mirage_v41_prefill_ffn_partial(ffn_, &y, &count, stream_), "V6 partial failed");
+    collective.all_reduce_fp32(y, count);
+    const MirageV41PrefillHc hc{array(layout_.hc, 0), static_cast<const float*>(array(layout_.ffn_post, 0)),
+                                static_cast<const float*>(array(layout_.ffn_comb, 0)), array(layout_.hc, 0)};
+    rt(mirage_v41_prefill_ffn_finish(ffn_, &hc, nullptr, stream_), "V6 finish failed");
+  }
+
+  void synchronize() override { cu(cuStreamSynchronize(stream_), "prefill stream failed"); }
+  [[nodiscard]] std::uint64_t position() const override { return session_.snapshot().position; }
+  void set_position(std::uint64_t position) override {
+    synchronize();
+    session_.set_position(position);
+  }
+  // The last prompt token as an ordinary decode step of the rank-local Plan
+  // (its collectives run through the Plugin's hooks, in the same order on both
+  // ranks); the logits are output(1), fp32 [129280] after the all-gather.
+  LogitsView decode(std::int64_t token, CollectivePort&) override {
+    synchronize();
+    step(token);
+    const auto logits = session_.output(1);
+    check(logits.device != nullptr && logits.bytes >= vocab * sizeof(float), "logits port differs");
+    return {logits.device, vocab};
+  }
+
+  // One decode step at the session position (the harness's session_step).
+  void step(std::int64_t token) {
+    const auto port = session_.input(0);
+    check(port.device != nullptr && port.bytes >= sizeof(token), "token port differs");
+    cu(cuCtxSynchronize(), "previous step failed");
+    cu(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(port.device), &token, sizeof(token)), "token upload failed");
+    cu(cuCtxSynchronize(), "token upload failed");
+    session_.run(1);
+    cu(cuCtxSynchronize(), "decode step failed");
+  }
+
+ private:
+  [[nodiscard]] void* array_base(std::uint64_t offset) const {
+    return reinterpret_cast<std::byte*>(workspace_) + offset;
+  }
+  [[nodiscard]] void* array(const ChunkArray& item, std::uint64_t row) const {
+    return reinterpret_cast<std::byte*>(workspace_) + item.offset + row * item.row_bytes;
+  }
+
+  void bind_layers(const Views& views) {
+    const auto rope = views.resident_view("resident.rope.compressed");
+    check(rope.bytes >= config_.max_positions * 32 * 2 * sizeof(float), "resident.rope.compressed is too short");
+    for (std::uint32_t layer = 0; layer < layer_count; ++layer) {
+      auto& a = attention_[layer];
+      a = MirageV41PrefillAttentionV1{};
+      a.layer = static_cast<int>(layer);
+      a.rank = static_cast<int>(rank_);  // S5: scores the full rows p with (p / 2048) % 2 == rank
+      a.hc_attn_fn = static_cast<const float*>(views.layer(layer, "hc_attn_fn", 24 * 20480 * 4));
+      a.hc_attn_scale = static_cast<const float*>(views.layer(layer, "hc_attn_scale", 3 * 4));
+      a.hc_attn_base = static_cast<const float*>(views.layer(layer, "hc_attn_base", 24 * 4));
+      a.attn_norm = views.layer(layer, "attn_norm.weight", hidden * 2);
+      a.wq_a = views.layer(layer, "attn.wq_a.weight", 1280 * hidden);
+      a.wq_a_scale = views.layer(layer, "attn.wq_a.scale", 40 * 160);
+      a.q_norm = views.layer(layer, "attn.q_norm.weight", 1280 * 2);
+      a.wkv = views.layer(layer, "attn.wkv.weight", 512 * hidden);
+      a.wkv_scale = views.layer(layer, "attn.wkv.scale", 16 * 160);
+      a.kv_norm = views.layer(layer, "attn.kv_norm.weight", 512 * 2);
+      a.rope = ratio_of(layer) > 0 ? static_cast<const float*>(rope.device) : nullptr;
+      if (kv_source(layer)) {
+        const bool pooled = ratio_of(layer) == 2;
+        a.compressor_wkv = views.layer(layer, "attn.compressor.wkv.weight", 512 * hidden * (pooled ? 4 : 2));
+        a.compressor_wgate = pooled ? views.layer(layer, "attn.compressor.wgate.weight", 512 * hidden * 4) : nullptr;
+        a.compressor_norm = views.layer(layer, "attn.compressor.norm.weight", 512 * 2);
+        a.index_wk = views.layer(layer, "attn.indexer.wk.weight", 128 * 512 * 2);
+        a.index_k_norm = views.layer(layer, "attn.indexer.k_norm.weight", 128 * 2);
+      }
+      a.hc_ffn_fn = static_cast<const float*>(views.layer(layer, "hc_ffn_fn", 24 * 20480 * 4));
+      a.hc_ffn_scale = static_cast<const float*>(views.layer(layer, "hc_ffn_scale", 3 * 4));
+      a.hc_ffn_base = static_cast<const float*>(views.layer(layer, "hc_ffn_base", 24 * 4));
+      a.ffn_norm = views.layer(layer, "ffn_norm.weight", hidden * 2);
+      a.wq_b = views.local(layer, "attn.wq_b.weight", 16384 * 1280);
+      a.wq_b_scale = views.local(layer, "attn.wq_b.scale", 512 * 40);
+      a.attn_sink = static_cast<const float*>(views.local(layer, "attn.attn_sink", 32 * 4));
+      a.wo_a = views.local(layer, "attn.wo_a.weight", 4096ULL * 4096);  // E4M3 (S5 storage)
+      a.wo_a_scale = views.local(layer, "attn.wo_a.scale", 128 * 128);
+      a.wo_b = views.local(layer, "attn.wo_b.weight", hidden * 4096);
+      a.wo_b_scale = views.local(layer, "attn.wo_b.scale", 160 * 128);
+      if (index_source(layer)) {
+        // S5 (Plan v2d): every rank holds the whole Indexer query projection,
+        // all 32 index heads in the official order, so either rank scores a
+        // row completely (fused scorer) and only the lists cross the link.
+        a.index_wq_b = views.layer(layer, "attn.indexer.wq_b.weight", 4096 * 1280);
+        a.index_wq_b_scale = views.layer(layer, "attn.indexer.wq_b.scale", 128 * 40);
+        a.weights_proj = views.layer(layer, "attn.indexer.weights_proj.weight", 32 * hidden * 2);
+      }
+      // Session state: this layer's ring; its KV source's compressed KV and
+      // index keys (own at 2/8/14/20: R-own); ratio-2 tails of 2/8/14.
+      const auto prefix = "state.layer." + std::to_string(layer) + ".";
+      const auto& window = views.required_state(prefix + "window_kv");
+      check(window.bytes == 128 * 512 * 2, prefix + "window_kv differs");
+      a.window = window.device;
+      if (ratio_of(layer) > 0) {
+        const auto source = "state.layer." + std::to_string(kv_source_of(layer)) + ".";
+        const auto& kv = views.required_state(source + "compressed_kv");
+        const auto& keys = views.required_state(source + "index_k");
+        const auto rows = kv.bytes / (512 * 2);
+        check(rows * 512 * 2 == kv.bytes && keys.bytes == rows * 128 * 2 &&
+                  rows * static_cast<std::uint64_t>(ratio_of(layer)) >= config_.max_positions,
+              source + "compressed_kv / index_k differ");
+        a.kv_cache = kv.device;
+        a.index_cache = keys.device;
+        a.capacity = static_cast<int>(rows);
+        if (kv_source(layer) && ratio_of(layer) == 2) {
+          const auto& kv_tail = views.required_state(prefix + "compressor_kv_tail");
+          const auto& score_tail = views.required_state(prefix + "compressor_score_tail");
+          check(kv_tail.bytes == 2 * 512 * 4 && score_tail.bytes == 2 * 512 * 4, prefix + "compressor tails differ");
+          a.kv_tail = static_cast<float*>(kv_tail.device);
+          a.score_tail = static_cast<float*>(score_tail.device);
+        }
+      }
+      auto& f = ffn_weights_[layer];
+      f.router_weight = views.layer(layer, "ffn.gate.weight", 384 * hidden * 2);
+      f.router_bias = static_cast<const float*>(views.layer(layer, "ffn.gate.bias", 384 * 4));
+      f.shared_w1 = views.layer(layer, "ffn.shared_experts.w1.weight", 2304 * hidden);
+      f.shared_w1_scale = views.layer(layer, "ffn.shared_experts.w1.scale", 72 * 160);
+      f.shared_w3 = views.layer(layer, "ffn.shared_experts.w3.weight", 2304 * hidden);
+      f.shared_w3_scale = views.layer(layer, "ffn.shared_experts.w3.scale", 72 * 160);
+      f.shared_w2 = views.layer(layer, "ffn.shared_experts.w2.weight", hidden * 2304);
+      f.shared_w2_scale = views.layer(layer, "ffn.shared_experts.w2.scale", 160 * 72);
+    }
+    for (std::size_t table = 0; table < 2; ++table) {
+      const std::uint32_t layer = table == 0 ? 1 : 14;
+      auto& e = engram_[table];
+      e = MirageV41PrefillEngramV1{};
+      e.wkv = views.layer(layer, "engram.wkv.weight", 25600ULL * 6144);
+      e.wkv_scale = views.layer(layer, "engram.wkv.scale", 800 * 192);
+      e.q_weight = views.layer(layer, "engram.q_weight", 4 * hidden * 2);
+      e.k_weight = views.layer(layer, "engram.k_weight", 4 * hidden * 2);
+    }
+    indexer_ = MirageV41IndexerOps{mirage_v41_indexer_scores,           mirage_v41_indexer_scores_candidates,
+                                   mirage_v41_candidate_scratch_bytes,  mirage_v41_candidate_blocks,
+                                   mirage_v41_index_topk_scratch_bytes, mirage_v41_index_topk};
+  }
+
+  // Everything request paths use, sized for the configuration's caps.
+  void allocate() {
+    CUdeviceptr base{};
+    cu(cuMemAlloc(&base, layout_.bytes), "prefill workspace allocation failed");
+    workspace_ = base;
+    cu(cuMemsetD8(base, 0, layout_.bytes), "prefill workspace initialization failed");
+    const auto rows = config_.super_chunk_rows;
+    cu(cuMemAlloc(&tokens_device_, rows * sizeof(std::int64_t)), "token buffer allocation failed");
+    void* host{};
+    cu(cuMemHostAlloc(&host, rows * sizeof(std::int64_t), 0), "pinned token staging failed");
+    pinned_tokens_ = static_cast<std::int64_t*>(host);
+    cu(cuMemHostAlloc(&host, rows * sizeof(std::int64_t), 0), "pinned token-cache staging failed");
+    pinned_cache_ = static_cast<std::int64_t*>(host);
+    tokens32_.resize(rows);
+    // Engram per span in the phase region (dead once the span's attention
+    // starts): BF16 table rows, raw device staging, then V9's gate workspace.
+    const auto span = config_.sub_chunk_rows;
+    const auto align = [](std::uint64_t value) { return (value + 255) / 256 * 256; };
+    engram_rows_at_ = 0;
+    engram_staging_at_ = align(span * engram_elements * 2);
+    engram_workspace_at_ = align(engram_staging_at_ + span * engram_raw_bytes);
+    engram_workspace_bytes_ = mirage_v41_prefill_engram_workspace(static_cast<int>(span));
+    check(engram_workspace_bytes_ != 0 && engram_workspace_at_ + engram_workspace_bytes_ <= layout_.phase_bytes,
+          "Engram buffers exceed the phase region");
+    // Verify spans: V5's journals of <= max_span_rows rows (one per layer) and
+    // the token-cache entries of the span (outside the Rule-H prefill term:
+    // ~KB per layer).
+    std::uint64_t journal_total = 0;
+    for (std::uint32_t layer = 0; layer < layer_count; ++layer) {
+      journal_bytes_[layer] = mirage_v41_prefill_journal_bytes(static_cast<int>(layer), static_cast<int>(max_span_rows));
+      check(journal_bytes_[layer] != 0, "V5 journal size differs");
+      journal_at_[layer] = journal_total;
+      journal_total = align(journal_total + journal_bytes_[layer]);
+    }
+    const auto save_at = journal_total;
+    cu(cuMemAlloc(&journal_, save_at + max_span_rows * sizeof(std::int64_t)), "verify journal allocation failed");
+    token_cache_save_ = journal_ + save_at;
+  }
+
+  void create_modules(const PrefillGateInputs& inputs) {
+    const char* reason = nullptr;
+    attention_module_ = mirage_v41_prefill_create(&reason);
+    check(attention_module_ != nullptr, std::string("V5 create failed: ") + (reason ? reason : "?"));
+    for (std::uint32_t layer = 0; layer < layer_count; ++layer)
+      check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer), static_cast<int>(config_.sub_chunk_rows)) <=
+                layout_.phase_bytes,
+            "V5 span workspace exceeds the phase region at layer " + std::to_string(layer));
+    const auto ffn_bytes = mirage_v41_prefill_ffn_workspace_bytes(static_cast<int>(config_.super_chunk_rows), wave_pairs);
+    check(ffn_bytes != 0 && ffn_bytes <= layout_.phase_bytes, "V6 FFN workspace exceeds the phase region");
+    rt(mirage_v41_prefill_ffn_create(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, static_cast<int>(rank_),
+                                     array_base(layout_.phase), layout_.phase_bytes, &ffn_),
+       "V6 create failed");
+    for (auto& event : fences_) cu(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "fence event creation failed");
+    cu(cuEventCreate(&engram_staged_, CU_EVENT_DISABLE_TIMING), "Engram staging event creation failed");
+    engram_module_ = mirage_v41_prefill_engram_create(&reason);
+    check(engram_module_ != nullptr, std::string("V9 Engram create failed: ") + (reason ? reason : "?"));
+    if (rank_ != 0) return;
+    // Rank 0 reads the rows of both tables (P1) through the one Engram row
+    // service of the process (v41_serve opens it at activation, with the NVMe
+    // pressure hook): prefill and decode share its row cache (the Rule-H
+    // engram_row_cache term) and its token sequence.
+    check(inputs.activation != nullptr && inputs.activation->engram_rows != nullptr,
+          "rank 0 needs the activation's Engram row service");
+    service_ = inputs.activation->engram_rows;
+    void* host{};
+    cu(cuMemHostAlloc(&host, config_.sub_chunk_rows * engram_raw_bytes, 0), "pinned Engram staging failed");
+    pinned_engram_ = static_cast<std::byte*>(host);
+  }
+
+  model::ModelSession& session_;
+  std::uint32_t rank_;
+  CUstream stream_;
+  PrefillConfig config_;
+  ChunkLayout layout_;
+  RowInterval chunk_{};
+  CUdeviceptr workspace_{}, tokens_device_{};
+  std::int64_t* pinned_tokens_{};
+  std::int64_t* pinned_cache_{};
+  std::byte* pinned_engram_{};
+  std::vector<std::int32_t> tokens32_, token_map_;
+  std::int64_t* token_cache_{};
+  const void* embed_table_{};
+  std::array<MirageV41PrefillAttentionV1, layer_count> attention_{};
+  std::array<MirageV41PrefillFfnWeights, layer_count> ffn_weights_{};
+  std::array<MirageV41PrefillEngramV1, 2> engram_{};
+  std::array<MirageV41RowInterval, MIRAGE_V41_PREFILL_MAX_INTERVALS> intervals_{};
+  MirageV41IndexerOps indexer_{};
+  MirageV41Prefill* attention_module_{};
+  std::unique_ptr<SpanHeadStage> span_head_;
+  MirageV41PrefillFfn* ffn_{};
+  MirageV41PrefillEngram* engram_module_{};
+  std::shared_ptr<native::EngramRowService> service_;
+  std::uint64_t engram_rows_at_{}, engram_staging_at_{}, engram_workspace_at_{}, engram_workspace_bytes_{};
+  // Small-span mode.
+  std::array<CUevent, layer_count> fences_{};
+  CUevent engram_staged_{};
+  bool engram_staged_pending_{};
+  CUdeviceptr journal_{}, token_cache_save_{};
+  std::array<std::uint64_t, layer_count> journal_at_{}, journal_bytes_{};
+  std::array<MirageV41PrefillAttentionV1, layer_count> verify_args_{};
+  std::uint64_t verify_position_{};
+  std::size_t verify_rows_{};
+  bool verify_armed_{}, journaling_{};
+};
+
+// Lease sets the span mode may hold at once: the Activation's Demand slots
+// minus the decode's own (>= 1; with 1 every acquire first waits for the
+// previous layer's fence, the ring-budget fallback).
+std::size_t span_sets(const mirage::PackageRuntime& pool) {
+  const auto slots = pool.snapshot().demand_slots;
+  return slots > 2 ? slots - 1 : 1;
+}
+
+// ---- M8 store over the session ---------------------------------------------------
+class StatePort final : public v4st::SessionPort {
+ public:
+  explicit StatePort(model::ModelSession& session) : session_(session) {}
+  [[nodiscard]] std::uint64_t position() const override { return session_.snapshot().position; }
+  [[nodiscard]] std::uint64_t max_positions() const override { return session_.snapshot().max_positions; }
+  [[nodiscard]] bool poisoned() const override { return session_.snapshot().poisoned; }
+  void set_position(std::uint64_t position) override { session_.set_position(position); }
+  void reset() override { session_.reset(); }
+  [[nodiscard]] std::vector<v4st::StateView> states() const override {
+    std::vector<v4st::StateView> views;
+    for (std::size_t index = 0; index < session_.state_count(); ++index) {
+      const auto view = session_.state(index);
+      check(view.device && view.rank >= 1 && view.shape[0] > 0, "session-state view differs");
+      views.push_back({session_.state_id(index), view.device, view.bytes, static_cast<std::size_t>(view.shape[0])});
+    }
+    return views;
+  }
+
+ private:
+  model::ModelSession& session_;
+};
+
+v4st::DeviceOps state_ops() {
+  v4st::DeviceOps ops;
+  ops.allocate = [](std::size_t bytes) {
+    const auto size = std::max<std::size_t>(bytes, 256);
+    CUdeviceptr pointer{};
+    cu(cuMemAlloc(&pointer, size), "checkpoint allocation failed");
+    cu(cuMemsetD8(pointer, 0, size), "checkpoint initialization failed");
+    return reinterpret_cast<void*>(pointer);
+  };
+  ops.release = [](void* pointer) { static_cast<void>(cuMemFree(reinterpret_cast<CUdeviceptr>(pointer))); };
+  ops.copy = [](void* to, const void* from, std::size_t bytes) {
+    cu(cuMemcpyDtoDAsync(reinterpret_cast<CUdeviceptr>(to), reinterpret_cast<CUdeviceptr>(from), bytes, nullptr),
+       "checkpoint copy failed");
+  };
+  ops.zero = [](void* to, std::size_t bytes) {
+    cu(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(to), 0, bytes, nullptr), "checkpoint zeroing failed");
+  };
+  ops.fence = [] { cu(cuCtxSynchronize(), "checkpoint synchronization failed"); };
+  return ops;
+}
+
+// ---- digests (FNV-1a over device bytes, through one pinned chunk) -------------
+class Digest final {
+ public:
+  Digest() {
+    void* host{};
+    cu(cuMemHostAlloc(&host, chunk_bytes, 0), "pinned digest staging failed");
+    staging_ = static_cast<unsigned char*>(host);
+  }
+  ~Digest() {
+    if (staging_) static_cast<void>(cuMemFreeHost(staging_));
+  }
+  Digest(const Digest&) = delete;
+  Digest& operator=(const Digest&) = delete;
+  std::uint64_t add(std::uint64_t hash, const void* device, std::size_t bytes) {
+    for (std::size_t at = 0; at < bytes; at += chunk_bytes) {
+      const auto count = std::min(chunk_bytes, bytes - at);
+      cu(cuMemcpyDtoH(staging_, reinterpret_cast<CUdeviceptr>(device) + at, count), "digest download failed");
+      for (std::size_t index = 0; index < count; ++index) {
+        hash ^= staging_[index];
+        hash *= 1099511628211ULL;
+      }
+    }
+    return hash;
+  }
+  // Greedy (lowest index on ties) and the digest of fp32 [vocab] logits.
+  std::int64_t logits(const void* device, std::size_t count, std::uint64_t* digest) {
+    check(count * sizeof(float) <= chunk_bytes, "logits exceed the digest staging");
+    cu(cuMemcpyDtoH(staging_, reinterpret_cast<CUdeviceptr>(device), count * sizeof(float)), "logits download failed");
+    const auto* values = reinterpret_cast<const float*>(staging_);
+    std::size_t best = 0;
+    for (std::size_t index = 1; index < count; ++index)
+      if (values[index] > values[best]) best = index;
+    if (digest) {
+      std::uint64_t hash = 1469598103934665603ULL;
+      for (std::size_t index = 0; index < count * sizeof(float); ++index) {
+        hash ^= staging_[index];
+        hash *= 1099511628211ULL;
+      }
+      *digest = hash;
+    }
+    return static_cast<std::int64_t>(best);
+  }
+
+ private:
+  static constexpr std::size_t chunk_bytes = 16ULL << 20;
+  unsigned char* staging_{};
+};
+
+// Whole lines to `target` under one process-wide lock: in loopback both ranks
+// are threads writing to the same std::cout, and a gate line must not
+// interleave with the other rank's.
+class LineBuffer final : public std::streambuf {
+ public:
+  explicit LineBuffer(std::ostream& target) : target_(target) {}
+  ~LineBuffer() override { flush_line(); }
+  LineBuffer(const LineBuffer&) = delete;
+  LineBuffer& operator=(const LineBuffer&) = delete;
+
+ protected:
+  int_type overflow(int_type value) override {
+    if (traits_type::eq_int_type(value, traits_type::eof())) return traits_type::not_eof(value);
+    line_.push_back(traits_type::to_char_type(value));
+    if (line_.back() == '\n') flush_line();
+    return value;
+  }
+  std::streamsize xsputn(const char* data, std::streamsize count) override {
+    for (std::streamsize index = 0; index < count; ++index) overflow(traits_type::to_int_type(data[index]));
+    return count;
+  }
+  int sync() override {
+    flush_line();
+    return 0;
+  }
+
+ private:
+  void flush_line() {
+    if (line_.empty()) return;
+    static std::mutex mutex;
+    const std::lock_guard lock(mutex);
+    target_ << line_ << std::flush;
+    line_.clear();
+  }
+  std::ostream& target_;
+  std::string line_;
+};
+
+std::uint64_t budget_term(const std::filesystem::path& manifest, const std::string& name) {
+  const auto path = manifest.parent_path() / "memory-budget.json";
+  std::ifstream input(path);
+  check(input.good(), "Rule H budget " + path.string() + " is missing");
+  const auto document = nlohmann::json::parse(input);
+  for (const auto& term : document.at("terms"))
+    if (term.at("name") == name) return term.at("bytes").get<std::uint64_t>();
+  throw std::runtime_error("V4.1 prefill binding: Rule H budget has no term " + name);
+}
+
+// MIRAGE_V41_PREFETCH_MIN_ROWS: the whole-set Expert prefetch threshold in FFN
+// rows (PrefillConfig::prefetch_min_rows, measured break-even 3,072) for
+// serving and the gate, so the store stats can tune it without a rebuild. A
+// malformed value fails closed.
+void apply_prefetch_environment(PrefillConfig& config) {
+  const char* text = std::getenv("MIRAGE_V41_PREFETCH_MIN_ROWS");
+  if (text == nullptr) return;
+  const std::string_view value(text);
+  std::uint64_t rows = 0;
+  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), rows);
+  check(!value.empty() && error == std::errc{} && end == value.data() + value.size() && rows >= 1 &&
+            rows <= (std::uint64_t{1} << 20),
+        "MIRAGE_V41_PREFETCH_MIN_ROWS must be a row count in [1, 1048576]");
+  config.prefetch_min_rows = rows;
+}
+
+// A 0/1 switch from the environment (unset: off); anything else fails closed.
+bool environment_switch(const char* name) {
+  const char* text = std::getenv(name);
+  const std::string_view value = text ? text : "";
+  check(value.empty() || value == "0" || value == "1", std::string(name) + " must be 0 or 1");
+  return value == "1";
+}
+
+// Verify spans' Expert misses: MIRAGE_V41_SPEC_FAULT=row0 (default: rows >= 1
+// resident-only) or all (every row's misses read in the layer's one set);
+// MIRAGE_V41_SPEC_FAULT_MAX=N (all only): at most N misses of rows >= 1 per
+// verify span. Never changes the bits of a usable row.
+void apply_spec_fault_environment(PrefillDriver& driver) {
+  const char* mode_text = std::getenv("MIRAGE_V41_SPEC_FAULT");
+  const std::string_view mode = mode_text ? mode_text : "";
+  check(mode.empty() || mode == "row0" || mode == "all", "MIRAGE_V41_SPEC_FAULT must be row0 or all");
+  const char* cap_text = std::getenv("MIRAGE_V41_SPEC_FAULT_MAX");
+  const std::string_view cap_value = cap_text ? cap_text : "";
+  std::size_t cap = spec_fault_unlimited;
+  if (!cap_value.empty()) {
+    check(mode == "all", "MIRAGE_V41_SPEC_FAULT_MAX needs MIRAGE_V41_SPEC_FAULT=all");
+    std::uint64_t value{};
+    const auto parsed = std::from_chars(cap_value.data(), cap_value.data() + cap_value.size(), value);
+    check(parsed.ec == std::errc{} && parsed.ptr == cap_value.data() + cap_value.size() &&
+              value < spec_fault_unlimited,
+          "MIRAGE_V41_SPEC_FAULT_MAX must be a miss count");
+    cap = static_cast<std::size_t>(value);
+  }
+  driver.set_spec_fault(mode == "all" ? SpecFault::all : SpecFault::row0, cap);
+}
+
+// MIRAGE_V41_VERIFY_BENCH (speculative decoding P0 harness, V3; design
+// docs/plans/deepseek-v41-speculative-decode.md §5): "C,C,.../W,W,.../R", e.g.
+// "0,16384,65536/1,3,5/5". Per context C (a state-only layer-major prefill of C
+// synthetic tokens; 0 = empty), at p0 = C:
+//   1. the w_max tokens as ordinary one-row decode steps, twice (the second pass is
+//      all-hit: decode admission is the Expert cache): per-step time;
+//   2. for every W: R runs of one layer-major span of W full rows at p0
+//      (decode_last = false). Every pass and every run starts from an exact rollback
+//      to p0: a SessionStates checkpoint (window rings + tails) taken after the
+//      context prefill, restored before each (reset for p0 = 0). A bare
+//      set_position(p0) is not a rollback: each pass overwrites ring slots
+//      (p0 + i) % 128, which the next pass reads as positions p0 + i - 128. Expert
+//      blocks come from the cache warmed in 1 (the span's acquire finds them
+//      resident), i.e. all-hit. Self-check: the state digests after the two
+//      stepwise passes are equal (v41_verify_bench_rewind line);
+//   3. after the W = w_max runs: the state digest (scratch excluded) equals the one
+//      after the stepwise pass (row identity of the span at mid-session p0).
+//   4. with MIRAGE_V41_VERIFY_BENCH_SPAN=1 (needs V3's span head), for W <= 8:
+//      R runs of the small-span mode (run_span, non-verify) and R verify spans
+//      rolled back to 1 row (run_span verify + rollback_span(1)); after the last
+//      non-verify W = w_max run the state digest equals the stepwise one.
+// Both ranks run it (identical collectives). One line per (C, W) on `out`.
+std::vector<std::uint64_t> bench_numbers(std::string_view text) {
+  std::vector<std::uint64_t> values;
+  while (!text.empty()) {
+    const auto comma = text.find(',');
+    const auto item = text.substr(0, comma);
+    std::uint64_t value{};
+    const auto parsed = std::from_chars(item.data(), item.data() + item.size(), value);
+    check(parsed.ec == std::errc{} && parsed.ptr == item.data() + item.size(), "MIRAGE_V41_VERIFY_BENCH differs");
+    values.push_back(value);
+    if (comma == std::string_view::npos) break;
+    text.remove_prefix(comma + 1);
+  }
+  return values;
+}
+
+}  // namespace
+
+static bool run_verify_bench(const char* spec, PrefillDriver& driver, V41Model& model, v4st::SessionStates& states,
+                      std::uint64_t max_positions, std::ostream& out) {
+  const std::string_view text(spec);
+  const auto first = text.find('/'), second = text.rfind('/');
+  check(first != std::string_view::npos && second != first, "MIRAGE_V41_VERIFY_BENCH must be \"C,../W,../R\"");
+  const auto contexts = bench_numbers(text.substr(0, first));
+  const auto widths = bench_numbers(text.substr(first + 1, second - first - 1));
+  const auto reps = bench_numbers(text.substr(second + 1));
+  check(!contexts.empty() && !widths.empty() && reps.size() == 1 && reps[0] >= 1 && reps[0] <= 100,
+        "MIRAGE_V41_VERIFY_BENCH differs");
+  const auto w_max = *std::max_element(widths.begin(), widths.end());
+  check(w_max >= 1 && w_max <= 16, "verify widths must be 1..16");
+  Digest digest;
+  const auto state_digest = [&]() -> std::uint64_t {
+    cu(cuCtxSynchronize(), "digest synchronization failed");
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const auto& region : states.regions())
+      if (region.role != v4st::Role::scratch) hash = digest.add(hash, region.device, region.bytes);
+    return hash;
+  };
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+  const auto median = [](std::vector<double> values) {
+    std::sort(values.begin(), values.end());
+    return values[values.size() / 2];
+  };
+  bool all_match = true;
+  const bool span_mode = environment_switch("MIRAGE_V41_VERIFY_BENCH_SPAN");
+  for (const auto context : contexts) {
+    check(context + w_max <= max_positions, "verify bench context exceeds the session capacity");
+    cu(cuCtxSynchronize(), "bench reset synchronization failed");
+    states.reset(0, true);
+    const auto tokens = synthetic_tokens(static_cast<std::int64_t>(4711 + context), context + w_max);
+    double prefill_ms = 0;
+    if (context != 0) {
+      const auto started = now();
+      driver.run(PrefillRequest{0, context, false, {}}, std::span<const std::int64_t>(tokens).first(context));
+      cu(cuCtxSynchronize(), "bench context prefill failed");
+      prefill_ms = ms(started, now());
+    }
+    const auto rows = std::span<const std::int64_t>(tokens).subspan(context, w_max);
+    if (context != 0) states.checkpoint(v4st::CheckpointKind::periodic);
+    const auto rewind = [&] {
+      cu(cuCtxSynchronize(), "bench rewind synchronization failed");
+      if (context == 0) states.reset(0, true);
+      else states.restore(context);
+      check(model.position() == context, "bench rewind position differs");
+    };
+    std::vector<double> step_ms;
+    std::uint64_t first_pass = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      rewind();
+      for (const auto token : rows) {
+        const auto started = now();
+        model.step(token);
+        if (pass == 1) step_ms.push_back(ms(started, now()));
+      }
+      if (pass == 0) first_pass = state_digest();
+    }
+    const auto stepwise = state_digest();
+    all_match = all_match && first_pass == stepwise;
+    out << "v41_verify_bench_rewind context=" << context << " w=" << w_max
+        << " passes_match=" << (first_pass == stepwise ? "yes" : "NO") << std::endl;
+    for (const auto w : widths) {
+      std::vector<double> span_ms;
+      for (std::uint64_t rep = 0; rep < reps[0]; ++rep) {
+        rewind();
+        const auto started = now();
+        driver.run(PrefillRequest{context, w, false, {}}, rows.first(w));
+        cu(cuCtxSynchronize(), "bench span failed");
+        span_ms.push_back(ms(started, now()));
+      }
+      std::string match = "-";
+      if (w == w_max) {
+        const bool same = state_digest() == stepwise;
+        all_match = all_match && same;
+        match = same ? "yes" : "NO";
+      }
+      out << "v41_verify_bench context=" << context << " w=" << w << " reps=" << reps[0]
+          << " span_ms_median=" << median(span_ms) << " span_ms_min=" << *std::min_element(span_ms.begin(), span_ms.end())
+          << " decode_step_ms_median=" << median(step_ms) << " span_per_row_ms=" << median(span_ms) / w
+          << " context_prefill_ms=" << prefill_ms << " state_matches_stepwise=" << match << std::endl;
+      if (!span_mode || w > max_span_rows) continue;
+      std::vector<double> small_ms, verify_ms;
+      std::size_t usable_min = w;
+      for (std::uint64_t rep = 0; rep < reps[0]; ++rep) {
+        rewind();
+        const auto started = now();
+        const auto result = driver.run_span({context, w, true}, rows.first(w));
+        verify_ms.push_back(ms(started, now()));
+        usable_min = std::min(usable_min, result.usable_rows);
+        driver.rollback_span(1);
+      }
+      for (std::uint64_t rep = 0; rep < reps[0]; ++rep) {
+        rewind();
+        const auto started = now();
+        static_cast<void>(driver.run_span({context, w, false}, rows.first(w)));
+        small_ms.push_back(ms(started, now()));
+      }
+      std::string small_match = "-";
+      if (w == w_max) {
+        const bool same = state_digest() == stepwise;
+        all_match = all_match && same;
+        small_match = same ? "yes" : "NO";
+      }
+      out << "v41_verify_bench_span context=" << context << " w=" << w << " reps=" << reps[0]
+          << " small_span_ms_median=" << median(small_ms)
+          << " small_span_ms_min=" << *std::min_element(small_ms.begin(), small_ms.end())
+          << " verify_span_ms_median=" << median(verify_ms) << " verify_usable_rows_min=" << usable_min
+          << " decode_step_ms_median=" << median(step_ms) << " state_matches_stepwise=" << small_match << std::endl;
+    }
+  }
+  out << "v41_verify_bench_result=" << (all_match ? "PASS" : "FAIL") << std::endl;
+  return all_match;
+}
+
+int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
+  check(inputs.runtime != nullptr && inputs.pool != nullptr && inputs.rank < 2, "gate inputs are missing");
+  auto session = inputs.runtime->open_session();
+  CUstream stream{};
+  cu(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "prefill stream creation failed");
+  struct StreamOwner {
+    CUstream stream;
+    ~StreamOwner() { static_cast<void>(cuStreamDestroy(stream)); }
+  } stream_owner{stream};
+
+  PrefillConfig config;
+  config.max_positions = session.snapshot().max_positions;
+  apply_prefetch_environment(config);  // the same Expert policy as serving
+  const WorkspaceModel workspace_model;
+  check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
+
+  HookCollective collective(inputs.collectives, inputs.rank, stream);
+  V41Model model(inputs, session, config, workspace_model, stream);
+  PackageStore<mirage::PackageRuntime, mirage::ExpertKey, mirage::ExpertAdmission> store(
+      *inputs.pool, MIRAGE_V41_PREFILL_EXPERTS, span_sets(*inputs.pool));
+  StatePort state_port(session);
+  v4st::Config state_config;
+  state_config.aux_positions = 0;
+  state_config.checkpoints = 16;
+  state_config.aux_checkpoints = 0;
+  state_config.interval = 0;  // the probe names every checkpoint
+  state_config.layout = mirage::experiments::deepseek_v41_state::layout_v41;
+  v4st::SessionStates states(state_port, state_ops(), state_config);
+  SessionCheckpoints checkpoints(states, config.layers);
+  PrefillDriver driver(config, model, store, collective, checkpoints, config.super_chunk_rows, 16);
+  driver.set_validate(true);
+  driver.set_overlap(environment_switch("MIRAGE_V41_PREFILL_OVERLAP"));  // lever 1, as in serving
+  driver.set_lookahead(environment_switch("MIRAGE_V41_PREFILL_LOOKAHEAD"));  // step 2, as in serving
+  apply_spec_fault_environment(driver);  // verify spans' Expert misses, as in serving
+
+  Digest digest;
+  ProbeHooks hooks;
+  hooks.reset = [&] {
+    cu(cuCtxSynchronize(), "reset synchronization failed");
+    states.reset(0, true);
+  };
+  hooks.step = [&](std::int64_t token, bool want, std::uint64_t* value) -> std::int64_t {
+    model.step(token);
+    if (!want) return -1;
+    const auto logits = session.output(1);
+    return digest.logits(logits.device, vocab, value);
+  };
+  hooks.checkpoint = [&](std::uint8_t kind) {
+    cu(cuCtxSynchronize(), "checkpoint synchronization failed");
+    states.checkpoint(static_cast<v4st::CheckpointKind>(kind));
+  };
+  // Every session-state region except per-step scratch (index_topk,
+  // candidates: rewritten partially per step, so the paths differ there).
+  hooks.state_digest = [&]() -> std::uint64_t {
+    cu(cuCtxSynchronize(), "digest synchronization failed");
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const auto& region : states.regions())
+      if (region.role != v4st::Role::scratch) hash = digest.add(hash, region.device, region.bytes);
+    return hash;
+  };
+  hooks.checkpoint_digest = [&](std::uint64_t position) -> std::uint64_t {
+    const auto* buffer = static_cast<const std::byte*>(states.checkpoint_buffer(0, position));
+    if (buffer == nullptr) return 0;
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const auto& [offset, bytes] : states.checkpoint_ranges(position)) hash = digest.add(hash, buffer + offset, bytes);
+    return hash;
+  };
+  hooks.logits = [&](const LogitsView& view, std::uint64_t* value) {
+    return digest.logits(view.data, view.count, value);
+  };
+  hooks.synchronize = [] { cu(cuCtxSynchronize(), "synchronization failed"); };
+
+  LineBuffer lines_buffer(out);
+  std::ostream lines(&lines_buffer);
+  bool passed = false;
+  if (const char* bench = std::getenv("MIRAGE_V41_VERIFY_BENCH"); bench != nullptr && *bench != '\0') {
+    driver.set_validate(false);
+    passed = run_verify_bench(bench, driver, model, states, config.max_positions, lines);
+  } else {
+    const auto cases = probe_cases_from_environment();
+    const auto modes = probe_modes_from_environment();
+    passed = run_prefill_probe(hooks, driver, cases, modes, lines);
+  }
+  lines.flush();
+  cu(cuCtxSynchronize(), "final synchronization failed");
+  return passed ? 0 : 1;
+}
+
+// ---- serving -------------------------------------------------------------------
+namespace {
+
+// The binding's prefill stream (the ModelRuntime's decode stream is separate).
+class OwnedStream final {
+ public:
+  OwnedStream() { cu(cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING), "prefill stream creation failed"); }
+  ~OwnedStream() { static_cast<void>(cuStreamDestroy(stream_)); }
+  OwnedStream(const OwnedStream&) = delete;
+  OwnedStream& operator=(const OwnedStream&) = delete;
+  [[nodiscard]] CUstream get() const noexcept { return stream_; }
+
+ private:
+  CUstream stream_{};
+};
+
+// The serving configuration: the session's capacity, the default caps, CED
+// (exact decoder-cone skipping, bit-exact per the S3 gate; MIRAGE_V41_CED=0
+// turns it off), the Expert prefetch threshold (MIRAGE_V41_PREFETCH_MIN_ROWS),
+// the workspace checked against the Package's Rule-H term before anything is
+// allocated.
+PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSession& session,
+                             const WorkspaceModel& workspace_model) {
+  PrefillConfig config;
+  config.max_positions = session.snapshot().max_positions;
+  const char* ced_env = std::getenv("MIRAGE_V41_CED");
+  const std::string_view ced = ced_env ? ced_env : "";
+  check(ced.empty() || ced == "0" || ced == "1", "MIRAGE_V41_CED must be 0 or 1");
+  config.ced = ced != "0";
+  apply_prefetch_environment(config);
+  check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
+  return config;
+}
+
+// Largest checkpoint count one run leaves behind: the periodic positions of a
+// super-chunk, the turn point and the frontend's shared-prefix points.
+constexpr std::size_t max_run_checkpoints = 32;
+
+}  // namespace
+
+struct PrefillSession::Impl final {
+  Impl(const PrefillGateInputs& inputs, model::ModelSession& session, v4st::SessionStates& states)
+      : config(serving_config(inputs, session, workspace_model)),
+        collective(inputs.collectives, inputs.rank, stream.get()),
+        port(inputs, session, config, workspace_model, stream.get()),
+        store(*checked_pool(inputs), MIRAGE_V41_PREFILL_EXPERTS, span_sets(*checked_pool(inputs))),
+        checkpoints(states, config.layers),
+        driver(config, port, store, collective, checkpoints, config.super_chunk_rows, max_run_checkpoints),
+        rank(inputs.rank) {
+    // Lever 1 (MIRAGE_V41_PREFILL_OVERLAP=1): Experts in arrival order; off by
+    // default until measured (same bits either way).
+    driver.set_overlap(environment_switch("MIRAGE_V41_PREFILL_OVERLAP"));
+    // Step 2 (MIRAGE_V41_PREFILL_LOOKAHEAD=1): speculative reads of the next
+    // on-demand layer's predicted Experts; off by default until measured.
+    driver.set_lookahead(environment_switch("MIRAGE_V41_PREFILL_LOOKAHEAD"));
+    // Verify spans' Expert misses (MIRAGE_V41_SPEC_FAULT=row0|all, default row0;
+    // MIRAGE_V41_SPEC_FAULT_MAX=N caps the misses of rows >= 1 per verify span).
+    apply_spec_fault_environment(driver);
+    // M2 phase timing (MIRAGE_V41_PREFILL_TRACE=1): serializes every phase,
+    // for measurement windows only; one report per run on stderr.
+    if (environment_switch("MIRAGE_V41_PREFILL_TRACE")) {
+      trace = std::make_unique<PrefillTrace>(config.layers);
+      driver.set_trace(trace.get());
+    }
+  }
+
+  static PackageRuntime* checked_pool(const PrefillGateInputs& inputs) {
+    check(inputs.runtime != nullptr && inputs.pool != nullptr && inputs.rank < 2, "serving inputs are missing");
+    return inputs.pool;
+  }
+
+  OwnedStream stream;
+  const WorkspaceModel workspace_model{};
+  PrefillConfig config;
+  HookCollective collective;
+  V41Model port;
+  PackageStore<mirage::PackageRuntime, mirage::ExpertKey, mirage::ExpertAdmission> store;
+  SessionCheckpoints checkpoints;
+  PrefillDriver driver;
+  std::uint32_t rank;
+  std::unique_ptr<PrefillTrace> trace;
+};
+
+PrefillSession::PrefillSession(const PrefillGateInputs& inputs, model::ModelSession& session,
+                               v4st::SessionStates& states)
+    : impl_(std::make_unique<Impl>(inputs, session, states)) {}
+
+PrefillSession::~PrefillSession() = default;
+
+PrefillResult PrefillSession::run(std::span<const std::int64_t> tokens,
+                                  std::span<const CheckpointTarget> checkpoints) {
+  check(!tokens.empty() && tokens.size() <= impl_->config.super_chunk_rows, "prefill run size differs");
+  // The decode steps before this run are on the ModelRuntime's stream.
+  cu(cuCtxSynchronize(), "decode work before the prefill failed");
+  const PrefillRequest request{impl_->port.position(), tokens.size(), false, checkpoints};
+  const auto result = impl_->driver.run(request, tokens);
+  if (impl_->trace) impl_->trace->print(std::cerr, impl_->rank, tokens.size(), result.milliseconds);
+  return result;
+}
+
+std::uint64_t PrefillSession::max_tokens() const noexcept { return impl_->config.super_chunk_rows; }
+
+bool PrefillSession::ced() const noexcept { return impl_->config.ced; }
+
+std::string PrefillSession::spec_fault() const {
+  const auto& driver = impl_->driver;
+  if (driver.spec_fault() == SpecFault::row0) return "row0";
+  if (driver.spec_fault_cap() == spec_fault_unlimited) return "all";
+  return "all spec_fault_max=" + std::to_string(driver.spec_fault_cap());
+}
+
+SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verify) {
+  check(!tokens.empty() && tokens.size() <= max_span_rows, "span size differs");
+  // The decode steps before this span are on the ModelRuntime's stream.
+  cu(cuCtxSynchronize(), "decode work before the span failed");
+  return impl_->driver.run_span(SpanRequest{impl_->port.position(), tokens.size(), verify}, tokens);
+}
+
+void PrefillSession::commit(std::size_t accepted) { impl_->driver.rollback_span(accepted); }
+
+void PrefillSession::set_route_observer(PrefillDriver::RouteObserver observer) {
+  impl_->driver.set_route_observer(std::move(observer));
+}
+
+}  // namespace mirage::experiments::deepseek_v41::serve

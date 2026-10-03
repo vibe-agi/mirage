@@ -443,6 +443,8 @@ int main(int argc, char** argv) try {
            "upload actual Router Block");
       cuda(cuMemcpyHtoD(token.value, token_bytes.data(), token_bytes.size()),
            "upload actual token ID");
+      // Pageable uploads may still be in flight; drain before the non-blocking stream runs.
+      cuda(cuCtxSynchronize(), "drain Router uploads");
       const mirage::RuntimeTensorDescriptorV1 router_inputs[]{
           {"hidden", 8192, mirage::ScalarType::bf16, 2,
            {1, 4096, 0, 0}, {4096, 1, 0, 0}},
@@ -598,6 +600,7 @@ int main(int argc, char** argv) try {
         cuda(cuMemcpyHtoD(other.value, other_bytes.data(), other_bytes.size()),
              "upload opposite owner partial");
       }
+      cuda(cuCtxSynchronize(), "drain remote partial upload");
       CUdeviceptr rank0 = owner == 0 ? partial.value : other.value;
       CUdeviceptr rank1 = owner == 0 ? other.value : partial.value;
       require(native::add_owner_partial(instance,

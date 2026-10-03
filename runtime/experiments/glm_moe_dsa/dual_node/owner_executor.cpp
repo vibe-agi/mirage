@@ -163,7 +163,7 @@ struct OwnerExecutor::Impl final {
           keys[i] = {step->layer, step->routes[i].expert_id};
         // Uses the same bounded Arena, retained FDs and integrity policy.
         // Real acquire can evict; prefetch() intentionally cannot when full.
-        auto acquired = runtime->acquire(std::span(keys).first(step->count));
+        auto acquired = runtime->acquire_set(std::span(keys).first(step->count));
         lock.lock();
         future_lease = std::move(acquired);
         future_done = true;
@@ -375,22 +375,17 @@ struct OwnerExecutor::Impl final {
            reinterpret_cast<void*>(workspace), layout.bytes, stream});
       require(status == KernelStatusV1::success, "Owner ready subset launch failed");
     };
-    struct ReadyContext { decltype(launch_ready)* enqueue; CUstream stream; } ready_context{&launch_ready, stream};
     const auto acquire_start = Clock::now();
     if (lookahead_enabled) lease.value = take_future();
     if (!lease.value.empty()) {
       // Exact matching was checked before taking the future capability. Do
       // not substitute trace IDs for Router IDs or bypass any CUDA compute.
       launch_ready(lease.value.experts());
-    } else lease.value = runtime->acquire(std::span(keys).first(routes.size()),
-        {&ready_context,
-         [](void* opaque, std::span<const LeasedExpert> ready) {
-           (*static_cast<ReadyContext*>(opaque)->enqueue)(ready);
-         },
-         [](void* opaque) noexcept {
-           if (cuStreamSynchronize(static_cast<ReadyContext*>(opaque)->stream) != CUDA_SUCCESS)
-             std::terminate();
-         }});
+    } else {
+      // Expert store v2 has no progressive acquire: the set is resident first.
+      lease.value = runtime->acquire_set(std::span(keys).first(routes.size()));
+      launch_ready(lease.value.experts());
+    }
     const auto acquired = Clock::now();
     const auto entries = lease.value.experts();
     require(entries.size() == routes.size(), "Owner Lease cardinality differs");

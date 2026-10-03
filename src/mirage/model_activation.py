@@ -43,6 +43,10 @@ class ModelActivationPool:
     slots: int
     demand_slots: int
     prewarm_blocks: int
+    # Expert store v2 (optional): streaming ring, owner filter, prewarm order.
+    stream_slots: int = 0
+    expert_id_range: tuple[int, int] | None = None
+    prewarm_profile: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -115,12 +119,13 @@ def _object(
     value: object,
     location: str,
     fields: frozenset[str],
+    optional: frozenset[str] = frozenset(),
 ) -> dict[str, object]:
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         raise MirageError(f"Model Activation {location} must be an object")
     keys = frozenset(value)
     missing = fields - keys
-    unknown = keys - fields
+    unknown = keys - fields - optional
     if missing:
         raise MirageError(
             f"Model Activation {location} is missing: {', '.join(sorted(missing))}"
@@ -250,7 +255,12 @@ def parse_model_activation_manifest(
     )
     for index, raw_value in enumerate(raw_pools):
         location = f"expert_pools[{index}]"
-        raw = _object(raw_value, location, pool_fields)
+        raw = _object(
+            raw_value,
+            location,
+            pool_fields,
+            frozenset(("stream_slots", "expert_id_range", "prewarm_profile")),
+        )
         slots = _u64(raw["slots"], f"{location}.slots", positive=True, maximum=1 << 20)
         demand_slots = _u64(
             raw["demand_slots"],
@@ -265,6 +275,22 @@ def parse_model_activation_manifest(
         )
         if demand_slots > slots or prewarm > slots:
             raise MirageError(f"Model Activation {location} slot policy is invalid")
+        stream_slots = _u64(
+            raw.get("stream_slots", 0), f"{location}.stream_slots", maximum=1 << 20
+        )
+        id_range = None
+        if "expert_id_range" in raw:
+            value = raw["expert_id_range"]
+            if (
+                not isinstance(value, list)
+                or len(value) != 2
+                or any(isinstance(item, bool) or not isinstance(item, int) for item in value)
+                or not 0 <= value[0] < value[1] <= 1 << 32
+            ):
+                raise MirageError(
+                    f"Model Activation {location}.expert_id_range must be [begin, end)"
+                )
+            id_range = (value[0], value[1])
         pools.append(
             ModelActivationPool(
                 pool_id=_string(raw["pool_id"], f"{location}.pool_id"),
@@ -275,6 +301,13 @@ def parse_model_activation_manifest(
                 slots=slots,
                 demand_slots=demand_slots,
                 prewarm_blocks=prewarm,
+                stream_slots=stream_slots,
+                expert_id_range=id_range,
+                prewarm_profile=(
+                    _local_path(raw["prewarm_profile"], f"{location}.prewarm_profile", base)
+                    if "prewarm_profile" in raw
+                    else None
+                ),
             )
         )
     if len({pool.pool_id for pool in pools}) != len(pools):
@@ -417,14 +450,15 @@ def validate_model_activation(
             raise MirageError(
                 f"Model Activation pool {policy.pool_id} cannot fit one Top-K demand"
             )
-        if policy.slots > contract.expert_block_count:
+        if max(policy.slots, policy.stream_slots) > contract.expert_block_count:
             raise MirageError(
                 f"Model Activation pool {policy.pool_id} has excess Arena slots"
             )
+        # One Arena: LRU cache slots plus the streaming ring.
         arena_bytes = _checked_add(
             arena_bytes,
             _checked_product(
-                policy.slots,
+                policy.slots + policy.stream_slots,
                 contract.arena_slot_bytes,
                 f"pool {policy.pool_id} Arena bytes",
             ),
@@ -432,7 +466,7 @@ def validate_model_activation(
         )
         required_queue_depth = max(
             required_queue_depth,
-            min(policy.slots, contract.expert_block_count),
+            min(policy.slots + policy.stream_slots, 1 << 16),
         )
     if manifest.io.queue_depth < required_queue_depth:
         raise MirageError("Model Activation I/O queue cannot cover one demand wave")

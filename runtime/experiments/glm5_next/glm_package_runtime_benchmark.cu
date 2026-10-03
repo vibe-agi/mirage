@@ -81,7 +81,7 @@ Sample measure(mirage::PackageRuntime& runtime,
     throw std::runtime_error("clock_gettime start failed");
   }
   const auto started = std::chrono::steady_clock::now();
-  auto lease = runtime.acquire(demand);
+  auto lease = runtime.acquire_set(demand);
   const auto stopped = std::chrono::steady_clock::now();
   if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_stop) != 0) {
     throw std::runtime_error("clock_gettime stop failed");
@@ -208,6 +208,7 @@ int main(int argc, char** argv) {
       for (std::size_t round = 0; round < rounds; ++round) {
         const auto run_sync = [&] {
           auto runtime = mirage::PackageRuntime::activate(argv[1], kernels);
+          runtime->wait_prewarm();  // keep the former synchronous-prewarm semantics
           const auto state = runtime->snapshot();
           synchronous_fixed_files = state.fixed_files;
           synchronous_fixed_buffers = state.fixed_buffers;
@@ -215,6 +216,7 @@ int main(int argc, char** argv) {
         };
         const auto run_uring = [&] {
           auto runtime = mirage::PackageRuntime::activate(argv[2], kernels);
+          runtime->wait_prewarm();
           const auto state = runtime->snapshot();
           io_uring_fixed_files = state.fixed_files;
           io_uring_fixed_buffers = state.fixed_buffers;
@@ -258,6 +260,8 @@ int main(int argc, char** argv) {
     }
     auto synchronous = mirage::PackageRuntime::activate(argv[1], kernels);
     auto io_uring = mirage::PackageRuntime::activate(argv[2], kernels);
+    synchronous->wait_prewarm();
+    io_uring->wait_prewarm();
     std::mt19937_64 random(seed);
     std::vector<std::array<std::uint32_t, top_k>> demand_sets;
     demand_sets.reserve(rounds);
@@ -267,10 +271,10 @@ int main(int argc, char** argv) {
       std::iota(previous.begin(), previous.end(), 0);
       const auto warmup = next_set(random, previous);
       {
-        auto lease = synchronous->acquire(demand_for(warmup));
+        auto lease = synchronous->acquire_set(demand_for(warmup));
       }
       {
-        auto lease = io_uring->acquire(demand_for(warmup));
+        auto lease = io_uring->acquire_set(demand_for(warmup));
       }
       previous = warmup;
       warmup_sets = 1;

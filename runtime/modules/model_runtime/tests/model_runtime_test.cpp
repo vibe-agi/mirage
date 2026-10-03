@@ -1137,6 +1137,21 @@ void require_trace(const Trace& trace) {
   }
 }
 
+// resident_view(): the Plan's Resident operand exactly as the Plugins get it
+// (image base + offset, descriptor fields); an unknown view id is rejected.
+void test_resident_view_resolves_plan_operands() {
+  Fixture fixture;
+  auto runtime = fixture.activate();
+  const auto view = runtime->resident_view("test.bias");
+  require(view.device != nullptr && view.host == nullptr && view.bytes == sizeof(std::int32_t) &&
+              view.dtype == mirage::ScalarType::int32 && view.rank == 1 && view.shape[0] == 1 &&
+              view.element_strides[0] == 1 && *static_cast<const std::int32_t*>(view.device) == 1,
+          "resident_view differs from the Plan operand");
+  require_runtime_error([&] { static_cast<void>(runtime->resident_view("test.missing")); },
+                        ModelRuntimeErrorCode::invalid_plan, "resident_view accepted an unknown view",
+                        "test.missing");
+}
+
 void test_multi_token_route_order_and_stable_unique_demand() {
   Fixture fixture;
   auto runtime = fixture.activate();
@@ -1183,6 +1198,29 @@ void test_state_only_prefix_keeps_routed_state_and_skips_output_suffix() {
               fixture.store->launches() == 4,
           "full step after state-only Prefill differs");
   require_trace(fixture.trace);
+}
+
+void test_state_only_chunk_commits_positions_after_one_prefix() {
+  Fixture fixture;
+  auto runtime = fixture.activate();
+  auto session = runtime->open_session();
+  put_inputs(session, {10, 20});
+  session.run_state_only_chunk(3);
+  const std::array prefix{10, 20, 107, 30, 40, 111};
+  require(fixture.trace.count == prefix.size() && session.snapshot().position == 3 &&
+              fixture.store->launches() == 2,
+          "chunk step did not run the one-token state-only prefix once");
+  for (std::size_t index = 0; index < prefix.size(); ++index)
+    require(fixture.trace.entries[index] == prefix[index], "chunk Plan prefix differs");
+  require_runtime_error([&] { session.run_state_only_chunk(2); },
+                        ModelRuntimeErrorCode::position_overflow,
+                        "chunk commit beyond the maximum position was admitted");
+  require(session.snapshot().position == 3 && session.snapshot().poisoned,
+          "rejected chunk changed the committed position");
+  session.reset();
+  require_runtime_error([&] { session.run_state_only_chunk(0); },
+                        ModelRuntimeErrorCode::position_overflow,
+                        "an empty chunk commit was admitted");
 }
 
 void test_state_only_rejects_cross_step_output_dependency() {
@@ -2024,12 +2062,15 @@ void test_deferred_resident_arguments_and_completion_boundaries() {
   require(get_outputs(session) == std::array<std::int32_t, 2>{22, 32},
           "deferred execution borrowed mutated arguments or returned before output");
   require_trace(fixture.trace);
-  require(fixture.platform->records() - records == 5 &&
-              fixture.platform->peak_pending_launches() == 2 &&
+  // Completions only where the host reads Router IDs and at return: a routed
+  // node's Leases are released at the next completion, so the first Expert
+  // launch stays queued behind the following Resident and Router nodes.
+  require(fixture.platform->records() - records == 3 &&
+              fixture.platform->peak_pending_launches() == 3 &&
               fixture.platform->pending_launches() == 0 &&
               !fixture.store->early_release_detected &&
               fixture.store->active_leases() == 0,
-          "Resident fences were not coalesced at Router/Lease/return boundaries");
+          "Resident fences were not coalesced at Router-read/return boundaries");
 
   session.reset();
   put_input(session, 5);
@@ -2268,6 +2309,84 @@ void test_session_exposes_admitted_position_capacity() {
           "moved session advertised an incorrect capacity");
 }
 
+// Session-state views and set_position: the caller-owned snapshot/restore
+// seam used for exact rollback (restore position-dependent bytes, then set the
+// position) and for several logical histories on one Session.
+void test_state_views_and_set_position_restore_a_snapshot() {
+  Fixture fixture;
+  auto runtime = fixture.activate();
+  auto session = runtime->open_session();
+  require(session.state_count() == 1 && session.state_id(0) == "test.state",
+          "session-state enumeration differs");
+  const auto view = session.state(0);
+  require(view.device != nullptr && view.bytes == 4 &&
+              view.dtype == mirage::ScalarType::int32 && view.rank == 1,
+          "session-state view differs");
+  require_runtime_error([&] { static_cast<void>(session.state(1)); },
+                        ModelRuntimeErrorCode::invalid_plan,
+                        "an out-of-range state ordinal was admitted");
+  require_runtime_error([&] { static_cast<void>(session.state_id(1)); },
+                        ModelRuntimeErrorCode::invalid_plan,
+                        "an out-of-range state ID ordinal was admitted");
+  auto* counter = static_cast<std::int32_t*>(view.device);
+  require(*counter == 0, "open_session did not zero the state");
+  put_input(session, 10);
+  session.run(1);
+  const auto snapshot = *counter;
+  const auto first = get_output(session);
+  put_input(session, 20);
+  session.run(1);
+  const auto second = get_output(session);
+  require(session.snapshot().position == 2 && *counter == snapshot + 1,
+          "state did not advance");
+  // Roll back to position 1: restore the bytes, then the position.
+  *counter = snapshot;
+  session.set_position(1);
+  require(session.snapshot().position == 1 && !session.snapshot().poisoned,
+          "set_position differs");
+  put_input(session, 20);
+  session.run(1);
+  require(get_output(session) == second && session.snapshot().position == 2,
+          "restored snapshot did not reproduce the step");
+  // Forward to a previously saved (position, bytes) pair works the same way.
+  *counter = 0;
+  session.set_position(0);
+  put_input(session, 10);
+  session.run(1);
+  require(get_output(session) == first, "rewound session differs from the first step");
+  session.set_position(4);
+  require_runtime_error([&] { session.set_position(5); },
+                        ModelRuntimeErrorCode::position_overflow,
+                        "set_position beyond the maximum position was admitted");
+  require(session.snapshot().position == 4 && !session.snapshot().poisoned,
+          "a rejected set_position changed the Session");
+  put_input(session, 1);
+  require_runtime_error([&] { session.run(1); }, ModelRuntimeErrorCode::position_overflow,
+                        "a step beyond the maximum position was admitted");
+  require_runtime_error([&] { session.set_position(0); },
+                        ModelRuntimeErrorCode::poisoned_session,
+                        "set_position on a poisoned Session was admitted");
+  session.reset();
+  session.set_position(1);
+  require(session.snapshot().position == 1, "set_position after reset differs");
+  candidate::ModelSession closed;
+  require(closed.state_count() == 0, "a closed Session exposed state");
+  require_runtime_error([&] { closed.set_position(0); },
+                        ModelRuntimeErrorCode::poisoned_session,
+                        "set_position on a closed Session was admitted");
+  // A prepared graph replays at the position set by the caller.
+  Fixture graph_fixture;
+  auto graph = graph_runtime(graph_fixture);
+  auto replayed = graph->open_session();
+  replayed.prepare_device_graph();
+  replayed.set_position(3);
+  put_input(replayed, 30);
+  replayed.run(1);
+  require(graph_fixture.context.observed_positions[0] == 3 &&
+              replayed.snapshot().position == 4,
+          "graph replay ignored set_position");
+}
+
 }  // namespace
 
 int main() {
@@ -2284,8 +2403,10 @@ int main() {
     test_activation_owner_and_single_native_instance();
     test_independent_native_activations_and_rejection();
     test_two_layer_cold_and_warm_lifecycle();
+    test_resident_view_resolves_plan_operands();
     test_multi_token_route_order_and_stable_unique_demand();
     test_state_only_prefix_keeps_routed_state_and_skips_output_suffix();
+    test_state_only_chunk_commits_positions_after_one_prefix();
     test_state_only_rejects_cross_step_output_dependency();
     test_multiple_opaque_expert_pools();
     test_same_contract_independent_expert_pools();
@@ -2306,6 +2427,7 @@ int main() {
     test_generic_physical_view_bounds_fail_closed();
     test_position_failure_requires_reset();
     test_session_exposes_admitted_position_capacity();
+    test_state_views_and_set_position_restore_a_snapshot();
     forbid_heap.store(false, std::memory_order_release);
     std::cout << "mirage_model_runtime_candidate_test: PASS\n";
     return EXIT_SUCCESS;

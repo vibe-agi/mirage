@@ -80,7 +80,7 @@ struct Lease {
   mirage::ExpertLeaseSet value;
   CUstream stream;
   Lease(mirage::PackageRuntime& runtime, std::span<const mirage::ExpertKey> keys, CUstream s)
-      : value(runtime.acquire(keys)), stream(s) {}
+      : value(runtime.acquire_set(keys)), stream(s) {}
   ~Lease() {
     // Even a failed primitive may have queued prior work. Do not unpin first.
     if (cuStreamSynchronize(stream) != CUDA_SUCCESS) std::terminate();

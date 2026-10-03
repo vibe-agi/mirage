@@ -52,10 +52,18 @@ struct EngramTableInput final {
   std::shared_ptr<EngramIoStats> stats;
 };
 
+class EngramRowService;  // engram_rows.hpp (module V9)
+
 struct ActivationInput final {
   void* expected_context{};
   std::shared_ptr<const void> context_owner;
   std::array<EngramTableInput, 2> engram_tables{};
+  // TP2 rank 0: the Engram row service over engram_tables (required there).
+  // The engram.hash node submits each step's tokens (CPU hashes; the reads
+  // overlap layer 0) and writes state.engram.token_cache (the look-back
+  // store); the Engram nodes fill() their staging from it. No GPU hash runs
+  // in TP2. Owned by the caller, which may share it (prefill).
+  std::shared_ptr<EngramRowService> engram_rows{};
   // Optional pinned-host diagnostic storage for [active_tokens,2,24] I64.
   void* engram_hash_trace{};
   std::array<void*, 2> engram_gate_trace{};
@@ -97,7 +105,30 @@ struct ActivationInput final {
   void* layer_hidden_trace{};
   void* layer_pre_mix_trace{};
   std::size_t layer_trace_count{};
+  // Rank-local TP2/EP2 execution (tensor_parallel_world == 2, design D1):
+  // this process is rank `tensor_parallel_rank` of the official world_size=2
+  // layout and runs only its column/row halves; the hooks below are the
+  // official collectives, enqueued on the launch stream (both ranks call them
+  // in the same order). Generic ModelRuntime never interprets them. Rank-local
+  // execution admits one token per launch and no diagnostic traces.
+  // all_gather_fp32(opaque, input, output, count, stream): output receives
+  // 2*count floats, rank r's `count` at r*count; in place when
+  // input == output + rank*count.
+  void* tensor_parallel_opaque{};
+  bool (*all_reduce_bf16)(void*, const void*, void*, std::size_t,
+                          void*) noexcept{};
+  bool (*all_reduce_fp32)(void*, const void*, void*, std::size_t,
+                          void*) noexcept{};
+  bool (*all_gather_fp32)(void*, const void*, void*, std::size_t,
+                          void*) noexcept{};
+  std::uint32_t tensor_parallel_rank{};
+  std::uint32_t tensor_parallel_world{1};
 };
+
+// Official ParallelEmbedding / ParallelHead vocabulary half per TP2 rank and
+// the EP2 routed-Expert ownership [192 * rank, 192 * rank + 192).
+inline constexpr std::uint64_t tp2_vocab_half = 64'640;
+inline constexpr std::uint32_t ep2_experts_per_rank = 192;
 
 [[nodiscard]] const ResidentKernelPluginV1& resident_plugin() noexcept;
 [[nodiscard]] const RoutedExpertKernelPluginV1& routed_plugin() noexcept;
@@ -141,5 +172,18 @@ struct RoutedOwnerAddLaunch final {
 // stream before releasing Leases or reusing buffers.
 [[nodiscard]] KernelStatusV1 add_routed_owner_partial(
     void* instance, const RoutedOwnerAddLaunch&) noexcept;
+
+// Decode lookahead Router (MIRAGE_V41_LOOKAHEAD=1 at activation; otherwise
+// always false). After a one-token Router launch of layer L at (session_id,
+// position), the Routers of layers L+1 and L+2 rank L's Router input on a side
+// stream: speculative only, the real Router's outputs are unchanged.
+// out[0..5]: layer L+1's top-6 ids in selection order; out[6..11]: L+2's; -1
+// where not computed (past the last layer, or before a layer's first Router
+// launch). Polls the side stream for at most wait_us; false when off, for
+// another launch, or not ready in time. Valid after the stream sync that
+// precedes L's routed node.
+[[nodiscard]] bool lookahead_ids(const ActivationInput* activation, std::uint64_t session_id,
+                                 std::uint64_t position, std::uint32_t layer,
+                                 std::int32_t* out, std::uint32_t wait_us) noexcept;
 
 }  // namespace mirage::backends::deepseek_v41_ffn

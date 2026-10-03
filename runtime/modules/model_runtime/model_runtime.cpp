@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -177,6 +178,13 @@ struct SessionSlot {
   EventHandle event{0};
   GraphHandle graph{0};
   MemoryRegion graph_cursor;
+  // Side forks (ModelRuntime::enable_side_forks): the side stream, its fork
+  // and join events, its workspace, and each forked node's launch on them.
+  StreamHandle side_stream{0};
+  EventHandle fork_event{0};
+  EventHandle side_event{0};
+  MemoryRegion side_workspace;
+  std::vector<ResidentLaunchV1> side_launches;
   // Node-local host metadata may be borrowed until the next observed stream
   // completion. Never recycle one node's arrays while a successor is queued.
   std::vector<ResidentLaunchV1> launches;
@@ -254,7 +262,7 @@ struct detail::ModelRuntimeState {
       const auto& slot_ptr = slots[slot_index];
       if (slot_ptr == nullptr) continue;
       auto& slot = *slot_ptr;
-      if (slot.stream != 0) platform->quiesce(slot.stream);
+      quiesce_slot(slot);
       if (slot.graph != 0) platform->destroy_graph(slot.graph);
       slot.graph = 0;
       for (const auto& store : stores) {
@@ -270,10 +278,42 @@ struct detail::ModelRuntimeState {
       auto& slot = *slot_ptr;
       if (slot.event != 0) platform->destroy_event(slot.event);
       if (slot.stream != 0) platform->destroy_stream(slot.stream);
+      if (slot.side_event != 0) platform->destroy_event(slot.side_event);
+      if (slot.fork_event != 0) platform->destroy_event(slot.fork_event);
+      if (slot.side_stream != 0) platform->destroy_stream(slot.side_stream);
+      platform->release(slot.side_workspace);
       platform->release(slot.workspace);
       platform->release(slot.mapped_arena);
       platform->release(slot.device_arena);
       platform->release(slot.graph_cursor);
+    }
+  }
+
+  // One Resident (or Router) node on the stream and workspace of `launch`.
+  void launch_resident_node(std::size_t node_index, ResidentLaunchV1& launch) {
+    const auto& source = model.plan.nodes[node_index];
+    const auto& node = nodes[node_index];
+    const auto status = node.launch_resident(
+        resident_activations[node.resident_activation].instance.get(), &launch);
+    if (status == static_cast<std::int32_t>(KernelStatusV1::invalid_launch) ||
+        status == static_cast<std::int32_t>(KernelStatusV1::incompatible_descriptor)) {
+      throw ModelRuntimeError(
+          ModelRuntimeErrorCode::unsupported_plugin,
+          "Resident Plugin rejected its compiled launch descriptor: node=" +
+              source.node_id + ", operation=" + source.operation_id +
+              ", kernel=" + source.kernel_id);
+    }
+    if (status == static_cast<std::int32_t>(KernelStatusV1::launch_failure)) {
+      throw ModelRuntimeError(
+          ModelRuntimeErrorCode::launch_failure,
+          "Resident Plugin launch failed: node=" + source.node_id +
+              ", operation=" + source.operation_id + ", kernel=" + source.kernel_id);
+    }
+    if (status != static_cast<std::int32_t>(KernelStatusV1::success)) {
+      throw ModelRuntimeError(
+          ModelRuntimeErrorCode::unsupported_plugin,
+          "Resident Plugin returned an unknown launch status: node=" + source.node_id +
+              ", operation=" + source.operation_id + ", kernel=" + source.kernel_id);
     }
   }
 
@@ -282,6 +322,15 @@ struct detail::ModelRuntimeState {
                   std::size_t node_limit) {
     auto* state = this;
     bool pending_resident = false;
+    // A dispatched routed node's Leases stay held until the stream's next
+    // completion (the next routed node's route read, or the end of run()):
+    // the following Resident nodes are enqueued while its Experts still run,
+    // and the release still follows the completion of every launch that
+    // uses them. A failed step releases all demands after quiescing.
+    ExpertStorePort* pending_release = nullptr;
+    // A node launched early on the side stream; the session stream waits for
+    // it when the loop reaches the node's own position.
+    std::size_t forked = no_index;
     for (std::size_t node_index = 0; node_index < node_limit;
          ++node_index) {
       if (state->shutting_down.load(std::memory_order_acquire)) {
@@ -292,6 +341,12 @@ struct detail::ModelRuntimeState {
         throw ModelRuntimeError(ModelRuntimeErrorCode::cancelled,
                                 "ModelSession stopped before the next Plan node");
       }
+      if (node_index == forked) {
+        state->platform->stream_wait(slot.stream, slot.side_event);
+        forked = no_index;
+        pending_resident = true;
+        continue;
+      }
       const auto& source = state->model.plan.nodes[node_index];
       const auto& node = state->nodes[node_index];
       auto& launch = slot.launches[node_index];
@@ -300,39 +355,29 @@ struct detail::ModelRuntimeState {
       launch.position = position;
       launch.device_position = device_only ? slot.graph_cursor.device : nullptr;
       if (node.kind == NodeKind::resident || node.kind == NodeKind::router) {
-        const auto status = node.launch_resident(
-            state->resident_activations[node.resident_activation].instance.get(),
-            &launch);
-        if (status ==
-                static_cast<std::int32_t>(KernelStatusV1::invalid_launch) ||
-            status == static_cast<std::int32_t>(
-                          KernelStatusV1::incompatible_descriptor)) {
-          throw ModelRuntimeError(
-              ModelRuntimeErrorCode::unsupported_plugin,
-              "Resident Plugin rejected its compiled launch descriptor: node=" +
-                  source.node_id + ", operation=" + source.operation_id +
-                  ", kernel=" + source.kernel_id);
-        }
-        if (status ==
-            static_cast<std::int32_t>(KernelStatusV1::launch_failure)) {
-          throw ModelRuntimeError(
-              ModelRuntimeErrorCode::launch_failure,
-              "Resident Plugin launch failed: node=" + source.node_id +
-                  ", operation=" + source.operation_id +
-                  ", kernel=" + source.kernel_id);
-        }
-        if (status != static_cast<std::int32_t>(KernelStatusV1::success)) {
-          throw ModelRuntimeError(
-              ModelRuntimeErrorCode::unsupported_plugin,
-              "Resident Plugin returned an unknown launch status: node=" +
-                  source.node_id + ", operation=" + source.operation_id +
-                  ", kernel=" + source.kernel_id);
-        }
+        state->launch_resident_node(node_index, launch);
         // v1 Plugins enqueue only on this stream. Device buffer/workspace
         // dependencies follow stream order; the host arguments above are
         // unique to this node and survive until completion or error drain.
         pending_resident = true;
         continue;
+      }
+
+      // Side fork: the next node runs on the side stream from here (after the
+      // Router in stream order) while the host reads the Router IDs and
+      // dispatches this routed node on the session stream.
+      if (const auto side = state->fork_node.empty() ? no_index : state->fork_node[node_index];
+          side != no_index && side < node_limit && !device_only) {
+        auto& side_launch = slot.side_launches[side];
+        side_launch.tokens = tokens;
+        side_launch.session_id = slot.session_id;
+        side_launch.position = position;
+        side_launch.device_position = nullptr;
+        state->platform->record(slot.fork_event, slot.stream);
+        state->platform->stream_wait(slot.side_stream, slot.fork_event);
+        state->launch_resident_node(side, side_launch);
+        state->platform->record(slot.side_event, slot.side_stream);
+        forked = side;
       }
 
       // Real Router IDs are the first host consumer of the queued region.
@@ -350,6 +395,10 @@ struct detail::ModelRuntimeState {
       if (pending_resident) {
         state->complete(slot);
         pending_resident = false;
+      }
+      if (pending_release != nullptr) {
+        pending_release->release(slot_index);
+        pending_release = nullptr;
       }
       const auto route_count = checked_product(domain.top_k, tokens, "demand");
       const auto* route_bytes = static_cast<const std::byte*>(
@@ -395,13 +444,25 @@ struct detail::ModelRuntimeState {
            std::span<RoutedExpertBindingV1>(slot.route_bindings.data(), route_count),
            std::span<std::size_t>(slot.expert_lookup.data(), domain.expert_count),
            source.workspace_bytes}, slot.cancelled);
-      state->complete(slot);
-      store.release(slot_index);
+      pending_resident = true;
+      pending_release = &store;
     }
 
+    if (forked != no_index) {  // defensive: a fork is always joined before return
+      state->platform->stream_wait(slot.stream, slot.side_event);
+      pending_resident = true;
+    }
     // run() itself owns the completion guarantee. A caller's eventual output
     // copy, capture hook, reset or destructor must not be required to supply it.
     if (pending_resident && !device_only) state->complete(slot);
+    if (pending_release != nullptr) pending_release->release(slot_index);
+  }
+
+  // Failure and teardown drain: the session stream and, with side forks, the
+  // side stream (a fork that failed before its join is not ordered after it).
+  void quiesce_slot(SessionSlot& slot) noexcept {
+    if (slot.side_stream != 0) platform->quiesce(slot.side_stream);
+    if (slot.stream != 0) platform->quiesce(slot.stream);
   }
 
   [[nodiscard]] void* buffer_device(SessionSlot& slot,
@@ -465,7 +526,11 @@ struct detail::ModelRuntimeState {
   std::vector<BufferLocation> locations;
   std::vector<CompiledNode> nodes;
   std::vector<ResidentActivation> resident_activations;
+  // Side forks (enable_side_forks): per routed node, the Resident node forked
+  // there (no_index: none); empty when disabled.
+  std::vector<std::size_t> fork_node;
   std::vector<std::size_t> input_buffers;
+  std::vector<std::size_t> state_buffers;
   std::size_t device_bytes{0};
   std::size_t device_alignment{1};
   std::size_t mapped_bytes{0};
@@ -832,6 +897,9 @@ void build_layout(detail::ModelRuntimeState& state) {
     if (buffer.storage == BufferStorage::input) {
       state.input_buffers.push_back(index);
     }
+    if (buffer.storage == BufferStorage::session_state) {
+      state.state_buffers.push_back(index);
+    }
   }
   for (const auto& node : plan.nodes) {
     state.workspace_bytes = std::max(state.workspace_bytes, node.workspace_bytes);
@@ -986,13 +1054,27 @@ void compile_nodes(detail::ModelRuntimeState& state, KernelRegistry& kernels) {
       const auto* binding = kernels.find_resident(source.kernel_id);
       const auto* plugin = binding == nullptr ? nullptr : &binding->plugin;
       const char* reason = nullptr;
-      if (plugin == nullptr || plugin->validate == nullptr ||
-          plugin->create == nullptr || plugin->destroy == nullptr ||
-          plugin->launch == nullptr ||
-          !plugin->validate(&compiled.descriptor, &reason)) {
+      // Name the node in every rejection: an unregistered kernel ID (a Plugin
+      // that forgot to advertise a new ID) was indistinguishable from a
+      // validate() failure and cost a debugging round trip on the DGX.
+      const auto where = ": node=" + source.node_id + ", operation=" +
+                         source.operation_id + ", kernel=" + source.kernel_id;
+      if (plugin == nullptr) {
         throw ModelRuntimeError(
             ModelRuntimeErrorCode::unsupported_plugin,
-            reason == nullptr ? "Resident Plugin rejected a Plan node" : reason);
+            "no registered Resident Plugin serves this kernel ID" + where);
+      }
+      if (plugin->validate == nullptr || plugin->create == nullptr ||
+          plugin->destroy == nullptr || plugin->launch == nullptr) {
+        throw ModelRuntimeError(
+            ModelRuntimeErrorCode::unsupported_plugin,
+            "Resident Plugin is missing a v1 entry point" + where);
+      }
+      if (!plugin->validate(&compiled.descriptor, &reason)) {
+        throw ModelRuntimeError(
+            ModelRuntimeErrorCode::unsupported_plugin,
+            (reason == nullptr ? std::string("Resident Plugin rejected a Plan node")
+                               : std::string(reason)) + where);
       }
       compiled.launch_resident = plugin->launch;
       compiled.supports_device_position = plugin->supports_device_position;
@@ -1210,7 +1292,7 @@ ModelSession ModelRuntime::open_session() {
     slot.session_id = state->next_session_id++;
     ++state->active_sessions;
   } catch (const PlatformError& error) {
-    state->platform->quiesce(slot.stream);
+    state->quiesce_slot(slot);
     state->release_all_demands(selected);
     std::lock_guard lock(state->slots_mutex);
     slot.in_use = false;
@@ -1220,7 +1302,7 @@ ModelSession ModelRuntime::open_session() {
     }
     throw ModelRuntimeError(ModelRuntimeErrorCode::launch_failure, error.what());
   } catch (...) {
-    state->platform->quiesce(slot.stream);
+    state->quiesce_slot(slot);
     state->release_all_demands(selected);
     std::lock_guard lock(state->slots_mutex);
     slot.in_use = false;
@@ -1245,6 +1327,89 @@ ModelRuntimeSnapshot ModelRuntime::snapshot() const noexcept {
       state->cancellations.load(std::memory_order_relaxed),
       state->shutting_down.load(std::memory_order_acquire),
   };
+}
+
+std::size_t ModelRuntime::enable_side_forks(const std::span<const std::string> kernel_ids) {
+  auto& state = *state_;
+  std::lock_guard lock(state.slots_mutex);
+  if (state.shutting_down.load(std::memory_order_acquire)) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::shutting_down, "ModelRuntime is shutting down");
+  }
+  if (state.next_session_id != 1 || !state.fork_node.empty()) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                            "side forks must be enabled once, before the first ModelSession");
+  }
+  if (kernel_ids.empty() || !state.platform->supports_stream_wait()) return 0;
+  const auto& plan = state.model.plan;
+  const auto shares = [](const std::vector<std::size_t>& left,
+                         std::initializer_list<const std::vector<std::size_t>*> right) {
+    for (const auto buffer : left)
+      for (const auto* values : right)
+        if (std::find(values->begin(), values->end(), buffer) != values->end()) return true;
+    return false;
+  };
+  std::vector<std::size_t> forks(plan.nodes.size(), no_index);
+  std::size_t count = 0, bytes = 0, alignment = 1;
+  for (std::size_t routed = 0; routed + 1 < plan.nodes.size(); ++routed) {
+    const auto side = routed + 1;
+    const auto& r = plan.nodes[routed];
+    const auto& s = plan.nodes[side];
+    if (state.nodes[routed].kind != NodeKind::routed_expert ||
+        state.nodes[side].kind != NodeKind::resident ||
+        std::find(kernel_ids.begin(), kernel_ids.end(), s.kernel_id) == kernel_ids.end())
+      continue;
+    // The side node runs alongside the routed node: neither may write what
+    // the other reads or writes (Plan buffers never alias in the session arena).
+    if (shares(s.outputs, {&r.inputs, &r.outputs, &r.mutable_state}) ||
+        shares(s.mutable_state, {&r.inputs, &r.outputs, &r.mutable_state}) ||
+        shares(r.outputs, {&s.inputs}) || shares(r.mutable_state, {&s.inputs}))
+      continue;
+    forks[routed] = side;
+    bytes = std::max(bytes, s.workspace_bytes);
+    alignment = std::max(alignment, s.workspace_alignment);
+    ++count;
+  }
+  if (count == 0) return 0;
+  try {
+    for (const auto& slot_ptr : state.slots) {
+      auto& slot = *slot_ptr;
+      slot.side_workspace = state.platform->allocate(MemoryKind::device, bytes, alignment);
+      validate_region(slot.side_workspace, MemoryKind::device, bytes, alignment);
+      slot.side_stream = state.platform->create_stream();
+      slot.fork_event = state.platform->create_event();
+      slot.side_event = state.platform->create_event();
+      if (slot.side_stream == 0 || slot.fork_event == 0 || slot.side_event == 0) {
+        throw ModelRuntimeError(ModelRuntimeErrorCode::resource_exhausted,
+                                "execution platform returned an invalid handle");
+      }
+      slot.side_launches = slot.launches;
+      for (const auto side : forks) {
+        if (side == no_index) continue;
+        slot.side_launches[side].workspace = slot.side_workspace.device;
+        slot.side_launches[side].stream = reinterpret_cast<void*>(slot.side_stream);
+      }
+    }
+  } catch (const PlatformError& error) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::resource_exhausted, error.what());
+  }
+  state.fork_node = std::move(forks);
+  return count;
+}
+
+BufferView ModelRuntime::resident_view(const std::string_view view_id) const {
+  const auto& plan = state_->model.plan;
+  for (const auto& operand : plan.resident_operands) {
+    if (operand.view_id != view_id) continue;
+    BufferView view{const_cast<void*>(add_bytes(state_->model.resident.device_base, operand.offset)),
+                    nullptr, operand.bytes, operand.dtype, operand.rank};
+    for (std::size_t axis = 0; axis < 4; ++axis) {
+      view.shape[axis] = operand.shape[axis];
+      view.element_strides[axis] = operand.element_strides[axis];
+    }
+    return view;
+  }
+  throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                          "Plan has no Resident view " + std::string(view_id));
 }
 
 void ModelRuntime::shutdown() noexcept {
@@ -1310,6 +1475,50 @@ BufferView ModelSession::output(const std::size_t ordinal) const {
                      state_->model.plan.output_buffers[ordinal]);
 }
 
+std::size_t ModelSession::state_count() const noexcept {
+  return state_ == nullptr ? 0 : state_->state_buffers.size();
+}
+
+BufferView ModelSession::state(const std::size_t ordinal) const {
+  if (state_ == nullptr || ordinal >= state_->state_buffers.size()) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                            "ModelSession state ordinal is invalid");
+  }
+  auto& slot = *state_->slots[slot_];
+  return buffer_view(*state_, slot, state_->state_buffers[ordinal]);
+}
+
+const std::string& ModelSession::state_id(const std::size_t ordinal) const {
+  if (state_ == nullptr || ordinal >= state_->state_buffers.size()) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                            "ModelSession state ordinal is invalid");
+  }
+  return state_->model.plan.buffers[state_->state_buffers[ordinal]].buffer_id;
+}
+
+void ModelSession::set_position(const std::uint64_t position) {
+  if (state_ == nullptr) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session,
+                            "ModelSession is closed");
+  }
+  auto state = state_;
+  auto& slot = *state->slots[slot_];
+  std::lock_guard lock(slot.mutex);
+  if (state->shutting_down.load(std::memory_order_acquire)) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::shutting_down,
+                            "ModelRuntime is shutting down");
+  }
+  if (slot.poisoned) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session,
+                            "ModelSession must be reset after failure");
+  }
+  if (position > state->model.plan.max_positions) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::position_overflow,
+                            "ModelSession position exceeds compiled limits");
+  }
+  slot.position = position;
+}
+
 void ModelSession::prepare_device_graph() {
   if (!state_) throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session, "ModelSession is closed");
   auto state = state_;
@@ -1330,7 +1539,7 @@ void ModelSession::prepare_device_graph() {
   GraphHandle graph = 0;
   const auto cleanup = [&]() noexcept {
     if (capturing) state->platform->abort_graph(slot.stream);
-    state->platform->quiesce(slot.stream);
+    state->quiesce_slot(slot);
     if (graph) state->platform->destroy_graph(graph);
     state->platform->release(slot.graph_cursor);
     slot.graph_cursor = {};
@@ -1377,13 +1586,18 @@ bool ModelSession::supports_state_only() const noexcept {
          state_->terminal_output_start < state_->nodes.size();
 }
 
-void ModelSession::run(const std::size_t tokens) { run_impl(tokens, false); }
+void ModelSession::run(const std::size_t tokens) { run_impl(tokens, false, tokens); }
 
 void ModelSession::run_state_only(const std::size_t tokens) {
-  run_impl(tokens, true);
+  run_impl(tokens, true, tokens);
 }
 
-void ModelSession::run_impl(const std::size_t tokens, const bool state_only) {
+void ModelSession::run_state_only_chunk(const std::size_t positions) {
+  run_impl(1, true, positions);
+}
+
+void ModelSession::run_impl(const std::size_t tokens, const bool state_only,
+                            const std::size_t commit) {
   if (state_ == nullptr) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session,
                             "ModelSession is closed");
@@ -1397,7 +1611,7 @@ void ModelSession::run_impl(const std::size_t tokens, const bool state_only) {
   std::lock_guard lock(slot.mutex);
 
   auto fail = [&](const ModelRuntimeErrorCode code) noexcept {
-    state->platform->quiesce(slot.stream);
+    state->quiesce_slot(slot);
     state->release_all_demands(slot_);
     slot.poisoned = true;
     state->failed_steps.fetch_add(1, std::memory_order_relaxed);
@@ -1419,8 +1633,8 @@ void ModelSession::run_impl(const std::size_t tokens, const bool state_only) {
       throw ModelRuntimeError(ModelRuntimeErrorCode::cancelled,
                               "ModelSession execution was cancelled");
     }
-    if (tokens == 0 || tokens > state->maximum_step_tokens ||
-        tokens > state->model.plan.max_positions - slot.position) {
+    if (tokens == 0 || tokens > state->maximum_step_tokens || commit < tokens ||
+        commit > state->model.plan.max_positions - slot.position) {
       throw ModelRuntimeError(ModelRuntimeErrorCode::position_overflow,
                               "ModelSession position exceeds compiled limits");
     }
@@ -1448,7 +1662,7 @@ void ModelSession::run_impl(const std::size_t tokens, const bool state_only) {
       throw ModelRuntimeError(ModelRuntimeErrorCode::cancelled,
                               "ModelSession cancelled during step completion");
     }
-    slot.position += tokens;
+    slot.position += commit;
     state->successful_steps.fetch_add(1, std::memory_order_relaxed);
   } catch (const ExpertStoreError& error) {
     const auto code = translate(error.code());
@@ -1498,7 +1712,7 @@ void ModelSession::reset() {
     throw ModelRuntimeError(ModelRuntimeErrorCode::shutting_down,
                             "ModelRuntime is shutting down");
   }
-  state->platform->quiesce(slot.stream);
+  state->quiesce_slot(slot);
   state->release_all_demands(slot_);
   slot.cancelled.store(false, std::memory_order_release);
   slot.poisoned = false;
@@ -1506,11 +1720,11 @@ void ModelSession::reset() {
   try {
     state->zero_session_state(slot);
   } catch (const PlatformError& error) {
-    state->platform->quiesce(slot.stream);
+    state->quiesce_slot(slot);
     slot.poisoned = true;
     throw ModelRuntimeError(ModelRuntimeErrorCode::launch_failure, error.what());
   } catch (...) {
-    state->platform->quiesce(slot.stream);
+    state->quiesce_slot(slot);
     slot.poisoned = true;
     throw;
   }
@@ -1536,7 +1750,7 @@ void ModelSession::close() noexcept {
   {
     std::lock_guard lock(slot.mutex);
     slot.cancelled.store(true, std::memory_order_release);
-    state->platform->quiesce(slot.stream);
+    state->quiesce_slot(slot);
     state->release_all_demands(slot_);
     if (slot.graph) state->platform->destroy_graph(slot.graph);
     slot.graph = 0;

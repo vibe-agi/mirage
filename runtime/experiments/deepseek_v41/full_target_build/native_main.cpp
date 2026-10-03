@@ -5,7 +5,6 @@
 #include "package_runtime_adapter.hpp"
 #include "runtime_test_access.hpp"
 #include "strict_json.hpp"
-#include "token_backend_service.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
 #include "../dual_node/cluster_store.hpp"
 
@@ -25,7 +24,9 @@
 #include <iostream>
 #include <memory>
 #include <limits>
+#include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,10 +37,115 @@ namespace model = mirage::model_runtime_candidate;
 namespace gpu = mirage::model_runtime_candidate::cuda;
 namespace native = mirage::backends::deepseek_v41_ffn;
 namespace gen = mirage::experiments::full_target_runtime;
-namespace service = mirage::model_service;
 namespace dual = mirage::experiments::deepseek_v41::dual_node;
 
 namespace {
+
+// Diagnostic pass-through Expert store (MIRAGE_V41_EXPERT_TIMELINE=file): one
+// row per routed dispatch with the local pool's demand deltas (faults, bytes,
+// reads, last I/O batch time) and the wall time of the dispatch (host demand
+// plus enqueue), for per-layer decode I/O budgets. With a dual-node store the
+// row also carries both owners' per-dispatch metrics (owner 1 as reported by
+// the Worker) and the Head's transport/serialization times. Records go to a
+// buffer reserved up front and are written at shutdown, so dispatch never
+// allocates (262,144 rows: 6,553 forty-layer steps).
+class TimelineStore final : public model::ExpertStorePort {
+ public:
+  TimelineStore(std::shared_ptr<model::ExpertStorePort> inner,
+                const mirage::PackageRuntime* pool, std::string path,
+                const dual::ClusterStore* cluster = nullptr)
+      : inner_(std::move(inner)), pool_(pool), cluster_(cluster),
+        path_(std::move(path)) {
+    records_.reserve(1U << 18);
+  }
+  [[nodiscard]] model::ExpertStoreContract contract() const noexcept override {
+    return inner_->contract();
+  }
+  void validate_routed_node(const mirage::ResidentNodeDescriptorV1& node,
+                            const mirage::RoutedDomainDescriptorV1& domain) const override {
+    inner_->validate_routed_node(node, domain);
+  }
+  void begin_step(std::size_t slot, model::StreamHandle stream, bool graph_replay) override {
+    inner_->begin_step(slot, stream, graph_replay);
+  }
+  [[nodiscard]] bool try_dispatch_resident(std::size_t slot,
+                                           const mirage::ResidentLaunchV1& launch,
+                                           const mirage::RoutedDomainDescriptorV1& domain,
+                                           const std::atomic_bool& cancelled) override {
+    return inner_->try_dispatch_resident(slot, launch, domain, cancelled);
+  }
+  void complete_step(std::size_t slot) override { inner_->complete_step(slot); }
+  void dispatch_routed(std::size_t slot, const model::RoutedDispatch& request,
+                       const std::atomic_bool& cancelled) override {
+    Record record{};
+    record.layer = request.domain ? request.domain->layer_id : 0xffffffffU;
+    for (std::size_t i = 0; i < record.routes.size() && i < request.route_ids.size(); ++i)
+      record.routes[i] = request.route_ids[i];
+    const auto before = pool_ ? pool_->snapshot() : mirage::RuntimeSnapshot{};
+    const auto start = std::chrono::steady_clock::now();
+    inner_->dispatch_routed(slot, request, cancelled);
+    record.wall_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+    if (pool_) {
+      const auto after = pool_->snapshot();
+      record.faults = after.faults - before.faults;
+      record.bytes = after.filesystem_bytes - before.filesystem_bytes;
+      record.reads = after.filesystem_reads - before.filesystem_reads;
+      record.io_ns = record.faults ? after.last_io_elapsed_ns : 0;
+      record.ready = after.ready_pages;
+    }
+    if (cluster_) record.cluster = cluster_->last_dispatch();
+    if (records_.size() < records_.capacity()) records_.push_back(record);
+  }
+  void release(std::size_t slot) noexcept override { inner_->release(slot); }
+  void shutdown() noexcept override {
+    if (!written_) {
+      written_ = true;
+      std::ofstream out(path_);
+      out << "seq\tlayer\troutes\tfaults\tbytes\treads\tlast_io_ns\twall_ns\tready_pages";
+      if (cluster_) {
+        for (const char* owner : {"o0", "o1"}) {
+          for (const char* field : {"routes", "faults", "hits", "acquire_ns", "compute_ns"})
+            out << '\t' << owner << '_' << field;
+        }
+        out << "\treadback_ns\tsend_ns\trecv_wait_ns\tadd_ns\tdispatch_ns";
+      }
+      out << '\n';
+      for (std::size_t i = 0; i < records_.size(); ++i) {
+        const auto& r = records_[i];
+        out << i << '\t' << r.layer << '\t';
+        for (std::size_t j = 0; j < r.routes.size(); ++j) out << (j ? "," : "") << r.routes[j];
+        out << '\t' << r.faults << '\t' << r.bytes << '\t' << r.reads << '\t' << r.io_ns
+            << '\t' << r.wall_ns << '\t' << r.ready;
+        if (cluster_) {
+          const auto& c = r.cluster;
+          for (const auto& owner : c.owners)
+            out << '\t' << owner.routes << '\t' << owner.unique_faults << '\t' << owner.unique_hits
+                << '\t' << owner.acquire_ns << '\t' << owner.compute_readback_ns;
+          out << '\t' << c.input_readback_ns << '\t' << c.send_ns << '\t' << c.receive_wait_ns
+              << '\t' << c.partial_upload_add_completion_ns << '\t' << c.dispatch_ns;
+        }
+        out << '\n';
+      }
+    }
+    inner_->shutdown();
+  }
+
+ private:
+  struct Record {
+    std::uint32_t layer;
+    std::array<std::uint32_t, 6> routes;
+    std::uint64_t faults, bytes, reads, io_ns, wall_ns, ready;
+    dual::ClusterDispatchRecord cluster;
+  };
+  std::shared_ptr<model::ExpertStorePort> inner_;
+  const mirage::PackageRuntime* pool_;
+  const dual::ClusterStore* cluster_;
+  std::string path_;
+  std::vector<Record> records_;
+  bool written_{};
+};
 
 constexpr std::array<std::uint64_t, 2> table_rows{384'006'168, 384'016'682};
 constexpr std::array<int, 2> table_layers{1, 14};
@@ -312,6 +418,25 @@ struct Context final {
   }
 };
 
+// Activation-time device placement of the verified Resident image (opt-in).
+// Bytes are copied unchanged and read back; with release_source_after_placement
+// the loader then drops its mapped source, so steady state keeps one copy.
+struct DeviceResidentImage final {
+  std::shared_ptr<Context> context;
+  CUdeviceptr base{};
+  ~DeviceResidentImage() {
+    if (!base) return;
+    CUcontext current{};
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS) std::terminate();
+    const bool push = current != context->context;
+    if ((push && cuCtxPushCurrent(context->context) != CUDA_SUCCESS) ||
+        cuMemFree(base) != CUDA_SUCCESS ||
+        (push && (cuCtxPopCurrent(&current) != CUDA_SUCCESS ||
+                  current != context->context)))
+      std::terminate();
+  }
+};
+
 struct LayerTrace final {
   void* storage{};
   explicit LayerTrace(const std::size_t bytes = layer_trace_bytes) {
@@ -458,13 +583,6 @@ bool write_i64(void*, void* target, std::int64_t value) noexcept {
                       sizeof(value)) == CUDA_SUCCESS;
 }
 
-bool write_tokens(void*, void* target, const std::int64_t* values,
-                  std::size_t count) noexcept {
-  return values != nullptr && count != 0 &&
-         cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(target), values,
-                      count * sizeof(*values)) == CUDA_SUCCESS;
-}
-
 bool read_i64(void*, const void* source, std::int64_t* value) noexcept {
   return cuMemcpyDtoH(value, reinterpret_cast<CUdeviceptr>(source),
                       sizeof(*value)) == CUDA_SUCCESS;
@@ -473,66 +591,6 @@ bool read_i64(void*, const void* source, std::int64_t* value) noexcept {
 bool synchronize_inputs(void*) noexcept {
   return cuCtxSynchronize() == CUDA_SUCCESS;
 }
-
-class DeepSeekTokenBackend final : public service::TokenBackend {
- public:
-  explicit DeepSeekTokenBackend(model::ModelRuntime& runtime) : runtime_(runtime) {
-    auto probe = runtime_.open_session();
-    const auto snapshot = probe.snapshot();
-    const auto input = probe.input(0);
-    const auto logits = probe.output(1);
-    require(snapshot.position == 0 && snapshot.max_positions != 0 &&
-                input.rank == 1 && input.shape[0] > 0 &&
-                logits.rank == 2 &&
-                (logits.shape[0] == 1 || logits.shape[0] == input.shape[0]) &&
-                logits.shape[1] > 0,
-            "DeepSeek service ports differ");
-    prefill_capacity_ = static_cast<std::size_t>(input.shape[0]);
-    info_ = {"deepseek-ai/DeepSeek-V4.1-Flash",
-             static_cast<std::uint64_t>(logits.shape[1]),
-             std::min(snapshot.max_positions,
-                      native::full_target_position_limit)};
-  }
-
-  service::TokenBackendInfo info() const override { return info_; }
-
-  service::TokenCompletion infer(const service::TokenRequest& request,
-                                 service::TokenSink sink) override {
-    struct Bridge final {
-      service::TokenSink sink;
-      static bool emit(void* context, std::int64_t token) noexcept {
-        const auto target = static_cast<Bridge*>(context)->sink;
-        return target.emit && target.emit(target.context, token);
-      }
-    } bridge{sink};
-    auto session = runtime_.open_session();
-    gen::Progress progress;
-    gen::DeviceIo io{&bridge, &write_i64, &read_i64, &synchronize_inputs};
-    io.write_tokens = &write_tokens;
-    io.emit_token = &Bridge::emit;
-    gen::generate(session,
-                  {request.prompt_ids, request.eos_ids,
-                   request.max_new_tokens, prefill_capacity_,
-                   prefill_capacity_ == 16
-                       ? std::numeric_limits<std::size_t>::max()
-                       : 1},
-                  io, progress);
-    require(progress.complete, "DeepSeek service generation did not complete");
-    const auto visible_tokens =
-        progress.generated_ids.size() -
-        (progress.stop_reason == gen::StopReason::eos ? 1U : 0U);
-    return {progress.stop_reason == gen::StopReason::eos
-                ? service::TokenStopReason::eos
-                : service::TokenStopReason::max_new_tokens,
-            request.prompt_ids.size(), visible_tokens,
-            progress.steps.size()};
-  }
-
- private:
-  model::ModelRuntime& runtime_;
-  service::TokenBackendInfo info_;
-  std::size_t prefill_capacity_{};
-};
 
 std::size_t positive_size(std::string_view text) {
   std::uint64_t value{};
@@ -550,7 +608,7 @@ std::vector<mirage::ExpertKey> ready_experts(mirage::PackageRuntime& runtime) {
   std::vector<mirage::ExpertKey> result;
   result.reserve(state->catalog.experts.size());
   for (const auto& expert : state->catalog.experts) {
-    if (state->arena_metadata->ready(expert.page_index)) {
+    if (state->store->page(expert.page_index).state == mirage::PageState::ready) {
       result.push_back(expert.key);
     }
   }
@@ -681,18 +739,229 @@ void require_platform_retired(const gpu::CudaExecutionPlatform& platform) {
           "DeepSeek CUDA platform resources did not retire");
 }
 
+// Routing trace for the Expert-store profile (--route-trace WINDOWS OUTPUT_DIR).
+// WINDOWS is text, one window per line: "<id> <capture 0|1> <token>...", 16..512
+// tokens in whole C16 chunks. Each window runs from position 0 on a reset
+// Session as state-only C16 chunks (no LM head). Routes are per-row functions
+// of (context, token), so they equal what decode would route for the same
+// sequence. Appends, per window: OUTPUT/routes.i32 as [tokens][40][6] Router
+// IDs, and for capture windows OUTPUT/ffn_input.bf16 as [tokens][40][5120]
+// Router inputs (post-norm FFN input). OUTPUT/index.jsonl is the commit
+// record, one line per finished window (data end offsets, wall time, Expert
+// faults/bytes per window and per chunk). A rerun skips indexed windows and
+// truncates the data files to the last committed end, so slices resume.
+// New windows stop once MIRAGE_V41_ROUTE_TRACE_BUDGET_S seconds have passed
+// since the first traced window, or when OUTPUT/STOP exists.
+constexpr std::size_t trace_chunk = 16;
+constexpr std::size_t trace_top_k = 6;
+constexpr std::size_t trace_hidden = 5120;
+constexpr std::size_t trace_route_bytes =
+    layer_count * trace_chunk * trace_top_k * sizeof(std::int32_t);
+constexpr std::size_t trace_ffn_bytes =
+    layer_count * trace_chunk * trace_hidden * sizeof(std::uint16_t);
+
+struct TraceWindow final {
+  std::string id;
+  bool capture{};
+  std::vector<std::int64_t> tokens;
+};
+
+std::vector<TraceWindow> read_trace_windows(const std::filesystem::path& path) {
+  std::ifstream input(path);
+  require(static_cast<bool>(input), "cannot read route-trace windows: " + path.string());
+  std::vector<TraceWindow> windows;
+  std::set<std::string> ids;
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.empty() || line.front() == '#') continue;
+    std::istringstream fields(line);
+    TraceWindow window;
+    int capture = -1;
+    require(static_cast<bool>(fields >> window.id >> capture) &&
+                (capture == 0 || capture == 1) && ids.insert(window.id).second,
+            "route-trace window header differs or repeats: " + line.substr(0, 64));
+    window.capture = capture == 1;
+    std::int64_t token{};
+    while (fields >> token) {
+      require(token >= 0 && token < 129280, "route-trace token is outside the vocabulary");
+      window.tokens.push_back(token);
+    }
+    require(fields.eof() && !window.tokens.empty() &&
+                window.tokens.size() % trace_chunk == 0 &&
+                window.tokens.size() <= native::full_target_position_limit,
+            "route-trace window " + window.id + " needs 16..512 tokens in whole C16 chunks");
+    windows.push_back(std::move(window));
+  }
+  require(!windows.empty(), "route-trace windows file is empty");
+  return windows;
+}
+
+void run_route_trace(model::ModelRuntime& runtime, mirage::PackageRuntime& pool,
+                     const std::filesystem::path& windows_path,
+                     const std::filesystem::path& output, LayerTrace& route_ids,
+                     const LayerTrace& ffn_input) {
+  const auto windows = read_trace_windows(windows_path);
+  std::filesystem::create_directories(output);
+  const auto routes_path = output / "routes.i32";
+  const auto ffn_path = output / "ffn_input.bf16";
+  const auto index_path = output / "index.jsonl";
+  std::set<std::string> done;
+  std::uint64_t routes_end{}, ffn_end{}, index_end{};
+  if (std::filesystem::exists(index_path)) {
+    std::ifstream index(index_path, std::ios::binary);
+    std::string line;
+    std::uint64_t offset{};
+    while (std::getline(index, line)) {
+      const auto next = offset + line.size() + 1;
+      nlohmann::json record;
+      try {
+        record = nlohmann::json::parse(line);
+      } catch (const std::exception&) {
+        require(index.peek() == std::char_traits<char>::eof(),
+                "route-trace index is corrupt before its last line");
+        break;  // torn final line from an interrupted slice
+      }
+      done.insert(record.at("window").get<std::string>());
+      routes_end = record.at("routes_end").get<std::uint64_t>();
+      ffn_end = record.at("ffn_end").get<std::uint64_t>();
+      index_end = offset = next;
+    }
+  }
+  const auto truncate = [](const std::filesystem::path& path, std::uint64_t end) {
+    if (!std::filesystem::exists(path)) {
+      require(end == 0, "route-trace data file is missing: " + path.string());
+      return;
+    }
+    const auto size = std::filesystem::file_size(path);
+    require(size >= end, "route-trace data file is shorter than its index: " + path.string());
+    if (size > end) std::filesystem::resize_file(path, end);
+  };
+  truncate(routes_path, routes_end);
+  truncate(ffn_path, ffn_end);
+  truncate(index_path, index_end);
+  std::ofstream routes_out(routes_path, std::ios::binary | std::ios::app);
+  std::ofstream ffn_out(ffn_path, std::ios::binary | std::ios::app);
+  std::ofstream index_out(index_path, std::ios::binary | std::ios::app);
+  require(routes_out && ffn_out && index_out, "cannot open route-trace outputs");
+  double budget_s = std::numeric_limits<double>::infinity();
+  if (const char* budget = std::getenv("MIRAGE_V41_ROUTE_TRACE_BUDGET_S")) {
+    budget_s = std::stod(budget);
+    require(budget_s > 0, "MIRAGE_V41_ROUTE_TRACE_BUDGET_S must be positive");
+  }
+  auto session = runtime.open_session();
+  const bool state_only = session.supports_state_only();
+  const auto input = session.input(0);
+  require(session.input_count() == 1 && input.rank == 1 &&
+              input.shape[0] >= static_cast<std::int64_t>(trace_chunk) &&
+              input.bytes >= trace_chunk * sizeof(std::int64_t),
+          "route trace requires the C16 token port");
+  auto* const route_host = static_cast<std::int32_t*>(route_ids.at(0));
+  const auto* const ffn_host = static_cast<const std::uint16_t*>(ffn_input.at(0));
+  const auto seconds_since = [](std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  };
+  const auto started = std::chrono::steady_clock::now();
+  std::size_t traced{}, skipped{}, remaining{};
+  for (const auto& window : windows) {
+    if (done.count(window.id) != 0) {
+      ++skipped;
+      continue;
+    }
+    if (seconds_since(started) >= budget_s || std::filesystem::exists(output / "STOP")) {
+      ++remaining;
+      continue;
+    }
+    session.reset();
+    const auto window_started = std::chrono::steady_clock::now();
+    const auto before = pool.snapshot();
+    const auto tokens = window.tokens.size();
+    std::vector<std::int32_t> routes(tokens * layer_count * trace_top_k);
+    std::vector<double> chunk_ms;
+    std::vector<std::uint64_t> chunk_faults;
+    for (std::size_t chunk = 0; chunk < tokens / trace_chunk; ++chunk) {
+      std::memset(route_host, 0xff, trace_route_bytes);
+      require(session.snapshot().position == chunk * trace_chunk &&
+                  cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(input.device),
+                                window.tokens.data() + chunk * trace_chunk,
+                                trace_chunk * sizeof(std::int64_t)) == CUDA_SUCCESS,
+              "route-trace token upload differs");
+      const auto chunk_before = pool.snapshot();
+      const auto chunk_started = std::chrono::steady_clock::now();
+      if (state_only) {
+        session.run_state_only(trace_chunk);
+      } else {
+        session.run(trace_chunk);
+      }
+      require(cuCtxSynchronize() == CUDA_SUCCESS &&
+                  session.snapshot().position == (chunk + 1) * trace_chunk,
+              "route-trace chunk did not complete");
+      chunk_ms.push_back(seconds_since(chunk_started) * 1e3);
+      chunk_faults.push_back(pool.snapshot().faults - chunk_before.faults);
+      // Plugin layout is [layer][row][slot]; every layer must have routed.
+      for (std::size_t layer = 0; layer < layer_count; ++layer) {
+        for (std::size_t row = 0; row < trace_chunk; ++row) {
+          const auto* ids = route_host + (layer * trace_chunk + row) * trace_top_k;
+          auto* target = routes.data() +
+                         ((chunk * trace_chunk + row) * layer_count + layer) * trace_top_k;
+          for (std::size_t slot = 0; slot < trace_top_k; ++slot) {
+            require(ids[slot] >= 0 && ids[slot] < 384,
+                    "route trace missed layer " + std::to_string(layer));
+            target[slot] = ids[slot];
+          }
+        }
+      }
+      if (window.capture) {
+        for (std::size_t row = 0; row < trace_chunk; ++row) {
+          for (std::size_t layer = 0; layer < layer_count; ++layer) {
+            ffn_out.write(reinterpret_cast<const char*>(
+                              ffn_host + (layer * trace_chunk + row) * trace_hidden),
+                          static_cast<std::streamsize>(trace_hidden * sizeof(std::uint16_t)));
+          }
+        }
+      }
+    }
+    routes_out.write(reinterpret_cast<const char*>(routes.data()),
+                     static_cast<std::streamsize>(routes.size() * sizeof(std::int32_t)));
+    routes_out.flush();
+    ffn_out.flush();
+    require(routes_out.good() && ffn_out.good(), "cannot write route-trace data");
+    routes_end += routes.size() * sizeof(std::int32_t);
+    if (window.capture) ffn_end += tokens * layer_count * trace_hidden * sizeof(std::uint16_t);
+    const auto after = pool.snapshot();
+    const nlohmann::json record{
+        {"window", window.id}, {"tokens", tokens}, {"capture", window.capture},
+        {"routes_end", routes_end}, {"ffn_end", ffn_end},
+        {"state_only", state_only}, {"elapsed_ms", seconds_since(window_started) * 1e3},
+        {"faults", after.faults - before.faults},
+        {"bytes", after.filesystem_bytes - before.filesystem_bytes},
+        {"ready_pages", after.ready_pages}, {"chunk_ms", chunk_ms},
+        {"chunk_faults", chunk_faults}};
+    index_out << record.dump() << '\n';
+    index_out.flush();
+    require(index_out.good(), "cannot write the route-trace index");
+    ++traced;
+    std::cerr << "route-trace window " << window.id << " tokens=" << tokens
+              << " ms=" << record.at("elapsed_ms").get<double>()
+              << " faults=" << record.at("faults").get<std::uint64_t>() << '\n';
+  }
+  std::cout << "DeepSeek-V4.1 route trace PASS traced=" << traced << " skipped=" << skipped
+            << " remaining=" << remaining << " state_only=" << state_only
+            << " seconds=" << seconds_since(started) << '\n';
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
   require(argc >= 3 && argc <= 518,
           "usage: mirage_deepseek_v41_full_target ACTIVATION "
-          "(--serve-stdio | --prefill2 TOKEN_ID TOKEN_ID OUTPUT_DIR | "
+          "(--prefill2 TOKEN_ID TOKEN_ID OUTPUT_DIR | "
           "--prefill16 TOKEN_ID_1 ... TOKEN_ID_16 OUTPUT_DIR | "
           "--prefill16-decode TOKEN_ID_1 ... TOKEN_ID_{18|34} OUTPUT_DIR | "
           "--chunked-prefill PREFIX_TOKENS TOKEN_ID... OUTPUT_DIR | "
+          "--route-trace WINDOWS_FILE OUTPUT_DIR | "
           "[--generate MAX_NEW_TOKENS] TOKEN_ID... OUTPUT_DIR)");
-  const bool service_mode =
-      argc == 3 && std::string_view(argv[2]) == "--serve-stdio";
+  const bool route_trace_mode =
+      argc == 5 && std::string_view(argv[2]) == "--route-trace";
   const char* const deployment = std::getenv("MIRAGE_DEEPSEEK_DEPLOYMENT");
   const char* const peer_key = std::getenv("MIRAGE_DEEPSEEK_PEER_KEY");
   const bool clustered = deployment != nullptr;
@@ -703,6 +972,9 @@ int main(int argc, char** argv) try {
   // bound there. Reject instead of publishing empty Expert traces as evidence.
   require(!clustered || std::getenv("MIRAGE_DEEPSEEK_TRACE") == nullptr,
           "dual-node execution does not yet admit central per-layer traces");
+  require(!route_trace_mode ||
+              (!clustered && std::getenv("MIRAGE_DEEPSEEK_TRACE") == nullptr),
+          "route traces require central execution without per-layer traces");
   const bool prefill2_mode =
       argc == 6 && std::string_view(argv[2]) == "--prefill2";
   const bool prefill16_mode =
@@ -720,18 +992,18 @@ int main(int argc, char** argv) try {
           "C16 Prefill requires exactly 16 token IDs and one output directory");
   const bool batch_mode = prefill2_mode || prefill16_mode;
   const bool generation_mode =
-      !service_mode && argc >= 3 && std::string_view(argv[2]) == "--generate";
-  require(service_mode || argc >= 4,
-          "smoke mode requires tokens and output directory");
+      argc >= 3 && std::string_view(argv[2]) == "--generate";
+  require(argc >= 4, "smoke mode requires tokens and output directory");
   require(!generation_mode || argc >= 6,
           "generation requires a budget, Prompt token and output directory");
   const auto max_new_tokens =
       generation_mode ? positive_size(argv[3]) : std::size_t{};
   const int token_begin =
-      service_mode ? argc : (generation_mode || aligned_prefill_mode) ? 4
-                          : (batch_mode || continuation_mode) ? 3 : 2;
+      route_trace_mode ? argc
+      : (generation_mode || aligned_prefill_mode) ? 4
+      : (batch_mode || continuation_mode) ? 3 : 2;
   std::vector<std::int64_t> tokens;
-  tokens.reserve(service_mode ? 0U : static_cast<std::size_t>(argc - token_begin - 1));
+  tokens.reserve(route_trace_mode ? 0U : static_cast<std::size_t>(argc - token_begin - 1));
   for (int index = token_begin; index < argc - 1; ++index) {
     const auto token = std::stoll(argv[index]);
     require(token >= 0 && token < 129280,
@@ -749,11 +1021,13 @@ int main(int argc, char** argv) try {
           "aligned Prefill diagnostic needs complete C16 blocks and at most 513 inputs");
   const std::size_t decode_tokens = continuation_mode ? tokens.size() - prefill_tokens : 0;
   const bool sequence = tokens.size() > 1;
-  const std::filesystem::path output = service_mode ? std::filesystem::path{}
-                                                     : std::filesystem::path(argv[argc - 1]);
-  require(service_mode ||
-              (!std::filesystem::exists(output) && !std::filesystem::is_symlink(output) &&
-               std::filesystem::is_directory(output.parent_path())),
+  const std::filesystem::path output(argv[argc - 1]);
+  // A route trace resumes into its existing output directory.
+  require(route_trace_mode
+              ? std::filesystem::is_directory(output.parent_path()) &&
+                    std::filesystem::is_regular_file(argv[3])
+              : !std::filesystem::exists(output) && !std::filesystem::is_symlink(output) &&
+                    std::filesystem::is_directory(output.parent_path()),
           "DeepSeek smoke output must be a new directory with an existing parent");
   const auto context = std::make_shared<Context>();
   const auto platform = std::make_shared<gpu::CudaExecutionPlatform>(
@@ -764,7 +1038,14 @@ int main(int argc, char** argv) try {
   std::unique_ptr<LayerTrace> layer_trace;
   std::unique_ptr<LayerTrace> c16_trace;
   std::unique_ptr<ContinuationTrace> continuation_trace;
-  if (continuation_mode) {
+  std::unique_ptr<LayerTrace> route_ids_trace, ffn_input_trace;
+  if (route_trace_mode) {
+    route_ids_trace = std::make_unique<LayerTrace>(trace_route_bytes);
+    ffn_input_trace = std::make_unique<LayerTrace>(trace_ffn_bytes);
+    activation_input->layer_route_ids_trace = route_ids_trace->at(0);
+    activation_input->layer_ffn_input_trace = ffn_input_trace->at(0);
+    activation_input->layer_trace_count = layer_count;
+  } else if (continuation_mode) {
     if (aligned_prefill_mode)
       activation_input->layer_attention_kv_trace_rows = native::prefill16_max_kv_rows;
     continuation_trace = std::make_unique<ContinuationTrace>(*activation_input);
@@ -930,25 +1211,80 @@ int main(int argc, char** argv) try {
           require(index == 0 && pool == nullptr,
                   "DeepSeek full Target requires one admitted Expert pool");
           pool = value.get();
+          std::shared_ptr<model::ExpertStorePort> store;
           if (clustered) {
             cluster = std::make_shared<dual::ClusterStore>(
                 std::move(value), plan, argv[1], deployment, peer_key);
-            return cluster;
+            store = cluster;
+          } else {
+            store = std::make_shared<model::PackageRuntimeExpertStore>(
+                std::move(value), plan.max_sessions);
           }
-          return std::make_shared<model::PackageRuntimeExpertStore>(
-              std::move(value), plan.max_sessions);
+          if (const char* timeline = std::getenv("MIRAGE_V41_EXPERT_TIMELINE"))
+            store = std::make_shared<TimelineStore>(std::move(store), pool, timeline,
+                                                    cluster.get());
+          return store;
         }};
     const model::ModelArtifactFactory artifact_factory{
         0, [&](std::span<const model::BoundModelArtifact> artifacts) {
           bind_engram_tables(artifacts, *activation_input, engram_stats);
         }};
+    // Opt-in: the Activation Manifest ceiling must also admit the transient
+    // second image (the 12.8 GB official Resident plus alignment) during activation.
+    constexpr std::size_t device_resident_budget = 14ULL << 30;
+    const bool device_resident =
+        std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY") != nullptr;
+    model::ResidentImageFactory resident_factory;
+    if (device_resident) {
+      resident_factory.additional_allocation_bytes = device_resident_budget;
+      resident_factory.release_source_after_placement = true;
+      resident_factory.activate = [context](std::span<const std::byte> bytes,
+                                            std::size_t alignment) {
+        CUcontext current{};
+        require(cuCtxGetCurrent(&current) == CUDA_SUCCESS &&
+                    current == context->context,
+                "DeepSeek device Resident placement requires the owned context");
+        require(alignment != 0 && (alignment & (alignment - 1)) == 0 &&
+                    bytes.size() <= device_resident_budget - alignment,
+                "DeepSeek device Resident image exceeds its budget");
+        auto owner = std::make_shared<DeviceResidentImage>();
+        owner->context = context;
+        require(cuMemAlloc(&owner->base, bytes.size() + alignment - 1) == CUDA_SUCCESS,
+                "DeepSeek device Resident allocation failed");
+        const auto address = (owner->base + alignment - 1) &
+                             ~static_cast<CUdeviceptr>(alignment - 1);
+        require(cuMemcpyHtoD(address, bytes.data(), bytes.size()) == CUDA_SUCCESS,
+                "DeepSeek device Resident upload failed");
+        std::vector<std::byte> observed(64ULL << 20);
+        for (std::size_t offset = 0; offset < bytes.size(); offset += observed.size()) {
+          const auto count = std::min(observed.size(), bytes.size() - offset);
+          require(cuMemcpyDtoH(observed.data(), address + offset, count) == CUDA_SUCCESS &&
+                      std::memcmp(observed.data(), bytes.data() + offset, count) == 0,
+                  "DeepSeek device Resident copy differs");
+        }
+        std::cerr << "DeepSeek Resident image placed in device memory: "
+                  << bytes.size() << " bytes, read back byte-identical\n";
+        return model::ResidentImage{reinterpret_cast<const void*>(address),
+                                    bytes.size(), owner};
+      };
+    }
     auto runtime = model::activate_model_package(
-        argv[1], registry, platform, &factory, nullptr, &artifact_factory);
+        argv[1], registry, platform, &factory,
+        device_resident ? &resident_factory : nullptr, &artifact_factory);
     require(pool != nullptr, "DeepSeek Expert pool was not activated");
     const auto before = pool->snapshot();
     require(before.expert_pages == 15'360 && before.ready_pages == 0 &&
                 before.loading_pages == 0 && before.arena_slots >= 240,
             "DeepSeek cold Expert pool differs");
+    if (route_trace_mode) {
+      run_route_trace(*runtime, *pool, argv[3], output, *route_ids_trace, *ffn_input_trace);
+      require(runtime->snapshot().active_sessions == 0 &&
+                  runtime->snapshot().failed_steps == 0,
+              "DeepSeek route-trace sessions did not retire successfully");
+      runtime.reset();
+      require_platform_retired(*platform);
+      return 0;
+    }
     if (continuation_mode) {
       require(std::filesystem::create_directory(output),
               "cannot create continuation diagnostic directory");
@@ -1028,24 +1364,6 @@ int main(int argc, char** argv) try {
                 << " scalar steps captured twice; numerical comparison pending\n";
       return 0;
     }
-    if (service_mode) {
-      {
-        DeepSeekTokenBackend backend(*runtime);
-        service::serve_stdio(backend, std::cin, std::cout);
-      }
-      require(runtime->snapshot().active_sessions == 0 &&
-                  runtime->snapshot().failed_steps == 0,
-              "DeepSeek service sessions did not retire successfully");
-      if (cluster) {
-        cluster->finish();
-        std::cerr << cluster->statistics() << '\n';
-        require(std::cerr.good(), "cannot write DeepSeek owner statistics");
-      }
-      runtime.reset();
-      cluster.reset();
-      require_platform_retired(*platform);
-      return 0;
-    }
     {
       auto session = runtime->open_session();
       if (batch_mode) {
@@ -1083,6 +1401,15 @@ int main(int argc, char** argv) try {
                 "DeepSeek generation did not complete");
         cold_ns = generation.steps.front().elapsed_ns;
         warm_ns = generation.steps.back().elapsed_ns;
+        // Every step's wall time (p = prompt, d = decode), for per-token budgets.
+        std::cout << "generation_step_ms=";
+        for (std::size_t index = 0; index < generation.steps.size(); ++index) {
+          const auto& step = generation.steps[index];
+          std::cout << (index ? "," : "")
+                    << (step.phase == gen::Phase::prefill ? 'p' : 'd')
+                    << step.elapsed_ns / 1'000'000.0;
+        }
+        std::cout << '\n';
         executed_steps = generation.steps.size();
         results.push_back({copy_device(session.output(0), "final hidden", 5120 * sizeof(std::uint16_t)),
                            copy_device(session.output(1), "logits", 129280 * sizeof(float)),

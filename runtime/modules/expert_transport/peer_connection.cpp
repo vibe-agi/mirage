@@ -252,6 +252,15 @@ PeerConnection::PeerConnection(const bool server, const PeerEndpoint& config,
   live(deadline, cancelled);
   Fd socket(::socket(AF_INET, SOCK_STREAM, 0));
   prepare(socket.value);
+  if (server) {
+    // A restarted server must rebind its port at once, while its previous
+    // connections on it may sit in TIME_WAIT for a minute. SO_REUSEADDR (not
+    // SO_REUSEPORT) never lets a second socket listen on the port.
+    const int enabled = 1;
+    require(::setsockopt(socket.value, SOL_SOCKET, SO_REUSEADDR, &enabled,
+                         sizeof(enabled)) == 0,
+            "Cannot enable Peer listener address reuse");
+  }
   const auto local = address(local_ip, server ? config.port : 0);
   require(::bind(socket.value, reinterpret_cast<const sockaddr*>(&local),
                  sizeof(local)) == 0,

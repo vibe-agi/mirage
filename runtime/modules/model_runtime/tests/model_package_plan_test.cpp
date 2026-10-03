@@ -330,6 +330,41 @@ void test_reference_and_opaque_pool_closure() {
   expect_rejected(fixture, "Expert domain range overflow accepted", pools);
 }
 
+// Expert-parallel ownership: optional owned subset of a domain (both fields or
+// neither, inside the domain); absent means the whole domain.
+void test_owned_expert_ranges() {
+  const std::array<candidate::ExpertPoolKey, 2> pools{{
+      {"fixture.expert.A", "opaque.A"}, {"fixture.expert.B", "opaque.B"}}};
+  auto fixture = routed_fixture();
+  auto result = candidate::project_model_plan_v1(fixture.plan, fixture.resident, pools, 1, 64);
+  require(result.routed_domains[0].owned_expert_start == 4 &&
+              result.routed_domains[0].owned_expert_count == 3,
+          "an undeclared owned range differs from the whole domain");
+  fixture.plan["routed_domains"][0]["owned_expert_start"] = 5;
+  fixture.plan["routed_domains"][0]["owned_expert_count"] = 2;
+  result = candidate::project_model_plan_v1(fixture.plan, fixture.resident, pools, 1, 64);
+  require(result.routed_domains[0].expert_id_start == 4 &&
+              result.routed_domains[0].expert_count == 3 &&
+              result.routed_domains[0].owned_expert_start == 5 &&
+              result.routed_domains[0].owned_expert_count == 2,
+          "declared owned range was not preserved");
+  fixture = routed_fixture();
+  fixture.plan["routed_domains"][0]["owned_expert_start"] = 5;
+  expect_rejected(fixture, "owned start without owned count accepted", pools);
+  fixture = routed_fixture();
+  fixture.plan["routed_domains"][0]["owned_expert_start"] = 3;
+  fixture.plan["routed_domains"][0]["owned_expert_count"] = 2;
+  expect_rejected(fixture, "owned range below the domain accepted", pools);
+  fixture = routed_fixture();
+  fixture.plan["routed_domains"][0]["owned_expert_start"] = 5;
+  fixture.plan["routed_domains"][0]["owned_expert_count"] = 3;
+  expect_rejected(fixture, "owned range beyond the domain accepted", pools);
+  fixture = routed_fixture();
+  fixture.plan["routed_domains"][0]["owned_expert_start"] = 4;
+  fixture.plan["routed_domains"][0]["owned_expert_count"] = 0;
+  expect_rejected(fixture, "empty owned range accepted", pools);
+}
+
 void test_portable_plan_dataflow_and_exact_liveness_are_not_weakened() {
   reject_dense([](Fixture& f) { f.plan["nodes"][0]["outputs"].push_back("final"); }, "multiple producers accepted");
   reject_dense([](Fixture& f) { f.plan["nodes"][0]["outputs"] = Json::array(); }, "missing producer accepted");
@@ -385,6 +420,7 @@ int main() {
     test_projection_does_not_discard_unvalidated_identity_abi_or_limits();
     test_serialized_tensor_and_resident_range_admission();
     test_reference_and_opaque_pool_closure();
+    test_owned_expert_ranges();
     test_portable_plan_dataflow_and_exact_liveness_are_not_weakened();
     std::cout << "Model Package Plan projection tests passed (not activation)\n";
     return 0;

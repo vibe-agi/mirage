@@ -48,6 +48,10 @@ class CudaApi {
       std::uintptr_t event) noexcept = 0;
   [[nodiscard]] virtual CudaCallResult stream_synchronize(
       std::uintptr_t stream) noexcept = 0;
+  [[nodiscard]] virtual bool supports_stream_wait() const noexcept { return false; }
+  [[nodiscard]] virtual CudaCallResult stream_wait_event(std::uintptr_t, std::uintptr_t) noexcept {
+    return {CudaCallKind::failure, "stream waits unsupported"};
+  }
   [[nodiscard]] virtual bool supports_graphs() const noexcept { return false; }
   [[nodiscard]] virtual CudaCallResult graph_begin(std::uintptr_t) noexcept { return {CudaCallKind::failure,"graphs unsupported"}; }
   [[nodiscard]] virtual CudaCallResult graph_finish(std::uintptr_t, std::uintptr_t*) noexcept { return {CudaCallKind::failure,"graphs unsupported"}; }

@@ -287,6 +287,7 @@ cudaError_t cudaEventRecord(cudaEvent_t event,cudaStream_t stream) {
   return cudaSuccess;
 }
 cudaError_t cudaEventQuery(cudaEvent_t event) { return event==sdk.event?sdk.query_result:cudaErrorInvalidValue; }
+cudaError_t cudaStreamWaitEvent(cudaStream_t,cudaEvent_t,unsigned int) { return cudaErrorInvalidValue; }
 cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
   if(stream!=sdk.stream)return cudaErrorInvalidValue;
   ++sdk.synchronizations;

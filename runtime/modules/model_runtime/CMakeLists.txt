@@ -34,6 +34,19 @@ target_link_libraries(mirage_token_backend_service
   PUBLIC nlohmann_json::nlohmann_json)
 target_compile_options(mirage_token_backend_service PRIVATE
   -Wall -Wextra -Wpedantic -Werror)
+
+# Sessionful token backend (protocol v2): committed histories, prefix keep,
+# rollback, cancel. Host-only; targets implement SlotModel.
+find_package(Threads REQUIRED)
+add_library(mirage_session_backend_service STATIC session_backend_service.cpp)
+target_include_directories(mirage_session_backend_service
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+target_link_libraries(mirage_session_backend_service
+  PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
+target_compile_features(mirage_session_backend_service PUBLIC cxx_std_20)
+target_compile_options(mirage_session_backend_service PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
 target_include_directories(
   mirage_model_runtime_candidate
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
@@ -140,6 +153,17 @@ target_compile_options(mirage_token_backend_service_test PRIVATE
   -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_token_backend_service_test
   COMMAND mirage_token_backend_service_test)
+
+add_executable(mirage_session_backend_service_test
+  tests/session_backend_service_test.cpp)
+target_include_directories(mirage_session_backend_service_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+target_link_libraries(mirage_session_backend_service_test PRIVATE
+  mirage_session_backend_service)
+target_compile_options(mirage_session_backend_service_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_session_backend_service_test
+  COMMAND mirage_session_backend_service_test)
 
 add_executable(
   mirage_package_runtime_adapter_test

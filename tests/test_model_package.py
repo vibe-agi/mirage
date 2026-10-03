@@ -1076,13 +1076,56 @@ class ModelActivationTest(unittest.TestCase):
             with self.assertRaisesRegex(MirageError, "queue_depth.*outside range"):
                 load_model_activation_manifest(workspace / "activation-fp8.json")
 
-            value["io"]["queue_depth"] = 2
+            # Native admission rejects the same short queue (Arena slots 2).
+            value["io"]["queue_depth"] = 1
+            _write_json(workspace / "activation-fp8.json", value)
+            with self.assertRaisesRegex(MirageError, "cannot cover one demand wave"):
+                validate_model_activation(
+                    load_model_activation_manifest(workspace / "activation-fp8.json")
+                )
+
+            value["io"].update(queue_depth=2, register_files=False)
+            _write_json(workspace / "activation-fp8.json", value)
+            with self.assertRaisesRegex(MirageError, "requires fixed-file registration"):
+                load_model_activation_manifest(workspace / "activation-fp8.json")
+
+            value["io"]["register_files"] = True
             value["limits"]["cuda_uma_ceiling_bytes"] = 179
             _write_json(workspace / "activation-fp8.json", value)
             with self.assertRaisesRegex(MirageError, "allocation exceeds ceiling"):
                 validate_model_activation(
                     load_model_activation_manifest(workspace / "activation-fp8.json")
                 )
+
+            # Expert store v2 optional pool fields: the streaming ring shares
+            # the Arena (budget and queue depth), the owner filter and the
+            # prewarm profile are parsed; anything else is still rejected.
+            value["limits"]["cuda_uma_ceiling_bytes"] = 1 << 20
+            pool = value["expert_pools"][0]
+            pool.update(stream_slots=1, expert_id_range=[0, 192], prewarm_profile="profile.json")
+            _write_json(workspace / "activation-fp8.json", value)
+            with self.assertRaisesRegex(MirageError, "cannot cover one demand wave"):
+                validate_model_activation(
+                    load_model_activation_manifest(workspace / "activation-fp8.json")
+                )
+            value["io"]["queue_depth"] = 3
+            _write_json(workspace / "activation-fp8.json", value)
+            manifest = load_model_activation_manifest(workspace / "activation-fp8.json")
+            self.assertEqual(manifest.expert_pools[0].stream_slots, 1)
+            self.assertEqual(manifest.expert_pools[0].expert_id_range, (0, 192))
+            self.assertEqual(manifest.expert_pools[0].prewarm_profile,
+                             (workspace / "profile.json").resolve())
+            ring = validate_model_activation(manifest)
+            self.assertEqual(ring.required_queue_depth, 3)
+            pool["expert_id_range"] = [5, 5]
+            _write_json(workspace / "activation-fp8.json", value)
+            with self.assertRaisesRegex(MirageError, "expert_id_range"):
+                load_model_activation_manifest(workspace / "activation-fp8.json")
+            pool["expert_id_range"] = [0, 192]
+            pool["ring"] = 2
+            _write_json(workspace / "activation-fp8.json", value)
+            with self.assertRaisesRegex(MirageError, "unknown fields: ring"):
+                load_model_activation_manifest(workspace / "activation-fp8.json")
 
     def test_fp8_and_bf16_select_distinct_opaque_pool_contracts(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

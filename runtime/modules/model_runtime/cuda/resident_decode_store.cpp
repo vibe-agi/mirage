@@ -262,7 +262,10 @@ void ResidentDecodeStore::prepare(std::unique_ptr<PackageRuntime> runtime, const
       NodeDescriptor node(plan, plan.nodes[domain.expert_node]);
       package->validate_routed_node(node.value, descriptor(domain));
     }
-    if (!selected.empty()) prepare_status();
+    if (!selected.empty()) {
+      prepare_status();
+      package->wait_prewarm();  // Windows need a resident domain; prewarm is asynchronous
+    }
     for (const auto index : selected) {
       const auto& domain = plan.routed_domains[index];
       NodeDescriptor node(plan, plan.nodes[domain.expert_node]);

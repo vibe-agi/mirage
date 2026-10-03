@@ -10,10 +10,16 @@ import sys
 from pathlib import Path
 
 from .activation import load_activation_manifest, validate_activation_inputs
+from .activation_io import (
+    BUFFER_POLICIES,
+    IO_MODES,
+    check_io_activation,
+    derive_io_activation,
+    write_new_activation,
+)
 from .agreement import compare_routes
 from .block_store import PackedBlockStore
 from .capture_client import capture_openai_routes
-from .cache_sizing import probe_memory, size_activation
 from .compiler import (
     ExpertCompileRequest,
     RouterCompileRequest,
@@ -31,6 +37,7 @@ from .ownership import plan_expert_ownership
 from .package import verify_execution_package
 from .packing import pack_owner
 from .physical import build_physical_manifest, load_physical_manifest
+from .rule_h import size_activation_rule_h
 from .simulator import simulate
 from .trace_io import (
     load_execution_map,
@@ -583,10 +590,33 @@ def _validate_activation(args: argparse.Namespace) -> int:
 
 
 def _size_activation(args: argparse.Namespace) -> int:
-    memory = probe_memory(system_reserve_bytes=args.system_reserve)
-    result = size_activation(args.manifest, available_bytes=memory["available_bytes"],
-                             ceiling_bytes=args.ceiling, reserve_bytes=args.native_reserve)
-    result["memory_snapshot"] = memory
+    result = size_activation_rule_h(
+        args.manifest, args.budget, mem_total_bytes=args.mem_total, external_bytes=args.external
+    )
+    payload = result.pop("activation_payload")
+    if args.output is not None:
+        write_new_activation(args.output, payload, base=Path(result["activation_base"]))
+        result["output"] = str(args.output)
+    _emit_json(None, result)
+    return 0
+
+
+def _derive_activation_io(args: argparse.Namespace) -> int:
+    if args.check:
+        report = check_io_activation(args.manifest)
+        _emit_json(None, report)
+        return 0 if report["admitted"] else 1
+    result = derive_io_activation(
+        args.manifest,
+        io_mode=args.io_mode,
+        queue_depth=args.queue_depth,
+        register_buffers=args.register_buffers,
+        validate_inputs=not args.manifest_only,
+    )
+    payload = result.pop("payload")
+    if args.output is not None:
+        write_new_activation(args.output, payload, base=Path(result["activation_base"]))
+        result["output"] = str(args.output)
     _emit_json(None, result)
     return 0
 
@@ -937,14 +967,47 @@ def build_parser() -> argparse.ArgumentParser:
     validate_activation.set_defaults(handler=_validate_activation)
 
     size = subparsers.add_parser(
-        "size-activation", help="size a fresh v1 Expert Arena before native startup (Linux)",
+        "size-activation",
+        help="derive the Expert Arena from Memory Rule H: MemTotal - floor - X_ext - every "
+        "declared term (fails closed; the input Activation is never edited)",
     )
     size.add_argument("--manifest", type=Path, required=True)
-    size.add_argument("--ceiling", type=parse_bytes, required=True)
-    size.add_argument("--native-reserve", type=parse_bytes, required=True,
-                      help="measured native overhead plus safety margin, not just CUDA memory")
-    size.add_argument("--system-reserve", type=parse_bytes, required=True)
+    size.add_argument(
+        "--budget", type=Path, required=True, help="memory-budget.json published with the Package"
+    )
+    size.add_argument("--mem-total", type=parse_bytes, help="default: /proc/meminfo MemTotal")
+    size.add_argument(
+        "--external", type=parse_bytes, help="measured baseline X_ext (default: the declared one)"
+    )
+    size.add_argument(
+        "--output", type=Path, help="new Activation next to --manifest (created exclusively)"
+    )
     size.set_defaults(handler=_size_activation)
+
+    derive_io = subparsers.add_parser(
+        "derive-activation-io",
+        help="write a new v1 Activation with another Expert I/O policy (input is never edited)",
+    )
+    derive_io.add_argument("--manifest", type=Path, required=True)
+    derive_io.add_argument(
+        "--output", type=Path, help="new file next to --manifest (created exclusively)"
+    )
+    derive_io.add_argument("--io-mode", choices=IO_MODES, default="io-uring-direct")
+    derive_io.add_argument(
+        "--queue-depth", type=int, help="default: one full Arena demand wave, min(slots, 65536)"
+    )
+    derive_io.add_argument("--register-buffers", choices=BUFFER_POLICIES, default="disabled")
+    derive_io.add_argument(
+        "--manifest-only",
+        action="store_true",
+        help="skip binding/Package validation (e.g. an offline copy of the manifest)",
+    )
+    derive_io.add_argument(
+        "--check",
+        action="store_true",
+        help="only report native I/O admission errors of --manifest; exit 1 if any",
+    )
+    derive_io.set_defaults(handler=_derive_activation_io)
     return parser
 
 

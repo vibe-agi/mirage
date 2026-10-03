@@ -1,0 +1,152 @@
+#include "mirage/backends/deepseek_v41_ffn/prefill_engram_v41.h"
+
+#include "deepseek_v41_ffn_engram_quant.hpp"
+#include "deepseek_v41_ffn_engram_wkv.hpp"
+#include "deepseek_v41_ffn_glue.hpp"
+
+#include <cuda.h>
+
+#include <array>
+#include <cstdint>
+#include <new>
+
+namespace {
+namespace e = mirage::backends::deepseek_v41_ffn::embedded;
+
+constexpr int kColumns = 24 * 256;      // Engram embedding per row
+constexpr int kScaleBlocks = kColumns / 32;
+constexpr int kKv = 5 * 5120;           // 4 keys + value
+constexpr unsigned kWkvTiles = kKv / 128;
+constexpr int kMaxRows = 65'535;        // gridDim.y of the dequant launch
+
+constexpr unsigned long long align256(unsigned long long value) { return (value + 255) & ~255ULL; }
+
+struct Views {
+  CUdeviceptr quantized, scales, kv, gates;
+  unsigned long long bytes;
+};
+Views views(CUdeviceptr base, int rows) {
+  const auto r = static_cast<unsigned long long>(rows);
+  Views v{};
+  unsigned long long at = 0;
+  v.quantized = base + at;
+  at = align256(at + r * kColumns);
+  v.scales = base + at;
+  at = align256(at + r * kScaleBlocks);
+  v.kv = base + at;
+  at = align256(at + r * kKv * 2);
+  v.gates = base + at;
+  at = align256(at + r * 4 * sizeof(float));
+  v.bytes = at;
+  return v;
+}
+
+bool load(CUmodule& module, const unsigned char* image) {
+  return cuModuleLoadData(&module, image) == CUDA_SUCCESS && module != nullptr;
+}
+bool function(CUmodule module, CUfunction& out, const char* name, int shared_bytes) {
+  return cuModuleGetFunction(&out, module, name) == CUDA_SUCCESS && out != nullptr &&
+         cuFuncLoad(out) == CUDA_SUCCESS &&
+         (shared_bytes == 0 ||
+          cuFuncSetAttribute(out, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, shared_bytes) ==
+              CUDA_SUCCESS);
+}
+
+}  // namespace
+
+struct MirageV41PrefillEngram {
+  CUmodule glue{}, quant_module{}, wkv_module{};
+  CUfunction dequant{}, gate{}, quant{}, wkv{};
+  ~MirageV41PrefillEngram() {
+    for (CUmodule module : {glue, quant_module, wkv_module})
+      if (module != nullptr) cuModuleUnload(module);
+  }
+};
+
+extern "C" MirageV41PrefillEngram* mirage_v41_prefill_engram_create(const char** reason) {
+  auto* engram = new (std::nothrow) MirageV41PrefillEngram{};
+  const auto failed = [&](const char* text) -> MirageV41PrefillEngram* {
+    if (reason != nullptr) *reason = text;
+    delete engram;
+    return nullptr;
+  };
+  if (engram == nullptr) return failed("Engram prefill handle allocation failed");
+  CUcontext context{};
+  if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || context == nullptr)
+    return failed("Engram prefill needs a current CUDA context");
+  // Same functions and dynamic shared memory settings as the Plugin's C1 path.
+  if (!load(engram->glue, e::glue_cubin) ||
+      !function(engram->glue, engram->dequant, "deepseek_v41_engram_dequantize_rows", 0) ||
+      !function(engram->glue, engram->gate, "deepseek_v41_engram_gate", 0) ||
+      !load(engram->quant_module, e::engram_quant_cubin) ||
+      !function(engram->quant_module, engram->quant, "act_quant_kernel__kernel", 2048) ||
+      !load(engram->wkv_module, e::engram_wkv_cubin) ||
+      !function(engram->wkv_module, engram->wkv, "fp8_gemm_kernel__kernel", 10240))
+    return failed("Engram prefill cubin load failed");
+  return engram;
+}
+
+extern "C" void mirage_v41_prefill_engram_destroy(MirageV41PrefillEngram* engram) { delete engram; }
+
+extern "C" cudaError_t mirage_v41_prefill_engram_rows(const MirageV41PrefillEngram* engram,
+                                                      const void* weight, const void* scale,
+                                                      int rows, void* out, cudaStream_t stream) {
+  if (engram == nullptr || weight == nullptr || scale == nullptr || out == nullptr || rows < 1 ||
+      rows > kMaxRows)
+    return cudaErrorInvalidValue;
+  auto row_weight = reinterpret_cast<CUdeviceptr>(weight);
+  auto row_scale = reinterpret_cast<CUdeviceptr>(scale);
+  auto embed = reinterpret_cast<CUdeviceptr>(out);
+  std::array<void*, 3> arguments{&row_weight, &row_scale, &embed};
+  return cuLaunchKernel(engram->dequant, 24, static_cast<unsigned>(rows), 1, 256, 1, 1, 0,
+                        reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
+             ? cudaSuccess
+             : cudaErrorLaunchFailure;
+}
+
+extern "C" unsigned long long mirage_v41_prefill_engram_workspace(int max_rows) {
+  return max_rows < 1 ? 0 : views(0, max_rows).bytes;
+}
+
+extern "C" void mirage_v41_prefill_engram_views(void* workspace, int rows, void** kv, float** gates) {
+  const Views v = views(reinterpret_cast<CUdeviceptr>(workspace), rows < 1 ? 1 : rows);
+  if (kv != nullptr) *kv = reinterpret_cast<void*>(v.kv);
+  if (gates != nullptr) *gates = reinterpret_cast<float*>(v.gates);
+}
+
+extern "C" cudaError_t mirage_v41_prefill_engram_gate(const MirageV41PrefillEngram* engram,
+                                                      const MirageV41PrefillEngramV1* args,
+                                                      cudaStream_t stream) {
+  if (engram == nullptr || args == nullptr || args->rows < 1 || args->rows > kMaxRows ||
+      args->table_rows == nullptr || args->hc == nullptr || args->wkv == nullptr ||
+      args->wkv_scale == nullptr || args->q_weight == nullptr || args->k_weight == nullptr ||
+      args->workspace == nullptr ||
+      reinterpret_cast<std::uintptr_t>(args->workspace) % 256 != 0 ||
+      args->workspace_bytes < mirage_v41_prefill_engram_workspace(args->rows))
+    return cudaErrorInvalidValue;
+  const auto launch_stream = reinterpret_cast<CUstream>(stream);
+  const auto rows = static_cast<unsigned>(args->rows);
+  const Views v = views(reinterpret_cast<CUdeviceptr>(args->workspace), args->rows);
+  auto embed = reinterpret_cast<CUdeviceptr>(args->table_rows);
+  auto quantized = v.quantized, scales = v.scales, kv = v.kv, gates = v.gates;
+  auto wkv = reinterpret_cast<CUdeviceptr>(args->wkv);
+  auto wkv_scale = reinterpret_cast<CUdeviceptr>(args->wkv_scale);
+  auto q = reinterpret_cast<CUdeviceptr>(args->q_weight);
+  auto k = reinterpret_cast<CUdeviceptr>(args->k_weight);
+  auto hc = reinterpret_cast<CUdeviceptr>(args->hc);
+  int m = args->rows;
+  // act_quant: one 32-row x 32-column tile per block; rows beyond M are masked.
+  std::array<void*, 4> quant_arguments{&scales, &embed, &quantized, &m};
+  // wkv: 32 x 128 tiles over a rasterized (N tiles, M tiles) grid.
+  std::array<void*, 6> wkv_arguments{&quantized, &wkv, &kv, &scales, &wkv_scale, &m};
+  // gate: one (row, copy) per block at the C1 geometry; x and output alias.
+  std::array<void*, 6> gate_arguments{&hc, &kv, &q, &k, &gates, &hc};
+  const bool ok =
+      cuLaunchKernel(engram->quant, (rows + 31) / 32, kScaleBlocks, 1, 128, 1, 1, 2048,
+                     launch_stream, quant_arguments.data(), nullptr) == CUDA_SUCCESS &&
+      cuLaunchKernel(engram->wkv, kWkvTiles, (rows + 31) / 32, 1, 128, 1, 1, 10240,
+                     launch_stream, wkv_arguments.data(), nullptr) == CUDA_SUCCESS &&
+      cuLaunchKernel(engram->gate, 4 * rows, 1, 1, 128, 1, 1, 0, launch_stream,
+                     gate_arguments.data(), nullptr) == CUDA_SUCCESS;
+  return ok ? cudaSuccess : cudaErrorLaunchFailure;
+}

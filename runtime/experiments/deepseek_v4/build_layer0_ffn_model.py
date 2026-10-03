@@ -14,6 +14,7 @@ from pathlib import Path
 from mirage.adapters.deepseek_v4 import inspect_deepseek_v4_text
 from mirage.adapters.deepseek_v4_fp4 import DeepseekV4Fp4ExpertBlockCompiler
 from mirage.adapters.deepseek_v4_layer0_ffn import (
+    LONG_CONTEXT_CAPACITIES,
     DeepseekV4ResidentCompiler,
     compile_deepseek_v4_hash_ffn_plan,
     compile_deepseek_v4_hash_prefix3_plan,
@@ -26,6 +27,12 @@ from mirage.adapters.deepseek_v4_layer0_ffn import (
     specialize_deepseek_v4_tp2_shared,
     specialize_deepseek_v4_bf16_projections,
     specialize_deepseek_v4_fp8_woa_tp2,
+    specialize_deepseek_v4_fused_input_projections,
+    specialize_deepseek_v4_shared_before_experts,
+    specialize_deepseek_v4_shared_before_router,
+    specialize_deepseek_v4_contiguous_kv,
+    specialize_deepseek_v4_bf16_routed_output,
+    specialize_deepseek_v4_local_argmax,
 )
 from mirage.execution_build import ExecutionBuildContract, compile_execution_package
 from mirage.inspection import inspect_model
@@ -187,7 +194,14 @@ def run(model: Path, output: Path, token_id: int, *, layer_id: int = 0,
         reuse_experts: Path | None = None,
         tensor_parallel_world: int = 1,
         bf16_projections: bool = False,
-        fp8_woa_tp2: bool = False, fp8_wo_tp2: bool = False) -> dict[str, object]:
+        fp8_woa_tp2: bool = False, fp8_wo_tp2: bool = False,
+        fused_input_projections: bool = False,
+        shared_before_experts: bool = False,
+        shared_before_router: bool = False,
+        contiguous_kv: bool = False,
+        bf16_routed_output: bool = False,
+        local_argmax: bool = False,
+        positions: int | None = None) -> dict[str, object]:
     model = model.resolve()
     output = output.resolve()
     if not output.parent.is_dir() or output.is_symlink():
@@ -200,13 +214,23 @@ def run(model: Path, output: Path, token_id: int, *, layer_id: int = 0,
     )
     config = json.loads((model / "config.json").read_bytes())
     contract = inspect_deepseek_v4_text(config, inspection)
+    if positions is not None and not (full_text or ratio4_layer or ratio128_layer or
+                                      (full_layer and not window_prefix2 and
+                                       not hash_prefix3 and not prefix4)):
+        raise ValueError("--positions applies to full text and single full layers only")
+    if positions in LONG_CONTEXT_CAPACITIES and not (
+            tensor_parallel_world == 2 and fp8_wo_tp2 and fused_input_projections and
+            contiguous_kv):
+        # The long-context Plugin path is the serving TP2 path with contiguous KV.
+        raise ValueError("long-context --positions requires --tensor-parallel-world 2 "
+                         "--fp8-wo-tp2 --fused-input-projections --contiguous-kv")
     if full_text:
         if (not full_layer or window_prefix2 or ratio4_layer or
                 ratio128_layer or hash_prefix3 or prefix4 or layer_id != 0):
             raise ValueError("full text requires full layer mode from layer 0")
         plan, recipes = compile_deepseek_v4_text_plan(
             contract, model_id=inspection.model_id,
-            revision=inspection.revision)
+            revision=inspection.revision, positions=positions)
         layer_ids = tuple(range(contract.num_hidden_layers))
     elif prefix4:
         if (not full_layer or window_prefix2 or ratio4_layer or
@@ -229,14 +253,14 @@ def run(model: Path, output: Path, token_id: int, *, layer_id: int = 0,
             raise ValueError("ratio-128 requires isolated full layer mode")
         plan, recipes = compile_deepseek_v4_ratio128_layer_plan(
             contract, layer_id=layer_id, model_id=inspection.model_id,
-            revision=inspection.revision)
+            revision=inspection.revision, positions=positions)
         layer_ids = (layer_id,)
     elif ratio4_layer:
         if not full_layer or window_prefix2:
             raise ValueError("ratio-4 requires isolated full layer mode")
         plan, recipes = compile_deepseek_v4_ratio4_layer_plan(
             contract, layer_id=layer_id, model_id=inspection.model_id,
-            revision=inspection.revision)
+            revision=inspection.revision, positions=positions)
         layer_ids = (layer_id,)
     elif window_prefix2:
         if not full_layer or layer_id != 0:
@@ -250,7 +274,8 @@ def run(model: Path, output: Path, token_id: int, *, layer_id: int = 0,
                         else compile_deepseek_v4_hash_ffn_plan)
         plan, recipes = compile_plan(
             contract, layer_id=layer_id, model_id=inspection.model_id,
-            revision=inspection.revision)
+            revision=inspection.revision,
+            **({"positions": positions} if full_layer and positions is not None else {}))
         layer_ids = (layer_id,)
     if tensor_parallel_world == 2:
         plan, recipes = specialize_deepseek_v4_tp2_shared(
@@ -264,6 +289,33 @@ def run(model: Path, output: Path, token_id: int, *, layer_id: int = 0,
     if fp8_woa_tp2 or fp8_wo_tp2:
         plan, recipes = specialize_deepseek_v4_fp8_woa_tp2(
             plan, recipes, row_parallel_wob=fp8_wo_tp2)
+    if fused_input_projections:
+        if not fp8_wo_tp2:
+            raise ValueError("fused input projections require --fp8-wo-tp2")
+        plan, recipes = specialize_deepseek_v4_fused_input_projections(
+            plan, recipes)
+    if contiguous_kv:
+        if not fused_input_projections:
+            raise ValueError("contiguous KV state requires --fused-input-projections")
+        plan, recipes = specialize_deepseek_v4_contiguous_kv(plan, recipes)
+    if shared_before_experts and shared_before_router:
+        raise ValueError("choose one of --shared-before-experts / --shared-before-router")
+    if shared_before_experts:
+        if not fused_input_projections:
+            raise ValueError("shared-before-experts requires --fused-input-projections")
+        plan, recipes = specialize_deepseek_v4_shared_before_experts(plan, recipes)
+    if shared_before_router:
+        if not fused_input_projections:
+            raise ValueError("shared-before-router requires --fused-input-projections")
+        plan, recipes = specialize_deepseek_v4_shared_before_router(plan, recipes)
+    if bf16_routed_output:
+        if not fused_input_projections:
+            raise ValueError("BF16 routed output requires --fused-input-projections")
+        plan, recipes = specialize_deepseek_v4_bf16_routed_output(plan, recipes)
+    if local_argmax:
+        if not (full_text and tensor_parallel_world == 2):
+            raise ValueError("local argmax requires --full-text with TP2")
+        plan, recipes = specialize_deepseek_v4_local_argmax(plan, recipes)
 
     tables = tuple(next(item for item in contract.source_tensors
                         if item.layer_id == layer and
@@ -311,9 +363,19 @@ def run(model: Path, output: Path, token_id: int, *, layer_id: int = 0,
                          "mirage.deepseek_v4.hash_ffn_resident.v1"),
             config_sha256=contract.config_canonical_sha256,
             transform_contract={"source_layout_sha256": inspection.layout_sha256,
-                                "transform": ("fp8-wo-serving-tp2-v1"
-                                              if fp8_wo_tp2 else
-                                              "full-text-resident-v1"
+                                "transform": (
+                                    "fp8-wo-serving-fused-input"
+                                    + ("-contiguous-kv" if contiguous_kv else "")
+                                    + ("-shared-first" if shared_before_experts else "")
+                                    + ("-shared-before-router" if shared_before_router else "")
+                                    + ("-bf16-routed" if bf16_routed_output else "")
+                                    + ("-local-argmax" if local_argmax else "")
+                                    + (f"-p{positions}" if positions else "")
+                                    + "-tp2-v1"
+                                    if fused_input_projections else
+                                    "fp8-wo-serving-tp2-v1"
+                                    if fp8_wo_tp2 else
+                                    "full-text-resident-v1"
                                               if full_text else
                                               "prefix4-resident-v1" if prefix4 else
                                               "hash-prefix3-resident-v1"
@@ -337,6 +399,20 @@ def run(model: Path, output: Path, token_id: int, *, layer_id: int = 0,
     expected_views = len(plan["resident_operands"])
     if len(resident["views"]) != expected_views:
         raise ValueError("bounded Resident view closure differs")
+    if fused_input_projections:
+        # The fused N=1536 launch reads WKV rows/scales directly after WQ-A's.
+        # The Plugin re-checks this at activation; fail here first so a layout
+        # or alignment change never publishes an unloadable Package.
+        placed = {view["view_id"]: view for view in resident["views"]}
+        for node in plan["nodes"]:
+            if not str(node["operation_id"]).endswith(".prepare"):
+                continue
+            views = node["resident_views"]
+            for lead, follower in ((views[4], views[9]), (views[5], views[10])):
+                if (placed[follower]["offset"] !=
+                        placed[lead]["offset"] + placed[lead]["length"]):
+                    raise ValueError(
+                        f"fused WQ-A/WKV operands are not adjacent: {lead}")
 
     physical = build_physical_manifest(
         inspection, plan_expert_ownership(inspection, ("local",)))
@@ -445,6 +521,16 @@ if __name__ == "__main__":
     parser.add_argument("--bf16-projections", action="store_true")
     parser.add_argument("--fp8-woa-tp2", action="store_true")
     parser.add_argument("--fp8-wo-tp2", action="store_true")
+    parser.add_argument("--fused-input-projections", action="store_true")
+    parser.add_argument("--shared-before-experts", action="store_true")
+    parser.add_argument("--shared-before-router", action="store_true")
+    parser.add_argument("--contiguous-kv", action="store_true")
+    parser.add_argument("--bf16-routed-output", action="store_true")
+    parser.add_argument("--local-argmax", action="store_true")
+    parser.add_argument("--positions", type=int, choices=(256, *LONG_CONTEXT_CAPACITIES),
+                        default=None,
+                        help="admitted position capacity (default: legacy p16 graph; "
+                             "512 .. 1048576 selects the long-context Plan)")
     args = parser.parse_args()
     print(json.dumps(run(args.model, args.output, args.token_id,
                          layer_id=args.layer,
@@ -459,4 +545,12 @@ if __name__ == "__main__":
                          tensor_parallel_world=args.tensor_parallel_world,
                          bf16_projections=args.bf16_projections,
                          fp8_woa_tp2=args.fp8_woa_tp2,
-                         fp8_wo_tp2=args.fp8_wo_tp2), sort_keys=True))
+                         fp8_wo_tp2=args.fp8_wo_tp2,
+                         fused_input_projections=args.fused_input_projections,
+                         shared_before_experts=args.shared_before_experts,
+                         shared_before_router=args.shared_before_router,
+                         contiguous_kv=args.contiguous_kv,
+                         bf16_routed_output=args.bf16_routed_output,
+                         local_argmax=args.local_argmax,
+                         positions=args.positions),
+                     sort_keys=True))

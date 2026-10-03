@@ -1,8 +1,34 @@
-"""Build the official DeepSeek-V4.1 text Model Package from verified shards."""
+"""Build one DeepSeek-V4.1 rank-local Model Package (decision D1: SPMD TP2/EP2).
+
+Rank r's Package holds rank r's official TP2 shard of the Resident weights,
+the rank-local C1 Plan, the owner-r routed Expert pool and, on rank 0 only,
+both Engram tables.  Expert packs and Engram shards are EXISTING verified
+payloads: never rebuilt, copied or hardlinked (a new link changes the inode's
+ctime and would stale every existing Model Binding of that inode).  The
+Package tree holds 0-byte placeholders at their paths; whoever binds or serves
+the Package bind-mounts the real file over each placeholder (``mounts.json``)
+and binding inherits the verified content identity of the very same inode.
+
+Phases (idempotent, fail closed, writing only inside --output unless noted):
+  rope      GPU, once: the 1,048,576-row compressed-attention YaRN literal under
+            the official CUDA device policy, written to --rope-literal (+ .json
+            receipt).  Shorter Plans use its prefix.
+  prepare   model/plan.json (must equal the frozen Build plan) + control.json.
+  resident  CPU: the rank's Resident pack from verified source shards.
+  assemble  Expert index copy, placeholders, Engram descriptors,
+            model/model.index.json, mounts.json, memory-budget.json.
+  bind      inside a container with mounts.json applied: binding.json, then a
+            Rule-H-sized activation.json and publication.json.
+
+Example (Head, rank 0; see scratchpad v2 build script for the containers):
+  python3 -B build_package.py --evidence E --build-plan P --rank 0 \\
+    --output /tmp/mirage-dsv41-rank0-p131072 --phase prepare --source S
+"""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,48 +39,43 @@ REPO = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "src"))
 
-from mirage.adapters.deepseek_v41 import inspect_deepseek_v41
-from mirage.adapters.deepseek_v41_fp4 import DeepseekV41Fp4ExpertBlockCompiler
-from mirage.adapters.deepseek_v41_plan import (
-    compile_deepseek_v41_text_plan,
-    deepseek_v41_workspace_bytes,
-)
+from mirage.adapters.deepseek_v41_budget import deepseek_v41_memory_budget
+from mirage.adapters.deepseek_v41_rank_audit import audit_rank_resident
 from mirage.adapters.deepseek_v41_resident import (
     DeepseekV41ResidentCompiler,
-    compile_deepseek_v41_resident_recipes,
+    compile_deepseek_v41_rank_resident_recipes,
     compile_deepseek_v41_rope_literal,
 )
-from mirage.execution_build import ExecutionBuildContract, compile_execution_package
-from mirage.io_reader import BufferedPreadReader
-from mirage.model_activation import (
-    parse_model_activation_manifest,
-    validate_model_activation,
+from mirage.io_reader import BufferedPreadReader, LocalFileIdentity
+from mirage.model_activation import MODEL_PAGE_TABLE_ENTRY_BYTES_V1
+from mirage.model_binding import ModelBindingFile, ModelLocalBindingReceipt
+from mirage.model_package import (
+    describe_model_package_files,
+    describe_model_runtime_package,
+    verify_model_package,
 )
-from mirage.model_binding import bind_model_package
-from mirage.model_package import validate_model_plan
-from mirage.ownership import plan_expert_ownership
-from mirage.physical import build_physical_manifest
-from mirage.resident_build import (
-    ResidentBuildContract,
-    compile_resident_package,
+from mirage.resident_build import ResidentBuildContract, compile_resident_package
+from mirage.rule_h import derive_rule_h, read_mem_total
+from runtime.experiments.deepseek_v41.full_target_build.plan_build import (
+    OWNERS,
+    compile_rank_plans,
+    load_contract,
 )
 from runtime.experiments.deepseek_v41.layer0_ffn.build_package import (
     LAYOUT_SHA,
     MODEL,
-    NATIVE_RECEIPT_SHA,
     REVISION,
-    ROUTED_WORKSPACE,
     TOKENIZER_SHA,
     digest,
     encoded,
-    load_inspection,
     put,
     read,
     require,
 )
 
-OWNERS = ("head", "worker")
 HASH_RECEIPT_SHA = "2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536"
+ROPE_POSITIONS = 1_048_576
+ROPE_ROW_BYTES = 32 * 2 * 4
 ROPE_PREFIXES = (
     ("native-layer2-full/oracle/rope_positions0_1_fp32.bin", 512,
      "b50a45b77f4480dd8a9b214d1cd9f6ae1b94fe2c7c40dff28a6c763cde15fe4b"),
@@ -67,101 +88,67 @@ HASH_LITERALS = {
     "resident.engram.offsets": "offsets.i64",
     "resident.engram.multipliers": "multipliers.i64",
 }
+EXPERT_KERNEL = "deepseek_v41.fp4_routed_expert.v1"
+EXPERT_QUANTIZATION = "fp4-e2m1-ue8m0-group32-v1"
+SMALL_FILE_BYTES = 64 * 1024**2
+MOUNTS_KIND = "deepseek-v41-rank-package-mounts"
 
 
-def _definition(evidence: Path, build_plan_path: Path):
+def _definition(evidence: Path, build_plan_path: Path, rank: int):
+    """Recompile rank ``rank``'s Plan and prove it equals the frozen Build plan."""
+    require(rank in (0, 1), "rank must be 0 or 1")
     raw_build_plan = read(build_plan_path)
     build_plan = json.loads(raw_build_plan)
     require(build_plan.get("schema_version") == 1 and
-            build_plan.get("kind") == "deepseek-v41-text-full-build-plan" and
+            build_plan.get("kind") == "deepseek-v41-rank-package-build-plan" and
             build_plan.get("identity", {}).get("model_id") == MODEL and
             build_plan["identity"].get("revision") == REVISION and
-            build_plan["identity"].get("source_layout_sha256") == LAYOUT_SHA and
-            build_plan.get("strategy", {}).get("build_node") == "head",
-            "frozen full Build plan identity differs")
-    inspection = load_inspection(evidence)
-    config = json.loads(read(evidence / "bounded-inputs/reference/config.json"))
+            build_plan["identity"].get("source_layout_sha256") == LAYOUT_SHA,
+            "frozen rank Build plan identity differs")
     require(digest(read(evidence / "bounded-inputs/reference/tokenizer.json")) ==
             TOKENIZER_SHA, "official tokenizer differs")
-    contract = inspect_deepseek_v41(config, inspection)
+    inspection, contract = load_contract(evidence)
     max_positions = build_plan.get("target", {}).get("max_positions")
-    require(type(max_positions) is int, "frozen Build position capacity differs")
-    plan = compile_deepseek_v41_text_plan(
-        contract, model_id=MODEL, revision=REVISION,
-        tokenizer_sha256=TOKENIZER_SHA,
-        workspace_bytes=deepseek_v41_workspace_bytes(),
-        max_positions=max_positions)
-    validation = validate_model_plan(plan)
-    budget = build_plan.get("output_budget", {})
-    require((validation.resident_operand_count, validation.resident_operand_bytes,
-             validation.session_state_bytes) ==
-            (budget.get("resident_views"), budget.get("resident_bytes_before_alignment"),
-             budget.get("session_state_bytes")),
-            "frozen Build budget and Model Plan differ")
-    ownership = plan_expert_ownership(inspection, OWNERS)
-    require(ownership.to_dict() == build_plan.get("ownership"),
-            "frozen Build Expert ownership differs")
-    recipes = compile_deepseek_v41_resident_recipes(contract, plan)
-    return (raw_build_plan, build_plan, inspection, contract, plan, ownership, recipes)
+    plan = compile_rank_plans(contract, max_positions)[rank]
+    frozen = build_plan["ranks"][rank]
+    require(frozen.get("tp_rank") == rank and frozen.get("host") == OWNERS[rank] and
+            frozen.get("plan_sha256") == digest(encoded(plan)),
+            "frozen rank Build plan and compiled rank Plan differ")
+    recipes = compile_deepseek_v41_rank_resident_recipes(contract, plan, rank)
+    return raw_build_plan, build_plan, inspection, contract, plan, recipes
 
 
-def _verify_acquisition(source: Path, raw_build_plan: bytes,
-                        build_plan: dict[str, object]) -> bytes:
+def _verify_sources(source: Path, rows: list[dict[str, object]]) -> bytes:
+    """Prove each needed shard is the acquired, SHA-verified file (no rehash)."""
     payload = read(source / "acquisition.json")
     receipt = json.loads(payload)
-    rows = [item for item in build_plan["shards"]
-            if item.get("acquire_on") == "head"]
     require(receipt.get("schema_version") == 1 and
             receipt.get("kind") == "deepseek-v41-text-source-acquisition" and
-            receipt.get("node") == "head" and receipt.get("model_id") == MODEL and
-            receipt.get("revision") == REVISION and
-            receipt.get("plan_sha256") == digest(raw_build_plan) and
-            receipt.get("file_count") == len(rows) and
-            receipt.get("verified_bytes") == sum(item["bytes"] for item in rows),
-            "full source acquisition receipt differs")
-    files = receipt.get("files")
-    require(isinstance(files, list) and len(files) == len(rows),
-            "full source acquisition file closure differs")
-    by_path = {item.get("path"): item for item in files if isinstance(item, dict)}
-    require(len(by_path) == len(rows), "full source acquisition paths differ")
+            receipt.get("model_id") == MODEL and receipt.get("revision") == REVISION,
+            "source acquisition receipt differs")
+    files = {item.get("path"): item for item in receipt.get("files", [])
+             if isinstance(item, dict)}
     for row in rows:
-        item = by_path.get(row["path"])
+        item = files.get(row["path"])
         require(item is not None and item.get("bytes") == row["bytes"] and
                 item.get("sha256") == row["sha256"],
-                "full source acquisition content identity differs: " + row["path"])
+                "source acquisition content identity differs: " + str(row["path"]))
         reader = BufferedPreadReader(source / row["path"])
         try:
             identity = reader.identity
             require((identity.device, identity.inode, identity.size, identity.mtime_ns) ==
                     (item.get("device"), item.get("inode"), item.get("bytes"),
                      item.get("mtime_ns")),
-                    "full source acquisition file identity differs: " + row["path"])
+                    "source file identity differs from its acquisition: " + str(row["path"]))
         finally:
             reader.close()
     return payload
 
 
-def _control(raw_build_plan: bytes, acquisition: bytes, plan: dict[str, object],
-             build_plan: dict[str, object]) -> dict[str, object]:
-    return {
-        "schema_version": 1,
-        "model_id": MODEL,
-        "revision": REVISION,
-        "source_layout_sha256": LAYOUT_SHA,
-        "build_plan_sha256": digest(raw_build_plan),
-        "acquisition_receipt_sha256": digest(acquisition),
-        "model_plan_sha256": digest(encoded(plan)),
-        "max_positions": plan["limits"]["max_positions"],
-        "resident_views": build_plan["output_budget"]["resident_views"],
-        "expert_bytes_by_owner": build_plan["output_budget"]["expert_bytes_by_owner"],
-    }
-
-
-def _literals(evidence: Path, contract, max_positions: int) -> dict[str, bytes]:
+def _hash_literals(evidence: Path) -> dict[str, bytes]:
     root = evidence / "native-engram-hash/oracle"
     receipt_payload = read(root / "receipt.json")
-    require(digest(receipt_payload) == HASH_RECEIPT_SHA,
-            "Engram hash Oracle receipt differs")
+    require(digest(receipt_payload) == HASH_RECEIPT_SHA, "Engram hash Oracle receipt differs")
     receipt = json.loads(receipt_payload)
     literals = {}
     for view_id, filename in HASH_LITERALS.items():
@@ -172,85 +159,84 @@ def _literals(evidence: Path, contract, max_positions: int) -> dict[str, bytes]:
                 metadata.get("sha256") == digest(payload),
                 "Engram hash literal differs: " + filename)
         literals[view_id] = payload
-    rope = compile_deepseek_v41_rope_literal(contract, max_positions)
+    return literals
+
+
+def _check_rope_prefixes(evidence: Path, rope: bytes) -> None:
     for relative, length, expected_sha in ROPE_PREFIXES:
         expected = read(evidence / relative)
         require(len(expected) == length and digest(expected) == expected_sha and
                 rope[:length] == expected,
                 "compressed RoPE literal differs from frozen Oracle: " + relative)
-    literals["resident.rope.compressed"] = rope
-    return literals
 
 
-def _execution_contract(contract, owner: str) -> ExecutionBuildContract:
-    return ExecutionBuildContract(
-        compiler_id="mirage.deepseek_v41.fp4_direct.v1",
-        package_kind="mirage-expert-execution-package",
-        scope=f"text-routed-experts-{owner}",
-        config_sha256=contract.config_canonical_sha256,
-        target_sm="sm_121", kernel_id="deepseek_v41.fp4_routed_expert.v1",
-        kernel_plugin_abi=1, quantization_id="fp4-e2m1-ue8m0-group32-v1",
-        quantization={"method": "fp4", "weight": "e2m1-packed",
-                      "scale": "e8m0", "group_size": 32,
-                      "online_repack": False},
-        workspace={"bytes_per_token": ROUTED_WORKSPACE, "max_tokens": 1,
-                   "layout_id": "deepseek-v41-full-tp2-sequential-v1",
-                   "native_receipt_sha256": NATIVE_RECEIPT_SHA},
-        alignment=4096)
-
-
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+def _write_new(path: Path, payload: bytes) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     try:
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(descriptor, view):]
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
 
 
-def _link_verified(source: Path, target: Path, expected: dict[str, object]) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    require(not source.is_symlink(), "Engram source must not be a symlink: " + source.name)
-    source_info = source.stat()
-    require(stat.S_ISREG(source_info.st_mode) and
-            (source_info.st_dev, source_info.st_ino, source_info.st_size,
-             source_info.st_mtime_ns) ==
-            (expected["device"], expected["inode"], expected["bytes"],
-             expected["mtime_ns"]),
-            "Engram source identity differs: " + source.name)
-    if not target.exists():
-        os.link(source, target, follow_symlinks=False)
-        _fsync_directory(target.parent)
-    target_info = target.stat()
-    require(stat.S_ISREG(target_info.st_mode) and
-            (target_info.st_dev, target_info.st_ino) ==
-            (source_info.st_dev, source_info.st_ino),
-            "Engram artifact is not the admitted source hardlink: " + target.name)
+def build_rope_literal(evidence: Path, output: Path) -> dict[str, object]:
+    """GPU: the full literal; prefixes of shorter direct builds must match it."""
+    import torch
+    require(torch.cuda.is_available(), "the RoPE literal Build requires CUDA")
+    _inspection, contract = load_contract(evidence)
+    rope = compile_deepseek_v41_rope_literal(contract, ROPE_POSITIONS, device="cuda")
+    _check_rope_prefixes(evidence, rope)
+    prefix_checks = {}
+    for positions in (65_536, 131_072):
+        direct = compile_deepseek_v41_rope_literal(contract, positions, device="cuda")
+        require(direct == rope[:positions * ROPE_ROW_BYTES],
+                f"RoPE row independence fails at {positions} positions")
+        prefix_checks[str(positions)] = digest(direct)
+    receipt = {
+        "schema_version": 1, "kind": "deepseek-v41-compressed-rope-literal",
+        "positions": ROPE_POSITIONS, "bytes": len(rope), "sha256": digest(rope),
+        "row_bytes": ROPE_ROW_BYTES, "device": torch.cuda.get_device_name(),
+        "torch": torch.__version__, "cuda": torch.version.cuda,
+        "frozen_oracle_prefixes": [item[0] for item in ROPE_PREFIXES],
+        "direct_prefix_sha256": prefix_checks,
+    }
+    if output.exists():
+        require(read(output, limit=len(rope)) == rope, "a different RoPE literal exists")
+    else:
+        _write_new(output, rope)
+    put(output.with_name(output.name + ".json"), receipt)
+    return receipt
 
 
-def _publish_artifacts(package: Path, source: Path, acquisition: bytes,
-                       build_plan: dict[str, object], contract) -> list[dict[str, object]]:
-    receipt_files = {item["path"]: item
-                     for item in json.loads(acquisition)["files"]}
-    shard_plan = {item["path"]: item for item in build_plan["shards"]}
-    tables = {}
-    for tensor in contract.source_tensors:
-        if tensor.role in {"engram.embed.weight", "engram.embed.scale"}:
-            tables.setdefault(tensor.layer_id, {})[tensor.role] = tensor.tensor
-    require(set(tables) == {1, 14} and all(len(item) == 2 for item in tables.values()),
-            "Engram random-access table closure differs")
-    artifacts = []
-    for table_index, layer in enumerate((1, 14)):
+def _rope_prefix(evidence: Path, literal: Path, positions: int) -> tuple[bytes, str]:
+    receipt_raw = read(literal.with_name(literal.name + ".json"))
+    receipt = json.loads(receipt_raw)
+    require(receipt.get("kind") == "deepseek-v41-compressed-rope-literal" and
+            receipt.get("positions") == ROPE_POSITIONS and
+            receipt.get("bytes") == ROPE_POSITIONS * ROPE_ROW_BYTES,
+            "RoPE literal receipt differs")
+    rope = read(literal, limit=receipt["bytes"])
+    require(digest(rope) == receipt["sha256"], "RoPE literal bytes differ from receipt")
+    _check_rope_prefixes(evidence, rope)
+    return rope[:positions * ROPE_ROW_BYTES], digest(receipt_raw)
+
+
+def _engram_descriptors(contract, build_plan: dict[str, object]) -> dict[int, dict[str, object]]:
+    tables: dict[int, dict[str, object]] = {}
+    for source in contract.source_tensors:
+        if source.role in {"engram.embed.weight", "engram.embed.scale"}:
+            tables.setdefault(source.layer_id, {})[source.role] = source.tensor
+    frozen = {item["layer_id"]: item for item in build_plan["ranks"][0]["engram_tables"]}
+    require(set(tables) == set(frozen) == {1, 14}, "Engram random-access table closure differs")
+    result = {}
+    for table_index, layer in enumerate(sorted(tables)):
         weight = tables[layer]["engram.embed.weight"]
         scale = tables[layer]["engram.embed.scale"]
-        require(weight.shard == scale.shard and
-                shard_plan[weight.shard].get("retain_as_random_access_artifact_on") == "head",
+        require(weight.shard == scale.shard == frozen[layer]["shard"],
                 "Engram random-access shard placement differs")
-        shard_id = f"engram.layer{layer}.rows.shard"
-        descriptor_id = f"engram.layer{layer}.rows.descriptor"
-        shard_target = package / "artifacts" / weight.shard
-        _link_verified(source / weight.shard, shard_target,
-                       receipt_files[weight.shard])
-        descriptor = {
+        result[layer] = {
             "schema_version": 1,
             "kind": "deepseek-v41-engram-shard-store",
             "model_id": MODEL,
@@ -260,174 +246,361 @@ def _publish_artifacts(package: Path, source: Path, acquisition: bytes,
                 "table_index": table_index,
                 "layer_id": layer,
                 "rows": weight.shape[0],
-                "artifact_id": shard_id,
+                "artifact_id": f"engram.layer{layer}.rows.shard",
                 "weight": {"offset": weight.offset, "bytes": weight.storage_bytes,
                            "row_bytes": weight.shape[1], "dtype": weight.dtype},
                 "scale": {"offset": scale.offset, "bytes": scale.storage_bytes,
                           "row_bytes": scale.shape[1], "dtype": scale.dtype},
             },
         }
-        descriptor_path = package / "artifacts" / f"engram-layer{layer}.json"
-        put(descriptor_path, descriptor)
-        descriptor_payload = read(descriptor_path)
-        artifacts.extend((
-            {"artifact_id": descriptor_id, "role": "random-access-index",
-             "relative_path": descriptor_path.relative_to(package).as_posix(),
-             "sha256": digest(descriptor_payload), "bytes": len(descriptor_payload)},
-            {"artifact_id": shard_id, "role": "random-access-store",
-             "relative_path": shard_target.relative_to(package).as_posix(),
-             "sha256": shard_plan[weight.shard]["sha256"],
-             "bytes": shard_plan[weight.shard]["bytes"]},
-        ))
-    return artifacts
+    return result
+
+
+def _placeholder(path: Path) -> None:
+    """0-byte file that a bind mount covers; never a link to a bound inode."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        require(not path.is_symlink() and stat.S_ISREG(path.lstat().st_mode),
+                "placeholder path is not a regular file: " + str(path))
+        return
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    os.close(descriptor)
+
+
+def _prior_records(paths: list[Path]) -> list[tuple[str, int, LocalFileIdentity]]:
+    """(sha256, bytes, identity) facts of content-verified prior bindings."""
+    records = []
+    for path in paths:
+        value = json.loads(read(path))
+        require(value.get("content_verified") is True,
+                "prior binding did not verify content: " + str(path))
+        if value.get("binding_kind") == "mirage-model-local-binding":
+            receipt = ModelLocalBindingReceipt.from_dict(value)
+            records += [(item.content_sha256, item.content_bytes, item.file)
+                        for item in receipt.files]
+        else:
+            # Standalone PackageRuntime LocalBinding (Worker owner pool export).
+            file = value.get("file")
+            require(isinstance(file, dict) and isinstance(value.get("pack_sha256"), str),
+                    "prior binding kind is unsupported: " + str(path))
+            identity = LocalFileIdentity(**{key: file[key] for key in (
+                "device", "inode", "size", "mtime_ns", "ctime_ns")})
+            records.append((value["pack_sha256"], identity.size, identity))
+    return records
+
+
+def _hash_descriptor(descriptor: int, size: int) -> str:
+    result = hashlib.sha256()
+    offset = 0
+    while offset != size:
+        payload = os.pread(descriptor, min(8 * 1024**2, size - offset), offset)
+        require(payload, "short read while binding")
+        result.update(payload)
+        offset += len(payload)
+    return result.hexdigest()
+
+
+def bind_with_inheritance(package: Path, receipt_path: Path, root_sha: str,
+                          prior: list[tuple[str, int, LocalFileIdentity]], *,
+                          hash_large: frozenset[str] = frozenset(("resident-pack",))
+                          ) -> ModelLocalBindingReceipt:
+    """Bind every Package file; large payloads must be a previously verified inode.
+
+    Small files and the listed roles are hashed now; any other large payload
+    (an Expert pack or Engram shard) must have exactly the identity, SHA-256
+    and size of a content-verified prior binding, else binding fails closed.
+    """
+    verify_model_package(package, payload_hashes=False)
+    known = {(sha, size, identity) for sha, size, identity in prior}
+    files = []
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+    for contract in describe_model_package_files(package):
+        path = package / contract.relative_path
+        descriptor = os.open(path, flags)
+        try:
+            observed = os.fstat(descriptor)
+            require(stat.S_ISREG(observed.st_mode) and observed.st_size == contract.bytes,
+                    "Package file is absent, unmounted or resized: " + contract.relative_path)
+            identity = LocalFileIdentity.from_stat(observed)
+            if contract.bytes <= SMALL_FILE_BYTES or contract.role in hash_large:
+                require(_hash_descriptor(descriptor, contract.bytes) == contract.sha256,
+                        "Package file content differs: " + contract.relative_path)
+            else:
+                require((contract.sha256, contract.bytes, identity) in known,
+                        "large payload is not a previously verified inode: " +
+                        contract.relative_path)
+            require(LocalFileIdentity.from_stat(os.fstat(descriptor)) == identity and
+                    LocalFileIdentity.from_stat(path.stat()) == identity,
+                    "Package file changed while binding: " + contract.relative_path)
+            files.append(ModelBindingFile(
+                file_id=contract.file_id, role=contract.role,
+                relative_path=contract.relative_path, content_sha256=contract.sha256,
+                content_bytes=contract.bytes, file=identity))
+        finally:
+            os.close(descriptor)
+    require(files and files[0].content_sha256 == root_sha, "Package root identity differs")
+    receipt = ModelLocalBindingReceipt(
+        schema_version=1, binding_kind="mirage-model-local-binding",
+        model_index_sha256=root_sha, content_verified=True, files=tuple(files))
+    put(receipt_path, receipt.to_dict())
+    return receipt
+
+
+def _owned_closure(package: Path, plan: dict[str, object], owner: str) -> int:
+    """Every Expert block of the pool is in its domain's owned range, once."""
+    index = json.loads(read(package / "experts" / owner / "index.json"))
+    require(index.get("owner") == owner and index.get("kernel_id") == EXPERT_KERNEL and
+            index.get("quantization_id") == EXPERT_QUANTIZATION,
+            "owner Expert index contract differs")
+    owned = {(domain["layer_id"], expert)
+             for domain in plan["routed_domains"]
+             for expert in range(domain["owned_expert_start"],
+                                 domain["owned_expert_start"] + domain["owned_expert_count"])}
+    keys = [(block["layer_id"], block["expert_id"]) for block in index["blocks"]]
+    require(len(keys) == len(set(keys)) and set(keys) == owned,
+            "owner Expert pool differs from the rank Plan's owned ranges")
+    return len(keys)
 
 
 def run(args):
     evidence = args.evidence.resolve()
-    source = args.source.resolve()
-    stage = args.output.resolve()
+    if args.phase == "rope":
+        require(args.rope_literal is not None, "--rope-literal is required")
+        return build_rope_literal(evidence, args.rope_literal)
+    stage = args.output.absolute()
     require(stage.parent.is_dir() and ".." not in stage.parts and
             all(not item.is_symlink() for item in (stage, *stage.parents)),
             "stage must be an explicit ordinary directory")
-    definition = _definition(evidence, args.build_plan.resolve())
+    rank = args.rank
+    owner = OWNERS[rank]
     (raw_build_plan, build_plan, inspection, contract, plan,
-     ownership, recipes) = definition
-    acquisition = _verify_acquisition(source, raw_build_plan, build_plan)
-    control = _control(raw_build_plan, acquisition, plan, build_plan)
+     recipes) = _definition(evidence, args.build_plan.resolve(), rank)
+    frozen = build_plan["ranks"][rank]
     package = stage / "model"
-    package.mkdir(parents=True, exist_ok=True)
+    control = {
+        "schema_version": 1, "model_id": MODEL, "revision": REVISION,
+        "source_layout_sha256": LAYOUT_SHA, "tp_rank": rank, "owner": owner,
+        "build_plan_sha256": digest(raw_build_plan), "model_plan_sha256": frozen["plan_sha256"],
+        "max_positions": plan["limits"]["max_positions"],
+        "resident_views": frozen["resident_views"],
+    }
     if args.phase == "prepare":
+        package.mkdir(parents=True, exist_ok=True)
         put(package / "plan.json", plan)
         put(stage / "control.json", control)
         return control
-    require((stage / "control.json").exists() and
-            json.loads(read(stage / "control.json")) == control and
-            (package / "plan.json").exists() and
+    require(json.loads(read(stage / "control.json")) == control and
             read(package / "plan.json") == encoded(plan),
-            "full Build prepare admission is missing or differs")
+            "rank Build prepare admission is missing or differs")
 
     if args.phase == "resident":
-        literals = _literals(evidence, contract, plan["limits"]["max_positions"])
+        require(args.source is not None and args.rope_literal is not None,
+                "--source and --rope-literal are required")
+        acquisition = _verify_sources(args.source.resolve(),
+                                      build_plan["sources"]["resident_shards"])
+        literals = _hash_literals(evidence)
+        rope, rope_receipt_sha = _rope_prefix(
+            evidence, args.rope_literal, plan["limits"]["max_positions"])
+        literals["resident.rope.compressed"] = rope
         result = compile_resident_package(
-            package / "plan.json", inspection, source, package / "resident",
+            package / "plan.json", inspection, args.source.resolve(), package / "resident",
             contract=ResidentBuildContract(
-                compiler_id="mirage.deepseek_v41.full_text_resident.v1",
+                compiler_id="mirage.deepseek_v41.rank_resident.v1",
                 config_sha256=contract.config_canonical_sha256,
                 transform_contract={
                     "source_layout_sha256": LAYOUT_SHA,
-                    "transform": "tp2-wo-a-dequant-compressor-promote-generated-v1",
+                    "transform": f"official-tp2-rank{rank}-shard-v2",
                     "engram_hash_receipt_sha256": HASH_RECEIPT_SHA,
-                    "rope_oracle_sha256": ROPE_PREFIXES[-1][2],
+                    "rope_literal_receipt_sha256": rope_receipt_sha,
                     "build_plan_sha256": digest(raw_build_plan),
+                    "acquisition_receipt_sha256": digest(acquisition),
                 }),
             recipes=recipes,
             compile_recipe=DeepseekV41ResidentCompiler(
                 {item.recipe_id: item for item in recipes}, literals),
             checkpoint_recipes=8)
-        require(len(result["views"]) == build_plan["output_budget"]["resident_views"] and
-                result["data_bytes"] ==
-                build_plan["output_budget"]["resident_bytes_before_alignment"],
-                "full Resident Package closure differs")
+        headers = [(item.name, item.dtype, item.shape) for item in inspection.tensor_records]
+        audit = audit_rank_resident(headers, result["views"], tp_rank=rank,
+                                    compress_ratios=contract.compress_ratios)
+        require(len(result["views"]) == frozen["resident_views"] and
+                result["data_bytes"] == frozen["resident_bytes_before_alignment"] and
+                audit["official_rank_shard_bytes"] ==
+                frozen["byte_audit"]["official_rank_shard_bytes"],
+                "rank Resident Package closure differs")
+        put(stage / "byte-audit.json", audit)
         return {"phase": "resident", "views": len(result["views"]),
-                "pack_bytes": result["pack_bytes"]}
+                "data_bytes": result["data_bytes"], "pack_bytes": result["pack_bytes"],
+                "official_rank_shard_bytes": audit["official_rank_shard_bytes"]}
 
-    if args.phase in {"experts-head", "experts-worker"}:
-        owner = args.phase.removeprefix("experts-")
-        experts = tuple(item.expert for item in ownership.assignments
-                        if item.owner == owner)
-        physical = build_physical_manifest(inspection, ownership)
-        result = compile_execution_package(
-            physical, source, package / "experts" / owner,
-            owner=owner, experts=experts,
-            contract=_execution_contract(contract, owner),
-            compile_block=DeepseekV41Fp4ExpertBlockCompiler(contract.expert),
-            checkpoint_blocks=16)
-        expected = build_plan["output_budget"]["expert_bytes_by_owner"][owner]
-        require(len(result.blocks) == 7_680 and result.pack_bytes == expected,
-                "full Expert Package closure differs: " + owner)
-        return {"phase": args.phase, "blocks": len(result.blocks),
-                "pack_bytes": result.pack_bytes}
+    if args.phase == "assemble":
+        require(args.expert_index is not None and args.expert_pack is not None,
+                "--expert-index and --expert-pack are required")
+        expert_dir = package / "experts" / owner
+        expert_dir.mkdir(parents=True, exist_ok=True)
+        index_raw = read(args.expert_index)
+        index = json.loads(index_raw)
+        require(index.get("owner") == owner and
+                index.get("pack_bytes") == frozen["expert_pool"]["pack_bytes"] and
+                len(index.get("blocks", [])) == frozen["expert_pool"]["blocks"],
+                "existing owner Expert index differs from the Build plan")
+        if (expert_dir / "index.json").exists():
+            require(read(expert_dir / "index.json") == index_raw,
+                    "a different owner Expert index exists")
+        else:
+            _write_new(expert_dir / "index.json", index_raw)
+        _placeholder(expert_dir / "experts.pack")
+        mounts = [{"target": f"model/experts/{owner}/experts.pack",
+                   "source": str(args.expert_pack), "bytes": index["pack_bytes"],
+                   "sha256": index["pack_sha256"]}]
+        artifacts = []
+        if rank == 0:
+            require(args.source is not None, "--source is required for rank 0 Engram tables")
+            for layer, descriptor in _engram_descriptors(contract, build_plan).items():
+                table = next(item for item in frozen["engram_tables"]
+                             if item["layer_id"] == layer)
+                _verify_sources(args.source.resolve(), [{
+                    "path": table["shard"], "bytes": table["bytes"],
+                    "sha256": table["sha256"]}])
+                descriptor_path = package / "artifacts" / f"engram-layer{layer}.json"
+                descriptor_path.parent.mkdir(parents=True, exist_ok=True)
+                put(descriptor_path, descriptor)
+                descriptor_payload = read(descriptor_path)
+                shard_path = package / "artifacts" / table["shard"]
+                _placeholder(shard_path)
+                host_dir = args.engram_host_dir or args.source.resolve()
+                mounts.append({"target": f"model/artifacts/{table['shard']}",
+                               "source": str(host_dir / table["shard"]),
+                               "bytes": table["bytes"], "sha256": table["sha256"]})
+                artifacts += [
+                    {"artifact_id": f"engram.layer{layer}.rows.descriptor",
+                     "role": "random-access-index",
+                     "relative_path": f"artifacts/engram-layer{layer}.json",
+                     "sha256": digest(descriptor_payload), "bytes": len(descriptor_payload)},
+                    {"artifact_id": f"engram.layer{layer}.rows.shard",
+                     "role": "random-access-store",
+                     "relative_path": f"artifacts/{table['shard']}",
+                     "sha256": table["sha256"], "bytes": table["bytes"]},
+                ]
+        resident = json.loads(read(package / "resident/index.json"))
+        root = {
+            "schema_version": 1,
+            "package_kind": "mirage-model-execution-package",
+            "compiler_id": "mirage.deepseek_v41.rank_local_text.v1",
+            "identity": plan["identity"],
+            "plan": {"relative_path": "plan.json",
+                     "index_sha256": digest(read(package / "plan.json"))},
+            "resident": {"relative_path": "resident/index.json",
+                         "index_sha256": digest(read(package / "resident/index.json"))},
+            "experts": [{"owner": owner, "relative_path": f"experts/{owner}/index.json",
+                         "index_sha256": digest(index_raw)}],
+            **({"artifacts": artifacts} if artifacts else {}),
+            "totals": {"resident_pack_bytes": resident["pack_bytes"],
+                       "expert_pack_bytes": index["pack_bytes"],
+                       "expert_blocks": len(index["blocks"]), "expert_packages": 1},
+        }
+        put(package / "model.index.json", root)
+        root_sha = digest(read(package / "model.index.json"))
+        verify_model_package(package, payload_hashes=False)
+        blocks = _owned_closure(package, plan, owner)
+        put(stage / "mounts.json", {"schema_version": 1, "kind": MOUNTS_KIND,
+                                    "model_index_sha256": root_sha, "mounts": mounts})
+        budget = deepseek_v41_memory_budget(
+            plan, tp_rank=rank, model_index_sha256=root_sha,
+            plan_sha256=frozen["plan_sha256"], resident_pack_bytes=resident["pack_bytes"],
+            expert_block_count=blocks, slot_bytes=index["arena_slot_bytes"],
+            resident_device_copy=not args.no_device_copy)
+        put(stage / "memory-budget.json", budget)
+        return {"phase": "assemble", "model_index_sha256": root_sha,
+                "expert_blocks": blocks, "mounts": mounts}
 
-    resident = json.loads(read(package / "resident/index.json"))
-    # The final binding below verifies every Expert byte.  Parsing the already
-    # published indexes here avoids an otherwise identical 576 GB pre-scan.
-    experts = {owner: json.loads(read(package / "experts" / owner / "index.json"))
-               for owner in OWNERS}
-    artifacts = _publish_artifacts(package, source, acquisition, build_plan, contract)
-    root = {
-        "schema_version": 1,
-        "package_kind": "mirage-model-execution-package",
-        "compiler_id": "mirage.deepseek_v41.full_text.v1",
-        "identity": plan["identity"],
-        "plan": {"relative_path": "plan.json",
-                 "index_sha256": digest(read(package / "plan.json"))},
-        "resident": {"relative_path": "resident/index.json",
-                     "index_sha256": digest(read(package / "resident/index.json"))},
-        "experts": [
-            {"owner": owner, "relative_path": f"experts/{owner}/index.json",
-             "index_sha256": digest(read(package / "experts" / owner / "index.json"))}
-            for owner in OWNERS
-        ],
-        "artifacts": artifacts,
-        "totals": {
-            "resident_pack_bytes": resident["pack_bytes"],
-            "expert_pack_bytes": sum(item["pack_bytes"] for item in experts.values()),
-            "expert_blocks": sum(len(item["blocks"]) for item in experts.values()),
-            "expert_packages": len(experts),
-        },
-    }
-    put(package / "model.index.json", root)
-    model_index_sha = digest(read(package / "model.index.json"))
+    require(args.phase == "bind", "unknown phase")
+    root_sha = digest(read(package / "model.index.json"))
+    mounts = json.loads(read(stage / "mounts.json"))
+    require(mounts.get("kind") == MOUNTS_KIND and mounts.get("model_index_sha256") == root_sha,
+            "mounts.json belongs to another Package root")
+    prior = _prior_records([path.resolve() for path in args.prior_binding])
     if not (stage / "binding.json").exists():
-        bind_model_package(package, stage / "binding.json",
-                           expected_model_index_sha256=model_index_sha)
-    head = experts["head"]
-    require(all((item["kernel_id"], item["quantization_id"]) ==
-                (head["kernel_id"], head["quantization_id"])
-                for item in experts.values()),
-            "full Expert Package pool contract differs")
+        hashed = frozenset(("resident-pack",) + (
+            ("expert-pack", "random-access-store") if args.hash_large_payloads else ()))
+        bind_with_inheritance(package, stage / "binding.json", root_sha, prior,
+                              hash_large=hashed)
+    runtime = describe_model_runtime_package(package)
+    pool = runtime.expert_pools[0]
+    budget_raw = read(stage / "memory-budget.json")
+    budget = json.loads(budget_raw)
+    require(budget.get("model_index_sha256") == root_sha,
+            "memory-budget.json belongs to another Package root")
+    mem_total = read_mem_total() if args.mem_total is None else args.mem_total
+    rule_h = derive_rule_h(budget, mem_total_bytes=mem_total, external_bytes=args.external)
+    slots, stream = rule_h["expert_slots"], rule_h["stream_slots"]
     activation = {
         "schema_version": 1,
         "runtime_abi": "mirage-model-runtime-v1",
         "target": plan["identity"],
         "model_package_dir": "model",
         "binding_receipt": "binding.json",
-        "model_index_sha256": model_index_sha,
+        "model_index_sha256": root_sha,
         "limits": {"sessions": 1, "positions": plan["limits"]["max_positions"],
-                   "cuda_uma_ceiling_bytes": 96 * 1024**3},
-        "expert_pools": [{
-            "pool_id": "text-routed",
-            "kernel_id": head["kernel_id"],
-            "quantization_id": head["quantization_id"],
-            "slots": args.slots,
-            "demand_slots": 1,
-            "prewarm_blocks": 0,
-        }],
-        "io": {"mode": "direct-pread", "queue_depth": args.slots,
-               "register_files": False, "register_buffers": "disabled"},
-        "integrity": {"activation": "verified-model-binding",
-                      "fault": "retained-fd"},
+                   "cuda_uma_ceiling_bytes": rule_h["cuda_uma_ceiling_bytes"]},
+        # slots = the LRU cache; stream_slots = the scan-resistant prefill ring
+        # (one owned layer, V7); one demand wave may fault both (queue depth).
+        "expert_pools": [{"pool_id": "text-routed", "kernel_id": pool.kernel_id,
+                          "quantization_id": pool.quantization_id, "slots": slots,
+                          "stream_slots": stream, "demand_slots": 1, "prewarm_blocks": 0}],
+        "io": {"mode": "io-uring-direct", "queue_depth": slots + stream,
+               "register_files": True, "register_buffers": "disabled"},
+        "integrity": {"activation": "verified-model-binding", "fault": "retained-fd"},
     }
-    admitted = validate_model_activation(
-        parse_model_activation_manifest(activation, base=stage))
+    from mirage.model_activation import (
+        parse_model_activation_manifest,
+        validate_model_activation,
+    )
+    admitted = validate_model_activation(parse_model_activation_manifest(activation, base=stage))
+    require(admitted.budget.expert_page_table_bytes ==
+            runtime.expert_block_count * MODEL_PAGE_TABLE_ENTRY_BYTES_V1 and
+            admitted.budget.expert_arena_bytes == (slots + stream) * pool.arena_slot_bytes,
+            "activation ledger differs")
     put(stage / "activation.json", activation)
-    result = {"phase": "publish", "activation": admitted.to_dict(),
+    result = {"phase": "bind", "tp_rank": rank, "model_index_sha256": root_sha,
+              "activation_sha256": digest(read(stage / "activation.json")),
+              "memory_budget_sha256": digest(budget_raw), "rule_h": rule_h,
+              "loader_ledger": admitted.budget.to_dict(),
               "model_executed": False, "numeric_comparison_passed": False}
     put(stage / "publication.json", result)
     return result
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--build-plan", type=Path, required=True)
-    parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--phase", choices=(
-        "prepare", "resident", "experts-head", "experts-worker", "publish"),
-        required=True)
-    parser.add_argument("--slots", type=int, default=4096)
-    print(json.dumps(run(parser.parse_args()), sort_keys=True))
+    parser.add_argument("--phase", required=True,
+                        choices=("rope", "prepare", "resident", "assemble", "bind"))
+    parser.add_argument("--build-plan", type=Path)
+    parser.add_argument("--rank", type=int, choices=(0, 1))
+    parser.add_argument("--output", type=Path, help="this rank's new stage directory")
+    parser.add_argument("--source", type=Path, help="verified source shards (acquisition.json)")
+    parser.add_argument("--rope-literal", type=Path)
+    parser.add_argument("--expert-index", type=Path,
+                        help="the existing owner Expert index.json to publish")
+    parser.add_argument("--expert-pack", type=Path,
+                        help="HOST path of the existing owner experts.pack on the serving host")
+    parser.add_argument("--engram-host-dir", type=Path,
+                        help="HOST directory of the Engram table shards (default: --source)")
+    parser.add_argument("--prior-binding", type=Path, action="append", default=[],
+                        help="content-verified binding of the mounted payload inodes")
+    parser.add_argument("--mem-total", type=int, help="default: /proc/meminfo MemTotal")
+    parser.add_argument("--external", type=int, help="measured baseline X_ext in bytes")
+    parser.add_argument("--hash-large-payloads", action="store_true",
+                        help="rehash mounted Expert/Engram payloads when no prior binding "
+                             "of the same inode exists (144 GB+ of reads)")
+    parser.add_argument("--no-device-copy", action="store_true",
+                        help="budget a mapped Resident instead of a device copy")
+    args = parser.parse_args()
+    if args.phase != "rope":
+        require(args.build_plan is not None and args.rank is not None and
+                args.output is not None, "--build-plan, --rank and --output are required")
+    print(json.dumps(run(args), sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
 #include <cuda_bf16.h>
+#include "pdl_v41.cuh"
 #include <cuda_fp8.h>
 #include <math_constants.h>
 
 extern "C" __global__ void deepseek_v41_embedding_expand(
     const long long* token, const __nv_bfloat16* weight,
     __nv_bfloat16* hidden, float* pre_mix) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int token_index = static_cast<int>(blockIdx.y);
   if (index < 4 * 5120) {
@@ -34,12 +36,14 @@ __device__ __forceinline__ float block_sum(float value) {
 
 extern "C" __global__ void deepseek_v41_bf16_to_fp32(
     const __nv_bfloat16* input, float* output, int elements) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index < elements) output[index] = __bfloat162float(input[index]);
 }
 
 extern "C" __global__ void deepseek_v41_scale_mhc(
     const float* flat, float* mixes, int elements) {
+  MIRAGE_V41_PDL_ENTRY();
   flat += static_cast<int>(blockIdx.x) * elements;
   mixes += static_cast<int>(blockIdx.x) * 24;
   float sums[4]{};
@@ -92,6 +96,7 @@ extern "C" __global__ void deepseek_v41_scale_mhc(
 
 extern "C" __global__ void deepseek_v41_hc_pre(
     const __nv_bfloat16* input, const float* pre, __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int token = static_cast<int>(blockIdx.y);
   if (index >= 5120) return;
@@ -110,6 +115,7 @@ extern "C" __global__ void deepseek_v41_hc_pre(
 extern "C" __global__ void deepseek_v41_rmsnorm(
     const __nv_bfloat16* input, const __nv_bfloat16* weight,
     __nv_bfloat16* output, int elements) {
+  MIRAGE_V41_PDL_ENTRY();
   const int token =
       static_cast<int>(blockIdx.x * blockDim.y + threadIdx.y);
   input += token * elements;
@@ -169,6 +175,7 @@ extern "C" __global__ void deepseek_v41_rmsnorm(
 extern "C" __global__ void deepseek_v41_sum_bf16_pair(
     const __nv_bfloat16* left, const __nv_bfloat16* right,
     __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int token = static_cast<int>(blockIdx.y);
   if (index < 5120) {
@@ -183,6 +190,7 @@ extern "C" __global__ void deepseek_v41_sum_bf16_pair(
 extern "C" __global__ void deepseek_v41_engram_dequantize_rows(
     const unsigned char* weight, const unsigned char* scale,
     __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int row = static_cast<int>(blockIdx.x);
   const int token = static_cast<int>(blockIdx.y);
   const int column = static_cast<int>(threadIdx.x);
@@ -198,6 +206,7 @@ extern "C" __global__ void deepseek_v41_engram_gate(
     const __nv_bfloat16* x, const __nv_bfloat16* kv,
     const __nv_bfloat16* q_weight, const __nv_bfloat16* k_weight,
     float* gates, __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   __shared__ float h2[128];
   __shared__ float k2[128];
   __shared__ float dot[128];
@@ -291,6 +300,7 @@ extern "C" __global__ void deepseek_v41_engram_gate(
 extern "C" __global__ void deepseek_v41_rope(
     __nv_bfloat16* values, const float* frequencies, int position,
     int heads, int inverse) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= heads * 32) return;
   const int head = index / 32;
@@ -309,6 +319,7 @@ extern "C" __global__ void deepseek_v41_rope(
 
 extern "C" __global__ void deepseek_v41_base_rope(
     __nv_bfloat16* values, int position, int heads, int inverse) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= heads * 32) return;
   const int head = index / 32;
@@ -331,6 +342,7 @@ extern "C" __global__ void deepseek_v41_base_rope(
 
 extern "C" __global__ void deepseek_v41_index_rope(
     __nv_bfloat16* values, const float* frequencies, int position, int heads) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= heads * 32) return;
   const int head = index / 32;
@@ -349,6 +361,7 @@ extern "C" __global__ void deepseek_v41_index_rope(
 extern "C" __global__ void deepseek_v41_compressor_pool_norm(
     const float* kv, const float* score, const __nv_bfloat16* weight,
     __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   __shared__ __nv_bfloat16 pooled[512];
   for (int index = static_cast<int>(threadIdx.x); index < 512;
        index += static_cast<int>(blockDim.x)) {
@@ -382,6 +395,7 @@ extern "C" __global__ void deepseek_v41_compressor_pool_norm(
 
 extern "C" __global__ void deepseek_v41_full_topk(
     int position, int compressed_count, int* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int window_tokens = position == 0 ? 1 : 128;
   if (index < window_tokens) {
@@ -399,6 +413,7 @@ extern "C" __global__ void deepseek_v41_full_topk(
 
 extern "C" __global__ void deepseek_v41_prefill2_topk(
     int compressed_count, int* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int query = static_cast<int>(blockIdx.x);
   const int width = 2 + compressed_count;
   const int index = static_cast<int>(threadIdx.x);
@@ -414,6 +429,7 @@ extern "C" __global__ void deepseek_v41_prefill2_topk(
 extern "C" __global__ void deepseek_v41_hc_post(
     const __nv_bfloat16* value, const __nv_bfloat16* residual,
     const float* post, const float* comb, __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int token = static_cast<int>(blockIdx.y);
   if (index >= 4 * 5120) return;
@@ -440,6 +456,7 @@ extern "C" __global__ void deepseek_v41_ffn_finish(
     const float* routed, const __nv_bfloat16* shared,
     const __nv_bfloat16* residual, const float* post, const float* comb,
     __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int token = static_cast<int>(blockIdx.y);
   if (index >= 4 * 5120) return;
@@ -468,6 +485,7 @@ extern "C" __global__ void deepseek_v41_ffn_finish(
 extern "C" __global__ void deepseek_v41_router_top6(
     const float* logits, const float* bias, float* scores,
     float* selection_scores, int* route_ids, float* route_weights) {
+  MIRAGE_V41_PDL_ENTRY();
   const int token = static_cast<int>(blockIdx.x);
   logits += token * 384;
   scores += token * 384;
@@ -518,6 +536,7 @@ extern "C" __global__ void deepseek_v41_router_top6(
 extern "C" __global__ void deepseek_v41_weighted_swiglu(
     const __nv_bfloat16* gate, const __nv_bfloat16* up,
     const float* route_weights, int route_slot, __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= 2304) return;
   const float gate_value = fminf(__bfloat162float(gate[index]), 10.0F);
@@ -538,6 +557,7 @@ extern "C" __global__ void deepseek_v41_group_pack_fp8(
     const unsigned char* input, const unsigned char* input_scale,
     unsigned char* packed, unsigned char* packed_scale,
     unsigned long long first, unsigned long long second) {
+  MIRAGE_V41_PDL_ENTRY();
   const int row = static_cast<int>(blockIdx.y);
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int token = grouped_ordinal(row, first, second) / 6;
@@ -551,6 +571,7 @@ extern "C" __global__ void deepseek_v41_group_weighted_swiglu(
     const __nv_bfloat16* gate, const __nv_bfloat16* up,
     const float* route_weights, __nv_bfloat16* output,
     unsigned long long first, unsigned long long second) {
+  MIRAGE_V41_PDL_ENTRY();
   const int row = static_cast<int>(blockIdx.y);
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= 2304) return;
@@ -568,6 +589,7 @@ extern "C" __global__ void deepseek_v41_group_weighted_swiglu(
 extern "C" __global__ void deepseek_v41_group_add_bf16_to_fp32(
     const __nv_bfloat16* input, float* accumulator,
     unsigned long long first, unsigned long long second) {
+  MIRAGE_V41_PDL_ENTRY();
   const int row = static_cast<int>(blockIdx.y);
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= 5120) return;
@@ -579,6 +601,7 @@ extern "C" __global__ void deepseek_v41_group_add_bf16_to_fp32(
 extern "C" __global__ void deepseek_v41_swiglu(
     const __nv_bfloat16* gate, const __nv_bfloat16* up,
     __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int token = static_cast<int>(blockIdx.y);
   if (index >= 2304) return;
@@ -593,12 +616,14 @@ extern "C" __global__ void deepseek_v41_swiglu(
 
 extern "C" __global__ void deepseek_v41_add_bf16_to_fp32(
     const __nv_bfloat16* input, float* accumulator) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index < 5120) accumulator[index] += __bfloat162float(input[index]);
 }
 
 extern "C" __global__ void deepseek_v41_add_fp32(
     const float* input, float* accumulator) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index < 5120) accumulator[index] += input[index];
 }
@@ -606,6 +631,7 @@ extern "C" __global__ void deepseek_v41_add_fp32(
 extern "C" __global__ void deepseek_v41_combine(
     const float* routed, const __nv_bfloat16* shared,
     __nv_bfloat16* output) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int token = static_cast<int>(blockIdx.y);
   if (index < 5120) {
@@ -619,6 +645,7 @@ extern "C" __global__ void deepseek_v41_combine(
 
 extern "C" __global__ void deepseek_v41_greedy_argmax(
     const float* logits, long long* output) {
+  MIRAGE_V41_PDL_ENTRY();
   __shared__ float values[256];
   __shared__ int indices[256];
   const int lane = static_cast<int>(threadIdx.x);

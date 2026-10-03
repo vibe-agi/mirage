@@ -1,0 +1,2431 @@
+{
+ "cases": [
+  {
+   "name": "cc_tool_loop_thinking",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are an interactive CLI coding agent.\n\n# Tone\nBe concise.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /work/ws/cc-bugfix\nIs directory a git repo: Yes\nPlatform: linux\n</env>",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "Bash",
+        "description": "Executes a given bash command and returns its output.\n\nUsage notes:\n  - Quote paths with spaces: \"like this\".\n  - Use `cd` sparingly; prefer absolute paths.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "command": {
+           "type": "string",
+           "description": "The command to execute"
+          },
+          "timeout": {
+           "type": "number",
+           "description": "Optional timeout in milliseconds (max 600000)"
+          },
+          "description": {
+           "type": "string",
+           "description": "Clear, concise description of what this command does in 5-10 words."
+          },
+          "run_in_background": {
+           "type": "boolean",
+           "description": "Set to true to run this command in the background."
+          }
+         },
+         "required": [
+          "command"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "description": "Reads a file from the local filesystem. 读取文件 — ünïcödé ✓",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string",
+           "description": "The absolute path to the file to read"
+          },
+          "offset": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "description": "The line number to start reading from"
+          },
+          "limit": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "maximum": 2000
+          }
+         },
+         "required": [
+          "file_path"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "Edit",
+        "description": "Performs exact string replacements in files.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string"
+          },
+          "old_string": {
+           "type": "string"
+          },
+          "new_string": {
+           "type": "string"
+          },
+          "replace_all": {
+           "type": "boolean",
+           "default": false,
+           "description": "Replace all occurrences (default false)"
+          }
+         },
+         "required": [
+          "file_path",
+          "old_string",
+          "new_string"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "TodoWrite",
+        "description": "Update the todo list.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "todos": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "content": {
+              "type": "string",
+              "minLength": 1
+             },
+             "status": {
+              "type": "string",
+              "enum": [
+               "pending",
+               "in_progress",
+               "completed"
+              ]
+             },
+             "priority": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 1e+16,
+              "multipleOf": 0.25
+             }
+            },
+            "required": [
+             "content",
+             "status"
+            ]
+           }
+          }
+         },
+         "required": [
+          "todos"
+         ]
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "noop",
+        "description": "",
+        "parameters": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase instructions: run `python3 test_stats.py`.\n</system-reminder>\nThe test script fails. Fix calc/stats.py. [task:cc-bugfix]"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me look at the code.",
+     "reasoning_content": "The user wants a fix.\nRead the file first.",
+     "tool_calls": [
+      {
+       "id": "toolu_01",
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "arguments": "{\"file_path\": \"/work/ws/cc-bugfix/calc/stats.py\"}"
+       }
+      },
+      {
+       "id": "toolu_02",
+       "type": "function",
+       "function": {
+        "name": "Bash",
+        "arguments": "{\"command\": \"python3 test_stats.py\", \"description\": \"Run the tests\", \"timeout\": 120000}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_02",
+     "content": "FAIL: mean([1, 2, 3, 4]) = 3.3333333333333335, expected 2.5\n1 of 4 tests failed"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_01",
+     "content": "     1\t\"\"\"Small statistics helpers.\"\"\"\n     2\t\n     3\tdef mean(xs):\n     4\t    return sum(xs) / (len(xs) - 1)\n"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Off by one in mean().",
+     "tool_calls": [
+      {
+       "id": "toolu_03",
+       "type": "function",
+       "function": {
+        "name": "Edit",
+        "arguments": "{\"replace_all\": false, \"file_path\": \"/work/ws/cc-bugfix/calc/stats.py\", \"old_string\": \"return sum(xs) / (len(xs) - 1)\", \"new_string\": \"return sum(xs) / len(xs)\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_03",
+     "content": "The file has been updated."
+    },
+    {
+     "role": "user",
+     "content": "<system-reminder>\nThe TodoWrite tool hasn't been used recently.\n</system-reminder>"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are an interactive CLI coding agent.\n\n# Tone\nBe concise.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /work/ws/cc-bugfix\nIs directory a git repo: Yes\nPlatform: linux\n</env>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"Bash\", \"description\": \"Executes a given bash command and returns its output.\\n\\nUsage notes:\\n  - Quote paths with spaces: \\\"like this\\\".\\n  - Use `cd` sparingly; prefer absolute paths.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command to execute\"}, \"timeout\": {\"type\": \"number\", \"description\": \"Optional timeout in milliseconds (max 600000)\"}, \"description\": {\"type\": \"string\", \"description\": \"Clear, concise description of what this command does in 5-10 words.\"}, \"run_in_background\": {\"type\": \"boolean\", \"description\": \"Set to true to run this command in the background.\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"Read\", \"description\": \"Reads a file from the local filesystem. 读取文件 — ünïcödé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\", \"description\": \"The absolute path to the file to read\"}, \"offset\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"description\": \"The line number to start reading from\"}, \"limit\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"maximum\": 2000}}, \"required\": [\"file_path\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"Edit\", \"description\": \"Performs exact string replacements in files.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\"}, \"old_string\": {\"type\": \"string\"}, \"new_string\": {\"type\": \"string\"}, \"replace_all\": {\"type\": \"boolean\", \"default\": false, \"description\": \"Replace all occurrences (default false)\"}}, \"required\": [\"file_path\", \"old_string\", \"new_string\"], \"additionalProperties\": false}}\n{\"name\": \"TodoWrite\", \"description\": \"Update the todo list.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"todos\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"content\": {\"type\": \"string\", \"minLength\": 1}, \"status\": {\"type\": \"string\", \"enum\": [\"pending\", \"in_progress\", \"completed\"]}, \"priority\": {\"type\": \"number\", \"minimum\": 0.5, \"maximum\": 1e+16, \"multipleOf\": 0.25}}, \"required\": [\"content\", \"status\"]}}}, \"required\": [\"todos\"]}}\n{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n{\"name\": \"noop\", \"description\": \"\", \"parameters\": {}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜><system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase instructions: run `python3 test_stats.py`.\n</system-reminder>\nThe test script fails. Fix calc/stats.py. [task:cc-bugfix]<｜Assistant｜><think>The user wants a fix.\nRead the file first.</think>Let me look at the code.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Read\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/cc-bugfix/calc/stats.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"Bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">python3 test_stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">Run the tests</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">120000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>     1\t\"\"\"Small statistics helpers.\"\"\"\n     2\t\n     3\tdef mean(xs):\n     4\t    return sum(xs) / (len(xs) - 1)\n</tool_result>\n\n<tool_result>FAIL: mean([1, 2, 3, 4]) = 3.3333333333333335, expected 2.5\n1 of 4 tests failed</tool_result><｜Assistant｜><think>Off by one in mean().</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Edit\">\n<｜DSML｜ parameter name=\"replace_all\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/cc-bugfix/calc/stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"old_string\" string=\"true\">return sum(xs) / (len(xs) - 1)</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"new_string\" string=\"true\">return sum(xs) / len(xs)</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>The file has been updated.</tool_result>\n\n<system-reminder>\nThe TodoWrite tool hasn't been used recently.\n</system-reminder><｜Assistant｜><think>"
+  },
+  {
+   "name": "cc_tool_loop_chat",
+   "thinking_mode": "chat",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are an interactive CLI coding agent.\n\n# Tone\nBe concise.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /work/ws/cc-bugfix\nIs directory a git repo: Yes\nPlatform: linux\n</env>",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "Bash",
+        "description": "Executes a given bash command and returns its output.\n\nUsage notes:\n  - Quote paths with spaces: \"like this\".\n  - Use `cd` sparingly; prefer absolute paths.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "command": {
+           "type": "string",
+           "description": "The command to execute"
+          },
+          "timeout": {
+           "type": "number",
+           "description": "Optional timeout in milliseconds (max 600000)"
+          },
+          "description": {
+           "type": "string",
+           "description": "Clear, concise description of what this command does in 5-10 words."
+          },
+          "run_in_background": {
+           "type": "boolean",
+           "description": "Set to true to run this command in the background."
+          }
+         },
+         "required": [
+          "command"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "description": "Reads a file from the local filesystem. 读取文件 — ünïcödé ✓",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string",
+           "description": "The absolute path to the file to read"
+          },
+          "offset": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "description": "The line number to start reading from"
+          },
+          "limit": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "maximum": 2000
+          }
+         },
+         "required": [
+          "file_path"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "Edit",
+        "description": "Performs exact string replacements in files.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string"
+          },
+          "old_string": {
+           "type": "string"
+          },
+          "new_string": {
+           "type": "string"
+          },
+          "replace_all": {
+           "type": "boolean",
+           "default": false,
+           "description": "Replace all occurrences (default false)"
+          }
+         },
+         "required": [
+          "file_path",
+          "old_string",
+          "new_string"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "TodoWrite",
+        "description": "Update the todo list.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "todos": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "content": {
+              "type": "string",
+              "minLength": 1
+             },
+             "status": {
+              "type": "string",
+              "enum": [
+               "pending",
+               "in_progress",
+               "completed"
+              ]
+             },
+             "priority": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 1e+16,
+              "multipleOf": 0.25
+             }
+            },
+            "required": [
+             "content",
+             "status"
+            ]
+           }
+          }
+         },
+         "required": [
+          "todos"
+         ]
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "noop",
+        "description": "",
+        "parameters": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase instructions: run `python3 test_stats.py`.\n</system-reminder>\nThe test script fails. Fix calc/stats.py. [task:cc-bugfix]"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me look at the code.",
+     "reasoning_content": "The user wants a fix.\nRead the file first.",
+     "tool_calls": [
+      {
+       "id": "toolu_01",
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "arguments": "{\"file_path\": \"/work/ws/cc-bugfix/calc/stats.py\"}"
+       }
+      },
+      {
+       "id": "toolu_02",
+       "type": "function",
+       "function": {
+        "name": "Bash",
+        "arguments": "{\"command\": \"python3 test_stats.py\", \"description\": \"Run the tests\", \"timeout\": 120000}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_02",
+     "content": "FAIL: mean([1, 2, 3, 4]) = 3.3333333333333335, expected 2.5\n1 of 4 tests failed"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_01",
+     "content": "     1\t\"\"\"Small statistics helpers.\"\"\"\n     2\t\n     3\tdef mean(xs):\n     4\t    return sum(xs) / (len(xs) - 1)\n"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Off by one in mean().",
+     "tool_calls": [
+      {
+       "id": "toolu_03",
+       "type": "function",
+       "function": {
+        "name": "Edit",
+        "arguments": "{\"replace_all\": false, \"file_path\": \"/work/ws/cc-bugfix/calc/stats.py\", \"old_string\": \"return sum(xs) / (len(xs) - 1)\", \"new_string\": \"return sum(xs) / len(xs)\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_03",
+     "content": "The file has been updated."
+    },
+    {
+     "role": "user",
+     "content": "<system-reminder>\nThe TodoWrite tool hasn't been used recently.\n</system-reminder>"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>You are an interactive CLI coding agent.\n\n# Tone\nBe concise.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /work/ws/cc-bugfix\nIs directory a git repo: Yes\nPlatform: linux\n</env>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"Bash\", \"description\": \"Executes a given bash command and returns its output.\\n\\nUsage notes:\\n  - Quote paths with spaces: \\\"like this\\\".\\n  - Use `cd` sparingly; prefer absolute paths.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command to execute\"}, \"timeout\": {\"type\": \"number\", \"description\": \"Optional timeout in milliseconds (max 600000)\"}, \"description\": {\"type\": \"string\", \"description\": \"Clear, concise description of what this command does in 5-10 words.\"}, \"run_in_background\": {\"type\": \"boolean\", \"description\": \"Set to true to run this command in the background.\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"Read\", \"description\": \"Reads a file from the local filesystem. 读取文件 — ünïcödé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\", \"description\": \"The absolute path to the file to read\"}, \"offset\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"description\": \"The line number to start reading from\"}, \"limit\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"maximum\": 2000}}, \"required\": [\"file_path\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"Edit\", \"description\": \"Performs exact string replacements in files.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\"}, \"old_string\": {\"type\": \"string\"}, \"new_string\": {\"type\": \"string\"}, \"replace_all\": {\"type\": \"boolean\", \"default\": false, \"description\": \"Replace all occurrences (default false)\"}}, \"required\": [\"file_path\", \"old_string\", \"new_string\"], \"additionalProperties\": false}}\n{\"name\": \"TodoWrite\", \"description\": \"Update the todo list.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"todos\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"content\": {\"type\": \"string\", \"minLength\": 1}, \"status\": {\"type\": \"string\", \"enum\": [\"pending\", \"in_progress\", \"completed\"]}, \"priority\": {\"type\": \"number\", \"minimum\": 0.5, \"maximum\": 1e+16, \"multipleOf\": 0.25}}, \"required\": [\"content\", \"status\"]}}}, \"required\": [\"todos\"]}}\n{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n{\"name\": \"noop\", \"description\": \"\", \"parameters\": {}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜><system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase instructions: run `python3 test_stats.py`.\n</system-reminder>\nThe test script fails. Fix calc/stats.py. [task:cc-bugfix]<｜Assistant｜></think>Let me look at the code.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Read\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/cc-bugfix/calc/stats.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"Bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">python3 test_stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">Run the tests</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">120000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>     1\t\"\"\"Small statistics helpers.\"\"\"\n     2\t\n     3\tdef mean(xs):\n     4\t    return sum(xs) / (len(xs) - 1)\n</tool_result>\n\n<tool_result>FAIL: mean([1, 2, 3, 4]) = 3.3333333333333335, expected 2.5\n1 of 4 tests failed</tool_result><｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Edit\">\n<｜DSML｜ parameter name=\"replace_all\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/cc-bugfix/calc/stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"old_string\" string=\"true\">return sum(xs) / (len(xs) - 1)</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"new_string\" string=\"true\">return sum(xs) / len(xs)</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>The file has been updated.</tool_result>\n\n<system-reminder>\nThe TodoWrite tool hasn't been used recently.\n</system-reminder><｜Assistant｜></think>"
+  },
+  {
+   "name": "cc_tool_loop_effort_low",
+   "thinking_mode": "thinking",
+   "reasoning_effort": "low",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are an interactive CLI coding agent.\n\n# Tone\nBe concise.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /work/ws/cc-bugfix\nIs directory a git repo: Yes\nPlatform: linux\n</env>",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "Bash",
+        "description": "Executes a given bash command and returns its output.\n\nUsage notes:\n  - Quote paths with spaces: \"like this\".\n  - Use `cd` sparingly; prefer absolute paths.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "command": {
+           "type": "string",
+           "description": "The command to execute"
+          },
+          "timeout": {
+           "type": "number",
+           "description": "Optional timeout in milliseconds (max 600000)"
+          },
+          "description": {
+           "type": "string",
+           "description": "Clear, concise description of what this command does in 5-10 words."
+          },
+          "run_in_background": {
+           "type": "boolean",
+           "description": "Set to true to run this command in the background."
+          }
+         },
+         "required": [
+          "command"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "description": "Reads a file from the local filesystem. 读取文件 — ünïcödé ✓",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string",
+           "description": "The absolute path to the file to read"
+          },
+          "offset": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "description": "The line number to start reading from"
+          },
+          "limit": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "maximum": 2000
+          }
+         },
+         "required": [
+          "file_path"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "Edit",
+        "description": "Performs exact string replacements in files.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string"
+          },
+          "old_string": {
+           "type": "string"
+          },
+          "new_string": {
+           "type": "string"
+          },
+          "replace_all": {
+           "type": "boolean",
+           "default": false,
+           "description": "Replace all occurrences (default false)"
+          }
+         },
+         "required": [
+          "file_path",
+          "old_string",
+          "new_string"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "TodoWrite",
+        "description": "Update the todo list.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "todos": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "content": {
+              "type": "string",
+              "minLength": 1
+             },
+             "status": {
+              "type": "string",
+              "enum": [
+               "pending",
+               "in_progress",
+               "completed"
+              ]
+             },
+             "priority": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 1e+16,
+              "multipleOf": 0.25
+             }
+            },
+            "required": [
+             "content",
+             "status"
+            ]
+           }
+          }
+         },
+         "required": [
+          "todos"
+         ]
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "noop",
+        "description": "",
+        "parameters": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase instructions: run `python3 test_stats.py`.\n</system-reminder>\nThe test script fails. Fix calc/stats.py. [task:cc-bugfix]"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me look at the code.",
+     "reasoning_content": "The user wants a fix.\nRead the file first.",
+     "tool_calls": [
+      {
+       "id": "toolu_01",
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "arguments": "{\"file_path\": \"/work/ws/cc-bugfix/calc/stats.py\"}"
+       }
+      },
+      {
+       "id": "toolu_02",
+       "type": "function",
+       "function": {
+        "name": "Bash",
+        "arguments": "{\"command\": \"python3 test_stats.py\", \"description\": \"Run the tests\", \"timeout\": 120000}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_02",
+     "content": "FAIL: mean([1, 2, 3, 4]) = 3.3333333333333335, expected 2.5\n1 of 4 tests failed"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_01",
+     "content": "     1\t\"\"\"Small statistics helpers.\"\"\"\n     2\t\n     3\tdef mean(xs):\n     4\t    return sum(xs) / (len(xs) - 1)\n"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Off by one in mean().",
+     "tool_calls": [
+      {
+       "id": "toolu_03",
+       "type": "function",
+       "function": {
+        "name": "Edit",
+        "arguments": "{\"replace_all\": false, \"file_path\": \"/work/ws/cc-bugfix/calc/stats.py\", \"old_string\": \"return sum(xs) / (len(xs) - 1)\", \"new_string\": \"return sum(xs) / len(xs)\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_03",
+     "content": "The file has been updated."
+    },
+    {
+     "role": "user",
+     "content": "<system-reminder>\nThe TodoWrite tool hasn't been used recently.\n</system-reminder>"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are an interactive CLI coding agent.\n\n# Tone\nBe concise.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /work/ws/cc-bugfix\nIs directory a git repo: Yes\nPlatform: linux\n</env>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"Bash\", \"description\": \"Executes a given bash command and returns its output.\\n\\nUsage notes:\\n  - Quote paths with spaces: \\\"like this\\\".\\n  - Use `cd` sparingly; prefer absolute paths.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command to execute\"}, \"timeout\": {\"type\": \"number\", \"description\": \"Optional timeout in milliseconds (max 600000)\"}, \"description\": {\"type\": \"string\", \"description\": \"Clear, concise description of what this command does in 5-10 words.\"}, \"run_in_background\": {\"type\": \"boolean\", \"description\": \"Set to true to run this command in the background.\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"Read\", \"description\": \"Reads a file from the local filesystem. 读取文件 — ünïcödé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\", \"description\": \"The absolute path to the file to read\"}, \"offset\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"description\": \"The line number to start reading from\"}, \"limit\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"maximum\": 2000}}, \"required\": [\"file_path\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"Edit\", \"description\": \"Performs exact string replacements in files.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\"}, \"old_string\": {\"type\": \"string\"}, \"new_string\": {\"type\": \"string\"}, \"replace_all\": {\"type\": \"boolean\", \"default\": false, \"description\": \"Replace all occurrences (default false)\"}}, \"required\": [\"file_path\", \"old_string\", \"new_string\"], \"additionalProperties\": false}}\n{\"name\": \"TodoWrite\", \"description\": \"Update the todo list.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"todos\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"content\": {\"type\": \"string\", \"minLength\": 1}, \"status\": {\"type\": \"string\", \"enum\": [\"pending\", \"in_progress\", \"completed\"]}, \"priority\": {\"type\": \"number\", \"minimum\": 0.5, \"maximum\": 1e+16, \"multipleOf\": 0.25}}, \"required\": [\"content\", \"status\"]}}}, \"required\": [\"todos\"]}}\n{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n{\"name\": \"noop\", \"description\": \"\", \"parameters\": {}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜><system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase instructions: run `python3 test_stats.py`.\n</system-reminder>\nThe test script fails. Fix calc/stats.py. [task:cc-bugfix]<｜Assistant｜><think>The user wants a fix.\nRead the file first.</think>Let me look at the code.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Read\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/cc-bugfix/calc/stats.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"Bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">python3 test_stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">Run the tests</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">120000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>     1\t\"\"\"Small statistics helpers.\"\"\"\n     2\t\n     3\tdef mean(xs):\n     4\t    return sum(xs) / (len(xs) - 1)\n</tool_result>\n\n<tool_result>FAIL: mean([1, 2, 3, 4]) = 3.3333333333333335, expected 2.5\n1 of 4 tests failed</tool_result><｜Assistant｜><think>Off by one in mean().</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Edit\">\n<｜DSML｜ parameter name=\"replace_all\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/cc-bugfix/calc/stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"old_string\" string=\"true\">return sum(xs) / (len(xs) - 1)</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"new_string\" string=\"true\">return sum(xs) / len(xs)</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>The file has been updated.</tool_result>\n\n<system-reminder>\nThe TodoWrite tool hasn't been used recently.\n</system-reminder><｜Assistant｜><think>"
+  },
+  {
+   "name": "cc_tool_loop_effort_50",
+   "thinking_mode": "thinking",
+   "reasoning_effort": 50,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are an interactive CLI coding agent.\n\n# Tone\nBe concise.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /work/ws/cc-bugfix\nIs directory a git repo: Yes\nPlatform: linux\n</env>",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "Bash",
+        "description": "Executes a given bash command and returns its output.\n\nUsage notes:\n  - Quote paths with spaces: \"like this\".\n  - Use `cd` sparingly; prefer absolute paths.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "command": {
+           "type": "string",
+           "description": "The command to execute"
+          },
+          "timeout": {
+           "type": "number",
+           "description": "Optional timeout in milliseconds (max 600000)"
+          },
+          "description": {
+           "type": "string",
+           "description": "Clear, concise description of what this command does in 5-10 words."
+          },
+          "run_in_background": {
+           "type": "boolean",
+           "description": "Set to true to run this command in the background."
+          }
+         },
+         "required": [
+          "command"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "description": "Reads a file from the local filesystem. 读取文件 — ünïcödé ✓",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string",
+           "description": "The absolute path to the file to read"
+          },
+          "offset": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "description": "The line number to start reading from"
+          },
+          "limit": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "maximum": 2000
+          }
+         },
+         "required": [
+          "file_path"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "Edit",
+        "description": "Performs exact string replacements in files.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string"
+          },
+          "old_string": {
+           "type": "string"
+          },
+          "new_string": {
+           "type": "string"
+          },
+          "replace_all": {
+           "type": "boolean",
+           "default": false,
+           "description": "Replace all occurrences (default false)"
+          }
+         },
+         "required": [
+          "file_path",
+          "old_string",
+          "new_string"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "TodoWrite",
+        "description": "Update the todo list.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "todos": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "content": {
+              "type": "string",
+              "minLength": 1
+             },
+             "status": {
+              "type": "string",
+              "enum": [
+               "pending",
+               "in_progress",
+               "completed"
+              ]
+             },
+             "priority": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 1e+16,
+              "multipleOf": 0.25
+             }
+            },
+            "required": [
+             "content",
+             "status"
+            ]
+           }
+          }
+         },
+         "required": [
+          "todos"
+         ]
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "noop",
+        "description": "",
+        "parameters": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase instructions: run `python3 test_stats.py`.\n</system-reminder>\nThe test script fails. Fix calc/stats.py. [task:cc-bugfix]"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me look at the code.",
+     "reasoning_content": "The user wants a fix.\nRead the file first.",
+     "tool_calls": [
+      {
+       "id": "toolu_01",
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "arguments": "{\"file_path\": \"/work/ws/cc-bugfix/calc/stats.py\"}"
+       }
+      },
+      {
+       "id": "toolu_02",
+       "type": "function",
+       "function": {
+        "name": "Bash",
+        "arguments": "{\"command\": \"python3 test_stats.py\", \"description\": \"Run the tests\", \"timeout\": 120000}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_02",
+     "content": "FAIL: mean([1, 2, 3, 4]) = 3.3333333333333335, expected 2.5\n1 of 4 tests failed"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_01",
+     "content": "     1\t\"\"\"Small statistics helpers.\"\"\"\n     2\t\n     3\tdef mean(xs):\n     4\t    return sum(xs) / (len(xs) - 1)\n"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Off by one in mean().",
+     "tool_calls": [
+      {
+       "id": "toolu_03",
+       "type": "function",
+       "function": {
+        "name": "Edit",
+        "arguments": "{\"replace_all\": false, \"file_path\": \"/work/ws/cc-bugfix/calc/stats.py\", \"old_string\": \"return sum(xs) / (len(xs) - 1)\", \"new_string\": \"return sum(xs) / len(xs)\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "toolu_03",
+     "content": "The file has been updated."
+    },
+    {
+     "role": "user",
+     "content": "<system-reminder>\nThe TodoWrite tool hasn't been used recently.\n</system-reminder>"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are an interactive CLI coding agent.\n\n# Tone\nBe concise.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /work/ws/cc-bugfix\nIs directory a git repo: Yes\nPlatform: linux\n</env>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"Bash\", \"description\": \"Executes a given bash command and returns its output.\\n\\nUsage notes:\\n  - Quote paths with spaces: \\\"like this\\\".\\n  - Use `cd` sparingly; prefer absolute paths.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command to execute\"}, \"timeout\": {\"type\": \"number\", \"description\": \"Optional timeout in milliseconds (max 600000)\"}, \"description\": {\"type\": \"string\", \"description\": \"Clear, concise description of what this command does in 5-10 words.\"}, \"run_in_background\": {\"type\": \"boolean\", \"description\": \"Set to true to run this command in the background.\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"Read\", \"description\": \"Reads a file from the local filesystem. 读取文件 — ünïcödé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\", \"description\": \"The absolute path to the file to read\"}, \"offset\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"description\": \"The line number to start reading from\"}, \"limit\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"maximum\": 2000}}, \"required\": [\"file_path\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"Edit\", \"description\": \"Performs exact string replacements in files.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\"}, \"old_string\": {\"type\": \"string\"}, \"new_string\": {\"type\": \"string\"}, \"replace_all\": {\"type\": \"boolean\", \"default\": false, \"description\": \"Replace all occurrences (default false)\"}}, \"required\": [\"file_path\", \"old_string\", \"new_string\"], \"additionalProperties\": false}}\n{\"name\": \"TodoWrite\", \"description\": \"Update the todo list.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"todos\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"content\": {\"type\": \"string\", \"minLength\": 1}, \"status\": {\"type\": \"string\", \"enum\": [\"pending\", \"in_progress\", \"completed\"]}, \"priority\": {\"type\": \"number\", \"minimum\": 0.5, \"maximum\": 1e+16, \"multipleOf\": 0.25}}, \"required\": [\"content\", \"status\"]}}}, \"required\": [\"todos\"]}}\n{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n{\"name\": \"noop\", \"description\": \"\", \"parameters\": {}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜><system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase instructions: run `python3 test_stats.py`.\n</system-reminder>\nThe test script fails. Fix calc/stats.py. [task:cc-bugfix]<｜Assistant｜><think>The user wants a fix.\nRead the file first.</think>Let me look at the code.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Read\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/cc-bugfix/calc/stats.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"Bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">python3 test_stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">Run the tests</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">120000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>     1\t\"\"\"Small statistics helpers.\"\"\"\n     2\t\n     3\tdef mean(xs):\n     4\t    return sum(xs) / (len(xs) - 1)\n</tool_result>\n\n<tool_result>FAIL: mean([1, 2, 3, 4]) = 3.3333333333333335, expected 2.5\n1 of 4 tests failed</tool_result><｜Assistant｜><think>Off by one in mean().</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Edit\">\n<｜DSML｜ parameter name=\"replace_all\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/cc-bugfix/calc/stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"old_string\" string=\"true\">return sum(xs) / (len(xs) - 1)</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"new_string\" string=\"true\">return sum(xs) / len(xs)</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>The file has been updated.</tool_result>\n\n<system-reminder>\nThe TodoWrite tool hasn't been used recently.\n</system-reminder><｜Assistant｜><think>"
+  },
+  {
+   "name": "codex_loop_thinking",
+   "thinking_mode": "thinking",
+   "reasoning_effort": "low",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are Codex, a coding agent.",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "exec_command",
+        "description": "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "cmd": {
+           "type": "string",
+           "description": "Shell command to execute."
+          },
+          "workdir": {
+           "type": "string"
+          },
+          "yield_time_ms": {
+           "type": "number",
+           "description": "How long to wait (in milliseconds) for output before yielding."
+          },
+          "max_output_tokens": {
+           "type": "number"
+          }
+         },
+         "required": [
+          "cmd"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "strict": false
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "apply_patch",
+        "description": "Use the `apply_patch` tool to edit files.",
+        "parameters": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "input": {
+           "type": "string",
+           "description": "The entire contents of the apply_patch command."
+          }
+         },
+         "required": [
+          "input"
+         ]
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "multi_agent_v1::spawn_agent",
+        "description": "Multi-agent tools.\nSpawn a sub-agent.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "message": {
+           "type": "string"
+          },
+          "agent_type": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "message"
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "<permissions instructions>\nFilesystem sandboxing: danger-full-access.\n</permissions instructions>"
+    },
+    {
+     "role": "user",
+     "content": "<environment_context>\n  <cwd>/work/ws/cx-bugfix</cwd>\n  <shell>bash</shell>\n</environment_context>"
+    },
+    {
+     "role": "user",
+     "content": "The test script fails; fix calc/stats.py. [task:cx-bugfix]"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Inspect the file.",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"cat calc/stats.py\",\"yield_time_ms\":10000,\"max_output_tokens\":6000}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\nOutput:\ndef mean(xs):\n    return sum(xs) / (len(xs) - 1)\n"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Patch it.",
+     "tool_calls": [
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "apply_patch",
+        "arguments": "{\"input\": \"*** Begin Patch\\n*** Update File: calc/stats.py\\n@@\\n-    return sum(xs) / (len(xs) - 1)\\n+    return sum(xs) / len(xs)\\n*** End Patch\\n\"}"
+       }
+      },
+      {
+       "id": "call_c",
+       "type": "function",
+       "function": {
+        "name": "multi_agent_v1::spawn_agent",
+        "arguments": "{\"message\": \"verify\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_c",
+     "content": "spawned"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "Success. Updated the following files:\nM calc/stats.py\n"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are Codex, a coding agent.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"exec_command\", \"description\": \"Runs a command in a PTY, returning output or a session ID for ongoing interaction.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"Shell command to execute.\"}, \"workdir\": {\"type\": \"string\"}, \"yield_time_ms\": {\"type\": \"number\", \"description\": \"How long to wait (in milliseconds) for output before yielding.\"}, \"max_output_tokens\": {\"type\": \"number\"}}, \"required\": [\"cmd\"], \"additionalProperties\": false}}\n{\"name\": \"apply_patch\", \"description\": \"Use the `apply_patch` tool to edit files.\", \"parameters\": {\"type\": \"object\", \"additionalProperties\": false, \"properties\": {\"input\": {\"type\": \"string\", \"description\": \"The entire contents of the apply_patch command.\"}}, \"required\": [\"input\"]}}\n{\"name\": \"multi_agent_v1::spawn_agent\", \"description\": \"Multi-agent tools.\\nSpawn a sub-agent.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"message\": {\"type\": \"string\"}, \"agent_type\": {\"type\": \"string\"}}, \"required\": [\"message\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜><permissions instructions>\nFilesystem sandboxing: danger-full-access.\n</permissions instructions>\n\n<environment_context>\n  <cwd>/work/ws/cx-bugfix</cwd>\n  <shell>bash</shell>\n</environment_context>\n\nThe test script fails; fix calc/stats.py. [task:cx-bugfix]<｜Assistant｜><think>Inspect the file.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec_command\">\n<｜DSML｜ parameter name=\"cmd\" string=\"true\">cat calc/stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"yield_time_ms\" string=\"false\">10000</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"max_output_tokens\" string=\"false\">6000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\nOutput:\ndef mean(xs):\n    return sum(xs) / (len(xs) - 1)\n</tool_result><｜Assistant｜><think>Patch it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"apply_patch\">\n<｜DSML｜ parameter name=\"input\" string=\"true\">*** Begin Patch\n*** Update File: calc/stats.py\n@@\n-    return sum(xs) / (len(xs) - 1)\n+    return sum(xs) / len(xs)\n*** End Patch\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"multi_agent_v1::spawn_agent\">\n<｜DSML｜ parameter name=\"message\" string=\"true\">verify</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Success. Updated the following files:\nM calc/stats.py\n</tool_result>\n\n<tool_result>spawned</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "codex_loop_chat",
+   "thinking_mode": "chat",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are Codex, a coding agent.",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "exec_command",
+        "description": "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "cmd": {
+           "type": "string",
+           "description": "Shell command to execute."
+          },
+          "workdir": {
+           "type": "string"
+          },
+          "yield_time_ms": {
+           "type": "number",
+           "description": "How long to wait (in milliseconds) for output before yielding."
+          },
+          "max_output_tokens": {
+           "type": "number"
+          }
+         },
+         "required": [
+          "cmd"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "strict": false
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "apply_patch",
+        "description": "Use the `apply_patch` tool to edit files.",
+        "parameters": {
+         "type": "object",
+         "additionalProperties": false,
+         "properties": {
+          "input": {
+           "type": "string",
+           "description": "The entire contents of the apply_patch command."
+          }
+         },
+         "required": [
+          "input"
+         ]
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "multi_agent_v1::spawn_agent",
+        "description": "Multi-agent tools.\nSpawn a sub-agent.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "message": {
+           "type": "string"
+          },
+          "agent_type": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "message"
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "<permissions instructions>\nFilesystem sandboxing: danger-full-access.\n</permissions instructions>"
+    },
+    {
+     "role": "user",
+     "content": "<environment_context>\n  <cwd>/work/ws/cx-bugfix</cwd>\n  <shell>bash</shell>\n</environment_context>"
+    },
+    {
+     "role": "user",
+     "content": "The test script fails; fix calc/stats.py. [task:cx-bugfix]"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Inspect the file.",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"cat calc/stats.py\",\"yield_time_ms\":10000,\"max_output_tokens\":6000}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\nOutput:\ndef mean(xs):\n    return sum(xs) / (len(xs) - 1)\n"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Patch it.",
+     "tool_calls": [
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "apply_patch",
+        "arguments": "{\"input\": \"*** Begin Patch\\n*** Update File: calc/stats.py\\n@@\\n-    return sum(xs) / (len(xs) - 1)\\n+    return sum(xs) / len(xs)\\n*** End Patch\\n\"}"
+       }
+      },
+      {
+       "id": "call_c",
+       "type": "function",
+       "function": {
+        "name": "multi_agent_v1::spawn_agent",
+        "arguments": "{\"message\": \"verify\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_c",
+     "content": "spawned"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "Success. Updated the following files:\nM calc/stats.py\n"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>You are Codex, a coding agent.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"exec_command\", \"description\": \"Runs a command in a PTY, returning output or a session ID for ongoing interaction.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\", \"description\": \"Shell command to execute.\"}, \"workdir\": {\"type\": \"string\"}, \"yield_time_ms\": {\"type\": \"number\", \"description\": \"How long to wait (in milliseconds) for output before yielding.\"}, \"max_output_tokens\": {\"type\": \"number\"}}, \"required\": [\"cmd\"], \"additionalProperties\": false}}\n{\"name\": \"apply_patch\", \"description\": \"Use the `apply_patch` tool to edit files.\", \"parameters\": {\"type\": \"object\", \"additionalProperties\": false, \"properties\": {\"input\": {\"type\": \"string\", \"description\": \"The entire contents of the apply_patch command.\"}}, \"required\": [\"input\"]}}\n{\"name\": \"multi_agent_v1::spawn_agent\", \"description\": \"Multi-agent tools.\\nSpawn a sub-agent.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"message\": {\"type\": \"string\"}, \"agent_type\": {\"type\": \"string\"}}, \"required\": [\"message\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜><permissions instructions>\nFilesystem sandboxing: danger-full-access.\n</permissions instructions>\n\n<environment_context>\n  <cwd>/work/ws/cx-bugfix</cwd>\n  <shell>bash</shell>\n</environment_context>\n\nThe test script fails; fix calc/stats.py. [task:cx-bugfix]<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec_command\">\n<｜DSML｜ parameter name=\"cmd\" string=\"true\">cat calc/stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"yield_time_ms\" string=\"false\">10000</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"max_output_tokens\" string=\"false\">6000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\nOutput:\ndef mean(xs):\n    return sum(xs) / (len(xs) - 1)\n</tool_result><｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"apply_patch\">\n<｜DSML｜ parameter name=\"input\" string=\"true\">*** Begin Patch\n*** Update File: calc/stats.py\n@@\n-    return sum(xs) / (len(xs) - 1)\n+    return sum(xs) / len(xs)\n*** End Patch\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"multi_agent_v1::spawn_agent\">\n<｜DSML｜ parameter name=\"message\" string=\"true\">verify</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Success. Updated the following files:\nM calc/stats.py\n</tool_result>\n\n<tool_result>spawned</tool_result><｜Assistant｜></think>"
+  },
+  {
+   "name": "no_tools_drop_thinking",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Hi!"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello.",
+     "reasoning_content": "Greet back."
+    },
+    {
+     "role": "user",
+     "content": "Say it again."
+    },
+    {
+     "role": "assistant",
+     "content": "Hello again.",
+     "reasoning_content": "Repeat."
+    },
+    {
+     "role": "user",
+     "content": "Thanks."
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are helpful.<｜User｜>Hi!<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Say it again.<｜Assistant｜></think>Hello again.<｜end▁of▁sentence｜><｜User｜>Thanks.<｜Assistant｜><think>"
+  },
+  {
+   "name": "no_tools_keep_thinking",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Hi!"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello.",
+     "reasoning_content": "Greet back."
+    },
+    {
+     "role": "user",
+     "content": "Say it again."
+    },
+    {
+     "role": "assistant",
+     "content": "Hello again.",
+     "reasoning_content": "Repeat."
+    },
+    {
+     "role": "user",
+     "content": "Thanks."
+    }
+   ],
+   "drop_thinking": false,
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are helpful.<｜User｜>Hi!<｜Assistant｜><think>Greet back.</think>Hello.<｜end▁of▁sentence｜><｜User｜>Say it again.<｜Assistant｜><think>Repeat.</think>Hello again.<｜end▁of▁sentence｜><｜User｜>Thanks.<｜Assistant｜><think>"
+  },
+  {
+   "name": "no_tools_chat",
+   "thinking_mode": "chat",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Hi!"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello.",
+     "reasoning_content": "Greet back."
+    },
+    {
+     "role": "user",
+     "content": "Say it again."
+    },
+    {
+     "role": "assistant",
+     "content": "Hello again.",
+     "reasoning_content": "Repeat."
+    },
+    {
+     "role": "user",
+     "content": "Thanks."
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>You are helpful.<｜User｜>Hi!<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Say it again.<｜Assistant｜></think>Hello again.<｜end▁of▁sentence｜><｜User｜>Thanks.<｜Assistant｜></think>"
+  },
+  {
+   "name": "no_system_thinking",
+   "thinking_mode": "thinking",
+   "reasoning_effort": "max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi!"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello.",
+     "reasoning_content": "Greet back."
+    },
+    {
+     "role": "user",
+     "content": "Say it again."
+    },
+    {
+     "role": "assistant",
+     "content": "Hello again.",
+     "reasoning_content": "Repeat."
+    },
+    {
+     "role": "user",
+     "content": "Thanks."
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi!<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Say it again.<｜Assistant｜></think>Hello again.<｜end▁of▁sentence｜><｜User｜>Thanks.<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_1",
+   "thinking_mode": "thinking",
+   "reasoning_effort": 1,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Hi!"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 1 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are helpful.<｜User｜>Hi!<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_100",
+   "thinking_mode": "thinking",
+   "reasoning_effort": 100,
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Hi!"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are helpful.<｜User｜>Hi!<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort_high",
+   "thinking_mode": "thinking",
+   "reasoning_effort": "high",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Hi!"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are helpful.<｜User｜>Hi!<｜Assistant｜><think>"
+  },
+  {
+   "name": "mid_system_thinking",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "Base rules."
+    },
+    {
+     "role": "user",
+     "content": "Start."
+    },
+    {
+     "role": "assistant",
+     "content": "Started.",
+     "reasoning_content": "ok"
+    },
+    {
+     "role": "system",
+     "content": "Mode switched to review."
+    },
+    {
+     "role": "assistant",
+     "content": "Reviewing.",
+     "reasoning_content": "review"
+    },
+    {
+     "role": "system",
+     "content": "New tools available.",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "Go on."
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBase rules.<｜User｜>Start.<｜Assistant｜><think>ok</think>Started.<｜end▁of▁sentence｜><｜System｜>Mode switched to review.<｜Assistant｜><think>review</think>Reviewing.<｜end▁of▁sentence｜><｜System｜>New tools available.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Go on.<｜Assistant｜><think>"
+  },
+  {
+   "name": "mid_system_chat",
+   "thinking_mode": "chat",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "Base rules."
+    },
+    {
+     "role": "user",
+     "content": "Start."
+    },
+    {
+     "role": "assistant",
+     "content": "Started.",
+     "reasoning_content": "ok"
+    },
+    {
+     "role": "system",
+     "content": "Mode switched to review."
+    },
+    {
+     "role": "assistant",
+     "content": "Reviewing.",
+     "reasoning_content": "review"
+    },
+    {
+     "role": "system",
+     "content": "New tools available.",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "Go on."
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Base rules.<｜User｜>Start.<｜Assistant｜></think>Started.<｜end▁of▁sentence｜><｜System｜>Mode switched to review.<｜Assistant｜></think>Reviewing.<｜end▁of▁sentence｜><｜System｜>New tools available.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Go on.<｜Assistant｜></think>"
+  },
+  {
+   "name": "mid_system_last",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "Base rules."
+    },
+    {
+     "role": "user",
+     "content": "Start."
+    },
+    {
+     "role": "assistant",
+     "content": "Started.",
+     "reasoning_content": "ok"
+    },
+    {
+     "role": "system",
+     "content": "Mode switched to review."
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBase rules.<｜User｜>Start.<｜Assistant｜></think>Started.<｜end▁of▁sentence｜><｜System｜>Mode switched to review.<｜Assistant｜><think>"
+  },
+  {
+   "name": "leading_systems",
+   "thinking_mode": "chat",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "A"
+    },
+    {
+     "role": "system",
+     "content": "B"
+    },
+    {
+     "role": "user",
+     "content": "u"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>A<｜System｜>B<｜User｜>u<｜Assistant｜></think>"
+  },
+  {
+   "name": "system_only",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "Only rules."
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nOnly rules."
+  },
+  {
+   "name": "latest_reminder_after_user",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "s"
+    },
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "latest_reminder",
+     "content": "Today is 2026-09-30."
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\ns<｜User｜>q<｜Assistant｜><think><｜latest_reminder｜>Today is 2026-09-30."
+  },
+  {
+   "name": "latest_reminder_mid",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "s"
+    },
+    {
+     "role": "latest_reminder",
+     "content": "r1"
+    },
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": "a",
+     "reasoning_content": "t"
+    },
+    {
+     "role": "user",
+     "content": "q2"
+    },
+    {
+     "role": "latest_reminder",
+     "content": null
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\ns<｜latest_reminder｜>r1<｜User｜>q<｜Assistant｜></think>a<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think><｜latest_reminder｜>None"
+  },
+  {
+   "name": "blocks_and_missing_fields",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "Read",
+        "description": "Reads a file from the local filesystem. 读取文件 — ünïcödé ✓",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "file_path": {
+           "type": "string",
+           "description": "The absolute path to the file to read"
+          },
+          "offset": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "description": "The line number to start reading from"
+          },
+          "limit": {
+           "type": "integer",
+           "exclusiveMinimum": 0,
+           "maximum": 2000
+          }
+         },
+         "required": [
+          "file_path"
+         ],
+         "additionalProperties": false,
+         "$schema": "http://json-schema.org/draft-07/schema#"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content_blocks": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "x",
+       "content": [
+        {
+         "type": "text",
+         "text": "t1"
+        },
+        {
+         "type": "document"
+        },
+        {
+         "type": "text"
+        }
+       ]
+      },
+      {
+       "type": "text",
+       "text": "note"
+      },
+      {
+       "type": "weird"
+      },
+      {
+       "type": "tool_result",
+       "content": "plain"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "reasoning_content": null,
+     "tool_calls": []
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "y",
+     "content": [
+      {
+       "type": "text",
+       "text": "a"
+      },
+      {
+       "type": "text",
+       "text": "b"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": ""
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"Read\", \"description\": \"Reads a file from the local filesystem. 读取文件 — ünïcödé ✓\", \"parameters\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\", \"description\": \"The absolute path to the file to read\"}, \"offset\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"description\": \"The line number to start reading from\"}, \"limit\": {\"type\": \"integer\", \"exclusiveMinimum\": 0, \"maximum\": 2000}}, \"required\": [\"file_path\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜><tool_result>t1\n\n[Unsupported document]\n\n</tool_result>\n\nnote\n\n[Unsupported weird]\n\n<tool_result>plain</tool_result><｜Assistant｜><think></think><｜end▁of▁sentence｜><｜User｜><tool_result>a\n\nb</tool_result>\n\n<｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_python_json",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "TodoWrite",
+        "description": "Update the todo list.",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "todos": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "content": {
+              "type": "string",
+              "minLength": 1
+             },
+             "status": {
+              "type": "string",
+              "enum": [
+               "pending",
+               "in_progress",
+               "completed"
+              ]
+             },
+             "priority": {
+              "type": "number",
+              "minimum": 0.5,
+              "maximum": 1e+16,
+              "multipleOf": 0.25
+             }
+            },
+            "required": [
+             "content",
+             "status"
+            ]
+           }
+          }
+         },
+         "required": [
+          "todos"
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "numbers"
+    },
+    {
+     "role": "assistant",
+     "content": "done",
+     "reasoning_content": "r",
+     "tool_calls": [
+      {
+       "id": "n1",
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": "{\"i\": 42, \"neg\": -7, \"zero\": -0, \"big\": 123456789012345678901234567890, \"f\": 30.5, \"e16\": 1e16, \"e15\": 1e15, \"small\": 1e-05, \"tiny\": 1.5e-7, \"third\": 0.30000000000000004, \"huge\": 1.5e300, \"negz\": -0.0, \"exp\": 2E+3, \"t\": true, \"n\": null, \"arr\": [1, 2.0, [3]], \"obj\": {\"b\": 1, \"a\": {\"c\": [true, false]}}}"
+       }
+      },
+      {
+       "id": "n2",
+       "type": "function",
+       "function": {
+        "name": "g",
+        "arguments": "{\"s\": \"line1\\nline2\\t\\\"quoted\\\" \\\\ back\", \"u\": \"\\u00e9\\ud83d\\ude00 中文\", \"ctl\": [\"\\u0001\\u001f\"], \"dup\": 1, \"dup\": 2}"
+       }
+      },
+      {
+       "id": "n3",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": "\"{\\\"double\\\": [1, 2]}\""
+       }
+      },
+      {
+       "id": "n4",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": "[1, 2, 3]"
+       }
+      },
+      {
+       "id": "n5",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": "not json at all"
+       }
+      },
+      {
+       "id": "n6",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": ""
+       }
+      },
+      {
+       "id": "n7",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": {
+         "already": "an object",
+         "n": 3.25
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n7",
+     "content": "7"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n1",
+     "content": "1"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n3",
+     "content": "3"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"TodoWrite\", \"description\": \"Update the todo list.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"todos\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"content\": {\"type\": \"string\", \"minLength\": 1}, \"status\": {\"type\": \"string\", \"enum\": [\"pending\", \"in_progress\", \"completed\"]}, \"priority\": {\"type\": \"number\", \"minimum\": 0.5, \"maximum\": 1e+16, \"multipleOf\": 0.25}}, \"required\": [\"content\", \"status\"]}}}, \"required\": [\"todos\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>numbers<｜Assistant｜><think>r</think>done\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"i\" string=\"false\">42</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"neg\" string=\"false\">-7</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"zero\" string=\"false\">0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"big\" string=\"false\">123456789012345678901234567890</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"f\" string=\"false\">30.5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"e16\" string=\"false\">1e+16</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"e15\" string=\"false\">1000000000000000.0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"small\" string=\"false\">1e-05</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"tiny\" string=\"false\">1.5e-07</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"third\" string=\"false\">0.30000000000000004</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"huge\" string=\"false\">1.5e+300</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"negz\" string=\"false\">-0.0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"exp\" string=\"false\">2000.0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"t\" string=\"false\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"arr\" string=\"false\">[1, 2.0, [3]]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"obj\" string=\"false\">{\"b\": 1, \"a\": {\"c\": [true, false]}}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"g\">\n<｜DSML｜ parameter name=\"s\" string=\"true\">line1\nline2\t\"quoted\" \\ back</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"u\" string=\"true\">é😀 中文</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"ctl\" string=\"false\">[\"\\u0001\\u001f\"]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"dup\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"double\" string=\"false\">[1, 2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\">[1, 2, 3]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\">not json at all</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\"></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"already\" string=\"true\">an object</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">3.25</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>1</tool_result>\n\n<tool_result>3</tool_result>\n\n<tool_result>7</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "arguments_no_tools_chat",
+   "thinking_mode": "chat",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "user",
+     "content": "numbers"
+    },
+    {
+     "role": "assistant",
+     "content": "done",
+     "reasoning_content": "r",
+     "tool_calls": [
+      {
+       "id": "n1",
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": "{\"i\": 42, \"neg\": -7, \"zero\": -0, \"big\": 123456789012345678901234567890, \"f\": 30.5, \"e16\": 1e16, \"e15\": 1e15, \"small\": 1e-05, \"tiny\": 1.5e-7, \"third\": 0.30000000000000004, \"huge\": 1.5e300, \"negz\": -0.0, \"exp\": 2E+3, \"t\": true, \"n\": null, \"arr\": [1, 2.0, [3]], \"obj\": {\"b\": 1, \"a\": {\"c\": [true, false]}}}"
+       }
+      },
+      {
+       "id": "n2",
+       "type": "function",
+       "function": {
+        "name": "g",
+        "arguments": "{\"s\": \"line1\\nline2\\t\\\"quoted\\\" \\\\ back\", \"u\": \"\\u00e9\\ud83d\\ude00 中文\", \"ctl\": [\"\\u0001\\u001f\"], \"dup\": 1, \"dup\": 2}"
+       }
+      },
+      {
+       "id": "n3",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": "\"{\\\"double\\\": [1, 2]}\""
+       }
+      },
+      {
+       "id": "n4",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": "[1, 2, 3]"
+       }
+      },
+      {
+       "id": "n5",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": "not json at all"
+       }
+      },
+      {
+       "id": "n6",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": ""
+       }
+      },
+      {
+       "id": "n7",
+       "type": "function",
+       "function": {
+        "name": "h",
+        "arguments": {
+         "already": "an object",
+         "n": 3.25
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n7",
+     "content": "7"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n1",
+     "content": "1"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "n3",
+     "content": "3"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜User｜>numbers<｜Assistant｜></think>done\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"i\" string=\"false\">42</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"neg\" string=\"false\">-7</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"zero\" string=\"false\">0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"big\" string=\"false\">123456789012345678901234567890</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"f\" string=\"false\">30.5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"e16\" string=\"false\">1e+16</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"e15\" string=\"false\">1000000000000000.0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"small\" string=\"false\">1e-05</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"tiny\" string=\"false\">1.5e-07</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"third\" string=\"false\">0.30000000000000004</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"huge\" string=\"false\">1.5e+300</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"negz\" string=\"false\">-0.0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"exp\" string=\"false\">2000.0</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"t\" string=\"false\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"arr\" string=\"false\">[1, 2.0, [3]]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"obj\" string=\"false\">{\"b\": 1, \"a\": {\"c\": [true, false]}}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"g\">\n<｜DSML｜ parameter name=\"s\" string=\"true\">line1\nline2\t\"quoted\" \\ back</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"u\" string=\"true\">é😀 中文</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"ctl\" string=\"false\">[\"\\u0001\\u001f\"]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"dup\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"double\" string=\"false\">[1, 2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\">[1, 2, 3]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\">not json at all</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"arguments\" string=\"true\"></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"h\">\n<｜DSML｜ parameter name=\"already\" string=\"true\">an object</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">3.25</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>1</tool_result>\n\n<tool_result>3</tool_result>\n\n<tool_result>7</tool_result><｜Assistant｜></think>"
+  },
+  {
+   "name": "duplicate_call_ids",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "s",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "parameters": {
+         "type": "object",
+         "properties": {}
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "r",
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "ping",
+        "arguments": "{\"again\": true}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "A"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "B"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "zz",
+     "content": "Z"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\ns\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>go<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"ping\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"ping\">\n<｜DSML｜ parameter name=\"again\" string=\"false\">true</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Z</tool_result>\n\n<tool_result>B</tool_result>\n\n<tool_result>A</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "namespaces",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "ns",
+     "tools": [
+      {
+       "type": "function",
+       "namespace": {
+        "name": "fs",
+        "description": "File system tools."
+       },
+       "function": {
+        "name": "read",
+        "description": "Read a file.",
+        "parameters": {
+         "type": "object"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "namespace": "net",
+       "function": {
+        "name": "get",
+        "parameters": {}
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "db::query",
+        "description": "Query.",
+        "parameters": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "use them"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "r",
+     "tool_calls": [
+      {
+       "id": "1",
+       "type": "function",
+       "namespace": "fs",
+       "function": {
+        "name": "read",
+        "arguments": "{\"p\": \"/a\"}"
+       }
+      },
+      {
+       "id": "2",
+       "type": "function",
+       "function": {
+        "name": "db::query",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "3",
+       "type": "function",
+       "function": {
+        "name": "get",
+        "namespace": "net",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "1",
+     "content": "A"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nns\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"fs::read\", \"description\": \"File system tools.\\nRead a file.\", \"parameters\": {\"type\": \"object\"}}\n{\"name\": \"net::get\", \"parameters\": {}}\n{\"name\": \"db::query\", \"description\": \"Query.\", \"parameters\": {}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>use them<｜Assistant｜><think>r</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"fs::read\">\n<｜DSML｜ parameter name=\"p\" string=\"true\">/a</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"db::query\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"net::get\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>A</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "response_format",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "Reply in JSON.",
+     "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+       "name": "r",
+       "schema": {
+        "type": "object",
+        "properties": {
+         "x": {
+          "type": "number",
+          "minimum": 1e-06
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "role": "user",
+     "content": "x?"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nReply in JSON.\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{\"type\": \"json_schema\", \"json_schema\": {\"name\": \"r\", \"schema\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"number\", \"minimum\": 1e-06}}}}}<｜User｜>x?<｜Assistant｜><think>"
+  },
+  {
+   "name": "task_query",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "user",
+     "content": "classify this",
+     "task": "query"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>classify this<｜query｜>"
+  },
+  {
+   "name": "task_action_chat",
+   "thinking_mode": "chat",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "s"
+    },
+    {
+     "role": "user",
+     "content": "act",
+     "task": "action"
+    },
+    {
+     "role": "assistant",
+     "content": "ACT",
+     "reasoning_content": "hidden"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>s<｜User｜>act<｜Assistant｜></think><｜action｜>ACT<｜end▁of▁sentence｜>"
+  },
+  {
+   "name": "task_action_thinking",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "user",
+     "content": "act",
+     "task": "action"
+    },
+    {
+     "role": "assistant",
+     "content": "ACT",
+     "reasoning_content": "hidden"
+    },
+    {
+     "role": "user",
+     "content": "more"
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>act<｜Assistant｜><think><｜action｜>ACT<｜end▁of▁sentence｜><｜User｜>more<｜Assistant｜><think>"
+  },
+  {
+   "name": "assistant_wo_eos",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "user",
+     "content": "complete this"
+    },
+    {
+     "role": "assistant",
+     "content": "partial",
+     "reasoning_content": "t",
+     "wo_eos": true
+    }
+   ],
+   "expected": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>complete this<｜Assistant｜><think>t</think>partial"
+  },
+  {
+   "name": "error_developer_role",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "developer",
+     "content": "x"
+    }
+   ],
+   "expected_error": "NotImplementedError: Unknown role: developer"
+  },
+  {
+   "name": "error_image_token",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "user",
+     "content": "look <｜deepseek_image｜>"
+    }
+   ],
+   "expected_error": "ValueError: Message content contains image special token '<｜deepseek_image｜>'. Images should be provided as image content blocks."
+  },
+  {
+   "name": "error_bad_task",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "user",
+     "content": "x",
+     "task": "nope"
+    }
+   ],
+   "expected_error": "AssertionError: Invalid task: 'nope'. Valid tasks are: ['query', 'domain', 'title', 'read_url', 'authority', 'action']"
+  },
+  {
+   "name": "error_nested_namespace",
+   "thinking_mode": "thinking",
+   "reasoning_effort": null,
+   "messages": [
+    {
+     "role": "system",
+     "content": "",
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "a::b::c",
+        "description": "d",
+        "parameters": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "expected_error": "AssertionError: Tool name must not contain '::': b::c"
+  }
+ ],
+ "completions": [
+  {
+   "name": "thinking_text",
+   "thinking_mode": "thinking",
+   "text": "Let me think.</think>Hello there!<｜end▁of▁sentence｜>",
+   "expected": {
+    "role": "assistant",
+    "content": "Hello there!",
+    "reasoning_content": "Let me think.",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "thinking_tool_call",
+   "thinking_mode": "thinking",
+   "text": "Need weather.</think>Checking now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">São Paulo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">[1, 2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "expected": {
+    "role": "assistant",
+    "content": "Checking now.",
+    "reasoning_content": "Need weather.",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"São Paulo\", \"days\": [1, 2]}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "chat_two_invokes",
+   "thinking_mode": "chat",
+   "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Read\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/work/ws/a b/stats.py</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"Bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la && echo \"done\" \\ x</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">30.5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"run_in_background\" string=\"false\">false</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "expected": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "Read",
+       "arguments": "{\"file_path\": \"/work/ws/a b/stats.py\"}"
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "Bash",
+       "arguments": "{\"command\": \"ls -la && echo \\\"done\\\" \\\\ x\", \"timeout\": 30.5, \"run_in_background\": false}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "thinking_multiline_edit",
+   "thinking_mode": "thinking",
+   "text": "Fix the off-by-one.\nThen test.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Edit\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">/w/calc/stats.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"old_string\" string=\"true\">    return sum(xs) / (len(xs) - 1)\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"new_string\" string=\"true\">    return sum(xs) / len(xs)  # 平均 ✓\n\ttab</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "expected": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Fix the off-by-one.\nThen test.",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "Edit",
+       "arguments": "{\"file_path\": \"/w/calc/stats.py\", \"old_string\": \"    return sum(xs) / (len(xs) - 1)\\n\", \"new_string\": \"    return sum(xs) / len(xs)  # 平均 ✓\\n\\ttab\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "chat_namespace_nested",
+   "thinking_mode": "chat",
+   "text": "Spawning.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"multi_agent_v1::spawn_agent\">\n<｜DSML｜ parameter name=\"message\" string=\"true\">check {x}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"options\" string=\"false\">{\"a\": {\"b\": [1, null, true]}, \"n\": -0.5}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "expected": {
+    "role": "assistant",
+    "content": "Spawning.",
+    "reasoning_content": "",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "spawn_agent",
+       "arguments": "{\"message\": \"check {x}\", \"options\": {\"a\": {\"b\": [1, null, true]}, \"n\": -0.5}}"
+      },
+      "namespace": "multi_agent_v1"
+     }
+    ]
+   }
+  },
+  {
+   "name": "thinking_no_parameters",
+   "thinking_mode": "thinking",
+   "text": "ping it</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+   "expected": {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "ping it",
+    "tool_calls": [
+     {
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": "{}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "chat_text_only",
+   "thinking_mode": "chat",
+   "text": "Plain answer with <tags> & symbols.<｜end▁of▁sentence｜>",
+   "expected": {
+    "role": "assistant",
+    "content": "Plain answer with <tags> & symbols.",
+    "reasoning_content": "",
+    "tool_calls": []
+   }
+  }
+ ],
+ "encoding": {
+  "source": "hf://deepseek-ai/DeepSeek-V4.1-Flash@dba1be0a40aa45a94ad051997016db3960a90277/encoding/encoding.py",
+  "sha256": "502bdaec8a3fd88ebc24c4721a7038fbe42f2063c664638127056107920035c1",
+  "python": "3.12.3"
+ }
+}

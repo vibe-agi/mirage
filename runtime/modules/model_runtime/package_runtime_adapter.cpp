@@ -75,6 +75,14 @@ PackageRuntimeExpertStore::PackageRuntimeExpertStore(
                            "Private Store observation could not admit activation");
   }
 #endif
+  // The pool is in service from here: its prewarm (if any) runs
+  // asynchronously behind demand reads. Services that need it after NCCL
+  // init (design 3.2) activate the Model Package after the communicator.
+  try {
+    runtime_->start_prewarm();
+  } catch (const RuntimeError& error) {
+    throw translate_package_runtime_error(error);
+  }
 }
 
 PackageRuntimeExpertStore::~PackageRuntimeExpertStore() { shutdown(); }
@@ -110,6 +118,12 @@ void PackageRuntimeExpertStore::dispatch_routed(
 void PackageRuntimeExpertStore::acquire(
     const std::size_t session_slot, const std::span<const ExpertKey> demand,
     const std::atomic_bool& cancelled) {
+  acquire(session_slot, demand, demand.size(), cancelled);
+}
+
+void PackageRuntimeExpertStore::acquire(
+    const std::size_t session_slot, const std::span<const ExpertKey> demand,
+    const std::size_t required, const std::atomic_bool& cancelled) {
   if (session_slot >= leases_.size()) {
     throw ExpertStoreError(ExpertStoreErrorCode::resource_exhausted,
                            "PackageRuntime session slot is out of range");
@@ -123,7 +137,9 @@ void PackageRuntimeExpertStore::acquire(
                            "PackageRuntime session already owns a Lease Set");
   }
   try {
-    leases_[session_slot] = runtime_->acquire(demand);
+    leases_[session_slot] = required >= demand.size()
+                                ? runtime_->acquire_set(demand)
+                                : runtime_->acquire_set(demand, required);
   } catch (const RuntimeError& error) {
     throw translate_package_runtime_error(error);
   }

@@ -1,0 +1,330 @@
+"""DeepSeek-V4.1 rank Package terms of Memory Rule H (design §3.2).
+
+Package/Plan terms are measured from the rank Package itself; the others are
+declared, context-length independent caps (H3) owned by the modules that will
+allocate them at activation (H2):
+
+* prefill workspace: V8's single per-rank allocation (``WorkspaceModel`` /
+  ``chunk_layout`` in serve/prefill_plan.hpp): per-super-chunk-row arrays for
+  32,768 rows plus one phase region aliasing V5's attention span scratch
+  (4,096 rows, Indexer tile 256 MiB + block maxima 64 MiB + top-k 16 MiB) and
+  V6's FFN scratch; mirrored exactly by :func:`deepseek_v41_prefill_workspace_bytes`;
+* Engram row service (V9; rank 0 only in P1), Expert streaming ring
+  (``stream_slots``, V7), CUDA context / cuBLAS / NCCL / pinned staging (V3);
+* side slots (V11e ``v4st::SessionStates``): ``side_slots`` parked state
+  prefixes of ``side_positions`` positions each, ``8 + 4 x side_slots``
+  ring+tail checkpoints (M8) and one swap scratch, the largest single parked
+  buffer (layer 20's ratio-1 ``compressed_kv`` prefix); all taken from the
+  Expert Arena.
+"""
+
+from __future__ import annotations
+
+import math
+
+from ..errors import MirageError
+from ..model_activation import MODEL_PAGE_TABLE_ENTRY_BYTES_V1
+from ..model_package import validate_model_plan
+from ..rule_h import (
+    MEMORY_BUDGET_KIND_V1,
+    OS_FLOOR_BYTES,
+    budget_term,
+    validate_memory_budget,
+)
+
+GB = 10**9
+MIB = 1024**2
+# V11e serve defaults: MIRAGE_V41_SIDE_SLOTS, _AUX_POSITIONS (clamped to the
+# Plan's capacity), _CHECKPOINTS (main) and _AUX_CHECKPOINTS (per side slot).
+SIDE_SLOTS = 3
+SIDE_POSITIONS = 131_072
+MAIN_CHECKPOINTS = 8
+SIDE_CHECKPOINTS = 4
+MAX_SIDE_SLOTS = 16
+# V8 PrefillConfig / WorkspaceModel defaults (runtime/experiments/deepseek_v41/
+# serve/prefill_plan.hpp); V8's check_workspace fails closed against this term.
+PREFILL_SUPER_CHUNK_ROWS = 32_768
+PREFILL_SUB_CHUNK_ROWS = 4_096
+PREFILL_ATTENTION_PER_SPAN_ROW = 390_625  # V5 upper bound
+PREFILL_ATTENTION_FIXED = (256 + 64 + 16) * MIB  # Indexer tile, block maxima, top-k
+PREFILL_FFN_PER_ROW = 16_152  # V6 beyond the FP32 y
+PREFILL_FFN_FIXED = 16_384 * 12_832 + 8_192  # V6 wave pairs + alignment
+# EngramRowService::memory_bytes(production config) (V9): 3,538,944-row cache x
+# 264 B + index + refs ring + token buffer + bounce, one populated mapping on
+# rank 0; rank 1 runs no row service in P1 (it contributes +0).
+ENGRAM_ROW_CACHE_BYTES = (1_071_378_432, 0)
+# V7: the ring must hold one layer's owned Experts (V8 pins a whole layer).
+STREAMING_RING_SLOTS = 192
+# Expert store metadata (page/demand tables, io_uring rings) until V7's
+# cache_sizing.expert_store_bytes mirrors the native ledger exactly.
+EXPERT_STORE_METADATA_BYTES = 16 * MIB
+CUDA_CONTEXT_BYTES = 2 * GB
+# Measured by V3 (window3, v3f: eager NCCL connect + warm-up before the ready
+# line): MemAvailable at activation minus at ready, per rank. It covers NCCL's
+# pinned proxy buffers, lazily loaded CUDA/cuBLAS modules and the first
+# layer-major prefill's GPU memory; nothing grows after ready.
+RUNTIME_WARMUP_BYTES = (1_700_000_000, 1_700_000_000)
+RUNTIME_WARMUP_NOTE = "V3 window3 (v3f, NCCL_MAX_NCHANNELS=16): warm-up start to end 1,559 MB per rank (1,605 MB at 64 channels), rank 0 = rank 1; GPU +1,055 MiB at the first layer-major prefill (modules, local memory, cuBLAS) + ~0.43 GiB host; nothing grows after ready; declared max + ~6%"
+EXPERT_STORE_SCRATCH_BYTES = 64 * MIB
+EXTERNAL_BASELINE_BYTES = (3 * GB, 2 * GB)  # Head (rank 0, Rust service), Worker
+MINIMUM_CACHE_SLOTS = 192  # one layer's owned Experts
+
+
+def _parked_prefix(plan: dict[str, object], positions: int) -> dict[str, int]:
+    """Per session-state buffer, the bytes one side slot parks (V11e store layout).
+
+    Window rings and compressor tails are parked whole; append-only rows
+    (``compressed_kv``, ``index_k``, the Engram token cache) up to the rows that
+    positions < ``positions`` touch; the per-step Top-K lists and the layer-20
+    candidate set are scratch, rewritten before every read, and never parked.
+    """
+    capacity = int(plan["limits"]["max_positions"])
+    parked = {}
+    for item in plan["buffers"]:
+        if item["storage"] != "session-state":
+            continue
+        name, shape = str(item["buffer_id"]), list(item["shape"])
+        if name.endswith((".window_kv", "_tail")):
+            parked[name] = item["bytes"]
+        elif name == "state.engram.token_cache" or name.endswith(
+            (".compressed_kv", ".index_k")
+        ):
+            extent = shape[0]  # position p lives in row p // ratio
+            if capacity % extent:
+                raise MirageError(f"DeepSeek Rule H state extent differs: {name}")
+            parked[name] = item["bytes"] // extent * math.ceil(
+                positions * extent / capacity
+            )
+        elif name.endswith((".index_topk", ".candidates")):
+            parked[name] = 0
+        else:
+            raise MirageError(f"DeepSeek Rule H state buffer is unclassified: {name}")
+    return parked
+
+
+def _state_prefix_bytes(plan: dict[str, object], positions: int) -> int:
+    """One side slot's parked state at ``positions`` positions."""
+    return sum(_parked_prefix(plan, positions).values())
+
+
+def _swap_scratch_bytes(plan: dict[str, object], positions: int) -> int:
+    """A slot switch swaps one buffer prefix at a time through this scratch."""
+    return max(_parked_prefix(plan, positions).values())
+
+
+def _checkpoint_bytes(plan: dict[str, object]) -> int:
+    """One checkpoint = every window ring + every compressor tail (M8 layout)."""
+    return sum(
+        item["bytes"]
+        for item in plan["buffers"]
+        if item["storage"] == "session-state"
+        and item["buffer_id"].endswith((".window_kv", "_tail"))
+    )
+
+
+def deepseek_v41_prefill_workspace_bytes(
+    hidden: int = 5120, hc_mult: int = 4
+) -> dict[str, int]:
+    """V8 ``chunk_layout``: per-row arrays, then the aliased attention|FFN phase region."""
+    rows, alignment = PREFILL_SUPER_CHUNK_ROWS, 256
+
+    def align(value: int) -> int:
+        return -(-value // alignment) * alignment
+
+    arrays = {  # bytes per super-chunk row, in V8's layout order
+        "hc": hc_mult * hidden * 2,
+        "pre": hc_mult * 4,
+        "ffn_input": hidden * 2,
+        "ffn_post": hc_mult * 4,
+        "ffn_comb": hc_mult * hc_mult * 4,
+        "route_ids": 6 * 4,
+        "route_weights": 6 * 4,
+        "topk_lists": 512 * 4,
+        "candidates": 2048 * 4,
+    }
+    phase = 0
+    for row_bytes in arrays.values():
+        phase = align(phase + row_bytes * rows)
+    attention = align(
+        PREFILL_SUB_CHUNK_ROWS * PREFILL_ATTENTION_PER_SPAN_ROW
+        + PREFILL_ATTENTION_FIXED
+    )
+    ffn_scratch = align(phase + hidden * 4 * rows)
+    ffn = ffn_scratch + align(rows * PREFILL_FFN_PER_ROW + PREFILL_FFN_FIXED) - phase
+    return {
+        "per_row_arrays": phase,
+        "phase_region": max(attention, ffn),
+        "attention_scratch": attention,
+        "ffn_y_and_scratch": ffn,
+    }
+
+
+def deepseek_v41_memory_budget(
+    plan: dict[str, object],
+    *,
+    tp_rank: int,
+    model_index_sha256: str,
+    plan_sha256: str,
+    resident_pack_bytes: int,
+    expert_block_count: int,
+    slot_bytes: int,
+    resident_device_copy: bool = True,
+    side_slots: int = SIDE_SLOTS,
+    side_positions: int = SIDE_POSITIONS,
+) -> dict[str, object]:
+    """Rule H document for one rank Package (bound to its root and Plan)."""
+    validation = validate_model_plan(plan)
+    if (
+        type(tp_rank) is not int
+        or tp_rank not in (0, 1)
+        or validation.max_sessions != 1
+        or not validation.identity.graph_variant.endswith(f"-rank{tp_rank}")
+    ):
+        raise MirageError("DeepSeek Rule H budget requires a one-session rank Plan")
+    if (
+        type(side_slots) is not int
+        or not 0 <= side_slots <= MAX_SIDE_SLOTS
+        or type(side_positions) is not int
+        or side_positions <= 0
+    ):
+        raise MirageError("DeepSeek Rule H side slots are malformed")
+    side_positions = min(side_positions, validation.max_positions)
+    terms = []
+    if resident_device_copy:
+        device = -(-(resident_pack_bytes + 2 * MIB) // MIB) * MIB
+        terms += [
+            budget_term(
+                "resident_mapped_source",
+                resident_pack_bytes,
+                source="package",
+                loader_ledger=True,
+                steady_state=False,
+                note="released right after device placement, before the Arena",
+            ),
+            budget_term(
+                "resident_device_image",
+                device,
+                source="package",
+                loader_ledger=True,
+                note="round_up(resident + 2 MiB alignment slack, 1 MiB)",
+            ),
+        ]
+    else:
+        terms.append(
+            budget_term(
+                "resident_mapped",
+                resident_pack_bytes,
+                source="package",
+                loader_ledger=True,
+            )
+        )
+    prefill = deepseek_v41_prefill_workspace_bytes()
+    terms += [
+        budget_term(
+            "plan_buffers_main_slot",
+            validation.logical_buffer_bytes,
+            source="plan",
+            loader_ledger=True,
+            note=f"session state at {validation.max_positions} positions "
+            f"({validation.session_state_bytes} B) + C1 scratch/io",
+        ),
+        budget_term(
+            "plan_node_workspace",
+            validation.maximum_workspace_bytes,
+            source="plan",
+            loader_ledger=True,
+            note="largest declared C1 node workspace",
+        ),
+        budget_term(
+            "expert_page_table",
+            expert_block_count * MODEL_PAGE_TABLE_ENTRY_BYTES_V1,
+            source="package",
+            loader_ledger=True,
+        ),
+        budget_term(
+            "expert_store_scratch",
+            EXPERT_STORE_SCRATCH_BYTES,
+            source="declared",
+            loader_ledger=True,
+            note="owner ExpertStoreFactory host scratch (V3)",
+        ),
+        budget_term(
+            "aux_slot_state",
+            side_slots * _state_prefix_bytes(plan, side_positions),
+            source="plan",
+            loader_ledger=False,
+            note=f"{side_slots} side slots x parked state prefix at "
+            f"{side_positions} positions",
+        ),
+        budget_term(
+            "checkpoints",
+            (MAIN_CHECKPOINTS + SIDE_CHECKPOINTS * side_slots) * _checkpoint_bytes(plan),
+            source="plan",
+            loader_ledger=False,
+            note=f"{MAIN_CHECKPOINTS} main + {SIDE_CHECKPOINTS} x {side_slots} side "
+            "checkpoints of (40 window rings + compressor tails)",
+        ),
+        budget_term(
+            "swap_scratch",
+            _swap_scratch_bytes(plan, side_positions) if side_slots else 0,
+            source="plan",
+            loader_ledger=False,
+            note="slot switch scratch: the largest single parked buffer prefix",
+        ),
+        budget_term(
+            "prefill_workspace",
+            prefill["per_row_arrays"] + prefill["phase_region"],
+            source="declared",
+            loader_ledger=False,
+            note="V8 WorkspaceModel: "
+            + ", ".join(f"{key} {value}" for key, value in prefill.items()),
+        ),
+        budget_term(
+            "engram_row_cache",
+            ENGRAM_ROW_CACHE_BYTES[tp_rank],
+            source="declared",
+            loader_ledger=True,
+            note=(
+                "EngramRowService upper bound, both tables (V9), declared as "
+                "ModelArtifactFactory.additional_allocation_bytes"
+                if tp_rank == 0
+                else "no Engram row service on rank 1 (P1)"
+            ),
+        ),
+        budget_term(
+            "expert_store_metadata",
+            EXPERT_STORE_METADATA_BYTES,
+            source="declared",
+            loader_ledger=True,
+            note="Expert store tables and io_uring rings (V7)",
+        ),
+        budget_term(
+            "cuda_context_collectives",
+            CUDA_CONTEXT_BYTES,
+            source="declared",
+            loader_ledger=False,
+            note="CUDA context, cuBLAS 32 MiB, NCCL/RDMA, pinned staging, heaps",
+        ),
+        budget_term(
+            "runtime_warmup",
+            RUNTIME_WARMUP_BYTES[tp_rank],
+            source="measured",
+            loader_ledger=False,
+            note=RUNTIME_WARMUP_NOTE,
+        ),
+    ]
+    budget = {
+        "schema_version": 1,
+        "kind": MEMORY_BUDGET_KIND_V1,
+        "model_index_sha256": model_index_sha256,
+        "plan_sha256": plan_sha256,
+        "tp_rank": tp_rank,
+        "slot_bytes": slot_bytes,
+        "minimum_slots": MINIMUM_CACHE_SLOTS,
+        "maximum_slots": expert_block_count,
+        "stream_slots": STREAMING_RING_SLOTS,
+        "external_baseline_bytes": EXTERNAL_BASELINE_BYTES[tp_rank],
+        "os_floor_bytes": OS_FLOOR_BYTES,
+        "terms": terms,
+    }
+    return validate_memory_budget(budget)

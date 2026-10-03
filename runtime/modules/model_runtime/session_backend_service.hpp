@@ -1,0 +1,242 @@
+#pragma once
+
+// Sessionful token backend (protocol v2) for agent serving.
+//
+// The v1 service (token_backend_service.hpp) runs every request from position
+// zero. Agent CLIs resend the whole conversation on every turn, so v2 keeps a
+// committed token history per persistent model session ("slot") and lets the
+// frontend keep the longest common prefix: a request names how many history
+// tokens to keep (`keep`, verified by a digest), appends the prompt suffix,
+// and decodes (greedy, or sampled with the request's optional generic
+// `sampling` parameters). Rolling back to `keep` asks the model to truncate in
+// place; it may restore an earlier snapshot of its own (the engine replays the
+// kept tokens after it) or reset (the engine replays the whole kept prefix).
+//
+// The wire format (one JSON object per line) is documented in
+// runtime/services/deepseek_v41_agent/src/session_backend.rs and
+// docs/plans/deepseek-v4-0731-serving.md. This module owns only the
+// model-independent algorithm and transport; targets implement SlotModel.
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <iosfwd>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace mirage::model_service {
+
+// Generic sampling parameters of one request (protocol v2 "sampling"). The
+// default (temperature 0) is greedy decoding. How a target turns them into a
+// token is its own exact definition, but the draw for the token at absolute
+// position p may depend only on the logits, these parameters and p, so a
+// continued session draws what a fresh run of the same prompt draws.
+struct SamplingParams final {
+  float temperature{0.0F};
+  float top_p{1.0F};
+  std::uint32_t top_k{0};  // 0 = no top-k cut
+  std::uint64_t seed{0};
+  [[nodiscard]] bool greedy() const noexcept { return !(temperature > 0.0F); }
+  friend bool operator==(const SamplingParams&, const SamplingParams&) = default;
+};
+
+// Why the engine names a rollback point (SlotModel::mark_rollback_point).
+enum class RollbackHint : std::uint8_t {
+  // The history before a request's final prompt token: a retried or
+  // re-rendered last turn resumes there.
+  turn,
+  // A message boundary other conversations are likely to share (the frontend
+  // names the end of the system/tools block and of the first user message);
+  // worth keeping longer than turn points.
+  shared_prefix,
+};
+
+// One persistent model session. Implementations own device state (and, for
+// tensor-parallel targets, keep peer ranks in lockstep); the engine owns the
+// committed history. All calls come from one thread.
+class SlotModel {
+ public:
+  virtual ~SlotModel() = default;
+  [[nodiscard]] virtual std::uint64_t max_positions() const = 0;
+  // Largest token count accepted by one run() (1 = scalar prefill).
+  [[nodiscard]] virtual std::size_t max_run_tokens() const { return 1; }
+  // Discard all state; the next run() starts at position zero.
+  virtual void reset() = 0;
+  // Roll the state back to (at most) `position`, called only with `position`
+  // below the committed history length. Return the length R <= `position` of
+  // the history prefix the state holds afterwards: R == position for an exact
+  // in-place truncation; R < position when the target restored an earlier
+  // snapshot of its own, and the engine then replays history[R, position)
+  // through run() (state only, chunked, cancellable, with progress). The
+  // default resets (R = 0), i.e. recompute from the start.
+  [[nodiscard]] virtual std::uint64_t truncate(std::uint64_t position) {
+    static_cast<void>(position);
+    reset();
+    return 0;
+  }
+  // Rollback hints. Before a request's prompt suffix runs, the engine names
+  // history lengths inside it that later requests are likely to roll back to:
+  // the frontend's shared-prefix boundaries (GenerateCommand::rollback_points)
+  // and the length just before the final prompt token (`turn`). A target that
+  // snapshots state may keep one where a run passes the position (the V4
+  // target splits its prefill there).
+  virtual void mark_rollback_point(std::uint64_t position, RollbackHint kind) {
+    static_cast<void>(position);
+    static_cast<void>(kind);
+  }
+  // True when the target lost this slot's state behind the engine's back (for
+  // example a failure while another slot sharing its device state ran). The
+  // engine then resets the slot and recomputes the kept prefix from its
+  // committed history, so the request still succeeds.
+  [[nodiscard]] virtual bool state_lost() const { return false; }
+  // Run `tokens` at the current position. With `want_greedy`, return the
+  // token following the last input (greedy, or drawn with the parameters of
+  // the last set_sampling()); otherwise the target may skip terminal output
+  // work (state-only prefill) and the return value is unused.
+  virtual std::int64_t run(std::span<const std::int64_t> tokens,
+                           bool want_greedy) = 0;
+  // Whether run() can draw with non-greedy SamplingParams (advertised as
+  // backend_ready "sampling"; requests that sample are rejected otherwise).
+  [[nodiscard]] virtual bool supports_sampling() const { return false; }
+  // Parameters for the tokens run() returns until the next call; the engine
+  // calls it at the start of every request, before any run().
+  virtual void set_sampling(const SamplingParams& sampling) { static_cast<void>(sampling); }
+  // Whether fork_from() starts this slot from another slot's state instead of
+  // recomputing (advertised as backend_ready "fork" when every slot does; the
+  // frontend asks for forks only then).
+  [[nodiscard]] virtual bool supports_fork() const { return false; }
+  // Make this slot hold the first `position` tokens of `source`'s history
+  // (another slot of the same model, whose state is not lost), discarding its
+  // own. Return the length R <= `position` of the source's history prefix the
+  // state holds afterwards; the engine replays the source's history[R,
+  // position) through run(). The default resets (R = 0): recompute.
+  [[nodiscard]] virtual std::uint64_t fork_from(SlotModel& source, std::uint64_t position) {
+    static_cast<void>(source);
+    static_cast<void>(position);
+    reset();
+    return 0;
+  }
+};
+
+enum class SessionStopReason { eos, max_new_tokens, cancelled };
+
+struct GenerateCommand final {
+  std::string request_id;
+  std::size_t slot{};
+  std::size_t keep{};
+  std::uint64_t keep_digest{};
+  std::vector<std::int64_t> append;
+  std::vector<std::int64_t> eos_ids;
+  std::size_t max_new_tokens{};
+  SamplingParams sampling{};
+  // Optional (protocol v2 "rollback_points"): absolute history positions of
+  // message boundaries other conversations are likely to share. Positions
+  // outside the prompt suffix this request runs are ignored.
+  std::vector<std::uint64_t> rollback_points{};
+  // Optional (protocol v2 "fork_from"): `keep` and `keep_digest` name a prefix
+  // of this other slot's history, which replaces the slot's own
+  // (SlotModel::fork_from); the request then continues from it.
+  std::optional<std::size_t> fork_from{};
+};
+
+struct GenerateResult final {
+  SessionStopReason stop{};
+  // Committed history length: prompt plus every generated token fed back.
+  std::size_t position{};
+  // Kept tokens that were not recomputed.
+  std::size_t reused{};
+  std::uint64_t digest{};
+  std::size_t forward_steps{};
+  std::size_t completion_tokens{};
+};
+
+struct GenerateObserver final {
+  std::function<void(std::size_t reused, std::size_t position)> prefilled;
+  std::function<void(std::size_t position)> progress;
+  // Returns false when the sink failed; generation then stops as cancelled.
+  std::function<bool(std::int64_t token)> token;
+};
+
+// A request the engine refused before touching model state (bad digest,
+// capacity, vocabulary). The slot history is unchanged.
+class RequestRejected final : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+// FNV-1a 64 over little-endian uint32 token ids (matches the Rust frontend).
+inline constexpr std::uint64_t history_digest_seed = 0xcbf29ce484222325ULL;
+[[nodiscard]] std::uint64_t history_digest_push(std::uint64_t digest,
+                                                std::int64_t token) noexcept;
+
+class SessionEngine final {
+ public:
+  SessionEngine(std::vector<SlotModel*> slots, std::uint64_t vocab_size);
+
+  // Throws RequestRejected (slot untouched) or any model error (slot state
+  // unknown; call recover()).
+  GenerateResult generate(const GenerateCommand& command,
+                          const GenerateObserver& observer,
+                          const std::atomic_bool& cancel);
+  // Reset a slot after a model error. Throws when the model cannot reset.
+  void recover(std::size_t slot);
+
+  [[nodiscard]] std::size_t slot_count() const noexcept { return slots_.size(); }
+  // Every slot supports non-greedy sampling.
+  [[nodiscard]] bool supports_sampling() const;
+  // Every slot forks from another slot's state (SlotModel::supports_fork).
+  [[nodiscard]] bool supports_fork() const;
+  [[nodiscard]] std::span<const std::int64_t> history(std::size_t slot) const;
+  [[nodiscard]] std::uint64_t digest(std::size_t slot) const;
+
+ private:
+  struct History final {
+    std::vector<std::int64_t> tokens;
+    std::vector<std::uint64_t> digests{history_digest_seed};
+    void truncate(std::size_t length);
+    void push(std::int64_t token);
+  };
+  bool prefill(std::size_t slot, std::span<const std::int64_t> tokens,
+               bool want_last, const GenerateObserver& observer,
+               const std::atomic_bool& cancel, std::int64_t& greedy,
+               std::size_t& steps);
+
+  std::vector<SlotModel*> slots_;
+  std::vector<History> histories_;
+  std::uint64_t vocab_size_{};
+};
+
+struct SessionBackendInfo final {
+  std::string model_id;
+  std::uint64_t vocab_size{};
+  std::vector<std::uint64_t> slot_positions;
+  // Advertised as backend_ready "rollback": "exact" when every slot rolls back
+  // in place (SlotModel::truncate keeps the state up to the kept prefix or a
+  // bounded replay below it), "recompute" when rollback resets and replays.
+  bool exact_rollback{};
+  std::size_t prefill_chunk{1};
+  // Optional: called with the running request's cancel flag right before the
+  // engine starts it and with nullptr once it finished, so a backend guard can
+  // cancel it (e.g. Memory Rule H4); the request then ends as "cancelled".
+  std::function<void(std::atomic_bool* cancel)> watch_request{};
+  // Optional per-request statistics (counters only, nothing per token):
+  // request_begin(id) runs right before the engine starts a request,
+  // request_stats(id) right after it finished with `done`; a JSON object it
+  // returns rides on that `done` as "stats" (empty or not an object: none).
+  // Neither may throw; a failed request (`error`) carries no statistics.
+  std::function<void(std::string_view request_id)> request_begin{};
+  std::function<std::string(std::string_view request_id)> request_stats{};
+};
+
+// Serve protocol v2 on `input`/`output`. Requests run strictly in order on
+// the calling thread (which must own the model's device context). A reader
+// thread accepts `cancel` lines while a request runs. Returns after input EOF
+// once every accepted request has finished.
+void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
+                         std::istream& input, std::ostream& output);
+
+}  // namespace mirage::model_service

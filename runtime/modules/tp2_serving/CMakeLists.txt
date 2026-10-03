@@ -1,0 +1,32 @@
+# Two-rank (TP2) serving seams shared by the DeepSeek-V4-0731 harness and the
+# DeepSeek-V4.1 server: endpoints and deadlines, the session control link
+# (TCP and in-process), the session replay loop (session_replica.hpp,
+# header-only template over the model's state store), the single-GPU
+# loopback collective and the fail-stop of a serving process (fail_stop.hpp).
+# The NCCL collective (spmd_collective.hpp) is header-only; only targets built
+# with NCCL include it.
+find_package(Threads REQUIRED)
+add_library(mirage_tp2_serving STATIC tp2_link.cpp)
+target_compile_features(mirage_tp2_serving PUBLIC cxx_std_20)
+target_include_directories(mirage_tp2_serving PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(mirage_tp2_serving PUBLIC
+  mirage_expert_transport mirage_session_backend_service Threads::Threads)
+target_compile_options(mirage_tp2_serving PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+# Host-only: rank 0 and rank 1 replicas over the in-process link with a toy
+# state store and model (commands, checkpoints, rollback, chunks, layer-major
+# prefill payloads, sampling words, multi-frame commands), Memory Rule H4, the
+# fail-stop exit (a forked child) and the TCP close probe.
+add_executable(mirage_tp2_serving_test tests/session_replica_test.cpp)
+target_link_libraries(mirage_tp2_serving_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_serving_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_tp2_serving_test COMMAND mirage_tp2_serving_test)
+set_tests_properties(mirage_tp2_serving_test PROPERTIES TIMEOUT 60)
+
+# Host-only: the speculative-decoding drafter (prompt lookup with truncation,
+# against a direct scan) and the acceptance rule (speculation.hpp).
+add_executable(mirage_tp2_speculation_test tests/speculation_test.cpp)
+target_link_libraries(mirage_tp2_speculation_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_speculation_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_tp2_speculation_test COMMAND mirage_tp2_speculation_test)
+set_tests_properties(mirage_tp2_speculation_test PROPERTIES TIMEOUT 60)

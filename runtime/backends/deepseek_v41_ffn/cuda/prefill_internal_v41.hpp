@@ -1,0 +1,200 @@
+// Internal interface of the V4.1 prefill objects (prefill_*_v41.cu): the loaded
+// admitted modules and the M-row launchers the layer entry composes. Every
+// launcher reproduces, row by row, the named C1 decode kernel or cuBLAS call.
+#pragma once
+
+#include "prefill_v41.hpp"
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+struct MirageV41Prefill {
+  CUcontext context{};
+  CUmodule glue{}, mhc{}, quant_hidden{}, quant_q_lora{}, quant_o_lora{}, quant_kv{};
+  CUmodule quant_compressed{}, quant_index{}, q_a{}, q_b{}, kv{}, wo_b{}, index_q{}, csa2{};
+  // glue.cu (admitted glue cubin): per-token kernels launched with M rows.
+  CUfunction hc_pre{}, rmsnorm{};
+  // TileLang cubins (row-invariant: row i of an M-row launch == the M = 1 launch).
+  CUfunction mhc_split{};                      // hc_split_sinkhorn_kernel__kernel
+  CUfunction act_hidden{}, act_q_lora{}, act_o_lora{}, act_kv_inplace{};  // act_quant_kernel__kernel
+  CUfunction fp4_compressed{}, fp4_index{};    // fp4_quant_kernel__kernel (in place)
+  CUfunction gemm_q_a{}, gemm_q_b{}, gemm_kv{}, gemm_wo_b{}, gemm_index_q{};  // fp8_gemm_kernel__kernel
+  CUfunction sparse{};                         // sparse_attn_kernel__kernel (CSA2)
+};
+
+namespace mirage_v41_prefill {
+
+// ---- admitted cubins at M rows -------------------------------------------
+// act_quant (1 x 32 blocks, UE8M0) of `rows` rows of groups * 32 columns.
+cudaError_t act_quant(CUfunction function, const void* input, void* output, void* scale, int groups, int rows,
+                      cudaStream_t stream);
+// fp8_gemm_kernel__kernel: C[rows][tiles * 128] (bf16) = A[rows][K] x B^T.
+cudaError_t fp8_gemm(CUfunction function, const void* a, const void* b, void* c, const void* a_scale,
+                     const void* b_scale, int tiles, int rows, cudaStream_t stream);
+// M-row twin of the fp8_gemm_kernel__kernel cubins (prefill_fp8_gemm_v41.cu):
+// C[r][n] = the cubin's per-element chain; column n goes to chunk n / split at
+// c + chunk * split_stride + r * ldc + n % split (split = n: plain [rows][ldc]).
+// scratch: fp8_gemm_scratch_bytes(rows, k) (transposed activation scales).
+std::size_t fp8_gemm_scratch_bytes(int rows, int k);
+cudaError_t fp8_gemm_rows(const void* a, const void* a_scale, const void* b, const void* b_scale, void* c,
+                          long long ldc, int split, long long split_stride, int rows, int n, int k, void* scratch,
+                          cudaStream_t stream);
+// glue deepseek_v41_hc_pre over rows: out[r] = bf16(sum_c fmul(pre[r][c], x[r][c])).
+cudaError_t hc_pre(const MirageV41Prefill& k, const void* hc, const float* pre, void* out, int rows,
+                   cudaStream_t stream);
+// glue deepseek_v41_rmsnorm (512 threads, eps 1e-20) over rows of `elements`.
+cudaError_t rmsnorm(const MirageV41Prefill& k, const void* in, const void* weight, void* out, int elements,
+                    int rows, cudaStream_t stream);
+
+// ---- mHC (prefill_mhc_v41.cu) ----------------------------------------------
+// Scratch floats for `rows` rows of the mixes launchers.
+std::size_t mhc_scratch_floats(int rows);
+// pre/post/comb of the decode's launch_mhc for rows of hc (bf16 [rows][4][5120]):
+// cuBLAS dot/reduce_1Block twin, scale_mhc twin, admitted Sinkhorn cubin.
+cudaError_t mhc_mixes(const MirageV41Prefill& k, const void* hc, const float* fn, const float* scale,
+                      const float* base, float* scratch, float* pre, float* post, float* comb, int rows,
+                      cudaStream_t stream);
+// glue hc_post, in place on hc (one thread per column holds the 4 copies).
+cudaError_t hc_post_inplace(const void* branch, void* hc, const float* post, const float* comb, int rows,
+                            cudaStream_t stream);
+
+// ---- cuBLAS gemvx twins (prefill_gemvx_v41.cu) ------------------------------
+// y[r][o] = the M = 1 cublasGemmEx(T, N, outputs, 1, k) of row r with the
+// gemvx chain order: Tx chains t (k = t, t + Tx, .. ascending, fma(w, x, acc)
+// from +0), halving tree over the Tx sums, y = fma(1, s, 0) + 0 (fp32 out or
+// rounded to bf16). x bf16 [rows][ldx]; w bf16 or fp32 [outputs][k]; y [rows][ldy].
+cudaError_t gemvx(const void* x, int ldx, const void* w, bool w_fp32, void* y, int ldy, bool y_bf16,
+                  int rows, int outputs, int k, int tx, cudaStream_t stream);
+// gemvx Tx 32 (bf16 out) on E4M3 W [outputs][k] with UE8M0 scales of 32 x 32
+// blocks (scale of row r, k-block b at scale[(r / 32) * scale_ld + b]): every
+// FMA sees float(BF16_RN(float(q) * 2^(e - 127))), the BF16 fold's value, so the
+// result equals gemvx on the folded BF16 W bit for bit (W is read once, as E4M3).
+cudaError_t gemvx_fp8(const void* x, int ldx, const void* w, const void* scale, int scale_ld, void* y, int ldy,
+                      int rows, int outputs, int k, cudaStream_t stream);
+// The index wk kernel (Tx 32 chains of V = 16 contiguous elements, K = 512), bf16 out.
+cudaError_t gemvx_v16(const void* x, int ldx, const void* w, void* y, int ldy, int rows, int outputs, int k,
+                      cudaStream_t stream);
+
+// ---- RoPE and small per-row twins (prefill_attention_v41.cu) ---------------
+// glue deepseek_v41_rope / base_rope on dims 448..511 of `heads` heads of 512;
+// row r at position p0 + r * step (table: fp32 [positions][32][2]; null: the
+// base-10000 angle of the window layers). Head h of row r lives at
+// base + (h / 16) * chunk + r * ld + (h % 16) * 512 for in and out. in == out
+// (same strides) rotates in place; otherwise all 512 dims are copied.
+cudaError_t rope_rows(const void* in, long long ld_in, long long chunk_in, void* out, long long ld_out,
+                      long long chunk_out, int heads, const float* table, int p0, int step, int rows, bool inverse,
+                      cudaStream_t stream);
+// glue deepseek_v41_index_rope on dims 64..127 of `heads` heads of 128, row r at
+// position positions[r] (or p0 + r * step when positions is null).
+cudaError_t index_rope_rows(void* values, int heads, const float* table, int p0, int step, int rows,
+                            cudaStream_t stream);
+
+// ---- compressor (prefill_compressor_v41.cu) -----------------------------------
+struct CompressorArgs {
+  int ratio;             // 1 or 2
+  int p0, rows;          // rows p0 .. p0 + rows - 1 (all of them get compressed KV)
+  const void* x;         // bf16 [rows][5120] attention-norm output
+  const void* wkv;       // ratio 2: fp32 [512][5120]; ratio 1: bf16 [512][5120]
+  const void* wgate;     // ratio 2: fp32 [512][5120]
+  const void* norm;      // bf16 [512]
+  const void* wk;        // bf16 [128][512]
+  const void* k_norm;    // bf16 [128]
+  const float* rope;     // fp32 [positions][32][2]
+  void* kv_cache;        // bf16 [capacity][512]
+  void* index_cache;     // bf16 [capacity][128]
+  float* kv_tail;        // fp32 [2][512] (ratio 2)
+  float* score_tail;
+  float* scratch;        // ratio 2: fp32 [2][rows][512]
+  unsigned char* scales; // quant scale scratch, >= 32 bytes per compressed row
+  float* journal_projections;  // ratio 2, optional: out fp32 [2][rows][512] (kv rows, score rows)
+};
+cudaError_t compressor(const MirageV41Prefill& k, const CompressorArgs& a, cudaStream_t stream);
+
+// ---- Indexer (prefill_indexer_v41.cu) -------------------------------------------
+struct IndexerArgs {
+  const MirageV41IndexerOps* ops;
+  int ratio;                  // 1 or 2
+  bool candidate_source;      // layer 20
+  bool uses_candidates;       // layers 24, 28, 32, 36
+  int p0, rows;               // the full rows (queries) at positions p0 .. p0 + rows - 1
+  int rank;                   // scores the rows with owner(p) == rank (world 1: every row)
+  const void* x;              // bf16 [rows][5120] attention-norm rows
+  const void* q_fp8;          // e4m3 [rows][1280] quantized q_norm rows
+  const void* q_scale;        // ue8m0 [rows][40]
+  const void* index_wq_b;     // fp8 [4096][1280] (both halves; half h = rows h * 2048)
+  const void* index_wq_b_scale;  // ue8m0 [128][40]
+  const void* weights_proj;   // bf16 [32][5120]
+  const float* rope;          // YaRN table
+  const void* keys;           // bf16 index keys of the KV source
+  int* lists;                 // int32 [rows][512] out (-1 padded): every row after the gather
+  int* candidates;            // int32 [rows][2048]: out at layer 20, in at 24/28/32/36 (owned rows)
+  int owned;                  // indexer_owned_rows(rows): rows per half of the q / weights scratch
+  void* index_q;              // scratch bf16 [2][owned][16][128]
+  void* index_scale;          // scratch ue8m0 [2][owned][16][4]
+  void* weights;              // scratch bf16 [2][owned][16]
+  void* scores;               // scratch: indexer_scores_bytes(rows); after the tiles, the gather staging
+  int* counts;                // scratch int32 [owned]
+  int* block_counts;          // scratch int32 [owned]
+  void* candidate_scratch;    // kMirageV41CandidateScratchBytes (256-aligned)
+  void* topk_scratch;         // kMirageV41TopkScratchBytes (256-aligned)
+  void* gemm_scratch;         // fp8_gemm_scratch_bytes(owned, 1280)
+  MirageV41AllGather all_gather;  // nullptr: world 1
+  void* collective;
+};
+// The most full rows one rank owns among `rows` consecutive positions
+// (owner(p) = (p / 2048) % 2): 2,048 for spans of 4,096 rows.
+int indexer_owned_rows(int rows);
+// The Indexer's score region: the capped score tile, or the lists gather staging
+// [2][owned][512] int32 if that is larger.
+std::size_t indexer_scores_bytes(int rows);
+cudaError_t indexer(const MirageV41Prefill& k, const IndexerArgs& a, cudaStream_t stream);
+// rows[r][i] = -1 for counts[r] <= i < width.
+cudaError_t pad_after_counts(int* rows, int width, const int* counts, int count_rows, cudaStream_t stream);
+// counts[r] = the number of non-negative entries of blocks[r][0 .. 2048).
+cudaError_t count_blocks(const int* blocks, int rows, int* counts, cudaStream_t stream);
+
+// ---- sparse attention (prefill_sparse_v41.cu) -----------------------------------
+struct SparseArgs {
+  int p0, rows;          // full rows (queries) at positions p0 .. p0 + rows - 1
+  int window_position0;  // position of combined row 128 (span row 0)
+  int ratio;             // 0 (window layer), 1, 2
+  const void* window;    // bf16 combined [128 + span rows][512]: ring copy then span rows
+  const void* kv_cache;  // bf16 [capacity][512] compressed rows (null for window layers)
+  int capacity;
+  const int* lists;      // int32 [rows][512] compressed keys (null for window layers)
+  const void* q;         // bf16 [2][rows][16][512] chunk-major queries
+  const float* sink;     // fp32 [32]
+  void* out;             // bf16 [2][rows][16][512]
+  int* indices;          // scratch: sparse_scratch_bytes(rows)
+};
+std::size_t sparse_scratch_bytes(int rows);
+cudaError_t sparse_attention(const MirageV41Prefill& k, const SparseArgs& a, cudaStream_t stream);
+
+// ---- WO-A / WO-B (prefill_wo_v41.cu) ----------------------------------------------
+struct WoArgs {
+  int rows;
+  const void* o;          // bf16 [2][rows][16][512] chunk-major attention output (inverse RoPE applied)
+  const void* wo_a;       // fp8 e4m3 [4][1024][4096]
+  const void* wo_a_scale; // ue8m0 [128][128] (32 x 32 blocks)
+  const void* wo_b;       // fp8 [5120][4096]
+  const void* wo_b_scale; // ue8m0 [160][128]
+  void* o_lora;           // scratch bf16 [rows][4096]
+  void* o_fp8;            // scratch e4m3 [rows][4096]
+  void* o_scale;          // scratch ue8m0 [rows][128]
+  void* partial;          // scratch bf16 [rows][5120]
+  float* partial32;       // scratch fp32 [rows][5120]
+  void* gemm_scratch;     // fp8_gemm_scratch_bytes(rows, 4096)
+  void* out;              // bf16 [rows][5120]: bf16(sum over ranks of fp32(partial))
+  MirageV41AllReduce all_reduce;
+  void* collective;
+};
+cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
+
+// ---- misc per-row copies --------------------------------------------------------
+cudaError_t bf16_to_fp32(const void* in, float* out, long long count, cudaStream_t stream);
+cudaError_t fp32_to_bf16(const float* in, void* out, long long count, cudaStream_t stream);
+
+}  // namespace mirage_v41_prefill

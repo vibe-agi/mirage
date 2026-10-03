@@ -1,0 +1,55 @@
+// M-row embedding of the V4.1 layer-major prefill (prefill_bindings.cpp): the
+// decode's rank-local embedding node (deepseek_v41_tp2_embedding + its BF16
+// all-reduce) for many rows. Pure data movement: this rank's vocab-half row or
+// +0, the caller's BF16 all-reduce (value + 0, exactly as the decode), then the
+// four identical HC copies and the identity pre-mix {1, 0, 0, 0}.
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+namespace {
+
+constexpr int hidden = 5120;
+
+__global__ void embed_rows(const long long* tokens, const __nv_bfloat16* table, long long begin,
+                           long long count, __nv_bfloat16* out) {
+  const int row = static_cast<int>(blockIdx.y);
+  const long long local = tokens[row] - begin;
+  const bool mine = local >= 0 && local < count;
+  for (int column = static_cast<int>(threadIdx.x); column < hidden; column += blockDim.x)
+    out[static_cast<long long>(row) * hidden + column] =
+        mine ? table[local * hidden + column] : __float2bfloat16_rn(0.0F);
+}
+
+__global__ void expand_rows(const __nv_bfloat16* in, __nv_bfloat16* hc, float* pre) {
+  const int row = static_cast<int>(blockIdx.y);
+  for (int column = static_cast<int>(threadIdx.x); column < hidden; column += blockDim.x) {
+    const auto value = in[static_cast<long long>(row) * hidden + column];
+#pragma unroll
+    for (int copy = 0; copy < 4; ++copy)
+      hc[(static_cast<long long>(row) * 4 + copy) * hidden + column] = value;
+  }
+  if (threadIdx.x < 4) pre[row * 4 + threadIdx.x] = threadIdx.x == 0 ? 1.0F : 0.0F;
+}
+
+}  // namespace
+
+extern "C" cudaError_t mirage_v41_bindings_embed_rows(const long long* tokens, int rows,
+                                                      const void* table, long long vocab_begin,
+                                                      long long vocab_rows, void* out,
+                                                      cudaStream_t stream) {
+  if (rows <= 0 || rows > 65535 || tokens == nullptr || table == nullptr || out == nullptr)
+    return cudaErrorInvalidValue;
+  embed_rows<<<dim3(1, static_cast<unsigned>(rows)), 256, 0, stream>>>(
+      tokens, static_cast<const __nv_bfloat16*>(table), vocab_begin, vocab_rows,
+      static_cast<__nv_bfloat16*>(out));
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t mirage_v41_bindings_expand_rows(const void* in, int rows, void* hc, float* pre,
+                                                       cudaStream_t stream) {
+  if (rows <= 0 || rows > 65535 || in == nullptr || hc == nullptr || pre == nullptr)
+    return cudaErrorInvalidValue;
+  expand_rows<<<dim3(1, static_cast<unsigned>(rows)), 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(in), static_cast<__nv_bfloat16*>(hc), pre);
+  return cudaGetLastError();
+}

@@ -4,14 +4,20 @@
 #include "cuda_execution_platform.hpp"
 #include "cuda_runtime_api.hpp"
 #include "token_backend_service.hpp"
+#include "session_backend_service.hpp"
+#include "session_replica.hpp"
+#include "tp2_link.hpp"
+#include "v4_sampler.hpp"
 #include "mirage/backends/deepseek_v4_ffn/plugin.hpp"
 #include "mirage/package_runtime.hpp"
 #include "peer_connection.hpp"
+#include "v4_prefill_chunk.hpp"
+#include "v4_session_state.hpp"
 #ifdef MIRAGE_V4_USE_RDMA
 #include "rdma_peer.hpp"
 #endif
 #ifdef MIRAGE_V4_USE_NCCL
-#include <nccl.h>
+#include "spmd_collective.hpp"
 #endif
 
 #include <cuda.h>
@@ -29,6 +35,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -37,15 +45,22 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
 namespace model = mirage::model_runtime_candidate;
+
+extern "C" void mirage_deepseek_v4_set_variant_override(int);
 namespace gpu = model::cuda;
 namespace native = mirage::backends::deepseek_v4_ffn;
 namespace wire = mirage::expert_transport;
 namespace gen = mirage::experiments::full_target_runtime;
 namespace service = mirage::model_service;
+namespace v4s = mirage::experiments::deepseek_v4;
+namespace v4p = mirage::experiments::deepseek_v4_prefill;
+namespace v4st = mirage::experiments::deepseek_v4_state;
+namespace tp2 = mirage::tp2_serving;
 namespace {
 #ifdef MIRAGE_V4_USE_RDMA
 using ClusterPeer = wire::RdmaPeer;
@@ -74,12 +89,6 @@ void require(bool condition, const char* why) {
 void cuda(CUresult status, const char* why) {
   if (status != CUDA_SUCCESS) throw std::runtime_error(why);
 }
-#ifdef MIRAGE_V4_USE_NCCL
-void nccl(ncclResult_t status, const char* why) {
-  if (status != ncclSuccess)
-    throw std::runtime_error(std::string(why) + ": " + ncclGetErrorString(status));
-}
-#endif
 std::vector<char> read(const fs::path& path, std::size_t bytes) {
   std::ifstream stream(path, std::ios::binary | std::ios::ate);
   if (!stream || stream.tellg() != static_cast<std::streamoff>(bytes))
@@ -124,6 +133,63 @@ struct Context final {
     if (cuCtxSynchronize() != CUDA_SUCCESS ||
         cuCtxPopCurrent(&popped) != CUDA_SUCCESS || popped != value ||
         cuDevicePrimaryCtxRelease(device) != CUDA_SUCCESS) std::terminate();
+  }
+};
+// Model-private shared-FFN overlap: one non-blocking side stream and two
+// disable-timing events. V4 Plugins fork the shared FFN through ActivationInput
+// and join it before every routed Expert launch, so the side work is always
+// ordered after the main stream's prior work and back into it within a layer.
+struct SharedOverlap final {
+  std::shared_ptr<Context> context;
+  CUstream side{};
+  CUevent ready{}, done{};
+  bool forked{};
+  explicit SharedOverlap(std::shared_ptr<Context> owner) : context(std::move(owner)) {
+    cuda(cuStreamCreate(&side, CU_STREAM_NON_BLOCKING), "V4 shared side stream failed");
+    cuda(cuEventCreate(&ready, CU_EVENT_DISABLE_TIMING), "V4 shared ready event failed");
+    cuda(cuEventCreate(&done, CU_EVENT_DISABLE_TIMING), "V4 shared done event failed");
+  }
+  ~SharedOverlap() {
+    if (cuStreamSynchronize(side) != CUDA_SUCCESS ||
+        cuEventDestroy(done) != CUDA_SUCCESS || cuEventDestroy(ready) != CUDA_SUCCESS ||
+        cuStreamDestroy(side) != CUDA_SUCCESS) std::terminate();
+  }
+  static bool fork(void* opaque, void* main, void** side_stream) noexcept {
+    auto* self = static_cast<SharedOverlap*>(opaque);
+    if (!self || !main || !side_stream) return false;
+    // A fork left unjoined by a failed step is joined here before reuse.
+    if (self->forked && !join(opaque, main)) return false;
+    const auto stream = static_cast<CUstream>(main);
+    if (cuEventRecord(self->ready, stream) != CUDA_SUCCESS ||
+        cuStreamWaitEvent(self->side, self->ready, 0) != CUDA_SUCCESS) return false;
+    self->forked = true;
+    *side_stream = self->side;
+    return true;
+  }
+  static bool join(void* opaque, void* main) noexcept {
+    auto* self = static_cast<SharedOverlap*>(opaque);
+    if (!self || !main) return false;
+    if (!self->forked) return true;
+    const auto stream = static_cast<CUstream>(main);
+    if (cuEventRecord(self->done, self->side) != CUDA_SUCCESS) return false;
+    self->forked = false;
+    return cuStreamWaitEvent(stream, self->done, 0) == CUDA_SUCCESS;
+  }
+};
+// Activation-time device placement of the verified Resident image. The bytes are
+// copied unchanged and read back; the loader keeps its mapped source image.
+struct DeviceResidentImage final {
+  std::shared_ptr<Context> context;
+  CUdeviceptr base{};
+  ~DeviceResidentImage() {
+    if (!base) return;
+    CUcontext current{};
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS) std::terminate();
+    const bool push = current != context->value;
+    if ((push && cuCtxPushCurrent(context->value) != CUDA_SUCCESS) ||
+        cuMemFree(base) != CUDA_SUCCESS ||
+        (push && (cuCtxPopCurrent(&current) != CUDA_SUCCESS || current != context->value)))
+      std::terminate();
   }
 };
 struct DeviceBuffer final {
@@ -341,23 +407,9 @@ const mirage::ResidentNodeDescriptorV1 owner_node{
     &owner_output, 1, nullptr, 0, nullptr, 0};
 const mirage::RoutedDomainDescriptorV1 owner_domain{0, 0, 256, route_count};
 
-struct EndpointConfig final {
-  wire::PeerEndpoint endpoint;
-  wire::Digest key{}, deployment{}, connection{};
-};
-EndpointConfig endpoint_config(const char* local, const char* peer,
-                               const char* encoded_port, const char* key,
-                               const char* deployment, const char* connection) {
-  unsigned port{};
-  const auto* end = encoded_port + std::strlen(encoded_port);
-  const auto parsed = std::from_chars(encoded_port, end, port);
-  require(parsed.ec == std::errc{} && parsed.ptr == end &&
-              port >= 1024 && port <= 65535,
-          "V4 cluster port differs");
-  return {{local, peer, static_cast<std::uint16_t>(port)},
-          wire::private_key(key), wire::parse_digest(deployment),
-          wire::parse_digest(connection)};
-}
+// The pair's endpoints and frame identity (tp2_serving/tp2_link.hpp).
+using EndpointConfig = tp2::EndpointConfig;
+using tp2::endpoint_config;
 wire::Deadline deadline() {
   return std::chrono::steady_clock::now() + std::chrono::seconds(300);
 }
@@ -457,8 +509,10 @@ struct ClusterDomain {
   std::uint32_t layer{}, node{};
 };
 std::vector<ClusterDomain> cluster_domains(const model::PlanSpec& plan) {
+  // The position limit is the Package's own capacity (Plan max_positions,
+  // which the Plugin validates per node against its tables and state).
   require(plan.max_sessions == 1 && plan.max_positions > 0 &&
-              plan.max_positions <= 128 && !plan.routed_domains.empty() &&
+              !plan.routed_domains.empty() &&
               plan.routed_domains.size() <= 43,
           "V4 bounded cluster Plan differs");
   std::vector<ClusterDomain> result;
@@ -714,99 +768,26 @@ class BoundedClusterStore final : public model::ExpertStorePort {
 };
 
 #ifdef MIRAGE_V4_USE_NCCL
-class SpmdCollective final {
- public:
-  SpmdCollective(EndpointConfig config, std::uint32_t rank)
-      : config_(std::move(config)), rank_(rank),
-        peer_(rank == 1, config_.endpoint.local_ip, config_.endpoint.peer_ip,
-              config_.endpoint.port, wire_limits, deadline(), cancelled_) {
-    require(rank_ < 2, "V4 SPMD collective rank differs");
-    ncclUniqueId id{};
-    const auto bytes = std::span(reinterpret_cast<std::byte*>(&id), sizeof(id));
-    if (rank_ == 0) {
-      nccl(ncclGetUniqueId(&id), "create V4 SPMD NCCL identity");
-      send(peer_, config_, frame(wire::MessageKind::hello, config_, 1, 0, 0, true),
-           bytes, cancelled_);
-    } else {
-      const auto hello = receive(peer_, config_, bytes, cancelled_);
-      require(hello.header ==
-                      frame(wire::MessageKind::hello, config_, 1, 0, 0, true) &&
-                  hello.payload_bytes == sizeof(id),
-              "V4 SPMD NCCL identity differs");
-    }
-    nccl(ncclCommInitRank(&comm_, 2, id, static_cast<int>(rank_)),
-         "initialize V4 SPMD NCCL rank");
-    if (rank_ == 1) {
-      send(peer_, config_, frame(wire::MessageKind::ready, config_, 1, 0, 0, false),
-           {}, cancelled_);
-    } else {
-      const auto ready = receive(peer_, config_, {}, cancelled_);
-      require(ready.header ==
-                      frame(wire::MessageKind::ready, config_, 1, 0, 0, false) &&
-                  ready.payload_bytes == 0,
-              "V4 SPMD peer readiness differs");
-    }
-  }
-
-  ~SpmdCollective() {
-    peer_.close();
-    if (comm_ && ncclCommDestroy(comm_) != ncclSuccess) std::terminate();
-  }
-
-  [[nodiscard]] std::uint32_t rank() const noexcept { return rank_; }
-
-  [[nodiscard]] bool all_reduce_fp32(const void* input, void* output,
-                                     std::size_t count,
-                                     void* stream) noexcept {
-    return comm_ && input && output && count && stream &&
-           ncclAllReduce(input, output, count, ncclFloat32, ncclSum, comm_,
-                         reinterpret_cast<cudaStream_t>(stream)) == ncclSuccess;
-  }
-
-  [[nodiscard]] bool all_reduce_bf16(const void* input, void* output,
-                                     std::size_t count,
-                                     void* stream) noexcept {
-    return comm_ && input && output && count && stream &&
-           ncclAllReduce(input, output, count, ncclBfloat16, ncclSum, comm_,
-                         reinterpret_cast<cudaStream_t>(stream)) == ncclSuccess;
-  }
-
-  void finish(std::uint64_t proof) {
-    require(!finished_, "V4 SPMD collective already closed");
-    const auto close = frame(wire::MessageKind::close, config_, 2, 0, proof, false);
-    if (rank_ == 0) {
-      send(peer_, config_, close, {}, cancelled_);
-      const auto closed = receive(peer_, config_, {}, cancelled_);
-      require(closed.header == close && closed.payload_bytes == 0,
-              "V4 SPMD peer proof differs");
-    } else {
-      const auto incoming = receive(peer_, config_, {}, cancelled_);
-      require(incoming.header == close && incoming.payload_bytes == 0,
-              "V4 SPMD Head proof differs");
-      send(peer_, config_, close, {}, cancelled_);
-    }
-    peer_.close();
-    finished_ = true;
-  }
-
- private:
-  EndpointConfig config_;
-  std::uint32_t rank_{};
-  std::atomic_bool cancelled_{false};
-  ClusterPeer peer_;
-  ncclComm_t comm_{};
-  bool finished_{};
-};
+// The pair's NCCL collectives (tp2_serving/spmd_collective.hpp), bootstrapped
+// over this harness's cluster peer with its frame limits.
+using SpmdCollective = tp2::SpmdCollective<ClusterPeer>;
 
 bool spmd_all_reduce_fp32(void* opaque, const void* input, void* output,
                           std::size_t count, void* stream) noexcept {
-  return opaque && static_cast<SpmdCollective*>(opaque)->all_reduce_fp32(
-                       input, output, count, stream);
+  return SpmdCollective::reduce_fp32(opaque, input, output, count, stream);
 }
 bool spmd_all_reduce_bf16(void* opaque, const void* input, void* output,
                           std::size_t count, void* stream) noexcept {
-  return opaque && static_cast<SpmdCollective*>(opaque)->all_reduce_bf16(
-                       input, output, count, stream);
+  return SpmdCollective::reduce_bf16(opaque, input, output, count, stream);
+}
+bool spmd_all_gather_fp32(void* opaque, const void* input, void* output,
+                          std::size_t count, void* stream) noexcept {
+  return SpmdCollective::gather_fp32(opaque, input, output, count, stream);
+}
+bool spmd_side_all_gather_fp32(void* opaque, void* const* outputs,
+                               const std::size_t* counts, std::size_t count,
+                               void* stream) noexcept {
+  return SpmdCollective::side_gather_fp32(opaque, outputs, counts, count, stream);
 }
 
 class SpmdTpStore final : public model::ExpertStorePort {
@@ -824,7 +805,8 @@ class SpmdTpStore final : public model::ExpertStorePort {
         admitted_(domains_.size()) {
     const auto deferred = static_cast<std::size_t>(std::count_if(
         plan.nodes.begin(), plan.nodes.end(), [](const auto& node) {
-          return node.kernel_id == "deepseek_v4.ffn_combine_tp2.v1";
+          return node.kernel_id == "deepseek_v4.ffn_combine_tp2.v1" ||
+                 node.kernel_id == "deepseek_v4.ffn_combine_tp2_bf16.v1";
         }));
     require(deferred == 0 || deferred == domains_.size(),
             "V4 SPMD local FFN reduction closure differs");
@@ -957,19 +939,51 @@ class SpmdTpStore final : public model::ExpertStorePort {
         step_session_ = input.session_id;
         step_position_ = input.position;
       }
-      const native::TpShardLaunch launch{
-          input.descriptor, &domain, expected_ids, route_count,
-          input.inputs[0], input.inputs[1], input.inputs[2],
-          input.outputs[0], input.workspace, expert_workspace_bytes,
-          input.stream,
-          expected_ids ? nullptr : reinterpret_cast<void*>(device_status_.value)};
-      require(native::launch_tp_shard(instance_.get(), launch) ==
-                  mirage::KernelStatusV1::success,
-              "V4 SPMD packed TP shard failed");
-      require(defer_ffn_reduce_ || collective_->all_reduce_fp32(
-                  input.outputs[0], input.outputs[0],
-                  partial_bytes / sizeof(float), input.stream),
-              "V4 SPMD Expert all-reduce failed");
+      const auto* chunk = activation_->prefill_chunk;
+      if (chunk && chunk->rows) {
+        // Chunked prefill (PrefillChunkV1): the staged rows through the
+        // Plugin's row entry (device routes: the Router wrote the rows' IDs on
+        // the device), then, without the local FFN reduction, each row's FP32
+        // all-reduce.
+        require(!expected_ids && chunk->ffn_input && chunk->route_ids &&
+                    chunk->route_weights && chunk->routed &&
+                    input.position == chunk->position,
+                "V4 SPMD chunked prefill dispatch differs");
+        const native::TpShardLaunch first_row{
+            input.descriptor, &domain, nullptr, route_count, chunk->ffn_input,
+            chunk->route_ids, chunk->route_weights, chunk->routed, input.workspace,
+            expert_workspace_bytes, input.stream,
+            reinterpret_cast<void*>(device_status_.value)};
+        require(native::launch_tp_shard_rows(instance_.get(), first_row, chunk->rows) ==
+                    mirage::KernelStatusV1::success,
+                "V4 SPMD packed TP shard rows failed");
+        require(defer_ffn_reduce_ ||
+                    input.descriptor->outputs[0].dtype == mirage::ScalarType::fp32,
+                "V4 SPMD BF16 routed partial requires the local FFN reduction");
+        for (std::size_t index = 0; !defer_ffn_reduce_ && index < chunk->rows; ++index) {
+          void* partial = static_cast<std::byte*>(chunk->routed) + index * partial_bytes;
+          require(collective_->all_reduce_fp32(partial, partial, partial_bytes / sizeof(float),
+                                               input.stream),
+                  "V4 SPMD Expert all-reduce failed");
+        }
+      } else {
+        const native::TpShardLaunch launch{
+            input.descriptor, &domain, expected_ids, route_count,
+            input.inputs[0], input.inputs[1], input.inputs[2],
+            input.outputs[0], input.workspace, expert_workspace_bytes,
+            input.stream,
+            expected_ids ? nullptr : reinterpret_cast<void*>(device_status_.value)};
+        require(native::launch_tp_shard(instance_.get(), launch) ==
+                    mirage::KernelStatusV1::success,
+                "V4 SPMD packed TP shard failed");
+        require(defer_ffn_reduce_ ||
+                    input.descriptor->outputs[0].dtype == mirage::ScalarType::fp32,
+                "V4 SPMD BF16 routed partial requires the local FFN reduction");
+        require(defer_ffn_reduce_ || collective_->all_reduce_fp32(
+                    input.outputs[0], input.outputs[0],
+                    partial_bytes / sizeof(float), input.stream),
+                "V4 SPMD Expert all-reduce failed");
+      }
       CUstreamCaptureStatus capture{};
       cuda(cuStreamIsCapturing(static_cast<CUstream>(input.stream), &capture),
            "V4 SPMD capture status query failed");
@@ -985,7 +999,15 @@ class SpmdTpStore final : public model::ExpertStorePort {
 
  public:
   void release(std::size_t slot) noexcept override {
-    if (slot != 0 || !pending_) return;
+    if (slot != 0) return;
+    // ModelRuntime reaches this on every failure/reset/close path. With device
+    // routes there is no per-node release, so an abandoned step (for example a
+    // graph capture that failed in a later node) must not leave the layer
+    // cursor wedged; poisoned_ still keeps a store-side failure fail-closed.
+    if (device_routes_) {
+      cursor_ = 0;
+      capture_step_ = false;
+    }
     pending_ = false;
   }
 
@@ -1259,6 +1281,19 @@ bool bf16_within(const std::vector<char>& actual,
                  std::uint16_t maximum_ulp) {
   return maximum_ulp && bf16_max_ulp(actual, expected) <= maximum_ulp;
 }
+// FP32 reference bytes -> BF16 bytes, refusing any value BF16 cannot hold exactly.
+std::vector<char> narrow_exact_bf16(const std::vector<char>& wide, const char* role) {
+  require(wide.size() % sizeof(float) == 0, "narrow reference extent differs");
+  std::vector<char> narrow(wide.size() / 2);
+  for (std::size_t i = 0; i < wide.size() / sizeof(float); ++i) {
+    std::uint32_t bits{};
+    std::memcpy(&bits, wide.data() + i * sizeof(float), sizeof(bits));
+    require((bits & 0xffffU) == 0, (std::string(role) + " is not BF16-exact").c_str());
+    const auto high = static_cast<std::uint16_t>(bits >> 16);
+    std::memcpy(narrow.data() + i * 2, &high, sizeof(high));
+  }
+  return narrow;
+}
 void compare(const model::BufferView& view, const std::vector<char>& expected,
              mirage::ScalarType dtype,
              std::initializer_list<std::int64_t> shape,
@@ -1447,6 +1482,438 @@ class V4TokenBackend final : public service::TokenBackend {
   service::TokenBackendInfo info_;
 };
 
+// ---- Protocol-v2 session service (docs/plans/deepseek-v4-0731-serving.md) --
+// One persistent ModelSession per rank. It carries the main history and, with
+// MIRAGE_V4_AUX_POSITIONS, a small auxiliary history multiplexed on the same
+// state buffers; rollback restores a checkpoint of the window ring and the
+// compressor tails and replays the rest (M8, v4_session_state.hpp). Rank 0
+// serves the JSON-lines protocol on stdio (SessionEngine: committed history,
+// prefix keep, rollback, cancel) and sends every state change to rank 1 over
+// an authenticated TCP control link on PORT + 1. Rank 1 replays them so both
+// ranks stay in NCCL lockstep and checks that both ranks produced the same
+// token (greedy or sampled) and position. A sampled step carries the sampling
+// parameters (3 words), so the follower draws with the same parameters from
+// bit-identical logits.
+// The command stream, its opcodes and the replay loop are shared with the
+// V4.1 server: tp2_serving/tp2_link.hpp (SessionLink, TCP on PORT + 1) and
+// tp2_serving/session_replica.hpp (SessionReplica, ReplicaSlotModel).
+
+// One scalar forward on either rank. The previous step completes before the
+// token port is overwritten (the session stream is non-blocking: pageable
+// cuMemcpyHtoD does not order against it), and the upload lands before run().
+std::int64_t v4_session_step(model::ModelSession& session, std::int64_t token,
+                             bool want_greedy, bool allow_state_only) {
+  const auto port = session.input(0);
+  require(port.device && port.bytes == sizeof(token), "V4 session token port differs");
+  cuda(cuCtxSynchronize(), "V4 session previous step failed");
+  cuda(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(port.device), &token, sizeof(token)),
+       "V4 session token upload failed");
+  cuda(cuCtxSynchronize(), "V4 session token upload failed");
+  if (!want_greedy && allow_state_only && session.supports_state_only())
+    session.run_state_only(1);
+  else
+    session.run(1);
+  if (!want_greedy) return -1;
+  cuda(cuCtxSynchronize(), "V4 session step failed");
+  const auto result = session.output(2);
+  std::int64_t greedy{};
+  require(result.device && result.bytes == sizeof(greedy) &&
+              result.dtype == mirage::ScalarType::int64,
+          "V4 session greedy port differs");
+  cuda(cuMemcpyDtoH(&greedy, reinterpret_cast<CUdeviceptr>(result.device), sizeof(greedy)),
+       "V4 session greedy download failed");
+  return greedy;
+}
+
+class V4SessionPort final : public v4st::SessionPort {
+ public:
+  explicit V4SessionPort(model::ModelSession& session) : session_(session) {}
+  std::uint64_t position() const override { return session_.snapshot().position; }
+  std::uint64_t max_positions() const override { return session_.snapshot().max_positions; }
+  bool poisoned() const override { return session_.snapshot().poisoned; }
+  void set_position(std::uint64_t position) override { session_.set_position(position); }
+  void reset() override { session_.reset(); }
+  std::vector<v4st::StateView> states() const override {
+    std::vector<v4st::StateView> views;
+    for (std::size_t index = 0; index < session_.state_count(); ++index) {
+      const auto view = session_.state(index);
+      require(view.device && view.rank >= 1 && view.shape[0] > 0, "V4 session-state view differs");
+      views.push_back({session_.state_id(index), view.device, view.bytes,
+                       static_cast<std::size_t>(view.shape[0])});
+    }
+    return views;
+  }
+
+ private:
+  model::ModelSession& session_;
+};
+
+// Driver-API byte operations of the state bookkeeping. Copies are queued on
+// the legacy stream; fence() drains the context because the session stream is
+// non-blocking and does not order against them by itself.
+v4st::DeviceOps v4_state_ops() {
+  v4st::DeviceOps ops;
+  ops.allocate = [](std::size_t bytes) {
+    const auto size = std::max<std::size_t>(bytes, 256);
+    CUdeviceptr pointer{};
+    cuda(cuMemAlloc(&pointer, size), "V4 session-state allocation failed");
+    cuda(cuMemsetD8(pointer, 0, size), "V4 session-state initialization failed");
+    return reinterpret_cast<void*>(pointer);
+  };
+  ops.release = [](void* pointer) {
+    static_cast<void>(cuMemFree(reinterpret_cast<CUdeviceptr>(pointer)));
+  };
+  ops.copy = [](void* to, const void* from, std::size_t bytes) {
+    cuda(cuMemcpyDtoDAsync(reinterpret_cast<CUdeviceptr>(to), reinterpret_cast<CUdeviceptr>(from),
+                           bytes, nullptr),
+         "V4 session-state copy failed");
+  };
+  ops.zero = [](void* to, std::size_t bytes) {
+    cuda(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(to), 0, bytes, nullptr),
+         "V4 session-state zeroing failed");
+  };
+  ops.fence = [] { cuda(cuCtxSynchronize(), "V4 session-state synchronization failed"); };
+  return ops;
+}
+
+// MIRAGE_V4_AUX_POSITIONS (default 32768, clamped to the Package; 0 = main slot
+// only), MIRAGE_V4_CHECKPOINTS (per main slot, default 8; 0 = rollback resets
+// and replays, backend_ready "recompute"), MIRAGE_V4_AUX_CHECKPOINTS (4),
+// MIRAGE_V4_CHECKPOINT_INTERVAL (periodic checkpoint positions, default 8192;
+// 0 = only the engine's rollback points). Both ranks must set the same.
+v4st::Config v4_state_config() {
+  const auto number = [](const char* name, std::uint64_t fallback) {
+    const char* text = std::getenv(name);
+    if (!text || !*text) return fallback;
+    const std::string_view value(text);
+    std::uint64_t parsed{};
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    require(result.ec == std::errc{} && result.ptr == value.data() + value.size() &&
+                parsed <= (1ULL << 30),
+            "V4 session-state variable differs");
+    return parsed;
+  };
+  v4st::Config config;
+  config.aux_positions = number("MIRAGE_V4_AUX_POSITIONS", 32768);
+  config.checkpoints = static_cast<std::size_t>(number("MIRAGE_V4_CHECKPOINTS", 8));
+  config.aux_checkpoints = static_cast<std::size_t>(number("MIRAGE_V4_AUX_CHECKPOINTS", 4));
+  config.interval = number("MIRAGE_V4_CHECKPOINT_INTERVAL", 8192);
+  require(config.aux_positions != 1, "MIRAGE_V4_AUX_POSITIONS must be 0 or at least 2");
+  return config;
+}
+
+// The V4 model behind the shared session replica: the one-token step
+// (state-only when no token is wanted, unless MIRAGE_V4_SESSION_FULL_PREFILL),
+// the chunked prefill arena, and the token sampler (three words on the link).
+tp2::ReplicaHooks v4_replica_hooks(model::ModelSession& session, v4p::PrefillArena* arena,
+                                   v4s::TokenSampler* sampler) {
+  const bool state_only = std::getenv("MIRAGE_V4_SESSION_FULL_PREFILL") == nullptr;
+  tp2::ReplicaHooks hooks;
+  hooks.label = "V4";
+  hooks.position = [&session] { return session.snapshot().position; };
+  hooks.poisoned = [&session] { return session.snapshot().poisoned; };
+  hooks.step = [&session, state_only](std::int64_t token, bool want_token) {
+    return v4_session_step(session, token, want_token, state_only);
+  };
+  if (arena) {
+    hooks.chunk = [&session, arena](std::span<const std::int64_t> tokens) {
+      arena->run(session, tokens);
+    };
+    if (state_only) hooks.max_run_tokens = arena->capacity();
+  }
+  if (sampler) {
+    hooks.draw = [&session, sampler](const tp2::SamplingWords& words, std::uint64_t position) {
+      return sampler->draw(session.output(1), v4s::decode_sampling(words.data()), position);
+    };
+  }
+  hooks.encode = [](const service::SamplingParams& sampling) -> std::optional<tp2::SamplingWords> {
+    const v4s::SamplingSettings settings{sampling.temperature, sampling.top_p, sampling.top_k,
+                                         sampling.seed};
+    if (settings.greedy()) return std::nullopt;
+    tp2::SamplingWords words{};
+    v4s::encode_sampling(settings, words.data());
+    return words;
+  };
+  return hooks;
+}
+
+// Both ranks: the session, its logical slots (M8 state store) and the shared
+// replica. Rank 0 decides (engine calls through ReplicaSlotModel), sends the
+// command, then does the same locally; rank 1 runs follow().
+struct V4Session final {
+  V4SessionPort port;
+  v4st::SessionStates states;
+  tp2::SessionReplica<v4st::SessionStates> backend;
+  V4Session(model::ModelSession& session, tp2::ControlLink* link, v4p::PrefillArena* arena,
+            v4s::TokenSampler* sampler, const v4st::Config& config)
+      : port(session), states(port, v4_state_ops(), config),
+        backend(states, link, v4_replica_hooks(session, arena, sampler)) {}
+};
+using V4SlotModel = tp2::ReplicaSlotModel<v4st::SessionStates>;
+
+// M8 rollback gate (--generate with MIRAGE_V4_ROLLBACK_GATE=P1,P2,..; both
+// ranks run the same sequence, no control link): the V4 slots behind the
+// generic SessionEngine, driven like the frontend does (keep + digest +
+// append). A main prompt (MIRAGE_V4_ROLLBACK_PROMPT tokens, synthetic from the
+// seed) is prefilled and `generate` tokens decoded; then, for every target P
+// (descending), an auxiliary turn runs first (MIRAGE_V4_AUX_POSITIONS > 0),
+// and the main history is rolled back to P and continued with a divergent
+// token X_P plus MIRAGE_V4_ROLLBACK_CONTINUE greedy tokens. Then (M8b) a
+// conversation whose request names a shared-prefix rollback point at
+// MIRAGE_V4_ROLLBACK_SHARED (default prompt * 2 / 3) is followed by a new
+// conversation that shares only that prefix plus 3 tokens: it must restore the
+// shared-prefix checkpoint exactly there. Every continuation (main and
+// auxiliary) must equal a fresh run of the same full prompt from an empty slot,
+// computed first: greedy tokens and the FNV-1a hash of the final hidden state
+// after every token step, bit for bit. Prints one line per check and
+// "v4_rollback_gate_result=PASS|FAIL"; returns a proof over all tokens.
+std::uint64_t run_rollback_gate(model::ModelSession& session, v4p::PrefillArena* arena,
+                                v4s::TokenSampler* sampler, std::int64_t seed,
+                                std::size_t generate, std::ostream& out, bool& passed) {
+  auto targets = v4p::environment_list("MIRAGE_V4_ROLLBACK_GATE");
+  std::sort(targets.begin(), targets.end(), std::greater<>());
+  const auto prompt_list = v4p::environment_list("MIRAGE_V4_ROLLBACK_PROMPT");
+  const auto continue_list = v4p::environment_list("MIRAGE_V4_ROLLBACK_CONTINUE");
+  const std::size_t prompt_length = prompt_list.empty() ? 150 : prompt_list.front();
+  const std::size_t continuation = continue_list.empty() ? 8 : continue_list.front();
+  const auto shared_list = v4p::environment_list("MIRAGE_V4_ROLLBACK_SHARED");
+  const std::size_t shared_prefix = shared_list.empty() ? prompt_length * 2 / 3 : shared_list.front();
+  require(shared_prefix + 3 < prompt_length, "MIRAGE_V4_ROLLBACK_SHARED must lie inside the prompt");
+  V4Session v4(session, nullptr, arena, sampler, v4_state_config());
+  auto& backend = v4.backend;
+  backend.describe(out);
+  const auto logits = session.output(1);
+  const auto vocab = static_cast<std::uint64_t>(logits.shape[1]);
+  std::vector<std::uint64_t> hashes;
+  const auto hidden = session.output(0);
+  std::vector<unsigned char> bytes(hidden.bytes);
+  backend.on_token_step = [&] {
+    cuda(cuMemcpyDtoH(bytes.data(), reinterpret_cast<CUdeviceptr>(hidden.device), bytes.size()),
+         "V4 rollback gate hidden download failed");
+    hashes.push_back(v4p::fnv1a(bytes.data(), bytes.size()));
+  };
+  const auto slots = backend.states().slot_count();
+  std::vector<std::unique_ptr<V4SlotModel>> models;
+  std::vector<service::SlotModel*> pointers;
+  for (std::size_t slot = 0; slot < slots; ++slot) {
+    models.push_back(std::make_unique<V4SlotModel>(backend, slot));
+    pointers.push_back(models.back().get());
+  }
+  service::SessionEngine engine(pointers, vocab);
+  std::atomic_bool cancel{false};
+  struct Outcome final {
+    std::vector<std::int64_t> tokens;
+    std::vector<std::uint64_t> hidden;
+    service::GenerateResult result;
+    std::vector<std::int64_t> history;
+  };
+  std::uint64_t request = 0;
+  // The frontend's request: keep `keep` tokens of the slot's history, append,
+  // decode `count` tokens. EOS = the last vocabulary id, which no synthetic
+  // prompt contains (a model emitting it would stop a run and its reference alike).
+  const auto generate_on = [&](std::size_t slot, std::size_t keep, std::vector<std::int64_t> append,
+                               std::size_t count, std::vector<std::uint64_t> points = {}) {
+    const auto history = engine.history(slot);
+    require(keep <= history.size(), "V4 rollback gate keep differs");
+    std::uint64_t digest = service::history_digest_seed;
+    for (std::size_t index = 0; index < keep; ++index)
+      digest = service::history_digest_push(digest, history[index]);
+    service::GenerateCommand command{"gate-" + std::to_string(request++), slot, keep, digest,
+                                     std::move(append), {static_cast<std::int64_t>(vocab - 1)},
+                                     count, {}, std::move(points)};
+    Outcome outcome;
+    hashes.clear();
+    service::GenerateObserver observer;
+    observer.token = [&](std::int64_t token) {
+      outcome.tokens.push_back(token);
+      return true;
+    };
+    outcome.result = engine.generate(command, observer, cancel);
+    outcome.hidden = hashes;
+    const auto after = engine.history(slot);
+    outcome.history.assign(after.begin(), after.end());
+    return outcome;
+  };
+  const auto fresh = [&](std::vector<std::int64_t> prompt, std::size_t count) {
+    return generate_on(0, 0, std::move(prompt), count);
+  };
+  const auto prefix = [](const std::vector<std::int64_t>& tokens, std::size_t length) {
+    return std::vector<std::int64_t>(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(length));
+  };
+  const auto concat = [](std::vector<std::int64_t> left, const std::vector<std::int64_t>& right) {
+    left.insert(left.end(), right.begin(), right.end());
+    return left;
+  };
+  std::uint64_t proof = 1469598103934665603ULL;
+  std::size_t checks = 0, mismatches = 0;
+  const auto compare = [&](const std::string& label, const Outcome& got, const Outcome& want,
+                           const std::string& extra) {
+    const bool same = got.tokens == want.tokens && got.hidden == want.hidden &&
+                      got.history == want.history && !got.tokens.empty();
+    ++checks;
+    mismatches += same ? 0 : 1;
+    for (const auto token : got.tokens) proof = v4p::fnv1a(&token, sizeof(token), proof);
+    std::uint64_t hidden_hash = 1469598103934665603ULL;
+    for (const auto value : got.hidden) hidden_hash = v4p::fnv1a(&value, sizeof(value), hidden_hash);
+    out << "v4_rollback_gate " << label << extra << " steps=" << got.result.forward_steps
+        << " first_token=" << (got.tokens.empty() ? -1 : got.tokens.front())
+        << " hidden_hash=" << hidden_hash << " match=" << (same ? "yes" : "NO") << " tokens=";
+    for (std::size_t i = 0; i < got.tokens.size(); ++i) out << (i ? "," : "") << got.tokens[i];
+    out << std::endl;
+  };
+
+  const auto main_prompt = v4p::synthetic_prompt(seed, prompt_length, vocab - 1);
+  const auto divergent = [&](std::size_t target) {
+    return v4p::synthetic_prompt(seed * 131 + static_cast<std::int64_t>(target), 1, vocab - 1);
+  };
+  // Auxiliary schedule: turn 0 a fresh prompt, then alternately a continuation
+  // and a rollback into the previous completion, 4 new tokens and 4 decoded.
+  const bool aux = slots > 1;
+  const auto aux_capacity = aux ? backend.states().capacity(1) : 0;
+  struct AuxTurn final {
+    std::size_t keep{};
+    std::vector<std::int64_t> append;
+    Outcome reference;
+  };
+  std::vector<AuxTurn> aux_turns;
+
+  // ---- references, each from an empty main slot ----
+  const auto reference = fresh(main_prompt, generate);
+  const auto history = reference.history;
+  require(history.size() == prompt_length + generate - 1, "V4 rollback gate history differs");
+  std::vector<Outcome> references;
+  for (const auto target : targets) {
+    require(target > 0 && target < history.size(), "MIRAGE_V4_ROLLBACK_GATE targets must lie inside the history");
+    references.push_back(fresh(concat(prefix(history, target), divergent(target)), continuation));
+  }
+  std::vector<std::int64_t> aux_history;
+  for (std::size_t turn = 0; aux && turn <= targets.size(); ++turn) {
+    AuxTurn next;
+    const auto fresh_tokens = v4p::synthetic_prompt(seed * 7 + static_cast<std::int64_t>(turn), turn ? 4 : 24,
+                                                    vocab - 1);
+    next.keep = turn == 0 ? std::size_t{0} : turn % 2 ? aux_history.size() : aux_history.size() - 2;
+    next.append = fresh_tokens;
+    const auto full = concat(prefix(aux_history, next.keep), next.append);
+    if (full.size() + 4 > aux_capacity) break;
+    next.reference = fresh(full, 4);
+    aux_history = next.reference.history;
+    aux_turns.push_back(std::move(next));
+  }
+  const auto final_extra = v4p::synthetic_prompt(seed * 3 + 1, 1, vocab - 1);
+  const auto& last_history = targets.empty() ? history : references.back().history;
+  const auto final_reference = fresh(concat(last_history, final_extra), continuation);
+  // New conversation sharing the first shared_prefix + 3 tokens of the main prompt.
+  const auto other_prompt = concat(prefix(main_prompt, shared_prefix + 3),
+                                   v4p::synthetic_prompt(seed * 11 + 5, 20, vocab - 1));
+  const auto other_reference = fresh(other_prompt, continuation);
+
+  // ---- the same through rollback and slot switching ----
+  const auto rerun = generate_on(0, 0, main_prompt, generate);
+  compare("main", rerun, reference, " prompt=" + std::to_string(prompt_length));
+  std::size_t aux_turn = 0;
+  const auto run_aux_turn = [&] {
+    if (aux_turn >= aux_turns.size()) return;
+    const auto& turn = aux_turns[aux_turn];
+    const auto got = generate_on(1, turn.keep, turn.append, 4);
+    compare("aux", got, turn.reference,
+            " turn=" + std::to_string(aux_turn) + " keep=" + std::to_string(turn.keep) +
+                " reused=" + std::to_string(got.result.reused));
+    ++aux_turn;
+  };
+  for (std::size_t index = 0; index < targets.size(); ++index) {
+    run_aux_turn();
+    const auto target = targets[index];
+    const auto checkpoints = backend.states().checkpoints(0);
+    const auto got = generate_on(0, target, divergent(target), continuation);
+    std::string list;
+    for (const auto position : checkpoints) list += (list.empty() ? "" : ",") + std::to_string(position);
+    compare("rollback", got, references[index],
+            " target=" + std::to_string(target) + " restored=" + std::to_string(got.result.reused) +
+                " replayed=" + std::to_string(target - got.result.reused) + " checkpoints=" + list);
+  }
+  run_aux_turn();
+  const auto continued = generate_on(0, engine.history(0).size(), final_extra, continuation);
+  compare("continue", continued, final_reference, " after_aux_turns=" + std::to_string(aux_turn));
+  // Shared prefix: a conversation that names the boundary, then a new one that
+  // shares it; the second must restore exactly there (then replay 3 tokens).
+  const std::vector<std::uint64_t> points{shared_prefix};
+  generate_on(0, 0, main_prompt, 2, points);
+  const auto shared_kinds = backend.states().checkpoint_kinds(0);
+  const auto shared_positions = backend.states().checkpoints(0);
+  const auto other = generate_on(0, shared_prefix + 3,
+                                 std::vector<std::int64_t>(other_prompt.begin() +
+                                                               static_cast<std::ptrdiff_t>(shared_prefix + 3),
+                                                           other_prompt.end()),
+                                 continuation, points);
+  bool shared_checkpoint = false;
+  for (std::size_t index = 0; index < shared_positions.size(); ++index)
+    shared_checkpoint |= shared_positions[index] == shared_prefix &&
+                         shared_kinds[index] == v4st::CheckpointKind::shared_prefix;
+  const bool shared_restored = shared_checkpoint && other.result.reused == shared_prefix;
+  compare("shared", other, other_reference,
+          " shared_prefix=" + std::to_string(shared_prefix) + " restored=" +
+              std::to_string(other.result.reused) + " shared_checkpoint=" +
+              (shared_checkpoint ? "yes" : "NO"));
+  if (!shared_restored) ++mismatches;
+  passed = mismatches == 0 && checks == 3 + targets.size() + aux_turn;
+  out << "v4_rollback_gate_result=" << (passed ? "PASS" : "FAIL") << " checks=" << checks
+      << " mismatches=" << mismatches << " targets=" << targets.size() << " aux_turns=" << aux_turn
+      << " swaps=" << backend.states().swaps() << " checkpoints_taken=" << backend.states().checkpoints_taken()
+      << " restores=" << backend.states().restores() << std::endl;
+  return proof;
+}
+
+// Both ranks: one persistent session for the process lifetime.
+// `gather`: the TP2 all-gather for the token sampler (null on one rank).
+// MIRAGE_V4_SAMPLER=0 serves greedy decoding only.
+std::uint64_t run_session_service(model::ModelRuntime& runtime, const EndpointConfig* config,
+                                  int spmd_rank, v4p::PrefillArena* arena,
+                                  native::SamplerAllGather gather = nullptr,
+                                  void* gather_opaque = nullptr) {
+  auto session = runtime.open_session();
+  const auto logits = session.output(1);
+  require(session.input_count() == 1 && session.output_count() == 3 &&
+              logits.rank == 2 && logits.shape[1] > 0,
+          "V4 session service ports differ");
+  const auto vocab = static_cast<std::uint64_t>(logits.shape[1]);
+  std::unique_ptr<tp2::SessionLink> link;
+  if (spmd_rank >= 0) {
+    require(config != nullptr, "V4 TP2 session service requires --cluster");
+    link = std::make_unique<tp2::SessionLink>(*config, static_cast<std::uint32_t>(spmd_rank));
+  }
+  if (std::getenv("MIRAGE_V4_DEVICE_GRAPH")) session.prepare_device_graph();
+  std::unique_ptr<v4s::TokenSampler> sampler;
+  const char* sampler_switch = std::getenv("MIRAGE_V4_SAMPLER");
+  if (!(sampler_switch && std::string_view(sampler_switch) == "0") &&
+      (spmd_rank < 0 || gather != nullptr))
+    sampler = std::make_unique<v4s::TokenSampler>(gather, gather_opaque);
+  V4Session v4(session, spmd_rank == 1 ? nullptr : link.get(), arena, sampler.get(),
+               v4_state_config());
+  auto& backend = v4.backend;
+  backend.describe(std::cerr);
+  if (spmd_rank == 1) return backend.follow(*link);
+  tp2::serve_leader(
+      backend, "deepseek-ai/DeepSeek-V4-Flash-0731", vocab,
+      [&](std::ostream& log, const std::vector<std::uint64_t>& positions) {
+        log << "V4 session service ready: max_positions=" << positions.front()
+            << " slots=" << positions.size() << " vocab=" << vocab << " tp_rank=" << spmd_rank
+            << " state_only=" << session.supports_state_only()
+            << " sampling=" << (sampler != nullptr)
+            << " prefill_chunk=" << backend.max_run_tokens() << std::endl;
+      },
+      std::cin, std::cout, std::cerr);
+  if (sampler && sampler->draws())
+    std::cerr << "V4 session sampler: draws=" << sampler->draws()
+              << " mean_us=" << sampler->mean_us()
+              << " paths(resolved/owner/full)=" << sampler->paths() << std::endl;
+  std::cerr << "V4 session state: swaps=" << backend.states().swaps()
+            << " checkpoints_taken=" << backend.states().checkpoints_taken()
+            << " restores=" << backend.states().restores()
+            << " reserved_bytes=" << backend.states().reserved_bytes() << std::endl;
+  backend.close();
+  return backend.steps();
+}
+
 struct ExpectedStep {
   std::vector<char> hidden;
   std::vector<char> token;
@@ -1478,11 +1945,17 @@ int main(int argc, char** argv) try {
   if (argc == 9 && std::string_view(argv[1]) == "--worker")
     return run_worker(argv[2], endpoint_config(
         argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]));
-  const bool service_mode = std::string_view(argc > 2 ? argv[2] : "") ==
-                                "--serve-stdio" &&
+  const bool session_mode = std::string_view(argc > 2 ? argv[2] : "") ==
+                                "--serve-session" &&
                             (argc == 3 ||
                              (argc == 10 &&
                               std::string_view(argv[3]) == "--cluster"));
+  const bool service_mode = session_mode ||
+                            (std::string_view(argc > 2 ? argv[2] : "") ==
+                                 "--serve-stdio" &&
+                             (argc == 3 ||
+                              (argc == 10 &&
+                               std::string_view(argv[3]) == "--cluster")));
   const bool body_smoke = (argc == 5 || argc == 12) &&
                           std::string_view(argv[1]) == "--smoke";
   const bool token_smoke = (argc == 4 || argc == 11) &&
@@ -1511,7 +1984,7 @@ int main(int argc, char** argv) try {
                                            std::string_view(argv[4]) == "--cluster";
   require(smoke || spmd_oracle || service_mode || argc == 3 || argc == 4 ||
               clustered,
-          "usage: layer0_ffn_model_runtime ACTIVATION --serve-stdio [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --generate ACTIVATION TOKEN_ID TOKENS [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --prefill-scalar ACTIVATION TOKEN_ID TOKENS [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --token-smoke ACTIVATION TOKEN_ID [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --smoke ACTIVATION HIDDEN_BF16 TOKEN_ID [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --spmd-ffn-oracle ACTIVATION FFN_ORACLE --cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION | ACTIVATION LAYER_OR_FFN_ORACLE [FFN_ORACLE [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION]]");
+          "usage: layer0_ffn_model_runtime ACTIVATION --serve-stdio [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | ACTIVATION --serve-session [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --generate ACTIVATION TOKEN_ID TOKENS [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --prefill-scalar ACTIVATION TOKEN_ID TOKENS [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --token-smoke ACTIVATION TOKEN_ID [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --smoke ACTIVATION HIDDEN_BF16 TOKEN_ID [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION] | --spmd-ffn-oracle ACTIVATION FFN_ORACLE --cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION | ACTIVATION LAYER_OR_FFN_ORACLE [FFN_ORACLE [--cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION]]");
   const fs::path activation(smoke || spmd_oracle ? argv[2] : argv[1]);
   const fs::path oracle(smoke || service_mode ? fs::path{} :
                         fs::path(spmd_oracle ? argv[3] : argv[2]));
@@ -1530,21 +2003,44 @@ int main(int argc, char** argv) try {
   }
   const int spmd_rank = configured_spmd_rank();
   require(spmd_rank < 0 ||
-              (clustered && (generate || scalar_prefill || spmd_oracle)),
-          "V4 SPMD requires bounded generation/prefill/Oracle");
+              (clustered && (generate || scalar_prefill || spmd_oracle || session_mode)),
+          "V4 SPMD requires bounded generation/prefill/Oracle or --serve-session");
 #ifndef MIRAGE_V4_USE_NCCL
   require(spmd_rank < 0, "V4 SPMD runtime was built without NCCL");
 #endif
+  // Long-position Attention gate (layer0_full_oracle.py --checkpoints): the
+  // Oracle holds only checkpoint positions of a `steps`-long sequence with one
+  // common input. Every step replays that input; each checkpoint compares the
+  // official Attention-side traces (Q, KV rows, index list, sparse output,
+  // compressor state and rows). FFN/WO outputs are provider-bound and gated
+  // by the bounded references.
+  std::vector<std::size_t> checkpoints;
+  std::size_t long_steps{};
+  if (spmd_layer_oracle && fs::exists(oracle / "checkpoints.json")) {
+    const auto text = read_all(oracle / "checkpoints.json");
+    const auto meta = nlohmann::json::parse(text.begin(), text.end());
+    long_steps = meta.at("steps").get<std::size_t>();
+    for (const auto& item : meta.at("checkpoints"))
+      checkpoints.push_back(item.get<std::size_t>());
+    require(!checkpoints.empty() &&
+                std::is_sorted(checkpoints.begin(), checkpoints.end()) &&
+                std::adjacent_find(checkpoints.begin(), checkpoints.end()) ==
+                    checkpoints.end() &&
+                checkpoints.back() < long_steps,
+            "V4 long-position checkpoints differ");
+  }
   std::size_t sequence_steps{};
-  if (full_layer && !smoke && !service_mode)
-    while (sequence_steps < 128 && fs::is_directory(
+  if (full_layer && !smoke && !service_mode && !long_steps)
+    while (sequence_steps < 256 && fs::is_directory(
         oracle / ("position-" + std::to_string(sequence_steps))))
       ++sequence_steps;
-  const bool sequence = sequence_steps != 0;
+  const bool sequence = sequence_steps != 0 || long_steps != 0;
   std::vector<ExpectedStep> expected;
-  for (std::size_t position = 0;
-       position < (smoke || service_mode ? 0 : sequence ? sequence_steps : 1);
-       ++position) {
+  for (std::size_t entry = 0;
+       entry < (smoke || service_mode ? 0 : long_steps ? checkpoints.size()
+                                        : sequence ? sequence_steps : 1);
+       ++entry) {
+    const auto position = long_steps ? checkpoints[entry] : entry;
     const auto layer = sequence ? oracle / ("position-" + std::to_string(position))
                                 : oracle;
     const auto ffn = sequence ? ffn_oracle / ("position-" + std::to_string(position))
@@ -1584,8 +2080,19 @@ int main(int argc, char** argv) try {
           read_optional_all(layer / "layer1_output_bf16.bin"),
           read_optional_all(layer / "layer2_output_bf16.bin")}}});
   }
+  for (const auto& step : expected)
+    require(!long_steps || (step.hidden == expected.front().hidden &&
+                            step.token == expected.front().token),
+            "V4 long-position checkpoints must share one input");
 
   auto context = std::make_shared<Context>();
+  // Opt-in; outlives the ModelRuntime declared below (reverse destruction).
+  const auto prefill_arena = v4p::PrefillArena::from_environment();
+  require(!prefill_arena || spmd_rank >= 0,
+          "V4 chunked prefill requires the SPMD TP2 serving Package (MIRAGE_V4_SPMD_RANK)");
+  std::unique_ptr<SharedOverlap> shared_overlap;
+  if (std::getenv("MIRAGE_V4_SHARED_OVERLAP"))
+    shared_overlap = std::make_unique<SharedOverlap>(context);
   auto fused_owner = load_fused_owner();
   auto packed_tp = load_packed_tp(spmd_rank);
   require(!fused_owner ||
@@ -1599,7 +2106,8 @@ int main(int argc, char** argv) try {
   std::shared_ptr<SpmdCollective> spmd_collective;
   if (spmd_rank >= 0)
     spmd_collective = std::make_shared<SpmdCollective>(
-        *cluster_config, static_cast<std::uint32_t>(spmd_rank));
+        *cluster_config, static_cast<std::uint32_t>(spmd_rank),
+        std::getenv("MIRAGE_V4_SPLIT_COMPRESSOR") != nullptr, wire_limits);
 #endif
   DeviceBuffer ffn_input_trace(hidden_bytes), shared_trace(hidden_bytes),
       ffn_branch_trace(hidden_bytes), ffn_residual_trace(4 * hidden_bytes),
@@ -1612,37 +2120,32 @@ int main(int argc, char** argv) try {
       compressor_score_tail_trace(128 * 512 * 4),
       indexer_kv_tail_trace(8 * 256 * 4),
       indexer_score_tail_trace(8 * 256 * 4),
-      compressed_kv_trace(4 * 512 * 2), indexer_kv_trace(4 * 128 * 2),
+      // Sized for the p256 compressed rows; p16 references compare a prefix.
+      compressed_kv_trace(64 * 512 * 2), indexer_kv_trace(64 * 128 * 2),
       prefix_layer0_trace(4 * hidden_bytes),
       prefix_layer1_trace(4 * hidden_bytes),
       prefix_layer2_trace(4 * hidden_bytes);
   auto platform = std::make_shared<gpu::CudaExecutionPlatform>(
       gpu::make_cuda_runtime_api(gpu::HostMemoryPolicy::registered));
   mirage::KernelRegistry registry;
+  // Only Oracle modes read these device traces. Timed generation/Prefill, smoke
+  // and service runs pass null, so no debug copies enter the measured stream.
+  const bool traced = !(smoke || service_mode);
+  const auto trace = [traced](const DeviceBuffer& buffer) -> void* {
+    return traced ? reinterpret_cast<void*>(buffer.value) : nullptr;
+  };
   native::ActivationInput activation_value{
-      context->value, context, reinterpret_cast<void*>(ffn_input_trace.value),
-      reinterpret_cast<void*>(shared_trace.value),
-      reinterpret_cast<void*>(ffn_branch_trace.value),
-      reinterpret_cast<void*>(ffn_residual_trace.value),
-      reinterpret_cast<void*>(ffn_post_trace.value),
-      reinterpret_cast<void*>(ffn_comb_trace.value),
-      reinterpret_cast<void*>(attention_output_trace.value),
-      reinterpret_cast<void*>(sparse_output_trace.value),
-      reinterpret_cast<void*>(sparse_q_trace.value),
-      reinterpret_cast<void*>(sparse_kv_trace.value),
-      reinterpret_cast<void*>(sparse_indices_trace.value),
-      reinterpret_cast<void*>(compressor_kv_tail_trace.value),
-      reinterpret_cast<void*>(compressor_score_tail_trace.value),
-      reinterpret_cast<void*>(indexer_kv_tail_trace.value),
-      reinterpret_cast<void*>(indexer_score_tail_trace.value),
-      reinterpret_cast<void*>(compressed_kv_trace.value),
-      reinterpret_cast<void*>(indexer_kv_trace.value)};
-  activation_value.prefix_layer_output_traces[0] =
-      reinterpret_cast<void*>(prefix_layer0_trace.value);
-  activation_value.prefix_layer_output_traces[1] =
-      reinterpret_cast<void*>(prefix_layer1_trace.value);
-  activation_value.prefix_layer_output_traces[2] =
-      reinterpret_cast<void*>(prefix_layer2_trace.value);
+      context->value, context, trace(ffn_input_trace), trace(shared_trace),
+      trace(ffn_branch_trace), trace(ffn_residual_trace), trace(ffn_post_trace),
+      trace(ffn_comb_trace), trace(attention_output_trace),
+      trace(sparse_output_trace), trace(sparse_q_trace), trace(sparse_kv_trace),
+      trace(sparse_indices_trace), trace(compressor_kv_tail_trace),
+      trace(compressor_score_tail_trace), trace(indexer_kv_tail_trace),
+      trace(indexer_score_tail_trace), trace(compressed_kv_trace),
+      trace(indexer_kv_trace)};
+  activation_value.prefix_layer_output_traces[0] = trace(prefix_layer0_trace);
+  activation_value.prefix_layer_output_traces[1] = trace(prefix_layer1_trace);
+  activation_value.prefix_layer_output_traces[2] = trace(prefix_layer2_trace);
   if (fused_owner) {
     activation_value.fused_owner_layers = fused_owner->layers.data();
     activation_value.fused_owner_layer_count = fused_owner->layers.size();
@@ -1652,11 +2155,20 @@ int main(int argc, char** argv) try {
     activation_value.packed_tp_layers = packed_tp->layers.data();
     activation_value.packed_tp_layer_count = packed_tp->layers.size();
   }
+  if (shared_overlap) {
+    activation_value.shared_overlap_opaque = shared_overlap.get();
+    activation_value.shared_fork = &SharedOverlap::fork;
+    activation_value.shared_join = &SharedOverlap::join;
+  }
+  // Opt-in chunked prefill (MIRAGE_V4_PREFILL_CHUNK=M); outlives the ModelRuntime.
+  if (prefill_arena) activation_value.prefill_chunk = prefill_arena->control();
 #ifdef MIRAGE_V4_USE_NCCL
   if (spmd_collective) {
     activation_value.tensor_parallel_opaque = spmd_collective.get();
     activation_value.all_reduce_fp32 = spmd_all_reduce_fp32;
     activation_value.all_reduce_bf16 = spmd_all_reduce_bf16;
+    if (spmd_collective->side())
+      activation_value.side_all_gather_fp32 = spmd_side_all_gather_fp32;
     activation_value.tensor_parallel_rank = spmd_collective->rank();
     activation_value.tensor_parallel_world = 2;
   }
@@ -1696,11 +2208,48 @@ int main(int argc, char** argv) try {
         return std::make_shared<model::PackageRuntimeExpertStore>(
             std::move(value), plan.max_sessions);
       }};
+  // Opt-in: the Activation Manifest ceiling must also admit this second image.
+  constexpr std::size_t device_resident_budget = 10ULL << 30;
+  const bool device_resident = std::getenv("MIRAGE_V4_RESIDENT_DEVICE_COPY") != nullptr;
+  model::ResidentImageFactory resident_factory;
+  if (device_resident) {
+    resident_factory.additional_allocation_bytes = device_resident_budget;
+    // The mapped source image is only needed for verification; drop it so the
+    // steady-state footprint is one Resident copy, not two (~9 GB on V4).
+    resident_factory.release_source_after_placement = true;
+    resident_factory.activate = [context](std::span<const std::byte> bytes,
+                                          std::size_t alignment) {
+      require(alignment != 0 && (alignment & (alignment - 1)) == 0 &&
+                  bytes.size() <= device_resident_budget - alignment,
+              "V4 device Resident image exceeds its budget");
+      auto owner = std::make_shared<DeviceResidentImage>();
+      owner->context = context;
+      cuda(cuMemAlloc(&owner->base, bytes.size() + alignment - 1),
+           "V4 device Resident allocation failed");
+      const auto address = (owner->base + alignment - 1) &
+                           ~static_cast<CUdeviceptr>(alignment - 1);
+      cuda(cuMemcpyHtoD(address, bytes.data(), bytes.size()),
+           "V4 device Resident upload failed");
+      std::vector<std::byte> observed(64ULL << 20);
+      for (std::size_t offset = 0; offset < bytes.size(); offset += observed.size()) {
+        const auto count = std::min(observed.size(), bytes.size() - offset);
+        cuda(cuMemcpyDtoH(observed.data(), address + offset, count),
+             "V4 device Resident readback failed");
+        require(std::memcmp(observed.data(), bytes.data() + offset, count) == 0,
+                "V4 device Resident copy differs");
+      }
+      std::cerr << "V4 Resident image placed in device memory: " << bytes.size()
+                << " bytes, read back byte-identical\n";
+      return model::ResidentImage{reinterpret_cast<const void*>(address),
+                                  bytes.size(), owner};
+    };
+  }
   auto runtime = model::activate_model_package(
-      activation, registry, platform, &factory);
+      activation, registry, platform, &factory,
+      device_resident ? &resident_factory : nullptr);
   require(pool != nullptr, "V4 FFN Expert pool was not activated");
 #ifdef MIRAGE_V4_USE_NCCL
-  if (spmd_oracle && spmd && spmd->defers_ffn_reduce()) {
+  if (spmd_oracle && spmd && spmd->defers_ffn_reduce() && !long_steps) {
     for (std::size_t position = 0; position < expected.size(); ++position) {
       const auto root = sequence ? oracle / ("position-" + std::to_string(position))
                                  : oracle;
@@ -1762,6 +2311,58 @@ int main(int argc, char** argv) try {
         sequence.reserve(generate ? iterations : 1);
     std::array<std::int32_t, route_count> route_ids{};
     std::int64_t greedy_token{};
+    // MIRAGE_V4_SAMPLE=temperature,top_p,top_k,seed: --generate draws every
+    // token with the device sampler (inside the timed step); both ranks must
+    // set the same. The draw at position p is keyed by (seed, p), so the cold
+    // and warm passes (and stress repeats) must produce the same tokens.
+    const auto sample_settings = v4s::sampling_from_env();
+    std::unique_ptr<v4s::TokenSampler> sampler;
+    if (generate && !sample_settings.greedy()) {
+#ifdef MIRAGE_V4_USE_NCCL
+      sampler = std::make_unique<v4s::TokenSampler>(
+          spmd_collective ? spmd_all_gather_fp32 : nullptr, spmd_collective.get());
+#else
+      sampler = std::make_unique<v4s::TokenSampler>(nullptr, nullptr);
+#endif
+    }
+    const auto draw = [&](model::ModelSession& active) -> std::int64_t {
+      return sampler ? sampler->draw(active.output(1), sample_settings,
+                                     active.snapshot().position)
+                     : -1;
+    };
+    // Untimed stress diagnostic: replay the greedy generation
+    // MIRAGE_V4_GENERATE_REPEATS more times and compare every pass with the
+    // cold one, both the tokens and an FNV-1a hash of the final hidden state
+    // after every step (any numeric difference, not only an argmax flip);
+    // MIRAGE_V4_GENERATE_REOPEN=1 also reopens the session (and re-captures
+    // the graph) before each pass. Both ranks must set the same.
+    std::size_t repeats = 0;
+    if (const char* text = std::getenv("MIRAGE_V4_GENERATE_REPEATS");
+        generate && text) {
+      const std::string_view value(text);
+      const auto parsed_repeats = std::from_chars(
+          value.data(), value.data() + value.size(), repeats);
+      require(parsed_repeats.ec == std::errc{} &&
+                  parsed_repeats.ptr == value.data() + value.size() &&
+                  repeats <= 100000,
+              "V4 generation repeat count differs");
+    }
+    std::vector<std::uint64_t> cold_hidden;
+    const auto hidden_hash = [](const model::BufferView& view) {
+      std::vector<unsigned char> bytes(view.bytes);
+      require(cuMemcpyDtoH(bytes.data(), reinterpret_cast<CUdeviceptr>(view.device),
+                           bytes.size()) == CUDA_SUCCESS,
+              "V4 stress hidden download failed");
+      std::uint64_t hash = 1469598103934665603ULL;
+      for (const auto byte : bytes) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+      }
+      return hash;
+    };
+    // Whole warm decode loop wall time: token upload, run, synchronize and token
+    // download for steps 1..N-1, i.e. what a streaming client would observe.
+    std::chrono::steady_clock::time_point warm_loop_start{}, warm_loop_end{};
     {
       auto session = runtime->open_session();
       require(session.input_count() == (greedy_smoke ? 1 : 2) &&
@@ -1774,6 +2375,59 @@ int main(int argc, char** argv) try {
               "V4 scalar Prefill Package lacks a terminal output suffix");
       if (std::getenv("MIRAGE_V4_DEVICE_GRAPH"))
         session.prepare_device_graph();
+      // M8 rollback gate: exact rollback and the auxiliary slot through the
+      // session engine, against fresh runs (run_rollback_gate).
+      if (generate && std::getenv("MIRAGE_V4_ROLLBACK_GATE")) {
+        require(session.supports_state_only(), "V4 rollback gate Package lacks a terminal output suffix");
+        bool passed = false;
+        const auto proof = run_rollback_gate(session, prefill_arena.get(), sampler.get(), seed_token,
+                                             iterations, std::cout, passed);
+#ifdef MIRAGE_V4_USE_NCCL
+        if (spmd) spmd->finish(proof);
+#else
+        static_cast<void>(proof);
+#endif
+        if (cluster) cluster->finish();
+        require(passed, "V4 rollback gate differs from its fresh references");
+        return 0;
+      }
+      // Chunked prefill: the prompt gate (--generate with MIRAGE_V4_PROMPT_LENGTHS)
+      // or a chunked --prefill-scalar of TOKENS copies of TOKEN_ID.
+      if ((generate && std::getenv("MIRAGE_V4_PROMPT_LENGTHS")) ||
+          (scalar_prefill && prefill_arena)) {
+        require(session.supports_state_only(), "V4 chunked prefill Package lacks a terminal output suffix");
+        bool passed = true;
+        std::uint64_t proof = 1469598103934665603ULL;
+        if (generate) {
+          proof = v4p::run_prompt_gate(session, prefill_arena.get(), seed_token, iterations,
+                                       std::cout, passed);
+        } else {
+          const std::vector<std::int64_t> prompt(iterations, seed_token);
+          const auto cold_run = v4p::run_prompt(session, prefill_arena.get(), prompt,
+                                                prefill_arena->capacity(), 1);
+          session.reset();
+          const auto warm_run = v4p::run_prompt(session, prefill_arena.get(), prompt,
+                                                prefill_arena->capacity(), 1);
+          proof = v4p::fnv1a(warm_run.tokens.data(), warm_run.tokens.size() * sizeof(std::int64_t));
+          passed = cold_run.tokens == warm_run.tokens && cold_run.hidden == warm_run.hidden;
+          std::cout << "v4_text_smoke_layers=" << layer_count << " prefill_tokens=" << iterations
+                    << " prefill_chunk=" << prefill_arena->capacity()
+                    << " chunked_prefill_ms=" << cold_run.prefill_ms
+                    << " chunked_prefill_tok_s=" << iterations * 1000.0 / cold_run.prefill_ms
+                    << " warm_chunked_prefill_ms=" << warm_run.prefill_ms
+                    << " warm_chunked_prefill_tok_s=" << iterations * 1000.0 / warm_run.prefill_ms
+                    << " prefill_last_token=" << warm_run.tokens.front()
+                    << " prefill_hidden=" << warm_run.hidden.front() << std::endl;
+        }
+#ifdef MIRAGE_V4_USE_NCCL
+        if (spmd) spmd->finish(proof);
+#else
+        static_cast<void>(proof);
+#endif
+        if (cluster) cluster->finish();
+        require(passed, "V4 chunked prefill differs from its reference");
+        return 0;
+      }
       for (std::size_t pass = 0; pass < elapsed.size(); ++pass) {
         if ((generate || scalar_prefill) && pass % iterations == 0) {
           if (pass) session.reset();
@@ -1782,6 +2436,8 @@ int main(int argc, char** argv) try {
         } else if (pass && !(generate || scalar_prefill)) {
           session.reset();
         }
+        if (generate && pass == iterations + 1)
+          warm_loop_start = std::chrono::steady_clock::now();
         const auto token_port = session.input(greedy_smoke ? 0 : 1);
         require(token_port.bytes == sizeof(token) &&
                     cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(token_port.device),
@@ -1795,6 +2451,10 @@ int main(int argc, char** argv) try {
                           hidden.data(), hidden.size()) == CUDA_SUCCESS,
                   "V4 smoke hidden upload failed");
         }
+        // A pageable cuMemcpyHtoD may return before its DMA lands, and the
+        // session stream is non-blocking: without this the step can read the
+        // previous token (the service path's synchronize_inputs does the same).
+        require(cuCtxSynchronize() == CUDA_SUCCESS, "V4 smoke input upload failed");
         const auto started = std::chrono::steady_clock::now();
         const bool state_only = scalar_prefill &&
             pass % iterations + 1 != iterations;
@@ -1802,6 +2462,7 @@ int main(int argc, char** argv) try {
         else session.run(1);
         require(cuCtxSynchronize() == CUDA_SUCCESS,
                 "V4 smoke synchronization failed");
+        const std::int64_t sampled = generate ? draw(session) : -1;
         elapsed[pass] = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - started).count());
@@ -1819,16 +2480,184 @@ int main(int argc, char** argv) try {
                                    reinterpret_cast<CUdeviceptr>(result.device),
                                    sizeof(route_ids)) == CUDA_SUCCESS,
                   "V4 smoke route download failed");
+        if (sampled >= 0) greedy_token = sampled;
         if (generate) {
           generated[pass / iterations].push_back(greedy_token);
+          if (repeats && pass < iterations)
+            cold_hidden.push_back(hidden_hash(session.output(0)));
           token = greedy_token;
+          if (pass + 1 == elapsed.size())
+            warm_loop_end = std::chrono::steady_clock::now();
         } else if (scalar_prefill && !state_only) {
           generated[pass / iterations].push_back(greedy_token);
         }
       }
-      require(!(generate || scalar_prefill) || generated[0] == generated[1],
-              "V4 repeated generation/prefill changed");
       if (generate || scalar_prefill) nvtxRangePop();
+      const auto print_tokens = [](const std::string& label,
+                                   const std::vector<std::int64_t>& tokens) {
+        std::cerr << label;
+        for (std::size_t index = 0; index < tokens.size(); ++index)
+          std::cerr << (index ? "," : "") << tokens[index];
+        std::cerr << std::endl;
+      };
+      const bool warm_changed = (generate || scalar_prefill) &&
+                                generated[0] != generated[1];
+      if (warm_changed) {
+        print_tokens("V4 cold generated_tokens=", generated[0]);
+        print_tokens("V4 warm generated_tokens=", generated[1]);
+      }
+      // One untimed greedy generation from the seed token in the current
+      // session: tokens, final-hidden hashes and decode time (steps 1..N-1).
+      struct Pass {
+        std::vector<std::int64_t> tokens;
+        std::vector<std::uint64_t> hidden;
+        std::uint64_t decode_ns{};
+      };
+      const auto run_pass = [&](bool hashes) {
+        Pass pass;
+        pass.tokens.reserve(iterations);
+        token = seed_token;
+        for (std::size_t step = 0; step < iterations; ++step) {
+          const auto token_port = session.input(0);
+          require(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(token_port.device),
+                               &token, sizeof(token)) == CUDA_SUCCESS &&
+                      cuCtxSynchronize() == CUDA_SUCCESS,
+                  "V4 repeat token upload failed");
+          const auto started = std::chrono::steady_clock::now();
+          session.run(1);
+          require(cuCtxSynchronize() == CUDA_SUCCESS,
+                  "V4 repeat synchronization failed");
+          const std::int64_t sampled = draw(session);
+          if (step)
+            pass.decode_ns += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - started).count());
+          const auto result = session.output(2);
+          require(cuMemcpyDtoH(&greedy_token,
+                               reinterpret_cast<CUdeviceptr>(result.device),
+                               sizeof(greedy_token)) == CUDA_SUCCESS,
+                  "V4 repeat greedy-token download failed");
+          if (sampled >= 0) greedy_token = sampled;
+          pass.tokens.push_back(greedy_token);
+          if (hashes) pass.hidden.push_back(hidden_hash(session.output(0)));
+          token = greedy_token;
+        }
+        return pass;
+      };
+      // Destroy (close) the old session before opening its replacement. A/B
+      // variant bit 6 (64) runs the reopened session without the device graph.
+      const auto reopen_session = [&](int variant = -1) {
+        { auto retired = std::move(session); }
+        session = runtime->open_session();
+        if (std::getenv("MIRAGE_V4_DEVICE_GRAPH") && (variant < 0 || (variant & 64) == 0))
+          session.prepare_device_graph();
+      };
+      std::size_t repeat_mismatches = 0, hidden_mismatches = 0;
+      std::vector<std::size_t> first_hidden_step(iterations, 0);
+      const bool reopen = std::getenv("MIRAGE_V4_GENERATE_REOPEN") != nullptr;
+      for (std::size_t repeat = 0; repeat < repeats; ++repeat) {
+        if (reopen) reopen_session();
+        else session.reset();
+        const auto pass = run_pass(true);
+        if (pass.tokens != generated[0] && ++repeat_mismatches <= 4)
+          print_tokens("V4 repeat " + std::to_string(repeat) +
+                           " generated_tokens=", pass.tokens);
+        for (std::size_t step = 0; step < iterations; ++step) {
+          if (pass.hidden[step] == cold_hidden[step]) continue;
+          ++hidden_mismatches;
+          ++first_hidden_step[step];
+          break;
+        }
+      }
+      if (repeats) {
+        std::cout << "v4_generate_repeats=" << repeats
+                  << " reopen=" << reopen
+                  << " repeat_mismatches=" << repeat_mismatches
+                  << " hidden_mismatches=" << hidden_mismatches
+                  << " first_hidden_step=";
+        for (std::size_t step = 0; step < iterations; ++step)
+          std::cout << (step ? "," : "") << first_hidden_step[step];
+        std::cout << std::endl;
+      }
+      // In-process A/B of bit-exact execution variants on this one loaded
+      // model: MIRAGE_V4_AB_VARIANTS=m1,m2,... are Plugin variant-override
+      // masks (graph_glue.cu, bits 0-5, 7 and 8) plus bit 6 = no device graph,
+      // MIRAGE_V4_AB_ROUNDS=N (default 3). Each round
+      // reopens the session and re-captures the graph once per variant, runs
+      // one warm-up and one timed generation, and requires the cold tokens.
+      std::vector<int> variants;
+      std::size_t ab_rounds = 3, ab_mismatches = 0;
+      if (const char* text = std::getenv("MIRAGE_V4_AB_VARIANTS"); generate && text) {
+        std::string_view list(text);
+        while (!list.empty()) {
+          const auto comma = list.find(',');
+          const auto item = list.substr(0, comma);
+          int value{};
+          const auto parsed = std::from_chars(item.data(), item.data() + item.size(), value);
+          require(parsed.ec == std::errc{} && parsed.ptr == item.data() + item.size() &&
+                      value >= 0 && value < 524288,
+                  "V4 A/B variant list differs");
+          variants.push_back(value);
+          list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
+        }
+        if (const char* rounds = std::getenv("MIRAGE_V4_AB_ROUNDS")) {
+          const std::string_view value(rounds);
+          const auto parsed = std::from_chars(value.data(), value.data() + value.size(), ab_rounds);
+          require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+                      ab_rounds != 0 && ab_rounds <= 100,
+                  "V4 A/B round count differs");
+        }
+      }
+      std::vector<std::vector<double>> ab_tok_s(variants.size());
+      // Per variant: passes whose tokens / any final-hidden hash differ from
+      // the cold pass (both passes of every round are checked).
+      std::vector<std::size_t> ab_token_bad(variants.size()), ab_hidden_bad(variants.size());
+      const auto check_pass = [&](std::size_t index, const Pass& pass) {
+        if (pass.tokens != generated[0]) {
+          ++ab_token_bad[index];
+          if (++ab_mismatches <= 4)
+            print_tokens("V4 A/B variant " + std::to_string(variants[index]) +
+                             " generated_tokens=", pass.tokens);
+        }
+        if (pass.hidden != cold_hidden) ++ab_hidden_bad[index];
+      };
+      if (!variants.empty() && cold_hidden.empty())
+        throw std::runtime_error("V4 A/B needs MIRAGE_V4_GENERATE_REPEATS >= 1");
+      for (std::size_t round = 0; round < (variants.empty() ? 0 : ab_rounds); ++round) {
+        for (std::size_t index = 0; index < variants.size(); ++index) {
+          mirage_deepseek_v4_set_variant_override(variants[index] & ~64);
+          reopen_session(variants[index]);
+          check_pass(index, run_pass(true));  // untimed warm-up after capture
+          session.reset();
+          const auto pass = run_pass(true);
+          check_pass(index, pass);
+          ab_tok_s[index].push_back(
+              iterations > 1 ? (iterations - 1) * 1.0e9 / pass.decode_ns : 0.0);
+        }
+      }
+      mirage_deepseek_v4_set_variant_override(-1);
+      for (std::size_t index = 0; index < variants.size(); ++index) {
+        auto sorted = ab_tok_s[index];
+        std::sort(sorted.begin(), sorted.end());
+        std::cout << "v4_ab variant=" << variants[index] << " rounds=" << ab_rounds
+                  << " median_tok_s=" << sorted[sorted.size() / 2]
+                  << " token_mismatch_passes=" << ab_token_bad[index]
+                  << " hidden_mismatch_passes=" << ab_hidden_bad[index] << " tok_s=";
+        for (std::size_t round = 0; round < ab_tok_s[index].size(); ++round)
+          std::cout << (round ? "," : "") << ab_tok_s[index][round];
+        std::cout << std::endl;
+      }
+      std::size_t ab_hidden_total = 0;
+      for (const auto count : ab_hidden_bad) ab_hidden_total += count;
+      require(ab_mismatches == 0 && ab_hidden_total == 0,
+              "V4 A/B variants changed the generation");
+      // M7b: MIRAGE_V4_SAMPLER_BENCH=N times the sampler's exchanges and draws
+      // on the last logits (both ranks run the same sequence).
+      if (sampler && std::getenv("MIRAGE_V4_SAMPLER_BENCH"))
+        sampler->bench(session.output(1), sample_settings, std::cout);
+      require(!warm_changed, "V4 repeated generation/prefill changed");
+      require(repeat_mismatches == 0 && hidden_mismatches == 0,
+              "V4 stress repeats changed the generation");
     }
 #ifdef MIRAGE_V4_USE_NCCL
     if (spmd) {
@@ -1859,6 +2688,12 @@ int main(int argc, char** argv) try {
                 << " warm_decode_tok_s="
                 << (iterations == 1 ? 0.0 :
                     (iterations - 1) * 1.0e9 / warm_decode_ns);
+      if (iterations > 1) {
+        const auto loop_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            warm_loop_end - warm_loop_start).count();
+        std::cout << " warm_loop_ms=" << loop_ns / 1.0e6
+                  << " warm_loop_tok_s=" << (iterations - 1) * 1.0e9 / loop_ns;
+      }
     } else if (scalar_prefill) {
       std::uint64_t cold_ns{}, warm_ns{};
       for (std::size_t index = 0; index < iterations; ++index) {
@@ -1879,6 +2714,12 @@ int main(int argc, char** argv) try {
               << " faults=" << warm.faults
               << " filesystem_bytes=" << warm.filesystem_bytes
               << " ready_pages=" << warm.ready_pages;
+    if (sampler)
+      std::cout << " sample=" << sample_settings.temperature << ',' << sample_settings.top_p
+                << ',' << sample_settings.top_k << ',' << sample_settings.seed
+                << " sampler_draws=" << sampler->draws()
+                << " sampler_mean_us=" << sampler->mean_us()
+                << " sampler_paths=" << sampler->paths();
     if (generate) {
       std::cout << " generated_tokens=";
       for (std::size_t index = 0; index < generated[1].size(); ++index)
@@ -1892,7 +2733,30 @@ int main(int argc, char** argv) try {
           std::cout << (index ? "," : "") << route_ids[index];
       }
     }
-    std::cout << '\n';
+    std::cout << std::endl;
+    return 0;
+  }
+  if (session_mode) {
+#ifdef MIRAGE_V4_USE_NCCL
+    const auto proof = run_session_service(
+        *runtime, cluster_config.get(), spmd_rank, prefill_arena.get(),
+        spmd_collective ? spmd_all_gather_fp32 : nullptr, spmd_collective.get());
+#else
+    const auto proof = run_session_service(*runtime, cluster_config.get(), spmd_rank,
+                                           prefill_arena.get());
+#endif
+#ifdef MIRAGE_V4_USE_NCCL
+    if (spmd) spmd->finish(proof);
+#else
+    static_cast<void>(proof);
+#endif
+    if (cluster) cluster->finish();
+    const auto retired = runtime->snapshot();
+    std::cerr << "V4 session service closed: steps=" << proof
+              << " failed_steps=" << retired.failed_steps << std::endl;
+    require(retired.active_sessions == 0, "V4 session service did not retire its session");
+    runtime.reset();
+    cluster.reset();
     return 0;
   }
   if (service_mode) {
@@ -1914,22 +2778,73 @@ int main(int argc, char** argv) try {
             "V4 FFN ModelSession ports differ");
     if (std::getenv("MIRAGE_V4_DEVICE_GRAPH"))
       session.prepare_device_graph();
+    require(!long_steps || spmd_rank >= 0,
+            "V4 long-position gate runs the SPMD layer Oracle");
+    const std::size_t replay_steps = long_steps ? long_steps : expected.size();
     for (int pass = 0; pass < 2; ++pass) {
       if (pass) session.reset();
-      for (std::size_t position = 0; position < expected.size(); ++position) {
+      std::size_t next_checkpoint = 0;
+      for (std::size_t position = 0; position < replay_steps; ++position) {
         try {
         const auto hidden_port = session.input(0);
         const auto token_port = session.input(1);
-        const auto& step = expected[position];
+        const bool checked = !long_steps || (next_checkpoint < checkpoints.size() &&
+                                             checkpoints[next_checkpoint] == position);
+        const auto& step = long_steps ? expected[checked ? next_checkpoint : 0]
+                                      : expected[position];
+        if (long_steps && checked) ++next_checkpoint;
         require(hidden_port.device && hidden_port.bytes == step.hidden.size() &&
                     token_port.device && token_port.bytes == step.token.size(),
                 "V4 FFN input descriptors differ");
         require(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(hidden_port.device),
                              step.hidden.data(), step.hidden.size()) == CUDA_SUCCESS &&
                     cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(token_port.device),
-                                 step.token.data(), step.token.size()) == CUDA_SUCCESS,
+                                 step.token.data(), step.token.size()) == CUDA_SUCCESS &&
+                    cuCtxSynchronize() == CUDA_SUCCESS,
                 "V4 FFN input upload failed");
         session.run(1);
+        if (long_steps) {
+          require(session.snapshot().position == position + 1,
+                  "V4 long-position ModelSession position differs");
+          if (!checked) continue;
+          // Official Attention-side traces only (see the checkpoints note).
+          const auto bytes = step.sparse_q.size() / 2;
+          const auto offset = static_cast<std::size_t>(spmd_rank) * bytes;
+          require(step.sparse_q.size() == 64 * 512 * 2 &&
+                      step.sparse_output.size() == 64 * 512 * 2,
+                  "V4 long-position Attention trace shape differs");
+          compare_trace(sparse_q_trace.value + offset,
+              std::vector<char>(step.sparse_q.begin() + offset,
+                                step.sparse_q.begin() + offset + bytes),
+              "long-position sparse Q", 0.0F, 1);
+          compare_trace(sparse_kv_trace.value, step.sparse_kv,
+                        "long-position sparse KV rows", 0.0F, 1);
+          compare_trace(sparse_indices_trace.value, step.sparse_indices,
+                        "long-position sparse indices");
+          compare_trace(sparse_output_trace.value + offset,
+              std::vector<char>(step.sparse_output.begin() + offset,
+                                step.sparse_output.begin() + offset + bytes),
+              "long-position sparse output", 0.0F, 1);
+          if (!step.compressor_kv_tail.empty()) {
+            compare_trace(compressor_kv_tail_trace.value, step.compressor_kv_tail,
+                          "long-position compressor KV tail", 1.25e-7F);
+            compare_trace(compressor_score_tail_trace.value, step.compressor_score_tail,
+                          "long-position compressor score tail", 1.25e-7F);
+            compare_trace(compressed_kv_trace.value, step.compressed_kv,
+                          "long-position compressed KV");
+            if (!step.indexer_kv_tail.empty()) {
+              compare_trace(indexer_kv_tail_trace.value, step.indexer_kv_tail,
+                            "long-position indexer KV tail", 1.25e-7F);
+              compare_trace(indexer_score_tail_trace.value, step.indexer_score_tail,
+                            "long-position indexer score tail", 1.25e-7F);
+              compare_trace(indexer_kv_trace.value, step.indexer_kv,
+                            "long-position indexer KV");
+            }
+          }
+          std::cout << "long-position checkpoint " << position << " pass " << pass
+                    << " matched" << std::endl;
+          continue;
+        }
         compare(session.output(2), step.ids, mirage::ScalarType::int32,
                 {1, 6}, 0, "ModelRuntime route IDs");
         if (full_layer) {
@@ -1999,8 +2914,12 @@ int main(int argc, char** argv) try {
           compare_trace(indexer_kv_trace.value, step.indexer_kv,
                         "ModelRuntime indexer KV");
         }
-        compare(session.output(1), step.routed, mirage::ScalarType::fp32,
-                {1, 4096}, 0, "ModelRuntime routed output");
+        if (session.output(1).dtype == mirage::ScalarType::bf16)
+          compare(session.output(1), narrow_exact_bf16(step.routed, "routed reference"),
+                  mirage::ScalarType::bf16, {1, 4096}, 0, "ModelRuntime routed output");
+        else
+          compare(session.output(1), step.routed, mirage::ScalarType::fp32,
+                  {1, 4096}, 0, "ModelRuntime routed output");
         compare(session.output(0), step.final, mirage::ScalarType::bf16,
                 full_layer ? std::initializer_list<std::int64_t>{1, 4, 4096}
                            : std::initializer_list<std::int64_t>{1, 4096},
@@ -2027,12 +2946,17 @@ int main(int argc, char** argv) try {
                 warm.pinned_pages == 0 && warm.filesystem_reads == 0 &&
                 warm.filesystem_bytes == 0 && warm.acquisitions == 0 &&
                 warm.faults == 0 && snapshot.active_sessions == 0 &&
-                snapshot.successful_steps == 2 * expected.size() &&
+                snapshot.successful_steps ==
+                    2 * (long_steps ? long_steps : expected.size()) &&
                 snapshot.failed_steps == 0,
             "V4 SPMD FFN Oracle runtime counters differ");
     runtime->shutdown();
     std::cout << "V4 SPMD packed TP " << (full_layer ? "layer" : "FFN")
-              << ": zero-I/O sequential numeric gate passed\n";
+              << (long_steps ? ": long-position Attention gate passed ("
+                                   + std::to_string(checkpoints.size()) + " checkpoints over "
+                                   + std::to_string(long_steps) + " positions)"
+                             : std::string(": zero-I/O sequential numeric gate passed"))
+              << std::endl;
     return 0;
   }
 #endif
@@ -2099,7 +3023,8 @@ int main(int argc, char** argv) try {
       ? "V4 dual-node ModelRuntime: sequential numeric gate passed\n"
       : full_layer
       ? "V4 ModelRuntime window layer: cold fault + warm hit, sequential numeric gate passed\n"
-      : "V4 ModelRuntime FFN: cold fault + warm hit, three outputs bit-exact\n");
+      : "V4 ModelRuntime FFN: cold fault + warm hit, three outputs bit-exact\n")
+            << std::flush;
   return 0;
 } catch (const std::exception& error) {
   std::cerr << "V4 ModelRuntime FFN gate failed: " << error.what() << '\n';

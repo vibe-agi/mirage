@@ -1,19 +1,15 @@
 #pragma once
 
-#include "mirage/arena.hpp"
 #include "mirage/device_page_table.hpp"
 #include "mirage/package_runtime.hpp"
-#include "io_engine.hpp"
+#include "expert_store.hpp"
 #include "package_catalog.hpp"
 
-#include <atomic>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <semaphore>
 #include <string>
 #include <vector>
 
@@ -54,33 +50,9 @@ struct ValidatedRoutedNodeV1 {
   RoutedDomainDescriptorV1 domain{};
 };
 
-struct DemandContext {
-  bool in_use{false};
-  std::size_t count{0};
-  std::vector<LeasedExpert> entries;
-  // Page index -> one entry in this Demand's generation-bearing Lease Set.
-  // Allocated once at activation so routed launch validation is O(routes)
-  // without heap work on the online path.
-  std::vector<std::size_t> entry_by_page;
-  // Scratch page index -> LeaseToken index used only while completing acquire.
-  // It removes the former O(original demand * unique leases) scan.
-  std::vector<std::size_t> lease_by_page;
-  // Scratch epochs for linear same-token duplicate detection at launch.
-  std::vector<std::uint64_t> route_seen_epoch;
-  std::uint64_t route_epoch{0};
-  std::vector<LeaseToken> leases;
-  std::vector<LoadingReservation> reservations;
-  std::vector<std::size_t> pages;
-  std::vector<std::size_t> original_pages;
-  std::vector<FaultTicket> faults;
-  std::vector<ReadRequest> reads;
-  std::vector<ReadCompletion> completions;
-  std::vector<FaultReadMetric> read_metrics;
-  std::size_t lease_count{0};
-  std::size_t read_count{0};
-  std::uint64_t io_elapsed_ns{0};
-};
-
+// CUDA side of one PackageRuntime: the pinned, device-mapped host Arena and its
+// device alias, the device Page Table, legacy per-demand workspaces and the
+// routed Plugin context. The Expert store owns all residency, I/O and pins.
 struct RuntimeState {
   explicit RuntimeState(PackageCatalog input_catalog);
   ~RuntimeState();
@@ -88,34 +60,26 @@ struct RuntimeState {
   RuntimeState(const RuntimeState&) = delete;
   RuntimeState& operator=(const RuntimeState&) = delete;
 
+  [[nodiscard]] std::size_t slots() const noexcept {
+    return catalog.settings.arena_slots + catalog.settings.stream_slots;
+  }
+  void release_arena() noexcept;
+
   PackageCatalog catalog;
-  std::unique_ptr<ExpertArena> arena_metadata;
-  void* arena{nullptr};
+  void* arena{nullptr};             // slot 0; aligned to the Package's block alignment
+  void* arena_allocation{nullptr};  // write-combined Arena: its cudaHostAlloc base
   void* device_arena{nullptr};
   void* device_arena_allocation{nullptr};
   DevicePageEntry* device_pages{nullptr};
   void* workspaces{nullptr};
   void* routed_kernel_context{nullptr};
-  std::unique_ptr<IoEngine> io_engine;
-  std::vector<DemandContext> demands;
+  std::unique_ptr<ExpertStore> store;
   std::vector<ValidatedRoutedNodeV1> validated_routed_nodes;
   bool routed_validation_sealed{false};
   mutable std::mutex routed_validation_mutex;
-  mutable std::mutex demand_mutex;
-  // Exclusive batch ownership, not a mutex held while a ready callback runs.
-  std::binary_semaphore io_batch{1};
-  std::condition_variable page_changed;
-  bool shutting_down{false};
-  bool arena_registered{false};
+  bool arena_registered{false};  // cached Arena: posix_memalign + cudaHostRegister
   bool fixed_files{false};
   bool fixed_buffers{false};
-  std::size_t activation_prewarm_reads{0};
-  std::uint64_t activation_prewarm_ns{0};
-  std::atomic<std::uint64_t> acquisitions{0};
-  std::atomic<std::uint64_t> coalesced_faults{0};
-  std::atomic<std::uint64_t> filesystem_reads{0};
-  std::atomic<std::uint64_t> filesystem_bytes{0};
-  std::atomic<std::uint64_t> last_io_elapsed_ns{0};
 };
 
 }  // namespace mirage::detail

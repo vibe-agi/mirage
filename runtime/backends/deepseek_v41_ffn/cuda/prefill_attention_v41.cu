@@ -1,0 +1,702 @@
+// Layer entry of the V4.1 prefill attention side (module V5): one TP rank,
+// one span of M rows (prefill_v41.hpp). Composes the M-row launchers of
+// prefill_*_v41.cu; every step names the C1 decode operation it reproduces
+// (src/plugin.cpp launch_resident, tokens == 1).
+#include "prefill_common_v41.cuh"
+#include "prefill_internal_v41.hpp"
+
+#include "deepseek_v41_ffn_csa2.hpp"
+#include "deepseek_v41_ffn_glue.hpp"
+#include "deepseek_v41_ffn_index_q.hpp"
+#include "deepseek_v41_ffn_kv.hpp"
+#include "deepseek_v41_ffn_mhc.hpp"
+#include "deepseek_v41_ffn_q_a.hpp"
+#include "deepseek_v41_ffn_q_b.hpp"
+#include "deepseek_v41_ffn_quant_compressed_kv_inplace.hpp"
+#include "deepseek_v41_ffn_quant_hidden.hpp"
+#include "deepseek_v41_ffn_quant_index_k_inplace.hpp"
+#include "deepseek_v41_ffn_quant_kv_inplace.hpp"
+#include "deepseek_v41_ffn_quant_o_lora.hpp"
+#include "deepseek_v41_ffn_quant_q_lora.hpp"
+#include "deepseek_v41_ffn_wo_b.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+
+namespace mirage_v41_prefill {
+namespace e = mirage::backends::deepseek_v41_ffn::embedded;
+
+// ------------------------------------------------------------ cubin launchers
+cudaError_t act_quant(CUfunction function, const void* input, void* output, void* scale, int groups, int rows,
+                      cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  CUdeviceptr in = reinterpret_cast<CUdeviceptr>(input), out = reinterpret_cast<CUdeviceptr>(output),
+              s = reinterpret_cast<CUdeviceptr>(scale);
+  int m = rows;
+  std::array<void*, 4> arguments{&s, &in, &out, &m};
+  return cuLaunchKernel(function, static_cast<unsigned>((rows + 31) / 32), static_cast<unsigned>(groups), 1, 128, 1,
+                        1, 2048, reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
+             ? cudaSuccess
+             : cudaErrorLaunchFailure;
+}
+
+cudaError_t fp8_gemm(CUfunction function, const void* a, const void* b, void* c, const void* a_scale,
+                     const void* b_scale, int tiles, int rows, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  CUdeviceptr pa = reinterpret_cast<CUdeviceptr>(a), pb = reinterpret_cast<CUdeviceptr>(b),
+              pc = reinterpret_cast<CUdeviceptr>(c), sa = reinterpret_cast<CUdeviceptr>(a_scale),
+              sb = reinterpret_cast<CUdeviceptr>(b_scale);
+  int m = rows;
+  std::array<void*, 6> arguments{&pa, &pb, &pc, &sa, &sb, &m};
+  return cuLaunchKernel(function, static_cast<unsigned>(tiles), static_cast<unsigned>((rows + 31) / 32), 1, 128, 1,
+                        1, 10240, reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
+             ? cudaSuccess
+             : cudaErrorLaunchFailure;
+}
+
+cudaError_t hc_pre(const MirageV41Prefill& k, const void* hc, const float* pre, void* out, int rows,
+                   cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  CUdeviceptr in = reinterpret_cast<CUdeviceptr>(hc), p = reinterpret_cast<CUdeviceptr>(pre),
+              o = reinterpret_cast<CUdeviceptr>(out);
+  std::array<void*, 3> arguments{&in, &p, &o};
+  return cuLaunchKernel(k.hc_pre, 20, static_cast<unsigned>(rows), 1, 256, 1, 1, 0,
+                        reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
+             ? cudaSuccess
+             : cudaErrorLaunchFailure;
+}
+
+cudaError_t rmsnorm(const MirageV41Prefill& k, const void* in, const void* weight, void* out, int elements,
+                    int rows, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  CUdeviceptr pi = reinterpret_cast<CUdeviceptr>(in), pw = reinterpret_cast<CUdeviceptr>(weight),
+              po = reinterpret_cast<CUdeviceptr>(out);
+  int n = elements;
+  std::array<void*, 4> arguments{&pi, &pw, &po, &n};
+  // The decode's tokens == 1 geometry: one CTA of 512 x 1 threads per row.
+  return cuLaunchKernel(k.rmsnorm, static_cast<unsigned>(rows), 1, 1, 512, 1, 1, 0,
+                        reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
+             ? cudaSuccess
+             : cudaErrorLaunchFailure;
+}
+
+// ------------------------------------------------------------------- RoPE twins
+namespace {
+
+// glue deepseek_v41_rope (table) / deepseek_v41_base_rope (Table = false) per pair.
+template <bool Table>
+__device__ __forceinline__ void rotate_pair(float real, float imag, int pair, int position, const float* table,
+                                            bool inverse, unsigned short& out_re, unsigned short& out_im) {
+  float cosine, sine;
+  if constexpr (Table) {
+    cosine = table[(static_cast<std::size_t>(position) * 32 + pair) * 2];
+    sine = table[(static_cast<std::size_t>(position) * 32 + pair) * 2 + 1];
+  } else {
+    const float frequency = 1.0F / powf(10000.0F, static_cast<float>(pair) / 32.0F);
+    const float phase = __fmul_rn(static_cast<float>(position), frequency);
+    sincosf(phase, &sine, &cosine);
+  }
+  if (inverse) sine = -sine;
+  out_re = bf16_bits(fmaf(real, cosine, __fmul_rn(-imag, sine)));
+  out_im = bf16_bits(fmaf(imag, cosine, __fmul_rn(real, sine)));
+}
+
+// One thread per 8-element vector of a head; grid.y = row. Copy mode visits
+// all 64 vectors of each head, in-place mode the 8 RoPE vectors (dims 448..511).
+template <bool Table>
+__global__ void rope_kernel(const __nv_bfloat16* in, long long ld_in, long long chunk_in, __nv_bfloat16* out,
+                            long long ld_out, long long chunk_out, int heads, const float* table, int p0, int step,
+                            int inverse, int copy_all) {
+  const int per_head = copy_all ? 64 : 8;
+  const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (index >= heads * per_head) return;
+  const int row = static_cast<int>(blockIdx.y);
+  const int head = index / per_head;
+  const int vector = copy_all ? index % per_head : 56 + index % per_head;
+  const std::size_t in_offset = static_cast<std::size_t>(head / 16) * chunk_in +
+                                static_cast<std::size_t>(row) * ld_in + (head % 16) * 512 + vector * 8;
+  const std::size_t out_offset = static_cast<std::size_t>(head / 16) * chunk_out +
+                                 static_cast<std::size_t>(row) * ld_out + (head % 16) * 512 + vector * 8;
+  uint4 v = *reinterpret_cast<const uint4*>(in + in_offset);
+  if (vector >= 56) {
+    const int position = p0 + row * step;
+    unsigned words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int pair = (vector - 56) * 4 + i;
+      unsigned short re, im;
+      rotate_pair<Table>(bf_lo(words[i]), bf_hi(words[i]), pair, position, table, inverse != 0, re, im);
+      words[i] = static_cast<unsigned>(re) | (static_cast<unsigned>(im) << 16);
+    }
+    v = make_uint4(words[0], words[1], words[2], words[3]);
+  }
+  *reinterpret_cast<uint4*>(out + out_offset) = v;
+}
+
+// glue deepseek_v41_index_rope: dims 64..127 of heads of 128.
+__global__ void index_rope_kernel(__nv_bfloat16* values, int heads, const float* table, int p0, int step) {
+  const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (index >= heads * 32) return;
+  const int row = static_cast<int>(blockIdx.y);
+  const int head = index / 32, pair = index % 32;
+  const int position = p0 + row * step;
+  const std::size_t offset = static_cast<std::size_t>(row) * heads * 128 + head * 128 + 64 + pair * 2;
+  const float real = __bfloat162float(values[offset]);
+  const float imag = __bfloat162float(values[offset + 1]);
+  const float cosine = table[(static_cast<std::size_t>(position) * 32 + pair) * 2];
+  const float sine = table[(static_cast<std::size_t>(position) * 32 + pair) * 2 + 1];
+  values[offset] = __float2bfloat16_rn(fmaf(real, cosine, __fmul_rn(-imag, sine)));
+  values[offset + 1] = __float2bfloat16_rn(fmaf(imag, cosine, __fmul_rn(real, sine)));
+}
+
+__global__ void copy_rows(const uint4* __restrict__ in, uint4* __restrict__ out, long long count) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) out[i] = in[i];
+}
+
+}  // namespace
+
+cudaError_t rope_rows(const void* in, long long ld_in, long long chunk_in, void* out, long long ld_out,
+                      long long chunk_out, int heads, const float* table, int p0, int step, int rows, bool inverse,
+                      cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  const bool copy_all = in != out || ld_in != ld_out || chunk_in != chunk_out;
+  const int threads = heads * (copy_all ? 64 : 8);
+  const dim3 grid(static_cast<unsigned>((threads + 255) / 256), static_cast<unsigned>(rows));
+  if (table != nullptr)
+    rope_kernel<true><<<grid, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(in), ld_in, chunk_in,
+                                                 static_cast<__nv_bfloat16*>(out), ld_out, chunk_out, heads, table, p0,
+                                                 step, inverse ? 1 : 0, copy_all ? 1 : 0);
+  else
+    rope_kernel<false><<<grid, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(in), ld_in, chunk_in,
+                                                  static_cast<__nv_bfloat16*>(out), ld_out, chunk_out, heads, table,
+                                                  p0, step, inverse ? 1 : 0, copy_all ? 1 : 0);
+  return cudaGetLastError();
+}
+
+cudaError_t index_rope_rows(void* values, int heads, const float* table, int p0, int step, int rows,
+                            cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  const dim3 grid(static_cast<unsigned>((heads * 32 + 255) / 256), static_cast<unsigned>(rows));
+  index_rope_kernel<<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), heads, table, p0, step);
+  return cudaGetLastError();
+}
+
+namespace {
+
+// ------------------------------------------------------------- layer geometry
+struct LayerKind {
+  int ratio;             // 0 window, 2, 1
+  bool kv_source, index_source, candidate_source, uses_candidates;
+};
+LayerKind layer_kind(int layer) {
+  LayerKind kind{};
+  kind.ratio = layer < 2 ? 0 : layer < 20 ? 2 : 1;
+  kind.kv_source = layer == 2 || layer == 8 || layer == 14 || layer == 20;
+  kind.index_source = kind.kv_source || layer == 24 || layer == 28 || layer == 32 || layer == 36;
+  kind.candidate_source = layer == 20;
+  kind.uses_candidates = layer == 24 || layer == 28 || layer == 32 || layer == 36;
+  return kind;
+}
+
+// Workspace carve (256-byte aligned regions; sizes for up to `rows` rows).
+struct Layout {
+  std::size_t x, x_fp8, x_scale, mhc, attn_pre, attn_post, attn_comb, kv_scale, window, q_a, q_fp8, q_scale, q, qc,
+      index_q, index_scale, weights, compressor, compressor_scale, indices, o_lora, o_fp8, o_scale, partial, scores,
+      counts, block_counts, candidate_scratch, topk_scratch, gemm, total;
+};
+std::size_t align256(std::size_t v) { return (v + 255) & ~std::size_t{255}; }
+Layout layout(int layer, int rows) {
+  const LayerKind kind = layer_kind(layer);
+  const auto r = static_cast<std::size_t>(rows);
+  Layout l{};
+  std::size_t at = 0;
+  auto take = [&](std::size_t bytes) {
+    const std::size_t offset = at;
+    at = align256(at + bytes);
+    return offset;
+  };
+  l.x = take(r * 5120 * 2);              // later: attention output (bf16 [rows][5120])
+  l.x_fp8 = take(r * 5120);
+  l.x_scale = take(r * 160);
+  l.mhc = take(mhc_scratch_floats(rows) * 4);
+  l.attn_pre = take(r * 4 * 4);
+  l.attn_post = take(r * 4 * 4);
+  l.attn_comb = take(r * 16 * 4);
+  l.kv_scale = take(r * 16);
+  l.window = take((128 + r) * 1024);
+  l.q_a = take(r * 1280 * 2);
+  l.q_fp8 = take(r * 1280);
+  l.q_scale = take(r * 40);
+  l.q = take(r * 16384 * 2);             // later: chunk-major attention output o
+  l.qc = take(r * 16384 * 2);            // later: WO-B partial fp32
+  // Index q / scales / weights of both halves for the rows one rank owns (S5).
+  const auto owned = static_cast<std::size_t>(indexer_owned_rows(rows));
+  l.index_q = kind.index_source ? take(2 * owned * 2048 * 2) : at;
+  l.index_scale = kind.index_source ? take(2 * owned * 16 * 4) : at;
+  l.weights = kind.index_source ? take(2 * owned * 16 * 2) : at;
+  l.compressor = kind.kv_source && kind.ratio == 2 ? take(r * 2 * 512 * 4) : at;
+  l.compressor_scale = kind.kv_source ? take(r * 32) : at;
+  l.indices = take(sparse_scratch_bytes(rows));
+  l.o_lora = take(r * 4096 * 2);
+  l.o_fp8 = take(r * 4096);
+  l.o_scale = take(r * 128);
+  l.partial = take(r * 5120 * 2);
+  l.scores = kind.index_source ? take(indexer_scores_bytes(rows)) : at;  // then the lists gather staging
+  l.counts = kind.index_source ? take(owned * 4) : at;
+  l.block_counts = kind.index_source ? take(owned * 4) : at;
+  l.candidate_scratch = kind.candidate_source ? take(kMirageV41CandidateScratchBytes) : at;
+  l.topk_scratch = kind.index_source ? take(kMirageV41TopkScratchBytes) : at;
+  l.gemm = take(fp8_gemm_scratch_bytes(rows, 5120));  // the largest K (q_a / kv)
+  l.total = at;
+  return l;
+}
+
+// ---- rollback journal of a verify span (prefill_v41.hpp)
+struct JournalLayout {
+  std::size_t ring, kv, index, tails, projections, total;
+  int compressed;  // compressed rows the span can complete
+};
+__host__ __device__ inline JournalLayout journal_layout(int ratio, bool kv_source, int rows) {
+  auto align = [](std::size_t v) { return (v + 255) & ~std::size_t{255}; };
+  JournalLayout j{};
+  const auto r = static_cast<std::size_t>(rows);
+  j.compressed = kv_source ? (ratio == 2 ? rows / 2 + 1 : rows) : 0;
+  const bool tails = kv_source && ratio == 2;
+  j.ring = 0;
+  j.kv = align(r * 1024);
+  j.index = align(j.kv + static_cast<std::size_t>(j.compressed) * 1024);
+  j.tails = align(j.index + static_cast<std::size_t>(j.compressed) * 256);
+  j.projections = align(j.tails + (tails ? 2 * 2 * 512 * 4 : 0));
+  j.total = align(j.projections + (tails ? r * 2 * 512 * 4 : 0));
+  return j;
+}
+struct JournalArgs {
+  int ratio, p0, rows, accepted;  // accepted: restore only
+  bool kv_source;
+  uint4* ring;                    // bf16 [128][512]
+  uint4* kv;                      // bf16 [capacity][512]
+  uint4* index;                   // bf16 [capacity][128]
+  float* kv_tail;
+  float* score_tail;
+  unsigned char* journal;
+};
+// Compressed rows the span completes: [first, first + count).
+__host__ __device__ inline void journal_compressed(const JournalArgs& a, int* first, int* count) {
+  if (a.ratio == 2) {
+    *first = a.p0 / 2;
+    *count = (a.p0 + a.rows) / 2 - *first;
+  } else {
+    *first = a.p0;
+    *count = a.rows;
+  }
+}
+// One CTA per ring row, per compressed row, and one for the tails; save copies
+// state -> journal, restore journal -> state for what rows >= accepted wrote.
+template <bool kRestore>
+__global__ void __launch_bounds__(256) journal_kernel(JournalArgs a) {
+  const JournalLayout l = journal_layout(a.ratio, a.kv_source, a.rows);
+  const int b = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
+  auto copy = [&](uint4* state, uint4* saved, int vectors) {
+    for (int v = t; v < vectors; v += 256) {
+      if (kRestore) state[v] = saved[v];
+      else saved[v] = state[v];
+    }
+  };
+  if (b < a.rows) {  // ring slot of span row b
+    if (kRestore && b < a.accepted) return;
+    copy(a.ring + static_cast<std::size_t>((a.p0 + b) % 128) * 64,
+         reinterpret_cast<uint4*>(a.journal + l.ring) + static_cast<std::size_t>(b) * 64, 64);
+    return;
+  }
+  if (b < a.rows + l.compressed) {  // compressed row first + i (KV sources)
+    int first = 0, count = 0;
+    journal_compressed(a, &first, &count);
+    const int i = b - a.rows, j = first + i;
+    if (i >= count) return;
+    const int written_at = (j + 1) * a.ratio - 1;  // the position that completes row j
+    if (kRestore && written_at < a.p0 + a.accepted) return;
+    copy(a.kv + static_cast<std::size_t>(j) * 64, reinterpret_cast<uint4*>(a.journal + l.kv) + static_cast<std::size_t>(i) * 64,
+         64);
+    copy(a.index + static_cast<std::size_t>(j) * 16,
+         reinterpret_cast<uint4*>(a.journal + l.index) + static_cast<std::size_t>(i) * 16, 16);
+    return;
+  }
+  if (!(a.kv_source && a.ratio == 2)) return;
+  // Ratio-2 tails: slot s = the projections of the latest position with parity s.
+  auto* pre = reinterpret_cast<float*>(a.journal + l.tails);  // kv [2][512], score [2][512]
+  if (!kRestore) {
+    for (int e = t; e < 1024; e += 256) {
+      pre[e] = a.kv_tail[e];
+      pre[1024 + e] = a.score_tail[e];
+    }
+    return;
+  }
+  const auto* projections = reinterpret_cast<const float*>(a.journal + l.projections);  // kv [rows][512], score
+  const int last = a.p0 + a.accepted - 1;
+  for (int e = t; e < 1024; e += 256) {
+    const int slot = e / 512, column = e % 512;
+    const int q = ((last % 2) + 2) % 2 == slot ? last : last - 1;
+    if (q >= a.p0) {
+      a.kv_tail[e] = projections[static_cast<std::size_t>(q - a.p0) * 512 + column];
+      a.score_tail[e] = projections[static_cast<std::size_t>(a.rows + q - a.p0) * 512 + column];
+    } else {
+      a.kv_tail[e] = pre[e];
+      a.score_tail[e] = pre[1024 + e];
+    }
+  }
+}
+JournalArgs journal_args(const MirageV41PrefillAttentionV1& a, const LayerKind& kind) {
+  JournalArgs j{};
+  j.ratio = kind.ratio;
+  j.p0 = a.position;
+  j.rows = a.rows;
+  j.kv_source = kind.kv_source;
+  j.ring = static_cast<uint4*>(a.window);
+  j.kv = static_cast<uint4*>(a.kv_cache);
+  j.index = static_cast<uint4*>(a.index_cache);
+  j.kv_tail = a.kv_tail;
+  j.score_tail = a.score_tail;
+  j.journal = static_cast<unsigned char*>(a.journal);
+  return j;
+}
+bool journal_valid(const MirageV41PrefillAttentionV1& a, const LayerKind& kind) {
+  if (a.journal == nullptr || a.rows <= 0 || a.rows > kMirageV41JournalMaxRows || a.window == nullptr ||
+      (reinterpret_cast<std::uintptr_t>(a.journal) & 255) != 0 ||
+      a.journal_bytes < journal_layout(kind.ratio, kind.kv_source, a.rows).total)
+    return false;
+  if (kind.kv_source && (a.kv_cache == nullptr || a.index_cache == nullptr)) return false;
+  return !(kind.kv_source && kind.ratio == 2 && (a.kv_tail == nullptr || a.score_tail == nullptr));
+}
+cudaError_t launch_journal(const JournalArgs& j, bool restore, cudaStream_t stream) {
+  const unsigned blocks = static_cast<unsigned>(j.rows + journal_layout(j.ratio, j.kv_source, j.rows).compressed + 1);
+  if (restore) journal_kernel<true><<<blocks, 256, 0, stream>>>(j);
+  else journal_kernel<false><<<blocks, 256, 0, stream>>>(j);
+  return cudaGetLastError();
+}
+
+__global__ void commit_ring(const uint4* __restrict__ combined, uint4* __restrict__ ring, int p0, int first_row,
+                            int rows) {
+  // Slot s <- the newest span row r in [first_row, rows) with (p0 + r) % 128 == s.
+  const int vector = static_cast<int>(threadIdx.x);  // 64 x 16 B per row
+  const int slot = static_cast<int>(blockIdx.x);
+  const int last = p0 + rows - 1;
+  const int position = last - ((last - slot) % 128 + 128) % 128;
+  if (position < p0 + first_row) return;
+  ring[static_cast<std::size_t>(slot) * 64 + vector] =
+      combined[static_cast<std::size_t>(128 + position - p0) * 64 + vector];
+}
+
+}  // namespace
+}  // namespace mirage_v41_prefill
+
+using namespace mirage_v41_prefill;
+
+extern "C" {
+
+MirageV41Prefill* mirage_v41_prefill_create(const char** reason) {
+  auto fail = [reason](const char* why) -> MirageV41Prefill* {
+    if (reason != nullptr) *reason = why;
+    return nullptr;
+  };
+  if (reason != nullptr) *reason = nullptr;
+  auto p = std::make_unique<MirageV41Prefill>();
+  if (cuCtxGetCurrent(&p->context) != CUDA_SUCCESS || p->context == nullptr) return fail("no current CUDA context");
+  auto load = [](CUmodule& module, const unsigned char* image, const char* name, CUfunction& function,
+                 unsigned shared) {
+    if (module == nullptr && cuModuleLoadData(&module, image) != CUDA_SUCCESS) return false;
+    return cuModuleGetFunction(&function, module, name) == CUDA_SUCCESS && cuFuncLoad(function) == CUDA_SUCCESS &&
+           (shared == 0 || cuFuncSetAttribute(function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                              static_cast<int>(shared)) == CUDA_SUCCESS);
+  };
+  // Spans launch the glue, Sinkhorn and quant cubins; the fp8_gemm and CSA2
+  // cubins are loaded for the gates that compare the twins with them.
+  const bool ok =
+      load(p->glue, e::glue_cubin, "deepseek_v41_hc_pre", p->hc_pre, 0) &&
+      load(p->glue, e::glue_cubin, "deepseek_v41_rmsnorm", p->rmsnorm, 0) &&
+      load(p->mhc, e::mhc_cubin, "hc_split_sinkhorn_kernel__kernel", p->mhc_split, 0) &&
+      load(p->quant_hidden, e::quant_hidden_cubin, "act_quant_kernel__kernel", p->act_hidden, 2048) &&
+      load(p->quant_q_lora, e::quant_q_lora_cubin, "act_quant_kernel__kernel", p->act_q_lora, 2048) &&
+      load(p->quant_o_lora, e::quant_o_lora_cubin, "act_quant_kernel__kernel", p->act_o_lora, 2048) &&
+      load(p->quant_kv, e::quant_kv_inplace_cubin, "act_quant_kernel__kernel", p->act_kv_inplace, 2048) &&
+      load(p->quant_compressed, e::quant_compressed_kv_inplace_cubin, "fp4_quant_kernel__kernel",
+           p->fp4_compressed, 2048) &&
+      load(p->quant_index, e::quant_index_k_inplace_cubin, "fp4_quant_kernel__kernel", p->fp4_index, 2048) &&
+      load(p->q_a, e::q_a_cubin, "fp8_gemm_kernel__kernel", p->gemm_q_a, 10240) &&
+      load(p->q_b, e::q_b_cubin, "fp8_gemm_kernel__kernel", p->gemm_q_b, 10240) &&
+      load(p->kv, e::kv_cubin, "fp8_gemm_kernel__kernel", p->gemm_kv, 10240) &&
+      load(p->wo_b, e::wo_b_cubin, "fp8_gemm_kernel__kernel", p->gemm_wo_b, 10240) &&
+      load(p->index_q, e::index_q_cubin, "fp8_gemm_kernel__kernel", p->gemm_index_q, 10240) &&
+      load(p->csa2, e::csa2_cubin, "sparse_attn_kernel__kernel", p->sparse, 86016);
+  if (!ok) {
+    mirage_v41_prefill_destroy(p.release());
+    return fail("V4.1 prefill module load failed");
+  }
+  return p.release();
+}
+
+void mirage_v41_prefill_destroy(MirageV41Prefill* prefill) {
+  if (prefill == nullptr) return;
+  for (CUmodule module : {prefill->glue, prefill->mhc, prefill->quant_hidden, prefill->quant_q_lora,
+                          prefill->quant_o_lora, prefill->quant_kv, prefill->quant_compressed, prefill->quant_index,
+                          prefill->q_a, prefill->q_b, prefill->kv, prefill->wo_b, prefill->index_q, prefill->csa2})
+    if (module != nullptr) cuModuleUnload(module);
+  delete prefill;
+}
+
+cudaError_t mirage_v41_prefill_final_rows(const MirageV41Prefill* prefill, const void* hc, const float* pre_mix,
+                                          const void* norm_weight, void* out, int w, cudaStream_t stream) {
+  if (prefill == nullptr || hc == nullptr || pre_mix == nullptr || norm_weight == nullptr || out == nullptr || w <= 0)
+    return cudaErrorInvalidValue;
+  const cudaError_t status = hc_pre(*prefill, hc, pre_mix, out, w, stream);
+  return status != cudaSuccess ? status : rmsnorm(*prefill, out, norm_weight, out, 5120, w, stream);
+}
+
+unsigned long long mirage_v41_prefill_journal_bytes(int layer, int max_rows) {
+  if (layer < 0 || layer >= 40 || max_rows <= 0 || max_rows > kMirageV41JournalMaxRows) return 0;
+  const LayerKind kind = layer_kind(layer);
+  return journal_layout(kind.ratio, kind.kv_source, max_rows).total;
+}
+
+cudaError_t mirage_v41_prefill_journal_restore(const MirageV41PrefillAttentionV1* a, int accepted,
+                                               cudaStream_t stream) {
+  if (a == nullptr || a->layer < 0 || a->layer >= 40 || accepted < 0 || accepted > a->rows || a->position < 0)
+    return cudaErrorInvalidValue;
+  const LayerKind kind = layer_kind(a->layer);
+  if (!journal_valid(*a, kind)) return cudaErrorInvalidValue;
+  JournalArgs j = journal_args(*a, kind);
+  j.accepted = accepted;
+  return launch_journal(j, true, stream);
+}
+
+unsigned long long mirage_v41_prefill_attention_workspace(int layer, int max_rows) {
+  if (layer < 0 || layer >= 40 || max_rows <= 0) return 0;
+  return layout(layer, max_rows).total;
+}
+
+cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const MirageV41PrefillAttentionV1* a,
+                                         cudaStream_t stream) {
+  if (prefill == nullptr || a == nullptr || a->layer < 0 || a->layer >= 40 || a->rows <= 0 || a->position < 0 ||
+      a->project_rows < 0 || a->window_end < a->project_rows || a->window_end > a->rows ||
+      (a->project_rows != 0 && a->layer != 20) || a->hc == nullptr || a->pre == nullptr ||
+      a->workspace == nullptr)
+    return cudaErrorInvalidValue;
+  // TP2: both hooks and rank 0 or 1; world 1: neither hook, rank 0.
+  if ((a->all_reduce == nullptr) != (a->all_gather == nullptr) || a->rank < 0 ||
+      a->rank > (a->all_gather != nullptr ? 1 : 0))
+    return cudaErrorInvalidValue;
+  const MirageV41Prefill& k = *prefill;
+  const LayerKind kind = layer_kind(a->layer);
+  const Layout l = layout(a->layer, a->rows);
+  if (a->workspace_bytes < l.total) return cudaErrorInvalidValue;
+  const int M = a->rows, P = a->project_rows, W = a->window_end, F = M - W;
+  const int p0 = a->position, pf = p0 + W;  // first full row's position
+  if (kind.ratio != 0 && (a->kv_cache == nullptr || (p0 + M) / kind.ratio > a->capacity)) return cudaErrorInvalidValue;
+  if (kind.index_source && F > 0 && a->lists == nullptr) return cudaErrorInvalidValue;
+  if (kind.ratio != 0 && !kind.index_source && F > 0 && a->lists == nullptr) return cudaErrorInvalidValue;
+  if ((kind.candidate_source || kind.uses_candidates) && F > 0 && a->candidates == nullptr)
+    return cudaErrorInvalidValue;
+  if (F > 0 && (a->ffn_input == nullptr || a->ffn_post == nullptr || a->ffn_comb == nullptr))
+    return cudaErrorInvalidValue;
+  if (kind.index_source && F > 0 &&
+      (a->indexer == nullptr || a->indexer->scores == nullptr || a->indexer->index_topk == nullptr ||
+       a->indexer->index_topk_scratch_bytes == nullptr || a->index_wq_b == nullptr ||
+       a->index_wq_b_scale == nullptr || a->weights_proj == nullptr ||
+       (kind.uses_candidates && a->indexer->scores_candidates == nullptr) ||
+       (kind.candidate_source &&
+        (a->indexer->candidate_blocks == nullptr || a->indexer->candidate_scratch_bytes == nullptr))))
+    return cudaErrorInvalidValue;
+  auto* base = static_cast<unsigned char*>(a->workspace);
+  auto* x = reinterpret_cast<__nv_bfloat16*>(base + l.x);
+  auto* x_fp8 = base + l.x_fp8;
+  auto* x_scale = base + l.x_scale;
+  auto* mhc = reinterpret_cast<float*>(base + l.mhc);
+  auto* attn_pre = reinterpret_cast<float*>(base + l.attn_pre);
+  auto* attn_post = reinterpret_cast<float*>(base + l.attn_post);
+  auto* attn_comb = reinterpret_cast<float*>(base + l.attn_comb);
+  auto* kv_scale = base + l.kv_scale;
+  // The span's window rows: the ring's rows (the queries' windows reach back
+  // before the span), then the span rows' window KV.
+  auto* combined = reinterpret_cast<__nv_bfloat16*>(base + l.window);
+  auto* q_a = reinterpret_cast<__nv_bfloat16*>(base + l.q_a);
+  auto* q_fp8 = base + l.q_fp8;
+  auto* q_scale = base + l.q_scale;
+  auto* q = reinterpret_cast<__nv_bfloat16*>(base + l.q);
+  auto* qc = reinterpret_cast<__nv_bfloat16*>(base + l.qc);
+  auto* o = q;                                                // chunk-major sparse output
+  auto* partial32 = reinterpret_cast<float*>(base + l.qc);  // after the sparse attention
+  void* gemm_scratch = base + l.gemm;
+  auto* attention_out = x;                                   // after the Indexer weights
+  auto* hc = static_cast<__nv_bfloat16*>(a->hc);
+  const auto* rope = kind.ratio == 0 ? nullptr : a->rope;
+  cudaError_t status = cudaSuccess;
+// A failing step names itself on stderr (integration diagnostics; no cost otherwise).
+#define V5_TRY(expr)                                                                                  \
+  do {                                                                                                \
+    if ((status = (expr)) != cudaSuccess) {                                                           \
+      std::fprintf(stderr, "mirage_v41_prefill_attention(layer %d): %s: %s\n", a->layer, #expr,      \
+                   cudaGetErrorString(status));                                                       \
+      return status;                                                                                  \
+    }                                                                                                 \
+  } while (0)
+
+  // (0) Verify spans: save the state bytes this span overwrites.
+  if (a->journal != nullptr) {
+    if (!journal_valid(*a, kind)) return cudaErrorInvalidValue;
+    V5_TRY(launch_journal(journal_args(*a, kind), false, stream));
+  }
+  // (1) Attention mHC of the full rows (launch_mhc: pre -> the FFN hc_pre, post/comb -> hc_post).
+  V5_TRY(mhc_mixes(k, hc + static_cast<std::size_t>(W) * 20480, a->hc_attn_fn, a->hc_attn_scale, a->hc_attn_base,
+                   mhc, attn_pre, attn_post, attn_comb, F, stream));
+  // (2) x = attn_norm(hc_pre(hc, pre)) for every row (glue hc_pre + rmsnorm).
+  V5_TRY(hc_pre(k, hc, a->pre, x, M, stream));
+  V5_TRY(rmsnorm(k, x, a->attn_norm, x, 5120, M, stream));
+  // (3) act_quant of the rows with window KV or queries (quant_hidden).
+  V5_TRY(act_quant(k.act_hidden, x + static_cast<std::size_t>(P) * 5120, x_fp8 + static_cast<std::size_t>(P) * 5120,
+                   x_scale + static_cast<std::size_t>(P) * 160, 160, M - P, stream));
+  // (4) Window KV of rows [P, M): kv GEMM (twin of the kv cubin), kv_norm, RoPE, quant_kv_inplace;
+  //     the ring's previous rows first (the queries' window reaches back).
+  copy_rows<<<static_cast<unsigned>((128 * 64 + 255) / 256), 256, 0, stream>>>(
+      static_cast<const uint4*>(a->window), reinterpret_cast<uint4*>(combined), 128 * 64);
+  V5_TRY(cudaGetLastError());
+  __nv_bfloat16* window_rows = combined + static_cast<std::size_t>(128 + P) * 512;
+  V5_TRY(fp8_gemm_rows(x_fp8 + static_cast<std::size_t>(P) * 5120, x_scale + static_cast<std::size_t>(P) * 160,
+                       a->wkv, a->wkv_scale, window_rows, 512, 512, 0, M - P, 512, 5120, gemm_scratch, stream));
+  V5_TRY(rmsnorm(k, window_rows, a->kv_norm, window_rows, 512, M - P, stream));
+  V5_TRY(rope_rows(window_rows, 512, 0, window_rows, 512, 0, 1, rope, p0 + P, 1, M - P, false, stream));
+  V5_TRY(act_quant(k.act_kv_inplace, window_rows, window_rows, kv_scale, 16, M - P, stream));
+  // (5) Compressor + index keys of every span row (KV sources).
+  if (kind.kv_source) {
+    CompressorArgs c{};
+    c.ratio = kind.ratio;
+    c.p0 = p0;
+    c.rows = M;
+    c.x = x;
+    c.wkv = a->compressor_wkv;
+    c.wgate = a->compressor_wgate;
+    c.norm = a->compressor_norm;
+    c.wk = a->index_wk;
+    c.k_norm = a->index_k_norm;
+    c.rope = a->rope;
+    c.kv_cache = a->kv_cache;
+    c.index_cache = a->index_cache;
+    c.kv_tail = a->kv_tail;
+    c.score_tail = a->score_tail;
+    c.scratch = reinterpret_cast<float*>(base + l.compressor);
+    c.scales = base + l.compressor_scale;
+    if (a->journal != nullptr && kind.ratio == 2)
+      c.journal_projections = reinterpret_cast<float*>(static_cast<unsigned char*>(a->journal) +
+                                                       journal_layout(2, true, M).projections);
+    V5_TRY(compressor(k, c, stream));
+  }
+  // (6) Queries of the full rows: q_a, q_norm, quant_q_lora, q_b, RoPE (-> chunk-major).
+  if (F > 0) {
+    V5_TRY(fp8_gemm_rows(x_fp8 + static_cast<std::size_t>(W) * 5120, x_scale + static_cast<std::size_t>(W) * 160,
+                         a->wq_a, a->wq_a_scale, q_a, 1280, 1280, 0, F, 1280, 5120, gemm_scratch, stream));
+    V5_TRY(rmsnorm(k, q_a, a->q_norm, q_a, 1280, F, stream));
+    V5_TRY(act_quant(k.act_q_lora, q_a, q_fp8, q_scale, 40, F, stream));
+    // WQ-B straight into the chunk-major layout of the sparse attention
+    // ([2][F][16 heads][512]), then the query RoPE in place.
+    V5_TRY(fp8_gemm_rows(q_fp8, q_scale, a->wq_b, a->wq_b_scale, qc, 8192, 8192, static_cast<long long>(F) * 8192, F,
+                         16384, 1280, gemm_scratch, stream));
+    V5_TRY(rope_rows(qc, 8192, static_cast<long long>(F) * 8192, qc, 8192, static_cast<long long>(F) * 8192, 32, rope,
+                     pf, 1, F, false, stream));
+  }
+  // (7) Indexer (index sources): lists of the full rows (+ layer-20 candidates).
+  int* lists = a->lists != nullptr ? a->lists + static_cast<std::size_t>(W) * 512 : nullptr;
+  int* candidates = a->candidates != nullptr ? a->candidates + static_cast<std::size_t>(W) * 2048 : nullptr;
+  if (kind.index_source && F > 0) {
+    IndexerArgs ia{};
+    ia.ops = a->indexer;
+    ia.ratio = kind.ratio;
+    ia.candidate_source = kind.candidate_source;
+    ia.uses_candidates = kind.uses_candidates;
+    ia.p0 = pf;
+    ia.rows = F;
+    ia.rank = a->rank;
+    ia.x = x + static_cast<std::size_t>(W) * 5120;
+    ia.q_fp8 = q_fp8;
+    ia.q_scale = q_scale;
+    ia.index_wq_b = a->index_wq_b;
+    ia.index_wq_b_scale = a->index_wq_b_scale;
+    ia.weights_proj = a->weights_proj;
+    ia.rope = a->rope;
+    ia.keys = a->index_cache;
+    ia.lists = lists;
+    ia.candidates = candidates;
+    ia.owned = indexer_owned_rows(M);
+    ia.index_q = base + l.index_q;
+    ia.index_scale = base + l.index_scale;
+    ia.weights = base + l.weights;
+    ia.scores = base + l.scores;
+    ia.counts = reinterpret_cast<int*>(base + l.counts);
+    ia.block_counts = reinterpret_cast<int*>(base + l.block_counts);
+    ia.candidate_scratch = kind.candidate_source ? base + l.candidate_scratch : nullptr;
+    ia.topk_scratch = base + l.topk_scratch;
+    ia.gemm_scratch = gemm_scratch;
+    ia.all_gather = a->all_gather;
+    ia.collective = a->collective;
+    V5_TRY(indexer(k, ia, stream));
+  }
+  if (F > 0) {
+    // (8) Sparse attention (twin of the CSA2 cubin) over the window + compressed lists.
+    SparseArgs s{};
+    s.p0 = pf;
+    s.rows = F;
+    s.window_position0 = p0;
+    s.ratio = kind.ratio;
+    s.window = combined;
+    s.kv_cache = a->kv_cache;
+    s.capacity = a->capacity;
+    s.lists = kind.ratio != 0 ? lists : nullptr;
+    s.q = qc;
+    s.sink = a->attn_sink;
+    s.out = o;
+    s.indices = reinterpret_cast<int*>(base + l.indices);
+    V5_TRY(sparse_attention(k, s, stream));
+    // (9) Inverse RoPE of the output, WO-A, WO-B, FP32 all-reduce, bf16.
+    V5_TRY(rope_rows(o, 8192, static_cast<long long>(F) * 8192, o, 8192, static_cast<long long>(F) * 8192, 32, rope,
+                     pf, 1, F, true, stream));
+    WoArgs w{};
+    w.rows = F;
+    w.o = o;
+    w.wo_a = a->wo_a;
+    w.wo_a_scale = a->wo_a_scale;
+    w.wo_b = a->wo_b;
+    w.wo_b_scale = a->wo_b_scale;
+    w.o_lora = base + l.o_lora;
+    w.o_fp8 = base + l.o_fp8;
+    w.o_scale = base + l.o_scale;
+    w.partial = base + l.partial;
+    w.partial32 = partial32;
+    w.gemm_scratch = gemm_scratch;
+    w.out = attention_out;
+    w.all_reduce = a->all_reduce;
+    w.collective = a->collective;
+    V5_TRY(wo(k, w, stream));
+    // (10) hc_post into the HC stream (in place), then the FFN-side mHC:
+    //      next pre / post / comb, ffn_input = ffn_norm(hc_pre(residual, attention pre)).
+    __nv_bfloat16* full_hc = hc + static_cast<std::size_t>(W) * 20480;
+    V5_TRY(hc_post_inplace(attention_out, full_hc, attn_post, attn_comb, F, stream));
+    V5_TRY(mhc_mixes(k, full_hc, a->hc_ffn_fn, a->hc_ffn_scale, a->hc_ffn_base, mhc,
+                     a->pre + static_cast<std::size_t>(W) * 4, a->ffn_post + static_cast<std::size_t>(W) * 4,
+                     a->ffn_comb + static_cast<std::size_t>(W) * 16, F, stream));
+    auto* ffn_input = static_cast<__nv_bfloat16*>(a->ffn_input) + static_cast<std::size_t>(W) * 5120;
+    V5_TRY(hc_pre(k, full_hc, attn_pre, ffn_input, F, stream));
+    V5_TRY(rmsnorm(k, ffn_input, a->ffn_norm, ffn_input, 5120, F, stream));
+    if (a->ffn_fp8 != nullptr && a->ffn_scale != nullptr)
+      V5_TRY(act_quant(k.act_hidden, ffn_input, static_cast<unsigned char*>(a->ffn_fp8) + static_cast<std::size_t>(W) * 5120,
+                       static_cast<unsigned char*>(a->ffn_scale) + static_cast<std::size_t>(W) * 160, 160, F, stream));
+  }
+  // (11) Ring commit: each slot takes the newest span row with window KV.
+  commit_ring<<<128, 64, 0, stream>>>(reinterpret_cast<const uint4*>(combined), static_cast<uint4*>(a->window), p0, P,
+                                      M);
+  V5_TRY(cudaGetLastError());
+#undef V5_TRY
+  return cudaSuccess;
+}
+
+}  // extern "C"

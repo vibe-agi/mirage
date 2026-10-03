@@ -111,7 +111,7 @@ add_custom_command(
   OUTPUT "${glue_cubin}"
   COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/cuda/glue.cu"
     -cubin -o "${glue_cubin}" --std=c++20 -O3 -arch=sm_121
-  DEPENDS cuda/glue.cu
+  DEPENDS cuda/glue.cu cuda/pdl_v41.cuh
   VERBATIM)
 set(glue_header "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_glue.hpp")
 add_custom_command(
@@ -121,7 +121,7 @@ add_custom_command(
     -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/cuda/glue.cu
     -DSYMBOL_PREFIX=glue
     -DNAMESPACE=mirage::backends::deepseek_v41_ffn::embedded
-    -DEXPECTED_SHA256=7b27f3de25d722965adbfc79a155a58dd6b42fce962c9b450749ef94808f1053
+    -DEXPECTED_SHA256=1ce80665aab623d5fd951ea018077b4c65820e8fe0f62b0c1e46a995d3b5fed0
     -P "${embed_script}"
   DEPENDS "${glue_cubin}" cuda/glue.cu "${embed_script}"
   VERBATIM)
@@ -148,16 +148,132 @@ add_custom_command(
   VERBATIM)
 list(APPEND generated_headers "${glue_c16_header}")
 
-add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp ${generated_headers})
+# Parallel Router (cuda/router_top6.cuh): torch's CUDA topk(6, sorted=True)
+# selection and order (V1's rule; tests/v41_router_top6_test.cu), the admitted
+# glue kernel's scores / weights arithmetic. Separate cubin so the admitted glue
+# identity is kept; pinned to the mirage-build-env:20260914 build (two
+# independent builds agree).
+set(MIRAGE_V41_ROUTER_TOP6_CUBIN_SHA256
+    "7bdb0bb54ffba42cd76978d9aa7180ada7457d6e829251c281606f2c3aeab8e2" CACHE STRING
+    "Expected SHA-256 of the source-built parallel V4.1 Router cubin")
+set(router_top6_cubin "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_router_top6.cubin")
+add_custom_command(
+  OUTPUT "${router_top6_cubin}"
+  COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/cuda/router_top6.cu"
+    -cubin -o "${router_top6_cubin}" --std=c++20 -O3 -arch=sm_121
+  DEPENDS cuda/router_top6.cu cuda/router_top6.cuh cuda/pdl_v41.cuh
+  VERBATIM)
+set(router_top6_pin)
+if(MIRAGE_V41_ROUTER_TOP6_CUBIN_SHA256)
+  set(router_top6_pin "-DEXPECTED_SHA256=${MIRAGE_V41_ROUTER_TOP6_CUBIN_SHA256}")
+else()
+  message(WARNING "V4.1 parallel Router cubin is built from source without a SHA pin")
+endif()
+set(router_top6_header "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_router_top6.hpp")
+add_custom_command(
+  OUTPUT "${router_top6_header}"
+  COMMAND ${CMAKE_COMMAND}
+    -DINPUT=${router_top6_cubin} -DOUTPUT=${router_top6_header}
+    -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/cuda/router_top6.cu
+    -DSYMBOL_PREFIX=router_top6
+    -DNAMESPACE=mirage::backends::deepseek_v41_ffn::embedded
+    ${router_top6_pin}
+    -P "${embed_script}"
+  DEPENDS "${router_top6_cubin}" cuda/router_top6.cu "${embed_script}"
+  VERBATIM)
+list(APPEND generated_headers "${router_top6_header}")
+
+# Rank-local TP2 half of the embedding glue (cuda/tp2_local.cu, gated against
+# the admitted central kernel by tests/v41_tp2_local_test.cu). Separate cubin so
+# the admitted glue identity is kept.
+set(MIRAGE_V41_TP2_LOCAL_CUBIN_SHA256
+    "ad9d69cb3bba4144afc2b719cc1da8ef4970f395cc65e488e8d3a66de3f34b0f" CACHE STRING
+    "Expected SHA-256 of the source-built V4.1 rank-local TP2 cubin")
+set(tp2_local_cubin "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_tp2_local.cubin")
+add_custom_command(
+  OUTPUT "${tp2_local_cubin}"
+  COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/cuda/tp2_local.cu"
+    -cubin -o "${tp2_local_cubin}" --std=c++20 -O3 -arch=sm_121
+  DEPENDS cuda/tp2_local.cu cuda/pdl_v41.cuh
+  VERBATIM)
+set(tp2_local_pin)
+if(MIRAGE_V41_TP2_LOCAL_CUBIN_SHA256)
+  set(tp2_local_pin "-DEXPECTED_SHA256=${MIRAGE_V41_TP2_LOCAL_CUBIN_SHA256}")
+else()
+  message(WARNING "V4.1 rank-local TP2 cubin is built from source without a SHA pin")
+endif()
+set(tp2_local_header "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_tp2_local.hpp")
+add_custom_command(
+  OUTPUT "${tp2_local_header}"
+  COMMAND ${CMAKE_COMMAND}
+    -DINPUT=${tp2_local_cubin} -DOUTPUT=${tp2_local_header}
+    -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/cuda/tp2_local.cu
+    -DSYMBOL_PREFIX=tp2_local
+    -DNAMESPACE=mirage::backends::deepseek_v41_ffn::embedded
+    ${tp2_local_pin}
+    -P "${embed_script}"
+  DEPENDS "${tp2_local_cubin}" cuda/tp2_local.cu "${embed_script}"
+  VERBATIM)
+list(APPEND generated_headers "${tp2_local_header}")
+
+# Single-token FP4 routed-expert twin (bit-exact with gemm_up / gemm_down, see
+# cuda/fp4_gemv_m1.cu and tests/v41_fp4_gemv_test.cu); same nvcc flags as glue.
+# MIRAGE_V41_AOT_FP4_GEMM=1 at run time keeps the Plugin on the AOT cubins.
+set(MIRAGE_V41_FP4_GEMV_CUBIN_SHA256
+    "d5186471a1e50f9be63f9df2cf584b3941b712a1c1d2b4d2e1d121fa457e127c" CACHE STRING
+    "Expected SHA-256 of the source-built V4.1 FP4 M=1 twin cubin")
+set(fp4_gemv_cubin "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_fp4_gemv.cubin")
+add_custom_command(
+  OUTPUT "${fp4_gemv_cubin}"
+  COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/cuda/fp4_gemv_m1.cu"
+    -cubin -o "${fp4_gemv_cubin}" --std=c++20 -O3 -arch=sm_121
+  DEPENDS cuda/fp4_gemv_m1.cu cuda/fp4_gemv_m1.cuh cuda/pdl_v41.cuh
+  VERBATIM)
+set(fp4_gemv_pin)
+if(MIRAGE_V41_FP4_GEMV_CUBIN_SHA256)
+  set(fp4_gemv_pin "-DEXPECTED_SHA256=${MIRAGE_V41_FP4_GEMV_CUBIN_SHA256}")
+else()
+  message(WARNING "V4.1 FP4 twin cubin is built from source without a SHA pin")
+endif()
+set(fp4_gemv_header "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_fp4_gemv.hpp")
+add_custom_command(
+  OUTPUT "${fp4_gemv_header}"
+  COMMAND ${CMAKE_COMMAND}
+    -DINPUT=${fp4_gemv_cubin} -DOUTPUT=${fp4_gemv_header}
+    -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/cuda/fp4_gemv_m1.cu
+    -DSYMBOL_PREFIX=fp4_gemv
+    -DNAMESPACE=mirage::backends::deepseek_v41_ffn::embedded
+    ${fp4_gemv_pin}
+    -P "${embed_script}"
+  DEPENDS "${fp4_gemv_cubin}" cuda/fp4_gemv_m1.cu "${embed_script}"
+  VERBATIM)
+list(APPEND generated_headers "${fp4_gemv_header}")
+
+# cuda/fp8_gemv_m1.cu: bit-exact M=1 twin of the fp8_gemm_kernel__kernel
+# cubins above (tests/v41_fp8_gemv_test.cu), used for tokens == 1 unless
+# MIRAGE_V41_AOT_FP8_GEMM is set.
+# Long-context decode (to 1M positions): R-idx Indexer scores of one TP2 rank,
+# layer-20 candidate blocks, top-512 lists, attention lists, the CSA2 twin, the
+# per-rank state layout, the RoPE tables and the per-layer decode helper over
+# the Plan's state. C ABI: include/mirage/backends/deepseek_v41_ffn/
+# {indexer_score_v41,candidates_v41,long_context_v41,sparse_attention_v41,
+# decode_layer_v41}.h; contract and gates: docs/plans/deepseek-v41-long-context.md.
+set(v41_long_context_sources
+  cuda/indexer_score_v41.cu cuda/candidates_v41.cu cuda/long_context_v41.cu
+  cuda/sparse_attention_v41.cu cuda/decode_layer_v41.cu)
+add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
+  cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu ${v41_long_context_sources}
+  ${generated_headers})
 target_compile_features(mirage_deepseek_v41_ffn_plugin PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_ffn_plugin
   PUBLIC include ${CMAKE_CURRENT_SOURCE_DIR}/../../include
-  PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
 target_link_libraries(mirage_deepseek_v41_ffn_plugin
   PUBLIC mirage_kernel_registry
-  PRIVATE CUDA::cuda_driver CUDA::cublas)
+  PRIVATE CUDA::cuda_driver CUDA::cublas CUDA::cudart)
 target_compile_options(mirage_deepseek_v41_ffn_plugin PRIVATE
-  -Wall -Wextra -Wpedantic -Werror)
+  "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Werror>"
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
 
 add_executable(mirage_deepseek_v41_prefill_window_test tests/prefill_window_test.cpp)
 target_compile_features(mirage_deepseek_v41_prefill_window_test PRIVATE cxx_std_20)
@@ -168,6 +284,293 @@ target_compile_options(mirage_deepseek_v41_prefill_window_test PRIVATE
 add_test(NAME mirage_deepseek_v41_prefill_window_test
   COMMAND mirage_deepseek_v41_prefill_window_test)
 
+add_executable(mirage_deepseek_v41_router_top6_test tests/v41_router_top6_test.cu)
+add_dependencies(mirage_deepseek_v41_router_top6_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_router_top6_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_router_top6_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_router_top6_test PRIVATE
+  CUDA::cudart CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_router_top6_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_router_top6_test
+  COMMAND mirage_deepseek_v41_router_top6_test)
+set_tests_properties(mirage_deepseek_v41_router_top6_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 300)
+
+# Decode lookahead Router (MIRAGE_V41_LOOKAHEAD): the real Router byte-identical
+# with it on, lookahead ids equal to ordinary Router launches of L+1 / L+2.
+add_executable(mirage_deepseek_v41_lookahead_test tests/v41_lookahead_test.cu)
+target_compile_features(mirage_deepseek_v41_lookahead_test PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v41_lookahead_test PRIVATE
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+target_compile_options(mirage_deepseek_v41_lookahead_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_lookahead_test COMMAND mirage_deepseek_v41_lookahead_test)
+set_tests_properties(mirage_deepseek_v41_lookahead_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 300)
+
+# Zero-tolerance gate of the M=1 twin against the admitted cubin files (read
+# from the evidence tree, SHA-256 checked); --bench prints L2-cold timings.
+add_executable(mirage_deepseek_v41_fp8_gemv_test tests/v41_fp8_gemv_test.cu)
+target_compile_features(mirage_deepseek_v41_fp8_gemv_test PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v41_fp8_gemv_test PRIVATE
+  mirage_deepseek_v41_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v41_fp8_gemv_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_fp8_gemv_test
+  COMMAND mirage_deepseek_v41_fp8_gemv_test "--evidence=${evidence}")
+set_tests_properties(mirage_deepseek_v41_fp8_gemv_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
+# FP4 twin vs the admitted gemm_up / gemm_down / quant / glue cubins (embedded
+# headers; --cubins=DIR loads extracted cubins instead, SHA-256 checked), plus a
+# routed Plugin A/B with and without MIRAGE_V41_AOT_FP4_GEMM.
+add_executable(mirage_deepseek_v41_fp4_gemv_test
+  tests/v41_fp4_gemv_test.cu cuda/fp4_gemv_m1.cu)
+add_dependencies(mirage_deepseek_v41_fp4_gemv_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_fp4_gemv_test PRIVATE cxx_std_20)
+target_compile_definitions(mirage_deepseek_v41_fp4_gemv_test PRIVATE
+  MIRAGE_V41_FP4_TEST_EMBEDDED)
+target_include_directories(mirage_deepseek_v41_fp4_gemv_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_fp4_gemv_test PRIVATE
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_fp4_gemv_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_fp4_gemv_test
+  COMMAND mirage_deepseek_v41_fp4_gemv_test)
+set_tests_properties(mirage_deepseek_v41_fp4_gemv_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
+# Decode twins (cuda/decode_twins_v41.cu) vs the admitted act_quant cubins
+# (hidden, q_lora, o_lora, swiglu, kv in place) and cuBLAS's PEDANTIC mHC
+# projection: zero tolerance, under programmatic dependent launches.
+add_executable(mirage_deepseek_v41_decode_twins_test tests/v41_decode_twins_test.cu)
+add_dependencies(mirage_deepseek_v41_decode_twins_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_decode_twins_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_decode_twins_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_decode_twins_test PRIVATE
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+target_compile_options(mirage_deepseek_v41_decode_twins_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_decode_twins_test
+  COMMAND mirage_deepseek_v41_decode_twins_test)
+set_tests_properties(mirage_deepseek_v41_decode_twins_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
+# Storage twins (cuda/decode_gemvx_v41.cu: BF16-stored LM head, FP8-stored wo_a) vs the cuBLAS
+# gemvx calls they replace (FP32 LM head GEMM, batch-4 BF16 wo_a GEMM) with the Plugin's handle
+# settings: zero tolerance. --probe prints other gemvx orders' mismatches; --time the speeds.
+add_executable(mirage_deepseek_v41_gemvx_storage_twins_test tests/v41_gemvx_storage_twins_test.cu)
+add_dependencies(mirage_deepseek_v41_gemvx_storage_twins_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_gemvx_storage_twins_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_gemvx_storage_twins_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_gemvx_storage_twins_test PRIVATE
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+target_compile_options(mirage_deepseek_v41_gemvx_storage_twins_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_gemvx_storage_twins_test
+  COMMAND mirage_deepseek_v41_gemvx_storage_twins_test)
+set_tests_properties(mirage_deepseek_v41_gemvx_storage_twins_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 900)
+
+# Rank-local TP2 halves vs the admitted central kernels: embedding (+0 masked
+# vocab halves, BF16 sum), the host emulation of NCCL's two-rank sums, and the
+# split FP32 LM-head GEMM.
+add_executable(mirage_deepseek_v41_tp2_local_test tests/v41_tp2_local_test.cu)
+add_dependencies(mirage_deepseek_v41_tp2_local_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_tp2_local_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_tp2_local_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../modules/tp2_serving")
+target_link_libraries(mirage_deepseek_v41_tp2_local_test PRIVATE
+  CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+target_compile_options(mirage_deepseek_v41_tp2_local_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_tp2_local_test
+  COMMAND mirage_deepseek_v41_tp2_local_test)
+set_tests_properties(mirage_deepseek_v41_tp2_local_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
+# Engram row service (module V9): CPU n-gram hash twin, bounded row cache and
+# io_uring O_DIRECT reads of the official Engram shards (engram_rows.hpp).
+find_package(Threads REQUIRED)
+add_library(mirage_deepseek_v41_engram_rows STATIC src/engram_rows.cpp)
+target_compile_features(mirage_deepseek_v41_engram_rows PUBLIC cxx_std_20)
+target_include_directories(mirage_deepseek_v41_engram_rows PUBLIC include)
+target_link_libraries(mirage_deepseek_v41_engram_rows PUBLIC Threads::Threads)
+target_compile_options(mirage_deepseek_v41_engram_rows PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+# Synthetic O_DIRECT tables in the build directory (needs a filesystem with
+# O_DIRECT, e.g. ext4; not tmpfs on old kernels).
+add_executable(mirage_deepseek_v41_engram_rows_test tests/engram_rows_test.cpp)
+target_link_libraries(mirage_deepseek_v41_engram_rows_test PRIVATE
+  mirage_deepseek_v41_engram_rows)
+target_compile_options(mirage_deepseek_v41_engram_rows_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_engram_rows_test
+  COMMAND mirage_deepseek_v41_engram_rows_test "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(mirage_deepseek_v41_engram_rows_test PROPERTIES TIMEOUT 300)
+
+# Official-data gate: the admitted glue cubin's dequant on service rows vs the
+# official TP2 ParallelEngramEmbedding (fixture: tests/engram_official_fixture.py).
+add_executable(mirage_deepseek_v41_engram_rows_gate tests/engram_rows_gate.cu)
+add_dependencies(mirage_deepseek_v41_engram_rows_gate mirage_deepseek_v41_ffn_plugin)
+target_include_directories(mirage_deepseek_v41_engram_rows_gate PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v41_engram_rows_gate PRIVATE
+  mirage_deepseek_v41_engram_rows nlohmann_json::nlohmann_json OpenSSL::Crypto
+  CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v41_engram_rows_gate PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+set(MIRAGE_V41_ENGRAM_FIXTURE "" CACHE PATH
+    "Output directory of tests/engram_official_fixture.py for the Engram gate")
+set(MIRAGE_V41_ENGRAM_SHARDS "" CACHE STRING
+    "Official layer-1;layer-14 Engram shard paths for the Engram gate")
+if(MIRAGE_V41_ENGRAM_FIXTURE AND MIRAGE_V41_ENGRAM_SHARDS)
+  list(GET MIRAGE_V41_ENGRAM_SHARDS 0 engram_shard0)
+  list(GET MIRAGE_V41_ENGRAM_SHARDS 1 engram_shard1)
+  add_test(NAME mirage_deepseek_v41_engram_rows_gate
+    COMMAND mirage_deepseek_v41_engram_rows_gate
+      "--fixture=${MIRAGE_V41_ENGRAM_FIXTURE}" "--shard0=${engram_shard0}"
+      "--shard1=${engram_shard1}")
+  set_tests_properties(mirage_deepseek_v41_engram_rows_gate PROPERTIES
+    LABELS "cuda;sm121;engram" TIMEOUT 900)
+endif()
+
+# M-row prefill Engram (prefill_engram_v41.h): the C1 decode kernels over M rows
+# (admitted glue / act_quant / wkv cubins, embedded), contract R.
+add_library(mirage_deepseek_v41_prefill_engram STATIC src/prefill_engram_v41.cpp
+  "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_glue.hpp"
+  "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_engram_quant.hpp"
+  "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_engram_wkv.hpp")
+target_compile_features(mirage_deepseek_v41_prefill_engram PUBLIC cxx_std_20)
+target_include_directories(mirage_deepseek_v41_prefill_engram
+  PUBLIC include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v41_prefill_engram
+  PUBLIC CUDA::cudart PRIVATE CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_prefill_engram PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+# Contract-R gate: M-row == M C1 decode steps at M in {1, 17, 256, 4096}, real
+# rows and weights of layers 1 and 14 (same fixture/shards as the rows gate).
+add_executable(mirage_deepseek_v41_prefill_engram_gate tests/prefill_engram_gate.cu)
+target_include_directories(mirage_deepseek_v41_prefill_engram_gate PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v41_prefill_engram_gate PRIVATE
+  mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_engram_rows
+  mirage_deepseek_v41_ffn_plugin nlohmann_json::nlohmann_json CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v41_prefill_engram_gate PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+if(MIRAGE_V41_ENGRAM_FIXTURE AND MIRAGE_V41_ENGRAM_SHARDS)
+  add_test(NAME mirage_deepseek_v41_prefill_engram_gate
+    COMMAND mirage_deepseek_v41_prefill_engram_gate
+      "--fixture=${MIRAGE_V41_ENGRAM_FIXTURE}" "--shard0=${engram_shard0}"
+      "--shard1=${engram_shard1}")
+  set_tests_properties(mirage_deepseek_v41_prefill_engram_gate PROPERTIES
+    LABELS "cuda;sm121;engram" TIMEOUT 900)
+endif()
+
+# IOPS / latency / stall bench on the real shards, optionally under an emulated
+# Expert streaming load (not a test).
+add_executable(mirage_deepseek_v41_engram_rows_bench tests/engram_rows_bench.cpp)
+target_link_libraries(mirage_deepseek_v41_engram_rows_bench PRIVATE
+  mirage_deepseek_v41_engram_rows)
+target_compile_options(mirage_deepseek_v41_engram_rows_bench PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+
+# The same long-context sources as a shared library with a static CUDA runtime
+# for the official-reference hook (ctypes): mirage_v41_indexer_score replaces
+# the Indexer einsum, and runtime/experiments/deepseek_v41/long_context/
+# check_official.py gates every entry against the official torch functions.
+add_library(mirage_deepseek_v41_long_context SHARED ${v41_long_context_sources})
+target_compile_features(mirage_deepseek_v41_long_context PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_long_context
+  PUBLIC include PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+set_target_properties(mirage_deepseek_v41_long_context PROPERTIES
+  CUDA_RUNTIME_LIBRARY Static)
+target_compile_options(mirage_deepseek_v41_long_context PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+
+# Zero-tolerance unit gates: pinned logits vs an independent naive MMA chain
+# and bf16(exact dot) on the FP4 grid, rank partial scores vs the CPU model of
+# the official 16-head order (decode, M-row tiles, candidates), both-ranks
+# fused scores == partial + partial, all-reduce emulation, top-512 / candidate
+# sets vs the torch selection model (multi-CTA, fused and batch paths, tie
+# stress), attention lists, state layout / checkpoint and RoPE row invariance;
+# --negative checks that perturbed reference rules are detected.
+add_executable(mirage_deepseek_v41_long_context_test tests/v41_long_context_test.cu
+  ${v41_long_context_sources})
+target_compile_features(mirage_deepseek_v41_long_context_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_long_context_test PRIVATE
+  include "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_long_context_test PRIVATE CUDA::cudart)
+target_compile_options(mirage_deepseek_v41_long_context_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract=off>")
+add_test(NAME mirage_deepseek_v41_long_context_test
+  COMMAND mirage_deepseek_v41_long_context_test)
+set_tests_properties(mirage_deepseek_v41_long_context_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 900)
+
+# Layer-level gates with the admitted CSA2 sparse_attn cubin (embedded header):
+# slot-order (in)variance of the cubin, the multi-CTA twin
+# (cuda/sparse_attention_v41.cu) == the cubin over a trap matrix, and
+# kernel-level layer oracles for layers 2, 3, 20, 21 and 24 up to p = 1,048,000
+# (Mirage translated state == official concatenation, in top-k sets, lists and
+# attention bytes, cubin and twin; ~5 GB of device memory). --only=bench prints
+# the decode cost per token, --only=prefill the M-row Indexer throughput.
+add_executable(mirage_deepseek_v41_long_context_layer_test
+  tests/v41_long_context_layer_test.cu ${v41_long_context_sources})
+add_dependencies(mirage_deepseek_v41_long_context_layer_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_long_context_layer_test PRIVATE cxx_std_20)
+target_compile_definitions(mirage_deepseek_v41_long_context_layer_test PRIVATE
+  MIRAGE_V41_LC_TEST_EMBEDDED)
+target_include_directories(mirage_deepseek_v41_long_context_layer_test PRIVATE
+  include "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_long_context_layer_test PRIVATE
+  CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v41_long_context_layer_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract=off>")
+add_test(NAME mirage_deepseek_v41_long_context_layer_test
+  COMMAND mirage_deepseek_v41_long_context_layer_test)
+set_tests_properties(mirage_deepseek_v41_long_context_layer_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 900)
+
+# M-row (prefill) FFN side of one TP2/EP2 rank (module V6, cuda/prefill_ffn_v41.cuh):
+# the Router in the decode's cuBLAS n = 1 order (the V4-0731 gemvx twin, Tx = 32)
+# with the decode's top-6 kernel, the W4A8 grouped Expert GEMMs with the admitted
+# per-element chain, the ordered FP32 combine, the FP8 shared Expert and the
+# ffn_finish arithmetic; every row equals the decode FFN of that row. -O3 without
+# fast math, as the glue cubin (the SwiGLU's exp contraction must match).
+add_library(mirage_deepseek_v41_prefill_ffn STATIC cuda/prefill_ffn_v41.cu)
+set_target_properties(mirage_deepseek_v41_prefill_ffn PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(mirage_deepseek_v41_prefill_ffn PUBLIC cxx_std_20)
+target_include_directories(mirage_deepseek_v41_prefill_ffn PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_prefill_ffn PUBLIC CUDA::cudart PRIVATE CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_prefill_ffn PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=-Wall,-Wextra,-Werror>")
+
+# Zero-tolerance gate against the decode path row by row (Router cuBLAS n = 1 +
+# top-6 cubin, owner-subset routed Plugin entry, shared-Expert node, admitted
+# quant / glue cubins); --bench prints the 2K / 8K / 32K-row timings.
+add_executable(mirage_deepseek_v41_prefill_ffn_test tests/v41_prefill_ffn_test.cu)
+add_dependencies(mirage_deepseek_v41_prefill_ffn_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_prefill_ffn_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_prefill_ffn_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v41_prefill_ffn_test PRIVATE mirage_deepseek_v41_prefill_ffn
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+target_compile_options(mirage_deepseek_v41_prefill_ffn_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_prefill_ffn_test COMMAND mirage_deepseek_v41_prefill_ffn_test)
+set_tests_properties(mirage_deepseek_v41_prefill_ffn_test PROPERTIES LABELS "cuda;sm121" TIMEOUT 900)
+
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/LICENSES")
 configure_file("${fp4}/licenses/LICENSE.tilelang"
   "${CMAKE_CURRENT_BINARY_DIR}/LICENSES/TileLang-Apache-2.0.txt" COPYONLY)
+
+# Module V5: prefill attention side (M-row twins of the C1 decode).
+include("${CMAKE_CURRENT_SOURCE_DIR}/prefill_v41.cmake")

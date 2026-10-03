@@ -420,6 +420,7 @@ struct ClusterStore::Impl final {
   std::uint64_t receive_ns{};
   std::uint64_t input_readback_ns{};
   std::uint64_t result_completion_ns{};
+  ClusterDispatchRecord last{};
 
   Impl(const std::filesystem::path& deployment,
        const std::filesystem::path& key_path)
@@ -633,7 +634,8 @@ struct ClusterStore::Impl final {
            "DeepSeek Head route-weight readback failed");
       cuda(cuStreamSynchronize(stream),
            "DeepSeek Head upstream completion failed");
-      input_readback_ns += elapsed(started);
+      const auto readback_ns = elapsed(started);
+      input_readback_ns += readback_ns;
 
       for (auto& owner_routes : routes) {
         for (std::size_t index = 0; index < owner_routes.count; ++index) {
@@ -671,7 +673,8 @@ struct ClusterStore::Impl final {
       started = Clock::now();
       send(*peer, key, request, std::span(outgoing).first(request_bytes),
            deadline, cancelled);
-      send_ns += elapsed(started);
+      const auto request_ns = elapsed(started);
+      send_ns += request_ns;
 
       const auto local_metrics = owner->execute(
           expected_domain.layer, static_cast<std::uint32_t>(tokens), 0,
@@ -680,7 +683,8 @@ struct ClusterStore::Impl final {
       started = Clock::now();
       const auto received =
           receive(*peer, key, incoming, deadline, cancelled);
-      receive_ns += elapsed(started);
+      const auto wait_ns = elapsed(started);
+      receive_ns += wait_ns;
       require(response_matches(request, received, t::MessageKind::result),
               "DeepSeek Worker result identity differs");
       ResultView result{};
@@ -721,7 +725,8 @@ struct ClusterStore::Impl final {
             m::ExpertStoreErrorCode::io_failure,
             "DeepSeek cluster deadline expired during owner add");
       }
-      result_completion_ns += elapsed(started);
+      const auto completion_ns = elapsed(started);
+      result_completion_ns += completion_ns;
 
       auto next_totals = totals;
       next_totals[0].add(local_metrics, routes[0].count, unique[0]);
@@ -735,7 +740,25 @@ struct ClusterStore::Impl final {
         step = {};
         ++completed_steps;
       }
-      dispatch_ns += elapsed(dispatch_begin);
+      const auto total_ns = elapsed(dispatch_begin);
+      dispatch_ns += total_ns;
+      const auto owner_record = [&](const OwnerMetrics& value,
+                                    const std::size_t index) {
+        return OwnerDispatchMetrics{routes[index].count,
+                                    value.filesystem_reads,
+                                    value.filesystem_bytes,
+                                    value.hit_experts,
+                                    value.acquire_ns,
+                                    value.compute_readback_ns};
+      };
+      last = {expected_domain.layer,
+              static_cast<std::uint32_t>(tokens),
+              {owner_record(local_metrics, 0), owner_record(result.metrics, 1)},
+              readback_ns,
+              request_ns,
+              wait_ns,
+              completion_ns,
+              total_ns};
       // ModelRuntime still records/completes this stream before release(slot).
     } catch (...) {
       quarantine();
@@ -881,6 +904,10 @@ std::string ClusterStore::statistics() const {
               {"deployment_sha256", hex(impl_->config.deployment)},
               {"authenticated_close", impl_->finished}}
       .dump();
+}
+
+ClusterDispatchRecord ClusterStore::last_dispatch() const noexcept {
+  return impl_->last;
 }
 
 int run_owner_worker(const std::filesystem::path& activation,

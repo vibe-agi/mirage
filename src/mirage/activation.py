@@ -41,6 +41,9 @@ class ActivationPackage:
 class ActivationArena:
     slots: int
     demand_slots: int
+    # Expert store v2: scan-resistant streaming ring, owner filter [begin, end).
+    stream_slots: int = 0
+    expert_id_range: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,7 @@ class ActivationIo:
     prewarm_blocks: int
     register_files: bool
     register_buffers: str
+    prewarm_profile: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -90,12 +94,13 @@ def _object(
     value: object,
     location: str,
     required: frozenset[str],
+    optional: frozenset[str] = frozenset(),
 ) -> dict[str, object]:
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         raise MirageError(f"Activation Manifest {location} must be an object")
     keys = frozenset(value)
     missing = required - keys
-    unknown = keys - required
+    unknown = keys - required - optional
     if missing:
         raise MirageError(
             f"Activation Manifest {location} is missing: {', '.join(sorted(missing))}"
@@ -134,6 +139,18 @@ def _positive_integer(value: object, location: str, maximum: int) -> int:
     ):
         raise MirageError(f"Activation Manifest {location} is out of range")
     return value
+
+
+def expert_id_range(value: object, location: str) -> tuple[int, int]:
+    """Owner filter [begin, end) of Expert IDs, both within [0, 2**32]."""
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or any(isinstance(item, bool) or not isinstance(item, int) for item in value)
+        or not 0 <= value[0] < value[1] <= 1 << 32
+    ):
+        raise MirageError(f"Activation Manifest {location} must be [begin, end)")
+    return (value[0], value[1])
 
 
 def _local_path(value: object, location: str, base: Path) -> Path:
@@ -230,12 +247,28 @@ def parse_activation_manifest(value: object, *, base: Path) -> ActivationManifes
         )
 
     raw_arena = _object(
-        root["arena"], "arena", frozenset(("slots", "demand_slots"))
+        root["arena"],
+        "arena",
+        frozenset(("slots", "demand_slots")),
+        frozenset(("stream_slots", "expert_id_range")),
     )
+    stream_slots = raw_arena.get("stream_slots", 0)
+    if (
+        isinstance(stream_slots, bool)
+        or not isinstance(stream_slots, int)
+        or not 0 <= stream_slots <= 1 << 20
+    ):
+        raise MirageError("Activation Manifest arena.stream_slots is out of range")
     arena = ActivationArena(
         slots=_positive_integer(raw_arena["slots"], "arena.slots", 1 << 20),
         demand_slots=_positive_integer(
             raw_arena["demand_slots"], "arena.demand_slots", 1 << 10
+        ),
+        stream_slots=stream_slots,
+        expert_id_range=(
+            expert_id_range(raw_arena["expert_id_range"], "arena.expert_id_range")
+            if "expert_id_range" in raw_arena
+            else None
         ),
     )
     raw_io = _object(
@@ -250,6 +283,7 @@ def parse_activation_manifest(value: object, *, base: Path) -> ActivationManifes
                 "register_buffers",
             )
         ),
+        frozenset(("prewarm_profile",)),
     )
     io_mode = _string(raw_io["mode"], "io.mode")
     if io_mode not in IO_MODES:
@@ -280,6 +314,11 @@ def parse_activation_manifest(value: object, *, base: Path) -> ActivationManifes
         prewarm_blocks=prewarm_blocks,
         register_files=register_files,
         register_buffers=register_buffers,
+        prewarm_profile=(
+            _local_path(raw_io["prewarm_profile"], "io.prewarm_profile", base)
+            if "prewarm_profile" in raw_io
+            else None
+        ),
     )
 
     raw_integrity = _object(
@@ -506,9 +545,26 @@ def validate_activation_inputs(
         kernel_ids.add(kernel_id)
         package_identities.append(index_sha256)
 
+    if manifest.arena.expert_id_range is not None:
+        begin, end = manifest.arena.expert_id_range
+        experts = {key for key in experts if begin <= key.expert_id < end}
+        if not experts:
+            raise MirageError("Activation owner filter admits no Expert Block")
     if manifest.arena.slots < 1:
         raise MirageError("Activation Arena has no slots")
-    if manifest.io.queue_depth < min(manifest.arena.slots, len(experts)):
+    if max(manifest.arena.slots, manifest.arena.stream_slots) > len(experts):
+        raise MirageError("Activation Arena has more slots than Expert pages")
+    if manifest.arena.stream_slots:
+        per_layer: dict[int, int] = {}
+        for key in experts:
+            per_layer[key.layer_id] = per_layer.get(key.layer_id, 0) + 1
+        if manifest.arena.stream_slots < max(per_layer.values()):
+            raise MirageError(
+                "stream_slots must hold every admitted Expert of one layer"
+            )
+    if manifest.io.queue_depth < min(
+        manifest.arena.slots + manifest.arena.stream_slots, 1 << 16
+    ):
         raise MirageError("I/O queue depth cannot cover one Arena demand wave")
     return ActivationValidation(
         package_count=len(manifest.packages),

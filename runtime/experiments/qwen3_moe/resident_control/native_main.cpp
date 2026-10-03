@@ -324,6 +324,7 @@ void execute(const std::filesystem::path& activation,const Json& request,Json& r
         const model::PlanSpec& plan,std::size_t index)->std::shared_ptr<model::ExpertStorePort> {
       require(index==0 && !pool,"control requires one complete local Expert pool");
       if(expert_copy_budget){
+        value->wait_prewarm();  // prewarm is asynchronous; placement needs every page
         const auto copy=value->copy_resident_arena_to_device(expert_copy_budget);
         report["expert_copy"]={{"copied_bytes",copy.copied_bytes},{"allocation_bytes",copy.allocation_bytes},
             {"byte_verified",copy.byte_verified},{"extra_allocation_bound",expert_copy_budget},

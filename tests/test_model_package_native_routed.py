@@ -19,6 +19,7 @@ from pathlib import Path
 
 from test_model_package import _buffer, _identity, _node, _write_json
 
+from mirage.errors import MirageError
 from mirage.io_reader import LocalFileIdentity
 from mirage.model_activation import (
     load_model_activation_manifest,
@@ -321,6 +322,20 @@ class NativeRoutedModelPackageTest(unittest.TestCase):
         self.assertTrue(report["platform_resources_retired"])
         self.assertTrue(report["fds_retired"])
         self.assertFalse(report["official_target_numerics_qualified"])
+
+    def test_short_io_queue_is_rejected_before_retained_catalog_admission(self):
+        # A two-slot Arena with queue_depth 1 (the V4.1 io-uring sibling kept
+        # 4096 slots with queue_depth 64): Python and native loader both name
+        # the rule instead of the generic retained Catalog settings failure.
+        with tempfile.TemporaryDirectory(prefix="mirage-routed-short-queue-") as raw:
+            workspace = Path(raw)
+            activation = build_fixture(workspace, sessions=2)
+            value = json.loads(activation.read_bytes())
+            value["io"]["queue_depth"] = 1
+            _write_json(activation, value)
+            with self.assertRaisesRegex(MirageError, "cannot cover one demand wave"):
+                validate_model_activation(load_model_activation_manifest(activation))
+            self.reject(activation, "Model Activation I/O queue depth cannot cover one Arena demand wave")
 
     def test_model_reader_rejects_expert_index_over_512_mib_before_parsing(self):
         with tempfile.TemporaryDirectory(prefix="mirage-expert-index-over-cap-") as raw:

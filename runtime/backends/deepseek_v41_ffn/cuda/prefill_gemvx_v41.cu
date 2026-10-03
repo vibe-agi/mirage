@@ -1,0 +1,677 @@
+// M-row twin of the cuBLAS 13.1.1 gemvx kernels that serve the V4.1 C1
+// decode's n = 1 GEMVs (src/plugin.cpp launch_fp32_gemv / launch_bf16_gemv /
+// launch_bf16_grouped_gemv), identified with nsys on GB10 and matched with
+// absorption-structured operands (x = 1, W = small integers + 2^24 - 2^24,
+// whose BF16 result reveals the accumulation order; 4096 experiments per shape,
+// 0 mismatches; the component gates of tests/v41_prefill_attention_test.cu
+// compare every serving shape with the decode's cuBLAS call):
+//   internal::gemvx::kernel, Tx chains per output; element j belongs to chain
+//   (j / V) % Tx; each chain accumulates acc = fma(W[o][j], x[j], acc) in
+//   ascending j from +0; the Tx chain sums meet in the halving tree
+//   s[t] += s[t + w/2], w = Tx .. 2; y = fma(1, s[0], +0) + (+0), stored as
+//   fp32 or rounded to bf16.
+//   Tx 32, V 1: ratio-2 compressor (fp32 W 512 x 5120), weights_proj (16 x
+//     5120), wo_a (4 x 1024 x 4096, COMPUTE_32F), Router (384 x 5120);
+//   Tx 16, V 1: ratio-1 compressor wkv (bf16 512 x 5120);
+//   Tx 32, V 16: index wk (128 x 512; the T7 specialization, block (32, 8),
+//     each lane a contiguous run of 16 elements).
+// x holds bf16 values (the fp32 compressor input is the exact widening of the
+// bf16 attention norm); W is bf16 or fp32.
+//
+// Schedules (only the schedule differs from the decode; every (token, output)
+// keeps the chains and the tree above):
+//  * BF16 W, V = 1 (wo_a, weights_proj, ratio-1 wkv): the V4-0731 M3c tile
+//    (runtime/backends/deepseek_v4_ffn/src/prefill_gemvx.cu, gated there against
+//    the same cuBLAS order), ported for one projection: FP32 operands in shared
+//    memory, k-major, staged by TMA two chunks ahead into a 128-byte-swizzled
+//    BF16 ring and converted once per chunk; a warp is H lane groups, lane group
+//    s owns chains s % CW + CW c, so its lanes read the same k-row (broadcast
+//    LDS.128) and a thread keeps a 12 x 8 block of each of its two chains; the
+//    chain sums meet once, after the k loop, in shared memory, where one thread
+//    per (token, output) applies the halving tree in chain order.
+//  * FP32 W (ratio-2 compressor): 256 threads; lane group g of Tx lanes owns an
+//    RT x RO block of (token, output) accumulators of chain t = lane; operands
+//    are widened to fp32 in shared memory in k-major layout ([k][token],
+//    [k][output], padded by 4 floats so a quarter warp's LDS.128 of 8
+//    consecutive k-rows hits distinct bank quads), and the next K chunk is
+//    fetched into registers while the current one is consumed.
+//  * V = 16 (index wk, 268 MFLOP per 4096 rows): a plain tile.
+#include "decode_gemvx_v41.cuh"
+#include "prefill_common_v41.cuh"
+#include "prefill_internal_v41.hpp"
+
+#include <cuda.h>
+
+#include <mutex>
+
+namespace mirage_v41_prefill {
+namespace {
+
+template <int TX>
+struct Geometry {
+  static constexpr int kGroups = 256 / TX;           // lane groups of Tx chains
+  static constexpr int GT = TX == 32 ? 2 : 4;        // groups along tokens
+  static constexpr int GO = kGroups / GT;            // groups along outputs
+  static constexpr int RT = 16, RO = 8;               // accumulator block per thread
+  static constexpr int TOK = GT * RT, OUT = GO * RO;  // CTA tile
+  static constexpr int STEPS = 8;                     // chain elements per K chunk
+  static constexpr int KC = TX * STEPS;               // K elements per chunk
+  static constexpr int TOKP = TOK + 4, OUTP = OUT + 4;
+  static constexpr int kSmem = KC * (TOKP + OUTP) * 4;
+  // Global fetch per chunk: x TOK x KC bf16 and W OUT x KC (bf16 or fp32) in 16 B vectors.
+  static constexpr int XV = TOK * KC / 8;
+};
+
+template <int TX, bool WFp32>
+struct Fetch {
+  using G = Geometry<TX>;
+  static constexpr int WPER = WFp32 ? 4 : 8;          // elements per 16-byte vector
+  static constexpr int WV = G::OUT * G::KC / WPER;
+  static constexpr int XN = (G::XV + 255) / 256, WN = (WV + 255) / 256;
+  uint4 xr[XN];
+  uint4 wr[WN];
+};
+
+template <int TX, bool WFp32, bool YBf16>
+__global__ void __launch_bounds__(256, 1) gemvx_fast(const __nv_bfloat16* __restrict__ x, int ldx,
+                                                     const void* __restrict__ w_raw, int ldw, void* __restrict__ y,
+                                                     int ldy, int tokens, int outputs, int k) {
+  using G = Geometry<TX>;
+  using F = Fetch<TX, WFp32>;
+  extern __shared__ __align__(16) float smem[];
+  float* xs = smem;                        // [KC][TOKP]
+  float* ws = smem + G::KC * G::TOKP;      // [KC][OUTP]
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t = tid % TX, g = tid / TX, gt = g % G::GT, go = g / G::GT;
+  const int token0 = static_cast<int>(blockIdx.y) * G::TOK, out0 = static_cast<int>(blockIdx.x) * G::OUT;
+  F f;
+  auto fetch = [&](int k0) {
+#pragma unroll
+    for (int n = 0; n < F::XN; ++n) {
+      const int i = tid + 256 * n;
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (i < G::XV) {
+        const int r = (i / 2) % G::TOK, c = (i / (2 * G::TOK)) * 2 + i % 2;
+        if (token0 + r < tokens)
+          v = __ldg(reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(token0 + r) * ldx + k0 + c * 8));
+      }
+      f.xr[n] = v;
+    }
+#pragma unroll
+    for (int n = 0; n < F::WN; ++n) {
+      const int i = tid + 256 * n;
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (i < F::WV) {
+        const int r = (i / 2) % G::OUT, c = (i / (2 * G::OUT)) * 2 + i % 2;
+        if (out0 + r < outputs) {
+          if constexpr (WFp32)
+            v = __ldg(reinterpret_cast<const uint4*>(static_cast<const float*>(w_raw) +
+                                                     static_cast<std::size_t>(out0 + r) * ldw + k0 + c * 4));
+          else
+            v = __ldg(reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(w_raw) +
+                                                     static_cast<std::size_t>(out0 + r) * ldw + k0 + c * 8));
+        }
+      }
+      f.wr[n] = v;
+    }
+  };
+  auto store = [&] {
+#pragma unroll
+    for (int n = 0; n < F::XN; ++n) {
+      const int i = tid + 256 * n;
+      if (i < G::XV) {
+        const int r = (i / 2) % G::TOK, c = (i / (2 * G::TOK)) * 2 + i % 2;
+        const uint4 v = f.xr[n];
+        float* d = xs + (c * 8) * G::TOKP + r;
+        d[0 * G::TOKP] = bf_lo(v.x); d[1 * G::TOKP] = bf_hi(v.x);
+        d[2 * G::TOKP] = bf_lo(v.y); d[3 * G::TOKP] = bf_hi(v.y);
+        d[4 * G::TOKP] = bf_lo(v.z); d[5 * G::TOKP] = bf_hi(v.z);
+        d[6 * G::TOKP] = bf_lo(v.w); d[7 * G::TOKP] = bf_hi(v.w);
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < F::WN; ++n) {
+      const int i = tid + 256 * n;
+      if (i < F::WV) {
+        const int r = (i / 2) % G::OUT, c = (i / (2 * G::OUT)) * 2 + i % 2;
+        const uint4 v = f.wr[n];
+        float* d = ws + (c * F::WPER) * G::OUTP + r;
+        if constexpr (WFp32) {
+          d[0 * G::OUTP] = __uint_as_float(v.x); d[1 * G::OUTP] = __uint_as_float(v.y);
+          d[2 * G::OUTP] = __uint_as_float(v.z); d[3 * G::OUTP] = __uint_as_float(v.w);
+        } else {
+          d[0 * G::OUTP] = bf_lo(v.x); d[1 * G::OUTP] = bf_hi(v.x);
+          d[2 * G::OUTP] = bf_lo(v.y); d[3 * G::OUTP] = bf_hi(v.y);
+          d[4 * G::OUTP] = bf_lo(v.z); d[5 * G::OUTP] = bf_hi(v.z);
+          d[6 * G::OUTP] = bf_lo(v.w); d[7 * G::OUTP] = bf_hi(v.w);
+        }
+      }
+    }
+  };
+  float acc[G::RT][G::RO];
+#pragma unroll
+  for (int i = 0; i < G::RT; ++i)
+#pragma unroll
+    for (int j = 0; j < G::RO; ++j) acc[i][j] = 0.0F;
+  fetch(0);
+  for (int k0 = 0; k0 < k; k0 += G::KC) {
+    __syncthreads();  // the previous chunk's reads are done
+    store();
+    __syncthreads();
+    if (k0 + G::KC < k) fetch(k0 + G::KC);
+#pragma unroll
+    for (int u = 0; u < G::STEPS; ++u) {
+      const int kk = t + TX * u;  // chain t's element, ascending
+      float xv[G::RT], wv[G::RO];
+      const float* xrow = xs + kk * G::TOKP + gt * G::RT;
+      const float* wrow = ws + kk * G::OUTP + go * G::RO;
+#pragma unroll
+      for (int i = 0; i < G::RT; i += 4) {
+        const float4 v = *reinterpret_cast<const float4*>(xrow + i);
+        xv[i] = v.x; xv[i + 1] = v.y; xv[i + 2] = v.z; xv[i + 3] = v.w;
+      }
+#pragma unroll
+      for (int j = 0; j < G::RO; j += 4) {
+        const float4 v = *reinterpret_cast<const float4*>(wrow + j);
+        wv[j] = v.x; wv[j + 1] = v.y; wv[j + 2] = v.z; wv[j + 3] = v.w;
+      }
+#pragma unroll
+      for (int i = 0; i < G::RT; ++i)
+#pragma unroll
+        for (int j = 0; j < G::RO; ++j) acc[i][j] = fma_rn(wv[j], xv[i], acc[i][j]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < G::RT; ++i)
+#pragma unroll
+    for (int j = 0; j < G::RO; ++j) {
+      float v = acc[i][j];
+#pragma unroll
+      for (int h = TX / 2; h >= 1; h >>= 1) {
+        const float other = __shfl_down_sync(0xffffffffU, v, h, TX);
+        if (t < h) v = add_rn(v, other);
+      }
+      const int token = token0 + gt * G::RT + i, output = out0 + go * G::RO + j;
+      if (t == 0 && token < tokens && output < outputs) {
+        const float result = add_rn(fma_rn(1.0F, v, 0.0F), 0.0F);
+        const std::size_t o = static_cast<std::size_t>(token) * ldy + output;
+        if constexpr (YBf16) static_cast<__nv_bfloat16*>(y)[o] = __float2bfloat16_rn(result);
+        else static_cast<float*>(y)[o] = result;
+      }
+    }
+}
+
+// Tx 32 chains of V = 16 contiguous elements (index wk: K = 512 = one period).
+__global__ void __launch_bounds__(256) gemvx_v16_kernel(const __nv_bfloat16* __restrict__ x, int ldx,
+                                                 const __nv_bfloat16* __restrict__ w, void* __restrict__ y, int ldy,
+                                                 int tokens, int outputs, int k) {
+  // One warp per (token, 8 outputs); lane t = chain t; K = 512.
+  const int warp = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / 32);
+  const int t = static_cast<int>(threadIdx.x % 32);
+  const int groups = (outputs + 7) / 8;
+  const int token = warp / groups, o0 = (warp % groups) * 8;
+  if (token >= tokens) return;
+  float xv[16];
+  {
+    const auto* xr = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(token) * ldx + t * 16);
+    const uint4 a = xr[0], b = xr[1];
+    const unsigned words[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      xv[2 * i] = bf_lo(words[i]);
+      xv[2 * i + 1] = bf_hi(words[i]);
+    }
+  }
+  for (int j = 0; j < 8; ++j) {
+    const int output = o0 + j;
+    float acc = 0.0F;
+    if (output < outputs) {
+      const auto* wr = reinterpret_cast<const uint4*>(w + static_cast<std::size_t>(output) * k + t * 16);
+      const uint4 a = wr[0], b = wr[1];
+      const unsigned words[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc = fma_rn(bf_lo(words[i]), xv[2 * i], acc);
+        acc = fma_rn(bf_hi(words[i]), xv[2 * i + 1], acc);
+      }
+    }
+#pragma unroll
+    for (int h = 16; h >= 1; h >>= 1) {
+      const float other = __shfl_down_sync(0xffffffffU, acc, h);
+      if (t < h) acc = add_rn(acc, other);
+    }
+    if (t == 0 && output < outputs)
+      static_cast<__nv_bfloat16*>(y)[static_cast<std::size_t>(token) * ldy + output] =
+          __float2bfloat16_rn(add_rn(fma_rn(1.0F, acc, 0.0F), 0.0F));
+  }
+}
+
+// ------------------------------------------------ TMA tiles (BF16 W, V = 1)
+namespace tma {
+
+// NW warps of H lane groups (LG = 32 / H lanes): S = NW H chain slots. CW =
+// min(Tx, S) slots own distinct chain sets (CPS chains each); G = S / CW slot
+// groups split the tile (GT along tokens, G / GT along outputs). A lane group is
+// LT (tokens) x LO (outputs) lanes; a thread keeps RT x RO values of each of its
+// chains. KC = 64 k elements per pipeline chunk (one TMA box row of 128 bytes).
+// F8: W is E4M3 with UE8M0 scales of 32 x 32 blocks (the checkpoint's wo_a); its
+// box is [OUT][64] bytes without swizzle and the conversion dequantizes it as the
+// package's official fold did (mirage_v41_gemvx::Fp8W, the decode twin's own
+// arithmetic): the FP32 stage holds exactly the floats the BF16 fold widens to.
+template <int TX_, int NW_, int H_, int LT_, int RT_, int RO_, int GT_, bool F8_ = false>
+struct Tile {
+  static constexpr int TX = TX_, NW = NW_, H = H_, LT = LT_, RT = RT_, RO = RO_, GT = GT_, KC = 64;
+  static constexpr bool F8 = F8_;
+  static constexpr int kThreads = NW * 32;
+  static constexpr int LG = 32 / H, S = NW * H;
+  static constexpr int CW = TX < S ? TX : S;
+  static constexpr int G = S / CW;
+  static constexpr int CPS = TX / CW;
+  static constexpr int LO = LG / LT, GO = G / GT;
+  static constexpr int TOK = GT * LT * RT, OUT = GO * LO * RO;
+  static_assert(32 % H == 0 && LG % LT == 0 && S % CW == 0 && TX % CW == 0 && G % GT == 0, "tile");
+  static_assert(RT % 4 == 0 && RO % 4 == 0, "operands are LDS.128 granules");
+  static_assert(KC % TX == 0 && TX % 8 == 0, "a chunk holds whole periods of Tx elements");
+  // Shared FP32 rows in 16-byte granules; when a thread's span is 2, 4 or 8
+  // granules, one pad granule per 8 spreads a quarter warp over distinct quads.
+  static constexpr int QX = TOK / 4, QW = OUT / 4;
+  static constexpr bool PX = RT == 8 || RT == 16 || RT == 32;
+  static constexpr bool PW = RO == 8 || RO == 16 || RO == 32;
+  static constexpr int XP = 4 * (QX + (PX ? (QX + 7) / 8 : 0));  // floats per x k-row
+  static constexpr int WP = 4 * (QW + (PW ? (QW + 7) / 8 : 0));  // floats per w k-row
+  static constexpr int KV = KC / 8;
+  // k-row j starts kSkew * (j / 8) floats later, so the conversion stores of a
+  // quarter warp hit distinct bank quads; kSkew * (j / 8) splits into chain and
+  // row parts because Tx is a multiple of 8.
+  static constexpr int kSkew = 8;
+  static constexpr int XR = KC * XP + kSkew * (KV - 1);
+  static constexpr int WR = KC * WP + kSkew * (KV - 1);
+  static constexpr int kStage = XR + WR;  // floats per FP32 stage
+  static __host__ __device__ constexpr int row_x(int j) { return j * XP + kSkew * (j >> 3); }
+  static __host__ __device__ constexpr int row_w(int j) { return j * WP + kSkew * (j >> 3); }
+  // Per stage an x box [TOK][64] and a W box [OUT][64] of BF16 with the 128-byte
+  // swizzle (16-byte chunk c of row r at c ^ (r & 7)); warp w < SWX converts x
+  // quads 4w .. 4w + 3, the next SWW warps the W quads; lane l takes quad
+  // 4 w' + (l >> 2 & 1) + 2 (l >> 4), k-vector (l & 3) + 4 (l >> 3 & 1).
+  static constexpr int SWX = (QX + 3) / 4, SWW = (QW + 3) / 4;
+  static constexpr int kBoxX = TOK * 128, kBoxW = OUT * (F8 ? 64 : 128);
+  static constexpr int kRingBytes = 2 * (kBoxX + kBoxW);
+  // [FP32 stage 0][stage 1][BF16 ring (1024-aligned)][2 barriers]
+  static constexpr int kRingOffset = (2 * kStage * 4 + 1023) / 1024 * 1024;
+  static constexpr int kBarOffset = kRingOffset + kRingBytes;
+  // Epilogue slices: RS thread rows at a time, part[TX][SLT][OUTP] over the
+  // stages and the ring (no copy is in flight then).
+  static constexpr int OUTP = OUT + 4;
+  static constexpr int kSpace = kBarOffset / 4;
+  static constexpr int rs_fit(int rs) {
+    return rs == 0 ? 1 : (RT % rs == 0 && TX * GT * LT * rs * OUTP <= kSpace) ? rs : rs_fit(rs - 1);
+  }
+  static constexpr int RS = rs_fit(RT);
+  static constexpr int SLT = GT * LT * RS;
+  static_assert(TX * SLT * OUTP <= kSpace, "epilogue slice fits the shared memory");
+  // + 1024: the dynamic shared memory base is aligned up to 1024 for the swizzle.
+  static constexpr int kSmemBytes = kBarOffset + 16 + 1024;
+  static_assert(kSmemBytes <= 101376, "shared memory");
+  static constexpr int kIssuer = kThreads - 32;  // lane 0 of the last warp issues the copies
+  static_assert(SWX + SWW < NW && QX % 4 == 0 && QW % 4 == 0 && TOK <= 256 && OUT <= 256,
+                "TMA staging layout");
+  static __host__ __device__ constexpr int pad_x(int g) { return PX ? g + (g >> 3) : g; }
+  static __host__ __device__ constexpr int pad_w(int g) { return PW ? g + (g >> 3) : g; }
+};
+
+//                    Tx  NW  H LT  RT  RO GT
+using Tile16 = Tile<16, 8, 1, 4, 12, 8, 1>;  // 48 x 64, 2 chains of 12 x 8 per thread
+using Tile32 = Tile<32, 8, 2, 4, 12, 8, 1>;  // 48 x 32, 2 chains of 12 x 8 per thread
+using Tile32F8 = Tile<32, 8, 2, 4, 12, 8, 1, true>;  // the same tile, E4M3 W (wo_a)
+
+struct Maps {
+  CUtensorMap x, w;
+};
+// F8 tiles: the UE8M0 scale of W row r, k-block b is scale[(r / 32) * scale_ld + b].
+struct Scales {
+  const std::uint8_t* scale;
+  int scale_ld;
+};
+
+// Raster: groups of kGroup token tiles; consecutive CTAs walk the group's token
+// tiles for one output tile, then the next output tile (x of a group stays in
+// L2 while the output tiles pass; W is streamed once per group).
+constexpr int kGroup = 8;
+
+__device__ __forceinline__ unsigned word_of(const uint4& v, int i) {
+  return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+// Eight k-rows of four consecutive granule values: raw[r] holds 8 BF16 (k = 8kv
+// .. 8kv + 7) of row r; k-row e of the result goes to d + e * pitch.
+__device__ __forceinline__ void store_converted(const uint4 (&raw)[4], float* d, int pitch) {
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    float4 v;
+    const unsigned w0 = word_of(raw[0], e >> 1), w1 = word_of(raw[1], e >> 1), w2 = word_of(raw[2], e >> 1),
+                   w3 = word_of(raw[3], e >> 1);
+    if (e & 1) v = make_float4(bf_hi(w0), bf_hi(w1), bf_hi(w2), bf_hi(w3));
+    else v = make_float4(bf_lo(w0), bf_lo(w1), bf_lo(w2), bf_lo(w3));
+    *reinterpret_cast<float4*>(d + e * pitch) = v;
+  }
+}
+
+// F8: rows 4 quad .. 4 quad + 3, k = 8 kv .. 8 kv + 7, already dequantized.
+__device__ __forceinline__ void store_rows(const float (&w)[4][8], float* d, int pitch) {
+#pragma unroll
+  for (int e = 0; e < 8; ++e)
+    *reinterpret_cast<float4*>(d + e * pitch) = make_float4(w[0][e], w[1][e], w[2][e], w[3][e]);
+}
+
+__device__ __forceinline__ void mbar_init(unsigned bar, unsigned count) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(bar), "r"(count) : "memory");
+}
+__device__ __forceinline__ void mbar_expect_tx(unsigned bar, unsigned bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(bar), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void mbar_wait(unsigned bar, unsigned parity) {
+  asm volatile(
+      "{\n"
+      ".reg .pred done;\n"
+      "WAIT_%=:\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+      "@!done bra WAIT_%=;\n"
+      "}\n" ::"r"(bar),
+      "r"(parity)
+      : "memory");
+}
+__device__ __forceinline__ void tma_2d(unsigned dst, const CUtensorMap* map, unsigned bar, int x, int y) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];\n" ::"r"(
+          dst),
+      "l"(reinterpret_cast<std::uint64_t>(map)), "r"(bar), "r"(x), "r"(y)
+      : "memory");
+}
+
+template <class T, bool YBf16>
+__global__ void __launch_bounds__(T::kThreads, 1)
+    tile_kernel(int rows, int k, int outputs, void* __restrict__ y, int ldy, int token_tiles, int out_tiles,
+                Scales scales, const __grid_constant__ Maps maps) {
+  constexpr int TX = T::TX, CW = T::CW, CPS = T::CPS, LT = T::LT, LO = T::LO, LG = T::LG, RT = T::RT, RO = T::RO,
+                GT = T::GT, KC = T::KC, XP = T::XP, WP = T::WP;
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  float* const smem = reinterpret_cast<float*>(
+      smem_raw + ((1024 - (static_cast<unsigned>(__cvta_generic_to_shared(smem_raw)) & 1023)) & 1023));
+  const unsigned smem_base = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int block = static_cast<int>(blockIdx.x);
+  const int group = block / (kGroup * out_tiles);
+  const int group_tiles = min(kGroup, token_tiles - group * kGroup);
+  const int local = block - group * kGroup * out_tiles;
+  const int token0 = (group * kGroup + local % group_tiles) * T::TOK;
+  const int out0 = (local / group_tiles) * T::OUT;
+  const int chunks = k / KC;
+  const unsigned char* const ring = reinterpret_cast<const unsigned char*>(smem) + T::kRingOffset;
+  const unsigned bars = smem_base + T::kBarOffset;
+
+  // Conversion slot of this thread (warps >= SWX + SWW only wait).
+  const bool converts = warp < T::SWX + T::SWW;
+  const bool is_x = warp < T::SWX;
+  const int quad = 4 * (is_x ? warp : warp - T::SWX) + ((lane >> 2) & 1) + 2 * (lane >> 4);
+  const unsigned kv = static_cast<unsigned>((lane & 3) + 4 * ((lane >> 3) & 1));
+  const unsigned odd = static_cast<unsigned>(quad & 1);
+  const int box_offset = is_x ? 4 * quad * 128 : T::kBoxX + 4 * quad * (T::F8 ? 64 : 128);
+  const int dst = is_x ? T::row_x(8 * static_cast<int>(kv)) + 4 * T::pad_x(quad)
+                       : T::XR + T::row_w(8 * static_cast<int>(kv)) + 4 * T::pad_w(quad);
+
+  // Chunk -> ring stage chunk & 1: one TMA transaction on barrier chunk & 1
+  // (nothing past the last chunk).
+  auto fetch = [&](int chunk) {
+    if (tid == T::kIssuer && chunk < chunks) {
+      const unsigned bar = bars + 8 * (chunk & 1);
+      const unsigned stage = smem_base + T::kRingOffset + (chunk & 1) * (T::kBoxX + T::kBoxW);
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      mbar_expect_tx(bar, T::kBoxX + T::kBoxW);
+      tma_2d(stage, &maps.x, bar, chunk * KC, token0);
+      tma_2d(stage + T::kBoxX, &maps.w, bar, chunk * KC, out0);
+    }
+  };
+  // Waits for chunk (issued two iterations earlier) to land in the ring.
+  auto landed = [&](int chunk) {
+    if (chunk < chunks) mbar_wait(bars + 8 * (chunk & 1), (chunk >> 1) & 1);
+  };
+  // Ring stage chunk & 1 -> FP32 stage chunk & 1 (own slot).
+  auto convert = [&](int chunk) {
+    if (!converts) return;  // warp-uniform
+    const unsigned char* box = ring + (chunk & 1) * (T::kBoxX + T::kBoxW) + box_offset;
+    if constexpr (T::F8) {
+      if (!is_x) {  // warp-uniform: 8 E4M3 of each of the quad's 4 rows, one scale block
+        float w[4][8];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int row = out0 + 4 * quad + r;
+          const float s = row < outputs
+                              ? mirage_v41_gemvx::e8m0_to_float(__ldg(
+                                    scales.scale + static_cast<std::size_t>(row / 32) * scales.scale_ld +
+                                    (chunk * KC + 8 * static_cast<int>(kv)) / 32))
+                              : 1.0F;  // rows past `outputs`: zero-filled box, never stored
+          const uint2 q = *reinterpret_cast<const uint2*>(box + r * 64 + 8 * kv);
+          mirage_v41_gemvx::Fp8W<8>::decode(q, s, w[r]);
+        }
+        store_rows(w, smem + (chunk & 1) * T::kStage + dst, WP);
+        return;
+      }
+    }
+    uint4 raw[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)  // swizzled 16-byte chunk kv of quad row 4 quad + r
+      raw[r] = *reinterpret_cast<const uint4*>(box + r * 128 + ((kv ^ (4U * odd + static_cast<unsigned>(r))) << 4));
+    store_converted(raw, smem + (chunk & 1) * T::kStage + dst, is_x ? XP : WP);
+  };
+
+  // This thread's chains and operand offsets.
+  const int slot = tid / LG, lg = tid % LG;
+  const int g = slot / CW, cs = slot % CW;
+  const int gt = g % GT, go = g / GT;
+  const int lt = lg / LO, lo = lg % LO;
+  const int xg = (gt * LT + lt) * (RT / 4), wg = (go * LO + lo) * (RO / 4);
+  int xoff[CPS], woff[CPS];
+#pragma unroll
+  for (int c = 0; c < CPS; ++c) {
+    const int chain = cs + CW * c;
+    xoff[c] = T::row_x(chain) + 4 * T::pad_x(xg);
+    woff[c] = T::XR + T::row_w(chain) + 4 * T::pad_w(wg);
+  }
+  float acc[CPS][RT][RO];
+#pragma unroll
+  for (int c = 0; c < CPS; ++c)
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+      for (int o = 0; o < RO; ++o) acc[c][i][o] = 0.0F;
+
+  // k loop: chunk c computes from FP32 stage c & 1 while chunk c + 2 is in
+  // flight; then chunk c + 1 (landed) is converted into the other stage.
+  constexpr int kRowsPerChain = KC / TX;
+  constexpr int kRows = CPS * kRowsPerChain;
+  if (tid == T::kIssuer) {
+    mbar_init(bars, 1);
+    mbar_init(bars + 8, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  fetch(0);
+  fetch(1);
+  landed(0);
+  convert(0);
+  __syncthreads();
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    const float* stage = smem + (chunk & 1) * T::kStage;
+    fetch(chunk + 2);
+#pragma unroll
+    for (int idx = 0; idx < kRows; ++idx) {
+      const int c = idx / kRowsPerChain, row = (idx % kRowsPerChain) * TX;  // chain element k = row + chain
+      const float* xb = stage + xoff[c] + T::row_x(row);
+      const float* wb = stage + woff[c] + T::row_w(row);
+      float xv[RT], wv[RO];
+#pragma unroll
+      for (int q = 0; q < RT / 4; ++q)
+        *reinterpret_cast<float4*>(&xv[4 * q]) = *reinterpret_cast<const float4*>(xb + 4 * q);
+#pragma unroll
+      for (int q = 0; q < RO / 4; ++q)
+        *reinterpret_cast<float4*>(&wv[4 * q]) = *reinterpret_cast<const float4*>(wb + 4 * q);
+#pragma unroll
+      for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int o = 0; o < RO; ++o) acc[c][i][o] = fma_rn(wv[o], xv[i], acc[c][i][o]);
+    }
+    if (chunk + 1 < chunks) {
+      landed(chunk + 1);
+      convert(chunk + 1);
+    }
+    __syncthreads();
+  }
+
+  // The chain sums meet in shared memory, RS thread rows per slice; one thread
+  // per (token, output) folds the Tx sums with the halving tree in chain order.
+  float* part = smem;  // [TX][SLT][OUTP]
+  constexpr int RS = T::RS, SLT = T::SLT, OUTP = T::OUTP, OUT = T::OUT;
+#pragma unroll
+  for (int s0 = 0; s0 < RT; s0 += RS) {
+#pragma unroll
+    for (int c = 0; c < CPS; ++c) {
+      const int chain = cs + CW * c;
+#pragma unroll
+      for (int i = 0; i < RS; ++i) {
+        float* d = part + (chain * SLT + (gt * LT + lt) * RS + i) * OUTP + (go * LO + lo) * RO;
+#pragma unroll
+        for (int o = 0; o < RO; o += 4)
+          *reinterpret_cast<float4*>(d + o) =
+              make_float4(acc[c][s0 + i][o], acc[c][s0 + i][o + 1], acc[c][s0 + i][o + 2], acc[c][s0 + i][o + 3]);
+      }
+    }
+    __syncthreads();
+    for (int j = tid; j < SLT * OUT; j += T::kThreads) {
+      const int st = j / OUT, n = j % OUT;
+      const float* p = part + st * OUTP + n;
+      float sums[TX];
+#pragma unroll
+      for (int t = 0; t < TX; ++t) sums[t] = p[t * SLT * OUTP];
+#pragma unroll
+      for (int w = TX; w > 1; w >>= 1)
+#pragma unroll
+        for (int t = 0; t < w / 2; ++t) sums[t] = add_rn(sums[t], sums[t + w / 2]);
+      const int token = token0 + (st / RS) * RT + s0 + st % RS, output = out0 + n;
+      if (token < rows && output < outputs) {
+        const float result = add_rn(fma_rn(1.0F, sums[0], 0.0F), 0.0F);
+        const std::size_t o = static_cast<std::size_t>(token) * ldy + output;
+        if constexpr (YBf16) static_cast<__nv_bfloat16*>(y)[o] = __float2bfloat16_rn(result);
+        else static_cast<float*>(y)[o] = result;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// BF16: box [box_rows][64] with the 128-byte swizzle; bytes (E4M3): box
+// [box_rows][64] bytes, no swizzle.
+bool encode(CUtensorMap* map, const void* pointer, int k, int rows, int ld, int box_rows, bool bytes = false) {
+  const cuuint64_t dims[2] = {static_cast<cuuint64_t>(k), static_cast<cuuint64_t>(rows)};
+  const cuuint64_t strides[1] = {static_cast<cuuint64_t>(ld) * (bytes ? 1 : 2)};
+  const cuuint32_t box[2] = {64, static_cast<cuuint32_t>(box_rows)};
+  const cuuint32_t elements[2] = {1, 1};
+  return cuTensorMapEncodeTiled(map, bytes ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2,
+                                const_cast<void*>(pointer), dims, strides, box, elements,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                bytes ? CU_TENSOR_MAP_SWIZZLE_NONE : CU_TENSOR_MAP_SWIZZLE_128B,
+                                CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+template <class T, bool YBf16>
+cudaError_t launch(const void* x, int ldx, const void* w, void* y, int ldy, int rows, int outputs, int k,
+                   cudaStream_t stream, Scales scales = {}) {
+  static std::once_flag once;
+  static cudaError_t configured = cudaSuccess;
+  std::call_once(once, [] {
+    configured = cudaFuncSetAttribute(tile_kernel<T, YBf16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      T::kSmemBytes);
+  });
+  if (configured != cudaSuccess) return configured;
+  const int token_tiles = (rows + T::TOK - 1) / T::TOK, out_tiles = (outputs + T::OUT - 1) / T::OUT;
+  const long long blocks = static_cast<long long>(token_tiles) * out_tiles;
+  if (blocks > 0x7fffffffLL) return cudaErrorInvalidValue;
+  Maps maps{};
+  if (!encode(&maps.x, x, k, rows, ldx, T::TOK) || !encode(&maps.w, w, k, outputs, k, T::OUT, T::F8))
+    return cudaErrorInvalidValue;
+  tile_kernel<T, YBf16><<<static_cast<unsigned>(blocks), T::kThreads, T::kSmemBytes, stream>>>(
+      rows, k, outputs, y, ldy, token_tiles, out_tiles, scales, maps);
+  return cudaGetLastError();
+}
+
+}  // namespace tma
+
+template <int TX, bool WFp32, bool YBf16>
+cudaError_t launch(const void* x, int ldx, const void* w, void* y, int ldy, int rows, int outputs, int k,
+                   cudaStream_t stream) {
+  using G = Geometry<TX>;
+  static std::once_flag once;
+  static cudaError_t configured = cudaSuccess;
+  std::call_once(once, [] {
+    configured = cudaFuncSetAttribute(gemvx_fast<TX, WFp32, YBf16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      G::kSmem);
+  });
+  if (configured != cudaSuccess) return configured;
+  const dim3 grid(static_cast<unsigned>((outputs + G::OUT - 1) / G::OUT),
+                  static_cast<unsigned>((rows + G::TOK - 1) / G::TOK));
+  gemvx_fast<TX, WFp32, YBf16><<<grid, 256, G::kSmem, stream>>>(static_cast<const __nv_bfloat16*>(x), ldx, w, k, y,
+                                                               ldy, rows, outputs, k);
+  return cudaGetLastError();
+}
+
+}  // namespace
+
+cudaError_t gemvx(const void* x, int ldx, const void* w, bool w_fp32, void* y, int ldy, bool y_bf16, int rows,
+                  int outputs, int k, int tx, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  if (outputs <= 0 || k <= 0 || ldx % 8 != 0 || reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(w) % 16 != 0)
+    return cudaErrorInvalidValue;
+  if (!w_fp32 && (tx == 16 || tx == 32) && k % 64 == 0) {
+    if (tx == 16) return y_bf16 ? tma::launch<tma::Tile16, true>(x, ldx, w, y, ldy, rows, outputs, k, stream)
+                                : tma::launch<tma::Tile16, false>(x, ldx, w, y, ldy, rows, outputs, k, stream);
+    return y_bf16 ? tma::launch<tma::Tile32, true>(x, ldx, w, y, ldy, rows, outputs, k, stream)
+                  : tma::launch<tma::Tile32, false>(x, ldx, w, y, ldy, rows, outputs, k, stream);
+  }
+  if (tx == 32 && k % (32 * Geometry<32>::STEPS) == 0) {
+    if (w_fp32) return y_bf16 ? launch<32, true, true>(x, ldx, w, y, ldy, rows, outputs, k, stream)
+                              : launch<32, true, false>(x, ldx, w, y, ldy, rows, outputs, k, stream);
+    return y_bf16 ? launch<32, false, true>(x, ldx, w, y, ldy, rows, outputs, k, stream)
+                  : launch<32, false, false>(x, ldx, w, y, ldy, rows, outputs, k, stream);
+  }
+  if (tx == 16 && k % (16 * Geometry<16>::STEPS) == 0) {
+    if (w_fp32) return y_bf16 ? launch<16, true, true>(x, ldx, w, y, ldy, rows, outputs, k, stream)
+                              : launch<16, true, false>(x, ldx, w, y, ldy, rows, outputs, k, stream);
+    return y_bf16 ? launch<16, false, true>(x, ldx, w, y, ldy, rows, outputs, k, stream)
+                  : launch<16, false, false>(x, ldx, w, y, ldy, rows, outputs, k, stream);
+  }
+  return cudaErrorInvalidValue;
+}
+
+cudaError_t gemvx_fp8(const void* x, int ldx, const void* w, const void* scale, int scale_ld, void* y, int ldy,
+                      int rows, int outputs, int k, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  if (outputs <= 0 || k <= 0 || k % 64 != 0 || ldx % 8 != 0 || scale_ld < k / 32 || scale == nullptr ||
+      reinterpret_cast<std::uintptr_t>(x) % 16 != 0 || reinterpret_cast<std::uintptr_t>(w) % 16 != 0)
+    return cudaErrorInvalidValue;
+  return tma::launch<tma::Tile32F8, true>(x, ldx, w, y, ldy, rows, outputs, k, stream,
+                                         tma::Scales{static_cast<const std::uint8_t*>(scale), scale_ld});
+}
+
+cudaError_t gemvx_v16(const void* x, int ldx, const void* w, void* y, int ldy, int rows, int outputs, int k,
+                      cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  if (k != 512 || ldx % 8 != 0 || reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(w) % 16 != 0)
+    return cudaErrorInvalidValue;
+  const long long warps = static_cast<long long>(rows) * ((outputs + 7) / 8);
+  gemvx_v16_kernel<<<static_cast<unsigned>((warps * 32 + 255) / 256), 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(x), ldx, static_cast<const __nv_bfloat16*>(w), y, ldy, rows, outputs, k);
+  return cudaGetLastError();
+}
+
+}  // namespace mirage_v41_prefill

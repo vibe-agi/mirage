@@ -39,7 +39,9 @@ struct Device {
         cudaFree(pointer) != cudaSuccess) std::terminate();
   }
   Payload run(const Payload& input, bool valid) {
-    check(cudaMemcpy(pointer, &input, sizeof(input), cudaMemcpyHostToDevice));
+    // Stream-ordered upload: a pageable cudaMemcpy may return before its DMA
+    // lands, and this non-blocking stream would not wait for the legacy stream.
+    check(cudaMemcpyAsync(pointer, &input, sizeof(input), cudaMemcpyHostToDevice, stream));
     check(mirage_deepseek_v4_launch_checked_routes(
         &pointer->ids, &pointer->weights, &pointer->safe_ids,
         &pointer->safe_weights, &pointer->status, stream));

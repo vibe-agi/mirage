@@ -14,6 +14,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 find_package(CUDAToolkit REQUIRED)
 find_package(OpenSSL 3.0...<4 REQUIRED COMPONENTS Crypto)
+find_package(Threads REQUIRED)
 
 # Some CUDA container images install the header-only NVTX package beside the
 # pip-distributed CUDA components instead of under CUDAToolkit_INCLUDE_DIRS.
@@ -56,11 +57,27 @@ target_compile_options(
   mirage_kernel_registry PRIVATE -Wall -Wextra -Wpedantic -Werror
 )
 
+# Expert store v2 (CPU only): LRU cache + streaming ring, one I/O thread,
+# io-uring-direct / direct-pread engines. Host-testable without CUDA.
+add_library(
+  mirage_expert_store STATIC
+  src/expert_store.cpp
+  src/io_engine.cpp
+  src/direct_pread_engine.cpp
+  src/io_uring_direct_engine.cpp
+)
+target_include_directories(mirage_expert_store PUBLIC include PRIVATE src)
+target_link_libraries(
+  mirage_expert_store
+  PUBLIC mirage_arena
+  PRIVATE mirage_sha256 Threads::Threads
+)
+target_compile_options(
+  mirage_expert_store PRIVATE -Wall -Wextra -Wpedantic -Werror
+)
+
 add_library(
   mirage_package_runtime STATIC
-  src/direct_pread_engine.cpp
-  src/io_engine.cpp
-  src/io_uring_direct_engine.cpp
   src/package_catalog.cpp
   src/package_runtime.cpp
 )
@@ -71,7 +88,7 @@ if(MIRAGE_NVTX3_INCLUDE_DIR)
 endif()
 target_link_libraries(
   mirage_package_runtime
-  PUBLIC mirage_kernel_registry
+  PUBLIC mirage_kernel_registry mirage_expert_store
   PRIVATE mirage_arena mirage_sha256 nlohmann_json::nlohmann_json CUDA::cudart
           CUDA::nvtx3
 )
@@ -83,6 +100,16 @@ enable_testing()
 add_executable(mirage_arena_test tests/arena_test.cpp)
 target_link_libraries(mirage_arena_test PRIVATE mirage_arena)
 add_test(NAME mirage_arena_test COMMAND mirage_arena_test)
+
+# CPU-only store acceptance (LRU, ring, scan resistance, prefetch, prewarm,
+# no allocation after activation). io_uring cases run where it is permitted.
+add_executable(mirage_expert_store_test tests/expert_store_test.cpp)
+target_include_directories(mirage_expert_store_test PRIVATE src)
+target_link_libraries(mirage_expert_store_test PRIVATE mirage_expert_store Threads::Threads)
+target_compile_options(mirage_expert_store_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror $<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>)
+add_test(NAME mirage_expert_store_test COMMAND mirage_expert_store_test)
+set_tests_properties(mirage_expert_store_test PROPERTIES TIMEOUT 120)
 
 add_executable(mirage_kernel_plugin_test tests/kernel_plugin_test.cpp)
 target_link_libraries(mirage_kernel_plugin_test PRIVATE mirage_kernel_registry)
@@ -117,7 +144,7 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(mirage_io_uring_recovery_test tests/io_uring_recovery_test.cpp)
   target_include_directories(mirage_io_uring_recovery_test PRIVATE src)
-  target_link_libraries(mirage_io_uring_recovery_test PRIVATE mirage_package_runtime)
+  target_link_libraries(mirage_io_uring_recovery_test PRIVATE mirage_expert_store)
   target_compile_options(mirage_io_uring_recovery_test PRIVATE
                          -Wall -Wextra -Wpedantic -Werror)
   target_link_options(mirage_io_uring_recovery_test PRIVATE
@@ -131,6 +158,10 @@ endif()
 # PackageRuntime and the shared Kernel Registry without duplicating either.
 add_subdirectory(modules/model_runtime)
 add_subdirectory(modules/expert_transport)
+# Two-rank serving seams shared by the DeepSeek-V4-0731 harness and V4.1 server.
+add_subdirectory(modules/tp2_serving)
+# DeepSeek-V4.1 layer-major prefill planner and driver (host C++, module V8).
+add_subdirectory(experiments/deepseek_v41/serve)
 
 # Private decision gate only: one O projection split across two GB10 nodes.
 # Keep it buildable without the full GLM/Expert stack; it consumes already
@@ -310,6 +341,22 @@ endif()
 
 option(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN
        "Build the bounded official DeepSeek-V4.1 layer0 FFN acceptance" OFF)
+option(MIRAGE_BUILD_DEEPSEEK_V4_ROUTED
+       "Build the bounded official DeepSeek-V4 routed owner Plugin" OFF)
+if(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN OR MIRAGE_BUILD_DEEPSEEK_V4_ROUTED)
+  # Token sampler (M7/M7b: temperature / top-k / top-p, exact definition in
+  # backends/deepseek_v4_ffn/include/mirage/backends/deepseek_v4_ffn/sampler.hpp),
+  # shared by the DeepSeek-V4-0731 Plugin and the V4.1 server (its harness side
+  # is experiments/deepseek_v4/v4_sampler.hpp).
+  add_library(mirage_token_sampler STATIC backends/deepseek_v4_ffn/src/sampler.cu)
+  target_compile_features(mirage_token_sampler PUBLIC cxx_std_20)
+  target_include_directories(mirage_token_sampler
+    PUBLIC backends/deepseek_v4_ffn/include
+    PRIVATE backends/deepseek_v4_ffn/src)
+  target_link_libraries(mirage_token_sampler PUBLIC CUDA::cudart)
+  target_compile_options(mirage_token_sampler PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+endif()
 if(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN)
   add_subdirectory(backends/deepseek_v41_ffn)
   if(NOT TARGET mirage_cuda_execution_platform)
@@ -318,19 +365,9 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN)
   add_subdirectory(experiments/deepseek_v41/layer0_ffn)
 endif()
 
-option(MIRAGE_BUILD_DEEPSEEK_V4_ROUTED
-       "Build the bounded official DeepSeek-V4 routed owner Plugin" OFF)
 if(MIRAGE_BUILD_DEEPSEEK_V4_ROUTED)
   add_subdirectory(backends/deepseek_v4_ffn)
 endif()
-
-add_executable(mirage_direct_arena_probe tools/direct_arena_probe.cu)
-target_link_libraries(
-  mirage_direct_arena_probe PRIVATE mirage_arena CUDA::cudart
-)
-set_target_properties(
-  mirage_direct_arena_probe PROPERTIES CUDA_SEPARABLE_COMPILATION ON
-)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(mirage_io_uring_capability_probe
@@ -346,6 +383,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     mirage_io_uring_capability_probe
     PROPERTIES CUDA_SEPARABLE_COMPILATION ON
   )
+  # CPU-only: production pread/io_uring engines on a real pack, no CUDA context.
+  add_executable(mirage_io_engine_probe tools/io_engine_probe.cpp)
+  target_include_directories(mirage_io_engine_probe PRIVATE src)
+  target_link_libraries(mirage_io_engine_probe PRIVATE mirage_expert_store)
+  target_compile_options(mirage_io_engine_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  # CPU-only: the Expert store on a real Execution Package (owner filter,
+  # prewarm, streamed scan, decode batches; no CUDA context).
+  add_executable(mirage_expert_store_probe tools/expert_store_probe.cpp)
+  target_include_directories(mirage_expert_store_probe PRIVATE src)
+  target_link_libraries(mirage_expert_store_probe PRIVATE mirage_package_runtime mirage_expert_store
+                        mirage_sha256 nlohmann_json::nlohmann_json Threads::Threads)
+  target_compile_options(mirage_expert_store_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 option(MIRAGE_BUILD_MODEL_EXPERIMENTS

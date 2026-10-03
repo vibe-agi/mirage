@@ -1,4 +1,9 @@
-"""Resume and verify only the full shards selected by a frozen Build plan."""
+"""Resume and verify only the full shards a frozen rank-Package Build plan needs.
+
+Those are the shards holding Resident sources plus both Engram table shards
+(bound on rank 0).  Routed Expert packs are never rebuilt, so their shards are
+not needed unless they also hold Resident sources.
+"""
 
 from __future__ import annotations
 
@@ -60,12 +65,18 @@ def acquire(plan_path: Path, output: Path, *, node: str,
     plan = json.loads(raw_plan)
     identity = plan.get("identity", {})
     _require(plan.get("schema_version") == 1 and
-             plan.get("kind") == "deepseek-v41-text-full-build-plan" and
+             plan.get("kind") == "deepseek-v41-rank-package-build-plan" and
              isinstance(identity.get("model_id"), str) and
              isinstance(identity.get("revision"), str), "Build plan identity differs")
-    rows = [item for item in plan.get("shards", []) if item.get("acquire_on") == node]
-    _require(rows and len({item.get("path") for item in rows}) == len(rows),
-             "Build plan has no unique shard set for node")
+    rows = {}
+    for item in [*plan.get("sources", {}).get("resident_shards", []),
+                 *(table | {"path": table.get("shard")}
+                   for rank in plan.get("ranks", []) for table in rank.get("engram_tables", []))]:
+        row = {"path": item.get("path"), "bytes": item.get("bytes"),
+               "sha256": item.get("sha256")}
+        _require(rows.setdefault(row["path"], row) == row, "Build plan shard rows disagree")
+    rows = [rows[path] for path in sorted(rows)]
+    _require(rows, "Build plan names no shard")
     root = _safe_root(output)
     endpoint = _normalize_endpoint(endpoint)
     verified = []

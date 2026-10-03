@@ -63,6 +63,12 @@ class ExecutionPlatform {
   // Must not return until no submitted operation can still reference session
   // storage. This is the cleanup path after a launch/record/wait failure.
   virtual void quiesce(StreamHandle stream) noexcept = 0;
+  // Optional device-side ordering between streams: work submitted to `stream`
+  // after this call waits for `event`'s latest record. Used by side forks.
+  [[nodiscard]] virtual bool supports_stream_wait() const noexcept { return false; }
+  virtual void stream_wait(StreamHandle, EventHandle) {
+    throw PlatformError("stream waits are unsupported");
+  }
   // Optional native prepared execution. Capture/instantiate/upload are
   // activation operations; graph launch enqueues only. Defaults stay unsupported.
   [[nodiscard]] virtual bool supports_graphs() const noexcept { return false; }

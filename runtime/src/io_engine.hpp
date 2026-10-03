@@ -10,6 +10,8 @@
 
 namespace mirage::detail {
 
+// One Expert Block read into its Arena slot. identity is nonzero, at most the
+// engine's max_identity, and unique among reads that have not completed.
 struct ReadRequest {
   std::size_t file_index;
   std::uint64_t offset;
@@ -20,47 +22,34 @@ struct ReadRequest {
 
 struct ReadCompletion {
   std::uint64_t identity;
-  std::int64_t result_bytes;
-  int error_number;
-  std::uint64_t latency_ns;
+  std::int64_t result_bytes;  // -1 on failure
+  int error_number;           // 0 on success
 };
 
-struct IoBatchResult {
-  std::uint64_t elapsed_ns;
-  std::size_t submitted;
-  std::size_t completed;
-};
-
-struct ReadProgress {
-  void* context{nullptr};
-  void (*completed)(void*, std::size_t){nullptr};
-};
-
+// Asynchronous Expert I/O. Exactly one thread (the Expert store's I/O thread)
+// calls submit/reap/in_flight; wake may be called from any thread.
+//
+// Fail-closed contract: an engine never loses a read. A submission the kernel
+// did not consume is reported as a failed completion by a later reap. A state
+// in which the engine cannot prove which destinations are still being
+// written (an unknown or duplicate completion, a lost completion) terminates
+// the process: returning would let the caller reuse Arena slots under DMA.
 class IoEngine {
  public:
   virtual ~IoEngine() = default;
   IoEngine(const IoEngine&) = delete;
   IoEngine& operator=(const IoEngine&) = delete;
 
-  // On return or exception, no submitted read may still write a destination.
-  // Callers immediately roll back/free Arena slots on failure. If quiescence
-  // cannot be proved, an asynchronous engine must fail closed without returning.
-  // Runtime serializes batch ownership with its semaphore, including prefetch.
-  // Callbacks run synchronously without a held Runtime/Arena/ring mutex and
-  // must not reenter the engine. An exception still drains all submitted reads.
-  [[nodiscard]] virtual IoBatchResult read_batch(
-      std::span<const ReadRequest> requests,
-      std::span<ReadCompletion> completions) = 0;
-  [[nodiscard]] virtual IoBatchResult read_batch_progressive(
-      std::span<const ReadRequest> requests,
-      std::span<ReadCompletion> completions, ReadProgress progress) {
-    const auto result = read_batch(requests, completions);
-    if (progress.completed != nullptr) {
-      for (std::size_t i = 0; i < completions.size(); ++i)
-        progress.completed(progress.context, i);
-    }
-    return result;
-  }
+  // Accepts every request (capacity: the queue depth; the store never has
+  // more outstanding reads than Arena slots). Does not wait for completion.
+  virtual void submit(std::span<const ReadRequest> requests) = 0;
+  // Writes up to out.size() completions. With block set and nothing
+  // available, waits for a completion or a wake(); may then return 0.
+  [[nodiscard]] virtual std::size_t reap(std::span<ReadCompletion> out,
+                                         bool block) = 0;
+  virtual void wake() noexcept = 0;
+  // Submitted reads that have not been reaped.
+  [[nodiscard]] virtual std::size_t in_flight() const noexcept = 0;
   [[nodiscard]] virtual bool fixed_files() const noexcept = 0;
   [[nodiscard]] virtual bool fixed_buffers() const noexcept = 0;
 
@@ -68,10 +57,12 @@ class IoEngine {
   IoEngine() = default;
 };
 
+// max_identity bounds ReadRequest::identity; the Expert store uses slot + 1.
 [[nodiscard]] std::unique_ptr<IoEngine> create_io_engine(
     const ActivationSettings& settings,
     const std::vector<BoundPackage>& packages,
     void* arena,
-    std::size_t arena_bytes);
+    std::size_t arena_bytes,
+    std::size_t max_identity);
 
 }  // namespace mirage::detail

@@ -1,5 +1,8 @@
 #include "mirage/backends/deepseek_v4_ffn/plugin.hpp"
 
+#include "learned_route.cuh"
+#include "prefill_ffn.hpp"
+
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -22,6 +25,8 @@ namespace mirage::backends::deepseek_v4_ffn {
 namespace {
 constexpr int hidden = 4096, experts = 256, top_k = 6, vocab = 129280;
 constexpr float route_scale = 1.5F;
+static_assert(learned_route_experts == experts && learned_route_top_k == top_k &&
+              learned_route_scale == route_scale);
 constexpr std::size_t blas_bytes = 4 * 1024 * 1024;
 constexpr std::size_t workspace_bytes = blas_bytes + hidden * sizeof(float) +
                                          2 * experts * sizeof(float);
@@ -124,21 +129,29 @@ __global__ void hash_route(const float* scores, const std::int64_t* table,
     asm("trap;");  // Invalid caller input poisons this CUDA context; fail closed.
     return;
   }
-  float selected[top_k];
+  // Row loads, then score loads, each as one batch of independent loads; the
+  // checks and outputs are those of the former one-entry-at-a-time loop.
+  std::int64_t row[top_k];
+#pragma unroll
+  for (int i = 0; i < top_k; ++i) row[i] = table[t * top_k + i];
+#pragma unroll
   for (int i = 0; i < top_k; ++i) {
-    const auto id = table[t * top_k + i];
-    if (id < 0 || id >= experts) {
+    if (row[i] < 0 || row[i] >= experts) {
       asm("trap;");
       return;
     }
     for (int previous = 0; previous < i; ++previous) {
-      if (ids[previous] == id) {
+      if (row[previous] == row[i]) {
         asm("trap;");
         return;
       }
     }
-    ids[i] = static_cast<std::int32_t>(id);
-    selected[i] = scores[id];
+  }
+  float selected[top_k];
+#pragma unroll
+  for (int i = 0; i < top_k; ++i) selected[i] = scores[row[i]];
+  for (int i = 0; i < top_k; ++i) {
+    ids[i] = static_cast<std::int32_t>(row[i]);
     if (!isfinite(selected[i])) {
       asm("trap;");
       return;
@@ -153,48 +166,6 @@ __global__ void hash_route(const float* scores, const std::int64_t* table,
   for (int i = 0; i < top_k; ++i)
     weights[i] = selected[i] / sum * route_scale;
 }
-__global__ void learned_route(const float* logits, const float* bias,
-                              float* scores, float* selection_scores,
-                              std::int32_t* ids, float* weights) {
-  __shared__ int selected_ids[top_k];
-  if (threadIdx.x == 0) {
-    float best[top_k] = {-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F,
-                         -CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F};
-    int best_ids[top_k] = {-1, -1, -1, -1, -1, -1};
-    for (int expert = 0; expert < experts; ++expert) {
-      const float x = logits[expert];
-      const float score = sqrtf(x > 20.0F ? x : log1pf(expf(x)));
-      const float selected = score + bias[expert];
-      scores[expert] = score;
-      selection_scores[expert] = selected;
-      for (int slot = 0; slot < top_k; ++slot) {
-        if (selected > best[slot]) {
-          for (int move = top_k - 1; move > slot; --move) {
-            best[move] = best[move - 1];
-            best_ids[move] = best_ids[move - 1];
-          }
-          best[slot] = selected;
-          best_ids[slot] = expert;
-          break;
-        }
-      }
-    }
-    for (int slot = 0; slot < top_k; ++slot) {
-      selected_ids[slot] = best_ids[slot];
-      ids[slot] = best_ids[slot];
-    }
-  }
-  __syncthreads();
-  const int lane = static_cast<int>(threadIdx.x);
-  float total = lane < top_k ? scores[selected_ids[lane]] : 0.0F;
-  for (int offset = 16; offset > 0; offset >>= 1)
-    total += __shfl_down_sync(0xffffffffU, total, offset);
-  if (lane == 0)
-    for (int slot = 0; slot < top_k; ++slot)
-      weights[slot] = scores[selected_ids[slot]] /
-                      (total + 1.0e-20F) * route_scale;
-}
-
 struct Instance final {
   ActivationInput activation;
   cublasHandle_t blas{};
@@ -225,6 +196,14 @@ bool current_device(void* expected) noexcept {
          cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
                               device) == CUDA_SUCCESS &&
          major == 12 && minor == 1 && sms == 48;
+}
+// Launch-time check. The device attributes were pinned at create(); only the
+// current context identity can change between launches, and the full
+// cuInit/attribute probe cost ~1 ms per token in serial (non-graph) mode.
+bool context_current(void* expected) noexcept {
+  CUcontext context{};
+  return expected && cuCtxGetCurrent(&context) == CUDA_SUCCESS &&
+         context == expected;
 }
 void* create(const void* opaque, const ResidentNodeDescriptorV1* const* nodes,
              std::size_t count, const char** reason) noexcept {
@@ -288,7 +267,7 @@ std::int32_t launch(void* opaque, const ResidentLaunchV1* request) noexcept {
   const auto actual_workspace = learned ? learned_workspace_bytes
                                         : workspace_bytes;
   if (!instance || !request || !validate(request->descriptor, nullptr) ||
-      !current_device(instance->activation.expected_context) ||
+      !context_current(instance->activation.expected_context) ||
       request->tokens != 1 || !request->inputs || !request->outputs ||
       !request->resident_operands || !request->stream ||
       !range(request->inputs[0], hidden * 2, 2) ||
@@ -324,33 +303,54 @@ std::int32_t launch(void* opaque, const ResidentLaunchV1* request) noexcept {
   if (cublasSetStream(instance->blas, stream) != CUBLAS_STATUS_SUCCESS ||
       cublasSetWorkspace(instance->blas, work, blas_bytes) != CUBLAS_STATUS_SUCCESS)
     return failure;
-  input_fp32<<<(hidden + 255) / 256, 256, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(request->inputs[0]), converted);
-  bool ok = cudaPeekAtLastError() == cudaSuccess;
-  constexpr float alpha = 1.0F, beta = 0.0F;
-  ok = ok && cublasSgemm(instance->blas, CUBLAS_OP_T, CUBLAS_OP_N,
-                         experts, 1, hidden, &alpha,
-                         static_cast<const float*>(request->resident_operands[0]),
-                         hidden, converted, hidden, &beta, logits, experts) ==
-                 CUBLAS_STATUS_SUCCESS;
-  if (ok && !learned) {
-    sqrtsoftplus<<<1, experts, 0, stream>>>(logits, scores);
-    ok = cudaPeekAtLastError() == cudaSuccess;
-  }
-  if (ok && !learned) {
-    hash_route<<<1, 1, 0, stream>>>(
-        scores, static_cast<const std::int64_t*>(request->resident_operands[1]),
-        static_cast<const std::int64_t*>(request->inputs[1]),
-        static_cast<std::int32_t*>(request->outputs[0]),
-        static_cast<float*>(request->outputs[1]));
-    ok = cudaPeekAtLastError() == cudaSuccess;
-  }
-  if (ok && learned) {
-    learned_route<<<1, 32, 0, stream>>>(
-        logits, static_cast<const float*>(request->resident_operands[1]),
-        scores, selection, static_cast<std::int32_t*>(request->outputs[0]),
-        static_cast<float*>(request->outputs[1]));
-    ok = cudaPeekAtLastError() == cudaSuccess;
+  // One token's route (the M = 1 decode kernels).
+  const auto route = [&](const void* input, const void* token, void* ids, void* weights) {
+    input_fp32<<<(hidden + 255) / 256, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(input), converted);
+    bool ok = cudaPeekAtLastError() == cudaSuccess;
+    constexpr float alpha = 1.0F, beta = 0.0F;
+    ok = ok && cublasSgemm(instance->blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                           experts, 1, hidden, &alpha,
+                           static_cast<const float*>(request->resident_operands[0]),
+                           hidden, converted, hidden, &beta, logits, experts) ==
+                   CUBLAS_STATUS_SUCCESS;
+    if (ok && !learned) {
+      sqrtsoftplus<<<1, experts, 0, stream>>>(logits, scores);
+      ok = cudaPeekAtLastError() == cudaSuccess;
+    }
+    if (ok && !learned) {
+      hash_route<<<1, 1, 0, stream>>>(
+          scores, static_cast<const std::int64_t*>(request->resident_operands[1]),
+          static_cast<const std::int64_t*>(token), static_cast<std::int32_t*>(ids),
+          static_cast<float*>(weights));
+      ok = cudaPeekAtLastError() == cudaSuccess;
+    }
+    if (ok && learned) {
+      learned_route<<<1, learned_route_experts, 0, stream>>>(
+          logits, static_cast<const float*>(request->resident_operands[1]),
+          scores, selection, static_cast<std::int32_t*>(ids), static_cast<float*>(weights));
+      ok = cudaPeekAtLastError() == cudaSuccess;
+    }
+    return ok;
+  };
+  bool ok = true;
+  if (prefill_chunk_active(instance->activation)) {
+    // Chunked prefill: all staged rows at once through the M-row twins of the
+    // one-token route (prefill_ffn.hpp: the cuBLAS M = 1 order per row, then
+    // learned_route / hash_route per row, bit-identical to `route`).
+    const auto& chunk = *instance->activation.prefill_chunk;
+    const auto* table = static_cast<const long long*>(request->resident_operands[1]);
+    ok = chunk.ffn_input && chunk.token_ids && chunk.route_ids && chunk.route_weights &&
+         request->position == chunk.position &&
+         mirage_deepseek_v4_prefill_router_rows(
+             static_cast<const float*>(request->resident_operands[0]),
+             learned ? static_cast<const float*>(request->resident_operands[1]) : nullptr,
+             learned ? nullptr : table, chunk.ffn_input,
+             static_cast<const long long*>(chunk.token_ids), static_cast<int>(chunk.rows),
+             static_cast<int*>(chunk.route_ids), static_cast<float*>(chunk.route_weights),
+             chunk.ffn_workspace, chunk.ffn_workspace_bytes, stream) == cudaSuccess;
+  } else {
+    ok = route(request->inputs[0], request->inputs[1], request->outputs[0], request->outputs[1]);
   }
   const bool released = cublasSetWorkspace(instance->blas, nullptr, 0) ==
                             CUBLAS_STATUS_SUCCESS &&
@@ -362,7 +362,7 @@ std::int32_t launch(void* opaque, const ResidentLaunchV1* request) noexcept {
 
 const ResidentKernelPluginV1& router_plugin() noexcept {
   static const ResidentKernelPluginV1 plugin{
-      kernel_plugin_abi_v1, "deepseek-v4-router", kernel_ids, 2,
+      kernel_plugin_abi_v1, "deepseek-v4-router", kernel_ids, std::size(kernel_ids),
       validate, create, destroy, launch, true};
   return plugin;
 }

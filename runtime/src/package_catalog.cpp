@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -46,7 +47,10 @@ struct ParsedActivation {
   TargetIdentity target;
   std::vector<PackageReference> packages;
   ActivationSettings settings;
+  std::optional<std::filesystem::path> prewarm_profile;
 };
+
+constexpr std::size_t profile_limit = 64U * 1024U * 1024U;
 
 [[noreturn]] void fail(const RuntimeErrorCode code,
                        const std::string& message) {
@@ -131,6 +135,27 @@ void exact_fields(const Json& object,
   if (!names.empty()) {
     fail(code, std::string(location) + " is missing " +
                    std::string(*names.begin()));
+  }
+}
+
+// Every required field, optional ones allowed, nothing else.
+void known_fields(const Json& object,
+                  const std::initializer_list<std::string_view> required,
+                  const std::initializer_list<std::string_view> optional,
+                  const RuntimeErrorCode code, const std::string_view location) {
+  if (!object.is_object()) {
+    fail(code, std::string(location) + " must be an object");
+  }
+  std::set<std::string_view> missing(required);
+  const std::set<std::string_view> allowed(optional);
+  for (const auto& [key, unused] : object.items()) {
+    static_cast<void>(unused);
+    if (missing.erase(key) == 0 && !allowed.contains(key)) {
+      fail(code, std::string(location) + " has unknown field " + key);
+    }
+  }
+  if (!missing.empty()) {
+    fail(code, std::string(location) + " is missing " + std::string(*missing.begin()));
   }
 }
 
@@ -248,6 +273,22 @@ bool inside(const std::filesystem::path& child,
   return true;
 }
 
+// Optional owner filter [begin, end) of Expert IDs; absent admits every ID.
+std::pair<std::uint64_t, std::uint64_t> parse_expert_id_range(
+    const Json& object, const std::string_view location) {
+  constexpr std::uint64_t all = std::uint64_t{1} << 32U;
+  if (!object.contains("expert_id_range")) return {0, all};
+  const auto& value = object.at("expert_id_range");
+  const auto where = std::string(location) + ".expert_id_range";
+  if (!value.is_array() || value.size() != 2) {
+    fail(RuntimeErrorCode::invalid_manifest, where + " must be [begin, end]");
+  }
+  const auto begin = unsigned_value(value[0], RuntimeErrorCode::invalid_manifest, where, all);
+  const auto end = unsigned_value(value[1], RuntimeErrorCode::invalid_manifest, where, all);
+  if (begin >= end) fail(RuntimeErrorCode::invalid_manifest, where + " is empty");
+  return {begin, end};
+}
+
 ParsedActivation parse_activation(const std::filesystem::path& manifest_path) {
   const auto payload = read_bounded(manifest_path, manifest_limit,
                                     RuntimeErrorCode::invalid_manifest,
@@ -288,7 +329,7 @@ ParsedActivation parse_activation(const std::filesystem::path& manifest_path) {
   const auto& arena = object_field(root, "arena",
                                    RuntimeErrorCode::invalid_manifest,
                                    "Activation Manifest");
-  exact_fields(arena, {"slots", "demand_slots"},
+  known_fields(arena, {"slots", "demand_slots"}, {"stream_slots", "expert_id_range"},
                RuntimeErrorCode::invalid_manifest, "Activation arena");
   const auto arena_slots = unsigned_field(
       arena, "slots", RuntimeErrorCode::invalid_manifest, "Activation arena",
@@ -296,13 +337,19 @@ ParsedActivation parse_activation(const std::filesystem::path& manifest_path) {
   const auto demand_slots = unsigned_field(
       arena, "demand_slots", RuntimeErrorCode::invalid_manifest,
       "Activation arena", 1U << 10U, true);
+  const auto stream_slots =
+      arena.contains("stream_slots")
+          ? unsigned_field(arena, "stream_slots", RuntimeErrorCode::invalid_manifest,
+                           "Activation arena", 1U << 20U)
+          : 0;
+  const auto id_range = parse_expert_id_range(arena, "Activation arena");
 
   const auto& io = object_field(root, "io", RuntimeErrorCode::invalid_manifest,
                                 "Activation Manifest");
-  exact_fields(io,
+  known_fields(io,
                {"mode", "queue_depth", "prewarm_blocks",
                 "register_files", "register_buffers"},
-               RuntimeErrorCode::invalid_manifest, "Activation io");
+               {"prewarm_profile"}, RuntimeErrorCode::invalid_manifest, "Activation io");
   const auto mode = string_field(io, "mode", RuntimeErrorCode::invalid_manifest,
                                  "Activation io");
   IoMode io_mode{};
@@ -411,17 +458,32 @@ ParsedActivation parse_activation(const std::filesystem::path& manifest_path) {
             RuntimeErrorCode::invalid_manifest, location + ".binding_receipt"),
         identity_digest});
   }
-  if (queue_depth < std::min<std::uint64_t>(arena_slots, 1U << 16U)) {
+  const ActivationSettings settings{static_cast<std::size_t>(arena_slots),
+                                    static_cast<std::size_t>(demand_slots),
+                                    static_cast<std::size_t>(queue_depth),
+                                    static_cast<std::size_t>(prewarm_blocks),
+                                    io_mode,
+                                    register_files,
+                                    register_buffers,
+                                    fault_integrity,
+                                    static_cast<std::size_t>(stream_slots),
+                                    id_range.first,
+                                    id_range.second};
+  if (queue_depth < required_queue_depth(settings)) {
     fail(RuntimeErrorCode::invalid_manifest,
          "I/O queue depth cannot cover one Arena demand wave");
   }
-  return ParsedActivation{
-      std::move(identity), std::move(packages),
-      ActivationSettings{static_cast<std::size_t>(arena_slots),
-                         static_cast<std::size_t>(demand_slots),
-                         static_cast<std::size_t>(queue_depth),
-                         static_cast<std::size_t>(prewarm_blocks), io_mode,
-                         register_files, register_buffers, fault_integrity}};
+  std::optional<std::filesystem::path> profile;
+  if (io.contains("prewarm_profile")) {
+    profile = resolve_path(base,
+                           string_field(io, "prewarm_profile",
+                                        RuntimeErrorCode::invalid_manifest,
+                                        "Activation io"),
+                           RuntimeErrorCode::invalid_manifest,
+                           "Activation io.prewarm_profile");
+  }
+  return ParsedActivation{std::move(identity), std::move(packages), settings,
+                          std::move(profile)};
 }
 
 ScalarType scalar_type(const std::string_view value) {
@@ -747,21 +809,6 @@ BoundPackage open_legacy_package(const PackageReference& reference,
 
 }  // namespace
 
-UniqueFd::~UniqueFd() {
-  if (descriptor_ >= 0) ::close(descriptor_);
-}
-
-UniqueFd::UniqueFd(UniqueFd&& other) noexcept
-    : descriptor_(std::exchange(other.descriptor_, -1)) {}
-
-UniqueFd& UniqueFd::operator=(UniqueFd&& other) noexcept {
-  if (this != &other) {
-    if (descriptor_ >= 0) ::close(descriptor_);
-    descriptor_ = std::exchange(other.descriptor_, -1);
-  }
-  return *this;
-}
-
 PackageCatalog load_package_catalog(
     const std::filesystem::path& activation_manifest,
     KernelRegistry& kernels) {
@@ -784,7 +831,83 @@ PackageCatalog load_package_catalog(
     auto pack = open_legacy_package(reference, activation.target, index);
     inputs.push_back({std::move(payload), std::move(pack)});
   }
-  return admit_package_catalog(std::move(activation.target), activation.settings, std::move(inputs), kernels);
+  auto catalog = admit_package_catalog(std::move(activation.target), activation.settings,
+                                       std::move(inputs), kernels);
+  if (activation.prewarm_profile.has_value()) {
+    load_prewarm_profile(catalog, *activation.prewarm_profile);
+  }
+  return catalog;
+}
+
+std::pair<std::uint64_t, std::uint64_t> admitted_expert_ids(
+    const PackageCatalog& catalog) noexcept {
+  const auto& settings = catalog.settings;
+  if (settings.expert_id_begin != 0 || settings.expert_id_end != (std::uint64_t{1} << 32U) ||
+      catalog.experts.empty()) {
+    return {settings.expert_id_begin, settings.expert_id_end};
+  }
+  std::uint64_t lowest = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t highest = 0;
+  for (const auto& record : catalog.experts) {
+    lowest = std::min<std::uint64_t>(lowest, record.key.expert_id);
+    highest = std::max<std::uint64_t>(highest, record.key.expert_id);
+  }
+  return {lowest, highest + 1};
+}
+
+std::vector<ExpertKey> parse_expert_profile(const std::string_view payload,
+                                            const std::string_view model_id,
+                                            const std::string_view revision,
+                                            const std::uint64_t expert_id_begin,
+                                            const std::uint64_t expert_id_end) {
+  constexpr auto code = RuntimeErrorCode::invalid_manifest;
+  const auto root = parse_json(std::string(payload), code, "prewarm profile");
+  if (string_field(root, "schema", code, "prewarm profile") != "mirage-expert-profile-v1") {
+    fail(code, "unsupported prewarm profile schema");
+  }
+  if (string_field(root, "model_id", code, "prewarm profile") != model_id ||
+      string_field(root, "revision", code, "prewarm profile", true) != revision) {
+    fail(RuntimeErrorCode::incompatible_package, "prewarm profile belongs to another model");
+  }
+  const auto& owners = object_field(root, "owners", code, "prewarm profile");
+  if (!owners.is_array()) fail(code, "prewarm profile owners must be an array");
+  for (std::size_t index = 0; index < owners.size(); ++index) {
+    const auto& owner = owners[index];
+    const auto location = "prewarm profile owners[" + std::to_string(index) + "]";
+    const auto begin = unsigned_field(owner, "expert_id_begin", code, location, 1ULL << 32U);
+    const auto end = unsigned_field(owner, "expert_id_end", code, location, 1ULL << 32U);
+    if (begin != expert_id_begin || end != expert_id_end) continue;
+    const auto& order = object_field(owner, "order", code, location);
+    if (!order.is_array() || order.size() > (1U << 24U)) {
+      fail(code, location + ".order must be a bounded array");
+    }
+    std::vector<ExpertKey> keys;
+    keys.reserve(order.size());
+    std::set<ExpertKey> seen;
+    for (std::size_t item = 0; item < order.size(); ++item) {
+      const auto& pair = order[item];
+      const auto where = location + ".order[" + std::to_string(item) + "]";
+      if (!pair.is_array() || pair.size() != 2) fail(code, where + " must be [layer, expert]");
+      const ExpertKey key{
+          static_cast<std::uint32_t>(unsigned_value(pair[0], code, where, UINT32_MAX)),
+          static_cast<std::uint32_t>(unsigned_value(pair[1], code, where, UINT32_MAX))};
+      if (key.expert_id < begin || key.expert_id >= end) {
+        fail(code, where + " is outside the owner's Expert IDs");
+      }
+      if (!seen.insert(key).second) fail(code, where + " repeats a key");
+      keys.push_back(key);
+    }
+    return keys;
+  }
+  fail(code, "prewarm profile has no entry for this pool's Expert IDs");
+}
+
+void load_prewarm_profile(PackageCatalog& catalog, const std::filesystem::path& profile) {
+  const auto payload = read_bounded(profile, profile_limit, RuntimeErrorCode::invalid_manifest,
+                                    "prewarm profile");
+  const auto [begin, end] = admitted_expert_ids(catalog);
+  catalog.prewarm_order =
+      parse_expert_profile(payload, catalog.model_id, catalog.revision, begin, end);
 }
 
 PackageCatalog admit_package_catalog(TargetIdentity target, ActivationSettings settings,
@@ -792,10 +915,13 @@ PackageCatalog admit_package_catalog(TargetIdentity target, ActivationSettings s
                                      KernelRegistry& kernels) {
   if (inputs.empty() || inputs.size() > (1U << 16U) ||
       settings.arena_slots == 0 || settings.arena_slots > (1U << 20U) ||
+      settings.stream_slots > (1U << 20U) ||
       settings.demand_slots == 0 || settings.demand_slots > (1U << 10U) ||
       settings.queue_depth == 0 || settings.queue_depth > (1U << 15U) ||
-      settings.queue_depth < std::min<std::size_t>(settings.arena_slots, 1U << 16U) ||
+      settings.queue_depth < required_queue_depth(settings) ||
       settings.prewarm_blocks > settings.arena_slots ||
+      settings.expert_id_begin >= settings.expert_id_end ||
+      settings.expert_id_end > (std::uint64_t{1} << 32U) ||
       (settings.io_mode != IoMode::direct_pread && settings.io_mode != IoMode::io_uring_direct) ||
       (settings.io_mode == IoMode::io_uring_direct && !settings.register_files) ||
       (settings.register_buffers != BufferRegistration::required &&
@@ -805,7 +931,7 @@ PackageCatalog admit_package_catalog(TargetIdentity target, ActivationSettings s
     fail(RuntimeErrorCode::invalid_manifest, "retained Catalog activation settings are invalid");
   }
   PackageCatalog catalog{target.model_id, target.revision, target.source_layout_sha256,
-                         {}, settings, {}, {}};
+                         {}, settings, {}, {}, {}};
   catalog.packages.reserve(inputs.size());
   std::set<std::string> identities;
   std::set<ExpertKey> expert_keys;
@@ -1072,11 +1198,15 @@ PackageCatalog admit_package_catalog(TargetIdentity target, ActivationSettings s
         fail(RuntimeErrorCode::incompatible_package,
              "Execution Expert Blocks have incompatible operand views");
       }
-      catalog.experts.push_back(ExpertRecord{
-          key, page_count++, package_index, offset,
-          static_cast<std::size_t>(stored),
-          digest_field(block, "sha256", RuntimeErrorCode::invalid_package,
-                       location)});
+      auto digest = digest_field(block, "sha256", RuntimeErrorCode::invalid_package, location);
+      // Owner filter: every block is validated; only the pool's own Expert
+      // IDs get a page, so no other key can ever be read.
+      if (key.expert_id >= settings.expert_id_begin &&
+          key.expert_id < settings.expert_id_end) {
+        catalog.experts.push_back(ExpertRecord{key, page_count++, package_index, offset,
+                                               static_cast<std::size_t>(stored),
+                                               std::move(digest)});
+      }
       computed_data_bytes += useful;
       computed_padding_bytes += padding_increment;
       previous_end = offset + stored;
@@ -1098,9 +1228,31 @@ PackageCatalog admit_package_catalog(TargetIdentity target, ActivationSettings s
   for (std::size_t index = 0; index < catalog.experts.size(); ++index) {
     catalog.experts[index].page_index = index;
   }
-  if (catalog.settings.arena_slots > catalog.experts.size()) {
+  if (catalog.experts.empty()) {
+    fail(RuntimeErrorCode::invalid_manifest,
+         "Activation owner filter admits no Expert Block");
+  }
+  if (catalog.settings.arena_slots > catalog.experts.size() ||
+      catalog.settings.stream_slots > catalog.experts.size()) {
     fail(RuntimeErrorCode::invalid_manifest,
          "Activation Arena has more slots than Expert pages");
+  }
+  if (catalog.settings.stream_slots != 0) {
+    std::size_t widest = 0;
+    for (std::size_t begin = 0; begin < catalog.experts.size();) {
+      auto end = begin;
+      while (end < catalog.experts.size() &&
+             catalog.experts[end].key.layer_id == catalog.experts[begin].key.layer_id) {
+        ++end;
+      }
+      widest = std::max(widest, end - begin);
+      begin = end;
+    }
+    if (catalog.settings.stream_slots < widest) {
+      // A layer-major prefill pins one whole layer until it releases it.
+      fail(RuntimeErrorCode::invalid_manifest,
+           "stream_slots must hold every admitted Expert of one layer");
+    }
   }
 
   std::vector<TensorViewDescriptor> raw_views;

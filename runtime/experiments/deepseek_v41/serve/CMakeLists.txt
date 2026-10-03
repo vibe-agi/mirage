@@ -1,0 +1,41 @@
+# DeepSeek-V4.1 serving pieces in pure host C++ (module V8: the layer-major
+# prefill planner and driver, docs/plans/deepseek-v41-agent-design.md §3.4).
+# Built in every configuration; the V4.1 harness (mirage_deepseek_v41_serve,
+# experiments/deepseek_v41/layer0_ffn) links mirage_deepseek_v41_prefill_driver and
+# binds its ports to the CUDA modules (V3 collectives and decode, V5 attention,
+# V6 FFN, V7 Expert store, V9 Engram rows, the M8 checkpoint store).
+find_package(Threads REQUIRED)
+
+add_library(mirage_deepseek_v41_prefill_driver STATIC prefill_plan.cpp prefill_driver.cpp)
+target_compile_features(mirage_deepseek_v41_prefill_driver PUBLIC cxx_std_20)
+# prefill_checkpoints.hpp adapts the M8 store (experiments/deepseek_v4/v4_session_state.hpp).
+target_include_directories(mirage_deepseek_v41_prefill_driver PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../deepseek_v4)
+target_compile_options(mirage_deepseek_v41_prefill_driver PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+# Planner: CED cones (design numbers and an independent dependency
+# propagation), checkpoint splits, sub-/super-chunk bounds, validate(), Rule H.
+add_executable(mirage_deepseek_v41_prefill_plan_test tests/prefill_plan_test.cpp)
+target_link_libraries(mirage_deepseek_v41_prefill_plan_test PRIVATE mirage_deepseek_v41_prefill_driver)
+target_compile_options(mirage_deepseek_v41_prefill_plan_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_prefill_plan_test COMMAND mirage_deepseek_v41_prefill_plan_test)
+set_tests_properties(mirage_deepseek_v41_prefill_plan_test PROPERTIES TIMEOUT 120)
+
+# Driver on a two-rank toy V4.1: layer-major prefill (CED off and on) equals
+# stepwise decode; SPMD collectives, Expert store discipline, checkpoints,
+# failure path, the gate probe and the M8 store's layer-major API.
+add_executable(mirage_deepseek_v41_prefill_driver_test tests/prefill_driver_test.cpp)
+target_link_libraries(mirage_deepseek_v41_prefill_driver_test PRIVATE mirage_deepseek_v41_prefill_driver Threads::Threads)
+target_compile_options(mirage_deepseek_v41_prefill_driver_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_prefill_driver_test COMMAND mirage_deepseek_v41_prefill_driver_test)
+set_tests_properties(mirage_deepseek_v41_prefill_driver_test PROPERTIES TIMEOUT 600)
+
+# V4.1 session-state layout (v41_session_state.hpp, V11): exact rollback + aux
+# slot; host only. Its sources arrive with V11's patch (either order applies).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/v41_session_state_test.cpp)
+  add_executable(mirage_deepseek_v41_session_state_test v41_session_state_test.cpp)
+  target_compile_features(mirage_deepseek_v41_session_state_test PRIVATE cxx_std_20)
+  target_compile_options(mirage_deepseek_v41_session_state_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME mirage_deepseek_v41_session_state_test COMMAND mirage_deepseek_v41_session_state_test)
+endif()

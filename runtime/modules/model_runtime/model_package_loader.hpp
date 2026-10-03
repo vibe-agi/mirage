@@ -29,6 +29,10 @@ struct ExpertStoreFactory {
 struct ResidentImageFactory {
   std::size_t additional_allocation_bytes{};
   std::function<ResidentImage(std::span<const std::byte>, std::size_t alignment)> activate;
+  // After a successful placement the verified mapped-host source image is dead
+  // weight (the bound FDs stay open regardless). Opt in to release it so a
+  // device copy does not double the Resident footprint for the Runtime lifetime.
+  bool release_source_after_placement{false};
 };
 
 // Model-specific immutable files admitted by the generic Package/Binding

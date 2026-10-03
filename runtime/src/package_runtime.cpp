@@ -1,14 +1,13 @@
 #include "mirage/package_runtime.hpp"
 
 #include "runtime_state.hpp"
-#include "sha256.hpp"
 
 #include <cuda_runtime.h>
 #include <nvtx3/nvToolsExt.h>
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -19,8 +18,6 @@
 
 namespace mirage {
 namespace {
-
-constexpr std::size_t no_index = std::numeric_limits<std::size_t>::max();
 
 void cuda_require(const cudaError_t result, const char* operation) {
   if (result != cudaSuccess) {
@@ -39,18 +36,6 @@ std::size_t checked_product(const std::size_t left, const std::size_t right,
   return left * right;
 }
 
-const detail::ExpertRecord* find_expert(
-    const detail::PackageCatalog& catalog, const ExpertKey key) {
-  const auto iterator = std::lower_bound(
-      catalog.experts.begin(), catalog.experts.end(), key,
-      [](const detail::ExpertRecord& record, const ExpertKey expected) {
-        return record.key < expected;
-      });
-  return iterator == catalog.experts.end() || iterator->key != key
-             ? nullptr
-             : &*iterator;
-}
-
 void invalidate_device_page(DevicePageEntry& page) noexcept {
   std::atomic_ref(page.ready).store(0, std::memory_order_release);
   page.address = 0;
@@ -66,23 +51,6 @@ void stage_device_page(DevicePageEntry& page, const std::uintptr_t address,
 
 void publish_device_page(DevicePageEntry& page) noexcept {
   std::atomic_ref(page.ready).store(1, std::memory_order_release);
-}
-
-bool digest_matches(const std::span<const std::byte> payload,
-                    const std::string_view expected) {
-  detail::Sha256 digest;
-  digest.update(payload.data(), payload.size());
-  const auto bytes = digest.finish();
-  constexpr char digits[] = "0123456789abcdef";
-  if (expected.size() != bytes.size() * 2) return false;
-  for (std::size_t index = 0; index < bytes.size(); ++index) {
-    const auto value = std::to_integer<unsigned char>(bytes[index]);
-    if (expected[index * 2] != digits[value >> 4U] ||
-        expected[index * 2 + 1] != digits[value & 0x0fU]) {
-      return false;
-    }
-  }
-  return true;
 }
 
 PackageKernelDescriptor package_descriptor(
@@ -304,22 +272,64 @@ class NvtxRange {
 
 }  // namespace
 
-RuntimeError::RuntimeError(const RuntimeErrorCode code, std::string message)
-    : std::runtime_error(std::move(message)), code_(code) {}
-
 namespace detail {
+
+namespace {
+
+void publish_page(void* context, const std::size_t page, const std::uintptr_t address,
+                  const std::uint64_t generation) noexcept {
+  auto& entry = static_cast<RuntimeState*>(context)->device_pages[page];
+  stage_device_page(entry, address, generation);
+  publish_device_page(entry);
+}
+
+void invalidate_page(void* context, const std::size_t page) noexcept {
+  invalidate_device_page(static_cast<RuntimeState*>(context)->device_pages[page]);
+}
+
+// Prewarm order: the Activation's popularity profile (keys this pool does not
+// admit are skipped), else key order; at most prewarm_blocks pages.
+std::vector<std::size_t> prewarm_pages(const PackageCatalog& catalog) {
+  std::vector<std::size_t> pages;
+  const auto limit = catalog.settings.prewarm_blocks;
+  pages.reserve(limit);
+  if (catalog.prewarm_order.empty()) {
+    for (std::size_t page = 0; page < limit && page < catalog.experts.size(); ++page) {
+      pages.push_back(page);
+    }
+    return pages;
+  }
+  for (const auto key : catalog.prewarm_order) {
+    if (pages.size() == limit) break;
+    const auto found = std::lower_bound(
+        catalog.experts.begin(), catalog.experts.end(), key,
+        [](const ExpertRecord& record, const ExpertKey expected) { return record.key < expected; });
+    if (found != catalog.experts.end() && found->key == key) pages.push_back(found->page_index);
+  }
+  return pages;
+}
+
+// The Arena is write-combined when the CPU never reads its bytes: retained-fd
+// faults never hash a Block, and a streaming pool can never take the verified
+// device copy (which compares the whole Arena on the CPU). The GPU then reads
+// Blocks without snooping CPU caches (V3 on GB10: one FP4 routed layer over
+// O_DIRECT-read Blocks 357 -> 319 us; O_DIRECT pread and io_uring reads land at
+// unchanged NVMe throughput). Otherwise it is cached memory registered for the
+// device.
+bool write_combined_arena(const ActivationSettings& settings) noexcept {
+  return settings.fault_integrity == FaultIntegrity::retained_fd && settings.stream_slots != 0;
+}
+
+}  // namespace
 
 RuntimeState::RuntimeState(PackageCatalog input_catalog)
     : catalog(std::move(input_catalog)) {
-  const auto arena_bytes =
-      checked_product(catalog.settings.arena_slots, catalog.kernel.slot_bytes,
-                      "Arena");
+  const auto arena_bytes = checked_product(slots(), catalog.kernel.slot_bytes, "Arena");
   const auto workspace_bytes =
       catalog.kernel.launch_expert == nullptr
           ? 0
           : checked_product(
-                checked_product(catalog.settings.demand_slots,
-                                catalog.settings.arena_slots,
+                checked_product(catalog.settings.demand_slots, slots(),
                                 "Demand workspace slots"),
                 checked_product(catalog.kernel.workspace_bytes_per_token,
                                 catalog.kernel.max_tokens,
@@ -327,12 +337,19 @@ RuntimeState::RuntimeState(PackageCatalog input_catalog)
                 "workspace");
   const auto page_table_bytes = checked_product(
       catalog.experts.size(), sizeof(DevicePageEntry), "Page Table");
+  const bool write_combined = write_combined_arena(catalog.settings);
+  const auto padding = catalog.kernel.alignment - 1;
+  if (write_combined && padding > std::numeric_limits<std::size_t>::max() - arena_bytes) {
+    throw RuntimeError(RuntimeErrorCode::resource_exhausted, "Arena byte size overflows");
+  }
   try {
-    if (::posix_memalign(&arena, catalog.kernel.alignment, arena_bytes) != 0) {
-      throw RuntimeError(RuntimeErrorCode::resource_exhausted,
-                         "Arena allocation failed");
+    if (!write_combined) {
+      if (::posix_memalign(&arena, catalog.kernel.alignment, arena_bytes) != 0) {
+        throw RuntimeError(RuntimeErrorCode::resource_exhausted,
+                           "Arena allocation failed");
+      }
+      std::memset(arena, 0, arena_bytes);
     }
-    std::memset(arena, 0, arena_bytes);
     cuda_require(cudaSetDevice(0), "cudaSetDevice");
     cuda_require(cudaFree(nullptr), "CUDA context initialization");
     if (catalog.kernel.create_routed != nullptr) {
@@ -349,11 +366,25 @@ RuntimeState::RuntimeState(PackageCatalog input_catalog)
                 std::string(reason == nullptr ? "unspecified reason" : reason));
       }
     }
-    cuda_require(cudaHostRegister(arena, arena_bytes, cudaHostRegisterMapped),
-                 "cudaHostRegister Arena");
-    arena_registered = true;
-    cuda_require(cudaHostGetDevicePointer(&device_arena, arena, 0),
-                 "cudaHostGetDevicePointer Arena");
+    if (write_combined) {
+      // No memset: a slot is read only after its Block landed in it.
+      cuda_require(cudaHostAlloc(&arena_allocation, arena_bytes + padding,
+                                 cudaHostAllocMapped | cudaHostAllocWriteCombined),
+                   "cudaHostAlloc write-combined Arena");
+      const auto base = reinterpret_cast<std::uintptr_t>(arena_allocation);
+      const auto aligned = (base + padding) & ~static_cast<std::uintptr_t>(padding);
+      arena = reinterpret_cast<void*>(aligned);
+      void* device_base = nullptr;
+      cuda_require(cudaHostGetDevicePointer(&device_base, arena_allocation, 0),
+                   "cudaHostGetDevicePointer Arena");
+      device_arena = static_cast<std::byte*>(device_base) + (aligned - base);
+    } else {
+      cuda_require(cudaHostRegister(arena, arena_bytes, cudaHostRegisterMapped),
+                   "cudaHostRegister Arena");
+      arena_registered = true;
+      cuda_require(cudaHostGetDevicePointer(&device_arena, arena, 0),
+                   "cudaHostGetDevicePointer Arena");
+    }
     cuda_require(cudaMallocManaged(&device_pages, page_table_bytes),
                  "cudaMallocManaged Page Table");
     std::memset(device_pages, 0, page_table_bytes);
@@ -361,30 +392,17 @@ RuntimeState::RuntimeState(PackageCatalog input_catalog)
       cuda_require(cudaMalloc(&workspaces, workspace_bytes),
                    "cudaMalloc demand workspaces");
     }
-    arena_metadata = std::make_unique<ExpertArena>(
-        catalog.experts.size(), catalog.settings.arena_slots,
-        catalog.kernel.slot_bytes);
-    demands.resize(catalog.settings.demand_slots);
-    for (auto& demand : demands) {
-      demand.entries.resize(catalog.settings.arena_slots);
-      demand.entry_by_page.assign(catalog.experts.size(), no_index);
-      demand.lease_by_page.assign(catalog.experts.size(), no_index);
-      demand.route_seen_epoch.assign(catalog.experts.size(), 0);
-      demand.leases.resize(catalog.settings.arena_slots);
-      demand.reservations.resize(catalog.settings.arena_slots);
-      demand.pages.resize(catalog.settings.arena_slots);
-      demand.original_pages.resize(catalog.settings.arena_slots);
-      demand.faults.resize(catalog.settings.arena_slots);
-      demand.reads.resize(catalog.settings.arena_slots);
-      demand.completions.resize(catalog.settings.arena_slots);
-      demand.read_metrics.resize(catalog.settings.arena_slots);
-    }
-    io_engine = create_io_engine(catalog.settings, catalog.packages, arena,
-                                 arena_bytes);
-    fixed_files = io_engine->fixed_files();
-    fixed_buffers = io_engine->fixed_buffers();
+    auto engine = create_io_engine(catalog.settings, catalog.packages, arena,
+                                   arena_bytes, slots());
+    fixed_files = engine->fixed_files();
+    fixed_buffers = engine->fixed_buffers();
+    store = std::make_unique<ExpertStore>(
+        catalog, static_cast<std::byte*>(arena),
+        reinterpret_cast<std::uintptr_t>(device_arena),
+        PagePublisher{this, &publish_page, &invalidate_page}, std::move(engine),
+        prewarm_pages(catalog));
   } catch (...) {
-    io_engine.reset();
+    store.reset();
     if (routed_kernel_context != nullptr &&
         catalog.kernel.destroy_routed != nullptr) {
       catalog.kernel.destroy_routed(routed_kernel_context);
@@ -392,18 +410,30 @@ RuntimeState::RuntimeState(PackageCatalog input_catalog)
     routed_kernel_context = nullptr;
     if (workspaces != nullptr) cudaFree(workspaces);
     if (device_pages != nullptr) cudaFree(device_pages);
-    if (arena_registered) cudaHostUnregister(arena);
-    std::free(arena);
+    release_arena();
     workspaces = nullptr;
     device_pages = nullptr;
-    arena = nullptr;
-    arena_registered = false;
     throw;
   }
 }
 
+// Unregisters and frees the cached Arena, or frees the write-combined one.
+void RuntimeState::release_arena() noexcept {
+  if (arena_registered) cudaHostUnregister(arena);
+  if (arena_allocation != nullptr) {
+    cudaFreeHost(arena_allocation);
+  } else {
+    std::free(arena);
+  }
+  arena = nullptr;
+  arena_allocation = nullptr;
+  device_arena = nullptr;
+  arena_registered = false;
+}
+
 RuntimeState::~RuntimeState() {
-  io_engine.reset();
+  // The store drains every read into the Arena before it is released.
+  store.reset();
   if (routed_kernel_context != nullptr &&
       catalog.kernel.destroy_routed != nullptr) {
     catalog.kernel.destroy_routed(routed_kernel_context);
@@ -413,8 +443,7 @@ RuntimeState::~RuntimeState() {
       cudaFree(device_arena_allocation) != cudaSuccess) std::terminate();
   if (workspaces != nullptr) cudaFree(workspaces);
   if (device_pages != nullptr) cudaFree(device_pages);
-  if (arena_registered) cudaHostUnregister(arena);
-  std::free(arena);
+  release_arena();
 }
 
 struct ResidentWindowState {
@@ -458,6 +487,8 @@ void ResidentExpertWindow::launch(const ResidentLaunchV1& launch, void* device_s
                      "Resident Window Plugin rejected the launch");
 }
 
+// ------------------------------------------------------------ Lease Set --
+
 ExpertLeaseSet::ExpertLeaseSet(std::shared_ptr<detail::RuntimeState> state,
                                const std::size_t demand_slot) noexcept
     : state_(std::move(state)), demand_slot_(demand_slot) {}
@@ -492,7 +523,7 @@ ExpertLeaseSet& ExpertLeaseSet::operator=(ExpertLeaseSet&& other) noexcept {
 
 std::span<const LeasedExpert> ExpertLeaseSet::experts() const noexcept {
   if (state_ == nullptr) return {};
-  const auto& demand = state_->demands[demand_slot_];
+  const auto& demand = state_->store->demand(demand_slot_);
   return {demand.entries.data(), demand.count};
 }
 
@@ -551,7 +582,7 @@ void ExpertLeaseSet::launch_routed(const RoutedExpertLaunchV1& launch) const {
           "Routed Expert node has no activation-time validation receipt");
     }
   }
-  auto& context = state_->demands[demand_slot_];
+  auto& context = state_->store->demand(demand_slot_);
   std::uint64_t row_epoch = 0;
   for (std::size_t route_index = 0; route_index < launch.route_count;
        ++route_index) {
@@ -568,7 +599,7 @@ void ExpertLeaseSet::launch_routed(const RoutedExpertLaunchV1& launch) const {
           "Routed Expert binding is absent or has a stale generation");
     }
     const auto entry_index = context.entry_by_page[route.page_index];
-    if (entry_index == no_index || entry_index >= context.count) {
+    if (entry_index == detail::no_index || entry_index >= context.count) {
       throw RuntimeError(
           RuntimeErrorCode::stale_completion,
           "Routed Expert binding is absent or has a stale generation");
@@ -620,13 +651,18 @@ void ExpertLeaseSet::launch_routed(const RoutedExpertLaunchV1& launch) const {
 void ExpertLeaseSet::launch(const std::size_t demand_index, const void* input,
                             void* output, const std::size_t tokens,
                             void* stream) const {
-  if (state_ == nullptr || demand_index >= state_->demands[demand_slot_].count ||
+  if (state_ == nullptr || demand_index >= state_->store->demand(demand_slot_).count ||
       input == nullptr || output == nullptr || tokens == 0 ||
-      tokens > state_->catalog.kernel.max_tokens) {
+      tokens > state_->catalog.kernel.max_tokens ||
+      state_->catalog.kernel.launch_expert == nullptr) {
     throw RuntimeError(RuntimeErrorCode::unsupported_kernel,
                        "Expert Lease launch arguments violate package bounds");
   }
-  const auto& leased = state_->demands[demand_slot_].entries[demand_index];
+  const auto& leased = state_->store->demand(demand_slot_).entries[demand_index];
+  if (leased.device_block == nullptr) {
+    throw RuntimeError(RuntimeErrorCode::unavailable_expert,
+                       "Expert Lease entry is absent (resident-only key not resident)");
+  }
   const auto workspace_stride = checked_product(
       state_->catalog.kernel.workspace_bytes_per_token,
       state_->catalog.kernel.max_tokens, "per-launch workspace");
@@ -634,9 +670,7 @@ void ExpertLeaseSet::launch(const std::size_t demand_index, const void* input,
       workspace_stride == 0
           ? nullptr
           : static_cast<std::byte*>(state_->workspaces) +
-                (demand_slot_ * state_->catalog.settings.arena_slots +
-                 demand_index) *
-                    workspace_stride;
+                (demand_slot_ * state_->slots() + demand_index) * workspace_stride;
   const ExpertLaunch launch{
       state_->device_pages,
       leased.page_index,
@@ -654,47 +688,62 @@ void ExpertLeaseSet::launch(const std::size_t demand_index, const void* input,
 
 DemandMetrics ExpertLeaseSet::metrics() const noexcept {
   if (state_ == nullptr) return DemandMetrics{};
-  const auto& demand = state_->demands[demand_slot_];
-  std::uint64_t bytes = 0;
-  for (std::size_t index = 0; index < demand.read_count; ++index) {
-    bytes += demand.read_metrics[index].bytes;
-  }
-  return DemandMetrics{demand.read_count, bytes, demand.io_elapsed_ns};
+  const auto& demand = state_->store->demand(demand_slot_);
+  return DemandMetrics{demand.read_count, demand.read_bytes, demand.io_elapsed_ns};
 }
 
 std::span<const FaultReadMetric> ExpertLeaseSet::read_metrics() const noexcept {
   if (state_ == nullptr) return {};
-  const auto& demand = state_->demands[demand_slot_];
+  const auto& demand = state_->store->demand(demand_slot_);
   return {demand.read_metrics.data(), demand.read_count};
 }
 
 bool ExpertLeaseSet::empty() const noexcept {
-  return state_ == nullptr || state_->demands[demand_slot_].count == 0;
+  return state_ == nullptr || state_->store->demand(demand_slot_).count == 0;
 }
 
 void ExpertLeaseSet::release() {
   if (state_ == nullptr) return;
-  auto& demand = state_->demands[demand_slot_];
-  {
-    std::lock_guard lock(state_->demand_mutex);
-    for (std::size_t index = 0; index < demand.lease_count; ++index) {
-      state_->arena_metadata->release(demand.leases[index]);
-    }
-    for (std::size_t index = 0; index < demand.count; ++index) {
-      const auto page = demand.entries[index].page_index;
-      if (page < demand.entry_by_page.size()) {
-        demand.entry_by_page[page] = no_index;
-      }
-    }
-    demand.count = 0;
-    demand.lease_count = 0;
-    demand.read_count = 0;
-    demand.io_elapsed_ns = 0;
-    demand.in_use = false;
-  }
-  state_->page_changed.notify_all();
+  state_->store->release(demand_slot_);
   state_.reset();
 }
+
+// ------------------------------------------------------------- Prefetch --
+
+ExpertPrefetch::ExpertPrefetch(std::shared_ptr<detail::RuntimeState> state,
+                               const std::uint32_t index,
+                               const std::uint32_t generation) noexcept
+    : state_(std::move(state)), index_(index), generation_(generation) {}
+
+ExpertPrefetch::~ExpertPrefetch() noexcept {
+  if (state_ != nullptr) state_->store->drop_prefetch({index_, generation_});
+}
+
+ExpertPrefetch::ExpertPrefetch(ExpertPrefetch&& other) noexcept
+    : state_(std::move(other.state_)), index_(other.index_), generation_(other.generation_) {}
+
+ExpertPrefetch& ExpertPrefetch::operator=(ExpertPrefetch&& other) noexcept {
+  if (this != &other) {
+    if (state_ != nullptr) state_->store->drop_prefetch({index_, generation_});
+    state_ = std::move(other.state_);
+    index_ = other.index_;
+    generation_ = other.generation_;
+  }
+  return *this;
+}
+
+PrefetchStatus ExpertPrefetch::status() const {
+  if (state_ == nullptr) return PrefetchStatus{0, 0, 0, 0, 0, 0, 0, true};
+  return state_->store->prefetch_status({index_, generation_});
+}
+
+PrefetchStatus ExpertPrefetch::wait() {
+  if (state_ == nullptr) return PrefetchStatus{0, 0, 0, 0, 0, 0, 0, true};
+  NvtxRange range("expert_prefetch_wait");
+  return state_->store->wait_prefetch({index_, generation_});
+}
+
+// ---------------------------------------------------------- activation --
 
 std::unique_ptr<PackageRuntime> PackageRuntime::activate(
     const std::filesystem::path& activation_manifest,
@@ -704,32 +753,29 @@ std::unique_ptr<PackageRuntime> PackageRuntime::activate(
 }
 
 std::uint64_t detail::PackageRuntimeActivation::known_allocation_bytes(const PackageCatalog& catalog) {
-  const auto multiply = [](std::size_t count, std::size_t bytes) {
-    return checked_product(count, bytes, "known PackageRuntime allocation");
+  const auto multiply = [](std::uint64_t count, std::uint64_t bytes) {
+    if (count != 0 && bytes > UINT64_MAX / count) {
+      throw RuntimeError(RuntimeErrorCode::resource_exhausted, "PackageRuntime allocation size overflows");
+    }
+    return count * bytes;
   };
-  std::uint64_t total = sizeof(RuntimeState) + sizeof(ExpertArena);
+  std::uint64_t total = sizeof(RuntimeState) + sizeof(ExpertStore);
   const auto add = [&](std::uint64_t bytes) {
     if (bytes > UINT64_MAX - total) {
       throw RuntimeError(RuntimeErrorCode::resource_exhausted, "PackageRuntime allocation sum overflows");
     }
     total += bytes;
   };
-  add(multiply(catalog.settings.arena_slots, catalog.kernel.slot_bytes));
+  const std::uint64_t slots = catalog.settings.arena_slots + catalog.settings.stream_slots;
+  add(multiply(slots, catalog.kernel.slot_bytes));
   add(catalog.kernel.alignment - 1);
   add(multiply(catalog.experts.size(), sizeof(DevicePageEntry)));
-  add(multiply(catalog.settings.demand_slots, sizeof(DemandContext)));
-  const auto per_page = multiply(catalog.experts.size(), 2 * sizeof(std::size_t) + sizeof(std::uint64_t));
-  const auto per_slot = multiply(catalog.settings.arena_slots,
-      sizeof(LeasedExpert) + sizeof(LeaseToken) + sizeof(LoadingReservation) +
-      2 * sizeof(std::size_t) + sizeof(FaultTicket) + sizeof(ReadRequest) +
-      sizeof(ReadCompletion) + sizeof(FaultReadMetric));
-  add(multiply(catalog.settings.demand_slots, per_page));
-  add(multiply(catalog.settings.demand_slots, per_slot));
+  add(StoreLedger::bytes(catalog.settings, catalog.experts.size()));
   // Native routed kernels use ModelRuntime's node workspace, not a second
   // per-demand/per-slot workspace. This is a lower-bound payload preflight,
-  // not a full allocator/CUDA-context/Plugin/io_uring memory ledger.
+  // not a full allocator/CUDA-context/Plugin memory ledger.
   if (catalog.kernel.launch_expert != nullptr) {
-    add(multiply(multiply(catalog.settings.demand_slots, catalog.settings.arena_slots),
+    add(multiply(multiply(catalog.settings.demand_slots, slots),
                  multiply(catalog.kernel.workspace_bytes_per_token, catalog.kernel.max_tokens)));
   }
   return total;
@@ -737,31 +783,7 @@ std::uint64_t detail::PackageRuntimeActivation::known_allocation_bytes(const Pac
 
 std::unique_ptr<PackageRuntime> detail::PackageRuntimeActivation::activate(PackageCatalog catalog) {
   auto state = std::make_shared<RuntimeState>(std::move(catalog));
-  auto runtime =
-      std::unique_ptr<PackageRuntime>(new PackageRuntime(std::move(state)));
-  const auto prewarm_blocks =
-      runtime->state_->catalog.settings.prewarm_blocks;
-  if (prewarm_blocks != 0) {
-    std::vector<ExpertKey> prewarm;
-    prewarm.reserve(prewarm_blocks);
-    for (std::size_t index = 0; index < prewarm_blocks; ++index) {
-      prewarm.push_back(runtime->state_->catalog.experts[index].key);
-    }
-    const auto started = std::chrono::steady_clock::now();
-    NvtxRange prewarm_range("runtime_activation_io_prewarm");
-    const auto receipt = runtime->prefetch(prewarm);
-    const auto stopped = std::chrono::steady_clock::now();
-    if (receipt.accepted != prewarm_blocks || receipt.rejected != 0 ||
-        receipt.coalesced != 0) {
-      throw RuntimeError(RuntimeErrorCode::io_failure,
-                         "Runtime Activation I/O prewarm was incomplete");
-    }
-    runtime->state_->activation_prewarm_reads = receipt.accepted;
-    runtime->state_->activation_prewarm_ns = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(stopped - started)
-            .count());
-  }
-  return runtime;
+  return std::unique_ptr<PackageRuntime>(new PackageRuntime(std::move(state)));
 }
 
 PackageRuntime::PackageRuntime(
@@ -770,15 +792,122 @@ PackageRuntime::PackageRuntime(
 
 PackageRuntime::~PackageRuntime() { shutdown(); }
 
+// --------------------------------------------------------------- demand --
+
+ExpertLeaseSet PackageRuntime::acquire_set(const std::span<const ExpertKey> keys,
+                                           const ExpertAdmission admission) {
+  auto state = state_;
+  {
+    std::lock_guard validation_lock(state->routed_validation_mutex);
+    state->routed_validation_sealed = true;
+  }
+  NvtxRange range("expert_acquire_set");
+  const auto context = state->store->acquire(keys, admission, true);
+  return ExpertLeaseSet(std::move(state), context);
+}
+
+ExpertLeaseSet PackageRuntime::acquire_set(const std::span<const ExpertKey> keys,
+                                           const std::size_t required,
+                                           const ExpertAdmission admission) {
+  auto state = state_;
+  {
+    std::lock_guard validation_lock(state->routed_validation_mutex);
+    state->routed_validation_sealed = true;
+  }
+  NvtxRange range("expert_acquire_set");
+  const auto context = state->store->acquire(keys, admission, true, required);
+  return ExpertLeaseSet(std::move(state), context);
+}
+
+ExpertLeaseSet PackageRuntime::acquire_resident(const std::span<const ExpertKey> keys) noexcept {
+  auto state = state_;
+  {
+    std::lock_guard validation_lock(state->routed_validation_mutex);
+    state->routed_validation_sealed = true;
+  }
+  const auto context = state->store->acquire_resident(keys);
+  if (context == detail::no_index) return {};
+  return ExpertLeaseSet(std::move(state), context);
+}
+
+ExpertPrefetch PackageRuntime::prefetch(const std::span<const ExpertKey> keys,
+                                        const ExpertAdmission admission) {
+  const auto id = state_->store->prefetch(keys, admission);
+  return ExpertPrefetch(state_, id.index, id.generation);
+}
+
+LeasedExpert PackageRuntime::acquire_stream(const ExpertKey key) {
+  {
+    std::lock_guard validation_lock(state_->routed_validation_mutex);
+    state_->routed_validation_sealed = true;
+  }
+  NvtxRange range("expert_acquire_stream");
+  return state_->store->acquire_stream(key);
+}
+
+bool PackageRuntime::try_acquire_stream(const ExpertKey key, LeasedExpert& out) {
+  {
+    std::lock_guard validation_lock(state_->routed_validation_mutex);
+    state_->routed_validation_sealed = true;
+  }
+  return state_->store->try_acquire_stream(key, out);
+}
+
+std::size_t PackageRuntime::acquire_stream_any(const std::span<const ExpertKey> pending,
+                                               LeasedExpert& out) {
+  {
+    std::lock_guard validation_lock(state_->routed_validation_mutex);
+    state_->routed_validation_sealed = true;
+  }
+  NvtxRange range("expert_acquire_stream_any");
+  return state_->store->acquire_stream_any(pending, out);
+}
+
+void PackageRuntime::release_stream_layer(const std::uint32_t layer_id) noexcept {
+  state_->store->release_stream_layer(layer_id);
+}
+
+void PackageRuntime::start_prewarm() { state_->store->start_prewarm(); }
+
+void PackageRuntime::wait_prewarm() {
+  NvtxRange range("expert_prewarm_wait");
+  state_->store->wait_prewarm();
+}
+
+void PackageRuntime::set_stream_read_limit(const std::size_t max_in_flight) noexcept {
+  state_->store->set_stream_read_limit(max_in_flight);
+}
+
+std::size_t PackageRuntime::speculate(const std::span<const ExpertKey> candidates,
+                                      const std::size_t cap) {
+  return state_->store->speculate(candidates, cap);
+}
+
+std::size_t PackageRuntime::speculate_prefill(const std::span<const ExpertKey> candidates,
+                                              const std::size_t cap) {
+  return state_->store->speculate(candidates, cap, true);
+}
+
+void PackageRuntime::set_speculation_chunks(const std::size_t chunks) {
+  state_->store->set_speculation_chunks(chunks);
+}
+
+void PackageRuntime::set_prefill_lfu(const double score) { state_->store->set_prefill_lfu(score); }
+
+void PackageRuntime::set_eviction(const ExpertEviction policy, const double half_life_tokens) {
+  state_->store->set_eviction(
+      policy == ExpertEviction::lfu ? detail::EvictionPolicy::lfu : detail::EvictionPolicy::lru,
+      half_life_tokens);
+}
+
+// ------------------------------------------------------ resident windows --
+
 ResidentExpertWindow PackageRuntime::prepare_resident_window(
     const ResidentNodeDescriptorV1& node, const RoutedDomainDescriptorV1& domain,
     const std::size_t max_additional_bytes) {
   auto state = state_;
-  {
-    std::lock_guard lock(state->demand_mutex);
-    if (state->shutting_down) {
-      throw RuntimeError(RuntimeErrorCode::shutting_down, "Resident Window preparation after shutdown");
-    }
+  if (state->store->shutting_down()) {
+    throw RuntimeError(RuntimeErrorCode::shutting_down, "Resident Window preparation after shutdown");
   }
   const auto& extension = state->catalog.kernel.resident_routed;
   const auto end = static_cast<std::uint64_t>(domain.expert_id_start) + domain.expert_count;
@@ -801,7 +930,7 @@ ResidentExpertWindow PackageRuntime::prepare_resident_window(
   }
   const auto native_bytes = extension.allocation_bound(state->routed_kernel_context, &node, &domain);
   const auto arrays = checked_product(domain.expert_count,
-      sizeof(ExpertKey) + sizeof(LeaseToken) + sizeof(RoutedExpertBindingV1), "Resident Window preparation");
+      sizeof(ExpertKey) + sizeof(RoutedExpertBindingV1), "Resident Window preparation");
   constexpr auto owner_bytes = sizeof(detail::ResidentWindowState);
   if (!native_bytes || max_additional_bytes < owner_bytes ||
       arrays > max_additional_bytes - owner_bytes ||
@@ -810,40 +939,28 @@ ResidentExpertWindow PackageRuntime::prepare_resident_window(
                        "Resident Window exceeds its reserved preparation budget");
   }
   std::vector<ExpertKey> keys(domain.expert_count);
-  std::vector<LeaseToken> reservations;
-  reservations.reserve(domain.expert_count);
   std::vector<RoutedExpertBindingV1> bindings(domain.expert_count);
-  ScopeExit release_reservations([&]() noexcept {
-    try { for (const auto& token : reservations) state->arena_metadata->release(token); }
-    catch (...) { std::terminate(); }
-  });
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    keys[i] = {domain.layer_id, static_cast<std::uint32_t>(domain.expert_id_start + i)};
+  }
   {
-    std::lock_guard lock(state->demand_mutex);
-    if (state->shutting_down) {
-      throw RuntimeError(RuntimeErrorCode::shutting_down, "Resident Window preparation after shutdown");
-    }
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-      keys[i] = {domain.layer_id, static_cast<std::uint32_t>(domain.expert_id_start + i)};
-      const auto* record = find_expert(state->catalog, keys[i]);
-      if (!record || !state->arena_metadata->ready(record->page_index)) {
-        throw RuntimeError(RuntimeErrorCode::unavailable_expert,
-                           "Resident Window domain is not already completely ready");
-      }
-      // Hold all original pages while acquiring the ordinary private Lease.
-      // This prevents a concurrent demand from evicting a prechecked page and
-      // accidentally turning preparation into I/O. No mutex spans acquire().
-      reservations.push_back(state->arena_metadata->acquire_ready(record->page_index));
-    }
+    std::lock_guard validation_lock(state->routed_validation_mutex);
+    state->routed_validation_sealed = true;
   }
   auto window = std::make_unique<detail::ResidentWindowState>();
   window->runtime = state;
   window->domain = domain;
-  window->lease = acquire(keys);
-  if (window->lease.metrics().filesystem_reads != 0) {
-    throw RuntimeError(RuntimeErrorCode::io_failure, "Resident Window unexpectedly performed I/O");
+  // Preparation, not online demand: every Expert must already be ready. The
+  // store pins them atomically or fails without any read.
+  try {
+    window->lease = ExpertLeaseSet(state, state->store->acquire(keys, ExpertAdmission::cache, false));
+  } catch (const RuntimeError& error) {
+    if (error.code() != RuntimeErrorCode::unavailable_expert) throw;
+    throw RuntimeError(RuntimeErrorCode::unavailable_expert,
+                       "Resident Window domain is not already completely ready");
   }
   const auto leased = window->lease.experts();
-  if (leased.size() != keys.size()) {
+  if (leased.size() != keys.size() || window->lease.metrics().filesystem_reads != 0) {
     throw RuntimeError(RuntimeErrorCode::stale_completion, "Resident Window Lease is incomplete");
   }
   for (std::size_t i = 0; i < leased.size(); ++i) {
@@ -873,11 +990,8 @@ ResidentExpertWindow PackageRuntime::prepare_resident_window(
     throw RuntimeError(RuntimeErrorCode::unsupported_kernel,
         "Resident Window Plugin preparation failed: " + std::string(reason ? reason : "unspecified"));
   }
-  {
-    std::lock_guard lock(state->demand_mutex);
-    if (state->shutting_down) {
-      throw RuntimeError(RuntimeErrorCode::shutting_down, "Resident Window stopped during preparation");
-    }
+  if (state->store->shutting_down()) {
+    throw RuntimeError(RuntimeErrorCode::shutting_down, "Resident Window stopped during preparation");
   }
   return ResidentExpertWindow(std::move(window));
 }
@@ -885,25 +999,23 @@ ResidentExpertWindow PackageRuntime::prepare_resident_window(
 DeviceArenaCopyReceipt PackageRuntime::copy_resident_arena_to_device(
     const std::size_t max_additional_bytes) {
   auto state = state_;
-  // Block both a first acquire sealing the validated nodes and any prefetch
-  // reserving an I/O destination. No in-flight work is allowed during placement.
-  std::scoped_lock lock(state->routed_validation_mutex, state->demand_mutex);
-  if (state->shutting_down) {
+  // Block a first acquire sealing the validated nodes while placing.
+  std::lock_guard validation_lock(state->routed_validation_mutex);
+  if (state->store->shutting_down()) {
     throw RuntimeError(RuntimeErrorCode::shutting_down,
                        "device Arena placement after shutdown");
   }
-  const auto resident = state->arena_metadata->snapshot();
+  const auto counters = state->store->counters();
+  const auto& arena = counters.arena;
   if (state->device_arena_allocation || state->routed_validation_sealed ||
-      state->acquisitions.load() != 0 || resident.ready != resident.pages ||
-      resident.pages == 0 || resident.slots < resident.pages ||
-      resident.loading != 0 || resident.pinned != 0 ||
-      std::any_of(state->demands.begin(), state->demands.end(),
-                  [](const auto& demand) { return demand.in_use; })) {
+      counters.acquisitions != 0 || !state->store->idle() ||
+      state->catalog.settings.stream_slots != 0 || arena.ready != arena.pages ||
+      arena.pages == 0 || arena.slots < arena.pages) {
     throw RuntimeError(RuntimeErrorCode::incompatible_package,
                        "device Arena placement requires an unused fully resident pool");
   }
   constexpr std::size_t verification_bytes = 65536;
-  const auto bytes = checked_product(resident.slots, resident.slot_bytes, "device Arena");
+  const auto bytes = checked_product(arena.slots, arena.slot_bytes, "device Arena");
   const auto padding = state->catalog.kernel.alignment - 1;
   if (max_additional_bytes < verification_bytes ||
       padding > max_additional_bytes - verification_bytes ||
@@ -912,13 +1024,13 @@ DeviceArenaCopyReceipt PackageRuntime::copy_resident_arena_to_device(
                        "device Arena copy exceeds reserved activation budget");
   }
   const auto allocation_bytes = bytes + padding;
-  const auto old_base = reinterpret_cast<std::uintptr_t>(state->device_arena);
-  for (std::size_t i = 0; i < resident.pages; ++i) {
-    const auto page = state->arena_metadata->page_snapshot(i);
+  const auto old_base = state->store->device_base();
+  for (std::size_t i = 0; i < arena.pages; ++i) {
+    const auto page = state->store->page(i);
     const auto& device = state->device_pages[i];
-    if (page.state != PageState::ready || page.slot >= resident.slots ||
+    if (page.state != PageState::ready || page.slot >= arena.slots ||
         device.ready != 1 || device.generation != page.generation ||
-        device.address != old_base + page.slot * resident.slot_bytes) {
+        device.address != old_base + page.slot * arena.slot_bytes) {
       throw RuntimeError(RuntimeErrorCode::stale_completion,
                          "device Arena placement found inconsistent Page Table");
     }
@@ -948,11 +1060,12 @@ DeviceArenaCopyReceipt PackageRuntime::copy_resident_arena_to_device(
   }
   // No throwing operations or allocation after this point. All pages remain
   // ready forever in this fully resident mode; acquire cannot cause eviction.
-  for (std::size_t i = 0; i < resident.pages; ++i) {
+  for (std::size_t i = 0; i < arena.pages; ++i) {
     auto& page = state->device_pages[i];
     stage_device_page(page, address + (page.address - old_base), page.generation);
     publish_device_page(page);
   }
+  state->store->rebase_device(address);
   state->device_arena = device;
   state->device_arena_allocation = allocation;
   cleanup.dismiss();
@@ -1014,600 +1127,15 @@ void PackageRuntime::validate_routed_node(
 
 void PackageRuntime::shutdown() noexcept {
   if (state_ == nullptr) return;
-  {
-    std::lock_guard lock(state_->demand_mutex);
-    state_->shutting_down = true;
-  }
-  state_->page_changed.notify_all();
-}
-
-ExpertLeaseSet PackageRuntime::acquire(
-    const std::span<const ExpertKey> demand) {
-  return acquire(demand, {});
-}
-
-ExpertLeaseSet PackageRuntime::acquire(
-    const std::span<const ExpertKey> demand, ExpertReadyObserver observer) {
-  if ((observer.ready == nullptr) != (observer.quiesce == nullptr)) {
-    throw std::invalid_argument("progressive acquire requires ready and quiesce callbacks");
-  }
-  auto state = state_;
-  if (demand.empty() ||
-      demand.size() > state->catalog.settings.arena_slots) {
-    throw RuntimeError(RuntimeErrorCode::resource_exhausted,
-                       "Demand Set size exceeds its bounded request storage");
-  }
-  {
-    std::lock_guard validation_lock(state->routed_validation_mutex);
-    state->routed_validation_sealed = true;
-  }
-
-  std::size_t context_index = state->demands.size();
-  {
-    std::lock_guard lock(state->demand_mutex);
-    if (state->shutting_down) {
-      throw RuntimeError(RuntimeErrorCode::shutting_down,
-                         "PackageRuntime is shutting down");
-    }
-    for (std::size_t index = 0; index < state->demands.size(); ++index) {
-      if (!state->demands[index].in_use) {
-        context_index = index;
-        state->demands[index].in_use = true;
-        break;
-      }
-    }
-  }
-  if (context_index == state->demands.size()) {
-    throw RuntimeError(RuntimeErrorCode::resource_exhausted,
-                       "all bounded Demand slots are in use");
-  }
-
-  auto& context = state->demands[context_index];
-  context.count = demand.size();
-  context.lease_count = 0;
-  context.read_count = 0;
-  context.io_elapsed_ns = 0;
-  std::size_t unique_pages = 0;
-  std::size_t fault_count = 0;
-  std::size_t reservation_count = 0;
-  std::size_t claimed_reservations = 0;
-  std::size_t resolved_count = 0;
-  std::size_t published_faults = 0;
-
-  const auto notify_leases = [&](const std::size_t begin) {
-    if (observer.ready == nullptr || begin == context.lease_count) return;
-    for (std::size_t i = begin; i < context.lease_count; ++i) {
-      const auto& lease = context.leases[i];
-      context.entries[i] = LeasedExpert{
-          state->catalog.experts[lease.page].key, lease.page, lease.generation,
-          static_cast<std::byte*>(state->device_arena) +
-              lease.slot * state->catalog.kernel.slot_bytes,
-          state->catalog.kernel.slot_bytes};
-    }
-    // No metadata mutex is held; these metadata entries are borrowed only for
-    // this call. Real pins were acquired before anything becomes executable.
-    observer.ready(observer.context,
-        {context.entries.data() + begin, context.lease_count - begin});
-  };
-
-  const auto cleanup = [&]() noexcept {
-    try {
-      std::lock_guard lock(state->demand_mutex);
-      for (std::size_t index = 0; index < context.lease_count; ++index) {
-        try {
-          state->arena_metadata->release(context.leases[index]);
-        } catch (...) {
-        }
-        const auto page = context.leases[index].page;
-        if (page < context.lease_by_page.size()) {
-          context.lease_by_page[page] = no_index;
-        }
-      }
-      for (std::size_t index = 0; index < resolved_count; ++index) {
-        const auto page = context.original_pages[index];
-        if (page < context.entry_by_page.size()) {
-          context.entry_by_page[page] = no_index;
-        }
-      }
-      for (std::size_t index = claimed_reservations;
-           index < reservation_count; ++index) {
-        static_cast<void>(
-            state->arena_metadata->cancel_reservation(context.reservations[index]));
-      }
-      for (std::size_t index = 0; index < fault_count; ++index) {
-        const auto& ticket = context.faults[index];
-        const auto page = state->arena_metadata->page_snapshot(ticket.page);
-        if (page.state == PageState::loading &&
-            page.generation == ticket.generation) {
-          state->arena_metadata->abort_fault(ticket);
-          invalidate_device_page(state->device_pages[ticket.page]);
-        }
-      }
-      context.count = 0;
-      context.lease_count = 0;
-      context.read_count = 0;
-      context.io_elapsed_ns = 0;
-      context.in_use = false;
-    } catch (...) {
-      std::terminate();
-    }
-    state->page_changed.notify_all();
-  };
-  ScopeExit rollback(cleanup);
-
-  try {
-    for (std::size_t index = 0; index < demand.size(); ++index) {
-      const auto* record = find_expert(state->catalog, demand[index]);
-      if (record == nullptr) {
-        throw RuntimeError(RuntimeErrorCode::unavailable_expert,
-                           "Demand Set contains an unavailable Expert Key");
-      }
-      context.original_pages[index] = record->page_index;
-      context.pages[index] = record->page_index;
-      ++resolved_count;
-    }
-    const auto demand_pages_end =
-        context.pages.begin() +
-        static_cast<std::vector<std::size_t>::difference_type>(demand.size());
-    std::sort(context.pages.begin(), demand_pages_end);
-    for (std::size_t index = 0; index < demand.size(); ++index) {
-      if (index == 0 || context.pages[index] != context.pages[index - 1]) {
-        context.pages[unique_pages++] = context.pages[index];
-      }
-    }
-
-    {
-      std::lock_guard lock(state->demand_mutex);
-      std::size_t absent_pages = 0;
-      for (std::size_t index = 0; index < unique_pages; ++index) {
-        const auto page_index = context.pages[index];
-        const auto page = state->arena_metadata->page_snapshot(page_index);
-        if (page.state == PageState::ready) {
-          context.leases[context.lease_count++] =
-              state->arena_metadata->acquire_ready(page_index);
-          continue;
-        }
-        if (page.state == PageState::loading) {
-          context.reservations[reservation_count++] =
-              state->arena_metadata->reserve_loading(page_index);
-          state->coalesced_faults.fetch_add(1, std::memory_order_relaxed);
-          continue;
-        }
-        context.pages[absent_pages++] = page_index;
-      }
-      for (std::size_t index = 0; index < absent_pages; ++index) {
-        const auto page_index = context.pages[index];
-        std::optional<FaultTicket> ticket;
-        try {
-          ticket = state->arena_metadata->begin_fault(page_index, true);
-        } catch (const std::runtime_error&) {
-          throw RuntimeError(RuntimeErrorCode::resource_exhausted,
-                             "Arena has no slot for the complete Demand Set");
-        }
-        if (!ticket.has_value()) {
-          throw RuntimeError(RuntimeErrorCode::resource_exhausted,
-                             "Arena refused a demand Expert Fault");
-        }
-        if (ticket->evicted_page.has_value()) {
-          invalidate_device_page(
-              state->device_pages[*ticket->evicted_page]);
-        }
-        context.faults[fault_count] = *ticket;
-        const auto& record = state->catalog.experts[page_index];
-        context.reads[fault_count] = detail::ReadRequest{
-            record.file_index,
-            record.offset,
-            record.bytes,
-            static_cast<std::byte*>(state->arena) +
-                ticket->slot * state->catalog.kernel.slot_bytes,
-            fault_count + 1};
-        context.read_metrics[fault_count] = {};
-        ++fault_count;
-      }
-    }
-
-    notify_leases(0);
-    if (fault_count != 0) {
-      detail::IoBatchResult batch{};
-      std::uint64_t returned_bytes = 0;
-      const auto verify_read = [&](const std::size_t index) {
-        if (index >= fault_count || context.read_metrics[index].bytes != 0) {
-          throw RuntimeError(RuntimeErrorCode::stale_completion,
-                             "progressive completion is duplicate or out of range");
-        }
-        const auto& completion = context.completions[index];
-        const auto& request = context.reads[index];
-        if (completion.identity != request.identity ||
-            completion.error_number != 0 ||
-            completion.result_bytes != static_cast<std::int64_t>(request.bytes)) {
-          throw RuntimeError(RuntimeErrorCode::io_failure,
-                             "Expert Fault read " + std::to_string(index) +
-                                 " failed: errno=" +
-                                 std::to_string(completion.error_number) +
-                                 " returned=" +
-                                 std::to_string(completion.result_bytes) +
-                                 " expected=" +
-                                 std::to_string(request.bytes));
-        }
-        returned_bytes += static_cast<std::uint64_t>(completion.result_bytes);
-        if (state->catalog.settings.fault_integrity ==
-                detail::FaultIntegrity::sha256 &&
-            !digest_matches(
-                {static_cast<const std::byte*>(request.destination),
-                 request.bytes},
-                state->catalog.experts[context.faults[index].page].sha256)) {
-          throw RuntimeError(RuntimeErrorCode::io_failure,
-                             "Expert Fault block SHA-256 differs");
-        }
-        context.read_metrics[index] = FaultReadMetric{
-            state->catalog.experts[context.faults[index].page].key,
-            request.bytes, completion.latency_ns};
-      };
-      const auto publish_prefix = [&] {
-        const auto begin = context.lease_count;
-        {
-          std::lock_guard lock(state->demand_mutex);
-          if (state->shutting_down) {
-            throw RuntimeError(RuntimeErrorCode::shutting_down,
-                               "PackageRuntime shut down during progressive Fault");
-          }
-          // Preserve the old canonical-page LRU touch order, independently of
-          // CQ arrival order. An unfinished first read may still hold the tail.
-          while (published_faults < fault_count &&
-                 context.read_metrics[published_faults].bytes != 0) {
-            const auto& ticket = context.faults[published_faults];
-            const auto page = state->arena_metadata->page_snapshot(ticket.page);
-            if (page.state != PageState::loading || page.slot != ticket.slot ||
-                page.generation != ticket.generation) {
-              throw RuntimeError(RuntimeErrorCode::stale_completion,
-                                 "progressive Expert Fault has stale generation");
-            }
-            const auto address = reinterpret_cast<std::uintptr_t>(
-                static_cast<std::byte*>(state->device_arena) +
-                    ticket.slot * state->catalog.kernel.slot_bytes);
-            stage_device_page(state->device_pages[ticket.page], address,
-                              ticket.generation);
-            state->arena_metadata->publish_ready(ticket);
-            publish_device_page(state->device_pages[ticket.page]);
-            context.leases[context.lease_count++] =
-                state->arena_metadata->acquire_ready(ticket.page);
-            ++published_faults;
-          }
-        }
-        state->page_changed.notify_all();
-        notify_leases(begin);
-      };
-      auto completed_read = [&](const std::size_t index) {
-        verify_read(index);
-        publish_prefix();
-      };
-      {
-        NvtxRange io_range("blockstore_io_batch");
-        state->io_batch.acquire();
-        ScopeExit release_io([&] { state->io_batch.release(); });
-        if (observer.ready != nullptr) {
-          batch = state->io_engine->read_batch_progressive(
-              {context.reads.data(), fault_count},
-              {context.completions.data(), fault_count},
-              {&completed_read, [](void* opaque, const std::size_t index) {
-                (*static_cast<decltype(completed_read)*>(opaque))(index);
-              }});
-        } else {
-          batch = state->io_engine->read_batch(
-              {context.reads.data(), fault_count},
-              {context.completions.data(), fault_count});
-        }
-      }
-      state->filesystem_reads.fetch_add(batch.submitted,
-                                        std::memory_order_relaxed);
-      state->last_io_elapsed_ns.store(batch.elapsed_ns, std::memory_order_relaxed);
-      context.io_elapsed_ns = batch.elapsed_ns;
-      if (observer.ready == nullptr) {
-        for (std::size_t i = 0; i < fault_count; ++i) verify_read(i);
-      } else if (published_faults != fault_count) {
-        throw RuntimeError(RuntimeErrorCode::io_failure,
-                           "progressive I/O returned an incomplete Demand");
-      }
-      state->filesystem_bytes.fetch_add(returned_bytes,
-                                        std::memory_order_relaxed);
-      context.read_count = fault_count;
-    }
-
-    {
-      std::unique_lock lock(state->demand_mutex);
-      if (state->shutting_down) {
-        throw RuntimeError(RuntimeErrorCode::shutting_down,
-                           "PackageRuntime shut down during Expert Fault");
-      }
-      for (std::size_t index = published_faults; index < fault_count; ++index) {
-        const auto& ticket = context.faults[index];
-        const auto page = state->arena_metadata->page_snapshot(ticket.page);
-        if (page.state != PageState::loading || page.slot != ticket.slot ||
-            page.generation != ticket.generation) {
-          throw RuntimeError(RuntimeErrorCode::stale_completion,
-                             "Expert Fault completion has a stale generation");
-        }
-        const auto address = reinterpret_cast<std::uintptr_t>(
-            static_cast<std::byte*>(state->device_arena) +
-            ticket.slot * state->catalog.kernel.slot_bytes);
-        stage_device_page(state->device_pages[ticket.page], address,
-                          ticket.generation);
-      }
-      if (published_faults < fault_count) {
-        NvtxRange publish_range("device_page_table_publish");
-        for (std::size_t index = published_faults; index < fault_count; ++index) {
-          const auto& ticket = context.faults[index];
-          state->arena_metadata->publish_ready(ticket);
-          publish_device_page(state->device_pages[ticket.page]);
-          context.leases[context.lease_count++] =
-              state->arena_metadata->acquire_ready(ticket.page);
-        }
-      }
-      fault_count = 0;
-      state->page_changed.notify_all();
-
-      while (claimed_reservations < reservation_count) {
-        const auto reservation = context.reservations[claimed_reservations];
-        state->page_changed.wait(lock, [&] {
-          const auto page =
-              state->arena_metadata->page_snapshot(reservation.page);
-          return state->shutting_down || page.state != PageState::loading ||
-                 page.generation != reservation.generation;
-        });
-        if (state->shutting_down) {
-          throw RuntimeError(RuntimeErrorCode::shutting_down,
-                             "PackageRuntime shut down while coalescing a Fault");
-        }
-        const auto page =
-            state->arena_metadata->page_snapshot(reservation.page);
-        if (page.state != PageState::ready ||
-            page.generation != reservation.generation) {
-          throw RuntimeError(RuntimeErrorCode::io_failure,
-                             "coalesced Expert Fault did not publish ready state");
-        }
-        context.leases[context.lease_count++] =
-            state->arena_metadata->claim_ready(reservation);
-        // Transfer the reservation to the Lease before a callback can throw:
-        // cleanup must not release it and then cancel the same pin again.
-        ++claimed_reservations;
-        if (observer.ready != nullptr) {
-          lock.unlock();
-          notify_leases(context.lease_count - 1);
-          lock.lock();
-        }
-      }
-      reservation_count = 0;
-
-      for (std::size_t index = 0; index < context.lease_count; ++index) {
-        const auto page_index = context.leases[index].page;
-        if (page_index >= context.lease_by_page.size() ||
-            context.lease_by_page[page_index] != no_index) {
-          throw RuntimeError(RuntimeErrorCode::stale_completion,
-                             "Demand Set completed a duplicate Expert Lease");
-        }
-        context.lease_by_page[page_index] = index;
-      }
-      for (std::size_t index = 0; index < demand.size(); ++index) {
-        const auto page_index = context.original_pages[index];
-        const auto lease_index = context.lease_by_page[page_index];
-        if (lease_index == no_index || lease_index >= context.lease_count) {
-          throw RuntimeError(RuntimeErrorCode::stale_completion,
-                             "Demand Set has no completed Expert Lease");
-        }
-        const auto& lease = context.leases[lease_index];
-        const auto* device_block =
-            static_cast<const std::byte*>(state->device_arena) +
-            lease.slot * state->catalog.kernel.slot_bytes;
-        context.entries[index] = LeasedExpert{
-            demand[index], lease.page, lease.generation, device_block,
-            state->catalog.kernel.slot_bytes};
-        context.entry_by_page[page_index] = index;
-      }
-      for (std::size_t index = 0; index < context.lease_count; ++index) {
-        context.lease_by_page[context.leases[index].page] = no_index;
-      }
-      state->acquisitions.fetch_add(1, std::memory_order_relaxed);
-    }
-    rollback.dismiss();
-    return ExpertLeaseSet(std::move(state), context_index);
-  } catch (...) {
-    // The I/O engine's exception contract already retired every submitted
-    // destination. Drain queued GPU work before rollback releases any pins.
-    if (observer.quiesce != nullptr) observer.quiesce(observer.context);
-    throw;
-  }
-}
-
-PrefetchReceipt PackageRuntime::prefetch(
-    const std::span<const ExpertKey> hints) {
-  auto state = state_;
-  if (hints.empty()) return PrefetchReceipt{0, 0, 0};
-  if (hints.size() > state->catalog.settings.arena_slots) {
-    return PrefetchReceipt{0, hints.size(), 0};
-  }
-  std::size_t context_index = state->demands.size();
-  {
-    std::lock_guard lock(state->demand_mutex);
-    if (state->shutting_down) {
-      throw RuntimeError(RuntimeErrorCode::shutting_down,
-                         "PackageRuntime is shutting down");
-    }
-    for (std::size_t index = 0; index < state->demands.size(); ++index) {
-      if (!state->demands[index].in_use) {
-        context_index = index;
-        state->demands[index].in_use = true;
-        break;
-      }
-    }
-  }
-  if (context_index == state->demands.size()) {
-    return PrefetchReceipt{0, hints.size(), 0};
-  }
-
-  auto& context = state->demands[context_index];
-  std::size_t candidates = 0;
-  std::size_t fault_count = 0;
-  std::size_t rejected = 0;
-  std::size_t coalesced = 0;
-  const auto cleanup = [&]() noexcept {
-    try {
-      std::lock_guard lock(state->demand_mutex);
-      for (std::size_t index = 0; index < fault_count; ++index) {
-        const auto& ticket = context.faults[index];
-        const auto page = state->arena_metadata->page_snapshot(ticket.page);
-        if (page.state == PageState::loading &&
-            page.generation == ticket.generation) {
-          state->arena_metadata->abort_fault(ticket);
-          invalidate_device_page(state->device_pages[ticket.page]);
-        }
-      }
-      context.in_use = false;
-      context.count = 0;
-      context.lease_count = 0;
-    } catch (...) {
-      std::terminate();
-    }
-    state->page_changed.notify_all();
-  };
-  ScopeExit rollback(cleanup);
-
-  for (const auto key : hints) {
-    const auto* record = find_expert(state->catalog, key);
-    if (record == nullptr) {
-      ++rejected;
-    } else {
-      context.pages[candidates++] = record->page_index;
-    }
-  }
-  const auto candidate_pages_end =
-      context.pages.begin() +
-      static_cast<std::vector<std::size_t>::difference_type>(candidates);
-  std::sort(context.pages.begin(), candidate_pages_end);
-  std::size_t unique = 0;
-  for (std::size_t index = 0; index < candidates; ++index) {
-    if (index != 0 && context.pages[index] == context.pages[index - 1]) {
-      ++coalesced;
-    } else {
-      context.pages[unique++] = context.pages[index];
-    }
-  }
-
-  {
-    std::lock_guard lock(state->demand_mutex);
-    for (std::size_t index = 0; index < unique; ++index) {
-      const auto page_index = context.pages[index];
-      const auto page = state->arena_metadata->page_snapshot(page_index);
-      if (page.state == PageState::ready) {
-        ++rejected;
-        continue;
-      }
-      if (page.state == PageState::loading) {
-        ++coalesced;
-        continue;
-      }
-      const auto ticket = state->arena_metadata->begin_fault(page_index, false);
-      if (!ticket.has_value()) {
-        ++rejected;
-        continue;
-      }
-      context.faults[fault_count] = *ticket;
-      const auto& record = state->catalog.experts[page_index];
-      context.reads[fault_count] = detail::ReadRequest{
-          record.file_index,
-          record.offset,
-          record.bytes,
-          static_cast<std::byte*>(state->arena) +
-              ticket->slot * state->catalog.kernel.slot_bytes,
-          fault_count + 1};
-      ++fault_count;
-    }
-  }
-
-  if (fault_count == 0) {
-    rollback.dismiss();
-    {
-      std::lock_guard lock(state->demand_mutex);
-      context.in_use = false;
-    }
-    return PrefetchReceipt{0, rejected, coalesced};
-  }
-
-  detail::IoBatchResult batch{};
-  {
-    NvtxRange io_range("blockstore_io_batch");
-    state->io_batch.acquire();
-    ScopeExit release_io([&] { state->io_batch.release(); });
-    batch = state->io_engine->read_batch(
-        {context.reads.data(), fault_count},
-        {context.completions.data(), fault_count});
-  }
-  state->filesystem_reads.fetch_add(batch.submitted, std::memory_order_relaxed);
-  state->last_io_elapsed_ns.store(batch.elapsed_ns, std::memory_order_relaxed);
-  std::uint64_t returned_bytes = 0;
-  bool valid = true;
-  for (std::size_t index = 0; index < fault_count; ++index) {
-    const auto& completion = context.completions[index];
-    const auto& request = context.reads[index];
-    valid = valid && completion.identity == request.identity &&
-            completion.error_number == 0 &&
-            completion.result_bytes == static_cast<std::int64_t>(request.bytes);
-    if (completion.result_bytes > 0) {
-      returned_bytes += static_cast<std::uint64_t>(completion.result_bytes);
-    }
-    if (valid && state->catalog.settings.fault_integrity ==
-                     detail::FaultIntegrity::sha256) {
-      valid = digest_matches(
-          {static_cast<const std::byte*>(request.destination), request.bytes},
-          state->catalog.experts[context.faults[index].page].sha256);
-    }
-  }
-  state->filesystem_bytes.fetch_add(returned_bytes, std::memory_order_relaxed);
-  if (!valid) {
-    rejected += fault_count;
-    return PrefetchReceipt{0, rejected, coalesced};
-  }
-
-  {
-    std::lock_guard lock(state->demand_mutex);
-    if (state->shutting_down) {
-      throw RuntimeError(RuntimeErrorCode::shutting_down,
-                         "PackageRuntime shut down during prefetch");
-    }
-    for (std::size_t index = 0; index < fault_count; ++index) {
-      const auto& ticket = context.faults[index];
-      const auto page = state->arena_metadata->page_snapshot(ticket.page);
-      if (page.state != PageState::loading || page.slot != ticket.slot ||
-          page.generation != ticket.generation) {
-        throw RuntimeError(RuntimeErrorCode::stale_completion,
-                           "prefetch completion has a stale generation");
-      }
-      const auto address = reinterpret_cast<std::uintptr_t>(
-          static_cast<std::byte*>(state->device_arena) +
-          ticket.slot * state->catalog.kernel.slot_bytes);
-      stage_device_page(state->device_pages[ticket.page], address,
-                        ticket.generation);
-    }
-    {
-      NvtxRange publish_range("device_page_table_publish");
-      for (std::size_t index = 0; index < fault_count; ++index) {
-        const auto& ticket = context.faults[index];
-        state->arena_metadata->publish_ready(ticket);
-        publish_device_page(state->device_pages[ticket.page]);
-      }
-    }
-    context.in_use = false;
-  }
-  state->page_changed.notify_all();
-  const auto accepted = fault_count;
-  fault_count = 0;
-  rollback.dismiss();
-  return PrefetchReceipt{accepted, rejected, coalesced};
+  state_->store->shutdown();
 }
 
 RuntimeSnapshot PackageRuntime::snapshot() const {
-  const auto arena = state_->arena_metadata->snapshot();
+  const auto store = state_->store->counters();
+  const auto& arena = store.arena;
+  const auto& settings = state_->catalog.settings;
   std::string_view io_mode;
-  switch (state_->catalog.settings.io_mode) {
+  switch (settings.io_mode) {
     case detail::IoMode::direct_pread:
       io_mode = "direct-pread";
       break;
@@ -1615,28 +1143,55 @@ RuntimeSnapshot PackageRuntime::snapshot() const {
       io_mode = "io-uring-direct";
       break;
   }
-  return RuntimeSnapshot{
-      state_->catalog.packages.size(),
-      state_->catalog.experts.size(),
-      state_->catalog.packages.size(),
-      state_->catalog.settings.arena_slots,
-      state_->catalog.kernel.slot_bytes,
-      state_->catalog.settings.demand_slots,
-      state_->catalog.settings.queue_depth,
-      state_->activation_prewarm_reads,
-      state_->activation_prewarm_ns,
-      arena.ready,
-      arena.pinned,
-      arena.loading,
-      state_->acquisitions.load(),
-      arena.faults,
-      state_->coalesced_faults.load(),
-      state_->filesystem_reads.load(),
-      state_->filesystem_bytes.load(),
-      state_->last_io_elapsed_ns.load(),
-      io_mode,
-      state_->fixed_files,
-      state_->fixed_buffers};
+  RuntimeSnapshot result{};
+  result.packages = state_->catalog.packages.size();
+  result.expert_pages = state_->catalog.experts.size();
+  result.open_files = state_->catalog.packages.size();
+  result.arena_slots = state_->slots();
+  result.arena_slot_bytes = state_->catalog.kernel.slot_bytes;
+  result.demand_slots = settings.demand_slots;
+  result.queue_depth = settings.queue_depth;
+  result.activation_prewarm_reads = store.prewarm_completed;
+  result.activation_prewarm_ns = store.prewarm_done ? store.prewarm_ns : 0;
+  result.ready_pages = arena.ready;
+  result.pinned_pages = arena.pinned;
+  result.loading_pages = arena.loading;
+  result.acquisitions = store.acquisitions;
+  result.faults = arena.faults;
+  result.coalesced_faults = store.coalesced;
+  result.filesystem_reads = store.reads_completed;
+  result.filesystem_bytes = store.bytes_read;
+  result.last_io_elapsed_ns = store.last_stall_ns;
+  result.io_mode = io_mode;
+  result.fixed_files = state_->fixed_files;
+  result.fixed_buffers = state_->fixed_buffers;
+  result.arena_write_combined = state_->arena_allocation != nullptr;
+  result.cache_slots = arena.cache_slots;
+  result.ring_slots = arena.ring_slots;
+  result.queued_pages = arena.queued;
+  result.cache_hits = store.cache_hits;
+  result.ring_hits = store.ring_hits;
+  result.cache_misses = store.cache_misses;
+  result.stream_misses = store.stream_misses;
+  result.stall_ns = store.stall_ns;
+  result.read_failures = store.read_failures;
+  result.promotions = arena.promotions;
+  result.cache_evictions = arena.evictions;
+  result.ring_recycles = arena.recycles;
+  result.ring_steals = arena.steals;
+  result.prefetch_requested = store.prefetch_requested;
+  result.prefetch_present = store.prefetch_present;
+  result.prefetch_in_flight = store.prefetch_in_flight;
+  result.prefetch_rejected = store.prefetch_rejected;
+  result.prefetch_issued = store.prefetch_issued;
+  result.prefetch_completed = store.prefetch_completed;
+  result.prefetch_failed = store.prefetch_failed;
+  result.prewarm_planned = store.prewarm_planned;
+  result.prewarm_done = store.prewarm_done;
+  result.bulk_in_flight = store.bulk_in_flight;
+  result.stream_read_limit = store.stream_read_limit;
+  result.counters = store.stats;
+  return result;
 }
 
 }  // namespace mirage

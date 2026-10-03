@@ -1,0 +1,935 @@
+// Host contract test for protocol v2: SessionEngine keep/rollback/prefill/
+// decode/cancel accounting and the stdio transcript, with a fake SlotModel.
+#include "session_backend_service.hpp"
+
+#include "strict_json.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace service = mirage::model_service;
+
+namespace {
+void require(bool value, const char* reason) {
+  if (!value) throw std::runtime_error(reason);
+}
+
+// Deterministic "model": the greedy token after a history is a function of
+// the history, and EOS (1) follows once the history reaches `eos_at`.
+// Rollback: recompute (reset), exact in-place truncation, or snapshots at the
+// engine's rollback hints (the state restored from the largest snapshot at or
+// below the target; the engine replays the rest).
+enum class Rollback { recompute, exact, snapshots };
+
+class FakeSlot final : public service::SlotModel {
+ public:
+  explicit FakeSlot(std::uint64_t capacity, bool exact = false, std::size_t chunk = 1,
+                    bool sampling = false)
+      : FakeSlot(capacity, exact ? Rollback::exact : Rollback::recompute, chunk, sampling) {}
+  FakeSlot(std::uint64_t capacity, Rollback rollback, std::size_t chunk, bool sampling = false)
+      : capacity_(capacity), rollback_(rollback), chunk_(chunk), sampling_(sampling) {}
+
+  std::uint64_t max_positions() const override { return capacity_; }
+  std::size_t max_run_tokens() const override { return chunk_; }
+  void reset() override {
+    state.clear();
+    snapshots.clear();
+    lost = false;
+    ++resets;
+  }
+  bool state_lost() const override { return lost; }
+  std::uint64_t truncate(std::uint64_t position) override {
+    require(position < state.size(), "truncate target is not below the history");
+    ++truncations;
+    pending_.clear();  // pending hints belong to the old history
+    if (rollback_ == Rollback::exact) {
+      state.resize(position);
+      return position;
+    }
+    if (rollback_ == Rollback::snapshots) {
+      // Snapshots above the target belong to the abandoned continuation.
+      std::erase_if(snapshots, [&](const auto& item) { return item.size() > position; });
+      if (!snapshots.empty()) {
+        const auto best = std::max_element(
+            snapshots.begin(), snapshots.end(),
+            [](const auto& left, const auto& right) { return left.size() < right.size(); });
+        state = *best;
+        return state.size();
+      }
+    }
+    reset();
+    return 0;
+  }
+  void mark_rollback_point(std::uint64_t position, service::RollbackHint kind) override {
+    hints.push_back(position);
+    kinds.push_back(kind);
+    pending_.push_back(position);
+    std::sort(pending_.begin(), pending_.end());
+  }
+  std::int64_t run(std::span<const std::int64_t> tokens, bool want_greedy) override {
+    require(!tokens.empty() && tokens.size() <= chunk_, "fake run span differs");
+    require(state.size() + tokens.size() <= capacity_, "fake capacity exceeded");
+    if (fail_at && state.size() + tokens.size() >= fail_at) throw std::runtime_error("injected device failure");
+    // A snapshot target keeps the state at every hinted boundary a run passes
+    // (the V4 target splits the run there); one snapshot per hint.
+    for (std::size_t offset = 0;;) {
+      if (rollback_ == Rollback::snapshots && !pending_.empty() && pending_.front() == state.size()) {
+        std::erase_if(snapshots, [&](const auto& item) { return item.size() == state.size(); });
+        snapshots.push_back(state);
+        pending_.erase(pending_.begin());
+        continue;
+      }
+      std::erase_if(pending_, [&](std::uint64_t position) { return position < state.size(); });
+      if (offset == tokens.size()) break;
+      auto end = tokens.size();
+      if (rollback_ == Rollback::snapshots && !pending_.empty() &&
+          pending_.front() - state.size() < end - offset)
+        end = offset + static_cast<std::size_t>(pending_.front() - state.size());
+      state.insert(state.end(), tokens.begin() + static_cast<std::ptrdiff_t>(offset),
+                   tokens.begin() + static_cast<std::ptrdiff_t>(end));
+      offset = end;
+    }
+    ++runs;
+    progress.fetch_add(1, std::memory_order_release);
+    run_tokens += tokens.size();
+    full_runs += want_greedy;
+    if (delay_us) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+    if (state.size() >= eos_at) return 1;
+    std::int64_t value = 7;
+    for (const auto token : state) value = (value * 31 + token) % 97;
+    // A "draw" keyed by the seed and the absolute position, like a real
+    // sampler: continuing a history draws what a fresh run draws.
+    if (!params.greedy())
+      value = (value + static_cast<std::int64_t>((params.seed + state.size()) % 89)) % 97;
+    return 2 + value;
+  }
+  bool supports_sampling() const override { return sampling_; }
+  bool supports_fork() const override { return forks; }
+  // A fork restores the source's largest snapshot at or below `position`
+  // (snapshot targets), its exact prefix (exact targets) or nothing.
+  std::uint64_t fork_from(service::SlotModel& source, std::uint64_t position) override {
+    const auto& origin = dynamic_cast<const FakeSlot&>(source);
+    reset();
+    if (rollback_ == Rollback::exact) {
+      state.assign(origin.state.begin(), origin.state.begin() + static_cast<std::ptrdiff_t>(position));
+    } else if (rollback_ == Rollback::snapshots) {
+      for (const auto& snapshot : origin.snapshots)
+        if (snapshot.size() <= position && snapshot.size() > state.size()) state = snapshot;
+      if (!state.empty()) snapshots.push_back(state);
+    }
+    forked_from = state.size();
+    return state.size();
+  }
+  void set_sampling(const service::SamplingParams& sampling) override {
+    params = sampling;
+    ++sampling_calls;
+  }
+
+  std::vector<std::int64_t> state;
+  bool lost{};
+  std::vector<std::vector<std::int64_t>> snapshots;
+  std::vector<std::uint64_t> hints;
+  std::vector<service::RollbackHint> kinds;
+  std::atomic<std::size_t> progress{0};
+  std::size_t resets{}, truncations{}, runs{}, run_tokens{}, full_runs{};
+  std::size_t eos_at{1000}, fail_at{}, delay_us{};
+  service::SamplingParams params{};
+  std::size_t sampling_calls{};
+  bool forks{};
+  std::size_t forked_from{static_cast<std::size_t>(-1)};
+
+ private:
+  std::uint64_t capacity_;
+  Rollback rollback_;
+  std::size_t chunk_;
+  bool sampling_;
+  std::vector<std::uint64_t> pending_;
+};
+
+std::uint64_t digest(const std::vector<std::int64_t>& tokens, std::size_t length) {
+  std::uint64_t value = service::history_digest_seed;
+  for (std::size_t index = 0; index < length; ++index)
+    value = service::history_digest_push(value, tokens[index]);
+  return value;
+}
+
+service::GenerateCommand command(const char* id, std::size_t keep, std::uint64_t keep_digest,
+                                 std::vector<std::int64_t> append, std::size_t max_new) {
+  return {id, 0, keep, keep_digest, std::move(append), {1}, max_new};
+}
+
+struct Collector final {
+  std::vector<std::int64_t> tokens;
+  std::size_t prefilled_reused{static_cast<std::size_t>(-1)};
+  service::GenerateObserver observer() {
+    service::GenerateObserver observer;
+    observer.prefilled = [this](std::size_t reused, std::size_t) { prefilled_reused = reused; };
+    observer.token = [this](std::int64_t token) {
+      tokens.push_back(token);
+      return true;
+    };
+    return observer;
+  }
+};
+
+void engine_contract() {
+  // Digest matches the Rust frontend (FNV-1a over LE u32): [1, 256].
+  std::uint64_t expected = service::history_digest_seed;
+  for (const unsigned byte : {1U, 0U, 0U, 0U, 0U, 1U, 0U, 0U}) {
+    expected ^= byte;
+    expected *= 0x100000001b3ULL;
+  }
+  require(digest({1, 256}, 2) == expected, "digest differs from the frontend definition");
+
+  FakeSlot slot(64);
+  slot.eos_at = 9;
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+
+  // Cold request: scalar prefill runs every prompt token, only the last with
+  // logits; decode feeds every emitted token; EOS is never fed or emitted.
+  Collector first;
+  auto result = engine.generate(command("a", 0, digest({}, 0), {0, 5, 6}, 16),
+                                first.observer(), cancel);
+  require(result.stop == service::SessionStopReason::eos && first.prefilled_reused == 0,
+          "cold request stop/reuse differs");
+  require(result.position == 9 && first.tokens.size() == 6 && result.completion_tokens == 6 &&
+              result.forward_steps == 3 + 6 && slot.full_runs == 1 + 6,
+          "cold request accounting differs");
+  const std::vector<std::int64_t> history(engine.history(0).begin(), engine.history(0).end());
+  require(history == slot.state && result.digest == digest(history, history.size()),
+          "committed history differs from model state");
+
+  // Next turn extends the history: no reset, full reuse.
+  slot.eos_at = 20;
+  Collector second;
+  result = engine.generate(command("b", 9, digest(history, 9), {1, 8}, 3),
+                           second.observer(), cancel);
+  require(result.stop == service::SessionStopReason::max_new_tokens &&
+              second.prefilled_reused == 9 && slot.resets == 0,
+          "continuation reuse differs");
+  // max_new_tokens: the last emitted token is not fed.
+  require(result.position == 9 + 2 + 2 && second.tokens.size() == 3, "max stop accounting differs");
+
+  // Rollback without truncation support: reset + replay the kept prefix.
+  const std::vector<std::int64_t> h2(engine.history(0).begin(), engine.history(0).end());
+  const auto runs_before = slot.run_tokens;
+  Collector third;
+  result = engine.generate(command("c", 4, digest(h2, 4), {9}, 1), third.observer(), cancel);
+  require(slot.resets == 1 && third.prefilled_reused == 0 && result.reused == 0 &&
+              slot.run_tokens - runs_before == 4 + 1 && result.position == 5,
+          "recompute rollback differs");
+
+  const std::vector<std::int64_t> h3(engine.history(0).begin(), engine.history(0).end());
+  require(h3.size() == 5 && h3[4] == 9, "rolled-back history differs");
+
+  // Digest mismatch is rejected before touching the model; the serve loop
+  // then empties the slot.
+  bool rejected = false;
+  try {
+    Collector ignored;
+    engine.generate(command("d", 5, 42, {3}, 1), ignored.observer(), cancel);
+  } catch (const service::RequestRejected&) {
+    rejected = true;
+  }
+  require(rejected && engine.history(0).size() == 5, "digest mismatch was not rejected");
+
+  // Capacity: keep + append + max_new - 1 <= 64.
+  rejected = false;
+  try {
+    Collector ignored;
+    engine.generate(command("e", 5, digest(h3, 5), std::vector<std::int64_t>(50, 3), 11),
+                    ignored.observer(), cancel);
+  } catch (const service::RequestRejected& error) {
+    rejected = std::string(error.what()) == "request exceeds slot capacity";
+  }
+  require(rejected, "capacity overflow was not rejected");
+
+  // Cancel before start leaves the history unchanged (prefill checks first).
+  std::atomic_bool cancelled{true};
+  Collector cancel_first;
+  result = engine.generate(command("f", 5, digest(h3, 5), {3, 4}, 4),
+                           cancel_first.observer(), cancelled);
+  require(result.stop == service::SessionStopReason::cancelled && result.position == 5 &&
+              cancel_first.tokens.empty(),
+          "pre-start cancel differs");
+}
+
+void exact_rollback_and_chunks() {
+  FakeSlot slot(64, true, 4);
+  slot.eos_at = 11;
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  Collector collector;
+  auto result = engine.generate(command("a", 0, digest({}, 0), {0, 2, 3, 4, 5, 6, 7}, 8),
+                                collector.observer(), cancel);
+  // 7 prompt tokens in chunks of 4: two runs, only the last with logits.
+  require(result.position == 11 && slot.runs == 2 + 4 && slot.full_runs == 1 + 4,
+          "chunked prefill differs");
+  const std::vector<std::int64_t> history(engine.history(0).begin(), engine.history(0).end());
+  Collector retry;
+  result = engine.generate(command("b", 6, digest(history, 6), {7}, 1), retry.observer(), cancel);
+  require(slot.truncations == 1 && slot.resets == 0 && result.reused == 6 &&
+              retry.prefilled_reused == 6,
+          "exact truncation differs");
+}
+
+// A model that snapshots at the engine's rollback hints (the V4 target keeps
+// checkpoints of its window ring and compressor tails): a rollback into a
+// completion restores the snapshot before the final prompt token and the
+// engine replays the kept tokens above it; the result equals a fresh run.
+void snapshot_rollback_replays_above_the_snapshot() {
+  FakeSlot slot(256, Rollback::snapshots, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  const std::vector<std::int64_t> prompt{0, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  Collector first;
+  auto result = engine.generate(command("a", 0, digest({}, 0), prompt, 6), first.observer(), cancel);
+  require(result.position == 15 && slot.hints == std::vector<std::uint64_t>{9} &&
+              slot.snapshots.size() == 1 && slot.snapshots[0].size() == 9,
+          "rollback hint before the final prompt token differs");
+  const std::vector<std::int64_t> h1(engine.history(0).begin(), engine.history(0).end());
+
+  // Rollback into the completion (a stop sequence cut it): keep 12.
+  auto runs_before = slot.run_tokens;
+  Collector second;
+  result = engine.generate(command("b", 12, digest(h1, 12), {50, 51}, 4), second.observer(), cancel);
+  require(slot.truncations == 1 && slot.resets == 0 && result.reused == 9 &&
+              second.prefilled_reused == 9 && result.forward_steps == 1 + 1 + 3 &&
+              slot.run_tokens - runs_before == 3 + 2 + 3,
+          "snapshot rollback replay differs");
+  require(slot.hints.back() == 13 && slot.snapshots.size() == 2 &&
+              slot.snapshots[1].size() == 13,
+          "rollback hint after a rollback differs");
+  const std::vector<std::int64_t> h2(engine.history(0).begin(), engine.history(0).end());
+  require(h2 == slot.state && result.digest == digest(h2, h2.size()),
+          "history after a snapshot rollback differs from the model state");
+
+  // Fresh reference: the same kept prefix and suffix from an empty model.
+  FakeSlot fresh_slot(256, Rollback::recompute, 4);
+  service::SessionEngine fresh({&fresh_slot}, 128);
+  std::vector<std::int64_t> full(h1.begin(), h1.begin() + 12);
+  full.insert(full.end(), {50, 51});
+  Collector scratch;
+  fresh.generate(command("c", 0, digest({}, 0), full, 4), scratch.observer(), cancel);
+  require(scratch.tokens == second.tokens &&
+              std::vector<std::int64_t>(fresh.history(0).begin(), fresh.history(0).end()) == h2,
+          "snapshot rollback differs from a fresh run");
+
+  // Retry of the same prompt: keep = prompt - 1 = the snapshot, no replay.
+  runs_before = slot.run_tokens;
+  Collector retry;
+  result = engine.generate(command("d", 13, digest(h2, 13), {51}, 2), retry.observer(), cancel);
+  require(slot.truncations == 2 && result.reused == 13 && slot.run_tokens - runs_before == 1 + 1 &&
+              retry.tokens.front() == second.tokens.front(),
+          "retry at the snapshot differs");
+
+  // Below every snapshot: reset and replay the whole kept prefix.
+  const std::vector<std::int64_t> h3(engine.history(0).begin(), engine.history(0).end());
+  runs_before = slot.run_tokens;
+  Collector deep;
+  result = engine.generate(command("e", 5, digest(h3, 5), {70}, 1), deep.observer(), cancel);
+  require(slot.resets == 1 && result.reused == 0 && slot.run_tokens - runs_before == 5 + 1,
+          "rollback below every snapshot differs");
+
+  // A model that claims more than the kept prefix is refused.
+  class Liar final : public service::SlotModel {
+   public:
+    std::uint64_t max_positions() const override { return 64; }
+    void reset() override { length = 0; }
+    std::uint64_t truncate(std::uint64_t position) override { return position + 1; }
+    std::int64_t run(std::span<const std::int64_t> tokens, bool) override {
+      length += tokens.size();
+      return 9;
+    }
+    std::size_t length{};
+  } liar;
+  service::SessionEngine lying({&liar}, 128);
+  Collector ignored;
+  lying.generate(command("f", 0, digest({}, 0), {0, 2, 3}, 2), ignored.observer(), cancel);
+  const std::vector<std::int64_t> h4(lying.history(0).begin(), lying.history(0).end());
+  bool refused = false;
+  try {
+    lying.generate(command("g", 2, digest(h4, 2), {5}, 1), ignored.observer(), cancel);
+  } catch (const std::runtime_error& error) {
+    refused = std::string(error.what()) == "model rollback exceeds the kept prefix";
+  }
+  require(refused, "a rollback beyond the kept prefix was accepted");
+}
+
+// Two slots (main + small auxiliary): histories, capacity checks and the
+// advertised capabilities are per slot; a request on one slot never touches
+// the other.
+void two_slots_keep_independent_histories() {
+  FakeSlot main_slot(256, Rollback::snapshots, 4);
+  FakeSlot aux_slot(16, Rollback::snapshots, 4);
+  service::SessionEngine engine({&main_slot, &aux_slot}, 128);
+  std::atomic_bool cancel{false};
+  Collector main_first;
+  engine.generate(command("m1", 0, digest({}, 0), {0, 2, 3, 4, 5, 6}, 4), main_first.observer(), cancel);
+  const std::vector<std::int64_t> main_history(engine.history(0).begin(), engine.history(0).end());
+  auto aux = command("x1", 0, digest({}, 0), {0, 9, 9}, 3);
+  aux.slot = 1;
+  Collector aux_first;
+  engine.generate(aux, aux_first.observer(), cancel);
+  require(std::vector<std::int64_t>(engine.history(0).begin(), engine.history(0).end()) ==
+                  main_history &&
+              main_slot.state == main_history && engine.history(1).size() == 5 &&
+              aux_slot.state.size() == 5,
+          "an auxiliary request touched the main slot");
+  bool rejected = false;
+  auto too_long = command("x2", 0, digest({}, 0), std::vector<std::int64_t>(15, 3), 4);
+  too_long.slot = 1;
+  try {
+    Collector ignored;
+    engine.generate(too_long, ignored.observer(), cancel);
+  } catch (const service::RequestRejected& error) {
+    rejected = std::string(error.what()) == "request exceeds slot capacity";
+  }
+  require(rejected && engine.history(1).size() == 5, "auxiliary capacity was not enforced");
+  // The main conversation continues with full reuse.
+  Collector main_next;
+  const auto result = engine.generate(
+      command("m2", main_history.size(), digest(main_history, main_history.size()),
+              {main_first.tokens.back(), 7}, 2),
+      main_next.observer(), cancel);
+  require(result.reused == main_history.size() && main_slot.truncations == 0 &&
+              main_slot.resets == 0,
+          "main continuation after an auxiliary request lost reuse");
+  FakeSlot a(256, Rollback::snapshots, 4), b(16, Rollback::snapshots, 4);
+  service::SessionEngine two({&a, &b}, 128);
+  std::istringstream input("");
+  std::ostringstream output;
+  service::serve_session_stdio(two, {"fixture/model", 128, {256, 16}, true, 4}, input, output);
+  const auto text = output.str();
+  const auto ready = mirage::detail::parse_strict_json(text.substr(0, text.find('\n')));
+  require(ready.at("slots").size() == 2 && ready.at("slots").at(0).at("max_positions") == 256 &&
+              ready.at("slots").at(1).at("max_positions") == 16 &&
+              ready.at("rollback") == "exact" && ready.at("prefill_chunk") == 4,
+          "two-slot readiness differs");
+}
+
+// A slot whose state the target lost (another slot's failure reset shared
+// device state) is recomputed from the engine's committed history.
+void lost_state_is_recomputed() {
+  FakeSlot slot(64, Rollback::snapshots, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  Collector first;
+  engine.generate(command("a", 0, digest({}, 0), {0, 2, 3, 4, 5}, 3), first.observer(), cancel);
+  const std::vector<std::int64_t> history(engine.history(0).begin(), engine.history(0).end());
+  slot.state.assign(slot.state.size(), 0);  // the device state is gone
+  slot.lost = true;
+  const auto runs_before = slot.run_tokens;
+  Collector next;
+  const auto result = engine.generate(
+      command("b", history.size(), digest(history, history.size()), {first.tokens.back(), 9}, 2),
+      next.observer(), cancel);
+  require(!slot.lost && slot.resets == 1 && result.reused == 0 &&
+              slot.run_tokens - runs_before == history.size() + 2 + 1,
+          "lost state was not recomputed");
+  FakeSlot fresh_slot(64, Rollback::recompute, 4);
+  service::SessionEngine fresh({&fresh_slot}, 128);
+  std::vector<std::int64_t> full(history);
+  full.insert(full.end(), {first.tokens.back(), 9});
+  Collector scratch;
+  fresh.generate(command("c", 0, digest({}, 0), full, 2), scratch.observer(), cancel);
+  require(scratch.tokens == next.tokens, "recomputed lost state differs from a fresh run");
+}
+
+void model_failure_is_recovered_by_the_serve_loop() {
+  FakeSlot slot(64);
+  slot.fail_at = 3;
+  service::SessionEngine engine({&slot}, 128);
+  std::istringstream input(
+      "{\"schema_version\":2,\"op\":\"generate\",\"request_id\":\"x\",\"slot\":0,\"keep\":0,"
+      "\"keep_digest\":\"cbf29ce484222325\",\"append\":[0,5,6,7],\"eos_ids\":[1],\"max_new_tokens\":4}\n");
+  std::ostringstream output;
+  service::serve_session_stdio(engine, {"fixture/model", 128, {64}, false, 1}, input, output);
+  std::istringstream lines(output.str());
+  std::vector<nlohmann::json> events;
+  std::string line;
+  while (std::getline(lines, line)) events.push_back(mirage::detail::parse_strict_json(line));
+  require(events.size() == 2 && events[1].at("event") == "error" &&
+              events[1].at("message") == "injected device failure" &&
+              engine.history(0).empty() && slot.resets == 1,
+          "model failure recovery differs");
+}
+
+void stdio_transcript() {
+  FakeSlot slot(64);
+  slot.eos_at = 6;
+  slot.delay_us = 200;
+  service::SessionEngine engine({&slot}, 128);
+  // r1: cold; r2: bad digest; r3: out of vocabulary; r4: long decode that the
+  // following cancel line stops; r5: continuation after the cancel.
+  std::string requests =
+      "{\"schema_version\":2,\"op\":\"generate\",\"request_id\":\"r1\",\"slot\":0,\"keep\":0,"
+      "\"keep_digest\":\"cbf29ce484222325\",\"append\":[0,5,6],\"eos_ids\":[1],\"max_new_tokens\":8}\n"
+      "{\"schema_version\":2,\"op\":\"generate\",\"request_id\":\"r2\",\"slot\":0,\"keep\":1,"
+      "\"keep_digest\":\"0000000000000000\",\"append\":[3],\"eos_ids\":[1],\"max_new_tokens\":8}\n"
+      "{\"schema_version\":2,\"op\":\"generate\",\"request_id\":\"r3\",\"slot\":0,\"keep\":0,"
+      "\"keep_digest\":\"cbf29ce484222325\",\"append\":[500],\"eos_ids\":[1],\"max_new_tokens\":8}\n"
+      "not json\n";
+  std::istringstream input(requests);
+  std::ostringstream output;
+  service::serve_session_stdio(engine, {"fixture/model", 128, {64}, false, 1}, input, output);
+  std::istringstream lines(output.str());
+  std::vector<nlohmann::json> events;
+  std::string line;
+  while (std::getline(lines, line)) events.push_back(mirage::detail::parse_strict_json(line));
+  require(!events.empty() && events[0].at("event") == "backend_ready" &&
+              events[0].at("schema_version") == 2 &&
+              events[0].at("slots").at(0).at("max_positions") == 64 &&
+              events[0].at("rollback") == "recompute",
+          "readiness differs");
+  std::size_t tokens = 0;
+  std::vector<std::string> terminal;
+  for (const auto& event : events) {
+    const auto kind = event.at("event").get<std::string>();
+    if (kind == "token") ++tokens;
+    if (kind == "done" || kind == "error")
+      terminal.push_back(event.value("request_id", std::string()) + ":" + kind);
+    if (kind == "done") {
+      require(event.at("stop_reason") == "eos" && event.at("position") == 6 &&
+                  event.at("digest").get<std::string>().size() == 16,
+              "done event differs");
+    }
+  }
+  require(tokens == 3, "transcript token count differs");
+  require(terminal == std::vector<std::string>({"r1:done", "r2:error", "r3:error", ":error"}),
+          "transcript terminal events differ");
+  // r2's rejection emptied the slot (the frontend mirrors every error).
+  require(engine.history(0).empty(), "rejected request did not empty the slot");
+}
+
+std::vector<nlohmann::json> serve(service::SessionEngine& engine, const std::string& requests) {
+  std::istringstream input(requests);
+  std::ostringstream output;
+  service::serve_session_stdio(engine, {"fixture/model", 128, {64}, false, 1}, input, output);
+  std::istringstream lines(output.str());
+  std::vector<nlohmann::json> events;
+  std::string line;
+  while (std::getline(lines, line)) events.push_back(mirage::detail::parse_strict_json(line));
+  return events;
+}
+
+// Optional per-request statistics: begin before every request, a JSON object
+// on `done` only; malformed or non-object statistics are dropped.
+void request_statistics_ride_on_done() {
+  FakeSlot slot(64);
+  slot.eos_at = 6;
+  service::SessionEngine engine({&slot}, 128);
+  std::size_t begins = 0, ends = 0;
+  std::string ids;
+  service::SessionBackendInfo info{"fixture/model", 128, {64}, false, 1};
+  info.request_begin = [&](std::string_view id) {
+    ++begins;
+    ids += id;
+  };
+  info.request_stats = [&](std::string_view id) -> std::string {
+    ++ends;
+    ids += id;
+    if (ends == 2) return "{not json";
+    if (ends == 3) return "[1,2]";
+    return "{\"expert_store\":{\"request\":[{\"decode\":{\"misses\":" + std::to_string(ends) +
+           "}},null]}}";
+  };
+  const auto line = [](const char* id, std::size_t keep, const char* digest, const char* append) {
+    return std::string(R"({"schema_version":2,"op":"generate","request_id":")") + id +
+           R"(","slot":0,"keep":)" + std::to_string(keep) + R"(,"keep_digest":")" + digest +
+           R"(","append":)" + append + R"(,"eos_ids":[1],"max_new_tokens":4})" + "\n";
+  };
+  std::istringstream input(line("a", 0, "cbf29ce484222325", "[0,5,6]") +
+                           line("b", 0, "cbf29ce484222325", "[0,5,6]") +
+                           line("c", 0, "cbf29ce484222325", "[0,5,6]") +
+                           line("bad", 1, "0000000000000000", "[3]") +
+                           line("d", 0, "cbf29ce484222325", "[0,5,6]"));
+  std::ostringstream output;
+  service::serve_session_stdio(engine, info, input, output);
+  std::istringstream lines(output.str());
+  std::vector<nlohmann::json> terminal;
+  std::string text;
+  while (std::getline(lines, text)) {
+    auto event = mirage::detail::parse_strict_json(text);
+    if (event.at("event") == "done" || event.at("event") == "error") terminal.push_back(event);
+  }
+  require(terminal.size() == 5 && begins == 5 && ends == 4 && ids == "aabbccbaddd",
+          "statistics hooks ran differently");
+  require(terminal[0].at("stats").at("expert_store").at("request").at(0).at("decode").at("misses") == 1 &&
+              terminal[0].at("stats").at("expert_store").at("request").at(1).is_null(),
+          "statistics did not ride on done");
+  require(!terminal[1].contains("stats") && !terminal[2].contains("stats"),
+          "malformed or non-object statistics were sent");
+  require(terminal[3].at("event") == "error" && !terminal[3].contains("stats"),
+          "a failed request carried statistics");
+  require(terminal[4].at("stats").at("expert_store").at("request").at(0).at("decode").at("misses") == 4,
+          "statistics after an error differ");
+}
+
+std::string generate_line(const char* id, const char* extra) {
+  return std::string(R"({"schema_version":2,"op":"generate","request_id":")") + id +
+         R"(","slot":0,"keep":0,"keep_digest":"cbf29ce484222325","append":[0,5,6],)"
+         R"("eos_ids":[1],"max_new_tokens":4)" + extra + "}\n";
+}
+
+// Protocol v2 "sampling": capability, parsing/validation, the parameters that
+// reach the model, the echo in `done`, and rejection by a greedy-only model.
+void sampling_fields() {
+  {
+    FakeSlot slot(64, false, 1, true);
+    service::SessionEngine engine({&slot}, 128);
+    const auto events = serve(
+        engine,
+        generate_line("s1", R"(,"sampling":{"temperature":1,"top_p":0.95,"top_k":40,)"
+                            R"("seed":18446744073709551615})") +
+            generate_line("s2", "") +
+            generate_line("bad-p", R"(,"sampling":{"temperature":1,"top_p":0})") +
+            generate_line("bad-t", R"(,"sampling":{"temperature":-1})") +
+            generate_line("bad-key", R"(,"sampling":{"temperature":1,"min_p":0.1})") +
+            generate_line("bad-shape", R"(,"sampling":[1])") +
+            generate_line("no-t", R"(,"sampling":{"top_p":0.5})") +
+            generate_line("s3", R"(,"sampling":{"temperature":0.5})"));
+    require(events.at(0).at("event") == "backend_ready" && events.at(0).at("sampling") == true,
+            "sampling capability differs");
+    std::vector<std::string> terminal;
+    for (const auto& event : events) {
+      const auto kind = event.at("event").get<std::string>();
+      if (kind != "done" && kind != "error") continue;
+      const auto id = event.at("request_id").get<std::string>();
+      terminal.push_back(id + ":" + kind);
+      if (id == "s1") {
+        const auto& echo = event.at("sampling");
+        require(echo.at("temperature") == 1.0 &&
+                    static_cast<float>(echo.at("top_p").get<double>()) == 0.95F &&
+                    echo.at("top_k") == 40 &&
+                    echo.at("seed").get<std::uint64_t>() == 18446744073709551615ULL,
+                "sampling echo differs");
+      }
+      if (id == "s2") require(!event.contains("sampling"), "greedy request echoed sampling");
+      if (id == "s3")
+        require(event.at("sampling").at("top_p") == 1.0 &&
+                    event.at("sampling").at("top_k") == 0 && event.at("sampling").at("seed") == 0,
+                "sampling defaults differ");
+    }
+    require(terminal == std::vector<std::string>({"s1:done", "s2:done", "bad-p:error",
+                                                  "bad-t:error", "bad-key:error",
+                                                  "bad-shape:error", "no-t:error", "s3:done"}),
+            "sampling transcript differs");
+    // The last accepted request's parameters reached the model.
+    require(slot.params == service::SamplingParams{0.5F, 1.0F, 0, 0} && slot.sampling_calls == 3,
+            "sampling parameters did not reach the model");
+  }
+  {
+    // Continuing a sampled history draws what a fresh run of the same prompt draws.
+    FakeSlot slot(64, false, 1, true);
+    service::SessionEngine engine({&slot}, 128);
+    std::atomic_bool cancel{false};
+    auto sampled = command("a", 0, digest({}, 0), {0, 5, 6}, 3);
+    sampled.sampling = {1.0F, 0.9F, 0, 1234};
+    Collector first;
+    engine.generate(sampled, first.observer(), cancel);
+    const std::vector<std::int64_t> h1(engine.history(0).begin(), engine.history(0).end());
+    std::vector<std::int64_t> extended = h1;
+    extended.push_back(first.tokens.back());
+    extended.push_back(9);
+    auto next = command("b", h1.size(), digest(h1, h1.size()), {first.tokens.back(), 9}, 3);
+    next.sampling = sampled.sampling;
+    Collector continued;
+    engine.generate(next, continued.observer(), cancel);
+    FakeSlot fresh_slot(64, false, 1, true);
+    service::SessionEngine fresh_engine({&fresh_slot}, 128);
+    auto fresh = command("c", 0, digest({}, 0), extended, 3);
+    fresh.sampling = sampled.sampling;
+    Collector scratch;
+    fresh_engine.generate(fresh, scratch.observer(), cancel);
+    require(!continued.tokens.empty() && continued.tokens == scratch.tokens,
+            "continued sampling differs from a fresh run");
+  }
+  {
+    // A greedy-only model rejects sampling but serves greedy requests.
+    FakeSlot slot(64);
+    service::SessionEngine engine({&slot}, 128);
+    const auto events = serve(engine, generate_line("x", R"(,"sampling":{"temperature":1})") +
+                                          generate_line("y", R"(,"sampling":{"temperature":0})"));
+    require(events.at(0).at("sampling") == false && events.size() >= 3 &&
+                events.at(1).at("event") == "error" &&
+                events.at(1).at("message") == "sampling is not supported by this model" &&
+                events.back().at("event") == "done",
+            "greedy-only sampling rejection differs");
+  }
+}
+
+// Frontend rollback points (protocol v2 "rollback_points"): the shared prefix
+// of a conversation (system/tools block, first user message) gets its own
+// snapshot, so a new conversation sharing that prefix restores it instead of
+// recomputing from zero; the points travel over stdio and bad ones are refused.
+void shared_prefix_points_survive_a_new_conversation() {
+  FakeSlot slot(256, Rollback::snapshots, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  std::vector<std::int64_t> shared{0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};  // "system + tools"
+  auto first_prompt = shared;
+  first_prompt.insert(first_prompt.end(), {20, 21, 22, 23});
+  auto first = command("a", 0, digest({}, 0), first_prompt, 4);
+  first.rollback_points = {12, 14, 999};  // system end, first-user end, outside the prompt
+  Collector one;
+  engine.generate(first, one.observer(), cancel);
+  require(slot.hints == std::vector<std::uint64_t>({12, 14, 15}) &&
+              slot.kinds == std::vector<service::RollbackHint>({service::RollbackHint::shared_prefix,
+                                                                service::RollbackHint::shared_prefix,
+                                                                service::RollbackHint::turn}),
+          "rollback points did not reach the model in order");
+  require(slot.snapshots.size() == 3 && slot.snapshots[0].size() == 12 &&
+              slot.snapshots[1].size() == 14 && slot.snapshots[2].size() == 15,
+          "shared-prefix snapshots differ");
+  // A new conversation sharing only the "system" prefix and two more tokens:
+  // restored at 12, two replayed, then its own suffix.
+  const std::vector<std::int64_t> history(engine.history(0).begin(), engine.history(0).end());
+  std::vector<std::int64_t> second_prompt(history.begin(), history.begin() + 14);
+  second_prompt.insert(second_prompt.end(), {40, 41, 42});
+  second_prompt[13] = 77;  // diverge inside the first user message
+  const auto runs_before = slot.run_tokens;
+  Collector two;
+  auto second = command("b", 13, digest(history, 13), {77, 40, 41, 42}, 3);
+  second.rollback_points = {12, 14};
+  const auto result = engine.generate(second, two.observer(), cancel);
+  require(result.reused == 12 && slot.run_tokens - runs_before == 1 + 4 + 2,
+          "a new conversation did not restore the shared-prefix snapshot");
+  FakeSlot fresh_slot(256, Rollback::recompute, 4);
+  service::SessionEngine fresh({&fresh_slot}, 128);
+  Collector scratch;
+  fresh.generate(command("c", 0, digest({}, 0), second_prompt, 3), scratch.observer(), cancel);
+  require(scratch.tokens == two.tokens, "shared-prefix restore differs from a fresh run");
+
+  // Over stdio: capability, forwarding, validation.
+  FakeSlot wire_slot(64, Rollback::snapshots, 4);
+  service::SessionEngine wire({&wire_slot}, 128);
+  const auto events = serve(
+      wire, generate_line("p1", R"(,"rollback_points":[1,2])") +
+                generate_line("p2", R"(,"rollback_points":[-1])") +
+                generate_line("p3", R"(,"rollback_points":7)") +
+                generate_line("p4", R"(,"rollback_points":[1],"sampling":{"temperature":0})"));
+  require(events.at(0).at("rollback_points") == true, "rollback_points capability differs");
+  std::vector<std::string> terminal;
+  for (const auto& event : events) {
+    const auto kind = event.at("event").get<std::string>();
+    if (kind == "done" || kind == "error")
+      terminal.push_back(event.at("request_id").get<std::string>() + ":" + kind);
+  }
+  require(terminal == std::vector<std::string>({"p1:done", "p2:error", "p3:error", "p4:done"}),
+          "rollback_points transcript differs");
+  require(wire_slot.hints.size() >= 3 && wire_slot.hints[0] == 1 && wire_slot.hints[1] == 2,
+          "rollback_points did not reach the model over stdio");
+}
+
+void cancel_over_stdio() {
+  FakeSlot slot(4096);
+  slot.eos_at = 100000;
+  slot.delay_us = 2000;
+  service::SessionEngine engine({&slot}, 128);
+  // A pipe-like stream: the cancel line becomes readable only after tokens
+  // have been produced, so the cancel lands mid-decode.
+  struct Gate final : std::streambuf {
+    std::string first, second;
+    const std::atomic<std::size_t>* progress{};
+    bool served_first{}, served_second{};
+    int underflow() override {
+      if (!served_first) {
+        served_first = true;
+        setg(first.data(), first.data(), first.data() + first.size());
+        return traits_type::to_int_type(*gptr());
+      }
+      if (!served_second) {
+        while (progress->load(std::memory_order_acquire) < 8)
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        served_second = true;
+        setg(second.data(), second.data(), second.data() + second.size());
+        return traits_type::to_int_type(*gptr());
+      }
+      return traits_type::eof();
+    }
+  } gate;
+  gate.first =
+      "{\"schema_version\":2,\"op\":\"generate\",\"request_id\":\"long\",\"slot\":0,\"keep\":0,"
+      "\"keep_digest\":\"cbf29ce484222325\",\"append\":[0,5],\"eos_ids\":[1],\"max_new_tokens\":3000}\n";
+  gate.second = "{\"schema_version\":2,\"op\":\"cancel\",\"request_id\":\"long\"}\n";
+  gate.progress = &slot.progress;
+  std::istream input(&gate);
+  std::ostringstream output;
+  service::serve_session_stdio(engine, {"fixture/model", 128, {4096}, false, 1}, input, output);
+  const auto text = output.str();
+  require(text.find("\"stop_reason\":\"cancelled\"") != std::string::npos,
+          "cancel did not stop the decode");
+  require(engine.history(0).size() < 100, "cancel arrived too late");
+}
+}  // namespace
+
+// fork_from: a slot starts from another slot's state (the source's snapshot at
+// or below `keep`, the engine replaying the source's history above it), then
+// continues exactly like a fresh run; the source keeps its history; a lost
+// source is recomputed; refusals leave every slot as it was.
+void fork_starts_a_slot_from_another_slots_state() {
+  FakeSlot a(256, Rollback::snapshots, 4), b(64, Rollback::snapshots, 4), c(64, Rollback::snapshots, 4);
+  a.forks = b.forks = c.forks = true;
+  service::SessionEngine engine({&a, &b, &c}, 128);
+  std::atomic_bool cancel{false};
+  // Source (slot 0): a shared prefix of 10 tokens (a rollback point) and more.
+  const std::vector<std::int64_t> prompt{0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+  auto first = command("m1", 0, digest({}, 0), prompt, 4);
+  first.rollback_points = {10};
+  Collector source_run;
+  engine.generate(first, source_run.observer(), cancel);
+  const std::vector<std::int64_t> source(engine.history(0).begin(), engine.history(0).end());
+  // Fork slot 1 from slot 0 keeping 11 tokens: the source's snapshots are at
+  // 10 (the rollback point) and 12 (its turn point), so 10 and a replay of 1.
+  auto forked = command("f1", 11, digest(source, 11), {40, 41, 42}, 4);
+  forked.slot = 1;
+  forked.fork_from = 0;
+  Collector fork_run;
+  const auto result = engine.generate(forked, fork_run.observer(), cancel);
+  require(result.reused == 10 && b.forked_from == 10 && fork_run.prefilled_reused == 10,
+          "a fork restores the source's snapshot at or below keep");
+  // The same prompt from scratch on slot 2 decodes the same tokens.
+  std::vector<std::int64_t> full(source.begin(), source.begin() + 11);
+  full.insert(full.end(), {40, 41, 42});
+  auto fresh = command("c1", 0, digest({}, 0), full, 4);
+  fresh.slot = 2;
+  Collector fresh_run;
+  engine.generate(fresh, fresh_run.observer(), cancel);
+  require(fork_run.tokens == fresh_run.tokens && b.state == c.state &&
+              std::vector<std::int64_t>(engine.history(1).begin(), engine.history(1).end()) ==
+                  std::vector<std::int64_t>(engine.history(2).begin(), engine.history(2).end()),
+          "a forked slot differs from a fresh run");
+  require(std::vector<std::int64_t>(engine.history(0).begin(), engine.history(0).end()) == source &&
+              a.state == source,
+          "the fork changed its source");
+  // Refused before touching any slot: itself, no such slot, a digest that is
+  // not the source's, over the target's capacity.
+  const auto refused = [&](service::GenerateCommand request, const char* reason) {
+    Collector ignored;
+    try {
+      engine.generate(request, ignored.observer(), cancel);
+    } catch (const service::RequestRejected& error) {
+      return std::string(error.what()) == reason;
+    }
+    return false;
+  };
+  auto self = forked;
+  self.fork_from = 1;
+  auto missing = forked;
+  missing.fork_from = 7;
+  auto bad_digest = forked;
+  bad_digest.keep_digest = digest({0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 99}, 11);  // not the source's prefix
+  auto too_long = forked;
+  too_long.append = std::vector<std::int64_t>(60, 3);
+  const auto before = std::vector<std::int64_t>(engine.history(1).begin(), engine.history(1).end());
+  require(refused(self, "fork_from slot differs") && refused(missing, "fork_from slot differs") &&
+              refused(bad_digest, "kept history digest differs") &&
+              refused(too_long, "request exceeds slot capacity") &&
+              std::vector<std::int64_t>(engine.history(1).begin(), engine.history(1).end()) == before,
+          "an invalid fork was not refused");
+  // A lost source: the target recomputes the kept prefix from the source's history.
+  a.lost = true;
+  auto recompute = forked;
+  recompute.request_id = "f2";
+  Collector recomputed;
+  const auto again = engine.generate(recompute, recomputed.observer(), cancel);
+  require(again.reused == 0 && recomputed.tokens == fresh_run.tokens && b.state == c.state,
+          "a fork from a lost source is not recomputed");
+  a.lost = false;
+  // Readiness advertises forks only when every slot forks.
+  std::istringstream input("");
+  std::ostringstream output;
+  service::serve_session_stdio(engine, {"fixture/model", 128, {256, 64, 64}, true, 4}, input, output);
+  const auto ready = mirage::detail::parse_strict_json(output.str().substr(0, output.str().find('\n')));
+  FakeSlot plain(64);
+  service::SessionEngine single({&plain}, 128);
+  std::istringstream none("");
+  std::ostringstream plain_output;
+  service::serve_session_stdio(single, {"fixture/model", 128, {64}, false, 1}, none, plain_output);
+  const auto plain_ready =
+      mirage::detail::parse_strict_json(plain_output.str().substr(0, plain_output.str().find('\n')));
+  require(ready.at("fork") == true && plain_ready.at("fork") == false, "fork readiness differs");
+  // On the wire: "fork_from" is an optional generate field.
+  FakeSlot x(64, Rollback::exact, 1), y(64, Rollback::exact, 1);
+  x.forks = y.forks = true;
+  service::SessionEngine pair({&x, &y}, 128);
+  const std::string requests =
+      "{\"schema_version\":2,\"op\":\"generate\",\"request_id\":\"w1\",\"slot\":0,\"keep\":0,"
+      "\"keep_digest\":\"cbf29ce484222325\",\"append\":[0,5,6,7],\"eos_ids\":[1],\"max_new_tokens\":2}\n"
+      "{\"schema_version\":2,\"op\":\"generate\",\"request_id\":\"w2\",\"slot\":1,\"keep\":3,\"keep_digest\":\"" +
+      [] {
+        std::uint64_t value = service::history_digest_seed;
+        for (const std::int64_t token : {0, 5, 6}) value = service::history_digest_push(value, token);
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string text(16, '0');
+        for (int index = 15; index >= 0; --index, value >>= 4)
+          text[static_cast<std::size_t>(index)] = digits[value & 0xfU];
+        return text;
+      }() +
+      "\",\"append\":[9],\"eos_ids\":[1],\"max_new_tokens\":2,\"fork_from\":0}\n";
+  std::istringstream wire(requests);
+  std::ostringstream wire_output;
+  service::serve_session_stdio(pair, {"fixture/model", 128, {64, 64}, true, 1}, wire, wire_output);
+  std::istringstream lines(wire_output.str());
+  std::string line;
+  std::vector<std::string> terminal;
+  std::size_t reused = 99;
+  while (std::getline(lines, line)) {
+    const auto event = mirage::detail::parse_strict_json(line);
+    const auto kind = event.at("event").get<std::string>();
+    if (kind == "done" || kind == "error") terminal.push_back(event.value("request_id", std::string()) + ":" + kind);
+    if (kind == "done" && event.at("request_id") == "w2") reused = event.at("reused").get<std::size_t>();
+  }
+  require(terminal == std::vector<std::string>({"w1:done", "w2:done"}) && reused == 3 &&
+              std::vector<std::int64_t>(pair.history(1).begin(), pair.history(1).begin() + 4) ==
+                  std::vector<std::int64_t>({0, 5, 6, 9}),
+          "fork_from on the wire differs");
+}
+
+int main(int argc, char** argv) {
+  // `--serve-fake`: serve protocol v2 on stdio with a fake model, for the Rust
+  // frontend's cross-language interop test (MIRAGE_TEST_CXX_BACKEND).
+  if (argc == 2 && std::string(argv[1]) == "--serve-fake") {
+    try {
+      FakeSlot slot(4096, false, 1, true);
+      slot.eos_at = 64;
+      slot.delay_us = 1000;
+      service::SessionEngine engine({&slot}, 129280);
+      service::serve_session_stdio(
+          engine, {"deepseek-ai/DeepSeek-V4-Flash-0731", 129280, {4096}, false, 1},
+          std::cin, std::cout);
+      return 0;
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "fake session backend failed: %s\n", error.what());
+      return 1;
+    }
+  }
+  try {
+    engine_contract();
+    exact_rollback_and_chunks();
+    snapshot_rollback_replays_above_the_snapshot();
+    two_slots_keep_independent_histories();
+    lost_state_is_recomputed();
+    shared_prefix_points_survive_a_new_conversation();
+    model_failure_is_recovered_by_the_serve_loop();
+    stdio_transcript();
+    sampling_fields();
+    cancel_over_stdio();
+    request_statistics_ride_on_done();
+    fork_starts_a_slot_from_another_slots_state();
+    return 0;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "session backend test failed: %s\n", error.what());
+    return 1;
+  }
+}

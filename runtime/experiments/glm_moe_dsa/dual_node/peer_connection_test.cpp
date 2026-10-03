@@ -260,14 +260,88 @@ bool connection_failures() {
   require(fd_count() == descriptors, "Cancelled or timed-out listener leaked a socket FD");
   return true;
 }
+
+sockaddr_in endpoint_of(const std::string& local, const std::uint16_t port) {
+  sockaddr_in value{};
+  value.sin_family = AF_INET;
+  value.sin_port = htons(port);
+  require(::inet_pton(AF_INET, local.c_str(), &value.sin_addr) == 1, "Invalid test address");
+  return value;
+}
+// A listener on (local, port) with SO_REUSEADDR, as a PeerConnection server.
+int reusable_listener(const std::string& local, const std::uint16_t port) {
+  const auto at = endpoint_of(local, port);
+  const int enabled = 1;
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  require(fd >= 0 &&
+              ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) == 0 &&
+              ::bind(fd, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0 &&
+              ::listen(fd, 1) == 0,
+          "Cannot open the test listener");
+  return fd;
+}
+// One connection on (local, port) that the server side closes first, as at a
+// backend's exit: the server side's socket then holds the port in TIME_WAIT.
+void leave_time_wait(const std::string& local, const std::uint16_t port) {
+  Fd listener(reusable_listener(local, port));
+  Fd client(::socket(AF_INET, SOCK_STREAM, 0));
+  const auto at = endpoint_of(local, port);
+  require(::connect(client.value, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0,
+          "Cannot connect to the test listener");
+  { Fd accepted(::accept(listener.value, nullptr, nullptr)); }
+  char byte{};
+  require(::recv(client.value, &byte, 1, 0) == 0, "The test server's close did not arrive");
+}
+// A restarted server rebinds its port within milliseconds while its previous
+// connection there is in TIME_WAIT, but never while another socket listens on
+// the port. Needs a local RFC1918 interface (else skipped).
+bool restart_rebinds() {
+  const auto interfaces = local_ipv4();
+  const auto local = std::find_if(interfaces.begin(), interfaces.end(), private_address);
+  if (local == interfaces.end()) return false;
+  std::string unassigned;
+  for (int n = 254; n > 0; --n) {
+    auto candidate = std::string("10.254.254.") + std::to_string(n);
+    if (!interfaces.contains(candidate)) { unassigned = candidate; break; }
+  }
+  require(!unassigned.empty(), "No unassigned private address for the rebind test");
+  const std::atomic_bool active{false};
+  const auto descriptors = fd_count();
+  const auto port = unused_port(*local);
+  leave_time_wait(*local, port);
+  std::this_thread::sleep_for(20ms);
+  {
+    // Control: without SO_REUSEADDR the port is still taken.
+    Fd plain(::socket(AF_INET, SOCK_STREAM, 0));
+    const auto at = endpoint_of(*local, port);
+    require(::bind(plain.value, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) != 0 &&
+                errno == EADDRINUSE,
+            "The test connection left no TIME_WAIT on its port");
+  }
+  // The server binds and listens: it then waits for its peer until the deadline.
+  rejected([&] { d::PeerConnection peer(true, {*local, unassigned, port}, Clock::now() + 30ms, active); },
+           "deadline");
+  {
+    // Never a second listener on a port.
+    const auto taken = unused_port(*local);
+    Fd listening(reusable_listener(*local, taken));
+    rejected([&] { d::PeerConnection peer(true, {*local, unassigned, taken}, Clock::now() + 30ms, active); },
+             "bind");
+  }
+  require(fd_count() == descriptors, "The rebind test leaked a socket FD");
+  return true;
+}
 }  // namespace
 
 int main() {
   try {
     files_and_digests();
     const bool listeners = connection_failures();
+    const bool rebinds = restart_rebinds();
     std::cout << "Peer file/digest/negative connection boundaries passed; RFC1918 listener cancellation/deadline "
               << (listeners ? "passed" : "skipped (no local RFC1918 interface)")
+              << "; server rebind over TIME_WAIT "
+              << (rebinds ? "passed" : "skipped (no local RFC1918 interface)")
               << "; successful cross-host connection NOT tested.\n";
     return 0;
   } catch (const std::exception& e) {

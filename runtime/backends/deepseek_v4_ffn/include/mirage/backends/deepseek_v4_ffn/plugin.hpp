@@ -24,6 +24,43 @@ struct PackedTpLayer final {
   const void* w2_global_scale{};
 };
 
+// Optional model-private chunked prefill (prefill contract R). While `rows` is
+// nonzero the caller has staged prompt positions position .. position + rows - 1
+// in the buffers below and executes the state-only Plan prefix once
+// (ModelSession::run_state_only_chunk(rows)) at `position`; every V4 Plugin node
+// of that step then processes all rows through these buffers instead of its
+// one-token ports: the attention side as one M-row launch
+// (mirage_deepseek_v4_prefill_attention_node), the FFN row by row with the M = 1
+// decode kernels, the layer output with the M-row hc_post. Row r of every buffer
+// is position position + r. The caller owns the buffers and clears `rows`
+// after the step; Plugins only read this struct.
+struct PrefillChunkV1 final {
+  std::uint32_t rows{};         // 0: inactive
+  std::uint32_t capacity{};     // rows every buffer below holds
+  std::uint64_t position{};     // first position of the chunk
+  void* token_ids{};            // int64 [capacity]
+  void* hidden{};               // bf16 [capacity][4][4096]: layer input, then output
+  void* ffn_input{};            // bf16 [capacity][4096]
+  void* residual{};             // bf16 [capacity][4][4096]
+  void* post{};                 // fp32 [capacity][4]
+  void* comb{};                 // fp32 [capacity][4][4]
+  void* shared{};               // bf16 [capacity][4096]
+  void* route_ids{};            // int32 [capacity][6]
+  void* route_weights{};        // fp32 [capacity][6]
+  void* routed{};               // [capacity][4096] in the Plan's routed dtype
+  void* branch{};               // bf16 [capacity][4096]
+  void* attention_workspace{};  // mirage_deepseek_v4_prefill_attention_workspace bytes
+  std::size_t attention_workspace_bytes{};
+  // bf16 [capacity][64][compressed rows]: per-query cuBLAS logits of the
+  // pre-R-idx p16/p256 ratio-4 lists only (null otherwise).
+  void* index_logits{};
+  std::size_t index_logits_bytes{};
+  // Scratch of the FFN seams' M-row twins (Router, routed, shared):
+  // mirage_deepseek_v4_prefill_ffn_workspace(capacity) bytes (src/prefill_ffn.hpp).
+  void* ffn_workspace{};
+  std::size_t ffn_workspace_bytes{};
+};
+
 struct ActivationInput final {
   void* expected_context{};
   std::shared_ptr<const void> context_owner;
@@ -61,9 +98,30 @@ struct ActivationInput final {
                           void*) noexcept{};
   bool (*all_reduce_bf16)(void*, const void*, void*, std::size_t,
                           void*) noexcept{};
+  // Optional TP2 exchange on a side stream: for each g < count an in-place
+  // all-gather of fp32 buffer outputs[g] whose rank-r chunk is
+  // [r * counts[g], (r + 1) * counts[g]); it uses a communicator of its own, so
+  // it may run beside the all-reduces above.
+  bool (*side_all_gather_fp32)(void*, void* const*, const std::size_t*,
+                               std::size_t, void*) noexcept{};
   std::uint32_t tensor_parallel_rank{};
   std::uint32_t tensor_parallel_world{1};
+  // Optional model-private shared-FFN overlap. shared_fork orders a side stream
+  // after the main stream's current work and returns it; shared_join makes the
+  // main stream wait for that side work. Joins are idempotent and no-ops
+  // without a preceding fork. Generic ModelRuntime never interprets these.
+  void* shared_overlap_opaque{};
+  bool (*shared_fork)(void*, void* main_stream, void** side_stream) noexcept{};
+  bool (*shared_join)(void*, void* main_stream) noexcept{};
+  // Optional chunked prefill (see PrefillChunkV1). Generic ModelRuntime never
+  // interprets it.
+  const PrefillChunkV1* prefill_chunk{};
 };
+
+// True when the caller has a chunked-prefill step in flight.
+[[nodiscard]] inline bool prefill_chunk_active(const ActivationInput& activation) noexcept {
+  return activation.prefill_chunk != nullptr && activation.prefill_chunk->rows != 0;
+}
 
 // Model-private static-owner entry. Generic ModelRuntime retains the actual
 // PackageRuntime Leases and never interprets model-specific Expert geometry.
@@ -92,7 +150,7 @@ struct TpShardLaunch final {
   const void* hidden{};         // device BF16[1,4096]
   const void* route_ids{};      // device I32[1,6]
   const void* route_weights{};  // device FP32[1,6]
-  void* partial{};              // device FP32[1,4096]
+  void* partial{};              // device [1,4096] in the descriptor's output dtype
   void* workspace{};
   std::size_t workspace_bytes{};
   void* stream{};
@@ -109,6 +167,13 @@ struct TpShardLaunch final {
     void* instance, const OwnerSubsetLaunch&) noexcept;
 [[nodiscard]] KernelStatusV1 launch_tp_shard(
     void* instance, const TpShardLaunch&) noexcept;
+// Chunked prefill (PrefillChunkV1): `rows` consecutive tokens, row r reading
+// hidden / route_ids / route_weights and writing partial at r times their
+// one-token sizes (device routes). Every row equals launch_tp_shard (B12X
+// M = 1) of that row: the body is M4's decode-equivalent M-row routed FFN
+// (src/prefill_ffn.hpp) on the staged chunk's ffn_workspace.
+[[nodiscard]] KernelStatusV1 launch_tp_shard_rows(
+    void* instance, const TpShardLaunch& first_row, std::size_t rows) noexcept;
 [[nodiscard]] KernelStatusV1 add_owner_partial(
     void* instance, const void* rank1, void* rank0, void* stream) noexcept;
 

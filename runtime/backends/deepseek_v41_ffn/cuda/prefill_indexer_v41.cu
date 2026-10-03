@@ -1,0 +1,557 @@
+// Indexer of the V4.1 index sources (layers 2, 8, 14, 20, 24, 28, 32, 36) for
+// the full rows of a span on one TP rank (query split, S5), and the test
+// placeholder Indexer ops.
+//
+// Rank r scores the rows it owns, owner(p) = (p / 2048) % 2 (one or two runs of
+// consecutive positions per span of <= 4,096 rows). Per owned row the prefill
+// reproduces the decode step (V4's long_context_v41.h) of BOTH ranks:
+//   index q  = FP4(index_rope(fp8_gemm(q_lora_fp8, index_wq_b half h)))  h = 0, 1
+//              (cubin twin at that rank's N = 2048, glue index_rope, admitted
+//              FP4 quant cubin)
+//   weights  = weights_proj half h GEMV (cuBLAS gemvx Tx 32, m = 16, raw bf16)
+//   scores   = ops.scores (dense) or ops.scores_candidates (layers 24/28/32/36,
+//              inside layer 20's candidate blocks): V4's fused entries, bit for
+//              bit the decode's BF16 all-reduce of the two ranks' partials
+//   layer 20 = ops.candidate_blocks; every index source = ops.index_topk
+// then the ranks all-gather the lists (int32 rows; no score crosses the link).
+// The ops are per query, so M rows equal M decode calls with queries = 1. A
+// score tile is capped by kMirageV41ScoreTileBytes and selected in batches that
+// fit the scratch caps (Rule H3).
+#include "prefill_common_v41.cuh"
+#include "prefill_internal_v41.hpp"
+
+#include <algorithm>
+
+namespace mirage_v41_prefill {
+namespace {
+
+constexpr int kTopK = 512;
+constexpr int kBlocks = 2048;
+constexpr int kBlockSize = 8;
+
+__global__ void pad_rows(int* rows, int width, const int* counts, int count_rows) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= count_rows || i >= width) return;
+  if (i >= counts[row]) rows[static_cast<std::size_t>(row) * width + i] = -1;
+}
+
+__global__ void count_blocks_kernel(const int* blocks, int rows, int* counts) {
+  const int row = static_cast<int>(blockIdx.x);
+  __shared__ int total;
+  if (threadIdx.x == 0) total = 0;
+  __syncthreads();
+  int n = 0;
+  for (int i = static_cast<int>(threadIdx.x); i < kBlocks; i += static_cast<int>(blockDim.x))
+    n += blocks[static_cast<std::size_t>(row) * kBlocks + i] >= 0 ? 1 : 0;
+  atomicAdd(&total, n);
+  __syncthreads();
+  if (threadIdx.x == 0 && row < rows) counts[row] = total;
+}
+
+// -------------------------------------------------------- placeholder ops
+__device__ __forceinline__ long long query_position(const void* cursor, long long position, int s) {
+  return (cursor != nullptr ? static_cast<long long>(*static_cast<const unsigned long long*>(cursor)) : position) + s;
+}
+__device__ __forceinline__ int visible(long long p, int ratio, int rows) {
+  const long long c = (p + 1) / ratio;
+  return static_cast<int>(c < rows ? c : rows);
+}
+__device__ __forceinline__ unsigned short sort_key(unsigned short bits) {
+  return (bits & 0x8000U) ? static_cast<unsigned short>(~bits) : static_cast<unsigned short>(bits | 0x8000U);
+}
+constexpr unsigned short kNegInfBits = 0xff80U;
+
+// Score of query s (q row qs, scaled weights ws) against key t.
+__device__ float placeholder_score(const float (&qs)[16][128], const float (&ws)[16], const __nv_bfloat16* key) {
+  float k[128];
+  const auto* kr = reinterpret_cast<const uint4*>(key);
+#pragma unroll
+  for (int v = 0; v < 16; ++v) {
+    const uint4 u = kr[v];
+    k[v * 8 + 0] = bf_lo(u.x); k[v * 8 + 1] = bf_hi(u.x);
+    k[v * 8 + 2] = bf_lo(u.y); k[v * 8 + 3] = bf_hi(u.y);
+    k[v * 8 + 4] = bf_lo(u.z); k[v * 8 + 5] = bf_hi(u.z);
+    k[v * 8 + 6] = bf_lo(u.w); k[v * 8 + 7] = bf_hi(u.w);
+  }
+  float sum = 0.0F;
+  for (int h = 0; h < 16; ++h) {
+    float logit = 0.0F;
+#pragma unroll
+    for (int d = 0; d < 128; ++d) logit = fma_rn(qs[h][d], k[d], logit);
+    const float l = __bfloat162float(__float2bfloat16_rn(logit));
+    const float relu = l > 0.0F ? l : (l != l ? l : 0.0F);
+    sum = add_rn(sum, __bfloat162float(__float2bfloat16_rn(mul_rn(relu, ws[h]))));
+  }
+  return sum;
+}
+
+// Both halves of query s: q0/q1 bf16 [queries][16][128], w0/w1 bf16 [queries][16].
+struct QueryHalves {
+  const __nv_bfloat16* q[2];
+  const __nv_bfloat16* w[2];
+};
+__device__ void load_query(const QueryHalves& in, int s, float (&qs)[2][16][128], float (&ws)[2][16]) {
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const __nv_bfloat16* qr = in.q[h] + static_cast<std::size_t>(s) * 16 * 128;
+    for (int i = static_cast<int>(threadIdx.x); i < 16 * 128; i += static_cast<int>(blockDim.x))
+      qs[h][i / 128][i % 128] = __bfloat162float(qr[i]);
+    if (threadIdx.x < 16)
+      ws[h][threadIdx.x] = __bfloat162float(__float2bfloat16_rn(
+          mul_rn(__bfloat162float(in.w[h][static_cast<std::size_t>(s) * 16 + threadIdx.x]), 1.0F / 64.0F)));
+  }
+  __syncthreads();
+}
+// The all-reduced score of the two halves: bf16(bf16(partial0) + bf16(partial1)).
+__device__ __nv_bfloat16 fused_score(const float (&qs)[2][16][128], const float (&ws)[2][16],
+                                     const __nv_bfloat16* key) {
+  const float p0 = __bfloat162float(__float2bfloat16_rn(placeholder_score(qs[0], ws[0], key)));
+  const float p1 = __bfloat162float(__float2bfloat16_rn(placeholder_score(qs[1], ws[1], key)));
+  return __float2bfloat16_rn(add_rn(p0, p1));
+}
+
+__global__ void __launch_bounds__(128) placeholder_dense(QueryHalves in, const __nv_bfloat16* keys, int rows,
+                                                         int ratio, const void* cursor, long long position,
+                                                         int col_begin, int col_end, __nv_bfloat16* out,
+                                                         int out_stride) {
+  __shared__ float qs[2][16][128];
+  __shared__ float ws[2][16];
+  const int s = static_cast<int>(blockIdx.y);
+  load_query(in, s, qs, ws);
+  const int t = col_begin + static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+  if (t >= col_end) return;
+  const int c = visible(query_position(cursor, position, s), ratio, rows);
+  __nv_bfloat16 value = __ushort_as_bfloat16(kNegInfBits);
+  if (t < c) value = fused_score(qs, ws, keys + static_cast<std::size_t>(t) * 128);
+  out[static_cast<std::size_t>(s) * out_stride + (t - col_begin)] = value;
+}
+
+__global__ void __launch_bounds__(128) placeholder_compact(QueryHalves in, const __nv_bfloat16* keys, int rows,
+                                                           int ratio, const void* cursor, long long position,
+                                                           const int* blocks, int block_stride,
+                                                           const int* block_counts, int max_blocks,
+                                                           __nv_bfloat16* out, int out_stride) {
+  __shared__ float qs[2][16][128];
+  __shared__ float ws[2][16];
+  const int s = static_cast<int>(blockIdx.y);
+  load_query(in, s, qs, ws);
+  const int e = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+  if (e >= kBlockSize * max_blocks) return;
+  const int c = visible(query_position(cursor, position, s), ratio, rows);
+  const int j = e / kBlockSize;
+  __nv_bfloat16 value = __ushort_as_bfloat16(kNegInfBits);
+  if (j < block_counts[s]) {
+    const int t = blocks[static_cast<std::size_t>(s) * block_stride + j] * kBlockSize + e % kBlockSize;
+    if (t < c) value = fused_score(qs, ws, keys + static_cast<std::size_t>(t) * 128);
+  }
+  out[static_cast<std::size_t>(s) * out_stride + e] = value;
+}
+
+// Block-wide exclusive scan (256 threads).
+__device__ __forceinline__ int block_exclusive_scan(int value, int* total) {
+  __shared__ int warp_sums[8];
+  const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
+  int inclusive = value;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffU, inclusive, o);
+    if (lane >= o) inclusive += n;
+  }
+  if (lane == 31) warp_sums[warp] = inclusive;
+  __syncthreads();
+  int base = 0, all = 0;
+  for (int i = 0; i < 8; ++i) {
+    if (i < warp) base += warp_sums[i];
+    all += warp_sums[i];
+  }
+  __syncthreads();
+  *total = all;
+  return base + inclusive - value;
+}
+
+// Radix select over 16-bit keys (256 threads): the threshold key with fewer
+// than k keys above it and >= k at or above it; *greater = keys above it.
+// Keys equal to `skip` never count (absent elements).
+template <class Get>
+__device__ unsigned select_threshold(Get get, int n, int k, int* greater) {
+  __shared__ int histogram[256];
+  __shared__ unsigned prefix_shared;
+  __shared__ int remaining_shared;
+  unsigned prefix = 0;
+  int remaining = k;
+  for (int pass = 0; pass < 2; ++pass) {
+    const int shift = pass == 0 ? 8 : 0;
+    histogram[threadIdx.x] = 0;
+    __syncthreads();
+    for (int i = static_cast<int>(threadIdx.x); i < n; i += 256) {
+      const unsigned key = get(i);
+      if (key == 0U) continue;  // absent
+      if (pass == 1 && (key >> 8) != (prefix >> 8)) continue;
+      atomicAdd(&histogram[(key >> shift) & 255U], 1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      int acc = 0, bin = 255;
+      for (; bin >= 0; --bin) {
+        if (acc + histogram[bin] >= remaining) break;
+        acc += histogram[bin];
+      }
+      if (bin < 0) bin = 0;
+      prefix_shared = prefix | (static_cast<unsigned>(bin) << shift);
+      remaining_shared = remaining - acc;
+    }
+    __syncthreads();
+    prefix = prefix_shared;
+    remaining = remaining_shared;
+    __syncthreads();
+  }
+  *greater = k - remaining;
+  return prefix;
+}
+
+// Emits map(i) for i < n ascending with key > threshold, plus the first
+// `equal_needed` with key == threshold; returns the number emitted.
+template <class Get, class Map>
+__device__ int emit_selected(Get get, Map map, int n, unsigned threshold, int equal_needed, int* out) {
+  __shared__ int base_shared, equal_shared;
+  if (threadIdx.x == 0) {
+    base_shared = 0;
+    equal_shared = 0;
+  }
+  __syncthreads();
+  for (int start = 0; start < n; start += 256) {
+    const int i = start + static_cast<int>(threadIdx.x);
+    const unsigned key = i < n ? get(i) : 0U;
+    const bool present = key != 0U;
+    const bool greater = present && key > threshold;
+    const bool equal = present && key == threshold;
+    int equal_total = 0;
+    const int equal_rank = block_exclusive_scan(equal ? 1 : 0, &equal_total);
+    const bool take = greater || (equal && equal_shared + equal_rank < equal_needed);
+    int taken_total = 0;
+    const int position = block_exclusive_scan(take ? 1 : 0, &taken_total);
+    if (take) out[base_shared + position] = map(i);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      base_shared += taken_total;
+      equal_shared += equal_total;
+    }
+    __syncthreads();
+  }
+  return base_shared;
+}
+
+__global__ void __launch_bounds__(256) placeholder_topk(const unsigned short* scores, int score_stride,
+                                                        const int* blocks, int block_stride,
+                                                        const int* block_counts, int rows, int ratio,
+                                                        const void* cursor, long long position, int* topk,
+                                                        int topk_stride, int* counts) {
+  const int s = static_cast<int>(blockIdx.x);
+  const int c = visible(query_position(cursor, position, s), ratio, rows);
+  const unsigned short* row = scores + static_cast<std::size_t>(s) * score_stride;
+  int* out = topk + static_cast<std::size_t>(s) * topk_stride;
+  const int k = c < kTopK ? c : kTopK;
+  int emitted = 0;
+  if (blocks == nullptr) {
+    auto get = [row](int i) -> unsigned { return sort_key(row[i]); };
+    auto map = [](int i) { return i; };
+    int greater = 0;
+    const unsigned threshold = select_threshold(get, c, k, &greater);
+    emitted = emit_selected(get, map, c, threshold, k - greater, out);
+  } else {
+    const int* b = blocks + static_cast<std::size_t>(s) * block_stride;
+    const int n = kBlockSize * block_counts[s];
+    auto position_of = [b](int e) { return b[e / kBlockSize] * kBlockSize + e % kBlockSize; };
+    auto get = [row, position_of, c](int e) -> unsigned {
+      return position_of(e) < c ? sort_key(row[e]) : 0U;  // positions >= c do not exist
+    };
+    int greater = 0;
+    const unsigned threshold = select_threshold(get, n, k, &greater);
+    emitted = emit_selected(get, position_of, n, threshold, k - greater, out);
+  }
+  for (int i = emitted + static_cast<int>(threadIdx.x); i < topk_stride && i < kTopK; i += 256) out[i] = -1;
+  if (threadIdx.x == 0) counts[s] = emitted;
+}
+
+__global__ void __launch_bounds__(256) placeholder_blocks(const unsigned short* scores, int score_stride, int rows,
+                                                          int ratio, const void* cursor, long long position,
+                                                          int* blocks, int block_stride, int* counts) {
+  const int s = static_cast<int>(blockIdx.x);
+  const int c = visible(query_position(cursor, position, s), ratio, rows);
+  const unsigned short* row = scores + static_cast<std::size_t>(s) * score_stride;
+  int* out = blocks + static_cast<std::size_t>(s) * block_stride;
+  const int nb = (c + kBlockSize - 1) / kBlockSize, last = (c - 1) / kBlockSize;
+  constexpr unsigned kNegInfKey = 0x007FU, kPosInfKey = 0xFF80U;
+  auto get = [row, c, last](int b) -> unsigned {
+    if (b == last) return kPosInfKey;
+    unsigned best = 0U;
+    for (int t = b * kBlockSize; t < b * kBlockSize + kBlockSize && t < c; ++t) {
+      const unsigned key = sort_key(row[t]);
+      best = key > best ? key : best;
+    }
+    return best > kNegInfKey ? best : 0U;  // -inf blocks are dropped (absent)
+  };
+  auto map = [](int b) { return b; };
+  int greater = 0;
+  const int k = nb < kBlocks ? nb : kBlocks;
+  const unsigned threshold = select_threshold(get, nb, k, &greater);
+  const int emitted = emit_selected(get, map, nb, threshold, k - greater, out);
+  for (int i = emitted + static_cast<int>(threadIdx.x); i < block_stride && i < kBlocks; i += 256) out[i] = -1;
+  if (threadIdx.x == 0) counts[s] = emitted;
+}
+
+QueryHalves halves(const void* q0, const void* w0, const void* q1, const void* w1) {
+  return {{static_cast<const __nv_bfloat16*>(q0), static_cast<const __nv_bfloat16*>(q1)},
+          {static_cast<const __nv_bfloat16*>(w0), static_cast<const __nv_bfloat16*>(w1)}};
+}
+cudaError_t op_scores(const void* q0, const void* w0, const void* q1, const void* w1, int queries, const void* keys,
+                      int rows, int ratio, const void* cursor, long long position, int col_begin, int col_end,
+                      void* out, int out_stride, cudaStream_t stream) {
+  if (queries <= 0 || col_end <= col_begin) return cudaSuccess;
+  placeholder_dense<<<dim3(static_cast<unsigned>((col_end - col_begin + 127) / 128), static_cast<unsigned>(queries)),
+                      128, 0, stream>>>(halves(q0, w0, q1, w1), static_cast<const __nv_bfloat16*>(keys), rows, ratio,
+                                        cursor, position, col_begin, col_end, static_cast<__nv_bfloat16*>(out),
+                                        out_stride);
+  return cudaGetLastError();
+}
+cudaError_t op_scores_candidates(const void* q0, const void* w0, const void* q1, const void* w1, int queries,
+                                 const void* keys, int rows, int ratio, const void* cursor, long long position,
+                                 const void* blocks, int block_stride, const void* block_counts, int max_blocks,
+                                 void* out, int out_stride, cudaStream_t stream) {
+  if (queries <= 0 || max_blocks <= 0) return cudaSuccess;
+  placeholder_compact<<<dim3(static_cast<unsigned>((kBlockSize * max_blocks + 127) / 128),
+                             static_cast<unsigned>(queries)),
+                        128, 0, stream>>>(halves(q0, w0, q1, w1), static_cast<const __nv_bfloat16*>(keys), rows,
+                                          ratio, cursor, position, static_cast<const int*>(blocks), block_stride,
+                                          static_cast<const int*>(block_counts), max_blocks,
+                                          static_cast<__nv_bfloat16*>(out), out_stride);
+  return cudaGetLastError();
+}
+unsigned long long op_scratch_bytes(int, int) { return 0; }
+cudaError_t op_candidate_blocks(const void* scores, int score_stride, int queries, int rows, int ratio,
+                                const void* cursor, long long position, void*, unsigned long long, void* blocks,
+                                int block_stride, void* counts, cudaStream_t stream) {
+  if (queries <= 0) return cudaSuccess;
+  placeholder_blocks<<<static_cast<unsigned>(queries), 256, 0, stream>>>(
+      static_cast<const unsigned short*>(scores), score_stride, rows, ratio, cursor, position,
+      static_cast<int*>(blocks), block_stride, static_cast<int*>(counts));
+  return cudaGetLastError();
+}
+cudaError_t op_index_topk(const void* scores, int score_stride, const void* blocks, int block_stride,
+                          const void* block_counts, int queries, int rows, int ratio, const void* cursor,
+                          long long position, void*, unsigned long long, void* topk, int topk_stride, void* counts,
+                          cudaStream_t stream) {
+  if (queries <= 0) return cudaSuccess;
+  placeholder_topk<<<static_cast<unsigned>(queries), 256, 0, stream>>>(
+      static_cast<const unsigned short*>(scores), score_stride, static_cast<const int*>(blocks), block_stride,
+      static_cast<const int*>(block_counts), rows, ratio, cursor, position, static_cast<int*>(topk), topk_stride,
+      static_cast<int*>(counts));
+  return cudaGetLastError();
+}
+
+const MirageV41IndexerOps kReferenceOps{op_scores, op_scores_candidates, op_scratch_bytes,
+                                        op_candidate_blocks, op_scratch_bytes, op_index_topk};
+
+// ------------------------------------------------------- query split (S5)
+constexpr int kOwnerBlock = 2048;
+int owner_of(long long position) { return static_cast<int>((position / kOwnerBlock) % 2); }
+// f(begin, end) for each run [begin, end) of the rows 0 .. rows - 1 (positions
+// p0 + i) that `owner` owns, in row order.
+template <class F>
+void for_each_run(long long p0, int rows, int owner, F&& f) {
+  for (int i = 0; i < rows;) {
+    const long long position = p0 + i;
+    const int end = static_cast<int>(std::min<long long>(rows, (position / kOwnerBlock + 1) * kOwnerBlock - p0));
+    if (owner_of(position) == owner) f(i, end);
+    i = end;
+  }
+}
+int owned_count(long long p0, int rows, int owner) {
+  int n = 0;
+  for_each_run(p0, rows, owner, [&](int begin, int end) { n += end - begin; });
+  return n;
+}
+
+// Scores, [layer 20: candidate blocks] and top-512 lists of the rows [b, e) (one
+// run: consecutive positions) whose q / weights sit at index k0 of the halves.
+cudaError_t score_run(const IndexerArgs& a, int b, int e, int k0, cudaStream_t stream) {
+  const MirageV41IndexerOps& ops = *a.ops;
+  const auto* q = static_cast<const __nv_bfloat16*>(a.index_q);
+  const auto* w = static_cast<const __nv_bfloat16*>(a.weights);
+  const std::size_t q_half = static_cast<std::size_t>(a.owned) * 2048, w_half = static_cast<std::size_t>(a.owned) * 16;
+  cudaError_t status = cudaSuccess;
+  for (int t0 = b; t0 < e;) {
+    const long long first = static_cast<long long>(a.p0) + t0;
+    auto columns = [&](int n) { return static_cast<int>((first + n) / a.ratio); };
+    auto stride_of = [&](int n) { return a.uses_candidates ? kBlocks * kBlockSize : (columns(n) + 7) / 8 * 8; };
+    auto tile_fits = [&](int n) {
+      return static_cast<unsigned long long>(n) * stride_of(n) * 2 <= kMirageV41ScoreTileBytes;
+    };
+    int tile = e - t0;
+    while (tile > 1 && !tile_fits(tile)) tile = std::max(1, tile / 2);
+    if (!tile_fits(tile)) return cudaErrorInvalidValue;
+    const int keys = columns(tile);
+    const int stride = stride_of(tile);
+    const int k = k0 + (t0 - b);
+    const __nv_bfloat16 *q0 = q + static_cast<std::size_t>(k) * 2048, *q1 = q0 + q_half;
+    const __nv_bfloat16 *w0 = w + static_cast<std::size_t>(k) * 16, *w1 = w0 + w_half;
+    int* blocks = a.candidates != nullptr ? a.candidates + static_cast<std::size_t>(t0) * kBlocks : nullptr;
+    if (a.uses_candidates)
+      status = ops.scores_candidates(q0, w0, q1, w1, tile, a.keys, keys, a.ratio, nullptr, first, blocks, kBlocks,
+                                     a.block_counts + k, kBlocks, a.scores, stride, stream);
+    else
+      status = ops.scores(q0, w0, q1, w1, tile, a.keys, keys, a.ratio, nullptr, first, 0, keys, a.scores, stride,
+                          stream);
+    if (status != cudaSuccess) return status;
+    // The tile's selection, in batches that fit the scratch caps.
+    auto batch_fits = [&](int n) {
+      return (!a.candidate_source || ops.candidate_scratch_bytes(n, keys) <= kMirageV41CandidateScratchBytes) &&
+             ops.index_topk_scratch_bytes(n, keys) <= kMirageV41TopkScratchBytes;
+    };
+    for (int u0 = 0; u0 < tile;) {
+      int batch = tile - u0;
+      while (batch > 1 && !batch_fits(batch)) batch = std::max(1, batch / 2);
+      if (!batch_fits(batch)) return cudaErrorInvalidValue;
+      const void* scores = static_cast<const unsigned char*>(a.scores) + static_cast<std::size_t>(u0) * stride * 2;
+      const long long position = first + u0;
+      int* batch_blocks = blocks != nullptr ? blocks + static_cast<std::size_t>(u0) * kBlocks : nullptr;
+      int* lists = a.lists + static_cast<std::size_t>(t0 + u0) * kTopK;
+      if (a.candidate_source &&
+          ((status = ops.candidate_blocks(scores, stride, batch, keys, a.ratio, nullptr, position,
+                                          a.candidate_scratch, kMirageV41CandidateScratchBytes, batch_blocks,
+                                          kBlocks, a.counts, stream)) != cudaSuccess ||
+           (status = pad_after_counts(batch_blocks, kBlocks, a.counts, batch, stream)) != cudaSuccess))
+        return status;
+      if ((status = ops.index_topk(scores, stride, a.uses_candidates ? batch_blocks : nullptr, kBlocks,
+                                   a.uses_candidates ? a.block_counts + k + u0 : nullptr, batch, keys, a.ratio,
+                                   nullptr, position, a.topk_scratch, kMirageV41TopkScratchBytes, lists, kTopK,
+                                   a.counts, stream)) != cudaSuccess ||
+          (status = pad_after_counts(lists, kTopK, a.counts, batch, stream)) != cudaSuccess)
+        return status;
+      u0 += batch;
+    }
+    t0 += tile;
+  }
+  return status;
+}
+
+// Index q and raw weights of both halves (each with that rank's decode
+// arithmetic) for every row `owner` owns, packed in row order, then its scores,
+// [candidates] and lists, run by run.
+cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int owner, cudaStream_t stream) {
+  auto* q = static_cast<__nv_bfloat16*>(a.index_q);
+  auto* q_scale_out = static_cast<unsigned char*>(a.index_scale);
+  auto* w = static_cast<__nv_bfloat16*>(a.weights);
+  const std::size_t q_half = static_cast<std::size_t>(a.owned) * 2048, s_half = static_cast<std::size_t>(a.owned) * 64,
+                    w_half = static_cast<std::size_t>(a.owned) * 16;
+  const auto* q_fp8 = static_cast<const unsigned char*>(a.q_fp8);
+  const auto* q_scale = static_cast<const unsigned char*>(a.q_scale);
+  const auto* x = static_cast<const __nv_bfloat16*>(a.x);
+  const auto* wq_b = static_cast<const unsigned char*>(a.index_wq_b);
+  const auto* wq_b_scale = static_cast<const unsigned char*>(a.index_wq_b_scale);
+  const auto* proj = static_cast<const __nv_bfloat16*>(a.weights_proj);
+  cudaError_t status = cudaSuccess;
+  int packed = 0;
+  for_each_run(a.p0, a.rows, owner, [&](int b, int e) {
+    const int n = e - b;
+    for (int h = 0; h < 2 && status == cudaSuccess; ++h) {
+      __nv_bfloat16* qh = q + h * q_half + static_cast<std::size_t>(packed) * 2048;
+      unsigned char* sh = q_scale_out + h * s_half + static_cast<std::size_t>(packed) * 64;
+      __nv_bfloat16* wh = w + h * w_half + static_cast<std::size_t>(packed) * 16;
+      if ((status = fp8_gemm_rows(q_fp8 + static_cast<std::size_t>(b) * 1280, q_scale + static_cast<std::size_t>(b) * 40,
+                                  wq_b + static_cast<std::size_t>(h) * 2048 * 1280,
+                                  wq_b_scale + static_cast<std::size_t>(h) * 64 * 40, qh, 2048, 2048, 0, n, 2048,
+                                  1280, a.gemm_scratch, stream)) == cudaSuccess &&
+          (status = index_rope_rows(qh, 16, a.rope, a.p0 + b, 1, n, stream)) == cudaSuccess &&
+          (status = act_quant(k.fp4_index, qh, qh, sh, 4, n * 16, stream)) == cudaSuccess)
+        status = gemvx(x + static_cast<std::size_t>(b) * 5120, 5120, proj + static_cast<std::size_t>(h) * 16 * 5120,
+                       false, wh, 16, true, n, 16, 5120, 32, stream);
+    }
+    if (status == cudaSuccess && a.uses_candidates)
+      status = count_blocks(a.candidates + static_cast<std::size_t>(b) * kBlocks, n, a.block_counts + packed, stream);
+    packed += n;
+  });
+  if (status != cudaSuccess) return status;
+  packed = 0;
+  for_each_run(a.p0, a.rows, owner, [&](int b, int e) {
+    if (status == cudaSuccess) status = score_run(a, b, e, packed, stream);
+    packed += e - b;
+  });
+  return status;
+}
+
+// Lists all-gather: rank r packs its rows' lists (row order) at staging +
+// r * part, part = max(n0, n1) rows of 2 KB; after the in-place gather the other
+// rank's part is unpacked into its rows. The staging is the score region (the
+// tiles are done; stream order).
+cudaError_t gather_lists(const IndexerArgs& a, cudaStream_t stream) {
+  constexpr std::size_t kRowBytes = kTopK * sizeof(int);
+  const int other = 1 - a.rank;
+  const std::size_t part =
+      static_cast<std::size_t>(std::max(owned_count(a.p0, a.rows, 0), owned_count(a.p0, a.rows, 1))) * kRowBytes;
+  auto* staging = static_cast<unsigned char*>(a.scores);
+  cudaError_t status = cudaSuccess;
+  std::size_t at = 0;
+  for_each_run(a.p0, a.rows, a.rank, [&](int b, int e) {
+    const std::size_t bytes = static_cast<std::size_t>(e - b) * kRowBytes;
+    if (status == cudaSuccess)
+      status = cudaMemcpyAsync(staging + a.rank * part + at, a.lists + static_cast<std::size_t>(b) * kTopK, bytes,
+                               cudaMemcpyDeviceToDevice, stream);
+    at += bytes;
+  });
+  if (status != cudaSuccess) return status;
+  if (!a.all_gather(a.collective, staging, part, stream)) return cudaErrorLaunchFailure;
+  at = 0;
+  for_each_run(a.p0, a.rows, other, [&](int b, int e) {
+    const std::size_t bytes = static_cast<std::size_t>(e - b) * kRowBytes;
+    if (status == cudaSuccess)
+      status = cudaMemcpyAsync(a.lists + static_cast<std::size_t>(b) * kTopK, staging + other * part + at, bytes,
+                               cudaMemcpyDeviceToDevice, stream);
+    at += bytes;
+  });
+  return status;
+}
+
+}  // namespace
+
+cudaError_t pad_after_counts(int* rows, int width, const int* counts, int count_rows, cudaStream_t stream) {
+  if (count_rows <= 0) return cudaSuccess;
+  pad_rows<<<dim3(static_cast<unsigned>((width + 255) / 256), static_cast<unsigned>(count_rows)), 256, 0, stream>>>(
+      rows, width, counts, count_rows);
+  return cudaGetLastError();
+}
+
+cudaError_t count_blocks(const int* blocks, int rows, int* counts, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  count_blocks_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(blocks, rows, counts);
+  return cudaGetLastError();
+}
+
+int indexer_owned_rows(int rows) {
+  if (rows <= 0) return 0;
+  constexpr int kPeriod = 2 * kOwnerBlock;
+  return rows / kPeriod * kOwnerBlock + std::min(rows % kPeriod, kOwnerBlock);
+}
+
+std::size_t indexer_scores_bytes(int rows) {
+  return std::max<std::size_t>(kMirageV41ScoreTileBytes,
+                               2 * static_cast<std::size_t>(indexer_owned_rows(rows)) * kTopK * sizeof(int));
+}
+
+cudaError_t indexer(const MirageV41Prefill& k, const IndexerArgs& a, cudaStream_t stream) {
+  if (a.rows <= 0) return cudaSuccess;
+  if (a.all_gather == nullptr) {  // world 1: this GPU scores the rows of both owners
+    for (int owner = 0; owner < 2; ++owner)
+      if (const cudaError_t status = score_owner(k, a, owner, stream); status != cudaSuccess) return status;
+    return cudaSuccess;
+  }
+  if (const cudaError_t status = score_owner(k, a, a.rank, stream); status != cudaSuccess) return status;
+  return gather_lists(a, stream);
+}
+
+}  // namespace mirage_v41_prefill
+
+extern "C" const MirageV41IndexerOps* mirage_v41_prefill_reference_indexer() {
+  return &mirage_v41_prefill::kReferenceOps;
+}

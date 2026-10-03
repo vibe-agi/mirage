@@ -156,6 +156,33 @@ target_link_libraries(mirage_deepseek_v41_layer24_indexer PRIVATE
 target_compile_options(mirage_deepseek_v41_layer24_indexer PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
 
+# TP2/EP2 server (design D1): one rank-local Package per process, NCCL
+# collectives (or the single-GPU loopback emulation), --generate for gates,
+# --serve-session for the protocol-v2 service (V8's layer-major prefill, the
+# M7 sampler) and --prefill-gate. Needs NCCL (MIRAGE_V4_NCCL_ROOT).
+if(MIRAGE_V4_NCCL_ROOT)
+  set(v41_nccl_header "${MIRAGE_V4_NCCL_ROOT}/include/nccl.h")
+  set(v41_nccl_library "${MIRAGE_V4_NCCL_ROOT}/lib/libnccl.so.2")
+  if(NOT EXISTS "${v41_nccl_header}" OR NOT EXISTS "${v41_nccl_library}")
+    message(FATAL_ERROR "V4.1 NCCL root is incomplete")
+  endif()
+  add_executable(mirage_deepseek_v41_serve ../serve/v41_serve.cpp)
+  target_compile_features(mirage_deepseek_v41_serve PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_serve PRIVATE
+    ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src
+    ../../deepseek_v4)
+  target_include_directories(mirage_deepseek_v41_serve SYSTEM PRIVATE
+    "${MIRAGE_V4_NCCL_ROOT}/include")
+  target_link_libraries(mirage_deepseek_v41_serve PRIVATE
+    mirage_deepseek_v41_ffn_plugin mirage_deepseek_v41_engram_rows mirage_model_runtime_candidate
+    mirage_tp2_serving mirage_full_target_token_driver mirage_cuda_execution_platform
+    mirage_cuda_runtime_api mirage_package_runtime mirage_sha256 mirage_token_sampler
+    CUDA::cuda_driver CUDA::cudart nlohmann_json::nlohmann_json "${v41_nccl_library}")
+  target_compile_options(mirage_deepseek_v41_serve PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  # V8's layer-major prefill bindings (serve/prefill_bindings.cmake).
+  include(../serve/prefill_bindings.cmake)
+endif()
+
 add_executable(mirage_deepseek_v41_full_target
   ../full_target_build/native_main.cpp)
 target_compile_features(mirage_deepseek_v41_full_target PRIVATE cxx_std_20)
@@ -164,7 +191,6 @@ target_include_directories(mirage_deepseek_v41_full_target PRIVATE
 target_link_libraries(mirage_deepseek_v41_full_target PRIVATE
   mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
   mirage_deepseek_v41_cluster_store
-  mirage_token_backend_service
   mirage_full_target_token_driver
   mirage_cuda_execution_platform mirage_cuda_runtime_api
   mirage_package_runtime CUDA::cuda_driver nlohmann_json::nlohmann_json)

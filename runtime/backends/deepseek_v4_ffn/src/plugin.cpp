@@ -1,4 +1,5 @@
 #include "mirage/backends/deepseek_v4_ffn/plugin.hpp"
+#include "prefill_ffn.hpp"
 
 #include "deepseek_v4_quant_hidden.hpp"
 #include "deepseek_v4_gemm_up.hpp"
@@ -23,12 +24,15 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <string_view>
 #include <vector>
+
+extern "C" int mirage_deepseek_v4_variant_override();
 
 #if defined(MIRAGE_V4_B12X_OWNER) || defined(MIRAGE_V4_B12X_TP)
 extern "C" cudaError_t mirage_deepseek_v4_launch_owner_routes(
@@ -102,6 +106,14 @@ bool current_sm121(void* expected) noexcept {
          cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
                               device) == CUDA_SUCCESS &&
          major == 12 && minor == 1 && sms == 48;
+}
+// Launch-time check. The device attributes were pinned at create(); only the
+// current context identity can change between launches, and the full
+// cuInit/attribute probe cost ~1 ms per token in serial (non-graph) mode.
+bool context_current(void* expected) noexcept {
+  CUcontext context{};
+  return expected && cuCtxGetCurrent(&context) == CUDA_SUCCESS &&
+         context == expected;
 }
 struct CurrentContext final {
   CUcontext expected{};
@@ -197,6 +209,10 @@ bool load(CUmodule& module, CUfunction& function, const void* image,
 
 struct Instance final {
   ActivationInput activation;
+  // Let a forked shared FFN keep running beside the routed Experts; the FFN
+  // combine joins it instead of every routed launch.
+  bool shared_expert_overlap{
+      std::getenv("MIRAGE_V4_SHARED_EXPERT_OVERLAP") != nullptr};
   std::array<CUmodule, 5> modules{};
   CUfunction quant{}, up{}, quant_activation{}, down{};
   CUfunction weighted{}, accumulate{}, add_fp32{};
@@ -304,6 +320,20 @@ struct Instance final {
 #endif
 };
 
+// The shared FFN may still be running on its side stream; every routed launch
+// joins it first so B12X never overlaps the shared kernels, unless
+// MIRAGE_V4_SHARED_EXPERT_OVERLAP defers the join to the FFN combine. Both
+// read the same FFN input and write disjoint buffers and scratch.
+bool join_shared(const Instance& instance, void* stream) noexcept {
+  const auto& hooks = instance.activation;
+  const int variant = mirage_deepseek_v4_variant_override();
+  const bool beside = variant < 0 ? instance.shared_expert_overlap
+                                  : (variant & 4) != 0;
+  return beside || !hooks.shared_join ||
+         !hooks.shared_overlap_opaque ||
+         hooks.shared_join(hooks.shared_overlap_opaque, stream);
+}
+
 bool validate_package(const PackageKernelDescriptor* package,
                       const char** reason) noexcept {
   if (reason) *reason = nullptr;
@@ -360,9 +390,15 @@ bool validate_node(void*, const ResidentNodeDescriptorV1* node,
       !matrix(node->inputs[0], ScalarType::bf16, hidden * 2, 1, hidden) ||
       !matrix(node->inputs[1], ScalarType::int32, top_k * 4, 1, top_k) ||
       !matrix(node->inputs[2], ScalarType::fp32, top_k * 4, 1, top_k) ||
-      !matrix(node->outputs[0], ScalarType::fp32, hidden * 4, 1, hidden))
+      !(matrix(node->outputs[0], ScalarType::fp32, hidden * 4, 1, hidden) ||
+        matrix(node->outputs[0], ScalarType::bf16, hidden * 2, 1, hidden)))
     return reject(reason, "V4 routed node/domain differs");
   return true;
+}
+// Only the packed TP shard emits its partial in BF16; every FP32-accumulating
+// path keeps the FP32 output contract.
+bool bf16_partial(const ResidentNodeDescriptorV1& node) noexcept {
+  return node.outputs[0].dtype == ScalarType::bf16;
 }
 
 void* create(const void* opaque, const PackageKernelDescriptor* package,
@@ -470,7 +506,8 @@ std::int32_t launch(void* opaque, const RoutedExpertLaunchV1* request) noexcept 
       !range(request->workspace, workspace_bytes, 256) ||
       reinterpret_cast<std::uintptr_t>(request->stream) <= 2)
     return invalid;
-  if (!validate_node(instance, request->descriptor, request->domain, nullptr))
+  if (!validate_node(instance, request->descriptor, request->domain, nullptr) ||
+      bf16_partial(*request->descriptor))
     return incompatible;
   const std::array<const void*, 5> fixed{
       request->inputs[0], request->inputs[1], request->inputs[2],
@@ -498,10 +535,11 @@ std::int32_t launch(void* opaque, const RoutedExpertLaunchV1* request) noexcept 
       if (overlaps(binding.device_block, binding.block_bytes,
                    fixed[item], sizes[item])) return invalid;
   }
-  if (!current_sm121(instance->activation.expected_context)) return failure;
+  if (!context_current(instance->activation.expected_context)) return failure;
   const auto stream = static_cast<CUstream>(request->stream);
   Workspace work(request->workspace);
   auto output = reinterpret_cast<CUdeviceptr>(request->outputs[0]);
+  if (!join_shared(*instance, request->stream)) return failure;
   if (cuMemsetD8Async(output, 0, hidden * 4, stream) != CUDA_SUCCESS ||
       cuMemsetD8Async(work.rank1, 0, hidden * 4, stream) != CUDA_SUCCESS ||
       !quantize(*instance, work,
@@ -576,6 +614,7 @@ KernelStatusV1 launch_owner_subset(void* opaque,
   const bool fused = instance && instance->fused();
   if (!instance || !request.descriptor || !request.domain ||
       !validate_node(instance, request.descriptor, request.domain, nullptr) ||
+      bf16_partial(*request.descriptor) ||
       request.owner > 1 || request.route_count > top_k ||
       (fused && request.owner != instance->activation.fused_owner) ||
       (request.route_count && ((!fused && !request.routes) || !request.ordinals ||
@@ -619,7 +658,8 @@ KernelStatusV1 launch_owner_subset(void* opaque,
                    fixed[index], sizes[index]))
         return KernelStatusV1::invalid_launch;
   }
-  if (!current_sm121(instance->activation.expected_context))
+  if (!context_current(instance->activation.expected_context) ||
+      !join_shared(*instance, request.stream))
     return KernelStatusV1::launch_failure;
 #ifdef MIRAGE_V4_B12X_OWNER
   if (fused) return launch_fused_owner(*instance, request);
@@ -667,15 +707,18 @@ KernelStatusV1 launch_tp_shard(void* opaque,
   auto* instance = static_cast<Instance*>(opaque);
   if (!instance || !instance->tp_fused() || !request.descriptor ||
       !request.domain ||
-      !validate_node(instance, request.descriptor, request.domain, nullptr) ||
-      (bool(request.expected_expert_ids) == bool(request.device_status)) ||
+      !validate_node(instance, request.descriptor, request.domain, nullptr))
+    return KernelStatusV1::invalid_launch;
+  const bool narrow_partial = bf16_partial(*request.descriptor);
+  const std::size_t partial_bytes = hidden * (narrow_partial ? 2 : 4);
+  if ((bool(request.expected_expert_ids) == bool(request.device_status)) ||
       (request.device_status && !range(request.device_status, 4, 4)) ||
       request.route_count != top_k ||
       request.workspace_bytes != workspace_bytes ||
       !range(request.hidden, hidden * 2, 16) ||
       !range(request.route_ids, top_k * 4, 4) ||
       !range(request.route_weights, top_k * 4, 4) ||
-      !range(request.partial, hidden * 4, 16) ||
+      !range(request.partial, partial_bytes, 16) ||
       !range(request.workspace, workspace_bytes, 256) ||
       reinterpret_cast<std::uintptr_t>(request.stream) <= 2)
     return KernelStatusV1::invalid_launch;
@@ -691,7 +734,7 @@ KernelStatusV1 launch_tp_shard(void* opaque,
       request.hidden, request.route_ids, request.route_weights,
       request.partial, request.workspace};
   const std::array<std::size_t, 5> sizes{
-      hidden * 2, top_k * 4, top_k * 4, hidden * 4, workspace_bytes};
+      hidden * 2, top_k * 4, top_k * 4, partial_bytes, workspace_bytes};
   for (std::size_t index = 0; index < fixed.size(); ++index)
     if (request.device_status &&
         overlaps(fixed[index], sizes[index], request.device_status, 4))
@@ -700,8 +743,9 @@ KernelStatusV1 launch_tp_shard(void* opaque,
     for (std::size_t prior = 0; prior < index; ++prior)
       if (overlaps(fixed[index], sizes[index], fixed[prior], sizes[prior]))
         return KernelStatusV1::invalid_launch;
-  if (!current_sm121(instance->activation.expected_context) ||
-      request.domain->layer_id >= instance->packed_tp_layers.size())
+  if (!context_current(instance->activation.expected_context) ||
+      request.domain->layer_id >= instance->packed_tp_layers.size() ||
+      !join_shared(*instance, request.stream))
     return KernelStatusV1::launch_failure;
 
   const auto& layer = instance->packed_tp_layers[request.domain->layer_id];
@@ -747,6 +791,9 @@ KernelStatusV1 launch_tp_shard(void* opaque,
       fc2_scratch{workspace.fc2_scratch};
   mirage_deepseek_v4_w4a16_m1_e256_i1024_fused_Tensor_locks_i32_flat_t locks{
       workspace.locks};
+  // A BF16 partial descriptor takes the Top-K sum directly; the FP32 contract
+  // keeps the admitted widen step after the same BF16 sum.
+  void* const summed = narrow_partial ? request.partial : workspace.output;
   if (cute_dsl_mirage_deepseek_v4_w4a16_m1_e256_i1024_fused_wrapper(
           &instance->tp_fused_module, const_cast<void*>(request.hidden), &w13,
           &w2, &fc1, &activated, &fc2, &w13_scale, &w2_scale, &w13_global,
@@ -754,12 +801,61 @@ KernelStatusV1 launch_tp_shard(void* opaque,
           weights, &fc1_scratch, &fc2_scratch,
           &locks, 1, 144, stream) != 0 ||
       cute_dsl_mirage_deepseek_v4_w4a16_m1_e256_i1024_sum_wrapper(
-          &instance->tp_sum_module, workspace.fc, workspace.output, 1,
-          stream) != 0 ||
-      mirage_deepseek_v4_launch_bf16_to_fp32(
-          workspace.output, request.partial, stream) != cudaSuccess)
+          &instance->tp_sum_module, workspace.fc, summed, 1, stream) != 0 ||
+      (!narrow_partial &&
+       mirage_deepseek_v4_launch_bf16_to_fp32(
+           workspace.output, request.partial, stream) != cudaSuccess))
     return KernelStatusV1::launch_failure;
   return KernelStatusV1::success;
+#endif
+}
+
+KernelStatusV1 launch_tp_shard_rows(void* opaque, const TpShardLaunch& first_row,
+                                    std::size_t rows) noexcept {
+#ifndef MIRAGE_V4_B12X_TP
+  static_cast<void>(opaque);
+  static_cast<void>(first_row);
+  static_cast<void>(rows);
+  return KernelStatusV1::incompatible_descriptor;
+#else
+  // All rows at once through the decode-equivalent M-row routed FFN
+  // (prefill_ffn.hpp): per row exactly launch_tp_shard with device routes
+  // (checked_routes against the status word, the frozen B12X W4A16 M = 1
+  // arithmetic, the Top-K sum and the BF16 -> FP32 widening of FP32 partials).
+  auto* instance = static_cast<Instance*>(opaque);
+  const auto* chunk = instance ? instance->activation.prefill_chunk : nullptr;
+  if (!instance || !instance->tp_fused() || !first_row.descriptor || !first_row.domain ||
+      !validate_node(instance, first_row.descriptor, first_row.domain, nullptr) ||
+      rows == 0 || rows > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+      first_row.route_count != top_k || first_row.expected_expert_ids ||
+      !range(first_row.device_status, 4, 4) || !chunk || !chunk->ffn_workspace ||
+      reinterpret_cast<std::uintptr_t>(first_row.stream) <= 2)
+    return KernelStatusV1::invalid_launch;
+  const bool narrow_partial = bf16_partial(*first_row.descriptor);
+  const std::size_t partial_bytes = hidden * (narrow_partial ? 2 : 4);
+  if (!range(first_row.hidden, rows * hidden * 2, 16) ||
+      !range(first_row.route_ids, rows * top_k * 4, 4) ||
+      !range(first_row.route_weights, rows * top_k * 4, 4) ||
+      !range(first_row.partial, rows * partial_bytes, 16) ||
+      overlaps(first_row.partial, rows * partial_bytes, first_row.hidden, rows * hidden * 2) ||
+      overlaps(first_row.partial, rows * partial_bytes, first_row.device_status, 4))
+    return KernelStatusV1::invalid_launch;
+  if (!context_current(instance->activation.expected_context) ||
+      first_row.domain->layer_id >= instance->packed_tp_layers.size() ||
+      !join_shared(*instance, first_row.stream))
+    return KernelStatusV1::launch_failure;
+  const auto& layer = instance->packed_tp_layers[first_row.domain->layer_id];
+  const MirageV4RoutedShardV1 shard{
+      layer.w13, layer.w13_scale, static_cast<const float*>(layer.w13_global_scale),
+      layer.w2,  layer.w2_scale,  static_cast<const float*>(layer.w2_global_scale)};
+  return mirage_deepseek_v4_prefill_routed_rows(
+             &shard, first_row.hidden, static_cast<const int*>(first_row.route_ids),
+             static_cast<const float*>(first_row.route_weights), static_cast<int>(rows),
+             static_cast<unsigned*>(first_row.device_status), nullptr, first_row.partial,
+             narrow_partial ? 0 : 1, chunk->ffn_workspace, chunk->ffn_workspace_bytes,
+             reinterpret_cast<cudaStream_t>(first_row.stream)) == cudaSuccess
+             ? KernelStatusV1::success
+             : KernelStatusV1::launch_failure;
 #endif
 }
 
@@ -771,7 +867,7 @@ KernelStatusV1 add_owner_partial(void* opaque, const void* rank1, void* rank0,
       overlaps(rank0, hidden * 4, rank1, hidden * 4) ||
       reinterpret_cast<std::uintptr_t>(raw_stream) <= 2)
     return KernelStatusV1::invalid_launch;
-  if (!current_sm121(instance->activation.expected_context))
+  if (!context_current(instance->activation.expected_context))
     return KernelStatusV1::launch_failure;
   auto source = reinterpret_cast<CUdeviceptr>(rank1);
   auto destination = reinterpret_cast<CUdeviceptr>(rank0);
@@ -785,7 +881,7 @@ KernelStatusV1 add_owner_partial(void* opaque, const void* rank1, void* rank0,
 const RoutedExpertKernelPluginV1& routed_plugin() noexcept {
   static const char* ids[]{kernel_id};
   static const RoutedExpertKernelPluginV1 plugin{
-      kernel_plugin_abi_v1, "mirage.deepseek_v4.fp4.sm121", ids, 1,
+      kernel_plugin_abi_v1, "mirage.deepseek_v4.fp4.sm121", ids, std::size(ids),
       &validate_package, &create, &destroy, &validate_node, &launch, {}};
   return plugin;
 }

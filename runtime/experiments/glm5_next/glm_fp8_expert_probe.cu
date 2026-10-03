@@ -305,18 +305,18 @@ int main(int argc, char** argv) {
                "cudaMalloc output");
 
     mirage::ExpertArena metadata(1, 1, kStoredBytes);
-    const auto fault = metadata.begin_fault(0, true).value();
+    const auto fault = metadata.begin_fault(0, mirage::SlotRegion::cache, {}).value();
     const auto read_start = std::chrono::steady_clock::now();
     const auto returned = direct_read(fd, arena, kStoredBytes, offset);
     const auto read_stop = std::chrono::steady_clock::now();
     if (returned != static_cast<ssize_t>(kStoredBytes)) {
-      metadata.abort_fault(fault);
+      static_cast<void>(metadata.fail_fault(fault));
       throw std::runtime_error("O_DIRECT returned a short Expert Block");
     }
     page_table[0] = DevicePageEntry{
         reinterpret_cast<std::uintptr_t>(device_arena), fault.generation, 1};
-    metadata.publish_ready(fault);
-    const auto lease = metadata.acquire_ready(0);
+    metadata.complete_fault(fault, false, false);
+    const auto lease = metadata.pin(0, true, true);
 
     std::vector<float> input(kHidden);
     for (std::size_t index = 0; index < input.size(); ++index) {
@@ -351,7 +351,7 @@ int main(int argc, char** argv) {
                           kHidden * sizeof(float), cudaMemcpyDeviceToHost),
                "copy output");
     const auto metrics = compare(expected, observed);
-    metadata.release(lease);
+    static_cast<void>(metadata.unpin(lease));
     const auto state = metadata.snapshot();
 
     std::cout

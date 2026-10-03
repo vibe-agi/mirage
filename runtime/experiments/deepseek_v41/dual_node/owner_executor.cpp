@@ -469,7 +469,7 @@ struct OwnerExecutor::Impl final {
     // Correctness baseline: one complete stable-unique Lease Set, followed by
     // exactly one subset launch. No progressive ready callback submits work.
     if (key_count != 0) {
-      lease.value = runtime->acquire(std::span(keys).first(key_count));
+      lease.value = runtime->acquire_set(std::span(keys).first(key_count));
     }
     const auto acquired = Clock::now();
     const auto demand_metrics = lease.value.metrics();

@@ -3,40 +3,61 @@
 #include <linux/io_uring.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
-#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <fcntl.h>
-#include <limits>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
 
+#ifndef IORING_SETUP_SUBMIT_ALL
+#define IORING_SETUP_SUBMIT_ALL (1U << 7U)  // Linux 5.18
+#endif
+
 namespace mirage::detail {
 namespace {
 
+// One io_uring owned by the Expert store's I/O thread: O_DIRECT reads of whole
+// Expert Blocks from registered (fixed) pack files straight into Arena slots.
+// Completions also signal an eventfd, so the I/O thread can sleep until either
+// a completion or new work (wake) arrives. The queue depth covers every Arena
+// slot, so a submission always finds SQ space and the CQ (twice as deep)
+// never overflows.
 class IoUringDirectEngine final : public IoEngine {
  public:
   IoUringDirectEngine(const ActivationSettings& settings,
-                      const std::vector<BoundPackage>& packages,
-                      void* arena, const std::size_t arena_bytes)
-      : queue_depth_(settings.queue_depth) {
+                      const std::vector<BoundPackage>& packages, void* arena,
+                      const std::size_t arena_bytes,
+                      const std::size_t max_identity)
+      : max_identity_(max_identity),
+        busy_(max_identity + 1, false),
+        failures_(max_identity) {
     try {
+      if (max_identity == 0 || settings.queue_depth < max_identity ||
+          settings.queue_depth > (1U << 15U)) {
+        throw RuntimeError(RuntimeErrorCode::unsupported_io,
+                           "io_uring queue depth cannot cover every Arena slot");
+      }
       std::memset(&parameters_, 0, sizeof(parameters_));
       parameters_.flags = IORING_SETUP_SUBMIT_ALL;
       ring_descriptor_ = static_cast<int>(::syscall(
-          __NR_io_uring_setup, static_cast<unsigned>(queue_depth_),
+          __NR_io_uring_setup, static_cast<unsigned>(settings.queue_depth),
           &parameters_));
       if (ring_descriptor_ < 0) fail_errno("io_uring_setup");
       map_rings();
-
+      if (*submission_entries_ < max_identity ||
+          *completion_entries_ < max_identity) {
+        throw RuntimeError(RuntimeErrorCode::unsupported_io,
+                           "io_uring rings are smaller than the Arena");
+      }
       std::vector<int> descriptors;
       descriptors.reserve(packages.size());
       for (const auto& package : packages) {
@@ -46,202 +67,136 @@ class IoUringDirectEngine final : public IoEngine {
                         static_cast<unsigned>(descriptors.size()),
                         "IORING_REGISTER_FILES");
       fixed_files_ = true;
-
       if (settings.register_buffers != BufferRegistration::disabled) {
         const iovec buffer{arena, arena_bytes};
         const auto result = ::syscall(__NR_io_uring_register, ring_descriptor_,
                                       IORING_REGISTER_BUFFERS, &buffer, 1);
         if (result == 0) {
           fixed_buffers_ = true;
+          buffer_base_ = reinterpret_cast<std::uintptr_t>(arena);
+          buffer_bytes_ = arena_bytes;
         } else if (settings.register_buffers == BufferRegistration::required) {
           fail_errno("IORING_REGISTER_BUFFERS");
         }
       }
+      event_descriptor_ = ::eventfd(0, EFD_CLOEXEC);
+      if (event_descriptor_ < 0) fail_errno("eventfd");
+      register_resource(IORING_REGISTER_EVENTFD, &event_descriptor_, 1,
+                        "IORING_REGISTER_EVENTFD");
+      overflow_before_ = __atomic_load_n(completion_overflow_, __ATOMIC_ACQUIRE);
     } catch (...) {
       cleanup();
       throw;
     }
   }
 
-  ~IoUringDirectEngine() override { cleanup(); }
-
-  IoBatchResult read_batch(
-      const std::span<const ReadRequest> requests,
-      const std::span<ReadCompletion> completions) override {
-    return read_batch_progressive(requests, completions, {});
+  ~IoUringDirectEngine() override {
+    // The store drains before destruction; never unmap under an active read.
+    std::array<ReadCompletion, 64> sink{};
+    while (inflight_ != 0) static_cast<void>(reap(sink, true));
+    cleanup();
   }
 
-  IoBatchResult read_batch_progressive(
-      const std::span<const ReadRequest> requests,
-      const std::span<ReadCompletion> completions, ReadProgress progress) override {
-    if (poisoned_) {
-      throw RuntimeError(RuntimeErrorCode::io_failure,
-                         "io_uring has unrecoverable completion state");
+  void submit(const std::span<const ReadRequest> requests) override {
+    if (requests.empty()) return;
+    const auto head = __atomic_load_n(submission_head_, __ATOMIC_ACQUIRE);
+    const auto start = *submission_tail_;
+    if (requests.size() > *submission_entries_ - (start - head)) {
+      std::terminate();  // Store invariant: one outstanding read per slot.
     }
-    if (requests.size() != completions.size() ||
-        requests.size() > queue_depth_) {
-      throw RuntimeError(RuntimeErrorCode::io_failure,
-                         "io_uring batch size is invalid");
-    }
-    if (requests.empty()) return IoBatchResult{0, 0, 0};
-    const auto completion_head_before =
-        __atomic_load_n(completion_head_, __ATOMIC_ACQUIRE);
-    const auto completion_tail_before =
-        __atomic_load_n(completion_tail_, __ATOMIC_ACQUIRE);
-    if (completion_head_before != completion_tail_before) {
-      poisoned_ = true;
-      throw RuntimeError(RuntimeErrorCode::stale_completion,
-                         "io_uring contained a completion before submission");
-    }
-    const auto submission_head =
-        __atomic_load_n(submission_head_, __ATOMIC_ACQUIRE);
-    const auto submission_tail = *submission_tail_;
-    if (submission_tail - submission_head + requests.size() >
-        *submission_entries_) {
-      throw RuntimeError(RuntimeErrorCode::io_failure,
-                         "io_uring submission queue has insufficient space");
-    }
-    const auto overflow_before =
-        __atomic_load_n(completion_overflow_, __ATOMIC_ACQUIRE);
-    const auto batch_start = std::chrono::steady_clock::now();
-    for (std::size_t index = 0; index < requests.size(); ++index) {
-      const auto& request = requests[index];
-      if (request.file_index > static_cast<std::size_t>(INT_MAX) ||
-          request.bytes > static_cast<std::size_t>(INT_MAX)) {
-        throw RuntimeError(RuntimeErrorCode::io_failure,
-                           "io_uring request field exceeds kernel ABI");
+    std::uint32_t filled = 0;
+    for (const auto& request : requests) {
+      if (request.identity == 0 || request.identity > max_identity_ ||
+          busy_[request.identity]) {
+        std::terminate();  // Store invariant: identities are live slots.
       }
-      auto& completion = completions[index];
-      completion = ReadCompletion{request.identity,
-                                  std::numeric_limits<std::int64_t>::min(), 0,
-                                  0};
-      const auto tail = submission_tail + index;
-      const auto sqe_index = static_cast<std::uint32_t>(
-          tail & static_cast<std::size_t>(*submission_mask_));
-      auto& sqe = submission_entries_storage_[sqe_index];
+      busy_[request.identity] = true;
+      ++inflight_;
+      const auto address = reinterpret_cast<std::uintptr_t>(request.destination);
+      if (request.file_index > static_cast<std::size_t>(INT_MAX) ||
+          request.bytes > static_cast<std::size_t>(UINT32_MAX) ||
+          (fixed_buffers_ &&
+           (address < buffer_base_ || request.bytes > buffer_bytes_ ||
+            address - buffer_base_ > buffer_bytes_ - request.bytes))) {
+        fail_later(request.identity, EINVAL);
+        continue;
+      }
+      const auto index = static_cast<std::uint32_t>(
+          (start + filled) & *submission_mask_);
+      auto& sqe = submission_entries_storage_[index];
       std::memset(&sqe, 0, sizeof(sqe));
       sqe.opcode = fixed_buffers_ ? IORING_OP_READ_FIXED : IORING_OP_READ;
       sqe.flags = IOSQE_FIXED_FILE;
       sqe.fd = static_cast<int>(request.file_index);
       sqe.off = request.offset;
-      sqe.addr = reinterpret_cast<std::uint64_t>(request.destination);
+      sqe.addr = address;
       sqe.len = static_cast<std::uint32_t>(request.bytes);
       sqe.buf_index = 0;
-      sqe.user_data = index + 1;
-      submission_array_[sqe_index] = sqe_index;
+      sqe.user_data = request.identity;
+      submission_array_[index] = index;
+      ++filled;
     }
-    __atomic_store_n(submission_tail_, submission_tail + requests.size(),
-                     __ATOMIC_RELEASE);
-
-    std::size_t submitted = 0;
-    std::size_t completed = 0;
-    auto completion_cursor = completion_head_before;
-    try {
-      while (submitted < requests.size()) {
-        const auto before = submitted;
-        const auto result = ::syscall(
-            __NR_io_uring_enter, ring_descriptor_,
-            static_cast<unsigned>(requests.size() - submitted), 0, 0, nullptr,
-            0);
-        // With no SQPOLL, SQ head is the consumed prefix even when enter was
-        // interrupted or failed after consuming entries. Its return value is
-        // not sufficient to establish which Arena destinations remain live.
-        submitted = static_cast<std::uint32_t>(
-            __atomic_load_n(submission_head_, __ATOMIC_ACQUIRE) - submission_tail);
-        if (submitted > requests.size()) std::terminate();
-        if (result < 0) {
-          if (errno == EINTR) continue;
-          fail_errno("io_uring_enter submit", RuntimeErrorCode::io_failure);
-        }
-        if (submitted == before) {
-          throw RuntimeError(RuntimeErrorCode::io_failure,
-                             "io_uring submitted zero requests");
-        }
+    if (filled == 0) return;
+    __atomic_store_n(submission_tail_, start + filled, __ATOMIC_RELEASE);
+    std::uint32_t consumed = 0;
+    int error_number = 0;
+    while (consumed < filled) {
+      const auto result = ::syscall(__NR_io_uring_enter, ring_descriptor_,
+                                    static_cast<unsigned>(filled - consumed), 0,
+                                    0, nullptr, 0);
+      const auto saved = errno;
+      // Without SQPOLL the SQ head is the consumed prefix even when enter was
+      // interrupted or failed after consuming entries.
+      const auto now = static_cast<std::uint32_t>(
+          __atomic_load_n(submission_head_, __ATOMIC_ACQUIRE) - start);
+      if (now > filled || now < consumed) std::terminate();
+      const bool progressed = now != consumed;
+      consumed = now;
+      if (result < 0) {
+        if (saved == EINTR) continue;
+        error_number = saved;
+        break;
       }
-
-      while (completed < requests.size()) {
-        auto head = completion_cursor;
-        const auto tail = __atomic_load_n(completion_tail_, __ATOMIC_ACQUIRE);
-        if (head == tail) {
-          const auto result = ::syscall(
-              __NR_io_uring_enter, ring_descriptor_, 0,
-              progress.completed ? 1U : static_cast<unsigned>(requests.size() - completed),
-              IORING_ENTER_GETEVENTS, nullptr, 0);
-          if (result < 0 && errno != EINTR) {
-            fail_errno("io_uring_enter wait", RuntimeErrorCode::io_failure);
-          }
-          continue;
-        }
-        while (head != tail && completed < requests.size()) {
-          const auto& cqe =
-              completion_entries_storage_[head & *completion_mask_];
-          if (cqe.user_data == 0 || cqe.user_data > requests.size()) {
-            poisoned_ = true;
-            throw RuntimeError(RuntimeErrorCode::stale_completion,
-                               "io_uring completion identity is invalid");
-          }
-          auto& completion = completions[cqe.user_data - 1];
-          if (completion.result_bytes !=
-              std::numeric_limits<std::int64_t>::min()) {
-            poisoned_ = true;
-            throw RuntimeError(RuntimeErrorCode::stale_completion,
-                               "io_uring completion was duplicated");
-          }
-          completion.latency_ns = static_cast<std::uint64_t>(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now() - batch_start)
-                  .count());
-          if (cqe.res < 0) {
-            completion.result_bytes = -1;
-            completion.error_number = -cqe.res;
-          } else {
-            completion.result_bytes = cqe.res;
-          }
-          ++head;
-          completion_cursor = head;
-          ++completed;
-          // Commit CQ ownership before invoking code that may throw; recovery
-          // must not reap this CQE again or release any outstanding destination.
-          const auto index = static_cast<std::size_t>(cqe.user_data - 1);
-          __atomic_store_n(completion_head_, completion_cursor, __ATOMIC_RELEASE);
-          if (progress.completed) progress.completed(progress.context, index);
-        }
-        __atomic_store_n(completion_head_, completion_cursor,
-                         __ATOMIC_RELEASE);
+      if (!progressed && consumed < filled) {
+        error_number = EIO;
+        break;
       }
-    } catch (...) {
-      __atomic_store_n(completion_head_, completion_cursor, __ATOMIC_RELEASE);
-      recover_after_failure(submission_tail, completed, completions,
-                            overflow_before);
-      throw;
     }
-    if (__atomic_load_n(completion_overflow_, __ATOMIC_ACQUIRE) !=
-        overflow_before) {
-      poisoned_ = true;
-      throw RuntimeError(RuntimeErrorCode::io_failure,
-                         "io_uring completion queue overflowed");
+    if (consumed == filled) return;
+    // Nobody else submits: retract the SQEs the kernel never consumed and
+    // report each of them as a failed read.
+    for (auto offset = consumed; offset < filled; ++offset) {
+      const auto& sqe =
+          submission_entries_storage_[(start + offset) & *submission_mask_];
+      fail_later(sqe.user_data, error_number == 0 ? EIO : error_number);
     }
-    if (completion_cursor !=
-        __atomic_load_n(completion_tail_, __ATOMIC_ACQUIRE)) {
-      poisoned_ = true;
-      throw RuntimeError(RuntimeErrorCode::stale_completion,
-                         "io_uring produced excess completions");
-    }
-    const auto batch_stop = std::chrono::steady_clock::now();
-    return IoBatchResult{
-        static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(batch_stop -
-                                                                 batch_start)
-                .count()),
-        submitted, completed};
+    __atomic_store_n(submission_tail_, start + consumed, __ATOMIC_RELEASE);
   }
 
-  [[nodiscard]] bool fixed_files() const noexcept override {
-    return fixed_files_;
+  std::size_t reap(const std::span<ReadCompletion> out, const bool block) override {
+    auto count = take_failures(out);
+    count += drain(out.subspan(count));
+    if (count != 0 || !block || inflight_ == 0) return count;
+    std::uint64_t value = 0;
+    for (;;) {
+      if (::read(event_descriptor_, &value, sizeof(value)) ==
+          static_cast<ssize_t>(sizeof(value))) {
+        break;
+      }
+      if (errno != EINTR) std::terminate();  // cannot wait for live reads
+    }
+    return drain(out);
   }
-  [[nodiscard]] bool fixed_buffers() const noexcept override {
-    return fixed_buffers_;
+
+  void wake() noexcept override {
+    const std::uint64_t one = 1;
+    // Cannot fail short of a closed descriptor; a lost wake only delays.
+    [[maybe_unused]] const auto written = ::write(event_descriptor_, &one, sizeof(one));
   }
+
+  [[nodiscard]] std::size_t in_flight() const noexcept override { return inflight_; }
+  [[nodiscard]] bool fixed_files() const noexcept override { return fixed_files_; }
+  [[nodiscard]] bool fixed_buffers() const noexcept override { return fixed_buffers_; }
 
  private:
   template <typename Value>
@@ -249,12 +204,9 @@ class IoUringDirectEngine final : public IoEngine {
     return reinterpret_cast<Value*>(static_cast<std::byte*>(base) + offset);
   }
 
-  [[noreturn]] static void fail_errno(
-      const char* operation,
-      const RuntimeErrorCode code = RuntimeErrorCode::unsupported_io) {
-    throw RuntimeError(code,
-                       std::string(operation) + ": " +
-                           std::string(std::strerror(errno)));
+  [[noreturn]] static void fail_errno(const char* operation) {
+    throw RuntimeError(RuntimeErrorCode::unsupported_io,
+                       std::string(operation) + ": " + std::strerror(errno));
   }
 
   void register_resource(const unsigned operation, const void* value,
@@ -279,8 +231,7 @@ class IoUringDirectEngine final : public IoEngine {
     completion_ring_bytes_ = parameters_.cq_off.cqes +
                              parameters_.cq_entries * sizeof(io_uring_cqe);
     if ((parameters_.features & IORING_FEAT_SINGLE_MMAP) != 0U) {
-      const auto bytes =
-          std::max(submission_ring_bytes_, completion_ring_bytes_);
+      const auto bytes = std::max(submission_ring_bytes_, completion_ring_bytes_);
       submission_ring_ = map(bytes, IORING_OFF_SQ_RING);
       completion_ring_ = submission_ring_;
       submission_ring_bytes_ = bytes;
@@ -290,26 +241,27 @@ class IoUringDirectEngine final : public IoEngine {
       submission_ring_ = map(submission_ring_bytes_, IORING_OFF_SQ_RING);
       completion_ring_ = map(completion_ring_bytes_, IORING_OFF_CQ_RING);
     }
-    submission_entries_bytes_ =
-        parameters_.sq_entries * sizeof(io_uring_sqe);
+    submission_entries_bytes_ = parameters_.sq_entries * sizeof(io_uring_sqe);
     submission_entries_storage_ = static_cast<io_uring_sqe*>(
         map(submission_entries_bytes_, IORING_OFF_SQES));
-    submission_head_ = offset_pointer<std::uint32_t>(
-        submission_ring_, parameters_.sq_off.head);
-    submission_tail_ = offset_pointer<std::uint32_t>(
-        submission_ring_, parameters_.sq_off.tail);
+    submission_head_ = offset_pointer<std::uint32_t>(submission_ring_,
+                                                     parameters_.sq_off.head);
+    submission_tail_ = offset_pointer<std::uint32_t>(submission_ring_,
+                                                     parameters_.sq_off.tail);
     submission_mask_ = offset_pointer<std::uint32_t>(
         submission_ring_, parameters_.sq_off.ring_mask);
     submission_entries_ = offset_pointer<std::uint32_t>(
         submission_ring_, parameters_.sq_off.ring_entries);
-    submission_array_ = offset_pointer<std::uint32_t>(
-        submission_ring_, parameters_.sq_off.array);
-    completion_head_ = offset_pointer<std::uint32_t>(
-        completion_ring_, parameters_.cq_off.head);
-    completion_tail_ = offset_pointer<std::uint32_t>(
-        completion_ring_, parameters_.cq_off.tail);
+    submission_array_ = offset_pointer<std::uint32_t>(submission_ring_,
+                                                      parameters_.sq_off.array);
+    completion_head_ = offset_pointer<std::uint32_t>(completion_ring_,
+                                                     parameters_.cq_off.head);
+    completion_tail_ = offset_pointer<std::uint32_t>(completion_ring_,
+                                                     parameters_.cq_off.tail);
     completion_mask_ = offset_pointer<std::uint32_t>(
         completion_ring_, parameters_.cq_off.ring_mask);
+    completion_entries_ = offset_pointer<std::uint32_t>(
+        completion_ring_, parameters_.cq_off.ring_entries);
     completion_overflow_ = offset_pointer<std::uint32_t>(
         completion_ring_, parameters_.cq_off.overflow);
     completion_entries_storage_ = offset_pointer<io_uring_cqe>(
@@ -317,6 +269,10 @@ class IoUringDirectEngine final : public IoEngine {
   }
 
   void cleanup() noexcept {
+    if (event_descriptor_ >= 0) {
+      ::close(event_descriptor_);
+      event_descriptor_ = -1;
+    }
     if (submission_entries_storage_ != MAP_FAILED &&
         submission_entries_storage_ != nullptr) {
       ::munmap(submission_entries_storage_, submission_entries_bytes_);
@@ -337,59 +293,58 @@ class IoUringDirectEngine final : public IoEngine {
     }
   }
 
-  void recover_after_failure(
-      const std::uint32_t batch_submission_begin, std::size_t completed,
-      const std::span<ReadCompletion> completions,
-      const std::uint32_t overflow_before) noexcept {
-    const auto consumed_submission_head =
-        __atomic_load_n(submission_head_, __ATOMIC_ACQUIRE);
-    const auto consumed = static_cast<std::uint32_t>(
-        consumed_submission_head - batch_submission_begin);
-    if (consumed > completions.size() || completed > consumed) std::terminate();
-    // No SQPOLL/other submitter: discard only SQEs the kernel never consumed.
-    __atomic_store_n(submission_tail_, consumed_submission_head,
-                     __ATOMIC_RELEASE);
-    while (completed != consumed) {
-      // An unknown completion or failed drain cannot return to PackageRuntime's
-      // rollback: poisoning the ring does not stop outstanding writes to Arena.
-      if (poisoned_ ||
-          __atomic_load_n(completion_overflow_, __ATOMIC_ACQUIRE) !=
-              overflow_before) {
-        std::terminate();
-      }
-      auto head = *completion_head_;
-      const auto tail = __atomic_load_n(completion_tail_, __ATOMIC_ACQUIRE);
-      while (head != tail && completed != consumed) {
-        const auto& cqe = completion_entries_storage_[head & *completion_mask_];
-        if (cqe.user_data == 0 || cqe.user_data > consumed) std::terminate();
-        auto& completion = completions[cqe.user_data - 1];
-        if (completion.result_bytes !=
-            std::numeric_limits<std::int64_t>::min()) {
-          std::terminate();
-        }
-        completion.result_bytes = cqe.res < 0 ? -1 : cqe.res;
-        completion.error_number = cqe.res < 0 ? -cqe.res : 0;
-        ++head;
-        ++completed;
-      }
-      __atomic_store_n(completion_head_, head, __ATOMIC_RELEASE);
-      if (completed == consumed) break;
-      const auto result = ::syscall(__NR_io_uring_enter, ring_descriptor_, 0, 1,
-                                    IORING_ENTER_GETEVENTS, nullptr, 0);
-      if (result < 0 && errno != EINTR) std::terminate();
-      // Successful waits submit nothing and normally return zero. Reap CQEs,
-      // rather than interpreting the syscall result as a completion count.
-    }
-    if (*completion_head_ !=
-            __atomic_load_n(completion_tail_, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(completion_overflow_, __ATOMIC_ACQUIRE) !=
-            overflow_before) {
-      poisoned_ = true;
-    }
+  void fail_later(const std::uint64_t identity, const int error_number) noexcept {
+    failures_[(failure_head_ + failure_count_) % failures_.size()] =
+        ReadCompletion{identity, -1, error_number};
+    ++failure_count_;
   }
 
-  std::size_t queue_depth_;
+  std::size_t take_failures(const std::span<ReadCompletion> out) noexcept {
+    std::size_t count = 0;
+    while (failure_count_ != 0 && count < out.size()) {
+      const auto failure = failures_[failure_head_];
+      failure_head_ = (failure_head_ + 1) % failures_.size();
+      --failure_count_;
+      busy_[failure.identity] = false;
+      --inflight_;
+      out[count++] = failure;
+    }
+    return count;
+  }
+
+  std::size_t drain(const std::span<ReadCompletion> out) noexcept {
+    std::size_t count = 0;
+    auto head = *completion_head_;
+    const auto tail = __atomic_load_n(completion_tail_, __ATOMIC_ACQUIRE);
+    while (head != tail && count < out.size()) {
+      const auto& cqe = completion_entries_storage_[head & *completion_mask_];
+      // An unknown or duplicate identity means some read's destination can
+      // no longer be accounted for: the Arena must never be reused.
+      if (cqe.user_data == 0 || cqe.user_data > max_identity_ ||
+          !busy_[cqe.user_data]) {
+        std::terminate();
+      }
+      busy_[cqe.user_data] = false;
+      --inflight_;
+      out[count++] = ReadCompletion{cqe.user_data, cqe.res < 0 ? -1 : cqe.res,
+                                    cqe.res < 0 ? -cqe.res : 0};
+      ++head;
+    }
+    __atomic_store_n(completion_head_, head, __ATOMIC_RELEASE);
+    if (__atomic_load_n(completion_overflow_, __ATOMIC_ACQUIRE) != overflow_before_) {
+      std::terminate();  // a completion was dropped
+    }
+    return count;
+  }
+
+  std::size_t max_identity_;
+  std::vector<bool> busy_;
+  std::vector<ReadCompletion> failures_;
+  std::size_t failure_head_{0};
+  std::size_t failure_count_{0};
+  std::size_t inflight_{0};
   int ring_descriptor_{-1};
+  int event_descriptor_{-1};
   io_uring_params parameters_{};
   void* submission_ring_{MAP_FAILED};
   void* completion_ring_{MAP_FAILED};
@@ -399,10 +354,12 @@ class IoUringDirectEngine final : public IoEngine {
   std::size_t submission_ring_bytes_{0};
   std::size_t completion_ring_bytes_{0};
   std::size_t submission_entries_bytes_{0};
+  std::uintptr_t buffer_base_{0};
+  std::size_t buffer_bytes_{0};
+  std::uint32_t overflow_before_{0};
   bool shared_ring_mapping_{false};
   bool fixed_files_{false};
   bool fixed_buffers_{false};
-  bool poisoned_{false};
   std::uint32_t* submission_head_{nullptr};
   std::uint32_t* submission_tail_{nullptr};
   std::uint32_t* submission_mask_{nullptr};
@@ -411,6 +368,7 @@ class IoUringDirectEngine final : public IoEngine {
   std::uint32_t* completion_head_{nullptr};
   std::uint32_t* completion_tail_{nullptr};
   std::uint32_t* completion_mask_{nullptr};
+  std::uint32_t* completion_entries_{nullptr};
   std::uint32_t* completion_overflow_{nullptr};
 };
 
@@ -418,11 +376,10 @@ class IoUringDirectEngine final : public IoEngine {
 
 std::unique_ptr<IoEngine> make_io_uring_direct_engine(
     const ActivationSettings& settings,
-    const std::vector<BoundPackage>& packages,
-    void* arena,
-    const std::size_t arena_bytes) {
+    const std::vector<BoundPackage>& packages, void* arena,
+    const std::size_t arena_bytes, const std::size_t max_identity) {
   return std::make_unique<IoUringDirectEngine>(settings, packages, arena,
-                                               arena_bytes);
+                                               arena_bytes, max_identity);
 }
 
 }  // namespace mirage::detail

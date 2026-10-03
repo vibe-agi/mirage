@@ -691,6 +691,21 @@ void ordered_domains_include_authenticated_r0_and_exact_add() {
     check(state.add_calls == layer + 1 &&
               state.zero_add_calls == (layer >= 17 ? 1U : 0U),
           "R=0 bypassed or duplicated the exact owner partial add");
+    // Per-dispatch diagnostic record: both owners' reported metrics for this
+    // layer (owner 1 as decoded from the Worker result) and Head wall times.
+    const auto last = fixture.store->last_dispatch();
+    check(last.layer == layer && last.tokens == 1 &&
+              last.owners[0].routes == (remote_empty ? 6U : 3U) &&
+              last.owners[1].routes == (remote_empty ? 0U : 3U) &&
+              last.owners[0].unique_hits == last.owners[0].routes &&
+              last.owners[1].unique_hits == last.owners[1].routes &&
+              last.owners[0].unique_faults == 0 &&
+              last.owners[1].unique_faults == 0 &&
+              last.owners[1].fault_bytes == 0 && last.dispatch_ns > 0 &&
+              last.dispatch_ns >= last.input_readback_ns + last.send_ns +
+                                      last.receive_wait_ns +
+                                      last.partial_upload_add_completion_ns,
+          "per-dispatch cluster record differs");
     fixture.store->release(0);
     if (layer == 0) {
       rejected([&] { fixture.store->finish(); }, "layer-cycle boundary");

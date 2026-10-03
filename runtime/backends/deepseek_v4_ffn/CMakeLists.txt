@@ -172,7 +172,9 @@ endforeach()
 
 add_library(mirage_deepseek_v4_ffn_plugin STATIC
   src/plugin.cpp src/router_plugin.cu src/shared_plugin.cpp
-  src/layer0_plugin.cpp src/graph_glue.cu ${generated_headers})
+  src/layer0_plugin.cpp src/graph_glue.cu src/fp8_gemv.cu src/bf16_gemv.cu
+  src/sparse_attention.cu src/long_context.cu src/indexer_score.cu
+  ${generated_headers})
 
 set(MIRAGE_V4_B12X_AOT_DIR "" CACHE PATH
     "Frozen B12X M1/Top6/E256/I1024 packed-TP objects and C headers")
@@ -194,10 +196,15 @@ if(MIRAGE_V4_B12X_AOT_DIR)
   file(SHA256 "${b12x_fused_object}" b12x_fused_object_sha)
   file(SHA256 "${b12x_sum_header}" b12x_sum_header_sha)
   file(SHA256 "${b12x_sum_object}" b12x_sum_object_sha)
+  # Fused object: the admitted b12x 0.15.3 freeze, or the same freeze with a
+  # release fence before every grid-barrier arrival (b12x_fence_patch.py; the
+  # admitted freeze reproduces byte for byte, headers and Top-K sum unchanged).
   if(NOT b12x_fused_header_sha STREQUAL
          "639ce759f934a0099efe13879e4d0632fc40c4e9360cb179621cbb3aa1a175cf" OR
-     NOT b12x_fused_object_sha STREQUAL
-         "6ed2d586322cf82292d95aac93f47d119014dcde2c6d58c34b9eb01b7f531104" OR
+     (NOT b12x_fused_object_sha STREQUAL
+          "6ed2d586322cf82292d95aac93f47d119014dcde2c6d58c34b9eb01b7f531104" AND
+      NOT b12x_fused_object_sha STREQUAL
+          "1c142f14c482479a16b12f99e7615a4522ffb43dc13818eaad8d056f1f48282f") OR
      NOT b12x_sum_header_sha STREQUAL
          "43fede16888d5f61d7b34329ca5d3df2ca8973aa3c9cc1dbe8f35e6fe497a4c3" OR
      NOT b12x_sum_object_sha STREQUAL
@@ -214,6 +221,17 @@ if(MIRAGE_V4_B12X_AOT_DIR)
     MIRAGE_V4_B12X_TP=1)
   target_link_libraries(mirage_deepseek_v4_ffn_plugin PRIVATE
     "${MIRAGE_V4_B12X_RUNTIME_LIBRARY}")
+  # Run-to-run determinism stress of the frozen B12X kernels (needs one layer's
+  # packed TP weights, so it is a tool rather than a CTest).
+  add_executable(mirage_deepseek_v4_b12x_determinism
+    tests/b12x_determinism.cu "${b12x_fused_object}" "${b12x_sum_object}")
+  target_compile_features(mirage_deepseek_v4_b12x_determinism PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v4_b12x_determinism SYSTEM PRIVATE
+    "${MIRAGE_V4_B12X_AOT_DIR}")
+  target_link_libraries(mirage_deepseek_v4_b12x_determinism PRIVATE
+    "${MIRAGE_V4_B12X_RUNTIME_LIBRARY}" CUDA::cuda_driver CUDA::cudart)
+  target_compile_options(mirage_deepseek_v4_b12x_determinism PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
   add_executable(mirage_deepseek_v4_device_routes_test
     tests/device_routes_test.cpp src/b12x_glue.cu)
   target_compile_features(mirage_deepseek_v4_device_routes_test PRIVATE cxx_std_20)
@@ -226,6 +244,15 @@ if(MIRAGE_V4_B12X_AOT_DIR)
   set_tests_properties(mirage_deepseek_v4_device_routes_test PROPERTIES
     LABELS "cuda;sm121" TIMEOUT 30)
 endif()
+add_executable(mirage_deepseek_v4_router_topk_test tests/router_topk_test.cu)
+target_compile_features(mirage_deepseek_v4_router_topk_test PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v4_router_topk_test PRIVATE CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_router_topk_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_router_topk_test
+  COMMAND mirage_deepseek_v4_router_topk_test)
+set_tests_properties(mirage_deepseek_v4_router_topk_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 120)
 target_compile_features(mirage_deepseek_v4_ffn_plugin PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v4_ffn_plugin
   PUBLIC include ${CMAKE_CURRENT_SOURCE_DIR}/../../include
@@ -266,6 +293,211 @@ target_compile_options(mirage_deepseek_v4_projection_contract_test PRIVATE
 add_test(NAME mirage_deepseek_v4_projection_contract_test
   COMMAND mirage_deepseek_v4_projection_contract_test)
 
+# Fused HC glue must stay bit-identical to the admitted hc-aot-connected cubins.
+add_executable(mirage_deepseek_v4_hc_fusion_test tests/hc_fusion_test.cu)
+add_dependencies(mirage_deepseek_v4_hc_fusion_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_hc_fusion_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_hc_fusion_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v4_hc_fusion_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_hc_fusion_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_hc_fusion_test
+  COMMAND mirage_deepseek_v4_hc_fusion_test)
+set_tests_properties(mirage_deepseek_v4_hc_fusion_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 120)
+
+add_executable(mirage_deepseek_v4_kv_fusion_test tests/kv_fusion_test.cu)
+add_dependencies(mirage_deepseek_v4_kv_fusion_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_kv_fusion_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_kv_fusion_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v4_kv_fusion_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_kv_fusion_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_kv_fusion_test
+  COMMAND mirage_deepseek_v4_kv_fusion_test)
+set_tests_properties(mirage_deepseek_v4_kv_fusion_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 120)
+
+add_executable(mirage_deepseek_v4_act_quant_test tests/act_quant_test.cu)
+add_dependencies(mirage_deepseek_v4_act_quant_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_act_quant_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_act_quant_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v4_act_quant_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_act_quant_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_act_quant_test
+  COMMAND mirage_deepseek_v4_act_quant_test)
+set_tests_properties(mirage_deepseek_v4_act_quant_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 300)
+
+add_executable(mirage_deepseek_v4_fp8_gemv_test tests/fp8_gemv_test.cu)
+add_dependencies(mirage_deepseek_v4_fp8_gemv_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_fp8_gemv_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_fp8_gemv_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v4_fp8_gemv_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_fp8_gemv_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_fp8_gemv_test
+  COMMAND mirage_deepseek_v4_fp8_gemv_test)
+set_tests_properties(mirage_deepseek_v4_fp8_gemv_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
+add_executable(mirage_deepseek_v4_hc_coeff_test tests/hc_coeff_test.cu)
+add_dependencies(mirage_deepseek_v4_hc_coeff_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_hc_coeff_test PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v4_hc_coeff_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cublas CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_hc_coeff_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_hc_coeff_test
+  COMMAND mirage_deepseek_v4_hc_coeff_test)
+set_tests_properties(mirage_deepseek_v4_hc_coeff_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
+add_executable(mirage_deepseek_v4_bf16_gemv_test tests/bf16_gemv_test.cu)
+add_dependencies(mirage_deepseek_v4_bf16_gemv_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_bf16_gemv_test PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v4_bf16_gemv_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cublas CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_bf16_gemv_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_bf16_gemv_test
+  COMMAND mirage_deepseek_v4_bf16_gemv_test)
+set_tests_properties(mirage_deepseek_v4_bf16_gemv_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 900)
+
+# Local-head sparse Attention twin: zero mismatched bytes against the admitted
+# sparse-tp2 cubin (embedded above); --bench prints AOT vs twin timings.
+add_executable(mirage_deepseek_v4_sparse_attention_test tests/sparse_attention_test.cu)
+add_dependencies(mirage_deepseek_v4_sparse_attention_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_sparse_attention_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_sparse_attention_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v4_sparse_attention_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_sparse_attention_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_sparse_attention_test
+  COMMAND mirage_deepseek_v4_sparse_attention_test)
+set_tests_properties(mirage_deepseek_v4_sparse_attention_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 300)
+
+add_executable(mirage_deepseek_v4_position_kernels_test tests/position_kernels_test.cu)
+add_dependencies(mirage_deepseek_v4_position_kernels_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_position_kernels_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_position_kernels_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v4_position_kernels_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_position_kernels_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_position_kernels_test
+  COMMAND mirage_deepseek_v4_position_kernels_test)
+set_tests_properties(mirage_deepseek_v4_position_kernels_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 300)
+
+# Contract R-idx Indexer (indexer_score.h: pinned score, official head sum and
+# torch.topk order) as a standalone shared library with a static CUDA runtime,
+# for the official-reference hook (ctypes); the Plugin compiles the same source.
+add_library(mirage_deepseek_v4_indexer_score SHARED src/indexer_score.cu)
+target_compile_features(mirage_deepseek_v4_indexer_score PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_indexer_score PUBLIC include)
+set_target_properties(mirage_deepseek_v4_indexer_score PROPERTIES
+  CUDA_RUNTIME_LIBRARY Static)
+target_compile_options(mirage_deepseek_v4_indexer_score PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+
+# R-idx Indexer (scores, top-k lists, batch/tile invariance, the prefill scorer
+# entry against the built-in prefill scorer) and the ratio-128/window lists
+# against the official formulas and a torch 2.11 topk emulation; --bench for
+# timings, --torch=DIR for a reference dump of the torch einsum.
+add_executable(mirage_deepseek_v4_long_context_test tests/long_context_test.cu)
+add_dependencies(mirage_deepseek_v4_long_context_test mirage_deepseek_v4_ffn_plugin
+  mirage_deepseek_v4_indexer_score)
+target_compile_features(mirage_deepseek_v4_long_context_test PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v4_long_context_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cublas CUDA::cudart ${CMAKE_DL_LIBS})
+target_compile_options(mirage_deepseek_v4_long_context_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract=off>")
+add_test(NAME mirage_deepseek_v4_long_context_test
+  COMMAND mirage_deepseek_v4_long_context_test
+    "--library=$<TARGET_FILE:mirage_deepseek_v4_indexer_score>")
+set_tests_properties(mirage_deepseek_v4_long_context_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 900)
+
+# Device-length sparse Attention (short twin behind a length guard, three-pass
+# path up to 8320 indices) against the admitted sparse-tp2 cubin.
+add_executable(mirage_deepseek_v4_sparse_attention_long_test tests/sparse_attention_long_test.cu)
+add_dependencies(mirage_deepseek_v4_sparse_attention_long_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_sparse_attention_long_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_sparse_attention_long_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(mirage_deepseek_v4_sparse_attention_long_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_sparse_attention_long_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_sparse_attention_long_test
+  COMMAND mirage_deepseek_v4_sparse_attention_long_test)
+set_tests_properties(mirage_deepseek_v4_sparse_attention_long_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 900)
+
+# M7 token sampler (temperature/top-k/top-p; exact definition in
+# include/mirage/backends/deepseek_v4_ffn/sampler.hpp) and its gate: GPU == CPU
+# reference bit for bit, Philox vs cuRAND, TP2 rank agreement (kernel and the
+# harness TokenSampler), statistics, greedy unchanged; --bench prints the
+# per-draw cost. The host reference needs -ffp-contract=off.
+target_link_libraries(mirage_deepseek_v4_ffn_plugin PUBLIC mirage_token_sampler)
+add_executable(mirage_deepseek_v4_sampler_test tests/sampler_test.cu)
+add_dependencies(mirage_deepseek_v4_sampler_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_sampler_test PRIVATE cxx_std_20)
+# The harness TokenSampler (experiments/deepseek_v4/v4_sampler.hpp) is tested too.
+target_include_directories(mirage_deepseek_v4_sampler_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../modules/model_runtime
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../experiments/deepseek_v4)
+target_link_libraries(mirage_deepseek_v4_sampler_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_sampler_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract=off>")
+add_test(NAME mirage_deepseek_v4_sampler_test
+  COMMAND mirage_deepseek_v4_sampler_test)
+set_tests_properties(mirage_deepseek_v4_sampler_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
+# M8 session state (experiments/deepseek_v4/v4_session_state.hpp): rollback
+# checkpoints and the auxiliary slot's state prefixes, host-only against a toy
+# model with the V4 state semantics, plus the byte budget of the real layouts.
+add_executable(mirage_deepseek_v4_session_state_test tests/session_state_test.cpp)
+target_compile_features(mirage_deepseek_v4_session_state_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v4_session_state_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../experiments/deepseek_v4)
+target_compile_options(mirage_deepseek_v4_session_state_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v4_session_state_test
+  COMMAND mirage_deepseek_v4_session_state_test)
+# The same with the toy state in CUDA managed memory and the bookkeeping copies
+# issued through the driver API as the harness issues them.
+add_executable(mirage_deepseek_v4_session_state_cuda_test tests/session_state_test.cpp)
+target_compile_features(mirage_deepseek_v4_session_state_cuda_test PRIVATE cxx_std_20)
+target_compile_definitions(mirage_deepseek_v4_session_state_cuda_test PRIVATE
+  MIRAGE_V4_SESSION_STATE_CUDA=1)
+target_include_directories(mirage_deepseek_v4_session_state_cuda_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../experiments/deepseek_v4)
+target_link_libraries(mirage_deepseek_v4_session_state_cuda_test PRIVATE CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v4_session_state_cuda_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v4_session_state_cuda_test
+  COMMAND mirage_deepseek_v4_session_state_cuda_test)
+set_tests_properties(mirage_deepseek_v4_session_state_cuda_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 300)
+
 add_executable(mirage_deepseek_v4_router_probe
   ../../experiments/deepseek_v4/router_driver.cu)
 target_include_directories(mirage_deepseek_v4_router_probe PRIVATE
@@ -290,8 +522,8 @@ if(NOT TARGET mirage_full_target_token_driver)
 endif()
 target_compile_features(mirage_deepseek_v4_ffn_model_runtime PRIVATE cxx_std_20)
 target_link_libraries(mirage_deepseek_v4_ffn_model_runtime PRIVATE
-  mirage_deepseek_v4_ffn_plugin mirage_model_runtime_candidate
-  mirage_token_backend_service mirage_full_target_token_driver
+  mirage_deepseek_v4_ffn_plugin mirage_model_runtime_candidate mirage_tp2_serving
+  mirage_token_backend_service mirage_session_backend_service mirage_full_target_token_driver
   mirage_cuda_runtime_api mirage_expert_transport CUDA::cuda_driver CUDA::nvtx3
   nlohmann_json::nlohmann_json)
 target_compile_options(mirage_deepseek_v4_ffn_model_runtime PRIVATE
@@ -304,8 +536,8 @@ if(TARGET mirage_expert_rdma)
   target_compile_definitions(mirage_deepseek_v4_ffn_model_runtime_rdma PRIVATE
     MIRAGE_V4_USE_RDMA=1)
   target_link_libraries(mirage_deepseek_v4_ffn_model_runtime_rdma PRIVATE
-    mirage_deepseek_v4_ffn_plugin mirage_model_runtime_candidate
-    mirage_token_backend_service mirage_full_target_token_driver
+    mirage_deepseek_v4_ffn_plugin mirage_model_runtime_candidate mirage_tp2_serving
+    mirage_token_backend_service mirage_session_backend_service mirage_full_target_token_driver
     mirage_cuda_runtime_api mirage_expert_transport mirage_expert_rdma
     CUDA::cuda_driver CUDA::nvtx3 nlohmann_json::nlohmann_json)
   target_compile_options(mirage_deepseek_v4_ffn_model_runtime_rdma PRIVATE
@@ -331,4 +563,133 @@ if(MIRAGE_NVTX3_INCLUDE_DIR)
       target_include_directories(${target} SYSTEM PRIVATE "${MIRAGE_NVTX3_INCLUDE_DIR}")
     endif()
   endforeach()
+endif()
+
+# M-row (prefill) attention side under prefill contract R: every row equals the
+# serving M = 1 decode path (docs/plans/deepseek-v4-0731-prefill-attention.md).
+# FP8 GEMM twin of the admitted TileLang fp8_gemm at any M, decode-twin HC /
+# norms / RoPE / gemvx / Compressor / Indexer rows, decode sparse lists, the
+# M-query sparse Attention twin, the serving WO-A/WO-B twins, and the Plugin's
+# multi-token entry mirage_deepseek_v4_prefill_attention_node.
+target_sources(mirage_deepseek_v4_ffn_plugin PRIVATE
+  src/prefill_fp8_gemm.cu src/prefill_attention.cu src/prefill_compressor_indexer.cu
+  src/prefill_rows.cu src/prefill_decode_rows.cu src/prefill_layer.cu
+  src/prefill_sparse_attention.cu
+  # Chunked prefill wiring of the layer shell (PrefillChunkV1).
+  src/prefill_chunk.cpp
+  # M3c: the decode-order gemvx for many rows (Compressor / Indexer projections),
+  # the pipelined HC passes, the many-query R-idx Indexer and the WO-A quant
+  # replica (each gated against the kernels it replaces).
+  src/prefill_gemvx.cu src/prefill_hc.cu src/prefill_indexer.cu src/prefill_woa_quant.cu)
+# The serving WO-A/WO-B twin issues the block-scaled FP8 MMA
+# (mma...kind::mxf8f6f4.block_scale), which exists only for the arch-specific
+# sm_121a target; compile that one file for sm_121a alone (no sm_121 image
+# the loader could pick instead).
+add_library(mirage_deepseek_v4_prefill_wo OBJECT src/prefill_wo.cu)
+set_target_properties(mirage_deepseek_v4_prefill_wo PROPERTIES
+  CUDA_ARCHITECTURES OFF POSITION_INDEPENDENT_CODE ON)
+target_compile_features(mirage_deepseek_v4_prefill_wo PRIVATE cxx_std_20)
+target_compile_options(mirage_deepseek_v4_prefill_wo PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_121a,code=sm_121a;-Xcompiler=-Wall,-Wextra,-Werror>")
+target_sources(mirage_deepseek_v4_ffn_plugin PRIVATE $<TARGET_OBJECTS:mirage_deepseek_v4_prefill_wo>)
+add_executable(mirage_deepseek_v4_prefill_attention_test tests/prefill_attention_test.cu)
+add_dependencies(mirage_deepseek_v4_prefill_attention_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_prefill_attention_test PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v4_prefill_attention_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cublas CUDA::cuda_driver CUDA::cudart)
+# The host emulation of the torch reduction orders must not contract a*b+c.
+target_compile_options(mirage_deepseek_v4_prefill_attention_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off,-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_prefill_attention_test
+  COMMAND mirage_deepseek_v4_prefill_attention_test
+    --reports "${CMAKE_CURRENT_SOURCE_DIR}/../../../reports")
+set_tests_properties(mirage_deepseek_v4_prefill_attention_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+add_executable(mirage_deepseek_v4_prefill_attention_bench tests/prefill_attention_bench.cu)
+add_dependencies(mirage_deepseek_v4_prefill_attention_bench mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_prefill_attention_bench PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v4_prefill_attention_bench PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+# M-query sparse Attention twin: zero mismatched bytes against the admitted
+# sparse-tp2 cubin at grid (M, 1) and per query at grid (1, 1) with its own length.
+add_executable(mirage_deepseek_v4_prefill_sparse_attention_test tests/prefill_sparse_attention_test.cu)
+add_dependencies(mirage_deepseek_v4_prefill_sparse_attention_test mirage_deepseek_v4_ffn_plugin)
+target_compile_features(mirage_deepseek_v4_prefill_sparse_attention_test PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v4_prefill_sparse_attention_test PRIVATE
+  mirage_deepseek_v4_ffn_plugin CUDA::cuda_driver CUDA::cudart)
+target_compile_options(mirage_deepseek_v4_prefill_sparse_attention_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v4_prefill_sparse_attention_test
+  COMMAND mirage_deepseek_v4_prefill_sparse_attention_test
+    "${sparse_tp2_bundle}/cubins/sparse_tp2.cubin" --quick)
+# M3c kernel gates (zero tolerance against the kernels / cubins they replace, see
+# docs/plans/deepseek-v4-0731-prefill-attention.md section 8): decode-order gemvx
+# rows, pipelined HC passes, many-query R-idx Indexer, FP8 / WO GEMM twins, the
+# WO-A quant replica.
+set(mirage_v4_prefill_reports "${CMAKE_CURRENT_SOURCE_DIR}/../../../reports")
+foreach(gate IN ITEMS gemvx hc indexer gemm woa_quant)
+  set(target mirage_deepseek_v4_prefill_${gate}_test)
+  add_executable(${target} tests/prefill_${gate}_test.cu)
+  add_dependencies(${target} mirage_deepseek_v4_ffn_plugin)
+  target_compile_features(${target} PRIVATE cxx_std_20)
+  target_link_libraries(${target} PRIVATE
+    mirage_deepseek_v4_ffn_plugin CUDA::cublas CUDA::cuda_driver CUDA::cudart)
+  target_compile_options(${target} PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off,-Wall,-Wextra,-Werror>")
+endforeach()
+# The GEMM gate also issues the block-scaled MMA (sm_121a only, as prefill_wo.cu).
+set_target_properties(mirage_deepseek_v4_prefill_gemm_test PROPERTIES CUDA_ARCHITECTURES OFF)
+target_compile_options(mirage_deepseek_v4_prefill_gemm_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_121a,code=sm_121a>")
+add_test(NAME mirage_deepseek_v4_prefill_gemvx_test
+  COMMAND mirage_deepseek_v4_prefill_gemvx_test --gate)
+add_test(NAME mirage_deepseek_v4_prefill_hc_test
+  COMMAND mirage_deepseek_v4_prefill_hc_test --gate)
+add_test(NAME mirage_deepseek_v4_prefill_indexer_test
+  COMMAND mirage_deepseek_v4_prefill_indexer_test --gate --quick)
+# The prefill layer's Indexer row-block loops (blocks < M rows, up to 1M capacity).
+add_test(NAME mirage_deepseek_v4_prefill_indexer_loops_test
+  COMMAND mirage_deepseek_v4_prefill_indexer_test --loops)
+add_test(NAME mirage_deepseek_v4_prefill_gemm_test
+  COMMAND mirage_deepseek_v4_prefill_gemm_test --reports "${mirage_v4_prefill_reports}"
+    --only fp8 --rows 1,31,2048)
+add_test(NAME mirage_deepseek_v4_prefill_wo_gemm_test
+  COMMAND mirage_deepseek_v4_prefill_gemm_test --reports "${mirage_v4_prefill_reports}"
+    --only wo --rows 1,31,2048)
+add_test(NAME mirage_deepseek_v4_prefill_woa_quant_test
+  COMMAND mirage_deepseek_v4_prefill_woa_quant_test --reports "${mirage_v4_prefill_reports}" --quick)
+set_tests_properties(mirage_deepseek_v4_prefill_gemvx_test mirage_deepseek_v4_prefill_hc_test
+  mirage_deepseek_v4_prefill_indexer_test mirage_deepseek_v4_prefill_indexer_loops_test
+  mirage_deepseek_v4_prefill_gemm_test
+  mirage_deepseek_v4_prefill_wo_gemm_test mirage_deepseek_v4_prefill_woa_quant_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 900)
+set_tests_properties(mirage_deepseek_v4_prefill_sparse_attention_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
+# M-row (prefill) FFN side under prefill contract R, option D
+# (docs/plans/deepseek-v4-0731-prefill-ffn.md): Router rows in the decode's
+# cuBLAS M = 1 order, the per-row exact twin of the frozen B12X W4A16 M = 1
+# routed MoE, the shared Expert's TP half on the FP8 GEMM twin, the Top-K sum and
+# local combine; entry mirage_deepseek_v4_prefill_ffn (src/prefill_ffn.hpp).
+target_sources(mirage_deepseek_v4_ffn_plugin PRIVATE src/prefill_ffn.cu)
+if(MIRAGE_V4_B12X_AOT_DIR)
+  # Gate: every stage bit-exact against the frozen M = 1 decode artifacts per
+  # token (B12X fused + Top-K sum AOT, act_quant / fp8_gemm / glue cubins,
+  # cuBLAS M = 1 Router, learned_route); --bench prints per-stage timings.
+  add_executable(mirage_deepseek_v4_prefill_ffn_test tests/prefill_ffn_test.cu)
+  add_dependencies(mirage_deepseek_v4_prefill_ffn_test mirage_deepseek_v4_ffn_plugin)
+  target_compile_features(mirage_deepseek_v4_prefill_ffn_test PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v4_prefill_ffn_test PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}")
+  target_include_directories(mirage_deepseek_v4_prefill_ffn_test SYSTEM PRIVATE
+    "${MIRAGE_V4_B12X_AOT_DIR}")
+  target_link_libraries(mirage_deepseek_v4_prefill_ffn_test PRIVATE
+    mirage_deepseek_v4_ffn_plugin "${MIRAGE_V4_B12X_RUNTIME_LIBRARY}" CUDA::cublas
+    CUDA::cuda_driver CUDA::cudart)
+  target_compile_options(mirage_deepseek_v4_prefill_ffn_test PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+  add_test(NAME mirage_deepseek_v4_prefill_ffn_test
+    COMMAND mirage_deepseek_v4_prefill_ffn_test)
+  set_tests_properties(mirage_deepseek_v4_prefill_ffn_test PROPERTIES
+    LABELS "cuda;sm121" TIMEOUT 900)
 endif()

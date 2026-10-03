@@ -267,6 +267,17 @@ CudaExecutionPlatformSnapshot CudaExecutionPlatform::snapshot() const noexcept {
   };
 }
 
+bool CudaExecutionPlatform::supports_stream_wait() const noexcept {
+  return api_->supports_stream_wait();
+}
+
+void CudaExecutionPlatform::stream_wait(const StreamHandle stream, const EventHandle event) {
+  if (stream == 0 || event == 0 || !supports_stream_wait()) {
+    throw PlatformError("invalid/unsupported CUDA stream wait");
+  }
+  require_success("CUDA stream wait", api_->stream_wait_event(stream, event));
+}
+
 bool CudaExecutionPlatform::supports_graphs() const noexcept { return api_->supports_graphs(); }
 void CudaExecutionPlatform::begin_graph(StreamHandle stream) {
   if(!stream || !supports_graphs())throw PlatformError("invalid/unsupported graph capture");

@@ -3,7 +3,9 @@
 #include <linux/io_uring.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -14,16 +16,19 @@
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
-// Link against the real I/O engine with GNU ld --wrap=syscall/mmap/munmap/close.
-// Only Linux ring operations are simulated; create_io_engine/read_batch and
-// their completion identity checks are the production implementations.
+// Links the real I/O engine with GNU ld --wrap=syscall/mmap/munmap/close. Only
+// the kernel side of the ring is simulated; create_io_engine, submit, reap,
+// the SQ-head retirement rule and the completion identity checks are the
+// production implementations. The completion eventfd is a real eventfd.
 extern "C" void* __real_mmap(void*, std::size_t, int, int, int, off_t);
 extern "C" int __real_munmap(void*, std::size_t);
 extern "C" int __real_close(int);
@@ -31,6 +36,7 @@ extern "C" int __real_close(int);
 namespace {
 
 using namespace mirage::detail;
+using namespace std::chrono_literals;
 constexpr int ring_fd = 9001;
 constexpr std::uint32_t ring_entries = 4;
 constexpr auto ring_begin = std::numeric_limits<std::uint32_t>::max() - 1U;
@@ -42,7 +48,7 @@ void require(const bool condition, const char* message) {
 void mock_require(const bool condition, const char* message) {
   if (condition) return;
   std::fprintf(stderr, "invalid I/O mock interaction: %s\n", message);
-  std::_Exit(93);  // Distinct from the production terminate handler below.
+  std::_Exit(93);  // Distinct from the production terminate sentinel below.
 }
 
 struct SubmissionRing {
@@ -58,19 +64,16 @@ struct CompletionRing {
 };
 
 enum class Scenario {
-  partial_submit,
-  zero_consumed_error,
-  consumed_before_error,
-  recovery_eintr,
-  submission_eintr,
-  consumed_before_eintr,
-  permanent_wait_error,
-  duplicate_completion,
-  unknown_completion,
-  unsubmitted_completion,
-  recovery_duplicate,
-  recovery_unknown,
   success,
+  deferred,              // reads complete later, from another thread
+  partial_submit,        // enter consumes 2 of 3, then fails
+  zero_consumed_error,   // enter fails and consumes nothing
+  consumed_before_error, // enter consumes 2 and fails in the same call
+  submission_eintr,      // enter is interrupted before consuming
+  consumed_before_eintr, // enter consumes 1, then reports EINTR
+  unknown_completion,    // CQE identity was never submitted
+  duplicate_completion,  // CQE identity completes twice
+  overflow,              // the kernel dropped a completion
 };
 
 struct Kernel;
@@ -80,13 +83,14 @@ struct Kernel {
   SubmissionRing sq;
   CompletionRing cq;
   std::array<io_uring_sqe, ring_entries> sqes{};
-  std::array<io_uring_sqe, ring_entries> pending_reads{};
-  std::array<bool, ring_entries> pending{};
-  Scenario scenario{Scenario::partial_submit};
+  std::array<io_uring_sqe, 8> pending_reads{};
+  std::array<bool, 8> pending{};
+  Scenario scenario{Scenario::success};
   unsigned submit_calls{0};
-  unsigned wait_calls{0};
+  int eventfd{-1};
   bool closed{false};
   bool unmapped{false};
+  std::mutex mutex;
 
   Kernel() { active_kernel = this; }
   ~Kernel() { active_kernel = nullptr; }
@@ -101,123 +105,93 @@ struct Kernel {
     mock_require(count <= sq.tail - sq.head, "consumed unpublished SQEs");
     for (unsigned index = 0; index < count; ++index) {
       const auto& request = sqes[sq.array[sq.head & sq.mask]];
-      mock_require(request.opcode == IORING_OP_READ &&
-                       request.flags == IOSQE_FIXED_FILE && request.fd == 0 &&
-                       request.user_data > 0 && request.user_data <= ring_entries,
+      mock_require(request.opcode == IORING_OP_READ && request.flags == IOSQE_FIXED_FILE &&
+                       request.fd == 0 && request.user_data > 0 && request.user_data <= 8,
                    "read SQE differs from the fixed-file contract");
-      const auto identity = request.user_data - 1;
-      mock_require(!pending[identity], "reused a pending request identity");
-      pending_reads[identity] = request;
-      pending[identity] = true;
+      mock_require(!pending[request.user_data - 1], "reused a pending identity");
+      pending_reads[request.user_data - 1] = request;
+      pending[request.user_data - 1] = true;
       ++sq.head;
     }
   }
 
-  void complete_one() {
-    // Complete out of order: returned ReadCompletion slots must still retain
-    // the caller's identity, not CQ arrival order.
+  void post(const std::uint64_t identity, const std::int32_t result) {
+    cq.cqes[cq.tail & cq.mask] = io_uring_cqe{identity, result, 0};
+    __atomic_store_n(&cq.tail, cq.tail + 1, __ATOMIC_RELEASE);
+    const std::uint64_t one = 1;
+    mock_require(::write(eventfd, &one, sizeof(one)) == sizeof(one), "eventfd signal failed");
+  }
+
+  // Completes pending reads highest identity first: callers must match
+  // completions by identity, not by CQ order.
+  void complete_all() {
     for (std::size_t index = pending.size(); index-- != 0;) {
       if (!pending[index]) continue;
       const auto& request = pending_reads[index];
-      auto& completion = cq.cqes[cq.tail & cq.mask];
-      completion = {};
-      completion.user_data = request.user_data;
-      completion.res = static_cast<std::int32_t>(request.len);
       std::memset(reinterpret_cast<void*>(request.addr),
                   static_cast<int>(request.user_data), request.len);
       pending[index] = false;
-      ++cq.tail;
-      return;
+      post(request.user_data, static_cast<std::int32_t>(request.len));
     }
-    mock_require(false, "wait called without pending reads");
   }
 
-  long enter(const unsigned submit, const unsigned minimum,
-             const unsigned flags) {
-    if (submit != 0) {
-      mock_require(minimum == 0 && flags == 0, "unexpected submission flags");
-      if ((scenario == Scenario::submission_eintr ||
-           scenario == Scenario::consumed_before_eintr) && submit_calls++ == 0) {
-        if (scenario == Scenario::consumed_before_eintr) consume(1);
-        errno = EINTR;
-        return -1;
-      }
-      if (scenario == Scenario::zero_consumed_error) {
-        errno = EIO;
-        return -1;
-      }
-      if (scenario == Scenario::consumed_before_error) {
-        // An interrupted/failed enter may have consumed SQEs: the shared SQ
-        // head, not the sum of successful syscall returns, describes ownership.
-        consume(2);
-        errno = EIO;
-        return -1;
-      }
-      if (scenario == Scenario::partial_submit ||
-          scenario == Scenario::recovery_eintr ||
-          scenario == Scenario::permanent_wait_error ||
-          scenario == Scenario::unsubmitted_completion) {
-        if (submit_calls++ == 0) {
-          mock_require(submit == 3, "partial batch must contain three reads");
+  long enter(const unsigned submit, const unsigned minimum, const unsigned flags) {
+    std::lock_guard lock(mutex);
+    mock_require(submit != 0 && minimum == 0 && flags == 0,
+                 "the engine must wait on its eventfd, not in io_uring_enter");
+    const auto call = submit_calls++;
+    switch (scenario) {
+      case Scenario::partial_submit:
+        if (call == 0) {
           consume(2);
+          complete_all();
           return 2;
         }
         errno = EIO;
         return -1;
-      }
-      consume(submit);
+      case Scenario::zero_consumed_error:
+        errno = EIO;
+        return -1;
+      case Scenario::consumed_before_error:
+        // A failed enter may have consumed SQEs: the shared SQ head, not the
+        // syscall result, describes which destinations are live.
+        consume(2);
+        complete_all();
+        errno = EIO;
+        return -1;
+      case Scenario::submission_eintr:
+        if (call == 0) {
+          errno = EINTR;
+          return -1;
+        }
+        break;
+      case Scenario::consumed_before_eintr:
+        if (call == 0) {
+          consume(1);
+          errno = EINTR;
+          return -1;
+        }
+        break;
+      default:
+        break;
+    }
+    consume(submit);
+    if (scenario == Scenario::deferred) return submit;
+    if (scenario == Scenario::unknown_completion) {
+      post(99, 32);
       return submit;
     }
-    mock_require(flags == IORING_ENTER_GETEVENTS && minimum > 0,
-                 "unexpected completion wait");
-    if (scenario == Scenario::recovery_duplicate ||
-        scenario == Scenario::recovery_unknown) {
-      switch (wait_calls++) {
-        case 0:
-          mock_require(minimum == 3, "initial wait lost a request");
-          complete_one();
-          errno = EINTR;  // One CQE arrives before the interrupted wait exits.
-          return -1;
-        case 1:
-          mock_require(minimum == 2 && cq.head == cq.tail,
-                       "main path did not consume the first valid CQE");
-          errno = EIO;
-          return -1;
-        default:
-          mock_require(minimum == 1, "unexpected recovery wait");
-          cq.cqes[cq.tail++ & cq.mask] = io_uring_cqe{
-              scenario == Scenario::recovery_duplicate ? 3U : 99U, 32, 0};
-          return 0;
-      }
+    if (scenario == Scenario::duplicate_completion) {
+      complete_all();
+      post(1, 32);
+      return submit;
     }
-    if (scenario == Scenario::permanent_wait_error) {
-      errno = EIO;
-      return -1;
+    if (scenario == Scenario::overflow) {
+      ++cq.overflow;
+      return submit;
     }
-    if (scenario == Scenario::recovery_eintr && wait_calls++ == 0) {
-      errno = EINTR;
-      return -1;
-    }
-    if (scenario == Scenario::unsubmitted_completion) {
-      // ID 3 is in the original request span but was never consumed. Counting
-      // this CQE as retirement would give the Arena back with two live reads.
-      cq.cqes[cq.tail++ & cq.mask] = io_uring_cqe{3, 32, 0};
-      return 0;
-    }
-    if (scenario == Scenario::duplicate_completion ||
-        scenario == Scenario::unknown_completion) {
-      mock_require(minimum == 3, "corrupt batch must wait for three CQEs");
-      complete_one();  // Genuine completion of ID 3.
-      cq.cqes[cq.tail++ & cq.mask] = io_uring_cqe{
-          scenario == Scenario::duplicate_completion ? 3U : 99U, 32, 0};
-      complete_one();  // Genuine completion of ID 2; ID 1 remains pending.
-      return 0;
-    }
-    mock_require(minimum <= pending_count(), "wait exceeds pending reads");
-    for (unsigned index = 0; index < minimum; ++index) complete_one();
-    // io_uring_enter reports submissions, not completions: to_submit=0 is a
-    // successful zero return, even when only one of two reads just completed.
-    return 0;
+    complete_all();
+    return submit;
   }
 };
 
@@ -227,210 +201,152 @@ Kernel& kernel() {
 }
 
 std::unique_ptr<IoEngine> make_engine(std::vector<BoundPackage>& packages,
-                                    void* arena, const std::size_t bytes) {
+                                      void* arena, const std::size_t bytes) {
   packages.resize(1);
   const auto fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
   require(fd >= 0, "cannot open fixed-file fixture");
   packages[0].descriptor = UniqueFd(fd);
-  const ActivationSettings settings{3, 1, ring_entries, 0,
-      IoMode::io_uring_direct, true, BufferRegistration::disabled,
-      FaultIntegrity::retained_fd};
-  return create_io_engine(settings, packages, arena, bytes);
+  const ActivationSettings settings{3, 1, ring_entries, 0, IoMode::io_uring_direct, true,
+                                    BufferRegistration::disabled, FaultIntegrity::retained_fd};
+  return create_io_engine(settings, packages, arena, bytes, ring_entries);
 }
 
-void test_failed_submission_drains_and_ring_can_be_reused(const Scenario scenario) {
+struct Fixture {
   Kernel simulation;
-  simulation.scenario = scenario;
   std::array<std::array<std::byte, 32>, 3> arena{};
   std::vector<BoundPackage> packages;
-  auto engine = make_engine(packages, arena.data(), sizeof(arena));
-  const std::array requests{
-      ReadRequest{0, 0, 32, arena[0].data(), 701},
-      ReadRequest{0, 32, 32, arena[1].data(), 702},
-      ReadRequest{0, 64, 32, arena[2].data(), 703}};
-  std::array<ReadCompletion, 3> completions{};
-  bool rejected = false;
-  try {
-    static_cast<void>(engine->read_batch(requests, completions));
-  } catch (const mirage::RuntimeError& error) {
-    require(simulation.pending_count() == 0,
-            "read_batch threw while a submitted Arena read was still pending");
-    require(error.code() == mirage::RuntimeErrorCode::io_failure,
-            "partial submission returned the wrong error");
-    rejected = true;
+  std::unique_ptr<IoEngine> engine;
+  std::array<ReadRequest, 3> requests{};
+
+  explicit Fixture(const Scenario scenario) {
+    simulation.scenario = scenario;
+    engine = make_engine(packages, arena.data(), sizeof(arena));
+    for (std::size_t index = 0; index < 3; ++index) {
+      requests[index] = ReadRequest{0, index * 32, 32, arena[index].data(), index + 1};
+    }
   }
-  require(rejected, "partial submission failure was accepted");
-  require(simulation.pending_count() == 0,
-          "failed read_batch returned while an Arena read was still pending");
-  require(simulation.sq.head == simulation.sq.tail,
-          "unconsumed SQEs survived failed batch retirement");
 
-  simulation.scenario = Scenario::success;
-  const auto result = engine->read_batch(
-      std::span(requests).first(2), std::span(completions).first(2));
-  require(result.submitted == 2 && result.completed == 2 &&
-              simulation.pending_count() == 0 &&
-              completions[0].identity == 701 && completions[1].identity == 702 &&
-              completions[0].result_bytes == 32 &&
-              completions[1].result_bytes == 32 &&
-              arena[0][0] == std::byte{1} && arena[1][0] == std::byte{2},
-          "retired ring could not execute a new identity-preserving batch");
-}
-
-void test_submission_eintr_is_retried_without_losing_reads(const Scenario scenario) {
-  Kernel simulation;
-  simulation.scenario = scenario;
-  std::array<std::array<std::byte, 32>, 3> arena{};
-  std::vector<BoundPackage> packages;
-  auto engine = make_engine(packages, arena.data(), sizeof(arena));
-  const std::array requests{
-      ReadRequest{0, 0, 32, arena[0].data(), 701},
-      ReadRequest{0, 32, 32, arena[1].data(), 702},
-      ReadRequest{0, 64, 32, arena[2].data(), 703}};
-  std::array<ReadCompletion, 3> completions{};
-  const auto result = engine->read_batch(requests, completions);
-  require(result.submitted == 3 && result.completed == 3 &&
-              completions[0].identity == 701 && completions[1].identity == 702 &&
-              completions[2].identity == 703 &&
-              completions[0].result_bytes == 32 &&
-              completions[1].result_bytes == 32 &&
-              completions[2].result_bytes == 32 &&
-              simulation.pending_count() == 0,
-          "EINTR retry lost or duplicated an Arena read");
-}
-
-struct CallbackStopped final {};
-
-struct ProgressObservation {
-  Kernel& simulation;
-  std::span<const ReadRequest> requests;
-  std::span<const ReadCompletion> completions;
-  std::uint32_t initial_cq_head;
-  bool stop_first{false};
-  std::array<std::size_t, 3> indices{}, pending{};
-  std::size_t count{0};
-
-  static void completed(void* opaque, const std::size_t index) {
-    auto& observation = *static_cast<ProgressObservation*>(opaque);
-    require(index < observation.requests.size() &&
-                observation.count < observation.indices.size(),
-            "progress callback index/count exceeded the submitted batch");
-    const auto& request = observation.requests[index];
-    const auto& completion = observation.completions[index];
-    require(completion.identity == request.identity &&
-                completion.result_bytes == static_cast<std::int64_t>(request.bytes) &&
-                completion.error_number == 0 &&
-                !observation.simulation.pending[index] &&
-                static_cast<const std::byte*>(request.destination)[0] ==
-                    static_cast<std::byte>(index + 1),
-            "progress callback preceded its real read or lost caller identity");
-    require(observation.simulation.cq.head == static_cast<std::uint32_t>(
-                observation.initial_cq_head + observation.count + 1),
-            "progress callback did not observe its own committed CQ prefix");
-    observation.indices[observation.count] = index;
-    observation.pending[observation.count] = observation.simulation.pending_count();
-    ++observation.count;
-    if (observation.stop_first && observation.count == 1) throw CallbackStopped{};
+  // Reaps until n completions arrived; returns them indexed by identity.
+  std::array<ReadCompletion, 3> reap_all(const std::size_t count) {
+    std::array<ReadCompletion, 3> by_identity{};
+    std::array<ReadCompletion, 4> out{};
+    std::size_t seen = 0;
+    while (seen < count) {
+      const auto got = engine->reap(out, true);
+      for (std::size_t index = 0; index < got; ++index) {
+        const auto identity = out[index].identity;
+        require(identity >= 1 && identity <= 3, "completion identity is out of range");
+        by_identity[identity - 1] = out[index];
+      }
+      seen += got;
+    }
+    return by_identity;
   }
 };
 
-void test_progressive_callbacks_precede_batch_completion_in_cq_order() {
-  Kernel simulation;
-  simulation.scenario = Scenario::success;
-  std::array<std::array<std::byte, 32>, 3> arena{};
-  std::vector<BoundPackage> packages;
-  auto engine = make_engine(packages, arena.data(), sizeof(arena));
-  const std::array requests{
-      ReadRequest{0, 0, 32, arena[0].data(), 701},
-      ReadRequest{0, 32, 32, arena[1].data(), 702},
-      ReadRequest{0, 64, 32, arena[2].data(), 703}};
-  std::array<ReadCompletion, 3> completions{};
-  ProgressObservation observation{simulation, requests, completions,
-                                  simulation.cq.head};
-  const auto result = engine->read_batch_progressive(
-      requests, completions, {&observation, &ProgressObservation::completed});
-  require(result.submitted == 3 && result.completed == 3 &&
-              observation.count == 3 &&
-              observation.indices == std::array<std::size_t, 3>{2, 1, 0} &&
-              observation.pending == std::array<std::size_t, 3>{2, 1, 0} &&
-              simulation.pending_count() == 0 &&
-              simulation.sq.head == simulation.sq.tail &&
-              simulation.cq.head == simulation.cq.tail,
-          "progressive reads waited for the whole batch or reordered notifications");
+void test_out_of_order_completions_keep_identity() {
+  Fixture fixture(Scenario::success);
+  fixture.engine->submit(fixture.requests);
+  require(fixture.engine->in_flight() == 3, "submitted reads are not in flight");
+  const auto completions = fixture.reap_all(3);
+  for (std::size_t index = 0; index < 3; ++index) {
+    require(completions[index].result_bytes == 32 && completions[index].error_number == 0 &&
+                fixture.arena[index][0] == static_cast<std::byte>(index + 1),
+            "completion lost its identity or its destination");
+  }
+  require(fixture.engine->in_flight() == 0 &&
+              fixture.simulation.sq.head == fixture.simulation.sq.tail,
+          "reaped reads remained in flight");
 }
 
-void test_throwing_progress_callback_drains_before_rethrow_and_reuse() {
-  Kernel simulation;
-  simulation.scenario = Scenario::success;
-  std::array<std::array<std::byte, 32>, 3> arena{};
-  std::vector<BoundPackage> packages;
-  auto engine = make_engine(packages, arena.data(), sizeof(arena));
-  const std::array requests{
-      ReadRequest{0, 0, 32, arena[0].data(), 701},
-      ReadRequest{0, 32, 32, arena[1].data(), 702},
-      ReadRequest{0, 64, 32, arena[2].data(), 703}};
-  std::array<ReadCompletion, 3> completions{};
-  ProgressObservation observation{simulation, requests, completions,
-                                  simulation.cq.head, true};
-  bool rejected = false;
-  try {
-    static_cast<void>(engine->read_batch_progressive(
-        requests, completions, {&observation, &ProgressObservation::completed}));
-  } catch (const CallbackStopped&) {
-    rejected = true;
-    require(simulation.pending_count() == 0 &&
-                simulation.sq.head == simulation.sq.tail &&
-                simulation.cq.head == simulation.cq.tail &&
-                !simulation.closed && !simulation.unmapped,
-            "callback exception escaped before outstanding destinations retired");
+void test_unconsumed_reads_fail_and_the_ring_is_reusable(const Scenario scenario,
+                                                          const std::size_t consumed) {
+  Fixture fixture(scenario);
+  fixture.engine->submit(fixture.requests);
+  const auto completions = fixture.reap_all(3);
+  std::size_t succeeded = 0;
+  for (std::size_t index = 0; index < 3; ++index) {
+    if (completions[index].error_number == 0) {
+      require(completions[index].result_bytes == 32, "consumed read lost its bytes");
+      ++succeeded;
+    } else {
+      require(completions[index].error_number == EIO && completions[index].result_bytes == -1,
+              "unconsumed read was not reported as the submission error");
+    }
   }
-  require(rejected && observation.count == 1 && observation.indices[0] == 2 &&
-              observation.pending[0] == 2,
-          "callback exception was replaced, swallowed, or notified again during recovery");
-  for (std::size_t index = 0; index < requests.size(); ++index) {
-    require(completions[index].identity == requests[index].identity &&
-                completions[index].result_bytes == 32 &&
-                completions[index].error_number == 0 &&
-                arena[index][0] == static_cast<std::byte>(index + 1),
-            "callback recovery counted but did not retire the original reads");
-  }
-  const auto result = engine->read_batch(
-      std::span(requests).first(2), std::span(completions).first(2));
-  require(result.submitted == 2 && result.completed == 2 &&
-              completions[0].identity == 701 && completions[1].identity == 702 &&
-              completions[0].result_bytes == 32 && completions[1].result_bytes == 32 &&
-              simulation.pending_count() == 0 &&
-              simulation.sq.head == simulation.sq.tail &&
-              simulation.cq.head == simulation.cq.tail && observation.count == 1,
-          "retired callback batch prevented a subsequent legacy read_batch");
+  require(succeeded == consumed, "consumed/unconsumed split differs from the SQ head");
+  require(fixture.simulation.sq.head == fixture.simulation.sq.tail &&
+              fixture.simulation.pending_count() == 0 && fixture.engine->in_flight() == 0,
+          "unconsumed SQEs survived retirement");
+  fixture.simulation.scenario = Scenario::success;
+  fixture.engine->submit(std::span(fixture.requests).first(2));
+  const auto reuse = fixture.reap_all(2);
+  require(reuse[0].result_bytes == 32 && reuse[1].result_bytes == 32,
+          "retired ring could not execute a new identity-preserving batch");
 }
 
-void test_unprovable_retirement_does_not_return_the_arena(const Scenario scenario) {
+void test_interrupted_submission_is_retried(const Scenario scenario) {
+  Fixture fixture(scenario);
+  fixture.engine->submit(fixture.requests);
+  const auto completions = fixture.reap_all(3);
+  for (const auto& completion : completions) {
+    require(completion.error_number == 0 && completion.result_bytes == 32,
+            "EINTR retry lost or duplicated a read");
+  }
+  require(fixture.simulation.submit_calls == 2, "EINTR was not retried exactly once");
+}
+
+void test_blocking_reap_waits_for_eventfd_and_wake() {
+  Fixture fixture(Scenario::deferred);
+  fixture.engine->submit(fixture.requests);
+  std::array<ReadCompletion, 4> out{};
+  require(fixture.engine->reap(out, false) == 0, "non-blocking reap invented a completion");
+  std::thread completer([&] {
+    std::this_thread::sleep_for(20ms);
+    std::lock_guard lock(fixture.simulation.mutex);
+    fixture.simulation.complete_all();
+  });
+  const auto completions = fixture.reap_all(3);
+  completer.join();
+  for (const auto& completion : completions) {
+    require(completion.result_bytes == 32, "deferred completion differs");
+  }
+  // A wake with reads still in flight returns without a completion.
+  fixture.engine->submit(std::span(fixture.requests).first(1));
+  std::thread waker([&] {
+    std::this_thread::sleep_for(20ms);
+    fixture.engine->wake();
+  });
+  std::size_t got = 1;
+  while (got != 0) got = fixture.engine->reap(out, true);
+  waker.join();
+  require(fixture.engine->in_flight() == 1, "wake lost the in-flight read");
+  {
+    std::lock_guard lock(fixture.simulation.mutex);
+    fixture.simulation.complete_all();
+  }
+  static_cast<void>(fixture.reap_all(1));
+}
+
+// A completion the engine cannot account for proves nothing about which
+// Arena destinations are still being written: the engine must terminate,
+// never return (the caller would reuse slots) and never unmap first.
+void test_unprovable_completion_terminates(const Scenario scenario) {
   const auto child = ::fork();
   require(child >= 0, "fork failed for I/O fail-closed test");
   if (child == 0) {
-    // Reuse the CUDA platform suite's terminate sentinel. A mock violation,
-    // ordinary exception, early cleanup, or timeout has a different outcome.
     std::set_terminate([] {
       const auto* state = active_kernel;
-      ::_exit(state != nullptr && state->pending_count() != 0 &&
-                      !state->closed && !state->unmapped ? 86 : 88);
+      ::_exit(state != nullptr && !state->closed && !state->unmapped ? 86 : 88);
     });
     ::alarm(5);
-    Kernel simulation;
-    simulation.scenario = scenario;
-    std::array<std::array<std::byte, 32>, 3> arena{};
-    std::vector<BoundPackage> packages;
     try {
-      auto engine = make_engine(packages, arena.data(), sizeof(arena));
-      const std::array requests{
-          ReadRequest{0, 0, 32, arena[0].data(), 701},
-          ReadRequest{0, 32, 32, arena[1].data(), 702},
-          ReadRequest{0, 64, 32, arena[2].data(), 703}};
-      std::array<ReadCompletion, 3> completions{};
-      static_cast<void>(engine->read_batch(requests, completions));
+      Fixture fixture(scenario);
+      fixture.engine->submit(fixture.requests);
+      std::array<ReadCompletion, 4> out{};
+      for (int round = 0; round < 8; ++round) static_cast<void>(fixture.engine->reap(out, false));
     } catch (...) {
-      ::_exit(87);  // Throwing would let PackageRuntime abort/reuse the Arena.
+      ::_exit(87);  // Throwing would let the store free the Arena.
     }
     ::_exit(89);
   }
@@ -441,11 +357,10 @@ void test_unprovable_retirement_does_not_return_the_arena(const Scenario scenari
   } while (waited < 0 && errno == EINTR);
   require(waited == child, "waitpid failed for I/O fail-closed test");
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 86) {
-    std::fprintf(stderr, "I/O scenario %d child status %d\n",
-                 static_cast<int>(scenario), status);
+    std::fprintf(stderr, "I/O scenario %d child status %d\n", static_cast<int>(scenario), status);
   }
   require(WIFEXITED(status) && WEXITSTATUS(status) == 86,
-          "unprovable I/O retirement returned, cleaned up, or failed to terminate");
+          "unprovable completion returned, cleaned up, or failed to terminate");
 }
 
 }  // namespace
@@ -478,12 +393,15 @@ extern "C" long __wrap_syscall(const long number, ...) {
   mock_require(fd == ring_fd, "unexpected ring descriptor");
   if (number == __NR_io_uring_register) {
     const auto operation = va_arg(args, unsigned);
-    const auto* descriptors =
-        static_cast<const int*>(va_arg(args, const void*));
+    const auto* value = static_cast<const int*>(va_arg(args, const void*));
     const auto count = va_arg(args, unsigned);
     va_end(args);
-    mock_require(operation == IORING_REGISTER_FILES && count == 1 &&
-                     descriptors[0] >= 0,
+    if (operation == IORING_REGISTER_EVENTFD) {
+      mock_require(count == 1 && value[0] >= 0, "unexpected eventfd registration");
+      state.eventfd = value[0];
+      return 0;
+    }
+    mock_require(operation == IORING_REGISTER_FILES && count == 1 && value[0] >= 0,
                  "unexpected fixed-file registration");
     return 0;
   }
@@ -495,12 +413,9 @@ extern "C" long __wrap_syscall(const long number, ...) {
   return state.enter(submit, minimum, flags);
 }
 
-extern "C" void* __wrap_mmap(void* address, const std::size_t bytes,
-                             const int protection, const int flags,
-                             const int fd, const off_t offset) {
-  if (fd != ring_fd) {
-    return __real_mmap(address, bytes, protection, flags, fd, offset);
-  }
+extern "C" void* __wrap_mmap(void* address, const std::size_t bytes, const int protection,
+                             const int flags, const int fd, const off_t offset) {
+  if (fd != ring_fd) return __real_mmap(address, bytes, protection, flags, fd, offset);
   auto& state = kernel();
   if (offset == IORING_OFF_SQ_RING) return &state.sq;
   if (offset == IORING_OFF_CQ_RING) return &state.cq;
@@ -526,27 +441,16 @@ extern "C" int __wrap_close(const int fd) {
 
 int main() {
   try {
-    test_failed_submission_drains_and_ring_can_be_reused(Scenario::partial_submit);
-    test_failed_submission_drains_and_ring_can_be_reused(
-        Scenario::zero_consumed_error);
-    test_failed_submission_drains_and_ring_can_be_reused(
-        Scenario::consumed_before_error);
-    test_failed_submission_drains_and_ring_can_be_reused(Scenario::recovery_eintr);
-    test_submission_eintr_is_retried_without_losing_reads(Scenario::submission_eintr);
-    test_submission_eintr_is_retried_without_losing_reads(
-        Scenario::consumed_before_eintr);
-    test_progressive_callbacks_precede_batch_completion_in_cq_order();
-    test_throwing_progress_callback_drains_before_rethrow_and_reuse();
-    test_unprovable_retirement_does_not_return_the_arena(
-        Scenario::permanent_wait_error);
-    test_unprovable_retirement_does_not_return_the_arena(
-        Scenario::duplicate_completion);
-    test_unprovable_retirement_does_not_return_the_arena(
-        Scenario::unknown_completion);
-    test_unprovable_retirement_does_not_return_the_arena(
-        Scenario::unsubmitted_completion);
-    test_unprovable_retirement_does_not_return_the_arena(Scenario::recovery_duplicate);
-    test_unprovable_retirement_does_not_return_the_arena(Scenario::recovery_unknown);
+    test_out_of_order_completions_keep_identity();
+    test_unconsumed_reads_fail_and_the_ring_is_reusable(Scenario::partial_submit, 2);
+    test_unconsumed_reads_fail_and_the_ring_is_reusable(Scenario::zero_consumed_error, 0);
+    test_unconsumed_reads_fail_and_the_ring_is_reusable(Scenario::consumed_before_error, 2);
+    test_interrupted_submission_is_retried(Scenario::submission_eintr);
+    test_interrupted_submission_is_retried(Scenario::consumed_before_eintr);
+    test_blocking_reap_waits_for_eventfd_and_wake();
+    test_unprovable_completion_terminates(Scenario::unknown_completion);
+    test_unprovable_completion_terminates(Scenario::duplicate_completion);
+    test_unprovable_completion_terminates(Scenario::overflow);
     std::cout << "io_uring recovery tests passed\n";
     return 0;
   } catch (const std::exception& error) {

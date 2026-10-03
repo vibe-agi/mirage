@@ -37,6 +37,8 @@ class CudaExecutionPlatform final : public ExecutionPlatform {
   [[nodiscard]] WaitResult wait(
       EventHandle event, const std::atomic_bool& cancelled) override;
   void quiesce(StreamHandle stream) noexcept override;
+  bool supports_stream_wait() const noexcept override;
+  void stream_wait(StreamHandle stream, EventHandle event) override;
   bool supports_graphs() const noexcept override;
   void begin_graph(StreamHandle) override;
   GraphHandle finish_graph(StreamHandle) override;

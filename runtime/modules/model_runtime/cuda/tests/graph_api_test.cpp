@@ -318,6 +318,7 @@ cudaError_t cudaEventCreateWithFlags(cudaEvent_t*, unsigned) { sdk_need(false, "
 cudaError_t cudaEventDestroy(cudaEvent_t) { sdk_need(false, "unexpected event destruction"); return cudaErrorUnknown; }
 cudaError_t cudaMemsetAsync(void*, int, std::size_t, cudaStream_t) { sdk_need(false, "unexpected memset"); return cudaErrorUnknown; }
 cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { sdk_need(false, "unexpected event record"); return cudaErrorUnknown; }
+cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned int) { sdk_need(false, "unexpected stream wait"); return cudaErrorUnknown; }
 cudaError_t cudaEventQuery(cudaEvent_t) { sdk_need(false, "unexpected event query"); return cudaErrorUnknown; }
 cudaError_t cudaStreamBeginCapture(cudaStream_t stream, cudaStreamCaptureMode mode) {
   sdk_need(stream == sdk.stream && sdk.stream_live && !sdk.capturing && !sdk.pending &&
@@ -336,7 +337,8 @@ cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* out) {
   return sdk.end_error;
 }
 cudaError_t cudaGraphInstantiateWithFlags(cudaGraphExec_t* out, cudaGraph_t graph, unsigned long long flags) {
-  sdk_need(out && graph == sdk.graph && sdk.graph_live && !sdk.capturing && !sdk.executable_live && flags == 0,
+  sdk_need(out && graph == sdk.graph && sdk.graph_live && !sdk.capturing && !sdk.executable_live &&
+               flags == cudaGraphInstantiateFlagUseNodePriority,
            "instantiation did not receive the owned completed capture");
   ++sdk.instantiations; *out = nullptr;
   if (sdk.instantiate_error == cudaSuccess || sdk.executable_on_instantiate_error) {

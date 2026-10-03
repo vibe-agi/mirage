@@ -30,11 +30,35 @@ def raw(value: torch.Tensor) -> bytes:
 
 def run(root: Path, output: Path, token_id: int, steps: int = 1,
         layer_id: int = 0, window_prefix2: bool = False,
-        hash_prefix3: bool = False, prefix4: bool = False) -> None:
+        hash_prefix3: bool = False, prefix4: bool = False,
+        checkpoints: tuple[int, ...] = (), max_seq_len: int | None = None,
+        indexer_score_library: Path | None = None) -> None:
+    """``checkpoints`` selects the long-position mode (M2 gate): ``steps``
+    positions (up to 2^20) with the same input each step, one pass, artifacts
+    only at the checkpoint positions, the official ring-order window list, and
+    the Attention traces capped to the Mirage harness trace sizes (1152 KV
+    rows, 640 indices, 64 compressed rows). ``max_seq_len`` must equal the
+    Mirage Package capacity so the official KV cache has the same rows.
+
+    ``indexer_score_library`` (libmirage_deepseek_v4_indexer_score.so) swaps
+    the Indexer einsum for the pinned R-idx kernel (contract R-idx; the rest of
+    the Indexer stays official). The long-position mode requires it: Mirage
+    scores every position with that kernel, and the cuBLAS einsum's bits
+    change with the row count."""
     if output.exists() or output.is_symlink() or not output.parent.is_dir():
         raise ValueError("output must be new under an existing directory")
-    if not 1 <= steps <= 128:
+    long_mode = bool(checkpoints)
+    if not 1 <= steps <= (1 << 20 if long_mode else 128):
         raise ValueError("bounded window reference admits one through 128 positions")
+    if long_mode and (sorted(set(checkpoints)) != list(checkpoints) or
+                      checkpoints[0] < 0 or checkpoints[-1] >= steps or
+                      max_seq_len is None or max_seq_len < steps or max_seq_len % 128):
+        raise ValueError("long-position checkpoints/max_seq_len differ")
+    recording = [True]
+    exact_raw = globals()["raw"]
+
+    def raw(value: torch.Tensor) -> bytes:  # noqa: F811 - skipped between checkpoints
+        return exact_raw(value) if recording[0] else b""
     source = (root / "inference/kernel.py").read_bytes()
     old = b"T.Pipelined(K_iters, num_stages=4)"
     if source.count(old) != 1:
@@ -52,9 +76,20 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
         sys.path[:0] = [staging, str(root / "inference")]
         import model as official  # noqa: PLC0415 - pinned offline reference
 
+        pinned = None
+        if indexer_score_library is not None:
+            from indexer_score_hook import PinnedIndexerScore  # noqa: PLC0415
+            pinned = PinnedIndexerScore(str(indexer_score_library))
+        if long_mode and pinned is None:
+            raise ValueError("long-position mode needs --indexer-score-library (contract R-idx)")
         config = json.loads((root / "inference/config.json").read_bytes())
         index = json.loads((root / "model.safetensors.index.json").read_bytes())["weight_map"]
         args = official.ModelArgs(**config)
+        if long_mode:
+            if prefix4 or hash_prefix3 or window_prefix2:
+                raise ValueError("long-position mode covers one layer")
+            # KV cache rows = window + max_seq_len // ratio, as in the Package.
+            args.max_seq_len = max_seq_len
         if sum((window_prefix2, hash_prefix3, prefix4)) > 1:
             raise ValueError("only one prefix reference may be selected")
         layer_ids = ((0, 1, 2, 3) if prefix4 else
@@ -186,9 +221,9 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
             self.compressor(x, start_pos)
             weights = self.weights_proj(x) * (
                 self.softmax_scale * self.n_heads ** -0.5)
-            logits = torch.einsum(
-                "bshd,btd->bsht", q,
-                self.kv_cache[:bsz, :end_pos // self.compress_ratio])
+            index_rows = self.kv_cache[:bsz, :end_pos // self.compress_ratio]
+            logits = (pinned.einsum(q, index_rows) if pinned is not None else
+                      torch.einsum("bshd,btd->bsht", q, index_rows))
             products = logits.relu_() * weights.unsqueeze(-1)
             scores = products.sum(dim=2)
             current["index_query_bf16"] = (raw(q), q)
@@ -226,9 +261,10 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
         )]
         hooks.extend(block.ffn.experts[expert_id].register_forward_hook(
             capture_expert(expert_id)) for expert_id in sorted(selected))
+        checkpoint_set = set(checkpoints)
         try:
             with torch.inference_mode():
-                for _ in range(3):
+                for _ in range(1 if long_mode else 3):
                     for item in blocks:
                         item.attn.kv_cache.zero_()
                         if item.attn.compress_ratio:
@@ -240,7 +276,9 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
                                 item.attn.indexer.compressor.score_state.fill_(
                                     float("-inf"))
                     sequence = []
+                    recorded = []
                     for position in range(steps):
+                        recording[0] = not long_mode or position in checkpoint_set
                         hc_phase = 0
                         expert_values = {}
                         current = {"expanded_input_bf16": (raw(expanded), expanded),
@@ -252,6 +290,8 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
                             if len(blocks) > 1 and index + 1 < len(blocks):
                                 current[f"layer{index}_output_bf16"] = (
                                     raw(final), final)
+                        if not recording[0]:
+                            continue
                         current["layer_output_bf16"] = (raw(final), final)
                         actual_selected = tuple(int(value) for value in
                                                 current["route_ids_i32"][1]
@@ -276,6 +316,8 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
                         if block.attn.compress_ratio:
                             compressed_rows = max(
                                 1, (position + 1) // block.attn.compress_ratio)
+                            if long_mode:  # the harness traces 64 rows at most
+                                compressed_rows = min(64, compressed_rows)
                             compressed = block.attn.kv_cache[
                                 :1, args.window_size:
                                 args.window_size + compressed_rows]
@@ -298,7 +340,15 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
                                 ])
                             for role, value in state_values:
                                 current[role] = (raw(value), value)
+                        if long_mode:
+                            # Mirage copies at most 1152 KV rows and 640 indices.
+                            kv_payload, kv_value = current["sparse_kv_bf16"]
+                            current["sparse_kv_bf16"] = (kv_payload[:1152 * 512 * 2], kv_value)
+                            index_payload, index_value = current["sparse_indices_i32"]
+                            current["sparse_indices_i32"] = (index_payload[:640 * 4],
+                                                             index_value)
                         sequence.append(current)
+                        recorded.append(position)
                     traces.append(sequence)
         finally:
             official.sparse_attn = original_sparse
@@ -307,15 +357,16 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
                 block.attn.indexer.forward = original_indexer
             for hook in hooks:
                 hook.remove()
-        for position in range(steps):
+        for position in range(0 if long_mode else steps):
             for role in traces[1][position]:
                 if (set(traces[1][position]) != set(traces[2][position]) or
                         traces[1][position][role][0] != traces[2][position][role][0]):
                     raise RuntimeError(
                         f"official layer-0 fixed-reference replay differs: p{position} {role}")
-        artifacts = traces[2]
+        artifacts = traces[-1]
+        positions = recorded if long_mode else list(range(steps))
         routes_by_position: list[list[int]] = []
-        for position, values in enumerate(artifacts):
+        for position, values in zip(positions, artifacts):
             actual_routes = [int(value) for value in
                              values["route_ids_i32"][1].flatten().tolist()]
             routes_by_position.append(actual_routes)
@@ -324,17 +375,23 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
                     static_routes[layer_ids[-1]]):
                 raise ValueError("official layer-0 hash route output differs")
             indices = values["sparse_indices_i32"][1].flatten().tolist()
+            # Official decode order (get_window_topk_idxs): oldest slot first
+            # once the ring is full.
             expected_window = ([0] if position == 0 else
                                list(range(position + 1)) +
-                               [-1] * (127 - position))
+                               [-1] * (127 - position) if position < 127 else
+                               list(range(position % 128 + 1, 128)) +
+                               list(range(position % 128 + 1)))
             ratio = block.attn.compress_ratio
             compressed = indices[len(expected_window):]
-            compressed_count = (position + 1) // ratio if ratio else 0
+            compressed_rows = (position + 1) // ratio if ratio else 0
+            compressed_count = (min(args.index_topk, compressed_rows) if ratio == 4
+                                else compressed_rows)
             if (indices[:len(expected_window)] != expected_window or
                     len(compressed) != compressed_count or
                     len(set(compressed)) != compressed_count or
                     any(not args.window_size <= index <
-                        args.window_size + compressed_count
+                        args.window_size + compressed_rows
                         for index in compressed)):
                 raise ValueError("official sliding-window Attention index differs")
         router_kind = ("hash" if layer_ids[-1] < args.n_hash_layers else
@@ -384,9 +441,22 @@ def run(root: Path, output: Path, token_id: int, steps: int = 1,
             "attention_softmax_scale": block.attn.softmax_scale,
             "loaded_parameters": loaded, "steps": steps,
         }
+        if pinned is not None:
+            common["kind"] += "-r-idx"
+            common["indexer_score"] = pinned.contract
+            common["indexer_score_library_sha256"] = sha(
+                Path(indexer_score_library).read_bytes())
+        if long_mode:
+            common["kind"] += "-long-checkpoints"
+            common["checkpoints"] = list(checkpoints)
+            common["max_seq_len"] = max_seq_len
         output.mkdir()
+        if long_mode:
+            (output / "checkpoints.json").write_text(json.dumps(
+                {"steps": steps, "checkpoints": list(checkpoints),
+                 "max_seq_len": max_seq_len}, indent=1) + "\n")
         receipts = []
-        for position, values in enumerate(artifacts):
+        for position, values in zip(positions, artifacts):
             destination = output if steps == 1 else output / f"position-{position}"
             if steps != 1:
                 destination.mkdir()
@@ -432,9 +502,17 @@ if __name__ == "__main__":
     parser.add_argument("--token-id", type=int, default=671)
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--layer", type=int, default=0)
+    parser.add_argument("--checkpoints", default="",
+                        help="long-position mode: comma-separated positions to dump")
+    parser.add_argument("--max-seq-len", type=int, default=None,
+                        help="long-position mode: the Mirage Package capacity")
     parser.add_argument("--window-prefix2", action="store_true")
     parser.add_argument("--hash-prefix3", action="store_true")
     parser.add_argument("--prefix4", action="store_true")
+    parser.add_argument("--indexer-score-library", type=Path, default=None,
+                        help="contract R-idx: libmirage_deepseek_v4_indexer_score.so")
     args = parser.parse_args()
     run(args.model, args.output, args.token_id, args.steps, args.layer,
-        args.window_prefix2, args.hash_prefix3, args.prefix4)
+        args.window_prefix2, args.hash_prefix3, args.prefix4,
+        tuple(int(item) for item in args.checkpoints.split(",") if item),
+        args.max_seq_len, args.indexer_score_library)

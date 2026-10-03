@@ -1,5 +1,13 @@
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
+#include "mirage/backends/deepseek_v41_ffn/decode_layer_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/sparse_attention_v41.h"
 
+#include "deepseek_v41_ffn_fp4_gemv.hpp"
+#include "fp4_gemv_m1.cuh"
+#include "pdl_launch_v41.hpp"
 #include "deepseek_v41_ffn_gemm_down.hpp"
 #include "deepseek_v41_ffn_gemm_up.hpp"
 #include "deepseek_v41_ffn_glue.hpp"
@@ -20,19 +28,25 @@
 #include "deepseek_v41_ffn_quant_q_lora.hpp"
 #include "deepseek_v41_ffn_quant_swiglu.hpp"
 #include "deepseek_v41_ffn_reindex.hpp"
+#include "deepseek_v41_ffn_router_top6.hpp"
 #include "deepseek_v41_ffn_shared_down.hpp"
 #include "deepseek_v41_ffn_shared_up.hpp"
+#include "deepseek_v41_ffn_tp2_local.hpp"
 #include "deepseek_v41_ffn_wo_b.hpp"
 #include "deepseek_v41_ffn_index_q.hpp"
 
 #include <cublas_v2.h>
 #include <cuda.h>
+#include <cuda_runtime_api.h>
 
 #include <array>
+#include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <charconv>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -41,9 +55,78 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// Bit-exact M=1 twin of the fp8_gemm_kernel__kernel cubins (cuda/fp8_gemv_m1.cu).
+extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(
+    const void*, const void*, void*, const void*, const void*, int, int,
+    cudaStream_t);
+
 namespace mirage::backends::deepseek_v41_ffn {
 namespace {
 namespace e = embedded;
+
+// Programmatic dependent launch (cuda/pdl_v41.cuh, cuda/pdl_launch_v41.hpp):
+// every kernel of the source-built glue, parallel Router, rank-local TP2 and
+// FP4 twin cubins starts with MIRAGE_V41_PDL_ENTRY (it waits for the previous
+// kernel at entry), so launch_kernel launches it with programmatic stream
+// serialization; kernels of every other module (the admitted AOT cubins, the
+// unchanged C16 / reindex / Engram-hash cubins) keep ordinary launches. The
+// set is process-wide: an instance registers those modules once it is fully
+// created and removes every module of its own before unloading it.
+class PdlModules final {
+ public:
+  void add(CUmodule module) noexcept {
+    if (module == nullptr) return;
+    for (auto& slot : slots_) {
+      CUmodule empty = nullptr;
+      if (slot.compare_exchange_strong(empty, module, std::memory_order_acq_rel)) return;
+    }  // full: that module's kernels keep ordinary launches
+  }
+  void remove(CUmodule module) noexcept {
+    if (module == nullptr) return;
+    for (auto& slot : slots_) {
+      CUmodule expected = module;
+      slot.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    }
+  }
+  [[nodiscard]] bool contains(CUmodule module) const noexcept {
+    if (module == nullptr) return false;
+    for (const auto& slot : slots_)
+      if (slot.load(std::memory_order_acquire) == module) return true;
+    return false;
+  }
+
+ private:
+  std::array<std::atomic<CUmodule>, 64> slots_{};
+};
+
+PdlModules& pdl_modules() noexcept {
+  static PdlModules modules;
+  return modules;
+}
+
+// MIRAGE_V41_DECODE_TWINS=0 keeps the admitted act_quant cubins and cuBLAS's
+// mHC projection; otherwise their bit-identical, PDL-launched twins
+// (cuda/decode_twins_v41.cu, tests/v41_decode_twins_test.cu) run instead.
+bool decode_twins_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_DECODE_TWINS");
+    return !(value != nullptr && std::strcmp(value, "0") == 0);
+  }();
+  return enabled;
+}
+
+// cuLaunchKernel, with programmatic stream serialization for a PDL module's kernel.
+CUresult launch_kernel(CUfunction function, unsigned grid_x, unsigned grid_y, unsigned grid_z,
+                       unsigned block_x, unsigned block_y, unsigned block_z,
+                       unsigned shared_bytes, CUstream stream, void** parameters,
+                       void** extra) noexcept {
+  CUmodule module{};
+  if (cuFuncGetModule(&module, function) == CUDA_SUCCESS && pdl_modules().contains(module))
+    return mirage_v41_pdl_launch_driver(function, grid_x, grid_y, grid_z, block_x, block_y,
+                                        block_z, shared_bytes, stream, parameters, extra);
+  return cuLaunchKernel(function, grid_x, grid_y, grid_z, block_x, block_y, block_z,
+                        shared_bytes, stream, parameters, extra);
+}
 
 constexpr char router_id[] = "deepseek_v41.router_sqrtsoftplus_top6.v1";
 constexpr char routed_id[] = "deepseek_v41.fp4_routed_expert.v1";
@@ -70,6 +153,26 @@ constexpr char generic_reuse_attention_id[] =
     "deepseek_v41.attention.reuse.tp2_h16x2.v1";
 constexpr char generic_reindex_attention_id[] =
     "deepseek_v41.attention.reindex.tp2_h16x2.v1";
+// Rank-local TP2 Plan (design D1): one rank's column/row halves; the official
+// collectives run through the ActivationInput hooks.
+constexpr char tp2_embedding_id[] = "deepseek_v41.embedding.tp2_local.v1";
+constexpr char tp2_engram_id[] = "deepseek_v41.engram_streamed.tp2_local.v1";
+// S5 storage pair (V3 v3k, plan v2f): the rank-local LM head reads the checkpoint's BF16 rows and
+// the rank-local attention the checkpoint's E4M3 wo_a with its UE8M0 32 x 32 block scales (operand
+// after wo_a); cuda/decode_gemvx_v41.cu replays the cuBLAS gemvx order on that storage.
+constexpr char tp2_lm_head_id[] = "deepseek_v41.lm_head.tp2_local.v2";
+constexpr char tp2_window_attention_id[] =
+    "deepseek_v41.attention.window.tp2_local_h16x2.v2";
+// S5 (Plan v2d, docs/plans/deepseek-v41-long-context.md section 10): the index
+// sources take the whole Indexer wq_b (+ scale) and weights_proj (index heads
+// 0..31, official order) on both ranks, for the prefill query split; the
+// decode reads this rank's half of them.
+constexpr char tp2_full_attention_id[] =
+    "deepseek_v41.attention.full.tp2_local_h16x2_index32.v2";
+constexpr char tp2_reuse_attention_id[] =
+    "deepseek_v41.attention.reuse.tp2_local_h16x2.v2";
+constexpr char tp2_reindex_attention_id[] =
+    "deepseek_v41.attention.reindex.tp2_local_h16x2_index32.v2";
 constexpr char ffn_prepare_id[] = "deepseek_v41.ffn_prepare.v1";
 constexpr char ffn_finish_id[] = "deepseek_v41.ffn_finish.v1";
 constexpr char final_norm_id[] = "deepseek_v41.final_norm.v1";
@@ -83,6 +186,9 @@ constexpr std::size_t top_k = 6;
 constexpr std::size_t block_bytes = 18'800'640;
 constexpr std::size_t shared_workspace = 32'000;
 constexpr std::size_t small_attention_workspace = 5U * 1024U * 1024U;
+// Rank-local attention (Plan v2b): the C1 buffers plus V4's decode-layer
+// helper workspace (decode_layer_v41.h, sized for 2^20 positions).
+constexpr std::size_t tp2_attention_workspace = 8U * 1024U * 1024U;
 constexpr std::size_t attention_trace_topk = 640;
 constexpr std::size_t engram_workspace = 128U * 1024U;
 constexpr std::size_t small_engram_hash_workspace = 1024;
@@ -90,6 +196,11 @@ constexpr std::size_t small_ffn_prepare_workspace = 5U * 1024U * 1024U;
 // One rank-1 FP32 accumulator preserves the official TP2 reduction order.
 constexpr std::size_t expert_workspace = 52'480;
 constexpr std::size_t small_blas_workspace = 4U * 1024U * 1024U;
+// The mHC twin's scratch: 24 x 18 FP32 partials, then the counter at 2,048 - 256.
+constexpr std::size_t mhc_partial_bytes = 24U * 18U * 4U;
+constexpr std::size_t mhc_counter_offset = 1792U;
+constexpr std::size_t mhc_scratch_bytes = 2048U;
+static_assert(mhc_partial_bytes <= mhc_counter_offset);
 constexpr std::size_t c16_blas_workspace = 32U * 1024U * 1024U;
 constexpr std::size_t engram_rows = 24;
 constexpr std::size_t max_tokens = 16;
@@ -200,6 +311,19 @@ bool generic_attention(const char* kernel) noexcept {
          same(kernel, generic_reuse_attention_id) ||
          same(kernel, generic_reindex_attention_id);
 }
+bool tp2_attention(const char* kernel) noexcept {
+  return same(kernel, tp2_window_attention_id) ||
+         same(kernel, tp2_full_attention_id) ||
+         same(kernel, tp2_reuse_attention_id) ||
+         same(kernel, tp2_reindex_attention_id);
+}
+bool tp2_local(const char* kernel) noexcept {
+  return tp2_attention(kernel) || same(kernel, tp2_embedding_id) ||
+         same(kernel, tp2_engram_id) || same(kernel, tp2_lm_head_id);
+}
+bool ends_with(const char* text, std::string_view suffix) noexcept {
+  return text != nullptr && std::string_view(text).ends_with(suffix);
+}
 bool reject(const char** reason, const char* value) noexcept {
   if (reason != nullptr) *reason = value;
   return false;
@@ -266,16 +390,17 @@ enum class ResidentOperation : unsigned {
   unsupported
 };
 ResidentOperation operation(const ResidentNodeDescriptorV1& node) noexcept {
-  if (same(node.kernel_id, embedding_id)) return ResidentOperation::embedding;
+  if (same(node.kernel_id, embedding_id) || same(node.kernel_id, tp2_embedding_id))
+    return ResidentOperation::embedding;
   if (same(node.kernel_id, engram_id)) return ResidentOperation::engram;
-  if (same(node.kernel_id, streamed_engram_id))
+  if (same(node.kernel_id, streamed_engram_id) || same(node.kernel_id, tp2_engram_id))
     return ResidentOperation::streamed_engram;
   if (same(node.kernel_id, engram_hash_id)) return ResidentOperation::engram_hash;
   if (same(node.kernel_id, attention_id) ||
       same(node.kernel_id, full_attention_id) ||
       same(node.kernel_id, reuse_attention_id) ||
       same(node.kernel_id, reindex_attention_id) ||
-      generic_attention(node.kernel_id))
+      generic_attention(node.kernel_id) || tp2_attention(node.kernel_id))
     return ResidentOperation::attention;
   if (same(node.kernel_id, ffn_prepare_id)) return ResidentOperation::ffn_prepare;
   if (same(node.kernel_id, router_id)) return ResidentOperation::router;
@@ -283,9 +408,110 @@ ResidentOperation operation(const ResidentNodeDescriptorV1& node) noexcept {
   if (same(node.kernel_id, combine_id)) return ResidentOperation::combine;
   if (same(node.kernel_id, ffn_finish_id)) return ResidentOperation::ffn_finish;
   if (same(node.kernel_id, final_norm_id)) return ResidentOperation::final_norm;
-  if (same(node.kernel_id, lm_head_id)) return ResidentOperation::lm_head;
+  if (same(node.kernel_id, lm_head_id) || same(node.kernel_id, tp2_lm_head_id))
+    return ResidentOperation::lm_head;
   if (same(node.kernel_id, greedy_id)) return ResidentOperation::greedy;
   return ResidentOperation::unsupported;
+}
+
+// Resident operand positions of ONE TP rank's attention halves in the
+// rank-local Plan (the central Plan's rank0/rank1 pairs replaced in place by
+// this rank's view; the index sources' Indexer wq_b / scale / weights_proj are
+// whole, S5): the replicated operands 0-6, then this order.
+struct AttentionOperands final {
+  std::size_t wq_b{}, wq_b_scale{}, wkv{}, wkv_scale{}, kv_norm{}, sink{}, wo_a{}, wo_a_scale{},
+      wo_b{}, wo_b_scale{};
+  std::size_t compressor_norm{}, compressor_wkv{}, compressor_wgate{};
+  std::size_t index_wq_b{}, index_wq_b_scale{}, weights_proj{};
+  std::size_t indexer_wk{}, indexer_k_norm{}, rope{};
+};
+
+AttentionOperands attention_operands(bool full, bool ratio1_full, bool reindex) noexcept {
+  AttentionOperands x{};
+  std::size_t next = 7;
+  x.wq_b = next++;
+  x.wq_b_scale = next++;
+  x.wkv = next++;
+  x.wkv_scale = next++;
+  x.kv_norm = next++;
+  x.sink = next++;
+  x.wo_a = next++;
+  x.wo_a_scale = next++;
+  x.wo_b = next++;
+  x.wo_b_scale = next++;
+  if (full) {
+    x.compressor_norm = next++;
+    x.compressor_wkv = next++;
+    if (!ratio1_full) x.compressor_wgate = next++;
+  }
+  if (full || reindex) {
+    x.index_wq_b = next++;
+    x.index_wq_b_scale = next++;
+    x.weights_proj = next++;
+  }
+  if (full) {
+    x.indexer_wk = next++;
+    x.indexer_k_norm = next++;
+  }
+  x.rope = next;
+  return x;
+}
+
+// One rank's operands of a rank-local attention node (rope table rows
+// `rope_positions`); operands 0-6 are checked with the central ones.
+bool tp2_attention_operands(const ResidentOperandDescriptorV1* value, bool full,
+                            bool ratio1_full, bool reuse, bool reindex,
+                            std::int64_t rope_positions) noexcept {
+  const auto at = attention_operands(full, ratio1_full, reindex);
+  const auto rope = [&](std::size_t index) {
+    return tensor3(value[index], ScalarType::fp32,
+                   static_cast<std::size_t>(rope_positions) * 32 * 2 * 4,
+                   rope_positions, 32, 2);
+  };
+  bool ok = matrix(value[at.wq_b], ScalarType::fp8_e4m3, 16384 * 1280, 16384, 1280) &&
+            matrix(value[at.wq_b_scale], ScalarType::uint8, 512 * 40, 512, 40) &&
+            matrix(value[at.wkv], ScalarType::fp8_e4m3, 512 * hidden, 512, hidden) &&
+            matrix(value[at.wkv_scale], ScalarType::uint8, 16 * 160, 16, 160) &&
+            vector(value[at.kv_norm], ScalarType::bf16, 512 * 2, 512) &&
+            vector(value[at.sink], ScalarType::fp32, 32 * 4, 32) &&
+            matrix(value[at.wo_a], ScalarType::fp8_e4m3, 4096 * 4096, 4096, 4096) &&
+            matrix(value[at.wo_a_scale], ScalarType::uint8, 128 * 128, 128, 128) &&
+            matrix(value[at.wo_b], ScalarType::fp8_e4m3, hidden * 4096, hidden, 4096) &&
+            matrix(value[at.wo_b_scale], ScalarType::uint8, 160 * 128, 160, 128);
+  if (full) {
+    ok = ok && vector(value[at.compressor_norm], ScalarType::bf16, 512 * 2, 512) &&
+         (ratio1_full
+              ? matrix(value[at.compressor_wkv], ScalarType::bf16, 512 * hidden * 2, 512,
+                       hidden)
+              : matrix(value[at.compressor_wkv], ScalarType::fp32, 512 * hidden * 4, 512,
+                       hidden) &&
+                    matrix(value[at.compressor_wgate], ScalarType::fp32,
+                           512 * hidden * 4, 512, hidden)) &&
+         matrix(value[at.indexer_wk], ScalarType::bf16, 128 * 512 * 2, 128, 512) &&
+         vector(value[at.indexer_k_norm], ScalarType::bf16, 128 * 2, 128);
+  }
+  if (full || reindex) {  // S5: both ranks' index heads (the decode reads its half)
+    ok = ok && matrix(value[at.index_wq_b], ScalarType::fp8_e4m3, 4096 * 1280, 4096, 1280) &&
+         matrix(value[at.index_wq_b_scale], ScalarType::uint8, 128 * 40, 128, 40) &&
+         matrix(value[at.weights_proj], ScalarType::bf16, 32 * hidden * 2, 32, hidden);
+  }
+  if (full || reindex || reuse) ok = ok && rope(at.rope);
+  return ok;
+}
+
+// Split views of a rank-local node end in ".rank<r>"; replicated ones carry
+// no rank suffix. `expected`: the node kind's number of split views.
+bool rank_views(const ResidentNodeDescriptorV1& node, std::uint32_t rank,
+                std::size_t expected) noexcept {
+  const std::string_view suffix = rank == 0 ? ".rank0" : ".rank1";
+  std::size_t split = 0;
+  for (std::size_t index = 0; index < node.resident_operand_count; ++index) {
+    const char* view = node.resident_operands[index].view_id;
+    if (!ends_with(view, ".rank0") && !ends_with(view, ".rank1")) continue;
+    if (!ends_with(view, suffix)) return false;
+    ++split;
+  }
+  return split == expected;
 }
 
 bool validate_resident(const ResidentNodeDescriptorV1* node,
@@ -303,6 +529,13 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
   if (!supported_capacity(capacity)) {
     return reject(reason, "DeepSeek resident token capacity differs");
   }
+  const bool local = tp2_local(node->kernel_id);
+  if (local && capacity != 1) {
+    return reject(reason, "DeepSeek rank-local TP2 kernels admit only C1");
+  }
+  // ParallelEmbedding / ParallelHead: a rank-local Plan holds one vocab half.
+  const std::int64_t vocab_rows =
+      local ? static_cast<std::int64_t>(tp2_vocab_half) : 129280;
   if (op == ResidentOperation::embedding) {
     if (node->workspace_bytes != 0 || node->input_count != 1 ||
         node->output_count != 2 || node->mutable_state_count != 0 ||
@@ -313,7 +546,8 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
         !matrix(node->outputs[1], ScalarType::fp32,
                 capacity * 4 * 4, capacity, 4) ||
         !matrix(node->resident_operands[0], ScalarType::bf16,
-                129280 * hidden * 2ULL, 129280, hidden)) {
+                static_cast<std::size_t>(vocab_rows) * hidden * 2, vocab_rows,
+                hidden)) {
       return reject(reason, "DeepSeek embedding contract differs");
     }
   } else if (op == ResidentOperation::engram_hash) {
@@ -396,9 +630,13 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
       return reject(reason, "DeepSeek bounded Engram contract differs");
     }
   } else if (op == ResidentOperation::attention) {
-    const bool generic_full = same(node->kernel_id, generic_full_attention_id);
-    const bool generic_reuse = same(node->kernel_id, generic_reuse_attention_id);
-    const bool generic_reindex = same(node->kernel_id, generic_reindex_attention_id);
+    // A rank-local kernel is its generic (window) kernel on one rank's halves.
+    const bool generic_full = same(node->kernel_id, generic_full_attention_id) ||
+                              same(node->kernel_id, tp2_full_attention_id);
+    const bool generic_reuse = same(node->kernel_id, generic_reuse_attention_id) ||
+                               same(node->kernel_id, tp2_reuse_attention_id);
+    const bool generic_reindex = same(node->kernel_id, generic_reindex_attention_id) ||
+                                 same(node->kernel_id, tp2_reindex_attention_id);
     const bool generic = generic_full || generic_reuse || generic_reindex;
     const bool full = generic_full || same(node->kernel_id, full_attention_id);
     const bool reuse = generic_reuse || same(node->kernel_id, reuse_attention_id);
@@ -420,9 +658,10 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
     const std::size_t state_count =
         full ? (ratio1_full ? 5U : 6U) : reuse ? 3U : reindex ? 5U : 1U;
     const std::size_t operand_count =
-        full ? (ratio1_full ? 33U : 34U) : reuse ? 23U : reindex ? 29U : 22U;
-    if (node->workspace_bytes !=
-            attention_workspace_for(capacity, node->kernel_id) ||
+        local ? (full ? (ratio1_full ? 25U : 26U) : reuse ? 18U : reindex ? 21U : 17U)
+              : full ? (ratio1_full ? 33U : 34U) : reuse ? 23U : reindex ? 29U : 22U;
+    if (node->workspace_bytes != (local ? tp2_attention_workspace
+                                        : attention_workspace_for(capacity, node->kernel_id)) ||
         node->input_count != 2 ||
         node->output_count != 2 || !expected_generic_layer || layer < 0 ||
         node->mutable_state_count != state_count || node->mutable_state == nullptr ||
@@ -466,13 +705,20 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
                     static_cast<std::size_t>(capacity) * width * 4,
                     capacity, static_cast<std::int64_t>(width));
     };
+    // Layer 20's candidates: rank-local, int32 [1, 2049] (2,048 block ids and
+    // their count, decode_layer_v41.h); central, a uint8 position mask.
+    const auto candidate_state = [&](std::size_t index) {
+      return local ? matrix(node->mutable_state[index], ScalarType::int32,
+                            MIRAGE_V41_CANDIDATE_STATE_BYTES, 1,
+                            MIRAGE_V41_CANDIDATE_STATE_BYTES / 4)
+                   : matrix(node->mutable_state[index], ScalarType::uint8,
+                            static_cast<std::size_t>(capacity) * state_rows, capacity,
+                            state_rows);
+    };
     if ((full && ratio1_full &&
          (!matrix(node->mutable_state[2], ScalarType::bf16,
                   static_cast<std::size_t>(state_rows) * 128 * 2,
-                  state_rows, 128) || !topk_state(3) ||
-          !matrix(node->mutable_state[4], ScalarType::uint8,
-                  static_cast<std::size_t>(capacity) * state_rows,
-                  capacity, state_rows))) ||
+                  state_rows, 128) || !topk_state(3) || !candidate_state(4))) ||
         (full && !ratio1_full &&
          (!matrix(node->mutable_state[2], ScalarType::bf16,
                   static_cast<std::size_t>(state_rows) * 128 * 2,
@@ -485,13 +731,23 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
          (!topk_state(2) ||
           !matrix(node->mutable_state[3], ScalarType::bf16,
                   static_cast<std::size_t>(state_rows) * 128 * 2,
-                  state_rows, 128) ||
-          !matrix(node->mutable_state[4], ScalarType::uint8,
-                  static_cast<std::size_t>(capacity) * state_rows,
-                  capacity, state_rows)))) {
+                  state_rows, 128) || !candidate_state(4)))) {
       return reject(reason, "DeepSeek sparse attention state differs");
     }
     const auto* value = node->resident_operands;
+    if (local) {
+      if (!matrix(value[0], ScalarType::fp32, 24 * 20480 * 4, 24, 20480) ||
+          !vector(value[1], ScalarType::fp32, 3 * 4, 3) ||
+          !vector(value[2], ScalarType::fp32, 24 * 4, 24) ||
+          !vector(value[3], ScalarType::bf16, hidden * 2, hidden) ||
+          !matrix(value[4], ScalarType::fp8_e4m3, 1280 * hidden, 1280, hidden) ||
+          !matrix(value[5], ScalarType::uint8, 40 * 160, 40, 160) ||
+          !vector(value[6], ScalarType::bf16, 1280 * 2, 1280) ||
+          !tp2_attention_operands(value, full, ratio1_full, reuse, reindex,
+                                  rope_positions)) {
+        return reject(reason, node->operation_id);
+      }
+    } else {
     const std::array base_operands{
         matrix(value[0], ScalarType::fp32, 24 * 20480 * 4, 24, 20480),
         vector(value[1], ScalarType::fp32, 3 * 4, 3),
@@ -564,6 +820,7 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
                    static_cast<std::size_t>(rope_positions) * 32 * 2 * 4,
                    rope_positions, 32, 2)))) {
       return reject(reason, node->operation_id);
+    }
     }
   } else if (op == ResidentOperation::ffn_prepare) {
     if (node->workspace_bytes != ffn_prepare_workspace_for(capacity) ||
@@ -678,7 +935,12 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
       return reject(reason, "DeepSeek final norm contract differs");
     }
   } else if (op == ResidentOperation::lm_head) {
-    if (node->workspace_bytes != lm_head_workspace_for(capacity) ||
+    // Central: the ParallelHead's FP32 weights through cuBLAS. Rank-local (S5
+    // storage pair): this rank's BF16 checkpoint rows through the gemvx twin,
+    // which needs no workspace.
+    const auto weight_type = local ? ScalarType::bf16 : ScalarType::fp32;
+    const std::size_t weight_width = local ? 2U : 4U;
+    if (node->workspace_bytes != (local ? 0U : lm_head_workspace_for(capacity)) ||
         node->input_count != 1 ||
         node->output_count != 1 || node->mutable_state_count != 0 ||
         node->resident_operand_count != 1 || node->resident_operands == nullptr ||
@@ -686,8 +948,9 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
                 capacity * hidden * 2, capacity, hidden) ||
         !matrix(node->outputs[0], ScalarType::fp32,
                 capacity * 129280 * 4, capacity, 129280) ||
-        !matrix(node->resident_operands[0], ScalarType::fp32,
-                129280 * hidden * 4ULL, 129280, hidden)) {
+        !matrix(node->resident_operands[0], weight_type,
+                static_cast<std::size_t>(vocab_rows) * hidden * weight_width, vocab_rows,
+                hidden)) {
       return reject(reason, "DeepSeek LM head contract differs");
     }
   } else if (op == ResidentOperation::greedy) {
@@ -726,6 +989,15 @@ struct CurrentContext final {
     }
   }
 };
+
+// Any diagnostic trace requested (per-layer traces are gated by the count).
+bool traced(const ActivationInput& activation) noexcept {
+  return activation.engram_hash_trace != nullptr ||
+         activation.engram_gate_trace[0] != nullptr ||
+         activation.engram_gate_trace[1] != nullptr ||
+         activation.engram_kv_trace[0] != nullptr ||
+         activation.engram_kv_trace[1] != nullptr || activation.layer_trace_count != 0;
+}
 
 bool current_sm121(void* expected) noexcept {
   CUcontext current{};
@@ -782,11 +1054,141 @@ bool pread_exact(int fd, void* target, std::size_t bytes,
   return true;
 }
 
+// ---- decode lookahead Router (v7g; MIRAGE_V41_LOOKAHEAD=1 at activation) ----
+// Speculative only: after a one-token Router launch of layer L, L's Router
+// input is copied (10 KB, on the launch stream) and, on a side stream behind an
+// event, the Routers of layers L+1 and L+2 rank that copy (cuBLAS GEMV with a
+// plugin-owned workspace, then the same top-6 kernel) into pinned mapped host
+// ids. The real Router's GEMV, kernel, outputs and workspace are untouched.
+constexpr std::size_t lookahead_layers = 40;
+constexpr std::size_t lookahead_depths = 2;
+constexpr std::size_t lookahead_depth_floats = 3 * experts + 8;  // logits, scores, selection, weights
+
+bool lookahead_requested() noexcept {
+  const char* value = std::getenv("MIRAGE_V41_LOOKAHEAD");
+  return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// MIRAGE_V41_LOOKAHEAD_OWNED=1 (TP2 only): each rank scores only its own 192
+// Experts (half the GEMV bytes) and ranks them under a bias masked to -inf for
+// the other half: exactly this rank's owned top 6, which is all it prefetches.
+bool lookahead_owned_requested() noexcept {
+  const char* value = std::getenv("MIRAGE_V41_LOOKAHEAD_OWNED");
+  return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// MIRAGE_V41_LOOKAHEAD_DEPTHS=12 (default), 1 or 2: which of L+1 / L+2 to
+// score (bit d-1 of the mask); one depth halves the lookahead GEMV bytes.
+// Anything else: 0 (create rejects the activation).
+std::uint32_t lookahead_depth_mask() noexcept {
+  const char* value = std::getenv("MIRAGE_V41_LOOKAHEAD_DEPTHS");
+  if (value == nullptr || *value == '\0' || std::strcmp(value, "12") == 0) return 3U;
+  if (std::strcmp(value, "1") == 0) return 1U;
+  if (std::strcmp(value, "2") == 0) return 2U;
+  return 0U;
+}
+
+struct Lookahead final {
+  struct Stamp {
+    std::uint64_t session{};
+    std::uint64_t position{};
+    std::uint32_t mask{};  // bit d-1: depth d computed
+    bool valid{};
+  };
+  CUstream side{};
+  bool owned{};               // owned-half scoring (TP2 rank `rank`)
+  std::uint32_t depth_mask{3};  // bit d-1: score depth d
+  std::uint32_t rank{};
+  std::array<bool, lookahead_layers> masked_ready{};
+  std::array<CUevent, lookahead_layers> router_done{};
+  std::array<CUevent, lookahead_layers> done{};
+  CUdeviceptr scratch{};  // inputs [40][5120] BF16, [40][2] depth blocks, BLAS workspace, masked biases [40][384]
+  void* ids_host{};       // int32 [40][2][6], device-mapped
+  CUdeviceptr ids_device{};
+  std::array<CUdeviceptr, lookahead_layers> weight{}, bias{};
+  std::array<Stamp, lookahead_layers> stamps{};
+
+  static constexpr std::size_t input_bytes = lookahead_layers * hidden * 2;
+  static constexpr std::size_t depth_bytes =
+      lookahead_layers * lookahead_depths * lookahead_depth_floats * sizeof(float);
+  static constexpr std::size_t workspace_bytes = small_blas_workspace;
+  [[nodiscard]] CUdeviceptr input(std::size_t layer) const noexcept {
+    return scratch + layer * hidden * 2;
+  }
+  [[nodiscard]] CUdeviceptr depth(std::size_t layer, std::size_t index) const noexcept {
+    return scratch + input_bytes +
+           (layer * lookahead_depths + index) * lookahead_depth_floats * sizeof(float);
+  }
+  [[nodiscard]] CUdeviceptr workspace() const noexcept { return scratch + input_bytes + depth_bytes; }
+  static constexpr std::size_t masked_bytes = lookahead_layers * experts * sizeof(float);
+  [[nodiscard]] CUdeviceptr masked_bias(std::size_t layer) const noexcept {
+    return scratch + input_bytes + depth_bytes + workspace_bytes + layer * experts * sizeof(float);
+  }
+  [[nodiscard]] CUdeviceptr ids(std::size_t layer, std::size_t index) const noexcept {
+    return ids_device + (layer * lookahead_depths + index) * 6 * sizeof(std::int32_t);
+  }
+};
+
+// Created with the context current; false leaves partial resources for release.
+bool create_lookahead(Lookahead& value) noexcept {
+  if (cuStreamCreate(&value.side, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) return false;
+  for (std::size_t layer = 0; layer < lookahead_layers; ++layer) {
+    if (cuEventCreate(&value.router_done[layer], CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS ||
+        cuEventCreate(&value.done[layer], CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
+      return false;
+    }
+  }
+  const auto bytes = Lookahead::input_bytes + Lookahead::depth_bytes + Lookahead::workspace_bytes +
+                     Lookahead::masked_bytes;
+  constexpr std::size_t id_bytes = lookahead_layers * lookahead_depths * 6 * sizeof(std::int32_t);
+  return cuMemAlloc(&value.scratch, bytes) == CUDA_SUCCESS &&
+         cuMemsetD8(value.scratch, 0, bytes) == CUDA_SUCCESS &&
+         cuMemHostAlloc(&value.ids_host, id_bytes, CU_MEMHOSTALLOC_DEVICEMAP) == CUDA_SUCCESS &&
+         cuMemHostGetDevicePointer(&value.ids_device, value.ids_host, 0) == CUDA_SUCCESS;
+}
+
+// With the context current. Drains the side stream first.
+void release_lookahead(Lookahead& value) noexcept {
+  if (value.side != nullptr && cuStreamSynchronize(value.side) != CUDA_SUCCESS) std::terminate();
+  for (auto* events : {&value.router_done, &value.done}) {
+    for (auto& event : *events) {
+      if (event != nullptr && cuEventDestroy(event) != CUDA_SUCCESS) std::terminate();
+      event = nullptr;
+    }
+  }
+  if (value.side != nullptr && cuStreamDestroy(value.side) != CUDA_SUCCESS) std::terminate();
+  if (value.scratch != 0 && cuMemFree(value.scratch) != CUDA_SUCCESS) std::terminate();
+  if (value.ids_host != nullptr && cuMemFreeHost(value.ids_host) != CUDA_SUCCESS) std::terminate();
+  value = Lookahead{};
+}
+
+struct ResidentInstance;
+
+// activation input (the Plugin's opaque) -> its instance with a lookahead.
+struct LookaheadRegistry final {
+  std::mutex mutex;
+  std::array<std::pair<const void*, ResidentInstance*>, 4> entries{};
+};
+
+LookaheadRegistry& lookahead_registry() noexcept {
+  static LookaheadRegistry registry;
+  return registry;
+}
+
 struct ResidentInstance final {
   ActivationInput activation;
+  const void* activation_key{};  // the opaque activation input (lookahead registry key)
+  std::unique_ptr<Lookahead> lookahead;
   std::size_t token_capacity{};
-  std::array<CUmodule, 22> modules{};
+  std::array<CUmodule, 24> modules{};
   CUfunction embedding{}, greedy{}, router{}, swiglu{}, combine{}, quant_hidden{}, quant_swiglu{};
+  // Rank-local TP2 halves (cuda/tp2_local.cu); rank: activation's TP rank;
+  // the Plan's positions and V4's decode-layer workspace (rank-local attention).
+  CUfunction tp2_embedding{};
+  bool tp2{};
+  std::uint32_t rank{};
+  std::uint64_t max_positions{};
+  unsigned long long decode_workspace_bytes{};
   CUfunction engram_dequant{}, engram_quant{}, engram_wkv{}, engram_gate{};
   CUfunction engram_update_cache{}, engram_hash{};
   CUfunction shared_up{}, shared_down{};
@@ -800,6 +1202,11 @@ struct ResidentInstance final {
   CUfunction quant_compressed_kv_inplace{}, quant_index_k_inplace{};
   CUfunction index_q{}, scale_index_weights{}, reduce_index_scores{};
   CUfunction index_rope{}, reindex_topk{};
+  // MIRAGE_V41_AOT_FP8_GEMM keeps every fp8_gemm launch on the admitted cubin.
+  bool aot_fp8_gemm{std::getenv("MIRAGE_V41_AOT_FP8_GEMM") != nullptr};
+  // The mHC twin's 24 x 18 partials and its counter (zeroed; each launch
+  // leaves it zeroed), when the decode twins are on.
+  CUdeviceptr mhc_scratch{};
   void* engram_host{};
   CUdeviceptr engram_rows_device{};
   std::array<std::array<std::int64_t, max_tokens * engram_rows>, 2>
@@ -809,9 +1216,23 @@ struct ResidentInstance final {
   cublasHandle_t blas{};
   std::mutex submission;
   ResidentInstance(const ActivationInput& value, const std::size_t capacity)
-      : activation(value), token_capacity(capacity) {}
+      : activation(value), token_capacity(capacity),
+        tp2(value.tensor_parallel_world == 2), rank(value.tensor_parallel_rank) {}
   ~ResidentInstance() noexcept {
     const CurrentContext context(activation.expected_context);
+    if (lookahead) {
+      // Every destruction path (also a failed create) leaves the registry first.
+      auto& registry = lookahead_registry();
+      {
+        const std::lock_guard lock(registry.mutex);
+        for (auto& entry : registry.entries) {
+          if (entry.second == this) entry = {};
+        }
+      }
+      release_lookahead(*lookahead);
+      lookahead.reset();
+    }
+    if (mhc_scratch != 0 && cuMemFree(mhc_scratch) != CUDA_SUCCESS) std::terminate();
     if (engram_rows_device != 0 && cuMemFree(engram_rows_device) != CUDA_SUCCESS)
       std::terminate();
     if (engram_host != nullptr && cuMemFreeHost(engram_host) != CUDA_SUCCESS)
@@ -819,6 +1240,7 @@ struct ResidentInstance final {
     if (blas != nullptr && cublasDestroy(blas) != CUBLAS_STATUS_SUCCESS)
       std::terminate();
     for (std::size_t index = modules.size(); index-- > 0;) {
+      pdl_modules().remove(modules[index]);
       if (modules[index] != nullptr &&
           cuModuleUnload(modules[index]) != CUDA_SUCCESS) std::terminate();
     }
@@ -889,7 +1311,19 @@ void* create_resident(const void* opaque,
     reject(reason, "DeepSeek layer0 activation requires owned current sm_121 context");
     return nullptr;
   }
+  // Rank-local TP2: both halves run their own process; every collective is a
+  // hook; one token per launch; no central diagnostic traces.
+  const bool tp2 = activation->tensor_parallel_world == 2;
+  if ((activation->tensor_parallel_world != 1 && !tp2) ||
+      (tp2 && (activation->tensor_parallel_rank > 1 ||
+               activation->all_reduce_bf16 == nullptr ||
+               activation->all_reduce_fp32 == nullptr ||
+               activation->all_gather_fp32 == nullptr || traced(*activation)))) {
+    reject(reason, "DeepSeek TP2 activation differs (rank, collectives or traces)");
+    return nullptr;
+  }
   bool need_embedding{}, need_engram{}, need_streamed_engram{}, need_engram_hash{};
+  std::uint64_t max_positions{};
   bool need_attention{}, need_sparse_attention{}, need_full_attention{};
   bool need_reindex{}, need_index_score{};
   bool need_ffn_prepare{}, need_router{}, need_shared{};
@@ -904,6 +1338,37 @@ void* create_resident(const void* opaque,
     }
     token_capacity = capacity;
     const auto op = operation(*nodes[index]);
+    const char* kernel = nodes[index]->kernel_id;
+    if (tp2_local(kernel)) {
+      // Attention: wq_b (+ scale), sink, wo_a (+ scale), wo_b (+ scale); the
+      // index sources' Indexer projections are whole (S5), not split.
+      const std::size_t split = tp2_attention(kernel) ? 7U
+                                : same(kernel, tp2_engram_id) ? 0U
+                                                              : 1U;
+      if (!tp2 || !rank_views(*nodes[index], activation->tensor_parallel_rank, split)) {
+        reject(reason, "DeepSeek rank-local node needs this rank's TP2 activation and views");
+        return nullptr;
+      }
+    }
+    // TP2 executes the rank-local Plan: every split operation is its
+    // tp2_local kernel (this rank's halves).
+    if (tp2 && !tp2_local(kernel) &&
+        (op == ResidentOperation::embedding || op == ResidentOperation::engram ||
+         op == ResidentOperation::streamed_engram || op == ResidentOperation::attention ||
+         op == ResidentOperation::lm_head)) {
+      reject(reason, "DeepSeek TP2 execution requires the rank-local Plan");
+      return nullptr;
+    }
+    // The Plan's positions: a sparse layer's compressed rows times its ratio.
+    if (tp2 && tp2_attention(kernel) && !same(kernel, tp2_window_attention_id)) {
+      const auto rows = static_cast<std::uint64_t>(nodes[index]->mutable_state[1].shape[0]);
+      const auto positions = rows * (attention_layer(*nodes[index]) >= 20 ? 1U : 2U);
+      if (max_positions != 0 && positions != max_positions) {
+        reject(reason, "DeepSeek rank-local attention positions differ");
+        return nullptr;
+      }
+      max_positions = positions;
+    }
     need_embedding |= op == ResidentOperation::embedding;
     need_engram |= op == ResidentOperation::engram ||
                    op == ResidentOperation::streamed_engram;
@@ -914,17 +1379,20 @@ void* create_resident(const void* opaque,
           engram_table_index(*nodes[index]))] = true;
     }
     need_attention |= op == ResidentOperation::attention;
-    need_full_attention |= same(nodes[index]->kernel_id, full_attention_id) ||
-                           same(nodes[index]->kernel_id, generic_full_attention_id);
-    need_reindex |= same(nodes[index]->kernel_id, reindex_attention_id) ||
-                    same(nodes[index]->kernel_id, generic_reindex_attention_id);
+    const bool full_kind = same(kernel, generic_full_attention_id) ||
+                           same(kernel, tp2_full_attention_id);
+    need_full_attention |= same(kernel, full_attention_id) || full_kind;
+    need_reindex |= same(kernel, reindex_attention_id) ||
+                    same(kernel, generic_reindex_attention_id) ||
+                    same(kernel, tp2_reindex_attention_id);
     need_index_score |= need_reindex ||
-        (same(nodes[index]->kernel_id, generic_full_attention_id) &&
-         attention_layer(*nodes[index]) >= 20);
-    need_sparse_attention |= same(nodes[index]->kernel_id, full_attention_id) ||
-                             same(nodes[index]->kernel_id, reuse_attention_id) ||
-                             same(nodes[index]->kernel_id, reindex_attention_id) ||
-                             generic_attention(nodes[index]->kernel_id);
+        (full_kind && attention_layer(*nodes[index]) >= 20);
+    need_sparse_attention |= same(kernel, full_attention_id) ||
+                             same(kernel, reuse_attention_id) ||
+                             same(kernel, reindex_attention_id) ||
+                             generic_attention(kernel) ||
+                             (tp2_attention(kernel) &&
+                              !same(kernel, tp2_window_attention_id));
     need_ffn_prepare |= op == ResidentOperation::ffn_prepare;
     need_router |= op == ResidentOperation::router;
     need_shared |= op == ResidentOperation::shared;
@@ -934,8 +1402,11 @@ void* create_resident(const void* opaque,
     need_lm_head |= op == ResidentOperation::lm_head;
     need_greedy |= op == ResidentOperation::greedy;
   }
+  // TP2: rank 0 reads every Engram row (both tables stay on its host, P1) and
+  // the BF16 all-reduce hands them to rank 1, which binds no row store.
+  const bool reads_engram = !tp2 || activation->tensor_parallel_rank == 0;
   for (std::size_t index = 0; index < needed_engram_tables.size(); ++index) {
-    if (!needed_engram_tables[index]) continue;
+    if (!needed_engram_tables[index] || !reads_engram) continue;
     const auto& table = activation->engram_tables[index];
     if (!table.owner || table.rows != engram_table_rows[index] ||
         !regular_fd_range(table.weight_fd, table.weight_offset,
@@ -946,6 +1417,11 @@ void* create_resident(const void* opaque,
       return nullptr;
     }
   }
+  if (tp2 && activation->tensor_parallel_rank == 0 &&
+      (need_streamed_engram || need_engram_hash) && !activation->engram_rows) {
+    reject(reason, "DeepSeek TP2 rank 0 requires the Engram row service");
+    return nullptr;
+  }
   try {
     auto instance = std::make_unique<ResidentInstance>(*activation,
                                                        token_capacity);
@@ -954,11 +1430,34 @@ void* create_resident(const void* opaque,
                        CU_MEMHOSTALLOC_PORTABLE) != CUDA_SUCCESS) {
       return reject(reason, "DeepSeek Engram host staging allocation failed"), nullptr;
     }
-    if (need_streamed_engram &&
+    if (need_streamed_engram && reads_engram &&
         cuMemAlloc(&instance->engram_rows_device,
                    2 * max_tokens *
                        (engram_weight_bytes + engram_scale_bytes)) != CUDA_SUCCESS) {
       return reject(reason, "DeepSeek Engram device staging allocation failed"), nullptr;
+    }
+    if (tp2 &&
+        (cuModuleLoadData(&instance->modules[23], e::tp2_local_cubin) != CUDA_SUCCESS ||
+         instance->modules[23] == nullptr ||
+         cuModuleGetFunction(&instance->tp2_embedding, instance->modules[23],
+                             "deepseek_v41_tp2_embedding") != CUDA_SUCCESS ||
+         cuFuncLoad(instance->tp2_embedding) != CUDA_SUCCESS ||
+         mirage_v41_sparse_attention_prepare() != cudaSuccess)) {
+      return reject(reason, "DeepSeek TP2 local-half kernels preload failed"), nullptr;
+    }
+    if (tp2 && need_attention) {
+      if (max_positions == 0 ||
+          max_positions > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+        return reject(reason, "DeepSeek rank-local Plan has no sparse attention layer"), nullptr;
+      }
+      instance->max_positions = max_positions;
+      instance->decode_workspace_bytes =
+          mirage_v41_decode_layer_workspace_bytes(static_cast<long long>(max_positions));
+    }
+    if (decode_twins_enabled() &&
+        (cuMemAlloc(&instance->mhc_scratch, mhc_scratch_bytes) != CUDA_SUCCESS ||
+         cuMemsetD8(instance->mhc_scratch, 0, mhc_scratch_bytes) != CUDA_SUCCESS)) {
+      return reject(reason, "DeepSeek mHC twin scratch allocation failed"), nullptr;
     }
     if (cuModuleLoadData(&instance->modules[0], e::glue_cubin) != CUDA_SUCCESS)
       return reject(reason, "DeepSeek glue cubin load failed"), nullptr;
@@ -974,7 +1473,15 @@ void* create_resident(const void* opaque,
         (need_engram &&
          (!get(instance->engram_dequant, "deepseek_v41_engram_dequantize_rows") ||
           !get(instance->engram_gate, "deepseek_v41_engram_gate"))) ||
-        (need_router && !get(instance->router, "deepseek_v41_router_top6")) ||
+        // Parallel Router (bit-identical to glue.cu's deepseek_v41_router_top6)
+        // from its own source-built cubin; the admitted glue cubin is unchanged.
+        (need_router &&
+         (cuModuleLoadData(&instance->modules[22], e::router_top6_cubin) !=
+              CUDA_SUCCESS ||
+          instance->modules[22] == nullptr ||
+          cuModuleGetFunction(&instance->router, instance->modules[22],
+                              "deepseek_v41_router_top6_parallel") != CUDA_SUCCESS ||
+          cuFuncLoad(instance->router) != CUDA_SUCCESS)) ||
         (need_shared && !get(instance->swiglu, "deepseek_v41_swiglu")) ||
         (need_combine && !get(instance->combine, "deepseek_v41_combine")) ||
         ((need_mhc || need_lm_head) &&
@@ -1118,6 +1625,32 @@ void* create_resident(const void* opaque,
          cuFuncLoad(instance->engram_hash) != CUDA_SUCCESS)) {
       return reject(reason, "DeepSeek Engram hash preload failed"), nullptr;
     }
+    instance->activation_key = opaque;
+    if (need_router && lookahead_requested()) {
+      instance->lookahead = std::make_unique<Lookahead>();
+      instance->lookahead->owned = tp2 && lookahead_owned_requested();
+      instance->lookahead->depth_mask = lookahead_depth_mask();
+      if (instance->lookahead->depth_mask == 0) {
+        return reject(reason, "MIRAGE_V41_LOOKAHEAD_DEPTHS must be 12, 1 or 2"), nullptr;
+      }
+      instance->lookahead->rank = activation->tensor_parallel_rank;
+      if (!create_lookahead(*instance->lookahead)) {
+        return reject(reason, "DeepSeek lookahead Router resources failed"), nullptr;
+      }
+      auto& registry = lookahead_registry();
+      const std::lock_guard lock(registry.mutex);
+      auto* vacant = std::find_if(registry.entries.begin(), registry.entries.end(),
+                                  [](const auto& entry) { return entry.first == nullptr; });
+      if (vacant == registry.entries.end()) {
+        return reject(reason, "DeepSeek lookahead Router registry is full"), nullptr;
+      }
+      *vacant = {opaque, instance.get()};
+    }
+    // Programmatic dependent launches for the glue, parallel Router and
+    // rank-local TP2 kernels (PdlModules; absent modules are null).
+    pdl_modules().add(instance->modules[0]);
+    pdl_modules().add(instance->modules[22]);
+    pdl_modules().add(instance->modules[23]);
     return instance.release();
   } catch (...) {
     reject(reason, "DeepSeek layer0 resident activation exception");
@@ -1127,6 +1660,83 @@ void* create_resident(const void* opaque,
 
 void destroy_resident(void* opaque) noexcept {
   delete static_cast<ResidentInstance*>(opaque);
+}
+
+// Enqueues the lookahead after layer `layer`'s real Router (submission lock
+// held). Failures only leave this layer's stamp invalid; the real Router's
+// result is never affected.
+void launch_lookahead(ResidentInstance& instance, const ResidentLaunchV1& request,
+                      const int layer, CUstream stream) noexcept {
+  auto& look = *instance.lookahead;
+  const auto index = static_cast<std::size_t>(layer);
+  look.weight[index] = reinterpret_cast<std::uintptr_t>(request.resident_operands[0]);
+  look.bias[index] = reinterpret_cast<std::uintptr_t>(request.resident_operands[1]);
+  auto& stamp = look.stamps[index];
+  stamp = {};
+  // Owned mode: this layer's bias once, with the other rank's half at -inf (on
+  // the launch stream, so before any side-stream use behind router_done).
+  if (look.owned && !look.masked_ready[index]) {
+    constexpr unsigned negative_infinity = 0xff800000U;
+    const std::size_t other = look.rank == 0 ? ep2_experts_per_rank : 0;
+    if (cuMemcpyDtoDAsync(look.masked_bias(index), look.bias[index], experts * sizeof(float), stream) !=
+            CUDA_SUCCESS ||
+        cuMemsetD32Async(look.masked_bias(index) + other * sizeof(float), negative_infinity,
+                         ep2_experts_per_rank, stream) != CUDA_SUCCESS) {
+      return;
+    }
+    look.masked_ready[index] = true;
+  }
+  // Write-after-read: the previous token's side-stream GEMV of this layer read
+  // look.input(L); the copy below must not overtake it. (Long complete in
+  // practice; a never-recorded event makes the wait a no-op.)
+  if (cuStreamWaitEvent(stream, look.done[index], 0) != CUDA_SUCCESS) return;
+  if (cuMemcpyDtoDAsync(look.input(index), reinterpret_cast<std::uintptr_t>(request.inputs[0]),
+                        hidden * 2, stream) != CUDA_SUCCESS ||
+      cuEventRecord(look.router_done[index], stream) != CUDA_SUCCESS ||
+      cuStreamWaitEvent(look.side, look.router_done[index], 0) != CUDA_SUCCESS) {
+    return;
+  }
+  std::uint32_t mask = 0;
+  bool configured =
+      cublasSetStream(instance.blas, reinterpret_cast<cudaStream_t>(look.side)) ==
+          CUBLAS_STATUS_SUCCESS &&
+      cublasSetWorkspace(instance.blas, reinterpret_cast<void*>(look.workspace()),
+                         Lookahead::workspace_bytes) == CUBLAS_STATUS_SUCCESS;
+  for (std::size_t depth = 0; configured && depth < lookahead_depths; ++depth) {
+    const auto target = index + depth + 1;
+    if ((look.depth_mask & (1U << depth)) == 0) continue;
+    if (target >= lookahead_layers || look.weight[target] == 0) continue;
+    if (look.owned && !look.masked_ready[target]) continue;
+    const float alpha = 1.0F, beta = 0.0F;
+    CUdeviceptr logits = look.depth(index, depth);
+    CUdeviceptr scores = logits + experts * sizeof(float);
+    CUdeviceptr selection = scores + experts * sizeof(float);
+    CUdeviceptr weights = selection + experts * sizeof(float);
+    CUdeviceptr bias = look.owned ? look.masked_bias(target) : look.bias[target];
+    CUdeviceptr ids = look.ids(index, depth);
+    // Owned mode: only this rank's contiguous 192 rows (its logits slice); the
+    // other half of the logits is never written and its selection is -inf.
+    const std::size_t first = look.owned ? look.rank * ep2_experts_per_rank : 0;
+    const int rows = look.owned ? static_cast<int>(ep2_experts_per_rank) : static_cast<int>(experts);
+    if (cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, 1, hidden, &alpha,
+                     reinterpret_cast<void*>(look.weight[target] + first * hidden * 2), CUDA_R_16BF,
+                     hidden, reinterpret_cast<void*>(look.input(index)), CUDA_R_16BF, hidden, &beta,
+                     reinterpret_cast<void*>(logits + first * sizeof(float)), CUDA_R_32F, experts,
+                     CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+      break;
+    }
+    std::array<void*, 6> arguments{&logits, &bias, &scores, &selection, &ids, &weights};
+    if (launch_kernel(instance.router, 1, 1, 1, 384, 1, 1, 0, look.side, arguments.data(),
+                      nullptr) != CUDA_SUCCESS) {
+      break;
+    }
+    mask |= 1U << depth;
+  }
+  // Leave cuBLAS exactly as the real Router call does.
+  configured = cublasSetStream(instance.blas, nullptr) == CUBLAS_STATUS_SUCCESS && configured;
+  configured = cublasSetWorkspace(instance.blas, nullptr, 0) == CUBLAS_STATUS_SUCCESS && configured;
+  if (!configured || cuEventRecord(look.done[index], look.side) != CUDA_SUCCESS) return;
+  stamp = {request.session_id, request.position, mask, mask != 0};
 }
 
 bool launch_shape(const ResidentLaunchV1& launch) noexcept {
@@ -1149,9 +1759,32 @@ bool launch_quant(CUfunction function, CUdeviceptr input, CUdeviceptr output,
                   CUdeviceptr scale, unsigned groups, CUstream stream,
                   int rows = 1) noexcept {
   std::array<void*, 4> arguments{&scale, &input, &output, &rows};
-  return cuLaunchKernel(function, (rows + 31) / 32, groups, 1, 128, 1, 1,
+  return launch_kernel(function, (rows + 31) / 32, groups, 1, 128, 1, 1,
                         2048, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
+}
+
+// launch_quant for the admitted act_quant_kernel cubins only (not the FP4
+// quant ones): input == output is the in-place form (quant_kv_inplace).
+bool launch_act_quant(CUfunction admitted, CUdeviceptr input, CUdeviceptr output,
+                      CUdeviceptr scale, unsigned groups, CUstream stream,
+                      int rows = 1) noexcept {
+  if (decode_twins_enabled()) {
+    const int columns = static_cast<int>(groups * 32U);
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    const cudaError_t status =
+        input == output
+            ? mirage_v41_act_quant_inplace(reinterpret_cast<void*>(input),
+                                           reinterpret_cast<void*>(scale), rows, columns,
+                                           cuda_stream)
+            : mirage_v41_act_quant(reinterpret_cast<const void*>(input),
+                                   reinterpret_cast<void*>(output),
+                                   reinterpret_cast<void*>(scale), rows, columns,
+                                   cuda_stream);
+    if (status == cudaSuccess) return true;
+    if (status != cudaErrorInvalidValue) return false;
+  }
+  return launch_quant(admitted, input, output, scale, groups, stream, rows);
 }
 
 bool launch_gemm(CUfunction function, CUdeviceptr input, CUdeviceptr weight,
@@ -1161,8 +1794,31 @@ bool launch_gemm(CUfunction function, CUdeviceptr input, CUdeviceptr weight,
                  int tokens = 1) noexcept {
   std::array<void*, 6> arguments{&input, &weight, &output, &input_scale,
                                  &weight_scale, &tokens};
-  return cuLaunchKernel(function, tiles, 1, 1, 128, 1, 1, shared_bytes,
+  return launch_kernel(function, tiles, 1, 1, 128, 1, 1, shared_bytes,
                         stream, arguments.data(), nullptr) == CUDA_SUCCESS;
+}
+
+// fp8_gemm_kernel__kernel over tiles x 128 columns and K = k. A single token
+// runs the bit-exact M=1 twin (cuda/fp8_gemv_m1.cu, zero-tolerance tested
+// against these cubins) unless MIRAGE_V41_AOT_FP8_GEMM is set; tokens > 1 and
+// any shape or alignment the twin declines (cudaErrorInvalidValue before any
+// launch) keep the admitted cubin.
+bool launch_fp8_gemm(const ResidentInstance& instance, CUfunction function,
+                     CUdeviceptr input, CUdeviceptr weight, CUdeviceptr output,
+                     CUdeviceptr input_scale, CUdeviceptr weight_scale,
+                     unsigned tiles, std::size_t k, CUstream stream,
+                     int tokens = 1) noexcept {
+  if (tokens == 1 && !instance.aot_fp8_gemm) {
+    const cudaError_t status = mirage_deepseek_v41_fp8_gemv_m1(
+        reinterpret_cast<const void*>(input), reinterpret_cast<const void*>(weight),
+        reinterpret_cast<void*>(output), reinterpret_cast<const void*>(input_scale),
+        reinterpret_cast<const void*>(weight_scale), static_cast<int>(tiles * 128),
+        static_cast<int>(k), reinterpret_cast<cudaStream_t>(stream));
+    if (status == cudaSuccess) return true;
+    if (status != cudaErrorInvalidValue) return false;
+  }
+  return launch_gemm(function, input, weight, output, input_scale, weight_scale,
+                     tiles, 10240, stream, tokens);
 }
 
 struct WorkspaceCursor final {
@@ -1202,13 +1858,21 @@ bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
   if (!supported_capacity(tokens)) return false;
   int convert_elements = tokens * 20480;
   std::array<void*, 3> convert_arguments{&hidden, &flat, &convert_elements};
-  if (cuLaunchKernel(instance.bf16_to_fp32,
+  if (launch_kernel(instance.bf16_to_fp32,
                      (convert_elements + 255) / 256, 1, 1, 256, 1, 1, 0,
                      stream, convert_arguments.data(), nullptr) != CUDA_SUCCESS) {
     return false;
   }
   const float alpha = 1.0F, beta = 0.0F;
-  if (cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, 24, tokens, 20480,
+  if (tokens == 1 && instance.mhc_scratch != 0) {
+    if (mirage_v41_mhc_dot(reinterpret_cast<const float*>(function_weight),
+                           reinterpret_cast<const float*>(flat),
+                           reinterpret_cast<float*>(instance.mhc_scratch),
+                           reinterpret_cast<float*>(mixes),
+                           reinterpret_cast<unsigned*>(instance.mhc_scratch + mhc_counter_offset),
+                           reinterpret_cast<cudaStream_t>(stream)) != cudaSuccess)
+      return false;
+  } else if (cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, 24, tokens, 20480,
                    &alpha, reinterpret_cast<const void*>(function_weight),
                    CUDA_R_32F, 20480,
                    reinterpret_cast<const void*>(flat), CUDA_R_32F, 20480,
@@ -1230,7 +1894,7 @@ bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
                                    tokens == 2 ? 256U : 512U;
   const unsigned int scale_height = tokens == 16 ? 16U :
                                     tokens == 2 ? 2U : 1U;
-  if (cuLaunchKernel(scale_function, tokens, 1, 1,
+  if (launch_kernel(scale_function, tokens, 1, 1,
                      scale_width, scale_height,
                      1, 0, stream,
                      scale_arguments.data(), nullptr) != CUDA_SUCCESS) {
@@ -1244,7 +1908,7 @@ bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
   }
   std::array<void*, 7> split_arguments{&comb, &base, &scale, &mixes,
                                        &post, &pre, &tokens};
-  return cuLaunchKernel(instance.mhc, tokens, 1, 1, 64, 1, 1, 96, stream,
+  return launch_kernel(instance.mhc, tokens, 1, 1, 64, 1, 1, 96, stream,
                         split_arguments.data(), nullptr) == CUDA_SUCCESS;
 }
 
@@ -1252,7 +1916,7 @@ bool launch_hc_pre(CUfunction function, CUdeviceptr hidden, CUdeviceptr pre,
                    CUdeviceptr output, CUstream stream,
                    int tokens = 1) noexcept {
   std::array<void*, 3> arguments{&hidden, &pre, &output};
-  return cuLaunchKernel(function, 20, tokens, 1, 256, 1, 1, 0, stream,
+  return launch_kernel(function, 20, tokens, 1, 256, 1, 1, 0, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
 }
 
@@ -1278,7 +1942,7 @@ bool launch_rmsnorm(ResidentInstance& instance, CUdeviceptr input,
     height = 2;
     grid = 1;
   }
-  return cuLaunchKernel(function, grid, 1, 1, width, height, 1, 0, stream,
+  return launch_kernel(function, grid, 1, 1, width, height, 1, 0, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
 }
 
@@ -1337,7 +2001,7 @@ bool launch_rope(CUfunction function, CUdeviceptr values, CUdeviceptr frequencie
   int direction = inverse ? 1 : 0;
   std::array<void*, 5> arguments{
       &values, &frequencies, &position, &heads, &direction};
-  return cuLaunchKernel(function, (heads * 32 + 255) / 256, 1, 1,
+  return launch_kernel(function, (heads * 32 + 255) / 256, 1, 1,
                         256, 1, 1, 0, stream, arguments.data(), nullptr) ==
          CUDA_SUCCESS;
 }
@@ -1346,7 +2010,7 @@ bool launch_base_rope(CUfunction function, CUdeviceptr values, int position,
                       int heads, bool inverse, CUstream stream) noexcept {
   int direction = inverse ? 1 : 0;
   std::array<void*, 4> arguments{&values, &position, &heads, &direction};
-  return cuLaunchKernel(function, (heads + 7) / 8, 1, 1, 256, 1, 1, 0,
+  return launch_kernel(function, (heads + 7) / 8, 1, 1, 256, 1, 1, 0,
                         stream, arguments.data(), nullptr) == CUDA_SUCCESS;
 }
 
@@ -1354,7 +2018,7 @@ bool launch_compressor_pool(CUfunction function, CUdeviceptr kv,
                             CUdeviceptr score, CUdeviceptr weight,
                             CUdeviceptr output, CUstream stream) noexcept {
   std::array<void*, 4> arguments{&kv, &score, &weight, &output};
-  return cuLaunchKernel(function, 1, 1, 1, 256, 1, 1, 0, stream,
+  return launch_kernel(function, 1, 1, 1, 256, 1, 1, 0, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
 }
 
@@ -1362,7 +2026,7 @@ bool launch_full_topk(CUfunction function, int position, int compressed_count,
                       CUdeviceptr output, CUstream stream) noexcept {
   std::array<void*, 3> arguments{&position, &compressed_count, &output};
   const int count = (position == 0 ? 1 : 128) + compressed_count;
-  return cuLaunchKernel(function, (count + 255) / 256, 1, 1, 256, 1, 1, 0, stream,
+  return launch_kernel(function, (count + 255) / 256, 1, 1, 256, 1, 1, 0, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
 }
 
@@ -1371,7 +2035,7 @@ bool launch_c16_topk(CUfunction function, int query_start, int window_count,
                      CUstream stream) noexcept {
   std::array<void*, 5> arguments{&query_start, &window_count,
                                  &compressed_count, &ratio, &output};
-  return cuLaunchKernel(function, 16, 1, 1, 256, 1, 1, 0, stream,
+  return launch_kernel(function, 16, 1, 1, 256, 1, 1, 0, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
 }
 
@@ -1380,7 +2044,7 @@ bool launch_c16_candidate_mask(CUfunction function, int query_start, int ratio,
                                CUstream stream) noexcept {
   std::array<void*, 4> arguments{&query_start, &ratio, &state_rows, &output};
   return state_rows > 0 &&
-         cuLaunchKernel(function,
+         launch_kernel(function,
                         (static_cast<unsigned int>(state_rows) + 255U) / 256U,
                         16, 1, 256, 1, 1, 0, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
@@ -1404,7 +2068,7 @@ bool launch_index_rope(CUfunction function, CUdeviceptr values,
                        CUdeviceptr frequencies, int position,
                        int heads, CUstream stream) noexcept {
   std::array<void*, 4> arguments{&values, &frequencies, &position, &heads};
-  return cuLaunchKernel(function, (heads * 32 + 255) / 256, 1, 1,
+  return launch_kernel(function, (heads * 32 + 255) / 256, 1, 1,
                         256, 1, 1, 0, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
 }
@@ -1416,7 +2080,7 @@ bool launch_csa2(CUfunction function, CUdeviceptr query, CUdeviceptr kv,
   int batch = 1;
   std::array<void*, 9> arguments{&sink, &kv, &output, &query, &topk,
                                  &batch, &queries, &kv_tokens, &topk_count};
-  return cuLaunchKernel(function, queries, 1, 1, 256, 1, 1, 86016, stream,
+  return launch_kernel(function, queries, 1, 1, 256, 1, 1, 86016, stream,
                         arguments.data(), nullptr) == CUDA_SUCCESS;
 }
 
@@ -1439,17 +2103,33 @@ bool launch_engram_math(ResidentInstance& instance, CUdeviceptr input,
   CUdeviceptr gates = cursor.take(tokens * 4 * sizeof(float));
   if (embed == 0 || input_fp8 == 0 || input_scale == 0 || kv == 0 ||
       gates == 0) return false;
+  // TP2 (official ParallelEngramEmbedding): rank 0 holds every row (P1),
+  // rank 1 contributes the masked +0 rows, and the BF16 all-reduce returns
+  // value + 0 (-0 -> +0) on both ranks before the replicated gate math.
   std::array<void*, 3> dequant_arguments{&row_weight, &row_scale, &embed};
-  if (cuLaunchKernel(instance.engram_dequant, 24, tokens, 1, 256, 1, 1, 0,
-                     stream, dequant_arguments.data(), nullptr) != CUDA_SUCCESS ||
-      !launch_quant(instance.engram_quant, embed, input_fp8, input_scale, 192,
+  if (instance.tp2 && instance.rank != 0) {
+    if (cuMemsetD16Async(embed, 0, static_cast<std::size_t>(tokens) * 6144, stream) !=
+        CUDA_SUCCESS) return false;
+  } else if (launch_kernel(instance.engram_dequant, 24, tokens, 1, 256, 1, 1, 0,
+                            stream, dequant_arguments.data(), nullptr) != CUDA_SUCCESS) {
+    return false;
+  }
+  if (instance.tp2 &&
+      !instance.activation.all_reduce_bf16(instance.activation.tensor_parallel_opaque,
+                                           reinterpret_cast<const void*>(embed),
+                                           reinterpret_cast<void*>(embed),
+                                           static_cast<std::size_t>(tokens) * 6144,
+                                           stream)) {
+    return false;
+  }
+  if (!launch_quant(instance.engram_quant, embed, input_fp8, input_scale, 192,
                     stream, tokens) ||
-      !launch_gemm(instance.engram_wkv, input_fp8, wkv_weight, kv, input_scale,
-                   wkv_scale, 200, 10240, stream, tokens)) {
+      !launch_fp8_gemm(instance, instance.engram_wkv, input_fp8, wkv_weight, kv,
+                       input_scale, wkv_scale, 200, 6144, stream, tokens)) {
     return false;
   }
   std::array<void*, 6> gate_arguments{&input, &kv, &q, &k, &gates, &output};
-  if (cuLaunchKernel(instance.engram_gate, 4 * tokens, 1, 1,
+  if (launch_kernel(instance.engram_gate, 4 * tokens, 1, 1,
                      tokens == 16 ? 32U : 128U, 1, 1, 0,
                      stream, gate_arguments.data(), nullptr) != CUDA_SUCCESS) {
     return false;
@@ -1462,6 +2142,389 @@ bool launch_engram_math(ResidentInstance& instance, CUdeviceptr input,
           cuMemcpyDtoHAsync(kv_trace, kv,
                             tokens * 25'600 * sizeof(std::uint16_t), stream) ==
               CUDA_SUCCESS);
+}
+
+// ---- Rank-local TP2 decode (design D1; one token per launch) ---------------
+// Each function is the central C1 path restricted to this rank's halves plus
+// the official collective, so both ranks reproduce the central arithmetic.
+// `local` distinguishes the rank-local Plan (one half per split tensor) from a
+// central Plan executed rank-locally (each rank reads its own half).
+
+constexpr auto tp2_invalid = static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
+constexpr auto tp2_failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+constexpr auto tp2_success = static_cast<std::int32_t>(KernelStatusV1::success);
+
+// Rank 0: this step's tokens into the Engram row service (engram.hash node).
+// The look-back is always the session's own: the compressed ids of the (up
+// to) three previous positions in state.engram.token_cache (the active slot's
+// after a slot switch, the kept history's after a rollback). The service then
+// appends when its sequence agrees and restarts otherwise; an empty context
+// would let it reuse the tokens it retained, which may belong to another slot,
+// session or the history before a rollback.
+bool submit_engram_rows(ResidentInstance& instance, std::uint64_t position,
+                        std::span<const std::int64_t> tokens, CUdeviceptr token_cache,
+                        CUstream stream) noexcept {
+  try {
+    auto& rows = *instance.activation.engram_rows;
+    std::array<std::int32_t, max_tokens> ids{};
+    if (tokens.size() > ids.size()) return false;
+    for (std::size_t index = 0; index < tokens.size(); ++index)
+      ids[index] = static_cast<std::int32_t>(tokens[index]);
+    const std::span<const std::int32_t> step(ids.data(), tokens.size());
+    if (position == 0) return rows.submit(0, {}, step);
+    const auto back = std::min<std::uint64_t>(position, 3);
+    std::array<std::int64_t, 3> context{};
+    return cuMemcpyDtoHAsync(context.data(),
+                             token_cache + (position - back) * sizeof(std::int64_t),
+                             back * sizeof(std::int64_t), stream) == CUDA_SUCCESS &&
+           cuStreamSynchronize(stream) == CUDA_SUCCESS &&
+           rows.submit_compressed(position, std::span(context.data(), back), step);
+  } catch (...) {
+    return false;
+  }
+}
+
+// Rank 0: one Engram node's rows from the row service (blocks only while they
+// are still being read) into the staging the direct reads used to fill, then
+// the admitted dequant / all-reduce / gate math. Rank 1 adds its +0 share in
+// launch_engram_math without a row store.
+bool fill_engram_rows(ResidentInstance& instance, const ResidentLaunchV1& request,
+                      int table_index, CUstream stream) noexcept {
+  auto* const host = static_cast<unsigned char*>(instance.engram_host);
+  auto* const scales = host + max_tokens * engram_weight_bytes;
+  const auto table = static_cast<std::size_t>(table_index);
+  const CUdeviceptr rows =
+      instance.engram_rows_device + table * max_tokens * (engram_weight_bytes + engram_scale_bytes);
+  const auto operand = [&](std::size_t index) {
+    return reinterpret_cast<CUdeviceptr>(request.resident_operands[index]);
+  };
+  try {
+    if (!instance.activation.engram_rows->fill(table, request.position, request.tokens,
+                                               reinterpret_cast<std::byte*>(host),
+                                               reinterpret_cast<std::byte*>(scales)))
+      return false;
+  } catch (...) {
+    return false;
+  }
+  // The host staging is reused by the next node: complete before returning.
+  return cuMemcpyHtoDAsync(rows, host, request.tokens * engram_weight_bytes, stream) ==
+             CUDA_SUCCESS &&
+         cuMemcpyHtoDAsync(rows + max_tokens * engram_weight_bytes, scales,
+                           request.tokens * engram_scale_bytes, stream) == CUDA_SUCCESS &&
+         launch_engram_math(instance, reinterpret_cast<CUdeviceptr>(request.inputs[0]),
+                            reinterpret_cast<CUdeviceptr>(request.outputs[0]), rows,
+                            rows + max_tokens * engram_weight_bytes, operand(0), operand(1),
+                            operand(2), operand(3), request.workspace, stream, nullptr,
+                            nullptr, static_cast<int>(request.tokens)) &&
+         cuStreamSynchronize(stream) == CUDA_SUCCESS;
+}
+
+// ParallelEmbedding: this rank's vocab rows (other tokens +0), then the BF16
+// all-reduce of the four HC copies (value + 0, as the official sum).
+std::int32_t launch_embedding_tp2(ResidentInstance& instance,
+                                  const ResidentLaunchV1& request,
+                                  CUstream stream) noexcept {
+  const std::lock_guard lock(instance.submission);
+  std::int64_t token{};
+  CUdeviceptr input = reinterpret_cast<CUdeviceptr>(request.inputs[0]);
+  if (cuMemcpyDtoHAsync(&token, input, sizeof(token), stream) != CUDA_SUCCESS ||
+      cuStreamSynchronize(stream) != CUDA_SUCCESS || token < 0 || token >= 129280) {
+    return tp2_invalid;
+  }
+  long long begin = static_cast<long long>(instance.rank * tp2_vocab_half);
+  long long count = static_cast<long long>(tp2_vocab_half);
+  CUdeviceptr weight = reinterpret_cast<CUdeviceptr>(request.resident_operands[0]);
+  CUdeviceptr hidden_output = reinterpret_cast<CUdeviceptr>(request.outputs[0]);
+  CUdeviceptr pre_output = reinterpret_cast<CUdeviceptr>(request.outputs[1]);
+  std::array<void*, 6> arguments{&input, &weight, &begin, &count, &hidden_output,
+                                 &pre_output};
+  const auto& activation = instance.activation;
+  return launch_kernel(instance.tp2_embedding, 80, 1, 1, 256, 1, 1, 0, stream,
+                        arguments.data(), nullptr) == CUDA_SUCCESS &&
+                 activation.all_reduce_bf16(activation.tensor_parallel_opaque,
+                                            reinterpret_cast<const void*>(hidden_output),
+                                            reinterpret_cast<void*>(hidden_output),
+                                            4 * hidden, stream)
+             ? tp2_success
+             : tp2_failure;
+}
+
+// ParallelHead: FP32 logits of this rank's vocab half written in place at
+// rank * 64640 of the [1, 129280] output, then the FP32 all-gather. Each row
+// equals the central LM head's cuBLAS call (cublasGemmEx(T, N, rows, 1, 5120,
+// FP32 W, FP32 x, COMPUTE_32F_PEDANTIC); rows are independent): the gemvx twin
+// on the checkpoint's BF16 rows (their FP32 widening) and the BF16 final norm.
+std::int32_t launch_lm_head_tp2(ResidentInstance& instance, const ResidentLaunchV1& request,
+                                CUstream stream) noexcept {
+  const std::lock_guard lock(instance.submission);
+  const std::size_t begin = instance.rank * tp2_vocab_half;
+  auto* logits = static_cast<float*>(request.outputs[0]);
+  const bool launched =
+      mirage_v41_lm_head_bf16(request.inputs[0], request.resident_operands[0], logits + begin,
+                              static_cast<int>(tp2_vocab_half), static_cast<int>(hidden),
+                              reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess;
+  const auto& activation = instance.activation;
+  return launched &&
+                 activation.all_gather_fp32(activation.tensor_parallel_opaque,
+                                            logits + begin, logits, tp2_vocab_half, stream)
+             ? tp2_success
+             : tp2_failure;
+}
+
+// One rank's attention: replicated mHC, projections, KV, compressor rows and
+// index keys as the central C1 path; this rank's 32 heads, 4 wo_a groups and
+// wo_b rows. The Indexer, top-k, attention list and sparse attention of every
+// position are V4's decode-layer helper (decode_layer_v41.h) around the
+// official BF16 all-reduce of this rank's Indexer partial scores; then the
+// BF16 all-reduce of the wo_b partials.
+std::int32_t launch_attention_tp2(ResidentInstance& instance,
+                                  const ResidentLaunchV1& request,
+                                  CUstream stream) noexcept {
+  const auto* descriptor = request.descriptor;
+  const char* kernel = descriptor->kernel_id;
+  const bool full = same(kernel, tp2_full_attention_id);
+  const bool reuse = same(kernel, tp2_reuse_attention_id);
+  const bool reindex = same(kernel, tp2_reindex_attention_id);
+  const bool sparse = full || reuse || reindex;
+  // Index sources (layers 2/8/14/20 and 24/28/32/36).
+  const bool index_source = full || reindex;
+  if (!sparse && !same(kernel, tp2_window_attention_id)) return tp2_invalid;
+  const int layer = attention_layer(*descriptor);
+  const bool ratio1 = sparse && layer >= 20;
+  const bool ratio1_full = full && ratio1;
+  const std::uint64_t position = request.position;
+  if (layer < 0 || position >= instance.max_positions ||
+      position > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+    return tp2_invalid;
+  const int pos = static_cast<int>(position);
+  // An index source scores only when it selects: c = min((p + 1) / ratio, rows)
+  // > 512 visible compressed rows (below, top-k takes every row).
+  const bool scoring = index_source &&
+                       std::min<std::uint64_t>((position + 1) / (ratio1 ? 1U : 2U),
+                                               instance.max_positions / (ratio1 ? 1U : 2U)) >
+                           512;
+  const auto at = attention_operands(full, ratio1_full, reindex);
+  const auto operand = [&](std::size_t index) {
+    return reinterpret_cast<CUdeviceptr>(request.resident_operands[index]);
+  };
+  const auto state = [&](std::size_t index) {
+    return reinterpret_cast<CUdeviceptr>(request.mutable_state[index]);
+  };
+  const auto& activation = instance.activation;
+  const std::lock_guard lock(instance.submission);
+  if (!configure_blas(instance, stream, request.workspace)) return tp2_failure;
+  const auto base = reinterpret_cast<std::uintptr_t>(request.workspace);
+  WorkspaceCursor cursor{
+      base + blas_workspace_for(static_cast<std::int64_t>(instance.token_capacity)),
+      base + descriptor->workspace_bytes};
+  const CUdeviceptr flat = cursor.take(20480 * 4);
+  const CUdeviceptr mixes = cursor.take(24 * 4);
+  const CUdeviceptr post = cursor.take(4 * 4);
+  const CUdeviceptr comb = cursor.take(4 * 4 * 4);
+  const CUdeviceptr attention_input = cursor.take(hidden * 2);
+  const CUdeviceptr attention_norm = cursor.take(hidden * 2);
+  const CUdeviceptr input_fp8 = cursor.take(hidden);
+  const CUdeviceptr input_scale = cursor.take(160);
+  const CUdeviceptr q_a = cursor.take(1280 * 2);
+  const CUdeviceptr q_norm = cursor.take(1280 * 2);
+  const CUdeviceptr q_fp8 = cursor.take(1280);
+  const CUdeviceptr q_scale = cursor.take(40);
+  const CUdeviceptr q = cursor.take(16384 * 2);
+  const CUdeviceptr attended = cursor.take(16384 * 2);
+  const CUdeviceptr o_lora = cursor.take(4096 * 2);
+  const CUdeviceptr o_fp8 = cursor.take(4096);
+  const CUdeviceptr o_scale = cursor.take(128);
+  const CUdeviceptr partial = cursor.take(hidden * 2);
+  const CUdeviceptr kv_scale = cursor.take(16);
+  const CUdeviceptr compressor_input = full ? cursor.take(hidden * 4) : 0;
+  const CUdeviceptr compressed_scale = full ? cursor.take(32) : 0;
+  const CUdeviceptr index_scale = full ? cursor.take(4) : 0;
+  const CUdeviceptr index_query = scoring ? cursor.take(2048 * 2) : 0;
+  const CUdeviceptr index_query_scale = scoring ? cursor.take(16 * 4) : 0;
+  const CUdeviceptr index_weights = scoring ? cursor.take(16 * 2) : 0;
+  const CUdeviceptr decode_workspace = cursor.take(instance.decode_workspace_bytes);
+  bool ok = flat != 0 && mixes != 0 && post != 0 && comb != 0 && attention_input != 0 &&
+            attention_norm != 0 && input_fp8 != 0 && input_scale != 0 && q_a != 0 &&
+            q_norm != 0 && q_fp8 != 0 && q_scale != 0 && q != 0 && attended != 0 &&
+            o_lora != 0 && o_fp8 != 0 && o_scale != 0 && partial != 0 && kv_scale != 0 &&
+            (!full || (compressor_input != 0 && compressed_scale != 0 && index_scale != 0)) &&
+            (!scoring || (index_query != 0 && index_query_scale != 0 && index_weights != 0)) &&
+            decode_workspace != 0;
+  const CUdeviceptr hidden_input = reinterpret_cast<CUdeviceptr>(request.inputs[0]);
+  const CUdeviceptr previous_pre = reinterpret_cast<CUdeviceptr>(request.inputs[1]);
+  const CUdeviceptr attention_hidden = reinterpret_cast<CUdeviceptr>(request.outputs[0]);
+  const CUdeviceptr attention_pre = reinterpret_cast<CUdeviceptr>(request.outputs[1]);
+  const CUdeviceptr window_state = state(0);
+  const CUdeviceptr kv_slot = window_state + position % 128 * 512 * 2;
+  ok = ok &&
+       launch_mhc(instance, hidden_input, operand(0), operand(1), operand(2), flat, mixes,
+                  attention_pre, post, comb, stream) &&
+       launch_hc_pre(instance.hc_pre, hidden_input, previous_pre, attention_input, stream) &&
+       launch_rmsnorm(instance, attention_input, operand(3), attention_norm, hidden, stream) &&
+       launch_act_quant(instance.quant_hidden, attention_norm, input_fp8, input_scale, 160,
+                    stream) &&
+       launch_fp8_gemm(instance, instance.q_a, input_fp8, operand(4), q_a, input_scale,
+                       operand(5), 10, hidden, stream) &&
+       launch_rmsnorm(instance, q_a, operand(6), q_norm, 1280, stream) &&
+       launch_act_quant(instance.quant_q_lora, q_norm, q_fp8, q_scale, 40, stream) &&
+       launch_fp8_gemm(instance, instance.q_b, q_fp8, operand(at.wq_b), q, q_scale,
+                       operand(at.wq_b_scale), 128, 1280, stream) &&
+       launch_fp8_gemm(instance, instance.kv, input_fp8, operand(at.wkv), kv_slot,
+                       input_scale, operand(at.wkv_scale), 4, hidden, stream) &&
+       launch_rmsnorm(instance, kv_slot, operand(at.kv_norm), kv_slot, 512, stream) &&
+       (sparse ? launch_rope(instance.rope, q, operand(at.rope), pos, 32, false, stream)
+               : launch_base_rope(instance.base_rope, q, pos, 32, false, stream)) &&
+       (sparse ? launch_rope(instance.rope, kv_slot, operand(at.rope), pos, 1, false, stream)
+               : launch_base_rope(instance.base_rope, kv_slot, pos, 1, false, stream)) &&
+       launch_act_quant(instance.quant_kv_inplace, kv_slot, kv_slot, kv_scale, 16, stream);
+  // A scoring index source: this rank's 16 index heads (after the index RoPE
+  // and the FP4 simulation) and the raw weights_proj output (2^-6 is applied
+  // by the helper). The Plan holds both ranks' heads (S5): rank r's half is
+  // the contiguous slice of wq_b rows [2048r, 2048r + 2048), scale rows
+  // [64r, 64r + 64) and weights_proj rows [16r, 16r + 16).
+  if (ok && scoring) {
+    const CUdeviceptr half = instance.rank;
+    ok = launch_fp8_gemm(instance, instance.index_q, q_fp8,
+                         operand(at.index_wq_b) + half * 2048 * 1280, index_query, q_scale,
+                         operand(at.index_wq_b_scale) + half * 64 * 40, 16, 1280, stream) &&
+         launch_index_rope(instance.index_rope, index_query, operand(at.rope), pos, 16, stream) &&
+         launch_quant(instance.quant_index_k_inplace, index_query, index_query,
+                      index_query_scale, 4, stream, 16) &&
+         launch_bf16_gemv(instance, attention_norm,
+                          operand(at.weights_proj) + half * 16 * hidden * 2, index_weights, 16,
+                          hidden);
+  }
+  // kv sources: the compressed KV row and index-K row of a completed group
+  // (ratio 1: every position; ratio 2: odd positions, from the tails).
+  if (ok && ratio1_full) {
+    const CUdeviceptr compressed_state = state(1);
+    const CUdeviceptr index_state = state(2);
+    const CUdeviceptr compressed_row = compressed_state + position * 512 * 2;
+    const CUdeviceptr index_row = index_state + position * 128 * 2;
+    ok = ok &&
+         launch_bf16_gemv(instance, attention_norm, operand(at.compressor_wkv),
+                          compressed_row, 512, hidden) &&
+         launch_rmsnorm(instance, compressed_row, operand(at.compressor_norm),
+                        compressed_row, 512, stream) &&
+         launch_bf16_gemv(instance, compressed_row, operand(at.indexer_wk), index_row,
+                          128, 512) &&
+         launch_rmsnorm(instance, index_row, operand(at.indexer_k_norm), index_row, 128,
+                        stream) &&
+         launch_index_rope(instance.index_rope, index_row, operand(at.rope), pos, 1,
+                           stream) &&
+         launch_quant(instance.quant_index_k_inplace, index_row, index_row, index_scale,
+                      4, stream) &&
+         launch_rope(instance.rope, compressed_row, operand(at.rope), pos, 1, false,
+                     stream) &&
+         launch_quant(instance.quant_compressed_kv_inplace, compressed_row,
+                      compressed_row, compressed_scale, 32, stream);
+  } else if (ok && full) {
+    const CUdeviceptr compressed_state = state(1);
+    const CUdeviceptr index_state = state(2);
+    const CUdeviceptr compressor_kv = state(3);
+    const CUdeviceptr compressor_score = state(4);
+    CUdeviceptr compressor_source = attention_norm;
+    CUdeviceptr compressor_target = compressor_input;
+    int elements = static_cast<int>(hidden);
+    const int tail_slot = pos % 2;
+    std::array<void*, 3> convert_arguments{&compressor_source, &compressor_target,
+                                           &elements};
+    ok = launch_kernel(instance.bf16_to_fp32, 20, 1, 1, 256, 1, 1, 0, stream,
+                        convert_arguments.data(), nullptr) == CUDA_SUCCESS &&
+         launch_fp32_gemv(instance, compressor_input, operand(at.compressor_wkv),
+                          compressor_kv + static_cast<CUdeviceptr>(tail_slot) * 512 * 4,
+                          512, hidden) &&
+         launch_fp32_gemv(instance, compressor_input, operand(at.compressor_wgate),
+                          compressor_score +
+                              static_cast<CUdeviceptr>(tail_slot) * 512 * 4,
+                          512, hidden);
+    if (ok && pos % 2 == 1) {
+      const int rope_position = pos - 1;
+      const CUdeviceptr compressed_row =
+          compressed_state + static_cast<CUdeviceptr>(pos / 2) * 512 * 2;
+      const CUdeviceptr index_row =
+          index_state + static_cast<CUdeviceptr>(pos / 2) * 128 * 2;
+      ok = launch_compressor_pool(instance.compressor_pool_norm, compressor_kv,
+                                  compressor_score, operand(at.compressor_norm),
+                                  compressed_row, stream) &&
+           launch_bf16_gemv(instance, compressed_row, operand(at.indexer_wk), index_row,
+                            128, 512) &&
+           launch_rmsnorm(instance, index_row, operand(at.indexer_k_norm), index_row,
+                          128, stream) &&
+           launch_index_rope(instance.index_rope, index_row, operand(at.rope),
+                             rope_position, 1, stream) &&
+           launch_quant(instance.quant_index_k_inplace, index_row, index_row,
+                        index_scale, 4, stream) &&
+           launch_rope(instance.rope, compressed_row, operand(at.rope), rope_position,
+                       1, false, stream) &&
+           launch_quant(instance.quant_compressed_kv_inplace, compressed_row,
+                        compressed_row, compressed_scale, 32, stream);
+    }
+  }
+  // One layer's official decode step: this rank's Indexer partial scores, the
+  // BF16 all-reduce (count 0 while every compressed row is selected), then
+  // candidates (layer 20), top-k, the attention list and the CSA2 twin.
+  if (ok) {
+    MirageV41DecodeLayer step{};
+    step.layer = layer;
+    step.position = static_cast<long long>(position);
+    step.max_positions = static_cast<long long>(instance.max_positions);
+    step.window_kv = reinterpret_cast<const void*>(window_state);
+    step.compressed_kv = sparse ? reinterpret_cast<const void*>(state(1)) : nullptr;
+    step.index_k = full ? reinterpret_cast<const void*>(state(2))
+                 : reindex ? reinterpret_cast<const void*>(state(3))
+                           : nullptr;
+    step.index_q = scoring ? reinterpret_cast<const void*>(index_query) : nullptr;
+    step.index_weights = scoring ? reinterpret_cast<const void*>(index_weights) : nullptr;
+    step.topk = full ? reinterpret_cast<void*>(state(ratio1_full ? 3 : 5))
+              : sparse ? reinterpret_cast<void*>(state(2))
+                       : nullptr;
+    step.candidates = ratio1_full || reindex ? reinterpret_cast<void*>(state(4)) : nullptr;
+    step.q = reinterpret_cast<const void*>(q);
+    step.sink = reinterpret_cast<const void*>(operand(at.sink));
+    step.out = reinterpret_cast<void*>(attended);
+    step.workspace = reinterpret_cast<void*>(decode_workspace);
+    step.workspace_bytes = instance.decode_workspace_bytes;
+    void* scores{};
+    long long count{};
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    ok = mirage_v41_decode_layer_scores(&step, &scores, &count, cuda_stream) == cudaSuccess &&
+         (count == 0 ||
+          activation.all_reduce_bf16(activation.tensor_parallel_opaque, scores, scores,
+                                     static_cast<std::size_t>(count), stream)) &&
+         mirage_v41_decode_layer_attend(&step, cuda_stream) == cudaSuccess;
+  }
+  ok = ok &&
+       (sparse ? launch_rope(instance.rope, attended, operand(at.rope), pos, 32, true, stream)
+               : launch_base_rope(instance.base_rope, attended, pos, 32, true, stream)) &&
+       mirage_v41_wo_a_fp8(reinterpret_cast<const void*>(attended),
+                           reinterpret_cast<const void*>(operand(at.wo_a)),
+                           reinterpret_cast<const void*>(operand(at.wo_a_scale)),
+                           reinterpret_cast<void*>(o_lora),
+                           reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess &&
+       launch_act_quant(instance.quant_o_lora, o_lora, o_fp8, o_scale, 128, stream) &&
+       launch_fp8_gemm(instance, instance.wo_b, o_fp8, operand(at.wo_b), partial, o_scale,
+                       operand(at.wo_b_scale), 40, 4096, stream);
+  // wo_b is row-split: the official FP32 all-reduce of the two BF16 partials,
+  // then BF16. Two ranks make that one rounding of the exact sum (24 >= 2 * 8
+  // + 2 bits), i.e. exactly NCCL's BF16 sum and the central sum_bf16_pair.
+  CUdeviceptr attention_output = attention_input;
+  ok = ok && activation.all_reduce_bf16(activation.tensor_parallel_opaque,
+                                        reinterpret_cast<const void*>(partial),
+                                        reinterpret_cast<void*>(attention_output), hidden,
+                                        stream);
+  if (ok) {
+    CUdeviceptr residual_argument = hidden_input;
+    CUdeviceptr post_argument = post;
+    CUdeviceptr comb_argument = comb;
+    CUdeviceptr output_argument = attention_hidden;
+    std::array<void*, 5> post_arguments{&attention_output, &residual_argument,
+                                        &post_argument, &comb_argument, &output_argument};
+    ok = launch_kernel(instance.hc_post, 80, 1, 1, 256, 1, 1, 0, stream,
+                        post_arguments.data(), nullptr) == CUDA_SUCCESS;
+  }
+  ok = release_blas(instance) && ok;
+  return ok ? tp2_success : tp2_failure;
 }
 
 std::int32_t launch_resident(void* opaque,
@@ -1481,6 +2544,17 @@ std::int32_t launch_resident(void* opaque,
   const auto stream = static_cast<CUstream>(request->stream);
   const auto op = operation(*request->descriptor);
   const int tokens = static_cast<int>(request->tokens);
+  if (instance->tp2) {
+    // Rank-local execution: one token per launch; the ops without a split
+    // (Engram hash, FFN, final norm, greedy) run replicated below.
+    if (tokens != 1) return invalid;
+    if (op == ResidentOperation::embedding)
+      return launch_embedding_tp2(*instance, *request, stream);
+    if (op == ResidentOperation::attention)
+      return launch_attention_tp2(*instance, *request, stream);
+    if (op == ResidentOperation::lm_head)
+      return launch_lm_head_tp2(*instance, *request, stream);
+  }
   if (op == ResidentOperation::embedding) {
     const std::lock_guard lock(instance->submission);
     std::array<std::int64_t, max_tokens> token_ids{};
@@ -1502,7 +2576,7 @@ std::int32_t launch_resident(void* opaque,
         reinterpret_cast<CUdeviceptr>(request->outputs[1]);
     std::array<void*, 4> arguments{
         &input, &weight, &hidden_output, &pre_output};
-    return cuLaunchKernel(instance->embedding, 80, tokens, 1, 256, 1, 1, 0,
+    return launch_kernel(instance->embedding, 80, tokens, 1, 256, 1, 1, 0,
                           stream, arguments.data(), nullptr) == CUDA_SUCCESS
                ? static_cast<std::int32_t>(KernelStatusV1::success)
                : failure;
@@ -1549,9 +2623,21 @@ std::int32_t launch_resident(void* opaque,
     std::array<void*, 8> hash_arguments{
         &cache, &primes, &offsets, &multipliers, &pad, &start, &count, &hashes};
     if (cuMemsetD8Async(mask, 1, request->tokens, stream) != CUDA_SUCCESS ||
-        cuLaunchKernel(instance->engram_update_cache, 1, 1, 1, 32, 1, 1, 0,
-                       stream, update_arguments.data(), nullptr) != CUDA_SUCCESS ||
-        cuLaunchKernel(instance->engram_hash, tokens, 2, 1, 32, 1, 1, 0,
+        launch_kernel(instance->engram_update_cache, 1, 1, 1, 32, 1, 1, 0,
+                       stream, update_arguments.data(), nullptr) != CUDA_SUCCESS) {
+      return failure;
+    }
+    if (instance->tp2) {
+      // No GPU hash in TP2: rank 0's Engram row service hashes on the CPU and
+      // starts this step's row reads now (they overlap layer 0); both ranks
+      // keep state.engram.token_cache (above), the look-back store.
+      return instance->rank != 0 ||
+                     submit_engram_rows(*instance, request->position,
+                                        {token_ids, request->tokens}, cache, stream)
+                 ? static_cast<std::int32_t>(KernelStatusV1::success)
+                 : failure;
+    }
+    if (launch_kernel(instance->engram_hash, tokens, 2, 1, 32, 1, 1, 0,
                        stream, hash_arguments.data(), nullptr) != CUDA_SUCCESS) {
       return failure;
     }
@@ -1579,6 +2665,26 @@ std::int32_t launch_resident(void* opaque,
   if (op == ResidentOperation::streamed_engram) {
     const int table_index = engram_table_index(*request->descriptor);
     if (table_index < 0) return invalid;
+    const auto operand_at = [&](std::size_t index) {
+      return reinterpret_cast<CUdeviceptr>(request->resident_operands[index]);
+    };
+    if (instance->tp2 && instance->rank != 0) {
+      // No row store on this rank: its +0 share enters the all-reduce.
+      const std::lock_guard lock(instance->submission);
+      return launch_engram_math(
+                 *instance, reinterpret_cast<CUdeviceptr>(request->inputs[0]),
+                 reinterpret_cast<CUdeviceptr>(request->outputs[0]), 0, 0,
+                 operand_at(0), operand_at(1), operand_at(2), operand_at(3),
+                 request->workspace, stream, nullptr, nullptr, tokens)
+                 ? static_cast<std::int32_t>(KernelStatusV1::success)
+                 : failure;
+    }
+    if (instance->tp2) {
+      const std::lock_guard lock(instance->submission);
+      return fill_engram_rows(*instance, *request, table_index, stream)
+                 ? static_cast<std::int32_t>(KernelStatusV1::success)
+                 : failure;
+    }
     const auto& table = instance->activation.engram_tables[
         static_cast<std::size_t>(table_index)];
     const std::lock_guard lock(instance->submission);
@@ -1821,11 +2927,11 @@ std::int32_t launch_resident(void* opaque,
                  index_query_scale[rank] != 0 &&
                  index_weights[rank] != 0 && index_logits[rank] != 0;
       for (std::size_t rank = 0; scored && rank < 2; ++rank) {
-        scored = launch_gemm(instance->index_q, q_fp8,
-                             operand(query_base + rank * 2),
-                             index_query[rank], q_scale,
-                             operand(query_base + rank * 2 + 1),
-                             16, 10240, stream) &&
+        scored = launch_fp8_gemm(*instance, instance->index_q, q_fp8,
+                                 operand(query_base + rank * 2),
+                                 index_query[rank], q_scale,
+                                 operand(query_base + rank * 2 + 1),
+                                 16, 1280, stream) &&
                  launch_index_rope(instance->index_rope, index_query[rank],
                                    operand(rope_index),
                                    static_cast<int>(model_position), 16,
@@ -1838,7 +2944,7 @@ std::int32_t launch_resident(void* opaque,
                                    index_weights[rank], 16, hidden);
         std::array<void*, 1> scale_arguments{&index_weights[rank]};
         scored = scored &&
-                 cuLaunchKernel(instance->scale_index_weights, 1, 1, 1,
+                 launch_kernel(instance->scale_index_weights, 1, 1, 1,
                                 32, 1, 1, 0, stream,
                                 scale_arguments.data(), nullptr) == CUDA_SUCCESS;
       }
@@ -1858,7 +2964,7 @@ std::int32_t launch_resident(void* opaque,
             &index_logits[0], &index_logits[1], &index_weights[0],
             &index_weights[1], &score_argument, &width, &stride};
         scored = scored &&
-                 cuLaunchKernel(instance->reduce_index_scores,
+                 launch_kernel(instance->reduce_index_scores,
                                 (width + 255) / 256, 1, 1, 256, 1, 1,
                                 0, stream, reduce_arguments.data(), nullptr) ==
                      CUDA_SUCCESS;
@@ -1907,20 +3013,21 @@ std::int32_t launch_resident(void* opaque,
                        attention_input, stream, tokens) &&
          launch_rmsnorm(*instance, attention_input, operand(3),
                         attention_norm, hidden, stream, tokens) &&
-         launch_quant(instance->quant_hidden, attention_norm, input_fp8,
+         launch_act_quant(instance->quant_hidden, attention_norm, input_fp8,
                       input_scale, 160, stream, tokens) &&
-         launch_gemm(instance->q_a, input_fp8, operand(4), q_a, input_scale,
-                     operand(5), 10, 10240, stream, tokens) &&
+         launch_fp8_gemm(*instance, instance->q_a, input_fp8, operand(4), q_a,
+                         input_scale, operand(5), 10, hidden, stream, tokens) &&
          launch_rmsnorm(*instance, q_a, operand(6), q_norm, 1280,
                         stream, tokens) &&
-         launch_quant(instance->quant_q_lora, q_norm, q_fp8, q_scale, 40,
+         launch_act_quant(instance->quant_q_lora, q_norm, q_fp8, q_scale, 40,
                       stream, tokens) &&
-         launch_gemm(instance->q_b, q_fp8, operand(7), q[0], q_scale,
-                     operand(8), 128, 10240, stream, tokens) &&
-         launch_gemm(instance->q_b, q_fp8, operand(9), q[1], q_scale,
-                     operand(10), 128, 10240, stream, tokens) &&
-         launch_gemm(instance->kv, input_fp8, operand(11), kv_slot,
-                     input_scale, operand(12), 4, 10240, stream, tokens) &&
+         launch_fp8_gemm(*instance, instance->q_b, q_fp8, operand(7), q[0],
+                         q_scale, operand(8), 128, 1280, stream, tokens) &&
+         launch_fp8_gemm(*instance, instance->q_b, q_fp8, operand(9), q[1],
+                         q_scale, operand(10), 128, 1280, stream, tokens) &&
+         launch_fp8_gemm(*instance, instance->kv, input_fp8, operand(11),
+                         kv_slot, input_scale, operand(12), 4, hidden, stream,
+                         tokens) &&
          launch_rmsnorm(*instance, kv_slot, operand(13), kv_slot,
                         512, stream, tokens);
     if (ok) {
@@ -1958,7 +3065,7 @@ std::int32_t launch_resident(void* opaque,
         }
       }
     }
-    ok = ok && launch_quant(instance->quant_kv_inplace, kv_slot, kv_slot,
+    ok = ok && launch_act_quant(instance->quant_kv_inplace, kv_slot, kv_slot,
                             kv_scale, 16, stream, tokens);
     if (ok && c16) {
       // Aligned C16 never straddles a 128-row ring's physical end. Readers
@@ -2034,7 +3141,7 @@ std::int32_t launch_resident(void* opaque,
           std::array<void*, 3> convert_arguments{
               &source, &compressor_input, &elements};
           ok = compressor_kv_batch != 0 && compressor_score_batch != 0 &&
-               cuLaunchKernel(instance->bf16_to_fp32,
+               launch_kernel(instance->bf16_to_fp32,
                               (elements + 255) / 256, 1, 1, 256, 1, 1, 0,
                               stream, convert_arguments.data(), nullptr) ==
                    CUDA_SUCCESS &&
@@ -2184,7 +3291,7 @@ std::int32_t launch_resident(void* opaque,
           std::array<void*, 3> convert_arguments{
               &source, &compressor_input, &elements};
           ok = compressor_kv_batch != 0 && compressor_score_batch != 0 &&
-               cuLaunchKernel(instance->bf16_to_fp32,
+               launch_kernel(instance->bf16_to_fp32,
                               (elements + 255) / 256, 1, 1, 256, 1, 1, 0,
                               stream, convert_arguments.data(), nullptr) ==
                    CUDA_SUCCESS &&
@@ -2213,7 +3320,7 @@ std::int32_t launch_resident(void* opaque,
         CUdeviceptr topk_argument = topk;
         std::array<void*, 2> topk_arguments{&compressed_count, &topk_argument};
         ok = ok &&
-             cuLaunchKernel(instance->prefill2_topk, 2, 1, 1, 32, 1, 1, 0,
+             launch_kernel(instance->prefill2_topk, 2, 1, 1, 32, 1, 1, 0,
                             stream, topk_arguments.data(), nullptr) ==
                  CUDA_SUCCESS;
         if (ok && (full || reindex)) {
@@ -2240,7 +3347,7 @@ std::int32_t launch_resident(void* opaque,
       } else {
         CUdeviceptr topk_argument = topk;
         std::array<void*, 2> topk_arguments{&compressed_count, &topk_argument};
-        ok = cuLaunchKernel(instance->prefill2_topk, 2, 1, 1, 32, 1, 1, 0,
+        ok = launch_kernel(instance->prefill2_topk, 2, 1, 1, 32, 1, 1, 0,
                             stream, topk_arguments.data(), nullptr) ==
              CUDA_SUCCESS;
         attention_kv = window_state;
@@ -2296,7 +3403,7 @@ std::int32_t launch_resident(void* opaque,
           CUdeviceptr topk_argument = topk;
           std::array<void*, 2> topk_arguments{&score_argument, &topk_argument};
           ok = ok &&
-               cuLaunchKernel(instance->reindex_topk, 1, 1, 1, 1, 1, 1,
+               launch_kernel(instance->reindex_topk, 1, 1, 1, 1, 1, 1,
                               0, stream, topk_arguments.data(), nullptr) ==
                    CUDA_SUCCESS &&
                cuMemcpyDtoDAsync(index_topk,
@@ -2349,7 +3456,7 @@ std::int32_t launch_resident(void* opaque,
         CUdeviceptr topk_argument = topk;
         std::array<void*, 2> topk_arguments{&score_argument, &topk_argument};
         ok = ok &&
-             cuLaunchKernel(instance->reindex_topk, 1, 1, 1, 1, 1, 1,
+             launch_kernel(instance->reindex_topk, 1, 1, 1, 1, 1, 1,
                             0, stream, topk_arguments.data(), nullptr) ==
                  CUDA_SUCCESS &&
              cuMemcpyDtoDAsync(index_topk,
@@ -2380,7 +3487,7 @@ std::int32_t launch_resident(void* opaque,
           const int tail_slot = position % 2;
           std::array<void*, 3> convert_arguments{
               &compressor_source, &compressor_input, &elements};
-          ok = cuLaunchKernel(instance->bf16_to_fp32, 20, 1, 1, 256, 1, 1,
+          ok = launch_kernel(instance->bf16_to_fp32, 20, 1, 1, 256, 1, 1,
                               0, stream, convert_arguments.data(), nullptr) ==
                    CUDA_SUCCESS &&
                launch_fp32_gemv(*instance, compressor_input, operand(23),
@@ -2543,18 +3650,18 @@ std::int32_t launch_resident(void* opaque,
                  o_lora[rank], 4096 * sizeof(std::uint16_t), stream) ==
              CUDA_SUCCESS;
       }
-      ok = ok && launch_quant(instance->quant_o_lora, o_lora[rank],
+      ok = ok && launch_act_quant(instance->quant_o_lora, o_lora[rank],
                               o_fp8[rank], o_scale[rank], 128, stream,
                               tokens) &&
-           launch_gemm(instance->wo_b, o_fp8[rank], operand(18 + rank * 2),
-                       partial[rank], o_scale[rank], operand(19 + rank * 2),
-                       40, 10240, stream, tokens);
+           launch_fp8_gemm(*instance, instance->wo_b, o_fp8[rank],
+                           operand(18 + rank * 2), partial[rank], o_scale[rank],
+                           operand(19 + rank * 2), 40, 4096, stream, tokens);
     }
     CUdeviceptr attention_output = attention_input;
     if (ok) {
       std::array<void*, 3> sum_arguments{
           &partial[0], &partial[1], &attention_output};
-      ok = cuLaunchKernel(instance->sum_bf16_pair, 20, tokens, 1, 256, 1, 1, 0,
+      ok = launch_kernel(instance->sum_bf16_pair, 20, tokens, 1, 256, 1, 1, 0,
                           stream, sum_arguments.data(), nullptr) == CUDA_SUCCESS;
     }
     if (ok) {
@@ -2565,7 +3672,7 @@ std::int32_t launch_resident(void* opaque,
       std::array<void*, 5> post_arguments{&attention_output, &residual_argument,
                                           &post_argument, &comb_argument,
                                           &output_argument};
-      ok = cuLaunchKernel(instance->hc_post, 80, tokens, 1, 256, 1, 1, 0,
+      ok = launch_kernel(instance->hc_post, 80, tokens, 1, 256, 1, 1, 0,
                           stream, post_arguments.data(), nullptr) == CUDA_SUCCESS;
     }
     if (ok && (tokens == 2 || tokens == 16) &&
@@ -2877,7 +3984,7 @@ std::int32_t launch_resident(void* opaque,
                                : workspace_bytes - input_bytes) ==
             CUBLAS_STATUS_SUCCESS;
     const bool converted = configured &&
-        cuLaunchKernel(instance->bf16_to_fp32,
+        launch_kernel(instance->bf16_to_fp32,
                        (elements + 255) / 256, 1, 1, 256, 1, 1, 0,
                        stream, convert_arguments.data(), nullptr) == CUDA_SUCCESS;
     const bool launched = converted &&
@@ -2897,7 +4004,7 @@ std::int32_t launch_resident(void* opaque,
     CUdeviceptr logits = reinterpret_cast<CUdeviceptr>(request->inputs[0]);
     CUdeviceptr output = reinterpret_cast<CUdeviceptr>(request->outputs[0]);
     std::array<void*, 2> arguments{&logits, &output};
-    return cuLaunchKernel(instance->greedy, tokens, 1, 1, 256, 1, 1, 0,
+    return launch_kernel(instance->greedy, tokens, 1, 1, 256, 1, 1, 0,
                           stream, arguments.data(), nullptr) == CUDA_SUCCESS
                ? static_cast<std::int32_t>(KernelStatusV1::success)
                : failure;
@@ -2934,17 +4041,23 @@ std::int32_t launch_resident(void* opaque,
     CUdeviceptr weights = reinterpret_cast<std::uintptr_t>(request->outputs[1]);
     std::array<void*, 6> arguments{&logits_address, &bias, &scores_address,
                                    &selection_address, &ids, &weights};
-    return cuLaunchKernel(instance->router, tokens, 1, 1, 32, 1, 1, 0, stream,
-                          arguments.data(), nullptr) == CUDA_SUCCESS
-               ? 0
-               : failure;
+    if (launch_kernel(instance->router, tokens, 1, 1, 384, 1, 1, 0, stream,
+                      arguments.data(), nullptr) != CUDA_SUCCESS) {
+      return failure;
+    }
+    // Speculative lookahead (decode only), after the real Router in stream order.
+    if (instance->lookahead && tokens == 1) {
+      const int layer = ffn_layer(*request->descriptor, ".router");
+      if (layer >= 0) launch_lookahead(*instance, *request, layer, stream);
+    }
+    return 0;
   }
   if (op == ResidentOperation::combine) {
     CUdeviceptr routed = reinterpret_cast<std::uintptr_t>(request->inputs[0]);
     CUdeviceptr shared = reinterpret_cast<std::uintptr_t>(request->inputs[1]);
     CUdeviceptr output = reinterpret_cast<std::uintptr_t>(request->outputs[0]);
     std::array<void*, 3> arguments{&routed, &shared, &output};
-    return cuLaunchKernel(instance->combine, 20, tokens, 1, 256, 1, 1, 0,
+    return launch_kernel(instance->combine, 20, tokens, 1, 256, 1, 1, 0,
                           stream, arguments.data(), nullptr) == CUDA_SUCCESS
                ? 0
                : failure;
@@ -2958,7 +4071,7 @@ std::int32_t launch_resident(void* opaque,
     CUdeviceptr output = reinterpret_cast<std::uintptr_t>(request->outputs[0]);
     std::array<void*, 6> arguments{
         &routed, &shared, &residual, &post, &comb, &output};
-    bool ok = cuLaunchKernel(instance->ffn_finish, 80, tokens, 1, 256, 1, 1, 0,
+    bool ok = launch_kernel(instance->ffn_finish, 80, tokens, 1, 256, 1, 1, 0,
                              stream, arguments.data(), nullptr) == CUDA_SUCCESS;
     const int layer = ffn_layer(*request->descriptor, ".ffn_finish");
     if (ok && (tokens == 1 || tokens == 16) &&
@@ -3003,28 +4116,28 @@ std::int32_t launch_resident(void* opaque,
   CUdeviceptr swiglu_scale = cursor.take(tokens * 72);
   CUdeviceptr input = reinterpret_cast<std::uintptr_t>(request->inputs[0]);
   CUdeviceptr output = reinterpret_cast<std::uintptr_t>(request->outputs[0]);
-  if (!launch_quant(instance->quant_hidden, input, input_fp8, input_scale, 160,
+  if (!launch_act_quant(instance->quant_hidden, input, input_fp8, input_scale, 160,
                     stream, tokens) ||
-      !launch_gemm(instance->shared_up, input_fp8,
-                   reinterpret_cast<std::uintptr_t>(request->resident_operands[0]),
-                   gate, input_scale,
-                   reinterpret_cast<std::uintptr_t>(request->resident_operands[1]),
-                   18, 10240, stream, tokens) ||
-      !launch_gemm(instance->shared_up, input_fp8,
-                   reinterpret_cast<std::uintptr_t>(request->resident_operands[4]),
-                   up, input_scale,
-                   reinterpret_cast<std::uintptr_t>(request->resident_operands[5]),
-                   18, 10240, stream, tokens)) return failure;
+      !launch_fp8_gemm(*instance, instance->shared_up, input_fp8,
+                       reinterpret_cast<std::uintptr_t>(request->resident_operands[0]),
+                       gate, input_scale,
+                       reinterpret_cast<std::uintptr_t>(request->resident_operands[1]),
+                       18, hidden, stream, tokens) ||
+      !launch_fp8_gemm(*instance, instance->shared_up, input_fp8,
+                       reinterpret_cast<std::uintptr_t>(request->resident_operands[4]),
+                       up, input_scale,
+                       reinterpret_cast<std::uintptr_t>(request->resident_operands[5]),
+                       18, hidden, stream, tokens)) return failure;
   std::array<void*, 3> swiglu_arguments{&gate, &up, &swiglu};
-  if (cuLaunchKernel(instance->swiglu, 9, tokens, 1, 256, 1, 1, 0, stream,
+  if (launch_kernel(instance->swiglu, 9, tokens, 1, 256, 1, 1, 0, stream,
                      swiglu_arguments.data(), nullptr) != CUDA_SUCCESS ||
-      !launch_quant(instance->quant_swiglu, swiglu, swiglu_fp8,
+      !launch_act_quant(instance->quant_swiglu, swiglu, swiglu_fp8,
                     swiglu_scale, 72, stream, tokens) ||
-      !launch_gemm(instance->shared_down, swiglu_fp8,
-                   reinterpret_cast<std::uintptr_t>(request->resident_operands[2]),
-                   output, swiglu_scale,
-                   reinterpret_cast<std::uintptr_t>(request->resident_operands[3]),
-                   40, 10240, stream, tokens)) return failure;
+      !launch_fp8_gemm(*instance, instance->shared_down, swiglu_fp8,
+                       reinterpret_cast<std::uintptr_t>(request->resident_operands[2]),
+                       output, swiglu_scale,
+                       reinterpret_cast<std::uintptr_t>(request->resident_operands[3]),
+                       40, intermediate, stream, tokens)) return failure;
   return 0;
 }
 
@@ -3098,15 +4211,20 @@ bool validate_routed_node(void*, const ResidentNodeDescriptorV1* node,
 struct RoutedInstance final {
   ActivationInput activation;
   std::size_t capacity{};
-  std::array<CUmodule, 5> modules{};
+  std::array<CUmodule, 6> modules{};
   CUfunction quant_hidden{}, up{}, quant_swiglu{}, down{};
   CUfunction weighted_swiglu{}, add{}, add_fp32{};
   CUfunction group_pack{}, group_weighted_swiglu{}, group_add{};
+  // Single-token FP4 twin (cuda/fp4_gemv_m1.cu, bit-exact with gemm_up /
+  // gemm_down); MIRAGE_V41_AOT_FP4_GEMM keeps every launch on the AOT cubins.
+  bool fp4_twin{};
+  CUfunction fp4_gemv_k5120{}, fp4_down_combine{};
   RoutedInstance(const ActivationInput& value, std::size_t tokens)
       : activation(value), capacity(tokens) {}
   ~RoutedInstance() noexcept {
     const CurrentContext context(activation.expected_context);
     for (std::size_t index = modules.size(); index-- > 0;) {
+      pdl_modules().remove(modules[index]);
       if (modules[index] != nullptr &&
           cuModuleUnload(modules[index]) != CUDA_SUCCESS) std::terminate();
     }
@@ -3155,6 +4273,20 @@ void* create_routed(const void* opaque, const PackageKernelDescriptor* package,
         cuFuncLoad(instance->group_add) != CUDA_SUCCESS) {
       return reject(reason, "DeepSeek routed function preload failed"), nullptr;
     }
+    instance->fp4_twin = std::getenv("MIRAGE_V41_AOT_FP4_GEMM") == nullptr;
+    if (instance->fp4_twin &&
+        (!load_function(instance->modules[5], instance->fp4_gemv_k5120,
+                        e::fp4_gemv_cubin, "mirage_v41_fp4_gemv_m1_k5120") ||
+         cuModuleGetFunction(&instance->fp4_down_combine, instance->modules[5],
+                             "mirage_v41_fp4_down_combine_k2304") !=
+             CUDA_SUCCESS ||
+         cuFuncLoad(instance->fp4_down_combine) != CUDA_SUCCESS)) {
+      return reject(reason, "DeepSeek routed FP4 twin preload failed"), nullptr;
+    }
+    // Programmatic dependent launches for the glue and FP4 twin kernels
+    // (PdlModules; the twin module is null under MIRAGE_V41_AOT_FP4_GEMM).
+    pdl_modules().add(instance->modules[4]);
+    pdl_modules().add(instance->modules[5]);
     return instance.release();
   } catch (...) {
     reject(reason, "DeepSeek routed activation exception");
@@ -3164,6 +4296,128 @@ void* create_routed(const void* opaque, const PackageKernelDescriptor* package,
 
 void destroy_routed(void* opaque) noexcept {
   delete static_cast<RoutedInstance*>(opaque);
+}
+
+// Single-token routed stage on the FP4 twin, output bit-identical to the AOT
+// per-route loops of launch_routed and launch_owner_subset
+// (tests/v41_fp4_gemv_test.cu runs both sequences and both Plugin entries):
+//   quant_hidden; ONE launch for all gate/up GEMVs (2 per route);
+//   weighted_swiglu per route (admitted glue kernel, in place over its gate
+//   row); ONE quant_swiglu over all SwiGLU rows; ONE launch for all down
+//   GEMVs that also performs, per output column, the FP32 accumulation of the
+//   AOT loop: +0, then add_bf16_to_fp32 of every route in ascending expert id
+//   into rank 0 or rank 1, then rank0 + rank1 (add_fp32). With no rank-1
+//   route that last add is rank0 + (+0) = rank0 bit for bit: rank0 starts at
+//   +0 and FADD without FTZ yields -0 only from -0 + -0, so it is never -0,
+//   and x + (+0) returns x for every other x (NaN results are FADD outputs).
+// Token 0's 52,480 B workspace slice plus the not yet written FP32 output
+// (up rows 4-5, consumed before the combine writes it) hold the temporaries:
+//   [0, 27648)      gate rows 0-5, then SwiGLU rows 0-5 (quant input)
+//   [27648, 46080)  up rows 0-3, then SwiGLU FP8 rows 0-5 + scales at 41472
+//   [46080, 51360)  hidden FP8 + scales
+constexpr std::size_t twin_up_low = 27'648, twin_input = 46'080,
+                      twin_input_scale = 51'200, twin_swiglu_scale = 41'472;
+static_assert(twin_input_scale + 160 <= expert_workspace &&
+              twin_up_low + 4 * intermediate * sizeof(std::uint16_t) <= twin_input &&
+              twin_up_low + top_k * intermediate <= twin_swiglu_scale &&
+              twin_swiglu_scale + top_k * 72 <= twin_input &&
+              2 * intermediate * sizeof(std::uint16_t) <= hidden * sizeof(float));
+
+// One route of the token, in the order the AOT loop visits them (ascending
+// expert id): its 18.8 MB block, weighted_swiglu slot and accumulator.
+struct TwinRoute {
+  const std::uint8_t* block;
+  int slot;
+  bool rank1;
+};
+
+// 1 <= count <= 6 routes of one token; `output` is its FP32 [5120] result.
+bool launch_twin_token(RoutedInstance& instance, CUdeviceptr input,
+                       CUdeviceptr route_weights, CUdeviceptr output,
+                       std::uintptr_t base,
+                       const std::array<TwinRoute, top_k>& routes,
+                       std::size_t count, CUstream stream) noexcept {
+  if (count == 0 || count > top_k) return false;
+  CUdeviceptr gate = base, input_fp8 = base + twin_input,
+              input_scale = base + twin_input_scale,
+              swiglu_fp8 = base + twin_up_low,
+              swiglu_scale = base + twin_swiglu_scale;
+  constexpr std::size_t row = intermediate * sizeof(std::uint16_t);
+  if (!launch_act_quant(instance.quant_hidden, input, input_fp8, input_scale, 160,
+                    stream)) return false;
+  MirageV41Fp4Batch up{};
+  MirageV41Fp4DownCombine down{};
+  std::array<CUdeviceptr, top_k> up_rows{};
+  up.count = static_cast<int>(2 * count);
+  down.count = static_cast<int>(count);
+  down.out = reinterpret_cast<float*>(output);
+  for (std::size_t index = 0; index < count; ++index) {
+    const auto* block = routes[index].block;
+    up_rows[index] = index < 4 ? base + twin_up_low + index * row
+                               : output + (index - 4) * row;
+    for (std::size_t half = 0; half < 2; ++half) {
+      const auto matrix = 2 * index + half;
+      up.a[matrix] = reinterpret_cast<const std::uint8_t*>(input_fp8);
+      up.sa[matrix] = reinterpret_cast<const std::uint8_t*>(input_scale);
+      up.b[matrix] = block + block_offsets[half != 0 ? 4 : 0];
+      up.sb[matrix] = block + block_offsets[half != 0 ? 5 : 1];
+      up.c[matrix] = reinterpret_cast<std::uint16_t*>(
+          half != 0 ? up_rows[index] : gate + index * row);
+    }
+    down.a[index] = reinterpret_cast<const std::uint8_t*>(
+        swiglu_fp8 + index * intermediate);
+    down.sa[index] = reinterpret_cast<const std::uint8_t*>(
+        swiglu_scale + index * 72);
+    down.b[index] = block + block_offsets[2];
+    down.sb[index] = block + block_offsets[3];
+    if (routes[index].rank1) down.rank1_mask |= 1U << index;
+  }
+  int columns = static_cast<int>(intermediate);
+  std::array<void*, 2> up_arguments{&up, &columns};
+  if (launch_kernel(instance.fp4_gemv_k5120,
+                     static_cast<unsigned>(2 * count * intermediate / 32), 1, 1,
+                     MIRAGE_V41_FP4_GEMV_THREADS, 1, 1, 0, stream,
+                     up_arguments.data(), nullptr) != CUDA_SUCCESS) {
+    return false;
+  }
+  for (std::size_t index = 0; index < count; ++index) {
+    CUdeviceptr row_gate = gate + index * row, row_up = up_rows[index];
+    int slot = routes[index].slot;
+    std::array<void*, 5> activation_arguments{
+        &row_gate, &row_up, &route_weights, &slot, &row_gate};
+    if (launch_kernel(instance.weighted_swiglu, 9, 1, 1, 256, 1, 1, 0, stream,
+                       activation_arguments.data(), nullptr) != CUDA_SUCCESS) {
+      return false;
+    }
+  }
+  std::array<void*, 1> down_arguments{&down};
+  return launch_act_quant(instance.quant_swiglu, gate, swiglu_fp8, swiglu_scale,
+                      72, stream, static_cast<int>(count)) &&
+         launch_kernel(instance.fp4_down_combine, MIRAGE_V41_FP4_COMBINE_GRID,
+                        1, 1, MIRAGE_V41_FP4_COMBINE_THREADS, 1, 1, 0, stream,
+                        down_arguments.data(), nullptr) == CUDA_SUCCESS;
+}
+
+bool launch_routed_twin(RoutedInstance& instance,
+                        const RoutedExpertLaunchV1& request,
+                        CUstream stream) noexcept {
+  std::array<std::size_t, top_k> order{0, 1, 2, 3, 4, 5};
+  std::sort(order.begin(), order.end(), [&](std::size_t left,
+                                             std::size_t right) {
+    return request.routes[left].expert_id < request.routes[right].expert_id;
+  });
+  std::array<TwinRoute, top_k> routes{};
+  for (std::size_t index = 0; index < top_k; ++index) {
+    const auto& route = request.routes[order[index]];
+    routes[index] = {static_cast<const std::uint8_t*>(route.device_block),
+                     static_cast<int>(order[index]), route.expert_id >= 192};
+  }
+  return launch_twin_token(
+      instance, reinterpret_cast<std::uintptr_t>(request.inputs[0]),
+      reinterpret_cast<std::uintptr_t>(request.inputs[2]),
+      reinterpret_cast<std::uintptr_t>(request.outputs[0]),
+      reinterpret_cast<std::uintptr_t>(request.workspace), routes, top_k,
+      stream);
 }
 
 std::int32_t launch_routed(void* opaque,
@@ -3234,6 +4488,18 @@ std::int32_t launch_routed(void* opaque,
           top_k * sizeof(float), stream) != CUDA_SUCCESS) {
     return failure;
   }
+  const auto expert_trace = [&](const void* target) {
+    return target != nullptr && trace_layer >= 0 &&
+           static_cast<std::size_t>(trace_layer) <
+               instance->activation.layer_trace_count;
+  };
+  if (request->tokens == 1 && instance->fp4_twin &&
+      !expert_trace(instance->activation.layer_expert_gate_trace) &&
+      !expert_trace(instance->activation.layer_expert_up_trace) &&
+      !expert_trace(instance->activation.layer_expert_activation_trace) &&
+      !expert_trace(instance->activation.layer_expert_trace)) {
+    return launch_routed_twin(*instance, *request, stream) ? 0 : failure;
+  }
   for (std::size_t token = 0; token < request->tokens; ++token) {
     const auto base = reinterpret_cast<std::uintptr_t>(request->workspace) +
                       token * expert_workspace;
@@ -3255,7 +4521,7 @@ std::int32_t launch_routed(void* opaque,
                          token * hidden * 4;
     if (cuMemsetD8Async(output, 0, hidden * 4, stream) != CUDA_SUCCESS ||
         cuMemsetD8Async(rank1, 0, hidden * 4, stream) != CUDA_SUCCESS ||
-        !launch_quant(instance->quant_hidden, input, input_fp8, input_scale,
+        !launch_act_quant(instance->quant_hidden, input, input_fp8, input_scale,
                       160, stream)) return failure;
     std::array<std::size_t, top_k> order{0, 1, 2, 3, 4, 5};
     std::sort(order.begin(), order.end(), [&](std::size_t left,
@@ -3293,12 +4559,12 @@ std::int32_t launch_routed(void* opaque,
       int local_slot = static_cast<int>(slot);
       std::array<void*, 5> activation_arguments{
           &gate, &up, &route_weights, &local_slot, &swiglu};
-      if (cuLaunchKernel(instance->weighted_swiglu, 9, 1, 1, 256, 1, 1,
+      if (launch_kernel(instance->weighted_swiglu, 9, 1, 1, 256, 1, 1,
                          0, stream, activation_arguments.data(), nullptr) !=
               CUDA_SUCCESS ||
           !trace_expert(instance->activation.layer_expert_activation_trace,
                         swiglu) ||
-          !launch_quant(instance->quant_swiglu, swiglu, swiglu_fp8,
+          !launch_act_quant(instance->quant_swiglu, swiglu, swiglu_fp8,
                         swiglu_scale, 72, stream) ||
           !launch_gemm(instance->down, swiglu_fp8, block + block_offsets[2],
                        expert_output, swiglu_scale, block + block_offsets[3],
@@ -3319,13 +4585,13 @@ std::int32_t launch_routed(void* opaque,
       CUdeviceptr accumulator =
           request->routes[route].expert_id < 192 ? output : rank1;
       std::array<void*, 2> add_arguments{&expert_output, &accumulator};
-      if (cuLaunchKernel(instance->add, 20, 1, 1, 256, 1, 1, 0, stream,
+      if (launch_kernel(instance->add, 20, 1, 1, 256, 1, 1, 0, stream,
                          add_arguments.data(), nullptr) != CUDA_SUCCESS) {
         return failure;
       }
     }
     std::array<void*, 2> reduce_arguments{&rank1, &output};
-    if (cuLaunchKernel(instance->add_fp32, 20, 1, 1, 256, 1, 1, 0, stream,
+    if (launch_kernel(instance->add_fp32, 20, 1, 1, 256, 1, 1, 0, stream,
                        reduce_arguments.data(), nullptr) != CUDA_SUCCESS) {
       return failure;
     }
@@ -3372,7 +4638,7 @@ KernelStatusV1 launch_grouped_owner_subset(
   auto hidden_input = reinterpret_cast<CUdeviceptr>(request.hidden);
   auto route_weights = reinterpret_cast<CUdeviceptr>(request.route_weights);
   auto partial = reinterpret_cast<CUdeviceptr>(request.partial);
-  if (!launch_quant(instance.quant_hidden, hidden_input, all_fp8, all_scale,
+  if (!launch_act_quant(instance.quant_hidden, hidden_input, all_fp8, all_scale,
                     160, stream, static_cast<int>(request.tokens))) {
     return KernelStatusV1::launch_failure;
   }
@@ -3406,7 +4672,7 @@ KernelStatusV1 launch_grouped_owner_subset(
                                    &packed_scale, &first, &second};
     const auto block = reinterpret_cast<std::uintptr_t>(
         request.routes[sorted[first_route]].device_block);
-    if (cuLaunchKernel(instance.group_pack, 20, rows, 1, 256, 1, 1, 0,
+    if (launch_kernel(instance.group_pack, 20, rows, 1, 256, 1, 1, 0,
                        stream, pack_args.data(), nullptr) != CUDA_SUCCESS ||
         !launch_gemm(instance.up, packed_fp8, block + block_offsets[0], gate,
                      packed_scale, block + block_offsets[1], 18, 14336,
@@ -3418,10 +4684,10 @@ KernelStatusV1 launch_grouped_owner_subset(
     }
     std::array<void*, 6> weighted_args{&gate, &up, &route_weights,
                                        &swiglu, &first, &second};
-    if (cuLaunchKernel(instance.group_weighted_swiglu, 9, rows, 1,
+    if (launch_kernel(instance.group_weighted_swiglu, 9, rows, 1,
                        256, 1, 1, 0, stream, weighted_args.data(), nullptr) !=
             CUDA_SUCCESS ||
-        !launch_quant(instance.quant_swiglu, swiglu, swiglu_fp8,
+        !launch_act_quant(instance.quant_swiglu, swiglu, swiglu_fp8,
                       swiglu_scale, 72, stream, rows) ||
         !launch_gemm(instance.down, swiglu_fp8, block + block_offsets[2],
                      down, swiglu_scale, block + block_offsets[3], 40,
@@ -3429,7 +4695,7 @@ KernelStatusV1 launch_grouped_owner_subset(
       return KernelStatusV1::launch_failure;
     }
     std::array<void*, 4> add_args{&down, &partial, &first, &second};
-    if (cuLaunchKernel(instance.group_add, 20, rows, 1, 256, 1, 1, 0,
+    if (launch_kernel(instance.group_add, 20, rows, 1, 256, 1, 1, 0,
                        stream, add_args.data(), nullptr) != CUDA_SUCCESS) {
       return KernelStatusV1::launch_failure;
     }
@@ -3536,6 +4802,42 @@ KernelStatusV1 launch_owner_subset(
   }
   if (request.tokens == max_tokens)
     return launch_grouped_owner_subset(instance, request, stream);
+  // One token: the same routes, slots and accumulation order on the FP4 twin
+  // (MIRAGE_V41_AOT_FP4_GEMM keeps the loop below). No route leaves the
+  // zeroed partial, like the loop.
+  if (request.tokens == 1 && instance.fp4_twin) {
+    if (request.route_count == 0) return KernelStatusV1::success;
+    std::array<std::size_t, top_k> selected{};
+    for (std::size_t index = 0; index < request.route_count; ++index)
+      selected[index] = index;
+    // Same insertion sort as the loop; expert ids are distinct per token.
+    for (std::size_t index = 1; index < request.route_count; ++index) {
+      const auto value = selected[index];
+      std::size_t position = index;
+      while (position != 0 &&
+             request.routes[value].expert_id <
+                 request.routes[selected[position - 1]].expert_id) {
+        selected[position] = selected[position - 1];
+        --position;
+      }
+      selected[position] = value;
+    }
+    std::array<TwinRoute, top_k> routes{};
+    for (std::size_t order = 0; order < request.route_count; ++order) {
+      const auto index = selected[order];
+      routes[order] = {
+          static_cast<const std::uint8_t*>(request.routes[index].device_block),
+          static_cast<int>(request.ordinals[index] % top_k), false};
+    }
+    return launch_twin_token(
+               instance, reinterpret_cast<std::uintptr_t>(request.hidden),
+               reinterpret_cast<std::uintptr_t>(request.route_weights),
+               reinterpret_cast<std::uintptr_t>(request.partial),
+               reinterpret_cast<std::uintptr_t>(request.workspace), routes,
+               request.route_count, stream)
+               ? KernelStatusV1::success
+               : KernelStatusV1::launch_failure;
+  }
 
   for (std::size_t token = 0; token < request.tokens; ++token) {
     std::array<std::size_t, top_k> selected{};
@@ -3575,7 +4877,7 @@ KernelStatusV1 launch_owner_subset(
         token * top_k * sizeof(float);
     CUdeviceptr partial = reinterpret_cast<std::uintptr_t>(request.partial) +
                           token * hidden * sizeof(float);
-    if (!launch_quant(instance.quant_hidden, input, input_fp8, input_scale, 160,
+    if (!launch_act_quant(instance.quant_hidden, input, input_fp8, input_scale, 160,
                       stream)) {
       return KernelStatusV1::launch_failure;
     }
@@ -3594,10 +4896,10 @@ KernelStatusV1 launch_owner_subset(
       int slot = static_cast<int>(request.ordinals[index] % top_k);
       std::array<void*, 5> activation_arguments{
           &gate, &up, &route_weights, &slot, &swiglu};
-      if (cuLaunchKernel(instance.weighted_swiglu, 9, 1, 1, 256, 1, 1, 0,
+      if (launch_kernel(instance.weighted_swiglu, 9, 1, 1, 256, 1, 1, 0,
                          stream, activation_arguments.data(), nullptr) !=
               CUDA_SUCCESS ||
-          !launch_quant(instance.quant_swiglu, swiglu, swiglu_fp8,
+          !launch_act_quant(instance.quant_swiglu, swiglu, swiglu_fp8,
                         swiglu_scale, 72, stream) ||
           !launch_gemm(instance.down, swiglu_fp8, block + block_offsets[2],
                        expert_output, swiglu_scale, block + block_offsets[3],
@@ -3605,7 +4907,7 @@ KernelStatusV1 launch_owner_subset(
         return KernelStatusV1::launch_failure;
       }
       std::array<void*, 2> add_arguments{&expert_output, &partial};
-      if (cuLaunchKernel(instance.add, 20, 1, 1, 256, 1, 1, 0, stream,
+      if (launch_kernel(instance.add, 20, 1, 1, 256, 1, 1, 0, stream,
                          add_arguments.data(), nullptr) != CUDA_SUCCESS) {
         return KernelStatusV1::launch_failure;
       }
@@ -3639,7 +4941,7 @@ KernelStatusV1 add_owner_partial(
     CUdeviceptr rank0 = reinterpret_cast<std::uintptr_t>(request.rank0) +
                         token * hidden * sizeof(float);
     std::array<void*, 2> arguments{&rank1, &rank0};
-    if (cuLaunchKernel(instance.add_fp32, 20, 1, 1, 256, 1, 1, 0, stream,
+    if (launch_kernel(instance.add_fp32, 20, 1, 1, 256, 1, 1, 0, stream,
                        arguments.data(), nullptr) != CUDA_SUCCESS) {
       return KernelStatusV1::launch_failure;
     }
@@ -3659,7 +4961,12 @@ const ResidentKernelPluginV1& resident_plugin() noexcept {
                                      generic_reindex_attention_id,
                                      ffn_prepare_id, router_id, shared_id,
                                      combine_id, ffn_finish_id, final_norm_id,
-                                     lm_head_id, greedy_id};
+                                     lm_head_id, greedy_id,
+                                     tp2_embedding_id, tp2_engram_id,
+                                     tp2_window_attention_id,
+                                     tp2_full_attention_id,
+                                     tp2_reuse_attention_id,
+                                     tp2_reindex_attention_id, tp2_lm_head_id};
   static const ResidentKernelPluginV1 plugin{
       kernel_plugin_abi_v1, "mirage.deepseek_v41.layer0_ffn.resident.v1",
       ids, std::size(ids), &validate_resident, &create_resident,
@@ -3688,6 +4995,47 @@ KernelStatusV1 add_routed_owner_partial(
   auto* instance = static_cast<RoutedInstance*>(opaque);
   return instance == nullptr ? KernelStatusV1::invalid_launch
                              : add_owner_partial(*instance, request);
+}
+
+bool lookahead_ids(const ActivationInput* activation, const std::uint64_t session_id,
+                   const std::uint64_t position, const std::uint32_t layer, std::int32_t* out,
+                   const std::uint32_t wait_us) noexcept {
+  if (activation == nullptr || out == nullptr || layer >= lookahead_layers) return false;
+  ResidentInstance* instance = nullptr;
+  {
+    auto& registry = lookahead_registry();
+    const std::lock_guard lock(registry.mutex);
+    for (const auto& entry : registry.entries) {
+      if (entry.first == activation) instance = entry.second;
+    }
+  }
+  // Used after the registry lock: safe because a resident instance is destroyed
+  // only after dispatch (the only caller) has stopped, at runtime shutdown.
+  if (instance == nullptr || !instance->lookahead) return false;
+  const auto& look = *instance->lookahead;
+  Lookahead::Stamp stamp;
+  {
+    const std::lock_guard lock(instance->submission);
+    stamp = look.stamps[layer];
+  }
+  if (!stamp.valid || stamp.session != session_id || stamp.position != position) return false;
+  const CurrentContext context(instance->activation.expected_context);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_us);
+  for (;;) {
+    const auto status = cuEventQuery(look.done[layer]);
+    if (status == CUDA_SUCCESS) break;
+    if (status != CUDA_ERROR_NOT_READY || std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+  }
+  const auto* ids = static_cast<const volatile std::int32_t*>(look.ids_host) +
+                    static_cast<std::size_t>(layer) * lookahead_depths * 6;
+  for (std::size_t depth = 0; depth < lookahead_depths; ++depth) {
+    for (std::size_t slot = 0; slot < 6; ++slot) {
+      out[depth * 6 + slot] = (stamp.mask & (1U << depth)) != 0 ? ids[depth * 6 + slot] : -1;
+    }
+  }
+  return true;
 }
 
 }  // namespace mirage::backends::deepseek_v41_ffn

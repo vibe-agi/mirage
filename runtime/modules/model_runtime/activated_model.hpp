@@ -74,6 +74,12 @@ struct RoutedDomainSpec {
   std::string expert_kernel_id;
   std::string quantization_id;
   std::size_t expert_pool;
+  // Expert-parallel ownership: the ids of the domain this Package's pool
+  // holds (the whole domain unless the Plan declares a subset). Router ids
+  // still range over the whole domain; only an Expert store that serves the
+  // owned subset may run a partially owned domain.
+  std::uint32_t owned_expert_start{};
+  std::uint32_t owned_expert_count{};
 };
 
 struct PlanSpec {

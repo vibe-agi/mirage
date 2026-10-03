@@ -1,0 +1,124 @@
+// Binding of the V4.1 layer-major prefill driver (prefill_driver.hpp) to the
+// real modules of one TP2/EP2 rank, and the `--prefill-gate` entry of
+// v41_serve (S3). The ports are bound to:
+//   CollectivePort   the harness's TP2 collective C hooks (tp2_serving
+//                    SpmdCollective or LoopbackCollective statics), large
+//                    reductions split to the hooks' capacity (loopback);
+//   ModelPort        V5 mirage_v41_prefill_attention (M-row attention side),
+//                    V6 mirage_v41_prefill_ffn_* (Router, W4A8 Experts, shared,
+//                    finish), V9 EngramRowService + mirage_v41_prefill_engram_*
+//                    (rows of layers 1/14, rank 0 reads, rank 1 adds +0),
+//                    V4's Indexer functions (MirageV41IndexerOps), the
+//                    embedding (prefill_bindings_kernels.cu) and the decode
+//                    step of the rank-local Plan (ModelSession::run(1));
+//   ExpertStorePort  V7 PackageRuntime (streaming admission);
+//   CheckpointPort   the M8 store with the V4.1 layout (V11 layout_v41).
+// Weights are the Plan's Resident views (ModelRuntime::resident_view, the
+// same pointers the Plugins get), session state the ModelSession's state
+// buffers by id. Everything is allocated when the binding is created
+// (activation time; Rule H2); the prefill workspace is chunk_layout(), checked
+// against the Package's Rule-H term "prefill_workspace" (H1).
+#pragma once
+
+#include "prefill_driver.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <iosfwd>
+
+#include <memory>
+#include <span>
+#include <string>
+
+namespace mirage {
+class PackageRuntime;
+}
+namespace mirage::model_runtime_candidate {
+class ModelRuntime;
+class ModelSession;
+}
+namespace mirage::backends::deepseek_v41_ffn {
+struct ActivationInput;
+}
+namespace mirage::experiments::deepseek_v4_state {
+class SessionStates;
+}
+
+namespace mirage::experiments::deepseek_v41::serve {
+
+// The harness's TP2 collective as C hooks (v41_serve `Collectives`): in, out,
+// count, stream; false on failure. `abort` unblocks the peer after a local
+// failure. `max_words`: the largest element count of one call, for every kind
+// (0: no limit; LoopbackCollective: capacity_words, which it checks against
+// the count of BF16 calls too); all-reduces are split to it (element-wise
+// sums split exactly), an all-gather's per-rank count must fit (S5: V5's
+// top-k list parts are <= 2,048 rows x 512 int32 = 2^20 words).
+struct CollectiveHooks final {
+  void* opaque{};
+  bool (*all_reduce_bf16)(void*, const void*, void*, std::size_t, void*) noexcept {};
+  bool (*all_reduce_fp32)(void*, const void*, void*, std::size_t, void*) noexcept {};
+  bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept {};
+  std::function<void()> abort;
+  std::size_t max_words{};
+};
+
+struct PrefillGateInputs final {
+  std::uint32_t rank{};                                       // TP rank = Expert owner
+  model_runtime_candidate::ModelRuntime* runtime{};           // this rank's activated Plan
+  PackageRuntime* pool{};                                      // this rank's owned Expert pool (V7)
+  // Rank 0: its engram_rows (the Engram row service the decode path uses too).
+  const backends::deepseek_v41_ffn::ActivationInput* activation{};
+  CollectiveHooks collectives;
+  std::filesystem::path activation_manifest;  // its directory holds memory-budget.json (V2)
+};
+
+// Serving (v41_serve --serve-session): this rank's layer-major prefill over an
+// open session and its M8 store (the V4.1 layout), allocated once here (Rule
+// H2; the workspace is checked against the Package's "prefill_workspace"
+// term). Both ranks construct it identically and call run() with equal
+// arguments (the session replica's session_prefill command).
+class PrefillSession final {
+ public:
+  PrefillSession(const PrefillGateInputs& inputs, model_runtime_candidate::ModelSession& session,
+                 deepseek_v4_state::SessionStates& states);
+  ~PrefillSession();
+  PrefillSession(const PrefillSession&) = delete;
+  PrefillSession& operator=(const PrefillSession&) = delete;
+
+  // State-only prefill of `tokens` at the session position P (the last prompt
+  // token stays the caller's decode step): afterwards the position is P + N
+  // and the M8 store holds `checkpoints` (strictly increasing, in (P, P + N]).
+  // Orders itself after the decode work already issued (context-wide).
+  PrefillResult run(std::span<const std::int64_t> tokens, std::span<const CheckpointTarget> checkpoints);
+  // Largest token count of one run(): the super-chunk rows S.
+  [[nodiscard]] std::uint64_t max_tokens() const noexcept;
+  // Exact decoder-cone skipping (CED): on unless MIRAGE_V41_CED=0.
+  [[nodiscard]] bool ced() const noexcept;
+  // Verify spans' Expert-miss policy as the service-ready line prints it:
+  // "row0", "all" or "all spec_fault_max=N" (MIRAGE_V41_SPEC_FAULT / _MAX).
+  [[nodiscard]] std::string spec_fault() const;
+  // One small span (V8 run_span, design §8.1 (A)) of 1 .. max_span_rows tokens at
+  // the session position, after the decode work already issued: logits for every
+  // row (row j drawn at position p0 + j + 1), usable_rows = rows both ranks
+  // computed exactly. A verify span (rows >= 1 speculative) must be followed by
+  // commit(accepted) (1 <= accepted <= usable_rows) before anything else.
+  SpanResult span(std::span<const std::int64_t> tokens, bool verify);
+  void commit(std::size_t accepted);
+  // The serve route log's per-layer prefill routes (PrefillDriver::set_route_observer).
+  void set_route_observer(PrefillDriver::RouteObserver observer);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// The S3 gate on this rank: opens a session, binds the driver, runs
+// run_prefill_probe with MIRAGE_V41_PREFILL_GATE_{CASES,MODES,GENERATE} and
+// MIRAGE_V41_CHECKPOINT_INTERVAL, prints the gate lines to `out`. Both ranks
+// call it (cluster: one process each; loopback: one thread each) with the
+// rank's CUDA context current. Returns 0 on PASS (use it as the close proof).
+int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out);
+
+}  // namespace mirage::experiments::deepseek_v41::serve

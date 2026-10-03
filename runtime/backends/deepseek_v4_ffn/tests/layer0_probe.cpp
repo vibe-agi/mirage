@@ -136,6 +136,7 @@ int main(int argc,char** argv) try {
   Buffer attention_device(attention.size()),hc_device(hyper.size()),input(expanded.size()),ffn(8192),residual(32768),post(16),comb(64),kv(128*512*2),workspace(4'451'840),ffn_branch(branch.size()),output(32768);
   Stream stream;cuda(cuMemcpyHtoD(attention_device.value,attention.data(),attention.size()),"upload attention");
   cuda(cuMemcpyHtoD(hc_device.value,hyper.data(),hyper.size()),"upload hc");cuda(cuMemcpyHtoD(input.value,expanded.data(),expanded.size()),"upload input");cuda(cuMemsetD8(kv.value,0,128*512*2),"zero kv");cuda(cuMemcpyHtoD(ffn_branch.value,branch.data(),branch.size()),"upload branch");
+  cuda(cuCtxSynchronize(),"drain pageable uploads before launches on the non-blocking stream");
   const auto ap=[&](std::size_t off){return reinterpret_cast<const void*>(attention_device.value+off);};
   const auto hp=[&](std::size_t off){return reinterpret_cast<const void*>(hc_device.value+off);};
   const void* operands[]{hp(0),hp(1'572'864),hp(1'573'120),hp(1'573'376),ap(0),ap(4'194'304),ap(73'404'800),ap(4'194'560),ap(37'748'992),ap(37'751'040),ap(39'848'192),ap(73'406'848),ap(73'407'872),ap(73'408'128),ap(39'848'320),ap(73'402'752),hp(1'581'568),hp(3'154'432),hp(3'154'688),hp(3'154'944)};

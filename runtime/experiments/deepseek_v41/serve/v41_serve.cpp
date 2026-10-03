@@ -1,0 +1,2005 @@
+// DeepSeek-V4.1 TP2/EP2 decode server (docs/plans/deepseek-v41-agent-design.md
+// D1, 3.1, 3.5 P1). One process per rank activates that rank's Package (its
+// column/row halves and the 192 routed Experts per layer it owns) through the
+// generic ModelRuntime. The V4.1 Plugin issues the official collectives
+// through ActivationInput hooks; the EP store below runs the owned routes and
+// reduces the routed FP32 partials. Both ranks compute identical routes, so no
+// route exchange exists.
+//
+//   mirage_deepseek_v41_serve ACTIVATION --generate N OUTPUT_DIR TOKEN... TOPOLOGY
+//   mirage_deepseek_v41_serve ACTIVATION --serve-session TOPOLOGY
+//   mirage_deepseek_v41_serve ACTIVATION --prefill-gate TOPOLOGY
+//       (V8's layer-major prefill gate, serve/prefill_bindings.hpp)
+// TOPOLOGY:
+//   --cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION
+//       one rank per host (MIRAGE_V41_TP_RANK=0|1), NCCL collectives over the
+//       private link (unless set: NCCL_PROTO=Simple, NCCL_RUNTIME_CONNECT=0,
+//       NCCL_MAX_NCHANNELS=16; see run_cluster), PORT = the NCCL
+//       bootstrap, PORT + 1 = the session control link; rank 1 listens and
+//       rank 0 retries its connects, so the ranks may start in either order.
+//   --loopback RANK1_ACTIVATION
+//       both ranks in this process on one GPU (rank 0: ACTIVATION); host-
+//       emulated collectives with NCCL's two-rank arithmetic. Development only.
+//
+// --generate: greedy generation of N tokens after the prompt TOKEN... (the
+// prompt runs one token per step), then MIRAGE_V41_GENERATE_REPEATS (default
+// 1) warm replays from reset that must reproduce every token (the warm pass is
+// the all-hit decode timing). Rank 0 writes OUTPUT_DIR (new directory):
+// final_hidden_bf16.bin, logits_fp32.bin, greedy_i64.bin (last step) and
+// generated_ids_i64.bin; rank 1 writes OUTPUT_DIR-rank1 in loopback mode.
+// --serve-session: protocol v2 (session_backend_service.hpp) on stdin/stdout
+// of rank 0; rank 1 replays rank 0's commands (tp2_serving/session_replica.hpp).
+// Slots: main (the Plan's capacity) plus MIRAGE_V41_SIDE_SLOTS side slots
+// (default 3, 0 = main only) of MIRAGE_V41_AUX_POSITIONS each (default
+// 131,072; one subagent conversation or side request each; V11's engine places
+// them), exact rollback from M8 checkpoints (V11's V4.1 layout;
+// MIRAGE_V41_CHECKPOINTS 8, _AUX_CHECKPOINTS 4, _CHECKPOINT_INTERVAL 8192),
+// prompt bodies through V8's layer-major prefill (runs of up to the
+// super-chunk, 32,768 tokens), sampling with the M7 sampler, and Memory Rule
+// H4 (tp2_serving/memory_guard.hpp: refuse below 8 GiB MemAvailable, the Rule H
+// host floor; cancel the running request below 6, abort below 4).
+// Fail-stop (tp2_serving/fail_stop.hpp): the pair cannot continue once a rank
+// failed, so the first failure (a rank's exception, including a failed forward
+// or prefill that the session engine would report as a request error; the
+// peer's closed link; an NCCL asynchronous error, seen by the collective's
+// watchdog) aborts the collectives and the link, is reported on stderr, and
+// the process exits non-zero within 3 s (status 4 unless it exits by itself).
+// Env: MIRAGE_V41_RESIDENT_DEVICE_COPY=1 places the Resident image in device
+// memory (the Activation ceiling must admit it); MIRAGE_TP2_ACTIVATION_DEADLINE_S;
+// MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP=N (tests only): rank 1's N-th forward
+// fails, as a dying peer would. MIRAGE_V41_ROUTE_LOG=DIR (rank 0, opt-in,
+// with MIRAGE_V41_ROUTER_INPUT_LOG=1 and MIRAGE_V41_ROUTE_LOG_MAX_MB): the
+// Expert route log of the prefetch study (RouteLog below).
+#include "cuda_execution_platform.hpp"
+#include "cuda_runtime_api.hpp"
+#include "generation.hpp"
+#include "model_package_loader.hpp"
+#include "package_runtime_adapter.hpp"
+#include "strict_json.hpp"
+#include "fail_stop.hpp"
+#include "loopback_collective.hpp"
+#include "memory_guard.hpp"
+#include "prefill_bindings.hpp"
+#include "session_replica.hpp"
+#include "sha256.hpp"
+#include "spmd_collective.hpp"
+#include "tp2_link.hpp"
+#include "v41_session_state.hpp"
+#include "v4_sampler.hpp"
+#include "v4_session_state.hpp"
+#include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
+#include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+
+#include <cuda.h>
+#include <fcntl.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace model = mirage::model_runtime_candidate;
+namespace gpu = mirage::model_runtime_candidate::cuda;
+namespace native = mirage::backends::deepseek_v41_ffn;
+namespace gen = mirage::experiments::full_target_runtime;
+namespace service = mirage::model_service;
+namespace tp2 = mirage::tp2_serving;
+namespace v4st = mirage::experiments::deepseek_v4_state;
+namespace v41st = mirage::experiments::deepseek_v41_state;
+namespace v4s = mirage::experiments::deepseek_v4;
+namespace prefill = mirage::experiments::deepseek_v41::serve;
+namespace wire = mirage::expert_transport;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+// A rank's fail-stop: report the reason, arm the exit, abort the collectives
+// and the session link (callable from any thread, any number of times).
+using Fail = std::function<void(const std::string&)>;
+
+void require(bool value, const std::string& reason) {
+  if (!value) throw std::runtime_error(reason);
+}
+
+std::string describe(const std::exception_ptr& error) {
+  try {
+    std::rethrow_exception(error);
+  } catch (const std::exception& failure) {
+    return failure.what();
+  } catch (...) {
+    return "unknown exception";
+  }
+}
+
+void cuda(CUresult status, const char* what) {
+  if (status == CUDA_SUCCESS) return;
+  const char* name = nullptr;
+  static_cast<void>(cuGetErrorName(status, &name));
+  throw std::runtime_error(std::string("V4.1 ") + what + " (" + (name ? name : "CUDA error") + ")");
+}
+
+constexpr std::size_t hidden = 5120;
+constexpr std::size_t vocab = 129280;
+constexpr std::size_t top_k = 6;
+constexpr char model_id[] = "deepseek-ai/DeepSeek-V4.1-Flash";
+constexpr std::array<std::uint64_t, 2> table_rows{384'006'168, 384'016'682};
+constexpr std::array<int, 2> table_layers{1, 14};
+constexpr std::size_t engram_row_cache_bytes = 1'071'378'432;
+
+// ---- process context (one primary context, shared by both loopback ranks) --
+struct Context final {
+  CUdevice device{};
+  CUcontext context{};
+  Context() {
+    int major{}, minor{}, sms{};
+    require(cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&device, 0) == CUDA_SUCCESS &&
+                cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                                     device) == CUDA_SUCCESS &&
+                cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                                     device) == CUDA_SUCCESS &&
+                cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                                     device) == CUDA_SUCCESS &&
+                major == 12 && minor == 1 && sms == 48,
+            "DeepSeek-V4.1 TP2 requires NVIDIA GB10 sm_121");
+    require(cuDevicePrimaryCtxRetain(&context, device) == CUDA_SUCCESS &&
+                cuCtxPushCurrent(context) == CUDA_SUCCESS,
+            "cannot retain the primary CUDA context");
+  }
+  ~Context() noexcept {
+    CUcontext current{};
+    if (cuCtxSynchronize() != CUDA_SUCCESS || cuCtxPopCurrent(&current) != CUDA_SUCCESS ||
+        current != context || cuDevicePrimaryCtxRelease(device) != CUDA_SUCCESS)
+      std::terminate();
+  }
+  // A rank thread uses the process context.
+  void bind() const { cuda(cuCtxSetCurrent(context), "rank thread context bind failed"); }
+};
+
+// Activation-time device placement of the verified Resident image (opt-in);
+// the loader then drops its mapped source, so steady state keeps one copy.
+struct DeviceResidentImage final {
+  std::shared_ptr<Context> context;
+  CUdeviceptr base{};
+  ~DeviceResidentImage() {
+    if (!base) return;
+    CUcontext current{};
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS) std::terminate();
+    const bool push = current != context->context;
+    if ((push && cuCtxPushCurrent(context->context) != CUDA_SUCCESS) ||
+        cuMemFree(base) != CUDA_SUCCESS ||
+        (push && (cuCtxPopCurrent(&current) != CUDA_SUCCESS || current != context->context)))
+      std::terminate();
+  }
+};
+
+// Package facts the harness needs before activation (read-only).
+struct PackageFacts final {
+  bool artifacts{};
+  std::uint64_t resident_bytes{};
+};
+PackageFacts package_facts(const fs::path& activation) {
+  std::ifstream stream(activation);
+  require(static_cast<bool>(stream), "cannot read the V4.1 Activation manifest");
+  const auto manifest = nlohmann::json::parse(stream);
+  const auto index_path =
+      activation.parent_path() / manifest.at("model_package_dir").get<std::string>() /
+      "model.index.json";
+  std::ifstream index_stream(index_path);
+  require(static_cast<bool>(index_stream), "cannot read the V4.1 model index");
+  const auto index = nlohmann::json::parse(index_stream);
+  return {index.contains("artifacts") && !index.at("artifacts").empty(),
+          index.at("totals").at("resident_pack_bytes").get<std::uint64_t>()};
+}
+
+std::vector<std::byte> pread_all(int fd, std::uint64_t offset, std::uint64_t bytes,
+                                 const std::string& label) {
+  std::vector<std::byte> result(static_cast<std::size_t>(bytes));
+  std::size_t done{};
+  while (done != result.size()) {
+    const auto count = pread(fd, result.data() + done, result.size() - done,
+                             static_cast<off_t>(offset + done));
+    if (count > 0) {
+      done += static_cast<std::size_t>(count);
+    } else if (count < 0 && errno == EINTR) {
+      continue;
+    } else {
+      throw std::runtime_error("short read from " + label);
+    }
+  }
+  return result;
+}
+
+std::vector<std::byte> read_fd(int fd, std::uint64_t bytes, const char* label) {
+  require(bytes != 0 && bytes <= 64 * 1024, std::string(label) + " extent differs");
+  return pread_all(fd, 0, bytes, label);
+}
+
+nlohmann::json read_json(const fs::path& path) {
+  std::ifstream stream(path);
+  require(static_cast<bool>(stream), "cannot read " + path.string());
+  return nlohmann::json::parse(stream);
+}
+
+// Host copies of the Package's Engram hash views (the official NgramHashState
+// buffers) for rank 0's row service, read from the Resident pack at the
+// offsets its index names and checked against the index's SHA-256.
+struct EngramHashHost final {
+  std::vector<std::int32_t> token_map;
+  std::vector<std::int64_t> primes, offsets, multipliers;
+};
+
+EngramHashHost engram_hash_host(const fs::path& activation) {
+  const auto manifest = read_json(activation);
+  const auto model = activation.parent_path() / manifest.at("model_package_dir").get<std::string>();
+  const auto index_path =
+      model / read_json(model / "model.index.json").at("resident").at("relative_path").get<std::string>();
+  const auto index = read_json(index_path);
+  const auto pack = index_path.parent_path() / index.at("pack_relative_path").get<std::string>();
+  const int fd = ::open(pack.c_str(), O_RDONLY | O_CLOEXEC);
+  require(fd >= 0, "cannot open the V4.1 Resident pack");
+  const std::shared_ptr<void> closer(nullptr, [fd](void*) { ::close(fd); });
+  const auto view = [&]<class T>(const char* id, const char* dtype, std::size_t count) {
+    for (const auto& item : index.at("views")) {
+      if (item.at("view_id") != id) continue;
+      require(item.at("dtype") == dtype && item.at("length") == count * sizeof(T),
+              std::string("V4.1 Engram hash view differs: ") + id);
+      const auto bytes = pread_all(fd, item.at("offset").get<std::uint64_t>(), count * sizeof(T), id);
+      require(mirage::detail::sha256_hex(bytes) == item.at("sha256").get<std::string>(),
+              std::string("V4.1 Engram hash view digest differs: ") + id);
+      std::vector<T> values(count);
+      std::memcpy(values.data(), bytes.data(), bytes.size());
+      return values;
+    }
+    throw std::runtime_error(std::string("V4.1 Engram hash view is missing: ") + id);
+  };
+  return {view.operator()<std::int32_t>("resident.engram.token_map", "int32", 129'280),
+          view.operator()<std::int64_t>("resident.engram.primes", "int64", 2 * 3 * 8),
+          view.operator()<std::int64_t>("resident.engram.offsets", "int64", 2 * 24),
+          view.operator()<std::int64_t>("resident.engram.multipliers", "int64", 2 * 4)};
+}
+
+// Rank 0's Engram row service (V9) over the bound tables; its host memory is
+// the Activation's declared engram_row_cache term.
+std::shared_ptr<native::EngramRowService> open_engram_rows(
+    const std::array<native::EngramTableInput, 2>& tables, const EngramHashHost& hash,
+    std::atomic<mirage::PackageRuntime*>* pool) {
+  native::EngramRowServiceConfig config;
+  for (std::size_t index = 0; index < tables.size(); ++index)
+    config.tables[index] = {tables[index].weight_fd, tables[index].weight_offset,
+                            tables[index].scale_fd, tables[index].scale_offset,
+                            tables[index].rows};
+  config.hash = {hash.token_map, hash.primes, hash.offsets, hash.multipliers, 2};
+  // NVMe arbitration (V9; lead decision, no layer pinning): this rank's bulk
+  // Expert streaming pauses while Engram rows are urgent (the pool is set once
+  // activated and cleared before it is destroyed).
+  config.pressure_hook = [](void* context, native::EngramIoPressure pressure) noexcept {
+    if (auto* runtime = static_cast<std::atomic<mirage::PackageRuntime*>*>(context)->load())
+      runtime->set_stream_read_limit(pressure == native::EngramIoPressure::urgent ? 0 : SIZE_MAX);
+  };
+  config.pressure_context = pool;
+  require(native::EngramRowService::memory_bytes(config) <= engram_row_cache_bytes,
+          "V4.1 Engram row service exceeds its declared memory term");
+  std::string reason;
+  auto service = native::EngramRowService::open(config, &reason);
+  require(service != nullptr, "V4.1 Engram row service: " + reason);
+  return service;
+}
+
+const model::BoundModelArtifact& find_artifact(std::span<const model::BoundModelArtifact> artifacts,
+                                               const std::string& id, const char* role) {
+  const auto found = std::find_if(artifacts.begin(), artifacts.end(),
+                                  [&](const auto& item) { return item.artifact_id == id; });
+  require(found != artifacts.end() && found->role == role && found->fd >= 0 &&
+              found->bytes != 0 && found->owner,
+          "bound DeepSeek artifact differs: " + id);
+  return *found;
+}
+
+// The two Engram row stores of rank 0 (P1: both tables on the Head).
+void bind_engram_tables(std::span<const model::BoundModelArtifact> artifacts,
+                        native::ActivationInput& activation) {
+  require(artifacts.size() == 4, "V4.1 rank 0 requires two Engram descriptors/shards");
+  for (std::size_t index = 0; index < table_rows.size(); ++index) {
+    const auto prefix = "engram.layer" + std::to_string(table_layers[index]) + ".rows.";
+    const auto descriptor_id = prefix + "descriptor";
+    const auto shard_id = prefix + "shard";
+    const auto& descriptor = find_artifact(artifacts, descriptor_id, "random-access-index");
+    const auto& shard = find_artifact(artifacts, shard_id, "random-access-store");
+    require(descriptor.owner == shard.owner, "Engram descriptor/shard ownership differs");
+    const auto raw = read_fd(descriptor.fd, descriptor.bytes, "Engram table descriptor");
+    const std::string payload(reinterpret_cast<const char*>(raw.data()), raw.size());
+    const auto document = mirage::detail::parse_strict_json(payload);
+    const auto& table = document.at("table");
+    const auto& weight = table.at("weight");
+    const auto& scale = table.at("scale");
+    require(document.is_object() && document.size() == 6 &&
+                document.at("schema_version") == 1 &&
+                document.at("kind") == "deepseek-v41-engram-shard-store" &&
+                document.at("model_id") == model_id &&
+                document.at("revision") == "dba1be0a40aa45a94ad051997016db3960a90277" &&
+                document.at("source_layout_sha256") ==
+                    "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b" &&
+                table.is_object() && table.size() == 6 && table.at("table_index") == index &&
+                table.at("layer_id") == table_layers[index] &&
+                table.at("rows") == table_rows[index] &&
+                table.at("artifact_id") == prefix + "shard" && weight.is_object() &&
+                weight.size() == 4 && weight.at("bytes") == table_rows[index] * 256 &&
+                weight.at("row_bytes") == 256 && weight.at("dtype") == "F8_E4M3" &&
+                scale.is_object() && scale.size() == 4 &&
+                scale.at("bytes") == table_rows[index] * 8 && scale.at("row_bytes") == 8 &&
+                scale.at("dtype") == "F8_E8M0",
+            "Engram table descriptor differs");
+    activation.engram_tables[index] = native::EngramTableInput{
+        shard.fd, weight.at("offset").get<std::uint64_t>(), shard.fd,
+        scale.at("offset").get<std::uint64_t>(), table_rows[index], shard.owner, nullptr};
+  }
+}
+
+// ---- opt-in Expert route log (V10 prefetch study; rank 0 only) --------------
+// Off unless MIRAGE_V41_ROUTE_LOG=DIR (an existing directory); then DIR/
+// routes.bin gets, little-endian and in execution order,
+//   per routed dispatch: u8 kind=1, u8 layer, u16 rows, u32 step, rows x 6 u16 ids
+//   per prefill run:     u8 kind=2, u8 0, u16 0, u32 step, u32 rows, u64 position
+//   per prefill FFN layer (after the run's marker; one per super-chunk):
+//                        u8 kind=3, u8 layer, u16 n, u32 step, u16 first owned
+//                        id, u8 on_demand, u8 0, n x (u16 id, u16 rows)
+// where step counts the ModelRuntime steps (V8's layer-major prefill runs its
+// Experts outside the ModelRuntime: its marker step is the step before the
+// run, and kind 3 lists this rank's touched owned Experts with the rows routed
+// to each, clipped to 65535; the last prompt token is an ordinary one-row
+// step). Rank 0 only, so kind 3 covers owner 0's Experts. MIRAGE_V41_ROUTER_INPUT_LOG=1 also
+// appends each one-row step's 40 Router inputs (the routed node's input 0,
+// the ffn_prepare output the Router read; BF16 [40][5120]) to
+// router_inputs.bf16 and that step's u32 number to router_inputs.idx.
+// MIRAGE_V41_ROUTE_LOG_MAX_MB (default 1024) caps
+// routes.bin, 8x that caps the inputs; logging stops at a cap or on a write
+// error, with one stderr line. Numerics are unchanged and no Plugin trace is
+// bound (TP2 rejects traces): the IDs are the host copy the store already
+// reads; the inputs are one 10 KB stream-ordered copy per layer, enqueued
+// before the Expert kernels.
+class RouteLog final {
+ public:
+  static std::unique_ptr<RouteLog> from_env() {
+    const char* dir = std::getenv("MIRAGE_V41_ROUTE_LOG");
+    if (dir == nullptr || *dir == '\0') return nullptr;
+    require(fs::is_directory(dir), "MIRAGE_V41_ROUTE_LOG must name an existing directory");
+    std::uint64_t cap_mb = 1024;
+    if (const char* text = std::getenv("MIRAGE_V41_ROUTE_LOG_MAX_MB"); text && *text) {
+      const std::string_view value(text);
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), cap_mb);
+      require(error == std::errc{} && end == value.data() + value.size() && cap_mb > 0 &&
+                  cap_mb <= (1ULL << 20),
+              "MIRAGE_V41_ROUTE_LOG_MAX_MB must be a positive integer");
+    }
+    auto log = std::unique_ptr<RouteLog>(new RouteLog(fs::path(dir), cap_mb << 20));
+    if (const char* inputs = std::getenv("MIRAGE_V41_ROUTER_INPUT_LOG");
+        inputs && std::string_view(inputs) == "1") {
+      void* pinned{};
+      cuda(cuMemHostAlloc(&pinned, input_bytes, CU_MEMHOSTALLOC_PORTABLE),
+           "route-log Router-input buffer allocation failed");
+      log->inputs_.reset(pinned);
+      log->inputs_out_.open(log->dir_ / "router_inputs.bf16", std::ios::binary | std::ios::app);
+      log->index_out_.open(log->dir_ / "router_inputs.idx", std::ios::binary | std::ios::app);
+      require(log->inputs_out_ && log->index_out_, "cannot open the V4.1 Router-input log");
+    }
+    std::cerr << "V4.1 route log: " << log->dir_ << " cap_mb=" << cap_mb
+              << " router_inputs=" << (log->inputs_ ? "on" : "off") << std::endl;
+    return log;
+  }
+
+  // The counts to check a run's Router-input log against its routes.bin.
+  ~RouteLog() {
+    std::cerr << "V4.1 route log: " << step_ << " steps, " << one_row_steps_
+              << " one-row steps, " << input_blocks_ << " Router-input blocks, routes.bin "
+              << routes_bytes_ << " bytes" << std::endl;
+  }
+  RouteLog(const RouteLog&) = delete;
+  RouteLog& operator=(const RouteLog&) = delete;
+
+  void begin_step() noexcept {
+    ++step_;
+    one_row_ = true;
+    dispatches_ = 0;
+  }
+
+  void dispatch(std::uint32_t layer, std::size_t rows, std::span<const std::uint32_t> ids) noexcept {
+    one_row_ = one_row_ && rows == 1;
+    ++dispatches_;
+    if (!routes_on_ || ids.size() > max_ids) return;
+    std::array<char, 8 + max_ids * 2> record{};
+    std::size_t size = 0;
+    put(record, size, static_cast<std::uint8_t>(1));
+    put(record, size, static_cast<std::uint8_t>(layer));
+    put(record, size, static_cast<std::uint16_t>(rows));
+    put(record, size, step_);
+    for (const auto id : ids) put(record, size, static_cast<std::uint16_t>(id));
+    write(routes_out_, record.data(), size, routes_bytes_, cap_bytes_, routes_on_, "routes.bin");
+  }
+
+  // One-row steps: copy this layer's Router input (the routed node's input
+  // 0) on the launch stream, ahead of the Expert kernels.
+  void capture_input(std::uint32_t layer, std::size_t rows, const void* input,
+                     void* stream) noexcept {
+    if (!inputs_ || !inputs_on_ || rows != 1 || layer >= layers || input == nullptr) return;
+    if (cuMemcpyDtoHAsync(static_cast<std::byte*>(inputs_.get()) + layer * hidden * 2,
+                          reinterpret_cast<CUdeviceptr>(input), hidden * 2,
+                          static_cast<CUstream>(stream)) != CUDA_SUCCESS)
+      stop(inputs_on_, "Router-input copy failed");
+  }
+
+  // After stream completion (ModelRuntime's complete_step contract), so this
+  // step's Router-input copies have landed.
+  void complete_step() noexcept {
+    if (routes_on_) {
+      routes_out_.flush();
+      if (!routes_out_) stop(routes_on_, "routes.bin write failed");
+    }
+    if (!one_row_ || dispatches_ != layers) return;
+    ++one_row_steps_;
+    if (!inputs_ || !inputs_on_) return;
+    write(inputs_out_, static_cast<const char*>(inputs_.get()), input_bytes, inputs_bytes_,
+          8 * cap_bytes_, inputs_on_, "router_inputs.bf16");
+    if (!inputs_on_) return;
+    index_out_.write(reinterpret_cast<const char*>(&step_), sizeof(step_));
+    ++input_blocks_;
+    inputs_out_.flush();
+    index_out_.flush();
+    if (!inputs_out_ || !index_out_) stop(inputs_on_, "Router-input write failed");
+  }
+
+  // Prefill route observer (PrefillDriver::set_route_observer): the layer's
+  // touched owned Experts and their routed rows, from the driver's host copy.
+  void prefill_layer(std::uint32_t layer, std::uint32_t first_owned, std::span<const std::uint32_t> counts,
+                     bool on_demand) noexcept {
+    if (!routes_on_ || counts.size() > max_owned) return;
+    std::array<char, 12 + max_owned * 4> record{};
+    std::size_t size = 12;
+    std::uint16_t touched = 0;
+    for (std::size_t index = 0; index < counts.size(); ++index) {
+      if (counts[index] == 0) continue;
+      put(record, size, static_cast<std::uint16_t>(first_owned + index));
+      put(record, size, static_cast<std::uint16_t>(std::min<std::uint32_t>(counts[index], 65535)));
+      ++touched;
+    }
+    std::size_t head = 0;
+    put(record, head, static_cast<std::uint8_t>(3));
+    put(record, head, static_cast<std::uint8_t>(layer));
+    put(record, head, touched);
+    put(record, head, step_);
+    put(record, head, static_cast<std::uint16_t>(first_owned));
+    put(record, head, static_cast<std::uint8_t>(on_demand ? 1 : 0));
+    put(record, head, static_cast<std::uint8_t>(0));
+    write(routes_out_, record.data(), size, routes_bytes_, cap_bytes_, routes_on_, "routes.bin");
+  }
+
+  void prefill(std::size_t rows, std::uint64_t position) noexcept {
+    if (!routes_on_) return;
+    std::array<char, 20> record{};
+    std::size_t size = 0;
+    put(record, size, static_cast<std::uint8_t>(2));
+    put(record, size, static_cast<std::uint8_t>(0));
+    put(record, size, static_cast<std::uint16_t>(0));
+    put(record, size, step_);
+    put(record, size, static_cast<std::uint32_t>(rows));
+    put(record, size, position);
+    write(routes_out_, record.data(), size, routes_bytes_, cap_bytes_, routes_on_, "routes.bin");
+    routes_out_.flush();
+  }
+
+ private:
+  static constexpr std::size_t layers = 40;
+  static constexpr std::size_t max_ids = 16 * top_k;
+  static constexpr std::size_t max_owned = 384;
+  static constexpr std::size_t input_bytes = layers * hidden * 2;
+  struct FreeHost {
+    void operator()(void* pointer) const noexcept { static_cast<void>(cuMemFreeHost(pointer)); }
+  };
+
+  RouteLog(fs::path dir, std::uint64_t cap_bytes) : dir_(std::move(dir)), cap_bytes_(cap_bytes) {
+    routes_out_.open(dir_ / "routes.bin", std::ios::binary | std::ios::app);
+    require(static_cast<bool>(routes_out_), "cannot open the V4.1 route log");
+  }
+
+  template <std::size_t N, class T>
+  static void put(std::array<char, N>& record, std::size_t& size, T value) noexcept {
+    std::memcpy(record.data() + size, &value, sizeof(T));
+    size += sizeof(T);
+  }
+
+  static void stop(bool& on, const char* why) noexcept {
+    on = false;
+    std::cerr << "V4.1 route log: " << why << "; stopped" << std::endl;
+  }
+
+  static void write(std::ofstream& out, const char* data, std::size_t size, std::uint64_t& written,
+                    std::uint64_t cap, bool& on, const char* what) noexcept {
+    if (written + size > cap) {
+      on = false;
+      std::cerr << "V4.1 route log: " << what << " reached its cap (" << written
+                << " bytes); stopped" << std::endl;
+      return;
+    }
+    out.write(data, static_cast<std::streamsize>(size));
+    written += size;
+    if (!out) stop(on, "write failed");
+  }
+
+  fs::path dir_;
+  std::uint64_t cap_bytes_{};
+  std::ofstream routes_out_, inputs_out_, index_out_;
+  std::unique_ptr<void, FreeHost> inputs_;
+  std::uint64_t routes_bytes_{}, inputs_bytes_{};
+  std::uint32_t step_{};
+  std::size_t dispatches_{};
+  std::uint64_t one_row_steps_{}, input_blocks_{};
+  bool one_row_{true}, routes_on_{true}, inputs_on_{true};
+};
+
+// ---- EP2 routed Experts ----------------------------------------------------
+constexpr mirage::TensorViewDescriptor expert_views[]{
+    {"w1_weight_fp4", 0, 5'898'240, mirage::ScalarType::nvfp4_packed, 2, {2'304, 5'120, 0, 0},
+     {5'120, 1, 0, 0}},
+    {"w1_scale_e8m0", 5'898'240, 368'640, mirage::ScalarType::uint8, 2, {2'304, 160, 0, 0},
+     {160, 1, 0, 0}},
+    {"w2_weight_fp4", 6'266'880, 5'898'240, mirage::ScalarType::nvfp4_packed, 2,
+     {5'120, 2'304, 0, 0}, {2'304, 1, 0, 0}},
+    {"w2_scale_e8m0", 12'165'120, 368'640, mirage::ScalarType::uint8, 2, {5'120, 72, 0, 0},
+     {72, 1, 0, 0}},
+    {"w3_weight_fp4", 12'533'760, 5'898'240, mirage::ScalarType::nvfp4_packed, 2,
+     {2'304, 5'120, 0, 0}, {5'120, 1, 0, 0}},
+    {"w3_scale_e8m0", 18'432'000, 368'640, mirage::ScalarType::uint8, 2, {2'304, 160, 0, 0},
+     {160, 1, 0, 0}},
+};
+
+// This rank's routed Experts: of every Router top-6 it acquires and runs only
+// the ids it owns ([192 rank, 192 rank + 192), filtered before any read), in
+// ascending id into an FP32 partial that starts at +0 (the official MoE
+// order), then the FP32 all-reduce of both owners (y0 + y1, commutative).
+class OwnerStore final : public model::ExpertStorePort {
+ public:
+  // Host scratch of the store (the Rule-H budget's expert_store_scratch term).
+  static constexpr std::size_t additional_allocation_reserve = 64ULL << 20;
+
+  OwnerStore(std::unique_ptr<mirage::PackageRuntime> pool, const model::PlanSpec& plan,
+             std::shared_ptr<const native::ActivationInput> activation)
+      : pool_(pool.get()), local_(std::move(pool), plan.max_sessions),
+        activation_(std::move(activation)), lookahead_(lookahead_config()),
+        rank_(activation_->tensor_parallel_rank),
+        begin_(rank_ * native::ep2_experts_per_rank) {
+    require(plan.max_sessions == 1 && activation_->tensor_parallel_world == 2 &&
+                activation_->all_reduce_fp32 != nullptr,
+            "V4.1 EP store requires one session and a TP2 activation");
+    for (const auto& domain : plan.routed_domains)
+      require(domain.expert_id_start == 0 && domain.expert_count == 384 &&
+                  domain.top_k == top_k &&
+                  (domain.owned_expert_count == domain.expert_count ||
+                   (domain.owned_expert_start == begin_ &&
+                    domain.owned_expert_count == native::ep2_experts_per_rank)),
+              "V4.1 routed domain ownership is not this rank's");
+    const auto contract = local_.contract();
+    require(contract.kernel_id == "deepseek_v41.fp4_routed_expert.v1" &&
+                contract.target_sm == "sm_121" &&
+                contract.quantization_id == "fp4-e2m1-ue8m0-group32-v1" &&
+                contract.block_alignment == 4096 && contract.block_bytes == 18'800'640 &&
+                contract.workspace_bytes_per_token == 52'480 && contract.supports_routed_launch,
+            "V4.1 routed Expert contract differs");
+    const std::string kernel(contract.kernel_id), sm(contract.target_sm),
+        quantization(contract.quantization_id);
+    const mirage::PackageKernelDescriptor package{
+        kernel.c_str(), sm.c_str(), quantization.c_str(), contract.block_bytes,
+        contract.workspace_bytes_per_token, expert_views, std::size(expert_views),
+        contract.block_alignment, contract.workspace_max_tokens};
+    const char* reason{};
+    instance_.reset(native::routed_plugin().create(activation_.get(), &package, &reason));
+    require(instance_ != nullptr,
+            reason == nullptr ? "V4.1 EP Plugin activation failed" : reason);
+    keys_.reserve(bindings_.size());
+    spec_keys_.reserve(12);
+    if (lookahead_.on && lookahead_.cap != 0 && lookahead_.async) {
+      speculator_ = std::thread([this] { speculator_loop(); });
+    }
+  }
+  ~OwnerStore() override { stop_speculator(); }
+
+  // MIRAGE_V41_LOOKAHEAD=0|1 (unset: 0; the resident Plugin reads the same
+  // switch and computes the lookahead Routers), MIRAGE_V41_LOOKAHEAD_CAP:
+  // speculative reads per rank and layer (0..12, default 1),
+  // MIRAGE_V41_LOOKAHEAD_ASYNC (0|1, default 1): a speculator thread polls the
+  // lookahead and issues the reads, so the decode thread never waits for it
+  // (0: the decode thread polls, as in v7g). MIRAGE_V41_LOOKAHEAD_WAIT_US: the
+  // longest poll for one layer's lookahead (0..10000; default 1000 async, where
+  // a newer layer also ends it, and 100 sync).
+  struct LookaheadConfig {
+    bool on{};
+    std::size_t cap{1};
+    bool async{true};
+    std::uint32_t wait_us{1000};
+    std::size_t k{6};  // candidates per depth, in score order
+  };
+  static LookaheadConfig lookahead_config() {
+    const auto number = [](const char* name, std::uint64_t fallback, std::uint64_t limit) {
+      const char* text = std::getenv(name);
+      if (text == nullptr || *text == '\0') return fallback;
+      const std::string_view value(text);
+      std::uint64_t parsed{};
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+      require(error == std::errc{} && end == value.data() + value.size() && parsed <= limit,
+              std::string(name) + " must be an integer in [0, " + std::to_string(limit) + "]");
+      return parsed;
+    };
+    LookaheadConfig config;
+    config.on = number("MIRAGE_V41_LOOKAHEAD", 0, 1) == 1;
+    config.cap = static_cast<std::size_t>(number("MIRAGE_V41_LOOKAHEAD_CAP", 1, 12));
+    config.async = number("MIRAGE_V41_LOOKAHEAD_ASYNC", 1, 1) == 1;
+    // MIRAGE_V41_LOOKAHEAD_K (1..6, default 6): the first K ids of each depth.
+    // With MIRAGE_V41_LOOKAHEAD_OWNED=1 use 3 (V10: owned k=3 matches global
+    // top-6 within 0.4 ms/token; owned k=6 triples the speculative reads).
+    config.k = static_cast<std::size_t>(number("MIRAGE_V41_LOOKAHEAD_K", 6, 6));
+    require(config.k >= 1, "MIRAGE_V41_LOOKAHEAD_K must be an integer in [1, 6]");
+    config.wait_us = static_cast<std::uint32_t>(
+        number("MIRAGE_V41_LOOKAHEAD_WAIT_US", config.async ? 1000 : 100, 10000));
+    return config;
+  }
+  [[nodiscard]] const LookaheadConfig& lookahead() const noexcept { return lookahead_; }
+  [[nodiscard]] std::uint64_t lookahead_ready() const noexcept { return lookahead_ready_.load(); }
+  [[nodiscard]] std::uint64_t lookahead_late() const noexcept { return lookahead_late_.load(); }
+  [[nodiscard]] std::uint64_t lookahead_skipped() const noexcept { return lookahead_skipped_.load(); }
+
+  model::ExpertStoreContract contract() const noexcept override { return local_.contract(); }
+
+  void validate_routed_node(const mirage::ResidentNodeDescriptorV1& node,
+                            const mirage::RoutedDomainDescriptorV1& domain) const override {
+    local_.validate_routed_node(node, domain);
+    const char* reason{};
+    require(native::routed_plugin().validate_node(instance_.get(), &node, &domain, &reason),
+            reason == nullptr ? "V4.1 EP routed node rejected" : reason);
+  }
+
+  void dispatch_routed(std::size_t slot, const model::RoutedDispatch& request,
+                       const std::atomic_bool& cancelled) override {
+    const auto& launch = request.launch;
+    require(request.domain != nullptr && launch.descriptor != nullptr &&
+                launch.inputs != nullptr && launch.outputs != nullptr && launch.tokens != 0 &&
+                request.route_ids.size() == launch.tokens * top_k &&
+                request.route_ids.size() <= bindings_.size(),
+            "V4.1 EP dispatch differs");
+    const auto layer = request.domain->layer_id;
+    if (log_) {
+      log_->dispatch(layer, launch.tokens, request.route_ids);
+      log_->capture_input(layer, launch.tokens, launch.inputs[0], launch.stream);
+    }
+    keys_.clear();
+    for (const auto key : request.demand)
+      if (owns(key.expert_id)) keys_.push_back(key);
+    std::size_t count = 0;
+    if (!keys_.empty()) {
+      local_.acquire(slot, keys_, cancelled);
+      const auto leased = local_.experts(slot);
+      require(leased.size() == keys_.size(), "V4.1 EP Lease Set differs from its demand");
+      for (std::size_t route = 0; route < request.route_ids.size(); ++route) {
+        const auto expert = request.route_ids[route];
+        if (!owns(expert)) continue;
+        const auto found = std::find_if(leased.begin(), leased.end(), [&](const auto& item) {
+          return item.key.layer_id == layer && item.key.expert_id == expert;
+        });
+        require(found != leased.end(), "V4.1 EP route has no acquired Lease");
+        bindings_[count] = {found->key.layer_id, found->key.expert_id, found->page_index,
+                            found->generation, found->device_block, found->block_bytes};
+        ordinals_[count] = static_cast<std::uint32_t>(route);
+        ids_[count] = expert;
+        ++count;
+      }
+    }
+    const native::RoutedOwnerSubsetLaunch owner{
+        launch.descriptor, request.domain,     bindings_.data(), ordinals_.data(),
+        ids_.data(),       count,              launch.tokens,    rank_,
+        launch.inputs[0],  launch.inputs[2],   launch.outputs[0], launch.workspace,
+        request.workspace_bytes, launch.stream};
+    require(native::launch_routed_owner_subset(instance_.get(), owner) ==
+                mirage::KernelStatusV1::success,
+            "V4.1 EP owner-subset launch failed");
+    require(activation_->all_reduce_fp32(activation_->tensor_parallel_opaque, launch.outputs[0],
+                                         launch.outputs[0], launch.tokens * hidden,
+                                         launch.stream),
+            "V4.1 routed FP32 all-reduce failed");
+    ++dispatches_;
+    routes_ += count;
+    // Decode only, with this layer's experts already enqueued (the GPU is busy):
+    // the lookahead Routers' guesses for L+1 and L+2 that this rank owns, in
+    // score order, as speculative reads behind every demand read.
+    if (lookahead_.on && lookahead_.cap != 0 && launch.tokens == 1) {
+      if (lookahead_.async) {
+        post(layer, launch.session_id, launch.position);
+      } else {
+        speculate({launch.session_id, launch.position, layer, true}, [] { return false; });
+      }
+    }
+  }
+
+  void release(std::size_t slot) noexcept override { local_.release(slot); }
+  void shutdown() noexcept override {
+    stop_speculator();
+    local_.shutdown();
+  }
+  void begin_step(std::size_t, model::StreamHandle, bool) override {
+    if (log_) log_->begin_step();
+  }
+  void complete_step(std::size_t) override {
+    if (log_) log_->complete_step();
+  }
+  // Rank 0's opt-in route log (outlives the runtime; null when off).
+  void set_route_log(RouteLog* log) noexcept { log_ = log; }
+
+  [[nodiscard]] std::uint64_t dispatches() const noexcept { return dispatches_; }
+  [[nodiscard]] std::uint64_t routes() const noexcept { return routes_; }
+
+ private:
+  [[nodiscard]] bool owns(std::uint32_t expert) const noexcept {
+    return expert >= begin_ && expert - begin_ < native::ep2_experts_per_rank;
+  }
+
+  struct SpecRequest {
+    std::uint64_t session{};
+    std::uint64_t position{};
+    std::uint32_t layer{};
+    bool valid{};
+  };
+
+  // The decode thread hands the layer over (the newest replaces an older one
+  // the speculator has not taken yet) and goes on launching.
+  void post(std::uint32_t layer, std::uint64_t session, std::uint64_t position) {
+    {
+      const std::lock_guard lock(spec_mutex_);
+      if (pending_.valid) ++lookahead_skipped_;
+      pending_ = {session, position, layer, true};
+      newer_.store(true, std::memory_order_release);
+    }
+    spec_changed_.notify_one();
+  }
+
+  void speculator_loop() noexcept {
+    // The lookahead accessor polls CUDA events: keep the rank's context current.
+    if (cuCtxSetCurrent(static_cast<CUcontext>(activation_->expected_context)) != CUDA_SUCCESS) return;
+    std::unique_lock lock(spec_mutex_);
+    for (;;) {
+      spec_changed_.wait(lock, [this] { return stop_ || pending_.valid; });
+      if (stop_) return;
+      const auto request = pending_;
+      pending_.valid = false;
+      newer_.store(false, std::memory_order_release);
+      lock.unlock();
+      try {
+        speculate(request, [this] { return newer_.load(std::memory_order_acquire); });
+      } catch (...) {
+        // Speculation is optional: a failed read request never stops serving.
+      }
+      lock.lock();
+    }
+  }
+
+  void stop_speculator() noexcept {
+    {
+      const std::lock_guard lock(spec_mutex_);
+      stop_ = true;
+    }
+    spec_changed_.notify_one();
+    if (speculator_.joinable()) speculator_.join();
+  }
+
+  // This layer's lookahead (L+1 by score, then L+2), polled for up to wait_us
+  // or until `abandon` (a newer layer arrived). Not ready: the previous
+  // layer's L+2 guesses (finished by now), which target the same next layer,
+  // only less accurately.
+  template <typename Abandon>
+  void speculate(const SpecRequest& request, Abandon abandon) {
+    constexpr std::uint32_t layers = 40;
+    const auto layer = request.layer;
+    if (layer + 1 >= layers) return;  // the last layer has nothing ahead
+    std::array<std::int32_t, 12> ids{};
+    spec_keys_.clear();
+    const auto add = [this](std::uint32_t target, std::span<const std::int32_t> experts) {
+      for (const auto expert : experts.first(lookahead_.k)) {
+        if (expert < 0 || !owns(static_cast<std::uint32_t>(expert))) continue;
+        spec_keys_.push_back({target, static_cast<std::uint32_t>(expert)});
+      }
+    };
+    bool ready = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::microseconds(lookahead_.wait_us);
+    for (;;) {
+      ready = native::lookahead_ids(activation_.get(), request.session, request.position, layer,
+                                    ids.data(), 0);
+      if (ready || abandon() || std::chrono::steady_clock::now() >= deadline) break;
+      // ~10 us between queries: no sleep (wake-up latency), no lock hammering.
+      const auto resume = std::chrono::steady_clock::now() + std::chrono::microseconds(10);
+      while (std::chrono::steady_clock::now() < resume) {
+      }
+    }
+    if (ready) {
+      ++lookahead_ready_;
+      add(layer + 1, std::span<const std::int32_t>(ids.data(), 6));
+      add(layer + 2, std::span<const std::int32_t>(ids.data() + 6, 6));
+    } else {
+      ++lookahead_late_;  // not ready in time (or the first token)
+      if (layer == 0 || !native::lookahead_ids(activation_.get(), request.session,
+                                               request.position, layer - 1, ids.data(), 0)) {
+        return;
+      }
+      add(layer + 1, std::span<const std::int32_t>(ids.data() + 6, 6));
+    }
+    if (!spec_keys_.empty()) static_cast<void>(pool_->speculate(spec_keys_, lookahead_.cap));
+  }
+
+  mirage::PackageRuntime* pool_{};  // owned by local_; declared first to capture it
+  model::PackageRuntimeExpertStore local_;
+  std::shared_ptr<const native::ActivationInput> activation_;
+  LookaheadConfig lookahead_;
+  std::vector<mirage::ExpertKey> spec_keys_;  // the speculating thread's only
+  std::atomic<std::uint64_t> lookahead_ready_{}, lookahead_late_{}, lookahead_skipped_{};
+  std::mutex spec_mutex_;
+  std::condition_variable spec_changed_;
+  SpecRequest pending_{};
+  std::atomic<bool> newer_{false};
+  bool stop_{false};
+  std::thread speculator_;
+  std::uint32_t rank_{}, begin_{};
+  std::unique_ptr<void, mirage::DestroyRoutedKernelV1> instance_{nullptr,
+                                                                 native::routed_plugin().destroy};
+  std::array<mirage::RoutedExpertBindingV1, 16 * top_k> bindings_{};
+  std::array<std::uint32_t, 16 * top_k> ordinals_{}, ids_{};
+  std::vector<mirage::ExpertKey> keys_;
+  std::uint64_t dispatches_{}, routes_{};
+  RouteLog* log_{};
+};
+
+// ---- one rank ----------------------------------------------------------------
+struct Collectives final {
+  void* opaque{};
+  bool (*all_reduce_bf16)(void*, const void*, void*, std::size_t, void*) noexcept{};
+  bool (*all_reduce_fp32)(void*, const void*, void*, std::size_t, void*) noexcept{};
+  bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept{};
+};
+
+struct Rank final {
+  std::uint32_t rank{};
+  std::shared_ptr<Context> context;
+  std::shared_ptr<gpu::CudaExecutionPlatform> platform;
+  std::shared_ptr<native::ActivationInput> activation;
+  mirage::KernelRegistry registry;
+  mirage::PackageRuntime* pool{};
+  // The Engram row service's NVMe pressure target: the pool once activated,
+  // null before and while the runtime (and its pool) is destroyed.
+  std::atomic<mirage::PackageRuntime*> pressure_pool{nullptr};
+  // Declared before the store and runtime, which write into it.
+  std::unique_ptr<RouteLog> route_log;
+  std::shared_ptr<OwnerStore> store;
+  std::unique_ptr<model::ModelRuntime> runtime;
+
+  // Releases the runtime (and its pool) after the Engram row service lost its
+  // pressure target.
+  void shutdown() {
+    pressure_pool.store(nullptr);
+    runtime.reset();
+  }
+  ~Rank() { shutdown(); }
+};
+
+std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest,
+                                    std::shared_ptr<Context> context,
+                                    const Collectives& collectives) {
+  auto result = std::make_unique<Rank>();
+  result->rank = rank;
+  result->context = context;
+  result->platform =
+      std::make_shared<gpu::CudaExecutionPlatform>(gpu::make_cuda_runtime_api());
+  result->activation = std::make_shared<native::ActivationInput>();
+  auto& activation = *result->activation;
+  activation.expected_context = context->context;
+  activation.context_owner = context;
+  activation.tensor_parallel_opaque = collectives.opaque;
+  activation.all_reduce_bf16 = collectives.all_reduce_bf16;
+  activation.all_reduce_fp32 = collectives.all_reduce_fp32;
+  activation.all_gather_fp32 = collectives.all_gather_fp32;
+  activation.tensor_parallel_rank = rank;
+  activation.tensor_parallel_world = 2;
+  if (rank == 0) result->route_log = RouteLog::from_env();
+  result->registry.register_resident_plugin(native::resident_plugin(), result->activation);
+  result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
+  const auto facts = package_facts(manifest);
+  auto* raw = result.get();
+  const model::ExpertStoreFactory factory{
+      OwnerStore::additional_allocation_reserve,
+      [raw](std::unique_ptr<mirage::PackageRuntime> value, const model::PlanSpec& plan,
+            std::size_t index) -> std::shared_ptr<model::ExpertStorePort> {
+        require(index == 0 && raw->pool == nullptr, "V4.1 requires one routed Expert pool");
+        raw->pool = value.get();
+        raw->store = std::make_shared<OwnerStore>(std::move(value), plan, raw->activation);
+        raw->store->set_route_log(raw->route_log.get());
+        return raw->store;
+      }};
+  // Rank 0 reads every Engram row (P1) through the row service (V9), whose
+  // host memory is the Rule-H engram_row_cache term reserved here against the
+  // Activation ceiling; a Package that binds the row stores on rank 1 too (a
+  // central Package run rank-locally) leaves them unused there.
+  std::optional<EngramHashHost> hash;
+  if (rank == 0 && facts.artifacts) hash = engram_hash_host(manifest);
+  const model::ModelArtifactFactory artifact_factory{
+      rank == 0 ? engram_row_cache_bytes : 0,
+      [raw, &hash](std::span<const model::BoundModelArtifact> artifacts) {
+        if (raw->rank != 0) return;
+        bind_engram_tables(artifacts, *raw->activation);
+        raw->activation->engram_rows =
+            open_engram_rows(raw->activation->engram_tables, *hash, &raw->pressure_pool);
+      }};
+  // round_up(resident + 2 MiB alignment slack, 1 MiB): the budget's
+  // resident_device_image term.
+  const std::size_t device_budget =
+      (facts.resident_bytes + (2ULL << 20) + (1ULL << 20) - 1) & ~((1ULL << 20) - 1);
+  const bool device_resident = std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY") != nullptr;
+  model::ResidentImageFactory resident_factory;
+  if (device_resident) {
+    resident_factory.additional_allocation_bytes = device_budget;
+    resident_factory.release_source_after_placement = true;
+    resident_factory.activate = [context, device_budget, rank](std::span<const std::byte> bytes,
+                                                              std::size_t alignment) {
+      CUcontext current{};
+      require(cuCtxGetCurrent(&current) == CUDA_SUCCESS && current == context->context,
+              "V4.1 device Resident placement requires the owned context");
+      require(alignment != 0 && (alignment & (alignment - 1)) == 0 &&
+                  bytes.size() <= device_budget - alignment,
+              "V4.1 device Resident image exceeds its budget");
+      auto owner = std::make_shared<DeviceResidentImage>();
+      owner->context = context;
+      cuda(cuMemAlloc(&owner->base, bytes.size() + alignment - 1),
+           "device Resident allocation failed");
+      const auto address =
+          (owner->base + alignment - 1) & ~static_cast<CUdeviceptr>(alignment - 1);
+      cuda(cuMemcpyHtoD(address, bytes.data(), bytes.size()), "device Resident upload failed");
+      std::vector<std::byte> observed(64ULL << 20);
+      for (std::size_t offset = 0; offset < bytes.size(); offset += observed.size()) {
+        const auto count = std::min(observed.size(), bytes.size() - offset);
+        cuda(cuMemcpyDtoH(observed.data(), address + offset, count),
+             "device Resident readback failed");
+        require(std::memcmp(observed.data(), bytes.data() + offset, count) == 0,
+                "V4.1 device Resident copy differs");
+      }
+      std::cerr << "V4.1 rank " << rank << " Resident image placed in device memory: "
+                << bytes.size() << " bytes, read back byte-identical\n";
+      return model::ResidentImage{reinterpret_cast<const void*>(address), bytes.size(), owner};
+    };
+  }
+  const auto started = Clock::now();
+  result->runtime = model::activate_model_package(
+      manifest, result->registry, result->platform, &factory,
+      device_resident ? &resident_factory : nullptr,
+      facts.artifacts ? &artifact_factory : nullptr);
+  require(result->pool != nullptr && result->store != nullptr,
+          "V4.1 routed Expert pool was not activated");
+  // Each layer's shared expert (replicated, no collectives, independent of the
+  // routed Experts until ffn_finish) runs on a side stream alongside the
+  // routed dispatch and its FP32 all-reduce. MIRAGE_V41_SIDE_FORKS=0 keeps the
+  // Plan's serial order (same bits either way).
+  if (const char* forks = std::getenv("MIRAGE_V41_SIDE_FORKS");
+      forks == nullptr || std::string_view(forks) != "0") {
+    const std::array<std::string, 1> side_kernels{"deepseek_v41.fp8_shared_expert.v1"};
+    const auto forked = result->runtime->enable_side_forks(side_kernels);
+    std::cerr << "V4.1 rank " << rank << " side forks: " << forked
+              << " shared-expert nodes alongside the routed dispatch" << std::endl;
+  }
+  result->pressure_pool.store(result->pool);
+  // MIRAGE_V41_EVICT=lru|lfu (unset: lru) and MIRAGE_V41_LFU_HALF_LIFE (decode
+  // tokens, default 128): the Expert cache's eviction (V10: decayed LFU -7%
+  // misses at no read cost).
+  const char* evict_text = std::getenv("MIRAGE_V41_EVICT");
+  const std::string_view evict = evict_text != nullptr ? evict_text : "";
+  require(evict.empty() || evict == "lru" || evict == "lfu", "MIRAGE_V41_EVICT must be lru or lfu");
+  double half_life = 128.0;
+  if (const char* text = std::getenv("MIRAGE_V41_LFU_HALF_LIFE"); text != nullptr && *text != '\0') {
+    char* end = nullptr;
+    half_life = std::strtod(text, &end);
+    require(end != text && *end == '\0' && half_life >= 1.0 && half_life <= 1e6,
+            "MIRAGE_V41_LFU_HALF_LIFE must be a number of decode tokens in [1, 1e6]");
+  }
+  const bool lfu = evict == "lfu";
+  result->pool->set_eviction(lfu ? mirage::ExpertEviction::lfu : mirage::ExpertEviction::lru,
+                             half_life);
+  // MIRAGE_V41_PREFILL_LFU=s (unset: 0; recommended 1 with MIRAGE_V41_EVICT=lfu):
+  // a prefill hit on a cache-resident Block adds s decode accesses to its LFU
+  // score, once per key and layer pass (V7 M3 on the int11 trace: -17% prefill
+  // misses on on-demand turns and -6% decode misses; no admission).
+  double prefill_lfu = 0.0;
+  if (const char* text = std::getenv("MIRAGE_V41_PREFILL_LFU"); text != nullptr && *text != '\0') {
+    char* end = nullptr;
+    prefill_lfu = std::strtod(text, &end);
+    require(end != text && *end == '\0' && prefill_lfu >= 0.0 && prefill_lfu <= 64.0,
+            "MIRAGE_V41_PREFILL_LFU must be a number in [0, 64]");
+  }
+  result->pool->set_prefill_lfu(prefill_lfu);
+  // MIRAGE_V41_SPEC_CHUNKS=1..16 (unset: 1): speculative reads in that many
+  // sequential parts, each behind demand again (a miss shares the drive with
+  // one part, not a whole Block).
+  std::uint64_t spec_chunks = 1;
+  if (const char* text = std::getenv("MIRAGE_V41_SPEC_CHUNKS"); text != nullptr && *text != '\0') {
+    const std::string_view value(text);
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), spec_chunks);
+    require(error == std::errc{} && end == value.data() + value.size() && spec_chunks >= 1 &&
+                spec_chunks <= 16,
+            "MIRAGE_V41_SPEC_CHUNKS must be an integer in [1, 16]");
+  }
+  result->pool->set_speculation_chunks(static_cast<std::size_t>(spec_chunks));
+  const auto snapshot = result->pool->snapshot();
+  std::cerr << "V4.1 rank " << rank << " activated in "
+            << std::chrono::duration<double>(Clock::now() - started).count()
+            << " s: expert_pages=" << snapshot.expert_pages
+            << " arena_slots=" << snapshot.arena_slots
+            << (snapshot.arena_write_combined ? " (write-combined)" : " (cached)")
+            << " evict=" << (lfu ? "lfu/" + std::to_string(static_cast<long long>(half_life)) : std::string("lru"))
+            << " prefill_lfu=" << prefill_lfu
+            << " lookahead="
+            << (result->store->lookahead().on
+                    ? "on cap=" + std::to_string(result->store->lookahead().cap) + "/layer" +
+                          (result->store->lookahead().async ? " async" : " sync") +
+                          " chunks=" + std::to_string(spec_chunks)
+                    : std::string("off"))
+            << " resident_bytes=" << facts.resident_bytes
+            << (device_resident ? " (device)" : " (mapped)")
+            << " mem_available_gib=" << tp2::mem_available_bytes() / double(1ULL << 30) << std::endl;
+  return result;
+}
+
+// ---- one step / generation ----------------------------------------------------
+bool write_i64(void*, void* target, std::int64_t value) noexcept {
+  return cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(target), &value, sizeof(value)) ==
+         CUDA_SUCCESS;
+}
+bool read_i64(void*, const void* source, std::int64_t* value) noexcept {
+  return cuMemcpyDtoH(value, reinterpret_cast<CUdeviceptr>(source), sizeof(*value)) ==
+         CUDA_SUCCESS;
+}
+// Drains the context: pageable uploads may otherwise land after the (non-
+// blocking) session stream already read the token port.
+bool synchronize_inputs(void*) noexcept { return cuCtxSynchronize() == CUDA_SUCCESS; }
+
+// One scalar forward on either rank (the replica's step hook).
+std::int64_t session_step(model::ModelSession& session, std::int64_t token, bool want_token) {
+  const auto port = session.input(0);
+  require(port.device && port.bytes >= sizeof(token), "V4.1 session token port differs");
+  cuda(cuCtxSynchronize(), "session previous step failed");
+  cuda(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(port.device), &token, sizeof(token)),
+       "session token upload failed");
+  cuda(cuCtxSynchronize(), "session token upload failed");
+  session.run(1);
+  if (!want_token) return -1;
+  cuda(cuCtxSynchronize(), "session step failed");
+  const auto result = session.output(2);
+  std::int64_t greedy{};
+  require(result.device && result.bytes >= sizeof(greedy) &&
+              result.dtype == mirage::ScalarType::int64,
+          "V4.1 session greedy port differs");
+  cuda(cuMemcpyDtoH(&greedy, reinterpret_cast<CUdeviceptr>(result.device), sizeof(greedy)),
+       "session greedy download failed");
+  return greedy;
+}
+
+std::vector<std::byte> copy_device(model::BufferView view, std::size_t bytes, const char* label) {
+  require(view.device != nullptr && bytes <= view.bytes, std::string("V4.1 ") + label + " differs");
+  std::vector<std::byte> result(bytes);
+  cuda(cuMemcpyDtoH(result.data(), reinterpret_cast<CUdeviceptr>(view.device), bytes),
+       "output download failed");
+  return result;
+}
+
+void write_file(const fs::path& path, std::span<const std::byte> payload) {
+  std::ofstream stream(path, std::ios::binary | std::ios::out | std::ios::trunc);
+  require(stream && stream.write(reinterpret_cast<const char*>(payload.data()),
+                                 static_cast<std::streamsize>(payload.size())) &&
+              stream.flush(),
+          "cannot write " + path.string());
+}
+
+struct Pass final {
+  std::vector<std::int64_t> generated;
+  std::vector<gen::Step> steps;
+};
+
+struct GenerateResult final {
+  std::vector<Pass> passes;
+  std::vector<std::byte> hidden, logits;
+  std::int64_t greedy{};
+};
+
+GenerateResult run_generation(Rank& rank, std::span<const std::int64_t> prompt,
+                              std::size_t new_tokens, std::size_t passes) {
+  rank.context->bind();
+  auto session = rank.runtime->open_session();
+  require(session.input_count() == 1 && session.output_count() == 3,
+          "V4.1 session ports differ");
+  GenerateResult result;
+  for (std::size_t pass = 0; pass < passes; ++pass) {
+    if (pass != 0) session.reset();
+    gen::Progress progress;
+    gen::generate(session, {prompt, {}, new_tokens},
+                  {nullptr, &write_i64, &read_i64, &synchronize_inputs, nullptr}, progress);
+    require(progress.complete && progress.generated_ids.size() == new_tokens,
+            "V4.1 generation did not complete");
+    result.passes.push_back({progress.generated_ids, progress.steps});
+  }
+  result.hidden = copy_device(session.output(0), hidden * 2, "final hidden");
+  result.logits = copy_device(session.output(1), vocab * 4, "logits");
+  result.greedy = result.passes.back().generated.back();
+  return result;
+}
+
+std::string join(std::span<const std::int64_t> values) {
+  std::ostringstream out;
+  for (std::size_t index = 0; index < values.size(); ++index) out << (index ? "," : "") << values[index];
+  return out.str();
+}
+
+double median_decode_ms(const Pass& pass) {
+  std::vector<double> values;
+  for (const auto& step : pass.steps)
+    if (step.phase == gen::Phase::decode) values.push_back(step.elapsed_ns / 1.0e6);
+  if (values.empty()) return 0.0;
+  std::sort(values.begin(), values.end());
+  return values[values.size() / 2];
+}
+
+// Rank 0 (and rank 1 into OUTPUT_DIR-rank1 when it runs in this process).
+void report_generation(const Rank& rank, const GenerateResult& result, const fs::path& output,
+                       std::span<const std::int64_t> prompt) {
+  for (std::size_t pass = 1; pass < result.passes.size(); ++pass)
+    require(result.passes[pass].generated == result.passes.front().generated,
+            "V4.1 warm replay changed the generation");
+  require(fs::create_directory(output), "V4.1 generation output must be a new directory");
+  write_file(output / "final_hidden_bf16.bin", result.hidden);
+  write_file(output / "logits_fp32.bin", result.logits);
+  write_file(output / "greedy_i64.bin", std::as_bytes(std::span(&result.greedy, 1)));
+  write_file(output / "generated_ids_i64.bin",
+             std::as_bytes(std::span<const std::int64_t>(result.passes.back().generated)));
+  const auto& cold = result.passes.front();
+  const auto& warm = result.passes.back();
+  const auto print_steps = [&](const char* name, const Pass& pass) {
+    std::cout << "V4.1 TP2 rank " << rank.rank << ' ' << name << '=';
+    for (std::size_t index = 0; index < pass.steps.size(); ++index)
+      std::cout << (index ? "," : "") << (pass.steps[index].phase == gen::Phase::prefill ? 'p' : 'd')
+                << pass.steps[index].elapsed_ns / 1.0e6;
+    std::cout << '\n';
+  };
+  print_steps("generation_step_ms", cold);
+  if (result.passes.size() > 1) print_steps("warm_step_ms", warm);
+  const auto snapshot = rank.pool->snapshot();
+  const auto engram = rank.activation->engram_rows ? rank.activation->engram_rows->stats()
+                                                   : native::EngramRowStats{};
+  std::cout << "V4.1 TP2 rank " << rank.rank << " PASS tokens=" << join(prompt)
+            << " generated=" << join(warm.generated) << " greedy=" << result.greedy
+            << " cold_first_ms=" << cold.steps.front().elapsed_ns / 1.0e6
+            << " warm_first_ms=" << warm.steps.front().elapsed_ns / 1.0e6
+            << " cold_decode_median_ms=" << median_decode_ms(cold)
+            << " warm_decode_median_ms=" << median_decode_ms(warm)
+            << " passes=" << result.passes.size() << " faults=" << snapshot.faults
+            << " filesystem_bytes=" << snapshot.filesystem_bytes
+            << " ready_pages=" << snapshot.ready_pages
+            << " owned_routes=" << rank.store->routes()
+            << " engram_fills=" << engram.fills << " engram_row_reads=" << engram.row_reads
+            << " engram_cache_hits=" << engram.cache_hits
+            << " engram_fill_wait_ms=" << engram.fill_wait_ns / 1.0e6 << std::endl;
+}
+
+// ---- protocol-v2 session ------------------------------------------------------
+class SessionPort final : public v4st::SessionPort {
+ public:
+  explicit SessionPort(model::ModelSession& session) : session_(session) {}
+  std::uint64_t position() const override { return session_.snapshot().position; }
+  // The Plan's capacity (131,072 or 1,048,576 positions).
+  std::uint64_t max_positions() const override { return session_.snapshot().max_positions; }
+  bool poisoned() const override { return session_.snapshot().poisoned; }
+  void set_position(std::uint64_t position) override { session_.set_position(position); }
+  void reset() override { session_.reset(); }
+  std::vector<v4st::StateView> states() const override {
+    std::vector<v4st::StateView> views;
+    for (std::size_t index = 0; index < session_.state_count(); ++index) {
+      const auto view = session_.state(index);
+      require(view.device && view.rank >= 1 && view.shape[0] > 0,
+              "V4.1 session-state view differs");
+      views.push_back({session_.state_id(index), view.device, view.bytes,
+                       static_cast<std::size_t>(view.shape[0])});
+    }
+    return views;
+  }
+
+ private:
+  model::ModelSession& session_;
+};
+
+// Context-wide fences: the prefill stream and the ModelRuntime's stream are
+// both ordered around every checkpoint copy.
+v4st::DeviceOps state_ops() {
+  v4st::DeviceOps ops;
+  ops.allocate = [](std::size_t bytes) {
+    const auto size = std::max<std::size_t>(bytes, 256);
+    CUdeviceptr pointer{};
+    cuda(cuMemAlloc(&pointer, size), "session-state allocation failed");
+    cuda(cuMemsetD8(pointer, 0, size), "session-state initialization failed");
+    return reinterpret_cast<void*>(pointer);
+  };
+  ops.release = [](void* pointer) { static_cast<void>(cuMemFree(reinterpret_cast<CUdeviceptr>(pointer))); };
+  ops.copy = [](void* to, const void* from, std::size_t bytes) {
+    cuda(cuMemcpyDtoDAsync(reinterpret_cast<CUdeviceptr>(to), reinterpret_cast<CUdeviceptr>(from),
+                           bytes, nullptr),
+         "session-state copy failed");
+  };
+  ops.zero = [](void* to, std::size_t bytes) {
+    cuda(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(to), 0, bytes, nullptr),
+         "session-state zeroing failed");
+  };
+  ops.fence = [] { cuda(cuCtxSynchronize(), "session-state synchronization failed"); };
+  return ops;
+}
+
+// Main + MIRAGE_V41_SIDE_SLOTS side slots (subagent conversations and the
+// frontend's side requests) with exact rollback: M8 checkpoints in V11's V4.1
+// layout (the 40 window rings and the ratio-2 tails, 5,267,456 B each) at the
+// frontend's turn and shared-prefix points and every `interval` positions.
+// Rule H per side slot and rank: its parked prefix (aux_prefix_bytes, the
+// whole session state at S = the main capacity) plus aux_checkpoints
+// checkpoints, printed as per_slot_bytes on the `session slots=` line; once:
+// the swap scratch (swap_scratch_bytes, the largest single prefix).
+v4st::Config state_config() {
+  const auto number = [](const char* name, std::uint64_t fallback) {
+    const char* text = std::getenv(name);
+    if (!text || !*text) return fallback;
+    const std::string_view value(text);
+    std::uint64_t parsed{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    require(error == std::errc{} && end == value.data() + value.size() && parsed <= (1ULL << 30),
+            std::string(name) + " must be a non-negative integer");
+    return parsed;
+  };
+  v4st::Config config;
+  config.side_slots = static_cast<std::size_t>(number("MIRAGE_V41_SIDE_SLOTS", 3));
+  config.aux_positions = number("MIRAGE_V41_AUX_POSITIONS", 131072);
+  config.checkpoints = static_cast<std::size_t>(number("MIRAGE_V41_CHECKPOINTS", 8));
+  config.aux_checkpoints = static_cast<std::size_t>(number("MIRAGE_V41_AUX_CHECKPOINTS", 4));
+  config.interval = number("MIRAGE_V41_CHECKPOINT_INTERVAL", 8192);
+  config.layout = v41st::layout_v41;
+  require(config.aux_positions != 1, "MIRAGE_V41_AUX_POSITIONS must be 0 or at least 2");
+  require(config.side_slots <= 16, "MIRAGE_V41_SIDE_SLOTS must be at most 16");
+  return config;
+}
+
+// MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP=N (tests only; unset or 0: off).
+std::uint64_t test_fail_step() {
+  const char* text = std::getenv("MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP");
+  if (!text || !*text) return 0;
+  const std::string_view value(text);
+  std::uint64_t step{};
+  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), step);
+  require(error == std::errc{} && end == value.data() + value.size(),
+          "MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP must be a non-negative integer");
+  return step;
+}
+
+// The model behind the session replica: the decode step, V8's layer-major
+// prefill of every prompt body (the last prompt token stays a decode step),
+// and the M7 sampler on the all-gathered FP32 logits (both ranks draw the
+// same token from identical logits with the request's parameters). A failed
+// forward or prefill is fatal (`fail`): the peer may wait in a collective
+// this rank never reaches, while the session engine would report a request
+// error and go on serving.
+tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session,
+                                prefill::PrefillSession& prefill, v4s::TokenSampler& sampler,
+                                std::vector<prefill::CheckpointTarget>& targets, const Fail& fail,
+                                RouteLog* route_log) {
+  tp2::ReplicaHooks hooks;
+  hooks.label = "V4.1";
+  hooks.position = [&session] { return session.snapshot().position; };
+  hooks.poisoned = [&session] { return session.snapshot().poisoned; };
+  const std::uint64_t fail_at = rank == 1 ? test_fail_step() : 0;
+  hooks.step = [&session, &fail, fail_at, forwards = std::make_shared<std::uint64_t>(0)](
+                   std::int64_t token, bool want) {
+    try {
+      if (fail_at != 0 && ++*forwards == fail_at)
+        throw std::runtime_error("test failure at forward " + std::to_string(fail_at) +
+                                 " (MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP)");
+      return session_step(session, token, want);
+    } catch (const std::exception& error) {
+      fail(std::string("forward failed: ") + error.what());
+      throw;
+    }
+  };
+  if (route_log)
+    prefill.set_route_observer([route_log](std::uint32_t layer, std::uint32_t first_owned,
+                                           std::span<const std::uint32_t> counts, bool on_demand) {
+      route_log->prefill_layer(layer, first_owned, counts, on_demand);
+    });
+  hooks.prefill = [&prefill, &targets, &fail, &session, route_log](
+                      std::span<const std::int64_t> tokens,
+                      std::span<const std::pair<std::uint64_t, std::int64_t>> checkpoints) {
+    try {
+      if (route_log) route_log->prefill(tokens.size(), session.snapshot().position);
+      targets.clear();
+      for (const auto& [position, kind] : checkpoints) {
+        require(kind >= 0 && kind <= 2, "V4.1 checkpoint kind differs");
+        targets.push_back({position, static_cast<std::uint8_t>(kind)});
+      }
+      prefill.run(tokens, targets);
+    } catch (const std::exception& error) {
+      fail(std::string("prefill failed: ") + error.what());
+      throw;
+    }
+  };
+  hooks.max_run_tokens = static_cast<std::size_t>(prefill.max_tokens());
+  hooks.draw = [&session, &sampler](const tp2::SamplingWords& words, std::uint64_t position) {
+    return sampler.draw(session.output(1), v4s::decode_sampling(words.data()), position);
+  };
+  hooks.encode = [](const service::SamplingParams& sampling) -> std::optional<tp2::SamplingWords> {
+    const v4s::SamplingSettings settings{sampling.temperature, sampling.top_p, sampling.top_k,
+                                         sampling.seed};
+    if (settings.greedy()) return std::nullopt;
+    tp2::SamplingWords words{};
+    v4s::encode_sampling(settings, words.data());
+    return words;
+  };
+  // Speculative verify (design docs/plans/deepseek-v41-speculative-decode.md
+  // §8.1): one small span with rows >= 1 speculative (V8 run_span), every usable
+  // row's token drawn by the M7 sampler from that row's logits at its absolute
+  // position p0 + j + 1 (greedy: the sampler's greedy rule, the decode's greedy
+  // node's order); commit = V8 rollback_span (journal restore of rows >= e).
+  hooks.max_verify_rows = prefill::max_span_rows;
+  hooks.verify = [&prefill, &sampler, &session, &fail](std::span<const std::int64_t> inputs,
+                                                      const std::optional<tp2::SamplingWords>& words) {
+    try {
+      const auto p0 = session.snapshot().position;
+      const auto result = prefill.span(inputs, true);
+      const auto settings = words ? v4s::decode_sampling(words->data()) : v4s::SamplingSettings{};
+      std::vector<std::int64_t> drawn;
+      drawn.reserve(result.usable_rows);
+      for (std::size_t row = 0; row < result.usable_rows; ++row) {
+        const auto logits = result.row(row, inputs.size());
+        model::BufferView view{};
+        view.device = const_cast<void*>(logits.data);
+        view.bytes = logits.count * sizeof(float);
+        view.dtype = mirage::ScalarType::fp32;
+        view.rank = 2;
+        view.shape[0] = 1;
+        view.shape[1] = static_cast<std::int64_t>(logits.count);
+        view.element_strides[0] = static_cast<std::int64_t>(logits.count);
+        view.element_strides[1] = 1;
+        drawn.push_back(sampler.draw(view, settings, p0 + row + 1));
+      }
+      return drawn;
+    } catch (const std::exception& error) {
+      fail(std::string("verify failed: ") + error.what());
+      throw;
+    }
+  };
+  hooks.commit = [&prefill, &fail](std::size_t accepted) {
+    try {
+      prefill.commit(accepted);
+    } catch (const std::exception& error) {
+      fail(std::string("verify commit failed: ") + error.what());
+      throw;
+    }
+  };
+  return hooks;
+}
+
+// ---- per-request Expert-store statistics (V7) --------------------------------
+// Both ranks' Expert-store counters for every served request. When a request
+// starts, rank 0 snapshots its counters and asks rank 1 to do the same
+// (tp2::session_stats_begin). When it ends with `done`, rank 0 sends
+// tp2::session_stats_end and both ranks all-gather [request delta, total] as
+// counter words through the FP32 all-gather: a bit copy, no arithmetic, so the
+// words arrive exact. The MODEL commands keep rank 1 at the same point of the
+// collective sequence. Cost per request: two control frames and one ~1 KiB
+// all-gather; nothing per step. Never throws on rank 0: without a usable link
+// or collective (fail-stop) rank 1 is reported as null. Rank 0 also reports
+// its Engram row service ("engram") and writes a one-line summary per request
+// to its log (stderr).
+class RequestStats final {
+ public:
+  using Words = std::array<std::uint64_t, 2 * mirage::expert_store_counter_fields.size()>;
+  using Gathered = std::array<std::uint64_t, 4 * mirage::expert_store_counter_fields.size()>;
+
+  explicit RequestStats(Rank& rank) : rank_(rank) {
+    cuda(cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING), "statistics stream creation failed");
+    if (cuMemAlloc(&device_, sizeof(Words) + sizeof(Gathered)) != CUDA_SUCCESS) {
+      static_cast<void>(cuStreamDestroy(stream_));
+      throw std::runtime_error("V4.1 statistics buffer allocation failed");
+    }
+  }
+  ~RequestStats() {
+    static_cast<void>(cuMemFree(device_));
+    static_cast<void>(cuStreamDestroy(stream_));
+  }
+  RequestStats(const RequestStats&) = delete;
+  RequestStats& operator=(const RequestStats&) = delete;
+
+  // Rank 0: a request starts.
+  template <class Replica>
+  void begin(Replica& replica) noexcept {
+    begin_ = counters();
+    engram_begin_ = engram();
+    try {
+      replica.send_model(tp2::session_stats_begin, {});
+      linked_ = true;
+    } catch (...) {
+      linked_ = false;
+    }
+  }
+
+  // Rank 0: the request ended with `done`.
+  // {"expert_store":{"request":[R0,R1],"total":[T0,T1]}}; R1/T1 null when
+  // rank 1 could not be reached.
+  template <class Replica>
+  std::string end(Replica& replica, std::string_view request_id) noexcept {
+    try {
+      const auto total = counters();
+      const auto delta = mirage::counters_delta(total, begin_);
+      std::optional<Gathered> all;
+      if (linked_) {
+        try {
+          replica.send_model(tp2::session_stats_end, {});
+          all = gather(delta, total);
+        } catch (...) {
+          all.reset();
+        }
+      }
+      std::optional<mirage::ExpertStoreCounters> peer_delta, peer_total;
+      if (all) {
+        mirage::ExpertStoreCounterWords part{};
+        std::copy_n(all->begin() + 2 * part.size(), part.size(), part.begin());
+        peer_delta = mirage::counters_from_words(part);
+        std::copy_n(all->begin() + 3 * part.size(), part.size(), part.begin());
+        peer_total = mirage::counters_from_words(part);
+      }
+      const auto json = [](const std::optional<mirage::ExpertStoreCounters>& value) {
+        return value ? mirage::counters_json(*value) : std::string("null");
+      };
+      // Rank 0's Engram row service (P1: rank 0 reads every row on its NVMe,
+      // next to its Expert reads).
+      const auto engram_total = engram();
+      const auto engram_delta = engram_minus(engram_total, engram_begin_);
+      std::cerr << "V4.1 expert store " << request_id << ": r0 " << summary(delta) << "; r1 "
+                << (peer_delta ? summary(*peer_delta) : std::string("unavailable"))
+                << "; engram r0 row_reads=" << engram_delta.row_reads
+                << " read_mb=" << engram_delta.read_bytes / 1'000'000
+                << " fill_wait_ms=" << engram_delta.fill_wait_ns / 1'000'000
+                << " cache_hits=" << engram_delta.cache_hits << std::endl;
+      return "{\"expert_store\":{\"request\":[" + mirage::counters_json(delta) + "," +
+             json(peer_delta) + "],\"total\":[" + mirage::counters_json(total) + "," +
+             json(peer_total) + "]},\"engram\":{\"request\":" + engram_json(engram_delta) +
+             ",\"total\":" + engram_json(engram_total) + "}}";
+    } catch (...) {
+      return {};
+    }
+  }
+
+  // Rank 1: rank 0's statistics commands (the replica's MODEL extension).
+  void follow(const tp2::Command& command) {
+    require(command.values.empty() && (command.flags == tp2::session_stats_begin ||
+                                       command.flags == tp2::session_stats_end),
+            "V4.1 model command differs");
+    if (command.flags == tp2::session_stats_begin) {
+      begin_ = counters();
+      return;
+    }
+    const auto total = counters();
+    static_cast<void>(gather(mirage::counters_delta(total, begin_), total));
+  }
+
+ private:
+  // The request's paging cost in one line (MB = 10^6 bytes, ms rounded down).
+  static std::string summary(const mirage::ExpertStoreCounters& c) {
+    const auto mb = [](std::uint64_t bytes) { return std::to_string(bytes / 1'000'000); };
+    const auto ms = [](std::uint64_t ns) { return std::to_string(ns / 1'000'000); };
+    return "decode lookups=" + std::to_string(c.decode_lookups) +
+           " hits=" + std::to_string(c.decode_hits + c.decode_ring_hits) +
+           " misses=" + std::to_string(c.decode_misses) + " miss_mb=" + mb(c.decode_miss_bytes) +
+           " stall_ms=" + ms(c.decode_stall_ns) + " | prefill lookups=" +
+           std::to_string(c.prefill_lookups) + " cache_hits=" + std::to_string(c.prefill_cache_hits) +
+           " ready=" + std::to_string(c.prefill_ready) + " late=" + std::to_string(c.prefill_inflight) +
+           " on_demand=" + std::to_string(c.prefill_on_demand) +
+           " prefetched=" + std::to_string(c.prefill_prefetched) +
+           " used=" + std::to_string(c.prefill_used) + " stream_mb=" + mb(c.prefill_bytes) +
+           " stall_ms=" + ms(c.prefill_stall_ns) + " | io_busy_ms=" + ms(c.io_busy_ns) +
+           " bulk_busy_ms=" + ms(c.io_bulk_busy_ns) + " | limiter pauses=" +
+           std::to_string(c.limiter_pauses) + " throttled_ms=" + ms(c.limiter_throttled_ns) +
+           " | spec issued=" + std::to_string(c.spec_issued) + " used=" + std::to_string(c.spec_used) +
+           " promoted=" + std::to_string(c.spec_promoted) +
+           " cancelled=" + std::to_string(c.spec_cancelled) + " wasted=" + std::to_string(c.spec_wasted) +
+           " | prefill_spec issued=" + std::to_string(c.prefill_spec_issued) +
+           " used=" + std::to_string(c.prefill_spec_used) +
+           " promoted=" + std::to_string(c.prefill_spec_promoted) +
+           " cancelled=" + std::to_string(c.prefill_spec_cancelled) +
+           " wasted=" + std::to_string(c.prefill_spec_wasted);
+  }
+
+  // Rank 0's Engram row counters (all zero on rank 1, which reads no rows).
+  [[nodiscard]] native::EngramRowStats engram() const noexcept {
+    try {
+      const auto& service = rank_.activation->engram_rows;
+      return service ? service->stats() : native::EngramRowStats{};
+    } catch (...) {
+      return {};
+    }
+  }
+  static native::EngramRowStats engram_minus(const native::EngramRowStats& end,
+                                             const native::EngramRowStats& begin) noexcept {
+    native::EngramRowStats delta{};
+    delta.row_refs = end.row_refs - begin.row_refs;
+    delta.cache_hits = end.cache_hits - begin.cache_hits;
+    delta.row_reads = end.row_reads - begin.row_reads;
+    delta.read_bytes = end.read_bytes - begin.read_bytes;
+    delta.fills = end.fills - begin.fills;
+    delta.fill_wait_ns = end.fill_wait_ns - begin.fill_wait_ns;
+    return delta;
+  }
+  static std::string engram_json(const native::EngramRowStats& c) {
+    return "{\"row_refs\":" + std::to_string(c.row_refs) +
+           ",\"cache_hits\":" + std::to_string(c.cache_hits) +
+           ",\"row_reads\":" + std::to_string(c.row_reads) +
+           ",\"read_bytes\":" + std::to_string(c.read_bytes) +
+           ",\"fills\":" + std::to_string(c.fills) +
+           ",\"fill_wait_ns\":" + std::to_string(c.fill_wait_ns) + "}";
+  }
+
+  [[nodiscard]] mirage::ExpertStoreCounters counters() const noexcept {
+    try {
+      return rank_.pool ? rank_.pool->snapshot().counters : mirage::ExpertStoreCounters{};
+    } catch (...) {
+      return {};
+    }
+  }
+
+  // Both ranks: [delta, total] of every rank, rank 0 first. Once the peer may
+  // be inside the all-gather this rank always joins it, even after a local
+  // copy failure, so the collective sequences never diverge.
+  std::optional<Gathered> gather(const mirage::ExpertStoreCounters& delta,
+                                 const mirage::ExpertStoreCounters& total) noexcept {
+    Words mine{};
+    const auto head = mirage::counter_words(delta);
+    const auto tail = mirage::counter_words(total);
+    std::copy(head.begin(), head.end(), mine.begin());
+    std::copy(tail.begin(), tail.end(), mine.begin() + head.size());
+    const auto& activation = *rank_.activation;
+    const CUdeviceptr input = device_, output = device_ + sizeof(Words);
+    // Stream-ordered upload: a pageable synchronous HtoD may return before its
+    // DMA lands, and the all-gather runs on this (non-blocking) stream.
+    bool ok = cuMemcpyHtoDAsync(input, mine.data(), sizeof(Words), stream_) == CUDA_SUCCESS;
+    ok = activation.all_gather_fp32 != nullptr &&
+         activation.all_gather_fp32(activation.tensor_parallel_opaque,
+                                    reinterpret_cast<const void*>(input),
+                                    reinterpret_cast<void*>(output), sizeof(Words) / sizeof(float),
+                                    stream_) &&
+         ok;
+    ok = ok && cuStreamSynchronize(stream_) == CUDA_SUCCESS;
+    Gathered all{};
+    ok = ok && cuMemcpyDtoH(all.data(), output, sizeof(Gathered)) == CUDA_SUCCESS;
+    if (!ok) return std::nullopt;
+    return all;
+  }
+
+  Rank& rank_;
+  CUstream stream_{};
+  CUdeviceptr device_{};
+  mirage::ExpertStoreCounters begin_{};
+  native::EngramRowStats engram_begin_{};
+  bool linked_{};
+};
+
+tp2::SpeculationConfig speculation_from_environment();
+
+// Rank 0, before the ready line: tp2::warm_up (3-token prompt: a layer-major
+// prefill, greedy and sampled steps, a full reset), so the first request's
+// lazy allocations (CUDA modules, kernel local memory, cuBLAS, the sampler)
+// land before serving on both ranks. Logs the cost and this host's
+// MemAvailable before and after.
+void warm_up_session(tp2::SessionReplica<v4st::SessionStates>& replica) {
+  static constexpr std::array<std::int64_t, 3> prompt{0, 671, 4787};
+  const auto before = tp2::mem_available_bytes();
+  const auto start = std::chrono::steady_clock::now();
+  tp2::warm_up(replica, prompt);
+  const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+  const auto after = tp2::mem_available_bytes();
+  std::cerr << "V4.1 session warm-up: prefill, greedy and sampled steps, full reset in "
+            << seconds.count() << " s; mem_available_gib " << before / double(1ULL << 30) << " -> "
+            << after / double(1ULL << 30) << std::endl;
+}
+
+// Both ranks: one persistent session. Rank 0 warms it up, then serves stdio
+// (`link` to rank 1) under Memory Rule H4 (`guard`); rank 1 follows. Returns
+// the step count (the close proof). A failure runs `fail` while the session
+// still exists: its teardown could otherwise wait on the lost peer.
+std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::PrefillGateInputs& inputs,
+                          tp2::MemoryGuard* guard, const Fail& fail) {
+  rank.context->bind();
+  auto session = rank.runtime->open_session();
+  const auto logits = session.output(1);
+  require(session.input_count() == 1 && session.output_count() == 3 && logits.rank == 2 &&
+              static_cast<std::size_t>(logits.shape[1]) == vocab,
+          "V4.1 session service ports differ");
+  SessionPort port(session);
+  v4st::SessionStates states(port, state_ops(), state_config());
+  prefill::PrefillSession prefill(inputs, session, states);
+  v4s::TokenSampler sampler(nullptr, nullptr, v4s::full_logits_layout);
+  std::vector<prefill::CheckpointTarget> targets;
+  RequestStats stats(rank);
+  auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
+                             rank.route_log.get());
+  hooks.extension = [&stats](const tp2::Command& command) { stats.follow(command); };
+  tp2::SessionReplica<v4st::SessionStates> replica(states, rank.rank == 0 ? link : nullptr,
+                                                   std::move(hooks));
+  replica.describe(std::cerr);
+  // This host's MemAvailable with every session buffer allocated, before the
+  // warm-up (rank 1 replays it as its first commands).
+  std::cerr << "V4.1 rank " << rank.rank << " session open: mem_available_gib="
+            << tp2::mem_available_bytes() / double(1ULL << 30) << std::endl;
+  try {
+    const auto speculation = speculation_from_environment();
+    require(!speculation.enabled || replica.can_speculate(),
+            "MIRAGE_V41_SPECULATE=1 needs the verify path (this build has none)");
+    if (rank.rank == 1) return replica.follow(*link);
+    warm_up_session(replica);
+    const auto steps = tp2::serve_leader(
+        replica, model_id, vocab,
+        [&replica, &prefill, &speculation](std::ostream& log, const std::vector<std::uint64_t>& positions) {
+          log << "V4.1 session service ready: max_positions=" << positions.front()
+              << " slots=" << positions.size() << " vocab=" << vocab << " ced=" << prefill.ced()
+              << " rollback=" << (replica.states().exact_rollback() ? "exact" : "recompute")
+              << " prefill_chunk=" << replica.max_run_tokens()
+              << " sampling=" << replica.can_sample() << " speculate=" << speculation.enabled
+              << " spec_fault=" << prefill.spec_fault();
+          if (speculation.enabled)
+            log << " spec_k=" << speculation.draft.k << " spec_nmin=" << speculation.draft.nmin;
+          log << std::endl;
+        },
+        std::cin, std::cout, std::cerr, guard, [&](std::string_view) { stats.begin(replica); },
+        [&](std::string_view id) { return stats.end(replica, id); }, speculation);
+    replica.close();
+    if (replica.verifies())
+      std::cerr << "V4.1 speculation: verifies=" << replica.verifies() << " rows=" << replica.verify_rows()
+                << " kept=" << replica.kept_rows() << " usable=" << replica.usable_rows()
+                << " draft_hits=" << replica.draft_hits() << std::endl;
+    if (sampler.draws())
+      std::cerr << "V4.1 session sampler: draws=" << sampler.draws()
+                << " mean_us=" << sampler.mean_us() << std::endl;
+    return steps;
+  } catch (...) {
+    fail("session failed: " + describe(std::current_exception()));
+    throw;
+  }
+}
+
+// Output-invariant speculative decoding (docs/plans/deepseek-v41-speculative-decode.md):
+// MIRAGE_V41_SPECULATE=0|1 (default 0: the decode path is today's),
+// MIRAGE_V41_SPEC_K draft tokens (default 3, 1..7), MIRAGE_V41_SPEC_NMIN the
+// shortest prompt-lookup n-gram (default 2, 1..5; the longest is 5). Malformed
+// values fail closed; both ranks must run with the same values (rank 1 rejects
+// a VERIFY it cannot replay).
+tp2::SpeculationConfig speculation_from_environment() {
+  const auto number = [](const char* name, std::size_t fallback, std::size_t lo, std::size_t hi) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return fallback;
+    std::size_t value{};
+    const std::string_view view(text);
+    const auto [end, error] = std::from_chars(view.data(), view.data() + view.size(), value);
+    require(error == std::errc{} && end == view.data() + view.size() && value >= lo && value <= hi,
+            std::string(name) + " must be an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+    return value;
+  };
+  tp2::SpeculationConfig config;
+  config.enabled = number("MIRAGE_V41_SPECULATE", 0, 0, 1) == 1;
+  config.draft.k = number("MIRAGE_V41_SPEC_K", 3, 1, 7);
+  config.draft.nmin = number("MIRAGE_V41_SPEC_NMIN", 2, 1, 5);
+  config.draft.nmax = 5;
+  return config;
+}
+
+// V8's layer-major prefill gate (S3). Both ranks call it with their collective
+// hooks; it opens its own session and returns 0 on PASS (the close proof, so
+// ranks that disagree fail finish()).
+std::uint64_t run_prefill_gate(Rank& rank, const prefill::PrefillGateInputs& inputs) {
+  rank.context->bind();
+  return static_cast<std::uint64_t>(prefill::run_prefill_gate_main(inputs, std::cout));
+}
+
+// One rank as V8's bindings see it.
+prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
+                                          std::function<void()> abort, std::size_t max_words,
+                                          const fs::path& activation) {
+  return {rank.rank,
+          rank.runtime.get(),
+          rank.pool,
+          rank.activation.get(),
+          {hooks.opaque, hooks.all_reduce_bf16, hooks.all_reduce_fp32, hooks.all_gather_fp32,
+           std::move(abort), max_words},
+          activation};
+}
+
+// ---- arguments ----------------------------------------------------------------
+struct Arguments final {
+  fs::path activation;
+  bool serve{};
+  bool prefill_gate{};
+  std::size_t new_tokens{};
+  fs::path output;
+  std::vector<std::int64_t> prompt;
+  std::optional<tp2::EndpointConfig> cluster;
+  std::optional<fs::path> loopback;
+};
+
+std::size_t positive(std::string_view text, const char* what) {
+  std::uint64_t value{};
+  const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(), value);
+  require(!text.empty() && status == std::errc{} && end == text.data() + text.size() &&
+              value != 0,
+          std::string(what) + " must be a positive integer");
+  return static_cast<std::size_t>(value);
+}
+
+Arguments parse(int argc, char** argv) {
+  // Every view spans a whole argv string, so data() is NUL-terminated.
+  std::vector<std::string_view> args(argv + 1, argv + argc);
+  Arguments result;
+  for (std::size_t index = 0; index < args.size();) {
+    if (args[index] == "--cluster") {
+      require(index + 6 < args.size() && !result.cluster, "--cluster needs 6 values");
+      result.cluster = tp2::endpoint_config(args[index + 1].data(), args[index + 2].data(),
+                                            args[index + 3].data(), args[index + 4].data(),
+                                            args[index + 5].data(), args[index + 6].data());
+      args.erase(args.begin() + static_cast<std::ptrdiff_t>(index),
+                 args.begin() + static_cast<std::ptrdiff_t>(index + 7));
+      continue;
+    }
+    if (args[index] == "--loopback") {
+      require(index + 1 < args.size() && !result.loopback, "--loopback needs the rank-1 Activation");
+      result.loopback = fs::path(std::string(args[index + 1]));
+      args.erase(args.begin() + static_cast<std::ptrdiff_t>(index),
+                 args.begin() + static_cast<std::ptrdiff_t>(index + 2));
+      continue;
+    }
+    ++index;
+  }
+  require(static_cast<bool>(result.cluster) != static_cast<bool>(result.loopback),
+          "exactly one of --cluster and --loopback is required");
+  require(args.size() >= 2,
+          "usage: ACTIVATION (--generate N OUTPUT_DIR TOKEN... | --serve-session | --prefill-gate)");
+  result.activation = fs::path(std::string(args[0]));
+  if (args[1] == "--serve-session" || args[1] == "--prefill-gate") {
+    require(args.size() == 2, std::string(args[1]) + " takes no further arguments");
+    (args[1] == "--serve-session" ? result.serve : result.prefill_gate) = true;
+    return result;
+  }
+  require(args[1] == "--generate" && args.size() >= 5,
+          "--generate needs N OUTPUT_DIR and at least one prompt token");
+  result.new_tokens = positive(args[2], "--generate N");
+  result.output = fs::path(std::string(args[3]));
+  for (std::size_t index = 4; index < args.size(); ++index) {
+    std::int64_t token{};
+    const auto [end, status] =
+        std::from_chars(args[index].data(), args[index].data() + args[index].size(), token);
+    require(status == std::errc{} && end == args[index].data() + args[index].size() &&
+                token >= 0 && token < static_cast<std::int64_t>(vocab),
+            "prompt token id is outside the vocabulary");
+    result.prompt.push_back(token);
+  }
+  return result;
+}
+
+std::size_t generate_passes() {
+  const char* text = std::getenv("MIRAGE_V41_GENERATE_REPEATS");
+  if (!text || !*text) return 2;
+  return std::string_view(text) == "0" ? 1 : 1 + positive(text, "MIRAGE_V41_GENERATE_REPEATS");
+}
+
+std::uint32_t configured_rank() {
+  const char* text = std::getenv("MIRAGE_V41_TP_RANK");
+  require(text != nullptr && (std::string_view(text) == "0" || std::string_view(text) == "1"),
+          "--cluster requires MIRAGE_V41_TP_RANK=0 or 1");
+  return static_cast<std::uint32_t>(text[0] - '0');
+}
+
+std::uint64_t fnv1a(std::span<const std::int64_t> values) {
+  std::uint64_t hash = 1469598103934665603ULL;
+  for (const auto value : values) {
+    hash ^= static_cast<std::uint64_t>(value);
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+int run_cluster(const Arguments& args) {
+  const auto rank = configured_rank();
+  // Official references and the service share one NCCL protocol. Every NCCL
+  // connection (with its pinned proxy buffers) is made at communicator init,
+  // not at a collective's first use, so it exists before activation measures
+  // MemAvailable (Memory Rule H). Each channel costs about 19 MiB of pinned
+  // host and 10 MiB of device memory per rank; NCCL picks 64 on this link
+  // (~1.8 GiB), 16 decode and prefill equally fast (window3, 2026-10-01).
+  // Two ranks reduce every element with one add, so the channel count does
+  // not change any result.
+  setenv("NCCL_PROTO", "Simple", 0);
+  setenv("NCCL_RUNTIME_CONNECT", "0", 0);
+  setenv("NCCL_MAX_NCHANNELS", "16", 0);
+  std::cerr << "V4.1 TP2 rank " << rank << " NCCL_PROTO=" << std::getenv("NCCL_PROTO")
+            << " NCCL_RUNTIME_CONNECT=" << std::getenv("NCCL_RUNTIME_CONNECT")
+            << " NCCL_MAX_NCHANNELS=" << std::getenv("NCCL_MAX_NCHANNELS")
+            << " activation_deadline_s=" << tp2::activation_timeout().count() << std::endl;
+  auto context = std::make_shared<Context>();
+  using Collective = tp2::SpmdCollective<wire::PeerConnection>;
+  std::cerr << (rank == 1 ? "V4.1 TP2 rank 1 waiting for rank 0"
+                          : "V4.1 TP2 rank 0 connecting to rank 1")
+            << std::endl;
+  tp2::FailStop fail_stop("V4.1 TP2 rank " + std::to_string(rank), std::cerr);
+  // NCCL first: both ranks then activate concurrently (and any later prewarm
+  // runs after the communicator exists, design 3.2). Rank 1 listens; rank 0
+  // retries until it is there (within the activation deadline), so the ranks
+  // may start in either order.
+  Collective collective(*args.cluster, rank, false, tp2::spmd_bootstrap_limits,
+                        tp2::ConnectRetry::until_deadline);
+  std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready" << std::endl;
+  // Until finish(): the peer's death (also during activation) or an NCCL
+  // asynchronous error ends this rank too.
+  collective.watch([&fail_stop](const std::string& why) { fail_stop.fail(why); });
+  const Fail fail = [&fail_stop, &collective](const std::string& why) {
+    fail_stop.fail(why);
+    collective.abort();
+  };
+  const Collectives hooks{&collective, &Collective::reduce_bf16, &Collective::reduce_fp32,
+                          &Collective::gather_fp32};
+  auto runtime = activate_rank(rank, args.activation, context, hooks);
+  const auto inputs =
+      binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
+  std::uint64_t proof{};
+  try {
+    if (args.prefill_gate) {
+      proof = run_prefill_gate(*runtime, inputs);
+    } else if (args.serve) {
+      // Memory Rule H4 on this host: rank 0 refuses and cancels, every rank aborts.
+      tp2::MemoryGuard guard(tp2::MemoryGuard::limits_from_environment(),
+                             "V4.1 TP2 rank " + std::to_string(rank), std::cerr);
+      std::unique_ptr<tp2::SessionLink> link =
+          std::make_unique<tp2::SessionLink>(*args.cluster, rank);
+      proof = run_session(*runtime, link.get(), inputs, &guard, fail);
+    } else {
+      const auto result = run_generation(*runtime, args.prompt, args.new_tokens, generate_passes());
+      report_generation(*runtime, result,
+                        rank == 0 ? args.output : fs::path(args.output.string() + "-rank1"),
+                        args.prompt);
+      proof = fnv1a(result.passes.back().generated);
+    }
+  } catch (...) {
+    fail(describe(std::current_exception()));
+    throw;
+  }
+  collective.finish(proof);
+  const auto snapshot = runtime->runtime->snapshot();
+  std::cerr << "V4.1 TP2 rank " << rank << " closed: proof=" << proof
+            << " successful_steps=" << snapshot.successful_steps
+            << " failed_steps=" << snapshot.failed_steps;
+  if (runtime->store && runtime->store->lookahead().on) {
+    std::cerr << " lookahead_ready=" << runtime->store->lookahead_ready()
+              << " lookahead_late=" << runtime->store->lookahead_late()
+              << " lookahead_skipped=" << runtime->store->lookahead_skipped()
+              << (runtime->store->lookahead().async ? " (async)" : " (sync)");
+  }
+  std::cerr << std::endl;
+  runtime->shutdown();
+  // The prefill gate's proof is its result (0 = PASS) on both ranks.
+  return args.prefill_gate && proof != 0 ? 1 : 0;
+}
+
+int run_loopback(const Arguments& args) {
+  // Both ranks share one CUDA context here: a sampler graph capture on one rank
+  // thread must not meet the other's context-wide synchronization, so the
+  // loopback samples eagerly (the same kernels and tokens, no graphs).
+  setenv("MIRAGE_V4_SAMPLER_EAGER", "1", 1);
+  auto context = std::make_shared<Context>();
+  tp2::LoopbackCollective collective;
+  std::array<std::unique_ptr<Rank>, 2> ranks;
+  std::array<Collectives, 2> hooks;
+  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+    hooks[rank] = {&collective.handle(rank), &tp2::LoopbackCollective::all_reduce_bf16,
+                   &tp2::LoopbackCollective::all_reduce_fp32,
+                   &tp2::LoopbackCollective::all_gather_fp32};
+    ranks[rank] = activate_rank(rank, rank == 0 ? args.activation : *args.loopback, context,
+                                hooks[rank]);
+  }
+  tp2::LoopbackLink link;
+  std::array<std::string, 2> errors;
+  std::array<std::uint64_t, 2> proofs{};
+  std::array<std::optional<GenerateResult>, 2> results;
+  // Both ranks share this host: one Memory Rule H4 guard (rank 0 serves).
+  std::optional<tp2::MemoryGuard> guard;
+  if (args.serve)
+    guard.emplace(tp2::MemoryGuard::limits_from_environment(), "V4.1 TP2 loopback", std::cerr);
+  // A failed rank thread ends the process (the other rank may be idle or
+  // waiting for it).
+  tp2::FailStop fail_stop("V4.1 TP2 loopback", std::cerr);
+  const auto body = [&](std::uint32_t rank) {
+    const Fail fail = [&, rank](const std::string& why) {
+      fail_stop.fail("rank " + std::to_string(rank) + " " + why);
+      collective.abort();
+      link.abort();
+    };
+    try {
+      const auto inputs = binding_inputs(
+          *ranks[rank], hooks[rank],
+          [&] {
+            collective.abort();
+            link.abort();
+          },
+          tp2::LoopbackCollective::capacity_words, rank == 0 ? args.activation : *args.loopback);
+      if (args.prefill_gate) {
+        proofs[rank] = run_prefill_gate(*ranks[rank], inputs);
+      } else if (args.serve) {
+        proofs[rank] = run_session(*ranks[rank], &link.end(rank), inputs,
+                                   rank == 0 && guard ? &*guard : nullptr, fail);
+      } else {
+        results[rank] = run_generation(*ranks[rank], args.prompt, args.new_tokens,
+                                       generate_passes());
+        proofs[rank] = fnv1a(results[rank]->passes.back().generated);
+      }
+    } catch (const std::exception& error) {
+      errors[rank] = error.what();
+      fail(error.what());
+    }
+  };
+  std::thread follower(body, 1U);
+  body(0);
+  follower.join();
+  for (std::uint32_t rank = 0; rank < 2; ++rank)
+    if (!errors[rank].empty()) std::cerr << "V4.1 loopback rank " << rank << " failed: " << errors[rank] << '\n';
+  for (std::uint32_t rank = 0; rank < 2; ++rank)
+    require(errors[rank].empty(), "V4.1 loopback rank " + std::to_string(rank) + ": " + errors[rank]);
+  require(proofs[0] == proofs[1], "V4.1 loopback ranks disagree on the close proof");
+  require(!args.prefill_gate || proofs[0] == 0, "V4.1 prefill gate failed");
+  if (!args.serve && !args.prefill_gate) {
+    require(results[0]->passes.back().generated == results[1]->passes.back().generated &&
+                results[0]->hidden == results[1]->hidden && results[0]->logits == results[1]->logits,
+            "V4.1 loopback ranks produced different outputs");
+    report_generation(*ranks[0], *results[0], args.output, args.prompt);
+    report_generation(*ranks[1], *results[1], fs::path(args.output.string() + "-rank1"),
+                      args.prompt);
+  }
+  std::cerr << "V4.1 TP2 loopback closed: proof=" << proofs[0]
+            << " collectives=" << collective.calls() << std::endl;
+  for (auto& rank : ranks) rank->shutdown();
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) try {
+  const auto args = parse(argc, argv);
+  return args.cluster ? run_cluster(args) : run_loopback(args);
+} catch (const std::exception& error) {
+  std::cerr << "V4.1 TP2 serve failed: " << error.what() << '\n';
+  return 1;
+}

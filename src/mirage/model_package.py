@@ -779,9 +779,22 @@ def _validate_model_plan_internal(
             "quantization_id",
         )
     )
+    # Expert parallelism: a rank may execute only a contiguous owned subrange of
+    # the domain its Router selects from. Both fields or neither; absent means
+    # the whole domain is owned (every pre-EP Plan keeps its exact bytes).
+    owned_fields = frozenset(("owned_expert_start", "owned_expert_count"))
     for index, raw_value in enumerate(raw_domains):
         location = f"plan.routed_domains[{index}]"
-        raw = _object(raw_value, location, domain_fields)
+        present = (
+            frozenset(raw_value) & owned_fields
+            if isinstance(raw_value, dict)
+            else frozenset()
+        )
+        if present and present != owned_fields:
+            raise MirageError(
+                f"Model Package {location} owned Expert range needs both fields"
+            )
+        raw = _object(raw_value, location, domain_fields | present)
         domain_id = _string(raw["domain_id"], f"{location}.domain_id")
         if domain_id in domains:
             raise MirageError(f"Model Package duplicate routed domain: {domain_id}")
@@ -875,11 +888,31 @@ def _validate_model_plan_internal(
         )
         if expert_abi != identity.kernel_plugin_abi:
             raise MirageError(f"Model Package {location} Expert Plugin ABI differs")
+        owned_start, owned_count = expert_start, expert_count
+        if present:
+            owned_start = _u64(
+                raw["owned_expert_start"], f"{location}.owned_expert_start"
+            )
+            owned_count = _u64(
+                raw["owned_expert_count"],
+                f"{location}.owned_expert_count",
+                positive=True,
+            )
+            if (
+                owned_start < expert_start
+                or _checked_add(owned_start, owned_count, f"{location}.owned range")
+                > expert_end
+            ):
+                raise MirageError(
+                    f"Model Package {location} owned Expert range leaves its domain"
+                )
         domains[domain_id] = {
             "domain_id": domain_id,
             "layer_id": layer_id,
             "expert_id_start": expert_start,
             "expert_count": expert_count,
+            "owned_expert_start": owned_start,
+            "owned_expert_count": owned_count,
             "top_k": top_k,
             "expert_kernel_id": expert_kernel_id,
             "quantization_id": _string(
@@ -1597,8 +1630,15 @@ def describe_model_runtime_package(root: Path) -> ModelRuntimePackageDescriptor:
     )
 
 
-def verify_model_package(root: Path) -> ModelPackageVerification:
-    """Verify one complete portable Model Package identity tree."""
+def verify_model_package(
+    root: Path, *, payload_hashes: bool = True
+) -> ModelPackageVerification:
+    """Verify one complete portable Model Package identity tree.
+
+    ``payload_hashes=False`` checks every index, descriptor and closure rule but
+    reads no pack/artifact payload; the caller must then prove payload content
+    itself (for example by inheriting a verified binding of the same inode).
+    """
     package_root = root.expanduser().resolve()
     index_payload, value = _read_json(package_root / "model.index.json", "root index")
     manifest, identity, plan_child, resident_child, expert_children, artifacts = (
@@ -1618,7 +1658,17 @@ def verify_model_package(root: Path) -> ModelPackageVerification:
     if resident_path.name != "index.json":
         raise MirageError("Resident child must reference index.json")
     resident_identity, resident_parsed = _parse_resident_index(resident_value)
-    resident_verification = verify_resident_package(resident_path.parent)
+    if payload_hashes:
+        resident_verification = verify_resident_package(resident_path.parent)
+    else:
+        resident_verification = ResidentPackageVerification(
+            identity=resident_identity,
+            index_sha256=str(resident_child["index_sha256"]),
+            pack_sha256=str(resident_parsed["root"]["pack_sha256"]),
+            pack_bytes=int(resident_parsed["pack_bytes"]),
+            view_count=len(resident_parsed["views"]),
+            verified_views=0,
+        )
     if resident_verification.index_sha256 != resident_child["index_sha256"]:
         raise MirageError("Model Package Resident identity differs after verification")
     if resident_identity != identity:
@@ -1651,9 +1701,10 @@ def verify_model_package(root: Path) -> ModelPackageVerification:
         )
         if path.name != "index.json":
             raise MirageError("Expert child must reference index.json")
-        verification = verify_execution_package(path.parent)
-        if verification.package_sha256 != hashlib.sha256(payload).hexdigest():
-            raise MirageError("Expert Package verification identity differs")
+        if payload_hashes:
+            verification = verify_execution_package(path.parent)
+            if verification.package_sha256 != hashlib.sha256(payload).hexdigest():
+                raise MirageError("Expert Package verification identity differs")
         for field, expected in (
             ("model_id", identity.model_id),
             ("revision", identity.revision),
@@ -1671,9 +1722,11 @@ def verify_model_package(root: Path) -> ModelPackageVerification:
             package.get("quantization_id"), f"Expert Package {index}.quantization_id"
         )
         blocks = package.get("blocks")
-        assert isinstance(blocks, list)
+        if not isinstance(blocks, list) or not all(
+            isinstance(block, dict) for block in blocks
+        ):
+            raise MirageError(f"Expert Package {index} blocks are invalid")
         for block in blocks:
-            assert isinstance(block, dict)
             key = (
                 _u64(block.get("layer_id"), "Expert layer_id"),
                 _u64(block.get("expert_id"), "Expert expert_id"),
@@ -1691,6 +1744,8 @@ def verify_model_package(root: Path) -> ModelPackageVerification:
         path = (package_root / artifact["relative_path"]).resolve()
         if not path.is_relative_to(package_root):
             raise MirageError("Model Package artifact escapes root")
+        if not payload_hashes:
+            continue
         try:
             reader = BufferedPreadReader(path)
         except FileNotFoundError as exc:
@@ -1721,7 +1776,7 @@ def verify_model_package(root: Path) -> ModelPackageVerification:
         domains_by_layer.setdefault(layer, []).append(domain)
         expected_block_count = _checked_add(
             expected_block_count,
-            int(domain["expert_count"]),
+            int(domain["owned_expert_count"]),
             "Model Package routed Expert count",
         )
     if len(key_contracts) != expected_block_count:
@@ -1729,8 +1784,8 @@ def verify_model_package(root: Path) -> ModelPackageVerification:
     for (layer, expert_id), observed_contract in key_contracts.items():
         matches = []
         for domain in domains_by_layer.get(layer, []):
-            start = int(domain["expert_id_start"])
-            end = start + int(domain["expert_count"])
+            start = int(domain["owned_expert_start"])
+            end = start + int(domain["owned_expert_count"])
             if start <= expert_id < end:
                 matches.append(domain)
         if len(matches) != 1:

@@ -35,4 +35,5 @@ cudaError_t cudaMemsetAsync(void*,int,std::size_t,cudaStream_t);
 cudaError_t cudaEventRecord(cudaEvent_t,cudaStream_t);
 cudaError_t cudaEventQuery(cudaEvent_t);
 cudaError_t cudaStreamSynchronize(cudaStream_t);
+cudaError_t cudaStreamWaitEvent(cudaStream_t,cudaEvent_t,unsigned int);
 }

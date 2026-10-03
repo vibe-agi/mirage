@@ -399,7 +399,7 @@ class NativeControl final {
 
   Bytes full(mirage::PackageRuntime& pool, const TestCase& test) {
     const auto keys = stable_unique_keys(test);
-    DrainedLease lease(pool.acquire(keys), stream_.value);
+    DrainedLease lease(pool.acquire_set(keys), stream_.value);
     const auto experts = lease.value.experts();
     require(experts.size() == keys.size(),
             "full control Lease cardinality differs");

@@ -38,6 +38,16 @@ void fields(const Json& value, std::initializer_list<std::string_view> names) {
   for (auto name : names) require(value.contains(name), "Model Package field is missing: " + std::string(name));
 }
 
+// Every required field, optional ones allowed, nothing else.
+void fields(const Json& value, std::initializer_list<std::string_view> names,
+            std::initializer_list<std::string_view> optional) {
+  require(value.is_object(), "Model Package fields differ");
+  std::size_t present = 0;
+  for (auto name : names) require(value.contains(name), "Model Package field is missing: " + std::string(name));
+  for (auto name : optional) present += value.contains(name) ? 1 : 0;
+  require(value.size() == names.size() + present, "Model Package fields differ");
+}
+
 std::string text(const Json& value) {
   require(value.is_string(), "Model Package value must be a string");
   auto result = value.get<std::string>();
@@ -205,6 +215,24 @@ struct ResidentPlacementOwners {
   std::shared_ptr<const void> source;
   std::shared_ptr<const void> placement;
 };
+
+// Memory Rule H: at least the host floor of MemTotal is never allocated.
+// Memory Rule H host floor: mirage.rule_h.OS_FLOOR_BYTES (8 GiB since 2026-10-01;
+// tp2_serving/memory_guard.hpp refuses at the same value).
+constexpr std::uint64_t memory_floor_bytes = 8ULL << 30U;
+
+std::uint64_t mem_total_bytes() {
+  auto meminfo = own(::open("/proc/meminfo", O_RDONLY | O_CLOEXEC));
+  char line[256];
+  while (std::fgets(line, sizeof(line), meminfo.get()) != nullptr) {
+    unsigned long long kilobytes = 0;
+    if (std::sscanf(line, "MemTotal: %llu kB", &kilobytes) == 1 && kilobytes != 0) {
+      return multiply(kilobytes, 1024);
+    }
+  }
+  require(false, "Memory Rule H1 needs MemTotal from /proc/meminfo");
+  return 0;
+}
 
 void validate_sources(const Json& view) {
   const auto& sources = view.at("sources");
@@ -431,14 +459,32 @@ std::unique_ptr<ModelRuntime> activate(
   std::set<ExpertPoolKey> used_keys;
   const auto& target = root.at("identity");
   for (const auto& policy : manifest.at("expert_pools")) {
-    fields(policy, {"pool_id", "kernel_id", "quantization_id", "slots", "demand_slots", "prewarm_blocks"});
+    // stream_slots: scan-resistant streaming ring; expert_id_range: owner
+    // filter [begin, end); prewarm_profile: popularity order for prewarm.
+    fields(policy, {"pool_id", "kernel_id", "quantization_id", "slots", "demand_slots", "prewarm_blocks"},
+           {"stream_slots", "expert_id_range", "prewarm_profile"});
     require(pool_ids.insert(text(policy.at("pool_id"))).second, "duplicate Model Expert pool ID");
     ExpertPoolKey key{text(policy.at("kernel_id")), text(policy.at("quantization_id"))};
     require(used_keys.insert(key).second && grouped.contains(key), "Model Expert pool closure differs");
     const auto slots = number(policy.at("slots")), demands = number(policy.at("demand_slots"));
     const auto prewarm = number(policy.at("prewarm_blocks"));
+    const auto stream = policy.contains("stream_slots") ? number(policy.at("stream_slots")) : 0;
     require(slots > 0 && slots <= (1U << 20) && demands >= sessions && demands <= slots &&
-                demands <= (1U << 10) && prewarm <= slots, "Model Expert pool capacity is invalid");
+                demands <= (1U << 10) && prewarm <= slots && stream <= (1U << 20),
+            "Model Expert pool capacity is invalid");
+    std::uint64_t id_begin = 0, id_end = 1ULL << 32U;
+    if (policy.contains("expert_id_range")) {
+      const auto& range = policy.at("expert_id_range");
+      require(range.is_array() && range.size() == 2, "Model Expert pool expert_id_range must be [begin, end]");
+      id_begin = number(range[0]);
+      id_end = number(range[1]);
+      require(id_begin < id_end && id_end <= (1ULL << 32U), "Model Expert pool expert_id_range is invalid");
+    }
+    // Same rule as retained Catalog admission, reported before it: one demand
+    // wave may fault every slot, so the queue must cover min(slots, 65536),
+    // counting the streaming ring.
+    require(number(io.at("queue_depth")) >= std::min<std::uint64_t>(add(slots, stream), 1U << 16),
+            "Model Activation I/O queue depth cannot cover one Arena demand wave");
     native::ActivationSettings settings{
         static_cast<std::size_t>(slots), static_cast<std::size_t>(demands),
         static_cast<std::size_t>(number(io.at("queue_depth"))), static_cast<std::size_t>(prewarm),
@@ -446,12 +492,16 @@ std::unique_ptr<ModelRuntime> activate(
         io.at("register_files").get<bool>(),
         io.at("register_buffers") == "required" ? native::BufferRegistration::required :
           (io.at("register_buffers") == "preferred" ? native::BufferRegistration::preferred : native::BufferRegistration::disabled),
-        integrity.at("fault") == "sha256" ? native::FaultIntegrity::sha256 : native::FaultIntegrity::retained_fd};
+        integrity.at("fault") == "sha256" ? native::FaultIntegrity::sha256 : native::FaultIntegrity::retained_fd,
+        static_cast<std::size_t>(stream), id_begin, id_end};
     auto catalog = native::admit_package_catalog(
         {text(target.at("model_id")), target.at("revision").get<std::string>(),
          digest(target.at("source_layout_sha256")), text(target.at("target_sm"))},
         settings, std::move(grouped.at(key)), kernels);
     require(catalog.kernel.launch_routed != nullptr, "Model Package requires a routed Expert Plugin");
+    if (policy.contains("prewarm_profile")) {
+      native::load_prewarm_profile(catalog, base / text(policy.at("prewarm_profile")));
+    }
     expert_blocks = add(expert_blocks, catalog.experts.size());
     pool_keys.push_back(std::move(key));
     catalogs.push_back(std::move(catalog));
@@ -477,26 +527,44 @@ std::unique_ptr<ModelRuntime> activate(
 #if defined(MIRAGE_HAS_NATIVE_PACKAGE_RUNTIME)
   // Validate membership, not only cardinality: a missing in-domain page plus
   // an extra outside page must not survive activation and fault much later.
+  // Each domain admits the Expert IDs of its Plan-owned subset (Expert
+  // parallel; the whole domain by default) inside the pool's owner filter.
   std::set<ExpertKey> all_keys;
   for (std::size_t pool = 0; pool < catalogs.size(); ++pool) {
     const auto& catalog = catalogs[pool];
+    const auto admitted = [&](const RoutedDomainSpec& domain) {
+      const auto begin = std::max<std::uint64_t>(domain.owned_expert_start, catalog.settings.expert_id_begin);
+      const auto end = std::min<std::uint64_t>(
+          static_cast<std::uint64_t>(domain.owned_expert_start) + domain.owned_expert_count,
+          catalog.settings.expert_id_end);
+      return std::pair<std::uint64_t, std::uint64_t>{begin, std::max(begin, end)};
+    };
     std::uint64_t expected = 0;
     for (const auto& domain : plan.routed_domains) {
       if (domain.expert_pool != pool) continue;
-      expected = add(expected, domain.expert_count);
+      const auto [begin, end] = admitted(domain);
+      expected = add(expected, end - begin);
       require(domain.top_k <= catalog.settings.arena_slots, "Expert Arena cannot hold one Top-K");
     }
     require(expected == catalog.experts.size(), "Model Expert domain cardinality differs");
     for (const auto& expert : catalog.experts) {
       require(all_keys.insert(expert.key).second, "duplicate Expert key across Model pools");
       const auto matches = std::count_if(plan.routed_domains.begin(), plan.routed_domains.end(), [&](const auto& domain) {
+        const auto [begin, end] = admitted(domain);
         return domain.expert_pool == pool && expert.key.layer_id == domain.layer_id &&
-            expert.key.expert_id >= domain.expert_id_start &&
-            static_cast<std::uint64_t>(expert.key.expert_id) - domain.expert_id_start < domain.expert_count;
+            expert.key.expert_id >= begin && expert.key.expert_id < end;
       });
       require(matches == 1, "Model Expert key is outside its Plan domain");
     }
   }
+  // The default local store serves every routed id; a partially owned domain
+  // needs a store that serves only the owned subset (and its peers the rest).
+  require(factory != nullptr ||
+              std::all_of(plan.routed_domains.begin(), plan.routed_domains.end(),
+                          [](const auto& domain) {
+                            return domain.owned_expert_count == domain.expert_count;
+                          }),
+          "a partially owned Expert domain requires an owner-aware Expert store");
 #endif
   const auto alignment = number(resident.at("alignment"));
   require(alignment > 0 && (alignment & (alignment - 1)) == 0 && alignment <= SIZE_MAX, "Resident alignment is invalid");
@@ -545,14 +613,27 @@ std::unique_ptr<ModelRuntime> activate(
     pool_bytes = add(pool_bytes, multiply(sessions, sizeof(ExpertLeaseSet)));
   }
 #endif
-  const auto factory_bytes = add(
-      add(factory ? factory->additional_allocation_bytes : 0,
-          artifact_factory ? artifact_factory->additional_allocation_bytes : 0),
-      resident_factory ? add(resident_factory->additional_allocation_bytes,
-                             sizeof(ResidentPlacementOwners)) : 0);
-  const auto known_bytes = add(add(add(add(pack_bytes, alignment - 1), multiply(session_bytes, sessions)),
-                                   pool_bytes), factory_bytes);
+  // Peak of the known allocations. The mapped Resident source is read first;
+  // a Resident factory may place a copy and release that source before any
+  // Expert pool, session or artifact exists.
+  const auto source_bytes = add(pack_bytes, alignment - 1);
+  const auto placement_bytes = resident_factory ? add(resident_factory->additional_allocation_bytes,
+                                                      sizeof(ResidentPlacementOwners)) : 0;
+  const auto steady_bytes = add(add(add(pool_bytes, multiply(session_bytes, sessions)),
+                                    factory ? factory->additional_allocation_bytes : 0),
+                                artifact_factory ? artifact_factory->additional_allocation_bytes : 0);
+  const auto known_bytes = resident_factory && resident_factory->release_source_after_placement
+                               ? std::max(add(source_bytes, placement_bytes), add(placement_bytes, steady_bytes))
+                               : add(add(source_bytes, placement_bytes), steady_bytes);
   require(known_bytes <= ceiling, "known Model Package allocations exceed ceiling");
+  // Memory Rule H1: the known peak leaves at least the floor of MemTotal (the
+  // declared ceiling additionally carries the external baseline X_ext).
+  const auto mem_total = mem_total_bytes();
+  require(mem_total > memory_floor_bytes && known_bytes <= mem_total - memory_floor_bytes,
+          "Memory Rule H1: known Model Package allocations " + std::to_string(known_bytes) +
+              " exceed MemTotal - " + std::to_string(memory_floor_bytes >> 30U) + " GiB (" +
+              std::to_string(mem_total > memory_floor_bytes ? mem_total - memory_floor_bytes : 0) +
+              "); derive the Activation with mirage size-activation");
   // No second full-size upload buffer: fill the existing mapped-host platform
   // allocation directly. This budget is not a full native-overhead/UMA proof.
   try {
@@ -591,8 +672,17 @@ std::unique_ptr<ModelRuntime> activate(
     require(address != 0 && placed.bytes == pack_bytes && placed.owner && placed.owner.use_count() > 0 &&
                 address % alignment == 0 && placed.bytes <= UINTPTR_MAX - address,
             "Resident image factory returned invalid span/alignment/ownership");
+    const auto source_begin = reinterpret_cast<std::uintptr_t>(owner->region.device);
+    const bool aliases_source = address >= source_begin && address - source_begin < owner->region.bytes;
     placed.owner = std::make_shared<ResidentPlacementOwners>(ResidentPlacementOwners{owner, std::move(placed.owner)});
     resident_image = std::move(placed);
+    if (resident_factory->release_source_after_placement) {
+      // Nothing has been launched yet, so unregistering the mapped bytes is
+      // safe; `image` must not be read past this point. FDs stay retained.
+      require(!aliases_source, "Resident placement aliases the mapped source image; it cannot be released");
+      platform->release(owner->region);
+      owner->region = {};
+    }
   }
   std::vector<std::shared_ptr<ExpertStorePort>> stores;
 #if defined(MIRAGE_HAS_NATIVE_PACKAGE_RUNTIME)

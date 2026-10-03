@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mirage::model_runtime_candidate {
@@ -90,6 +91,23 @@ class ModelRuntime final {
 
   [[nodiscard]] ModelSession open_session();
   [[nodiscard]] ModelRuntimeSnapshot snapshot() const noexcept;
+  // The Resident operand view `view_id` of the Plan exactly as the Plugins
+  // receive it (device = Resident image base + view offset; host null), for
+  // model-specific callers that launch a model's kernels outside the Plan
+  // (e.g. a layer-major prefill). Read-only; valid for the Runtime's life.
+  // Throws ModelRuntimeError(invalid_plan) when the Plan has no such view.
+  [[nodiscard]] BufferView resident_view(std::string_view view_id) const;
+  // Optional, before the first open_session(): each Resident node running one
+  // of `kernel_ids` that directly follows a routed node, and shares no Plan
+  // buffer with it, is launched on a per-session side stream when the routed
+  // node is reached (after the Router, before its IDs are read on the host),
+  // with its own workspace, so it runs alongside the routed dispatch; the
+  // session stream waits for it at the node's own Plan position. The listed
+  // kernels must enqueue only on their launch stream and issue no
+  // collectives. Allocates one side stream, two events and a workspace per
+  // session slot. Returns the number of forked nodes (0: none qualifies or
+  // the platform has no stream waits). Graph capture never forks.
+  std::size_t enable_side_forks(std::span<const std::string> kernel_ids);
   void shutdown() noexcept;
 
  private:
@@ -112,12 +130,37 @@ class ModelSession final {
   [[nodiscard]] BufferView input(std::size_t ordinal) const;
   [[nodiscard]] std::size_t output_count() const noexcept;
   [[nodiscard]] BufferView output(std::size_t ordinal) const;
+  // Session-state buffers (Plan storage session_state) in Plan buffer order,
+  // with their Plan buffer IDs. For callers that save and restore
+  // model-specific parts of the state (rollback snapshots, several logical
+  // histories multiplexed on one Session). The Runtime zeroes them on open and
+  // reset and otherwise leaves every byte to the Plugins. run() has completed
+  // all of its device work when it returns; copies the caller makes between
+  // steps must complete before the next run() (the Session stream does not
+  // order against the caller's streams).
+  [[nodiscard]] std::size_t state_count() const noexcept;
+  [[nodiscard]] BufferView state(std::size_t ordinal) const;
+  [[nodiscard]] const std::string& state_id(std::size_t ordinal) const;
 
   void run(std::size_t tokens);
   // Run the same stateful Plan prefix without its terminal output-only nodes.
   // The skipped suffix is derived from validated Plan storage, per Session.
   [[nodiscard]] bool supports_state_only() const noexcept;
   void run_state_only(std::size_t tokens);
+  // Execute the state-only prefix once, eagerly, with one-token launches at
+  // the current position, then commit `positions` positions instead of one.
+  // For Plans whose Plugins stage a multi-position chunk outside the Plan's
+  // ports (a Plugin-private contract of their activation input, e.g. a
+  // chunked prefill); the Runtime interprets nothing beyond the position range.
+  void run_state_only_chunk(std::size_t positions);
+  // Set the committed position (<= the Plan's max_positions) without touching
+  // any state byte. The caller asserts that the session state now is the state
+  // after `position` tokens of its history, e.g. because it restored the
+  // position-dependent bytes from its own copy, or because the Plan's state
+  // beyond `position` is dead (row counts derived from the position). The
+  // Runtime interprets nothing else; a prepared graph replays at the new
+  // position. Requires an open, healthy (not poisoned) Session.
+  void set_position(std::uint64_t position);
   // Optional T1 native graph preparation before inference. Same Plan/Plugins,
   // stable private cursor, no position commit or model step during capture.
   // Requires every Resident kernel to admit device_position and every Expert
@@ -134,7 +177,7 @@ class ModelSession final {
  private:
   ModelSession(std::shared_ptr<detail::ModelRuntimeState> state,
                std::size_t slot) noexcept;
-  void run_impl(std::size_t tokens, bool state_only);
+  void run_impl(std::size_t tokens, bool state_only, std::size_t commit);
   void close() noexcept;
 
   std::shared_ptr<detail::ModelRuntimeState> state_;

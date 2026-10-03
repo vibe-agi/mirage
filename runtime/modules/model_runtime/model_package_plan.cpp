@@ -442,10 +442,19 @@ PlanSpec project_model_plan_v1(const Json& input, const Json& resident,
   }
   std::vector<bool> pool_used(pools.size(), false);
   for (const auto& domain : input.at("routed_domains")) {
-    fields(domain, {"domain_id", "layer_id", "router_node_id", "expert_node_id",
-                    "route_ids_buffer", "route_weights_buffer", "expert_id_start",
-                    "expert_count", "top_k", "expert_kernel_id",
-                    "expert_kernel_plugin_abi", "quantization_id"});
+    // Optional Expert-parallel ownership (both fields or neither).
+    const bool owned = domain.is_object() && domain.contains("owned_expert_start");
+    if (owned)
+      fields(domain, {"domain_id", "layer_id", "router_node_id", "expert_node_id",
+                      "route_ids_buffer", "route_weights_buffer", "expert_id_start",
+                      "expert_count", "top_k", "expert_kernel_id",
+                      "expert_kernel_plugin_abi", "quantization_id",
+                      "owned_expert_start", "owned_expert_count"});
+    else
+      fields(domain, {"domain_id", "layer_id", "router_node_id", "expert_node_id",
+                      "route_ids_buffer", "route_weights_buffer", "expert_id_start",
+                      "expert_count", "top_k", "expert_kernel_id",
+                      "expert_kernel_plugin_abi", "quantization_id"});
     require(unsigned_integer(domain.at("expert_kernel_plugin_abi")) == kernel_plugin_abi_v1,
             "Model Package domain Kernel Plugin ABI is unsupported");
     const auto start = number32(domain.at("expert_id_start"));
@@ -454,6 +463,12 @@ PlanSpec project_model_plan_v1(const Json& input, const Json& resident,
     require(count != 0 && top_k != 0 && top_k <= count &&
                 static_cast<std::uint64_t>(start) + count <= (std::uint64_t{1} << 32),
             "Model Package Expert domain range is invalid");
+    const auto owned_start = owned ? number32(domain.at("owned_expert_start")) : start;
+    const auto owned_count = owned ? number32(domain.at("owned_expert_count")) : count;
+    require(owned_count != 0 && owned_start >= start &&
+                static_cast<std::uint64_t>(owned_start) + owned_count <=
+                    static_cast<std::uint64_t>(start) + count,
+            "Model Package owned Expert range lies outside its domain");
     const auto pool = pool_ids.at(ExpertPoolKey{
         domain.at("expert_kernel_id"), domain.at("quantization_id")});
     pool_used[pool] = true;
@@ -463,7 +478,7 @@ PlanSpec project_model_plan_v1(const Json& input, const Json& resident,
         buffer_ids.at(domain.at("route_ids_buffer")),
         buffer_ids.at(domain.at("route_weights_buffer")),
         start, count, top_k, domain.at("expert_kernel_id"),
-        domain.at("quantization_id"), pool});
+        domain.at("quantization_id"), pool, owned_start, owned_count});
   }
   require(std::find(pool_used.begin(), pool_used.end(), false) == pool_used.end(),
           "Model Package has an unused Expert pool");
