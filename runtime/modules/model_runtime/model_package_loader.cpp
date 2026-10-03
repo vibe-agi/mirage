@@ -38,6 +38,7 @@ void fields(const Json& value, std::initializer_list<std::string_view> names) {
   for (auto name : names) require(value.contains(name), "Model Package field is missing: " + std::string(name));
 }
 
+#if defined(MIRAGE_HAS_NATIVE_PACKAGE_RUNTIME)
 // Every required field, optional ones allowed, nothing else.
 void fields(const Json& value, std::initializer_list<std::string_view> names,
             std::initializer_list<std::string_view> optional) {
@@ -47,6 +48,7 @@ void fields(const Json& value, std::initializer_list<std::string_view> names,
   for (auto name : optional) present += value.contains(name) ? 1 : 0;
   require(value.size() == names.size() + present, "Model Package fields differ");
 }
+#endif
 
 std::string text(const Json& value) {
   require(value.is_string(), "Model Package value must be a string");
