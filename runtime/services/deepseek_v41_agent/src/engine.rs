@@ -1176,11 +1176,8 @@ mod tests {
 
     #[tokio::test]
     async fn max_new_tokens_and_cancel_commit_only_fed_tokens() {
-        let config = MockConfig {
-            decode_delay: Duration::from_millis(5),
-            ..MockConfig::default()
-        };
-        let backend = MockBackend::new(config, fixed_script((40..60).collect()));
+        let mut backend = MockBackend::new(MockConfig::default(), fixed_script((40..60).collect()));
+        let mut pause = backend.pause_request("b", 3);
         let mock_stats = backend.stats();
         let engine = Engine::new(Arc::new(backend), EngineConfig::default());
 
@@ -1191,6 +1188,10 @@ mod tests {
         assert_eq!(engine.slots()[0].tokens, 3 + 3);
 
         let mut rx = engine.submit(job("b", &[0, 2, 3, 40, 41, 42, 43, 7], 16)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), &mut pause.entered).await.unwrap().unwrap();
+        // Deliberately stall this runtime beyond the old decode window. The
+        // worker stays at token three until the engine observes cancellation.
+        std::thread::sleep(Duration::from_millis(150));
         let mut seen = 0;
         while let Some(event) = rx.recv().await {
             if matches!(event, JobEvent::Token(_)) {
@@ -1201,20 +1202,21 @@ mod tests {
             }
         }
         drop(rx);
-        // Wait for the engine to observe the cancel and commit.
-        for _ in 0..200 {
-            if !engine.busy() {
-                break;
+        tokio::time::timeout(Duration::from_secs(2), &mut pause.cancelled).await.unwrap().unwrap();
+        // The engine retains its backend run until Done. Wait for that exact
+        // completion boundary before reading the committed history/statistics.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.busy() {
+                tokio::task::yield_now().await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        }).await.unwrap();
         let stats = engine.stats();
         assert_eq!(stats.cancelled, 1);
-        // The cancel reaches the backend some decode steps after the third
-        // token (how many depends on scheduling): at least the two tokens fed
-        // before the third was sampled, and fewer than max_new_tokens.
+        // The gate stops before feeding the third sampled token, so exactly
+        // the first two completion tokens were committed.
         let history = engine.slots()[0].tokens;
         assert!((8 + 2..8 + 16).contains(&history), "history {history}");
+        assert_eq!(history, 8 + 2);
         // Only fed tokens were committed: continuing exactly the committed
         // history (the script's tokens 40, 41, ...) keeps all of it, and the
         // backend's digest of its own history matches the engine's.
@@ -1236,11 +1238,8 @@ mod tests {
 
     #[tokio::test]
     async fn queue_is_fifo_bounded_and_abandoned_waiters_never_run() {
-        let config = MockConfig {
-            prefill_delay: Duration::from_millis(20),
-            ..MockConfig::default()
-        };
-        let backend = MockBackend::new(config, fixed_script(vec![9]));
+        let mut backend = MockBackend::new(MockConfig::default(), fixed_script(vec![9]));
+        let mut pause = backend.pause_request("first", 0);
         let stats = backend.stats();
         let engine = Engine::new(
             Arc::new(backend),
@@ -1250,7 +1249,11 @@ mod tests {
             },
         );
         let first = engine.submit(job("first", &[0, 1, 2], 4)).unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::timeout(Duration::from_secs(2), &mut pause.entered).await.unwrap().unwrap();
+        // Even a scheduling stall longer than the old prefill window cannot
+        // complete the first request while its explicit gate remains held.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(engine.busy());
         let second = engine.submit(job("second", &[0, 3, 4], 4)).unwrap();
         let third = engine.submit(job("third", &[0, 5, 6], 4)).unwrap();
         assert!(matches!(
@@ -1258,6 +1261,7 @@ mod tests {
             Err(SubmitError::QueueFull { .. })
         ));
         drop(second);
+        drop(pause);
         let first = drain(first).await;
         let third = drain(third).await;
         assert!(matches!(first.last(), Some(JobEvent::Finished { .. })));

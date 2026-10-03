@@ -658,6 +658,50 @@ pub struct MockBackend {
     info: BackendInfo,
     core: Arc<Mutex<MockCore>>,
     stats: Arc<Mutex<MockStats>>,
+    #[cfg(test)]
+    pause: Option<Arc<MockPauseGate>>,
+}
+
+#[cfg(test)]
+struct MockPauseGate {
+    request_id: String,
+    after_tokens: usize,
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    cancelled: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release_tx: std::sync::mpsc::Sender<()>,
+    release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+impl MockPauseGate {
+    fn wait(&self) {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        let _ = self.release_rx.lock().unwrap().recv();
+    }
+
+    fn cancel(&self) {
+        if let Some(cancelled) = self.cancelled.lock().unwrap().take() {
+            let _ = cancelled.send(());
+        }
+        let _ = self.release_tx.send(());
+    }
+}
+
+/// Releases a paused worker on assertion failure as well as normal completion.
+#[cfg(test)]
+pub(crate) struct MockPause {
+    pub entered: tokio::sync::oneshot::Receiver<()>,
+    pub cancelled: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+impl Drop for MockPause {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+    }
 }
 
 impl MockBackend {
@@ -667,6 +711,8 @@ impl MockBackend {
             info: core.info(),
             stats: core.stats(),
             core: Arc::new(Mutex::new(core)),
+            #[cfg(test)]
+            pause: None,
         }
     }
 
@@ -676,6 +722,23 @@ impl MockBackend {
 
     pub fn control(&self) -> Arc<Mutex<MockCore>> {
         self.core.clone()
+    }
+
+    /// Hold one request before generation (0) or after emitting N tokens.
+    #[cfg(test)]
+    pub(crate) fn pause_request(&mut self, request_id: &str, after_tokens: usize) -> MockPause {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (cancelled_tx, cancelled) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        self.pause = Some(Arc::new(MockPauseGate {
+            request_id: request_id.into(),
+            after_tokens,
+            entered: Mutex::new(Some(entered_tx)),
+            cancelled: Mutex::new(Some(cancelled_tx)),
+            release_tx: release.clone(),
+            release_rx: Mutex::new(release_rx),
+        }));
+        MockPause { entered, cancelled, release }
     }
 }
 
@@ -689,18 +752,41 @@ impl SessionBackend for MockBackend {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let core = self.core.clone();
+        #[cfg(test)]
+        let gate = self.pause.as_ref().filter(|gate| gate.request_id == request.request_id).cloned();
+        #[cfg(test)]
+        let worker_gate = gate.clone();
         std::thread::Builder::new()
             .name("mirage-mock-backend".into())
             .spawn(move || {
                 let mut core = core.lock().expect("mock core");
+                #[cfg(test)]
+                if let Some(gate) = worker_gate.as_ref().filter(|gate| gate.after_tokens == 0) {
+                    gate.wait();
+                }
+                #[cfg(test)]
+                let mut tokens = 0;
                 core.generate(&request, &worker_cancel, &mut |event| {
+                    #[cfg(test)]
+                    let is_token = matches!(event, BackendEvent::Token(_));
                     let _ = tx.send(event);
+                    #[cfg(test)]
+                    if is_token {
+                        tokens += 1;
+                        if let Some(gate) = worker_gate.as_ref().filter(|gate| gate.after_tokens == tokens) {
+                            gate.wait();
+                        }
+                    }
                 });
             })
             .map_err(|error| format!("cannot start mock backend thread: {error}"))?;
         Ok(BackendRun {
             events: rx,
-            cancel: Box::new(move || cancel.store(true, Ordering::SeqCst)),
+            cancel: Box::new(move || {
+                cancel.store(true, Ordering::SeqCst);
+                #[cfg(test)]
+                if let Some(gate) = gate { gate.cancel(); }
+            }),
         })
     }
 }
