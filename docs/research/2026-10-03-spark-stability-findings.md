@@ -32,6 +32,8 @@ Worker 在该轮负载下的 SM 频率最低 2,197 MHz、中位数 2,398 MHz；�
 
 18:46:53 再次只读检查：两台均 48°C、GPU utilization 0%、SM 2,405 MHz，当前启动周期的热限频计数均为零，boot ID 均未变化。Head `/healthz` 为 200/ok、空闲，自恢复后统计仍只有一个请求。本轮没有追加模型负载，因此不能用这段空闲时间算作负载稳定性通过。快照为证据目录的 `post-design-host-check.json`。
 
+19:29编制实施计划时再次只读核对，两台仍48°C/空闲、boot ID未变化；生产前端env中的`MIRAGE_BACKEND_STALL_S`实际为600秒（源码默认值为0，不能混为现网设置）。两个推理容器restart policy均为no、cgroup_parent为空，不能假定停止Docker启动进程即可停止容器。证据为同目录`plan-preflight-hosts.json`与`plan-current-service-settings.json`。
+
 两台存在同一自定义开机服务 `/etc/systemd/system/mirage-gpu-clock.service`，执行：
 
 ```text
