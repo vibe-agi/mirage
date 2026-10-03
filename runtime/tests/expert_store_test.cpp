@@ -639,13 +639,61 @@ void test_shared_reservations_and_failed_owner() {
   }
 }
 
-void test_rollback_preserves_queued_prefetch_owner() {
+void test_required_key_upgrades_queued_prefetch_placement() {
   Fixture fixture({3, 2, 2, 2, 2, EngineKind::memory, {}});
   auto& store = fixture.store();
   fixture.acquire_release({{0, 0}, {0, 1}});
   const auto stream_first = store.acquire_stream({1, 0});
   const auto stream_second = store.acquire_stream({1, 1});
-  const std::vector<ExpertKey> pending{{2, 1}}, keys{{2, 0}, {2, 1}};
+  const std::vector<ExpertKey> pending{{2, 1}}, keys{{2, 1}};
+  const auto prefetch = store.prefetch(pending, ExpertAdmission::stream);
+  require(store.counters().arena.queued == 1, "prefetch did not queue behind stream pins");
+  std::atomic<int> completed{0}, failed{0};
+  std::atomic_bool start{false};
+  std::thread demand([&] {
+    while (!start.load()) std::this_thread::yield();
+    std::size_t context = d::no_index;
+    try {
+      context = store.acquire(keys, ExpertAdmission::cache, true);
+      fixture.check_block(store.demand(context).entries[0]);
+      require(store.demand(context).read_count == 0, "demand stole queued prefetch accounting");
+      store.release(context);
+      context = d::no_index;
+      ++completed;
+    } catch (...) {
+      if (context != d::no_index) store.release(context);
+      ++failed;
+    }
+  });
+  allocations = 0;
+  count_allocations = true;
+  start = true;
+  const bool finished = bounded_wait([&] { return completed + failed == 1; });
+  count_allocations = false;
+  if (!finished) store.shutdown();
+  demand.join();
+  fixture.check_block(stream_first);
+  fixture.check_block(stream_second);
+  const auto status = store.prefetch_status(prefetch);
+  store.release_stream_layer(1);
+  store.drop_prefetch(prefetch);
+  require(finished && completed == 1 && failed == 0 && status.issued == 1 &&
+              status.completed == 1 && status.failed == 0,
+          "single required key could not place queued prefetch in evictable cache (2s watchdog)");
+  require(allocations == 0, "queued required placement allocated after activation");
+  require(fixture.memory().submitted() == 5, "queued demand duplicated the prefetch read");
+  require(store.idle(), "queued prefetch overlap leaked reservations");
+}
+
+void test_rollback_preserves_queued_prefetch_owner() {
+  Fixture fixture({3, 2, 2, 2, 2, EngineKind::memory, {}});
+  auto& store = fixture.store();
+  fixture.acquire_release({{0, 0}, {0, 1}});
+  const std::vector<ExpertKey> held{{0, 0}};
+  const auto cache_lease = store.acquire(held, ExpertAdmission::cache, true);
+  const auto stream_first = store.acquire_stream({1, 0});
+  const auto stream_second = store.acquire_stream({1, 1});
+  const std::vector<ExpertKey> pending{{2, 0}}, keys{{2, 0}, {2, 1}};
   const auto prefetch = store.prefetch(pending, ExpertAdmission::stream);
   require(store.counters().arena.queued == 1, "prefetch did not queue behind stream pins");
   std::atomic<int> completed{0}, failed{0};
@@ -664,6 +712,15 @@ void test_rollback_preserves_queued_prefetch_owner() {
       ++failed;
     }
   });
+  // The queued first key can reserve a cache slot, but the second key
+  // cannot fit until the delivered cache lease is released. Rollback must
+  // restore the pending owner, which can then use the freed cache slot.
+  const bool rolled_back = bounded_wait([&] {
+    return store.counters().arena.aborts != 0 && store.prefetch_status(prefetch).done;
+  });
+  const bool no_partial_demand = fixture.memory().submitted() == 5 && completed == 0;
+  fixture.check_block(store.demand(cache_lease).entries[0]);
+  store.release(cache_lease);
   const bool finished = bounded_wait([&] { return completed + failed == 1; });
   if (!finished) store.shutdown();
   demand.join();
@@ -672,7 +729,7 @@ void test_rollback_preserves_queued_prefetch_owner() {
   const auto status = store.prefetch_status(prefetch);
   store.release_stream_layer(1);
   store.drop_prefetch(prefetch);
-  require(finished && completed == 1 && failed == 0 && status.issued == 1 &&
+  require(rolled_back && no_partial_demand && finished && completed == 1 && failed == 0 && status.issued == 1 &&
               status.completed == 1 && status.failed == 0,
           "rollback stranded a queued prefetch or lost shared I/O ownership");
   require(store.idle(), "queued prefetch overlap leaked reservations");
@@ -1785,6 +1842,7 @@ int main(int argc, char** argv) {
     run("test_complete_demand_reservations", [] { test_complete_demand_reservations(); });
     run("test_complete_stream_reservations", [] { test_complete_demand_reservations(true); });
     run("test_shared_reservations_and_failed_owner", test_shared_reservations_and_failed_owner);
+    run("test_required_key_upgrades_queued_prefetch_placement", test_required_key_upgrades_queued_prefetch_placement);
     run("test_rollback_preserves_queued_prefetch_owner", test_rollback_preserves_queued_prefetch_owner);
     run("test_blocked_reservation_allows_independent_progress", [] { test_blocked_reservation_allows_independent_progress(); });
     run("test_stream_layer_release_wakes_reservation", [] { test_blocked_reservation_allows_independent_progress(true); });

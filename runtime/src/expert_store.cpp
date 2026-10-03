@@ -553,6 +553,34 @@ void ExpertStore::cancel_pending_locked(const std::size_t page) noexcept {
   ready_changed_.notify_all();
 }
 
+void ExpertStore::start_pending_read_locked(const FaultTicket& ticket) {
+  const auto page = ticket.page;
+  const auto entry = pending_[page];
+  pending_remove_locked(page);
+  std::size_t metric = 0;
+  if (entry.origin == ReadOrigin::demand) {
+    auto& context = demands_[entry.origin_index];
+    if (context.in_use && context.epoch == entry.origin_epoch) metric = context.read_count++;
+  }
+  start_read_locked(ticket, entry.admission, entry.origin, entry.origin_index,
+                    entry.origin_epoch, metric);
+  // The requester's pin is taken now: the block cannot be recycled between
+  // its completion and the requester's wake-up.
+  if (entry.origin == ReadOrigin::demand) {
+    auto& context = demands_[entry.origin_index];
+    if (context.in_use && context.epoch == entry.origin_epoch) {
+      auto& target = context.pages[entry.demand_page];
+      target.token = arena_.pin(page, false, true);
+      target.pinned = true;
+      target.wait = PageWait::io;
+    }
+  } else if (entry.origin == ReadOrigin::stream && !stream_pins_[page].pinned) {
+    stream_pins_[page].token = arena_.pin(page, false, true);
+    stream_pins_[page].pinned = true;
+    ++stream_pin_count_;
+  }
+}
+
 void ExpertStore::start_pending_locked() {
   if (shutting_down_) return;
   bool prefetch_blocked = false;
@@ -580,29 +608,7 @@ void ExpertStore::start_pending_locked() {
       page = next;
       continue;
     }
-    pending_remove_locked(page);
-    std::size_t metric = 0;
-    if (entry.origin == ReadOrigin::demand) {
-      auto& context = demands_[entry.origin_index];
-      if (context.in_use && context.epoch == entry.origin_epoch) metric = context.read_count++;
-    }
-    start_read_locked(*ticket, entry.admission, entry.origin, entry.origin_index,
-                      entry.origin_epoch, metric);
-    // The requester's pin is taken now: the block cannot be recycled between
-    // its completion and the requester's wake-up.
-    if (entry.origin == ReadOrigin::demand) {
-      auto& context = demands_[entry.origin_index];
-      if (context.in_use && context.epoch == entry.origin_epoch) {
-        auto& target = context.pages[entry.demand_page];
-        target.token = arena_.pin(page, false, true);
-        target.pinned = true;
-        target.wait = PageWait::io;
-      }
-    } else if (entry.origin == ReadOrigin::stream && !stream_pins_[page].pinned) {
-      stream_pins_[page].token = arena_.pin(page, false, true);
-      stream_pins_[page].pinned = true;
-      ++stream_pin_count_;
-    }
+    start_pending_read_locked(*ticket);
     page = next;
   }
 }
@@ -874,23 +880,21 @@ bool ExpertStore::reserve_required_locked(const std::size_t context_index) {
   for (std::size_t item = 0; item < context.unique; ++item) {
     auto& entry = context.pages[item];
     if (entry.optional || entry.pinned) continue;
-    // A queued prefetch/stream read keeps its owner and accounting. Retry
-    // after its owner places or cancels it instead of replacing its request.
-    if (arena_.page(entry.page).state != PageState::queued) {
-      if (const auto ticket = place_locked(entry.page, context.admission, true)) {
-        entry.token = LeaseToken{ticket->page, ticket->slot, ticket->generation};
-        entry.reserved = true;
-        invalidate_locked(ticket->evicted_page);
-        // This eviction is real even if a later reservation cannot fit.
-        // Account for a discarded guess now rather than at I/O submission.
-        auto& io = slot_io_[ticket->slot];
-        if (ticket->evicted_page.has_value() && io.unused_spec) {
-          ++(io.prefill_spec ? stats_.prefill_spec_wasted : stats_.spec_wasted);
-          io.unused_spec = false;
-        }
-        evicted = evicted || ticket->evicted_page.has_value();
-        continue;
+    // A queued read may use this demand's placement privileges. Keep its
+    // pending owner linked until commit so rollback can restore the queue.
+    if (const auto ticket = place_locked(entry.page, context.admission, true)) {
+      entry.token = LeaseToken{ticket->page, ticket->slot, ticket->generation};
+      entry.reserved = true;
+      invalidate_locked(ticket->evicted_page);
+      // This eviction is real even if a later reservation cannot fit.
+      // Account for a discarded guess now rather than at I/O submission.
+      auto& io = slot_io_[ticket->slot];
+      if (ticket->evicted_page.has_value() && io.unused_spec) {
+        ++(io.prefill_spec ? stats_.prefill_spec_wasted : stats_.spec_wasted);
+        io.unused_spec = false;
       }
+      evicted = evicted || ticket->evicted_page.has_value();
+      continue;
     }
     release_reservations_locked(context_index);
     // Rollback can turn an evicted cache slot into a free slot usable by a
@@ -911,6 +915,7 @@ void ExpertStore::release_reservations_locked(const std::size_t context_index) {
     if (entry.reserved) {
       static_cast<void>(arena_.fail_fault(
           FaultTicket{entry.token.page, entry.token.slot, entry.token.generation, std::nullopt}));
+      if (pending_[entry.page].linked) arena_.mark_queued(entry.page);
       entry.reserved = false;
     }
     if (entry.pinned) static_cast<void>(arena_.unpin(entry.token));
@@ -927,16 +932,25 @@ void ExpertStore::issue_reserved_locked(const std::size_t context_index) {
     if (entry.reserved) {
       const FaultTicket ticket{entry.token.page, entry.token.slot,
                                entry.token.generation, std::nullopt};
-      start_read_locked(ticket, context.admission, ReadOrigin::demand,
-                        static_cast<std::uint32_t>(context_index), context.epoch,
-                        context.read_count++);
+      if (pending_[entry.page].linked) {
+        // The placement belongs to this complete set, but the read still
+        // belongs to its original prefetch/stream requester.
+        start_pending_read_locked(ticket);
+        note_use_locked(ticket.slot);
+        ++counters_.coalesced;
+        ++stats_.decode_inflight;
+      } else {
+        start_read_locked(ticket, context.admission, ReadOrigin::demand,
+                          static_cast<std::uint32_t>(context_index), context.epoch,
+                          context.read_count++);
+        context.admission == ExpertAdmission::cache ? ++counters_.cache_misses
+                                                    : ++counters_.stream_misses;
+        ++stats_.decode_misses;
+      }
       entry.reserved = false;  // the I/O thread now owns the fault
       entry.token = arena_.pin(entry.page, false, true);
       entry.pinned = true;
       entry.wait = PageWait::io;
-      context.admission == ExpertAdmission::cache ? ++counters_.cache_misses
-                                                  : ++counters_.stream_misses;
-      ++stats_.decode_misses;
     } else {
       note_use_locked(entry.token.slot);
       static_cast<void>(arena_.unprotect(entry.page));

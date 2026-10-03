@@ -317,6 +317,7 @@ class ExpertStore {
                            std::uint64_t origin_epoch, std::size_t demand_page);
   void pending_remove_locked(std::size_t page) noexcept;
   void cancel_pending_locked(std::size_t page) noexcept;
+  void start_pending_read_locked(const FaultTicket& ticket);
   void start_pending_locked();
   void issue_prewarm_locked();
   void promote_locked(std::size_t page);
