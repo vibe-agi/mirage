@@ -85,9 +85,7 @@ class PackingTest(unittest.TestCase):
             interrupt_source_read(model / manifest.ranges[0].shard, read_number),
             self.assertRaisesRegex(OSError, "injected source read"),
         ):
-            pack_owner(
-                manifest, model, "a", output, alignment=8, checkpoint_ranges=1
-            )
+            pack_owner(manifest, model, "a", output, alignment=8, checkpoint_ranges=1)
 
     def _assert_unpublished(self, output):
         self.assertFalse((output / "index.json").exists())
@@ -284,7 +282,9 @@ class PackingTest(unittest.TestCase):
                     pack_owner(manifest, model, "a", output, alignment=8)
                 self._assert_unpublished(output)
                 self.assertEqual(receipt_path.read_bytes(), receipt_bytes)
-                self.assertEqual((output / "experts.pack.partial").read_bytes(), partial)
+                self.assertEqual(
+                    (output / "experts.pack.partial").read_bytes(), partial
+                )
 
     def test_rejects_legacy_receipt_and_requires_new_output_directory(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -306,7 +306,9 @@ class PackingTest(unittest.TestCase):
             self.assertEqual(receipt_path.read_bytes(), receipt_bytes)
             self.assertEqual((output / "experts.pack.partial").read_bytes(), partial)
 
-    def test_resumes_verified_prefix_with_garbage_tail_without_rereading_it(self) -> None:
+    def test_resumes_verified_prefix_with_garbage_tail_without_rereading_it(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             model = root / "model"
@@ -342,7 +344,10 @@ class PackingTest(unittest.TestCase):
 
     def test_durable_digest_covers_padding(self) -> None:
         for corrupt_padding in (False, True):
-            with self.subTest(corrupt=corrupt_padding), tempfile.TemporaryDirectory() as raw:
+            with (
+                self.subTest(corrupt=corrupt_padding),
+                tempfile.TemporaryDirectory() as raw,
+            ):
                 root = Path(raw)
                 model = root / "model"
                 output = root / "packed"
@@ -372,7 +377,8 @@ class PackingTest(unittest.TestCase):
                 receipt = json.loads(receipt_bytes)
                 self.assertEqual(receipt["pack_bytes"], len(payload))
                 self.assertEqual(
-                    receipt["durable_prefix_sha256"], hashlib.sha256(payload).hexdigest()
+                    receipt["durable_prefix_sha256"],
+                    hashlib.sha256(payload).hexdigest(),
                 )
                 if corrupt_padding:
                     payload = b"ex!" + bytes(5) + b"ex"
@@ -381,14 +387,20 @@ class PackingTest(unittest.TestCase):
                         pack_owner(manifest, model, "a", output, alignment=8)
                     self._assert_unpublished(output)
                     self.assertEqual(partial.read_bytes(), payload)
-                    self.assertEqual((output / "receipt.json").read_bytes(), receipt_bytes)
+                    self.assertEqual(
+                        (output / "receipt.json").read_bytes(), receipt_bytes
+                    )
                 else:
                     # All ranges are committed; resume must not read sources.
                     with interrupt_source_read(model / manifest.ranges[0].shard, 1):
                         result = pack_owner(manifest, model, "a", output, alignment=8)
-                    self.assertEqual(result.pack_sha256, hashlib.sha256(payload).hexdigest())
+                    self.assertEqual(
+                        result.pack_sha256, hashlib.sha256(payload).hexdigest()
+                    )
 
-    def test_failed_checkpoint_keeps_previous_receipt_across_multiple_resumes(self) -> None:
+    def test_failed_checkpoint_keeps_previous_receipt_across_multiple_resumes(
+        self,
+    ) -> None:
         for failure in ("fsync", "receipt_replace"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as raw:
                 root = Path(raw)
