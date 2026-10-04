@@ -150,7 +150,9 @@ void SessionEngine::History::push(std::int64_t token) {
 }
 
 SessionEngine::SessionEngine(std::vector<SlotModel*> slots, std::uint64_t vocab_size)
-    : slots_(std::move(slots)), histories_(slots_.size()), vocab_size_(vocab_size) {
+    : slots_(std::move(slots)), histories_(slots_.size()),
+      writers_(slots_.size()), readers_(slots_.size()), needs_recovery_(slots_.size()),
+      vocab_size_(vocab_size) {
   if (slots_.empty() || vocab_size_ == 0 ||
       vocab_size_ > std::numeric_limits<std::uint32_t>::max() ||
       std::any_of(slots_.begin(), slots_.end(), [](const SlotModel* slot) {
@@ -177,43 +179,41 @@ bool SessionEngine::supports_fork() const {
                      [](const SlotModel* slot) { return slot->supports_fork(); });
 }
 
-void SessionEngine::recover(std::size_t slot) {
-  histories_.at(slot).truncate(0);
-  slots_.at(slot)->reset();
-}
-
-bool SessionEngine::prefill(std::size_t slot, std::span<const std::int64_t> tokens,
-                            bool want_last, const GenerateObserver& observer,
-                            const std::atomic_bool& cancel, std::int64_t& greedy,
-                            std::size_t& steps) {
-  auto& model = *slots_[slot];
-  auto& history = histories_[slot];
-  const auto chunk = model.max_run_tokens();
-  auto reported = Clock::now();
-  for (std::size_t offset = 0; offset < tokens.size();) {
-    if (cancel.load(std::memory_order_acquire)) return false;
-    const auto count = std::min(chunk, tokens.size() - offset);
-    const bool last = offset + count == tokens.size();
-    const auto span = tokens.subspan(offset, count);
-    const auto result = model.run(span, want_last && last);
-    ++steps;
-    for (const auto token : span) history.push(token);
-    if (want_last && last) greedy = result;
-    offset += count;
-    // The model may observe peer memory at the completed run boundary. Keep
-    // the executed history, including the final chunk, before stopping.
-    if (cancel.load(std::memory_order_acquire)) return false;
-    if (observer.progress && Clock::now() - reported >= std::chrono::seconds(1)) {
-      observer.progress(history.tokens.size());
-      reported = Clock::now();
-    }
+void SessionEngine::release_source(Cursor& cursor) noexcept {
+  if (cursor.source_leased) {
+    --readers_[*cursor.command.fork_from];
+    cursor.source_leased = false;
   }
-  return true;
 }
 
-GenerateResult SessionEngine::generate(const GenerateCommand& command,
-                                       const GenerateObserver& observer,
-                                       const std::atomic_bool& cancel) {
+void SessionEngine::retire(RequestCursorId id) noexcept {
+  const auto found = cursors_.find(id);
+  if (found == cursors_.end()) return;
+  release_source(found->second);
+  writers_[found->second.command.slot] = 0;
+  if (sampling_cursor_ == id) sampling_cursor_ = 0;
+  cursors_.erase(found);
+}
+
+void SessionEngine::recover(std::size_t slot) {
+  auto& history = histories_.at(slot);
+  // A waiting fork still depends on this source's state. Captured forks own
+  // their replay data and no longer hold a source lease.
+  for (auto it = cursors_.begin(); it != cursors_.end();) {
+    const auto& cursor = it->second;
+    const auto id = it->first;
+    ++it;
+    if (cursor.command.slot == slot ||
+        (cursor.source_leased && *cursor.command.fork_from == slot)) retire(id);
+  }
+  needs_recovery_[slot] = true;
+  sampling_cursor_ = 0;
+  history.truncate(0);
+  slots_[slot]->reset();
+  needs_recovery_[slot] = false;
+}
+
+RequestCursorId SessionEngine::begin(const GenerateCommand& command) {
   reject_unless(command.slot < slots_.size(), "slot does not exist");
   auto& model = *slots_[command.slot];
   auto& history = histories_[command.slot];
@@ -240,97 +240,228 @@ GenerateResult SessionEngine::generate(const GenerateCommand& command,
                 "request exceeds slot capacity");
   reject_unless(command.sampling.greedy() || model.supports_sampling(),
                 "sampling is not supported by this model");
-  model.set_sampling(command.sampling);
-  if (observer.admitted) observer.admitted();
+  reject_unless(!needs_recovery_[command.slot], "slot requires recovery");
+  reject_unless(writers_[command.slot] == 0 && readers_[command.slot] == 0, "slot is busy");
+  if (fork) {
+    reject_unless(!needs_recovery_[*fork], "fork source requires recovery");
+    reject_unless(writers_[*fork] == 0, "fork source is busy");
+  }
+  reject_unless(next_cursor_ != 0, "cursor IDs exhausted");
+  Cursor cursor;
+  cursor.command = command;
+  cursor.result.reused = command.keep;
+  cursor.source_leased = fork.has_value();
+  const auto id = next_cursor_;
+  // Finish all potentially throwing allocations before acquiring leases.
+  cursors_.emplace(id, std::move(cursor));
+  ++next_cursor_;
+  writers_[command.slot] = id;
+  if (fork) ++readers_[*fork];
+  return id;
+}
 
-  GenerateResult result;
-  result.reused = command.keep;
-  const auto finish = [&](SessionStopReason stop) {
+void SessionEngine::cancel(RequestCursorId id) {
+  if (const auto found = cursors_.find(id); found != cursors_.end()) found->second.cancelled = true;
+}
+
+std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, AdvanceBudget budget,
+                                                    const GenerateObserver& observer,
+                                                    const std::atomic_bool& cancel_flag) {
+  const auto found = cursors_.find(id);
+  reject_unless(found != cursors_.end(), "cursor does not exist");
+  reject_unless(budget.max_input_tokens != 0, "advance budget must be positive");
+  auto& cursor = found->second;
+  const auto& command = cursor.command;
+  const auto slot = command.slot;
+  auto& model = *slots_[slot];
+  auto& history = histories_[slot];
+  const auto cancelled = [&] {
+    return cursor.cancelled || cancel_flag.load(std::memory_order_acquire);
+  };
+  const auto admit = [&] {
+    if (!cursor.admitted) {
+      cursor.admitted = true;
+      if (observer.admitted) observer.admitted();
+    }
+  };
+  const auto finish = [&](SessionStopReason stop) -> std::optional<GenerateResult> {
+    auto result = cursor.result;
     result.stop = stop;
     result.position = history.tokens.size();
     result.digest = history.digests.back();
+    retire(id);
     return result;
   };
-  if (fork) {
-    // Start from the source slot's state (a checkpoint at or below `keep`, or
-    // nothing when the source's state was lost) and replay the rest of the
-    // kept prefix from the source's history.
-    auto& source = *slots_[*fork];
-    const std::vector<std::int64_t> prefix(
-        kept.tokens.begin(), kept.tokens.begin() + static_cast<std::ptrdiff_t>(command.keep));
-    std::uint64_t restored = 0;
-    if (source.state_lost()) model.reset();
-    else restored = model.fork_from(source, command.keep);
-    history.truncate(0);
-    if (restored > command.keep) throw std::runtime_error("model fork exceeds the kept prefix");
-    const auto length = static_cast<std::size_t>(restored);
-    for (std::size_t index = 0; index < length; ++index) history.push(prefix[index]);
-    result.reused = length;
-    const std::vector<std::int64_t> replay(prefix.begin() + static_cast<std::ptrdiff_t>(length), prefix.end());
-    std::int64_t unused{};
-    if (!replay.empty() &&
-        !prefill(command.slot, replay, false, observer, cancel, unused, result.forward_steps))
+  try {
+    if (cancelled()) {
+      // Keep request_begin/request_stats balanced even when cancellation
+      // forbids the usual sampling admission and all other model work.
+      admit();
       return finish(SessionStopReason::cancelled);
-  } else if (model.state_lost()) {
-    // The target lost this slot's state: recompute the kept prefix.
-    const std::vector<std::int64_t> replay(
-        history.tokens.begin(),
-        history.tokens.begin() + static_cast<std::ptrdiff_t>(command.keep));
-    history.truncate(0);
-    result.reused = 0;
-    model.reset();
-    std::int64_t unused{};
-    if (!replay.empty() &&
-        !prefill(command.slot, replay, false, observer, cancel, unused, result.forward_steps))
-      return finish(SessionStopReason::cancelled);
-  } else if (command.keep < history.tokens.size()) {
-    // The model keeps history[..restored] (exact truncation: all of `keep`;
-    // a snapshot below it; or nothing after a reset) and the engine replays
-    // the rest of the kept prefix.
-    const auto restored = model.truncate(command.keep);
-    if (restored > command.keep) {
-      history.truncate(0);
-      throw std::runtime_error("model rollback exceeds the kept prefix");
     }
-    const auto length = static_cast<std::size_t>(restored);
-    const std::vector<std::int64_t> replay(
-        history.tokens.begin() + static_cast<std::ptrdiff_t>(length),
-        history.tokens.begin() + static_cast<std::ptrdiff_t>(command.keep));
-    history.truncate(length);
-    result.reused = length;
-    std::int64_t unused{};
-    if (!replay.empty() &&
-        !prefill(command.slot, replay, false, observer, cancel, unused, result.forward_steps))
-      return finish(SessionStopReason::cancelled);
-  }
-  // Shared-prefix boundaries the frontend named inside the suffix this
-  // request runs, then the history before the final prompt token (the
-  // likeliest rollback target of a retried or re-rendered last turn).
-  const auto prompt_end = history.tokens.size() + command.append.size();
-  for (const auto position : command.rollback_points)
-    if (position >= history.tokens.size() && position < prompt_end)
-      model.mark_rollback_point(position, RollbackHint::shared_prefix);
-  model.mark_rollback_point(prompt_end - 1, RollbackHint::turn);
-  std::int64_t next{};
-  if (!prefill(command.slot, command.append, true, observer, cancel, next,
-               result.forward_steps))
-    return finish(SessionStopReason::cancelled);
-  if (observer.prefilled) observer.prefilled(result.reused, history.tokens.size());
-  for (;;) {
-    if (cancel.load(std::memory_order_acquire)) return finish(SessionStopReason::cancelled);
-    if (std::find(command.eos_ids.begin(), command.eos_ids.end(), next) !=
-        command.eos_ids.end())
+    // Some slots share one sampler. Restore parameters on every cursor switch;
+    // uninterrupted legacy generation still admits sampling exactly once.
+    if (sampling_cursor_ != id) {
+      model.set_sampling(command.sampling);
+      sampling_cursor_ = id;
+      if (cancelled()) {
+        admit();
+        return finish(SessionStopReason::cancelled);
+      }
+    }
+    admit();
+    if (cancelled()) return finish(SessionStopReason::cancelled);
+    if (!cursor.prepared) {
+      const auto fork = command.fork_from;
+      if (fork) {
+        const auto& source_history = histories_[*fork].tokens;
+        cursor.replay.assign(source_history.begin(),
+                             source_history.begin() + static_cast<std::ptrdiff_t>(command.keep));
+        auto& source = *slots_[*fork];
+        std::uint64_t restored = 0;
+        if (cancelled()) return finish(SessionStopReason::cancelled);
+        if (source.state_lost()) model.reset();
+        else restored = model.fork_from(source, command.keep);
+        history.truncate(0);
+        if (restored > command.keep) throw std::runtime_error("model fork exceeds the kept prefix");
+        const auto length = static_cast<std::size_t>(restored);
+        for (std::size_t index = 0; index < length; ++index) history.push(cursor.replay[index]);
+        cursor.replay_offset = length;
+        cursor.result.reused = length;
+        release_source(cursor);
+      } else if (model.state_lost() || command.keep < history.tokens.size()) {
+        cursor.replay.assign(history.tokens.begin(),
+                             history.tokens.begin() + static_cast<std::ptrdiff_t>(command.keep));
+        std::uint64_t restored = 0;
+        if (cancelled()) return finish(SessionStopReason::cancelled);
+        if (model.state_lost()) model.reset();
+        else restored = model.truncate(command.keep);
+        if (restored > command.keep) {
+          history.truncate(0);
+          throw std::runtime_error("model rollback exceeds the kept prefix");
+        }
+        const auto length = static_cast<std::size_t>(restored);
+        history.truncate(length);
+        cursor.replay_offset = length;
+        cursor.result.reused = length;
+      }
+      cursor.prepared = true;
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+    } else if (model.state_lost()) {
+      // Another slot can lose shared device state while this cursor waits.
+      // Rebuild the committed prefix before resuming its replay/prompt/feed.
+      auto replay = history.tokens;
+      replay.insert(replay.end(), cursor.replay.begin() +
+                                     static_cast<std::ptrdiff_t>(cursor.replay_offset), cursor.replay.end());
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      model.reset();
+      history.truncate(0);
+      cursor.replay = std::move(replay);
+      cursor.replay_offset = 0;
+      cursor.result.reused = 0;
+      cursor.hints_marked = false;
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+    }
+
+    const auto limit = std::min(budget.max_input_tokens, model.max_run_tokens());
+    if (limit == 0) throw std::runtime_error("model run extent is zero");
+    const auto progress = [&] {
+      if (observer.progress && Clock::now() - cursor.reported >= std::chrono::seconds(1)) {
+        observer.progress(history.tokens.size());
+        cursor.reported = Clock::now();
+      }
+    };
+    if (cursor.replay_offset < cursor.replay.size()) {
+      const auto count = std::min(limit, cursor.replay.size() - cursor.replay_offset);
+      const auto tokens = std::span<const std::int64_t>(cursor.replay).subspan(cursor.replay_offset, count);
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      model.run(tokens, false);
+      ++cursor.result.forward_steps;
+      for (const auto token : tokens) history.push(token);
+      cursor.replay_offset += count;
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      progress();
+      return std::nullopt;
+    }
+    if (!cursor.hints_marked) {
+      const auto prompt_end = command.keep + command.append.size();
+      for (const auto position : command.rollback_points) {
+        if (position >= history.tokens.size() && position < prompt_end) {
+          if (cancelled()) return finish(SessionStopReason::cancelled);
+          model.mark_rollback_point(position, RollbackHint::shared_prefix);
+          if (cancelled()) return finish(SessionStopReason::cancelled);
+        }
+      }
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      model.mark_rollback_point(prompt_end - 1, RollbackHint::turn);
+      cursor.hints_marked = true;
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+    }
+    if (cursor.append_offset < command.append.size()) {
+      const auto count = std::min(limit, command.append.size() - cursor.append_offset);
+      const auto tokens = std::span<const std::int64_t>(command.append).subspan(cursor.append_offset, count);
+      const bool last = cursor.append_offset + count == command.append.size();
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      const auto next = model.run(tokens, last);
+      ++cursor.result.forward_steps;
+      for (const auto token : tokens) history.push(token);
+      cursor.append_offset += count;
+      if (last) cursor.sampled = next;
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      progress();
+      if (!last) return std::nullopt;
+    } else if (cursor.pending_feed) {
+      const auto feed = *cursor.pending_feed;
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
+      ++cursor.result.forward_steps;
+      history.push(feed);
+      cursor.pending_feed.reset();
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+    }
+    if (!cursor.prefilled) {
+      cursor.prefilled = true;
+      if (observer.prefilled) observer.prefilled(cursor.result.reused, history.tokens.size());
+    }
+    if (cancelled()) return finish(SessionStopReason::cancelled);
+    const auto next = cursor.sampled.value();
+    if (std::find(command.eos_ids.begin(), command.eos_ids.end(), next) != command.eos_ids.end())
       return finish(SessionStopReason::eos);
-    if (!valid(next)) throw std::runtime_error("model greedy token is outside the vocabulary");
+    if (next < 0 || static_cast<std::uint64_t>(next) >= vocab_size_)
+      throw std::runtime_error("model greedy token is outside the vocabulary");
     if (observer.token && !observer.token(next)) return finish(SessionStopReason::cancelled);
-    ++result.completion_tokens;
-    if (result.completion_tokens == command.max_new_tokens)
+    ++cursor.result.completion_tokens;
+    cursor.pending_feed = next;
+    cursor.sampled.reset();
+    if (cursor.result.completion_tokens == command.max_new_tokens)
       return finish(SessionStopReason::max_new_tokens);
-    if (cancel.load(std::memory_order_acquire)) return finish(SessionStopReason::cancelled);
-    const std::int64_t feed = next;
-    next = model.run(std::span<const std::int64_t>(&feed, 1), true);
-    ++result.forward_steps;
-    history.push(feed);
+    if (cancelled()) return finish(SessionStopReason::cancelled);
+    return std::nullopt;
+  } catch (...) {
+    // No subsequent admission may mistake potentially partial device work for
+    // a committed state. recover() is required even after the lease is freed.
+    needs_recovery_[slot] = true;
+    // set_sampling may have changed shared parameters before throwing, even
+    // though sampling_cursor_ still names the previously running request.
+    sampling_cursor_ = 0;
+    retire(id);
+    throw;
+  }
+}
+
+GenerateResult SessionEngine::generate(const GenerateCommand& command,
+                                       const GenerateObserver& observer,
+                                       const std::atomic_bool& cancel_flag) {
+  const auto id = begin(command);
+  try {
+    const AdvanceBudget budget{slots_[command.slot]->max_run_tokens()};
+    for (;;) {
+      if (auto result = advance(id, budget, observer, cancel_flag)) return *result;
+    }
+  } catch (...) {
+    // Also retire if querying the legacy chunk size itself failed.
+    retire(id);
+    throw;
   }
 }
 

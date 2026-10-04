@@ -18,6 +18,7 @@
 // model-independent algorithm and transport; targets implement SlotModel.
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -26,6 +27,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mirage::model_service {
@@ -103,7 +105,8 @@ class SlotModel {
   // backend_ready "sampling"; requests that sample are rejected otherwise).
   [[nodiscard]] virtual bool supports_sampling() const { return false; }
   // Parameters for the tokens run() returns until the next call; the engine
-  // calls it at the start of every request, before any run().
+  // restores it at admission and whenever execution switches requests, before
+  // any model work. Uninterrupted advances retain the same parameters.
   virtual void set_sampling(const SamplingParams& sampling) { static_cast<void>(sampling); }
   // Whether fork_from() starts this slot from another slot's state instead of
   // recomputing (advertised as backend_ready "fork" when every slot does; the
@@ -160,6 +163,8 @@ struct GenerateObserver final {
   // Returns false when the sink failed; generation then stops as cancelled.
   std::function<bool(std::int64_t token)> token;
   // After validation and set_sampling admission, before prompt/history mutation.
+  // A request cancelled before model work still admits once, without calling
+  // set_sampling, so request begin/end accounting remains balanced.
   std::function<void()> admitted{};
 };
 
@@ -175,16 +180,38 @@ inline constexpr std::uint64_t history_digest_seed = 0xcbf29ce484222325ULL;
 [[nodiscard]] std::uint64_t history_digest_push(std::uint64_t digest,
                                                 std::int64_t token) noexcept;
 
+using RequestCursorId = std::uint64_t;
+
+struct AdvanceBudget final {
+  std::size_t max_input_tokens{256};
+};
+
 class SessionEngine final {
  public:
   SessionEngine(std::vector<SlotModel*> slots, std::uint64_t vocab_size);
+
+  // All cursor operations, including cancel(), run on the engine's calling
+  // thread. Use advance's atomic flag for cancellation from another thread.
+  // begin validates and owns a copy, leases the destination and any fork
+  // source, and performs no model mutation or observer calls.
+  RequestCursorId begin(const GenerateCommand& command);
+  // At most one run and one output; nullopt means yielded. Completion retires
+  // the ID. Invalid IDs/budgets throw RequestRejected without side effects.
+  // Other failures retire the cursor and require recover() before slot reuse.
+  std::optional<GenerateResult> advance(RequestCursorId id, AdvanceBudget budget,
+                                        const GenerateObserver& observer,
+                                        const std::atomic_bool& cancel);
+  // Marks an active cursor; unknown/retired IDs are harmless. The next advance
+  // returns cancelled without new model work and releases its leases.
+  void cancel(RequestCursorId id);
 
   // Throws RequestRejected (slot untouched) or any model error (slot state
   // unknown; call recover()).
   GenerateResult generate(const GenerateCommand& command,
                           const GenerateObserver& observer,
                           const std::atomic_bool& cancel);
-  // Reset a slot after a model error. Throws when the model cannot reset.
+  // Invalidate the slot's cursor and uncaptured forks, then reset. A failed
+  // reset leaves the slot unavailable until recovery succeeds.
   void recover(std::size_t slot);
 
   [[nodiscard]] std::size_t slot_count() const noexcept { return slots_.size(); }
@@ -202,13 +229,27 @@ class SessionEngine final {
     void truncate(std::size_t length);
     void push(std::int64_t token);
   };
-  bool prefill(std::size_t slot, std::span<const std::int64_t> tokens,
-               bool want_last, const GenerateObserver& observer,
-               const std::atomic_bool& cancel, std::int64_t& greedy,
-               std::size_t& steps);
+  struct Cursor final {
+    GenerateCommand command;
+    GenerateResult result;
+    std::vector<std::int64_t> replay;
+    std::size_t replay_offset{}, append_offset{};
+    // A sampled token has not been emitted; a pending feed has been emitted
+    // exactly once but is not yet part of committed history.
+    std::optional<std::int64_t> sampled, pending_feed;
+    bool prepared{}, admitted{}, hints_marked{}, prefilled{}, cancelled{}, source_leased{};
+    std::chrono::steady_clock::time_point reported{std::chrono::steady_clock::now()};
+  };
+  void release_source(Cursor& cursor) noexcept;
+  void retire(RequestCursorId id) noexcept;
 
   std::vector<SlotModel*> slots_;
   std::vector<History> histories_;
+  std::unordered_map<RequestCursorId, Cursor> cursors_;
+  std::vector<RequestCursorId> writers_;
+  std::vector<std::size_t> readers_;
+  std::vector<bool> needs_recovery_;
+  RequestCursorId next_cursor_{1}, sampling_cursor_{};
   std::uint64_t vocab_size_{};
 };
 

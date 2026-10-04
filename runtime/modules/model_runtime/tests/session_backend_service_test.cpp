@@ -44,11 +44,13 @@ class FakeSlot final : public service::SlotModel {
     snapshots.clear();
     lost = false;
     ++resets;
+    fault("reset");
   }
   bool state_lost() const override { return lost; }
   std::uint64_t truncate(std::uint64_t position) override {
     require(position < state.size(), "truncate target is not below the history");
     ++truncations;
+    fault("truncate");
     pending_.clear();  // pending hints belong to the old history
     if (rollback_ == Rollback::exact) {
       state.resize(position);
@@ -69,6 +71,7 @@ class FakeSlot final : public service::SlotModel {
     return 0;
   }
   void mark_rollback_point(std::uint64_t position, service::RollbackHint kind) override {
+    fault("hint");
     hints.push_back(position);
     kinds.push_back(kind);
     pending_.push_back(position);
@@ -98,6 +101,8 @@ class FakeSlot final : public service::SlotModel {
       offset = end;
     }
     ++runs;
+    extents.push_back(tokens.size());
+    if (after_run) after_run();
     progress.fetch_add(1, std::memory_order_release);
     run_tokens += tokens.size();
     full_runs += want_greedy;
@@ -107,8 +112,9 @@ class FakeSlot final : public service::SlotModel {
     for (const auto token : state) value = (value * 31 + token) % 97;
     // A "draw" keyed by the seed and the absolute position, like a real
     // sampler: continuing a history draws what a fresh run draws.
-    if (!params.greedy())
-      value = (value + static_cast<std::int64_t>((params.seed + state.size()) % 89)) % 97;
+    const auto& draw = shared_sampling ? *shared_sampling : params;
+    if (!draw.greedy())
+      value = (value + static_cast<std::int64_t>((draw.seed + state.size()) % 89)) % 97;
     return 2 + value;
   }
   bool supports_sampling() const override { return sampling_; }
@@ -125,14 +131,24 @@ class FakeSlot final : public service::SlotModel {
         if (snapshot.size() <= position && snapshot.size() > state.size()) state = snapshot;
       if (!state.empty()) snapshots.push_back(state);
     }
+    fault("fork");
     forked_from = state.size();
     return state.size();
   }
   void set_sampling(const service::SamplingParams& sampling) override {
     params = sampling;
+    if (shared_sampling) *shared_sampling = sampling;
     ++sampling_calls;
+    fault("sampling");
   }
 
+  std::string fail_operation;
+  void fault(const char* operation) const {
+    if (fail_operation == operation) throw std::runtime_error("injected model operation failure");
+  }
+  std::function<void()> after_run;
+  std::vector<std::size_t> extents;
+  service::SamplingParams* shared_sampling{};
   std::vector<std::int64_t> state;
   bool lost{};
   std::vector<std::vector<std::int64_t>> snapshots;
@@ -179,6 +195,475 @@ struct Collector final {
     return observer;
   }
 };
+
+// Cursor checks inspect each yield, including replay, rather than only the
+// terminal result. Observers must stay attached to their own request.
+struct CursorRun final {
+  Collector output;
+  std::size_t admitted{}, prefilled{};
+  std::optional<service::GenerateResult> result;
+  service::GenerateObserver observer() {
+    auto observer = output.observer();
+    observer.admitted = [this] { ++admitted; };
+    observer.prefilled = [this](std::size_t reused, std::size_t) {
+      ++prefilled;
+      output.prefilled_reused = reused;
+    };
+    return observer;
+  }
+  void step(service::SessionEngine& engine, FakeSlot& slot, service::RequestCursorId id,
+            std::size_t slot_index, std::size_t budget, const std::atomic_bool& cancel) {
+    const auto runs = slot.runs;
+    const auto tokens = output.tokens.size();
+    result = engine.advance(id, {budget}, observer(), cancel);
+    require(slot.runs - runs <= 1 && output.tokens.size() - tokens <= 1,
+            "advance exceeded one run/output");
+    if (slot.runs != runs)
+      require(slot.extents.back() <= std::min(budget, slot.max_run_tokens()),
+              "advance exceeded input budget");
+    const std::vector<std::int64_t> history(engine.history(slot_index).begin(),
+                                          engine.history(slot_index).end());
+    require(history == slot.state && engine.digest(slot_index) == digest(history, history.size()),
+            "yield did not preserve committed state/digest");
+    if (result)
+      require(result->position == history.size() && result->digest == engine.digest(slot_index) &&
+                  result->completion_tokens == output.tokens.size(), "cursor result accounting differs");
+  }
+  void finish(service::SessionEngine& engine, FakeSlot& slot, service::RequestCursorId id,
+              std::size_t slot_index, std::size_t budget, const std::atomic_bool& cancel) {
+    for (std::size_t bound = 0; !result && bound < 2048; ++bound)
+      step(engine, slot, id, slot_index, budget, cancel);
+    require(result.has_value(), "cursor did not terminate");
+  }
+};
+
+template <typename F> void rejected(F&& action) {
+  bool threw = false;
+  try { action(); } catch (const service::RequestRejected&) { threw = true; }
+  require(threw, "cursor operation was not rejected");
+}
+
+void cursor_budget_yields() {
+  for (const auto budget : {1U, 2U, 256U}) {
+    FakeSlot slot(1024, true, 4);
+    service::SessionEngine engine({&slot}, 128);
+    std::atomic_bool cancel{false};
+    auto request = command("bounded", 0, digest({}, 0), {0, 5, 6}, 3);
+    const auto id = engine.begin(request);
+    request.append[0] = 99;  // begin owns its copy
+    require(id != 0 && slot.runs == 0 && slot.sampling_calls == 0 && slot.hints.empty(),
+            "begin performed model work");
+    CursorRun run;
+    run.finish(engine, slot, id, 0, budget, cancel);
+    require(run.admitted == 1 && run.prefilled == 1 &&
+                run.output.tokens == std::vector<std::int64_t>({53, 84, 9}) &&
+                slot.state == std::vector<std::int64_t>({0, 5, 6, 53, 84}) &&
+                run.result->stop == service::SessionStopReason::max_new_tokens &&
+                run.result->forward_steps == (3 + std::min(budget, 4U) - 1) / std::min(budget, 4U) + 2,
+            "bounded generation changed frozen greedy tokens/accounting");
+  }
+  // Budget above 256 must not shrink the legacy model chunk.
+  FakeSlot slot(2048, true, 512);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  Collector output;
+  engine.generate(command("legacy-chunk", 0, digest({}, 0), std::vector<std::int64_t>(513, 2), 1),
+                  output.observer(), cancel);
+  require(slot.extents == std::vector<std::size_t>({512, 1}), "legacy prefill chunk shrank");
+}
+
+void cursor_interleaved_matches_isolated() {
+  FakeSlot a(128, true, 4), b(128, true, 4), isolated(128, true, 4);
+  service::SessionEngine engine({&a, &b}, 128), reference({&isolated}, 128);
+  std::atomic_bool cancel{false};
+  const auto first = command("a", 0, digest({}, 0), {0, 5, 6}, 4);
+  auto second = command("b", 0, digest({}, 0), {0, 9, 7, 8, 3}, 1);
+  second.slot = 1;
+  Collector expected;
+  const auto expected_result = reference.generate(first, expected.observer(), cancel);
+  const auto aid = engine.begin(first), bid = engine.begin(second);
+  CursorRun one, two;
+  for (std::size_t bound = 0; (!one.result || !two.result) && bound < 64; ++bound) {
+    if (!one.result) one.step(engine, a, aid, 0, 1, cancel);
+    if (!two.result) two.step(engine, b, bid, 1, 2, cancel);
+  }
+  require(one.result && two.result && one.output.tokens == expected.tokens && a.state == isolated.state &&
+              one.result->digest == expected_result.digest && one.admitted == 1 && one.prefilled == 1 &&
+              two.admitted == 1 && two.prefilled == 1 && two.result->completion_tokens == 1,
+          "interleaved cursors differ from isolated generation");
+}
+
+void cursor_sampled_interleaving() {
+  service::SamplingParams shared;
+  FakeSlot a(128, true, 4, true), b(128, true, 4, true);
+  a.shared_sampling = b.shared_sampling = &shared;
+  service::SessionEngine engine({&a, &b}, 128);
+  std::atomic_bool cancel{false};
+  auto first = command("a", 0, digest({}, 0), {0, 5, 6}, 5), second = first;
+  first.sampling = {0.5F, 0.9F, 40, 1234};
+  second.sampling = {1.5F, 0.5F, 10, 98};
+  second.slot = 1;
+  Collector expected_a, expected_b;
+  FakeSlot ia(128, true, 4, true), ib(128, true, 4, true);
+  service::SessionEngine isolated_a({&ia}, 128), isolated_b({&ib}, 128);
+  isolated_a.generate(first, expected_a.observer(), cancel);
+  auto reference_b = second;
+  reference_b.slot = 0;
+  isolated_b.generate(reference_b, expected_b.observer(), cancel);
+  const auto aid = engine.begin(first), bid = engine.begin(second);
+  CursorRun one, two;
+  for (std::size_t bound = 0; (!one.result || !two.result) && bound < 64; ++bound) {
+    if (!one.result) one.step(engine, a, aid, 0, 2, cancel);
+    if (!two.result) two.step(engine, b, bid, 1, 1, cancel);
+  }
+  require(one.result && two.result && one.output.tokens == expected_a.tokens &&
+              two.output.tokens == expected_b.tokens && a.state == ia.state && b.state == ib.state &&
+              one.output.tokens != two.output.tokens, "interleaving contaminated the shared sampler");
+}
+
+void cursor_cancel_pending_output() {
+  {
+    FakeSlot slot(64, true, 4);
+    service::SessionEngine engine({&slot}, 128);
+    std::atomic_bool cancel{false};
+    const auto id = engine.begin(command("cancel-before-start", 0, digest({}, 0), {0, 5, 6}, 3));
+    engine.cancel(id);
+    CursorRun run;
+    run.finish(engine, slot, id, 0, 1, cancel);
+    require(run.admitted == 1 && run.prefilled == 0 && slot.sampling_calls == 0 &&
+                slot.runs == 0 && slot.hints.empty() && slot.state.empty(),
+            "pre-start cancellation skipped admission or performed model work");
+  }
+  for (const bool external : {false, true}) {
+    FakeSlot slot(64, true, 4);
+    service::SessionEngine engine({&slot}, 128);
+    std::atomic_bool cancel{false};
+    const auto id = engine.begin(command("cancel", 0, digest({}, 0), {0, 5, 6}, 4));
+    CursorRun run;
+    run.step(engine, slot, id, 0, 256, cancel);
+    require(!run.result && run.output.tokens == std::vector<std::int64_t>({53}) && slot.state.size() == 3,
+            "cursor did not yield between output and feed");
+    const auto runs = slot.runs;
+    if (external) cancel = true;
+    else engine.cancel(id);
+    run.step(engine, slot, id, 0, 256, cancel);
+    require(run.result && run.result->stop == service::SessionStopReason::cancelled &&
+                run.result->completion_tokens == 1 && run.result->forward_steps == 1 && slot.runs == runs &&
+                slot.state == std::vector<std::int64_t>({0, 5, 6}), "cancel fed or duplicated pending output");
+  }
+  // Cancellation during the last prompt run commits the chunk and suppresses prefilled/output.
+  FakeSlot slot(64, true, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  slot.after_run = [&] { cancel = true; };
+  CursorRun run;
+  run.finish(engine, slot, engine.begin(command("during", 0, digest({}, 0), {0, 5, 6}, 3)), 0, 256, cancel);
+  require(run.result->stop == service::SessionStopReason::cancelled && run.prefilled == 0 &&
+              run.result->position == 3 && run.result->forward_steps == 1 && run.output.tokens.empty(),
+          "cancellation discarded final prompt commitment");
+  slot.after_run = {};
+  cancel = false;
+  // A completed decode operation commits its previously emitted feed even
+  // when the model cancels; its new sampled token must never reach the sink.
+  CursorRun decode;
+  const auto decode_id = engine.begin(command("decode-cancel", 3, engine.digest(0), {7}, 3));
+  decode.step(engine, slot, decode_id, 0, 1, cancel);
+  const auto emitted = decode.output.tokens;
+  slot.after_run = [&] { cancel = true; };
+  decode.step(engine, slot, decode_id, 0, 1, cancel);
+  require(decode.result && decode.result->position == 5 && decode.result->completion_tokens == 1 &&
+              decode.output.tokens == emitted && slot.state.back() == emitted.back(),
+          "decode cancellation lost commitment or emitted a new sample");
+  slot.after_run = {};
+  cancel = false;
+  engine.recover(0);
+  Collector restored;
+  engine.generate(command("restore", 0, digest({}, 0), {0, 5, 6}, 1), restored.observer(), cancel);
+  auto sink = run.observer();
+  sink.token = [](std::int64_t) { return false; };
+  auto id = engine.begin(command("sink", 3, engine.digest(0), {8}, 2));
+  const auto stopped = engine.advance(id, {1}, sink, cancel);
+  require(stopped && stopped->completion_tokens == 0 && stopped->position == 4 &&
+              stopped->stop == service::SessionStopReason::cancelled, "sink rejection accounting differs");
+  slot.eos_at = 5;
+  CursorRun eos;
+  eos.finish(engine, slot, engine.begin(command("eos", 4, engine.digest(0), {9}, 4)), 0, 1, cancel);
+  require(eos.result->stop == service::SessionStopReason::eos && eos.output.tokens.empty() && eos.prefilled == 1,
+          "EOS before first output differs");
+}
+
+void cursor_rollback_and_lost_state_replay() {
+  for (const bool lost : {false, true}) {
+    FakeSlot slot(128, Rollback::snapshots, 4), fresh(128, true, 4);
+    service::SessionEngine engine({&slot}, 128), reference({&fresh}, 128);
+    std::atomic_bool cancel{false};
+    auto initial = command("first", 0, digest({}, 0), {0, 2, 3, 4, 5, 6, 7, 8, 9}, 3);
+    initial.rollback_points = {3};  // odd snapshot, replay past it
+    Collector ignored;
+    engine.generate(initial, ignored.observer(), cancel);
+    auto next = command("next", 7, digest(slot.state, 7), {20, 21, 22}, 3);
+    auto prompt = std::vector<std::int64_t>(slot.state.begin(), slot.state.begin() + 7);
+    prompt.insert(prompt.end(), next.append.begin(), next.append.end());
+    slot.lost = lost;
+    Collector expected;
+    reference.generate(command("reference", 0, digest({}, 0), prompt, 3), expected.observer(), cancel);
+    const auto id = engine.begin(next);
+    CursorRun run;
+    run.step(engine, slot, id, 0, 2, cancel);
+    require(!run.result && slot.state.size() == (lost ? 2 : 5) && run.prefilled == 0,
+            "history replay did not yield at the budget");
+    run.finish(engine, slot, id, 0, 2, cancel);
+    require(run.output.tokens == expected.tokens && slot.state == fresh.state &&
+                run.result->reused == (lost ? 0 : 3) && run.admitted == 1 && run.prefilled == 1,
+            "rollback/lost-state replay differs");
+  }
+}
+
+
+void cursor_lost_state_while_yielded() {
+  for (const bool pending_output : {false, true}) {
+    FakeSlot slot(64, true, 4), fresh(64, true, 4);
+    service::SessionEngine engine({&slot}, 128), reference({&fresh}, 128);
+    std::atomic_bool cancel{false};
+    const auto request = command("lost-while-waiting", 0, digest({}, 0), {0, 5, 6}, 3);
+    Collector expected;
+    reference.generate(request, expected.observer(), cancel);
+    const auto id = engine.begin(request);
+    CursorRun run;
+    run.step(engine, slot, id, 0, pending_output ? 256 : 1, cancel);
+    slot.lost = true;
+    run.step(engine, slot, id, 0, 1, cancel);
+    require(!run.result && slot.state.size() == 1 && run.output.tokens.size() == (pending_output ? 1 : 0),
+            "lost state resume duplicated output or exceeded replay budget");
+    run.finish(engine, slot, id, 0, 1, cancel);
+    require(run.output.tokens == expected.tokens && slot.state == fresh.state &&
+                run.admitted == 1 && run.prefilled == 1, "lost state while yielded changed continuation");
+  }
+  // Cancellation in replay exposes exactly its completed prefix, then reuse
+  // can continue from that digest without fabricating the rest of the keep.
+  FakeSlot slot(64, true, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  Collector first;
+  engine.generate(command("first", 0, digest({}, 0), {0, 5, 6, 7, 8}, 1), first.observer(), cancel);
+  auto request = command("replay-cancel", 5, engine.digest(0), {9}, 2);
+  slot.lost = true;
+  slot.after_run = [&] { cancel = true; };
+  CursorRun run;
+  run.finish(engine, slot, engine.begin(request), 0, 2, cancel);
+  require(run.result->position == 2 && run.result->forward_steps == 1 && run.result->completion_tokens == 0 &&
+              run.prefilled == 0 && slot.state == std::vector<std::int64_t>({0, 5}),
+          "replay cancellation fabricated history");
+  cancel = false;
+  slot.after_run = {};
+  CursorRun resumed;
+  resumed.finish(engine, slot, engine.begin(command("reuse", 2, engine.digest(0), {6, 7, 8}, 1)), 0, 2, cancel);
+  require(resumed.output.tokens == first.tokens, "cancelled replay slot was not reusable");
+}
+
+void cursor_fork_source_lease() {
+  FakeSlot source(128, Rollback::snapshots, 4), target(128, Rollback::snapshots, 4);
+  source.forks = target.forks = true;
+  service::SessionEngine engine({&source, &target}, 128);
+  std::atomic_bool cancel{false};
+  auto first = command("source", 0, digest({}, 0), {0, 2, 3, 4, 5, 6, 7, 8, 9}, 2);
+  first.rollback_points = {3};
+  Collector initial;
+  engine.generate(first, initial.observer(), cancel);
+  const auto prefix = source.state;
+  auto fork = command("fork", 7, digest(prefix, 7), {20, 21}, 3);
+  fork.slot = 1;
+  fork.fork_from = 0;
+  const auto id = engine.begin(fork);
+  rejected([&] { engine.begin(first); });
+  require(source.state == prefix && target.state.empty(), "fork admission changed state");
+  CursorRun run;
+  run.step(engine, target, id, 1, 1, cancel);
+  require(!run.result && target.state.size() == 4, "fork replay did not yield");
+  // Source lease ends once both state and owned replay tokens have been captured.
+  Collector replacement;
+  engine.generate(command("rewrite", 0, digest({}, 0), {99, 98}, 1), replacement.observer(), cancel);
+  run.finish(engine, target, id, 1, 1, cancel);
+  FakeSlot fresh(128, true, 4);
+  service::SessionEngine reference({&fresh}, 128);
+  auto prompt = std::vector<std::int64_t>(prefix.begin(), prefix.begin() + 7);
+  prompt.insert(prompt.end(), {20, 21});
+  Collector expected;
+  reference.generate(command("reference", 0, digest({}, 0), prompt, 3), expected.observer(), cancel);
+  require(run.output.tokens == expected.tokens && target.state == fresh.state && run.result->reused == 3,
+          "source mutation invalidated fork replay");
+  const auto writer = engine.begin(first);
+  rejected([&] { engine.begin(fork); });
+  engine.cancel(writer);
+  CursorRun cancelled;
+  cancelled.finish(engine, source, writer, 0, 1, cancel);
+  // Cancelling before capture releases both leases.
+  fork.keep = 0;
+  fork.keep_digest = digest({}, 0);
+  const auto waiting = engine.begin(fork);
+  engine.cancel(waiting);
+  require(engine.advance(waiting, {1}, {}, cancel)->stop == service::SessionStopReason::cancelled,
+          "waiting fork cancel differs");
+  const auto freed = engine.begin(first);
+  engine.cancel(freed);
+  engine.advance(freed, {1}, {}, cancel);
+}
+
+void cursor_busy_slot_rejected() {
+  FakeSlot slot(64, true, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  const auto request = command("a", 0, digest({}, 0), {0, 5, 6}, 3);
+  const auto id = engine.begin(request);
+  rejected([&] { engine.begin(request); });
+  rejected([&] { engine.advance(id, {0}, {}, cancel); });
+  require(slot.runs == 0 && slot.sampling_calls == 0 && engine.history(0).empty(),
+          "rejection changed active cursor state");
+  CursorRun run;
+  run.finish(engine, slot, id, 0, 1, cancel);
+  for (const auto kind : {0, 1, 2}) {
+    auto invalid = request;
+    if (kind == 0) invalid.append = {128};
+    if (kind == 1) invalid.keep_digest = 42;
+    if (kind == 2) invalid.max_new_tokens = 100;
+    const auto before = slot.state;
+    rejected([&] { engine.begin(invalid); });
+    require(slot.state == before, "invalid admission mutated history");
+  }
+  const auto next = engine.begin(request);
+  engine.cancel(next);
+  engine.advance(next, {1}, {}, cancel);
+}
+
+void cursor_exception_recovery() {
+  FakeSlot a(128, true, 4), b(128, true, 4);
+  service::SessionEngine engine({&a, &b}, 128);
+  std::atomic_bool cancel{false};
+  const auto first = command("a", 0, digest({}, 0), {0, 5, 6}, 3);
+  auto second = first;
+  second.slot = 1;
+  const auto aid = engine.begin(first), bid = engine.begin(second);
+  a.fail_at = 1;
+  bool failed = false;
+  try { engine.advance(aid, {1}, {}, cancel); } catch (const std::runtime_error&) { failed = true; }
+  require(failed, "injected cursor failure did not propagate");
+  rejected([&] { engine.advance(aid, {1}, {}, cancel); });
+  rejected([&] { engine.begin(first); });  // unknown device state requires recover
+  engine.cancel(aid);
+  engine.recover(0);
+  a.fail_at = 0;
+  CursorRun recovered, other;
+  recovered.finish(engine, a, engine.begin(first), 0, 2, cancel);
+  other.finish(engine, b, bid, 1, 2, cancel);
+  require(recovered.output.tokens == other.output.tokens, "failure leaked a lease or changed another request");
+  const auto stale = engine.begin(first);
+  engine.recover(0);
+  rejected([&] { engine.advance(stale, {1}, {}, cancel); });
+  // Recovering a pinned source also invalidates its waiting forks.
+  auto fork = second;
+  fork.fork_from = 0;
+  const auto fid = engine.begin(fork);
+  engine.recover(0);
+  rejected([&] { engine.advance(fid, {1}, {}, cancel); });
+  const auto freed = engine.begin(second);
+  engine.cancel(freed);
+  engine.advance(freed, {1}, {}, cancel);
+}
+
+
+void cursor_preparation_exceptions() {
+  for (const std::string operation : {"reset", "truncate", "fork", "hint", "sampling"}) {
+    FakeSlot source(64, true, 4), target(64, true, 4);
+    service::SessionEngine engine({&source, &target}, 128);
+    std::atomic_bool cancel{false};
+    const auto original = command("original", 0, digest({}, 0), {0, 5, 6, 7}, 1);
+    Collector ignored;
+    engine.generate(original, ignored.observer(), cancel);
+    auto request = command("failure", 3, digest(source.state, 3), {9}, 2);
+    auto* affected = &source;
+    if (operation == "fork") {
+      request.slot = 1;
+      request.fork_from = 0;
+      affected = &target;
+    }
+    if (operation == "reset") source.lost = true;
+    affected->fail_operation = operation;
+    const auto id = engine.begin(request);
+    bool failed = false;
+    try { engine.advance(id, {1}, {}, cancel); } catch (const std::runtime_error&) { failed = true; }
+    require(failed, "preparation failure did not propagate");
+    rejected([&] { engine.advance(id, {1}, {}, cancel); });
+    auto replacement = original;
+    replacement.slot = request.slot;
+    rejected([&] { engine.begin(replacement); });
+    affected->fail_operation.clear();
+    engine.recover(request.slot);
+    CursorRun run;
+    run.finish(engine, *affected, engine.begin(replacement), request.slot, 2, cancel);
+    require(run.result->completion_tokens == 1, "preparation exception leaked destination lease");
+    if (operation == "fork") {
+      const auto freed = engine.begin(original);
+      engine.cancel(freed);
+      engine.advance(freed, {1}, {}, cancel);
+    }
+  }
+  // A setter can mutate a shared sampler and then throw. The interrupted
+  // cursor must restore its parameters even though the switch never completed.
+  service::SamplingParams shared;
+  FakeSlot a(64, true, 4, true), b(64, true, 4, true), fresh(64, true, 4, true);
+  a.shared_sampling = b.shared_sampling = &shared;
+  service::SessionEngine engine({&a, &b}, 128), reference({&fresh}, 128);
+  std::atomic_bool cancel{false};
+  auto request = command("sampled", 0, digest({}, 0), {0, 5, 6}, 3);
+  request.sampling = {1.0F, 0.9F, 4, 1234};
+  Collector expected;
+  reference.generate(request, expected.observer(), cancel);
+  const auto aid = engine.begin(request);
+  CursorRun run;
+  run.step(engine, a, aid, 0, 1, cancel);
+  auto other = request;
+  other.slot = 1;
+  other.sampling.seed = 88;
+  b.fail_operation = "sampling";
+  bool failed = false;
+  try { engine.advance(engine.begin(other), {1}, {}, cancel); }
+  catch (const std::runtime_error&) { failed = true; }
+  require(failed, "shared sampler failure did not propagate");
+  run.finish(engine, a, aid, 0, 1, cancel);
+  require(run.output.tokens == expected.tokens, "failed sampling switch contaminated another cursor");
+  // A failed recovery still invalidates the cursor and blocks reuse until a
+  // successful reset, with no surviving source or destination lease.
+  b.fail_operation = "reset";
+  failed = false;
+  try { engine.recover(1); } catch (const std::runtime_error&) { failed = true; }
+  require(failed, "failed recovery did not propagate");
+  rejected([&] { engine.begin(other); });
+  b.fail_operation.clear();
+  engine.recover(1);
+  const auto freed = engine.begin(other);
+  engine.cancel(freed);
+  engine.advance(freed, {1}, {}, cancel);
+}
+
+void cursor_terminal_id_rejected() {
+  FakeSlot slot(64, true, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  const auto request = command("a", 0, digest({}, 0), {0, 5, 6}, 1);
+  const auto id = engine.begin(request);
+  CursorRun run;
+  run.finish(engine, slot, id, 0, 1, cancel);
+  const auto next = engine.begin(request);
+  require(id != next, "cursor IDs were reused");
+  engine.cancel(id);
+  engine.cancel(0);
+  rejected([&] { engine.advance(id, {1}, {}, cancel); });
+  rejected([&] { engine.advance(0, {1}, {}, cancel); });
+  CursorRun other;
+  other.finish(engine, slot, next, 0, 1, cancel);
+  require(other.output.tokens == run.output.tokens && other.result->digest == run.result->digest,
+          "stale ID affected a new cursor");
+}
 
 void engine_contract() {
   // Digest matches the Rust frontend (FNV-1a over LE u32): [1, 256].
@@ -576,6 +1061,35 @@ void request_statistics_ride_on_done() {
           "statistics after an error differ");
 }
 
+void cancelled_request_statistics_are_balanced() {
+  FakeSlot slot(64, true, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::vector<std::string> hooks;
+  service::SessionBackendInfo info{"fixture/model", 128, {64}, false, 4};
+  info.watch_request = [](std::atomic_bool* flag) { if (flag) *flag = true; };
+  info.request_begin = [&](std::string_view id) { hooks.push_back("begin:" + std::string(id)); };
+  info.request_stats = [&](std::string_view id) {
+    hooks.push_back("stats:" + std::string(id));
+    return std::string(R"({"cancelled_before_work":true})");
+  };
+  std::istringstream input(
+      R"({"schema_version":2,"op":"generate","request_id":"pre-cancel","slot":0,"keep":0,)"
+      R"("keep_digest":"cbf29ce484222325","append":[0,5,6],"eos_ids":[1],"max_new_tokens":3})" "\n");
+  std::ostringstream output;
+  service::serve_session_stdio(engine, info, input, output);
+  std::istringstream lines(output.str());
+  std::vector<nlohmann::json> events;
+  std::string line;
+  while (std::getline(lines, line)) events.push_back(mirage::detail::parse_strict_json(line));
+  require(hooks == std::vector<std::string>({"begin:pre-cancel", "stats:pre-cancel"}) &&
+              events.size() == 2 && events.back().at("event") == "done" &&
+              events.back().at("stop_reason") == "cancelled" &&
+              events.back().at("stats").at("cancelled_before_work") == true &&
+              events.back().at("completion_tokens") == 0 && events.back().at("forward_steps") == 0 &&
+              slot.sampling_calls == 0 && slot.runs == 0 && slot.resets == 0 && slot.hints.empty(),
+          "pre-cancelled request statistics were unbalanced or performed model work");
+}
+
 std::string generate_line(const char* id, const char* extra) {
   return std::string(R"({"schema_version":2,"op":"generate","request_id":")") + id +
          R"(","slot":0,"keep":0,"keep_digest":"cbf29ce484222325","append":[0,5,6],)"
@@ -916,6 +1430,17 @@ int main(int argc, char** argv) {
     }
   }
   try {
+    cursor_budget_yields();
+    cursor_interleaved_matches_isolated();
+    cursor_sampled_interleaving();
+    cursor_cancel_pending_output();
+    cursor_rollback_and_lost_state_replay();
+    cursor_lost_state_while_yielded();
+    cursor_fork_source_lease();
+    cursor_busy_slot_rejected();
+    cursor_exception_recovery();
+    cursor_preparation_exceptions();
+    cursor_terminal_id_rejected();
     engine_contract();
     exact_rollback_and_chunks();
     snapshot_rollback_replays_above_the_snapshot();
@@ -927,6 +1452,7 @@ int main(int argc, char** argv) {
     sampling_fields();
     cancel_over_stdio();
     request_statistics_ride_on_done();
+    cancelled_request_statistics_are_balanced();
     fork_starts_a_slot_from_another_slots_state();
     return 0;
   } catch (const std::exception& error) {
