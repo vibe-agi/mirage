@@ -861,6 +861,14 @@ async fn resident_requires_cursor_and_valid_bounds() {
             ..ResidentConfig::default()
         },
         ResidentConfig {
+            prefill_duty_percent: 0,
+            ..ResidentConfig::default()
+        },
+        ResidentConfig {
+            prefill_duty_percent: 101,
+            ..ResidentConfig::default()
+        },
+        ResidentConfig {
             max_prompt_bytes: 0,
             ..ResidentConfig::default()
         },
@@ -1175,4 +1183,353 @@ async fn resident_review_token_yield_requires_complete_previous_prefix() {
 #[tokio::test]
 async fn resident_review_token_done_requires_complete_previous_prefix() {
     token_with_short_committed_prefix(true).await;
+}
+
+// Yield without awaiting a timer: paused-clock auto advance must not hide a
+// prematurely dispatched operation or make a pacing assertion vacuous.
+async fn settle_duty_actor() {
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+    }
+}
+fn duty_config(percent: usize) -> ResidentConfig {
+    ResidentConfig {
+        quantum: 2,
+        prefill_duty_percent: percent,
+        ..ResidentConfig::default()
+    }
+}
+async fn finish_duty_fixture(engine: Arc<Engine>, outputs: Vec<JobEvents>, h: &mut Harness) {
+    drop(outputs);
+    settle_duty_actor().await;
+    for _ in 0..20 {
+        if !engine.busy() {
+            return;
+        }
+        h.step().await;
+        settle_duty_actor().await;
+    }
+    panic!("duty fixture did not finish cancellation");
+}
+async fn timed_duty_reply(h: &mut Harness, op: Operation, millis: u64) {
+    tokio::time::advance(Duration::from_millis(millis)).await;
+    h.respond(op);
+    settle_duty_actor().await;
+}
+fn assert_duty_idle(h: &mut Harness) {
+    assert!(matches!(
+        h.rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_default_has_no_gap() {
+    let (engine, mut h) = fixture(2, 2, ResidentConfig::default());
+    assert_eq!(engine.resident_status().unwrap().prefill_duty_percent, 100);
+    let _a = engine.submit(job("a", None, None, 1000, 2)).unwrap();
+    let _b = engine.submit(job("b", None, None, 1000, 2)).unwrap();
+    h.step().await;
+    h.step().await;
+    let op = h.next().await;
+    timed_duty_reply(&mut h, op, 100).await;
+    let next = h.rx.try_recv().unwrap();
+    assert!(matches!(next.command, CursorCommand::Advance { .. }));
+    h.respond(next);
+    finish_duty_fixture(engine, vec![_a, _b], &mut h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_two_long_requests_share_global_gap() {
+    let (engine, mut h) = fixture(2, 2, duty_config(50));
+    assert_eq!(engine.resident_status().unwrap().prefill_duty_percent, 50);
+    assert_eq!(
+        serde_json::to_value(engine.resident_status().unwrap()).unwrap()["prefill_duty_percent"],
+        50
+    );
+    let _a = engine.submit(job("a", None, None, 10, 2)).unwrap();
+    let _b = engine.submit(job("b", None, None, 10, 2)).unwrap();
+    h.step().await;
+    h.step().await;
+    let op = h.next().await;
+    assert_eq!(op.command.request_id(), "a");
+    timed_duty_reply(&mut h, op, 100).await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(99)).await;
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let op = h.next().await;
+    assert_eq!(op.command.request_id(), "b");
+    timed_duty_reply(&mut h, op, 100).await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let op = h.next().await;
+    assert_eq!(op.command.request_id(), "a");
+    h.respond(op);
+    finish_duty_fixture(engine, vec![_a, _b], &mut h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_final_prefill_gates_new_arrival_and_expires_in_idle() {
+    for idle_ms in [0, 100] {
+        let (engine, mut h) = fixture(1, 2, duty_config(50));
+        let a = engine.submit(job("a", None, None, 2, 1)).unwrap();
+        h.step().await;
+        let op = h.next().await;
+        timed_duty_reply(&mut h, op, 100).await;
+        assert!(matches!(
+            drain(a).await.last(),
+            Some(JobEvent::Finished { .. })
+        ));
+        tokio::time::advance(Duration::from_millis(idle_ms)).await;
+        let _b = engine.submit(job("b", None, None, 10, 1)).unwrap();
+        let begin = h.next().await;
+        assert!(matches!(begin.command, CursorCommand::Begin(_)));
+        h.respond(begin);
+        settle_duty_actor().await;
+        if idle_ms == 0 {
+            assert_duty_idle(&mut h);
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        let op = h.next().await;
+        assert!(matches!(op.command, CursorCommand::Advance { .. }));
+        h.respond(op);
+        finish_duty_fixture(engine, vec![_b], &mut h).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_decode_skips_prefill_in_same_and_other_groups_fairly() {
+    let (engine, mut h) = fixture(4, 4, duty_config(50));
+    let mut outputs = vec![];
+    for (id, group, agent, length) in [
+        ("long", "g", None, 100),
+        ("child", "g", Some("child"), 1),
+        ("other", "other", None, 1),
+        ("peer", "other", Some("peer"), 1),
+    ] {
+        outputs.push(
+            engine
+                .submit(job(id, Some(group), agent, length, 100))
+                .unwrap(),
+        );
+    }
+    for _ in 0..4 {
+        h.step().await;
+    }
+    // Reach a state with all short requests already prefilled and long still
+    // active. Zero-duration physical exchanges impose zero pacing delay.
+    for _ in 0..8 {
+        h.step().await;
+    }
+    let mut op = h.next().await;
+    while op.command.request_id() != "long" {
+        h.respond(op);
+        op = h.next().await;
+    }
+    timed_duty_reply(&mut h, op, 100).await;
+    let mut turns = vec![];
+    for _ in 0..12 {
+        let op = h.next().await;
+        assert!(matches!(op.command, CursorCommand::Advance { .. }));
+        turns.push(op.command.request_id().to_string());
+        h.respond(op);
+    }
+    assert!(turns.iter().all(|id| id != "long"), "{turns:?}");
+    for window in turns.windows(4) {
+        for id in ["child", "other", "peer"] {
+            assert!(window.iter().any(|turn| turn == id), "{turns:?}");
+        }
+    }
+    // A decode held across the prefill deadline remains the single pinned
+    // exchange; the actor must yield even after that pacing timer expires.
+    let held = h.next().await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    assert!(engine.backend_healthy());
+    h.respond(held);
+    for _ in 0..4 {
+        let op = h.next().await;
+        if op.command.request_id() == "long" {
+            h.respond(op);
+            finish_duty_fixture(engine, outputs, &mut h).await;
+            return;
+        }
+        h.respond(op);
+    }
+    panic!("eligible long request lost round-robin progress");
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_wait_allows_drop_timeout_and_shutdown_cancel() {
+    for reason in ["drop", "timeout", "shutdown"] {
+        let mut config = duty_config(1);
+        config.queue_timeout = Duration::from_secs(1);
+        config.request_timeout = Duration::from_secs(1);
+        let (engine, mut h) = fixture(1, 2, config);
+        let response = engine.submit(job("a", None, None, 10, 2)).unwrap();
+        h.step().await;
+        let op = h.next().await;
+        timed_duty_reply(&mut h, op, 100).await; // 9.9 second wait
+        assert_duty_idle(&mut h);
+        let mut response = Some(response);
+        let mut engine = Some(engine);
+        match reason {
+            "drop" => drop(response.take()),
+            "timeout" => tokio::time::advance(Duration::from_millis(900)).await,
+            "shutdown" => drop(engine.take()),
+            _ => unreachable!(),
+        }
+        let action_at = Instant::now();
+        settle_duty_actor().await;
+        let cancel =
+            h.rx.try_recv()
+                .expect("cancellation must run before pacing expires");
+        assert!(
+            matches!(cancel.command, CursorCommand::Cancel { .. }),
+            "{reason}"
+        );
+        assert_eq!(Instant::now(), action_at);
+        h.respond(cancel);
+        if let Some(response) = response {
+            let expected = if reason == "timeout" {
+                "request deadline exceeded"
+            } else {
+                "engine closed"
+            };
+            assert_eq!(
+                drain(response).await.last(),
+                Some(&JobEvent::Failed(expected.into()))
+            );
+        }
+        if let Some(engine) = engine {
+            assert!(engine.backend_healthy());
+        }
+    }
+}
+
+#[test]
+fn duty_replay_classification_and_checked_timing() {
+    assert!(is_prefill_work(false, 10, 10, 0));
+    assert!(!is_prefill_work(true, 10, 10, 1)); // pending scalar output
+    assert!(!is_prefill_work(true, 12, 10, 3));
+    assert!(is_prefill_work(true, 11, 10, 3)); // replay after state loss
+    let now = Instant::now();
+    assert_eq!(
+        prefill_ready_at(now, Duration::from_millis(100), 50).unwrap(),
+        Some(now + Duration::from_millis(100))
+    );
+    assert_eq!(prefill_ready_at(now, Duration::MAX, 100).unwrap(), None);
+    assert!(prefill_ready_at(now, Duration::MAX, 1).is_err());
+    assert!(prefill_ready_at(now, Duration::MAX, 50).is_err());
+    for percent in [0, 101, usize::MAX] {
+        assert!(prefill_ready_at(now, Duration::from_secs(1), percent).is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_wait_expires_queued_request_in_wall_time() {
+    let mut config = duty_config(1);
+    config.queue_timeout = Duration::from_secs(1);
+    config.request_timeout = Duration::from_secs(3);
+    let (engine, mut h) = fixture(1, 2, config);
+    let active = engine.submit(job("active", None, None, 10, 2)).unwrap();
+    h.step().await;
+    let op = h.next().await;
+    timed_duty_reply(&mut h, op, 100).await;
+    let queued = engine.submit(job("queued", None, None, 10, 2)).unwrap();
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle_duty_actor().await;
+    assert_eq!(
+        drain(queued).await.last(),
+        Some(&JobEvent::Failed("queue deadline exceeded".into()))
+    );
+    assert_eq!(engine.resident_status().unwrap().queued, 0);
+    assert_duty_idle(&mut h);
+    finish_duty_fixture(engine, vec![active], &mut h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_replay_advance_is_charged_but_pending_scalar_is_not() {
+    let (engine, mut h) = fixture(1, 2, duty_config(50));
+    let response = engine.submit(job("a", None, None, 3, 10)).unwrap();
+    h.step().await;
+    h.step().await; // first 2 prompt tokens, no elapsed exchange time
+    let final_prefill = h.next().await;
+    timed_duty_reply(&mut h, final_prefill, 100).await;
+    // Already-prefilled scalar remains eligible during the 100ms wait.
+    let scalar = h.rx.try_recv().expect("scalar decode eligible during gap");
+    scalar
+        .reply
+        .send(Ok(CursorBatch {
+            request_id: "a".into(),
+            slot: 0,
+            observations: vec![],
+            boundary: CursorBoundary::Yield {
+                position: 1,
+                digest: digest(&[3]),
+            },
+        }))
+        .unwrap(); // authoritative state loss: emitted prefix must replay
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let replay = h.next().await;
+    assert!(matches!(replay.command, CursorCommand::Advance { .. }));
+    tokio::time::advance(Duration::from_millis(50)).await;
+    replay
+        .reply
+        .send(Ok(CursorBatch {
+            request_id: "a".into(),
+            slot: 0,
+            observations: vec![],
+            boundary: CursorBoundary::Yield {
+                position: 3,
+                digest: digest(&[3; 3]),
+            },
+        }))
+        .unwrap();
+    settle_duty_actor().await;
+    // One pending output token is scalar work. Lose state again to expose the
+    // replay exchange's new 50ms charge without emitting public tokens twice.
+    let scalar =
+        h.rx.try_recv()
+            .expect("scalar work remains eligible after replay");
+    scalar
+        .reply
+        .send(Ok(CursorBatch {
+            request_id: "a".into(),
+            slot: 0,
+            observations: vec![],
+            boundary: CursorBoundary::Yield {
+                position: 1,
+                digest: digest(&[3]),
+            },
+        }))
+        .unwrap();
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(49)).await;
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let replay = h.next().await;
+    replay
+        .reply
+        .send(Ok(CursorBatch {
+            request_id: "a".into(),
+            slot: 0,
+            observations: vec![],
+            boundary: CursorBoundary::Yield {
+                position: 3,
+                digest: digest(&[3; 3]),
+            },
+        }))
+        .unwrap();
+    assert!(engine.backend_healthy());
+    finish_duty_fixture(engine, vec![response], &mut h).await;
 }

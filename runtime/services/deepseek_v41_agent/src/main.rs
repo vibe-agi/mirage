@@ -269,6 +269,7 @@ mod tests {
         };
         assert_eq!(resident.namespace, "default");
         assert_eq!(resident.quantum, 256);
+        assert_eq!(resident.prefill_duty_percent, 100);
         assert_eq!(resident.max_prompt_bytes, 64 << 20);
         assert_eq!(transport.ready_timeout, Duration::from_secs(300));
         assert_eq!(transport.operation_timeout, Duration::from_secs(120));
@@ -279,6 +280,7 @@ mod tests {
         assert!(parse(&[("MIRAGE_CURSOR_BACKEND", "yes")]).is_err());
         for name in [
             "MIRAGE_CURSOR_QUANTUM",
+            "MIRAGE_CURSOR_PREFILL_DUTY_PERCENT",
             "MIRAGE_CURSOR_PROMPT_BYTES",
             "MIRAGE_CURSOR_READY_S",
             "MIRAGE_CURSOR_OPERATION_S",
@@ -297,6 +299,7 @@ mod tests {
         for (name, value) in [
             ("MIRAGE_CURSOR_NAMESPACE", ""),
             ("MIRAGE_CURSOR_QUANTUM", "32769"),
+            ("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", "101"),
             ("MIRAGE_CURSOR_REQUEST_S", "899"),
             ("MIRAGE_CURSOR_CANCEL_S", "120"),
             ("MIRAGE_CURSOR_OPERATION_S", "150"),
@@ -314,6 +317,23 @@ mod tests {
             .is_err()
         );
         assert!(parse(&[("MIRAGE_CURSOR_BACKEND", "1"), ("MIRAGE_BACKEND", "mock")]).is_err());
+        for value in ["1", "50", "100"] {
+            let CursorModeConfig::Resident { resident, .. } = parse(&[
+                ("MIRAGE_CURSOR_BACKEND", "1"),
+                ("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", value),
+            ])
+            .unwrap() else {
+                panic!("resident mode")
+            };
+            assert_eq!(
+                resident.prefill_duty_percent,
+                value.parse::<usize>().unwrap()
+            );
+        }
+        assert!(matches!(
+            parse(&[("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", "bad")]).unwrap(),
+            CursorModeConfig::Serial
+        ));
         let valid = parse(&[
             ("MIRAGE_CURSOR_BACKEND", "1"),
             ("MIRAGE_CURSOR_QUANTUM", "32768"),

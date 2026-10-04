@@ -25,6 +25,7 @@ An explicitly empty namespace is invalid. Omitted settings use these defaults.
 | --- | ---: | --- |
 | `MIRAGE_CURSOR_NAMESPACE` | `default` | Server-controlled 1..128 UTF-8 bytes |
 | `MIRAGE_CURSOR_QUANTUM` | 256 | Input tokens per advance, at most negotiated 32768 |
+| `MIRAGE_CURSOR_PREFILL_DUTY_PERCENT` | 100 | Operator-set prefill duty, integer 1..100 |
 | `MIRAGE_CURSOR_PROMPT_BYTES` | 67108864 | Aggregate admitted prompt backing bytes |
 | `MIRAGE_CURSOR_READY_S` | 300 | Transport handshake timeout |
 | `MIRAGE_CURSOR_OPERATION_S` | 120 | Transport-owned operation timeout |
@@ -37,6 +38,27 @@ Request timeout must be at least queue timeout; cancel timeout must exceed
 operation timeout. These are failure bounds, not latency promises. The legacy
 `MIRAGE_BACKEND_STALL_WARN_S`/`MIRAGE_BACKEND_STALL_S` watcher runs only in
 serial mode. Resident queue waiting is not backend silence.
+
+At the default duty 100, dispatch has no pacing wait. A lower duty inserts a
+service-owned gap after each successful complete prefill Advance, including
+the final prefill exchange: an exchange lasting `T` waits another
+`T * (100-duty) / duty` before the next prefill Advance. At duty 50, a 100 ms
+exchange requires a 100 ms gap. One global eligibility timestamp covers all
+resident requests, including new arrivals; the gap naturally expires during
+idle time. Begin, cancellation and already-prefilled scalar decode remain
+eligible. An authoritative position more than one token behind the prompt plus
+emitted output is replay work and receives the same prefill pacing. Cached
+output does not receive a per-token charge; each physical prefill exchange is
+charged once. Scheduling continues group/request round-robin among eligible
+work, retaining finite progress for eligible requests.
+
+All waiting counts toward wall-clock queue/request/cancel deadlines and reported
+service latency. Clients can submit continuously; operators should report the
+configured duty, total wall time and useful throughput together. This setting
+controls sustained prefill scheduling; it does not sense temperature, guarantee
+thermal safety or establish a measured speedup. Scalar decode can still heat
+the device. It changes no slot capacity, native transport or model arithmetic.
+Serial mode ignores this setting.
 
 `MIRAGE_QUEUE_DEPTH` defaults to 16: admission count is actual slot count plus
 that queue depth, reserved before polling a generation body or tokenization.
@@ -96,7 +118,7 @@ which must not be fed or emitted twice.
 
 `GET /healthz` includes `resident` with namespace, actual capacity/slot count,
 active/queued/cancelling counts, admission and retained-prompt limits, quantum,
-deadlines and mailbox limits. `output_window_policy=reserve_full_budget` and
+`prefill_duty_percent`, deadlines and mailbox limits. `output_window_policy=reserve_full_budget` and
 `side_window=null` describe resident admission. `resident=null` and
 `output_window_policy=legacy` describe serial. These report configuration and
 current bookkeeping; they are not measured capacity or throughput qualification.

@@ -61,6 +61,7 @@ impl CursorModeConfig {
         let resident = ResidentConfig {
             namespace: get("MIRAGE_CURSOR_NAMESPACE").unwrap_or_else(|| "default".into()),
             quantum: positive("MIRAGE_CURSOR_QUANTUM", 256)?,
+            prefill_duty_percent: positive("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", 100)?,
             max_prompt_bytes: positive("MIRAGE_CURSOR_PROMPT_BYTES", 64 << 20)?,
             queue_timeout: seconds("MIRAGE_CURSOR_QUEUE_S", 900)?,
             request_timeout: seconds("MIRAGE_CURSOR_REQUEST_S", 7200)?,
@@ -68,6 +69,9 @@ impl CursorModeConfig {
         };
         if resident.namespace.is_empty() || resident.namespace.len() > 128 {
             return Err("MIRAGE_CURSOR_NAMESPACE must contain 1..128 UTF-8 bytes".into());
+        }
+        if resident.prefill_duty_percent > 100 {
+            return Err("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT must be 1..100".into());
         }
         if resident.quantum > crate::cursor_protocol::MAX_ADVANCE_TOKENS {
             return Err("MIRAGE_CURSOR_QUANTUM exceeds 32768".into());

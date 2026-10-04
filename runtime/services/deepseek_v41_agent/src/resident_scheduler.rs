@@ -18,6 +18,7 @@ use tokio::time::Instant;
 pub struct ResidentConfig {
     pub namespace: String,
     pub quantum: usize,
+    pub prefill_duty_percent: usize,
     pub max_prompt_bytes: usize,
     pub queue_timeout: Duration,
     pub request_timeout: Duration,
@@ -28,6 +29,7 @@ impl Default for ResidentConfig {
         Self {
             namespace: "default".into(),
             quantum: 256,
+            prefill_duty_percent: 100,
             max_prompt_bytes: 64 << 20,
             queue_timeout: Duration::from_secs(900),
             request_timeout: Duration::from_secs(7200),
@@ -45,6 +47,7 @@ impl ResidentConfig {
             || Instant::now().checked_add(self.cancel_timeout).is_none()
             || self.namespace.is_empty()
             || self.namespace.len() > 128
+            || !(1..=100).contains(&self.prefill_duty_percent)
             || self.quantum == 0
             || self.quantum > caps.max_advance_tokens
             || self.max_prompt_bytes == 0
@@ -72,6 +75,7 @@ pub struct ResidentStatus {
     pub retained_prompt_bytes: usize,
     pub max_prompt_bytes: usize,
     pub quantum: usize,
+    pub prefill_duty_percent: usize,
     pub queue_timeout: Duration,
     pub request_timeout: Duration,
     pub cancel_timeout: Duration,
@@ -138,6 +142,7 @@ impl Handle {
             retained_prompt_bytes: 0,
             max_prompt_bytes: config.max_prompt_bytes,
             quantum: config.quantum,
+            prefill_duty_percent: config.prefill_duty_percent,
             queue_timeout: config.queue_timeout,
             request_timeout: config.request_timeout,
             cancel_timeout: config.cancel_timeout,
@@ -167,6 +172,7 @@ impl Handle {
             groups: VecDeque::new(),
             waiting_groups: VecDeque::new(),
             begins_since_dispatch: 0,
+            next_prefill_at: None,
             stats: EngineStats::default(),
             tick: 0,
             unique: 0,
@@ -331,6 +337,14 @@ struct Active {
     authoritative: (usize, u64),
 }
 impl Active {
+    fn prefill_work(&self) -> bool {
+        is_prefill_work(
+            self.prefilled,
+            self.authoritative.0,
+            self.prompt_len,
+            self.emitted,
+        )
+    }
     fn cancel(&mut self, reason: &str) {
         if self.cancel.is_none() {
             self.cancel = Some((Instant::now(), reason.into()));
@@ -350,6 +364,7 @@ struct Actor {
     groups: VecDeque<(Group, VecDeque<String>)>,
     waiting_groups: VecDeque<Group>,
     begins_since_dispatch: usize,
+    next_prefill_at: Option<Instant>,
     stats: EngineStats,
     tick: u64,
     unique: u64,
@@ -363,6 +378,37 @@ fn greedy() -> Sampling {
         seed: 0,
     }
 }
+// A scalar decode can have exactly one emitted token pending consumption.
+// A larger authoritative deficit means native state must replay the prefix.
+fn is_prefill_work(prefilled: bool, position: usize, prompt_len: usize, emitted: usize) -> bool {
+    !prefilled || position < prompt_len.saturating_add(emitted).saturating_sub(1)
+}
+
+fn prefill_ready_at(
+    completed: Instant,
+    elapsed: Duration,
+    duty: usize,
+) -> Result<Option<Instant>, String> {
+    if !(1..=100).contains(&duty) {
+        return Err("prefill duty must be 1..100".into());
+    }
+    if duty == 100 {
+        return Ok(None);
+    }
+    let nanos = elapsed
+        .as_nanos()
+        .checked_mul((100 - duty) as u128)
+        .ok_or("prefill pacing duration overflow")?
+        / duty as u128;
+    let seconds = u64::try_from(nanos / 1_000_000_000)
+        .map_err(|_| "prefill pacing duration exceeds range")?;
+    let wait = Duration::new(seconds, (nanos % 1_000_000_000) as u32);
+    completed
+        .checked_add(wait)
+        .map(Some)
+        .ok_or_else(|| "prefill pacing timestamp exceeds range".into())
+}
+
 impl Actor {
     fn publish(&self) {
         let mut snap = self.snapshot.lock().expect("resident snapshot");
@@ -660,7 +706,7 @@ impl Actor {
             self.begins_since_dispatch = 0;
             return Some(command);
         }
-        // No active turn is waiting: admission may continue even if earlier
+        // No active turn is eligible: admission may continue even if earlier
         // refusals exhausted the budget while the lane was otherwise idle.
         self.begins_since_dispatch = 0;
         let command = self.admit()?;
@@ -668,25 +714,38 @@ impl Actor {
         Some(command)
     }
     fn dispatch(&mut self) -> Option<CursorCommand> {
-        // New groups and requests append behind an existing request's turn.
-        // With S slots, any admitted request gets a turn within S*S active
-        // selections, each preceded by <=S begins: <=(S+1)*S*S operations.
-        // This bound applies equally to advances and cancellation, including
-        // continued begin/refuse or begin/drop/cancel traffic in other groups.
-        let (group, mut ids) = self.groups.pop_front()?;
-        let id = ids.pop_front()?;
-        ids.push_back(id.clone());
-        self.groups.push_back((group, ids));
-        let active = &self.active[&id];
-        debug_assert!(active.accepted);
-        if active.cancel.is_some() {
-            Some(CursorCommand::Cancel { request_id: id })
-        } else {
-            Some(CursorCommand::Advance {
-                request_id: id,
-                max_input_tokens: self.config.quantum,
-            })
+        // Visit each group at most once and each of its requests at most once.
+        // Skipped prefill retains its turn relative to other gated work; eligible
+        // work still follows group/request round-robin. At duty100 this is the
+        // original single group/request selection. The existing finite bound
+        // applies to eligible advances and cancellation under replenishing arrivals.
+        let prefill_ready = self.next_prefill_at.is_none_or(|at| at <= Instant::now());
+        for _ in 0..self.groups.len() {
+            let (group, mut ids) = self.groups.pop_front()?;
+            let mut command = None;
+            for _ in 0..ids.len() {
+                let id = ids.pop_front()?;
+                ids.push_back(id.clone());
+                let active = &self.active[&id];
+                debug_assert!(active.accepted);
+                if active.cancel.is_some() {
+                    command = Some(CursorCommand::Cancel { request_id: id });
+                } else if prefill_ready || !active.prefill_work() {
+                    command = Some(CursorCommand::Advance {
+                        request_id: id,
+                        max_input_tokens: self.config.quantum,
+                    });
+                }
+                if command.is_some() {
+                    break;
+                }
+            }
+            self.groups.push_back((group, ids));
+            if command.is_some() {
+                return command;
+            }
         }
+        None
     }
     fn release(&mut self, id: &str) -> Active {
         let a = self.active.remove(id).expect("live request");
@@ -983,7 +1042,12 @@ impl Actor {
                 if self.closed {
                     return;
                 }
-                let deadline = self.deadline();
+                // Pacing wakes only idle dispatch. Never poll an expired pacing
+                // timer in the select that owns a pinned physical exchange.
+                let deadline = self
+                    .next_prefill_at
+                    .filter(|at| *at > Instant::now())
+                    .map_or_else(|| self.deadline(), |at| at.min(self.deadline()));
                 let notify = self.notify.clone();
                 tokio::select! {
                     s=self.rx.recv()=>match s { Some(s)=>self.receive(s),None=>self.closed=true },
@@ -993,6 +1057,9 @@ impl Actor {
             };
             let cancelling_operation = matches!(&command, CursorCommand::Cancel { .. });
             let id = command.request_id().to_string();
+            let prefill_work = matches!(&command, CursorCommand::Advance { .. })
+                && self.active[&id].prefill_work();
+            let exchange_started = Instant::now();
             let backend = self.backend.clone();
             let exchange = backend.cursor_backend().unwrap().exchange(command);
             tokio::pin!(exchange);
@@ -1016,8 +1083,25 @@ impl Actor {
                 self.fail(error);
                 return;
             }
+            let completed = Instant::now();
             match result.and_then(|batch| self.apply(&id, batch, cancelling_operation)) {
-                Ok(()) => {}
+                Ok(()) => {
+                    // Charge once per actual successful prefill exchange, even
+                    // if it emitted cached tokens or finished/released its owner.
+                    if prefill_work {
+                        match prefill_ready_at(
+                            completed,
+                            completed.duration_since(exchange_started),
+                            self.config.prefill_duty_percent,
+                        ) {
+                            Ok(at) => self.next_prefill_at = at,
+                            Err(error) => {
+                                self.fail(error);
+                                return;
+                            }
+                        }
+                    }
+                }
                 Err(error) => {
                     self.fail(error);
                     return;
