@@ -68,6 +68,33 @@ struct ModelSessionSnapshot {
   std::uint64_t max_positions{0};
 };
 
+// Opt-in eager state bank. Only explicitly listed session_state buffers remain
+// lane-owned; all other session_state buffers are persistent per conversation.
+struct ConversationStateConfig {
+  std::size_t count{0}; // Zero disables banking; other fields must be empty/zero.
+  std::vector<std::string> lane_state_buffers;
+  std::size_t max_reserved_bytes{0}; // Mandatory nonzero payload ceiling in bank mode.
+};
+struct ConversationStateHandle {
+  std::uint64_t id{0};
+  std::uint64_t generation{0};
+  bool operator==(const ConversationStateHandle&) const = default;
+};
+struct ConversationStateSnapshot {
+  ConversationStateHandle handle;
+  std::uint64_t position{0};
+  std::uint64_t max_positions{0};
+};
+// Payload accounting includes arena padding and preallocated bank metadata,
+// excluding resident weights, allocator/driver overhead and plugin internals.
+// total_bytes == lane_bytes + state_count * bytes_per_state.
+struct StateBankMemory {
+  std::size_t state_count{0};
+  std::size_t bytes_per_state{0};
+  std::size_t lane_bytes{0};
+  std::size_t total_bytes{0};
+};
+
 namespace detail {
 struct ModelRuntimeState;
 }
@@ -81,7 +108,8 @@ class ModelRuntime final {
   static std::unique_ptr<ModelRuntime> activate(
       ActivatedModel model, KernelRegistry& kernels,
       std::shared_ptr<ExecutionPlatform> platform,
-      std::vector<std::shared_ptr<ExpertStorePort>> expert_stores);
+      std::vector<std::shared_ptr<ExpertStorePort>> expert_stores,
+      ConversationStateConfig states = {});
 
   ~ModelRuntime();
   ModelRuntime(const ModelRuntime&) = delete;
@@ -91,6 +119,7 @@ class ModelRuntime final {
 
   [[nodiscard]] ModelSession open_session();
   [[nodiscard]] ModelRuntimeSnapshot snapshot() const noexcept;
+  [[nodiscard]] StateBankMemory state_bank_memory() const noexcept;
   // The Resident operand view `view_id` of the Plan exactly as the Plugins
   // receive it (device = Resident image base + view offset; host null), for
   // model-specific callers that launch a model's kernels outside the Plan
@@ -105,7 +134,8 @@ class ModelRuntime final {
   // session stream waits for it at the node's own Plan position. The listed
   // kernels must enqueue only on their launch stream and issue no
   // collectives. Allocates one side stream, two events and a workspace per
-  // session slot. Returns the number of forked nodes (0: none qualifies or
+  // session slot. Bank mode includes these additions in its payload ceiling.
+  // Returns the number of forked nodes (0: none qualifies or
   // the platform has no stream waits). Graph capture never forks.
   std::size_t enable_side_forks(std::span<const std::string> kernel_ids);
   void shutdown() noexcept;
@@ -141,6 +171,19 @@ class ModelSession final {
   [[nodiscard]] std::size_t state_count() const noexcept;
   [[nodiscard]] BufferView state(std::size_t ordinal) const;
   [[nodiscard]] const std::string& state_id(std::size_t ordinal) const;
+
+  // Handles belong to this open Session, not a rank-independent wire identity.
+  // Reset retains the logical ID and advances its generation; close invalidates
+  // every handle. The first state is bound on open. Disabled/closed banks reject
+  // operations except count(), which returns zero.
+  [[nodiscard]] std::size_t conversation_state_count() const noexcept;
+  [[nodiscard]] ConversationStateSnapshot conversation_state(std::size_t ordinal) const;
+  [[nodiscard]] ConversationStateHandle active_state() const;
+  // At completed run boundaries: no allocation, zero, copy, or platform work.
+  // Rebinds node input/output/state references and exposed state views; cached
+  // caller views must be refreshed. External work must complete before binding.
+  // A cancelled/poisoned lane requires reset before any state can be selected.
+  void bind_state(ConversationStateHandle state);
 
   void run(std::size_t tokens);
   // Run the same stateful Plan prefix without its terminal output-only nodes.

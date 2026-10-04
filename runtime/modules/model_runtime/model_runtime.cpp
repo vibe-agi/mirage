@@ -142,6 +142,7 @@ void validate_physical_span(const ScalarType dtype, const std::uint32_t rank,
 
 struct BufferLocation {
   MemoryKind kind{MemoryKind::device};
+  bool persistent{false}; // Fits the existing location alignment padding.
   std::size_t offset{0};
 };
 
@@ -164,6 +165,29 @@ struct ResidentActivation {
   std::unique_ptr<void, DestroyResidentKernelV1> instance{nullptr, nullptr};
 };
 
+// Nonzero process-local identities never wrap or collide with another bank,
+// including reopened Sessions and reset generations. They are not wire IDs.
+std::atomic<std::uint64_t> next_bank_identity{1};
+std::uint64_t reserve_bank_identities(std::size_t count) {
+  auto first = next_bank_identity.load(std::memory_order_relaxed);
+  for (;;) {
+    if (count > UINT64_MAX - first) {
+      throw ModelRuntimeError(ModelRuntimeErrorCode::resource_exhausted,
+                              "conversation identity space is exhausted");
+    }
+    if (next_bank_identity.compare_exchange_weak(first, first + count,
+                                                std::memory_order_relaxed)) return first;
+  }
+}
+
+struct ConversationSlot {
+  MemoryRegion device_arena;
+  MemoryRegion mapped_arena;
+  ConversationStateHandle handle;
+  std::uint64_t position{0};
+  std::uint64_t session_id{0};
+};
+
 struct SessionSlot {
   mutable std::mutex mutex;
   bool in_use{false};
@@ -173,6 +197,8 @@ struct SessionSlot {
   std::uint64_t session_id{0};
   MemoryRegion device_arena;
   MemoryRegion mapped_arena;
+  std::vector<ConversationSlot> conversations;
+  std::size_t active_conversation{0};
   MemoryRegion workspace;
   StreamHandle stream{0};
   EventHandle event{0};
@@ -286,6 +312,10 @@ struct detail::ModelRuntimeState {
       platform->release(slot.mapped_arena);
       platform->release(slot.device_arena);
       platform->release(slot.graph_cursor);
+      for (const auto& conversation : slot.conversations) {
+        platform->release(conversation.device_arena);
+        platform->release(conversation.mapped_arena);
+      }
     }
   }
 
@@ -468,9 +498,11 @@ struct detail::ModelRuntimeState {
   [[nodiscard]] void* buffer_device(SessionSlot& slot,
                                     const std::size_t index) const noexcept {
     const auto& location = locations[index];
-    const auto base = location.kind == MemoryKind::host_mapped
-                          ? slot.mapped_arena.device
-                          : slot.device_arena.device;
+    const auto& device = location.persistent
+        ? slot.conversations[slot.active_conversation].device_arena : slot.device_arena;
+    const auto& mapped = location.persistent
+        ? slot.conversations[slot.active_conversation].mapped_arena : slot.mapped_arena;
+    const auto base = location.kind == MemoryKind::host_mapped ? mapped.device : device.device;
     return add_bytes(base, location.offset);
   }
 
@@ -478,7 +510,29 @@ struct detail::ModelRuntimeState {
                                   const std::size_t index) const noexcept {
     const auto& location = locations[index];
     if (location.kind != MemoryKind::host_mapped) return nullptr;
-    return add_bytes(slot.mapped_arena.host, location.offset);
+    const auto& mapped = location.persistent
+        ? slot.conversations[slot.active_conversation].mapped_arena : slot.mapped_arena;
+    return add_bytes(mapped.host, location.offset);
+  }
+
+  // Both ordinary and side launches borrow these same preallocated arrays.
+  // The caller holds slot.mutex after completion of every prior launch.
+  void bind_pointers(SessionSlot& slot) noexcept {
+    std::size_t input = 0, output = 0, state = 0;
+    for (const auto& node : model.plan.nodes) {
+      for (const auto buffer : node.inputs)
+        slot.input_pointers[input++] = buffer_device(slot, buffer);
+      for (const auto buffer : node.outputs)
+        slot.output_pointers[output++] = buffer_device(slot, buffer);
+      for (const auto buffer : node.mutable_state)
+        slot.mutable_pointers[state++] = buffer_device(slot, buffer);
+    }
+  }
+
+  void commit_position(SessionSlot& slot, std::uint64_t position) noexcept {
+    slot.position = position;
+    if (!slot.conversations.empty())
+      slot.conversations[slot.active_conversation].position = position;
   }
 
   void complete(SessionSlot& slot) {
@@ -531,6 +585,12 @@ struct detail::ModelRuntimeState {
   std::vector<std::size_t> fork_node;
   std::vector<std::size_t> input_buffers;
   std::vector<std::size_t> state_buffers;
+  StateBankMemory bank_memory;
+  std::size_t bank_budget{0};
+  std::size_t persistent_device_bytes{0};
+  std::size_t persistent_device_alignment{1};
+  std::size_t persistent_mapped_bytes{0};
+  std::size_t persistent_mapped_alignment{1};
   std::size_t device_bytes{0};
   std::size_t device_alignment{1};
   std::size_t mapped_bytes{0};
@@ -870,8 +930,26 @@ void validate_plan_shape(const ActivatedModel& model,
   }
 }
 
-void build_layout(detail::ModelRuntimeState& state) {
+void build_layout(detail::ModelRuntimeState& state, const ConversationStateConfig& config) {
   const auto& plan = state.model.plan;
+  if ((!config.count && (!config.lane_state_buffers.empty() || config.max_reserved_bytes)) ||
+      (config.count && (!config.max_reserved_bytes || plan.max_sessions != 1))) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                            "conversation bank requires one lane and an explicit payload budget");
+  }
+  for (std::size_t i = 0; i < config.lane_state_buffers.size(); ++i) {
+    const auto& id = config.lane_state_buffers[i];
+    const auto buffer = std::find_if(plan.buffers.begin(), plan.buffers.end(),
+                                    [&](const auto& b) { return b.buffer_id == id; });
+    if (buffer == plan.buffers.end() || buffer->storage != BufferStorage::session_state ||
+        std::find(config.lane_state_buffers.begin(), config.lane_state_buffers.begin() + i, id) !=
+            config.lane_state_buffers.begin() + i) {
+      throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                              "invalid or duplicate lane state buffer ID");
+    }
+  }
+  state.bank_memory.state_count = config.count;
+  state.bank_budget = config.max_reserved_bytes;
   state.maximum_step_tokens =
       plan.max_positions > std::numeric_limits<std::size_t>::max()
           ? std::numeric_limits<std::size_t>::max()
@@ -890,6 +968,13 @@ void build_layout(detail::ModelRuntimeState& state) {
       location.kind = MemoryKind::host_mapped;
       bytes = &state.mapped_bytes;
       alignment = &state.mapped_alignment;
+    }
+    location.persistent = config.count && buffer.storage == BufferStorage::session_state &&
+        std::find(config.lane_state_buffers.begin(), config.lane_state_buffers.end(), buffer.buffer_id) ==
+            config.lane_state_buffers.end();
+    if (location.persistent) {
+      bytes = host_mapped[index] ? &state.persistent_mapped_bytes : &state.persistent_device_bytes;
+      alignment = host_mapped[index] ? &state.persistent_mapped_alignment : &state.persistent_device_alignment;
     }
     *alignment = std::max(*alignment, buffer.alignment);
     location.offset = align_up(*bytes, buffer.alignment, "session arena");
@@ -968,6 +1053,29 @@ void build_layout(detail::ModelRuntimeState& state) {
   state.all_reserved_session_bytes =
       checked_product(state.reserved_session_bytes, plan.max_sessions,
                       "all-session reserved bytes");
+  if (config.count) {
+    auto& memory = state.bank_memory;
+    memory.bytes_per_state = checked_add(state.persistent_device_bytes,
+                                         state.persistent_mapped_bytes, "state arenas");
+    // Match existing vector payload accounting; include the bank records and
+    // fixed bank control metadata, but not allocator bookkeeping/capacity slack.
+    const auto fixed = sizeof(state.bank_memory) + sizeof(state.bank_budget) +
+        sizeof(state.persistent_device_bytes) + sizeof(state.persistent_device_alignment) +
+        sizeof(state.persistent_mapped_bytes) + sizeof(state.persistent_mapped_alignment) +
+        sizeof(SessionSlot::conversations) + sizeof(SessionSlot::active_conversation);
+    memory.lane_bytes = checked_add(state.reserved_session_bytes,
+        checked_add(fixed, checked_product(config.count, sizeof(ConversationSlot),
+                                          "conversation metadata"), "bank metadata"),
+        "bank lane bytes");
+    memory.total_bytes = checked_add(memory.lane_bytes,
+        checked_product(config.count, memory.bytes_per_state, "conversation arenas"),
+        "bank reserved bytes");
+    if (memory.total_bytes > config.max_reserved_bytes) {
+      throw ModelRuntimeError(ModelRuntimeErrorCode::resource_exhausted,
+                              "conversation bank exceeds payload budget");
+    }
+    state.reserved_session_bytes = state.all_reserved_session_bytes = memory.total_bytes;
+  }
 }
 
 void compile_nodes(detail::ModelRuntimeState& state, KernelRegistry& kernels) {
@@ -1135,6 +1243,17 @@ void allocate_slots(detail::ModelRuntimeState& state) {
   for (std::size_t index = 0; index < count; ++index) {
     state.slots.push_back(std::make_unique<SessionSlot>());
     auto& slot = *state.slots.back();
+    slot.conversations.resize(state.bank_memory.state_count);
+    for (auto& conversation : slot.conversations) {
+      conversation.device_arena = state.platform->allocate(MemoryKind::device,
+          state.persistent_device_bytes, state.persistent_device_alignment);
+      validate_region(conversation.device_arena, MemoryKind::device,
+                      state.persistent_device_bytes, state.persistent_device_alignment);
+      conversation.mapped_arena = state.platform->allocate(MemoryKind::host_mapped,
+          state.persistent_mapped_bytes, state.persistent_mapped_alignment);
+      validate_region(conversation.mapped_arena, MemoryKind::host_mapped,
+                      state.persistent_mapped_bytes, state.persistent_mapped_alignment);
+    }
     slot.device_arena = state.platform->allocate(
         MemoryKind::device, state.device_bytes, state.device_alignment);
     validate_region(slot.device_arena, MemoryKind::device, state.device_bytes,
@@ -1213,7 +1332,8 @@ ModelRuntimeError::ModelRuntimeError(const ModelRuntimeErrorCode code,
 std::unique_ptr<ModelRuntime> ModelRuntime::activate(
     ActivatedModel model, KernelRegistry& kernels,
     std::shared_ptr<ExecutionPlatform> platform,
-    std::vector<std::shared_ptr<ExpertStorePort>> expert_stores) {
+    std::vector<std::shared_ptr<ExpertStorePort>> expert_stores,
+    ConversationStateConfig states) {
   if (platform == nullptr) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
                             "execution platform is absent");
@@ -1221,7 +1341,7 @@ std::unique_ptr<ModelRuntime> ModelRuntime::activate(
   validate_plan_shape(model, expert_stores);
   auto state = std::make_shared<detail::ModelRuntimeState>(
       std::move(model), std::move(platform), std::move(expert_stores));
-  build_layout(*state);
+  build_layout(*state, states);
   compile_nodes(*state, kernels);
   try {
     allocate_slots(*state);
@@ -1272,7 +1392,21 @@ ModelSession ModelRuntime::open_session() {
   auto& slot = *state->slots[selected];
   try {
     state->release_all_demands(selected);
-    state->zero_session_state(slot);
+    if (slot.conversations.empty()) {
+      state->zero_session_state(slot);
+    } else {
+      const auto first = reserve_bank_identities(slot.conversations.size());
+      for (std::size_t i = 0; i < slot.conversations.size(); ++i) {
+        slot.active_conversation = i;
+        auto& conversation = slot.conversations[i];
+        conversation.handle = {first + i, 1};
+        conversation.session_id = first + i;
+        conversation.position = 0;
+        state->zero_session_state(slot);
+      }
+      slot.active_conversation = 0;
+      state->bind_pointers(slot);
+    }
 
     // Session publication linearizes here.  shutdown() changes
     // shutting_down while holding the same mutex, so an initialization that
@@ -1290,6 +1424,7 @@ ModelSession ModelRuntime::open_session() {
                               "ModelSession identifier space is exhausted");
     }
     slot.session_id = state->next_session_id++;
+    if (!slot.conversations.empty()) slot.session_id = slot.conversations[0].session_id;
     ++state->active_sessions;
   } catch (const PlatformError& error) {
     state->quiesce_slot(slot);
@@ -1327,6 +1462,11 @@ ModelRuntimeSnapshot ModelRuntime::snapshot() const noexcept {
       state->cancellations.load(std::memory_order_relaxed),
       state->shutting_down.load(std::memory_order_acquire),
   };
+}
+
+StateBankMemory ModelRuntime::state_bank_memory() const noexcept {
+  std::lock_guard lock(state_->slots_mutex);
+  return state_->bank_memory;
 }
 
 std::size_t ModelRuntime::enable_side_forks(const std::span<const std::string> kernel_ids) {
@@ -1370,6 +1510,31 @@ std::size_t ModelRuntime::enable_side_forks(const std::span<const std::string> k
     ++count;
   }
   if (count == 0) return 0;
+  auto bank_memory = state.bank_memory;
+  if (bank_memory.state_count) {
+    const auto metadata = checked_product(plan.nodes.size(),
+        sizeof(ResidentLaunchV1) + sizeof(std::size_t), "side fork metadata");
+    const auto extra = checked_add(bytes, metadata, "side fork payload");
+    bank_memory.lane_bytes = checked_add(bank_memory.lane_bytes, extra, "bank side lane");
+    bank_memory.total_bytes = checked_add(bank_memory.total_bytes, extra, "bank side total");
+    if (bank_memory.total_bytes > state.bank_budget) {
+      throw ModelRuntimeError(ModelRuntimeErrorCode::resource_exhausted,
+                              "side forks exceed conversation bank payload budget");
+    }
+  }
+  const auto cleanup = [&]() noexcept {
+    for (const auto& slot_ptr : state.slots) {
+      auto& slot = *slot_ptr;
+      if (slot.side_event) state.platform->destroy_event(slot.side_event);
+      if (slot.fork_event) state.platform->destroy_event(slot.fork_event);
+      if (slot.side_stream) state.platform->destroy_stream(slot.side_stream);
+      state.platform->release(slot.side_workspace);
+      slot.side_event = slot.fork_event = 0;
+      slot.side_stream = 0;
+      slot.side_workspace = {};
+      std::vector<ResidentLaunchV1>().swap(slot.side_launches);
+    }
+  };
   try {
     for (const auto& slot_ptr : state.slots) {
       auto& slot = *slot_ptr;
@@ -1390,7 +1555,15 @@ std::size_t ModelRuntime::enable_side_forks(const std::span<const std::string> k
       }
     }
   } catch (const PlatformError& error) {
+    cleanup();
     throw ModelRuntimeError(ModelRuntimeErrorCode::resource_exhausted, error.what());
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  if (bank_memory.state_count) {
+    state.bank_memory = bank_memory;
+    state.reserved_session_bytes = state.all_reserved_session_bytes = bank_memory.total_bytes;
   }
   state.fork_node = std::move(forks);
   return count;
@@ -1496,6 +1669,51 @@ const std::string& ModelSession::state_id(const std::size_t ordinal) const {
   return state_->model.plan.buffers[state_->state_buffers[ordinal]].buffer_id;
 }
 
+std::size_t ModelSession::conversation_state_count() const noexcept {
+  return state_ ? state_->bank_memory.state_count : 0;
+}
+
+ConversationStateSnapshot ModelSession::conversation_state(std::size_t ordinal) const {
+  if (!state_) throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session, "ModelSession is closed");
+  auto& slot = *state_->slots[slot_];
+  std::lock_guard lock(slot.mutex);
+  require_index(ordinal, slot.conversations.size(), "conversation state");
+  const auto& conversation = slot.conversations[ordinal];
+  return {conversation.handle, conversation.position, state_->model.plan.max_positions};
+}
+
+ConversationStateHandle ModelSession::active_state() const {
+  if (!state_) throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session, "ModelSession is closed");
+  auto& slot = *state_->slots[slot_];
+  std::lock_guard lock(slot.mutex);
+  require_index(slot.active_conversation, slot.conversations.size(), "conversation state");
+  return slot.conversations[slot.active_conversation].handle;
+}
+
+void ModelSession::bind_state(ConversationStateHandle handle) {
+  if (!state_) throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session, "ModelSession is closed");
+  auto& slot = *state_->slots[slot_];
+  std::lock_guard lock(slot.mutex);
+  if (slot.conversations.empty())
+    throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan, "conversation bank is disabled");
+  if (state_->shutting_down.load(std::memory_order_acquire))
+    throw ModelRuntimeError(ModelRuntimeErrorCode::shutting_down, "ModelRuntime is shutting down");
+  if (slot.poisoned)
+    throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session, "ModelSession must be reset after failure");
+  if (slot.cancelled.load(std::memory_order_acquire))
+    throw ModelRuntimeError(ModelRuntimeErrorCode::cancelled, "ModelSession execution was cancelled");
+  for (std::size_t i = 0; i < slot.conversations.size(); ++i) {
+    const auto& conversation = slot.conversations[i];
+    if (conversation.handle != handle) continue;
+    slot.active_conversation = i;
+    slot.position = conversation.position;
+    slot.session_id = conversation.session_id;
+    state_->bind_pointers(slot);
+    return;
+  }
+  throw ModelRuntimeError(ModelRuntimeErrorCode::stale_generation, "invalid conversation handle or generation");
+}
+
 void ModelSession::set_position(const std::uint64_t position) {
   if (state_ == nullptr) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::poisoned_session,
@@ -1516,7 +1734,7 @@ void ModelSession::set_position(const std::uint64_t position) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::position_overflow,
                             "ModelSession position exceeds compiled limits");
   }
-  slot.position = position;
+  state->commit_position(slot, position);
 }
 
 void ModelSession::prepare_device_graph() {
@@ -1524,6 +1742,10 @@ void ModelSession::prepare_device_graph() {
   auto state = state_;
   auto& slot = *state->slots[slot_];
   std::lock_guard lock(slot.mutex);
+  if (state->bank_memory.state_count) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::unsupported_plugin,
+                            "conversation banks require eager execution");
+  }
   if (!state->platform->supports_graphs() ||
       std::any_of(state->nodes.begin(), state->nodes.end(), [](const auto& node) {
         return node.kind != NodeKind::routed_expert && !node.supports_device_position;
@@ -1662,7 +1884,7 @@ void ModelSession::run_impl(const std::size_t tokens, const bool state_only,
       throw ModelRuntimeError(ModelRuntimeErrorCode::cancelled,
                               "ModelSession cancelled during step completion");
     }
-    slot.position += commit;
+    state->commit_position(slot, slot.position + commit);
     state->successful_steps.fetch_add(1, std::memory_order_relaxed);
   } catch (const ExpertStoreError& error) {
     const auto code = translate(error.code());
@@ -1712,11 +1934,24 @@ void ModelSession::reset() {
     throw ModelRuntimeError(ModelRuntimeErrorCode::shutting_down,
                             "ModelRuntime is shutting down");
   }
+  std::uint64_t identity = 0;
+  if (!slot.conversations.empty()) {
+    if (slot.conversations[slot.active_conversation].handle.generation == UINT64_MAX) {
+      throw ModelRuntimeError(ModelRuntimeErrorCode::resource_exhausted,
+                              "conversation generation space is exhausted");
+    }
+    identity = reserve_bank_identities(1);
+  }
   state->quiesce_slot(slot);
   state->release_all_demands(slot_);
+  if (identity) {
+    auto& conversation = slot.conversations[slot.active_conversation];
+    ++conversation.handle.generation;
+    conversation.session_id = slot.session_id = identity;
+  }
   slot.cancelled.store(false, std::memory_order_release);
   slot.poisoned = false;
-  slot.position = 0;
+  state->commit_position(slot, 0);
   try {
     state->zero_session_state(slot);
   } catch (const PlatformError& error) {

@@ -23,9 +23,15 @@
 #include <vector>
 
 std::atomic_bool forbid_heap{false};
+std::atomic<std::size_t> heap_calls{0}, fail_heap_call{0};
+void check_heap() {
+  const auto call = heap_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (forbid_heap.load(std::memory_order_relaxed) ||
+      call == fail_heap_call.load(std::memory_order_relaxed)) throw std::bad_alloc();
+}
 
 void* operator new(const std::size_t bytes) {
-  if (forbid_heap.load(std::memory_order_relaxed)) throw std::bad_alloc();
+  check_heap();
   if (void* pointer = std::malloc(bytes); pointer != nullptr) return pointer;
   throw std::bad_alloc();
 }
@@ -33,7 +39,7 @@ void* operator new(const std::size_t bytes) {
 void* operator new[](const std::size_t bytes) { return ::operator new(bytes); }
 
 void* operator new(const std::size_t bytes, const std::align_val_t alignment) {
-  if (forbid_heap.load(std::memory_order_relaxed)) throw std::bad_alloc();
+  check_heap();
   void* pointer = nullptr;
   if (::posix_memalign(&pointer, static_cast<std::size_t>(alignment), bytes) == 0) {
     return pointer;
@@ -142,7 +148,12 @@ class SyntheticPlatform final : public candidate::ExecutionPlatform {
     if (::posix_memalign(&pointer, actual_alignment, bytes) != 0) {
       throw candidate::PlatformError("synthetic allocation failed");
     }
-    allocations_.push_back(AllocationRecord{pointer, bytes});
+    try {
+      allocations_.push_back(AllocationRecord{pointer, bytes});
+    } catch (...) {
+      std::free(pointer);
+      throw;
+    }
     ++allocation_calls_;
     ++active_allocations_;
     active_bytes_ += bytes;
@@ -169,6 +180,7 @@ class SyntheticPlatform final : public candidate::ExecutionPlatform {
   }
 
   candidate::StreamHandle create_stream() override {
+    if (++resource_attempts == fail_resource_attempt) throw candidate::PlatformError("injected stream failure");
     ++active_streams_;
     return ++next_handle_;
   }
@@ -178,6 +190,7 @@ class SyntheticPlatform final : public candidate::ExecutionPlatform {
   }
 
   candidate::EventHandle create_event() override {
+    if (++resource_attempts == fail_resource_attempt) throw candidate::PlatformError("injected event failure");
     ++active_events_;
     return ++next_handle_;
   }
@@ -188,7 +201,8 @@ class SyntheticPlatform final : public candidate::ExecutionPlatform {
 
   void zero(void* device, const std::size_t bytes,
             candidate::StreamHandle) override {
-    if (device == nullptr || fail_zero_.exchange(false)) {
+    ++zero_calls;
+    if (device == nullptr || fail_zero_.exchange(false) || zero_calls == fail_zero_call) {
       throw candidate::PlatformError("synthetic zero failed");
     }
     std::memset(device, 0, bytes);
@@ -228,6 +242,15 @@ class SyntheticPlatform final : public candidate::ExecutionPlatform {
   std::size_t pending_launches() const noexcept { return queued_count_; }
   std::size_t peak_pending_launches() const noexcept { return queued_peak_; }
 
+  std::size_t zero_calls{}, fail_zero_call{}, resource_attempts{}, fail_resource_attempt{};
+  bool stream_wait_enabled{false};
+  std::size_t stream_waits{};
+  bool supports_stream_wait() const noexcept override { return stream_wait_enabled; }
+  void stream_wait(candidate::StreamHandle, candidate::EventHandle) override {
+    // This host fake serializes all streams in enqueue order; completion retires
+    // borrowed arguments from both streams, including forks enqueued early.
+    ++stream_waits;
+  }
   bool graph_enabled{false}, fail_graph_finish{false}, fail_graph_launch{false};
   bool capturing{false};
   std::size_t graph_count{}, graph_launches{}, graph_destroys{}, graph_aborts{};
@@ -810,6 +833,8 @@ struct PluginContext {
   bool reject_activation{false};
   mutable std::array<std::uint64_t,16> observed_positions{};
   mutable std::size_t observed_position_count{};
+  mutable std::uint64_t observed_session_id{};
+  mutable void* observed_workspace{};
 };
 
 struct PluginInstance { const PluginContext* context; };
@@ -869,7 +894,17 @@ std::int32_t execute_resident(void* input, const mirage::ResidentLaunchV1* launc
         static_cast<std::int32_t>(mirage::KernelStatusV1::success);
     return result;
   }
-  if (operation == "test.copy.first") {
+  if (operation == "test.bank") {
+    auto* history = static_cast<std::int32_t*>(launch->mutable_state[0]);
+    const auto token = *static_cast<const std::int32_t*>(launch->inputs[0]);
+    const auto previous = *static_cast<const std::int32_t*>(launch->inputs[1]);
+    const auto value = token + 2 * previous + 3 * *history + launch->position;
+    *static_cast<std::int32_t*>(launch->outputs[0]) = value;
+    *static_cast<std::int32_t*>(launch->outputs[1]) = value + 7;
+    *history += token;
+    plugin_context->observed_session_id = launch->session_id;
+    plugin_context->observed_workspace = launch->workspace;
+  } else if (operation == "test.copy.first") {
     if(launch->device_position && plugin_context->observed_position_count<plugin_context->observed_positions.size()){
       plugin_context->observed_positions[plugin_context->observed_position_count++]=
           *static_cast<const std::uint64_t*>(launch->device_position);
@@ -2389,8 +2424,468 @@ void test_state_views_and_set_position_restore_a_snapshot() {
 
 }  // namespace
 
+// Tiny persistent payload, real Plan execution; capacity checks are interface
+// checks only and do not simulate a long-context model execution.
+ActivatedModel bank_model(std::uint64_t capacity = 1048576) {
+  auto model = make_model();
+  auto& plan = model.plan;
+  plan.max_sessions = 1;
+  plan.max_positions = capacity;
+  plan.buffers = {
+      buffer("input", BufferStorage::input, mirage::ScalarType::int32, 8, 2, 3),
+      buffer("previous", BufferStorage::session_state, mirage::ScalarType::int32, 4, 1, 3),
+      buffer("persistent-output", BufferStorage::session_state, mirage::ScalarType::int32, 4, 1, 3),
+      buffer("history", BufferStorage::session_state, mirage::ScalarType::int32, 4, 1, 3),
+      buffer("derived", BufferStorage::session_state, mirage::ScalarType::int32, 4, 1, 3),
+      buffer("output", BufferStorage::output, mirage::ScalarType::int32, 4, 1, 3)};
+  plan.nodes = {
+      node("bank", NodeKind::resident, "test.bank", "test.kernel.resident", {}, {0,1}, {2,4}, {3}),
+      node("copy", NodeKind::resident, "test.copy.second", "test.kernel.resident", {0}, {4}, {1}, {}, {0}),
+      node("finish", NodeKind::resident, "test.finish", "test.kernel.finish", {1}, {1}, {5})};
+  plan.routed_domains.clear();
+  plan.output_buffers = {5};
+  return model;
+}
+
+std::unique_ptr<ModelRuntime> bank_runtime(Fixture& f, std::size_t count,
+                                         std::uint64_t capacity = 1048576) {
+  return ModelRuntime::activate(bank_model(capacity), f.registry, f.platform, {},
+      candidate::ConversationStateConfig{count, {"derived"}, 1 << 20});
+}
+
+void test_resident_bank_interleaves_real_histories() {
+  for (const auto count : {2U, 4U}) for (const auto capacity : {524288ULL, 1048576ULL}) {
+    Fixture f;
+    f.context.deferred_platform = f.platform.get();
+    auto runtime = bank_runtime(f, count, capacity);
+    const auto memory = runtime->state_bank_memory();
+    require(memory.state_count == count && memory.bytes_per_state == 12 &&
+                memory.total_bytes == memory.lane_bytes + count * memory.bytes_per_state &&
+                memory.total_bytes == runtime->snapshot().reserved_session_bytes,
+            "bank payload accounting differs");
+    auto session = runtime->open_session();
+    std::array<candidate::ConversationStateHandle, 4> handles{};
+    std::array<void*,4> addresses{};
+    std::array<std::array<std::int32_t, 4>,4> expected{};
+    std::array<std::array<std::array<std::int32_t,3>,4>,4> bytes{};
+    for (std::size_t state = 0; state < count; ++state) {
+      Fixture isolated;
+      auto r = bank_runtime(isolated, 1, capacity);
+      auto s = r->open_session();
+      handles[state] = session.conversation_state(state).handle;
+      session.bind_state(handles[state]);
+      addresses[state] = session.state(0).device;
+      for (std::size_t prior = 0; prior < state; ++prior)
+        require(addresses[prior] != addresses[state], "persistent arenas alias");
+      for (std::size_t step = 0; step < 4; ++step) {
+        put_input(s, 2 + state * 3 + step);
+        s.run(1);
+        expected[state][step] = get_output(s);
+        for (std::size_t b = 0; b < 3; ++b)
+          bytes[state][step][b] = *static_cast<std::int32_t*>(s.state(b).device);
+      }
+    }
+    const auto input = session.input(0).device;
+    const auto output = session.output(0).device;
+    const auto derived = session.state(3).device;
+    const auto allocations = f.platform->allocation_calls();
+    void* workspace = nullptr;
+    for (std::size_t step = 0; step < 4; ++step) for (std::size_t turn = 0; turn < count; ++turn) {
+      const auto state = step % 2 ? count - turn - 1 : turn;
+      const auto records = f.platform->records();
+      const auto quiesces = f.platform->quiesces();
+      const auto zeros = f.platform->zero_calls;
+      forbid_heap.store(true);
+      session.bind_state(handles[state]);
+      forbid_heap.store(false);
+      require(f.platform->records() == records && f.platform->quiesces() == quiesces &&
+                  f.platform->zero_calls == zeros && f.platform->pending_launches() == 0,
+              "bind submitted work or predecessor still borrows pointers");
+      require(session.snapshot().position == step && session.snapshot().max_positions == capacity &&
+                  session.conversation_state(state).max_positions == capacity &&
+                  session.state(0).device == addresses[state] &&
+                  session.input(0).device == input && session.output(0).device == output &&
+                  session.state(3).device == derived,
+              "binding lost history, capacity or shared lane addresses");
+      put_input(session, 2 + state * 3 + step);
+      forbid_heap.store(true);
+      session.run(1);
+      forbid_heap.store(false);
+      if (!workspace) workspace = f.context.observed_workspace;
+      require(f.context.observed_workspace == workspace && get_output(session) == expected[state][step],
+              "interleaved output/workspace differs from isolated execution");
+      for (std::size_t b = 0; b < 3; ++b)
+        require(*static_cast<std::int32_t*>(session.state(b).device) == bytes[state][step][b],
+                "interleaved persistent bytes differ");
+      require(session.conversation_state(state).position == step + 1, "state did not commit position");
+    }
+    require(f.platform->allocation_calls() == allocations, "bind/run allocated platform payload");
+  }
+}
+
+void test_resident_bank_lifecycle() {
+  Fixture f;
+  f.context.deferred_platform = f.platform.get();
+  f.platform->graph_enabled = true;
+  auto runtime = bank_runtime(f, 2);
+  auto session = runtime->open_session();
+  require(session.conversation_state_count() == 2, "bank count differs");
+  const auto a = session.conversation_state(0).handle;
+  const auto b = session.conversation_state(1).handle;
+  require(a.id != b.id && a.generation == 1 && session.active_state() == a,
+          "initial bank identities differ");
+  put_input(session, 3); session.run(1);
+  const auto identity_a = f.context.observed_session_id;
+  const auto bytes_a = *static_cast<std::int32_t*>(session.state(0).device);
+  session.bind_state(b);
+  put_input(session, 7); session.run_state_only(1);
+  const auto identity_b = f.context.observed_session_id;
+  require(identity_a != identity_b, "plugins share logical state identity");
+  session.run_state_only_chunk(3);
+  session.set_position(2);
+  require(session.conversation_state(1).position == 2 && session.conversation_state(0).position == 1,
+          "state-only/cursor commit affected another state");
+  const auto allocations = f.platform->allocation_calls();
+  const auto zeros = f.platform->zero_calls;
+  require_runtime_error([&] { session.prepare_device_graph(); }, ModelRuntimeErrorCode::unsupported_plugin,
+                        "bank graph capture admitted");
+  require(f.platform->allocation_calls() == allocations && f.platform->zero_calls == zeros &&
+              !f.platform->capturing && !f.platform->graph_count && !session.snapshot().poisoned,
+          "bank graph rejection changed execution state");
+  session.reset();
+  const auto fresh_b = session.conversation_state(1).handle;
+  require(fresh_b.id == b.id && fresh_b.generation == b.generation + 1 &&
+              session.snapshot().position == 0 && session.active_state() == fresh_b,
+          "reset did not advance active generation");
+  for (std::size_t i = 0; i < session.state_count(); ++i)
+    require(*static_cast<std::int32_t*>(session.state(i).device) == 0, "reset left active bytes");
+  put_input(session, 11); session.run(1);
+  require(f.context.observed_session_id != identity_a && f.context.observed_session_id != identity_b,
+          "reset reused a plugin history identity");
+  session.bind_state(a);
+  const auto pointer = session.state(0).device;
+  const auto records = f.platform->records();
+  require(session.snapshot().position == 1 && *static_cast<std::int32_t*>(pointer) == bytes_a,
+          "reset erased an inactive history");
+  for (const auto bad : {b, candidate::ConversationStateHandle{UINT64_MAX, 1},
+                          candidate::ConversationStateHandle{a.id, UINT64_MAX}}) {
+    require_runtime_error([&] { session.bind_state(bad); }, ModelRuntimeErrorCode::stale_generation,
+                          "invalid handle admitted");
+    require(session.active_state() == a && session.state(0).device == pointer &&
+                session.snapshot().position == 1 && *static_cast<std::int32_t*>(pointer) == bytes_a &&
+                f.platform->records() == records, "rejected bind mutated active history");
+  }
+  Fixture foreign;
+  auto foreign_runtime = bank_runtime(foreign, 1);
+  auto foreign_session = foreign_runtime->open_session();
+  require_runtime_error([&] { session.bind_state(foreign_session.active_state()); },
+                        ModelRuntimeErrorCode::stale_generation, "foreign Session handle admitted");
+  session.cancel();
+  require_runtime_error([&] { session.bind_state(fresh_b); }, ModelRuntimeErrorCode::cancelled,
+                        "bind concealed cancelled lane");
+  session.reset();
+  f.platform->fail_next_wait();
+  put_input(session, 5);
+  require_runtime_error([&] { session.run(1); }, ModelRuntimeErrorCode::launch_failure,
+                        "injected lane failure did not propagate");
+  require_runtime_error([&] { session.bind_state(fresh_b); }, ModelRuntimeErrorCode::poisoned_session,
+                        "bind concealed poisoned lane");
+  session.reset();
+  session.bind_state(fresh_b);
+  require(session.snapshot().position == 1, "failed lane damaged inactive position");
+  const auto old = session.active_state();
+  session = {};
+  require(session.conversation_state_count() == 0, "closed Session exposes bank count");
+  require_runtime_error([&] { static_cast<void>(session.active_state()); }, ModelRuntimeErrorCode::poisoned_session,
+                        "closed Session exposes handle");
+  require_runtime_error([&] { session.bind_state(old); }, ModelRuntimeErrorCode::poisoned_session,
+                        "closed Session admits bind");
+  session = runtime->open_session();
+  require_runtime_error([&] { session.bind_state(old); }, ModelRuntimeErrorCode::stale_generation,
+                        "reopened Session admits old handle");
+  for (std::size_t i = 0; i < 2; ++i) {
+    session.bind_state(session.conversation_state(i).handle);
+    require(session.snapshot().position == 0, "reopen preserved old position");
+    for (std::size_t j = 0; j < session.state_count(); ++j)
+      require(*static_cast<std::int32_t*>(session.state(j).device) == 0, "reopen preserved old bytes");
+  }
+  Fixture legacy;
+  auto legacy_runtime = legacy.activate();
+  auto legacy_session = legacy_runtime->open_session();
+  const auto memory = legacy_runtime->state_bank_memory();
+  require(!memory.state_count && !memory.bytes_per_state && !memory.lane_bytes && !memory.total_bytes &&
+              !legacy_session.conversation_state_count(), "legacy runtime reports bank payload");
+  require_runtime_error([&] { legacy_session.bind_state(a); }, ModelRuntimeErrorCode::invalid_plan,
+                        "legacy Session admits bank operation");
+  require_runtime_error([&] { static_cast<void>(legacy_session.active_state()); }, ModelRuntimeErrorCode::invalid_plan,
+                        "legacy Session exposes active bank");
+  require_runtime_error([&] { static_cast<void>(legacy_session.conversation_state(0)); }, ModelRuntimeErrorCode::invalid_plan,
+                        "legacy Session exposes state snapshot");
+}
+
+void test_resident_bank_admission_and_cleanup() {
+  const auto rejected = [](candidate::ConversationStateConfig config, std::size_t lanes,
+                           ModelRuntimeErrorCode code) {
+    Fixture f;
+    auto model = bank_model(); model.plan.max_sessions = lanes;
+    require_runtime_error([&] {
+      ModelRuntime::activate(std::move(model), f.registry, f.platform, {}, std::move(config));
+    }, code, "invalid bank admission succeeded");
+    require(f.platform->allocation_calls() == 0 && f.context.created == 0,
+            "invalid bank allocated before validation");
+  };
+  rejected({0, {"derived"}, 0}, 1, ModelRuntimeErrorCode::invalid_plan);
+  rejected({0, {}, 1}, 1, ModelRuntimeErrorCode::invalid_plan);
+  rejected({2, {}, 0}, 1, ModelRuntimeErrorCode::invalid_plan);
+  rejected({2, {}, 1 << 20}, 2, ModelRuntimeErrorCode::invalid_plan);
+  rejected({2, {"missing"}, 1 << 20}, 1, ModelRuntimeErrorCode::invalid_plan);
+  rejected({2, {"input"}, 1 << 20}, 1, ModelRuntimeErrorCode::invalid_plan);
+  rejected({2, {"output"}, 1 << 20}, 1, ModelRuntimeErrorCode::invalid_plan);
+  rejected({2, {"derived", "derived"}, 1 << 20}, 1, ModelRuntimeErrorCode::invalid_plan);
+  rejected({SIZE_MAX, {}, SIZE_MAX}, 1, ModelRuntimeErrorCode::invalid_plan);
+  rejected({2, {}, 1}, 1, ModelRuntimeErrorCode::resource_exhausted);
+  // A valid individual state extent with count multiplication overflow.
+  for (const bool addition : {false, true}) {
+    Fixture f;
+    auto model = bank_model();
+    model.plan.buffers[1].bytes = addition ? SIZE_MAX / 2 - 4096 : SIZE_MAX / 2;
+    if (addition) model.plan.buffers[0].bytes = 16384;
+    require_runtime_error([&] {
+      ModelRuntime::activate(std::move(model), f.registry, f.platform, {},
+                            {addition ? 2U : 4U, {}, SIZE_MAX});
+    }, ModelRuntimeErrorCode::invalid_plan, "bank size overflow admitted");
+    require(f.platform->allocation_calls() == 0, "overflow reached platform allocation");
+  }
+  // Every arena allocation (four persistent arenas plus lane + workspace).
+  for (std::size_t fail = 1; fail <= 6; ++fail) {
+    Fixture f; f.platform->fail_allocation(fail);
+    require_runtime_error([&] { bank_runtime(f, 4); }, ModelRuntimeErrorCode::resource_exhausted,
+                          "injected bank allocation succeeded");
+    require(!f.platform->active_allocations() && !f.platform->active_streams() &&
+                !f.platform->active_events() && f.context.created == f.context.destroyed,
+            "partial bank activation leaked resources");
+  }
+  for (std::size_t fail = 1; fail <= 2; ++fail) {
+    Fixture f; f.platform->fail_resource_attempt = fail;
+    require_runtime_error([&] { bank_runtime(f, 2); }, ModelRuntimeErrorCode::resource_exhausted,
+                          "injected bank stream/event creation succeeded");
+    require(!f.platform->active_allocations() && !f.platform->active_streams() && !f.platform->active_events(),
+            "partial stream/event activation leaked resources");
+  }
+  Fixture f;
+  auto runtime = bank_runtime(f, 4);
+  f.platform->fail_zero_call = 6;
+  require_runtime_error([&] { static_cast<void>(runtime->open_session()); }, ModelRuntimeErrorCode::launch_failure,
+                        "partial state initialization published Session");
+  require(runtime->snapshot().active_sessions == 0, "failed open retained active Session");
+  auto session = runtime->open_session();
+  require(session.conversation_state_count() == 4, "failed open prevented retry");
+}
+
+void test_resident_bank_alignment_default_and_exact_budget() {
+  Fixture f;
+  auto model = bank_model();
+  model.plan.buffers[1].alignment = 64;
+  model.plan.buffers[2].alignment = 128;
+  model.plan.buffers[3].alignment = 256;
+  // No exception list: even the derived state is persistent by default.
+  auto runtime = ModelRuntime::activate(model, f.registry, f.platform, {}, {2, {}, 1 << 20});
+  const auto memory = runtime->state_bank_memory();
+  require(memory.bytes_per_state == 264, "persistent padding/default classification differs");
+  auto session = runtime->open_session();
+  const auto derived = session.state(3).device;
+  const auto first = session.state(0).device;
+  require(reinterpret_cast<std::uintptr_t>(first) % 64 == 0 &&
+              reinterpret_cast<std::uintptr_t>(session.state(1).device) % 128 == 0 &&
+              reinterpret_cast<std::uintptr_t>(session.state(2).device) % 256 == 0,
+          "persistent buffer alignment differs");
+  session.bind_state(session.conversation_state(1).handle);
+  require(session.state(3).device != derived && session.state(0).device != first,
+          "unclassified session state remained lane-owned");
+  Fixture exact;
+  auto accepted = ModelRuntime::activate(model, exact.registry, exact.platform, {}, {2, {}, memory.total_bytes});
+  require(accepted->state_bank_memory().total_bytes == memory.total_bytes, "exact ceiling not admitted");
+  Fixture shortfall;
+  require_runtime_error([&] {
+    ModelRuntime::activate(model, shortfall.registry, shortfall.platform, {}, {2, {}, memory.total_bytes - 1});
+  }, ModelRuntimeErrorCode::resource_exhausted, "one-byte budget deficit admitted");
+  require(!shortfall.platform->allocation_calls(), "budget deficit allocated payload");
+}
+
+void test_resident_bank_heap_failure_cleanup() {
+  std::size_t calls = 0;
+  {
+    Fixture f;
+    auto model = bank_model();
+    candidate::ConversationStateConfig config{2, {"derived"}, 1 << 20};
+    const auto before = heap_calls.load();
+    auto runtime = ModelRuntime::activate(std::move(model), f.registry, f.platform, {}, std::move(config));
+    calls = heap_calls.load() - before;
+  }
+  for (std::size_t fail = 1; fail <= calls; ++fail) {
+    Fixture f;
+    auto model = bank_model();
+    candidate::ConversationStateConfig config{2, {"derived"}, 1 << 20};
+    fail_heap_call.store(heap_calls.load() + fail);
+    bool failed = false;
+    try {
+      auto runtime = ModelRuntime::activate(std::move(model), f.registry, f.platform, {}, std::move(config));
+    } catch (const std::bad_alloc&) { failed = true; }
+    fail_heap_call.store(0);
+    require(failed && !f.platform->active_allocations() && !f.platform->active_streams() &&
+                !f.platform->active_events() && f.context.created == f.context.destroyed,
+            "heap allocation failure leaked bank ownership");
+  }
+}
+
+ActivatedModel bank_fork_model() {
+  auto model = make_model();
+  auto& plan = model.plan;
+  plan.max_sessions = 1;
+  plan.max_positions = 1048576;
+  for (const auto id : {"side.previous", "side.history", "side.derived"})
+    plan.buffers.push_back(buffer(id, BufferStorage::session_state,
+                                  mirage::ScalarType::int32, 4, 1, 7));
+  plan.buffers[6].storage = BufferStorage::session_state;
+  // Exercise persistent mapped arenas as well as device arenas. The Router
+  // produces these IDs, and the host routed-dispatch consumer must rebind too.
+  plan.buffers[3].storage = BufferStorage::session_state;
+  plan.nodes[3] = node("side.bank", NodeKind::resident, "test.bank", "test.kernel.resident",
+                       {0}, {0,11}, {6,13}, {12});
+  return model;
+}
+
+void test_resident_bank_side_forks() {
+  const std::array<std::string,1> kernels{"test.kernel.resident"};
+  const auto activate = [](Fixture& f, std::size_t budget = 1 << 20) {
+    f.platform->stream_wait_enabled = true;
+    f.context.deferred_platform = f.platform.get();
+    f.store->deferred_platform = f.platform.get();
+    return ModelRuntime::activate(bank_fork_model(), f.registry, f.platform, {f.store},
+                                  {2, {"side.derived"}, budget});
+  };
+  Fixture f;
+  auto runtime = activate(f);
+  const auto before = runtime->state_bank_memory();
+  require(runtime->enable_side_forks(kernels) == 1, "bank side fork not enabled");
+  const auto after = runtime->state_bank_memory();
+  require(after.bytes_per_state == before.bytes_per_state && after.lane_bytes > before.lane_bytes &&
+              after.total_bytes == after.lane_bytes + 2 * after.bytes_per_state &&
+              after.total_bytes == runtime->snapshot().reserved_session_bytes,
+          "bank fork payload accounting differs");
+  auto session = runtime->open_session();
+  const auto a = session.conversation_state(0).handle;
+  const auto b = session.conversation_state(1).handle;
+  std::array<std::array<std::int32_t,3>,2> expected{};
+  for (std::size_t state = 0; state < 2; ++state) {
+    Fixture isolated;
+    auto r = activate(isolated);
+    auto s = r->open_session();
+    *static_cast<std::int32_t*>(s.state(3).device) = 1 + state * 9;
+    session.bind_state(state ? b : a);
+    *static_cast<std::int32_t*>(session.state(3).device) = 1 + state * 9;
+    for (std::size_t step = 0; step < 3; ++step) {
+      put_input(s, 4 + state * 3 + step); s.run(1);
+      expected[state][step] = get_output(s);
+    }
+  }
+  void* workspace = nullptr;
+  std::array<void*,2> mapped{};
+  for (std::size_t step = 0; step < 3; ++step) for (std::size_t state = 0; state < 2; ++state) {
+    const auto records = f.platform->records(), waits = f.platform->stream_waits;
+    const auto zeros = f.platform->zero_calls, allocations = f.platform->allocation_calls();
+    forbid_heap.store(true);
+    session.bind_state(state ? b : a);
+    forbid_heap.store(false);
+    require(f.platform->records() == records && f.platform->stream_waits == waits &&
+                f.platform->zero_calls == zeros && f.platform->allocation_calls() == allocations,
+            "forked bank bind issued platform work");
+    const auto routes = session.state(1);
+    require(routes.host && routes.device, "mapped persistent state lost host view");
+    if (!step) mapped[state] = routes.host;
+    require(mapped[state] == routes.host, "mapped persistent address changed");
+    put_input(session, 4 + state * 3 + step);
+    forbid_heap.store(true); session.run(1); forbid_heap.store(false);
+    require(f.platform->pending_launches() == 0 && f.platform->stream_waits == waits + 2 &&
+                !f.store->early_release_detected && get_output(session) == expected[state][step],
+            "forked state output/completion differs from isolated execution");
+    if (!workspace) workspace = f.context.observed_workspace;
+    require(workspace == f.context.observed_workspace, "forked workspace changed on bind");
+  }
+  require(mapped[0] != mapped[1], "mapped persistent states alias");
+  // Ceiling admission precedes even the optional side allocations.
+  Fixture budget;
+  auto limited = activate(budget, before.total_bytes);
+  const auto calls = budget.platform->allocation_calls();
+  require_runtime_error([&] { limited->enable_side_forks(kernels); }, ModelRuntimeErrorCode::resource_exhausted,
+                        "side forks bypassed bank ceiling");
+  require(budget.platform->allocation_calls() == calls && limited->state_bank_memory().total_bytes == before.total_bytes,
+          "rejected fork admission allocated or mutated accounting");
+  // Failed optional setup cleans its partial resources and admits a retry.
+  for (std::size_t fail = 0; fail < 4; ++fail) {
+    Fixture failure;
+    auto r = activate(failure);
+    const auto allocations = failure.platform->active_allocations();
+    const auto streams = failure.platform->active_streams(), events = failure.platform->active_events();
+    if (fail == 0) failure.platform->fail_allocation(failure.platform->allocation_calls() + 1);
+    else failure.platform->fail_resource_attempt = failure.platform->resource_attempts + fail;
+    require_runtime_error([&] { r->enable_side_forks(kernels); }, ModelRuntimeErrorCode::resource_exhausted,
+                          "injected side setup failure succeeded");
+    require(failure.platform->active_allocations() == allocations && failure.platform->active_streams() == streams &&
+                failure.platform->active_events() == events && r->state_bank_memory().total_bytes == before.total_bytes,
+            "partial side setup leaked resources/accounting");
+    require(r->enable_side_forks(kernels) == 1, "failed side setup prevented retry");
+  }
+  // All persistent device/mapped arenas, lane device/mapped, and workspace.
+  Fixture counted;
+  auto counted_runtime = activate(counted);
+  const auto allocation_count = counted.platform->allocation_calls();
+  counted_runtime.reset();
+  for (std::size_t fail = 1; fail <= allocation_count; ++fail) {
+    Fixture failure; failure.platform->fail_allocation(fail);
+    require_runtime_error([&] { activate(failure); }, ModelRuntimeErrorCode::resource_exhausted,
+                          "mapped bank injected failure succeeded");
+    require(!failure.platform->active_allocations() && !failure.platform->active_streams() &&
+                !failure.platform->active_events(), "mapped bank activation leaked resources");
+  }
+}
+
+void test_resident_bank_bind_waits_for_run_completion() {
+  Fixture f;
+  f.context.deferred_platform = f.platform.get();
+  auto runtime = bank_runtime(f, 2);
+  auto session = runtime->open_session();
+  const auto next = session.conversation_state(1).handle;
+  put_input(session, 6);
+  f.platform->block_wait();
+  std::exception_ptr run_error, bind_error;
+  std::atomic_bool binding{false}, bound{false};
+  std::thread runner([&] { try { session.run(1); } catch (...) { run_error = std::current_exception(); } });
+  f.platform->wait_until_blocked();
+  std::thread binder([&] {
+    binding.store(true, std::memory_order_release);
+    try { session.bind_state(next); bound.store(true, std::memory_order_release); }
+    catch (...) { bind_error = std::current_exception(); }
+  });
+  while (!binding.load(std::memory_order_acquire)) std::this_thread::yield();
+  const bool premature = bound.load(std::memory_order_acquire);
+  f.platform->unblock_wait();
+  runner.join(); binder.join();
+  require(!premature && !run_error && !bind_error && bound &&
+              session.active_state() == next && session.snapshot().position == 0 &&
+              session.conversation_state(0).position == 1 && f.platform->pending_launches() == 0,
+          "binding crossed an unfinished run boundary");
+}
+
 int main() {
   try {
+    test_resident_bank_interleaves_real_histories();
+    test_resident_bank_lifecycle();
+    test_resident_bank_admission_and_cleanup();
+    test_resident_bank_heap_failure_cleanup();
+    test_resident_bank_alignment_default_and_exact_budget();
+    test_resident_bank_side_forks();
+    test_resident_bank_bind_waits_for_run_completion();
     test_device_route_region_consumes_deferred_router_and_checks_completion();
     test_cancel_during_store_completion_cannot_commit_position();
     test_graph_preparation_rejects_unsupported_platform_without_mutation();
