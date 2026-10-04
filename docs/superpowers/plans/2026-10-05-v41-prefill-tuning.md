@@ -4,7 +4,7 @@
 
 **Goal:** Recover useful long-context prefill speed while keeping each concurrent main/child/independent session's actual 1M capacity, exact outputs and bounded progress.
 
-**Architecture:** Keep the reviewed one-lane resident engine and HTTP scheduler. First measure existing quantum and prefill I/O switches one variable at a time. Product changes require a separately scoped implementation task and independent review; do not mix them into this configuration experiment.
+**Architecture:** Keep the reviewed one-lane resident engine and HTTP scheduler. First measure existing quantum and prefill I/O switches one variable at a time. The measured thermal failure now adds a scoped, opt-in frontend prefill duty control inTask4, independently implemented/reviewed; native math and binaries remain fixed.
 
 **Tech Stack:** Existing C++/CUDA/Rust TP2 binaries, controller-owned HTTP fixtures, native traces and paired host telemetry; no dependency changes.
 
@@ -20,13 +20,15 @@
 
 ## Review Focus
 
+- Pacing must not block decode, cancellation, deadlines or new submissions; a timer must never spin while a native exchange is in flight. Task4 pins these cases with paused-clock actor tests.
+
 - Bigger prefill blocks may monopolize the lane: compare short-request P95/P99/max token gaps and first token, not just long TTFT.
 - Enabling prefetch may increase I/O, temperature or temporary memory: measure both hosts and retain high-water data.
 - A chunk boundary may alter checkpoint/CED behavior: exact native/public output comparison is mandatory.
 - Short bodies cannot prove filled history: rerun two independent512K/1M histories using the selected configuration.
 - Historical int12 settings differ: use the current256candidate as the controlled baseline; prior int12 timings are context only.
 
-## Task1: Identify and measure existing configuration choices
+### Task 1: Identify and measure existing configuration choices
 
 **Files:** Read-only product source; create experiment receipts under `/home/developer/.cache/mirage-ops/v41-http-concurrency-20261005/`, including `PREFILL_INVESTIGATION.md`, named gate directories and configuration manifests.
 
@@ -38,7 +40,7 @@
 - [ ] If the quantum experiment remains exact and materially faster, at fixed selected quantum test `MIRAGE_V41_PREFILL_OVERLAP=1`; then separately `MIRAGE_V41_PREFILL_LOOKAHEAD=1`. Each switch needs its own named receipts and comparison. Skip an option only with a recorded reason.
 - [ ] Repeat the selected configuration and baseline sufficiently to report variability; include decode/short-turn costs. If existing configuration is insufficient, write the smallest evidence-backed product task with RED/GREEN test and independent review before changing code.
 
-## Task2: Complete business-capacity acceptance and handoff
+### Task 2: Complete business-capacity acceptance and handoff
 
 **Files:** Current HTTP plan, execution ledger, `PERFORMANCE_REPORT.md`, actual capacity fixture and gate results.
 
@@ -57,7 +59,7 @@ This plan covers the newly measured prefill bottleneck without resuming parkedS0
 
 4096quantum passes within/cross-config exactness; isolated/mixed16K TTFT17.014/16.476s versus256baseline51.848/42.523s, but maxshortgap4.064s versus1.461s. Overlap1 also passes,17.207/15.838s and4.089s maxgap; benefit not established beyond one trial. Lookahead1 startup trial FAILED after Head unexpectedly rebooted; last Head sample56C with zero thermal counters, cause unknown. Candidate pair is stopped; originalint12 restored and actual32-tokenHTTP checked, bothSM2405MHz/no new throttling. Preserve failure; do not repeat unchanged lookahead. Continue filled capacity in a fresh window with already tested plain4096quantum and lookahead0. Matched repetitions and remaining stability gates stay unfinished.
 
-## Task3: Qualify the existing real-client scenarios against equal resident slots
+### Task 3: Qualify the existing real-client scenarios against equal resident slots
 
 **Files:** Modify only the owned qualification copy `/home/developer/.cache/mirage-ops/v41-prefill-capacity-20261005/claude-harness/v41_e2e.py`; create `resident_checks.py` and focused `test_resident_checks.py` there if that keeps the check logic separate. Preserve the original `/home/developer/.cache/mirage-ops/v41_e2e.py` and product source. The existing copied proxy changes only upstream credential injection from process environment; client prompts and six-session business assertions remain fixed.
 
@@ -67,3 +69,34 @@ This plan covers the newly measured prefill bottleneck without resuming parkedS0
 - [ ] Implement resident-specific checks without demanding fixed main slot0, child slots>=1, or guaranteed fork hit for an active source. Preserve correct answers, real three-agent/required-turn evidence, full reported capacity, and cache-resume evidence where the workload guarantees residency. Separate native interleave proof from business pass when trace is unavailable; never infer concurrency from connection count. Long client scenarios are~180–200K, not a claim of actual1M input.
 - [ ] Run focused fixture tests locally, record exact changes/provenance and receive independent scoped review. No remote/model requests during the ongoing capacity gate.
 - [ ] After capacity acceptance, run the six actual Claude Code scenarios (`cc-report`, `cc-bugfix`, `cc-resume`, `cc-aux`, `cc-subagents`, `cc-20turn`) plus revised long main/child scenarios in fresh isolated workspaces/homes. Record real client version, outcomes, prompts/tokens/tool calls, per-request timing and native/public correlation under paired GPU telemetry.
+
+## Capacity checkpoint — 2026-10-05 07:38 SGT
+
+Plain4096 continuous two-history run completed229376 total tokens per history, then Worker reached85C. Both candidates exited0 with identical successful shutdown proof; no boot/link change or new thermal counter. This is a failing512K/1M acceptance, not a capacity pass. Originalint12 restored with verified identities and actualHTTP200/32output, TTFT0.698s,total2.743s; paired18s telemetry max49/51C and minimumSM2405MHz, thermal increments0. Existing expert-store limiter controls NVMe read contention, not GPU heat. Next adjustment must address sustained prefill load; retain all exactness and full-capacity requirements.
+
+### Task 4: Add opt-in prefill duty control at existing safe yield boundaries
+
+**Files:** Modify `runtime/services/deepseek_v41_agent/src/resident_scheduler.rs`, its `resident_scheduler/tests.rs`, `serving_config.rs`, existing serving configuration tests, and the service README configuration reference. Do not change native/kernel/protocol code or dependencies. A small helper module is allowed only if it keeps timing arithmetic isolated and tested.
+
+**Interfaces:** `ResidentConfig.prefill_duty_percent: usize`, default100, parsed from `MIRAGE_CURSOR_PREFILL_DUTY_PERCENT`, valid1..100 only. Expose the configured value in `ResidentStatus`/health. Keep `SessionBackend`, `CursorCommand`, existing request schema and native transport unchanged. One global scheduler timestamp controls when the next prefill-class Advance is eligible.
+
+**Design and evidence:** Plain4096 continuous two-history fill reached229376 each then Worker85C; prior single-history externally paced1M stayed below81C. Hypothesis: inserting service-owned gaps between complete prefill Advances can bound sustained prefill load while retaining capacity. This is an operator-set duty control, not a temperature sensor, a guarantee against overheating, or a measured speedup. Begin/cancel and already-prefilled scalar decode stay eligible. All client requests remain continuously submitted; delays are part of reported service latency.
+
+- [ ] Add failing paused-clock actor/config tests: default100 preserves existing schedule;50 percent makes a100ms prefill exchange require100ms before another prefill; two long requests share one global wait; completed prefill's wait also applies to a newly admitted long request and naturally expires during genuine idle. Decode in another group and the same group can continue during that wait; all eligible requests preserve finite round-robin progress. Sender drop/request timeout/shutdown must cancel during the wait. Invalid0/101/negative/text settings fail, serial mode remains unchanged.
+- [ ] Implement the config field, health field and global next-prefill timestamp. Classify an Advance before exchange as prefill work if no Prefilled event has yet been observed, or authoritative position is more than one token behind `prompt_len + emitted` (replay after state loss). After a successful prefill-class exchange lastingT, set the next permitted prefill time to completion plus `T * (100-duty) / duty`. At100 do not schedule a wait. Checked timing arithmetic must never panic or wrap. Charge once per actual physical exchange, including the final prefill; do not add waits to cached decode tokens. Add a focused replay-classification test.
+- [ ] Modify dispatch to skip temporarily ineligible prefill while visiting at most the existing bounded group/request round-robin search domain, retaining group fairness for eligible work. With no command eligible, select on new submission, cancellation notifications, request/queue/cancel deadlines and the future pacing timestamp. Do not include an expired pacing timer in the in-flight exchange select. Keep the existing single pinned exchange, source/writer leases, admission cap and cancellation ownership intact.
+- [ ] Run the RED tests, implement, then run focused scheduler/config tests and relevant actual C++ cursor/HTTP integration tests using the existing CPU harness. Record commands/results, self-review and commit only task-owned files. Independent task review is required before remote use; preserve all existing exactness and lifecycle contracts.
+
+### Task 5: Measure service-paced long capacity and real clients
+
+**Files:** Controller-owned named experiment roots, existing capacity/client fixtures, reports and this plan. Product source read-only afterTask4 review.
+
+**Interfaces:** The reviewed frontend supports the new explicit duty setting; unchanged native sourceff1a019/stripped binary7639fd55d3997608a04dd2f5f65082b59725ace7cfbebfd862c31eaddc7f3ecc remains pinned. Existing actual token/native/public validators and paired85C/memory/boot/link guards remain in force.
+
+- [ ] Build the changed ARM frontend and run its relevant tests. Start a fresh capture/rollback window using current verified int12 identities, never stale PIDs or previous boot captures. First test50 percent with quantum4096/overlap0/lookahead0 on the same short/mixed fixtures and compare native/public exactness with duty100. Record service delay and short decode token gaps; no client-injected cooling sleeps.
+- [ ] If exact and healthy, run two actual independent histories through512K and1M each, then output-budget overflow and full main/child replay. Report configured duty, wall time, useful throughput, continuous submitted workload and actual operating limits separately from the earlier duty100 failure. Stop cleanly and preserve failure if85C or any existing guard trips; do not silently lower promised capacity or raise the guard.
+- [ ] Run Task3's six real Claude sessions and longer main/child cases on the accepted configuration with separate business/native verdicts and full CLI transcripts. Use actual slot count appropriate to three children plus main; capacity evidence for two histories does not prove four filled histories. Continue matched performance and mixed stability acceptance, restoreint12 until promotion is justified, and update report/merge gates from actual results.
+
+## Amendment self-review — 2026-10-05
+
+The only new product surface is frontend scheduling time; no GPU arithmetic, native ABI, model capacity, slot ownership or hardware setting changes. Task4 independently proves timer/cancellation/fairness behavior beforeTask5 consumes it; Task3 local artifact review is independent. Task2's unpaced failure stays visible and cannot become a pass retroactively. The measured thermal failure makes this an S4 workload-delivery optimization under the standing user authorization, not a resumption of parkedS0. Unknowns remain explicit:50 percent has not yet been measured, decode workload can still heat the device, and a configured duty is not thermal failover. The existing paired monitor protects experiments; final production qualification still requires actual sustained operation.
