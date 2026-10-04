@@ -1343,6 +1343,36 @@ void bounded_reassembly_allocation() {
     assert(rejected == overflow && assembly_allocations::largest <= cap * sizeof(std::int64_t));
     assert(link.read == (overflow ? 3U : 2U));
   }
+  // Uneven valid fragments must cap backing capacity too: unconstrained
+  // vector growth for 100 + 100 + 50 words allocates 400, above cap 256.
+  constexpr std::size_t uneven_cap = 256;
+  for (const std::size_t final_words : {50U, 56U, 57U}) {
+    Frames link;
+    link.frames.push_back({tp2::session_bank_command, tp2::session_continued, 0,
+                           std::vector<std::int64_t>(100, 7)});
+    link.frames.push_back({tp2::session_bank_command, tp2::session_continued, 0,
+                           std::vector<std::int64_t>(100, 7)});
+    link.frames.push_back({tp2::session_bank_command, 0, 0,
+                           std::vector<std::int64_t>(final_words, 7)});
+    bool rejected = false;
+    std::size_t capacity = 0;
+    assembly_allocations::largest = 0; assembly_allocations::tracking = true;
+    try {
+      const auto command = tp2::receive_long(link, uneven_cap);
+      assert(command.values.size() == 200 + final_words);
+      capacity = command.values.capacity();
+    } catch (const std::runtime_error&) { rejected = true; }
+    assembly_allocations::tracking = false;
+    assert(rejected == (final_words > 56) && link.read == 3);
+    assert(capacity <= uneven_cap && assembly_allocations::largest <= uneven_cap * sizeof(std::int64_t));
+  }
+  // Small single-frame commands must not reserve the negotiated maximum.
+  Frames small;
+  small.frames.push_back({tp2::session_bank_command, 0, 0, {7}});
+  assembly_allocations::largest = 0; assembly_allocations::tracking = true;
+  const auto command = tp2::receive_long(small, cap);
+  assembly_allocations::tracking = false;
+  assert(command.values.size() == 1 && assembly_allocations::largest == 0);
 }
 
 void bounded_reassembly() {

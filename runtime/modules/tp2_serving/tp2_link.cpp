@@ -192,6 +192,14 @@ Command receive_long(ControlLink& link, std::size_t max_values) {
                 (next.flags & ~session_continued) == (command.flags & ~session_continued),
             "TP2 session multi-frame command differs");
     bounded(next, command.values.size());
+    const auto size = command.values.size();
+    const auto required = size + next.values.size(); // bounded() proved this sum fits.
+    if (required > command.values.capacity()) {
+      // Preserve geometric growth for small messages, but cap its backing
+      // allocation before insert can apply an unconstrained growth policy.
+      const auto growth = std::min(std::max(size, next.values.size()), max_values - size);
+      command.values.reserve(size + growth);
+    }
     command.values.insert(command.values.end(), next.values.begin(), next.values.end());
     command.flags = next.flags;
   }
