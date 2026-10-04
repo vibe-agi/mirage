@@ -34,7 +34,7 @@
 
 - [x] Record the256baseline: mixed TTFT42.523s, isolated51.848s, no prompt reuse, exact isolated/concurrent output; first actual two-history32768checkpoint216.485s. Stop that incomplete long attempt to investigate before continuing1M.
 - [x] Trace quantum through Advance, layer prefill, checkpoints and I/O. Independent read-only investigation finds256 below3072 prefetch threshold and63 vs4 calls for16053input at256 vs4096. Work-count estimates are not measured speedup.
-- [ ] Run `http2-quantum4096` with only `MIRAGE_CURSOR_QUANTUM=4096`, phasesisolated/flush/concurrent. Preserve the256input bodies byte-for-byte and compare cross-configuration native outputs, as well as within-run exactness/interleave.
+- [x] Run `http2-quantum4096` with only `MIRAGE_CURSOR_QUANTUM=4096`, phasesisolated/flush/concurrent. Preserve the256input bodies byte-for-byte and compare cross-configuration native outputs, as well as within-run exactness/interleave.
 - [ ] If the quantum experiment remains exact and materially faster, at fixed selected quantum test `MIRAGE_V41_PREFILL_OVERLAP=1`; then separately `MIRAGE_V41_PREFILL_LOOKAHEAD=1`. Each switch needs its own named receipts and comparison. Skip an option only with a recorded reason.
 - [ ] Repeat the selected configuration and baseline sufficiently to report variability; include decode/short-turn costs. If existing configuration is insufficient, write the smallest evidence-backed product task with RED/GREEN test and independent review before changing code.
 
@@ -52,3 +52,7 @@
 ## Self-Review
 
 This plan covers the newly measured prefill bottleneck without resuming parkedS0 or changing the accepted1M/concurrency goal. Existing user authorization covers controlled service windows and continuous optimization; execution remains the selected controller plus delegated implementation/review method. Configuration trials do not change product source. Actual filled capacity and service restoration remain explicit requirements, and incomplete long runs cannot satisfy them.
+
+## Experiment Checkpoint — 2026-10-05 07:14 SGT
+
+4096quantum passes within/cross-config exactness; isolated/mixed16K TTFT17.014/16.476s versus256baseline51.848/42.523s, but maxshortgap4.064s versus1.461s. Overlap1 also passes,17.207/15.838s and4.089s maxgap; benefit not established beyond one trial. Lookahead1 startup trial FAILED after Head unexpectedly rebooted; last Head sample56C with zero thermal counters, cause unknown. Candidate pair is stopped; originalint12 restored and actual32-tokenHTTP checked, bothSM2405MHz/no new throttling. Preserve failure; do not repeat unchanged lookahead. Continue filled capacity in a fresh window with already tested plain4096quantum and lookahead0. Matched repetitions and remaining stability gates stay unfinished.
