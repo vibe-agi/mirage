@@ -1,0 +1,380 @@
+#include "cursor_backend_service.hpp"
+
+#include <algorithm>
+#include <array>
+#include <istream>
+#include <limits>
+#include <memory>
+#include <ostream>
+#include <streambuf>
+#include <unordered_map>
+
+#include "session_wire_fields.hpp"
+#include "strict_json.hpp"
+
+namespace mirage::model_service {
+namespace {
+using namespace wire;
+constexpr std::size_t command_bytes = 16U << 20, event_bytes = 64U << 10;
+constexpr std::size_t event_count = 8, max_advance_tokens = 32768;
+void protocol(bool valid, const char* reason) {
+  if (!valid) throw std::invalid_argument(reason);
+}
+void fields(const Json& j, std::initializer_list<const char*> required,
+            std::initializer_list<const char*> optional = {}) {
+  protocol(j.is_object(), "cursor object required");
+  for (const auto* field : required) protocol(j.contains(field), "cursor field missing");
+  for (const auto& item : j.items()) {
+    const auto matches = [&](const char* name) { return item.key() == name; };
+    protocol(std::any_of(required.begin(), required.end(), matches) ||
+                 std::any_of(optional.begin(), optional.end(), matches),
+             "unknown cursor field");
+  }
+}
+std::size_t size_field(const Json& j, const char* name) {
+  const auto value = unsigned_field(j, name);
+  protocol(value <= std::numeric_limits<std::size_t>::max(), "cursor integer overflow");
+  return static_cast<std::size_t>(value);
+}
+// Fixed backing allocation includes one terminator; fragmented input cannot
+// cause growth or an over-limit append. There is no reader thread or queue.
+class Frame final {
+ public:
+  Frame() : bytes_(std::make_unique<char[]>(command_bytes + 1)) {}
+  std::optional<std::string> read(std::istream& input) {
+    std::size_t used = 0;
+    for (;;) {
+      const auto next = input.get();
+      if (next == std::char_traits<char>::eof()) {
+        protocol(!input.bad() && input.eof(), "cursor input failed");
+        protocol(used == 0, "partial cursor frame at EOF");
+        return std::nullopt;
+      }
+      if (next == '\n') {
+        bytes_[used] = '\0';
+        return std::string(bytes_.get(), used);
+      }
+      protocol(used < command_bytes, "cursor command exceeds wire bound");
+      bytes_[used++] = static_cast<char>(next);
+    }
+  }
+
+ private:
+  std::unique_ptr<char[]> bytes_;
+};
+// Serialize into bounded storage rather than dumping into a growing string.
+class EventBuffer final : public std::streambuf {
+ public:
+  EventBuffer() { setp(bytes_.data(), bytes_.data() + event_bytes); }
+  std::string_view view() const { return {pbase(), static_cast<std::size_t>(pptr() - pbase())}; }
+
+ protected:
+  int_type overflow(int_type) override {
+    throw std::runtime_error("cursor event exceeds wire bound");
+  }
+
+ private:
+  std::array<char, event_bytes + 1> bytes_{};
+};
+void write(std::ostream& output, const Json& event) {
+  EventBuffer buffer;
+  std::ostream bounded(&buffer);
+  bounded.exceptions(std::ios::badbit | std::ios::failbit);
+  bounded << event;
+  const auto bytes = buffer.view();
+  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  output.put('\n');
+  output.flush();
+  if (!output.good()) throw std::runtime_error("cursor output failed");
+}
+struct Live final {
+  RequestCursorId cursor;
+  std::size_t slot;
+  std::optional<std::size_t> source;
+  SamplingParams sampling;
+  bool prefilled{};
+};
+// A guard never retains a flag across operations. Destruction clears it on
+// output/model faults, including a throwing watch setter.
+class Watch final {
+ public:
+  explicit Watch(const SessionBackendInfo& info) : info_(info) {}
+  void begin() {
+    watching_ = true;
+    if (info_.watch_request) info_.watch_request(&cancel);
+  }
+  void clear() {
+    if (watching_ && info_.watch_request) info_.watch_request(nullptr);
+    watching_ = false;
+  }
+  ~Watch() {
+    // Normal clear faults propagate from clear() below. During unwinding the
+    // lane already failed; retry the unwatch without replacing that failure.
+    try {
+      clear();
+    } catch (...) {
+    }
+  }
+  std::atomic_bool cancel{false};
+
+ private:
+  const SessionBackendInfo& info_;
+  bool watching_{};
+};
+std::string message(const RequestRejected& failure) {
+  const auto* text = failure.what();
+  std::size_t length = 0;
+  while (length <= 4096 && text[length] != '\0') ++length;
+  protocol(length <= 4096, "cursor rejection message exceeds wire bound");
+  return std::string(text, length);
+}
+// Capability echo comparison rejects float/integer and boolean/integer
+// coercions without serializing an untrusted object into a growing string.
+bool exact_echo(const Json& actual, const Json& expected) {
+  if (expected.is_number_integer()) return actual.is_number_integer() && actual == expected;
+  if (actual.type() != expected.type()) return false;
+  if (expected.is_object()) {
+    if (actual.size() != expected.size()) return false;
+    for (const auto& item : expected.items()) {
+      const auto found = actual.find(item.key());
+      if (found == actual.end() || !exact_echo(*found, item.value())) return false;
+    }
+    return true;
+  }
+  if (expected.is_array()) {
+    if (actual.size() != expected.size()) return false;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+      if (!exact_echo(actual[i], expected[i])) return false;
+    return true;
+  }
+  return actual == expected;
+}
+}  // namespace
+
+void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, std::istream& input,
+                        std::ostream& output) {
+  protocol(!info.model_id.empty() && info.model_id.size() <= 256 && info.vocab_size > 0 &&
+               info.vocab_size <= std::numeric_limits<std::uint32_t>::max() &&
+               info.slot_positions.size() == engine.slot_count() && info.prefill_chunk > 0,
+           "cursor capability differs");
+  protocol(engine.slot_count() == 1 || engine.slot_count() == 2 || engine.slot_count() == 4,
+           "cursor slot count differs");
+  protocol(std::all_of(info.slot_positions.begin(), info.slot_positions.end(),
+                       [&](auto n) { return n >= 2 && n == info.slot_positions.front(); }),
+           "cursor capacities differ");
+  Json slots = Json::array();
+  for (auto positions : info.slot_positions) slots.push_back(Json{{"max_positions", positions}});
+  const Json capabilities{{"model", info.model_id},
+                          {"vocab_size", info.vocab_size},
+                          {"slots", slots},
+                          {"rollback", info.exact_rollback ? "exact" : "recompute"},
+                          {"prefill_chunk", info.prefill_chunk},
+                          {"sampling", engine.supports_sampling()},
+                          {"rollback_points", true},
+                          {"fork", engine.supports_fork()},
+                          {"cursor_protocol", 1},
+                          {"max_active", engine.slot_count()},
+                          {"max_advance_tokens", max_advance_tokens},
+                          {"command_bytes", command_bytes},
+                          {"event_bytes", event_bytes},
+                          {"event_count", event_count}};
+  write(output,
+        Json{{"schema_version", 3}, {"event", "backend_ready"}, {"capabilities", capabilities}});
+  Frame frame;
+  std::unordered_map<std::string, Live> live;
+  std::uint64_t sequence = 0;
+  bool negotiated = false;
+  // Retire leases at a safe boundary on EOF or failure. On a failed lane no
+  // model recovery is attempted; cancellation here is bookkeeping only.
+  const auto cleanup = [&] {
+    for (const auto& [id, state] : live) {
+      static_cast<void>(id);
+      engine.cancel(state.cursor);
+      std::atomic_bool cancelled{true};
+      try {
+        static_cast<void>(engine.advance(state.cursor, {1}, {}, cancelled));
+      } catch (...) {
+      }
+    }
+    live.clear();
+  };
+  try {
+    while (auto line = frame.read(input)) {
+      const auto document = detail::parse_strict_json(*line);
+      protocol(document.is_object() && unsigned_field(document, "schema_version") == 3 &&
+                   document.contains("op") && document.at("op").is_string(),
+               "cursor envelope differs");
+      const auto next_sequence = unsigned_field(document, "sequence");
+      protocol(sequence != std::numeric_limits<std::uint64_t>::max() && next_sequence != 0 &&
+                   next_sequence == sequence + 1,
+               "cursor sequence differs");
+      sequence = next_sequence;
+      const auto operation = document.at("op").get<std::string>();
+      if (!negotiated) {
+        fields(document, {"schema_version", "op", "sequence", "capabilities"});
+        protocol(operation == "hello", "cursor hello required");
+        protocol(exact_echo(document.at("capabilities"), capabilities),
+                 "cursor capability echo differs");
+        write(output, Json{{"schema_version", 3}, {"event", "hello_ack"}, {"sequence", sequence}});
+        negotiated = true;
+        continue;
+      }
+      protocol(document.contains("request_id") && document.at("request_id").is_string(),
+               "cursor ID required");
+      const auto id = document.at("request_id").get<std::string>();
+      protocol(!id.empty() && id.size() <= 128, "cursor ID extent differs");
+      if (operation == "begin") {
+        fields(document,
+               {"schema_version", "op", "sequence", "request_id", "slot", "keep", "keep_digest",
+                "append", "eos_ids", "max_new_tokens"},
+               {"sampling", "rollback_points", "fork_from"});
+        protocol(!live.contains(id), "duplicate live cursor ID");
+        protocol(live.size() < engine.slot_count(), "cursor active count exceeded");
+        GenerateCommand command;
+        command.request_id = id;
+        command.slot = size_field(document, "slot");
+        command.keep = size_field(document, "keep");
+        command.keep_digest = parse_digest(document.at("keep_digest"));
+        command.append = token_array(document, "append");
+        command.eos_ids = token_array(document, "eos_ids", 256);
+        command.max_new_tokens = size_field(document, "max_new_tokens");
+        if (document.contains("sampling")) {
+          command.sampling = sampling_field(document.at("sampling"));
+          protocol(command.sampling.top_p > 0.0F, "normalized sampling top_p differs");
+        }
+        if (document.contains("fork_from")) command.fork_from = size_field(document, "fork_from");
+        if (document.contains("rollback_points")) {
+          const auto& points = document.at("rollback_points");
+          protocol(points.is_array() && points.size() <= 16,
+                   "cursor rollback_points extent differs");
+          for (const auto& point : points)
+            command.rollback_points.push_back(unsigned_field(Json{{"point", point}}, "point"));
+        }
+        Json boundary{{"schema_version", 3},
+                      {"event", "accepted"},
+                      {"sequence", sequence},
+                      {"request_id", id},
+                      {"slot", command.slot}};
+        try {
+          // The engine releases captured sources early; the wire retains the
+          // additional lease through destination retirement for scheduler mirrors.
+          for (const auto& [other_id, state] : live) {
+            static_cast<void>(other_id);
+            reject_unless(!state.source || *state.source != command.slot, "fork source is busy");
+          }
+          const auto cursor = engine.begin(command);
+          live.emplace(id, Live{cursor, command.slot, command.fork_from, command.sampling});
+        } catch (const RequestRejected& failure) {
+          boundary["event"] = "rejected";
+          boundary["terminal"] = false;
+          boundary["message"] = message(failure);
+        }
+        write(output, boundary);
+        continue;
+      }
+      protocol(operation == "advance" || operation == "cancel", "unknown cursor operation");
+      if (operation == "advance")
+        fields(document, {"schema_version", "op", "sequence", "request_id", "max_input_tokens"});
+      else
+        fields(document, {"schema_version", "op", "sequence", "request_id"});
+      const auto found = live.find(id);
+      protocol(found != live.end(), "unknown live cursor ID");
+      auto& state = found->second;
+      const auto budget = operation == "advance" ? size_field(document, "max_input_tokens") : 1;
+      protocol(budget > 0 && budget <= max_advance_tokens, "cursor advance budget differs");
+      if (operation == "cancel") engine.cancel(state.cursor);
+      const auto event = [&](const char* name) {
+        return Json{{"schema_version", 3},
+                    {"event", name},
+                    {"sequence", sequence},
+                    {"request_id", id},
+                    {"slot", state.slot}};
+      };
+      // One complete bounded batch is buffered before exposing observations.
+      // A safe rejection therefore never follows an observation on the wire.
+      std::array<Json, event_count> batch;
+      std::size_t used = 0;
+      const auto append = [&](Json observation) {
+        protocol(used < event_count, "cursor batch exceeds event bound");
+        batch[used++] = std::move(observation);
+      };
+      bool progress_seen = false, prefilled_seen = false, token_seen = false;
+      GenerateObserver observer;
+      observer.progress = [&](std::size_t position) {
+        protocol(!progress_seen && !prefilled_seen && !token_seen, "cursor progress order differs");
+        progress_seen = true;
+        auto e = event("progress");
+        e["position"] = position;
+        append(std::move(e));
+      };
+      observer.prefilled = [&](std::size_t reused, std::size_t position) {
+        protocol(!state.prefilled && !token_seen, "cursor prefilled order differs");
+        state.prefilled = true;
+        prefilled_seen = true;
+        auto e = event("prefilled");
+        e["reused"] = reused;
+        e["position"] = position;
+        append(std::move(e));
+      };
+      observer.token = [&](std::int64_t token) {
+        protocol(state.prefilled && !token_seen && token >= 0 &&
+                     static_cast<std::uint64_t>(token) < info.vocab_size,
+                 "cursor token order/value differs");
+        token_seen = true;
+        auto e = event("token");
+        e["token"] = token;
+        append(std::move(e));
+        return true;
+      };
+      observer.admitted = [&] {
+        if (info.request_begin) info.request_begin(id);
+      };
+      bool terminal = false;
+      {
+        Watch watch(info);
+        watch.begin();
+        try {
+          const auto result = engine.advance(state.cursor, {budget}, observer, watch.cancel);
+          if (result) {
+            auto e = event("done");
+            e["stop"] = stop_name(result->stop);
+            e["position"] = result->position;
+            e["reused"] = result->reused;
+            e["digest"] = digest_hex(result->digest);
+            e["sampling"] = sampling_json(state.sampling);
+            e["forward_steps"] = result->forward_steps;
+            e["completion_tokens"] = result->completion_tokens;
+            protocol(result->position == engine.history(state.slot).size() &&
+                         result->digest == engine.digest(state.slot),
+                     "cursor completion snapshot differs");
+            append(std::move(e));
+            terminal = true;
+          } else {
+            auto e = event("yield");
+            e["position"] = engine.history(state.slot).size();
+            e["digest"] = digest_hex(engine.digest(state.slot));
+            append(std::move(e));
+          }
+        } catch (const RequestRejected& failure) {
+          if (engine.needs_recovery(state.slot)) throw;
+          protocol(used == 0, "cursor rejection followed mutation observations");
+          auto e = event("rejected");
+          e["terminal"] = true;
+          e["message"] = message(failure);
+          e["position"] = engine.history(state.slot).size();
+          e["digest"] = digest_hex(engine.digest(state.slot));
+          append(std::move(e));
+          terminal = true;
+        }
+        watch.clear();
+      }
+      for (std::size_t i = 0; i < used; ++i) write(output, batch[i]);
+      if (terminal) live.erase(found);
+    }
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+}  // namespace mirage::model_service

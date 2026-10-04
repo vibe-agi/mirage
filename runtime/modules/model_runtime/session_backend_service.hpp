@@ -225,6 +225,7 @@ class SessionEngine final {
   [[nodiscard]] bool supports_fork() const;
   [[nodiscard]] std::span<const std::int64_t> history(std::size_t slot) const;
   [[nodiscard]] std::uint64_t digest(std::size_t slot) const;
+  [[nodiscard]] bool needs_recovery(std::size_t slot) const;
 
  private:
   struct History final {

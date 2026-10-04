@@ -1695,6 +1695,10 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
             << tp2::mem_available_bytes() / double(1ULL << 30) << std::endl;
   try {
     const auto speculation = speculation_from_environment();
+    const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
+    const bool cursor_stdio = cursor_env && std::string_view(cursor_env) == "1";
+    require(!cursor_stdio || (resident && !speculation.enabled),
+            "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving and speculation off");
     require(!speculation.enabled || replica.can_speculate(),
             "MIRAGE_V41_SPECULATE=1 needs the verify path (this build has none)");
     if (rank.rank == 1) {
@@ -1751,7 +1755,8 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
             log << " spec_k=" << speculation.draft.k << " spec_nmin=" << speculation.draft.nmin;
           log << std::endl;
         },
-        std::cin, std::cout, std::cerr, guard, begin_stats, end_stats, speculation);
+        std::cin, std::cout, std::cerr, guard, begin_stats, end_stats, speculation,
+        cursor_stdio ? tp2::SessionStdioMode::cursor_v3 : tp2::SessionStdioMode::serial_v2);
     replica.close();
     if (replica.verifies())
       std::cerr << "V4.1 speculation: verifies=" << replica.verifies() << " rows=" << replica.verify_rows()
@@ -1863,6 +1868,11 @@ Arguments parse(int argc, char** argv) {
   require(args.size() >= 2,
           "usage: ACTIVATION (--generate N OUTPUT_DIR TOKEN... | --serve-session | --prefill-gate)");
   result.activation = fs::path(std::string(args[0]));
+  const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
+  if (cursor_env && std::string_view(cursor_env) == "1")
+    require(args[1] == "--serve-session" && prefill::resident_state_count() != 0 &&
+                !speculation_from_environment().enabled,
+            "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving and speculation off");
   if (args[1] == "--serve-session" || args[1] == "--prefill-gate" || args[1] == "--resident-gate") {
     require(args.size() == 2, std::string(args[1]) + " takes no further arguments");
     result.serve = args[1] == "--serve-session";

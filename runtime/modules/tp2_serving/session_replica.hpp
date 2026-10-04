@@ -19,6 +19,7 @@
 
 #include "memory_guard.hpp"
 #include "session_backend_service.hpp"
+#include "cursor_backend_service.hpp"
 #include "speculation.hpp"
 #include "tp2_link.hpp"
 #include "resident_protocol.hpp"
@@ -41,6 +42,8 @@
 #include <vector>
 
 namespace mirage::tp2_serving {
+
+enum class SessionStdioMode { serial_v2, cursor_v3 };
 
 // Model-specific encoding of one request's sampling parameters (three words
 // on the control link); std::nullopt = greedy.
@@ -887,7 +890,11 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
                            MemoryGuard* guard = nullptr,
                            std::function<void(std::string_view)> request_begin = {},
                            std::function<std::string(std::string_view)> request_stats = {},
-                           SpeculationConfig speculation = {}) {
+                           SpeculationConfig speculation = {},
+                           SessionStdioMode mode = SessionStdioMode::serial_v2) {
+  if (mode == SessionStdioMode::cursor_v3 &&
+      (!replica.hooks().state_snapshot || speculation.enabled))
+    throw std::invalid_argument("cursor stdio requires resident state and speculation off");
   std::vector<std::unique_ptr<ReplicaSlotModel<States>>> models;
   std::vector<model_service::SlotModel*> slots;
   std::vector<std::uint64_t> positions;
@@ -912,7 +919,9 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
       if (guard) guard->watch(nullptr);
     }
   } unwatch{guard};
-  model_service::serve_session_stdio(engine, info, input, output);
+  if (mode == SessionStdioMode::cursor_v3)
+    model_service::serve_cursor_stdio(engine, info, input, output);
+  else model_service::serve_session_stdio(engine, info, input, output);
   return replica.steps();
 }
 

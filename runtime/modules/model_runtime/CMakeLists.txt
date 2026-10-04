@@ -38,7 +38,8 @@ target_compile_options(mirage_token_backend_service PRIVATE
 # Sessionful token backend (protocol v2): committed histories, prefix keep,
 # rollback, cancel. Host-only; targets implement SlotModel.
 find_package(Threads REQUIRED)
-add_library(mirage_session_backend_service STATIC session_backend_service.cpp)
+add_library(mirage_session_backend_service STATIC
+  session_backend_service.cpp cursor_backend_service.cpp)
 target_include_directories(mirage_session_backend_service
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
@@ -164,6 +165,20 @@ target_compile_options(mirage_session_backend_service_test PRIVATE
   -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_session_backend_service_test
   COMMAND mirage_session_backend_service_test)
+
+add_executable(mirage_cursor_backend_service_test tests/cursor_backend_service_test.cpp)
+target_link_libraries(mirage_cursor_backend_service_test PRIVATE mirage_session_backend_service)
+target_compile_options(mirage_cursor_backend_service_test PRIVATE -Wall -Wextra -Wpedantic -Werror
+  $<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>)
+add_test(NAME mirage_cursor_backend_service_test COMMAND mirage_cursor_backend_service_test)
+add_executable(mirage_cursor_backend_harness tests/cursor_backend_harness.cpp)
+target_link_libraries(mirage_cursor_backend_harness PRIVATE mirage_session_backend_service)
+target_compile_options(mirage_cursor_backend_harness PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_dependencies(mirage_cursor_backend_service_test mirage_cursor_backend_harness)
+target_compile_definitions(mirage_cursor_backend_service_test PRIVATE
+  MIRAGE_CURSOR_HARNESS_PATH="$<TARGET_FILE:mirage_cursor_backend_harness>")
+set_tests_properties(mirage_cursor_backend_service_test PROPERTIES TIMEOUT 60)
+
 
 add_executable(
   mirage_package_runtime_adapter_test

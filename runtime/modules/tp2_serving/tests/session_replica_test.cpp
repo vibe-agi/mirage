@@ -1502,6 +1502,36 @@ void resident_command_rejections() {
   }
 }
 
+// Cursor mode is explicit and cannot select legacy or speculative replicas.
+void cursor_stdio_opt_in() {
+  for (bool resident : {false, true}) {
+    for (bool speculate : {false, true}) {
+      ToyModel model;
+      ToyStates states{model};
+      bank_size(states, 2);
+      auto replica_hooks = resident ? bank_hooks(model, states) : hooks(model, states, false);
+      Replica head(states, nullptr, std::move(replica_hooks));
+      std::istringstream input;
+      std::ostringstream output, log;
+      tp2::SpeculationConfig config;
+      config.enabled = speculate;
+      bool refused = false;
+      try {
+        tp2::serve_leader(head, "test", 50000, {}, input, output, log, nullptr, {}, {}, config,
+                          tp2::SessionStdioMode::cursor_v3);
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      check(refused == (!resident || speculate), "cursor requires resident and speculation off");
+      if (refused)
+        check(output.str().empty(), "invalid cursor mode wrote ready");
+      else
+        check(output.str().find("\"schema_version\":3") != std::string::npos,
+              "explicit cursor schema3 missing");
+    }
+  }
+}
+
 // A transient actual-post mismatch must escape the serving boundary before
 // it tries recovery or publishes a successful request terminal.
 void resident_stdio_fatal_post() {
@@ -1619,6 +1649,7 @@ int main(int argc, char** argv) {
   resident_command_rejections();
   resident_output_and_post_checks();
   resident_model_checks();
+  cursor_stdio_opt_in();
   resident_stdio_fatal_post();
   resident_bank_roundtrip();
   bounded_reassembly();
