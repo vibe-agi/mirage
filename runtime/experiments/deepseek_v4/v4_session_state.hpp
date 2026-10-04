@@ -532,6 +532,7 @@ class SessionStates final {
   // slot). Checkpoints above it belong to the abandoned continuation.
   void restore(std::uint64_t position) {
     validate_resident_active();
+    ensure(!resident_ || open_.empty(), "V4 resident restore during open checkpoint");
     const auto slot = active_;
     auto& state = slots_[slot];
     if (position == 0) {

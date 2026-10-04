@@ -738,9 +738,89 @@ void resident_single_checkpoint_replacement() {
   }
 }
 
+
+void resident_open_checkpoint_blocks_restore() {
+  for (auto position : {0U, 301U}) for (bool complete : {false, true}) {
+    ResidentPort port(2); CountingOps ops;
+    v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+    mirage::experiments::deepseek_v41::serve::SessionCheckpoints adapter(states, 40);
+    states.select(1); port.fill(0x33, 299); states.checkpoint(v4st::CheckpointKind::turn);
+    states.select(0); port.fill(0x11, 301); states.checkpoint(v4st::CheckpointKind::turn);
+    port.fill(0x77, 351);
+    adapter.open(351, 1); adapter.capture(351, 0);
+    const auto counts = ops.counts();
+    const auto releases = ops.releases;
+    const auto checkpoints_taken = states.checkpoints_taken();
+    const auto restores = states.restores();
+    const auto snapshots = port.snapshots;
+    const auto* active_checkpoint = states.checkpoint_buffer(0, 301);
+    const auto* inactive_checkpoint = states.checkpoint_buffer(1, 299);
+    std::vector<std::pair<const void*, std::vector<unsigned char>>> before;
+    const auto remember = [&](const void* buffer, std::size_t bytes) {
+      const auto* b = static_cast<const unsigned char*>(buffer);
+      before.emplace_back(buffer, std::vector<unsigned char>(b, b + bytes));
+    };
+    for (const auto& plan : port.plans)
+      for (const auto& view : plan->views) remember(view.device, view.bytes);
+    // Include published, open, and free checkpoint buffers in the byte oracle.
+    for (const auto& [buffer, bytes] : ops.held) remember(buffer, bytes);
+    const auto rejected = throws([&] { states.restore(position); });
+    check(rejected, position == 0 ? "open checkpoint rejects zero-position resident restore" :
+                                   "open checkpoint rejects nonzero resident restore");
+    if (!rejected) continue;
+    check(ops.counts() == counts && ops.releases == releases, "refused restore issues no DeviceOps");
+    check(states.active() == 0 && port.active() == 0 && port.position() == 351 &&
+          states.open_checkpoints() == 1 && states.checkpoints_taken() == checkpoints_taken && states.restores() == restores,
+          "refused restore preserves active position and open ownership");
+    check(states.checkpoints(0) == std::vector<std::uint64_t>{301} &&
+          states.checkpoints(1) == std::vector<std::uint64_t>{299} &&
+          states.checkpoint_buffer(0, 301) == active_checkpoint && states.checkpoint_buffer(1, 299) == inactive_checkpoint,
+          "refused restore preserves published checkpoint ownership");
+    for (std::size_t slot = 0; slot < 2; ++slot)
+      check(states.generation(slot) == snapshots[slot].generation && port.snapshots[slot].position == snapshots[slot].position,
+            "refused restore preserves both generations and positions");
+    for (const auto& [buffer, bytes] : before)
+      check(std::memcmp(buffer, bytes.data(), bytes.size()) == 0,
+            "refused restore preserves every active inactive scratch and checkpoint byte");
+    if (complete) {
+      for (unsigned layer = 1; layer < 40; ++layer) adapter.capture(351, layer);
+      adapter.close(351);
+      port.fill(0x99, 400); states.restore(351);
+      for (const auto& r : states.regions())
+        if (r.role == v4st::Role::window || r.role == v4st::Role::tail) {
+          const auto* b = static_cast<const unsigned char*>(r.device);
+          check(std::all_of(b, b + r.bytes, [](auto v) { return v == 0x77; }),
+                "completed capture after refused restore contains one consistent history");
+        }
+    } else {
+      adapter.discard();
+    }
+    states.restore(position);
+    check(port.position() == position && states.open_checkpoints() == 0 &&
+          states.generation(0) == snapshots[0].generation + (position == 0 ? 1 : 0),
+          "explicit capture completion or discard permits normal restore");
+    for (const auto& r : states.regions())
+      if (r.role == v4st::Role::window || r.role == v4st::Role::tail) {
+        const auto* b = static_cast<const unsigned char*>(r.device);
+        check(std::all_of(b, b + r.bytes, [&](auto v) { return v == (position == 0 ? 0 : 0x11); }),
+              "permitted restore returns exact requested rings and tails");
+      }
+    check(states.generation(1) == snapshots[1].generation && port.snapshots[1].position == 299 &&
+          states.checkpoint_buffer(1, 299) == inactive_checkpoint,
+          "permitted restore preserves inactive ownership");
+    for (const auto& r : v41::layout_v41(port.plans[1]->views, 0, 4096))
+      if (r.role != v4st::Role::scratch) {
+        const auto* b = static_cast<const unsigned char*>(r.device);
+        check(std::all_of(b, b + r.bytes, [](auto v) { return v == 0x33; }),
+              "permitted restore preserves all inactive persistent bytes");
+      }
+  }
+}
+
 }  // namespace
 
 int main() {
+  resident_open_checkpoint_blocks_restore();
   resident_single_checkpoint_replacement();
   resident_checkpoint_pool_and_zero_limit();
   resident_fork_copies_valid_rows();
