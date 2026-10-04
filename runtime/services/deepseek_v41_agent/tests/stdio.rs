@@ -2,9 +2,10 @@
 //! binary through `StdioSessionBackend`, exactly as it drives the C++
 //! `--serve-session` backend.
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mirage_model_server::engine::{
     Engine, EngineConfig, Job, JobEvent, RequestClass, Rollback, Sampling, SessionBackend, StopReason,
@@ -45,11 +46,70 @@ fn tokens_of(events: &[JobEvent]) -> Vec<u32> {
 
 const REPLY: &str = "hello from stdio, a reply long enough to be cancelled while it is still being decoded by the mock backend.";
 
+// Capture only this fixture's stderr. The shell replaces itself with the real
+// backend, preserving the child process watched/reaped by StdioSessionBackend.
+struct FixtureStderr {
+    directory: PathBuf,
+}
+
+impl FixtureStderr {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "mirage-stdio-fixture-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        Self { directory }
+    }
+
+    async fn spawn(&self, binary: &Path, label: &str) -> StdioSessionBackend {
+        let stderr = self.directory.join("backend.stderr");
+        let mut capture = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&stderr)
+            .unwrap();
+        writeln!(capture, "=== {label}: {} ===", binary.display()).unwrap();
+        // Paths are positional arguments, never interpolated into shell code.
+        let args = [
+            "-c".into(),
+            "exec \"$1\" 2>>\"$2\"".into(),
+            "mirage-stdio-fixture".into(),
+            binary.to_str().unwrap().into(),
+            stderr.to_str().unwrap().into(),
+        ];
+        StdioSessionBackend::spawn(Path::new("/bin/sh"), &args)
+            .await
+            .unwrap()
+    }
+}
+
+impl Drop for FixtureStderr {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let stderr = self.directory.join("backend.stderr");
+            let diagnostics = std::fs::read_to_string(&stderr)
+                .unwrap_or_else(|error| format!("cannot read captured fixture stderr: {error}"));
+            eprintln!(
+                "fixture stderr retained at {}:\n{diagnostics}",
+                stderr.display()
+            );
+        } else {
+            std::fs::remove_dir_all(&self.directory).unwrap();
+        }
+    }
+}
+
 // The binary reads its configuration from the environment it inherits; tests
 // in this file share one process environment, so they run in one test.
 #[tokio::test]
 async fn engine_over_stdio_mock_backend() {
     let binary = Path::new(env!("CARGO_BIN_EXE_mirage-mock-backend"));
+    let fixture_stderr = FixtureStderr::new();
     // Default: the DeepSeek-V4.1 card and the readiness of the target
     // `v41_serve --serve-session` backend.
     // SAFETY: single-threaded test setup before each child is spawned.
@@ -58,7 +118,7 @@ async fn engine_over_stdio_mock_backend() {
             std::env::remove_var(name);
         }
     }
-    let target = StdioSessionBackend::spawn(binary, &[]).await.unwrap();
+    let target = fixture_stderr.spawn(binary, "default V4.1").await;
     let info = target.info().clone();
     assert_eq!(info.model, "deepseek-ai/DeepSeek-V4.1-Flash");
     assert_eq!(info.vocab_size, 129_280);
@@ -94,7 +154,7 @@ async fn engine_over_stdio_mock_backend() {
     // The first stage of v41_serve (S1): one 512-position slot, recompute,
     // scalar prefill, greedy only; the service accepts it as it is.
     unsafe { std::env::set_var("MIRAGE_MOCK_PROFILE", "v41-serve-s1") };
-    let s1 = StdioSessionBackend::spawn(binary, &[]).await.unwrap();
+    let s1 = fixture_stderr.spawn(binary, "v41-serve-s1").await;
     let info = s1.info().clone();
     assert_eq!((info.slots.clone(), info.rollback, info.prefill_chunk, info.sampling, info.rollback_points),
                (vec![512], Rollback::Recompute, 1, false, false));
@@ -104,7 +164,7 @@ async fn engine_over_stdio_mock_backend() {
         std::env::remove_var("MIRAGE_MOCK_PROFILE");
         std::env::set_var("MIRAGE_FRONTEND", "deepseek-v4-0731");
     }
-    let v4 = StdioSessionBackend::spawn(binary, &[]).await.unwrap();
+    let v4 = fixture_stderr.spawn(binary, "V4-0731").await;
     assert_eq!(v4.info().model, "deepseek-ai/DeepSeek-V4-Flash-0731");
     assert_eq!(v4.info().prefill_chunk, 16_384);
     v4.shutdown().await.unwrap();
@@ -118,7 +178,7 @@ async fn engine_over_stdio_mock_backend() {
         std::env::set_var("MIRAGE_MOCK_REPLY", REPLY);
         std::env::remove_var("MIRAGE_TOKENIZER");
     }
-    let backend = Arc::new(StdioSessionBackend::spawn(binary, &[]).await.unwrap());
+    let backend = Arc::new(fixture_stderr.spawn(binary, "plain").await);
     let engine = Engine::new(backend.clone(), EngineConfig::default());
     assert_eq!(engine.capacity(), 4096);
 
@@ -196,7 +256,7 @@ async fn engine_over_stdio_mock_backend() {
     // Per-request statistics cross the pipe on `done` (MIRAGE_MOCK_STATS=1).
     // SAFETY: as above.
     unsafe { std::env::set_var("MIRAGE_MOCK_STATS", "1") };
-    let reporting = Arc::new(StdioSessionBackend::spawn(binary, &[]).await.unwrap());
+    let reporting = Arc::new(fixture_stderr.spawn(binary, "plain with statistics").await);
     let engine = Engine::new(reporting.clone(), EngineConfig::default());
     let events = drain(engine.submit(job("x1", &prompt, 4)).unwrap()).await;
     let Some(JobEvent::Finished { stats: Some(stats), .. }) = events.last() else {

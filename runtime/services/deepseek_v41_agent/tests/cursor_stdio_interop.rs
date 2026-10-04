@@ -45,7 +45,27 @@ async fn cpp_child_interleave_and_cancel() {
     let other = engine
         .submit(job("unrelated", "unrelated", 4096, 24))
         .unwrap();
-    while !matches!(cancelled.recv().await, Some(JobEvent::Token(_))) {}
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match cancelled.recv().await {
+                Some(JobEvent::Token(_)) => break,
+                Some(JobEvent::Failed(message)) => {
+                    panic!(
+                        "actual C++ cancellation request failed before its first token: {message}"
+                    );
+                }
+                Some(event @ JobEvent::Finished { .. }) => {
+                    panic!(
+                        "actual C++ cancellation request finished before its first token: {event:?}"
+                    );
+                }
+                None => panic!("actual C++ cancellation request closed before its first token"),
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("actual C++ cancellation request timed out waiting for its first token");
     drop(cancelled);
     let other = drain(other).await;
     assert_eq!(tokens(&other), tokens(&solo_a));
