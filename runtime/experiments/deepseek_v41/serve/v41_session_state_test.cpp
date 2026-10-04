@@ -666,9 +666,82 @@ void resident_checkpoint_pool_and_zero_limit() {
   check(ops.held.empty(), "checkpoint pool allocations released exactly once");
 }
 
+
+void resident_single_checkpoint_replacement() {
+  // Ordinary capture, layer-major capture, and ordinary continuation after fork.
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    ResidentPort port(2); CountingOps ops;
+    {
+      auto config = resident_config(); config.checkpoints = config.aux_checkpoints = 1;
+      v4st::SessionStates states(port, ops.ops(), config, &port);
+      mirage::experiments::deepseek_v41::serve::SessionCheckpoints adapter(states, 40);
+      for (auto slot : {0U, 1U}) {
+        states.select(slot); port.fill(0x21 + slot, 301);
+        states.checkpoint(v4st::CheckpointKind::shared_prefix);
+      }
+      states.select(0);
+      if (mode == 2) states.fork(1, 0, 301);
+      const auto active = states.active();
+      const auto inactive = 1 - active;
+      const auto inactive_generation = states.generation(inactive);
+      const auto* inactive_checkpoint = states.checkpoint_buffer(inactive, 301);
+      std::vector<std::vector<unsigned char>> inactive_bytes;
+      const auto inactive_regions = v41::layout_v41(port.plans[inactive]->views, 0, 4096);
+      for (const auto& r : inactive_regions) {
+        const auto* b = static_cast<const unsigned char*>(r.device);
+        inactive_bytes.emplace_back(b, b + r.bytes);
+      }
+      const auto allocations = ops.allocations;
+      check(allocations == 2 && states.reserved_bytes() == 2 * 5'267'456,
+            "single-checkpoint states allocate one buffer each");
+      for (auto position : {303U, 305U, 307U}) {
+        const auto value = static_cast<unsigned char>(position - 256);
+        port.fill(value, position);
+        const auto failed = throws([&] {
+          if (mode == 1) {
+            adapter.open(position, 1);
+            for (unsigned layer = 0; layer < 40; ++layer) adapter.capture(position, layer);
+            adapter.close(position);
+          } else {
+            states.checkpoint(v4st::CheckpointKind::turn);
+          }
+        });
+        check(!failed, mode == 0 ? "limit one permits repeated ordinary capture" :
+                       mode == 1 ? "limit one permits repeated layer-major capture" :
+                                   "limit one permits continued capture after fork");
+        if (failed) break;
+        check(states.checkpoints(active) == std::vector<std::uint64_t>{position} &&
+              states.best(active, position - 1) == 0 && states.open_checkpoints() == 0,
+              "sole checkpoint replaced by newest published capture");
+        port.fill(0xcc, position + 1);
+        states.restore(position);
+        check(port.position() == position, "limit-one rollback restores newest position");
+        for (const auto& r : states.regions())
+          if (r.role == v4st::Role::window || r.role == v4st::Role::tail) {
+            const auto* b = static_cast<const unsigned char*>(r.device);
+            check(std::all_of(b, b + r.bytes, [&](auto v) { return v == value; }),
+                  "limit-one rollback restores exact newest rings and tails");
+          }
+        check(ops.allocations == allocations && states.reserved_bytes() == ops.live_bytes,
+              "single-checkpoint replacement reuses bounded allocation");
+        check(states.generation(inactive) == inactive_generation && port.snapshots[inactive].position == 301 &&
+              states.checkpoint_buffer(inactive, 301) == inactive_checkpoint &&
+              states.checkpoints(inactive) == std::vector<std::uint64_t>{301},
+              "single-checkpoint replacement preserves inactive ownership");
+        for (std::size_t i = 0; i < inactive_regions.size(); ++i)
+          if (inactive_regions[i].role != v4st::Role::scratch)
+            check(std::memcmp(inactive_regions[i].device, inactive_bytes[i].data(), inactive_regions[i].bytes) == 0,
+                  "single-checkpoint replacement preserves every inactive persistent byte");
+      }
+    }
+    check(ops.held.empty(), "single-checkpoint replacement releases all pool allocations");
+  }
+}
+
 }  // namespace
 
 int main() {
+  resident_single_checkpoint_replacement();
   resident_checkpoint_pool_and_zero_limit();
   resident_fork_copies_valid_rows();
   resident_admission_failures();

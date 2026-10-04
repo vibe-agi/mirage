@@ -784,7 +784,8 @@ class SessionStates final {
   // checkpoints (the boundaries a new conversation restores); among the rest
   // drop the one closest to its predecessor (checkpoints stay spread, bounding
   // the replay after a deep rollback). When everything is protected, only the
-  // newest stays protected.
+  // newest stays protected. A resident store with only one candidate must
+  // replace it so an admitted one-checkpoint limit can continue capturing.
   void evict(Slot& state) {
     auto& list = state.checkpoints;
     const auto newest_of = [&](auto keep, std::size_t count) {
@@ -817,6 +818,7 @@ class SessionStates final {
     auto victim = pick(protect);
     if (victim == list.size())
       victim = pick(newest_of([](const Checkpoint&) { return true; }, 1));
+    if (victim == list.size() && resident_ && list.size() == 1) victim = 0;
     ensure(victim < list.size(), "V4 checkpoint eviction differs");
     free_.push_back(list[victim].buffer);
     list.erase(list.begin() + static_cast<std::ptrdiff_t>(victim));
