@@ -25,7 +25,9 @@ from mirage.model_binding import bind_model_package
 
 def build_fixture(
     workspace: Path, *, state_alignment: int = 4, ceiling: int = 4096,
-    bias_offset: int = 64,
+    bias_offset: int = 64, max_sessions: int = 2,
+    workspace_alignment: int = 64, activation_sessions: int = 1,
+    state_elements: int = 1,
 ) -> Path:
     root = workspace / "model"
     resident_root = root / "resident"
@@ -80,14 +82,15 @@ def build_fixture(
     ]
     for node in nodes:
         node["kernel_id"] = "fixture.native.resident"
+        node["workspace_alignment"] = workspace_alignment
     plan = {
         "schema_version": 1,
         "plan_kind": "mirage-model-execution-plan",
         "identity": _identity(),
-        "limits": {"max_sessions": 2, "max_positions": 128, "vocab_size": 16},
+        "limits": {"max_sessions": max_sessions, "max_positions": 128, "vocab_size": 16},
         "buffers": [
             _buffer("tokens", "input", "int32", 4, [1], 0, 0),
-            _buffer("kv", "session-state", "int32", 4, [1], 0, 0),
+            _buffer("kv", "session-state", "int32", 4, [state_elements], 0, 0),
             _buffer("hidden", "output", "int32", 4, [1], 0, 3),
             _buffer("logits", "output", "int32", 4, [1], 1, 3),
             _buffer("greedy", "output", "int32", 4, [1], 2, 3),
@@ -148,7 +151,7 @@ def build_fixture(
         updates={
             "expert_pools": [],
             "limits": {
-                "sessions": 1,
+                "sessions": activation_sessions,
                 "positions": 4,
                 "cuda_uma_ceiling_bytes": ceiling,
             },
@@ -181,6 +184,31 @@ class NativeModelPackageTest(unittest.TestCase):
             activation = build_fixture(Path(raw))
             result = self.invoke(activation, success=True)
             self.assertIn("native-resident-package-session: pass", result.stdout)
+
+    def test_resident_bank_package_activation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            activation = build_fixture(Path(raw), max_sessions=1)
+            result = self.invoke(activation, success=True, mode="bank")
+            self.assertIn("native-resident-bank: pass", result.stdout)
+
+    def test_resident_bank_admission_before_allocation(self):
+        cases = (
+            ("bank-disabled-lane", {}), ("bank-disabled-ceiling", {}),
+            ("bank", {"max_sessions": 2, "activation_sessions": 2}), ("bank-duplicate", {}),
+            ("bank-unknown", {}), ("bank-nonstate", {}),
+            ("bank-zero", {}), ("bank-small", {}),
+            ("bank", {"state_elements": 256}),
+            ("bank-overflow-count", {}), ("bank-overflow-padding", {}),
+            ("bank-overflow-workspace", {"workspace_alignment": 2**63}),
+            ("bank", {"ceiling": 1024}),
+        )
+        for mode, changes in cases:
+            with self.subTest(mode=mode, changes=changes), tempfile.TemporaryDirectory() as raw:
+                options = dict(max_sessions=1)
+                options.update(changes)
+                activation = build_fixture(Path(raw), **options)
+                result = self.invoke(activation, success=False, mode=mode)
+                self.assertIn("allocation_attempts=0", result.stderr)
 
     @unittest.skipUnless(
         os.environ.get("MIRAGE_NATIVE_RESIDENT_CACHE_TEST") == "1",

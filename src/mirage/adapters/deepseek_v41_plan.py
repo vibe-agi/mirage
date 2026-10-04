@@ -39,7 +39,7 @@ from .deepseek_v41 import DeepseekV41Contract, DeepseekV41SourceTensor
 DEEPSEEK_V41_TP_WORLD = 2
 # Admitted serving capacities (design §3.6 / §4.4 U4); every RoPE table is a
 # prefix of the proven 1,048,576-row literal.
-DEEPSEEK_V41_POSITION_CAPACITIES = (65_536, 131_072, 1_048_576)
+DEEPSEEK_V41_POSITION_CAPACITIES = (65_536, 131_072, 524_288, 1_048_576)
 
 _DTYPE = {
     "BF16": ("bf16", 2),
@@ -149,7 +149,7 @@ def compile_deepseek_v41_rank_plan(
     if (type(max_positions) is not int or
             max_positions not in DEEPSEEK_V41_POSITION_CAPACITIES or
             max_positions > contract.max_position_embeddings):
-        raise MirageError("DeepSeek Plan position capacity must be 65,536, 131,072 or 1,048,576")
+        raise MirageError("DeepSeek Plan position capacity must be 65,536, 131,072, 524,288 or 1,048,576")
     if workspace_bytes is None:
         workspace_bytes = deepseek_v41_workspace_bytes()
     if type(workspace_bytes) is not dict:

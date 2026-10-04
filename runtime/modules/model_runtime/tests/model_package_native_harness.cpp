@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -191,6 +192,7 @@ class HostPlatform final : public mr::ExecutionPlatform {
     void* pointer = nullptr;
     require(::posix_memalign(&pointer, std::max(alignment, sizeof(void*)), bytes) == 0,
             "host allocation failed");
+    allocation_bytes.push_back(bytes);
     ++allocations;
     return {pointer, kind == mr::MemoryKind::host_mapped ? pointer : nullptr,
             bytes, alignment, reinterpret_cast<std::uintptr_t>(pointer)};
@@ -211,10 +213,12 @@ class HostPlatform final : public mr::ExecutionPlatform {
   }
   void quiesce(mr::StreamHandle) noexcept override {}
   std::size_t allocations{0}, streams{0}, events{0}, next{0}, attempts{0}, fail_on{0};
+  std::vector<std::size_t> allocation_bytes;
 };
 
 struct Counts {
   mutable int created{0}, destroyed{0}, images_created{0}, images_destroyed{0}, create_attempts{0};
+  bool bank_positions{false};
 };
 #if defined(MIRAGE_TEST_RESIDENT_CACHE_ADVICE)
 bool cache_partial_failure_checked(const std::exception& error,const HostPlatform& platform,
@@ -276,13 +280,15 @@ void destroy(void* context) noexcept {
   ++(*counts)->destroyed;
   delete counts;
 }
-std::int32_t launch(void*, const mirage::ResidentLaunchV1* request) {
+std::int32_t launch(void* context, const mirage::ResidentLaunchV1* request) {
   if (!request || request->tokens != 1 || !validate(request->descriptor, nullptr)) return 1;
   auto value = *static_cast<const std::int32_t*>(request->inputs[0]);
   if (std::string_view(request->descriptor->operation_id) == "fixture.operation.dense") {
     value += *static_cast<const std::int32_t*>(request->resident_operands[0]);
     value -= *static_cast<const std::int32_t*>(request->resident_operands[1]);
     value += (*static_cast<std::int32_t*>(request->mutable_state[0]))++;
+    if ((*static_cast<const Counts**>(context))->bank_positions)
+      value += static_cast<std::int32_t>(request->position);
   }
   *static_cast<std::int32_t*>(request->outputs[0]) = value;
   return 0;
@@ -303,6 +309,7 @@ int main(int argc, char** argv) {
   auto platform = std::make_shared<HostPlatform>();
   auto counts = std::make_shared<Counts>();
   const std::string_view mode = argc == 3 ? argv[2] : "";
+  counts->bank_positions = mode == "bank";
 #if defined(MIRAGE_TEST_RESIDENT_CACHE_ADVICE)
   using Fault=resident_cache_test::Fault;
   const auto cache_fault=mode=="resident-cache-eof"?Fault::eof:
@@ -311,7 +318,7 @@ int main(int argc, char** argv) {
 #endif
   if (mode == "fail-resident") platform->fail_on = 1;
   else if (mode == "fail-session") platform->fail_on = 2;
-  else if (!mode.empty() && mode != "reject-before-allocation" && !mode.starts_with("copy-")
+  else if (!mode.empty() && mode != "reject-before-allocation" && !mode.starts_with("copy-") && !mode.starts_with("bank")
 #if defined(MIRAGE_TEST_RESIDENT_CACHE_ADVICE)
            && mode != "resident-cache-advice" && mode != "resident-cache-short-read" && cache_fault==Fault::none
 #endif
@@ -346,8 +353,26 @@ int main(int argc, char** argv) {
                   mode=="copy-unowned"?std::shared_ptr<const void>{}:copy};
         };
       }
+      mr::ConversationStateConfig states;
+      if (mode.starts_with("bank")) {
+        states.count = 2;
+        states.max_reserved_bytes = 2048;
+        if (mode == "bank-disabled-lane") { states.count = 0; states.max_reserved_bytes = 0; states.lane_state_buffers = {"kv"}; }
+        if (mode == "bank-disabled-ceiling") states.count = 0;
+        if (mode == "bank-duplicate") states.lane_state_buffers = {"kv", "kv"};
+        if (mode == "bank-unknown") states.lane_state_buffers = {"absent"};
+        if (mode == "bank-nonstate") states.lane_state_buffers = {"tokens"};
+        if (mode == "bank-zero") states.max_reserved_bytes = 0;
+        if (mode == "bank-small") states.max_reserved_bytes = 1;
+        if (mode == "bank-overflow-count") states.count = std::numeric_limits<std::size_t>::max();
+        if (mode == "bank-overflow-padding") {
+          states.count = std::numeric_limits<std::size_t>::max() / 6;
+          states.lane_state_buffers = {"kv"};
+          states.max_reserved_bytes = std::numeric_limits<std::size_t>::max();
+        }
+      }
       auto runtime = mr::activate_model_package(argv[1], registry, platform,nullptr,
-                                                placement.activate?&placement:nullptr);
+                                                placement.activate?&placement:nullptr, nullptr, states);
 #if defined(MIRAGE_TEST_RESIDENT_CACHE_ADVICE)
       require(cache_fault==Fault::none,"Resident partial-activation failure was ignored");
       if(resident_cache_test::trace.enabled)cache_activation_completed();
@@ -355,22 +380,56 @@ int main(int argc, char** argv) {
       session = runtime->open_session();
       require(session.input_count() == 1 && session.output_count() == 3,
               "serialized Plan ports differ");
-      // Only this test platform backs device pointers with host memory. The
-      // production CUDA harness must transfer through its CUDA API, not assume
-      // ordinary ModelRuntime inputs/outputs have a mapped-host alias.
-      for (int step = 0; step < 2; ++step) {
+      if (mode == "bank") {
+        require(session.conversation_state_count() == 2, "loader did not forward bank config");
+        // Resident source, one shared arena, two persistent arenas, workspace;
+        // no original arena retained alongside the bank.
+        auto arena_bytes = platform->allocation_bytes;
+        std::sort(arena_bytes.begin(), arena_bytes.end());
+        // Runtime also requests three empty mapped arenas from this host seam.
+        require(arena_bytes == std::vector<std::size_t>{0, 0, 0, 4, 4, 16, 64, 68},
+                "bank retained duplicate original session arena");
+        auto first = session.conversation_state(0).handle;
+        const auto second = session.conversation_state(1).handle;
+        const auto attempts = platform->attempts;
+        const auto run = [&](mr::ConversationStateHandle handle, int input, int output, std::uint64_t position) {
+          session.bind_state(handle);
+          require(session.snapshot().position == position, "bank position was not rebound");
+          *static_cast<std::int32_t*>(session.input(0).device) = input;
+          session.run(1);
+          for (std::size_t ordinal = 0; ordinal < 3; ++ordinal)
+            require(*static_cast<std::int32_t*>(session.output(ordinal).device) == output,
+                    "bank output failed persistent-state independence");
+        };
+        run(first, 5, -3, 0);
+        run(second, 19, 11, 0);
+        run(first, 8, 2, 1);
+        session.bind_state(first);
+        session.reset();
+        first = session.conversation_state(0).handle;
+        require(session.conversation_state(1).position == 1, "reset changed inactive position");
+        run(second, 23, 17, 1);
+        run(first, 7, -1, 0);
+        require(platform->attempts == attempts, "bank selection/reset allocated platform memory");
+        std::cout << "native-resident-bank: pass\n";
+      } else {
+        // Only this test platform backs device pointers with host memory. The
+        // production CUDA harness must transfer through its CUDA API, not assume
+        // ordinary ModelRuntime inputs/outputs have a mapped-host alias.
+        for (int step = 0; step < 2; ++step) {
+          *static_cast<std::int32_t*>(session.input(0).device) = 5;
+          session.run(1);
+          for (std::size_t output = 0; output < 3; ++output) {
+            require(*static_cast<std::int32_t*>(session.output(output).device) == -3 + step,
+                    "Resident offset/order or persistent state differs");
+          }
+        }
+        session.reset();
         *static_cast<std::int32_t*>(session.input(0).device) = 5;
         session.run(1);
-        for (std::size_t output = 0; output < 3; ++output) {
-          require(*static_cast<std::int32_t*>(session.output(output).device) == -3 + step,
-                  "Resident offset/order or persistent state differs");
-        }
+        require(*static_cast<std::int32_t*>(session.output(0).device) == -3,
+                "reset did not clear session state");
       }
-      session.reset();
-      *static_cast<std::int32_t*>(session.input(0).device) = 5;
-      session.run(1);
-      require(*static_cast<std::int32_t*>(session.output(0).device) == -3,
-              "reset did not clear session state");
     }
     require(platform->allocations > 0 && counts->destroyed == 0,
             "Runtime/Registry destruction released a live Session owner");
@@ -397,7 +456,7 @@ int main(int argc, char** argv) {
     if (platform->fail_on &&
         (!runtime_error || runtime_error->code() != mr::ModelRuntimeErrorCode::resource_exhausted ||
          counts->created != (platform->fail_on == 1 ? 0 : 1))) return 4;
-    if (mode == "reject-before-allocation" && platform->attempts != 0) return 4;
+    if ((mode == "reject-before-allocation" || mode.starts_with("bank")) && platform->attempts != 0) return 4;
     if (mode == "copy-budget" && platform->attempts != 0) return 4;
 #if defined(MIRAGE_TEST_RESIDENT_CACHE_ADVICE)
     if(cache_fault!=Fault::none && !cache_partial_failure_checked(error,*platform,*counts,cache_fault)) {

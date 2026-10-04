@@ -261,7 +261,7 @@ std::unique_ptr<ModelRuntime> activate(
     const std::filesystem::path& manifest_path, KernelRegistry& kernels,
     std::shared_ptr<ExecutionPlatform> platform,
     const ExpertStoreFactory* factory, const ResidentImageFactory* resident_factory,
-    const ModelArtifactFactory* artifact_factory) {
+    const ModelArtifactFactory* artifact_factory, ConversationStateConfig states) {
   require(platform != nullptr, "Model Package activation platform is absent");
   require(!factory || static_cast<bool>(factory->activate), "Expert store factory is empty");
   require(!resident_factory || static_cast<bool>(resident_factory->activate), "Resident image factory is empty");
@@ -568,6 +568,23 @@ std::unique_ptr<ModelRuntime> activate(
                           }),
           "a partially owned Expert domain requires an owner-aware Expert store");
 #endif
+  // Bank admission follows complete Package/Plan checks, but precedes every
+  // platform allocation and activation factory. Runtime owns exact layout and
+  // metadata admission; this boundary only rejects malformed options and a
+  // ceiling below a genuine Plan-derived payload minimum.
+  require(states.count || (states.lane_state_buffers.empty() && !states.max_reserved_bytes),
+          "disabled conversation bank has options");
+  require(!states.count || (plan.max_sessions == 1 && states.max_reserved_bytes),
+          "conversation bank requires one lane and an explicit payload budget");
+  std::set<std::string> lane_states;
+  for (const auto& id : states.lane_state_buffers) {
+    const auto buffer = std::find_if(plan.buffers.begin(), plan.buffers.end(),
+                                    [&](const auto& item) { return item.buffer_id == id; });
+    require(buffer != plan.buffers.end() && buffer->storage == BufferStorage::session_state &&
+                lane_states.insert(id).second,
+            "invalid or duplicate lane state buffer ID");
+  }
+  std::uint64_t bank_minimum = 0, max_buffer_alignment = 1;
   const auto alignment = number(resident.at("alignment"));
   require(alignment > 0 && (alignment & (alignment - 1)) == 0 && alignment <= SIZE_MAX, "Resident alignment is invalid");
   std::vector<bool> mapped(plan.buffers.size(), false);
@@ -576,6 +593,12 @@ std::unique_ptr<ModelRuntime> activate(
   std::uint64_t workspace_bytes = 0, workspace_alignment = 1;
   for (std::size_t i = 0; i < plan.buffers.size(); ++i) {
     const auto& buffer = plan.buffers[i];
+    max_buffer_alignment = std::max<std::uint64_t>(max_buffer_alignment, buffer.alignment);
+    if (states.count) {
+      const auto copies = buffer.storage == BufferStorage::session_state &&
+                                  !lane_states.contains(buffer.buffer_id) ? states.count : 1;
+      bank_minimum = add(bank_minimum, multiply(buffer.bytes, copies));
+    }
     auto& bytes = mapped[i] ? mapped_bytes : device_bytes;
     auto& arena_alignment = mapped[i] ? mapped_alignment : device_alignment;
     bytes = add(add(bytes, buffer.alignment - 1) & ~(static_cast<std::uint64_t>(buffer.alignment) - 1), buffer.bytes);
@@ -592,10 +615,12 @@ std::unique_ptr<ModelRuntime> activate(
                                           add(node.mutable_state.size(), node.resident_operands.size())));
   }
   if (workspace_bytes) session_bytes = add(session_bytes, add(workspace_bytes, workspace_alignment - 1));
+  if (states.count) bank_minimum = add(bank_minimum, workspace_bytes);
+  std::uint64_t host_payload = 0;
   // ModelRuntime keeps every node's host launch/arrays alive until stream
   // completion; include those payloads before the first native allocation.
-  session_bytes = add(session_bytes, multiply(pointer_count, sizeof(void*)));
-  session_bytes = add(session_bytes, multiply(plan.nodes.size(), sizeof(ResidentLaunchV1)));
+  host_payload = add(host_payload, multiply(pointer_count, sizeof(void*)));
+  host_payload = add(host_payload, multiply(plan.nodes.size(), sizeof(ResidentLaunchV1)));
   std::uint64_t pool_bytes = 0;
 #if defined(MIRAGE_HAS_NATIVE_PACKAGE_RUNTIME)
   std::uint64_t max_routes = 0, max_demand = 0, max_experts = 0;
@@ -607,14 +632,28 @@ std::unique_ptr<ModelRuntime> activate(
     max_demand = std::max(max_demand, std::min<std::uint64_t>(routes, domain.expert_count));
     max_experts = std::max<std::uint64_t>(max_experts, domain.expert_count);
   }
-  session_bytes = add(session_bytes, multiply(max_demand, sizeof(ExpertKey)));
-  session_bytes = add(session_bytes, multiply(max_routes, sizeof(std::uint32_t) + sizeof(RoutedExpertBindingV1)));
-  session_bytes = add(session_bytes, multiply(max_experts, sizeof(std::size_t)));
+  host_payload = add(host_payload, multiply(max_demand, sizeof(ExpertKey)));
+  host_payload = add(host_payload, multiply(max_routes, sizeof(std::uint32_t) + sizeof(RoutedExpertBindingV1)));
+  host_payload = add(host_payload, multiply(max_experts, sizeof(std::size_t)));
   for (const auto& catalog : catalogs) {
     pool_bytes = add(pool_bytes, native::PackageRuntimeActivation::known_allocation_bytes(catalog));
     pool_bytes = add(pool_bytes, multiply(sessions, sizeof(ExpertLeaseSet)));
   }
 #endif
+  if (states.count) {
+    bank_minimum = add(bank_minimum, host_payload);
+    require(bank_minimum <= states.max_reserved_bytes,
+            "conversation bank ceiling is below Plan payload minimum");
+    // At most two lane arenas, two arenas per state and two workspace
+    // allocations (the second may belong to optional side forks). Payload
+    // already pays for internal padding; this is physical alignment slack.
+    const auto arena_slack = multiply(multiply(2, add(states.count, 1)), max_buffer_alignment - 1);
+    const auto workspace_slack = multiply(2, workspace_alignment - 1);
+    session_bytes = add(states.max_reserved_bytes, add(arena_slack, workspace_slack));
+    require(session_bytes <= SIZE_MAX, "conversation bank allocation overflows size_t");
+  } else {
+    session_bytes = add(session_bytes, host_payload);
+  }
   // Peak of the known allocations. The mapped Resident source is read first;
   // a Resident factory may place a copy and release that source before any
   // Expert pool, session or artifact exists.
@@ -718,7 +757,7 @@ std::unique_ptr<ModelRuntime> activate(
   if (artifact_factory) artifact_factory->activate(artifacts);
   auto runtime = ModelRuntime::activate(
       {std::move(plan), std::move(resident_image)},
-      kernels, std::move(platform), std::move(stores));
+      kernels, std::move(platform), std::move(stores), std::move(states));
   for (const auto& file : *files) {
     require(stat_file(::fileno(file.stream.get())) == file.identity, "bound file changed during activation");
   }
@@ -730,10 +769,10 @@ std::unique_ptr<ModelRuntime> activate_model_package(
     const std::filesystem::path& manifest, KernelRegistry& kernels,
     std::shared_ptr<ExecutionPlatform> platform,
     const ExpertStoreFactory* factory, const ResidentImageFactory* resident_factory,
-    const ModelArtifactFactory* artifact_factory) {
+    const ModelArtifactFactory* artifact_factory, ConversationStateConfig states) {
   try {
     return activate(manifest, kernels, std::move(platform), factory,
-                    resident_factory, artifact_factory);
+                    resident_factory, artifact_factory, std::move(states));
   } catch (const Json::exception& error) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
                             "invalid Model Package JSON: " + std::string(error.what()));

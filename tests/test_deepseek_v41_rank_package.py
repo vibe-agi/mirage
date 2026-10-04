@@ -277,8 +277,10 @@ class DeepseekV41RankPackageTest(unittest.TestCase):
         expected_state = {
             65_536: 215_531_524,
             131_072: 425_771_012,
+            524_288: 1_687_207_940,
             1_048_576: 3_369_123_844,
         }
+        self.assertIn(524_288, DEEPSEEK_V41_POSITION_CAPACITIES)
         for positions in DEEPSEEK_V41_POSITION_CAPACITIES:
             with self.subTest(positions=positions):
                 plan = _plans(self.contract, positions)[1]
@@ -291,6 +293,7 @@ class DeepseekV41RankPackageTest(unittest.TestCase):
                 self.assertEqual(
                     views["resident.rope.compressed"]["shape"], [positions, 32, 2]
                 )
+                self.assertEqual(buffers["state.engram.token_cache"]["shape"], [positions])
                 self.assertEqual(
                     buffers["state.layer.2.compressed_kv"]["shape"],
                     [positions // 2, 512],
@@ -439,6 +442,74 @@ class DeepseekV41RankPackageTest(unittest.TestCase):
             slot_bytes=SLOT_BYTES,
             **side,
         )
+
+    def test_resident_bank_budget_preserves_legacy_zero(self):
+        for rank, plan in enumerate(self.plans):
+            self.assertEqual(self._budget(rank, plan),
+                             self._budget(rank, plan, resident_states=0))
+
+    def test_resident_bank_budget_admits_only_explicit_supported_options(self):
+        for options in ({"resident_states": -1}, {"resident_states": 3},
+                        {"resident_states": True}, {"resident_states": 2.0},
+                        {"resident_states": 2},
+                        {"resident_states": 2, "side_slots": 1}):
+            with self.subTest(options=options), self.assertRaises(MirageError):
+                self._budget(0, self.plans[0], **options)
+        for positions in (1, 131_072, 2_097_152):
+            # Still validate the value; it has no effect on resident bank terms.
+            budget = self._budget(0, self.plans[0], resident_states=2,
+                                  side_slots=0, side_positions=positions)
+            self.assertEqual(budget, self._budget(0, self.plans[0],
+                             resident_states=2, side_slots=0))
+        with self.assertRaises(MirageError):
+            self._budget(0, self.plans[0], resident_states=2,
+                         side_slots=0, side_positions=0)
+
+    def test_resident_bank_budget_pays_full_histories_and_checkpoint_multiplier(self):
+        for positions in (524_288, 1_048_576):
+            for rank, plan in enumerate(_plans(self.contract, positions)):
+                legacy = {t["name"]: t for t in self._budget(rank, plan)["terms"]}
+                for count in (1, 2, 4):
+                    with self.subTest(positions=positions, rank=rank, count=count):
+                        budget = self._budget(rank, plan, resident_states=count, side_slots=0)
+                        terms = {t["name"]: t for t in budget["terms"]}
+                        self.assertNotIn("plan_buffers_main_slot", terms)
+                        self.assertNotIn("plan_node_workspace", terms)
+                        persistent = {
+                            b["buffer_id"] for b in plan["buffers"]
+                            if b["storage"] == "session-state" and
+                            not b["buffer_id"].endswith((".index_topk", ".candidates"))
+                        }
+                        buffers = sum((b["bytes"] + b["alignment"] - 1) *
+                                      (count if b["buffer_id"] in persistent else 1) for b in plan["buffers"])
+                        workspace = max(n["workspace_bytes"] for n in plan["nodes"])
+                        workspace_alignment = max(n["workspace_alignment"] for n in plan["nodes"])
+                        payload = buffers + 2 * (workspace + workspace_alignment - 1) + 16 * 1024**2
+                        alignment = 2 * (count + 1) * (max(b["alignment"] for b in plan["buffers"]) - 1) + 2 * (workspace_alignment - 1)
+                        self.assertEqual(terms["runtime_state_bank"]["bytes"], payload)
+                        self.assertEqual(terms["runtime_state_bank_alignment"]["bytes"], alignment)
+                        self.assertTrue(terms["runtime_state_bank"]["loader_ledger"])
+                        self.assertTrue(terms["runtime_state_bank_alignment"]["loader_ledger"])
+                        checkpoint = sum(b["bytes"] for b in plan["buffers"] if b["storage"] == "session-state" and b["buffer_id"].endswith((".window_kv", "_tail")))
+                        self.assertEqual(terms["checkpoints"]["bytes"], (8 + 4 * (count - 1)) * checkpoint)
+                        self.assertEqual(terms["aux_slot_state"]["bytes"], 0)
+                        self.assertEqual(terms["swap_scratch"]["bytes"], 0)
+                        self.assertEqual(budget["os_floor_bytes"], 8 * 1024**3)
+                        replaced = {"plan_buffers_main_slot", "plan_node_workspace", "aux_slot_state", "swap_scratch", "checkpoints"}
+                        self.assertEqual({k: v for k, v in legacy.items() if k not in replaced},
+                                         {k: v for k, v in terms.items() if k not in replaced | {"runtime_state_bank", "runtime_state_bank_alignment"}})
+
+    def test_resident_bank_budget_refuses_unclassified_session_state(self):
+        plan = copy.deepcopy(self.plans[0])
+        old = "state.layer.0.window_kv"
+        new = "state.future_unknown"
+        for buffer in plan["buffers"]:
+            if buffer["buffer_id"] == old:
+                buffer["buffer_id"] = new
+        for node in plan["nodes"]:
+            node["mutable_state"] = [new if name == old else name for name in node["mutable_state"]]
+        with self.assertRaisesRegex(MirageError, "unclassified"):
+            self._budget(0, plan, resident_states=2, side_slots=0)
 
     def test_side_slot_terms_match_the_serve_backend(self):
         # V11e's v41_serve startup line at p131072: aux_prefix_bytes=425746432,

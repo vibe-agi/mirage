@@ -16,6 +16,10 @@ allocate them at activation (H2):
   ring+tail checkpoints (M8) and one swap scratch, the largest single parked
   buffer (layer 20's ratio-1 ``compressed_kv`` prefix); all taken from the
   Expert Arena.
+* resident states: opt-in full persistent histories on one lane, shared
+  derived scratch, two padded node workspaces and a 16 MiB native metadata
+  reserve; bank payload and physical alignment are separate loader terms.
+  Native exact admission rejects layouts that exceed the supplied ceiling.
 """
 
 from __future__ import annotations
@@ -171,6 +175,7 @@ def deepseek_v41_memory_budget(
     resident_device_copy: bool = True,
     side_slots: int = SIDE_SLOTS,
     side_positions: int = SIDE_POSITIONS,
+    resident_states: int = 0,
 ) -> dict[str, object]:
     """Rule H document for one rank Package (bound to its root and Plan)."""
     validation = validate_model_plan(plan)
@@ -188,6 +193,10 @@ def deepseek_v41_memory_budget(
         or side_positions <= 0
     ):
         raise MirageError("DeepSeek Rule H side slots are malformed")
+    if type(resident_states) is not int or resident_states not in (0, 1, 2, 4):
+        raise MirageError("DeepSeek Rule H resident states must be 0, 1, 2 or 4")
+    if resident_states and side_slots != 0:
+        raise MirageError("DeepSeek Rule H resident states require explicit side_slots=0")
     side_positions = min(side_positions, validation.max_positions)
     terms = []
     if resident_device_copy:
@@ -219,22 +228,57 @@ def deepseek_v41_memory_budget(
             )
         )
     prefill = deepseek_v41_prefill_workspace_bytes()
+    if resident_states:
+        # Reuse the known-state classification; unknown persistent history must
+        # never silently become shared scratch. Prefix parking is not budgeted.
+        _parked_prefix(plan, validation.max_positions)
+        buffer_payload = sum(
+            (item["bytes"] + item["alignment"] - 1)
+            * (resident_states if item["storage"] == "session-state"
+               and not item["buffer_id"].endswith((".index_topk", ".candidates")) else 1)
+            for item in plan["buffers"]
+        )
+        buffer_alignment = max(item["alignment"] for item in plan["buffers"])
+        workspace_alignment = max(node["workspace_alignment"] for node in plan["nodes"])
+        payload = (buffer_payload
+                   + 2 * (validation.maximum_workspace_bytes + workspace_alignment - 1)
+                   + 16 * MIB)
+        alignment = (2 * (resident_states + 1) * (buffer_alignment - 1)
+                     + 2 * (workspace_alignment - 1))
+        terms += [
+            budget_term(
+                "runtime_state_bank", payload, source="plan", loader_ledger=True,
+                note=f"{resident_states} resident states: sum((bytes + alignment - 1) "
+                "x persistent multiplicity; shared scratch x 1) + 2 x (max node "
+                "workspace + max workspace alignment - 1) + 16 MiB native metadata "
+                "reserve (launch arrays, bank and optional side-fork records); "
+                "computed admission ceiling, exact native payload admission required",
+            ),
+            budget_term(
+                "runtime_state_bank_alignment", alignment, source="plan", loader_ledger=True,
+                note="physical arena alignment bound: 2 x (states + 1) x "
+                "(max buffer alignment - 1) + 2 x (max workspace alignment - 1)",
+            ),
+        ]
+    else:
+        terms += [
+            budget_term(
+                "plan_buffers_main_slot",
+                validation.logical_buffer_bytes,
+                source="plan",
+                loader_ledger=True,
+                note=f"session state at {validation.max_positions} positions "
+                f"({validation.session_state_bytes} B) + C1 scratch/io",
+            ),
+            budget_term(
+                "plan_node_workspace",
+                validation.maximum_workspace_bytes,
+                source="plan",
+                loader_ledger=True,
+                note="largest declared C1 node workspace",
+            ),
+        ]
     terms += [
-        budget_term(
-            "plan_buffers_main_slot",
-            validation.logical_buffer_bytes,
-            source="plan",
-            loader_ledger=True,
-            note=f"session state at {validation.max_positions} positions "
-            f"({validation.session_state_bytes} B) + C1 scratch/io",
-        ),
-        budget_term(
-            "plan_node_workspace",
-            validation.maximum_workspace_bytes,
-            source="plan",
-            loader_ledger=True,
-            note="largest declared C1 node workspace",
-        ),
         budget_term(
             "expert_page_table",
             expert_block_count * MODEL_PAGE_TABLE_ENTRY_BYTES_V1,
@@ -253,16 +297,20 @@ def deepseek_v41_memory_budget(
             side_slots * _state_prefix_bytes(plan, side_positions),
             source="plan",
             loader_ledger=False,
-            note=f"{side_slots} side slots x parked state prefix at "
-            f"{side_positions} positions",
+            note=("resident state bank: no parked auxiliary prefixes" if resident_states else
+                  f"{side_slots} side slots x parked state prefix at {side_positions} positions"),
         ),
         budget_term(
             "checkpoints",
-            (MAIN_CHECKPOINTS + SIDE_CHECKPOINTS * side_slots) * _checkpoint_bytes(plan),
+            (MAIN_CHECKPOINTS + SIDE_CHECKPOINTS *
+             (resident_states - 1 if resident_states else side_slots)) * _checkpoint_bytes(plan),
             source="plan",
             loader_ledger=False,
-            note=f"{MAIN_CHECKPOINTS} main + {SIDE_CHECKPOINTS} x {side_slots} side "
-            "checkpoints of (40 window rings + compressor tails)",
+            note=(f"{MAIN_CHECKPOINTS} main + {SIDE_CHECKPOINTS} x {resident_states - 1} "
+                  "other resident states: checkpoints of (40 window rings + compressor tails)"
+                  if resident_states else
+                  f"{MAIN_CHECKPOINTS} main + {SIDE_CHECKPOINTS} x {side_slots} side "
+                  "checkpoints of (40 window rings + compressor tails)"),
         ),
         budget_term(
             "swap_scratch",

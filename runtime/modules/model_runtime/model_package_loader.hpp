@@ -57,11 +57,14 @@ struct ModelArtifactFactory {
 // verifies the same FDs used to load the Resident image, and admits its Plan
 // through the existing ModelRuntime. No source checkpoint/config parser is used.
 // The caller keeps one device/context current through activation and sessions.
+// Optional bank payload admission reserves states.max_reserved_bytes plus
+// physical arena alignment slack; ModelRuntime checks its exact payload.
 [[nodiscard]] std::unique_ptr<ModelRuntime> activate_model_package(
     const std::filesystem::path& activation_manifest, KernelRegistry& kernels,
     std::shared_ptr<ExecutionPlatform> platform,
     const ExpertStoreFactory* expert_store_factory = nullptr,
     const ResidentImageFactory* resident_image_factory = nullptr,
-    const ModelArtifactFactory* artifact_factory = nullptr);
+    const ModelArtifactFactory* artifact_factory = nullptr,
+    ConversationStateConfig states = {});
 
 }  // namespace mirage::model_runtime_candidate
