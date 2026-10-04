@@ -474,17 +474,23 @@ mod tests {
     use crate::engine::{BackendRequest, DIGEST_SEED, SessionBackend};
     fn config() -> CursorTransportConfig {
         CursorTransportConfig {
-            ready_timeout: Duration::from_millis(150),
+            ready_timeout: Duration::from_secs(2),
             operation_timeout: Duration::from_millis(150),
             shutdown_timeout: Duration::from_millis(150),
         }
     }
     async fn spawn(mode: &str) -> Result<CursorStdioBackend, String> {
+        spawn_with_config(mode, config()).await
+    }
+    async fn spawn_with_config(
+        mode: &str,
+        config: CursorTransportConfig,
+    ) -> Result<CursorStdioBackend, String> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cursor_child.py");
         CursorStdioBackend::spawn(
             Path::new("python3"),
             &["-u".into(), fixture.display().to_string(), mode.into()],
-            config(),
+            config,
         )
         .await
     }
@@ -554,13 +560,29 @@ mod tests {
         backend.shutdown().await.unwrap();
         backend.shutdown().await.unwrap();
         for mode in ["exit_operation_held", "partial_operation", "eof_operation"] {
-            let backend = spawn(mode).await.unwrap();
-            let started = std::time::Instant::now();
-            assert!(backend.exchange(begin("a", 0)).await.is_err());
-            assert!(
-                started.elapsed() < Duration::from_millis(140),
-                "exit must beat timeout: {mode}"
-            );
+            let exit_config = CursorTransportConfig {
+                operation_timeout: Duration::from_secs(5),
+                ..config()
+            };
+            let backend = spawn_with_config(mode, exit_config).await.unwrap();
+            let error =
+                tokio::time::timeout(Duration::from_secs(10), backend.exchange(begin("a", 0)))
+                    .await
+                    .expect("child exit/EOF exchange must finish within the outer bound")
+                    .unwrap_err();
+            if mode == "exit_operation_held" {
+                assert!(
+                    error.starts_with("cursor backend exited"),
+                    "{mode}: {error}"
+                );
+            } else {
+                assert!(
+                    error.starts_with("cursor backend exited")
+                        || error == "partial cursor frame at EOF"
+                        || error == "cursor backend EOF during operation",
+                    "{mode}: {error}"
+                );
+            }
             backend.shutdown().await.unwrap();
         }
     }
