@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -82,7 +83,9 @@ inline constexpr std::uint32_t session_reset = 1, session_run = 2, session_trunc
                                session_checkpoint = 16, session_select = 32,
                                session_model = 64, session_prefill = 128, session_fork = 256,
                                session_verify = 512, session_commit = 1024,
-                               session_health = 2048, session_health_reply = 4096;
+                               session_health = 2048, session_health_reply = 4096,
+                               session_bank_command = 8192, session_bank_hello = 16384,
+                               session_bank_hello_reply = 32768;
 // Authenticated domain: forward frames retain their word count; replies use
 // a distinct direction bit plus the exact word count.
 inline constexpr std::uint32_t session_reply_domain = 1U << 31;
@@ -117,17 +120,19 @@ class ControlLink {
                     std::span<const std::int64_t> values) = 0;
   // Rank 1 only: blocks (idle-cheap) until rank 0's next command.
   virtual Command receive() = 0;
-  // Rank 1 -> rank 0; synchronous health exchanges share the existing reader.
+  // Rank 1 -> rank 0; health and bank startup share the existing reader.
   virtual void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                      std::span<const std::int64_t> values) = 0;
   virtual Command receive_reply() = 0;
 };
 
 // Multi-frame commands of any length (rank 0) and their reassembly (rank 1;
-// a single-frame command passes through unchanged).
+// a single-frame command passes through unchanged). Each fragment and the
+// aggregate are bounded before insertion; continued fragments cannot be empty.
 void send_long(ControlLink& link, std::uint32_t opcode, std::uint32_t flags,
                std::uint64_t position, std::span<const std::int64_t> values);
-[[nodiscard]] Command receive_long(ControlLink& link);
+[[nodiscard]] Command receive_long(ControlLink& link,
+                                   std::size_t max_values = std::numeric_limits<std::size_t>::max());
 
 // Authenticated TCP control link on PORT + 1 of the private interconnect.
 // Rank 1 listens; rank 0 retries until rank 1 has finished its own

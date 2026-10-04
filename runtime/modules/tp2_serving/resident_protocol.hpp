@@ -1,0 +1,177 @@
+// Resident TP2 version 1. One codec and deterministic transition validator is
+// shared by the sending and replaying ranks; no model hooks run here.
+#pragma once
+#include "tp2_link.hpp"
+#include <bit>
+#include <limits>
+#include <stdexcept>
+
+namespace mirage::tp2_serving {
+struct ReplicaStateSnapshot final {
+  std::uint64_t generation{}, position{}, max_positions{};
+  bool operator==(const ReplicaStateSnapshot&) const = default;
+};
+
+namespace resident_protocol {
+inline constexpr std::int64_t version = 1;
+inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4;
+inline void require(bool ok) {
+  if (!ok) throw std::runtime_error("TP2 resident protocol differs");
+}
+// Bit-preserving wire words, including generation/sequence values above INT64_MAX.
+inline std::int64_t word(std::uint64_t value) { return std::bit_cast<std::int64_t>(value); }
+inline std::uint64_t bits(std::int64_t value) { return std::bit_cast<std::uint64_t>(value); }
+inline std::uint64_t count(std::int64_t value) { require(value >= 0); return static_cast<std::uint64_t>(value); }
+inline bool bank_count(std::size_t n) { return n == 1 || n == 2 || n == 4; }
+struct State final {
+  ReplicaStateSnapshot snapshot;
+  std::int64_t last_drawn_token{-1};
+  bool operator==(const State&) const = default;
+};
+struct Bank final {
+  std::vector<State> states;
+  std::size_t active{};
+  std::uint64_t sequence{1};
+  std::size_t max_run_tokens{};
+  std::uint64_t features{};
+};
+inline std::size_t bound(std::size_t max_run_tokens) {
+  require(max_run_tokens >= 1 && max_run_tokens <= 32768 &&
+          max_run_tokens <= (std::numeric_limits<std::size_t>::max() - 64) / 3);
+  return 3 * max_run_tokens + 64;
+}
+inline std::vector<std::int64_t> hello(const Bank& bank) {
+  require(bank_count(bank.states.size()) && bank.active == 0 && (bank.features & ~7ULL) == 0);
+  static_cast<void>(bound(bank.max_run_tokens));
+  std::vector<std::int64_t> result{version, static_cast<std::int64_t>(bank.states.size()),
+      static_cast<std::int64_t>(bank.max_run_tokens), word(bank.features)};
+  for (std::size_t slot = 0; slot < bank.states.size(); ++slot) {
+    const auto& s = bank.states[slot].snapshot;
+    require(s.generation != 0 && s.position == 0 && s.max_positions > 0);
+    result.insert(result.end(), {static_cast<std::int64_t>(slot + 1), word(s.generation),
+                                word(s.position), word(s.max_positions)});
+  }
+  return result;
+}
+struct Transition final { Bank post; std::uint64_t committed{}; };
+inline Transition transition(const Bank& before, const Command& command) {
+  require(before.sequence != 0 && before.active < before.states.size() &&
+          command.position == before.states[before.active].snapshot.position);
+  Transition result{before, 0};
+  auto& bank = result.post;
+  const auto& v = command.values;
+  const auto flags = command.flags;
+  const auto slot = [&](std::int64_t value) {
+    const auto id = count(value); require(id < bank.states.size()); return static_cast<std::size_t>(id);
+  };
+  const auto invalidate = [&] { bank.states[bank.active].last_drawn_token = -1; };
+  const auto reset = [&] {
+    auto& state = bank.states[bank.active].snapshot;
+    require(state.generation != std::numeric_limits<std::uint64_t>::max());
+    ++state.generation; state.position = 0; invalidate();
+  };
+  switch (command.opcode) {
+    case session_run: {
+      const bool check = flags & session_check_greedy, sample = flags & session_sample;
+      require((flags & ~7U) == 0 && (!sample || (flags & session_want_greedy)) &&
+              (!sample || (bank.features & sampling)) &&
+              v.size() == 1U + (check ? 1U : 0U) + (sample ? 3U : 0U));
+      require(v[0] >= 0 && (!check || v[1] == before.states[before.active].last_drawn_token));
+      result.committed = 1; invalidate(); break;
+    }
+    case session_chunk:
+      require(flags == 0 && (bank.features & chunk) && v.size() >= 2);
+      result.committed = v.size(); invalidate();
+      for (auto token : v) require(token >= 0);
+      break;
+    case session_prefill: {
+      require(flags == 0 && (bank.features & prefill) && !v.empty());
+      const auto pairs = count(v[0]);
+      require(pairs <= (v.size() - 1) / 2);
+      const auto prefix = 1 + 2 * static_cast<std::size_t>(pairs);
+      result.committed = v.size() - prefix;
+      require(result.committed >= 2);
+      auto previous = command.position;
+      require(result.committed <= std::numeric_limits<std::uint64_t>::max() - previous);
+      for (std::size_t i = 0; i < pairs; ++i) {
+        const auto at = count(v[1 + 2 * i]);
+        require(at > previous && at <= command.position + result.committed &&
+                v[2 + 2 * i] >= 0 && v[2 + 2 * i] <= 2);
+        previous = at;
+      }
+      for (std::size_t i = prefix; i < v.size(); ++i) require(v[i] >= 0);
+      invalidate(); break;
+    }
+    case session_select:
+      require(flags == 0 && v.size() == 1); bank.active = slot(v[0]); break;
+    case session_reset:
+      require((flags & ~session_full_reset) == 0 && v.size() == 1);
+      bank.active = slot(v[0]); reset(); break;
+    case session_fork: {
+      require(flags == 0 && v.size() == 3);
+      const auto target = slot(v[0]), source = slot(v[1]);
+      const auto at = count(v[2]);
+      require(target != source && at <= before.states[source].snapshot.position &&
+              at <= before.states[target].snapshot.max_positions);
+      bank.active = target; reset(); bank.states[target].snapshot.position = at; break;
+    }
+    case session_truncate: {
+      require(flags == 0 && v.size() == 1);
+      const auto at = count(v[0]);
+      require(at < bank.states[bank.active].snapshot.position);
+      if (at == 0) reset(); else { bank.states[bank.active].snapshot.position = at; invalidate(); }
+      break;
+    }
+    case session_checkpoint:
+      require(flags == 0 && v.size() == 1 && v[0] >= 0 && v[0] <= 2); break;
+    case session_health: case session_close:
+      require(flags == 0 && v.empty()); break;
+    case session_model:
+      require((flags == session_stats_begin || flags == session_stats_end) && v.empty());
+      invalidate(); break;
+    default: require(false); // Includes speculative VERIFY/COMMIT and unknown opcodes.
+  }
+  require(result.committed <= before.max_run_tokens);
+  auto& active = bank.states[bank.active].snapshot;
+  require(active.position <= active.max_positions && result.committed <= active.max_positions - active.position);
+  active.position += result.committed;
+  bank.sequence = before.sequence == std::numeric_limits<std::uint64_t>::max() ? 0 : before.sequence + 1;
+  return result;
+}
+
+// Header: version, sequence, opcode, flags, active ID, committed count,
+// post active ID/generation/position, state count, payload count (11 words).
+inline Command encode(const Bank& before, const Command& inner) {
+  const auto result = transition(before, inner);
+  const auto& after = result.post.states[result.post.active].snapshot;
+  std::vector<std::int64_t> v{version, word(before.sequence), inner.opcode, inner.flags,
+      static_cast<std::int64_t>(before.active + 1), word(result.committed),
+      static_cast<std::int64_t>(result.post.active + 1), word(after.generation), word(after.position),
+      static_cast<std::int64_t>(before.states.size()), static_cast<std::int64_t>(inner.values.size())};
+  for (std::size_t slot = 0; slot < before.states.size(); ++slot) {
+    const auto& state = before.states[slot]; const auto& s = state.snapshot;
+    v.insert(v.end(), {static_cast<std::int64_t>(slot + 1), word(s.generation), word(s.position),
+                      word(s.max_positions), state.last_drawn_token});
+  }
+  v.insert(v.end(), inner.values.begin(), inner.values.end());
+  require(v.size() <= bound(before.max_run_tokens));
+  return {session_bank_command, 0, inner.position, std::move(v)};
+}
+inline Command decode(const Bank& before, const Command& outer) {
+  const auto& v = outer.values;
+  require(outer.opcode == session_bank_command && outer.flags == 0 && v.size() >= 11 &&
+          v.size() <= bound(before.max_run_tokens) && v[0] == version &&
+          count(v[9]) == before.states.size());
+  const auto prefix = 11 + 5 * before.states.size();
+  require(v.size() >= prefix && count(v[10]) == v.size() - prefix &&
+          count(v[2]) <= std::numeric_limits<std::uint32_t>::max() &&
+          count(v[3]) <= std::numeric_limits<std::uint32_t>::max());
+  Command inner{static_cast<std::uint32_t>(v[2]), static_cast<std::uint32_t>(v[3]), outer.position,
+                std::vector<std::int64_t>(v.begin() + static_cast<std::ptrdiff_t>(prefix), v.end())};
+  // Re-encoding uses the same validator on both ranks and compares every field,
+  // including all pre-state snapshots and retained last-drawn tokens.
+  require(encode(before, inner).values == v);
+  return inner;
+}
+} // namespace resident_protocol
+} // namespace mirage::tp2_serving

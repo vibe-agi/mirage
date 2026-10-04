@@ -126,13 +126,19 @@ Command SessionLink::receive_reply() {
       fd_, config_.key, std::as_writable_bytes(std::span(buffer)),
       session_limits, frame_deadline(), cancelled_);
   require(frame.status == wire::IoStatus::success &&
-              frame.payload_bytes == 3 * sizeof(std::int64_t),
+              frame.payload_bytes % sizeof(std::int64_t) == 0,
           "TP2 session reply receive failed");
-  auto expected = header(reply_sequence_++, session_health_reply, 0, frame.header.position, 3);
+  const auto count = frame.payload_bytes / sizeof(std::int64_t);
+  const bool health = frame.header.owner == session_health_reply && count == 3;
+  const bool hello = frame.header.owner == session_bank_hello_reply && frame.header.position == 0 &&
+      count >= 4 && (buffer[1] == 1 || buffer[1] == 2 || buffer[1] == 4) &&
+      count == 4 + 4 * static_cast<std::size_t>(buffer[1]);
+  require(health || hello, "TP2 session reply opcode or shape differs");
+  auto expected = header(reply_sequence_++, frame.header.owner, 0, frame.header.position, count);
   expected.domain |= session_reply_domain;
   require(frame.header == expected, "TP2 session reply identity differs");
   return {frame.header.owner, frame.header.node, frame.header.position,
-          std::vector<std::int64_t>(buffer.begin(), buffer.begin() + 3)};
+          std::vector<std::int64_t>(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(count))};
 }
 
 std::unique_ptr<wire::PeerConnection> SessionLink::connect() {
@@ -169,8 +175,15 @@ void send_long(ControlLink& link, std::uint32_t opcode, std::uint32_t flags,
   } while (!values.empty());
 }
 
-Command receive_long(ControlLink& link) {
+Command receive_long(ControlLink& link, std::size_t max_values) {
   auto command = link.receive();
+  const auto bounded = [max_values](const Command& frame, std::size_t accumulated) {
+    require(frame.values.size() <= session_max_values && accumulated <= max_values &&
+                frame.values.size() <= max_values - accumulated &&
+                ((frame.flags & session_continued) == 0 || !frame.values.empty()),
+            "TP2 session reassembly exceeds its bound or has an empty continuation");
+  };
+  bounded(command, 0);
   require(command.opcode != session_health || (command.flags == 0 && command.values.empty()),
           "TP2 session health request differs");
   while ((command.flags & session_continued) != 0) {
@@ -178,6 +191,7 @@ Command receive_long(ControlLink& link) {
     require(next.opcode == command.opcode && next.position == command.position &&
                 (next.flags & ~session_continued) == (command.flags & ~session_continued),
             "TP2 session multi-frame command differs");
+    bounded(next, command.values.size());
     command.values.insert(command.values.end(), next.values.begin(), next.values.end());
     command.flags = next.flags;
   }

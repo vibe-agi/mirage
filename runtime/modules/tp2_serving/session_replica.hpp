@@ -21,6 +21,7 @@
 #include "session_backend_service.hpp"
 #include "speculation.hpp"
 #include "tp2_link.hpp"
+#include "resident_protocol.hpp"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,8 @@ using SamplingWords = std::array<std::int64_t, 3>;
 inline constexpr std::int64_t checkpoint_turn = 1, checkpoint_shared_prefix = 2;
 
 struct ReplicaHooks final {
+  // Opt-in resident bank. Omitted hooks retain the legacy wire protocol.
+  std::function<ReplicaStateSnapshot(std::size_t)> state_snapshot;
   // The session position and whether its last step failed (the runtime then
   // requires a full reset).
   std::function<std::uint64_t()> position;
@@ -118,7 +121,8 @@ class SessionReplica final {
   [[nodiscard]] std::uint64_t steps() const noexcept { return steps_; }
   [[nodiscard]] bool can_sample() const noexcept { return static_cast<bool>(hooks_.draw); }
   [[nodiscard]] bool can_speculate() const noexcept {
-    return hooks_.max_verify_rows >= 2 && static_cast<bool>(hooks_.verify) && static_cast<bool>(hooks_.commit);
+    return !hooks_.state_snapshot && hooks_.max_verify_rows >= 2 &&
+           static_cast<bool>(hooks_.verify) && static_cast<bool>(hooks_.commit);
   }
   // Speculation counters (rank 0): verify forwards, rows run, rows kept; rows
   // the hook returned (usable: rows >= 1 hit resident-only Experts), and
@@ -156,12 +160,27 @@ class SessionReplica final {
   }
 
   // ---- rank 0 -------------------------------------------------------------
+  void negotiate() {
+    if (!hooks_.state_snapshot) return;
+    require(!bank_, "resident bank already negotiated");
+    auto bank = initial_bank();
+    const auto hello = resident_protocol::hello(bank);
+    if (link_) {
+      link_->send(session_bank_hello, 0, 0, hello);
+      const auto reply = link_->receive_reply();
+      require(reply.opcode == session_bank_hello_reply && reply.flags == 0 &&
+                  reply.position == 0 && reply.values == hello, "resident hello reply differs");
+    }
+    bank_ = std::move(bank);
+  }
+
   void select(std::size_t slot) {
     resolve();
-    if (slot == states_.active()) return;
+    if (slot == states_.active()) { complete_bank(); return; }
     send(session_select, 0, {static_cast<std::int64_t>(slot)});
     states_.select(slot);
-    last_token_ = -1;
+    last_token_ = bank_ ? bank_->states[slot].last_drawn_token : -1;
+    complete_bank();
   }
 
   // `zero_all`: zero every buffer (as after a failed step) even when the
@@ -172,6 +191,7 @@ class SessionReplica final {
     send(session_reset, full ? session_full_reset : 0U, {static_cast<std::int64_t>(slot)});
     states_.reset(slot, full);
     last_token_ = -1;
+    complete_bank();
   }
 
   // Start `target` from `source`'s state: the source's best checkpoint at or
@@ -184,6 +204,7 @@ class SessionReplica final {
          {static_cast<std::int64_t>(target), static_cast<std::int64_t>(source), static_cast<std::int64_t>(from)});
     states_.fork(target, source, from);
     last_token_ = -1;
+    complete_bank();
     return from;
   }
 
@@ -197,6 +218,7 @@ class SessionReplica final {
     send(session_truncate, 0, {static_cast<std::int64_t>(restored)});
     states_.restore(restored);
     last_token_ = -1;
+    complete_bank();
     return restored;
   }
 
@@ -208,7 +230,7 @@ class SessionReplica final {
     resolve();
     select(slot);
     require(!tokens.empty() && tokens.size() <= max_run_tokens() &&
-                position() + tokens.size() <= states_.capacity(slot),
+                position() <= states_.capacity(slot) && tokens.size() <= states_.capacity(slot) - position(),
             "session run exceeds its slot");
     const auto body = want_token ? tokens.first(tokens.size() - 1) : tokens;
     if (hooks_.prefill && body.size() > 1) {
@@ -219,6 +241,7 @@ class SessionReplica final {
       if (const auto kind = states_.wanted(position())) {
         send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
         states_.checkpoint(*kind);
+        complete_bank();
       }
       if (offset == body.size()) break;
       const auto at = position();
@@ -233,9 +256,12 @@ class SessionReplica final {
   // A synchronous observation at the current (possibly provisional) position.
   // Never resolve a pending verify or change steps, tokens, or close proof here.
   [[nodiscard]] std::optional<MemoryGuard::Snapshot> peer_memory() {
+    require_negotiated();
+    complete_bank();
     if (!link_) return std::nullopt;
     const auto at = position();
-    link_->send(session_health, 0, at, {});
+    transmit(session_health, 0, at, {});
+    complete_bank();
     const auto reply = link_->receive_reply();
     require(reply.opcode == session_health_reply && reply.flags == 0 && reply.position == at &&
                 reply.values.size() == 3 && reply.values[0] >= 0 &&
@@ -249,6 +275,7 @@ class SessionReplica final {
   void close() {
     resolve();
     send(session_close, 0, {});
+    complete_bank();
   }
 
   // ---- speculative verify (rank 0) ----------------------------------------
@@ -261,6 +288,7 @@ class SessionReplica final {
   // committed (with the unused rows dropped) by the first other call.
   std::int64_t verify(std::size_t slot, std::span<const std::int64_t> inputs,
                       const std::optional<SamplingWords>& sampling) {
+    require(!hooks_.state_snapshot, "resident bank excludes speculation");
     select(slot);
     require(can_speculate() && inputs.size() >= 2 && position() + 1 <= states_.capacity(slot),
             "speculative verify differs");
@@ -310,6 +338,7 @@ class SessionReplica final {
   }
   // Commit the last verify's served rows (rank 1 replays it); a no-op without one.
   void resolve() {
+    require_negotiated();
     if (!pending_) return;
     const auto kept = pending_->served;
     if (link_) {
@@ -329,20 +358,52 @@ class SessionReplica final {
   // forgets its last drawn token exactly as rank 1 does on receipt, so the
   // next step's greedy check stays consistent on both ranks.
   void send_model(std::uint32_t flags, std::span<const std::int64_t> values) {
+    require(!hooks_.state_snapshot, "resident model extension requires run_model");
     resolve();
-    if (link_) send_long(*link_, session_model, flags, position(), values);
+    transmit(session_model, flags, position(), values);
     last_token_ = -1;
+  }
+
+  // Synchronous extension boundary: the caller may capture a local result.
+  // Resident extensions must preserve state; errors propagate to pair abort.
+  void run_model(std::uint32_t flags, std::span<const std::int64_t> values,
+                 const std::function<void()>& local) {
+    require(static_cast<bool>(local), "model extension callback missing");
+    resolve();
+    transmit(session_model, flags, position(), values);
+    last_token_ = -1;
+    local();
+    complete_bank();
   }
 
   // ---- rank 1: replay rank 0's commands until close; returns the step count
   // (the close proof both ranks must agree on). -------------------------------
   std::uint64_t follow(ControlLink& link, const MemoryGuard* guard = nullptr) {
+    if (hooks_.state_snapshot) {
+      require(!bank_, "resident bank already negotiated");
+      auto bank = initial_bank();
+      const auto hello = resident_protocol::hello(bank);
+      const auto command = receive_long(link, 20);
+      require(command.opcode == session_bank_hello && command.flags == 0 &&
+                  command.position == 0 && command.values == hello, "resident hello differs");
+      link.reply(session_bank_hello_reply, 0, 0, hello);
+      bank_ = std::move(bank);
+    }
     for (;;) {
-      auto command = receive_long(link);
+      complete_bank();
+      auto command = receive_long(link, bank_ ? resident_protocol::bound(bank_->max_run_tokens)
+                                              : std::numeric_limits<std::size_t>::max());
+      if (bank_) {
+        command = resident_protocol::decode(*bank_, command);
+        // Local checkpoint lookup must also agree before entering a state hook.
+        validate_checkpoint(command);
+        bank_ = resident_protocol::transition(*bank_, command).post;
+      }
       const auto& values = command.values;
       if (command.opcode == session_close) {
         require(values.empty() && position() == command.position,
                 "TP2 ranks disagree on the final session position");
+        complete_bank();
         return steps_;
       }
       if (command.opcode == session_reset) {
@@ -352,6 +413,7 @@ class SessionReplica final {
         states_.reset(static_cast<std::size_t>(values[0]),
                       (command.flags & session_full_reset) != 0);
         last_token_ = -1;
+        complete_bank();
         continue;
       }
       require(position() == command.position, "TP2 ranks disagree on the session position");
@@ -364,13 +426,15 @@ class SessionReplica final {
         const std::array<std::int64_t, 3> reply{static_cast<std::int64_t>(memory.available),
                                                 memory.refuse, memory.cancel};
         link.reply(session_health_reply, 0, position(), reply);
+        complete_bank();
         continue;
       }
       if (command.opcode == session_select) {
         require(values.size() == 1 && values[0] >= 0 && command.flags == 0,
                 "session select differs");
         states_.select(static_cast<std::size_t>(values[0]));
-        last_token_ = -1;
+        last_token_ = bank_ ? bank_->states[states_.active()].last_drawn_token : -1;
+        complete_bank();
         continue;
       }
       if (command.opcode == session_fork) {
@@ -380,6 +444,7 @@ class SessionReplica final {
         states_.fork(static_cast<std::size_t>(values[0]), static_cast<std::size_t>(values[1]),
                      static_cast<std::uint64_t>(values[2]));
         last_token_ = -1;
+        complete_bank();
         continue;
       }
       if (command.opcode == session_truncate) {
@@ -387,18 +452,21 @@ class SessionReplica final {
                 "session truncate differs");
         states_.restore(static_cast<std::uint64_t>(values[0]));
         last_token_ = -1;
+        complete_bank();
         continue;
       }
       if (command.opcode == session_checkpoint) {
         require(values.size() == 1 && values[0] >= 0 && values[0] <= 2 && command.flags == 0,
                 "session checkpoint differs");
         states_.checkpoint(static_cast<Kind>(values[0]));
+        complete_bank();
         continue;
       }
       if (command.opcode == session_model) {
         require(static_cast<bool>(hooks_.extension), "session model command has no handler");
         hooks_.extension(command);
         last_token_ = -1;
+        complete_bank();
         continue;
       }
       if (command.opcode == session_prefill) {
@@ -415,6 +483,7 @@ class SessionReplica final {
                        checkpoints_);
         last_token_ = -1;
         ++steps_;
+        complete_bank();
         continue;
       }
       if (command.opcode == session_verify) {
@@ -441,6 +510,7 @@ class SessionReplica final {
                                  std::move(drawn), 0, 0});
         pending_->bound = accepted_rows(pending_->inputs, pending_->drawn_padded(), pending_->drawn.size());
         ++steps_;
+        complete_bank();
         continue;
       }
       if (command.opcode == session_commit) {
@@ -455,6 +525,7 @@ class SessionReplica final {
         pending_.reset();
         hooks_.commit(kept);
         last_token_ = last;
+        complete_bank();
         continue;
       }
       if (command.opcode == session_chunk) {
@@ -463,6 +534,7 @@ class SessionReplica final {
         hooks_.chunk(values);
         last_token_ = -1;
         ++steps_;
+        complete_bank();
         continue;
       }
       const bool check = (command.flags & session_check_greedy) != 0;
@@ -482,6 +554,7 @@ class SessionReplica final {
       }
       last_token_ = want ? token : -1;
       ++steps_;
+      complete_bank();
     }
   }
 
@@ -490,11 +563,75 @@ class SessionReplica final {
     if (!condition) throw std::runtime_error(hooks_.label + " " + why);
   }
 
+  void require_negotiated() const {
+    require(!hooks_.state_snapshot || bank_.has_value(), "resident bank requires negotiation");
+  }
+
+  resident_protocol::Bank initial_bank() const {
+    require(!hooks_.verify && !hooks_.commit && hooks_.max_verify_rows == 0,
+            "resident bank excludes speculation");
+    resident_protocol::Bank bank;
+    bank.max_run_tokens = hooks_.max_run_tokens;
+    bank.features = (hooks_.prefill ? resident_protocol::prefill : 0) |
+                    (hooks_.chunk ? resident_protocol::chunk : 0) |
+                    (hooks_.draw ? resident_protocol::sampling : 0);
+    bank.active = states_.active();
+    require(resident_protocol::bank_count(states_.slot_count()), "resident bank count differs");
+    for (std::size_t slot = 0; slot < states_.slot_count(); ++slot) {
+      const auto snapshot = hooks_.state_snapshot(slot);
+      require(snapshot.max_positions == states_.capacity(slot), "resident capacity differs");
+      bank.states.push_back({snapshot, -1});
+    }
+    static_cast<void>(resident_protocol::hello(bank));
+    require(position() == 0, "resident initial position differs");
+    return bank;
+  }
+
+  // Every mutation completes explicitly, before a token callback or return.
+  void complete_bank() {
+    if (!bank_) return;
+    require(states_.active() == bank_->active && states_.slot_count() == bank_->states.size(),
+            "resident post active state differs");
+    for (std::size_t slot = 0; slot < bank_->states.size(); ++slot)
+      require(hooks_.state_snapshot(slot) == bank_->states[slot].snapshot &&
+                  states_.capacity(slot) == bank_->states[slot].snapshot.max_positions,
+              "resident post snapshot differs");
+    require(position() == bank_->states[bank_->active].snapshot.position,
+            "resident post position differs");
+    bank_->states[bank_->active].last_drawn_token = last_token_;
+  }
+
+  void validate_checkpoint(const Command& command) const {
+    if (command.opcode == session_fork) {
+      const auto source = static_cast<std::size_t>(command.values[1]);
+      const auto at = static_cast<std::uint64_t>(command.values[2]);
+      require(at == 0 || (!states_.lost(source) && states_.best(source, at) == at),
+              "resident fork checkpoint differs");
+    } else if (command.opcode == session_truncate) {
+      const auto at = static_cast<std::uint64_t>(command.values[0]);
+      require(states_.best(states_.active(), at) == at, "resident rollback checkpoint differs");
+    }
+  }
+
+  void transmit(std::uint32_t opcode, std::uint32_t flags, std::uint64_t at,
+                std::span<const std::int64_t> values) {
+    require_negotiated();
+    if (bank_) {
+      complete_bank();
+      const Command inner{opcode, flags, at, {values.begin(), values.end()}};
+      const auto envelope = resident_protocol::encode(*bank_, inner);
+      validate_checkpoint(inner);
+      const auto post = resident_protocol::transition(*bank_, inner).post;
+      if (link_) send_long(*link_, envelope.opcode, envelope.flags, envelope.position, envelope.values);
+      bank_ = post;
+    } else if (link_) {
+      send_long(*link_, opcode, flags, at, values);
+    }
+  }
+
   void send(std::uint32_t opcode, std::uint32_t flags,
             std::initializer_list<std::int64_t> values) {
-    if (link_)
-      link_->send(opcode, flags, position(),
-                  std::span<const std::int64_t>(values.begin(), values.size()));
+    transmit(opcode, flags, position(), {values.begin(), values.size()});
   }
 
   void state_only(std::span<const std::int64_t> tokens) {
@@ -504,9 +641,10 @@ class SessionReplica final {
     }
     require(static_cast<bool>(hooks_.chunk), "session runs one token per forward");
     // One state-only chunk; rank 1 replays the same chunk from the link.
-    if (link_) link_->send(session_chunk, 0, position(), tokens);
+    transmit(session_chunk, 0, position(), tokens);
     hooks_.chunk(tokens);
     last_token_ = -1;
+    complete_bank();
     ++steps_;
   }
 
@@ -517,6 +655,7 @@ class SessionReplica final {
     if (const auto kind = states_.wanted(begin)) {
       send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
       states_.checkpoint(*kind);
+      complete_bank();
     }
     checkpoints_.clear();
     for (auto at = states_.next_boundary(begin, end);; at = states_.next_boundary(at, end)) {
@@ -524,7 +663,7 @@ class SessionReplica final {
         checkpoints_.emplace_back(at, static_cast<std::int64_t>(*kind));
       if (at == end) break;
     }
-    if (link_) {
+    if (link_ || bank_) {
       payload_.clear();
       payload_.push_back(static_cast<std::int64_t>(checkpoints_.size()));
       for (const auto& [at, kind] : checkpoints_) {
@@ -532,10 +671,11 @@ class SessionReplica final {
         payload_.push_back(kind);
       }
       payload_.insert(payload_.end(), body.begin(), body.end());
-      send_long(*link_, session_prefill, 0, begin, payload_);
+      transmit(session_prefill, 0, begin, payload_);
     }
     hooks_.prefill(body, checkpoints_);
     last_token_ = -1;
+    complete_bank();
     ++steps_;
   }
 
@@ -544,7 +684,7 @@ class SessionReplica final {
   std::int64_t step(std::int64_t token, bool want_token,
                     const std::optional<SamplingWords>& sampling) {
     const bool sample = want_token && sampling.has_value();
-    if (link_) {
+    if (link_ || bank_) {
       std::array<std::int64_t, 5> values{token};
       std::size_t count = 1;
       const bool check = last_token_ >= 0;
@@ -553,7 +693,7 @@ class SessionReplica final {
         std::copy(sampling->begin(), sampling->end(), values.begin() + count);
         count += 3;
       }
-      link_->send(session_run,
+      transmit(session_run,
                   (want_token ? session_want_greedy : 0U) | (check ? session_check_greedy : 0U) |
                       (sample ? session_sample : 0U),
                   position(), std::span<const std::int64_t>(values.data(), count));
@@ -561,10 +701,9 @@ class SessionReplica final {
     last_token_ = -1;
     auto result = hooks_.step(token, want_token);
     if (sample) result = hooks_.draw(*sampling, position());
-    if (want_token) {
-      last_token_ = result;
-      if (on_token_step) on_token_step();
-    }
+    if (want_token) last_token_ = result;
+    complete_bank();
+    if (want_token && on_token_step) on_token_step();
     ++steps_;
     return result;
   }
@@ -572,6 +711,7 @@ class SessionReplica final {
   States& states_;
   ControlLink* link_;
   ReplicaHooks hooks_;
+  std::optional<resident_protocol::Bank> bank_;
   // Last token returned by a step that wanted one (greedy or sampled).
   std::int64_t last_token_{-1};
   std::uint64_t steps_{};

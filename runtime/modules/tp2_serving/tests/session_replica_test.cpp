@@ -30,6 +30,24 @@
 #include <thread>
 #include <vector>
 
+// Track allocation requests only inside the bounded reassembly window. Frames
+// are preallocated, so an aggregate insertion past the cap is directly visible.
+namespace assembly_allocations {
+thread_local bool tracking{};
+thread_local std::size_t largest{};
+}
+[[gnu::noinline]] void* operator new(std::size_t size) {
+  if (assembly_allocations::tracking)
+    assembly_allocations::largest = std::max(assembly_allocations::largest, size);
+  if (void* result = std::malloc(size ? size : 1)) return result;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { ::operator delete(pointer); }
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete[](void* pointer) noexcept { ::operator delete(pointer); }
+void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete(pointer); }
+
 namespace tp2 = mirage::tp2_serving;
 namespace service = mirage::model_service;
 
@@ -74,8 +92,10 @@ struct ToyStates {
   std::vector<std::map<std::uint64_t, std::vector<std::int64_t>>> saved{{}, {}};
   std::vector<std::map<std::uint64_t, Kind>> hints{{}, {}};
   std::uint64_t taken{};
+  std::vector<std::uint64_t> generations{1, 1};
+  std::uint64_t mutations{};
 
-  [[nodiscard]] std::size_t slot_count() const { return 2; }
+  [[nodiscard]] std::size_t slot_count() const { return capacities.size(); }
   [[nodiscard]] std::uint64_t capacity(std::size_t slot) const { return capacities.at(slot); }
   [[nodiscard]] std::size_t active() const { return active_slot; }
   [[nodiscard]] bool exact_rollback() const { return true; }
@@ -87,12 +107,14 @@ struct ToyStates {
   [[nodiscard]] std::size_t scratch_bytes() const { return 1; }
 
   void select(std::size_t slot) {
+    ++mutations;
     if (slot == active_slot) return;
     parked.at(active_slot) = model.tokens;
     model.tokens = parked.at(slot);
     active_slot = slot;
   }
   void reset(std::size_t slot, bool full) {
+    ++generations.at(slot);
     if (full) model.poisoned = false;
     select(slot);
     model.tokens.clear();
@@ -137,6 +159,8 @@ struct ToyStates {
   // The target becomes active holding the source's checkpoint at `position`
   // (0: emptied); the source parks.
   void fork(std::size_t target, std::size_t source, std::uint64_t position) {
+    ++mutations;
+    ++generations.at(target);
     const auto& origin = source == active_slot ? model.tokens : parked.at(source);
     const auto state = position == 0 ? std::vector<std::int64_t>{} : saved.at(source).at(position);
     if (active_slot != target) parked.at(active_slot) = model.tokens;
@@ -1072,7 +1096,7 @@ void stdio_pending_refusal() {
   service::SessionBackendInfo info{"copy", 100000, {4000}, true, 9};
   info.watch_request = [&](std::atomic_bool* cancel) { head_guard.watch(cancel); };
   unsigned begins{};
-  info.request_begin = [&](std::string_view) { ++begins; head.send_model(tp2::session_stats_begin, {}); };
+  info.request_begin = [&](std::string_view) { ++begins; head.run_model(tp2::session_stats_begin, {}, [] {}); };
   const auto request = [](const char* id, const std::vector<std::int64_t>& prompt, unsigned count) {
     std::ostringstream line;
     line << R"({"schema_version":2,"op":"generate","request_id":")" << id
@@ -1224,9 +1248,318 @@ void speculation_scenarios() {
     }
 }
 
+// Explicit resident-bank fixture: snapshots report all parked histories.
+void bank_size(ToyStates& states, std::size_t count) {
+  states.capacities.assign(count, 100000);
+  states.parked.resize(count); states.saved.resize(count); states.hints.resize(count);
+  states.generations.assign(count, (1ULL << 63) + 7);
+}
+
+tp2::ReplicaHooks bank_hooks(ToyModel& model, ToyStates& states, bool prefill = true) {
+  auto result = hooks(model, states, prefill);
+  result.max_run_tokens = 64;
+  result.state_snapshot = [&model, &states](std::size_t slot) {
+    return tp2::ReplicaStateSnapshot{states.generations.at(slot),
+        slot == states.active() ? model.position() : states.parked.at(slot).size(), states.capacity(slot)};
+  };
+  return result;
+}
+
+void resident_bank_roundtrip() {
+  for (auto count : {1U, 2U, 4U}) for (bool sampled : {false, true}) for (bool prefill : {false, true}) {
+    ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, count); bank_size(ws, count);
+    tp2::LoopbackLink link;
+    Replica head(hs, &link.end(0), bank_hooks(hm, hs, prefill));
+    Replica worker(ws, nullptr, bank_hooks(wm, ws, prefill));
+    bool unnegotiated = false;
+    try { head.reset(0); } catch (const std::runtime_error&) { unnegotiated = true; }
+    assert(unnegotiated && hs.mutations == 0 && hm.forwards == 0);
+    std::exception_ptr error; std::uint64_t proof{};
+    std::thread thread([&] { try { proof = worker.follow(link.end(1)); }
+      catch (...) { error = std::current_exception(); link.abort(); } });
+    try {
+      head.negotiate();
+      std::vector<ToyModel> isolated(count);
+      const std::optional<tp2::SamplingWords> words = sampled
+          ? std::optional<tp2::SamplingWords>({1000, 2, 77}) : std::nullopt;
+      for (unsigned round = 0; round < 6; ++round) for (unsigned slot = 0; slot < count; ++slot) {
+        const auto tokens = sequence(round == 0 ? 19 : 1, slot + round + 1);
+        auto& model = isolated[slot]; model.tokens.insert(model.tokens.end(), tokens.begin(), tokens.end());
+        const std::int64_t expected = sampled ? (model.next() + model.position() + 1079) % 50000 : model.next();
+        assert(head.run(slot, tokens, true, words) == expected);
+        assert(hm.tokens == model.tokens);
+      }
+      if (count > 1) {
+        assert(head.fork(1, 0, 10) == 10);
+        assert(head.truncate(1, 0) == 0);
+      }
+      head.reset(0);
+      head.run_model(tp2::session_stats_begin, {}, [] {});
+      head.close();
+    } catch (...) { link.abort(); thread.join(); throw; }
+    thread.join(); if (error) std::rethrow_exception(error);
+    assert(proof == head.steps() && hm.tokens == wm.tokens && hs.generations == ws.generations);
+    for (unsigned slot = 0; slot < count; ++slot) assert(hs.parked[slot] == ws.parked[slot]);
+  }
+}
+
+void resident_multiframe_prefill() {
+  ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, 2); bank_size(ws, 2);
+  tp2::LoopbackLink link; auto hh = bank_hooks(hm, hs), wh = bank_hooks(wm, ws);
+  hh.max_run_tokens = wh.max_run_tokens = 32768;
+  Replica head(hs, &link.end(0), hh), worker(ws, nullptr, wh);
+  std::exception_ptr error;
+  std::thread thread([&] { try { worker.follow(link.end(1)); }
+    catch (...) { error = std::current_exception(); link.abort(); } });
+  try {
+    head.negotiate(); head.run(0, sequence(20001, 5), true, {}); head.close();
+  } catch (...) { link.abort(); thread.join(); throw; }
+  thread.join(); if (error) std::rethrow_exception(error);
+  assert(hm.tokens == wm.tokens && hm.prefill_tokens == 20000 && hm.prefill_checkpoints == wm.prefill_checkpoints);
+}
+
+void bounded_reassembly_allocation() {
+  struct Frames final : tp2::ControlLink {
+    std::vector<tp2::Command> frames;
+    std::size_t read{};
+    void send(std::uint32_t, std::uint32_t, std::uint64_t, std::span<const std::int64_t>) override { assert(false); }
+    void reply(std::uint32_t, std::uint32_t, std::uint64_t, std::span<const std::int64_t>) override { assert(false); }
+    tp2::Command receive_reply() override { throw std::runtime_error("unused"); }
+    tp2::Command receive() override { return std::move(frames.at(read++)); }
+  };
+  constexpr auto cap = 2 * tp2::session_max_values;
+  for (const bool overflow : {false, true}) {
+    Frames link;
+    link.frames.push_back({tp2::session_bank_command, tp2::session_continued, 0,
+                           std::vector<std::int64_t>(tp2::session_max_values, 7)});
+    link.frames.push_back({tp2::session_bank_command, overflow ? tp2::session_continued : 0U, 0,
+                           std::vector<std::int64_t>(tp2::session_max_values, 7)});
+    if (overflow) link.frames.push_back({tp2::session_bank_command, 0, 0, {7}});
+    bool rejected = false;
+    assembly_allocations::largest = 0; assembly_allocations::tracking = true;
+    try { assert(tp2::receive_long(link, cap).values.size() == cap); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assembly_allocations::tracking = false;
+    assert(rejected == overflow && assembly_allocations::largest <= cap * sizeof(std::int64_t));
+    assert(link.read == (overflow ? 3U : 2U));
+  }
+}
+
+void bounded_reassembly() {
+  for (bool empty : {false, true}) {
+    tp2::LoopbackLink link;
+    const std::array<std::int64_t, 3> words{1, 2, 3};
+    link.end(0).send(tp2::session_model, tp2::session_continued, 0,
+                     empty ? std::span<const std::int64_t>{} : std::span<const std::int64_t>(words));
+    if (!empty) link.end(0).send(tp2::session_model, 0, 0, words);
+    bool failed = false;
+    try { static_cast<void>(tp2::receive_long(link.end(1), 4)); }
+    catch (const std::runtime_error&) { failed = true; link.abort(); }
+    assert(failed);
+    try { static_cast<void>(link.end(0).receive_reply()); assert(false); }
+    catch (const std::runtime_error&) {}
+  }
+}
+
+namespace rp = tp2::resident_protocol;
+rp::Bank bank_context(const ToyStates& states, bool prefill = true) {
+  rp::Bank result;
+  result.max_run_tokens = 64; result.features = (prefill ? rp::prefill : 0) | rp::chunk | rp::sampling;
+  for (std::size_t slot = 0; slot < states.slot_count(); ++slot)
+    result.states.push_back({{states.generations[slot], 0, states.capacity(slot)}, -1});
+  return result;
+}
+
+void resident_hello_rejections() {
+  for (const std::string fault : {"version", "count", "capacity", "generation", "features", "max_run",
+                                 "position", "active", "speculation", "zero_generation", "invalid_count", "max_run_overflow",
+                                 "legacy_leader", "legacy_follower"}) {
+    ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, 2); bank_size(ws, 2);
+    tp2::LoopbackLink link;
+    auto hh = bank_hooks(hm, hs), wh = bank_hooks(wm, ws);
+    if (fault == "count") bank_size(ws, 4);
+    if (fault == "invalid_count") bank_size(ws, 3);
+    if (fault == "zero_generation") ws.generations[1] = 0;
+    if (fault == "max_run_overflow") wh.max_run_tokens = 32769;
+    if (fault == "capacity") ws.capacities[1]--;
+    if (fault == "generation") ws.generations[0]++;
+    if (fault == "features") wh.draw = {};
+    if (fault == "max_run") wh.max_run_tokens--;
+    if (fault == "position") wm.tokens.push_back(7);
+    if (fault == "active") ws.active_slot = 1;
+    if (fault == "speculation") wh.max_verify_rows = 2;
+    if (fault == "legacy_follower") wh.state_snapshot = {};
+    Replica head(hs, &link.end(0), std::move(hh)), worker(ws, nullptr, std::move(wh));
+    bool rejected = false;
+    std::thread thread([&] { try { worker.follow(link.end(1)); }
+      catch (const std::runtime_error&) { rejected = true; link.abort(); } });
+    try {
+      if (fault == "legacy_leader") link.end(0).send(tp2::session_run, 0, 0, std::array<std::int64_t, 1>{7});
+      else if (fault == "version") {
+        auto hello = rp::hello(bank_context(hs)); hello[0]++;
+        link.end(0).send(tp2::session_bank_hello, 0, 0, hello);
+      } else head.negotiate();
+    } catch (const std::runtime_error&) { link.abort(); }
+    thread.join();
+    assert(rejected && wm.forwards == 0 && wm.chunk_calls == 0 && wm.prefill_calls == 0 && ws.mutations == 0);
+    std::cout << "resident hello rejected " << fault << '\n';
+  }
+}
+
+void resident_command_rejections() {
+  for (const std::string fault : {"stale_sequence", "skipped_sequence", "active", "generation", "inactive_generation",
+        "capacity", "drawn", "committed", "post_position", "post_generation", "post_active", "state_count",
+        "payload_count", "negative_count", "overflow_count", "flags", "outer_flags", "outer_position",
+        "verify", "commit", "model", "run_size", "chunk_size", "prefill_count", "prefill_overflow",
+        "prefill_checkpoint", "fork_source", "fork_target", "replay"}) {
+    ToyModel wm; ToyStates ws{wm}; bank_size(ws, 2); tp2::LoopbackLink link;
+    Replica worker(ws, nullptr, bank_hooks(wm, ws));
+    auto bank = bank_context(ws);
+    auto command = rp::encode(bank, {tp2::session_run, tp2::session_want_greedy, 0, {7}});
+    auto& v = command.values;
+    if (fault == "stale_sequence") v[1] = 0;
+    if (fault == "skipped_sequence") v[1] = 2;
+    if (fault == "active") v[4] = 2;
+    if (fault == "generation") v[12]++;
+    if (fault == "inactive_generation") v[17]++;
+    if (fault == "capacity") v[14]--;
+    if (fault == "drawn") v[20] = 88;
+    if (fault == "committed") v[5] = 2;
+    if (fault == "post_position") v[8] = 2;
+    if (fault == "post_generation") v[7]++;
+    if (fault == "post_active") v[6] = 2;
+    if (fault == "state_count") v[9] = 4;
+    if (fault == "payload_count") v[10] = 2;
+    if (fault == "negative_count") v[10] = -1;
+    if (fault == "overflow_count") v[10] = std::numeric_limits<std::int64_t>::max();
+    if (fault == "flags") v[3] = 8;
+    if (fault == "outer_flags") command.flags = 1;
+    if (fault == "outer_position") command.position = 1;
+    if (fault == "verify") v[2] = tp2::session_verify;
+    if (fault == "commit") v[2] = tp2::session_commit;
+    if (fault == "model") { v[2] = tp2::session_model; v[3] = 0; }
+    if (fault == "run_size") { v.push_back(8); v[10]++; }
+    if (fault == "chunk_size") { v[2] = tp2::session_chunk; v[3] = 0; }
+    if (fault.starts_with("prefill")) {
+      v.resize(21); v[2] = tp2::session_prefill; v[3] = 0;
+      if (fault == "prefill_count") v.insert(v.end(), {-1, 7, 8});
+      if (fault == "prefill_overflow") v.insert(v.end(), {std::numeric_limits<std::int64_t>::max(), 7, 8});
+      if (fault == "prefill_checkpoint") v.insert(v.end(), {1, 3, 0, 7, 8});
+      v[10] = v.size() - 21;
+    }
+    if (fault.starts_with("fork")) {
+      command = rp::encode(bank, {tp2::session_fork, 0, 0, {1, 0, 0}});
+      command.values[fault == "fork_source" ? 12 : 17]++;
+    }
+    if (fault == "replay") command = rp::encode(bank, {tp2::session_health, 0, 0, {}});
+    std::ostringstream log;
+    tp2::MemoryGuard guard({}, "worker", log, [] { return 10ULL << 30; });
+    bool rejected = false;
+    std::thread thread([&] { try { worker.follow(link.end(1), &guard); }
+      catch (const std::runtime_error&) { rejected = true; link.abort(); } });
+    const auto hello = rp::hello(bank);
+    link.end(0).send(tp2::session_bank_hello, 0, 0, hello);
+    assert(link.end(0).receive_reply().values == hello);
+    tp2::send_long(link.end(0), command.opcode, command.flags, command.position, command.values);
+    if (fault == "replay") {
+      assert(link.end(0).receive_reply().opcode == tp2::session_health_reply);
+      tp2::send_long(link.end(0), command.opcode, command.flags, command.position, command.values);
+    }
+    thread.join();
+    assert(rejected && wm.forwards == 0 && wm.chunk_calls == 0 && wm.prefill_calls == 0 &&
+           ws.mutations == 0 && ws.taken == 0);
+    std::cout << "resident command rejected before hooks: " << fault << '\n';
+  }
+}
+
+void resident_model_checks() {
+  for (const std::string fault : {"send_model", "post_mutation", "throw"}) {
+    ToyModel model; ToyStates states{model}; bank_size(states, 2);
+    Replica head(states, nullptr, bank_hooks(model, states)); head.negotiate();
+    unsigned called = 0; bool failed = false;
+    try {
+      if (fault == "send_model") head.send_model(tp2::session_stats_begin, {});
+      else head.run_model(tp2::session_stats_end, {}, [&] {
+        ++called;
+        if (fault == "throw") throw std::runtime_error("callback failure");
+        model.tokens.push_back(7);
+      });
+    } catch (const std::runtime_error&) { failed = true; }
+    assert(failed && called == (fault == "send_model" ? 0U : 1U));
+  }
+}
+
+void resident_output_and_post_checks() {
+  for (const std::string boundary : {"select", "health", "close"}) {
+    ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, 2); bank_size(ws, 2);
+    tp2::LoopbackLink link; auto wh = bank_hooks(wm, ws);
+    wh.step = [&](std::int64_t token, bool want) { return wm.step(token, want) + 1; };
+    Replica head(hs, &link.end(0), bank_hooks(hm, hs)), worker(ws, nullptr, std::move(wh));
+    bool rejected = false;
+    std::thread thread([&] { try { worker.follow(link.end(1)); }
+      catch (const std::runtime_error&) { rejected = true; link.abort(); } });
+    try {
+      head.negotiate(); head.run(0, std::array<std::int64_t, 1>{7}, true, {});
+      if (boundary == "select") head.select(1);
+      if (boundary == "health") static_cast<void>(head.peer_memory());
+      if (boundary == "close") head.close();
+    } catch (const std::runtime_error&) {}
+    thread.join(); assert(rejected && wm.forwards == 1 && ws.active() == 0 && ws.mutations == 0);
+  }
+  // Actual local and follower post-state failure is detected immediately, even
+  // with no next command. No successful token callback may escape on rank 0.
+  for (bool follower : {false, true}) {
+    ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, 2); bank_size(ws, 2);
+    tp2::LoopbackLink link; auto hh = bank_hooks(hm, hs), wh = bank_hooks(wm, ws);
+    auto& bad = follower ? wh : hh;
+    bad.step = [](std::int64_t, bool) { return 7; }; // fails to commit the position
+    Replica head(hs, &link.end(0), hh), worker(ws, nullptr, wh);
+    bool rejected = false; unsigned callbacks = 0;
+    head.on_token_step = [&] { ++callbacks; };
+    std::thread thread([&] { try { worker.follow(link.end(1)); }
+      catch (const std::runtime_error&) { rejected = true; link.abort(); } });
+    bool local_rejected = false;
+    try { head.negotiate(); head.run(0, std::array<std::int64_t, 1>{7}, true, {}); }
+    catch (const std::runtime_error&) { local_rejected = true; link.abort(); }
+    if (!follower) link.abort();
+    thread.join(); assert(rejected);
+    if (!follower) assert(local_rejected && callbacks == 0);
+  }
+  // Reset generation and committed position overflow fail before dispatch.
+  for (bool generation : {false, true}) {
+    ToyModel model; ToyStates states{model}; bank_size(states, 2);
+    auto bank = bank_context(states);
+    bank.states[0].snapshot.generation = std::numeric_limits<std::uint64_t>::max();
+    bank.states[0].snapshot.position = bank.states[0].snapshot.max_positions;
+    bool rejected = false;
+    try { static_cast<void>(rp::encode(bank, generation
+        ? tp2::Command{tp2::session_reset, 0, bank.states[0].snapshot.position, {0}}
+        : tp2::Command{tp2::session_run, 0, bank.states[0].snapshot.position, {7}})); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected);
+  }
+  // Sequence UINT64_MAX is lossless; the next operation fails closed.
+  ToyModel model; ToyStates states{model}; bank_size(states, 2);
+  auto bank = bank_context(states); bank.sequence = std::numeric_limits<std::uint64_t>::max();
+  const tp2::Command close{tp2::session_close, 0, 0, {}};
+  assert(rp::decode(bank, rp::encode(bank, close)).opcode == tp2::session_close);
+  bank = rp::transition(bank, close).post;
+  bool rejected = false; try { static_cast<void>(rp::encode(bank, close)); }
+  catch (const std::runtime_error&) { rejected = true; }
+  assert(rejected);
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "stdio") { stdio_pending_refusal(); return 0; }
   if (argc > 1) { worker_memory_cancellation(); return 0; }
+  resident_hello_rejections();
+  resident_command_rejections();
+  resident_output_and_post_checks();
+  resident_model_checks();
+  resident_bank_roundtrip();
+  bounded_reassembly();
+  bounded_reassembly_allocation();
+  resident_multiframe_prefill();
   memory_abort();
   fail_stop();
   peer_close_probe();

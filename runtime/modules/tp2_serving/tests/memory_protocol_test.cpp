@@ -28,6 +28,11 @@ struct SessionLinkTestAccess {
 
 namespace {
 struct States {
+  std::size_t active() const { return 0; }
+  std::size_t slot_count() const { return 1; }
+  std::uint64_t capacity(std::size_t) const { return 100; }
+  bool lost(std::size_t) const { return false; }
+  std::uint64_t best(std::size_t, std::uint64_t) const { return 0; }
   enum class Kind { periodic };
   std::optional<Kind> wanted(std::uint64_t) const { return std::nullopt; }
 };
@@ -182,6 +187,128 @@ void tcp_roundtrip() {
   if (error) std::rethrow_exception(error);
 }
 
+// Real SessionReplica negotiation and dispatch over authenticated TCP.
+struct BankStates {
+  enum class Kind { periodic };
+  std::array<std::uint64_t, 2> positions{}, generations{1, 1};
+  std::size_t selected{};
+  std::size_t active() const { return selected; }
+  std::size_t slot_count() const { return 2; }
+  std::uint64_t capacity(std::size_t) const { return 100; }
+  bool lost(std::size_t) const { return false; }
+  std::uint64_t best(std::size_t, std::uint64_t) const { return 0; }
+  std::optional<Kind> wanted(std::uint64_t) const { return std::nullopt; }
+  std::uint64_t next_boundary(std::uint64_t, std::uint64_t to) const { return to; }
+  void checkpoint(Kind) {}
+  void select(std::size_t slot) { selected = slot; }
+  void reset(std::size_t slot, bool) { selected = slot; positions[slot] = 0; ++generations[slot]; }
+  void restore(std::uint64_t) { reset(selected, false); }
+  void fork(std::size_t target, std::size_t, std::uint64_t) { reset(target, false); }
+};
+tp2::ReplicaHooks bank_hooks(BankStates& states) {
+  auto result = hooks();
+  result.position = [&] { return states.positions[states.active()]; };
+  result.state_snapshot = [&](std::size_t slot) {
+    return tp2::ReplicaStateSnapshot{states.generations[slot], states.positions[slot], states.capacity(slot)};
+  };
+  result.step = [&](std::int64_t token, bool want) {
+    ++states.positions[states.active()]; return want ? token + 1 : -1;
+  };
+  return result;
+}
+
+void tcp_bank_roundtrip() {
+  TcpPair pair; const auto endpoint = config(pair.listener.port);
+  BankStates hs, ws; std::exception_ptr error; std::uint64_t proof{};
+  std::ostringstream log;
+  tp2::MemoryGuard guard({}, "worker", log, [] { return 10ULL << 30; });
+  std::thread worker([&] {
+    try {
+      auto link = tp2::SessionLinkTestAccess::attach(endpoint, 1, pair.server);
+      tp2::SessionReplica<BankStates> replica(ws, nullptr, bank_hooks(ws));
+      proof = replica.follow(*link, &guard);
+    } catch (...) { error = std::current_exception(); ::shutdown(pair.server, SHUT_RDWR); }
+  });
+  try {
+    auto link = tp2::SessionLinkTestAccess::attach(endpoint, 0, pair.client);
+    tp2::SessionReplica<BankStates> replica(hs, link.get(), bank_hooks(hs));
+    replica.negotiate();
+    for (std::size_t i = 0; i < 8; ++i)
+      assert(replica.run(i % 2, std::array<std::int64_t, 1>{7}, true, {}) == 8);
+    assert(replica.peer_memory()->available == 10ULL << 30);
+    replica.reset(1); replica.close();
+  } catch (...) { ::shutdown(pair.client, SHUT_RDWR); worker.join(); throw; }
+  worker.join(); if (error) std::rethrow_exception(error);
+  assert(proof == 8 && hs.positions == ws.positions && hs.generations == ws.generations);
+}
+
+void tcp_hello_fault(const std::string& fault) {
+  TcpPair pair; const auto endpoint = config(pair.listener.port);
+  std::exception_ptr error;
+  std::thread peer([&] {
+    try {
+      std::atomic_bool cancelled{false}; std::array<std::int64_t, 32> buffer{};
+      constexpr wire::FrameLimits limits{sizeof(buffer), 0, 0};
+      const auto request = wire::receive_frame(pair.server, endpoint.key,
+          std::as_writable_bytes(std::span(buffer)), limits, Clock::now() + 2s, cancelled);
+      assert(request.status == wire::IoStatus::success && request.header.owner == tp2::session_bank_hello &&
+             request.payload_bytes == 12 * sizeof(std::int64_t));
+      std::vector<std::int64_t> words(buffer.begin(), buffer.begin() + 12);
+      wire::FrameHeader reply{wire::MessageKind::execute, endpoint.deployment, endpoint.connection,
+          16, 0, 0, tp2::session_bank_hello_reply, 0, tp2::session_reply_domain | 12U,
+          0, 0, wire::RemoteStatus::success};
+      if (fault == "opcode") reply.owner = tp2::session_bank_hello;
+      if (fault == "direction") reply.domain = 12;
+      if (fault == "sequence") reply.sequence++;
+      if (fault == "position") reply.position++;
+      if (fault == "flags") reply.node = 1;
+      if (fault == "version") words[0]++;
+      if (fault == "count") words[1] = 3;
+      if (fault == "negative_count") words[1] = -1;
+      if (fault == "overflow_count") words[1] = std::numeric_limits<std::int64_t>::max();
+      if (fault == "generation") words[5]++;
+      if (fault == "capacity") words[7]++;
+      if (fault == "features") words[3] = 4;
+      if (fault == "short") words.pop_back();
+      if (fault == "long") words.push_back(0);
+      if (fault == "deployment") reply.deployment[0] ^= std::byte{1};
+      if (fault == "connection") reply.connection[0] ^= std::byte{1};
+      if (fault == "health_opcode") { reply.owner = tp2::session_health_reply; }
+      auto key = endpoint.key;
+      if (fault == "authentication") key[0] ^= std::byte{1};
+      assert(wire::send_frame(pair.server, key, reply, std::as_bytes(std::span(words)),
+          limits, Clock::now() + 2s, cancelled) == wire::IoStatus::success);
+    } catch (...) { error = std::current_exception(); }
+    ::shutdown(pair.server, SHUT_RDWR);
+  });
+  auto link = tp2::SessionLinkTestAccess::attach(endpoint, 0, pair.client);
+  BankStates states;
+  tp2::SessionReplica<BankStates> replica(states, link.get(), bank_hooks(states));
+  bool rejected = false;
+  try { replica.negotiate(); } catch (const std::runtime_error&) { rejected = true; }
+  peer.join(); if (error) std::rethrow_exception(error);
+  assert(rejected && replica.steps() == 0 && states.positions[0] == 0 && states.positions[1] == 0);
+  std::cout << "authenticated TCP hello rejected " << fault << '\n';
+}
+
+void tcp_malformed_hello() {
+  TcpPair pair; const auto endpoint = config(pair.listener.port);
+  BankStates states; bool rejected = false;
+  std::thread worker([&] {
+    try {
+      auto link = tp2::SessionLinkTestAccess::attach(endpoint, 1, pair.server);
+      tp2::SessionReplica<BankStates> replica(states, nullptr, bank_hooks(states));
+      replica.follow(*link);
+    } catch (const std::runtime_error&) { rejected = true; ::shutdown(pair.server, SHUT_RDWR); }
+  });
+  auto link = tp2::SessionLinkTestAccess::attach(endpoint, 0, pair.client);
+  link->send(tp2::session_bank_hello, 0, 0, std::array<std::int64_t, 4>{1, 2, 1, 0});
+  bool waiter_aborted = false;
+  try { static_cast<void>(link->receive_reply()); }
+  catch (const std::runtime_error&) { waiter_aborted = true; }
+  worker.join(); assert(rejected && waiter_aborted && states.positions[0] == 0);
+}
+
 void production_endpoint_rejection() {
   std::atomic_bool cancelled{false};
   bool rejected = false;
@@ -218,6 +345,11 @@ int main() {
   ::alarm(25); // A protocol regression must fail in finite time, including deadlocks.
   production_endpoint_rejection();
   tcp_roundtrip();
+  tcp_bank_roundtrip();
+  tcp_malformed_hello();
+  for (const auto* fault : {"opcode", "direction", "sequence", "position", "flags", "version", "count",
+        "negative_count", "overflow_count", "generation", "capacity", "features", "short", "long",
+        "deployment", "connection", "authentication", "health_opcode"}) tcp_hello_fault(fault);
   for (const auto* fault : {"direction", "domain_count", "sequence", "replay", "position", "deployment",
                             "connection", "session", "opcode", "flags", "kind", "short", "long",
                             "negative", "refuse", "cancel", "authentication", "closed"}) tcp_fault(fault);
