@@ -9,12 +9,18 @@
 
 // Count all heap use across an ordinary state select, in addition to platform operations.
 static std::size_t heap_calls;
-void* operator new(std::size_t n) { ++heap_calls; if(auto* p=std::malloc(n?n:1)) return p; throw std::bad_alloc(); }
+// Keep malloc/free behind replacement-function call boundaries. Inlining
+// free into STL callers makes GCC diagnose a mismatched new/delete pair.
+[[gnu::noinline]] void* operator new(std::size_t n) {
+  ++heap_calls;
+  if (auto* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
 void* operator new[](std::size_t n) { return ::operator new(n); }
-void operator delete(void* p) noexcept {std::free(p);}
-void operator delete[](void* p) noexcept {std::free(p);}
-void operator delete(void* p,std::size_t) noexcept {std::free(p);}
-void operator delete[](void* p,std::size_t) noexcept {std::free(p);}
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
 namespace serve = mirage::experiments::deepseek_v41::serve;
 namespace st = mirage::experiments::deepseek_v4_state;
