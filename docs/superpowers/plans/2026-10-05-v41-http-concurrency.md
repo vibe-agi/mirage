@@ -147,8 +147,8 @@ Rust uses `/home/developer/.cache/mirage-m9/rustup/toolchains/stable-x86_64-unkn
 
 ## Controller Acceptance and Handoff
 
-- [ ] Task reviews complete, then one independent whole-branch review; fixes receive scoped re-review. Preserve ledger and all rulings before own workspace cleanup.
-- [ ] Fresh production inventory, both ARM builds and required frozen numeric/TP2 regression at the final candidate identity, under the authorized stop/restore window. Do not reuse stale PID pins from earlier windows.
+- [x] Task reviews complete, then one independent whole-branch review; fixes receive scoped re-review. Preserve ledger and all rulings before own workspace cleanup.
+- [x] Fresh production inventory, both ARM builds and required frozen numeric/TP2 regression at the final candidate identity, under the authorized stop/restore window. Do not reuse stale PID pins from earlier windows.
 - [ ] Actual GPU two-SSE interleave: mixed long prefill/short decode, main/child/unrelated owners, cancellation, slow reader and same-owner queueing. Compare isolated/concurrent output with matched model/precision/prompts/sampling. Record per-request/aggregate timing, maximum dispatch pause, both-host memory/temperature/clocks/throttle counters and boot continuity. Extend to four only with measured headroom.
 - [ ] Fill two real independent 512K/1M histories and verify exact boundary refusal and continued unrelated history; CPU advertised capacities do not satisfy this. The long-history, six real Claude Code, matched speed repetitions, 2-hour and 24-hour gates remain required delivery-plan work after the first concurrent HTTP gate.
 - [ ] Local merge and cleanup of this branch only after code review and relevant hardware gates pass. Keep candidate out of production until qualification; restore int12 on failure and state its 131072 client limit. Update the performance/stability/availability report with evidence and explicit unfinished gates. No Hugging Face replacement-model download before qualification.
@@ -160,3 +160,9 @@ Completed against the accepted spec: Tasks 1/2 cover negotiated bounded framing 
 ## Implementation Evidence Checkpoint
 
 Tasks1–4 are implemented and independently reviewed through a80e8b5. Full Rust integration:168 passed,10 intentional ignores; ignored cursor C++ transport explicitly passed, watchdog child runs under its parent, remaining eight external gates are not counted as passes. Actual compiled C++ Engine, loopback HTTP/SSE and application startup/SIGTERM tests pass on local CPU fixtures. Two minor Task4 test robustness/noise findings are deferred to the final whole-branch review. Final review, both-host final-source builds/GPU gates, filled concurrent capacity and deployment qualification remain pending.
+
+## Hardware Checkpoint — 2026-10-05
+
+Production code at ff1a019 passes full ARM/CUDA builds on both hosts, Head Rust1.94 release/test compilation, native8/8 each and Head actual C++/HTTP9/9. Three frozen references and prefill10/rank match original numerical outputs. HTTP2 and HTTP4 short isolated/concurrent/family gates pass actual native-token/position/digest and public-stream checks. Per-slot actual Plan declaration is1048576; histories are237–525tokens, not filled1M. Minimum available memory:HTTP2 15.09/15.73GiB, HTTP4 13.56/13.82GiB; max60/62C and64/67C, no thermal counter increase or boot/link change. Phase rates have different cache warmth and are not a matched speedup result.
+
+Final code review approved; both test minors fixed at4720251 and scoped re-review C0/I0/M0. Exact runtime comparison excluding the two changed tests proves production source identical to built/testedff1a019. Mixed16K prefill/decode, same-owner queue and unread/disconnect GPU gates are running next, followed by real filled512K/1M histories. Local merge and promotion remain pending their required acceptance; original int12 is stopped in the authorized window with fresh rollback identities retained.
