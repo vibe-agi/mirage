@@ -107,6 +107,9 @@ class SlotModel {
   // Parameters for the tokens run() returns until the next call; the engine
   // restores it at admission and whenever execution switches requests, before
   // any model work. Uninterrupted advances retain the same parameters.
+  // May throw RequestRejected only for admission refusal before any state or
+  // sampling mutation; the engine preserves history and allows a fresh retry.
+  // Other failures require recovery, including errors after partial mutation.
   virtual void set_sampling(const SamplingParams& sampling) { static_cast<void>(sampling); }
   // Whether fork_from() starts this slot from another slot's state instead of
   // recomputing (advertised as backend_ready "fork" when every slot does; the
@@ -197,7 +200,8 @@ class SessionEngine final {
   RequestCursorId begin(const GenerateCommand& command);
   // At most one run and one output; nullopt means yielded. Completion retires
   // the ID. Invalid IDs/budgets throw RequestRejected without side effects.
-  // Other failures retire the cursor and require recover() before slot reuse.
+  // Sampling-admission RequestRejected retires without requiring recovery;
+  // other failures retire the cursor and require recover() before slot reuse.
   std::optional<GenerateResult> advance(RequestCursorId id, AdvanceBudget budget,
                                         const GenerateObserver& observer,
                                         const std::atomic_bool& cancel);

@@ -339,7 +339,8 @@ void long_commands() {
 // Memory Rule H4: the guard's thresholds, then the whole protocol-v2 path
 // (serve_leader -> SessionEngine -> ReplicaSlotModel) with a fake MemAvailable:
 // the serving thread (admission) sees 10 GiB for the first request and 7 GiB
-// afterwards, the watchdog always 5 GiB (the default limits: 8 / 6 / 4 GiB). Request r1 is admitted and then
+// afterwards, the watchdog sees 5 GiB only while r1 is admitted (default
+// limits: 8 / 6 / 4 GiB). Request r1 is admitted and then
 // cancelled by the watchdog; r2 is refused before it touches its slot.
 void memory_guard() {
   constexpr std::uint64_t gib = 1ULL << 30;
@@ -372,10 +373,11 @@ void memory_guard() {
   }
   const auto serving = std::this_thread::get_id();
   std::atomic<int> admissions{0};
+  std::atomic_bool admitted_request{false};
   tp2::MemoryGuard guard(
       {8 * gib, 6 * gib, 0}, "test", std::cerr,
       [&]() -> std::uint64_t {
-        if (std::this_thread::get_id() != serving) return 5 * gib;
+        if (std::this_thread::get_id() != serving) return (admitted_request ? 5 : 10) * gib;
         return admissions.fetch_add(1) == 0 ? 10 * gib : 7 * gib;
       },
       std::chrono::milliseconds(1));
@@ -404,7 +406,12 @@ void memory_guard() {
   std::ostringstream output, log;
   try {
     // Vocabulary 100,000: the toy emits ids below 50,000, so EOS 99,999 never ends r1.
-    tp2::serve_leader(leader, "toy", 100000, {}, input, output, log, &guard);
+    tp2::serve_leader(leader, "toy", 100000, {}, input, output, log, &guard,
+                      [&](std::string_view) { admitted_request = true; },
+                      [&](std::string_view) {
+                        admitted_request = false;
+                        return std::string("{}");
+                      });
     leader.close();
   } catch (const std::exception& error) {
     check(false, std::string("H4 serve: ") + error.what());
@@ -462,6 +469,81 @@ void worker_memory_admission() {
               << " forward_steps=" << forward_steps << " histories_unchanged=" << histories_unchanged << '\n';
     assert(worker_error.empty());
     assert(rejected && forward_steps == 0 && histories_unchanged);
+  }
+}
+
+// Real H4 local/peer refusal through SessionEngine and protocol v2 must be
+// retryable without reset, preserving the established history and digest.
+void memory_admission_retry() {
+  constexpr std::uint64_t gib = 1ULL << 30;
+  for (const bool local : {false, true}) {
+    std::atomic<std::uint64_t> head_available{10 * gib}, worker_available{10 * gib};
+    std::ostringstream head_log, worker_log;
+    tp2::MemoryGuard head_guard({}, "head", head_log, [&] { return head_available.load(); });
+    tp2::MemoryGuard worker_guard({}, "worker", worker_log, [&] { return worker_available.load(); });
+    tp2::LoopbackLink link;
+    ToyModel head_model, worker_model;
+    ToyStates head_states{head_model}, worker_states{worker_model};
+    Replica head(head_states, &link.end(0), hooks(head_model, head_states, true));
+    Replica worker(worker_states, nullptr, hooks(worker_model, worker_states, true));
+    std::exception_ptr error;
+    std::thread thread([&] {
+      try { worker.follow(link.end(1), &worker_guard); }
+      catch (...) { error = std::current_exception(); link.abort(); }
+    });
+    try {
+      tp2::ReplicaSlotModel<ToyStates> slot(head, 0, &head_guard);
+      service::SessionEngine engine({&slot}, 100000);
+      std::atomic_bool cancel{false};
+      service::GenerateCommand first{"initial", 0, 0, service::history_digest_seed, {1, 2, 3}, {99999}, 1};
+      engine.generate(first, {}, cancel);
+      const auto before = head_model.tokens;
+      const auto kept_digest = engine.digest(0);
+      const auto steps = head.steps();
+      auto next = first;
+      next.keep = 3;
+      next.keep_digest = kept_digest;
+      next.append = {4};
+      (local ? head_available : worker_available) = 7 * gib;
+      bool refused = false;
+      try { engine.generate(next, {}, cancel); }
+      catch (const service::RequestRejected&) { refused = true; }
+      static_cast<void>(head.peer_memory());
+      assert(refused && head.steps() == steps && head_model.tokens == before && worker_model.tokens == before &&
+             engine.digest(0) == kept_digest);
+      head_available = worker_available = 10 * gib;
+      // Same engine through stdio: refuse once again, then clear pressure and
+      // retry with precisely the digest established before either refusal.
+      std::ostringstream hex;
+      hex << std::hex << kept_digest;
+      const auto line = [&](const char* id) {
+        return std::string(R"({"schema_version":2,"op":"generate","request_id":")") + id +
+          R"(","slot":0,"keep":3,"keep_digest":")" + hex.str() +
+          R"(","append":[4],"eos_ids":[99999],"max_new_tokens":1})" "\n";
+      };
+      service::SessionBackendInfo info{"toy", 100000, {100000}, true, 1};
+      int requests = 0;
+      info.watch_request = [&](std::atomic_bool* flag) {
+        if (!flag) return;
+        (local ? head_available : worker_available) = requests++ == 0 ? 7 * gib : 10 * gib;
+        assert(head_model.tokens == before && engine.digest(0) == kept_digest);
+      };
+      std::istringstream input(line("refused") + line("retry"));
+      std::ostringstream output;
+      service::serve_session_stdio(engine, info, input, output);
+      const auto text = output.str();
+      check(text.find("Memory Rule H4") != std::string::npos, "actual guard refused before model work");
+      check(text.find(R"("event":"done","forward_steps":1)") != std::string::npos &&
+                text.find(R"("request_id":"retry","reused":3)") != std::string::npos,
+            "actual local/peer admission retry succeeds through stdio");
+      static_cast<void>(head.peer_memory());
+      check(head_model.tokens == std::vector<std::int64_t>({1, 2, 3, 4}) &&
+                worker_model.tokens == head_model.tokens && engine.history(0).size() == 4,
+            "actual guard retry preserves both ranks and committed history");
+      head.close();
+    } catch (...) { link.abort(); thread.join(); throw; }
+    thread.join();
+    if (error) std::rethrow_exception(error);
   }
 }
 
@@ -1159,6 +1241,7 @@ int main(int argc, char** argv) {
   pending_verify_cancellation();
   stdio_pending_refusal();
   worker_memory_admission();
+  memory_admission_retry();
   worker_memory_cancellation();
   speculation_scenarios();
   if (failures != 0) return 1;

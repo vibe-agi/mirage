@@ -102,3 +102,58 @@ Checked each yielded boundary for at most one run/output, bounded input extent, 
 Self-review traced terminal and error retirement, multi-reader lease counts, source capture ownership, operation-to-history commitment, sampler failures, and recovery invalidation. It found and fixed the two behavioral REDs above. The wrapper also retires its cursor if querying the legacy maximum chunk size itself throws.
 
 No unresolved functional concern identified within Task 1 scope. The engine still relies on `SlotModel` retaining valid per-slot state or truthfully reporting `state_lost`; it does not provide resident state banks. CPU success is not GPU, 524,288-token, 1,048,576-token, or real-concurrency qualification. Those acceptance goals remain outstanding for subsequent work.
+
+## Final review fix wave (base a5b3370)
+
+Both Important findings in `final-review.md` are addressed together; no finding is deferred.
+
+**I1 — transient admission refusal:** `advance` now distinguishes `RequestRejected` thrown specifically by `SlotModel::set_sampling` from other execution failures. The setter contract explicitly permits this exception only before sampling/model mutation. That path preserves committed history/digest, invalidates cached sampling ownership, retires the cursor and frees destination/source leases, then propagates the original refusal. Fresh admission succeeds once pressure clears without recovery. All ordinary setter failures and model/observer errors remain recovery-gated, including an observer that throws `RequestRejected` after work. This narrows the original report's general statement that all model/observer failures require recovery; non-mutating sampling admission is the explicit exception.
+
+Added `cursor_sampling_refusal_preserves_history` (established source/destination history, fork leases, stale refused ID, source-writer reuse, retry without recovery, plus observer-error gating) and `sampling_refusal_retries_over_stdio` (error then successful retry with identical keep/digest, one admitted/statistics pair, no reset). Added `memory_admission_retry` in the real TP2 serving test: both local and peer H4 pressure are exercised through `ReplicaSlotModel`, `SessionEngine`, the control link, follower and stdio, with established history and unchanged rank state across refusal. The existing `pending_verify_memory` and `stdio_pending_refusal` coverage also passes.
+
+The TP2 target exposed an existing fixture race under the approved pre-start cancellation semantics: its watchdog always reported 5 GiB, so it could cancel either request before `set_sampling`, bypassing the refusal that the test intended to assert. Its pressure fixture is now gated by request admission and disabled at request statistics completion. This retains its expected r1 cancellation / r2 refusal assertions while deterministically exercising those paths; no product threshold or expected output was weakened.
+
+**I2 — stability acceptance:** amended `docs/superpowers/plans/2026-10-04-v41-delivery.md` to explicitly require final 24-hour observation after two hours of mixed load. Two-hour results are interim evidence; stability and overall acceptance remain incomplete until the observation is completed. This overall delivery gate does not block merging the cursor foundation. No remote experiment or observation was performed in this fix wave.
+
+Additional changed file: `runtime/modules/tp2_serving/tests/session_replica_test.cpp`. Existing implementation/header/session tests and delivery plan were amended; this report records the single final fix wave.
+
+### Actual RED and GREEN
+
+Added regressions first, before the implementation fix. Build succeeded:
+
+```sh
+/home/developer/.cache/mirage-ops/codebase-review-20261003/build-tools/cmake/data/bin/cmake --build /home/developer/.cache/mirage-ops/v41-delivery-20261004/cpu-build --target mirage_session_backend_service_test mirage_tp2_serving_test -j2
+/home/developer/.cache/mirage-ops/codebase-review-20261003/build-tools/cmake/data/bin/ctest --test-dir /home/developer/.cache/mirage-ops/v41-delivery-20261004/cpu-build -R '^mirage_(session_backend_service|tp2_serving)_test$' --output-on-failure
+```
+
+Actual RED (CTest exit 8, 0/2 passed, 0.51 seconds):
+
+```text
+mirage_session_backend_service_test ... Failed
+session backend test failed: slot requires recovery
+mirage_tp2_serving_test ... Subprocess aborted
+terminate called after throwing an instance of 'mirage::model_service::RequestRejected'
+  what(): slot requires recovery
+0% tests passed, 2 tests failed out of 2
+```
+
+After the narrow exception distinction, focused CTest passed the session test but failed the TP2 fixture described above (`FAILED: H4 refuses r2 through the service`; both wire requests had zero-step cancelled results). The fixture adjustment corrected that race without changing the intended assertions.
+
+Final GREEN after all changes:
+
+```sh
+/home/developer/.cache/mirage-ops/codebase-review-20261003/build-tools/cmake/data/bin/cmake --build /home/developer/.cache/mirage-ops/v41-delivery-20261004/cpu-build --target mirage_session_backend_service_test mirage_token_backend_service_test mirage_tp2_serving_test -j2
+/home/developer/.cache/mirage-ops/codebase-review-20261003/build-tools/cmake/data/bin/ctest --test-dir /home/developer/.cache/mirage-ops/v41-delivery-20261004/cpu-build -R '^mirage_((session|token)_backend_service|tp2_serving)_test$' --output-on-failure
+git diff --check
+```
+
+```text
+All three build targets succeeded.
+1/3 Test #4: mirage_token_backend_service_test ..... Passed 0.02 sec
+2/3 Test #5: mirage_session_backend_service_test ... Passed 0.07 sec
+3/3 Test #13: mirage_tp2_serving_test ............... Passed 0.51 sec
+100% tests passed, 0 tests failed out of 3
+Total Test time (real) = 0.62 sec
+```
+
+`git diff --check`: exit 0, no output. Self-review traced the narrow catch scope, history/lease retention and retirement, cached-sampler invalidation, actual local/peer admission ordering, unchanged ordinary-error recovery behavior, and 24-hour plan wording. No unresolved concern remains in either finding. CPU results still do not qualify GPU capacity/concurrency or the final observation gate.

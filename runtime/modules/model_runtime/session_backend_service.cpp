@@ -292,6 +292,7 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
     retire(id);
     return result;
   };
+  bool sampling_refused = false;
   try {
     if (cancelled()) {
       // Keep request_begin/request_stats balanced even when cancellation
@@ -302,7 +303,15 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
     // Some slots share one sampler. Restore parameters on every cursor switch;
     // uninterrupted legacy generation still admits sampling exactly once.
     if (sampling_cursor_ != id) {
-      model.set_sampling(command.sampling);
+      try {
+        model.set_sampling(command.sampling);
+      } catch (const RequestRejected&) {
+        // Admission guards use this exception only before touching sampling
+        // or model state. Preserve committed history for retry after pressure
+        // clears; stdio deliberately does not recover RequestRejected.
+        sampling_refused = true;
+        throw;
+      }
       sampling_cursor_ = id;
       if (cancelled()) {
         admit();
@@ -438,9 +447,10 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
     if (cancelled()) return finish(SessionStopReason::cancelled);
     return std::nullopt;
   } catch (...) {
-    // No subsequent admission may mistake potentially partial device work for
-    // a committed state. recover() is required even after the lease is freed.
-    needs_recovery_[slot] = true;
+    // Only the setter's non-mutating admission refusal is retryable without
+    // recovery. Model and observer errors may leave partial device work even
+    // when they happen to use RequestRejected elsewhere.
+    if (!sampling_refused) needs_recovery_[slot] = true;
     // set_sampling may have changed shared parameters before throwing, even
     // though sampling_cursor_ still names the previously running request.
     sampling_cursor_ = 0;

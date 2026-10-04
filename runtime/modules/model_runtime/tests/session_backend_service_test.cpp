@@ -136,12 +136,14 @@ class FakeSlot final : public service::SlotModel {
     return state.size();
   }
   void set_sampling(const service::SamplingParams& sampling) override {
+    if (refuse_sampling) throw service::RequestRejected("transient sampling admission");
     params = sampling;
     if (shared_sampling) *shared_sampling = sampling;
     ++sampling_calls;
     fault("sampling");
   }
 
+  bool refuse_sampling{};
   std::string fail_operation;
   void fault(const char* operation) const {
     if (fail_operation == operation) throw std::runtime_error("injected model operation failure");
@@ -645,6 +647,58 @@ void cursor_preparation_exceptions() {
   engine.advance(freed, {1}, {}, cancel);
 }
 
+void cursor_sampling_refusal_preserves_history() {
+  FakeSlot source(64, true, 4), target(64, true, 4);
+  source.forks = target.forks = true;
+  service::SessionEngine engine({&source, &target}, 128);
+  std::atomic_bool cancel{false};
+  auto initial = command("initial", 0, digest({}, 0), {0, 5, 6}, 1);
+  Collector ignored;
+  engine.generate(initial, ignored.observer(), cancel);
+  initial.slot = 1;
+  engine.generate(initial, ignored.observer(), cancel);
+  const auto source_before = source.state, target_before = target.state;
+  const auto source_digest = engine.digest(0), target_digest = engine.digest(1);
+  auto fork = command("fork", 3, source_digest, {7}, 2);
+  fork.slot = 1;
+  fork.fork_from = 0;
+  target.refuse_sampling = true;
+  const auto id = engine.begin(fork);
+  rejected([&] { engine.begin(initial); });
+  auto writer = initial;
+  writer.slot = 0;
+  rejected([&] { engine.begin(writer); });
+  CursorRun refused;
+  rejected([&] { engine.advance(id, {1}, refused.observer(), cancel); });
+  require(refused.admitted == 0 && source.state == source_before && target.state == target_before &&
+              engine.digest(0) == source_digest && engine.digest(1) == target_digest,
+          "sampling refusal mutated source/destination history or admitted request");
+  rejected([&] { engine.advance(id, {1}, {}, cancel); });
+  // Both leases are freed; pressure clearing needs no recovery/reset.
+  const auto source_writer = engine.begin(writer);
+  engine.cancel(source_writer);
+  engine.advance(source_writer, {1}, {}, cancel);
+  target.refuse_sampling = false;
+  CursorRun retry;
+  retry.finish(engine, target, engine.begin(fork), 1, 1, cancel);
+  require(retry.result->reused == 3 && retry.admitted == 1 && retry.prefilled == 1 &&
+              source.state == source_before && source.resets == 0 && target.state[3] == 7,
+          "sampling admission retry required recovery or lost history");
+
+  // RequestRejected outside the non-mutating setter admission contract is
+  // still an execution failure and must not remove conservative recovery.
+  auto next = command("observer-failure", target.state.size(), engine.digest(1), {8}, 2);
+  next.slot = 1;
+  service::GenerateObserver observer;
+  observer.token = [](std::int64_t) -> bool { throw service::RequestRejected("sink failed"); };
+  rejected([&] { engine.generate(next, observer, cancel); });
+  rejected([&] { engine.begin(initial); });
+  engine.recover(1);
+  const auto freed = engine.begin(initial);
+  engine.cancel(freed);
+  engine.advance(freed, {1}, {}, cancel);
+}
+
 void cursor_terminal_id_rejected() {
   FakeSlot slot(64, true, 4);
   service::SessionEngine engine({&slot}, 128);
@@ -1090,6 +1144,48 @@ void cancelled_request_statistics_are_balanced() {
           "pre-cancelled request statistics were unbalanced or performed model work");
 }
 
+void sampling_refusal_retries_over_stdio() {
+  FakeSlot slot(64, true, 4);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  Collector initial;
+  engine.generate(command("initial", 0, digest({}, 0), {0, 5, 6}, 1), initial.observer(), cancel);
+  const auto before = slot.state;
+  const auto kept_digest = engine.digest(0);
+  std::ostringstream hex;
+  hex << std::hex << kept_digest;
+  const auto line = [&](const char* id) {
+    return std::string(R"({"schema_version":2,"op":"generate","request_id":")") + id +
+        R"(","slot":0,"keep":3,"keep_digest":")" + hex.str() +
+        R"(","append":[7],"eos_ids":[1],"max_new_tokens":1})" "\n";
+  };
+  service::SessionBackendInfo info{"fixture/model", 128, {64}, true, 4};
+  std::size_t starts{}, admissions{}, stats{};
+  info.watch_request = [&](std::atomic_bool* flag) {
+    if (!flag) return;
+    slot.refuse_sampling = starts++ == 0;
+    require(slot.state == before && engine.digest(0) == kept_digest,
+            "stdio admission refusal changed established history");
+  };
+  info.request_begin = [&](std::string_view) { ++admissions; };
+  info.request_stats = [&](std::string_view) { ++stats; return std::string("{}"); };
+  std::istringstream input(line("refused") + line("retry"));
+  std::ostringstream output;
+  service::serve_session_stdio(engine, info, input, output);
+  std::istringstream lines(output.str());
+  std::vector<std::string> terminal;
+  std::string text;
+  while (std::getline(lines, text)) {
+    const auto event = mirage::detail::parse_strict_json(text);
+    const auto kind = event.at("event").get<std::string>();
+    if (kind == "error" || kind == "done") terminal.push_back(event.at("request_id").get<std::string>() + ":" + kind);
+    if (kind == "done") require(event.at("reused") == 3, "stdio retry did not reuse its history");
+  }
+  require(terminal == std::vector<std::string>({"refused:error", "retry:done"}) && admissions == 1 && stats == 1 &&
+              slot.resets == 0 && slot.state == std::vector<std::int64_t>({0, 5, 6, 7}),
+          "transient stdio admission refusal permanently blocked the slot");
+}
+
 std::string generate_line(const char* id, const char* extra) {
   return std::string(R"({"schema_version":2,"op":"generate","request_id":")") + id +
          R"(","slot":0,"keep":0,"keep_digest":"cbf29ce484222325","append":[0,5,6],)"
@@ -1441,6 +1537,7 @@ int main(int argc, char** argv) {
     cursor_exception_recovery();
     cursor_preparation_exceptions();
     cursor_terminal_id_rejected();
+    cursor_sampling_refusal_preserves_history();
     engine_contract();
     exact_rollback_and_chunks();
     snapshot_rollback_replays_above_the_snapshot();
@@ -1450,6 +1547,7 @@ int main(int argc, char** argv) {
     model_failure_is_recovered_by_the_serve_loop();
     stdio_transcript();
     sampling_fields();
+    sampling_refusal_retries_over_stdio();
     cancel_over_stdio();
     request_statistics_ride_on_done();
     cancelled_request_statistics_are_balanced();
