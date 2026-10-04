@@ -7,6 +7,8 @@
 //! ([`dsv4`]).
 
 pub mod admission;
+pub mod cursor_backend;
+pub mod cursor_protocol;
 pub mod dsv4;
 pub mod dsv41;
 pub mod engine;

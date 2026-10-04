@@ -161,6 +161,9 @@ pub struct BackendRun {
 /// A model backend that keeps token histories across requests.
 pub trait SessionBackend: Send + Sync + 'static {
     fn info(&self) -> &BackendInfo;
+    fn cursor_backend(&self) -> Option<&dyn crate::cursor_backend::CursorBackend> {
+        None
+    }
     fn start(&self, request: BackendRequest) -> Result<BackendRun, String>;
     fn is_healthy(&self) -> bool {
         true
