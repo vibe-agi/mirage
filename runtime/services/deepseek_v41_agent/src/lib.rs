@@ -19,6 +19,7 @@ pub mod prompt;
 pub mod protocol;
 pub mod pyjson;
 pub mod server;
+pub mod serving_config;
 pub mod session_backend;
 pub mod splice;
 pub mod testing;

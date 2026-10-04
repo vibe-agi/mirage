@@ -1,5 +1,5 @@
 //! `mirage-model-server`: the agent-facing HTTP service over a protocol-v2
-//! session backend.
+//! session backend, or explicit schema3 resident cursor serving.
 //!
 //! Environment:
 //! - `MIRAGE_FRONTEND`: the model card, `deepseek-v4.1` (default) or
@@ -7,6 +7,9 @@
 //! - `MIRAGE_BACKEND`: the backend executable (arguments in
 //!   `MIRAGE_BACKEND_ARGS`, whitespace separated), or `mock` for the
 //!   in-process mock (`MIRAGE_MOCK_*`, see `mock.rs`).
+//! - `MIRAGE_CURSOR_BACKEND=1`: negotiated cursor serving; positive bounds in
+//!   `serving_config.rs` and `docs/operations/v41-cursor-serving.md`. The native
+//!   child must independently enable `MIRAGE_V41_CURSOR_STDIO=1`.
 //! - `MIRAGE_TOKENIZER`: the checkpoint `tokenizer.json`, SHA-256 pinned by the
 //!   card unless `MIRAGE_ALLOW_UNVERIFIED_TOKENIZER=1` (which also admits a
 //!   backend reporting another model or vocabulary); the mock falls back to a
@@ -25,10 +28,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mirage_model_server::cursor_backend::CursorStdioBackend;
 use mirage_model_server::engine::{Engine, EngineConfig, SessionBackend};
 use mirage_model_server::mock::{self, MockBackend};
 use mirage_model_server::model_card::{self, ModelCard};
 use mirage_model_server::server;
+use mirage_model_server::serving_config::CursorModeConfig;
 use mirage_model_server::session_backend::StdioSessionBackend;
 use mirage_model_server::testing;
 use mirage_model_server::v4_service::{self, V4Service};
@@ -42,7 +47,24 @@ fn env_usize(name: &str, default: usize) -> Result<usize, String> {
     }
 }
 
-async fn serve(card: &'static ModelCard, address: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+enum ChildBackend {
+    Serial(Arc<StdioSessionBackend>),
+    Cursor(Arc<CursorStdioBackend>),
+}
+impl ChildBackend {
+    async fn shutdown(&self) -> Result<(), String> {
+        match self {
+            Self::Serial(child) => child.shutdown().await,
+            Self::Cursor(child) => child.shutdown().await,
+        }
+    }
+}
+
+async fn serve(
+    card: &'static ModelCard,
+    address: SocketAddr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mode = CursorModeConfig::from_env()?;
     let backend_spec = std::env::var("MIRAGE_BACKEND")
         .ok()
         .filter(|value| !value.is_empty())
@@ -50,76 +72,137 @@ async fn serve(card: &'static ModelCard, address: SocketAddr) -> Result<(), Box<
     let is_mock = backend_spec == "mock";
     let unverified = std::env::var("MIRAGE_ALLOW_UNVERIFIED_TOKENIZER").as_deref() == Ok("1");
     let tokenizer = Arc::new(match std::env::var_os("MIRAGE_TOKENIZER") {
-        Some(path) if !path.is_empty() => model_card::load_tokenizer(card, Path::new(&path), !unverified)?,
+        Some(path) if !path.is_empty() => {
+            model_card::load_tokenizer(card, Path::new(&path), !unverified)?
+        }
         _ if is_mock => testing::byte_level_tokenizer(),
         _ => return Err("MIRAGE_TOKENIZER is required".into()),
     });
-    let stall_warn = env_usize("MIRAGE_BACKEND_STALL_WARN_S", 60)?;
-    let stall_fail = env_usize("MIRAGE_BACKEND_STALL_S", 0)?;
-    let (backend, stdio): (Arc<dyn SessionBackend>, Option<Arc<StdioSessionBackend>>) =
-        if is_mock {
-            let config = mock::config_from_env(card)?;
-            let backend = MockBackend::new(config, mock::script_from_env(card, tokenizer.clone())?);
-            (Arc::new(backend), None)
-        } else {
-            let args: Vec<String> = std::env::var("MIRAGE_BACKEND_ARGS")
-                .unwrap_or_default()
-                .split_whitespace()
-                .map(str::to_string)
-                .collect();
-            let stdio =
+    // Configuration errors precede child creation. The serial watcher never
+    // observes resident queue time; operation liveness belongs to transport.
+    let (stall_warn, stall_fail) = if matches!(mode, CursorModeConfig::Serial) {
+        (
+            env_usize("MIRAGE_BACKEND_STALL_WARN_S", 60)?,
+            env_usize("MIRAGE_BACKEND_STALL_S", 0)?,
+        )
+    } else {
+        (0, 0)
+    };
+    let engine_config = EngineConfig {
+        max_queue: env_usize("MIRAGE_QUEUE_DEPTH", 16)?,
+        min_reuse_tokens: env_usize("MIRAGE_MIN_REUSE_TOKENS", 64)?,
+        min_fork_gain: match env_usize("MIRAGE_MIN_FORK_GAIN", 1024)? {
+            0 => usize::MAX,
+            gain => gain,
+        },
+    };
+    let config = v4_service::ServiceConfig::from_env(card)?;
+    let args: Vec<String> = std::env::var("MIRAGE_BACKEND_ARGS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let (backend, child): (Arc<dyn SessionBackend>, Option<ChildBackend>) = match &mode {
+        CursorModeConfig::Resident { transport, .. } => {
+            let child = Arc::new(
+                CursorStdioBackend::spawn(Path::new(&backend_spec), &args, *transport).await?,
+            );
+            (child.clone(), Some(ChildBackend::Cursor(child)))
+        }
+        CursorModeConfig::Serial if is_mock => {
+            let mock_config = mock::config_from_env(card)?;
+            (
+                Arc::new(MockBackend::new(
+                    mock_config,
+                    mock::script_from_env(card, tokenizer.clone())?,
+                )),
+                None,
+            )
+        }
+        CursorModeConfig::Serial => {
+            let child =
                 Arc::new(StdioSessionBackend::spawn(Path::new(&backend_spec), &args).await?);
             if stall_warn > 0 || stall_fail > 0 {
                 let secs = |value: usize| Duration::from_secs(value as u64);
-                let warn = if stall_warn > 0 { secs(stall_warn) } else { secs(stall_fail) };
-                stdio.watch_stalls(warn, (stall_fail > 0).then(|| secs(stall_fail)));
+                let warn = if stall_warn > 0 {
+                    secs(stall_warn)
+                } else {
+                    secs(stall_fail)
+                };
+                child.watch_stalls(warn, (stall_fail > 0).then(|| secs(stall_fail)));
             }
-            (stdio.clone(), Some(stdio))
+            (child.clone(), Some(ChildBackend::Serial(child)))
+        }
+    };
+    let setup = (|| -> Result<V4Service, String> {
+        mode.validate_backend(backend.as_ref())?;
+        let info = backend.info().clone();
+        if !is_mock
+            && !unverified
+            && (info.model != card.backend_model || info.vocab_size != card.vocab_size)
+        {
+            return Err(format!(
+                "backend identity {} / vocab {} differs from {} / {}",
+                info.model, info.vocab_size, card.backend_model, card.vocab_size
+            ));
+        }
+        let engine = match &mode {
+            CursorModeConfig::Serial => Engine::new(backend, engine_config),
+            CursorModeConfig::Resident { resident, .. } => {
+                Engine::new_resident(backend, engine_config, resident.clone())?
+            }
         };
-    let info = backend.info().clone();
-    if !is_mock
-        && !unverified
-        && (info.model != card.backend_model || info.vocab_size != card.vocab_size)
-    {
-        return Err(format!(
-            "backend identity {} / vocab {} differs from {} / {}",
-            info.model, info.vocab_size, card.backend_model, card.vocab_size
-        )
-        .into());
-    }
-    let engine = Engine::new(
-        backend,
-        EngineConfig {
-            max_queue: env_usize("MIRAGE_QUEUE_DEPTH", 16)?,
-            min_reuse_tokens: env_usize("MIRAGE_MIN_REUSE_TOKENS", 64)?,
-            // V11f: a new conversation forks from a slot sharing this many more tokens (0 = never fork).
-            min_fork_gain: match env_usize("MIRAGE_MIN_FORK_GAIN", 1024)? {
-                0 => usize::MAX,
-                gain => gain,
+        eprintln!(
+            "[mirage] {} frontend on {address}: mode={} backend={} slots={:?} rollback={:?} prefill_chunk={} sampling={} rollback_points={} fork={} effort default={} cap={} mem_floor={} stall warn={} fail={}",
+            card.frontend,
+            if matches!(mode, CursorModeConfig::Resident { .. }) {
+                "resident"
+            } else {
+                "serial"
             },
-        },
-    );
-    let config = v4_service::ServiceConfig::from_env(card)?;
-    eprintln!(
-        "[mirage] {} frontend on {address}: backend={} slots={:?} rollback={:?} prefill_chunk={} sampling={} rollback_points={} fork={} effort default={} cap={} mem_floor={} stall warn={} fail={}",
-        card.frontend,
-        info.model,
-        info.slots,
-        info.rollback,
-        info.prefill_chunk,
-        info.sampling,
-        info.rollback_points,
-        info.fork,
-        card.effort_label(config.default_effort),
-        config.effort_cap.map_or("none".into(), |cap| card.effort_label(cap)),
-        config.mem_floor.map_or("off".into(), |floor| format!("{} MiB", floor >> 20)),
-        if stall_warn > 0 { format!("{stall_warn} s") } else { "off".into() },
-        if stall_fail > 0 { format!("{stall_fail} s") } else { "off".into() },
-    );
-    let service = V4Service::new(card, engine, tokenizer, config)?;
+            info.model,
+            info.slots,
+            info.rollback,
+            info.prefill_chunk,
+            info.sampling,
+            info.rollback_points,
+            info.fork,
+            card.effort_label(config.default_effort),
+            config
+                .effort_cap
+                .map_or("none".into(), |cap| card.effort_label(cap)),
+            config
+                .mem_floor
+                .map_or("off".into(), |floor| format!("{} MiB", floor >> 20)),
+            if stall_warn > 0 {
+                format!("{stall_warn} s")
+            } else {
+                "off".into()
+            },
+            if stall_fail > 0 {
+                format!("{stall_fail} s")
+            } else {
+                "off".into()
+            },
+        );
+        V4Service::new(card, engine, tokenizer, config)
+    })();
+    let service = match setup {
+        Ok(service) => service,
+        Err(error) => {
+            // Identity, capacity, Engine and frontend validation may fail after
+            // handshake. Await bounded reaping even when an actor owns an Arc.
+            if let Some(child) = &child {
+                if let Err(cleanup) = child.shutdown().await {
+                    return Err(format!("{error}; backend cleanup: {cleanup}").into());
+                }
+            }
+            return Err(error.into());
+        }
+    };
     server::serve_router(v4_service::router(service), address, async move {
-        match stdio {
-            Some(stdio) => stdio.shutdown().await,
+        match child {
+            Some(child) => child.shutdown().await,
             None => Ok(()),
         }
     })
@@ -164,6 +247,88 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
     use std::time::Instant;
+
+    #[test]
+    fn cursor_configuration_bounds_and_mode() {
+        use mirage_model_server::serving_config::CursorModeConfig;
+        let parse = |settings: &[(&str, &str)]| {
+            CursorModeConfig::parse(|name| {
+                settings
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            })
+        };
+        assert!(matches!(parse(&[]).unwrap(), CursorModeConfig::Serial));
+        let CursorModeConfig::Resident {
+            transport,
+            resident,
+        } = parse(&[("MIRAGE_CURSOR_BACKEND", "1")]).unwrap()
+        else {
+            panic!("explicit resident mode")
+        };
+        assert_eq!(resident.namespace, "default");
+        assert_eq!(resident.quantum, 256);
+        assert_eq!(resident.max_prompt_bytes, 64 << 20);
+        assert_eq!(transport.ready_timeout, Duration::from_secs(300));
+        assert_eq!(transport.operation_timeout, Duration::from_secs(120));
+        assert_eq!(transport.shutdown_timeout, Duration::from_secs(5));
+        assert_eq!(resident.queue_timeout, Duration::from_secs(900));
+        assert_eq!(resident.request_timeout, Duration::from_secs(7200));
+        assert_eq!(resident.cancel_timeout, Duration::from_secs(150));
+        assert!(parse(&[("MIRAGE_CURSOR_BACKEND", "yes")]).is_err());
+        for name in [
+            "MIRAGE_CURSOR_QUANTUM",
+            "MIRAGE_CURSOR_PROMPT_BYTES",
+            "MIRAGE_CURSOR_READY_S",
+            "MIRAGE_CURSOR_OPERATION_S",
+            "MIRAGE_CURSOR_SHUTDOWN_S",
+            "MIRAGE_CURSOR_QUEUE_S",
+            "MIRAGE_CURSOR_REQUEST_S",
+            "MIRAGE_CURSOR_CANCEL_S",
+        ] {
+            for value in ["0", "-1", "bad", "18446744073709551616"] {
+                assert!(
+                    parse(&[("MIRAGE_CURSOR_BACKEND", "1"), (name, value)]).is_err(),
+                    "{name}={value}"
+                );
+            }
+        }
+        for (name, value) in [
+            ("MIRAGE_CURSOR_NAMESPACE", ""),
+            ("MIRAGE_CURSOR_QUANTUM", "32769"),
+            ("MIRAGE_CURSOR_REQUEST_S", "899"),
+            ("MIRAGE_CURSOR_CANCEL_S", "120"),
+            ("MIRAGE_CURSOR_OPERATION_S", "150"),
+        ] {
+            assert!(
+                parse(&[("MIRAGE_CURSOR_BACKEND", "1"), (name, value)]).is_err(),
+                "{name}={value}"
+            );
+        }
+        assert!(
+            parse(&[
+                ("MIRAGE_CURSOR_BACKEND", "1"),
+                ("MIRAGE_CURSOR_NAMESPACE", &"é".repeat(65))
+            ])
+            .is_err()
+        );
+        assert!(parse(&[("MIRAGE_CURSOR_BACKEND", "1"), ("MIRAGE_BACKEND", "mock")]).is_err());
+        let valid = parse(&[
+            ("MIRAGE_CURSOR_BACKEND", "1"),
+            ("MIRAGE_CURSOR_QUANTUM", "32768"),
+            ("MIRAGE_CURSOR_OPERATION_S", "10"),
+            ("MIRAGE_CURSOR_CANCEL_S", "11"),
+            ("MIRAGE_CURSOR_REQUEST_S", "900"),
+        ])
+        .unwrap();
+        let mock = MockBackend::new(mock::MockConfig::default(), Arc::new(|_| vec![32]));
+        assert!(
+            valid.validate_backend(&mock).is_err(),
+            "cursor mode refuses serial backend"
+        );
+        assert!(CursorModeConfig::Serial.validate_backend(&mock).is_ok());
+    }
 
     #[test]
     fn shutdown_runtime_does_not_wait_for_blocking_work() {

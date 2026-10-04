@@ -902,10 +902,20 @@ impl V4Service {
         // A subagent conversation lives in a side slot: its window is the
         // side slot's. It must leave room for some output; a longer prompt is
         // refused as too long (Claude Code then compacts the subagent).
-        let side = prepared.hints.agent.as_ref().and_then(|_| self.inner.engine.side_capacity());
+        let resident = self.inner.engine.resident_status().is_some();
+        let side = (!resident)
+            .then(|| {
+                prepared
+                    .hints
+                    .agent
+                    .as_ref()
+                    .and_then(|_| self.inner.engine.side_capacity())
+            })
+            .flatten();
         let window = side.unwrap_or_else(|| self.inner.engine.capacity());
         if let Some(side) = side {
-            let reserve = (requested.min(config.side_output_reserve.max(1)) as usize).min(side.saturating_sub(1));
+            let reserve = (requested.min(config.side_output_reserve.max(1)) as usize)
+                .min(side.saturating_sub(1));
             if prompt.len() + reserve > side {
                 let maximum = side - reserve;
                 let message = match meta.protocol {
@@ -913,10 +923,18 @@ impl V4Service {
                     _ => openai_context_message(prompt.len(), reserve, side),
                 };
                 // Every request leaves a log line: this one never reached the engine.
-                let logged = Meta { class: prepared.class, agent: true, ..meta.clone() };
+                let logged = Meta {
+                    class: prepared.class,
+                    agent: true,
+                    ..meta.clone()
+                };
                 let tap = Tap::default();
                 *tap.scheduled.lock().expect("tap") = Some((prompt.len(), 0, 0));
-                self.log(&logged, &tap, &format!("refused: side window {side} (output reserve {reserve}): {message}"));
+                self.log(
+                    &logged,
+                    &tap,
+                    &format!("refused: side window {side} (output reserve {reserve}): {message}"),
+                );
                 return Admission::Reject(self.context_error(meta, message));
             }
         }
@@ -930,7 +948,7 @@ impl V4Service {
         let free = window - prompt.len();
         let max_new_tokens = if requested as usize <= free {
             requested
-        } else if explicit.is_some() && config.strict_max_tokens {
+        } else if resident || (explicit.is_some() && config.strict_max_tokens) {
             let message = match meta.protocol {
                 Protocol::Anthropic => {
                     anthropic_input_and_max_tokens(prompt.len(), requested as usize, window)
@@ -964,11 +982,17 @@ impl V4Service {
                 };
                 self.context_error(meta, message)
             }
-            SubmitError::QueueFull { depth } => error_response(
-                meta.protocol,
-                ErrorKind::Overloaded,
-                &format!("Overloaded: {depth} requests are already waiting for the model"),
-            ),
+            SubmitError::QueueFull { depth } => {
+                let mut response = error_response(
+                    meta.protocol,
+                    ErrorKind::Overloaded,
+                    &format!("Overloaded: {depth} requests are already waiting for the model"),
+                );
+                if self.inner.engine.resident_status().is_some() {
+                    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                }
+                response
+            }
             SubmitError::Unavailable(message) => {
                 eprintln!("[mirage] {} refused: {message}", meta.id);
                 error_response(meta.protocol, ErrorKind::Unavailable, &message)
@@ -1530,7 +1554,11 @@ async fn health(State(service): State<V4Service>) -> Response {
     } else {
         "ok"
     };
-    let code = if healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     (code, Json(json!({
         "status": status,
         "backend_failure": engine.backend_failure(),
@@ -1548,8 +1576,10 @@ async fn health(State(service): State<V4Service>) -> Response {
         // `side_window` (side slot - output reserve) is refused as too long,
         // so clients may be given max_positions as their window; "none": no
         // side slots, subagents share the main window.
-        "side_window_policy": if engine.side_capacity().is_some() { "refuse" } else { "none" },
-        "side_window": engine.side_capacity().map(|side| {
+        "resident": engine.resident_status(),
+        "output_window_policy": if engine.resident_status().is_some() { "reserve_full_budget" } else { "legacy" },
+        "side_window_policy": if engine.resident_status().is_none() && engine.side_capacity().is_some() { "refuse" } else { "none" },
+        "side_window": engine.resident_status().is_none().then(|| engine.side_capacity()).flatten().map(|side| {
             side.saturating_sub((service.inner.config.side_output_reserve.max(1) as usize).min(side.saturating_sub(1)))
         }),
         "prefill_chunk": info.prefill_chunk,

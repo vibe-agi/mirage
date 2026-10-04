@@ -1,0 +1,351 @@
+//! CPU fixtures only: the C++ arithmetic child and a controlled text backend.
+#![allow(dead_code)]
+use mirage_model_server::{
+    cursor_backend::{CursorBackend, CursorStdioBackend, CursorTransportConfig},
+    cursor_protocol::{
+        CursorBatch, CursorBoundary, CursorCapabilities, CursorCommand, CursorCompletion,
+        CursorObservation, parse_ready,
+    },
+    engine::{
+        BackendInfo, BackendRequest, BackendRun, Engine, EngineConfig, Job, JobEvent, JobEvents,
+        RequestClass, Sampling, SessionBackend, StopReason, digest,
+    },
+    resident_scheduler::ResidentConfig,
+};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+pub async fn cpp() -> Arc<CursorStdioBackend> {
+    let path = std::env::var("MIRAGE_CURSOR_CPU_BACKEND").expect("set MIRAGE_CURSOR_CPU_BACKEND to the built actual C++ CPU harness; this gate must run explicitly");
+    Arc::new(
+        CursorStdioBackend::spawn(
+            Path::new(&path),
+            &[],
+            CursorTransportConfig {
+                ready_timeout: Duration::from_secs(10),
+                operation_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .expect("actual C++ child handshake"),
+    )
+}
+pub fn resident(
+    backend: Arc<dyn SessionBackend>,
+    queue: usize,
+    config: ResidentConfig,
+) -> Arc<Engine> {
+    Engine::new_resident(
+        backend,
+        EngineConfig {
+            max_queue: queue,
+            min_reuse_tokens: 1,
+            min_fork_gain: usize::MAX,
+        },
+        config,
+    )
+    .unwrap()
+}
+pub fn job(id: &str, group: &str, length: usize, output: u32) -> Job {
+    Job {
+        request_id: id.into(),
+        prompt: vec![20; length],
+        eos_ids: vec![1],
+        max_new_tokens: output,
+        affinity: Some(group.into()),
+        class: RequestClass::Main,
+        agent: None,
+        sampling: Some(Sampling {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 20,
+            seed: 123,
+        }),
+        rollback_points: vec![],
+    }
+}
+pub async fn drain(mut rx: JobEvents) -> Vec<JobEvent> {
+    tokio::time::timeout(Duration::from_secs(15), async move {
+        let mut events = vec![];
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .expect("bounded fixture completion")
+}
+pub fn tokens(events: &[JobEvent]) -> Vec<u32> {
+    events
+        .iter()
+        .filter_map(|e| {
+            if let JobEvent::Token(t) = e {
+                Some(*t)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+struct Live {
+    request: BackendRequest,
+    prompt: Vec<u32>,
+    output: Vec<u32>,
+    generated: usize,
+    prepared: bool,
+}
+struct State {
+    histories: Vec<Vec<u32>>,
+    live: HashMap<String, Live>,
+}
+pub struct TextBackend {
+    capabilities: CursorCapabilities,
+    state: Mutex<State>,
+    failure: Mutex<Option<String>>,
+    replies: Vec<Vec<u32>>,
+    delay: Duration,
+    pub commands: Mutex<Vec<String>>,
+    pub requests: Mutex<Vec<BackendRequest>>,
+}
+impl TextBackend {
+    pub fn new(capacity: usize, replies: Vec<Vec<u32>>, delay: Duration) -> Arc<Self> {
+        let capabilities = parse_ready(&serde_json::to_vec(&json!({"schema_version":3,"event":"backend_ready","capabilities":{"model":"scripted-cpu-text-fixture","vocab_size":1024,"slots":[{"max_positions":capacity},{"max_positions":capacity}],"rollback":"exact","prefill_chunk":256,"sampling":true,"rollback_points":true,"fork":false,"cursor_protocol":1,"max_active":2,"max_advance_tokens":32768,"command_bytes":16777216,"event_bytes":65536,"event_count":8}})).unwrap()).unwrap();
+        Arc::new(Self {
+            capabilities,
+            state: Mutex::new(State {
+                histories: vec![vec![], vec![]],
+                live: HashMap::new(),
+            }),
+            failure: Mutex::new(None),
+            replies,
+            delay,
+            commands: Mutex::new(vec![]),
+            requests: Mutex::new(vec![]),
+        })
+    }
+    fn batch(&self, command: CursorCommand) -> CursorBatch {
+        let id = command.request_id().to_string();
+        self.commands.lock().unwrap().push(format!(
+            "{}:{id}",
+            match &command {
+                CursorCommand::Begin(_) => "begin",
+                CursorCommand::Advance { .. } => "advance",
+                CursorCommand::Cancel { .. } => "cancel",
+            }
+        ));
+        let mut state = self.state.lock().unwrap();
+        if let CursorCommand::Begin(r) = command {
+            let mut prompt = state.histories[r.slot][..r.keep].to_vec();
+            assert_eq!(digest(&prompt), r.keep_digest);
+            prompt.extend_from_slice(&r.append);
+            let mut requests = self.requests.lock().unwrap();
+            let output = self.replies[requests.len().min(self.replies.len() - 1)].clone();
+            requests.push(r.clone());
+            let slot = r.slot;
+            assert!(
+                state
+                    .live
+                    .insert(
+                        id.clone(),
+                        Live {
+                            request: r,
+                            prompt,
+                            output,
+                            generated: 0,
+                            prepared: false
+                        }
+                    )
+                    .is_none()
+            );
+            return CursorBatch {
+                request_id: id,
+                slot,
+                observations: vec![],
+                boundary: CursorBoundary::Accepted,
+            };
+        }
+        let mut live = state.live.remove(&id).unwrap();
+        let slot = live.request.slot;
+        let history = &mut state.histories[slot];
+        let mut observations = vec![];
+        let cancel = matches!(command, CursorCommand::Cancel { .. });
+        let mut stop = None;
+        if cancel {
+            stop = Some(StopReason::Cancelled);
+        } else {
+            if !live.prepared {
+                *history = live.prompt[..live.request.keep].to_vec();
+                live.prepared = true;
+            }
+            if history.len() < live.prompt.len() {
+                let CursorCommand::Advance {
+                    max_input_tokens, ..
+                } = command
+                else {
+                    unreachable!()
+                };
+                let pos = (history.len() + max_input_tokens).min(live.prompt.len());
+                *history = live.prompt[..pos].to_vec();
+                observations.push(CursorObservation::Progress { position: pos });
+                if pos == live.prompt.len() {
+                    observations.push(CursorObservation::Prefilled {
+                        reused: live.request.keep,
+                        position: pos,
+                    });
+                }
+            } else if live.generated > 0 {
+                history.push(live.output[(live.generated - 1).min(live.output.len() - 1)]);
+            }
+            if history.len() >= live.prompt.len() {
+                let token = live.output[live.generated.min(live.output.len() - 1)];
+                if live.request.eos_ids.contains(&token) {
+                    stop = Some(StopReason::Eos);
+                } else {
+                    observations.push(CursorObservation::Token(token));
+                    live.generated += 1;
+                    if live.generated == live.request.max_new_tokens as usize {
+                        stop = Some(StopReason::MaxNewTokens);
+                    }
+                }
+            }
+        }
+        let position = history.len();
+        let boundary = match stop {
+            Some(stop) => CursorBoundary::Done(CursorCompletion {
+                stop,
+                position,
+                reused: live.request.keep,
+                digest: digest(history),
+                sampling: live.request.sampling.unwrap_or(Sampling {
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 0,
+                    seed: 0,
+                }),
+                forward_steps: position,
+                completion_tokens: live.generated,
+            }),
+            None => CursorBoundary::Yield {
+                position,
+                digest: digest(history),
+            },
+        };
+        if stop.is_none() {
+            state.live.insert(id.clone(), live);
+        }
+        CursorBatch {
+            request_id: id,
+            slot,
+            observations,
+            boundary,
+        }
+    }
+}
+impl SessionBackend for TextBackend {
+    fn info(&self) -> &BackendInfo {
+        &self.capabilities.info
+    }
+    fn cursor_backend(&self) -> Option<&dyn CursorBackend> {
+        Some(self)
+    }
+    fn start(&self, _: BackendRequest) -> Result<BackendRun, String> {
+        Err("scripted cursor fixture refuses serial start".into())
+    }
+    fn is_healthy(&self) -> bool {
+        self.failure.lock().unwrap().is_none()
+    }
+    fn failure(&self) -> Option<String> {
+        self.failure.lock().unwrap().clone()
+    }
+}
+impl CursorBackend for TextBackend {
+    fn capabilities(&self) -> &CursorCapabilities {
+        &self.capabilities
+    }
+    fn operation_timeout(&self) -> Duration {
+        Duration::from_secs(2)
+    }
+    fn fail(&self, message: String) {
+        *self.failure.lock().unwrap() = Some(message);
+    }
+    fn exchange(
+        &self,
+        command: CursorCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CursorBatch, String>> + Send + '_>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            Ok(self.batch(command))
+        })
+    }
+}
+
+/// Test-only bounded trace of actual C++ operation boundaries, with no queue
+/// or scheduler. HTTP assertions use it to distinguish interleave from FIFO.
+pub struct TracedCpp {
+    pub child: Arc<CursorStdioBackend>,
+    pub trace: Mutex<Vec<(String, bool, bool)>>,
+}
+impl TracedCpp {
+    pub fn new(child: Arc<CursorStdioBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            child,
+            trace: Mutex::new(Vec::with_capacity(1024)),
+        })
+    }
+}
+impl SessionBackend for TracedCpp {
+    fn info(&self) -> &BackendInfo {
+        self.child.info()
+    }
+    fn cursor_backend(&self) -> Option<&dyn CursorBackend> {
+        Some(self)
+    }
+    fn start(&self, request: BackendRequest) -> Result<BackendRun, String> {
+        self.child.start(request)
+    }
+    fn is_healthy(&self) -> bool {
+        self.child.is_healthy()
+    }
+    fn failure(&self) -> Option<String> {
+        self.child.failure()
+    }
+}
+impl CursorBackend for TracedCpp {
+    fn capabilities(&self) -> &CursorCapabilities {
+        self.child.capabilities()
+    }
+    fn operation_timeout(&self) -> Duration {
+        self.child.operation_timeout()
+    }
+    fn fail(&self, message: String) {
+        self.child.fail(message);
+    }
+    fn exchange(
+        &self,
+        command: CursorCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CursorBatch, String>> + Send + '_>> {
+        Box::pin(async move {
+            let batch = self.child.exchange(command).await?;
+            let mut trace = self.trace.lock().unwrap();
+            assert!(trace.len() < 1024, "bounded test trace");
+            trace.push((
+                batch.request_id.clone(),
+                batch
+                    .observations
+                    .iter()
+                    .any(|o| matches!(o, CursorObservation::Token(_))),
+                matches!(batch.boundary, CursorBoundary::Done(_)),
+            ));
+            Ok(batch)
+        })
+    }
+}

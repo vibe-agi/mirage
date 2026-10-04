@@ -1,0 +1,117 @@
+//! Explicit frontend mode and pure environment parsing. Production capacity
+//! acceptance belongs here; small CPU fixtures remain valid Engine backends.
+use crate::cursor_backend::CursorTransportConfig;
+use crate::engine::SessionBackend;
+use crate::resident_scheduler::ResidentConfig;
+use std::time::{Duration, Instant};
+
+pub const RESIDENT_MIN_POSITIONS: usize = 524_288;
+pub const RESIDENT_TARGET_POSITIONS: usize = 1_048_576;
+
+#[derive(Clone, Debug)]
+pub enum CursorModeConfig {
+    Serial,
+    Resident {
+        transport: CursorTransportConfig,
+        resident: ResidentConfig,
+    },
+}
+impl CursorModeConfig {
+    pub fn from_env() -> Result<Self, String> {
+        Self::parse(|name| std::env::var(name).ok())
+    }
+
+    /// Accept an injected lookup so tests never mutate process-global settings.
+    pub fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        match get("MIRAGE_CURSOR_BACKEND").as_deref() {
+            None | Some("") | Some("0") => return Ok(Self::Serial),
+            Some("1") => {}
+            Some(_) => return Err("MIRAGE_CURSOR_BACKEND must be 0 or 1".into()),
+        }
+        if get("MIRAGE_BACKEND").as_deref() == Some("mock") {
+            return Err("MIRAGE_CURSOR_BACKEND=1 requires a schema3 executable, not mock".into());
+        }
+        let positive = |name: &str, default: usize| -> Result<usize, String> {
+            let value = match get(name) {
+                None => default,
+                Some(value) => value
+                    .parse()
+                    .map_err(|_| format!("{name} must be a positive integer"))?,
+            };
+            if value == 0 {
+                return Err(format!("{name} must be positive"));
+            }
+            Ok(value)
+        };
+        let seconds = |name: &str, default: usize| -> Result<Duration, String> {
+            let value = u64::try_from(positive(name, default)?)
+                .map_err(|_| format!("{name} overflows seconds"))?;
+            let duration = Duration::from_secs(value);
+            if Instant::now().checked_add(duration).is_none() {
+                return Err(format!("{name} exceeds the deadline range"));
+            }
+            Ok(duration)
+        };
+        let transport = CursorTransportConfig {
+            ready_timeout: seconds("MIRAGE_CURSOR_READY_S", 300)?,
+            operation_timeout: seconds("MIRAGE_CURSOR_OPERATION_S", 120)?,
+            shutdown_timeout: seconds("MIRAGE_CURSOR_SHUTDOWN_S", 5)?,
+        };
+        transport.validate()?;
+        let resident = ResidentConfig {
+            namespace: get("MIRAGE_CURSOR_NAMESPACE").unwrap_or_else(|| "default".into()),
+            quantum: positive("MIRAGE_CURSOR_QUANTUM", 256)?,
+            max_prompt_bytes: positive("MIRAGE_CURSOR_PROMPT_BYTES", 64 << 20)?,
+            queue_timeout: seconds("MIRAGE_CURSOR_QUEUE_S", 900)?,
+            request_timeout: seconds("MIRAGE_CURSOR_REQUEST_S", 7200)?,
+            cancel_timeout: seconds("MIRAGE_CURSOR_CANCEL_S", 150)?,
+        };
+        if resident.namespace.is_empty() || resident.namespace.len() > 128 {
+            return Err("MIRAGE_CURSOR_NAMESPACE must contain 1..128 UTF-8 bytes".into());
+        }
+        if resident.quantum > crate::cursor_protocol::MAX_ADVANCE_TOKENS {
+            return Err("MIRAGE_CURSOR_QUANTUM exceeds 32768".into());
+        }
+        if resident.request_timeout < resident.queue_timeout {
+            return Err("MIRAGE_CURSOR_REQUEST_S must be at least MIRAGE_CURSOR_QUEUE_S".into());
+        }
+        if resident.cancel_timeout <= transport.operation_timeout {
+            return Err("MIRAGE_CURSOR_CANCEL_S must exceed MIRAGE_CURSOR_OPERATION_S".into());
+        }
+        Ok(Self::Resident {
+            transport,
+            resident,
+        })
+    }
+
+    /// Enforce explicit mode and actual per-slot production capacity. Readiness
+    /// does not demonstrate a filled million-token history or performance.
+    pub fn validate_backend(&self, backend: &dyn SessionBackend) -> Result<(), String> {
+        match self {
+            Self::Serial if backend.cursor_backend().is_some() => {
+                Err("serial mode refuses a cursor backend; set MIRAGE_CURSOR_BACKEND=1".into())
+            }
+            Self::Serial => Ok(()),
+            Self::Resident { resident, .. } => {
+                let cursor = backend
+                    .cursor_backend()
+                    .ok_or("resident mode requires negotiated schema3 cursor capabilities")?;
+                let caps = cursor.capabilities();
+                if caps.info.slots.is_empty()
+                    || caps.info.slots.iter().any(|capacity| {
+                        *capacity < RESIDENT_MIN_POSITIONS || *capacity != caps.info.slots[0]
+                    })
+                    || backend.info().slots != caps.info.slots
+                {
+                    return Err(format!(
+                        "resident serving requires equal actual slots of at least {RESIDENT_MIN_POSITIONS} positions each (target {RESIDENT_TARGET_POSITIONS})"
+                    ));
+                }
+                if resident.quantum > caps.max_advance_tokens {
+                    return Err("MIRAGE_CURSOR_QUANTUM exceeds negotiated maximum".into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
