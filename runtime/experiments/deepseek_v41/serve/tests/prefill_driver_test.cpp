@@ -663,7 +663,9 @@ class ToyModel final : public sv::ModelPort {
     ffn_layer_ = -1;
     pending_ = true;
   }
-  void synchronize() override { pending_ = false; }
+  std::size_t synchronizations{};
+  std::function<void()> sync_observer;
+  void synchronize() override { ++synchronizations; if (sync_observer) sync_observer(); pending_ = false; }
   [[nodiscard]] std::uint64_t position() const override { return state.position; }
   void set_position(std::uint64_t position) override {
     check(position >= state.position && position <= shape_.max_positions, "set_position differs");
@@ -1353,12 +1355,14 @@ void test_abort(World& world) {
       Failing failing(model.checkpoints);
       sv::CheckpointPort& port = rank == 1 ? static_cast<sv::CheckpointPort&>(failing) : model.checkpoints;
       sv::PrefillDriver driver(config_for(item, shape), model, model.store, collective, port, 4096, 16);
+      model.sync_observer = [&] { check(!driver.binding_ready(), "incomplete prefill cannot bind"); };
       const auto prompt = sv::synthetic_tokens(3, item.tokens, 1000);
       try {
         driver.run({0, item.tokens, true, item.checkpoints}, prompt);
       } catch (const std::exception&) {
         threw[rank] = true;
       }
+      check(!driver.binding_ready(), "failed prefill cannot bind");
       discarded[rank] = rank == 1 ? failing.discarded : model.checkpoints.discards > 0;
       aborts[rank] = collective.aborts;
       live[rank] = model.store.live();
@@ -1658,7 +1662,10 @@ void test_spans(World& world) {
     config.max_positions = shape.max_positions;
     sv::PrefillDriver driver(config, model, model.store, collective, model.checkpoints, shape.max_positions, 64);
     const auto all = sv::synthetic_tokens(5, 16, 1000);
+    check(driver.binding_ready(), "new driver binding ready");
+    model.sync_observer = [&] { check(!driver.binding_ready(), "binding during incomplete work"); };
     const auto result = driver.run_span({0, 8, true}, std::span<const std::int64_t>(all).first(8));
+    check(!driver.binding_ready(), "pending verify cannot bind");
     const auto attempt = [&](auto&& call) {
       try {
         call();
@@ -1670,8 +1677,17 @@ void test_spans(World& world) {
     else ++refused[rank];
     attempt([&] { static_cast<void>(driver.run_span({8, 1, false}, std::span<const std::int64_t>(all).subspan(8, 1))); });
     attempt([&] { static_cast<void>(driver.run({8, 2, false, {}}, std::span<const std::int64_t>(all).subspan(8, 2))); });
+    const auto before_sync = model.synchronizations;
     driver.rollback_span(1);
+    check(model.synchronizations > before_sync, "rollback must complete external work before returning");
     check(model.state.position == 1, "rollback position");
+    check(driver.binding_ready(), "completed rollback binding ready");
+    static_cast<void>(driver.run_span({1, 2, true}, std::span<const std::int64_t>(all).subspan(1, 2)));
+    model.sync_observer = [] { throw std::runtime_error("injected rollback completion failure"); };
+    bool sync_failed = false;
+    try { driver.rollback_span(1); } catch (const std::exception&) { sync_failed = true; }
+    check(sync_failed && !driver.binding_ready(), "failed rollback cannot bind");
+    model.sync_observer = {};
   });
   expect(refused[0] == 3 && refused[1] == 3, "verify misuse was not refused");
   std::printf("  spans: %zu span cases, verify rollbacks checked %llu (%llu past row 0), verify spans with invalid "

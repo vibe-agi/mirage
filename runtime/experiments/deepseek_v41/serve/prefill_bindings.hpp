@@ -106,6 +106,9 @@ class PrefillSession final {
   // commit(accepted) (1 <= accepted <= usable_rows) before anything else.
   SpanResult span(std::span<const std::int64_t> tokens, bool verify);
   void commit(std::size_t accepted);
+  // Completed external work is required; this never drains or rolls back.
+  void bind_state(std::size_t slot, std::uint64_t expected_generation);
+  [[nodiscard]] bool binding_ready() const noexcept;
   // The serve route log's per-layer prefill routes (PrefillDriver::set_route_observer).
   void set_route_observer(PrefillDriver::RouteObserver observer);
 

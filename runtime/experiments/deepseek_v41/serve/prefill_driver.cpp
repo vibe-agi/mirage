@@ -92,6 +92,7 @@ PrefillResult PrefillDriver::run(const PrefillRequest& request, std::span<const 
 }
 
 PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const std::int64_t> tokens) {
+  check(binding_ready(), "prefill transaction is incomplete or failed");
   const auto& shape = plan.config;
   check(shape.layers == config_.layers && shape.super_chunk_rows <= config_.super_chunk_rows &&
             shape.sub_chunk_rows <= config_.sub_chunk_rows && shape.experts == config_.experts &&
@@ -105,6 +106,7 @@ PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const st
     check(error.empty(), "invalid plan: " + error);
   }
   const auto started = std::chrono::steady_clock::now();
+  running_ = true;
   PrefillResult result{};
   live_layers_.clear();
   if (trace_) {
@@ -169,15 +171,18 @@ PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const st
           break;
       }
     }
+    model_.synchronize();
     if (!positioned) model_.set_position(plan.end);
     result.position = model_.position();
     check(result.position == plan.position + plan.tokens, "the session position after the prefill differs");
   } catch (...) {
+    failed_ = true;
     checkpoints_.discard();
     release_live_layers();
     collective_.abort();
     throw;
   }
+  running_ = false;
   result.milliseconds =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   return result;
@@ -297,6 +302,7 @@ void PrefillDriver::speculate_next(const PrefillPlan& plan, const Step& step, Pr
 // ---- small-span mode ---------------------------------------------------------
 
 SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const std::int64_t> tokens) {
+  check(binding_ready(), "span transaction is incomplete or failed");
   const std::size_t w = request.rows;
   check(w >= 1 && w <= max_span_rows && tokens.size() == w, "span rows differ");
   check(model_.position() == request.position && request.position + w <= config_.max_positions,
@@ -306,6 +312,7 @@ SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const s
   const RowInterval rows{request.position, request.position + w};
   const AttentionSpan span{request.position, request.position, request.position, request.position + w};
   check(!span_verify_, "a verify span was not rolled back (rollback_span is mandatory)");
+  running_ = true;
   span_position_ = request.position;
   span_rows_ = w;
   span_usable_ = 0;
@@ -342,6 +349,7 @@ SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const s
     const auto head = model_.span_head(rows, valid, collective_);
     if (trace_) book(config_.layers, TracePhase::decode, start);
     release_sets(0);
+    model_.synchronize();
     model_.set_position(request.position + w);
     check(head.usable_rows >= 1 && head.usable_rows <= valid && head.logits.data != nullptr,
           "the span head's usable rows differ");
@@ -353,6 +361,7 @@ SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const s
     result.logits = head.logits;
     result.row_stride_bytes = head.row_stride_bytes;
   } catch (...) {
+    failed_ = true;
     try {
       model_.synchronize();
     } catch (...) {
@@ -369,6 +378,7 @@ SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const s
     collective_.abort();
     throw;
   }
+  running_ = false;
   result.milliseconds = since(started);
   return result;
 }
@@ -483,8 +493,15 @@ void PrefillDriver::rollback_span(std::size_t accepted) {
   check(span_verify_ && span_rows_ != 0, "rollback without a verify span");
   check(accepted >= 1 && accepted <= span_usable_, "accepted rows exceed the span's usable rows");
   check(model_.position() == span_position_ + span_rows_, "the session moved since the verify span");
-  model_.rollback_verify(accepted);
-  model_.set_position(span_position_ + accepted);
+  try {
+    model_.rollback_verify(accepted);
+    model_.synchronize();
+    model_.set_position(span_position_ + accepted);
+  } catch (...) {
+    failed_ = true;
+    collective_.abort();
+    throw;
+  }
   span_verify_ = false;
   span_rows_ = span_usable_ = 0;
 }

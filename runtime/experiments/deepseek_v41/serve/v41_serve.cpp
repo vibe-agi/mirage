@@ -60,6 +60,8 @@
 #include "loopback_collective.hpp"
 #include "memory_guard.hpp"
 #include "prefill_bindings.hpp"
+#include "resident_session.hpp"
+#include "resident_gate.hpp"
 #include "session_replica.hpp"
 #include "sha256.hpp"
 #include "spmd_collective.hpp"
@@ -910,7 +912,8 @@ struct Rank final {
 
 std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest,
                                     std::shared_ptr<Context> context,
-                                    const Collectives& collectives) {
+                                    const Collectives& collectives, bool serving = false) {
+  const auto bank_config = serving ? prefill::resident_config(manifest) : model::ConversationStateConfig{};
   auto result = std::make_unique<Rank>();
   result->rank = rank;
   result->context = context;
@@ -996,7 +999,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   result->runtime = model::activate_model_package(
       manifest, result->registry, result->platform, &factory,
       device_resident ? &resident_factory : nullptr,
-      facts.artifacts ? &artifact_factory : nullptr);
+      facts.artifacts ? &artifact_factory : nullptr, bank_config);
   require(result->pool != nullptr && result->store != nullptr,
           "V4.1 routed Expert pool was not activated");
   // Each layer's shared expert (replicated, no collectives, independent of the
@@ -1238,7 +1241,7 @@ class SessionPort final : public v4st::SessionPort {
 
 // Context-wide fences: the prefill stream and the ModelRuntime's stream are
 // both ordered around every checkpoint copy.
-v4st::DeviceOps state_ops() {
+v4st::DeviceOps state_ops(std::uint64_t* copied_bytes = nullptr) {
   v4st::DeviceOps ops;
   ops.allocate = [](std::size_t bytes) {
     const auto size = std::max<std::size_t>(bytes, 256);
@@ -1248,7 +1251,8 @@ v4st::DeviceOps state_ops() {
     return reinterpret_cast<void*>(pointer);
   };
   ops.release = [](void* pointer) { static_cast<void>(cuMemFree(reinterpret_cast<CUdeviceptr>(pointer))); };
-  ops.copy = [](void* to, const void* from, std::size_t bytes) {
+  ops.copy = [copied_bytes](void* to, const void* from, std::size_t bytes) {
+    if (copied_bytes) *copied_bytes += bytes;
     cuda(cuMemcpyDtoDAsync(reinterpret_cast<CUdeviceptr>(to), reinterpret_cast<CUdeviceptr>(from),
                            bytes, nullptr),
          "session-state copy failed");
@@ -1637,22 +1641,51 @@ void warm_up_session(tp2::SessionReplica<v4st::SessionStates>& replica) {
 // the step count (the close proof). A failure runs `fail` while the session
 // still exists: its teardown could otherwise wait on the lost peer.
 std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::PrefillGateInputs& inputs,
-                          tp2::MemoryGuard* guard, const Fail& fail) {
+                          tp2::MemoryGuard* guard, const Fail& fail, bool resident_gate = false) {
   rank.context->bind();
   auto session = rank.runtime->open_session();
   const auto logits = session.output(1);
   require(session.input_count() == 1 && session.output_count() == 3 && logits.rank == 2 &&
               static_cast<std::size_t>(logits.shape[1]) == vocab,
           "V4.1 session service ports differ");
-  SessionPort port(session);
-  v4st::SessionStates states(port, state_ops(), state_config());
+  const bool resident = session.conversation_state_count() != 0;
+  std::unique_ptr<prefill::ResidentSessionPort> resident_port;
+  std::unique_ptr<SessionPort> legacy_port;
+  if (resident) resident_port = std::make_unique<prefill::ResidentSessionPort>(session);
+  else legacy_port = std::make_unique<SessionPort>(session);
+  auto config = state_config();
+  if (resident) {
+    require(session.snapshot().max_positions==524288 || session.snapshot().max_positions==1048576,
+            "resident serving requires a real 512K or 1M Plan");
+    static_cast<void>(prefill::admit_resident_checkpoints(
+        resident_port->states(0), session.snapshot().max_positions, resident_port->count(), config,
+        prefill::resident_budget_term(inputs.activation_manifest, "checkpoints")));
+  }
+  std::uint64_t copied_bytes = 0, binds = 0, bind_copy_bytes = 0;
+  v4st::SessionPort& port = resident ? static_cast<v4st::SessionPort&>(*resident_port) : *legacy_port;
+  v4st::SessionStates states(port, state_ops(&copied_bytes), config, resident_port.get());
   prefill::PrefillSession prefill(inputs, session, states);
+  if (resident) resident_port->set_binder([&](std::size_t slot, std::uint64_t generation) {
+    const auto before = copied_bytes;
+    try { prefill.bind_state(slot, generation); }
+    catch (...) { fail("resident binding failed: " + describe(std::current_exception())); throw; }
+    bind_copy_bytes += copied_bytes-before;
+    ++binds;
+    v4st::ensure(copied_bytes==before, "ordinary resident binding copied history");
+  });
   v4s::TokenSampler sampler(nullptr, nullptr, v4s::full_logits_layout);
   std::vector<prefill::CheckpointTarget> targets;
-  RequestStats stats(rank);
+  std::unique_ptr<RequestStats> stats;
+  if (!resident) stats = std::make_unique<RequestStats>(rank);
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
                              rank.route_log.get());
-  hooks.extension = [&stats](const tp2::Command& command) { stats.follow(command); };
+  if (resident) {
+    hooks.state_snapshot = [&](std::size_t slot) {
+      const auto value = resident_port->snapshot(slot);
+      return tp2::ReplicaStateSnapshot{value.generation, value.position, value.max_positions};
+    };
+    hooks.verify = {}; hooks.commit = {}; hooks.max_verify_rows = 0;
+  } else hooks.extension = [&stats](const tp2::Command& command) { stats->follow(command); };
   tp2::SessionReplica<v4st::SessionStates> replica(states, rank.rank == 0 ? link : nullptr,
                                                    std::move(hooks));
   replica.describe(std::cerr);
@@ -1664,8 +1697,47 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     const auto speculation = speculation_from_environment();
     require(!speculation.enabled || replica.can_speculate(),
             "MIRAGE_V41_SPECULATE=1 needs the verify path (this build has none)");
-    if (rank.rank == 1) return replica.follow(*link, guard);
+    if (rank.rank == 1) {
+      const auto proof = replica.follow(*link, guard);
+      if (resident_gate) {
+        const auto memory = rank.runtime->state_bank_memory();
+        std::cerr << "v41_resident_gate_memory rank=1 diagnostics=aggregate bank_bytes=" << memory.total_bytes
+                  << " checkpoint_bytes=" << states.reserved_bytes() << " binds=" << binds
+                  << " bind_history_copy_bytes=" << bind_copy_bytes << std::endl;
+        for (std::size_t slot=0; slot<resident_port->count(); ++slot) {
+          const auto snapshot = resident_port->snapshot(slot);
+          std::cerr << "v41_resident_gate_snapshot rank=1 slot=" << slot << " generation=" << snapshot.generation
+                    << " position=" << snapshot.position << " capacity=" << snapshot.max_positions << std::endl;
+        }
+        std::cerr << "v41_resident_gate_close rank=1 proof=" << proof << std::endl;
+      }
+      return proof;
+    }
+    replica.negotiate();
     warm_up_session(replica);
+    if (resident_gate) {
+      require(resident && resident_port->count()>=2, "resident gate requires two or four states");
+      prefill::run_resident_gate(replica, vocab, guard, std::cerr);
+      const auto memory = rank.runtime->state_bank_memory();
+      std::cerr << "v41_resident_gate_memory rank=0 diagnostics=aggregate bank_bytes=" << memory.total_bytes
+                << " checkpoint_bytes=" << states.reserved_bytes()
+                << " binds=" << binds << " bind_history_copy_bytes=" << bind_copy_bytes << std::endl;
+      for (std::size_t slot=0; slot<resident_port->count(); ++slot) {
+        const auto snapshot = resident_port->snapshot(slot);
+        std::cerr << "v41_resident_gate_snapshot rank=0 slot=" << slot << " generation=" << snapshot.generation
+                  << " position=" << snapshot.position << " capacity=" << snapshot.max_positions << std::endl;
+      }
+      const auto proof = replica.steps();
+      replica.close();
+      std::cerr << "v41_resident_gate_close rank=0 proof=" << proof << std::endl;
+      return proof;
+    }
+    std::function<void(std::string_view)> begin_stats;
+    std::function<std::string(std::string_view)> end_stats;
+    if (stats) {
+      begin_stats = [&](std::string_view) { stats->begin(replica); };
+      end_stats = [&](std::string_view id) { return stats->end(replica, id); };
+    } else std::cerr << "V4.1 resident diagnostics=aggregate request_stats=off" << std::endl;
     const auto steps = tp2::serve_leader(
         replica, model_id, vocab,
         [&replica, &prefill, &speculation](std::ostream& log, const std::vector<std::uint64_t>& positions) {
@@ -1679,8 +1751,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
             log << " spec_k=" << speculation.draft.k << " spec_nmin=" << speculation.draft.nmin;
           log << std::endl;
         },
-        std::cin, std::cout, std::cerr, guard, [&](std::string_view) { stats.begin(replica); },
-        [&](std::string_view id) { return stats.end(replica, id); }, speculation);
+        std::cin, std::cout, std::cerr, guard, begin_stats, end_stats, speculation);
     replica.close();
     if (replica.verifies())
       std::cerr << "V4.1 speculation: verifies=" << replica.verifies() << " rows=" << replica.verify_rows()
@@ -1747,6 +1818,7 @@ struct Arguments final {
   fs::path activation;
   bool serve{};
   bool prefill_gate{};
+  bool resident_gate{};
   std::size_t new_tokens{};
   fs::path output;
   std::vector<std::int64_t> prompt;
@@ -1791,9 +1863,14 @@ Arguments parse(int argc, char** argv) {
   require(args.size() >= 2,
           "usage: ACTIVATION (--generate N OUTPUT_DIR TOKEN... | --serve-session | --prefill-gate)");
   result.activation = fs::path(std::string(args[0]));
-  if (args[1] == "--serve-session" || args[1] == "--prefill-gate") {
+  if (args[1] == "--serve-session" || args[1] == "--prefill-gate" || args[1] == "--resident-gate") {
     require(args.size() == 2, std::string(args[1]) + " takes no further arguments");
-    (args[1] == "--serve-session" ? result.serve : result.prefill_gate) = true;
+    result.serve = args[1] == "--serve-session";
+    result.prefill_gate = args[1] == "--prefill-gate";
+    result.resident_gate = args[1] == "--resident-gate";
+    if (result.resident_gate) require(prefill::resident_state_count()>=2, "resident gate requires two or four states");
+    if ((result.serve || result.resident_gate) && prefill::resident_state_count())
+      require(setenv("MIRAGE_V4_SAMPLER_EAGER", "1", 1)==0, "cannot select eager resident sampler");
     return result;
   }
   require(args[1] == "--generate" && args.size() >= 5,
@@ -1873,20 +1950,20 @@ int run_cluster(const Arguments& args) {
   };
   const Collectives hooks{&collective, &Collective::reduce_bf16, &Collective::reduce_fp32,
                           &Collective::gather_fp32};
-  auto runtime = activate_rank(rank, args.activation, context, hooks);
+  auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate);
   const auto inputs =
       binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
   std::uint64_t proof{};
   try {
     if (args.prefill_gate) {
       proof = run_prefill_gate(*runtime, inputs);
-    } else if (args.serve) {
+    } else if (args.serve || args.resident_gate) {
       // Memory Rule H4 on this host: either host can refuse or cancel; every rank independently aborts.
       tp2::MemoryGuard guard(tp2::MemoryGuard::limits_from_environment(),
                              "V4.1 TP2 rank " + std::to_string(rank), std::cerr);
       std::unique_ptr<tp2::SessionLink> link =
           std::make_unique<tp2::SessionLink>(*args.cluster, rank);
-      proof = run_session(*runtime, link.get(), inputs, &guard, fail);
+      proof = run_session(*runtime, link.get(), inputs, &guard, fail, args.resident_gate);
     } else {
       const auto result = run_generation(*runtime, args.prompt, args.new_tokens, generate_passes());
       report_generation(*runtime, result,
@@ -1929,7 +2006,7 @@ int run_loopback(const Arguments& args) {
                    &tp2::LoopbackCollective::all_reduce_fp32,
                    &tp2::LoopbackCollective::all_gather_fp32};
     ranks[rank] = activate_rank(rank, rank == 0 ? args.activation : *args.loopback, context,
-                                hooks[rank]);
+                                hooks[rank], args.serve || args.resident_gate);
   }
   tp2::LoopbackLink link;
   std::array<std::string, 2> errors;
@@ -1937,7 +2014,7 @@ int run_loopback(const Arguments& args) {
   std::array<std::optional<GenerateResult>, 2> results;
   // Both ranks share this host: one Memory Rule H4 guard (rank 0 serves).
   std::optional<tp2::MemoryGuard> guard;
-  if (args.serve)
+  if (args.serve || args.resident_gate)
     guard.emplace(tp2::MemoryGuard::limits_from_environment(), "V4.1 TP2 loopback", std::cerr);
   // A failed rank thread ends the process (the other rank may be idle or
   // waiting for it).
@@ -1958,9 +2035,9 @@ int run_loopback(const Arguments& args) {
           tp2::LoopbackCollective::capacity_words, rank == 0 ? args.activation : *args.loopback);
       if (args.prefill_gate) {
         proofs[rank] = run_prefill_gate(*ranks[rank], inputs);
-      } else if (args.serve) {
+      } else if (args.serve || args.resident_gate) {
         proofs[rank] = run_session(*ranks[rank], &link.end(rank), inputs,
-                                   guard ? &*guard : nullptr, fail);
+                                   guard ? &*guard : nullptr, fail, args.resident_gate);
       } else {
         results[rank] = run_generation(*ranks[rank], args.prompt, args.new_tokens,
                                        generate_passes());

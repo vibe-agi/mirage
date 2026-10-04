@@ -1,4 +1,5 @@
 #include "prefill_bindings.hpp"
+#include "prefill_state_binding.hpp"
 
 #include "prefill_checkpoints.hpp"
 #include "v41_session_state.hpp"
@@ -246,6 +247,15 @@ class V41Model final : public ModelPort {
         attention_module_, views.resident("resident.norm.weight", hidden * 2),
         views.resident("resident.head.weight.rank" + std::to_string(rank_), vocab_half * hidden * 2), rank_,
         stream_);
+  }
+
+  void publish_state(const PrefillStateBinding& record) noexcept {
+    for(std::size_t layer=0;layer<attention_.size();++layer) {
+      auto& a=attention_[layer]; const auto& r=record.layers[layer];
+      a.window=r.window; a.kv_cache=r.kv_cache; a.index_cache=r.index_cache;
+      a.kv_tail=r.kv_tail; a.score_tail=r.score_tail; a.capacity=r.capacity;
+    }
+    token_cache_=record.token_cache;
   }
 
   ~V41Model() override {
@@ -1239,7 +1249,24 @@ struct PrefillSession::Impl final {
         store(*checked_pool(inputs), MIRAGE_V41_PREFILL_EXPERTS, span_sets(*checked_pool(inputs))),
         checkpoints(states, config.layers),
         driver(config, port, store, collective, checkpoints, config.super_chunk_rows, max_run_checkpoints),
-        rank(inputs.rank) {
+        rank(inputs.rank), session(session), states(states) {
+    // Startup only. No callback is installed yet, so bind native handles
+    // directly while gathering all immutable records, then restore slot zero.
+    bindings.reserve(session.conversation_state_count());
+    for(std::size_t slot=0;slot<session.conversation_state_count();++slot) {
+      session.bind_state(session.conversation_state(slot).handle);
+      std::vector<v4st::StateView> views;
+      for(std::size_t i=0;i<session.state_count();++i) {
+        const auto view=session.state(i);
+        check(view.rank>=1 && view.shape[0]>0,"resident prefill state rank invalid");
+        views.push_back({session.state_id(i),view.device,view.bytes,static_cast<std::size_t>(view.shape[0])});
+      }
+      bindings.push_back(make_prefill_state_binding(views,session.snapshot().max_positions));
+    }
+    if(!bindings.empty()) {
+      session.bind_state(session.conversation_state(0).handle);
+      port.publish_state(bindings[0]);
+    }
     // Lever 1 (MIRAGE_V41_PREFILL_OVERLAP=1): Experts in arrival order; off by
     // default until measured (same bits either way).
     driver.set_overlap(environment_switch("MIRAGE_V41_PREFILL_OVERLAP"));
@@ -1272,6 +1299,10 @@ struct PrefillSession::Impl final {
   PrefillDriver driver;
   std::uint32_t rank;
   std::unique_ptr<PrefillTrace> trace;
+  model::ModelSession& session;
+  v4st::SessionStates& states;
+  std::vector<PrefillStateBinding> bindings;
+  bool external_failed{}, external_busy{};
 };
 
 PrefillSession::PrefillSession(const PrefillGateInputs& inputs, model::ModelSession& session,
@@ -1283,12 +1314,20 @@ PrefillSession::~PrefillSession() = default;
 PrefillResult PrefillSession::run(std::span<const std::int64_t> tokens,
                                   std::span<const CheckpointTarget> checkpoints) {
   check(!tokens.empty() && tokens.size() <= impl_->config.super_chunk_rows, "prefill run size differs");
-  // The decode steps before this run are on the ModelRuntime's stream.
-  cu(cuCtxSynchronize(), "decode work before the prefill failed");
-  const PrefillRequest request{impl_->port.position(), tokens.size(), false, checkpoints};
-  const auto result = impl_->driver.run(request, tokens);
-  if (impl_->trace) impl_->trace->print(std::cerr, impl_->rank, tokens.size(), result.milliseconds);
-  return result;
+  check(binding_ready(), "prefill binding is not ready");
+  impl_->external_busy = true;
+  try {
+    // The decode steps before this run are on the ModelRuntime's stream.
+    cu(cuCtxSynchronize(), "decode work before the prefill failed");
+    const PrefillRequest request{impl_->port.position(), tokens.size(), false, checkpoints};
+    const auto result = impl_->driver.run(request, tokens);
+    if (impl_->trace) impl_->trace->print(std::cerr, impl_->rank, tokens.size(), result.milliseconds);
+    impl_->external_busy = false;
+    return result;
+  } catch (...) {
+    impl_->external_failed = true;
+    throw;
+  }
 }
 
 std::uint64_t PrefillSession::max_tokens() const noexcept { return impl_->config.super_chunk_rows; }
@@ -1304,12 +1343,38 @@ std::string PrefillSession::spec_fault() const {
 
 SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verify) {
   check(!tokens.empty() && tokens.size() <= max_span_rows, "span size differs");
-  // The decode steps before this span are on the ModelRuntime's stream.
-  cu(cuCtxSynchronize(), "decode work before the span failed");
-  return impl_->driver.run_span(SpanRequest{impl_->port.position(), tokens.size(), verify}, tokens);
+  check(binding_ready(), "prefill binding is not ready");
+  impl_->external_busy = true;
+  try {
+    // The decode steps before this span are on the ModelRuntime's stream.
+    cu(cuCtxSynchronize(), "decode work before the span failed");
+    const auto result = impl_->driver.run_span(SpanRequest{impl_->port.position(), tokens.size(), verify}, tokens);
+    impl_->external_busy = false;
+    return result;
+  } catch (...) {
+    impl_->external_failed = true;
+    throw;
+  }
 }
 
 void PrefillSession::commit(std::size_t accepted) { impl_->driver.rollback_span(accepted); }
+
+bool PrefillSession::binding_ready() const noexcept {
+  return !impl_->external_failed && !impl_->external_busy && impl_->driver.binding_ready() &&
+         impl_->states.open_checkpoints()==0 && !impl_->session.snapshot().poisoned;
+}
+
+void PrefillSession::bind_state(std::size_t slot, std::uint64_t expected_generation) {
+  v4st::ensure(binding_ready(), "cannot bind unfinished or failed prefill");
+  v4st::ensure(slot<impl_->bindings.size(), "prefill resident slot invalid");
+  v4st::ensure(impl_->session.active_state()==impl_->session.conversation_state(impl_->states.active()).handle,
+        "native state changed outside prefill binding");
+  const auto handle=impl_->session.conversation_state(slot).handle;
+  v4st::ensure(handle.generation==expected_generation, "prefill resident generation stale");
+  const auto& record=impl_->bindings[slot];
+  impl_->session.bind_state(handle);
+  impl_->port.publish_state(record); // Fixed size, no allocation, no CUDA, no throw.
+}
 
 void PrefillSession::set_route_observer(PrefillDriver::RouteObserver observer) {
   impl_->driver.set_route_observer(std::move(observer));

@@ -902,6 +902,7 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
                                          replica.states().exact_rollback(),
                                          replica.max_run_tokens()};
   if (guard) info.watch_request = [guard](std::atomic_bool* cancel) { guard->watch(cancel); };
+  info.fatal_model_errors = bool(replica.hooks().state_snapshot);
   info.request_begin = std::move(request_begin);
   info.request_stats = std::move(request_stats);
   // The loop's flags die with it (also on an exception): the guard lets go first.

@@ -437,6 +437,7 @@ class PrefillDriver final {
   // keep rows < accepted (1 <= accepted <= the span's usable rows); position
   // p0 + accepted. Nothing else may run on the session in between.
   void rollback_span(std::size_t accepted);
+  [[nodiscard]] bool binding_ready() const noexcept { return !running_ && !failed_ && !span_verify_; }
   // M2 phase timing (nullptr: off, the default). The trace must outlive the runs.
   void set_trace(PrefillTrace* trace) noexcept { trace_ = trace; }
   // Lever 1 (MIRAGE_V41_PREFILL_OVERLAP in the bindings): Experts in arrival
@@ -495,6 +496,7 @@ class PrefillDriver final {
   std::uint64_t span_position_{};
   std::size_t span_rows_{}, span_usable_{};
   bool span_verify_{};
+  bool running_{}, failed_{};
   SpecFault spec_fault_{SpecFault::row0};
   std::size_t spec_fault_cap_{spec_fault_unlimited};
   std::size_t span_budget_{}, span_extra_required_{}, span_cap_misses_{};

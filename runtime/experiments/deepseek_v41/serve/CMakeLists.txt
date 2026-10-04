@@ -47,3 +47,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/v41_session_state_test.cpp)
   target_compile_options(mirage_deepseek_v41_session_state_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME mirage_deepseek_v41_session_state_test COMMAND mirage_deepseek_v41_session_state_test)
 endif()
+
+add_executable(mirage_deepseek_v41_resident_binding_test resident_binding_test.cpp)
+target_link_libraries(mirage_deepseek_v41_resident_binding_test PRIVATE mirage_model_runtime_candidate mirage_deepseek_v41_prefill_driver nlohmann_json::nlohmann_json mirage_tp2_serving)
+target_compile_options(mirage_deepseek_v41_resident_binding_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_resident_binding_test COMMAND mirage_deepseek_v41_resident_binding_test)

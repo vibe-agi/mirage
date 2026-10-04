@@ -1502,6 +1502,39 @@ void resident_command_rejections() {
   }
 }
 
+// A transient actual-post mismatch must escape the serving boundary before
+// it tries recovery or publishes a successful request terminal.
+void resident_stdio_fatal_post() {
+  for (const bool admission_only : {false, true}) {
+    ToyModel model; ToyStates states{model}; bank_size(states, 2);
+    auto h = bank_hooks(model, states);
+    bool bad_once = false;
+    const auto snapshot = h.state_snapshot;
+    h.state_snapshot = [&](std::size_t slot) {
+      auto value = snapshot(slot);
+      if (bad_once) { ++value.position; bad_once = false; }
+      return value;
+    };
+    h.step = [&](std::int64_t token, bool want) {
+      const auto result = model.step(token, want); bad_once = true; return result;
+    };
+    Replica head(states, nullptr, std::move(h)); head.negotiate();
+    std::istringstream input(std::string(R"({"schema_version":2,"op":"generate","request_id":"fatal","slot":0,"keep":0,"keep_digest":"cbf29ce484222325","append":[)") +
+                             (admission_only ? "50001" : "7") + R"(],"max_new_tokens":1,"eos_ids":[49999]})" + "\n");
+    std::ostringstream output, log;
+    bool escaped = false;
+    try { tp2::serve_leader(head, "test", 50000, {}, input, output, log); }
+    catch (const std::runtime_error&) { escaped = true; }
+    check(escaped != admission_only && states.mutations == 0,
+          "resident stdio post failure escapes without recovery; admission refusal stays local");
+    check(output.str().find("\"event\":\"done\"") == std::string::npos &&
+              output.str().find("\"event\":\"token\"") == std::string::npos,
+          "resident stdio failure publishes no successful terminal or token");
+    if (admission_only) check(output.str().find("\"event\":\"error\"") != std::string::npos,
+                              "resident admission refusal reported");
+  }
+}
+
 void resident_model_checks() {
   for (const std::string fault : {"send_model", "post_mutation", "throw"}) {
     ToyModel model; ToyStates states{model}; bank_size(states, 2);
@@ -1586,6 +1619,7 @@ int main(int argc, char** argv) {
   resident_command_rejections();
   resident_output_and_post_checks();
   resident_model_checks();
+  resident_stdio_fatal_post();
   resident_bank_roundtrip();
   bounded_reassembly();
   bounded_reassembly_allocation();

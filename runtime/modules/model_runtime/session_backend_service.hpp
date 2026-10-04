@@ -277,6 +277,9 @@ struct SessionBackendInfo final {
   // Neither may throw; a failed request (`error`) carries no statistics.
   std::function<void(std::string_view request_id)> request_begin{};
   std::function<std::string(std::string_view request_id)> request_stats{};
+  // Ordered replicas cannot recover from a protocol/model failure locally.
+  // Non-mutating RequestRejected admission refusals remain request errors.
+  bool fatal_model_errors{false};
 };
 
 // Serve protocol v2 on `input`/`output`. Requests run strictly in order on

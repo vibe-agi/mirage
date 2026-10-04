@@ -661,6 +661,7 @@ void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
         error["message"] = failure.what();
         write(error);
       } catch (const std::exception& failure) {
+        if (info.fatal_model_errors) throw;
         // Actual model failures leave state unknown: recover an empty slot.
         if (pending.command.slot < engine.slot_count()) engine.recover(pending.command.slot);
         auto error = event("error");
