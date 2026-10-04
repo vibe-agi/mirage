@@ -166,6 +166,7 @@ impl Handle {
             active: HashMap::new(),
             groups: VecDeque::new(),
             waiting_groups: VecDeque::new(),
+            begins_since_dispatch: 0,
             stats: EngineStats::default(),
             tick: 0,
             unique: 0,
@@ -348,6 +349,7 @@ struct Actor {
     active: HashMap<String, Active>,
     groups: VecDeque<(Group, VecDeque<String>)>,
     waiting_groups: VecDeque<Group>,
+    begins_since_dispatch: usize,
     stats: EngineStats,
     tick: u64,
     unique: u64,
@@ -644,27 +646,47 @@ impl Actor {
         }
         None
     }
-    fn dispatch(&mut self) -> Option<CursorCommand> {
-        // Cancellation gets a finite bound (at most the admitted count) and
-        // never waits for a receiver to drain its data queue.
-        if let Some((id, _)) = self
-            .active
-            .iter()
-            .filter(|(_, a)| a.accepted && a.cancel.is_some())
-            .min_by_key(|(_, a)| a.cancel.as_ref().unwrap().0)
-        {
-            return Some(CursorCommand::Cancel {
-                request_id: id.clone(),
-            });
+    fn next_command(&mut self) -> Option<CursorCommand> {
+        // Bound admission interference across *replenishing* arrivals, not
+        // just the currently admitted population. A refused begin consumes
+        // this budget too. Cancellation shares normal group/request turns.
+        if self.begins_since_dispatch < self.slots.len() {
+            if let Some(command) = self.admit() {
+                self.begins_since_dispatch += 1;
+                return Some(command);
+            }
         }
+        if let Some(command) = self.dispatch() {
+            self.begins_since_dispatch = 0;
+            return Some(command);
+        }
+        // No active turn is waiting: admission may continue even if earlier
+        // refusals exhausted the budget while the lane was otherwise idle.
+        self.begins_since_dispatch = 0;
+        let command = self.admit()?;
+        self.begins_since_dispatch = 1;
+        Some(command)
+    }
+    fn dispatch(&mut self) -> Option<CursorCommand> {
+        // New groups and requests append behind an existing request's turn.
+        // With S slots, any admitted request gets a turn within S*S active
+        // selections, each preceded by <=S begins: <=(S+1)*S*S operations.
+        // This bound applies equally to advances and cancellation, including
+        // continued begin/refuse or begin/drop/cancel traffic in other groups.
         let (group, mut ids) = self.groups.pop_front()?;
         let id = ids.pop_front()?;
         ids.push_back(id.clone());
         self.groups.push_back((group, ids));
-        Some(CursorCommand::Advance {
-            request_id: id,
-            max_input_tokens: self.config.quantum,
-        })
+        let active = &self.active[&id];
+        debug_assert!(active.accepted);
+        if active.cancel.is_some() {
+            Some(CursorCommand::Cancel { request_id: id })
+        } else {
+            Some(CursorCommand::Advance {
+                request_id: id,
+                max_input_tokens: self.config.quantum,
+            })
+        }
     }
     fn release(&mut self, id: &str) -> Active {
         let a = self.active.remove(id).expect("live request");
@@ -765,6 +787,19 @@ impl Actor {
             }
         }
         let a = self.active.get(id).unwrap();
+        if emitted_this_batch {
+            let position = match &batch.boundary {
+                CursorBoundary::Yield { position, .. } => *position,
+                CursorBoundary::Done(done) => done.position,
+                _ => return Err("token has no authoritative boundary".into()),
+            };
+            // Replay may shrink a token-free snapshot, but another sample
+            // requires the entire prompt and every earlier emitted token to
+            // be committed. Only this batch's new token remains pending.
+            if position != a.prompt_len + a.emitted - 1 {
+                return Err("token boundary committed position differs".into());
+            }
+        }
         match batch.boundary {
             CursorBoundary::Accepted => {
                 if a.accepted || !events.is_empty() {
@@ -777,9 +812,6 @@ impl Actor {
                     return Err("advance exceeds permitted input budget".into());
                 }
                 self.validate_snapshot(a, position, digest, false)?;
-                if emitted_this_batch && position >= a.prompt_len + a.emitted {
-                    return Err("last output is not committed".into());
-                }
                 let a = self.active.get_mut(id).unwrap();
                 a.prepared = true;
                 a.authoritative = (position, digest);
@@ -794,9 +826,6 @@ impl Actor {
                         || !events.is_empty())
                 {
                     return Err("cancel changed authoritative snapshot".into());
-                }
-                if emitted_this_batch && done.position >= a.prompt_len + a.emitted {
-                    return Err("last output is not committed".into());
                 }
                 let old_allowed =
                     !a.prepared && done.stop == StopReason::Cancelled && events.is_empty();
@@ -948,7 +977,7 @@ impl Actor {
                 }
             }
             self.publish();
-            let command = self.admit().or_else(|| self.dispatch());
+            let command = self.next_command();
             self.publish();
             let Some(command) = command else {
                 if self.closed {

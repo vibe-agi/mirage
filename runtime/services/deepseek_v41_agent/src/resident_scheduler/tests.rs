@@ -972,3 +972,207 @@ async fn resident_correct_digest_cannot_jump_beyond_advance_budget() {
     ));
     assert!(!engine.backend_healthy());
 }
+
+// With S=2 slots, at most S begins between active turns and at most S*S
+// group/request turns gives (S+1)*S*S = 12 total operations. Replenish B
+// before acknowledging every begin, so the competing stream never stops.
+async fn replenishing_control_stream(refuse_begin: bool, cancel_a: bool) {
+    const OPERATION_BOUND: usize = 12;
+    let (engine, mut h) = fixture(2, 1, ResidentConfig::default());
+    let a = engine.submit(job("a", Some("a"), None, 3, 1000)).unwrap();
+    let mut competitor = Some(
+        engine
+            .submit(job("b1", Some("b"), Some("1"), 3, 1000))
+            .unwrap(),
+    );
+    let first = h.next().await;
+    assert!(matches!(&first.command, CursorCommand::Begin(r) if r.request_id == "a"));
+    h.respond(first);
+    let mut operation = Some(h.next().await);
+    assert!(
+        matches!(&operation.as_ref().unwrap().command, CursorCommand::Begin(r) if r.request_id == "b1")
+    );
+    let _a = if cancel_a {
+        drop(a);
+        None
+    } else {
+        Some(a)
+    };
+    let mut next_id = 2;
+    let mut trace = vec![];
+    let required_turns = if cancel_a { 1 } else { 4 };
+    let mut progressed = 0;
+    let mut operations_since_turn = 0;
+    for _ in 0..OPERATION_BOUND * required_turns {
+        assert!(
+            operations_since_turn < OPERATION_BOUND,
+            "A made no {} progress within {OPERATION_BOUND} operations while B continued: {trace:?}",
+            if cancel_a { "cancel" } else { "advance" }
+        );
+        operations_since_turn += 1;
+        let op = match operation.take() {
+            Some(op) => op,
+            None => h.next().await,
+        };
+        trace.push(format!("{:?}", op.command));
+        if op.command.request_id() == "a" {
+            let desired = if cancel_a {
+                matches!(op.command, CursorCommand::Cancel { .. })
+            } else {
+                matches!(op.command, CursorCommand::Advance { .. })
+            };
+            h.respond(op);
+            if desired {
+                progressed += 1;
+                operations_since_turn = 0;
+                if progressed == required_turns {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let CursorCommand::Begin(request) = &op.command {
+            let id = request.request_id.clone();
+            let slot = request.slot;
+            let receiver = competitor.take().unwrap();
+            let receiver = if refuse_begin {
+                Some(receiver)
+            } else {
+                drop(receiver);
+                None
+            };
+            competitor = Some(
+                engine
+                    .submit(job(
+                        &format!("b{next_id}"),
+                        Some("b"),
+                        Some(&next_id.to_string()),
+                        3,
+                        1000,
+                    ))
+                    .unwrap(),
+            );
+            next_id += 1;
+            if refuse_begin {
+                op.reply
+                    .send(Ok(CursorBatch {
+                        request_id: id,
+                        slot,
+                        observations: vec![],
+                        boundary: CursorBoundary::Rejected {
+                            terminal: false,
+                            message: "semantic begin refusal".into(),
+                            snapshot: None,
+                        },
+                    }))
+                    .unwrap();
+                assert!(matches!(
+                    drain(receiver.unwrap()).await.last(),
+                    Some(JobEvent::Failed(_))
+                ));
+            } else {
+                h.respond(op);
+            }
+        } else {
+            assert!(
+                matches!(op.command, CursorCommand::Cancel { .. }),
+                "{trace:?}"
+            );
+            h.respond(op);
+        }
+    }
+    assert!(
+        progressed == required_turns,
+        "A made no {} progress within {OPERATION_BOUND} operations while B continued: {trace:?}",
+        if cancel_a { "cancel" } else { "advance" }
+    );
+    assert!(
+        next_id >= 3 && competitor.is_some(),
+        "B must remain replenished at A's turn"
+    );
+}
+
+#[tokio::test]
+async fn resident_review_replenishing_drop_cancel_allows_advance() {
+    replenishing_control_stream(false, false).await;
+}
+#[tokio::test]
+async fn resident_review_replenishing_drop_cancel_allows_cancellation() {
+    replenishing_control_stream(false, true).await;
+}
+#[tokio::test]
+async fn resident_review_replenishing_refusals_allow_advance() {
+    replenishing_control_stream(true, false).await;
+}
+#[tokio::test]
+async fn resident_review_replenishing_refusals_allow_cancellation() {
+    replenishing_control_stream(true, true).await;
+}
+
+async fn token_with_short_committed_prefix(terminal: bool) {
+    let (engine, mut h) = fixture(2, 2, ResidentConfig::default());
+    let mut a = engine.submit(job("a", Some("a"), None, 3, 3)).unwrap();
+    let other = engine
+        .submit(job("other", Some("other"), None, 3, 100))
+        .unwrap();
+    let queued = engine.submit(job("queued", Some("a"), None, 3, 1)).unwrap();
+    h.step().await;
+    h.step().await;
+    assert_eq!(h.step().await, "a");
+    assert!(matches!(a.recv().await, Some(JobEvent::Scheduled { .. })));
+    assert!(matches!(a.recv().await, Some(JobEvent::Prefilled { .. })));
+    assert_eq!(a.recv().await, Some(JobEvent::Token(2)));
+    assert_eq!(h.step().await, "other");
+    let op = h.next().await;
+    assert!(matches!(&op.command, CursorCommand::Advance { request_id,.. } if request_id == "a"));
+    let boundary = if terminal {
+        CursorBoundary::Done(CursorCompletion {
+            stop: StopReason::Cancelled,
+            position: 1,
+            reused: 0,
+            digest: digest(&[3]),
+            sampling: greedy(),
+            forward_steps: 2,
+            completion_tokens: 2,
+        })
+    } else {
+        CursorBoundary::Yield {
+            position: 1,
+            digest: digest(&[3]),
+        }
+    };
+    op.reply
+        .send(Ok(CursorBatch {
+            request_id: "a".into(),
+            slot: 0,
+            observations: vec![CursorObservation::Token(4)],
+            boundary,
+        }))
+        .unwrap();
+    let next = a.recv().await;
+    assert!(
+        matches!(next, Some(JobEvent::Failed(_))),
+        "corrupt token must be withheld: {next:?}"
+    );
+    assert_eq!(a.recv().await, None);
+    for events in [drain(other).await, drain(queued).await] {
+        assert!(matches!(events.last(), Some(JobEvent::Failed(_))));
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, JobEvent::Finished { .. } | JobEvent::Token(4)))
+        );
+    }
+    assert!(!engine.backend_healthy());
+    assert!(engine.slots().iter().all(|slot| !slot.valid));
+    let status = engine.resident_status().unwrap();
+    assert_eq!((status.active, status.queued), (0, 0));
+}
+#[tokio::test]
+async fn resident_review_token_yield_requires_complete_previous_prefix() {
+    token_with_short_committed_prefix(false).await;
+}
+#[tokio::test]
+async fn resident_review_token_done_requires_complete_previous_prefix() {
+    token_with_short_committed_prefix(true).await;
+}
