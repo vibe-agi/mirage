@@ -67,6 +67,7 @@ use deepseek_recipe::stream::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
+#[cfg(test)]
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt};
 
@@ -458,7 +459,7 @@ fn ready_chunk(tap: &Tap, prompt_tokens: usize, reused: usize) -> InferenceChunk
 }
 
 fn inference_stream(
-    mut rx: mpsc::UnboundedReceiver<JobEvent>,
+    mut rx: crate::engine::JobEvents,
     tap: Arc<Tap>,
 ) -> impl Stream<Item = InferenceChunk> + Send {
     stream! {

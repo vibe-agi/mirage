@@ -23,3 +23,5 @@ pub mod session_backend;
 pub mod splice;
 pub mod testing;
 pub mod v4_service;
+pub mod resident_scheduler;
+pub mod resident_mailbox;

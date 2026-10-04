@@ -1,0 +1,1001 @@
+//! Sole resident scheduling/cache authority. One pinned transport exchange,
+//! group round-robin dispatch, owner writers and idle-version source leases.
+use crate::cursor_protocol::{CursorBatch, CursorBoundary, CursorCommand, CursorObservation};
+use crate::engine::{
+    BackendRequest, DIGEST_SEED, EngineConfig, EngineStats, Job, JobEvent, Plan, Rollback,
+    Sampling, SessionBackend, SlotSnapshot, StopReason, SubmitError, common_prefix, digest_push,
+};
+use crate::resident_mailbox;
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
+use tokio::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct ResidentConfig {
+    pub namespace: String,
+    pub quantum: usize,
+    pub max_prompt_bytes: usize,
+    pub queue_timeout: Duration,
+    pub request_timeout: Duration,
+    pub cancel_timeout: Duration,
+}
+impl Default for ResidentConfig {
+    fn default() -> Self {
+        Self {
+            namespace: "default".into(),
+            quantum: 256,
+            max_prompt_bytes: 64 << 20,
+            queue_timeout: Duration::from_secs(900),
+            request_timeout: Duration::from_secs(7200),
+            cancel_timeout: Duration::from_secs(150),
+        }
+    }
+}
+impl ResidentConfig {
+    fn validate(&self, backend: &dyn SessionBackend) -> Result<(), String> {
+        let cursor = backend
+            .cursor_backend()
+            .ok_or("resident mode requires negotiated cursor backend")?;
+        let caps = cursor.capabilities();
+        if Instant::now().checked_add(self.request_timeout).is_none()
+            || Instant::now().checked_add(self.cancel_timeout).is_none()
+            || self.namespace.is_empty()
+            || self.namespace.len() > 128
+            || self.quantum == 0
+            || self.quantum > caps.max_advance_tokens
+            || self.max_prompt_bytes == 0
+            || self.queue_timeout.is_zero()
+            || self.request_timeout < self.queue_timeout
+            || self.cancel_timeout <= cursor.operation_timeout()
+            || caps.info.slots.is_empty()
+            || caps.info.slots.iter().any(|c| *c != caps.info.slots[0])
+            || backend.info().slots != caps.info.slots
+        {
+            return Err("invalid resident bounds, capacities or deadlines".into());
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct ResidentStatus {
+    pub namespace: String,
+    pub capacity: usize,
+    pub slot_count: usize,
+    pub active: usize,
+    pub queued: usize,
+    pub cancelling: usize,
+    pub admission_capacity: usize,
+    pub retained_prompt_bytes: usize,
+    pub max_prompt_bytes: usize,
+    pub quantum: usize,
+    pub queue_timeout: Duration,
+    pub request_timeout: Duration,
+    pub cancel_timeout: Duration,
+    pub data_events: usize,
+    pub data_bytes: usize,
+    pub terminal_bytes: usize,
+}
+#[derive(Clone)]
+pub(crate) struct Snapshot {
+    pub status: ResidentStatus,
+    pub slots: Vec<SlotSnapshot>,
+    pub stats: EngineStats,
+    pub failure: Option<String>,
+}
+struct PromptCharge {
+    bytes: usize,
+    total: Arc<AtomicUsize>,
+}
+impl Drop for PromptCharge {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+struct Submission {
+    job: Job,
+    submitted: Instant,
+    output: resident_mailbox::Sender,
+    _permit: Arc<OwnedSemaphorePermit>,
+    _charge: PromptCharge,
+}
+pub(crate) struct Handle {
+    submissions: mpsc::Sender<Submission>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    retained: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+    config: ResidentConfig,
+}
+impl Handle {
+    pub(crate) fn new(
+        backend: Arc<dyn SessionBackend>,
+        engine: EngineConfig,
+        config: ResidentConfig,
+    ) -> Result<Self, String> {
+        config.validate(backend.as_ref())?;
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| "resident scheduler requires a Tokio runtime")?;
+        let capacity = backend.info().slots[0];
+        let count = backend.info().slots.len();
+        let admission = count
+            .checked_add(engine.max_queue)
+            .ok_or("admission capacity overflow")?;
+        if admission > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err("admission capacity exceeds semaphore limit".into());
+        }
+        let slots: Vec<_> = (0..count).map(|_| Mirror::new(capacity)).collect();
+        let status = ResidentStatus {
+            namespace: config.namespace.clone(),
+            capacity,
+            slot_count: count,
+            active: 0,
+            queued: 0,
+            cancelling: 0,
+            admission_capacity: admission,
+            retained_prompt_bytes: 0,
+            max_prompt_bytes: config.max_prompt_bytes,
+            quantum: config.quantum,
+            queue_timeout: config.queue_timeout,
+            request_timeout: config.request_timeout,
+            cancel_timeout: config.cancel_timeout,
+            data_events: resident_mailbox::DATA_EVENTS,
+            data_bytes: resident_mailbox::DATA_BYTES,
+            terminal_bytes: resident_mailbox::TERMINAL_BYTES,
+        };
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            status,
+            slots: slots.iter().map(Mirror::snapshot).collect(),
+            stats: EngineStats::default(),
+            failure: None,
+        }));
+        let (tx, rx) = mpsc::channel(admission);
+        let notify = Arc::new(Notify::new());
+        let retained = Arc::new(AtomicUsize::new(0));
+        let actor = Actor {
+            backend,
+            engine,
+            config: config.clone(),
+            rx,
+            notify: notify.clone(),
+            snapshot: snapshot.clone(),
+            slots,
+            pending: VecDeque::new(),
+            active: HashMap::new(),
+            groups: VecDeque::new(),
+            waiting_groups: VecDeque::new(),
+            stats: EngineStats::default(),
+            tick: 0,
+            unique: 0,
+            closed: false,
+        };
+        runtime.spawn(actor.run());
+        Ok(Self {
+            submissions: tx,
+            snapshot,
+            retained,
+            notify,
+            config,
+        })
+    }
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        let mut snapshot = self.snapshot.lock().expect("resident snapshot").clone();
+        snapshot.status.retained_prompt_bytes = self.retained.load(Ordering::SeqCst);
+        snapshot
+    }
+    pub(crate) fn submit(
+        &self,
+        job: Job,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) -> Result<resident_mailbox::Receiver, SubmitError> {
+        if let Some(failure) = self.snapshot().failure {
+            return Err(SubmitError::Unavailable(failure));
+        }
+        if job.request_id.is_empty()
+            || job.request_id.len() > 128
+            || job.eos_ids.is_empty()
+            || job.eos_ids.len() > 256
+            || job.rollback_points.len() > 16
+            || job.affinity.as_ref().is_some_and(|s| s.len() > 4096)
+            || job.agent.as_ref().is_some_and(|s| s.len() > 4096)
+        {
+            return Err(SubmitError::Unavailable(
+                "resident request metadata exceeds bounds".into(),
+            ));
+        }
+        let bytes = job
+            .prompt
+            .capacity()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or(SubmitError::QueueFull {
+                depth: self.submissions.max_capacity(),
+            })?;
+        self.retained
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                n.checked_add(bytes)
+                    .filter(|n| *n <= self.config.max_prompt_bytes)
+            })
+            .map_err(|_| SubmitError::QueueFull {
+                depth: self.submissions.max_capacity(),
+            })?;
+        let charge = PromptCharge {
+            bytes,
+            total: self.retained.clone(),
+        };
+        let (output, receiver) = resident_mailbox::channel(permit.clone(), self.notify.clone());
+        let submission = Submission {
+            job,
+            submitted: Instant::now(),
+            output,
+            _permit: permit,
+            _charge: charge,
+        };
+        self.submissions
+            .try_send(submission)
+            .map_err(|_| SubmitError::Unavailable("resident scheduler stopped".into()))?;
+        Ok(receiver)
+    }
+    pub(crate) fn plan(&self, _job: &Job) -> Plan {
+        // Diagnostic only: scheduling decisions and prefix ownership belong to
+        // the actor. A conservative fresh plan cannot mutate its live leases.
+        Plan {
+            slot: 0,
+            keep: 0,
+            keep_digest: DIGEST_SEED,
+            lcp: 0,
+            reused: 0,
+            fork_from: None,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Identity {
+    Affinity(String),
+    Unique(u64),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Group {
+    namespace: String,
+    identity: Identity,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Owner {
+    group: Group,
+    agent: Option<String>,
+}
+struct Pending {
+    submission: Submission,
+    owner: Owner,
+}
+struct Mirror {
+    capacity: usize,
+    tokens: Vec<u32>,
+    digests: Vec<u64>,
+    owner: Option<Owner>,
+    valid: bool,
+    writer: bool,
+    readers: usize,
+    version: u64,
+    last_used: u64,
+}
+impl Mirror {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            tokens: vec![],
+            digests: vec![DIGEST_SEED],
+            owner: None,
+            valid: true,
+            writer: false,
+            readers: 0,
+            version: 0,
+            last_used: 0,
+        }
+    }
+    fn idle(&self) -> bool {
+        !self.writer && self.readers == 0
+    }
+    fn snapshot(&self) -> SlotSnapshot {
+        SlotSnapshot {
+            capacity: self.capacity,
+            tokens: self.tokens.len(),
+            valid: self.valid,
+            affinity: self.owner.as_ref().and_then(|o| match &o.group.identity {
+                Identity::Affinity(a) => Some(a.clone()),
+                _ => None,
+            }),
+            main: self.owner.as_ref().is_some_and(|o| o.agent.is_none()),
+            agent: self.owner.as_ref().and_then(|o| o.agent.clone()),
+        }
+    }
+}
+struct Active {
+    submission: Submission,
+    owner: Owner,
+    slot: usize,
+    source: Option<(usize, u64)>,
+    keep: usize,
+    prompt_len: usize,
+    started: Instant,
+    prefilled_at: Option<Instant>,
+    digests: Vec<u64>,
+    emitted: usize,
+    prepared: bool,
+    accepted: bool,
+    prefilled: bool,
+    cancel: Option<(Instant, String)>,
+    sampling: Sampling,
+    authoritative: (usize, u64),
+}
+impl Active {
+    fn cancel(&mut self, reason: &str) {
+        if self.cancel.is_none() {
+            self.cancel = Some((Instant::now(), reason.into()));
+        }
+    }
+}
+struct Actor {
+    backend: Arc<dyn SessionBackend>,
+    engine: EngineConfig,
+    config: ResidentConfig,
+    rx: mpsc::Receiver<Submission>,
+    notify: Arc<Notify>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    slots: Vec<Mirror>,
+    pending: VecDeque<Pending>,
+    active: HashMap<String, Active>,
+    groups: VecDeque<(Group, VecDeque<String>)>,
+    waiting_groups: VecDeque<Group>,
+    stats: EngineStats,
+    tick: u64,
+    unique: u64,
+    closed: bool,
+}
+fn greedy() -> Sampling {
+    Sampling {
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 0,
+    }
+}
+impl Actor {
+    fn publish(&self) {
+        let mut snap = self.snapshot.lock().expect("resident snapshot");
+        snap.status.active = self.active.len();
+        snap.status.queued = self.pending.len();
+        snap.status.cancelling = self.active.values().filter(|a| a.cancel.is_some()).count();
+        snap.slots = self.slots.iter().map(Mirror::snapshot).collect();
+        snap.stats = self.stats.clone();
+    }
+    fn receive(&mut self, s: Submission) {
+        if self.active.contains_key(&s.job.request_id)
+            || self
+                .pending
+                .iter()
+                .any(|p| p.submission.job.request_id == s.job.request_id)
+        {
+            s.output
+                .finish(JobEvent::Failed("duplicate live request id".into()));
+            return;
+        }
+        self.unique = self
+            .unique
+            .checked_add(1)
+            .expect("resident identity exhausted");
+        let group = Group {
+            namespace: self.config.namespace.clone(),
+            identity: s
+                .job
+                .affinity
+                .clone()
+                .map(Identity::Affinity)
+                .unwrap_or(Identity::Unique(self.unique)),
+        };
+        let owner = Owner {
+            group: group.clone(),
+            agent: s.job.agent.clone(),
+        };
+        if !self.waiting_groups.contains(&group) {
+            self.waiting_groups.push_back(group);
+        }
+        self.pending.push_back(Pending {
+            submission: s,
+            owner,
+        });
+    }
+    fn expire(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        self.pending.retain(|p| {
+            let reason = if p.submission.output.cancelled() {
+                Some("receiver disconnected")
+            } else if now.duration_since(p.submission.submitted) >= self.config.queue_timeout {
+                Some("queue deadline exceeded")
+            } else if now.duration_since(p.submission.submitted) >= self.config.request_timeout {
+                Some("request deadline exceeded")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                p.submission.output.finish(JobEvent::Failed(reason.into()));
+                false
+            } else {
+                true
+            }
+        });
+        self.waiting_groups
+            .retain(|g| self.pending.iter().any(|p| &p.owner.group == g));
+        for a in self.active.values_mut() {
+            if a.submission.output.cancelled() {
+                a.cancel("response receiver dropped or output bound exceeded");
+            }
+            if now.duration_since(a.submission.submitted) >= self.config.request_timeout {
+                a.cancel("request deadline exceeded");
+            }
+            if a.cancel
+                .as_ref()
+                .is_some_and(|(at, _)| now.duration_since(*at) >= self.config.cancel_timeout)
+            {
+                return Err("cancellation deadline exceeded".into());
+            }
+        }
+        Ok(())
+    }
+    fn deadline(&self) -> Instant {
+        self.pending
+            .iter()
+            .map(|p| {
+                p.submission.submitted + self.config.queue_timeout.min(self.config.request_timeout)
+            })
+            .chain(self.active.values().map(|a| match &a.cancel {
+                Some((at, _)) => *at + self.config.cancel_timeout,
+                None => a.submission.submitted + self.config.request_timeout,
+            }))
+            .min()
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400))
+    }
+    fn choose_slot(&self, p: &Pending) -> Option<usize> {
+        // An owner cannot be rewritten in another slot while its source
+        // version is leased, even if that slot itself has no writer.
+        if self.active.values().any(|a| a.owner == p.owner)
+            || self
+                .slots
+                .iter()
+                .any(|s| s.owner.as_ref() == Some(&p.owner) && !s.idle())
+        {
+            return None;
+        }
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.idle())
+            .max_by_key(|(i, s)| {
+                (
+                    s.owner.as_ref() == Some(&p.owner),
+                    s.tokens.is_empty(),
+                    u64::MAX - s.last_used,
+                    usize::MAX - *i,
+                )
+            })
+            .map(|(i, _)| i)
+    }
+    fn admit(&mut self) -> Option<CursorCommand> {
+        for _ in 0..self.waiting_groups.len() {
+            let group = self.waiting_groups.pop_front()?;
+            let candidate = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.owner.group == group)
+                .find_map(|(i, p)| self.choose_slot(p).map(|slot| (i, slot)));
+            self.waiting_groups.push_back(group.clone());
+            let Some((index, slot)) = candidate else {
+                continue;
+            };
+            let mut p = self.pending.remove(index).expect("pending index");
+            // Reserve candidate mirror space once at begin. Decoding must not
+            // reallocate/copy a million-token prefix on an output push.
+            let extent = p.submission.job.prompt.len() + p.submission.job.max_new_tokens as usize;
+            if p.submission.job.prompt.capacity() > extent {
+                p.submission.job.prompt = std::mem::take(&mut p.submission.job.prompt)
+                    .into_boxed_slice()
+                    .into_vec();
+            }
+            p.submission
+                .job
+                .prompt
+                .reserve_exact(extent - p.submission.job.prompt.len());
+            if !self.pending.iter().any(|p| p.owner.group == group) {
+                self.waiting_groups.retain(|g| g != &group);
+            }
+            let job = &p.submission.job;
+            let target = &self.slots[slot];
+            let lcp = if target.valid {
+                common_prefix(&target.tokens, &job.prompt)
+            } else {
+                0
+            };
+            let mut keep = if lcp >= self.engine.min_reuse_tokens.min(job.prompt.len()) {
+                lcp.min(job.prompt.len() - 1)
+            } else {
+                0
+            };
+            let mut source = None;
+            if self.backend.info().fork
+                && self.backend.info().rollback == Rollback::Exact
+                && self.engine.min_fork_gain != usize::MAX
+            {
+                if let Some((i, gain)) = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, s)| {
+                        *i != slot
+                            && s.idle()
+                            && s.valid
+                            && s.owner.as_ref().is_some_and(|o| o.group == group)
+                    })
+                    .map(|(i, s)| {
+                        (
+                            i,
+                            common_prefix(&s.tokens, &job.prompt).min(job.prompt.len() - 1),
+                        )
+                    })
+                    .filter(|(_, n)| {
+                        *n > keep && n.saturating_sub(keep) >= self.engine.min_fork_gain
+                    })
+                    .max_by_key(|(i, n)| (*n, usize::MAX - *i))
+                {
+                    keep = gain;
+                    source = Some((i, self.slots[i].version));
+                }
+            }
+            let from = source.map(|(i, _)| i).unwrap_or(slot);
+            let keep_digest = self.slots[from].digests[keep];
+            let sampling = job
+                .sampling
+                .filter(|s| !s.is_greedy() && self.backend.info().sampling)
+                .unwrap_or(greedy());
+            let request = BackendRequest {
+                request_id: job.request_id.clone(),
+                slot,
+                keep,
+                keep_digest,
+                append: job.prompt[keep..].to_vec(),
+                eos_ids: job.eos_ids.clone(),
+                max_new_tokens: job.max_new_tokens,
+                sampling: if sampling.is_greedy() {
+                    None
+                } else {
+                    Some(sampling)
+                },
+                rollback_points: if self.backend.info().rollback_points {
+                    job.rollback_points.clone()
+                } else {
+                    vec![]
+                },
+                fork_from: source.map(|(i, _)| i),
+            };
+            let mut digests = Vec::with_capacity(extent + 1);
+            digests.push(DIGEST_SEED);
+            for &token in &job.prompt {
+                digests.push(digest_push(*digests.last().unwrap(), token));
+            }
+            let prompt_len = job.prompt.len();
+            let id = job.request_id.clone();
+            self.slots[slot].writer = true;
+            if let Some((i, _)) = source {
+                self.slots[i].readers += 1;
+                self.stats.forks += 1;
+            }
+            self.stats.requests += 1;
+            self.stats.prompt_tokens += prompt_len as u64;
+            if !sampling.is_greedy() {
+                self.stats.sampled += 1;
+            } else if job.sampling.is_some_and(|s| !s.is_greedy()) {
+                self.stats.greedy_fallbacks += 1;
+            }
+            let reused = if self.backend.info().rollback == Rollback::Exact
+                || keep == self.slots[from].tokens.len()
+            {
+                keep
+            } else {
+                0
+            };
+            p.submission.output.send(JobEvent::Scheduled {
+                slot,
+                prompt_tokens: prompt_len,
+                cached_tokens: reused,
+                kept: keep,
+                queued_ms: p.submission.submitted.elapsed().as_millis() as u64,
+            });
+            self.active.insert(
+                id.clone(),
+                Active {
+                    submission: p.submission,
+                    owner: p.owner,
+                    slot,
+                    source,
+                    keep,
+                    prompt_len,
+                    started: Instant::now(),
+                    prefilled_at: None,
+                    digests,
+                    emitted: 0,
+                    prepared: false,
+                    accepted: false,
+                    prefilled: false,
+                    cancel: None,
+                    sampling,
+                    authoritative: (
+                        self.slots[slot].tokens.len(),
+                        *self.slots[slot].digests.last().unwrap(),
+                    ),
+                },
+            );
+            if let Some((_, ids)) = self.groups.iter_mut().find(|(g, _)| g == &group) {
+                ids.push_back(id);
+            } else {
+                self.groups.push_back((group, VecDeque::from([id])));
+            }
+            return Some(CursorCommand::Begin(request));
+        }
+        None
+    }
+    fn dispatch(&mut self) -> Option<CursorCommand> {
+        // Cancellation gets a finite bound (at most the admitted count) and
+        // never waits for a receiver to drain its data queue.
+        if let Some((id, _)) = self
+            .active
+            .iter()
+            .filter(|(_, a)| a.accepted && a.cancel.is_some())
+            .min_by_key(|(_, a)| a.cancel.as_ref().unwrap().0)
+        {
+            return Some(CursorCommand::Cancel {
+                request_id: id.clone(),
+            });
+        }
+        let (group, mut ids) = self.groups.pop_front()?;
+        let id = ids.pop_front()?;
+        ids.push_back(id.clone());
+        self.groups.push_back((group, ids));
+        Some(CursorCommand::Advance {
+            request_id: id,
+            max_input_tokens: self.config.quantum,
+        })
+    }
+    fn release(&mut self, id: &str) -> Active {
+        let a = self.active.remove(id).expect("live request");
+        self.slots[a.slot].writer = false;
+        if let Some((source, version)) = a.source {
+            assert_eq!(self.slots[source].version, version);
+            self.slots[source].readers -= 1;
+        }
+        for (_, ids) in &mut self.groups {
+            ids.retain(|other| other != id);
+        }
+        self.groups.retain(|(_, ids)| !ids.is_empty());
+        a
+    }
+    fn validate_snapshot(
+        &self,
+        a: &Active,
+        position: usize,
+        reported: u64,
+        old_allowed: bool,
+    ) -> Result<bool, String> {
+        if position > self.slots[a.slot].capacity {
+            return Err("authoritative position exceeds capacity".into());
+        }
+        if old_allowed
+            && position == self.slots[a.slot].tokens.len()
+            && reported == *self.slots[a.slot].digests.last().unwrap()
+        {
+            return Ok(false);
+        }
+        if position >= a.digests.len() || a.digests[position] != reported {
+            return Err("authoritative prefix position/digest differs".into());
+        }
+        // Shared-device state loss can replay an already emitted prefix from
+        // zero. A lower position is authoritative; output is never re-emitted.
+        Ok(true)
+    }
+    fn apply(
+        &mut self,
+        id: &str,
+        batch: CursorBatch,
+        cancelling_operation: bool,
+    ) -> Result<(), String> {
+        let a = self
+            .active
+            .get_mut(id)
+            .ok_or("response has no live request")?;
+        if batch.request_id != id || batch.slot != a.slot {
+            return Err("response owner differs".into());
+        }
+        let permitted_position = (if a.prepared {
+            a.authoritative.0
+        } else {
+            a.keep
+        })
+        .saturating_add(self.config.quantum)
+        .min(a.prompt_len + a.emitted);
+        let mut events = vec![];
+        let mut emitted_this_batch = false;
+        for observation in batch.observations {
+            match observation {
+                CursorObservation::Progress { position } => {
+                    if position > permitted_position {
+                        return Err("progress exceeds permitted prefix".into());
+                    }
+                    a.prepared = true;
+                }
+                CursorObservation::Prefilled { reused, position } => {
+                    if a.prefilled
+                        || position != a.prompt_len
+                        || position > permitted_position
+                        || reused > a.keep
+                    {
+                        return Err("prefill snapshot differs".into());
+                    }
+                    a.prepared = true;
+                    a.prefilled = true;
+                    a.prefilled_at = Some(Instant::now());
+                    events.push(JobEvent::Prefilled {
+                        reused,
+                        prefill_ms: a.started.elapsed().as_millis() as u64,
+                    });
+                }
+                CursorObservation::Token(token) => {
+                    if !a.prefilled
+                        || a.emitted >= a.submission.job.max_new_tokens as usize
+                        || token >= self.backend.info().vocab_size
+                    {
+                        return Err("output prefix differs".into());
+                    }
+                    a.submission.job.prompt.push(token);
+                    a.digests
+                        .push(digest_push(*a.digests.last().unwrap(), token));
+                    a.emitted += 1;
+                    emitted_this_batch = true;
+                    events.push(JobEvent::Token(token));
+                }
+            }
+        }
+        let a = self.active.get(id).unwrap();
+        match batch.boundary {
+            CursorBoundary::Accepted => {
+                if a.accepted || !events.is_empty() {
+                    return Err("duplicate acceptance".into());
+                }
+                self.active.get_mut(id).unwrap().accepted = true;
+            }
+            CursorBoundary::Yield { position, digest } => {
+                if position > permitted_position {
+                    return Err("advance exceeds permitted input budget".into());
+                }
+                self.validate_snapshot(a, position, digest, false)?;
+                if emitted_this_batch && position >= a.prompt_len + a.emitted {
+                    return Err("last output is not committed".into());
+                }
+                let a = self.active.get_mut(id).unwrap();
+                a.prepared = true;
+                a.authoritative = (position, digest);
+                for event in events {
+                    self.active[id].submission.output.send(event);
+                }
+            }
+            CursorBoundary::Done(done) => {
+                if cancelling_operation
+                    && (done.stop != StopReason::Cancelled
+                        || (done.position, done.digest) != a.authoritative
+                        || !events.is_empty())
+                {
+                    return Err("cancel changed authoritative snapshot".into());
+                }
+                if emitted_this_batch && done.position >= a.prompt_len + a.emitted {
+                    return Err("last output is not committed".into());
+                }
+                let old_allowed =
+                    !a.prepared && done.stop == StopReason::Cancelled && events.is_empty();
+                let prepared =
+                    self.validate_snapshot(a, done.position, done.digest, old_allowed)?;
+                if prepared && !cancelling_operation && done.position > permitted_position {
+                    return Err("advance exceeds permitted input budget".into());
+                }
+                if done.sampling != a.sampling
+                    || done.completion_tokens != a.emitted
+                    || done.reused > a.keep
+                {
+                    return Err("completion sampling/count/reuse differs".into());
+                }
+                if done.stop != StopReason::Cancelled
+                    && (!a.prefilled || done.position < a.prompt_len)
+                {
+                    return Err("completion before prefill".into());
+                }
+                if (done.stop == StopReason::MaxNewTokens
+                    && (a.emitted != a.submission.job.max_new_tokens as usize
+                        || done.position != a.prompt_len + a.emitted.saturating_sub(1)))
+                    || (done.stop == StopReason::Eos && done.position != a.prompt_len + a.emitted)
+                {
+                    return Err("terminal committed prefix differs".into());
+                }
+                let mut a = self.release(id);
+                for event in events {
+                    a.submission.output.send(event);
+                }
+                if prepared {
+                    self.commit_prefix(&mut a, done.position)?;
+                }
+                if let Some(at) = a.prefilled_at {
+                    let prefill_s = at.duration_since(a.started).as_secs_f64();
+                    if prefill_s > 0.0 {
+                        self.stats.last_prefill_tokens_per_s =
+                            a.prompt_len.saturating_sub(done.reused) as f64 / prefill_s;
+                    }
+                    let decode_s = at.elapsed().as_secs_f64();
+                    if decode_s > 0.0 && a.emitted > 1 {
+                        self.stats.last_decode_tokens_per_s = (a.emitted - 1) as f64 / decode_s;
+                    }
+                }
+                self.stats.completed += 1;
+                self.stats.generated_tokens += a.emitted as u64;
+                self.stats.cached_tokens += done.reused as u64;
+                self.stats.prefilled_tokens += a.prompt_len.saturating_sub(done.reused) as u64;
+                if done.stop == StopReason::Cancelled {
+                    self.stats.cancelled += 1;
+                }
+                if let Some((_, reason)) = a.cancel {
+                    a.submission.output.finish(JobEvent::Failed(reason));
+                } else if a.submission.output.cancelled() {
+                    a.submission.output.finish(JobEvent::Failed(
+                        "response receiver dropped or output bound exceeded".into(),
+                    ));
+                } else {
+                    a.submission.output.finish(JobEvent::Finished {
+                        stop: done.stop,
+                        completion_tokens: a.emitted,
+                        reused: done.reused,
+                        stats: None,
+                    });
+                }
+            }
+            CursorBoundary::Rejected {
+                terminal,
+                message,
+                snapshot,
+            } => {
+                if !events.is_empty() || (terminal && !a.accepted) || (!terminal && a.accepted) {
+                    return Err("rejection phase differs".into());
+                }
+                if terminal {
+                    if snapshot != Some(a.authoritative) {
+                        return Err("rejection changed authoritative snapshot".into());
+                    }
+                }
+                let mut a = self.release(id);
+                if a.prepared {
+                    let position = a.authoritative.0;
+                    self.commit_prefix(&mut a, position)?;
+                }
+                a.submission.output.finish(JobEvent::Failed(message));
+                self.stats.failed += 1;
+            }
+        }
+        Ok(())
+    }
+    fn commit_prefix(&mut self, a: &mut Active, position: usize) -> Result<(), String> {
+        a.submission.job.prompt.truncate(position);
+        a.digests.truncate(position + 1);
+        let slot = &mut self.slots[a.slot];
+        slot.tokens = std::mem::take(&mut a.submission.job.prompt);
+        slot.digests = std::mem::take(&mut a.digests);
+        slot.valid = true;
+        slot.owner = Some(a.owner.clone());
+        slot.version = slot
+            .version
+            .checked_add(1)
+            .ok_or("slot version exhausted")?;
+        self.tick += 1;
+        slot.last_used = self.tick;
+        Ok(())
+    }
+    fn fail(&mut self, message: String) {
+        self.backend.cursor_backend().unwrap().fail(message.clone());
+        self.rx.close();
+        self.stats.failed += (self.pending.len() + self.active.len()) as u64;
+        while let Ok(s) = self.rx.try_recv() {
+            self.stats.failed += 1;
+            s.output.finish(JobEvent::Failed(message.clone()));
+        }
+        for p in self.pending.drain(..) {
+            p.submission
+                .output
+                .finish(JobEvent::Failed(message.clone()));
+        }
+        for (_, a) in self.active.drain() {
+            a.submission
+                .output
+                .finish(JobEvent::Failed(message.clone()));
+        }
+        for slot in &mut self.slots {
+            slot.tokens.clear();
+            slot.digests = vec![DIGEST_SEED];
+            slot.owner = None;
+            slot.valid = false;
+            slot.writer = false;
+            slot.readers = 0;
+        }
+        self.stats.desyncs += 1;
+        self.publish();
+        self.snapshot.lock().unwrap().failure = Some(message);
+    }
+    async fn run(mut self) {
+        loop {
+            while let Ok(s) = self.rx.try_recv() {
+                self.receive(s);
+            }
+            if let Err(error) = self.expire() {
+                self.fail(error);
+                return;
+            }
+            if self.closed {
+                for a in self.active.values_mut() {
+                    a.cancel("engine closed");
+                }
+            }
+            self.publish();
+            let command = self.admit().or_else(|| self.dispatch());
+            self.publish();
+            let Some(command) = command else {
+                if self.closed {
+                    return;
+                }
+                let deadline = self.deadline();
+                let notify = self.notify.clone();
+                tokio::select! {
+                    s=self.rx.recv()=>match s { Some(s)=>self.receive(s),None=>self.closed=true },
+                    _=notify.notified()=>{}, _=tokio::time::sleep_until(deadline)=>{},
+                }
+                continue;
+            };
+            let cancelling_operation = matches!(&command, CursorCommand::Cancel { .. });
+            let id = command.request_id().to_string();
+            let backend = self.backend.clone();
+            let exchange = backend.cursor_backend().unwrap().exchange(command);
+            tokio::pin!(exchange);
+            // No operation timeout here: the transport owns it. Notifications
+            // and deadlines are processed while retaining this exact future.
+            let result = loop {
+                let deadline = self.deadline();
+                let notify = self.notify.clone();
+                tokio::select! {
+                    result=&mut exchange=>break result,
+                    s=self.rx.recv(),if !self.closed=>match s { Some(s)=>self.receive(s),None=>self.closed=true },
+                    _=notify.notified()=>{}, _=tokio::time::sleep_until(deadline)=>{},
+                }
+                if let Err(error) = self.expire() {
+                    self.fail(error);
+                    return;
+                }
+                self.publish();
+            };
+            if let Err(error) = self.expire() {
+                self.fail(error);
+                return;
+            }
+            match result.and_then(|batch| self.apply(&id, batch, cancelling_operation)) {
+                Ok(()) => {}
+                Err(error) => {
+                    self.fail(error);
+                    return;
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests;

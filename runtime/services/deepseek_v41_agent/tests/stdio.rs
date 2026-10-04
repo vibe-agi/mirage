@@ -10,7 +10,6 @@ use mirage_model_server::engine::{
     Engine, EngineConfig, Job, JobEvent, RequestClass, Rollback, Sampling, SessionBackend, StopReason,
 };
 use mirage_model_server::session_backend::StdioSessionBackend;
-use tokio::sync::mpsc;
 
 fn job(id: &str, prompt: &[u32], max_new: u32) -> Job {
     Job {
@@ -26,7 +25,7 @@ fn job(id: &str, prompt: &[u32], max_new: u32) -> Job {
     }
 }
 
-async fn drain(mut rx: mpsc::UnboundedReceiver<JobEvent>) -> Vec<JobEvent> {
+async fn drain(mut rx: mirage_model_server::engine::JobEvents) -> Vec<JobEvent> {
     let mut events = Vec::new();
     while let Some(event) = rx.recv().await {
         events.push(event);

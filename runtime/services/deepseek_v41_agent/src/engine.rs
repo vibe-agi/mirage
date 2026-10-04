@@ -238,6 +238,20 @@ pub enum JobEvent {
     Failed(String),
 }
 
+/// Public response receiver. Resident output never passes through an unbounded bridge.
+pub enum JobEvents {
+    Legacy(mpsc::UnboundedReceiver<JobEvent>),
+    Resident(crate::resident_mailbox::Receiver),
+}
+impl std::fmt::Debug for JobEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("JobEvents") }
+}
+impl JobEvents {
+    pub async fn recv(&mut self) -> Option<JobEvent> {
+        match self { Self::Legacy(rx) => rx.recv().await, Self::Resident(rx) => rx.recv().await }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitError {
     EmptyPrompt,
@@ -404,6 +418,7 @@ pub struct AdmissionPermit {
 }
 
 pub struct Engine {
+    resident: Option<crate::resident_scheduler::Handle>,
     backend: Arc<dyn SessionBackend>,
     config: EngineConfig,
     permits: Arc<Semaphore>,
@@ -439,6 +454,7 @@ impl Engine {
     pub fn new(backend: Arc<dyn SessionBackend>, config: EngineConfig) -> Arc<Self> {
         let slots = backend.info().slots.iter().map(|&c| Slot::new(c)).collect();
         Arc::new(Self {
+            resident: None,
             backend,
             reservations: Arc::new(Semaphore::new(config.max_queue.saturating_add(1))),
             config,
@@ -452,6 +468,25 @@ impl Engine {
                 backend_stats: None,
             }),
         })
+    }
+
+    /// Explicit schema3 mode; all slots retain their advertised capacity.
+    pub fn new_resident(
+        backend: Arc<dyn SessionBackend>, config: EngineConfig,
+        resident_config: crate::resident_scheduler::ResidentConfig,
+    ) -> Result<Arc<Self>, String> {
+        let resident = crate::resident_scheduler::Handle::new(backend.clone(), config.clone(), resident_config)?;
+        let capacity = resident.snapshot().status.admission_capacity;
+        Ok(Arc::new(Self {
+            resident: Some(resident), backend, config,
+            reservations: Arc::new(Semaphore::new(capacity)),
+            permits: Arc::new(Semaphore::new(1)), waiting: AtomicUsize::new(0), running: AtomicBool::new(false),
+            state: Mutex::new(State { slots: Vec::new(), tick: 0, stats: EngineStats::default(), backend_stats: None }),
+        }))
+    }
+
+    pub fn resident_status(&self) -> Option<crate::resident_scheduler::ResidentStatus> {
+        self.resident.as_ref().map(|resident| resident.snapshot().status)
     }
 
     pub fn backend_info(&self) -> &BackendInfo {
@@ -470,6 +505,7 @@ impl Engine {
     }
 
     pub fn stats(&self) -> EngineStats {
+        if let Some(resident) = &self.resident { return resident.snapshot().stats; }
         self.state.lock().expect("engine state").stats.clone()
     }
 
@@ -487,6 +523,7 @@ impl Engine {
     }
 
     pub fn slots(&self) -> Vec<SlotSnapshot> {
+        if let Some(resident) = &self.resident { return resident.snapshot().slots; }
         let state = self.state.lock().expect("engine state");
         state
             .slots
@@ -506,27 +543,31 @@ impl Engine {
     }
 
     pub fn queue_depth(&self) -> usize {
+        if let Some(resident) = &self.resident { return resident.snapshot().status.queued; }
         self.waiting.load(Ordering::SeqCst)
     }
 
     pub fn busy(&self) -> bool {
+        if let Some(resident) = &self.resident { return resident.snapshot().status.active != 0; }
         self.running.load(Ordering::SeqCst)
     }
 
     /// False once the backend died; `backend_failure` says why.
     pub fn backend_healthy(&self) -> bool {
+        if self.resident.as_ref().is_some_and(|r| r.snapshot().failure.is_some()) { return false; }
         self.backend.is_healthy()
     }
 
     pub fn backend_failure(&self) -> Option<String> {
+        if let Some(failure) = self.resident.as_ref().and_then(|r| r.snapshot().failure) { return Some(failure); }
         self.backend.failure()
     }
 
     /// One executing request plus the configured waiting capacity.
-    pub fn admission_capacity(&self) -> usize { self.config.max_queue.saturating_add(1) }
+    pub fn admission_capacity(&self) -> usize { self.resident.as_ref().map_or_else(|| self.config.max_queue.saturating_add(1), |r| r.snapshot().status.admission_capacity) }
 
     pub fn try_reserve(self: &Arc<Self>) -> Result<AdmissionPermit, SubmitError> {
-        if !self.backend.is_healthy() {
+        if !self.backend_healthy() {
             return Err(SubmitError::Unavailable(
                 self.backend.failure().unwrap_or_else(|| "model backend exited".into()),
             ));
@@ -541,7 +582,7 @@ impl Engine {
     pub fn submit(
         self: &Arc<Self>,
         job: Job,
-    ) -> Result<mpsc::UnboundedReceiver<JobEvent>, SubmitError> {
+    ) -> Result<JobEvents, SubmitError> {
         let permit = self.try_reserve()?;
         self.submit_reserved(job, permit)
     }
@@ -550,12 +591,12 @@ impl Engine {
         self: &Arc<Self>,
         job: Job,
         permit: AdmissionPermit,
-    ) -> Result<mpsc::UnboundedReceiver<JobEvent>, SubmitError> {
+    ) -> Result<JobEvents, SubmitError> {
         assert!(std::sync::Weak::ptr_eq(&permit.owner, &Arc::downgrade(self)), "reservation belongs to another engine");
         if job.prompt.is_empty() {
             return Err(SubmitError::EmptyPrompt);
         }
-        if !self.backend.is_healthy() {
+        if !self.backend_healthy() {
             return Err(SubmitError::Unavailable(
                 self.backend.failure().unwrap_or_else(|| "model backend exited".into()),
             ));
@@ -569,6 +610,9 @@ impl Engine {
                 capacity,
             });
         }
+        if let Some(resident) = &self.resident {
+            return resident.submit(job, permit._permit).map(JobEvents::Resident);
+        }
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::unbounded_channel();
         let engine = self.clone();
@@ -576,10 +620,12 @@ impl Engine {
             let _reservation = permit;
             engine.run(job, tx).await;
         });
-        Ok(rx)
+        Ok(JobEvents::Legacy(rx))
     }
 
     /// Choose a slot and the kept prefix. Public for tests and diagnostics.
+    /// Resident mode returns a conservative zero-reuse estimate; the actor's
+    /// actual leased plan is reported by `JobEvent::Scheduled`.
     ///
     /// Slot 0 is the main slot (the backend lists the main slot first), the
     /// others are side slots. With more than one slot:
@@ -594,6 +640,7 @@ impl Engine {
     /// - a side request goes where it saves the most prefill overall
     ///   ([`RequestClass::Auxiliary`]).
     pub fn plan(&self, job: &Job) -> Plan {
+        if let Some(resident) = &self.resident { return resident.plan(job); }
         let mut state = self.state.lock().expect("engine state");
         state.tick += 1;
         let tick = state.tick;
@@ -778,7 +825,7 @@ impl Engine {
                 }
             }
         };
-        if !self.backend.is_healthy() {
+        if !self.backend_healthy() {
             let _ = tx.send(JobEvent::Failed(self.backend.failure().unwrap_or_else(|| "model backend exited".into())));
             return;
         }
@@ -1003,7 +1050,7 @@ mod tests {
         }
     }
 
-    async fn drain(mut rx: mpsc::UnboundedReceiver<JobEvent>) -> Vec<JobEvent> {
+    async fn drain(mut rx: JobEvents) -> Vec<JobEvent> {
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);

@@ -23,7 +23,6 @@ use mirage_model_server::session_backend::StdioSessionBackend;
 use mirage_model_server::testing::byte_level_tokenizer;
 use mirage_model_server::v4_service::{ServiceConfig, V4Service, router};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 const READY: &str = r#"{"schema_version":2,"event":"backend_ready","model":"test/dying","vocab_size":512,"slots":[{"max_positions":4096}],"rollback":"exact","prefill_chunk":64,"sampling":true}"#;
@@ -63,7 +62,7 @@ fn job(id: &str) -> Job {
     }
 }
 
-async fn drain(mut rx: mpsc::UnboundedReceiver<JobEvent>) -> Vec<JobEvent> {
+async fn drain(mut rx: mirage_model_server::engine::JobEvents) -> Vec<JobEvent> {
     let mut events = Vec::new();
     while let Some(event) = rx.recv().await {
         events.push(event);
