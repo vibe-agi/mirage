@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -18,7 +19,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/syscall.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -2858,20 +2861,56 @@ void test_resident_bank_bind_waits_for_run_completion() {
   const auto next = session.conversation_state(1).handle;
   put_input(session, 6);
   f.platform->block_wait();
-  std::exception_ptr run_error, bind_error;
-  std::atomic_bool binding{false}, bound{false};
+  std::exception_ptr run_error, bind_error, observation_error;
+  std::atomic<long> binder_tid{0};
+  std::atomic_bool returned{false}, finish_binder{false};
+  bool bound = false, contended = false;
   std::thread runner([&] { try { session.run(1); } catch (...) { run_error = std::current_exception(); } });
   f.platform->wait_until_blocked();
-  std::thread binder([&] {
-    binding.store(true, std::memory_order_release);
-    try { session.bind_state(next); bound.store(true, std::memory_order_release); }
-    catch (...) { bind_error = std::current_exception(); }
-  });
-  while (!binding.load(std::memory_order_acquire)) std::this_thread::yield();
-  const bool premature = bound.load(std::memory_order_acquire);
+  std::thread binder;
+  try {
+    binder = std::thread([&] {
+      binder_tid.store(::syscall(SYS_gettid), std::memory_order_release);
+      try { session.bind_state(next); bound = true; }
+      catch (...) { bind_error = std::current_exception(); }
+      returned.store(true, std::memory_order_release);
+      // No other blocking call after publishing TID: even a missing-lock
+      // mutant cannot be mistaken for a mutex wait in thread teardown.
+      while (!finish_binder.load(std::memory_order_acquire)) std::this_thread::yield();
+    });
+    // Linux qualification requires readable per-thread procfs wait channels.
+    // Observe an actual kernel futex wait, not merely a pre-call start flag.
+    // Wait-channel names also work when a translated userspace's syscall ABI
+    // differs from the host kernel's. A missing-lock bind instead returns.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!returned.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      if (const auto tid = binder_tid.load(std::memory_order_acquire); tid != 0) {
+        std::ifstream status("/proc/self/task/" + std::to_string(tid) + "/wchan");
+        std::string wait_channel;
+        require(static_cast<bool>(status >> wait_channel),
+                "bind contention test requires readable Linux thread procfs wait channels");
+        // Kernel versions use names such as futex_do_wait/futex_wait_queue.
+        // Running threads or hidden wait channels report "0", never success.
+        if (wait_channel.find("futex") != std::string::npos &&
+            wait_channel.find("wait") != std::string::npos) {
+          contended = true;
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  } catch (...) { observation_error = std::current_exception(); }
+  const bool premature = returned.load(std::memory_order_acquire);
+  // Always release and join, including failed observation/thread construction.
   f.platform->unblock_wait();
-  runner.join(); binder.join();
-  require(!premature && !run_error && !bind_error && bound &&
+  finish_binder.store(true, std::memory_order_release);
+  runner.join();
+  if (binder.joinable()) binder.join();
+  if (observation_error) std::rethrow_exception(observation_error);
+  require(!premature, "bind returned while run completion was held");
+  require(contended, "timed out observing binder futex wait; visible Linux procfs wait channels are required");
+  require(!run_error && !bind_error && bound &&
               session.active_state() == next && session.snapshot().position == 0 &&
               session.conversation_state(0).position == 1 && f.platform->pending_launches() == 0,
           "binding crossed an unfinished run boundary");
