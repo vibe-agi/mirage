@@ -4,6 +4,9 @@
 // through v4st::SessionStates with Config::layout = layout_v41 (checkpoint,
 // restore, auxiliary slot switch) on host memory.
 #include "v41_session_state.hpp"
+#include "prefill_checkpoints.hpp"
+#include <array>
+#include <limits>
 
 #include <cstdio>
 #include <cstring>
@@ -166,6 +169,7 @@ void store_round_trip() {
   config.layout = v41::layout_v41;
   v4st::SessionStates states(port, ops, config);
   check(states.checkpoint_bytes() == 5'267'456, "store checkpoint size");
+  check(!states.resident() && throws([&] { (void)states.generation(0); }), "legacy generation is unavailable");
   auto* ring = bytes_of(plan, "state.layer.21.window_kv");
   auto* tail = bytes_of(plan, "state.layer.8.compressor_kv_tail");
   auto* kv = bytes_of(plan, "state.layer.20.compressed_kv");
@@ -306,9 +310,374 @@ void fork_bytes() {
         "main keeps its bytes");
 }
 
+
+// A real small-capacity state bank; only scratch views alias across states.
+class ResidentPort final : public v4st::SessionPort, public v4st::ResidentStatePort {
+ public:
+  std::vector<std::unique_ptr<Plan>> plans;
+  std::vector<v4st::ResidentStateSnapshot> snapshots;
+  std::size_t selected{};
+  mutable std::size_t view_requests{};
+  bool poison{}, fail_bind{}, fail_reset{};
+  explicit ResidentPort(std::size_t count) {
+    for (std::size_t slot = 0; slot < count; ++slot) {
+      plans.push_back(std::make_unique<Plan>(4096, 4));
+      snapshots.push_back({1, 0, 4096});
+      const auto regions = v41::layout_v41(plans.back()->views, 0, 4096);
+      for (std::size_t i = 0; i < regions.size(); ++i)
+        if (slot && regions[i].role == v4st::Role::scratch) {
+          plans.back()->views[i].device = plans[0]->views[i].device;
+          plans.back()->storage[i].reset();
+        }
+    }
+  }
+  std::size_t count() const noexcept override { return plans.size(); }
+  std::size_t active() const noexcept override { return selected; }
+  v4st::ResidentStateSnapshot snapshot(std::size_t slot) const override { return snapshots.at(slot); }
+  std::vector<v4st::StateView> states(std::size_t slot) const override { ++view_requests; return plans.at(slot)->views; }
+  std::vector<v4st::StateView> states() const override { return states(selected); }
+  std::uint64_t position() const override { return snapshots[selected].position; }
+  std::uint64_t max_positions() const override { return 4096; }
+  bool poisoned() const override { return poison; }
+  void set_position(std::uint64_t p) override { snapshots[selected].position = p; }
+  void bind(std::size_t slot, std::uint64_t generation) override {
+    if (fail_bind || snapshots.at(slot).generation != generation) throw std::runtime_error("bind failed");
+    selected = slot;
+  }
+  void reset() override {
+    if (fail_reset) throw std::runtime_error("reset failed");
+    for (const auto& region : v41::layout_v41(states(), 0, 4096))
+      std::memset(region.device, 0, region.bytes);
+    ++snapshots[selected].generation;
+    snapshots[selected].position = 0;
+    poison = false;
+  }
+  void fill(unsigned char value, std::uint64_t p) {
+    for (const auto& region : v41::layout_v41(states(), 0, 4096))
+      if (region.role != v4st::Role::scratch) std::memset(region.device, value, region.bytes);
+    set_position(p);
+  }
+};
+struct CountingOps {
+  struct Copy { void* target; const void* source; std::size_t bytes; };
+  std::size_t allocations{}, releases{}, copies{}, zeros{}, fences{}, live_bytes{};
+  std::size_t fail_allocate{}, fail_copy{}, fail_fence{};
+  std::vector<Copy> ranges;
+  std::map<void*, std::size_t> held;
+  auto counts() const { return std::array{allocations, copies, zeros, fences}; }
+  v4st::DeviceOps ops() {
+    return {
+      [&](std::size_t n) -> void* {
+        if (++allocations == fail_allocate) throw std::runtime_error("allocate failed");
+        auto* p = new unsigned char[n](); held[p] = n; live_bytes += n; return p;
+      },
+      [&](void* p) { ++releases; live_bytes -= held.at(p); held.erase(p); delete[] static_cast<unsigned char*>(p); },
+      [&](void* dst, const void* src, std::size_t n) {
+        if (++copies == fail_copy) throw std::runtime_error("copy failed");
+        ranges.push_back({dst, src, n}); std::memmove(dst, src, n);
+      },
+      [&](void* dst, std::size_t n) { ++zeros; std::memset(dst, 0, n); },
+      [&] { if (++fences == fail_fence) throw std::runtime_error("fence failed"); }};
+  }
+};
+v4st::Config resident_config() {
+  v4st::Config c;
+  c.side_slots = 0; c.checkpoints = 3; c.aux_checkpoints = 2;
+  c.interval = 0; c.layout = v41::layout_v41;
+  return c;
+}
+void resident_selection_preserves_histories() {
+  for (auto count : {2U, 4U}) {
+    ResidentPort port(count); CountingOps ops;
+    v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+    mirage::experiments::deepseek_v41::serve::SessionCheckpoints adapter(states, 40);
+    check(states.resident() && states.slot_count() == count, "resident slot count");
+    check(states.aux_bytes() == 0 && states.scratch_bytes() == 0 && states.swaps() == 0, "resident has no swap allocation");
+    check(states.reserved_bytes() == (3 + (count - 1) * 2) * 5'267'456, "exact resident checkpoint payload");
+    for (std::size_t slot = 0; slot < count; ++slot) {
+      const auto before = ops.counts(); const auto views = port.view_requests;
+      states.select(slot);
+      check(before == ops.counts() && port.view_requests == views, "ordinary selection issues no DeviceOps or layout fetches");
+      check(states.regions()[0].device == port.plans[slot]->views[0].device, "regions follow selected state");
+      port.fill(0x11 + slot, 301);
+      adapter.open(301, 1);
+      for (unsigned layer = 0; layer < 40; ++layer) adapter.capture(301, layer);
+      adapter.close(301);
+      port.fill(0x51 + slot, 400);
+    }
+    for (std::size_t slot = 0; slot < count; ++slot) {
+      const auto before = ops.counts(); states.select(slot);
+      check(before == ops.counts() && port.position() == 400, "committed position preserved without copies");
+      states.restore(301);
+      for (const auto& r : states.regions()) {
+        const auto b = *static_cast<unsigned char*>(r.device);
+        if (r.role == v4st::Role::window || r.role == v4st::Role::tail)
+          check(b == 0x11 + slot, "adapter captures selected rings and tails");
+        if (r.role == v4st::Role::append_only) check(b == 0x51 + slot, "rollback keeps own append rows");
+      }
+    }
+  }
+}
+void resident_reset_isolated() {
+  ResidentPort port(4); CountingOps ops;
+  v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+  for (std::size_t i = 0; i < 4; ++i) { states.select(i); port.fill(0x31 + i, 301); states.checkpoint(v4st::CheckpointKind::turn); }
+  states.reset(1, true);
+  check(states.generation(1) == 2 && port.position() == 0 && states.checkpoints(1).empty(), "reset replaces only target generation and checkpoints");
+  for (auto i : {0U, 2U, 3U}) {
+    states.select(i);
+    check(port.position() == 301 && states.generation(i) == 1 && states.best(i, 301) == 301, "other state ownership survives full reset");
+    check(*static_cast<unsigned char*>(states.regions()[0].device) == 0x31 + i, "other resident bytes survive full reset");
+  }
+  port.poison = true;
+  check(throws([&] { states.reset(0, true); }) && states.active() == 3, "poisoned lane cannot reset inactive history");
+  states.reset(3, true);
+  check(!port.poison && states.generation(3) == 2, "poisoned active history can reset");
+}
+void resident_open_checkpoint_blocks_switch() {
+  ResidentPort port(2); CountingOps ops;
+  v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+  states.open(301, v4st::CheckpointKind::turn);
+  check(throws([&] { states.select(1); }) && throws([&] { states.reset(0, true); }) &&
+        throws([&] { states.fork(1, 0, 0); }), "open checkpoint blocks selection reset fork");
+  check(states.active() == 0 && states.open_checkpoints() == 1 && states.generation(0) == 1, "open ownership unchanged");
+  states.discard_open(); states.select(1);
+}
+void resident_bad_binding_is_atomic() {
+  ResidentPort port(2); CountingOps ops;
+  v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+  port.fill(0x42, 301); states.checkpoint(v4st::CheckpointKind::turn);
+  port.fail_bind = true;
+  check(throws([&] { states.select(1); }), "failed bind rejects switch");
+  check(states.active() == 0 && port.active() == 0 && states.best(0, 301) == 301, "failed bind preserves active checkpoint ownership");
+  check(states.regions()[0].device == port.plans[0]->views[0].device, "failed bind preserves region table");
+}
+
+
+void resident_fork_copies_valid_rows() {
+  for (auto position : {301U, 302U}) for (auto active : {0U, 1U, 2U}) {
+    ResidentPort port(4); CountingOps ops;
+    v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+    for (auto slot : {0U, 1U, 2U, 3U}) {
+      states.select(slot); port.fill(0x10 + slot, position);
+      states.checkpoint(v4st::CheckpointKind::shared_prefix);
+      // Append rows below the checkpoint remain valid; future rows are poison.
+      for (const auto& r : states.regions()) {
+        auto* bytes = static_cast<unsigned char*>(r.device);
+        if (r.role == v4st::Role::append_only) {
+          const auto valid = position / r.ratio * r.row_bytes;
+          std::memset(bytes + valid, 0xee, r.bytes - valid);
+        } else if (r.role != v4st::Role::scratch) std::memset(bytes, 0x70 + slot, r.bytes);
+        else std::memset(bytes, 0xab, r.bytes);
+      }
+      port.set_position(400);
+    }
+    // Independently restore the source for a byte oracle, then resume its live rings.
+    states.select(0); states.restore(position);
+    std::vector<std::vector<unsigned char>> expected;
+    for (const auto& r : states.regions()) {
+      const auto* b = static_cast<const unsigned char*>(r.device);
+      expected.emplace_back(b, b + r.bytes);
+      if (r.role == v4st::Role::window || r.role == v4st::Role::tail) std::memset(r.device, 0x70, r.bytes);
+    }
+    port.set_position(400);
+    states.select(active);
+    std::vector<std::vector<unsigned char>> inactive_bytes;
+    for (auto slot : {0U, 2U, 3U})
+      for (const auto& r : v41::layout_v41(port.plans[slot]->views, 0, 4096))
+        if (r.role != v4st::Role::scratch) {
+          const auto* b = static_cast<const unsigned char*>(r.device);
+          inactive_bytes.emplace_back(b, b + r.bytes);
+        }
+    const auto allocations = ops.allocations; ops.ranges.clear();
+    states.fork(1, 0, position);
+    check(states.active() == 1 && port.position() == position && states.generation(1) == 2 && states.forks() == 1,
+          "resident fork publishes target position and generation");
+    check(states.checkpoints(1) == std::vector<std::uint64_t>{position} && states.best(0, position) == position,
+          "resident fork retains independent checkpoint");
+    check(ops.allocations == allocations, "fork uses preallocated pool");
+    std::size_t saved = 0;
+    for (auto slot : {0U, 2U, 3U})
+      for (const auto& r : v41::layout_v41(port.plans[slot]->views, 0, 4096))
+        if (r.role != v4st::Role::scratch)
+          check(std::memcmp(r.device, inactive_bytes[saved++].data(), r.bytes) == 0,
+                "fork preserves every byte of all inactive persistent regions");
+    std::size_t append_bytes = 0, restored_bytes = 0, actual_bytes = 0;
+    for (std::size_t i = 0; i < states.regions().size(); ++i) {
+      const auto& r = states.regions()[i];
+      const auto* b = static_cast<const unsigned char*>(r.device);
+      if (r.role == v4st::Role::scratch) {
+        check(std::all_of(b, b + r.bytes, [](auto v) { return v == 0; }), "target reset may clear shared scratch");
+        for (const auto& copy : ops.ranges)
+          check(copy.target != r.device && copy.source != r.device, "fork never copies shared scratch");
+        continue;
+      }
+      const bool skipped = r.role == v4st::Role::tail && position % 2 == 0;
+      const auto valid = r.role == v4st::Role::append_only ? position / r.ratio * r.row_bytes : skipped ? 0 : r.bytes;
+      if (valid) check(std::memcmp(b, expected[i].data(), valid) == 0, "fork equals isolated restored source valid bytes");
+      check(std::all_of(b + valid, b + r.bytes, [](auto v) { return v == 0; }), "fork leaves unused rows and skipped tails reset");
+      if (r.role == v4st::Role::append_only) append_bytes += valid; else restored_bytes += valid;
+      std::size_t copied = 0;
+      for (const auto& copy : ops.ranges) if (copy.target == r.device) { copied += copy.bytes; check(copy.bytes == valid, "copy stops at exact valid prefix"); }
+      check(copied == valid, "each required region copied exactly once");
+    }
+    for (const auto& copy : ops.ranges) actual_bytes += copy.bytes;
+    check(actual_bytes == append_bytes + restored_bytes + states.checkpoint_bytes(), "exact fork copy payload");
+    states.select(0);
+    check(port.position() == 400 && states.generation(0) == 1, "fork preserves source position generation");
+    for (const auto& r : states.regions())
+      if (r.role == v4st::Role::window || r.role == v4st::Role::tail)
+        check(*static_cast<unsigned char*>(r.device) == 0x70, "fork preserves source live rings tails");
+    states.select(2);
+    check(port.position() == 400 && states.best(2, position) == position && states.generation(2) == 1,
+          "fork preserves third state ownership");
+    check(*static_cast<unsigned char*>(states.regions()[0].device) == 0x12, "fork preserves third state bytes");
+    states.select(1); port.fill(0x99, 350); states.restore(position);
+    check(*static_cast<unsigned char*>(states.regions()[1].device) == 0x10, "fork checkpoint can restore target");
+  }
+}
+void resident_admission_failures() {
+  for (unsigned mode = 0; mode < 21; ++mode) {
+    ResidentPort port(2); CountingOps ops; auto config = resident_config();
+    std::vector<unsigned char> unshared_scratch(16384);
+    switch (mode) {
+      case 0: port.plans.clear(); port.snapshots.clear(); break;
+      case 1: port.selected = 1; break;
+      case 2: port.snapshots[1].generation = 0; break;
+      case 3: port.snapshots[1].position = 1; break;
+      case 4: port.snapshots[1].max_positions = 2048; break;
+      case 5: config.side_slots = 1; break;
+      case 6: config.aux_positions = 1024; break;
+      case 7: std::swap(port.plans[1]->views[1], port.plans[1]->views[2]); break;
+      case 8: port.plans[1]->views[1].rows /= 2; break;
+      case 9: port.plans[1]->views[0].device = port.plans[0]->views[0].device; break;
+      case 10: port.plans[1]->views[1].device = static_cast<unsigned char*>(port.plans[1]->views[0].device) + 1; break;
+      case 11: port.plans[1]->views[0].device = reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 16); break;
+      case 12: port.plans[1]->views.back().device = unshared_scratch.data(); break;
+      case 13: port.plans[1]->views.pop_back(); break;
+      case 14: config.checkpoints = std::numeric_limits<std::size_t>::max(); break;
+      default:
+        config.layout = [&, mode](const auto& views, auto aux, auto capacity) {
+          auto r = v41::layout_v41(views, aux, capacity);
+          if (mode == 15) r[0].role = v4st::Role::unknown;
+          if (mode == 16 && views[0].device == port.plans[1]->views[0].device) r[0].ratio = 2;
+          if (mode == 17 && views[0].device == port.plans[1]->views[0].device) r[1].layer = 2;
+          if (mode == 18 && views[0].device == port.plans[1]->views[0].device) r[1].role = v4st::Role::tail;
+          if (mode == 19) r.back().checkpoint_bytes = 1;
+          if (mode == 20) r[1].checkpoint_bytes -= r[1].row_bytes;
+          return r;
+        };
+    }
+    check(throws([&] { v4st::SessionStates states(port, ops.ops(), config, &port); }), "bad resident admission rejected");
+    check(ops.allocations == 0, "geometry validation precedes device allocation");
+  }
+  for (std::size_t failure = 1; failure <= 5; ++failure) {
+    ResidentPort port(2); CountingOps ops; ops.fail_allocate = failure;
+    check(throws([&] { v4st::SessionStates states(port, ops.ops(), resident_config(), &port); }), "each checkpoint allocation can fail");
+    check(ops.held.empty() && ops.live_bytes == 0 && ops.releases == failure - 1, "constructor failure cleans all prior allocations");
+  }
+}
+void resident_stale_and_reset_failures() {
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    ResidentPort port(2); CountingOps ops;
+    v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+    port.fill(0x22, 301); states.checkpoint(v4st::CheckpointKind::turn);
+    if (mode == 0) ++port.snapshots[0].generation;
+    if (mode == 1) port.selected = 1;
+    if (mode < 2) {
+      const auto before = ops.counts();
+      check(throws([&] { (void)states.regions(); }) && throws([&] { states.restore(301); }) &&
+            throws([&] { states.open(302, v4st::CheckpointKind::turn); }) &&
+            throws([&] { states.capture(301, {}); }) && throws([&] { states.close(301); }) &&
+            throws([&] { states.checkpoint(v4st::CheckpointKind::turn); }), "stale active binding fails all region consumers closed");
+      check(before == ops.counts(), "stale binding causes no device operations");
+    } else {
+      if (mode == 2) ++port.snapshots[1].generation;
+      else port.snapshots[1].position = 1;
+      check(throws([&] { states.select(1); }) && states.active() == 0, "stale inactive generation or position rejected");
+    }
+  }
+  ResidentPort port(2); CountingOps ops;
+  v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+  port.fill(0x22, 301); states.checkpoint(v4st::CheckpointKind::turn);
+  states.select(1); port.fill(0x33, 301); states.checkpoint(v4st::CheckpointKind::turn);
+  port.fail_reset = true;
+  check(throws([&] { states.reset(1, true); }) && states.lost(1) && states.checkpoints(1).empty(), "failed reset invalidates target ownership");
+  check(states.best(0, 301) == 301, "failed reset preserves source checkpoint");
+  port.fail_reset = false; states.reset(1, true);
+  check(!states.lost(1) && states.generation(1) == 2, "reset recovers lost target");
+}
+void resident_fork_failures() {
+  // 9 append copies + 40 windows + 6 odd tails + checkpoint copy = 56.
+  for (std::size_t failure = 1; failure <= 57; ++failure) {
+    ResidentPort port(2); CountingOps ops;
+    {
+      v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+      port.fill(0x22, 301); states.checkpoint(v4st::CheckpointKind::turn);
+      const auto source = states.checkpoint_buffer(0, 301);
+      const auto fences = ops.fences;
+      if (failure <= 56) ops.fail_copy = ops.copies + failure;
+      else ops.fail_fence = ops.fences + 1;
+      check(throws([&] { states.fork(1, 0, 301); }), "every explicit fork copy and fence failure propagates");
+      check(states.lost(1) && states.checkpoints(1).empty() && states.forks() == 0 && port.position() == 0,
+            "failed fork never publishes target checkpoint or position");
+      check(ops.fences > fences && states.checkpoint_buffer(0, 301) == source && states.generation(0) == 1,
+            "failed fork drains work and preserves source checkpoint");
+      check(states.reserved_bytes() == ops.live_bytes, "failed fork returns unpublished pool buffer");
+      check(throws([&] { states.select(1); }), "failed fork target cannot be selected for work");
+      check(throws([&] { (void)states.regions(); }) &&
+            throws([&] { states.open(302, v4st::CheckpointKind::turn); }), "lost target cannot expose history or accept checkpoints");
+    }
+    check(ops.held.empty() && ops.live_bytes == 0, "failed fork has no leaked allocation");
+  }
+}
+
+
+void resident_checkpoint_pool_and_zero_limit() {
+  ResidentPort port(2); CountingOps ops;
+  {
+    auto config = resident_config(); config.checkpoints = 0;
+    v4st::SessionStates states(port, ops.ops(), config, &port);
+    check(states.reserved_bytes() == 0 && ops.allocations == 0 && states.checkpoint_limit(1) == 0,
+          "zero main checkpoint limit disables all allocations");
+    states.select(1); port.fill(0x11, 301);
+    check(throws([&] { states.checkpoint(v4st::CheckpointKind::turn); }) &&
+          throws([&] { states.fork(0, 1, 0); }), "disabled checkpoint pool rejects checkpoint and fork");
+    states.reset(1, false);
+  }
+  // Failed ordinary capture also returns its unpublished buffer to the bounded pool.
+  port.selected = 0;
+  {
+    v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+    port.fill(0x22, 301);
+    ops.fail_copy = ops.copies + 1;
+    check(throws([&] { states.checkpoint(v4st::CheckpointKind::turn); }) && states.checkpoints(0).empty(),
+          "failed checkpoint remains unpublished");
+    ops.fail_copy = 0;
+    for (auto position : {301U, 303U, 305U, 307U}) {
+      port.set_position(position); states.checkpoint(v4st::CheckpointKind::turn);
+    }
+    check(ops.allocations == 5 && states.checkpoints(0).size() == 3, "failed capture and eviction reuse bounded pool");
+    const auto source_generation = states.generation(0);
+    states.fork(1, 0, 0);
+    check(port.position() == 0 && states.checkpoints(1).empty() && states.generation(0) == source_generation,
+          "zero-position fork resets only target");
+  }
+  check(ops.held.empty(), "checkpoint pool allocations released exactly once");
+}
+
 }  // namespace
 
 int main() {
+  resident_checkpoint_pool_and_zero_limit();
+  resident_fork_copies_valid_rows();
+  resident_admission_failures();
+  resident_stale_and_reset_failures();
+  resident_fork_failures();
+  resident_selection_preserves_histories();
+  resident_reset_isolated();
+  resident_open_checkpoint_blocks_switch();
+  resident_bad_binding_is_atomic();
   classification_and_budgets();
   store_round_trip();
   side_slots_round_trip();

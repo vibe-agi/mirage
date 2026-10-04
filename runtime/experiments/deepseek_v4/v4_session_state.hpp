@@ -84,9 +84,29 @@ class SessionPort {
   [[nodiscard]] virtual std::uint64_t max_positions() const = 0;
   [[nodiscard]] virtual bool poisoned() const = 0;
   virtual void set_position(std::uint64_t position) = 0;
-  // Zero every state buffer, position 0 (ModelSession::reset).
+  // Reset the active history to position 0 (ModelSession::reset). Resident
+  // adapters replace its generation and may clear shared execution scratch;
+  // inactive persistent histories must remain unchanged.
   virtual void reset() = 0;
   [[nodiscard]] virtual std::vector<StateView> states() const = 0;
+};
+
+// Immutable region addresses and capacity; the caller owns this port for the
+// store lifetime. bind retires external work and atomically publishes all lane
+// bindings, leaving the old binding intact on failure.
+struct ResidentStateSnapshot final {
+  std::uint64_t generation{};
+  std::uint64_t position{};
+  std::uint64_t max_positions{};
+};
+class ResidentStatePort {
+ public:
+  virtual ~ResidentStatePort() = default;
+  [[nodiscard]] virtual std::size_t count() const noexcept = 0;
+  [[nodiscard]] virtual std::size_t active() const noexcept = 0;
+  [[nodiscard]] virtual ResidentStateSnapshot snapshot(std::size_t slot) const = 0;
+  [[nodiscard]] virtual std::vector<StateView> states(std::size_t slot) const = 0;
+  virtual void bind(std::size_t slot, std::uint64_t expected_generation) = 0;
 };
 
 // Device byte operations; copies may be asynchronous until fence().
@@ -235,12 +255,16 @@ struct Config final {
 // slot.
 class SessionStates final {
  public:
-  SessionStates(SessionPort& session, DeviceOps ops, Config config)
-      : session_(session), ops_(std::move(ops)), config_(config) {
+  SessionStates(SessionPort& session, DeviceOps ops, Config config, ResidentStatePort* resident = nullptr)
+      : session_(session), ops_(std::move(ops)), config_(config), resident_(resident) {
     ensure(ops_.allocate && ops_.release && ops_.copy && ops_.zero && ops_.fence,
            "V4 session-state device operations differ");
     const auto capacity = session_.max_positions();
     ensure(capacity >= 2, "V4 session capacity differs");
+    if (resident_) {
+      initialize_resident(capacity);
+      return;
+    }
     if (config_.side_slots == 0) config_.aux_positions = 0;
     if (config_.aux_positions > capacity) config_.aux_positions = capacity;
     ensure(config_.aux_positions == 0 || config_.aux_positions >= 2,
@@ -276,6 +300,10 @@ class SessionStates final {
         free_.push_back(ops_.allocate(checkpoint_bytes_));
   }
   ~SessionStates() {
+    if (resident_) {
+      for (auto* buffer : resident_buffers_) ops_.release(buffer);
+      return;
+    }
     for (auto& slot : slots_)
       for (auto& checkpoint : slot.checkpoints) ops_.release(checkpoint.buffer);
     for (auto* buffer : free_) ops_.release(buffer);
@@ -287,12 +315,23 @@ class SessionStates final {
   SessionStates(const SessionStates&) = delete;
   SessionStates& operator=(const SessionStates&) = delete;
 
+  [[nodiscard]] bool resident() const noexcept { return resident_ != nullptr; }
+  [[nodiscard]] std::uint64_t generation(std::size_t slot) const {
+    ensure(resident_ != nullptr, "V4 legacy slot has no resident generation");
+    validate_resident_active();
+    validate_resident_slot(slot);
+    return at(slot).generation;
+  }
   [[nodiscard]] std::size_t slot_count() const noexcept { return slots_.size(); }
   [[nodiscard]] std::uint64_t capacity(std::size_t slot) const { return at(slot).capacity; }
   [[nodiscard]] std::size_t active() const noexcept { return active_; }
   [[nodiscard]] bool exact_rollback() const noexcept { return config_.checkpoints != 0; }
   [[nodiscard]] bool lost(std::size_t slot) const { return at(slot).lost; }
-  [[nodiscard]] const std::vector<Region>& regions() const noexcept { return regions_; }
+  [[nodiscard]] const std::vector<Region>& regions() const {
+    validate_resident_active();
+    ensure(!resident_ || !slots_[active_].lost, "V4 resident history is lost");
+    return resident_ ? resident_regions_[active_] : regions_;
+  }
   [[nodiscard]] std::size_t checkpoint_bytes() const noexcept { return checkpoint_bytes_; }
   // Prefix bytes one side slot parks (its backup).
   [[nodiscard]] std::size_t aux_bytes() const noexcept { return aux_bytes_; }
@@ -312,6 +351,7 @@ class SessionStates final {
   }
   // Device bytes held beyond the Plan's own session state.
   [[nodiscard]] std::size_t reserved_bytes() const noexcept {
+    if (resident_) return resident_buffers_.size() * checkpoint_bytes_;
     std::size_t bytes = backups_.size() * aux_bytes_ + (scratch_ ? largest_aux_region_ : 0);
     for (const auto& slot : slots_) bytes += slot.checkpoints.size() * checkpoint_bytes_;
     for (const auto& item : open_) bytes += item.buffer ? checkpoint_bytes_ : 0;
@@ -324,11 +364,23 @@ class SessionStates final {
   // and set the position. No-op when it already is.
   void select(std::size_t slot) {
     at(slot);
+    if (resident_) {
+      validate_resident_active();
+      validate_resident_slot(slot);
+      ensure(!session_.poisoned() && open_.empty() && !slots_[slot].lost,
+             "V4 resident selection unavailable");
+      if (slot == active_) return;
+      const auto outgoing = session_.position();
+      resident_->bind(slot, slots_[slot].generation);
+      slots_[active_].position = outgoing;
+      active_ = slot;
+      return;
+    }
     if (slot == active_) return;
     ensure(!session_.poisoned(), "V4 slot switch on a failed session");
     slots_[active_].position = session_.position();
     ops_.fence();
-    for (const auto& region : regions_) {
+    for (const auto& region : regions()) {
       if (!region.aux_bytes) continue;
       auto* backup = static_cast<std::byte*>(backups_[parked_[slot]]) + region.aux_at;
       ops_.copy(scratch_, region.device, region.aux_bytes);
@@ -348,6 +400,10 @@ class SessionStates final {
   // whose bytes lived in the active buffers is lost (the engine recomputes it).
   void reset(std::size_t slot, bool full) {
     at(slot);
+    if (resident_) {
+      reset_resident(slot);
+      return;
+    }
     discard_open();
     if (full) {
       const auto active_position = session_.position();
@@ -363,7 +419,7 @@ class SessionStates final {
       session_.reset();
     } else {
       ops_.fence();
-      for (const auto& region : regions_)
+      for (const auto& region : regions())
         if (region.aux_bytes) ops_.zero(region.device, region.aux_bytes);
       ops_.fence();
       session_.set_position(0);
@@ -404,6 +460,7 @@ class SessionStates final {
   // Whether rank 0 wants a checkpoint of the active slot at `position`, and
   // of which kind (a hint there, else a periodic position).
   [[nodiscard]] std::optional<CheckpointKind> wanted(std::uint64_t position) const {
+    validate_resident_active();
     const auto& state = slots_[active_];
     if (state.limit == 0 || position == 0 || has(active_, position)) return std::nullopt;
     for (const auto& item : state.hints)
@@ -415,6 +472,7 @@ class SessionStates final {
   // The first wanted checkpoint position strictly inside (from, to), else `to`
   // (prefill chunks end there, so checkpoints sit exactly on the hints).
   [[nodiscard]] std::uint64_t next_boundary(std::uint64_t from, std::uint64_t to) const {
+    validate_resident_active();
     const auto& state = slots_[active_];
     auto result = to;
     if (state.limit == 0) return result;
@@ -430,25 +488,35 @@ class SessionStates final {
   // Snapshot the active slot at the session position (rank 0 decided the
   // position and the kind; rank 1 replays both).
   void checkpoint(CheckpointKind kind) {
+    validate_resident_active();
     auto& state = slots_[active_];
     const auto position = session_.position();
-    ensure(state.limit != 0 && position != 0 && !session_.poisoned(),
+    ensure(state.limit != 0 && position != 0 && !session_.poisoned() &&
+               (!resident_ || (!state.lost && open_.empty())),
            "V4 checkpoint differs");
     std::erase_if(state.hints, [&](const Hint& item) { return item.position <= position; });
     if (has(active_, position)) return;
     if (state.checkpoints.size() == state.limit) evict(state);
     Checkpoint checkpoint{position, take(), ++sequence_, kind};
-    ops_.fence();
-    for (const auto& region : regions_) {
-      if (skip(region, position)) continue;
-      ops_.copy(static_cast<std::byte*>(checkpoint.buffer) + region.checkpoint_at, region.device,
-                region.checkpoint_bytes);
+    try {
+      ops_.fence();
+      for (const auto& region : regions()) {
+        if (skip(region, position)) continue;
+        ops_.copy(static_cast<std::byte*>(checkpoint.buffer) + region.checkpoint_at, region.device,
+                  region.checkpoint_bytes);
+      }
+      ops_.fence();
+      const auto place = std::lower_bound(
+          state.checkpoints.begin(), state.checkpoints.end(), position,
+          [](const Checkpoint& item, std::uint64_t value) { return item.position < value; });
+      state.checkpoints.insert(place, checkpoint);
+    } catch (...) {
+      if (resident_) {
+        try { ops_.fence(); } catch (...) {}
+        free_.push_back(checkpoint.buffer);
+      }
+      throw;
     }
-    ops_.fence();
-    const auto place = std::lower_bound(
-        state.checkpoints.begin(), state.checkpoints.end(), position,
-        [](const Checkpoint& item, std::uint64_t value) { return item.position < value; });
-    state.checkpoints.insert(place, checkpoint);
     ++checkpoints_taken_;
   }
 
@@ -463,6 +531,7 @@ class SessionStates final {
   // Roll the active slot back to its checkpoint at `position` (0: empty the
   // slot). Checkpoints above it belong to the abandoned continuation.
   void restore(std::uint64_t position) {
+    validate_resident_active();
     const auto slot = active_;
     auto& state = slots_[slot];
     if (position == 0) {
@@ -475,7 +544,7 @@ class SessionStates final {
                !session_.poisoned(),
            "V4 rollback checkpoint is absent");
     ops_.fence();
-    for (const auto& region : regions_) {
+    for (const auto& region : regions()) {
       if (skip(region, position)) continue;
       ops_.copy(region.device, static_cast<const std::byte*>(found->buffer) + region.checkpoint_at,
                 region.checkpoint_bytes);
@@ -499,6 +568,10 @@ class SessionStates final {
   // parked. One of the two is a side slot, so `position` <= S. Cost: one or
   // two prefix copies (none through the scratch) and one checkpoint copy.
   void fork(std::size_t target, std::size_t source, std::uint64_t position) {
+    if (resident_) {
+      fork_resident(target, source, position);
+      return;
+    }
     at(target);
     at(source);
     ensure(target != source && !slots_[source].lost && !session_.poisoned(), "V4 slot fork differs");
@@ -518,7 +591,7 @@ class SessionStates final {
     if (active != target) {
       // The active slot parks in the target's backup (the target's bytes are discarded).
       auto* backup = static_cast<std::byte*>(backups_[parked_[target]]);
-      for (const auto& region : regions_)
+      for (const auto& region : regions())
         if (region.aux_bytes) ops_.copy(backup + region.aux_at, region.device, region.aux_bytes);
       parked_[active] = parked_[target];
       parked_[target] = live;
@@ -527,10 +600,10 @@ class SessionStates final {
     if (source != active) {
       // The source's prefix into the live buffers (a live source's bytes are there already).
       const auto* backup = static_cast<const std::byte*>(backups_[parked_[source]]);
-      for (const auto& region : regions_)
+      for (const auto& region : regions())
         if (region.aux_bytes) ops_.copy(region.device, backup + region.aux_at, region.aux_bytes);
     }
-    for (const auto& region : regions_) {
+    for (const auto& region : regions()) {
       if (skip(region, position)) continue;
       ops_.copy(region.device, static_cast<const std::byte*>(found->buffer) + region.checkpoint_at,
                 region.checkpoint_bytes);
@@ -558,8 +631,10 @@ class SessionStates final {
   // checkpoint prefix of `regions` (indices into regions()) from the live
   // state, close() publishes it. Both ranks make the same calls.
   void open(std::uint64_t position, CheckpointKind kind) {
+    validate_resident_active();
     auto& state = slots_[active_];
-    ensure(state.limit != 0 && position != 0 && position <= state.capacity && !session_.poisoned(),
+    ensure(state.limit != 0 && position != 0 && position <= state.capacity && !session_.poisoned() &&
+               (!resident_ || !state.lost),
            "V4 checkpoint differs");
     ensure(std::none_of(open_.begin(), open_.end(), [&](const Open& item) { return item.position == position; }),
            "V4 checkpoint is already open");
@@ -574,12 +649,13 @@ class SessionStates final {
     open_.push_back({position, take(), kind});
   }
   void capture(std::uint64_t position, std::span<const std::size_t> regions) {
+    validate_resident_active();
     const auto& item = opened(position);
     if (item.buffer == nullptr) return;
     ops_.fence();
     for (const auto index : regions) {
-      ensure(index < regions_.size(), "V4 checkpoint region differs");
-      const auto& region = regions_[index];
+      ensure(index < this->regions().size(), "V4 checkpoint region differs");
+      const auto& region = this->regions()[index];
       if (skip(region, position)) continue;
       ops_.copy(static_cast<std::byte*>(item.buffer) + region.checkpoint_at, region.device,
                 region.checkpoint_bytes);
@@ -587,6 +663,7 @@ class SessionStates final {
     ops_.fence();
   }
   void close(std::uint64_t position) {
+    validate_resident_active();
     const auto item = opened(position);
     std::erase_if(open_, [&](const Open& entry) { return entry.position == position; });
     auto& state = slots_[active_];
@@ -616,7 +693,7 @@ class SessionStates final {
   }
   [[nodiscard]] std::vector<std::pair<std::size_t, std::size_t>> checkpoint_ranges(std::uint64_t position) const {
     std::vector<std::pair<std::size_t, std::size_t>> ranges;
-    for (const auto& region : regions_)
+    for (const auto& region : regions())
       if (!skip(region, position)) ranges.emplace_back(region.checkpoint_at, region.checkpoint_bytes);
     return ranges;
   }
@@ -639,6 +716,7 @@ class SessionStates final {
   };
   struct Slot final {
     std::uint64_t capacity{};
+    std::uint64_t generation{};
     std::uint64_t position{};  // while inactive
     std::size_t limit{};
     std::vector<Hint> hints;   // pending, ascending position
@@ -688,6 +766,7 @@ class SessionStates final {
       free_.pop_back();
       return buffer;
     }
+    ensure(!resident_, "V4 resident checkpoint pool exhausted");
     return ops_.allocate(checkpoint_bytes_);
   }
   void drop_above(std::size_t slot, std::uint64_t position) {
@@ -743,9 +822,196 @@ class SessionStates final {
     list.erase(list.begin() + static_cast<std::ptrdiff_t>(victim));
   }
 
+  static std::size_t checked_add(std::size_t a, std::size_t b) {
+    ensure(b <= std::numeric_limits<std::size_t>::max() - a, "V4 resident byte total overflow");
+    return a + b;
+  }
+  static std::uintptr_t region_end(const Region& r) {
+    const auto begin = reinterpret_cast<std::uintptr_t>(r.device);
+    ensure(r.bytes <= std::numeric_limits<std::uintptr_t>::max() - begin,
+           "V4 resident address extent overflow");
+    return begin + r.bytes;
+  }
+  void initialize_resident(std::uint64_t capacity) {
+    ensure(config_.aux_positions == 0 && config_.side_slots == 0 && resident_->count() != 0 &&
+               resident_->active() == 0 && session_.position() == 0,
+           "V4 resident initial binding differs");
+    slots_.resize(resident_->count());
+    resident_regions_.reserve(slots_.size());
+    std::size_t buffers = 0;
+    for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
+      const auto snap = resident_->snapshot(slot);
+      ensure(snap.generation != 0 && snap.position == 0 && snap.max_positions == capacity,
+             "V4 resident initial snapshot differs");
+      const auto views = resident_->states(slot);
+      auto regions = config_.layout ? config_.layout(views, 0, capacity) : layout(views, 0);
+      ensure(!regions.empty() && regions.size() == views.size(), "V4 resident layout incomplete");
+      ensure(slot == 0 || regions.size() == resident_regions_[0].size(), "V4 resident region count differs");
+      std::size_t bytes = 0;
+      for (std::size_t i = 0; i < regions.size(); ++i) {
+        auto& r = regions[i];
+        const auto& v = views[i];
+        ensure(r.id == v.id && r.device == v.device && r.bytes == v.bytes && r.device &&
+                   v.rows && r.bytes && r.bytes % v.rows == 0 && r.row_bytes == r.bytes / v.rows &&
+                   r.checkpoint_bytes <= r.bytes && r.aux_bytes == 0,
+               "V4 resident region geometry differs");
+        ensure(r.role == Role::window || r.role == Role::tail ||
+                   r.role == Role::append_only || r.role == Role::scratch,
+               "V4 resident region role unsupported");
+        ensure((r.role != Role::scratch && r.role != Role::append_only) || r.checkpoint_bytes == 0,
+               "V4 resident workspace or append rows checkpointed");
+        ensure((r.role != Role::window && r.role != Role::tail) || r.checkpoint_bytes == r.bytes,
+               "V4 resident mutable region requires complete checkpoint");
+        if (r.role == Role::append_only)
+          ensure(r.ratio > 0 && capacity / static_cast<std::uint64_t>(r.ratio) <= r.bytes / r.row_bytes,
+                 "V4 resident append extent differs");
+        r.checkpoint_at = bytes;
+        r.aux_at = 0;
+        bytes = checked_add(bytes, r.checkpoint_bytes);
+        const auto end = region_end(r);
+        const auto begin = reinterpret_cast<std::uintptr_t>(r.device);
+        // Scratch is the only permitted alias, at exactly matching indices.
+        for (std::size_t prior_slot = 0; prior_slot <= slot; ++prior_slot) {
+          const auto& prior = prior_slot == slot ? regions : resident_regions_[prior_slot];
+          const auto count = prior_slot == slot ? i : prior.size();
+          for (std::size_t j = 0; j < count; ++j) {
+            const auto& other = prior[j];
+            if (r.role == Role::scratch && other.role == Role::scratch && i == j &&
+                r.device == other.device && r.bytes == other.bytes) continue;
+            ensure(end <= reinterpret_cast<std::uintptr_t>(other.device) || region_end(other) <= begin,
+                   "V4 resident state regions overlap");
+          }
+        }
+        if (slot) {
+          const auto& other = resident_regions_[0][i];
+          ensure(r.id == other.id && r.bytes == other.bytes && r.row_bytes == other.row_bytes &&
+                     r.role == other.role && r.ratio == other.ratio && r.layer == other.layer &&
+                     r.checkpoint_bytes == other.checkpoint_bytes && r.checkpoint_at == other.checkpoint_at &&
+                     (r.role != Role::scratch || r.device == other.device),
+                 "V4 resident layouts differ");
+        }
+      }
+      checkpoint_bytes_ = bytes;
+      resident_regions_.push_back(std::move(regions));
+      auto& state = slots_[slot];
+      state.capacity = capacity;
+      state.generation = snap.generation;
+      state.limit = !config_.checkpoints ? 0 : slot ? config_.aux_checkpoints : config_.checkpoints;
+      buffers = checked_add(buffers, state.limit);
+    }
+    ensure(checkpoint_bytes_ && buffers <= std::numeric_limits<std::size_t>::max() / checkpoint_bytes_,
+           "V4 resident checkpoint allocation overflow");
+    for (auto& state : slots_) state.checkpoints.reserve(state.limit);
+    free_.reserve(buffers);
+    resident_buffers_.reserve(buffers);
+    open_.reserve(buffers);
+    try {
+      for (std::size_t i = 0; i < buffers; ++i) {
+        auto* buffer = ops_.allocate(checkpoint_bytes_);
+        ensure(buffer != nullptr, "V4 resident checkpoint allocation failed");
+        resident_buffers_.push_back(buffer);
+        free_.push_back(buffer);
+      }
+    } catch (...) {
+      for (auto* buffer : resident_buffers_) ops_.release(buffer);
+      throw;
+    }
+  }
+  void validate_resident_slot(std::size_t slot) const {
+    const auto& state = at(slot);
+    const auto snap = resident_->snapshot(slot);
+    ensure(snap.generation == state.generation && snap.max_positions == state.capacity &&
+               snap.position <= state.capacity &&
+               snap.position == (slot == active_ ? session_.position() : state.position),
+           "V4 resident snapshot is stale");
+  }
+  void validate_resident_active() const {
+    if (!resident_) return;
+    ensure(resident_->count() == slots_.size() && resident_->active() == active_,
+           "V4 resident binding changed outside store");
+    validate_resident_slot(active_);
+  }
+  void reset_resident(std::size_t slot) {
+    validate_resident_active();
+    validate_resident_slot(slot);
+    ensure(open_.empty() && (!session_.poisoned() || slot == active_),
+           "V4 resident reset unavailable");
+    if (slot != active_) {
+      // A lost target is recoverable by reset, but cannot be selected for work.
+      const auto outgoing = session_.position();
+      resident_->bind(slot, slots_[slot].generation);
+      slots_[active_].position = outgoing;
+      active_ = slot;
+    }
+    auto& state = slots_[slot];
+    try {
+      session_.reset();
+      const auto snap = resident_->snapshot(slot);
+      ensure(resident_->active() == slot && snap.generation != 0 && snap.generation != state.generation &&
+                 snap.position == 0 && session_.position() == 0 && snap.max_positions == state.capacity,
+             "V4 resident reset did not replace generation");
+      state.generation = snap.generation;
+    } catch (...) {
+      mark_lost(slot);
+      state.hints.clear();
+      throw;
+    }
+    drop_above(slot, 0);
+    state.hints.clear();
+    state.lost = false;
+    state.position = 0;
+  }
+  void fork_resident(std::size_t target, std::size_t source, std::uint64_t position) {
+    validate_resident_active();
+    validate_resident_slot(target);
+    validate_resident_slot(source);
+    ensure(target != source && !slots_[source].lost && !session_.poisoned() && open_.empty() &&
+               slots_[target].limit != 0 && position <= slots_[target].capacity,
+           "V4 resident fork unavailable");
+    if (!position) { reset_resident(target); return; }
+    const auto& list = slots_[source].checkpoints;
+    const auto found = std::find_if(list.begin(), list.end(),
+                                   [&](const Checkpoint& c) { return c.position == position; });
+    ensure(found != list.end() && position <= resident_->snapshot(source).position,
+           "V4 resident fork checkpoint absent");
+    const auto checkpoint = *found;  // target reset must not affect source identity
+    reset_resident(target);
+    void* buffer = nullptr;
+    try {
+      buffer = take();
+      for (std::size_t i = 0; i < resident_regions_[target].size(); ++i) {
+        const auto& to = resident_regions_[target][i];
+        if (to.role == Role::append_only) {
+          const auto bytes = static_cast<std::size_t>(position / to.ratio) * to.row_bytes;
+          if (bytes) ops_.copy(to.device, resident_regions_[source][i].device, bytes);
+        } else if (!skip(to, position)) {
+          ops_.copy(to.device, static_cast<const std::byte*>(checkpoint.buffer) + to.checkpoint_at,
+                    to.checkpoint_bytes);
+        }
+      }
+      ops_.copy(buffer, checkpoint.buffer, checkpoint_bytes_);
+      ops_.fence();
+      session_.set_position(position);
+      slots_[target].checkpoints.push_back({position, buffer, ++sequence_, checkpoint.kind});
+      slots_[target].position = position;
+      ++forks_;
+    } catch (...) {
+      // Copies may already be queued. Attempt to retire them before making the
+      // unpublished buffer available again; the caller treats failure as fatal.
+      try { ops_.fence(); } catch (...) {}
+      if (buffer) free_.push_back(buffer);
+      mark_lost(target);
+      slots_[target].hints.clear();
+      throw;
+    }
+  }
+
   SessionPort& session_;
   DeviceOps ops_;
   Config config_;
+  ResidentStatePort* resident_{};
+  std::vector<std::vector<Region>> resident_regions_;
+  std::vector<void*> resident_buffers_;  // sole allocation ownership, including failed operations
   std::vector<Region> regions_;
   std::size_t checkpoint_bytes_{}, aux_bytes_{}, largest_aux_region_{};
   std::vector<Slot> slots_;
