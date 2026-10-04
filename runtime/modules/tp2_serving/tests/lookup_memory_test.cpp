@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <string_view>
 #include <vector>
@@ -19,7 +20,12 @@ struct alignas(std::max_align_t) Allocation {
 };
 }  // namespace
 
-void* operator new(std::size_t size) {
+// Keep the hidden malloc prefix behind a call boundary. When delete is inlined
+// into STL callers, GCC models new's result as only the requested object and
+// diagnoses the prefix access/free against that smaller object.
+[[gnu::noinline]] void* operator new(std::size_t size) {
+  if (size > std::numeric_limits<std::size_t>::max() - sizeof(Allocation))
+    throw std::bad_alloc();
   auto* header = static_cast<Allocation*>(std::malloc(sizeof(Allocation) + size));
   if (!header) throw std::bad_alloc();
   *header = Allocation{size, tracking};
@@ -29,7 +35,7 @@ void* operator new(std::size_t size) {
   }
   return header + 1;
 }
-void operator delete(void* pointer) noexcept {
+[[gnu::noinline]] void operator delete(void* pointer) noexcept {
   if (!pointer) return;
   auto* header = static_cast<Allocation*>(pointer) - 1;
   if (header->counted) live_bytes -= header->bytes;
@@ -54,6 +60,44 @@ struct Window {
 struct Measurement { std::size_t warm{}, final{}, peak{}; };
 void print(const char* name, Measurement bytes) {
   std::printf("%s: warm=%zu final=%zu peak=%zu bytes\n", name, bytes.warm, bytes.final, bytes.peak);
+}
+
+// Overflow must fail before allocating or changing the measurement counters.
+void oversized_allocations_fail_without_accounting() {
+  Window window;
+  // Force a runtime request so compiler allocation-size diagnostics do not
+  // reject the intentional failure case before our boundary can handle it.
+  volatile std::size_t size = std::numeric_limits<std::size_t>::max();
+  for (const bool array : {false, true}) {
+    void* pointer = nullptr;
+    bool rejected = false;
+    try {
+      pointer = array ? ::operator new[](size) : ::operator new(size);
+    } catch (const std::bad_alloc&) {
+      rejected = true;
+    }
+    if (array) ::operator delete[](pointer);
+    else ::operator delete(pointer);
+    expect(rejected, "oversized allocation throws bad_alloc");
+    expect(live_bytes == 0 && peak_bytes == 0, "failed allocation leaves counters unchanged");
+  }
+}
+
+// A real lookup can outlive the window that counted its allocations. Release
+// must use each allocation's recorded status, even after tracking is disabled.
+void lookup_destruction_after_window_releases_allocations() {
+  std::array<std::int64_t, 128> history{};
+  for (std::size_t i = 0; i < history.size(); ++i) history[i] = static_cast<std::int64_t>(i);
+  std::optional<ts::PromptLookup> lookup;
+  {
+    Window window;
+    lookup.emplace();
+    lookup->append(history);
+    expect(live_bytes > 0, "lookup allocations are tracked inside window");
+  }
+  expect(live_bytes > 0, "ending window preserves live lookup accounting");
+  lookup.reset();
+  expect(live_bytes == 0, "lookup destruction outside window releases tracked allocations");
 }
 
 // Missing tail removal leaks repeated positions; missing empty-key removal
@@ -276,6 +320,8 @@ void benchmark() {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "--benchmark") { benchmark(); return 0; }
+  oversized_allocations_fail_without_accounting();
+  lookup_destruction_after_window_releases_allocations();
   rollback_memory(false);
   rollback_memory(true);
   shortened_history_releases_capacity(false);
