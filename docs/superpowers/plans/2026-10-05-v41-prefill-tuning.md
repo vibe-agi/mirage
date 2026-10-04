@@ -76,7 +76,7 @@ Plain4096 continuous two-history run completed229376 total tokens per history, t
 
 ### Task 4: Add opt-in prefill duty control at existing safe yield boundaries
 
-**Files:** Modify `runtime/services/deepseek_v41_agent/src/resident_scheduler.rs`, its `resident_scheduler/tests.rs`, `serving_config.rs`, existing serving configuration tests, and the service README configuration reference. Do not change native/kernel/protocol code or dependencies. A small helper module is allowed only if it keeps timing arithmetic isolated and tested.
+**Files:** Modify `runtime/services/deepseek_v41_agent/src/resident_scheduler.rs`, its `resident_scheduler/tests.rs`, `serving_config.rs`, existing serving configuration tests in `src/main.rs`, and `docs/operations/v41-cursor-serving.md`. Do not change native/kernel/protocol code or dependencies. A small helper module is allowed only if it keeps timing arithmetic isolated and tested.
 
 **Interfaces:** `ResidentConfig.prefill_duty_percent: usize`, default100, parsed from `MIRAGE_CURSOR_PREFILL_DUTY_PERCENT`, valid1..100 only. Expose the configured value in `ResidentStatus`/health. Keep `SessionBackend`, `CursorCommand`, existing request schema and native transport unchanged. One global scheduler timestamp controls when the next prefill-class Advance is eligible.
 
