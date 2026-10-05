@@ -35,9 +35,9 @@
 
 - [x] Copy the already tested helpers with only root-path changes, preserve their original hashes and exact deltas, and pin the approved source/build/reviews. Verify main product files equal2f6d9d6; reuse frontendSHA256157594223c9b24519f7e034670a08954883682c9b22ed9c259967d168e06b6cb and hash-verified native bundles. No redundant rebuild or unchanged CPU suite.
 - [x] Inventory/capture current production on both hosts into the fresh root while it is running; stage both capacity and later client fixtures, then identity-check and stop only that captured service.
-- [ ] Run `python3 -u run-http-gate.py http2-business-capacity capacity 7200`. Preserve all32 growth checkpoints: each history's actual input+output reaches32768 through1048576; both advance at least twice before each first terminal. Check512K explicitly and continue to1M without injected cooling sleeps.
-- [ ] Require actual1048560input+16output, final position1048575, same token sequence/digest versus the original identical inputs, one-token overflowHTTP400 without native mutation, full-history continuation and parent/child replay. Report actual native/public overlap separately and retain all failures.
-- [ ] Verify guard metrics and clean matching paired shutdown. On failure preserve evidence and diagnose that specific failure; retain working rollback. Do not start a stability soak instead of finishing functional acceptance.
+- [x] Run `python3 -u run-http-gate.py http2-business-capacity capacity 7200`. Preserve all32 growth checkpoints: each history's actual input+output reaches32768 through1048576; both advance at least twice before each first terminal. Check512K explicitly and continue to1M without injected cooling sleeps.
+- [x] Require actual1048560input+16output, final position1048575, same token sequence/digest versus the original identical inputs, one-token overflowHTTP400 without native mutation, full-history continuation and parent/child replay. Report actual native/public overlap separately and retain all failures.
+- [x] Verify guard metrics and clean matching paired shutdown. On failure preserve evidence and diagnose that specific failure; retain working rollback. Do not start a stability soak instead of finishing functional acceptance.
 
 ### Task 2: Real-client functionality and a usable1M concurrent endpoint
 
@@ -53,3 +53,9 @@
 ## Self-review
 
 The latest user instruction changes delivery order, not token correctness or physical evidence. Task1 directly proves final-source1M concurrency; Task2 provides the actual client workflow and usable endpoint. Frozen native arithmetic, previous reviews and unchanged tests are reused with explicit identities. Any deployment remains a concrete tested functional trial with long reliability status reported separately. No new approval question or24h prerequisite is introduced.
+
+## Actual execution receipts
+
+Task1 completed2026-10-05 16:15SGT onfrozen15759422 frontend/nativeff1. All32incrementalcheckpoints through1048576each matchedprioridenticalinputtokens/positions/digests;1tokenoverflowHTTP400leftnativetraceunchanged. Full main andparent/child role replays exact; fullreplaynative15/14tokens beforefirstdone,public16/14chunks. Lastgrowthshortoutputs didnot overlap, preserved separately. Generation/boundary5591.942s pluscountpreparation53.644s; max68/75C,minavailable13.817/15.522GiB,minSM2398/2392MHz,newthermal0,boot/linkunchanged. PairedExit0/OOMfalse/proof1773/steps1074/failed0. Receipts inbusiness-ready gate-http2-business-capacity:qualification-result.json,final-capacity-assessment.json,full-1m-native-decode-assessment.json. Thisdoesnotestablishfourfilled1M or natural-language1Mquality.
+
+Task2 actualclientcasehttp4-business-clients launched16:17SGT withNO_PROXY/no_proxy localhostbypass; session54975, phasesclaude6/claudelong/claudesustained. Testedbinaryunchanged, ready4x1048576/q4096/duty50. Capacitysession11750complete, no longeractive. Sourceadaptationreviewsalreadyapproved; remainingruntimeclient/endpointchecks govern functionalavailability. No24hsoak.
