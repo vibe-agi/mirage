@@ -126,3 +126,31 @@ Task3→6 shares request-local row accessors and resident/legacy routing; Task6 
 ## Reviewed real-client checkpoint
 
 Task6 artifact74d983e approved C0/I0/M0;31 local tests passed. Reviewed recheck of a separate copy of the same real run is6/6 business PASS. Original5/6, requests/transcripts/native trace and strictthreechildFAIL are SHA256-preserved; no new model/client run is claimed. Cache evidence proves logical retained prefix, not physical replay work. P11 controller measurement scope also independently accepted C0/I0/M0, explicitly excluding filled-history public decode concurrency. The fresh dualcapacity trial continues; actual512K/1M, full-history decode concurrency, long clients, matched performance and sustained stability are pending.
+
+
+### Task 7: Add a sustained real three-child workload without changing existing verdicts
+
+**Files:** Only the owned qualification repository `/home/developer/.cache/mirage-ops/v41-prefill-capacity-20261005/claude-harness/v41_e2e.py` and `test_resident_checks.py`, base74d983ef7cf031f140f8a7e0a4176b862c5e902b. Preserve all existing session prompts, sets, run machinery, native validator, original/frozen harnesses and raw evidence. No product changes or model requests in the implementation task.
+
+**Interfaces:** Add one opt-in session `cc-subagents-report` to `SESSIONS`, dispatched through the existing `run_claude_session`. Route its business check to the existing `check_subagents` unchanged. Do not add it to the existing default sets. The unchanged native validator accepts `--session cc-subagents-report` and explicit one-operation-per-real-child selection; any proof must cover all three children and satisfy the same two-yields-before-first-terminal rule.
+
+**Measured trigger and scope:** In the original six-session run, three short children completed correct tool work but streamed dispatch staggered their arrivals; all eight possible one-turn-per-child native selections failed the strict overlap criterion. This supplementary workload asks for longer real reports so sustained overlap can be measured, without rewriting the original failure, delaying requests in the proxy, inventing progress or weakening any validator. A report prompt is an offered workload, not proof that the model obeyed it or that concurrency passed.
+
+- [ ] Add a new prompt that asks the real Claude Code main to dispatch three general-purpose foreground Agent tasks in parallel in one batch, with brief dispatch descriptions. Preserve the existing three fact questions: word count from data/words.txt, relay port from NOTES.md, git commit count. Each child must use actual tools and deliver a 350–450-word factual audit report including its numeric answer, command or source used, observed evidence and limits; main then returns one line combining the three numeric answers. Reports must not invent source evidence. Add a distinct session tag. Leave the old short prompt byte-for-byte unchanged.
+- [ ] Add focused RED fixtures proving the new session cannot fall through to generic nonempty-answer success: correct three-child tool work plus answer and retained main passes; wrong answer, missing child/tool work, invalid slot or HTTP failure fails. Use existing fixtures/validators rather than copying their implementation. Existing session behavior and strict native checks remain unchanged.
+- [ ] Implement only the new session definition and explicit business-check routing; run the affected fixture tests and record RED/GREEN commands/results. No mock-script expansion or unrelated cleanup is required for this explicitly selected actual-model workload. If the existing mock path cannot run the new scenario, document that scope rather than claiming mock coverage.
+- [ ] Obtain independent scoped review, freeze the resulting harness, then controller runs this supplementary session under the same four-slot duty50 service and paired guards. Record actual per-child output lengths, HTTP/service joins, main cache, CLI results and raw native selection evidence. Business PASS alone cannot satisfy concurrency. If no one-operation-per-child selection passes unchanged native validation, retain FAIL and investigate the actual scheduling trace.
+
+## Task7 preflight and ruling
+
+| Pair/task | Interface | Finding |
+| --- | --- | --- |
+| 3/6→7 | Existing session business routing, corrected cache checks and unchanged native validator | New opt-in workload reuses established checks; existing six sessions and their receipts remain untouched. |
+| 5→7 | Controller GPU windows and frozen harness | Local implementation/review is independent of the live capacity run; actual requests wait for its clean completion. |
+| Task7 | Prompt, business assertions and native proof | Longer requested reports create an opportunity for overlap; only actual traces determine whether concurrency passed. |
+
+P12 Ruling: Add an explicitly separate sustained three-child real-client workload after the short actual workload failed strict overlap — asynchronous streamed dispatch and short outputs left no common three-child execution interval; a longer offered workload can measure the intended concurrent service behavior without weakening the validator — if the workload still serializes, retain its FAIL and diagnose the observed schedule; neither business success nor requested report length can qualify concurrency.
+
+## Live capacity checkpoint — 2026-10-05 09:52 SGT
+
+Both actual histories passed524272input+16output, final native position524287, with13/25advances beforefirstterminal and actual public overlap observed. This512K checkpoint is a partial milestone in the still-running dual1M case, not a completed whole-case qualification. Through the recorded snapshot both hostsmax73C, minimumSM2398MHz, no new thermal counters, boot/link unchanged. Raw receipt is in gate-http2-duty50-capacity-native/checkpoint-snapshots/20261005T015252Z-512k-receipt.json. The earlier duty100 failure remains unchanged.
