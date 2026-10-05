@@ -1,5 +1,7 @@
 """CPU-only handoff failures: no SSH, GPU, model request, or service signal."""
 import copy
+import contextlib
+import io
 import errno
 import subprocess
 import importlib.util
@@ -512,5 +514,76 @@ class PythonFrameReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'thread'):m.python_frame_from_memory(base,read_at)
         number(thread+8,0);number(bytecode+16,99999999)
         with self.assertRaisesRegex(RuntimeError,'bytecode'):m.python_frame_from_memory(base,read_at)
+
+
+
+class NativeContainerIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        root=Path(self.tmp.name)
+        self.remote=m.Remote(root,1,business_root=root/'br')
+        self.remote.work.mkdir(parents=True)
+        m.save(self.remote.work/'identity.json',{'rank':1,'case':m.CASE,'boot_id':'boot','id':'retained'})
+        self.remote.boot=lambda:'boot'
+        self.info={'Id':'retained','Image':m.IMAGE,'HostConfig':{'AutoRemove':False},'Mounts':[],
+                   'Config':{'Labels':{'mirage.qual':'prefill-duty-20261005'}},
+                   'State':{'Running':True,'Pid':4008047,'StartedAt':'original-start'}}
+        self.after=copy.deepcopy(self.info)
+        calls=[0]
+        def inspect(cid):
+            calls[0]+=1
+            return copy.deepcopy(self.info if calls[0]==1 else self.after)
+        self.remote.inspect=inspect
+        self.remote.status=lambda:{'state':copy.deepcopy(self.info['State']),'sample':sample()}
+        self.raw=json.dumps({'pid':1,'state':'S','ticks':'54321','sha256':'a'*64})
+        self.commands=[]
+        def command(argv,timeout=10):
+            self.commands.append((argv,timeout));return self.raw
+        self.remote.command=command
+        patch=mock.patch.object(m,'proc_identity',side_effect=PermissionError('host root native exe inaccessible'))
+        patch.start();self.addCleanup(patch.stop)
+    def test_denied_host_proc_uses_bounded_verified_container_pid1(self):
+        result=self.remote.snapshot()
+        self.assertEqual(result['native'],{'pid':4008047,'ticks':'54321','sha256':'a'*64})
+        argv,timeout=self.commands[0]
+        self.assertEqual(argv[:7],['docker','exec','--user','0','retained','python3','-c'])
+        self.assertLessEqual(timeout,10)
+        self.assertEqual(len(self.commands),1)
+    def test_exec_payload_parses_actual_pid1_stat_and_executable_bytes(self):
+        fields=['S']+['0']*18+['54321']+['0']*8
+        stat='1 (native ) worker) '+' '.join(fields)
+        def command(argv,timeout):
+            with mock.patch.object(Path,'read_text',return_value=stat), \
+                 mock.patch.object(Path,'read_bytes',return_value=b'native executable'), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                exec(compile(argv[-1],'<container-identity>','exec'),{})
+            return out.getvalue()
+        self.remote.command=command
+        native=self.remote.snapshot()['native']
+        self.assertEqual(native,{'pid':4008047,'ticks':'54321','sha256':m.hashlib.sha256(b'native executable').hexdigest()})
+    def test_container_pid_restart_or_identity_race_is_rejected(self):
+        for change in ({'Pid':4008048},{'Running':False},{'StartedAt':'restarted'}):
+            with self.subTest(change=change):
+                self.after=copy.deepcopy(self.info);self.after['State'].update(change)
+                # Every snapshot must begin from the same verified original observation.
+                values=iter([copy.deepcopy(self.info),self.after])
+                self.remote.inspect=lambda _:next(values)
+                with self.assertRaisesRegex(RuntimeError,'native changed'):self.remote.snapshot()
+        self.after=copy.deepcopy(self.info);self.after['Id']='different'
+        values=iter([copy.deepcopy(self.info),self.after]);self.remote.inspect=lambda _:next(values)
+        with self.assertRaisesRegex(RuntimeError,'native changed'):self.remote.snapshot()
+    def test_malformed_dead_or_noninit_identity_is_rejected(self):
+        good=self.raw
+        for bad in ('bad output',good.replace('\"pid\": 1','\"pid\": 2'),good.replace('\"S\"','\"Z\"'),good.replace('a'*64,'badsha')):
+            with self.subTest(kind=bad[:20]):
+                self.raw=bad;self.remote.inspect=lambda _:copy.deepcopy(self.info)
+                with self.assertRaisesRegex(RuntimeError,'native identity'):self.remote.snapshot()
+    def test_stopped_native_does_not_exec(self):
+        self.info['State']['Running']=False
+        result=self.remote.snapshot()
+        self.assertIsNone(result['native']);self.assertFalse(self.commands)
+    def test_exec_timeout_is_not_treated_as_identity(self):
+        self.remote.command=lambda *args,**kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired('docker exec',5))
+        with self.assertRaises(subprocess.TimeoutExpired):self.remote.snapshot()
 
 if __name__=='__main__':unittest.main()

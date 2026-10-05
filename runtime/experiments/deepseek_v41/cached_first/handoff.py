@@ -479,9 +479,31 @@ class Remote:
                'running':info['State']['Running'],'sample':status['sample'],'native':None,'frontend':None,
                **{k:v for k,v in status.items() if k in ('frontend_alive','health_http','health')}}
         if row['running']:
-            native = proc_identity(info['State']['Pid']); native.pop('state')
-            row['native'] = native
-            require(self.inspect(info['Id'])['State']['Pid'] == native['pid'],'native changed during capture')
+            # The SSH user cannot read root-owned host /proc/PID/exe. PID1 in
+            # this verified retained container has the same kernel startticks;
+            # Docker inspect supplies its host PID. Never broaden host permissions.
+            host_pid = info['State']['Pid']
+            require(type(host_pid) is int and host_pid > 0 and info['State']['StartedAt'],
+                    'native identity missing host PID/start')
+            code = ("import hashlib,json;from pathlib import Path; p=Path('/proc/1'); "
+                    "raw=(p/'stat').read_text(); fields=raw.rsplit(')',1)[1].split(); "
+                    "print(json.dumps({'pid':int(raw.split(' ',1)[0]),'ticks':fields[19],"
+                    "'sha256':hashlib.sha256((p/'exe').read_bytes()).hexdigest(),'state':fields[0]}))")
+            try:
+                native = json.loads(self.command(['docker','exec','--user','0',info['Id'],
+                                                 'python3','-c',code],5))
+                require(type(native['pid']) is int and native['pid'] == 1 and
+                        isinstance(native['ticks'],str) and native['ticks'].isdigit() and
+                        native['state'] not in ('Z','X') and isinstance(native['sha256'],str) and
+                        len(native['sha256']) == 64 and all(c in '0123456789abcdef' for c in native['sha256']),
+                        'native identity invalid inside container')
+            except (ValueError,KeyError,TypeError) as exc:
+                raise RuntimeError('native identity invalid inside container') from exc
+            after = self.inspect(info['Id'])
+            require(after['Id'] == info['Id'] and after['Image'] == info['Image'] and
+                    after['State']['Running'] is True and after['State']['Pid'] == host_pid and
+                    after['State']['StartedAt'] == info['State']['StartedAt'], 'native changed during capture')
+            row['native'] = {'pid':host_pid,'ticks':native['ticks'],'sha256':native['sha256']}
         if self.rank == 0:
             meta = read(self.work/'frontend-identity.json')
             row['frontend'] = {k:meta[k] for k in ('pid','ticks','sha256','boot_id')}
