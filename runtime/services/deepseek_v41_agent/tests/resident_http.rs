@@ -778,3 +778,114 @@ async fn application_cursor_mode_actual_cpp() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn application_shutdown_drains_live_paced_sse() {
+    // Controlled CPU child runs a 2-second nonterminal prefill. SIGTERM must
+    // drain the real executable while its SSE body still retains the Engine.
+    let dir = std::env::temp_dir().join(format!("mirage-paced-main-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tokenizer_path = dir.join("tokenizer.json");
+    tokenizer().save(&tokenizer_path, false).unwrap();
+    let trace = dir.join("commands");
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/paced_cursor_child.py"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut app = tokio::process::Command::new(env!("CARGO_BIN_EXE_mirage-model-server"))
+        .env("MIRAGE_CURSOR_BACKEND", "1")
+        .env("MIRAGE_BACKEND", "python3")
+        .env(
+            "MIRAGE_BACKEND_ARGS",
+            format!("-u {fixture} {}", trace.display()),
+        )
+        .env("MIRAGE_TOKENIZER", &tokenizer_path)
+        .env("MIRAGE_ALLOW_UNVERIFIED_TOKENIZER", "1")
+        .env("MIRAGE_FRONTEND", "deepseek-v4.1")
+        .env("SERVER_ADDR", address.to_string())
+        .env("MIRAGE_CURSOR_QUANTUM", "2")
+        .env("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", "1")
+        .env("MIRAGE_CURSOR_SHUTDOWN_S", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut socket = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(socket) = TcpStream::connect(address).await {
+                break socket;
+            }
+            assert!(
+                app.try_wait().unwrap().is_none(),
+                "main exited before request"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = message(
+        "live request remains incomplete throughout shutdown",
+        Some(16),
+        true,
+    )
+    .to_string();
+    socket.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}", request.len()).as_bytes()).await.unwrap();
+    let mut bytes = vec![];
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !String::from_utf8_lossy(&bytes).contains("text/event-stream") {
+            let mut buffer = [0; 4096];
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(count, 0, "SSE closed before shutdown");
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+        while std::fs::read_to_string(&trace).unwrap_or_default() != "begin\nadvance\nyield\n" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("live SSE and nonterminal prefill boundary");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!String::from_utf8_lossy(&bytes).contains("event: error"));
+    assert!(app.try_wait().unwrap().is_none());
+    let app_pid = app.id().unwrap();
+    let child_pid = std::fs::read_to_string(trace.with_extension("pid")).unwrap();
+    assert!(
+        tokio::process::Command::new("kill")
+            .args(["-TERM", &app_pid.to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    // Keep the socket alive and consume the application's error; no receiver
+    // drop, new request or pacing-deadline wake can make this drain pass.
+    let output = tokio::time::timeout(Duration::from_secs(2), async {
+        socket.read_to_end(&mut bytes).await.unwrap();
+        app.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("application shutdown must promptly fail/drain live paced SSE");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(text.matches("event: error").count(), 1, "{text}");
+    assert!(text.contains("cursor backend shutdown"), "{text}");
+    assert!(!text.contains("event: message_stop"));
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "begin\nadvance\nyield\n"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{}", child_pid.trim())).exists(),
+        "shutdown reaped child"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -111,6 +111,7 @@ pub struct TextBackend {
     capabilities: CursorCapabilities,
     state: Mutex<State>,
     failure: Mutex<Option<String>>,
+    stop: tokio::sync::watch::Sender<bool>,
     replies: Vec<Vec<u32>>,
     delay: Duration,
     pub commands: Mutex<Vec<String>>,
@@ -126,6 +127,7 @@ impl TextBackend {
                 live: HashMap::new(),
             }),
             failure: Mutex::new(None),
+            stop: tokio::sync::watch::channel(false).0,
             replies,
             delay,
             commands: Mutex::new(vec![]),
@@ -274,8 +276,12 @@ impl CursorBackend for TextBackend {
     fn operation_timeout(&self) -> Duration {
         Duration::from_secs(2)
     }
+    fn failure_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
     fn fail(&self, message: String) {
-        *self.failure.lock().unwrap() = Some(message);
+        self.failure.lock().unwrap().get_or_insert(message);
+        self.stop.send_replace(true);
     }
     fn exchange(
         &self,
@@ -325,6 +331,9 @@ impl CursorBackend for TracedCpp {
     }
     fn operation_timeout(&self) -> Duration {
         self.child.operation_timeout()
+    }
+    fn failure_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.child.failure_signal()
     }
     fn fail(&self, message: String) {
         self.child.fail(message);

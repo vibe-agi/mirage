@@ -14,6 +14,7 @@ struct Controlled {
     capabilities: CursorCapabilities,
     operations: mpsc::Sender<Operation>,
     failure: Mutex<Option<String>>,
+    stop: tokio::sync::watch::Sender<bool>,
 }
 impl SessionBackend for Controlled {
     fn info(&self) -> &BackendInfo {
@@ -39,8 +40,12 @@ impl CursorBackend for Controlled {
     fn operation_timeout(&self) -> Duration {
         Duration::from_secs(2)
     }
+    fn failure_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
     fn fail(&self, message: String) {
-        *self.failure.lock().unwrap() = Some(message);
+        self.failure.lock().unwrap().get_or_insert(message);
+        self.stop.send_replace(true);
     }
     fn exchange(
         &self,
@@ -197,6 +202,7 @@ fn fixture(slots: usize, queue: usize, config: ResidentConfig) -> (Arc<Engine>, 
         capabilities,
         operations: tx,
         failure: Mutex::new(None),
+        stop: tokio::sync::watch::channel(false).0,
     });
     let engine = Engine::new_resident(
         backend.clone(),
@@ -1670,4 +1676,231 @@ async fn duty_expiry_between_dispatch_and_idle_wait_retries_without_notify() {
     actor.release("p");
     assert!(actor.prefill_groups.is_empty());
     assert!(actor.idle_deadline().is_some());
+}
+
+// Real transport failure must reach an idle actor without a submission,
+// response drop, cancellation or the 198-second pacing deadline waking it.
+async fn paced_stdio_failure(shutdown: bool) {
+    use crate::cursor_backend::{CursorStdioBackend, CursorTransportConfig};
+    let dir = std::env::temp_dir().join(format!(
+        "mirage-paced-failure-{}-{shutdown}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let trace = dir.join("commands");
+    let backend = Arc::new(
+        CursorStdioBackend::spawn(
+            std::path::Path::new("python3"),
+            &[
+                "-u".into(),
+                format!(
+                    "{}/tests/fixtures/paced_cursor_child.py",
+                    env!("CARGO_MANIFEST_DIR")
+                ),
+                trace.display().to_string(),
+            ],
+            CursorTransportConfig {
+                ready_timeout: Duration::from_secs(2),
+                operation_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(1),
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let engine = Engine::new_resident(
+        backend.clone(),
+        EngineConfig {
+            max_queue: 1,
+            min_reuse_tokens: 1,
+            min_fork_gain: 1,
+        },
+        duty_config(1),
+    )
+    .unwrap();
+    let active = engine
+        .submit(job("active", Some("owner"), None, 10, 2))
+        .unwrap();
+    let queued = engine
+        .submit(job("queued", Some("owner"), None, 10, 2))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while std::fs::read_to_string(&trace).unwrap_or_default() != "begin\nadvance\nyield\n" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("validated nonterminal fixture boundary");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(engine.backend_healthy());
+    let status = engine.resident_status().unwrap();
+    assert_eq!((status.active, status.queued), (1, 1));
+    assert!(status.retained_prompt_bytes > 0);
+    let failure_at = std::time::Instant::now();
+    if shutdown {
+        backend.shutdown().await.unwrap();
+    } else {
+        let pid = std::fs::read_to_string(trace.with_extension("pid")).unwrap();
+        assert!(
+            tokio::process::Command::new("kill")
+                .args(["-KILL", pid.trim()])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while backend.is_healthy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("transport observes child death");
+    }
+    tokio::time::timeout(Duration::from_millis(750), async {
+        while engine.busy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("known transport failure must wake paced-idle actor");
+    assert!(failure_at.elapsed() < Duration::from_secs(2));
+    let status = engine.resident_status().unwrap();
+    assert_eq!(
+        (
+            status.active,
+            status.queued,
+            status.cancelling,
+            status.retained_prompt_bytes
+        ),
+        (0, 0, 0, 0)
+    );
+    assert!(
+        engine
+            .slots()
+            .iter()
+            .all(|s| !s.valid && s.tokens == 0 && s.affinity.is_none())
+    );
+    assert_eq!(engine.stats().failed, 2);
+    // Responses stayed unread/alive through retirement. Drain each exactly once.
+    for output in [active, queued] {
+        let events = tokio::time::timeout(Duration::from_millis(100), drain(output))
+            .await
+            .unwrap();
+        let terminals: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, JobEvent::Failed(_) | JobEvent::Finished { .. }))
+            .collect();
+        assert_eq!(terminals.len(), 1);
+        assert!(matches!(terminals[0], JobEvent::Failed(_)));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "begin\nadvance\nyield\n",
+        "no discovery/cancel operation after failure"
+    );
+    backend.shutdown().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn duty_child_death_wakes_paced_idle_actor() {
+    paced_stdio_failure(false).await;
+}
+
+#[tokio::test]
+async fn duty_backend_shutdown_wakes_paced_idle_actor() {
+    paced_stdio_failure(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_sticky_failure_retires_actor_before_response_reservations() {
+    let (_engine, mut h) = fixture(1, 1, duty_config(1));
+    let handle = Handle::new(h.backend.clone(), EngineConfig::default(), duty_config(1)).unwrap();
+    let permits = Arc::new(tokio::sync::Semaphore::new(2));
+    let mut outputs = vec![];
+    for id in ["active", "queued"] {
+        let permit = Arc::new(permits.clone().try_acquire_owned().unwrap());
+        outputs.push(JobEvents::Resident(
+            handle
+                .submit(job(id, Some("owner"), None, 10, 2), permit)
+                .unwrap(),
+        ));
+    }
+    h.step().await;
+    let op = h.next().await;
+    timed_duty_reply(&mut h, op, 100).await;
+    assert_duty_idle(&mut h);
+    assert_eq!(
+        (
+            handle.snapshot().status.active,
+            handle.snapshot().status.queued
+        ),
+        (1, 1)
+    );
+    let failure_at = Instant::now();
+    h.backend.fail("observed child failure".into());
+    settle_duty_actor().await;
+    assert_eq!(Instant::now(), failure_at, "no advance to pacing/deadline");
+    let snap = handle.snapshot();
+    assert_eq!(
+        (
+            snap.status.active,
+            snap.status.queued,
+            snap.status.retained_prompt_bytes
+        ),
+        (0, 0, 0),
+        "sticky failure must wake the actor"
+    );
+    assert!(
+        snap.slots
+            .iter()
+            .all(|s| !s.valid && s.tokens == 0 && s.affinity.is_none())
+    );
+    assert_eq!(snap.failure.as_deref(), Some("observed child failure"));
+    assert_duty_idle(&mut h);
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "unread responses retain reservations after actor retirement"
+    );
+    for (index, output) in outputs.into_iter().enumerate() {
+        let events = drain(output).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, JobEvent::Failed(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.last(),
+            Some(&JobEvent::Failed("observed child failure".into()))
+        );
+        assert_eq!(permits.available_permits(), index + 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_failure_before_actor_subscription_is_sticky() {
+    let (_engine, mut h) = fixture(1, 1, duty_config(1));
+    h.backend.fail("already failed".into());
+    let handle = Handle::new(h.backend.clone(), EngineConfig::default(), duty_config(1)).unwrap();
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let output = handle
+        .submit(
+            job("queued", None, None, 10, 2),
+            Arc::new(permits.clone().try_acquire_owned().unwrap()),
+        )
+        .unwrap();
+    let before = Instant::now();
+    settle_duty_actor().await;
+    assert_eq!(Instant::now(), before);
+    assert_duty_idle(&mut h); // fail without a command to discover known failure
+    assert_eq!(handle.snapshot().failure.as_deref(), Some("already failed"));
+    assert_eq!(
+        drain(JobEvents::Resident(output)).await,
+        vec![JobEvent::Failed("already failed".into())]
+    );
+    assert_eq!(permits.available_permits(), 1);
 }

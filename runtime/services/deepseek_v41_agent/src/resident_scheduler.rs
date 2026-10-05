@@ -1085,7 +1085,18 @@ impl Actor {
         self.snapshot.lock().unwrap().failure = Some(message);
     }
     async fn run(mut self) {
+        let mut failure = self.backend.cursor_backend().unwrap().failure_signal();
         loop {
+            // Subscribe before checking the sticky state, so failure before or
+            // during idle-wait registration cannot lose its only wakeup.
+            if *failure.borrow() {
+                self.fail(
+                    self.backend
+                        .failure()
+                        .unwrap_or_else(|| "cursor backend closed".into()),
+                );
+                return;
+            }
             while let Ok(s) = self.rx.try_recv() {
                 self.receive(s);
             }
@@ -1112,6 +1123,12 @@ impl Actor {
                 };
                 let notify = self.notify.clone();
                 tokio::select! {
+                    changed=failure.changed()=>{
+                        if changed.is_err() {
+                            self.fail(self.backend.failure().unwrap_or_else(|| "cursor failure signal closed".into()));
+                            return;
+                        }
+                    },
                     s=self.rx.recv()=>match s { Some(s)=>self.receive(s),None=>self.closed=true },
                     _=notify.notified()=>{}, _=tokio::time::sleep_until(deadline)=>{},
                 }

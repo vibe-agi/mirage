@@ -18,6 +18,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub trait CursorBackend: Send + Sync {
     fn capabilities(&self) -> &CursorCapabilities;
     fn operation_timeout(&self) -> Duration;
+    /// Sticky lane closure: true after failure/shutdown, including for late
+    /// subscribers. SessionBackend::failure supplies the terminal reason.
+    fn failure_signal(&self) -> watch::Receiver<bool>;
     fn exchange(
         &self,
         command: CursorCommand,
@@ -285,6 +288,9 @@ impl CursorBackend for CursorStdioBackend {
     }
     fn operation_timeout(&self) -> Duration {
         self.config.operation_timeout
+    }
+    fn failure_signal(&self) -> watch::Receiver<bool> {
+        self.shared.stop.subscribe()
     }
     fn fail(&self, message: String) {
         self.shared.fail(message);
