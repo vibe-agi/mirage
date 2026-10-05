@@ -149,9 +149,63 @@ class Monitor:
             except RuntimeError:
                 self.sleep(.01)
         raise RuntimeError('guard pause state did not settle')
-    def cursor(self):
+    def observe_boundary(self, expected):
+        proc = Path('/proc',str(expected['pid']))
+        header = (proc/'exe').read_bytes()[:20]
+        require(header[:4] == b'\x7fELF' and len(header) == 20, 'guard executable ABI unknown')
+        tasks = sorted(p.name for p in (proc/'task').iterdir())
+        controller = self.br/'business-service-controller'
+        return {'elf_class':header[4], 'elf_endian':header[5],
+                'elf_machine':int.from_bytes(header[18:20],'little'), 'tasks':tasks,
+                'children':(proc/'task'/str(expected['pid'])/'children').read_text().split(),
+                'syscall':[int(v,0) for v in (proc/'syscall').read_text().split()],
+                'serving':read(controller/'progress.json').get('state') == 'serving',
+                'incident':any((controller/name).exists() for name in ('incident.json','run-summary.json'))}
+    def quiescent(self, expected, paused=None):
+        self.check(expected,paused)
+        try:
+            row = self.observe_boundary(expected)
+        except (OSError,ValueError) as exc:
+            raise RuntimeError('guard quiescent boundary unobservable') from exc
+        # /proc/exe is AArch64 Rosetta even though platform.machine() is x86_64.
+        # Only the observed ELF64 little-endian AArch64 pselect6 ABI is supported.
+        require((row['elf_class'],row['elf_endian'],row['elf_machine']) == (2,1,183),
+                'guard quiescent ABI unsupported')
+        call = row['syscall']
+        require(row['tasks'] == [str(expected['pid'])] and not row['children'] and
+                row['serving'] and not row['incident'] and len(call) == 9 and
+                call[0] == 72 and call[1:5] == [0,0,0,0] and call[5] > 0 and call[6] == 0,
+                'guard not at quiescent serving sleep')
+        # In the pinned source this main-thread sleep occurs only AFTER pair()'s
+        # ThreadPoolExecutor joins and every result/health check succeeds. Thus no
+        # timed subprocess frame or unchecked status row can span the maintenance.
+        return {'elf_machine':183,'syscall':72,'single_task':True,'no_children':True,'serving':True}
+    def suspend(self, expected, already_paused=False):
+        # Called only before a pause receipt authorizes touching baseline ranks.
+        # Failed captures are immediately continued while baseline remains intact.
+        if already_paused:
+            try:
+                return {'after':self.quiescent(expected,paused=True)}
+            except RuntimeError:
+                self.send(expected,signal.SIGCONT)
+        for _ in range(40):
+            self.check(expected,paused=False)
+            try:
+                before = self.quiescent(expected,paused=False)
+            except RuntimeError:
+                self.sleep(.05)
+                continue
+            self.send(expected,signal.SIGSTOP)
+            try:
+                after = self.quiescent(expected,paused=True)
+                return {'before':before,'after':after}
+            except Exception:
+                self.send(expected,signal.SIGCONT)
+        raise RuntimeError('guard quiescent pause not established; baseline must remain untouched')
+    def cursor(self, rows):
         path = self.br/'business-service-controller/telemetry.jsonl'
-        return (path.stat().st_ino, path.stat().st_size, time.time())
+        return (path.stat().st_ino, path.stat().st_size, time.time(),
+                {rank:row['sample']['monotonic'] for rank,row in rows.items()})
     def advanced(self, cursor):
         path = self.br/'business-service-controller/telemetry.jsonl'
         with path.open('rb') as stream:
@@ -162,7 +216,8 @@ class Monitor:
             for line in stream:
                 try: rows.append(json.loads(line))
                 except ValueError: pass  # A concurrent final line may still be incomplete.
-        return {r.get('rank') for r in rows if r.get('received',0) > cursor[2]} == {0,1}
+        return {r.get('rank') for r in rows if r.get('received',0) > cursor[2] and
+                r.get('sample',{}).get('monotonic',-1) > cursor[3].get(str(r.get('rank')),float('inf'))} == {0,1}
 
 
 class External:
@@ -223,12 +278,17 @@ class Handoff:
             intent = self.root/'pause-intent.json'
             if intent.exists():
                 require(read(intent) == value,'pause intent mismatch')
-                self.monitor.check(capture['guard'],paused=True)
             else:
                 self.monitor.check(capture['guard'],paused=False)
                 self.validate(self.pair('check'),capture,original=True)
                 save(intent,value)
-                self.monitor.send(capture['guard'],signal.SIGSTOP)
+            already_paused = False
+            try:
+                self.monitor.check(capture['guard'],paused=True)
+                already_paused = True
+            except RuntimeError:
+                self.monitor.check(capture['guard'],paused=False)
+            value['boundary'] = self.monitor.suspend(capture['guard'],already_paused=already_paused)
             self.monitor.check(capture['guard'],paused=True)
             # Preserve recovery authority even if the post-pause service check fails.
             save(self.root/'pause.json',value)
@@ -237,7 +297,8 @@ class Handoff:
     def paused(self, capture):
         pause = read(self.root/'pause.json')
         require(pause['capture_sha256'] == digest(self.root/'capture.json') and pause['guard'] == capture['guard'], 'pause receipt mismatch')
-        self.monitor.check(capture['guard'],paused=True)
+        require('boundary' in pause,'pause lacks quiescent boundary receipt')
+        self.monitor.quiescent(capture['guard'],paused=True)
     def restore(self):
         capture = self.load();self.paused(capture)
         # Both hosts must clear ownership checks before either retained rank starts.
@@ -262,12 +323,17 @@ class Handoff:
         require(restored['capture_sha256'] == digest(self.root/'capture.json') and restored['pause_sha256'] == digest(self.root/'pause.json'), 'restore receipt mismatch')
         rows = self.pair('check');self.validate(rows,capture)
         require(all(rows[r]['frontend'] == restored['ranks'][r]['frontend'] and rows[r]['native'] == restored['ranks'][r]['native'] for r in rows), 'restored process identity changed')
-        cursor = self.monitor.cursor()
+        cursor = self.monitor.cursor(rows)
         self.monitor.send(capture['guard'],signal.SIGCONT)
         try:
             for _ in range(30):
                 self.monitor.check(capture['guard'],paused=False)
                 if self.monitor.advanced(cursor):
+                    try:
+                        self.monitor.quiescent(capture['guard'],paused=False)
+                    except RuntimeError:
+                        self.sleep(.1)
+                        continue
                     self.validate(self.pair('check'),capture)
                     value = {'resumed':True,'restore_sha256':digest(self.root/'restored.json')}
                     save(self.root/('resume.'+uuid.uuid4().hex+'.json'),value)
@@ -384,9 +450,14 @@ class Remote:
                 require(info is None,'case container without ownership')
                 continue
             record_path = work/'identity.json' if (work/'identity.json').exists() else work/'prepare-intent.json'
+            if not record_path.exists():
+                record_path = self.root/('prepare-intent-'+case+'-r'+str(self.rank)+'.json')
             require(record_path.exists(),'case ownership unknown')
             record = read(record_path)
             require(record['boot_id'] == self.boot() and record['rank'] == self.rank and record['case'] == case and record['image'] == IMAGE,'case ownership mismatch')
+            if 'id' not in record:
+                require(record['name'] == name and record['label'] == TEST_LABEL and
+                        [record['deployment'],record['connection']] == [epochs[case]['deployment'],epochs[case]['connection']], 'prepare authority mismatch')
             if 'id' in record:
                 require(info is not None,'retained test container missing')
             if info is not None:

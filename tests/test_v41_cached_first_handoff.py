@@ -16,7 +16,7 @@ SPEC.loader.exec_module(m)
 
 def sample():
     return dict(boot_id='boot', temperature_c=40, mem_available=100*2**30,
-                links={'a':'1','b':'1'}, thermal={
+                links={'a':'1','b':'1'}, monotonic=1.0, thermal={
                     'hw_thermal_slowdown':'Not Active','sw_thermal_slowdown':'Not Active',
                     'hw_thermal_counter':'0 us','sw_thermal_counter':'0 us'})
 
@@ -50,7 +50,13 @@ class FakeMonitor:
         self.check(expected)
         self.signals.append(sig)
         self.state='T' if sig==signal.SIGSTOP else 'S'
-    def cursor(self): return 10
+    def quiescent(self, expected, paused=None):
+        self.check(expected,paused)
+        return {'elf_machine':183,'syscall':72,'single_task':True,'no_children':True,'serving':True}
+    def suspend(self, expected, already_paused=False):
+        if not already_paused:self.send(expected,signal.SIGSTOP)
+        return {'after':self.quiescent(expected,paused=True)}
+    def cursor(self, rows=None): return 10
     def advanced(self, cursor): return self.progress
 
 
@@ -119,6 +125,20 @@ class HandoffTests(unittest.TestCase):
     def test_pause_retry_does_not_signal_twice(self):
         self.capture_pause();self.h.pause()
         self.assertEqual(self.monitor.signals,[signal.SIGSTOP])
+    def test_failed_boundary_intent_retries_without_pause_authority(self):
+        self.h.capture();original=self.monitor.suspend
+        self.monitor.suspend=lambda *args,**kwargs: (_ for _ in ()).throw(RuntimeError('boundary unavailable'))
+        with self.assertRaisesRegex(RuntimeError,'boundary'):self.h.pause()
+        self.assertTrue((self.root/'pause-intent.json').exists())
+        self.assertFalse((self.root/'pause.json').exists())
+        self.monitor.suspend=original;self.h.pause()
+        self.assertIn('boundary',m.read(self.root/'pause.json'))
+    def test_partial_pause_intent_recovered_only_with_current_boundary(self):
+        self.h.capture()
+        m.save(self.root/'pause-intent.json',{'capture_sha256':m.digest(self.root/'capture.json'),'guard':self.monitor.identity,'paused':True})
+        self.monitor.state='T';self.h.pause()
+        self.assertFalse(self.monitor.signals)
+        self.assertIn('boundary',m.read(self.root/'pause.json'))
     def test_restore_requires_paused_controller(self):
         self.h.capture()
         with self.assertRaises(Exception):self.h.restore()
@@ -316,5 +336,95 @@ class CaptureSecrecyTests(unittest.TestCase):
             self.assertEqual(remote.cap.stat().st_mode&0o777,0o700)
             self.assertIn('private-value',(remote.cap/'original-container.json').read_text())
 
+
+
+
+class SuspensionBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.monitor=m.Monitor(Path(self.tmp.name),sleep=lambda _:None)
+        self.identity={'pid':1};self.state='S';self.signals=[]
+        self.good={'elf_class':2,'elf_endian':1,'elf_machine':183,'tasks':['1'],
+                   'children':[], 'syscall':[72,0,0,0,0,123,0,456,789],
+                   'serving':True,'incident':False}
+        self.current=copy.deepcopy(self.good)
+        def check(expected=None,paused=None):
+            if paused is not None:m.require((self.state=='T')==paused,'guard pause state')
+            return self.identity
+        self.monitor.check=check
+        self.monitor.observe_boundary=lambda _:copy.deepcopy(self.current)
+        def send(expected,sig):
+            self.signals.append(sig);self.state='T' if sig==signal.SIGSTOP else 'S'
+        self.monitor.send=send
+    def test_parent_sleep_proof_rejects_child_drain_with_unfinished_executor(self):
+        self.current['tasks']=['1','2'];self.current['children']=[]
+        with self.assertRaisesRegex(RuntimeError,'quiescent'):self.monitor.quiescent(self.identity)
+    def test_unknown_abi_and_non_sleep_syscall_rejected(self):
+        for change in ({'elf_machine':62},{'syscall':[-1]}, {'syscall':[72,4,1,0,0,123,0,456,789]}, {'incident':True}):
+            with self.subTest(change=change):
+                self.current={**self.good,**change}
+                with self.assertRaises(RuntimeError):self.monitor.quiescent(self.identity)
+    def test_delayed_ssh_and_elapsed_timeout_are_not_suspended(self):
+        # Child finished but parent executor still owns timeout deadline: still unsafe.
+        observations=[{**self.good,'tasks':['1','2'],'children':['9']},
+                      {**self.good,'tasks':['1','2'],'children':[]},self.good]
+        self.monitor.observe_boundary=lambda _:copy.deepcopy(observations.pop(0) if len(observations)>1 else observations[0])
+        receipt=self.monitor.suspend(self.identity)
+        self.assertEqual(self.signals,[signal.SIGSTOP])
+        self.assertTrue(receipt['after']['single_task'])
+        # A maintenance-length delay has no subprocess deadline/frame left to expire.
+        self.monitor.quiescent(self.identity,paused=True)
+        self.monitor.send(self.identity,signal.SIGCONT)
+        self.assertEqual(self.state,'S')
+    def test_post_stop_race_resumes_then_retries_before_authority(self):
+        observations=[self.good,{**self.good,'tasks':['1','2'],'children':['9']},self.good,self.good]
+        self.monitor.observe_boundary=lambda _:copy.deepcopy(observations.pop(0))
+        self.monitor.suspend(self.identity)
+        self.assertEqual(self.signals,[signal.SIGSTOP,signal.SIGCONT,signal.SIGSTOP])
+    def test_partial_intent_stopped_at_unsafe_boundary_is_continued(self):
+        self.state='T'
+        observations=[{**self.good,'tasks':['1','2']},self.good,self.good]
+        self.monitor.observe_boundary=lambda _:copy.deepcopy(observations.pop(0))
+        self.monitor.suspend(self.identity,already_paused=True)
+        self.assertEqual(self.signals,[signal.SIGCONT,signal.SIGSTOP])
+    def test_unobservable_boundary_never_authorizes_stop(self):
+        self.monitor.observe_boundary=lambda _: (_ for _ in ()).throw(PermissionError('proc unavailable'))
+        with self.assertRaises(RuntimeError):self.monitor.suspend(self.identity)
+        self.assertFalse(self.signals)
+
+
+
+class MonitorTelemetryTests(unittest.TestCase):
+    def test_receipt_timestamp_cannot_make_old_remote_sample_fresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            br=Path(td);out=br/'business-service-controller';out.mkdir()
+            monitor=m.Monitor(br,business_root=br)
+            path=out/'telemetry.jsonl';path.write_text('')
+            cursor=monitor.cursor({'0':{'sample':{'monotonic':100}},'1':{'sample':{'monotonic':200}}})
+            old=[{'received':cursor[2]+1,'rank':r,'sample':{'monotonic':v}} for r,v in ((0,99),(1,199))]
+            path.write_text(''.join(json.dumps(row)+'\n' for row in old))
+            self.assertFalse(monitor.advanced(cursor))
+            fresh=[{'received':cursor[2]+2,'rank':r,'sample':{'monotonic':v}} for r,v in ((0,101),(1,201))]
+            with path.open('a') as f:f.write(''.join(json.dumps(row)+'\n' for row in fresh))
+            self.assertTrue(monitor.advanced(cursor))
+
+
+class MaintenanceDeadlineTests(unittest.TestCase):
+    setUp = SuspensionBoundaryTests.setUp
+    def test_elapsed_subprocess_deadline_after_child_drain_never_allows_pause(self):
+        # The SSH child may be gone while its Python executor retains an expired
+        # subprocess.communicate(timeout=8) frame. The parent cannot be paused here.
+        self.current['children']=[];self.current['tasks']=['1','2']
+        elapsed=1500;subprocess_deadline=8
+        self.assertGreater(elapsed,subprocess_deadline)
+        with self.assertRaisesRegex(RuntimeError,'quiescent pause'):
+            self.monitor.suspend(self.identity)
+        self.assertFalse(self.signals)
+    def test_unchecked_delayed_result_cannot_cross_maintenance(self):
+        # Executor has joined but the main thread has not checked its saved row.
+        self.current['children']=[];self.current['tasks']=['1'];self.current['syscall']=[-1]
+        with self.assertRaisesRegex(RuntimeError,'quiescent pause'):
+            self.monitor.suspend(self.identity)
+        self.assertFalse(self.signals)
 
 if __name__=='__main__':unittest.main()
