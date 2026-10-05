@@ -222,8 +222,8 @@ class ResidentMetrics final {
     // Best effort rollback on the same exclusively owned descriptor. If the
     // filesystem cannot truncate, consumers still reject the missing clean
     // close/invalid final line. No further provider work is performed.
-    static_cast<void>(::ftruncate(fd_, static_cast<off_t>(bytes_)));
-    static_cast<void>(::lseek(fd_, static_cast<off_t>(bytes_), SEEK_SET));
+    if (::ftruncate(fd_, static_cast<off_t>(bytes_)) != 0) return false;
+    if (::lseek(fd_, static_cast<off_t>(bytes_), SEEK_SET) < 0) return false;
     return false;
   }
   void stop(ResidentMetricsStatus state, std::string_view reason) noexcept {
