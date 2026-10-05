@@ -245,6 +245,300 @@ async fn drain(mut events: JobEvents) -> Vec<JobEvent> {
     result
 }
 
+fn cache_job(id: &str, group: &str, agent: Option<&str>, token: u32, output: u32) -> Job {
+    let mut request = job(id, Some(group), agent, 5, output);
+    request.prompt.fill(token);
+    request
+}
+
+async fn seed_cache(engine: &Arc<Engine>, h: &mut Harness, id: &str, token: u32) {
+    let response = engine.submit(cache_job(id, id, None, token, 1)).unwrap();
+    assert_eq!(h.step().await, id);
+    assert_eq!(h.step().await, id);
+    assert!(matches!(
+        drain(response).await.last(),
+        Some(JobEvent::Finished { .. })
+    ));
+}
+
+async fn finish_cache_requests(h: &mut Harness, outputs: Vec<JobEvents>) {
+    // Fixed bound: all these requests have five output tokens and no replay.
+    for _ in 0..32 {
+        if h.live.is_empty() {
+            break;
+        }
+        h.step().await;
+    }
+    assert!(h.live.is_empty());
+    for response in outputs {
+        assert!(matches!(
+            drain(response).await.last(),
+            Some(JobEvent::Finished { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn owner_admission_historical_owner_progresses_beside_replacement_writer() {
+    let (engine, mut h) = fixture(2, 4, ResidentConfig::default());
+    seed_cache(&engine, &mut h, "old", 3).await;
+    seed_cache(&engine, &mut h, "other", 4).await;
+    let replacement = engine
+        .submit(cache_job("replacement", "new", None, 5, 5))
+        .unwrap();
+    let begin = h.next().await;
+    assert!(matches!(&begin.command, CursorCommand::Begin(r) if r.slot == 0 && r.keep == 0));
+    h.respond(begin);
+    // The held native operation establishes arrival order without sleeps.
+    let held = h.next().await;
+    let historical = engine
+        .submit(cache_job("historical", "old", None, 3, 5))
+        .unwrap();
+    h.respond(held);
+    let begin = h.next().await;
+    assert!(
+        matches!(&begin.command, CursorCommand::Begin(r) if r.request_id == "historical" && r.slot == 1)
+    );
+    h.respond(begin);
+    let mut advances = HashMap::<String, usize>::new();
+    for _ in 0..4 {
+        let op = h.next().await;
+        assert!(matches!(op.command, CursorCommand::Advance { .. }));
+        *advances.entry(op.command.request_id().into()).or_default() += 1;
+        h.respond(op);
+        assert_eq!(
+            h.live.len(),
+            2,
+            "both owners progress before either finishes"
+        );
+    }
+    assert_eq!(advances["historical"], 2);
+    assert_eq!(advances["replacement"], 2);
+    finish_cache_requests(&mut h, vec![replacement, historical]).await;
+    assert!(engine.backend_healthy());
+}
+
+async fn cached_family_arrival(child_first: bool) {
+    let (engine, mut h) = fixture(4, 4, ResidentConfig::default());
+    for (id, token) in [("parent", 3), ("one", 4), ("two", 5), ("three", 6)] {
+        seed_cache(&engine, &mut h, id, token).await;
+    }
+    let parent = cache_job("resume", "parent", None, 3, 5);
+    let child = cache_job("child", "parent", Some("child"), 7, 5);
+    let (first, second) = if child_first {
+        (child, parent)
+    } else {
+        (parent, child)
+    };
+    let first_output = engine.submit(first).unwrap();
+    let begin = h.next().await;
+    assert!(
+        matches!(&begin.command, CursorCommand::Begin(r) if r.slot == if child_first { 1 } else { 0 })
+    );
+    h.respond(begin);
+    let held = h.next().await;
+    let second_output = engine.submit(second).unwrap();
+    h.respond(held);
+    let begin = h.next().await;
+    match &begin.command {
+        CursorCommand::Begin(r) if child_first => {
+            assert_eq!((r.slot, r.keep, r.fork_from), (0, 4, None));
+            assert_eq!(r.keep_digest, digest(&[3; 4]));
+        }
+        CursorCommand::Begin(r) => assert_eq!((r.slot, r.keep, r.fork_from), (1, 0, None)),
+        other => panic!("second family member did not begin: {other:?}"),
+    }
+    h.respond(begin);
+    let mut advances = HashMap::<String, usize>::new();
+    for _ in 0..4 {
+        let op = h.next().await;
+        assert!(matches!(op.command, CursorCommand::Advance { .. }));
+        *advances.entry(op.command.request_id().into()).or_default() += 1;
+        h.respond(op);
+        assert_eq!(h.live.len(), 2);
+    }
+    assert_eq!(advances["resume"], 2);
+    assert_eq!(advances["child"], 2);
+    finish_cache_requests(&mut h, vec![first_output, second_output]).await;
+    assert!(engine.backend_healthy());
+}
+
+#[tokio::test]
+async fn owner_admission_child_first_preserves_idle_parent_cache() {
+    cached_family_arrival(true).await;
+}
+
+#[tokio::test]
+async fn owner_admission_parent_first_retains_cache_and_progress() {
+    cached_family_arrival(false).await;
+}
+
+#[tokio::test]
+async fn owner_admission_parent_preference_uses_only_idle_target() {
+    let (engine, mut h) = fixture(2, 4, ResidentConfig::default());
+    seed_cache(&engine, &mut h, "parent", 3).await;
+    seed_cache(&engine, &mut h, "other", 4).await;
+    let other = engine
+        .submit(cache_job("busy", "other", None, 4, 5))
+        .unwrap();
+    let begin = h.next().await;
+    assert!(matches!(&begin.command, CursorCommand::Begin(r) if r.slot == 1));
+    h.respond(begin);
+    let held = h.next().await;
+    let child = engine
+        .submit(cache_job("child", "parent", Some("child"), 7, 5))
+        .unwrap();
+    h.respond(held);
+    let begin = h.next().await;
+    assert!(
+        matches!(&begin.command, CursorCommand::Begin(r) if r.slot == 0 && r.keep == 0 && r.fork_from.is_none())
+    );
+    h.respond(begin);
+    finish_cache_requests(&mut h, vec![other, child]).await;
+    assert!(engine.backend_healthy());
+}
+
+async fn restored_historical_target(cancel: bool) {
+    let (engine, mut h) = fixture(2, 4, ResidentConfig::default());
+    seed_cache(&engine, &mut h, "old", 3).await;
+    seed_cache(&engine, &mut h, "other", 4).await;
+    let replacement = engine
+        .submit(cache_job("replacement", "new", None, 5, 5))
+        .unwrap();
+    let begin = h.next().await;
+    assert!(matches!(&begin.command, CursorCommand::Begin(r) if r.slot == 0));
+    // Both versions will have owner "old" if this accepted but unprepared
+    // replacement restores its unchanged native target after refusal/cancel.
+    let mut longer = cache_job("historical", "old", None, 3, 1);
+    longer.prompt.extend_from_slice(&[3, 3, 4]);
+    let historical = engine.submit(longer).unwrap();
+    let mut outputs = vec![historical];
+    if cancel {
+        drop(replacement);
+    } else {
+        outputs.push(replacement);
+    }
+    h.respond(begin);
+    let begin = h.next().await;
+    assert!(
+        matches!(&begin.command, CursorCommand::Begin(r) if r.request_id == "historical" && r.slot == 1)
+    );
+    h.respond(begin);
+    let op = h.next().await;
+    assert_eq!(op.command.request_id(), "replacement");
+    if cancel {
+        assert!(matches!(op.command, CursorCommand::Cancel { .. }));
+        h.respond(op);
+    } else {
+        assert!(matches!(op.command, CursorCommand::Advance { .. }));
+        h.live.remove("replacement");
+        op.reply
+            .send(Ok(CursorBatch {
+                request_id: "replacement".into(),
+                slot: 0,
+                observations: vec![],
+                boundary: CursorBoundary::Rejected {
+                    terminal: true,
+                    message: "setter refused".into(),
+                    snapshot: Some((5, digest(&[3; 5]))),
+                },
+            }))
+            .unwrap();
+    }
+    h.step().await;
+    assert!(matches!(
+        drain(outputs.remove(0)).await.last(),
+        Some(JobEvent::Finished { .. })
+    ));
+    for response in outputs {
+        assert_eq!(
+            drain(response).await.last(),
+            Some(&JobEvent::Failed("setter refused".into()))
+        );
+    }
+    assert_eq!(h.histories[0], vec![3; 5]);
+    assert_eq!(
+        engine
+            .slots()
+            .iter()
+            .filter(|s| s.affinity.as_deref() == Some("old"))
+            .count(),
+        2
+    );
+    let mut reuse = cache_job("reuse", "old", None, 3, 1);
+    reuse.prompt.extend_from_slice(&[3, 3, 4, 8]);
+    let response = engine.submit(reuse).unwrap();
+    let begin = h.next().await;
+    assert!(
+        matches!(&begin.command, CursorCommand::Begin(r) if r.slot == 1 && r.keep == 8 && r.fork_from.is_none()),
+        "reuse the matching committed version: {:?}",
+        begin.command
+    );
+    h.respond(begin);
+    h.step().await;
+    assert!(matches!(
+        drain(response).await.last(),
+        Some(JobEvent::Finished { reused: 8, .. })
+    ));
+    assert!(engine.backend_healthy());
+}
+
+#[tokio::test]
+async fn owner_admission_refusal_restores_old_target_and_reuses_newer_version() {
+    restored_historical_target(false).await;
+}
+
+#[tokio::test]
+async fn owner_admission_cancel_restores_old_target_and_reuses_newer_version() {
+    restored_historical_target(true).await;
+}
+
+#[tokio::test]
+async fn owner_admission_rejected_begin_keeps_historical_cache_owner() {
+    let (engine, mut h) = fixture(2, 4, ResidentConfig::default());
+    seed_cache(&engine, &mut h, "old", 3).await;
+    seed_cache(&engine, &mut h, "other", 4).await;
+    let replacement = engine
+        .submit(cache_job("replacement", "new", None, 5, 1))
+        .unwrap();
+    let begin = h.next().await;
+    assert!(matches!(&begin.command, CursorCommand::Begin(r) if r.slot == 0));
+    assert_eq!(engine.slots()[0].affinity.as_deref(), Some("old"));
+    begin
+        .reply
+        .send(Ok(CursorBatch {
+            request_id: "replacement".into(),
+            slot: 0,
+            observations: vec![],
+            boundary: CursorBoundary::Rejected {
+                terminal: false,
+                message: "begin refused".into(),
+                snapshot: None,
+            },
+        }))
+        .unwrap();
+    assert_eq!(
+        drain(replacement).await.last(),
+        Some(&JobEvent::Failed("begin refused".into()))
+    );
+    assert_eq!(h.histories[0], vec![3; 5]);
+    assert_eq!(engine.slots()[0].affinity.as_deref(), Some("old"));
+    let response = engine
+        .submit(cache_job("resume", "old", None, 3, 1))
+        .unwrap();
+    let begin = h.next().await;
+    assert!(
+        matches!(&begin.command, CursorCommand::Begin(r) if r.slot == 0 && r.keep == 4 && r.fork_from.is_none())
+    );
+    h.respond(begin);
+    h.step().await;
+    assert!(matches!(
+        drain(response).await.last(),
+        Some(JobEvent::Finished { reused: 4, .. })
+    ));
+    assert!(engine.backend_healthy());
+}
+
 #[tokio::test]
 async fn round_robin_groups_and_children() {
     let (engine, mut h) = fixture(4, 8, ResidentConfig::default());
@@ -299,7 +593,7 @@ async fn mixed_prefill_decode() {
 }
 #[tokio::test]
 async fn same_owner_and_fork_leases() {
-    let (engine, mut h) = fixture(2, 4, ResidentConfig::default());
+    let (engine, mut h) = fixture(4, 4, ResidentConfig::default());
     let first = engine.submit(job("first", Some("g"), None, 5, 1)).unwrap();
     h.step().await;
     h.step().await;
@@ -461,7 +755,7 @@ async fn resident_missing_affinity_and_auxiliary_owner() {
 
 #[tokio::test]
 async fn resident_cancel_keeps_source_and_writer_until_ack() {
-    let (engine, mut h) = fixture(2, 4, ResidentConfig::default());
+    let (engine, mut h) = fixture(4, 4, ResidentConfig::default());
     let first = engine.submit(job("first", Some("g"), None, 5, 1)).unwrap();
     h.step().await;
     h.step().await;

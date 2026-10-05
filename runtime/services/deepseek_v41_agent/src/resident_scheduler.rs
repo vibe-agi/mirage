@@ -522,13 +522,15 @@ impl Actor {
         }
     }
     fn choose_slot(&self, p: &Pending) -> Option<usize> {
-        // An owner cannot be rewritten in another slot while its source
-        // version is leased, even if that slot itself has no writer.
+        // Active owns the live writer. Mirror.owner describes the last
+        // committed history, which can belong to a different owner's target
+        // until preparation succeeds. Only source readers lock that historical
+        // owner against rewriting elsewhere.
         if self.active.values().any(|a| a.owner == p.owner)
             || self
                 .slots
                 .iter()
-                .any(|s| s.owner.as_ref() == Some(&p.owner) && !s.idle())
+                .any(|s| s.owner.as_ref() == Some(&p.owner) && s.readers > 0)
         {
             return None;
         }
@@ -537,10 +539,34 @@ impl Actor {
             .enumerate()
             .filter(|(_, s)| s.idle())
             .max_by_key(|(i, s)| {
+                let own_cache = s.valid && s.owner.as_ref() == Some(&p.owner);
+                let own_prefix = if own_cache {
+                    common_prefix(&s.tokens, &p.submission.job.prompt)
+                } else {
+                    0
+                };
+                // A child's new target should preserve its idle parent's
+                // history when another target exists. Ranking, rather than
+                // filtering, keeps the only usable slot available.
+                let parent_cache = p.owner.agent.is_some()
+                    && s.valid
+                    && !s.tokens.is_empty()
+                    && s.owner
+                        .as_ref()
+                        .is_some_and(|o| o.group == p.owner.group && o.agent.is_none());
                 (
-                    s.owner.as_ref() == Some(&p.owner),
+                    own_cache,
+                    own_prefix,
+                    !parent_cache,
                     s.tokens.is_empty(),
-                    u64::MAX - s.last_used,
+                    // Refusal/cancel can retain an older version in one slot
+                    // after its owner committed elsewhere. Choose the best
+                    // matching valid version, then the most recent one.
+                    if own_cache {
+                        s.last_used
+                    } else {
+                        u64::MAX - s.last_used
+                    },
                     usize::MAX - *i,
                 )
             })
