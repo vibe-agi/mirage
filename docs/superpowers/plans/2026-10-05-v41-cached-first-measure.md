@@ -61,11 +61,15 @@
 
 **Interfaces:** Consume approved Task1/Task2 artifacts and fresh capture. Root owns all service operations and interprets their scoped acceptance. Existing live service is available until the explicitly bounded window begins.
 
-- [ ] Verify fresh guard/service identities, unchanged reviewed source/helper hashes, paired readiness and idle admission; record window deadline/restoration reserve. Pause the captured guard with pidfd verification and stop both captured1M ranks. Retain all original metadata and binaries.
-- [ ] Build the candidate ARM frontend offline from the frozen source, preserve baseline, run the relevant scheduler/protocol/real-C++/HTTP ARM checks once. Build failure aborts measurement and restores baseline.
-- [ ] Execute A1,B1,B2,A2,A3,B3 under the existing paired per-case guard and total budget. Inspect each terminal case before starting another; preserve incomplete/failing cases rather than restart on a polling timeout. Stop if safety/correctness fails or the restoration reserve is reached.
-- [ ] Restore captured1M worker/frontend, verify current identities and exact1M/four-slot health plus one bounded original-route reference request, then resume the old monitor and verify its live healthy observation. If a stop/identity/safety condition is unknown, retain explicit recovery-pending state.
+- [x] Verify fresh guard/service identities, unchanged reviewed source/helper hashes, paired readiness and idle admission; record window deadline/restoration reserve. Pause the captured guard with pidfd verification and stop both captured1M ranks. Retain all original metadata and binaries.
+- [x] Build the candidate ARM frontend offline from the frozen source, preserve baseline, run the relevant scheduler/protocol/real-C++/HTTP ARM checks once. Build failure aborts measurement and restores baseline.
+- [x] Execute A1,B1,B2,A2,A3,B3 under the existing paired per-case guard and total budget. Inspect each terminal case before starting another; preserve incomplete/failing cases rather than restart on a polling timeout. Stop if safety/correctness fails or the restoration reserve is reached.
+- [x] Restore captured1M worker/frontend, verify current identities and exact1M/four-slot health plus one bounded original-route reference request, then resume the old monitor and verify its live healthy observation. If a stop/identity/safety condition is unknown, retain explicit recovery-pending state.
 - [ ] Assess all retained results with Task1's frozen analyzer, publish sample/median comparison and hardware/availability limits. Independently review the evidence and branch, merge passing owned harness/docs locally, archive reports and clean only this branch/worktree. Performance FAIL does not become a source-test failure or a speed claim; no automatic candidate promotion.
+
+## Terminal runtime disposition
+
+Window1 aborted before build/cases; window2 built the ARM candidate but failed the required resident_http concurrent-progress check. Per the predeclared abort rule, all six GPU cases were skipped (0/6, no speed or candidate-correctness qualification). The checked execution item records enforcement of that rule, not completed measurement. Both windows restored the captured1M baseline and same passive monitor, with original-route reference output exact. Window2 took387.753s. Rootwrapper errors and saved-evidence correction are retained. Task3 evidence/whole-branch review remains required before localmerge. A separate CPU-only root-cause investigation precedes any new GPU comparison.
 
 ## Self-review
 
