@@ -170,6 +170,7 @@ impl Handle {
             pending: VecDeque::new(),
             active: HashMap::new(),
             groups: VecDeque::new(),
+            prefill_groups: VecDeque::new(),
             waiting_groups: VecDeque::new(),
             begins_since_dispatch: 0,
             next_prefill_at: None,
@@ -362,6 +363,9 @@ struct Actor {
     pending: VecDeque<Pending>,
     active: HashMap<String, Active>,
     groups: VecDeque<(Group, VecDeque<String>)>,
+    // Independent prefill turn order: scalar/cancel turns must not reset who
+    // gets the next global pacing opening. One bounded entry per active cursor.
+    prefill_groups: VecDeque<(Group, VecDeque<String>)>,
     waiting_groups: VecDeque<Group>,
     begins_since_dispatch: usize,
     next_prefill_at: Option<Instant>,
@@ -503,6 +507,19 @@ impl Actor {
             }))
             .min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400))
+    }
+    fn idle_deadline(&mut self) -> Option<Instant> {
+        match self.next_prefill_at {
+            // Dispatch may have observed a closed gate just before expiry.
+            // Consume it and retry rather than discard its only wakeup. A
+            // subsequent genuinely idle turn has no expired timer to spin on.
+            Some(at) if at <= Instant::now() => {
+                self.next_prefill_at = None;
+                None
+            }
+            Some(at) => Some(at.min(self.deadline())),
+            None => Some(self.deadline()),
+        }
     }
     fn choose_slot(&self, p: &Pending) -> Option<usize> {
         // An owner cannot be rewritten in another slot while its source
@@ -683,6 +700,14 @@ impl Actor {
                     ),
                 },
             );
+            if self.config.prefill_duty_percent < 100 {
+                if let Some((_, ids)) = self.prefill_groups.iter_mut().find(|(g, _)| g == &group) {
+                    ids.push_back(id.clone());
+                } else {
+                    self.prefill_groups
+                        .push_back((group.clone(), VecDeque::from([id.clone()])));
+                }
+            }
             if let Some((_, ids)) = self.groups.iter_mut().find(|(g, _)| g == &group) {
                 ids.push_back(id);
             } else {
@@ -714,38 +739,72 @@ impl Actor {
         Some(command)
     }
     fn dispatch(&mut self) -> Option<CursorCommand> {
-        // Visit each group at most once and each of its requests at most once.
-        // Skipped prefill retains its turn relative to other gated work; eligible
-        // work still follows group/request round-robin. At duty100 this is the
-        // original single group/request selection. The existing finite bound
-        // applies to eligible advances and cancellation under replenishing arrivals.
+        // Both searches are bounded by the admitted group/request population.
+        // Decode and cancellation retain normal round-robin. At a pacing
+        // opening only the next independent prefill turn is eligible; scalar
+        // work can still precede it by the existing finite normal-turn bound.
+        // At duty100 every request is eligible and the original first
+        // group/request selection is unchanged.
         let prefill_ready = self.next_prefill_at.is_none_or(|at| at <= Instant::now());
-        for _ in 0..self.groups.len() {
-            let (group, mut ids) = self.groups.pop_front()?;
-            let mut command = None;
-            for _ in 0..ids.len() {
-                let id = ids.pop_front()?;
-                ids.push_back(id.clone());
-                let active = &self.active[&id];
-                debug_assert!(active.accepted);
-                if active.cancel.is_some() {
-                    command = Some(CursorCommand::Cancel { request_id: id });
-                } else if prefill_ready || !active.prefill_work() {
-                    command = Some(CursorCommand::Advance {
-                        request_id: id,
-                        max_input_tokens: self.config.quantum,
-                    });
-                }
-                if command.is_some() {
-                    break;
-                }
-            }
+        let paced = self.config.prefill_duty_percent < 100;
+        let prefill_turn = if paced && prefill_ready {
+            self.prefill_groups.iter().find_map(|(_, ids)| {
+                ids.iter()
+                    .find(|id| {
+                        let a = &self.active[*id];
+                        a.cancel.is_none() && a.prefill_work()
+                    })
+                    .cloned()
+            })
+        } else {
+            None
+        };
+        for group_index in 0..self.groups.len() {
+            let request_index = self.groups[group_index].1.iter().position(|id| {
+                let a = &self.active[id];
+                debug_assert!(a.accepted);
+                a.cancel.is_some()
+                    || !a.prefill_work()
+                    || (prefill_ready && (!paced || prefill_turn.as_ref() == Some(id)))
+            });
+            let Some(request_index) = request_index else {
+                continue;
+            };
+            // Move only the selected request/group. Skipped request positions
+            // remain intact; the separate prefill order also preserves a
+            // group's deferred prefill priority when its decoder takes a turn.
+            let (group, mut ids) = self.groups.remove(group_index).expect("live group");
+            let id = ids.remove(request_index).expect("live request turn");
+            ids.push_back(id.clone());
             self.groups.push_back((group, ids));
-            if command.is_some() {
-                return command;
+            let a = &self.active[&id];
+            if a.cancel.is_some() {
+                return Some(CursorCommand::Cancel { request_id: id });
             }
+            if paced && a.prefill_work() {
+                self.rotate_prefill_turn(&id);
+            }
+            return Some(CursorCommand::Advance {
+                request_id: id,
+                max_input_tokens: self.config.quantum,
+            });
         }
         None
+    }
+    fn rotate_prefill_turn(&mut self, id: &str) {
+        let (group_index, request_index) = self
+            .prefill_groups
+            .iter()
+            .enumerate()
+            .find_map(|(g, (_, ids))| ids.iter().position(|other| other == id).map(|r| (g, r)))
+            .expect("live prefill turn");
+        let (group, mut ids) = self
+            .prefill_groups
+            .remove(group_index)
+            .expect("prefill group");
+        let id = ids.remove(request_index).expect("prefill request");
+        ids.push_back(id);
+        self.prefill_groups.push_back((group, ids));
     }
     fn release(&mut self, id: &str) -> Active {
         let a = self.active.remove(id).expect("live request");
@@ -758,6 +817,10 @@ impl Actor {
             ids.retain(|other| other != id);
         }
         self.groups.retain(|(_, ids)| !ids.is_empty());
+        for (_, ids) in &mut self.prefill_groups {
+            ids.retain(|other| other != id);
+        }
+        self.prefill_groups.retain(|(_, ids)| !ids.is_empty());
         a
     }
     fn validate_snapshot(
@@ -1044,10 +1107,9 @@ impl Actor {
                 }
                 // Pacing wakes only idle dispatch. Never poll an expired pacing
                 // timer in the select that owns a pinned physical exchange.
-                let deadline = self
-                    .next_prefill_at
-                    .filter(|at| *at > Instant::now())
-                    .map_or_else(|| self.deadline(), |at| at.min(self.deadline()));
+                let Some(deadline) = self.idle_deadline() else {
+                    continue;
+                };
                 let notify = self.notify.clone();
                 tokio::select! {
                     s=self.rx.recv()=>match s { Some(s)=>self.receive(s),None=>self.closed=true },

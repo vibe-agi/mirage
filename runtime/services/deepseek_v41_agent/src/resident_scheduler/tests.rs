@@ -1533,3 +1533,141 @@ async fn duty_replay_advance_is_charged_but_pending_scalar_is_not() {
     assert!(engine.backend_healthy());
     finish_duty_fixture(engine, vec![response], &mut h).await;
 }
+
+async fn duty_prefill_openings_with_decoder(same_group: bool) {
+    let (engine, mut h) = fixture(4, 3, duty_config(50));
+    let p1 = engine
+        .submit(job("p1", Some("g1"), Some("p1"), 100, 2))
+        .unwrap();
+    let second_group = if same_group { "g1" } else { "g2" };
+    let p2 = engine
+        .submit(job("p2", Some(second_group), Some("p2"), 100, 2))
+        .unwrap();
+    let decoder = engine
+        .submit(job("decoder", Some(second_group), Some("decoder"), 1, 100))
+        .unwrap();
+    for _ in 0..3 {
+        h.step().await;
+    } // admission
+    // Establish [P1,P2,D] in one group or G1(P1),G2(P2,D). Each prompt exchange
+    // takes zero time here, so setup does not introduce a pacing interval.
+    for _ in 0..if same_group { 3 } else { 4 } {
+        h.step().await;
+    }
+    let first = h.next().await;
+    assert_eq!(first.command.request_id(), "p1");
+    timed_duty_reply(&mut h, first, 100).await;
+    let mut prefill_turns = vec!["p1".to_string()];
+    for expected in ["p2", "p1", "p2", "p1", "p2", "p1"] {
+        let held_decoder = h.rx.try_recv().expect("decode proceeds during pacing gap");
+        assert_eq!(held_decoder.command.request_id(), "decoder");
+        // Hold native decode over the next opening. No submission, drop or
+        // other lifecycle event changes either prefill's queue position.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_duty_idle(&mut h);
+        h.respond(held_decoder);
+        settle_duty_actor().await;
+        let mut chosen = None;
+        for _ in 0..4 {
+            let op =
+                h.rx.try_recv()
+                    .expect("eligible work must progress without clock advance");
+            if op.command.request_id() != "decoder" {
+                chosen = Some(op);
+                break;
+            }
+            h.respond(op);
+            settle_duty_actor().await;
+        }
+        let prefill = chosen.expect("prefill turn must be bounded despite ongoing decode");
+        prefill_turns.push(prefill.command.request_id().to_string());
+        assert_eq!(prefill.command.request_id(), expected, "{prefill_turns:?}");
+        timed_duty_reply(&mut h, prefill, 100).await;
+    }
+    finish_duty_fixture(engine, vec![p1, p2, decoder], &mut h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_same_group_two_prefills_keep_turns_across_decode() {
+    duty_prefill_openings_with_decoder(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cross_group_two_prefills_keep_turns_across_decode() {
+    duty_prefill_openings_with_decoder(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_expiry_between_dispatch_and_idle_wait_retries_without_notify() {
+    let config = duty_config(50);
+    let (engine, mut h) = fixture(1, 1, config.clone());
+    // Step the actor's synchronous dispatch/idle decisions explicitly so time
+    // can cross the boundary inside one logical turn, before timer registration.
+    let notify = Arc::new(Notify::new());
+    let (_tx, rx) = mpsc::channel(1);
+    let mut actor = Actor {
+        backend: h.backend.clone(),
+        engine: EngineConfig::default(),
+        config,
+        rx,
+        notify: notify.clone(),
+        snapshot: Arc::new(Mutex::new(Snapshot {
+            status: engine.resident_status().unwrap(),
+            slots: vec![],
+            stats: EngineStats::default(),
+            failure: None,
+        })),
+        slots: vec![Mirror::new(32768)],
+        pending: VecDeque::new(),
+        active: HashMap::new(),
+        groups: VecDeque::new(),
+        prefill_groups: VecDeque::new(),
+        waiting_groups: VecDeque::new(),
+        begins_since_dispatch: 0,
+        next_prefill_at: None,
+        stats: EngineStats::default(),
+        tick: 0,
+        unique: 0,
+        closed: false,
+    };
+    let permit = Arc::new(
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap(),
+    );
+    let (output, _receiver) = resident_mailbox::channel(permit.clone(), notify);
+    actor.receive(Submission {
+        job: job("p", None, None, 100, 2),
+        submitted: Instant::now(),
+        output,
+        _permit: permit,
+        _charge: PromptCharge {
+            bytes: 0,
+            total: Arc::new(AtomicUsize::new(0)),
+        },
+    });
+    let begin = actor.next_command().unwrap();
+    actor.apply("p", h.batch(&begin), false).unwrap();
+    let request_deadline = actor.deadline();
+    actor.next_prefill_at = Some(Instant::now() + Duration::from_millis(1));
+    assert!(actor.next_command().is_none()); // gate closed at dispatch
+    tokio::time::advance(Duration::from_millis(1)).await; // expires before idle wait
+    assert!(
+        actor.idle_deadline().is_none(),
+        "expired pacing must cause a dispatch retry"
+    );
+    assert_eq!(
+        actor.next_prefill_at, None,
+        "consume expiry to avoid persistent idle spin"
+    );
+    assert!(Instant::now() < request_deadline);
+    let command = actor
+        .next_command()
+        .expect("prefill resumes without an external wakeup");
+    assert!(matches!(command, CursorCommand::Advance { .. }));
+    // Once consumed, a genuinely empty actor uses its ordinary deadline.
+    actor.release("p");
+    assert!(actor.prefill_groups.is_empty());
+    assert!(actor.idle_deadline().is_some());
+}
