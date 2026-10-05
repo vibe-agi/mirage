@@ -147,3 +147,75 @@ To roll back, remove/set `MIRAGE_CURSOR_BACKEND=0` in the frontend and remove
 schema 2 resident/serial settings. Both sides must agree. The default frontend
 remains `Engine::new` and schema 2; existing serial cache, child compaction,
 output clamping, stall watcher and shutdown semantics remain in place.
+
+## Opt-in native cumulative diagnostics
+
+For a bounded resident measurement, set these environment variables on each
+native TP2 rank's launcher before starting `--serve-session`:
+
+```sh
+export MIRAGE_V41_RESIDENT_METRICS_DIR=/existing/private/measurement-directory
+export MIRAGE_V41_RESIDENT_METRICS_INTERVAL_MS=1000
+export MIRAGE_V41_RESIDENT_METRICS_MAX_MB=16
+```
+
+The directory must already exist. Use a fresh directory for each process pair/case. Each rank exclusively creates
+`rank-0.metrics.jsonl` or `rank-1.metrics.jsonl`, respectively, as a regular file
+with mode 0600. Existing files, symlinks and incompatible generation, serial or
+gate modes are rejected before serving. The interval accepts 1000–60000 ms;
+the cap accepts 1–256 MiB (defaults 1000 ms and 16 MiB per rank). These are native
+launcher settings; the frontend does not enable diagnostics automatically.
+Leaving `MIRAGE_V41_RESIDENT_METRICS_DIR` unset disables diagnostics and creates
+no files or extra clock/provider observations.
+
+Records use `schema=mirage-v41-resident-metrics-v1`, identify rank/process and
+sequence, and carry wall-clock nanoseconds for correlation and monotonic
+nanoseconds for interval eligibility. `kind=start` forces an initial snapshot;
+`interval` is emitted only after successful completed model work and at least
+the minimum interval; `close` forces a final snapshot after clean replica close.
+Idle time creates no samples and no timer/worker thread. `snapshot_elapsed_ns`
+measures the host snapshot-provider call, including counter JSON conversion;
+it excludes line serialization/writing and is not total logging overhead.
+
+Every record has `scope=rank_cumulative`. `host_work.one_row_forward_calls` and
+`one_row_forward_ns` count/time successful one-row host calls, including warmup
+and the last prompt row. They are **not output-token counts**.
+`prefill_runs`, `prefill_input_tokens` and `prefill_ns` count successful prefill
+host calls, input rows and elapsed nanoseconds. Host-call time includes backend
+waits and excludes frontend duty pacing. It does not establish exclusive GPU,
+kernel or communication time. No new GPU synchronization is added.
+
+`expert_store` reuses the existing 46-field grouped counter snapshot (decode,
+prefill, cache/SSD I/O, limiter and prediction activity). Rank 0's
+`engram.counters` contains row references, cache hits, row reads, read bytes,
+fills and fill-wait nanoseconds, plus submitted/filled positions or rows,
+read I/O/error totals, latency bucket counts, eviction/restart totals and
+backlog/capacity waits.
+Rank 1 explicitly reports
+`engram.available=false`, `reason=rank_not_owner`, `counters=null`; it owns no
+row service. `snapshot_available=true` means the required provider snapshot
+succeeded, including that explicit rank-1 absence. Provider failure records
+report false and null snapshots instead of fabricated zeros. These counters
+include warmup and all interleaved requests; there are no prompts, token IDs or
+request IDs in the log. Resident serial `RequestStats` remains disabled.
+
+A complete collection must have a start, contiguous sequences and a final
+`kind=close`, `collection_state=closed`, `clean_close=true` record. The sampler
+reserves space for an incomplete terminal record when the cap is reached:
+`collection_state=capped`, `clean_close=false`, `snapshot_available=false`.
+Provider/write failures disable logging with one concise stderr notice and a
+best-effort `failed` terminal record. Partial failed writes are rolled back on
+the owned descriptor where the filesystem permits it. Missing/invalid final
+lines, a missing clean close, or capped/failed records mean **incomplete**;
+never infer a successful finish from a file ending in LF alone. A model error
+propagates unchanged, and error unwinding does not manufacture a clean close.
+Regular-file writes are synchronous host work; filesystem stalls and diagnostic
+sampling can perturb service time even without a new worker or GPU fence.
+
+Compare quiescent cumulative snapshots or complete fresh-process cases, and
+bind both rank logs to the binary/model/case identities. Do not attribute
+interleaved deltas to individual requests. Verify same-weight output identity
+first; quantify instrumentation overhead with matched logging-off/on runs of
+the same new binary. Public TTFT, elapsed time and actual emitted output-token
+rates require independent frontend/native evidence. Diagnostics alone do not
+qualify model quality, throughput or the four-state performance target.

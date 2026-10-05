@@ -61,6 +61,7 @@
 #include "memory_guard.hpp"
 #include "prefill_bindings.hpp"
 #include "resident_session.hpp"
+#include "resident_metrics.hpp"
 #include "resident_gate.hpp"
 #include "session_replica.hpp"
 #include "sha256.hpp"
@@ -1318,18 +1319,20 @@ std::uint64_t test_fail_step() {
 tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session,
                                 prefill::PrefillSession& prefill, v4s::TokenSampler& sampler,
                                 std::vector<prefill::CheckpointTarget>& targets, const Fail& fail,
-                                RouteLog* route_log) {
+                                RouteLog* route_log, prefill::ResidentMetrics* metrics) {
   tp2::ReplicaHooks hooks;
   hooks.label = "V4.1";
   hooks.position = [&session] { return session.snapshot().position; };
   hooks.poisoned = [&session] { return session.snapshot().poisoned; };
   const std::uint64_t fail_at = rank == 1 ? test_fail_step() : 0;
-  hooks.step = [&session, &fail, fail_at, forwards = std::make_shared<std::uint64_t>(0)](
+  hooks.step = [&session, &fail, fail_at, metrics, forwards = std::make_shared<std::uint64_t>(0)](
                    std::int64_t token, bool want) {
     try {
       if (fail_at != 0 && ++*forwards == fail_at)
         throw std::runtime_error("test failure at forward " + std::to_string(fail_at) +
                                  " (MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP)");
+      if (metrics)
+        return metrics->one_row_forward([&] { return session_step(session, token, want); });
       return session_step(session, token, want);
     } catch (const std::exception& error) {
       fail(std::string("forward failed: ") + error.what());
@@ -1341,7 +1344,7 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
                                            std::span<const std::uint32_t> counts, bool on_demand) {
       route_log->prefill_layer(layer, first_owned, counts, on_demand);
     });
-  hooks.prefill = [&prefill, &targets, &fail, &session, route_log](
+  hooks.prefill = [&prefill, &targets, &fail, &session, route_log, metrics](
                       std::span<const std::int64_t> tokens,
                       std::span<const std::pair<std::uint64_t, std::int64_t>> checkpoints) {
     try {
@@ -1351,7 +1354,8 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
         require(kind >= 0 && kind <= 2, "V4.1 checkpoint kind differs");
         targets.push_back({position, static_cast<std::uint8_t>(kind)});
       }
-      prefill.run(tokens, targets);
+      if (metrics) metrics->prefill(tokens.size(), [&] { prefill.run(tokens, targets); });
+      else prefill.run(tokens, targets);
     } catch (const std::exception& error) {
       fail(std::string("prefill failed: ") + error.what());
       throw;
@@ -1677,8 +1681,37 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   std::vector<prefill::CheckpointTarget> targets;
   std::unique_ptr<RequestStats> stats;
   if (!resident) stats = std::make_unique<RequestStats>(rank);
+  // Session owns diagnostics; neither error unwinding nor Rank teardown calls
+  // the provider. Clean close is explicit after the replica has finished.
+  std::unique_ptr<prefill::ResidentMetrics> metrics;
+  const auto metrics_config = prefill::ResidentMetricsConfig::from_environment(
+      resident && !resident_gate, rank.rank);
+  if (metrics_config.enabled()) {
+    metrics = std::make_unique<prefill::ResidentMetrics>(metrics_config, [&rank] {
+      require(rank.pool != nullptr, "resident metrics Expert store unavailable");
+      nlohmann::json snapshot;
+      snapshot["expert_store"] = nlohmann::json::parse(mirage::counters_json(rank.pool->snapshot().counters));
+      const auto& rows = rank.activation->engram_rows;
+      if (rank.rank == 0) {
+        require(rows != nullptr, "resident metrics Engram row service unavailable");
+        const auto c = rows->stats();
+        snapshot["engram"] = {{"available", true},
+          {"counters", {{"submitted_positions", c.submitted_positions},
+                        {"row_refs", c.row_refs}, {"cache_hits", c.cache_hits},
+                        {"row_reads", c.row_reads}, {"read_ios", c.read_ios}, {"read_bytes", c.read_bytes},
+                        {"evictions", c.evictions}, {"window_restarts", c.window_restarts},
+                        {"fills", c.fills}, {"filled_rows", c.filled_rows}, {"fill_wait_ns", c.fill_wait_ns},
+                        {"max_backlog_rows", c.max_backlog_rows},
+                        {"planner_capacity_waits", c.planner_capacity_waits},
+                        {"read_errors", c.read_errors}, {"read_latency", c.read_latency}}}};
+      } else {
+        snapshot["engram"] = {{"available", false}, {"reason", "rank_not_owner"}, {"counters", nullptr}};
+      }
+      return snapshot;
+    });
+  }
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
-                             rank.route_log.get());
+                             rank.route_log.get(), metrics.get());
   if (resident) {
     hooks.state_snapshot = [&](std::size_t slot) {
       const auto value = resident_port->snapshot(slot);
@@ -1703,6 +1736,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
             "MIRAGE_V41_SPECULATE=1 needs the verify path (this build has none)");
     if (rank.rank == 1) {
       const auto proof = replica.follow(*link, guard);
+      if (metrics) metrics->close();
       if (resident_gate) {
         const auto memory = rank.runtime->state_bank_memory();
         std::cerr << "v41_resident_gate_memory rank=1 diagnostics=aggregate bank_bytes=" << memory.total_bytes
@@ -1758,6 +1792,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
         std::cin, std::cout, std::cerr, guard, begin_stats, end_stats, speculation,
         cursor_stdio ? tp2::SessionStdioMode::cursor_v3 : tp2::SessionStdioMode::serial_v2);
     replica.close();
+    if (metrics) metrics->close();
     if (replica.verifies())
       std::cerr << "V4.1 speculation: verifies=" << replica.verifies() << " rows=" << replica.verify_rows()
                 << " kept=" << replica.kept_rows() << " usable=" << replica.usable_rows()
@@ -1868,6 +1903,10 @@ Arguments parse(int argc, char** argv) {
   require(args.size() >= 2,
           "usage: ACTIVATION (--generate N OUTPUT_DIR TOKEN... | --serve-session | --prefill-gate)");
   result.activation = fs::path(std::string(args[0]));
+  // Reject an explicit metrics opt-in for generate/legacy/gate modes before
+  // activation. File creation and initial snapshots remain session-owned.
+  static_cast<void>(prefill::ResidentMetricsConfig::from_environment(
+      args[1] == "--serve-session" && prefill::resident_state_count() != 0, 0));
   const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
   if (cursor_env && std::string_view(cursor_env) == "1")
     require(args[1] == "--serve-session" && prefill::resident_state_count() != 0 &&
