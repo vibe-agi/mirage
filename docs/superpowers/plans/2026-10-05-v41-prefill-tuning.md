@@ -154,3 +154,28 @@ P12 Ruling: Add an explicitly separate sustained three-child real-client workloa
 ## Live capacity checkpoint — 2026-10-05 09:52 SGT
 
 Both actual histories passed524272input+16output, final native position524287, with13/25advances beforefirstterminal and actual public overlap observed. This512K checkpoint is a partial milestone in the still-running dual1M case, not a completed whole-case qualification. Through the recorded snapshot both hostsmax73C, minimumSM2398MHz, no new thermal counters, boot/link unchanged. Raw receipt is in gate-http2-duty50-capacity-native/checkpoint-snapshots/20261005T015252Z-512k-receipt.json. The earlier duty100 failure remains unchanged.
+
+
+### Task 8: Close the final review's paced-idle failure notification gap
+
+**Files:** `runtime/services/deepseek_v41_agent/src/cursor_backend.rs`, `resident_scheduler.rs`, `resident_scheduler/tests.rs`, and the existing stdio/HTTP integration test helpers or fixtures needed for the regression. Keep native/CUDA/protocol/schema/Plan/configuration defaults unchanged. Touch `main.rs`/`server.rs` only if the verified existing shutdown interface truly requires it; a failure-notification integration should normally suffice.
+
+**Interface and trigger:** Final whole-branch review I1 at `resident_scheduler.rs:1114` finds that the transport's private stop watch detects child death, protocol failure or explicit shutdown but cannot wake an actor idling for prefill pacing. With duty1 and a2s prefill exchange, that gap is198s, exceeding the130s HTTP shutdown drain bound. Active SSE responses retain Engine, so direct Engine-drop tests do not cover application shutdown.
+
+- [ ] Reproduce I1 with RED regressions after a validated nonterminal prefill boundary during a long pacing wait. Preserve a live response and queued same-owner work, with no new submission, receiver drop or advance to the pacing deadline as the wake cause. Exercise observed child/transport failure and explicit backend shutdown; assert prompt terminal failure of active/queued work, invalid mirrors, released actor-owned accounting, no extra control operation and no duplicate terminal. Include an actual application shutdown with a live paced SSE stream; use existing owned CPU/stdio fixtures, no GPU requests.
+- [ ] Expose an actor-visible sticky backend failure/closure signal and select on it independently of prefill eligibility, routing through the existing lane-failure path. Handle already-failed and racing notification states without losing wakeups or spinning. Preserve exactly one pinned exchange, transport-owned operation timeouts, mailbox/admission lifetime rules, and the distinction between actor-owned resources and unread response reservations. Do not poll only after the pacing timer or dispatch another operation to discover a known failure.
+- [ ] Run the new regressions RED/GREEN, affected transport/scheduler/config tests and relevant actual C++/HTTP integration checks using the established local harness. Record exact commands/output, self-review and commit only task-owned files. No repeated unaffected numerical/native tests or remote changes are part of implementation.
+- [ ] Receive exactly one scoped final fix-wave re-review for the complete final finding list (I1 only; C0/I1/M0); controller adjudicates any residual findings per the final-review workflow. Then build the final ARM frontend and run affected controlled acceptance at its pinned identity. Preserve completed b308 dual1M and live-client evidence with its actual identity; do not relabel it as a new binary run. Update merge eligibility separately from pending repeated performance and2h/24h promotion gates.
+
+## Final review disposition and Task8 preflight
+
+| Pair/task | Interface | Finding |
+| --- | --- | --- |
+| HTTP transport→Task4/8 | Sticky transport stop signal→idle actor select | Missing propagation caused I1; new signal must not compete with the single exchange or create a second command path. |
+| Task4→8 | Existing pacing timestamp/fairness→failure while idle | Healthy pacing order/default100 remain unchanged; terminal failure is independent of next-prefill eligibility. |
+| Task5/7→8 | Frozen b308 live GPU evidence→final source identity | Current guarded tests continue on b308; final frontend receives affected acceptance after review/build, prior measurements keep their original source identity. |
+| Task8 | Tests versus lifetime contract | Keep responses alive to cover the actual shutdown composition; actor accounting and response reservations have distinct lifetimes. |
+
+Final whole-branch review: C0/I1/M0, not ready to merge until Task8 and remaining actual client acceptance. All six Declined-to-judge items are explicitly retained: new tenant-auth model; unrelated schema2 redesign; independent whole external-harness review; parkedS0/reset diagnosis/hardware or deployment recovery; S5/batching/graphs/speculation/other models/dependencies; production/four-filled/performance guarantees. They are outside this product fix, while the applicable delivery gates remain pending and are not waived.
+
+P14 Ruling: Perform the single final fix wave for I1 locally while current guarded real-client measurements continue on frozenb308 — the confirmed error-propagation gap affects backend failure/shutdown, and does not invalidate normal-path dual1M evidence; product-source changes cannot mutate the already running pinned executable — if the fix changes healthy scheduling or native behavior, repeat affected capacity/exactness rather than inheriting it; final binary identity and live acceptance stay explicit before merge/promotion.
