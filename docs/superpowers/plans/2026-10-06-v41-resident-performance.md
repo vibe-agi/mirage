@@ -46,7 +46,7 @@
 - [x] Build on bothmachines using pinnedexistingimage/toolchain, run relevantARM checks and verifybinary/source/modelidentities. In fresh ownedprocesses compare old versus newloggingdisabled on sameweightfrozen shortrefs, including concurrent/cancel isolation. Any output/ownership/operatingfailure is retained and diagnosed beforefurthercases.
 - [x] Define exact16K/128out and shortcached/mixed active1/2/4request corpus, order, seeds, cachepreconditions and trialsequence beforemeasurements. Run bounded loggingoff/on matchedrepetitions with samebinary/packages/budgets. Collectbothrankmetrics without full1Mfills/soaks; retain dataavailability/caps/errors/samplingcost, not justsuccessfulsamples.
 - [x] Report publicTTFT/elapsed/true outputtoken rates andnativeprogress separately from cumulativeforward/prefill/cache/SSD/Engramcounters. Quantifyloggingoverhead and remainingconfounders. Select one nextbackendoptimization supportedbydominantmeasuredcost; if counters do not distinguish GPU/communication, state that and prepare the minimum needed separate measurement.
-- [ ] PublishactualPASS/FAIL/NOTRUN and pendingmodelclientgates, independentwholebranchreview, authorizedlocalmerge/ownedcleanup. Keep overallgoalactive and proceed to the evidence-backedoptimization on a newbranch; no umbrella performance/readinessclaim.
+- [x] PublishactualPASS/FAIL/NOTRUN and pendingmodelclientgates, independentwholebranchreview, authorizedlocalmerge/ownedcleanup. Keep overallgoalactive and proceed to the evidence-backedoptimization on a newbranch; no umbrella performance/readinessclaim.
 
 ## Authorization and self-review
 
