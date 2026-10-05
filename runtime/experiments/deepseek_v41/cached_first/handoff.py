@@ -473,6 +473,9 @@ class Remote:
         status = self.status()
         require(status['state']['Running'] == info['State']['Running'],'native changed during sample')
         config = {k:info[k] for k in ('Id','Image','Config','HostConfig','Mounts')}
+        # Docker may reorder Mounts; preserve full objects and duplicates, and
+        # leave every other array (including nested mount options) order-sensitive.
+        config['Mounts'] = sorted(info['Mounts'],key=lambda mount:json.dumps(mount,sort_keys=True))
         row = {'rank':self.rank,'container_id':info['Id'],'image':info['Image'],'boot_id':self.boot(),
                'identity_sha256':digest(self.work/'identity.json'),
                'config_sha256':hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest(),

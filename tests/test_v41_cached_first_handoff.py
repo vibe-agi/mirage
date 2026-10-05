@@ -586,4 +586,49 @@ class NativeContainerIdentityTests(unittest.TestCase):
         self.remote.command=lambda *args,**kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired('docker exec',5))
         with self.assertRaises(subprocess.TimeoutExpired):self.remote.snapshot()
 
+
+
+class ContainerConfigFingerprintTests(unittest.TestCase):
+    def setUp(self):
+        NativeContainerIdentityTests.setUp(self)
+        self.remote.inspect=lambda _:copy.deepcopy(self.info)
+        self.info['Config'].update({'Cmd':['first','second'],'Env':['A=1','B=2']})
+        self.info['HostConfig'].update({'Binds':['one','two'],'Memory':112})
+        self.info['Mounts']=[{'Type':'bind','Source':'/source/a','Destination':'/a','RW':False,
+                              'Propagation':'rprivate','Options':['ro','private']},
+                             {'Type':'bind','Source':'/source/b','Destination':'/b','RW':True,
+                              'Propagation':'rprivate','Options':['rw','private']}]
+        self.baseline=self.remote.snapshot()
+        self.remote.cap.mkdir();m.save(self.remote.cap/'capture.json',{'fixture':True})
+        self.remote.load=lambda:{'row':self.baseline,'files':{}}
+    def test_shuffled_mounts_preserve_digest_and_pass_identity_check(self):
+        self.info['Mounts'].reverse();original=copy.deepcopy(self.info)
+        self.assertEqual(self.remote.check()['config_sha256'],self.baseline['config_sha256'])
+        self.assertEqual(self.info,original)
+    def test_changed_mount_field_or_option_is_rejected(self):
+        original=copy.deepcopy(self.info['Mounts'])
+        for field,value in [('Source','/changed'),('Destination','/changed'),('RW',True),
+                            ('Propagation','shared'),('Options',['private','ro']),('NewField','kept')]:
+            with self.subTest(field=field):
+                self.info['Mounts']=copy.deepcopy(original)
+                self.info['Mounts'][0][field]=value
+                with self.assertRaisesRegex(RuntimeError,'captured baseline changed'):self.remote.check()
+    def test_duplicate_mount_is_preserved_in_fingerprint(self):
+        self.info['Mounts'].append(copy.deepcopy(self.info['Mounts'][0]))
+        with self.assertRaisesRegex(RuntimeError,'captured baseline changed'):self.remote.check()
+        duplicate_digest=self.remote.snapshot()['config_sha256']
+        self.info['Mounts'].reverse()
+        self.assertEqual(self.remote.snapshot()['config_sha256'],duplicate_digest)
+    def test_meaningful_config_and_order_sensitive_arrays_still_rejected(self):
+        original=copy.deepcopy(self.info)
+        for key,field,value in [('Config','Cmd',['second','first']),('Config','Env',['B=2','A=1']),
+                                ('Config','NewField',True),('HostConfig','Binds',['two','one']),
+                                ('HostConfig','Memory',113)]:
+            with self.subTest(key=key,field=field):
+                self.info=copy.deepcopy(original);self.info[key][field]=value
+                with self.assertRaisesRegex(RuntimeError,'captured baseline changed'):self.remote.check()
+    def test_mount_object_key_order_is_immaterial(self):
+        self.info['Mounts']=[dict(reversed(list(mount.items()))) for mount in reversed(self.info['Mounts'])]
+        self.assertEqual(self.remote.check()['config_sha256'],self.baseline['config_sha256'])
+
 if __name__=='__main__':unittest.main()
