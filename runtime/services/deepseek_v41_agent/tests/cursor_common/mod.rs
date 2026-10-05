@@ -294,18 +294,97 @@ impl CursorBackend for TextBackend {
     }
 }
 
-/// Test-only bounded trace of actual C++ operation boundaries, with no queue
-/// or scheduler. HTTP assertions use it to distinguish interleave from FIFO.
+/// Fixed-size command metadata; never retains prompt or output vectors.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum CppCommand {
+    Begin {
+        keep: usize,
+        append_tokens: usize,
+        max_new_tokens: u32,
+    },
+    Advance {
+        max_input_tokens: usize,
+    },
+    Cancel,
+}
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CppExchange {
+    pub sequence: usize,
+    pub request_id: String,
+    pub slot: usize,
+    pub command: CppCommand,
+    pub boundary: &'static str,
+    pub position: Option<usize>,
+    pub token_count: usize,
+    pub prefilled: bool,
+    pub completion_tokens: Option<usize>,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum FirstRequestGate {
+    Accepted,
+    TokenFreeYield { position: usize },
+}
+struct CppGate {
+    mode: FirstRequestGate,
+    first_request: Mutex<Option<String>>,
+    entered: tokio::sync::watch::Sender<Option<CppExchange>>,
+    released: tokio::sync::watch::Sender<bool>,
+}
+/// Trace actual C++ exchanges, optionally holding one first-request response.
+/// The ordinary constructor leaves every exchange ungated.
 pub struct TracedCpp {
     pub child: Arc<CursorStdioBackend>,
     pub trace: Mutex<Vec<(String, bool, bool)>>,
+    pub exchanges: Mutex<Vec<CppExchange>>,
+    gate: Option<CppGate>,
 }
 impl TracedCpp {
     pub fn new(child: Arc<CursorStdioBackend>) -> Arc<Self> {
+        Self::with_optional_gate(child, None)
+    }
+    pub fn with_first_request_gate(
+        child: Arc<CursorStdioBackend>,
+        mode: FirstRequestGate,
+    ) -> Arc<Self> {
+        Self::with_optional_gate(child, Some(mode))
+    }
+    fn with_optional_gate(
+        child: Arc<CursorStdioBackend>,
+        mode: Option<FirstRequestGate>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             child,
             trace: Mutex::new(Vec::with_capacity(1024)),
+            exchanges: Mutex::new(Vec::with_capacity(1024)),
+            gate: mode.map(|mode| CppGate {
+                mode,
+                first_request: Mutex::new(None),
+                entered: tokio::sync::watch::channel(None).0,
+                released: tokio::sync::watch::channel(false).0,
+            }),
         })
+    }
+    pub async fn wait_for_gate(&self) -> Result<CppExchange, String> {
+        let mut entered = self.gate.as_ref().expect("opt-in gate").entered.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(record) = entered.borrow().clone() {
+                    return Ok(record);
+                }
+                entered
+                    .changed()
+                    .await
+                    .map_err(|_| "gate closed".to_string())?;
+            }
+        })
+        .await
+        .map_err(|_| "first-request gate was not reached within five seconds".to_string())?
+    }
+    pub fn release_gate(&self) {
+        if let Some(gate) = &self.gate {
+            gate.released.send_replace(true);
+        }
     }
 }
 impl SessionBackend for TracedCpp {
@@ -336,6 +415,7 @@ impl CursorBackend for TracedCpp {
         self.child.failure_signal()
     }
     fn fail(&self, message: String) {
+        self.release_gate();
         self.child.fail(message);
     }
     fn exchange(
@@ -343,17 +423,98 @@ impl CursorBackend for TracedCpp {
         command: CursorCommand,
     ) -> Pin<Box<dyn Future<Output = Result<CursorBatch, String>> + Send + '_>> {
         Box::pin(async move {
+            let metadata = match &command {
+                CursorCommand::Begin(request) => {
+                    if let Some(gate) = &self.gate {
+                        gate.first_request
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(|| request.request_id.clone());
+                    }
+                    CppCommand::Begin {
+                        keep: request.keep,
+                        append_tokens: request.append.len(),
+                        max_new_tokens: request.max_new_tokens,
+                    }
+                }
+                CursorCommand::Advance {
+                    max_input_tokens, ..
+                } => CppCommand::Advance {
+                    max_input_tokens: *max_input_tokens,
+                },
+                CursorCommand::Cancel { .. } => CppCommand::Cancel,
+            };
             let batch = self.child.exchange(command).await?;
-            let mut trace = self.trace.lock().unwrap();
-            assert!(trace.len() < 1024, "bounded test trace");
-            trace.push((
-                batch.request_id.clone(),
-                batch
-                    .observations
-                    .iter()
-                    .any(|o| matches!(o, CursorObservation::Token(_))),
-                matches!(batch.boundary, CursorBoundary::Done(_)),
-            ));
+            let token_count = batch
+                .observations
+                .iter()
+                .filter(|o| matches!(o, CursorObservation::Token(_)))
+                .count();
+            let (boundary, position, completion_tokens) = match &batch.boundary {
+                CursorBoundary::Accepted => ("accepted", None, None),
+                CursorBoundary::Yield { position, .. } => ("yield", Some(*position), None),
+                CursorBoundary::Done(done) => {
+                    ("done", Some(done.position), Some(done.completion_tokens))
+                }
+                CursorBoundary::Rejected { snapshot, .. } => {
+                    ("rejected", snapshot.map(|(position, _)| position), None)
+                }
+            };
+            let record = {
+                let mut trace = self.trace.lock().unwrap();
+                let mut exchanges = self.exchanges.lock().unwrap();
+                assert!(trace.len() < 1024, "bounded test trace");
+                assert_eq!(trace.len(), exchanges.len());
+                let record = CppExchange {
+                    sequence: trace.len() + 1,
+                    request_id: batch.request_id.clone(),
+                    slot: batch.slot,
+                    command: metadata,
+                    boundary,
+                    position,
+                    token_count,
+                    prefilled: batch
+                        .observations
+                        .iter()
+                        .any(|o| matches!(o, CursorObservation::Prefilled { .. })),
+                    completion_tokens,
+                };
+                trace.push((
+                    batch.request_id.clone(),
+                    token_count > 0,
+                    boundary == "done",
+                ));
+                exchanges.push(record.clone());
+                record
+            };
+            if let Some(gate) = &self.gate {
+                let first = gate.first_request.lock().unwrap().as_ref() == Some(&batch.request_id);
+                let matches = match gate.mode {
+                    FirstRequestGate::Accepted => boundary == "accepted",
+                    FirstRequestGate::TokenFreeYield { position: target } => {
+                        boundary == "yield" && position == Some(target) && token_count == 0
+                    }
+                };
+                if first && matches && gate.entered.borrow().is_none() {
+                    let mut released = gate.released.subscribe();
+                    let mut failure = self.child.failure_signal();
+                    gate.entered.send_replace(Some(record));
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if *failure.borrow() {
+                                return Err(self.child.failure().unwrap_or_else(|| "child failed while gated".into()));
+                            }
+                            if *released.borrow() {
+                                return Ok(());
+                            }
+                            tokio::select! {
+                                changed = released.changed() => changed.map_err(|_| "gate release closed".to_string())?,
+                                changed = failure.changed() => changed.map_err(|_| "child failure signal closed".to_string())?,
+                            }
+                        }
+                    }).await.map_err(|_| "first-request gate was not released within five seconds".to_string())??;
+                }
+            }
             Ok(batch)
         })
     }

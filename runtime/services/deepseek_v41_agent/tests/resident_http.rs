@@ -177,11 +177,42 @@ async fn equal_role_capacity() {
     assert_eq!(health["side_window"], Value::Null);
 }
 
-#[tokio::test]
-async fn http_sse_concurrent_progress() {
-    // Actual C++ child, real loopback HTTP sockets and Anthropic SSE parser.
+async fn sse_client(
+    address: std::net::SocketAddr,
+    text: &'static str,
+    barrier: Arc<tokio::sync::Barrier>,
+) {
+    let value = message(&text.repeat(4096), Some(64), true).to_string();
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    socket.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{value}",value.len()).as_bytes()).await.unwrap();
+    let mut bytes = vec![];
+    loop {
+        let mut byte = [0];
+        assert_eq!(
+            socket.read(&mut byte).await.unwrap(),
+            1,
+            "SSE ends before progress"
+        );
+        bytes.push(byte[0]);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("event: message_stop"));
+        if text.contains("event: content_block_delta") {
+            break;
+        }
+    }
+    barrier.wait().await; // Public progress is checked separately from native overlap.
+    socket.read_to_end(&mut bytes).await.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert_eq!(text.matches("event: message_start").count(), 1);
+    assert_eq!(text.matches("event: message_stop").count(), 1);
+    assert!(!text.contains("event: yield"));
+}
+
+async fn gated_http(mode: FirstRequestGate) -> (Vec<CppExchange>, CppExchange, usize) {
+    // Actual C++ child, unchanged HTTP workload, default preprocessing1.
     let child = cpp().await;
-    let traced = TracedCpp::new(child.clone());
+    let traced = TracedCpp::with_first_request_gate(child.clone(), mode);
     let engine = resident(
         traced.clone(),
         4,
@@ -197,56 +228,158 @@ async fn http_sse_concurrent_progress() {
         axum::serve(listener, app).await.unwrap();
     });
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let client = |text: &'static str, barrier: Arc<tokio::sync::Barrier>| async move {
-        let value = message(&text.repeat(4096), Some(64), true).to_string();
-        let mut socket = TcpStream::connect(address).await.unwrap();
-        socket.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{value}",value.len()).as_bytes()).await.unwrap();
-        let mut bytes = vec![];
-        loop {
-            let mut byte = [0];
-            assert_eq!(
-                socket.read(&mut byte).await.unwrap(),
-                1,
-                "SSE ends before progress"
-            );
-            bytes.push(byte[0]);
-            let text = String::from_utf8_lossy(&bytes);
-            assert!(!text.contains("event: message_stop"));
-            if text.contains("event: content_block_delta") {
-                break;
+    let mut first = tokio::spawn(sse_client(address, "a", barrier.clone()));
+    let second_trace = traced.clone();
+    let mut second = tokio::spawn(async move {
+        second_trace.wait_for_gate().await.unwrap();
+        sse_client(address, "b", barrier).await;
+    });
+    let run = tokio::time::timeout(Duration::from_secs(20), async {
+        let gate = traced.wait_for_gate().await?;
+        // The actor can receive application submissions while its single
+        // transport exchange is pinned. Waiting for another native Begin
+        // here would deadlock that lane.
+        let submitted = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = engine.resident_status().expect("resident engine");
+                if status.active + status.queued == 2 {
+                    return status.active + status.queued;
+                }
+                tokio::task::yield_now().await;
             }
-        }
-        barrier.wait().await; // Both public streams progress before either is drained to terminal.
-        socket.read_to_end(&mut bytes).await.unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-        assert_eq!(text.matches("event: message_start").count(), 1);
-        assert_eq!(text.matches("event: message_stop").count(), 1);
-        assert!(!text.contains("event: yield"));
-        text
-    };
-    tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(client("a", barrier.clone()), client("b", barrier));
+        })
+        .await
+        .map_err(|_| "second HTTP application submission was not observed".to_string())?;
+        let held_sequence = traced.exchanges.lock().unwrap().len();
+        traced.release_gate();
+        (&mut first).await.map_err(|e| e.to_string())?;
+        (&mut second).await.map_err(|e| e.to_string())?;
+        Ok::<_, String>((gate, submitted, held_sequence))
     })
-    .await
-    .unwrap();
-    assert!(engine.backend_healthy());
-    let trace = traced.trace.lock().unwrap();
-    let first_done = trace.iter().position(|(_, _, done)| *done).unwrap();
-    let progressing: std::collections::HashSet<_> = trace[..first_done]
+    .await;
+    // Release before shutdown even when the admission/controller wait fails.
+    traced.release_gate();
+    first.abort();
+    second.abort();
+    let healthy = engine.backend_healthy();
+    let shutdown = child.shutdown().await;
+    server.abort();
+    let _ = server.await;
+    let (gate, submitted, held_sequence) =
+        run.expect("bounded HTTP admission/SSE completion").unwrap();
+    assert!(healthy);
+    shutdown.unwrap();
+    assert_eq!(
+        held_sequence, gate.sequence,
+        "no next native exchange while the admission gate was held"
+    );
+    let exchanges = traced.exchanges.lock().unwrap().clone();
+    let case = match mode {
+        FirstRequestGate::Accepted => "accepted",
+        FirstRequestGate::TokenFreeYield { .. } => "late",
+    };
+    eprintln!(
+        "MIRAGE_CPU_HTTP_ADMISSION case={case} submitted={submitted} held_sequence={held_sequence} gate={}",
+        serde_json::to_string(&gate).unwrap()
+    );
+    for exchange in &exchanges {
+        eprintln!(
+            "MIRAGE_CPU_HTTP_TRACE case={case} {}",
+            serde_json::to_string(exchange).unwrap()
+        );
+    }
+    (exchanges, gate, submitted)
+}
+
+fn native_producers_before_done(trace: &[CppExchange]) -> usize {
+    let first_done = trace.iter().position(|e| e.boundary == "done").unwrap();
+    trace[..first_done]
         .iter()
-        .filter(|(_, token, _)| *token)
-        .map(|(id, _, _)| id)
+        .filter(|e| e.token_count > 0)
+        .map(|e| &e.request_id)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+#[tokio::test]
+async fn http_sse_concurrent_progress() {
+    let (trace, gate, submitted) = gated_http(FirstRequestGate::Accepted).await;
+    assert_eq!(
+        submitted, 2,
+        "both HTTP requests submitted while Accepted was held"
+    );
+    assert_eq!(gate.sequence, 1);
+    assert_eq!(gate.boundary, "accepted");
+    let first_advance = trace
+        .iter()
+        .position(|e| matches!(e.command, CppCommand::Advance { .. }))
+        .unwrap();
+    let begins: Vec<_> = trace[..first_advance]
+        .iter()
+        .filter(|e| matches!(e.command, CppCommand::Begin { .. }) && e.boundary == "accepted")
         .collect();
     assert_eq!(
-        progressing.len(),
+        begins.len(),
+        2,
+        "both actual native Begins precede every Advance"
+    );
+    assert_ne!(begins[0].request_id, begins[1].request_id);
+    assert_ne!(begins[0].slot, begins[1].slot);
+    assert_eq!(
+        native_producers_before_done(&trace),
         2,
         "both HTTP requests emitted native tokens before the first actual completion"
     );
-    drop(trace);
-    child.shutdown().await.unwrap();
-    server.abort();
-    let _ = server.await;
+}
+
+#[tokio::test]
+async fn http_sse_late_admission_explains_missing_native_overlap() {
+    let (trace, gate, submitted) =
+        gated_http(FirstRequestGate::TokenFreeYield { position: 3072 }).await;
+    assert_eq!(submitted, 2);
+    assert_eq!(gate.boundary, "yield");
+    assert_eq!(gate.position, Some(3072));
+    assert_eq!(gate.token_count, 0);
+    let first_done = trace.iter().position(|e| e.boundary == "done").unwrap();
+    let begins: Vec<_> = trace[..first_done]
+        .iter()
+        .filter(|e| matches!(e.command, CppCommand::Begin { .. }) && e.boundary == "accepted")
+        .collect();
+    assert_eq!(
+        begins.len(),
+        2,
+        "late admission must precede first native Done"
+    );
+    assert_ne!(begins[0].request_id, begins[1].request_id);
+    assert_ne!(begins[0].slot, begins[1].slot);
+    let second_begin = begins[1].sequence - 1;
+    assert!(second_begin > gate.sequence - 1);
+    let advances: Vec<_> = trace[second_begin + 1..=first_done]
+        .iter()
+        .filter(|e| matches!(e.command, CppCommand::Advance { .. }))
+        .collect();
+    assert!(advances.len() >= 2);
+    for pair in advances.windows(2) {
+        assert_ne!(
+            pair[0].request_id, pair[1].request_id,
+            "Advances alternate after both Begins until the first Done"
+        );
+    }
+    // This bounded head start explains how fair native turns and successful
+    // SSE streams can still lack overlap; it does not diagnose the untraced ARM run.
+    assert_eq!(trace[first_done].request_id, gate.request_id);
+    assert!(trace[..gate.sequence].iter().all(|e| e.token_count == 0));
+    assert!(
+        trace[second_begin + 1..first_done]
+            .iter()
+            .filter(|e| e.request_id == begins[1].request_id)
+            .all(|e| e.token_count == 0 && !e.prefilled)
+    );
+    assert_eq!(
+        native_producers_before_done(&trace),
+        1,
+        "late HTTP admission leaves only the first native producer before Done"
+    );
 }
 
 #[tokio::test]
