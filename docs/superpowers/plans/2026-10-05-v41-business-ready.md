@@ -1,0 +1,55 @@
+# V4.1 1M Concurrent Business Acceptance Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development for any newly required product implementation; the controller runs the existing reviewed real-machine qualification tools. Steps use checkbox syntax.
+
+**Goal:** Make the user's actual1M concurrent business workload testable on the final reviewed implementation, without making24h observation a prerequisite for functional availability.
+
+**Architecture:** Reuse frozen frontend15759422/source2f6d9d6 and unchanged nativeff1, already reviewed and passed ARM, two/four-slot exactness, child-first admission and an actual30m mixed checkpoint. Run affected filled-capacity and actual-client checks in a fresh paired window, then expose the qualified functional configuration with rollback retained. Longer reliability evidence remains explicitly incomplete and separate.
+
+**Tech Stack:** Existing Rust/C++/CUDA service, two Spark hosts, reviewed Python capacity and Claude Code qualification clients. No kernel, scheduler, protocol or dependency changes for this task.
+
+**Spec:** `2026-10-04-v41-delivery.md`, existing long-context concurrency design, and the user's latest correction: “不是说先保证服务可用，而是先保证业务目标可用，你要不要先干到1M，多并发进行测试？” This supersedes the prior interpretation that restoring int12/128K and deferring all functional service windows met the immediate request.
+
+## Global Constraints
+
+- Target1048576 total tokens per concurrent history; minimum524288 is a measured milestone, not completion of1M.
+- At least two actual independently filled histories advance before the first completion; four short streams and real main/child work have separate checks. Allocation or HTTP connection count is not actual capacity/concurrency.
+- Frozen arithmetic and comparators remain unchanged. Keep q4096/duty50, speculationoff, overlap0/lookahead0,85C/8GiB/new-throttle/boot/link guards.
+- Fresh root `/home/developer/.cache/mirage-ops/v41-business-ready-20261005` and remote `/home/null/mirage-business-ready-20261005`. Capture the actual running frontend2541979 and current backend IDs; all prior captures are historical.
+- No24h soak is started. Functional availability is not a claim of completed24h reliability qualification or authorization to relabel old evidence. Conditional replacement-model download still follows overall qualification.
+- Service windows, implementation/review and local merges are already authorized. No push, reboot, firmware, driver, clock or power changes.
+
+## Review Focus
+
+- A reused binary must match its frozen SHA256 and main's product source, despite later documentation commits.
+- A fresh rollback capture must match current boot/PID/container identity; restoring an older root is invalid.
+- Large declared windows must be backed by actual input processing, exact final positions/digests, continuation and overflow rejection.
+- Final admission/cache policy must support real parent/child progress and usable cache continuation; old source-scoped client receipts alone are insufficient.
+- A functional trial must state current limits, and retain a concrete rollback; long reliability qualification cannot be silently claimed or used to postpone the user's functional test.
+
+### Task 1: Actual final-source dual1M acceptance
+
+**Files:** Fresh operations root; path-adapted existing prepare/capture/stop/restore/HTTP/capacity helpers; unchanged request fixtures; immutable source/binary/helper manifests; capacity receipts and report.
+
+**Interfaces:** Existing `run-http-gate.py CASE PHASES DEADLINE_SECONDS`, `http-capacity-host.py CASE`, `summarize-capacity.py CASE`. New case `http2-business-capacity`, phase `capacity`, deadline7200seconds. Two physical resident states each1048576, one shared execution lane.
+
+- [x] Copy the already tested helpers with only root-path changes, preserve their original hashes and exact deltas, and pin the approved source/build/reviews. Verify main product files equal2f6d9d6; reuse frontendSHA256157594223c9b24519f7e034670a08954883682c9b22ed9c259967d168e06b6cb and hash-verified native bundles. No redundant rebuild or unchanged CPU suite.
+- [x] Inventory/capture current production on both hosts into the fresh root while it is running; stage both capacity and later client fixtures, then identity-check and stop only that captured service.
+- [ ] Run `python3 -u run-http-gate.py http2-business-capacity capacity 7200`. Preserve all32 growth checkpoints: each history's actual input+output reaches32768 through1048576; both advance at least twice before each first terminal. Check512K explicitly and continue to1M without injected cooling sleeps.
+- [ ] Require actual1048560input+16output, final position1048575, same token sequence/digest versus the original identical inputs, one-token overflowHTTP400 without native mutation, full-history continuation and parent/child replay. Report actual native/public overlap separately and retain all failures.
+- [ ] Verify guard metrics and clean matching paired shutdown. On failure preserve evidence and diagnose that specific failure; retain working rollback. Do not start a stability soak instead of finishing functional acceptance.
+
+### Task 2: Real-client functionality and a usable1M concurrent endpoint
+
+**Files:** Reviewed Claude harness56f63cb, path-adapted owned wrapper, actual business/native receipts, a concrete deployment manifest, updated performance report and this ledger.
+
+**Interfaces:** Existing wrapper phases `claude6`, `claudelong`, `claudesustained`;1M frontend configuration already supported. Frozen56f63cb includes the approved request-local cache checker and supplementary real three-child report workload. Product SHA256 remains the Task1 binary.
+
+- [ ] Run the original six real Claude Code business scenarios on the final frontend, followed by affected long main/child and supplemental three-child checks as needed to close version-specific gaps. Use fresh homes and complete HTTP/service/native joins; preserve first-operation overlap failures and separately report the defined final-report overlap.
+- [ ] Produce the exact business endpoint configuration and rollback manifest before activation: equal1M states, actual concurrent scheduling, original authentication retained, tested binary/config identities, readiness and request checks. Expose the functionally accepted service for the user's1M concurrent testing; provide `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576` only after the deployed endpoint confirms that behavior.
+- [ ] Verify actual requests through the user-facing endpoint, independent/parent-child progress and cancellation isolation. Record functional availability, measured latency and all unresolved limits. Keep24h and natural-language1M quality explicitly unproven; they are not prerequisites to the user's functional trial under the latest instruction.
+- [ ] Merge passing owned work into local main, update the report, and remove merged owned branch labels. If a new product defect appears, write its focused regression/repair task and obtain independent review before restaging it.
+
+## Self-review
+
+The latest user instruction changes delivery order, not token correctness or physical evidence. Task1 directly proves final-source1M concurrency; Task2 provides the actual client workflow and usable endpoint. Frozen native arithmetic, previous reviews and unchanged tests are reused with explicit identities. Any deployment remains a concrete tested functional trial with long reliability status reported separately. No new approval question or24h prerequisite is introduced.
