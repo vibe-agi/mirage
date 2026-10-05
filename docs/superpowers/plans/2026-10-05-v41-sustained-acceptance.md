@@ -62,3 +62,7 @@
 Ruling: Prepare the sustained harness locally while the already reviewed matched trials finish — independent files and no model calls avoid extending the active measurement window — if its integration changes a shared controller contract, re-review that delta and retain the current frozen runner until approval.
 
 This plan serves the existing delivery stability gate after demonstrated1M and actual concurrency; it does not resume parkedS0 or add a new operations platform. All requested capacity/client proofs retain their original identities and limitations.
+
+Ruling: Extend only the owned sustained observer/host helper because the original128MiB short-test trace cap cannot support the planned24h record — preserve frame/byte forwarding and use an explicit4GiB trace cap plus8GiB free-disk stop; stream file hashes and bounded log tails, derive ROOT from the owned helper path, and refuse optimized Python startup rather than refactor all existing assertions — reaching a bound fails the actual run and costs another measured window, never silent evidence loss. Frozen reference files remain unchanged and all new integration receives scoped review.
+
+Task1 checkpoint: implementation a5b59b2205215b0950e9184a4f2a4311a4c483da,28/28 normal and optimized tests,29 frozen inputs unchanged; independent review in progress. FinalARM and actual2/4 slot product gates have passed at frontend9a6c26a5…. No changed harness files have been staged and actual30m/2h/24h remain NOT RUN.
