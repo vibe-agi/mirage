@@ -46,7 +46,7 @@
 - [x] Inspect each case's exit, native/HTTP exactness and operating assessment before admitting another. A timeout polls the same live handle; do not start a replacement. Preserve every failure and used epoch.
 - [x] Restore the captured1M/four-slot service even after a performance win, verify the frozen reference, resume the same guard and confirm fresh checked telemetry. Record actual outage, remaining coverage and any recovery limit.
 - [x] Once all six samples exist, run the unchanged pure comparison and report sample/median metrics and tradeoffs. If coverage is partial, publish it as partial and prepare a distinct bounded continuation without changing acceptance.
-- [ ] Independent final branch/evidence review; merge passing owned docs locally and archive/clean only this owned worktree. Candidate promotion or overlay deployment requires its own business evidence.
+- [x] Independent final branch/evidence review; merge passing owned docs locally and archive/clean only this owned worktree. Candidate promotion or overlay deployment requires its own business evidence.
 
 ## Self-review
 
@@ -54,6 +54,6 @@ Task1 owns every new operational mutation and its concrete recipe; Task2 reuses 
 
 ## Execution outcome and user steering
 
-Task1 executed and verified; Task2 runtime is complete. Window3 A1/B1/B2 and window4 A2/A3/B3 all pass. Unchanged compare_runs returns correctness/operating/performance PASS; no deployment. Windows843.342s/970.963s restored/reference/resumed. Exact pre-completion approved plan/spec bytes are preserved in PP/closed-execution-inputs with matching hashes; original approval records remain historical execution evidence and must not be reused after this plan closure. Final branch review/merge pending.
+Task1 executed and verified; Task2 runtime is complete. Window3 A1/B1/B2 and window4 A2/A3/B3 all pass. Unchanged compare_runs returns correctness/operating/performance PASS; no deployment. Windows843.342s/970.963s restored/reference/resumed. Exact pre-completion approved plan/spec bytes are preserved in PP/closed-execution-inputs with matching hashes; original approval records remain historical execution evidence and must not be reused after this plan closure. Final branch review C0/I0/M0 passed for a838cbc..0cb4b00; local merge and owned-worktree cleanup follow.
 
 User now explicitly permits continuous maintenance and does not require repeated original-service restoration. Next plan prioritizes deploying drowzeys native overlay, qualifying this frontend with it, then deeper1M/concurrency/prefill/decode/expert/two-rank optimization and productizable open-source deployment; public/default deployment documentation targets official original. This updates future work, not the thresholds or evidence for the completed six cases.
