@@ -39,7 +39,7 @@
 - [x] Run only the new regressions and preserve the expected failing commands/output. Confirm failures arise from admission/cache selection, not malformed fake responses.
 - [x] Repair `choose_slot` with explicit live-writer/source-reader semantics and a bounded parent-cache preference. Do not publish a new committed mirror owner before native state is prepared. If refusal creates more than one cached version for an owner, choose valid reusable state deliberately rather than relying on accidental order.
 - [x] Cover refusal/cancellation after target reassignment, real source-reader blocking through cancellation, same-owner exclusion, and the one-usable-slot fallback. Reuse existing meaningful tests where they already exercise the unchanged contract; add focused cases only for new behavior.
-- [ ] Run focused RED/GREEN, then the resident scheduler and existing HTTP/protocol/transport suites once. Self-review, commit, and provide logs/commands in the task report. Receive independent task and final branch review before staging a new binary.
+- [x] Run focused RED/GREEN, then the resident scheduler and existing HTTP/protocol/transport suites once. Self-review, commit, and provide logs/commands in the task report. Receive independent task and final branch review before staging a new binary.
 
 ### Task 2: Actual acceptance and return to sustained delivery
 
@@ -68,3 +68,5 @@ Baseline: local main49d0038, product source unchanged from accepted final fronte
 Ruling: Reuse the unchanged sustained harness840113c and record an actual child-first arrival from the short gate or first sustained cycles — deterministic CPU tests enforce arrival order and the native trace independently establishes real arrival/progress, without adding a second measurement client — until such a cycle is observed the hardware child-first check remains NOT RUN. Every failed cycle still stops the run; no comparator exception is added.
 
 Task1 implementation checkpoint: d770b79, deterministic RED4failures/2controls then GREEN48resident+143other applicable tests;10preexisting opt-in ignores. Seven new regressions and two strengthened source-lease tests. Actual C++ transport/resident HTTP included. Independent task review in progress; final source review and Task2 hardware remain pending.
+
+Task1 independent review complete: specPASS/qualityAPPROVED,C0/I0/M0 at d770b79. Task1 complete; final whole-branch source review pending before any product staging. Runtime acceptance remains incomplete.
