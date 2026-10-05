@@ -47,7 +47,7 @@
 - [x] **Step 4:** Implement offline acceptance using pinned pure parsers where compatible. Apply every preregistered criterion, actual counts and descriptive-pair labels. Run the same focused tests, record GREEN, compile changed Python helpers and inspect the operational diff. No unrelated suite reruns.
 - [ ] **Step 5:** Produce the complete file/hash manifest and concrete commands; self-review and report. Independent task reviewer verifies spec and quality before Root freezes approval and stages. Record plan progress in git; operations evidence stays outside the repository until sanitized reporting.
 
-Preparation completed outside git: 17 focused CPU tests passed; 83 review-file hashes and 55 staging members verified. Frozen operations manifest SHA `86a8200d8c9a079917f0f0d3dc6c538a8782f5c267ef239f611e0de9cf254b5b`. Independent review and actual ARM counting/inference remain pending; no actual-run PASS or approval was created. Matched EOS without content is valid completion but insufficient first-content-latency evidence, so it cannot qualify this speed hypothesis.
+Preparation completed outside git: 17 focused CPU tests passed; 86 review-file hashes and 55 staging members verified. Frozen operations manifest SHA `86a5519e240aed2a6eab47a9c546fc51b36097fa21e72ddfd66ccfec8af206fb`. The first review found missing per-case acceptance before successors; this is fixed with offline receipts and 9 focused tests passing, pending scoped re-review. Actual ARM counting/inference remain pending; no actual-run PASS or approval was created. Matched EOS without content is valid completion but insufficient first-content-latency evidence, so it cannot qualify this speed hypothesis.
 
 ### Task 2: Execute finite comparison and publish the decision
 
