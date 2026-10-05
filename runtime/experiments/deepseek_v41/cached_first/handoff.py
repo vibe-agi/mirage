@@ -451,7 +451,10 @@ class Remote:
     def boot(self):return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     def inspect(self, cid, absent=False):
         p = self.run(['docker','inspect',cid],capture_output=True,text=True,timeout=5)
-        if absent and p.returncode and ('No such object: '+cid) in p.stderr:return None
+        missing_errors = ('No such object: '+cid, 'Error: No such object: '+cid,
+                          'error: no such object: '+cid)
+        if absent and p.returncode == 1 and p.stdout.strip() in ('','[]') and p.stderr.strip() in missing_errors:
+            return None
         require(p.returncode == 0,'container inspect failed')
         return json.loads(p.stdout)[0]
     def running_ids(self):return self.command(['docker','ps','--no-trunc','-q']).split()

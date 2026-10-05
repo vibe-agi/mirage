@@ -227,6 +227,57 @@ class RemoteTests(unittest.TestCase):
             SPEC.loader.exec_module(m)
 
 
+class DockerAbsenceTests(unittest.TestCase):
+    name = 'mirage-http-http4-cached-a1-r0'
+
+    def inspect_result(self, stderr, stdout='[]\n', returncode=1, absent=True):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([],returncode,stdout,stderr))
+        remote = m.Remote('/unused',0,run=run)
+        result = remote.inspect(self.name,absent=absent)
+        run.assert_called_once_with(['docker','inspect',self.name],capture_output=True,text=True,timeout=5)
+        return result
+
+    def test_exact_observed_and_legacy_missing_object_errors(self):
+        for prefix in ('error: no such object: ','Error: No such object: ','No such object: '):
+            for stdout in ('','[]\n'):
+                with self.subTest(prefix=prefix,stdout=stdout):
+                    self.assertIsNone(self.inspect_result(prefix+self.name+'\n',stdout))
+
+    def test_other_names_and_unknown_or_mixed_errors_fail_closed(self):
+        for error in ('', 'permission denied', 'Cannot connect to the Docker daemon',
+                      'error: no such object: other-object',
+                      'error: no such object: '+self.name+'-other',
+                      'Error: No such object: '+self.name+'-other',
+                      'error: no such object: '+self.name.upper(),
+                      'error: no such object: '+self.name+'\npermission denied',
+                      'permission denied: No such object: '+self.name):
+            with self.subTest(error=error), self.assertRaisesRegex(RuntimeError,'container inspect failed'):
+                self.inspect_result(error)
+
+    def test_missing_error_cannot_hide_output_or_unexpected_exit(self):
+        for stdout,code in (('[{"Id":"other"}]',1),('unknown',1),('[]',2),('[]',-9)):
+            with self.subTest(stdout=stdout,code=code), self.assertRaisesRegex(RuntimeError,'container inspect failed'):
+                self.inspect_result('error: no such object: '+self.name,stdout,code)
+
+    def test_required_container_still_rejects_absence(self):
+        with self.assertRaisesRegex(RuntimeError,'container inspect failed'):
+            self.inspect_result('error: no such object: '+self.name,absent=False)
+
+    def test_success_still_returns_inspected_object(self):
+        self.assertEqual(self.inspect_result('', '[{"Id":"retained"}]',0),{'Id':'retained'})
+
+    def test_all_six_uncreated_cases_allow_restore_with_actual_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            m.save(root/'gate-epochs.json',{case:{} for case in m.CASES})
+            for rank in (0,1):
+                def run(argv,**kwargs):
+                    return subprocess.CompletedProcess(argv,1,'[]\n','error: no such object: '+argv[-1]+'\n')
+                remote=m.Remote(root,rank,run=run)
+                remote.running_ids=lambda:[]
+                remote.tests_stopped('retained-baseline')
+
+
 class RemoteRestoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
