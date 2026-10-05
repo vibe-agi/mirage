@@ -49,8 +49,16 @@
 **Interfaces:** Consume Task1's reviewed commit/tests. Record final source identity, actual old trace pointers, remaining short-GPU comparison requirements, and the unchanged live frontend identity. Root owns all future service windows separately.
 
 - [x] Reconcile the implementation with raw existing latency evidence. State the demonstrated CPU scheduling change and keep GPU benefit/thermal effect NOT RUN. Identify a short matched warm-cache/long-prefill/cancellation comparison using unchanged input bodies, at least3 repetitions per configuration; do not launch it here.
-- [ ] Obtain final whole-branch review, archive reports and rulings, merge passing candidate into local main under existing authorization, and remove only this owned branch/worktree. Verify product delta is limited to the reviewed scheduler/tests; the running service stays on its qualified binary.
+- [x] Obtain final whole-branch review, archive reports and rulings, merge passing candidate into local main under existing authorization, and remove only this owned branch/worktree. Verify product delta is limited to the reviewed scheduler/tests; the running service stays on its qualified binary.
 
 ## Self-review
 
 All requirements map to Task1's behavior tests and Task2's evidence boundary. Eligibility is explicit and the issued budget reaches validation. Pacing debt is neither forgiven nor reset by scalar bootstraps, preventing both unsafe chunk replay and starvation. The single native input token is already supported; no guessed protocol extension is needed. The new branch has one implementation gate and a scoped delivery gate; no long test or operational framework is added.
+
+## Closure
+
+Completed 2026-10-05. Product commit `3c5ca10109b990fe9028bd9323c2fc7bbf03d671`; evidence/plan commit `867faf053fc5de862e4e86aa985f65a7751897b3`. Both task reviews and the independent final whole-branch review approved C0/I0/M0. Final evidence:199 CPU passes,0 failures,10 existing opt-in ignores; the real C++ cursor opt-in additionally passed once. The focused old-source RED is preserved.
+
+Local main fast-forwarded to the reviewed branch. Its complete runtime tree `ec8a0d4a18ed3f11ecc98982e2107be24f846b54` matches the tested product commit; no source change required repeating those suites. The owned `codex/v41-cached-first-token-20261005` branch and worktree were removed after preserving their ignored evidence. Other worktrees were left intact; no remote push occurred.
+
+Review/log/ledger archive: `/home/developer/.cache/mirage-ops/v41-delivery-20261004/reviews/cached-first-token-final-20261005/2026-10-05-v41-cached-first-token/`. The ledger explicitly resolves all four final declined judgments: candidate GPU performance, heat/frequency, hardware exactness and new capacity/endurance remain unmeasured. The live1M service stays on frontend15759422; no model request, deployment or restart was introduced by this local plan. A separate short matched comparison remains the next runtime step, as described in the [evidence note](../../research/2026-10-05-v41-cached-first-token.md).
