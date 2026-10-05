@@ -29,6 +29,7 @@ JSON_LIMIT = 4 * 1024 * 1024
 LABELS = ('seed-short', 'isolated-short', 'isolated-long', 'flush-long',
           'rewarm-short', 'mixed-long', 'mixed-short', 'cancel-peer', 'survivor')
 WARM = ('isolated-short', 'rewarm-short', 'mixed-short', 'survivor')
+OUTPUT_BUDGETS = {'short':128, 'long':128, 'flush_long':16, 'cancel_short':4096}
 SOURCES = {'A': '2f6d9d6', 'B': '3c5ca10'}
 BASE = 'http://127.0.0.1:18972'
 
@@ -181,7 +182,7 @@ def operating_assessment(path, case):
 
 def assess_run(path: Path) -> dict:
     """Pure, fail-closed assessment: saved raw evidence, no network or mutation."""
-    path = Path(path); errors = []; details = {}; result = {}
+    path = Path(path); errors = []; details = {}; result = {}; cancellation_retirement = None
     try:
         result = load(path / 'result.json')
         require(result['schema_version'] == 1 and result['variant'] in SOURCES and result['repetition'] in (1,2,3), 'case metadata')
@@ -196,7 +197,7 @@ def assess_run(path: Path) -> dict:
         for key in ('short','long','flush_long','cancel_short'):
             item=result['fixtures'][key];body=read_bytes(relative_path(path,item['file']),BODY_LIMIT)
             require(digest(body) == item['sha256'], key+': saved frozen body digest')
-            j=json.loads(body);require(j.get('stream') is True and j['max_tokens'] == (4096 if key=='cancel_short' else 128), key+': saved frozen stream/output budget')
+            j=json.loads(body);require(j.get('stream') is True and j['max_tokens'] == OUTPUT_BUDGETS[key], key+': saved frozen stream/output budget')
             require(item['prompt_tokens'] == {'short':237,'long':16053,'flush_long':21,'cancel_short':237}[key], key+': saved frozen prompt count')
         a=json.loads(read_bytes(relative_path(path,result['fixtures']['cancel_short']['file']),BODY_LIMIT));a['max_tokens']=128
         require(a == json.loads(read_bytes(relative_path(path,result['fixtures']['short']['file']),BODY_LIMIT)), 'saved cancellation body differs beyond budget')
@@ -230,7 +231,7 @@ def assess_run(path: Path) -> dict:
                 require(r.get('cancelled_intentionally') is True and p['stops'] == p['deltas'] == 0 and n['terminal']['stop'] == 'cancelled', 'intentional cancellation completion invalid')
             else:
                 require(r['passed'] is True and p['stops'] == p['deltas'] == 1 and p['usage'] == r['usage'] and p['stop_reason'] == r['stop_reason'], label + ': public completion invalid')
-                require(p['usage']['output_tokens'] == len(n['tokens']) == 128 and n['terminal']['stop'] in ('max_new_tokens','eos'), label + ': output count/stop mismatch')
+                require(p['usage']['output_tokens'] == len(n['tokens']) == OUTPUT_BUDGETS[expected_key] and n['terminal']['stop'] in ('max_new_tokens','eos'), label + ': output count/stop mismatch')
                 require((p['stop_reason'], n['terminal']['stop']) in (('max_tokens','max_new_tokens'),('end_turn','eos')), label + ': stop disagreement')
             require(n['terminal'].get('position') == prompt + len(n['tokens']) - (1 if n['terminal']['stop']=='max_new_tokens' else 0) if not cancelled else isinstance(n['terminal'].get('position'),int), label + ': native terminal position')
             require(isinstance(n['terminal'].get('digest'),str) and bool(n['terminal']['digest']), label + ': native terminal digest')
@@ -258,6 +259,7 @@ def assess_run(path: Path) -> dict:
         require(not any(y['monotonic_ns'] < short['first_token_ns'] for y in short['yields']), 'short replay Yield before first token')
         require(long['prefilled']['reused'] < result['fixtures']['long']['prompt_tokens'] - 1, 'long not cold/partial at mixed start')
         c = result['cancellation']; peer = details['cancel-peer']; survivor = details['survivor']
+        require(isinstance(c,dict) and all(type(c[key]) is int and c[key] >= 0 for key in ('close_started_ns','closed_ns','retired_ns')), 'invalid cancellation receipts')
         require(c['close_started_ns'] <= c['closed_ns'] <= c['retired_ns'] and c['close_started_ns'] <= peer['native']['terminal_ns'] <= c['retired_ns'], 'cancellation timeline')
         polls = load(path/'cancellation-health-polls.json')
         require(polls and polls[-1]['monotonic_ns'] == c['retired_ns'] and all(c['closed_ns'] <= r['monotonic_ns'] for r in polls), 'cancellation raw retirement receipt')
@@ -268,12 +270,13 @@ def assess_run(path: Path) -> dict:
         health_valid(result['initial_health'],True); health_valid(result['final_health'],True)
         delta = {k:result['final_health']['stats'][k]-result['initial_health']['stats'][k] for k in ('requests','completed','cancelled','failed','desyncs','sampling_mismatches')}
         require(delta['requests'] == delta['completed'] == len(reqs) and delta['cancelled'] == 1 and all(delta[k] == 0 for k in ('failed','desyncs','sampling_mismatches')), 'completed includes cancellation; invalid retirement accounting')
+        cancellation_retirement = (c['retired_ns']-c['close_started_ns'])/1e9
     except (ValueError, KeyError, TypeError, IndexError, OSError, OverflowError) as exc:
         errors.append(str(exc))
     operating, op_errors, op_metrics = operating_assessment(path,result.get('case'))
     return {'passed':not errors,'correctness_passed':not errors,'errors':errors,'operating_checks_passed':operating,'operating_errors':op_errors,'operating_metrics':op_metrics,
             'variant':result.get('variant'),'repetition':result.get('repetition'),'identity':result.get('identity'), 'requests':details,
-            'cancellation_retirement_s':(result['cancellation']['retired_ns']-result['cancellation']['close_started_ns'])/1e9 if result.get('cancellation') else None,
+            'cancellation_retirement_s':cancellation_retirement,
             'deployment_accepted':False,'scope':'short saved-evidence correctness; CPU fixtures do not prove hardware performance'}
 
 
@@ -288,9 +291,13 @@ def compare_runs(paths: list[Path]) -> dict:
         reference = assessed[0]['requests']
         for a in assessed[1:]:
             for label in LABELS:
-                if label == 'cancel-peer':
-                    continue
                 x,y = reference[label],a['requests'][label]
+                if label == 'cancel-peer':
+                    if (x['body_sha256'] != y['body_sha256']
+                        or any(x['public']['usage'].get(k,0) != y['public']['usage'].get(k,0) for k in ('input_tokens','cache_read_input_tokens','cache_creation_input_tokens'))
+                        or any(x['native']['prefilled'][k] != y['native']['prefilled'][k] for k in ('position','reused'))):
+                        errors.append(f'{a["variant"]}{a["repetition"]}/{label}: across-run preparation mismatch')
+                    continue
                 if (x['body_sha256'] != y['body_sha256'] or any(x['public'][k] != y['public'][k] for k in ('content','usage','stop_reason'))
                     or x['native']['tokens'] != y['native']['tokens'] or any(x['native']['terminal'][k] != y['native']['terminal'][k] for k in ('position','digest','stop','completion_tokens','reused'))):
                     errors.append(f'{a["variant"]}{a["repetition"]}/{label}: across-run public/native mismatch')
@@ -494,7 +501,7 @@ def run(root: Path, case_name: str, case_timeout=180., base=BASE) -> dict:
         for key in ('short','long','flush_long','cancel_short'):
             entry=manifest['bodies'][key];data=read_bytes(relative_path(fixture_dir,entry['file']),BODY_LIMIT)
             require(digest(data)==entry['sha256'],key+': fixture hash mismatch')
-            body=json.loads(data);require(body.get('stream') is True and body['max_tokens']==(4096 if key=='cancel_short' else 128),key+': frozen output/stream budget')
+            body=json.loads(data);require(body.get('stream') is True and body['max_tokens']==OUTPUT_BUDGETS[key],key+': frozen output/stream budget')
             bodies[key]=data
             (out/'fixtures'/(key+'.json')).write_bytes(data);result['fixtures'][key]['file']='fixtures/'+key+'.json'
         require(manifest['bodies']['short']['prompt_tokens']==237 and manifest['bodies']['long']['prompt_tokens']==16053 and manifest['bodies']['cancel_short']['prompt_tokens']==237, 'frozen prompt counts')

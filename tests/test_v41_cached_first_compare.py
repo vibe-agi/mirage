@@ -18,12 +18,12 @@ def save(path, value):
 def jsonl(path, rows):
     path.write_text(''.join(json.dumps(r)+'\n' for r in rows))
 
-def fixture(path, variant='A', repetition=1, ttft=1., elapsed=10.):
+def fixture(path, variant='A', repetition=1, ttft=1., elapsed=10., flush_budget=16, flush_output=None, cancel_tokens=2):
     path.mkdir()
     (path/'fixtures').mkdir();(path/'helpers').mkdir()
     body_defs={}
     for key in ('short','long','flush_long','cancel_short'):
-        data=json.dumps({'stream':True,'max_tokens':4096 if key=='cancel_short' else 128,'messages':[{'role':'user','content':'short' if key=='cancel_short' else key}]}).encode()
+        data=json.dumps({'stream':True,'max_tokens':4096 if key=='cancel_short' else (flush_budget if key=='flush_long' else 128),'messages':[{'role':'user','content':'short' if key=='cancel_short' else key}]}).encode()
         (path/'fixtures'/(key+'.json')).write_bytes(data)
         body_defs[key]={'file':'fixtures/'+key+'.json','sha256':hashlib.sha256(data).hexdigest(),'prompt_tokens':16053 if key=='long' else (21 if key=='flush_long' else 237)}
     helper_defs={}
@@ -42,21 +42,23 @@ def fixture(path, variant='A', repetition=1, ttft=1., elapsed=10.):
         if cancelled: first=80_100_000_000; end=91_500_000_000
         if label=='survivor': first=90_100_000_000;end=100_000_000_000
         reused=236 if label in ('isolated-short','rewarm-short','mixed-short','survivor') else 0
-        usage={'input_tokens':prompt-reused,'cache_read_input_tokens':reused,'cache_creation_input_tokens':0,'output_tokens':128}
+        output=cancel_tokens if cancelled else ((flush_budget if flush_output is None else flush_output) if label=='flush-long' else 128)
+        usage={'input_tokens':prompt-reused,'cache_read_input_tokens':reused,'cache_creation_input_tokens':0,'output_tokens':output}
         rows=[{'monotonic_ns':start+1,'event':{'type':'message_start','message':{'id':mid,'usage':{k:v for k,v in usage.items() if k!='output_tokens'}}}}]
-        for n in range(2):rows.append({'monotonic_ns':first+n*10_000_000,'event':{'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'x'}}})
+        chunks=cancel_tokens if cancelled else 2
+        for n in range(chunks):rows.append({'monotonic_ns':first+n*10_000_000,'event':{'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'x'}}})
         if not cancelled:
-            rows += [{'monotonic_ns':end-1,'event':{'type':'message_delta','delta':{'stop_reason':'max_tokens'},'usage':{'output_tokens':128}}},{'monotonic_ns':end,'event':{'type':'message_stop'}}]
-        content={'0:text':'xx'}
-        r={'label':label,'body_key':body,'body_sha256':body_defs[body]['sha256'],'message_id':mid,'http':200,'errors':[],'passed':not cancelled,'started_ns':start,'ended_ns':end,'terminal_ns':None if cancelled else end,'content':content,'content_sha256':hashlib.sha256(json.dumps(content,sort_keys=True,ensure_ascii=False).encode()).hexdigest(),'usage':usage,'stop_reason':'max_tokens','chunk_times_ns':[first,first+10_000_000],'elapsed_s':(end-start)/1e9,'first_content_sse_s':(first-start)/1e9,'cancelled_intentionally':cancelled}
+            rows += [{'monotonic_ns':end-1,'event':{'type':'message_delta','delta':{'stop_reason':'max_tokens'},'usage':{'output_tokens':output}}},{'monotonic_ns':end,'event':{'type':'message_stop'}}]
+        content={'0:text':'x'*chunks}
+        r={'label':label,'body_key':body,'body_sha256':body_defs[body]['sha256'],'message_id':mid,'http':200,'errors':[],'passed':not cancelled,'started_ns':start,'ended_ns':end,'terminal_ns':None if cancelled else end,'content':content,'content_sha256':hashlib.sha256(json.dumps(content,sort_keys=True,ensure_ascii=False).encode()).hexdigest(),'usage':usage,'stop_reason':'max_tokens','chunk_times_ns':[first+n*10_000_000 for n in range(chunks)],'elapsed_s':(end-start)/1e9,'first_content_sse_s':(first-start)/1e9,'cancelled_intentionally':cancelled}
         requests.append(r); save(path/(label+'.json'),r);jsonl(path/(label+'.sse.jsonl'),rows)
         def event(t,kind,**kw):return {'monotonic_ns':t,'event':{'schema_version':3,'event':kind,'request_id':mid,'sequence':t,'slot':i%4,**kw}}
         native.append(event(start+2,'accepted'))
         if label=='mixed-long':native.append(event(60_100_000_000,'yield',position=4096,digest='partial'))
         native.append(event(first-2,'prefilled',position=prompt,reused=reused))
-        for n in range(128 if not cancelled else 2):native.append(event(first-1+n,'token',token=n))
-        native.append(event(end-2,'done',position=prompt+127,digest='digest-'+body,stop='cancelled' if cancelled else 'max_new_tokens',completion_tokens=2 if cancelled else 128,reused=reused))
-        services.append(f'[mirage] {mid} anthropic model=deepseek-v4.1-flash prompt={prompt} cached={reused} generated={2 if cancelled else 128} '+('cancelled: client disconnected' if cancelled else 'ok'))
+        for n in range(output):native.append(event(first-1+n,'token',token=n))
+        native.append(event(end-2,'done',position=prompt+output-1,digest='digest-'+body,stop='cancelled' if cancelled else 'max_new_tokens',completion_tokens=output,reused=reused))
+        services.append(f'[mirage] {mid} anthropic model=deepseek-v4.1-flash prompt={prompt} cached={reused} generated={output} '+('cancelled: client disconnected' if cancelled else 'ok'))
     jsonl(path/'native.jsonl',sorted(native,key=lambda r:r['monotonic_ns']))
     (path/'frontend.log').write_text('\n'.join(services)+'\n')
     health={'status':'ok','backend_failure':None,'max_positions':1048576,'resident':{'capacity':1048576,'slot_count':4,'quantum':4096,'prefill_duty_percent':50,'active':0,'queued':0,'cancelling':0},'stats':{'requests':0,'completed':0,'cancelled':0,'failed':0,'desyncs':0,'sampling_mismatches':0}}
@@ -76,6 +78,18 @@ class AssessmentTests(unittest.TestCase):
         rows=[json.loads(x) for x in (self.path/'native.jsonl').read_text().splitlines()]; edit(rows);jsonl(self.path/'native.jsonl',rows)
     def assess(self):return m.assess_run(self.path)
     def test_valid_warm_admission(self):self.assertTrue(self.assess()['passed'])
+    def test_flush_budget_16_saved_evidence(self):
+        out=self.assess();self.assertTrue(out['passed'],out['errors'])
+        self.assertEqual(out['requests']['flush-long']['public']['usage']['output_tokens'],16)
+        self.assertEqual(out['requests']['flush-long']['native']['terminal']['completion_tokens'],16)
+    def test_flush_budget_128_rejected(self):
+        path=Path(self.tmp.name)/'wrong-budget';fixture(path,flush_budget=128)
+        out=m.assess_run(path);self.assertFalse(out['passed'])
+        self.assertIn('flush_long: saved frozen stream/output budget',out['errors'])
+    def test_flush_output_128_rejected_with_16_budget(self):
+        path=Path(self.tmp.name)/'wrong-output';fixture(path,flush_output=128)
+        out=m.assess_run(path);self.assertFalse(out['passed'])
+        self.assertIn('flush-long: output count/stop mismatch',out['errors'])
     def test_cache_wrong_or_missing(self):
         for value in (0,None):
             with self.subTest(value=value):
@@ -122,6 +136,69 @@ class AssessmentTests(unittest.TestCase):
             operating_fixture(p,variant+str(rep))
         out=m.compare_runs(runs);self.assertTrue(out['performance_thresholds_passed']);self.assertTrue(out['performance_win']);self.assertFalse(m.compare_runs(runs[:-1])['passed'])
         self.assertAlmostEqual(out['median_warm_ttft_improvement'],.21)
+    def test_cancellation_preparation_must_match_across_runs(self):
+        runs=[]
+        for variant,rep in [('A',1),('B',1),('B',2),('A',2),('A',3),('B',3)]:
+            p=Path(self.tmp.name)/(variant+str(rep));fixture(p,variant,rep,.79 if variant=='B' else 1.,10.9 if variant=='B' else 10.)
+            operating_fixture(p,variant+str(rep));runs.append(p)
+            if variant=='B':
+                native=[json.loads(x) for x in (p/'native.jsonl').read_text().splitlines()]
+                for row in native:
+                    if row['event']['request_id']=='msg_7' and row['event']['event'] in ('prefilled','done'):
+                        row['event']['reused']=236
+                jsonl(p/'native.jsonl',native)
+                public=[json.loads(x) for x in (p/'cancel-peer.sse.jsonl').read_text().splitlines()]
+                public[0]['event']['message']['usage'].update(input_tokens=1,cache_read_input_tokens=236)
+                jsonl(p/'cancel-peer.sse.jsonl',public)
+                service=(p/'frontend.log').read_text().replace('msg_7 anthropic model=deepseek-v4.1-flash prompt=237 cached=0',
+                                                                        'msg_7 anthropic model=deepseek-v4.1-flash prompt=237 cached=236')
+                (p/'frontend.log').write_text(service)
+            self.assertTrue(m.assess_run(p)['passed'])
+        out=m.compare_runs(runs)
+        self.assertFalse(out['passed']);self.assertFalse(out['performance_win'])
+        self.assertTrue(any('cancel-peer' in e for e in out['errors']),out['errors'])
+    def test_cancellation_frozen_body_and_public_cache_profile_must_match(self):
+        for mismatch in ('body','cache_creation'):
+            with self.subTest(mismatch=mismatch):
+                runs=[]
+                for variant,rep in [('A',1),('B',1),('B',2),('A',2),('A',3),('B',3)]:
+                    p=Path(self.tmp.name)/(mismatch+variant+str(rep));result=fixture(p,variant,rep);runs.append(p)
+                    if (variant,rep)==('B',1):
+                        if mismatch=='body':
+                            body=p/'fixtures/cancel_short.json';body.write_bytes(body.read_bytes()+b' ')
+                            sha=hashlib.sha256(body.read_bytes()).hexdigest();result['fixtures']['cancel_short']['sha256']=sha
+                            peer=next(r for r in result['requests'] if r['label']=='cancel-peer');peer['body_sha256']=sha
+                            save(p/'cancel-peer.json',peer);save(p/'result.json',result)
+                        else:
+                            public=[json.loads(x) for x in (p/'cancel-peer.sse.jsonl').read_text().splitlines()]
+                            public[0]['event']['message']['usage'].update(input_tokens=236,cache_creation_input_tokens=1)
+                            jsonl(p/'cancel-peer.sse.jsonl',public)
+                    self.assertTrue(m.assess_run(p)['passed'])
+                out=m.compare_runs(runs);self.assertFalse(out['passed'])
+                self.assertIn('B1/cancel-peer: across-run preparation mismatch',out['errors'])
+    def test_cancellation_output_prefix_and_count_may_vary(self):
+        runs=[]
+        for i,(variant,rep) in enumerate([('A',1),('B',1),('B',2),('A',2),('A',3),('B',3)]):
+            p=Path(self.tmp.name)/(variant+str(rep));fixture(p,variant,rep,.79 if variant=='B' else 1.,10.9 if variant=='B' else 10.,cancel_tokens=2+i)
+            operating_fixture(p,variant+str(rep));runs.append(p)
+        out=m.compare_runs(runs);self.assertTrue(out['passed'],out['errors']);self.assertTrue(out['performance_win'])
+        self.assertEqual([len(r['requests']['cancel-peer']['native']['tokens']) for r in out['runs']],[2,3,4,5,6,7])
+    def test_malformed_cancellation_assessment_fails_closed(self):
+        for cancellation in ({'retired_ns':0},{'close_started_ns':'bad','closed_ns':0,'retired_ns':0},
+                             {'close_started_ns':float('nan'),'closed_ns':0,'retired_ns':0},None):
+            with self.subTest(cancellation=cancellation):
+                self.result['cancellation']=cancellation;save(self.path/'result.json',self.result)
+                out=self.assess()
+                self.assertFalse(out['passed']);self.assertIsNone(out['cancellation_retirement_s'])
+    def test_malformed_cancellation_comparison_fails_closed(self):
+        runs=[]
+        for variant,rep in [('A',1),('B',1),('B',2),('A',2),('A',3),('B',3)]:
+            p=Path(self.tmp.name)/(variant+str(rep));result=fixture(p,variant,rep);runs.append(p)
+            if (variant,rep)==('B',2):
+                result['cancellation']={'retired_ns':0};save(p/'result.json',result)
+        out=m.compare_runs(runs)
+        self.assertFalse(out['passed']);self.assertFalse(out['performance_win'])
+        self.assertFalse(out['runs'][2]['passed']);self.assertIsNone(out['runs'][2]['cancellation_retirement_s'])
     def test_uncovered_native_configuration(self):
         self.result['identity']['native_manifest']['source_runtime_commit']='wrong'
         save(self.path/'result.json',self.result);save(self.path/'identity.json',self.result['identity']);self.assertFalse(self.assess()['passed'])
@@ -205,7 +282,7 @@ class RunnerTests(unittest.TestCase):
         self.trace=self.gate/'native-trace.jsonl';self.trace.touch();(self.gate/'frontend.log').touch()
         bodies={};fdir=self.root/'cached-first-fixtures';fdir.mkdir()
         for key,count in [('short',237),('long',16053),('flush_long',21),('cancel_short',237)]:
-            value={'stream':True,'max_tokens':4096 if key=='cancel_short' else 128,'messages':[{'role':'user','content':'short' if key=='cancel_short' else key}]}
+            value={'stream':True,'max_tokens':4096 if key=='cancel_short' else (16 if key=='flush_long' else 128),'messages':[{'role':'user','content':'short' if key=='cancel_short' else key}]}
             data=json.dumps(value).encode();(fdir/(key+'.json')).write_bytes(data);bodies[key]={'file':key+'.json','sha256':hashlib.sha256(data).hexdigest(),'prompt_tokens':count}
         helpers={}
         for name in ('measure-http-cursors.py','observe-cursor-stdout.py'):
@@ -251,13 +328,13 @@ class RunnerTests(unittest.TestCase):
                         time.sleep(.15)
                     native('prefilled',position=prompt,reused=reused)
                     if kind=='long':send({'type':'message_start','message':{'id':mid,'usage':usage}})
-                    for n in range(4096 if cancelled else 128):
+                    for n in range(body['max_tokens']):
                         native('token',token=n);tokens+=1
                         send({'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'x'}})
                         time.sleep(.003 if cancelled else .0005)
                     if outer.public_error:send({'type':'error','error':{'message':'synthetic'}})
-                    native('done',position=prompt+127,digest='digest-'+kind,stop='max_new_tokens',completion_tokens=tokens,reused=reused)
-                    send({'type':'message_delta','usage':{'output_tokens':128},'delta':{'stop_reason':'max_tokens'}});send({'type':'message_stop'})
+                    native('done',position=prompt+tokens-1,digest='digest-'+kind,stop='max_new_tokens',completion_tokens=tokens,reused=reused)
+                    send({'type':'message_delta','usage':{'output_tokens':tokens},'delta':{'stop_reason':'max_tokens'}});send({'type':'message_stop'})
                 except (BrokenPipeError,ConnectionResetError):
                     native('done',position=prompt+tokens-1,digest='cancelled',stop='cancelled',completion_tokens=tokens,reused=reused)
                 finally:
@@ -269,7 +346,7 @@ class RunnerTests(unittest.TestCase):
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
         self.addCleanup(self.server.server_close);self.addCleanup(self.server.shutdown)
         self.base='http://127.0.0.1:'+str(self.server.server_port)
-    def test_full_fake_http_yield_and_cancellation(self):
+    def test_flush_budget_16_fake_http_yield_and_cancellation(self):
         assessment=m.run(self.root,'fake',5.,self.base)
         self.assertTrue(assessment['passed'],assessment['errors'])
         self.assertFalse(assessment['operating_checks_passed'])
@@ -278,7 +355,17 @@ class RunnerTests(unittest.TestCase):
         prefilled=next(r for r in self.native_events if r['event']['request_id']==result['trigger']['long_message_id'] and r['event']['event']=='prefilled')
         self.assertLess(result['trigger']['submitted_ns'],prefilled['monotonic_ns'])
         self.assertEqual(result['final_health']['stats']['completed'],9)
+        flush=next(r for r in result['requests'] if r['label']=='flush-long')
+        self.assertEqual(flush['usage']['output_tokens'],16)
         with self.assertRaises(FileExistsError):m.run(self.root,'fake',5.,self.base)
+    def test_flush_budget_128_rejected_before_http(self):
+        path=self.root/'cached-first-fixtures/flush_long.json';body=json.loads(path.read_text());body['max_tokens']=128
+        save(path,body)
+        manifest_path=self.root/'cached-first-fixtures/manifest.json';manifest=json.loads(manifest_path.read_text())
+        manifest['bodies']['flush_long']['sha256']=hashlib.sha256(path.read_bytes()).hexdigest();save(manifest_path,manifest)
+        assessment=m.run(self.root,'fake',1.,self.base)
+        self.assertFalse(assessment['passed']);self.assertEqual(self.stats['requests'],0)
+        self.assertEqual(load_result(self.gate/'cached-first')['failures'][0]['message'],'flush_long: frozen output/stream budget')
     def test_absent_yield_preserves_failure(self):
         self.omit_yield=True;assessment=m.run(self.root,'fake',3.,self.base)
         self.assertFalse(assessment['passed']);self.assertTrue((self.gate/'cached-first/failure.json').exists())
