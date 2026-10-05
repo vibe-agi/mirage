@@ -22,3 +22,13 @@
 原生安装脚本审查：它新建/复用目标目录，替换52个张量，未变分片优先硬链接，改动分片则全部重写。对应官方26个原始分片合计 192,177,670,096 字节（178.98 GiB），因此照原脚本创建第二份HF布局可能新增约这个量级的存储，不能只预留1.09GB。脚本只检查一个样本权重的shape/dtype，也允许目标目录已存在；若采用，应使用全新隔离目录，并补充已完成的全部52项结构检查、完整载荷哈希与基础权重身份检查。Mirage可进一步评估只重打包对应投影的路径，但尚未实现或验证。
 
 新增回执：`drowzeys-authenticated-mirror-metadata-receipt.json`、`drowzeys-native-header-receipt.json`。文件头实际5272字节，连同8字节长度前缀共5280字节；模型载荷仍未下载。
+
+## 完整原生补丁下载与完整性验证
+
+后续两个维护窗口均结束、官方1M服务恢复后，原生文件已通过用户指定镜像完整下载到Head隔离目录：`/home/null/mirage-model-candidates/drowzeys-87bb9850/wo_b_l10_35.safetensors`。下载约65.118秒，精确大小1,091,589,280字节；本地完整SHA256与HF LFS预期值一致：`5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5`。实际文件头SHA、52个张量名称/dtype/shape、连续偏移及载荷边界再次核对通过。
+
+因此，前文“尚未下载”是较早的检查点；当前已取得完整、哈希匹配的原生补丁。凭据只通过受保护SSH标准输入在内存中使用，重定向到非HF/镜像域名时移除Authorization；没有执行发布者脚本或改写线上权重。只下载适用于官方原生包的文件，没有下载MiaEXL3版本或475GiB备选整包。
+
+这证明文件完整性和存储布局；TP2转换、参考数值核对、工具调用/代码业务回归和性能检查仍未完成，尚未形成可部署的替代模型。后续优先研究只重新打包wo_b投影的隔离方案，并验证其余权重引用保持不变。
+
+完整回执：[download-receipt.json](/home/developer/.cache/mirage-ops/v41-business-ready-20261005/model-research/download-native-overlay/download-receipt.json)。下载脚本、进度和此前状态保留于同目录，`runtime_tested=false`、`quality_tested=false`。
