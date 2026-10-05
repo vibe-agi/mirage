@@ -46,7 +46,7 @@
 **Files:** Fresh operations root, immutable source/build manifests, original R2 failure, performance report, this plan and the sustained plan ledger.
 
 - [x] Pin the reviewed source, build/test the changed frontend on ARM and verify native binary identity remains unchanged. Capture the currently running int12 identities into a fresh rollback root; historical captures must never be reused.
-- [ ] Run final two/four-slot exactness and lifecycle gates, plus an actual child-first parent-resume case with matching native IDs and progress before first completion. Retain original R2 FAIL, compare all outputs and committed digests to isolated references.
+- [x] Run final two/four-slot exactness and lifecycle gates, plus an actual child-first parent-resume case with matching native IDs and progress before first completion. Retain original R2 FAIL, compare all outputs and committed digests to isolated references.
 - [ ] Restart the unchanged reviewed sustained harness in a fresh case, with 30m/2h/24h checkpoints on one process pair and existing 85C/8GiB/thermal/boot/link guards. No stitched duration or altered verdicts.
 - [ ] Update the performance/stability/availability report and local branch status with measured outcomes. Merge locally only after applicable review/tests; actual 24h qualification and later Hugging Face selection remain delivery gates.
 
@@ -72,3 +72,7 @@ Task1 implementation checkpoint: d770b79, deterministic RED4failures/2controls t
 Task1 independent review complete: specPASS/qualityAPPROVED,C0/I0/M0 at d770b79. Task1 complete; final whole-branch source review pending before any product staging. Runtime acceptance remains incomplete.
 
 ActualTask2 checkpoint: ARM74PASS; http2-owner-mixed scopedPASS and http4-owner-short strictPASS, exactvsisolated andpreviousfrontend. Newpersistentcasehttp4-owner-sustained-24h/session60422 firstcompletecycle128.693196s,24requests/2056output inclsetup; four/family strictPASS,parentreuse236,forks0. Firstcycleparent-first, so R2warmchild-first proof still pending. Max73/70C,newthermal0,boot/linkunchanged. No30m/2h/24h qualification; int12paused since13:36:25SGT.
+
+Actual child-first regression PASS in persistentcycle4: childaccepted5499,parent5502 beforefirstdone5903; parent51distinctadvances,allfourpublic/native/exactPASS,forks0. Parentoldslot0 is acquired by independentrequestD5500; parentrunsinidle3 withoutwaitingforDdone, directlyexercising the historical-owner repair. Parentqueuems1,firstcontent12.486s,reused0: directchildparentavoidanceworked(childslot1),but independentLRUevictedparentcache. Cachecompetitioncostremainsreported; no all-family-cache-retention promise.
+
+Ruling: Merge the source repair locally after independent task/final review,191CPU/74ARM checks and actual2/4/child-first acceptance — source/runtime admission criteria are met, while the separate sustained delivery gate remains active on the exact built source — main membership is not production promotion or24h qualification; retain originalR2FAIL and cache-competition limitation.
