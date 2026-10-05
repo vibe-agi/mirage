@@ -1,0 +1,320 @@
+"""CPU-only handoff failures: no SSH, GPU, model request, or service signal."""
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import tempfile
+import unittest
+from unittest import mock
+
+SPEC = importlib.util.spec_from_file_location('handoff', Path(__file__).resolve().parents[1] / 'runtime/experiments/deepseek_v41/cached_first/handoff.py')
+m = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(m)
+
+
+def sample():
+    return dict(boot_id='boot', temperature_c=40, mem_available=100*2**30,
+                links={'a':'1','b':'1'}, thermal={
+                    'hw_thermal_slowdown':'Not Active','sw_thermal_slowdown':'Not Active',
+                    'hw_thermal_counter':'0 us','sw_thermal_counter':'0 us'})
+
+
+def health():
+    return dict(status='ok', backend_failure=None, max_positions=1048576,
+                output_window_policy='reserve_full_budget', side_window_policy='none',
+                side_window=None, rollback='exact', fork=True,
+                resident=dict(namespace=m.CASE, capacity=1048576, slot_count=4,
+                              quantum=4096, prefill_duty_percent=50, active=0,queued=0,cancelling=0),
+                slots=[{'capacity':1048576} for _ in range(4)])
+
+
+def row(rank):
+    return dict(rank=rank, container_id='c'+str(rank), boot_id='boot', image='image',
+                identity_sha256='identity', config_sha256='config', capture_sha256='capture', running=True,
+                native={'pid':10+rank,'ticks':'123','sha256':'native'}, sample=sample(),
+                frontend={'pid':20,'ticks':'456','sha256':m.FRONTEND,'boot_id':'boot'} if rank==0 else None,
+                frontend_alive=rank==0, health_http=200,health=health(), files={})
+
+
+class FakeMonitor:
+    def __init__(self):
+        self.identity={'pid':1,'ticks':'1','boot_id':'local','source_sha256':'source'}
+        self.state='S'; self.signals=[]; self.progress=True
+    def check(self, expected=None, paused=None):
+        if expected is not None: m.require(expected==self.identity,'guard identity changed')
+        if paused is not None: m.require((self.state=='T')==paused,'guard pause state')
+        return copy.deepcopy(self.identity)
+    def send(self, expected, sig):
+        self.check(expected)
+        self.signals.append(sig)
+        self.state='T' if sig==signal.SIGSTOP else 'S'
+    def cursor(self): return 10
+    def advanced(self, cursor): return self.progress
+
+
+class FakeExternal:
+    def __init__(self):
+        self.rows={i:row(i) for i in (0,1)}; self.calls=[]; self.fail_rank=None; self.ready_fail=None
+    def call(self, rank, action):
+        self.calls.append((rank,action))
+        if action=='ready' and rank==self.ready_fail: raise RuntimeError('test rank running')
+        if action=='restore':
+            if rank==self.fail_rank: raise RuntimeError('lost SSH reply')
+            self.rows[rank]['running']=True
+            if rank==0:
+                self.rows[rank]['frontend_alive']=True
+                self.rows[rank]['frontend']['pid']=21
+                self.rows[rank]['frontend']['ticks']='457'
+        return copy.deepcopy(self.rows[rank])
+
+
+class HandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name); self.monitor=FakeMonitor(); self.ext=FakeExternal()
+        self.h=m.Handoff(self.root,self.ext,self.monitor,sleep=lambda _:None)
+    def capture_pause(self): self.h.capture();self.h.pause()
+    def test_capture_private_and_immutable(self):
+        self.h.capture()
+        self.assertEqual((self.root/'capture.json').stat().st_mode&0o777,0o600)
+        self.assertEqual(self.root.stat().st_mode&0o777,0o700)
+        with self.assertRaises(FileExistsError):self.h.capture()
+    def test_stale_guard_blocks_pause(self):
+        self.h.capture(); self.monitor.identity['ticks']='reused'
+        with self.assertRaisesRegex(RuntimeError,'guard'): self.h.pause()
+        self.assertFalse(self.monitor.signals)
+    def test_stale_boot_blocks_pause(self):
+        self.h.capture();self.ext.rows[1]['sample']['boot_id']='new'
+        with self.assertRaisesRegex(RuntimeError,'boot'):self.h.pause()
+        self.assertFalse(self.monitor.signals)
+    def test_changing_current_service_blocks_pause(self):
+        self.h.capture(); self.ext.rows[0]['frontend']['ticks']='changed'
+        with self.assertRaises(RuntimeError):self.h.pause()
+    def test_missing_current_service_blocks_capture(self):
+        self.ext.rows[0]['frontend_alive']=False
+        with self.assertRaises(RuntimeError):self.h.capture()
+    def test_active_queued_cancelling_each_block_pause(self):
+        self.h.capture()
+        for field in ('active','queued','cancelling'):
+            with self.subTest(field=field):
+                self.ext.rows[0]['health']['resident'][field]=1
+                with self.assertRaisesRegex(RuntimeError,'idle'):self.h.pause()
+                self.ext.rows[0]['health']['resident'][field]=0
+        self.assertFalse(self.monitor.signals)
+    def test_pause_confirms_stopped_state(self):
+        self.h.capture()
+        self.monitor.send=lambda *args:None
+        with self.assertRaisesRegex(RuntimeError,'pause'):self.h.pause()
+        self.assertFalse((self.root/'pause.json').exists())
+    def test_pause_resamples_after_signal(self):
+        self.h.capture();original=self.monitor.send
+        def send(*args):
+            original(*args);self.ext.rows[0]['health']['resident']['active']=1
+        self.monitor.send=send
+        with self.assertRaisesRegex(RuntimeError,'idle'):self.h.pause()
+        self.assertEqual(self.monitor.state,'T')
+        self.assertTrue((self.root/'pause.json').exists())
+    def test_pause_retry_does_not_signal_twice(self):
+        self.capture_pause();self.h.pause()
+        self.assertEqual(self.monitor.signals,[signal.SIGSTOP])
+    def test_restore_requires_paused_controller(self):
+        self.h.capture()
+        with self.assertRaises(Exception):self.h.restore()
+        self.assertNotIn((1,'restore'),self.ext.calls)
+    def test_all_test_ranks_checked_before_any_restore(self):
+        self.capture_pause();self.ext.ready_fail=0
+        with self.assertRaisesRegex(RuntimeError,'test rank running'):self.h.restore()
+        self.assertFalse(any(action=='restore' for _,action in self.ext.calls))
+    def test_partial_restore_retry_is_safe(self):
+        self.capture_pause();self.ext.fail_rank=0
+        with self.assertRaisesRegex(RuntimeError,'SSH'):self.h.restore()
+        self.assertFalse((self.root/'restored.json').exists())
+        self.ext.fail_rank=None;self.h.restore();self.h.resume()
+        self.assertEqual(self.monitor.state,'S')
+    def test_restore_failed_health_and_new_thermal_block_resume(self):
+        self.capture_pause()
+        self.ext.rows[0]['health']['max_positions']=32768
+        with self.assertRaises(RuntimeError):self.h.restore()
+        self.ext.rows[0]['health']=health();self.h.restore()
+        self.ext.rows[1]['sample']['thermal']['hw_thermal_counter']='1 us'
+        with self.assertRaisesRegex(RuntimeError,'thermal'):self.h.resume()
+        self.assertEqual(self.monitor.state,'T')
+    def test_resume_requires_receipts_and_actual_identity(self):
+        self.capture_pause()
+        with self.assertRaises(Exception):self.h.resume()
+        self.h.restore();self.ext.rows[0]['frontend']['ticks']='different'
+        with self.assertRaises(RuntimeError):self.h.resume()
+        self.assertEqual(self.monitor.state,'T')
+    def test_resume_requires_fresh_monitor_sample(self):
+        self.capture_pause();self.h.restore();self.monitor.progress=False
+        with self.assertRaisesRegex(RuntimeError,'telemetry'):self.h.resume()
+        self.assertEqual(self.monitor.state,'T')
+    def test_tampered_capture_blocks_action(self):
+        self.capture_pause();(self.root/'capture.json').write_text('{}')
+        with self.assertRaises(RuntimeError):self.h.restore()
+
+
+class RemoteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.br=self.root/'br';self.br.mkdir()
+        self.remote=m.Remote(self.root,0,business_root=self.br)
+        self.remote.boot=lambda:'boot'
+        self.epochs={case:{'deployment':'d','connection':'c'} for case in m.CASES}
+        (self.root/'gate-epochs.json').write_text(json.dumps(self.epochs))
+        self.remote.running_ids=lambda:[]
+        self.remote.inspect=lambda name, absent=False:None
+    def test_exact_case_set_required(self):
+        self.epochs['unknown']={};(self.root/'gate-epochs.json').write_text(json.dumps(self.epochs))
+        with self.assertRaises(RuntimeError):self.remote.tests_stopped('baseline')
+    def test_absent_cases_are_safe(self):self.remote.tests_stopped('baseline')
+    def test_unknown_running_container_blocks(self):
+        self.remote.running_ids=lambda:['unknown']
+        with self.assertRaisesRegex(RuntimeError,'unknown'):self.remote.tests_stopped('baseline')
+    def test_live_case_blocks(self):
+        work=self.root/('gate-'+m.CASES[0]);work.mkdir()
+        identity={'id':'test','boot_id':'boot','rank':0,'case':m.CASES[0],'image':m.IMAGE}
+        (work/'identity.json').write_text(json.dumps(identity))
+        self.remote.inspect=lambda *args,**kwargs:{'Id':'test','Image':m.IMAGE,'Name':'/mirage-http-'+m.CASES[0]+'-r0', 'State':{'Running':True},'Config':{'Labels':{'mirage.qual':m.TEST_LABEL},'Cmd':['d','c']}}
+        with self.assertRaisesRegex(RuntimeError,'running'):self.remote.tests_stopped('baseline')
+    def test_missing_identity_and_intent_blocks(self):
+        (self.root/('gate-'+m.CASES[0])).mkdir()
+        with self.assertRaisesRegex(RuntimeError,'ownership'):self.remote.tests_stopped('baseline')
+    def test_missing_identity_for_retained_test_blocks(self):
+        work=self.root/('gate-'+m.CASES[0]);work.mkdir()
+        identity={'id':'test','boot_id':'boot','rank':0,'case':m.CASES[0],'image':m.IMAGE}
+        (work/'identity.json').write_text(json.dumps(identity))
+        with self.assertRaisesRegex(RuntimeError,'missing'):self.remote.tests_stopped('baseline')
+    def test_private_write_and_atomic_replace_preserve_old(self):
+        path=self.root/'live.json';old={'pid':1};new={'pid':2}
+        m.save(path,old);m.save(self.root/'old.json',old);m.atomic_save(path,new)
+        self.assertEqual(json.loads(path.read_text()),new)
+        self.assertEqual(json.loads((self.root/'old.json').read_text()),old)
+        self.assertEqual(path.stat().st_mode&0o777,0o600)
+    def test_pid_source_and_boot_revalidated_before_signal(self):
+        monitor=m.Monitor(self.root)
+        with mock.patch.object(monitor,'check',side_effect=RuntimeError('source changed')), mock.patch.object(m.os,'pidfd_open') as op, mock.patch.object(m.signal,'pidfd_send_signal') as send:
+            with self.assertRaisesRegex(RuntimeError,'source'):monitor.send({},signal.SIGSTOP)
+            send.assert_not_called()
+    def test_import_has_no_process_effects(self):
+        with mock.patch('subprocess.run',side_effect=AssertionError('effect')), mock.patch('os.kill',side_effect=AssertionError('signal')):
+            SPEC.loader.exec_module(m)
+
+
+class RemoteRestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.br=self.root/'br';self.br.mkdir()
+        self.remote=m.Remote(self.root,0,business_root=self.br,sleep=lambda _:None)
+        self.remote.cap.mkdir();self.remote.work.mkdir()
+        self.current=row(0);self.current['running']=False;self.current['frontend_alive']=False
+        self.value={'row':row(0),'files':{},'source_sha256':m.digest(m.__file__)}
+        m.save(self.remote.cap/'capture.json',self.value)
+        m.save(self.remote.cap/'old-frontend-identity.json',self.current['frontend'])
+        m.save(self.remote.work/'frontend-identity.json',self.current['frontend'])
+        m.save(self.remote.cap/'frontend-cwd.json',{'cwd':str(self.br)})
+        m.save_bytes(self.remote.cap/'frontend-environ',b'SECRET=keep-private\0')
+        m.save_bytes(self.remote.cap/'frontend-cmdline',os.fsencode(self.br/'service-target/release/mirage-model-server')+b'\0')
+        self.remote.load=lambda:self.value
+        self.remote.ready=lambda:copy.deepcopy(self.current)
+        self.remote.check=lambda:copy.deepcopy(self.current)
+        self.remote.boot=lambda:'boot'
+        self.remote.alive=lambda meta:meta['pid']==30
+        self.commands=[];self.remote.command=lambda args,timeout=10:self.commands.append(args)
+        self.launches=[]
+        def launch(args,**kwargs):
+            self.launches.append((args,kwargs));self.current['running']=True
+            self.current['frontend_alive']=True
+            self.current['frontend']={'pid':30,'ticks':'999','sha256':m.FRONTEND,'boot_id':'boot'}
+            return mock.Mock(pid=30,poll=lambda:None)
+        self.remote.popen=launch
+        self.proc=mock.patch.object(m,'proc_identity',return_value={'pid':30,'ticks':'999','sha256':m.FRONTEND,'state':'S'})
+        self.proc.start();self.addCleanup(self.proc.stop)
+    def test_partial_head_stop_never_launches(self):
+        self.current['running']=True
+        with self.assertRaisesRegex(RuntimeError,'partial baseline stop'):self.remote.restore()
+        self.assertFalse(self.launches)
+    def test_restore_launches_captured_env_appends_and_retries_without_duplicate(self):
+        (self.remote.work/'frontend.log').write_text('previous evidence\n')
+        result=self.remote.restore();self.assertEqual(result['frontend']['pid'],30)
+        self.assertEqual(self.launches[0][1]['env'],{'SECRET':'keep-private'})
+        self.assertEqual((self.remote.work/'frontend.log').read_text(),'previous evidence\n')
+        self.assertEqual(m.read(self.remote.cap/'old-frontend-identity.json')['pid'],20)
+        self.assertEqual(m.read(self.remote.work/'frontend-identity.json')['pid'],30)
+        self.remote.restore();self.assertEqual(len(self.launches),1)
+    def test_unknown_launch_intent_never_relaunches(self):
+        m.save(self.remote.cap/'restore-intent.json',{'attempted':True})
+        with self.assertRaisesRegex(RuntimeError,'outcome unknown'):self.remote.restore()
+        self.assertFalse(self.launches)
+    def test_saved_new_identity_recovers_atomic_publication_gap(self):
+        meta={'pid':30,'ticks':'999','sha256':m.FRONTEND,'boot_id':'boot'}
+        m.save(self.remote.cap/'new-frontend-identity.json',meta)
+        def check():
+            self.current['frontend_alive']=True;self.current['running']=True;self.current['frontend']=meta
+            return copy.deepcopy(self.current)
+        self.remote.check=check
+        self.remote.restore()
+        self.assertFalse(self.launches)
+        self.assertEqual(m.read(self.remote.work/'frontend-identity.json'),meta)
+    def test_new_thermal_or_hot_restore_never_launches(self):
+        self.current['sample']['temperature_c']=70
+        with self.assertRaisesRegex(RuntimeError,'cooldown'):self.remote.restore()
+        self.assertFalse(self.launches)
+    def test_worker_retry_starts_same_container_once(self):
+        self.remote.rank=1
+        self.remote.restore()
+        self.assertEqual(self.commands,[['docker','start','c0']])
+        self.current['running']=True;self.remote.restore()
+        self.assertEqual(len(self.commands),1)
+
+
+
+class GuardIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.monitor=m.Monitor(Path('/fixture'))
+        self.proc={'pid':1300259,'ticks':'32633515','sha256':'python','state':'S'}
+        self.record={'pid':1300259,'startticks':'32633515','source_sha256':m.GUARD_SHA}
+        patches=[mock.patch.object(m,'proc_identity',side_effect=lambda _:copy.deepcopy(self.proc)),
+                 mock.patch.object(m,'read',return_value=self.record),
+                 mock.patch.object(m,'digest',side_effect=lambda p:m.GUARD_SHA if p.name=='run-business-service.py' else m.ACTIVATION_SHA),
+                 mock.patch.object(m.Path,'read_bytes',return_value=os.fsencode(m.LOCAL_BUSINESS/'run-business-service.py')+b'\0'),
+                 mock.patch.object(m.Path,'read_text',return_value='local-boot'),
+                 mock.patch.object(m.os,'pidfd_open',return_value=42),mock.patch.object(m.os,'close')]
+        for patch in patches:patch.start();self.addCleanup(patch.stop)
+    def test_stale_pid_is_rejected(self):
+        self.proc['ticks']='reused'
+        with self.assertRaisesRegex(RuntimeError,'PID'):self.monitor.check()
+    def test_stale_source_is_rejected(self):
+        with mock.patch.object(m,'digest',return_value='edited'):
+            with self.assertRaisesRegex(RuntimeError,'source'):self.monitor.check()
+    def test_stale_local_boot_is_rejected(self):
+        identity=self.monitor.check();identity['boot_id']='previous-boot'
+        with self.assertRaisesRegex(RuntimeError,'identity'):self.monitor.check(identity)
+    def test_revalidates_after_open_before_signal(self):
+        identity=self.monitor.check()
+        with mock.patch.object(self.monitor,'check',side_effect=[identity,RuntimeError('guard changed')]), mock.patch.object(m.signal,'pidfd_send_signal') as send:
+            with self.assertRaisesRegex(RuntimeError,'changed'):self.monitor.send(identity,signal.SIGSTOP)
+            send.assert_not_called()
+
+
+class CaptureSecrecyTests(unittest.TestCase):
+    def test_remote_capture_keeps_raw_container_environment_private(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);remote=m.Remote(root,1,business_root=root/'br')
+            remote.work.mkdir(parents=True)
+            raw={'id':'c1','boot_id':'boot','native_environment':{'SECRET':'private-value'}}
+            m.save(remote.work/'identity.json',raw)
+            remote.snapshot=lambda:row(1)
+            remote.running_ids=lambda:['c1']
+            remote.inspect=lambda _: {'Config':{'Env':['API_KEY=private-value']}}
+            remote.boot=lambda:'boot'
+            result=remote.capture()
+            self.assertNotIn('private-value',json.dumps(result))
+            for path in remote.cap.iterdir():self.assertEqual(path.stat().st_mode&0o777,0o600)
+            self.assertEqual(remote.cap.stat().st_mode&0o777,0o700)
+            self.assertIn('private-value',(remote.cap/'original-container.json').read_text())
+
+
+if __name__=='__main__':unittest.main()
