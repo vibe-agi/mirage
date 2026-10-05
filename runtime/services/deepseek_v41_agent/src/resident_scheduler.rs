@@ -338,6 +338,17 @@ struct Active {
     authoritative: (usize, u64),
 }
 impl Active {
+    // Logical reuse permits only one bounded probe: native preparation can
+    // still discover lost state and return a lower replay snapshot.
+    fn cached_first_step(&self) -> bool {
+        self.accepted
+            && !self.prepared
+            && self.emitted == 0
+            && self.keep > 0
+            && self.prompt_len.checked_sub(self.keep) == Some(1)
+            && self.source.is_none()
+            && self.cancel.is_none()
+    }
     fn prefill_work(&self) -> bool {
         is_prefill_work(
             self.prefilled,
@@ -778,7 +789,7 @@ impl Actor {
                 ids.iter()
                     .find(|id| {
                         let a = &self.active[*id];
-                        a.cancel.is_none() && a.prefill_work()
+                        a.cancel.is_none() && a.prefill_work() && !a.cached_first_step()
                     })
                     .cloned()
             })
@@ -790,6 +801,7 @@ impl Actor {
                 let a = &self.active[id];
                 debug_assert!(a.accepted);
                 a.cancel.is_some()
+                    || (paced && a.cached_first_step())
                     || !a.prefill_work()
                     || (prefill_ready && (!paced || prefill_turn.as_ref() == Some(id)))
             });
@@ -807,12 +819,17 @@ impl Actor {
             if a.cancel.is_some() {
                 return Some(CursorCommand::Cancel { request_id: id });
             }
-            if paced && a.prefill_work() {
+            let cached_first_step = paced && a.cached_first_step();
+            if paced && a.prefill_work() && !cached_first_step {
                 self.rotate_prefill_turn(&id);
             }
             return Some(CursorCommand::Advance {
                 request_id: id,
-                max_input_tokens: self.config.quantum,
+                max_input_tokens: if cached_first_step {
+                    1
+                } else {
+                    self.config.quantum
+                },
             });
         }
         None
@@ -877,6 +894,7 @@ impl Actor {
         id: &str,
         batch: CursorBatch,
         cancelling_operation: bool,
+        input_budget: Option<usize>,
     ) -> Result<(), String> {
         let a = self
             .active
@@ -890,7 +908,7 @@ impl Actor {
         } else {
             a.keep
         })
-        .saturating_add(self.config.quantum)
+        .saturating_add(input_budget.unwrap_or(0))
         .min(a.prompt_len + a.emitted);
         let mut events = vec![];
         let mut emitted_this_batch = false;
@@ -1161,9 +1179,17 @@ impl Actor {
                 continue;
             };
             let cancelling_operation = matches!(&command, CursorCommand::Cancel { .. });
+            let input_budget = match &command {
+                CursorCommand::Advance {
+                    max_input_tokens, ..
+                } => Some(*max_input_tokens),
+                _ => None,
+            };
             let id = command.request_id().to_string();
-            let prefill_work = matches!(&command, CursorCommand::Advance { .. })
-                && self.active[&id].prefill_work();
+            let a = &self.active[&id];
+            let prefill_work = input_budget.is_some()
+                && a.prefill_work()
+                && !(self.config.prefill_duty_percent < 100 && a.cached_first_step());
             let exchange_started = Instant::now();
             let backend = self.backend.clone();
             let exchange = backend.cursor_backend().unwrap().exchange(command);
@@ -1189,7 +1215,9 @@ impl Actor {
                 return;
             }
             let completed = Instant::now();
-            match result.and_then(|batch| self.apply(&id, batch, cancelling_operation)) {
+            match result
+                .and_then(|batch| self.apply(&id, batch, cancelling_operation, input_budget))
+            {
                 Ok(()) => {
                     // Charge once per actual successful prefill exchange, even
                     // if it emitted cached tokens or finished/released its owner.

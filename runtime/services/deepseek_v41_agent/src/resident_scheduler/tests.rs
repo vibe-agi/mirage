@@ -1523,6 +1523,549 @@ fn assert_duty_idle(h: &mut Harness) {
     ));
 }
 
+// Leave a two-token cached owner idle, then close the global gate until
+// exactly 200ms with another slot's first 100ms prefill exchange.
+async fn cached_duty_gap() -> (Arc<Engine>, Harness, JobEvents, Instant) {
+    cached_duty_gap_config(duty_config(50)).await
+}
+async fn cached_duty_gap_config(
+    config: ResidentConfig,
+) -> (Arc<Engine>, Harness, JobEvents, Instant) {
+    let (engine, mut h) = fixture(2, 4, config);
+    let seed = engine
+        .submit(job("seed", Some("cached"), None, 2, 1))
+        .unwrap();
+    h.step().await;
+    h.step().await;
+    assert!(matches!(
+        drain(seed).await.last(),
+        Some(JobEvent::Finished { .. })
+    ));
+    let mut long_request = job("long", Some("long"), None, 100, 2);
+    long_request.prompt.fill(7); // a distinct history leaves a real fork gain
+    let long = engine.submit(long_request).unwrap();
+    h.step().await;
+    let first = h.next().await;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    timed_duty_reply(&mut h, first, 100).await;
+    assert_duty_idle(&mut h);
+    (engine, h, long, deadline)
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cached_first_step_runs_during_wait() {
+    let (engine, mut h, long, deadline) = cached_duty_gap().await;
+    let mut cached = engine
+        .submit(job("cached", Some("cached"), None, 3, 1))
+        .unwrap();
+    let begin = h.next().await;
+    assert!(matches!(&begin.command, CursorCommand::Begin(r)
+        if r.keep == 2 && r.append == [3] && r.fork_from.is_none()));
+    h.respond(begin);
+    settle_duty_actor().await;
+    let probe =
+        h.rx.try_recv()
+            .expect("cached first step must run during the closed gate");
+    assert!(
+        matches!(&probe.command, CursorCommand::Advance { request_id, max_input_tokens: 1 }
+        if request_id == "cached")
+    );
+    timed_duty_reply(&mut h, probe, 25).await;
+    assert_eq!(Instant::now(), deadline - Duration::from_millis(75));
+    let mut first_token = None;
+    while let Some(event) = cached.recv().await {
+        if let JobEvent::Token(token) = event {
+            first_token = Some(token);
+        }
+    }
+    assert_eq!(first_token, Some(2));
+    tokio::time::advance(Duration::from_millis(74)).await;
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    settle_duty_actor().await;
+    let next =
+        h.rx.try_recv()
+            .expect("long request retains its original wake time");
+    assert_eq!(next.command.request_id(), "long");
+    h.respond(next);
+    finish_duty_fixture(engine, vec![long], &mut h).await;
+}
+
+async fn admit_cached_probe(
+    engine: &Arc<Engine>,
+    h: &mut Harness,
+    id: &str,
+) -> (JobEvents, Operation) {
+    let output = engine.submit(job(id, Some("cached"), None, 3, 1)).unwrap();
+    let begin = h.next().await;
+    assert!(matches!(&begin.command, CursorCommand::Begin(r)
+        if r.keep == 2 && r.append.len() == 1 && r.fork_from.is_none()));
+    h.respond(begin);
+    settle_duty_actor().await;
+    let probe =
+        h.rx.try_recv()
+            .expect("cached scalar eligible without clock advance");
+    assert!(matches!(
+        probe.command,
+        CursorCommand::Advance {
+            max_input_tokens: 1,
+            ..
+        }
+    ));
+    (output, probe)
+}
+
+fn reply_cached_replay(h: &mut Harness, op: Operation, position: usize) {
+    let id = op.command.request_id().to_string();
+    let native = h.live.get_mut(&id).unwrap();
+    native.prepared = true;
+    h.histories[native.request.slot] = native.prompt[..position].to_vec();
+    op.reply
+        .send(Ok(CursorBatch {
+            request_id: id,
+            slot: native.request.slot,
+            observations: vec![],
+            boundary: CursorBoundary::Yield {
+                position,
+                digest: digest(&h.histories[native.request.slot]),
+            },
+        }))
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cached_probe_replay_returns_to_pacing() {
+    let (engine, mut h, long, deadline) = cached_duty_gap().await;
+    let (cached, probe) = admit_cached_probe(&engine, &mut h, "cached").await;
+    tokio::time::advance(Duration::from_millis(25)).await;
+    reply_cached_replay(&mut h, probe, 1); // preparation discovered lost device state
+    settle_duty_actor().await;
+    assert!(
+        engine.backend_healthy(),
+        "lower replay snapshots remain valid"
+    );
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(75)).await;
+    settle_duty_actor().await;
+    assert_eq!(Instant::now(), deadline);
+    let turn = h.rx.try_recv().expect("original prefill turn retained");
+    assert_eq!(turn.command.request_id(), "long");
+    h.respond(turn);
+    settle_duty_actor().await;
+    let replay = h.rx.try_recv().unwrap();
+    assert!(
+        matches!(&replay.command, CursorCommand::Advance { request_id, max_input_tokens: 2 }
+        if request_id == "cached")
+    );
+    tokio::time::advance(Duration::from_millis(20)).await;
+    reply_cached_replay(&mut h, replay, 0); // even a decreasing position is never a second probe
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(19)).await;
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    settle_duty_actor().await;
+    let turn = h.rx.try_recv().unwrap();
+    assert_eq!(turn.command.request_id(), "long");
+    h.respond(turn);
+    settle_duty_actor().await;
+    let replay = h.rx.try_recv().unwrap();
+    assert!(
+        matches!(&replay.command, CursorCommand::Advance { request_id, max_input_tokens: 2 }
+        if request_id == "cached")
+    );
+    h.respond(replay);
+    finish_duty_fixture(engine, vec![long, cached], &mut h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cached_probe_does_not_starve_prefill() {
+    let (engine, mut h, long, deadline) = cached_duty_gap().await;
+    // Replenish the cached owner before each earlier continuation disappears
+    // from admission. Their physical time must not recharge the global gate.
+    let mut cached = engine
+        .submit(job("cached-0", Some("cached"), None, 3, 1))
+        .unwrap();
+    h.step().await;
+    settle_duty_actor().await;
+    for index in 0..4 {
+        let probe =
+            h.rx.try_recv()
+                .expect("replenished cached arrival proceeds");
+        assert!(matches!(
+            probe.command,
+            CursorCommand::Advance {
+                max_input_tokens: 1,
+                ..
+            }
+        ));
+        let next_id = format!("cached-{}", index + 1);
+        let next = engine
+            .submit(job(&next_id, Some("cached"), None, 3, 1))
+            .unwrap();
+        timed_duty_reply(&mut h, probe, 25).await;
+        assert!(matches!(
+            drain(cached).await.last(),
+            Some(JobEvent::Finished { .. })
+        ));
+        cached = next;
+        let begin = h.rx.try_recv().expect("next cached owner admitted");
+        assert!(matches!(&begin.command, CursorCommand::Begin(r) if r.request_id == next_id));
+        h.respond(begin);
+        settle_duty_actor().await;
+    }
+    assert_eq!(Instant::now(), deadline);
+    let turn =
+        h.rx.try_recv()
+            .expect("long work gets its finite normal round-robin turn");
+    assert_eq!(turn.command.request_id(), "long");
+    assert!(matches!(
+        turn.command,
+        CursorCommand::Advance {
+            max_input_tokens: 2,
+            ..
+        }
+    ));
+    h.respond(turn);
+    finish_duty_fixture(engine, vec![long, cached], &mut h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cached_probe_excludes_fork_cold_and_long_suffix() {
+    for kind in ["fork", "cold", "long-suffix"] {
+        let (engine, mut h, long, deadline) = cached_duty_gap().await;
+        let mut long = Some(long);
+        // Free a third target for the child's fork while retaining the main
+        // cache. The other cases use the idle cached target directly.
+        let mut request = job("excluded", Some("cached"), None, 4, 1);
+        match kind {
+            "fork" => {
+                // The long request holds slot1, so cancel it to free a fork
+                // target. Cancellation must preserve the outstanding gate.
+                drop(long.take());
+                settle_duty_actor().await;
+                let cancel = h.rx.try_recv().unwrap();
+                assert!(matches!(cancel.command, CursorCommand::Cancel { .. }));
+                h.respond(cancel);
+                settle_duty_actor().await;
+                request.agent = Some("child".into());
+                request.prompt.truncate(3);
+            }
+            "cold" => request.prompt.fill(7),
+            _ => {}
+        }
+        let excluded = engine.submit(request).unwrap();
+        let begin = h.next().await;
+        assert!(
+            matches!(&begin.command, CursorCommand::Begin(r) if match kind {
+                "fork" => r.fork_from.is_some() && r.keep == 2 && r.append.len() == 1,
+                "cold" => r.keep == 0,
+                _ => r.keep == 2 && r.append.len() == 2,
+            }),
+            "{kind}: {:?}",
+            begin.command
+        );
+        h.respond(begin);
+        settle_duty_actor().await;
+        assert_duty_idle(&mut h);
+        tokio::time::advance(deadline - Instant::now()).await;
+        settle_duty_actor().await;
+        if kind != "fork" {
+            let turn = h.rx.try_recv().unwrap();
+            assert_eq!(turn.command.request_id(), "long");
+            h.respond(turn);
+            settle_duty_actor().await;
+        }
+        let turn =
+            h.rx.try_recv()
+                .expect("excluded request takes paced prefill turn");
+        assert!(
+            matches!(&turn.command, CursorCommand::Advance { request_id, max_input_tokens: 2 }
+            if request_id == "excluded")
+        );
+        h.respond(turn);
+        // Drop the remaining receivers; cancellation stays eligible at any gate.
+        finish_duty_fixture(engine, long.into_iter().chain([excluded]).collect(), &mut h).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cached_probe_validates_actual_budget() {
+    let (engine, mut h, long, _) = cached_duty_gap().await;
+    let (cached, probe) = admit_cached_probe(&engine, &mut h, "cached").await;
+    let slot = h.live["cached"].request.slot;
+    probe
+        .reply
+        .send(Ok(CursorBatch {
+            request_id: "cached".into(),
+            slot,
+            observations: vec![
+                CursorObservation::Prefilled {
+                    reused: 2,
+                    position: 3,
+                },
+                CursorObservation::Token(2),
+            ],
+            boundary: CursorBoundary::Yield {
+                position: 4,
+                digest: digest(&[3, 3, 3, 2]),
+            },
+        }))
+        .unwrap();
+    settle_duty_actor().await;
+    assert!(
+        !engine.backend_healthy(),
+        "snapshot beyond the scalar input budget rejected"
+    );
+    assert!(matches!(
+        drain(cached).await.last(),
+        Some(JobEvent::Failed(_))
+    ));
+    assert!(matches!(
+        drain(long).await.last(),
+        Some(JobEvent::Failed(_))
+    ));
+
+    // For an unprepared keep+1 request, prompt length itself also caps the
+    // first response. Exercise the explicit issued-budget input independently
+    // on prepared replay, where validating against quantum2 would accept3.
+    let (engine, mut h) = fixture(1, 1, duty_config(50));
+    let notify = Arc::new(Notify::new());
+    let (_tx, rx) = mpsc::channel(1);
+    let mut actor = Actor {
+        backend: h.backend.clone(),
+        engine: EngineConfig::default(),
+        config: duty_config(50),
+        rx,
+        notify: notify.clone(),
+        snapshot: Arc::new(Mutex::new(Snapshot {
+            status: engine.resident_status().unwrap(),
+            slots: vec![],
+            stats: EngineStats::default(),
+            failure: None,
+        })),
+        slots: vec![Mirror::new(32768)],
+        pending: VecDeque::new(),
+        active: HashMap::new(),
+        groups: VecDeque::new(),
+        prefill_groups: VecDeque::new(),
+        waiting_groups: VecDeque::new(),
+        begins_since_dispatch: 0,
+        next_prefill_at: None,
+        stats: EngineStats::default(),
+        tick: 0,
+        unique: 0,
+        closed: false,
+    };
+    let permit = Arc::new(
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap(),
+    );
+    let (output, _receiver) = resident_mailbox::channel(permit.clone(), notify);
+    actor.receive(Submission {
+        job: job("bounded", None, None, 5, 1),
+        submitted: Instant::now(),
+        output,
+        _permit: permit,
+        _charge: PromptCharge {
+            bytes: 0,
+            total: Arc::new(AtomicUsize::new(0)),
+        },
+    });
+    let begin = actor.next_command().unwrap();
+    actor
+        .apply("bounded", h.batch(&begin), false, None)
+        .unwrap();
+    let scalar = CursorCommand::Advance {
+        request_id: "bounded".into(),
+        max_input_tokens: 1,
+    };
+    actor
+        .apply("bounded", h.batch(&scalar), false, Some(1))
+        .unwrap();
+    assert_eq!(actor.active["bounded"].authoritative.0, 1);
+    assert_eq!(
+        actor.apply(
+            "bounded",
+            CursorBatch {
+                request_id: "bounded".into(),
+                slot: 0,
+                observations: vec![],
+                boundary: CursorBoundary::Yield {
+                    position: 3,
+                    digest: digest(&[3; 3])
+                },
+            },
+            false,
+            Some(1)
+        ),
+        Err("advance exceeds permitted input budget".into())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cached_probe_retains_pinned_cancel_semantics() {
+    for reason in ["drop", "timeout"] {
+        let mut config = duty_config(50);
+        config.queue_timeout = Duration::from_millis(400);
+        config.request_timeout = Duration::from_millis(400);
+        let (engine, mut h, long, _) = cached_duty_gap_config(config).await;
+        let (cached, probe) = admit_cached_probe(&engine, &mut h, "cached").await;
+        let waiting = engine
+            .submit(job("waiting", Some("cached"), None, 3, 1))
+            .unwrap();
+        let mut output = Some(cached);
+        match reason {
+            "drop" => {
+                drop(output.take());
+            }
+            "timeout" => {
+                tokio::time::advance(Duration::from_millis(400)).await;
+            }
+            _ => unreachable!(),
+        }
+        if reason != "timeout" {
+            tokio::time::advance(Duration::from_millis(150)).await;
+        }
+        settle_duty_actor().await;
+        assert_duty_idle(&mut h); // gate expired; exchange is still pinned
+        assert!(engine.backend_healthy());
+        // A yielded scalar snapshot is applied before any queued cancellation.
+        reply_cached_replay(&mut h, probe, 1);
+        settle_duty_actor().await;
+        let first = h.rx.try_recv().unwrap();
+        if first.command.request_id() == "long" {
+            h.respond(first);
+            settle_duty_actor().await;
+        } else {
+            assert_eq!(first.command.request_id(), "cached");
+            assert!(matches!(first.command, CursorCommand::Cancel { .. }));
+            h.respond(first);
+            finish_duty_fixture(
+                engine,
+                output.into_iter().chain([long, waiting]).collect(),
+                &mut h,
+            )
+            .await;
+            continue;
+        }
+        let cancel = h.rx.try_recv().unwrap();
+        assert_eq!(cancel.command.request_id(), "cached");
+        assert!(matches!(cancel.command, CursorCommand::Cancel { .. }));
+        h.respond(cancel);
+        finish_duty_fixture(
+            engine,
+            output.into_iter().chain([long, waiting]).collect(),
+            &mut h,
+        )
+        .await;
+    }
+    let (engine, mut h, long, _) = cached_duty_gap().await;
+    let (cached, probe) = admit_cached_probe(&engine, &mut h, "cached").await;
+    let waiting = engine
+        .submit(job("waiting", Some("cached"), None, 3, 1))
+        .unwrap();
+    drop(engine); // closing admission while the physical probe is pinned
+    tokio::time::advance(Duration::from_millis(150)).await;
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h);
+    assert!(h.backend.is_healthy());
+    reply_cached_replay(&mut h, probe, 1);
+    settle_duty_actor().await;
+    for expected in ["long", "cached"] {
+        let cancel =
+            h.rx.try_recv()
+                .expect("shutdown cancellation follows the pinned reply");
+        assert!(
+            matches!(&cancel.command, CursorCommand::Cancel { request_id }
+            if request_id == expected)
+        );
+        h.respond(cancel);
+        settle_duty_actor().await;
+    }
+    assert_eq!(
+        drain(cached).await.last(),
+        Some(&JobEvent::Failed("engine closed".into()))
+    );
+    drop((long, waiting));
+    settle_duty_actor().await;
+    assert!(h.live.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cached_first_step_then_decode_uses_quantum() {
+    let (engine, mut h, long, _) = cached_duty_gap().await;
+    let cached = engine
+        .submit(job("cached", Some("cached"), None, 3, 2))
+        .unwrap();
+    h.step().await;
+    settle_duty_actor().await;
+    let probe = h.rx.try_recv().unwrap();
+    assert!(matches!(
+        probe.command,
+        CursorCommand::Advance {
+            max_input_tokens: 1,
+            ..
+        }
+    ));
+    timed_duty_reply(&mut h, probe, 25).await;
+    let decode =
+        h.rx.try_recv()
+            .expect("successful warm probe enters normal scalar decode");
+    assert!(
+        matches!(&decode.command, CursorCommand::Advance { request_id, max_input_tokens: 2 }
+        if request_id == "cached")
+    );
+    h.respond(decode);
+    let tokens: Vec<_> = drain(cached)
+        .await
+        .into_iter()
+        .filter_map(|event| {
+            if let JobEvent::Token(token) = event {
+                Some(token)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(tokens, [2, 2]);
+    assert_duty_idle(&mut h);
+    finish_duty_fixture(engine, vec![long], &mut h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duty_cached_first_step_at_duty100_keeps_original_budget() {
+    let (engine, mut h) = fixture(1, 1, duty_config(100));
+    let seed = engine
+        .submit(job("seed", Some("cached"), None, 2, 1))
+        .unwrap();
+    h.step().await;
+    h.step().await;
+    drain(seed).await;
+    let cached = engine
+        .submit(job("cached", Some("cached"), None, 3, 1))
+        .unwrap();
+    h.step().await;
+    let op = h.next().await;
+    assert!(matches!(
+        op.command,
+        CursorCommand::Advance {
+            max_input_tokens: 2,
+            ..
+        }
+    ));
+    timed_duty_reply(&mut h, op, 100).await;
+    assert!(matches!(
+        drain(cached).await.last(),
+        Some(JobEvent::Finished { .. })
+    ));
+    assert!(!engine.busy());
+}
+
 #[tokio::test(start_paused = true)]
 async fn duty_default_has_no_gap() {
     let (engine, mut h) = fixture(2, 2, ResidentConfig::default());
@@ -1948,7 +2491,7 @@ async fn duty_expiry_between_dispatch_and_idle_wait_retries_without_notify() {
         },
     });
     let begin = actor.next_command().unwrap();
-    actor.apply("p", h.batch(&begin), false).unwrap();
+    actor.apply("p", h.batch(&begin), false, None).unwrap();
     let request_deadline = actor.deadline();
     actor.next_prefill_at = Some(Instant::now() + Duration::from_millis(1));
     assert!(actor.next_command().is_none()); // gate closed at dispatch
