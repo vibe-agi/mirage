@@ -199,7 +199,7 @@ Head Engram 的累计差值如下；rank1 不拥有 Engram，明确 unavailable�
 | `next-prefill-optimization-hypotheses.md` | 16566 | `007a1a4efc5683183f7d7899d82bff9866e769ea9e008f652038ff3346b9b8f6` |
 | `relative-controller-stop-review.md` | 2799 | `0bb9d2ff3e3322ff9c1ca10c6e3e9cf2fce9a5d8f99ea67d744e531f7483c832` |
 | `docs/superpowers/specs/2026-10-06-v41-resident-performance.md` | 4107 | `e51b1667cf17366d743440871ecf444530059a827d0f409716aa5bf52d0972b9` |
-| `docs/superpowers/plans/2026-10-06-v41-resident-performance.md` | 8359 | `e96e454c7cf48a676bb608c10567f1942cd2c7fd39991964676a779db1fe7c68` |
+| `docs/superpowers/plans/2026-10-06-v41-resident-performance.md` @ `5529b5a368e9a57cb477041a4390c2da24bf7aa3` | 8359 | `49c7b509c55209f0f21c22b51cb9ba9d359e4b44a68670120ba61642fbadee64` |
 | `docs/reports/2026-10-06-v41-native-overlay.md` | 12169 | `1dc0e56c712da306982a4e0594e874ce412d1a9d169d90031405aabdf4e9a75b` |
 | `docs/reports/2026-10-06-v41-native-overlay.metrics.json` | 7590 | `89f292755132087683204d5c3ff23f6a7307444514b021810185d6b085e6e1ef` |
 | `.superpowers/sdd/2026-10-06-v41-resident-performance/task-1-report.md` | 10605 | `e922c0e560b999246ce4378dd23ac1fa34c452f7eae5d35e4e9ee989a391d0e5` |
