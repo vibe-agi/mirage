@@ -41,7 +41,7 @@ def synthetic_patch(path, *, layers=(10,), shapes=((2, 6), (1, 4)), mutate=None)
     return header, values
 
 
-def stage_fixture(stage, rank):
+def stage_fixture(stage, rank, *, aligned_embedding=False, aligned_scale=False):
     stage.mkdir()
     package = stage / 'model'
     built = _build_package(package)
@@ -66,6 +66,12 @@ def stage_fixture(stage, rank):
     dimensions = [('bf16', 2, [2], [1], 4), ('fp8_e4m3', 1, [2, 3], [3, 1], 6),
                   ('bf16', 2, [2], [1], 4), ('uint8', 1, [1, 2], [2, 1], 2)]
     values = [b'EMBD', b'old' * 2, b'ROUT', b'OS']
+    if aligned_embedding:
+        dimensions[0] = ('bf16', 2, [2048], [1], 4096)
+        values[0] = b'EMBD' * 1024
+    if aligned_scale:
+        dimensions[-1] = ('uint8', 1, [1, 4096], [4096, 1], 4096)
+        values[-1] = b'OS' * 2048
     pack, views = bytearray(), []
     for name, (dtype, width, shape, strides, length), value in zip(names, dimensions, values):
         offset = len(pack)
@@ -490,3 +496,57 @@ def test_output_fifo_rejected_before_open(inputs, tmp_path):
     os.mkfifo(output / 'activation.json')
     with pytest.raises(MirageError, match='nonregular'):
         overlay.convert_native_overlay(inputs[4][0], output)
+
+
+@pytest.mark.parametrize('rank', [0, 1])
+@pytest.mark.parametrize('aligned_embedding,aligned_scale', [(True, False), (False, True), (True, True)])
+def test_zero_padding_aligned_views_and_end_of_pack(tmp_path, rank, aligned_embedding, aligned_scale):
+    stages = {r: tmp_path / f'base{r}' for r in (0, 1)}
+    for r, stage in stages.items():
+        stage_fixture(stage, r, aligned_embedding=aligned_embedding, aligned_scale=aligned_scale)
+    scale_shape = (1, 8192) if aligned_scale else (1, 4)
+    patch_path = tmp_path / overlay.PATCH_NAME
+    synthetic_patch(patch_path, shapes=((2, 6), scale_shape))
+    closure = overlay._Closure(layers=(10,), weight_shape=(2, 6), scale_shape=scale_shape,
+                               prefix_bytes=None, patch_bytes=None, patch_sha256=sha(patch_path.read_bytes()),
+                               views=4, pack_bytes=16384, changed_bytes=6 + scale_shape[1] // 2)
+    manifest = overlay._make_overlay_manifest(stages, patch_path, closure)
+    padding_reads = []
+    read_exact = overlay.BufferedPreadReader.read_exact
+    def record_padding(self, offset, length, name):
+        if name == 'base padding':
+            padding_reads.append((offset, length))
+        return read_exact(self, offset, length, name)
+    with patch.object(overlay.BufferedPreadReader, 'read_exact', record_padding):
+        definition = overlay._inspect_native_overlay(stages[rank], patch_path, manifest, rank, closure)
+    views = definition.base_metadata['model/resident/index.json']['views']
+    expected_padding = [(v['offset'] + v['length'], (-(v['offset'] + v['length'])) % 4096)
+                        for v in views if (v['offset'] + v['length']) % 4096]
+    assert padding_reads == expected_padding
+    assert all(length > 0 for _, length in padding_reads)
+    if aligned_scale:
+        assert views[-1]['offset'] + views[-1]['length'] == closure.pack_bytes
+    definition = overlay._with_local_metadata(definition, activation=stages[rank] / 'activation.json',
+        memory_budget=stages[rank] / 'memory-budget.json', mounts=stages[rank] / 'mounts.json')
+    receipt = overlay.convert_native_overlay(definition, tmp_path / 'output')
+    assert receipt['payload_verified'] is True
+    assert receipt['changed_bytes'] == closure.changed_bytes
+    assert receipt['complement_bytes'] == closure.pack_bytes - closure.changed_bytes
+
+    # A preceding aligned view must not exempt real padding from verification,
+    # even when metadata hashes are updated to describe the corrupt pack.
+    pack_path = stages[rank] / 'model/resident/resident.pack'
+    payload = bytearray(pack_path.read_bytes())
+    payload[expected_padding[0][0]] = 1
+    pack_path.write_bytes(payload)
+    resident_path = stages[rank] / 'model/resident/index.json'
+    resident = overlay._json(resident_path)
+    resident['pack_sha256'] = sha(payload)
+    resident_sha = _write_json(resident_path, resident)
+    root_path = stages[rank] / 'model/model.index.json'
+    root = overlay._json(root_path)
+    root['resident']['index_sha256'] = resident_sha
+    _write_json(root_path, root)
+    corrupt_manifest = overlay._make_overlay_manifest(stages, patch_path, closure)
+    with pytest.raises(MirageError, match='base padding is nonzero'):
+        overlay._inspect_native_overlay(stages[rank], patch_path, corrupt_manifest, rank, closure)

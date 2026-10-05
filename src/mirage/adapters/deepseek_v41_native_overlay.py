@@ -383,7 +383,8 @@ def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure):
         for view in resident['views']:
             end = view['offset'] + view['length']
             padding = (-end) % 4096
-            _require(not any(reader.read_exact(end, padding, 'base padding')), "base padding is nonzero")
+            if padding:
+                _require(not any(reader.read_exact(end, padding, 'base padding')), "base padding is nonzero")
         reader.verify_unchanged()
     pins = tuple(_pin(base_stage / name, row['sha256']) for name, row in content.items()) + (pack_pin, patch_pin)
     digest = _canonical_sha256(manifest)
