@@ -32,9 +32,9 @@
 
 **Interfaces:** Consume archived admission final review, actual ARM source/hash/trace records and OP's terminal window2 receipts. Produce `preparation-completion.json`, archived authority, a separate remote `frontends/B/frontend-build-manifest.json`, fresh `Handoff.capture()` authority and adapter-input hash receipts. Existing `Handoff.pause/restore/resume` and `compare.assess_run/compare_runs` are unchanged.
 
-- [ ] Write exact root preparation/operation recipe; syntax-check scripts and embedded remote payload, verify frozen helper and source/log hashes. Correct the saved-reference generator/list wrapper without changing the request or expected result.
-- [ ] Obtain independent review of preparation script, composite CPU evidence and execution recipe before any remote publication/archive or service action. Findings are fixed together and scoped reviewed.
-- [ ] Root executes preparation once, inspects both terminal receipts, then captures fresh running service authority and verifies adapter launch inputs byte-for-byte against that capture. Record private-file hashes without contents; no model request or service stop in this step.
+- [x] Write exact root preparation/operation recipe; syntax-check scripts and embedded remote payload, verify frozen helper and source/log hashes. Correct the saved-reference generator/list wrapper without changing the request or expected result.
+- [x] Obtain independent review of preparation script, composite CPU evidence and execution recipe before any remote publication/archive or service action. Findings are fixed together and scoped reviewed.
+- [x] Root executes preparation once, inspects both terminal receipts, then captures fresh running service authority and verifies adapter launch inputs byte-for-byte against that capture. Record private-file hashes without contents; no model request or service stop in this step.
 
 ### Task 2: Measure, restore and publish the actual outcome
 
@@ -42,12 +42,18 @@
 
 **Interfaces:** Consume approved Task1 hashes and fresh capture; use unchanged `run-http-gate.py CASE cached-first 180`. Each terminal case supplies seven raw operating artifacts copied under its `cached-first/operating/`, a hashed `operating.json` and pure saved-evidence assessment. Public reference uses the fixed Task1 wrapper. Performance verdict requires all original coverage and thresholds.
 
-- [ ] Root checks fresh identity/idle and starts a new monotonic1500-second window before the first guard pause attempt. Stop only the captured pair after pause proof, then execute eligible unused cases in order while retaining the450-second restoration reserve.
-- [ ] Inspect each case's exit, native/HTTP exactness and operating assessment before admitting another. A timeout polls the same live handle; do not start a replacement. Preserve every failure and used epoch.
-- [ ] Restore the captured1M/four-slot service even after a performance win, verify the frozen reference, resume the same guard and confirm fresh checked telemetry. Record actual outage, remaining coverage and any recovery limit.
-- [ ] Once all six samples exist, run the unchanged pure comparison and report sample/median metrics and tradeoffs. If coverage is partial, publish it as partial and prepare a distinct bounded continuation without changing acceptance.
+- [x] Root checks fresh identity/idle and starts a new monotonic1500-second window before the first guard pause attempt. Stop only the captured pair after pause proof, then execute eligible unused cases in order while retaining the450-second restoration reserve.
+- [x] Inspect each case's exit, native/HTTP exactness and operating assessment before admitting another. A timeout polls the same live handle; do not start a replacement. Preserve every failure and used epoch.
+- [x] Restore the captured1M/four-slot service even after a performance win, verify the frozen reference, resume the same guard and confirm fresh checked telemetry. Record actual outage, remaining coverage and any recovery limit.
+- [x] Once all six samples exist, run the unchanged pure comparison and report sample/median metrics and tradeoffs. If coverage is partial, publish it as partial and prepare a distinct bounded continuation without changing acceptance.
 - [ ] Independent final branch/evidence review; merge passing owned docs locally and archive/clean only this owned worktree. Candidate promotion or overlay deployment requires its own business evidence.
 
 ## Self-review
 
 Task1 owns every new operational mutation and its concrete recipe; Task2 reuses reviewed lifecycle/client/assessment primitives and consumes exact receipts. Each review focus maps to a named check or actual runtime observation. Existing local200/ARM10 and prior unchanged product groups are not rerun just for documentation. User authorization and selected SDD execution method remain in force.
+
+## Execution outcome and user steering
+
+Task1 executed and verified; Task2 runtime is complete. Window3 A1/B1/B2 and window4 A2/A3/B3 all pass. Unchanged compare_runs returns correctness/operating/performance PASS; no deployment. Windows843.342s/970.963s restored/reference/resumed. Exact pre-completion approved plan/spec bytes are preserved in PP/closed-execution-inputs with matching hashes; original approval records remain historical execution evidence and must not be reused after this plan closure. Final branch review/merge pending.
+
+User now explicitly permits continuous maintenance and does not require repeated original-service restoration. Next plan prioritizes deploying drowzeys native overlay, qualifying this frontend with it, then deeper1M/concurrency/prefill/decode/expert/two-rank optimization and productizable open-source deployment; public/default deployment documentation targets official original. This updates future work, not the thresholds or evidence for the completed six cases.
