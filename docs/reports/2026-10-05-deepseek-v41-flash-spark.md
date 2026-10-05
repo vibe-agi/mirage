@@ -105,3 +105,7 @@ claude
 - [原入口实测核对](/home/developer/.cache/mirage-ops/v41-business-ready-20261005/user-route-validation/assessment.json)、[原始脚本失败记录](/home/developer/.cache/mirage-ops/v41-business-ready-20261005/user-route-validation/failure.json)。
 - [部署与回退依据](/home/developer/.cache/mirage-ops/v41-business-ready-20261005/business-activation.json)、[入口 ready 配置](/home/developer/.cache/mirage-ops/v41-business-ready-20261005/business-service-controller/ready-health.json)。
 - 历史完整报告保留于 `/home/developer/.cache/mirage-ops/v41-delivery-20261004/PERFORMANCE_REPORT.history-20261005-before-business-ready.md`，包含旧构建失败、修复、对照及恢复记录，不以新结果覆盖旧结果。
+
+## 缓存续接优化的实机进展（10月6日）
+
+已完成A1/B1/B2三例短对照：16K预填充中的缓存短请求首字为12.129/0.056/0.061秒，总耗时30.443/10.886/10.991秒，长请求未变慢；三例正确性与双机运行检查均通过。A2/A3/B3尚待补齐，当前保持已验收的原1M服务，不把部分样本宣称为完整性能结论。第三次窗口843.342秒内恢复，同一参考输出精确一致，无新增热限频。详情见[实机对照记录](2026-10-05-v41-cached-first-comparison.md)。
