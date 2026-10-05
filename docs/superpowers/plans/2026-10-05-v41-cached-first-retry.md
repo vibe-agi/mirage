@@ -34,7 +34,7 @@
 
 - [ ] Write exact root preparation/operation recipe; syntax-check scripts and embedded remote payload, verify frozen helper and source/log hashes. Correct the saved-reference generator/list wrapper without changing the request or expected result.
 - [ ] Obtain independent review of preparation script, composite CPU evidence and execution recipe before any remote publication/archive or service action. Findings are fixed together and scoped reviewed.
-- [ ] Root executes preparation once, inspects both terminal receipts, then captures fresh running service authority and updates adapter launch inputs from that capture. Record private-file hashes without contents; no model request or service stop in this step.
+- [ ] Root executes preparation once, inspects both terminal receipts, then captures fresh running service authority and verifies adapter launch inputs byte-for-byte against that capture. Record private-file hashes without contents; no model request or service stop in this step.
 
 ### Task 2: Measure, restore and publish the actual outcome
 
