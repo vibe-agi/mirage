@@ -7,6 +7,7 @@ passive guard. Controller-host loss or an unresolved launch intent requires
 external recovery; this helper is deliberately not a supervisor.
 """
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -30,6 +31,9 @@ GUARD_SHA = 'e0033180b5b8aedc99df351b4c58d48c73afbb23a1a18d0d4813a6a0630b7ae0'
 ACTIVATION_SHA = '07f521a82a1b62cb3626e6af10536fa112b5f08672133af5f5544cbb79a2ba23'
 IMAGE = 'sha256:091778405b17fe042096e53ac20f21b4d220e5398ffbf752548f529a4536c834'
 TEST_LABEL = 'cached-first-20261005'
+PYTHON_SHA = 'a2f33a6e006989270f4340528eb61f8f97366e00a5d1b602ac8672ea44fc56ae'
+SERVING_CODE_SHA = '57f7af970e4669fc8f38ddd071f173078151106bf403fcecacc7019491fa8287'
+PIDFD_SOURCE_SHA = 'd2d505363c40fd4ff635767df0e35eee14eb9184120beec479910da09cd2ab2a'
 
 
 def require(ok, message):
@@ -107,9 +111,56 @@ def healthy(row):
     require(all(type(r[k]) is int and r[k] == 0 for k in ('active','queued','cancelling')), 'service not idle')
 
 
+def python_frame_from_memory(base, read_at):
+    """Pinned CPython3.10 metadata only: never inspect locals, env or value stacks.
+
+    Offsets were derived with offsetof against installed Python3.10 headers and
+    verified against the exact interpreter SHA and live code metadata read-only.
+    f_lasti428 is bytecode offset856, Controller.run's final self.sleep call.
+    """
+    def pointer(address):
+        require(address > 0,'Python frame null pointer')
+        return int.from_bytes(read_at(address,8),'little')
+    interp = pointer(base+0x5aab20+32)
+    require(pointer(interp) == 0,'multiple Python interpreters')
+    thread = pointer(interp+8)
+    require(pointer(thread+8) == 0,'multiple Python threads')
+    frame = pointer(thread+24)
+    code = pointer(frame+32)
+    bytecode = pointer(code+48)
+    size = pointer(bytecode+16)
+    require(0 < size <= 4096,'Python bytecode size invalid')
+    return {'python_sha256':PYTHON_SHA,'single_interpreter':True,'single_thread':True,
+            'lasti':int.from_bytes(read_at(frame+96,4),'little',signed=True),
+            'bytecode_bytes':size,'bytecode_sha256':hashlib.sha256(read_at(bytecode+32,size)).hexdigest()}
+
+
+def python_frame(pid):
+    interpreter = Path('/usr/bin/python3.10')
+    require(digest(interpreter) == PYTHON_SHA,'Python interpreter SHA changed')
+    stat = interpreter.stat()
+    proc = Path('/proc',str(pid))
+    maps = [line.split() for line in (proc/'maps').read_text().splitlines()]
+    rows = [r for r in maps if len(r) == 6 and r[5] == str(interpreter) and int(r[2],16) == 0]
+    require(len(rows) == 1 and int(rows[0][4]) == stat.st_ino and
+            [int(v,16) for v in rows[0][3].split(':')] == [os.major(stat.st_dev),os.minor(stat.st_dev)],
+            'mapped Python interpreter identity changed')
+    base = int(rows[0][0].split('-')[0],16)
+    fd = os.open(proc/'mem',os.O_RDONLY)
+    try:
+        def read_at(address,size):
+            data = os.pread(fd,size,address)
+            require(len(data) == size,'Python metadata read incomplete')
+            return data
+        return python_frame_from_memory(base,read_at)
+    finally:
+        os.close(fd)
+
+
 class Monitor:
-    def __init__(self, root, business_root=LOCAL_BUSINESS, sleep=time.sleep):
+    def __init__(self, root, business_root=LOCAL_BUSINESS, sleep=time.sleep, run=subprocess.run):
         self.root, self.br, self.sleep = Path(root), Path(business_root), sleep
+        self.run = run
     def check(self, expected=None, paused=None):
         source = self.br/'run-business-service.py'
         require(digest(source) == GUARD_SHA, 'guard source changed')
@@ -119,11 +170,7 @@ class Monitor:
                 record['source_sha256'] == GUARD_SHA, 'guard record changed')
         actual = proc_identity(record['pid'])
         require(actual['ticks'] == str(record['startticks']) and actual['state'] not in ('Z','X'), 'stale guard PID')
-        fd = os.pidfd_open(actual['pid'])
-        try:
-            require(same_process(proc_identity(actual['pid']),actual),'guard changed while opening pidfd')
-        finally:
-            os.close(fd)
+        self.pidfd_action(actual)
         argv = Path('/proc',str(actual['pid']),'cmdline').read_bytes().split(b'\0')
         require(os.fsencode(source) in argv, 'guard command changed')
         identity = {**{k:actual[k] for k in ('pid','ticks','sha256')},
@@ -133,15 +180,52 @@ class Monitor:
         if paused is not None:
             require((actual['state'] == 'T') == paused, 'guard pause state mismatch')
         return identity
+    def native_pidfd(self, expected, sig):
+        action = {None:'check',signal.SIGSTOP:'STOP',signal.SIGCONT:'CONT'}[sig]
+        source = self.root/'pidfd_linux_arm64.go'
+        executable = self.root/'pidfd-signal-arm64'
+        try:
+            manifest = read(self.root/'pidfd-helper.json')
+            require(manifest['source_sha256'] == PIDFD_SOURCE_SHA == digest(source) and
+                    manifest['binary_sha256'] == digest(executable) and
+                    manifest['goos'] == 'linux' and manifest['goarch'] == 'arm64' and
+                    manifest['cgo_enabled'] == 0 and manifest['go_version'], 'native pidfd provenance mismatch')
+            header = executable.read_bytes()[:20]
+            require(header[:6] == b'\x7fELF\x02\x01' and int.from_bytes(header[18:20],'little') == 183 and
+                    os.access(executable,os.X_OK), 'native pidfd executable ABI mismatch')
+        except (OSError,ValueError,KeyError) as exc:
+            raise RuntimeError('native pidfd helper unavailable or invalid') from exc
+        require(same_process(proc_identity(expected['pid']),expected),'guard changed before native pidfd')
+        result = self.run([str(executable),'--pid',str(expected['pid']),'--ticks',expected['ticks'],
+                           '--sha256',expected['sha256'],'--action',action],
+                          capture_output=True,text=True,timeout=5)
+        require(result.returncode == 0,'native pidfd operation failed')
+        receipt = json.loads(result.stdout)
+        require(same_process(receipt,expected) and receipt['action'] == action and receipt['pidfd'] is True,
+                'native pidfd receipt mismatch')
+    def pidfd_action(self, expected, sig=None):
+        require(sig in (None,signal.SIGSTOP,signal.SIGCONT),'prohibited guard signal')
+        try:
+            fd = os.pidfd_open(expected['pid'])
+        except OSError as exc:
+            if exc.errno != errno.ENOSYS:raise
+            return self.native_pidfd(expected,sig)
+        try:
+            require(same_process(proc_identity(expected['pid']),expected),'guard changed while opening pidfd')
+            if sig is not None:
+                try:
+                    signal.pidfd_send_signal(fd,sig)
+                except OSError as exc:
+                    if exc.errno != errno.ENOSYS:raise
+                    self.native_pidfd(expected,sig)
+        finally:
+            os.close(fd)
     def send(self, expected, sig):
         require(sig in (signal.SIGSTOP,signal.SIGCONT), 'prohibited guard signal')
         self.check(expected)
-        fd = os.pidfd_open(expected['pid'])
-        try:
-            self.check(expected)
-            signal.pidfd_send_signal(fd, sig)
-        finally:
-            os.close(fd)
+        # Revalidate all source/boot identity immediately before the pidfd action.
+        self.check(expected)
+        self.pidfd_action(expected,sig)
         for _ in range(100):
             try:
                 self.check(expected, paused=sig == signal.SIGSTOP)
@@ -159,6 +243,7 @@ class Monitor:
                 'elf_machine':int.from_bytes(header[18:20],'little'), 'tasks':tasks,
                 'children':(proc/'task'/str(expected['pid'])/'children').read_text().split(),
                 'syscall':[int(v,0) for v in (proc/'syscall').read_text().split()],
+                'frame':python_frame(expected['pid']),
                 'serving':read(controller/'progress.json').get('state') == 'serving',
                 'incident':any((controller/name).exists() for name in ('incident.json','run-summary.json'))}
     def quiescent(self, expected, paused=None):
@@ -172,14 +257,22 @@ class Monitor:
         require((row['elf_class'],row['elf_endian'],row['elf_machine']) == (2,1,183),
                 'guard quiescent ABI unsupported')
         call = row['syscall']
+        sleeping = (len(call) == 9 and call[0] == 72 and call[1:5] == [0,0,0,0] and
+                    call[5] > 0 and call[6] == 0)
+        # This kernel reports only -1/SP/PC after SIGSTOP; never infer a safe
+        # continuation from those registers or child drain alone. The stopped
+        # top Python frame must prove the exact serving-loop C sleep call.
+        stopped_registers = paused is True and len(call) == 3 and call[0] == -1
+        frame = row['frame']
         require(row['tasks'] == [str(expected['pid'])] and not row['children'] and
-                row['serving'] and not row['incident'] and len(call) == 9 and
-                call[0] == 72 and call[1:5] == [0,0,0,0] and call[5] > 0 and call[6] == 0,
+                row['serving'] and not row['incident'] and (sleeping or stopped_registers) and
+                frame == {'python_sha256':PYTHON_SHA,'single_interpreter':True,'single_thread':True,
+                          'lasti':428,'bytecode_bytes':958,'bytecode_sha256':SERVING_CODE_SHA},
                 'guard not at quiescent serving sleep')
-        # In the pinned source this main-thread sleep occurs only AFTER pair()'s
-        # ThreadPoolExecutor joins and every result/health check succeeds. Thus no
-        # timed subprocess frame or unchecked status row can span the maintenance.
-        return {'elf_machine':183,'syscall':72,'single_task':True,'no_children':True,'serving':True}
+        # Pinned Controller.run at this CALL_METHOD has joined pair()'s executor
+        # and checked every result. No timeout frame or unchecked row can survive.
+        return {'elf_machine':183,'syscall':call[0],'single_task':True,'no_children':True,
+                'serving':True,'frame':frame}
     def suspend(self, expected, already_paused=False):
         # Called only before a pause receipt authorizes touching baseline ranks.
         # Failed captures are immediately continued while baseline remains intact.

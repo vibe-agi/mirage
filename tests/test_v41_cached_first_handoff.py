@@ -1,5 +1,7 @@
 """CPU-only handoff failures: no SSH, GPU, model request, or service signal."""
 import copy
+import errno
+import subprocess
 import importlib.util
 import json
 import os
@@ -346,7 +348,10 @@ class SuspensionBoundaryTests(unittest.TestCase):
         self.identity={'pid':1};self.state='S';self.signals=[]
         self.good={'elf_class':2,'elf_endian':1,'elf_machine':183,'tasks':['1'],
                    'children':[], 'syscall':[72,0,0,0,0,123,0,456,789],
-                   'serving':True,'incident':False}
+                   'serving':True,'incident':False,
+                   'frame':{'python_sha256':'a2f33a6e006989270f4340528eb61f8f97366e00a5d1b602ac8672ea44fc56ae',
+                            'bytecode_sha256':'57f7af970e4669fc8f38ddd071f173078151106bf403fcecacc7019491fa8287',
+                            'bytecode_bytes':958,'lasti':428,'single_interpreter':True,'single_thread':True}}
         self.current=copy.deepcopy(self.good)
         def check(expected=None,paused=None):
             if paused is not None:m.require((self.state=='T')==paused,'guard pause state')
@@ -356,6 +361,14 @@ class SuspensionBoundaryTests(unittest.TestCase):
         def send(expected,sig):
             self.signals.append(sig);self.state='T' if sig==signal.SIGSTOP else 'S'
         self.monitor.send=send
+    def test_stopped_kernel_register_loss_requires_exact_python_frame(self):
+        self.state='T';self.current['syscall']=[-1,456,789]
+        self.monitor.quiescent(self.identity,paused=True)
+        self.current['frame']['lasti']=427
+        with self.assertRaises(RuntimeError):self.monitor.quiescent(self.identity,paused=True)
+    def test_wrong_python_frame_hash_rejected_even_during_sleep(self):
+        self.current['frame']['bytecode_sha256']='wrong'
+        with self.assertRaises(RuntimeError):self.monitor.quiescent(self.identity)
     def test_parent_sleep_proof_rejects_child_drain_with_unfinished_executor(self):
         self.current['tasks']=['1','2'];self.current['children']=[]
         with self.assertRaisesRegex(RuntimeError,'quiescent'):self.monitor.quiescent(self.identity)
@@ -426,5 +439,78 @@ class MaintenanceDeadlineTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'quiescent pause'):
             self.monitor.suspend(self.identity)
         self.assertFalse(self.signals)
+
+
+
+class NativePidfdFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.expected={'pid':7,'ticks':'77','sha256':'a'*64}
+        self.run=mock.Mock()
+        self.monitor=m.Monitor(self.root)
+        self.monitor.run=self.run
+        for patch in [mock.patch.object(m.os,'pidfd_open',side_effect=OSError(errno.ENOSYS,'emulated syscall unavailable')),
+                      mock.patch.object(m,'proc_identity',return_value={**self.expected,'state':'S'})]:
+            patch.start();self.addCleanup(patch.stop)
+    def install_fixture(self):
+        source=Path(m.__file__).with_name('pidfd_linux_arm64.go')
+        (self.root/source.name).write_bytes(source.read_bytes())
+        binary=self.root/'pidfd-signal-arm64'
+        binary.write_bytes(b'\x7fELF'+bytes([2,1])+bytes(12)+(183).to_bytes(2,'little'))
+        binary.chmod(0o700)
+        manifest={'source_sha256':m.digest(source),'binary_sha256':m.digest(binary),
+                  'goos':'linux','goarch':'arm64','cgo_enabled':0,'go_version':'go fixture'}
+        m.save(self.root/'pidfd-helper.json',manifest)
+        self.run.return_value=subprocess.CompletedProcess([],0,json.dumps({**self.expected,'action':'STOP','pidfd':True}),'')
+    def test_missing_native_helper_fails_closed(self):
+        with self.assertRaisesRegex(RuntimeError,'native pidfd'):
+            self.monitor.pidfd_action(self.expected,signal.SIGSTOP)
+        self.run.assert_not_called()
+    def test_enosys_uses_verified_native_helper(self):
+        self.install_fixture()
+        self.monitor.pidfd_action(self.expected,signal.SIGSTOP)
+        argv=self.run.call_args.args[0]
+        self.assertEqual(argv[0],str(self.root/'pidfd-signal-arm64'))
+        self.assertEqual(argv[-2:],['--action','STOP'])
+    def test_mismatched_native_source_or_binary_never_executes(self):
+        self.install_fixture()
+        for name in ('pidfd_linux_arm64.go','pidfd-signal-arm64'):
+            with self.subTest(name=name):
+                path=self.root/name;old=path.read_bytes();path.write_bytes(b'edited')
+                with self.assertRaisesRegex(RuntimeError,'native pidfd'):
+                    self.monitor.pidfd_action(self.expected,signal.SIGSTOP)
+                path.write_bytes(old)
+        self.run.assert_not_called()
+    def test_native_syscall_failure_and_wrong_receipt_fail_closed(self):
+        self.install_fixture();self.run.return_value=subprocess.CompletedProcess([],1,'','ENOSYS')
+        with self.assertRaisesRegex(RuntimeError,'native pidfd'):self.monitor.pidfd_action(self.expected,signal.SIGSTOP)
+        self.run.return_value=subprocess.CompletedProcess([],0,json.dumps({**self.expected,'ticks':'reused','action':'STOP','pidfd':True}),'')
+        with self.assertRaisesRegex(RuntimeError,'receipt'):self.monitor.pidfd_action(self.expected,signal.SIGSTOP)
+    def test_other_pidfd_errors_do_not_use_fallback(self):
+        with mock.patch.object(m.os,'pidfd_open',side_effect=PermissionError(errno.EPERM,'denied')):
+            with self.assertRaises(PermissionError):self.monitor.pidfd_action(self.expected,signal.SIGSTOP)
+        self.run.assert_not_called()
+
+
+
+class PythonFrameReaderTests(unittest.TestCase):
+    def test_bounded_metadata_reader_and_linked_thread_refusal(self):
+        base=100;interp=1000;thread=2000;frame=3000;code=4000;bytecode=5000
+        memory={}
+        def number(address,value,size=8):memory[address]=value.to_bytes(size,'little',signed=False)
+        number(base+0x5aab20+32,interp);number(interp,0);number(interp+8,thread)
+        number(thread+8,0);number(thread+24,frame);number(frame+32,code)
+        number(frame+96,428,4);number(code+48,bytecode);number(bytecode+16,4)
+        memory[bytecode+32]=b'code'
+        def read_at(address,size):
+            data=memory[address];self.assertEqual(len(data),size);return data
+        value=m.python_frame_from_memory(base,read_at)
+        self.assertEqual(value['lasti'],428)
+        self.assertEqual(value['bytecode_sha256'],m.hashlib.sha256(b'code').hexdigest())
+        number(thread+8,99)
+        with self.assertRaisesRegex(RuntimeError,'thread'):m.python_frame_from_memory(base,read_at)
+        number(thread+8,0);number(bytecode+16,99999999)
+        with self.assertRaisesRegex(RuntimeError,'bytecode'):m.python_frame_from_memory(base,read_at)
 
 if __name__=='__main__':unittest.main()
