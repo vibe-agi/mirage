@@ -219,3 +219,14 @@ first; quantify instrumentation overhead with matched logging-off/on runs of
 the same new binary. Public TTFT, elapsed time and actual emitted output-token
 rates require independent frontend/native evidence. Diagnostics alone do not
 qualify model quality, throughput or the four-state performance target.
+
+The [2026-10-06 routed-prefill comparison](../reports/2026-10-06-v41-routed-prefill.md)
+retains `MIRAGE_V41_PREFETCH_MIN_ROWS=3072` for the tested drowzeys ablated
+model/profile at quantum 4096, duty 50%, four allocated 1M states and 192
+stream slots. Setting 32769 exceeds the existing 32768-row native super-chunk
+cap and selects routed touched-expert prefetch. It reduced logical delivered
+bytes on both ranks but failed the preregistered long-request latency and mixed
+short-request maximum content-SSE gap gates in both ordered comparisons.
+Diagnostics-OFF confirmation was NOTRUN; runtime qualification remains OPEN.
+This result does not change the official-model deployment default or establish
+physical SSD bandwidth, exclusive GPU time or filled-1M performance.

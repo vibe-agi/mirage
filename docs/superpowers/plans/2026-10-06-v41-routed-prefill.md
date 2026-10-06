@@ -58,11 +58,13 @@ Preparation completed outside git: 17 focused CPU tests passed; 86 review-file h
 
 **Interfaces:** Consume Task1 frozen command sequence, fixtures, identities and analyzer. Produce real-run exactness, mechanism/latency/fairness/operating decisions, finite-sample limitations and the next measured optimization direction. Reporting implementer receives actual artifacts after Root completes the hardware actions; it performs no remote effects.
 
-- [ ] **Step 1:** Root stages reviewed inputs, confirms prior pair stopped/guard paused, and runs A/B 18-request references. Check both actual loaded environments and complete policy equality before performance cases.
-- [ ] **Step 2:** Root runs instrumented A1/B1/B2/A2, each fixed40 requests, with collection/closure and per-case acceptance. Stop and diagnose correctness/operating failures before continuing. Evaluate the two preregistered pairs without selecting only winning scenes.
-- [ ] **Step 3:** Only if all instrumented gates pass, Root runs one OFF A/B confirmation with the same40-request corpus and public gates. Otherwise retain3072; record OFF as NOTRUN rather than a failure or success.
-- [ ] **Step 4:** Fresh reporting implementer derives and publishes actual per-document and aggregate results plus sanitized provenance, explicit adopted/rejected/inconclusive decision, all OPEN gates, and next optimization. Verify report numbers against bound artifacts; preserve unsuccessful outcomes.
+- [x] **Step 1:** Root stages reviewed inputs, confirms prior pair stopped/guard paused, and runs A/B 18-request references. Check both actual loaded environments and complete policy equality before performance cases.
+- [x] **Step 2:** Root runs instrumented A1/B1/B2/A2, each fixed40 requests, with collection/closure and per-case acceptance. Stop and diagnose correctness/operating failures before continuing. Evaluate the two preregistered pairs without selecting only winning scenes.
+- [x] **Step 3:** Only if all instrumented gates pass, Root runs one OFF A/B confirmation with the same40-request corpus and public gates. Otherwise retain3072; record OFF as NOTRUN rather than a failure or success.
+- [x] **Step 4:** Fresh reporting implementer derives and publishes actual per-document and aggregate results plus sanitized provenance, explicit adopted/rejected/inconclusive decision, all OPEN gates, and next optimization. Verify report numbers against bound artifacts; preserve unsuccessful outcomes.
 - [ ] **Step 5:** Independent task and whole-branch reviews; fix actionable findings. Authorized local merge, archive this plan's ledger/reviews, clean only owned branch/worktree. Total product goal stays active.
+
+Task2 actual execution/reporting: A/B references and all four40-request cases passed exactness/accounting/closure/operating acceptance. Both prospective A1/B1 and A2/B2 speed/fairness decisions rejected32769; OFFNOTRUN, retained3072, runtimeOPEN. [Public report](../../reports/2026-10-06-v41-routed-prefill.md) and [sanitized metrics](../../reports/2026-10-06-v41-routed-prefill.metrics.json) verify bound actual evidence. Step5 independent review/integration remains pending.
 
 ## Self-review
 
