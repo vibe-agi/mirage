@@ -1285,9 +1285,10 @@ async fn resident_correct_digest_cannot_jump_beyond_advance_budget() {
     assert!(!engine.backend_healthy());
 }
 
-// With S=2 slots, at most S begins between active turns and at most S*S
-// group/request turns gives (S+1)*S*S = 12 total operations. Replenish B
-// before acknowledging every begin, so the competing stream never stops.
+// With active limit S=2 and four allocated histories, at most S begins
+// between active turns and at most S*S group/request turns gives
+// (S+1)*S*S = 12 total operations. Replenish B before acknowledging every
+// begin, so the competing stream never stops.
 async fn replenishing_control_stream(refuse_begin: bool, cancel_a: bool) {
     const OPERATION_BOUND: usize = 12;
     let (engine, mut h) = fixture(4, 1, active_limit::limited(2));
