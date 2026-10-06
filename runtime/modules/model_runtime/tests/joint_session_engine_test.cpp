@@ -19,6 +19,10 @@ struct JointSessionEngineTestAccess {
   static GenerateCommand& command(SessionEngine& engine, RequestCursorId id) {
     return engine.cursors_.at(id).command;
   }
+  static std::size_t history_capacity(const SessionEngine& engine, std::size_t slot, bool digests) {
+    const auto& history = engine.histories_.at(slot);
+    return digests ? history.digests.capacity() : history.tokens.capacity();
+  }
   static std::size_t active(const SessionEngine& engine) { return engine.cursors_.size(); }
   static RequestCursorId writer(const SessionEngine& engine, std::size_t slot) { return engine.writers_[slot]; }
   static std::size_t readers(const SessionEngine& engine, std::size_t slot) { return engine.readers_[slot]; }
@@ -404,6 +408,72 @@ void fork_replay_then_final_prompt_joint_ready() {
           f.b.resets == 1 && Access::readers(f.engine, 0) == 0,
           "fork replay/final prompt joint commitment differs");
 }
+void consecutive_joint_history_growth_is_amortized() {
+  Fixture f;
+  f.a.capacity = 97;
+  f.b.capacity = 131;
+  const auto a = f.begin(0, {3});
+  const auto b = f.begin(1, std::vector<std::int64_t>(35, 6));
+  Access::command(f.engine, a).max_new_tokens = 97;
+  Access::command(f.engine, b).max_new_tokens = 97;
+  std::array refs{f.prepare(a), f.prepare(b)};
+  std::array<std::array<std::size_t, 2>, 2> capacities{}, copied{}, growths{};
+  for (std::size_t slot = 0; slot < 2; ++slot)
+    for (std::size_t buffer = 0; buffer < 2; ++buffer)
+      capacities[slot][buffer] = Access::history_capacity(f.engine, slot, buffer != 0);
+  std::array<std::size_t, 2> emitted{}, prefilled{};
+  std::size_t step = 0;
+  std::array<service::GenerateObserver, 2> observers{};
+  for (std::size_t slot = 0; slot < 2; ++slot) {
+    observers[slot].prefilled = [&, slot](auto, auto) { ++prefilled[slot]; };
+    observers[slot].token = [&, slot](auto token) {
+      require(token == 9 && f.engine.history(0).size() == step &&
+              f.engine.history(1).size() == 34 + step,
+              "consecutive joint inputs did not all commit before observers");
+      ++emitted[slot];
+      return true;
+    };
+  }
+  service::JointAdvanceResult last;
+  for (step = 1; step <= 97; ++step) {
+    const std::array old_sizes{f.engine.history(0).size(), f.engine.history(1).size()};
+    last = f.engine.advance_joint(refs, f.executor, observers, f.cancel);
+    for (std::size_t slot = 0; slot < 2; ++slot) {
+      std::uint64_t digest = service::history_digest_seed;
+      for (const auto token : f.engine.history(slot)) digest = service::history_digest_push(digest, token);
+      require(f.engine.digest(slot) == digest && f.executor.slots[slot]->state == history(f, slot),
+              "consecutive joint output/history digest changed");
+      for (std::size_t buffer = 0; buffer < 2; ++buffer) {
+        const auto capacity = Access::history_capacity(f.engine, slot, buffer != 0);
+        if (capacity != capacities[slot][buffer]) {
+          ++growths[slot][buffer];
+          copied[slot][buffer] += old_sizes[slot] + buffer;
+          require(capacity <= f.executor.slots[slot]->capacity + buffer,
+                  "newly grown history storage exceeded slot bound");
+          capacities[slot][buffer] = capacity;
+        }
+      }
+      if (step < 97) {
+        require(last.rows[slot].next && !last.rows[slot].terminal,
+                "consecutive joint cursor stopped before capacity");
+        refs[slot].expected = *last.rows[slot].next;
+      }
+    }
+  }
+  require(f.executor.calls == 97 && emitted == std::array<std::size_t, 2>{97, 97} &&
+          prefilled == std::array<std::size_t, 2>{1, 1} && Access::active(f.engine) == 0,
+          "consecutive joint output/cursor accounting differs");
+  for (std::size_t slot = 0; slot < 2; ++slot) {
+    const auto limit = f.executor.slots[slot]->capacity;
+    require(last.rows[slot].terminal && last.rows[slot].terminal->position == limit &&
+            last.rows[slot].terminal->stop == service::SessionStopReason::max_new_tokens &&
+            last.rows[slot].terminal->digest == f.engine.digest(slot) && !f.engine.needs_recovery(slot),
+            "consecutive joint end-of-capacity result differs");
+    for (std::size_t buffer = 0; buffer < 2; ++buffer)
+      require(growths[slot][buffer] <= 16 && copied[slot][buffer] <= 4 * (limit + buffer),
+              "consecutive joint history growth must have bounded amortized copies");
+  }
+}
 }  // namespace
 int main() {
   int failures = 0;
@@ -424,5 +494,6 @@ int main() {
   test("partial_executor_failure_poisons_shared_lane", partial_executor_failure_poisons_shared_lane);
   test("nonparticipant_histories_unchanged", nonparticipant_histories_unchanged);
   test("fork_replay_then_final_prompt_joint_ready", fork_replay_then_final_prompt_joint_ready);
+  test("consecutive_joint_history_growth_is_amortized", consecutive_joint_history_growth_is_amortized);
   return failures ? 1 : 0;
 }

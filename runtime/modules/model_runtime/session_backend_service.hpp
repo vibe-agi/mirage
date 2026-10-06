@@ -239,6 +239,7 @@ class SessionEngine final {
     std::vector<std::uint64_t> digests{history_digest_seed};
     void truncate(std::size_t length);
     void push(std::int64_t token);
+    void reserve_input(std::uint64_t max_positions);
   };
   struct Cursor final {
     GenerateCommand command;

@@ -48,6 +48,25 @@ void SessionEngine::History::push(std::int64_t token) {
   tokens.push_back(token);
 }
 
+void SessionEngine::History::reserve_input(std::uint64_t max_positions) {
+  const auto reserve_one = [](auto& values, std::size_t limit) {
+    if (values.size() >= limit) throw std::length_error("history storage capacity exhausted");
+    const auto needed = values.size() + 1;  // size < limit <= vector.max_size().
+    if (values.capacity() >= needed) return;
+    // Clamp doubling before arithmetic, including a non-power-of-two limit.
+    const auto capacity = values.capacity();
+    const auto grown = capacity > limit - capacity ? limit : capacity * 2;
+    values.reserve(std::max(needed, grown));
+  };
+  const auto token_limit = static_cast<std::size_t>(
+      std::min(max_positions, static_cast<std::uint64_t>(tokens.max_size())));
+  // Avoid max_positions + 1 wrapping; the digest buffer also stores its seed.
+  const auto digest_limit = max_positions >= digests.max_size()
+      ? digests.max_size() : static_cast<std::size_t>(max_positions) + 1;
+  reserve_one(tokens, token_limit);
+  reserve_one(digests, digest_limit);
+}
+
 SessionEngine::SessionEngine(std::vector<SlotModel*> slots, std::uint64_t vocab_size)
     : slots_(std::move(slots)), histories_(slots_.size()),
       writers_(slots_.size()), readers_(slots_.size()), needs_recovery_(slots_.size()),
@@ -479,9 +498,7 @@ JointAdvanceResult SessionEngine::advance_joint(std::span<const JointCursorRef> 
   const auto rows = std::span<const JointDecodeRow>(inputs.data(), refs.size());
   executor.validate(rows);  // RequestRejected is a strictly nonmutating admission refusal.
   for (const auto& row : rows) {
-    auto& history = histories_[row.slot];
-    history.tokens.reserve(history.tokens.size() + 1);
-    history.digests.reserve(history.digests.size() + 1);
+    histories_[row.slot].reserve_input(slots_[row.slot]->max_positions());
   }
   if (cancel_flag.load(std::memory_order_acquire)) {
     cancel_all();
