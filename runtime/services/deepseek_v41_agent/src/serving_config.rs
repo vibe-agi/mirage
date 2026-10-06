@@ -2,7 +2,7 @@
 //! acceptance belongs here; small CPU fixtures remain valid Engine backends.
 use crate::cursor_backend::CursorTransportConfig;
 use crate::engine::SessionBackend;
-use crate::resident_scheduler::ResidentConfig;
+use crate::resident_scheduler::{PrefillScheduling, ResidentConfig};
 use std::time::{Duration, Instant};
 
 pub const RESIDENT_MIN_POSITIONS: usize = 524_288;
@@ -73,6 +73,13 @@ impl CursorModeConfig {
                 .transpose()?,
             quantum: positive("MIRAGE_CURSOR_QUANTUM", 256)?,
             prefill_duty_percent: positive("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", 100)?,
+            prefill_scheduling: match get("MIRAGE_CURSOR_PREFILL_SCHEDULING").as_deref() {
+                None | Some("fixed") => PrefillScheduling::Fixed,
+                Some("adaptive") => PrefillScheduling::Adaptive,
+                Some(_) => {
+                    return Err("MIRAGE_CURSOR_PREFILL_SCHEDULING must be fixed or adaptive".into());
+                }
+            },
             max_prompt_bytes: positive("MIRAGE_CURSOR_PROMPT_BYTES", 64 << 20)?,
             queue_timeout: seconds("MIRAGE_CURSOR_QUEUE_S", 900)?,
             request_timeout: seconds("MIRAGE_CURSOR_REQUEST_S", 7200)?,

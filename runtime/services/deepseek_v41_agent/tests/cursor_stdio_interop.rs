@@ -314,3 +314,146 @@ async fn cpp_child_negotiates_every_resident_count() {
         child.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn cpp_adaptive_matches_isolated_retains_forks_and_cancels_below_bank_count() {
+    use mirage_model_server::{engine::StopReason, resident_scheduler::PrefillScheduling};
+    let oracle_child = cpp_with_slots(1).await;
+    let oracle = TracedCpp::new(oracle_child.clone());
+    let isolated = resident(oracle.clone(), 8, ResidentConfig::default());
+    let mut expected = vec![];
+    for owner in 0..4 {
+        let id = format!("adaptive-oracle-{owner}");
+        let events = drain(isolated.submit(owner_job(&id, owner, 12)).unwrap()).await;
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Finished {
+                stop: StopReason::MaxNewTokens,
+                completion_tokens: 12,
+                ..
+            })
+        ));
+        expected.push((tokens(&events), terminal(&oracle, &id)));
+    }
+    let child = cpp_with_slots(4).await;
+    let backend = TracedCpp::with_first_request_gate(child.clone(), FirstRequestGate::Accepted);
+    let engine = mirage_model_server::engine::Engine::new_resident(
+        backend.clone(),
+        mirage_model_server::engine::EngineConfig {
+            max_queue: 8,
+            min_reuse_tokens: 1,
+            min_fork_gain: 1,
+        },
+        ResidentConfig {
+            prefill_scheduling: PrefillScheduling::Adaptive,
+            quantum: 4096,
+            prefill_duty_percent: 50,
+            max_active: Some(2),
+            ..ResidentConfig::default()
+        },
+    )
+    .unwrap();
+    let mut pending = vec![];
+    for owner in 0..4 {
+        pending.push(
+            engine
+                .submit(owner_job(&format!("adaptive-{owner}"), owner, 12))
+                .unwrap(),
+        );
+    }
+    backend.wait_for_gate().await.unwrap();
+    backend.release_gate();
+    for (owner, output) in pending.into_iter().enumerate() {
+        let events = drain(output).await;
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Finished {
+                stop: StopReason::MaxNewTokens,
+                completion_tokens: 12,
+                ..
+            })
+        ));
+        assert_eq!(tokens(&events), expected[owner].0);
+        assert_eq!(
+            terminal(&backend, &format!("adaptive-{owner}")),
+            expected[owner].1
+        );
+    }
+    {
+        let mut live = std::collections::HashSet::new();
+        let mut peak = 0;
+        for exchange in backend.exchanges.lock().unwrap().iter() {
+            if exchange.boundary == "accepted" {
+                assert!(live.insert(exchange.request_id.clone()));
+                peak = peak.max(live.len());
+            }
+            if exchange.boundary == "done" {
+                assert!(live.remove(&exchange.request_id));
+            }
+        }
+        assert_eq!(peak, 2);
+        assert!(live.is_empty());
+    }
+    assert_eq!(
+        (
+            engine.resident_status().unwrap().slot_count,
+            engine.resident_status().unwrap().active_limit
+        ),
+        (4, 2)
+    );
+    for owner in 0..4 {
+        let id = format!("adaptive-reuse-{owner}");
+        let events = drain(engine.submit(owner_job(&id, owner, 12)).unwrap()).await;
+        assert_eq!(
+            scheduled(&events).1,
+            owner_job("length", owner, 12).prompt.len() - 1
+        );
+        assert_eq!(tokens(&events), expected[owner].0);
+        assert_eq!(terminal(&backend, &id), expected[owner].1);
+    }
+    let mut fork = owner_job("adaptive-fork", 0, 12);
+    fork.agent = Some("child".into());
+    let events = drain(engine.submit(fork).unwrap()).await;
+    assert_eq!(
+        scheduled(&events).1,
+        owner_job("length", 0, 12).prompt.len() - 1
+    );
+    assert_eq!(tokens(&events), expected[0].0);
+    assert_eq!(terminal(&backend, "adaptive-fork"), expected[0].1);
+    let mut cancelled = engine
+        .submit(owner_job("adaptive-cancel", 3, 10000))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match cancelled.recv().await {
+                Some(JobEvent::Token(_)) => break,
+                Some(JobEvent::Failed(message)) => panic!("{message}"),
+                None | Some(JobEvent::Finished { .. }) => panic!("finished before cancel"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(cancelled);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.busy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        backend
+            .exchanges
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.request_id == "adaptive-cancel"
+                && matches!(e.command, CppCommand::Cancel)
+                && e.boundary == "done")
+    );
+    assert!(engine.backend_healthy());
+    child.shutdown().await.unwrap();
+    oracle_child.shutdown().await.unwrap();
+}

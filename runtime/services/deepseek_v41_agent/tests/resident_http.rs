@@ -173,6 +173,8 @@ async fn equal_role_capacity() {
     assert_eq!(health["resident"]["capacity"], 128);
     assert_eq!(health["resident"]["slot_count"], 2);
     assert_eq!(health["resident"]["data_events"], 256);
+    assert_eq!(health["resident"]["prefill_scheduling"], "fixed");
+    assert!(health["resident"]["adaptive_prefill"].is_null());
     assert_eq!(health["output_window_policy"], "reserve_full_budget");
     assert_eq!(health["side_window"], Value::Null);
 }
@@ -849,6 +851,8 @@ async fn application_cursor_mode_actual_cpp() {
         .env("MIRAGE_FRONTEND", "deepseek-v4.1")
         .env("SERVER_ADDR", address.to_string())
         .env("MIRAGE_CURSOR_SHUTDOWN_S", "2")
+        .env("MIRAGE_CURSOR_PREFILL_SCHEDULING", "adaptive")
+        .env("MIRAGE_CURSOR_QUANTUM", "4096")
         .env("MIRAGE_BACKEND_STALL_S", "invalid-serial-only")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -884,6 +888,11 @@ async fn application_cursor_mode_actual_cpp() {
     let health: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(health["resident"]["capacity"], 1048576);
     assert_eq!(health["resident"]["slot_count"], 2);
+    assert_eq!(health["resident"]["prefill_scheduling"], "adaptive");
+    assert_eq!(
+        health["resident"]["adaptive_prefill"],
+        serde_json::json!({"min_tokens":256,"bulk_max_tokens":4096,"contended_max_tokens":1024,"target_ms":1500})
+    );
     assert_eq!(health["output_window_policy"], "reserve_full_budget");
     assert!(
         tokio::process::Command::new("kill")

@@ -1,5 +1,9 @@
 //! Sole resident scheduling/cache authority. One pinned transport exchange,
 //! group round-robin dispatch, owner writers and idle-version source leases.
+mod prefill_policy;
+use prefill_policy::PrefillBudgeter;
+pub use prefill_policy::{AdaptivePrefillStatus, PrefillScheduling};
+
 use crate::cursor_protocol::{CursorBatch, CursorBoundary, CursorCommand, CursorObservation};
 use crate::engine::{
     BackendRequest, DIGEST_SEED, EngineConfig, EngineStats, Job, JobEvent, Plan, Rollback,
@@ -20,6 +24,7 @@ pub struct ResidentConfig {
     pub max_active: Option<usize>,
     pub quantum: usize,
     pub prefill_duty_percent: usize,
+    pub prefill_scheduling: PrefillScheduling,
     pub max_prompt_bytes: usize,
     pub queue_timeout: Duration,
     pub request_timeout: Duration,
@@ -32,6 +37,7 @@ impl Default for ResidentConfig {
             max_active: None,
             quantum: 256,
             prefill_duty_percent: 100,
+            prefill_scheduling: PrefillScheduling::Fixed,
             max_prompt_bytes: 64 << 20,
             queue_timeout: Duration::from_secs(900),
             request_timeout: Duration::from_secs(7200),
@@ -90,6 +96,8 @@ pub struct ResidentStatus {
     pub max_prompt_bytes: usize,
     pub quantum: usize,
     pub prefill_duty_percent: usize,
+    pub prefill_scheduling: PrefillScheduling,
+    pub adaptive_prefill: Option<AdaptivePrefillStatus>,
     pub queue_timeout: Duration,
     pub request_timeout: Duration,
     pub cancel_timeout: Duration,
@@ -145,6 +153,10 @@ impl Handle {
             return Err("admission capacity exceeds semaphore limit".into());
         }
         let slots: Vec<_> = (0..count).map(|_| Mirror::new(capacity)).collect();
+        let prefill_budgeter = match config.prefill_scheduling {
+            PrefillScheduling::Fixed => None,
+            PrefillScheduling::Adaptive => Some(PrefillBudgeter::new(config.quantum)?),
+        };
         let status = ResidentStatus {
             namespace: config.namespace.clone(),
             capacity,
@@ -158,6 +170,8 @@ impl Handle {
             max_prompt_bytes: config.max_prompt_bytes,
             quantum: config.quantum,
             prefill_duty_percent: config.prefill_duty_percent,
+            prefill_scheduling: config.prefill_scheduling,
+            adaptive_prefill: prefill_budgeter.as_ref().map(PrefillBudgeter::status),
             queue_timeout: config.queue_timeout,
             request_timeout: config.request_timeout,
             cancel_timeout: config.cancel_timeout,
@@ -190,6 +204,7 @@ impl Handle {
             waiting_groups: VecDeque::new(),
             begins_since_dispatch: 0,
             next_prefill_at: None,
+            prefill_budgeter,
             stats: EngineStats::default(),
             tick: 0,
             unique: 0,
@@ -379,6 +394,18 @@ impl Active {
         }
     }
 }
+// Captured before launch; reply handling never reclassifies launched work.
+#[derive(Clone, Copy)]
+struct DispatchContext {
+    cancelling: bool,
+    input_budget: Option<usize>,
+    prefill: bool,
+    contended: bool,
+    prepared: bool,
+    position: usize,
+    prefill_target: usize,
+    cancelled: bool,
+}
 struct Actor {
     backend: Arc<dyn SessionBackend>,
     engine: EngineConfig,
@@ -397,6 +424,7 @@ struct Actor {
     waiting_groups: VecDeque<Group>,
     begins_since_dispatch: usize,
     next_prefill_at: Option<Instant>,
+    prefill_budgeter: Option<PrefillBudgeter>,
     stats: EngineStats,
     tick: u64,
     unique: u64,
@@ -760,7 +788,7 @@ impl Actor {
                     ),
                 },
             );
-            if self.config.prefill_duty_percent < 100 {
+            if self.independent_prefill_turns() {
                 if let Some((_, ids)) = self.prefill_groups.iter_mut().find(|(g, _)| g == &group) {
                     ids.push_back(id.clone());
                 } else {
@@ -798,15 +826,29 @@ impl Actor {
         self.begins_since_dispatch = 1;
         Some(command)
     }
+    fn independent_prefill_turns(&self) -> bool {
+        self.prefill_budgeter.is_some() || self.config.prefill_duty_percent < 100
+    }
+    fn scalar_runnable(&self) -> bool {
+        self.active.values().any(|a| {
+            a.accepted && a.cancel.is_none() && (!a.prefill_work() || a.cached_first_step())
+        })
+    }
+    fn contended(&self) -> bool {
+        self.scalar_runnable() || !self.pending.is_empty()
+    }
     fn dispatch(&mut self) -> Option<CursorCommand> {
         // Both searches are bounded by the admitted group/request population.
         // Decode and cancellation retain normal round-robin. At a pacing
         // opening only the next independent prefill turn is eligible; scalar
         // work can still precede it by the existing finite normal-turn bound.
-        // At duty100 every request is eligible and the original first
+        // In fixed mode at duty100 every request is eligible and the original first
         // group/request selection is unchanged.
-        let prefill_ready = self.next_prefill_at.is_none_or(|at| at <= Instant::now());
-        let paced = self.config.prefill_duty_percent < 100;
+        let adaptive = self.prefill_budgeter.is_some();
+        let scalar_runnable = self.scalar_runnable();
+        let prefill_ready = self.next_prefill_at.is_none_or(|at| at <= Instant::now())
+            || (adaptive && !scalar_runnable);
+        let paced = self.independent_prefill_turns();
         let prefill_turn = if paced && prefill_ready {
             self.prefill_groups.iter().find_map(|(_, ids)| {
                 ids.iter()
@@ -843,12 +885,19 @@ impl Actor {
                 return Some(CursorCommand::Cancel { request_id: id });
             }
             let cached_first_step = paced && a.cached_first_step();
-            if paced && a.prefill_work() && !cached_first_step {
+            let prefill_work = a.prefill_work() && !cached_first_step;
+            if paced && prefill_work {
                 self.rotate_prefill_turn(&id);
             }
             return Some(CursorCommand::Advance {
                 request_id: id,
-                max_input_tokens: if cached_first_step {
+                max_input_tokens: if let Some(budgeter) = &self.prefill_budgeter {
+                    if prefill_work {
+                        budgeter.budget(self.contended())
+                    } else {
+                        1
+                    }
+                } else if cached_first_step {
                     1
                 } else {
                     self.config.quantum
@@ -1151,6 +1200,75 @@ impl Actor {
         self.publish();
         self.snapshot.lock().unwrap().failure = Some(message);
     }
+    fn dispatch_context(&self, command: &CursorCommand) -> DispatchContext {
+        let a = &self.active[command.request_id()];
+        let input_budget = match command {
+            CursorCommand::Advance {
+                max_input_tokens, ..
+            } => Some(*max_input_tokens),
+            _ => None,
+        };
+        DispatchContext {
+            cancelling: matches!(command, CursorCommand::Cancel { .. }),
+            input_budget,
+            prefill: input_budget.is_some()
+                && a.prefill_work()
+                && !(self.independent_prefill_turns() && a.cached_first_step()),
+            contended: self.contended(),
+            prepared: a.prepared,
+            position: a.authoritative.0,
+            prefill_target: if a.prefilled {
+                a.prompt_len.saturating_add(a.emitted).saturating_sub(1)
+            } else {
+                a.prompt_len
+            },
+            cancelled: a.cancel.is_some() || a.submission.output.cancelled(),
+        }
+    }
+    fn apply_exchange(
+        &mut self,
+        id: &str,
+        batch: CursorBatch,
+        context: DispatchContext,
+        elapsed: Duration,
+    ) -> Result<(), String> {
+        // Borrow facts before apply can release an Active. Only a validated
+        // nonterminal, token-free committed delta can train the estimator.
+        let rows = if self.prefill_budgeter.is_some()
+            && context.prefill
+            && context.contended
+            && context.prepared
+            && !context.cancelled
+            && self
+                .active
+                .get(id)
+                .is_some_and(|a| a.cancel.is_none() && !a.submission.output.cancelled())
+            && !batch.observations.iter().any(|o| {
+                matches!(
+                    o,
+                    CursorObservation::Token(_) | CursorObservation::Prefilled { .. }
+                )
+            }) {
+            match &batch.boundary {
+                CursorBoundary::Yield { position, .. } if *position < context.prefill_target => {
+                    position.checked_sub(context.position).filter(|rows| {
+                        *rows > 0 && *rows <= context.input_budget.unwrap_or(0) && *rows <= 1024
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.apply(id, batch, context.cancelling, context.input_budget)?;
+        if let Some(rows) = rows {
+            self.prefill_budgeter
+                .as_mut()
+                .unwrap()
+                .observe(elapsed, rows)?;
+        }
+        Ok(())
+    }
     async fn run(mut self) {
         let mut failure = self.backend.cursor_backend().unwrap().failure_signal();
         loop {
@@ -1201,18 +1319,8 @@ impl Actor {
                 }
                 continue;
             };
-            let cancelling_operation = matches!(&command, CursorCommand::Cancel { .. });
-            let input_budget = match &command {
-                CursorCommand::Advance {
-                    max_input_tokens, ..
-                } => Some(*max_input_tokens),
-                _ => None,
-            };
             let id = command.request_id().to_string();
-            let a = &self.active[&id];
-            let prefill_work = input_budget.is_some()
-                && a.prefill_work()
-                && !(self.config.prefill_duty_percent < 100 && a.cached_first_step());
+            let context = self.dispatch_context(&command);
             let exchange_started = Instant::now();
             let backend = self.backend.clone();
             let exchange = backend.cursor_backend().unwrap().exchange(command);
@@ -1238,18 +1346,21 @@ impl Actor {
                 return;
             }
             let completed = Instant::now();
-            match result
-                .and_then(|batch| self.apply(&id, batch, cancelling_operation, input_budget))
-            {
+            let elapsed = completed.duration_since(exchange_started);
+            let result = result.and_then(|batch| self.apply_exchange(&id, batch, context, elapsed));
+            match result {
                 Ok(()) => {
                     // Charge once per actual successful prefill exchange, even
                     // if it emitted cached tokens or finished/released its owner.
-                    if prefill_work {
-                        match prefill_ready_at(
-                            completed,
-                            completed.duration_since(exchange_started),
-                            self.config.prefill_duty_percent,
-                        ) {
+                    if context.prefill {
+                        if self.prefill_budgeter.is_some() && !self.scalar_runnable() {
+                            // Uncontended work bypasses the reservation without
+                            // accumulating duty debt for a later scalar arrival.
+                            self.next_prefill_at = None;
+                            continue;
+                        }
+                        match prefill_ready_at(completed, elapsed, self.config.prefill_duty_percent)
+                        {
                             Ok(at) => self.next_prefill_at = at,
                             Err(error) => {
                                 self.fail(error);

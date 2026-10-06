@@ -25,7 +25,8 @@ An explicitly empty namespace is invalid. Omitted settings use these defaults.
 | --- | ---: | --- |
 | `MIRAGE_CURSOR_MAX_ACTIVE` | Unset: negotiated native maximum | Optional positive active-request limit, at most the native maximum |
 | `MIRAGE_CURSOR_NAMESPACE` | `default` | Server-controlled 1..128 UTF-8 bytes |
-| `MIRAGE_CURSOR_QUANTUM` | 256 | Input tokens per advance, at most negotiated 32768 |
+| `MIRAGE_CURSOR_QUANTUM` | 256 | Fixed input budget or adaptive upper bound, at most negotiated 32768 |
+| `MIRAGE_CURSOR_PREFILL_SCHEDULING` | `fixed` | Exact `fixed` or `adaptive`; resident opt-in adaptive budgeting |
 | `MIRAGE_CURSOR_PREFILL_DUTY_PERCENT` | 100 | Operator-set prefill duty, integer 1..100 |
 | `MIRAGE_CURSOR_PROMPT_BYTES` | 67108864 | Aggregate admitted prompt backing bytes |
 | `MIRAGE_CURSOR_READY_S` | 300 | Transport handshake timeout |
@@ -40,7 +41,7 @@ operation timeout. These are failure bounds, not latency promises. The legacy
 `MIRAGE_BACKEND_STALL_WARN_S`/`MIRAGE_BACKEND_STALL_S` watcher runs only in
 serial mode. Resident queue waiting is not backend silence.
 
-At the default duty 100, dispatch has no pacing wait. A lower duty inserts a
+In fixed mode, at the default duty 100, dispatch has no pacing wait. A lower duty inserts a
 service-owned gap after each successful complete prefill Advance, including
 the final prefill exchange: an exchange lasting `T` waits another
 `T * (100-duty) / duty` before the next prefill Advance. At duty 50, a 100 ms
@@ -60,6 +61,34 @@ controls sustained prefill scheduling; it does not sense temperature, guarantee
 thermal safety or establish a measured speedup. Scalar decode can still heat
 the device. It changes no slot capacity, native transport or model arithmetic.
 Serial mode ignores this setting.
+
+`MIRAGE_CURSOR_PREFILL_SCHEDULING=adaptive` opts into adaptive scheduling.
+Only exact `fixed` and `adaptive` are accepted: empty, whitespace, case variants
+and unknown values fail resident startup. Serial mode ignores this setting.
+Fixed remains the default, with quantum 256 and duty 100 unchanged.
+
+Adaptive uses bulk advances of at most `min(quantum, 4096)` when no scalar work
+or pending arrivals exist. Accepted decode-ready requests and cached-first
+probes count as scalar demand; pending arrivals also request smaller advances.
+Contended advances use a 1500 ms target and a conservative elapsed-time per
+committed-input-row estimate, seeded at 3 ms per row. Budgets round down to
+multiples of 256, with minimum `min(quantum, 256)` and maximum
+`min(quantum, 1024)`. A quantum below 256 is used unchanged. Scalar decode and
+cached-first probes always receive budget 1. Only validated, prepared,
+nonterminal, token-free contended prefill deltas train the estimate; bulk,
+preparation, final, cancellation, replay decreases and invalid replies do not.
+
+In adaptive mode duty is a reservation for runnable scalar work. With only
+prefill runnable, the scheduler bypasses the gap without accumulating debt;
+pending arrivals alone do not close the gate. Prefill turns remain independent
+at duty 100, while scalar, cancellation and admission retain bounded normal
+rotations. One launched exchange stays pinned until its reply; arrivals and
+cancellation never preempt it. Increased utilization can increase heat, and
+1500 ms is a target with no hard latency guarantee. Smaller chunks can require
+extra expert reads. Adaptive changes no per-conversation 1,048,576-position
+capacity, active limit, native allocation or protocol. CPU tests establish
+scheduling/output correctness, with no measured speed claim before the matched
+actual-model comparison.
 
 `MIRAGE_CURSOR_MAX_ACTIVE` limits simultaneous native requests independently
 of allocated histories. Unset preserves the negotiated native maximum. An
@@ -214,7 +243,9 @@ which must not be fed or emitted twice.
 `GET /healthz` includes `resident` with namespace, actual capacity/slot count,
 effective `active_limit`, active/queued/cancelling counts, admission and
 retained-prompt limits, quantum,
-`prefill_duty_percent`, deadlines and mailbox limits. `output_window_policy=reserve_full_budget` and
+`prefill_duty_percent`, `prefill_scheduling`, deadlines and mailbox limits.
+`adaptive_prefill` is null in fixed mode; adaptive mode reports effective
+`min_tokens`, `bulk_max_tokens`, `contended_max_tokens` and `target_ms`. `output_window_policy=reserve_full_budget` and
 `side_window=null` describe resident admission. `resident=null` and
 `output_window_policy=legacy` describe serial. These report configuration and
 current bookkeeping; they are not measured capacity or throughput qualification.

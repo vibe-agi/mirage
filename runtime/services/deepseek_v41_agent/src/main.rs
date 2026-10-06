@@ -271,6 +271,32 @@ mod tests {
         assert_eq!(resident.max_active, None);
         assert_eq!(resident.quantum, 256);
         assert_eq!(resident.prefill_duty_percent, 100);
+        use mirage_model_server::resident_scheduler::PrefillScheduling;
+        assert_eq!(resident.prefill_scheduling, PrefillScheduling::Fixed);
+        for value in ["", " ", "Adaptive", "adaptive ", "unknown"] {
+            assert!(
+                parse(&[
+                    ("MIRAGE_CURSOR_BACKEND", "1"),
+                    ("MIRAGE_CURSOR_PREFILL_SCHEDULING", value)
+                ])
+                .is_err()
+            );
+            assert!(matches!(
+                parse(&[("MIRAGE_CURSOR_PREFILL_SCHEDULING", value)]).unwrap(),
+                CursorModeConfig::Serial
+            ));
+        }
+        let CursorModeConfig::Resident {
+            resident: adaptive, ..
+        } = parse(&[
+            ("MIRAGE_CURSOR_BACKEND", "1"),
+            ("MIRAGE_CURSOR_PREFILL_SCHEDULING", "adaptive"),
+        ])
+        .unwrap()
+        else {
+            panic!("resident")
+        };
+        assert_eq!(adaptive.prefill_scheduling, PrefillScheduling::Adaptive);
         assert_eq!(resident.max_prompt_bytes, 64 << 20);
         assert_eq!(transport.ready_timeout, Duration::from_secs(300));
         assert_eq!(transport.operation_timeout, Duration::from_secs(120));

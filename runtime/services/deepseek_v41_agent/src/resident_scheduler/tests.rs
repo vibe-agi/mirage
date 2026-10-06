@@ -1,4 +1,5 @@
 mod active_limit;
+mod adaptive_prefill;
 
 use super::*;
 use crate::cursor_backend::CursorBackend;
@@ -191,9 +192,17 @@ impl Harness {
     }
 }
 fn fixture(slots: usize, queue: usize, config: ResidentConfig) -> (Arc<Engine>, Harness) {
+    fixture_capacity(slots, queue, 32768, config)
+}
+fn fixture_capacity(
+    slots: usize,
+    queue: usize,
+    capacity: usize,
+    config: ResidentConfig,
+) -> (Arc<Engine>, Harness) {
     let capabilities = parse_ready(&serde_json::to_vec(&serde_json::json!({
         "schema_version":3,"event":"backend_ready","capabilities":{
-            "model":"controlled","vocab_size":10000,"slots":vec![serde_json::json!({"max_positions":32768});slots],
+            "model":"controlled","vocab_size":10000,"slots":vec![serde_json::json!({"max_positions":capacity});slots],
             "rollback":"exact","prefill_chunk":1,"sampling":true,"rollback_points":true,"fork":true,
             "cursor_protocol":1,"max_active":slots,"max_advance_tokens":32768,
             "command_bytes":16777216,"event_bytes":65536,"event_count":8
@@ -1860,6 +1869,7 @@ async fn duty_cached_probe_validates_actual_budget() {
         waiting_groups: VecDeque::new(),
         begins_since_dispatch: 0,
         next_prefill_at: None,
+        prefill_budgeter: None,
         stats: EngineStats::default(),
         tick: 0,
         unique: 0,
@@ -2475,6 +2485,7 @@ async fn duty_expiry_between_dispatch_and_idle_wait_retries_without_notify() {
         waiting_groups: VecDeque::new(),
         begins_since_dispatch: 0,
         next_prefill_at: None,
+        prefill_budgeter: None,
         stats: EngineStats::default(),
         tick: 0,
         unique: 0,
