@@ -96,13 +96,17 @@ Set these native settings explicitly on each rank for the candidate profile:
 ```sh
 export MIRAGE_V41_SIDE_SLOTS=0
 export MIRAGE_V41_AUX_POSITIONS=0
-export MIRAGE_V41_SIDE_FORKS=0
+export MIRAGE_V41_SIDE_FORKS=1
 export MIRAGE_V41_SPECULATE=0
 export MIRAGE_V41_LOOKAHEAD=0
 export MIRAGE_V41_PREFILL_LOOKAHEAD=0
 export MIRAGE_V41_CHECKPOINTS=8
 export MIRAGE_V41_AUX_CHECKPOINTS=4
 ```
+
+`SIDE_SLOTS=0` and `AUX_POSITIONS=0` disable parked side histories.
+`SIDE_FORKS=1` preserves the measured baseline's shared-expert overlap; it
+is a separate control and does not allocate parked side histories.
 
 The bank budget pays for full persistent histories, shared lane scratch, two
 padded node workspaces, native metadata and physical alignment. Checkpoints
