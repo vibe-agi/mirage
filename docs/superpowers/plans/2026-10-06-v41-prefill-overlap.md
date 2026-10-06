@@ -36,7 +36,7 @@
 - [x] **Step 3:** Adapt approved helpers and pure analyzers only as needed. Apply the spec's coldmedian/mixed/individual/fairness rules, removing the old10%-bytes and universal5%-mixed-improvement criteria. Run focused tests GREEN, compile changedhelpers, inspect scoped operationaldiff; no unrelated suite reruns.
 - [x] **Step 4:** Freeze allreviewfile/fixture hashes and safe stagingarchive, write exact Rootcommands, self-review and report. Independent taskreview precedes Rootapprovals/staging; sourcepreparationPASS cannot stand for actualrunPASS. Commit planprogress.
 
-Task1 source preparation complete: focused RED/GREEN29 tests, changed-helper compile and offline81-review-input/55-regular-member staging checks recorded in `/home/developer/.cache/mirage-ops/v41-prefill-overlap-20261006`. This is preparation only; independent review, Root approvals and all actual remote measurements remain pending.
+Task1 source preparation complete: focused RED/GREEN29 tests, changed-helper compile and offline81-review-input/55-regular-member staging checks recorded in `/home/developer/.cache/mirage-ops/v41-prefill-overlap-20261006`. Independent review passed C0/I0/M0 with spec compliance and task quality approved. Root froze two82-pin approvals binding manifest `1213da70f9f885f1808ff230e513bb43324aba497f1b8a8a19d8dd2af374a5fc`; all seven actual-run/reporting checks remain explicit Task2 obligations, not hardware qualification. Actual remote measurements are next.
 
 
 ### Task 2: Run the finite comparison and publish its measured disposition
