@@ -257,6 +257,17 @@ usability. Active generation, queued HTTP requests and allocated histories
 are separate counts; the current native capability permits 1/2/4 slots.
 Public latency includes admission, preprocessing and queued waiting before
 native Begin: lowering the active limit can increase time to first content and
-completion even when native per-request speed improves. No active-limit default
-or optimum has been established by measurements; unset compatibility behavior
-is retained until the hardware comparison supports a recommendation.
+completion even when native per-request speed improves.
+
+The [2026-10-06 active-limit comparison](../reports/2026-10-06-v41-concurrency-balance.md)
+retains active4 for the tested drowzeys model/profile with four allocated 1M
+histories, overlap0, threshold3072, quantum4096 and duty50. In the fixed
+4/1/3/2 screen, only active4 passes all 28 individual latency/phase elapsed
+bounds; active1/2/3 fail 6/3/1. Lower caps can improve descriptive aggregate
+rates while delaying cached short requests' first content by about 10–27s.
+Native occupancy reaches the configured 1/2/3/4 caps without changing the
+allocated history bank. Confirmation is NOTRUN by the selection rule.
+This finite lower-range choice does not establish the global optimum,
+native5..8 capacity, filled1M quality, long stability or actual-client overlap
+qualification. The generic unset behavior and official-model public deployment
+default remain unchanged; complete runtime qualification remains OPEN.
