@@ -193,8 +193,8 @@ def deepseek_v41_memory_budget(
         or side_positions <= 0
     ):
         raise MirageError("DeepSeek Rule H side slots are malformed")
-    if type(resident_states) is not int or resident_states not in (0, 1, 2, 4):
-        raise MirageError("DeepSeek Rule H resident states must be 0, 1, 2 or 4")
+    if type(resident_states) is not int or not 0 <= resident_states <= 8:
+        raise MirageError("DeepSeek Rule H resident states must be an integer from 0 through 8")
     if resident_states and side_slots != 0:
         raise MirageError("DeepSeek Rule H resident states require explicit side_slots=0")
     side_positions = min(side_positions, validation.max_positions)

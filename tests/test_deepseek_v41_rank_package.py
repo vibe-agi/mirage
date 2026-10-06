@@ -449,12 +449,17 @@ class DeepseekV41RankPackageTest(unittest.TestCase):
                              self._budget(rank, plan, resident_states=0))
 
     def test_resident_bank_budget_admits_only_explicit_supported_options(self):
-        for options in ({"resident_states": -1}, {"resident_states": 3},
-                        {"resident_states": True}, {"resident_states": 2.0},
-                        {"resident_states": 2},
-                        {"resident_states": 2, "side_slots": 1}):
-            with self.subTest(options=options), self.assertRaises(MirageError):
-                self._budget(0, self.plans[0], **options)
+        for value in (-1, 9, True, False, 0.0, 2.0):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                MirageError, "resident states"
+            ):
+                self._budget(0, self.plans[0], resident_states=value, side_slots=0)
+        for count in range(1, 9):
+            for side in ({}, {"side_slots": 1}):
+                with self.subTest(count=count, side=side), self.assertRaisesRegex(
+                    MirageError, "explicit side_slots=0"
+                ):
+                    self._budget(0, self.plans[0], resident_states=count, **side)
         for positions in (1, 131_072, 2_097_152):
             # Still validate the value; it has no effect on resident bank terms.
             budget = self._budget(0, self.plans[0], resident_states=2,
@@ -469,19 +474,36 @@ class DeepseekV41RankPackageTest(unittest.TestCase):
         for positions in (524_288, 1_048_576):
             for rank, plan in enumerate(_plans(self.contract, positions)):
                 legacy = {t["name"]: t for t in self._budget(rank, plan)["terms"]}
-                for count in (1, 2, 4):
+                for count in range(1, 9):
                     with self.subTest(positions=positions, rank=rank, count=count):
                         budget = self._budget(rank, plan, resident_states=count, side_slots=0)
                         terms = {t["name"]: t for t in budget["terms"]}
                         self.assertNotIn("plan_buffers_main_slot", terms)
                         self.assertNotIn("plan_node_workspace", terms)
-                        persistent = {
-                            b["buffer_id"] for b in plan["buffers"]
-                            if b["storage"] == "session-state" and
-                            not b["buffer_id"].endswith((".index_topk", ".candidates"))
-                        }
-                        buffers = sum((b["bytes"] + b["alignment"] - 1) *
-                                      (count if b["buffer_id"] in persistent else 1) for b in plan["buffers"])
+                        # Independently name the shared lane scratch used by
+                        # resident_config; every other state owns a full history.
+                        lane_scratch = {
+                            f"state.layer.{layer}.index_topk"
+                            for layer in (2, 8, 14, 20, 24, 28, 32, 36)
+                        } | {"state.layer.20.candidates"}
+                        persistent = [
+                            b for b in plan["buffers"]
+                            if b["storage"] == "session-state"
+                            and b["buffer_id"] not in lane_scratch
+                        ]
+                        shared = [b for b in plan["buffers"] if b not in persistent]
+                        self.assertEqual(
+                            {b["buffer_id"] for b in shared if b["storage"] == "session-state"},
+                            lane_scratch,
+                        )
+                        self.assertEqual(
+                            sum(b["bytes"] for b in persistent),
+                            5_267_456 + 3_208 * positions,
+                        )
+                        buffers = (
+                            count * sum(b["bytes"] + b["alignment"] - 1 for b in persistent)
+                            + sum(b["bytes"] + b["alignment"] - 1 for b in shared)
+                        )
                         workspace = max(n["workspace_bytes"] for n in plan["nodes"])
                         workspace_alignment = max(n["workspace_alignment"] for n in plan["nodes"])
                         payload = buffers + 2 * (workspace + workspace_alignment - 1) + 16 * 1024**2
@@ -498,6 +520,52 @@ class DeepseekV41RankPackageTest(unittest.TestCase):
                         replaced = {"plan_buffers_main_slot", "plan_node_workspace", "aux_slot_state", "swap_scratch", "checkpoints"}
                         self.assertEqual({k: v for k, v in legacy.items() if k not in replaced},
                                          {k: v for k, v in terms.items() if k not in replaced | {"runtime_state_bank", "runtime_state_bank_alignment"}})
+
+    def test_resident_bank_rule_h_reduces_expert_slots_and_admits_loader_ceiling(self):
+        for positions in (524_288, 1_048_576):
+            for rank, plan in enumerate(_plans(self.contract, positions)):
+                previous = None
+                for count in range(1, 9):
+                    with self.subTest(positions=positions, rank=rank, count=count):
+                        budget = self._budget(rank, plan, resident_states=count, side_slots=0)
+                        result = derive_rule_h(budget, mem_total_bytes=DESIGN_MEM_TOTAL)
+                        terms = result["terms"]
+                        steady = sum(t["bytes"] for t in terms if t["steady_state"])
+                        outside = sum(t["bytes"] for t in terms
+                                      if t["steady_state"] and not t["loader_ledger"])
+                        loader = steady - outside + result["expert_arena_bytes"]
+                        self.assertEqual(result["fixed_steady_state_bytes"], steady)
+                        self.assertEqual(result["stream_slots"], 192)
+                        self.assertEqual(result["expert_arena_bytes"], result["expert_slots"] * SLOT_BYTES)
+                        self.assertGreaterEqual(result["expert_slots"], budget["minimum_slots"])
+                        self.assertGreaterEqual(result["headroom_bytes"], 0)
+                        self.assertLess(result["headroom_bytes"], SLOT_BYTES)
+                        self.assertEqual(
+                            loader + result["headroom_bytes"], result["cuda_uma_ceiling_bytes"]
+                        )
+                        self.assertEqual(
+                            result["cuda_uma_ceiling_bytes"] + outside
+                            + result["os_floor_bytes"] + result["external_baseline_bytes"],
+                            DESIGN_MEM_TOTAL,
+                        )
+                        self.assertLessEqual(result["cuda_uma_ceiling_bytes"] + OS_FLOOR_BYTES,
+                                             DESIGN_MEM_TOTAL)
+                        if previous is not None:
+                            self.assertGreater(steady, previous["fixed_steady_state_bytes"])
+                            self.assertLess(result["expert_slots"], previous["expert_slots"])
+                            self.assertLess(result["cuda_uma_ceiling_bytes"],
+                                            previous["cuda_uma_ceiling_bytes"])
+                        previous = result
+                        minimum_mem = (OS_FLOOR_BYTES + result["external_baseline_bytes"]
+                                       + steady + budget["minimum_slots"] * SLOT_BYTES)
+                        minimum = derive_rule_h(budget, mem_total_bytes=minimum_mem)
+                        self.assertEqual(minimum["expert_slots"], budget["minimum_slots"])
+                        self.assertEqual(minimum["headroom_bytes"], 0)
+                        with self.assertRaisesRegex(MirageError, "declared floor"):
+                            derive_rule_h(budget, mem_total_bytes=minimum_mem - 1)
+                        with self.assertRaisesRegex(MirageError, "cannot hold the fixed terms"):
+                            derive_rule_h(budget, mem_total_bytes=minimum_mem
+                                          - budget["minimum_slots"] * SLOT_BYTES)
 
     def test_resident_bank_budget_refuses_unclassified_session_state(self):
         plan = copy.deepcopy(self.plans[0])

@@ -68,8 +68,81 @@ fails resident startup; values are never clamped. Serial mode ignores it.
 Cancelling requests consume the limit until native acknowledgement or transport
 teardown. All allocated slots and idle histories remain available for reuse and
 fork, including slots whose index exceeds the active limit. The current native
-capability supports one, two or four histories; this setting does not allocate
-more histories or change the memory package.
+capability supports every integer from one through eight histories. This
+setting does not allocate histories or regenerate a memory budget.
+
+### Matched resident-bank profiles
+
+`MIRAGE_V41_RESIDENT_STATES` selects the native allocation on **both** TP2
+ranks. Unset or canonical `0` disables resident mode; canonical single digits
+`1` through `8` opt in to that many full histories. Empty text, signs,
+whitespace, leading zeros and values outside `0..8` fail startup. There is no
+automatic default increase. The Python `deepseek_v41_memory_budget` API accepts
+strict integer `resident_states=0..8`, with positive counts requiring explicit
+`side_slots=0`; booleans and floats are rejected.
+
+For each candidate, retain 1,048,576 positions **per state**, physical
+`max_sessions=1`, and native cursor maximum equal to the allocated bank count.
+Keep `MIRAGE_CURSOR_MAX_ACTIVE` within that advertised capability; changing the
+active limit alone leaves the allocation unchanged. The eight-bank bound belongs
+to this serving/protocol profile; the generic ModelRuntime allocator remains
+dynamic. Before loading a new count, both ranks and the frontend must use newly
+verified compatible builds. Regenerate the rank-local memory budgets and
+activations for that count and restart both ranks and the frontend together.
+An old four-bank budget cannot authorize a larger bank.
+
+Set these native settings explicitly on each rank for the candidate profile:
+
+```sh
+export MIRAGE_V41_SIDE_SLOTS=0
+export MIRAGE_V41_AUX_POSITIONS=0
+export MIRAGE_V41_SIDE_FORKS=0
+export MIRAGE_V41_SPECULATE=0
+export MIRAGE_V41_LOOKAHEAD=0
+export MIRAGE_V41_PREFILL_LOOKAHEAD=0
+export MIRAGE_V41_CHECKPOINTS=8
+export MIRAGE_V41_AUX_CHECKPOINTS=4
+```
+
+The bank budget pays for full persistent histories, shared lane scratch, two
+padded node workspaces, native metadata and physical alignment. Checkpoints
+cost `8 + 4 * (N - 1)` copies of the window rings and compressor tails. Parked
+side prefixes and swap scratch remain zero. The host floor stays 8 GiB.
+
+Prepare a separate deployment profile over the verified package for **each
+rank**, using the existing public APIs:
+
+1. Read the actual rank Plan, verified package root/Plan SHA-256 hashes,
+   resident pack bytes, expert block count and arena slot bytes. Call
+   `deepseek_v41_memory_budget` with those facts, the rank, `resident_states=N`
+   and `side_slots=0`. Call `derive_rule_h(budget, mem_total_bytes=host_mem_total)`
+   with that rank host's actual `MemTotal` in bytes. Fail if the fixed terms or
+   minimum expert cache do not fit; retain the 8 GiB floor and 192 stream slots.
+2. Set cache slots to
+   `min(derived["expert_slots"], accepted_four_bank_cache_slots_for_this_rank)`.
+   Read the accepted cache size from the frozen four-bank activation; do not
+   hardcode projected slot counts. Reject any result below the declared cache
+   minimum, and clamp `prewarm_blocks` to at most the selected cache slots.
+3. Write a new activation with `expert_pools[0].slots` equal to the selected
+   cache, `stream_slots=192`, `io.queue_depth=cache_slots + stream_slots`, and
+   `limits.cuda_uma_ceiling_bytes=derived["cuda_uma_ceiling_bytes"]`. Keep the
+   1M positions, one physical session, package identity, mounts, binding and
+   prewarm profile consistent. Clamp any demand-slot setting to the cache
+   bound as required by activation validation.
+4. Validate the complete activation, package and local binding before use,
+   including all content hashes, rank joins, prewarm/demand bounds, queue
+   depth and loader ceiling. Freeze the new profile and its matching source
+   and build identities only after independent review. Preserve the original
+   overlay publication and its four-state construction contract unchanged;
+   deployment profiles are separate artifacts, not replacement publications.
+
+The matched hardware candidate retains the selected drowzeys overlay,
+`MIRAGE_V41_PREFILL_OVERLAP=0`, prefetch threshold 3072, cursor quantum 4096,
+duty 50%, native workspace 32768 and stream 192. These settings and CPU Rule H
+checks do not prove actual allocation, compatible build identity, model output
+equivalence, filled-1M quality, sustained memory/thermal safety, finite
+performance or actual-client overlap. Those require separate controller-owned
+evidence. The public official-model deployment default remains unchanged.
 
 `MIRAGE_QUEUE_DEPTH` defaults to 16: admission count is effective active limit
 plus that queue depth (checked for overflow), reserved before polling a
@@ -254,7 +327,8 @@ runtime qualification remains OPEN. This does not select final concurrency:
 eight is an exploration ceiling, with selection based on measured aggregate
 and per-request speed, reuse/replay, queueing, stability and actual-client
 usability. Active generation, queued HTTP requests and allocated histories
-are separate counts; the current native capability permits 1/2/4 slots.
+are separate counts; the current native capability permits 1..8 slots.
+The cited comparison used four allocated histories.
 Public latency includes admission, preprocessing and queued waiting before
 native Begin: lowering the active limit can increase time to first content and
 completion even when native per-request speed improves.
