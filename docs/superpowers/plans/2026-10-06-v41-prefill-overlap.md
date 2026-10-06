@@ -31,10 +31,13 @@
 
 **Interfaces:** Consume acceptedbuild2, prior stoppedA2receipt plus Root's fresh exact-owned-pair/paused-guard observation, immutable corpus and approved parser/lifecycle contracts. Produce bound recipes/files, executable command sequence and offline receipts for fresh cases http4-overlap-{a-ref,b-ref,a1,b1,b2,a2,a-off,b-off}, ports19181–19188, remote root `/home/null/mirage-prefill-overlap-20261006`. analyzer --reference, --case CASE, defaultABBA and --include-off retain per-case prerequisite checks and exclusive receipts; decisions name retained0, conditionalOFF or adopted1 explicitly.
 
-- [ ] **Step 1:** Reuse and hash the exact corpus/reference bodies and accepted runtime/model identity; map fresh roots/cases/ports/epochs and independently observed stop prerequisite. Do not rerun unchanged token preparation or mutate previous evidence.
-- [ ] **Step 2:** Add focused RED tests for either-rank wrongoverlap/fixedthreshold, corpus/cache change, missing terminal/metricclosure, output/EOS mismatch, fastcold with individual/fairnessregression, and bytesunchanged versus latencybased decision. Preserve existing predecessor/A1/conditionalOFF acceptance coverage. Run `python3 -m unittest -v test-prefill-overlap.py` and record expected failures.
-- [ ] **Step 3:** Adapt approved helpers and pure analyzers only as needed. Apply the spec's coldmedian/mixed/individual/fairness rules, removing the old10%-bytes and universal5%-mixed-improvement criteria. Run focused tests GREEN, compile changedhelpers, inspect scoped operationaldiff; no unrelated suite reruns.
-- [ ] **Step 4:** Freeze allreviewfile/fixture hashes and safe stagingarchive, write exact Rootcommands, self-review and report. Independent taskreview precedes Rootapprovals/staging; sourcepreparationPASS cannot stand for actualrunPASS. Commit planprogress.
+- [x] **Step 1:** Reuse and hash the exact corpus/reference bodies and accepted runtime/model identity; map fresh roots/cases/ports/epochs and independently observed stop prerequisite. Do not rerun unchanged token preparation or mutate previous evidence.
+- [x] **Step 2:** Add focused RED tests for either-rank wrongoverlap/fixedthreshold, corpus/cache change, missing terminal/metricclosure, output/EOS mismatch, fastcold with individual/fairnessregression, and bytesunchanged versus latencybased decision. Preserve existing predecessor/A1/conditionalOFF acceptance coverage. Run `python3 -m unittest -v test-prefill-overlap.py` and record expected failures.
+- [x] **Step 3:** Adapt approved helpers and pure analyzers only as needed. Apply the spec's coldmedian/mixed/individual/fairness rules, removing the old10%-bytes and universal5%-mixed-improvement criteria. Run focused tests GREEN, compile changedhelpers, inspect scoped operationaldiff; no unrelated suite reruns.
+- [x] **Step 4:** Freeze allreviewfile/fixture hashes and safe stagingarchive, write exact Rootcommands, self-review and report. Independent taskreview precedes Rootapprovals/staging; sourcepreparationPASS cannot stand for actualrunPASS. Commit planprogress.
+
+Task1 source preparation complete: focused RED/GREEN29 tests, changed-helper compile and offline81-review-input/55-regular-member staging checks recorded in `/home/developer/.cache/mirage-ops/v41-prefill-overlap-20261006`. This is preparation only; independent review, Root approvals and all actual remote measurements remain pending.
+
 
 ### Task 2: Run the finite comparison and publish its measured disposition
 
