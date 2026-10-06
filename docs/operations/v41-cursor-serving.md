@@ -23,6 +23,7 @@ An explicitly empty namespace is invalid. Omitted settings use these defaults.
 
 | Setting | Default | Meaning |
 | --- | ---: | --- |
+| `MIRAGE_CURSOR_MAX_ACTIVE` | Unset: negotiated native maximum | Optional positive active-request limit, at most the native maximum |
 | `MIRAGE_CURSOR_NAMESPACE` | `default` | Server-controlled 1..128 UTF-8 bytes |
 | `MIRAGE_CURSOR_QUANTUM` | 256 | Input tokens per advance, at most negotiated 32768 |
 | `MIRAGE_CURSOR_PREFILL_DUTY_PERCENT` | 100 | Operator-set prefill duty, integer 1..100 |
@@ -60,8 +61,19 @@ thermal safety or establish a measured speedup. Scalar decode can still heat
 the device. It changes no slot capacity, native transport or model arithmetic.
 Serial mode ignores this setting.
 
-`MIRAGE_QUEUE_DEPTH` defaults to 16: admission count is actual slot count plus
-that queue depth, reserved before polling a generation body or tokenization.
+`MIRAGE_CURSOR_MAX_ACTIVE` limits simultaneous native requests independently
+of allocated histories. Unset preserves the negotiated native maximum. An
+explicit empty, zero, negative, malformed, overflowing or above-native value
+fails resident startup; values are never clamped. Serial mode ignores it.
+Cancelling requests consume the limit until native acknowledgement or transport
+teardown. All allocated slots and idle histories remain available for reuse and
+fork, including slots whose index exceeds the active limit. The current native
+capability supports one, two or four histories; this setting does not allocate
+more histories or change the memory package.
+
+`MIRAGE_QUEUE_DEPTH` defaults to 16: admission count is effective active limit
+plus that queue depth (checked for overflow), reserved before polling a
+generation body or tokenization.
 Detached body/tokenizer work retains its permits until it exits. The existing
 `MIRAGE_PREPROCESS_MAX_BYTES` (67108864) and `MIRAGE_PREPROCESS_CONCURRENCY` (1)
 bound preprocessing separately from retained resident prompts.
@@ -117,7 +129,8 @@ can remain pending: a max-token terminal commits all but the last output,
 which must not be fed or emitted twice.
 
 `GET /healthz` includes `resident` with namespace, actual capacity/slot count,
-active/queued/cancelling counts, admission and retained-prompt limits, quantum,
+effective `active_limit`, active/queued/cancelling counts, admission and
+retained-prompt limits, quantum,
 `prefill_duty_percent`, deadlines and mailbox limits. `output_window_policy=reserve_full_budget` and
 `side_window=null` describe resident admission. `resident=null` and
 `output_window_policy=legacy` describe serial. These report configuration and
@@ -242,3 +255,8 @@ eight is an exploration ceiling, with selection based on measured aggregate
 and per-request speed, reuse/replay, queueing, stability and actual-client
 usability. Active generation, queued HTTP requests and allocated histories
 are separate counts; the current native capability permits 1/2/4 slots.
+Public latency includes admission, preprocessing and queued waiting before
+native Begin: lowering the active limit can increase time to first content and
+completion even when native per-request speed improves. No active-limit default
+or optimum has been established by measurements; unset compatibility behavior
+is retained until the hardware comparison supports a recommendation.

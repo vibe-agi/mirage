@@ -268,6 +268,7 @@ mod tests {
             panic!("explicit resident mode")
         };
         assert_eq!(resident.namespace, "default");
+        assert_eq!(resident.max_active, None);
         assert_eq!(resident.quantum, 256);
         assert_eq!(resident.prefill_duty_percent, 100);
         assert_eq!(resident.max_prompt_bytes, 64 << 20);
@@ -280,6 +281,7 @@ mod tests {
         assert!(parse(&[("MIRAGE_CURSOR_BACKEND", "yes")]).is_err());
         for name in [
             "MIRAGE_CURSOR_QUANTUM",
+            "MIRAGE_CURSOR_MAX_ACTIVE",
             "MIRAGE_CURSOR_PREFILL_DUTY_PERCENT",
             "MIRAGE_CURSOR_PROMPT_BYTES",
             "MIRAGE_CURSOR_READY_S",
@@ -289,7 +291,7 @@ mod tests {
             "MIRAGE_CURSOR_REQUEST_S",
             "MIRAGE_CURSOR_CANCEL_S",
         ] {
-            for value in ["0", "-1", "bad", "18446744073709551616"] {
+            for value in ["", "0", "-1", "bad", "18446744073709551616"] {
                 assert!(
                     parse(&[("MIRAGE_CURSOR_BACKEND", "1"), (name, value)]).is_err(),
                     "{name}={value}"
@@ -334,6 +336,22 @@ mod tests {
             parse(&[("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", "bad")]).unwrap(),
             CursorModeConfig::Serial
         ));
+        for value in ["1", "2", "3", "4"] {
+            let CursorModeConfig::Resident { resident, .. } = parse(&[
+                ("MIRAGE_CURSOR_BACKEND", "1"),
+                ("MIRAGE_CURSOR_MAX_ACTIVE", value),
+            ])
+            .unwrap() else {
+                panic!("resident mode")
+            };
+            assert_eq!(resident.max_active, Some(value.parse().unwrap()));
+        }
+        for value in ["", "0", "-1", "bad", "18446744073709551616"] {
+            assert!(matches!(
+                parse(&[("MIRAGE_CURSOR_MAX_ACTIVE", value)]).unwrap(),
+                CursorModeConfig::Serial
+            ));
+        }
         let valid = parse(&[
             ("MIRAGE_CURSOR_BACKEND", "1"),
             ("MIRAGE_CURSOR_QUANTUM", "32768"),
@@ -372,7 +390,8 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            let status = status.expect("runtime drop waited for live blocking work; child killed/reaped");
+            let status =
+                status.expect("runtime drop waited for live blocking work; child killed/reaped");
             assert_eq!(status.code(), Some(if outcome == "ok" { 0 } else { 17 }));
         }
     }

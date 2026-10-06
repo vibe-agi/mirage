@@ -17,6 +17,7 @@ use tokio::time::Instant;
 #[derive(Clone, Debug)]
 pub struct ResidentConfig {
     pub namespace: String,
+    pub max_active: Option<usize>,
     pub quantum: usize,
     pub prefill_duty_percent: usize,
     pub max_prompt_bytes: usize,
@@ -28,6 +29,7 @@ impl Default for ResidentConfig {
     fn default() -> Self {
         Self {
             namespace: "default".into(),
+            max_active: None,
             quantum: 256,
             prefill_duty_percent: 100,
             max_prompt_bytes: 64 << 20,
@@ -38,11 +40,22 @@ impl Default for ResidentConfig {
     }
 }
 impl ResidentConfig {
-    fn validate(&self, backend: &dyn SessionBackend) -> Result<(), String> {
+    pub(crate) fn resolve_active_limit(&self, native_max_active: usize) -> Result<usize, String> {
+        let limit = self.max_active.unwrap_or(native_max_active);
+        if limit == 0 || limit > native_max_active {
+            return Err(format!(
+                "resident max_active must be 1..={native_max_active}"
+            ));
+        }
+        Ok(limit)
+    }
+
+    fn validate(&self, backend: &dyn SessionBackend) -> Result<usize, String> {
         let cursor = backend
             .cursor_backend()
             .ok_or("resident mode requires negotiated cursor backend")?;
         let caps = cursor.capabilities();
+        let active_limit = self.resolve_active_limit(caps.max_active)?;
         if Instant::now().checked_add(self.request_timeout).is_none()
             || Instant::now().checked_add(self.cancel_timeout).is_none()
             || self.namespace.is_empty()
@@ -60,7 +73,7 @@ impl ResidentConfig {
         {
             return Err("invalid resident bounds, capacities or deadlines".into());
         }
-        Ok(())
+        Ok(active_limit)
     }
 }
 #[derive(Clone, Debug, Serialize)]
@@ -68,6 +81,7 @@ pub struct ResidentStatus {
     pub namespace: String,
     pub capacity: usize,
     pub slot_count: usize,
+    pub active_limit: usize,
     pub active: usize,
     pub queued: usize,
     pub cancelling: usize,
@@ -119,12 +133,12 @@ impl Handle {
         engine: EngineConfig,
         config: ResidentConfig,
     ) -> Result<Self, String> {
-        config.validate(backend.as_ref())?;
+        let active_limit = config.validate(backend.as_ref())?;
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| "resident scheduler requires a Tokio runtime")?;
         let capacity = backend.info().slots[0];
         let count = backend.info().slots.len();
-        let admission = count
+        let admission = active_limit
             .checked_add(engine.max_queue)
             .ok_or("admission capacity overflow")?;
         if admission > tokio::sync::Semaphore::MAX_PERMITS {
@@ -135,6 +149,7 @@ impl Handle {
             namespace: config.namespace.clone(),
             capacity,
             slot_count: count,
+            active_limit,
             active: 0,
             queued: 0,
             cancelling: 0,
@@ -163,6 +178,7 @@ impl Handle {
             backend,
             engine,
             config: config.clone(),
+            active_limit,
             rx,
             notify: notify.clone(),
             snapshot: snapshot.clone(),
@@ -367,6 +383,7 @@ struct Actor {
     backend: Arc<dyn SessionBackend>,
     engine: EngineConfig,
     config: ResidentConfig,
+    active_limit: usize,
     rx: mpsc::Receiver<Submission>,
     notify: Arc<Notify>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -584,6 +601,12 @@ impl Actor {
             .map(|(i, _)| i)
     }
     fn admit(&mut self) -> Option<CursorCommand> {
+        // A cancelling cursor remains live until authoritative retirement.
+        // The cap bounds live requests, while every allocated history remains
+        // available to choose_slot and the fork-source search.
+        if self.active.len() >= self.active_limit {
+            return None;
+        }
         for _ in 0..self.waiting_groups.len() {
             let group = self.waiting_groups.pop_front()?;
             let candidate = self
@@ -758,7 +781,7 @@ impl Actor {
         // Bound admission interference across *replenishing* arrivals, not
         // just the currently admitted population. A refused begin consumes
         // this budget too. Cancellation shares normal group/request turns.
-        if self.begins_since_dispatch < self.slots.len() {
+        if self.begins_since_dispatch < self.active_limit {
             if let Some(command) = self.admit() {
                 self.begins_since_dispatch += 1;
                 return Some(command);

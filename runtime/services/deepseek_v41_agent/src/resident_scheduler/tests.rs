@@ -1,3 +1,5 @@
+mod active_limit;
+
 use super::*;
 use crate::cursor_backend::CursorBackend;
 use crate::cursor_protocol::{CursorCapabilities, CursorCompletion, parse_ready};
@@ -593,7 +595,7 @@ async fn mixed_prefill_decode() {
 }
 #[tokio::test]
 async fn same_owner_and_fork_leases() {
-    let (engine, mut h) = fixture(4, 4, ResidentConfig::default());
+    let (engine, mut h) = fixture(4, 4, active_limit::limited(2));
     let first = engine.submit(job("first", Some("g"), None, 5, 1)).unwrap();
     h.step().await;
     h.step().await;
@@ -646,10 +648,11 @@ async fn slow_receiver_and_cancel() {
 #[tokio::test]
 async fn admission_lifetime_and_bytes() {
     let (engine, mut h) = fixture(
-        1,
+        4,
         0,
         ResidentConfig {
             max_prompt_bytes: 16,
+            max_active: Some(1),
             ..ResidentConfig::default()
         },
     );
@@ -755,7 +758,7 @@ async fn resident_missing_affinity_and_auxiliary_owner() {
 
 #[tokio::test]
 async fn resident_cancel_keeps_source_and_writer_until_ack() {
-    let (engine, mut h) = fixture(4, 4, ResidentConfig::default());
+    let (engine, mut h) = fixture(4, 4, active_limit::limited(2));
     let first = engine.submit(job("first", Some("g"), None, 5, 1)).unwrap();
     h.step().await;
     h.step().await;
@@ -895,7 +898,7 @@ async fn resident_preparation_cancel_refusal_and_pending_token() {
 
 #[tokio::test]
 async fn resident_replay_shrink_and_refusal_after_yield() {
-    let (engine, mut h) = fixture(1, 2, ResidentConfig::default());
+    let (engine, mut h) = fixture(4, 2, active_limit::limited(1));
     let first = engine.submit(job("first", Some("g"), None, 8, 1)).unwrap();
     h.step().await;
     h.step().await;
@@ -1024,13 +1027,14 @@ async fn resident_corrupt_completion_fails_all_before_observations() {
 #[tokio::test(start_paused = true)]
 async fn deadlines_are_separate() {
     let config = ResidentConfig {
+        max_active: Some(1),
         queue_timeout: Duration::from_secs(1),
         request_timeout: Duration::from_secs(4),
         cancel_timeout: Duration::from_secs(3),
         ..ResidentConfig::default()
     };
     // Queue expiry leaves the independent active operation intact.
-    let (engine, mut h) = fixture(1, 2, config.clone());
+    let (engine, mut h) = fixture(4, 2, config.clone());
     let _active = engine.submit(job("active", None, None, 1, 100)).unwrap();
     h.step().await;
     let held = h.next().await;
@@ -1054,7 +1058,7 @@ async fn deadlines_are_separate() {
     h.respond(cancel);
     assert!(engine.backend_healthy());
     // Operation failure belongs to transport and tears down queued work.
-    let (engine, mut h) = fixture(1, 1, config.clone());
+    let (engine, mut h) = fixture(4, 1, config.clone());
     let response = engine.submit(job("operation", None, None, 1, 100)).unwrap();
     h.step().await;
     let _held = h.next().await;
@@ -1065,7 +1069,7 @@ async fn deadlines_are_separate() {
     );
     assert!(!engine.backend_healthy());
     // Cancellation's cumulative deadline includes the outstanding advance.
-    let (engine, mut h) = fixture(1, 1, config);
+    let (engine, mut h) = fixture(4, 1, config);
     let response = engine.submit(job("cancel", None, None, 1, 100)).unwrap();
     h.step().await;
     let held = h.next().await;
@@ -1227,7 +1231,7 @@ async fn resident_active_source_cannot_fork_stale_mirror() {
 
 #[tokio::test]
 async fn resident_dropped_receiver_keeps_admission_until_native_ack() {
-    let (engine, mut h) = fixture(1, 0, ResidentConfig::default());
+    let (engine, mut h) = fixture(4, 0, active_limit::limited(1));
     let response = engine.submit(job("active", None, None, 1, 10)).unwrap();
     h.step().await;
     let held = h.next().await;
@@ -1286,7 +1290,7 @@ async fn resident_correct_digest_cannot_jump_beyond_advance_budget() {
 // before acknowledging every begin, so the competing stream never stops.
 async fn replenishing_control_stream(refuse_begin: bool, cancel_a: bool) {
     const OPERATION_BOUND: usize = 12;
-    let (engine, mut h) = fixture(2, 1, ResidentConfig::default());
+    let (engine, mut h) = fixture(4, 1, active_limit::limited(2));
     let a = engine.submit(job("a", Some("a"), None, 3, 1000)).unwrap();
     let mut competitor = Some(
         engine
@@ -1835,6 +1839,7 @@ async fn duty_cached_probe_validates_actual_budget() {
     let notify = Arc::new(Notify::new());
     let (_tx, rx) = mpsc::channel(1);
     let mut actor = Actor {
+        active_limit: 1,
         backend: h.backend.clone(),
         engine: EngineConfig::default(),
         config: duty_config(50),
@@ -2449,6 +2454,7 @@ async fn duty_expiry_between_dispatch_and_idle_wait_retries_without_notify() {
     let notify = Arc::new(Notify::new());
     let (_tx, rx) = mpsc::channel(1);
     let mut actor = Actor {
+        active_limit: 1,
         backend: h.backend.clone(),
         engine: EngineConfig::default(),
         config,
@@ -2652,15 +2658,30 @@ async fn duty_backend_shutdown_wakes_paced_idle_actor() {
 
 #[tokio::test(start_paused = true)]
 async fn duty_sticky_failure_retires_actor_before_response_reservations() {
-    let (_engine, mut h) = fixture(1, 1, duty_config(1));
-    let handle = Handle::new(h.backend.clone(), EngineConfig::default(), duty_config(1)).unwrap();
+    let (_engine, mut h) = fixture(
+        4,
+        1,
+        ResidentConfig {
+            max_active: Some(1),
+            ..duty_config(1)
+        },
+    );
+    let handle = Handle::new(
+        h.backend.clone(),
+        EngineConfig::default(),
+        ResidentConfig {
+            max_active: Some(1),
+            ..duty_config(1)
+        },
+    )
+    .unwrap();
     let permits = Arc::new(tokio::sync::Semaphore::new(2));
     let mut outputs = vec![];
     for id in ["active", "queued"] {
         let permit = Arc::new(permits.clone().try_acquire_owned().unwrap());
         outputs.push(JobEvents::Resident(
             handle
-                .submit(job(id, Some("owner"), None, 10, 2), permit)
+                .submit(job(id, Some(id), None, 10, 2), permit)
                 .unwrap(),
         ));
     }

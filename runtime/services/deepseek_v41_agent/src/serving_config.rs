@@ -60,6 +60,17 @@ impl CursorModeConfig {
         transport.validate()?;
         let resident = ResidentConfig {
             namespace: get("MIRAGE_CURSOR_NAMESPACE").unwrap_or_else(|| "default".into()),
+            max_active: get("MIRAGE_CURSOR_MAX_ACTIVE")
+                .map(|value| {
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            "MIRAGE_CURSOR_MAX_ACTIVE must be a positive integer".to_string()
+                        })
+                })
+                .transpose()?,
             quantum: positive("MIRAGE_CURSOR_QUANTUM", 256)?,
             prefill_duty_percent: positive("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", 100)?,
             max_prompt_bytes: positive("MIRAGE_CURSOR_PROMPT_BYTES", 64 << 20)?,
@@ -101,6 +112,7 @@ impl CursorModeConfig {
                     .cursor_backend()
                     .ok_or("resident mode requires negotiated schema3 cursor capabilities")?;
                 let caps = cursor.capabilities();
+                resident.resolve_active_limit(caps.max_active)?;
                 if caps.info.slots.is_empty()
                     || caps.info.slots.iter().any(|capacity| {
                         *capacity < RESIDENT_MIN_POSITIONS || *capacity != caps.info.slots[0]
