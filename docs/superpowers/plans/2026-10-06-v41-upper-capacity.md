@@ -17,7 +17,7 @@
 - No numerical kernels, model bytes, quantization, wire versions, event/frame limits, physical lane count, sampling rules or generic defaults change. Preserve cancellation/lease/history semantics and all-slot selection. Both ranks and the frontend must use newly verified compatible builds before any new count is loaded.
 - Root alone performs SSH, ARM/native builds, deployment and model work. Agents do local source/CPU/preparation/report/review only; one implementer at a time, fresh independent reviews, no child agents.
 - Reuse pinned local toolchains, dependencies and weights. No downloads, push/pull, reboot, firmware, power/clock changes or int12 restoration. No new full1M fills, ultra-long rounds or soaks. Preserve every prior frozen input and first-build failure record.
-- Hardware fixes overlap0/threshold3072/quantum4096/duty50/workspace32768/stream192, selected drowzeys overlay, lookahead/speculation/side off. Require both ranks below85C, at least8GiB available memory, no new thermal/boot/link/OOM event, clean terminals and owned closure before a successor.
+- Hardware fixes overlap0/threshold3072/quantum4096/duty50/workspace32768/stream192, selected drowzeys overlay, lookahead/speculation/parked side slots/aux positions off; shared-expert side forks stay enabled as in the observed baseline. Require both ranks below85C, at least8GiB available memory, no new thermal/boot/link/OOM event, clean terminals and owned closure before a successor.
 - Source correctness, actual build identity, actual model equivalence, finite performance and wider business qualification are separate claims. Native1..8 support does not qualify filled1M quality, long stability, real-client subagent overlap or independent deployment.
 
 ## Review Focus
