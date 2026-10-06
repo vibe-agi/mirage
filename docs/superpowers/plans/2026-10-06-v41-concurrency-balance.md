@@ -53,6 +53,8 @@ Task1 complete: source `bfad90b8738298eca40ad003e5e0f8dd8d9c519a` plus comment f
 
 Task 2 local preparation frozen at frontend source `d61563e0bc5d8a9daecb166fc8ce83aee25bacb2` (tree `d11dbf4220818f4a8b020e2ed3dd2fe6bb1000eb`). Focused CPU contracts and reuse of prior evidence validate preparation only. Independent task review, Root approvals, actual offline ARM frontend build/CPU checks, new reference, screening and conditional confirmation remain unexecuted. The new executable identity must come from the later proof-bound build receipt; no hardware result or lower-limit recommendation is claimed.
 
+Task 2 fix1 addresses the independent review’s C0/I3/M0 findings: frozen reference-name/kind entry checks, separately pinned collection-receipt reopening with unchanged member coverage, and complete manifest/member approval checks at the shared stage/build entry before effects. Nine focused producer/consumer/entry regressions pass; preserved reviewed inputs are immutable. Corrected operations are refrozen for scoped re-review; Root effects, approval receipts and all actual build/measurement obligations remain unexecuted.
+
 ### Task 3: Execute, report and integrate the measured result
 
 **Files:** Root receipts in the owned operations root; create `docs/reports/2026-10-06-v41-concurrency-balance.md` and `.metrics.json`; update this plan's progress and only evidence-supported interpretation in `docs/operations/v41-cursor-serving.md`.
