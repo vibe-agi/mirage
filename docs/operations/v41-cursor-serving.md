@@ -120,8 +120,14 @@ rank**, using the existing public APIs:
    resident pack bytes, expert block count and arena slot bytes. Call
    `deepseek_v41_memory_budget` with those facts, the rank, `resident_states=N`
    and `side_slots=0`. Call `derive_rule_h(budget, mem_total_bytes=host_mem_total)`
-   with that rank host's actual `MemTotal` in bytes. Fail if the fixed terms or
-   minimum expert cache do not fit; retain the 8 GiB floor and 192 stream slots.
+   with that rank host's actual `MemTotal` in bytes. When accepted operating
+   measurements show an external-memory allowance above the budget's default,
+   pass the reviewed, evidence-bound value with `external_bytes=...`. Keep one
+   fixed effective allowance per rank across candidate counts, record its
+   measurement inputs and any declared guard band, and distinguish this override
+   from the unchanged public budget default. Fail if the fixed terms or minimum
+   expert cache do not fit; retain the 8 GiB floor and 192 stream slots. Actual
+   memory headroom must still pass the operating gate.
 2. Set cache slots to
    `min(derived["expert_slots"], accepted_four_bank_cache_slots_for_this_rank)`.
    Read the accepted cache size from the frozen four-bank activation; do not
