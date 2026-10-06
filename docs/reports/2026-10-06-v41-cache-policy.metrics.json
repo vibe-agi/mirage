@@ -54660,10 +54660,19 @@
     "frontend_sha256": "3b84ed144c2c7b6da44b9a06d6fddc0ec8ed484d6ebb56cf1fc42f5e623a4795",
     "model": {
       "accumulation_dtype": "fp32",
+      "base": {
+        "model_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "revision": "dba1be0a40aa45a94ad051997016db3960a90277"
+      },
       "checkpoint_storage_dtype": "fp8-fp4-mixed",
       "compute_dtype": "bf16",
       "kernel_plugin_abi": 1,
       "model_id": "drowzeys/DeepSeek-V4.1-Flash-Abliterated-Cybersecurity-Unleashed",
+      "native_publication_manifest_sha256": "bca328eac32b1c4f946258b1eb1b6c61ed19893b7af3e3b05954c65527c9b643",
+      "patch": {
+        "repository": "drowzeys/DeepSeek-V4.1-Flash-Abliterated-Cybersecurity-Unleashed",
+        "revision": "87bb9850e6f49fd20ad9c8516b7817215cbbf5fc"
+      },
       "revision": "87bb9850e6f49fd20ad9c8516b7817215cbbf5fc+native.bca328eac32b1c4f946258b1eb1b6c61ed19893b7af3e3b05954c65527c9b643",
       "router_scoring_dtype": "fp32",
       "source_layout_sha256": "1670524d1cddabdb5f1fa75e661f5bf5658f7b633c5e19842d9a48abcdec9b2b",
