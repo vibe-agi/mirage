@@ -10,6 +10,8 @@
 
 **Spec:** docs/superpowers/specs/2026-10-06-v41-upper-capacity.md
 
+**Task4 continuation addendum:** docs/superpowers/specs/2026-10-06-v41-upper-capacity-continuation.md. The original spec is a pinned input of the accepted offline reanalysis; keep it byte-identical and put subsequent continuation rulings in this addendum.
+
 ## Global Constraints
 
 - Supported resident counts are every integer1..8. `MIRAGE_V41_RESIDENT_STATES` accepts unset or canonical single-character0..8; zero disables resident mode. Reject empty, signs, whitespace, leading zeros and out-of-range text. No automatic default increase.
