@@ -87,8 +87,10 @@ cancellation never preempt it. Increased utilization can increase heat, and
 1500 ms is a target with no hard latency guarantee. Smaller chunks can require
 extra expert reads. Adaptive changes no per-conversation 1,048,576-position
 capacity, active limit, native allocation or protocol. CPU tests establish
-scheduling/output correctness, with no measured speed claim before the matched
-actual-model comparison.
+scheduling/output correctness. After the finite [matched actual-model
+comparison](../reports/2026-10-07-v41-prefill-scheduling.md), adaptive remains
+optional and unselected; fixed is retained because adaptive failed the mixed
+and followup performance screen.
 
 `MIRAGE_CURSOR_MAX_ACTIVE` limits simultaneous native requests independently
 of allocated histories. Unset preserves the negotiated native maximum. An

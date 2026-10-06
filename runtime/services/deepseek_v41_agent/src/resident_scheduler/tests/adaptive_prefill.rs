@@ -253,11 +253,11 @@ async fn adaptive_samples_committed_rows_and_withholds_invalid_batch() {
         },
     };
     actor
-        .apply_exchange("prefill", partial, context, Duration::from_millis(128))
+        .apply_exchange("prefill", partial, context, Duration::from_millis(512))
         .unwrap();
     assert_eq!(
         actor.prefill_budgeter.as_ref().unwrap().budget(true),
-        512,
+        256,
         "128 committed rows, not requested256"
     );
     let old_cost = actor.prefill_budgeter.as_ref().unwrap().budget(true);
@@ -753,97 +753,87 @@ async fn adaptive_sustained_scalar_replenishing_begins_refusals_probes_and_cance
 #[tokio::test]
 async fn adaptive_prompt_and_replay_exhausting_yields_do_not_train() {
     for replay in [false, true] {
-        let (mut actor, mut h, _outputs) = prepared_prefill_actor().await;
-        if replay {
-            // Reach a real prefilled, emitted-token state, then lose native
-            // committed state in a scalar reply without emitting output again.
-            actor
-                .active
-                .get_mut("prefill")
-                .unwrap()
-                .submission
-                .job
-                .max_new_tokens = 10;
-            h.live.get_mut("prefill").unwrap().request.max_new_tokens = 10;
-            let final_prefill = CursorCommand::Advance {
+        for exhausted in [false, true] {
+            let (mut actor, mut h, _outputs) = prepared_prefill_actor().await;
+            let mut prefix = vec![3; 4000];
+            if replay {
+                // Reach a real prefilled, two-token state before losing native
+                // committed state. Replay must consume the first emitted token.
+                actor
+                    .active
+                    .get_mut("prefill")
+                    .unwrap()
+                    .submission
+                    .job
+                    .max_new_tokens = 10;
+                h.live.get_mut("prefill").unwrap().request.max_new_tokens = 10;
+                let final_prefill = CursorCommand::Advance {
+                    request_id: "prefill".into(),
+                    max_input_tokens: 4096,
+                };
+                apply_command(&mut actor, &mut h, &final_prefill, Duration::ZERO);
+                let scalar = CursorCommand::Advance {
+                    request_id: "prefill".into(),
+                    max_input_tokens: 1,
+                };
+                apply_command(&mut actor, &mut h, &scalar, Duration::ZERO);
+                assert!(actor.active["prefill"].prefilled);
+                assert_eq!(actor.active["prefill"].emitted, 2);
+                prefix.push(2);
+            }
+            let target = if replay { 4001 } else { 4000 };
+            let position = if exhausted { target } else { target - 1 };
+            let prior = position - 100;
+            let slot = actor.active["prefill"].slot;
+            let preparation = CursorCommand::Advance {
                 request_id: "prefill".into(),
-                max_input_tokens: 4096,
+                max_input_tokens: if replay { 1 } else { 4096 },
             };
-            apply_command(&mut actor, &mut h, &final_prefill, Duration::ZERO);
-            assert!(actor.active["prefill"].prefilled);
-            assert_eq!(actor.active["prefill"].emitted, 1);
+            let mut context = actor.dispatch_context(&preparation);
+            context.contended = false; // preparation is excluded; preserve seed
+            let batch = CursorBatch {
+                request_id: "prefill".into(),
+                slot,
+                observations: vec![],
+                boundary: CursorBoundary::Yield {
+                    position: prior,
+                    digest: digest(&prefix[..prior]),
+                },
+            };
+            actor
+                .apply_exchange("prefill", batch, context, Duration::ZERO)
+                .unwrap();
+            let command = CursorCommand::Advance {
+                request_id: "prefill".into(),
+                max_input_tokens: 256,
+            };
+            let context = actor.dispatch_context(&command);
+            assert!(context.prefill && context.contended && context.prepared);
+            assert_eq!(context.prefill_target, target);
+            let old_budget = actor.prefill_budgeter.as_ref().unwrap().budget(true);
+            let batch = CursorBatch {
+                request_id: "prefill".into(),
+                slot,
+                observations: vec![],
+                boundary: CursorBoundary::Yield {
+                    position,
+                    digest: digest(&prefix[..position]),
+                },
+            };
+            actor
+                .apply_exchange("prefill", batch, context, Duration::from_millis(100))
+                .unwrap();
+            assert_eq!(
+                actor.prefill_budgeter.as_ref().unwrap().budget(true),
+                if exhausted { old_budget } else { 512 },
+                "replay={replay} exhausted={exhausted}"
+            );
+            assert_eq!(
+                actor.active["prefill"].authoritative.0, position,
+                "valid snapshot still applies: replay={replay} exhausted={exhausted}"
+            );
         }
-        let prior = 3900;
-        let slot = actor.active["prefill"].slot;
-        let preparation = CursorCommand::Advance {
-            request_id: "prefill".into(),
-            max_input_tokens: if replay { 1 } else { 4096 },
-        };
-        let mut context = actor.dispatch_context(&preparation);
-        context.contended = false; // preparation is excluded; preserve seed
-        let batch = CursorBatch {
-            request_id: "prefill".into(),
-            slot,
-            observations: vec![],
-            boundary: CursorBoundary::Yield {
-                position: prior,
-                digest: digest(&vec![3; prior]),
-            },
-        };
-        actor
-            .apply_exchange("prefill", batch, context, Duration::ZERO)
-            .unwrap();
-        let command = CursorCommand::Advance {
-            request_id: "prefill".into(),
-            max_input_tokens: 256,
-        };
-        let context = actor.dispatch_context(&command);
-        assert!(context.prefill && context.contended && context.prepared);
-        assert_eq!(context.prefill_target, 4000);
-        let old_budget = actor.prefill_budgeter.as_ref().unwrap().budget(true);
-        let batch = CursorBatch {
-            request_id: "prefill".into(),
-            slot,
-            observations: vec![],
-            boundary: CursorBoundary::Yield {
-                position: 4000,
-                digest: digest(&vec![3; 4000]),
-            },
-        };
-        actor
-            .apply_exchange("prefill", batch, context, Duration::from_millis(100))
-            .unwrap();
-        assert_eq!(
-            actor.prefill_budgeter.as_ref().unwrap().budget(true),
-            old_budget,
-            "exhausted replay={replay}"
-        );
-        assert_eq!(
-            actor.active["prefill"].authoritative.0, 4000,
-            "valid final snapshot still applies"
-        );
     }
-    // In contrast, the same100 actual rows ending short of the target train.
-    let (mut actor, _h, _outputs) = prepared_prefill_actor().await;
-    let command = CursorCommand::Advance {
-        request_id: "prefill".into(),
-        max_input_tokens: 256,
-    };
-    let context = actor.dispatch_context(&command);
-    let position = context.position + 100;
-    let batch = CursorBatch {
-        request_id: "prefill".into(),
-        slot: actor.active["prefill"].slot,
-        observations: vec![],
-        boundary: CursorBoundary::Yield {
-            position,
-            digest: digest(&vec![3; position]),
-        },
-    };
-    actor
-        .apply_exchange("prefill", batch, context, Duration::from_millis(100))
-        .unwrap();
-    assert_eq!(actor.prefill_budgeter.as_ref().unwrap().budget(true), 512);
 }
 
 #[tokio::test(start_paused = true)]

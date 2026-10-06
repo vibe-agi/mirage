@@ -1,6 +1,6 @@
 # V4.1 prefill scheduling: retain fixed
 
-**RETAIN_FIXED.** Both actual cases are VALID under the appended corrected checker, but adaptive B1 failed **32 of 130** prospective performance gates. Its aggregate useful-output rate gained 4.3124511704%, below the required 5%. Mixed-short and followup latency and stall failures also disqualify it. Cold prefill improved substantially; this result does not justify adaptive promotion.
+**RETAIN_FIXED.** Both actual cases are VALID under the appended corrected checker, but adaptive B1 failed **32 of 130** prospective performance gates. Its aggregate useful-output rate gained 4.3124511704%, below the required 5%. Mixed-short and followup latency and stall failures also disqualify it. Cold-request elapsed and TTFT improved substantially; this result does not justify adaptive promotion.
 
 Actual remote workloads ran on 2026-10-06 UTC (2026-10-07 Singapore time); this is the Singapore-dated report. Exact case workload bounds are preserved in metrics, separately from native sampling/startup and later offline analysis.
 
