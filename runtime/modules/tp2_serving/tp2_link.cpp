@@ -23,6 +23,7 @@ void require(bool condition, const char* why) {
   if (!condition) throw std::runtime_error(why);
 }
 
+constexpr wire::FrameLimits reply_limits{37 * sizeof(std::int64_t), 0, 0};
 constexpr wire::FrameLimits session_limits{session_max_values * sizeof(std::int64_t), 0, 0};
 
 }  // namespace
@@ -125,7 +126,7 @@ Command SessionLink::receive_reply() {
   auto& buffer = receive_buffer_;
   const auto frame = wire::receive_frame(
       fd_, config_.key, std::as_writable_bytes(std::span(buffer)),
-      session_limits, frame_deadline(), cancelled_);
+      reply_limits, frame_deadline(), cancelled_);
   require(frame.status == wire::IoStatus::success &&
               frame.payload_bytes % sizeof(std::int64_t) == 0,
           "TP2 session reply receive failed");
@@ -133,8 +134,12 @@ Command SessionLink::receive_reply() {
   const bool health = frame.header.owner == session_health_reply && count == 3;
   const bool hello = frame.header.owner == session_bank_hello_reply && frame.header.position == 0 &&
       count >= 4 && buffer[1] >= 1 && resident_protocol::bank_count(static_cast<std::size_t>(buffer[1])) &&
-      count == 4 + 4 * static_cast<std::size_t>(buffer[1]);
-  require(health || hello, "TP2 session reply opcode or shape differs");
+      ((buffer[0] == 1 && count == 4 + 4 * static_cast<std::size_t>(buffer[1])) ||
+       (buffer[0] == 2 && count == 5 + 4 * static_cast<std::size_t>(buffer[1])));
+  const bool ready = frame.header.owner == session_joint_ready && count == 4;
+  const bool completion = frame.header.owner == session_joint_reply && count >= 12 && count <= 36 &&
+      buffer[2] >= 2 && buffer[2] <= 8 && count == 4 + 4 * static_cast<std::size_t>(buffer[2]);
+  require(health || hello || ready || completion, "TP2 session reply opcode or shape differs");
   auto expected = header(reply_sequence_++, frame.header.owner, 0, frame.header.position, count);
   expected.domain |= session_reply_domain;
   require(frame.header == expected, "TP2 session reply identity differs");

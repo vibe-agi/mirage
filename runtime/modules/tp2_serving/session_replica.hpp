@@ -43,16 +43,15 @@
 
 namespace mirage::tp2_serving {
 
-enum class SessionStdioMode { serial_v2, cursor_v3 };
-
-// Model-specific encoding of one request's sampling parameters (three words
-// on the control link); std::nullopt = greedy.
-using SamplingWords = std::array<std::int64_t, 3>;
+enum class SessionStdioMode { serial_v2, cursor_v3, cursor_v4 };
 
 // Checkpoint kinds on the link (the state store's enum values).
 inline constexpr std::int64_t checkpoint_turn = 1, checkpoint_shared_prefix = 2;
 
 struct ReplicaHooks final {
+  std::function<model_service::JointDecodeResult(std::span<const ReplicaJointRow>)> joint_step;
+  std::function<void()> joint_abort;
+  std::size_t max_joint_rows{0};
   // Opt-in resident bank. Omitted hooks retain the legacy wire protocol.
   std::function<ReplicaStateSnapshot(std::size_t)> state_snapshot;
   // The session position and whether its last step failed (the runtime then
@@ -116,6 +115,10 @@ class SessionReplica final {
                 (hooks_.max_run_tokens == 1 || static_cast<bool>(hooks_.chunk) ||
                  static_cast<bool>(hooks_.prefill)),
             "session replica hooks differ");
+    if (hooks_.max_joint_rows || hooks_.joint_step || hooks_.joint_abort)
+      require(hooks_.state_snapshot && hooks_.joint_step && hooks_.joint_abort &&
+                  hooks_.max_joint_rows >= 2 && hooks_.max_joint_rows <= 8,
+              "joint replica hooks differ");
   }
 
   [[nodiscard]] States& states() noexcept { return states_; }
@@ -141,6 +144,69 @@ class SessionReplica final {
   [[nodiscard]] std::size_t max_run_tokens() const {
     return hooks_.prefill ? hooks_.max_run_tokens
                           : std::min<std::size_t>(hooks_.max_run_tokens, session_max_values);
+  }
+  std::size_t max_joint_rows() const noexcept {
+    return bank_ && bank_->version == 2 && !joint_failed_ ? bank_->max_joint_rows : 0;
+  }
+  std::optional<model_service::JointStateSnapshot> joint_state(std::size_t slot) const {
+    if (!hooks_.state_snapshot) return std::nullopt;
+    const auto s = hooks_.state_snapshot(slot);
+    return model_service::JointStateSnapshot{s.generation, s.position, s.max_positions,
+                                             !joint_failed_ && !hooks_.poisoned()};
+  }
+  void validate_joint(std::span<const model_service::JointDecodeRow> rows) const {
+    require_negotiated();
+    require(bank_ && bank_->version == 2 && hooks_.joint_step && !pending_, "joint execution unavailable");
+    validate_inventory();
+    const auto encoded = joint_inputs(rows);
+    static_cast<void>(resident_protocol::encode(*bank_,
+        resident_joint_protocol::command(*bank_, {encoded.data(), rows.size()})));
+  }
+  model_service::JointDecodeResult run_joint(std::span<const model_service::JointDecodeRow> rows) {
+    validate_joint(rows); // All rows, including the last, before any selection.
+    const auto encoded = joint_inputs(rows);
+    const auto input = std::span<const ReplicaJointRow>(encoded.data(), rows.size());
+    const auto incoming = states_.active();
+    try {
+      for (const auto& row : input) {
+        select(row.slot);
+        if (const auto kind = states_.wanted(row.position)) {
+          send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
+          states_.checkpoint(*kind);
+          complete_bank();
+        }
+      }
+      select(incoming);
+      validate_joint(rows); // Checkpoint phase must preserve the entire inventory.
+      const auto sequence = bank_->sequence, at = position();
+      const auto command = resident_joint_protocol::command(*bank_, input);
+      transmit(command.opcode, command.flags, command.position, command.values);
+      joint_inflight_ = true;
+      if (link_) {
+        const auto expected = resident_joint_protocol::ready(sequence, input.size(), incoming);
+        const auto reply = link_->receive_reply();
+        require(reply.opcode == session_joint_ready && reply.flags == 0 && reply.position == at &&
+                    reply.values == std::vector<std::int64_t>(expected.begin(), expected.end()),
+                "joint READY differs");
+      }
+      auto result = hooks_.joint_step(input);
+      finish_joint(input, result);
+      if (link_) {
+        const auto reply = link_->receive_reply();
+        require(reply.opcode == session_joint_reply && reply.flags == 0 && reply.position == at &&
+                    reply.values == resident_joint_protocol::completion(sequence, incoming, result),
+                "joint completion differs");
+      }
+      joint_inflight_ = false;
+      if (on_token_step) for (std::size_t i = 0; i < input.size(); ++i) on_token_step();
+      return result;
+    } catch (...) { fail_joint(); throw; }
+  }
+  void fail_joint() noexcept {
+    if (joint_failed_) return;
+    joint_failed_ = true;
+    joint_inflight_ = false;
+    try { if (hooks_.joint_abort) hooks_.joint_abort(); } catch (...) {}
   }
   // Called after every step that produced a token.
   std::function<void()> on_token_step;
@@ -382,6 +448,7 @@ class SessionReplica final {
   // ---- rank 1: replay rank 0's commands until close; returns the step count
   // (the close proof both ranks must agree on). -------------------------------
   std::uint64_t follow(ControlLink& link, const MemoryGuard* guard = nullptr) {
+    try {
     if (hooks_.state_snapshot) {
       require(!bank_, "resident bank already negotiated");
       auto bank = initial_bank();
@@ -394,12 +461,39 @@ class SessionReplica final {
     }
     for (;;) {
       complete_bank();
-      auto command = receive_long(link, bank_ ? resident_protocol::bound(bank_->max_run_tokens)
+      auto command = receive_long(link, bank_ ? resident_protocol::bound(*bank_)
                                               : std::numeric_limits<std::size_t>::max());
       if (bank_) {
         command = resident_protocol::decode(*bank_, command);
         // Local checkpoint lookup must also agree before entering a state hook.
         validate_checkpoint(command);
+        if (command.opcode == session_joint_run) {
+          const auto sequence = bank_->sequence;
+          const auto incoming = bank_->active;
+          const auto decoded = resident_joint_protocol::decode(command.values, bank_->max_joint_rows);
+          std::array<ReplicaJointRow, model_service::max_joint_rows> inputs{};
+          for (std::size_t i = 0; i < decoded.count; ++i) inputs[i] = decoded.values[i].input;
+          // No missing follower-only checkpoint wish may slip through READY.
+          for (const auto& row : decoded.span()) {
+            states_.select(row.input.slot);
+            require(!states_.wanted(row.input.position), "joint checkpoint wishes differ");
+          }
+          states_.select(incoming);
+          validate_inventory();
+          require(!hooks_.poisoned(), "joint follower state poisoned");
+          if (guard) require(!guard->sample().refuse, "joint follower refuses new work");
+          const auto ready = resident_joint_protocol::ready(sequence, decoded.count, incoming);
+          link.reply(session_joint_ready, 0, command.position, ready);
+          bank_ = resident_protocol::transition(*bank_, command).post;
+          const auto rows = std::span<const ReplicaJointRow>(inputs.data(), decoded.count);
+          joint_inflight_ = true;
+          const auto result = hooks_.joint_step(rows);
+          finish_joint(rows, result);
+          const auto completion = resident_joint_protocol::completion(sequence, incoming, result);
+          link.reply(session_joint_reply, 0, command.position, completion);
+          joint_inflight_ = false;
+          continue;
+        }
         bank_ = resident_protocol::transition(*bank_, command).post;
       }
       const auto& values = command.values;
@@ -461,6 +555,8 @@ class SessionReplica final {
       if (command.opcode == session_checkpoint) {
         require(values.size() == 1 && values[0] >= 0 && values[0] <= 2 && command.flags == 0,
                 "session checkpoint differs");
+        // Frontend hints belong to rank 0. Its validated position/kind is
+        // authoritative on both ranks, including resident-v2 scalar work.
         states_.checkpoint(static_cast<Kind>(values[0]));
         complete_bank();
         continue;
@@ -559,6 +655,10 @@ class SessionReplica final {
       ++steps_;
       complete_bank();
     }
+    } catch (...) {
+      if (hooks_.max_joint_rows) fail_joint();
+      throw;
+    }
   }
 
  private:
@@ -567,6 +667,7 @@ class SessionReplica final {
   }
 
   void require_negotiated() const {
+    require(!joint_failed_ && !joint_inflight_, "joint lane failed or in flight");
     require(!hooks_.state_snapshot || bank_.has_value(), "resident bank requires negotiation");
   }
 
@@ -578,6 +679,11 @@ class SessionReplica final {
     bank.features = (hooks_.prefill ? resident_protocol::prefill : 0) |
                     (hooks_.chunk ? resident_protocol::chunk : 0) |
                     (hooks_.draw ? resident_protocol::sampling : 0);
+    if (hooks_.max_joint_rows) {
+      bank.version = 2;
+      bank.max_joint_rows = hooks_.max_joint_rows;
+      bank.features |= resident_protocol::joint;
+    }
     bank.active = states_.active();
     require(resident_protocol::bank_count(states_.slot_count()), "resident bank count differs");
     for (std::size_t slot = 0; slot < states_.slot_count(); ++slot) {
@@ -591,8 +697,8 @@ class SessionReplica final {
   }
 
   // Every mutation completes explicitly, before a token callback or return.
-  void complete_bank() {
-    if (!bank_) return;
+  void validate_inventory() const {
+    require(bank_.has_value(), "resident bank missing");
     require(states_.active() == bank_->active && states_.slot_count() == bank_->states.size(),
             "resident post active state differs");
     for (std::size_t slot = 0; slot < bank_->states.size(); ++slot)
@@ -601,7 +707,37 @@ class SessionReplica final {
               "resident post snapshot differs");
     require(position() == bank_->states[bank_->active].snapshot.position,
             "resident post position differs");
+  }
+
+  void complete_bank() {
+    if (!bank_) return;
+    validate_inventory();
     bank_->states[bank_->active].last_drawn_token = last_token_;
+  }
+
+  std::array<ReplicaJointRow, model_service::max_joint_rows>
+  joint_inputs(std::span<const model_service::JointDecodeRow> rows) const {
+    require(rows.size() >= 2 && rows.size() <= max_joint_rows(), "joint extent differs");
+    require(!hooks_.poisoned(), "joint state poisoned");
+    std::array<ReplicaJointRow, model_service::max_joint_rows> inputs{};
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      const auto& r = rows[i];
+      require(r.sampling.greedy() || (hooks_.encode && can_sample()), "joint sampling unavailable");
+      const auto sampling = hooks_.encode ? hooks_.encode(r.sampling) : std::nullopt;
+      require(r.sampling.greedy() || sampling.has_value(), "joint sampling encoding differs");
+      inputs[i] = {r.slot, r.generation, r.position, r.token, sampling};
+    }
+    return inputs;
+  }
+
+  void finish_joint(std::span<const ReplicaJointRow> rows, const model_service::JointDecodeResult& result) {
+    resident_joint_protocol::validate_result(rows, result);
+    validate_inventory(); // Includes active and every nonparticipant.
+    for (std::size_t i = 0; i < rows.size(); ++i)
+      bank_->states[rows[i].slot].last_drawn_token = result.rows[i].token;
+    last_token_ = bank_->states[bank_->active].last_drawn_token;
+    steps_ += rows.size(); // One committed input per row, as on the scalar path.
+    complete_bank();
   }
 
   void validate_checkpoint(const Command& command) const {
@@ -715,6 +851,7 @@ class SessionReplica final {
   ControlLink* link_;
   ReplicaHooks hooks_;
   std::optional<resident_protocol::Bank> bank_;
+  bool joint_failed_{}, joint_inflight_{};
   // Last token returned by a step that wanted one (greedy or sampled).
   std::int64_t last_token_{-1};
   std::uint64_t steps_{};
@@ -745,6 +882,39 @@ struct SpeculationConfig final {
   DraftConfig draft{2, 5, 3};
 };
 
+// One executor shared by every bank of a replica. Admission precedes all
+// checkpoint/state effects; health observation occurs only after completion.
+template <class States>
+class ReplicaJointExecutor final : public model_service::JointExecutor {
+ public:
+  explicit ReplicaJointExecutor(SessionReplica<States>& replica, MemoryGuard* guard = nullptr)
+      : replica_(replica), guard_(guard) {}
+  std::size_t max_rows() const noexcept override { return replica_.max_joint_rows(); }
+  void validate(std::span<const model_service::JointDecodeRow> rows) override {
+    replica_.validate_joint(rows);
+    if (guard_) {
+      guard_->admit();
+      std::optional<MemoryGuard::Snapshot> peer;
+      try { peer = replica_.peer_memory(); }
+      catch (...) { replica_.fail_joint(); throw; }
+      if (peer && peer->refuse)
+        throw model_service::RequestRejected("Memory Rule H4: Worker refuses joint work");
+    }
+  }
+  model_service::JointDecodeResult run(std::span<const model_service::JointDecodeRow> rows) override {
+    validate(rows);
+    try {
+      auto result = replica_.run_joint(rows);
+      if (guard_) if (const auto peer = replica_.peer_memory()) guard_->observe_peer(*peer);
+      return result;
+    } catch (...) { replica_.fail_joint(); throw; }
+  }
+  void poison() noexcept override { replica_.fail_joint(); }
+ private:
+  SessionReplica<States>& replica_;
+  MemoryGuard* guard_;
+};
+
 // One logical slot of the replica for the generic SessionEngine.
 // With speculation, a one-token step whose history has a prompt-lookup draft
 // runs as one verify forward; the engine's next calls that feed exactly the
@@ -756,10 +926,17 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   using Replica = SessionReplica<States>;
   // `guard` (optional): Memory Rule H4 admission of every request.
   ReplicaSlotModel(Replica& replica, std::size_t slot, MemoryGuard* guard = nullptr,
-                   SpeculationConfig speculation = {})
+                   SpeculationConfig speculation = {},
+                   ReplicaJointExecutor<States>* joint = nullptr)
       : replica_(replica), slot_(slot), guard_(guard),
-        speculate_(speculation.enabled && replica.can_speculate()), lookup_(speculation.draft) {}
+        speculate_(speculation.enabled && replica.can_speculate()), lookup_(speculation.draft), joint_(joint) {}
 
+  std::optional<model_service::JointStateSnapshot> joint_state() const override {
+    return replica_.joint_state(slot_);
+  }
+  model_service::JointExecutor* joint_executor() const noexcept override {
+    return joint_;
+  }
   std::uint64_t max_positions() const override { return replica_.states().capacity(slot_); }
   std::size_t max_run_tokens() const override { return replica_.max_run_tokens(); }
   void reset() override {
@@ -847,6 +1024,7 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   bool speculate_;
   PromptLookup lookup_;  // the slot's history as fed through run()
   std::vector<std::int64_t> draft_, inputs_;
+  ReplicaJointExecutor<States>* joint_;
 };
 
 // Rank 0, before serving: one request through every serving path on slot 0,
@@ -892,6 +1070,8 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
                            std::function<std::string(std::string_view)> request_stats = {},
                            SpeculationConfig speculation = {},
                            SessionStdioMode mode = SessionStdioMode::serial_v2) {
+  if (mode == SessionStdioMode::cursor_v4)
+    throw std::invalid_argument("cursor_v4 stdio is not wired yet");
   if (mode == SessionStdioMode::cursor_v3 &&
       (!replica.hooks().state_snapshot || speculation.enabled))
     throw std::invalid_argument("cursor stdio requires resident state and speculation off");

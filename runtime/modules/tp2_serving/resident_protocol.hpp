@@ -1,7 +1,8 @@
-// Resident TP2 version 1. One codec and deterministic transition validator is
+// Resident TP2 versions 1 and 2. One codec and deterministic transition validator is
 // shared by the sending and replaying ranks; no model hooks run here.
 #pragma once
 #include "tp2_link.hpp"
+#include <algorithm>
 #include <bit>
 #include <limits>
 #include <stdexcept>
@@ -14,7 +15,7 @@ struct ReplicaStateSnapshot final {
 
 namespace resident_protocol {
 inline constexpr std::int64_t version = 1;
-inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4;
+inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8;
 inline void require(bool ok) {
   if (!ok) throw std::runtime_error("TP2 resident protocol differs");
 }
@@ -34,17 +35,31 @@ struct Bank final {
   std::uint64_t sequence{1};
   std::size_t max_run_tokens{};
   std::uint64_t features{};
+  std::int64_t version{1};
+  std::size_t max_joint_rows{};
 };
 inline std::size_t bound(std::size_t max_run_tokens) {
   require(max_run_tokens >= 1 && max_run_tokens <= 32768 &&
           max_run_tokens <= (std::numeric_limits<std::size_t>::max() - 64) / 3);
   return 3 * max_run_tokens + 64;
 }
+inline void validate_version(const Bank& bank) {
+  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~7ULL) == 0) ||
+          (bank.version == 2 && (bank.features & joint) && (bank.features & ~15ULL) == 0 &&
+           bank.max_joint_rows >= 2 && bank.max_joint_rows <= 8));
+}
+inline std::size_t bound(const Bank& bank) {
+  validate_version(bank);
+  const auto legacy = bound(bank.max_run_tokens);
+  require(bank_count(bank.states.size()));
+  return bank.version == 1 ? legacy : std::max(legacy, 12 + 5 * bank.states.size() + 10 * bank.max_joint_rows);
+}
 inline std::vector<std::int64_t> hello(const Bank& bank) {
-  require(bank_count(bank.states.size()) && bank.active == 0 && (bank.features & ~7ULL) == 0);
-  static_cast<void>(bound(bank.max_run_tokens));
-  std::vector<std::int64_t> result{version, static_cast<std::int64_t>(bank.states.size()),
+  require(bank_count(bank.states.size()) && bank.active == 0);
+  static_cast<void>(bound(bank));
+  std::vector<std::int64_t> result{bank.version, static_cast<std::int64_t>(bank.states.size()),
       static_cast<std::int64_t>(bank.max_run_tokens), word(bank.features)};
+  if (bank.version == 2) result.push_back(static_cast<std::int64_t>(bank.max_joint_rows));
   for (std::size_t slot = 0; slot < bank.states.size(); ++slot) {
     const auto& s = bank.states[slot].snapshot;
     require(s.generation != 0 && s.position == 0 && s.max_positions > 0);
@@ -54,7 +69,9 @@ inline std::vector<std::int64_t> hello(const Bank& bank) {
   return result;
 }
 struct Transition final { Bank post; std::uint64_t committed{}; };
+inline Transition joint_transition(const Bank& before, const Command& command);
 inline Transition transition(const Bank& before, const Command& command) {
+  validate_version(before);
   require(before.sequence != 0 && before.active < before.states.size() &&
           command.position == before.states[before.active].snapshot.position);
   Transition result{before, 0};
@@ -71,6 +88,7 @@ inline Transition transition(const Bank& before, const Command& command) {
     ++state.generation; state.position = 0; invalidate();
   };
   switch (command.opcode) {
+    case session_joint_run: return joint_transition(before, command);
     case session_run: {
       const bool check = flags & session_check_greedy, sample = flags & session_sample;
       require((flags & ~7U) == 0 && (!sample || (flags & session_want_greedy)) &&
@@ -144,7 +162,7 @@ inline Transition transition(const Bank& before, const Command& command) {
 inline Command encode(const Bank& before, const Command& inner) {
   const auto result = transition(before, inner);
   const auto& after = result.post.states[result.post.active].snapshot;
-  std::vector<std::int64_t> v{version, word(before.sequence), inner.opcode, inner.flags,
+  std::vector<std::int64_t> v{before.version, word(before.sequence), inner.opcode, inner.flags,
       static_cast<std::int64_t>(before.active + 1), word(result.committed),
       static_cast<std::int64_t>(result.post.active + 1), word(after.generation), word(after.position),
       static_cast<std::int64_t>(before.states.size()), static_cast<std::int64_t>(inner.values.size())};
@@ -154,13 +172,13 @@ inline Command encode(const Bank& before, const Command& inner) {
                       word(s.max_positions), state.last_drawn_token});
   }
   v.insert(v.end(), inner.values.begin(), inner.values.end());
-  require(v.size() <= bound(before.max_run_tokens));
+  require(v.size() <= bound(before));
   return {session_bank_command, 0, inner.position, std::move(v)};
 }
 inline Command decode(const Bank& before, const Command& outer) {
   const auto& v = outer.values;
   require(outer.opcode == session_bank_command && outer.flags == 0 && v.size() >= 11 &&
-          v.size() <= bound(before.max_run_tokens) && v[0] == version &&
+          v.size() <= bound(before) && v[0] == before.version &&
           count(v[9]) == before.states.size());
   const auto prefix = 11 + 5 * before.states.size();
   require(v.size() >= prefix && count(v[10]) == v.size() - prefix &&
@@ -175,3 +193,5 @@ inline Command decode(const Bank& before, const Command& outer) {
 }
 } // namespace resident_protocol
 } // namespace mirage::tp2_serving
+
+#include "resident_joint_protocol.hpp"

@@ -85,7 +85,9 @@ inline constexpr std::uint32_t session_reset = 1, session_run = 2, session_trunc
                                session_verify = 512, session_commit = 1024,
                                session_health = 2048, session_health_reply = 4096,
                                session_bank_command = 8192, session_bank_hello = 16384,
-                               session_bank_hello_reply = 32768;
+                               session_bank_hello_reply = 32768,
+                               session_joint_run = 65536, session_joint_reply = 131072,
+                               session_joint_ready = 262144;
 // Authenticated domain: forward frames retain their word count; replies use
 // a distinct direction bit plus the exact word count.
 inline constexpr std::uint32_t session_reply_domain = 1U << 31;

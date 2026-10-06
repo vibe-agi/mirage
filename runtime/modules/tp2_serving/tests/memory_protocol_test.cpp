@@ -316,6 +316,50 @@ void tcp_malformed_hello() {
   worker.join(); assert(rejected && waiter_aborted && states.positions[0] == 0);
 }
 
+// Exercise the authenticated reader itself at every new negotiated extent.
+void tcp_joint_reply(std::uint32_t opcode, std::size_t n, const std::string& fault = "") {
+  TcpPair pair; const auto endpoint = config(pair.listener.port);
+  std::vector<std::int64_t> words;
+  if (opcode == tp2::session_bank_hello_reply) {
+    tp2::resident_protocol::Bank bank;
+    bank.version = 2; bank.features = 8; bank.max_joint_rows = 8; bank.max_run_tokens = 1;
+    for (std::size_t i = 0; i < n; ++i) bank.states.push_back({{i+1,0,100},-1});
+    words = tp2::resident_protocol::hello(bank);
+  } else {
+    words = {2,1,static_cast<std::int64_t>(n),0};
+    if (opcode == tp2::session_joint_reply)
+      for (std::size_t i = 0; i < n; ++i)
+        words.insert(words.end(), {static_cast<std::int64_t>(i),static_cast<std::int64_t>(i+1),1,9});
+  }
+  if (fault == "long") words.push_back(0);
+  if (fault == "short") words.pop_back();
+  if (fault == "count") words[2] = 9;
+  std::exception_ptr error;
+  std::thread peer([&] {
+    try {
+      std::atomic_bool cancelled{false};
+      constexpr wire::FrameLimits limits{512,0,0};
+      wire::FrameHeader header{wire::MessageKind::execute,endpoint.deployment,endpoint.connection,
+          16,0,0,opcode,0,tp2::session_reply_domain | static_cast<std::uint32_t>(words.size()),
+          0,0,wire::RemoteStatus::success};
+      if (fault == "direction") header.domain &= ~tp2::session_reply_domain;
+      if (fault == "opcode") header.owner = tp2::session_joint_run;
+      if (fault == "flags") header.node = 1;
+      if (fault == "domain_count") header.domain++;
+      const auto result = wire::send_frame(pair.server, endpoint.key, header, std::as_bytes(std::span(words)),
+          limits, Clock::now()+2s, cancelled);
+      assert(result == wire::IoStatus::success);
+    } catch (...) { error = std::current_exception(); }
+    ::shutdown(pair.server, SHUT_RDWR);
+  });
+  const auto start = Clock::now();bool rejected = false;
+  auto link = tp2::SessionLinkTestAccess::attach(endpoint,0,pair.client);
+  try {const auto received = link->receive_reply();assert(received.opcode == opcode && received.values == words);}
+  catch (const std::runtime_error&) {rejected = true;}
+  peer.join();if (error) std::rethrow_exception(error);
+  assert(rejected == !fault.empty() && Clock::now()-start < 5s);
+}
+
 void production_endpoint_rejection() {
   std::atomic_bool cancelled{false};
   bool rejected = false;
@@ -351,6 +395,15 @@ void loopback_abort() {
 int main() {
   ::alarm(25); // A protocol regression must fail in finite time, including deadlocks.
   production_endpoint_rejection();
+  tcp_joint_reply(tp2::session_bank_hello_reply,8); // exact maximum: 37 words
+  for (const auto* fault : {"long","short","direction","opcode","flags","domain_count"})
+    tcp_joint_reply(tp2::session_bank_hello_reply,8,fault);
+  tcp_joint_reply(tp2::session_joint_ready,8);
+  for (const auto* fault : {"long","short","direction","opcode","flags","domain_count"})
+    tcp_joint_reply(tp2::session_joint_ready,8,fault);
+  for (std::size_t n=2;n<=8;++n) tcp_joint_reply(tp2::session_joint_reply,n);
+  for (const auto* fault : {"long","short","direction","opcode","flags","domain_count","count"})
+    tcp_joint_reply(tp2::session_joint_reply,8,fault);
   tcp_roundtrip();
   for(std::size_t count=1;count<=8;++count) tcp_bank_roundtrip(count);
   tcp_malformed_hello();

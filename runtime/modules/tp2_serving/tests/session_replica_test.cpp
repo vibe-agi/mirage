@@ -1577,6 +1577,15 @@ void cursor_stdio_opt_in() {
       } catch (const std::invalid_argument&) {
         refused = true;
       }
+      bool joint_refused = false;
+      std::ostringstream joint_output;
+      try {
+        tp2::serve_leader(head, "test", 50000, {}, input, joint_output, log, nullptr, {}, {}, config,
+                          tp2::SessionStdioMode::cursor_v4);
+      } catch (const std::invalid_argument& error) {
+        joint_refused = std::string(error.what()).find("cursor_v4") != std::string::npos;
+      }
+      check(joint_refused && joint_output.str().empty(), "unwired cursor_v4 clearly refuses before output");
       check(refused == (!resident || speculate), "cursor requires resident and speculation off");
       if (refused)
         check(output.str().empty(), "invalid cursor mode wrote ready");

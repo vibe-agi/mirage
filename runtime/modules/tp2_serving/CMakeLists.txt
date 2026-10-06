@@ -44,3 +44,9 @@ target_link_libraries(mirage_tp2_memory_protocol_test PRIVATE mirage_tp2_serving
 target_compile_options(mirage_tp2_memory_protocol_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
 add_test(NAME mirage_tp2_memory_protocol_test COMMAND mirage_tp2_memory_protocol_test)
 set_tests_properties(mirage_tp2_memory_protocol_test PROPERTIES TIMEOUT 30)
+
+add_executable(mirage_tp2_joint_protocol_test tests/joint_protocol_test.cpp)
+target_link_libraries(mirage_tp2_joint_protocol_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_joint_protocol_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+add_test(NAME mirage_tp2_joint_protocol_test COMMAND mirage_tp2_joint_protocol_test)
+set_tests_properties(mirage_tp2_joint_protocol_test PROPERTIES TIMEOUT 30)
