@@ -323,6 +323,32 @@ void cursor_sampled_interleaving() {
               one.output.tokens != two.output.tokens, "interleaving contaminated the shared sampler");
 }
 
+void legacy_preparation_capabilities_and_resume() {
+  FakeSlot slot(64, true, 256);
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  CursorRun run;
+  const auto id = engine.begin(command("prepared-legacy", 0, digest({}, 0), {0, 5, 6}, 2));
+  require(!slot.joint_state() && slot.joint_executor() == nullptr,
+          "legacy model unexpectedly advertised joint capability");
+  require(!engine.advance(id, {256, true}, run.observer(), cancel) &&
+              slot.state == std::vector<std::int64_t>({0, 5}) && run.admitted == 1 &&
+              run.prefilled == 0 && run.output.tokens.empty() && slot.full_runs == 0 &&
+              !engine.joint_authority(id), "legacy preparation consumed the draw or skipped admission");
+  const auto calls = slot.runs;
+  require(!engine.advance(id, {256, true}, run.observer(), cancel) && slot.runs == calls &&
+              run.admitted == 1 && run.prefilled == 0, "ready preparation repeated model work");
+  run.step(engine, slot, id, 0, 256, cancel);
+  require(run.output.tokens.size() == 1 && run.prefilled == 1, "scalar resumed preparation incorrectly");
+  const auto pending_calls = slot.runs;
+  require(!engine.advance(id, {256, true}, run.observer(), cancel) && slot.runs == pending_calls &&
+              run.output.tokens.size() == 1, "pending preparation consumed another draw");
+  run.finish(engine, slot, id, 0, 256, cancel);
+  require(run.result && run.result->stop == service::SessionStopReason::max_new_tokens &&
+              run.output.tokens.size() == 2 && run.prefilled == 1 && run.admitted == 1,
+          "legacy prepared terminal accounting differs");
+}
+
 void cursor_cancel_pending_output() {
   {
     FakeSlot slot(64, true, 4);
@@ -1530,6 +1556,7 @@ int main(int argc, char** argv) {
     cursor_interleaved_matches_isolated();
     cursor_sampled_interleaving();
     cursor_cancel_pending_output();
+    legacy_preparation_capabilities_and_resume();
     cursor_rollback_and_lost_state_replay();
     cursor_lost_state_while_yielded();
     cursor_fork_source_lease();

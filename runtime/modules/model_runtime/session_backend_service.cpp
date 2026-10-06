@@ -98,6 +98,67 @@ void SessionEngine::retire(RequestCursorId id) noexcept {
   cursors_.erase(found);
 }
 
+void SessionEngine::commit_inputs(Cursor& cursor, std::span<const std::int64_t> tokens) {
+  auto& history = histories_[cursor.command.slot];
+  ++cursor.result.forward_steps;
+  for (const auto token : tokens) history.push(token);
+}
+
+GenerateResult SessionEngine::finish(RequestCursorId id, SessionStopReason stop) {
+  const auto& cursor = cursors_.at(id);
+  const auto& history = histories_[cursor.command.slot];
+  auto result = cursor.result;
+  result.stop = stop;
+  result.position = history.tokens.size();
+  result.digest = history.digests.back();
+  retire(id);
+  return result;
+}
+
+std::optional<GenerateResult> SessionEngine::emit_output(RequestCursorId id,
+                                                        const GenerateObserver& observer,
+                                                        const std::atomic_bool& cancel_flag) {
+  auto& cursor = cursors_.at(id);
+  const auto& command = cursor.command;
+  const auto cancelled = [&] {
+    return cursor.cancelled || cancel_flag.load(std::memory_order_acquire);
+  };
+  if (!cursor.prefilled) {
+    cursor.prefilled = true;
+    if (observer.prefilled) observer.prefilled(cursor.result.reused, histories_[command.slot].tokens.size());
+  }
+  if (cancelled()) return finish(id, SessionStopReason::cancelled);
+  const auto next = cursor.sampled.value();
+  if (std::find(command.eos_ids.begin(), command.eos_ids.end(), next) != command.eos_ids.end())
+    return finish(id, SessionStopReason::eos);
+  if (next < 0 || static_cast<std::uint64_t>(next) >= vocab_size_)
+    throw std::runtime_error("model greedy token is outside the vocabulary");
+  if (observer.token && !observer.token(next)) return finish(id, SessionStopReason::cancelled);
+  ++cursor.result.completion_tokens;
+  cursor.pending_feed = next;
+  cursor.sampled.reset();
+  if (cursor.result.completion_tokens == command.max_new_tokens)
+    return finish(id, SessionStopReason::max_new_tokens);
+  if (cancelled()) return finish(id, SessionStopReason::cancelled);
+  return std::nullopt;
+}
+
+void SessionEngine::poison_joint(JointExecutor& executor) noexcept {
+  executor.poison();
+  sampling_cursor_ = 0;
+  for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
+    if (slots_[slot]->joint_executor() == &executor) needs_recovery_[slot] = true;
+  }
+  for (auto it = cursors_.begin(); it != cursors_.end();) {
+    const auto id = it->first;
+    const auto& cursor = it->second;
+    const bool affected = slots_[cursor.command.slot]->joint_executor() == &executor ||
+        (cursor.source_leased && slots_[*cursor.command.fork_from]->joint_executor() == &executor);
+    ++it;
+    if (affected) retire(id);
+  }
+}
+
 void SessionEngine::recover(std::size_t slot) {
   auto& history = histories_.at(slot);
   // A waiting fork still depends on this source's state. Captured forks own
@@ -188,13 +249,14 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
     }
   };
   const auto finish = [&](SessionStopReason stop) -> std::optional<GenerateResult> {
-    auto result = cursor.result;
-    result.stop = stop;
-    result.position = history.tokens.size();
-    result.digest = history.digests.back();
-    retire(id);
-    return result;
+    return this->finish(id, stop);
   };
+  const auto yield = [&]() -> std::optional<GenerateResult> {
+    ++cursor.revision;
+    return std::nullopt;
+  };
+  reject_unless(cancelled() || cursor.revision != std::numeric_limits<std::uint64_t>::max(),
+                "cursor revision exhausted");
   bool sampling_refused = false;
   try {
     if (cancelled()) {
@@ -288,12 +350,11 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       const auto tokens = std::span<const std::int64_t>(cursor.replay).subspan(cursor.replay_offset, count);
       if (cancelled()) return finish(SessionStopReason::cancelled);
       model.run(tokens, false);
-      ++cursor.result.forward_steps;
-      for (const auto token : tokens) history.push(token);
+      commit_inputs(cursor, tokens);
       cursor.replay_offset += count;
       if (cancelled()) return finish(SessionStopReason::cancelled);
       progress();
-      return std::nullopt;
+      return yield();
     }
     if (!cursor.hints_marked) {
       const auto prompt_end = command.keep + command.append.size();
@@ -310,45 +371,30 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       if (cancelled()) return finish(SessionStopReason::cancelled);
     }
     if (cursor.append_offset < command.append.size()) {
-      const auto count = std::min(limit, command.append.size() - cursor.append_offset);
+      const auto remaining = command.append.size() - cursor.append_offset;
+      if (budget.yield_before_draw && remaining == 1) return yield();
+      const auto count = std::min(limit, remaining - (budget.yield_before_draw ? 1 : 0));
       const auto tokens = std::span<const std::int64_t>(command.append).subspan(cursor.append_offset, count);
       const bool last = cursor.append_offset + count == command.append.size();
       if (cancelled()) return finish(SessionStopReason::cancelled);
       const auto next = model.run(tokens, last);
-      ++cursor.result.forward_steps;
-      for (const auto token : tokens) history.push(token);
+      commit_inputs(cursor, tokens);
       cursor.append_offset += count;
       if (last) cursor.sampled = next;
       if (cancelled()) return finish(SessionStopReason::cancelled);
       progress();
-      if (!last) return std::nullopt;
+      if (!last) return yield();
     } else if (cursor.pending_feed) {
+      if (budget.yield_before_draw) return yield();
       const auto feed = *cursor.pending_feed;
       if (cancelled()) return finish(SessionStopReason::cancelled);
       cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
-      ++cursor.result.forward_steps;
-      history.push(feed);
+      commit_inputs(cursor, std::span<const std::int64_t>(&feed, 1));
       cursor.pending_feed.reset();
       if (cancelled()) return finish(SessionStopReason::cancelled);
     }
-    if (!cursor.prefilled) {
-      cursor.prefilled = true;
-      if (observer.prefilled) observer.prefilled(cursor.result.reused, history.tokens.size());
-    }
-    if (cancelled()) return finish(SessionStopReason::cancelled);
-    const auto next = cursor.sampled.value();
-    if (std::find(command.eos_ids.begin(), command.eos_ids.end(), next) != command.eos_ids.end())
-      return finish(SessionStopReason::eos);
-    if (next < 0 || static_cast<std::uint64_t>(next) >= vocab_size_)
-      throw std::runtime_error("model greedy token is outside the vocabulary");
-    if (observer.token && !observer.token(next)) return finish(SessionStopReason::cancelled);
-    ++cursor.result.completion_tokens;
-    cursor.pending_feed = next;
-    cursor.sampled.reset();
-    if (cursor.result.completion_tokens == command.max_new_tokens)
-      return finish(SessionStopReason::max_new_tokens);
-    if (cancelled()) return finish(SessionStopReason::cancelled);
-    return std::nullopt;
+    if (auto result = emit_output(id, observer, cancel_flag)) return result;
+    return yield();
   } catch (...) {
     // Only the setter's non-mutating admission refusal is retryable without
     // recovery. Model and observer errors may leave partial device work even
@@ -358,6 +404,127 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
     // though sampling_cursor_ still names the previously running request.
     sampling_cursor_ = 0;
     retire(id);
+    throw;
+  }
+}
+
+std::optional<JointCursorAuthority> SessionEngine::joint_authority(RequestCursorId id) const {
+  const auto found = cursors_.find(id);
+  if (found == cursors_.end()) return std::nullopt;
+  const auto& cursor = found->second;
+  const auto slot = cursor.command.slot;
+  const auto& model = *slots_[slot];
+  if (cursor.cancelled || !cursor.admitted || !cursor.prepared || !cursor.hints_marked ||
+      cursor.source_leased || cursor.sampled || cursor.replay_offset != cursor.replay.size() ||
+      needs_recovery_[slot] || model.state_lost() || !model.joint_executor()) return std::nullopt;
+  const bool final_prompt = cursor.append_offset + 1 == cursor.command.append.size();
+  const bool pending = cursor.append_offset == cursor.command.append.size() && cursor.pending_feed;
+  if (!final_prompt && !pending) return std::nullopt;
+  const auto snapshot = model.joint_state();
+  const auto& history = histories_[slot];
+  if (!snapshot || !snapshot->healthy || snapshot->position != history.tokens.size() ||
+      snapshot->max_positions != model.max_positions()) return std::nullopt;
+  return JointCursorAuthority{cursor.revision, snapshot->generation, snapshot->position,
+                              history.digests.back()};
+}
+
+JointAdvanceResult SessionEngine::advance_joint(std::span<const JointCursorRef> refs,
+                                                JointExecutor& executor,
+                                                std::span<const GenerateObserver> observers,
+                                                const std::atomic_bool& cancel_flag) {
+  reject_unless(refs.size() >= 2 && refs.size() <= max_joint_rows &&
+                    refs.size() <= executor.max_rows() && observers.size() == refs.size(),
+                "joint extent differs");
+  std::array<JointDecodeRow, max_joint_rows> inputs{};
+  JointAdvanceResult result;
+  result.count = refs.size();
+  // Validate the complete vector before leases, histories or cursor state change.
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    const auto authority = joint_authority(refs[i].cursor);
+    reject_unless(authority && *authority == refs[i].expected, "joint authority differs");
+    const auto& cursor = cursors_.at(refs[i].cursor);
+    const auto slot = cursor.command.slot;
+    reject_unless(slots_[slot]->joint_executor() == &executor, "joint executor differs");
+    for (std::size_t j = 0; j < i; ++j)
+      reject_unless(refs[j].cursor != refs[i].cursor && inputs[j].slot != slot,
+                    "joint member is duplicated");
+    reject_unless(cursor.revision != std::numeric_limits<std::uint64_t>::max(),
+                  "cursor revision exhausted");
+    const auto& sampling = cursor.command.sampling;
+    reject_unless(std::isfinite(sampling.temperature) && sampling.temperature >= 0.0F &&
+                      sampling.temperature <= 1000.0F && std::isfinite(sampling.top_p) &&
+                      sampling.top_p > 0.0F && sampling.top_p <= 1.0F &&
+                      (sampling.greedy() || slots_[slot]->supports_sampling()),
+                  "joint sampling differs");
+    const auto snapshot = slots_[slot]->joint_state();
+    reject_unless(snapshot && snapshot->healthy && snapshot->generation == authority->generation &&
+                      snapshot->position == authority->position &&
+                      snapshot->max_positions == slots_[slot]->max_positions() &&
+                      snapshot->position < snapshot->max_positions,
+                  "joint state or capacity differs");
+    const auto token = cursor.pending_feed ? *cursor.pending_feed : cursor.command.append.back();
+    reject_unless(token >= 0 && static_cast<std::uint64_t>(token) < vocab_size_,
+                  "joint token is outside the vocabulary");
+    inputs[i] = {slot, authority->generation, authority->position, token, sampling};
+    result.rows[i].cursor = refs[i].cursor;
+  }
+  const auto cancel_all = [&] {
+    for (std::size_t i = 0; i < refs.size(); ++i)
+      result.rows[i].terminal = finish(refs[i].cursor, SessionStopReason::cancelled);
+  };
+  if (cancel_flag.load(std::memory_order_acquire)) {
+    cancel_all();
+    return result;
+  }
+  const auto rows = std::span<const JointDecodeRow>(inputs.data(), refs.size());
+  executor.validate(rows);  // RequestRejected is a strictly nonmutating admission refusal.
+  for (const auto& row : rows) {
+    auto& history = histories_[row.slot];
+    history.tokens.reserve(history.tokens.size() + 1);
+    history.digests.reserve(history.digests.size() + 1);
+  }
+  if (cancel_flag.load(std::memory_order_acquire)) {
+    cancel_all();
+    return result;
+  }
+  try {
+    const auto draws = executor.run(rows);
+    sampling_cursor_ = 0;
+    if (draws.count != refs.size()) throw std::runtime_error("joint result extent differs");
+    for (std::size_t i = 0; i < refs.size(); ++i) {
+      const auto& draw = draws.rows[i];
+      const auto& row = inputs[i];
+      if (draw.slot != row.slot || draw.generation != row.generation ||
+          draw.position != row.position + 1 || draw.token < 0 ||
+          static_cast<std::uint64_t>(draw.token) >= vocab_size_)
+        throw std::runtime_error("joint draw differs");
+    }
+    // Every consumed input is committed before any output observer runs.
+    for (std::size_t i = 0; i < refs.size(); ++i) {
+      auto& cursor = cursors_.at(refs[i].cursor);
+      commit_inputs(cursor, std::span<const std::int64_t>(&inputs[i].token, 1));
+      if (cursor.pending_feed) cursor.pending_feed.reset();
+      else ++cursor.append_offset;
+      cursor.sampled = draws.rows[i].token;
+    }
+    if (cancel_flag.load(std::memory_order_acquire)) {
+      cancel_all();
+      return result;
+    }
+    for (std::size_t i = 0; i < refs.size(); ++i) {
+      const auto id = refs[i].cursor;
+      if (cancel_flag.load(std::memory_order_acquire))
+        result.rows[i].terminal = finish(id, SessionStopReason::cancelled);
+      else
+        result.rows[i].terminal = emit_output(id, observers[i], cancel_flag);
+      if (!result.rows[i].terminal) {
+        ++cursors_.at(id).revision;
+        result.rows[i].next = joint_authority(id);
+      }
+    }
+    return result;
+  } catch (...) {
+    poison_joint(executor);
     throw;
   }
 }

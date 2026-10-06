@@ -17,6 +17,8 @@
 // docs/plans/deepseek-v4-0731-serving.md. This module owns only the
 // model-independent algorithm and transport; targets implement SlotModel.
 
+#include "joint_decode.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -31,20 +33,6 @@
 #include <vector>
 
 namespace mirage::model_service {
-
-// Generic sampling parameters of one request (protocol v2 "sampling"). The
-// default (temperature 0) is greedy decoding. How a target turns them into a
-// token is its own exact definition, but the draw for the token at absolute
-// position p may depend only on the logits, these parameters and p, so a
-// continued session draws what a fresh run of the same prompt draws.
-struct SamplingParams final {
-  float temperature{0.0F};
-  float top_p{1.0F};
-  std::uint32_t top_k{0};  // 0 = no top-k cut
-  std::uint64_t seed{0};
-  [[nodiscard]] bool greedy() const noexcept { return !(temperature > 0.0F); }
-  friend bool operator==(const SamplingParams&, const SamplingParams&) = default;
-};
 
 // Why the engine names a rollback point (SlotModel::mark_rollback_point).
 enum class RollbackHint : std::uint8_t {
@@ -63,6 +51,8 @@ enum class RollbackHint : std::uint8_t {
 class SlotModel {
  public:
   virtual ~SlotModel() = default;
+  [[nodiscard]] virtual std::optional<JointStateSnapshot> joint_state() const { return std::nullopt; }
+  [[nodiscard]] virtual JointExecutor* joint_executor() const noexcept { return nullptr; }
   [[nodiscard]] virtual std::uint64_t max_positions() const = 0;
   // Largest token count accepted by one run() (1 = scalar prefill).
   [[nodiscard]] virtual std::size_t max_run_tokens() const { return 1; }
@@ -187,6 +177,18 @@ using RequestCursorId = std::uint64_t;
 
 struct AdvanceBudget final {
   std::size_t max_input_tokens{256};
+  bool yield_before_draw{false};
+};
+
+struct JointCursorResult final {
+  RequestCursorId cursor{};
+  std::optional<GenerateResult> terminal;
+  std::optional<JointCursorAuthority> next;
+};
+
+struct JointAdvanceResult final {
+  std::array<JointCursorResult, max_joint_rows> rows{};
+  std::size_t count{};
 };
 
 class SessionEngine final {
@@ -208,6 +210,10 @@ class SessionEngine final {
   // Marks an active cursor; unknown/retired IDs are harmless. The next advance
   // returns cancelled without new model work and releases its leases.
   void cancel(RequestCursorId id);
+  [[nodiscard]] std::optional<JointCursorAuthority> joint_authority(RequestCursorId id) const;
+  JointAdvanceResult advance_joint(std::span<const JointCursorRef> refs, JointExecutor& executor,
+                                  std::span<const GenerateObserver> observers,
+                                  const std::atomic_bool& cancel);
 
   // Throws RequestRejected (slot untouched) or any model error (slot state
   // unknown; call recover()).
@@ -237,6 +243,7 @@ class SessionEngine final {
   struct Cursor final {
     GenerateCommand command;
     GenerateResult result;
+    std::uint64_t revision{1};
     std::vector<std::int64_t> replay;
     std::size_t replay_offset{}, append_offset{};
     // A sampled token has not been emitted; a pending feed has been emitted
@@ -245,6 +252,12 @@ class SessionEngine final {
     bool prepared{}, admitted{}, hints_marked{}, prefilled{}, cancelled{}, source_leased{};
     std::chrono::steady_clock::time_point reported{std::chrono::steady_clock::now()};
   };
+  friend struct JointSessionEngineTestAccess;
+  void commit_inputs(Cursor& cursor, std::span<const std::int64_t> tokens);
+  GenerateResult finish(RequestCursorId id, SessionStopReason stop);
+  std::optional<GenerateResult> emit_output(RequestCursorId id, const GenerateObserver& observer,
+                                             const std::atomic_bool& cancel);
+  void poison_joint(JointExecutor& executor) noexcept;
   void release_source(Cursor& cursor) noexcept;
   void retire(RequestCursorId id) noexcept;
 

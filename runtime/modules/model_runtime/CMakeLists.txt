@@ -275,3 +275,8 @@ if(TARGET mirage_package_runtime AND TARGET mirage_cuda_runtime_api)
                          TIMEOUT 240 LABELS "cuda;hardware;experiment")
   endif()
 endif()
+
+add_executable(mirage_joint_session_engine_test tests/joint_session_engine_test.cpp)
+target_link_libraries(mirage_joint_session_engine_test PRIVATE mirage_session_backend_service)
+target_compile_options(mirage_joint_session_engine_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_joint_session_engine_test COMMAND mirage_joint_session_engine_test)
