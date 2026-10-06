@@ -18,7 +18,7 @@ target_compile_options(mirage_tp2_serving PRIVATE -Wall -Wextra -Wpedantic -Werr
 # prefill payloads, sampling words, multi-frame commands), Memory Rule H4, the
 # fail-stop exit (a forked child) and the TCP close probe.
 add_executable(mirage_tp2_serving_test tests/session_replica_test.cpp)
-target_link_libraries(mirage_tp2_serving_test PRIVATE mirage_tp2_serving)
+target_link_libraries(mirage_tp2_serving_test PRIVATE mirage_tp2_serving mirage_deepseek_v41_prefill_driver)
 target_compile_options(mirage_tp2_serving_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
 add_test(NAME mirage_tp2_serving_test COMMAND mirage_tp2_serving_test)
 set_tests_properties(mirage_tp2_serving_test PROPERTIES TIMEOUT 60)

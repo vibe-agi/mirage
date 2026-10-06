@@ -386,7 +386,7 @@ class SessionReplica final {
       require(!bank_, "resident bank already negotiated");
       auto bank = initial_bank();
       const auto hello = resident_protocol::hello(bank);
-      const auto command = receive_long(link, 20);
+      const auto command = receive_long(link, hello.size());
       require(command.opcode == session_bank_hello && command.flags == 0 &&
                   command.position == 0 && command.values == hello, "resident hello differs");
       link.reply(session_bank_hello_reply, 0, 0, hello);

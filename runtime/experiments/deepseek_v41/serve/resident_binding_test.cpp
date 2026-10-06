@@ -66,7 +66,7 @@ struct HostPlatform final : mr::ExecutionPlatform {
   void quiesce(mr::StreamHandle) noexcept override { ++operations; }
 };
 void native_port() {
-  for(std::size_t count : {2U,4U}) {
+  for(std::size_t count : {1U,2U,3U,4U,5U,6U,7U,8U}) {
     Layout shape;
     mr::PlanSpec plan; plan.target_sm="sm_test"; plan.max_sessions=1; plan.max_positions=4096;
     std::vector<std::size_t> mutable_ids;
@@ -135,7 +135,7 @@ void native_port() {
     }
     states.open(1,st::CheckpointKind::turn);
     const auto before_open=platform->operations;
-    rejects([&]{states.select(0);});
+    rejects([&]{states.select(count>1?0:count);});
     check(platform->operations==before_open && port.active()==count-1);
     states.discard_open();
     auto old=port.snapshot(count-1).generation;
@@ -144,15 +144,34 @@ void native_port() {
     rejects([&]{port.bind(count-1,old);});
     session.bind_state(session.conversation_state(0).handle);
     check(port.active()==0);
-    rejects([&]{states.select(1);});
+    rejects([&]{states.select(count>1?1:count);});
   }
+}
+void canonical_environment_counts() {
+  const char* original=std::getenv("MIRAGE_V41_RESIDENT_STATES");
+  const std::optional<std::string> saved=original?std::optional<std::string>(original):std::nullopt;
+  check(unsetenv("MIRAGE_V41_RESIDENT_STATES")==0);
+  check(serve::resident_state_count()==0);
+  for(unsigned count=0;count<=8;++count) {
+    check(setenv("MIRAGE_V41_RESIDENT_STATES",std::to_string(count).c_str(),1)==0);
+    check(serve::resident_state_count()==count);
+  }
+  for(const auto* value:{"","9","-1","+1"," 1","1 ","01","00","10","1\n"}) {
+    check(setenv("MIRAGE_V41_RESIDENT_STATES",value,1)==0);
+    rejects([]{serve::resident_state_count();});
+  }
+  if(saved) check(setenv("MIRAGE_V41_RESIDENT_STATES",saved->c_str(),1)==0);
+  else check(unsetenv("MIRAGE_V41_RESIDENT_STATES")==0);
 }
 void admission() {
   Layout layout;
   st::Config config; config.side_slots=0; config.aux_positions=0;
-  const auto expected=12*5267456ULL;
-  check(serve::admit_resident_checkpoints(layout.views,4096,2,config,expected)==expected);
-  rejects([&]{serve::admit_resident_checkpoints(layout.views,4096,2,config,expected-1);});
+  for(std::size_t count=1;count<=8;++count) {
+    const auto expected=(8+4*(count-1))*5267456ULL;
+    check(serve::admit_resident_checkpoints(layout.views,4096,count,config,expected)==expected);
+    rejects([&]{serve::admit_resident_checkpoints(layout.views,4096,count,config,expected-1);});
+  }
+  for(auto count:{0U,9U}) rejects([&]{serve::admit_resident_checkpoints(layout.views,4096,count,config,UINT64_MAX);});
   config.aux_checkpoints=SIZE_MAX;
   rejects([&]{serve::admit_resident_checkpoints(layout.views,4096,4,config,UINT64_MAX);});
   char directory[]="/tmp/mirage-resident-binding-XXXXXX";
@@ -176,7 +195,7 @@ template void serve::run_resident_gate<st::SessionStates>(
     mirage::tp2_serving::SessionReplica<st::SessionStates>&,std::uint64_t,
     mirage::tp2_serving::MemoryGuard*,std::ostream&);
 int main() { try {
-  for(int count : {2,4}) {
+  for(int count : {1,2,3,4,5,6,7,8}) {
     std::vector<std::unique_ptr<Layout>> layouts;
     std::vector<serve::PrefillStateBinding> records;
     for(int s=0;s<count;++s) {
@@ -207,6 +226,7 @@ int main() { try {
     bad=layouts[0]->views; bad[1].device=reinterpret_cast<void*>(UINTPTR_MAX-3); rejects([&]{serve::make_prefill_state_binding(bad,4096);});
     rejects([&]{serve::make_prefill_state_binding(layouts[0]->views,UINT64_MAX);});
   }
+  canonical_environment_counts();
   native_port();
   admission();
   std::puts("resident binding PASS"); return 0;

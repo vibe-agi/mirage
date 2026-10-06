@@ -23,11 +23,18 @@ use std::{
 };
 
 pub async fn cpp() -> Arc<CursorStdioBackend> {
+    cpp_with_args(&[]).await
+}
+pub async fn cpp_with_slots(count: usize) -> Arc<CursorStdioBackend> {
+    assert!((1..=8).contains(&count));
+    cpp_with_args(&["--slots".to_string(), count.to_string()]).await
+}
+async fn cpp_with_args(args: &[String]) -> Arc<CursorStdioBackend> {
     let path = std::env::var("MIRAGE_CURSOR_CPU_BACKEND").expect("set MIRAGE_CURSOR_CPU_BACKEND to the built actual C++ CPU harness; this gate must run explicitly");
     Arc::new(
         CursorStdioBackend::spawn(
             Path::new(&path),
-            &[],
+            args,
             CursorTransportConfig {
                 ready_timeout: Duration::from_secs(10),
                 operation_timeout: Duration::from_secs(5),
@@ -316,6 +323,7 @@ pub struct CppExchange {
     pub command: CppCommand,
     pub boundary: &'static str,
     pub position: Option<usize>,
+    pub digest: Option<u64>,
     pub token_count: usize,
     pub prefilled: bool,
     pub completion_tokens: Option<usize>,
@@ -472,6 +480,11 @@ impl CursorBackend for TracedCpp {
                     command: metadata,
                     boundary,
                     position,
+                    digest: match &batch.boundary {
+                        CursorBoundary::Yield { digest, .. } => Some(*digest),
+                        CursorBoundary::Done(done) => Some(done.digest),
+                        _ => None,
+                    },
                     token_count,
                     prefilled: batch
                         .observations

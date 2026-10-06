@@ -387,7 +387,7 @@ v4st::Config resident_config() {
   return c;
 }
 void resident_selection_preserves_histories() {
-  for (auto count : {2U, 4U}) {
+  for (auto count : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}) {
     ResidentPort port(count); CountingOps ops;
     v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
     mirage::experiments::deepseek_v41::serve::SessionCheckpoints adapter(states, 40);
@@ -419,20 +419,20 @@ void resident_selection_preserves_histories() {
   }
 }
 void resident_reset_isolated() {
-  ResidentPort port(4); CountingOps ops;
+  ResidentPort port(8); CountingOps ops;
   v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
-  for (std::size_t i = 0; i < 4; ++i) { states.select(i); port.fill(0x31 + i, 301); states.checkpoint(v4st::CheckpointKind::turn); }
-  states.reset(1, true);
-  check(states.generation(1) == 2 && port.position() == 0 && states.checkpoints(1).empty(), "reset replaces only target generation and checkpoints");
-  for (auto i : {0U, 2U, 3U}) {
+  for (std::size_t i = 0; i < 8; ++i) { states.select(i); port.fill(0x31 + i, 301); states.checkpoint(v4st::CheckpointKind::turn); }
+  states.reset(7, true);
+  check(states.generation(7) == 2 && port.position() == 0 && states.checkpoints(7).empty(), "reset replaces only target generation and checkpoints");
+  for (auto i : {0U, 1U, 2U, 3U, 4U, 5U, 6U}) {
     states.select(i);
     check(port.position() == 301 && states.generation(i) == 1 && states.best(i, 301) == 301, "other state ownership survives full reset");
     check(*static_cast<unsigned char*>(states.regions()[0].device) == 0x31 + i, "other resident bytes survive full reset");
   }
   port.poison = true;
-  check(throws([&] { states.reset(0, true); }) && states.active() == 3, "poisoned lane cannot reset inactive history");
-  states.reset(3, true);
-  check(!port.poison && states.generation(3) == 2, "poisoned active history can reset");
+  check(throws([&] { states.reset(0, true); }) && states.active() == 6, "poisoned lane cannot reset inactive history");
+  states.reset(6, true);
+  check(!port.poison && states.generation(6) == 2, "poisoned active history can reset");
 }
 void resident_open_checkpoint_blocks_switch() {
   ResidentPort port(2); CountingOps ops;
@@ -455,10 +455,10 @@ void resident_bad_binding_is_atomic() {
 
 
 void resident_fork_copies_valid_rows() {
-  for (auto position : {301U, 302U}) for (auto active : {0U, 1U, 2U}) {
-    ResidentPort port(4); CountingOps ops;
+  for (auto position : {301U, 302U}) for (auto active : {0U, 1U, 6U, 7U}) {
+    ResidentPort port(8); CountingOps ops;
     v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
-    for (auto slot : {0U, 1U, 2U, 3U}) {
+    for (auto slot : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U}) {
       states.select(slot); port.fill(0x10 + slot, position);
       states.checkpoint(v4st::CheckpointKind::shared_prefix);
       // Append rows below the checkpoint remain valid; future rows are poison.
@@ -483,21 +483,21 @@ void resident_fork_copies_valid_rows() {
     port.set_position(400);
     states.select(active);
     std::vector<std::vector<unsigned char>> inactive_bytes;
-    for (auto slot : {0U, 2U, 3U})
+    for (auto slot : {0U, 1U, 2U, 3U, 4U, 5U, 6U})
       for (const auto& r : v41::layout_v41(port.plans[slot]->views, 0, 4096))
         if (r.role != v4st::Role::scratch) {
           const auto* b = static_cast<const unsigned char*>(r.device);
           inactive_bytes.emplace_back(b, b + r.bytes);
         }
     const auto allocations = ops.allocations; ops.ranges.clear();
-    states.fork(1, 0, position);
-    check(states.active() == 1 && port.position() == position && states.generation(1) == 2 && states.forks() == 1,
+    states.fork(7, 0, position);
+    check(states.active() == 7 && port.position() == position && states.generation(7) == 2 && states.forks() == 1,
           "resident fork publishes target position and generation");
-    check(states.checkpoints(1) == std::vector<std::uint64_t>{position} && states.best(0, position) == position,
+    check(states.checkpoints(7) == std::vector<std::uint64_t>{position} && states.best(0, position) == position,
           "resident fork retains independent checkpoint");
     check(ops.allocations == allocations, "fork uses preallocated pool");
     std::size_t saved = 0;
-    for (auto slot : {0U, 2U, 3U})
+    for (auto slot : {0U, 1U, 2U, 3U, 4U, 5U, 6U})
       for (const auto& r : v41::layout_v41(port.plans[slot]->views, 0, 4096))
         if (r.role != v4st::Role::scratch)
           check(std::memcmp(r.device, inactive_bytes[saved++].data(), r.bytes) == 0,
@@ -532,7 +532,7 @@ void resident_fork_copies_valid_rows() {
     check(port.position() == 400 && states.best(2, position) == position && states.generation(2) == 1,
           "fork preserves third state ownership");
     check(*static_cast<unsigned char*>(states.regions()[0].device) == 0x12, "fork preserves third state bytes");
-    states.select(1); port.fill(0x99, 350); states.restore(position);
+    states.select(7); port.fill(0x99, 350); states.restore(position);
     check(*static_cast<unsigned char*>(states.regions()[1].device) == 0x10, "fork checkpoint can restore target");
   }
 }

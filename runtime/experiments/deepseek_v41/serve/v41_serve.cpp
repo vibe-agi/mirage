@@ -1754,7 +1754,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     replica.negotiate();
     warm_up_session(replica);
     if (resident_gate) {
-      require(resident && resident_port->count()>=2, "resident gate requires two or four states");
+      require(resident && resident_port->count()>=2, "resident gate requires at least two states");
       prefill::run_resident_gate(replica, vocab, guard, std::cerr);
       const auto memory = rank.runtime->state_bank_memory();
       std::cerr << "v41_resident_gate_memory rank=0 diagnostics=aggregate bank_bytes=" << memory.total_bytes
@@ -1917,7 +1917,7 @@ Arguments parse(int argc, char** argv) {
     result.serve = args[1] == "--serve-session";
     result.prefill_gate = args[1] == "--prefill-gate";
     result.resident_gate = args[1] == "--resident-gate";
-    if (result.resident_gate) require(prefill::resident_state_count()>=2, "resident gate requires two or four states");
+    if (result.resident_gate) require(prefill::resident_state_count()>=2, "resident gate requires at least two states");
     if ((result.serve || result.resident_gate) && prefill::resident_state_count())
       require(setenv("MIRAGE_V4_SAMPLER_EAGER", "1", 1)==0, "cannot select eager resident sampler");
     return result;

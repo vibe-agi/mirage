@@ -13,7 +13,7 @@ void run_resident_gate(tp2_serving::SessionReplica<States>& replica, std::uint64
   using Model = tp2_serving::ReplicaSlotModel<States>;
   const auto count = replica.states().slot_count();
   const auto require = [](bool ok,const char* why) { if(!ok) throw std::runtime_error(why); };
-  require(count==2 || count==4,"resident gate needs two/four states");
+  require(count>=2 && count<=8,"resident gate needs two through eight states");
   std::vector<std::unique_ptr<Model>> models;
   std::vector<service::SlotModel*> slots;
   for(std::size_t slot=0;slot<count;++slot) {
@@ -70,7 +70,7 @@ void run_resident_gate(tp2_serving::SessionReplica<States>& replica, std::uint64
     out << "v41_resident_gate_mode sampling=" << (sampled?"temperature1_top_p.95_seed7":"greedy")
         << " diagnostics=aggregate budget=256 outputs=16\n";
     const service::SamplingParams sampling=sampled?service::SamplingParams{1.F,.95F,0,7}:service::SamplingParams{};
-    const std::array<std::size_t,4> lengths{301,302,513,769};
+    const std::array<std::size_t,8> lengths{301,302,513,769,1025,1281,1537,1793};
     std::vector<service::GenerateCommand> commands(count);
     std::vector<Evidence> reference(count),alternating(count);
     for(std::size_t slot=0;slot<count;++slot) {

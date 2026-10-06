@@ -92,7 +92,7 @@ pub fn parse_ready(bytes: &[u8]) -> Result<CursorCapabilities, String> {
         || c.model.is_empty()
         || c.model.len() > 256
         || c.vocab_size == 0
-        || !matches!(c.slots.len(), 1 | 2 | 4)
+        || !(1..=8).contains(&c.slots.len())
         || c.slots
             .iter()
             .any(|s| s.max_positions < 2 || s.max_positions != c.slots[0].max_positions)
@@ -779,6 +779,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn ready_supports_all_resident_counts_and_rejects_mismatch() {
+        let mut ready: serde_json::Value = serde_json::from_str(READY).unwrap();
+        for count in 1..=8 {
+            ready["capabilities"]["slots"] =
+                serde_json::json!(vec![serde_json::json!({"max_positions": 64}); count]);
+            ready["capabilities"]["max_active"] = count.into();
+            let caps = parse_ready(&serde_json::to_vec(&ready).unwrap()).unwrap();
+            assert_eq!(caps.info.slots, vec![64; count]);
+            assert_eq!(caps.max_active, count);
+            ready["capabilities"]["max_active"] = (count + 1).into();
+            assert!(parse_ready(&serde_json::to_vec(&ready).unwrap()).is_err());
+            ready["capabilities"]["max_active"] = count.into();
+            ready["capabilities"]["slots"][count - 1]["max_positions"] = 63.into();
+            if count > 1 {
+                assert!(parse_ready(&serde_json::to_vec(&ready).unwrap()).is_err());
+            }
+        }
+        for count in [0, 9] {
+            ready["capabilities"]["slots"] =
+                serde_json::json!(vec![serde_json::json!({"max_positions": 64}); count]);
+            ready["capabilities"]["max_active"] = count.into();
+            assert!(parse_ready(&serde_json::to_vec(&ready).unwrap()).is_err());
+        }
     }
     #[test]
     fn invalid_batch_is_fatal() {

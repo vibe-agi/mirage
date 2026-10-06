@@ -2457,7 +2457,7 @@ std::unique_ptr<ModelRuntime> bank_runtime(Fixture& f, std::size_t count,
 }
 
 void test_resident_bank_interleaves_real_histories() {
-  for (const auto count : {2U, 4U}) for (const auto capacity : {524288ULL, 1048576ULL}) {
+  for (const auto count : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}) for (const auto capacity : {524288ULL, 1048576ULL}) {
     Fixture f;
     f.context.deferred_platform = f.platform.get();
     auto runtime = bank_runtime(f, count, capacity);
@@ -2467,10 +2467,10 @@ void test_resident_bank_interleaves_real_histories() {
                 memory.total_bytes == runtime->snapshot().reserved_session_bytes,
             "bank payload accounting differs");
     auto session = runtime->open_session();
-    std::array<candidate::ConversationStateHandle, 4> handles{};
-    std::array<void*,4> addresses{};
-    std::array<std::array<std::int32_t, 4>,4> expected{};
-    std::array<std::array<std::array<std::int32_t,3>,4>,4> bytes{};
+    std::vector<candidate::ConversationStateHandle> handles(count);
+    std::vector<void*> addresses(count);
+    std::vector<std::array<std::int32_t, 4>> expected(count);
+    std::vector<std::array<std::array<std::int32_t,3>,4>> bytes(count);
     for (std::size_t state = 0; state < count; ++state) {
       Fixture isolated;
       auto r = bank_runtime(isolated, 1, capacity);

@@ -190,10 +190,11 @@ void tcp_roundtrip() {
 // Real SessionReplica negotiation and dispatch over authenticated TCP.
 struct BankStates {
   enum class Kind { periodic };
-  std::array<std::uint64_t, 2> positions{}, generations{1, 1};
+  std::vector<std::uint64_t> positions, generations;
+  explicit BankStates(std::size_t count=2):positions(count),generations(count,(1ULL<<63)+7) {}
   std::size_t selected{};
   std::size_t active() const { return selected; }
-  std::size_t slot_count() const { return 2; }
+  std::size_t slot_count() const { return positions.size(); }
   std::uint64_t capacity(std::size_t) const { return 100; }
   bool lost(std::size_t) const { return false; }
   std::uint64_t best(std::size_t, std::uint64_t) const { return 0; }
@@ -217,9 +218,9 @@ tp2::ReplicaHooks bank_hooks(BankStates& states) {
   return result;
 }
 
-void tcp_bank_roundtrip() {
+void tcp_bank_roundtrip(std::size_t count) {
   TcpPair pair; const auto endpoint = config(pair.listener.port);
-  BankStates hs, ws; std::exception_ptr error; std::uint64_t proof{};
+  BankStates hs(count), ws(count); std::exception_ptr error; std::uint64_t proof{};
   std::ostringstream log;
   tp2::MemoryGuard guard({}, "worker", log, [] { return 10ULL << 30; });
   std::thread worker([&] {
@@ -234,9 +235,9 @@ void tcp_bank_roundtrip() {
     tp2::SessionReplica<BankStates> replica(hs, link.get(), bank_hooks(hs));
     replica.negotiate();
     for (std::size_t i = 0; i < 8; ++i)
-      assert(replica.run(i % 2, std::array<std::int64_t, 1>{7}, true, {}) == 8);
+      assert(replica.run(i % count, std::array<std::int64_t, 1>{7}, true, {}) == 8);
     assert(replica.peer_memory()->available == 10ULL << 30);
-    replica.reset(1); replica.close();
+    replica.reset(count-1); replica.close();
   } catch (...) { ::shutdown(pair.client, SHUT_RDWR); worker.join(); throw; }
   worker.join(); if (error) std::rethrow_exception(error);
   assert(proof == 8 && hs.positions == ws.positions && hs.generations == ws.generations);
@@ -263,7 +264,13 @@ void tcp_hello_fault(const std::string& fault) {
       if (fault == "position") reply.position++;
       if (fault == "flags") reply.node = 1;
       if (fault == "version") words[0]++;
-      if (fault == "count") words[1] = 3;
+      if (fault == "count") words[1] = 9;
+      if (fault == "zero_count") words[1] = 0;
+      if (fault == "rank_count") {
+        words.resize(16,0); words[1]=3;
+        words[12]=3; words[13]=1; words[15]=100;
+        reply.domain=tp2::session_reply_domain|16U;
+      }
       if (fault == "negative_count") words[1] = -1;
       if (fault == "overflow_count") words[1] = std::numeric_limits<std::int64_t>::max();
       if (fault == "generation") words[5]++;
@@ -345,10 +352,10 @@ int main() {
   ::alarm(25); // A protocol regression must fail in finite time, including deadlocks.
   production_endpoint_rejection();
   tcp_roundtrip();
-  tcp_bank_roundtrip();
+  for(std::size_t count=1;count<=8;++count) tcp_bank_roundtrip(count);
   tcp_malformed_hello();
   for (const auto* fault : {"opcode", "direction", "sequence", "position", "flags", "version", "count",
-        "negative_count", "overflow_count", "generation", "capacity", "features", "short", "long",
+        "zero_count", "rank_count", "negative_count", "overflow_count", "generation", "capacity", "features", "short", "long",
         "deployment", "connection", "authentication", "health_opcode"}) tcp_hello_fault(fault);
   for (const auto* fault : {"direction", "domain_count", "sequence", "replay", "position", "deployment",
                             "connection", "session", "opcode", "flags", "kind", "short", "long",

@@ -1,5 +1,7 @@
 // A real stdio child for CPU transport interoperability, not a numerical oracle.
 #include <iostream>
+#include <memory>
+#include <string_view>
 #include <vector>
 
 #include "cursor_backend_service.hpp"
@@ -39,11 +41,24 @@ class CpuSlot final : public s::SlotModel {
   s::SamplingParams sampling_;
 };
 }  // namespace
-int main() {
+int main(int argc, char** argv) {
   try {
-    CpuSlot first, second;
-    s::SessionEngine engine({&first, &second}, 1024);
-    s::SessionBackendInfo info{"cursor-cpu-fixture", 1024, {1048576, 1048576}, true, 256};
+    std::size_t count=2;
+    if(argc!=1) {
+      if(argc!=3 || std::string_view(argv[1])!="--slots" ||
+          std::string_view(argv[2]).size()!=1 || argv[2][0]<'1' || argv[2][0]>'8')
+        throw std::runtime_error("usage: cursor CPU backend [--slots N], N is 1 through 8");
+      count=static_cast<std::size_t>(argv[2][0]-'0');
+    }
+    std::vector<std::unique_ptr<CpuSlot>> storage;
+    std::vector<s::SlotModel*> slots;
+    for(std::size_t slot=0;slot<count;++slot) {
+      storage.push_back(std::make_unique<CpuSlot>());
+      slots.push_back(storage.back().get());
+    }
+    s::SessionEngine engine(slots, 1024);
+    s::SessionBackendInfo info{"cursor-cpu-fixture", 1024,
+                             std::vector<std::uint64_t>(count,1048576), true, 256};
     s::serve_cursor_stdio(engine, info, std::cin, std::cout);
     return 0;
   } catch (const std::exception& failure) {

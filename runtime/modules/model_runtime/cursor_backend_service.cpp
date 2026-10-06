@@ -157,7 +157,7 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
                info.vocab_size <= std::numeric_limits<std::uint32_t>::max() &&
                info.slot_positions.size() == engine.slot_count() && info.prefill_chunk > 0,
            "cursor capability differs");
-  protocol(engine.slot_count() == 1 || engine.slot_count() == 2 || engine.slot_count() == 4,
+  protocol(engine.slot_count() >= 1 && engine.slot_count() <= 8,
            "cursor slot count differs");
   protocol(std::all_of(info.slot_positions.begin(), info.slot_positions.end(),
                        [&](auto n) { return n >= 2 && n == info.slot_positions.front(); }),

@@ -13,8 +13,8 @@ inline std::size_t resident_state_count() {
   const char* raw=std::getenv("MIRAGE_V41_RESIDENT_STATES");
   if(!raw) return 0;
   const std::string_view value(raw);
-  deepseek_v4_state::ensure(value=="0"||value=="1"||value=="2"||value=="4",
-                           "MIRAGE_V41_RESIDENT_STATES must be 0, 1, 2 or 4");
+  deepseek_v4_state::ensure(value.size()==1 && value[0]>='0' && value[0]<='8',
+                           "MIRAGE_V41_RESIDENT_STATES must be a single digit from 0 through 8");
   return value[0]-'0';
 }
 inline std::uint64_t resident_budget_term(const std::filesystem::path& manifest,const std::string& name) {
@@ -55,7 +55,7 @@ inline std::size_t admit_resident_checkpoints(const std::vector<deepseek_v4_stat
     std::uint64_t capacity, std::size_t count, const deepseek_v4_state::Config& config,
     std::uint64_t admitted) {
   using deepseek_v4_state::ensure;
-  ensure(count==1 || count==2 || count==4,"resident checkpoint bank count invalid");
+  ensure(count>=1 && count<=8,"resident checkpoint bank count invalid");
   std::size_t bytes=0;
   for(const auto& region:deepseek_v41_state::layout_v41(views,0,capacity)) {
     ensure(region.checkpoint_bytes<=SIZE_MAX-bytes,"resident checkpoint bytes overflow");

@@ -8,6 +8,7 @@
 // and peer_closed() sees the peer's close of an idle TCP link.
 #include "fail_stop.hpp"
 #include "session_replica.hpp"
+#include "../../../experiments/deepseek_v41/serve/resident_gate.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -1266,7 +1267,7 @@ tp2::ReplicaHooks bank_hooks(ToyModel& model, ToyStates& states, bool prefill = 
 }
 
 void resident_bank_roundtrip() {
-  for (auto count : {1U, 2U, 4U}) for (bool sampled : {false, true}) for (bool prefill : {false, true}) {
+  for (auto count : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}) for (bool sampled : {false, true}) for (bool prefill : {false, true}) {
     ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, count); bank_size(ws, count);
     tp2::LoopbackLink link;
     Replica head(hs, &link.end(0), bank_hooks(hm, hs, prefill));
@@ -1290,8 +1291,8 @@ void resident_bank_roundtrip() {
         assert(hm.tokens == model.tokens);
       }
       if (count > 1) {
-        assert(head.fork(1, 0, 10) == 10);
-        assert(head.truncate(1, 0) == 0);
+        assert(head.fork(count-1, 0, 10) == 10);
+        assert(head.truncate(count-1, 0) == 0);
       }
       head.reset(0);
       head.run_model(tp2::session_stats_begin, {}, [] {});
@@ -1303,8 +1304,62 @@ void resident_bank_roundtrip() {
   }
 }
 
+void eight_bank_codec_envelopes() {
+  for(const auto max_run:{1U,32768U}) {
+    ToyModel model; ToyStates states{model}; bank_size(states,8);
+    tp2::resident_protocol::Bank bank;
+    bank.max_run_tokens=max_run; bank.features=7;
+    for(std::size_t slot=0;slot<8;++slot)
+      bank.states.push_back({{states.generations[slot],0,states.capacity(slot)},-1});
+    namespace rp=tp2::resident_protocol;
+    assert(rp::hello(bank).size()==36);
+    bank.active=7;
+    tp2::Command command=max_run==1
+        ? tp2::Command{tp2::session_run,tp2::session_want_greedy|tp2::session_sample,0,{7,1000,2,77}}
+        : tp2::Command{tp2::session_prefill,0,0,{max_run}};
+    if(max_run>1) {
+      for(unsigned at=1;at<=max_run;++at) command.values.insert(command.values.end(),{at,0});
+      const auto tokens=sequence(max_run,5);
+      command.values.insert(command.values.end(),tokens.begin(),tokens.end());
+    }
+    auto outer=rp::encode(bank,command);
+    assert(outer.values.size()==51+command.values.size() && outer.values.size()<=rp::bound(max_run));
+    auto decoded=rp::decode(bank,outer);
+    assert(decoded.opcode==command.opcode && decoded.values==command.values);
+    for(bool extra:{false,true}) {
+      auto bad=outer;
+      if(extra) bad.values.push_back(0); else bad.values.pop_back();
+      bool rejected=false; try { static_cast<void>(rp::decode(bank,bad)); }
+      catch(const std::runtime_error&) { rejected=true; }
+      assert(rejected);
+    }
+  }
+}
+
+void resident_gate_all_supported_counts() {
+  for(const auto count:{0U,1U,9U}) {
+    ToyModel model; ToyStates states{model}; bank_size(states,count);
+    auto h=bank_hooks(model,states); h.max_run_tokens=256;
+    Replica replica(states,nullptr,std::move(h));
+    std::ostringstream evidence; bool rejected=false;
+    try { mirage::experiments::deepseek_v41::serve::run_resident_gate(replica,50001,nullptr,evidence); }
+    catch(const std::runtime_error&) { rejected=true; }
+    assert(rejected && evidence.str().empty() && states.mutations==0);
+  }
+  for(const auto count:{2U,3U,4U,5U,6U,7U,8U}) {
+    ToyModel model; ToyStates states{model}; bank_size(states,count);
+    auto h=bank_hooks(model,states); h.max_run_tokens=256;
+    Replica replica(states,nullptr,std::move(h)); replica.negotiate();
+    std::ostringstream evidence;
+    mirage::experiments::deepseek_v41::serve::run_resident_gate(replica,50001,nullptr,evidence);
+    assert(evidence.str().find("v41_resident_gate_result=PASS")!=std::string::npos);
+    assert(evidence.str().find("phase=alternating slot="+std::to_string(count-1))!=std::string::npos);
+    replica.close();
+  }
+}
+
 void resident_multiframe_prefill() {
-  ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, 2); bank_size(ws, 2);
+  ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, 8); bank_size(ws, 8);
   tp2::LoopbackLink link; auto hh = bank_hooks(hm, hs), wh = bank_hooks(wm, ws);
   hh.max_run_tokens = wh.max_run_tokens = 32768;
   Replica head(hs, &link.end(0), hh), worker(ws, nullptr, wh);
@@ -1312,7 +1367,7 @@ void resident_multiframe_prefill() {
   std::thread thread([&] { try { worker.follow(link.end(1)); }
     catch (...) { error = std::current_exception(); link.abort(); } });
   try {
-    head.negotiate(); head.run(0, sequence(20001, 5), true, {}); head.close();
+    head.negotiate(); head.run(7, sequence(20001, 5), true, {}); head.close();
   } catch (...) { link.abort(); thread.join(); throw; }
   thread.join(); if (error) std::rethrow_exception(error);
   assert(hm.tokens == wm.tokens && hm.prefill_tokens == 20000 && hm.prefill_checkpoints == wm.prefill_checkpoints);
@@ -1408,7 +1463,7 @@ void resident_hello_rejections() {
     tp2::LoopbackLink link;
     auto hh = bank_hooks(hm, hs), wh = bank_hooks(wm, ws);
     if (fault == "count") bank_size(ws, 4);
-    if (fault == "invalid_count") bank_size(ws, 3);
+    if (fault == "invalid_count") bank_size(ws, 9);
     if (fault == "zero_generation") ws.generations[1] = 0;
     if (fault == "max_run_overflow") wh.max_run_tokens = 32769;
     if (fault == "capacity") ws.capacities[1]--;
@@ -1643,6 +1698,7 @@ void resident_output_and_post_checks() {
 }
 
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "resident-gate") { resident_gate_all_supported_counts(); return 0; }
   if (argc > 1 && std::string(argv[1]) == "stdio") { stdio_pending_refusal(); return 0; }
   if (argc > 1) { worker_memory_cancellation(); return 0; }
   resident_hello_rejections();
@@ -1652,6 +1708,8 @@ int main(int argc, char** argv) {
   cursor_stdio_opt_in();
   resident_stdio_fatal_post();
   resident_bank_roundtrip();
+  eight_bank_codec_envelopes();
+  resident_gate_all_supported_counts();
   bounded_reassembly();
   bounded_reassembly_allocation();
   resident_multiframe_prefill();

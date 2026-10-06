@@ -146,6 +146,42 @@ std::vector<std::int64_t> tokens(const std::vector<J>& events, const char* id) {
     if (e.value("request_id", "") == id && e["event"] == "token") result.push_back(e["token"]);
   return result;
 }
+void all_resident_counts_negotiate_and_fail_closed() {
+  for(std::size_t count=1;count<=9;++count) for(bool mismatch:{false,true}) {
+    std::vector<Slot> storage(count);
+    std::vector<s::SlotModel*> models;
+    for(auto& slot:storage) models.push_back(&slot);
+    s::SessionEngine engine(models,1024);
+    s::SessionBackendInfo info{"cursor-cpu-fixture",1024,std::vector<std::uint64_t>(count,1048576),true,256};
+    auto capabilities=caps();
+    capabilities["slots"]=J::array();
+    for(std::size_t slot=0;slot<count;++slot) capabilities["slots"].push_back({{"max_positions",1048576}});
+    capabilities["max_active"]=mismatch?count+1:count;
+    J command{{"schema_version",3},{"op","hello"},{"sequence",1},{"capabilities",capabilities}};
+    std::istringstream input(command.dump()+"\n"); std::ostringstream output;
+    bool refused=false;
+    try { s::serve_cursor_stdio(engine,info,input,output); }
+    catch(const std::exception&) { refused=true; }
+    check(refused==(count==9||mismatch),"resident count/capability admission differs");
+    if(!refused) {
+      std::istringstream lines(output.str()); std::string line;
+      std::getline(lines,line);
+      check(J::parse(line)["capabilities"]==capabilities,"allocated native capacity differs");
+      std::getline(lines,line);
+      check(J::parse(line)["event"]=="hello_ack","resident hello missing");
+    }
+  }
+  // A heterogeneous allocated bank is rejected before readiness publication.
+  std::vector<Slot> storage(8); std::vector<s::SlotModel*> models;
+  for(auto& slot:storage) models.push_back(&slot);
+  s::SessionEngine engine(models,1024);
+  s::SessionBackendInfo info{"cursor-cpu-fixture",1024,std::vector<std::uint64_t>(8,1048576),true,256};
+  info.slot_positions.back()--;
+  std::istringstream input; std::ostringstream output; bool refused=false;
+  try { s::serve_cursor_stdio(engine,info,input,output); }
+  catch(const std::exception&) { refused=true; }
+  check(refused&&output.str().empty(),"heterogeneous bank published readiness");
+}
 void negotiated_interleave_matches_isolated() {
   Fixture f;
   auto a = begin("a", 0), b = begin("b", 1);
@@ -466,6 +502,8 @@ void real_pipe_harness() {
 }
 int main() {
   try {
+    all_resident_counts_negotiate_and_fail_closed();
+    std::cout << "all_resident_counts_negotiate_and_fail_closed PASS\n";
     negotiated_interleave_matches_isolated();
     std::cout << "negotiated_interleave_matches_isolated PASS\n";
     cancel_and_fork_leases();

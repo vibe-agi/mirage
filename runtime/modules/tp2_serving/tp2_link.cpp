@@ -1,4 +1,5 @@
 #include "tp2_link.hpp"
+#include "resident_protocol.hpp"
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -131,7 +132,7 @@ Command SessionLink::receive_reply() {
   const auto count = frame.payload_bytes / sizeof(std::int64_t);
   const bool health = frame.header.owner == session_health_reply && count == 3;
   const bool hello = frame.header.owner == session_bank_hello_reply && frame.header.position == 0 &&
-      count >= 4 && (buffer[1] == 1 || buffer[1] == 2 || buffer[1] == 4) &&
+      count >= 4 && buffer[1] >= 1 && resident_protocol::bank_count(static_cast<std::size_t>(buffer[1])) &&
       count == 4 + 4 * static_cast<std::size_t>(buffer[1]);
   require(health || hello, "TP2 session reply opcode or shape differs");
   auto expected = header(reply_sequence_++, frame.header.owner, 0, frame.header.position, count);

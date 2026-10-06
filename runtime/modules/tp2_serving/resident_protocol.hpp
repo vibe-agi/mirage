@@ -22,7 +22,7 @@ inline void require(bool ok) {
 inline std::int64_t word(std::uint64_t value) { return std::bit_cast<std::int64_t>(value); }
 inline std::uint64_t bits(std::int64_t value) { return std::bit_cast<std::uint64_t>(value); }
 inline std::uint64_t count(std::int64_t value) { require(value >= 0); return static_cast<std::uint64_t>(value); }
-inline bool bank_count(std::size_t n) { return n == 1 || n == 2 || n == 4; }
+inline bool bank_count(std::size_t n) { return n >= 1 && n <= 8; }
 struct State final {
   ReplicaStateSnapshot snapshot;
   std::int64_t last_drawn_token{-1};
