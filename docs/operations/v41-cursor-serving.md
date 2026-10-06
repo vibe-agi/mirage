@@ -230,3 +230,15 @@ short-request maximum content-SSE gap gates in both ordered comparisons.
 Diagnostics-OFF confirmation was NOTRUN; runtime qualification remains OPEN.
 This result does not change the official-model deployment default or establish
 physical SSD bandwidth, exclusive GPU time or filled-1M performance.
+
+The [2026-10-06 prefill-overlap comparison](../reports/2026-10-06-v41-prefill-overlap.md)
+retains `MIRAGE_V41_PREFILL_OVERLAP=0` at threshold 3072 for that tested
+drowzeys model/profile. Baseline already uses automatic waves; overlap1 changes
+explicit arrival scheduling. The first ordered pair passes, while the second
+fails cold median improvement and two individual long-request latency gates.
+Exactness and finite operating/closure gates pass. Diagnostics-OFF is NOTRUN;
+runtime qualification remains OPEN. This does not select final concurrency:
+eight is an exploration ceiling, with selection based on measured aggregate
+and per-request speed, reuse/replay, queueing, stability and actual-client
+usability. Active generation, queued HTTP requests and allocated histories
+are separate counts; the current native capability permits 1/2/4 slots.

@@ -45,10 +45,10 @@ Task1 source preparation complete: focused RED/GREEN29 tests, changed-helper com
 
 **Interfaces:** Root consumes Task1immutable commandsequence/manifest and emits actual loaded/reference/ABBA/per-case/conditionalOFF proofs. Fresh reporter consumes completed hardware evidence, derives sanitized public results and states adopted/rejected/inconclusive with remaining OPEN productgates.
 
-- [ ] **Step 1:** Root freezes reviewedapprovals/stages safe inputs; confirms guard and currentpairedstop, actualloaded flags/model/source and ARMcounts; runs and accepts both18-request references.
-- [ ] **Step 2:** Root runs A1/B1/B2/A2 once; each40request case must close/collect and passcompletecorrectness/operating acceptance before successor. Evaluate allprescribed gates only at fullABBA.
-- [ ] **Step 3:** Run oneOFFA/B pair only ifactualdiagnosticdecision authorizes it; otherwise retainoverlap0 and markOFF NOTRUN. Never retryforawinningresult or addanotherknob.
-- [ ] **Step 4:** Fresh reporter publishes allphase/request/ranknumbers and operatinglimits with sanitizedprovenance; verifies against bound actualevidence; keeps exactness, descriptiveperformance and productqualificationdistinct, and identifies the next evidence-backed optimization.
+- [x] **Step 1:** Root freezes reviewedapprovals/stages safe inputs; confirms guard and currentpairedstop, actualloaded flags/model/source and ARMcounts; runs and accepts both18-request references.
+- [x] **Step 2:** Root runs A1/B1/B2/A2 once; each40request case must close/collect and passcompletecorrectness/operating acceptance before successor. Evaluate allprescribed gates only at fullABBA.
+- [x] **Step 3:** Run oneOFFA/B pair only ifactualdiagnosticdecision authorizes it; otherwise retainoverlap0 and markOFF NOTRUN. Never retryforawinningresult or addanotherknob.
+- [x] **Step 4:** Fresh reporter publishes allphase/request/ranknumbers and operatinglimits with sanitizedprovenance; verifies against bound actualevidence; keeps exactness, descriptiveperformance and productqualificationdistinct, and identifies the next evidence-backed optimization.
 - [ ] **Step 5:** Independent task and wholebranchreviews, fix actionablefindings, authorizedlocalmerge, archiveledger/reviews/rulings and removeonlyownedbranch/worktree. Productgoal remainsactive.
 
 ## Self-Review
