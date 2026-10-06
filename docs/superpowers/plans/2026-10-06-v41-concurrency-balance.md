@@ -55,6 +55,8 @@ Task 2 local preparation frozen at frontend source `d61563e0bc5d8a9daecb166fc8ce
 
 Task 2 fix1 addresses the independent review’s C0/I3/M0 findings: frozen reference-name/kind entry checks, separately pinned collection-receipt reopening with unchanged member coverage, and complete manifest/member approval checks at the shared stage/build entry before effects. Nine focused producer/consumer/entry regressions pass; preserved reviewed inputs are immutable. Corrected operations are refrozen for scoped re-review; Root effects, approval receipts and all actual build/measurement obligations remain unexecuted.
 
+Task 2 build correction: Root staged both ranks, then invalidated the first ARM frontend build before any model start because copied Cargo artifacts returned the old executable and omitted the new active-limit tests. An additive build2 package now prepares owned-package-only offline cleaning/recompilation, seven required listed/passing tests, independent changed executable validation, preserved original receipts/binary, explicit supersession and narrowly gated unchanged consumer commands. Eleven targeted correction tests pass; original frozen inputs/approvals/first-attempt evidence remain immutable. Scoped review, actual corrected build/publication and all reference/measurement obligations remain pending.
+
 ### Task 3: Execute, report and integrate the measured result
 
 **Files:** Root receipts in the owned operations root; create `docs/reports/2026-10-06-v41-concurrency-balance.md` and `.metrics.json`; update this plan's progress and only evidence-supported interpretation in `docs/operations/v41-cursor-serving.md`.
