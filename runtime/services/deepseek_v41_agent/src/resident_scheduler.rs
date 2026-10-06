@@ -1353,12 +1353,9 @@ impl Actor {
                     // Charge once per actual successful prefill exchange, even
                     // if it emitted cached tokens or finished/released its owner.
                     if context.prefill {
-                        if self.prefill_budgeter.is_some() && !self.scalar_runnable() {
-                            // Uncontended work bypasses the reservation without
-                            // accumulating duty debt for a later scalar arrival.
-                            self.next_prefill_at = None;
-                            continue;
-                        }
+                        // Replace the latest reservation even when scalar work
+                        // is absent now: admission can make it runnable next.
+                        // Cold-only turns bypass this timestamp at dispatch.
                         match prefill_ready_at(completed, elapsed, self.config.prefill_duty_percent)
                         {
                             Ok(at) => self.next_prefill_at = at,

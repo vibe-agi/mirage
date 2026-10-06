@@ -845,3 +845,64 @@ async fn adaptive_prompt_and_replay_exhausting_yields_do_not_train() {
         .unwrap();
     assert_eq!(actor.prefill_budgeter.as_ref().unwrap().budget(true), 512);
 }
+
+#[tokio::test(start_paused = true)]
+async fn adaptive_cached_arrival_preserves_latest_duty_opening() {
+    let (engine, mut h) = fixture(3, 4, adaptive_config(50));
+    let seed = engine
+        .submit(job("cache-seed", Some("cached"), None, 3, 1))
+        .unwrap();
+    h.step().await;
+    h.step().await;
+    drain(seed).await;
+
+    let mut p = job("p", Some("p"), None, 20000, 1);
+    p.prompt.fill(7);
+    let p = engine.submit(p).unwrap();
+    let mut q = job("q", Some("q"), None, 20000, 1);
+    q.prompt.fill(8);
+    let q = engine.submit(q).unwrap();
+    h.step().await;
+    h.step().await;
+    let held = h.next().await;
+    assert_eq!(held.command.request_id(), "p");
+    assert_eq!(advance_budget(&held.command), 4096);
+
+    let cached = engine
+        .submit(job("cached-arrival", Some("cached"), None, 3, 1))
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    settle_duty_actor().await;
+    assert_duty_idle(&mut h); // arrival never preempts the launched bulk work
+    h.respond(held);
+    let completed = Instant::now();
+    let begin = h.next().await;
+    assert!(matches!(&begin.command, CursorCommand::Begin(r)
+        if r.request_id == "cached-arrival" && r.keep == 2 && r.fork_from.is_none()));
+    h.respond(begin);
+    settle_duty_actor().await;
+
+    // Q precedes the new cached group in normal order. The latest duty
+    // opening must still exclude Q once the accepted probe becomes runnable.
+    let probe = h.rx.try_recv().expect("accepted cached probe is runnable");
+    assert_eq!(
+        probe.command.request_id(),
+        "cached-arrival",
+        "the retained duty opening must defer the earlier long-prefill turn"
+    );
+    assert_eq!(advance_budget(&probe.command), 1);
+    assert_eq!(Instant::now(), completed);
+    h.respond(probe);
+    settle_duty_actor().await;
+
+    // Completing C removes all scalar demand. Q can now bypass the same
+    // still-closed opening, without any clock advancement or accumulated debt.
+    let cold =
+        h.rx.try_recv()
+            .expect("cold-only work bypasses the opening");
+    assert_eq!(cold.command.request_id(), "q");
+    assert_eq!(advance_budget(&cold.command), 4096);
+    assert_eq!(Instant::now(), completed);
+    h.respond(cold);
+    finish_duty_fixture(engine, vec![p, q, cached], &mut h).await;
+}
