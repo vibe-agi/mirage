@@ -66,6 +66,8 @@ target_compile_options(mirage_deepseek_v41_owner_executor PRIVATE
   -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion)
 add_executable(mirage_deepseek_v41_target_contract_test
   ../dual_node/target_contract_test.cpp)
+target_include_directories(mirage_deepseek_v41_target_contract_test PRIVATE
+  ../../../backends/deepseek_v41_ffn/include)
 target_link_libraries(mirage_deepseek_v41_target_contract_test PRIVATE
   mirage_deepseek_v41_owner_executor)
 target_compile_options(mirage_deepseek_v41_target_contract_test PRIVATE
