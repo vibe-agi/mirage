@@ -305,7 +305,7 @@ struct SessionBackendInfo final {
     std::array<std::string, 2> package_sha256{}, activation_sha256{};
     std::uint64_t block_bytes{}, workspace_bytes_per_token{};
   };
-  std::optional<Provenance> provenance;
+  std::optional<Provenance> provenance{};
 };
 
 // Serve protocol v2 on `input`/`output`. Requests run strictly in order on
