@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <string_view>
 
@@ -20,6 +21,7 @@ constexpr std::size_t kWorkspaceBytes = 11'149'568;
 constexpr std::size_t kExperts = 384;
 constexpr std::size_t kTopK = 6;
 constexpr std::size_t kHidden = 5'120;
+constexpr std::size_t kLayers = 40;
 
 struct Instance final {
   std::size_t capacity{};
@@ -28,6 +30,30 @@ struct Instance final {
 bool reject(const char** reason, const char* message) noexcept {
   if (reason != nullptr) *reason = message;
   return false;
+}
+
+bool valid_runtime_tensor(const RuntimeTensorDescriptorV1& tensor,
+                          ScalarType dtype, std::size_t rows,
+                          std::size_t columns, std::size_t element_bytes,
+                          const char** reason) noexcept {
+  if (tensor.buffer_id == nullptr || tensor.dtype != dtype || tensor.rank != 2 ||
+      tensor.shape[0] != static_cast<std::int64_t>(rows) ||
+      tensor.shape[1] != static_cast<std::int64_t>(columns) ||
+      tensor.shape[2] != 0 || tensor.shape[3] != 0 ||
+      tensor.element_strides[0] != static_cast<std::int64_t>(columns) ||
+      tensor.element_strides[1] != 1 || tensor.element_strides[2] != 0 ||
+      tensor.element_strides[3] != 0) {
+    return reject(reason, "NVFP4 routed tensor schema differs");
+  }
+  if (rows != 0 && columns > std::numeric_limits<std::size_t>::max() / rows)
+    return reject(reason, "NVFP4 routed tensor dimensions overflow");
+  const auto elements = rows * columns;
+  if (element_bytes != 0 &&
+      elements > std::numeric_limits<std::size_t>::max() / element_bytes)
+    return reject(reason, "NVFP4 routed tensor byte extent overflows");
+  if (tensor.bytes != elements * element_bytes)
+    return reject(reason, "NVFP4 routed tensor byte extent differs");
+  return true;
 }
 
 bool exact_view(const TensorViewDescriptor& view, const char* role,
@@ -96,20 +122,35 @@ bool validate_package(const PackageKernelDescriptor* package, const char** reaso
   return true;
 }
 
-bool validate_node(void*, const ResidentNodeDescriptorV1* node,
+bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node,
                    const RoutedDomainDescriptorV1* domain, const char** reason) noexcept {
   if (reason != nullptr) *reason = nullptr;
+  const auto* instance = static_cast<const Instance*>(opaque);
+  if (instance == nullptr || instance->capacity == 0)
+    return reject(reason, "NVFP4 activation instance is absent");
   if (node == nullptr || domain == nullptr || node->kernel_id == nullptr ||
       std::string_view(node->kernel_id) != kKernelId || node->target_sm == nullptr ||
       std::string_view(node->target_sm) != kTargetSm || node->input_count != 3 ||
       node->inputs == nullptr || node->output_count != 1 || node->outputs == nullptr ||
       node->workspace_alignment != 256 || node->workspace_bytes != kWorkspaceBytes ||
+      node->mutable_state_count != 0 || node->mutable_state != nullptr ||
+      node->resident_operand_count != 0 || node->resident_operands != nullptr ||
+      domain->layer_id >= kLayers ||
       domain->expert_id_start != 0 || domain->expert_count != kExperts || domain->top_k != kTopK)
     return reject(reason, "NVFP4 routed node/domain differs");
-  const auto capacity = node->inputs[0].shape[0];
-  if (capacity < 1 || node->inputs[0].shape[1] != static_cast<std::int64_t>(kHidden) ||
-      node->outputs[0].shape[0] != capacity || node->outputs[0].shape[1] != static_cast<std::int64_t>(kHidden))
-    return reject(reason, "NVFP4 routed tensor shapes differ");
+  if (node->inputs[0].rank != 2 || node->inputs[0].shape[0] <= 0 ||
+      static_cast<std::uint64_t>(node->inputs[0].shape[0]) > instance->capacity)
+    return reject(reason, "NVFP4 routed token capacity exceeds package");
+  const auto capacity = static_cast<std::size_t>(node->inputs[0].shape[0]);
+  if (!valid_runtime_tensor(node->inputs[0], ScalarType::bf16, capacity,
+                            kHidden, sizeof(std::uint16_t), reason) ||
+      !valid_runtime_tensor(node->inputs[1], ScalarType::int32, capacity,
+                            kTopK, sizeof(std::int32_t), reason) ||
+      !valid_runtime_tensor(node->inputs[2], ScalarType::fp32, capacity,
+                            kTopK, sizeof(float), reason) ||
+      !valid_runtime_tensor(node->outputs[0], ScalarType::bf16, capacity,
+                            kHidden, sizeof(std::uint16_t), reason))
+    return false;
   return true;
 }
 

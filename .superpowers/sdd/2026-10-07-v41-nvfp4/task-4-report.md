@@ -67,17 +67,11 @@
 
 ## Remaining gates
 
-One Task-3 compiler contract issue is now explicitly carried as a
-pre-acquisition blocker.  The emitted physical descriptors currently reuse
-the W1/W3 template shape `[2304, 5120]` for W2, while the native W2 launch
-consumes `n=5120, k=2304` and therefore requires `[5120, 1152]` packed weight
-and `[5120, 144]` block scales (with matching strides and byte spans).  The
-round-trip tests verify payload bytes and scale permutation but do not verify
-this runtime orientation.  A fresh scoped Task-3/contract fix must reconcile
-the W2 view, layout digest, plugin schema, and negative tests before any full
-model acquisition, package publication, Task 5 activation, or service
-startup.  This round intentionally leaves the source unchanged rather than
-silently altering the reviewed compiler contract.
+The earlier Task-3 W2 compiler contract blocker is resolved by the round-2
+scoped correction below. The producer, normalized loader/compiler, package
+descriptor, plugin schema, and fixtures now agree on the native W2 physical
+orientation; this source correction still requires fresh independent review
+and both-host GPU execution before acquisition or promotion.
 
 The native scalar plugin launch is intentionally fail-closed until Task 5
 binds the native package to the activation context, lease lifetime and
@@ -114,3 +108,30 @@ Round-2 CPU/static evidence: NVFP4 package/source/rank suites **34 passed,
 `-Wall -Wextra -Wpedantic -Werror` passed; producer layout parsed and matched
 the normalized loader digest; `git diff --check` passed. No model acquisition
 or service startup was performed.
+
+## Round-3 scoped correction
+
+The runtime-node admission blocker from the round-2 review is addressed in
+`nvfp4_plugin.cpp`. `validate_node` now requires a live activation instance,
+an authenticated layer in the 40-layer domain, exact workspace alignment and
+bytes, zero mutable-state and resident-operand counts and pointers, and all
+three input plus one output descriptors to be rank-2 contiguous matrices with
+zero tail dimensions, exact BF16/INT32/FP32/BF16 dtypes, checked byte extents,
+and matching token capacity. The token capacity is derived only after the
+first descriptor is structurally valid and is bounded by the immutable
+`workspace_max_tokens` copied during `create`; an empty or oversized request
+is rejected before the native callback can proceed.
+
+The focused CUDA FFN fixture now exercises the authenticated capacity boundary
+(capacity two is accepted and a fully reshaped capacity-three request is
+rejected), zero capacity, route dtype/byte/stride mutations, rank and tail
+dimension mutations, mutable/resident state counts, invalid layer, exact
+workspace bytes, and the valid descriptor's deliberate `launch_failure` until
+Task 5 supplies activation, route binding, lease and completion-fence ownership.
+
+Round-3 CPU/static evidence: `g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror
+-fsyntax-only -Iruntime/include
+-Iruntime/backends/deepseek_v41_ffn/include runtime/backends/deepseek_v41_ffn/src/nvfp4_plugin.cpp`
+passed; `git diff --check` passed. CUDA configure/build, CTest, both-host
+execution, scalar/prefill equality, cancellation lifecycle, model acquisition,
+and service startup remain unrun and explicitly carried to Task 5 or later.

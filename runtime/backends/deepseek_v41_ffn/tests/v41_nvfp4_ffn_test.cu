@@ -55,7 +55,7 @@ void test_plugin_identity_and_fail_closed_launch() {
   mirage::PackageKernelDescriptor good{
       "deepseek_v41.nvfp4_routed_expert.v1", "sm_121",
       "nvfp4-e2m1-e4m3-group16-w4a4-v1", 19'910'656, 11'149'568,
-      views.data(), views.size(), 4096, 1};
+      views.data(), views.size(), 4096, 2};
   const char* reason = nullptr;
   assert(plugin.validate_package(&good, &reason));
   // Every descriptor field is part of the authenticated physical layout.
@@ -80,13 +80,13 @@ void test_plugin_identity_and_fail_closed_launch() {
   assert(reason != nullptr);
 
   mirage::RuntimeTensorDescriptorV1 input{
-      "input", 5120 * 2, mirage::ScalarType::bf16, 2, {1, 5120, 0, 0}, {5120, 1, 0, 0}};
+      "input", 2 * 5120 * 2, mirage::ScalarType::bf16, 2, {2, 5120, 0, 0}, {5120, 1, 0, 0}};
   mirage::RuntimeTensorDescriptorV1 route_ids{
-      "route_ids", 6 * 4, mirage::ScalarType::int32, 2, {1, 6, 0, 0}, {6, 1, 0, 0}};
+      "route_ids", 2 * 6 * 4, mirage::ScalarType::int32, 2, {2, 6, 0, 0}, {6, 1, 0, 0}};
   mirage::RuntimeTensorDescriptorV1 route_weights{
-      "route_weights", 6 * 4, mirage::ScalarType::fp32, 2, {1, 6, 0, 0}, {6, 1, 0, 0}};
+      "route_weights", 2 * 6 * 4, mirage::ScalarType::fp32, 2, {2, 6, 0, 0}, {6, 1, 0, 0}};
   mirage::RuntimeTensorDescriptorV1 output{
-      "output", 5120 * 2, mirage::ScalarType::bf16, 2, {1, 5120, 0, 0}, {5120, 1, 0, 0}};
+      "output", 2 * 5120 * 2, mirage::ScalarType::bf16, 2, {2, 5120, 0, 0}, {5120, 1, 0, 0}};
   std::array<mirage::RuntimeTensorDescriptorV1, 3> inputs{input, route_ids, route_weights};
   mirage::ResidentNodeDescriptorV1 node{
       "layer.0.experts", "deepseek_v41.nvfp4_routed_expert.v1", "sm_121",
@@ -94,7 +94,57 @@ void test_plugin_identity_and_fail_closed_launch() {
   mirage::RoutedDomainDescriptorV1 domain{0, 0, 384, 6};
   auto* instance = plugin.create(nullptr, &good, &reason);
   assert(instance != nullptr);
+  // The package's authenticated workspace_max_tokens is the immutable upper
+  // bound.  The boundary itself is accepted; a fully reshaped request above
+  // it is rejected before launch.
   assert(plugin.validate_node(instance, &node, &domain, &reason));
+  auto over_capacity_inputs = inputs;
+  auto over_capacity_output = output;
+  for (auto& tensor : over_capacity_inputs) {
+    tensor.shape[0] = 3;
+    tensor.bytes = tensor.bytes / 2 * 3;
+  }
+  over_capacity_output.shape[0] = 3;
+  over_capacity_output.bytes = over_capacity_output.bytes / 2 * 3;
+  auto over_capacity = node;
+  over_capacity.inputs = over_capacity_inputs.data();
+  over_capacity.outputs = &over_capacity_output;
+  assert(!plugin.validate_node(instance, &over_capacity, &domain, &reason));
+  auto zero_capacity = node;
+  auto zero_inputs = inputs;
+  auto zero_output = output;
+  zero_inputs[0].shape[0] = 0;
+  zero_inputs[0].bytes = 0;
+  zero_output.shape[0] = 0;
+  zero_output.bytes = 0;
+  zero_capacity.inputs = zero_inputs.data();
+  zero_capacity.outputs = &zero_output;
+  assert(!plugin.validate_node(instance, &zero_capacity, &domain, &reason));
+  auto malformed = [&](auto mutate) {
+    auto copy = inputs;
+    auto out = output;
+    auto candidate = node;
+    mutate(copy, out);
+    candidate.inputs = copy.data();
+    candidate.outputs = &out;
+    assert(!plugin.validate_node(instance, &candidate, &domain, &reason));
+  };
+  malformed([](auto& values, auto&) {
+    values[1].dtype = mirage::ScalarType::bf16;
+  });
+  malformed([](auto& values, auto&) { values[2].bytes -= sizeof(float); });
+  malformed([](auto& values, auto&) { values[0].rank = 1; });
+  malformed([](auto& values, auto&) { values[1].element_strides[1] = 0; });
+  malformed([](auto& values, auto&) { values[0].shape[2] = 1; });
+  auto bad_state = node;
+  bad_state.mutable_state_count = 1;
+  assert(!plugin.validate_node(instance, &bad_state, &domain, &reason));
+  auto bad_resident = node;
+  bad_resident.resident_operand_count = 1;
+  assert(!plugin.validate_node(instance, &bad_resident, &domain, &reason));
+  auto bad_layer = domain;
+  bad_layer.layer_id = 40;
+  assert(!plugin.validate_node(instance, &node, &bad_layer, &reason));
   auto oversized = node;
   oversized.workspace_bytes += 256;
   assert(!plugin.validate_node(instance, &oversized, &domain, &reason));
