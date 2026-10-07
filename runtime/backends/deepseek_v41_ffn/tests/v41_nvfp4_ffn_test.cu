@@ -185,7 +185,7 @@ void test_plugin_identity_and_fail_closed_launch() {
   good.workspace_max_tokens = 2;
   mirage::RoutedExpertLaunchV1 request{
       &node, &domain, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
-      nullptr, 2 * 11'149'568, 1, 0, 0, 0, nullptr};
+      nullptr, 2 * 11'149'568, 1, 0, 0, nullptr};
   // Task 5 must bind activation, routes, leases, and completion fences before
   // native launch.  This is deliberately a launch failure, never MXFP4.
   assert(plugin.launch(instance, &request) ==
