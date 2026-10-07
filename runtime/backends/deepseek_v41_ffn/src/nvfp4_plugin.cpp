@@ -41,6 +41,19 @@ bool validate_package(const PackageKernelDescriptor* package, const char** reaso
     return reject(reason, "NVFP4 package geometry differs");
   if (package->views == nullptr || package->view_count != 12)
     return reject(reason, "NVFP4 package must expose all 12 projection operands");
+  constexpr const char* roles[] = {
+      "w1_weight_fp4", "w1_scale_e4m3", "w1_weight_scale_2", "w1_input_scale",
+      "w2_weight_fp4", "w2_scale_e4m3", "w2_weight_scale_2", "w2_input_scale",
+      "w3_weight_fp4", "w3_scale_e4m3", "w3_weight_scale_2", "w3_input_scale"};
+  constexpr std::size_t projection_span = 6'635'528;
+  for (std::size_t i = 0; i < 12; ++i) {
+    const auto& view = package->views[i];
+    if (view.role == nullptr || std::string_view(view.role) != roles[i] ||
+        view.offset != (i / 4) * projection_span +
+                           (i % 4 == 0 ? 0 : i % 4 == 1 ? 5'898'240 : i % 4 == 2 ? 6'635'520 : 6'635'524) ||
+        view.bytes == 0 || view.rank == 0)
+      return reject(reason, "NVFP4 package operand descriptor differs");
+  }
   return true;
 }
 
