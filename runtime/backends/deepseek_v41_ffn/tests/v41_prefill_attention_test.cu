@@ -42,6 +42,7 @@
 #include "mirage/kernel_plugin.hpp"
 #include "prefill_internal_v41.hpp"
 #include "prefill_v41.hpp"
+#include "../../../experiments/deepseek_v41/serve/joint_gate_compare.hpp"
 
 #include "deepseek_v41_ffn_csa2.hpp"
 #include "deepseek_v41_ffn_glue.hpp"
@@ -1468,6 +1469,23 @@ std::map<std::string, std::vector<unsigned char>> snapshot(const ChainState& st)
   return out;
 }
 
+void compare_joint_state(Gates& g,const std::string& name,const std::vector<unsigned char>& actual,
+                         const std::vector<unsigned char>& expected,std::uint64_t position,unsigned ratio,
+                         const std::string& label) {
+  namespace gate=mirage::experiments::deepseek_v41::serve;
+  const auto kind=name.starts_with("ring")?gate::GateStateKind::window:
+      name=="kv_tail"||name=="score_tail"?gate::GateStateKind::compressor_tail:
+      name=="kv"?gate::GateStateKind::compressed_kv:
+      name=="index"?gate::GateStateKind::index_keys:gate::GateStateKind::integer;
+  const std::size_t row_bytes=name=="index"?256:name=="kv_tail"||name=="score_tail"?2048:
+      name=="kv"||name.starts_with("ring")?1024:1;
+  const auto numeric=gate::joint_state_numeric_extent(kind,expected.size(),row_bytes,position,ratio?ratio:1);
+  std::ostringstream detail;
+  const auto result=gate::compare_joint_gate_bytes(std::as_bytes(std::span(actual)),
+      std::as_bytes(std::span(expected)),numeric,label,detail);
+  g.record(label,result.failures(),expected.size(),detail.str());
+}
+
 std::size_t diff_bytes(const std::vector<unsigned char>& a, const unsigned char* b, std::size_t n, std::size_t* first) {
   std::size_t bad = 0;
   *first = n;
@@ -2050,6 +2068,11 @@ void run_case(Gates& g, const MirageV41Prefill* k, Decode& d, const Case& c, std
       const auto got = snapshot(st[r]);
       for (auto& [name, bytes] : ref_state) {
         if (name == "topk" || name == "cand") continue;  // per-step decode workspace (V4 layout)
+        if(joint_components) {
+          compare_joint_state(g,name,got.at(name),bytes,c.p0+total,ratio,
+                              "state "+name+" "+label+" rank "+std::to_string(r));
+          continue;
+        }
         std::size_t first = 0;
         const std::size_t bad = diff_bytes(bytes, got.at(name).data(), bytes.size(), &first);
         g.record("state " + name + " " + label + " rank " + std::to_string(r), bad, bytes.size(),
@@ -2101,6 +2124,10 @@ void run_case(Gates& g, const MirageV41Prefill* k, Decode& d, const Case& c, std
     const auto got = snapshot(st1);
     for (auto& [name, bytes] : rec.states.at(max_rows)) {
       if (name == "topk" || name == "cand") continue;
+      if(joint_components) {
+        compare_joint_state(g,name,got.at(name),bytes,c.p0+max_rows,ratio,"state "+name+" "+label);
+        continue;
+      }
       std::size_t first = 0;
       const std::size_t bad = diff_bytes(bytes, got.at(name).data(), bytes.size(), &first);
       g.record("state " + name + " " + label, bad, bytes.size(), bad ? "(first byte " + std::to_string(first) + ")" : "");

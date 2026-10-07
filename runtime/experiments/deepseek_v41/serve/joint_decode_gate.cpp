@@ -1,4 +1,5 @@
 #include "joint_decode_gate.hpp"
+#include "joint_gate_compare.hpp"
 #include "resident_session.hpp"
 #include "v4_sampler.hpp"
 #include <cuda.h>
@@ -31,7 +32,8 @@ state::DeviceOps operations() {
     []{cu(cuCtxSynchronize(),"joint gate fence");}};
 }
 using Bytes=std::vector<std::byte>;
-using Snapshot=std::map<std::string,Bytes>;
+struct StateBytes final {Bytes bytes;GateNumericExtent numeric;};
+using Snapshot=std::map<std::string,StateBytes>;
 Bytes download(const void* ptr,std::size_t bytes) {
   Bytes result(bytes);if(bytes) cu(cuMemcpyDtoH(result.data(),reinterpret_cast<CUdeviceptr>(ptr),bytes),"joint gate download");
   return result;
@@ -45,30 +47,19 @@ Snapshot capture(const std::vector<state::Region>& regions,std::uint64_t positio
     auto bytes=r.bytes;
     if(r.role==state::Role::append_only)
       bytes=std::min<std::size_t>(bytes,(position/static_cast<std::uint64_t>(r.ratio)+2)*r.row_bytes);
-    result.emplace(r.id,download(r.device,bytes));
+    const auto name=deepseek_v41_state::parse_state_name(r.id).name;
+    const auto kind=name=="window_kv"?GateStateKind::window:
+        name=="compressor_kv_tail"||name=="compressor_score_tail"?GateStateKind::compressor_tail:
+        name=="compressed_kv"?GateStateKind::compressed_kv:
+        name=="index_k"?GateStateKind::index_keys:GateStateKind::integer;
+    result.emplace(r.id,StateBytes{download(r.device,bytes),joint_state_numeric_extent(
+        kind,bytes,r.row_bytes,position,r.ratio>0?static_cast<unsigned>(r.ratio):1U)});
   }
   return result;
 }
-std::uint64_t hash(const Bytes& bytes) {
-  std::uint64_t h=1469598103934665603ULL;
-  for(auto b:bytes) {h^=std::to_integer<unsigned char>(b);h*=1099511628211ULL;}
-  return h;
-}
-std::size_t compare(const Bytes& actual,const Bytes& expected,const std::string& label,std::ostream& out,bool fp32=false) {
-  require(actual.size()==expected.size(),"joint gate comparison extent differs");
-  std::size_t mismatches=0,nonfinite=0;
-  for(std::size_t i=0;i<actual.size();++i) if(actual[i]!=expected[i]) {
-    if(mismatches<8) out << " mismatch=" << label << ':' << i << ':' << std::to_integer<unsigned>(expected[i])
-                        << ':' << std::to_integer<unsigned>(actual[i]);
-    ++mismatches;
-  }
-  if(fp32) for(std::size_t i=0;i<actual.size();i+=4) {
-    float a{},b{};std::memcpy(&a,actual.data()+i,4);std::memcpy(&b,expected.data()+i,4);
-    nonfinite+=!std::isfinite(a)||!std::isfinite(b);
-  }
-  out << " buffer=" << label << " bytes=" << actual.size() << " expected_hash=" << hash(expected)
-      << " actual_hash=" << hash(actual) << " mismatch_bytes=" << mismatches << " nonfinite=" << nonfinite;
-  return mismatches+nonfinite;
+std::size_t compare(const Bytes& actual,const Bytes& expected,const std::string& label,std::ostream& out,
+                    GateNumericExtent numeric={}) {
+  return compare_joint_gate_bytes(actual,expected,numeric,label,out).failures();
 }
 model::BufferView logits_view(const void* p) {
   model::BufferView v{};v.device=const_cast<void*>(p);v.bytes=vocabulary*4;v.dtype=ScalarType::fp32;
@@ -138,7 +129,7 @@ int run_joint_decode_gate_main(const PrefillGateInputs& inputs,std::ostream& out
         const auto slot=rows[i].slot;
         const auto* p=static_cast<const std::byte*>(head.logits.data)+i*head.row_stride_bytes;
         const auto actual=download(p,vocabulary*4);
-        case_bad+=compare(actual,expected_logits[slot],"logits"+std::to_string(slot),line,true);
+        case_bad+=compare(actual,expected_logits[slot],"logits"+std::to_string(slot),line,{GateValueKind::fp32,actual.size()});
         const auto view=logits_view(p);
         case_bad+=sampler.draw(view,{},positions[slot]+1)!=expected_draw[slot][0];
         case_bad+=sampler.draw(view,{.7F,.95F,31,7+slot},positions[slot]+1)!=expected_draw[slot][1];
@@ -148,8 +139,8 @@ int run_joint_decode_gate_main(const PrefillGateInputs& inputs,std::ostream& out
         require(port.snapshot(slot).position==positions[slot]+used[slot],"joint gate bank position differs");
         const auto actual=capture(states.regions(),positions[slot]+used[slot]);
         for(const auto& [name,reference]:expected_state[slot]) {
-          case_bad+=compare(actual.at(name),reference,"slot"+std::to_string(slot)+":"+name,line);
-          host_bytes+=reference.size();
+          case_bad+=compare(actual.at(name).bytes,reference.bytes,"slot"+std::to_string(slot)+":"+name,line,reference.numeric);
+          host_bytes+=reference.bytes.size();
         }
       }
       host_peak=std::max(host_peak,2*host_bytes+8*vocabulary*4);

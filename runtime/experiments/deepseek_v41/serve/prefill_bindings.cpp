@@ -338,7 +338,8 @@ class V41Model final : public JointModelPort {
     args.kv_tail=state.kv_tail; args.score_tail=state.score_tail; args.capacity=state.capacity;
     args.position=static_cast<int>(row.position); // query owner derives from absolute P
     args.rows=1; args.project_rows=0; args.window_end=0;
-    attention_rows(args,compact_row,collective);
+    args=prepare_attention_rows(args,compact_row,collective);
+    launch_attention(args);
   }
 
   ~V41Model() override {
@@ -470,21 +471,7 @@ class V41Model final : public JointModelPort {
     args.rows = static_cast<int>(span.end - span.begin);
     args.project_rows = static_cast<int>(span.window - span.begin);
     args.window_end = static_cast<int>(span.full - span.begin);
-    args.hc = array(layout_.hc, row);
-    args.pre = static_cast<float*>(array(layout_.pre, row));
-    args.ffn_input = array(layout_.ffn_input, row);
-    args.ffn_fp8 = nullptr;  // V6 quantizes the FFN input itself
-    args.ffn_scale = nullptr;
-    args.ffn_post = static_cast<float*>(array(layout_.ffn_post, row));
-    args.ffn_comb = static_cast<float*>(array(layout_.ffn_comb, row));
-    args.lists = static_cast<int*>(array(layout_.topk_lists, row));
-    args.candidates = static_cast<int*>(array(layout_.candidates, row));
-    args.workspace = array_base(layout_.phase);
-    args.workspace_bytes = layout_.phase_bytes;
-    args.all_reduce = attention_reduce;  // WO-B partials
-    args.all_gather = attention_gather;  // S5: the owned rows' top-k lists
-    args.collective = &collective;
-    args.indexer = &indexer_;
+    args = prepare_attention_rows(args, row, collective);
     if (journaling_) {
       // V5 v5c: the call first saves what the span overwrites; the same args
       // roll it back in rollback_verify.
@@ -493,10 +480,11 @@ class V41Model final : public JointModelPort {
       args.journal_bytes = journal_bytes_[layer];
       verify_args_[layer] = args;
     }
-    attention_rows(args,row,collective);
+    launch_attention(args);
   }
 
-  void attention_rows(MirageV41PrefillAttentionV1 args, std::size_t row, CollectivePort& collective) {
+  MirageV41PrefillAttentionV1 prepare_attention_rows(MirageV41PrefillAttentionV1 args,
+                                                    std::size_t row, CollectivePort& collective) {
     args.hc = array(layout_.hc, row);
     args.pre = static_cast<float*>(array(layout_.pre, row));
     args.ffn_input = array(layout_.ffn_input, row);
@@ -512,6 +500,10 @@ class V41Model final : public JointModelPort {
     args.all_gather = attention_gather;  // S5: the owned rows' top-k lists
     args.collective = &collective;
     args.indexer = &indexer_;
+    return args;
+  }
+
+  void launch_attention(const MirageV41PrefillAttentionV1& args) {
     rt(mirage_v41_prefill_attention(attention_module_, &args, stream_), "V5 attention failed");
   }
 
