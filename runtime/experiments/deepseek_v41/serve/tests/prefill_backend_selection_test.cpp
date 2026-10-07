@@ -16,6 +16,7 @@ int main() {
   } catch (const std::runtime_error&) {
     rejected = true;
   }
+  if (!rejected) return 1;
   assert(rejected);
   return 0;
 }
