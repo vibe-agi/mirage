@@ -69,3 +69,31 @@ Validation run:
 * `PYTHONPATH=src:. pytest -q tests/test_deepseek_v41_nvfp4_package.py tests/test_deepseek_v41_rank_package.py --disable-warnings --maxfail=1` — 20 passed, 1 skipped, 99 subtests.
 
 No full acquisition, CUDA execution, or production service was run.
+
+## Round 4 hardening (2026-10-08)
+
+Closed all round-3 publication and provenance findings.  The builder now
+requires Task 1's immutable source-tree and source-metadata identities,
+authenticated Task 2 evidence, all 48 pinned LFS objects and exact shard
+header digests, and the complete 40x384 twelve-operand ownership grid.  It
+strictly validates rank-plan identity/owner/kernel/layout, persists plan and
+physical inputs, binds config/quantization/index/tokenizer/build/source
+identities, invokes the generic execution publisher, and records useful,
+stored, arena, padding, scratch, and source bytes separately.  Any failure
+removes the temporary stage and an existing package is never replaced.
+
+Acquisition independently checks Task 1 extents, canonical config and
+quantization hashes, original index hash, every shard LFS OID and header
+digest, and complete HTTP 206 start/end/total ranges; HTTP 200 is never
+appended to a partial file.  The native layout loader validates each versioned
+view's offset/shape/stride/dtype/bytes and memory facts, and the compiler
+checks those loaded facts for every emitted operand.  The Task 2 probe output
+now emits the same versioned physical views and memory contract with a layout
+digest while retaining sm_121 hardware versus sm_121a code identity.
+
+Validation commands and output:
+
+* `PYTHONPATH=src python3 -m py_compile runtime/experiments/deepseek_v41/nvfp4/acquire.py runtime/experiments/deepseek_v41/nvfp4/build_package.py src/mirage/adapters/deepseek_v41_nvfp4_pack.py` — passed.
+* `PYTHONPATH=src:. pytest -q tests/test_deepseek_v41_nvfp4_package.py tests/test_deepseek_v41_rank_package.py tests/test_deepseek_v41_fp4.py --disable-warnings --maxfail=1` — `32 passed, 2 skipped, 99 subtests passed`.
+
+No 491 GiB acquisition, CUDA build/execution, or production service was run.

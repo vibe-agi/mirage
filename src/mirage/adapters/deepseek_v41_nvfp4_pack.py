@@ -63,19 +63,19 @@ class Nvfp4KernelLayout:
 
     @property
     def alignment(self) -> int:
-        return int(self.raw.get("alignment", 4096))
+        return int(self.raw["alignment"])
 
     @property
     def slot_bytes(self) -> int:
-        return int(self.raw.get("slot_bytes", MIN_SLOT_BYTES))
+        return int(self.raw["slot_bytes"])
 
     @property
     def scratch_bytes(self) -> int:
-        return int(self.raw.get("scratch_bytes", 52_480))
+        return int(self.raw["scratch_bytes"])
 
     @property
     def views(self) -> dict[str, dict[str, object]]:
-        return dict(self.raw.get("views", {}))
+        return {name: dict(value) for name, value in self.raw["views"].items()}
 
     def scale_bytes(self, rows: int, columns: int) -> int:
         if rows <= 0 or columns <= 0:
@@ -102,11 +102,63 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
     }
     if not required <= set(value) or "layout_sha256" not in value:
         raise MirageError("NVFP4 kernel layout fields are incomplete")
-    if "views" in value and not isinstance(value["views"], dict):
+    if "views" not in value or not isinstance(value["views"], dict):
         raise MirageError("NVFP4 kernel layout views are malformed")
     for key in ("alignment", "slot_bytes", "scratch_bytes"):
-        if key in value and (isinstance(value[key], bool) or not isinstance(value[key], int) or value[key] <= 0):
+        if (isinstance(value.get(key), bool) or not isinstance(value.get(key), int)
+                or value[key] <= 0):
             raise MirageError(f"NVFP4 kernel layout {key} is malformed")
+    if value["alignment"] & (value["alignment"] - 1):
+        raise MirageError("NVFP4 kernel layout alignment is not a power of two")
+    if value["slot_bytes"] < MIN_SLOT_BYTES:
+        raise MirageError("NVFP4 kernel layout slot is below the expert payload floor")
+    expected_view_names = {"weight", "block_scale", "weight_scale_2", "input_scale"}
+    hash_input = dict(value)
+    if set(value["views"]) != expected_view_names:
+        raise MirageError("NVFP4 kernel layout views differ from the native contract")
+    dtype_bytes = {"NVFP4_PACKED": 1, "U8": 1, "F32": 4, "BF16": 2}
+    normalized_views: dict[str, dict[str, object]] = {}
+    cursor = 0
+    for name in ("weight", "block_scale", "weight_scale_2", "input_scale"):
+        raw_view = value["views"][name]
+        if not isinstance(raw_view, dict):
+            raise MirageError(f"NVFP4 kernel layout view {name} is malformed")
+        shape = raw_view.get("shape")
+        strides = raw_view.get("strides", raw_view.get("element_strides"))
+        if (not isinstance(shape, list) or not shape or len(shape) > 4 or
+                any(isinstance(x, bool) or not isinstance(x, int) or x <= 0 for x in shape) or
+                not isinstance(strides, list) or len(strides) != len(shape) or
+                any(isinstance(x, bool) or not isinstance(x, int) or x <= 0 for x in strides)):
+            raise MirageError(f"NVFP4 kernel layout view {name} shape/strides are malformed")
+        expected_strides = [math.prod(shape[index + 1:]) for index in range(len(shape))]
+        if list(strides) != expected_strides:
+            raise MirageError(f"NVFP4 kernel layout view {name} is not contiguous")
+        dtype = raw_view.get("dtype")
+        if dtype is None:
+            dtype = {"weight": "NVFP4_PACKED", "block_scale": "U8",
+                     "weight_scale_2": "F32", "input_scale": "F32"}[name]
+        if not isinstance(dtype, str) or dtype not in dtype_bytes:
+            raise MirageError(f"NVFP4 kernel layout view {name} dtype is malformed")
+        computed = math.prod(shape) // 2 if name == "weight" else math.prod(shape) * dtype_bytes[dtype]
+        bytes_value = raw_view.get("bytes", computed)
+        if (isinstance(bytes_value, bool) or not isinstance(bytes_value, int) or
+                bytes_value <= 0 or bytes_value != computed):
+            raise MirageError(f"NVFP4 kernel layout view {name} bytes differ from shape")
+        offset = raw_view.get("offset", raw_view.get("byte_offset", cursor))
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise MirageError(f"NVFP4 kernel layout view {name} offset is malformed")
+        normalized_views[name] = {"offset": offset, "shape": list(shape),
+                                  "strides": list(strides), "dtype": dtype,
+                                  "bytes": bytes_value}
+        cursor = max(cursor, offset + bytes_value)
+    ranges = sorted((int(item["offset"]), int(item["offset"]) + int(item["bytes"]))
+                    for item in normalized_views.values())
+    if ranges[0][0] != 0 or any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+        raise MirageError("NVFP4 kernel layout view ranges overlap or do not start at zero")
+    if ranges[-1][1] > value["slot_bytes"]:
+        raise MirageError("NVFP4 kernel layout views exceed the arena slot")
+    value = dict(value)
+    value["views"] = normalized_views
     checks = {
         "schema_version": 1, "code_arch": CODE_ARCH,
         "hardware_compute_capability": "12.1", "layout_id": "mirage.nvfp4.cutlass.sm121.v1",
@@ -122,7 +174,7 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
             raise MirageError(f"NVFP4 kernel layout {key} is unsupported")
     if not isinstance(value["layout_sha256"], str):
         raise MirageError("NVFP4 layout hash is malformed")
-    digest_value = dict(value)
+    digest_value = dict(hash_input)
     supplied = digest_value.pop("layout_sha256", None)
     digest = hashlib.sha256(_canonical(digest_value)).hexdigest()
     if supplied is not None and supplied != digest:
@@ -167,6 +219,16 @@ class DeepseekV41Nvfp4ExpertBlockCompiler:
         if not isinstance(layout, Nvfp4KernelLayout) or layout.code_arch != CODE_ARCH:
             raise MirageError("NVFP4 compiler requires the validated sm_121a layout")
         self.contract, self.layout = contract, layout
+        # The view facts are part of the native producer contract.  Keep the
+        # checks here so an otherwise valid source cannot silently select a
+        # different byte representation than the probed kernel consumes.
+        for name, expected_dtype in (("weight", "NVFP4_PACKED"),
+                                     ("block_scale", "U8"),
+                                     ("weight_scale_2", "F32"),
+                                     ("input_scale", "F32")):
+            view = layout.views[name]
+            if view["dtype"] != expected_dtype or int(view["offset"]) < 0:
+                raise MirageError(f"NVFP4 layout view {name} is incompatible")
         self._records = {}
         for item in contract.source_tensors:
             self._records.setdefault(item.expert, {})[item.role] = item.tensor
@@ -196,14 +258,20 @@ class DeepseekV41Nvfp4ExpertBlockCompiler:
             raw = loaded.payload
             if kind == "weight":
                 expected = rows * columns // 2
+                if int(self.layout.views["weight"]["bytes"]) != expected:
+                    raise MirageError("NVFP4 weight bytes differ from probed layout")
                 dtype, shape, strides, view_role = "NVFP4_PACKED", (rows, columns), (columns, 1), f"{projection}_weight_fp4"
             elif kind == "weight_scale":
                 expected = rows * columns // 16
                 raw = _scale_permutation(raw, rows, columns, self.layout)
+                if int(self.layout.views["block_scale"]["bytes"]) != expected:
+                    raise MirageError("NVFP4 block-scale bytes differ from probed layout")
                 dtype, shape, strides, view_role = "U8", (rows, columns // 16), (columns // 16, 1), f"{projection}_scale_e4m3"
             else:
                 expected = 4
                 raw = _scalar(raw, tensor.name)
+                if int(self.layout.views["weight_scale_2" if kind == "weight_scale_2" else "input_scale"]["bytes"]) != expected:
+                    raise MirageError("NVFP4 scalar bytes differ from probed layout")
                 dtype, shape, strides, view_role = "F32", (1,), (1,), f"{projection}_{kind}"
             if len(raw) != expected:
                 raise MirageError(f"NVFP4 operand size differs: {tensor.name}")
