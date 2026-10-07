@@ -105,12 +105,24 @@ pub struct BackendInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetProvenance {
+    pub schema_version: u32,
+    pub kind: String,
+    pub model_id: String,
     pub source_revision: String,
+    pub kernel_id: String,
+    pub target_sm: String,
+    pub code_arch: String,
     pub overlay_sha256: String,
     pub quantization_id: String,
     pub package_sha256: [String; 2],
     pub build_id: String,
+    pub activation_sha256: [String; 2],
+    pub block_bytes: u64,
+    pub workspace_bytes_per_token: u64,
+    pub layout_sha256: String,
+    pub served_model: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

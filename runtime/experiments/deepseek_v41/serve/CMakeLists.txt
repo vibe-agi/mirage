@@ -6,7 +6,7 @@
 # V6 FFN, V7 Expert store, V9 Engram rows, the M8 checkpoint store).
 find_package(Threads REQUIRED)
 
-add_library(mirage_deepseek_v41_prefill_driver STATIC prefill_plan.cpp prefill_driver.cpp joint_decode_driver.cpp)
+add_library(mirage_deepseek_v41_prefill_driver STATIC prefill_plan.cpp prefill_driver.cpp joint_decode_driver.cpp ../dual_node/expert_binding.cpp)
 target_compile_features(mirage_deepseek_v41_prefill_driver PUBLIC cxx_std_20)
 # prefill_checkpoints.hpp adapts the M8 store (experiments/deepseek_v4/v4_session_state.hpp).
 target_include_directories(mirage_deepseek_v41_prefill_driver PUBLIC

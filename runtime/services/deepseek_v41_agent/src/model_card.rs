@@ -368,9 +368,12 @@ mod tests {
         assert_eq!(DEEPSEEK_V41_NVFP4.context_window, 1_048_576);
         assert!(by_frontend("deepseek-v4.1-nvfp4").is_some());
         let expected = TargetProvenance {
+            schema_version: 1, kind: "mirage.v41.target".into(),
+            model_id: DEEPSEEK_V41_NVFP4.backend_model.into(),
             source_revision: "source".into(), overlay_sha256: "overlay".into(),
+            kernel_id: "deepseek_v41.nvfp4_routed_expert.v1".into(), target_sm: "sm_121".into(), code_arch: "sm_121a".into(),
             quantization_id: "nvfp4-e2m1-e4m3-group16-w4a4-v1".into(),
-            package_sha256: ["rank0".into(), "rank1".into()], build_id: "build".into(),
+            package_sha256: ["rank0".into(), "rank1".into()], build_id: "build".into(), activation_sha256: ["a0".into(), "a1".into()], block_bytes: 19_910_656, workspace_bytes_per_token: 11_149_568, layout_sha256: "layout".into(), served_model: "deepseek-v4.1-flash".into(),
         };
         let missing = BackendInfo {
             model: DEEPSEEK_V41_NVFP4.backend_model.into(), vocab_size: DEEPSEEK_V41_NVFP4.vocab_size,

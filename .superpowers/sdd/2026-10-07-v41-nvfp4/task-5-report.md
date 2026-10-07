@@ -37,3 +37,11 @@ slot geometry. `route_wire` currently fixes its payload and metrics schema aroun
 the legacy block size, so adding NVFP4 fields without that contract would accept
 mixed ranks or silently reinterpret frames. No placeholder implementation or GPU
 qualification claim was made.
+
+## Round 2 subtask 5a
+
+Added strict TargetManifestV1 parsing for regular files, exact NV identity,
+geometry, layout digest, rank hash arrays, and lowercase hash validation; linked
+the expert binding unit into the serving driver and expanded Rust provenance with
+deny-unknown-fields exact manifest fields. Route-wire schema v2 remains a separate
+controller-owned subtask. CUDA/GPU and Rust toolchain execution remain unrun.

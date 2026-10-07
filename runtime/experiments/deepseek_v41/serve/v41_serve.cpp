@@ -208,6 +208,25 @@ struct PackageFacts final {
   bool artifacts{};
   std::uint64_t resident_bytes{};
 };
+struct TargetManifestV1 final {
+  std::string source_revision, overlay_sha256, build_id, layout_sha256;
+  std::array<std::string, 2> package_sha256{}, activation_sha256{};
+  std::string model_id, kernel_id, target_sm, code_arch, quantization_id, served_model;
+  std::uint64_t block_bytes{}, workspace_bytes_per_token{};
+};
+TargetManifestV1 read_target_manifest(const fs::path& path) {
+  std::ifstream stream(path);
+  require(static_cast<bool>(stream) && fs::is_regular_file(path), "target manifest is not a regular file");
+  const auto value = nlohmann::json::parse(stream);
+  require(value.is_object() && value.size() == 16 && value.at("schema_version") == 1 &&
+          value.at("kind") == "mirage.v41.target", "target manifest schema differs");
+  const auto hex = [](const std::string& s) { return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) { return std::isdigit(c) || (c >= 'a' && c <= 'f'); }); };
+  TargetManifestV1 result{value.at("source_revision"), value.at("overlay_sha256"), value.at("build_id"), value.at("layout_sha256"), {}, {}, value.at("model_id"), value.at("kernel_id"), value.at("target_sm"), value.at("code_arch"), value.at("quantization_id"), value.at("served_model"), value.at("block_bytes"), value.at("workspace_bytes_per_token")};
+  for (auto* field : {&result.overlay_sha256, &result.layout_sha256}) require(hex(*field), "target manifest hash differs");
+  for (const auto& [name, target] : {std::pair{"package_sha256", &result.package_sha256}, std::pair{"activation_sha256", &result.activation_sha256}}) { require(value.at(name).is_array() && value.at(name).size() == 2, "target manifest rank hash count differs"); for (std::size_t i=0;i<2;++i) { target->at(i)=value.at(name).at(i); require(hex(target->at(i)), "target manifest rank hash differs"); } }
+  require(result.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" && result.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && result.target_sm == "sm_121" && result.code_arch == "sm_121a" && result.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && result.block_bytes == 19'910'656 && result.workspace_bytes_per_token == 11'149'568 && result.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510" && result.served_model == "deepseek-v4.1-flash", "target manifest identity differs");
+  return result;
+}
 PackageFacts package_facts(const fs::path& activation) {
   std::ifstream stream(activation);
   require(static_cast<bool>(stream), "cannot read the V4.1 Activation manifest");
@@ -929,6 +948,8 @@ struct Rank final {
 std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest,
                                     std::shared_ptr<Context> context,
                                     const Collectives& collectives, bool serving = false) {
+  if (const char* target = std::getenv("MIRAGE_TARGET_MANIFEST"); target != nullptr && *target != '\0')
+    static_cast<void>(read_target_manifest(target));
   const auto bank_config = serving ? prefill::resident_config(manifest) : model::ConversationStateConfig{};
   auto result = std::make_unique<Rank>();
   result->rank = rank;
