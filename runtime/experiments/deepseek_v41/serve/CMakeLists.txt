@@ -12,6 +12,7 @@ target_compile_features(mirage_deepseek_v41_prefill_driver PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_prefill_driver PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../../deepseek_v4
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../include
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include)
 target_compile_options(mirage_deepseek_v41_prefill_driver PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
