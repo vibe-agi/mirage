@@ -151,6 +151,9 @@ int run_joint_decode_gate_main(const PrefillGateInputs& inputs,std::ostream& out
     // the real two-rank gather to prove either rank's invalid flag reaches both
     // peers. Reuse the now-dead scalar logits buffer; no new device allocation.
     auto* scratch=static_cast<float*>(session.output(1).device);
+    // Explicit nonnull legacy handle keeps the fixture, scan and gather on
+    // the default stream without creating a stream or changing allocations.
+    const cudaStream_t guard_stream=cudaStreamLegacy;
     for(int invalid_rank:{-1,0,1}) for(float invalid:{std::numeric_limits<float>::quiet_NaN(),
         std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity()}) {
       std::array<float,30> values{};
@@ -159,9 +162,9 @@ int run_joint_decode_gate_main(const PrefillGateInputs& inputs,std::ostream& out
       if(invalid_rank==static_cast<int>(inputs.rank)) values[27-1]=invalid; // last row, last actual column
       cu(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(scratch+2),values.data(),sizeof(values)),"joint guard fixture");
       cu(cuMemsetD32(reinterpret_cast<CUdeviceptr>(scratch+inputs.rank),3,1),"joint guard valid rows");
-      require(mirage_v41_bindings_finite_head(scratch+2,3,7,10,reinterpret_cast<unsigned*>(scratch+inputs.rank),nullptr)==cudaSuccess,
+      require(mirage_v41_bindings_finite_head(scratch+2,3,7,10,reinterpret_cast<unsigned*>(scratch+inputs.rank),guard_stream)==cudaSuccess,
               "joint gate finite guard launch");
-      require(inputs.collectives.all_gather_fp32(inputs.collectives.opaque,scratch+inputs.rank,scratch,1,nullptr),
+      require(inputs.collectives.all_gather_fp32(inputs.collectives.opaque,scratch+inputs.rank,scratch,1,guard_stream),
               "joint gate actual finite-flag gather failed");
       cu(cuCtxSynchronize(),"joint guard gather completion");
       std::array<unsigned,2> flags{};
