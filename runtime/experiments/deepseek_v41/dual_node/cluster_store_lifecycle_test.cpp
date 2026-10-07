@@ -416,11 +416,21 @@ struct Fixture final {
       ready = std::async(std::launch::async, [&] {
         const auto hello = receive();
         check(hello.header.kind == t::MessageKind::hello &&
-                  hello.header.sequence == 1 && hello.payload_bytes == 0,
+                  hello.header.sequence == 1 &&
+                  hello.payload_bytes == d::identity_bytes,
               "DeepSeek hello differs");
+        d::RouteWireIdentity identity{};
+        check(d::decode_identity(
+                  std::span(incoming).first(hello.payload_bytes), identity) &&
+                  identity == d::legacy_identity,
+              "DeepSeek legacy hello target identity differs");
+        std::array<std::byte, d::identity_bytes> ready_body{};
+        check(d::encode_identity(d::legacy_identity, ready_body) ==
+                  d::identity_bytes,
+              "DeepSeek legacy ready identity encoding failed");
         auto response = hello.header;
         response.kind = t::MessageKind::ready;
-        send(response, {});
+        send(response, ready_body);
       });
 
       auto pool = std::unique_ptr<mirage::PackageRuntime>(
