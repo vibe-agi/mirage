@@ -586,8 +586,12 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
     "${MIRAGE_CUTLASS_SOURCE_DIR}/include"
     "${MIRAGE_CUTLASS_SOURCE_DIR}/tools/util/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+  # CUDA 13 instantiates pinned CUTLASS/CuTe helpers with intentionally unused
+  # parameters. Keep the native target's normal warning checks and Werror for
+  # every other diagnostic, while preventing this third-party warning class
+  # from making the kernel unbuildable.
   target_compile_options(mirage_deepseek_v41_nvfp4_native PRIVATE
-    "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_121a,code=sm_121a;--expt-relaxed-constexpr;--expt-extended-lambda;-O3;-Xcompiler=-Wall,-Wextra,-Werror>")
+    "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_121a,code=sm_121a;--expt-relaxed-constexpr;--expt-extended-lambda;-O3;-Xcompiler=-Wall,-Wextra,-Werror,-Wno-error=unused-parameter>")
   target_link_libraries(mirage_deepseek_v41_prefill_ffn PRIVATE
     mirage_deepseek_v41_nvfp4_native)
   target_link_libraries(mirage_deepseek_v41_ffn_plugin PRIVATE
