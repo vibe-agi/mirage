@@ -13,6 +13,9 @@ from .deepseek_v41_fp4 import (
     DeepseekV41Fp4ExpertContract,
     inspect_deepseek_v41_fp4_experts,
 )
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from .deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
 
 _ELEMENT_BYTES = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1, "I8": 1}
 
@@ -99,15 +102,19 @@ class DeepseekV41Contract:
     vision_hidden_size: int
     vision_intermediate_size: int
     vision_patch_size: int
-    expert: DeepseekV41Fp4ExpertContract
+    expert: DeepseekV41Fp4ExpertContract | 'DeepseekV41Nvfp4ExpertContract'
     source_tensors: tuple[DeepseekV41SourceTensor, ...]
     config_canonical_sha256: str
     source_layout_sha256: str
 
 
-def inspect_deepseek_v41(config: dict, inspection: ModelInspection) -> DeepseekV41Contract:
+def _inspect_deepseek_v41_with_expert(config: dict, inspection: ModelInspection,
+                                      expert: object) -> DeepseekV41Contract:
     """Admit the complete serialized family; make no native-kernel promise."""
-    expert = inspect_deepseek_v41_fp4_experts(config, inspection)
+    if not isinstance(expert, DeepseekV41Fp4ExpertContract):
+        from .deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
+        if not isinstance(expert, DeepseekV41Nvfp4ExpertContract):
+            raise MirageError("DeepSeek-V4.1 Expert contract is unsupported")
     text = config.get("text_config")
     vision = config.get("vision_config")
     if type(text) is not dict or type(vision) is not dict:
@@ -389,3 +396,15 @@ def inspect_deepseek_v41(config: dict, inspection: ModelInspection) -> DeepseekV
         vision_patch, expert, tuple(sources), hashlib.sha256(canonical).hexdigest(),
         inspection.layout_sha256,
     )
+
+
+def inspect_deepseek_v41(config: dict, inspection: ModelInspection) -> DeepseekV41Contract:
+    """Admit the complete serialized family using the legacy FP4 experts."""
+    return _inspect_deepseek_v41_with_expert(
+        config, inspection, inspect_deepseek_v41_fp4_experts(config, inspection))
+
+
+def inspect_deepseek_v41_nvfp4(config: dict, inspection: ModelInspection, *,
+                               hf_quant_config: dict) -> DeepseekV41Contract:
+    from .deepseek_v41_nvfp4 import inspect_deepseek_v41_nvfp4 as _inspect
+    return _inspect(config, inspection, hf_quant_config=hf_quant_config)

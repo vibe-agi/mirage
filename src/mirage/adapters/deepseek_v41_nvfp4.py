@@ -162,6 +162,21 @@ class DeepseekV41Nvfp4ExpertContract:
     quantization_metadata_sha256: str
 
 
+# Public spelling used by the complete V4.1 contract.  Keeping the source
+# admission implementation here avoids making the generic adapter aware of
+# NVIDIA's metadata files.
+DeepseekV41Nvfp4ExpertContract.__module__ = __name__
+
+
+def inspect_deepseek_v41_nvfp4(config: dict, inspection: ModelInspection, *,
+                               hf_quant_config: dict) -> 'DeepseekV41Contract':
+    """Admit the complete V4.1 family with the native NVFP4 expert contract."""
+    from .deepseek_v41 import _inspect_deepseek_v41_with_expert
+    expert = inspect_deepseek_v41_nvfp4_experts(config, inspection,
+                                                hf_quant_config=hf_quant_config)
+    return _inspect_deepseek_v41_with_expert(config, inspection, expert)
+
+
 def collect_nvfp4_expert_grid(
     inspection: ModelInspection, hidden: int, intermediate: int,
     layers: int, experts: int,

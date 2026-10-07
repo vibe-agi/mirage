@@ -1,0 +1,31 @@
+# Task 3 report: native V4.1 NVFP4 execution packages
+
+## Implemented
+
+* Added the validated `Nvfp4KernelLayout` loader and deterministic group-16
+  physical scale permutation.  The compiler emits all three packed weight
+  operands, E4M3 block scales, both FP32 calibration scalars, source byte
+  identities, and deterministic padding.
+* Extended the V4.1 contract seam with an explicit legacy FP4/native NVFP4
+  expert union and added `inspect_deepseek_v41_nvfp4` without changing legacy
+  admission.  Native rank plans select the distinct NVFP4 kernel and
+  quantization identity while preserving the old plan output.
+* Added resumable immutable source acquisition and an atomic rank package
+  staging CLI.  Existing source/package paths are never silently overwritten;
+  source mutation and partial downloads fail closed.  Memory receipts retain
+  logical source, stored blocks, arena slots, and scratch separately.
+* Added focused package contract tests for the pinned layout/hash and identity.
+
+## Validation
+
+* `PYTHONPATH=src pytest -q tests/test_deepseek_v41_fp4.py tests/test_deepseek_v41_rank_package.py`
+  passed: 30 passed, 2 skipped, 99 subtests.
+* Python compilation and both acquisition/package CLI help paths passed.
+* CUDA/full 491 GiB acquisition was not run in this environment.
+
+## Review concerns
+
+The package CLI is intentionally fail-closed until a complete audited source
+receipt is present; it does not fabricate expert blocks from metadata.  Native
+GPU qualification remains gated by the Task 2 evidence and the measured small
+M regression is unchanged.

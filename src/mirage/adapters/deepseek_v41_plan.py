@@ -35,6 +35,7 @@ from collections.abc import Mapping
 from ..errors import MirageError
 from ..model_package import MODEL_PLAN_KIND_V1, validate_model_plan
 from .deepseek_v41 import DeepseekV41Contract, DeepseekV41SourceTensor
+from .deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
 
 DEEPSEEK_V41_TP_WORLD = 2
 # Admitted serving capacities (design §3.6 / §4.4 U4); every RoPE table is a
@@ -49,6 +50,8 @@ _DTYPE = {
 }
 _EXPERT_KERNEL = "deepseek_v41.fp4_routed_expert.v1"
 _EXPERT_QUANTIZATION = "fp4-e2m1-ue8m0-group32-v1"
+_NVFP4_EXPERT_KERNEL = "deepseek_v41.nvfp4_routed_expert.v1"
+_NVFP4_EXPERT_QUANTIZATION = "nvfp4-e2m1-e4m3-group16-w4a4-v1"
 # The full/reindex kernels take the whole Indexer wq_b/weights_proj (S5).
 _INDEX_REPLICATED_KINDS = frozenset(("full", "reindex"))
 _ATTENTION_KERNEL = {
@@ -159,6 +162,13 @@ def compile_deepseek_v41_rank_plan(
                 size > (1 << 63) - 1):
             raise MirageError("DeepSeek Plan workspace facts are malformed")
     _check_official_contract(contract)
+    native_nvfp4 = isinstance(contract.expert, DeepseekV41Nvfp4ExpertContract)
+    expert_kernel = _NVFP4_EXPERT_KERNEL if native_nvfp4 else _EXPERT_KERNEL
+    expert_quantization = _NVFP4_EXPERT_QUANTIZATION if native_nvfp4 else _EXPERT_QUANTIZATION
+    if native_nvfp4:
+        workspace_bytes = dict(workspace_bytes)
+        workspace_bytes.pop(_EXPERT_KERNEL, None)
+        workspace_bytes.setdefault(expert_kernel, 52_480)
     token_capacity = 1
     experts = contract.expert.num_experts
     owned = experts // DEEPSEEK_V41_TP_WORLD
@@ -426,7 +436,7 @@ def compile_deepseek_v41_rank_plan(
         # Owned Experts accumulate an FP32 partial in ascending ID; the FP32
         # all-reduce of both partials precedes the BF16 shared add and cast.
         routed = buffer(f"activation.{prefix}.routed", "fp32", (token_capacity, 5120))
-        expert = node(f"{prefix}.experts", _EXPERT_KERNEL,
+        expert = node(f"{prefix}.experts", expert_kernel,
                       [ffn_input, route_ids, route_weights], [routed], kind="routed-expert")
         shared = buffer(f"activation.{prefix}.shared", "bf16", (token_capacity, 5120))
         node(f"{prefix}.shared", "deepseek_v41.fp8_shared_expert.v1", [ffn_input], [shared],
@@ -446,9 +456,9 @@ def compile_deepseek_v41_rank_plan(
                         "expert_id_start": 0, "expert_count": experts,
                         "owned_expert_start": rank * owned, "owned_expert_count": owned,
                         "top_k": contract.expert.top_k,
-                        "expert_kernel_id": _EXPERT_KERNEL,
+                        "expert_kernel_id": expert_kernel,
                         "expert_kernel_plugin_abi": 1,
-                        "quantization_id": _EXPERT_QUANTIZATION})
+                        "quantization_id": expert_quantization})
         hidden, pre_mix = next_hidden, next_pre
 
     final = buffer("output.final_hidden", "bf16", (token_capacity, 5120), storage="output")
