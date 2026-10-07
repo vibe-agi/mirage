@@ -12,7 +12,10 @@ constexpr char kPluginId[] = "mirage.deepseek_v41.nvfp4.routed.v1";
 constexpr char kKernelId[] = "deepseek_v41.nvfp4_routed_expert.v1";
 constexpr char kQuantization[] = "nvfp4-e2m1-e4m3-group16-w4a4-v1";
 constexpr char kTargetSm[] = "sm_121";
-constexpr std::size_t kSlotBytes = 19'906'584;
+// The three four-view projection payloads end at 19,906,584 B.  The arena
+// slot is rounded to the authenticated 4096-byte package alignment.
+constexpr std::size_t kPayloadBytes = 19'906'584;
+constexpr std::size_t kSlotBytes = 19'910'656;
 constexpr std::size_t kWorkspaceBytes = 11'149'568;
 constexpr std::size_t kExperts = 384;
 constexpr std::size_t kTopK = 6;
@@ -27,6 +30,22 @@ bool reject(const char** reason, const char* message) noexcept {
   return false;
 }
 
+bool exact_view(const TensorViewDescriptor& view, const char* role,
+                std::size_t offset, std::size_t bytes, ScalarType dtype,
+                std::uint32_t rank, std::int64_t s0, std::int64_t s1,
+                std::int64_t d0, std::int64_t d1, std::size_t slot_bytes,
+                const char** reason) noexcept {
+  if (view.role == nullptr || std::string_view(view.role) != role ||
+      view.offset != offset || view.bytes != bytes || view.dtype != dtype ||
+      view.rank != rank || view.shape[0] != s0 || view.shape[1] != s1 ||
+      view.shape[2] != 0 || view.shape[3] != 0 ||
+      view.element_strides[0] != d0 || view.element_strides[1] != d1 ||
+      view.element_strides[2] != 0 || view.element_strides[3] != 0 ||
+      offset > slot_bytes || bytes > slot_bytes - offset)
+    return reject(reason, "NVFP4 operand descriptor differs");
+  return true;
+}
+
 bool validate_package(const PackageKernelDescriptor* package, const char** reason) noexcept {
   if (reason != nullptr) *reason = nullptr;
   if (package == nullptr) return reject(reason, "NVFP4 package is absent");
@@ -36,8 +55,8 @@ bool validate_package(const PackageKernelDescriptor* package, const char** reaso
     return reject(reason, "NVFP4 package target differs");
   if (package->quantization_id == nullptr || std::string_view(package->quantization_id) != kQuantization)
     return reject(reason, "NVFP4 package quantization differs");
-  if (package->slot_bytes < kSlotBytes || package->block_alignment != 4096 ||
-      package->workspace_bytes_per_token < kWorkspaceBytes || package->workspace_max_tokens < 1)
+  if (package->slot_bytes != kSlotBytes || package->block_alignment != 4096 ||
+      package->workspace_bytes_per_token != kWorkspaceBytes || package->workspace_max_tokens < 1)
     return reject(reason, "NVFP4 package geometry differs");
   if (package->views == nullptr || package->view_count != 12)
     return reject(reason, "NVFP4 package must expose all 12 projection operands");
@@ -46,14 +65,29 @@ bool validate_package(const PackageKernelDescriptor* package, const char** reaso
       "w2_weight_fp4", "w2_scale_e4m3", "w2_weight_scale_2", "w2_input_scale",
       "w3_weight_fp4", "w3_scale_e4m3", "w3_weight_scale_2", "w3_input_scale"};
   constexpr std::size_t projection_span = 6'635'528;
+  constexpr std::size_t weight_bytes = 5'898'240;
+  constexpr std::size_t scale_bytes = 737'280;
   for (std::size_t i = 0; i < 12; ++i) {
     const auto& view = package->views[i];
-    if (view.role == nullptr || std::string_view(view.role) != roles[i] ||
-        view.offset != (i / 4) * projection_span +
-                           (i % 4 == 0 ? 0 : i % 4 == 1 ? 5'898'240 : i % 4 == 2 ? 6'635'520 : 6'635'524) ||
-        view.bytes == 0 || view.rank == 0)
-      return reject(reason, "NVFP4 package operand descriptor differs");
+    const std::size_t base = (i / 4) * projection_span;
+    const std::size_t kind = i % 4;
+    const std::size_t offset = base + (kind == 0 ? 0 : kind == 1 ? weight_bytes :
+                                       kind == 2 ? 6'635'520 : 6'635'524);
+    const auto dtype = kind == 0 ? ScalarType::nvfp4_packed :
+                       kind == 1 ? ScalarType::uint8 : ScalarType::fp32;
+    const auto bytes = kind == 0 ? weight_bytes : kind == 1 ? scale_bytes : 4;
+    const auto rank = kind < 2 ? 2U : 1U;
+    const auto s0 = kind < 2 ? 2304 : 1;
+    const auto s1 = kind == 0 ? 5120 : kind == 1 ? 320 : 0;
+    const auto d0 = kind == 0 ? 5120 : kind == 1 ? 320 : 1;
+    const auto d1 = kind < 2 ? 1 : 0;
+    if (!exact_view(view, roles[i], offset, bytes, dtype, rank, s0, s1,
+                    d0, d1, package->slot_bytes, reason))
+      return false;
   }
+  if (kPayloadBytes > package->slot_bytes || package->views[11].offset +
+      package->views[11].bytes != kPayloadBytes)
+    return reject(reason, "NVFP4 package operand ranges do not close the payload");
   return true;
 }
 

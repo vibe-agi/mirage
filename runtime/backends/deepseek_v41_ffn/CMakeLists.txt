@@ -563,12 +563,36 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
   if(NOT MIRAGE_CUTLASS_SOURCE_DIR)
     message(FATAL_ERROR "Native V4.1 NVFP4 requires the pinned MIRAGE_CUTLASS_SOURCE_DIR")
   endif()
-  target_sources(mirage_deepseek_v41_prefill_ffn PRIVATE cuda/nvfp4_projection.cu)
+  # CUTLASS's cooperative SM120 block-scaled schedule is assert-only when
+  # compiled for plain sm_121 on GB10.  Keep runtime/package admission at
+  # sm_121 (the hardware compute capability), but compile this translation
+  # unit as an explicit native sm_121a image and record that distinction in
+  # every Task-2/Task-3 receipt.
+  set(MIRAGE_NVFP4_CODE_ARCH "sm_121a" CACHE STRING
+      "Native NVFP4 code architecture (must be sm_121a on GB10)")
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)121(;|$)")
+    message(FATAL_ERROR
+      "Native V4.1 NVFP4 rejects plain CMAKE_CUDA_ARCHITECTURES=121; use explicit sm_121a code arch")
+  endif()
+  if(NOT MIRAGE_NVFP4_CODE_ARCH STREQUAL "sm_121a")
+    message(FATAL_ERROR
+      "Native V4.1 NVFP4 requires MIRAGE_NVFP4_CODE_ARCH=sm_121a; plain sm_121 is not admitted")
+  endif()
+  add_library(mirage_deepseek_v41_nvfp4_native OBJECT cuda/nvfp4_projection.cu)
+  set_target_properties(mirage_deepseek_v41_nvfp4_native PROPERTIES
+    CUDA_ARCHITECTURES OFF)
+  target_compile_definitions(mirage_deepseek_v41_nvfp4_native PRIVATE
+    MIRAGE_BUILD_DEEPSEEK_V41_NVFP4 MIRAGE_NVFP4_CODE_ARCH_SM_121A=1)
+  target_include_directories(mirage_deepseek_v41_nvfp4_native PRIVATE
+    "${MIRAGE_CUTLASS_SOURCE_DIR}/include"
+    "${MIRAGE_CUTLASS_SOURCE_DIR}/tools/util/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+  target_compile_options(mirage_deepseek_v41_nvfp4_native PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_121a,code=sm_121a;-O3;-Xcompiler=-Wall,-Wextra,-Werror>")
+  target_sources(mirage_deepseek_v41_prefill_ffn PRIVATE
+    $<TARGET_OBJECTS:mirage_deepseek_v41_nvfp4_native>)
   target_compile_definitions(mirage_deepseek_v41_prefill_ffn
     PRIVATE MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
-  target_include_directories(mirage_deepseek_v41_prefill_ffn PRIVATE
-    "${MIRAGE_CUTLASS_SOURCE_DIR}/include"
-    "${MIRAGE_CUTLASS_SOURCE_DIR}/tools/util/include")
 endif()
 
 # Zero-tolerance gate against the decode path row by row (Router cuBLAS n = 1 +

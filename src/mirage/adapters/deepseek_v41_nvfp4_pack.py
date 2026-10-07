@@ -118,8 +118,10 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
         raise MirageError("NVFP4 kernel layout slot is below the expert payload floor")
     if value["slot_bytes"] % value["alignment"]:
         raise MirageError("NVFP4 kernel layout slot is not aligned")
-    if value["scratch_bytes"] < MIN_PROJECTION_WORKSPACE_BYTES:
-        raise MirageError("NVFP4 kernel layout scratch is below the measured projection workspace")
+    if value["scratch_bytes"] != MIN_PROJECTION_WORKSPACE_BYTES:
+        raise MirageError(
+            "NVFP4 kernel layout scratch must equal the measured projection workspace"
+        )
     expected_view_names = {"weight", "block_scale", "weight_scale_2", "input_scale"}
     hash_input = dict(value)
     if set(value["views"]) != expected_view_names:

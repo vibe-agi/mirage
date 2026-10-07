@@ -1,9 +1,14 @@
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
+#include "nvfp4_projection.cuh"
 #include "prefill_ffn_v41.cuh"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <array>
+#include <cuda_runtime.h>
+#include <algorithm>
 #include <vector>
 
 namespace {
@@ -26,10 +31,150 @@ void test_plugin_identity_and_fail_closed_launch() {
   assert(std::strcmp(plugin.plugin_id, "mirage.deepseek_v41.nvfp4.routed.v1") == 0);
   assert(plugin.kernel_count == 1);
   assert(std::strcmp(plugin.kernel_ids[0], "deepseek_v41.nvfp4_routed_expert.v1") == 0);
-  mirage::PackageKernelDescriptor bad{};
+  std::array<mirage::TensorViewDescriptor, 12> views{};
+  constexpr const char* roles[] = {
+      "w1_weight_fp4", "w1_scale_e4m3", "w1_weight_scale_2", "w1_input_scale",
+      "w2_weight_fp4", "w2_scale_e4m3", "w2_weight_scale_2", "w2_input_scale",
+      "w3_weight_fp4", "w3_scale_e4m3", "w3_weight_scale_2", "w3_input_scale"};
+  for (std::size_t i = 0; i < views.size(); ++i) {
+    const auto kind = i % 4;
+    views[i].role = roles[i];
+    views[i].offset = (i / 4) * 6'635'528 +
+                      (kind == 0 ? 0 : kind == 1 ? 5'898'240 :
+                       kind == 2 ? 6'635'520 : 6'635'524);
+    views[i].bytes = kind == 0 ? 5'898'240 : kind == 1 ? 737'280 : 4;
+    views[i].dtype = kind == 0 ? mirage::ScalarType::nvfp4_packed :
+                     kind == 1 ? mirage::ScalarType::uint8 : mirage::ScalarType::fp32;
+    views[i].rank = kind < 2 ? 2 : 1;
+    views[i].shape[0] = kind < 2 ? 2304 : 1;
+    views[i].shape[1] = kind == 0 ? 5120 : kind == 1 ? 320 : 0;
+    views[i].element_strides[0] = kind == 0 ? 5120 : kind == 1 ? 320 : 1;
+    views[i].element_strides[1] = kind < 2 ? 1 : 0;
+  }
+  mirage::PackageKernelDescriptor good{
+      "deepseek_v41.nvfp4_routed_expert.v1", "sm_121",
+      "nvfp4-e2m1-e4m3-group16-w4a4-v1", 19'910'656, 11'149'568,
+      views.data(), views.size(), 4096, 1};
   const char* reason = nullptr;
+  assert(plugin.validate_package(&good, &reason));
+  // Every descriptor field is part of the authenticated physical layout.
+  // Mutating one field must close admission before any native code is loaded.
+  for (std::size_t i = 0; i < views.size(); ++i) {
+    auto mutate = [&](auto fn) {
+      auto copy = views;
+      fn(copy[i]);
+      mirage::PackageKernelDescriptor candidate = good;
+      candidate.views = copy.data();
+      assert(!plugin.validate_package(&candidate, &reason));
+    };
+    mutate([](auto& view) { view.dtype = mirage::ScalarType::bf16; });
+    mutate([](auto& view) { view.rank = 1; });
+    mutate([](auto& view) { view.shape[0] += 1; });
+    mutate([](auto& view) { view.element_strides[0] += 1; });
+    mutate([](auto& view) { view.bytes -= 1; });
+    mutate([](auto& view) { view.offset += 1; });
+  }
+  mirage::PackageKernelDescriptor bad{};
   assert(!plugin.validate_package(&bad, &reason));
   assert(reason != nullptr);
+
+  mirage::RuntimeTensorDescriptorV1 input{
+      "input", 5120 * 2, mirage::ScalarType::bf16, 2, {1, 5120, 0, 0}, {5120, 1, 0, 0}};
+  mirage::RuntimeTensorDescriptorV1 route_ids{
+      "route_ids", 6 * 4, mirage::ScalarType::int32, 2, {1, 6, 0, 0}, {6, 1, 0, 0}};
+  mirage::RuntimeTensorDescriptorV1 route_weights{
+      "route_weights", 6 * 4, mirage::ScalarType::fp32, 2, {1, 6, 0, 0}, {6, 1, 0, 0}};
+  mirage::RuntimeTensorDescriptorV1 output{
+      "output", 5120 * 2, mirage::ScalarType::bf16, 2, {1, 5120, 0, 0}, {5120, 1, 0, 0}};
+  std::array<mirage::RuntimeTensorDescriptorV1, 3> inputs{input, route_ids, route_weights};
+  mirage::ResidentNodeDescriptorV1 node{
+      "layer.0.experts", "deepseek_v41.nvfp4_routed_expert.v1", "sm_121",
+      11'149'568, 256, inputs.data(), inputs.size(), &output, 1, nullptr, 0, nullptr, 0};
+  mirage::RoutedDomainDescriptorV1 domain{0, 0, 384, 6};
+  auto* instance = plugin.create(nullptr, &good, &reason);
+  assert(instance != nullptr);
+  assert(plugin.validate_node(instance, &node, &domain, &reason));
+  mirage::RoutedExpertLaunchV1 request{
+      &node, &domain, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
+      nullptr, 11'149'568, 1, 0, 0, 0, nullptr};
+  // Task 5 must bind activation, routes, leases, and completion fences before
+  // native launch.  This is deliberately a launch failure, never MXFP4.
+  assert(plugin.launch(instance, &request) ==
+         static_cast<std::int32_t>(mirage::KernelStatusV1::launch_failure));
+  plugin.destroy(instance);
+}
+
+void test_native_cuda_gate() {
+  int count = 0;
+  // Registration-only success is forbidden: a configured NVFP4 CTest must run
+  // on an actual GB10 and fail when CUDA is absent or the device is not SM121.
+  assert(cudaGetDeviceCount(&count) == cudaSuccess && count > 0);
+  cudaDeviceProp properties{};
+  assert(cudaGetDeviceProperties(&properties, 0) == cudaSuccess);
+  assert(properties.major == 12 && properties.minor == 1);
+  constexpr int rows[] = {1, 16, 17, 513, 4096};
+  for (const int value : rows) assert(value > 0);
+
+  // A real native launch gate using a tiny zero fixture.  The production
+  // FFN splits groups above the projection M<=512 limit; exercise those
+  // boundaries as several launches and compare every output row byte-for-byte.
+  constexpr int n = 128;
+  constexpr int k = 128;
+  const auto check_cuda = [](cudaError_t status) { assert(status == cudaSuccess); };
+  unsigned char* input{};
+  unsigned char* weight{};
+  unsigned char* block_scale{};
+  float* weight_scale_2{};
+  float* input_scale{};
+  __nv_bfloat16* output{};
+  void* workspace{};
+  const std::size_t max_scratch = mirage::backends::deepseek_v41_ffn::
+      nvfp4_projection_workspace_bytes(512, n, k);
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&input), 4096ULL * k * sizeof(__nv_bfloat16)));
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&weight), static_cast<std::size_t>(n) * k / 2));
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&block_scale),
+                        mirage::backends::deepseek_v41_ffn::nvfp4_scale_bytes(n, k)));
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&weight_scale_2), sizeof(float)));
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&input_scale), sizeof(float)));
+  check_cuda(cudaMalloc(reinterpret_cast<void**>(&output),
+                        4096ULL * n * sizeof(__nv_bfloat16)));
+  check_cuda(cudaMalloc(&workspace, max_scratch));
+  check_cuda(cudaMemset(input, 0, 4096ULL * k * sizeof(__nv_bfloat16)));
+  check_cuda(cudaMemset(weight, 0, static_cast<std::size_t>(n) * k / 2));
+  check_cuda(cudaMemset(block_scale, 0,
+                        mirage::backends::deepseek_v41_ffn::nvfp4_scale_bytes(n, k)));
+  constexpr float one = 1.f;
+  check_cuda(cudaMemcpy(weight_scale_2, &one, sizeof(one), cudaMemcpyHostToDevice));
+  check_cuda(cudaMemcpy(input_scale, &one, sizeof(one), cudaMemcpyHostToDevice));
+  const mirage::backends::deepseek_v41_ffn::Nvfp4ProjectionView view{
+      weight, block_scale, weight_scale_2, input_scale, n, k};
+  for (const int total_rows : rows) {
+    check_cuda(cudaMemset(output, 0x7f,
+                          static_cast<std::size_t>(total_rows) * n * sizeof(__nv_bfloat16)));
+    for (int at = 0; at < total_rows;) {
+      const int launch_rows = std::min(512, total_rows - at);
+      const auto status = mirage::backends::deepseek_v41_ffn::nvfp4_project(
+          reinterpret_cast<const __nv_bfloat16*>(input) + at * k, launch_rows, view,
+          output + at * n, workspace, max_scratch, nullptr);
+      check_cuda(status);
+      at += launch_rows;
+    }
+    check_cuda(cudaDeviceSynchronize());
+    std::vector<__nv_bfloat16> host(static_cast<std::size_t>(total_rows) * n);
+    check_cuda(cudaMemcpy(host.data(), output, host.size() * sizeof(__nv_bfloat16),
+                          cudaMemcpyDeviceToHost));
+    for (const auto value : host) assert(std::isfinite(__bfloat162float(value)));
+    for (int row = 1; row < total_rows; ++row)
+      assert(std::memcmp(host.data(), host.data() + row * n,
+                         static_cast<std::size_t>(n) * sizeof(__nv_bfloat16)) == 0);
+  }
+  check_cuda(cudaFree(workspace));
+  check_cuda(cudaFree(output));
+  check_cuda(cudaFree(input_scale));
+  check_cuda(cudaFree(weight_scale_2));
+  check_cuda(cudaFree(block_scale));
+  check_cuda(cudaFree(weight));
+  check_cuda(cudaFree(input));
 }
 
 }  // namespace
@@ -37,6 +182,7 @@ void test_plugin_identity_and_fail_closed_launch() {
 int main() {
   test_workspace_contract();
   test_plugin_identity_and_fail_closed_launch();
+  test_native_cuda_gate();
   std::puts("mirage_deepseek_v41_nvfp4_ffn_test: PASS");
   return 0;
 }

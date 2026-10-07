@@ -23,6 +23,19 @@ target_compile_options(mirage_deepseek_v41_prefill_plan_test PRIVATE -Wall -Wext
 add_test(NAME mirage_deepseek_v41_prefill_plan_test COMMAND mirage_deepseek_v41_prefill_plan_test)
 set_tests_properties(mirage_deepseek_v41_prefill_plan_test PROPERTIES TIMEOUT 120)
 
+# Production serving rejects the unvalidated NVFP4 environment override.  The
+# native selector is a Task-5 target-contract decision; this host-only test is
+# the negative startup gate for stale shell settings.
+add_executable(mirage_deepseek_v41_prefill_backend_selection_test
+  tests/prefill_backend_selection_test.cpp)
+target_link_libraries(mirage_deepseek_v41_prefill_backend_selection_test
+  PRIVATE mirage_deepseek_v41_prefill_driver)
+target_compile_features(mirage_deepseek_v41_prefill_backend_selection_test PRIVATE cxx_std_20)
+target_compile_options(mirage_deepseek_v41_prefill_backend_selection_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_prefill_backend_selection_test
+  COMMAND mirage_deepseek_v41_prefill_backend_selection_test)
+
 # Driver on a two-rank toy V4.1: layer-major prefill (CED off and on) equals
 # stepwise decode; SPMD collectives, Expert store discipline, checkpoints,
 # failure path, the gate probe and the M8 store's layer-major API.

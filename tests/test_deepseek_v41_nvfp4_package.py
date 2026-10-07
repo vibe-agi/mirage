@@ -101,6 +101,20 @@ class Nvfp4PackageContractTest(unittest.TestCase):
             path.write_text(json.dumps(value))
             with self.assertRaises(MirageError): load_nvfp4_kernel_layout(path)
 
+    def test_layout_above_measured_scratch_is_rejected(self):
+        # The measured workspace is part of the rank-plan identity.  A larger
+        # producer value must not be accepted by the loader while the planner
+        # still accounts the smaller native contract.
+        with tempfile.TemporaryDirectory() as directory:
+            value = json.loads(_layout_file(directory).read_bytes())
+            value['scratch_bytes'] = MIN_PROJECTION_WORKSPACE_BYTES + 256
+            unsigned = dict(value); unsigned.pop('layout_sha256', None)
+            value['layout_sha256'] = hashlib.sha256(
+                json.dumps(unsigned, sort_keys=True, separators=(',', ':')).encode()
+            ).hexdigest()
+            path = Path(directory) / 'kernel-layout.json'; path.write_text(json.dumps(value))
+            with self.assertRaises(MirageError): load_nvfp4_kernel_layout(path)
+
     def test_nvfp4_block_roundtrip_preserves_all_projection_scales(self):
         """Compile one real-sized block and compare every packed source operand."""
         with tempfile.TemporaryDirectory() as directory:

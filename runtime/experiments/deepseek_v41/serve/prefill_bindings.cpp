@@ -1,4 +1,5 @@
 #include "prefill_bindings.hpp"
+#include "prefill_backend_selection.hpp"
 #include "prefill_state_binding.hpp"
 
 #include "prefill_checkpoints.hpp"
@@ -69,12 +70,7 @@ constexpr std::size_t engram_raw_bytes = 24 * (256 + 8);  // e4m3 weight + ue8m0
 constexpr int wave_pairs = 16384;                      // V6 max_wave_pairs (V6 default)
 
 mirage::backends::deepseek_v41_ffn::V41ExpertBackend selected_expert_backend() {
-  const char* value = std::getenv("MIRAGE_V41_EXPERT_BACKEND");
-  if (value == nullptr || std::strcmp(value, "") == 0 || std::strcmp(value, "mxfp4") == 0)
-    return mirage::backends::deepseek_v41_ffn::V41ExpertBackend::mxfp4_v1;
-  if (std::strcmp(value, "nvfp4") == 0)
-    return mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1;
-  throw std::runtime_error("MIRAGE_V41_EXPERT_BACKEND must be mxfp4 or nvfp4");
+  return expert_backend_from_environment(std::getenv("MIRAGE_V41_EXPERT_BACKEND"));
 }
 
 void check(bool ok, const std::string& what) {

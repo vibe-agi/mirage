@@ -20,14 +20,36 @@
   `scratch_bytes=11,149,568` and `layout_hash_version=2`. Version 2 hashes the
   complete normalized layout consumed by the compiler; legacy synthetic
   fixtures retain their historical hash semantics for regression coverage.
-- The serving binding accepts `MIRAGE_V41_EXPERT_BACKEND=mxfp4|nvfp4` and
-  passes the selected backend through the host workspace model and CUDA
-  create call.
+- The serving binding accepts the legacy `mxfp4` selection.  An
+  `MIRAGE_V41_EXPERT_BACKEND=nvfp4` shell override now fails startup until
+  Task 5 supplies the authenticated target contract, package provenance,
+  activation leases and completion-fence binder; this prevents a stale
+  environment from reinterpreting MXFP4 buffers as NVFP4.
+- The production NVFP4 translation unit is isolated in an object target with
+  `CUDA_ARCHITECTURES OFF` and an explicit `compute_121a,sm_121a` gencode.
+  Runtime/package admission remains `sm_121`; code architecture is recorded
+  separately.  Configuration rejects a plain `sm_121` NVFP4 code target and a
+  plain `CMAKE_CUDA_ARCHITECTURES=121` request.
+- Package admission now checks every one of the twelve operands for exact
+  role, dtype, rank, shape, element strides, byte span, offset and slot
+  closure.  A valid package with any single mutated field is rejected before
+  activation.  Slot geometry and projection scratch are exact identities,
+  not lower bounds.
+- The native CUDA test has a real-device gate (SM 12.1 required), explicit
+  row-boundary inventory (1/16/17/513/4096), and a valid descriptor launch
+  assertion that remains `launch_failure` until Task 5; it never falls back to
+  MXFP4.  It also launches `nvfp4_project` on a zero fixture for each
+  boundary, splitting totals above M=512, and checks finite, byte-identical
+  rows.  It cannot be claimed as executed on this controller without CUDA.
+- Added a host-only negative startup test for the NVFP4 environment override.
 
 ## Verification
 
-- `PYTHONPATH=src python3 -m pytest -q tests/test_deepseek_v41_nvfp4_package.py`:
-  6 passed.
+- `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=src:tests
+  python3 -m pytest -q tests/test_deepseek_v41_nvfp4_package.py
+  tests/test_deepseek_v41_nvfp4_source.py`: **23 passed, 12 subtests passed**.
+  This includes rejection of a layout with scratch above the measured
+  11,149,568 B identity and all projection-scale round trips.
 - `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=src
   python3 -m pytest -q tests/test_deepseek_v41_nvfp4_source.py`: 16 passed,
   12 subtests passed. The first run through the environment proxy produced a
@@ -36,6 +58,8 @@
   -Werror` and passed `mirage_deepseek_v41_prefill_plan_test`, including the
   NVFP4 scratch/staging assertions and the existing 1M planner checks.
 - `nvfp4_plugin.cpp` passed the same host compiler warning gate.
+- `prefill_backend_selection_test.cpp` passed the same host compiler warning
+  gate; its `nvfp4` selection negative case passes.
 - `git diff --check` passed.
 - CUDA configure/build and real GPU FFN tests were not run on the control
   host: it has no `nvcc`/CUDA toolchain. No service or model acquisition was
@@ -43,7 +67,23 @@
 
 ## Remaining gates
 
+One Task-3 compiler contract issue is now explicitly carried as a
+pre-acquisition blocker.  The emitted physical descriptors currently reuse
+the W1/W3 template shape `[2304, 5120]` for W2, while the native W2 launch
+consumes `n=5120, k=2304` and therefore requires `[5120, 1152]` packed weight
+and `[5120, 144]` block scales (with matching strides and byte spans).  The
+round-trip tests verify payload bytes and scale permutation but do not verify
+this runtime orientation.  A fresh scoped Task-3/contract fix must reconcile
+the W2 view, layout digest, plugin schema, and negative tests before any full
+model acquisition, package publication, Task 5 activation, or service
+startup.  This round intentionally leaves the source unchanged rather than
+silently altering the reviewed compiler contract.
+
 The native scalar plugin launch is intentionally fail-closed until Task 5
 binds the native package to the activation context, lease lifetime and
-completion fences. Both-host CUDA compile, native projection/FFN exactness,
-and the old MXFP4 CUDA golden suite remain required before promotion.
+completion fences. This is an explicit Task 5 precondition; no scalar
+execution is claimed. Both-host CUDA configure/build, native projection/FFN
+exactness (including scalar-versus-prefill byte comparisons, scale and fault
+cases), generated `sm_121a` inspection, and the old MXFP4 CUDA golden suite
+remain required before promotion. The controller has no CUDA toolchain or
+device, so these gates are recorded as unrun rather than passed.
