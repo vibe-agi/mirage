@@ -106,7 +106,8 @@ target_include_directories(mirage_deepseek_v41_cluster_store_lifecycle_test BEFO
   ../../../backends/deepgemm_aot/tests/fakes ../../../src
   ../../../backends/deepseek_v41_ffn/include)
 target_link_libraries(mirage_deepseek_v41_cluster_store_lifecycle_test PRIVATE
-  mirage_model_runtime_candidate mirage_deepseek_v41_route_wire
+  mirage_deepseek_v41_cluster_store mirage_model_runtime_candidate
+  mirage_deepseek_v41_route_wire
   mirage_sha256 nlohmann_json::nlohmann_json Threads::Threads)
 target_compile_options(mirage_deepseek_v41_cluster_store_lifecycle_test PRIVATE
   -Wall -Wextra -Wpedantic -Werror)
