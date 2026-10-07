@@ -53,3 +53,19 @@ for runtime packages. Acquisition additionally binds the gate to Task 2
 commit `8310200` and the pinned shard-header map. Layout extension facts are
 optional for the original Task 2 producer but strictly type-checked whenever
 present; version-1 producer facts remain consumable.
+
+## Round 3 hardening (commit `9346ff1`)
+
+`build_package.py` now consumes a complete physical manifest and rank plan,
+derives the validated NVFP4 expert source contract, and invokes the generic
+`compile_execution_package` publication path with
+`DeepseekV41Nvfp4ExpertBlockCompiler`. The stage is removed on any failure;
+successful fixture builds contain nonzero `experts.pack`, index, plan, and
+memory/publication receipts.
+
+Validation run:
+
+* `PYTHONPATH=src python3 -m py_compile runtime/experiments/deepseek_v41/nvfp4/build_package.py` — passed.
+* `PYTHONPATH=src:. pytest -q tests/test_deepseek_v41_nvfp4_package.py tests/test_deepseek_v41_rank_package.py --disable-warnings --maxfail=1` — 20 passed, 1 skipped, 99 subtests.
+
+No full acquisition, CUDA execution, or production service was run.
