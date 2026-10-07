@@ -95,8 +95,9 @@ schema and its normalized digest is `297ec0ff95e41a73bf4a86c761747f52881e716587a
 The loader rejects legacy hash version 1 and any canonicalized W2 shape.
 
 The runtime plugin now applies the same W2 descriptor geometry and requires
-workspace bytes to equal exactly 11,149,568; the focused CUDA fixture rejects
-floor+256. The native projection test also records distinct positive global
+the authenticated per-token workspace identity of exactly 11,149,568; the
+node extent is capacity-scaled by the round-4 correction below. The focused
+CUDA fixture rejects a non-exact workspace extent. The native projection test also records distinct positive global
 and input scales, repeated-launch byte equality, and non-finite input/global
 scale poisoning. These CUDA tests remain unrun here because the controller
 has neither `nvcc` nor a GPU. Scalar activation/fence ownership, scalar versus
@@ -135,3 +136,33 @@ Round-3 CPU/static evidence: `g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror
 passed; `git diff --check` passed. CUDA configure/build, CTest, both-host
 execution, scalar/prefill equality, cancellation lifecycle, model acquisition,
 and service startup remain unrun and explicitly carried to Task 5 or later.
+
+## Round-4 scoped correction
+
+The round-3 review's workspace contract finding is addressed.  The package
+field `workspace_bytes_per_token` remains the authenticated immutable unit,
+while a resident node's ABI `workspace_bytes` is now required to equal
+`capacity * 11,149,568` exactly.  The multiplication is checked before it is
+performed; package admission rejects a maximum capacity whose total would
+overflow `size_t`, and node admission rejects under-sized, over-sized, and
+over-capacity requests.  It mirrors the existing V4.1 supported node
+capacities `{1, 2, 16}` rather than admitting arbitrary per-node shapes.
+`create` copies the authenticated maximum into the private instance, so
+mutating the borrowed package descriptor after creation cannot change the node
+capacity boundary.
+
+The focused CUDA fixture now admits capacity one with one workspace unit and
+capacity two with two units, rejects a two-token floor-sized request, rejects
+an unsupported capacity-three or overflowing package capacity, checks the
+capacity-three and over-sized workspace negatives, and uses the corrected
+two-unit workspace in the valid launch request.  The callback remains a
+deliberate `launch_failure` until
+Task 5 binds activation, route leases, and completion fences; no MXFP4
+fallback is introduced.
+
+Round-4 CPU/static evidence: the focused NVFP4 package/source/rank suites
+passed **43 tests, 1 skipped, and 111 subtests**; the plugin passed
+`g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -fsyntax-only` and
+`git diff --check`. CUDA configure/build, the capacity fixture, both-host
+execution, scalar/prefill equality, acquisition, and service startup remain
+unrun because this controller has no CUDA toolchain or device.

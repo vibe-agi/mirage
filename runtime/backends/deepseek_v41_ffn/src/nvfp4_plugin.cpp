@@ -23,6 +23,14 @@ constexpr std::size_t kTopK = 6;
 constexpr std::size_t kHidden = 5'120;
 constexpr std::size_t kLayers = 40;
 
+// The native routed ABI uses the same bounded token-capacity shapes as the
+// existing V4.1 execution path.  History-bank concurrency is configured at a
+// higher layer; it must not silently turn this per-node arena contract into an
+// arbitrary capacity with an unbounded workspace product.
+constexpr bool supported_capacity(std::size_t capacity) noexcept {
+  return capacity == 1 || capacity == 2 || capacity == 16;
+}
+
 struct Instance final {
   std::size_t capacity{};
 };
@@ -30,6 +38,14 @@ struct Instance final {
 bool reject(const char** reason, const char* message) noexcept {
   if (reason != nullptr) *reason = message;
   return false;
+}
+
+bool workspace_bytes_for(std::size_t capacity, std::size_t* bytes) noexcept {
+  if (capacity == 0 ||
+      capacity > std::numeric_limits<std::size_t>::max() / kWorkspaceBytes)
+    return false;
+  if (bytes != nullptr) *bytes = capacity * kWorkspaceBytes;
+  return true;
 }
 
 bool valid_runtime_tensor(const RuntimeTensorDescriptorV1& tensor,
@@ -82,7 +98,9 @@ bool validate_package(const PackageKernelDescriptor* package, const char** reaso
   if (package->quantization_id == nullptr || std::string_view(package->quantization_id) != kQuantization)
     return reject(reason, "NVFP4 package quantization differs");
   if (package->slot_bytes != kSlotBytes || package->block_alignment != 4096 ||
-      package->workspace_bytes_per_token != kWorkspaceBytes || package->workspace_max_tokens < 1)
+      package->workspace_bytes_per_token != kWorkspaceBytes ||
+      !workspace_bytes_for(package->workspace_max_tokens, nullptr) ||
+      !supported_capacity(package->workspace_max_tokens))
     return reject(reason, "NVFP4 package geometry differs");
   if (package->views == nullptr || package->view_count != 12)
     return reject(reason, "NVFP4 package must expose all 12 projection operands");
@@ -132,16 +150,23 @@ bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node,
       std::string_view(node->kernel_id) != kKernelId || node->target_sm == nullptr ||
       std::string_view(node->target_sm) != kTargetSm || node->input_count != 3 ||
       node->inputs == nullptr || node->output_count != 1 || node->outputs == nullptr ||
-      node->workspace_alignment != 256 || node->workspace_bytes != kWorkspaceBytes ||
+      node->workspace_alignment != 256 ||
       node->mutable_state_count != 0 || node->mutable_state != nullptr ||
       node->resident_operand_count != 0 || node->resident_operands != nullptr ||
       domain->layer_id >= kLayers ||
       domain->expert_id_start != 0 || domain->expert_count != kExperts || domain->top_k != kTopK)
     return reject(reason, "NVFP4 routed node/domain differs");
   if (node->inputs[0].rank != 2 || node->inputs[0].shape[0] <= 0 ||
-      static_cast<std::uint64_t>(node->inputs[0].shape[0]) > instance->capacity)
+      static_cast<std::uint64_t>(node->inputs[0].shape[0]) >
+          std::numeric_limits<std::size_t>::max())
     return reject(reason, "NVFP4 routed token capacity exceeds package");
   const auto capacity = static_cast<std::size_t>(node->inputs[0].shape[0]);
+  if (!supported_capacity(capacity) || capacity > instance->capacity)
+    return reject(reason, "NVFP4 routed token capacity exceeds package");
+  std::size_t expected_workspace{};
+  if (!workspace_bytes_for(capacity, &expected_workspace) ||
+      node->workspace_bytes != expected_workspace)
+    return reject(reason, "NVFP4 routed workspace extent differs");
   if (!valid_runtime_tensor(node->inputs[0], ScalarType::bf16, capacity,
                             kHidden, sizeof(std::uint16_t), reason) ||
       !valid_runtime_tensor(node->inputs[1], ScalarType::int32, capacity,

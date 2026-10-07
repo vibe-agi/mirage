@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <array>
+#include <limits>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <vector>
@@ -78,6 +79,12 @@ void test_plugin_identity_and_fail_closed_launch() {
   mirage::PackageKernelDescriptor bad{};
   assert(!plugin.validate_package(&bad, &reason));
   assert(reason != nullptr);
+  auto unsupported_capacity_package = good;
+  unsupported_capacity_package.workspace_max_tokens = 3;
+  assert(!plugin.validate_package(&unsupported_capacity_package, &reason));
+  auto overflow_package = good;
+  overflow_package.workspace_max_tokens = std::numeric_limits<std::size_t>::max();
+  assert(!plugin.validate_package(&overflow_package, &reason));
 
   mirage::RuntimeTensorDescriptorV1 input{
       "input", 2 * 5120 * 2, mirage::ScalarType::bf16, 2, {2, 5120, 0, 0}, {5120, 1, 0, 0}};
@@ -90,7 +97,7 @@ void test_plugin_identity_and_fail_closed_launch() {
   std::array<mirage::RuntimeTensorDescriptorV1, 3> inputs{input, route_ids, route_weights};
   mirage::ResidentNodeDescriptorV1 node{
       "layer.0.experts", "deepseek_v41.nvfp4_routed_expert.v1", "sm_121",
-      11'149'568, 256, inputs.data(), inputs.size(), &output, 1, nullptr, 0, nullptr, 0};
+      2 * 11'149'568, 256, inputs.data(), inputs.size(), &output, 1, nullptr, 0, nullptr, 0};
   mirage::RoutedDomainDescriptorV1 domain{0, 0, 384, 6};
   auto* instance = plugin.create(nullptr, &good, &reason);
   assert(instance != nullptr);
@@ -98,6 +105,24 @@ void test_plugin_identity_and_fail_closed_launch() {
   // bound.  The boundary itself is accepted; a fully reshaped request above
   // it is rejected before launch.
   assert(plugin.validate_node(instance, &node, &domain, &reason));
+  // The lower capacity boundary uses one per-token workspace unit.  A floor
+  // sized request for a two-token descriptor is undersized and rejected.
+  auto lower_inputs = inputs;
+  auto lower_output = output;
+  for (auto& tensor : lower_inputs) {
+    tensor.shape[0] = 1;
+    tensor.bytes /= 2;
+  }
+  lower_output.shape[0] = 1;
+  lower_output.bytes /= 2;
+  auto lower_capacity = node;
+  lower_capacity.inputs = lower_inputs.data();
+  lower_capacity.outputs = &lower_output;
+  lower_capacity.workspace_bytes = 11'149'568;
+  assert(plugin.validate_node(instance, &lower_capacity, &domain, &reason));
+  auto undersized = node;
+  undersized.workspace_bytes = 11'149'568;
+  assert(!plugin.validate_node(instance, &undersized, &domain, &reason));
   auto over_capacity_inputs = inputs;
   auto over_capacity_output = output;
   for (auto& tensor : over_capacity_inputs) {
@@ -148,9 +173,14 @@ void test_plugin_identity_and_fail_closed_launch() {
   auto oversized = node;
   oversized.workspace_bytes += 256;
   assert(!plugin.validate_node(instance, &oversized, &domain, &reason));
+  // create copies the package capacity into the activation instance.  A
+  // caller-side mutation after create cannot shrink the admitted boundary.
+  good.workspace_max_tokens = 1;
+  assert(plugin.validate_node(instance, &node, &domain, &reason));
+  good.workspace_max_tokens = 2;
   mirage::RoutedExpertLaunchV1 request{
       &node, &domain, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
-      nullptr, 11'149'568, 1, 0, 0, 0, nullptr};
+      nullptr, 2 * 11'149'568, 1, 0, 0, 0, nullptr};
   // Task 5 must bind activation, routes, leases, and completion fences before
   // native launch.  This is deliberately a launch failure, never MXFP4.
   assert(plugin.launch(instance, &request) ==
