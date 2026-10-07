@@ -587,7 +587,7 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
     "${MIRAGE_CUTLASS_SOURCE_DIR}/tools/util/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
   target_compile_options(mirage_deepseek_v41_nvfp4_native PRIVATE
-    "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_121a,code=sm_121a;-O3;-Xcompiler=-Wall,-Wextra,-Werror>")
+    "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_121a,code=sm_121a;--expt-relaxed-constexpr;--expt-extended-lambda;-O3;-Xcompiler=-Wall,-Wextra,-Werror>")
   target_link_libraries(mirage_deepseek_v41_prefill_ffn PRIVATE
     mirage_deepseek_v41_nvfp4_native)
   target_link_libraries(mirage_deepseek_v41_ffn_plugin PRIVATE
