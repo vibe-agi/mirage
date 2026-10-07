@@ -70,6 +70,15 @@
 
 namespace v41_prefill {
 
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+// The native projection declarations keep the public backend namespace.  Bind
+// only this translation unit's NVFP4 path to those declarations; the legacy
+// MXFP4 path remains unchanged when the build define is absent.
+using mirage::backends::deepseek_v41_ffn::Nvfp4ProjectionView;
+using mirage::backends::deepseek_v41_ffn::nvfp4_project;
+using mirage::backends::deepseek_v41_ffn::nvfp4_projection_workspace_bytes;
+#endif
+
 constexpr int kHidden = MIRAGE_V41_PREFILL_HIDDEN;  // 5120
 constexpr int kInter = MIRAGE_V41_PREFILL_INTER;    // 2304
 constexpr int kExperts = MIRAGE_V41_PREFILL_EXPERTS;
