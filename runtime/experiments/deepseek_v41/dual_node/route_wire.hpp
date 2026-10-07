@@ -24,6 +24,7 @@ struct RouteWireIdentity final {
   std::array<std::byte, 32> layout_sha256{};
   friend bool operator==(const RouteWireIdentity&, const RouteWireIdentity&) = default;
 };
+inline constexpr std::size_t identity_bytes = 56;
 inline constexpr RouteWireIdentity legacy_identity{};
 inline constexpr RouteWireIdentity nvfp4_identity{
     2, 1, 19'910'656, 11'149'568,
@@ -55,6 +56,8 @@ struct OwnerMetrics {
 [[nodiscard]] bool validate_identity(const RouteWireIdentity&) noexcept;
 [[nodiscard]] bool validate_metrics(const OwnerMetrics&, std::size_t unique,
                                     const RouteWireIdentity&) noexcept;
+[[nodiscard]] std::size_t encode_identity(const RouteWireIdentity&, std::span<std::byte>) noexcept;
+[[nodiscard]] bool decode_identity(std::span<const std::byte>, RouteWireIdentity&) noexcept;
 
 struct RequestView {
   std::span<const Route> routes;

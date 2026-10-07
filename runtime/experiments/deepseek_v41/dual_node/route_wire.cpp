@@ -109,6 +109,28 @@ bool validate_metrics(const OwnerMetrics& metrics, std::size_t unique,
          metrics.filesystem_bytes == metrics.filesystem_reads * identity.block_bytes;
 }
 
+std::size_t encode_identity(const RouteWireIdentity& identity,
+                            std::span<std::byte> out) noexcept {
+  if (!validate_identity(identity) || out.size() < identity_bytes) return 0;
+  auto* p = out.data();
+  put(p, identity.schema); put(p, identity.target_kind);
+  put(p, identity.block_bytes); put(p, identity.workspace_bytes_per_token);
+  std::memcpy(p, identity.layout_sha256.data(), identity.layout_sha256.size());
+  return identity_bytes;
+}
+
+bool decode_identity(std::span<const std::byte> in,
+                     RouteWireIdentity& identity) noexcept {
+  if (in.size() != identity_bytes || !in.data()) return false;
+  const auto* p = in.data();
+  identity.schema = take<std::uint32_t>(p);
+  identity.target_kind = take<std::uint32_t>(p);
+  identity.block_bytes = take<std::uint64_t>(p);
+  identity.workspace_bytes_per_token = take<std::uint64_t>(p);
+  std::memcpy(identity.layout_sha256.data(), p, identity.layout_sha256.size());
+  return validate_identity(identity);
+}
+
 std::size_t encode_request(std::span<const Route> routes,
                            std::uint32_t tokens,
                            std::span<const std::byte> hidden,
