@@ -46,7 +46,7 @@ class SpanHeadStage final {
   // final collapse pre-mix rows); 1 <= valid_rows <= rows <= 8. Synchronizes the
   // stream (the host needs usable_rows).
   Result run(const void* hc, const float* pre, std::size_t rows, std::size_t valid_rows,
-             CollectivePort& collective);
+             CollectivePort& collective, bool require_finite = false);
 
  private:
   void release() noexcept;

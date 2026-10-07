@@ -223,6 +223,11 @@ std::vector<unsigned char> download(const void* p, std::size_t bytes) {
 }
 
 // Gate bookkeeping.
+bool joint_components=false;
+std::uint64_t joint_hash(const std::vector<unsigned char>& bytes) {
+  std::uint64_t h=1469598103934665603ULL;for(auto b:bytes) h=(h^b)*1099511628211ULL;return h;
+}
+
 struct Gates {
   int passed = 0, failed = 0;
   void record(const std::string& name, std::size_t mismatches, std::size_t total, const std::string& detail = "") {
@@ -242,6 +247,7 @@ struct Gates {
       }
     std::string detail;
     if (bad != 0) detail = "(first at byte " + std::to_string(first) + ", element " + std::to_string(first / element) + ")";
+    if(joint_components) detail+=" expected_hash="+std::to_string(joint_hash(y))+" actual_hash="+std::to_string(joint_hash(x));
     record(name, bad, bytes, detail);
   }
 };
@@ -1003,7 +1009,7 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
   cudaStream_t s;
   CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   d.set_stream(s);
-  const std::vector<int> row_counts = quick ? std::vector<int>{1, 37, 300} : std::vector<int>{1, 37, 300, 4096};
+  const std::vector<int> row_counts = joint_components ? std::vector<int>{1,2,3,4,8} : quick ? std::vector<int>{1, 37, 300} : std::vector<int>{1, 37, 300, 4096};
   const int max_rows = row_counts.back();
   // gemvx twins vs cuBLAS n = 1 per row.
   struct Shape {
@@ -1992,8 +1998,17 @@ void run_case(Gates& g, const MirageV41Prefill* k, Decode& d, const Case& c, std
           std::vector<unsigned char> want(ref.begin() + static_cast<std::ptrdiff_t>(w * row_bytes),
                                           ref.begin() + static_cast<std::ptrdiff_t>(total * row_bytes));
           std::size_t first = 0;
-          const std::size_t bad = diff_bytes(want, got.data(), got.size(), &first);
-          g.record(tag + name, bad, got.size(), bad ? "(first byte " + std::to_string(first) + ")" : "");
+          std::size_t bad = diff_bytes(want, got.data(), got.size(), &first);
+          if(joint_components && name!="lists") {
+            const std::size_t element=(name=="hc residual"||name=="ffn input")?2:4;
+            for(std::size_t at=0;at<got.size();at+=element) {
+              std::uint32_t x=0,y=0;std::memcpy(&x,got.data()+at,element);std::memcpy(&y,want.data()+at,element);
+              const std::uint32_t mask=element==2?0x7f80U:0x7f800000U;
+              bad+=(x&mask)==mask || (y&mask)==mask;
+            }
+          }
+          g.record(tag + name, bad, got.size(), (bad ? "(first byte " + std::to_string(first) + ")" : "")+
+              (joint_components?" expected_hash="+std::to_string(joint_hash(want))+" actual_hash="+std::to_string(joint_hash(got)):""));
         };
         const auto* hc_rows = rows[r].hc.as<unsigned char>() + li * static_cast<std::size_t>(total) * 40960;
         const auto* pre_rows = rows[r].pre.as<unsigned char>() + li * static_cast<std::size_t>(total) * 16;
@@ -2541,6 +2556,7 @@ int main(int argc, char** argv) {
     const std::string a = argv[i];
     if (a == "--quick") quick = true;
     else if (a == "--components") layers = anchor = false;
+    else if (a == "--joint-components") joint_components=true, layers=anchor=false;
     else if (a == "--layers") components = anchor = false;
     else if (a == "--anchor") components = layers = false;
     else if (a == "--verify") verify = true, components = layers = anchor = false;
@@ -2579,6 +2595,17 @@ int main(int argc, char** argv) {
     Gates g;
     std::printf("Indexer ops: %s\n", kOpsName);
     if (components) component_gates(g, k, d, quick);
+    if(joint_components) {
+      // Joint attention is intentionally one row per history with one reused
+      // workspace. Exercise distinct synthetic banks at both parity/owner
+      // boundaries, including width8 without an eight-bank model allocation.
+      const std::array<int,8> positions{127,128,2047,2048,128,127,2048,2047};
+      for(int width:{1,2,3,4,8}) for(int compact=0;compact<width;++compact) {
+        const int history=width-compact-1;
+        for(const auto& chain:chains)
+          run_case(g,k,d,Case{chain,positions[history],{1},{},{}},671+97*history);
+      }
+    }
     if (anchor) {
       // Inside the Plugin's C1 limits (ratio 1: p <= 512; ratio 2: p <= 1023).
       for (const auto& chain : chains) {

@@ -124,6 +124,9 @@ class ResidentMetrics final {
   template<class F> decltype(auto) prefill(std::size_t input_tokens, F&& fn) {
     return measured(true, input_tokens, std::forward<F>(fn));
   }
+  template<class F> decltype(auto) joint_decode(std::size_t rows, F&& fn) {
+    return measured(2, rows, std::forward<F>(fn));
+  }
   void close() noexcept {
     if (status_ != ResidentMetricsStatus::active) return;
     sample("close");
@@ -133,6 +136,7 @@ class ResidentMetrics final {
  private:
   // Space is always retained for a small terminal record even if a snapshot
   // grows. No partial JSON line is emitted to squeeze under the byte cap.
+  std::uint64_t joint_calls_{},joint_rows_{},joint_ns_{};
   static constexpr std::uint64_t terminal_reserve = 1024;
   static std::uint64_t elapsed(std::uint64_t begin, std::uint64_t end) noexcept {
     return end >= begin ? end - begin : 0;
@@ -140,7 +144,7 @@ class ResidentMetrics final {
   static void add(std::uint64_t& target, std::uint64_t value) noexcept {
     target += std::min(value, std::numeric_limits<std::uint64_t>::max() - target);
   }
-  template<class F> decltype(auto) measured(bool is_prefill, std::size_t tokens, F&& fn) {
+  template<class F> decltype(auto) measured(int kind, std::size_t tokens, F&& fn) {
     if (status_ != ResidentMetricsStatus::active) return std::invoke(std::forward<F>(fn));
     std::uint64_t begin = 0;
     try { begin = seams_.monotonic_ns(); }
@@ -149,20 +153,22 @@ class ResidentMetrics final {
     // exception. Failed model calls neither count nor trigger an interval.
     if constexpr (std::is_void_v<std::invoke_result_t<F>>) {
       std::invoke(std::forward<F>(fn));
-      completed(is_prefill, tokens, begin);
+      completed(kind, tokens, begin);
     } else {
       decltype(auto) result = std::invoke(std::forward<F>(fn));
-      completed(is_prefill, tokens, begin);
+      completed(kind, tokens, begin);
       if constexpr (std::is_reference_v<decltype(result)>)
         return std::forward<decltype(result)>(result);
       else return result;
     }
   }
-  void completed(bool is_prefill, std::size_t tokens, std::uint64_t begin) noexcept {
+  void completed(int kind, std::size_t tokens, std::uint64_t begin) noexcept {
     if (status_ != ResidentMetricsStatus::active) return;
     try {
       monotonic_ = seams_.monotonic_ns();
-      if (is_prefill) {
+      if (kind==2) {
+        add(joint_calls_,1);add(joint_rows_,tokens);add(joint_ns_,elapsed(begin,monotonic_));
+      } else if (kind==1) {
         add(prefill_runs_, 1); add(prefill_tokens_, tokens); add(prefill_ns_, elapsed(begin, monotonic_));
       } else {
         add(forward_calls_, 1); add(forward_ns_, elapsed(begin, monotonic_));
@@ -175,7 +181,7 @@ class ResidentMetrics final {
   }
   Json record(std::string_view kind, std::string_view state, bool clean,
               bool available, std::uint64_t snapshot_elapsed) const {
-    return {{"schema", "mirage-v41-resident-metrics-v1"}, {"rank", config_.rank}, {"pid", ::getpid()},
+    Json result{{"schema", "mirage-v41-resident-metrics-v1"}, {"rank", config_.rank}, {"pid", ::getpid()},
             {"sequence", sequence_}, {"wall_ns", wall_}, {"monotonic_ns", monotonic_}, {"kind", kind},
             {"scope", "rank_cumulative"}, {"collection_state", state}, {"clean_close", clean},
             {"snapshot_available", available}, {"snapshot_elapsed_ns", snapshot_elapsed},
@@ -183,6 +189,12 @@ class ResidentMetrics final {
                            {"prefill_runs", prefill_runs_}, {"prefill_input_tokens", prefill_tokens_},
                            {"prefill_ns", prefill_ns_}}},
             {"expert_store", nullptr}, {"engram", nullptr}};
+    if(joint_calls_) {
+      result["host_work"]["joint_calls"]=joint_calls_;
+      result["host_work"]["joint_rows"]=joint_rows_;
+      result["host_work"]["joint_ns"]=joint_ns_;
+    }
+    return result;
   }
   void sample(std::string_view kind) noexcept {
     try {
@@ -195,6 +207,7 @@ class ResidentMetrics final {
                         elapsed(begin, monotonic_));
       row["expert_store"] = snapshot.at("expert_store");
       row["engram"] = snapshot.at("engram");
+      if(snapshot.contains("joint_decode")) row["joint_decode"]=snapshot.at("joint_decode");
       if (row["expert_store"].is_null()) throw std::runtime_error("missing expert snapshot");
       const auto line = row.dump() + '\n';
       const auto reserve = kind == "close" ? 0 : terminal_reserve;

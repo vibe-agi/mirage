@@ -574,3 +574,14 @@ configure_file("${fp4}/licenses/LICENSE.tilelang"
 
 # Module V5: prefill attention side (M-row twins of the C1 decode).
 include("${CMAKE_CURRENT_SOURCE_DIR}/prefill_v41.cmake")
+
+# Finite distinct-row component windows; the assembly gate separately requires
+# four admitted real banks. Width8 here uses synthetic component state only.
+add_test(NAME mirage_deepseek_v41_joint_ffn_components
+  COMMAND mirage_deepseek_v41_prefill_ffn_test --joint-components)
+set_tests_properties(mirage_deepseek_v41_joint_ffn_components PROPERTIES LABELS "cuda;sm121" TIMEOUT 900)
+if(TARGET mirage_deepseek_v41_prefill_attention_test)
+  add_test(NAME mirage_deepseek_v41_joint_attention_components
+    COMMAND mirage_deepseek_v41_prefill_attention_test --joint-components)
+  set_tests_properties(mirage_deepseek_v41_joint_attention_components PROPERTIES LABELS "cuda;sm121" TIMEOUT 900)
+endif()

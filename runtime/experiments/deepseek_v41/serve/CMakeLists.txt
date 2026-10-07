@@ -6,7 +6,7 @@
 # V6 FFN, V7 Expert store, V9 Engram rows, the M8 checkpoint store).
 find_package(Threads REQUIRED)
 
-add_library(mirage_deepseek_v41_prefill_driver STATIC prefill_plan.cpp prefill_driver.cpp)
+add_library(mirage_deepseek_v41_prefill_driver STATIC prefill_plan.cpp prefill_driver.cpp joint_decode_driver.cpp)
 target_compile_features(mirage_deepseek_v41_prefill_driver PUBLIC cxx_std_20)
 # prefill_checkpoints.hpp adapts the M8 store (experiments/deepseek_v4/v4_session_state.hpp).
 target_include_directories(mirage_deepseek_v41_prefill_driver PUBLIC
@@ -60,3 +60,8 @@ target_link_libraries(mirage_deepseek_v41_resident_metrics_test PRIVATE nlohmann
 target_compile_options(mirage_deepseek_v41_resident_metrics_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_deepseek_v41_resident_metrics_test COMMAND mirage_deepseek_v41_resident_metrics_test)
 set_tests_properties(mirage_deepseek_v41_resident_metrics_test PROPERTIES TIMEOUT 30)
+
+add_executable(mirage_deepseek_v41_joint_decode_driver_test tests/joint_decode_driver_test.cpp)
+target_link_libraries(mirage_deepseek_v41_joint_decode_driver_test PRIVATE mirage_deepseek_v41_prefill_driver)
+target_compile_options(mirage_deepseek_v41_joint_decode_driver_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_joint_decode_driver_test COMMAND mirage_deepseek_v41_joint_decode_driver_test)

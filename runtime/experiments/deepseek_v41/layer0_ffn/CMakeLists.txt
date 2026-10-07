@@ -166,7 +166,7 @@ if(MIRAGE_V4_NCCL_ROOT)
   if(NOT EXISTS "${v41_nccl_header}" OR NOT EXISTS "${v41_nccl_library}")
     message(FATAL_ERROR "V4.1 NCCL root is incomplete")
   endif()
-  add_executable(mirage_deepseek_v41_serve ../serve/v41_serve.cpp)
+  add_executable(mirage_deepseek_v41_serve ../serve/v41_serve.cpp ../serve/joint_decode_gate.cpp)
   target_compile_features(mirage_deepseek_v41_serve PRIVATE cxx_std_20)
   target_include_directories(mirage_deepseek_v41_serve PRIVATE
     ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src
@@ -181,6 +181,10 @@ if(MIRAGE_V4_NCCL_ROOT)
   target_compile_options(mirage_deepseek_v41_serve PRIVATE -Wall -Wextra -Wpedantic -Werror)
   # V8's layer-major prefill bindings (serve/prefill_bindings.cmake).
   include(../serve/prefill_bindings.cmake)
+  add_executable(mirage_deepseek_v41_joint_head_guard_test
+    ../serve/tests/joint_head_guard_test.cu ../serve/prefill_bindings_kernels.cu)
+  target_link_libraries(mirage_deepseek_v41_joint_head_guard_test PRIVATE CUDA::cudart)
+  add_test(NAME mirage_deepseek_v41_joint_head_guard_test COMMAND mirage_deepseek_v41_joint_head_guard_test)
 endif()
 
 add_executable(mirage_deepseek_v41_full_target

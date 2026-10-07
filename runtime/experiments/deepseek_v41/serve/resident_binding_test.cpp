@@ -1,4 +1,5 @@
 #include "prefill_state_binding.hpp"
+#include "joint_decode_driver.hpp"
 #include "resident_session.hpp"
 #include "resident_gate.hpp"
 #include <cstdio>
@@ -106,7 +107,9 @@ void native_port() {
     std::vector<serve::PrefillStateBinding> records;
     for(std::size_t slot=0;slot<count;++slot) records.push_back(serve::make_prefill_state_binding(port.states(slot),4096));
     serve::PrefillStateBinding published=records[0];
+    bool external_busy=false,external_failed=false;
     port.set_binder([&](std::size_t slot,std::uint64_t generation) {
+      check(!external_busy&&!external_failed);
       auto handle=session.conversation_state(slot).handle;
       check(handle.generation==generation); session.bind_state(handle); published=records.at(slot);
     });
@@ -132,6 +135,26 @@ void native_port() {
       check(platform->operations==before && port.active()==slot && published.token_cache==records[slot].token_cache);
       check(port.states(slot).back().device==scratch_pointer);
       session.run(1); check(port.snapshot(slot).position==1 && published.token_cache[0]==1);
+    }
+    if(count>=3) {
+      const auto incoming=states.active();
+      std::array<serve::JointModelRow,2> rows{{{1,port.snapshot(1).generation,1,7},{0,port.snapshot(0).generation,1,9}}};
+      const auto platform_before=platform->operations,state_before=state_operations,heap_before=heap_calls;
+      external_busy=true;
+      rejects([&]{port.bind(0,port.snapshot(0).generation);});
+      rejects([&]{serve::finalize_joint_positions(external_busy,external_failed,false,states,session,rows);});
+      check(external_busy&&states.active()==incoming&&port.snapshot(0).position==1);
+      serve::finalize_joint_positions(external_busy,external_failed,true,states,session,rows);
+      check(!external_busy&&!external_failed&&states.active()==incoming);
+      check(port.snapshot(0).position==2&&port.snapshot(1).position==2);
+      for(std::size_t slot=2;slot<count;++slot) check(port.snapshot(slot).position==1&&records[slot].token_cache[0]==1);
+      check(platform_before==platform->operations&&state_before==state_operations);
+      // Exception diagnostics may allocate, successful finalization itself may not.
+      const auto final_heap=heap_calls;
+      external_busy=true;rows[0].position=2;rows[1].position=2;
+      serve::finalize_joint_positions(external_busy,external_failed,true,states,session,rows);
+      check(heap_calls==final_heap&&heap_calls>=heap_before&&states.active()==incoming);
+      check(port.snapshot(0).position==3&&port.snapshot(1).position==3);
     }
     states.open(1,st::CheckpointKind::turn);
     const auto before_open=platform->operations;

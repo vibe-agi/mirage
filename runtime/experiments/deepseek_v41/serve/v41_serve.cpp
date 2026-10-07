@@ -63,6 +63,7 @@
 #include "resident_session.hpp"
 #include "resident_metrics.hpp"
 #include "resident_gate.hpp"
+#include "joint_decode_gate.hpp"
 #include "session_replica.hpp"
 #include "sha256.hpp"
 #include "spmd_collective.hpp"
@@ -1323,7 +1324,7 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   tp2::ReplicaHooks hooks;
   hooks.label = "V4.1";
   hooks.position = [&session] { return session.snapshot().position; };
-  hooks.poisoned = [&session] { return session.snapshot().poisoned; };
+  hooks.poisoned = [&session, &prefill] { return session.snapshot().poisoned || prefill.joint_failed(); };
   const std::uint64_t fail_at = rank == 1 ? test_fail_step() : 0;
   hooks.step = [&session, &fail, fail_at, metrics, forwards = std::make_shared<std::uint64_t>(0)](
                    std::int64_t token, bool want) {
@@ -1687,7 +1688,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   const auto metrics_config = prefill::ResidentMetricsConfig::from_environment(
       resident && !resident_gate, rank.rank);
   if (metrics_config.enabled()) {
-    metrics = std::make_unique<prefill::ResidentMetrics>(metrics_config, [&rank] {
+    metrics = std::make_unique<prefill::ResidentMetrics>(metrics_config, [&rank, &prefill] {
       require(rank.pool != nullptr, "resident metrics Expert store unavailable");
       nlohmann::json snapshot;
       snapshot["expert_store"] = nlohmann::json::parse(mirage::counters_json(rank.pool->snapshot().counters));
@@ -1707,9 +1708,17 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       } else {
         snapshot["engram"] = {{"available", false}, {"reason", "rank_not_owner"}, {"counters", nullptr}};
       }
+      const auto& j=prefill.joint_stats();
+      snapshot["joint_decode"]={{"calls",j.calls},{"rows",j.rows},{"failures",j.failures},
+          {"attention_calls",j.attention_calls},{"router_calls",j.router_calls},{"router_rows",j.router_rows},
+          {"expert_calls",j.expert_calls},{"required_experts",j.required_experts},
+          {"head_calls",j.head_calls},{"head_rows",j.head_rows},{"widths",j.widths}};
       return snapshot;
     });
   }
+  const auto* joint_cursor=std::getenv("MIRAGE_V41_CURSOR_STDIO");
+  const auto joint_limit=prefill::joint_rows_configuration(session.conversation_state_count(),
+      joint_cursor && std::string_view(joint_cursor)=="1",speculation_from_environment().enabled);
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
                              rank.route_log.get(), metrics.get());
   if (resident) {
@@ -1718,6 +1727,54 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       return tp2::ReplicaStateSnapshot{value.generation, value.position, value.max_positions};
     };
     hooks.verify = {}; hooks.commit = {}; hooks.max_verify_rows = 0;
+    if(joint_limit) {
+      hooks.max_joint_rows=joint_limit;
+      hooks.joint_abort=[&prefill] {prefill.poison_joint();};
+      hooks.joint_step=[&](std::span<const tp2::ReplicaJointRow> input) {
+        require(input.size()>=2 && input.size()<=joint_limit,"joint native width differs");
+        std::array<prefill::JointModelRow,prefill::max_span_rows> rows{};
+        std::array<v4s::SamplingSettings,prefill::max_span_rows> sampling{};
+        // Validate ALL sampling words before the first row can enter the GPU.
+        for(std::size_t i=0;i<input.size();++i) {
+          const auto& r=input[i]; rows[i]={r.slot,r.generation,r.position,r.token};
+          if(r.sampling) {
+            const auto value=prefill::validate_joint_sampling(*r.sampling);
+            sampling[i]={value.temperature,value.top_p,value.top_k,value.seed};
+          }
+        }
+        try {
+          const auto execute=[&] {
+            const auto incoming=states.active();
+            const auto head=prefill.joint({rows.data(),input.size()});
+            require(head.usable_rows==input.size() && head.logits.count==input.size()*vocab &&
+                    head.row_stride_bytes==vocab*sizeof(float),"joint full logits differ");
+            const auto drawn=prefill::sample_joint_head({rows.data(),input.size()},head,
+              [&](std::size_t i,const prefill::LogitsView& logits,std::uint64_t position) {
+                model::BufferView view{};view.device=const_cast<void*>(logits.data);
+                view.bytes=logits.count*sizeof(float);view.dtype=mirage::ScalarType::fp32;view.rank=2;
+                view.shape[0]=1;view.shape[1]=vocab;view.element_strides[0]=vocab;view.element_strides[1]=1;
+                return sampler.draw(view,sampling[i],position);
+              },[&]{prefill.poison_joint();});
+            service::JointDecodeResult result; result.count=input.size();
+            for(std::size_t i=0;i<input.size();++i) {
+              const auto snapshot=resident_port->snapshot(input[i].slot);
+              require(snapshot.generation==input[i].generation && snapshot.position==input[i].position+1,
+                      "joint final snapshot differs");
+              result.rows[i]={input[i].slot,snapshot.generation,snapshot.position,drawn[i]};
+            }
+            require(states.active()==incoming,"joint changed incoming active bank");
+            return result;
+          };
+          return metrics?metrics->joint_decode(input.size(),execute):execute();
+        } catch(...) {prefill.poison_joint();fail("joint decode failed: "+describe(std::current_exception()));throw;}
+      };
+      std::cerr << "v41_joint_metadata replica_row_bytes=" << sizeof(tp2::ReplicaJointRow)
+                << " sampling_bytes=" << sizeof(v4s::SamplingSettings)*prefill::max_span_rows
+                << " result_bytes=" << sizeof(service::JointDecodeResult)
+                << " command_max_words=81 ready_words=4 completion_max_words=36 command_max_bytes=" << 81*sizeof(std::int64_t)
+                << " ready_bytes=" << 4*sizeof(std::int64_t) << " completion_max_bytes=" << 36*sizeof(std::int64_t)
+                << " max_rows=" << joint_limit << std::endl;
+    }
   } else hooks.extension = [&stats](const tp2::Command& command) { stats->follow(command); };
   tp2::SessionReplica<v4st::SessionStates> replica(states, rank.rank == 0 ? link : nullptr,
                                                    std::move(hooks));
@@ -1753,6 +1810,20 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     }
     replica.negotiate();
     warm_up_session(replica);
+    if(joint_limit) {
+      for(const auto width:std::array<std::size_t,2>{2,joint_limit}) {
+        std::array<service::JointDecodeRow,prefill::max_span_rows> rows{};
+        for(std::size_t i=0;i<width;++i) {
+          const auto state=replica.joint_state(i);
+          require(state && state->healthy,"joint warmup state unavailable");
+          rows[i]={i,state->generation,state->position,static_cast<std::int64_t>(671+i),{1.F,.95F,0,7+i}};
+        }
+        static_cast<void>(replica.run_joint({rows.data(),width}));
+        if(joint_limit==2) break;
+      }
+      for(std::size_t slot=0;slot<joint_limit;++slot) replica.reset(slot,true);
+      replica.select(0);
+    }
     if (resident_gate) {
       require(resident && resident_port->count()>=2, "resident gate requires at least two states");
       prefill::run_resident_gate(replica, vocab, guard, std::cerr);
@@ -1790,7 +1861,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
           log << std::endl;
         },
         std::cin, std::cout, std::cerr, guard, begin_stats, end_stats, speculation,
-        cursor_stdio ? tp2::SessionStdioMode::cursor_v3 : tp2::SessionStdioMode::serial_v2);
+        cursor_stdio ? (joint_limit ? tp2::SessionStdioMode::cursor_v4 : tp2::SessionStdioMode::cursor_v3) : tp2::SessionStdioMode::serial_v2);
     replica.close();
     if (metrics) metrics->close();
     if (replica.verifies())
@@ -1858,6 +1929,7 @@ struct Arguments final {
   fs::path activation;
   bool serve{};
   bool prefill_gate{};
+  bool joint_gate{};
   bool resident_gate{};
   std::size_t new_tokens{};
   fs::path output;
@@ -1912,13 +1984,18 @@ Arguments parse(int argc, char** argv) {
     require(args[1] == "--serve-session" && prefill::resident_state_count() != 0 &&
                 !speculation_from_environment().enabled,
             "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving and speculation off");
-  if (args[1] == "--serve-session" || args[1] == "--prefill-gate" || args[1] == "--resident-gate") {
+  static_cast<void>(prefill::joint_rows_configuration(prefill::resident_state_count(),
+      args[1]=="--serve-session" && cursor_env && std::string_view(cursor_env)=="1",
+      speculation_from_environment().enabled));
+  if (args[1] == "--serve-session" || args[1] == "--prefill-gate" || args[1] == "--resident-gate" || args[1]=="--joint-decode-gate") {
     require(args.size() == 2, std::string(args[1]) + " takes no further arguments");
     result.serve = args[1] == "--serve-session";
     result.prefill_gate = args[1] == "--prefill-gate";
+    result.joint_gate = args[1] == "--joint-decode-gate";
+    if(result.joint_gate) require(prefill::resident_state_count()==4,"joint assembly gate requires four admitted banks");
     result.resident_gate = args[1] == "--resident-gate";
     if (result.resident_gate) require(prefill::resident_state_count()>=2, "resident gate requires at least two states");
-    if ((result.serve || result.resident_gate) && prefill::resident_state_count())
+    if ((result.serve || result.resident_gate || result.joint_gate) && prefill::resident_state_count())
       require(setenv("MIRAGE_V4_SAMPLER_EAGER", "1", 1)==0, "cannot select eager resident sampler");
     return result;
   }
@@ -1999,13 +2076,15 @@ int run_cluster(const Arguments& args) {
   };
   const Collectives hooks{&collective, &Collective::reduce_bf16, &Collective::reduce_fp32,
                           &Collective::gather_fp32};
-  auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate);
+  auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate || args.joint_gate);
   const auto inputs =
       binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
   std::uint64_t proof{};
   try {
     if (args.prefill_gate) {
       proof = run_prefill_gate(*runtime, inputs);
+    } else if(args.joint_gate) {
+      proof=static_cast<std::uint64_t>(prefill::run_joint_decode_gate_main(inputs,std::cout));
     } else if (args.serve || args.resident_gate) {
       // Memory Rule H4 on this host: either host can refuse or cancel; every rank independently aborts.
       tp2::MemoryGuard guard(tp2::MemoryGuard::limits_from_environment(),
@@ -2038,7 +2117,7 @@ int run_cluster(const Arguments& args) {
   std::cerr << std::endl;
   runtime->shutdown();
   // The prefill gate's proof is its result (0 = PASS) on both ranks.
-  return args.prefill_gate && proof != 0 ? 1 : 0;
+  return (args.prefill_gate || args.joint_gate) && proof != 0 ? 1 : 0;
 }
 
 int run_loopback(const Arguments& args) {
@@ -2055,7 +2134,7 @@ int run_loopback(const Arguments& args) {
                    &tp2::LoopbackCollective::all_reduce_fp32,
                    &tp2::LoopbackCollective::all_gather_fp32};
     ranks[rank] = activate_rank(rank, rank == 0 ? args.activation : *args.loopback, context,
-                                hooks[rank], args.serve || args.resident_gate);
+                                hooks[rank], args.serve || args.resident_gate || args.joint_gate);
   }
   tp2::LoopbackLink link;
   std::array<std::string, 2> errors;
@@ -2063,7 +2142,7 @@ int run_loopback(const Arguments& args) {
   std::array<std::optional<GenerateResult>, 2> results;
   // Both ranks share this host: one Memory Rule H4 guard (rank 0 serves).
   std::optional<tp2::MemoryGuard> guard;
-  if (args.serve || args.resident_gate)
+  if (args.serve || args.resident_gate || args.joint_gate)
     guard.emplace(tp2::MemoryGuard::limits_from_environment(), "V4.1 TP2 loopback", std::cerr);
   // A failed rank thread ends the process (the other rank may be idle or
   // waiting for it).
@@ -2084,6 +2163,8 @@ int run_loopback(const Arguments& args) {
           tp2::LoopbackCollective::capacity_words, rank == 0 ? args.activation : *args.loopback);
       if (args.prefill_gate) {
         proofs[rank] = run_prefill_gate(*ranks[rank], inputs);
+      } else if(args.joint_gate) {
+        proofs[rank]=static_cast<std::uint64_t>(prefill::run_joint_decode_gate_main(inputs,std::cout));
       } else if (args.serve || args.resident_gate) {
         proofs[rank] = run_session(*ranks[rank], &link.end(rank), inputs,
                                    guard ? &*guard : nullptr, fail, args.resident_gate);
@@ -2105,8 +2186,8 @@ int run_loopback(const Arguments& args) {
   for (std::uint32_t rank = 0; rank < 2; ++rank)
     require(errors[rank].empty(), "V4.1 loopback rank " + std::to_string(rank) + ": " + errors[rank]);
   require(proofs[0] == proofs[1], "V4.1 loopback ranks disagree on the close proof");
-  require(!args.prefill_gate || proofs[0] == 0, "V4.1 prefill gate failed");
-  if (!args.serve && !args.prefill_gate) {
+  require(!(args.prefill_gate || args.joint_gate) || proofs[0] == 0, "V4.1 prefill gate failed");
+  if (!args.serve && !args.prefill_gate && !args.joint_gate && !args.resident_gate) {
     require(results[0]->passes.back().generated == results[1]->passes.back().generated &&
                 results[0]->hidden == results[1]->hidden && results[0]->logits == results[1]->logits,
             "V4.1 loopback ranks produced different outputs");

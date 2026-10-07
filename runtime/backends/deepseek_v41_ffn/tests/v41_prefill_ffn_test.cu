@@ -245,14 +245,21 @@ struct Admitted {
   }
 };
 
+bool joint_finite_gate=false;
+
 // ------------------------------------------------------------------ tallies
 struct Tally {
   std::string name;
   std::size_t values{}, mismatches{};
+  std::uint64_t expected_hash{1469598103934665603ULL},actual_hash{1469598103934665603ULL};
+  template<class T> void hash(const T* a,const T* b,std::size_t n) {
+    for(std::size_t i=0;i<n;++i) {expected_hash=(expected_hash^a[i])*1099511628211ULL;actual_hash=(actual_hash^b[i])*1099511628211ULL;}
+  }
   void add(const std::uint32_t* a, const std::uint32_t* b, std::size_t n, const char* where = nullptr) {
     values += n;
+    hash(a,b,n);
     for (std::size_t i = 0; i < n; ++i)
-      if (a[i] != b[i]) {
+      if (a[i] != b[i] || (joint_finite_gate && ((a[i]&0x7f800000U)==0x7f800000U || (b[i]&0x7f800000U)==0x7f800000U))) {
         if (mismatches < 8)
           std::printf("  MISMATCH %s %s [%zu]: ref %08x got %08x\n", name.c_str(), where ? where : "", i, a[i], b[i]);
         ++mismatches;
@@ -260,8 +267,9 @@ struct Tally {
   }
   void add16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n, const char* where = nullptr) {
     values += n;
+    hash(a,b,n);
     for (std::size_t i = 0; i < n; ++i)
-      if (a[i] != b[i]) {
+      if (a[i] != b[i] || (joint_finite_gate && ((a[i]&0x7f80U)==0x7f80U || (b[i]&0x7f80U)==0x7f80U))) {
         if (mismatches < 8)
           std::printf("  MISMATCH %s %s [%zu]: ref %04x got %04x\n", name.c_str(), where ? where : "", i, a[i], b[i]);
         ++mismatches;
@@ -269,6 +277,7 @@ struct Tally {
   }
   void add8(const std::uint8_t* a, const std::uint8_t* b, std::size_t n, const char* where = nullptr) {
     values += n;
+    hash(a,b,n);
     for (std::size_t i = 0; i < n; ++i)
       if (a[i] != b[i]) {
         if (mismatches < 8)
@@ -651,6 +660,9 @@ struct Totals {
     for (const Tally* t : {&router, &logits, &act, &xq, &weighted, &plain, &routed, &shared, &branch, &finish,
                            &arrival_y, &arrival_branch, &arrival_errors, &predict, &span, &skip, &small})
       std::printf("  %-22s values %12zu  mismatches %zu\n", t->name.c_str(), t->values, t->mismatches);
+    if(joint_finite_gate) for(const Tally* t:{&router,&logits,&routed,&shared,&finish,&branch})
+      std::printf("  joint_hash %s expected=%llu actual=%llu\n",t->name.c_str(),
+          static_cast<unsigned long long>(t->expected_hash),static_cast<unsigned long long>(t->actual_hash));
     std::printf("  TOTAL                  values %12zu  mismatches %zu\n", values(), mismatches());
   }
 };
@@ -1250,7 +1262,7 @@ void layer_round(const Admitted& k, const Model& model, DecodeRouter& router, De
     for (int r = intervals[i].begin; r < intervals[i].end; ++r) row_ids.push_back(r);
   Buffer x(static_cast<std::size_t>(span) * kHidden * 2), row_list(static_cast<std::size_t>(rows) * 4);
   fill_x<<<static_cast<unsigned>((static_cast<std::size_t>(span) * kHidden + 255) / 256), 256>>>(
-      x.as<std::uint16_t>(), span, seed, crafted ? 1 : 0);
+      x.as<std::uint16_t>(), span, seed, crafted && !joint_finite_gate ? 1 : 0);
   upload(row_list.data, row_ids);
   // Compact copy of the FFN rows (the per-row references take them one by one).
   Buffer xc(static_cast<std::size_t>(rows) * kHidden * 2);
@@ -1748,6 +1760,7 @@ int main(int argc, char** argv) {
     else if (arg == "--bench-only") do_bench = bench_only = true;
     else if (arg == "--mapped") mapped = true;
     else if (arg == "--arrival-only") arrival_only = true;
+    else if (arg == "--joint-components") joint_finite_gate=true;
     else if (arg.rfind("--small-bench", 0) == 0) {
       small_only = true;
       if (arg.size() > 14 && arg[13] == '=') {
@@ -1779,7 +1792,17 @@ int main(int argc, char** argv) {
     const Admitted kernels;
     Model model(0x6a11);
     int failures = 0;
-    if (small_only) {
+    if(joint_finite_gate) {
+      DecodeRouter router(stream);DecodeRouted routed(stream);DecodeShared shared(stream);Totals totals;
+      for(int width:{1,2,3,4,8}) {
+        router_rows_gate(kernels,model,router,stream,width,0x91+width,totals.logits);
+        for(bool hot:{false,true})
+          layer_round(kernels,model,router,routed,shared,stream,width,0x900+width+97*hot,
+                      hot,1024,0,totals,hot);
+      }
+      totals.print();failures=totals.mismatches()!=0;
+      std::printf("joint_ffn_components=%s widths=1,2,3,4,8 raw_bits=1 finite=1 distinct_inputs=1\n",failures?"FAIL":"PASS");
+    } else if (small_only) {
       small_bench(kernels, model, stream, widths);
     } else if (arrival_only) {
       Totals totals;

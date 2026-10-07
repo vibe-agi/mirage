@@ -53,3 +53,19 @@ extern "C" cudaError_t mirage_v41_bindings_expand_rows(const void* in, int rows,
       static_cast<const __nv_bfloat16*>(in), static_cast<__nv_bfloat16*>(hc), pre);
   return cudaGetLastError();
 }
+
+namespace {
+__global__ void finite_head_rows(const float* logits, int rows, int columns, int stride, unsigned* valid_rows) {
+  const int row=static_cast<int>(blockIdx.y);
+  for(int column=static_cast<int>(blockIdx.x*blockDim.x+threadIdx.x);column<columns;
+      column+=static_cast<int>(blockDim.x*gridDim.x))
+    if(row<rows && !isfinite(logits[static_cast<long long>(row)*stride+column])) atomicExch(valid_rows,0U);
+}
+}
+// Joint-only validation; valid_rows is the existing metadata word in gather staging.
+extern "C" cudaError_t mirage_v41_bindings_finite_head(const float* logits,int rows,int columns,int stride,
+                                                        unsigned* valid_rows,cudaStream_t stream) {
+  if(!logits || !valid_rows || rows<1 || rows>8 || columns<1 || stride<columns) return cudaErrorInvalidValue;
+  finite_head_rows<<<dim3(32,static_cast<unsigned>(rows)),256,0,stream>>>(logits,rows,columns,stride,valid_rows);
+  return cudaGetLastError();
+}

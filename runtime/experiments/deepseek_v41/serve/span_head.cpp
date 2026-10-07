@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <string>
 
+extern "C" cudaError_t mirage_v41_bindings_finite_head(const float*,int,int,int,unsigned*,cudaStream_t);
+
 namespace mirage::experiments::deepseek_v41::serve {
 
 namespace {
@@ -57,7 +59,7 @@ void SpanHeadStage::release() noexcept {
 }
 
 SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::size_t rows,
-                                         std::size_t valid_rows, CollectivePort& collective) {
+                                         std::size_t valid_rows, CollectivePort& collective, bool require_finite) {
   if (hc == nullptr || pre == nullptr || rows == 0 || rows > max_rows || valid_rows == 0 || valid_rows > rows ||
       collective.world() != 2 || collective.rank() != rank_)
     throw std::invalid_argument("V4.1 span head rows differ");
@@ -76,6 +78,10 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
   // The extra word of row 0: this rank's valid rows (integer bits in an FP32 slot; the gather copies bytes).
   cu(cuMemsetD32Async(own + vocab_half * sizeof(float), static_cast<unsigned>(valid_rows), 1, stream_),
      "valid-rows word failed");
+  if(require_finite)
+    rt(mirage_v41_bindings_finite_head(reinterpret_cast<const float*>(own),w,static_cast<int>(vocab_half),
+          static_cast<int>(stride),reinterpret_cast<unsigned*>(own+vocab_half*sizeof(float)),stream),
+       "joint finite-logit validation failed");
   // One all-gather of both ranks' chunks (rank r's at staging + r * bytes).
   collective.all_gather(reinterpret_cast<void*>(staging_), chunk_floats * sizeof(float));
   // Full logits [rows][129280]: rank r's half of row j at column 64640 r.

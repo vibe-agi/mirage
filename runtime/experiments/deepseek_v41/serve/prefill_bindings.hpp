@@ -21,6 +21,7 @@
 #pragma once
 
 #include "prefill_driver.hpp"
+#include "joint_decode_driver.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -106,6 +107,10 @@ class PrefillSession final {
   // commit(accepted) (1 <= accepted <= usable_rows) before anything else.
   SpanResult span(std::span<const std::int64_t> tokens, bool verify);
   void commit(std::size_t accepted);
+  SpanHead joint(std::span<const JointModelRow> rows);
+  void poison_joint() noexcept;
+  [[nodiscard]] bool joint_failed() const noexcept;
+  [[nodiscard]] const JointDecodeStats& joint_stats() const noexcept;
   // Completed external work is required; this never drains or rolls back.
   void bind_state(std::size_t slot, std::uint64_t expected_generation);
   [[nodiscard]] bool binding_ready() const noexcept;

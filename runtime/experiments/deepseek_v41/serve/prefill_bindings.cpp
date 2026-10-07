@@ -215,7 +215,7 @@ class Views final {
 };
 
 // ---- the ModelPort of one rank -------------------------------------------------
-class V41Model final : public ModelPort {
+class V41Model final : public JointModelPort {
  public:
   V41Model(const PrefillGateInputs& inputs, model::ModelSession& session, const PrefillConfig& config,
            const WorkspaceModel& workspace_model, CUstream stream)
@@ -258,6 +258,89 @@ class V41Model final : public ModelPort {
     token_cache_=record.token_cache;
   }
 
+  void cache_joint_bindings(std::span<const PrefillStateBinding> bindings) {
+    joint_bindings_=bindings;
+    check(config_.sub_chunk_rows*engram_raw_bytes >= 2*max_span_rows*6336,
+          "joint both-table Engram staging exceeds existing allocation");
+    for(std::uint32_t layer=0;layer<layer_count;++layer)
+      check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer),1)<=layout_.phase_bytes,
+            "joint one-row attention exceeds shared phase workspace");
+    const auto compact_bytes=layout_.hc.row_bytes+layout_.pre.row_bytes+layout_.ffn_input.row_bytes+
+        layout_.ffn_post.row_bytes+layout_.ffn_comb.row_bytes+layout_.route_ids.row_bytes+
+        layout_.route_weights.row_bytes+layout_.topk_lists.row_bytes+layout_.candidates.row_bytes;
+    check(compact_bytes==61584,"joint compact workspace ledger differs");
+    std::cerr << "v41_joint_memory rank=" << rank_ << " descriptor_bytes=" << sizeof(JointModelRow)
+              << " descriptors_max_bytes=" << sizeof(JointModelRow)*max_span_rows
+              << " driver_bytes=" << sizeof(JointDecodeDriver) << " result_bytes=" << sizeof(SpanHead)
+              << " binding_span_bytes=" << sizeof(joint_bindings_)
+              << " compact_payload_per_row=" << compact_bytes << " compact_payload_max=" << compact_bytes*8
+              << " engram_existing_pinned_bytes=" << config_.sub_chunk_rows*engram_raw_bytes
+              << " engram_joint_required_bytes=" << 2*max_span_rows*6336
+              << " lookback_stack_bytes=" << 3*sizeof(std::int64_t)
+              << " prefill_workspace=" << layout_.bytes
+              << " head_gpu_bytes=8355904 head_pinned_bytes=8 gpu_allocation_delta=0 pinned_allocation_delta=0"
+              << std::endl;
+  }
+  void joint_prepare(std::span<const JointModelRow> rows) override {
+    joint_head_=true;
+    check(!rows.empty() && rows.size()<=max_span_rows,"joint preparation width differs");
+    for(const auto& row:rows) {
+      check(row.slot<joint_bindings_.size(),"joint bank missing");
+      const auto native=session_.conversation_state(row.slot);
+      check(native.handle.generation==row.generation && native.position==row.position &&
+            row.position<joint_bindings_[row.slot].max_positions && row.token>=0 &&
+            static_cast<std::size_t>(row.token)<vocab,"joint bank descriptor stale or invalid");
+    }
+    if(engram_staged_pending_) cu(cuEventSynchronize(engram_staged_),"joint staging still in use");
+    for(std::size_t i=0;i<rows.size();++i) {
+      const auto& row=rows[i];
+      const auto& bank=joint_bindings_[row.slot]; // immutable record, never copied
+      std::array<std::int64_t,3> context{};
+      const auto n=std::min<std::uint64_t>(row.position,3);
+      if(n) cu(cuMemcpyDtoH(context.data(),reinterpret_cast<CUdeviceptr>(bank.token_cache+row.position-n),
+                           n*sizeof(std::int64_t)),"joint token-cache look-back failed");
+      pinned_cache_[i]=token_map_[static_cast<std::size_t>(row.token)];
+      cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(bank.token_cache+row.position),pinned_cache_+i,
+                           sizeof(std::int64_t),stream_),"joint token-cache upload failed");
+      if(service_) stage_joint_engram(*service_,row,i,rows.size(),{context.data(),n},
+                                     static_cast<std::int32_t>(row.token),pinned_engram_);
+    }
+  }
+  void joint_engram(std::uint32_t layer, RowInterval rows, CollectivePort& collective) override {
+    check((layer==1 || layer==14) && rows.begin==0 && rows.end==chunk_.end,"joint Engram rows differ");
+    const auto count=rows.size();
+    const auto table=layer==1?0:1;
+    auto* phase=static_cast<std::byte*>(array_base(layout_.phase));
+    auto* table_rows=phase+engram_rows_at_;
+    if(service_) {
+      auto* staged=pinned_engram_+table*count*engram_raw_bytes;
+      cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(phase+engram_staging_at_),staged,
+                           count*engram_raw_bytes,stream_),"joint Engram staging upload failed");
+      cu(cuEventRecord(engram_staged_,stream_),"joint Engram staging event failed");
+      engram_staged_pending_=true;
+      rt(mirage_v41_prefill_engram_rows(engram_module_,phase+engram_staging_at_,
+          phase+engram_staging_at_+count*engram_elements,static_cast<int>(count),table_rows,stream_),
+          "joint Engram rows failed");
+    } else cu(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(table_rows),0,count*engram_elements*2,stream_),
+              "joint Engram zero rows failed");
+    collective.all_reduce_bf16(table_rows,count*engram_elements);
+    auto args=engram_[table];
+    args.rows=static_cast<int>(count); args.table_rows=table_rows; args.hc=array(layout_.hc,0);
+    args.workspace=phase+engram_workspace_at_; args.workspace_bytes=engram_workspace_bytes_;
+    rt(mirage_v41_prefill_engram_gate(engram_module_,&args,stream_),"joint Engram gate failed");
+  }
+  void joint_attention(std::uint32_t layer, std::size_t compact_row, const JointModelRow& row,
+                       CollectivePort& collective) override {
+    check(layer<layer_count && compact_row<chunk_.size(),"joint attention row differs");
+    const auto& state=joint_bindings_[row.slot].layers[layer];
+    auto args=attention_[layer];
+    args.window=state.window; args.kv_cache=state.kv_cache; args.index_cache=state.index_cache;
+    args.kv_tail=state.kv_tail; args.score_tail=state.score_tail; args.capacity=state.capacity;
+    args.position=static_cast<int>(row.position); // query owner derives from absolute P
+    args.rows=1; args.project_rows=0; args.window_end=0;
+    attention_rows(args,compact_row,collective);
+  }
+
   ~V41Model() override {
     if (stream_) static_cast<void>(cuStreamSynchronize(stream_));
     for (auto* event : fences_)
@@ -278,6 +361,7 @@ class V41Model final : public ModelPort {
 
   // ---- ModelPort ----
   void engram_prefetch(std::uint64_t position, std::span<const std::int64_t> tokens) override {
+    joint_head_=false;
     check(tokens.size() <= config_.super_chunk_rows && position + tokens.size() <= config_.max_positions,
           "request exceeds the binding's token staging");
     // The session's n-gram token cache holds compressed ids (token_map[id]), as
@@ -409,6 +493,25 @@ class V41Model final : public ModelPort {
       args.journal_bytes = journal_bytes_[layer];
       verify_args_[layer] = args;
     }
+    attention_rows(args,row,collective);
+  }
+
+  void attention_rows(MirageV41PrefillAttentionV1 args, std::size_t row, CollectivePort& collective) {
+    args.hc = array(layout_.hc, row);
+    args.pre = static_cast<float*>(array(layout_.pre, row));
+    args.ffn_input = array(layout_.ffn_input, row);
+    args.ffn_fp8 = nullptr;  // V6 quantizes the FFN input itself
+    args.ffn_scale = nullptr;
+    args.ffn_post = static_cast<float*>(array(layout_.ffn_post, row));
+    args.ffn_comb = static_cast<float*>(array(layout_.ffn_comb, row));
+    args.lists = static_cast<int*>(array(layout_.topk_lists, row));
+    args.candidates = static_cast<int*>(array(layout_.candidates, row));
+    args.workspace = array_base(layout_.phase);
+    args.workspace_bytes = layout_.phase_bytes;
+    args.all_reduce = attention_reduce;  // WO-B partials
+    args.all_gather = attention_gather;  // S5: the owned rows' top-k lists
+    args.collective = &collective;
+    args.indexer = &indexer_;
     rt(mirage_v41_prefill_attention(attention_module_, &args, stream_), "V5 attention failed");
   }
 
@@ -490,7 +593,7 @@ class V41Model final : public ModelPort {
           "span head rows differ");
     const auto row = rows.begin - chunk_.begin;
     const auto result = span_head_->run(array(layout_.hc, row), static_cast<const float*>(array(layout_.pre, row)),
-                                        static_cast<std::size_t>(rows.end - rows.begin), valid_rows, collective);
+                                        static_cast<std::size_t>(rows.end - rows.begin), valid_rows, collective,joint_head_);
     return {result.logits, result.usable_rows, SpanHeadStage::vocab * sizeof(float)};
   }
 
@@ -728,6 +831,7 @@ class V41Model final : public ModelPort {
   }
 
   model::ModelSession& session_;
+  std::span<const PrefillStateBinding> joint_bindings_;
   std::uint32_t rank_;
   CUstream stream_;
   PrefillConfig config_;
@@ -760,7 +864,7 @@ class V41Model final : public ModelPort {
   std::array<MirageV41PrefillAttentionV1, layer_count> verify_args_{};
   std::uint64_t verify_position_{};
   std::size_t verify_rows_{};
-  bool verify_armed_{}, journaling_{};
+  bool verify_armed_{}, journaling_{}, joint_head_{};
 };
 
 // Lease sets the span mode may hold at once: the Activation's Demand slots
@@ -1249,6 +1353,7 @@ struct PrefillSession::Impl final {
         store(*checked_pool(inputs), MIRAGE_V41_PREFILL_EXPERTS, span_sets(*checked_pool(inputs))),
         checkpoints(states, config.layers),
         driver(config, port, store, collective, checkpoints, config.super_chunk_rows, max_run_checkpoints),
+        joint_driver(config, port, store, collective),
         rank(inputs.rank), session(session), states(states) {
     // Startup only. No callback is installed yet, so bind native handles
     // directly while gathering all immutable records, then restore slot zero.
@@ -1267,6 +1372,7 @@ struct PrefillSession::Impl final {
       session.bind_state(session.conversation_state(0).handle);
       port.publish_state(bindings[0]);
     }
+    port.cache_joint_bindings(bindings);
     // Lever 1 (MIRAGE_V41_PREFILL_OVERLAP=1): Experts in arrival order; off by
     // default until measured (same bits either way).
     driver.set_overlap(environment_switch("MIRAGE_V41_PREFILL_OVERLAP"));
@@ -1297,6 +1403,7 @@ struct PrefillSession::Impl final {
   PackageStore<mirage::PackageRuntime, mirage::ExpertKey, mirage::ExpertAdmission> store;
   SessionCheckpoints checkpoints;
   PrefillDriver driver;
+  JointDecodeDriver joint_driver;
   std::uint32_t rank;
   std::unique_ptr<PrefillTrace> trace;
   model::ModelSession& session;
@@ -1356,6 +1463,34 @@ SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verif
     throw;
   }
 }
+
+SpanHead PrefillSession::joint(std::span<const JointModelRow> rows) {
+  check(binding_ready(), "joint binding is not ready");
+  check(!rows.empty() && rows.size()<=max_span_rows,"joint extent invalid");
+  for(std::size_t i=0;i<rows.size();++i) {
+    const auto& row=rows[i];
+    check(row.slot<impl_->bindings.size(),"joint slot invalid");
+    const auto state=impl_->session.conversation_state(row.slot);
+    check(row.generation==state.handle.generation && row.position==state.position &&
+          row.position<state.max_positions && row.token>=0 && static_cast<std::size_t>(row.token)<vocab,
+          "joint descriptor invalid");
+    for(std::size_t j=0;j<i;++j) check(row.slot!=rows[j].slot,"joint duplicate bank");
+  }
+  impl_->external_busy=true;
+  try {
+    cu(cuCtxSynchronize(),"scalar work preceding joint failed");
+    auto result=impl_->joint_driver.run(rows);
+    // run completed its stream. Only now may public bind readiness become true.
+    finalize_joint_positions(impl_->external_busy,impl_->external_failed,true,impl_->states,impl_->session,rows);
+    return result;
+  } catch (...) { poison_joint(); throw; }
+}
+void PrefillSession::poison_joint() noexcept {
+  impl_->external_failed=true;
+  impl_->collective.abort();
+}
+bool PrefillSession::joint_failed() const noexcept { return impl_->external_failed; }
+const JointDecodeStats& PrefillSession::joint_stats() const noexcept { return impl_->joint_driver.stats(); }
 
 void PrefillSession::commit(std::size_t accepted) { impl_->driver.rollback_span(accepted); }
 

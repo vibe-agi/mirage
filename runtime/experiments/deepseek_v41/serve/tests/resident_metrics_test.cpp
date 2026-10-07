@@ -334,10 +334,21 @@ void initial_failure_and_descriptor() {
   check(rows.size() == 1 && rows.back()["snapshot_available"] == false &&
         rows.back()["clean_close"] == false, "initial failure fabricated clean snapshot");
 }
+void joint_metrics() {
+  Fixture f;
+  rm::ResidentMetrics metrics(f.config(),[&]{auto result=f.snapshot();result["joint_decode"]={{"router_rows",120}};return result;},f.seams());
+  const auto value=metrics.joint_decode(3,[&]{f.now+=100;return 19;});
+  check(value==19,"joint metrics changed return");
+  rejects([&]{metrics.joint_decode(4,[]{throw std::runtime_error("last row sampling failed");});});
+  metrics.close();const auto records=lines(f.file());const auto& last=records.back();
+  check(last["host_work"]["joint_calls"]==1&&last["host_work"]["joint_rows"]==3&&last["host_work"]["joint_ns"]==100,
+        "joint metrics counted failed or scalar rows");
+  check(last["host_work"]["one_row_forward_calls"]==0&&last["joint_decode"]["router_rows"]==120,"joint real boundary metrics missing");
+}
 int main() {
   int failures = 0;
   for (const auto& [name, test] : std::vector<std::pair<const char*, void(*)()>>{
-      {"configuration", configuration}, {"disabled", disabled}, {"cumulative_intervals", cumulative_intervals},
+      {"joint_metrics",joint_metrics}, {"configuration", configuration}, {"disabled", disabled}, {"cumulative_intervals", cumulative_intervals},
       {"files", files}, {"capped", capped}, {"provider_failure", provider_failure},
       {"write_failure", write_failure}, {"errors_and_lifetime", errors_and_lifetime}, {"clock_edges", clock_edges},
       {"two_ranks", two_ranks}, {"clock_failure", clock_failure},

@@ -11,6 +11,7 @@
 // MIRAGE_V41_AOT_FP8_GEMM path), gate at 128 threads, out of place. The M-row
 // path runs in place on hc. Compared: dequantized rows, kv, gates, hc.
 #include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
+#include "../../../experiments/deepseek_v41/serve/joint_decode_driver.hpp"
 #include "mirage/backends/deepseek_v41_ffn/prefill_engram_v41.h"
 #include "deepseek_v41_ffn_engram_quant.hpp"
 #include "deepseek_v41_ffn_engram_wkv.hpp"
@@ -210,13 +211,18 @@ std::vector<T> download(CUdeviceptr source, std::size_t count) {
 template <typename T>
 std::uint64_t differences(const std::vector<T>& a, const std::vector<T>& b) {
   std::uint64_t count = 0;
-  for (std::size_t i = 0; i < a.size(); ++i) count += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
+  for (std::size_t i = 0; i < a.size(); ++i) if(std::memcmp(&a[i], &b[i], sizeof(T)) != 0) {
+    if(count<8) std::printf("engram_mismatch element=%zu expected=%llu actual=%llu\n",i,
+        static_cast<unsigned long long>(a[i]),static_cast<unsigned long long>(b[i]));
+    ++count;
+  }
   return count;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) try {
+  bool joint_components=false;
   fs::path fixture;
   std::string shard0, shard1, summary_path;
   std::vector<int> row_counts{1, 17, 256, 4096};
@@ -231,6 +237,7 @@ int main(int argc, char** argv) try {
     else if (const char* v = value("--shard0=")) shard0 = v;
     else if (const char* v = value("--shard1=")) shard1 = v;
     else if (const char* v = value("--summary=")) summary_path = v;
+    else if(arg=="--joint-components") joint_components=true;
     else die("unknown argument " + arg);
   }
   if (fixture.empty() || shard0.empty() || shard1.empty())
@@ -274,7 +281,9 @@ int main(int argc, char** argv) try {
   if (service == nullptr) die("service: " + reason);
   if (!service->submit(0, {}, tokens, &reason)) die("submit: " + reason);
 
+  if(joint_components) {row_counts={1,2,3,4,8};starts={127,128,2047,2048,127};}
   const int max_rows = *std::max_element(row_counts.begin(), row_counts.end());
+  std::vector<std::byte> independent_raw(joint_components?2*max_rows*6336:0);
   void* host_weight = nullptr;
   void* host_scale = nullptr;
   cu(cuMemHostAlloc(&host_weight, static_cast<std::size_t>(max_rows) * 6144, 0), "pinned weight");
@@ -311,9 +320,20 @@ int main(int argc, char** argv) try {
       const int rows = row_counts[c];
       const std::uint64_t position = starts[c];
       const std::size_t n = static_cast<std::size_t>(rows);
-      if (!service->fill(t, position, n, static_cast<std::byte*>(host_weight),
-                         static_cast<std::byte*>(host_scale), &reason))
-        die("fill: " + reason);
+      if(joint_components) {
+        const std::array<std::uint64_t,8> positions{127,128,2047,2048,128,127,2048,2047};
+        for(std::size_t i=0;i<n;++i) {
+          const auto history=n-i-1;
+          std::array<std::int64_t,3> context{};
+          for(std::size_t j=0;j<3;++j) context[j]=token_map.at(tokens.at((97*history+j)%tokens.size()));
+          const auto token=tokens.at((97*history+3)%tokens.size());
+          mirage::experiments::deepseek_v41::serve::stage_joint_engram(*service,
+              {history,1,positions[history],token},i,n,context,token,independent_raw.data());
+        }
+        std::memcpy(host_weight,independent_raw.data()+t*n*6336,n*6144);
+        std::memcpy(host_scale,independent_raw.data()+t*n*6336+n*6144,n*192);
+      } else if (!service->fill(t, position, n, static_cast<std::byte*>(host_weight),
+                         static_cast<std::byte*>(host_scale), &reason)) die("fill: " + reason);
       cu(cuMemcpyHtoD(row_weight, host_weight, n * 6144), "H2D rows");
       cu(cuMemcpyHtoD(row_scale, host_scale, n * 192), "H2D scales");
       const auto hidden = hidden_rows(rows, 0x5eed0000u + t * 131 + c);
@@ -374,6 +394,17 @@ int main(int argc, char** argv) try {
       for (std::size_t i = 0; i < m_hc.size(); ++i) changed += m_hc[i] != hidden[i];
       entry["values_negative_zero"] = negative_zero;
       entry["nan_gates"] = nan_gates;
+      if(joint_components) {
+        std::size_t nonfinite=0;
+        for(const auto v:m_values) nonfinite+=(v&0x7f80U)==0x7f80U;
+        for(const auto v:m_kv) nonfinite+=(v&0x7f80U)==0x7f80U;
+        for(const auto v:m_hc) nonfinite+=(v&0x7f80U)==0x7f80U;
+        for(const auto v:m_gates) nonfinite+=(v&0x7f800000U)==0x7f800000U;
+        const auto hash=[](const auto& values) {std::uint64_t h=1469598103934665603ULL;for(auto v:values) h=(h^v)*1099511628211ULL;return h;};
+        entry["joint_hashes"]={hash(m_values),hash(m_kv),hash(m_gates),hash(m_hc)};
+        entry["joint_nonfinite"]=nonfinite;entry["independent_histories"]=true;
+        pass=pass && nonfinite==0;
+      }
       entry["hc_elements_changed"] = changed;
       summary["cases"].push_back(entry);
       std::printf("%s\n", entry.dump().c_str());
