@@ -125,7 +125,8 @@ std::uint64_t host_mix(std::uint64_t z) {
 }
 
 // Expert block: FP4 bytes random (all 16 codes); UE8M0 scales per kind:
-// 0 realistic 116..125, 1 edge set, 2 any byte (incl. 0 and 255).
+// 0 realistic 116..125, 1 edge set, 2 any byte (incl. 0 and 255),
+// 3 joint finite fixture: 114..118 (decoded scales 2^-13..2^-9).
 __global__ void fill_block(std::uint8_t* block, std::uint64_t seed, int kind) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= kBlockBytes) return;
@@ -139,6 +140,7 @@ __global__ void fill_block(std::uint8_t* block, std::uint64_t seed, int kind) {
   std::uint8_t v = static_cast<std::uint8_t>(116 + (h >> 8) % 10);
   if (kind == 1 && ((h >> 20) & 3) == 0) v = edge[(h >> 24) & 15];
   if (kind == 2) v = static_cast<std::uint8_t>(h >> 32);
+  if (kind == 3) v = static_cast<std::uint8_t>(114 + (h >> 8) % 5);
   block[i] = v;
 }
 
@@ -164,6 +166,8 @@ __global__ void fill_scale(std::uint8_t* p, std::size_t n, std::uint64_t seed, i
     constexpr std::uint8_t edge[8] = {0, 1, 2, 100, 127, 200, 254, 255};
     v = edge[(h >> 24) & 7];
   }
+  // Joint fixture: even the largest FP8 code decodes below 0.014.
+  if (kind == 2) v = static_cast<std::uint8_t>(108 + (h >> 8) % 5);
   p[i] = v;
 }
 
@@ -179,7 +183,8 @@ __global__ void fill_bf16(std::uint16_t* p, std::size_t n, std::uint64_t seed, i
 // FFN input rows by category (row % 16): 0-9 normal, 10 zero row, 11 tiny
 // (subnormal) mixed, 12 huge mixed, 13 per-block magnitudes, 14 Inf / NaN
 // sprinkled (only when special), 15 exact zeros and +-0 mixed.
-__global__ void fill_x(std::uint16_t* x, int rows, std::uint64_t seed, int special) {
+__global__ void fill_x(std::uint16_t* x, int rows, std::uint64_t seed, int special,
+                       bool finite_fixture = false) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= static_cast<std::size_t>(rows) * kHidden) return;
   const int row = static_cast<int>(i / kHidden), column = static_cast<int>(i % kHidden);
@@ -189,6 +194,12 @@ __global__ void fill_x(std::uint16_t* x, int rows, std::uint64_t seed, int speci
     return static_cast<std::uint16_t>(sign | ((static_cast<unsigned>(lo + static_cast<int>((h >> 8) % span)) + 127) << 7) |
                                       mantissa);
   };
+  // Bounded, nonzero, independently mixed values in every super-chunk row.
+  // special=0 alone still retains the huge row12 / row13 categories below.
+  if (finite_fixture) {
+    x[i] = normal(-5, 4);
+    return;
+  }
   std::uint16_t v = normal(-4, 7);
   switch (row % 16) {
     case 10: v = 0; break;
@@ -286,6 +297,37 @@ struct Tally {
       }
   }
 };
+
+// Exercise the actual comparator: accepting matching nonfinite values or
+// treating signed zeros / one-bit differences as equal must fail this control.
+void joint_comparator_control() {
+  const std::uint32_t a32[] = {0x3f800000, 0x80000000, 0x3f800000, 0,
+                             0x7f800000, 0xff800000, 0x7fc00001, 0x3f800000};
+  const std::uint32_t b32[] = {0x3f800000, 0x80000000, 0x3f800001, 0x80000000,
+                             0x7f800000, 0xff800000, 0x7fc00001, 0x7f800000};
+  const std::uint16_t a16[] = {0x3f80, 0x8000, 0x3f80, 0, 0x7f80, 0xff80, 0x7fc1, 0x3f80};
+  const std::uint16_t b16[] = {0x3f80, 0x8000, 0x3f81, 0x8000, 0x7f80, 0xff80, 0x7fc1, 0x7f80};
+  Tally control{"expected comparator rejection"};
+  control.add(a32, b32, 8, "FP32 negative control");
+  control.add16(a16, b16, 8, "BF16 negative control");
+  if (control.values != 16 || control.mismatches != 12)
+    throw std::runtime_error("joint exact/finite comparator negative control");
+  std::printf("joint_comparator_control=PASS accepted=4 rejected=12\n");
+}
+
+void check_joint_inputs(const void* x, int rows) {
+  const auto values = download<std::uint16_t>(x, static_cast<std::size_t>(rows) * kHidden);
+  for (const auto v : values)
+    if ((v & 0x7fffU) == 0 || (v & 0x7fffU) >= 0x3f00U)
+      throw std::runtime_error("joint input must be nonzero, finite and abs(x) < 0.5");
+  for (int r = 0; r < rows; ++r)
+    for (int s = 0; s < r; ++s)
+      if (std::equal(values.begin() + r * kHidden, values.begin() + (r + 1) * kHidden,
+                     values.begin() + s * kHidden))
+        throw std::runtime_error("joint input rows must be distinct");
+  std::printf("joint_input_fixture rows=%d values=%zu nonzero=1 finite=1 abs_lt_half=1 distinct=1\n",
+              rows, values.size());
+}
 
 // ------------------------------------------------------------------ decode references
 // Router node: logits by cublasGemmEx n = 1 per row, then the top-6 cubin.
@@ -463,6 +505,7 @@ class DecodeShared {
 
 // ------------------------------------------------------------------ model data
 struct Model {
+  const bool finite_fixture;
   Buffer blocks_raw{static_cast<std::size_t>(kOwned) * kBlockBytes + 4096};
   std::uint8_t* blocks{};  // 192 Expert blocks (4096-aligned); Expert id -> block id % 192
   Buffer router_weight{static_cast<std::size_t>(kExperts) * kHidden * 2};
@@ -473,7 +516,7 @@ struct Model {
   MirageV41PrefillFfnWeights weights{};
   std::array<const void*, 6> shared_operands{};
 
-  explicit Model(std::uint64_t seed) {
+  explicit Model(std::uint64_t seed, bool finite = false) : finite_fixture(finite) {
     blocks = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(blocks_raw.data) + 4095) & ~std::uintptr_t{4095});
     fill(seed);
     weights.router_weight = router_weight.data;
@@ -486,14 +529,16 @@ struct Model {
     weights.shared_w3_scale = shared[5].data;
     for (int i = 0; i < 6; ++i) shared_operands[i] = shared[i].data;
   }
-  // Blocks 0-179 realistic scales, 180-185 edge scales, 186-191 any scale byte.
+  // Ordinary fixture: blocks 0-179 realistic scales, 180-185 edge scales,
+  // 186-191 any scale byte. Joint fixture bounds every block's scales.
   void fill(std::uint64_t seed) {
     for (int b = 0; b < kOwned; ++b) {
-      const int kind = b < 180 ? 0 : b < 186 ? 1 : 2;
+      const int kind = finite_fixture ? 3 : b < 180 ? 0 : b < 186 ? 1 : 2;
       fill_block<<<static_cast<unsigned>((kBlockBytes + 255) / 256), 256>>>(blocks + static_cast<std::size_t>(b) * kBlockBytes,
                                                                            seed * 1000 + b, kind);
     }
-    launch_fill_bf16(router_weight.data, static_cast<std::size_t>(kExperts) * kHidden, seed + 1, -12, 7);
+    launch_fill_bf16(router_weight.data, static_cast<std::size_t>(kExperts) * kHidden, seed + 1,
+                     -12, finite_fixture ? 5 : 7);
     std::vector<float> bias(kExperts);
     for (int i = 0; i < kExperts; ++i)
       bias[i] = static_cast<float>(static_cast<std::int64_t>(host_mix(seed * 77 + i) % 2001) - 1000) * 1e-4F;
@@ -503,7 +548,8 @@ struct Model {
       if (i % 2 == 0)
         fill_fp8<<<static_cast<unsigned>((n + 255) / 256), 256>>>(shared[i].as<std::uint8_t>(), n, seed * 13 + i, 1);
       else
-        fill_scale<<<static_cast<unsigned>((n + 255) / 256), 256>>>(shared[i].as<std::uint8_t>(), n, seed * 13 + i, 1);
+        fill_scale<<<static_cast<unsigned>((n + 255) / 256), 256>>>(shared[i].as<std::uint8_t>(), n, seed * 13 + i,
+                                                                 finite_fixture ? 2 : 1);
     }
     check(cudaDeviceSynchronize(), "model fill");
   }
@@ -1262,13 +1308,14 @@ void layer_round(const Admitted& k, const Model& model, DecodeRouter& router, De
     for (int r = intervals[i].begin; r < intervals[i].end; ++r) row_ids.push_back(r);
   Buffer x(static_cast<std::size_t>(span) * kHidden * 2), row_list(static_cast<std::size_t>(rows) * 4);
   fill_x<<<static_cast<unsigned>((static_cast<std::size_t>(span) * kHidden + 255) / 256), 256>>>(
-      x.as<std::uint16_t>(), span, seed, crafted && !joint_finite_gate ? 1 : 0);
+      x.as<std::uint16_t>(), span, seed, crafted ? 1 : 0, model.finite_fixture);
   upload(row_list.data, row_ids);
   // Compact copy of the FFN rows (the per-row references take them one by one).
   Buffer xc(static_cast<std::size_t>(rows) * kHidden * 2);
   gather_rows_bf16<<<static_cast<unsigned>((static_cast<std::size_t>(rows) * kHidden + 255) / 256), 256>>>(
       x.as<std::uint16_t>(), row_list.as<int>(), rows, kHidden, xc.as<std::uint16_t>());
   check(cudaGetLastError(), "gather");
+  if (model.finite_fixture) check_joint_inputs(xc.data, rows);
 
   // ---- references: Router (or crafted routes), routes to 32-byte rows
   Buffer ids(static_cast<std::size_t>(rows) * 24), rw(static_cast<std::size_t>(rows) * 24),
@@ -1287,6 +1334,13 @@ void layer_round(const Admitted& k, const Model& model, DecodeRouter& router, De
     check(cudaStreamSynchronize(stream), "router ref");
     host_ids = download<int>(ids.data, static_cast<std::size_t>(rows) * 6);
     host_weights = download<float>(rw.data, static_cast<std::size_t>(rows) * 6);
+  }
+  if (model.finite_fixture) {
+    for (const auto id : host_ids)
+      if (id < 0 || id >= kExperts) throw std::runtime_error("joint route id out of range");
+    for (const auto w : host_weights)
+      if (!std::isfinite(w) || w <= 0.0F || w > 1.5F)
+        throw std::runtime_error("joint route weight must be bounded, positive and finite");
   }
   {
     std::vector<float> padded(static_cast<std::size_t>(rows) * 8, 0.0F);
@@ -1460,7 +1514,9 @@ void router_rows_gate(const Admitted& k, const Model& model, DecodeRouter& route
                       std::uint64_t seed, Tally& tally) {
   Buffer x(static_cast<std::size_t>(rows) * kHidden * 2);
   fill_x<<<static_cast<unsigned>((static_cast<std::size_t>(rows) * kHidden + 255) / 256), 256>>>(x.as<std::uint16_t>(),
-                                                                                              rows, seed, 1);
+                                                                                              rows, seed, 1,
+                                                                                              model.finite_fixture);
+  if (model.finite_fixture) check_joint_inputs(x.data, rows);
   Buffer logits(static_cast<std::size_t>(rows) * kExperts * 4), scores(logits.bytes), selection(logits.bytes),
       ids_ref(static_cast<std::size_t>(rows) * 24), w_ref(ids_ref.bytes), logits2(logits.bytes), ids(ids_ref.bytes),
       w(ids_ref.bytes);
@@ -1481,6 +1537,7 @@ void router_rows_gate(const Admitted& k, const Model& model, DecodeRouter& route
   for (int r = 0; r < rows; ++r) {
     bool valid = true;
     for (int s = 0; s < 6; ++s) valid &= id_host[r * 6 + s] >= 0;
+    if (model.finite_fixture && !valid) throw std::runtime_error("joint Router must publish all six ids");
     if (valid) tally.add(a.data() + r * 6, b.data() + r * 6, 6, "weights");
   }
   // The selection scores overwrite the logits in place (both paths): compare them.
@@ -1790,9 +1847,11 @@ int main(int argc, char** argv) {
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     const Admitted kernels;
-    Model model(0x6a11);
+    Model model(0x6a11, joint_finite_gate);
     int failures = 0;
     if(joint_finite_gate) {
+      joint_comparator_control();
+      std::printf("joint_model_fixture routed_ue8m0=114..118 shared_ue8m0=108..112 router_abs_lt=0.0078125\n");
       DecodeRouter router(stream);DecodeRouted routed(stream);DecodeShared shared(stream);Totals totals;
       for(int width:{1,2,3,4,8}) {
         router_rows_gate(kernels,model,router,stream,width,0x91+width,totals.logits);
