@@ -23,13 +23,21 @@ impl CursorModeConfig {
 
     /// Accept an injected lookup so tests never mutate process-global settings.
     pub fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let joint_rows = match get("MIRAGE_CURSOR_JOINT_ROWS").as_deref() {
+            None | Some("0") => 0,
+            Some(v @ ("2" | "3" | "4" | "5" | "6" | "7" | "8")) => v.parse().unwrap(),
+            Some(_) => return Err("MIRAGE_CURSOR_JOINT_ROWS must be 0 or 2..8".into()),
+        };
         match get("MIRAGE_CURSOR_BACKEND").as_deref() {
-            None | Some("") | Some("0") => return Ok(Self::Serial),
+            None | Some("") | Some("0") if joint_rows == 0 => return Ok(Self::Serial),
+            None | Some("") | Some("0") => {
+                return Err("MIRAGE_CURSOR_JOINT_ROWS requires MIRAGE_CURSOR_BACKEND=1".into());
+            }
             Some("1") => {}
             Some(_) => return Err("MIRAGE_CURSOR_BACKEND must be 0 or 1".into()),
         }
         if get("MIRAGE_BACKEND").as_deref() == Some("mock") {
-            return Err("MIRAGE_CURSOR_BACKEND=1 requires a schema3 executable, not mock".into());
+            return Err("MIRAGE_CURSOR_BACKEND=1 requires a cursor executable, not mock".into());
         }
         let positive = |name: &str, default: usize| -> Result<usize, String> {
             let value = match get(name) {
@@ -71,6 +79,7 @@ impl CursorModeConfig {
                         })
                 })
                 .transpose()?,
+            joint_rows,
             quantum: positive("MIRAGE_CURSOR_QUANTUM", 256)?,
             prefill_duty_percent: positive("MIRAGE_CURSOR_PREFILL_DUTY_PERCENT", 100)?,
             prefill_scheduling: match get("MIRAGE_CURSOR_PREFILL_SCHEDULING").as_deref() {
@@ -117,9 +126,10 @@ impl CursorModeConfig {
             Self::Resident { resident, .. } => {
                 let cursor = backend
                     .cursor_backend()
-                    .ok_or("resident mode requires negotiated schema3 cursor capabilities")?;
+                    .ok_or("resident mode requires negotiated cursor capabilities")?;
                 let caps = cursor.capabilities();
                 resident.resolve_active_limit(caps.max_active)?;
+                resident.validate_joint_limit(caps)?;
                 if caps.info.slots.is_empty()
                     || caps.info.slots.iter().any(|capacity| {
                         *capacity < RESIDENT_MIN_POSITIONS || *capacity != caps.info.slots[0]
@@ -135,6 +145,42 @@ impl CursorModeConfig {
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod joint_tests {
+    use super::*;
+    #[test]
+    fn joint_rows_defaults_and_admission_mismatches() {
+        for value in ["0", "2", "3", "4", "5", "6", "7", "8"] {
+            let mode = CursorModeConfig::parse(|name| match name {
+                "MIRAGE_CURSOR_BACKEND" => Some("1".into()),
+                "MIRAGE_CURSOR_JOINT_ROWS" => Some(value.into()),
+                _ => None,
+            })
+            .unwrap();
+            let CursorModeConfig::Resident { resident, .. } = mode else {
+                panic!("resident")
+            };
+            assert_eq!(resident.joint_rows, value.parse::<usize>().unwrap());
+        }
+        assert_eq!(ResidentConfig::default().joint_rows, 0);
+        assert!(CursorModeConfig::parse(|name| (name == "MIRAGE_CURSOR_JOINT_ROWS").then(|| "2".into())).is_err());
+    }
+    #[test]
+    fn joint_rows_reject_malformed_settings() {
+        for value in ["1", "9", "-2", " 2", "2 ", "+2", "", "02"] {
+            assert!(
+                CursorModeConfig::parse(|name| match name {
+                    "MIRAGE_CURSOR_BACKEND" => Some("1".into()),
+                    "MIRAGE_CURSOR_JOINT_ROWS" => Some(value.into()),
+                    _ => None,
+                })
+                .is_err(),
+                "accepted {value:?}"
+            );
         }
     }
 }

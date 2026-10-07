@@ -152,6 +152,12 @@ async fn serve(
                 Engine::new_resident(backend, engine_config, resident.clone())?
             }
         };
+        if let Some(status) = engine.resident_status() {
+            eprintln!(
+                "[mirage] joint effective_limit={} negotiated_max_rows={}",
+                status.joint.effective_limit, status.joint.negotiated_max_rows
+            );
+        }
         eprintln!(
             "[mirage] {} frontend on {address}: mode={} backend={} slots={:?} rollback={:?} prefill_chunk={} sampling={} rollback_points={} fork={} effort default={} cap={} mem_floor={} stall warn={} fail={}",
             card.frontend,

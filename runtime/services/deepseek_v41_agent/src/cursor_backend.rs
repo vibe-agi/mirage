@@ -15,7 +15,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::joint_cursor_protocol::{JointCursorBatch, JointCursorCommand};
+
 pub trait CursorBackend: Send + Sync {
+    fn exchange_joint(
+        &self,
+        _command: JointCursorCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<JointCursorBatch, String>> + Send + '_>> {
+        Box::pin(async { Err("joint cursor unsupported".into()) })
+    }
     fn capabilities(&self) -> &CursorCapabilities;
     fn operation_timeout(&self) -> Duration;
     /// Sticky lane closure: true after failure/shutdown, including for late
@@ -142,13 +150,19 @@ impl Drop for ExchangeGuard<'_> {
         self.shared.busy.store(false, Ordering::SeqCst);
     }
 }
+enum ExchangeCommand {
+    Scalar(CursorCommand),
+    Joint(JointCursorCommand),
+}
 struct Exchange {
-    command: CursorCommand,
-    reply: oneshot::Sender<Result<CursorBatch, String>>,
+    command: ExchangeCommand,
+    reply: oneshot::Sender<Result<JointCursorBatch, String>>,
 }
 struct Live {
     slot: usize,
     prefilled: bool,
+    authority: Option<crate::joint_cursor_protocol::JointCursorAuthority>,
+    revision: u64,
 }
 pub struct CursorStdioBackend {
     capabilities: CursorCapabilities,
@@ -196,7 +210,7 @@ impl CursorStdioBackend {
                 status = child.wait() => return Err(format!("cursor backend exited during hello: {status:?}")),
                 frame = reader.next() => frame?.ok_or("cursor backend EOF during hello")?,
             };
-            cursor_protocol::parse_ack(ack)?;
+            cursor_protocol::parse_ack(ack, caps.schema_version)?;
             Ok(caps)
         };
         let capabilities = match tokio::time::timeout(config.ready_timeout, handshake).await {
@@ -300,6 +314,28 @@ impl CursorBackend for CursorStdioBackend {
         command: CursorCommand,
     ) -> Pin<Box<dyn Future<Output = Result<CursorBatch, String>> + Send + '_>> {
         Box::pin(async move {
+            let mut batch = self
+                .exchange_internal(ExchangeCommand::Scalar(command))
+                .await?;
+            if batch.rows.len() != 1 {
+                return Err("scalar result extent differs".into());
+            }
+            Ok(batch.rows.remove(0))
+        })
+    }
+    fn exchange_joint(
+        &self,
+        command: JointCursorCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<JointCursorBatch, String>> + Send + '_>> {
+        self.exchange_internal(ExchangeCommand::Joint(command))
+    }
+}
+impl CursorStdioBackend {
+    fn exchange_internal(
+        &self,
+        command: ExchangeCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<JointCursorBatch, String>> + Send + '_>> {
+        Box::pin(async move {
             if self
                 .shared
                 .busy
@@ -331,12 +367,13 @@ impl CursorBackend for CursorStdioBackend {
         })
     }
 }
+
 impl Drop for CursorStdioBackend {
     fn drop(&mut self) {
         self.shared.fail("cursor backend dropped".into());
     }
 }
-async fn operation<R: AsyncRead + Unpin>(
+async fn scalar_operation<R: AsyncRead + Unpin>(
     input: &mut ChildStdin,
     reader: &mut FrameReader<R>,
     command: CursorCommand,
@@ -344,6 +381,7 @@ async fn operation<R: AsyncRead + Unpin>(
     caps: &CursorCapabilities,
     live: &mut HashMap<String, Live>,
 ) -> Result<CursorBatch, String> {
+    let preparing = matches!(command, CursorCommand::Prepare { .. });
     let id = command.request_id().to_owned();
     let (slot, prefilled) = match &command {
         CursorCommand::Begin(r) => {
@@ -382,12 +420,35 @@ async fn operation<R: AsyncRead + Unpin>(
     }
     let prefilled = parser.prefilled();
     let batch = parser.finish()?;
+    if preparing {
+        batch.validate_preparation()?;
+    }
     match batch.boundary {
         CursorBoundary::Accepted => {
-            live.insert(id, Live { slot, prefilled });
+            live.insert(
+                id,
+                Live {
+                    slot,
+                    prefilled,
+                    authority: None,
+                    revision: 1,
+                },
+            );
         }
-        CursorBoundary::Yield { .. } => {
-            live.get_mut(&id).ok_or("missing live cursor")?.prefilled = prefilled;
+        CursorBoundary::Yield {
+            joint_authority, ..
+        } => {
+            let state = live.get_mut(&id).ok_or("missing live cursor")?;
+            let revision = state
+                .revision
+                .checked_add(1)
+                .ok_or("cursor revision exhausted")?;
+            if joint_authority.is_some_and(|a| a.revision != revision) {
+                return Err("cursor authority revision differs".into());
+            }
+            state.prefilled = prefilled;
+            state.authority = joint_authority;
+            state.revision = revision;
         }
         CursorBoundary::Done(_) | CursorBoundary::Rejected { terminal: true, .. } => {
             live.remove(&id);
@@ -397,6 +458,115 @@ async fn operation<R: AsyncRead + Unpin>(
         } => {}
     }
     Ok(batch)
+}
+async fn operation<R: AsyncRead + Unpin>(
+    input: &mut ChildStdin,
+    reader: &mut FrameReader<R>,
+    command: ExchangeCommand,
+    sequence: u64,
+    caps: &CursorCapabilities,
+    live: &mut HashMap<String, Live>,
+) -> Result<JointCursorBatch, String> {
+    let ExchangeCommand::Joint(command) = command else {
+        let ExchangeCommand::Scalar(command) = command else {
+            unreachable!()
+        };
+        return Ok(JointCursorBatch {
+            rows: vec![scalar_operation(input, reader, command, sequence, caps, live).await?],
+        });
+    };
+    let wire = crate::joint_cursor_protocol::serialize_command(&command, sequence, caps)?;
+    let mut slots = Vec::new();
+    for row in &command.rows {
+        let state = live.get(&row.request_id).ok_or("unknown joint cursor")?;
+        if state.authority != Some(row.expected) || slots.contains(&state.slot) {
+            return Err("joint live authority/slot differs".into());
+        }
+        slots.push(state.slot);
+    }
+    input
+        .write_all(&wire)
+        .await
+        .map_err(|e| format!("joint command write: {e}"))?;
+    input
+        .write_all(b"\n")
+        .await
+        .map_err(|e| format!("joint command write: {e}"))?;
+    input
+        .flush()
+        .await
+        .map_err(|e| format!("joint command flush: {e}"))?;
+    let mut batches = Vec::with_capacity(command.rows.len());
+    let (mut frames, mut payload) = (0usize, 0usize);
+    for row in &command.rows {
+        let state = &live[&row.request_id];
+        let mut parser = BatchParser::new(
+            &row.request_id,
+            state.slot,
+            sequence,
+            cursor_protocol::Operation::Advance,
+            state.prefilled,
+            caps,
+        );
+        loop {
+            let frame = reader.next().await?.ok_or("EOF during joint row")?;
+            frames += 1;
+            payload += frame.len();
+            if frames >= crate::joint_cursor_protocol::JOINT_EVENT_COUNT
+                || payload > crate::joint_cursor_protocol::JOINT_EVENT_BYTES
+            {
+                return Err("joint aggregate exceeds bound".into());
+            }
+            if parser.push(frame)? {
+                break;
+            }
+        }
+        let batch = parser.finish()?;
+        match &batch.boundary {
+            CursorBoundary::Yield {
+                position,
+                joint_authority: Some(next),
+                ..
+            } if row.expected.position.checked_add(1) == Some(*position)
+                && row.expected.revision.checked_add(1) == Some(next.revision)
+                && row.expected.generation == next.generation => {}
+            CursorBoundary::Done(done)
+                if row.expected.position.checked_add(1) == Some(done.position)
+                    || (done.stop == crate::engine::StopReason::Cancelled
+                        && done.position == row.expected.position) => {}
+            _ => return Err("joint boundary authority differs".into()),
+        }
+        batches.push(batch);
+    }
+    let complete = reader.next().await?.ok_or("missing joint_complete")?;
+    payload += complete.len();
+    if frames + 1 > crate::joint_cursor_protocol::JOINT_EVENT_COUNT
+        || payload > crate::joint_cursor_protocol::JOINT_EVENT_BYTES
+    {
+        return Err("joint aggregate exceeds bound".into());
+    }
+    crate::joint_cursor_protocol::parse_complete(complete, sequence, &command)?;
+    // No transport state update or row escape until the final frame passes.
+    for batch in &batches {
+        match &batch.boundary {
+            CursorBoundary::Yield {
+                joint_authority, ..
+            } => {
+                let state = live.get_mut(&batch.request_id).unwrap();
+                state.authority = *joint_authority;
+                state.revision = joint_authority.unwrap().revision;
+                state.prefilled |= batch
+                    .observations
+                    .iter()
+                    .any(|o| matches!(o, cursor_protocol::CursorObservation::Prefilled { .. }));
+            }
+            CursorBoundary::Done(_) => {
+                live.remove(&batch.request_id);
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(JointCursorBatch { rows: batches })
 }
 #[allow(clippy::too_many_arguments)]
 async fn run<R: AsyncRead + Unpin>(

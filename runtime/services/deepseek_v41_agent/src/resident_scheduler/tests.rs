@@ -1,5 +1,6 @@
 mod active_limit;
 mod adaptive_prefill;
+mod joint_decode;
 
 use super::*;
 use crate::cursor_backend::CursorBackend;
@@ -13,7 +14,12 @@ struct Operation {
     command: CursorCommand,
     reply: oneshot::Sender<Result<CursorBatch, String>>,
 }
+struct JointOperation {
+    command: JointCursorCommand,
+    reply: oneshot::Sender<Result<JointCursorBatch, String>>,
+}
 struct Controlled {
+    joint_operations: mpsc::Sender<JointOperation>,
     capabilities: CursorCapabilities,
     operations: mpsc::Sender<Operation>,
     failure: Mutex<Option<String>>,
@@ -37,6 +43,23 @@ impl SessionBackend for Controlled {
     }
 }
 impl CursorBackend for Controlled {
+    fn exchange_joint(
+        &self,
+        command: JointCursorCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<JointCursorBatch, String>> + Send + '_>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.joint_operations
+                .send(JointOperation { command, reply })
+                .await
+                .map_err(|_| "joint fixture closed")?;
+            tokio::time::timeout(self.operation_timeout(), rx)
+                .await
+                .map_err(|_| "joint timeout")?
+                .map_err(|_| "joint fixture closed")?
+        })
+    }
+
     fn capabilities(&self) -> &CursorCapabilities {
         &self.capabilities
     }
@@ -69,12 +92,15 @@ impl CursorBackend for Controlled {
     }
 }
 struct Native {
+    revision: u64,
+    joint_enabled: bool,
     request: BackendRequest,
     prompt: Vec<u32>,
     generated: usize,
     prepared: bool,
 }
 struct Harness {
+    joint_rx: mpsc::Receiver<JointOperation>,
     backend: Arc<Controlled>,
     rx: mpsc::Receiver<Operation>,
     histories: Vec<Vec<u32>>,
@@ -95,6 +121,8 @@ impl Harness {
                 self.live.insert(
                     id.clone(),
                     Native {
+                        revision: 1,
+                        joint_enabled: false,
                         request: r.clone(),
                         prompt,
                         generated: 0,
@@ -105,8 +133,13 @@ impl Harness {
             }
             CursorCommand::Advance {
                 max_input_tokens, ..
+            }
+            | CursorCommand::Prepare {
+                max_input_tokens, ..
             } => {
+                let preparing = matches!(command, CursorCommand::Prepare { .. });
                 let n = self.live.get_mut(&id).unwrap();
+                n.joint_enabled |= preparing;
                 let slot = n.request.slot;
                 let mut observations = vec![];
                 if !n.prepared {
@@ -114,7 +147,8 @@ impl Harness {
                     n.prepared = true;
                 }
                 if self.histories[slot].len() < n.prompt.len() {
-                    let pos = (self.histories[slot].len() + max_input_tokens).min(n.prompt.len());
+                    let target = n.prompt.len() - usize::from(preparing);
+                    let pos = (self.histories[slot].len() + max_input_tokens).min(target);
                     self.histories[slot] = n.prompt[..pos].to_vec();
                     observations.push(CursorObservation::Progress { position: pos });
                     if pos == n.prompt.len() {
@@ -123,10 +157,10 @@ impl Harness {
                             position: pos,
                         });
                     }
-                } else if n.generated > 0 {
+                } else if n.generated > 0 && !preparing {
                     self.histories[slot].push(2);
                 }
-                if self.histories[slot].len() >= n.prompt.len() {
+                if self.histories[slot].len() >= n.prompt.len() && !preparing {
                     observations.push(CursorObservation::Token(2));
                     n.generated += 1;
                 }
@@ -142,7 +176,14 @@ impl Harness {
                         completion_tokens: n.generated,
                     })
                 } else {
+                    n.revision += 1;
                     CursorBoundary::Yield {
+                        joint_authority: n.joint_enabled.then_some(JointCursorAuthority {
+                            revision: n.revision,
+                            generation: 1,
+                            position,
+                            digest: digest(&self.histories[slot]),
+                        }),
                         position,
                         digest: digest(&self.histories[slot]),
                     }
@@ -209,7 +250,9 @@ fn fixture_capacity(
         }
     })).unwrap()).unwrap();
     let (tx, rx) = mpsc::channel(1);
+    let (joint_tx, joint_rx) = mpsc::channel(1);
     let backend = Arc::new(Controlled {
+        joint_operations: joint_tx,
         capabilities,
         operations: tx,
         failure: Mutex::new(None),
@@ -228,6 +271,7 @@ fn fixture_capacity(
     (
         engine,
         Harness {
+            joint_rx,
             backend,
             rx,
             histories: vec![vec![]; slots],
@@ -923,6 +967,7 @@ async fn resident_replay_shrink_and_refusal_after_yield() {
             slot: 0,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 2,
                 digest: digest(&[3; 2]),
             },
@@ -958,6 +1003,7 @@ async fn resident_replay_shrink_and_refusal_after_yield() {
             slot: 0,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 1,
                 digest: digest(&[3]),
             },
@@ -970,6 +1016,7 @@ async fn resident_replay_shrink_and_refusal_after_yield() {
             slot: 0,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 3,
                 digest: digest(&[3; 3]),
             },
@@ -1282,6 +1329,7 @@ async fn resident_correct_digest_cannot_jump_beyond_advance_budget() {
             slot: 0,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 5,
                 digest: digest(&[3; 5]),
             },
@@ -1459,6 +1507,7 @@ async fn token_with_short_committed_prefix(terminal: bool) {
         })
     } else {
         CursorBoundary::Yield {
+            joint_authority: None,
             position: 1,
             digest: digest(&[3]),
         }
@@ -1641,6 +1690,7 @@ fn reply_cached_replay(h: &mut Harness, op: Operation, position: usize) {
             slot: native.request.slot,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position,
                 digest: digest(&h.histories[native.request.slot]),
             },
@@ -1823,6 +1873,7 @@ async fn duty_cached_probe_validates_actual_budget() {
                 CursorObservation::Token(2),
             ],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 4,
                 digest: digest(&[3, 3, 3, 2]),
             },
@@ -1870,6 +1921,7 @@ async fn duty_cached_probe_validates_actual_budget() {
         begins_since_dispatch: 0,
         next_prefill_at: None,
         prefill_budgeter: None,
+        joint_status: JointStatus::default(),
         stats: EngineStats::default(),
         tick: 0,
         unique: 0,
@@ -1912,6 +1964,7 @@ async fn duty_cached_probe_validates_actual_budget() {
                 slot: 0,
                 observations: vec![],
                 boundary: CursorBoundary::Yield {
+                    joint_authority: None,
                     position: 3,
                     digest: digest(&[3; 3])
                 },
@@ -2329,6 +2382,7 @@ async fn duty_replay_advance_is_charged_but_pending_scalar_is_not() {
             slot: 0,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 1,
                 digest: digest(&[3]),
             },
@@ -2347,6 +2401,7 @@ async fn duty_replay_advance_is_charged_but_pending_scalar_is_not() {
             slot: 0,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 3,
                 digest: digest(&[3; 3]),
             },
@@ -2365,6 +2420,7 @@ async fn duty_replay_advance_is_charged_but_pending_scalar_is_not() {
             slot: 0,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 1,
                 digest: digest(&[3]),
             },
@@ -2384,6 +2440,7 @@ async fn duty_replay_advance_is_charged_but_pending_scalar_is_not() {
             slot: 0,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 3,
                 digest: digest(&[3; 3]),
             },
@@ -2486,6 +2543,7 @@ async fn duty_expiry_between_dispatch_and_idle_wait_retries_without_notify() {
         begins_since_dispatch: 0,
         next_prefill_at: None,
         prefill_budgeter: None,
+        joint_status: JointStatus::default(),
         stats: EngineStats::default(),
         tick: 0,
         unique: 0,

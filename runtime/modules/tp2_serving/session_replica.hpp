@@ -1070,16 +1070,22 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
                            std::function<std::string(std::string_view)> request_stats = {},
                            SpeculationConfig speculation = {},
                            SessionStdioMode mode = SessionStdioMode::serial_v2) {
-  if (mode == SessionStdioMode::cursor_v4)
-    throw std::invalid_argument("cursor_v4 stdio is not wired yet");
-  if (mode == SessionStdioMode::cursor_v3 &&
+  if (mode != SessionStdioMode::serial_v2 &&
       (!replica.hooks().state_snapshot || speculation.enabled))
     throw std::invalid_argument("cursor stdio requires resident state and speculation off");
+  std::optional<ReplicaJointExecutor<States>> joint;
+  if (mode == SessionStdioMode::cursor_v4) {
+    if (!replica.hooks().joint_step || !replica.hooks().joint_abort)
+      throw std::invalid_argument("joint hooks unavailable");
+    if (replica.max_joint_rows() == 0) replica.negotiate();
+    if (replica.max_joint_rows() < 2) throw std::invalid_argument("joint hooks unavailable");
+    joint.emplace(replica, guard);
+  }
   std::vector<std::unique_ptr<ReplicaSlotModel<States>>> models;
   std::vector<model_service::SlotModel*> slots;
   std::vector<std::uint64_t> positions;
   for (std::size_t slot = 0; slot < replica.states().slot_count(); ++slot) {
-    models.push_back(std::make_unique<ReplicaSlotModel<States>>(replica, slot, guard, speculation));
+    models.push_back(std::make_unique<ReplicaSlotModel<States>>(replica, slot, guard, speculation, joint ? &*joint : nullptr));
     slots.push_back(models.back().get());
     positions.push_back(replica.states().capacity(slot));
   }
@@ -1099,7 +1105,9 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
       if (guard) guard->watch(nullptr);
     }
   } unwatch{guard};
-  if (mode == SessionStdioMode::cursor_v3)
+  if (mode == SessionStdioMode::cursor_v4)
+    model_service::serve_joint_cursor_stdio(engine, *joint, info, input, output);
+  else if (mode == SessionStdioMode::cursor_v3)
     model_service::serve_cursor_stdio(engine, info, input, output);
   else model_service::serve_session_stdio(engine, info, input, output);
   return replica.steps();

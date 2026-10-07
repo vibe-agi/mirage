@@ -249,6 +249,7 @@ async fn active_limit_configuration_and_status() {
 
     // Production validation uses the same contract, against actual capabilities.
     let mut backend = Controlled {
+        joint_operations: h.backend.joint_operations.clone(),
         capabilities: h.backend.capabilities.clone(),
         operations: h.backend.operations.clone(),
         failure: Mutex::new(None),

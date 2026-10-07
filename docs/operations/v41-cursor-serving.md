@@ -9,7 +9,7 @@ Set `MIRAGE_V41_CURSOR_STDIO=1` on the native resident backend and
 `MIRAGE_CURSOR_BACKEND=1` on `mirage-model-server`. Keep `MIRAGE_BACKEND`,
 `MIRAGE_BACKEND_ARGS`, the pinned `MIRAGE_TOKENIZER` and `SERVER_ADDR`
 (default `127.0.0.1:8888`) as for serial serving. The frontend requires an
-exact schema 3/cursor 1 capability handshake and rejects `mock`, schema 2 or
+exact schema 3/cursor 1 or opt-in schema 4/cursor 2 capability handshake and rejects `mock`, schema 2 or
 unequal slots. Production main requires each actual slot to have at least
 524,288 positions; the target is 1,048,576 for **each** main, child and unrelated
 session. Capacities are never added together. `MIRAGE_ALLOW_UNVERIFIED_TOKENIZER=1`
@@ -18,11 +18,12 @@ vocabulary checks remain enabled.
 
 ## Configuration
 
-All numeric cursor settings are positive integers; invalid values fail startup.
+Numeric cursor settings are positive integers, except joint width which also accepts canonical `0`; invalid values fail startup.
 An explicitly empty namespace is invalid. Omitted settings use these defaults.
 
 | Setting | Default | Meaning |
 | --- | ---: | --- |
+| `MIRAGE_CURSOR_JOINT_ROWS` | `0` | Disable joint scheduling, or canonical integer 2..8 within negotiated joint and active limits |
 | `MIRAGE_CURSOR_MAX_ACTIVE` | Unset: negotiated native maximum | Optional positive active-request limit, at most the native maximum |
 | `MIRAGE_CURSOR_NAMESPACE` | `default` | Server-controlled 1..128 UTF-8 bytes |
 | `MIRAGE_CURSOR_QUANTUM` | 256 | Fixed input budget or adaptive upper bound, at most negotiated 32768 |
@@ -101,6 +102,73 @@ teardown. All allocated slots and idle histories remain available for reuse and
 fork, including slots whose index exceeds the active limit. The current native
 capability supports every integer from one through eight histories. This
 setting does not allocate histories or regenerate a memory budget.
+
+### Experimental joint decode
+
+Three settings control different quantities: `MIRAGE_V41_RESIDENT_STATES`
+allocates independent full histories; `MIRAGE_CURSOR_MAX_ACTIVE` limits live
+requests; `MIRAGE_CURSOR_JOINT_ROWS` limits the number of ready independent
+inputs submitted in one physical joint operation. A wider batch does not
+allocate another history, shorten a conversation, or create another model lane.
+All histories retain their own generations, sampling and 1,048,576-position
+capacity. The joint path uses the shared native multirow executor and hooks.
+
+Both joint settings default to `0`. Native `MIRAGE_V41_JOINT_ROWS=2..8`
+requires resident banks, `MIRAGE_V41_CURSOR_STDIO=1`, speculation off and
+actual joint hooks, and selects schema4/cursor2. Native zero keeps exact
+schema3/cursor1. The frontend requires schema4 for a positive joint width,
+which must fit the advertised width and active admission. Canonical single
+digits only are accepted: `1`, signs, whitespace, empty text, leading zeros
+and above-capacity values fail startup. There is no fallback after stateful
+work starts. A schema4 child with frontend width `0` provides the scalar
+comparison using the same native binary and allocation.
+
+For an official `deepseek-ai/DeepSeek-V4.1-Flash` deployment, retain the
+verified official model package, tokenizer, rank-local budgets and activation
+files. An example four-history configuration is:
+
+```sh
+# Both native TP2 ranks, over their verified official-model activations:
+export MIRAGE_V41_RESIDENT_STATES=4
+export MIRAGE_V41_CURSOR_STDIO=1
+export MIRAGE_V41_SPECULATE=0
+export MIRAGE_V41_JOINT_ROWS=4
+# Frontend:
+export MIRAGE_CURSOR_BACKEND=1
+export MIRAGE_CURSOR_MAX_ACTIVE=4
+export MIRAGE_CURSOR_JOINT_ROWS=4
+```
+
+Keep all other measured profile settings fixed for a comparison. Set only the
+frontend joint width to `0` for a schema4 scalar baseline, or to `2` or `4`
+for the corresponding maximum width. These are experimental configuration
+examples; CPU/source tests do not establish GPU performance or qualify an
+operational profile.
+
+Preparation explicitly yields before a final prompt draw or pending feed.
+The scheduler immediately combines currently ready rows in group round-robin
+order, without waiting to fill a batch. A singleton uses scalar advance.
+Prepared final-prompt rows are ready even before their `Prefilled` observation.
+Existing prefill reservations, deadlines and source/writer leases continue to
+apply. One pinned exchange owns the only command queue and reader. Every row,
+authoritative digest and ordered `joint_complete` is checked before delivery;
+a malformed last row or timeout fails the lane. Cancellation during a batch
+suppresses that caller's output while keeping native membership until the
+bounded reply and retirement.
+
+`/healthz` reports `resident.joint`: `effective_limit`,
+`negotiated_max_rows`, dispatched `calls`, `rows`, width histogram `widths`,
+scalar fallback counts `singleton`, `unprepared`, `disabled`, and
+`oldest_ready_wait_ms`. Dispatch counters are not GPU kernel counters.
+Native cumulative diagnostics separately expose `host_work.joint_calls`,
+`joint_rows`, `joint_ns` and the actual driver's `joint_decode` calls, rows,
+failures, widths, attention/router/expert/head counts. Existing Expert/Engram
+metrics retain their ownership and I/O meanings. Kernel-width and TP2
+completion evidence must accompany actual-model validation; synchronizing
+traces belong in diagnostic runs, separately from performance measurements.
+The CPU child's `--stats-file` reports actual generic executor calls/rows and
+scalar calls after graceful EOF and process exit. Its arithmetic loop is a CPU
+interoperability fixture and makes no GPU batching claim.
 
 ### Matched resident-bank profiles
 
@@ -221,7 +289,8 @@ only authoritative completion releases native leases.
 | --- | --- |
 | Command frame excluding LF | 16 MiB, checked before serialization/fragment append |
 | Event frame excluding LF | 64 KiB, fixed reader plus 4096-byte read scratch |
-| Staged operation batch | At most 8 events, exactly one independent boundary |
+| Staged scalar operation | At most 8 events, exactly one independent boundary |
+| Staged joint operation | At most 8 events per row and 65 overall, including `joint_complete`; at most 4,259,840 payload bytes plus 65 LF delimiters |
 | Command arrays | append at most 2^21 u32 IDs; EOS at most 256; rollback points at most 16 |
 | Strict native JSON nesting | Existing 32-depth limit; closed fields, duplicate/UTF-8/type checks |
 | Public mailbox per admitted response | At most 256 data events and 64 KiB charged payload, plus one independently reserved 64 KiB terminal |

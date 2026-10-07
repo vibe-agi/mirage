@@ -7,4 +7,7 @@ namespace mirage::model_service {
 // Empty EOF cancels remaining bookkeeping without model work.
 void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, std::istream& input,
                         std::ostream& output);
+void serve_joint_cursor_stdio(SessionEngine& engine, JointExecutor& executor,
+                              const SessionBackendInfo& info, std::istream& input,
+                              std::ostream& output);
 }  // namespace mirage::model_service

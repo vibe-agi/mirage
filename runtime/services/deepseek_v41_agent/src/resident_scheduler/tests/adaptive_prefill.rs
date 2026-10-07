@@ -171,6 +171,7 @@ fn actor_fixture(config: ResidentConfig) -> (Actor, Harness) {
         waiting_groups: VecDeque::new(),
         begins_since_dispatch: 0,
         next_prefill_at: None,
+        joint_status: JointStatus::default(),
         stats: EngineStats::default(),
         tick: 0,
         unique: 0,
@@ -248,6 +249,7 @@ async fn adaptive_samples_committed_rows_and_withholds_invalid_batch() {
             position: before + 128,
         }],
         boundary: CursorBoundary::Yield {
+            joint_authority: None,
             position: before + 128,
             digest: digest(&vec![3; before + 128]),
         },
@@ -273,6 +275,7 @@ async fn adaptive_samples_committed_rows_and_withholds_invalid_batch() {
             CursorObservation::Token(2),
         ],
         boundary: CursorBoundary::Yield {
+            joint_authority: None,
             position: 4000,
             digest: 0,
         },
@@ -357,6 +360,7 @@ async fn adaptive_estimator_excludes_bulk_probe_scalar_first_cancel_and_terminal
                 };
                 batch.observations.clear();
                 batch.boundary = CursorBoundary::Yield {
+                    joint_authority: None,
                     position,
                     digest: digest(&vec![3; position]),
                 };
@@ -372,6 +376,7 @@ async fn adaptive_estimator_excludes_bulk_probe_scalar_first_cancel_and_terminal
                     position: 4000,
                 }];
                 batch.boundary = CursorBoundary::Yield {
+                    joint_authority: None,
                     position: 4000,
                     digest: digest(&vec![3; 4000]),
                 };
@@ -540,6 +545,7 @@ async fn adaptive_cached_probe_and_scalar_loss_return_to_prefill_without_trainin
             slot,
             observations: vec![],
             boundary: CursorBoundary::Yield {
+                joint_authority: None,
                 position: 0,
                 digest: DIGEST_SEED,
             },
@@ -796,6 +802,7 @@ async fn adaptive_prompt_and_replay_exhausting_yields_do_not_train() {
                 slot,
                 observations: vec![],
                 boundary: CursorBoundary::Yield {
+                    joint_authority: None,
                     position: prior,
                     digest: digest(&prefix[..prior]),
                 },
@@ -816,6 +823,7 @@ async fn adaptive_prompt_and_replay_exhausting_yields_do_not_train() {
                 slot,
                 observations: vec![],
                 boundary: CursorBoundary::Yield {
+                    joint_authority: None,
                     position,
                     digest: digest(&prefix[..position]),
                 },

@@ -76,16 +76,25 @@ class EventBuffer final : public std::streambuf {
  private:
   std::array<char, event_bytes + 1> bytes_{};
 };
-void write(std::ostream& output, const Json& event) {
+std::string encode(const Json& event) {
   EventBuffer buffer;
   std::ostream bounded(&buffer);
   bounded.exceptions(std::ios::badbit | std::ios::failbit);
   bounded << event;
   const auto bytes = buffer.view();
+  return std::string(bytes);
+}
+void write_encoded(std::ostream& output, std::string_view bytes) {
   output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   output.put('\n');
   output.flush();
   if (!output.good()) throw std::runtime_error("cursor output failed");
+}
+void write(std::ostream& output, const Json& event) { write_encoded(output, encode(event)); }
+Json authority_json(const std::optional<JointCursorAuthority>& a) {
+  if (!a) return nullptr;
+  return {{"revision", a->revision}, {"generation", a->generation},
+          {"position", a->position}, {"digest", digest_hex(a->digest)}};
 }
 struct Live final {
   RequestCursorId cursor;
@@ -151,8 +160,11 @@ bool exact_echo(const Json& actual, const Json& expected) {
 }
 }  // namespace
 
-void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, std::istream& input,
-                        std::ostream& output) {
+static void serve(SessionEngine& engine, JointExecutor* executor, const SessionBackendInfo& info,
+                  std::istream& input, std::ostream& output) {
+  const unsigned schema = executor ? 4 : 3;
+  if (executor) protocol(executor->max_rows() >= 2 && executor->max_rows() <= engine.slot_count(),
+                         "joint capacity differs");
   protocol(!info.model_id.empty() && info.model_id.size() <= 256 && info.vocab_size > 0 &&
                info.vocab_size <= std::numeric_limits<std::uint32_t>::max() &&
                info.slot_positions.size() == engine.slot_count() && info.prefill_chunk > 0,
@@ -164,7 +176,7 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
            "cursor capacities differ");
   Json slots = Json::array();
   for (auto positions : info.slot_positions) slots.push_back(Json{{"max_positions", positions}});
-  const Json capabilities{{"model", info.model_id},
+  Json capabilities{{"model", info.model_id},
                           {"vocab_size", info.vocab_size},
                           {"slots", slots},
                           {"rollback", info.exact_rollback ? "exact" : "recompute"},
@@ -172,14 +184,19 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
                           {"sampling", engine.supports_sampling()},
                           {"rollback_points", true},
                           {"fork", engine.supports_fork()},
-                          {"cursor_protocol", 1},
+                          {"cursor_protocol", executor ? 2 : 1},
                           {"max_active", engine.slot_count()},
                           {"max_advance_tokens", max_advance_tokens},
                           {"command_bytes", command_bytes},
                           {"event_bytes", event_bytes},
                           {"event_count", event_count}};
+  if (executor) {
+    capabilities["joint_max_rows"] = executor->max_rows();
+    capabilities["joint_inputs_per_row"] = 1;
+    capabilities["joint_event_count"] = 65;
+  }
   write(output,
-        Json{{"schema_version", 3}, {"event", "backend_ready"}, {"capabilities", capabilities}});
+        Json{{"schema_version", schema}, {"event", "backend_ready"}, {"capabilities", capabilities}});
   Frame frame;
   std::unordered_map<std::string, Live> live;
   std::uint64_t sequence = 0;
@@ -201,7 +218,7 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
   try {
     while (auto line = frame.read(input)) {
       const auto document = detail::parse_strict_json(*line);
-      protocol(document.is_object() && unsigned_field(document, "schema_version") == 3 &&
+      protocol(document.is_object() && unsigned_field(document, "schema_version") == schema &&
                    document.contains("op") && document.at("op").is_string(),
                "cursor envelope differs");
       const auto next_sequence = unsigned_field(document, "sequence");
@@ -215,8 +232,98 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
         protocol(operation == "hello", "cursor hello required");
         protocol(exact_echo(document.at("capabilities"), capabilities),
                  "cursor capability echo differs");
-        write(output, Json{{"schema_version", 3}, {"event", "hello_ack"}, {"sequence", sequence}});
+        write(output, Json{{"schema_version", schema}, {"event", "hello_ack"}, {"sequence", sequence}});
         negotiated = true;
+        continue;
+      }
+      if (operation == "advance_joint") {
+        protocol(executor != nullptr, "joint operation requires schema4");
+        fields(document, {"schema_version", "op", "sequence", "rows"});
+        const auto& rows = document.at("rows");
+        protocol(rows.is_array() && rows.size() >= 2 && rows.size() <= executor->max_rows(),
+                 "joint row count differs");
+        std::vector<std::string> ids;
+        std::vector<JointCursorRef> refs;
+        for (const auto& row : rows) {
+          fields(row, {"request_id", "authority"});
+          protocol(row.at("request_id").is_string(), "joint ID required");
+          const auto id = row.at("request_id").get<std::string>();
+          protocol(!id.empty() && id.size() <= 128 &&
+                   std::find(ids.begin(), ids.end(), id) == ids.end(), "joint ID differs");
+          const auto found = live.find(id);
+          protocol(found != live.end(), "unknown joint cursor");
+          const auto& a = row.at("authority");
+          fields(a, {"revision", "generation", "position", "digest"});
+          refs.push_back({found->second.cursor, {unsigned_field(a, "revision"),
+                          unsigned_field(a, "generation"), size_field(a, "position"),
+                          parse_digest(a.at("digest"))}});
+          ids.push_back(id);
+        }
+        // All observations and encoded payloads remain private until every row,
+        // final boundary, and aggregate bound has passed validation.
+        std::vector<std::vector<Json>> batches(ids.size());
+        std::vector<GenerateObserver> observers(ids.size());
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+          const auto event = [&, i](const char* name) {
+            return Json{{"schema_version", schema}, {"event", name}, {"sequence", sequence},
+                        {"request_id", ids[i]}, {"slot", live.at(ids[i]).slot}};
+          };
+          observers[i].prefilled = [&, i, event](std::size_t reused, std::size_t position) {
+            protocol(!live.at(ids[i]).prefilled && batches[i].empty(), "joint prefilled order differs");
+            live.at(ids[i]).prefilled = true;
+            auto e = event("prefilled"); e["reused"] = reused; e["position"] = position;
+            batches[i].push_back(std::move(e));
+          };
+          observers[i].token = [&, i, event](std::int64_t token) {
+            protocol(live.at(ids[i]).prefilled && token >= 0 &&
+                     static_cast<std::uint64_t>(token) < info.vocab_size &&
+                     (batches[i].empty() || batches[i].back()["event"] == "prefilled"),
+                     "joint token order/value differs");
+            auto e = event("token"); e["token"] = token; batches[i].push_back(std::move(e));
+            return true;
+          };
+        }
+        Watch watch(info); watch.begin();
+        const auto result = engine.advance_joint(refs, *executor, observers, watch.cancel);
+        watch.clear();
+        protocol(result.count == ids.size(), "joint result count differs");
+        std::vector<std::string> encoded;
+        std::size_t payload_bytes = 0;
+        const auto stage = [&](const Json& event) {
+          auto payload = encode(event);
+          protocol(encoded.size() < 65 && payload.size() <= 65 * event_bytes - payload_bytes,
+                   "joint aggregate exceeds bound");
+          payload_bytes += payload.size(); encoded.push_back(std::move(payload));
+        };
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+          const auto& state = live.at(ids[i]);
+          const auto& row = result.rows[i];
+          protocol(row.cursor == refs[i].cursor, "joint result cursor differs");
+          Json boundary{{"schema_version", schema}, {"sequence", sequence},
+                        {"request_id", ids[i]}, {"slot", state.slot}};
+          if (row.terminal) {
+            const auto& done = *row.terminal;
+            protocol(!row.next && done.position == engine.history(state.slot).size() &&
+                     done.digest == engine.digest(state.slot), "joint completion snapshot differs");
+            boundary["event"] = "done"; boundary["stop"] = stop_name(done.stop);
+            boundary["position"] = done.position; boundary["digest"] = digest_hex(done.digest);
+            boundary["reused"] = done.reused; boundary["sampling"] = sampling_json(state.sampling);
+            boundary["forward_steps"] = done.forward_steps;
+            boundary["completion_tokens"] = done.completion_tokens;
+          } else {
+            boundary["event"] = "yield"; boundary["position"] = engine.history(state.slot).size();
+            boundary["digest"] = digest_hex(engine.digest(state.slot));
+            boundary["joint_authority"] = authority_json(row.next);
+          }
+          batches[i].push_back(std::move(boundary));
+          protocol(batches[i].size() <= event_count, "joint row event bound exceeded");
+          for (const auto& e : batches[i]) stage(e);
+        }
+        stage(Json{{"schema_version", schema}, {"event", "joint_complete"},
+                   {"sequence", sequence}, {"request_ids", ids}});
+        for (const auto& payload : encoded) write_encoded(output, payload);
+        for (std::size_t i = 0; i < ids.size(); ++i)
+          if (result.rows[i].terminal) live.erase(ids[i]);
         continue;
       }
       protocol(document.contains("request_id") && document.at("request_id").is_string(),
@@ -250,7 +357,7 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
           for (const auto& point : points)
             command.rollback_points.push_back(unsigned_field(Json{{"point", point}}, "point"));
         }
-        Json boundary{{"schema_version", 3},
+        Json boundary{{"schema_version", schema},
                       {"event", "accepted"},
                       {"sequence", sequence},
                       {"request_id", id},
@@ -273,7 +380,9 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
         continue;
       }
       protocol(operation == "advance" || operation == "cancel", "unknown cursor operation");
-      if (operation == "advance")
+      if (operation == "advance" && executor)
+        fields(document, {"schema_version", "op", "sequence", "request_id", "max_input_tokens", "yield_before_draw"});
+      else if (operation == "advance")
         fields(document, {"schema_version", "op", "sequence", "request_id", "max_input_tokens"});
       else
         fields(document, {"schema_version", "op", "sequence", "request_id"});
@@ -282,9 +391,14 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
       auto& state = found->second;
       const auto budget = operation == "advance" ? size_field(document, "max_input_tokens") : 1;
       protocol(budget > 0 && budget <= max_advance_tokens, "cursor advance budget differs");
+      bool prepare = false;
+      if (executor && operation == "advance") {
+        protocol(document.at("yield_before_draw").is_boolean(), "yield_before_draw must be boolean");
+        prepare = document.at("yield_before_draw").get<bool>();
+      }
       if (operation == "cancel") engine.cancel(state.cursor);
       const auto event = [&](const char* name) {
-        return Json{{"schema_version", 3},
+        return Json{{"schema_version", schema},
                     {"event", name},
                     {"sequence", sequence},
                     {"request_id", id},
@@ -334,7 +448,7 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
         Watch watch(info);
         watch.begin();
         try {
-          const auto result = engine.advance(state.cursor, {budget}, observer, watch.cancel);
+          const auto result = engine.advance(state.cursor, {budget, prepare}, observer, watch.cancel);
           if (result) {
             auto e = event("done");
             e["stop"] = stop_name(result->stop);
@@ -353,6 +467,7 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
             auto e = event("yield");
             e["position"] = engine.history(state.slot).size();
             e["digest"] = digest_hex(engine.digest(state.slot));
+            if (executor) e["joint_authority"] = authority_json(engine.joint_authority(state.cursor));
             append(std::move(e));
           }
         } catch (const RequestRejected& failure) {
@@ -368,7 +483,9 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
         }
         watch.clear();
       }
-      for (std::size_t i = 0; i < used; ++i) write(output, batch[i]);
+      std::vector<std::string> encoded;
+      for (std::size_t i = 0; i < used; ++i) encoded.push_back(encode(batch[i]));
+      for (const auto& payload : encoded) write_encoded(output, payload);
       if (terminal) live.erase(found);
     }
     cleanup();
@@ -376,5 +493,13 @@ void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info, s
     cleanup();
     throw;
   }
+}
+void serve_cursor_stdio(SessionEngine& engine, const SessionBackendInfo& info,
+                        std::istream& input, std::ostream& output) {
+  serve(engine, nullptr, info, input, output);
+}
+void serve_joint_cursor_stdio(SessionEngine& engine, JointExecutor& executor, const SessionBackendInfo& info,
+                              std::istream& input, std::ostream& output) {
+  serve(engine, &executor, info, input, output);
 }
 }  // namespace mirage::model_service

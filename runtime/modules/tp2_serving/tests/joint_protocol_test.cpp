@@ -1,5 +1,6 @@
 #include "session_replica.hpp"
 #include <cassert>
+#include <nlohmann/json.hpp>
 #include <iostream>
 #include <thread>
 #include <sstream>
@@ -73,6 +74,7 @@ struct States {
   std::uint64_t capacity(std::size_t s) const {return snapshots[s].max_positions;}
   void select(std::size_t s) {++selections;selected=s;}
   void reset(std::size_t s,bool) {selected=s;++snapshots[s].generation;snapshots[s].position=0;}
+  bool exact_rollback() const { return true; }
   bool lost(std::size_t) const {return false;} std::uint64_t best(std::size_t,std::uint64_t) const {return 0;}
   void restore(std::uint64_t p) {snapshots[selected].position=p;}
   void fork(std::size_t t,std::size_t,std::uint64_t p) {reset(t,false);snapshots[t].position=p;}
@@ -286,9 +288,53 @@ void engine_integration(bool bad_completion) {
     assert(a.stats_begin==b.stats_begin && a.stats_end==b.stats_end);}
 }
 
+void cursor_v4_entry() {
+  using Json = nlohmann::json;
+  const auto serve = [](Model& model, const std::string& script, bool negotiated = false) {
+    tp::SessionReplica replica(model.states, nullptr, model.hooks());
+    if (negotiated) replica.negotiate();
+    std::istringstream input(script); std::ostringstream output, log;
+    tp::serve_leader(replica, "joint-test", 100, {}, input, output, log,
+                     nullptr, {}, {}, {}, tp::SessionStdioMode::cursor_v4);
+    std::vector<Json> events; std::istringstream lines(output.str()); std::string line;
+    while (std::getline(lines, line)) events.push_back(Json::parse(line));
+    return events;
+  };
+  Model probe; const auto ready = serve(probe, "").front();
+  assert(ready["schema_version"] == 4 && ready["capabilities"]["joint_max_rows"] == 3);
+  std::string script = Json{{"schema_version",4},{"op","hello"},{"sequence",1},
+                           {"capabilities",ready["capabilities"]}}.dump() + "\n";
+  for (std::size_t slot=0; slot<2; ++slot) {
+    const auto id = std::to_string(slot);
+    script += Json{{"schema_version",4},{"op","begin"},{"sequence",2+slot*2},
+                   {"request_id",id},{"slot",slot},{"keep",0},{"keep_digest","cbf29ce484222325"},
+                   {"append",{3,8}},{"eos_ids",{1}},{"max_new_tokens",1}}.dump() + "\n";
+    script += Json{{"schema_version",4},{"op","advance"},{"sequence",3+slot*2},
+                   {"request_id",id},{"max_input_tokens",1},{"yield_before_draw",true}}.dump() + "\n";
+  }
+  Model preparation; const auto prepared = serve(preparation, script);
+  Json rows = Json::array();
+  for (const auto& event : prepared) if (event["event"] == "yield") {
+    assert(!event["joint_authority"].is_null());
+    rows.push_back({{"request_id",event["request_id"]},{"authority",event["joint_authority"]}});
+  }
+  assert(rows.size() == 2);
+  script += Json{{"schema_version",4},{"op","advance_joint"},{"sequence",6},{"rows",rows}}.dump()+"\n";
+  Model actual; const auto events = serve(actual, script, true);
+  assert(actual.calls == 1 && actual.scalar == 2 && actual.order == std::vector<std::size_t>({0,1}));
+  assert(events.back()["event"] == "joint_complete" && events.back()["request_ids"] == Json::array({"0","1"}));
+  unsigned tokens=0, done=0;
+  for (const auto& event : events) {
+    if (event["event"] == "token") { assert(event["token"] == 18); ++tokens; }
+    if (event["event"] == "done") ++done;
+  }
+  assert(tokens == 2 && done == 2);
+}
+
 }
 int main(int argc,char** argv) {
   ::alarm(25);const std::string which=argc>1?argv[1]:"all";
+  if(which=="cursor_v4_entry"||which=="all")cursor_v4_entry();
   if(which=="codec"||which=="all")codec();
   if(which=="ranks"||which=="all")ranks();
   if(which=="bad_completion_withholds_results"||which=="all")ranks("token");

@@ -457,3 +457,484 @@ async fn cpp_adaptive_matches_isolated_retains_forks_and_cancels_below_bank_coun
     child.shutdown().await.unwrap();
     oracle_child.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cpp_schema4_joint_limits_match_scalar_and_retain_continuations() {
+    for limit in [2, 4, 8] {
+        let args = vec![
+            "--slots".into(),
+            "8".into(),
+            "--joint-rows".into(),
+            limit.to_string(),
+        ];
+        let oracle_child = cpp_with_args(&args).await;
+        let oracle = resident(oracle_child.clone(), 16, ResidentConfig::default());
+        let mut expected = vec![];
+        for owner in 0..8 {
+            let events = drain(
+                oracle
+                    .submit(owner_job(&format!("solo-{owner}"), owner, 8))
+                    .unwrap(),
+            )
+            .await;
+            assert!(
+                matches!(events.last(), Some(JobEvent::Finished { .. })),
+                "{events:?}"
+            );
+            expected.push(tokens(&events));
+        }
+        oracle_child.shutdown().await.unwrap();
+        let child = cpp_with_args(&args).await;
+        let engine = resident(
+            child.clone(),
+            16,
+            ResidentConfig {
+                joint_rows: limit,
+                ..ResidentConfig::default()
+            },
+        );
+        let pending = (0..8)
+            .map(|owner| {
+                engine
+                    .submit(owner_job(&format!("joint-{owner}"), owner, 8))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        for (owner, response) in pending.into_iter().enumerate() {
+            let events = drain(response).await;
+            assert!(
+                matches!(events.last(), Some(JobEvent::Finished { .. })),
+                "limit={limit}: {events:?}"
+            );
+            assert_eq!(tokens(&events), expected[owner]);
+        }
+        let status = engine.resident_status().unwrap();
+        assert_eq!(status.joint.effective_limit, limit);
+        assert_eq!(status.joint.negotiated_max_rows, limit);
+        assert!(status.joint.calls > 0 && status.joint.rows >= status.joint.calls * 2);
+        assert!(status.joint.widths[limit + 1..].iter().all(|n| *n == 0));
+        for owner in 0..8 {
+            let events = drain(
+                engine
+                    .submit(owner_job(&format!("reuse-joint-{owner}"), owner, 8))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(tokens(&events), expected[owner]);
+            assert_eq!(
+                scheduled(&events).1,
+                owner_job("len", owner, 8).prompt.len() - 1
+            );
+        }
+        child.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cpp_schema4_bad_last_draw_fails_complete_exchange() {
+    use mirage_model_server::{
+        cursor_backend::CursorBackend,
+        cursor_protocol::{CursorBoundary, CursorCommand},
+        engine::{BackendRequest, DIGEST_SEED, SessionBackend},
+        joint_cursor_protocol::{JointCursorCommand, JointCursorRef},
+    };
+    let stderr_path = format!(
+        "{}/task4-last-draw-stderr-{}.log",
+        std::env::var("CARGO_TARGET_DIR").unwrap(),
+        std::process::id()
+    );
+    // exec preserves the actual native child identity; only expected fault
+    // diagnostics go to this retained file rather than the successful test log.
+    let child = mirage_model_server::cursor_backend::CursorStdioBackend::spawn(
+        std::path::Path::new("python3"), &[
+            "-c".into(), "import os,sys; f=os.open(sys.argv[2],os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600); os.dup2(f,2); os.close(f); os.execv(sys.argv[1],[sys.argv[1]]+sys.argv[3:])".into(),
+            std::env::var("MIRAGE_CURSOR_CPU_BACKEND").unwrap(), stderr_path.clone(),
+            "--slots".into(), "2".into(), "--joint-rows".into(), "2".into(), "--bad-last-row".into()
+        ], mirage_model_server::cursor_backend::CursorTransportConfig { ready_timeout: Duration::from_secs(10), operation_timeout: Duration::from_secs(5), shutdown_timeout: Duration::from_secs(2) }
+    ).await.unwrap();
+    let mut rows = vec![];
+    for slot in 0..2 {
+        let id = format!("bad-{slot}");
+        child
+            .exchange(CursorCommand::Begin(BackendRequest {
+                request_id: id.clone(),
+                slot,
+                keep: 0,
+                keep_digest: DIGEST_SEED,
+                append: vec![20, 21],
+                eos_ids: vec![1],
+                max_new_tokens: 3,
+                sampling: None,
+                rollback_points: vec![],
+                fork_from: None,
+            }))
+            .await
+            .unwrap();
+        let batch = child
+            .exchange(CursorCommand::Prepare {
+                request_id: id.clone(),
+                max_input_tokens: 256,
+            })
+            .await
+            .unwrap();
+        let CursorBoundary::Yield {
+            joint_authority: Some(authority),
+            ..
+        } = batch.boundary
+        else {
+            panic!("prepared authority missing")
+        };
+        rows.push(JointCursorRef {
+            request_id: id,
+            expected: authority,
+        });
+    }
+    assert!(
+        child
+            .exchange_joint(JointCursorCommand { rows })
+            .await
+            .is_err()
+    );
+    assert!(!child.is_healthy());
+    child.shutdown().await.unwrap();
+    assert!(
+        std::fs::read_to_string(stderr_path)
+            .unwrap()
+            .contains("joint draw differs")
+    );
+}
+
+struct RawJointChild {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    output: std::io::BufReader<std::process::ChildStdout>,
+    rows: Vec<serde_json::Value>,
+}
+impl RawJointChild {
+    fn start(extra: &[&str]) -> Self {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::var("MIRAGE_CURSOR_CPU_BACKEND").unwrap())
+            .args(["--slots", "2", "--joint-rows", "2"])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut raw = Self {
+            child,
+            input,
+            output,
+            rows: vec![],
+        };
+        let ready = raw.recv();
+        assert_eq!(ready["schema_version"], 4);
+        raw.send(serde_json::json!({"schema_version":4,"op":"hello","sequence":1,"capabilities":ready["capabilities"]}));
+        assert_eq!(raw.recv()["event"], "hello_ack");
+        for slot in 0..2 {
+            raw.send(serde_json::json!({"schema_version":4,"op":"begin","sequence":2+slot*2,"request_id":format!("r{slot}"),"slot":slot,"keep":0,"keep_digest":"cbf29ce484222325","append":[20,21],"eos_ids":[1],"max_new_tokens":3}));
+            assert_eq!(raw.recv()["event"], "accepted");
+            raw.send(serde_json::json!({"schema_version":4,"op":"advance","sequence":3+slot*2,"request_id":format!("r{slot}"),"max_input_tokens":256,"yield_before_draw":true}));
+            loop {
+                let event = raw.recv();
+                if event["event"] == "yield" {
+                    assert!(!event["joint_authority"].is_null());
+                    raw.rows.push(serde_json::json!({"request_id":event["request_id"],"authority":event["joint_authority"]}));
+                    break;
+                }
+            }
+        }
+        raw
+    }
+    fn send(&mut self, value: serde_json::Value) {
+        use std::io::Write;
+        writeln!(self.input.as_mut().unwrap(), "{value}").unwrap();
+        self.input.as_mut().unwrap().flush().unwrap();
+    }
+    fn recv(&mut self) -> serde_json::Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        assert!(self.output.read_line(&mut line).unwrap() > 0, "child EOF");
+        serde_json::from_str(&line).unwrap()
+    }
+    fn joint(&self) -> serde_json::Value {
+        serde_json::json!({"schema_version":4,"op":"advance_joint","sequence":6,"rows":self.rows})
+    }
+    fn reject(mut self, command: serde_json::Value, expected: &str) {
+        use std::io::Read;
+        self.send(command);
+        self.input.take();
+        let mut tail = String::new();
+        self.output.read_to_string(&mut tail).unwrap();
+        assert!(tail.is_empty(), "earlier staged rows escaped: {tail}");
+        assert!(!self.child.wait().unwrap().success());
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.contains(expected),
+            "unexpected child diagnostic: {stderr}"
+        );
+    }
+}
+impl Drop for RawJointChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn cpp_schema4_strict_keys_authorities_and_atomic_last_row() {
+    for fault in [
+        "alias",
+        "unknown",
+        "missing",
+        "digest",
+        "revision",
+        "generation",
+        "duplicate",
+        "count",
+        "top",
+        "schema",
+        "advance_missing_flag",
+        "advance_wrong_flag",
+        "last_draw",
+    ] {
+        let extra = if fault == "last_draw" {
+            vec!["--bad-last-row"]
+        } else {
+            vec![]
+        };
+        let raw = RawJointChild::start(&extra);
+        let mut command = raw.joint();
+        match fault {
+            "alias" => {
+                let a = command["rows"][1]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("authority")
+                    .unwrap();
+                command["rows"][1]["expected"] = a;
+            }
+            "unknown" => command["rows"][1]["authority"]["extra"] = 0.into(),
+            "missing" => {
+                command["rows"][1]["authority"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("digest");
+            }
+            "digest" => command["rows"][1]["authority"]["digest"] = "0000000000000000".into(),
+            "revision" => command["rows"][1]["authority"]["revision"] = 99.into(),
+            "generation" => command["rows"][1]["authority"]["generation"] = 99.into(),
+            "duplicate" => command["rows"][1] = command["rows"][0].clone(),
+            "count" => {
+                command["rows"].as_array_mut().unwrap().pop();
+            }
+            "top" => command["request_id"] = "r0".into(),
+            "schema" => command["schema_version"] = 3.into(),
+            "advance_missing_flag" | "advance_wrong_flag" => {
+                command = serde_json::json!({"schema_version":4,"op":"advance","sequence":6,"request_id":"r0","max_input_tokens":1});
+                if fault == "advance_wrong_flag" {
+                    command["yield_before_draw"] = 1.into();
+                }
+            }
+            _ => {}
+        }
+        let expected = match fault {
+            "alias" | "missing" | "advance_missing_flag" => "cursor field missing",
+            "unknown" | "top" => "unknown cursor field",
+            "digest" | "revision" | "generation" => "joint authority differs",
+            "duplicate" => "joint ID differs",
+            "count" => "joint row count differs",
+            "schema" => "cursor envelope differs",
+            "advance_wrong_flag" => "yield_before_draw must be boolean",
+            "last_draw" => "joint draw differs",
+            _ => unreachable!(),
+        };
+        raw.reject(command, expected);
+    }
+}
+
+#[test]
+fn cpp_joint_executor_counters_and_order_are_actual() {
+    let directory = std::env::var("CARGO_TARGET_DIR").expect("owned Rust target directory");
+    let path = format!(
+        "{directory}/task4-cpu-joint-counters-{}.json",
+        std::process::id()
+    );
+    let mut raw = RawJointChild::start(&["--stats-file", &path]);
+    let mut command = raw.joint();
+    command["rows"].as_array_mut().unwrap().reverse();
+    raw.send(command);
+    let mut ids = vec![];
+    loop {
+        let event = raw.recv();
+        if event["event"] == "joint_complete" {
+            assert_eq!(event["request_ids"], serde_json::json!(["r1", "r0"]));
+            break;
+        }
+        if event["event"] == "yield" {
+            ids.push(event["request_id"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(ids, ["r1", "r0"]);
+    raw.input.take();
+    assert!(raw.child.wait().unwrap().success());
+    use std::io::Read;
+    let mut stderr = String::new();
+    raw.child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.is_empty(), "{stderr}");
+    let counts: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(counts["joint_calls"], 1);
+    assert_eq!(counts["joint_rows"], 2);
+    assert_eq!(
+        counts["scalar_calls"], 2,
+        "joint execution did not call scalar run"
+    );
+}
+
+#[tokio::test]
+async fn cpp_schema4_fork_cancel_and_sampling_preserve_source() {
+    use mirage_model_server::{
+        cursor_backend::CursorBackend,
+        cursor_protocol::{CursorBoundary, CursorCommand},
+        engine::{BackendRequest, DIGEST_SEED, Sampling},
+        joint_cursor_protocol::{JointCursorCommand, JointCursorRef},
+    };
+    let child = cpp_with_args(&[
+        "--slots".into(),
+        "4".into(),
+        "--joint-rows".into(),
+        "4".into(),
+    ])
+    .await;
+    let request = |id: &str, slot, append: Vec<u32>| BackendRequest {
+        request_id: id.into(),
+        slot,
+        keep: 0,
+        keep_digest: DIGEST_SEED,
+        append,
+        eos_ids: vec![1],
+        max_new_tokens: 4,
+        sampling: Some(Sampling {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 20,
+            seed: 123 + slot as u64,
+        }),
+        rollback_points: vec![],
+        fork_from: None,
+    };
+    let mut seed = request("source", 0, vec![20; 16]);
+    seed.max_new_tokens = 1;
+    child.exchange(CursorCommand::Begin(seed)).await.unwrap();
+    let seeded = child
+        .exchange(CursorCommand::Advance {
+            request_id: "source".into(),
+            max_input_tokens: 256,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(seeded.boundary, CursorBoundary::Done(_)));
+    let mut fork = request("fork", 1, vec![21, 22]);
+    fork.keep = 8;
+    fork.keep_digest = mirage_model_server::engine::digest(&vec![20; 8]);
+    fork.fork_from = Some(0);
+    child.exchange(CursorCommand::Begin(fork)).await.unwrap();
+    let denied = child
+        .exchange(CursorCommand::Begin(request("writer", 0, vec![9])))
+        .await
+        .unwrap();
+    assert!(matches!(
+        denied.boundary,
+        CursorBoundary::Rejected {
+            terminal: false,
+            ..
+        }
+    ));
+    child
+        .exchange(CursorCommand::Begin(request("peer", 2, vec![23, 24])))
+        .await
+        .unwrap();
+    let mut rows = vec![];
+    for id in ["fork", "peer"] {
+        let batch = child
+            .exchange(CursorCommand::Prepare {
+                request_id: id.into(),
+                max_input_tokens: 256,
+            })
+            .await
+            .unwrap();
+        let CursorBoundary::Yield {
+            joint_authority: Some(expected),
+            ..
+        } = batch.boundary
+        else {
+            panic!("missing prepared authority")
+        };
+        rows.push(JointCursorRef {
+            request_id: id.into(),
+            expected,
+        });
+    }
+    let batch = child
+        .exchange_joint(JointCursorCommand { rows })
+        .await
+        .unwrap();
+    assert_eq!(batch.rows.len(), 2);
+    let cancelled = child
+        .exchange(CursorCommand::Cancel {
+            request_id: "fork".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(cancelled.boundary, CursorBoundary::Done(_)));
+    loop {
+        let batch = child
+            .exchange(CursorCommand::Advance {
+                request_id: "peer".into(),
+                max_input_tokens: 1,
+            })
+            .await
+            .unwrap();
+        if matches!(batch.boundary, CursorBoundary::Done(_)) {
+            break;
+        }
+    }
+    let mut reuse = request("source-reuse", 0, vec![20]);
+    reuse.keep = 15;
+    reuse.keep_digest = mirage_model_server::engine::digest(&vec![20; 15]);
+    reuse.max_new_tokens = 1;
+    assert!(matches!(
+        child
+            .exchange(CursorCommand::Begin(reuse))
+            .await
+            .unwrap()
+            .boundary,
+        CursorBoundary::Accepted
+    ));
+    assert!(matches!(
+        child
+            .exchange(CursorCommand::Advance {
+                request_id: "source-reuse".into(),
+                max_input_tokens: 256
+            })
+            .await
+            .unwrap()
+            .boundary,
+        CursorBoundary::Done(_)
+    ));
+    child.shutdown().await.unwrap();
+}

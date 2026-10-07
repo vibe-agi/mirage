@@ -500,8 +500,28 @@ void real_pipe_harness() {
         "child failed");
   process.pid = -1;
 }
+void joint_schema4_readiness() {
+  struct Executor final : s::JointExecutor {
+    std::size_t max_rows() const noexcept override { return 2; }
+    void validate(std::span<const s::JointDecodeRow>) override {}
+    s::JointDecodeResult run(std::span<const s::JointDecodeRow>) override { return {}; }
+    void poison() noexcept override {}
+  } executor;
+  Slot a, b;
+  s::SessionEngine engine({&a, &b}, 1024);
+  s::SessionBackendInfo info{"cursor-cpu-fixture", 1024, {1048576, 1048576}, true, 256};
+  std::istringstream input;
+  std::ostringstream output;
+  s::serve_joint_cursor_stdio(engine, executor, info, input, output);
+  const auto ready = J::parse(output.str());
+  check(ready["schema_version"] == 4 && ready["capabilities"]["cursor_protocol"] == 2 &&
+        ready["capabilities"]["joint_max_rows"] == 2 &&
+        ready["capabilities"]["joint_event_count"] == 65, "joint readiness differs");
+}
 int main() {
   try {
+    joint_schema4_readiness();
+    std::cout << "joint_schema4_readiness PASS\n";
     all_resident_counts_negotiate_and_fail_closed();
     std::cout << "all_resident_counts_negotiate_and_fail_closed PASS\n";
     negotiated_interleave_matches_isolated();

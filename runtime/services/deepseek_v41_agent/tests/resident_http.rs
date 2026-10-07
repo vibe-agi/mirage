@@ -170,6 +170,9 @@ async fn equal_role_capacity() {
         .await
         .unwrap();
     let health: Value = serde_json::from_str(&body(health).await).unwrap();
+    assert_eq!(health["resident"]["joint"]["effective_limit"], 0);
+    assert_eq!(health["resident"]["joint"]["negotiated_max_rows"], 0);
+    assert_eq!(health["resident"]["joint"]["calls"], 0);
     assert_eq!(health["resident"]["capacity"], 128);
     assert_eq!(health["resident"]["slot_count"], 2);
     assert_eq!(health["resident"]["data_events"], 256);
@@ -1030,4 +1033,54 @@ async fn application_shutdown_drains_live_paced_sse() {
         "shutdown reaped child"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn actual_cpp_joint_http_health_and_concurrent_requests() {
+    let child = cpp_with_args(&[
+        "--slots".into(),
+        "4".into(),
+        "--joint-rows".into(),
+        "4".into(),
+    ])
+    .await;
+    let engine = resident(
+        child.clone(),
+        4,
+        ResidentConfig {
+            joint_rows: 4,
+            ..ResidentConfig::default()
+        },
+    );
+    let app = router(service(engine.clone(), config()));
+    let (a, b) = tokio::join!(
+        response(
+            &app,
+            "/v1/messages",
+            message("alpha", Some(8), false),
+            &[("x-mirage-affinity", "a")]
+        ),
+        response(
+            &app,
+            "/v1/messages",
+            message("beta", Some(8), false),
+            &[("x-mirage-affinity", "b")]
+        ),
+    );
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(b.status(), StatusCode::OK);
+    let health = app
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let health: Value = serde_json::from_str(&body(health).await).unwrap();
+    assert_eq!(health["resident"]["joint"]["effective_limit"], 4);
+    assert_eq!(health["resident"]["joint"]["negotiated_max_rows"], 4);
+    assert!(health["resident"]["joint"]["calls"].as_u64().unwrap() > 0);
+    child.shutdown().await.unwrap();
 }

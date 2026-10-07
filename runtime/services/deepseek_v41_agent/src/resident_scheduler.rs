@@ -9,6 +9,9 @@ use crate::engine::{
     BackendRequest, DIGEST_SEED, EngineConfig, EngineStats, Job, JobEvent, Plan, Rollback,
     Sampling, SessionBackend, SlotSnapshot, StopReason, SubmitError, common_prefix, digest_push,
 };
+use crate::joint_cursor_protocol::{
+    JointCursorAuthority, JointCursorBatch, JointCursorCommand, JointCursorRef,
+};
 use crate::resident_mailbox;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +25,7 @@ use tokio::time::Instant;
 pub struct ResidentConfig {
     pub namespace: String,
     pub max_active: Option<usize>,
+    pub joint_rows: usize,
     pub quantum: usize,
     pub prefill_duty_percent: usize,
     pub prefill_scheduling: PrefillScheduling,
@@ -35,6 +39,7 @@ impl Default for ResidentConfig {
         Self {
             namespace: "default".into(),
             max_active: None,
+            joint_rows: 0,
             quantum: 256,
             prefill_duty_percent: 100,
             prefill_scheduling: PrefillScheduling::Fixed,
@@ -56,12 +61,28 @@ impl ResidentConfig {
         Ok(limit)
     }
 
+    pub(crate) fn validate_joint_limit(
+        &self,
+        caps: &crate::cursor_protocol::CursorCapabilities,
+    ) -> Result<(), String> {
+        let active = self.resolve_active_limit(caps.max_active)?;
+        if self.joint_rows != 0
+            && (!(2..=8).contains(&self.joint_rows)
+                || caps.schema_version != 4
+                || self.joint_rows > caps.joint_max_rows.unwrap_or(0)
+                || self.joint_rows > active)
+        {
+            return Err("MIRAGE_CURSOR_JOINT_ROWS exceeds negotiated or active admission".into());
+        }
+        Ok(())
+    }
     fn validate(&self, backend: &dyn SessionBackend) -> Result<usize, String> {
         let cursor = backend
             .cursor_backend()
             .ok_or("resident mode requires negotiated cursor backend")?;
         let caps = cursor.capabilities();
         let active_limit = self.resolve_active_limit(caps.max_active)?;
+        self.validate_joint_limit(caps)?;
         if Instant::now().checked_add(self.request_timeout).is_none()
             || Instant::now().checked_add(self.cancel_timeout).is_none()
             || self.namespace.is_empty()
@@ -82,8 +103,21 @@ impl ResidentConfig {
         Ok(active_limit)
     }
 }
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct JointStatus {
+    pub effective_limit: usize,
+    pub negotiated_max_rows: usize,
+    pub calls: usize,
+    pub rows: usize,
+    pub widths: [usize; 9],
+    pub singleton: usize,
+    pub unprepared: usize,
+    pub disabled: usize,
+    pub oldest_ready_wait_ms: usize,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct ResidentStatus {
+    pub joint: JointStatus,
     pub namespace: String,
     pub capacity: usize,
     pub slot_count: usize,
@@ -157,7 +191,18 @@ impl Handle {
             PrefillScheduling::Fixed => None,
             PrefillScheduling::Adaptive => Some(PrefillBudgeter::new(config.quantum)?),
         };
+        let joint_status = JointStatus {
+            effective_limit: config.joint_rows,
+            negotiated_max_rows: backend
+                .cursor_backend()
+                .unwrap()
+                .capabilities()
+                .joint_max_rows
+                .unwrap_or(0),
+            ..JointStatus::default()
+        };
         let status = ResidentStatus {
+            joint: joint_status.clone(),
             namespace: config.namespace.clone(),
             capacity,
             slot_count: count,
@@ -205,6 +250,7 @@ impl Handle {
             begins_since_dispatch: 0,
             next_prefill_at: None,
             prefill_budgeter,
+            joint_status,
             stats: EngineStats::default(),
             tick: 0,
             unique: 0,
@@ -367,6 +413,9 @@ struct Active {
     cancel: Option<(Instant, String)>,
     sampling: Sampling,
     authoritative: (usize, u64),
+    joint_authority: Option<JointCursorAuthority>,
+    revision: u64,
+    ready_since: Option<Instant>,
 }
 impl Active {
     // Logical reuse permits only one bounded probe: native preparation can
@@ -397,6 +446,7 @@ impl Active {
 // Captured before launch; reply handling never reclassifies launched work.
 #[derive(Clone, Copy)]
 struct DispatchContext {
+    preparing: bool,
     cancelling: bool,
     input_budget: Option<usize>,
     prefill: bool,
@@ -425,6 +475,7 @@ struct Actor {
     begins_since_dispatch: usize,
     next_prefill_at: Option<Instant>,
     prefill_budgeter: Option<PrefillBudgeter>,
+    joint_status: JointStatus,
     stats: EngineStats,
     tick: u64,
     unique: u64,
@@ -470,8 +521,124 @@ fn prefill_ready_at(
 }
 
 impl Actor {
+    fn form_joint(
+        &mut self,
+        first: &CursorCommand,
+    ) -> Option<(JointCursorCommand, Vec<DispatchContext>)> {
+        if !matches!(first, CursorCommand::Advance { .. }) {
+            return None;
+        }
+        if self.config.joint_rows == 0 {
+            self.joint_status.disabled += 1;
+            return None;
+        }
+        let id = first.request_id();
+        let a = &self.active[id];
+        if a.cancel.is_some() || a.joint_authority.is_none() {
+            self.joint_status.unprepared += 1;
+            return None;
+        }
+        let mut rows = vec![JointCursorRef {
+            request_id: id.into(),
+            expected: a.joint_authority.unwrap(),
+        }];
+        while rows.len() < self.config.joint_rows {
+            let next = self.groups.iter().enumerate().find_map(|(g, (_, ids))| {
+                ids.iter().enumerate().find_map(|(r, id)| {
+                    let a = &self.active[id];
+                    (a.accepted
+                        && a.cancel.is_none()
+                        && !a.submission.output.cancelled()
+                        && a.joint_authority.is_some()
+                        && !rows.iter().any(|row| row.request_id == *id))
+                    .then_some((g, r))
+                })
+            });
+            let Some((g, r)) = next else {
+                break;
+            };
+            let (group, mut ids) = self.groups.remove(g).unwrap();
+            let id = ids.remove(r).unwrap();
+            rows.push(JointCursorRef {
+                expected: self.active[&id].joint_authority.unwrap(),
+                request_id: id.clone(),
+            });
+            ids.push_back(id);
+            self.groups.push_back((group, ids));
+        }
+        if rows.len() == 1 {
+            self.joint_status.singleton += 1;
+            return None;
+        }
+        let contexts = rows
+            .iter()
+            .map(|row| {
+                self.dispatch_context(&CursorCommand::Advance {
+                    request_id: row.request_id.clone(),
+                    max_input_tokens: 1,
+                })
+            })
+            .collect();
+        self.joint_status.calls += 1;
+        self.joint_status.rows += rows.len();
+        self.joint_status.widths[rows.len()] += 1;
+        Some((JointCursorCommand { rows }, contexts))
+    }
+    fn apply_joint(
+        &mut self,
+        command: &JointCursorCommand,
+        batch: JointCursorBatch,
+        contexts: &[DispatchContext],
+        _elapsed: Duration,
+    ) -> Result<(), String> {
+        if batch.rows.len() != command.rows.len() || contexts.len() != command.rows.len() {
+            return Err("joint membership extent differs".into());
+        }
+        let mut validated = Vec::with_capacity(batch.rows.len());
+        for ((row, result), context) in command.rows.iter().zip(&batch.rows).zip(contexts) {
+            let a = self
+                .active
+                .get(&row.request_id)
+                .ok_or("joint response owner missing")?;
+            if a.joint_authority != Some(row.expected) {
+                return Err("joint dispatch authority differs".into());
+            }
+            match &result.boundary {
+                CursorBoundary::Yield {
+                    position,
+                    joint_authority: Some(next),
+                    ..
+                } if row.expected.position.checked_add(1) == Some(*position)
+                    && next.generation == row.expected.generation
+                    && row.expected.revision.checked_add(1) == Some(next.revision) => {}
+                CursorBoundary::Done(done)
+                    if row.expected.position.checked_add(1) == Some(done.position)
+                        || (done.stop == StopReason::Cancelled
+                            && done.position == row.expected.position) => {}
+                _ => return Err("joint boundary differs".into()),
+            }
+            validated.push(self.validate_batch(
+                &row.request_id,
+                result,
+                context.cancelling,
+                context.input_budget,
+            )?);
+        }
+        for ((row, result), prepared) in command.rows.iter().zip(batch.rows).zip(validated) {
+            self.apply_validated(&row.request_id, result, prepared)?;
+        }
+        Ok(())
+    }
     fn publish(&self) {
         let mut snap = self.snapshot.lock().expect("resident snapshot");
+        snap.status.joint = self.joint_status.clone();
+        snap.status.joint.oldest_ready_wait_ms = self
+            .active
+            .values()
+            .filter_map(|a| a.ready_since)
+            .map(|t| t.elapsed().as_millis().min(usize::MAX as u128) as usize)
+            .max()
+            .unwrap_or(0);
         snap.status.active = self.active.len();
         snap.status.queued = self.pending.len();
         snap.status.cancelling = self.active.values().filter(|a| a.cancel.is_some()).count();
@@ -782,6 +949,9 @@ impl Actor {
                     prefilled: false,
                     cancel: None,
                     sampling,
+                    joint_authority: None,
+                    revision: 1,
+                    ready_since: None,
                     authoritative: (
                         self.slots[slot].tokens.len(),
                         *self.slots[slot].digests.last().unwrap(),
@@ -831,7 +1001,9 @@ impl Actor {
     }
     fn scalar_runnable(&self) -> bool {
         self.active.values().any(|a| {
-            a.accepted && a.cancel.is_none() && (!a.prefill_work() || a.cached_first_step())
+            a.accepted
+                && a.cancel.is_none()
+                && (a.joint_authority.is_some() || !a.prefill_work() || a.cached_first_step())
         })
     }
     fn contended(&self) -> bool {
@@ -854,7 +1026,10 @@ impl Actor {
                 ids.iter()
                     .find(|id| {
                         let a = &self.active[*id];
-                        a.cancel.is_none() && a.prefill_work() && !a.cached_first_step()
+                        a.cancel.is_none()
+                            && a.joint_authority.is_none()
+                            && a.prefill_work()
+                            && !a.cached_first_step()
                     })
                     .cloned()
             })
@@ -866,6 +1041,7 @@ impl Actor {
                 let a = &self.active[id];
                 debug_assert!(a.accepted);
                 a.cancel.is_some()
+                    || a.joint_authority.is_some()
                     || (paced && a.cached_first_step())
                     || !a.prefill_work()
                     || (prefill_ready && (!paced || prefill_turn.as_ref() == Some(id)))
@@ -885,24 +1061,36 @@ impl Actor {
                 return Some(CursorCommand::Cancel { request_id: id });
             }
             let cached_first_step = paced && a.cached_first_step();
-            let prefill_work = a.prefill_work() && !cached_first_step;
+            let prefill_work =
+                a.joint_authority.is_none() && a.prefill_work() && !cached_first_step;
             if paced && prefill_work {
                 self.rotate_prefill_turn(&id);
             }
-            return Some(CursorCommand::Advance {
-                request_id: id,
-                max_input_tokens: if let Some(budgeter) = &self.prefill_budgeter {
-                    if prefill_work {
-                        budgeter.budget(self.contended())
-                    } else {
-                        1
-                    }
-                } else if cached_first_step {
-                    1
+            let budget = if let Some(budgeter) = &self.prefill_budgeter {
+                if prefill_work {
+                    budgeter.budget(self.contended())
                 } else {
-                    self.config.quantum
+                    1
+                }
+            } else if cached_first_step {
+                1
+            } else {
+                self.config.quantum
+            };
+            return Some(
+                if self.config.joint_rows > 0 && self.active[&id].joint_authority.is_none() {
+                    self.joint_status.unprepared += 1;
+                    CursorCommand::Prepare {
+                        request_id: id,
+                        max_input_tokens: budget,
+                    }
+                } else {
+                    CursorCommand::Advance {
+                        request_id: id,
+                        max_input_tokens: budget,
+                    }
                 },
-            });
+            );
         }
         None
     }
@@ -938,28 +1126,194 @@ impl Actor {
         self.prefill_groups.retain(|(_, ids)| !ids.is_empty());
         a
     }
-    fn validate_snapshot(
+    // Pure validation is shared by scalar and joint dispatch. It projects the
+    // single possible output without mutating histories, leases, or mailboxes.
+    fn validate_batch(
         &self,
-        a: &Active,
-        position: usize,
-        reported: u64,
-        old_allowed: bool,
+        id: &str,
+        batch: &CursorBatch,
+        cancelling: bool,
+        budget: Option<usize>,
     ) -> Result<bool, String> {
-        if position > self.slots[a.slot].capacity {
-            return Err("authoritative position exceeds capacity".into());
-        }
-        if old_allowed
-            && position == self.slots[a.slot].tokens.len()
-            && reported == *self.slots[a.slot].digests.last().unwrap()
+        let a = self.active.get(id).ok_or("response has no live request")?;
+        if batch.request_id != id
+            || batch.slot != a.slot
+            || batch.observations.len() >= crate::cursor_protocol::EVENT_COUNT
         {
-            return Ok(false);
+            return Err("response owner/extent differs".into());
         }
-        if position >= a.digests.len() || a.digests[position] != reported {
-            return Err("authoritative prefix position/digest differs".into());
+        let permitted = (if a.prepared {
+            a.authoritative.0
+        } else {
+            a.keep
+        })
+        .saturating_add(budget.unwrap_or(0))
+        .min(a.prompt_len + a.emitted);
+        let mut prefilled = a.prefilled;
+        let mut prepared = a.prepared;
+        let mut token = None;
+        let mut progress = false;
+        let mut prefilled_here = false;
+        for o in &batch.observations {
+            if budget.is_none() {
+                return Err("observations outside advance".into());
+            }
+            match *o {
+                CursorObservation::Progress { position } => {
+                    if progress || prefilled_here || token.is_some() || position > permitted {
+                        return Err("progress exceeds permitted prefix/order".into());
+                    }
+                    progress = true;
+                    prepared = true;
+                }
+                CursorObservation::Prefilled { reused, position } => {
+                    if prefilled
+                        || token.is_some()
+                        || position != a.prompt_len
+                        || position > permitted
+                        || reused > a.keep
+                    {
+                        return Err("prefill snapshot differs".into());
+                    }
+                    prefilled = true;
+                    prepared = true;
+                    prefilled_here = true;
+                }
+                CursorObservation::Token(t) => {
+                    if !prefilled
+                        || token.is_some()
+                        || a.emitted >= a.submission.job.max_new_tokens as usize
+                        || t >= self.backend.info().vocab_size
+                    {
+                        return Err("output prefix differs".into());
+                    }
+                    token = Some(t);
+                }
+            }
         }
-        // Shared-device state loss can replay an already emitted prefix from
-        // zero. A lower position is authoritative; output is never re-emitted.
-        Ok(true)
+        let emitted = a.emitted + usize::from(token.is_some());
+        let snapshot = |position: usize, digest: u64, old_allowed: bool| -> Result<bool, String> {
+            if position > self.slots[a.slot].capacity {
+                return Err("authoritative position exceeds capacity".into());
+            }
+            if old_allowed
+                && position == self.slots[a.slot].tokens.len()
+                && digest == *self.slots[a.slot].digests.last().unwrap()
+            {
+                return Ok(false);
+            }
+            let expected = a.digests.get(position).copied().or_else(|| {
+                (position == a.digests.len())
+                    .then(|| token.map(|t| digest_push(*a.digests.last().unwrap(), t)))
+                    .flatten()
+            });
+            if expected != Some(digest) {
+                return Err("authoritative prefix position/digest differs".into());
+            }
+            Ok(true)
+        };
+        if token.is_some() {
+            let position = match &batch.boundary {
+                CursorBoundary::Yield { position, .. } => *position,
+                CursorBoundary::Done(d) => d.position,
+                _ => return Err("token has no authoritative boundary".into()),
+            };
+            if position != a.prompt_len + emitted - 1 {
+                return Err("token boundary committed position differs".into());
+            }
+        }
+        match &batch.boundary {
+            CursorBoundary::Accepted => {
+                if a.accepted || !batch.observations.is_empty() || budget.is_some() || cancelling {
+                    return Err("duplicate acceptance".into());
+                }
+            }
+            CursorBoundary::Yield {
+                position,
+                digest,
+                joint_authority,
+            } => {
+                if budget.is_none() || *position > permitted {
+                    return Err("advance exceeds permitted input budget".into());
+                }
+                snapshot(*position, *digest, false)?;
+                if let Some(next) = joint_authority {
+                    if a.revision.checked_add(1) != Some(next.revision)
+                        || next.position != *position
+                        || next.digest != *digest
+                        || *position >= self.slots[a.slot].capacity
+                        || a.joint_authority
+                            .is_some_and(|old| old.revision.checked_add(1) != Some(next.revision))
+                    {
+                        return Err("joint authority snapshot/revision differs".into());
+                    }
+                }
+                if a.revision == u64::MAX {
+                    return Err("cursor revision exhausted".into());
+                }
+                prepared = true;
+            }
+            CursorBoundary::Done(done) => {
+                if !a.accepted {
+                    return Err("completion before acceptance".into());
+                }
+                if cancelling
+                    && (done.stop != StopReason::Cancelled
+                        || (done.position, done.digest) != a.authoritative
+                        || !batch.observations.is_empty())
+                {
+                    return Err("cancel changed authoritative snapshot".into());
+                }
+                prepared = snapshot(
+                    done.position,
+                    done.digest,
+                    !prepared
+                        && done.stop == StopReason::Cancelled
+                        && batch.observations.is_empty(),
+                )?;
+                if prepared && !cancelling && done.position > permitted {
+                    return Err("advance exceeds permitted input budget".into());
+                }
+                if done.sampling != a.sampling
+                    || done.completion_tokens != emitted
+                    || done.reused > a.keep
+                {
+                    return Err("completion sampling/count/reuse differs".into());
+                }
+                if done.stop != StopReason::Cancelled
+                    && (!prefilled || done.position < a.prompt_len)
+                {
+                    return Err("completion before prefill".into());
+                }
+                if (done.stop == StopReason::MaxNewTokens
+                    && (emitted != a.submission.job.max_new_tokens as usize
+                        || done.position != a.prompt_len + emitted.saturating_sub(1)))
+                    || (done.stop == StopReason::Eos && done.position != a.prompt_len + emitted)
+                {
+                    return Err("terminal committed prefix differs".into());
+                }
+                if self.slots[a.slot].version == u64::MAX {
+                    return Err("slot version exhausted".into());
+                }
+            }
+            CursorBoundary::Rejected {
+                terminal,
+                snapshot: reported,
+                ..
+            } => {
+                if !batch.observations.is_empty()
+                    || (*terminal && !a.accepted)
+                    || (!*terminal && a.accepted)
+                    || (*terminal && *reported != Some(a.authoritative))
+                {
+                    return Err("rejection phase/snapshot differs".into());
+                }
+                if prepared && self.slots[a.slot].version == u64::MAX {
+                    return Err("slot version exhausted".into());
+                }
+            }
+        }
+        Ok(prepared)
     }
     fn apply(
         &mut self,
@@ -968,38 +1322,23 @@ impl Actor {
         cancelling_operation: bool,
         input_budget: Option<usize>,
     ) -> Result<(), String> {
-        let a = self
-            .active
-            .get_mut(id)
-            .ok_or("response has no live request")?;
-        if batch.request_id != id || batch.slot != a.slot {
-            return Err("response owner differs".into());
-        }
-        let permitted_position = (if a.prepared {
-            a.authoritative.0
-        } else {
-            a.keep
-        })
-        .saturating_add(input_budget.unwrap_or(0))
-        .min(a.prompt_len + a.emitted);
+        let prepared = self.validate_batch(id, &batch, cancelling_operation, input_budget)?;
+        self.apply_validated(id, batch, prepared)
+    }
+    fn apply_validated(
+        &mut self,
+        id: &str,
+        batch: CursorBatch,
+        prepared: bool,
+    ) -> Result<(), String> {
+        let a = self.active.get_mut(id).unwrap();
         let mut events = vec![];
-        let mut emitted_this_batch = false;
         for observation in batch.observations {
             match observation {
-                CursorObservation::Progress { position } => {
-                    if position > permitted_position {
-                        return Err("progress exceeds permitted prefix".into());
-                    }
+                CursorObservation::Progress { .. } => {
                     a.prepared = true;
                 }
-                CursorObservation::Prefilled { reused, position } => {
-                    if a.prefilled
-                        || position != a.prompt_len
-                        || position > permitted_position
-                        || reused > a.keep
-                    {
-                        return Err("prefill snapshot differs".into());
-                    }
+                CursorObservation::Prefilled { reused, .. } => {
                     a.prepared = true;
                     a.prefilled = true;
                     a.prefilled_at = Some(Instant::now());
@@ -1009,90 +1348,40 @@ impl Actor {
                     });
                 }
                 CursorObservation::Token(token) => {
-                    if !a.prefilled
-                        || a.emitted >= a.submission.job.max_new_tokens as usize
-                        || token >= self.backend.info().vocab_size
-                    {
-                        return Err("output prefix differs".into());
-                    }
                     a.submission.job.prompt.push(token);
                     a.digests
                         .push(digest_push(*a.digests.last().unwrap(), token));
                     a.emitted += 1;
-                    emitted_this_batch = true;
                     events.push(JobEvent::Token(token));
                 }
             }
         }
-        let a = self.active.get(id).unwrap();
-        if emitted_this_batch {
-            let position = match &batch.boundary {
-                CursorBoundary::Yield { position, .. } => *position,
-                CursorBoundary::Done(done) => done.position,
-                _ => return Err("token has no authoritative boundary".into()),
-            };
-            // Replay may shrink a token-free snapshot, but another sample
-            // requires the entire prompt and every earlier emitted token to
-            // be committed. Only this batch's new token remains pending.
-            if position != a.prompt_len + a.emitted - 1 {
-                return Err("token boundary committed position differs".into());
-            }
-        }
         match batch.boundary {
             CursorBoundary::Accepted => {
-                if a.accepted || !events.is_empty() {
-                    return Err("duplicate acceptance".into());
-                }
-                self.active.get_mut(id).unwrap().accepted = true;
+                a.accepted = true;
             }
-            CursorBoundary::Yield { position, digest } => {
-                if position > permitted_position {
-                    return Err("advance exceeds permitted input budget".into());
-                }
-                self.validate_snapshot(a, position, digest, false)?;
-                let a = self.active.get_mut(id).unwrap();
+            CursorBoundary::Yield {
+                position,
+                digest,
+                joint_authority,
+            } => {
                 a.prepared = true;
                 a.authoritative = (position, digest);
-                for event in events {
-                    self.active[id].submission.output.send(event);
+                a.joint_authority = joint_authority;
+                a.revision += 1;
+                a.ready_since = joint_authority.map(|_| Instant::now());
+                if a.cancel.is_none() && !a.submission.output.cancelled() {
+                    for event in events {
+                        a.submission.output.send(event);
+                    }
                 }
             }
             CursorBoundary::Done(done) => {
-                if cancelling_operation
-                    && (done.stop != StopReason::Cancelled
-                        || (done.position, done.digest) != a.authoritative
-                        || !events.is_empty())
-                {
-                    return Err("cancel changed authoritative snapshot".into());
-                }
-                let old_allowed =
-                    !a.prepared && done.stop == StopReason::Cancelled && events.is_empty();
-                let prepared =
-                    self.validate_snapshot(a, done.position, done.digest, old_allowed)?;
-                if prepared && !cancelling_operation && done.position > permitted_position {
-                    return Err("advance exceeds permitted input budget".into());
-                }
-                if done.sampling != a.sampling
-                    || done.completion_tokens != a.emitted
-                    || done.reused > a.keep
-                {
-                    return Err("completion sampling/count/reuse differs".into());
-                }
-                if done.stop != StopReason::Cancelled
-                    && (!a.prefilled || done.position < a.prompt_len)
-                {
-                    return Err("completion before prefill".into());
-                }
-                if (done.stop == StopReason::MaxNewTokens
-                    && (a.emitted != a.submission.job.max_new_tokens as usize
-                        || done.position != a.prompt_len + a.emitted.saturating_sub(1)))
-                    || (done.stop == StopReason::Eos && done.position != a.prompt_len + a.emitted)
-                {
-                    return Err("terminal committed prefix differs".into());
-                }
                 let mut a = self.release(id);
-                for event in events {
-                    a.submission.output.send(event);
+                if a.cancel.is_none() && !a.submission.output.cancelled() {
+                    for event in events {
+                        a.submission.output.send(event);
+                    }
                 }
                 if prepared {
                     self.commit_prefix(&mut a, done.position)?;
@@ -1130,19 +1419,8 @@ impl Actor {
                     });
                 }
             }
-            CursorBoundary::Rejected {
-                terminal,
-                message,
-                snapshot,
-            } => {
-                if !events.is_empty() || (terminal && !a.accepted) || (!terminal && a.accepted) {
-                    return Err("rejection phase differs".into());
-                }
-                if terminal {
-                    if snapshot != Some(a.authoritative) {
-                        return Err("rejection changed authoritative snapshot".into());
-                    }
-                }
+
+            CursorBoundary::Rejected { message, .. } => {
                 let mut a = self.release(id);
                 if a.prepared {
                     let position = a.authoritative.0;
@@ -1205,10 +1483,14 @@ impl Actor {
         let input_budget = match command {
             CursorCommand::Advance {
                 max_input_tokens, ..
+            }
+            | CursorCommand::Prepare {
+                max_input_tokens, ..
             } => Some(*max_input_tokens),
             _ => None,
         };
         DispatchContext {
+            preparing: matches!(command, CursorCommand::Prepare { .. }),
             cancelling: matches!(command, CursorCommand::Cancel { .. }),
             input_budget,
             prefill: input_budget.is_some()
@@ -1232,6 +1514,9 @@ impl Actor {
         context: DispatchContext,
         elapsed: Duration,
     ) -> Result<(), String> {
+        if context.preparing {
+            batch.validate_preparation()?;
+        }
         // Borrow facts before apply can release an Active. Only a validated
         // nonterminal, token-free committed delta can train the estimator.
         let rows = if self.prefill_budgeter.is_some()
@@ -1321,9 +1606,20 @@ impl Actor {
             };
             let id = command.request_id().to_string();
             let context = self.dispatch_context(&command);
+            let joint = self.form_joint(&command);
             let exchange_started = Instant::now();
             let backend = self.backend.clone();
-            let exchange = backend.cursor_backend().unwrap().exchange(command);
+            let exchange = async {
+                let cursor = backend.cursor_backend().unwrap();
+                if let Some((joint_command, _)) = &joint {
+                    cursor.exchange_joint(joint_command.clone()).await
+                } else {
+                    cursor
+                        .exchange(command)
+                        .await
+                        .map(|batch| JointCursorBatch { rows: vec![batch] })
+                }
+            };
             tokio::pin!(exchange);
             // No operation timeout here: the transport owns it. Notifications
             // and deadlines are processed while retaining this exact future.
@@ -1347,12 +1643,22 @@ impl Actor {
             }
             let completed = Instant::now();
             let elapsed = completed.duration_since(exchange_started);
-            let result = result.and_then(|batch| self.apply_exchange(&id, batch, context, elapsed));
+            let result = result.and_then(|mut batch| {
+                if let Some((command, contexts)) = &joint {
+                    self.apply_joint(command, batch, contexts, elapsed)
+                } else if batch.rows.len() == 1 {
+                    self.apply_exchange(&id, batch.rows.remove(0), context, elapsed)
+                } else {
+                    Err("scalar batch extent differs".into())
+                }
+            });
             match result {
                 Ok(()) => {
                     // Charge once per actual successful prefill exchange, even
                     // if it emitted cached tokens or finished/released its owner.
-                    if context.prefill {
+                    if joint.as_ref().map_or(context.prefill, |(_, contexts)| {
+                        contexts.iter().any(|context| context.prefill)
+                    }) {
                         // Replace the latest reservation even when scalar work
                         // is absent now: admission can make it runnable next.
                         // Cold-only turns bypass this timestamp at dispatch.

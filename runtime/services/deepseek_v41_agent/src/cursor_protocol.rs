@@ -15,6 +15,10 @@ pub enum CursorCommand {
         request_id: String,
         max_input_tokens: usize,
     },
+    Prepare {
+        request_id: String,
+        max_input_tokens: usize,
+    },
     Cancel {
         request_id: String,
     },
@@ -23,19 +27,23 @@ impl CursorCommand {
     pub fn request_id(&self) -> &str {
         match self {
             Self::Begin(r) => &r.request_id,
-            Self::Advance { request_id, .. } | Self::Cancel { request_id } => request_id,
+            Self::Advance { request_id, .. }
+            | Self::Prepare { request_id, .. }
+            | Self::Cancel { request_id } => request_id,
         }
     }
     pub(crate) fn operation(&self) -> Operation {
         match self {
             Self::Begin(_) => Operation::Begin,
-            Self::Advance { .. } => Operation::Advance,
+            Self::Advance { .. } | Self::Prepare { .. } => Operation::Advance,
             Self::Cancel { .. } => Operation::Cancel,
         }
     }
 }
 #[derive(Clone, Debug)]
 pub struct CursorCapabilities {
+    pub schema_version: u32,
+    pub joint_max_rows: Option<usize>,
     pub info: BackendInfo,
     pub cursor_protocol: u32,
     pub max_active: usize,
@@ -43,7 +51,7 @@ pub struct CursorCapabilities {
     pub command_bytes: usize,
     pub event_bytes: usize,
     pub event_count: usize,
-    wire: WireCapabilities,
+    wire: serde_json::Value,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -85,7 +93,34 @@ struct Ack {
 
 /// Parse a bounded schema3 readiness frame and validate every advertised capability.
 pub fn parse_ready(bytes: &[u8]) -> Result<CursorCapabilities, String> {
-    let ready: Ready = parse_closed(bytes)?;
+    let mut wire: serde_json::Value = parse_closed(bytes)?;
+    let original = wire["capabilities"].clone();
+    let version = wire["schema_version"]
+        .as_u64()
+        .ok_or("cursor schema missing")?;
+    let joint_max_rows = if version == 4 {
+        let c = wire["capabilities"]
+            .as_object_mut()
+            .ok_or("cursor capabilities missing")?;
+        let rows = c
+            .remove("joint_max_rows")
+            .and_then(|n| n.as_u64())
+            .ok_or("joint_max_rows missing")?;
+        if !(2..=8).contains(&rows)
+            || c.remove("joint_inputs_per_row") != Some(serde_json::json!(1))
+            || c.remove("joint_event_count") != Some(serde_json::json!(65))
+            || c.get("cursor_protocol") != Some(&serde_json::json!(2))
+        {
+            return Err("joint capabilities differ".into());
+        }
+        c.insert("cursor_protocol".into(), 1.into());
+        wire["schema_version"] = 3.into();
+        Some(rows as usize)
+    } else {
+        None
+    };
+    let ready: Ready =
+        serde_json::from_value(wire).map_err(|e| format!("invalid cursor ready: {e}"))?;
     let c = ready.capabilities;
     if ready.schema_version != 3
         || ready.event != "backend_ready"
@@ -99,6 +134,7 @@ pub fn parse_ready(bytes: &[u8]) -> Result<CursorCapabilities, String> {
         || c.prefill_chunk == 0
         || c.cursor_protocol != 1
         || c.max_active != c.slots.len()
+        || joint_max_rows.is_some_and(|n| n > c.max_active)
         || c.max_advance_tokens != MAX_ADVANCE_TOKENS
         || c.command_bytes != COMMAND_BYTES
         || c.event_bytes != EVENT_BYTES
@@ -122,19 +158,21 @@ pub fn parse_ready(bytes: &[u8]) -> Result<CursorCapabilities, String> {
         fork: c.fork,
     };
     Ok(CursorCapabilities {
+        schema_version: version as u32,
+        joint_max_rows,
         info,
-        cursor_protocol: c.cursor_protocol,
+        cursor_protocol: if version == 4 { 2 } else { 1 },
         max_active: c.max_active,
         max_advance_tokens: c.max_advance_tokens,
         command_bytes: c.command_bytes,
         event_bytes: c.event_bytes,
         event_count: c.event_count,
-        wire: c,
+        wire: original,
     })
 }
-pub(crate) fn parse_ack(bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn parse_ack(bytes: &[u8], schema_version: u32) -> Result<(), String> {
     let ack: Ack = parse_closed(bytes)?;
-    if ack.schema_version == 3 && ack.event == "hello_ack" && ack.sequence == 1 {
+    if ack.schema_version == schema_version && ack.event == "hello_ack" && ack.sequence == 1 {
         Ok(())
     } else {
         Err("cursor acknowledgment differs".into())
@@ -166,7 +204,7 @@ impl Write for BoundedWriter {
         Ok(())
     }
 }
-fn serialize<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn serialize<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, String> {
     let mut writer = BoundedWriter::new(limit);
     serde_json::to_writer(&mut writer, value).map_err(|e| format!("cursor serialization: {e}"))?;
     Ok(writer.bytes)
@@ -177,11 +215,11 @@ pub(crate) fn serialize_hello(c: &CursorCapabilities) -> Result<Vec<u8>, String>
         schema_version: u32,
         op: &'static str,
         sequence: u64,
-        capabilities: &'a WireCapabilities,
+        capabilities: &'a serde_json::Value,
     }
     serialize(
         &Hello {
-            schema_version: 3,
+            schema_version: c.schema_version,
             op: "hello",
             sequence: 1,
             capabilities: &c.wire,
@@ -234,6 +272,8 @@ pub(crate) fn serialize_command(
             sequence: u64,
             request_id: &'a str,
             max_input_tokens: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            yield_before_draw: Option<bool>,
         },
         Cancel {
             schema_version: u32,
@@ -250,7 +290,7 @@ pub(crate) fn serialize_command(
                 validate_sampling(s)?;
             }
             Wire::Begin {
-                schema_version: 3,
+                schema_version: c.schema_version,
                 sequence,
                 request_id: &r.request_id,
                 slot: r.slot,
@@ -267,19 +307,28 @@ pub(crate) fn serialize_command(
         CursorCommand::Advance {
             request_id,
             max_input_tokens,
+        }
+        | CursorCommand::Prepare {
+            request_id,
+            max_input_tokens,
         } => {
             if *max_input_tokens == 0 || *max_input_tokens > c.max_advance_tokens {
                 return Err("cursor advance budget differs".into());
             }
+            if matches!(command, CursorCommand::Prepare { .. }) && c.schema_version != 4 {
+                return Err("preparation requires schema4".into());
+            }
             Wire::Advance {
-                schema_version: 3,
+                schema_version: c.schema_version,
                 sequence,
                 request_id,
                 max_input_tokens: *max_input_tokens,
+                yield_before_draw: (c.schema_version == 4)
+                    .then_some(matches!(command, CursorCommand::Prepare { .. })),
             }
         }
         CursorCommand::Cancel { request_id } => Wire::Cancel {
-            schema_version: 3,
+            schema_version: c.schema_version,
             sequence,
             request_id,
         },
@@ -342,7 +391,7 @@ impl<'de> Deserialize<'de> for Unique {
         d.deserialize_any(Visitor)
     }
 }
-fn parse_closed<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+pub(crate) fn parse_closed<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     if bytes.is_empty() || bytes.len() > EVENT_BYTES {
         return Err("cursor event extent differs".into());
     }
@@ -396,6 +445,7 @@ pub enum CursorBoundary {
     Yield {
         position: usize,
         digest: u64,
+        joint_authority: Option<crate::joint_cursor_protocol::JointCursorAuthority>,
     },
     Done(CursorCompletion),
     Rejected {
@@ -410,6 +460,20 @@ pub struct CursorBatch {
     pub slot: usize,
     pub observations: Vec<CursorObservation>,
     pub boundary: CursorBoundary,
+}
+impl CursorBatch {
+    pub(crate) fn validate_preparation(&self) -> Result<(), String> {
+        if self.observations.iter().any(|o| {
+            matches!(
+                o,
+                CursorObservation::Token(_) | CursorObservation::Prefilled { .. }
+            )
+        }) {
+            Err("preparation consumed a draw-producing input".into())
+        } else {
+            Ok(())
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
@@ -517,7 +581,7 @@ enum Event {
         digest: Option<String>,
     },
 }
-fn digest(text: &str) -> Result<u64, String> {
+pub(crate) fn digest(text: &str) -> Result<u64, String> {
     if text.len() != 16
         || !text
             .bytes()
@@ -571,7 +635,23 @@ impl<'a> BatchParser<'a> {
             return Err("cursor batch boundary/count differs".into());
         }
         self.count += 1;
-        let event: Event = parse_closed(bytes)?;
+        let mut value: serde_json::Value = parse_closed(bytes)?;
+        let authority = if self.caps.schema_version == 4 && value["event"] == "yield" {
+            let field = value
+                .as_object_mut()
+                .ok_or("event object required")?
+                .remove("joint_authority")
+                .ok_or("joint_authority missing")?;
+            if field.is_null() {
+                None
+            } else {
+                Some(crate::joint_cursor_protocol::parse_authority(field)?)
+            }
+        } else {
+            None
+        };
+        let event: Event =
+            serde_json::from_value(value).map_err(|e| format!("invalid cursor event: {e}"))?;
         let (v, s, id, slot) = match &event {
             Event::Accepted {
                 schema_version,
@@ -622,7 +702,11 @@ impl<'a> BatchParser<'a> {
                 ..
             } => (*schema_version, *sequence, request_id, *slot),
         };
-        if v != 3 || s != self.sequence || id != &self.id || slot != self.slot {
+        if v != self.caps.schema_version
+            || s != self.sequence
+            || id != &self.id
+            || slot != self.slot
+        {
             return Err("cursor response identity differs".into());
         }
         match event {
@@ -676,9 +760,17 @@ impl<'a> BatchParser<'a> {
                 if self.operation != Operation::Advance {
                     return Err("cursor yield order differs".into());
                 }
+                let digest = digest(&d)?;
+                if authority
+                    .as_ref()
+                    .is_some_and(|a| a.position != position || a.digest != digest)
+                {
+                    return Err("joint authority snapshot differs".into());
+                }
                 self.boundary = Some(CursorBoundary::Yield {
                     position,
-                    digest: digest(&d)?,
+                    digest,
+                    joint_authority: authority,
                 });
             }
             Event::Done {
@@ -761,6 +853,27 @@ mod tests {
         format!(
             r#"{{"schema_version":3,"event":"{name}","sequence":2,"request_id":"r","slot":0{extra}}}"#
         )
+    }
+    #[test]
+    fn schema4_strict_capabilities() {
+        let mut ready: serde_json::Value = serde_json::from_str(READY).unwrap();
+        ready["schema_version"] = 4.into();
+        ready["capabilities"]["cursor_protocol"] = 2.into();
+        ready["capabilities"]["joint_max_rows"] = 2.into();
+        ready["capabilities"]["joint_inputs_per_row"] = 1.into();
+        ready["capabilities"]["joint_event_count"] = 65.into();
+        assert!(parse_ready(&serde_json::to_vec(&ready).unwrap()).is_ok());
+        for key in [
+            "joint_max_rows",
+            "joint_inputs_per_row",
+            "joint_event_count",
+        ] {
+            let mut bad = ready.clone();
+            bad["capabilities"].as_object_mut().unwrap().remove(key);
+            assert!(parse_ready(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        ready["capabilities"]["extra"] = true.into();
+        assert!(parse_ready(&serde_json::to_vec(&ready).unwrap()).is_err());
     }
     #[test]
     fn capability_echo_and_two_cursors() {
