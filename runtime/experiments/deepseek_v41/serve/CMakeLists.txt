@@ -58,7 +58,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/v41_session_state_test.cpp)
   add_executable(mirage_deepseek_v41_session_state_test v41_session_state_test.cpp)
   target_compile_features(mirage_deepseek_v41_session_state_test PRIVATE cxx_std_20)
   target_include_directories(mirage_deepseek_v41_session_state_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../deepseek_v4)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../deepseek_v4
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include)
   target_compile_options(mirage_deepseek_v41_session_state_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME mirage_deepseek_v41_session_state_test COMMAND mirage_deepseek_v41_session_state_test)
 endif()
