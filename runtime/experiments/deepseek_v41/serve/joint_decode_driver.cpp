@@ -54,6 +54,13 @@ SpanHead JointDecodeDriver::run(std::span<const JointModelRow> rows) {
         const auto id=static_cast<std::uint32_t>(ids_[i]);
         require(id<first || id>=first+192 || counts_[id-first],"joint route count missing");
       }
+      if (!n) {
+        // No owned routed work or lease. Combine still supplies the zero
+        // partial, joins the peer and finishes the shared Expert/HC work.
+        model_.combine(layer,interval,collective_);
+        model_.fence(layer);
+        continue;
+      }
       while(live_count_>=std::min<std::size_t>(store_.max_sets(),live_.size())) release_oldest();
       store_.acquire_set(layer,{keys_.data(),n},n,{blocks_.data(),n});
       live_[live_count_++]=layer;
