@@ -9,8 +9,20 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace mirage::experiments::deepseek_v41::dual_node {
+
+// The NVFP4 owner contract is admitted only with the native quantization
+// tuple.  Keep this predicate next to ClusterStore's public contract seam so
+// host-only admission fixtures exercise the same gate used by cluster_store.cpp.
+inline constexpr std::string_view nvfp4_quantization_id =
+    "nvfp4-e2m1-e4m3-group16-w4a4-v1";
+
+[[nodiscard]] constexpr bool nvfp4_owner_quantization_matches(
+    const std::string_view quantization_id) noexcept {
+  return quantization_id == nvfp4_quantization_id;
+}
 
 // Diagnostic copy of one successful ordered-layer dispatch. Owner 0 is the
 // Head's local subset, owner 1 is what the Worker reported on the wire; the

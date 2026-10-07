@@ -69,3 +69,18 @@ Validation for this subtask:
 - `route_wire.cpp` standalone syntax check with the same warnings ran PASS.
 - CUDA service, two-rank deployment, and GPU scalar/prefill equality remain
   unrun by controller ownership.
+
+## Subtask 5b fix
+
+- Bound the NVFP4 owner-admission branch to the exact native quantization ID
+  `nvfp4-e2m1-e4m3-group16-w4a4-v1`, alongside its existing SM, alignment,
+  block, workspace, and routed-launch checks.
+- Added a host contract fixture to prove that the NV kernel identity rejects
+  both the legacy quantization ID and an arbitrary stale ID through the shared
+  admission predicate.
+
+Validation:
+
+- `g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -fsyntax-only runtime/experiments/deepseek_v41/dual_node/target_contract_test.cpp` — PASS.
+- `git diff --check` — PASS.
+- CUDA, two-rank, and model/service execution remain unrun; no promotion claim.

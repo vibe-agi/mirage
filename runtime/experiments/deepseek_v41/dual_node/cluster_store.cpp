@@ -386,7 +386,9 @@ bool supported_tokens(const std::size_t tokens) noexcept {
 void validate_owner_contract(const ExpertPoolRuntimeContractV1& contract) {
   const bool nv = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
   require(contract.target_sm == target_sm && contract.block_alignment == 4'096 &&
-              (nv ? contract.block_bytes == nvfp4_identity.block_bytes &&
+              (nv ? nvfp4_owner_quantization_matches(
+                             contract.quantization_id) &&
+                         contract.block_bytes == nvfp4_identity.block_bytes &&
                          contract.workspace_bytes_per_token ==
                              nvfp4_identity.workspace_bytes_per_token
                   : contract.kernel_id == kernel_id &&

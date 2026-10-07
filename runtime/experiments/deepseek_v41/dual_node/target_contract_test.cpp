@@ -1,4 +1,5 @@
 #include "expert_binding.hpp"
+#include "cluster_store.hpp"
 #include "target_contract.hpp"
 
 #include <cassert>
@@ -19,6 +20,13 @@ int main() {
     rejected = true;
   }
   assert(rejected);
+
+  // ClusterStore's NV owner-admission gate must reject a legacy/arbitrary
+  // quantization even when the kernel identity is otherwise NVFP4.
+  assert(nvfp4_owner_quantization_matches(nv.quantization_id));
+  assert(!nvfp4_owner_quantization_matches("fp4-e2m1-ue8m0-group32-v1"));
+  assert(!nvfp4_owner_quantization_matches("stale"));
+
   const auto descriptor = nvfp4_package_descriptor({
       19'910'656, 11'149'568, 4096, 16,
       {0, 6'635'528, 13'271'056},
