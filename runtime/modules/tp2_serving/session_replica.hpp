@@ -1069,7 +1069,8 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
                            std::function<void(std::string_view)> request_begin = {},
                            std::function<std::string(std::string_view)> request_stats = {},
                            SpeculationConfig speculation = {},
-                           SessionStdioMode mode = SessionStdioMode::serial_v2) {
+                           SessionStdioMode mode = SessionStdioMode::serial_v2,
+                           std::optional<model_service::SessionBackendInfo::Provenance> provenance = {}) {
   if (mode != SessionStdioMode::serial_v2 &&
       (!replica.hooks().state_snapshot || speculation.enabled))
     throw std::invalid_argument("cursor stdio requires resident state and speculation off");
@@ -1094,6 +1095,7 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
   model_service::SessionBackendInfo info{model_id, vocab, positions,
                                          replica.states().exact_rollback(),
                                          replica.max_run_tokens()};
+  info.provenance = std::move(provenance);
   if (guard) info.watch_request = [guard](std::atomic_bool* cancel) { guard->watch(cancel); };
   info.fatal_model_errors = bool(replica.hooks().state_snapshot);
   info.request_begin = std::move(request_begin);

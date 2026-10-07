@@ -11,9 +11,9 @@
 //!   `serving_config.rs` and `docs/operations/v41-cursor-serving.md`. The native
 //!   child must independently enable `MIRAGE_V41_CURSOR_STDIO=1`.
 //! - `MIRAGE_TOKENIZER`: the checkpoint `tokenizer.json`, SHA-256 pinned by the
-//!   card unless `MIRAGE_ALLOW_UNVERIFIED_TOKENIZER=1` (which also admits a
-//!   backend reporting another model or vocabulary); the mock falls back to a
-//!   synthetic byte-level tokenizer when it is unset.
+//!   card unless `MIRAGE_ALLOW_UNVERIFIED_TOKENIZER=1`; the native NVFP4 card
+//!   always requires its pinned tokenizer and target manifest. The mock falls
+//!   back to a synthetic byte-level tokenizer when it is unset.
 //! - `MIRAGE_BACKEND_STALL_WARN_S` (default 60; 0 = off): log when a running
 //!   request has had no backend event for that long; `MIRAGE_BACKEND_STALL_S`
 //!   (default 0 = off): declare the backend dead after that much silence (the
@@ -27,6 +27,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use serde::Deserialize;
+use serde_json::Value;
 
 use mirage_model_server::cursor_backend::CursorStdioBackend;
 use mirage_model_server::engine::{Engine, EngineConfig, SessionBackend, TargetProvenance};
@@ -45,6 +47,68 @@ fn env_usize(name: &str, default: usize) -> Result<usize, String> {
             .map_err(|_| format!("{name} is invalid: {value}")),
         _ => Ok(default),
     }
+}
+
+// serde_json normally keeps the last duplicate object key.  Target manifests
+// are activation credentials, so duplicate keys must fail before typed decode.
+fn parse_unique_json(bytes: &[u8]) -> Result<Value, String> {
+    struct Unique(Value);
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Unique;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("strict JSON") }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Unique, E> { Ok(Unique(v.into())) }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Unique, E> { Ok(Unique(v.into())) }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Unique, E> { Ok(Unique(v.into())) }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Unique, E> {
+                    serde_json::Number::from_f64(v).map(|n| Unique(n.into())).ok_or_else(|| E::custom("nonfinite JSON"))
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Unique, E> { Ok(Unique(v.into())) }
+                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Unique, E> { Ok(Unique(v.into())) }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Unique, E> { Ok(Unique(Value::Null)) }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Unique, A::Error> {
+                    let mut v = Vec::new(); while let Some(Unique(x)) = a.next_element()? { v.push(x); } Ok(Unique(v.into()))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Unique, A::Error> {
+                    let mut v = serde_json::Map::new();
+                    while let Some(key) = a.next_key::<String>()? {
+                        if v.contains_key(&key) { return Err(serde::de::Error::custom("duplicate JSON key")); }
+                        let Unique(value) = a.next_value()?; v.insert(key, value);
+                    }
+                    Ok(Unique(v.into()))
+                }
+            }
+            d.deserialize_any(Visitor)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let Unique(value) = Unique::deserialize(&mut de).map_err(|e| format!("invalid target manifest: {e}"))?;
+    de.end().map_err(|e| format!("trailing target manifest data: {e}"))?;
+    Ok(value)
+}
+
+fn read_nvfp4_manifest(path: &str) -> Result<TargetProvenance, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read NVFP4 target manifest: {e}"))?;
+    let value = parse_unique_json(&bytes)?;
+    let object = value.as_object().ok_or("NVFP4 target manifest must be an object")?;
+    if object.len() != 16 { return Err("NVFP4 target manifest field set differs".into()); }
+    let p: TargetProvenance = serde_json::from_value(value).map_err(|e| format!("invalid NVFP4 target manifest: {e}"))?;
+    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    if p.schema_version != 1 || p.kind != "mirage.v41.target" ||
+       p.model_id != "nvidia/DeepSeek-V4.1-Flash-NVFP4" ||
+       p.source_revision != "3431dde3247c13b5957f682b1e3c6fcae2566079" ||
+       p.kernel_id != "deepseek_v41.nvfp4_routed_expert.v1" || p.target_sm != "sm_121" ||
+       p.code_arch != "sm_121a" || p.quantization_id != "nvfp4-e2m1-e4m3-group16-w4a4-v1" ||
+       p.block_bytes != 19_910_656 || p.workspace_bytes_per_token != 11_149_568 ||
+       p.layout_sha256 != "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510" ||
+       p.served_model != "deepseek-v4.1-flash" || p.overlay_sha256 != "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5" || p.build_id.is_empty() || !hex(&p.overlay_sha256) ||
+       !hex(&p.build_id) || !hex(&p.layout_sha256) || p.package_sha256.iter().any(|s| !hex(s)) ||
+       p.activation_sha256.iter().any(|s| !hex(s)) {
+        return Err("NVFP4 target manifest identity is not the pinned allow-list".into());
+    }
+    Ok(p)
 }
 
 enum ChildBackend {
@@ -73,7 +137,7 @@ async fn serve(
     let unverified = std::env::var("MIRAGE_ALLOW_UNVERIFIED_TOKENIZER").as_deref() == Ok("1");
     let tokenizer = Arc::new(match std::env::var_os("MIRAGE_TOKENIZER") {
         Some(path) if !path.is_empty() => {
-            model_card::load_tokenizer(card, Path::new(&path), !unverified)?
+            model_card::load_tokenizer(card, Path::new(&path), !unverified || card.requires_nvfp4)?
         }
         _ if is_mock => testing::byte_level_tokenizer(),
         _ => return Err("MIRAGE_TOKENIZER is required".into()),
@@ -137,12 +201,13 @@ async fn serve(
     let setup = (|| -> Result<V4Service, String> {
         mode.validate_backend(backend.as_ref())?;
         let info = backend.info().clone();
-        if !is_mock && !unverified {
-            let expected = std::env::var("MIRAGE_TARGET_MANIFEST").ok().and_then(|path| {
-                let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-                let value = value.get("target").unwrap_or(&value);
-                serde_json::from_value::<TargetProvenance>(value.clone()).ok()
-            });
+        let expected = if card.requires_nvfp4 {
+            let path = std::env::var("MIRAGE_TARGET_MANIFEST").map_err(|_| "NVFP4 requires MIRAGE_TARGET_MANIFEST".to_string())?;
+            Some(read_nvfp4_manifest(&path)?)
+        } else if !is_mock && !unverified {
+            None
+        } else { None };
+        if card.requires_nvfp4 || (!is_mock && !unverified) {
             card.validate_backend(&info, expected.as_ref())?;
         }
         let engine = match &mode {

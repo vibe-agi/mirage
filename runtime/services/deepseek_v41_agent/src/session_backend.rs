@@ -102,6 +102,7 @@ pub enum WireRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireSlot {
     pub max_positions: u64,
 }
@@ -1072,5 +1073,14 @@ mod tests {
         let token = r#"{"event":"token","schema_version":2,"request_id":"r1","token_id":129280}"#;
         assert!(parse_event(token, "r1", 129_280).is_err());
         assert!(parse_ready(r#"{"event":"backend_ready","schema_version":1,"model":"m","vocab_size":2,"slots":[{"max_positions":8}],"rollback":"exact","prefill_chunk":1}"#).is_err());
+    }
+
+    #[test]
+    fn readiness_rejects_unknown_nested_provenance_and_slot_fields() {
+        let provenance = r#""provenance":{"schema_version":1,"kind":"mirage.v41.target","model_id":"nvidia/DeepSeek-V4.1-Flash-NVFP4","source_revision":"3431dde3247c13b5957f682b1e3c6fcae2566079","kernel_id":"deepseek_v41.nvfp4_routed_expert.v1","target_sm":"sm_121","code_arch":"sm_121a","overlay_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","quantization_id":"nvfp4-e2m1-e4m3-group16-w4a4-v1","package_sha256":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"build_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","activation_sha256":["dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"],"block_bytes":19910656,"workspace_bytes_per_token":11149568,"layout_sha256":"297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510","served_model":"deepseek-v4.1-flash"}"#;
+        let base = format!(r#"{{"event":"backend_ready","schema_version":2,"model":"nvidia/DeepSeek-V4.1-Flash-NVFP4","vocab_size":129280,"slots":[{{"max_positions":8}}],"rollback":"exact","prefill_chunk":1,{provenance}}}"#);
+        assert!(parse_ready(&base).unwrap().provenance.is_some());
+        assert!(parse_ready(&base.replacen("\"max_positions\":8", "\"max_positions\":8,\"extra\":1", 1)).is_err());
+        assert!(parse_ready(&base.replacen("\"served_model\":\"deepseek-v4.1-flash\"", "\"served_model\":\"deepseek-v4.1-flash\",\"extra\":1", 1)).is_err());
     }
 }

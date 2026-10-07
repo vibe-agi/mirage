@@ -95,6 +95,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -207,6 +208,8 @@ struct DeviceResidentImage final {
 struct PackageFacts final {
   bool artifacts{};
   std::uint64_t resident_bytes{};
+  std::string package_sha256, activation_sha256;
+  std::string model_id, source_revision, kernel_id, target_sm, quantization_id, layout_sha256, build_id;
 };
 struct TargetManifestV1 final {
   std::string source_revision, overlay_sha256, build_id, layout_sha256;
@@ -215,30 +218,63 @@ struct TargetManifestV1 final {
   std::uint64_t block_bytes{}, workspace_bytes_per_token{};
 };
 TargetManifestV1 read_target_manifest(const fs::path& path) {
-  std::ifstream stream(path);
+  std::ifstream stream(path, std::ios::binary);
   require(static_cast<bool>(stream) && fs::is_regular_file(path), "target manifest is not a regular file");
-  const auto value = nlohmann::json::parse(stream);
+  const std::string payload((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+  const auto value = mirage::detail::parse_strict_json(payload);
   require(value.is_object() && value.size() == 16 && value.at("schema_version") == 1 &&
           value.at("kind") == "mirage.v41.target", "target manifest schema differs");
-  const auto hex = [](const std::string& s) { return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) { return std::isdigit(c) || (c >= 'a' && c <= 'f'); }); };
+  const auto hex = [](const std::string& s) { return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }); };
   TargetManifestV1 result{value.at("source_revision"), value.at("overlay_sha256"), value.at("build_id"), value.at("layout_sha256"), {}, {}, value.at("model_id"), value.at("kernel_id"), value.at("target_sm"), value.at("code_arch"), value.at("quantization_id"), value.at("served_model"), value.at("block_bytes"), value.at("workspace_bytes_per_token")};
-  for (auto* field : {&result.overlay_sha256, &result.layout_sha256}) require(hex(*field), "target manifest hash differs");
+  require(result.source_revision == "3431dde3247c13b5957f682b1e3c6fcae2566079" &&
+              result.overlay_sha256 == "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5" &&
+              hex(result.overlay_sha256) &&
+              hex(result.build_id) && hex(result.layout_sha256),
+          "target manifest source/build/hash identity differs");
   for (const auto& [name, target] : {std::pair{"package_sha256", &result.package_sha256}, std::pair{"activation_sha256", &result.activation_sha256}}) { require(value.at(name).is_array() && value.at(name).size() == 2, "target manifest rank hash count differs"); for (std::size_t i=0;i<2;++i) { target->at(i)=value.at(name).at(i); require(hex(target->at(i)), "target manifest rank hash differs"); } }
   require(result.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" && result.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && result.target_sm == "sm_121" && result.code_arch == "sm_121a" && result.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && result.block_bytes == 19'910'656 && result.workspace_bytes_per_token == 11'149'568 && result.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510" && result.served_model == "deepseek-v4.1-flash", "target manifest identity differs");
   return result;
 }
 PackageFacts package_facts(const fs::path& activation) {
-  std::ifstream stream(activation);
+  std::ifstream stream(activation, std::ios::binary);
   require(static_cast<bool>(stream), "cannot read the V4.1 Activation manifest");
-  const auto manifest = nlohmann::json::parse(stream);
+  const std::string activation_payload((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+  const auto manifest = mirage::detail::parse_strict_json(activation_payload);
   const auto index_path =
       activation.parent_path() / manifest.at("model_package_dir").get<std::string>() /
       "model.index.json";
-  std::ifstream index_stream(index_path);
+  std::ifstream index_stream(index_path, std::ios::binary);
   require(static_cast<bool>(index_stream), "cannot read the V4.1 model index");
-  const auto index = nlohmann::json::parse(index_stream);
-  return {index.contains("artifacts") && !index.at("artifacts").empty(),
-          index.at("totals").at("resident_pack_bytes").get<std::uint64_t>()};
+  const std::string index_payload((std::istreambuf_iterator<char>(index_stream)), std::istreambuf_iterator<char>());
+  const auto index = mirage::detail::parse_strict_json(index_payload);
+  PackageFacts facts{index.contains("artifacts") && !index.at("artifacts").empty(),
+          index.at("totals").at("resident_pack_bytes").get<std::uint64_t>(),
+          mirage::detail::sha256_hex(index_payload), mirage::detail::sha256_hex(activation_payload)};
+  if (index.contains("model_id") && index.at("model_id").is_string()) facts.model_id = index.at("model_id");
+  for (const auto* field : {"revision", "kernel_id", "target_sm", "quantization_id"})
+    if (index.contains(field) && index.at(field).is_string()) {
+      const auto value = index.at(field).get<std::string>();
+      if (std::string_view(field) == "revision") facts.source_revision = value;
+      else if (std::string_view(field) == "kernel_id") facts.kernel_id = value;
+      else if (std::string_view(field) == "target_sm") facts.target_sm = value;
+      else facts.quantization_id = value;
+    }
+  if (index.contains("layout_sha256") && index.at("layout_sha256").is_string()) facts.layout_sha256 = index.at("layout_sha256");
+  if (index.contains("build_identity_sha256") && index.at("build_identity_sha256").is_string()) facts.build_id = index.at("build_identity_sha256");
+  const auto identity_path = index_path.parent_path().parent_path() / "package-identity.json";
+  if (fs::is_regular_file(identity_path)) {
+    std::ifstream identity_stream(identity_path, std::ios::binary);
+    const std::string identity_payload((std::istreambuf_iterator<char>(identity_stream)), std::istreambuf_iterator<char>());
+    const auto identity = mirage::detail::parse_strict_json(identity_payload);
+    if (facts.model_id.empty() && identity.contains("model_id") && identity.at("model_id").is_string()) facts.model_id = identity.at("model_id");
+    if (facts.source_revision.empty() && identity.contains("revision") && identity.at("revision").is_string()) facts.source_revision = identity.at("revision");
+    if (facts.kernel_id.empty() && identity.contains("kernel_id") && identity.at("kernel_id").is_string()) facts.kernel_id = identity.at("kernel_id");
+    if (facts.target_sm.empty() && identity.contains("target_sm") && identity.at("target_sm").is_string()) facts.target_sm = identity.at("target_sm");
+    if (facts.quantization_id.empty() && identity.contains("quantization_id") && identity.at("quantization_id").is_string()) facts.quantization_id = identity.at("quantization_id");
+    if (facts.layout_sha256.empty() && identity.contains("kernel_layout_sha256") && identity.at("kernel_layout_sha256").is_string()) facts.layout_sha256 = identity.at("kernel_layout_sha256");
+    if (facts.build_id.empty() && identity.contains("build_identity_sha256") && identity.at("build_identity_sha256").is_string()) facts.build_id = identity.at("build_identity_sha256");
+  }
+  return facts;
 }
 
 std::vector<std::byte> pread_all(int fd, std::uint64_t offset, std::uint64_t bytes,
@@ -347,7 +383,8 @@ const model::BoundModelArtifact& find_artifact(std::span<const model::BoundModel
 
 // The two Engram row stores of rank 0 (P1: both tables on the Head).
 void bind_engram_tables(std::span<const model::BoundModelArtifact> artifacts,
-                        native::ActivationInput& activation) {
+                        native::ActivationInput& activation, std::string_view expected_model,
+                        std::string_view expected_revision) {
   require(artifacts.size() == 4, "V4.1 rank 0 requires two Engram descriptors/shards");
   for (std::size_t index = 0; index < table_rows.size(); ++index) {
     const auto prefix = "engram.layer" + std::to_string(table_layers[index]) + ".rows.";
@@ -365,8 +402,8 @@ void bind_engram_tables(std::span<const model::BoundModelArtifact> artifacts,
     require(document.is_object() && document.size() == 6 &&
                 document.at("schema_version") == 1 &&
                 document.at("kind") == "deepseek-v41-engram-shard-store" &&
-                document.at("model_id") == model_id &&
-                document.at("revision") == "dba1be0a40aa45a94ad051997016db3960a90277" &&
+                document.at("model_id") == expected_model &&
+                document.at("revision") == expected_revision &&
                 document.at("source_layout_sha256") ==
                     "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b" &&
                 table.is_object() && table.size() == 6 && table.at("table_index") == index &&
@@ -935,6 +972,7 @@ struct Rank final {
   std::unique_ptr<RouteLog> route_log;
   std::shared_ptr<OwnerStore> store;
   std::unique_ptr<model::ModelRuntime> runtime;
+  std::optional<TargetManifestV1> target_manifest;
 
   // Releases the runtime (and its pool) after the Engram row service lost its
   // pressure target.
@@ -948,11 +986,16 @@ struct Rank final {
 std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest,
                                     std::shared_ptr<Context> context,
                                     const Collectives& collectives, bool serving = false) {
+  std::optional<TargetManifestV1> target_manifest;
   if (const char* target = std::getenv("MIRAGE_TARGET_MANIFEST"); target != nullptr && *target != '\0')
-    static_cast<void>(read_target_manifest(target));
+    target_manifest = read_target_manifest(target);
+  else if (prefill::expert_backend_from_environment(std::getenv("MIRAGE_V41_EXPERT_BACKEND")) ==
+           mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1)
+    throw std::runtime_error("NVFP4 requires a validated MIRAGE_TARGET_MANIFEST");
   const auto bank_config = serving ? prefill::resident_config(manifest) : model::ConversationStateConfig{};
   auto result = std::make_unique<Rank>();
   result->rank = rank;
+  result->target_manifest = target_manifest;
   result->context = context;
   result->platform =
       std::make_shared<gpu::CudaExecutionPlatform>(gpu::make_cuda_runtime_api());
@@ -971,6 +1014,15 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
   result->registry.register_routed_expert_plugin(native::nvfp4_routed_plugin(), result->activation);
   const auto facts = package_facts(manifest);
+  if (target_manifest) {
+    const auto& target = *target_manifest;
+    require(facts.model_id == target.model_id && facts.source_revision == target.source_revision && facts.kernel_id == target.kernel_id &&
+                facts.target_sm == target.target_sm && facts.quantization_id == target.quantization_id &&
+                facts.layout_sha256 == target.layout_sha256 && facts.build_id == target.build_id &&
+                facts.package_sha256 == target.package_sha256.at(rank) &&
+                facts.activation_sha256 == target.activation_sha256.at(rank),
+            "NVFP4 package or activation provenance differs from TargetManifestV1");
+  }
   auto* raw = result.get();
   const model::ExpertStoreFactory factory{
       OwnerStore::additional_allocation_reserve,
@@ -992,7 +1044,9 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
       rank == 0 ? engram_row_cache_bytes : 0,
       [raw, &hash](std::span<const model::BoundModelArtifact> artifacts) {
         if (raw->rank != 0) return;
-        bind_engram_tables(artifacts, *raw->activation);
+        const auto expected_model = raw->target_manifest ? std::string_view(raw->target_manifest->model_id) : std::string_view(model_id);
+        const auto expected_revision = raw->target_manifest ? std::string_view(raw->target_manifest->source_revision) : std::string_view("dba1be0a40aa45a94ad051997016db3960a90277");
+        bind_engram_tables(artifacts, *raw->activation, expected_model, expected_revision);
         raw->activation->engram_rows =
             open_engram_rows(raw->activation->engram_tables, *hash, &raw->pressure_pool);
       }};
@@ -1883,8 +1937,19 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       begin_stats = [&](std::string_view) { stats->begin(replica); };
       end_stats = [&](std::string_view id) { return stats->end(replica, id); };
     } else std::cerr << "V4.1 resident diagnostics=aggregate request_stats=off" << std::endl;
+    std::optional<model_service::SessionBackendInfo::Provenance> provenance;
+    std::string ready_model = model_id;
+    if (rank.target_manifest) {
+      const auto& p = *rank.target_manifest;
+      ready_model = p.model_id;
+      provenance = model_service::SessionBackendInfo::Provenance{
+          1, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id, p.target_sm,
+          p.code_arch, p.overlay_sha256, p.quantization_id, p.package_sha256, p.build_id,
+          p.activation_sha256, p.block_bytes, p.workspace_bytes_per_token, p.layout_sha256,
+          p.served_model};
+    }
     const auto steps = tp2::serve_leader(
-        replica, model_id, vocab,
+        replica, ready_model, vocab,
         [&replica, &prefill, &speculation](std::ostream& log, const std::vector<std::uint64_t>& positions) {
           log << "V4.1 session service ready: max_positions=" << positions.front()
               << " slots=" << positions.size() << " vocab=" << vocab << " ced=" << prefill.ced()
@@ -1897,7 +1962,8 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
           log << std::endl;
         },
         std::cin, std::cout, std::cerr, guard, begin_stats, end_stats, speculation,
-        cursor_stdio ? (joint_limit ? tp2::SessionStdioMode::cursor_v4 : tp2::SessionStdioMode::cursor_v3) : tp2::SessionStdioMode::serial_v2);
+        cursor_stdio ? (joint_limit ? tp2::SessionStdioMode::cursor_v4 : tp2::SessionStdioMode::cursor_v3) : tp2::SessionStdioMode::serial_v2,
+        std::move(provenance));
     replica.close();
     if (metrics) metrics->close();
     if (replica.verifies())

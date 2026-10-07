@@ -665,18 +665,32 @@ void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
   Json slots = Json::array();
   for (const auto positions : info.slot_positions)
     slots.push_back(Json{{"max_positions", positions}});
-  write(Json{{"schema_version", 2},
-             {"event", "backend_ready"},
-             {"model", info.model_id},
-             {"vocab_size", info.vocab_size},
-             {"slots", slots},
-             {"rollback", info.exact_rollback ? "exact" : "recompute"},
-             {"prefill_chunk", info.prefill_chunk},
-             {"sampling", engine.supports_sampling()},
-             // The engine forwards generate.rollback_points to the slots.
-             {"rollback_points", true},
-             // generate.fork_from starts a slot from another slot's state.
-             {"fork", engine.supports_fork()}});
+  auto ready = Json{{"schema_version", 2},
+                    {"event", "backend_ready"},
+                    {"model", info.model_id},
+                    {"vocab_size", info.vocab_size},
+                    {"slots", slots},
+                    {"rollback", info.exact_rollback ? "exact" : "recompute"},
+                    {"prefill_chunk", info.prefill_chunk},
+                    {"sampling", engine.supports_sampling()},
+                    // The engine forwards generate.rollback_points to the slots.
+                    {"rollback_points", true},
+                    // generate.fork_from starts a slot from another slot's state.
+                    {"fork", engine.supports_fork()}};
+  if (info.provenance) {
+    const auto& p = *info.provenance;
+    ready["provenance"] = Json{{"schema_version", p.schema_version}, {"kind", p.kind},
+                                {"model_id", p.model_id}, {"source_revision", p.source_revision},
+                                {"kernel_id", p.kernel_id}, {"target_sm", p.target_sm},
+                                {"code_arch", p.code_arch}, {"overlay_sha256", p.overlay_sha256},
+                                {"quantization_id", p.quantization_id},
+                                {"package_sha256", p.package_sha256}, {"build_id", p.build_id},
+                                {"activation_sha256", p.activation_sha256},
+                                {"block_bytes", p.block_bytes},
+                                {"workspace_bytes_per_token", p.workspace_bytes_per_token},
+                                {"layout_sha256", p.layout_sha256}, {"served_model", p.served_model}};
+  }
+  write(ready);
 
   auto shared = std::make_shared<Shared>();
   std::thread reader([shared, &input] { read_requests(shared, input); });

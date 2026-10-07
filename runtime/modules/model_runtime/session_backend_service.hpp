@@ -20,6 +20,7 @@
 #include "joint_decode.hpp"
 
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -295,6 +296,16 @@ struct SessionBackendInfo final {
   // Ordered replicas cannot recover from a protocol/model failure locally.
   // Non-mutating RequestRejected admission refusals remain request errors.
   bool fatal_model_errors{false};
+  // Optional immutable target identity.  Native target backends populate this
+  // for the readiness contract; legacy backends leave it empty.
+  struct Provenance final {
+    std::uint32_t schema_version{};
+    std::string kind, model_id, source_revision, kernel_id, target_sm, code_arch;
+    std::string overlay_sha256, quantization_id, build_id, layout_sha256, served_model;
+    std::array<std::string, 2> package_sha256{}, activation_sha256{};
+    std::uint64_t block_bytes{}, workspace_bytes_per_token{};
+  };
+  std::optional<Provenance> provenance;
 };
 
 // Serve protocol v2 on `input`/`output`. Requests run strictly in order on
