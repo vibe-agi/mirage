@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "cutlass": {
+    "revision": "0b55a2f691d69981583568fd9eb69687b1f0de8a",
+    "archive_sha256": "9e205e91f7faa0add2e68dad52dbc9932a6520fb01b033c7971d5b0267983d72",
+    "license_sha256": "ad1513ca983da737a6843364ad19e8424a56d860736c2da773b8c5be527e1475"
+  },
+  "sglang": {
+    "revision": "da64c5cbb8cf6bfd39be19da43573fdfd484c43a",
+    "flashinfer_dependency": "0.6.18"
+  },
+  "flashinfer": {
+    "revision": "69ff11fc4954396d98326656dc85debd2223f637",
+    "tag": "v0.6.18"
+  },
+  "reference_source_sha256": {
+    "pyproject.toml": "79a8240d85e310935bb64995290efeeb1e69c1f61f466b19882c08ac544482be",
+    "fp4_utils.py": "b62ee00fe3b56ae276ddb4ee9ace522f7f95e0351ddf8ecb9f04080d7579fe5d",
+    "quantTypeUtils.cuh": "934769844528311575c27589bb68a53a0c345d447444b6a6cfd02e6e958ae0d4",
+    "quantization_utils.cuh": "c2a860da4407f70c281c84981db796ec111520d141a3753d77fe66c6c11f3928",
+    "nvfp4_gemm_swiglu_nvfp4_quant.py": "aa8129b1cf1489d988f45658a730e9f593d20eec6d7e8e2df936efcd28658fea",
+    "quantization.cuh": "1b0824b17ad2d5e31ccfc5b0558969a43ccb5f797718c3429ba71e250ce59bd9",
+    "modelopt_quant.py": "c46e0e008368998071408062b9650943f95334a398cad7b49fe602fe79c57c1b",
+    "quantization.cu": "dbc1ac4944d8ecd11083c9304bc2afc4ff43d3477d7a348369522aa44417b814"
+  },
+  "cuda": "13.0",
+  "baseline_source_commit": "b22664b44b4f68f88bc09ebb73859c31eabbb997",
+  "rounding_contract": "explicit FP32 RN division; differs from FlashInfer approximate reciprocal near boundaries; same dequant scale direction"
+}

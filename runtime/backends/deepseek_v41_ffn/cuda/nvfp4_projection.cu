@@ -1,0 +1,124 @@
+#include "nvfp4_projection.cuh"
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#include "cute/tensor.hpp"
+#include "cutlass/gemm/collective/collective_builder.hpp"
+#include "cutlass/epilogue/collective/collective_builder.hpp"
+#include "cutlass/gemm/device/gemm_universal_adapter.h"
+#include "cutlass/gemm/kernel/gemm_universal.hpp"
+#include "cutlass/util/packed_stride.hpp"
+namespace mirage::backends::deepseek_v41_ffn {
+namespace {
+using namespace cute;
+using E=cutlass::nv_float4_t<cutlass::float_e2m1_t>;
+using Tile=Shape<_128,_128,_128>;
+using Cluster=Shape<_1,_1,_1>;
+using Epilogue=typename cutlass::epilogue::collective::CollectiveBuilder<
+ cutlass::arch::Sm120,cutlass::arch::OpClassBlockScaledTensorOp,Tile,Cluster,
+ cutlass::epilogue::collective::EpilogueTileAuto,float,float,
+ float,cutlass::layout::RowMajor,4,float,cutlass::layout::RowMajor,4,
+ cutlass::epilogue::collective::EpilogueScheduleAuto>::CollectiveOp;
+using Mainloop=typename cutlass::gemm::collective::CollectiveBuilder<
+ cutlass::arch::Sm120,cutlass::arch::OpClassBlockScaledTensorOp,
+ E,cutlass::layout::RowMajor,32,E,cutlass::layout::ColumnMajor,32,float,Tile,Cluster,
+ cutlass::gemm::collective::StageCountAutoCarveout<sizeof(typename Epilogue::SharedStorage)>,
+ cutlass::gemm::collective::KernelScheduleAuto>::CollectiveOp;
+using Kernel=cutlass::gemm::kernel::GemmUniversal<Shape<int,int,int,int>,Mainloop,Epilogue,void>;
+using Gemm=cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
+using Config=typename Mainloop::Sm1xxBlkScaledConfig;
+auto layout(int rows,int k) {return Config::tile_atom_to_shape_SFA(make_shape(rows,128,k,1));}
+bool valid(int m,int n,int k) {return m>=1 && m<=512 && n>0 && n<=5120 && n%128==0 && k>0 && k<=5120 && k%128==0;}
+size_t align256(size_t n){return (n+255)&~size_t(255);}
+int padded(int m){return (m+127)/128*128;}
+struct Space {size_t a,s,d,error,gemm,total;};
+Gemm::Arguments arguments(int m,int n,int k,void* a,void* sa,const void* b,const void* sb,void* d) {
+ return {cutlass::gemm::GemmUniversalMode::kGemm,{m,n,k,1},
+  {static_cast<E::DataType*>(a),cutlass::make_cute_packed_stride(typename Kernel::StrideA{},{m,k,1}),
+   static_cast<const E::DataType*>(b),cutlass::make_cute_packed_stride(typename Kernel::StrideB{},{n,k,1}),
+   static_cast<E::ScaleFactorType*>(sa),layout(m,k),static_cast<const E::ScaleFactorType*>(sb),layout(n,k)},
+  {{1.f,0.f},static_cast<float*>(d),cutlass::make_cute_packed_stride(typename Kernel::StrideC{},{m,n,1}),
+   static_cast<float*>(d),cutlass::make_cute_packed_stride(typename Kernel::StrideD{},{m,n,1})}};
+}
+Space space(int rows,int n,int k){
+ int m=padded(rows);Space s{};
+ s.s=align256(size_t(m)*k/2);s.d=s.s+align256(nvfp4_scale_bytes(m,k));
+ s.error=s.d+align256(size_t(m)*n*sizeof(float));s.gemm=s.error+256;
+ s.total=s.gemm+align256(Gemm::get_workspace_size(arguments(m,n,k,nullptr,nullptr,nullptr,nullptr,nullptr)));
+ return s;
+}
+__global__ void quantize(const __nv_bfloat16* in,int rows,int k,const float* global,
+ unsigned char* codes,unsigned char* scales,int* error,typename Mainloop::LayoutSFA sf) {
+ int block=blockIdx.x*blockDim.x+threadIdx.x;
+ if(block>=rows*(k/16))return;
+ float a[16],maximum=0.f;bool bad=!isfinite(*global)||*global<=0.f;
+ for(int i=0;i<16;++i){a[i]=__bfloat162float(in[block*16+i]);bad|=!isfinite(a[i]);maximum=fmaxf(maximum,fabsf(a[i]));}
+ if(bad){atomicExch(error,1);maximum=0.f;}
+ float scale=bad?0.f:fminf(448.f,__fdiv_rn(__fdiv_rn(maximum,6.f),*global));
+ __nv_fp8_e4m3 s(scale);float decode=static_cast<float>(s);
+ scales[sf(make_coord(block/(k/16),(block%(k/16))*16,0))]=s.__x;
+ float encode=decode>0.f?__fdiv_rn(1.f,__fmul_rn(decode,*global)):0.f;
+ for(int i=0;i<8;++i){
+  float2 v=make_float2(bad?0.f:__fmul_rn(a[2*i],encode),bad?0.f:__fmul_rn(a[2*i+1],encode));
+  codes[block*8+i]=__nv_cvt_float2_to_fp4x2(v,__NV_E2M1,cudaRoundNearest);
+ }
+}
+// Small-M native CUTLASS atom. Same ascending K64 traversal as the collective.
+// Operand lane/value mappings come directly from MMA_Traits<SM120_16x8x64_TN_VS>.
+__device__ size_t scale_at(int row,int group,int k){return (row/128)*(k/64)*512+(group/4)*512+(row%32)*16+((row%128)/32)*4+group%4;}
+__global__ void __launch_bounds__(128) small_mma(const unsigned char* a,const unsigned char* sa,Nvfp4ProjectionView w,
+ int rows,__nv_bfloat16* out,const int* error){
+ int lane=threadIdx.x%32,warp=threadIdx.x/32,quad=lane%4,group=lane/4;
+ int col=(blockIdx.x*4+warp)*8;
+ if(col>=w.n)return;
+ const auto* b=static_cast<const unsigned char*>(w.weight);
+ const auto* sb=static_cast<const unsigned char*>(w.block_scale);
+ float d0=0,d1=0,d2=0,d3=0;
+ using Atom=cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t,cutlass::float_e2m1_t,float,cutlass::float_ue4m3_t,16>;
+ #pragma unroll 4
+ for(int kb=0;kb<w.k;kb+=64){
+  unsigned a0=group<rows?*reinterpret_cast<const unsigned*>(a+group*(w.k/2)+kb/2+quad*4):0;
+  unsigned a1=group+8<rows?*reinterpret_cast<const unsigned*>(a+(group+8)*(w.k/2)+kb/2+quad*4):0;
+  unsigned a2=group<rows?*reinterpret_cast<const unsigned*>(a+group*(w.k/2)+kb/2+quad*4+16):0;
+  unsigned a3=group+8<rows?*reinterpret_cast<const unsigned*>(a+(group+8)*(w.k/2)+kb/2+quad*4+16):0;
+  unsigned b0=*reinterpret_cast<const unsigned*>(b+(col+group)*(w.k/2)+kb/2+quad*4);
+  unsigned b1=*reinterpret_cast<const unsigned*>(b+(col+group)*(w.k/2)+kb/2+quad*4+16);
+  int sr=group+(lane%2)*8;
+  unsigned sfa=sr<rows?*reinterpret_cast<const unsigned*>(sa+scale_at(sr,kb/16,w.k)):0;
+  unsigned sfb=*reinterpret_cast<const unsigned*>(sb+scale_at(col+group,kb/16,w.k));
+  Atom::fma(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1,d0,d1,d2,d3,sfa,sfb);
+ }
+ float alpha=__fmul_rn(*w.weight_scale_2,*w.input_scale);
+ bool bad=*error||!isfinite(alpha)||*w.weight_scale_2<=0.f;
+ if(group<rows){out[group*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d0,alpha));out[group*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d1,alpha));}
+ if(group+8<rows){out[(group+8)*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d2,alpha));out[(group+8)*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d3,alpha));}
+}
+__global__ void finish(const float* in,__nv_bfloat16* out,int count,const float* w,const float* a,const int* error){
+ int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i<count){float alpha=__fmul_rn(*w,*a);out[i]=__float2bfloat16_rn((*error||!isfinite(alpha)||*w<=0.f)?nanf(""):__fmul_rn(in[i],alpha));}
+}
+}
+std::size_t nvfp4_scale_bytes(int rows,int k){return cute::size(cute::filter_zeros(layout(rows,k)));}
+std::size_t nvfp4_scale_offset(int row,int group,int rows,int k){return layout(rows,k)(cute::make_coord(row,group*16,0));}
+std::size_t nvfp4_projection_workspace_bytes(int rows,int n,int k){return valid(rows,n,k)?space(rows,n,k).total:0;}
+cudaError_t nvfp4_quantize(const __nv_bfloat16* in,int rows,int k,const float* global,void* a,void* s,int* error,cudaStream_t stream){
+ if(!in||!global||!a||!s||!error||rows<1||k<1||k%128)return cudaErrorInvalidValue;
+ quantize<<<(rows*(k/16)+127)/128,128,0,stream>>>(in,rows,k,global,(unsigned char*)a,(unsigned char*)s,error,layout(padded(rows),k));
+ return cudaGetLastError();
+}
+cudaError_t nvfp4_project(const __nv_bfloat16* input,int rows,Nvfp4ProjectionView w,__nv_bfloat16* output,void* workspace,size_t bytes,cudaStream_t stream){
+ if(!valid(rows,w.n,w.k)||!input||!output||!workspace||!w.weight||!w.block_scale||!w.weight_scale_2||!w.input_scale||reinterpret_cast<uintptr_t>(workspace)%256)return cudaErrorInvalidValue;
+ auto s=space(rows,w.n,w.k);if(bytes<s.total)return cudaErrorInvalidValue;
+ auto* base=static_cast<unsigned char*>(workspace);
+ auto result=cudaSuccess;
+ if(rows>16){result=cudaMemsetAsync(base,0,s.d,stream);if(result!=cudaSuccess)return result;}
+ result=cudaMemsetAsync(base+s.error,0,sizeof(int),stream);if(result!=cudaSuccess)return result;
+ result=nvfp4_quantize(input,rows,w.k,w.input_scale,base,base+s.s,(int*)(base+s.error),stream);if(result!=cudaSuccess)return result;
+ if(rows<=16){small_mma<<<(w.n+31)/32,128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));return cudaGetLastError();}
+ Gemm gemm;auto args=arguments(padded(rows),w.n,w.k,base,base+s.s,w.weight,w.block_scale,base+s.d);
+ if(gemm.can_implement(args)!=cutlass::Status::kSuccess)return cudaErrorNotSupported;
+ if(gemm.initialize(args,base+s.gemm,stream)!=cutlass::Status::kSuccess)return cudaErrorUnknown;
+ if(gemm.run(stream)!=cutlass::Status::kSuccess)return cudaErrorUnknown;
+ finish<<<(rows*w.n+255)/256,256,0,stream>>>((float*)(base+s.d),output,rows*w.n,w.weight_scale_2,w.input_scale,(int*)(base+s.error));
+ return cudaGetLastError();
+}
+}
