@@ -10,7 +10,8 @@ import tempfile
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from mirage.adapters.deepseek_v41_nvfp4 import MODEL_ID, REVISION, SHARD_HEADERS_SHA256
+from mirage.adapters.deepseek_v41_nvfp4 import (MODEL_ID, REVISION, SHARD_HEADERS_SHA256,
+    CONFIG_CANONICAL_SHA256, QUANTIZATION_METADATA_SHA256)
 from mirage.errors import MirageError
 
 DEFAULT_ENDPOINT = "https://hf-mirror.com"
@@ -53,6 +54,14 @@ def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT) -> di
     if revision != REVISION:
         raise MirageError("NVFP4 acquisition requires the pinned revision")
     output = output.expanduser().resolve(); output.mkdir(parents=True, exist_ok=True)
+    gate_path = output / "task2-gate.json"
+    if not gate_path.is_file():
+        raise MirageError("recorded Task 2 gate is required before full acquisition")
+    try: gate = json.loads(gate_path.read_bytes())
+    except (OSError, json.JSONDecodeError) as exc: raise MirageError("invalid Task 2 gate") from exc
+    if (gate.get("qualified") is not True or gate.get("hardware_runtime_sm") != "sm_121"
+            or gate.get("shard_headers_sha256") != SHARD_HEADERS_SHA256):
+        raise MirageError("Task 2 gate does not authorize native acquisition")
     prior_path = output / "acquisition.json"
     prior = None
     if prior_path.exists():
@@ -72,6 +81,8 @@ def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT) -> di
         target = output / name
         url = f"{endpoint}/{MODEL_ID}/resolve/{revision}/{name}"
         partial = target.with_name(target.name + ".partial")
+        if target.exists() and prior is None:
+            raise MirageError(f"refusing unverified pre-existing source file: {name}")
         if target.exists():
             downloaded.append({"path": name, "bytes": target.stat().st_size, "sha256": _sha(target), "resumed": False})
             continue
@@ -80,13 +91,25 @@ def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT) -> di
         if start: request.add_header("Range", f"bytes={start}-")
         try:
             with urlopen(request, timeout=120) as response, partial.open("ab") as stream:
-                if start and getattr(response, "status", 200) not in (200, 206):
+                if start and getattr(response, "status", 200) != 206:
                     raise MirageError(f"unexpected resume response for {name}")
+                if start and response.headers.get("Content-Range", "").split(" ", 1)[-1].split("-", 1)[0] != str(start):
+                    raise MirageError(f"resume Content-Range differs for {name}")
                 shutil.copyfileobj(response, stream, length=8 * 1024 * 1024); stream.flush(); os.fsync(stream.fileno())
         except Exception as exc:
             raise MirageError(f"NVFP4 acquisition interrupted at {name}; rerun to resume") from exc
         os.replace(partial, target)
         downloaded.append({"path": name, "bytes": target.stat().st_size, "sha256": _sha(target), "resumed": bool(start)})
+    try:
+        config = json.loads((output / "config.json").read_bytes())
+        quant = json.loads((output / "hf_quant_config.json").read_bytes())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MirageError("downloaded source metadata is invalid") from exc
+    canonical = lambda x: json.dumps(x, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    if hashlib.sha256(canonical(config)).hexdigest() != CONFIG_CANONICAL_SHA256:
+        raise MirageError("downloaded config does not match pinned source")
+    if hashlib.sha256(canonical(quant)).hexdigest() != QUANTIZATION_METADATA_SHA256:
+        raise MirageError("downloaded quantization metadata does not match pinned source")
     receipt = {"schema_version": 1, "kind": "deepseek-v41-nvfp4-source-acquisition",
                "model_id": MODEL_ID, "revision": revision, "endpoint": endpoint,
                "files": downloaded, "disk": required_disk_bytes(sum(int(x["bytes"]) for x in downloaded))}

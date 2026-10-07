@@ -29,3 +29,18 @@ The package CLI is intentionally fail-closed until a complete audited source
 receipt is present; it does not fabricate expert blocks from metadata.  Native
 GPU qualification remains gated by the Task 2 evidence and the measured small
 M regression is unchanged.
+
+## Round 1 hardening
+
+The compiler now emits scalar operands as one-element tensor views accepted by
+the generic publication validator. Layout loading requires the signed Task 2
+view and memory contract and exposes its loaded alignment, slot, scratch, and
+view facts. Acquisition requires the recorded Task 2 gate, pinned metadata
+identity, complete 48-shard inventory, immutable existing files, and strict
+HTTP range continuation. Build publication rejects incomplete or fabricated
+source receipts and refuses to create a metadata-only runtime package without
+the audited rank plan and physical manifest.
+
+Focused validation after hardening: `tests/test_deepseek_v41_nvfp4_package.py`
+and `tests/test_deepseek_v41_rank_package.py` passed (20 passed, 1 skipped, 99
+subtests). Full acquisition and CUDA execution remain intentionally unrun.

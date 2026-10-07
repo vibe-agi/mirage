@@ -31,13 +31,27 @@ def build_package(source: Path, layout: Path, rank: int, output: Path) -> dict[s
     except (OSError, json.JSONDecodeError) as exc: raise MirageError("invalid source acquisition receipt") from exc
     if receipt.get("model_id") != MODEL_ID or receipt.get("revision") != REVISION:
         raise MirageError("source identity is not the pinned NVIDIA snapshot")
+    gate = source / "task2-gate.json"
+    if not gate.is_file(): raise MirageError("recorded Task 2 gate is missing")
+    try: gate_value = json.loads(gate.read_bytes())
+    except (OSError, json.JSONDecodeError) as exc: raise MirageError("invalid Task 2 gate") from exc
+    if gate_value.get("qualified") is not True: raise MirageError("Task 2 gate does not authorize publication")
     files = receipt.get("files")
     if not isinstance(files, list) or not files: raise MirageError("source receipt has no verified files")
+    expected = {"config.json", "hf_quant_config.json", "model.safetensors.index.json"} | {
+        f"model-{i:05d}-of-00048.safetensors" for i in range(1, 49)}
+    if {item.get("path") for item in files if isinstance(item, dict)} != expected:
+        raise MirageError("source receipt does not contain the complete pinned file set")
     for item in files:
         if not isinstance(item, dict): raise MirageError("source receipt file entry is malformed")
         path = source / str(item.get("path", ""))
         if not path.is_file() or path.stat().st_size != item.get("bytes") or _sha(path) != item.get("sha256"):
             raise MirageError(f"source mutation or partial download: {path.name}")
+    # A runtime package cannot be produced from metadata alone.  The full
+    # audited build inputs are deliberately required before creating a stage.
+    for required in ("rank-plan.json", "physical-manifest.json"):
+        if not (source / required).is_file():
+            raise MirageError(f"complete build input is missing: {required}")
     if output.exists(): raise MirageError("refusing to overwrite an existing package")
     parent = output.parent; parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=parent))

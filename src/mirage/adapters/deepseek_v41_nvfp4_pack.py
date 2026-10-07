@@ -63,25 +63,19 @@ class Nvfp4KernelLayout:
 
     @property
     def alignment(self) -> int:
-        return 4096
+        return int(self.raw["alignment"])
 
     @property
     def slot_bytes(self) -> int:
-        return MIN_SLOT_BYTES
+        return int(self.raw["slot_bytes"])
 
     @property
     def scratch_bytes(self) -> int:
-        return 52_480
+        return int(self.raw["scratch_bytes"])
 
     @property
     def views(self) -> dict[str, dict[str, object]]:
-        return {
-            "weight": {"dtype": "NVFP4_PACKED", "element_bytes": 1, "strides": [1]},
-            "block_scale": {"dtype": "U8", "element_bytes": 1, "group_size": 16,
-                            "scale_offset": self.scale_offset},
-            "weight_scale_2": {"dtype": "F32", "shape": []},
-            "input_scale": {"dtype": "F32", "shape": []},
-        }
+        return dict(self.raw["views"])
 
     def scale_bytes(self, rows: int, columns: int) -> int:
         if rows <= 0 or columns <= 0:
@@ -106,8 +100,12 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
         "mma_tile", "m_padding", "workspace_alignment", "small_rows_max",
         "weight_repack_on_launch", "allocation_on_launch",
     }
-    if not required <= set(value):
+    if not required <= set(value) or "layout_sha256" not in value:
         raise MirageError("NVFP4 kernel layout fields are incomplete")
+    if not isinstance(value.get("views"), dict) or not isinstance(value.get("alignment"), int):
+        raise MirageError("NVFP4 kernel layout view contract is missing")
+    if not isinstance(value.get("slot_bytes"), int) or not isinstance(value.get("scratch_bytes"), int):
+        raise MirageError("NVFP4 kernel layout memory facts are missing")
     checks = {
         "schema_version": 1, "code_arch": CODE_ARCH,
         "hardware_compute_capability": "12.1", "layout_id": "mirage.nvfp4.cutlass.sm121.v1",
@@ -121,7 +119,7 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
     for key, expected in checks.items():
         if value.get(key) != expected:
             raise MirageError(f"NVFP4 kernel layout {key} is unsupported")
-    if (not isinstance(value["layout_sha256"], str) if "layout_sha256" in value else False):
+    if not isinstance(value["layout_sha256"], str):
         raise MirageError("NVFP4 layout hash is malformed")
     digest_value = dict(value)
     supplied = digest_value.pop("layout_sha256", None)
@@ -131,7 +129,7 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
     return Nvfp4KernelLayout(
         1, CODE_ARCH, "12.1", checks["layout_id"], checks["cutlass_revision"],
         checks["scale_offset"], 128, 4, (128, 128, 128), 128, 256, 16,
-        False, False, digest, dict(value, layout_sha256=digest),
+        False, False, digest, dict(value),
     )
 
 
@@ -205,7 +203,7 @@ class DeepseekV41Nvfp4ExpertBlockCompiler:
             else:
                 expected = 4
                 raw = _scalar(raw, tensor.name)
-                dtype, shape, strides, view_role = "F32", (), (), f"{projection}_{kind}"
+                dtype, shape, strides, view_role = "F32", (1,), (1,), f"{projection}_{kind}"
             if len(raw) != expected:
                 raise MirageError(f"NVFP4 operand size differs: {tensor.name}")
             offset = len(payload); payload.extend(raw)
