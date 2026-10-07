@@ -472,9 +472,40 @@ void responses() {
           "invalid owner accepted");
 }
 
+void identity_round_trip() {
+  std::array<std::byte, identity_bytes> encoded{};
+  require(encode_identity(nvfp4_identity, encoded) == identity_bytes,
+          "NVFP4 route identity encoded");
+  RouteWireIdentity decoded{};
+  require(decode_identity(encoded, decoded) && decoded == nvfp4_identity,
+          "NVFP4 route identity decoded");
+  encoded[3] = std::byte{0};
+  require(!decode_identity(encoded, decoded),
+          "route identity schema downgrade accepted");
+  auto bad = nvfp4_identity;
+  bad.layout_sha256[0] = std::byte{0};
+  require(!validate_identity(bad), "route identity digest mismatch accepted");
+
+  const std::array<Route, 1> routes{{{0, 192, 0}}};
+  std::array<std::byte, partial_bytes> partial{};
+  std::array<std::byte, metric_bytes + 8 + partial_bytes> body{};
+  const OwnerMetrics metrics{1, nvfp4_identity.block_bytes, 0, 0, 0};
+  const auto bytes = encode_result(routes, 1, metrics, partial, body,
+                                   nvfp4_identity);
+  require(bytes == body.size(), "NVFP4 metrics result encoded");
+  ResultView result{};
+  require(decode_result(std::span(body), 1, routes, result, nvfp4_identity) &&
+              result.metrics == metrics,
+          "NVFP4 metrics result decoded");
+}
+
 }  // namespace
 
 int main() {
+  require(validate_identity(legacy_identity), "legacy identity rejected");
+  require(validate_identity(nvfp4_identity), "NVFP4 identity rejected");
+  require(validate_metrics(OwnerMetrics{1, 19'910'656, 0, 0, 0}, 1,
+                           nvfp4_identity), "NVFP4 metric geometry rejected");
   known_bytes();
   round_trip(1);
   round_trip(2);
@@ -484,5 +515,6 @@ int main() {
   malformed();
   aliases();
   responses();
+  identity_round_trip();
   std::puts("DeepSeek V4.1 route wire: BE metadata, opaque tensors, C1/C2/C16, no-work, bounds/alias/identity PASS");
 }

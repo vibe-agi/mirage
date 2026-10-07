@@ -51,6 +51,9 @@ constexpr std::size_t staging_bytes =
 constexpr std::size_t idle_slot = std::numeric_limits<std::size_t>::max();
 constexpr char model_id[] = "deepseek-ai/DeepSeek-V4.1-Flash";
 constexpr char revision[] = "dba1be0a40aa45a94ad051997016db3960a90277";
+constexpr char nvfp4_model_id[] = "nvidia/DeepSeek-V4.1-Flash-NVFP4";
+constexpr char nvfp4_revision[] =
+    "3431dde3247c13b5957f682b1e3c6fcae2566079";
 constexpr char deployment_kind[] = "deepseek-v41-dual-node-v1";
 constexpr char kernel_id[] = "deepseek_v41.fp4_routed_expert.v1";
 constexpr char target_sm[] = "sm_121";
@@ -155,6 +158,7 @@ struct Configuration final {
   std::uint32_t positions{};
   std::uint32_t sessions{};
   std::uint32_t timeout_ms{};
+  bool nvfp4_target{};
 
   explicit Configuration(const std::filesystem::path& path) {
     const auto raw = t::read_regular_file(path, 1024 * 1024);
@@ -165,10 +169,15 @@ struct Configuration final {
                   "connection", "key_sha256", "owners", "domains",
                   "positions", "sessions", "timeout_ms"});
     require(integer(document.at("schema_version"), 1, 1) == 1 &&
-                document.at("kind") == deployment_kind &&
-                document.at("model_id") == model_id &&
-                document.at("revision") == revision,
+                document.at("kind") == deployment_kind,
             "DeepSeek deployment model identity differs");
+    const bool legacy_target = document.at("model_id") == model_id &&
+                               document.at("revision") == revision;
+    const bool nv_target = document.at("model_id") == nvfp4_model_id &&
+                           document.at("revision") == nvfp4_revision;
+    require(legacy_target || nv_target,
+            "DeepSeek deployment model identity differs");
+    nvfp4_target = nv_target;
     connection = t::parse_digest(document.at("connection").get<std::string>());
     key_sha = t::parse_digest(document.at("key_sha256").get<std::string>());
     positions = static_cast<std::uint32_t>(
@@ -321,10 +330,8 @@ struct Totals final {
   std::uint64_t routes{};
 
   void add(const OwnerMetrics& value, const std::size_t route_count,
-           const std::size_t unique) {
-    require(value.filesystem_reads + value.hit_experts == unique &&
-                value.filesystem_bytes ==
-                    value.filesystem_reads * expert_block_bytes,
+           const std::size_t unique, const RouteWireIdentity& identity) {
+    require(validate_metrics(value, unique, identity),
             "DeepSeek Owner unique fault/hit metrics differ");
     const auto accumulate = [](std::uint64_t& target,
                                const std::uint64_t delta) {
@@ -402,6 +409,7 @@ struct ClusterStore::Impl final {
   std::array<Routes, 2> routes{};
   std::array<std::size_t, 2> unique{};
   std::array<Totals, 2> totals{};
+  RouteWireIdentity wire_identity{legacy_identity};
   std::vector<std::pair<const ResidentNodeDescriptorV1*, std::uint32_t>>
       admitted;
   std::shared_ptr<const void> add_context_owner;
@@ -473,6 +481,9 @@ struct ClusterStore::Impl final {
     owner = std::make_unique<OwnerExecutor>(std::move(pool), config.layers(), 0);
     validate_owner_contract(owner->contract());
     native_nvfp4 = owner->contract().kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
+    require(config.nvfp4_target == native_nvfp4,
+            "DeepSeek deployment and owner target identity differ");
+    wire_identity = native_nvfp4 ? nvfp4_identity : legacy_identity;
     require(hex(owner->device_uuid()) == config.owners[0].uuid,
             "DeepSeek Head GPU UUID differs");
 
@@ -508,18 +519,29 @@ struct ClusterStore::Impl final {
          "DeepSeek Head remote partial allocation failed");
     cuda(cuMemHostAlloc(&staging, staging_bytes, 0),
          "DeepSeek Head staging allocation failed");
-    outgoing.resize(maximum_payload);
-    incoming.resize(maximum_payload);
+    outgoing.resize(maximum_payload + identity_bytes);
+    incoming.resize(maximum_payload + identity_bytes);
     admitted.reserve(config.domains.size());
 
     const auto deadline = config.deadline();
     peer = std::make_unique<t::PeerConnection>(false, config.endpoint(true),
                                                deadline, stopped);
     const auto hello = config.control(t::MessageKind::hello, 1);
-    send(*peer, key, hello, {}, deadline, stopped);
+    require(encode_identity(wire_identity, outgoing) == identity_bytes,
+            "DeepSeek route identity encoding failed");
+    send(*peer, key, hello, std::span(outgoing).first(identity_bytes), deadline,
+         stopped);
     const auto ready = receive(*peer, key, incoming, deadline, stopped);
-    require(response_matches(hello, ready, t::MessageKind::ready),
+    require(ready.status == t::IoStatus::success &&
+                ready.header == config.control(t::MessageKind::ready, 1) &&
+                ready.payload_bytes == identity_bytes,
             "DeepSeek Worker ready identity differs");
+    RouteWireIdentity remote_identity{};
+    require(ready.payload_bytes == identity_bytes &&
+                decode_identity(std::span(incoming).first(ready.payload_bytes),
+                                remote_identity) &&
+                remote_identity == wire_identity,
+            "DeepSeek Worker route target geometry differs");
   }
 
   void check_dispatchable(const std::atomic_bool& cancelled) const {
@@ -701,7 +723,7 @@ struct ClusterStore::Impl final {
       ResultView result{};
       require(decode_result(std::span(incoming).first(received.payload_bytes),
                             static_cast<std::uint32_t>(tokens),
-                            routes[1].span(), result),
+                            routes[1].span(), result, wire_identity),
               "DeepSeek Worker result body differs");
       std::memcpy(remote_partial.data(), result.partial.data(),
                   remote_partial.size());
@@ -743,8 +765,10 @@ struct ClusterStore::Impl final {
       result_completion_ns += completion_ns;
 
       auto next_totals = totals;
-      next_totals[0].add(local_metrics, routes[0].count, unique[0]);
-      next_totals[1].add(result.metrics, routes[1].count, unique[1]);
+      next_totals[0].add(local_metrics, routes[0].count, unique[0],
+                          wire_identity);
+      next_totals[1].add(result.metrics, routes[1].count, unique[1],
+                          wire_identity);
       totals = next_totals;
       ++completed_layers;
       ++next_sequence;
@@ -934,11 +958,17 @@ int run_owner_worker(const std::filesystem::path& activation,
           "DeepSeek Peer key SHA differs");
   OwnerExecutor owner(activation, config.layers(), 1);
   validate_owner_contract(owner.contract());
+  const bool native_nvfp4 =
+      owner.contract().kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
+  const RouteWireIdentity wire_identity =
+      native_nvfp4 ? nvfp4_identity : legacy_identity;
+  require(config.nvfp4_target == native_nvfp4,
+          "DeepSeek deployment and owner target identity differ");
   require(hex(owner.device_uuid()) == config.owners[1].uuid,
           "DeepSeek Worker GPU UUID differs");
 
-  std::vector<std::byte> incoming(maximum_payload);
-  std::vector<std::byte> outgoing(maximum_payload);
+  std::vector<std::byte> incoming(maximum_payload + identity_bytes);
+  std::vector<std::byte> outgoing(maximum_payload + identity_bytes);
   std::vector<std::byte> partial(partial_capacity_bytes);
   std::array<Route, maximum_routes> route_storage{};
   std::atomic_bool cancelled{false};
@@ -946,10 +976,17 @@ int run_owner_worker(const std::filesystem::path& activation,
   t::PeerConnection peer(true, config.endpoint(false), deadline, cancelled);
   const auto hello = receive(peer, key, incoming, deadline, cancelled);
   require(hello.header == config.control(t::MessageKind::hello, 1) &&
-              hello.payload_bytes == 0,
+              hello.payload_bytes == identity_bytes,
           "DeepSeek Worker hello identity differs");
-  send(peer, key, config.control(t::MessageKind::ready, 1), {}, deadline,
-       cancelled);
+  RouteWireIdentity remote_identity{};
+  require(decode_identity(std::span(incoming).first(hello.payload_bytes),
+                          remote_identity) &&
+              remote_identity == wire_identity,
+          "DeepSeek Worker route target geometry differs");
+  require(encode_identity(wire_identity, outgoing) == identity_bytes,
+          "DeepSeek route identity encoding failed");
+  send(peer, key, config.control(t::MessageKind::ready, 1),
+       std::span(outgoing).first(identity_bytes), deadline, cancelled);
 
   std::uint64_t next_sequence = 2;
   std::size_t cursor{};
@@ -1010,7 +1047,8 @@ int run_owner_worker(const std::filesystem::path& activation,
         owner.execute(header.domain, header.tokens, 1, request.routes,
                       request.hidden, output, cancelled);
     const auto response_bytes = encode_result(
-        request.routes, header.tokens, metrics, output, outgoing);
+        request.routes, header.tokens, metrics, output, outgoing,
+        wire_identity);
     require(response_bytes != 0,
             "DeepSeek Worker result encoding failed");
     auto response = header;
@@ -1027,7 +1065,7 @@ int run_owner_worker(const std::filesystem::path& activation,
       }
     }
     auto next_totals = totals;
-    next_totals.add(metrics, request.routes.size(), unique);
+    next_totals.add(metrics, request.routes.size(), unique, wire_identity);
     totals = next_totals;
     ++next_sequence;
     ++cursor;

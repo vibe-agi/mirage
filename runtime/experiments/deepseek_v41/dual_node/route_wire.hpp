@@ -87,9 +87,17 @@ struct ResultView {
     std::span<const Route> routes, std::uint32_t tokens,
     const OwnerMetrics& metrics, std::span<const std::byte> partial,
     std::span<std::byte> destination) noexcept;
+[[nodiscard]] std::size_t encode_result(
+    std::span<const Route> routes, std::uint32_t tokens,
+    const OwnerMetrics& metrics, std::span<const std::byte> partial,
+    std::span<std::byte> destination, const RouteWireIdentity& identity) noexcept;
 [[nodiscard]] bool decode_result(
     std::span<const std::byte> body, std::uint32_t tokens,
     std::span<const Route> expected_routes, ResultView& result) noexcept;
+[[nodiscard]] bool decode_result(
+    std::span<const std::byte> body, std::uint32_t tokens,
+    std::span<const Route> expected_routes, ResultView& result,
+    const RouteWireIdentity& identity) noexcept;
 
 [[nodiscard]] bool response_matches(
     const expert_transport::FrameHeader& request,

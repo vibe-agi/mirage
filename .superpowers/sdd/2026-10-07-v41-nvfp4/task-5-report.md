@@ -45,3 +45,27 @@ geometry, layout digest, rank hash arrays, and lowercase hash validation; linked
 the expert binding unit into the serving driver and expanded Rust provenance with
 deny-unknown-fields exact manifest fields. Route-wire schema v2 remains a separate
 controller-owned subtask. CUDA/GPU and Rust toolchain execution remain unrun.
+
+## Round 2 subtask 5b
+
+- Added the fixed RouteWireIdentity v2 payload (big-endian schema, target kind,
+  block/workspace geometry, and the frozen NVFP4 layout digest). Hello and ready
+  now exchange this authenticated payload and both ranks reject schema,
+  target-kind, geometry, or digest mismatches before execute.
+- Added explicit legacy result wrappers plus identity-aware result encode/decode
+  and OwnerMetrics validation. NVFP4 totals therefore use 19,910,656-byte
+  blocks while legacy totals retain 18,800,640 bytes.
+- Cluster configuration accepts only the exact legacy tuple or the frozen NVFP4
+  model/revision tuple and rejects a config/owner target mismatch. The worker and
+  head use the same authenticated identity for result metrics.
+- Added host fixtures for identity round-trip, schema downgrade/digest mismatch,
+  and NVFP4 metric byte equality. Existing lifecycle fixtures cover cancellation,
+  peer/worker failure, no-partial publication, and lease reuse contracts.
+
+Validation for this subtask:
+
+- Host `route_wire_test.cpp` compiled with `-Wall -Wextra -Wpedantic -Werror`
+  and ran PASS.
+- `route_wire.cpp` standalone syntax check with the same warnings ran PASS.
+- CUDA service, two-rank deployment, and GPU scalar/prefill equality remain
+  unrun by controller ownership.
