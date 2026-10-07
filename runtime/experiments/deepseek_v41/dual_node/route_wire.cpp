@@ -45,7 +45,7 @@ bool summarize_routes(std::span<const Route> routes, std::uint32_t tokens,
   return true;
 }
 
-bool valid_metrics(const OwnerMetrics& metrics, std::size_t unique) noexcept {
+bool valid_metrics_legacy(const OwnerMetrics& metrics, std::size_t unique) noexcept {
   return metrics.filesystem_reads <= unique &&
          metrics.hit_experts <= unique &&
          metrics.filesystem_reads + metrics.hit_experts == unique &&
@@ -91,6 +91,23 @@ void put_result_routes(std::byte*& destination,
 }
 
 }  // namespace
+
+bool validate_identity(const RouteWireIdentity& identity) noexcept {
+  return identity.schema == 2 &&
+         ((identity.target_kind == 0 && identity.block_bytes == expert_block_bytes &&
+           identity.workspace_bytes_per_token == 52'480) ||
+          (identity.target_kind == 1 && identity.block_bytes == 19'910'656 &&
+           identity.workspace_bytes_per_token == 11'149'568 &&
+           identity.layout_sha256 == nvfp4_identity.layout_sha256));
+}
+
+bool validate_metrics(const OwnerMetrics& metrics, std::size_t unique,
+                      const RouteWireIdentity& identity) noexcept {
+  return validate_identity(identity) && metrics.filesystem_reads <= unique &&
+         metrics.hit_experts <= unique &&
+         metrics.filesystem_reads + metrics.hit_experts == unique &&
+         metrics.filesystem_bytes == metrics.filesystem_reads * identity.block_bytes;
+}
 
 std::size_t encode_request(std::span<const Route> routes,
                            std::uint32_t tokens,
@@ -158,7 +175,7 @@ std::size_t encode_result(std::span<const Route> routes,
                           std::span<std::byte> destination) noexcept {
   std::size_t unique{};
   if (!summarize_routes(routes, tokens, -1, unique) ||
-      !valid_metrics(metrics, unique) || !partial.data() ||
+      !valid_metrics_legacy(metrics, unique) || !partial.data() ||
       partial.size() != static_cast<std::size_t>(tokens) * partial_bytes ||
       (routes.empty() && !all_zero(partial)))
     return 0;
@@ -202,7 +219,7 @@ bool decode_result(std::span<const std::byte> body, std::uint32_t tokens,
   candidate.metrics.hit_experts = take<std::uint64_t>(input);
   candidate.metrics.acquire_ns = take<std::uint64_t>(input);
   candidate.metrics.compute_readback_ns = take<std::uint64_t>(input);
-  if (!valid_metrics(candidate.metrics, unique)) return false;
+  if (!valid_metrics_legacy(candidate.metrics, unique)) return false;
   for (const auto& expected : expected_routes) {
     if (take<std::uint32_t>(input) != expected.ordinal ||
         take<std::uint32_t>(input) != expected.expert_id)

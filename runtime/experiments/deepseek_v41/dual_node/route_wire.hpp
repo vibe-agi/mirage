@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <span>
 
 namespace mirage::experiments::deepseek_v41::dual_node {
@@ -15,6 +16,18 @@ inline constexpr std::size_t routes_per_token = 6;
 inline constexpr std::size_t maximum_routes = maximum_tokens * routes_per_token;
 inline constexpr std::size_t metric_bytes = 5 * sizeof(std::uint64_t);
 inline constexpr std::uint64_t expert_block_bytes = 18'800'640;
+struct RouteWireIdentity final {
+  std::uint32_t schema{2};
+  std::uint32_t target_kind{}; // 0 legacy, 1 NVFP4
+  std::uint64_t block_bytes{expert_block_bytes};
+  std::uint64_t workspace_bytes_per_token{52'480};
+  std::array<std::byte, 32> layout_sha256{};
+  friend bool operator==(const RouteWireIdentity&, const RouteWireIdentity&) = default;
+};
+inline constexpr RouteWireIdentity legacy_identity{};
+inline constexpr RouteWireIdentity nvfp4_identity{
+    2, 1, 19'910'656, 11'149'568,
+    {std::byte{0x29},std::byte{0x7e},std::byte{0xc0},std::byte{0xff},std::byte{0x95},std::byte{0xe4},std::byte{0x1a},std::byte{0x73},std::byte{0xbf},std::byte{0x4a},std::byte{0x86},std::byte{0xc7},std::byte{0x61},std::byte{0x74},std::byte{0x7f},std::byte{0x52},std::byte{0x88},std::byte{0x1e},std::byte{0x71},std::byte{0x65},std::byte{0x87},std::byte{0xa6},std::byte{0xc3},std::byte{0x20},std::byte{0x75},std::byte{0x3e},std::byte{0x35},std::byte{0x3f},std::byte{0xff},std::byte{0xfd},std::byte{0x25},std::byte{0x10}}};
 inline constexpr std::size_t maximum_payload =
     metric_bytes + maximum_routes * (2 * sizeof(std::uint32_t)) +
     maximum_tokens * partial_bytes;
@@ -38,6 +51,10 @@ struct OwnerMetrics {
 
   friend bool operator==(const OwnerMetrics&, const OwnerMetrics&) = default;
 };
+
+[[nodiscard]] bool validate_identity(const RouteWireIdentity&) noexcept;
+[[nodiscard]] bool validate_metrics(const OwnerMetrics&, std::size_t unique,
+                                    const RouteWireIdentity&) noexcept;
 
 struct RequestView {
   std::span<const Route> routes;
