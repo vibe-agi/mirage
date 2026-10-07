@@ -103,6 +103,20 @@ fork, including slots whose index exceeds the active limit. The current native
 capability supports every integer from one through eight histories. This
 setting does not allocate histories or regenerate a memory budget.
 
+Choose any native bank count `N=1..8` and an active limit `1..N` to suit the
+workload. Four banks with active4 is the measured starting configuration,
+not a changed public default or a universal optimum. Eight banks require
+matching eight-bank memory budgets and activations on both ranks; changing
+only `MIRAGE_CURSOR_MAX_ACTIVE` cannot create those banks. When N changes,
+follow the matched-profile steps below and restart both native ranks and the
+frontend together. Every bank retains 1,048,576 positions on the one physical
+lane. The finite [joint-decode report](../reports/2026-10-07-v41-joint-decode.md)
+retains scalar decoding; it does not qualify filled-1M histories, eight-bank
+assembled-model execution, long stability or independent clean deployment.
+The user chose configurable concurrency and closure of this work, with no
+further search for an optimal count. No persistent endpoint remains running
+from that measurement window.
+
 ### Experimental joint decode
 
 Three settings control different quantities: `MIRAGE_V41_RESIDENT_STATES`
@@ -132,18 +146,22 @@ files. An example four-history configuration is:
 export MIRAGE_V41_RESIDENT_STATES=4
 export MIRAGE_V41_CURSOR_STDIO=1
 export MIRAGE_V41_SPECULATE=0
-export MIRAGE_V41_JOINT_ROWS=4
+export MIRAGE_V41_JOINT_ROWS=0
 # Frontend:
 export MIRAGE_CURSOR_BACKEND=1
 export MIRAGE_CURSOR_MAX_ACTIVE=4
-export MIRAGE_CURSOR_JOINT_ROWS=4
+export MIRAGE_CURSOR_JOINT_ROWS=0
 ```
 
-Keep all other measured profile settings fixed for a comparison. Set only the
-frontend joint width to `0` for a schema4 scalar baseline, or to `2` or `4`
-for the corresponding maximum width. These are experimental configuration
-examples; CPU/source tests do not establish GPU performance or qualify an
-operational profile.
+This scalar example preserves the default-disabled joint protocol. For an
+explicit joint experiment, native width must first be enabled within N; with
+native width4, frontend widths0/2/3/4 select schema4 scalar or the corresponding
+joint limit, provided the active cap is large enough. Keep matched profiles
+and the other comparison settings fixed. The completed four-bank overlay
+screen passed correctness at widths2/3/4 but none passed every frozen
+performance guard, so both joint defaults remain0. This official-model
+configuration example is not a measured official-model deployment or a
+validated clean-room one-command launcher.
 
 Preparation explicitly yields before a final prompt draw or pending feed.
 The scheduler immediately combines currently ready rows in group round-robin
