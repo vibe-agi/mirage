@@ -17,14 +17,91 @@ from mirage.errors import MirageError
 DEFAULT_ENDPOINT = "https://hf-mirror.com"
 SHARD_COUNT = 48
 
+# These are the immutable Task 1 authority identities.  The gate is allowed to
+# travel with a source staging directory, but it is not allowed to define its
+# own authority: every value below is re-read from the checked-in controller
+# receipt/tree and compared with these pins before a download starts.
+CONTROLLER_PROVENANCE_SHA256 = "f0ae0a4369fb0c34cc7b0d6b3611b93046b1ad7482683ad7c30f0c77a2548f52"
+SOURCE_TREE_SHA256 = "16d2224dbac7ac078d29d1afe501597e80aa5939437afb8a6cd9b48514b0892d"
+SOURCE_METADATA_SHA256 = "5917ac641a9a36e464b385e29ee862739468b30a189bb95781eddc2b9d87f0ab"
+CONTROLLER_SOURCE_RECEIPT_SHA256 = SOURCE_METADATA_SHA256
+
+_CONTROLLER_FIELDS = {
+    "passed": True,
+    "exact_headers": 48,
+    "index_sha256": ORIGINAL_INDEX_SHA256,
+    "controller_source_receipt_sha256": CONTROLLER_SOURCE_RECEIPT_SHA256,
+    "weight_payload_verified": False,
+}
+
+
+def _authority_root() -> Path:
+    return Path(__file__).resolve().parents[4] / ".superpowers/sdd/2026-10-07-v41-nvfp4"
+
+
+def _read_authority() -> tuple[dict[str, object], bytes, bytes, bytes]:
+    """Load and digest Task 1 authority files before reading any gate."""
+    root = _authority_root()
+    controller_path = root / "task-1-controller-provenance.json"
+    tree_path = root / "source-tree.json"
+    metadata_path = root / "source-metadata/receipt.json"
+    try:
+        controller_raw = controller_path.read_bytes()
+        tree_raw = tree_path.read_bytes()
+        metadata_raw = metadata_path.read_bytes()
+        controller = json.loads(controller_raw)
+        metadata = json.loads(metadata_raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MirageError("Task 1 pinned source provenance is unavailable") from exc
+    if hashlib.sha256(controller_raw).hexdigest() != CONTROLLER_PROVENANCE_SHA256:
+        raise MirageError("Task 1 controller provenance digest differs")
+    if hashlib.sha256(tree_raw).hexdigest() != SOURCE_TREE_SHA256:
+        raise MirageError("Task 1 source-tree digest differs")
+    if hashlib.sha256(metadata_raw).hexdigest() != SOURCE_METADATA_SHA256:
+        raise MirageError("Task 1 source-metadata digest differs")
+    if controller != _CONTROLLER_FIELDS:
+        raise MirageError("Task 1 controller provenance fields differ")
+    if (metadata.get("model_id") != MODEL_ID or metadata.get("revision") != REVISION
+            or not isinstance(metadata.get("files"), dict)):
+        raise MirageError("Task 1 source metadata identity differs")
+    return controller, controller_raw, tree_raw, metadata_raw
+
+
+def _validate_controller_gate(gate: object) -> dict[str, object]:
+    """Validate a Task 2 gate against fixed Task 1 controller evidence.
+
+    A gate containing only the historical qualification fields is deliberately
+    rejected.  The provenance and source digests make a copied/edited output
+    directory unable to impersonate a different source tree.
+    """
+    if not isinstance(gate, dict):
+        raise MirageError("Task 2 gate must be an object")
+    _read_authority()
+    required = {
+        "qualified": True,
+        "task2_commit": "8310200",
+        "hardware_runtime_sm": "sm_121",
+        "shard_headers_sha256": SHARD_HEADERS_SHA256,
+        "controller_provenance_sha256": CONTROLLER_PROVENANCE_SHA256,
+        "controller_source_receipt_sha256": CONTROLLER_SOURCE_RECEIPT_SHA256,
+        "source_tree_sha256": SOURCE_TREE_SHA256,
+        "source_metadata_sha256": SOURCE_METADATA_SHA256,
+    }
+    for field, expected in required.items():
+        if gate.get(field) != expected:
+            raise MirageError(f"Task 2 gate {field} is not bound to Task 1 authority")
+    # The gate may carry the complete controller object for audit readability;
+    # if present it must be byte-for-byte the pinned object.
+    if "controller_provenance" in gate and gate["controller_provenance"] != _CONTROLLER_FIELDS:
+        raise MirageError("Task 2 gate controller provenance content differs")
+    return dict(gate)
+
 
 def _authoritative_files() -> dict[str, dict[str, object]]:
     """Read Task 1's immutable source-tree/metadata, never an output receipt."""
-    root = Path(__file__).resolve().parents[4]
-    metadata = root / ".superpowers/sdd/2026-10-07-v41-nvfp4/source-metadata/receipt.json"
-    tree = root / ".superpowers/sdd/2026-10-07-v41-nvfp4/source-tree.json"
+    _controller, _controller_raw, tree_raw, metadata_raw = _read_authority()
     try:
-        receipt = json.loads(metadata.read_bytes()); entries = json.loads(tree.read_bytes())
+        receipt = json.loads(metadata_raw); entries = json.loads(tree_raw)
     except (OSError, ValueError) as exc:
         raise MirageError("Task 1 pinned source provenance is unavailable") from exc
     result = {name: dict(item) for name, item in receipt.get("files", {}).items()}
@@ -120,18 +197,24 @@ def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT) -> di
         raise MirageError("recorded Task 2 gate is required before full acquisition")
     try: gate = json.loads(gate_path.read_bytes())
     except (OSError, json.JSONDecodeError) as exc: raise MirageError("invalid Task 2 gate") from exc
-    if (gate.get("qualified") is not True or gate.get("task2_commit") != "8310200"
-            or gate.get("hardware_runtime_sm") != "sm_121"
-            or gate.get("shard_headers_sha256") != SHARD_HEADERS_SHA256):
-        raise MirageError("Task 2 gate does not authorize native acquisition")
+    gate = _validate_controller_gate(gate)
     prior_path = output / "acquisition.json"
     prior = None
     if prior_path.exists():
         try: prior = json.loads(prior_path.read_bytes())
         except (OSError, json.JSONDecodeError) as exc: raise MirageError("invalid acquisition receipt") from exc
-        if prior.get("model_id") != MODEL_ID or prior.get("revision") != revision:
+        if (prior.get("model_id") != MODEL_ID or prior.get("revision") != revision or
+                prior.get("payload_verified") is not True or
+                prior.get("gate_sha256") != _sha(gate_path) or
+                prior.get("controller_provenance_sha256") != CONTROLLER_PROVENANCE_SHA256 or
+                prior.get("source_tree_sha256") != SOURCE_TREE_SHA256 or
+                prior.get("source_metadata_sha256") != SOURCE_METADATA_SHA256):
             raise MirageError("source acquisition identity differs")
-        for item in prior.get("files", []):
+        prior_files = prior.get("files", [])
+        if (not isinstance(prior_files, list) or len(prior_files) != SHARD_COUNT + 3 or
+                len({item.get("path") for item in prior_files if isinstance(item, dict)}) != SHARD_COUNT + 3):
+            raise MirageError("source acquisition receipt file set differs")
+        for item in prior_files:
             path = output / str(item.get("path", ""))
             if not path.is_file() or path.stat().st_size != item.get("bytes") or _sha(path) != item.get("sha256"):
                 raise MirageError(f"source mutation detected: {path.name}")
@@ -187,7 +270,12 @@ def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT) -> di
                            "lfs_oid": expected.get("lfs_oid")})
     receipt = {"schema_version": 1, "kind": "deepseek-v41-nvfp4-source-acquisition",
                "model_id": MODEL_ID, "revision": revision, "endpoint": endpoint,
-               "payload_verified": True, "source_tree": "task1-pinned", "files": downloaded,
+               "payload_verified": True, "source_tree": "task1-pinned",
+               "controller_provenance_sha256": CONTROLLER_PROVENANCE_SHA256,
+               "controller_source_receipt_sha256": CONTROLLER_SOURCE_RECEIPT_SHA256,
+               "source_tree_sha256": SOURCE_TREE_SHA256,
+               "source_metadata_sha256": SOURCE_METADATA_SHA256,
+               "gate_sha256": _sha(gate_path), "files": downloaded,
                "disk": required_disk_bytes(sum(int(x["bytes"]) for x in downloaded))}
     _atomic(output / "acquisition.json", (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode())
     return receipt

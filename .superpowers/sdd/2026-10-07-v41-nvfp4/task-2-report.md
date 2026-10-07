@@ -37,3 +37,11 @@ The Python reference proof is now a build input. CMake hashes `reference.py`, re
 Native identity is part of the ordinary build and CTest path. The identity target depends on the linked probe and records binary, PTX, normalized SASS, and native FP4 instruction identity; it falls back to PTX extracted from the linked binary when generator-specific `--keep` filenames differ. CTest runs the identity gate before the projection test, while the probe embeds the identity and rejects missing hashes, missing PTX identity, zero native SASS count, skipped execution, or a non-positive synchronized launch count. The identity writer is replace-safe on rebuilds, so stale receipts cannot block regeneration.
 
 Focused verification on this host: Python compilation passed; fixture generation checked the `reference.py` hash and binary header; and `tests/test_deepseek_v41_nvfp4_reference.py` passed 14 tests. CUDA configure/build/CTest could not run because this environment has no `nvcc`/CUDA installation; the explicit `sm_121a` and no-full-download constraints remain unchanged.
+
+## Review fixes (round 3)
+
+`prepare_activations.py` now uses explicit indentation for the capture-case loop. Each selected capture emits both `layer*-input300` and `layer*-input2048` records and creates the corresponding Python `w1.bin`/`w3.bin` fixtures with the pinned reference hash. A synthetic two-case capture invocation verified both fixture directories and both manifest records.
+
+## Controller revalidation after review fix
+
+After commit `8310200`, both Spark hosts received the exact source files and rebuilt the probe with CMake. `ctest -R 'nvfp4_(native_identity|projection)'` passed 2/2 on each host. A fresh bounded real layer-0/expert-0/300-input probe then passed on both hosts: `skipped=false`, `executed_kernel_count=3366`, `actual_codes_equal_reference_codes=true`, `native_fp4_sass_count=69`, shared PTX and normalized-SASS hashes, and `fp64_oracle=true`/`row_invariant=true`. The independent guard ended normally (`stop_reason=null`); peak temperature was 48 C on spark-2a59 and 50 C on spark-33bb, with no thermal events and no running containers afterward. Receipts are `probe-evidence/integrated-{head,worker}-l0-300.json` and `integrated-binary-identity.json`, tied to source commit `8310200`.

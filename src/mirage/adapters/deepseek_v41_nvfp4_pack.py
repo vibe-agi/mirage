@@ -28,6 +28,10 @@ QUANTIZATION_ID = "nvfp4-e2m1-e4m3-group16-w4a4-v1"
 CODE_ARCH = "sm_121a"
 HARDWARE_SM = "sm_121"
 MIN_SLOT_BYTES = 19_906_584
+# Task 2's integrated probe reports the maximum projection workspace for a
+# full routed expert.  52,480 B is the legacy MXFP4 scratch value and cannot
+# describe this native NVFP4 kernel.
+MIN_PROJECTION_WORKSPACE_BYTES = 11_149_568
 
 
 def _canonical(value: object) -> bytes:
@@ -112,6 +116,10 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
         raise MirageError("NVFP4 kernel layout alignment is not a power of two")
     if value["slot_bytes"] < MIN_SLOT_BYTES:
         raise MirageError("NVFP4 kernel layout slot is below the expert payload floor")
+    if value["slot_bytes"] % value["alignment"]:
+        raise MirageError("NVFP4 kernel layout slot is not aligned")
+    if value["scratch_bytes"] < MIN_PROJECTION_WORKSPACE_BYTES:
+        raise MirageError("NVFP4 kernel layout scratch is below the measured projection workspace")
     expected_view_names = {"weight", "block_scale", "weight_scale_2", "input_scale"}
     hash_input = dict(value)
     if set(value["views"]) != expected_view_names:
@@ -147,14 +155,19 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
         offset = raw_view.get("offset", raw_view.get("byte_offset", cursor))
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise MirageError(f"NVFP4 kernel layout view {name} offset is malformed")
+        # The producer describes one contiguous projection template.  An
+        # internal gap would be silently filled by the generic publisher and
+        # make the claimed physical layout differ from the loaded bytes.
+        if offset != cursor:
+            raise MirageError(f"NVFP4 kernel layout view {name} has a gap")
         normalized_views[name] = {"offset": offset, "shape": list(shape),
                                   "strides": list(strides), "dtype": dtype,
                                   "bytes": bytes_value}
-        cursor = max(cursor, offset + bytes_value)
+        cursor = offset + bytes_value
     ranges = sorted((int(item["offset"]), int(item["offset"]) + int(item["bytes"]))
                     for item in normalized_views.values())
-    if ranges[0][0] != 0 or any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
-        raise MirageError("NVFP4 kernel layout view ranges overlap or do not start at zero")
+    if ranges[0][0] != 0 or any(left[1] != right[0] for left, right in zip(ranges, ranges[1:])):
+        raise MirageError("NVFP4 kernel layout view ranges overlap or have gaps")
     if ranges[-1][1] > value["slot_bytes"]:
         raise MirageError("NVFP4 kernel layout views exceed the arena slot")
     value = dict(value)
@@ -244,6 +257,19 @@ class DeepseekV41Nvfp4ExpertBlockCompiler:
         actual = {item.name: item for item in block.tensors}
         if set(actual) != {item.name for item in records.values()} or block.resident_bytes != sum(item.storage_bytes for item in records.values()):
             raise MirageError("NVFP4 Expert Block differs from its source contract")
+        # The layout is a four-view template for each of w1/w2/w3.  Its
+        # offsets are physical offsets inside one projection; the complete
+        # expert slot repeats the template three times.  A malformed template
+        # cannot be repaired by choosing sequential offsets here.
+        template = self.layout.views
+        projection_span = max(
+            int(item["offset"]) + int(item["bytes"]) for item in template.values()
+        )
+        if projection_span <= 0 or projection_span * 3 > self.layout.slot_bytes:
+            raise MirageError("NVFP4 layout projection views exceed the expert slot")
+        if projection_span != sum(int(item["bytes"]) for item in template.values()):
+            raise MirageError("NVFP4 layout projection views are not contiguous")
+
         payload = bytearray()
         views: list[ExecutionTensorView] = []
         for role in roles:
@@ -258,24 +284,50 @@ class DeepseekV41Nvfp4ExpertBlockCompiler:
             raw = loaded.payload
             if kind == "weight":
                 expected = rows * columns // 2
-                if int(self.layout.views["weight"]["bytes"]) != expected:
-                    raise MirageError("NVFP4 weight bytes differ from probed layout")
-                dtype, shape, strides, view_role = "NVFP4_PACKED", (rows, columns), (columns, 1), f"{projection}_weight_fp4"
+                view_name = "weight"
+                dtype, view_role = "NVFP4_PACKED", f"{projection}_weight_fp4"
             elif kind == "weight_scale":
                 expected = rows * columns // 16
                 raw = _scale_permutation(raw, rows, columns, self.layout)
-                if int(self.layout.views["block_scale"]["bytes"]) != expected:
-                    raise MirageError("NVFP4 block-scale bytes differ from probed layout")
-                dtype, shape, strides, view_role = "U8", (rows, columns // 16), (columns // 16, 1), f"{projection}_scale_e4m3"
+                view_name = "block_scale"
+                dtype, view_role = "U8", f"{projection}_scale_e4m3"
             else:
                 expected = 4
                 raw = _scalar(raw, tensor.name)
-                if int(self.layout.views["weight_scale_2" if kind == "weight_scale_2" else "input_scale"]["bytes"]) != expected:
-                    raise MirageError("NVFP4 scalar bytes differ from probed layout")
-                dtype, shape, strides, view_role = "F32", (1,), (1,), f"{projection}_{kind}"
-            if len(raw) != expected:
+                view_name = "weight_scale_2" if kind == "weight_scale_2" else "input_scale"
+                dtype, view_role = "F32", f"{projection}_{kind}"
+            physical = template[view_name]
+            if physical["dtype"] != dtype or int(physical["bytes"]) != expected:
+                raise MirageError(f"NVFP4 {role} differs from the loaded layout")
+            # The Task 2 template is expressed in the canonical w1/w3
+            # orientation.  w2 is the transposed projection; preserve the
+            # old logical shape while requiring the loaded contiguous facts
+            # to match that canonical orientation exactly.
+            base_rows, base_columns = ((self.contract.intermediate_size,
+                                        self.contract.hidden_size)
+                                       if kind != "weight_scale_2" and kind != "input_scale"
+                                       else (1, 1))
+            base_shape = ((base_rows, base_columns) if kind == "weight"
+                          else (base_rows, base_columns // 16)
+                          if kind == "weight_scale" else (1,))
+            base_strides = tuple(math.prod(base_shape[index + 1:])
+                                 for index in range(len(base_shape)))
+            if tuple(physical["shape"]) != base_shape or tuple(physical["strides"]) != base_strides:
+                raise MirageError(f"NVFP4 loaded {view_name} shape/strides differ")
+            # The emitted compiler view is the physical kernel view.  This is
+            # especially significant for w2: its source tensor is transposed,
+            # while the packed kernel view retains the canonical loaded shape.
+            shape = tuple(physical["shape"])
+            strides = tuple(physical["strides"])
+            if len(raw) != expected or int(physical["bytes"]) != len(raw):
                 raise MirageError(f"NVFP4 operand size differs: {tensor.name}")
-            offset = len(payload); payload.extend(raw)
-            views.append(ExecutionTensorView(view_role, offset, len(raw), dtype, shape,
-                strides, hashlib.sha256(raw).hexdigest(), (loaded.identity,)))
+            projection_index = {"w1": 0, "w2": 1, "w3": 2}[projection]
+            offset = projection_index * projection_span + int(physical["offset"])
+            if len(payload) != offset:
+                raise MirageError("NVFP4 compiler view offsets diverge from loaded layout")
+            payload.extend(raw)
+            views.append(ExecutionTensorView(view_role, offset, int(physical["bytes"]), dtype,
+                tuple(shape), tuple(strides), hashlib.sha256(raw).hexdigest(), (loaded.identity,)))
+        if len(payload) != projection_span * 3:
+            raise MirageError("NVFP4 compiler payload does not close the loaded layout")
         return CompiledExpertPayload(bytes(payload), tuple(views))

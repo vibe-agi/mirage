@@ -52,6 +52,9 @@ _EXPERT_KERNEL = "deepseek_v41.fp4_routed_expert.v1"
 _EXPERT_QUANTIZATION = "fp4-e2m1-ue8m0-group32-v1"
 _NVFP4_EXPERT_KERNEL = "deepseek_v41.nvfp4_routed_expert.v1"
 _NVFP4_EXPERT_QUANTIZATION = "nvfp4-e2m1-e4m3-group16-w4a4-v1"
+# Bound to Task 2's integrated NVFP4 projection probe (full_expert rows=1).
+# The legacy FP4 plan keeps its independent 52,480 B workspace below.
+_NVFP4_EXPERT_WORKSPACE_BYTES = 11_149_568
 # The full/reindex kernels take the whole Indexer wq_b/weights_proj (S5).
 _INDEX_REPLICATED_KINDS = frozenset(("full", "reindex"))
 _ATTENTION_KERNEL = {
@@ -168,7 +171,10 @@ def compile_deepseek_v41_rank_plan(
     if native_nvfp4:
         workspace_bytes = dict(workspace_bytes)
         workspace_bytes.pop(_EXPERT_KERNEL, None)
-        workspace_bytes.setdefault(expert_kernel, 52_480)
+        if (_NVFP4_EXPERT_KERNEL in workspace_bytes and
+                workspace_bytes[_NVFP4_EXPERT_KERNEL] != _NVFP4_EXPERT_WORKSPACE_BYTES):
+            raise MirageError("DeepSeek native NVFP4 workspace differs from the Task 2 probe")
+        workspace_bytes.setdefault(expert_kernel, _NVFP4_EXPERT_WORKSPACE_BYTES)
     token_capacity = 1
     experts = contract.expert.num_experts
     owned = experts // DEEPSEEK_V41_TP_WORLD
