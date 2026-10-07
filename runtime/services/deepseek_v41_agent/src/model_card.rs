@@ -17,6 +17,7 @@ use deepseek_recipe_core::messages::ToolCall;
 use serde_json::Value;
 
 use crate::prompt::{ImagePolicy, Segment, ToolDefaults};
+use crate::engine::{BackendInfo, TargetProvenance};
 use crate::{dsv4, dsv41};
 
 /// The prompt encoder of a card.
@@ -71,6 +72,8 @@ pub struct ModelCard {
     pub default_top_p: f32,
     /// Effort when a thinking request names none.
     pub default_effort: Effort,
+    /// Native NVFP4 cards require the verified target provenance in readiness.
+    pub requires_nvfp4: bool,
 }
 
 pub static DEEPSEEK_V41_FLASH: ModelCard = ModelCard {
@@ -99,6 +102,7 @@ pub static DEEPSEEK_V41_FLASH: ModelCard = ModelCard {
     default_top_p: 0.95,
     // encoding.py DEFAULT_REASONING_EFFORT = "high" (75).
     default_effort: Effort(75),
+    requires_nvfp4: false,
 };
 
 pub static DEEPSEEK_V4_FLASH_0731: ModelCard = ModelCard {
@@ -125,9 +129,26 @@ pub static DEEPSEEK_V4_FLASH_0731: ModelCard = ModelCard {
     default_top_p: 0.95,
     // encoding_dsv4.py default: low (no prefix).
     default_effort: Effort(0),
+    requires_nvfp4: false,
 };
 
-pub const CARDS: [&ModelCard; 2] = [&DEEPSEEK_V41_FLASH, &DEEPSEEK_V4_FLASH_0731];
+pub static DEEPSEEK_V41_NVFP4: ModelCard = ModelCard {
+    frontend: "deepseek-v4.1-nvfp4",
+    backend_model: "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+    served_model: "deepseek-v4.1-flash",
+    aliases: &["deepseek-ai/DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash", "deepseek-v41-flash"],
+    display_name: "DeepSeek-V4.1-Flash NVFP4 (Mirage)",
+    created: (1_791_004_800, "2026-10-08T00:00:00Z"),
+    tokenizer_sha256: "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+    vocab_size: 129_280,
+    bos: dsv41::BOS, bos_id: 0, eos: dsv41::EOS, eos_id: 1,
+    encoder: Encoder::Dsv41,
+    dsml: DsmlTags { calls: dsv41::CALLS_TAG, invoke: dsv41::INVOKE_TAG, parameter: dsv41::PARAMETER_TAG },
+    context_window: 1_048_576, default_temperature: 1.0, default_top_p: 0.95,
+    default_effort: Effort(75), requires_nvfp4: true,
+};
+
+pub const CARDS: [&ModelCard; 3] = [&DEEPSEEK_V41_FLASH, &DEEPSEEK_V41_NVFP4, &DEEPSEEK_V4_FLASH_0731];
 
 /// The card for a `MIRAGE_FRONTEND` value.
 pub fn by_frontend(name: &str) -> Option<&'static ModelCard> {
@@ -151,6 +172,17 @@ fn dsv41_budget(effort: Effort) -> dsv41::Effort {
 }
 
 impl ModelCard {
+    pub fn validate_backend(&self, info: &BackendInfo, expected: Option<&TargetProvenance>) -> Result<(), String> {
+        if info.model != self.backend_model || info.vocab_size != self.vocab_size {
+            return Err(format!("backend identity differs for {}", self.frontend));
+        }
+        if self.requires_nvfp4 {
+            let actual = info.provenance.as_ref().ok_or("NVFP4 backend provenance is missing")?;
+            let expected = expected.ok_or("NVFP4 expected provenance is missing")?;
+            if actual != expected { return Err("NVFP4 backend provenance differs".into()); }
+        }
+        Ok(())
+    }
     /// An effort from configuration or a client (`MIRAGE_DEFAULT_REASONING_EFFORT`,
     /// `MIRAGE_REASONING_EFFORT_CAP`, Anthropic `output_config.effort`, OpenAI
     /// `reasoning_effort` / `reasoning.effort`). DeepSeek-V4:
@@ -327,5 +359,27 @@ mod tests {
             assert!(block.contains(&format!("<｜DSML｜{} name=", card.dsml.invoke)));
             assert!(block.contains(&format!("<｜DSML｜{} name=", card.dsml.parameter)));
         }
+    }
+
+    #[test]
+    fn nvfp4_card_keeps_client_alias_and_requires_matching_provenance() {
+        use crate::engine::{BackendInfo, Rollback, TargetProvenance};
+        assert_eq!(DEEPSEEK_V41_NVFP4.served_model, "deepseek-v4.1-flash");
+        assert_eq!(DEEPSEEK_V41_NVFP4.context_window, 1_048_576);
+        assert!(by_frontend("deepseek-v4.1-nvfp4").is_some());
+        let expected = TargetProvenance {
+            source_revision: "source".into(), overlay_sha256: "overlay".into(),
+            quantization_id: "nvfp4-e2m1-e4m3-group16-w4a4-v1".into(),
+            package_sha256: ["rank0".into(), "rank1".into()], build_id: "build".into(),
+        };
+        let missing = BackendInfo {
+            model: DEEPSEEK_V41_NVFP4.backend_model.into(), vocab_size: DEEPSEEK_V41_NVFP4.vocab_size,
+            slots: vec![1_048_576], rollback: Rollback::Exact, prefill_chunk: 1,
+            sampling: false, rollback_points: false, fork: false, provenance: None,
+        };
+        assert!(DEEPSEEK_V41_NVFP4.validate_backend(&missing, Some(&expected)).is_err());
+        let mut ready = missing;
+        ready.provenance = Some(expected.clone());
+        assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_ok());
     }
 }

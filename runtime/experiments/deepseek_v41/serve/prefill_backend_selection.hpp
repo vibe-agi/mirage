@@ -4,6 +4,7 @@
 
 #include <cstring>
 #include <stdexcept>
+#include <cstdlib>
 
 namespace mirage::experiments::deepseek_v41::serve {
 
@@ -16,9 +17,11 @@ expert_backend_from_environment(const char* value) {
   using Backend = mirage::backends::deepseek_v41_ffn::V41ExpertBackend;
   if (value == nullptr || *value == '\0' || std::strcmp(value, "mxfp4") == 0)
     return Backend::mxfp4_v1;
-  if (std::strcmp(value, "nvfp4") == 0)
-    throw std::runtime_error(
-        "NVFP4 requires the validated Task-5 target contract; environment selection is disabled");
+  if (std::strcmp(value, "nvfp4") == 0) {
+    const char* manifest = std::getenv("MIRAGE_TARGET_MANIFEST");
+    if (manifest != nullptr && *manifest != '\0') return Backend::nvfp4_v1;
+    throw std::runtime_error("NVFP4 requires MIRAGE_TARGET_MANIFEST");
+  }
   throw std::runtime_error("MIRAGE_V41_EXPERT_BACKEND must be mxfp4");
 }
 

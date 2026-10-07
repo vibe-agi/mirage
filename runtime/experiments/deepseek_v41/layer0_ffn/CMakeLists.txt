@@ -56,12 +56,22 @@ add_test(NAME mirage_deepseek_v41_route_wire_test
   COMMAND mirage_deepseek_v41_route_wire_test)
 set_tests_properties(mirage_deepseek_v41_route_wire_test PROPERTIES TIMEOUT 30)
 
-add_library(mirage_deepseek_v41_owner_executor STATIC ../dual_node/owner_executor.cpp)
+add_library(mirage_deepseek_v41_owner_executor STATIC
+  ../dual_node/owner_executor.cpp ../dual_node/expert_binding.cpp
+  ../dual_node/target_contract.cpp)
 target_link_libraries(mirage_deepseek_v41_owner_executor PUBLIC
   mirage_deepseek_v41_route_wire mirage_package_runtime
   PRIVATE mirage_deepseek_v41_ffn_plugin CUDA::cuda_driver)
 target_compile_options(mirage_deepseek_v41_owner_executor PRIVATE
   -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion)
+add_executable(mirage_deepseek_v41_target_contract_test
+  ../dual_node/target_contract_test.cpp)
+target_link_libraries(mirage_deepseek_v41_target_contract_test PRIVATE
+  mirage_deepseek_v41_owner_executor)
+target_compile_options(mirage_deepseek_v41_target_contract_test PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_target_contract_test
+  COMMAND mirage_deepseek_v41_target_contract_test)
 
 add_executable(mirage_deepseek_v41_owner_executor_harness
   ../dual_node/owner_executor_harness.cpp)

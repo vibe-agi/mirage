@@ -263,9 +263,8 @@ set(v41_long_context_sources
   cuda/sparse_attention_v41.cu cuda/decode_layer_v41.cu)
 add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
   cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu ${v41_long_context_sources}
-  ${generated_headers})
+  ${generated_headers} src/nvfp4_plugin.cpp)
 if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
-  target_sources(mirage_deepseek_v41_ffn_plugin PRIVATE src/nvfp4_plugin.cpp)
   target_compile_definitions(mirage_deepseek_v41_ffn_plugin
     PRIVATE MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
 endif()
@@ -578,7 +577,7 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
     message(FATAL_ERROR
       "Native V4.1 NVFP4 requires MIRAGE_NVFP4_CODE_ARCH=sm_121a; plain sm_121 is not admitted")
   endif()
-  add_library(mirage_deepseek_v41_nvfp4_native OBJECT cuda/nvfp4_projection.cu)
+  add_library(mirage_deepseek_v41_nvfp4_native STATIC cuda/nvfp4_projection.cu)
   set_target_properties(mirage_deepseek_v41_nvfp4_native PROPERTIES
     CUDA_ARCHITECTURES OFF)
   target_compile_definitions(mirage_deepseek_v41_nvfp4_native PRIVATE
@@ -589,8 +588,10 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
     "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
   target_compile_options(mirage_deepseek_v41_nvfp4_native PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_121a,code=sm_121a;-O3;-Xcompiler=-Wall,-Wextra,-Werror>")
-  target_sources(mirage_deepseek_v41_prefill_ffn PRIVATE
-    $<TARGET_OBJECTS:mirage_deepseek_v41_nvfp4_native>)
+  target_link_libraries(mirage_deepseek_v41_prefill_ffn PRIVATE
+    mirage_deepseek_v41_nvfp4_native)
+  target_link_libraries(mirage_deepseek_v41_ffn_plugin PRIVATE
+    mirage_deepseek_v41_nvfp4_native)
   target_compile_definitions(mirage_deepseek_v41_prefill_ffn
     PRIVATE MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
 endif()

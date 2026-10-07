@@ -1565,6 +1565,7 @@ async fn health(State(service): State<V4Service>) -> Response {
         "frontend": service.card().frontend,
         "model": service.inner.config.served_model,
         "backend_model": info.model,
+        "provenance": info.provenance.clone(),
         "vocab_size": info.vocab_size,
         "max_positions": engine.capacity(),
         "slots": engine.slots(),

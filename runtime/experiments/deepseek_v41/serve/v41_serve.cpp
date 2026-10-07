@@ -73,6 +73,8 @@
 #include "v4_session_state.hpp"
 #include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
+#include "../dual_node/expert_binding.hpp"
 
 #include <cuda.h>
 #include <fcntl.h>
@@ -119,6 +121,7 @@ namespace prefill = mirage::experiments::deepseek_v41::serve;
 namespace wire = mirage::expert_transport;
 
 namespace {
+void noop_destroy(void*) noexcept {}
 
 using Clock = std::chrono::steady_clock;
 // A rank's fail-stop: report the reason, arm the exit, abort the collectives
@@ -605,20 +608,24 @@ class OwnerStore final : public model::ExpertStorePort {
                     domain.owned_expert_count == native::ep2_experts_per_rank)),
               "V4.1 routed domain ownership is not this rank's");
     const auto contract = local_.contract();
-    require(contract.kernel_id == "deepseek_v41.fp4_routed_expert.v1" &&
+    nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
+    require((nvfp4_ || contract.kernel_id == "deepseek_v41.fp4_routed_expert.v1") &&
                 contract.target_sm == "sm_121" &&
-                contract.quantization_id == "fp4-e2m1-ue8m0-group32-v1" &&
-                contract.block_alignment == 4096 && contract.block_bytes == 18'800'640 &&
-                contract.workspace_bytes_per_token == 52'480 && contract.supports_routed_launch,
+                (nvfp4_ ? contract.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && contract.block_bytes == 19'910'656 && contract.workspace_bytes_per_token == 11'149'568
+                        : contract.quantization_id == "fp4-e2m1-ue8m0-group32-v1" && contract.block_bytes == 18'800'640 && contract.workspace_bytes_per_token == 52'480) &&
+                contract.block_alignment == 4096 && contract.supports_routed_launch,
             "V4.1 routed Expert contract differs");
     const std::string kernel(contract.kernel_id), sm(contract.target_sm),
         quantization(contract.quantization_id);
-    const mirage::PackageKernelDescriptor package{
+    const mirage::PackageKernelDescriptor legacy_package{
         kernel.c_str(), sm.c_str(), quantization.c_str(), contract.block_bytes,
         contract.workspace_bytes_per_token, expert_views, std::size(expert_views),
         contract.block_alignment, contract.workspace_max_tokens};
+    auto package = legacy_package;
+    if (nvfp4_) package = mirage::experiments::deepseek_v41::dual_node::nvfp4_package_descriptor({contract.block_bytes, contract.workspace_bytes_per_token, contract.block_alignment, contract.workspace_max_tokens, {0,6'635'528,13'271'056}, {5'898'240,5'898'240,5'898'240}, {737'280,737'280,737'280}});
     const char* reason{};
-    instance_.reset(native::routed_plugin().create(activation_.get(), &package, &reason));
+    const auto& plugin = nvfp4_ ? native::nvfp4_routed_plugin() : native::routed_plugin();
+    instance_.reset(plugin.create(activation_.get(), &package, &reason));
     require(instance_ != nullptr,
             reason == nullptr ? "V4.1 EP Plugin activation failed" : reason);
     keys_.reserve(bindings_.size());
@@ -627,7 +634,11 @@ class OwnerStore final : public model::ExpertStorePort {
       speculator_ = std::thread([this] { speculator_loop(); });
     }
   }
-  ~OwnerStore() override { stop_speculator(); }
+  ~OwnerStore() override {
+    stop_speculator();
+    if (auto* value = instance_.release())
+      (nvfp4_ ? native::nvfp4_routed_plugin() : native::routed_plugin()).destroy(value);
+  }
 
   // MIRAGE_V41_LOOKAHEAD=0|1 (unset: 0; the resident Plugin reads the same
   // switch and computes the lookahead Routers), MIRAGE_V41_LOOKAHEAD_CAP:
@@ -679,7 +690,8 @@ class OwnerStore final : public model::ExpertStorePort {
                             const mirage::RoutedDomainDescriptorV1& domain) const override {
     local_.validate_routed_node(node, domain);
     const char* reason{};
-    require(native::routed_plugin().validate_node(instance_.get(), &node, &domain, &reason),
+    const auto& selected_plugin = nvfp4_ ? native::nvfp4_routed_plugin() : native::routed_plugin();
+    require(selected_plugin.validate_node(instance_.get(), &node, &domain, &reason),
             reason == nullptr ? "V4.1 EP routed node rejected" : reason);
   }
 
@@ -723,8 +735,9 @@ class OwnerStore final : public model::ExpertStorePort {
         ids_.data(),       count,              launch.tokens,    rank_,
         launch.inputs[0],  launch.inputs[2],   launch.outputs[0], launch.workspace,
         request.workspace_bytes, launch.stream};
-    require(native::launch_routed_owner_subset(instance_.get(), owner) ==
-                mirage::KernelStatusV1::success,
+    const auto status = nvfp4_ ? native::launch_nvfp4_owner_subset(instance_.get(), owner)
+                               : native::launch_routed_owner_subset(instance_.get(), owner);
+    require(status == mirage::KernelStatusV1::success,
             "V4.1 EP owner-subset launch failed");
     require(activation_->all_reduce_fp32(activation_->tensor_parallel_opaque, launch.outputs[0],
                                          launch.outputs[0], launch.tokens * hidden,
@@ -871,8 +884,9 @@ class OwnerStore final : public model::ExpertStorePort {
   bool stop_{false};
   std::thread speculator_;
   std::uint32_t rank_{}, begin_{};
+  bool nvfp4_{};
   std::unique_ptr<void, mirage::DestroyRoutedKernelV1> instance_{nullptr,
-                                                                 native::routed_plugin().destroy};
+    noop_destroy};
   std::array<mirage::RoutedExpertBindingV1, 16 * top_k> bindings_{};
   std::array<std::uint32_t, 16 * top_k> ordinals_{}, ids_{};
   std::vector<mirage::ExpertKey> keys_;
@@ -934,6 +948,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   if (rank == 0) result->route_log = RouteLog::from_env();
   result->registry.register_resident_plugin(native::resident_plugin(), result->activation);
   result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
+  result->registry.register_routed_expert_plugin(native::nvfp4_routed_plugin(), result->activation);
   const auto facts = package_facts(manifest);
   auto* raw = result.get();
   const model::ExpertStoreFactory factory{

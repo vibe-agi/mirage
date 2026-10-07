@@ -1,0 +1,39 @@
+# Task 5 implementation report
+
+## Implemented
+
+- Added native NVFP4 scalar/prefill routed execution: CUTLASS projections (W1/W3), clamped SwiGLU, W2, FP32 owner accumulation, and FP32 owner-partial add.
+- Added lease-bound NVFP4 owner entry and exact package/block/layout validation; registered legacy and NVFP4 plugins for activation.
+- Added `V41TargetContract`, native layout-to-package binding, admitted legacy/NVFP4 tuple selection, and a host target-contract test.
+- Added NVFP4 frontend card (`deepseek-v4.1-nvfp4`), provenance parsing/validation, readiness propagation, and `/healthz` provenance exposure.
+
+## Validation
+
+- `PYTHONPATH=src:. pytest -q tests/test_deepseek_v41_nvfp4_package.py tests/test_deepseek_v41_nvfp4_reference.py` — **23 passed**.
+- Host compile/run of `target_contract_test.cpp` with `-Wall -Wextra -Wpedantic -Werror` — **PASS**.
+- `git diff --check` — **PASS**.
+- Rust/CUDA builds and GPU execution were unavailable in this environment; controller must run readiness, scalar/prefill equality, TP2 lifecycle, and CUDA projection tests.
+
+## Self-review / concerns
+
+- CUDA code follows the admitted FP32 partial and SwiGLU clamp contract, but no local CUDA toolchain is present to compile or run it.
+- CMake now builds NVFP4 projection code as a static target linked by both prefill and plugin libraries to avoid duplicate object symbols.
+- Full dual-rank cancellation/fence and manifest integration remain controller-side GPU checks.
+
+## Review round 1 fixes
+
+- Production `v41_serve` now registers/selects the authenticated NVFP4 routed plugin and uses native package geometry; default builds compile the plugin with no-CUDA stubs.
+- Native projection adds a device finite scan and completion gate before success publication; SwiGLU retains the admitted gate/up clamps.
+- Added exact block alignment/size checks and host target/package binding tests.
+- Remaining controller-owned work: route-wire target/geometry identity and full cancellation/worker-exit/scalar-prefill equality fixtures require the remote two-rank harness; they were not claimed locally.
+
+## Review round 2 status: NEEDS_CONTEXT
+
+The requested authenticated cross-rank changes are blocked on two concrete
+interfaces absent from this snapshot: (1) the Task 7 generation-manifest target
+object schema (the current activation manifest has no source/overlay/package/build
+fields), and (2) a route-wire handshake/version contract for carrying target and
+slot geometry. `route_wire` currently fixes its payload and metrics schema around
+the legacy block size, so adding NVFP4 fields without that contract would accept
+mixed ranks or silently reinterpret frames. No placeholder implementation or GPU
+qualification claim was made.

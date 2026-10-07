@@ -4,6 +4,8 @@
 #include "route_wire.hpp"
 #include "../../../modules/expert_transport/peer_connection.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
+#include "expert_binding.hpp"
 #include "package_runtime_adapter.hpp"
 #include "sha256.hpp"
 #include "strict_json.hpp"
@@ -375,11 +377,14 @@ bool supported_tokens(const std::size_t tokens) noexcept {
 }
 
 void validate_owner_contract(const ExpertPoolRuntimeContractV1& contract) {
-  require(contract.kernel_id == kernel_id && contract.target_sm == target_sm &&
-              contract.quantization_id == quantization_id &&
-              contract.block_alignment == 4'096 &&
-              contract.block_bytes == expert_block_bytes &&
-              contract.workspace_bytes_per_token == workspace_bytes_per_token &&
+  const bool nv = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
+  require(contract.target_sm == target_sm && contract.block_alignment == 4'096 &&
+              (nv ? contract.block_bytes >= 19'906'584 &&
+                         contract.workspace_bytes_per_token == 11'149'568
+                  : contract.kernel_id == kernel_id &&
+                        contract.quantization_id == quantization_id &&
+                        contract.block_bytes == expert_block_bytes &&
+                        contract.workspace_bytes_per_token == workspace_bytes_per_token) &&
               contract.workspace_max_tokens == maximum_tokens &&
               contract.supports_routed_launch,
           "DeepSeek Owner Pool contract differs");
@@ -402,6 +407,7 @@ struct ClusterStore::Impl final {
   std::shared_ptr<const void> add_context_owner;
   native::ActivationInput add_activation{};
   void* add_instance{};
+  bool native_nvfp4{};
   CUcontext context{};
   CUdeviceptr remote_partial_device{};
   void* staging{};
@@ -441,7 +447,7 @@ struct ClusterStore::Impl final {
     CurrentContext current(context);
     if (cuCtxSynchronize() != CUDA_SUCCESS) std::terminate();
     if (add_instance != nullptr) {
-      native::routed_plugin().destroy(add_instance);
+      (native_nvfp4 ? native::nvfp4_routed_plugin() : native::routed_plugin()).destroy(add_instance);
       add_instance = nullptr;
     }
     add_context_owner.reset();
@@ -466,6 +472,7 @@ struct ClusterStore::Impl final {
 
     owner = std::make_unique<OwnerExecutor>(std::move(pool), config.layers(), 0);
     validate_owner_contract(owner->contract());
+    native_nvfp4 = owner->contract().kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
     require(hex(owner->device_uuid()) == config.owners[0].uuid,
             "DeepSeek Head GPU UUID differs");
 
@@ -475,20 +482,24 @@ struct ClusterStore::Impl final {
         std::shared_ptr<const void>(owner.get(), [](const void*) noexcept {});
     add_activation.expected_context = context;
     add_activation.context_owner = add_context_owner;
-    const PackageKernelDescriptor package{
-        kernel_id,
-        target_sm,
-        quantization_id,
-        static_cast<std::size_t>(expert_block_bytes),
-        workspace_bytes_per_token,
-        expert_views,
-        std::size(expert_views),
-        4'096,
-        maximum_tokens,
-    };
+    PackageKernelDescriptor package{};
+    if (native_nvfp4) {
+      const auto contract = owner->contract();
+      package = nvfp4_package_descriptor({contract.block_bytes,
+                                          contract.workspace_bytes_per_token,
+                                          contract.block_alignment, contract.workspace_max_tokens,
+                                          {0, 6'635'528, 13'271'056},
+                                          {5'898'240, 5'898'240, 5'898'240},
+                                          {737'280, 737'280, 737'280}});
+    } else {
+      package = {kernel_id, target_sm, quantization_id,
+                 static_cast<std::size_t>(expert_block_bytes), workspace_bytes_per_token,
+                 expert_views, std::size(expert_views), 4'096, maximum_tokens};
+    }
     const char* reason{};
     add_instance =
-        native::routed_plugin().create(&add_activation, &package, &reason);
+        (native_nvfp4 ? native::nvfp4_routed_plugin() : native::routed_plugin())
+            .create(&add_activation, &package, &reason);
     require(add_instance != nullptr,
             reason == nullptr ? "DeepSeek Head add Plugin activation failed"
                               : reason);
@@ -709,7 +720,10 @@ struct ClusterStore::Impl final {
       cuda(cuMemcpyHtoDAsync(remote_partial_device, remote_partial.data(),
                              remote_partial.size(), stream),
            "DeepSeek Head owner1 partial upload failed");
-      const auto add_status = native::add_routed_owner_partial(
+      const auto add_status = native_nvfp4
+          ? native::add_nvfp4_owner_partial(
+          {reinterpret_cast<const void*>(remote_partial_device), launch.outputs[0], tokens, launch.stream})
+          : native::add_routed_owner_partial(
           add_instance,
           {reinterpret_cast<const void*>(remote_partial_device),
            launch.outputs[0], tokens, launch.stream});

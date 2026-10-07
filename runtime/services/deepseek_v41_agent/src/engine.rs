@@ -100,6 +100,17 @@ pub struct BackendInfo {
     /// The backend starts a slot from another slot's state
     /// (`generate.fork_from`, `backend_ready.fork`).
     pub fork: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<TargetProvenance>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetProvenance {
+    pub source_revision: String,
+    pub overlay_sha256: String,
+    pub quantization_id: String,
+    pub package_sha256: [String; 2],
+    pub build_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

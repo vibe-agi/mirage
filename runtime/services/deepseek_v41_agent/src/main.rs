@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mirage_model_server::cursor_backend::CursorStdioBackend;
-use mirage_model_server::engine::{Engine, EngineConfig, SessionBackend};
+use mirage_model_server::engine::{Engine, EngineConfig, SessionBackend, TargetProvenance};
 use mirage_model_server::mock::{self, MockBackend};
 use mirage_model_server::model_card::{self, ModelCard};
 use mirage_model_server::server;
@@ -137,14 +137,13 @@ async fn serve(
     let setup = (|| -> Result<V4Service, String> {
         mode.validate_backend(backend.as_ref())?;
         let info = backend.info().clone();
-        if !is_mock
-            && !unverified
-            && (info.model != card.backend_model || info.vocab_size != card.vocab_size)
-        {
-            return Err(format!(
-                "backend identity {} / vocab {} differs from {} / {}",
-                info.model, info.vocab_size, card.backend_model, card.vocab_size
-            ));
+        if !is_mock && !unverified {
+            let expected = std::env::var("MIRAGE_TARGET_MANIFEST").ok().and_then(|path| {
+                let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+                let value = value.get("target").unwrap_or(&value);
+                serde_json::from_value::<TargetProvenance>(value.clone()).ok()
+            });
+            card.validate_backend(&info, expected.as_ref())?;
         }
         let engine = match &mode {
             CursorModeConfig::Serial => Engine::new(backend, engine_config),

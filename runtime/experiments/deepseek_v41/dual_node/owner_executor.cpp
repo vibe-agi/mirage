@@ -1,6 +1,9 @@
 #include "owner_executor.hpp"
 
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
+#include "target_contract.hpp"
+#include "expert_binding.hpp"
 
 #include <cuda.h>
 
@@ -23,7 +26,7 @@ using Clock = std::chrono::steady_clock;
 constexpr std::size_t layer_count = 40;
 constexpr std::size_t expert_count = 384;
 constexpr std::size_t experts_per_owner = expert_count / 2;
-constexpr std::size_t workspace_bytes_per_token = 52'480;
+  constexpr std::size_t workspace_bytes_per_token = 52'480;
 constexpr std::size_t weight_row_bytes = routes_per_token * sizeof(std::uint32_t);
 constexpr std::size_t hidden_capacity_bytes = maximum_tokens * hidden_bytes;
 constexpr std::size_t weights_capacity_bytes = maximum_tokens * weight_row_bytes;
@@ -181,7 +184,8 @@ struct Descriptor final {
   RoutedDomainDescriptorV1 domain;
 
   Descriptor(const std::uint32_t layer, const std::size_t capacity,
-             const std::size_t workspace_bytes)
+             const std::size_t workspace_bytes, const char* kid,
+             const char* sm)
       : operation("deepseek.owner.layer." + std::to_string(layer)),
         inputs{
             matrix_tensor("owner.hidden", capacity * hidden_bytes,
@@ -201,7 +205,7 @@ struct Descriptor final {
         output(matrix_tensor("owner.partial", capacity * partial_bytes,
                              ScalarType::fp32,
                              static_cast<std::int64_t>(capacity), 5'120)),
-        node{operation.c_str(), kernel_id, target_sm, workspace_bytes, 256,
+        node{operation.c_str(), kid, sm, workspace_bytes, 256,
              inputs.data(), inputs.size(), &output, 1, nullptr, 0, nullptr, 0},
         domain{layer, 0, expert_count, routes_per_token} {}
 };
@@ -217,13 +221,14 @@ struct OwnerExecutor::Impl final {
   std::vector<std::unique_ptr<Descriptor>> descriptors;
   std::array<std::byte, 16> uuid{};
   std::uint32_t owner_index{};
-  std::size_t capacity{}, workspace_bytes{}, arena_slots{}, page_count{};
+  std::size_t capacity{}, workspace_bytes{}, block_bytes{}, arena_slots{}, page_count{};
   CUdeviceptr hidden_device{}, weights_device{}, partial_device{}, workspace{};
   void* staging{};
   CUstream stream{};
   std::atomic_flag busy = ATOMIC_FLAG_INIT;
   std::atomic_bool stopped{false};
   OwnerExecutionEvidence evidence{};
+  bool native_nvfp4{};
 
   // Constructor-owned bounded request scratch. Repeated Experts across rows
   // point back to one stable-unique acquired Lease.
@@ -275,8 +280,8 @@ struct OwnerExecutor::Impl final {
         native::ActivationInput{context->value, context});
     runtime = std::move(admitted_pool);
     if (activation != nullptr) {
-      registry.register_routed_expert_plugin(native::routed_plugin(),
-                                             activation_input);
+      registry.register_routed_expert_plugin(native::routed_plugin(), activation_input);
+      registry.register_routed_expert_plugin(native::nvfp4_routed_plugin(), activation_input);
       runtime = PackageRuntime::activate(*activation, registry);
     }
     require(runtime != nullptr, "DeepSeek Owner PackageRuntime is absent");
@@ -288,17 +293,26 @@ struct OwnerExecutor::Impl final {
     std::memcpy(uuid.data(), actual_uuid.bytes, uuid.size());
 
     const auto contract = runtime->contract();
-    require(contract.kernel_id == kernel_id && contract.target_sm == target_sm &&
-                contract.quantization_id == quantization_id &&
-                contract.block_alignment == 4'096 &&
-                contract.block_bytes == expert_block_bytes &&
-                contract.workspace_bytes_per_token ==
-                    workspace_bytes_per_token &&
+    const auto& target = require_v41_target(contract.kernel_id == kernel_id
+                                                ? "deepseek-ai/DeepSeek-V4.1-Flash"
+                                                : "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+                                            contract.kernel_id == kernel_id
+                                                ? "dba1be0a40aa45a94ad051997016db3960a90277"
+                                                : "3431dde3247c13b5957f682b1e3c6fcae2566079",
+                                            contract.kernel_id, contract.quantization_id);
+    native_nvfp4 = target.backend == native::V41ExpertBackend::nvfp4_v1;
+    require(contract.target_sm == target_sm && contract.block_alignment == 4'096 &&
+                (target.backend == native::V41ExpertBackend::nvfp4_v1
+                     ? contract.block_bytes >= 19'906'584 &&
+                           contract.workspace_bytes_per_token == 11'149'568
+                     : contract.block_bytes == expert_block_bytes &&
+                           contract.workspace_bytes_per_token == workspace_bytes_per_token) &&
                 supported_capacity(contract.workspace_max_tokens) &&
                 contract.supports_routed_launch,
             "DeepSeek Owner routed Pool contract differs");
     capacity = contract.workspace_max_tokens;
-    workspace_bytes = capacity * workspace_bytes_per_token;
+    block_bytes = contract.block_bytes;
+    workspace_bytes = capacity * contract.workspace_bytes_per_token;
 
     const auto initial = runtime->snapshot();
     require(initial.expert_pages != 0 && initial.arena_slots != 0 &&
@@ -309,20 +323,22 @@ struct OwnerExecutor::Impl final {
     arena_slots = initial.arena_slots;
     page_count = initial.expert_pages;
 
-    const PackageKernelDescriptor package{
-        kernel_id,
-        target_sm,
-        quantization_id,
-        static_cast<std::size_t>(expert_block_bytes),
-        workspace_bytes_per_token,
-        views,
-        std::size(views),
-        4'096,
-        capacity,
-    };
+    PackageKernelDescriptor package{};
+    Nvfp4KernelLayout nv_layout{contract.block_bytes, contract.workspace_bytes_per_token,
+                                contract.block_alignment, capacity, {0, 6'635'528, 13'271'056},
+                                {5'898'240, 5'898'240, 5'898'240},
+                                {737'280, 737'280, 737'280}};
+    if (target.backend == native::V41ExpertBackend::nvfp4_v1)
+      package = nvfp4_package_descriptor(nv_layout);
+    else
+      package = {kernel_id, target_sm, quantization_id,
+                 static_cast<std::size_t>(expert_block_bytes), workspace_bytes_per_token,
+                 views, std::size(views), 4'096, capacity};
     const char* reason{};
-    primitives = native::routed_plugin().create(activation_input.get(), &package,
-                                                &reason);
+    const auto& selected = target.backend == native::V41ExpertBackend::nvfp4_v1
+                               ? native::nvfp4_routed_plugin()
+                               : native::routed_plugin();
+    primitives = selected.create(activation_input.get(), &package, &reason);
     require(primitives != nullptr,
             reason == nullptr ? "DeepSeek Owner native activation failed"
                               : reason);
@@ -330,10 +346,13 @@ struct OwnerExecutor::Impl final {
     descriptors.reserve(layers.size());
     for (const auto layer : layers) {
       auto descriptor =
-          std::make_unique<Descriptor>(layer, capacity, workspace_bytes);
+          std::make_unique<Descriptor>(layer, capacity, workspace_bytes,
+                                       native_nvfp4 ? "deepseek_v41.nvfp4_routed_expert.v1"
+                                                    : kernel_id,
+                                       target_sm);
       runtime->validate_routed_node(descriptor->node, descriptor->domain);
       reason = nullptr;
-      require(native::routed_plugin().validate_node(
+      require(selected.validate_node(
                   primitives, &descriptor->node, &descriptor->domain, &reason),
               reason == nullptr ? "DeepSeek Owner native node rejected"
                                 : reason);
@@ -362,7 +381,8 @@ struct OwnerExecutor::Impl final {
       std::terminate();
     }
     runtime.reset();
-    if (primitives != nullptr) native::routed_plugin().destroy(primitives);
+    if (primitives != nullptr)
+      (native_nvfp4 ? native::nvfp4_routed_plugin() : native::routed_plugin()).destroy(primitives);
     if (stream != nullptr && cuStreamDestroy(stream) != CUDA_SUCCESS) {
       std::terminate();
     }
@@ -475,7 +495,7 @@ struct OwnerExecutor::Impl final {
     const auto demand_metrics = lease.value.metrics();
     require(demand_metrics.filesystem_reads <= key_count &&
                 demand_metrics.useful_bytes ==
-                    demand_metrics.filesystem_reads * expert_block_bytes,
+                    demand_metrics.filesystem_reads * block_bytes,
             "DeepSeek stable-unique I/O accounting differs");
     evidence.metrics = {
         demand_metrics.filesystem_reads,
@@ -496,7 +516,7 @@ struct OwnerExecutor::Impl final {
                   key_index[entry.key.expert_id] != no_index &&
                   !received[entry.key.expert_id] && entry.generation != 0 &&
                   entry.page_index < page_count &&
-                  entry.block_bytes == expert_block_bytes &&
+                  entry.block_bytes == block_bytes &&
                   valid_range(entry.device_block, entry.block_bytes) &&
                   reinterpret_cast<std::uintptr_t>(entry.device_block) %
                           4'096 ==
@@ -508,8 +528,8 @@ struct OwnerExecutor::Impl final {
         const auto other =
             reinterpret_cast<std::uintptr_t>(entries[prior].device_block);
         require(entry.page_index != entries[prior].page_index &&
-                    !(address < other + expert_block_bytes &&
-                      other < address + expert_block_bytes),
+          !(address < other + block_bytes &&
+                      other < address + block_bytes),
                 "DeepSeek distinct Experts alias an actual Lease");
       }
       received[entry.key.expert_id] = true;
@@ -542,8 +562,14 @@ struct OwnerExecutor::Impl final {
     check_running();
     check_cancelled(cancelled);
     evidence.launched = true;
-    const auto status = native::launch_routed_owner_subset(
-        primitives,
+    const auto status = native_nvfp4
+                            ? native::launch_nvfp4_owner_subset(primitives, native::RoutedOwnerSubsetLaunch{
+        &(*descriptor)->node, &(*descriptor)->domain, bindings.data(), ordinals.data(),
+        expected_expert_ids.data(), routes.size(), tokens, owner,
+        reinterpret_cast<const void*>(hidden_device), reinterpret_cast<const void*>(weights_device),
+        reinterpret_cast<void*>(partial_device), reinterpret_cast<void*>(workspace),
+        workspace_bytes, stream})
+                            : native::launch_routed_owner_subset(primitives,
         {&(*descriptor)->node,
          &(*descriptor)->domain,
          routes.empty() ? nullptr : bindings.data(),

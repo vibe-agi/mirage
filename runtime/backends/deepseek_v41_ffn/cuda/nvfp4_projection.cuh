@@ -16,4 +16,17 @@ std::size_t nvfp4_scale_bytes(int rows,int k);
 std::size_t nvfp4_scale_offset(int row,int group,int rows,int k);
 // Diagnostic quantizer writes logical codes and physical scales without GEMM.
 cudaError_t nvfp4_quantize(const __nv_bfloat16*,int,int,const float*,void*,void*,int*,cudaStream_t);
+
+// Native routed-expert post-processing.  These tiny kernels deliberately
+// remain separate from the projection CUTLASS atom so the projection output
+// stays BF16 while the owner partial is accumulated in FP32.
+cudaError_t nvfp4_swiglu(const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                         __nv_bfloat16* output, int count, cudaStream_t stream);
+cudaError_t nvfp4_accumulate(const __nv_bfloat16* input, float* output,
+                             const float* weight, int rows, int hidden,
+                             cudaStream_t stream);
+cudaError_t nvfp4_add_fp32(const float* source, float* destination, int count,
+                           cudaStream_t stream);
+cudaError_t nvfp4_check_finite(const float* values, int count, int* flag,
+                               cudaStream_t stream);
 }

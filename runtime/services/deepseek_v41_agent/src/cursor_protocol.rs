@@ -1,5 +1,5 @@
 //! Closed schema3 wire types, bounded serialization, and operation validation.
-use crate::engine::{BackendInfo, BackendRequest, Rollback, Sampling, StopReason};
+use crate::engine::{BackendInfo, BackendRequest, Rollback, Sampling, StopReason, TargetProvenance};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
@@ -75,6 +75,8 @@ struct WireCapabilities {
     command_bytes: usize,
     event_bytes: usize,
     event_count: usize,
+    #[serde(default)]
+    provenance: Option<TargetProvenance>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +158,7 @@ pub fn parse_ready(bytes: &[u8]) -> Result<CursorCapabilities, String> {
         sampling: c.sampling,
         rollback_points: c.rollback_points,
         fork: c.fork,
+        provenance: c.provenance,
     };
     Ok(CursorCapabilities {
         schema_version: version as u32,

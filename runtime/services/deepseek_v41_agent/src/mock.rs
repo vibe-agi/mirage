@@ -328,6 +328,7 @@ impl MockCore {
             sampling: self.config.sampling,
             rollback_points: self.config.rollback_points,
             fork: self.config.fork,
+            provenance: None,
         }
     }
 

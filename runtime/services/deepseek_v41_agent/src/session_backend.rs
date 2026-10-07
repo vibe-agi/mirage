@@ -66,6 +66,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::engine::{
     BackendEvent, BackendInfo, BackendRequest, BackendRun, Rollback, Sampling, SessionBackend,
+    TargetProvenance,
     StopReason,
 };
 
@@ -106,6 +107,7 @@ pub struct WireSlot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WireEvent {
     BackendReady {
@@ -126,6 +128,8 @@ pub enum WireEvent {
         /// readiness lines).
         #[serde(default)]
         fork: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<TargetProvenance>,
     },
     Prefilled {
         schema_version: u32,
@@ -241,6 +245,7 @@ impl WireEvent {
             sampling: info.sampling,
             rollback_points: info.rollback_points,
             fork: info.fork,
+            provenance: info.provenance.clone(),
         }
     }
 
@@ -309,6 +314,7 @@ pub fn parse_ready(line: &str) -> Result<BackendInfo, String> {
             sampling,
             rollback_points,
             fork,
+            provenance,
         } if !model.is_empty()
             && model.len() <= 256
             && vocab_size > 0
@@ -333,6 +339,7 @@ pub fn parse_ready(line: &str) -> Result<BackendInfo, String> {
                 sampling,
                 rollback_points,
                 fork,
+                provenance,
             })
         }
         _ => Err("backend readiness differs from protocol v2".into()),
@@ -958,6 +965,7 @@ mod tests {
             sampling: true,
             rollback_points: true,
             fork: true,
+            provenance: None,
         };
         let ready = serde_json::to_string(&WireEvent::ready(&info)).unwrap();
         assert!(ready.starts_with(r#"{"event":"backend_ready","schema_version":2"#));

@@ -1,7 +1,11 @@
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+#include "nvfp4_projection.cuh"
+#endif
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <limits>
 #include <new>
 #include <string_view>
@@ -193,18 +197,154 @@ void* create(const void*, const PackageKernelDescriptor* package, const char** r
 
 void destroy(void* opaque) noexcept { delete static_cast<Instance*>(opaque); }
 
+KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descriptor,
+                             const RoutedDomainDescriptorV1* domain,
+                             const RoutedExpertBindingV1* routes, std::size_t route_count,
+                             const std::uint32_t* ordinals,
+                             std::size_t tokens, const void* hidden, const void* route_weights,
+                             void* partial, void* workspace, std::size_t workspace_bytes,
+                             void* raw_stream) noexcept {
+#ifndef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  static_cast<void>(opaque); static_cast<void>(descriptor); static_cast<void>(domain);
+  static_cast<void>(routes); static_cast<void>(route_count); static_cast<void>(ordinals);
+  static_cast<void>(tokens); static_cast<void>(hidden); static_cast<void>(route_weights);
+  static_cast<void>(partial); static_cast<void>(workspace); static_cast<void>(workspace_bytes);
+  static_cast<void>(raw_stream);
+  return KernelStatusV1::launch_failure;
+#else
+  constexpr auto invalid = static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
+  constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+  if (opaque == nullptr || descriptor == nullptr || domain == nullptr ||
+      routes == nullptr || hidden == nullptr || route_weights == nullptr ||
+      partial == nullptr || workspace == nullptr || raw_stream == nullptr ||
+      route_count == 0 || route_count > kTopK * 16 || tokens == 0 ||
+      tokens > 16 || !validate_node(opaque, descriptor, domain, nullptr) ||
+      workspace_bytes != descriptor->workspace_bytes)
+    return static_cast<KernelStatusV1>(invalid);
+  auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
+  if (cudaMemsetAsync(partial, 0, tokens * kHidden * sizeof(float), stream) != cudaSuccess)
+    return static_cast<KernelStatusV1>(failure);
+  const auto projection_ws = std::max({
+      nvfp4_projection_workspace_bytes(1, 2304, 5120),
+      nvfp4_projection_workspace_bytes(1, 5120, 1152)});
+  const std::size_t gate_offset = (projection_ws + 255) & ~std::size_t(255);
+  const std::size_t up_offset = gate_offset + 2304 * sizeof(std::uint16_t);
+  const std::size_t activation_offset = up_offset + 2304 * sizeof(std::uint16_t);
+  const std::size_t down_offset = activation_offset + 1152 * sizeof(std::uint16_t);
+  if (down_offset + kHidden * sizeof(std::uint16_t) > workspace_bytes)
+    return static_cast<KernelStatusV1>(invalid);
+  auto* scratch = static_cast<std::byte*>(workspace);
+  for (std::size_t i = 0; i < route_count; ++i) {
+    const auto& binding = routes[i];
+    if (binding.layer_id != domain->layer_id || binding.expert_id >= kExperts ||
+        binding.expected_generation == 0 || binding.device_block == nullptr ||
+        binding.block_bytes != kSlotBytes || binding.page_index == std::numeric_limits<std::size_t>::max() ||
+        reinterpret_cast<std::uintptr_t>(binding.device_block) % 4096 != 0)
+      return static_cast<KernelStatusV1>(invalid);
+    const auto ordinal = ordinals == nullptr ? i : ordinals[i];
+    const auto token = ordinal / kTopK;
+    if (token >= tokens) return static_cast<KernelStatusV1>(invalid);
+    const auto* base = static_cast<const std::byte*>(binding.device_block);
+    auto view = [&](std::size_t projection) {
+      Nvfp4ProjectionView result{};
+      result.weight = base + projection * 6'635'528;
+      result.block_scale = base + projection * 6'635'528 + 5'898'240;
+      result.weight_scale_2 = reinterpret_cast<const float*>(base + projection * 6'635'528 + 6'635'520);
+      result.input_scale = reinterpret_cast<const float*>(base + projection * 6'635'528 + 6'635'524);
+      result.n = projection == 1 ? 5120 : 2304;
+      result.k = projection == 1 ? 1152 : 5120;
+      return result;
+    };
+    const auto* row = static_cast<const __nv_bfloat16*>(hidden) + token * kHidden;
+    auto* gate = reinterpret_cast<__nv_bfloat16*>(scratch + gate_offset);
+    auto* up = reinterpret_cast<__nv_bfloat16*>(scratch + up_offset);
+    auto* activation = reinterpret_cast<__nv_bfloat16*>(scratch + activation_offset);
+    auto* down = reinterpret_cast<__nv_bfloat16*>(scratch + down_offset);
+    if (nvfp4_project(row, 1, view(0), gate, scratch, projection_ws, stream) != cudaSuccess ||
+        nvfp4_project(row, 1, view(2), up, scratch, projection_ws, stream) != cudaSuccess ||
+        nvfp4_swiglu(gate, up, activation, 1152, stream) != cudaSuccess ||
+        nvfp4_project(activation, 1, view(1), down, scratch, projection_ws, stream) != cudaSuccess ||
+        nvfp4_accumulate(down, static_cast<float*>(partial) + token * kHidden,
+                         static_cast<const float*>(route_weights) + ordinal, 1, kHidden, stream) != cudaSuccess)
+      return static_cast<KernelStatusV1>(failure);
+  }
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  auto* flag = reinterpret_cast<int*>(static_cast<std::byte*>(workspace) +
+                                      workspace_bytes - 256);
+  if (cudaMemsetAsync(flag, 0, sizeof(int), stream) != cudaSuccess ||
+      nvfp4_check_finite(static_cast<const float*>(partial),
+                         static_cast<int>(tokens * kHidden), flag, stream) != cudaSuccess)
+    return static_cast<KernelStatusV1>(failure);
+  if (cudaStreamSynchronize(stream) != cudaSuccess) return static_cast<KernelStatusV1>(failure);
+  int host_flag = 0;
+  if (cudaMemcpy(&host_flag, flag, sizeof(host_flag), cudaMemcpyDeviceToHost) != cudaSuccess ||
+      host_flag != 0)
+    return static_cast<KernelStatusV1>(failure);
+#endif
+  return KernelStatusV1::success;
+#endif
+}
+
 std::int32_t launch(void* opaque, const RoutedExpertLaunchV1* request) noexcept {
-  // Fail closed until the Task 5 target binder supplies the native package's
-  // activation and completion-fence ownership.  Crucially this callback never
-  // delegates to the MXFP4 plugin, so an admitted NVFP4 package cannot produce
-  // an unverified mixed-arithmetic result.
   if (opaque == nullptr || request == nullptr || request->descriptor == nullptr ||
-      !validate_node(opaque, request->descriptor, request->domain, nullptr))
+      request->domain == nullptr || request->routes == nullptr || request->inputs == nullptr ||
+      request->outputs == nullptr || request->route_count != request->tokens * kTopK ||
+      request->tokens == 0 || request->tokens > 16)
     return static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
-  return static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+  return static_cast<std::int32_t>(launch_native(
+      opaque, request->descriptor, request->domain, request->routes,
+      request->route_count, nullptr, request->tokens, request->inputs[0], request->inputs[2],
+      request->outputs[0], request->workspace, request->workspace_bytes, request->stream));
 }
 
 }  // namespace
+
+KernelStatusV1 launch_nvfp4_owner_subset(
+    void* instance, const RoutedOwnerSubsetLaunch& request) noexcept {
+  if (request.route_count == 0) {
+    if (request.partial == nullptr || request.stream == nullptr || request.tokens == 0)
+      return KernelStatusV1::invalid_launch;
+#ifndef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+    return KernelStatusV1::launch_failure;
+#else
+    return cudaMemsetAsync(request.partial, 0, request.tokens * kHidden * sizeof(float),
+                           reinterpret_cast<cudaStream_t>(request.stream)) == cudaSuccess
+               ? KernelStatusV1::success : KernelStatusV1::launch_failure;
+#endif
+  }
+  if (request.routes == nullptr || request.ordinals == nullptr ||
+      request.expected_expert_ids == nullptr || request.owner > 1)
+    return KernelStatusV1::invalid_launch;
+  // Owner ordinals are sparse in the global top-k matrix.  The native launch
+  // helper consumes the same row-major route order; compacting route weights
+  // is unnecessary because each owner subset keeps the original ordinal.
+  for (std::size_t i = 0; i < request.route_count; ++i) {
+    if (request.expected_expert_ids[i] != request.routes[i].expert_id ||
+        request.routes[i].expert_id / 192 != request.owner ||
+        request.ordinals[i] >= request.tokens * kTopK)
+      return KernelStatusV1::invalid_launch;
+  }
+  return launch_native(instance, request.descriptor, request.domain, request.routes,
+                       request.route_count, request.ordinals, request.tokens, request.hidden,
+                       request.route_weights, request.partial, request.workspace,
+                       request.workspace_bytes, request.stream);
+}
+
+KernelStatusV1 add_nvfp4_owner_partial(const RoutedOwnerAddLaunch& request) noexcept {
+#ifndef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  static_cast<void>(request);
+  return KernelStatusV1::launch_failure;
+#else
+  if (request.rank1 == nullptr || request.rank0 == nullptr || request.stream == nullptr ||
+      request.tokens == 0 || request.tokens > 16)
+    return KernelStatusV1::invalid_launch;
+  return nvfp4_add_fp32(static_cast<const float*>(request.rank1),
+                        static_cast<float*>(request.rank0),
+                        static_cast<int>(request.tokens * kHidden),
+                        reinterpret_cast<cudaStream_t>(request.stream)) == cudaSuccess
+             ? KernelStatusV1::success : KernelStatusV1::launch_failure;
+#endif
+}
 
 const RoutedExpertKernelPluginV1& nvfp4_routed_plugin() noexcept {
   static constexpr const char* ids[]{kKernelId};
