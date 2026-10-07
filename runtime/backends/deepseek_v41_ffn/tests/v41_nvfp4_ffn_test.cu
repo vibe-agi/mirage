@@ -93,7 +93,10 @@ void test_plugin_identity_and_fail_closed_launch() {
   mirage::RuntimeTensorDescriptorV1 route_weights{
       "route_weights", 2 * 6 * 4, mirage::ScalarType::fp32, 2, {2, 6, 0, 0}, {6, 1, 0, 0}};
   mirage::RuntimeTensorDescriptorV1 output{
-      "output", 2 * 5120 * 2, mirage::ScalarType::bf16, 2, {2, 5120, 0, 0}, {5120, 1, 0, 0}};
+      // The routed node is the TP2 owner partial: FP32 [tokens, hidden].
+      // ffn_finish consumes this after the FP32 all-reduce and does the final
+      // BF16 shared/residual cast.
+      "output", 2 * 5120 * 4, mirage::ScalarType::fp32, 2, {2, 5120, 0, 0}, {5120, 1, 0, 0}};
   std::array<mirage::RuntimeTensorDescriptorV1, 3> inputs{input, route_ids, route_weights};
   mirage::ResidentNodeDescriptorV1 node{
       "layer.0.experts", "deepseek_v41.nvfp4_routed_expert.v1", "sm_121",
@@ -161,6 +164,8 @@ void test_plugin_identity_and_fail_closed_launch() {
   malformed([](auto& values, auto&) { values[0].rank = 1; });
   malformed([](auto& values, auto&) { values[1].element_strides[1] = 0; });
   malformed([](auto& values, auto&) { values[0].shape[2] = 1; });
+  malformed([](auto&, auto& out) { out.dtype = mirage::ScalarType::bf16; });
+  malformed([](auto&, auto& out) { out.bytes -= sizeof(float); });
   auto bad_state = node;
   bad_state.mutable_state_count = 1;
   assert(!plugin.validate_node(instance, &bad_state, &domain, &reason));

@@ -166,3 +166,31 @@ passed **43 tests, 1 skipped, and 111 subtests**; the plugin passed
 `git diff --check`. CUDA configure/build, the capacity fixture, both-host
 execution, scalar/prefill equality, acquisition, and service startup remain
 unrun because this controller has no CUDA toolchain or device.
+
+## Round-5 scoped correction
+
+The native routed node now validates and publishes an FP32 partial with exact
+`[tokens, 5120]`, contiguous `[5120, 1]` layout and four-byte elements. This
+matches the rank Plan's `activation.layer.*.routed` buffer and the existing
+`ffn_finish` seam: both EP owners are FP32-all-reduced first, then the shared
+Expert/residual branch is rounded to BF16. BF16 remains the internal NVFP4
+projection and pair output representation in the prefill path; its
+`mirage_v41_prefill_ffn_partial` API already returns the same FP32 `y` partial,
+so no MXFP4 or prefill arithmetic was widened.
+
+The CUDA descriptor fixture now uses the FP32 partial and explicitly rejects
+BF16 output and an undersized byte extent. A new CUDA-independent
+`mirage_deepseek_v41_nvfp4_descriptor_contract_test` constructs the complete
+native package/node contract, accepts the exact FP32 output, and rejects both
+BF16 reinterpretation and BF16-sized storage. The Python package test also
+links every native routed node's output to its `ffn_finish` FP32 partial
+buffer, including the exact shape, strides, bytes and FP32 accumulation
+identity.
+
+Round-5 CPU/static evidence: the new descriptor contract test passed; the
+native plugin passed `g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror`; the
+focused package/source/rank suites passed **43 tests, 1 skipped, and 111
+subtests**; and `git diff --check` passed. CUDA configure/build, native
+scalar activation/fences, scalar/prefill byte equality, both-host execution,
+model acquisition and service startup remain unrun because this controller
+has no CUDA toolchain or device; they are Task 5 or later gates.

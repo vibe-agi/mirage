@@ -610,6 +610,20 @@ add_test(NAME mirage_deepseek_v41_prefill_ffn_test COMMAND mirage_deepseek_v41_p
 set_tests_properties(mirage_deepseek_v41_prefill_ffn_test PROPERTIES LABELS "cuda;sm121" TIMEOUT 900)
 
 if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+  # CUDA-independent contract gate: the native routed node publishes an FP32
+  # owner partial, matching the rank Plan/ffn_finish TP2 collective seam.
+  add_executable(mirage_deepseek_v41_nvfp4_descriptor_contract_test
+    src/nvfp4_plugin.cpp tests/v41_nvfp4_descriptor_contract_test.cpp)
+  target_compile_features(mirage_deepseek_v41_nvfp4_descriptor_contract_test PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_nvfp4_descriptor_contract_test PRIVATE
+    include ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+  target_compile_options(mirage_deepseek_v41_nvfp4_descriptor_contract_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME mirage_deepseek_v41_nvfp4_descriptor_contract_test
+    COMMAND mirage_deepseek_v41_nvfp4_descriptor_contract_test)
+  set_tests_properties(mirage_deepseek_v41_nvfp4_descriptor_contract_test PROPERTIES
+    LABELS "contract" TIMEOUT 30)
+
   add_executable(mirage_deepseek_v41_nvfp4_ffn_test tests/v41_nvfp4_ffn_test.cu)
   target_compile_features(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE cxx_std_20)
   target_include_directories(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE

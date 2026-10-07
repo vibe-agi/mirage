@@ -173,8 +173,12 @@ bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node,
                             kTopK, sizeof(std::int32_t), reason) ||
       !valid_runtime_tensor(node->inputs[2], ScalarType::fp32, capacity,
                             kTopK, sizeof(float), reason) ||
-      !valid_runtime_tensor(node->outputs[0], ScalarType::bf16, capacity,
-                            kHidden, sizeof(std::uint16_t), reason))
+      // The routed Expert publishes an FP32 owner partial.  TP2 all-reduces
+      // this buffer before ffn_finish performs the BF16 shared-Expert add and
+      // residual cast; keeping the node output BF16 would lose the admitted
+      // accumulation contract before the collective.
+      !valid_runtime_tensor(node->outputs[0], ScalarType::fp32, capacity,
+                            kHidden, sizeof(float), reason))
     return false;
   return true;
 }

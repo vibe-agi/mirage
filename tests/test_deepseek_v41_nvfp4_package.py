@@ -240,6 +240,24 @@ class Nvfp4PackageContractTest(unittest.TestCase):
              for domain in plan["routed_domains"]},
             {(0, 384, 0, 192)},
         )
+        # The native routed node publishes an FP32 owner partial.  ffn_finish
+        # consumes that same buffer after TP2 FP32 all-reduce and only then
+        # casts the routed-plus-shared branch to BF16.
+        buffers = {item["buffer_id"]: item for item in plan["buffers"]}
+        routed_nodes = [node for node in plan["nodes"] if node["node_kind"] == "routed-expert"]
+        self.assertEqual(len(routed_nodes), 40)
+        for expert in routed_nodes:
+            routed_id = expert["outputs"][0]
+            routed = buffers[routed_id]
+            self.assertEqual(
+                (routed["dtype"], routed["shape"], routed["element_strides"], routed["bytes"]),
+                ("fp32", [1, 5120], [5120, 1], 5120 * 4),
+            )
+            layer = expert["node_id"].split(".")[1]
+            finish = next(node for node in plan["nodes"]
+                          if node["node_id"] == f"layer.{layer}.ffn_finish")
+            self.assertEqual(finish["inputs"][1], routed_id)
+        self.assertEqual(plan["identity"]["accumulation_dtype"], "fp32")
 
     def test_corrupt_or_partial_source_never_publishes(self):
         """A missing acquisition receipt or a changed pinned file leaves no stage."""
