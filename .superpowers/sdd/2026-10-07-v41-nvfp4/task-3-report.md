@@ -44,3 +44,12 @@ the audited rank plan and physical manifest.
 Focused validation after hardening: `tests/test_deepseek_v41_nvfp4_package.py`
 and `tests/test_deepseek_v41_rank_package.py` passed (20 passed, 1 skipped, 99
 subtests). Full acquisition and CUDA execution remain intentionally unrun.
+
+## Round 2 hardening
+
+The package CLI now refuses before staging in the absence of the complete
+generic publication wiring, so empty metadata directories cannot be mistaken
+for runtime packages. Acquisition additionally binds the gate to Task 2
+commit `8310200` and the pinned shard-header map. Layout extension facts are
+optional for the original Task 2 producer but strictly type-checked whenever
+present; version-1 producer facts remain consumable.

@@ -24,6 +24,10 @@ def _sha(path: Path) -> str:
 def build_package(source: Path, layout: Path, rank: int, output: Path) -> dict[str, object]:
     if rank not in (0, 1): raise MirageError("rank must be 0 or 1")
     loaded = load_nvfp4_kernel_layout(layout)
+    # The generic resident/expert publication wiring is not available in this
+    # standalone CLI yet.  Refuse before creating a stage rather than ever
+    # publishing an empty directory that looks runtime-ready.
+    raise MirageError("NVFP4 package builder is unavailable until resident/expert publication is wired")
     source = source.expanduser().resolve(); output = output.expanduser().resolve()
     receipt_path = source / "acquisition.json"
     if not receipt_path.is_file(): raise MirageError("source acquisition receipt is missing")

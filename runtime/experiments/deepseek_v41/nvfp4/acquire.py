@@ -59,7 +59,8 @@ def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT) -> di
         raise MirageError("recorded Task 2 gate is required before full acquisition")
     try: gate = json.loads(gate_path.read_bytes())
     except (OSError, json.JSONDecodeError) as exc: raise MirageError("invalid Task 2 gate") from exc
-    if (gate.get("qualified") is not True or gate.get("hardware_runtime_sm") != "sm_121"
+    if (gate.get("qualified") is not True or gate.get("task2_commit") != "8310200"
+            or gate.get("hardware_runtime_sm") != "sm_121"
             or gate.get("shard_headers_sha256") != SHARD_HEADERS_SHA256):
         raise MirageError("Task 2 gate does not authorize native acquisition")
     prior_path = output / "acquisition.json"

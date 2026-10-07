@@ -63,19 +63,19 @@ class Nvfp4KernelLayout:
 
     @property
     def alignment(self) -> int:
-        return int(self.raw["alignment"])
+        return int(self.raw.get("alignment", 4096))
 
     @property
     def slot_bytes(self) -> int:
-        return int(self.raw["slot_bytes"])
+        return int(self.raw.get("slot_bytes", MIN_SLOT_BYTES))
 
     @property
     def scratch_bytes(self) -> int:
-        return int(self.raw["scratch_bytes"])
+        return int(self.raw.get("scratch_bytes", 52_480))
 
     @property
     def views(self) -> dict[str, dict[str, object]]:
-        return dict(self.raw["views"])
+        return dict(self.raw.get("views", {}))
 
     def scale_bytes(self, rows: int, columns: int) -> int:
         if rows <= 0 or columns <= 0:
@@ -102,10 +102,11 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
     }
     if not required <= set(value) or "layout_sha256" not in value:
         raise MirageError("NVFP4 kernel layout fields are incomplete")
-    if not isinstance(value.get("views"), dict) or not isinstance(value.get("alignment"), int):
-        raise MirageError("NVFP4 kernel layout view contract is missing")
-    if not isinstance(value.get("slot_bytes"), int) or not isinstance(value.get("scratch_bytes"), int):
-        raise MirageError("NVFP4 kernel layout memory facts are missing")
+    if "views" in value and not isinstance(value["views"], dict):
+        raise MirageError("NVFP4 kernel layout views are malformed")
+    for key in ("alignment", "slot_bytes", "scratch_bytes"):
+        if key in value and (isinstance(value[key], bool) or not isinstance(value[key], int) or value[key] <= 0):
+            raise MirageError(f"NVFP4 kernel layout {key} is malformed")
     checks = {
         "schema_version": 1, "code_arch": CODE_ARCH,
         "hardware_compute_capability": "12.1", "layout_id": "mirage.nvfp4.cutlass.sm121.v1",
