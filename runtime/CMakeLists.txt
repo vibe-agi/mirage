@@ -277,8 +277,14 @@ endif()
 
 option(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN
        "Build the bounded official DeepSeek-V4.1 layer0 FFN acceptance" OFF)
+option(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+       "Enable the native NVIDIA DeepSeek-V4.1 NVFP4 expert backend" OFF)
 option(MIRAGE_BUILD_DEEPSEEK_V4_ROUTED
        "Build the bounded official DeepSeek-V4 routed owner Plugin" OFF)
+if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4 AND NOT MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN)
+  message(FATAL_ERROR
+    "MIRAGE_BUILD_DEEPSEEK_V41_NVFP4 requires MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN")
+endif()
 if(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN OR MIRAGE_BUILD_DEEPSEEK_V4_ROUTED)
   # Token sampler (M7/M7b: temperature / top-k / top-p, exact definition in
   # backends/deepseek_v4_ffn/include/mirage/backends/deepseek_v4_ffn/sampler.hpp),

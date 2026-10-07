@@ -187,7 +187,11 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
             raise MirageError(f"NVFP4 kernel layout {key} is unsupported")
     if not isinstance(value["layout_sha256"], str):
         raise MirageError("NVFP4 layout hash is malformed")
-    digest_value = dict(hash_input)
+    # Version 2 authenticates the exact normalized representation consumed by
+    # the compiler (including defaulted view facts).  Older synthetic fixtures
+    # remain readable for legacy-package regression tests and use their
+    # historical pre-normalization digest.
+    digest_value = dict(value) if value.get("layout_hash_version") == 2 else dict(hash_input)
     supplied = digest_value.pop("layout_sha256", None)
     digest = hashlib.sha256(_canonical(digest_value)).hexdigest()
     if supplied is not None and supplied != digest:

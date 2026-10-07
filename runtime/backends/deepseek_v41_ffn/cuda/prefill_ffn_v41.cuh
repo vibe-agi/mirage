@@ -49,6 +49,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "mirage/backends/deepseek_v41_ffn/expert_backend.hpp"
+
+using mirage::backends::deepseek_v41_ffn::V41ExpertBackend;
 
 #define MIRAGE_V41_PREFILL_HIDDEN 5120
 #define MIRAGE_V41_PREFILL_INTER 2304
@@ -103,6 +106,9 @@ typedef struct MirageV41PrefillHc {
 // survives a layer (route() rebuilds it). 0 for invalid arguments.
 size_t mirage_v41_prefill_ffn_workspace_bytes(int max_rows, int max_wave_pairs);
 
+size_t mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend backend,
+                                                   int max_rows, int max_wave_pairs);
+
 // owner 0 applies Experts [0, 192), owner 1 [192, 384). wave_target_pairs:
 // expert() itself launches once the queue holds at least this many pairs (0:
 // automatic, max(2048, layer pairs / 4); max_wave_pairs: only launch() and
@@ -112,6 +118,12 @@ size_t mirage_v41_prefill_ffn_workspace_bytes(int max_rows, int max_wave_pairs);
 cudaError_t mirage_v41_prefill_ffn_create(int max_rows, int max_wave_pairs, int wave_target_pairs,
                                           int owner, void* workspace, size_t workspace_bytes,
                                           MirageV41PrefillFfn** out);
+
+cudaError_t mirage_v41_prefill_ffn_create_for(V41ExpertBackend backend,
+                                              int max_rows, int max_wave_pairs,
+                                              int wave_target_pairs, int owner,
+                                              void* workspace, size_t workspace_bytes,
+                                              MirageV41PrefillFfn** out);
 void mirage_v41_prefill_ffn_destroy(MirageV41PrefillFfn* ffn);
 
 // Starts a layer: x is the FFN input (ffn_norm output), BF16 [super-chunk

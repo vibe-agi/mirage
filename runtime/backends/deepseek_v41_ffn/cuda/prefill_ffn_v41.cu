@@ -36,6 +36,9 @@
 // cp.async activation ring and cooperatively stream / convert the weight
 // columns (FP4 -> E4M3) into double-buffered shared memory.
 #include "prefill_ffn_v41.cuh"
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+#include "nvfp4_projection.cuh"
+#endif
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -287,6 +290,21 @@ __global__ void __launch_bounds__(320) zero_pairs_kernel(uint16_t* __restrict__ 
                                            16 * static_cast<int>(threadIdx.x));
   target[0] = make_uint4(0U, 0U, 0U, 0U);
   target[1] = make_uint4(0U, 0U, 0U, 0U);
+}
+
+// Native NVFP4 uses the same ordered route combine as the legacy path, but
+// keeps the intermediate in BF16 so the projection kernel's output can be
+// consumed without a host readback or an allocation.  The route weight is
+// read from the device pair table produced by place_pairs_kernel.
+__global__ void __launch_bounds__(256) nvfp4_weighted_swiglu_kernel(
+    const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ up,
+    const float* __restrict__ weight, __nv_bfloat16* __restrict__ out, int elements) {
+  const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (index >= elements) return;
+  const float g = fminf(__bfloat162float(gate[index]), 10.0F);
+  const float u = fminf(fmaxf(__bfloat162float(up[index]), -10.0F), 10.0F);
+  const float value = __fmul_rn(*weight, __fmul_rn(g / (1.0F + expf(-g)), u));
+  out[index] = __float2bfloat16_rn(value);
 }
 
 // predict(): this owner's per-Expert counts of speculative routes (no route
@@ -1342,14 +1360,15 @@ constexpr std::size_t align256(std::size_t value) { return (value + 255) & ~std:
 
 struct Layout {
   std::size_t row_ids, route_ids, route_weights, x_fp8, x_scale, counts, offsets, status, row_count,
-      row_pair, pair_row, pair_weight, pair_rank, h, h_scale, pair_out, shared, y, total;
+      row_pair, pair_row, pair_weight, pair_rank, h, h_scale, pair_out, shared, y,
+      x_bf16, nv_gate, nv_up, nv_hidden, nv_scratch, total;
   std::size_t logits;  // aliases pair_out (only used during route)
 };
 
 // Per super-chunk row: routes, E4M3 x + FP32 scales, pair bookkeeping (6
 // pairs), shared Expert output (BF16) and y (FP32); per ring pair: h (E4M3 +
 // FP32 scales, launch-local) and the BF16 down output (slot pair % ring). Nothing survives a layer.
-Layout layout(int max_rows, int max_wave_pairs) {
+Layout layout(V41ExpertBackend backend, int max_rows, int max_wave_pairs) {
   const std::size_t rows = static_cast<std::size_t>(max_rows);
   const std::size_t pairs = rows * kTopK;
   const std::size_t wave = static_cast<std::size_t>(max_wave_pairs);
@@ -1380,6 +1399,21 @@ Layout layout(int max_rows, int max_wave_pairs) {
   l.logits = l.pair_out;
   l.shared = take(rows * kHidden * 2);
   l.y = take(rows * kHidden * 4);
+  if (backend == V41ExpertBackend::nvfp4_v1) {
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+    // NVFP4 consumes the original BF16 activation.  The legacy path only
+    // needs its quantized E4M3 copy above, so retain this extra view only for
+    // the explicitly selected native backend.
+    l.x_bf16 = take(rows * kHidden * 2);
+    l.nv_gate = take(wave * kInter * 2);
+    l.nv_up = take(wave * kInter * 2);
+    l.nv_hidden = take(wave * kInter * 2);
+    l.nv_scratch = take(std::max(nvfp4_projection_workspace_bytes(512, kInter, kHidden),
+                                 nvfp4_projection_workspace_bytes(512, kHidden, kInter)));
+#else
+    return {};
+#endif
+  }
   l.total = at;
   return l;
 }
@@ -1454,11 +1488,13 @@ int choose_bm(int pairs, int experts, int forced) {
   return average >= 64 ? 128 : 64;
 }
 
+
 }  // namespace v41_prefill
 
 // ------------------------------------------------------------------ context
 struct MirageV41PrefillFfn {
   int max_rows{}, max_wave_pairs{}, wave_target{}, owner{};
+  V41ExpertBackend backend{V41ExpertBackend::mxfp4_v1};
   int layer_target{};  // this layer's auto-launch threshold
   uint8_t* workspace{};
   v41_prefill::Layout at{};
@@ -1511,6 +1547,82 @@ struct MirageV41PrefillFfn {
 };
 
 namespace v41_prefill {
+
+constexpr std::size_t nv_projection_span = 6'635'528;
+constexpr std::size_t nv_weight_offset = 0;
+constexpr std::size_t nv_scale_offset = 5'898'240;
+constexpr std::size_t nv_weight_scale_2_offset = 6'635'520;
+constexpr std::size_t nv_input_scale_offset = 6'635'524;
+
+cudaError_t launch_nv_wave(MirageV41PrefillFfn* f, Wave& wave, cudaStream_t stream) {
+#ifndef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  (void)f;
+  (void)wave;
+  (void)stream;
+  return cudaErrorNotSupported;
+#else
+  if (f == nullptr || f->backend != V41ExpertBackend::nvfp4_v1) return cudaErrorInvalidValue;
+  const auto* x = reinterpret_cast<const __nv_bfloat16*>(f->workspace + f->at.x_bf16);
+  auto* gate = reinterpret_cast<__nv_bfloat16*>(f->workspace + f->at.nv_gate);
+  auto* up = reinterpret_cast<__nv_bfloat16*>(f->workspace + f->at.nv_up);
+  auto* hidden = reinterpret_cast<__nv_bfloat16*>(f->workspace + f->at.nv_hidden);
+  auto* scratch = f->workspace + f->at.nv_scratch;
+  for (int expert_index = 0; expert_index < wave.experts; ++expert_index) {
+    const int begin = wave.pair_begin[expert_index];
+    const int end = wave.pair_end[expert_index];
+    const int local_begin = wave.h_begin[expert_index];
+    const auto* block = static_cast<const std::uint8_t*>(wave.block[expert_index]);
+    if (block == nullptr) return cudaErrorInvalidValue;
+    const Nvfp4ProjectionView w1{
+        block + nv_projection_span * 0 + nv_weight_offset,
+        block + nv_projection_span * 0 + nv_scale_offset,
+        reinterpret_cast<const float*>(block + nv_projection_span * 0 + nv_weight_scale_2_offset),
+        reinterpret_cast<const float*>(block + nv_projection_span * 0 + nv_input_scale_offset),
+        kInter, kHidden};
+    const Nvfp4ProjectionView w2{
+        block + nv_projection_span * 1 + nv_weight_offset,
+        block + nv_projection_span * 1 + nv_scale_offset,
+        reinterpret_cast<const float*>(block + nv_projection_span * 1 + nv_weight_scale_2_offset),
+        reinterpret_cast<const float*>(block + nv_projection_span * 1 + nv_input_scale_offset),
+        kHidden, kInter};
+    const Nvfp4ProjectionView w3{
+        block + nv_projection_span * 2 + nv_weight_offset,
+        block + nv_projection_span * 2 + nv_scale_offset,
+        reinterpret_cast<const float*>(block + nv_projection_span * 2 + nv_weight_scale_2_offset),
+        reinterpret_cast<const float*>(block + nv_projection_span * 2 + nv_input_scale_offset),
+        kInter, kHidden};
+    for (int pair = begin; pair < end; ++pair) {
+      const int local = local_begin + pair - begin;
+      const int row = f->ptr<int32_t>(f->at.pair_row)[pair];
+      auto* gate_row = gate + static_cast<std::size_t>(local) * kInter;
+      auto* up_row = up + static_cast<std::size_t>(local) * kInter;
+      auto* hidden_row = hidden + static_cast<std::size_t>(local) * kInter;
+      if (cudaError_t status = nvfp4_project(x + static_cast<std::size_t>(row) * kHidden, 1, w1,
+                                              gate_row, scratch,
+                                              nvfp4_projection_workspace_bytes(512, kInter, kHidden), stream);
+          status != cudaSuccess)
+        return status;
+      if (cudaError_t status = nvfp4_project(x + static_cast<std::size_t>(row) * kHidden, 1, w3,
+                                              up_row, scratch,
+                                              nvfp4_projection_workspace_bytes(512, kInter, kHidden), stream);
+          status != cudaSuccess)
+        return status;
+      nvfp4_weighted_swiglu_kernel<<<(kInter + 255) / 256, 256, 0, stream>>>(
+          gate_row, up_row, f->ptr<float>(f->at.pair_weight) + pair, hidden_row, kInter);
+      if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+      auto* out = f->ptr<__nv_bfloat16>(f->at.pair_out) +
+                  static_cast<std::size_t>(pair % f->max_wave_pairs) * kHidden;
+      if (cudaError_t status = nvfp4_project(hidden_row, 1, w2, out, scratch,
+                                              nvfp4_projection_workspace_bytes(512, kHidden, kInter), stream);
+          status != cudaSuccess)
+        return status;
+    }
+  }
+  ++f->waves;
+  return cudaSuccess;
+#endif
+}
+
 
 cudaError_t prepare_kernels() {
   cudaError_t status = cudaSuccess;
@@ -1595,6 +1707,8 @@ cudaError_t launch_shared(MirageV41PrefillFfn* f, cudaStream_t stream) {
 
 // One grouped launch over the pieces of `wave` (up + down into the ring).
 cudaError_t launch_wave(MirageV41PrefillFfn* f, Wave& wave, int pairs, cudaStream_t stream) {
+  if (f->backend == V41ExpertBackend::nvfp4_v1)
+    return launch_nv_wave(f, wave, stream);
   if (f->small_rows != 0) {  // every piece <= small_rows pairs: the twins' schedule
     GemmArgs up{};
     up.a = f->ptr<uint8_t>(f->at.x_fp8);
@@ -1741,19 +1855,27 @@ void reset_layer(MirageV41PrefillFfn* f) {
 }  // namespace v41_prefill
 
 // ------------------------------------------------------------------ C entries
-extern "C" size_t mirage_v41_prefill_ffn_workspace_bytes(int max_rows, int max_wave_pairs) {
+extern "C" size_t mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend backend,
+                                                               int max_rows, int max_wave_pairs) {
   if (max_rows <= 0 || max_rows > v41_prefill::kMaxRows || max_wave_pairs < 1024 ||
       max_wave_pairs > v41_prefill::kMaxRows * v41_prefill::kTopK)
     return 0;
-  return v41_prefill::layout(max_rows, max_wave_pairs).total;
+  if (backend != V41ExpertBackend::mxfp4_v1 && backend != V41ExpertBackend::nvfp4_v1)
+    return 0;
+  return v41_prefill::layout(backend, max_rows, max_wave_pairs).total;
 }
 
-extern "C" cudaError_t mirage_v41_prefill_ffn_create(int max_rows, int max_wave_pairs, int wave_target_pairs,
-                                                     int owner, void* workspace, size_t workspace_bytes,
-                                                     MirageV41PrefillFfn** out) {
+extern "C" size_t mirage_v41_prefill_ffn_workspace_bytes(int max_rows, int max_wave_pairs) {
+  return mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend::mxfp4_v1, max_rows, max_wave_pairs);
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_create_for(V41ExpertBackend backend, int max_rows,
+                                                          int max_wave_pairs, int wave_target_pairs,
+                                                          int owner, void* workspace, size_t workspace_bytes,
+                                                          MirageV41PrefillFfn** out) {
   if (out == nullptr) return cudaErrorInvalidValue;
   *out = nullptr;
-  const std::size_t need = mirage_v41_prefill_ffn_workspace_bytes(max_rows, max_wave_pairs);
+  const std::size_t need = mirage_v41_prefill_ffn_workspace_bytes_for(backend, max_rows, max_wave_pairs);
   if (need == 0 || workspace == nullptr || workspace_bytes < need || (owner != 0 && owner != 1) ||
       reinterpret_cast<std::uintptr_t>(workspace) % 256 != 0 || wave_target_pairs < 0)
     return cudaErrorInvalidValue;
@@ -1764,8 +1886,9 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create(int max_rows, int max_wave_
   f->max_wave_pairs = max_wave_pairs;
   f->wave_target = wave_target_pairs;
   f->owner = owner;
+  f->backend = backend;
   f->workspace = static_cast<uint8_t*>(workspace);
-  f->at = v41_prefill::layout(max_rows, max_wave_pairs);
+  f->at = v41_prefill::layout(backend, max_rows, max_wave_pairs);
   // Mapped: route()'s publish kernel writes counts / status / span ids and the
   // sequence flag straight into it (route_poll() reads them without a sync).
   cudaError_t status = cudaHostAlloc(reinterpret_cast<void**>(&f->host), v41_prefill::kHostWords * sizeof(uint32_t),
@@ -1787,6 +1910,13 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create(int max_rows, int max_wave_
   }
   *out = f;
   return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_create(int max_rows, int max_wave_pairs, int wave_target_pairs,
+                                                     int owner, void* workspace, size_t workspace_bytes,
+                                                     MirageV41PrefillFfn** out) {
+  return mirage_v41_prefill_ffn_create_for(V41ExpertBackend::mxfp4_v1, max_rows, max_wave_pairs,
+                                           wave_target_pairs, owner, workspace, workspace_bytes, out);
 }
 
 extern "C" void mirage_v41_prefill_ffn_destroy(MirageV41PrefillFfn* ffn) {
@@ -1866,6 +1996,23 @@ cudaError_t enqueue_route(MirageV41PrefillFfn* f, const MirageV41PrefillFfnWeigh
   f->rows = total;
   f->weights = weights;
   std::memset(f->counts, 0, sizeof(f->counts));
+  if (f->backend == V41ExpertBackend::nvfp4_v1) {
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+    // Keep the source BF16 rows for the native projection path.  The legacy
+    // path intentionally retains only its E4M3 activation view.
+    for (int i = 0; i < intervals; ++i) {
+      const auto bytes = static_cast<std::size_t>(rows[i].end - rows[i].begin) * kHidden * sizeof(__nv_bfloat16);
+      if (const cudaError_t copy = cudaMemcpyAsync(
+              f->ptr<__nv_bfloat16>(f->at.x_bf16) + static_cast<std::size_t>(list.offset[i]) * kHidden,
+              static_cast<const __nv_bfloat16*>(x) + static_cast<std::size_t>(rows[i].begin) * kHidden,
+              bytes, cudaMemcpyDeviceToDevice, stream);
+          copy != cudaSuccess)
+        return copy;
+    }
+#else
+    return cudaErrorNotSupported;
+#endif
+  }
   if (total == 0) {  // nothing to publish: consumed at once
     f->pending = true;
     f->pending_empty = true;

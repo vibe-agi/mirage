@@ -264,6 +264,11 @@ set(v41_long_context_sources
 add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
   cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu ${v41_long_context_sources}
   ${generated_headers})
+if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+  target_sources(mirage_deepseek_v41_ffn_plugin PRIVATE src/nvfp4_plugin.cpp)
+  target_compile_definitions(mirage_deepseek_v41_ffn_plugin
+    PRIVATE MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+endif()
 target_compile_features(mirage_deepseek_v41_ffn_plugin PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_ffn_plugin
   PUBLIC include ${CMAKE_CURRENT_SOURCE_DIR}/../../include
@@ -549,10 +554,22 @@ set_tests_properties(mirage_deepseek_v41_long_context_layer_test PROPERTIES
 add_library(mirage_deepseek_v41_prefill_ffn STATIC cuda/prefill_ffn_v41.cu)
 set_target_properties(mirage_deepseek_v41_prefill_ffn PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(mirage_deepseek_v41_prefill_ffn PUBLIC cxx_std_20)
-target_include_directories(mirage_deepseek_v41_prefill_ffn PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_include_directories(mirage_deepseek_v41_prefill_ffn PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/cuda" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(mirage_deepseek_v41_prefill_ffn PUBLIC CUDA::cudart PRIVATE CUDA::cuda_driver)
 target_compile_options(mirage_deepseek_v41_prefill_ffn PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=-Wall,-Wextra,-Werror>")
+if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+  if(NOT MIRAGE_CUTLASS_SOURCE_DIR)
+    message(FATAL_ERROR "Native V4.1 NVFP4 requires the pinned MIRAGE_CUTLASS_SOURCE_DIR")
+  endif()
+  target_sources(mirage_deepseek_v41_prefill_ffn PRIVATE cuda/nvfp4_projection.cu)
+  target_compile_definitions(mirage_deepseek_v41_prefill_ffn
+    PRIVATE MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+  target_include_directories(mirage_deepseek_v41_prefill_ffn PRIVATE
+    "${MIRAGE_CUTLASS_SOURCE_DIR}/include"
+    "${MIRAGE_CUTLASS_SOURCE_DIR}/tools/util/include")
+endif()
 
 # Zero-tolerance gate against the decode path row by row (Router cuBLAS n = 1 +
 # top-6 cubin, owner-subset routed Plugin entry, shared-Expert node, admitted
@@ -567,6 +584,23 @@ target_compile_options(mirage_deepseek_v41_prefill_ffn_test PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
 add_test(NAME mirage_deepseek_v41_prefill_ffn_test COMMAND mirage_deepseek_v41_prefill_ffn_test)
 set_tests_properties(mirage_deepseek_v41_prefill_ffn_test PROPERTIES LABELS "cuda;sm121" TIMEOUT 900)
+
+if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+  add_executable(mirage_deepseek_v41_nvfp4_ffn_test tests/v41_nvfp4_ffn_test.cu)
+  target_compile_features(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE
+    include cuda "${MIRAGE_CUTLASS_SOURCE_DIR}/include")
+  target_compile_definitions(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE
+    MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+  target_link_libraries(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE
+    mirage_deepseek_v41_prefill_ffn mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver)
+  target_compile_options(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+  add_test(NAME mirage_deepseek_v41_nvfp4_ffn_test
+    COMMAND mirage_deepseek_v41_nvfp4_ffn_test)
+  set_tests_properties(mirage_deepseek_v41_nvfp4_ffn_test PROPERTIES
+    LABELS "cuda;sm121;nvfp4" TIMEOUT 900)
+endif()
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/LICENSES")
 configure_file("${fp4}/licenses/LICENSE.tilelang"

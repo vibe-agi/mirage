@@ -336,6 +336,13 @@ void test_rule_h() {
   expect(layout.bytes <= 4'200'000'000ULL, "within design §3.2's 4.2 GB");
   expect(!throws([&] { sv::check_workspace(config, model, 4'200'000'000ULL); }), "budget check passes");
   expect(throws([&] { sv::check_workspace(config, model, layout.bytes - 1); }), "budget check fails closed");
+  const sv::WorkspaceModel native_model(
+      mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1);
+  const auto native_layout = sv::chunk_layout(config, native_model);
+  expect(native_layout.ffn_scratch_bytes > layout.ffn_scratch_bytes,
+         "NVFP4 planner includes native scratch and staging");
+  expect(native_model.nvfp4_projection_scratch == 11'149'568,
+         "NVFP4 planner scratch is the measured Task 2 floor");
   // H3: independent of the context length.
   for (const std::uint64_t positions : {65'536ULL, 131'072ULL, 1'048'576ULL}) {
     auto c = config;

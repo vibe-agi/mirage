@@ -68,6 +68,15 @@ constexpr std::size_t engram_elements = 24 * 256;      // BF16 row elements per 
 constexpr std::size_t engram_raw_bytes = 24 * (256 + 8);  // e4m3 weight + ue8m0 scale per token
 constexpr int wave_pairs = 16384;                      // V6 max_wave_pairs (V6 default)
 
+mirage::backends::deepseek_v41_ffn::V41ExpertBackend selected_expert_backend() {
+  const char* value = std::getenv("MIRAGE_V41_EXPERT_BACKEND");
+  if (value == nullptr || std::strcmp(value, "") == 0 || std::strcmp(value, "mxfp4") == 0)
+    return mirage::backends::deepseek_v41_ffn::V41ExpertBackend::mxfp4_v1;
+  if (std::strcmp(value, "nvfp4") == 0)
+    return mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1;
+  throw std::runtime_error("MIRAGE_V41_EXPERT_BACKEND must be mxfp4 or nvfp4");
+}
+
 void check(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("V4.1 prefill binding: " + what);
 }
@@ -800,10 +809,12 @@ class V41Model final : public JointModelPort {
       check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer), static_cast<int>(config_.sub_chunk_rows)) <=
                 layout_.phase_bytes,
             "V5 span workspace exceeds the phase region at layer " + std::to_string(layer));
-    const auto ffn_bytes = mirage_v41_prefill_ffn_workspace_bytes(static_cast<int>(config_.super_chunk_rows), wave_pairs);
+    const auto ffn_bytes = mirage_v41_prefill_ffn_workspace_bytes_for(
+        config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs);
     check(ffn_bytes != 0 && ffn_bytes <= layout_.phase_bytes, "V6 FFN workspace exceeds the phase region");
-    rt(mirage_v41_prefill_ffn_create(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, static_cast<int>(rank_),
-                                     array_base(layout_.phase), layout_.phase_bytes, &ffn_),
+    rt(mirage_v41_prefill_ffn_create_for(
+           config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs, 0,
+           static_cast<int>(rank_), array_base(layout_.phase), layout_.phase_bytes, &ffn_),
        "V6 create failed");
     for (auto& event : fences_) cu(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "fence event creation failed");
     cu(cuEventCreate(&engram_staged_, CU_EVENT_DISABLE_TIMING), "Engram staging event creation failed");
@@ -1222,7 +1233,7 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   PrefillConfig config;
   config.max_positions = session.snapshot().max_positions;
   apply_prefetch_environment(config);  // the same Expert policy as serving
-  const WorkspaceModel workspace_model;
+  const WorkspaceModel workspace_model(selected_expert_backend());
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
 
   HookCollective collective(inputs.collectives, inputs.rank, stream);
@@ -1326,6 +1337,7 @@ PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSessio
   const std::string_view ced = ced_env ? ced_env : "";
   check(ced.empty() || ced == "0" || ced == "1", "MIRAGE_V41_CED must be 0 or 1");
   config.ced = ced != "0";
+  config.expert_backend = workspace_model.expert_backend;
   apply_prefetch_environment(config);
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
   return config;
@@ -1388,7 +1400,7 @@ struct PrefillSession::Impl final {
   }
 
   OwnedStream stream;
-  const WorkspaceModel workspace_model{};
+  const WorkspaceModel workspace_model{selected_expert_backend()};
   PrefillConfig config;
   HookCollective collective;
   V41Model port;

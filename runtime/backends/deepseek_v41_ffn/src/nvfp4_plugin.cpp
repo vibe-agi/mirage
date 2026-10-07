@@ -1,0 +1,95 @@
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <string_view>
+
+namespace mirage::backends::deepseek_v41_ffn {
+namespace {
+
+constexpr char kPluginId[] = "mirage.deepseek_v41.nvfp4.routed.v1";
+constexpr char kKernelId[] = "deepseek_v41.nvfp4_routed_expert.v1";
+constexpr char kQuantization[] = "nvfp4-e2m1-e4m3-group16-w4a4-v1";
+constexpr char kTargetSm[] = "sm_121";
+constexpr std::size_t kSlotBytes = 19'906'584;
+constexpr std::size_t kWorkspaceBytes = 11'149'568;
+constexpr std::size_t kExperts = 384;
+constexpr std::size_t kTopK = 6;
+constexpr std::size_t kHidden = 5'120;
+
+struct Instance final {
+  std::size_t capacity{};
+};
+
+bool reject(const char** reason, const char* message) noexcept {
+  if (reason != nullptr) *reason = message;
+  return false;
+}
+
+bool validate_package(const PackageKernelDescriptor* package, const char** reason) noexcept {
+  if (reason != nullptr) *reason = nullptr;
+  if (package == nullptr) return reject(reason, "NVFP4 package is absent");
+  if (package->kernel_id == nullptr || std::string_view(package->kernel_id) != kKernelId)
+    return reject(reason, "NVFP4 package kernel differs");
+  if (package->target_sm == nullptr || std::string_view(package->target_sm) != kTargetSm)
+    return reject(reason, "NVFP4 package target differs");
+  if (package->quantization_id == nullptr || std::string_view(package->quantization_id) != kQuantization)
+    return reject(reason, "NVFP4 package quantization differs");
+  if (package->slot_bytes < kSlotBytes || package->block_alignment != 4096 ||
+      package->workspace_bytes_per_token < kWorkspaceBytes || package->workspace_max_tokens < 1)
+    return reject(reason, "NVFP4 package geometry differs");
+  if (package->views == nullptr || package->view_count != 12)
+    return reject(reason, "NVFP4 package must expose all 12 projection operands");
+  return true;
+}
+
+bool validate_node(void*, const ResidentNodeDescriptorV1* node,
+                   const RoutedDomainDescriptorV1* domain, const char** reason) noexcept {
+  if (reason != nullptr) *reason = nullptr;
+  if (node == nullptr || domain == nullptr || node->kernel_id == nullptr ||
+      std::string_view(node->kernel_id) != kKernelId || node->target_sm == nullptr ||
+      std::string_view(node->target_sm) != kTargetSm || node->input_count != 3 ||
+      node->inputs == nullptr || node->output_count != 1 || node->outputs == nullptr ||
+      node->workspace_alignment != 256 || node->workspace_bytes < kWorkspaceBytes ||
+      domain->expert_id_start != 0 || domain->expert_count != kExperts || domain->top_k != kTopK)
+    return reject(reason, "NVFP4 routed node/domain differs");
+  const auto capacity = node->inputs[0].shape[0];
+  if (capacity < 1 || node->inputs[0].shape[1] != static_cast<std::int64_t>(kHidden) ||
+      node->outputs[0].shape[0] != capacity || node->outputs[0].shape[1] != static_cast<std::int64_t>(kHidden))
+    return reject(reason, "NVFP4 routed tensor shapes differ");
+  return true;
+}
+
+void* create(const void*, const PackageKernelDescriptor* package, const char** reason) noexcept {
+  if (!validate_package(package, reason)) return nullptr;
+  auto* instance = new (std::nothrow) Instance{};
+  if (instance != nullptr) instance->capacity = package->workspace_max_tokens;
+  if (instance == nullptr && reason != nullptr) *reason = "NVFP4 activation allocation failed";
+  return instance;
+}
+
+void destroy(void* opaque) noexcept { delete static_cast<Instance*>(opaque); }
+
+std::int32_t launch(void* opaque, const RoutedExpertLaunchV1* request) noexcept {
+  // Fail closed until the Task 5 target binder supplies the native package's
+  // activation and completion-fence ownership.  Crucially this callback never
+  // delegates to the MXFP4 plugin, so an admitted NVFP4 package cannot produce
+  // an unverified mixed-arithmetic result.
+  if (opaque == nullptr || request == nullptr || request->descriptor == nullptr ||
+      !validate_node(opaque, request->descriptor, request->domain, nullptr))
+    return static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
+  return static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+}
+
+}  // namespace
+
+const RoutedExpertKernelPluginV1& nvfp4_routed_plugin() noexcept {
+  static constexpr const char* ids[]{kKernelId};
+  static const RoutedExpertKernelPluginV1 plugin{
+      kernel_plugin_abi_v1, kPluginId, ids, 1, &validate_package, &create,
+      &destroy, &validate_node, &launch, {}};
+  return plugin;
+}
+
+}  // namespace mirage::backends::deepseek_v41_ffn

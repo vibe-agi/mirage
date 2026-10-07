@@ -613,7 +613,16 @@ ChunkLayout chunk_layout(const PrefillConfig& config, const WorkspaceModel& mode
   layout.attention_scratch_bytes = align(config.sub_chunk_rows * model.per_span_row + model.attention_fixed);
   layout.y = {layout.phase, hidden * 4};
   layout.ffn_scratch = align(layout.phase + hidden * 4 * layout.rows);
-  layout.ffn_scratch_bytes = align(layout.rows * model.ffn_per_row + model.ffn_fixed);
+  auto ffn_per_row = model.ffn_per_row;
+  auto ffn_fixed = model.ffn_fixed;
+  if (model.expert_backend == mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1) {
+    // Keep the planner's estimate structurally identical to the CUDA layout:
+    // one BF16 source row plus three BF16 projection staging views per wave,
+    // followed by the measured native projection scratch.
+    ffn_per_row += hidden * 2;
+    ffn_fixed += 16'384ULL * 3 * 2'304 * 2 + model.nvfp4_projection_scratch;
+  }
+  layout.ffn_scratch_bytes = align(layout.rows * ffn_per_row + ffn_fixed);
   layout.phase_bytes =
       std::max(layout.attention_scratch_bytes, layout.ffn_scratch + layout.ffn_scratch_bytes - layout.phase);
   layout.bytes = layout.phase + layout.phase_bytes;

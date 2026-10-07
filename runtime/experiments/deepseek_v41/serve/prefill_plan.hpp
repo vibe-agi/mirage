@@ -52,6 +52,8 @@
 #include <string>
 #include <vector>
 
+#include "mirage/backends/deepseek_v41_ffn/expert_backend.hpp"
+
 namespace mirage::experiments::deepseek_v41::serve {
 
 struct PrefillConfig final {
@@ -80,6 +82,8 @@ struct PrefillConfig final {
   std::uint32_t world{2};                  // Expert owners (TP2/EP2 ranks)
   std::vector<std::uint32_t> engram_layers{1, 14};
   bool ced{false};
+  mirage::backends::deepseek_v41_ffn::V41ExpertBackend expert_backend{
+      mirage::backends::deepseek_v41_ffn::V41ExpertBackend::mxfp4_v1};
 };
 
 // A checkpoint the request must leave behind: the state after rows < position,
@@ -199,6 +203,10 @@ void reserve_plan(const PrefillConfig& config, std::uint64_t max_tokens, std::si
 // never on P, N or the context length (H3); only the session state and its
 // checkpoints grow with context.
 struct WorkspaceModel final {
+  explicit WorkspaceModel(
+      mirage::backends::deepseek_v41_ffn::V41ExpertBackend backend =
+          mirage::backends::deepseek_v41_ffn::V41ExpertBackend::mxfp4_v1)
+      : expert_backend(backend) {}
   // V5: attention scratch per span row and fixed caps (Indexer score tile <=
   // 256 MiB, block maxima <= 64 MiB, top-k scratch); design: ~1.6 GB at 4,096.
   std::uint64_t per_span_row{390'625};
@@ -208,6 +216,11 @@ struct WorkspaceModel final {
   // fixed (16,384 wave pairs x 12,832 B + 8 KiB alignment).
   std::uint64_t ffn_per_row{16'152};
   std::uint64_t ffn_fixed{16'384ULL * 12'832 + 8'192};
+  // Native NVFP4 keeps the BF16 source rows and three projection staging
+  // views in the fixed arena.  The scratch floor is the measured Task 2
+  // full-expert high-water mark and is deliberately explicit in receipts.
+  mirage::backends::deepseek_v41_ffn::V41ExpertBackend expert_backend;
+  std::uint64_t nvfp4_projection_scratch{11'149'568};
 };
 
 // Chunk-relative row r of array X lives at base + X.offset + r * X.row_bytes.

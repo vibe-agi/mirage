@@ -11,7 +11,8 @@ target_compile_features(mirage_deepseek_v41_prefill_driver PUBLIC cxx_std_20)
 # prefill_checkpoints.hpp adapts the M8 store (experiments/deepseek_v4/v4_session_state.hpp).
 target_include_directories(mirage_deepseek_v41_prefill_driver PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/../../deepseek_v4)
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../deepseek_v4
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include)
 target_compile_options(mirage_deepseek_v41_prefill_driver PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 # Planner: CED cones (design numbers and an independent dependency
