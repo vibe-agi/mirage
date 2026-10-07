@@ -46,9 +46,10 @@ void test_plugin_identity_and_fail_closed_launch() {
     views[i].dtype = kind == 0 ? mirage::ScalarType::nvfp4_packed :
                      kind == 1 ? mirage::ScalarType::uint8 : mirage::ScalarType::fp32;
     views[i].rank = kind < 2 ? 2 : 1;
-    views[i].shape[0] = kind < 2 ? 2304 : 1;
-    views[i].shape[1] = kind == 0 ? 5120 : kind == 1 ? 320 : 0;
-    views[i].element_strides[0] = kind == 0 ? 5120 : kind == 1 ? 320 : 1;
+    const bool w2 = i / 4 == 1;
+    views[i].shape[0] = kind < 2 ? (w2 ? 5120 : 2304) : 1;
+    views[i].shape[1] = kind == 0 ? (w2 ? 1152 : 5120) : kind == 1 ? (w2 ? 144 : 320) : 0;
+    views[i].element_strides[0] = kind == 0 ? (w2 ? 1152 : 5120) : kind == 1 ? (w2 ? 144 : 320) : 1;
     views[i].element_strides[1] = kind < 2 ? 1 : 0;
   }
   mirage::PackageKernelDescriptor good{
@@ -94,6 +95,9 @@ void test_plugin_identity_and_fail_closed_launch() {
   auto* instance = plugin.create(nullptr, &good, &reason);
   assert(instance != nullptr);
   assert(plugin.validate_node(instance, &node, &domain, &reason));
+  auto oversized = node;
+  oversized.workspace_bytes += 256;
+  assert(!plugin.validate_node(instance, &oversized, &domain, &reason));
   mirage::RoutedExpertLaunchV1 request{
       &node, &domain, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
       nullptr, 11'149'568, 1, 0, 0, 0, nullptr};
@@ -139,13 +143,21 @@ void test_native_cuda_gate() {
   check_cuda(cudaMalloc(reinterpret_cast<void**>(&output),
                         4096ULL * n * sizeof(__nv_bfloat16)));
   check_cuda(cudaMalloc(&workspace, max_scratch));
-  check_cuda(cudaMemset(input, 0, 4096ULL * k * sizeof(__nv_bfloat16)));
-  check_cuda(cudaMemset(weight, 0, static_cast<std::size_t>(n) * k / 2));
-  check_cuda(cudaMemset(block_scale, 0,
-                        mirage::backends::deepseek_v41_ffn::nvfp4_scale_bytes(n, k)));
-  constexpr float one = 1.f;
-  check_cuda(cudaMemcpy(weight_scale_2, &one, sizeof(one), cudaMemcpyHostToDevice));
-  check_cuda(cudaMemcpy(input_scale, &one, sizeof(one), cudaMemcpyHostToDevice));
+  std::vector<__nv_bfloat16> host_input(4096ULL * k);
+  for (int row = 0; row < 4096; ++row)
+    for (int col = 0; col < k; ++col)
+      host_input[static_cast<std::size_t>(row) * k + col] =
+          __float2bfloat16_rn((col % 11 - 5) * 0.25f);
+  std::vector<unsigned char> host_weight(static_cast<std::size_t>(n) * k / 2, 0x21);
+  std::vector<unsigned char> host_block_scale(
+      mirage::backends::deepseek_v41_ffn::nvfp4_scale_bytes(n, k), 0x38);
+  check_cuda(cudaMemcpy(input, host_input.data(), host_input.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  check_cuda(cudaMemcpy(weight, host_weight.data(), host_weight.size(), cudaMemcpyHostToDevice));
+  check_cuda(cudaMemcpy(block_scale, host_block_scale.data(), host_block_scale.size(), cudaMemcpyHostToDevice));
+  constexpr float weight_scale = .25f;
+  constexpr float input_scale_value = 1.f;
+  check_cuda(cudaMemcpy(weight_scale_2, &weight_scale, sizeof(weight_scale), cudaMemcpyHostToDevice));
+  check_cuda(cudaMemcpy(input_scale, &input_scale_value, sizeof(input_scale_value), cudaMemcpyHostToDevice));
   const mirage::backends::deepseek_v41_ffn::Nvfp4ProjectionView view{
       weight, block_scale, weight_scale_2, input_scale, n, k};
   for (const int total_rows : rows) {
@@ -167,7 +179,34 @@ void test_native_cuda_gate() {
     for (int row = 1; row < total_rows; ++row)
       assert(std::memcmp(host.data(), host.data() + row * n,
                          static_cast<std::size_t>(n) * sizeof(__nv_bfloat16)) == 0);
+    // Reusing scratch and the device error flag must produce identical bytes.
+    check_cuda(cudaMemset(output, 0x7f,
+                          static_cast<std::size_t>(total_rows) * n * sizeof(__nv_bfloat16)));
+    for (int at = 0; at < total_rows;) {
+      const int launch_rows = std::min(512, total_rows - at);
+      check_cuda(mirage::backends::deepseek_v41_ffn::nvfp4_project(
+          reinterpret_cast<const __nv_bfloat16*>(input) + at * k, launch_rows, view,
+          output + at * n, workspace, max_scratch, nullptr));
+      at += launch_rows;
+    }
+    check_cuda(cudaDeviceSynchronize());
+    std::vector<__nv_bfloat16> repeated(static_cast<std::size_t>(total_rows) * n);
+    check_cuda(cudaMemcpy(repeated.data(), output, repeated.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    assert(std::memcmp(host.data(), repeated.data(), repeated.size() * sizeof(__nv_bfloat16)) == 0);
   }
+  // Non-finite activation sets the native error flag and poisons the output;
+  // no finite partial result may be published.
+  auto bad_input = host_input;
+  bad_input[0] = __float2bfloat16(NAN);
+  check_cuda(cudaMemcpy(input, bad_input.data(), k * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  check_cuda(cudaMemset(output, 0x7f, n * sizeof(__nv_bfloat16)));
+  check_cuda(mirage::backends::deepseek_v41_ffn::nvfp4_project(
+      reinterpret_cast<const __nv_bfloat16*>(input), 1, view,
+      output, workspace, max_scratch, nullptr));
+  check_cuda(cudaDeviceSynchronize());
+  __nv_bfloat16 bad_output{};
+  check_cuda(cudaMemcpy(&bad_output, output, sizeof(bad_output), cudaMemcpyDeviceToHost));
+  assert(!std::isfinite(__bfloat162float(bad_output)));
   check_cuda(cudaFree(workspace));
   check_cuda(cudaFree(output));
   check_cuda(cudaFree(input_scale));

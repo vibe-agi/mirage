@@ -77,9 +77,14 @@ bool validate_package(const PackageKernelDescriptor* package, const char** reaso
                        kind == 1 ? ScalarType::uint8 : ScalarType::fp32;
     const auto bytes = kind == 0 ? weight_bytes : kind == 1 ? scale_bytes : 4;
     const auto rank = kind < 2 ? 2U : 1U;
-    const auto s0 = kind < 2 ? 2304 : 1;
-    const auto s1 = kind == 0 ? 5120 : kind == 1 ? 320 : 0;
-    const auto d0 = kind == 0 ? 5120 : kind == 1 ? 320 : 1;
+    // W2 is launched as n=hidden,k=intermediate.  Its physical packed
+    // descriptor is therefore [5120,1152]/[5120,144], while W1/W3 are
+    // [2304,5120]/[2304,320].  Equal byte spans do not make these views
+    // interchangeable: CUTLASS addresses rows using these strides.
+    const bool w2 = i / 4 == 1;
+    const auto s0 = kind < 2 ? (w2 ? 5120 : 2304) : 1;
+    const auto s1 = kind == 0 ? (w2 ? 1152 : 5120) : kind == 1 ? (w2 ? 144 : 320) : 0;
+    const auto d0 = kind == 0 ? (w2 ? 1152 : 5120) : kind == 1 ? (w2 ? 144 : 320) : 1;
     const auto d1 = kind < 2 ? 1 : 0;
     if (!exact_view(view, roles[i], offset, bytes, dtype, rank, s0, s1,
                     d0, d1, package->slot_bytes, reason))
@@ -98,7 +103,7 @@ bool validate_node(void*, const ResidentNodeDescriptorV1* node,
       std::string_view(node->kernel_id) != kKernelId || node->target_sm == nullptr ||
       std::string_view(node->target_sm) != kTargetSm || node->input_count != 3 ||
       node->inputs == nullptr || node->output_count != 1 || node->outputs == nullptr ||
-      node->workspace_alignment != 256 || node->workspace_bytes < kWorkspaceBytes ||
+      node->workspace_alignment != 256 || node->workspace_bytes != kWorkspaceBytes ||
       domain->expert_id_start != 0 || domain->expert_count != kExperts || domain->top_k != kTopK)
     return reject(reason, "NVFP4 routed node/domain differs");
   const auto capacity = node->inputs[0].shape[0];

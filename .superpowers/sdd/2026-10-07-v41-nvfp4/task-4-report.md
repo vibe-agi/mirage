@@ -87,3 +87,30 @@ exactness (including scalar-versus-prefill byte comparisons, scale and fault
 cases), generated `sm_121a` inspection, and the old MXFP4 CUDA golden suite
 remain required before promotion. The controller has no CUDA toolchain or
 device, so these gates are recorded as unrun rather than passed.
+
+## Round-2 scoped correction
+
+The round-1 review's W2 blocker is resolved in source and fixtures. The
+version-2 layout is now a normalized three-projection map. W1/W3 expose the
+native logical packed view `[2304,5120]` and block-scale view `[2304,320]`;
+W2 exposes `[5120,1152]` and `[5120,144]`, with contiguous strides and the
+same 6,635,528-byte projection span. The compiler selects the projection's
+own view and preserves the source W2 bytes and scale permutation; it does not
+transpose or reinterpret a canonical W1 template. The producer emits this
+schema and its normalized digest is `297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510`.
+The loader rejects legacy hash version 1 and any canonicalized W2 shape.
+
+The runtime plugin now applies the same W2 descriptor geometry and requires
+workspace bytes to equal exactly 11,149,568; the focused CUDA fixture rejects
+floor+256. The native projection test also records distinct positive global
+and input scales, repeated-launch byte equality, and non-finite input/global
+scale poisoning. These CUDA tests remain unrun here because the controller
+has neither `nvcc` nor a GPU. Scalar activation/fence ownership, scalar versus
+prefill byte equality, cancellation lifecycle, both-host execution, and old
+MXFP4 goldens remain Task-5 or later gates; no GPU result is claimed.
+
+Round-2 CPU/static evidence: NVFP4 package/source/rank suites **34 passed,
+1 skipped, 111 subtests passed**; `nvfp4_plugin.cpp` host compile with
+`-Wall -Wextra -Wpedantic -Werror` passed; producer layout parsed and matched
+the normalized loader digest; `git diff --check` passed. No model acquisition
+or service startup was performed.

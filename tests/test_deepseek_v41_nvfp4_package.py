@@ -30,12 +30,18 @@ LAYOUT = next(Path('.superpowers/sdd/2026-10-07-v41-nvfp4/probe-evidence/head').
 def _layout_file(directory: str) -> Path:
     value = json.loads(LAYOUT.read_bytes())
     aligned_slot = (MIN_SLOT_BYTES + 4095) // 4096 * 4096
+    def projection(rows, columns):
+        packed_columns = columns // 2 if rows == 5120 else columns
+        return {"weight": {"offset": 0, "shape": [rows, packed_columns], "strides": [packed_columns, 1], "dtype": "NVFP4_PACKED", "bytes": rows * columns // 2},
+                "block_scale": {"offset": rows * columns // 2, "shape": [rows, columns // 16], "strides": [columns // 16, 1], "dtype": "U8", "bytes": rows * columns // 16},
+                "weight_scale_2": {"offset": 6635520, "shape": [1], "strides": [1], "dtype": "F32", "bytes": 4},
+                "input_scale": {"offset": 6635524, "shape": [1], "strides": [1], "dtype": "F32", "bytes": 4}}
     value.update(alignment=4096, slot_bytes=aligned_slot,
                  scratch_bytes=MIN_PROJECTION_WORKSPACE_BYTES,
-                 views={"weight": {"shape": [2304, 5120], "strides": [5120, 1]},
-                        "block_scale": {"shape": [2304, 320], "strides": [320, 1]},
-                        "weight_scale_2": {"shape": [1], "strides": [1]},
-                        "input_scale": {"shape": [1], "strides": [1]}})
+                 layout_hash_version=2,
+                 views={"w1": projection(2304, 5120),
+                        "w2": projection(5120, 2304),
+                        "w3": projection(2304, 5120)})
     unsigned = dict(value); unsigned.pop('layout_sha256', None)
     value['layout_sha256'] = hashlib.sha256(json.dumps(unsigned, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     path = Path(directory) / 'kernel-layout.json'; path.write_text(json.dumps(value)); return path
@@ -93,6 +99,32 @@ class Nvfp4PackageContractTest(unittest.TestCase):
         self.assertGreaterEqual(MIN_SLOT_BYTES, 19_906_584)
         self.assertEqual(KERNEL_ID, 'deepseek_v41.nvfp4_routed_expert.v1')
         self.assertEqual(QUANTIZATION_ID, 'nvfp4-e2m1-e4m3-group16-w4a4-v1')
+
+    def test_layout_uses_native_w2_orientation(self):
+        with tempfile.TemporaryDirectory() as d:
+            layout = load_nvfp4_kernel_layout(_layout_file(d))
+            self.assertEqual(layout.views["w1"]["weight"]["shape"], [2304, 5120])
+            self.assertEqual(layout.views["w1"]["block_scale"]["shape"], [2304, 320])
+            self.assertEqual(layout.views["w2"]["weight"]["shape"], [5120, 1152])
+            self.assertEqual(layout.views["w2"]["weight"]["strides"], [1152, 1])
+            self.assertEqual(layout.views["w2"]["block_scale"]["shape"], [5120, 144])
+            self.assertEqual(layout.views["w2"]["block_scale"]["strides"], [144, 1])
+            self.assertEqual(layout.views["w1"]["weight"]["bytes"],
+                             layout.views["w2"]["weight"]["bytes"])
+            self.assertEqual(layout.views["w1"]["block_scale"]["bytes"],
+                             layout.views["w2"]["block_scale"]["bytes"])
+
+    def test_legacy_or_canonical_w2_layout_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = _layout_file(d)
+            value = json.loads(path.read_bytes())
+            value["views"]["w2"]["weight"]["shape"] = [2304, 5120]
+            value["views"]["w2"]["weight"]["strides"] = [5120, 1]
+            unsigned = dict(value); unsigned.pop('layout_sha256', None)
+            value['layout_sha256'] = hashlib.sha256(json.dumps(
+                unsigned, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            path.write_text(json.dumps(value))
+            with self.assertRaises(MirageError): load_nvfp4_kernel_layout(path)
 
     def test_corrupt_layout_hash_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -154,6 +186,12 @@ class Nvfp4PackageContractTest(unittest.TestCase):
                     expected = by_name[by_role[role].tensor.name]
                     self.assertEqual(compiled.payload[view.block_offset:view.block_offset + view.length],
                                      (root / expected.shard).read_bytes()[expected.offset:expected.offset + expected.storage_bytes])
+            w2 = {view.role: view for view in compiled.tensors if view.role.startswith("w2_")}
+            self.assertEqual(w2["w2_weight_fp4"].shape, (5120, 1152))
+            self.assertEqual(w2["w2_weight_fp4"].element_strides, (1152, 1))
+            self.assertEqual(w2["w2_scale_e4m3"].shape, (5120, 144))
+            self.assertEqual(w2["w2_scale_e4m3"].element_strides, (144, 1))
+            self.assertEqual(w2["w2_weight_fp4"].block_offset, 6_635_528)
             output = root / "published"
             build = ExecutionBuildContract(
                 "mirage.deepseek_v41.nvfp4.v1", "mirage-expert-execution-package",
