@@ -638,7 +638,8 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
   target_link_libraries(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE
     mirage_deepseek_v41_prefill_ffn mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver)
   target_compile_options(mirage_deepseek_v41_nvfp4_ffn_test PRIVATE
-    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-UNDEBUG>")
   add_test(NAME mirage_deepseek_v41_nvfp4_ffn_test
     COMMAND mirage_deepseek_v41_nvfp4_ffn_test)
   set_tests_properties(mirage_deepseek_v41_nvfp4_ffn_test PROPERTIES
