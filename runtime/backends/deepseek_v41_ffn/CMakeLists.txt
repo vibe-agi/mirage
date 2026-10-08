@@ -445,15 +445,14 @@ set_tests_properties(mirage_deepseek_v41_fp8_gemv_test PROPERTIES
 # TP2 serving does not launch GPU hash_ngrams, so this is an explicit ABI gate.
 if(MIRAGE_V41_AOT_MODE STREQUAL "source")
   add_executable(mirage_deepseek_v41_engram_hash_driver_test
-    tests/engram_hash_driver_test.cu
+    tests/engram_hash_driver_test.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_engram_hash.hpp")
   add_dependencies(mirage_deepseek_v41_engram_hash_driver_test mirage_deepseek_v41_aot_verify)
   target_compile_features(mirage_deepseek_v41_engram_hash_driver_test PRIVATE cxx_std_20)
   target_include_directories(mirage_deepseek_v41_engram_hash_driver_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(mirage_deepseek_v41_engram_hash_driver_test PRIVATE CUDA::cuda_driver)
-  set_target_properties(mirage_deepseek_v41_engram_hash_driver_test PROPERTIES CUDA_RUNTIME_LIBRARY None)
   target_compile_options(mirage_deepseek_v41_engram_hash_driver_test PRIVATE
-    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+    -Wall -Wextra -Werror)
   add_test(NAME mirage_deepseek_v41_engram_hash_driver_test
     COMMAND mirage_deepseek_v41_engram_hash_driver_test
       "--fixture=${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/fixtures/deepseek_v41_engram_hash")

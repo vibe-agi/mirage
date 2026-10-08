@@ -362,6 +362,12 @@ def test_cmake_source_graph_has_no_private_inputs(inputs, tmp_path):
     gate_order = next(line for line in graph.splitlines() if line.startswith(f'build cmake_object_order_depends_target_{gate}:'))
     assert 'backend/mirage_deepseek_v41_aot_verify' in gate_order
     assert 'backend/deepseek_v41_ffn_engram_hash.hpp' in gate_order
+    # This host-only Driver API gate must not acquire nvcc fatbinary registration.
+    gate_object = f'build backend/CMakeFiles/{gate}.dir/tests/engram_hash_driver_test.cpp.o:'
+    gate_compile = next((block for block in graph.split('\n\n') if block.startswith(gate_object)), '')
+    assert 'CXX_COMPILER__' in gate_compile, gate_compile
+    assert '-Wall -Wextra -Werror' in gate_compile
+    assert '-Xcompiler' not in gate_compile
     assert gate in ctest and '--fixture=' in ctest
 
 

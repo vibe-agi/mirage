@@ -517,3 +517,48 @@ all newly added cases and the existing manifest/ELF/export/receipt/compiler/
 cache/legacy/consumer-edge and original Engram-fixture CPU contracts.
 Remaining limitation: no actual CUDA compile or GPU gate was run locally;
 the controller's fresh public Make builds must validate the committed change.
+
+## Fix round 5/5 — compile the host-only Engram driver gate as C++
+
+Base `e0c102e`, 2026-10-08. The controller reports both fresh supported public
+Make builds now generate all 27 cubins and build serve/FP8 successfully,
+then fail linking the Engram driver gate with unresolved
+`__cudaUnregisterFatBinary`, `__cudaRegisterFatBinary` and
+`__cudaRegisterFatBinaryEnd`. Those actual builds compiled the host-only
+`.cu` gate with nvcc while its target disabled CUDA runtime linkage. Their
+retained evidence belongs to the controller's
+`task-7c-public-build-e0c102e-{host}.json`/remote build logs; this implementer
+performed no SSH or actual CUDA compilation.
+
+Renamed `tests/engram_hash_driver_test.cu` to `.cpp` byte-for-byte and selected
+the new filename in CMake. The target now uses direct C++
+`-Wall -Wextra -Werror`, retains C++20 and `CUDA::cuda_driver` linkage, and
+has no CUDA-runtime property. No CUDA runtime or replacement kernels were
+added. The original vector checks, exact receipt-bound export selection,
+full cubin hash check, driver module/function loads and launches, cache and
+guard checks, normal/negative behavior and generated-header/verifier edges
+are unchanged.
+
+Focused regression extends the existing graph test to require the `.cpp`
+object under a CXX compiler rule with direct warning flags and no nvcc
+`-Xcompiler` option; existing dependency and legacy exclusion assertions
+remain. Local TDD commands:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k test_cmake_source_graph_has_no_private_inputs
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k 'test_cmake_source_graph_has_no_private_inputs or driver_gate'
+```
+
+RED: **1 failed, 72 deselected in 2.20s**, because the expected `.cpp` CXX
+object was absent. GREEN: **2 passed, 71 deselected in 3.58s**, exit 0,
+no warnings. These local CMake-stub checks verify target construction;
+the controller's real toolchain supplies the actual link-failure RED and
+must confirm the new executable links and later passes GPU gates. The
+already-passing round-4 full CPU suite was not repeated for a filename/
+compile-language-only correction, per controller scope.
+
+Self-review compared the renamed source bytes against `git show HEAD` and
+confirmed all 172 lines are identical. Only the target language/warning
+configuration, regression and report changed. `git diff --check` passed.
+The controller-owned plan edit remains excluded. No math, frozen fixture,
+artifact admission, legacy, deployment or runtime logic changed.
