@@ -1947,9 +1947,9 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       ready_model = p.model_id;
       provenance = service::SessionBackendInfo::Provenance{
           1, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id, p.target_sm,
-          p.code_arch, p.overlay_sha256, p.quantization_id, p.package_sha256, p.build_id,
-          p.activation_sha256, p.block_bytes, p.workspace_bytes_per_token, p.layout_sha256,
-          p.served_model};
+          p.code_arch, p.overlay_sha256, p.quantization_id, p.build_id, p.layout_sha256,
+          p.served_model, p.package_sha256, p.activation_sha256, p.block_bytes,
+          p.workspace_bytes_per_token};
     }
     const auto steps = tp2::serve_leader(
         replica, ready_model, vocab,
