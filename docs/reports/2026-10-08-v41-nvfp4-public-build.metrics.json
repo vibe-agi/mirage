@@ -1,0 +1,2603 @@
+{
+  "evidence_files": [
+    {
+      "bytes": 309,
+      "path": "task-7c-public-gates-79af074-spark-2a59/descriptor/completion.json",
+      "sha256": "be566db7d0f62cc965610e2464edb346e8194d0ee187253168683f4eabc29bcc"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-2a59/descriptor/guard/identity.json",
+      "sha256": "a107dd4cc09191266bbdff8beb65957ae91f02f74cbb9d9d0039751e0a07a05d"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-2a59/descriptor/guard/result.json",
+      "sha256": "a925cba1843a0f9eec53e996b23502bc2c5a4b9c356a769ce0f57eb125fabdde"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-2a59/descriptor/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 57,
+      "path": "task-7c-public-gates-79af074-spark-2a59/descriptor/guard/stdout.log",
+      "sha256": "cb500002013a5083d8035f265e8cd8c77273880a1098170e4e5c07cb0e8214b8"
+    },
+    {
+      "bytes": 492,
+      "path": "task-7c-public-gates-79af074-spark-2a59/descriptor/guard/telemetry.jsonl",
+      "sha256": "cb6abb520c331f721c8a259c03a39db277d219e5cc6f5b53184c2828b824b055"
+    },
+    {
+      "bytes": 1692,
+      "path": "task-7c-public-gates-79af074-spark-2a59/descriptor/launch.json",
+      "sha256": "8b07f939fa2d5146564676cd481410e9c842afa9fd79020398a2d00714f0336b"
+    },
+    {
+      "bytes": 305,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram/completion.json",
+      "sha256": "2247b5926f83514026136fe9f52733a0c1cb27a11fe51cd16c975d9ed95146d3"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram/guard/identity.json",
+      "sha256": "95bddb955ff2e0572e9cfa50439853040fea7e24658051966bea3a3080635eae"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram/guard/result.json",
+      "sha256": "7cf961f8b1bf9e6c6a43946766c288592899acb63a62569541b82c4de75f12a7"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1599,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram/guard/stdout.log",
+      "sha256": "4ab8984d3d89e67c6917d90ee92db371880590641064cec32fdcbfe1004b0984"
+    },
+    {
+      "bytes": 741,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram/guard/telemetry.jsonl",
+      "sha256": "2cdefa72437c5239efc7aca5472b36d7ac9f1fbf3d7215ffbf349746bd2b029e"
+    },
+    {
+      "bytes": 1779,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram/launch.json",
+      "sha256": "5501de0e17248b1aa016e0830f2d404f6524c37bfaa062254b5be15684306c15"
+    },
+    {
+      "bytes": 1599,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram/result/summary.json",
+      "sha256": "4ab8984d3d89e67c6917d90ee92db371880590641064cec32fdcbfe1004b0984"
+    },
+    {
+      "bytes": 314,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram-negative/completion.json",
+      "sha256": "6a0cbdc152cb833db9479a150c967056266122ec2cb57d8188874a2a088b08ce"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram-negative/guard/identity.json",
+      "sha256": "e5b48c62e137c7675b431a8e6f56497a7e1e2293d1ba4d5fbdd956224ec34a55"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram-negative/guard/result.json",
+      "sha256": "d6db1f399cf169443660a07101f4d3237ae4ffabf9c03ff5c1ee6457aef9dda7"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram-negative/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1599,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram-negative/guard/stdout.log",
+      "sha256": "1b33d0d501499fb43ecc3cfe7b04d3c75d355230914a63215e2865b18b0093d4"
+    },
+    {
+      "bytes": 738,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram-negative/guard/telemetry.jsonl",
+      "sha256": "9da5f54027bac47dae89816ac248374e0ecc538378cc360b224472150a742c16"
+    },
+    {
+      "bytes": 1833,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram-negative/launch.json",
+      "sha256": "a39843616a553bd2fd8f20d812f82c0e3a4316af24c23491ce59b6c9b7526fd5"
+    },
+    {
+      "bytes": 1599,
+      "path": "task-7c-public-gates-79af074-spark-2a59/engram-negative/result/summary.json",
+      "sha256": "1b33d0d501499fb43ecc3cfe7b04d3c75d355230914a63215e2865b18b0093d4"
+    },
+    {
+      "bytes": 302,
+      "path": "task-7c-public-gates-79af074-spark-2a59/fp8/completion.json",
+      "sha256": "ca38827b7bfa7aa3abbc587eaf1412a48cb1cf5e247e76d0a4249df784dc6645"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-2a59/fp8/guard/identity.json",
+      "sha256": "c189d3f20d6e96477545b69e6252f56df88d8dcc919a08920b3389fedf9b8db1"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-2a59/fp8/guard/result.json",
+      "sha256": "26346bd27e1eedaa77859f2c917e0aa09f9c474267ff7df8b31b24ab1ee76417"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-2a59/fp8/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1412,
+      "path": "task-7c-public-gates-79af074-spark-2a59/fp8/guard/stdout.log",
+      "sha256": "c7648d2fb60058924e282f7e80020a8f32256e8ea49ea01b2cd84cfe0597e46e"
+    },
+    {
+      "bytes": 739,
+      "path": "task-7c-public-gates-79af074-spark-2a59/fp8/guard/telemetry.jsonl",
+      "sha256": "08ceea3d9df4ff989e02a86e8da83b3ea4cef16d1dfd61df6e88ace73810a9e7"
+    },
+    {
+      "bytes": 1751,
+      "path": "task-7c-public-gates-79af074-spark-2a59/fp8/launch.json",
+      "sha256": "d2b5aeb1a9a9a5fed4e461403dc39bf7ca2003580f17af77703628b33ea46c12"
+    },
+    {
+      "bytes": 308,
+      "path": "task-7c-public-gates-79af074-spark-2a59/nvfp4-ffn/completion.json",
+      "sha256": "ed189eeb938306e7a39ae2db269455a151ea7a9531197cf550fdf1c13cc1b0b6"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-2a59/nvfp4-ffn/guard/identity.json",
+      "sha256": "998be6a1027c372eb3bcf62488ed1cd945b11f037dbf7e3f342c9c2f8f4d6635"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-2a59/nvfp4-ffn/guard/result.json",
+      "sha256": "c8908f21fc5742461829d734bb509cebb7d012e4a0aac0c85967fbb6950538c8"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-2a59/nvfp4-ffn/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 41,
+      "path": "task-7c-public-gates-79af074-spark-2a59/nvfp4-ffn/guard/stdout.log",
+      "sha256": "66badab7990671f9c1e5f0ea15650734ee65805f8f2d7aef5eafaf4982752765"
+    },
+    {
+      "bytes": 740,
+      "path": "task-7c-public-gates-79af074-spark-2a59/nvfp4-ffn/guard/telemetry.jsonl",
+      "sha256": "c3eb50a44109a976f381301bd228fe791c8d5e31a9b68c78c2fe50a4227c649c"
+    },
+    {
+      "bytes": 1672,
+      "path": "task-7c-public-gates-79af074-spark-2a59/nvfp4-ffn/launch.json",
+      "sha256": "17cdfcd6d194b94006eedfc970bde0944025fe7f839d2d1cf739b5afca277439"
+    },
+    {
+      "bytes": 309,
+      "path": "task-7c-public-gates-79af074-spark-33bb/descriptor/completion.json",
+      "sha256": "4de555aa7ffee6fe8fb90d86a5398d66f4f4192200d5dddf6e36e04617c0c88f"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-33bb/descriptor/guard/identity.json",
+      "sha256": "8217b23e48472e96b95a0c06f89fff56b27f293114ff166610103b53bbc4a8a8"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-33bb/descriptor/guard/result.json",
+      "sha256": "eef7548765296f56076b6f1ce6dd37e72b25193a3c7eec1d398e3290f613ab32"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-33bb/descriptor/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 57,
+      "path": "task-7c-public-gates-79af074-spark-33bb/descriptor/guard/stdout.log",
+      "sha256": "cb500002013a5083d8035f265e8cd8c77273880a1098170e4e5c07cb0e8214b8"
+    },
+    {
+      "bytes": 493,
+      "path": "task-7c-public-gates-79af074-spark-33bb/descriptor/guard/telemetry.jsonl",
+      "sha256": "ee8c13e1cb4870701f70324a594d1bf614ceebdf80dc9767502300c620930f88"
+    },
+    {
+      "bytes": 1691,
+      "path": "task-7c-public-gates-79af074-spark-33bb/descriptor/launch.json",
+      "sha256": "dc465c5a6ed6886490f8597f558d4be019794e200ee7204e170a2c465d60a3c0"
+    },
+    {
+      "bytes": 305,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram/completion.json",
+      "sha256": "03f84fafd7dbbe6f595287abf9dbcc9e1269326592b388bfc7acd07c824f176b"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram/guard/identity.json",
+      "sha256": "8e85f5ca9497233acfbaf12efddc3efcf8ea4b88c1b50be2745da9e74a7987a5"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram/guard/result.json",
+      "sha256": "1e3d66ebc5cca3982a1fa112f01c611b3aaba23eee3bd064f94420faf0fff25f"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1599,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram/guard/stdout.log",
+      "sha256": "4ab8984d3d89e67c6917d90ee92db371880590641064cec32fdcbfe1004b0984"
+    },
+    {
+      "bytes": 740,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram/guard/telemetry.jsonl",
+      "sha256": "b2f48426e0c7e54f41336bc54152d0b9d9e45051522951fbd4c5e0b48097ceb0"
+    },
+    {
+      "bytes": 1779,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram/launch.json",
+      "sha256": "d98f4587dc4a1229205b69aca18330a0cf8596c16ee81a2b99d84ca3929e8d32"
+    },
+    {
+      "bytes": 1599,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram/result/summary.json",
+      "sha256": "4ab8984d3d89e67c6917d90ee92db371880590641064cec32fdcbfe1004b0984"
+    },
+    {
+      "bytes": 312,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram-negative/completion.json",
+      "sha256": "4a813f9f186695c509deba71f65c906611a178598e509b8c8c5c24a980b87ad4"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram-negative/guard/identity.json",
+      "sha256": "f14bdf4f0742d9c9a137cf463604092814b269a60c400fbaa79d1a359c88fb01"
+    },
+    {
+      "bytes": 102,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram-negative/guard/result.json",
+      "sha256": "65dcf5cf3c25c4c89d02efbd1963a64933ce493055fe26174f2b23cace5b8450"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram-negative/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1599,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram-negative/guard/stdout.log",
+      "sha256": "1b33d0d501499fb43ecc3cfe7b04d3c75d355230914a63215e2865b18b0093d4"
+    },
+    {
+      "bytes": 741,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram-negative/guard/telemetry.jsonl",
+      "sha256": "0c9c5b9facfb1ad3c1e71d4dc37a70a70999a4c0ae247936d68b202dda459aab"
+    },
+    {
+      "bytes": 1833,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram-negative/launch.json",
+      "sha256": "4072b9e91cd6c4ad6ddbabcf03f5790a86753ce2bc58c97a5b3f2769901f79a1"
+    },
+    {
+      "bytes": 1599,
+      "path": "task-7c-public-gates-79af074-spark-33bb/engram-negative/result/summary.json",
+      "sha256": "1b33d0d501499fb43ecc3cfe7b04d3c75d355230914a63215e2865b18b0093d4"
+    },
+    {
+      "bytes": 302,
+      "path": "task-7c-public-gates-79af074-spark-33bb/fp8/completion.json",
+      "sha256": "eb545fee76377f29606c02ecfc5a73e9be980107493349ab28e12987b0914b83"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-33bb/fp8/guard/identity.json",
+      "sha256": "36c2d47a6397e8648093746e70ea892def8c31b524821115345686faf0d731f2"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-33bb/fp8/guard/result.json",
+      "sha256": "168ff2639688029d338fa5909f905a4d0ec736cd1f674810c21adda45c71eee6"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-33bb/fp8/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 1412,
+      "path": "task-7c-public-gates-79af074-spark-33bb/fp8/guard/stdout.log",
+      "sha256": "c7648d2fb60058924e282f7e80020a8f32256e8ea49ea01b2cd84cfe0597e46e"
+    },
+    {
+      "bytes": 740,
+      "path": "task-7c-public-gates-79af074-spark-33bb/fp8/guard/telemetry.jsonl",
+      "sha256": "789c1048ac09e4e89babe7a7a1b5b1e61774216a5833be6e907247a2d6cb3922"
+    },
+    {
+      "bytes": 1751,
+      "path": "task-7c-public-gates-79af074-spark-33bb/fp8/launch.json",
+      "sha256": "aa127aec67ffcfc75fc50239e4e067fcc11cc06db446ba69150f8fa5de2cdffb"
+    },
+    {
+      "bytes": 308,
+      "path": "task-7c-public-gates-79af074-spark-33bb/nvfp4-ffn/completion.json",
+      "sha256": "b7ba825c61862fad5c1c8ad54fac518061e236354e71dbbdf5e61e2abd65c7bf"
+    },
+    {
+      "bytes": 222,
+      "path": "task-7c-public-gates-79af074-spark-33bb/nvfp4-ffn/guard/identity.json",
+      "sha256": "0e6fc90691205c6196fcad853d031fd926d65d0ead9d8d85d2aa380b9f59d865"
+    },
+    {
+      "bytes": 104,
+      "path": "task-7c-public-gates-79af074-spark-33bb/nvfp4-ffn/guard/result.json",
+      "sha256": "f5607ed0b79473218e8bde30685c823c539678e21472b36aace7b51edb30260e"
+    },
+    {
+      "bytes": 0,
+      "path": "task-7c-public-gates-79af074-spark-33bb/nvfp4-ffn/guard/stderr.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 41,
+      "path": "task-7c-public-gates-79af074-spark-33bb/nvfp4-ffn/guard/stdout.log",
+      "sha256": "66badab7990671f9c1e5f0ea15650734ee65805f8f2d7aef5eafaf4982752765"
+    },
+    {
+      "bytes": 740,
+      "path": "task-7c-public-gates-79af074-spark-33bb/nvfp4-ffn/guard/telemetry.jsonl",
+      "sha256": "798ba9684fafadaaa0e2243c7308025883509e0d6f03d796e3cca12a83f1be4c"
+    },
+    {
+      "bytes": 1672,
+      "path": "task-7c-public-gates-79af074-spark-33bb/nvfp4-ffn/launch.json",
+      "sha256": "ee605b163c24ae67d7c54bcb1443e6eda3ef5829cd1daf30629896132ffb5714"
+    },
+    {
+      "bytes": 146,
+      "path": "task-7c-public-gates-79af074-spark-2a59/environment.json",
+      "sha256": "715930d80317e1af6d758935cd73b348ca8c3e2f5e7a861553928f406b7be3f4"
+    },
+    {
+      "bytes": 1629,
+      "path": "task-7c-public-gates-79af074-spark-2a59/cleanup-observation.json",
+      "sha256": "a334e4c346b87da5b053e77166c304fa31b22702808f8cdce0f0f44e6bf52944"
+    },
+    {
+      "bytes": 146,
+      "path": "task-7c-public-gates-79af074-spark-33bb/environment.json",
+      "sha256": "ade6a632b15aca964fdf67069df3825a6fe090d66a6ab3f015ec078ce7804570"
+    },
+    {
+      "bytes": 1629,
+      "path": "task-7c-public-gates-79af074-spark-33bb/cleanup-observation.json",
+      "sha256": "7883558d7e66793dd6aa458e6d024a7e1d92c6a08acf8373ce3e1bf93b6ddb90"
+    }
+  ],
+  "full_model_executed": false,
+  "hosts": {
+    "spark-2a59": {
+      "aot": {
+        "artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+        "artifacts": [
+          {
+            "bytes": 160112,
+            "code_arch": "sm_121",
+            "cubin_sha256": "85acdc5de9c9d879c99ff3c6bf7131565bc7cb9492129c460d00dc567d9541bd",
+            "entries": {
+              "sparse_attn_kernel__kernel": "sparse_attn_kernel__kernel"
+            },
+            "relative_path": "cubins/csa2.cubin",
+            "source_sha256": "6ab9e1a8a7ade6e8cf5a4d58a81bbdc0baaefba14fb73b9b77a47cbe3dfe8541",
+            "symbol": "csa2"
+          },
+          {
+            "bytes": 24376,
+            "code_arch": "sm_121",
+            "cubin_sha256": "c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f",
+            "entries": {
+              "hash_ngrams": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl",
+              "update_cache": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii"
+            },
+            "relative_path": "cubins/engram_hash.cubin",
+            "source_sha256": "de4aefc19e72a45a06c241db8690758970456e51a23c7c7fe3cf71abcc1abf2b",
+            "symbol": "engram_hash"
+          },
+          {
+            "bytes": 32208,
+            "code_arch": "sm_121",
+            "cubin_sha256": "83d5cdfb4980f349c43ca034434fbb4db7528c90488f9a099088985d9b5eba38",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/engram_quant.cubin",
+            "source_sha256": "f2ffc7506794e038c8ff23ece3a5a0beaa15bcd63a878c5d37065dcf02a89c4b",
+            "symbol": "engram_quant"
+          },
+          {
+            "bytes": 80304,
+            "code_arch": "sm_121",
+            "cubin_sha256": "fa9f8b6a753756b2f8983898e91271ab17b4ac6821d213e8c9eee85cf4570e7e",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/engram_wkv.cubin",
+            "source_sha256": "940be700e18f142b7a5dfc02bf4b0bbc2e025642afce0a66edf44e7c5cfa547e",
+            "symbol": "engram_wkv"
+          },
+          {
+            "bytes": 42032,
+            "code_arch": "sm_121",
+            "cubin_sha256": "d5186471a1e50f9be63f9df2cf584b3941b712a1c1d2b4d2e1d121fa457e127c",
+            "entries": {
+              "mirage_v41_fp4_down_combine_k2304": "mirage_v41_fp4_down_combine_k2304",
+              "mirage_v41_fp4_gemv_m1_k2304": "mirage_v41_fp4_gemv_m1_k2304",
+              "mirage_v41_fp4_gemv_m1_k5120": "mirage_v41_fp4_gemv_m1_k5120"
+            },
+            "relative_path": "cubins/fp4_gemv.cubin",
+            "source_sha256": "0b7b5a6b27fbf0d6b093da4815867df5f7a548e981cad5e276f894a260b443c9",
+            "symbol": "fp4_gemv"
+          },
+          {
+            "bytes": 237960,
+            "code_arch": "sm_121",
+            "cubin_sha256": "d511deec9fa9afb5a921b27dc1d69dbf668038aee0e9a5afbdba7e492f0cf617",
+            "entries": {
+              "fp4_gemm_kernel__kernel": "fp4_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/gemm_down.cubin",
+            "source_sha256": "6d10e367325bbfef8650d2b4b289c8ed30919d1a1689498112729a829a1315fb",
+            "symbol": "gemm_down"
+          },
+          {
+            "bytes": 236592,
+            "code_arch": "sm_121",
+            "cubin_sha256": "065df9b34ee26b4aa426d9caf1240b5b3a8c5bc866c1167c7afe26bcfa00ab9f",
+            "entries": {
+              "fp4_gemm_kernel__kernel": "fp4_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/gemm_up.cubin",
+            "source_sha256": "ca79d121257cc55eef4678462041d31caf7b001ebdb1a39268b5fa6e8ebe3a09",
+            "symbol": "gemm_up"
+          },
+          {
+            "bytes": 167904,
+            "code_arch": "sm_121",
+            "cubin_sha256": "1ce80665aab623d5fd951ea018077b4c65820e8fe0f62b0c1e46a995d3b5fed0",
+            "entries": {
+              "deepseek_v41_add_bf16_to_fp32": "deepseek_v41_add_bf16_to_fp32",
+              "deepseek_v41_add_fp32": "deepseek_v41_add_fp32",
+              "deepseek_v41_base_rope": "deepseek_v41_base_rope",
+              "deepseek_v41_bf16_to_fp32": "deepseek_v41_bf16_to_fp32",
+              "deepseek_v41_combine": "deepseek_v41_combine",
+              "deepseek_v41_compressor_pool_norm": "deepseek_v41_compressor_pool_norm",
+              "deepseek_v41_embedding_expand": "deepseek_v41_embedding_expand",
+              "deepseek_v41_engram_dequantize_rows": "deepseek_v41_engram_dequantize_rows",
+              "deepseek_v41_engram_gate": "deepseek_v41_engram_gate",
+              "deepseek_v41_ffn_finish": "deepseek_v41_ffn_finish",
+              "deepseek_v41_full_topk": "deepseek_v41_full_topk",
+              "deepseek_v41_greedy_argmax": "deepseek_v41_greedy_argmax",
+              "deepseek_v41_group_add_bf16_to_fp32": "deepseek_v41_group_add_bf16_to_fp32",
+              "deepseek_v41_group_pack_fp8": "deepseek_v41_group_pack_fp8",
+              "deepseek_v41_group_weighted_swiglu": "deepseek_v41_group_weighted_swiglu",
+              "deepseek_v41_hc_post": "deepseek_v41_hc_post",
+              "deepseek_v41_hc_pre": "deepseek_v41_hc_pre",
+              "deepseek_v41_index_rope": "deepseek_v41_index_rope",
+              "deepseek_v41_prefill2_topk": "deepseek_v41_prefill2_topk",
+              "deepseek_v41_rmsnorm": "deepseek_v41_rmsnorm",
+              "deepseek_v41_rope": "deepseek_v41_rope",
+              "deepseek_v41_router_top6": "deepseek_v41_router_top6",
+              "deepseek_v41_scale_mhc": "deepseek_v41_scale_mhc",
+              "deepseek_v41_sum_bf16_pair": "deepseek_v41_sum_bf16_pair",
+              "deepseek_v41_swiglu": "deepseek_v41_swiglu",
+              "deepseek_v41_weighted_swiglu": "deepseek_v41_weighted_swiglu"
+            },
+            "relative_path": "cubins/glue.cubin",
+            "source_sha256": "6bfc1aafed213b46eb070c491ae6f35b013110ef67c70170d9f70a0006b646e0",
+            "symbol": "glue"
+          },
+          {
+            "bytes": 34272,
+            "code_arch": "sm_121",
+            "cubin_sha256": "b73fdc0c387fd4f0e059ea7aeab3df526a117cb46f9d72ce5b54d8f6e79e6bfa",
+            "entries": {
+              "deepseek_v41_c16_candidate_mask": "deepseek_v41_c16_candidate_mask",
+              "deepseek_v41_c16_causal_topk": "deepseek_v41_c16_causal_topk",
+              "deepseek_v41_c16_rmsnorm": "deepseek_v41_c16_rmsnorm",
+              "deepseek_v41_c16_scale_mhc": "deepseek_v41_c16_scale_mhc"
+            },
+            "relative_path": "cubins/glue_c16.cubin",
+            "source_sha256": "2d217b152386de6fcbaa7bd3d4d6282d942c772d4ffd6ca98622194da6d73099",
+            "symbol": "glue_c16"
+          },
+          {
+            "bytes": 80296,
+            "code_arch": "sm_121",
+            "cubin_sha256": "d7b6cb0670ee461879296af1809bdd7be885da0ad2bc5528acdb2cf3599e25dc",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/index_q.cubin",
+            "source_sha256": "68ce04510594ff79e04f6f107c77a6dd57106a1863baea01dc0136055df70c90",
+            "symbol": "index_q"
+          },
+          {
+            "bytes": 79248,
+            "code_arch": "sm_121",
+            "cubin_sha256": "5fac77c3e6f817f0f0567508a45bda4418afd458ca3fb154ded0af96c3521bdd",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/kv.cubin",
+            "source_sha256": "436031d3ce46c080f80eb1d628cb3da884d01fdd6e87758dc6d71167cbdfef6e",
+            "symbol": "kv"
+          },
+          {
+            "bytes": 34296,
+            "code_arch": "sm_121",
+            "cubin_sha256": "6996531df6736a673327886a1e4850e84c84017d21b7b7ec2861b119f151eba8",
+            "entries": {
+              "hc_split_sinkhorn_kernel__kernel": "hc_split_sinkhorn_kernel__kernel"
+            },
+            "relative_path": "cubins/mhc.cubin",
+            "source_sha256": "661b9c940f3fcdb0c6b370f7f02255d11f13e04489d908c6c38b412e8c9200b8",
+            "symbol": "mhc"
+          },
+          {
+            "bytes": 79272,
+            "code_arch": "sm_121",
+            "cubin_sha256": "dd72de3c05d8a071663ea638cafe2b84145ddc2ca413b87c217df132f1279edb",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/q_a.cubin",
+            "source_sha256": "102afc56a51aa2f59e7a8d8f151d14d414702a8077396d54ffef6a0a4a2dbf81",
+            "symbol": "q_a"
+          },
+          {
+            "bytes": 79272,
+            "code_arch": "sm_121",
+            "cubin_sha256": "441a64c9d4ceb5bab72f337e235f363616a8d48b6befcb0eac6668fb5408e765",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/q_b.cubin",
+            "source_sha256": "8ad705e471d0de93b3e9fe16b19d3cf23a3bdb5dd41198f9ef9ca21f40f99c70",
+            "symbol": "q_b"
+          },
+          {
+            "bytes": 49424,
+            "code_arch": "sm_121",
+            "cubin_sha256": "8f584829a7e7aa5eb05926264403b3d2a2806ae59b2ca2becdf6d90199e0d0be",
+            "entries": {
+              "fp4_quant_kernel__kernel": "fp4_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_compressed_kv_inplace.cubin",
+            "source_sha256": "eb91ab7f62a87a1fbd27d873b5686bdafd55dabb4abb9a8312abff23460b4c41",
+            "symbol": "quant_compressed_kv_inplace"
+          },
+          {
+            "bytes": 32208,
+            "code_arch": "sm_121",
+            "cubin_sha256": "24e16aac14be4098d06161ef8bcb55a0d76dd106d5ff523b45c777c65cedf62a",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_hidden.cubin",
+            "source_sha256": "b70cfc6158d4ff16787f39632074e1a0e199bf890123f371ebaa2107860b46ad",
+            "symbol": "quant_hidden"
+          },
+          {
+            "bytes": 74816,
+            "code_arch": "sm_121",
+            "cubin_sha256": "c4eb6d065f0079fb40729afc53537a1f213c73806a824114c90ba6985e93f90c",
+            "entries": {
+              "fp4_quant_kernel__kernel": "fp4_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_index_k_inplace.cubin",
+            "source_sha256": "cc7eb1e1d0cd3dff7d59a35ec9a3ea764234d7af91e47e44fef05956d17e48c1",
+            "symbol": "quant_index_k_inplace"
+          },
+          {
+            "bytes": 35760,
+            "code_arch": "sm_121",
+            "cubin_sha256": "4ce893e490499d875b474c17d6f15d3bde3589fd2346ec194ae3e1ae59f5b615",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_kv_inplace.cubin",
+            "source_sha256": "2d47232c5d40bb8f04e0e79567226386326d7344b64804d2ac7a99d0a4573551",
+            "symbol": "quant_kv_inplace"
+          },
+          {
+            "bytes": 32112,
+            "code_arch": "sm_121",
+            "cubin_sha256": "ae665e5deb4e1ede455a69f673c4a2725cf897fe2a5ce0350336acdd9f7e8cdd",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_o_lora.cubin",
+            "source_sha256": "42c8c14b8586aaa4b92101aec8cc91c64ad9c5896941c591290bea5331cbc857",
+            "symbol": "quant_o_lora"
+          },
+          {
+            "bytes": 32208,
+            "code_arch": "sm_121",
+            "cubin_sha256": "ed7e0bc7c2ebd64048826233a3ff590f1fc38a50db1a062e24d4ba1ac5755c73",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_q_lora.cubin",
+            "source_sha256": "33b0f164ef47952ea8deb539be18b82edd02f09072f9e84357dcdd9c5f0b8f68",
+            "symbol": "quant_q_lora"
+          },
+          {
+            "bytes": 32208,
+            "code_arch": "sm_121",
+            "cubin_sha256": "2da058b670f59934d3a0d200a28faf4ffe1b34118e8ba3e3bf866470c904b970",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_swiglu.cubin",
+            "source_sha256": "6090cfa0cac6724a4b84aee9858b54b689f11c4562080252c4478ec78c4b4e1a",
+            "symbol": "quant_swiglu"
+          },
+          {
+            "bytes": 24048,
+            "code_arch": "sm_121",
+            "cubin_sha256": "b81b30876ec5f46b7f4f7e334321e23249a531673a9dd7ed8a41bc7b919cb135",
+            "entries": {
+              "deepseek_v41_index_rope": "deepseek_v41_index_rope",
+              "deepseek_v41_reduce_index_scores": "deepseek_v41_reduce_index_scores",
+              "deepseek_v41_reindex_topk_513": "deepseek_v41_reindex_topk_513",
+              "deepseek_v41_scale_index_weights": "deepseek_v41_scale_index_weights"
+            },
+            "relative_path": "cubins/reindex.cubin",
+            "source_sha256": "f3a3f87c81aa062bcfd9401a165ca0044f40f925a2b8bb903b56f2a16be23532",
+            "symbol": "reindex"
+          },
+          {
+            "bytes": 21432,
+            "code_arch": "sm_121",
+            "cubin_sha256": "7bdb0bb54ffba42cd76978d9aa7180ada7457d6e829251c281606f2c3aeab8e2",
+            "entries": {
+              "deepseek_v41_router_top6_parallel": "deepseek_v41_router_top6_parallel"
+            },
+            "relative_path": "cubins/router_top6.cubin",
+            "source_sha256": "cb921dd515fa7e4d09a48981d3ffba714456dad9cd74186cee5258feeed57d8a",
+            "symbol": "router_top6"
+          },
+          {
+            "bytes": 80304,
+            "code_arch": "sm_121",
+            "cubin_sha256": "41f045b445df01868b28b3c3cd8955b367805d6a555497bdf41dad4e42adda35",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/shared_down.cubin",
+            "source_sha256": "8513e0f70b91fbd4d0ecd702f2a728a778e363705b41b7afdb8512445e35a0ab",
+            "symbol": "shared_down"
+          },
+          {
+            "bytes": 80304,
+            "code_arch": "sm_121",
+            "cubin_sha256": "88aa3f7ab2db7cdfcc22f153899fb4e0aba368fd9b3bef3e5316ab7016e1fa1a",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/shared_up.cubin",
+            "source_sha256": "4ebd8a566070a31c289b72a9f307da36f9515766010fc63273530d44e256e2c2",
+            "symbol": "shared_up"
+          },
+          {
+            "bytes": 6432,
+            "code_arch": "sm_121",
+            "cubin_sha256": "ad9d69cb3bba4144afc2b719cc1da8ef4970f395cc65e488e8d3a66de3f34b0f",
+            "entries": {
+              "deepseek_v41_tp2_embedding": "deepseek_v41_tp2_embedding"
+            },
+            "relative_path": "cubins/tp2_local.cubin",
+            "source_sha256": "9a8c57aa03fe469e38e4c33664cb459b635e784a5ced6b3cc8c15c71897703f8",
+            "symbol": "tp2_local"
+          },
+          {
+            "bytes": 79104,
+            "code_arch": "sm_121",
+            "cubin_sha256": "e4fb0bd6d4749dba1fff533aa2437fe4d79c9fdef60e8ea31a22d84b368510c4",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/wo_b.cubin",
+            "source_sha256": "2379da3fc7af34c0a5671c321cfd0fe2483857cd8b90d195275c129c2c2b7e12",
+            "symbol": "wo_b"
+          }
+        ],
+        "full_receipt_bytes": 321792,
+        "full_receipt_sha256": "9daa70784abdd661a2adfbd908eca14e253d98e71233a7398429228b3f202c9b"
+      },
+      "cleanup-observation": {
+        "all_owned_containers_absent": true,
+        "boot_id": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+        "containers": [
+          {
+            "absent": true,
+            "cid": "8eaf5ca39224e66084e85d34851d6e9bd8082ef2758ceda8fc9b2ad2de2717ab",
+            "exit_code": 1,
+            "gate": "descriptor",
+            "stderr": "error: no such object: 8eaf5ca39224e66084e85d34851d6e9bd8082ef2758ceda8fc9b2ad2de2717ab\n",
+            "stdout": "\n"
+          },
+          {
+            "absent": true,
+            "cid": "a121d010cdbf4107af657f9940165f3aa4b777bb82149dfd631b530e4b5c9f95",
+            "exit_code": 1,
+            "gate": "engram",
+            "stderr": "error: no such object: a121d010cdbf4107af657f9940165f3aa4b777bb82149dfd631b530e4b5c9f95\n",
+            "stdout": "\n"
+          },
+          {
+            "absent": true,
+            "cid": "085e8028e929be3cc2648e5c6b9d06a101ee44229bb04f17a12914b400d6339a",
+            "exit_code": 1,
+            "gate": "engram-negative",
+            "stderr": "error: no such object: 085e8028e929be3cc2648e5c6b9d06a101ee44229bb04f17a12914b400d6339a\n",
+            "stdout": "\n"
+          },
+          {
+            "absent": true,
+            "cid": "84a94dfe01521af491a043c1dafe6978b0cf7a47b8f492961b19a73ba9dceb0a",
+            "exit_code": 1,
+            "gate": "fp8",
+            "stderr": "error: no such object: 84a94dfe01521af491a043c1dafe6978b0cf7a47b8f492961b19a73ba9dceb0a\n",
+            "stdout": "\n"
+          },
+          {
+            "absent": true,
+            "cid": "a876f112139c8d55c604cd3cf7fdc31b6b2bc7e91d272380fdb48e3cabd25b65",
+            "exit_code": 1,
+            "gate": "nvfp4-ffn",
+            "stderr": "error: no such object: a876f112139c8d55c604cd3cf7fdc31b6b2bc7e91d272380fdb48e3cabd25b65\n",
+            "stdout": "\n"
+          }
+        ],
+        "observed_unix": 1791467994.0263782
+      },
+      "environment": {
+        "boot_id": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+        "gpu_query": "NVIDIA GB10, GPU-aa1e7526-d044-82bc-5ff5-a4077e6eab69, 580.173.02, 12.1"
+      },
+      "frontend_build": {
+        "binary": {
+          "bytes": 10346128,
+          "path": "/home/null/mirage-nvfp4-20261008/public-frontend-build-79af074/output/target/release/mirage-model-server",
+          "sha256": "2fefd185a00c1da9543f3f19fd35ea492f70963f94d1eae47fd9e03380fb01aa"
+        },
+        "elapsed_s": 46.799782084999606,
+        "exit_code": 0,
+        "gpu_used": false,
+        "source": "79af074",
+        "stderr_tail": "9.3\n   Compiling regex-automata v0.4.18\n   Compiling url v2.5.8\n   Compiling rustls-webpki v0.103.15\n   Compiling darling v0.20.11\n   Compiling num-bigint v0.4.8\n   Compiling ppv-lite86 v0.2.21\n   Compiling rand_core v0.9.5\n   Compiling webpki-roots v1.0.9\n   Compiling http-body v1.1.0\n   Compiling ahash v0.8.12\n   Compiling option-ext v0.2.0\n   Compiling httparse v1.10.1\n   Compiling subtle v2.6.1\n   Compiling base64 v0.22.1\n   Compiling thiserror v2.0.20\n   Compiling either v1.18.0\n   Compiling parking_lot_core v0.9.12\n   Compiling byteorder v1.5.0\n   Compiling typenum v1.20.1\n   Compiling socks v0.3.4\n   Compiling num-rational v0.4.2\n   Compiling dirs-sys v0.5.0\n   Compiling webpki-roots v0.26.11\n   Compiling rand_chacha v0.9.0\n   Compiling flate2 v1.1.10\n   Compiling derive_builder_core v0.20.2\n   Compiling console v0.15.11\n   Compiling num-iter v0.1.46\n   Compiling num-complex v0.4.6\n   Compiling thiserror-impl v2.0.20\n   Compiling tracing-core v0.1.36\n   Compiling esaxx-rs v0.1.10\n   Compiling scopeguard v1.2.0\n   Compiling anyhow v1.0.104\n   Compiling bit-vec v0.6.3\n   Compiling minimal-lexical v0.2.1\n   Compiling number_prefix v0.4.0\n   Compiling paste v1.0.15\n   Compiling tower-service v0.3.3\n   Compiling time-core v0.1.9\n   Compiling num-conv v0.2.2\n   Compiling indicatif v0.17.11\n   Compiling time-macros v0.2.32\n   Compiling nom v7.1.3\n   Compiling bit-set v0.5.3\n   Compiling lock_api v0.4.14\n   Compiling tracing v0.1.44\n   Compiling num v0.4.3\n   Compiling castaway v0.2.4\n   Compiling ureq v2.12.1\n   Compiling derive_builder_macro v0.20.2\n   Compiling rayon v1.12.0\n   Compiling rand v0.9.5\n   Compiling dirs v6.0.0\n   Compiling itertools v0.14.0\n   Compiling regex v1.13.1\n   Compiling console v0.16.6\n   Compiling futures-channel v0.3.34\n   Compiling monostate-impl v0.1.18\n   Compiling nom v8.0.0\n   Compiling slab v0.4.12\n   Compiling tower-layer v0.3.3\n   Compiling lazy_static v1.5.0\n   Compiling macro_rules_attribute-proc_macro v0.2.3\n   Compiling unit-prefix v0.5.2\n   Compiling httpdate v1.0.3\n   Compiling pastey v0.2.3\n   Compiling deranged v0.5.8\n   Compiling futures-task v0.3.34\n   Compiling powerfmt v0.2.0\n   Compiling bitflags v2.13.2\n   Compiling atomic-waker v1.1.2\n   Compiling unicode-segmentation v1.13.3\n   Compiling sync_wrapper v1.0.2\n   Compiling static_assertions v1.1.0\n   Compiling base64 v0.13.1\n   Compiling time v0.3.55\n   Compiling spm_precompiled v0.1.4\n   Compiling compact_str v0.9.1\n   Compiling hyper v1.11.1\n   Compiling iso8601 v0.6.6\n   Compiling onig v6.5.3\n   Compiling futures-util v0.3.34\n   Compiling macro_rules_attribute v0.2.3\n   Compiling indicatif v0.18.6\n   Compiling fraction v0.15.4\n   Compiling monostate v0.1.18\n   Compiling rayon-cond v0.4.0\n   Compiling parking_lot v0.12.5\n   Compiling hf-hub v0.4.3\n   Compiling derive_builder v0.20.2\n   Compiling fancy-regex v0.13.0\n   Compiling crypto-common v0.1.7\n   Compiling block-buffer v0.10.4\n   Compiling http-body-util v0.1.5\n   Compiling dary_heap v0.3.9\n   Compiling async-stream-impl v0.3.6\n   Compiling unicode-normalization-alignments v0.1.12\n   Compiling uuid v1.26.1\n   Compiling bytecount v0.6.9\n   Compiling num-cmp v0.1.0\n   Compiling daachorse v3.0.3\n   Compiling mime v0.3.17\n   Compiling heck v0.5.0\n   Compiling unicode_categories v0.1.1\n   Compiling tokenizers v0.23.2\n   Compiling strum_macros v0.28.0\n   Compiling axum-core v0.5.6\n   Compiling jsonschema v0.18.3\n   Compiling async-stream v0.3.6\n   Compiling digest v0.10.7\n   Compiling tower v0.5.3\n   Compiling hyper-util v0.1.20\n   Compiling tokio-stream v0.1.17\n   Compiling deepseek-recipe-core v0.1.0\n   Compiling serde_urlencoded v0.7.1\n   Compiling serde_path_to_error v0.1.20\n   Compiling cpufeatures v0.2.17\n   Compiling matchit v0.8.4\n   Compiling axum v0.8.7\n   Compiling sha2 v0.10.9\n   Compiling deepseek-recipe v0.1.0\n   Compiling mirage-model-server v0.1.0 (/workspace/src/runtime/services/deepseek_v41_agent)\n    Finished `release` profile [optimized] target(s) in 46.46s\n"
+      },
+      "gates": {
+        "descriptor": {
+          "completion": {
+            "container_exit_code": 0,
+            "container_stopped": true,
+            "expected_exit_code": 0,
+            "gate": "descriptor",
+            "guard_exit_code": 0,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 0.5354620669968426,
+              "exit_code": 0,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "2279c082f94f11ce50004efe4d27995a5a86522de517ce6c343a06aa1248417e",
+            "cid": "8eaf5ca39224e66084e85d34851d6e9bd8082ef2758ceda8fc9b2ad2de2717ab",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-descriptor",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-descriptor",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/descriptor/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_descriptor_contract_test"
+            ],
+            "expected_exit_code": 0,
+            "image": "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+            "name": "mirage-public-gate-79af074-descriptor",
+            "source": "79af074",
+            "started_unix": 1791466612.3783133
+          },
+          "stderr": "",
+          "stdout": "mirage_deepseek_v41_nvfp4_descriptor_contract_test: PASS\n",
+          "telemetry": [
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124753362944,
+              "monotonic": 311408.662399595,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466612.429867
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124743258112,
+              "monotonic": 311408.697415542,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466612.464883
+            }
+          ]
+        },
+        "engram": {
+          "completion": {
+            "container_exit_code": 0,
+            "container_stopped": true,
+            "expected_exit_code": 0,
+            "gate": "engram",
+            "guard_exit_code": 0,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 1.0812819229904562,
+              "exit_code": 0,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "2279c082f94f11ce50004efe4d27995a5a86522de517ce6c343a06aa1248417e",
+            "cid": "a121d010cdbf4107af657f9940165f3aa4b777bb82149dfd631b530e4b5c9f95",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-engram",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-engram",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/engram/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test",
+              "--fixture=/workspace/src/tests/fixtures/deepseek_v41_engram_hash",
+              "--summary=/result/summary.json"
+            ],
+            "expected_exit_code": 0,
+            "image": "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+            "name": "mirage-public-gate-79af074-engram",
+            "source": "79af074",
+            "started_unix": 1791466611.1213975
+          },
+          "stderr": "",
+          "stdout": "{\"schema\":\"mirage.v41.engram-hash-driver-test.v1\",\"skipped\":false,\"passed\":true,\"negative_reference\":false,\"cubin_sha256\":\"c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f\",\"update_cache_entry\":\"_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii\",\"hash_ngrams_entry\":\"_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl\",\"module_load_count\":1,\"function_load_count\":2,\"cases\":2,\"update_cache_launches\":2,\"hash_ngrams_launches\":2,\"executed_kernel_count\":4,\"hash_values_checked\":528,\"cache_values_checked\":64,\"guard_checks\":8,\"hash_mismatches\":0,\"cache_mismatches\":0,\"guard_violations\":0,\"fixture_sha256\":{\"receipt.json\":\"2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536\",\"token_map.i32\":\"c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481\",\"primes.i64\":\"ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e\",\"offsets.i64\":\"edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b\",\"multipliers.i64\":\"7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6\",\"prefill_ids.i64\":\"11143adf30547d8798217f635853e76f02b6a97c8d85c7d451012360385544bb\",\"prefill_mask.u8\":\"e59c494f3c0b8cc550233754184883d5358672bf26e92e6c8b867924c2c0fc7a\",\"prefill_hashes.i64\":\"d9a10544e478cbb304cbc47d2888e90fbf2df9ee0e2db5c34ad0e9e15af3c423\",\"decode_ids.i64\":\"0314300bd989a13fc4b61efceea796e8c4dc1f2c7594935c336c03dfd6ad8a0c\",\"decode_mask.u8\":\"75c8fd04ad916aec3e3d5cb76a452b116b3d4d0912a0a485e9fb8e3d240e210c\",\"decode_hashes.i64\":\"1da77ccdb9f08b85999dcfcb2d2739eb4661796e37021a2abcceac1ae4f16521\"}}\n",
+          "summary": {
+            "cache_mismatches": 0,
+            "cache_values_checked": 64,
+            "cases": 2,
+            "cubin_sha256": "c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f",
+            "executed_kernel_count": 4,
+            "fixture_sha256": {
+              "decode_hashes.i64": "1da77ccdb9f08b85999dcfcb2d2739eb4661796e37021a2abcceac1ae4f16521",
+              "decode_ids.i64": "0314300bd989a13fc4b61efceea796e8c4dc1f2c7594935c336c03dfd6ad8a0c",
+              "decode_mask.u8": "75c8fd04ad916aec3e3d5cb76a452b116b3d4d0912a0a485e9fb8e3d240e210c",
+              "multipliers.i64": "7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6",
+              "offsets.i64": "edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b",
+              "prefill_hashes.i64": "d9a10544e478cbb304cbc47d2888e90fbf2df9ee0e2db5c34ad0e9e15af3c423",
+              "prefill_ids.i64": "11143adf30547d8798217f635853e76f02b6a97c8d85c7d451012360385544bb",
+              "prefill_mask.u8": "e59c494f3c0b8cc550233754184883d5358672bf26e92e6c8b867924c2c0fc7a",
+              "primes.i64": "ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e",
+              "receipt.json": "2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536",
+              "token_map.i32": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481"
+            },
+            "function_load_count": 2,
+            "guard_checks": 8,
+            "guard_violations": 0,
+            "hash_mismatches": 0,
+            "hash_ngrams_entry": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl",
+            "hash_ngrams_launches": 2,
+            "hash_values_checked": 528,
+            "module_load_count": 1,
+            "negative_reference": false,
+            "passed": true,
+            "schema": "mirage.v41.engram-hash-driver-test.v1",
+            "skipped": false,
+            "update_cache_entry": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii",
+            "update_cache_launches": 2
+          },
+          "telemetry": [
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124775657472,
+              "monotonic": 311407.403955135,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466611.1714227
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124774178816,
+              "monotonic": 311407.439772039,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466611.2072394
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124689973248,
+              "monotonic": 311407.984771096,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 50,
+              "wall": 1791466611.7522385
+            }
+          ]
+        },
+        "engram-negative": {
+          "completion": {
+            "container_exit_code": 2,
+            "container_stopped": true,
+            "expected_exit_code": 2,
+            "gate": "engram-negative",
+            "guard_exit_code": 1,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 1.0894740039948374,
+              "exit_code": 2,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "2279c082f94f11ce50004efe4d27995a5a86522de517ce6c343a06aa1248417e",
+            "cid": "085e8028e929be3cc2648e5c6b9d06a101ee44229bb04f17a12914b400d6339a",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-engram-negative",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-engram-negative",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/engram-negative/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test",
+              "--fixture=/workspace/src/tests/fixtures/deepseek_v41_engram_hash",
+              "--summary=/result/summary.json",
+              "--negative"
+            ],
+            "expected_exit_code": 2,
+            "image": "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+            "name": "mirage-public-gate-79af074-engram-negative",
+            "source": "79af074",
+            "started_unix": 1791466609.8671098
+          },
+          "stderr": "",
+          "stdout": "{\"schema\":\"mirage.v41.engram-hash-driver-test.v1\",\"skipped\":false,\"passed\":false,\"negative_reference\":true,\"cubin_sha256\":\"c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f\",\"update_cache_entry\":\"_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii\",\"hash_ngrams_entry\":\"_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl\",\"module_load_count\":1,\"function_load_count\":2,\"cases\":2,\"update_cache_launches\":2,\"hash_ngrams_launches\":2,\"executed_kernel_count\":4,\"hash_values_checked\":528,\"cache_values_checked\":64,\"guard_checks\":8,\"hash_mismatches\":1,\"cache_mismatches\":0,\"guard_violations\":0,\"fixture_sha256\":{\"receipt.json\":\"2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536\",\"token_map.i32\":\"c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481\",\"primes.i64\":\"ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e\",\"offsets.i64\":\"edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b\",\"multipliers.i64\":\"7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6\",\"prefill_ids.i64\":\"11143adf30547d8798217f635853e76f02b6a97c8d85c7d451012360385544bb\",\"prefill_mask.u8\":\"e59c494f3c0b8cc550233754184883d5358672bf26e92e6c8b867924c2c0fc7a\",\"prefill_hashes.i64\":\"d9a10544e478cbb304cbc47d2888e90fbf2df9ee0e2db5c34ad0e9e15af3c423\",\"decode_ids.i64\":\"0314300bd989a13fc4b61efceea796e8c4dc1f2c7594935c336c03dfd6ad8a0c\",\"decode_mask.u8\":\"75c8fd04ad916aec3e3d5cb76a452b116b3d4d0912a0a485e9fb8e3d240e210c\",\"decode_hashes.i64\":\"1da77ccdb9f08b85999dcfcb2d2739eb4661796e37021a2abcceac1ae4f16521\"}}\n",
+          "summary": {
+            "cache_mismatches": 0,
+            "cache_values_checked": 64,
+            "cases": 2,
+            "cubin_sha256": "c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f",
+            "executed_kernel_count": 4,
+            "fixture_sha256": {
+              "decode_hashes.i64": "1da77ccdb9f08b85999dcfcb2d2739eb4661796e37021a2abcceac1ae4f16521",
+              "decode_ids.i64": "0314300bd989a13fc4b61efceea796e8c4dc1f2c7594935c336c03dfd6ad8a0c",
+              "decode_mask.u8": "75c8fd04ad916aec3e3d5cb76a452b116b3d4d0912a0a485e9fb8e3d240e210c",
+              "multipliers.i64": "7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6",
+              "offsets.i64": "edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b",
+              "prefill_hashes.i64": "d9a10544e478cbb304cbc47d2888e90fbf2df9ee0e2db5c34ad0e9e15af3c423",
+              "prefill_ids.i64": "11143adf30547d8798217f635853e76f02b6a97c8d85c7d451012360385544bb",
+              "prefill_mask.u8": "e59c494f3c0b8cc550233754184883d5358672bf26e92e6c8b867924c2c0fc7a",
+              "primes.i64": "ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e",
+              "receipt.json": "2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536",
+              "token_map.i32": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481"
+            },
+            "function_load_count": 2,
+            "guard_checks": 8,
+            "guard_violations": 0,
+            "hash_mismatches": 1,
+            "hash_ngrams_entry": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl",
+            "hash_ngrams_launches": 2,
+            "hash_values_checked": 528,
+            "module_load_count": 1,
+            "negative_reference": true,
+            "passed": false,
+            "schema": "mirage.v41.engram-hash-driver-test.v1",
+            "skipped": false,
+            "update_cache_entry": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii",
+            "update_cache_launches": 2
+          },
+          "telemetry": [
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124798296064,
+              "monotonic": 311406.14903523,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466609.9165027
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124801875968,
+              "monotonic": 311406.185647939,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466609.9531157
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124725784576,
+              "monotonic": 311406.738022557,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 50,
+              "wall": 1791466610.50549
+            }
+          ]
+        },
+        "fp8": {
+          "completion": {
+            "container_exit_code": 0,
+            "container_stopped": true,
+            "expected_exit_code": 0,
+            "gate": "fp8",
+            "guard_exit_code": 0,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 1.0692060330184177,
+              "exit_code": 0,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "2279c082f94f11ce50004efe4d27995a5a86522de517ce6c343a06aa1248417e",
+            "cid": "84a94dfe01521af491a043c1dafe6978b0cf7a47b8f492961b19a73ba9dceb0a",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-fp8",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-fp8",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/fp8/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_fp8_gemv_test",
+              "--cubins=/workspace/output/native/resident-aot/cubins",
+              "--repeats=1",
+              "--plugin-cases=3"
+            ],
+            "expected_exit_code": 0,
+            "image": "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+            "name": "mirage-public-gate-79af074-fp8",
+            "source": "79af074",
+            "started_unix": 1791466608.6270435
+          },
+          "stderr": "",
+          "stdout": "shared_up   n= 2304 k=5120 sha256 ok | cases=12 failed=0 values=27648 mismatched=0 guard_violations=0 | outputs nan=1893 inf=2547 zero=4663 subnormal=3940\nshared_down n= 5120 k=2304 sha256 ok | cases=12 failed=0 values=61440 mismatched=0 guard_violations=0 | outputs nan=1504 inf=5287 zero=10779 subnormal=9099\nq_a         n= 1280 k=5120 sha256 ok | cases=12 failed=0 values=15360 mismatched=0 guard_violations=0 | outputs nan=459 inf=1623 zero=2591 subnormal=2163\nq_b         n=16384 k=1280 sha256 ok | cases=12 failed=0 values=196608 mismatched=0 guard_violations=0 | outputs nan=2332 inf=7489 zero=37232 subnormal=26934\nkv          n=  512 k=5120 sha256 ok | cases=12 failed=0 values=6144 mismatched=0 guard_violations=0 | outputs nan=482 inf=618 zero=1035 subnormal=884\nwo_b        n= 5120 k=4096 sha256 ok | cases=12 failed=0 values=61440 mismatched=0 guard_violations=0 | outputs nan=4070 inf=5987 zero=10401 subnormal=8747\nindex_q     n= 2048 k=1280 sha256 ok | cases=12 failed=0 values=24576 mismatched=0 guard_violations=0 | outputs nan=187 inf=750 zero=4962 subnormal=3164\nengram_wkv  n=25600 k=6144 sha256 ok | cases=12 failed=0 values=307200 mismatched=0 guard_violations=0 | outputs nan=27756 inf=23050 zero=51839 subnormal=40903\nplugin shared expert (twin vs MIRAGE_V41_AOT_FP8_GEMM=1): cases=3 values=15360 mismatched=0\nV4.1 fp8_gemv_m1 bit-exact gate passed (cases=96 values=700416 mismatched=0)\n",
+          "telemetry": [
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124857372672,
+              "monotonic": 311404.914614482,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466608.6820817
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124865560576,
+              "monotonic": 311404.948800512,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466608.716268
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124290482176,
+              "monotonic": 311405.483303335,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 50,
+              "wall": 1791466609.250771
+            }
+          ]
+        },
+        "nvfp4-ffn": {
+          "completion": {
+            "container_exit_code": 0,
+            "container_stopped": true,
+            "expected_exit_code": 0,
+            "gate": "nvfp4-ffn",
+            "guard_exit_code": 0,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 1.0769597420003265,
+              "exit_code": 0,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "2279c082f94f11ce50004efe4d27995a5a86522de517ce6c343a06aa1248417e",
+            "cid": "a876f112139c8d55c604cd3cf7fdc31b6b2bc7e91d272380fdb48e3cabd25b65",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-nvfp4-ffn",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-nvfp4-ffn",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/nvfp4-ffn/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_ffn_test"
+            ],
+            "expected_exit_code": 0,
+            "image": "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+            "name": "mirage-public-gate-79af074-nvfp4-ffn",
+            "source": "79af074",
+            "started_unix": 1791466613.0846536
+          },
+          "stderr": "",
+          "stdout": "mirage_deepseek_v41_nvfp4_ffn_test: PASS\n",
+          "telemetry": [
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124754051072,
+              "monotonic": 311409.369292859,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466613.1367602
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124760489984,
+              "monotonic": 311409.40536767,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 49,
+              "wall": 1791466613.1728354
+            },
+            {
+              "boot": "01f0a237-e2fd-4e6f-a1ab-4ae3bd3a194c",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124064370688,
+              "monotonic": 311409.945759635,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 50,
+              "wall": 1791466613.7132273
+            }
+          ]
+        }
+      },
+      "native_build": {
+        "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+        "aot_count": 27,
+        "artifacts": [
+          {
+            "bytes": 9466168,
+            "path": "native/experiments/deepseek_v41/layer0_ffn/mirage_deepseek_v41_serve",
+            "sha256": "512c65b5a0176fea905756b2eccec3ad3f8efbbc75e8bd8b1e2aa48f504ae14e",
+            "target": "mirage_deepseek_v41_serve"
+          },
+          {
+            "bytes": 3360096,
+            "path": "native/backends/deepseek_v41_ffn/mirage_deepseek_v41_fp8_gemv_test",
+            "sha256": "8aaed7a2752080a2031bd06b79b0945a711a57aacda786fc2ec1a5040d1040ca",
+            "target": "mirage_deepseek_v41_fp8_gemv_test"
+          },
+          {
+            "bytes": 144232,
+            "path": "native/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test",
+            "sha256": "a24e0b3a0b555035266335182126ab8019fbc854f2333c2ee821a600500fbfc3",
+            "target": "mirage_deepseek_v41_engram_hash_driver_test"
+          },
+          {
+            "bytes": 73472,
+            "path": "native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_descriptor_contract_test",
+            "sha256": "2cd6cf33b7b0d159e898e6d4e218216e28ff501bdf9e0c9fe4365030a3fc13e5",
+            "target": "mirage_deepseek_v41_nvfp4_descriptor_contract_test"
+          },
+          {
+            "bytes": 2111472,
+            "path": "native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_ffn_test",
+            "sha256": "cc792759aa07d4b28bdf30a52e731e07060d99b5ed05378d533688fc1d136712",
+            "target": "mirage_deepseek_v41_nvfp4_ffn_test"
+          },
+          {
+            "bytes": 423176,
+            "path": "native/modules/model_runtime/mirage_cursor_backend_harness",
+            "sha256": "0cc33f128fff21026907c752e41057e532c389480a15eeded8c18d0e673f48fb",
+            "target": "mirage_cursor_backend_harness"
+          }
+        ],
+        "build": {
+          "command": [
+            "cmake",
+            "--build",
+            "/workspace/output/native",
+            "--parallel",
+            "2",
+            "--target",
+            "mirage_deepseek_v41_serve",
+            "mirage_deepseek_v41_fp8_gemv_test",
+            "mirage_deepseek_v41_engram_hash_driver_test",
+            "mirage_deepseek_v41_nvfp4_descriptor_contract_test",
+            "mirage_deepseek_v41_nvfp4_ffn_test",
+            "mirage_cursor_backend_harness"
+          ],
+          "elapsed_s": 96.8206889280118,
+          "exit_code": 0
+        },
+        "build_stderr_tail": "gCopyWithAssumedAlignment<128>, cute::SM90_TMA_STORE, cute::ComposedLayout<cute::Swizzle<3, 4, 3>, cute::smem_ptr_flag_bits<32>, cute::Layout<cute::tuple<cute::C<8>, cute::C<32> >, cute::tuple<cute::C<32>, cute::C<1> > > >, cute::AutoVectorizingCopyWithAssumedAlignment<128>, cute::Copy_Atom<cute::SM90_U32x2_STSM_N, cutlass::half_t>, void>, void>::Arguments; cudaStream_t = CUstream_st*]'\n/workspace/src/runtime/backends/deepseek_v41_ffn/cuda/nvfp4_projection.cu:161:20:   required from here\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:133:42: warning: unused parameter 'problem_shape' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                      ~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:133:74: warning: unused parameter 'args' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                                                         ~~~~~~~~~~~~~~~~~^~~~\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:133:86: warning: unused parameter 'workspace' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                                                                                ~~~~~~^~~~~~~~~\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:133:110: warning: unused parameter 'stream' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                                                                                                 ~~~~~~~~~~~~~^~~~~~\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:134:1: warning: unused parameter 'cuda_adapter' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                                                                                                                      ~\n  134 |     CudaHostAdapter* cuda_adapter = nullptr) {\n      | ^   ~~~~~~~~~~~~\n",
+        "build_stdout_tail": "r/__/serve/joint_decode_gate.cpp.o\n[ 97%] Building CXX object experiments/deepseek_v41/layer0_ffn/CMakeFiles/mirage_deepseek_v41_serve.dir/__/serve/v41_serve.cpp.o\n[100%] Linking CXX executable mirage_deepseek_v41_serve\n[100%] Built target mirage_deepseek_v41_serve\n[  6%] Built target mirage_kernel_registry\n[  6%] Built target mirage_deepseek_v41_nvfp4_native\n438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932\n[ 13%] Built target mirage_deepseek_v41_aot_verify\n[ 93%] Built target mirage_deepseek_v41_ffn_plugin\n[ 93%] Building CUDA object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_fp8_gemv_test.dir/tests/v41_fp8_gemv_test.cu.o\n[100%] Linking CXX executable mirage_deepseek_v41_fp8_gemv_test\n[100%] Built target mirage_deepseek_v41_fp8_gemv_test\n438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932\n[ 50%] Built target mirage_deepseek_v41_aot_verify\n[ 50%] Building CXX object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_engram_hash_driver_test.dir/tests/engram_hash_driver_test.cpp.o\n[100%] Linking CXX executable mirage_deepseek_v41_engram_hash_driver_test\n[100%] Built target mirage_deepseek_v41_engram_hash_driver_test\n[100%] Building CXX object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_nvfp4_descriptor_contract_test.dir/src/nvfp4_plugin.cpp.o\n[100%] Building CXX object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_nvfp4_descriptor_contract_test.dir/tests/v41_nvfp4_descriptor_contract_test.cpp.o\n[100%] Linking CXX executable mirage_deepseek_v41_nvfp4_descriptor_contract_test\n[100%] Built target mirage_deepseek_v41_nvfp4_descriptor_contract_test\n[  6%] Built target mirage_kernel_registry\n[  6%] Built target mirage_deepseek_v41_nvfp4_native\n[ 12%] Built target mirage_deepseek_v41_prefill_ffn\n438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932\n[ 18%] Built target mirage_deepseek_v41_aot_verify\n[ 93%] Built target mirage_deepseek_v41_ffn_plugin\n[100%] Building CUDA object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_nvfp4_ffn_test.dir/tests/v41_nvfp4_ffn_test.cu.o\n[100%] Linking CXX executable mirage_deepseek_v41_nvfp4_ffn_test\n[100%] Built target mirage_deepseek_v41_nvfp4_ffn_test\n[ 50%] Built target mirage_session_backend_service\n[ 50%] Building CXX object modules/model_runtime/CMakeFiles/mirage_cursor_backend_harness.dir/tests/cursor_backend_harness.cpp.o\n[100%] Linking CXX executable mirage_cursor_backend_harness\n[100%] Built target mirage_cursor_backend_harness\n",
+        "configure": {
+          "command": [
+            "cmake",
+            "-S",
+            "/workspace/src/runtime",
+            "-B",
+            "/workspace/output/native",
+            "-G",
+            "Unix Makefiles",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_CXX_COMPILER=/usr/bin/g++-13",
+            "-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc",
+            "-DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13",
+            "-DCMAKE_CUDA_ARCHITECTURES=121a",
+            "-DMIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN=ON",
+            "-DMIRAGE_BUILD_DEEPSEEK_V41_NVFP4=ON",
+            "-DMIRAGE_BUILD_DEEPSEEK_V4_ROUTED=OFF",
+            "-DMIRAGE_BUILD_RDMA_PEER=OFF",
+            "-DMIRAGE_MODEL_RUNTIME_BUILD_CUDA_PLATFORM=ON",
+            "-DMIRAGE_CUDA_EXECUTION_PLATFORM_BUILD_CUDART=ON",
+            "-DMIRAGE_NVFP4_CODE_ARCH=sm_121a",
+            "-DMIRAGE_CUTLASS_SOURCE_DIR=/deps/cutlass",
+            "-DMIRAGE_V4_NCCL_ROOT=/opt/nccl",
+            "-DMIRAGE_NVTX3_INCLUDE_DIR=/usr/local/cuda-13.0/targets/sbsa-linux/include",
+            "-DFETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON=/deps/json",
+            "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+            "-DMIRAGE_V41_AOT_MODE=source",
+            "-DMIRAGE_V41_AOT_ARTIFACT_DIR=/workspace/output/native/resident-aot",
+            "-DMIRAGE_V41_AOT_TILELANG_WHEEL=/inputs/tilelang.whl",
+            "-DMIRAGE_V41_AOT_HOST_CXX=/usr/bin/g++-13",
+            "-DMIRAGE_V41_AOT_TOOLKIT_ROOT=/usr/local/cuda-13.0",
+            "-DMIRAGE_V41_AOT_HOST_INCLUDE_ROOTS=/usr/include;/usr/lib/gcc/aarch64-linux-gnu/13",
+            "-DMIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE=/metadata/toolchain.json"
+          ],
+          "elapsed_s": 1.7252113270224072,
+          "exit_code": 0
+        },
+        "configure_stderr_tail": "",
+        "configure_stdout_tail": "-- The CXX compiler identification is GNU 13.3.0\n-- The CUDA compiler identification is NVIDIA 13.0.88\n-- Detecting CXX compiler ABI info\n-- Detecting CXX compiler ABI info - done\n-- Check for working CXX compiler: /usr/bin/g++-13 - skipped\n-- Detecting CXX compile features\n-- Detecting CXX compile features - done\n-- Detecting CUDA compiler ABI info\n-- Detecting CUDA compiler ABI info - done\n-- Check for working CUDA compiler: /usr/local/cuda-13.0/bin/nvcc - skipped\n-- Detecting CUDA compile features\n-- Detecting CUDA compile features - done\n-- Found CUDAToolkit: /usr/local/cuda-13.0/targets/sbsa-linux/include (found version \"13.0.88\") \n-- Performing Test CMAKE_HAVE_LIBC_PTHREAD\n-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success\n-- Found Threads: TRUE  \n-- Found OpenSSL: /usr/lib/aarch64-linux-gnu/libcrypto.so (found suitable version \"3.0.13\", required range is \"3.0...<4\") found components: Crypto \n-- Using the multi-header code from /deps/json/include/\n-- Found Python3: /usr/bin/python3 (found version \"3.12.3\") found components: Interpreter \n-- V4.1 resident AOT mode: source\n-- Configuring done (1.6s)\n-- Generating done (0.1s)\n-- Build files have been written to: /workspace/output/native\n",
+        "elapsed_s": 98.94052853796165,
+        "exit_code": 0,
+        "gpu_used": false,
+        "source": "79af074"
+      },
+      "telemetry_summary": {
+        "hw_thermal_counter_observed": true,
+        "hw_thermal_states": [
+          "Not Active"
+        ],
+        "max_temperature_c": 50,
+        "min_mem_available_bytes": 124064370688,
+        "sample_count": 14,
+        "sm_mhz": [
+          2405
+        ],
+        "sw_thermal_states": [
+          "Not Active"
+        ]
+      }
+    },
+    "spark-33bb": {
+      "aot": {
+        "artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+        "artifacts": [
+          {
+            "bytes": 160112,
+            "code_arch": "sm_121",
+            "cubin_sha256": "85acdc5de9c9d879c99ff3c6bf7131565bc7cb9492129c460d00dc567d9541bd",
+            "entries": {
+              "sparse_attn_kernel__kernel": "sparse_attn_kernel__kernel"
+            },
+            "relative_path": "cubins/csa2.cubin",
+            "source_sha256": "6ab9e1a8a7ade6e8cf5a4d58a81bbdc0baaefba14fb73b9b77a47cbe3dfe8541",
+            "symbol": "csa2"
+          },
+          {
+            "bytes": 24376,
+            "code_arch": "sm_121",
+            "cubin_sha256": "c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f",
+            "entries": {
+              "hash_ngrams": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl",
+              "update_cache": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii"
+            },
+            "relative_path": "cubins/engram_hash.cubin",
+            "source_sha256": "de4aefc19e72a45a06c241db8690758970456e51a23c7c7fe3cf71abcc1abf2b",
+            "symbol": "engram_hash"
+          },
+          {
+            "bytes": 32208,
+            "code_arch": "sm_121",
+            "cubin_sha256": "83d5cdfb4980f349c43ca034434fbb4db7528c90488f9a099088985d9b5eba38",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/engram_quant.cubin",
+            "source_sha256": "f2ffc7506794e038c8ff23ece3a5a0beaa15bcd63a878c5d37065dcf02a89c4b",
+            "symbol": "engram_quant"
+          },
+          {
+            "bytes": 80304,
+            "code_arch": "sm_121",
+            "cubin_sha256": "fa9f8b6a753756b2f8983898e91271ab17b4ac6821d213e8c9eee85cf4570e7e",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/engram_wkv.cubin",
+            "source_sha256": "940be700e18f142b7a5dfc02bf4b0bbc2e025642afce0a66edf44e7c5cfa547e",
+            "symbol": "engram_wkv"
+          },
+          {
+            "bytes": 42032,
+            "code_arch": "sm_121",
+            "cubin_sha256": "d5186471a1e50f9be63f9df2cf584b3941b712a1c1d2b4d2e1d121fa457e127c",
+            "entries": {
+              "mirage_v41_fp4_down_combine_k2304": "mirage_v41_fp4_down_combine_k2304",
+              "mirage_v41_fp4_gemv_m1_k2304": "mirage_v41_fp4_gemv_m1_k2304",
+              "mirage_v41_fp4_gemv_m1_k5120": "mirage_v41_fp4_gemv_m1_k5120"
+            },
+            "relative_path": "cubins/fp4_gemv.cubin",
+            "source_sha256": "0b7b5a6b27fbf0d6b093da4815867df5f7a548e981cad5e276f894a260b443c9",
+            "symbol": "fp4_gemv"
+          },
+          {
+            "bytes": 237960,
+            "code_arch": "sm_121",
+            "cubin_sha256": "d511deec9fa9afb5a921b27dc1d69dbf668038aee0e9a5afbdba7e492f0cf617",
+            "entries": {
+              "fp4_gemm_kernel__kernel": "fp4_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/gemm_down.cubin",
+            "source_sha256": "6d10e367325bbfef8650d2b4b289c8ed30919d1a1689498112729a829a1315fb",
+            "symbol": "gemm_down"
+          },
+          {
+            "bytes": 236592,
+            "code_arch": "sm_121",
+            "cubin_sha256": "065df9b34ee26b4aa426d9caf1240b5b3a8c5bc866c1167c7afe26bcfa00ab9f",
+            "entries": {
+              "fp4_gemm_kernel__kernel": "fp4_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/gemm_up.cubin",
+            "source_sha256": "ca79d121257cc55eef4678462041d31caf7b001ebdb1a39268b5fa6e8ebe3a09",
+            "symbol": "gemm_up"
+          },
+          {
+            "bytes": 167904,
+            "code_arch": "sm_121",
+            "cubin_sha256": "1ce80665aab623d5fd951ea018077b4c65820e8fe0f62b0c1e46a995d3b5fed0",
+            "entries": {
+              "deepseek_v41_add_bf16_to_fp32": "deepseek_v41_add_bf16_to_fp32",
+              "deepseek_v41_add_fp32": "deepseek_v41_add_fp32",
+              "deepseek_v41_base_rope": "deepseek_v41_base_rope",
+              "deepseek_v41_bf16_to_fp32": "deepseek_v41_bf16_to_fp32",
+              "deepseek_v41_combine": "deepseek_v41_combine",
+              "deepseek_v41_compressor_pool_norm": "deepseek_v41_compressor_pool_norm",
+              "deepseek_v41_embedding_expand": "deepseek_v41_embedding_expand",
+              "deepseek_v41_engram_dequantize_rows": "deepseek_v41_engram_dequantize_rows",
+              "deepseek_v41_engram_gate": "deepseek_v41_engram_gate",
+              "deepseek_v41_ffn_finish": "deepseek_v41_ffn_finish",
+              "deepseek_v41_full_topk": "deepseek_v41_full_topk",
+              "deepseek_v41_greedy_argmax": "deepseek_v41_greedy_argmax",
+              "deepseek_v41_group_add_bf16_to_fp32": "deepseek_v41_group_add_bf16_to_fp32",
+              "deepseek_v41_group_pack_fp8": "deepseek_v41_group_pack_fp8",
+              "deepseek_v41_group_weighted_swiglu": "deepseek_v41_group_weighted_swiglu",
+              "deepseek_v41_hc_post": "deepseek_v41_hc_post",
+              "deepseek_v41_hc_pre": "deepseek_v41_hc_pre",
+              "deepseek_v41_index_rope": "deepseek_v41_index_rope",
+              "deepseek_v41_prefill2_topk": "deepseek_v41_prefill2_topk",
+              "deepseek_v41_rmsnorm": "deepseek_v41_rmsnorm",
+              "deepseek_v41_rope": "deepseek_v41_rope",
+              "deepseek_v41_router_top6": "deepseek_v41_router_top6",
+              "deepseek_v41_scale_mhc": "deepseek_v41_scale_mhc",
+              "deepseek_v41_sum_bf16_pair": "deepseek_v41_sum_bf16_pair",
+              "deepseek_v41_swiglu": "deepseek_v41_swiglu",
+              "deepseek_v41_weighted_swiglu": "deepseek_v41_weighted_swiglu"
+            },
+            "relative_path": "cubins/glue.cubin",
+            "source_sha256": "6bfc1aafed213b46eb070c491ae6f35b013110ef67c70170d9f70a0006b646e0",
+            "symbol": "glue"
+          },
+          {
+            "bytes": 34272,
+            "code_arch": "sm_121",
+            "cubin_sha256": "b73fdc0c387fd4f0e059ea7aeab3df526a117cb46f9d72ce5b54d8f6e79e6bfa",
+            "entries": {
+              "deepseek_v41_c16_candidate_mask": "deepseek_v41_c16_candidate_mask",
+              "deepseek_v41_c16_causal_topk": "deepseek_v41_c16_causal_topk",
+              "deepseek_v41_c16_rmsnorm": "deepseek_v41_c16_rmsnorm",
+              "deepseek_v41_c16_scale_mhc": "deepseek_v41_c16_scale_mhc"
+            },
+            "relative_path": "cubins/glue_c16.cubin",
+            "source_sha256": "2d217b152386de6fcbaa7bd3d4d6282d942c772d4ffd6ca98622194da6d73099",
+            "symbol": "glue_c16"
+          },
+          {
+            "bytes": 80296,
+            "code_arch": "sm_121",
+            "cubin_sha256": "d7b6cb0670ee461879296af1809bdd7be885da0ad2bc5528acdb2cf3599e25dc",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/index_q.cubin",
+            "source_sha256": "68ce04510594ff79e04f6f107c77a6dd57106a1863baea01dc0136055df70c90",
+            "symbol": "index_q"
+          },
+          {
+            "bytes": 79248,
+            "code_arch": "sm_121",
+            "cubin_sha256": "5fac77c3e6f817f0f0567508a45bda4418afd458ca3fb154ded0af96c3521bdd",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/kv.cubin",
+            "source_sha256": "436031d3ce46c080f80eb1d628cb3da884d01fdd6e87758dc6d71167cbdfef6e",
+            "symbol": "kv"
+          },
+          {
+            "bytes": 34296,
+            "code_arch": "sm_121",
+            "cubin_sha256": "6996531df6736a673327886a1e4850e84c84017d21b7b7ec2861b119f151eba8",
+            "entries": {
+              "hc_split_sinkhorn_kernel__kernel": "hc_split_sinkhorn_kernel__kernel"
+            },
+            "relative_path": "cubins/mhc.cubin",
+            "source_sha256": "661b9c940f3fcdb0c6b370f7f02255d11f13e04489d908c6c38b412e8c9200b8",
+            "symbol": "mhc"
+          },
+          {
+            "bytes": 79272,
+            "code_arch": "sm_121",
+            "cubin_sha256": "dd72de3c05d8a071663ea638cafe2b84145ddc2ca413b87c217df132f1279edb",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/q_a.cubin",
+            "source_sha256": "102afc56a51aa2f59e7a8d8f151d14d414702a8077396d54ffef6a0a4a2dbf81",
+            "symbol": "q_a"
+          },
+          {
+            "bytes": 79272,
+            "code_arch": "sm_121",
+            "cubin_sha256": "441a64c9d4ceb5bab72f337e235f363616a8d48b6befcb0eac6668fb5408e765",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/q_b.cubin",
+            "source_sha256": "8ad705e471d0de93b3e9fe16b19d3cf23a3bdb5dd41198f9ef9ca21f40f99c70",
+            "symbol": "q_b"
+          },
+          {
+            "bytes": 49424,
+            "code_arch": "sm_121",
+            "cubin_sha256": "8f584829a7e7aa5eb05926264403b3d2a2806ae59b2ca2becdf6d90199e0d0be",
+            "entries": {
+              "fp4_quant_kernel__kernel": "fp4_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_compressed_kv_inplace.cubin",
+            "source_sha256": "eb91ab7f62a87a1fbd27d873b5686bdafd55dabb4abb9a8312abff23460b4c41",
+            "symbol": "quant_compressed_kv_inplace"
+          },
+          {
+            "bytes": 32208,
+            "code_arch": "sm_121",
+            "cubin_sha256": "24e16aac14be4098d06161ef8bcb55a0d76dd106d5ff523b45c777c65cedf62a",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_hidden.cubin",
+            "source_sha256": "b70cfc6158d4ff16787f39632074e1a0e199bf890123f371ebaa2107860b46ad",
+            "symbol": "quant_hidden"
+          },
+          {
+            "bytes": 74816,
+            "code_arch": "sm_121",
+            "cubin_sha256": "c4eb6d065f0079fb40729afc53537a1f213c73806a824114c90ba6985e93f90c",
+            "entries": {
+              "fp4_quant_kernel__kernel": "fp4_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_index_k_inplace.cubin",
+            "source_sha256": "cc7eb1e1d0cd3dff7d59a35ec9a3ea764234d7af91e47e44fef05956d17e48c1",
+            "symbol": "quant_index_k_inplace"
+          },
+          {
+            "bytes": 35760,
+            "code_arch": "sm_121",
+            "cubin_sha256": "4ce893e490499d875b474c17d6f15d3bde3589fd2346ec194ae3e1ae59f5b615",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_kv_inplace.cubin",
+            "source_sha256": "2d47232c5d40bb8f04e0e79567226386326d7344b64804d2ac7a99d0a4573551",
+            "symbol": "quant_kv_inplace"
+          },
+          {
+            "bytes": 32112,
+            "code_arch": "sm_121",
+            "cubin_sha256": "ae665e5deb4e1ede455a69f673c4a2725cf897fe2a5ce0350336acdd9f7e8cdd",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_o_lora.cubin",
+            "source_sha256": "42c8c14b8586aaa4b92101aec8cc91c64ad9c5896941c591290bea5331cbc857",
+            "symbol": "quant_o_lora"
+          },
+          {
+            "bytes": 32208,
+            "code_arch": "sm_121",
+            "cubin_sha256": "ed7e0bc7c2ebd64048826233a3ff590f1fc38a50db1a062e24d4ba1ac5755c73",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_q_lora.cubin",
+            "source_sha256": "33b0f164ef47952ea8deb539be18b82edd02f09072f9e84357dcdd9c5f0b8f68",
+            "symbol": "quant_q_lora"
+          },
+          {
+            "bytes": 32208,
+            "code_arch": "sm_121",
+            "cubin_sha256": "2da058b670f59934d3a0d200a28faf4ffe1b34118e8ba3e3bf866470c904b970",
+            "entries": {
+              "act_quant_kernel__kernel": "act_quant_kernel__kernel"
+            },
+            "relative_path": "cubins/quant_swiglu.cubin",
+            "source_sha256": "6090cfa0cac6724a4b84aee9858b54b689f11c4562080252c4478ec78c4b4e1a",
+            "symbol": "quant_swiglu"
+          },
+          {
+            "bytes": 24048,
+            "code_arch": "sm_121",
+            "cubin_sha256": "b81b30876ec5f46b7f4f7e334321e23249a531673a9dd7ed8a41bc7b919cb135",
+            "entries": {
+              "deepseek_v41_index_rope": "deepseek_v41_index_rope",
+              "deepseek_v41_reduce_index_scores": "deepseek_v41_reduce_index_scores",
+              "deepseek_v41_reindex_topk_513": "deepseek_v41_reindex_topk_513",
+              "deepseek_v41_scale_index_weights": "deepseek_v41_scale_index_weights"
+            },
+            "relative_path": "cubins/reindex.cubin",
+            "source_sha256": "f3a3f87c81aa062bcfd9401a165ca0044f40f925a2b8bb903b56f2a16be23532",
+            "symbol": "reindex"
+          },
+          {
+            "bytes": 21432,
+            "code_arch": "sm_121",
+            "cubin_sha256": "7bdb0bb54ffba42cd76978d9aa7180ada7457d6e829251c281606f2c3aeab8e2",
+            "entries": {
+              "deepseek_v41_router_top6_parallel": "deepseek_v41_router_top6_parallel"
+            },
+            "relative_path": "cubins/router_top6.cubin",
+            "source_sha256": "cb921dd515fa7e4d09a48981d3ffba714456dad9cd74186cee5258feeed57d8a",
+            "symbol": "router_top6"
+          },
+          {
+            "bytes": 80304,
+            "code_arch": "sm_121",
+            "cubin_sha256": "41f045b445df01868b28b3c3cd8955b367805d6a555497bdf41dad4e42adda35",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/shared_down.cubin",
+            "source_sha256": "8513e0f70b91fbd4d0ecd702f2a728a778e363705b41b7afdb8512445e35a0ab",
+            "symbol": "shared_down"
+          },
+          {
+            "bytes": 80304,
+            "code_arch": "sm_121",
+            "cubin_sha256": "88aa3f7ab2db7cdfcc22f153899fb4e0aba368fd9b3bef3e5316ab7016e1fa1a",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/shared_up.cubin",
+            "source_sha256": "4ebd8a566070a31c289b72a9f307da36f9515766010fc63273530d44e256e2c2",
+            "symbol": "shared_up"
+          },
+          {
+            "bytes": 6432,
+            "code_arch": "sm_121",
+            "cubin_sha256": "ad9d69cb3bba4144afc2b719cc1da8ef4970f395cc65e488e8d3a66de3f34b0f",
+            "entries": {
+              "deepseek_v41_tp2_embedding": "deepseek_v41_tp2_embedding"
+            },
+            "relative_path": "cubins/tp2_local.cubin",
+            "source_sha256": "9a8c57aa03fe469e38e4c33664cb459b635e784a5ced6b3cc8c15c71897703f8",
+            "symbol": "tp2_local"
+          },
+          {
+            "bytes": 79104,
+            "code_arch": "sm_121",
+            "cubin_sha256": "e4fb0bd6d4749dba1fff533aa2437fe4d79c9fdef60e8ea31a22d84b368510c4",
+            "entries": {
+              "fp8_gemm_kernel__kernel": "fp8_gemm_kernel__kernel"
+            },
+            "relative_path": "cubins/wo_b.cubin",
+            "source_sha256": "2379da3fc7af34c0a5671c321cfd0fe2483857cd8b90d195275c129c2c2b7e12",
+            "symbol": "wo_b"
+          }
+        ],
+        "full_receipt_bytes": 321792,
+        "full_receipt_sha256": "9daa70784abdd661a2adfbd908eca14e253d98e71233a7398429228b3f202c9b"
+      },
+      "cleanup-observation": {
+        "all_owned_containers_absent": true,
+        "boot_id": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+        "containers": [
+          {
+            "absent": true,
+            "cid": "65ceae6c54f21ca406061641b76405fd60aceaa0eab5f4a70e29985c6ee3d568",
+            "exit_code": 1,
+            "gate": "descriptor",
+            "stderr": "error: no such object: 65ceae6c54f21ca406061641b76405fd60aceaa0eab5f4a70e29985c6ee3d568\n",
+            "stdout": "\n"
+          },
+          {
+            "absent": true,
+            "cid": "3dbdb4c2c798b4c5eff88addb57c77937b0f6383737a5fd2605867396a31aecd",
+            "exit_code": 1,
+            "gate": "engram",
+            "stderr": "error: no such object: 3dbdb4c2c798b4c5eff88addb57c77937b0f6383737a5fd2605867396a31aecd\n",
+            "stdout": "\n"
+          },
+          {
+            "absent": true,
+            "cid": "5f5b00b846ed29c5143264a5256d8040acbf73714db07303bab25f21d8015b5f",
+            "exit_code": 1,
+            "gate": "engram-negative",
+            "stderr": "error: no such object: 5f5b00b846ed29c5143264a5256d8040acbf73714db07303bab25f21d8015b5f\n",
+            "stdout": "\n"
+          },
+          {
+            "absent": true,
+            "cid": "08e70a63fec21b87d954ef090f3a33296e900f436a3a3a123500d41924b7fefc",
+            "exit_code": 1,
+            "gate": "fp8",
+            "stderr": "error: no such object: 08e70a63fec21b87d954ef090f3a33296e900f436a3a3a123500d41924b7fefc\n",
+            "stdout": "\n"
+          },
+          {
+            "absent": true,
+            "cid": "98a8f0c4ede4879f0fbd627119d2dca735aa1911aa28e9ca0fe3728796688f24",
+            "exit_code": 1,
+            "gate": "nvfp4-ffn",
+            "stderr": "error: no such object: 98a8f0c4ede4879f0fbd627119d2dca735aa1911aa28e9ca0fe3728796688f24\n",
+            "stdout": "\n"
+          }
+        ],
+        "observed_unix": 1791467993.9547358
+      },
+      "environment": {
+        "boot_id": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+        "gpu_query": "NVIDIA GB10, GPU-72abbb42-9216-e683-9051-520d882908a8, 580.173.02, 12.1"
+      },
+      "frontend_build": {
+        "binary": {
+          "bytes": 10346128,
+          "path": "/home/null/mirage-nvfp4-20261008/public-frontend-build-79af074/output/target/release/mirage-model-server",
+          "sha256": "2fefd185a00c1da9543f3f19fd35ea492f70963f94d1eae47fd9e03380fb01aa"
+        },
+        "elapsed_s": 41.444846224971116,
+        "exit_code": 0,
+        "gpu_used": false,
+        "source": "79af074",
+        "stderr_tail": "9.1\n   Compiling rustls-webpki v0.103.15\n   Compiling regex-automata v0.4.18\n   Compiling url v2.5.8\n   Compiling darling v0.20.11\n   Compiling num-bigint v0.4.8\n   Compiling ppv-lite86 v0.2.21\n   Compiling rand_core v0.9.5\n   Compiling webpki-roots v1.0.9\n   Compiling http-body v1.1.0\n   Compiling ahash v0.8.12\n   Compiling byteorder v1.5.0\n   Compiling parking_lot_core v0.9.12\n   Compiling either v1.18.0\n   Compiling option-ext v0.2.0\n   Compiling thiserror v2.0.20\n   Compiling subtle v2.6.1\n   Compiling base64 v0.22.1\n   Compiling typenum v1.20.1\n   Compiling httparse v1.10.1\n   Compiling dirs-sys v0.5.0\n   Compiling socks v0.3.4\n   Compiling num-rational v0.4.2\n   Compiling webpki-roots v0.26.11\n   Compiling rand_chacha v0.9.0\n   Compiling flate2 v1.1.10\n   Compiling derive_builder_core v0.20.2\n   Compiling console v0.15.11\n   Compiling num-iter v0.1.46\n   Compiling num-complex v0.4.6\n   Compiling thiserror-impl v2.0.20\n   Compiling tracing-core v0.1.36\n   Compiling esaxx-rs v0.1.10\n   Compiling time-core v0.1.9\n   Compiling paste v1.0.15\n   Compiling scopeguard v1.2.0\n   Compiling bit-vec v0.6.3\n   Compiling anyhow v1.0.104\n   Compiling tower-service v0.3.3\n   Compiling num-conv v0.2.2\n   Compiling minimal-lexical v0.2.1\n   Compiling number_prefix v0.4.0\n   Compiling indicatif v0.17.11\n   Compiling nom v7.1.3\n   Compiling time-macros v0.2.32\n   Compiling bit-set v0.5.3\n   Compiling lock_api v0.4.14\n   Compiling tracing v0.1.44\n   Compiling num v0.4.3\n   Compiling castaway v0.2.4\n   Compiling derive_builder_macro v0.20.2\n   Compiling ureq v2.12.1\n   Compiling rayon v1.12.0\n   Compiling rand v0.9.5\n   Compiling dirs v6.0.0\n   Compiling itertools v0.14.0\n   Compiling regex v1.13.1\n   Compiling console v0.16.6\n   Compiling monostate-impl v0.1.18\n   Compiling futures-channel v0.3.34\n   Compiling nom v8.0.0\n   Compiling futures-task v0.3.34\n   Compiling static_assertions v1.1.0\n   Compiling unit-prefix v0.5.2\n   Compiling pastey v0.2.3\n   Compiling httpdate v1.0.3\n   Compiling macro_rules_attribute-proc_macro v0.2.3\n   Compiling sync_wrapper v1.0.2\n   Compiling unicode-segmentation v1.13.3\n   Compiling lazy_static v1.5.0\n   Compiling slab v0.4.12\n   Compiling tower-layer v0.3.3\n   Compiling base64 v0.13.1\n   Compiling bitflags v2.13.2\n   Compiling atomic-waker v1.1.2\n   Compiling deranged v0.5.8\n   Compiling powerfmt v0.2.0\n   Compiling hyper v1.11.1\n   Compiling iso8601 v0.6.6\n   Compiling onig v6.5.3\n   Compiling time v0.3.55\n   Compiling spm_precompiled v0.1.4\n   Compiling futures-util v0.3.34\n   Compiling fraction v0.15.4\n   Compiling macro_rules_attribute v0.2.3\n   Compiling indicatif v0.18.6\n   Compiling compact_str v0.9.1\n   Compiling monostate v0.1.18\n   Compiling rayon-cond v0.4.0\n   Compiling hf-hub v0.4.3\n   Compiling parking_lot v0.12.5\n   Compiling derive_builder v0.20.2\n   Compiling fancy-regex v0.13.0\n   Compiling crypto-common v0.1.7\n   Compiling block-buffer v0.10.4\n   Compiling http-body-util v0.1.5\n   Compiling dary_heap v0.3.9\n   Compiling async-stream-impl v0.3.6\n   Compiling unicode-normalization-alignments v0.1.12\n   Compiling heck v0.5.0\n   Compiling bytecount v0.6.9\n   Compiling mime v0.3.17\n   Compiling unicode_categories v0.1.1\n   Compiling daachorse v3.0.3\n   Compiling num-cmp v0.1.0\n   Compiling uuid v1.26.1\n   Compiling tokenizers v0.23.2\n   Compiling jsonschema v0.18.3\n   Compiling axum-core v0.5.6\n   Compiling async-stream v0.3.6\n   Compiling strum_macros v0.28.0\n   Compiling digest v0.10.7\n   Compiling tower v0.5.3\n   Compiling hyper-util v0.1.20\n   Compiling tokio-stream v0.1.17\n   Compiling deepseek-recipe-core v0.1.0\n   Compiling serde_urlencoded v0.7.1\n   Compiling serde_path_to_error v0.1.20\n   Compiling cpufeatures v0.2.17\n   Compiling matchit v0.8.4\n   Compiling sha2 v0.10.9\n   Compiling axum v0.8.7\n   Compiling deepseek-recipe v0.1.0\n   Compiling mirage-model-server v0.1.0 (/workspace/src/runtime/services/deepseek_v41_agent)\n    Finished `release` profile [optimized] target(s) in 41.11s\n"
+      },
+      "gates": {
+        "descriptor": {
+          "completion": {
+            "container_exit_code": 0,
+            "container_stopped": true,
+            "expected_exit_code": 0,
+            "gate": "descriptor",
+            "guard_exit_code": 0,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 0.5364166910294443,
+              "exit_code": 0,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "b0b97655ec74e780af081405f84f42832db008153ad33c5be537f5950ebc2268",
+            "cid": "65ceae6c54f21ca406061641b76405fd60aceaa0eab5f4a70e29985c6ee3d568",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-descriptor",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-descriptor",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/descriptor/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_descriptor_contract_test"
+            ],
+            "expected_exit_code": 0,
+            "image": "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+            "name": "mirage-public-gate-79af074-descriptor",
+            "source": "79af074",
+            "started_unix": 1791466612.040374
+          },
+          "stderr": "",
+          "stdout": "mirage_deepseek_v41_nvfp4_descriptor_contract_test: PASS\n",
+          "telemetry": [
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124878065664,
+              "monotonic": 448722.968207216,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466612.0923035
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124868067328,
+              "monotonic": 448723.00451185,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466612.1286082
+            }
+          ]
+        },
+        "engram": {
+          "completion": {
+            "container_exit_code": 0,
+            "container_stopped": true,
+            "expected_exit_code": 0,
+            "gate": "engram",
+            "guard_exit_code": 0,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 1.1043481410015374,
+              "exit_code": 0,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "b0b97655ec74e780af081405f84f42832db008153ad33c5be537f5950ebc2268",
+            "cid": "3dbdb4c2c798b4c5eff88addb57c77937b0f6383737a5fd2605867396a31aecd",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-engram",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-engram",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/engram/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test",
+              "--fixture=/workspace/src/tests/fixtures/deepseek_v41_engram_hash",
+              "--summary=/result/summary.json"
+            ],
+            "expected_exit_code": 0,
+            "image": "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+            "name": "mirage-public-gate-79af074-engram",
+            "source": "79af074",
+            "started_unix": 1791466610.7750309
+          },
+          "stderr": "",
+          "stdout": "{\"schema\":\"mirage.v41.engram-hash-driver-test.v1\",\"skipped\":false,\"passed\":true,\"negative_reference\":false,\"cubin_sha256\":\"c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f\",\"update_cache_entry\":\"_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii\",\"hash_ngrams_entry\":\"_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl\",\"module_load_count\":1,\"function_load_count\":2,\"cases\":2,\"update_cache_launches\":2,\"hash_ngrams_launches\":2,\"executed_kernel_count\":4,\"hash_values_checked\":528,\"cache_values_checked\":64,\"guard_checks\":8,\"hash_mismatches\":0,\"cache_mismatches\":0,\"guard_violations\":0,\"fixture_sha256\":{\"receipt.json\":\"2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536\",\"token_map.i32\":\"c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481\",\"primes.i64\":\"ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e\",\"offsets.i64\":\"edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b\",\"multipliers.i64\":\"7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6\",\"prefill_ids.i64\":\"11143adf30547d8798217f635853e76f02b6a97c8d85c7d451012360385544bb\",\"prefill_mask.u8\":\"e59c494f3c0b8cc550233754184883d5358672bf26e92e6c8b867924c2c0fc7a\",\"prefill_hashes.i64\":\"d9a10544e478cbb304cbc47d2888e90fbf2df9ee0e2db5c34ad0e9e15af3c423\",\"decode_ids.i64\":\"0314300bd989a13fc4b61efceea796e8c4dc1f2c7594935c336c03dfd6ad8a0c\",\"decode_mask.u8\":\"75c8fd04ad916aec3e3d5cb76a452b116b3d4d0912a0a485e9fb8e3d240e210c\",\"decode_hashes.i64\":\"1da77ccdb9f08b85999dcfcb2d2739eb4661796e37021a2abcceac1ae4f16521\"}}\n",
+          "summary": {
+            "cache_mismatches": 0,
+            "cache_values_checked": 64,
+            "cases": 2,
+            "cubin_sha256": "c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f",
+            "executed_kernel_count": 4,
+            "fixture_sha256": {
+              "decode_hashes.i64": "1da77ccdb9f08b85999dcfcb2d2739eb4661796e37021a2abcceac1ae4f16521",
+              "decode_ids.i64": "0314300bd989a13fc4b61efceea796e8c4dc1f2c7594935c336c03dfd6ad8a0c",
+              "decode_mask.u8": "75c8fd04ad916aec3e3d5cb76a452b116b3d4d0912a0a485e9fb8e3d240e210c",
+              "multipliers.i64": "7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6",
+              "offsets.i64": "edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b",
+              "prefill_hashes.i64": "d9a10544e478cbb304cbc47d2888e90fbf2df9ee0e2db5c34ad0e9e15af3c423",
+              "prefill_ids.i64": "11143adf30547d8798217f635853e76f02b6a97c8d85c7d451012360385544bb",
+              "prefill_mask.u8": "e59c494f3c0b8cc550233754184883d5358672bf26e92e6c8b867924c2c0fc7a",
+              "primes.i64": "ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e",
+              "receipt.json": "2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536",
+              "token_map.i32": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481"
+            },
+            "function_load_count": 2,
+            "guard_checks": 8,
+            "guard_violations": 0,
+            "hash_mismatches": 0,
+            "hash_ngrams_entry": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl",
+            "hash_ngrams_launches": 2,
+            "hash_values_checked": 528,
+            "module_load_count": 1,
+            "negative_reference": false,
+            "passed": true,
+            "schema": "mirage.v41.engram-hash-driver-test.v1",
+            "skipped": false,
+            "update_cache_entry": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii",
+            "update_cache_launches": 2
+          },
+          "telemetry": [
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124849053696,
+              "monotonic": 448721.702358451,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466610.8264549
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124855795712,
+              "monotonic": 448721.737191602,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466610.8612883
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124840144896,
+              "monotonic": 448722.306250533,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 53,
+              "wall": 1791466611.430347
+            }
+          ]
+        },
+        "engram-negative": {
+          "completion": {
+            "container_exit_code": 2,
+            "container_stopped": true,
+            "expected_exit_code": 2,
+            "gate": "engram-negative",
+            "guard_exit_code": 1,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 1.09706138598267,
+              "exit_code": 2,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "b0b97655ec74e780af081405f84f42832db008153ad33c5be537f5950ebc2268",
+            "cid": "5f5b00b846ed29c5143264a5256d8040acbf73714db07303bab25f21d8015b5f",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-engram-negative",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-engram-negative",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/engram-negative/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test",
+              "--fixture=/workspace/src/tests/fixtures/deepseek_v41_engram_hash",
+              "--summary=/result/summary.json",
+              "--negative"
+            ],
+            "expected_exit_code": 2,
+            "image": "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+            "name": "mirage-public-gate-79af074-engram-negative",
+            "source": "79af074",
+            "started_unix": 1791466609.5172863
+          },
+          "stderr": "",
+          "stdout": "{\"schema\":\"mirage.v41.engram-hash-driver-test.v1\",\"skipped\":false,\"passed\":false,\"negative_reference\":true,\"cubin_sha256\":\"c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f\",\"update_cache_entry\":\"_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii\",\"hash_ngrams_entry\":\"_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl\",\"module_load_count\":1,\"function_load_count\":2,\"cases\":2,\"update_cache_launches\":2,\"hash_ngrams_launches\":2,\"executed_kernel_count\":4,\"hash_values_checked\":528,\"cache_values_checked\":64,\"guard_checks\":8,\"hash_mismatches\":1,\"cache_mismatches\":0,\"guard_violations\":0,\"fixture_sha256\":{\"receipt.json\":\"2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536\",\"token_map.i32\":\"c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481\",\"primes.i64\":\"ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e\",\"offsets.i64\":\"edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b\",\"multipliers.i64\":\"7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6\",\"prefill_ids.i64\":\"11143adf30547d8798217f635853e76f02b6a97c8d85c7d451012360385544bb\",\"prefill_mask.u8\":\"e59c494f3c0b8cc550233754184883d5358672bf26e92e6c8b867924c2c0fc7a\",\"prefill_hashes.i64\":\"d9a10544e478cbb304cbc47d2888e90fbf2df9ee0e2db5c34ad0e9e15af3c423\",\"decode_ids.i64\":\"0314300bd989a13fc4b61efceea796e8c4dc1f2c7594935c336c03dfd6ad8a0c\",\"decode_mask.u8\":\"75c8fd04ad916aec3e3d5cb76a452b116b3d4d0912a0a485e9fb8e3d240e210c\",\"decode_hashes.i64\":\"1da77ccdb9f08b85999dcfcb2d2739eb4661796e37021a2abcceac1ae4f16521\"}}\n",
+          "summary": {
+            "cache_mismatches": 0,
+            "cache_values_checked": 64,
+            "cases": 2,
+            "cubin_sha256": "c250aa9e4eb03c8f42cefd3399dd37b16dd93283ac38e45f555170a0648f886f",
+            "executed_kernel_count": 4,
+            "fixture_sha256": {
+              "decode_hashes.i64": "1da77ccdb9f08b85999dcfcb2d2739eb4661796e37021a2abcceac1ae4f16521",
+              "decode_ids.i64": "0314300bd989a13fc4b61efceea796e8c4dc1f2c7594935c336c03dfd6ad8a0c",
+              "decode_mask.u8": "75c8fd04ad916aec3e3d5cb76a452b116b3d4d0912a0a485e9fb8e3d240e210c",
+              "multipliers.i64": "7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6",
+              "offsets.i64": "edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b",
+              "prefill_hashes.i64": "d9a10544e478cbb304cbc47d2888e90fbf2df9ee0e2db5c34ad0e9e15af3c423",
+              "prefill_ids.i64": "11143adf30547d8798217f635853e76f02b6a97c8d85c7d451012360385544bb",
+              "prefill_mask.u8": "e59c494f3c0b8cc550233754184883d5358672bf26e92e6c8b867924c2c0fc7a",
+              "primes.i64": "ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e",
+              "receipt.json": "2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536",
+              "token_map.i32": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481"
+            },
+            "function_load_count": 2,
+            "guard_checks": 8,
+            "guard_violations": 0,
+            "hash_mismatches": 1,
+            "hash_ngrams_entry": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl",
+            "hash_ngrams_launches": 2,
+            "hash_values_checked": 528,
+            "module_load_count": 1,
+            "negative_reference": true,
+            "passed": false,
+            "schema": "mirage.v41.engram-hash-driver-test.v1",
+            "skipped": false,
+            "update_cache_entry": "_ZN43_GLOBAL__N__da652dd0_14_engram_hash_cu_main12update_cacheEPKlPKhPKiPlii",
+            "update_cache_launches": 2
+          },
+          "telemetry": [
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124907778048,
+              "monotonic": 448720.442434306,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466609.5665305
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124924682240,
+              "monotonic": 448720.478856089,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466609.6029525
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124867420160,
+              "monotonic": 448721.039166793,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 53,
+              "wall": 1791466610.1632633
+            }
+          ]
+        },
+        "fp8": {
+          "completion": {
+            "container_exit_code": 0,
+            "container_stopped": true,
+            "expected_exit_code": 0,
+            "gate": "fp8",
+            "guard_exit_code": 0,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 1.1023755699861795,
+              "exit_code": 0,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "b0b97655ec74e780af081405f84f42832db008153ad33c5be537f5950ebc2268",
+            "cid": "08e70a63fec21b87d954ef090f3a33296e900f436a3a3a123500d41924b7fefc",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-fp8",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-fp8",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/fp8/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_fp8_gemv_test",
+              "--cubins=/workspace/output/native/resident-aot/cubins",
+              "--repeats=1",
+              "--plugin-cases=3"
+            ],
+            "expected_exit_code": 0,
+            "image": "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+            "name": "mirage-public-gate-79af074-fp8",
+            "source": "79af074",
+            "started_unix": 1791466608.2363677
+          },
+          "stderr": "",
+          "stdout": "shared_up   n= 2304 k=5120 sha256 ok | cases=12 failed=0 values=27648 mismatched=0 guard_violations=0 | outputs nan=1893 inf=2547 zero=4663 subnormal=3940\nshared_down n= 5120 k=2304 sha256 ok | cases=12 failed=0 values=61440 mismatched=0 guard_violations=0 | outputs nan=1504 inf=5287 zero=10779 subnormal=9099\nq_a         n= 1280 k=5120 sha256 ok | cases=12 failed=0 values=15360 mismatched=0 guard_violations=0 | outputs nan=459 inf=1623 zero=2591 subnormal=2163\nq_b         n=16384 k=1280 sha256 ok | cases=12 failed=0 values=196608 mismatched=0 guard_violations=0 | outputs nan=2332 inf=7489 zero=37232 subnormal=26934\nkv          n=  512 k=5120 sha256 ok | cases=12 failed=0 values=6144 mismatched=0 guard_violations=0 | outputs nan=482 inf=618 zero=1035 subnormal=884\nwo_b        n= 5120 k=4096 sha256 ok | cases=12 failed=0 values=61440 mismatched=0 guard_violations=0 | outputs nan=4070 inf=5987 zero=10401 subnormal=8747\nindex_q     n= 2048 k=1280 sha256 ok | cases=12 failed=0 values=24576 mismatched=0 guard_violations=0 | outputs nan=187 inf=750 zero=4962 subnormal=3164\nengram_wkv  n=25600 k=6144 sha256 ok | cases=12 failed=0 values=307200 mismatched=0 guard_violations=0 | outputs nan=27756 inf=23050 zero=51839 subnormal=40903\nplugin shared expert (twin vs MIRAGE_V41_AOT_FP8_GEMM=1): cases=3 values=15360 mismatched=0\nV4.1 fp8_gemv_m1 bit-exact gate passed (cases=96 values=700416 mismatched=0)\n",
+          "telemetry": [
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124896903168,
+              "monotonic": 448719.180093521,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466608.3041897
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124894031872,
+              "monotonic": 448719.216116669,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466608.340213
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124475305984,
+              "monotonic": 448719.781855905,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 53,
+              "wall": 1791466608.9059522
+            }
+          ]
+        },
+        "nvfp4-ffn": {
+          "completion": {
+            "container_exit_code": 0,
+            "container_stopped": true,
+            "expected_exit_code": 0,
+            "gate": "nvfp4-ffn",
+            "guard_exit_code": 0,
+            "guard_result": {
+              "child_stopped": true,
+              "elapsed_s": 1.0761020090430975,
+              "exit_code": 0,
+              "stop_reason": null
+            },
+            "oom_killed": false,
+            "passed": true
+          },
+          "launch": {
+            "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+            "build_receipt_sha256": "b0b97655ec74e780af081405f84f42832db008153ad33c5be537f5950ebc2268",
+            "cid": "98a8f0c4ede4879f0fbd627119d2dca735aa1911aa28e9ca0fe3728796688f24",
+            "create": [
+              "docker",
+              "create",
+              "--name",
+              "mirage-public-gate-79af074-nvfp4-ffn",
+              "--label",
+              "mirage.job=mirage-public-gate-79af074-nvfp4-ffn",
+              "--gpus",
+              "all",
+              "--network",
+              "none",
+              "--read-only",
+              "--user",
+              "1000:1000",
+              "--memory",
+              "16g",
+              "--tmpfs",
+              "/tmp:rw,size=512m",
+              "--workdir",
+              "/workspace/src",
+              "-e",
+              "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+              "-e",
+              "LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-13.0/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/source:/workspace/src:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-native-build-79af074/output:/workspace/output:ro",
+              "-v",
+              "/home/null/mirage-nvfp4-20261008/public-component-gates-79af074/nvfp4-ffn/result:/result",
+              "--entrypoint",
+              "/usr/bin/timeout",
+              "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+              "--signal=TERM",
+              "--kill-after=5s",
+              "240s",
+              "/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_ffn_test"
+            ],
+            "expected_exit_code": 0,
+            "image": "sha256:37d5166f35742c013ac3f2ae93279e0741083026236df0e9def1fcc879384b2d",
+            "name": "mirage-public-gate-79af074-nvfp4-ffn",
+            "source": "79af074",
+            "started_unix": 1791466612.7357123
+          },
+          "stderr": "",
+          "stdout": "mirage_deepseek_v41_nvfp4_ffn_test: PASS\n",
+          "telemetry": [
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124860153856,
+              "monotonic": 448723.676095815,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466612.800192
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124867973120,
+              "monotonic": 448723.711208675,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 52,
+              "wall": 1791466612.8353052
+            },
+            {
+              "boot": "18a5b071-1704-481c-b138-ee3e5992c6e2",
+              "hw_counter": 0,
+              "hw_thermal": "Not Active",
+              "mem_available": 124355104768,
+              "monotonic": 448724.252071277,
+              "sm_mhz": 2405,
+              "sw_thermal": "Not Active",
+              "temperature": 53,
+              "wall": 1791466613.3761678
+            }
+          ]
+        }
+      },
+      "native_build": {
+        "aot_artifact_set_id": "438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932",
+        "aot_count": 27,
+        "artifacts": [
+          {
+            "bytes": 9466168,
+            "path": "native/experiments/deepseek_v41/layer0_ffn/mirage_deepseek_v41_serve",
+            "sha256": "0f02a91970fc01e325ca5a97692f338e23d6d6c21791ba99b01417b18991a3fb",
+            "target": "mirage_deepseek_v41_serve"
+          },
+          {
+            "bytes": 3360096,
+            "path": "native/backends/deepseek_v41_ffn/mirage_deepseek_v41_fp8_gemv_test",
+            "sha256": "bf6afeeeb40b1f5921875ae5aa8827e8f7263c8cc3c6b33f4601b74035d6215a",
+            "target": "mirage_deepseek_v41_fp8_gemv_test"
+          },
+          {
+            "bytes": 144232,
+            "path": "native/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test",
+            "sha256": "a24e0b3a0b555035266335182126ab8019fbc854f2333c2ee821a600500fbfc3",
+            "target": "mirage_deepseek_v41_engram_hash_driver_test"
+          },
+          {
+            "bytes": 73472,
+            "path": "native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_descriptor_contract_test",
+            "sha256": "2cd6cf33b7b0d159e898e6d4e218216e28ff501bdf9e0c9fe4365030a3fc13e5",
+            "target": "mirage_deepseek_v41_nvfp4_descriptor_contract_test"
+          },
+          {
+            "bytes": 2111472,
+            "path": "native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_ffn_test",
+            "sha256": "42858c4c389a244ff3c4a89755a1160b6b3be29b5005cea314ccc24142dbd4dc",
+            "target": "mirage_deepseek_v41_nvfp4_ffn_test"
+          },
+          {
+            "bytes": 423176,
+            "path": "native/modules/model_runtime/mirage_cursor_backend_harness",
+            "sha256": "0cc33f128fff21026907c752e41057e532c389480a15eeded8c18d0e673f48fb",
+            "target": "mirage_cursor_backend_harness"
+          }
+        ],
+        "build": {
+          "command": [
+            "cmake",
+            "--build",
+            "/workspace/output/native",
+            "--parallel",
+            "2",
+            "--target",
+            "mirage_deepseek_v41_serve",
+            "mirage_deepseek_v41_fp8_gemv_test",
+            "mirage_deepseek_v41_engram_hash_driver_test",
+            "mirage_deepseek_v41_nvfp4_descriptor_contract_test",
+            "mirage_deepseek_v41_nvfp4_ffn_test",
+            "mirage_cursor_backend_harness"
+          ],
+          "elapsed_s": 97.3608826380223,
+          "exit_code": 0
+        },
+        "build_stderr_tail": "gCopyWithAssumedAlignment<128>, cute::SM90_TMA_STORE, cute::ComposedLayout<cute::Swizzle<3, 4, 3>, cute::smem_ptr_flag_bits<32>, cute::Layout<cute::tuple<cute::C<8>, cute::C<32> >, cute::tuple<cute::C<32>, cute::C<1> > > >, cute::AutoVectorizingCopyWithAssumedAlignment<128>, cute::Copy_Atom<cute::SM90_U32x2_STSM_N, cutlass::half_t>, void>, void>::Arguments; cudaStream_t = CUstream_st*]'\n/workspace/src/runtime/backends/deepseek_v41_ffn/cuda/nvfp4_projection.cu:161:20:   required from here\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:133:42: warning: unused parameter 'problem_shape' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                      ~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:133:74: warning: unused parameter 'args' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                                                         ~~~~~~~~~~~~~~~~~^~~~\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:133:86: warning: unused parameter 'workspace' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                                                                                ~~~~~~^~~~~~~~~\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:133:110: warning: unused parameter 'stream' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                                                                                                 ~~~~~~~~~~~~~^~~~~~\n/deps/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp:134:1: warning: unused parameter 'cuda_adapter' [-Wunused-parameter]\n  133 |   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,\n      |                                                                                                                      ~\n  134 |     CudaHostAdapter* cuda_adapter = nullptr) {\n      | ^   ~~~~~~~~~~~~\n",
+        "build_stdout_tail": "r/__/serve/joint_decode_gate.cpp.o\n[ 97%] Building CXX object experiments/deepseek_v41/layer0_ffn/CMakeFiles/mirage_deepseek_v41_serve.dir/__/serve/v41_serve.cpp.o\n[100%] Linking CXX executable mirage_deepseek_v41_serve\n[100%] Built target mirage_deepseek_v41_serve\n[  6%] Built target mirage_kernel_registry\n[  6%] Built target mirage_deepseek_v41_nvfp4_native\n438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932\n[ 13%] Built target mirage_deepseek_v41_aot_verify\n[ 93%] Built target mirage_deepseek_v41_ffn_plugin\n[ 93%] Building CUDA object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_fp8_gemv_test.dir/tests/v41_fp8_gemv_test.cu.o\n[100%] Linking CXX executable mirage_deepseek_v41_fp8_gemv_test\n[100%] Built target mirage_deepseek_v41_fp8_gemv_test\n438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932\n[ 50%] Built target mirage_deepseek_v41_aot_verify\n[ 50%] Building CXX object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_engram_hash_driver_test.dir/tests/engram_hash_driver_test.cpp.o\n[100%] Linking CXX executable mirage_deepseek_v41_engram_hash_driver_test\n[100%] Built target mirage_deepseek_v41_engram_hash_driver_test\n[100%] Building CXX object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_nvfp4_descriptor_contract_test.dir/src/nvfp4_plugin.cpp.o\n[100%] Building CXX object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_nvfp4_descriptor_contract_test.dir/tests/v41_nvfp4_descriptor_contract_test.cpp.o\n[100%] Linking CXX executable mirage_deepseek_v41_nvfp4_descriptor_contract_test\n[100%] Built target mirage_deepseek_v41_nvfp4_descriptor_contract_test\n[  6%] Built target mirage_kernel_registry\n[  6%] Built target mirage_deepseek_v41_nvfp4_native\n[ 12%] Built target mirage_deepseek_v41_prefill_ffn\n438b6cd4d5335a73cb9efbe27b0581c53d2ee77012b0a02c7468840d915ad932\n[ 18%] Built target mirage_deepseek_v41_aot_verify\n[ 93%] Built target mirage_deepseek_v41_ffn_plugin\n[100%] Building CUDA object backends/deepseek_v41_ffn/CMakeFiles/mirage_deepseek_v41_nvfp4_ffn_test.dir/tests/v41_nvfp4_ffn_test.cu.o\n[100%] Linking CXX executable mirage_deepseek_v41_nvfp4_ffn_test\n[100%] Built target mirage_deepseek_v41_nvfp4_ffn_test\n[ 50%] Built target mirage_session_backend_service\n[ 50%] Building CXX object modules/model_runtime/CMakeFiles/mirage_cursor_backend_harness.dir/tests/cursor_backend_harness.cpp.o\n[100%] Linking CXX executable mirage_cursor_backend_harness\n[100%] Built target mirage_cursor_backend_harness\n",
+        "configure": {
+          "command": [
+            "cmake",
+            "-S",
+            "/workspace/src/runtime",
+            "-B",
+            "/workspace/output/native",
+            "-G",
+            "Unix Makefiles",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_CXX_COMPILER=/usr/bin/g++-13",
+            "-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc",
+            "-DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13",
+            "-DCMAKE_CUDA_ARCHITECTURES=121a",
+            "-DMIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN=ON",
+            "-DMIRAGE_BUILD_DEEPSEEK_V41_NVFP4=ON",
+            "-DMIRAGE_BUILD_DEEPSEEK_V4_ROUTED=OFF",
+            "-DMIRAGE_BUILD_RDMA_PEER=OFF",
+            "-DMIRAGE_MODEL_RUNTIME_BUILD_CUDA_PLATFORM=ON",
+            "-DMIRAGE_CUDA_EXECUTION_PLATFORM_BUILD_CUDART=ON",
+            "-DMIRAGE_NVFP4_CODE_ARCH=sm_121a",
+            "-DMIRAGE_CUTLASS_SOURCE_DIR=/deps/cutlass",
+            "-DMIRAGE_V4_NCCL_ROOT=/opt/nccl",
+            "-DMIRAGE_NVTX3_INCLUDE_DIR=/usr/local/cuda-13.0/targets/sbsa-linux/include",
+            "-DFETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON=/deps/json",
+            "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+            "-DMIRAGE_V41_AOT_MODE=source",
+            "-DMIRAGE_V41_AOT_ARTIFACT_DIR=/workspace/output/native/resident-aot",
+            "-DMIRAGE_V41_AOT_TILELANG_WHEEL=/inputs/tilelang.whl",
+            "-DMIRAGE_V41_AOT_HOST_CXX=/usr/bin/g++-13",
+            "-DMIRAGE_V41_AOT_TOOLKIT_ROOT=/usr/local/cuda-13.0",
+            "-DMIRAGE_V41_AOT_HOST_INCLUDE_ROOTS=/usr/include;/usr/lib/gcc/aarch64-linux-gnu/13",
+            "-DMIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE=/metadata/toolchain.json"
+          ],
+          "elapsed_s": 1.7736087610246614,
+          "exit_code": 0
+        },
+        "configure_stderr_tail": "",
+        "configure_stdout_tail": "-- The CXX compiler identification is GNU 13.3.0\n-- The CUDA compiler identification is NVIDIA 13.0.88\n-- Detecting CXX compiler ABI info\n-- Detecting CXX compiler ABI info - done\n-- Check for working CXX compiler: /usr/bin/g++-13 - skipped\n-- Detecting CXX compile features\n-- Detecting CXX compile features - done\n-- Detecting CUDA compiler ABI info\n-- Detecting CUDA compiler ABI info - done\n-- Check for working CUDA compiler: /usr/local/cuda-13.0/bin/nvcc - skipped\n-- Detecting CUDA compile features\n-- Detecting CUDA compile features - done\n-- Found CUDAToolkit: /usr/local/cuda-13.0/targets/sbsa-linux/include (found version \"13.0.88\") \n-- Performing Test CMAKE_HAVE_LIBC_PTHREAD\n-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success\n-- Found Threads: TRUE  \n-- Found OpenSSL: /usr/lib/aarch64-linux-gnu/libcrypto.so (found suitable version \"3.0.13\", required range is \"3.0...<4\") found components: Crypto \n-- Using the multi-header code from /deps/json/include/\n-- Found Python3: /usr/bin/python3 (found version \"3.12.3\") found components: Interpreter \n-- V4.1 resident AOT mode: source\n-- Configuring done (1.6s)\n-- Generating done (0.1s)\n-- Build files have been written to: /workspace/output/native\n",
+        "elapsed_s": 99.44194614997832,
+        "exit_code": 0,
+        "gpu_used": false,
+        "source": "79af074"
+      },
+      "telemetry_summary": {
+        "hw_thermal_counter_observed": true,
+        "hw_thermal_states": [
+          "Not Active"
+        ],
+        "max_temperature_c": 53,
+        "min_mem_available_bytes": 124355104768,
+        "sample_count": 14,
+        "sm_mhz": [
+          2405
+        ],
+        "sw_thermal_states": [
+          "Not Active"
+        ]
+      }
+    }
+  },
+  "kind": "mirage-v41-public-build-component-evidence",
+  "promotion_qualified": false,
+  "schema_version": 1,
+  "source_archive_bytes": 13554676,
+  "source_archive_sha256": "439a63fb0e8324e54f50b378e6a521eedc46e0cfc724fd395253773f2630d82c",
+  "source_revision": "79af074f724ecd22eb0097e4776fd5bfe930a8cd"
+}
