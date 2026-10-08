@@ -198,74 +198,104 @@ def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT) -> di
     try: gate = json.loads(gate_path.read_bytes())
     except (OSError, json.JSONDecodeError) as exc: raise MirageError("invalid Task 2 gate") from exc
     gate = _validate_controller_gate(gate)
+    # Establish the authority and complete allowed file set before consuming any
+    # receipt paths. A receipt records history; it never supplies source identity.
+    authoritative = _authoritative_files()
+    names = ["config.json", "hf_quant_config.json", "model.safetensors.index.json"] + [
+        f"model-{i:05d}-of-{SHARD_COUNT:05d}.safetensors" for i in range(1, SHARD_COUNT + 1)]
+    for name in names:
+        expected = authoritative.get(name)
+        if not isinstance(expected, dict) or type(expected.get("bytes")) is not int:
+            raise MirageError(f"Task 1 provenance has no expected identity for {name}")
     prior_path = output / "acquisition.json"
-    prior = None
     if prior_path.exists():
         try: prior = json.loads(prior_path.read_bytes())
         except (OSError, json.JSONDecodeError) as exc: raise MirageError("invalid acquisition receipt") from exc
-        if (prior.get("model_id") != MODEL_ID or prior.get("revision") != revision or
+        if (not isinstance(prior, dict) or prior.get("schema_version") != 1 or
+                prior.get("kind") != "deepseek-v41-nvfp4-source-acquisition" or
+                prior.get("source_tree") != "task1-pinned" or
+                prior.get("model_id") != MODEL_ID or prior.get("revision") != revision or
                 prior.get("payload_verified") is not True or
                 prior.get("gate_sha256") != _sha(gate_path) or
                 prior.get("controller_provenance_sha256") != CONTROLLER_PROVENANCE_SHA256 or
+                prior.get("controller_source_receipt_sha256") != CONTROLLER_SOURCE_RECEIPT_SHA256 or
                 prior.get("source_tree_sha256") != SOURCE_TREE_SHA256 or
                 prior.get("source_metadata_sha256") != SOURCE_METADATA_SHA256):
             raise MirageError("source acquisition identity differs")
-        prior_files = prior.get("files", [])
-        if (not isinstance(prior_files, list) or len(prior_files) != SHARD_COUNT + 3 or
-                len({item.get("path") for item in prior_files if isinstance(item, dict)}) != SHARD_COUNT + 3):
+        prior_files = prior.get("files")
+        if (not isinstance(prior_files, list) or len(prior_files) != len(names) or
+                any(not isinstance(item, dict) or not isinstance(item.get("path"), str)
+                    for item in prior_files) or
+                {item["path"] for item in prior_files} != set(names)):
             raise MirageError("source acquisition receipt file set differs")
         for item in prior_files:
-            path = output / str(item.get("path", ""))
-            if not path.is_file() or path.stat().st_size != item.get("bytes") or _sha(path) != item.get("sha256"):
-                raise MirageError(f"source mutation detected: {path.name}")
-    authoritative = _authoritative_files()
+            name = item["path"]
+            expected = authoritative[name]
+            path = output / name
+            if (type(item.get("bytes")) is not int or item["bytes"] != expected["bytes"] or
+                    item.get("lfs_oid") != expected.get("lfs_oid") or
+                    type(item.get("resumed")) is not bool):
+                raise MirageError(f"source acquisition file identity differs: {name}")
+            if not path.is_file():
+                raise MirageError(f"source mutation detected: {name}")
+            _verify_pinned_file(path, name, expected)
+            if _sha(path) != item.get("sha256"):
+                raise MirageError(f"source mutation detected: {name}")
+        if prior.get("disk") != required_disk_bytes(sum(authoritative[name]["bytes"] for name in names)):
+            raise MirageError("source acquisition disk accounting differs")
+        # Preserve recorded endpoint/resume provenance and immutable receipt bytes.
+        return prior
     endpoint = endpoint.rstrip("/")
-    names = ["config.json", "hf_quant_config.json", "model.safetensors.index.json"] + [
-        f"model-{i:05d}-of-{SHARD_COUNT:05d}.safetensors" for i in range(1, SHARD_COUNT + 1)]
     downloaded: list[dict[str, object]] = []
     for name in names:
         target = output / name
         url = f"{endpoint}/{MODEL_ID}/resolve/{revision}/{name}"
         partial = target.with_name(target.name + ".partial")
-        expected = authoritative.get(name)
-        if not isinstance(expected, dict):
-            raise MirageError(f"Task 1 provenance has no expected identity for {name}")
-        if target.exists() and prior is None:
-            raise MirageError(f"refusing unverified pre-existing source file: {name}")
+        expected = authoritative[name]
         if target.exists():
+            # An interrupted acquisition may have published verified progress
+            # before its final receipt. Re-establish pinned identity in full.
             _verify_pinned_file(target, name, expected)
             downloaded.append({"path": name, "bytes": target.stat().st_size, "sha256": _sha(target), "resumed": False,
                                "lfs_oid": expected.get("lfs_oid")})
             continue
         start = partial.stat().st_size if partial.exists() else 0
-        request = Request(url, headers={"User-Agent": "mirage-nvfp4-acquire", "Accept-Encoding": "identity"})
-        if start: request.add_header("Range", f"bytes={start}-")
-        try:
-            with urlopen(request, timeout=120) as response, partial.open("ab") as stream:
-                status = getattr(response, "status", 200)
-                if start and status != 206:
-                    raise MirageError(f"unexpected resume response for {name}")
-                if start:
-                    content_range = response.headers.get("Content-Range", "")
-                    try:
-                        unit, span = content_range.split(" ", 1); extent, total_text = span.split("/", 1)
-                        begin, end = (int(x) for x in extent.split("-", 1)); total = int(total_text)
-                    except (ValueError, AttributeError):
-                        raise MirageError(f"resume Content-Range is malformed for {name}")
-                    if unit != "bytes" or begin != start or end < begin or total != int(expected["bytes"]):
-                        raise MirageError(f"resume Content-Range differs from expected extent for {name}")
+        if start > expected["bytes"]:
+            raise MirageError(f"partial source extent exceeds Task 1 for {name}")
+        if start < expected["bytes"]:
+            request = Request(url, headers={"User-Agent": "mirage-nvfp4-acquire", "Accept-Encoding": "identity"})
+            if start: request.add_header("Range", f"bytes={start}-")
+            try:
+                with urlopen(request, timeout=120) as response:
+                    status = getattr(response, "status", 200)
                     length = int(response.headers.get("Content-Length", "-1"))
-                    if length != end - begin + 1 or end + 1 != total:
-                        raise MirageError(f"resume response does not close expected extent for {name}")
-                elif status != 200:
-                    raise MirageError(f"unexpected initial response for {name}")
-                shutil.copyfileobj(response, stream, length=8 * 1024 * 1024); stream.flush(); os.fsync(stream.fileno())
-        except Exception as exc:
-            raise MirageError(f"NVFP4 acquisition interrupted at {name}; rerun to resume") from exc
-        os.replace(partial, target)
-        if target.stat().st_size != int(expected["bytes"]):
-            raise MirageError(f"downloaded response did not reach expected final size for {name}")
-        _verify_pinned_file(target, name, expected)
+                    if start and status != 206:
+                        raise MirageError(f"unexpected resume response for {name}")
+                    if start:
+                        content_range = response.headers.get("Content-Range", "")
+                        try:
+                            unit, span = content_range.split(" ", 1); extent, total_text = span.split("/", 1)
+                            begin, end = (int(x) for x in extent.split("-", 1)); total = int(total_text)
+                        except (ValueError, AttributeError):
+                            raise MirageError(f"resume Content-Range is malformed for {name}")
+                        if unit != "bytes" or begin != start or end < begin or total != expected["bytes"]:
+                            raise MirageError(f"resume Content-Range differs from expected extent for {name}")
+                        if length != end - begin + 1 or end + 1 != total:
+                            raise MirageError(f"resume response does not close expected extent for {name}")
+                    elif status != 200 or response.headers.get("Content-Range") is not None:
+                        raise MirageError(f"unexpected initial response for {name}")
+                    if length != expected["bytes"] - start:
+                        raise MirageError(f"response Content-Length differs from expected extent for {name}")
+                    with partial.open("ab") as stream:
+                        shutil.copyfileobj(response, stream, length=8 * 1024 * 1024)
+                        stream.flush(); os.fsync(stream.fileno())
+            except Exception as exc:
+                raise MirageError(f"NVFP4 acquisition interrupted at {name}; rerun to resume") from exc
+        # Complete leftovers need no EOF range request. Verify the partial before
+        # atomic publication; link refuses to overwrite any concurrent final file.
+        _verify_pinned_file(partial, name, expected)
+        os.link(partial, target)
+        partial.unlink()
         downloaded.append({"path": name, "bytes": target.stat().st_size, "sha256": _sha(target), "resumed": bool(start),
                            "lfs_oid": expected.get("lfs_oid")})
     receipt = {"schema_version": 1, "kind": "deepseek-v41-nvfp4-source-acquisition",
