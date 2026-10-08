@@ -324,3 +324,111 @@ remains a preserved failure requiring evidence-based revision. Linked builds,
 both-host comparison and GPU/ABI/numerical qualification remain separate gates.
 No SSH, GPU, model, service or subagent work occurred. The controller's plan
 edit is preserved and excluded from the fix commit.
+
+## Fix round 3: complete observed headers and both Engram hash exports
+
+Base: `914a7da`. The controller's actual CPU-only diagnostic compile of all
+27 source records completed in 17.623s. Evidence is
+`task-7c-all27-elf-diagnostic.json`; every full cubin was recovered and
+hash/size-verified under `task-7c-all27-diagnostic-cubins/cubins/`.
+NVIDIA CUDA 13.0.88 cuobjdump reports ABI 8, sm 121 and toolkit 13.0 for all
+27, with full flags `0x06007902` (six locals), `0x09007902` (Engram hash) and
+`0x0a007902` (20 generated residents). The controller approved only these
+three exact contracts with OSABI `0x41`/ABI `8`; this supersedes round 2's
+single-flag policy. No virtual-architecture interpretation is introduced.
+All prior ELF header, section, defined kernel/export and signature checks remain.
+
+Portable actual-header fixtures for Engram hash and reindex join the original
+csa2 fixture. They preserve original 64-byte headers, complete original cubin
+size/SHA and NVIDIA reader provenance. Tests cover all three unchanged headers
+and OSABI/ABI/flag mutations. Complete real cubins stay uncommitted scratch
+evidence. The current generator SHA is
+`5c63be53ecf47b7daaf0c2f9d7e8ff8e0593c62b02ad1cc39bf02d6a4b9455f2`.
+
+New source-only target/CTest `mirage_deepseek_v41_engram_hash_driver_test`
+depends directly on the always-run AOT verifier and generated Engram header.
+It uses CUDA driver module loading, both exact generated name constants,
+both `cuModuleGetFunction`/`cuFuncLoad` calls, and the production six/eight
+argument arrays and launch geometry. The original calls are `(start,count)`
+`(0,8)` then `(8,3)` with persistent cache and pad 2. All 528 original hashes,
+64 cache positions and eight front/back guards are checked. The expected
+cache is independently updated by token-map lookup and masks; no new hash
+oracle or replacement runtime kernels are introduced. Fixture validation
+precedes CUDA initialization; no missing-GPU skip is allowed. Its summary
+records actual embedded full cubin SHA, exact entry names, original fixture
+SHA values and positive load/launch/comparison counts. `--negative` perturbs
+one loaded reference after validation and must fail with exit 2 after the
+same four launches. Real negative/positive GPU evidence remains the controller's
+gate, not a result of these CPU tests.
+
+The public fixture directory contains the exact original receipt plus ten
+original parameter/input/output files (525435 bytes total), copied only after
+matching every original SHA/size. Receipt SHA is
+`2c882d2594248377a89643773a6b257d32bddf803b80ab2f5d017a1c96433536`.
+Its original DeepSeek commit, source/tokenizer digests and provenance are
+preserved in `receipt.json`; the fixture README links the existing MIT license.
+Original prefill masks include a barrier, decode masks are all ones, and the
+split exercises persistent cache and boundary padding. Fixture reader code
+uses the existing FP8 gate's SHA-256 implementation and standard C++20.
+
+Exact actual-corpus RED/GREEN command, from this worktree, before/after the
+three-contract change:
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import json,importlib.util
+p=Path('runtime/backends/deepseek_v41_ffn/aot/generate.py');s=importlib.util.spec_from_file_location('aot',p);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);contract=m.validate_manifest(p.parent/'manifest.json');expected={v['symbol']:v for v in contract['sources']};evidence=json.loads(Path('.superpowers/sdd/2026-10-07-v41-nvfp4/task-7c-all27-elf-diagnostic.json').read_text());root=Path('.superpowers/sdd/2026-10-07-v41-nvfp4/task-7c-all27-diagnostic-cubins/cubins');accepted=[];rejected=[]
+for item in evidence['artifacts']:
+ cubin=root/(item['symbol']+'.cubin');assert cubin.stat().st_size==item['bytes'] and m.sha256(cubin)==item['sha256']
+ try:m.select_entries(expected[item['symbol']],m.elf_kernels(cubin));accepted.append(item['symbol'])
+ except ValueError as exc:rejected.append({'symbol':item['symbol'],'flags':item['flags'],'error':str(exc)})
+print(json.dumps({'accepted':len(accepted),'rejected':rejected},indent=2));assert not rejected
+PY
+```
+
+RED: exit 1, accepted 20/rejected 7 (Engram hash and six locals) under the old
+single-flag contract. GREEN: exit 0, accepted 27/rejected none. Every corpus
+artifact's complete SHA/size was checked before parsing and exact required
+export selection. This is real compiled-byte offline validation, not a fresh
+public generator/CMake or GPU result.
+
+Exact focused test commands and results:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k 'actual_cuda13 or cuda13_header'
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_engram_hash_fixture.py -q
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k test_cmake_source_graph_has_no_private_inputs
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_engram_hash_fixture.py tests/test_deepseek_v41_resident_aot.py -q -k 'hash_fixture or actual_cuda13 or cuda13_header or cmake or driver_gate or candidate_build or compiler_failure or engram_receipt'
+```
+
+First RED: 2 failed, 25 passed, 39 deselected in 0.14s (authentic new headers
+rejected). Second RED: 6 errors in 0.11s (missing new fixture reader); amended
+GREEN: 6 passed in 2.27s, compiling the actual helper with local g++ C++20,
+Wall/Wextra/Werror and rejecting changed golden bytes, truncation, missing mask,
+changed receipt and symlink. Third RED: 1 failed, 66 deselected in 2.73s
+(absent new target). Final combined GREEN: **43 passed, 30 deselected in 53.56s**,
+exit 0. This includes graph verifier/header edges, source-only target exclusion
+in legacy mode, authentic header mutations, substantive fixture rejection,
+candidate orchestration/compiler rejection and Engram receipt binding.
+The copied local CMake stub graph test lowers only its fixture minimum for
+installed CMake 3.22; it is explicitly no supported-CMake/native build proof.
+
+Changed files are the generator, backend CMake, new driver and fixture helper,
+resident AOT tests, new fixture CPU tests, two portable ELF header fixtures,
+the original 11-file public literal fixture with README, operations docs and
+this report. Self-review checked production ABI widths/order/geometry against
+the existing plugin and gate recipe; persistent-cache updates, every original
+expected hash and guards; generated name/full-cubin hash binding; direct
+verifier/header dependency; fail-closed unknown headers and original fixture
+validation. Legacy mode, frozen CUDA sources/native math and frontend/deploy
+schema are unchanged. No source weights, models, services, SSH, local CUDA/GPU,
+network fetching or subagents were used. The controller's plan edit is preserved
+and excluded from staging. `git diff --check` passed.
+
+Remaining gates: supported public CMake/compiler integration on both independent
+hosts; complete source generator receipts and full-file/artifact comparisons;
+real load/ABI/numerical tests including normal/negative Engram driver runs;
+and all other resident/native/whole-model qualification. The controller has
+prepared both public toolchains and owns these actual gates. CPU/static success
+does not promote a candidate receipt or establish production readiness.

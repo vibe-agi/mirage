@@ -171,9 +171,9 @@ def extract_wheel(wheel, contract, destination):
 def cuda_elf_header(data):
     """Pinned CUDA13 resident header, independently identified by NVIDIA's reader.
 
-    CUDA13.0.88 cuobjdump identifies OSABI0x41/ABI8/full flags0x0a007902
-    as sm=121/toolkit13.0. This deliberately accepts that exact observed
-    contract only; it does not infer a virtual architecture or generalize
+    CUDA13.0.88 cuobjdump identifies OSABI0x41/ABI8 and the three full
+    flag values below as sm=121/toolkit13.0 across the actual 27-source
+    diagnostic corpus. This accepts only those observed contracts; it does not infer a virtual architecture or generalize
     older ABI flag layouts. Unknown ABI/flags fail pending reviewed evidence.
     """
     if len(data) < 64 or data[:7] != b'\x7fELF\x02\x01\x01':
@@ -184,8 +184,8 @@ def cuda_elf_header(data):
         fail('invalid CUDA ELF header')
     if ident[7] != 0x41 or ident[8] != 8:
         fail('unsupported CUDA ELF OSABI/ABI: pinned CUDA13 requires 0x41/8')
-    if header[7] != 0x0a007902:
-        fail(f'unsupported CUDA13 resident ELF flags {header[7]:#010x}: expected sm_121 contract 0x0a007902')
+    if header[7] not in (0x06007902, 0x09007902, 0x0a007902):
+        fail(f'unsupported CUDA13 resident ELF flags {header[7]:#010x}: expected observed sm_121 contract')
     return header
 
 

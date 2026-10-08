@@ -122,9 +122,11 @@ insufficient to reproduce the complete receipt/input contract.
 
 The stdlib structural validator checks little-endian ELF64, CUDA ELF machine,
 the pinned CUDA 13 resident header contract (OSABI `0x41`, ABI `8`, complete
-`e_flags=0x0a007902`), and required defined CUDA kernel functions in executable
+`e_flags` in `0x06007902`, `0x09007902`, `0x0a007902`), and required defined CUDA kernel functions in executable
 sections. NVIDIA's actual CUDA 13.0.88 `cuobjdump` identifies this header as
-`sm=121`, toolkit `13.0`. The reader accepts this exact observed contract and
+`sm=121`, toolkit `13.0` for all three values across the complete 27-cubin
+diagnostic corpus (six locals, Engram hash, and 20 generated residents). The
+reader accepts only these observed contracts and
 rejects other ABI/flag values; it does not infer virtual-architecture semantics
 from the flags. All 27 real source-built outputs must establish this contract
 before the integrated build gate closes. It checks both Engram mangled
@@ -207,3 +209,47 @@ host/rank assignments and schema2 release/readiness binding. The existing target
 `build_id` retains its package-compiler meaning. GPU qualification and model/client
 performance/promotion records must bind the exact independently built binaries;
 this candidate receipt does not complete those gates or serve a model.
+
+## Exact Engram hash driver gate
+
+Source mode also builds `mirage_deepseek_v41_engram_hash_driver_test`, independently
+bound to the always-run AOT verifier and generated Engram hash header. It loads
+the exact embedded cubin, resolves and `cuFuncLoad`s both generated export names,
+then launches the six-argument `update_cache` and eight-argument `hash_ngrams`
+interfaces. The original split calls are start/count `0/8` then `8/3`, with
+persistent cache, pad `2`, both layers and all 24 columns. Inputs and expected
+hash arrays come verbatim from the original SHA-pinned oracle receipt under
+`tests/fixtures/deepseek_v41_engram_hash/`; no new hashing oracle, model, shard,
+service, framework or tokenizer execution is needed. All 11 fixture file
+sizes/hashes are verified before CUDA initialization.
+
+Within the controller's authorized bounded GPU window, on each independent host:
+
+```sh
+cmake --build /build/runtime --target mirage_deepseek_v41_engram_hash_driver_test
+# First prove a perturbed reference is detected: require exit 2 and a hash mismatch.
+timeout --signal=TERM --kill-after=10s 300s \
+  /build/runtime/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test \
+  --fixture=tests/fixtures/deepseek_v41_engram_hash --negative \
+  --summary=/build/engram-hash-negative.json
+# Then require exit 0 and every mismatch/guard count zero.
+timeout --signal=TERM --kill-after=10s 300s \
+  /build/runtime/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test \
+  --fixture=tests/fixtures/deepseek_v41_engram_hash \
+  --summary=/build/engram-hash.json
+```
+
+The normal summary must report two cases, two launches of each export, four
+executed kernels, 528 checked hash values, 64 checked cache positions, eight
+guard checks, and zero hash/cache mismatches and guard violations. It records
+the actual embedded whole-cubin SHA, both exact entry names and every fixture
+hash. Device/load/launch/synchronization failure is failure, never a skip.
+The `--negative` option intentionally changes one loaded expected hash after
+fixture validation; it never awards qualification. Default CTest invokes only
+the normal gate with the shipped fixture. Legacy mode has no new target or test.
+
+Retain the source revision, AOT receipt/artifact-set identity, executable full
+hash, GPU/driver/host identity, argv, raw logs and bounded-control records alongside
+both result summaries. This gate closes coverage of both hash exports only;
+all other required resident/native, independent-build and model/promotion gates
+remain separate. Offline fixture/header/graph tests cannot establish GPU results.

@@ -285,6 +285,11 @@ def test_cmake_source_graph_has_no_private_inputs(inputs, tmp_path):
         prefix = f'build cmake_object_order_depends_target_mirage_deepseek_v41_{consumer}:'
         order = next(line for line in graph.splitlines() if line.startswith(prefix))
         assert 'backend/mirage_deepseek_v41_aot_verify' in order, order
+    gate = 'mirage_deepseek_v41_engram_hash_driver_test'
+    gate_order = next(line for line in graph.splitlines() if line.startswith(f'build cmake_object_order_depends_target_{gate}:'))
+    assert 'backend/mirage_deepseek_v41_aot_verify' in gate_order
+    assert 'backend/deepseek_v41_ffn_engram_hash.hpp' in gate_order
+    assert gate in ctest and '--fixture=' in ctest
 
 
 @pytest.mark.parametrize('mode', ['unknown', 'legacy'])
@@ -357,18 +362,27 @@ def test_existing_stable_pending_directory_preserves_failed_evidence(inputs):
     assert not (inputs['output'] / 'artifacts.json').exists()
 
 
-def test_actual_cuda13_abi8_header_is_supported():
-    fixture = json.loads((ROOT / 'tests/fixtures/resident_aot/cuda13-abi8-csa2-header.json').read_text())
+@pytest.mark.parametrize('symbol', ['csa2', 'engram_hash', 'reindex'])
+def test_actual_cuda13_abi8_header_is_supported(symbol):
+    fixture = json.loads((ROOT / f'tests/fixtures/resident_aot/cuda13-abi8-{symbol}-header.json').read_text())
     header = bytes.fromhex(fixture['header_hex'])
     # An unmodified real header: NVIDIA's pinned reader reports sm=121/ABI=8.
     parsed = aot.cuda_elf_header(header)
     assert parsed[0][7:9] == b'\x41\x08'
-    assert parsed[7] == 0x0a007902
+    assert parsed[7] == {'csa2': 0x0a007902, 'engram_hash': 0x09007902, 'reindex': 0x06007902}[symbol]
 
 
 @pytest.mark.parametrize('offset,value', [(7, 0), (8, 7), (8, 9), (49, 120), (49, 122), (48, 3), (50, 1), (51, 11)])
-def test_cuda13_header_rejects_other_abi_architecture_or_unknown_flags(offset, value):
-    fixture = json.loads((ROOT / 'tests/fixtures/resident_aot/cuda13-abi8-csa2-header.json').read_text())
+@pytest.mark.parametrize('symbol', ['csa2', 'engram_hash', 'reindex'])
+def test_cuda13_header_rejects_other_abi_architecture_or_unknown_flags(offset, value, symbol):
+    fixture = json.loads((ROOT / f'tests/fixtures/resident_aot/cuda13-abi8-{symbol}-header.json').read_text())
     header = bytearray.fromhex(fixture['header_hex'])
     header[offset] = value
     with pytest.raises(ValueError): aot.cuda_elf_header(header)
+
+
+def test_engram_driver_gate_is_source_mode_only(inputs, tmp_path):
+    evidence = tmp_path / 'legacy-evidence'; evidence.mkdir()
+    result = cmake_configure(tmp_path, inputs, 'legacy', evidence)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'mirage_deepseek_v41_engram_hash_driver_test' not in (tmp_path / 'cmake-build/build.ninja').read_text()
