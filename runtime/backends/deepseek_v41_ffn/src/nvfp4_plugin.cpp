@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <new>
 #include <string_view>
@@ -222,18 +223,17 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
       workspace_bytes != descriptor->workspace_bytes)
     return static_cast<KernelStatusV1>(invalid);
   auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
-  if (cudaMemsetAsync(partial, 0, tokens * kHidden * sizeof(float), stream) != cudaSuccess)
-    return static_cast<KernelStatusV1>(failure);
   const auto projection_ws = std::max({
       nvfp4_projection_workspace_bytes(1, 2304, 5120),
-      nvfp4_projection_workspace_bytes(1, 5120, 1152)});
+      nvfp4_projection_workspace_bytes(1, 5120, 2304)});
   const std::size_t gate_offset = (projection_ws + 255) & ~std::size_t(255);
   const std::size_t up_offset = gate_offset + 2304 * sizeof(std::uint16_t);
   const std::size_t activation_offset = up_offset + 2304 * sizeof(std::uint16_t);
-  const std::size_t down_offset = activation_offset + 1152 * sizeof(std::uint16_t);
+  const std::size_t down_offset = activation_offset + 2304 * sizeof(std::uint16_t);
   if (down_offset + kHidden * sizeof(std::uint16_t) > workspace_bytes)
     return static_cast<KernelStatusV1>(invalid);
   auto* scratch = static_cast<std::byte*>(workspace);
+  std::array<std::size_t, kTopK * 16> order{};
   for (std::size_t i = 0; i < route_count; ++i) {
     const auto& binding = routes[i];
     if (binding.layer_id != domain->layer_id || binding.expert_id >= kExperts ||
@@ -244,6 +244,24 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
     const auto ordinal = ordinals == nullptr ? i : ordinals[i];
     const auto token = ordinal / kTopK;
     if (token >= tokens) return static_cast<KernelStatusV1>(invalid);
+    order[i] = i;
+  }
+  // Top-k ordinal order differs from expert-id order. Match prefill's ordered
+  // FP32 combine without permuting the route weights or sparse owner ordinals.
+  std::sort(order.begin(), order.begin() + route_count, [&](std::size_t a, std::size_t b) {
+    const auto oa = ordinals == nullptr ? a : ordinals[a];
+    const auto ob = ordinals == nullptr ? b : ordinals[b];
+    if (oa / kTopK != ob / kTopK) return oa / kTopK < ob / kTopK;
+    if (routes[a].expert_id != routes[b].expert_id) return routes[a].expert_id < routes[b].expert_id;
+    return oa < ob;
+  });
+  if (cudaMemsetAsync(partial, 0, tokens * kHidden * sizeof(float), stream) != cudaSuccess)
+    return static_cast<KernelStatusV1>(failure);
+  for (std::size_t position = 0; position < route_count; ++position) {
+    const auto i = order[position];
+    const auto& binding = routes[i];
+    const auto ordinal = ordinals == nullptr ? i : ordinals[i];
+    const auto token = ordinal / kTopK;
     const auto* base = static_cast<const std::byte*>(binding.device_block);
     auto view = [&](std::size_t projection) {
       Nvfp4ProjectionView result{};
@@ -252,7 +270,7 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
       result.weight_scale_2 = reinterpret_cast<const float*>(base + projection * 6'635'528 + 6'635'520);
       result.input_scale = reinterpret_cast<const float*>(base + projection * 6'635'528 + 6'635'524);
       result.n = projection == 1 ? 5120 : 2304;
-      result.k = projection == 1 ? 1152 : 5120;
+      result.k = projection == 1 ? 2304 : 5120;
       return result;
     };
     const auto* row = static_cast<const __nv_bfloat16*>(hidden) + token * kHidden;
@@ -262,10 +280,11 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
     auto* down = reinterpret_cast<__nv_bfloat16*>(scratch + down_offset);
     if (nvfp4_project(row, 1, view(0), gate, scratch, projection_ws, stream) != cudaSuccess ||
         nvfp4_project(row, 1, view(2), up, scratch, projection_ws, stream) != cudaSuccess ||
-        nvfp4_swiglu(gate, up, activation, 1152, stream) != cudaSuccess ||
+        nvfp4_weighted_swiglu(gate, up, static_cast<const float*>(route_weights) + ordinal,
+                             activation, 2304, stream) != cudaSuccess ||
         nvfp4_project(activation, 1, view(1), down, scratch, projection_ws, stream) != cudaSuccess ||
         nvfp4_accumulate(down, static_cast<float*>(partial) + token * kHidden,
-                         static_cast<const float*>(route_weights) + ordinal, 1, kHidden, stream) != cudaSuccess)
+                         nullptr, 1, kHidden, stream) != cudaSuccess)
       return static_cast<KernelStatusV1>(failure);
   }
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4

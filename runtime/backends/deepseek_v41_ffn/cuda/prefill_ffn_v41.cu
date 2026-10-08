@@ -301,21 +301,6 @@ __global__ void __launch_bounds__(320) zero_pairs_kernel(uint16_t* __restrict__ 
   target[1] = make_uint4(0U, 0U, 0U, 0U);
 }
 
-// Native NVFP4 uses the same ordered route combine as the legacy path, but
-// keeps the intermediate in BF16 so the projection kernel's output can be
-// consumed without a host readback or an allocation.  The route weight is
-// read from the device pair table produced by place_pairs_kernel.
-__global__ void __launch_bounds__(256) nvfp4_weighted_swiglu_kernel(
-    const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ up,
-    const float* __restrict__ weight, __nv_bfloat16* __restrict__ out, int elements) {
-  const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (index >= elements) return;
-  const float g = fminf(__bfloat162float(gate[index]), 10.0F);
-  const float u = fminf(fmaxf(__bfloat162float(up[index]), -10.0F), 10.0F);
-  const float value = __fmul_rn(*weight, __fmul_rn(g / (1.0F + expf(-g)), u));
-  out[index] = __float2bfloat16_rn(value);
-}
-
 // predict(): this owner's per-Expert counts of speculative routes (no route
 // check; ids outside the owner are skipped).
 __global__ void __launch_bounds__(256) predict_counts_kernel(const int32_t* __restrict__ route_ids, int routes,
@@ -1571,6 +1556,12 @@ cudaError_t launch_nv_wave(MirageV41PrefillFfn* f, Wave& wave, cudaStream_t stre
   return cudaErrorNotSupported;
 #else
   if (f == nullptr || f->backend != V41ExpertBackend::nvfp4_v1) return cudaErrorInvalidValue;
+  // The previous wave's side-stream combine still owns its ring slots.
+  // Native dispatch must honor the same reuse fence as the legacy path.
+  if (!f->one_stream) {
+    const auto status = cudaStreamWaitEvent(stream, f->combine_done, 0);
+    if (status != cudaSuccess) return status;
+  }
   const auto* x = reinterpret_cast<const __nv_bfloat16*>(f->workspace + f->at.x_bf16);
   auto* gate = reinterpret_cast<__nv_bfloat16*>(f->workspace + f->at.nv_gate);
   auto* up = reinterpret_cast<__nv_bfloat16*>(f->workspace + f->at.nv_up);
@@ -1602,23 +1593,23 @@ cudaError_t launch_nv_wave(MirageV41PrefillFfn* f, Wave& wave, cudaStream_t stre
         kInter, kHidden};
     for (int pair = begin; pair < end; ++pair) {
       const int local = local_begin + pair - begin;
-      const int row = f->ptr<int32_t>(f->at.pair_row)[pair];
+      const auto* row = f->ptr<int32_t>(f->at.pair_row) + pair;
       auto* gate_row = gate + static_cast<std::size_t>(local) * kInter;
       auto* up_row = up + static_cast<std::size_t>(local) * kInter;
       auto* hidden_row = hidden + static_cast<std::size_t>(local) * kInter;
-      if (cudaError_t status = nvfp4_project(x + static_cast<std::size_t>(row) * kHidden, 1, w1,
+      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(x, f->rows, row, 1, w1,
                                               gate_row, scratch,
                                               nvfp4_projection_workspace_bytes(512, kInter, kHidden), stream);
           status != cudaSuccess)
         return status;
-      if (cudaError_t status = nvfp4_project(x + static_cast<std::size_t>(row) * kHidden, 1, w3,
+      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(x, f->rows, row, 1, w3,
                                               up_row, scratch,
                                               nvfp4_projection_workspace_bytes(512, kInter, kHidden), stream);
           status != cudaSuccess)
         return status;
-      nvfp4_weighted_swiglu_kernel<<<(kInter + 255) / 256, 256, 0, stream>>>(
-          gate_row, up_row, f->ptr<float>(f->at.pair_weight) + pair, hidden_row, kInter);
-      if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_weighted_swiglu(
+              gate_row, up_row, f->ptr<float>(f->at.pair_weight) + pair, hidden_row, kInter, stream);
+          status != cudaSuccess) return status;
       auto* out = f->ptr<__nv_bfloat16>(f->at.pair_out) +
                   static_cast<std::size_t>(pair % f->max_wave_pairs) * kHidden;
       if (cudaError_t status = nvfp4_project(hidden_row, 1, w2, out, scratch,
@@ -2319,6 +2310,23 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
     if (status == cudaSuccess) status = cudaStreamWaitEvent(stream, f->combine_done, 0);
     if (status != cudaSuccess) return status;
   }
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  if (f->backend == V41ExpertBackend::nvfp4_v1 && f->rows > 0) {
+    // Projection failures are carried as NaNs on device. Check only after
+    // the last ordered combine, before exposing a partial to TP2/finish.
+    auto* flag = f->ptr<int>(f->at.status);
+    cudaError_t status = cudaMemsetAsync(flag, 0, sizeof(int), stream);
+    if (status == cudaSuccess)
+      status = mirage::backends::deepseek_v41_ffn::nvfp4_check_finite(
+          f->ptr<float>(f->at.y), f->rows * kHidden, flag, stream);
+    int invalid = 0;
+    if (status == cudaSuccess)
+      status = cudaMemcpyAsync(&invalid, flag, sizeof(int), cudaMemcpyDeviceToHost, stream);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
+    if (status != cudaSuccess) return status;
+    if (invalid) return cudaErrorInvalidValue;
+  }
+#endif
   *y = f->ptr<float>(f->at.y);
   *count = static_cast<size_t>(f->rows) * kHidden;
   f->partial_done = true;

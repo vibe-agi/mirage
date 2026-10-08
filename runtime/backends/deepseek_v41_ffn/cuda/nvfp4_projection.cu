@@ -47,11 +47,17 @@ Space space(int rows,int n,int k){
  return s;
 }
 __global__ void quantize(const __nv_bfloat16* in,int rows,int k,const float* global,
- unsigned char* codes,unsigned char* scales,int* error,typename Mainloop::LayoutSFA sf) {
+ unsigned char* codes,unsigned char* scales,int* error,typename Mainloop::LayoutSFA sf,
+ const int* row_indices, int input_rows) {
  int block=blockIdx.x*blockDim.x+threadIdx.x;
  if(block>=rows*(k/16))return;
  float a[16],maximum=0.f;bool bad=!isfinite(*global)||*global<=0.f;
- for(int i=0;i<16;++i){a[i]=__bfloat162float(in[block*16+i]);bad|=!isfinite(a[i]);maximum=fmaxf(maximum,fabsf(a[i]));}
+ const int row = row_indices ? row_indices[block/(k/16)] : block/(k/16);
+ const bool invalid_row = row < 0 || row >= input_rows;
+ bad |= invalid_row;
+ for(int i=0;i<16;++i){
+   a[i]=invalid_row?0.f:__bfloat162float(in[std::size_t(row)*k+(block%(k/16))*16+i]);
+   bad|=!isfinite(a[i]);maximum=fmaxf(maximum,fabsf(a[i]));}
  if(bad){atomicExch(error,1);maximum=0.f;}
  float scale=bad?0.f:fminf(448.f,__fdiv_rn(__fdiv_rn(maximum,6.f),*global));
  __nv_fp8_e4m3 s(scale);float decode=static_cast<float>(s);
@@ -97,17 +103,20 @@ __global__ void finish(const float* in,__nv_bfloat16* out,int count,const float*
  if(i<count){float alpha=__fmul_rn(*w,*a);out[i]=__float2bfloat16_rn((*error||!isfinite(alpha)||*w<=0.f)?nanf(""):__fmul_rn(in[i],alpha));}
 }
 __global__ void swiglu_kernel(const __nv_bfloat16* gate,const __nv_bfloat16* up,
-                              __nv_bfloat16* output,int count){
+                              const float* weight,__nv_bfloat16* output,int count){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
- if(i<count){float g=fminf(__bfloat162float(gate[i]),10.0F);
-   float u=fminf(fmaxf(__bfloat162float(up[i]),-10.0F),10.0F);
-   output[i]=__float2bfloat16_rn((g/(1.f+expf(-g)))*u);}
+ if(i<count){float g=__bfloat162float(gate[i]),u=__bfloat162float(up[i]);
+   const float route_weight=weight?*weight:1.f;
+   if(!isfinite(g)||!isfinite(u)||!isfinite(route_weight)){
+     output[i]=__float2bfloat16_rn(nanf(""));return;}
+   g=fminf(g,10.0F);u=fminf(fmaxf(u,-10.0F),10.0F);
+   output[i]=__float2bfloat16_rn(__fmul_rn(route_weight,__fmul_rn(g/(1.f+expf(-g)),u)));}
 }
 __global__ void accumulate_kernel(const __nv_bfloat16* input,float* output,
                                    const float* weight,int rows,int hidden){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<rows*hidden){float value=__bfloat162float(input[i]);
-   output[i]+=value*(*weight);}
+   output[i]=__fadd_rn(output[i],weight?__fmul_rn(value,*weight):value);}
 }
 __global__ void add_fp32_kernel(const float* source,float* destination,int count){
  int i=blockIdx.x*blockDim.x+threadIdx.x; if(i<count) destination[i]+=source[i];
@@ -122,17 +131,20 @@ std::size_t nvfp4_scale_offset(int row,int group,int rows,int k){return layout(r
 std::size_t nvfp4_projection_workspace_bytes(int rows,int n,int k){return valid(rows,n,k)?space(rows,n,k).total:0;}
 cudaError_t nvfp4_quantize(const __nv_bfloat16* in,int rows,int k,const float* global,void* a,void* s,int* error,cudaStream_t stream){
  if(!in||!global||!a||!s||!error||rows<1||k<1||k%128)return cudaErrorInvalidValue;
- quantize<<<(rows*(k/16)+127)/128,128,0,stream>>>(in,rows,k,global,(unsigned char*)a,(unsigned char*)s,error,layout(padded(rows),k));
+ quantize<<<(rows*(k/16)+127)/128,128,0,stream>>>(in,rows,k,global,(unsigned char*)a,(unsigned char*)s,error,layout(padded(rows),k),nullptr,rows);
  return cudaGetLastError();
 }
-cudaError_t nvfp4_project(const __nv_bfloat16* input,int rows,Nvfp4ProjectionView w,__nv_bfloat16* output,void* workspace,size_t bytes,cudaStream_t stream){
+cudaError_t nvfp4_project_gathered(const __nv_bfloat16* input,int input_rows,const int* row_indices,int rows,Nvfp4ProjectionView w,__nv_bfloat16* output,void* workspace,size_t bytes,cudaStream_t stream){
  if(!valid(rows,w.n,w.k)||!input||!output||!workspace||!w.weight||!w.block_scale||!w.weight_scale_2||!w.input_scale||reinterpret_cast<uintptr_t>(workspace)%256)return cudaErrorInvalidValue;
+ if(input_rows<1||(!row_indices&&input_rows<rows))return cudaErrorInvalidValue;
  auto s=space(rows,w.n,w.k);if(bytes<s.total)return cudaErrorInvalidValue;
  auto* base=static_cast<unsigned char*>(workspace);
  auto result=cudaSuccess;
  if(rows>16){result=cudaMemsetAsync(base,0,s.d,stream);if(result!=cudaSuccess)return result;}
  result=cudaMemsetAsync(base+s.error,0,sizeof(int),stream);if(result!=cudaSuccess)return result;
- result=nvfp4_quantize(input,rows,w.k,w.input_scale,base,base+s.s,(int*)(base+s.error),stream);if(result!=cudaSuccess)return result;
+ quantize<<<(rows*(w.k/16)+127)/128,128,0,stream>>>(input,rows,w.k,w.input_scale,
+   base,base+s.s,(int*)(base+s.error),layout(padded(rows),w.k),row_indices,input_rows);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
  if(rows<=16){small_mma<<<(w.n+31)/32,128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));return cudaGetLastError();}
  Gemm gemm;auto args=arguments(padded(rows),w.n,w.k,base,base+s.s,w.weight,w.block_scale,base+s.d);
  if(gemm.can_implement(args)!=cutlass::Status::kSuccess)return cudaErrorNotSupported;
@@ -141,15 +153,24 @@ cudaError_t nvfp4_project(const __nv_bfloat16* input,int rows,Nvfp4ProjectionVie
  finish<<<(rows*w.n+255)/256,256,0,stream>>>((float*)(base+s.d),output,rows*w.n,w.weight_scale_2,w.input_scale,(int*)(base+s.error));
  return cudaGetLastError();
 }
+cudaError_t nvfp4_project(const __nv_bfloat16* input,int rows,Nvfp4ProjectionView w,__nv_bfloat16* output,void* workspace,size_t bytes,cudaStream_t stream){
+ return nvfp4_project_gathered(input,rows,nullptr,rows,w,output,workspace,bytes,stream);
+}
 cudaError_t nvfp4_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
                          __nv_bfloat16* output,int count,cudaStream_t stream){
  if(!gate||!up||!output||count<1)return cudaErrorInvalidValue;
- swiglu_kernel<<<(count+255)/256,256,0,stream>>>(gate,up,output,count);
+ swiglu_kernel<<<(count+255)/256,256,0,stream>>>(gate,up,nullptr,output,count);
+ return cudaGetLastError();
+}
+cudaError_t nvfp4_weighted_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
+ const float* weight,__nv_bfloat16* output,int count,cudaStream_t stream){
+ if(!gate||!up||!weight||!output||count<1)return cudaErrorInvalidValue;
+ swiglu_kernel<<<(count+255)/256,256,0,stream>>>(gate,up,weight,output,count);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_accumulate(const __nv_bfloat16* input,float* output,
                              const float* weight,int rows,int hidden,cudaStream_t stream){
- if(!input||!output||!weight||rows<1||hidden<1)return cudaErrorInvalidValue;
+ if(!input||!output||rows<1||hidden<1)return cudaErrorInvalidValue;
  accumulate_kernel<<<(rows*hidden+255)/256,256,0,stream>>>(input,output,weight,rows,hidden);
  return cudaGetLastError();
 }

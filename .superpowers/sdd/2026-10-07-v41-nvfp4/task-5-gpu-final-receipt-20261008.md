@@ -12,8 +12,8 @@ The same source archive was copied to both machines at
 
 | host | GPU/driver | CUDA | result |
 | --- | --- | --- | --- |
-| `spark-2a59` | GB10, driver 580.173.02 | 12.1 toolchain | build 100%; v41 CTest 30/31 |
-| `spark-33bb` | GB10, driver 580.173.02 | 12.1 toolchain | build 100%; v41 CTest 30/31 |
+| `spark-2a59` | GB10 (compute 12.1), driver 580.173.02 | 13.0 toolchain | build 100%; v41 CTest 30/31 |
+| `spark-33bb` | GB10 (compute 12.1), driver 580.173.02 | 13.0 toolchain | build 100%; v41 CTest 30/31 |
 
 Both machines were idle before and after the checks. The Mirage service was
 not started or restarted by this receipt.
@@ -89,6 +89,13 @@ for one row and 0.348–0.421 ms for 512 rows. These are kernel-probe timings,
 not model or Claude Code tok/s measurements.
 
 ## Boundary
+
+Follow-up audit on 2026-10-08: the NVFP4 FFN test at this revision exercised
+descriptor admission and the projection primitive, not a complete routed
+expert through the scalar plugin. The scalar path used packed W2 width as K
+and differed from prefill in route-weight placement. The above passes stand
+as recorded, but do not qualify scalar/prefill equivalence; a new regression
+and correction are required.
 
 The remote hosts still do not contain the authenticated full NVIDIA NVFP4
 weight package. Existing files are partial overlay/probe artifacts, not a

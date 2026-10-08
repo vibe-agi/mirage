@@ -14,6 +14,11 @@
 
 namespace {
 
+void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& package,
+                                   const mirage::ResidentNodeDescriptorV1& node,
+                                   const mirage::RoutedDomainDescriptorV1& domain,
+                                   void* instance);
+
 void test_workspace_contract() {
   const auto old_bytes = mirage_v41_prefill_ffn_workspace_bytes(32768, 16384);
   assert(old_bytes != 0);
@@ -191,7 +196,285 @@ void test_plugin_identity_and_fail_closed_launch() {
   // never reach native MXFP4/NVFP4 work.
   assert(plugin.launch(instance, &request) ==
          static_cast<std::int32_t>(mirage::KernelStatusV1::invalid_launch));
+  test_native_routed_equivalence(good, node, domain, instance);
   plugin.destroy(instance);
+}
+
+struct DeviceBuffer {
+  void* allocation{};
+  void* data{};
+  explicit DeviceBuffer(std::size_t bytes) {
+    assert(cudaMalloc(&allocation, bytes + 4095) == cudaSuccess);
+    data = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(allocation) + 4095) &
+                                   ~std::uintptr_t(4095));
+    assert(cudaMemset(data, 0, bytes) == cudaSuccess);
+  }
+  ~DeviceBuffer() { cudaFree(allocation); }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  template <class T> T* as() { return static_cast<T*>(data); }
+};
+
+// Independent glue reference, including the route-weight placement used by
+// the admitted V4.1 FFN. A non-unit weight must precede quantization for W2.
+__global__ void reference_weighted_swiglu(const __nv_bfloat16* gate,
+                                        const __nv_bfloat16* up,
+                                        const float* weight,
+                                        __nv_bfloat16* result) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < 2304) {
+    const float g = fminf(__bfloat162float(gate[i]), 10.0f);
+    const float u = fminf(fmaxf(__bfloat162float(up[i]), -10.0f), 10.0f);
+    result[i] = __float2bfloat16_rn(
+        __fmul_rn(*weight, __fmul_rn(g / (1.0f + expf(-g)), u)));
+  }
+}
+
+void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& package,
+                                   const mirage::ResidentNodeDescriptorV1& node,
+                                   const mirage::RoutedDomainDescriptorV1& domain,
+                                   void* instance) {
+  namespace nv = mirage::backends::deepseek_v41_ffn;
+  const auto check = [](cudaError_t status) { assert(status == cudaSuccess); };
+  constexpr int rows = 2, hidden = 5120, intermediate = 2304;
+  constexpr std::size_t span = 6'635'528;
+  std::vector<unsigned char> host_block(package.slot_bytes, 0);
+  for (int projection = 0; projection < 3; ++projection) {
+    auto* base = host_block.data() + projection * span;
+    std::fill(base, base + 5'898'240, 0x22);
+    if (projection == 1) {
+      // Only the second half of each logical W2 row contributes. Using the
+      // packed width 1152 as K would read a different matrix and truncate h.
+      for (int row = 0; row < hidden; ++row)
+        std::fill(base + row * (intermediate / 2),
+                  base + row * (intermediate / 2) + intermediate / 4, 0);
+    }
+    std::fill(base + 5'898'240, base + 6'635'520, 0x38); // E4M3 scale 1
+    const float scale = projection == 2 ? 1.0f / 8192 : 1.0f / 4096;
+    const float input_scale = projection == 2 ? 1.0f / 128 : 1.0f / 256;
+    std::memcpy(base + 6'635'520, &scale, sizeof(float));
+    std::memcpy(base + 6'635'524, &input_scale, sizeof(float));
+  }
+  DeviceBuffer block(package.slot_bytes), x(rows * hidden * 2), weights(rows * 6 * 4),
+      ids(rows * 6 * 4), partial(rows * hidden * 4), workspace(node.workspace_bytes),
+      gate(intermediate * 2), up(intermediate * 2), activation(intermediate * 2),
+      down(hidden * 2), projection_workspace(package.workspace_bytes_per_token);
+  check(cudaMemcpy(block.data, host_block.data(), host_block.size(), cudaMemcpyHostToDevice));
+  std::vector<__nv_bfloat16> host_x(rows * hidden);
+  for (int row = 0; row < rows; ++row)
+    for (int col = 0; col < hidden; ++col)
+      host_x[row * hidden + col] = __float2bfloat16_rn((col % 5 + 1) * (row + 1) / 16.0f);
+  const std::array<float, rows * 6> host_weights{
+      .375f, .125f, .125f, .125f, .125f, .125f,
+      .6875f, .0625f, .0625f, .0625f, .0625f, .0625f};
+  const std::array<std::int32_t, rows * 6> host_ids{
+      0, 192, 193, 194, 195, 196, 0, 192, 193, 194, 195, 196};
+  check(cudaMemcpy(x.data, host_x.data(), host_x.size() * 2, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(weights.data, host_weights.data(), sizeof(host_weights), cudaMemcpyHostToDevice));
+  check(cudaMemcpy(ids.data, host_ids.data(), sizeof(host_ids), cudaMemcpyHostToDevice));
+  cudaStream_t stream{};
+  check(cudaStreamCreate(&stream));
+  auto view = [&](int projection) {
+    const auto* base = block.as<unsigned char>() + projection * span;
+    return nv::Nvfp4ProjectionView{base, base + 5'898'240,
+        reinterpret_cast<const float*>(base + 6'635'520),
+        reinterpret_cast<const float*>(base + 6'635'524),
+        projection == 1 ? hidden : intermediate,
+        projection == 1 ? intermediate : hidden};
+  };
+  std::vector<float> expected(rows * hidden);
+  for (int row = 0; row < rows; ++row) {
+    check(nv::nvfp4_project(x.as<__nv_bfloat16>() + row * hidden, 1, view(0),
+                            gate.as<__nv_bfloat16>(), projection_workspace.data,
+                            package.workspace_bytes_per_token, stream));
+    check(nv::nvfp4_project(x.as<__nv_bfloat16>() + row * hidden, 1, view(2),
+                            up.as<__nv_bfloat16>(), projection_workspace.data,
+                            package.workspace_bytes_per_token, stream));
+    reference_weighted_swiglu<<<9, 256, 0, stream>>>(gate.as<__nv_bfloat16>(),
+        up.as<__nv_bfloat16>(), weights.as<float>() + row * 6, activation.as<__nv_bfloat16>());
+    check(cudaGetLastError());
+    check(nv::nvfp4_project(activation.as<__nv_bfloat16>(), 1, view(1),
+                            down.as<__nv_bfloat16>(), projection_workspace.data,
+                            package.workspace_bytes_per_token, stream));
+    check(cudaStreamSynchronize(stream));
+    std::vector<__nv_bfloat16> reference(hidden);
+    check(cudaMemcpy(reference.data(), down.data, hidden * 2, cudaMemcpyDeviceToHost));
+    for (int col = 0; col < hidden; ++col) {
+      expected[row * hidden + col] = __bfloat162float(reference[col]);
+      assert(std::isfinite(expected[row * hidden + col]) && expected[row * hidden + col] > 0);
+    }
+  }
+  const std::array<mirage::RoutedExpertBindingV1, rows> routes{{
+      {0, 0, 0, 1, block.data, package.slot_bytes},
+      {0, 0, 0, 1, block.data, package.slot_bytes}}};
+  const std::array<std::uint32_t, rows> ordinals{0, 6}, expert_ids{0, 0};
+  nv::RoutedOwnerSubsetLaunch request{&node, &domain, routes.data(), ordinals.data(),
+      expert_ids.data(), rows, rows, 0, x.data, weights.data, partial.data,
+      workspace.data, node.workspace_bytes, stream};
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    assert(nv::launch_nvfp4_owner_subset(instance, request) == mirage::KernelStatusV1::success);
+    check(cudaStreamSynchronize(stream));
+    std::vector<float> actual(expected.size());
+    check(cudaMemcpy(actual.data(), partial.data, actual.size() * 4, cudaMemcpyDeviceToHost));
+    if (std::memcmp(actual.data(), expected.data(), actual.size() * 4) != 0) {
+      std::fprintf(stderr, "NVFP4 routed reference mismatch: got %.9g expected %.9g\n",
+                   actual.front(), expected.front());
+      assert(false);
+    }
+  }
+  // Exercise the actual prefill route/arrival/partial pipeline with the same
+  // expert and non-unit weights, not just the projection primitive.
+  const auto prefill_bytes = mirage_v41_prefill_ffn_workspace_bytes_for(
+      V41ExpertBackend::nvfp4_v1, rows, 1024);
+  DeviceBuffer prefill_workspace(prefill_bytes), branch(rows * hidden * 2), shared_weight(hidden * intermediate),
+      shared_scale((hidden / 32) * (intermediate / 32));
+  check(cudaMemset(shared_scale.data, 127, (hidden / 32) * (intermediate / 32)));
+  MirageV41PrefillFfnWeights shared{};
+  shared.shared_w1 = shared.shared_w2 = shared.shared_w3 = shared_weight.data;
+  shared.shared_w1_scale = shared.shared_w2_scale = shared.shared_w3_scale = shared_scale.data;
+  MirageV41PrefillFfn* ffn{};
+  check(mirage_v41_prefill_ffn_create_for(V41ExpertBackend::nvfp4_v1, rows, 1024,
+      1024, 0, prefill_workspace.data, prefill_bytes, &ffn));
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const MirageV41RowInterval interval{0, rows};
+    std::array<std::uint32_t, 192> counts{};
+    check(mirage_v41_prefill_ffn_route_with(ffn, &shared, x.data, &interval, 1,
+        ids.as<std::int32_t>(), weights.as<float>(), counts.data(), stream));
+    assert(counts[0] == rows);
+    check(mirage_v41_prefill_ffn_expert(ffn, 0, block.data, stream));
+    float* y{};
+    std::size_t count{};
+    check(mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream));
+    check(cudaStreamSynchronize(stream));
+    assert(count == expected.size());
+    std::vector<float> actual(count);
+    check(cudaMemcpy(actual.data(), y, count * 4, cudaMemcpyDeviceToHost));
+    assert(std::memcmp(actual.data(), expected.data(), count * 4) == 0);
+    check(mirage_v41_prefill_ffn_finish(ffn, nullptr, branch.data, stream));
+    check(cudaStreamSynchronize(stream));
+  }
+  // Three terms whose FP32 sum depends on order: +large, -large, tiny.
+  // Top-k ordinals deliberately name experts [0,2,1], while canonical combine
+  // orders [0,1,2]. Reverse arrival must not change either owner's partial.
+  DeviceBuffer positive(package.slot_bytes), negative(package.slot_bytes), tiny(package.slot_bytes);
+  for (int which = 0; which < 3; ++which) {
+    auto payload = host_block;
+    const float scale = which == 2 ? 1.0f / 67108864 : 4.0f;
+    std::memcpy(payload.data() + span + 6'635'520, &scale, sizeof(scale));
+    if (which == 1)
+      for (std::size_t i = span; i < span + 5'898'240; ++i)
+        if (payload[i] != 0) payload[i] = 0xaa; // E2M1 -1 in both nibbles
+    auto* target = which == 0 ? positive.data : which == 1 ? negative.data : tiny.data;
+    check(cudaMemcpy(target, payload.data(), payload.size(), cudaMemcpyHostToDevice));
+  }
+  const std::array<std::int32_t, rows * 6> shuffled_ids{
+      0, 2, 1, 192, 193, 194, 192, 193, 194, 195, 196, 197};
+  const std::array<float, rows * 6> shuffled_weights{
+      .375f, .375f, .375f, 0, 0, 0, .25f, .25f, .125f, .125f, .125f, .125f};
+  check(cudaMemcpy(ids.data, shuffled_ids.data(), sizeof(shuffled_ids), cudaMemcpyHostToDevice));
+  check(cudaMemcpy(weights.data, shuffled_weights.data(), sizeof(shuffled_weights), cudaMemcpyHostToDevice));
+  const std::array<mirage::RoutedExpertBindingV1, 3> shuffled_routes{{
+      {0, 0, 0, 1, positive.data, package.slot_bytes},
+      {0, 2, 2, 1, tiny.data, package.slot_bytes},
+      {0, 1, 1, 1, negative.data, package.slot_bytes}}};
+  const std::array<std::uint32_t, 3> shuffled_ordinals{0, 1, 2}, shuffled_experts{0, 2, 1};
+  auto ordered_request = request;
+  ordered_request.routes = shuffled_routes.data();
+  ordered_request.ordinals = shuffled_ordinals.data();
+  ordered_request.expected_expert_ids = shuffled_experts.data();
+  ordered_request.route_count = 3;
+  std::vector<float> ordered_expected(rows * hidden, 0);
+  for (int col = 0; col < hidden; ++col) ordered_expected[col] = expected[col] / 16384.0f;
+  assert(nv::launch_nvfp4_owner_subset(instance, ordered_request) == mirage::KernelStatusV1::success);
+  std::vector<float> ordered_actual(rows * hidden);
+  check(cudaMemcpy(ordered_actual.data(), partial.data, ordered_actual.size() * 4, cudaMemcpyDeviceToHost));
+  assert(std::memcmp(ordered_actual.data(), ordered_expected.data(), ordered_actual.size() * 4) == 0);
+  for (const auto arrival : {std::array<int, 3>{2, 1, 0}, std::array<int, 3>{0, 1, 2}}) {
+    const MirageV41RowInterval interval{0, rows};
+    std::array<std::uint32_t, 192> counts{};
+    check(mirage_v41_prefill_ffn_route_with(ffn, &shared, x.data, &interval, 1,
+        ids.as<std::int32_t>(), weights.as<float>(), counts.data(), stream));
+    for (const auto expert : arrival)
+      check(mirage_v41_prefill_ffn_expert(ffn, expert,
+          expert == 0 ? positive.data : expert == 1 ? negative.data : tiny.data, stream));
+    float* y{};
+    std::size_t count{};
+    check(mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream));
+    check(cudaStreamSynchronize(stream));
+    check(cudaMemcpy(ordered_actual.data(), y, ordered_actual.size() * 4, cudaMemcpyDeviceToHost));
+    assert(std::memcmp(ordered_actual.data(), ordered_expected.data(), ordered_actual.size() * 4) == 0);
+    check(mirage_v41_prefill_ffn_finish(ffn, nullptr, branch.data, stream));
+    check(cudaStreamSynchronize(stream));
+  }
+  check(cudaMemcpy(ids.data, host_ids.data(), sizeof(host_ids), cudaMemcpyHostToDevice));
+  check(cudaMemcpy(weights.data, host_weights.data(), sizeof(host_weights), cudaMemcpyHostToDevice));
+
+  // A hot expert larger than the output ring forces side-stream combine and
+  // reuse. Alternating source rows also detect a stale/device row-map read.
+  constexpr int ring_rows = 1025;
+  const auto ring_bytes = mirage_v41_prefill_ffn_workspace_bytes_for(
+      V41ExpertBackend::nvfp4_v1, ring_rows, 1024);
+  DeviceBuffer ring_workspace(ring_bytes), ring_x(ring_rows * hidden * 2),
+      ring_ids(ring_rows * 6 * 4), ring_weights(ring_rows * 6 * 4), ring_branch(ring_rows * hidden * 2);
+  std::vector<__nv_bfloat16> ring_host_x(ring_rows * hidden);
+  std::vector<std::int32_t> ring_host_ids(ring_rows * 6);
+  std::vector<float> ring_host_weights(ring_rows * 6), ring_expected(ring_rows * hidden);
+  for (int row = 0; row < ring_rows; ++row) {
+    // The last pair overwrites ring slot zero: give it a different result
+    // from the old occupant so premature reuse cannot be hidden by equality.
+    const int reference_row = row == ring_rows - 1 ? 1 : row % 2;
+    std::copy_n(host_x.data() + reference_row * hidden, hidden, ring_host_x.data() + row * hidden);
+    std::copy_n(host_ids.data() + reference_row * 6, 6, ring_host_ids.data() + row * 6);
+    std::copy_n(host_weights.data() + reference_row * 6, 6, ring_host_weights.data() + row * 6);
+    std::copy_n(expected.data() + reference_row * hidden, hidden, ring_expected.data() + row * hidden);
+  }
+  assert(std::memcmp(ring_expected.data(), ring_expected.data() + (ring_rows - 1) * hidden,
+                     hidden * sizeof(float)) != 0);
+  check(cudaMemcpy(ring_x.data, ring_host_x.data(), ring_host_x.size() * 2, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(ring_ids.data, ring_host_ids.data(), ring_host_ids.size() * 4, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(ring_weights.data, ring_host_weights.data(), ring_host_weights.size() * 4, cudaMemcpyHostToDevice));
+  MirageV41PrefillFfn* ring_ffn{};
+  check(mirage_v41_prefill_ffn_create_for(V41ExpertBackend::nvfp4_v1, ring_rows, 1024,
+      1024, 0, ring_workspace.data, ring_bytes, &ring_ffn));
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const MirageV41RowInterval interval{0, ring_rows};
+    std::array<std::uint32_t, 192> counts{};
+    check(mirage_v41_prefill_ffn_route_with(ring_ffn, &shared, ring_x.data, &interval, 1,
+        ring_ids.as<std::int32_t>(), ring_weights.as<float>(), counts.data(), stream));
+    check(mirage_v41_prefill_ffn_expert(ring_ffn, 0, block.data, stream));
+    float* y{};
+    std::size_t count{};
+    check(mirage_v41_prefill_ffn_partial(ring_ffn, &y, &count, stream));
+    check(cudaStreamSynchronize(stream));
+    assert(count == ring_expected.size());
+    std::vector<float> actual(count);
+    check(cudaMemcpy(actual.data(), y, count * 4, cudaMemcpyDeviceToHost));
+    assert(std::memcmp(actual.data(), ring_expected.data(), count * 4) == 0);
+    check(mirage_v41_prefill_ffn_finish(ring_ffn, nullptr, ring_branch.data, stream));
+    check(cudaStreamSynchronize(stream));
+  }
+  mirage_v41_prefill_ffn_destroy(ring_ffn);
+
+  // Projection errors must survive SwiGLU clipping and be rejected before
+  // partial()/finish() can publish a layer. fminf(NaN, limit) is finite.
+  for (const auto bad : {std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity()}) {
+    host_x[0] = __float2bfloat16_rn(bad);
+    check(cudaMemcpy(x.data, host_x.data(), host_x.size() * 2, cudaMemcpyHostToDevice));
+    assert(nv::launch_nvfp4_owner_subset(instance, request) == mirage::KernelStatusV1::launch_failure);
+    const MirageV41RowInterval interval{0, rows};
+    std::array<std::uint32_t, 192> counts{};
+    check(mirage_v41_prefill_ffn_route_with(ffn, &shared, x.data, &interval, 1,
+        ids.as<std::int32_t>(), weights.as<float>(), counts.data(), stream));
+    check(mirage_v41_prefill_ffn_expert(ffn, 0, block.data, stream));
+    float* y{};
+    std::size_t count{};
+    assert(mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream) != cudaSuccess);
+    assert(y == nullptr && count == 0);
+  }
+  check(cudaDeviceSynchronize());
+  mirage_v41_prefill_ffn_destroy(ffn);
+  check(cudaStreamDestroy(stream));
 }
 
 void test_native_cuda_gate() {
