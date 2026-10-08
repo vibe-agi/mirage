@@ -187,9 +187,10 @@ void test_plugin_identity_and_fail_closed_launch() {
       &node, &domain, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
       nullptr, 2 * 11'149'568, 1, 0, 0, nullptr};
   // Task 5 must bind activation, routes, leases, and completion fences before
-  // native launch.  This is deliberately a launch failure, never MXFP4.
+  // native launch.  This deliberately unbound request is invalid and must
+  // never reach native MXFP4/NVFP4 work.
   assert(plugin.launch(instance, &request) ==
-         static_cast<std::int32_t>(mirage::KernelStatusV1::launch_failure));
+         static_cast<std::int32_t>(mirage::KernelStatusV1::invalid_launch));
   plugin.destroy(instance);
 }
 
