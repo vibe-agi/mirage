@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 from typing import Any
 
@@ -233,7 +234,7 @@ def _verify_vendor(root: Path, receipt: dict, lock_authority: dict) -> None:
                 raise BuildError("vendor file checksum differs")
 
 
-def _selected_debs(root_by_group: dict) -> dict[str, str]:
+def _selected_deb_records(root_by_group: dict) -> dict[str, dict]:
     _strict(root_by_group, {"nvidia", "ubuntu"}, "selected package roots")
     expected = {}
     for group, authority_name, count in (("nvidia", "cuda-selected-closure.json", 19),
@@ -249,10 +250,77 @@ def _selected_debs(root_by_group: dict) -> dict[str, str]:
                 raise BuildError("selected package authority duplicate/filename differs")
             selected_names.add(name)
             verify_file(root / name, {"bytes": int(row["Size"]), "sha256": row["SHA256"]})
-            expected[row["Package"]] = row["Version"]
+            expected[row["Package"]] = {"version": row["Version"],
+                                         "archive": root / name,
+                                         "sha256": row["SHA256"]}
         if {path.name for path in root.iterdir()} != selected_names:
             raise BuildError("selected package root contains undeclared files")
     return expected
+
+
+def _selected_debs(root_by_group: dict) -> dict[str, str]:
+    return {name: row["version"] for name, row in _selected_deb_records(root_by_group).items()}
+
+
+def _archive_file_origins(root_by_group: dict, consumed_path: Path) -> dict:
+    """Join image-consumed file bytes to regular members of exact selected debs."""
+    consumed = _json(consumed_path)
+    _strict(consumed, {"schema_version", "files"}, "native consumed files")
+    files = consumed["files"]
+    if consumed["schema_version"] != 1 or not isinstance(files, dict) or not files:
+        raise BuildError("native consumed file inventory malformed")
+    selected = _selected_deb_records(root_by_group)
+    needed = {}
+    for absolute, observed in files.items():
+        if not isinstance(absolute, str) or not absolute.startswith("/") or ".." in Path(absolute).parts:
+            raise BuildError("native consumed file path malformed")
+        _strict(observed, {"bytes", "sha256", "owners"}, "native consumed file")
+        verify_identity = {key: observed[key] for key in ("bytes", "sha256")}
+        if (type(verify_identity["bytes"]) is not int or verify_identity["bytes"] < 0 or
+                not isinstance(verify_identity["sha256"], str) or
+                not HEX.fullmatch(verify_identity["sha256"]) or
+                not isinstance(observed["owners"], list) or
+                any(owner not in selected for owner in observed["owners"])):
+            raise BuildError("native consumed file identity/owner malformed")
+        needed[absolute.lstrip("/")] = {**verify_identity, "owners": observed["owners"]}
+    origins = {}
+    for package, record in selected.items():
+        targets = {path for path, row in needed.items() if not row["owners"] or package in row["owners"]}
+        if not targets:
+            continue
+        with tempfile.TemporaryFile() as decoded:
+            try:
+                decoded_result = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(record["archive"])],
+                                                stdout=decoded, stderr=subprocess.PIPE,
+                                                timeout=300, check=False)
+                if decoded_result.returncode:
+                    raise BuildError(f"selected package cannot be decoded: {package}")
+                decoded.seek(0)
+                with tarfile.open(fileobj=decoded, mode="r:") as stream:
+                    for member in stream:
+                        path = member.name.removeprefix("./").lstrip("/")
+                        if path not in targets or not member.isfile():
+                            continue
+                        reader = stream.extractfile(member)
+                        if reader is None:
+                            raise BuildError(f"selected package file unreadable: {package}:{path}")
+                        digest = hashlib.sha256()
+                        count = 0
+                        for block in iter(lambda: reader.read(8 << 20), b""):
+                            count += len(block)
+                            digest.update(block)
+                        if {"bytes": count, "sha256": digest.hexdigest()} == {
+                                key: needed[path][key] for key in ("bytes", "sha256")}:
+                            origins.setdefault("/" + path, []).append({"package": package,
+                                "version": record["version"], "archive_sha256": record["sha256"]})
+            except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as exc:
+                raise BuildError(f"selected package file origin failed: {package}") from exc
+    if set(origins) != set(files):
+        raise BuildError(f"native consumed file differs from selected public packages: {sorted(set(files)-set(origins))[:4]}")
+    return {"receipt": {"bytes": consumed_path.stat().st_size, "sha256": _sha(consumed_path)},
+            "files": {path: {"identity": {key: files[path][key] for key in ("bytes", "sha256")},
+                             "origins": sorted(origins[path], key=lambda x: x["package"])}
+                      for path in sorted(origins)}}
 
 
 def _installed_image(image: str, base_id: str, dpkg_path: Path,
@@ -441,6 +509,36 @@ root.joinpath('runtime-closure.json').write_text(json.dumps({'schema_version':1,
  'binaries':binaries,'libraries':libraries,'missing_host_driver':sorted(missing)},sort_keys=True,indent=2)+'\n')
 root.joinpath('runtime-ldd-observation.json').write_text(json.dumps({'schema_version':1,
  'binaries':observations},sort_keys=True,indent=2)+'\n')
+receipt=json.loads((root/'native/resident-aot/artifacts.json').read_text())
+recipe=receipt['recipe']; provenance=receipt['provenance']
+consumed={}
+def collect(path, declared=None):
+ real=pathlib.Path(path).resolve(strict=True)
+ if not real.is_file(): raise SystemExit('native input is not a file: '+str(real))
+ pin={'bytes':real.stat().st_size,'sha256':digest(real)}
+ if declared is not None and pin!=declared: raise SystemExit('native input differs from source AOT recipe: '+str(real))
+ owner=subprocess.run(['dpkg-query','-S',str(real)],capture_output=True,text=True,timeout=20)
+ names=sorted(set(re.findall(r'^([A-Za-z0-9+.-]+)(?::[A-Za-z0-9_-]+)?: ',owner.stdout,re.M)))
+ consumed[str(real)]={**pin,'owners':names}
+for name in ('nvcc','host_cxx'):
+ collect(provenance[name],recipe['tools'][name])
+toolkit=pathlib.Path(provenance['roots']['toolkit'])
+for item in recipe['tools']['toolkit_executables']:
+ collect(toolkit/item['path'],{'bytes':item['bytes'],'sha256':item['sha256']})
+helpers={item['name']:item['path'] for item in provenance['host_helpers']}
+for item in recipe['tools']['host_helpers']:
+ collect(helpers[item['name']],{'bytes':item['bytes'],'sha256':item['sha256']})
+for item in recipe['consumed_headers']:
+ if item['role'] in ('host_0','host_1','toolkit'):
+  collect(pathlib.Path(provenance['roots'][item['role']])/item['path'],
+          {'bytes':item['bytes'],'sha256':item['sha256']})
+for path in ('/usr/bin/cmake','/usr/bin/make','/usr/bin/g++-13','/usr/bin/gcc-13',
+             '/usr/bin/readelf'):
+ collect(path)
+for path,row in libraries.items():
+ collect(path,{'bytes':row['bytes'],'sha256':row['sha256']})
+root.joinpath('native-consumed-files.json').write_text(json.dumps({'schema_version':1,
+ 'files':consumed},sort_keys=True,indent=2)+'\n')
 '''
 
 
@@ -487,7 +585,105 @@ def _artifact(path: Path, root: Path) -> dict:
     return {"path": path.relative_to(root).as_posix(), "bytes": path.stat().st_size, "sha256": _sha(path)}
 
 
-def _output_artifacts(output: Path) -> tuple[list[dict], dict]:
+def _aot_recipe_contract(recipe: dict, provenance: dict, manifest: dict,
+                         input_identity: dict | None) -> None:
+    def file_pin(row: dict, keys: set[str], label: str) -> None:
+        _strict(row, keys, label)
+        if (type(row["bytes"]) is not int or row["bytes"] <= 0 or
+                not isinstance(row["sha256"], str) or not HEX.fullmatch(row["sha256"])):
+            raise BuildError(f"{label} has invalid bytes/hash")
+    for name in ("nvcc", "host_cxx"):
+        file_pin(recipe["tools"][name], {"bytes", "sha256"}, "source AOT compiler")
+        if not isinstance(provenance[name], str) or not provenance[name].startswith("/"):
+            raise BuildError("source AOT compiler path invalid")
+    if (not isinstance(recipe["toolchain_provenance_sha256"], str) or
+            not HEX.fullmatch(recipe["toolchain_provenance_sha256"]) or
+            not isinstance(provenance["toolchain_path"], str) or
+            not provenance["toolchain_path"].startswith("/")):
+        raise BuildError("source AOT provenance file identity malformed")
+    for field, key in (("toolkit_executables", "path"), ("host_helpers", "name")):
+        rows = recipe["tools"][field]
+        if not isinstance(rows, list) or not rows:
+            raise BuildError(f"source AOT {field} missing")
+        names = []
+        for row in rows:
+            file_pin(row, {key, "bytes", "sha256"}, "source AOT helper")
+            if not isinstance(row[key], str) or not row[key]:
+                raise BuildError("source AOT helper name invalid")
+            if key == "path":
+                _safe_rel(row[key])
+            names.append(row[key])
+        if len(set(names)) != len(names):
+            raise BuildError("source AOT helper duplicate")
+    helpers = provenance["host_helpers"]
+    if (not isinstance(helpers, list) or
+            {row.get("name") for row in helpers if isinstance(row, dict)} !=
+            {row["name"] for row in recipe["tools"]["host_helpers"]} or
+            any(set(row) != {"name", "path"} or not isinstance(row["path"], str) or
+                not row["path"].startswith("/") for row in helpers)):
+        raise BuildError("source AOT helper provenance differs")
+    roots = provenance["roots"]
+    _strict(roots, {"host_0", "host_1", "repository", "toolkit", "wheel"}, "source AOT roots")
+    if any(not isinstance(value, str) or not value.startswith("/") for value in roots.values()):
+        raise BuildError("source AOT root path invalid")
+    headers = recipe["headers"]
+    previous = ""
+    for row in headers:
+        file_pin(row, {"path", "bytes", "sha256"}, "source AOT wheel header")
+        _safe_rel(row["path"])
+        if row["path"] <= previous:
+            raise BuildError("source AOT wheel header inventory unsorted")
+        previous = row["path"]
+    wheel_headers = {row["path"]: row for row in headers}
+    consumed = recipe["consumed_headers"]
+    if not consumed or {row.get("role") for row in consumed if isinstance(row, dict)} != set(roots):
+        raise BuildError("source AOT consumed header roles differ")
+    seen = set()
+    for row in consumed:
+        file_pin(row, {"role", "path", "bytes", "sha256"}, "source AOT consumed header")
+        _safe_rel(row["path"])
+        key = row["role"], row["path"]
+        if key in seen:
+            raise BuildError("source AOT consumed header duplicate")
+        seen.add(key)
+        if row["role"] == "wheel" and wheel_headers.get(row["path"]) != {
+                key: row[key] for key in ("path", "bytes", "sha256")}:
+            raise BuildError("source AOT wheel consumed header differs")
+        if row["role"] == "repository":
+            source = ROOT.parents[2] / "backends/deepseek_v41_ffn" / _safe_rel(row["path"])
+            verify_file(source, {key: row[key] for key in ("bytes", "sha256")})
+    toolchain = provenance["toolchain"]
+    _strict(toolchain, {"schema", "scope", "inputs", "observed_dpkg_inventory_sha256"},
+            "source AOT toolchain provenance")
+    base = _json(AUTHORITY.parent / "cuda-base-image-authority.json")
+    expected = {base["tag"] + "-linux-arm64": base["arm64_manifest_digest"].removeprefix("sha256:")}
+    expected.update({f'{row["Package"]}={row["Version"]}': row["SHA256"]
+                     for name in ("cuda-selected-closure.json", "ubuntu-selected-closure.json")
+                     for row in _json(AUTHORITY.parent / name)["records"]})
+    if (toolchain["schema"] != "mirage.v41.aot-toolchain.v1" or
+            not isinstance(toolchain["inputs"], list) or
+            {row.get("name"): row.get("sha256") for row in toolchain["inputs"]
+             if isinstance(row, dict)} != expected or
+            len(toolchain["inputs"]) != len(expected) or
+            (input_identity is not None and toolchain["observed_dpkg_inventory_sha256"] !=
+                input_identity["toolchain"]["dpkg_inventory_sha256"])):
+        raise BuildError("source AOT toolchain provenance/public inputs differ")
+    if (not isinstance(provenance["commands"], list) or
+            [row.get("symbol") for row in provenance["commands"] if isinstance(row, dict)] !=
+                sorted({item["symbol"] for item in manifest["sources"]}) or
+            any(set(row) != {"compile", "cwd", "dependencies", "symbol"} or
+                not isinstance(row["compile"], list) or not row["compile"] or
+                not isinstance(row["dependencies"], list) or not row["dependencies"] or
+                not isinstance(row["cwd"], str) or not row["cwd"].startswith("/")
+                for row in provenance["commands"]) or
+            provenance["environment"].get("LANG") != "C" or
+            provenance["environment"].get("LC_ALL") != "C" or
+            "13.0.88" not in provenance["versions"].get("nvcc", "") or
+            "13.3.0" not in provenance["versions"].get("host_cxx", "")):
+        raise BuildError("source AOT commands/environment/version evidence differs")
+
+
+def _output_artifacts(output: Path, input_identity: dict | None = None) -> tuple[list[dict], dict]:
     result = []
     for target in (*NATIVE_TARGETS, "mirage-model-server"):
         matches = ([output / "target/release/mirage-model-server"] if target == "mirage-model-server"
@@ -501,6 +697,10 @@ def _output_artifacts(output: Path) -> tuple[list[dict], dict]:
     from runtime.backends.deepseek_v41_ffn.aot import generate as aot_generator
     FROZEN, LOCAL, SCHEMA = aot_generator.FROZEN, aot_generator.LOCAL, aot_generator.SCHEMA
     source_manifest = ROOT.parents[2] / "backends/deepseek_v41_ffn/aot/manifest.json"
+    try:
+        contract = aot_generator.validate_manifest(source_manifest)
+    except (ValueError, KeyError, OSError) as exc:
+        raise BuildError("source AOT manifest verification failed") from exc
     recipe = aot.get("recipe")
     if (set(aot) != {"schema", "mode", "input_manifest_sha256", "recipe", "recipe_id",
                      "artifacts", "artifact_set_id", "validation", "provenance"} or
@@ -512,24 +712,57 @@ def _output_artifacts(output: Path) -> tuple[list[dict], dict]:
             recipe.get("input_manifest_sha256") != aot["input_manifest_sha256"] or
             recipe.get("generator_sha256") != _sha(Path(aot_generator.__file__)) or
             recipe.get("wheel_sha256") != _authority()["tilelang_wheel"]["sha256"] or
+            set(recipe) != {"consumed_headers", "generator_sha256", "headers",
+                            "input_manifest_sha256", "toolchain_provenance_sha256",
+                            "tools", "wheel_sha256"} or
+            not isinstance(recipe["headers"], list) or
+            len(recipe["headers"]) != contract["wheel"]["selected_files"] or
+            aot_generator.identity("mirage.v41.resident-aot-headers.v1", recipe["headers"]) !=
+                contract["wheel"]["selected_inventory_id"] or
+            not isinstance(recipe["consumed_headers"], list) or
+            not isinstance(recipe["tools"], dict) or
+            set(recipe["tools"]) != {"nvcc", "host_cxx", "toolkit_executables", "host_helpers"} or
+            not isinstance(aot.get("provenance"), dict) or
+            set(aot["provenance"]) != {"commands", "environment", "host_cxx", "host_helpers",
+                                       "nvcc", "roots", "toolchain", "toolchain_path", "versions"} or
+            (input_identity is not None and recipe["toolchain_provenance_sha256"] !=
+                input_identity["dependencies"]["provenance"]["sha256"]) or
             aot["recipe_id"] != canonical_digest(recipe, "mirage.v41.resident-aot-recipe.v1") or
             aot["artifact_set_id"] != canonical_digest(
                 {"recipe_id": aot["recipe_id"], "artifacts": artifacts}, SCHEMA)):
         raise BuildError("source-mode resident AOT receipt incomplete")
     if (any(not isinstance(row, dict) for row in artifacts) or
             [row.get("symbol") for row in artifacts] != sorted(FROZEN | LOCAL) or
+            any(set(row) != {"symbol", "relative_path", "code_arch", "source_sha256",
+                             "bytes", "cubin_sha256", "entries"} for row in artifacts) or
             any(row.get("relative_path") != f"cubins/{row['symbol']}.cubin" or
                 row.get("code_arch") != "sm_121" for row in artifacts)):
         raise BuildError("source-mode resident AOT symbol closure differs")
+    try:
+        _aot_recipe_contract(recipe, aot["provenance"], contract, input_identity)
+    except BuildError:
+        raise
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+        raise BuildError("source AOT recipe/provenance malformed") from exc
     cubins = [_artifact(p, output) for p in sorted((receipt_path.parent / "cubins").rglob("*.cubin"))]
     if len(cubins) != 27:
         raise BuildError("resident cubin count differs")
     by_relative = {row["path"].removeprefix("native/resident-aot/"): row for row in cubins}
+    expected_sources = {row["symbol"]: row for row in contract["sources"]}
     if any((item.get("relative_path") not in by_relative or
             item.get("bytes") != by_relative[item["relative_path"]]["bytes"] or
-            item.get("cubin_sha256") != by_relative[item["relative_path"]]["sha256"])
+            item.get("cubin_sha256") != by_relative[item["relative_path"]]["sha256"] or
+            item.get("source_sha256") != expected_sources[item["symbol"]]["sha256"])
            for item in artifacts):
         raise BuildError("resident receipt/cubin bytes differ")
+    try:
+        for item in artifacts:
+            cubin = receipt_path.parent / _safe_rel(item["relative_path"])
+            if item.get("entries") != aot_generator.select_entries(
+                    expected_sources[item["symbol"]], aot_generator.elf_kernels(cubin)):
+                raise BuildError("resident AOT entry contract differs")
+    except (ValueError, KeyError, OSError) as exc:
+        raise BuildError("resident AOT ELF/entry contract differs") from exc
     return result, {"receipt": _artifact(receipt_path, output), "artifact_set_id": aot["artifact_set_id"],
                     "cubins": cubins}
 
@@ -675,6 +908,7 @@ def _preflight_local(config: dict) -> tuple[dict, dict]:
                     "toolchain_install_launch": launch_pin, "language_receipt": identities["language_receipt"],
                     "language_launch": identities["language_launch"]}
     return {"source": source, "paths": paths, "image": image, "bounds": bounds,
+            "deb_roots": config["toolchain"]["deb_roots"],
             "observations": observations}, inputs
 
 
@@ -758,11 +992,13 @@ def _local(config: dict, output: Path) -> dict:
     elf = _docker_run(resolved["image"], name_base + "-elf", [(resolved["source"], "/workspace/src", "ro")], pending,
                       [["elf-inventory", ["python3", "-c", _ELF_INVENTORY], 120]],
                       {"PATH": "/usr/local/cuda-13.0/bin:/usr/bin:/bin"}, 180, "4g")
-    artifacts, aot = _output_artifacts(pending)
+    artifacts, aot = _output_artifacts(pending, inputs)
     library_identity = _runtime_closure(pending, artifacts, inputs["toolchain"]["installed_packages"])
+    native_origins = _archive_file_origins(resolved["deb_roots"], pending / "native-consumed-files.json")
     ldd_observation = _artifact(pending / "runtime-ldd-observation.json", pending)
     identity = {"host_id": config["host_id"], "rank": config["rank"], "inputs": inputs,
                 "artifacts": artifacts, "aot": aot, "runtime_libraries": library_identity,
+                "native_file_origins": native_origins,
                 "required_cpu_gates": ["cpu-ctest", "cargo-schema-test", "cargo-health-test"]}
     local_id = canonical_digest(identity, "mirage.v41.nvfp4.local-build.v1")
     receipt = {"schema_version": 1, "kind": "mirage.v41.nvfp4.local-build", "state": "candidate",
@@ -815,7 +1051,7 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
             receipt.get("local_build_id") != canonical_digest(receipt.get("identity"), "mirage.v41.nvfp4.local-build.v1")):
         raise BuildError("local receipt ID differs")
     _strict(receipt["identity"], {"host_id", "rank", "inputs", "artifacts", "aot",
-                                   "runtime_libraries", "required_cpu_gates"}, "local identity")
+                                   "runtime_libraries", "native_file_origins", "required_cpu_gates"}, "local identity")
     if (receipt.get("state") != "candidate" or receipt.get("gpu_evidence") != "not_run" or
             receipt["identity"]["rank"] != row["rank"] or
             receipt["identity"]["host_id"] != row["host_id"]):
@@ -847,16 +1083,55 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
     if manifest["schema_version"] != 1:
         raise BuildError("bundle inventory schema differs")
     bundle = _bundle(root, manifest["files"])
-    actual_artifacts, actual_aot = _output_artifacts(root)
+    actual_artifacts, actual_aot = _output_artifacts(root, receipt["identity"]["inputs"])
     actual_libraries = _runtime_closure(root, actual_artifacts,
                                         receipt["identity"]["inputs"]["toolchain"]["installed_packages"])
+    origin_body = _json(root / "native-consumed-files.json")
+    origin_identity = receipt["identity"]["native_file_origins"]
+    _strict(origin_identity, {"receipt", "files"}, "native file origin identity")
+    if (origin_identity["receipt"] != {"bytes": (root / "native-consumed-files.json").stat().st_size,
+                                      "sha256": _sha(root / "native-consumed-files.json")} or
+            origin_body.get("schema_version") != 1 or
+            not isinstance(origin_body.get("files"), dict) or
+            set(origin_body["files"]) != set(origin_identity["files"])):
+        raise BuildError("native file origin receipt differs")
+    selected_archives = {row["Package"]: {"version": row["Version"], "sha256": row["SHA256"]}
+                         for name in ("cuda-selected-closure.json", "ubuntu-selected-closure.json")
+                         for row in _json(AUTHORITY.parent / name)["records"]}
+    for path, origin_row in origin_identity["files"].items():
+        _strict(origin_row, {"identity", "origins"}, "native file origin")
+        original = origin_body["files"][path]
+        _strict(original, {"bytes", "sha256", "owners"}, "native consumed file")
+        if (not isinstance(origin_row["origins"], list) or not origin_row["origins"] or
+                not path.startswith("/") or not isinstance(original["owners"], list) or
+                origin_row["identity"] != {key: original[key] for key in ("bytes", "sha256")} or
+                any(selected_archives.get(item.get("package")) !=
+                    {"version": item.get("version"), "sha256": item.get("archive_sha256")} or
+                    (original["owners"] and item.get("package") not in original["owners"])
+                    for item in origin_row["origins"])):
+            raise BuildError("native file origin/public archive join differs")
+    for path, library in actual_libraries["libraries"].items():
+        if origin_identity["files"].get(path, {}).get("identity") != {
+                key: library[key] for key in ("bytes", "sha256")}:
+            raise BuildError("runtime library lacks selected public file origin")
+    source_aot = _json(root / "native/resident-aot/artifacts.json")
+    tools = source_aot["recipe"]["tools"]
+    required_native = [tools["nvcc"], tools["host_cxx"],
+                       *tools["toolkit_executables"], *tools["host_helpers"],
+                       *(item for item in source_aot["recipe"]["consumed_headers"]
+                         if item["role"] in ("host_0", "host_1", "toolkit"))]
+    available = {(row["identity"]["bytes"], row["identity"]["sha256"])
+                 for row in origin_identity["files"].values()}
+    if any((item["bytes"], item["sha256"]) not in available for item in required_native):
+        raise BuildError("native compiler/header lacks selected public file origin")
     if (receipt["identity"]["artifacts"] != actual_artifacts or
             receipt["identity"]["aot"] != actual_aot or
             receipt["identity"]["runtime_libraries"] != actual_libraries):
         raise BuildError("local executable/AOT/runtime closure identity differs")
     required = (receipt["identity"]["artifacts"] + receipt["identity"]["aot"]["cubins"] +
                    [receipt["identity"]["aot"]["receipt"], receipt["identity"]["runtime_libraries"]["receipt"]] +
-                   receipt["identity"]["runtime_libraries"]["files"])
+                   receipt["identity"]["runtime_libraries"]["files"] +
+                   [_artifact(root / "native-consumed-files.json", root)])
     required = [{key: record[key] for key in ("path", "bytes", "sha256")} for record in required]
     if manifest["files"] != sorted(required, key=lambda x: x["path"]):
         raise BuildError("local artifact bundle file set differs")
@@ -884,7 +1159,8 @@ def derive_target(base: dict, release_build_id: str) -> dict:
               "code_arch": "sm_121a", "quantization_id": "nvfp4-e2m1-e4m3-group16-w4a4-v1",
               "served_model": "deepseek-v4.1-flash", "block_bytes": 19_910_656,
               "workspace_bytes_per_token": 11_149_568}
-    if any(base[key] != expected for key, expected in pinned.items()):
+    if any(base[key] != expected or (type(expected) is int and type(base[key]) is not int)
+           for key, expected in pinned.items()):
         raise BuildError("target native allow-list differs")
     if (not isinstance(base["build_id"], str) or not HEX.fullmatch(base["build_id"]) or
             any(not isinstance(base[key], list) or len(base[key]) != 2 or
@@ -895,6 +1171,20 @@ def derive_target(base: dict, release_build_id: str) -> dict:
     value["schema_version"] = 2
     value["release_build_id"] = release_build_id
     return value
+
+
+def _join_native_package_inventory(root: Path, inventory: list[dict]) -> None:
+    from mirage.model_package import describe_model_package_files
+    from mirage.errors import MirageError
+    try:
+        declared = describe_model_package_files(root)
+    except (MirageError, OSError, ValueError) as exc:
+        raise BuildError("native portable package/schema verification failed") from exc
+    observed = {row["path"]: {"bytes": row["bytes"], "sha256": row["sha256"]}
+                for row in inventory}
+    for native in declared:
+        if observed.get(native.relative_path) != {"bytes": native.bytes, "sha256": native.sha256}:
+            raise BuildError(f"native package payload identity differs: {native.relative_path}")
 
 
 def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> tuple[dict, dict]:
@@ -922,6 +1212,7 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> 
         layout = load_nvfp4_kernel_layout(root.parent / "kernel-layout.json")
     except (MirageError, OSError, ValueError) as exc:
         raise BuildError("native portable package/schema verification failed") from exc
+    _join_native_package_inventory(root, inventory["files"])
     stage = root.parent
     model = _json(root / "model.index.json")
     plan = _json(root / "plan.json")

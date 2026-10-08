@@ -1,7 +1,9 @@
 """Public local-build and ordered candidate-release CPU contract checks."""
 import hashlib
+import gzip
 import json
 from pathlib import Path
+import struct
 import subprocess
 
 import pytest
@@ -42,26 +44,43 @@ def _target_base():
             "workspace_bytes_per_token": 11_149_568}
 
 
+def _cuda_test_elf(entries):
+    names = b"\0" + b"".join(name.encode() + b"\0" for name in entries)
+    offsets = {}
+    offset = 1
+    for name in entries:
+        offsets[name] = offset
+        offset += len(name.encode()) + 1
+    symbols = b"\0" * 24 + b"".join(struct.pack("<IBBHQQ", offsets[name], 0x12,
+        0x10, 1, 0, 0) for name in entries)
+    strings_at = 64 + 4 * 64
+    symbols_at = strings_at + len(names)
+    code_at = symbols_at + len(symbols)
+    ident = b"\x7fELF\x02\x01\x01\x41\x08" + b"\0" * 7
+    header = struct.pack("<16sHHIQQQIHHHHHH", ident, 2, 190, 1, 0, 0, 64,
+                         0x06007902, 64, 0, 0, 64, 4, 0)
+    section = lambda typ, flags, loc, size, link=0, ent=0: struct.pack(
+        "<IIQQQQIIQQ", 0, typ, flags, 0, loc, size, link, 0, 1, ent)
+    sections = (b"\0" * 64 + section(1, 4, code_at, 1) +
+                section(3, 0, strings_at, len(names)) +
+                section(2, 0, symbols_at, len(symbols), 2, 24))
+    return header + sections + names + symbols + b"\0"
+
+
 def _aot_output(root):
     from runtime.backends.deepseek_v41_ffn.aot import generate
     for name in build.NATIVE_TARGETS:
         _file(root / "native/bin" / name, name.encode())
     _file(root / "target/release/mirage-model-server", b"release-frontend")
     _file(root / "target/debug/mirage-model-server", b"unselected-debug-frontend")
-    rows = []
-    for name in sorted(generate.FROZEN | generate.LOCAL):
-        pin = _file(root / f"native/resident-aot/cubins/{name}.cubin", name.encode())
-        rows.append({"symbol": name, "relative_path": f"cubins/{name}.cubin",
-                     "code_arch": "sm_121", "bytes": pin["bytes"], "cubin_sha256": pin["sha256"]})
-    recipe = {"generator_sha256": build._sha(Path(generate.__file__)),
-              "input_manifest_sha256": build._sha(build.ROOT.parents[2] / "backends/deepseek_v41_ffn/aot/manifest.json"),
-              "wheel_sha256": build._authority()["tilelang_wheel"]["sha256"]}
-    recipe_id = canonical_digest(recipe, "mirage.v41.resident-aot-recipe.v1")
-    receipt = {"schema": generate.SCHEMA, "mode": "public-source",
-               "input_manifest_sha256": recipe["input_manifest_sha256"], "recipe": recipe,
-               "recipe_id": recipe_id, "artifacts": rows,
-               "artifact_set_id": canonical_digest({"recipe_id": recipe_id, "artifacts": rows}, generate.SCHEMA),
-               "validation": {"cpu_build": "passed", "gpu_execution": "not_run"}, "provenance": {}}
+    fixture = Path(__file__).parent / "fixtures/v41_nvfp4_public_aot_receipt.json.gz"
+    receipt = json.loads(gzip.decompress(fixture.read_bytes()))
+    for row in receipt["artifacts"]:
+        entries = list(row["entries"].values())
+        pin = _file(root / f"native/resident-aot/{row['relative_path']}", _cuda_test_elf(entries))
+        row.update(bytes=pin["bytes"], cubin_sha256=pin["sha256"])
+    receipt["artifact_set_id"] = canonical_digest(
+        {"recipe_id": receipt["recipe_id"], "artifacts": receipt["artifacts"]}, generate.SCHEMA)
     _json_file(root / "native/resident-aot/artifacts.json", receipt)
     return build._output_artifacts(root)
 
@@ -102,16 +121,41 @@ def _local_fixture(tmp_path, rank):
     expected = {row["Package"]: row["Version"] for name in
                 ("cuda-selected-closure.json", "ubuntu-selected-closure.json")
                 for row in build._json(build.AUTHORITY.parent / name)["records"]}
+    libc = next(row for row in build._json(build.AUTHORITY.parent / "ubuntu-selected-closure.json")["records"]
+                if row["Package"] == "libc6")
+    origin = {path: {"identity": {key: row[key] for key in ("bytes", "sha256")},
+                     "origins": [{"package": "libc6", "version": libc["Version"],
+                                  "archive_sha256": libc["SHA256"]}]}
+              for path, row in libraries["libraries"].items()}
+    source_aot = build._json(root / "native/resident-aot/artifacts.json")
+    tools = source_aot["recipe"]["tools"]
+    needed = [tools["nvcc"], tools["host_cxx"], *tools["toolkit_executables"],
+              *tools["host_helpers"], *(row for row in source_aot["recipe"]["consumed_headers"]
+                                           if row["role"] in ("host_0", "host_1", "toolkit"))]
+    for index, item in enumerate(needed):
+        origin[f"/usr/fixture-native/{index}"] = {
+            "identity": {key: item[key] for key in ("bytes", "sha256")},
+            "origins": [{"package": "libc6", "version": libc["Version"],
+                         "archive_sha256": libc["SHA256"]}]}
+    native_files = {path: {**row["identity"], "owners": ["libc6"]} for path, row in origin.items()}
+    native_pin = _json_file(root / "native-consumed-files.json",
+                            {"schema_version": 1, "files": native_files})
     identity = {"host_id": f"host{rank}", "rank": rank,
                 "inputs": {"source": {"revision": "source-revision", "tree_id": "a" * 64},
                            "authority_index_sha256": build._sha(build.AUTHORITY),
                            "toolchain": {"base_image_id": build._json(build.AUTHORITY.parent / "cuda-base-image-authority.json")["config_digest"],
                                          "image_id": "sha256:" + "a" * 64,
-                                         "dpkg_inventory_sha256": "b" * 64,
+                                         "dpkg_inventory_sha256": build._json(
+                                             root / "native/resident-aot/artifacts.json")
+                                             ["provenance"]["toolchain"]["observed_dpkg_inventory_sha256"],
                                          "selected_package_count": 156, "selected_packages": expected,
                                          "installed_packages": expected},
-                           "dependencies": {"wheel": "pin"}, "language": {"rust_tree_id": "c" * 64}},
+                           "dependencies": {"wheel": "pin", "provenance": {
+                               "sha256": build._json(root / "native/resident-aot/artifacts.json")
+                               ["recipe"]["toolchain_provenance_sha256"]}},
+                           "language": {"rust_tree_id": "c" * 64}},
                 "artifacts": artifacts, "aot": aot, "runtime_libraries": libraries,
+                "native_file_origins": {"receipt": native_pin, "files": origin},
                 "required_cpu_gates": ["cpu-ctest", "cargo-schema-test", "cargo-health-test"]}
     receipt = {"schema_version": 1, "kind": "mirage.v41.nvfp4.local-build", "state": "candidate",
                "local_build_id": canonical_digest(identity, "mirage.v41.nvfp4.local-build.v1"),
@@ -120,7 +164,8 @@ def _local_fixture(tmp_path, rank):
                "runtime_prerequisite": "host-injected libcuda/driver required at deployment"}
     receipt_path = tmp_path / f"local{rank}.json"
     _json_file(receipt_path, receipt)
-    records = artifacts + aot["cubins"] + [aot["receipt"], libraries["receipt"]] + libraries["files"]
+    records = (artifacts + aot["cubins"] + [aot["receipt"], libraries["receipt"]] +
+               libraries["files"] + [build._artifact(root / "native-consumed-files.json", root)])
     records = [{key: row[key] for key in ("path", "bytes", "sha256")} for row in records]
     inventory_path = tmp_path / f"bundle{rank}.json"
     _json_file(inventory_path, {"schema_version": 1, "files": sorted(records, key=lambda x: x["path"])})
@@ -332,7 +377,7 @@ def test_build_local_fake_atomic_publication_and_phase_inventory(tmp_path, monke
     monkeypatch.setattr(build, "_preflight_local", lambda _: (
         {"source": source, "paths": paths, "image": "sha256:" + "a" * 64,
          "bounds": {"native_outer_seconds": 1800, "rust_outer_seconds": 1800},
-         "observations": {}},
+         "observations": {}, "deb_roots": {}},
         {"source": "pinned", "toolchain": {"installed_packages": {"libc6": "2.39"}}}))
     calls = []
     def fake_docker(image, name, mounts, output, phases, env, timeout, memory):
@@ -340,6 +385,7 @@ def test_build_local_fake_atomic_publication_and_phase_inventory(tmp_path, monke
         assert not (tmp_path / "out/local-build.json").exists()
         if name.endswith("-elf"):
             _library_output(output, [{"name": "serve"}])
+            _json_file(output / "native-consumed-files.json", {"schema_version": 1, "files": {}})
         for phase, _, _ in phases:
             if phase == "cpu-ctest":
                 (output / (phase + ".stdout")).write_text("100% tests passed, 0 tests failed out of 3")
@@ -347,7 +393,7 @@ def test_build_local_fake_atomic_publication_and_phase_inventory(tmp_path, monke
                 (output / (phase + ".stdout")).write_text("test result: ok. 1 passed; 0 failed; 0 ignored")
         return {"outer_exit_code": 0, "phases": [{"argv": argv, "exit_code": 0, "timeout": False}
                                                   for _, argv, _ in phases]}
-    def fake_artifacts(output):
+    def fake_artifacts(output, inputs):
         binary = _file(output / "native/serve", b"exe")
         aot = _file(output / "native/resident-aot/artifacts.json", b"aot")
         return ([{"name": "serve", "path": "native/serve", **binary}],
@@ -355,6 +401,8 @@ def test_build_local_fake_atomic_publication_and_phase_inventory(tmp_path, monke
                  "artifact_set_id": "b" * 64, "cubins": []})
     monkeypatch.setattr(build, "_docker_run", fake_docker)
     monkeypatch.setattr(build, "_output_artifacts", fake_artifacts)
+    monkeypatch.setattr(build, "_archive_file_origins", lambda roots, path: {
+        "receipt": {"bytes": path.stat().st_size, "sha256": build._sha(path)}, "files": {}})
     result = build._local({"host_id": "host0", "rank": 0}, tmp_path / "out")
     assert result["local_build_id"] == canonical_digest(result["identity"], "mirage.v41.nvfp4.local-build.v1")
     assert (tmp_path / "out/local-build.json").is_file()
@@ -421,6 +469,35 @@ def test_build_output_inventory_selects_release_cargo_and_aot_identity(tmp_path)
         build._output_artifacts(tmp_path)
 
 
+@pytest.mark.parametrize("mutation", ["missing-tools", "missing-header", "wrong-toolchain-pin",
+                                      "changed-entry", "non-elf"])
+def test_release_rechecks_source_aot_recipe_entry_and_elf_after_resealing(tmp_path, mutation):
+    root = tmp_path / "candidate"
+    _aot_output(root)
+    receipt_path = root / "native/resident-aot/artifacts.json"
+    receipt = build._json(receipt_path)
+    if mutation == "missing-tools":
+        del receipt["recipe"]["tools"]
+        receipt["recipe_id"] = canonical_digest(receipt["recipe"], "mirage.v41.resident-aot-recipe.v1")
+    elif mutation == "missing-header":
+        receipt["recipe"]["headers"].pop()
+        receipt["recipe_id"] = canonical_digest(receipt["recipe"], "mirage.v41.resident-aot-recipe.v1")
+    elif mutation == "wrong-toolchain-pin":
+        receipt["provenance"]["toolchain"]["inputs"][0]["sha256"] = "0" * 64
+    elif mutation == "changed-entry":
+        receipt["artifacts"][0]["entries"] = {"invented": "invented"}
+    else:
+        record = receipt["artifacts"][0]
+        changed = _file(root / "native/resident-aot" / record["relative_path"], b"not a CUDA ELF")
+        record.update(bytes=changed["bytes"], cubin_sha256=changed["sha256"])
+    receipt["artifact_set_id"] = canonical_digest(
+        {"recipe_id": receipt["recipe_id"], "artifacts": receipt["artifacts"]},
+        receipt["schema"])
+    _json_file(receipt_path, receipt)
+    with pytest.raises(BuildError, match="AOT"):
+        build._output_artifacts(root)
+
+
 def test_build_real_preflight_rejects_false_base_receipt(tmp_path):
     """Exercise the real preflight through source/export/manifest admission."""
     import io
@@ -479,6 +556,28 @@ def test_build_live_image_versions_reject_unlisted_package(monkeypatch, tmp_path
         build._installed_image(image, base_id, inventory, {"libc6": "2.39-0ubuntu8.9"})
 
 
+def test_build_consumed_image_file_must_match_selected_archive_bytes(monkeypatch, tmp_path):
+    package = tmp_path / "package"
+    _file(package / "usr/bin/native-compiler", b"official-compiler")
+    _file(package / "DEBIAN/control",
+          b"Package: test-native\nVersion: 1.0\nArchitecture: all\nMaintainer: Test <test@example.org>\nDescription: Native fixture\n")
+    archive = tmp_path / "test-native.deb"
+    subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(package), str(archive)],
+                   capture_output=True, check=True, timeout=30)
+    monkeypatch.setattr(build, "_selected_deb_records", lambda roots: {
+        "test-native": {"version": "1.0", "archive": archive, "sha256": build._sha(archive)}})
+    receipt = tmp_path / "consumed.json"
+    official = _file(tmp_path / "official", b"official-compiler")
+    body = {"schema_version": 1, "files": {"/usr/bin/native-compiler": {
+        **official, "owners": ["test-native"]}}}
+    _json_file(receipt, body)
+    assert build._archive_file_origins({}, receipt)["files"]["/usr/bin/native-compiler"]["origins"][0]["package"] == "test-native"
+    body["files"]["/usr/bin/native-compiler"]["sha256"] = hashlib.sha256(b"modified-compiler").hexdigest()
+    _json_file(receipt, body)
+    with pytest.raises(BuildError, match="differs from selected public packages"):
+        build._archive_file_origins({}, receipt)
+
+
 def test_release_incomplete_target_cannot_publish(tmp_path, monkeypatch):
     config = _pair_fixture(tmp_path, monkeypatch)
     indices = [_desc(Path(item["root"]) / "model.index.json") for item in config["packages"]]
@@ -497,6 +596,19 @@ def test_release_incomplete_target_cannot_publish(tmp_path, monkeypatch):
         build_nvfp4_release(config, tmp_path / "invalid-completion")
     assert not (tmp_path / "invalid-completion").exists()
     assert (tmp_path / ".invalid-completion.pending/release.json").is_file()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("schema_version", True), ("schema_version", 1.0),
+    ("block_bytes", 19_910_656.0), ("block_bytes", True),
+    ("workspace_bytes_per_token", 11_149_568.0),
+    ("workspace_bytes_per_token", True),
+])
+def test_release_target_native_integer_fields_are_exact(field, value):
+    base = _target_base()
+    base[field] = value
+    with pytest.raises(BuildError, match="allow-list"):
+        derive_target(base, "f" * 64)
 
 
 def test_build_language_preparation_rejects_unpinned_rust_archive(tmp_path):
@@ -530,6 +642,9 @@ def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch):
         checked.append((root, payload_hashes))
         return SimpleNamespace(package_sha256=build._sha(root / "model.index.json"))
     monkeypatch.setattr(model_package, "verify_model_package", native_validator)
+    monkeypatch.setattr(model_package, "describe_model_package_files", lambda root: tuple(
+        SimpleNamespace(relative_path=row["path"], bytes=row["bytes"], sha256=row["sha256"])
+        for row in build._json(tmp_path / "model-inventory.json")["files"]))
     stage = tmp_path / "stage0"
     model = stage / "model"
     source_layout = "b" * 64
@@ -603,6 +718,27 @@ def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch):
     _json_file(bad_source, {**source_doc, "revision": "wrong"})
     with pytest.raises(BuildError, match="producer"):
         build._package_mapping(item, 0, common, bad_source)
+
+
+def test_release_native_pack_inventory_must_match_native_declared_hash(tmp_path):
+    from test_model_package import _build_package
+    from mirage.model_package import describe_model_package_files, verify_model_package
+    from runtime.experiments.deepseek_v41.nvfp4.inventory import inventory_tree
+    root = tmp_path / "model"
+    _build_package(root)
+    assert verify_model_package(root, payload_hashes=False)
+    original = inventory_tree(root)["files"]
+    build._join_native_package_inventory(root, original)
+    pack = next(row for row in describe_model_package_files(root) if row.role == "resident-pack")
+    payload = root / pack.relative_path
+    data = bytearray(payload.read_bytes())
+    data[0] ^= 1
+    payload.write_bytes(data)
+    changed = inventory_tree(root)["files"]
+    verify_tree(root, changed)
+    assert verify_model_package(root, payload_hashes=False)
+    with pytest.raises(BuildError, match="payload identity"):
+        build._join_native_package_inventory(root, changed)
 
 
 def test_build_public_language_helper_uses_fixed_inner_rust_prefix(tmp_path, monkeypatch):
