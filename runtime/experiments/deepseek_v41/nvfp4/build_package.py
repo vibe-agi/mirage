@@ -1,4 +1,7 @@
-"""Compile and atomically publish one complete DeepSeek NVFP4 rank package."""
+"""Compile and publish an expert-only DeepSeek NVFP4 rank package.
+
+Use stage.py to compile resident tensors and assemble a complete native stage.
+"""
 from __future__ import annotations
 
 import argparse
@@ -205,11 +208,14 @@ def _validate_rank_plan(plan: dict[str, object], rank: int,
                 raise MirageError("physical manifest owner mapping differs from the audited rank policy")
 
 
-def build_package(source: Path, layout: Path, rank: int, output: Path) -> dict[str, object]:
+def build_package(source: Path, layout: Path, rank: int, output: Path, *,
+                  physical_manifest: Path | None = None,
+                  rank_plan: Path | None = None) -> dict[str, object]:
     if type(rank) is not int or rank not in (0, 1): raise MirageError("rank must be 0 or 1")
     loaded = load_nvfp4_kernel_layout(layout); source = source.expanduser().resolve(); output = output.expanduser().resolve()
     receipt, _ = _validate_source(source)
-    physical_path, plan_path = source / "physical-manifest.json", source / "rank-plan.json"
+    physical_path = physical_manifest if physical_manifest is not None else source / "physical-manifest.json"
+    plan_path = rank_plan if rank_plan is not None else source / "rank-plan.json"
     physical, plan = load_physical_manifest(physical_path), _json(plan_path, "rank plan")
     if (physical.model_id != MODEL_ID or physical.revision != REVISION or
             physical.layout_sha256 != SOURCE_NORMALIZED_LAYOUT_SHA256 or
@@ -329,7 +335,11 @@ def build_package(source: Path, layout: Path, rank: int, output: Path) -> dict[s
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__); parser.add_argument("--source", type=Path, required=True); parser.add_argument("--layout", type=Path, required=True); parser.add_argument("--rank", type=int, choices=(0, 1), required=True); parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args(); print(json.dumps(build_package(args.source, args.layout, args.rank, args.output), sort_keys=True, indent=2))
+    parser.add_argument("--physical-manifest", type=Path)
+    parser.add_argument("--rank-plan", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(build_package(args.source, args.layout, args.rank, args.output,
+        physical_manifest=args.physical_manifest, rank_plan=args.rank_plan), sort_keys=True, indent=2))
 
 
 if __name__ == "__main__": main()

@@ -331,9 +331,28 @@ def _publish_immutable(output, build):
         shutil.rmtree(candidate,ignore_errors=True); raise
 
 
+def _rank_mem_totals(mem_total_bytes, rank_mem_total_bytes):
+    """Select explicit host observations without equating distinct rank totals."""
+    if rank_mem_total_bytes is not None:
+        if mem_total_bytes is not None:
+            raise MirageError('single and per-rank MemTotal arguments are ambiguous')
+        if (not isinstance(rank_mem_total_bytes, dict) or
+                set(rank_mem_total_bytes) != {0,1} or
+                any(type(rank) is not int for rank in rank_mem_total_bytes) or
+                any(type(total) is not int or total <= 0 for total in rank_mem_total_bytes.values())):
+            raise MirageError('per-rank MemTotal requires positive integer observations for both ranks 0 and 1')
+        return dict(rank_mem_total_bytes)
+    total = read_mem_total() if mem_total_bytes is None else mem_total_bytes
+    if type(total) is not int or total <= 0:
+        raise MirageError('MemTotal must be a positive integer')
+    return {0:total,1:total}
+
+
 def publish_nvfp4_profiles(stage: Path, patch: Path, *, rank: int, resident_states: int,
-                           output: Path, mem_total_bytes: int | None = None) -> dict:
+                           output: Path, mem_total_bytes: int | None = None,
+                           rank_mem_total_bytes: dict[int, int] | None = None) -> dict:
     """Publish both rank overlays, budgets and hashes into a new directory atomically."""
+    totals = _rank_mem_totals(mem_total_bytes, rank_mem_total_bytes)
     output = Path(output).expanduser().absolute()
     if output.exists() or output.is_symlink():
         raise MirageError('NVFP4 refuses to overwrite an existing output')
@@ -348,13 +367,12 @@ def publish_nvfp4_profiles(stage: Path, patch: Path, *, rank: int, resident_stat
         raise MirageError('NVFP4 resident states must be 1 through 8')
     if output.resolve().is_relative_to(stage) or stage.is_relative_to(output.resolve()):
         raise MirageError('NVFP4 output aliases original input')
-    total = read_mem_total() if mem_total_bytes is None else mem_total_bytes
     manifest = make_nvfp4_overlay_manifest(ranks,Path(patch))
     definitions, layouts = {}, {}
     for i in (0,1):
         layouts[i] = load_nvfp4_kernel_layout(ranks[i]/'kernel-layout.json')
         base_profile = prepare_nvfp4_profile(ranks[i], rank=i, resident_states=resident_states,
-                                             mem_total_bytes=total,layout=layouts[i])
+                                             mem_total_bytes=totals[i],layout=layouts[i])
         definition = inspect_nvfp4_native_overlay(ranks[i],Path(patch),manifest,i)
         local = dict(definition.local_metadata, activation=base_profile['activation'],
                      memory_budget=base_profile['memory_budget'])
@@ -379,16 +397,17 @@ def publish_nvfp4_profiles(stage: Path, patch: Path, *, rank: int, resident_stat
             root_sha = _pin(target/'model/model.index.json').sha256
             bind_model_package(target/'model',target/'binding.json',expected_model_index_sha256=root_sha)
             profile = prepare_nvfp4_profile(target,rank=i,resident_states=resident_states,
-                mem_total_bytes=total,layout=layouts[i])
+                mem_total_bytes=totals[i],layout=layouts[i])
             _put(target/'nvfp4-profile.json',profile)
             validate_nvfp4_profile(target,profile,layout=layouts[i])
-            profiles[str(i)] = {'profile_sha256':profile['profile_sha256'],
+            profiles[str(i)] = {'mem_total_bytes':totals[i], 'profile_sha256':profile['profile_sha256'],
                 'activation_sha256':profile['activation_sha256'],
                 'memory_budget_sha256':profile['memory_budget_sha256'],
                 'deployment_sha256':profile['deployment_sha256']}
         receipt = {'schema_version':1,'kind':'deepseek-v41-nvfp4-paired-publication',
             'selected_rank':rank,'resident_states':resident_states,
             'positions':[POSITIONS]*resident_states,'ranks':profiles,
+            'rank_mem_total_bytes':{str(i):totals[i] for i in (0,1)},
             'required_free_disk_bytes':required,'model_executed':False}
         receipt['deployment_sha256'] = _digest(receipt)
         _put(candidate/'publication.json',receipt)
@@ -404,10 +423,15 @@ def main():
     parser.add_argument('--resident-states',type=int,choices=range(1,9),required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--mem-total-bytes',type=int)
+    parser.add_argument('--rank0-mem-total-bytes',type=int)
+    parser.add_argument('--rank1-mem-total-bytes',type=int)
     args = parser.parse_args()
     try:
+        observed = {rank:total for rank,total in enumerate((args.rank0_mem_total_bytes,args.rank1_mem_total_bytes))
+                    if total is not None}
         result = publish_nvfp4_profiles(args.stage,args.patch,rank=args.rank,
-            resident_states=args.resident_states,output=args.output,mem_total_bytes=args.mem_total_bytes)
+            resident_states=args.resident_states,output=args.output,mem_total_bytes=args.mem_total_bytes,
+            rank_mem_total_bytes=observed if observed else None)
     except MirageError as exc:
         parser.exit(1,f'{exc}\n')
     print(json.dumps(result,sort_keys=True,indent=2))
