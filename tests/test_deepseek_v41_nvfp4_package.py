@@ -25,7 +25,8 @@ from mirage.physical import ExpertBlock, PhysicalManifest, ShardSummary
 from mirage.source_reader import SourceTensorReader
 
 
-LAYOUT = next(Path('.superpowers/sdd/2026-10-07-v41-nvfp4/probe-evidence/head').glob('*/kernel-layout.json'))
+# Synthetic CPU fixture for normalized layout admission and packing; no GPU attestation.
+LAYOUT = Path(__file__).resolve().parent / 'fixtures/model_metadata/deepseek-v41-nvfp4-source/kernel-layout.synthetic.json'
 
 def _layout_file(directory: str) -> Path:
     value = json.loads(LAYOUT.read_bytes())
@@ -268,11 +269,10 @@ class Nvfp4PackageContractTest(unittest.TestCase):
             with self.assertRaises(MirageError):
                 build_package(root, _layout_file(directory), 0, output)
             self.assertFalse(output.exists())
-            authority = Path(".superpowers/sdd/2026-10-07-v41-nvfp4/source-metadata/receipt.json")
-            expected = json.loads(authority.read_bytes())["files"]["config.json"]
+            from runtime.experiments.deepseek_v41.nvfp4.acquire import _authoritative_files, _verify_pinned_file
+            expected = _authoritative_files()["config.json"]
             config = root / "config.json"
             config.write_bytes(b"partial")
-            from runtime.experiments.deepseek_v41.nvfp4.acquire import _verify_pinned_file
             with self.assertRaises(MirageError):
                 _verify_pinned_file(config, "config.json", expected)
             self.assertFalse(output.exists())

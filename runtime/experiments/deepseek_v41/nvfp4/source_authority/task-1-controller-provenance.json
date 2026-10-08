@@ -1,0 +1,7 @@
+{
+  "passed": true,
+  "exact_headers": 48,
+  "index_sha256": "050c4552828f5a7160823fab529d0fa7a8c02651d1e8c9d85eed20017357faa0",
+  "controller_source_receipt_sha256": "5917ac641a9a36e464b385e29ee862739468b30a189bb95781eddc2b9d87f0ab",
+  "weight_payload_verified": false
+}

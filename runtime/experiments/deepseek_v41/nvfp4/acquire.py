@@ -19,8 +19,8 @@ SHARD_COUNT = 48
 
 # These are the immutable Task 1 authority identities.  The gate is allowed to
 # travel with a source staging directory, but it is not allowed to define its
-# own authority: every value below is re-read from the checked-in controller
-# receipt/tree and compared with these pins before a download starts.
+# own authority: every value below is re-read from the public source_authority
+# controller receipt/tree and compared with these pins before a download starts.
 CONTROLLER_PROVENANCE_SHA256 = "f0ae0a4369fb0c34cc7b0d6b3611b93046b1ad7482683ad7c30f0c77a2548f52"
 SOURCE_TREE_SHA256 = "16d2224dbac7ac078d29d1afe501597e80aa5939437afb8a6cd9b48514b0892d"
 SOURCE_METADATA_SHA256 = "5917ac641a9a36e464b385e29ee862739468b30a189bb95781eddc2b9d87f0ab"
@@ -36,7 +36,7 @@ _CONTROLLER_FIELDS = {
 
 
 def _authority_root() -> Path:
-    return Path(__file__).resolve().parents[4] / ".superpowers/sdd/2026-10-07-v41-nvfp4"
+    return Path(__file__).resolve().parent / "source_authority"
 
 
 def _read_authority() -> tuple[dict[str, object], bytes, bytes, bytes]:
