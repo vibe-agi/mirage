@@ -72,7 +72,7 @@ target_include_directories(mirage_deepseek_v41_target_contract_test PRIVATE
 target_link_libraries(mirage_deepseek_v41_target_contract_test PRIVATE
   mirage_deepseek_v41_owner_executor)
 target_compile_options(mirage_deepseek_v41_target_contract_test PRIVATE
-  -Wall -Wextra -Wpedantic -Werror)
+  -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
 add_test(NAME mirage_deepseek_v41_target_contract_test
   COMMAND mirage_deepseek_v41_target_contract_test)
 
