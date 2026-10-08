@@ -115,3 +115,25 @@ Self-review read both diffs against Phase A, checked pair/expert/local offsets a
 ### Remaining required evidence
 
 Controller must build/run the candidate on both Sparks, retain all comparison failures, compare identical fixture/settings against the actual baseline, and keep caller-event/wall scopes separate. The changed native projection TU also warrants the existing NVFP4 projection gate; scalar-template and prefill-TU changes warrant the existing affected legacy checks. An independent review remains required. Any mismatch fails the candidate; no reference/golden should be adjusted to accept it. Same-operation synthetic results cannot establish a whole-model improvement or replace Task 9.
+
+## Fix round 1 — legal packed W2 alignment (2026-10-08)
+
+Status: **DONE_WITH_CONCERNS** pending controller amended CUDA build/equality/timing and independent review. Candidate `262b51c` is rejected: both actual default GPU gates aborted before benchmark timing (exit `-6`, no guard stop). Read `task-4b-candidate-v1-gpu-{spark-2a59,spark-33bb}.log`; retained TMA diagnostics show packed W2 weight/scale pointers ending in `008` and `Error: Failed to initialize the TMA descriptor 1`. The 6,635,528-byte projection span is 8 mod 16. Existing M<=16 used 4-byte native atom loads, while newly used larger collectives require 16-byte base alignment. This concrete projection/package interaction was missed in the first implementation's source self-review; no failed result is discarded or treated as accepted performance evidence.
+
+Fix commit: `8d34457 fix: tile packed NVFP4 operands without TMA alignment`.
+
+### Amendment
+
+Only `cuda/nvfp4_projection.cu` and `tests/v41_nvfp4_ffn_test.cu` changed. Packed package layout, scales, workspace, request allocations, expert dispatch/fences and complete benchmark block remain unchanged.
+
+Extended the existing native `small_mma` to a 2D grid of independent <=16-row tiles. The batch row is `blockIdx.y*16+group`: A loads, activation-scale coordinates (including 32/128-row layout boundaries), output stores and row-tail predicates all use that actual batch row. Each tile still performs exactly the admitted ascending K64 `Atom::fma` traversal, original weight/scale loads, final scale multiply and BF16 rounding. The old <=16-row case uses y=0; normalizing its new row coordinate to `group` reproduces the original complete atom body exactly.
+
+For M>16, operands whose weight **or** block-scale base lacks 16-byte alignment use this native non-TMA tiled atom. The legal packed W2 is 8 mod 16 and therefore retains valid 4-byte reads. Aligned large W1/W3 still use the existing collective. Quantization still runs once for the actual batch and writes actual row-specific scale coordinates into the existing scratch layout. No weight copy, repacking, layout migration, extra workspace or hot-path allocation was introduced.
+
+### Covering tests and evidence
+
+The existing actual packed routed tests already provide real device RED: both hosts rejected the unamended candidate while attempting W2. A new focused projection fixture explicitly compares four operand views with identical bytes/scales: aligned, weight-only at +8, scale-only at +8, and both at +8. Every BF16 result at M1/16/17/128/512 must match an independent per-row M1 reference, with distinct activation rows, differing group/column weight scales, contiguous and reversed gathered inputs, and repeated scratch/output use. M512 spans all activation-scale row tiles; M17 exercises a partial tile. NaN/Inf in the last row of a packed M17 view must poison all projected outputs before admission. Existing actual packed W2 routed/reference and ring tests remain unchanged, as does the before/after benchmark fixture.
+
+Local `git diff --check` passed. An inline `python3 - <<'PY'` exact source-comparison audit against `git show 262b51c:<path>` passed: the normalized y=0 native atom body is identical; quantization and projection workspace construction are identical; the entire Phase A benchmark block is identical (SHA256 `2385135689a8cd51942f7e2f7a95eda98e2668ad5bacdf1eb1a24eb7cb400544`). Self-review checked actual A/scale/output row coordinates, tail zero predicates, unchanged B scale coordinates/K64 order, the weight-or-scale alignment dispatch condition, and no-copy/no-allocation constraints. No additional issue found.
+
+No local CUDA compilation/device test or amended timing was run: nvcc/GPU remain unavailable. Unrelated CPU NVFP4 tests were not rerun. Controller must run the amended real build/default/projection/legacy checks and unchanged six-case benchmark on both hosts, retaining the failed original receipts and all new outputs. Native tiling should reduce repeated M1 launches for packed W2, but its numerical equality and measured performance are pending; no improvement is claimed and Task 4b remains incomplete until those checks and independent review pass.
