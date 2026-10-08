@@ -1,0 +1,177 @@
+{
+  "alignment": 4096,
+  "allocation_on_launch": false,
+  "code_arch": "sm_121a",
+  "cutlass_revision": "0b55a2f691d69981583568fd9eb69687b1f0de8a",
+  "hardware_compute_capability": "12.1",
+  "layout_hash_version": 2,
+  "layout_id": "mirage.nvfp4.cutlass.sm121.v1",
+  "layout_sha256": "bda0ff3b1135aed6046f451276b08aac96165ee48931886bee7fba2df74548e6",
+  "m_padding": 128,
+  "mma_tile": [
+    128,
+    128,
+    128
+  ],
+  "scale_offset": "(row/128)*(K/64)*512+(group/4)*512+(row%32)*16+((row%128)/32)*4+group%4",
+  "scale_padding_groups": 4,
+  "scale_padding_rows": 128,
+  "schema_version": 1,
+  "scratch_bytes": 11149568,
+  "slot_bytes": 19910656,
+  "small_rows_max": 16,
+  "views": {
+    "w1": {
+      "block_scale": {
+        "bytes": 737280,
+        "dtype": "U8",
+        "offset": 5898240,
+        "shape": [
+          2304,
+          320
+        ],
+        "strides": [
+          320,
+          1
+        ]
+      },
+      "input_scale": {
+        "bytes": 4,
+        "dtype": "F32",
+        "offset": 6635524,
+        "shape": [
+          1
+        ],
+        "strides": [
+          1
+        ]
+      },
+      "weight": {
+        "bytes": 5898240,
+        "dtype": "NVFP4_PACKED",
+        "offset": 0,
+        "shape": [
+          2304,
+          5120
+        ],
+        "strides": [
+          5120,
+          1
+        ]
+      },
+      "weight_scale_2": {
+        "bytes": 4,
+        "dtype": "F32",
+        "offset": 6635520,
+        "shape": [
+          1
+        ],
+        "strides": [
+          1
+        ]
+      }
+    },
+    "w2": {
+      "block_scale": {
+        "bytes": 737280,
+        "dtype": "U8",
+        "offset": 5898240,
+        "shape": [
+          5120,
+          144
+        ],
+        "strides": [
+          144,
+          1
+        ]
+      },
+      "input_scale": {
+        "bytes": 4,
+        "dtype": "F32",
+        "offset": 6635524,
+        "shape": [
+          1
+        ],
+        "strides": [
+          1
+        ]
+      },
+      "weight": {
+        "bytes": 5898240,
+        "dtype": "NVFP4_PACKED",
+        "offset": 0,
+        "shape": [
+          5120,
+          1152
+        ],
+        "strides": [
+          1152,
+          1
+        ]
+      },
+      "weight_scale_2": {
+        "bytes": 4,
+        "dtype": "F32",
+        "offset": 6635520,
+        "shape": [
+          1
+        ],
+        "strides": [
+          1
+        ]
+      }
+    },
+    "w3": {
+      "block_scale": {
+        "bytes": 737280,
+        "dtype": "U8",
+        "offset": 5898240,
+        "shape": [
+          2304,
+          320
+        ],
+        "strides": [
+          320,
+          1
+        ]
+      },
+      "input_scale": {
+        "bytes": 4,
+        "dtype": "F32",
+        "offset": 6635524,
+        "shape": [
+          1
+        ],
+        "strides": [
+          1
+        ]
+      },
+      "weight": {
+        "bytes": 5898240,
+        "dtype": "NVFP4_PACKED",
+        "offset": 0,
+        "shape": [
+          2304,
+          5120
+        ],
+        "strides": [
+          5120,
+          1
+        ]
+      },
+      "weight_scale_2": {
+        "bytes": 4,
+        "dtype": "F32",
+        "offset": 6635520,
+        "shape": [
+          1
+        ],
+        "strides": [
+          1
+        ]
+      }
+    }
+  },
+  "weight_repack_on_launch": false,
+  "workspace_alignment": 256
+}

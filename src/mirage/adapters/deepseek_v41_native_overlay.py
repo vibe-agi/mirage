@@ -12,6 +12,7 @@ import json
 import math
 import os
 import stat
+import shutil
 import struct
 import tempfile
 from collections import Counter
@@ -19,6 +20,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from mirage.adapters.deepseek_v41_nvfp4 import MODEL_ID as NVFP4_MODEL, REVISION as NVFP4_REVISION
 from mirage.adapters.deepseek_v41_resident import DeepseekV41ResidentCompiler
 from mirage.errors import MirageError
 from mirage.inspection import DTypeSummary, ModelInspection, TensorCategorySummary, TensorRecord
@@ -38,6 +40,19 @@ PATCH_NAME = "wo_b_l10_35.safetensors"
 PATCH_SHA256 = "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5"
 _NATIVE_DTYPES = {"int32": "I32", "int64": "I64", "fp32": "F32", "bf16": "BF16", "fp8_e4m3": "F8_E4M3", "uint8": "U8"}
 _CHUNK = 8 * 1024**2
+
+
+@dataclass(frozen=True)
+class _SourceContract:
+    model_id: str
+    revision: str
+    nvfp4: bool = False
+
+
+_LEGACY_SOURCE = _SourceContract(BASE_MODEL, BASE_REVISION)
+_NVFP4_SOURCE = _SourceContract(NVFP4_MODEL, NVFP4_REVISION, True)
+_NVFP4_FILES = ("config.json", "hf_quant_config.json", "model.safetensors.index.json",
+                "kernel-layout.json", "package-identity.json")
 
 
 @dataclass(frozen=True)
@@ -89,6 +104,7 @@ class OverlayDefinition:
     input_pins: tuple[_InputPin, ...]
     local_metadata: dict
     base_metadata: dict
+    source_contract: _SourceContract = _LEGACY_SOURCE
 
 
 def _require(condition, message):
@@ -209,11 +225,11 @@ def _patch_inventory(patch, closure):
             "header_sha256": hashlib.sha256(raw).hexdigest(), "tensors": tensors}, pin
 
 
-def _base_metadata(stage, rank, closure):
+def _base_metadata(stage, rank, closure, *, source_contract=_LEGACY_SOURCE):
     package = stage / 'model'
     root = _json(package / 'model.index.json')
     identity = root['identity']
-    _require(identity['model_id'] == BASE_MODEL and identity['revision'] == BASE_REVISION,
+    _require(identity['model_id'] == source_contract.model_id and identity['revision'] == source_contract.revision,
              "base is not the pinned official model")
     _require(identity['graph_variant'].endswith(f'tp2-rank{rank}'), "wrong rank graph")
     documents = {'model/model.index.json': root}
@@ -264,7 +280,60 @@ def _base_metadata(stage, rank, closure):
     for key in ('model_id', 'revision', 'source_layout_sha256'):
         _require(expert[key] == identity[key], "base Expert identity differs")
     verify_model_package(package, payload_hashes=False)
+    if source_contract.nvfp4:
+        documents.update(_nvfp4_base_provenance(stage, rank, documents))
     return documents
+
+
+def _nvfp4_base_provenance(stage, rank, documents):
+    """Explicit NVIDIA source/ABI extension, independent of legacy admission."""
+    from mirage.adapters import deepseek_v41_nvfp4 as source
+    from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout, KERNEL_ID, QUANTIZATION_ID
+    pins = {
+        "config.json": "6f53b8f185a587f8e4b9ebd859c158ba92459cc119d11243e0c8291a02a0e265",
+        "hf_quant_config.json": "332cc3241d36aa7b1facb166638237a2e0a8075b92c5f60d4578cf178c103947",
+        "model.safetensors.index.json": source.ORIGINAL_INDEX_SHA256,
+    }
+    for name, digest in pins.items():
+        _pin(stage / name, digest)
+    config, quant = _json(stage / "config.json"), _json(stage / "hf_quant_config.json")
+    _require(_canonical_sha256(config) == source.CONFIG_CANONICAL_SHA256 and
+             _canonical_sha256(quant) == source.QUANTIZATION_METADATA_SHA256,
+             "NVFP4 source metadata provenance differs")
+    layout = load_nvfp4_kernel_layout(stage / "kernel-layout.json")
+    provenance = _json(stage / "package-identity.json")
+    identity = documents["model/model.index.json"]["identity"]
+    source_layout = source._normalized_layout(source.SOURCE_LAYOUT_SHA256, source.NORMALIZED_INDEX_SHA256)
+    expected = {
+        "schema_version": 1, "kind": "deepseek-v41-nvfp4-rank-package",
+        "model_id": source.MODEL_ID, "revision": source.REVISION, "tp_rank": rank,
+        "config_sha256": source.CONFIG_CANONICAL_SHA256,
+        "quantization_metadata_sha256": source.QUANTIZATION_METADATA_SHA256,
+        "original_index_sha256": source.ORIGINAL_INDEX_SHA256,
+        "normalized_index_sha256": source.NORMALIZED_INDEX_SHA256,
+        "source_inventory_sha256": source.SOURCE_INVENTORY_SHA256,
+        "source_layout_sha256": source_layout,
+        "kernel_layout_sha256": layout.layout_sha256,
+        "kernel_id": KERNEL_ID, "quantization_id": QUANTIZATION_ID,
+        "target_sm": "sm_121", "code_arch": "sm_121a",
+        "tokenizer_sha256": identity["tokenizer_sha256"],
+    }
+    _require(all(provenance.get(key) == value for key, value in expected.items()),
+             "NVFP4 package provenance differs from pinned source/kernel")
+    if identity["model_id"] == source.MODEL_ID:
+        _require(identity["source_layout_sha256"] == source_layout, "NVFP4 pinned source layout differs")
+    root = documents["model/model.index.json"]
+    expert = documents["model/" + root["experts"][0]["relative_path"]]
+    _require(expert["kernel_id"] == KERNEL_ID and expert["quantization_id"] == QUANTIZATION_ID
+             and expert["config_sha256"] == source.CONFIG_CANONICAL_SHA256
+             and expert["arena_slot_bytes"] == layout.slot_bytes
+             and expert["workspace"] == {"bytes_per_token": layout.scratch_bytes, "max_tokens": 1},
+             "NVFP4 expert slot/scratch/kernel geometry differs")
+    _require(identity["target_sm"] == "sm_121" and identity["kernel_plugin_abi"] == 1,
+             "NVFP4 runtime target/ABI differs")
+    return {"config.json": config, "hf_quant_config.json": quant,
+            "model.safetensors.index.json": None,
+            "kernel-layout.json": layout.raw, "package-identity.json": provenance}
 
 
 def _content_pins(stage, documents):
@@ -272,13 +341,13 @@ def _content_pins(stage, documents):
             for name in sorted(documents)}
 
 
-def _make_overlay_manifest(rank_metadata, patch, closure):
+def _make_overlay_manifest(rank_metadata, patch, closure, *, source_contract=_LEGACY_SOURCE):
     _require(set(rank_metadata) == {0, 1} and all(type(rank) is int for rank in rank_metadata), "requires both ranks")
     inventory, _ = _patch_inventory(patch, closure)
     ranks = []
     for rank in (0, 1):
         stage = rank_metadata[rank].absolute()
-        documents = _base_metadata(stage, rank, closure)
+        documents = _base_metadata(stage, rank, closure, source_contract=source_contract)
         ranks.append({'tp_rank': rank, 'content': _content_pins(stage, documents),
                       'resident_pack_sha256': documents['model/resident/index.json']['pack_sha256']})
     identities = [_json(rank_metadata[rank] / 'model/model.index.json')['identity'] for rank in (0, 1)]
@@ -309,7 +378,31 @@ def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_
              budget['plan_sha256'] == plan_sha and budget['tp_rank'] == definition.tp_rank,
              "local activation/budget/mount joins differ")
     validate_memory_budget(budget)
-    if len(definition.plan['resident_operands']) == _PRODUCTION.views:
+    if definition.source_contract.nvfp4:
+        from mirage.adapters.deepseek_v41_budget import deepseek_v41_nvfp4_prefill_workspace_bytes
+        from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout
+        layout = load_nvfp4_kernel_layout(definition.base_stage / "kernel-layout.json")
+        expected_workspace = deepseek_v41_nvfp4_prefill_workspace_bytes(layout)["workspace_bytes"]
+        terms = {row["name"]: row["bytes"] for row in budget["terms"]}
+        pools = act["expert_pools"]
+        _require(budget["slot_bytes"] == layout.slot_bytes,
+                 "NVFP4 base budget slot geometry differs")
+        _require(terms.get("prefill_workspace") == expected_workspace,
+                 "NVFP4 base budget scratch/workspace differs")
+        _require(len(pools) == 1 and
+                 budget["minimum_slots"] <= pools[0]["slots"] <= budget["maximum_slots"] - budget["stream_slots"] and
+                 pools[0].get("stream_slots", 0) == budget["stream_slots"] and
+                 act["io"]["queue_depth"] == pools[0]["slots"] + budget["stream_slots"] and
+                 act["limits"]["positions"] == 1_048_576 and act["limits"]["sessions"] == 1,
+                 "NVFP4 base activation slot/context geometry differs")
+        profile_path = definition.base_stage / "nvfp4-profile.json"
+        if profile_path.exists():
+            from runtime.experiments.deepseek_v41.nvfp4.prepare import validate_nvfp4_profile_document
+            profile = validate_nvfp4_profile_document(_json(profile_path), layout=layout)
+            _require(profile["memory_budget"] == budget and profile["activation"] == act,
+                     "NVFP4 base activation/budget differ from derived profile slots")
+            pins.append(_pin(profile_path))
+    if not definition.source_contract.nvfp4 and len(definition.plan['resident_operands']) == _PRODUCTION.views:
         pools = act['expert_pools']
         expected_slots = (4141, 4188)[definition.tp_rank]
         terms = {row['name']: row['bytes'] for row in budget['terms']}
@@ -344,7 +437,7 @@ def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_
         if 'prewarm_profile' in pool:
             path = _relative(Path(profile_root) if profile_root is not None else definition.base_stage, pool['prewarm_profile'])
             profile = _json(path)
-            _require(profile['model_id'] == BASE_MODEL and profile['revision'] == BASE_REVISION,
+            _require(profile['model_id'] == definition.source_contract.model_id and profile['revision'] == definition.source_contract.revision,
                      "profile identity differs")
             profiles[pool['prewarm_profile']] = profile
             pins.append(_pin(path))
@@ -356,7 +449,7 @@ def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_
                    contract=replace(definition.contract, transform_contract=transform))
 
 
-def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure):
+def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure, *, source_contract=_LEGACY_SOURCE):
     _require(type(tp_rank) is int and tp_rank in (0, 1), "rank must be 0 or 1")
     base_stage, patch = Path(base_stage).absolute(), Path(patch).absolute()
     _require(set(manifest) == {'schema_version', 'kind', 'base_identity', 'ranks', 'patch', 'transform'} and
@@ -367,7 +460,7 @@ def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure):
     _require(inventory == manifest['patch'] and manifest['transform'] == {
         'id': 'tp2-rowwise-column-halves-v1', 'world_size': 2,
         'affected_tensors': sorted(closure.tensors())}, "patch/transform manifest differs")
-    documents = _base_metadata(base_stage, tp_rank, closure)
+    documents = _base_metadata(base_stage, tp_rank, closure, source_contract=source_contract)
     content = _content_pins(base_stage, documents)
     _require(content == manifest['ranks'][tp_rank]['content'], "base content manifest differs")
     root = documents['model/model.index.json']
@@ -426,13 +519,68 @@ def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure):
          'expected_source_hashes': dict(hashes)})
     _check_pins(pins)
     return OverlayDefinition(base_stage, patch, tp_rank, copy.deepcopy(manifest), digest, plan, inspection,
-                             tuple(recipes), contract, tuple(hashes), tuple(ranges), pins, {}, documents)
+                             tuple(recipes), contract, tuple(hashes), tuple(ranges), pins, {}, documents, source_contract)
 
 
 def inspect_native_overlay(base_stage: Path, patch: Path, manifest: dict, tp_rank: int) -> OverlayDefinition:
     definition = _inspect_native_overlay(base_stage, patch, manifest, tp_rank, _PRODUCTION)
     return _with_local_metadata(definition, activation=base_stage / 'activation.json',
                                 memory_budget=base_stage / 'memory-budget.json', mounts=base_stage / 'mounts.json')
+
+
+def make_nvfp4_overlay_manifest(rank_metadata: dict[int, Path], patch: Path) -> dict:
+    """Manifest for two complete, pinned NVIDIA native stages."""
+    return _make_overlay_manifest(rank_metadata, patch, _PRODUCTION, source_contract=_NVFP4_SOURCE)
+
+
+def _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, closure):
+    if not (Path(base_stage) / "model/model.index.json").is_file():
+        raise MirageError("NVFP4 overlay requires a complete native stage; Task 3 expert-only packages need a resident model/binding/activation publication first")
+    definition = _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure,
+                                         source_contract=_NVFP4_SOURCE)
+    # Hash the actual mounted expert payload, including every scalar. A binding
+    # receipt alone does not establish that an external pack remains unchanged.
+    mounts = _json(Path(base_stage) / "mounts.json")
+    root = definition.base_metadata["model/model.index.json"]
+    for child in root["experts"]:
+        expert = definition.base_metadata["model/" + child["relative_path"]]
+        target = "model/" + str(Path(child["relative_path"]).parent / "experts.pack")
+        rows = [row for row in mounts.get("mounts", []) if row.get("target") == target]
+        _require(len(rows) == 1, "NVFP4 expert mount closure differs")
+        path = Path(rows[0]["source"])
+        if not path.is_absolute():
+            path = Path(base_stage) / path
+        pin = _pin(path, expert["pack_sha256"])
+        _require(pin.file.size == expert["pack_bytes"], "NVFP4 expert payload bytes differ")
+        definition = replace(definition, input_pins=definition.input_pins + (pin,))
+    return _with_local_metadata(definition, activation=Path(base_stage) / "activation.json",
+                                memory_budget=Path(base_stage) / "memory-budget.json",
+                                mounts=Path(base_stage) / "mounts.json")
+
+
+def inspect_nvfp4_native_overlay(base_stage: Path, patch: Path, manifest: dict, tp_rank: int) -> OverlayDefinition:
+    """Admit only the pinned NVIDIA source and the original 52-operand patch."""
+    return _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, _PRODUCTION)
+
+
+def _preserve_nvfp4_provenance(definition, output):
+    if not definition.source_contract.nvfp4:
+        return
+    for name in _NVFP4_FILES:
+        source, destination = definition.base_stage / name, output / name
+        if destination.exists():
+            _require(_pin(destination).sha256 == _pin(source).sha256, "NVFP4 raw provenance changed")
+            continue
+        with tempfile.NamedTemporaryFile(dir=output, delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            shutil.copyfile(source, temporary)
+            with temporary.open("rb") as stream:
+                os.fsync(stream.fileno())
+            temporary.replace(destination)
+            _fsync_directory(output)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _output_path(definition, output_stage):
@@ -564,6 +712,7 @@ def convert_native_overlay(definition: OverlayDefinition, output_stage: Path) ->
         path = _relative(output / 'model', child['relative_path']).parent / 'experts.pack'
         if not path.exists():
             path.touch()
+    _preserve_nvfp4_provenance(definition, output)
     return verify_native_overlay(definition.base_stage, output, definition)
 
 
@@ -596,6 +745,9 @@ def verify_native_overlay(base_stage: Path, output_stage: Path, definition: Over
         if artifact['role'] == 'random-access-index':
             pin = _pin(_relative(output / 'model', artifact['relative_path']), artifact['sha256'])
             _require(pin.file.size == artifact['bytes'], 'Engram descriptor byte length differs')
+    if definition.source_contract.nvfp4:
+        for name in _NVFP4_FILES:
+            _pin(output / name, _pin(definition.base_stage / name).sha256)
     complement = 0
     with closing(BufferedPreadReader(definition.base_stage / 'model/resident/resident.pack')) as base, \
             closing(BufferedPreadReader(output / 'model/resident/resident.pack')) as changed:

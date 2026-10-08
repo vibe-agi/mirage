@@ -20,3 +20,8 @@ The routed grid is 40 layers × 384 experts × three projections × four operand
 packed E2M1 `U8` weights, group16 `F8_E4M3` weight scales, and scalar `F32`
 `weight_scale_2`/`input_scale`. Scalar payload finiteness requires payload reads in
 subsequent tasks; this metadata audit does not establish it.
+
+`kernel-layout.synthetic.json` is a CPU test descriptor assembled from the pinned
+native ABI's admitted fields, projection extents and workspace constants. Its
+normalized version-2 digest tests layout admission and memory planning. It is
+not a probe result, executable attestation, payload receipt or GPU evidence.

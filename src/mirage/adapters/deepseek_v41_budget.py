@@ -25,6 +25,9 @@ allocate them at activation (H2):
 from __future__ import annotations
 
 import math
+import json
+import tempfile
+from pathlib import Path
 
 from ..errors import MirageError
 from ..model_activation import MODEL_PAGE_TABLE_ENTRY_BYTES_V1
@@ -163,6 +166,59 @@ def deepseek_v41_prefill_workspace_bytes(
     }
 
 
+def validate_nvfp4_layout(layout):
+    """Re-admit normalized facts, including the mutable raw dictionary and hash."""
+    from .deepseek_v41_nvfp4_pack import Nvfp4KernelLayout, load_nvfp4_kernel_layout
+    if not isinstance(layout, Nvfp4KernelLayout):
+        raise MirageError("NVFP4 profile requires a loaded kernel layout")
+    with tempfile.TemporaryDirectory(prefix="mirage-nvfp4-layout-") as directory:
+        path = Path(directory) / "layout.json"
+        try:
+            path.write_text(json.dumps(layout.raw, allow_nan=False))
+        except (TypeError, ValueError) as exc:
+            raise MirageError("NVFP4 kernel layout is not finite JSON") from exc
+        admitted = load_nvfp4_kernel_layout(path)
+    if admitted != layout:
+        raise MirageError("NVFP4 kernel layout object differs from normalized facts")
+    return admitted
+
+
+def deepseek_v41_nvfp4_prefill_workspace_bytes(layout) -> dict[str, int]:
+    """Native chunk_layout NV backend (32768 rows, 16384 wave pairs).
+
+    The attention and FFN phase regions alias. Each projection packs its own
+    activation/scales inside the measured projection workspace; serial launches
+    share that maximum, while BF16 gate/up/hidden staging remains concurrent.
+    """
+    layout = validate_nvfp4_layout(layout)
+    base = deepseek_v41_prefill_workspace_bytes()
+    rows, wave, intermediate = PREFILL_SUPER_CHUNK_ROWS, 16_384, 2304
+    extra_input = rows * 5120 * 2
+    staging = wave * intermediate * 2
+    scratch = (rows * PREFILL_FFN_PER_ROW + PREFILL_FFN_FIXED
+               + extra_input + 3 * staging + layout.scratch_bytes)
+    scratch = (scratch + 255) // 256 * 256
+    ffn = rows * 5120 * 4 + scratch
+    phase = max(base["attention_scratch"], ffn)
+    return {
+        "alignment": 256,
+        "super_chunk_rows": rows, "sub_chunk_rows": PREFILL_SUB_CHUNK_ROWS,
+        "wave_pairs": wave,
+        "per_row_arrays": base["per_row_arrays"],
+        "attention_scratch": base["attention_scratch"],
+        "ffn_y": rows * 5120 * 4,
+        "legacy_ffn_per_row": PREFILL_FFN_PER_ROW,
+        "legacy_ffn_fixed": PREFILL_FFN_FIXED,
+        "nvfp4_bf16_input": extra_input,
+        "nvfp4_gate_staging": staging, "nvfp4_up_staging": staging,
+        "nvfp4_hidden_staging": staging,
+        "nvfp4_projection_scratch": layout.scratch_bytes,
+        "ffn_scratch": scratch, "ffn_y_and_scratch": ffn,
+        "phase_region": phase,
+        "workspace_bytes": base["per_row_arrays"] + phase,
+    }
+
+
 def deepseek_v41_memory_budget(
     plan: dict[str, object],
     *,
@@ -176,6 +232,7 @@ def deepseek_v41_memory_budget(
     side_slots: int = SIDE_SLOTS,
     side_positions: int = SIDE_POSITIONS,
     resident_states: int = 0,
+    prefill_workspace: dict[str, int] | None = None,
 ) -> dict[str, object]:
     """Rule H document for one rank Package (bound to its root and Plan)."""
     validation = validate_model_plan(plan)
@@ -227,7 +284,10 @@ def deepseek_v41_memory_budget(
                 loader_ledger=True,
             )
         )
-    prefill = deepseek_v41_prefill_workspace_bytes()
+    prefill = deepseek_v41_prefill_workspace_bytes() if prefill_workspace is None else dict(prefill_workspace)
+    if (not {"per_row_arrays", "phase_region"} <= set(prefill)
+            or any(type(value) is not int or value < 0 for value in prefill.values())):
+        raise MirageError("DeepSeek Rule H prefill workspace ledger is malformed")
     if resident_states:
         # Reuse the known-state classification; unknown persistent history must
         # never silently become shared scratch. Prefix parking is not budgeted.
