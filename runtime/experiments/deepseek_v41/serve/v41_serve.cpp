@@ -60,6 +60,7 @@
 #include "loopback_collective.hpp"
 #include "memory_guard.hpp"
 #include "prefill_bindings.hpp"
+#include "prefill_backend_selection.hpp"
 #include "resident_session.hpp"
 #include "resident_metrics.hpp"
 #include "resident_gate.hpp"
@@ -247,9 +248,11 @@ PackageFacts package_facts(const fs::path& activation) {
   require(static_cast<bool>(index_stream), "cannot read the V4.1 model index");
   const std::string index_payload((std::istreambuf_iterator<char>(index_stream)), std::istreambuf_iterator<char>());
   const auto index = mirage::detail::parse_strict_json(index_payload);
-  PackageFacts facts{index.contains("artifacts") && !index.at("artifacts").empty(),
-          index.at("totals").at("resident_pack_bytes").get<std::uint64_t>(),
-          mirage::detail::sha256_hex(index_payload), mirage::detail::sha256_hex(activation_payload)};
+  PackageFacts facts{};
+  facts.artifacts = index.contains("artifacts") && !index.at("artifacts").empty();
+  facts.resident_bytes = index.at("totals").at("resident_pack_bytes").get<std::uint64_t>();
+  facts.package_sha256 = mirage::detail::sha256_hex(index_payload);
+  facts.activation_sha256 = mirage::detail::sha256_hex(activation_payload);
   if (index.contains("model_id") && index.at("model_id").is_string()) facts.model_id = index.at("model_id");
   for (const auto* field : {"revision", "kernel_id", "target_sm", "quantization_id"})
     if (index.contains(field) && index.at(field).is_string()) {
@@ -1937,12 +1940,12 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       begin_stats = [&](std::string_view) { stats->begin(replica); };
       end_stats = [&](std::string_view id) { return stats->end(replica, id); };
     } else std::cerr << "V4.1 resident diagnostics=aggregate request_stats=off" << std::endl;
-    std::optional<model_service::SessionBackendInfo::Provenance> provenance;
+    std::optional<service::SessionBackendInfo::Provenance> provenance;
     std::string ready_model = model_id;
     if (rank.target_manifest) {
       const auto& p = *rank.target_manifest;
       ready_model = p.model_id;
-      provenance = model_service::SessionBackendInfo::Provenance{
+      provenance = service::SessionBackendInfo::Provenance{
           1, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id, p.target_sm,
           p.code_arch, p.overlay_sha256, p.quantization_id, p.package_sha256, p.build_id,
           p.activation_sha256, p.block_bytes, p.workspace_bytes_per_token, p.layout_sha256,
