@@ -70,7 +70,7 @@ void test_plugin_identity_and_fail_closed_launch() {
       assert(!plugin.validate_package(&candidate, &reason));
     };
     mutate([](auto& view) { view.dtype = mirage::ScalarType::bf16; });
-    mutate([](auto& view) { view.rank = 1; });
+    mutate([](auto& view) { view.rank = view.rank == 1 ? 2 : 1; });
     mutate([](auto& view) { view.shape[0] += 1; });
     mutate([](auto& view) { view.element_strides[0] += 1; });
     mutate([](auto& view) { view.bytes -= 1; });
