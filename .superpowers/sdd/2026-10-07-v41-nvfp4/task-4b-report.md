@@ -61,3 +61,57 @@ Self-review confirmed unchanged production sources/default correctness calls, M=
 Build the existing `mirage_deepseek_v41_nvfp4_ffn_test` target from source commit `f8a1a0a`, retain its ordinary correctness result, then run the same six selected-row commands above on both isolated Sparks under the existing <=85C/8GiB/<60s guards. Preserve raw JSONL and nonzero exits rather than filtering failed samples. Fixture identities and pinned settings must match for before/after comparisons. Event and wall results have different explicit completion scopes and must remain separate. A whole-test executable duration is not a prefill benchmark metric.
 
 Resume this implementer with baseline run/build receipts and any compilation/equality failures. Phase B will then batch contiguous expert pairs with the existing 512-row scratch and contiguous ring remainder, add the independent row-weighted SwiGLU primitive, and strengthen relevant tests while preserving scalar arithmetic and ring fences. Independent controller review and actual two-host CUDA equality remain required before Task 4b can be complete.
+
+## Phase B — contiguous expert batches and row-weighted SwiGLU (2026-10-08)
+
+Implementation status: **DONE_WITH_CONCERNS** pending controller CUDA GREEN/equal-work measurements and independent review. Task 4b is not claimed complete. No candidate performance result exists yet.
+
+Commits:
+
+- `ddae480 test: cover row-weighted NVFP4 batching boundaries` — tests first; no production/header changes.
+- `262b51c perf: batch native NVFP4 prefill expert rows` — implementation and additional collective-path nonfinite tests.
+
+### Controller baseline evidence admitted before production changes
+
+Read `task-4b-baseline-summary.json`, both hosts' `task-4b-gpu-evidence/*/baseline-build/receipt.json`, and raw default/build/benchmark receipts. Source `f8a1a0a` compiled on both hosts, default correctness passed, all six benchmark cases passed with zero byte mismatches, and all fixed priming/three-repeat samples and failures were retained. Full fixture identities/expected hashes matched both hosts. Source SHA256 was `05262794d5f2199026d6cad9ff37b11b4836c4b3158db41cd7562590556feb32`; incremental binary hashes differ and are not treated as byte-identical release builds.
+
+| Synthetic owned rows | Head wall median ms | Worker wall median ms | Head caller-event median ms | Worker caller-event median ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.236864 | 0.238999 | 0.162880 | 0.174464 |
+| 16 | 2.202783 | 1.968686 | 2.141600 | 1.910144 |
+| 128 | 15.682233 | 16.294386 | 15.585376 | 16.191711 |
+| 256 | 33.893648 | 30.457378 | 33.888577 | 30.447744 |
+| 512 | 62.301235 | 63.134041 | 62.294273 | 63.123074 |
+| 1025 | 121.480970 | 121.828742 | 121.475937 | 121.820000 |
+
+These are actual route/expert/partial operation times with the two Phase A completion scopes, not whole-executable timings. Individual repeats, including the slower M256/M1025 repeats, remain in the summary/raw receipts. Benchmark guards completed in about 2.2 seconds, maximum reported temperature was 50/52C, observed SM clock was 2405MHz, and there were no guard stops. Actual controller commands/telemetry/exit status are retained in those evidence files; this implementer did not run remote commands.
+
+### Production implementation
+
+`launch_nv_wave` now launches contiguous slices of a single expert with `rows=min(512, end-pair, ring-pair%ring)`. Both W1/W3 gather the corresponding contiguous device `pair_row` slice into existing launch-local gate/up storage. The new primitive reads `pair_weight[row]` for each output row and writes existing hidden storage before W2 activation quantization. W2 writes the corresponding contiguous ring slice. The expert pointer/scales are constant across each batch; launch-local storage continues at its existing expert-relative offset. The pair cursor advances by the actual bounded row count.
+
+The previous-wave `combine_done` wait is unchanged. Workspace layout/byte formula, queue/advance logic, canonical combine, side-stream completion, partial's nonfinite admission and finish remain byte-identical source to Phase A. No request-path allocation, workspace increase, input/weight scale change or golden replacement occurred.
+
+`nvfp4_row_weighted_swiglu` explicitly admits native geometry `rows=1..512`, `columns=1..5120`, so the product/launch arithmetic is bounded and null pointers/invalid geometry fail before launch. Its shared kernel template selects `weight[i/columns]` for the new API. The old scalar/unweighted APIs select the scalar template specialization and preserve their previous validation and finite-check/clipping/two-RN-multiply/BF16 conversion expressions. Nonfinite poisoning happens before clipping, including a nonfinite row weight.
+
+### Meaningful test additions
+
+- New primitive checks every BF16 byte against the admitted scalar-weight API independently executed per row, with distinct finite gate/up rows, distinct non-unit positive weights, clipping values, M1/16/17/128/512 and repeated execution. An additional 17x73 shape crosses CUDA block/row boundaries. Nulls, zero/oversized geometry and extreme count input are rejected. NaN gate, Inf up and Inf route weight poison their own outputs before clipping while a neighboring finite row remains finite.
+- Existing routed one-expert reference/ring tests now run M16/17/512/513/1025 twice using their original admitted scalar reference bytes and differing row inputs/weights. The original 1025 tail still differs from ring slot zero's old occupant.
+- Two experts each own 513 pairs with row-varying top-k order, nonzero weights and reversed/forward arrival. Expected complete FP32 owner bytes come from the unchanged admitted scalar owner-subset entry. This exercises M512+1 for expert 0 and an expert-1 ring remainder of 511 followed by 2 rows after reuse.
+- M17 collective-path NaN/Inf checks inject either a gathered input or the last row's route weight and require failed `partial` admission with null output/count zero. Existing small-path nonfinite, order-sensitive combine, source projection and W2 second-half regression tests remain.
+- The entire Phase A benchmark helper block is byte-identical, including all fixture bytes/settings, reference, timers, scopes, priming/repeats, hashes and failure records. Only default correctness coverage has expanded.
+
+### TDD evidence and local checks
+
+**RED (real controller CUDA compile):** Head built tests-first `ddae480` with production/header unchanged. The exact Docker invocation is preserved in `task-4b-red-build-spark-2a59.log`; its build command was `cmake --build /workspace/build --target mirage_deepseek_v41_nvfp4_ffn_test -j4`. Exit 2 after 1.625557 seconds, with eight expected diagnostics: `namespace "mirage::backends::deepseek_v41_ffn" has no member "nvfp4_row_weighted_swiglu"`. This is a compile/interface RED, not a failing device arithmetic assertion. Raw remote `phase-b-red-build/{receipt.json,output.log}` also retained by the controller.
+
+**GREEN:** pending actual controller build/default correctness/projection/affected legacy checks and equal-work benchmark on both Sparks at `262b51c`. No locally executed CUDA build/device pass is claimed.
+
+Local commands: `git diff --check` passed before the tests-first and implementation commits. A temporary inline `python3 - <<'PY'` source-comparison audit used `git show f8a1a0a:<path>` and exact substring equality for the complete benchmark block, workspace `Layout layout`, queue/advance schedule, partial/finish, projection/quantization atom, and SwiGLU finite/clipping/RN arithmetic body. All passed. The complete retained benchmark block SHA256 is `2385135689a8cd51942f7e2f7a95eda98e2668ad5bacdf1eb1a24eb7cb400544`. These checks establish source preservation, not device equality. The unrelated 264 Python checks were not rerun for this CUDA-only phase, per controller instruction. nvcc/GPU remain unavailable locally.
+
+Self-review read both diffs against Phase A, checked pair/expert/local offsets and each count bound, contiguous row/weight/output slices, unchanged ring reuse fence and partial finite guard, scalar template selection, nonzero second-half W2 fixture contributions, independent scalar expected bytes, mismatched ring offset coverage, and identical benchmark operation boundaries. No unresolved source issue found. The existing test file is larger; additions remain narrowly limited to relevant primitive/batch tests and the optional harness, without broad test/runtime refactoring.
+
+### Remaining required evidence
+
+Controller must build/run the candidate on both Sparks, retain all comparison failures, compare identical fixture/settings against the actual baseline, and keep caller-event/wall scopes separate. The changed native projection TU also warrants the existing NVFP4 projection gate; scalar-template and prefill-TU changes warrant the existing affected legacy checks. An independent review remains required. Any mismatch fails the candidate; no reference/golden should be adjusted to accept it. Same-operation synthetic results cannot establish a whole-model improvement or replace Task 9.
