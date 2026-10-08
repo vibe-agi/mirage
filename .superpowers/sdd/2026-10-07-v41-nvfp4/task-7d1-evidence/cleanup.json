@@ -1,0 +1,47 @@
+{
+  "own_containers": [
+    {
+      "name": "mirage-task7d1-native-bb0064e",
+      "inspect_exit": 1,
+      "stdout": "[]\n",
+      "stderr": "error: no such object: mirage-task7d1-native-bb0064e\n",
+      "absent": true
+    },
+    {
+      "name": "mirage-task7d1-rust-bb0064e",
+      "inspect_exit": 1,
+      "stdout": "[]\n",
+      "stderr": "error: no such object: mirage-task7d1-rust-bb0064e\n",
+      "absent": true
+    },
+    {
+      "name": "mirage-task7d1-native-74e0068",
+      "inspect_exit": 1,
+      "stdout": "[]\n",
+      "stderr": "error: no such object: mirage-task7d1-native-74e0068\n",
+      "absent": true
+    },
+    {
+      "name": "mirage-task7d1-rust-74e0068",
+      "inspect_exit": 1,
+      "stdout": "[]\n",
+      "stderr": "error: no such object: mirage-task7d1-rust-74e0068\n",
+      "absent": true
+    },
+    {
+      "name": "mirage-task7d1-native-e562c7e",
+      "inspect_exit": 1,
+      "stdout": "[]\n",
+      "stderr": "error: no such object: mirage-task7d1-native-e562c7e\n",
+      "absent": true
+    },
+    {
+      "name": "mirage-task7d1-rust-e562c7e",
+      "inspect_exit": 1,
+      "stdout": "[]\n",
+      "stderr": "error: no such object: mirage-task7d1-rust-e562c7e\n",
+      "absent": true
+    }
+  ],
+  "all_absent": true
+}

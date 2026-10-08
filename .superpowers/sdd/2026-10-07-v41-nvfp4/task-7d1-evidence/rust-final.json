@@ -1,0 +1,146 @@
+{
+  "source": "e562c7e",
+  "exit_code": 0,
+  "elapsed_s": 95.73055238096276,
+  "gpu_used": false,
+  "stderr_tail": "",
+  "frontend-build": {
+    "command": [
+      "/opt/rust/bin/cargo",
+      "build",
+      "--locked",
+      "--offline",
+      "--manifest-path",
+      "/workspace/src/runtime/services/deepseek_v41_agent/Cargo.toml",
+      "--jobs",
+      "4",
+      "--config",
+      "/inputs/config.toml",
+      "--release",
+      "--bin",
+      "mirage-model-server"
+    ],
+    "exit_code": 0,
+    "elapsed_s": 47.53637411200907
+  },
+  "frontend-build_stdout_tail": "",
+  "frontend-build_stderr_tail": "iling autocfg v1.5.1\n   Compiling zerovec v0.11.8\n   Compiling pin-project-lite v0.2.17\n   Compiling num-traits v0.2.19\n   Compiling zerotrie v0.2.5\n   Compiling icu_normalizer_data v2.3.0\n   Compiling icu_properties_data v2.3.0\n   Compiling tinystr v0.8.4\n   Compiling potential_utf v0.1.6\n   Compiling icu_locale_core v2.3.0\n   Compiling futures-core v0.3.34\n   Compiling utf8_iter v1.0.4\n   Compiling icu_collections v2.3.0\n   Compiling ryu v1.0.23\n   Compiling getrandom v0.3.4\n   Compiling icu_provider v2.3.1\n   Compiling zerocopy v0.8.57\n   Compiling http v1.5.0\n   Compiling ring v0.17.14\n   Compiling serde_json v1.0.145\n   Compiling log v0.4.34\n   Compiling percent-encoding v2.3.2\n   Compiling crossbeam-utils v0.8.23\n   Compiling hashbrown v0.17.1\n   Compiling zeroize v1.9.0\n   Compiling equivalent v1.0.2\n   Compiling rustls-pki-types v1.15.1\n   Compiling form_urlencoded v1.2.2\n   Compiling indexmap v2.14.2\n   Compiling icu_properties v2.3.0\n   Compiling icu_normalizer v2.3.0\n   Compiling errno v0.3.14\n   Compiling crossbeam-epoch v0.9.21\n   Compiling fnv v1.0.7\n   Compiling ident_case v1.0.1\n   Compiling strsim v0.11.1\n   Compiling signal-hook-registry v1.4.8\n   Compiling darling_core v0.20.11\n   Compiling idna_adapter v1.2.2\n   Compiling num-integer v0.1.47\n   Compiling tokio-macros v2.6.1\n   Compiling socket2 v0.6.5\n   Compiling mio v1.2.3\n   Compiling getrandom v0.2.17\n   Compiling portable-atomic v1.15.0\n   Compiling unicode-width v0.2.2\n   Compiling crossbeam-deque v0.8.8\n   Compiling untrusted v0.9.0\n   Compiling crc32fast v1.5.2\n   Compiling tokio v1.48.0\n   Compiling darling_macro v0.20.11\n   Compiling idna v1.1.0\n   Compiling generic-array v0.14.7\n   Compiling aho-corasick v1.1.5\n   Compiling rayon-core v1.13.0\n   Compiling pkg-config v0.3.34\n   Compiling regex-syntax v0.8.11\n   Compiling rustversion v1.0.23\n   Compiling adler2 v2.0.1\n   Compiling simd-adler32 v0.3.10\n   Compiling rustls v0.23.45\n   Compiling miniz_oxide v0.9.1\n   Compiling regex-automata v0.4.18\n   Compiling onig_sys v69.9.3\n   Compiling rustls-webpki v0.103.15\n   Compiling url v2.5.8\n   Compiling darling v0.20.11\n   Compiling num-bigint v0.4.8\n   Compiling ppv-lite86 v0.2.21\n   Compiling rand_core v0.9.5\n   Compiling webpki-roots v1.0.9\n   Compiling http-body v1.1.0\n   Compiling ahash v0.8.12\n   Compiling subtle v2.6.1\n   Compiling option-ext v0.2.0\n   Compiling typenum v1.20.1\n   Compiling base64 v0.22.1\n   Compiling parking_lot_core v0.9.12\n   Compiling httparse v1.10.1\n   Compiling thiserror v2.0.20\n   Compiling either v1.18.0\n   Compiling byteorder v1.5.0\n   Compiling socks v0.3.4\n   Compiling dirs-sys v0.5.0\n   Compiling num-rational v0.4.2\n   Compiling webpki-roots v0.26.11\n   Compiling rand_chacha v0.9.0\n   Compiling flate2 v1.1.10\n   Compiling derive_builder_core v0.20.2\n   Compiling console v0.15.11\n   Compiling num-iter v0.1.46\n   Compiling num-complex v0.4.6\n   Compiling thiserror-impl v2.0.20\n   Compiling tracing-core v0.1.36\n   Compiling esaxx-rs v0.1.10\n   Compiling number_prefix v0.4.0\n   Compiling num-conv v0.2.2\n   Compiling minimal-lexical v0.2.1\n   Compiling anyhow v1.0.104\n   Compiling scopeguard v1.2.0\n   Compiling tower-service v0.3.3\n   Compiling paste v1.0.15\n   Compiling bit-vec v0.6.3\n   Compiling time-core v0.1.9\n   Compiling bit-set v0.5.3\n   Compiling time-macros v0.2.32\n   Compiling lock_api v0.4.14\n   Compiling nom v7.1.3\n   Compiling indicatif v0.17.11\n   Compiling tracing v0.1.44\n   Compiling num v0.4.3\n   Compiling castaway v0.2.4\n   Compiling ureq v2.12.1\n   Compiling derive_builder_macro v0.20.2\n   Compiling rayon v1.12.0\n   Compiling rand v0.9.5\n   Compiling dirs v6.0.0\n   Compiling itertools v0.14.0\n   Compiling regex v1.13.1\n   Compiling console v0.16.6\n   Compiling futures-channel v0.3.34\n   Compiling monostate-impl v0.1.18\n   Compiling nom v8.0.0\n   Compiling bitflags v2.13.2\n   Compiling macro_rules_attribute-proc_macro v0.2.3\n   Compiling base64 v0.13.1\n   Compiling unit-prefix v0.5.2\n   Compiling atomic-waker v1.1.2\n   Compiling unicode-segmentation v1.13.3\n   Compiling slab v0.4.12\n   Compiling futures-task v0.3.34\n   Compiling pastey v0.2.3\n   Compiling httpdate v1.0.3\n   Compiling deranged v0.5.8\n   Compiling sync_wrapper v1.0.2\n   Compiling static_assertions v1.1.0\n   Compiling powerfmt v0.2.0\n   Compiling tower-layer v0.3.3\n   Compiling lazy_static v1.5.0\n   Compiling compact_str v0.9.1\n   Compiling fraction v0.15.4\n   Compiling time v0.3.55\n   Compiling iso8601 v0.6.6\n   Compiling macro_rules_attribute v0.2.3\n   Compiling hyper v1.11.1\n   Compiling spm_precompiled v0.1.4\n   Compiling futures-util v0.3.34\n   Compiling indicatif v0.18.6\n   Compiling onig v6.5.3\n   Compiling monostate v0.1.18\n   Compiling rayon-cond v0.4.0\n   Compiling parking_lot v0.12.5\n   Compiling hf-hub v0.4.3\n   Compiling derive_builder v0.20.2\n   Compiling fancy-regex v0.13.0\n   Compiling crypto-common v0.1.7\n   Compiling block-buffer v0.10.4\n   Compiling http-body-util v0.1.5\n   Compiling dary_heap v0.3.9\n   Compiling async-stream-impl v0.3.6\n   Compiling unicode-normalization-alignments v0.1.12\n   Compiling daachorse v3.0.3\n   Compiling mime v0.3.17\n   Compiling bytecount v0.6.9\n   Compiling uuid v1.26.1\n   Compiling num-cmp v0.1.0\n   Compiling unicode_categories v0.1.1\n   Compiling heck v0.5.0\n   Compiling jsonschema v0.18.3\n   Compiling strum_macros v0.28.0\n   Compiling tokenizers v0.23.2\n   Compiling axum-core v0.5.6\n   Compiling async-stream v0.3.6\n   Compiling digest v0.10.7\n   Compiling tower v0.5.3\n   Compiling hyper-util v0.1.20\n   Compiling tokio-stream v0.1.17\n   Compiling deepseek-recipe-core v0.1.0\n   Compiling serde_urlencoded v0.7.1\n   Compiling serde_path_to_error v0.1.20\n   Compiling cpufeatures v0.2.17\n   Compiling matchit v0.8.4\n   Compiling axum v0.8.7\n   Compiling deepseek-recipe v0.1.0\n   Compiling sha2 v0.10.9\n   Compiling mirage-model-server v0.1.0 (/workspace/src/runtime/services/deepseek_v41_agent)\n    Finished `release` profile [optimized] target(s) in 47.48s\n",
+  "main-target": {
+    "command": [
+      "/opt/rust/bin/cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "--manifest-path",
+      "/workspace/src/runtime/services/deepseek_v41_agent/Cargo.toml",
+      "--jobs",
+      "4",
+      "--config",
+      "/inputs/config.toml",
+      "--bin",
+      "mirage-model-server",
+      "target_manifest_schema_",
+      "--",
+      "--nocapture"
+    ],
+    "exit_code": 0,
+    "elapsed_s": 30.056043557997327
+  },
+  "main-target_stdout_tail": "\nrunning 4 tests\ntest target_manifest_tests::target_manifest_schema_valid_compatibility ... ok\ntest target_manifest_tests::target_manifest_schema_layout_matches_public_probe ... ok\ntest target_manifest_tests::target_manifest_schema_release_presence_and_digest ... ok\ntest target_manifest_tests::target_manifest_schema_closed_fields_and_pins ... ok\n\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.01s\n\n",
+  "main-target_stderr_tail": "ling potential_utf v0.1.6\n   Compiling tinystr v0.8.4\n   Compiling zerotrie v0.2.5\n   Compiling num-traits v0.2.19\n   Compiling icu_locale_core v2.3.0\n   Compiling icu_collections v2.3.0\n   Compiling futures-core v0.3.34\n   Compiling zerocopy v0.8.57\n   Compiling icu_provider v2.3.1\n   Compiling ryu v1.0.23\n   Compiling getrandom v0.3.4\n   Compiling http v1.5.0\n   Compiling ring v0.17.14\n   Compiling hashbrown v0.17.1\n   Compiling equivalent v1.0.2\n   Compiling log v0.4.34\n   Compiling percent-encoding v2.3.2\n   Compiling zeroize v1.9.0\n   Compiling serde_json v1.0.145\n   Compiling crossbeam-utils v0.8.23\n   Compiling rustls-pki-types v1.15.1\n   Compiling form_urlencoded v1.2.2\n   Compiling indexmap v2.14.2\n   Compiling icu_normalizer v2.3.0\n   Compiling icu_properties v2.3.0\n   Compiling strsim v0.11.1\n   Compiling fnv v1.0.7\n   Compiling ident_case v1.0.1\n   Compiling crossbeam-epoch v0.9.21\n   Compiling darling_core v0.20.11\n   Compiling idna_adapter v1.2.2\n   Compiling getrandom v0.2.17\n   Compiling errno v0.3.14\n   Compiling crc32fast v1.5.2\n   Compiling untrusted v0.9.0\n   Compiling crossbeam-deque v0.8.8\n   Compiling portable-atomic v1.15.0\n   Compiling unicode-width v0.2.2\n   Compiling signal-hook-registry v1.4.8\n   Compiling idna v1.1.0\n   Compiling darling_macro v0.20.11\n   Compiling num-integer v0.1.47\n   Compiling tokio-macros v2.6.1\n   Compiling aho-corasick v1.1.5\n   Compiling socket2 v0.6.5\n   Compiling mio v1.2.3\n   Compiling regex-syntax v0.8.11\n   Compiling rustls v0.23.45\n   Compiling rustversion v1.0.23\n   Compiling adler2 v2.0.1\n   Compiling pkg-config v0.3.34\n   Compiling simd-adler32 v0.3.10\n   Compiling rayon-core v1.13.0\n   Compiling onig_sys v69.9.3\n   Compiling miniz_oxide v0.9.1\n   Compiling regex-automata v0.4.18\n   Compiling tokio v1.48.0\n   Compiling darling v0.20.11\n   Compiling rustls-webpki v0.103.15\n   Compiling url v2.5.8\n   Compiling ppv-lite86 v0.2.21\n   Compiling rand_core v0.9.5\n   Compiling webpki-roots v1.0.9\n   Compiling ahash v0.8.12\n   Compiling generic-array v0.14.7\n   Compiling thiserror v2.0.20\n   Compiling option-ext v0.2.0\n   Compiling either v1.18.0\n   Compiling base64 v0.22.1\n   Compiling byteorder v1.5.0\n   Compiling subtle v2.6.1\n   Compiling socks v0.3.4\n   Compiling dirs-sys v0.5.0\n   Compiling rand_chacha v0.9.0\n   Compiling webpki-roots v0.26.11\n   Compiling flate2 v1.1.10\n   Compiling derive_builder_core v0.20.2\n   Compiling num-bigint v0.4.8\n   Compiling console v0.15.11\n   Compiling http-body v1.1.0\n   Compiling tracing-attributes v0.1.31\n   Compiling thiserror-impl v2.0.20\n   Compiling tracing-core v0.1.36\n   Compiling esaxx-rs v0.1.10\n   Compiling minimal-lexical v0.2.1\n   Compiling paste v1.0.15\n   Compiling parking_lot_core v0.9.12\n   Compiling number_prefix v0.4.0\n   Compiling httparse v1.10.1\n   Compiling typenum v1.20.1\n   Compiling indicatif v0.17.11\n   Compiling nom v7.1.3\n   Compiling tracing v0.1.44\n   Compiling num-rational v0.4.2\n   Compiling derive_builder_macro v0.20.2\n   Compiling castaway v0.2.4\n   Compiling ureq v2.12.1\n   Compiling rayon v1.12.0\n   Compiling rand v0.9.5\n   Compiling dirs v6.0.0\n   Compiling itertools v0.14.0\n   Compiling regex v1.13.1\n   Compiling num-iter v0.1.46\n   Compiling console v0.16.6\n   Compiling num-complex v0.4.6\n   Compiling monostate-impl v0.1.18\n   Compiling bit-vec v0.6.3\n   Compiling macro_rules_attribute-proc_macro v0.2.3\n   Compiling unicode-segmentation v1.13.3\n   Compiling num-conv v0.2.2\n   Compiling base64 v0.13.1\n   Compiling pastey v0.2.3\n   Compiling tower-service v0.3.3\n   Compiling bitflags v2.13.2\n   Compiling scopeguard v1.2.0\n   Compiling time-core v0.1.9\n   Compiling static_assertions v1.1.0\n   Compiling unit-prefix v0.5.2\n   Compiling anyhow v1.0.104\n   Compiling time-macros v0.2.32\n   Compiling indicatif v0.18.6\n   Compiling macro_rules_attribute v0.2.3\n   Compiling compact_str v0.9.1\n   Compiling onig v6.5.3\n   Compiling lock_api v0.4.14\n   Compiling spm_precompiled v0.1.4\n   Compiling monostate v0.1.18\n   Compiling num v0.4.3\n   Compiling bit-set v0.5.3\n   Compiling rayon-cond v0.4.0\n   Compiling hf-hub v0.4.3\n   Compiling derive_builder v0.20.2\n   Compiling dary_heap v0.3.9\n   Compiling futures-channel v0.3.34\n   Compiling unicode-normalization-alignments v0.1.12\n   Compiling nom v8.0.0\n   Compiling httpdate v1.0.3\n   Compiling deranged v0.5.8\n   Compiling atomic-waker v1.1.2\n   Compiling sync_wrapper v1.0.2\n   Compiling daachorse v3.0.3\n   Compiling futures-task v0.3.34\n   Compiling lazy_static v1.5.0\n   Compiling powerfmt v0.2.0\n   Compiling slab v0.4.12\n   Compiling tower-layer v0.3.3\n   Compiling unicode_categories v0.1.1\n   Compiling tokenizers v0.23.2\n   Compiling futures-util v0.3.34\n   Compiling time v0.3.55\n   Compiling iso8601 v0.6.6\n   Compiling fraction v0.15.4\n   Compiling hyper v1.11.1\n   Compiling parking_lot v0.12.5\n   Compiling fancy-regex v0.13.0\n   Compiling block-buffer v0.10.4\n   Compiling crypto-common v0.1.7\n   Compiling http-body-util v0.1.5\n   Compiling deepseek-recipe-core v0.1.0\n   Compiling async-stream-impl v0.3.6\n   Compiling mime v0.3.17\n   Compiling num-cmp v0.1.0\n   Compiling heck v0.5.0\n   Compiling bytecount v0.6.9\n   Compiling uuid v1.26.1\n   Compiling strum_macros v0.28.0\n   Compiling async-stream v0.3.6\n   Compiling jsonschema v0.18.3\n   Compiling axum-core v0.5.6\n   Compiling digest v0.10.7\n   Compiling hyper-util v0.1.20\n   Compiling tower v0.5.3\n   Compiling tokio-stream v0.1.17\n   Compiling serde_urlencoded v0.7.1\n   Compiling serde_path_to_error v0.1.20\n   Compiling cpufeatures v0.2.17\n   Compiling matchit v0.8.4\n   Compiling sha2 v0.10.9\n   Compiling axum v0.8.7\n   Compiling deepseek-recipe v0.1.0\n   Compiling deepseek-recipe-encoding v0.1.0\n   Compiling mirage-model-server v0.1.0 (/workspace/src/runtime/services/deepseek_v41_agent)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 29.98s\n     Running unittests src/main.rs (/workspace/output/target/debug/deps/mirage_model_server-4a187af6ce4709b9)\n",
+  "lib-nvfp4": {
+    "command": [
+      "/opt/rust/bin/cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "--manifest-path",
+      "/workspace/src/runtime/services/deepseek_v41_agent/Cargo.toml",
+      "--jobs",
+      "4",
+      "--config",
+      "/inputs/config.toml",
+      "--lib",
+      "nvfp4_",
+      "--",
+      "--nocapture"
+    ],
+    "exit_code": 0,
+    "elapsed_s": 9.07533052196959
+  },
+  "lib-nvfp4_stdout_tail": "\nrunning 5 tests\ntest model_card::tests::nvfp4_card_keeps_client_alias_and_requires_matching_provenance ... ok\ntest engine::nvfp4_test_support::nvfp4_typed_provenance_exact_schema ... ok\ntest session_backend::tests::nvfp4_readiness_exact_provenance_schema ... ok\ntest v4_service::admission_tests::nvfp4_health_preserves_exact_provenance_shape ... ok\ntest cursor_protocol::tests::nvfp4_readiness_exact_provenance_schema ... ok\n\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 176 filtered out; finished in 0.02s\n\n",
+  "lib-nvfp4_stderr_tail": "   Compiling mirage-model-server v0.1.0 (/workspace/src/runtime/services/deepseek_v41_agent)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.98s\n     Running unittests src/lib.rs (/workspace/output/target/debug/deps/mirage_model_server-fe8562003892342f)\n",
+  "lib-closed": {
+    "command": [
+      "/opt/rust/bin/cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "--manifest-path",
+      "/workspace/src/runtime/services/deepseek_v41_agent/Cargo.toml",
+      "--jobs",
+      "4",
+      "--config",
+      "/inputs/config.toml",
+      "--lib",
+      "readiness_rejects_unknown_nested_provenance_and_slot_fields",
+      "--",
+      "--nocapture"
+    ],
+    "exit_code": 0,
+    "elapsed_s": 0.36611169000389054
+  },
+  "lib-closed_stdout_tail": "\nrunning 1 test\ntest session_backend::tests::readiness_rejects_unknown_nested_provenance_and_slot_fields ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s\n\n",
+  "lib-closed_stderr_tail": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s\n     Running unittests src/lib.rs (/workspace/output/target/debug/deps/mirage_model_server-fe8562003892342f)\n",
+  "child-provenance": {
+    "command": [
+      "/opt/rust/bin/cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "--manifest-path",
+      "/workspace/src/runtime/services/deepseek_v41_agent/Cargo.toml",
+      "--jobs",
+      "4",
+      "--config",
+      "/inputs/config.toml",
+      "--test",
+      "cursor_stdio_interop",
+      "nvfp4_schema2_child_provenance",
+      "--",
+      "--nocapture"
+    ],
+    "exit_code": 0,
+    "elapsed_s": 3.735372646013275
+  },
+  "child-provenance_stdout_tail": "\nrunning 1 test\nCPU arithmetic child schema1 provenance {\"schema_version\":1,\"kind\":\"mirage.v41.target\",\"model_id\":\"nvidia/DeepSeek-V4.1-Flash-NVFP4\",\"source_revision\":\"3431dde3247c13b5957f682b1e3c6fcae2566079\",\"kernel_id\":\"deepseek_v41.nvfp4_routed_expert.v1\",\"target_sm\":\"sm_121\",\"code_arch\":\"sm_121a\",\"overlay_sha256\":\"5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5\",\"quantization_id\":\"nvfp4-e2m1-e4m3-group16-w4a4-v1\",\"package_sha256\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],\"build_id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"activation_sha256\":[\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"],\"block_bytes\":19910656,\"workspace_bytes_per_token\":11149568,\"layout_sha256\":\"297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510\",\"served_model\":\"deepseek-v4.1-flash\"}\nCPU arithmetic child schema2 provenance {\"schema_version\":2,\"kind\":\"mirage.v41.target\",\"model_id\":\"nvidia/DeepSeek-V4.1-Flash-NVFP4\",\"source_revision\":\"3431dde3247c13b5957f682b1e3c6fcae2566079\",\"kernel_id\":\"deepseek_v41.nvfp4_routed_expert.v1\",\"target_sm\":\"sm_121\",\"code_arch\":\"sm_121a\",\"overlay_sha256\":\"5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5\",\"quantization_id\":\"nvfp4-e2m1-e4m3-group16-w4a4-v1\",\"package_sha256\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],\"build_id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"activation_sha256\":[\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"],\"block_bytes\":19910656,\"workspace_bytes_per_token\":11149568,\"layout_sha256\":\"297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510\",\"served_model\":\"deepseek-v4.1-flash\",\"release_build_id\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}\ntest nvfp4_schema2_child_provenance ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.02s\n\n",
+  "child-provenance_stderr_tail": "   Compiling mirage-model-server v0.1.0 (/workspace/src/runtime/services/deepseek_v41_agent)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.67s\n     Running tests/cursor_stdio_interop.rs (/workspace/output/target/debug/deps/cursor_stdio_interop-d8718272699d8813)\n",
+  "health-provenance": {
+    "command": [
+      "/opt/rust/bin/cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "--manifest-path",
+      "/workspace/src/runtime/services/deepseek_v41_agent/Cargo.toml",
+      "--jobs",
+      "4",
+      "--config",
+      "/inputs/config.toml",
+      "--test",
+      "resident_http",
+      "nvfp4_schema2_health_provenance",
+      "--",
+      "--nocapture"
+    ],
+    "exit_code": 0,
+    "elapsed_s": 3.6381789640290663
+  },
+  "health-provenance_stdout_tail": "\nrunning 1 test\nCPU arithmetic health schema1 provenance {\"schema_version\":1,\"kind\":\"mirage.v41.target\",\"model_id\":\"nvidia/DeepSeek-V4.1-Flash-NVFP4\",\"source_revision\":\"3431dde3247c13b5957f682b1e3c6fcae2566079\",\"kernel_id\":\"deepseek_v41.nvfp4_routed_expert.v1\",\"target_sm\":\"sm_121\",\"code_arch\":\"sm_121a\",\"overlay_sha256\":\"5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5\",\"quantization_id\":\"nvfp4-e2m1-e4m3-group16-w4a4-v1\",\"package_sha256\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],\"build_id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"activation_sha256\":[\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"],\"block_bytes\":19910656,\"workspace_bytes_per_token\":11149568,\"layout_sha256\":\"297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510\",\"served_model\":\"deepseek-v4.1-flash\"}\nCPU arithmetic health schema2 provenance {\"schema_version\":2,\"kind\":\"mirage.v41.target\",\"model_id\":\"nvidia/DeepSeek-V4.1-Flash-NVFP4\",\"source_revision\":\"3431dde3247c13b5957f682b1e3c6fcae2566079\",\"kernel_id\":\"deepseek_v41.nvfp4_routed_expert.v1\",\"target_sm\":\"sm_121\",\"code_arch\":\"sm_121a\",\"overlay_sha256\":\"5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5\",\"quantization_id\":\"nvfp4-e2m1-e4m3-group16-w4a4-v1\",\"package_sha256\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],\"build_id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"activation_sha256\":[\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"],\"block_bytes\":19910656,\"workspace_bytes_per_token\":11149568,\"layout_sha256\":\"297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510\",\"served_model\":\"deepseek-v4.1-flash\",\"release_build_id\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}\ntest nvfp4_schema2_health_provenance ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.04s\n\n",
+  "health-provenance_stderr_tail": "   Compiling mirage-model-server v0.1.0 (/workspace/src/runtime/services/deepseek_v41_agent)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.57s\n     Running tests/resident_http.rs (/workspace/output/target/debug/deps/resident_http-bf225d1bc8649718)\n",
+  "binary": {
+    "path": "/home/null/mirage-nvfp4-20261008/task7d1-rust-e562c7e/output/target/release/mirage-model-server",
+    "bytes": 10349112,
+    "sha256": "dd0bfcc41740c5f83386ada99fcf68043dbb9672cc92ec38ae5c10777148121f"
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "cleanup.json": {
+    "bytes": 1263,
+    "sha256": "46aabe5c1c250e4e258a785ac3bfe9d7242f1e6d7c2f5174ef15d25bbd711e7a"
+  },
+  "native-ctest.stdout": {
+    "bytes": 6180,
+    "sha256": "97893435547533bf475d11e3e1cff39cea1f88e524c035218aa30aa0d6d04bb1"
+  },
+  "native-final-ctest.stdout": {
+    "bytes": 6180,
+    "sha256": "236fed9e2b18978ed3c1b988198a138e5096fe24b4855bfe8c9ffc74f3142b75"
+  },
+  "native-final.json": {
+    "bytes": 12893,
+    "sha256": "4e010cc38e90f9c0ef7e902006dee67dfe57a98551cffafcd086301ec5930d5c"
+  },
+  "native-green.json": {
+    "bytes": 12892,
+    "sha256": "f3c96dd199ca268f2520f897fa2cc107fb4e26182852d01e14f3459a8fd6805d"
+  },
+  "native-red.json": {
+    "bytes": 11599,
+    "sha256": "ab7bde900fac3f246717e848c5a4d391889c515370e8ca3d02b9930eb6c7203f"
+  },
+  "observed-provenance.json": {
+    "bytes": 10065,
+    "sha256": "69dc8b3213ef871a05f570a74b6817f05b8d8e6f8f9f86bdb6eb04403e8309b3"
+  },
+  "public-inputs.json": {
+    "bytes": 3028,
+    "sha256": "e42939cac7d182e125696eebdc8ef4db4d42b056a3209d193d330817afce5f28"
+  },
+  "run-native.py": {
+    "bytes": 6615,
+    "sha256": "38536743aa579f9857a5255827f6354518c5caedabbed5e3e22a5cff3f0715e7"
+  },
+  "run-rust.py": {
+    "bytes": 4701,
+    "sha256": "a8141d39cfc99a13edfc41f5a69812e22c06b7f169b24ec82b9eb1992b103d78"
+  },
+  "rust-final.json": {
+    "bytes": 22806,
+    "sha256": "d7ca1c0f6e74b2c02ff5d3c2b6b81842c3de83338c12ac8ae9b27c183ff33730"
+  },
+  "rust-layout-regression-red.json": {
+    "bytes": 14078,
+    "sha256": "1865c6f4f730d9205654aa621c1a278b9b97ae2d395aee33f8456b6aff73353e"
+  },
+  "rust-red.json": {
+    "bytes": 13980,
+    "sha256": "b737f60d48e803afd1ae59bf457f65721f1aa6b0197ebffdf867a622444481bf"
+  }
+}
