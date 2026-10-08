@@ -105,8 +105,7 @@ def _validate_source(source: Path) -> tuple[dict[str, object], dict[str, object]
         if not isinstance(item, dict) or item.get("path") not in expected_names: raise MirageError("source receipt file entry is malformed")
         name = str(item["path"]); path = source / name; expected = authoritative.get(name)
         if expected is None or not path.is_file(): raise MirageError(f"pinned source file is missing: {name}")
-        _verify_pinned_file(path, name, expected)
-        actual_sha = _sha(path)
+        actual_sha = _verify_pinned_file(path, name, expected)
         expected_sha = expected.get("sha256")
         if (item.get("bytes") != expected.get("bytes") or item.get("sha256") != actual_sha or
                 (isinstance(expected_sha, str) and actual_sha != expected_sha) or

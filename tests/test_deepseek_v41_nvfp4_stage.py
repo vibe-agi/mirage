@@ -720,6 +720,63 @@ def private_authenticated_files(tmp_path,monkeypatch):
     return source,authority,receipt
 
 
+def test_source_validation_hashes_payload_once_per_call(private_authenticated_files,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import acquire,build_package as producer
+    root,authority,receipt=private_authenticated_files
+    raw={name:(root/name).read_bytes() for name in authority}
+    metadata={'config.json','hf_quant_config.json'}
+    streamed=set(authority)-metadata
+    verified_hashes=[]; consumer_hashes=[]; metadata_reads=[]
+    original_verify_sha=acquire._sha
+    original_consumer_sha=producer._sha
+    original_read=Path.read_bytes
+    def verify_sha(path):
+        result=original_verify_sha(path)
+        assert result==sha(raw[path.name])
+        verified_hashes.append(path.name)
+        return result
+    def consumer_sha(path):
+        # Fail if the consumer re-reads any payload, but retain real gate hashing.
+        assert path.name not in authority
+        consumer_hashes.append(path.name)
+        return original_consumer_sha(path)
+    def read(path):
+        if path.parent==root and path.name in metadata: metadata_reads.append(path.name)
+        return original_read(path)
+    monkeypatch.setattr(acquire,'_sha',verify_sha)
+    monkeypatch.setattr(producer,'_sha',consumer_sha)
+    monkeypatch.setattr(Path,'read_bytes',read)
+    for _ in range(2):
+        verified_hashes.clear(); consumer_hashes.clear(); metadata_reads.clear()
+        actual,gate=producer._validate_source(root)
+        assert actual==receipt and gate['qualified'] is True
+        assert len(verified_hashes)==len(streamed) and set(verified_hashes)==streamed
+        assert sorted(metadata_reads)==sorted(metadata)
+        assert consumer_hashes==['task2-gate.json']
+        assert all(item['sha256']==sha(raw[item['path']]) for item in actual['files'])
+        # The removed consumer pass read this exact many additional bytes.
+        assert sum(len(raw[name]) for name in authority)==sum(item['bytes'] for item in actual['files'])
+
+
+def test_source_validation_rehashes_corrupt_payload_despite_forged_receipt(private_authenticated_files,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import acquire,build_package as producer
+    root,_,receipt=private_authenticated_files
+    producer._validate_source(root)
+    shard=root/'model-00001-of-00048.safetensors'
+    bad=shard.read_bytes()[:-1]+b'!'; shard.write_bytes(bad)
+    next(item for item in receipt['files'] if item['path']==shard.name)['sha256']=sha(bad)
+    stage._put(root/'acquisition.json',receipt)
+    hashes=[]; original=acquire._sha
+    def rehash(path):
+        result=original(path)
+        hashes.append((path.name,result))
+        return result
+    monkeypatch.setattr(acquire,'_sha',rehash)
+    with pytest.raises(MirageError,match='LFS object differs'):
+        producer._validate_source(root)
+    assert (shard.name,sha(bad)) in hashes
+
+
 @pytest.mark.parametrize('fault',('authority','payload','missing','receipt','gate'))
 def test_real_source_validator_rejects_bad_hashes_and_self_authored_receipts(private_authenticated_files,fault):
     from runtime.experiments.deepseek_v41.nvfp4 import build_package as producer

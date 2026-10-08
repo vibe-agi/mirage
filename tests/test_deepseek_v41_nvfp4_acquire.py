@@ -122,6 +122,54 @@ def assert_complete(tiny, receipt):
     assert set(blobs) <= {call.args[1] for call in verify.call_args_list}
 
 
+@pytest.mark.parametrize("name", ["config.json", "hf_quant_config.json",
+    "model.safetensors.index.json", "model-00001-of-00001.safetensors"])
+def test_verified_file_returns_raw_digest_of_real_bytes(tiny, name):
+    output, blobs, _, _, _ = tiny
+    raw = blobs[name]
+    if name in ("config.json", "hf_quant_config.json"):
+        # Canonically identical metadata must return its raw file identity,
+        # rather than the canonical authority digest.
+        raw = json.dumps(json.loads(raw), indent=2).encode() + b"\n"
+        assert digest(raw) != digest(blobs[name])
+    path = output / name
+    path.write_bytes(raw)
+    expected = {**acquire._authoritative_files()[name], "bytes": len(raw)}
+    assert acquire._verify_pinned_file(path, name, expected) == digest(raw)
+
+
+@pytest.mark.parametrize("fault,message", [
+    ("extent", "source extent differs"),
+    ("config", "config does not match pinned source"),
+    ("quantization", "quantization metadata does not match pinned source"),
+    ("index", "index differs from pinned original index"),
+    ("lfs", "LFS object differs from pinned source"),
+    ("header", "shard header differs from pinned source"),
+])
+def test_verified_digest_is_not_returned_for_rejected_bytes(tiny, fault, message):
+    output, blobs, _, _, _ = tiny
+    name = {"config": "config.json", "quantization": "hf_quant_config.json",
+            "index": "model.safetensors.index.json"}.get(
+                fault, "model-00001-of-00001.safetensors")
+    raw = blobs[name]
+    expected = dict(acquire._authoritative_files()[name])
+    if fault == "extent":
+        raw += b"!"
+    elif fault in ("config", "quantization"):
+        raw = raw.replace(b"synthetic", b"corrupted")
+    elif fault == "header":
+        # Authenticate this test object's complete bytes, then independently
+        # require the pinned header. This isolates the retained header check.
+        raw = raw[:8] + raw[8:].replace(b"synthetic", b"corrupted")
+        expected["lfs_oid"] = digest(raw)
+    else:
+        raw = raw[:-1] + b"!"
+    path = output / name
+    path.write_bytes(raw)
+    with pytest.raises(MirageError, match=message):
+        acquire._verify_pinned_file(path, name, expected)
+
+
 def test_interruption_reuses_verified_metadata_and_resumes_later_file(tiny):
     output, blobs, requests, replies, verify = tiny
     name = "hf_quant_config.json"

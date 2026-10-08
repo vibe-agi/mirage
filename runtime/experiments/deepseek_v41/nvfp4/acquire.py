@@ -134,26 +134,34 @@ def _header_digest(path: Path, expected_size: int) -> str:
         return hashlib.sha256(stream.read(header_size)).hexdigest()
 
 
-def _verify_pinned_file(path: Path, name: str, expected: dict[str, object]) -> None:
+def _verify_pinned_file(path: Path, name: str, expected: dict[str, object]) -> str:
+    """Verify pinned identity and return the raw digest computed in this call."""
     size = expected.get("bytes")
     if type(size) is not int or path.stat().st_size != size:
         raise MirageError(f"source extent differs from Task 1 for {name}")
     if name == "config.json":
-        value = json.loads(path.read_bytes()); canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        raw = path.read_bytes()
+        value = json.loads(raw); canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         if hashlib.sha256(canonical).hexdigest() != CONFIG_CANONICAL_SHA256:
             raise MirageError("downloaded config does not match pinned source")
+        actual_sha = hashlib.sha256(raw).hexdigest()
     elif name == "hf_quant_config.json":
-        value = json.loads(path.read_bytes()); canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        raw = path.read_bytes()
+        value = json.loads(raw); canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         if hashlib.sha256(canonical).hexdigest() != QUANTIZATION_METADATA_SHA256:
             raise MirageError("downloaded quantization metadata does not match pinned source")
+        actual_sha = hashlib.sha256(raw).hexdigest()
     elif name == "model.safetensors.index.json":
-        if _sha(path) != ORIGINAL_INDEX_SHA256:
+        actual_sha = _sha(path)
+        if actual_sha != ORIGINAL_INDEX_SHA256:
             raise MirageError("downloaded index differs from pinned original index")
     else:
-        if _sha(path) != str(expected["lfs_oid"]):
+        actual_sha = _sha(path)
+        if actual_sha != str(expected["lfs_oid"]):
             raise MirageError(f"downloaded LFS object differs from pinned source: {name}")
         if _header_digest(path, size) != SHARD_HEADERS_SHA256.get(name):
             raise MirageError(f"downloaded shard header differs from pinned source: {name}")
+    return actual_sha
 
 
 def _sha(path: Path) -> str:
