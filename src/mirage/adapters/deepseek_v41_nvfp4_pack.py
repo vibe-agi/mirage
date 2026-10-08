@@ -227,14 +227,21 @@ def _scale_permutation(logical: bytes, rows: int, columns: int,
     expected = rows * groups
     if len(logical) != expected:
         raise MirageError("NVFP4 scale source length differs")
-    physical = bytearray(layout.scale_bytes(rows, columns))
-    for row in range(rows):
-        for group in range(groups):
-            offset = ((row // 128) * ((columns + 63) // 64) * 512 +
-                      (group // 4) * 512 + (row % 32) * 16 +
-                      ((row % 128) // 32) * 4 + group % 4)
-            physical[offset] = logical[row * groups + group]
-    return bytes(physical)
+    physical_bytes = layout.scale_bytes(rows, columns)
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise MirageError(
+            "NVFP4 Build scale packing requires NumPy; install mirage-runtime[build]"
+        ) from exc
+    padded_groups = ((columns + 63) // 64) * 4
+    padded = np.zeros(physical_bytes, dtype=np.uint8).reshape(-1, padded_groups)
+    padded[:rows, :groups] = np.frombuffer(logical, dtype=np.uint8).reshape(rows, groups)
+    # Logical axes: row/128, (row%128)/32, row%32, group/4, group%4.
+    # The kernel byte order is row/128, group/4, row%32, (row%128)/32,
+    # group%4, whose inner strides are respectively 512, 16, 4, and 1.
+    tiles = padded.reshape(-1, 4, 32, padded_groups // 4, 4)
+    return np.ascontiguousarray(tiles.transpose(0, 3, 2, 1, 4)).tobytes(order="C")
 
 
 def _scalar(payload: bytes, name: str) -> bytes:
