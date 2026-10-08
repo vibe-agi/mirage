@@ -17,6 +17,8 @@ import subprocess
 from .build import AUTHORITY, BuildError, _authority, _json, _sha, _write_json, verify_file
 from .inventory import inventory_tree
 
+RUST_CONTAINER_PREFIX = "/opt/rust-1.93.1"
+
 
 def selected_debs() -> list[tuple[str, dict]]:
     root = AUTHORITY.parent
@@ -184,13 +186,13 @@ def prepare_language(downloads: Path, image: str, output: Path) -> dict:
     inner = ("set -eu; "
              "for component in rustc rust-std cargo; do "
              "/bin/sh /distribution/${component}-1.93.1-aarch64-unknown-linux-gnu/install.sh "
-             "--prefix=/opt/rust-1.93.1 --disable-ldconfig; done; "
-             "/opt/rust-1.93.1/bin/rustc -Vv; /opt/rust-1.93.1/bin/cargo -V")
+             f"--prefix={RUST_CONTAINER_PREFIX} --disable-ldconfig; done; "
+             f"{RUST_CONTAINER_PREFIX}/bin/rustc -Vv; {RUST_CONTAINER_PREFIX}/bin/cargo -V")
     name = "mirage-v41-rust-" + hashlib.sha256(str(output).encode()).hexdigest()[:16]
     command = ["docker", "run", "--rm", "--name", name, "--label", f"mirage.job={name}",
                "--network", "none", "--read-only", "--user", f"{os.getuid()}:{os.getgid()}",
                "--cpus", "4", "--memory", "6g", "--tmpfs", "/tmp:rw,size=2g",
-               "-v", f"{distribution}:/distribution:ro", "-v", f"{rust_prefix}:/opt/rust-1.93.1:rw",
+               "-v", f"{distribution}:/distribution:ro", "-v", f"{rust_prefix}:{RUST_CONTAINER_PREFIX}:rw",
                "--entrypoint", "/bin/sh", image, "-ec", inner]
     components = [{"name": Path(rust["artifacts"][component]["xz_url"]).name,
                    "sha256": rust["artifacts"][component]["xz_hash"],

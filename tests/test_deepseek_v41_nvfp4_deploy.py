@@ -603,3 +603,39 @@ def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch):
     _json_file(bad_source, {**source_doc, "revision": "wrong"})
     with pytest.raises(BuildError, match="producer"):
         build._package_mapping(item, 0, common, bad_source)
+
+
+def test_build_public_language_helper_uses_fixed_inner_rust_prefix(tmp_path, monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import toolchain
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    authority = build._json(build.AUTHORITY.parent / "rust-public-authority.json")
+    hashes = {}
+    for name in ("rustc", "rust-std", "cargo"):
+        record = authority["artifacts"][name]
+        archive = downloads / Path(record["xz_url"]).name
+        _file(archive, name.encode())
+        hashes[archive] = record["xz_hash"]
+    json_archive = downloads / "json.tar.xz"
+    _file(json_archive, b"json")
+    hashes[json_archive] = build._authority()["json_source"]["sha256"]
+    monkeypatch.setattr(toolchain, "verify_downloads", lambda _: {"schema_version": 1})
+    monkeypatch.setattr(toolchain, "_sha", lambda path: hashes.get(path, build._sha(path)))
+    launched = []
+    def fake_command(argv, timeout, output, name):
+        if name == "extract-json":
+            _file(output / "json/json/CMakeLists.txt", b"project(json)")
+        if name == "install-rust":
+            launched.append(argv)
+            _file(output / "rust-1.93.1/bin/cargo", b"cargo")
+            (output / "install-rust.stdout").write_text(
+                "rustc 1.93.1 (01f6ddf75 2026-02-11)\ncargo 1.93.1 (083ac5135 2025-12-15)\n")
+        return subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(toolchain, "_command", fake_command)
+    output = tmp_path / "arbitrary-host-directory/language"
+    receipt = toolchain.prepare_language(downloads, "sha256:" + "a" * 64, output)
+    assert receipt["exit_code"] == 0 and len(receipt["components"]) == 3
+    assert toolchain.RUST_CONTAINER_PREFIX == "/opt/rust-1.93.1"
+    assert f"{output}/rust-1.93.1:{toolchain.RUST_CONTAINER_PREFIX}:rw" in launched[0]
+    assert f"--prefix={toolchain.RUST_CONTAINER_PREFIX}" in launched[0][-1]
+    assert str(output) not in launched[0][-1]

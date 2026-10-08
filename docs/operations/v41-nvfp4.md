@@ -329,6 +329,8 @@ python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
   --output /path/to/new-language-inputs
 ```
 
+The Rust installer always uses `/opt/rust-1.93.1` inside the disposable image, while the host `--output` remains configurable. Rust's `install.log` and component manifests embed that container prefix, and the pinned 125-file installed-tree identity includes them. They contain no host output path; a fresh output at a different host location can reproduce the same tree bytes. The launch and completion receipts record this fixed prefix and the observed Rust/Cargo versions.
+
 The public frontend requires Cargo.lock's exact 259 crates. The separate network acquisition command runs pinned Cargo `fetch --locked` with a task-local Cargo home, retaining its official sparse index cache and checking every crate archive against `cargo-lock-inventory.json`. Pinned Cargo then makes a fresh `--locked --offline --versioned-dirs` vendor tree in a networkless image and verifies every `.cargo-checksum.json` entry:
 
 ```sh
