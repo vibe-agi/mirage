@@ -19,6 +19,6 @@
   ],
   "block_bytes": 19910656,
   "workspace_bytes_per_token": 11149568,
-  "layout_sha256": "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510",
+  "layout_sha256": "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510",
   "served_model": "deepseek-v4.1-flash"
 }

@@ -107,7 +107,7 @@ fn read_nvfp4_manifest(path: &str) -> Result<TargetProvenance, String> {
        p.kernel_id != "deepseek_v41.nvfp4_routed_expert.v1" || p.target_sm != "sm_121" ||
        p.code_arch != "sm_121a" || p.quantization_id != "nvfp4-e2m1-e4m3-group16-w4a4-v1" ||
        p.block_bytes != 19_910_656 || p.workspace_bytes_per_token != 11_149_568 ||
-       p.layout_sha256 != "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510" ||
+       p.layout_sha256 != "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510" ||
        p.served_model != "deepseek-v4.1-flash" || p.overlay_sha256 != "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5" || p.build_id.is_empty() || !hex(&p.overlay_sha256) ||
        !hex(&p.build_id) || !hex(&p.layout_sha256) || p.package_sha256.iter().any(|s| !hex(s)) ||
        p.activation_sha256.iter().any(|s| !hex(s)) {
@@ -569,4 +569,20 @@ mod target_manifest_tests {
             for key in ["block_bytes", "workspace_bytes_per_token"] { let mut p = base.clone(); p[key] = 1.into(); assert!(read(&p.to_string()).is_err()); }
         }
     }
+    #[test]
+    fn target_manifest_schema_layout_matches_public_probe() {
+        use sha2::{Digest, Sha256};
+        let probe = include_str!("../../../experiments/deepseek_v41/nvfp4/probe.cu");
+        let (_, tail) = probe.split_once("R\"JSON(").unwrap();
+        let (raw, _) = tail.split_once(")JSON\"").unwrap();
+        let mut layout: Value = serde_json::from_str(raw).unwrap();
+        let supplied = layout.as_object_mut().unwrap().remove("layout_sha256").unwrap();
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&layout).unwrap()));
+        assert_eq!(supplied, digest);
+        assert_eq!(fixture(1)["layout_sha256"], supplied);
+        let mut stale = fixture(1);
+        stale["layout_sha256"] = "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510".into();
+        assert!(read(&stale.to_string()).is_err());
+    }
+
 }

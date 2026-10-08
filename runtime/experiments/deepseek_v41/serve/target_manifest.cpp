@@ -45,7 +45,7 @@ TargetManifestV1 read_target_manifest(const fs::path& path) {
               hex(result.build_id) && hex(result.layout_sha256),
           "target manifest source/build/hash identity differs");
   for (const auto& [name, target] : {std::pair{"package_sha256", &result.package_sha256}, std::pair{"activation_sha256", &result.activation_sha256}}) { require(value.at(name).is_array() && value.at(name).size() == 2, "target manifest rank hash count differs"); for (std::size_t i=0;i<2;++i) { target->at(i)=value.at(name).at(i); require(hex(target->at(i)), "target manifest rank hash differs"); } }
-  require(result.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" && result.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && result.target_sm == "sm_121" && result.code_arch == "sm_121a" && result.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && result.block_bytes == 19'910'656 && result.workspace_bytes_per_token == 11'149'568 && result.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510" && result.served_model == "deepseek-v4.1-flash", "target manifest identity differs");
+  require(result.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" && result.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && result.target_sm == "sm_121" && result.code_arch == "sm_121a" && result.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && result.block_bytes == 19'910'656 && result.workspace_bytes_per_token == 11'149'568 && result.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510" && result.served_model == "deepseek-v4.1-flash", "target manifest identity differs");
   return result;
 }
 }

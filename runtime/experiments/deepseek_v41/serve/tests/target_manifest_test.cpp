@@ -1,4 +1,5 @@
 #include "target_manifest.hpp"
+#include "sha256.hpp"
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
@@ -23,8 +24,20 @@ int main() {
       bool accepted = false;
       try { static_cast<void>(read_target_manifest(path)); accepted = true; }
       catch (const std::exception&) {}
-      check(accepted == valid, "target acceptance differs"); ++cases;
+      if (accepted != valid) throw std::runtime_error("target acceptance differs at case " + std::to_string(cases) + ": " + text);
+      ++cases;
     };
+    // Pin to the actual public probe's canonical layout, catching stale literals.
+    std::ifstream probe_input(MIRAGE_LAYOUT_PROBE_PATH);
+    const std::string probe((std::istreambuf_iterator<char>(probe_input)), std::istreambuf_iterator<char>());
+    const auto begin = probe.find("R\"JSON(");
+    check(begin != std::string::npos, "probe layout missing");
+    const auto end = probe.find(")JSON\"", begin);
+    check(end != std::string::npos, "probe layout end missing");
+    auto layout = J::parse(probe.substr(begin + 7, end - begin - 7));
+    const auto layout_hash = layout.at("layout_sha256"); layout.erase("layout_sha256");
+    check(layout_hash == mirage::detail::sha256_hex(layout.dump()) &&
+          layout_hash == schema1.at("layout_sha256"), "public layout pin differs"); ++cases;
     accepts(schema1.dump(), true);
     auto p = read_target_manifest(path);
     check(p.schema_version == 1 && !p.release_build_id && p.build_id == std::string(64, 'c'), "schema1 changed");
@@ -35,7 +48,8 @@ int main() {
       auto bad = schema2; bad["release_build_id"] = value; accepts(bad.dump(), false);
       bad = schema1; bad["release_build_id"] = value; accepts(bad.dump(), false);
     }
-    auto bad = schema2; bad.erase("release_build_id"); accepts(bad.dump(), false);
+    auto bad = schema1; bad["release_build_id"] = std::string(64, 'f'); accepts(bad.dump(), false);
+    bad = schema2; bad.erase("release_build_id"); accepts(bad.dump(), false);
     for (auto base : {schema1, schema2}) {
       for (const auto& item : base.items()) {
         bad = base; bad.erase(item.key()); accepts(bad.dump(), false);

@@ -123,6 +123,8 @@ pub struct TargetProvenance {
     pub workspace_bytes_per_token: u64,
     pub layout_sha256: String,
     pub served_model: String,
+    /// Schema2 ordered-pair release label, distinct from the package producer build_id.
+    /// Equality does not authenticate executable bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_build_id: Option<String>,
 }

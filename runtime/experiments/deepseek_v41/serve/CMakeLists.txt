@@ -95,10 +95,12 @@ target_include_directories(mirage_deepseek_v41_target_manifest PUBLIC ${CMAKE_CU
 target_link_libraries(mirage_deepseek_v41_target_manifest PUBLIC nlohmann_json::nlohmann_json)
 target_compile_options(mirage_deepseek_v41_target_manifest PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(mirage_deepseek_v41_target_manifest_test tests/target_manifest_test.cpp)
-target_link_libraries(mirage_deepseek_v41_target_manifest_test PRIVATE mirage_deepseek_v41_target_manifest)
+target_link_libraries(mirage_deepseek_v41_target_manifest_test PRIVATE mirage_deepseek_v41_target_manifest mirage_sha256)
 target_compile_options(mirage_deepseek_v41_target_manifest_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_compile_definitions(mirage_deepseek_v41_target_manifest_test PRIVATE
-  MIRAGE_TARGET_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/target-schema1.json")
+  MIRAGE_TARGET_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/target-schema1.json"
+  MIRAGE_LAYOUT_PROBE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../nvfp4/probe.cu")
+target_include_directories(mirage_deepseek_v41_target_manifest_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
 add_test(NAME mirage_deepseek_v41_target_manifest_test COMMAND mirage_deepseek_v41_target_manifest_test)
 set_tests_properties(mirage_deepseek_v41_target_manifest_test PROPERTIES TIMEOUT 30)
 target_link_libraries(mirage_cursor_backend_harness PRIVATE mirage_deepseek_v41_target_manifest)
