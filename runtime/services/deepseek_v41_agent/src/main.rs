@@ -577,6 +577,8 @@ mod target_manifest_tests {
         let (raw, _) = tail.split_once(")JSON\"").unwrap();
         let mut layout: Value = serde_json::from_str(raw).unwrap();
         let supplied = layout.as_object_mut().unwrap().remove("layout_sha256").unwrap();
+        // Dependencies enable preserve_order; canonical layout hashing sorts every object.
+        layout.sort_all_objects();
         let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&layout).unwrap()));
         assert_eq!(supplied, digest);
         assert_eq!(fixture(1)["layout_sha256"], supplied);
