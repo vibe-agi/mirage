@@ -1,0 +1,10 @@
+{
+  "cargo_version": "cargo 1.93.1 (083ac5135 2025-12-15)",
+  "json_file_count": 54,
+  "json_tree_id": "d986937104113e8bc0b6c2091d3727cf56bcf662261a8427a9311e830dad8492",
+  "kind": "mirage.v41.nvfp4.pinned-language-trees",
+  "rust_file_count": 125,
+  "rust_tree_id": "d73417e844068a9c7d7cf8c2125fb0e1e21247c5215e971518741265756fe4a3",
+  "rustc_version": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+  "schema_version": 1
+}

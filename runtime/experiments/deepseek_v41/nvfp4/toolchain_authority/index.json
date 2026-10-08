@@ -56,6 +56,11 @@
       "sha256": "e19baa4e125c2bc1a4a17edd40ec4af770115c30dd16a2e53d09a51e7bca29be"
     },
     {
+      "bytes": 417,
+      "path": "language-tree-pins.json",
+      "sha256": "e93effdfab64a92eb7f266cfa6da95f1ff200cb2b70703223f35b87f1cfdcf82"
+    },
+    {
       "bytes": 557,
       "path": "numpy-public-authority.json",
       "sha256": "6732c356d1ea8e3175a8a1a38b444390b3ee5c8437ee38a83f0d0b264857803f"

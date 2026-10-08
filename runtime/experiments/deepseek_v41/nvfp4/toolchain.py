@@ -184,14 +184,20 @@ def prepare_language(downloads: Path, image: str, output: Path) -> dict:
     inner = ("set -eu; "
              "for component in rustc rust-std cargo; do "
              "/bin/sh /distribution/${component}-1.93.1-aarch64-unknown-linux-gnu/install.sh "
-             "--prefix=/opt/rust --disable-ldconfig; done; "
-             "/opt/rust/bin/rustc -Vv; /opt/rust/bin/cargo -V")
+             "--prefix=/opt/rust-1.93.1 --disable-ldconfig; done; "
+             "/opt/rust-1.93.1/bin/rustc -Vv; /opt/rust-1.93.1/bin/cargo -V")
     name = "mirage-v41-rust-" + hashlib.sha256(str(output).encode()).hexdigest()[:16]
     command = ["docker", "run", "--rm", "--name", name, "--label", f"mirage.job={name}",
                "--network", "none", "--read-only", "--user", f"{os.getuid()}:{os.getgid()}",
                "--cpus", "4", "--memory", "6g", "--tmpfs", "/tmp:rw,size=2g",
-               "-v", f"{distribution}:/distribution:ro", "-v", f"{rust_prefix}:/opt/rust:rw",
+               "-v", f"{distribution}:/distribution:ro", "-v", f"{rust_prefix}:/opt/rust-1.93.1:rw",
                "--entrypoint", "/bin/sh", image, "-ec", inner]
+    components = [{"name": Path(rust["artifacts"][component]["xz_url"]).name,
+                   "sha256": rust["artifacts"][component]["xz_hash"],
+                   "bytes": (downloads / Path(rust["artifacts"][component]["xz_url"]).name).stat().st_size}
+                  for component in ("rustc", "rust-std", "cargo")]
+    _write_json(output / "language-launch.json", {"command": command, "components": components,
+                                                  "json_source": str(json_roots[0].parent)})
     try:
         _command(command, 900, output, "install-rust")
     except BuildError:
@@ -201,6 +207,8 @@ def prepare_language(downloads: Path, image: str, output: Path) -> dict:
                "json_archive_sha256": _sha(downloads / "json.tar.xz"),
                "rust_prefix": str(rust_prefix), "rust_manifest_sha256": rust["sha256"],
                "rust_tree": inventory_tree(rust_prefix), "json_tree": inventory_tree(json_roots[0].parent),
+               "components": components, "exit_code": 0,
+               "stdout_tail": (output / "install-rust.stdout").read_text(errors="replace")[-4096:],
                "offline": True, "gpu_used": False}
     _write_json(output / "language-completion.json", receipt)
     return receipt

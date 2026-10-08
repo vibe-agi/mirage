@@ -7,6 +7,8 @@ mode only verifies immutable input bytes and assembles a release identity.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -231,6 +233,115 @@ def _verify_vendor(root: Path, receipt: dict, lock_authority: dict) -> None:
                 raise BuildError("vendor file checksum differs")
 
 
+def _selected_debs(root_by_group: dict) -> dict[str, str]:
+    _strict(root_by_group, {"nvidia", "ubuntu"}, "selected package roots")
+    expected = {}
+    for group, authority_name, count in (("nvidia", "cuda-selected-closure.json", 19),
+                                         ("ubuntu", "ubuntu-selected-closure.json", 137)):
+        rows = _json(AUTHORITY.parent / authority_name)["records"]
+        if len(rows) != count:
+            raise BuildError("selected package authority count differs")
+        root = Path(root_by_group[group]).expanduser().resolve(strict=True)
+        selected_names = set()
+        for row in rows:
+            name = PurePosixPath(row["Filename"]).name
+            if not name.endswith(".deb") or row["Package"] in expected:
+                raise BuildError("selected package authority duplicate/filename differs")
+            selected_names.add(name)
+            verify_file(root / name, {"bytes": int(row["Size"]), "sha256": row["SHA256"]})
+            expected[row["Package"]] = row["Version"]
+        if {path.name for path in root.iterdir()} != selected_names:
+            raise BuildError("selected package root contains undeclared files")
+    return expected
+
+
+def _installed_image(image: str, base_id: str, dpkg_path: Path,
+                     expected_packages: dict[str, str]) -> dict:
+    inspect = subprocess.run(["docker", "image", "inspect", image], capture_output=True,
+                             text=True, timeout=30, check=False)
+    if inspect.returncode:
+        raise BuildError("derived image inspect failed")
+    try:
+        body = json.loads(inspect.stdout)[0]
+    except (ValueError, IndexError, TypeError) as exc:
+        raise BuildError("derived image inspect malformed") from exc
+    official = _json(AUTHORITY.parent / "cuda-base-image-arm64-config.json")
+    base_layers = official["rootfs"]["diff_ids"]
+    if (body.get("Id") != image or body.get("Architecture") != "arm64" or
+            body.get("Os") != "linux" or body.get("RootFS", {}).get("Layers", [])[:len(base_layers)] != base_layers or
+            len(body.get("RootFS", {}).get("Layers", [])) <= len(base_layers)):
+        raise BuildError("derived image does not extend pinned public arm64 base")
+    name = "mirage-v41-nvfp4-dpkg-" + image[7:23]
+    command = ["docker", "run", "--rm", "--name", name, "--network", "none", "--read-only",
+               "--cpus", "2", "--memory", "1g", "--entrypoint", "/usr/bin/dpkg-query", image,
+               "-W", "-f=${Package}\\t${Version}\\n"]
+    try:
+        query = subprocess.run(command, capture_output=True, timeout=90, check=False)
+    except subprocess.TimeoutExpired as exc:
+        subprocess.run(["docker", "kill", name], capture_output=True, timeout=30, check=False)
+        raise BuildError("live package inventory probe timed out") from exc
+    if query.returncode or query.stdout != dpkg_path.read_bytes():
+        raise BuildError("live derived image package inventory differs")
+    actual = {}
+    for line in query.stdout.decode().splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2 or parts[0] in actual:
+            raise BuildError("installed package inventory malformed")
+        actual[parts[0]] = parts[1]
+    if any(actual.get(name) != version for name, version in expected_packages.items()):
+        raise BuildError("installed package versions differ from public closure")
+    return {"base_image_id": base_id, "image_id": image, "dpkg_inventory_sha256": _sha(dpkg_path),
+            "selected_package_count": len(expected_packages), "selected_packages": expected_packages,
+            "installed_packages": actual}
+
+
+def _verify_language(paths: dict, identities: dict, image: str) -> dict:
+    pins = _json(AUTHORITY.parent / "language-tree-pins.json")
+    for name in ("json", "rust"):
+        if (identities[name]["tree_id"] != pins[name + "_tree_id"] or
+                identities[name]["file_count"] != pins[name + "_file_count"]):
+            raise BuildError("installed language tree differs from pinned public extraction")
+    official = _authority()
+    if identities["json_archive"]["sha256"] != official["json_source"]["sha256"]:
+        raise BuildError("official JSON archive differs")
+    rust_authority = _json(AUTHORITY.parent / "rust-public-authority.json")
+    for component in ("rustc", "rust-std", "cargo"):
+        if identities[component + "_archive"]["sha256"] != rust_authority["artifacts"][component]["xz_hash"]:
+            raise BuildError("official Rust archive differs")
+    receipt = _json(paths["language_receipt"])
+    launch = _json(paths["language_launch"])
+    components = receipt.get("components")
+    def component_map(rows: Any) -> dict:
+        if not isinstance(rows, list) or len(rows) != 3 or any(not isinstance(row, dict) for row in rows):
+            raise BuildError("language component receipt malformed")
+        mapped = {row.get("name"): {"bytes": row.get("bytes"), "sha256": row.get("sha256")}
+                  for row in rows}
+        if len(mapped) != 3:
+            raise BuildError("language component receipt duplicate")
+        return mapped
+    expected = {Path(rust_authority["artifacts"][c]["xz_url"]).name:
+                identities[c + "_archive"] for c in ("rustc", "rust-std", "cargo")}
+    if (receipt.get("exit_code") != 0 or receipt.get("gpu_used") is not False or
+            component_map(components) != expected or
+            Path(receipt.get("json_source", "")).resolve() != paths["json"] or
+            Path(receipt.get("rust_prefix", "")).resolve() != paths["rust"] or
+            pins["rustc_version"] not in receipt.get("stdout_tail", "") or
+            pins["cargo_version"] not in receipt.get("stdout_tail", "")):
+        raise BuildError("language preparation receipt does not join pinned inputs")
+    command = launch.get("command", launch.get("argv"))
+    if (not isinstance(command, list) or image not in command or "--network" not in command or
+            command.index("--network") + 1 >= len(command) or
+            command[command.index("--network") + 1] != "none"):
+        raise BuildError("language install command/image differs")
+    joined = " ".join(command)
+    if (str(paths["rust"]) not in joined or str(paths["json"]) not in str(launch) or
+            component_map(launch.get("components")) != expected):
+        raise BuildError("language launch mounts/components differ")
+    return {"json_archive": identities["json_archive"],
+            "rust_archives": {c: identities[c + "_archive"] for c in ("rustc", "rust-std", "cargo")},
+            "json_tree_id": identities["json"]["tree_id"], "rust_tree_id": identities["rust"]["tree_id"]}
+
+
 def _native_commands() -> list[list[Any]]:
     configure = ["cmake", "-S", "/workspace/src/runtime", "-B", "/workspace/output/native", "-G", "Unix Makefiles",
         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=/usr/bin/g++-13",
@@ -249,7 +360,11 @@ def _native_commands() -> list[list[Any]]:
         "-DMIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE=/metadata/toolchain.json"]
     build = ["cmake", "--build", "/workspace/output/native", "--parallel", "2", "--target", *NATIVE_TARGETS]
     ctest = ["ctest", "--test-dir", "/workspace/output/native", "--output-on-failure", "-R", CPU_CTEST]
-    return [["configure", configure, 120], ["build", build, 1500], ["cpu-ctest", ctest, 180]]
+    aot = ["python3", "-m", "runtime.backends.deepseek_v41_ffn.aot.generate", "verify",
+           "--manifest", "/workspace/src/runtime/backends/deepseek_v41_ffn/aot/manifest.json",
+           "--artifacts", "/workspace/output/native/resident-aot/artifacts.json"]
+    return [["configure", configure, 120], ["build", build, 1500],
+            ["aot-verify", aot, 180], ["cpu-ctest", ctest, 180]]
 
 
 def _cargo_commands() -> list[list[Any]]:
@@ -277,14 +392,14 @@ for name,argv,limit in json.loads(sys.argv[1]):
  if code: raise SystemExit(code)
 '''
 
-_ELF_INVENTORY = r'''import hashlib,json,pathlib,re,subprocess
+_ELF_INVENTORY = r'''import hashlib,json,pathlib,re,shutil,subprocess
 root=pathlib.Path('/workspace/output')
 names=['mirage_deepseek_v41_serve','mirage_deepseek_v41_fp8_gemv_test',
  'mirage_deepseek_v41_engram_hash_driver_test','mirage_deepseek_v41_nvfp4_descriptor_contract_test',
  'mirage_deepseek_v41_nvfp4_ffn_test','mirage_cursor_backend_harness',
  'mirage_deepseek_v41_target_manifest_test','mirage_session_backend_service_test',
  'mirage_cursor_backend_service_test','mirage-model-server']
-libraries={}; binaries=[]; missing=set()
+libraries={}; binaries=[]; observations=[]; missing=set()
 def digest(path):
  h=hashlib.sha256()
  with open(path,'rb') as f:
@@ -298,7 +413,8 @@ for name in names:
  needed=subprocess.run(['readelf','-d',str(binary)],capture_output=True,text=True,timeout=20,check=True).stdout
  direct=sorted(re.findall(r'\(NEEDED\).*?\[(.*?)\]',needed))
  proc=subprocess.run(['ldd',str(binary)],capture_output=True,text=True,timeout=20,check=True)
- binaries.append({'name':name,'needed':direct,'ldd':proc.stdout})
+ resolved=[]
+ observations.append({'name':name,'ldd_stdout':proc.stdout,'ldd_stderr':proc.stderr})
  for line in proc.stdout.splitlines():
   if '=> not found' in line:
    missing.add(line.split('=>')[0].strip()); continue
@@ -306,16 +422,25 @@ for name in names:
   if not match: match=re.search(r'^\s*(/\S+)',line)
   if not match: continue
   location=pathlib.Path(match.group(1)); real=location.resolve()
+  resolved.append({'soname':line.split('=>')[0].strip() if '=>' in line else location.name,
+                   'resolved_path':str(real)})
   if str(real) in libraries: continue
   owner=subprocess.run(['dpkg-query','-S',str(location)],capture_output=True,text=True,timeout=20)
   if owner.returncode: owner=subprocess.run(['dpkg-query','-S',str(real)],capture_output=True,text=True,timeout=20)
   if owner.returncode: raise SystemExit('unowned runtime library: '+str(location))
-  libraries[str(real)]={'soname_path':str(location),'bytes':real.stat().st_size,
+  stored='runtime-libraries/'+str(real).lstrip('/')
+  target=root/stored;target.parent.mkdir(parents=True,exist_ok=True)
+  shutil.copyfile(real,target)
+  if digest(target)!=digest(real): raise SystemExit('copied runtime library changed')
+  libraries[str(real)]={'soname_path':str(location),'stored_path':stored,'bytes':real.stat().st_size,
    'sha256':digest(real),'dpkg_owner':owner.stdout.strip()}
+ binaries.append({'name':name,'needed':direct,'resolved':sorted(resolved,key=lambda x:(x['soname'],x['resolved_path']))})
 if missing-{'libcuda.so.1'}: raise SystemExit('unresolved runtime libraries: '+repr(sorted(missing)))
 if any('/stubs/' in key for key in libraries): raise SystemExit('CUDA link stub in runtime closure')
 root.joinpath('runtime-closure.json').write_text(json.dumps({'schema_version':1,
  'binaries':binaries,'libraries':libraries,'missing_host_driver':sorted(missing)},sort_keys=True,indent=2)+'\n')
+root.joinpath('runtime-ldd-observation.json').write_text(json.dumps({'schema_version':1,
+ 'binaries':observations},sort_keys=True,indent=2)+'\n')
 '''
 
 
@@ -373,9 +498,29 @@ def _output_artifacts(output: Path) -> tuple[list[dict], dict]:
     receipt_path = output / "native/resident-aot/artifacts.json"
     aot = _json(receipt_path)
     artifacts = aot.get("artifacts")
-    if (aot.get("mode") != "public-source" or not isinstance(aot.get("artifact_set_id"), str) or
-            not HEX.fullmatch(aot["artifact_set_id"]) or not isinstance(artifacts, list) or len(artifacts) != 27):
+    from runtime.backends.deepseek_v41_ffn.aot import generate as aot_generator
+    FROZEN, LOCAL, SCHEMA = aot_generator.FROZEN, aot_generator.LOCAL, aot_generator.SCHEMA
+    source_manifest = ROOT.parents[2] / "backends/deepseek_v41_ffn/aot/manifest.json"
+    recipe = aot.get("recipe")
+    if (set(aot) != {"schema", "mode", "input_manifest_sha256", "recipe", "recipe_id",
+                     "artifacts", "artifact_set_id", "validation", "provenance"} or
+            aot["schema"] != SCHEMA or aot["mode"] != "public-source" or
+            aot["validation"] != {"cpu_build": "passed", "gpu_execution": "not_run"} or
+            not isinstance(artifacts, list) or len(artifacts) != 27 or
+            not isinstance(recipe, dict) or
+            aot["input_manifest_sha256"] != _sha(source_manifest) or
+            recipe.get("input_manifest_sha256") != aot["input_manifest_sha256"] or
+            recipe.get("generator_sha256") != _sha(Path(aot_generator.__file__)) or
+            recipe.get("wheel_sha256") != _authority()["tilelang_wheel"]["sha256"] or
+            aot["recipe_id"] != canonical_digest(recipe, "mirage.v41.resident-aot-recipe.v1") or
+            aot["artifact_set_id"] != canonical_digest(
+                {"recipe_id": aot["recipe_id"], "artifacts": artifacts}, SCHEMA)):
         raise BuildError("source-mode resident AOT receipt incomplete")
+    if (any(not isinstance(row, dict) for row in artifacts) or
+            [row.get("symbol") for row in artifacts] != sorted(FROZEN | LOCAL) or
+            any(row.get("relative_path") != f"cubins/{row['symbol']}.cubin" or
+                row.get("code_arch") != "sm_121" for row in artifacts)):
+        raise BuildError("source-mode resident AOT symbol closure differs")
     cubins = [_artifact(p, output) for p in sorted((receipt_path.parent / "cubins").rglob("*.cubin"))]
     if len(cubins) != 27:
         raise BuildError("resident cubin count differs")
@@ -387,6 +532,54 @@ def _output_artifacts(output: Path) -> tuple[list[dict], dict]:
         raise BuildError("resident receipt/cubin bytes differ")
     return result, {"receipt": _artifact(receipt_path, output), "artifact_set_id": aot["artifact_set_id"],
                     "cubins": cubins}
+
+
+def _runtime_closure(output: Path, artifacts: list[dict], installed_packages: dict | None = None) -> dict:
+    path = output / "runtime-closure.json"
+    body = _json(path)
+    _strict(body, {"schema_version", "binaries", "libraries", "missing_host_driver"}, "runtime closure")
+    if body["schema_version"] != 1 or body["missing_host_driver"] != ["libcuda.so.1"]:
+        raise BuildError("runtime closure driver contract differs")
+    if (not isinstance(body["binaries"], list) or
+            any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                for row in body["binaries"]) or
+            sorted(row.get("name") for row in body["binaries"]) !=
+            sorted(row["name"] for row in artifacts)):
+        raise BuildError("runtime closure executable set differs")
+    if not isinstance(body["libraries"], dict) or not body["libraries"]:
+        raise BuildError("runtime library closure missing")
+    copied = []
+    for absolute, row in sorted(body["libraries"].items()):
+        _strict(row, {"soname_path", "stored_path", "bytes", "sha256", "dpkg_owner"}, "runtime library")
+        if (not absolute.startswith("/") or "/stubs/" in absolute or
+                not isinstance(row["dpkg_owner"], str) or
+                not row["dpkg_owner"] or not isinstance(row["soname_path"], str) or
+                not row["soname_path"].startswith("/") or
+                row["stored_path"] != "runtime-libraries/" + absolute.lstrip("/")):
+            raise BuildError("runtime library path/owner differs")
+        if installed_packages is not None:
+            owners = [part.split(":", 1)[0] for part in row["dpkg_owner"].split(": ")[0].split(", ")]
+            if not owners or any(owner not in installed_packages for owner in owners):
+                raise BuildError("runtime library owner absent from installed package inventory")
+        stored = output / _safe_rel(row["stored_path"])
+        verify_file(stored, {"bytes": row["bytes"], "sha256": row["sha256"]})
+        copied.append({"path": row["stored_path"], "bytes": row["bytes"], "sha256": row["sha256"]})
+    for row in body["binaries"]:
+        _strict(row, {"name", "needed", "resolved"}, "runtime executable")
+        if (not isinstance(row["needed"], list) or not isinstance(row["resolved"], list) or
+                any(not isinstance(x, str) or not x for x in row["needed"])):
+            raise BuildError("runtime ELF NEEDED record differs")
+        for entry in row["resolved"]:
+            _strict(entry, {"soname", "resolved_path"}, "ELF resolution")
+            if entry["resolved_path"] not in body["libraries"]:
+                raise BuildError("ELF resolution outside retained closure")
+    linked = " ".join(body["libraries"])
+    for required in ("libnccl", "libcudart", "libcublas", "libcrypto", "libstdc++", "libgcc_s", "libc.so"):
+        if required not in linked:
+            raise BuildError(f"ELF runtime library missing: {required}")
+    return {"receipt": _artifact(path, output), "libraries": body["libraries"],
+            "files": sorted(copied, key=lambda x: x["path"]),
+            "missing_host_driver": body["missing_host_driver"]}
 
 
 def _preflight_local(config: dict) -> tuple[dict, dict]:
@@ -411,32 +604,52 @@ def _preflight_local(config: dict) -> tuple[dict, dict]:
         raise BuildError("public authority index differs")
     if manifest["source_inventory_sha256"] != source_identity["inventory"]["sha256"]:
         raise BuildError("source inventory differs from inputs manifest")
-    _strict(config["toolchain"], {"image_id", "receipt", "dpkg_inventory"}, "toolchain")
+    _strict(config["toolchain"], {"image_id", "receipt", "dpkg_inventory",
+                                  "install_launch", "deb_roots"}, "toolchain")
     image = config["toolchain"]["image_id"]
     if not isinstance(image, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise BuildError("derived image ID must be full sha256")
     tool_receipt, tool_pin = _descriptor(config["toolchain"]["receipt"], "toolchain receipt")
     dpkg_path, dpkg_pin = _descriptor(config["toolchain"]["dpkg_inventory"], "dpkg inventory")
+    launch_path, launch_pin = _descriptor(config["toolchain"]["install_launch"], "installation launch")
     if manifest["toolchain_receipt_sha256"] != tool_pin["sha256"]:
         raise BuildError("toolchain receipt differs from inputs manifest")
     receipt_body = _json(tool_receipt)
+    base = _json(AUTHORITY.parent / "cuda-base-image-authority.json")
+    base_id = base["config_digest"]
     if (receipt_body.get("installed_image_id") != image or
+            receipt_body.get("base_image_id") != base_id or
             receipt_body.get("dpkg_inventory_sha256") != dpkg_pin["sha256"] or
             receipt_body.get("offline") is not True or
+            receipt_body.get("gpu_used") is not False or
             receipt_body.get("verified_selected_packages") != 156):
         raise BuildError("toolchain installation receipt failed")
-    if not dpkg_path.read_text().strip():
-        raise BuildError("empty installed package inventory")
+    launch = _json(launch_path)
+    install_argv = launch.get("command", launch.get("argv"))
+    if (not isinstance(install_argv, list) or base_id not in install_argv or
+            "--network" not in install_argv or
+            install_argv.index("--network") + 1 >= len(install_argv) or
+            install_argv[install_argv.index("--network") + 1] != "none"):
+        raise BuildError("installation launch/base/offline evidence differs")
+    expected_packages = _selected_debs(config["toolchain"]["deb_roots"])
+    if any(str(Path(config["toolchain"]["deb_roots"][group]).expanduser().resolve()) not in str(install_argv)
+           for group in ("nvidia", "ubuntu")):
+        raise BuildError("installation launch does not mount verified selected packages")
+    tool_identity = _installed_image(image, base_id, dpkg_path, expected_packages)
     deps = config["dependencies"]
-    _strict(deps, {"cutlass", "json", "wheel", "provenance", "rust", "vendor", "vendor_receipt"}, "dependencies")
+    _strict(deps, {"cutlass", "json", "wheel", "provenance", "rust", "vendor", "vendor_receipt",
+                   "json_archive", "rustc_archive", "rust-std_archive", "cargo_archive",
+                   "language_receipt", "language_launch"}, "dependencies")
     paths, identities = {}, {}
     for name in ("cutlass", "json", "rust", "vendor"):
         paths[name], identities[name] = _tree(deps[name], name)
-    for name in ("wheel", "provenance", "vendor_receipt"):
+    for name in ("wheel", "provenance", "vendor_receipt", "json_archive", "rustc_archive",
+                 "rust-std_archive", "cargo_archive", "language_receipt", "language_launch"):
         paths[name], identities[name] = _descriptor(deps[name], name)
     if identities["wheel"] != {k: authority["tilelang_wheel"][k] for k in ("bytes", "sha256")}:
         raise BuildError("TileLang public wheel pin differs")
     _verify_cutlass_authority(paths["cutlass"], Path(deps["cutlass"]["inventory"]["path"]))
+    language_identity = _verify_language(paths, identities, image)
     if manifest["dependency_identities"] != identities:
         raise BuildError("dependency identities differ from inputs manifest")
     lock = source / "runtime/services/deepseek_v41_agent/Cargo.lock"
@@ -454,15 +667,56 @@ def _preflight_local(config: dict) -> tuple[dict, dict]:
         raise BuildError("finite command bounds required")
     inputs = {"source": {"origin": config["source"]["origin"], "revision": config["source"]["revision"],
                          "export": export_pin, **source_identity},
-              "inputs_manifest": manifest_pin, "authority_index_sha256": _sha(AUTHORITY),
-              "toolchain": {"image_id": image, "receipt": tool_pin, "dpkg_inventory": dpkg_pin},
-              "dependencies": identities}
-    return {"source": source, "paths": paths, "image": image, "bounds": bounds}, inputs
+              "authority_index_sha256": _sha(AUTHORITY), "toolchain": tool_identity,
+              "dependencies": {key: identities[key] for key in ("cutlass", "json", "wheel", "provenance",
+                                                              "rust", "vendor", "vendor_receipt")},
+              "language": language_identity}
+    observations = {"inputs_manifest": manifest_pin, "toolchain_install_receipt": tool_pin,
+                    "toolchain_install_launch": launch_pin, "language_receipt": identities["language_receipt"],
+                    "language_launch": identities["language_launch"]}
+    return {"source": source, "paths": paths, "image": image, "bounds": bounds,
+            "observations": observations}, inputs
 
 
 def _write_json(path: Path, value: Any) -> None:
     path.write_bytes(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False,
                                 allow_nan=False).encode() + b"\n")
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _publish_pending(pending: Path, output: Path) -> None:
+    """Durably publish a completed tree without replacing a racing destination."""
+    if any(path.is_symlink() for path in (output, *output.parents)):
+        raise BuildError("output path contains a symlink")
+    for path in pending.rglob("*"):
+        if path.is_symlink():
+            raise BuildError("pending output contains a symlink")
+        if path.is_file():
+            with path.open("rb") as stream:
+                os.fsync(stream.fileno())
+    for directory in sorted((p for p in pending.rglob("*") if p.is_dir()),
+                            key=lambda p: len(p.parts), reverse=True):
+        _fsync_directory(directory)
+    _fsync_directory(pending)
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise BuildError("Linux renameat2 is required for immutable publication")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(pending), -100, os.fsencode(output), 1) != 0:
+        reason = ctypes.get_errno()
+        if reason == errno.EEXIST:
+            raise BuildError("output appeared during immutable publication")
+        raise OSError(reason, os.strerror(reason), str(output))
+    _fsync_directory(output.parent)
 
 
 def _local(config: dict, output: Path) -> dict:
@@ -505,26 +759,18 @@ def _local(config: dict, output: Path) -> dict:
                       [["elf-inventory", ["python3", "-c", _ELF_INVENTORY], 120]],
                       {"PATH": "/usr/local/cuda-13.0/bin:/usr/bin:/bin"}, 180, "4g")
     artifacts, aot = _output_artifacts(pending)
-    elf_path = pending / "runtime-closure.json"
-    elf_body = _json(elf_path)
-    if not elf_body.get("libraries") or len(elf_body.get("binaries", [])) != len(artifacts):
-        raise BuildError("ELF runtime closure incomplete")
-    linked_names = " ".join(elf_body["libraries"])
-    for required in ("libnccl", "libcudart", "libcublas", "libcrypto", "libstdc++", "libgcc_s", "libc.so"):
-        if required not in linked_names:
-            raise BuildError(f"ELF runtime library missing: {required}")
-    library_identity = {"receipt": _artifact(elf_path, pending),
-                        "libraries": elf_body["libraries"],
-                        "missing_host_driver": elf_body["missing_host_driver"]}
+    library_identity = _runtime_closure(pending, artifacts, inputs["toolchain"]["installed_packages"])
+    ldd_observation = _artifact(pending / "runtime-ldd-observation.json", pending)
     identity = {"host_id": config["host_id"], "rank": config["rank"], "inputs": inputs,
                 "artifacts": artifacts, "aot": aot, "runtime_libraries": library_identity,
                 "required_cpu_gates": ["cpu-ctest", "cargo-schema-test", "cargo-health-test"]}
     local_id = canonical_digest(identity, "mirage.v41.nvfp4.local-build.v1")
     receipt = {"schema_version": 1, "kind": "mirage.v41.nvfp4.local-build", "state": "candidate",
                "local_build_id": local_id, "identity": identity, "execution": {"native": native, "rust": rust, "elf": elf},
+               "observations": {**resolved["observations"], "ldd": ldd_observation},
                "gpu_evidence": "not_run", "runtime_prerequisite": "host-injected libcuda/driver required at deployment"}
     _write_json(pending / "local-build.json", receipt)
-    pending.rename(output)
+    _publish_pending(pending, output)
     return receipt
 
 
@@ -541,18 +787,58 @@ def _bundle(root: Path, inventory: list[dict]) -> dict:
     return {"bundle_id": canonical_digest(inventory, "mirage.v41.nvfp4.artifact-bundle.v1"), "files": inventory}
 
 
+def _completed_cpu_execution(execution: dict) -> None:
+    _strict(execution, {"native", "rust", "elf"}, "local CPU execution")
+    for group, commands in (("native", _native_commands()), ("rust", _cargo_commands()),
+                            ("elf", [["elf-inventory", ["python3", "-c", _ELF_INVENTORY], 120]])):
+        record = execution[group]
+        if not isinstance(record, dict) or record.get("outer_exit_code") != 0:
+            raise BuildError("local CPU container did not finish")
+        phases = record.get("phases")
+        if not isinstance(phases, list) or len(phases) != len(commands):
+            raise BuildError("required CPU command inventory differs")
+        for observed, (_, expected_argv, _) in zip(phases, commands):
+            if (not isinstance(observed, dict) or observed.get("argv") != expected_argv or
+                    observed.get("exit_code") != 0 or observed.get("timeout") is not False):
+                raise BuildError("required CPU command failed or differs")
+
+
 def _pair_host(row: dict) -> tuple[dict, dict]:
     _strict(row, {"host_id", "rank", "local_receipt", "artifact_bundle"}, "pair host")
     if type(row["rank"]) is not int or row["rank"] not in (0, 1):
         raise BuildError("pair rank must be 0 or 1")
     receipt_path, receipt_pin = _descriptor(row["local_receipt"], "local receipt")
     receipt = _json(receipt_path)
-    if receipt.get("local_build_id") != canonical_digest(receipt.get("identity"), "mirage.v41.nvfp4.local-build.v1"):
+    _strict(receipt, {"schema_version", "kind", "state", "local_build_id", "identity",
+                      "execution", "observations", "gpu_evidence", "runtime_prerequisite"}, "local receipt")
+    if (receipt["schema_version"] != 1 or receipt["kind"] != "mirage.v41.nvfp4.local-build" or
+            receipt.get("local_build_id") != canonical_digest(receipt.get("identity"), "mirage.v41.nvfp4.local-build.v1")):
         raise BuildError("local receipt ID differs")
+    _strict(receipt["identity"], {"host_id", "rank", "inputs", "artifacts", "aot",
+                                   "runtime_libraries", "required_cpu_gates"}, "local identity")
     if (receipt.get("state") != "candidate" or receipt.get("gpu_evidence") != "not_run" or
-            receipt.get("identity", {}).get("rank") != row["rank"] or
-            receipt.get("identity", {}).get("host_id") != row["host_id"]):
+            receipt["identity"]["rank"] != row["rank"] or
+            receipt["identity"]["host_id"] != row["host_id"]):
         raise BuildError("local receipt host/rank/state differs")
+    _strict(receipt["identity"]["inputs"], {"source", "authority_index_sha256", "toolchain",
+                                               "dependencies", "language"}, "local input identity")
+    _strict(receipt["identity"]["inputs"]["toolchain"],
+            {"base_image_id", "image_id", "dpkg_inventory_sha256", "selected_package_count",
+             "selected_packages", "installed_packages"}, "local toolchain identity")
+    tool = receipt["identity"]["inputs"]["toolchain"]
+    expected_versions = {row["Package"]: row["Version"] for name in
+                         ("cuda-selected-closure.json", "ubuntu-selected-closure.json")
+                         for row in _json(AUTHORITY.parent / name)["records"]}
+    if (receipt["identity"]["inputs"]["authority_index_sha256"] != _sha(AUTHORITY) or
+            tool["base_image_id"] != _json(AUTHORITY.parent / "cuda-base-image-authority.json")["config_digest"] or
+            not isinstance(tool["image_id"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", tool["image_id"]) or
+            tool["selected_package_count"] != 156 or tool["selected_packages"] != expected_versions or
+            not isinstance(tool["installed_packages"], dict) or
+            any(tool["installed_packages"].get(key) != value for key, value in expected_versions.items())):
+        raise BuildError("local public toolchain identity differs")
+    if receipt["identity"]["required_cpu_gates"] != ["cpu-ctest", "cargo-schema-test", "cargo-health-test"]:
+        raise BuildError("required CPU gate identity differs")
+    _completed_cpu_execution(receipt["execution"])
     _strict(row["artifact_bundle"], {"root", "inventory"}, "artifact bundle")
     root = Path(row["artifact_bundle"]["root"]).expanduser().resolve(strict=True)
     manifest_path, manifest_pin = _descriptor(row["artifact_bundle"]["inventory"], "bundle inventory")
@@ -561,8 +847,16 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
     if manifest["schema_version"] != 1:
         raise BuildError("bundle inventory schema differs")
     bundle = _bundle(root, manifest["files"])
+    actual_artifacts, actual_aot = _output_artifacts(root)
+    actual_libraries = _runtime_closure(root, actual_artifacts,
+                                        receipt["identity"]["inputs"]["toolchain"]["installed_packages"])
+    if (receipt["identity"]["artifacts"] != actual_artifacts or
+            receipt["identity"]["aot"] != actual_aot or
+            receipt["identity"]["runtime_libraries"] != actual_libraries):
+        raise BuildError("local executable/AOT/runtime closure identity differs")
     required = (receipt["identity"]["artifacts"] + receipt["identity"]["aot"]["cubins"] +
-                   [receipt["identity"]["aot"]["receipt"], receipt["identity"]["runtime_libraries"]["receipt"]])
+                   [receipt["identity"]["aot"]["receipt"], receipt["identity"]["runtime_libraries"]["receipt"]] +
+                   receipt["identity"]["runtime_libraries"]["files"])
     required = [{key: record[key] for key in ("path", "bytes", "sha256")} for record in required]
     if manifest["files"] != sorted(required, key=lambda x: x["path"]):
         raise BuildError("local artifact bundle file set differs")
@@ -577,12 +871,148 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
 def derive_target(base: dict, release_build_id: str) -> dict:
     if not isinstance(release_build_id, str) or not HEX.fullmatch(release_build_id):
         raise BuildError("release ID must be a full SHA256")
-    if base.get("schema_version") != 1 or "release_build_id" in base:
-        raise BuildError("target base must be schema1 without release ID")
+    _strict(base, {"schema_version", "kind", "source_revision", "overlay_sha256",
+                   "build_id", "layout_sha256", "package_sha256", "activation_sha256",
+                   "model_id", "kernel_id", "target_sm", "code_arch", "quantization_id",
+                   "served_model", "block_bytes", "workspace_bytes_per_token"}, "target base")
+    pinned = {"schema_version": 1, "kind": "mirage.v41.target",
+              "source_revision": "3431dde3247c13b5957f682b1e3c6fcae2566079",
+              "overlay_sha256": "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5",
+              "layout_sha256": "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510",
+              "model_id": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+              "kernel_id": "deepseek_v41.nvfp4_routed_expert.v1", "target_sm": "sm_121",
+              "code_arch": "sm_121a", "quantization_id": "nvfp4-e2m1-e4m3-group16-w4a4-v1",
+              "served_model": "deepseek-v4.1-flash", "block_bytes": 19_910_656,
+              "workspace_bytes_per_token": 11_149_568}
+    if any(base[key] != expected for key, expected in pinned.items()):
+        raise BuildError("target native allow-list differs")
+    if (not isinstance(base["build_id"], str) or not HEX.fullmatch(base["build_id"]) or
+            any(not isinstance(base[key], list) or len(base[key]) != 2 or
+                any(not isinstance(value, str) or not HEX.fullmatch(value) for value in base[key])
+                for key in ("package_sha256", "activation_sha256"))):
+        raise BuildError("target rank hash contract differs")
     value = dict(base)
     value["schema_version"] = 2
     value["release_build_id"] = release_build_id
     return value
+
+
+def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> tuple[dict, dict]:
+    from mirage.adapters.deepseek_v41_native_overlay import OVERLAY_MODEL, OVERLAY_REVISION, PATCH_SHA256
+    from mirage.adapters.deepseek_v41_nvfp4_pack import KERNEL_ID, QUANTIZATION_ID, load_nvfp4_kernel_layout
+    from mirage.model_package import verify_model_package
+    from mirage.errors import MirageError
+    _strict(item, {"rank", "root", "inventory", "build_id", "package_sha256"}, "package")
+    if item["rank"] != rank or not all(isinstance(item[k], str) and HEX.fullmatch(item[k])
+                                      for k in ("build_id", "package_sha256")):
+        raise BuildError("package rank/identity differs")
+    root = Path(item["root"]).expanduser().resolve(strict=True)
+    if root.name != "model":
+        raise BuildError("package root must be the native model directory")
+    inventory_path, inventory_pin = _descriptor(item["inventory"], "package inventory")
+    inventory = _json(inventory_path)
+    _strict(inventory, {"schema_version", "files"}, "package inventory body")
+    if inventory["schema_version"] != 1:
+        raise BuildError("package inventory schema differs")
+    tree_id = verify_tree(root, inventory["files"])
+    if item["package_sha256"] != _sha(root / "model.index.json"):
+        raise BuildError("package SHA differs from native model.index.json bytes")
+    try:
+        verified = verify_model_package(root, payload_hashes=False)
+        layout = load_nvfp4_kernel_layout(root.parent / "kernel-layout.json")
+    except (MirageError, OSError, ValueError) as exc:
+        raise BuildError("native portable package/schema verification failed") from exc
+    stage = root.parent
+    model = _json(root / "model.index.json")
+    plan = _json(root / "plan.json")
+    producer = _json(stage / "package-identity.json")
+    source = _json(source_path)
+    overlay = _json(stage / "overlay-manifest.json")
+    overlay_provenance = _json(stage / "overlay-provenance.json")
+    overlay_verification = _json(stage / "overlay-verification.json")
+    expected_build = hashlib.sha256(_canonical({"compiler_id": "mirage.deepseek_v41.nvfp4.v1",
+        "package_schema_version": 1, "target_sm": "sm_121", "kernel_id": KERNEL_ID,
+        "quantization_id": QUANTIZATION_ID, "kernel_layout_sha256": layout.layout_sha256,
+        "scratch_bytes": layout.scratch_bytes, "alignment": layout.alignment})).hexdigest()
+    if (producer.get("schema_version") != 1 or producer.get("tp_rank") != rank or
+            producer.get("build_identity_sha256") != expected_build or item["build_id"] != expected_build or
+            producer.get("kernel_layout_sha256") != layout.layout_sha256 or
+            producer.get("model_id") != "nvidia/DeepSeek-V4.1-Flash-NVFP4" or
+            producer.get("revision") != "3431dde3247c13b5957f682b1e3c6fcae2566079" or
+            source.get("revision") != producer["revision"] or
+            source.get("normalized_source_layout_sha256") != producer.get("source_layout_sha256") or
+            producer.get("source_receipt_sha256") != source.get("acquisition_sha256") or
+            producer.get("gate_sha256") != source.get("gate_sha256") or
+            source.get("model_id") != producer["model_id"]):
+        raise BuildError("expert producer/source/build identity differs")
+    if (common["layout"]["sha256"] != _sha(stage / "kernel-layout.json") or
+            common["tokenizer"]["sha256"] != model.get("identity", {}).get("tokenizer_sha256") or
+            common["overlay"]["sha256"] != PATCH_SHA256):
+        raise BuildError("package/common source/layout/overlay/tokenizer joins differ")
+    model_identity = model.get("identity", {})
+    overlay_id = hashlib.sha256(_canonical(overlay)).hexdigest()
+    expected_source_layout = hashlib.sha256(_canonical({"base_layout":
+        overlay.get("base_identity", {}).get("source_layout_sha256"),
+        "patch": overlay.get("patch"), "transform": overlay.get("transform")})).hexdigest()
+    if (overlay.get("kind") != "deepseek-v41-native-overlay-content" or
+            overlay.get("patch", {}).get("sha256") != PATCH_SHA256 or
+            overlay.get("base_identity", {}).get("revision") != source["revision"] or
+            overlay.get("base_identity", {}).get("source_layout_sha256") != producer["source_layout_sha256"] or
+            model_identity.get("model_id") != OVERLAY_MODEL or
+            model_identity.get("revision") != f"{OVERLAY_REVISION}+native.{overlay_id}" or
+            model_identity.get("source_layout_sha256") != expected_source_layout or
+            producer.get("tokenizer_sha256") != model_identity.get("tokenizer_sha256") or
+            model_identity.get("graph_variant", "").endswith(f"tp2-rank{rank}") is not True or
+            plan.get("identity") != model_identity or
+            producer.get("kernel_id") != KERNEL_ID or producer.get("quantization_id") != QUANTIZATION_ID):
+        raise BuildError("native overlay/model/package content joins differ")
+    resident = _json(root / "resident/index.json")
+    if (overlay_provenance.get("manifest_sha256") != _sha(stage / "overlay-manifest.json") or
+            overlay_provenance.get("tp_rank") != rank or
+            overlay_verification.get("manifest_sha256") != _sha(stage / "overlay-manifest.json") or
+            overlay_verification.get("tp_rank") != rank or
+            overlay_verification.get("model_index_sha256") != item["package_sha256"] or
+            overlay_verification.get("pack_sha256") != resident.get("pack_sha256") or
+            overlay_verification.get("payload_verified") is not True or
+            overlay_verification.get("model_executed") is not False or
+            overlay_verification.get("model_quality_verified") is not False):
+        raise BuildError("native overlay verification/provenance joins differ")
+    if (len(model.get("experts", [])) != 1 or model["experts"][0].get("owner") != f"rank{rank}" or
+            not isinstance(plan.get("routed_domains"), list) or not plan["routed_domains"]):
+        raise BuildError("native rank owner/route closure differs")
+    metadata = {name: _artifact(stage / name, stage) for name in
+                ("package-identity.json", "kernel-layout.json", "overlay-manifest.json",
+                 "overlay-provenance.json", "overlay-verification.json")}
+    result = {"rank": rank, "build_id": expected_build, "package_sha256": item["package_sha256"],
+              "inventory": inventory_pin, "tree_id": tree_id, "metadata": metadata}
+    return result, {"model_identity": model_identity, "plan": plan,
+                    "overlay_id": overlay_id, "source_revision": source["revision"],
+                    "layout_sha256": layout.layout_sha256, "verification": verified}
+
+
+def _complementary_packages(facts: list[dict]) -> None:
+    first, second = facts
+    if (first["overlay_id"] != second["overlay_id"] or
+            first["source_revision"] != second["source_revision"] or
+            first["layout_sha256"] != second["layout_sha256"] or
+            {key: value for key, value in first["model_identity"].items()
+             if key not in ("graph_sha256", "graph_variant")} !=
+            {key: value for key, value in second["model_identity"].items()
+             if key not in ("graph_sha256", "graph_variant")}):
+        raise BuildError("paired model/common content differs")
+    domains = [row["plan"]["routed_domains"] for row in facts]
+    if len(domains[0]) != len(domains[1]):
+        raise BuildError("paired routed domain count differs")
+    for a, b in zip(*domains):
+        owner = {"owned_expert_start", "owned_expert_count"}
+        if ({k: v for k, v in a.items() if k not in owner} !=
+                {k: v for k, v in b.items() if k not in owner} or
+                a.get("expert_id_start") != 0 or a.get("expert_count", 0) % 2 or
+                a.get("owned_expert_start") != 0 or
+                a.get("owned_expert_count") != b.get("owned_expert_count") or
+                a.get("owned_expert_count") != a["expert_count"] // 2 or
+                b.get("owned_expert_start") != a["owned_expert_count"]):
+            raise BuildError("paired routed expert owners are not complementary")
 
 
 def _pair(config: dict, output: Path) -> dict:
@@ -597,28 +1027,21 @@ def _pair(config: dict, output: Path) -> dict:
     a, b = (r[0]["identity"]["inputs"] for r in receipts)
     if a["source"] != b["source"] or a["authority_index_sha256"] != b["authority_index_sha256"] or a["dependencies"] != b["dependencies"]:
         raise BuildError("pair common source/dependencies differ")
-    if not isinstance(config["packages"], list) or len(config["packages"]) != 2:
-        raise BuildError("package mapping requires ranks 0 and 1")
-    packages = []
-    for rank, item in enumerate(config["packages"]):
-        _strict(item, {"rank", "root", "inventory", "build_id", "package_sha256"}, "package")
-        if item["rank"] != rank or not all(isinstance(item[k], str) and HEX.fullmatch(item[k]) for k in ("build_id", "package_sha256")):
-            raise BuildError("package rank/identity differs")
-        root = Path(item["root"]).expanduser().resolve(strict=True)
-        inventory_path, inventory_pin = _descriptor(item["inventory"], "package inventory")
-        files = _json(inventory_path)["files"]
-        tree_id = verify_tree(root, files)
-        if item["package_sha256"] != _sha(root / "model.index.json"):
-            raise BuildError("package SHA differs from native model.index.json bytes")
-        packages.append({"rank": rank, "build_id": item["build_id"], "package_sha256": item["package_sha256"],
-                         "inventory": inventory_pin, "tree_id": tree_id})
-    if packages[0]["build_id"] != packages[1]["build_id"]:
-        raise BuildError("package build IDs differ")
     _strict(config["common"], {"source", "layout", "overlay", "tokenizer"}, "common")
     common = {}
+    common_paths = {}
     for key, value in config["common"].items():
         path, pin = _descriptor(value, key)
         common[key] = pin
+        common_paths[key] = path
+    if not isinstance(config["packages"], list) or len(config["packages"]) != 2:
+        raise BuildError("package mapping requires ranks 0 and 1")
+    package_rows = [_package_mapping(item, rank, common, common_paths["source"])
+                    for rank, item in enumerate(config["packages"])]
+    packages = [row[0] for row in package_rows]
+    _complementary_packages([row[1] for row in package_rows])
+    if packages[0]["build_id"] != packages[1]["build_id"]:
+        raise BuildError("package build IDs differ")
     _strict(config["comparison"], {"status", "evidence"}, "comparison")
     if config["comparison"]["status"] not in ("pending", "reviewed"):
         raise BuildError("comparison status differs")
@@ -650,18 +1073,28 @@ def _pair(config: dict, output: Path) -> dict:
         if [x["sha256"] for x in target_inputs["model_indices"]] != [x["package_sha256"] for x in packages]:
             raise BuildError("target native model-index file hashes differ")
         target = derive_target(_json(target_path), release_id)
+        if (target["source_revision"] != package_rows[0][1]["source_revision"] or
+                target["overlay_sha256"] != common["overlay"]["sha256"] or
+                target["layout_sha256"] != package_rows[0][1]["layout_sha256"]):
+            raise BuildError("target source/overlay/layout facts differ from verified packages")
         if target.get("build_id") != packages[0]["build_id"]:
             raise BuildError("target package build ID differs")
         if target.get("activation_sha256") != [x["sha256"] for x in target_inputs["activations"]]:
             raise BuildError("target activation file byte hashes differ")
         if target.get("package_sha256") != [x["package_sha256"] for x in packages]:
             raise BuildError("target package file byte hashes differ")
+        for rank, descriptor in enumerate(target_inputs["activations"]):
+            activation = _json(Path(descriptor["path"]))
+            if (activation.get("schema_version") != 1 or
+                    activation.get("target") != package_rows[rank][1]["model_identity"] or
+                    activation.get("model_index_sha256") != packages[rank]["package_sha256"]):
+                raise BuildError("final native activation/package identity differs")
         _write_json(pending / "target.json", target)
     else:
         _write_json(pending / "target-contract.json", {"schema_version": 2,
             "release_build_id": release_id, "package_build_id": packages[0]["build_id"],
             "requires": ["two finalized model.index.json file-byte hashes", "two finalized activation file-byte hashes"]})
-    pending.rename(output)
+    _publish_pending(pending, output)
     return release
 
 
@@ -669,7 +1102,7 @@ def build_nvfp4_release(config: dict, output: Path) -> dict:
     """Build a local candidate, or seal an ordered pair identity from verified bytes."""
     if not isinstance(config, dict) or config.get("mode") not in ("local", "pair"):
         raise BuildError("mode must be local or pair")
-    output = Path(output).expanduser().resolve()
+    output = Path(output).expanduser().absolute()
     if config["mode"] == "local":
         return _local(config, output)
     return _pair(config, output)

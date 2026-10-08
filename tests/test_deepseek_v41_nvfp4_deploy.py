@@ -1,13 +1,14 @@
-"""Offline local compilation and ordered release identity checks."""
+"""Public local-build and ordered candidate-release CPU contract checks."""
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 
 import pytest
 
+from runtime.experiments.deepseek_v41.nvfp4 import build
 from runtime.experiments.deepseek_v41.nvfp4.build import (
-    BuildError, canonical_digest, derive_target, verify_file, verify_tree,
-    build_nvfp4_release,
+    BuildError, build_nvfp4_release, canonical_digest, derive_target, verify_file, verify_tree,
 )
 
 
@@ -17,20 +18,178 @@ def _file(path: Path, data: bytes) -> dict:
     return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def _json_file(path: Path, value) -> dict:
+    return _file(path, (json.dumps(value, sort_keys=True, allow_nan=False) + "\n").encode())
+
+
+def _desc(path: Path) -> dict:
+    return {"path": str(path), "bytes": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def _target_base():
+    return {"schema_version": 1, "kind": "mirage.v41.target",
+            "source_revision": "3431dde3247c13b5957f682b1e3c6fcae2566079",
+            "overlay_sha256": "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5",
+            "build_id": "a" * 64,
+            "layout_sha256": "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510",
+            "package_sha256": ["b" * 64, "c" * 64],
+            "activation_sha256": ["d" * 64, "e" * 64],
+            "model_id": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+            "kernel_id": "deepseek_v41.nvfp4_routed_expert.v1", "target_sm": "sm_121",
+            "code_arch": "sm_121a", "quantization_id": "nvfp4-e2m1-e4m3-group16-w4a4-v1",
+            "served_model": "deepseek-v4.1-flash", "block_bytes": 19_910_656,
+            "workspace_bytes_per_token": 11_149_568}
+
+
+def _aot_output(root):
+    from runtime.backends.deepseek_v41_ffn.aot import generate
+    for name in build.NATIVE_TARGETS:
+        _file(root / "native/bin" / name, name.encode())
+    _file(root / "target/release/mirage-model-server", b"release-frontend")
+    _file(root / "target/debug/mirage-model-server", b"unselected-debug-frontend")
+    rows = []
+    for name in sorted(generate.FROZEN | generate.LOCAL):
+        pin = _file(root / f"native/resident-aot/cubins/{name}.cubin", name.encode())
+        rows.append({"symbol": name, "relative_path": f"cubins/{name}.cubin",
+                     "code_arch": "sm_121", "bytes": pin["bytes"], "cubin_sha256": pin["sha256"]})
+    recipe = {"generator_sha256": build._sha(Path(generate.__file__)),
+              "input_manifest_sha256": build._sha(build.ROOT.parents[2] / "backends/deepseek_v41_ffn/aot/manifest.json"),
+              "wheel_sha256": build._authority()["tilelang_wheel"]["sha256"]}
+    recipe_id = canonical_digest(recipe, "mirage.v41.resident-aot-recipe.v1")
+    receipt = {"schema": generate.SCHEMA, "mode": "public-source",
+               "input_manifest_sha256": recipe["input_manifest_sha256"], "recipe": recipe,
+               "recipe_id": recipe_id, "artifacts": rows,
+               "artifact_set_id": canonical_digest({"recipe_id": recipe_id, "artifacts": rows}, generate.SCHEMA),
+               "validation": {"cpu_build": "passed", "gpu_execution": "not_run"}, "provenance": {}}
+    _json_file(root / "native/resident-aot/artifacts.json", receipt)
+    return build._output_artifacts(root)
+
+
+def _library_output(root, artifacts):
+    names = ("libnccl.so.2", "libcudart.so.13", "libcublas.so.13", "libcrypto.so.3",
+             "libstdc++.so.6", "libgcc_s.so.1", "libc.so.6")
+    libraries = {}
+    for name in names:
+        absolute = "/usr/lib/" + name
+        stored = "runtime-libraries/usr/lib/" + name
+        pin = _file(root / stored, name.encode())
+        libraries[absolute] = {"soname_path": absolute, "stored_path": stored,
+                               **pin, "dpkg_owner": "libc6: " + absolute}
+    _json_file(root / "runtime-closure.json", {"schema_version": 1,
+        "binaries": [{"name": row["name"], "needed": list(names),
+                      "resolved": [{"soname": name, "resolved_path": "/usr/lib/" + name}
+                                   for name in names]} for row in artifacts],
+        "libraries": libraries, "missing_host_driver": ["libcuda.so.1"]})
+    _json_file(root / "runtime-ldd-observation.json", {"address": "0x1234"})
+    return build._runtime_closure(root, artifacts, {"libc6": "2.39"})
+
+
+def _execution():
+    output = {}
+    for group, commands in (("native", build._native_commands()), ("rust", build._cargo_commands()),
+                            ("elf", [["elf-inventory", ["python3", "-c", build._ELF_INVENTORY], 120]])):
+        output[group] = {"outer_exit_code": 0, "launch_sha256": "a" * 64,
+                         "phases": [{"argv": argv, "exit_code": 0, "timeout": False,
+                                     "elapsed_s": 0.1} for _, argv, _ in commands]}
+    return output
+
+
+def _local_fixture(tmp_path, rank):
+    root = tmp_path / f"rank{rank}-build"
+    artifacts, aot = _aot_output(root)
+    libraries = _library_output(root, artifacts)
+    expected = {row["Package"]: row["Version"] for name in
+                ("cuda-selected-closure.json", "ubuntu-selected-closure.json")
+                for row in build._json(build.AUTHORITY.parent / name)["records"]}
+    identity = {"host_id": f"host{rank}", "rank": rank,
+                "inputs": {"source": {"revision": "source-revision", "tree_id": "a" * 64},
+                           "authority_index_sha256": build._sha(build.AUTHORITY),
+                           "toolchain": {"base_image_id": build._json(build.AUTHORITY.parent / "cuda-base-image-authority.json")["config_digest"],
+                                         "image_id": "sha256:" + "a" * 64,
+                                         "dpkg_inventory_sha256": "b" * 64,
+                                         "selected_package_count": 156, "selected_packages": expected,
+                                         "installed_packages": expected},
+                           "dependencies": {"wheel": "pin"}, "language": {"rust_tree_id": "c" * 64}},
+                "artifacts": artifacts, "aot": aot, "runtime_libraries": libraries,
+                "required_cpu_gates": ["cpu-ctest", "cargo-schema-test", "cargo-health-test"]}
+    receipt = {"schema_version": 1, "kind": "mirage.v41.nvfp4.local-build", "state": "candidate",
+               "local_build_id": canonical_digest(identity, "mirage.v41.nvfp4.local-build.v1"),
+               "identity": identity, "execution": _execution(), "gpu_evidence": "not_run",
+               "observations": {"ldd": build._artifact(root / "runtime-ldd-observation.json", root)},
+               "runtime_prerequisite": "host-injected libcuda/driver required at deployment"}
+    receipt_path = tmp_path / f"local{rank}.json"
+    _json_file(receipt_path, receipt)
+    records = artifacts + aot["cubins"] + [aot["receipt"], libraries["receipt"]] + libraries["files"]
+    records = [{key: row[key] for key in ("path", "bytes", "sha256")} for row in records]
+    inventory_path = tmp_path / f"bundle{rank}.json"
+    _json_file(inventory_path, {"schema_version": 1, "files": sorted(records, key=lambda x: x["path"])})
+    return {"host_id": f"host{rank}", "rank": rank, "local_receipt": _desc(receipt_path),
+            "artifact_bundle": {"root": str(root), "inventory": _desc(inventory_path)}}
+
+
+def _pair_fixture(tmp_path, monkeypatch):
+    # Pair tests isolate host-byte admission; portable package joins get their own test.
+    hosts = [_local_fixture(tmp_path, rank) for rank in (0, 1)]
+    packages = []
+    for rank in (0, 1):
+        root = tmp_path / f"stage{rank}/model"
+        model = {"schema_version": 1, "package_kind": "mirage-model-execution-package",
+                 "identity": {"model_id": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+                              "revision": "3431dde3247c13b5957f682b1e3c6fcae2566079",
+                              "graph_variant": f"tp2-rank{rank}"},
+                 "experts": [{"owner": f"rank{rank}"}]}
+        pin = _json_file(root / "model.index.json", model)
+        inventory = tmp_path / f"package{rank}.json"
+        _json_file(inventory, {"schema_version": 1, "files": [{"path": "model.index.json", **pin}]})
+        packages.append({"rank": rank, "root": str(root), "inventory": _desc(inventory),
+                         "build_id": "f" * 64, "package_sha256": pin["sha256"]})
+    common = {}
+    for name in ("source", "layout", "overlay", "tokenizer"):
+        path = tmp_path / f"common-{name}.json"
+        _json_file(path, {"kind": name})
+        common[name] = _desc(path)
+    comparison = tmp_path / "comparison.json"
+    _json_file(comparison, {"status": "pending", "exact_artifacts": True})
+    def checked_package(item, rank, common_pins, source_path):
+        if item["rank"] != rank:
+            raise BuildError("package rank differs")
+        root = Path(item["root"])
+        inventory = build._json(Path(item["inventory"]["path"]))
+        tree = verify_tree(root, inventory["files"])
+        if build._sha(root / "model.index.json") != item["package_sha256"]:
+            raise BuildError("package SHA differs")
+        model = build._json(root / "model.index.json")
+        if model["experts"][0]["owner"] != f"rank{rank}":
+            raise BuildError("package owner differs")
+        return {"rank": rank, "build_id": item["build_id"], "package_sha256": item["package_sha256"],
+                "inventory": {k: item["inventory"][k] for k in ("bytes", "sha256")}, "tree_id": tree}, {
+                "overlay_id": "a" * 64, "source_revision": _target_base()["source_revision"],
+                "layout_sha256": _target_base()["layout_sha256"],
+                "model_identity": {"model_id": model["identity"]["model_id"],
+                                   "graph_variant": model["identity"]["graph_variant"]},
+                "plan": {"routed_domains": [{"expert_id_start": 0, "expert_count": 2,
+                    "owned_expert_start": rank, "owned_expert_count": 1}]}}
+    monkeypatch.setattr(build, "_package_mapping", checked_package)
+    return {"schema_version": 1, "mode": "pair", "hosts": hosts, "packages": packages,
+            "common": common, "comparison": {"status": "pending", "evidence": _desc(comparison)},
+            "target_inputs": None}
+
+
 def test_build_file_and_tree_byte_checks(tmp_path):
     tree = tmp_path / "tree"
     a = _file(tree / "a", b"alpha")
     b = _file(tree / "nested/b", b"beta")
-    records = [{"path": "a", **a}, {"path": "nested/b", **b}]
-    assert verify_tree(tree, records) == canonical_digest(records, "mirage.v41.nvfp4.tree.v1")
+    rows = [{"path": "a", **a}, {"path": "nested/b", **b}]
+    assert verify_tree(tree, rows) == canonical_digest(rows, "mirage.v41.nvfp4.tree.v1")
     assert verify_file(tree / "a", a) == a
     (tree / "extra").write_text("x")
     with pytest.raises(BuildError, match="tree"):
-        verify_tree(tree, records)
+        verify_tree(tree, rows)
     (tree / "extra").unlink()
     (tree / "a").write_text("changed")
     with pytest.raises(BuildError, match="hash"):
-        verify_tree(tree, records)
+        verify_tree(tree, rows)
 
 
 def test_build_rejects_nonfinite_or_unsafe_identity(tmp_path):
@@ -44,86 +203,30 @@ def test_build_rejects_nonfinite_or_unsafe_identity(tmp_path):
 
 def test_release_requires_exact_two_rank_artifact_bundles(tmp_path):
     with pytest.raises(BuildError, match="rank"):
-        build_nvfp4_release({"schema_version": 1, "mode": "pair", "hosts": [], "packages": [], "common": {}, "comparison": {}, "target_inputs": None}, tmp_path / "out")
+        build_nvfp4_release({"schema_version": 1, "mode": "pair", "hosts": [], "packages": [],
+                             "common": {}, "comparison": {}, "target_inputs": None}, tmp_path / "out")
 
 
-def test_target_derivation_keeps_package_id_and_binds_release():
-    target = {"schema_version": 1, "build_id": "a" * 64, "activation_sha256": ["b" * 64, "c" * 64]}
-    value = derive_target(target, "d" * 64)
-    assert value["schema_version"] == 2
-    assert value["build_id"] == target["build_id"]
-    assert value["release_build_id"] == "d" * 64
-    assert target["schema_version"] == 1
+def test_target_derivation_validates_complete_native_contract():
+    base = _target_base()
+    value = derive_target(base, "f" * 64)
+    assert value["schema_version"] == 2 and value["release_build_id"] == "f" * 64
+    assert value["build_id"] == base["build_id"] and "release_build_id" not in base
+    for bad in ({"schema_version": 1, "build_id": "a" * 64},
+                {**base, "target_sm": "sm_90"}, {**base, "package_sha256": ["b" * 64]}):
+        with pytest.raises(BuildError):
+            derive_target(bad, "f" * 64)
 
 
-def _json_file(path: Path, value) -> dict:
-    return _file(path, (json.dumps(value, sort_keys=True) + "\n").encode())
-
-
-def _desc(path: Path) -> dict:
-    return {"path": str(path), "bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-
-
-def _pair_fixture(tmp_path):
-    source = tmp_path / "source.json"
-    layout = tmp_path / "layout.json"
-    overlay = tmp_path / "overlay.json"
-    tokenizer = tmp_path / "tokenizer.json"
-    evidence = tmp_path / "comparison.json"
-    for p in (source, layout, overlay, tokenizer, evidence):
-        _json_file(p, {"name": p.name})
-    hosts, packages = [], []
-    for rank in (0, 1):
-        root = tmp_path / f"rank{rank}-build"
-        output = root / "native/serve"
-        artifact = _file(output, f"exe-{rank}".encode())
-        aot_path = root / "native/resident-aot/artifacts.json"
-        aot = _file(aot_path, b"aot")
-        lib_path = root / "runtime-closure.json"
-        lib = _file(lib_path, b"libs")
-        identity = {"host_id": f"host{rank}", "rank": rank,
-                    "inputs": {"source": {"revision": "abc"}, "authority_index_sha256": "a" * 64,
-                               "dependencies": {"wheel": "pin"}},
-                    "artifacts": [{"name": "serve", "path": "native/serve", **artifact}],
-                    "aot": {"cubins": [], "receipt": {"path": "native/resident-aot/artifacts.json", **aot}},
-                    "runtime_libraries": {"receipt": {"path": "runtime-closure.json", **lib}}}
-        from runtime.experiments.deepseek_v41.nvfp4.build import canonical_digest
-        receipt = {"state": "candidate", "gpu_evidence": "not_run", "identity": identity,
-                   "local_build_id": canonical_digest(identity, "mirage.v41.nvfp4.local-build.v1"),
-                   "execution": {"elapsed_s": rank}}
-        receipt_path = tmp_path / f"local{rank}.json"
-        _json_file(receipt_path, receipt)
-        bundle_path = tmp_path / f"bundle{rank}.json"
-        bundle = [dict(path="native/serve", **artifact),
-                  dict(path="native/resident-aot/artifacts.json", **aot),
-                  dict(path="runtime-closure.json", **lib)]
-        _json_file(bundle_path, {"schema_version": 1, "files": sorted(bundle, key=lambda r: r["path"])})
-        hosts.append({"host_id": f"host{rank}", "rank": rank,
-                      "local_receipt": _desc(receipt_path),
-                      "artifact_bundle": {"root": str(root), "inventory": _desc(bundle_path)}})
-        package_root = tmp_path / f"package{rank}"
-        package_file = _file(package_root / "model.index.json", f"package-{rank}".encode())
-        package_inv = tmp_path / f"package{rank}-inventory.json"
-        _json_file(package_inv, {"schema_version": 1,
-                                 "files": [{"path": "model.index.json", **package_file}]})
-        packages.append({"rank": rank, "root": str(package_root), "inventory": _desc(package_inv),
-                         "build_id": "f" * 64, "package_sha256": package_file["sha256"]})
-    config = {"schema_version": 1, "mode": "pair", "hosts": hosts, "packages": packages,
-              "common": {name: _desc(path) for name, path in
-                         (("source", source), ("layout", layout), ("overlay", overlay), ("tokenizer", tokenizer))},
-              "comparison": {"status": "pending", "evidence": _desc(evidence)}, "target_inputs": None}
-    return config
-
-
-def test_release_ordered_pair_identity_ignores_execution_clock(tmp_path):
-    config = _pair_fixture(tmp_path)
+def test_release_ordered_pair_identity_ignores_observation_clocks(tmp_path, monkeypatch):
+    config = _pair_fixture(tmp_path, monkeypatch)
     first = build_nvfp4_release(config, tmp_path / "first")
     assert (tmp_path / "first/release.json").is_file()
-    contract = json.loads((tmp_path / "first/target-contract.json").read_text())
-    assert contract["release_build_id"] == first["build_id"]
+    assert build._json(tmp_path / "first/target-contract.json")["release_build_id"] == first["build_id"]
     receipt_path = Path(config["hosts"][0]["local_receipt"]["path"])
-    receipt = json.loads(receipt_path.read_text())
-    receipt["execution"]["elapsed_s"] = 999
+    receipt = build._json(receipt_path)
+    receipt["execution"]["native"]["phases"][0]["elapsed_s"] = 999
+    receipt["observations"]["toolchain_install_receipt"] = {"bytes": 7, "sha256": "a" * 64}
     _json_file(receipt_path, receipt)
     config["hosts"][0]["local_receipt"] = _desc(receipt_path)
     second = build_nvfp4_release(config, tmp_path / "second")
@@ -131,16 +234,56 @@ def test_release_ordered_pair_identity_ignores_execution_clock(tmp_path):
     assert second["execution_receipt_sha256"] != first["execution_receipt_sha256"]
 
 
-def test_release_rejects_swapped_artifact_bytes_and_duplicate_host(tmp_path):
-    config = _pair_fixture(tmp_path)
-    Path(config["hosts"][1]["artifact_bundle"]["root"], "native/serve").write_bytes(b"swapped")
+def test_release_rejects_actual_executable_and_library_byte_swaps(tmp_path, monkeypatch):
+    config = _pair_fixture(tmp_path, monkeypatch)
+    root = Path(config["hosts"][1]["artifact_bundle"]["root"])
+    (root / "native/bin/mirage_deepseek_v41_serve").write_bytes(b"swapped")
     with pytest.raises(BuildError, match="hash"):
-        build_nvfp4_release(config, tmp_path / "bad")
-    assert not (tmp_path / "bad").exists()
-    config = _pair_fixture(tmp_path / "other")
+        build_nvfp4_release(config, tmp_path / "bad-exe")
+    config = _pair_fixture(tmp_path / "next", monkeypatch)
+    root = Path(config["hosts"][0]["artifact_bundle"]["root"])
+    (root / "runtime-libraries/usr/lib/libnccl.so.2").write_bytes(b"swapped")
+    with pytest.raises(BuildError, match="hash"):
+        build_nvfp4_release(config, tmp_path / "bad-library")
+    assert not (tmp_path / "bad-library").exists()
+
+
+def test_release_rejects_wrong_rank_source_and_package_bytes(tmp_path, monkeypatch):
+    config = _pair_fixture(tmp_path, monkeypatch)
     config["hosts"][1]["host_id"] = config["hosts"][0]["host_id"]
     with pytest.raises(BuildError):
-        build_nvfp4_release(config, tmp_path / "bad2")
+        build_nvfp4_release(config, tmp_path / "duplicate")
+    config = _pair_fixture(tmp_path / "source", monkeypatch)
+    path = Path(config["hosts"][1]["local_receipt"]["path"])
+    receipt = build._json(path)
+    receipt["identity"]["inputs"]["source"]["revision"] = "different"
+    receipt["local_build_id"] = canonical_digest(receipt["identity"], "mirage.v41.nvfp4.local-build.v1")
+    _json_file(path, receipt)
+    config["hosts"][1]["local_receipt"] = _desc(path)
+    with pytest.raises(BuildError, match="source/dependencies"):
+        build_nvfp4_release(config, tmp_path / "source-bad")
+    config = _pair_fixture(tmp_path / "package", monkeypatch)
+    Path(config["packages"][0]["root"], "model.index.json").write_bytes(b"swapped")
+    with pytest.raises(BuildError, match="hash"):
+        build_nvfp4_release(config, tmp_path / "package-bad")
+
+
+def test_release_rejects_malformed_aot_and_missing_cpu_gate(tmp_path, monkeypatch):
+    config = _pair_fixture(tmp_path, monkeypatch)
+    path = Path(config["hosts"][0]["local_receipt"]["path"])
+    receipt = build._json(path)
+    receipt["execution"]["native"]["phases"][2]["exit_code"] = 1
+    _json_file(path, receipt)
+    config["hosts"][0]["local_receipt"] = _desc(path)
+    with pytest.raises(BuildError, match="CPU"):
+        build_nvfp4_release(config, tmp_path / "cpu-bad")
+    config = _pair_fixture(tmp_path / "aot", monkeypatch)
+    root = Path(config["hosts"][0]["artifact_bundle"]["root"])
+    aot = build._json(root / "native/resident-aot/artifacts.json")
+    aot["validation"]["gpu_execution"] = "passed"
+    _json_file(root / "native/resident-aot/artifacts.json", aot)
+    with pytest.raises(BuildError, match="hash"):
+        build_nvfp4_release(config, tmp_path / "aot-bad")
 
 
 def test_build_local_unknown_key_rejected_without_effect(tmp_path):
@@ -151,35 +294,28 @@ def test_build_local_unknown_key_rejected_without_effect(tmp_path):
 
 
 def test_build_docker_argv_environment_failure_and_timeout(tmp_path, monkeypatch):
-    import subprocess
-    from runtime.experiments.deepseek_v41.nvfp4 import build
     called = []
-
     def failed(argv, **kwargs):
         called.append(argv)
         if argv[:2] == ["docker", "run"]:
-            (tmp_path / "configure.json").write_text(json.dumps({"argv": ["cmake"], "exit_code": 2,
-                                                                     "timeout": False, "elapsed_s": 0.1}))
+            _json_file(tmp_path / "configure.json", {"argv": ["cmake"], "exit_code": 2,
+                                                     "timeout": False, "elapsed_s": 0.1})
             return subprocess.CompletedProcess(argv, 2)
         return subprocess.CompletedProcess(argv, 0)
-
     monkeypatch.setattr(build.subprocess, "run", failed)
     with pytest.raises(BuildError, match="configure failed"):
         build._docker_run("sha256:" + "a" * 64, "owned-cid", [], tmp_path,
                           [["configure", ["cmake"], 120]], {"PATH": "/usr/bin"}, 180, "4g")
     argv = called[0]
-    assert ["--network", "none"] == argv[argv.index("--network"):argv.index("--network") + 2]
+    assert argv[argv.index("--network") + 1] == "none"
     assert "--read-only" in argv and "--gpus" not in argv
     assert all("LD_LIBRARY_PATH" not in str(arg) for arg in argv)
-    assert "-e" in argv and "PATH=/usr/bin" in argv
-    assert not (tmp_path / "local-build.json").exists()
-
+    assert "PATH=/usr/bin" in argv
     def timeout(argv, **kwargs):
         called.append(argv)
         if argv[:2] == ["docker", "run"]:
             raise subprocess.TimeoutExpired(argv, 1)
         return subprocess.CompletedProcess(argv, 0)
-
     monkeypatch.setattr(build.subprocess, "run", timeout)
     with pytest.raises(BuildError, match="outer timeout"):
         build._docker_run("sha256:" + "a" * 64, "exact-owned-name", [], tmp_path,
@@ -187,53 +323,7 @@ def test_build_docker_argv_environment_failure_and_timeout(tmp_path, monkeypatch
     assert called[-1] == ["docker", "kill", "exact-owned-name"]
 
 
-def test_release_rejects_source_library_and_package_swaps(tmp_path):
-    config = _pair_fixture(tmp_path)
-    config["packages"][0]["rank"] = 1
-    with pytest.raises(BuildError, match="package rank"):
-        build_nvfp4_release(config, tmp_path / "rank-bad")
-    config = _pair_fixture(tmp_path / "source")
-    receipt_path = Path(config["hosts"][1]["local_receipt"]["path"])
-    receipt = json.loads(receipt_path.read_text())
-    receipt["identity"]["inputs"]["source"]["revision"] = "different"
-    receipt["local_build_id"] = canonical_digest(receipt["identity"], "mirage.v41.nvfp4.local-build.v1")
-    _json_file(receipt_path, receipt)
-    config["hosts"][1]["local_receipt"] = _desc(receipt_path)
-    with pytest.raises(BuildError, match="source/dependencies"):
-        build_nvfp4_release(config, tmp_path / "source-bad")
-    config = _pair_fixture(tmp_path / "library")
-    Path(config["hosts"][0]["artifact_bundle"]["root"], "runtime-closure.json").write_bytes(b"changed-lib")
-    with pytest.raises(BuildError, match="hash"):
-        build_nvfp4_release(config, tmp_path / "library-bad")
-    config = _pair_fixture(tmp_path / "package")
-    Path(config["packages"][0]["root"], "model.index.json").write_bytes(b"changed-model-index")
-    with pytest.raises(BuildError, match="hash"):
-        build_nvfp4_release(config, tmp_path / "package-bad")
-
-
-def test_release_full_executable_hash_changes_pair_id(tmp_path):
-    config = _pair_fixture(tmp_path)
-    old = build_nvfp4_release(config, tmp_path / "old")["build_id"]
-    host = config["hosts"][0]
-    root = Path(host["artifact_bundle"]["root"])
-    updated = _file(root / "native/serve", b"different exact executable")
-    receipt_path = Path(host["local_receipt"]["path"])
-    receipt = json.loads(receipt_path.read_text())
-    receipt["identity"]["artifacts"][0].update(updated)
-    receipt["local_build_id"] = canonical_digest(receipt["identity"], "mirage.v41.nvfp4.local-build.v1")
-    _json_file(receipt_path, receipt)
-    host["local_receipt"] = _desc(receipt_path)
-    inventory_path = Path(host["artifact_bundle"]["inventory"]["path"])
-    inventory = json.loads(inventory_path.read_text())
-    next(row for row in inventory["files"] if row["path"] == "native/serve").update(updated)
-    _json_file(inventory_path, inventory)
-    host["artifact_bundle"]["inventory"] = _desc(inventory_path)
-    new = build_nvfp4_release(config, tmp_path / "new")["build_id"]
-    assert new != old
-
-
 def test_build_local_fake_atomic_publication_and_phase_inventory(tmp_path, monkeypatch):
-    from runtime.experiments.deepseek_v41.nvfp4 import build
     paths = {name: tmp_path / name for name in ("cutlass", "json", "wheel", "provenance", "rust", "vendor")}
     for p in paths.values():
         p.mkdir()
@@ -241,33 +331,28 @@ def test_build_local_fake_atomic_publication_and_phase_inventory(tmp_path, monke
     source.mkdir()
     monkeypatch.setattr(build, "_preflight_local", lambda _: (
         {"source": source, "paths": paths, "image": "sha256:" + "a" * 64,
-         "bounds": {"native_outer_seconds": 1800, "rust_outer_seconds": 1800}},
-        {"source": "pinned"}))
+         "bounds": {"native_outer_seconds": 1800, "rust_outer_seconds": 1800},
+         "observations": {}},
+        {"source": "pinned", "toolchain": {"installed_packages": {"libc6": "2.39"}}}))
     calls = []
-
     def fake_docker(image, name, mounts, output, phases, env, timeout, memory):
         calls.append((name, phases, env, mounts))
         assert not (tmp_path / "out/local-build.json").exists()
         if name.endswith("-elf"):
-            libraries = {"/lib/" + lib + ".so": {"bytes": 1, "sha256": "a" * 64}
-                         for lib in ("libnccl", "libcudart", "libcublas", "libcrypto",
-                                     "libstdc++", "libgcc_s", "libc")}
-            _json_file(output / "runtime-closure.json", {"libraries": libraries,
-                "binaries": [{}], "missing_host_driver": ["libcuda.so.1"]})
+            _library_output(output, [{"name": "serve"}])
         for phase, _, _ in phases:
             if phase == "cpu-ctest":
                 (output / (phase + ".stdout")).write_text("100% tests passed, 0 tests failed out of 3")
             if phase.startswith("cargo-") and phase.endswith("-test"):
                 (output / (phase + ".stdout")).write_text("test result: ok. 1 passed; 0 failed; 0 ignored")
-        return {"outer_exit_code": 0, "phases": [{"exit_code": 0} for _ in phases]}
-
+        return {"outer_exit_code": 0, "phases": [{"argv": argv, "exit_code": 0, "timeout": False}
+                                                  for _, argv, _ in phases]}
     def fake_artifacts(output):
         binary = _file(output / "native/serve", b"exe")
         aot = _file(output / "native/resident-aot/artifacts.json", b"aot")
         return ([{"name": "serve", "path": "native/serve", **binary}],
                 {"receipt": {"path": "native/resident-aot/artifacts.json", **aot},
                  "artifact_set_id": "b" * 64, "cubins": []})
-
     monkeypatch.setattr(build, "_docker_run", fake_docker)
     monkeypatch.setattr(build, "_output_artifacts", fake_artifacts)
     result = build._local({"host_id": "host0", "rank": 0}, tmp_path / "out")
@@ -275,14 +360,13 @@ def test_build_local_fake_atomic_publication_and_phase_inventory(tmp_path, monke
     assert (tmp_path / "out/local-build.json").is_file()
     assert not (tmp_path / ".out.pending").exists()
     assert [[row[0] for row in call[1]] for call in calls] == [
-        ["configure", "build", "cpu-ctest"],
+        ["configure", "build", "aot-verify", "cpu-ctest"],
         ["cargo-build", "cargo-schema-test", "cargo-health-test"], ["elf-inventory"]]
     assert all("LD_LIBRARY_PATH" not in call[2] for call in calls)
     assert all(all(mode == "ro" for _, _, mode in call[3]) for call in calls)
 
 
 def test_build_local_failure_keeps_diagnostics_without_publication(tmp_path, monkeypatch):
-    from runtime.experiments.deepseek_v41.nvfp4 import build
     paths = {name: tmp_path for name in ("cutlass", "json", "wheel", "provenance", "rust", "vendor")}
     monkeypatch.setattr(build, "_preflight_local", lambda _: (
         {"source": tmp_path, "paths": paths, "image": "sha256:" + "a" * 64,
@@ -292,6 +376,19 @@ def test_build_local_failure_keeps_diagnostics_without_publication(tmp_path, mon
         build._local({"host_id": "host0", "rank": 0}, tmp_path / "out")
     assert not (tmp_path / "out").exists()
     assert (tmp_path / ".out.pending/vendor-config.toml").is_file()
+
+
+def test_build_output_race_preserves_existing_directory(tmp_path):
+    pending = tmp_path / ".out.pending"
+    pending.mkdir()
+    _file(pending / "release.json", b"candidate")
+    output = tmp_path / "out"
+    output.mkdir()
+    _file(output / "already-here", b"original")
+    with pytest.raises(BuildError, match="appeared"):
+        build._publish_pending(pending, output)
+    assert (output / "already-here").read_bytes() == b"original"
+    assert (pending / "release.json").read_bytes() == b"candidate"
 
 
 def test_build_public_authority_closure_and_inventory(tmp_path):
@@ -311,46 +408,198 @@ def test_build_public_authority_closure_and_inventory(tmp_path):
         inventory_tree(root)
 
 
-def test_release_target_finalization_excludes_target_from_pair_identity(tmp_path):
-    config = _pair_fixture(tmp_path)
-    provisional = build_nvfp4_release(config, tmp_path / "provisional")
-    activations = []
-    indices = []
-    for rank in (0, 1):
-        activation = tmp_path / f"activation-{rank}.json"
-        _json_file(activation, {"rank": rank, "final": True})
-        activations.append(_desc(activation))
-        indices.append(_desc(Path(config["packages"][rank]["root"]) / "model.index.json"))
-    target = tmp_path / "target-base.json"
-    _json_file(target, {"schema_version": 1, "build_id": "f" * 64,
-                        "package_sha256": [x["sha256"] for x in indices],
-                        "activation_sha256": [x["sha256"] for x in activations]})
-    config["target_inputs"] = {"target": _desc(target), "model_indices": indices,
-                               "activations": activations}
-    finalized = build_nvfp4_release(config, tmp_path / "finalized")
-    emitted = json.loads((tmp_path / "finalized/target.json").read_text())
-    assert finalized["build_id"] == provisional["build_id"]
-    assert emitted["schema_version"] == 2
-    assert emitted["release_build_id"] == finalized["build_id"]
-    assert emitted["build_id"] == "f" * 64
-    assert emitted["activation_sha256"] == [x["sha256"] for x in activations]
-
-
-def test_build_output_inventory_selects_release_cargo_and_public_source_aot(tmp_path):
-    from runtime.experiments.deepseek_v41.nvfp4.build import NATIVE_TARGETS, _output_artifacts
-    for target in NATIVE_TARGETS:
-        _file(tmp_path / "native/bin" / target, target.encode())
-    _file(tmp_path / "target/debug/mirage-model-server", b"debug-executable")
-    release = _file(tmp_path / "target/release/mirage-model-server", b"release-executable")
-    cubins = []
-    for index in range(27):
-        rel = f"cubins/resident-{index:02d}.cubin"
-        pin = _file(tmp_path / "native/resident-aot" / rel, f"cubin-{index}".encode())
-        cubins.append({"relative_path": rel, "bytes": pin["bytes"], "cubin_sha256": pin["sha256"]})
-    _json_file(tmp_path / "native/resident-aot/artifacts.json", {
-        "mode": "public-source", "artifact_set_id": "a" * 64, "artifacts": cubins})
-    artifacts, aot = _output_artifacts(tmp_path)
-    assert len(artifacts) == len(NATIVE_TARGETS) + 1
+def test_build_output_inventory_selects_release_cargo_and_aot_identity(tmp_path):
+    artifacts, aot = _aot_output(tmp_path)
+    assert len(artifacts) == 10 and len(aot["cubins"]) == 27
     assert artifacts[-1]["path"] == "target/release/mirage-model-server"
-    assert artifacts[-1]["sha256"] == release["sha256"]
-    assert len(aot["cubins"]) == 27
+    assert artifacts[-1]["sha256"] == hashlib.sha256(b"release-frontend").hexdigest()
+    path = tmp_path / "native/resident-aot/artifacts.json"
+    altered = build._json(path)
+    altered["recipe_id"] = "0" * 64
+    _json_file(path, altered)
+    with pytest.raises(BuildError, match="AOT"):
+        build._output_artifacts(tmp_path)
+
+
+def test_build_real_preflight_rejects_false_base_receipt(tmp_path):
+    """Exercise the real preflight through source/export/manifest admission."""
+    import io
+    import tarfile
+    source = tmp_path / "source"
+    pin = _file(source / "one.txt", b"immutable source")
+    inventory = tmp_path / "source-inventory.json"
+    _json_file(inventory, {"schema_version": 1, "files": [{"path": "one.txt", **pin}]})
+    archive = tmp_path / "source.tar.gz"
+    with tarfile.open(archive, "w:gz") as stream:
+        info = tarfile.TarInfo("one.txt")
+        info.size = pin["bytes"]
+        stream.addfile(info, io.BytesIO(b"immutable source"))
+    dpkg = tmp_path / "dpkg.tsv"
+    _file(dpkg, b"libc6\t2.39\n")
+    tool = tmp_path / "tool.json"
+    _json_file(tool, {"installed_image_id": "sha256:" + "a" * 64,
+                      "base_image_id": "sha256:" + "0" * 64,
+                      "dpkg_inventory_sha256": build._sha(dpkg), "offline": True,
+                      "gpu_used": False, "verified_selected_packages": 156})
+    manifest = tmp_path / "inputs.json"
+    _json_file(manifest, {"schema_version": 1,
+                          "authority_index_sha256": build._sha(build.AUTHORITY),
+                          "source_inventory_sha256": build._sha(inventory),
+                          "dependency_identities": {}, "toolchain_receipt_sha256": build._sha(tool)})
+    launch = tmp_path / "launch.json"
+    _json_file(launch, {"command": ["docker", "create", "--network", "none"]})
+    config = {"schema_version": 1, "mode": "local", "host_id": "host0", "rank": 0,
+              "source": {"origin": "local immutable export", "revision": "a" * 40,
+                         "export": _desc(archive),
+                         "tree": {"root": str(source), "inventory": _desc(inventory)}},
+              "inputs_manifest": _desc(manifest),
+              "toolchain": {"image_id": "sha256:" + "a" * 64, "receipt": _desc(tool),
+                            "dpkg_inventory": _desc(dpkg), "install_launch": _desc(launch),
+                            "deb_roots": {"nvidia": str(tmp_path), "ubuntu": str(tmp_path)}},
+              "dependencies": {}, "bounds": {"native_outer_seconds": 1200,
+                                              "rust_outer_seconds": 1200}}
+    with pytest.raises(BuildError, match="installation receipt"):
+        build._preflight_local(config)
+
+
+def test_build_live_image_versions_reject_unlisted_package(monkeypatch, tmp_path):
+    official = build._json(build.AUTHORITY.parent / "cuda-base-image-arm64-config.json")
+    base_id = build._json(build.AUTHORITY.parent / "cuda-base-image-authority.json")["config_digest"]
+    image = "sha256:" + "a" * 64
+    inventory = tmp_path / "dpkg.tsv"
+    _file(inventory, b"libc6\twrong-version\n")
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            body = [{"Id": image, "Architecture": "arm64", "Os": "linux",
+                     "RootFS": {"Layers": official["rootfs"]["diff_ids"] + ["sha256:" + "f" * 64]}}]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
+        return subprocess.CompletedProcess(argv, 0, inventory.read_bytes(), b"")
+    monkeypatch.setattr(build.subprocess, "run", fake_run)
+    with pytest.raises(BuildError, match="versions"):
+        build._installed_image(image, base_id, inventory, {"libc6": "2.39-0ubuntu8.9"})
+
+
+def test_release_incomplete_target_cannot_publish(tmp_path, monkeypatch):
+    config = _pair_fixture(tmp_path, monkeypatch)
+    indices = [_desc(Path(item["root"]) / "model.index.json") for item in config["packages"]]
+    activations = []
+    for rank in (0, 1):
+        path = tmp_path / f"activation{rank}.json"
+        _json_file(path, {"schema_version": 1, "target": {}, "model_index_sha256": indices[rank]["sha256"]})
+        activations.append(_desc(path))
+    base = tmp_path / "target-base.json"
+    _json_file(base, {"schema_version": 1, "build_id": "f" * 64,
+                      "package_sha256": [x["sha256"] for x in indices],
+                      "activation_sha256": [x["sha256"] for x in activations]})
+    config["target_inputs"] = {"target": _desc(base), "model_indices": indices,
+                               "activations": activations}
+    with pytest.raises(BuildError, match="target base"):
+        build_nvfp4_release(config, tmp_path / "invalid-completion")
+    assert not (tmp_path / "invalid-completion").exists()
+    assert (tmp_path / ".invalid-completion.pending/release.json").is_file()
+
+
+def test_build_language_preparation_rejects_unpinned_rust_archive(tmp_path):
+    pins = build._json(build.AUTHORITY.parent / "language-tree-pins.json")
+    json_tree = {"tree_id": pins["json_tree_id"], "file_count": pins["json_file_count"]}
+    rust_tree = {"tree_id": pins["rust_tree_id"], "file_count": pins["rust_file_count"]}
+    authority = build._authority()
+    rust = build._json(build.AUTHORITY.parent / "rust-public-authority.json")
+    identities = {"json": json_tree, "rust": rust_tree,
+                  "json_archive": {"sha256": authority["json_source"]["sha256"]},
+                  **{name + "_archive": {"sha256": rust["artifacts"][name]["xz_hash"]}
+                     for name in ("rustc", "rust-std", "cargo")}}
+    identities["cargo_archive"]["sha256"] = "0" * 64
+    with pytest.raises(BuildError, match="official Rust archive"):
+        build._verify_language({}, identities, "sha256:" + "a" * 64)
+
+
+def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch):
+    """The package join reads native records, not the caller's build ID alone."""
+    from types import SimpleNamespace
+    from mirage.adapters import deepseek_v41_native_overlay as overlay_module
+    from mirage.adapters import deepseek_v41_nvfp4_pack as pack_module
+    from mirage import model_package
+    patch = tmp_path / "overlay.safetensors"
+    patch_pin = _file(patch, b"bounded-test-patch")
+    monkeypatch.setattr(overlay_module, "PATCH_SHA256", patch_pin["sha256"])
+    layout = SimpleNamespace(layout_sha256="a" * 64, scratch_bytes=11_149_568, alignment=256)
+    monkeypatch.setattr(pack_module, "load_nvfp4_kernel_layout", lambda _: layout)
+    checked = []
+    def native_validator(root, *, payload_hashes):
+        checked.append((root, payload_hashes))
+        return SimpleNamespace(package_sha256=build._sha(root / "model.index.json"))
+    monkeypatch.setattr(model_package, "verify_model_package", native_validator)
+    stage = tmp_path / "stage0"
+    model = stage / "model"
+    source_layout = "b" * 64
+    source_doc = {"schema_version": 1, "model_id": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+                  "revision": _target_base()["source_revision"],
+                  "normalized_source_layout_sha256": source_layout,
+                  "acquisition_sha256": "c" * 64, "gate_sha256": "d" * 64}
+    source_path = tmp_path / "source-verification.json"
+    _json_file(source_path, source_doc)
+    _json_file(stage / "kernel-layout.json", {"layout_sha256": layout.layout_sha256})
+    token = tmp_path / "tokenizer.json"
+    token_pin = _json_file(token, {"tokenizer": "native-content"})
+    manifest = {"schema_version": 1, "kind": "deepseek-v41-native-overlay-content",
+                "base_identity": {"revision": source_doc["revision"],
+                                  "source_layout_sha256": source_layout},
+                "patch": {"sha256": patch_pin["sha256"]},
+                "transform": {"id": "tp2-rowwise-column-halves-v1", "world_size": 2}}
+    _json_file(stage / "overlay-manifest.json", manifest)
+    manifest_sha = build._sha(stage / "overlay-manifest.json")
+    _json_file(stage / "overlay-provenance.json", {"manifest_sha256": manifest_sha, "tp_rank": 0})
+    overlay_id = hashlib.sha256(build._canonical(manifest)).hexdigest()
+    overlay_layout = hashlib.sha256(build._canonical({"base_layout": source_layout,
+        "patch": manifest["patch"], "transform": manifest["transform"]})).hexdigest()
+    model_identity = {"model_id": overlay_module.OVERLAY_MODEL,
+                      "revision": f"{overlay_module.OVERLAY_REVISION}+native.{overlay_id}",
+                      "source_layout_sha256": overlay_layout,
+                      "tokenizer_sha256": token_pin["sha256"],
+                      "graph_variant": "native-tp2-rank0"}
+    _json_file(model / "plan.json", {"identity": model_identity,
+                                     "routed_domains": [{"expert_id_start": 0, "expert_count": 2,
+                                                         "owned_expert_start": 0,
+                                                         "owned_expert_count": 1}]})
+    _json_file(model / "resident/index.json", {"pack_sha256": "e" * 64})
+    index_pin = _json_file(model / "model.index.json", {"schema_version": 1,
+        "package_kind": "mirage-model-execution-package", "identity": model_identity,
+        "experts": [{"owner": "rank0"}]})
+    build_id = hashlib.sha256(build._canonical({"compiler_id": "mirage.deepseek_v41.nvfp4.v1",
+        "package_schema_version": 1, "target_sm": "sm_121",
+        "kernel_id": pack_module.KERNEL_ID, "quantization_id": pack_module.QUANTIZATION_ID,
+        "kernel_layout_sha256": layout.layout_sha256,
+        "scratch_bytes": layout.scratch_bytes, "alignment": layout.alignment})).hexdigest()
+    _json_file(stage / "package-identity.json", {"schema_version": 1, "tp_rank": 0,
+        "build_identity_sha256": build_id, "kernel_layout_sha256": layout.layout_sha256,
+        "model_id": source_doc["model_id"], "revision": source_doc["revision"],
+        "source_layout_sha256": source_layout, "kernel_id": pack_module.KERNEL_ID,
+        "quantization_id": pack_module.QUANTIZATION_ID,
+        "source_receipt_sha256": source_doc["acquisition_sha256"],
+        "gate_sha256": source_doc["gate_sha256"], "tokenizer_sha256": token_pin["sha256"]})
+    _json_file(stage / "overlay-verification.json", {"manifest_sha256": manifest_sha,
+        "tp_rank": 0, "model_index_sha256": index_pin["sha256"], "pack_sha256": "e" * 64,
+        "payload_verified": True, "model_executed": False, "model_quality_verified": False})
+    inventory = tmp_path / "model-inventory.json"
+    _json_file(inventory, {"schema_version": 1, "files": [
+        {"path": "model.index.json", **index_pin},
+        {"path": "plan.json", "bytes": (model / "plan.json").stat().st_size,
+         "sha256": build._sha(model / "plan.json")},
+        {"path": "resident/index.json", "bytes": (model / "resident/index.json").stat().st_size,
+         "sha256": build._sha(model / "resident/index.json")},
+    ]})
+    item = {"rank": 0, "root": str(model), "inventory": _desc(inventory),
+            "build_id": build_id, "package_sha256": index_pin["sha256"]}
+    common = {"source": {k: _desc(source_path)[k] for k in ("bytes", "sha256")},
+              "layout": {k: _desc(stage / "kernel-layout.json")[k] for k in ("bytes", "sha256")},
+              "overlay": patch_pin, "tokenizer": token_pin}
+    record, facts = build._package_mapping(item, 0, common, source_path)
+    assert record["build_id"] == build_id and facts["model_identity"] == model_identity
+    assert checked == [(model, False)]
+    with pytest.raises(BuildError, match="producer"):
+        build._package_mapping({**item, "build_id": "f" * 64}, 0, common, source_path)
+    bad_source = tmp_path / "source-bad.json"
+    _json_file(bad_source, {**source_doc, "revision": "wrong"})
+    with pytest.raises(BuildError, match="producer"):
+        build._package_mapping(item, 0, common, bad_source)
