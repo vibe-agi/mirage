@@ -13,8 +13,6 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
-import time
-import urllib.request
 
 from .build import AUTHORITY, BuildError, _authority, _json, _sha, _write_json, verify_file
 from .inventory import inventory_tree
@@ -221,14 +219,17 @@ def prepare_vendor(source: Path, rust_prefix: Path, image: str,
     if len(packages) != 259:
         raise BuildError("Cargo package count differs")
     output.mkdir(parents=True)
+    cache_source = crate_cache / "registry/cache/index.crates.io-1949cf8c6b5b557f"
+    index_source = crate_cache / "registry/index/index.crates.io-1949cf8c6b5b557f"
+    if not cache_source.is_dir() or not index_source.is_dir():
+        raise BuildError("Cargo sparse index and crate cache are both required")
+    shutil.copytree(crate_cache / "registry", output / "cargo-home/registry")
     cache = output / "cargo-home/registry/cache/index.crates.io-1949cf8c6b5b557f"
-    cache.mkdir(parents=True)
     for package in packages:
         name = package["name"] + "-" + package["version"] + ".crate"
-        archive = crate_cache / name
+        archive = cache / name
         if _sha(archive) != package["checksum"]:
             raise BuildError("official crate archive checksum differs")
-        shutil.copyfile(archive, cache / name)
     name = "mirage-v41-vendor-" + hashlib.sha256(str(output).encode()).hexdigest()[:16]
     command = ["docker", "run", "--rm", "--name", name, "--label", f"mirage.job={name}",
                "--network", "none", "--read-only", "--user", f"{os.getuid()}:{os.getgid()}",
@@ -274,47 +275,55 @@ def prepare_vendor(source: Path, rust_prefix: Path, image: str,
     return receipt
 
 
-def fetch_crates(crate_cache: Path, output: Path) -> dict:
-    """Network acquisition of only the official Cargo.lock crate archives."""
+def fetch_crates(source: Path, rust_prefix: Path, crate_cache: Path, output: Path) -> dict:
+    """Let pinned Cargo acquire sparse index/cache, then verify all lockfile crates."""
     if output.exists():
         raise BuildError("crate acquisition receipt output already exists")
     if crate_cache.exists() and any(crate_cache.iterdir()):
         raise BuildError("crate cache must be fresh")
     crate_cache.mkdir(parents=True, exist_ok=True)
     authority = _json(AUTHORITY.parent / "cargo-lock-inventory.json")
+    lock = source / "runtime/services/deepseek_v41_agent/Cargo.lock"
+    if _sha(lock) != authority["cargo_lock_sha256"]:
+        raise BuildError("Cargo.lock differs from public crate authority")
+    output.mkdir(parents=True)
+    argv = [str(rust_prefix / "bin/cargo"), "fetch", "--locked", "--manifest-path",
+            str(source / "runtime/services/deepseek_v41_agent/Cargo.toml")]
+    env = {"CARGO_HOME": str(crate_cache.resolve()), "HOME": str(output.resolve()),
+           "PATH": str(rust_prefix / "bin") + os.pathsep + "/usr/bin:/bin",
+           "LANG": "C", "LC_ALL": "C"}
+    for key in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    try:
+        with (output / "cargo-fetch.stdout").open("wb") as stdout, (output / "cargo-fetch.stderr").open("wb") as stderr:
+            fetch = subprocess.run(argv, env=env, stdout=stdout, stderr=stderr, timeout=3600, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise BuildError("Cargo network acquisition exceeded 3600 seconds") from exc
+    _write_json(output / "cargo-fetch.json", {"argv": argv, "exit_code": fetch.returncode,
+                                                "environment": {"CARGO_HOME": env["CARGO_HOME"], "PATH": env["PATH"]}})
+    if fetch.returncode:
+        raise BuildError("pinned Cargo fetch failed")
+    cache = crate_cache / "registry/cache/index.crates.io-1949cf8c6b5b557f"
+    index = crate_cache / "registry/index/index.crates.io-1949cf8c6b5b557f"
+    if not index.is_dir():
+        raise BuildError("Cargo sparse index cache missing")
     records = []
-    deadline = time.monotonic() + 3600
     for package in authority["registry_packages"]:
-        if time.monotonic() >= deadline:
-            raise BuildError("crate acquisition exceeded 3600 seconds")
         name = package["name"] + "-" + package["version"] + ".crate"
         url = package["download_url"]
         if not url.startswith("https://static.crates.io/crates/"):
             raise BuildError("crate URL differs from public origin")
-        path = crate_cache / name
-        pending = crate_cache / (name + ".pending")
-        h = hashlib.sha256()
-        count = 0
-        try:
-            with urllib.request.urlopen(url, timeout=30) as response, pending.open("xb") as stream:
-                while block := response.read(1 << 20):
-                    if time.monotonic() >= deadline:
-                        raise BuildError("crate acquisition exceeded 3600 seconds")
-                    stream.write(block)
-                    h.update(block)
-                    count += len(block)
-        except Exception:
-            pending.unlink(missing_ok=True)
-            raise
-        if h.hexdigest() != package["checksum"]:
+        path = cache / name
+        if _sha(path) != package["checksum"]:
             raise BuildError(f"crate archive checksum differs: {name}")
-        pending.rename(path)
-        records.append({"name": name, "url": url, "bytes": count, "sha256": h.hexdigest()})
+        records.append({"name": name, "url": url, "bytes": path.stat().st_size,
+                        "sha256": package["checksum"]})
     if len(records) != 259:
         raise BuildError("crate acquisition count differs")
-    output.mkdir(parents=True)
     receipt = {"schema_version": 1, "lock_sha256": authority["cargo_lock_sha256"],
-               "archives": records, "count": len(records)}
+               "archives": records, "count": len(records),
+               "sparse_index_tree": inventory_tree(index)}
     _write_json(output / "crate-acquisition.json", receipt)
     return receipt
 
@@ -331,9 +340,9 @@ def main() -> None:
     p.add_argument("--fetch-crates", action="store_true")
     args = p.parse_args()
     if args.fetch_crates:
-        if not args.crate_cache:
-            raise BuildError("crate acquisition requires --crate-cache")
-        receipt = fetch_crates(args.crate_cache, args.output)
+        if not args.crate_cache or not args.vendor_source or not args.rust_prefix:
+            raise BuildError("crate acquisition requires source, Rust prefix and cache")
+        receipt = fetch_crates(args.vendor_source, args.rust_prefix, args.crate_cache, args.output)
     elif args.vendor_source:
         if not args.language_image or not args.rust_prefix or not args.crate_cache:
             raise BuildError("vendor preparation requires image, Rust prefix, and crate cache")
@@ -355,7 +364,10 @@ def main() -> None:
         receipt = verify_downloads(args.downloads)
         args.output.mkdir(parents=True)
         _write_json(args.output / "verified-downloads.json", receipt)
-    print(json.dumps(receipt, sort_keys=True))
+    print(json.dumps({"output": str(args.output), "schema_version": receipt["schema_version"],
+                      "package_count": receipt.get("package_count", receipt.get("count", len(receipt.get("packages", [])))),
+                      "installed_image_id": receipt.get("installed_image_id"),
+                      "offline": receipt.get("offline")}, sort_keys=True))
 
 
 if __name__ == "__main__":

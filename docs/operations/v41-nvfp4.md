@@ -329,18 +329,20 @@ python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
   --output /path/to/new-language-inputs
 ```
 
-The public frontend requires Cargo.lock's exact 259 crates. The separate network acquisition command downloads only `cargo-lock-inventory.json` URLs, verifies each checksum, and records a receipt. The pinned Cargo then makes a fresh `--locked --offline --versioned-dirs` vendor tree in a networkless image and verifies every `.cargo-checksum.json` entry:
+The public frontend requires Cargo.lock's exact 259 crates. The separate network acquisition command runs pinned Cargo `fetch --locked` with a task-local Cargo home, retaining its official sparse index cache and checking every crate archive against `cargo-lock-inventory.json`. Pinned Cargo then makes a fresh `--locked --offline --versioned-dirs` vendor tree in a networkless image and verifies every `.cargo-checksum.json` entry:
 
 ```sh
 timeout --signal=TERM --kill-after=10s 3600s \
   python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
-  --fetch-crates --crate-cache /path/to/new-crate-cache \
+  --fetch-crates --vendor-source /path/to/verified-source-export \
+  --rust-prefix /path/to/new-language-inputs/rust-1.93.1 \
+  --crate-cache /path/to/new-cargo-home \
   --output /path/to/new-crate-acquisition-receipt
 python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
   --downloads "$MIRAGE_DOWNLOADS" --language-image "$MIRAGE_IMAGE_ID" \
   --vendor-source /path/to/verified-source-export \
   --rust-prefix /path/to/new-language-inputs/rust-1.93.1 \
-  --crate-cache /path/to/new-crate-cache \
+  --crate-cache /path/to/new-cargo-home \
   --output /path/to/new-vendor-inputs
 ```
 
