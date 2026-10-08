@@ -22,6 +22,49 @@ def test_incomplete_stage_cannot_complete(tmp_path):
                                mem_total_bytes=128 * 1024**3)
     assert not (tmp_path / 'publication.json').exists()
 
+
+@pytest.mark.parametrize('operation,protected',[
+    ('plan','source'),('assemble','source'),('assemble','inputs'),('assemble','producer')])
+@pytest.mark.parametrize('spelling',('nested','same','ancestor','output_alias','input_alias','dotdot'))
+def test_output_overlap_rejected_before_protected_tree_mutation(tmp_path,monkeypatch,operation,protected,spelling):
+    # Labelled private path fixtures. No payload/source admission is bypassed:
+    # these checks must run before either admission or the publisher is reached.
+    roots={name:tmp_path/name for name in ('source','inputs','producer')}
+    for root in roots.values():
+        root.mkdir(); (root/'immutable.bin').write_bytes(b'private immutable path fixture')
+    selected=roots[protected]
+    if spelling=='same': output=selected
+    elif spelling=='ancestor': output=tmp_path
+    elif spelling=='output_alias':
+        alias=tmp_path/'output-alias'; alias.symlink_to(selected,target_is_directory=True)
+        output=alias/'uncreated-parent/new-output'
+    elif spelling=='input_alias':
+        alias=tmp_path/'input-alias'; alias.symlink_to(selected,target_is_directory=True)
+        roots[protected]=alias; output=selected/'uncreated-parent/new-output'
+    elif spelling=='dotdot':
+        detour=tmp_path/'detour'; detour.mkdir()
+        output=detour/'..'/selected.name/'uncreated-parent/new-output'
+    else: output=selected/'uncreated-parent/new-output'
+    def snapshot():
+        return {name:{str(path.relative_to(root)):(stage.LocalFileIdentity.from_stat(path.stat()),
+                     stage._sha(path) if path.is_file() else None)
+                     for path in (root,*root.rglob('*'))} for name,root in roots.items()}
+    before=snapshot()
+    def forbidden(*args,**kwargs):
+        pytest.fail('overlapping output reached source admission or publication')
+    monkeypatch.setattr(stage,'load_verified_nvfp4_source',forbidden)
+    monkeypatch.setattr(stage,'_publish',forbidden)
+    with pytest.raises(MirageError,match='output.*overlap'):
+        if operation=='plan':
+            stage.plan_nvfp4_stage_inputs(roots['source'],layout=tmp_path/'layout',
+                tokenizer=tmp_path/'tokenizer',output=output)
+        else:
+            stage.assemble_nvfp4_stage(roots['source'],inputs=roots['inputs'],rank=0,
+                expert_package=roots['producer'],literal_evidence=tmp_path/'literals',
+                rope_literal=tmp_path/'rope',output=output)
+    assert snapshot()==before
+    assert not (selected/'uncreated-parent').exists()
+
 # Everything below uses an explicit private closure. It exercises real file
 # reads/compiler/package/binding/profile APIs; none of these tiny fixtures can
 # pass load_verified_nvfp4_source or production closure admission.
@@ -524,10 +567,11 @@ def test_inodes_and_payloads_of_source_and_producer_stay_unchanged(synthetic_pai
 
 def test_bad_tokenizer_and_missing_literals_fail_closed(tmp_path,monkeypatch):
     monkeypatch.setattr(stage,'load_verified_nvfp4_source',lambda source:SimpleNamespace(root=source))
+    source=tmp_path/'source'; source.mkdir()
     layout=PUBLIC/'kernel-layout.synthetic.json'
     tokenizer=tmp_path/'tokenizer.json'; tokenizer.write_bytes(b'synthetic wrong tokenizer')
     with pytest.raises(MirageError,match='tokenizer'):
-        stage.plan_nvfp4_stage_inputs(tmp_path,layout=layout,tokenizer=tokenizer,output=tmp_path/'inputs')
+        stage.plan_nvfp4_stage_inputs(source,layout=layout,tokenizer=tokenizer,output=tmp_path/'inputs')
     with pytest.raises(MirageError): stage._load_literals(tmp_path,tmp_path/'rope.bin')
     assert not (tmp_path/'inputs').exists()
 

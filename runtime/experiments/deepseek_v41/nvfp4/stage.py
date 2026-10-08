@@ -90,6 +90,15 @@ def _publish(output, build):
     return _publish_immutable(Path(output).expanduser(), build)
 
 
+def _check_output_roots(output, *protected):
+    """Reject resolved input/output overlap before publication creates paths."""
+    resolved = Path(output).expanduser().resolve()
+    for path in protected:
+        root = Path(path).expanduser().resolve()
+        _require(not (resolved.is_relative_to(root) or root.is_relative_to(resolved)),
+                 f'output overlaps immutable input tree: {root}')
+
+
 @dataclass(frozen=True, init=False)
 class VerifiedNvfp4Source:
     """In-process verifier result, never decoded from a payload_verified claim."""
@@ -206,6 +215,7 @@ def _compile_plans(verified, layout):
 
 
 def plan_nvfp4_stage_inputs(source: Path, *, layout: Path, tokenizer: Path, output: Path) -> dict:
+    _check_output_roots(output, source)
     verified = load_verified_nvfp4_source(source)
     observed = _observe(layout.parent, [layout.name])
     tokenizer_identity = _identity(tokenizer)
@@ -532,6 +542,7 @@ def _assemble_model(verified, candidate, rank, plan, expert_package, expert, rec
 def assemble_nvfp4_stage(source: Path, *, inputs: Path, rank: int, expert_package: Path,
                          literal_evidence: Path, rope_literal: Path, output: Path) -> dict:
     _rank(rank)
+    _check_output_roots(output, source, inputs, expert_package)
     verified = load_verified_nvfp4_source(source)
     inputs,expert_package = Path(inputs).resolve(),Path(expert_package).resolve()
     physical,plans,layout,input_identities = _load_inputs(verified,inputs)
