@@ -280,6 +280,11 @@ def test_cmake_source_graph_has_no_private_inputs(inputs, tmp_path):
     ctest = (tmp_path / 'cmake-build/backend/CTestTestfile.cmake').read_text()
     assert '--cubins=' in ctest and '--evidence=' not in ctest
     assert 'MIRAGE_V41_AOT_SOURCE_MODE=1' in graph
+    # Independent libraries must verify cached artifacts even when no plugin build runs.
+    for consumer in ('ffn_plugin', 'prefill_attention', 'prefill_engram'):
+        prefix = f'build cmake_object_order_depends_target_mirage_deepseek_v41_{consumer}:'
+        order = next(line for line in graph.splitlines() if line.startswith(prefix))
+        assert 'backend/mirage_deepseek_v41_aot_verify' in order, order
 
 
 @pytest.mark.parametrize('mode', ['unknown', 'legacy'])

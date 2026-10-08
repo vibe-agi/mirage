@@ -565,6 +565,9 @@ add_library(mirage_deepseek_v41_prefill_engram STATIC src/prefill_engram_v41.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_glue.hpp"
   "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_engram_quant.hpp"
   "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_engram_wkv.hpp")
+if(MIRAGE_V41_AOT_MODE STREQUAL "source")
+  add_dependencies(mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_aot_verify)
+endif()
 target_compile_features(mirage_deepseek_v41_prefill_engram PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_prefill_engram
   PUBLIC include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

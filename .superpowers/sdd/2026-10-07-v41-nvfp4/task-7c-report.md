@@ -187,3 +187,39 @@ Remaining controller-owned gates:
 No SSH, network fetch, GPU/model/service execution, source-weight copying or
 subagents were used by this implementer. Independent review is scheduled by the
 controller; this report is self-review only.
+
+## Review round 1 fix — standalone prefill Engram reuse
+
+Base: `a786339bafbac202c225e021892aba22dacbb545`. Addressed Important I1 from
+`task-7c-review.md`: the independent `mirage_deepseek_v41_prefill_engram` library
+consumes three generated AOT headers but could reuse them without running the
+candidate verifier. Added its direct dependency on
+`mirage_deepseek_v41_aot_verify` under the existing source-mode conditional.
+Legacy behavior and all compilation/embedding/native math remain unchanged.
+
+Amended the existing source-mode graph test to inspect each independent
+library's **own object-order dependency rule**, covering the plugin, prefill
+attention and prefill Engram. This is stronger than checking that the verifier
+name occurs anywhere in the graph: the standalone Engram rule must name it.
+Inspection of analogous direct header consumers in the same backend CMake
+confirmed the existing verifier edges for the plugin/prefill-attention and
+plugin-bound tests; no additional source change or refactor was needed.
+
+Exact command from `/workspace/v41-nvfp4-work`, executed before and after the fix:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k test_cmake_source_graph_has_no_private_inputs
+```
+
+RED: exit 1, **1 failed, 38 deselected in 2.06s**. The failure printed the
+standalone prefill-Engram object-order rule, which lacked the verifier despite
+listing its cached receipt/cubin/header prerequisites.
+GREEN: exit 0, **1 passed, 38 deselected in 1.98s**. Only the amended focused test
+was rerun. It remains the explicitly labeled CPU stub graph check; real
+supported-CMake/CUDA/integrated builds and GPU/ABI qualification remain
+controller gates. No SSH, GPU, subagent, network, model or service work occurred.
+
+Files changed by this fix: backend `CMakeLists.txt`, the existing focused test,
+and this report. Self-review confirmed the dependency is source-only and the
+assertion binds each independent library to the always-run target. The
+controller's plan edit is preserved and excluded from the fix commit.
