@@ -5,7 +5,7 @@
 // read from the admission evidence tree (--evidence=DIR or
 // MIRAGE_V41_EVIDENCE_DIR) or from one flat directory of <name>.cubin files
 // (--cubins=DIR or MIRAGE_V41_FP8_GEMM_CUBINS), and their SHA-256 must equal
-// the digests pinned in CMakeLists.txt. Inputs are generated on the device:
+// the legacy pins or source-mode hashes bound to the generated embeddings. Inputs are generated on the device:
 // random, E4M3 edge encodings (NaN, +-448, +-0, subnormals), outliers,
 // zero/subnormal-heavy operands, exact cancellation, and UE8M0 scales from
 // ordinary through 0x00/0xff to fp32 underflow and overflow. Every BF16 output
@@ -17,6 +17,17 @@
 // per-launch medians (B rotated over >= 128 MiB of weight copies) for the AOT
 // cubin and the twin, and per-launch times of both shared-expert instances.
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+
+#ifdef MIRAGE_V41_AOT_SOURCE_MODE
+#include "deepseek_v41_ffn_shared_up.hpp"
+#include "deepseek_v41_ffn_shared_down.hpp"
+#include "deepseek_v41_ffn_q_a.hpp"
+#include "deepseek_v41_ffn_q_b.hpp"
+#include "deepseek_v41_ffn_kv.hpp"
+#include "deepseek_v41_ffn_wo_b.hpp"
+#include "deepseek_v41_ffn_index_q.hpp"
+#include "deepseek_v41_ffn_engram_wkv.hpp"
+#endif
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -132,6 +143,19 @@ constexpr std::array<Shape, 8> shapes{{
     {"engram_wkv", "native-engram-gate/cubins/wkv.cubin",
      "01ef9c5d77b557cc2d0070178e6c94dea11ed2b6a58e111c11ecf9893b59f440", 25600, 6144, 0},
 }};
+
+const char* expected_cubin_sha256(std::size_t shape_index) {
+#ifdef MIRAGE_V41_AOT_SOURCE_MODE
+  namespace e = mirage::backends::deepseek_v41_ffn::embedded;
+  static constexpr std::array<const char*, 8> hashes{{
+      e::shared_up_cubin_sha256, e::shared_down_cubin_sha256,
+      e::q_a_cubin_sha256, e::q_b_cubin_sha256, e::kv_cubin_sha256,
+      e::wo_b_cubin_sha256, e::index_q_cubin_sha256, e::engram_wkv_cubin_sha256}};
+  return hashes.at(shape_index);
+#else
+  return shapes.at(shape_index).sha256;
+#endif
+}
 
 std::vector<unsigned char> read_file(const std::string& path) {
   std::ifstream file(path, std::ios::binary);
@@ -588,9 +612,9 @@ int main(int argc, char** argv) try {
                                             : flat + "/" + shape.name + ".cubin";
       auto image = read_file(path);
       const std::string digest = sha256_hex(image);
-      if (digest != shape.sha256)
-        throw std::runtime_error(path + ": SHA-256 " + digest + " is not the admitted " +
-                                 shape.sha256);
+      if (digest != expected_cubin_sha256(s))
+        throw std::runtime_error(path + ": SHA-256 " + digest + " differs from the expected " +
+                                 expected_cubin_sha256(s));
       CUmodule module{};
       CUfunction aot{};
       check(cuModuleLoadData(&module, image.data()), "load cubin");

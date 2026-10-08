@@ -1,0 +1,709 @@
+{
+  "attribution": {
+    "generator": "TileLang 0.1.12 (20 frozen generated CUDA files); handwritten Engram hash project adapter; regeneration is out of scope",
+    "historical_receipt_sha256": {
+      "native-aot/receipt.json": "6c6ca0d71910b4ac1d0ea92f5a16b89520300f96e15ee7cd0d81f079073fbd8f",
+      "native-csa2-mhc/receipt.json": "d01d36c907833d37de7883550bf0c6926ed0d94132f36298ce7e790aaeef41a2",
+      "native-engram-gate/receipt.json": "f145de14572c30197792a39f31f1268ef38cc0630489f1df0aaccf10658779cf",
+      "native-engram-hash/receipt.json": "a63b5cd3069f9db962b967b6ebcdf40ba844cdcc32732df8165ba90c834852a6",
+      "native-layer0-ffn/receipt.json": "595c13d767ce201d0392739b608f3b824220ddc93e36db52d5e03491cba17ea8",
+      "native-layer0-full/oracle/receipt.json": "9aa632db3dc9dde977ba8ddf559f6bdc57161ffa55333f307d95df42e9a50ee1",
+      "native-layer2-full/aot/generated/receipt.json": "a5d9ff1bc18f9f0044e817639dd28148af18fb0482a6cfe175e92a48d0ffc158",
+      "native-layer24-reindex/aot/generated/receipt.json": "0cd2a40f7c5aae5a66567612d7fcb1de29aac1a182e496ae5562efa8f8e99a5b"
+    },
+    "historical_receipts": "Historical numerical qualification does not transfer to public source builds.",
+    "reference": "deepseek-ai/DeepSeek-V4.1-Flash@dba1be0a40aa45a94ad051997016db3960a90277"
+  },
+  "corrections": [
+    {
+      "actual_sha256": "6d10e367325bbfef8650d2b4b289c8ed30919d1a1689498112729a829a1315fb",
+      "basis": "Controller SHA-verified recovered exact source bytes; historical receipt remains unchanged.",
+      "historical_sha256": "6d10e367325bbfef8650d2b4b289c8ed3091d1a1689498112729a829a1315fb",
+      "symbol": "gemm_down"
+    }
+  ],
+  "licenses": [
+    {
+      "bytes": 1084,
+      "path": "licenses/DeepSeek-MIT.txt",
+      "sha256": "f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040"
+    },
+    {
+      "bytes": 1283,
+      "path": "licenses/TileLang-MIT.txt",
+      "sha256": "f70e5cdc24c3797af741930440086f9a0ad36930b05a3dfc25b420936dc2cfa1"
+    },
+    {
+      "bytes": 1828,
+      "origin": "Verbatim initial comment in wheel tilelang/3rdparty/cutlass/include/cutlass/cutlass.h",
+      "path": "licenses/CUTLASS-BSD-3-Clause.txt",
+      "sha256": "095e8597732df7ea4cf321f998916a94d0a4822640ba9ea1408bd318f9307e12"
+    },
+    {
+      "bytes": 87300,
+      "origin": "Verbatim leading copyright/license comments from all 842 selected template/CUTLASS headers; all full headers also retained in extraction.",
+      "path": "licenses/Header-notices.txt",
+      "sha256": "7c2b159fece0eceb1df28bf70c6bc482059718dffba34be43f4d14d6a2096d7f"
+    },
+    {
+      "bytes": 12384,
+      "origin": "Repository Apache 2.0 license text; required by wheel tl_templates/cuda/nvrtc_std.h (not the MIT TileLang package license).",
+      "path": "licenses/Apache-2.0.txt",
+      "sha256": "d76ef6f903c7545978e93f91d8a4c7c7574c3f9e80fc5bfba7412f60ad730184"
+    }
+  ],
+  "schema": "mirage.v41.resident-aot-inputs.v1",
+  "sources": [
+    {
+      "bytes": 11559,
+      "code_arch": "sm_121",
+      "entries": [
+        "sparse_attn_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-csa2-mhc/oracle/generated/csa2.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "3d1254690bf6d667d47e680388c0c36a350e3ae6546afddaceabe2ce5d98172a",
+      "path": "sources/csa2.cu",
+      "sha256": "6ab9e1a8a7ade6e8cf5a4d58a81bbdc0baaefba14fb73b9b77a47cbe3dfe8541",
+      "symbol": "csa2"
+    },
+    {
+      "bytes": 6157,
+      "code_arch": "sm_121",
+      "entries": [
+        "_ZN59_GLOBAL__N__4d43f497_30_official_engram_hash_native_cu_main12update_cacheEPKlPKhPKiPlii",
+        "_ZN59_GLOBAL__N__4d43f497_30_official_engram_hash_native_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl"
+      ],
+      "entry_signatures": {
+        "hash_ngrams": "11hash_ngramsEPKlS1_S1_S1_liiPl",
+        "update_cache": "12update_cacheEPKlPKhPKiPlii"
+      },
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "official_engram_hash_native.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "c3262c6517238a95bf7836d64b9409054eef0d40134d668f04559b5bcbdc86ac",
+      "path": "sources/engram_hash.cu",
+      "sha256": "de4aefc19e72a45a06c241db8690758970456e51a23c7c7fe3cf71abcc1abf2b",
+      "symbol": "engram_hash"
+    },
+    {
+      "bytes": 5187,
+      "code_arch": "sm_121",
+      "entries": [
+        "act_quant_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-engram-gate/oracle/generated/quant.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "d89f1b07f04d5796a297c9dafb72ee6d41aba7dee372f324b10cbe63f4f23407",
+      "path": "sources/engram_quant.cu",
+      "sha256": "f2ffc7506794e038c8ff23ece3a5a0beaa15bcd63a878c5d37065dcf02a89c4b",
+      "symbol": "engram_quant"
+    },
+    {
+      "bytes": 17428,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp8_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-engram-gate/oracle/generated/wkv.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "01ef9c5d77b557cc2d0070178e6c94dea11ed2b6a58e111c11ecf9893b59f440",
+      "path": "sources/engram_wkv.cu",
+      "sha256": "940be700e18f142b7a5dfc02bf4b0bbc2e025642afce0a66edf44e7c5cfa547e",
+      "symbol": "engram_wkv"
+    },
+    {
+      "bytes": 16568,
+      "code_arch": "sm_121",
+      "entries": [
+        "mirage_v41_fp4_down_combine_k2304",
+        "mirage_v41_fp4_gemv_m1_k2304",
+        "mirage_v41_fp4_gemv_m1_k5120"
+      ],
+      "flags": [
+        "-cubin",
+        "--std=c++20",
+        "-O3",
+        "-arch=sm_121"
+      ],
+      "headers": [
+        {
+          "bytes": 2223,
+          "path": "../cuda/fp4_gemv_m1.cuh",
+          "sha256": "eadfcef8e30e8eb41da78d889b3b0032522c5a7ce8438648d0261922719aee04"
+        },
+        {
+          "bytes": 1303,
+          "path": "../cuda/pdl_v41.cuh",
+          "sha256": "e43b265d4cc37dc24d85be092eea35bb754a0a89cf583f1f98f4e486eb5aee20"
+        }
+      ],
+      "kind": "local",
+      "legacy_cubin_sha256": "d5186471a1e50f9be63f9df2cf584b3941b712a1c1d2b4d2e1d121fa457e127c",
+      "path": "../cuda/fp4_gemv_m1.cu",
+      "sha256": "0b7b5a6b27fbf0d6b093da4815867df5f7a548e981cad5e276f894a260b443c9",
+      "symbol": "fp4_gemv"
+    },
+    {
+      "bytes": 17659,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp4_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-aot/generated/gemm_down.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "d4a8e2b263a76b934f6e343d9875cf259e5019815b9157462bfaca66314f9b85",
+      "path": "sources/gemm_down.cu",
+      "sha256": "6d10e367325bbfef8650d2b4b289c8ed30919d1a1689498112729a829a1315fb",
+      "symbol": "gemm_down"
+    },
+    {
+      "bytes": 17684,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp4_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-aot/generated/gemm_up.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "7c7d2e4bec02a47ba29d2ff0bc8d3f9e59e5259d5e6f69387ade8fbf8e079858",
+      "path": "sources/gemm_up.cu",
+      "sha256": "ca79d121257cc55eef4678462041d31caf7b001ebdb1a39268b5fa6e8ebe3a09",
+      "symbol": "gemm_up"
+    },
+    {
+      "bytes": 26445,
+      "code_arch": "sm_121",
+      "entries": [
+        "deepseek_v41_add_bf16_to_fp32",
+        "deepseek_v41_add_fp32",
+        "deepseek_v41_base_rope",
+        "deepseek_v41_bf16_to_fp32",
+        "deepseek_v41_combine",
+        "deepseek_v41_compressor_pool_norm",
+        "deepseek_v41_embedding_expand",
+        "deepseek_v41_engram_dequantize_rows",
+        "deepseek_v41_engram_gate",
+        "deepseek_v41_ffn_finish",
+        "deepseek_v41_full_topk",
+        "deepseek_v41_greedy_argmax",
+        "deepseek_v41_group_add_bf16_to_fp32",
+        "deepseek_v41_group_pack_fp8",
+        "deepseek_v41_group_weighted_swiglu",
+        "deepseek_v41_hc_post",
+        "deepseek_v41_hc_pre",
+        "deepseek_v41_index_rope",
+        "deepseek_v41_prefill2_topk",
+        "deepseek_v41_rmsnorm",
+        "deepseek_v41_rope",
+        "deepseek_v41_router_top6",
+        "deepseek_v41_scale_mhc",
+        "deepseek_v41_sum_bf16_pair",
+        "deepseek_v41_swiglu",
+        "deepseek_v41_weighted_swiglu"
+      ],
+      "flags": [
+        "-cubin",
+        "--std=c++20",
+        "-O3",
+        "-arch=sm_121"
+      ],
+      "headers": [
+        {
+          "bytes": 1303,
+          "path": "../cuda/pdl_v41.cuh",
+          "sha256": "e43b265d4cc37dc24d85be092eea35bb754a0a89cf583f1f98f4e486eb5aee20"
+        }
+      ],
+      "kind": "local",
+      "legacy_cubin_sha256": "1ce80665aab623d5fd951ea018077b4c65820e8fe0f62b0c1e46a995d3b5fed0",
+      "path": "../cuda/glue.cu",
+      "sha256": "6bfc1aafed213b46eb070c491ae6f35b013110ef67c70170d9f70a0006b646e0",
+      "symbol": "glue"
+    },
+    {
+      "bytes": 6668,
+      "code_arch": "sm_121",
+      "entries": [
+        "deepseek_v41_c16_candidate_mask",
+        "deepseek_v41_c16_causal_topk",
+        "deepseek_v41_c16_rmsnorm",
+        "deepseek_v41_c16_scale_mhc"
+      ],
+      "flags": [
+        "-cubin",
+        "--std=c++20",
+        "-O3",
+        "-arch=sm_121"
+      ],
+      "headers": [],
+      "kind": "local",
+      "legacy_cubin_sha256": "b73fdc0c387fd4f0e059ea7aeab3df526a117cb46f9d72ce5b54d8f6e79e6bfa",
+      "path": "../cuda/glue_c16.cu",
+      "sha256": "2d217b152386de6fcbaa7bd3d4d6282d942c772d4ffd6ca98622194da6d73099",
+      "symbol": "glue_c16"
+    },
+    {
+      "bytes": 17343,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp8_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer24-reindex/aot/generated/index_q.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "619692bfc1887df9b5b7e6598e6bef117b0e51705dda746445798de431ac7835",
+      "path": "sources/index_q.cu",
+      "sha256": "68ce04510594ff79e04f6f107c77a6dd57106a1863baea01dc0136055df70c90",
+      "symbol": "index_q"
+    },
+    {
+      "bytes": 17423,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp8_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-full/oracle/generated/kv.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "6e808a3233cac31691d3b94ce1082eae17c2cdff7c4771388eb49af10bb167cb",
+      "path": "sources/kv.cu",
+      "sha256": "436031d3ce46c080f80eb1d628cb3da884d01fdd6e87758dc6d71167cbdfef6e",
+      "symbol": "kv"
+    },
+    {
+      "bytes": 3641,
+      "code_arch": "sm_121",
+      "entries": [
+        "hc_split_sinkhorn_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-csa2-mhc/oracle/generated/mhc.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "979b874de555c41f03b7ad499c0e58625b34f57ca26fd3e9d92d6eacd6559984",
+      "path": "sources/mhc.cu",
+      "sha256": "661b9c940f3fcdb0c6b370f7f02255d11f13e04489d908c6c38b412e8c9200b8",
+      "symbol": "mhc"
+    },
+    {
+      "bytes": 17425,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp8_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-full/oracle/generated/q_a.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "8caaff82712735d27f815f18631e29d01b413ccd121ffa76edea22508aaa9953",
+      "path": "sources/q_a.cu",
+      "sha256": "102afc56a51aa2f59e7a8d8f151d14d414702a8077396d54ffef6a0a4a2dbf81",
+      "symbol": "q_a"
+    },
+    {
+      "bytes": 17346,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp8_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-full/oracle/generated/q_b.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "b982ea67650c86ac7598540a728863357c37a05782d65f6f6df3333543bd26de",
+      "path": "sources/q_b.cu",
+      "sha256": "8ad705e471d0de93b3e9fe16b19d3cf23a3bdb5dd41198f9ef9ca21f40f99c70",
+      "symbol": "q_b"
+    },
+    {
+      "bytes": 5152,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp4_quant_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer2-full/aot/generated/quant_compressed_kv_inplace.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "1b1e5bec063c285ca38c0b1dac681e1f47801835fd25f3d304045fc1fdee74de",
+      "path": "sources/quant_compressed_kv_inplace.cu",
+      "sha256": "eb91ab7f62a87a1fbd27d873b5686bdafd55dabb4abb9a8312abff23460b4c41",
+      "symbol": "quant_compressed_kv_inplace"
+    },
+    {
+      "bytes": 5187,
+      "code_arch": "sm_121",
+      "entries": [
+        "act_quant_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-aot/generated/quant_hidden.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "0226f36a130d6994569282245a27b891b106754f39e63019a8d682654ceb10f7",
+      "path": "sources/quant_hidden.cu",
+      "sha256": "b70cfc6158d4ff16787f39632074e1a0e199bf890123f371ebaa2107860b46ad",
+      "symbol": "quant_hidden"
+    },
+    {
+      "bytes": 5626,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp4_quant_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer2-full/aot/generated/quant_index_k_inplace.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "58021baeb97267fb1bbfa1b36282d73f620abfe842c08dcf71bdbe3970eb2d3e",
+      "path": "sources/quant_index_k_inplace.cu",
+      "sha256": "cc7eb1e1d0cd3dff7d59a35ec9a3ea764234d7af91e47e44fef05956d17e48c1",
+      "symbol": "quant_index_k_inplace"
+    },
+    {
+      "bytes": 5915,
+      "code_arch": "sm_121",
+      "entries": [
+        "act_quant_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-full/oracle/generated/quant_kv_inplace.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "35d94cfd7809167697eea331d59894b69cd6eac5b68e7d9cca617194197ec474",
+      "path": "sources/quant_kv_inplace.cu",
+      "sha256": "2d47232c5d40bb8f04e0e79567226386326d7344b64804d2ac7a99d0a4573551",
+      "symbol": "quant_kv_inplace"
+    },
+    {
+      "bytes": 5187,
+      "code_arch": "sm_121",
+      "entries": [
+        "act_quant_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-full/oracle/generated/quant_o_lora.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "6353ca2a65d59ab01e4e16fe27bc59cbb928ec1ea4f5d61f8338247c56597a5c",
+      "path": "sources/quant_o_lora.cu",
+      "sha256": "42c8c14b8586aaa4b92101aec8cc91c64ad9c5896941c591290bea5331cbc857",
+      "symbol": "quant_o_lora"
+    },
+    {
+      "bytes": 5184,
+      "code_arch": "sm_121",
+      "entries": [
+        "act_quant_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-full/oracle/generated/quant_q_lora.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "dc925e429682c6589132bf13db1ccbcdce0f5469a198d8a3b3a6f9ec523133bb",
+      "path": "sources/quant_q_lora.cu",
+      "sha256": "33b0f164ef47952ea8deb539be18b82edd02f09072f9e84357dcdd9c5f0b8f68",
+      "symbol": "quant_q_lora"
+    },
+    {
+      "bytes": 5184,
+      "code_arch": "sm_121",
+      "entries": [
+        "act_quant_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-aot/generated/quant_swiglu.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "e2a9f4a1a7721367cdac964092e625f0a3e64a04098f2eff3a53ea40d7f9a9de",
+      "path": "sources/quant_swiglu.cu",
+      "sha256": "6090cfa0cac6724a4b84aee9858b54b689f11c4562080252c4478ec78c4b4e1a",
+      "symbol": "quant_swiglu"
+    },
+    {
+      "bytes": 3155,
+      "code_arch": "sm_121",
+      "entries": [
+        "deepseek_v41_index_rope",
+        "deepseek_v41_reduce_index_scores",
+        "deepseek_v41_reindex_topk_513",
+        "deepseek_v41_scale_index_weights"
+      ],
+      "flags": [
+        "-cubin",
+        "--std=c++20",
+        "-O3",
+        "-arch=sm_121"
+      ],
+      "headers": [],
+      "kind": "local",
+      "legacy_cubin_sha256": "b81b30876ec5f46b7f4f7e334321e23249a531673a9dd7ed8a41bc7b919cb135",
+      "path": "../cuda/reindex.cu",
+      "sha256": "f3a3f87c81aa062bcfd9401a165ca0044f40f925a2b8bb903b56f2a16be23532",
+      "symbol": "reindex"
+    },
+    {
+      "bytes": 183,
+      "code_arch": "sm_121",
+      "entries": [
+        "deepseek_v41_router_top6_parallel"
+      ],
+      "flags": [
+        "-cubin",
+        "--std=c++20",
+        "-O3",
+        "-arch=sm_121"
+      ],
+      "headers": [
+        {
+          "bytes": 6618,
+          "path": "../cuda/router_top6.cuh",
+          "sha256": "98392e4bee9517a47c6a0517437a482aacd67075cbb0c74a3c4e14907310d013"
+        },
+        {
+          "bytes": 1303,
+          "path": "../cuda/pdl_v41.cuh",
+          "sha256": "e43b265d4cc37dc24d85be092eea35bb754a0a89cf583f1f98f4e486eb5aee20"
+        }
+      ],
+      "kind": "local",
+      "legacy_cubin_sha256": "7bdb0bb54ffba42cd76978d9aa7180ada7457d6e829251c281606f2c3aeab8e2",
+      "path": "../cuda/router_top6.cu",
+      "sha256": "cb921dd515fa7e4d09a48981d3ffba714456dad9cd74186cee5258feeed57d8a",
+      "symbol": "router_top6"
+    },
+    {
+      "bytes": 17374,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp8_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-ffn/oracle/generated/shared_down.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "61b612ad5abb7439596bf0dded153b1804d5156b477ea3bbeb2de44fa553fd01",
+      "path": "sources/shared_down.cu",
+      "sha256": "8513e0f70b91fbd4d0ecd702f2a728a778e363705b41b7afdb8512445e35a0ab",
+      "symbol": "shared_down"
+    },
+    {
+      "bytes": 17425,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp8_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-ffn/oracle/generated/shared_up.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "613dc94612424bea44f6b2174be28ee54355c811bddab9febbad2846e656114b",
+      "path": "sources/shared_up.cu",
+      "sha256": "4ebd8a566070a31c289b72a9f307da36f9515766010fc63273530d44e256e2c2",
+      "symbol": "shared_up"
+    },
+    {
+      "bytes": 1368,
+      "code_arch": "sm_121",
+      "entries": [
+        "deepseek_v41_tp2_embedding"
+      ],
+      "flags": [
+        "-cubin",
+        "--std=c++20",
+        "-O3",
+        "-arch=sm_121"
+      ],
+      "headers": [
+        {
+          "bytes": 1303,
+          "path": "../cuda/pdl_v41.cuh",
+          "sha256": "e43b265d4cc37dc24d85be092eea35bb754a0a89cf583f1f98f4e486eb5aee20"
+        }
+      ],
+      "kind": "local",
+      "legacy_cubin_sha256": "ad9d69cb3bba4144afc2b719cc1da8ef4970f395cc65e488e8d3a66de3f34b0f",
+      "path": "../cuda/tp2_local.cu",
+      "sha256": "9a8c57aa03fe469e38e4c33664cb459b635e784a5ced6b3cc8c15c71897703f8",
+      "symbol": "tp2_local"
+    },
+    {
+      "bytes": 17426,
+      "code_arch": "sm_121",
+      "entries": [
+        "fp8_gemm_kernel__kernel"
+      ],
+      "flags": [
+        "--cubin",
+        "-O3",
+        "-lineinfo",
+        "-arch=sm_121",
+        "-std=c++20"
+      ],
+      "headers": [],
+      "historical_path": "native-layer0-full/oracle/generated/wo_b.cu",
+      "kind": "frozen",
+      "legacy_cubin_sha256": "7d8a18a4d9fc541dd51566f6f1828daa29847696ccaebb6f6deaf2a187d6297f",
+      "path": "sources/wo_b.cu",
+      "sha256": "2379da3fc7af34c0a5671c321cfd0fe2483857cd8b90d195275c129c2c2b7e12",
+      "symbol": "wo_b"
+    }
+  ],
+  "toolchain": {
+    "host_cxx_version": "13.3.0",
+    "nvcc_version": "13.0.88"
+  },
+  "wheel": {
+    "bytes": 46281933,
+    "filename": "tilelang-0.1.12-cp38-abi3-manylinux_2_34_aarch64.whl",
+    "license_sha256": "f70e5cdc24c3797af741930440086f9a0ad36930b05a3dfc25b420936dc2cfa1",
+    "metadata_sha256": "6bfdeea0d81e32a8ef06fd955f904c7ab05820a963db3dc6c7536cb6abfbb2cf",
+    "metadata_url": "https://pypi.org/pypi/tilelang/0.1.12/json",
+    "package": "tilelang",
+    "selected_files": 843,
+    "selected_inventory_id": "bc3cac2d6df9e2bcb9b7ea0342a924a63d07c9410f7011e1af2b8e383e06a7c4",
+    "selection_prefixes": [
+      "tilelang/src/tl_templates/",
+      "tilelang/3rdparty/cutlass/include/",
+      "tilelang-0.1.12.dist-info/licenses/"
+    ],
+    "sha256": "a1701eba4ad603d73f1b128b88f6a2350f1b1161729e5b2d1e540a1ec7a82d52",
+    "status": "downloaded and verified; CPU compilation experiment pending; not a release artifact",
+    "template_manifest_sha256": "4d6cdfc8c3789c5b4c68d029a3ce269d77a00b2609bbf056b7c33e4c023cf3ed",
+    "url": "https://files.pythonhosted.org/packages/fb/a4/ff0b14d00d29fe418063cd97490f55aa9cad6f981a6fbbf29124b024637d/tilelang-0.1.12-cp38-abi3-manylinux_2_34_aarch64.whl",
+    "version": "0.1.12"
+  }
+}

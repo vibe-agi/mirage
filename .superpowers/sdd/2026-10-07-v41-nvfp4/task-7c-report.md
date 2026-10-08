@@ -1,0 +1,189 @@
+# Task 7c implementation report
+
+Status: **DONE_WITH_CONCERNS** (implementation and offline checks complete;
+controller-owned real integrated builds and execution gates remain).
+Base: `b6f546538afda94decbc11e276ee9382556fb131`, branch `codex/v41-nvfp4`.
+Implementation commit: see the commit containing this report.
+
+## Implemented scope
+
+- Imported exact 21 frozen CUDA files (238,512 bytes) under backend `aot/sources/`.
+  DeepSeek MIT and TileLang MIT license bytes match the original inventory pins.
+  Added full Apache 2.0 text from the existing repository for the wheel's
+  `nvrtc_std.h`, the verbatim CUTLASS BSD3 comment, and all 13 unique leading
+  header copyright/license comments with their originating paths. Full extracted
+  headers retain their notices. The provided `wheel-notices.json` lists only the
+  wheel MIT text; inspection of the authenticated wheel established the BSD3 and
+  Apache template notices. No license was invented for generated CUDA output.
+- Added reviewed `aot/manifest.json`: public source/header/license pins, all 27
+  embedding symbols, legacy whole-cubin pins, required kernel entries, unchanged
+  resident flags/architecture, exact public wheel URL/metadata hashes and status
+  chronology, upstream attribution and eight historical receipt digests.
+  The malformed historical `gemm_down` source digest is preserved explicitly
+  beside its actual 64-character correction.
+- Added stdlib `aot/generate.py` `build`, `verify`, and `embed`. A source build
+  covers the 21 frozen files **and six local groups**, with local CUDA/header
+  files remaining under `cuda/` and retaining their existing core compile flags.
+  Compilation and dependency scans use explicit CUDA13.0.88/g++13.3.0 inputs,
+  sanitized recorded environment, no shell, 120-second process-group timeouts,
+  8-GiB address-space and 256-MiB file-size bounds, and bounded diagnostics.
+- Whole wheel SHA/size is checked before extraction. All archive names/types,
+  duplicate paths and size bounds are checked. Only the complete template,
+  bundled CUTLASS include and wheel-license trees are selected. The reviewed
+  manifest pins the entire sorted selected-header/license inventory; cached
+  extraction and rehashed header-receipt tampering fail closed.
+- Recipes bind input manifest/generator, complete header inventory, actual
+  nvcc/g++/toolkit and host-helper binary hashes, operator immutable package/image
+  provenance digest, and compiler-reported consumed source/header hashes.
+  Undeclared dependency roots and ambient TileLang/CUTLASS fallback headers fail.
+  Exact commands/absolute paths/versions remain provenance. Domain-separated
+  canonical JSON IDs bind whole artifact bytes and exact selected kernel names.
+- Existing success is invalidated on a failed build attempt. A stable exclusive
+  sibling `.<output-name>.pending` directory preserves failed evidence and
+  avoids random staging-path differences. Preexisting pending evidence fails
+  without overwrite. Fully validated outputs and receipt publish together by
+  directory rename. An unrelated nonempty output directory is preserved.
+- ELF64 validation checks CUDA machine/type, sm_121/compute_121 flags, symbol
+  definitions, CUDA entry marking and executable sections. Full cubins are
+  preserved, never normalized or stripped. This is structural validation only.
+- CMake exposes explicit `source|legacy` mode and source dependency/tool/artifact
+  inputs. Source generation has explicit dependencies/byproducts; embedding
+  validates receipt, all inputs and actual cubins and passes actual full hashes
+  into the existing unchanged shared embedding script. Candidate reuse runs
+  verification before resident/plugin/prefill targets. Legacy default, original
+  frozen/local full pins and original local compile rules remain intact. Source
+  graph contains no historical report dependency, and both modes copy public
+  correctly named license files.
+- FP8 GEMV source mode checks flat-directory cubins against the same generated
+  embedding SHA constants. Its historical table remains effective in legacy
+  mode. Its numerical comparison logic is unchanged.
+- Controller explicitly authorized the narrow `src/plugin.cpp` Engram change:
+  source mode uses two exact strings from the validated embedding header. Strict
+  unique mangled signatures include complete argument types; missing, ambiguous,
+  mismatched or receipt-tampered names fail. Legacy retains both exact old
+  compiler-generated names. Frozen source bytes/native math were not changed.
+- Added focused CPU tests and public build docs. No `N/build.py`, `N/deploy.py`,
+  native/frontend release schema, model execution or readiness changes.
+
+## Files
+
+`runtime/backends/deepseek_v41_ffn/aot/{generate.py,manifest.json,sources/*.cu,licenses/*}`;
+`runtime/backends/deepseek_v41_ffn/CMakeLists.txt`;
+`runtime/backends/deepseek_v41_ffn/src/plugin.cpp` (two-name source-mode seam only);
+`runtime/backends/deepseek_v41_ffn/tests/v41_fp8_gemv_test.cu`;
+`tests/test_deepseek_v41_resident_aot.py`;
+`docs/operations/v41-nvfp4.md`; this report.
+
+The controller's plan edit is intentionally excluded from the implementation
+commit. No plan/ledger or unrelated source was edited by this implementer.
+
+## Exact RED/GREEN commands and results
+
+All commands ran from `/workspace/v41-nvfp4-work`, with this exact environment
+prefix (no local nvcc, GPU, Torch or private evidence execution):
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest
+```
+
+Append the following exact argument strings to that prefix:
+
+| Arguments | Result |
+| --- | --- |
+| `tests/test_deepseek_v41_resident_aot.py -q` | Initial RED: exit 2, missing `aot/generate.py` collection error, 0.19s. |
+| `tests/test_deepseek_v41_resident_aot.py -q` | Intermediate RED: 10 failed,11 passed,84.70s; inventory sorted by Path components disagreed with canonical string-path ordering. Fixed inventory sorting. |
+| `tests/test_deepseek_v41_resident_aot.py -q` | GREEN: 21 passed,72.92s (one intentional duplicate-ZIP warning). |
+| `tests/test_deepseek_v41_resident_aot.py -q -k 'current_tool or cmake or engram_entry'` | Substantive RED: 4 failed,4 passed,23 deselected,8.79s. Changed current compiler was incorrectly accepted; three graph tests also found local CMake3.22 vs3.24 prerequisite. Added tool/header/provenance revalidation. |
+| `tests/test_deepseek_v41_resident_aot.py -q -k 'current_tool or cmake or engram_entry'` | Intermediate: 1 failed,7 passed,23 deselected,10.76s; CXX-only graph harness needed JSON/OpenSSL targets and CUDA-file language stubs. |
+| `tests/test_deepseek_v41_resident_aot.py -q -k cmake` | GREEN: 3 passed,28 deselected,3.81s. **Stub graph test only**, see limitation below. |
+| `tests/test_deepseek_v41_resident_aot.py -q` | Intermediate collection failure: exit 2,0.16s; scoped output-directory protection inserted at wrong indentation. Corrected before continuing. |
+| `tests/test_deepseek_v41_resident_aot.py -q` | GREEN: 37 passed,116.35s. |
+| `tests/test_deepseek_v41_resident_aot.py -q -k rehashed_header` | Substantive RED: 1 failed,37 deselected,7.24s; tampered headers and recomputed IDs bypassed receipt-only inventory. Added reviewed manifest inventory pin. |
+| `tests/test_deepseek_v41_resident_aot.py -q` | GREEN: 38 passed,117.74s. |
+| `tests/test_deepseek_v41_resident_aot.py -q -k candidate_build` | Substantive RED: 1 failed,37 deselected,7.39s; relative embedding paths were interpreted under the temporary working directory. Normalize paths before invoking CMake. |
+| `tests/test_deepseek_v41_resident_aot.py -q -k stable_pending` | Substantive RED: 1 failed,38 deselected,7.26s; random staging ignored existing stable pending evidence. Applied controller's stable exclusive pending-directory ruling. |
+| `tests/test_deepseek_v41_resident_aot.py -q` | **Final GREEN: 39 passed,117.35s**, exit 0, no warnings. |
+
+The tests exercise positive fake-tool generation/actual shared-script embedding;
+source/license/wheel/symbol/path rejection; traversal/duplicate archive names;
+failed/missing/wrong-architecture/wrong-export compiler outputs; stale success;
+receipt/cubin/header/source/tool tampering; cache changes; timeout; undeclared
+headers; wrong compiler version; qualification edits; legacy pin rejection;
+exact/ambiguous/wrong-type Engram entries; relative embedding; source graph/mode
+selection; and preservation of unrelated output and failed pending evidence.
+Fake compilers and synthetic ELF prove **orchestration only**.
+
+The local CMake is 3.22.1. The graph fixture copies the backend, lowers only its
+minimum to 3.22 inside that fixture, supplies imported dependency stubs and marks
+CUDA files as CXX. It configures/generates the source graph without a CUDA
+compiler. This establishes graph assertions only, **not** supported-CMake
+configuration, CUDA compilation, linkage, or an integrated clean build.
+
+## Actual public-input validation
+
+The exact input validation command was:
+
+```sh
+python3 - <<'PY'
+import importlib.util,json,tempfile
+from pathlib import Path
+p=Path('runtime/backends/deepseek_v41_ffn/aot');s=importlib.util.spec_from_file_location('aot',p/'generate.py');m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
+manifest=m.validate_manifest(p/'manifest.json');wheel=next(Path('.superpowers/sdd/2026-10-07-v41-nvfp4/public-aot-inputs').glob('*.whl'))
+with tempfile.TemporaryDirectory(prefix='v41-public-headers-') as tmp:
+ root=Path(tmp)/'headers';rows=m.extract_wheel(wheel,manifest['wheel'],root);assert m.extract_wheel(wheel,manifest['wheel'],root)==rows
+ print(json.dumps({'frozen_sources':21,'frozen_source_bytes':sum(x['bytes'] for x in manifest['sources'] if x['kind']=='frozen'),'local_sources':6,'licenses':len(manifest['licenses']),'wheel_bytes':wheel.stat().st_size,'wheel_sha256':m.sha256(wheel),'selected_files':len(rows),'selected_inventory_id':m.identity('mirage.v41.resident-aot-headers.v1',rows),'selected_bytes':sum(x['bytes'] for x in rows),'manifest_sha256':m.sha256(p/'manifest.json'),'generator_sha256':m.sha256(p/'generate.py')},indent=2))
+PY
+```
+
+Exit 0. Actual frozen source count 21 / bytes 238,512; local source count 6; public
+license/notice files 5. Wheel 46,281,933 bytes/SHA
+`a1701eba4ad603d73f1b128b88f6a2350f1b1161729e5b2d1e540a1ec7a82d52`.
+Extracted and rechecked 843 files (45 templates, 797 CUTLASS includes, 1 wheel MIT text),
+26,809,706 bytes; selected inventory ID
+`bc3cac2d6df9e2bcb9b7ea0342a924a63d07c9410f7011e1af2b8e383e06a7c4`.
+Final input manifest SHA
+`66e45c05dba387813b0c96c91293a41920b5583de59a0ba4b62b1c2db2d258a4`;
+generator SHA
+`10893a5611e1eaaab9f3c77afddc9613978fb224dce17225663eba0f5bcebf4c`.
+The ignored input directory was import/validation evidence only; shipped code has
+no dependency on it. No wheel installation/import/code execution occurred.
+Unstaged `git diff --check` exited 0 before staging. The full staged check
+reports the deliberately retained CRLF DeepSeek license, three trailing-space
+header-notice lines and blank EOF lines in the frozen CUDA files. These bytes
+must remain exact; they were not normalized. The staged implementation/docs
+check excluding `aot/sources/` and `aot/licenses/` exited 0:
+`git diff --cached --check -- . ':!runtime/backends/deepseek_v41_ffn/aot/sources' ':!runtime/backends/deepseek_v41_ffn/aot/licenses'`.
+
+## Self-review and remaining real gates
+
+Self-review checked unchanged frozen/native math, both architecture choices,
+all original full legacy pins, public source-mode dependency closure, both FP8
+hash sites, generated Engram name binding, complete candidate hashing, extraction
+and receipt tamper rejection, failure publication and stable paths. No shared ELF
+admission infrastructure or ELF equivalence/normalization claim was introduced.
+
+Remaining controller-owned gates:
+
+1. Actual CUDA 13.0.88/g++13.3.0 source-mode generation from arbitrary clean roots,
+   including all six locals, actual dependency discovery, real CUDA ELF flags
+   and entry/signature validation, supported CMake configuration, embedding and
+   linked native/frontend targets. Existing all 21 scratch compile evidence does
+   not establish this integrated build or actual Engram driver lookup.
+2. Public immutable complete toolkit/compiler dependency provenance. Named
+   NVIDIA public packages exist, but complete closure/host authority/clean public
+   distribution recipe remains unestablished. The operator attestation plus
+   measured actual tool/header hashes is not an assertion of that complete recipe.
+   The runtime's preexisting generic JSON fetch fallback must be supplied offline;
+   the backend makes no fetch. Docs show explicit offline cache selection.
+3. Independent host builds and required full-hash/loadable-code comparison with
+   explained differences, then bounded driver module/function loads, dynamic
+   shared-memory setup and numerical/parameter-ABI gates on **each exact set**.
+   Stable paths support measuring byte equality but do not claim it.
+4. Task7d linked-output identities, separate `release_build_id`, schema2
+   native/frontend readiness and pair host/rank binding; subsequent model/client
+   qualification/performance/promotion gates. This receipt remains a candidate,
+   and does not inherit any historical numerical qualification or readiness.
+
+No SSH, network fetch, GPU/model/service execution, source-weight copying or
+subagents were used by this implementer. Independent review is scheduled by the
+controller; this report is self-review only.

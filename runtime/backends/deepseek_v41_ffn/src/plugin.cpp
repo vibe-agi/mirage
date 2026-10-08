@@ -136,10 +136,15 @@ constexpr char engram_id[] = "deepseek_v41.engram_bounded24.v1";
 constexpr char streamed_engram_id[] = "deepseek_v41.engram_streamed.v1";
 constexpr char engram_hash_id[] = "deepseek_v41.ngram_hash.v1";
 constexpr char embedding_id[] = "deepseek_v41.embedding_expand.v1";
+#ifdef MIRAGE_V41_AOT_SOURCE_MODE
+constexpr const char* engram_update_cache_entry = embedded::engram_update_cache_entry;
+constexpr const char* engram_hash_entry = embedded::engram_hash_ngrams_entry;
+#else
 constexpr char engram_update_cache_entry[] =
     "_ZN59_GLOBAL__N__4d43f497_30_official_engram_hash_native_cu_main12update_cacheEPKlPKhPKiPlii";
 constexpr char engram_hash_entry[] =
     "_ZN59_GLOBAL__N__4d43f497_30_official_engram_hash_native_cu_main11hash_ngramsEPKlS1_S1_S1_liiPl";
+#endif
 constexpr char attention_id[] = "deepseek_v41.attention.window.tp2_h16x2.v1";
 constexpr char full_attention_id[] =
     "deepseek_v41.attention.full_ratio2.tp2_h16x2.v1";

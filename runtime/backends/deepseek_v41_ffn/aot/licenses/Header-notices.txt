@@ -1,0 +1,1201 @@
+The following verbatim header notices are from the SHA-pinned TileLang wheel.
+
+Paths:
+tilelang/3rdparty/cutlass/include/cute/algorithm/cooperative_copy.hpp
+/***************************************************************************************************
+* Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+* list of conditions and the following disclaimer.
+*
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+* this list of conditions and the following disclaimer in the documentation
+* and/or other materials provided with the distribution.
+*
+* 3. Neither the name of the copyright holder nor the names of its
+* contributors may be used to endorse or promote products derived from
+* this software without specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+* AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+* IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*
+**************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cute/algorithm/cooperative_gemm.hpp
+tilelang/3rdparty/cutlass/include/cutlass/aligned_buffer.h
+tilelang/3rdparty/cutlass/include/cutlass/array.h
+tilelang/3rdparty/cutlass/include/cutlass/array_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/array_subbyte.h
+tilelang/3rdparty/cutlass/include/cutlass/barrier.h
+tilelang/3rdparty/cutlass/include/cutlass/bfloat16.h
+tilelang/3rdparty/cutlass/include/cutlass/blas3.h
+tilelang/3rdparty/cutlass/include/cutlass/block_striped.h
+tilelang/3rdparty/cutlass/include/cutlass/cluster_launch.hpp
+tilelang/3rdparty/cutlass/include/cutlass/complex.h
+tilelang/3rdparty/cutlass/include/cutlass/coord.h
+tilelang/3rdparty/cutlass/include/cutlass/core_io.h
+tilelang/3rdparty/cutlass/include/cutlass/cuda_host_adapter.hpp
+tilelang/3rdparty/cutlass/include/cutlass/cutlass.h
+tilelang/3rdparty/cutlass/include/cutlass/device_kernel.h
+tilelang/3rdparty/cutlass/include/cutlass/fast_math.h
+tilelang/3rdparty/cutlass/include/cutlass/float8.h
+tilelang/3rdparty/cutlass/include/cutlass/floating_point_nvrtc.h
+tilelang/3rdparty/cutlass/include/cutlass/functional.h
+tilelang/3rdparty/cutlass/include/cutlass/half.h
+tilelang/3rdparty/cutlass/include/cutlass/integer_subbyte.h
+tilelang/3rdparty/cutlass/include/cutlass/kernel_launch.h
+tilelang/3rdparty/cutlass/include/cutlass/matrix.h
+tilelang/3rdparty/cutlass/include/cutlass/matrix_coord.h
+tilelang/3rdparty/cutlass/include/cutlass/matrix_shape.h
+tilelang/3rdparty/cutlass/include/cutlass/numeric_conversion.h
+tilelang/3rdparty/cutlass/include/cutlass/numeric_size.h
+tilelang/3rdparty/cutlass/include/cutlass/numeric_types.h
+tilelang/3rdparty/cutlass/include/cutlass/pitch_linear_coord.h
+tilelang/3rdparty/cutlass/include/cutlass/predicate_vector.h
+tilelang/3rdparty/cutlass/include/cutlass/quaternion.h
+tilelang/3rdparty/cutlass/include/cutlass/real.h
+tilelang/3rdparty/cutlass/include/cutlass/relatively_equal.h
+tilelang/3rdparty/cutlass/include/cutlass/semaphore.h
+tilelang/3rdparty/cutlass/include/cutlass/subbyte_reference.h
+tilelang/3rdparty/cutlass/include/cutlass/tensor_coord.h
+tilelang/3rdparty/cutlass/include/cutlass/tensor_ref.h
+tilelang/3rdparty/cutlass/include/cutlass/tensor_ref_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/tensor_view.h
+tilelang/3rdparty/cutlass/include/cutlass/tensor_view_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/tfloat32.h
+tilelang/3rdparty/cutlass/include/cutlass/trace.h
+tilelang/3rdparty/cutlass/include/cutlass/uint128.h
+tilelang/3rdparty/cutlass/include/cutlass/version.h
+tilelang/3rdparty/cutlass/include/cutlass/wmma_array.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/arch.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/cache_operation.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/memory.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/memory_sm75.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/memory_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm100.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm50.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm60.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm61.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm70.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm75.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm90.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sparse_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/reg_reconfig.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/simd.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/simd_sm60.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/simd_sm61.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/wmma.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/wmma_sm70.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/wmma_sm72.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/wmma_sm75.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/conv2d_problem_size.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/conv3d_problem_size.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/convolution.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/device/direct_convolution.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/device/implicit_gemm_convolution.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/device/implicit_gemm_convolution_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_dgrad.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_fprop.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_fprop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_fprop_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_fprop_with_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_group_fprop.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_wgrad.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_wgrad_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv3d_dgrad.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv3d_fprop.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv3d_fprop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv3d_wgrad.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_deconv3d.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_depthwise_fprop.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/direct_convolution.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/implicit_gemm_convolution.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/implicit_gemm_convolution_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/implicit_gemm_convolution_strided_dgrad.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/implicit_gemm_convolution_with_fused_epilogue.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/thread/depthwise_mma.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_dgrad_filter_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_dgrad_filter_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_dgrad_output_gradient_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_dgrad_output_gradient_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_fprop_activation_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_fprop_activation_tile_access_iterator_few_channels.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_fprop_activation_tile_access_iterator_fixed_channels.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_fprop_activation_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_fprop_filter_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_fprop_filter_tile_access_iterator_few_channels.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_fprop_filter_tile_access_iterator_fixed_channels.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_fprop_filter_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_params.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_wgrad_activation_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_wgrad_activation_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_wgrad_output_gradient_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv2d_wgrad_output_gradient_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_dgrad_filter_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_dgrad_filter_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_dgrad_output_gradient_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_dgrad_output_gradient_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_fprop_activation_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_fprop_activation_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_fprop_filter_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_fprop_filter_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_params.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_wgrad_activation_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_wgrad_activation_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_wgrad_output_gradient_tile_access_iterator_analytic.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/conv3d_wgrad_output_gradient_tile_access_iterator_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/depthwise_direct_conv_params.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/depthwise_fprop_activation_tile_access_iterator_direct_conv_fixed_stride_dilation.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/depthwise_fprop_activation_tile_access_iterator_direct_conv_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/depthwise_fprop_direct_conv_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/depthwise_fprop_filter_tile_access_iterator_direct_conv_optimized.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/depthwise_fprop_pipelined.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/depthwise_mma_base.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/depthwise_mma_core_with_lane_access_size.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/implicit_gemm_fprop_fusion_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/implicit_gemm_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/implicit_gemm_pipelined.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/implicit_gemm_wgrad_fusion_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/predicated_scale_bias_vector_access_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/predicated_scale_bias_vector_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/threadblock/threadblock_swizzle.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/warp/mma_depthwise_simt.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/warp/mma_depthwise_simt_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/warp/scale_bias_relu_transform.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/activation.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/conversion_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_bias_elementwise.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_bias_relu.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_clamp.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_dgelu.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_drelu.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_gelu.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_generic.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_leaky_relu.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_params.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_relu.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_relu0.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_residual_block.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_sigmoid.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_silu.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_tensor_broadcast.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_with_elementwise.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/reduction_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/scale_type.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_complex_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_complex_tensor_op_blas3.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_direct_store.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_simt.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_tensor_op_blas3.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_volta_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_with_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_wmma_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_thread_map_simt.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_thread_map_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_thread_map_volta_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_thread_map_wmma_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/direct_store_epilogue_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_base.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_base_streamk.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_depthwise.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_direct_store.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_gemm_k_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_smem_accumulator.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_streamk_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_visitor_with_softmax.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_with_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_with_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_workspace.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/interleaved_epilogue.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/output_iterator_parameter.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/output_tile_thread_map.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator_affine.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator_affine_layout_params.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator_blas3.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator_conv.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator_direct_conv.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator_params.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator_predicates.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/predicated_tile_iterator_strided_dgrad.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/shared_load_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/shared_load_iterator_mixed.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/shared_load_iterator_pitch_linear.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/fragment_iterator_complex_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/fragment_iterator_gaussian_complex_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/fragment_iterator_simt.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/fragment_iterator_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/fragment_iterator_volta_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/fragment_iterator_wmma_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/simt_policy.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/tensor_op_policy.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/tile_iterator_simt.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/tile_iterator_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/tile_iterator_tensor_op_mixed.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/tile_iterator_volta_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/tile_iterator_wmma_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/volta_tensor_op_policy.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/warp/wmma_tensor_op_policy.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/gemm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/gemm_enumerated_types.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/base_grouped.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/default_gemm_configuration.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/ell_gemm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_array.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_batched.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_grouped.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_layernorm_mainloop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_sparse.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_sparse_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_sparse_with_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_splitk_parallel.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_universal_adapter.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_universal_base.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_universal_streamk_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_universal_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_with_k_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemv.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/rank_2k.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/rank_2k_grouped.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/rank_k.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/symm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/trmm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_ell_gemm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_grouped.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_grouped_softmax_mainloop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_layernorm_mainloop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_planar_complex_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_sparse.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_sparse_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_sparse_universal_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_sparse_with_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_splitk_parallel.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_streamk_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_with_k_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_with_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemv.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_rank_2k.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_rank_2k_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_rank_2k_grouped.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_rank_2k_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_rank_k.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_rank_k_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_rank_k_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_symm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_symm_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_symm_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_trmm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_trmm_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_trmm_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/ell_gemm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_array.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_batched.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_grouped.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_grouped_problem_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_grouped_softmax_mainloop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_layernorm_mainloop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_params.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_pipelined.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_planar_complex_array.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_sparse_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_splitk_parallel.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_streamk_with_fused_epilogue.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_transpose_operands.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_universal_streamk.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_universal_with_visitor_streamk.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_with_fused_epilogue.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_with_k_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemv.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemv_batched_strided.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/grouped_problem_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/params_sparse_base.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/params_universal_base.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/rank_2k_grouped.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/rank_2k_grouped_problem_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/rank_2k_transpose_operands.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/rank_2k_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/rank_k_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sparse_gemm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sparse_gemm_with_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/symm_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/trmm_universal.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/thread/mma.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/thread/mma_sm50.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/thread/mma_sm60.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/thread/mma_sm61.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_ell_mma.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_gemv_core.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core_simt.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core_sm70.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core_sm75.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core_sparse_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core_with_access_size.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core_with_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_core_wmma.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_layernorm_mainloop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_planar_complex_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_planar_complex_pipelined.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_softmax_mainloop_fusion.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_mma_with_reduction.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_multistage_mma_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_multistage_mma_complex_core.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_multistage_mma_complex_core_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_multistage_trmm_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_sparse_mma.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/default_trmm.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/ell_mma_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/ell_mma_pipelined.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/gemv.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/index_remat.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_base.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_blas3_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_layernorm_mainloop_fusion_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_pipelined.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_planar_complex_base.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_planar_complex_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_planar_complex_pipelined.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_singlestage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_softmax_mainloop_fusion_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_sparse_base.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_sparse_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/mma_with_reduction_multistage.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/threadblock_swizzle.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/threadblock/threadblock_swizzle_streamk.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/default_mma_complex_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/default_mma_sparse_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/default_mma_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/default_mma_tensor_op_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/default_mma_with_reduction_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/default_mma_wmma_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/layernorm_scale_bias_transform.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_complex_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_complex_tensor_op_fast_f32.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_complex_tensor_op_tile_iterator_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_gaussian_complex_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_gaussian_complex_tensor_op_tile_iterator_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_simt.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_simt_policy.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_simt_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_sparse_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_fast_f32.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_fragment_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_policy.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_sm70.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_tile_access_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_tile_iterator_sm70.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_tile_iterator_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_tile_iterator_sparse.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_tile_iterator_wmma.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_tensor_op_wmma.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_with_reduction_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/scale_bias_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/softmax_scale_bias_transform.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/tile_iterator_planar_complex.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/layout.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/matrix.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/permute.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/pitch_linear.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/tensor.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/tensor_op_multiplicand_sm70.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/tensor_op_multiplicand_sm75.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/tensor_op_multiplicand_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/layout/vector.h
+tilelang/3rdparty/cutlass/include/cutlass/platform/platform.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/device/reduce_split_k.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/device/tensor_reduce.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/device/tensor_reduce_affine_contiguous.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/device/tensor_reduce_affine_strided.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/kernel/reduce_softmax_final.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/kernel/reduce_split_k.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/kernel/tensor_reduce_affine_contiguous.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/kernel/tensor_reduce_affine_strided.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/thread/reduce.h
+tilelang/3rdparty/cutlass/include/cutlass/reduction/thread/reduction_operators.h
+tilelang/3rdparty/cutlass/include/cutlass/thread/matrix.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/pitch_linear_thread_map.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/collective/sm90_wgmma_transpose.hpp
+tilelang/3rdparty/cutlass/include/cutlass/transform/thread/transpose.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/thread/unary_op.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/ell_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/ell_predicated_tile_access_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/ell_predicated_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_scale_bias_vector_access_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_scale_bias_vector_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_tile_access_iterator_params.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_tile_iterator_2dthreadtile.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_tile_iterator_triangular_matrix.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_vector_access_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_scale_bias_vector_access_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_access_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_access_iterator_pitch_linear.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_access_iterator_pitch_linear_direct_conv.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_access_iterator_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_access_iterator_tensor_op_sm80.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_iterator_pitch_linear.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_iterator_pitch_linear_2dthreadtile.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_iterator_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/regular_tile_iterator_tensor_op_sm70.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/vector_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/warp/vector_fragment_iterator.h
+/***************************************************************************************************
+ * Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cute/algorithm/prefetch.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/config.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/copy_sm50.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/simd_sm100.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm50.hpp
+tilelang/3rdparty/cutlass/include/cutlass/arch/config.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/grid_dependency_control.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sm89.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/mma_sparse_sm89.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv2d_fprop_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_conv3d_fprop_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_deconv2d.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_deconv2d_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/default_deconv3d_with_broadcast.h
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/implicit_gemm_convolution_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/detail/mainloop_fusion_helper_scale_factor.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/sm100_tmem_helper.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm70_epilogue_vectorized_array.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/builders/sm103_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/builders/sm90_common.inl
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm100_visitor_compute_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_topk_softmax.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_generic_with_scaling.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/default_epilogue_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_with_scaling_factor.h
+tilelang/3rdparty/cutlass/include/cutlass/experimental/distributed/device/detail.hpp
+tilelang/3rdparty/cutlass/include/cutlass/experimental/distributed/device/dist_gemm_universal_wrapper.hpp
+tilelang/3rdparty/cutlass/include/cutlass/experimental/distributed/device/full_barrier.hpp
+tilelang/3rdparty/cutlass/include/cutlass/experimental/distributed/kernel/detail.hpp
+tilelang/3rdparty/cutlass/include/cutlass/experimental/distributed/kernel/dist_gemm_kernel_wrapper.hpp
+tilelang/3rdparty/cutlass/include/cutlass/experimental/distributed/kernel/full_barrier.hpp
+tilelang/3rdparty/cutlass/include/cutlass/experimental/distributed/schedules/dist_gemm_1d_schedules.hpp
+tilelang/3rdparty/cutlass/include/cutlass/experimental/distributed/schedules/dist_gemm_base_schedule.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_mma_array_warpspecialized_emulated.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_mma_cpasync_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm103_blockscaled_mma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_sparse_mma_tma_gmma_ss_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_sparse_mma_tma_gmma_ss_warpspecialized_fp8.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_9xBF16_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_cpasync_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_mixed_input_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_pipeline_carveout.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm103_blockscaled_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm90_sparse_config.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm90_sparse_gmma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_sparse_universal_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_sparse_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemm_universal_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/device/gemv_blockscaled.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_grouped_per_group_scale.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_sparse_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_grouped_per_group_scale.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_sparse_universal_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemv_blockscaled.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_gemm_array_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_gemm_array_tma_warpspecialized_mma_transform.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_gemm_cpasync_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm103_blockscaled_gemm_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm120_gemm_tma_warpspecialized_cooperative_asymmetric_dma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sparse_gemm_with_absmax.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/kernel/filter_format_transformer.hpp
+/***************************************************************************************************
+ * Copyright (c) 2024 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cute/algorithm/tensor_reduce.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm120.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm120_sparse.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm120.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm120_sparse.hpp
+tilelang/3rdparty/cutlass/include/cutlass/uint256.h
+tilelang/3rdparty/cutlass/include/cutlass/detail/blockwise_scale_layout.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/sm100_mixed_dtype_blockwise_layout.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/sm103_blockscaled_layout.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/collective/sm103_kernel_type.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/builders/sm120_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/builders/sm120_common.inl
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm120_callbacks_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm120_visitor_store_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_mma_warpspecialized_blockwise_scaling.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm103_blockscaled_mma_array_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm120_blockscaled_mma_array_tma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm120_blockscaled_mma_tma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm120_blockscaled_sparse_mma_tma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm120_mma_array_tma_blockwise_scaling.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm120_mma_tma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm120_mma_tma_blockwise_scaling.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm120_sparse_mma_tma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_array_tma_gmma_ss_warpspecialized_fp8.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_array_tma_gmma_ss_warpspecialized_fp8_blockwise_scaling.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_blockwise_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm120_blockscaled_mma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm120_blockscaled_sparse_mma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm120_blockwise_mma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm120_common.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm120_mma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm120_sparse_mma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_gemm_tma_warpspecialized_mixed_input_transform.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_gemm_tma_warpspecialized_mma_transform.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm103_blockscaled_gemm_array_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/tile_scheduler_detail.hpp
+/***************************************************************************************************
+ * Copyright (c) 2025 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cute/arch/copy_sm100_tma.hpp
+/***************************************************************************************************
+ * Copyright (c) 2020 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm100_tma.hpp
+/***************************************************************************************************
+ * Copyright (c) 2021 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm100.hpp
+/***************************************************************************************************
+ * Copyright (c) 2022 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cute/config.hpp
+tilelang/3rdparty/cutlass/include/cute/int_tuple.hpp
+tilelang/3rdparty/cutlass/include/cute/layout.hpp
+tilelang/3rdparty/cutlass/include/cute/layout_composed.hpp
+tilelang/3rdparty/cutlass/include/cute/pointer.hpp
+tilelang/3rdparty/cutlass/include/cute/pointer_base.hpp
+tilelang/3rdparty/cutlass/include/cute/pointer_flagged.hpp
+tilelang/3rdparty/cutlass/include/cute/pointer_sparse.hpp
+tilelang/3rdparty/cutlass/include/cute/pointer_swizzle.hpp
+tilelang/3rdparty/cutlass/include/cute/stride.hpp
+tilelang/3rdparty/cutlass/include/cute/swizzle.hpp
+tilelang/3rdparty/cutlass/include/cute/swizzle_layout.hpp
+tilelang/3rdparty/cutlass/include/cute/tensor.hpp
+tilelang/3rdparty/cutlass/include/cute/tensor_impl.hpp
+tilelang/3rdparty/cutlass/include/cute/tensor_zip.hpp
+tilelang/3rdparty/cutlass/include/cute/underscore.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/axpby.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/clear.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/copy.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/fill.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/functional.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/gemm.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/prefer.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/tensor_algorithms.hpp
+tilelang/3rdparty/cutlass/include/cute/algorithm/tuple_algorithms.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/cluster_sm100.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/cluster_sm90.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/copy.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/copy_sm100.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/copy_sm75.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/copy_sm80.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/copy_sm90.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/copy_sm90_desc.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/copy_sm90_tma.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm100.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm100_desc.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm100_umma.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm61.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm70.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm75.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm80.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm89.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm90.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm90_desc.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm90_gmma.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm90_gmma_ext.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm90_gmma_sparse.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/mma_sm90_gmma_sparse_ext.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/tmem_allocator_sm100.hpp
+tilelang/3rdparty/cutlass/include/cute/arch/util.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_atom.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm100.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm100_im2col.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm75.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm80.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm90.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm90_im2col.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm90_tma.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/copy_traits_sm90_tma_swizzle.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_atom.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm61.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm70.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm75.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm80.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm89.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm90.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm90_gmma.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm90_gmma_ext.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm90_gmma_sparse.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/mma_traits_sm90_gmma_sparse_ext.hpp
+tilelang/3rdparty/cutlass/include/cute/atom/partitioner.hpp
+tilelang/3rdparty/cutlass/include/cute/container/alignment.hpp
+tilelang/3rdparty/cutlass/include/cute/container/array.hpp
+tilelang/3rdparty/cutlass/include/cute/container/array_aligned.hpp
+tilelang/3rdparty/cutlass/include/cute/container/array_subbyte.hpp
+tilelang/3rdparty/cutlass/include/cute/container/bit_field.hpp
+tilelang/3rdparty/cutlass/include/cute/container/cuda_types.hpp
+tilelang/3rdparty/cutlass/include/cute/container/tuple.hpp
+tilelang/3rdparty/cutlass/include/cute/container/type_list.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/arithmetic_tuple.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/complex.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/int.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/integer_sequence.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/integral_constant.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/integral_ratio.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/math.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/numeric_types.hpp
+tilelang/3rdparty/cutlass/include/cute/numeric/real.hpp
+tilelang/3rdparty/cutlass/include/cute/util/debug.hpp
+tilelang/3rdparty/cutlass/include/cute/util/print.hpp
+tilelang/3rdparty/cutlass/include/cute/util/print_latex.hpp
+tilelang/3rdparty/cutlass/include/cute/util/print_svg.hpp
+tilelang/3rdparty/cutlass/include/cute/util/print_tensor.hpp
+tilelang/3rdparty/cutlass/include/cute/util/type_traits.hpp
+tilelang/3rdparty/cutlass/include/cutlass/blas3_types.h
+tilelang/3rdparty/cutlass/include/cutlass/exmy_base.h
+tilelang/3rdparty/cutlass/include/cutlass/float_subbyte.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm_coord.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm_coord.hpp
+tilelang/3rdparty/cutlass/include/cutlass/kernel_hardware_info.h
+tilelang/3rdparty/cutlass/include/cutlass/kernel_hardware_info.hpp
+tilelang/3rdparty/cutlass/include/cutlass/workspace.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/barrier.h
+tilelang/3rdparty/cutlass/include/cutlass/arch/synclog.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/convnd_problem_shape.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/detail.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/dispatch_policy.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/collective_builder.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/collective_conv.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/detail.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/sm100_implicit_gemm_umma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/sm90_implicit_gemm_gmma_ss_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/builders/sm100_common.inl
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/builders/sm100_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/builders/sm90_common.inl
+tilelang/3rdparty/cutlass/include/cutlass/conv/collective/builders/sm90_gmma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/conv/device/conv_universal_adapter.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/conv_universal.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/sm100_implicit_gemm_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/conv/kernel/sm90_implicit_gemm_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/cluster.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/collective.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/dependent_false.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/helper_macros.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/layout.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/mma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/sm100_blockscaled_layout.hpp
+tilelang/3rdparty/cutlass/include/cutlass/detail/collective/mixed_input_utils.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/dispatch_policy.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/collective_builder.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/collective_epilogue.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/default_epilogue.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/default_epilogue_array.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/detail.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/epilogue_tensor_broadcast.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm100_epilogue_array_nosmem.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm100_epilogue_array_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm100_epilogue_nosmem.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm100_epilogue_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm70_epilogue_vectorized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm90_epilogue_array_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm90_epilogue_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/sm90_epilogue_tma_warpspecialized_bias_elementwise.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/builders/sm100_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/collective/builders/sm90_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/callbacks.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/operations.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm100_callbacks_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm100_visitor_store_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm90_callbacks_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_load_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_store_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/fusion/sm90_visitor_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/detail.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/epilogue_with_visitor_callbacks.h
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/fusion/visitor_2x.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/fusion/visitor_compute.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/fusion/visitor_load.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/fusion/visitor_store.hpp
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/threadblock/fusion/visitors.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/dispatch_policy.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/group_array_problem_shape.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/collective_builder.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/collective_builder_decl.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/collective_mma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/collective_mma_decl.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/fp8_accumulation.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_blockscaled_mma_array_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_blockscaled_mma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_blockscaled_sparse_mma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_mma_array_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_mma_array_warpspecialized_blockwise_scaling.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_mma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_mma_warpspecialized_emulated.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_mma_warpspecialized_mixed_input.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm100_sparse_mma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm70_mma_twostage.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm80_mma_array_multistage.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm80_mma_multistage.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_array_tma_gmma_rs_warpspecialized_mixed_input.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_array_tma_gmma_ss_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_multistage_gmma_rs_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_multistage_gmma_ss_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_tma_gmma_rs_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_tma_gmma_rs_warpspecialized_mixed_input.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_tma_gmma_ss.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_tma_gmma_ss_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_tma_gmma_ss_warpspecialized_fp8.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/sm90_mma_tma_gmma_ss_warpspecialized_fp8_blockwise_scaling.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_blockscaled_sparse_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_blockscaled_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_common.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_simt_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_sparse_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm100_umma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm1xx_common.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm1xx_sparse_config.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm90_common.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/collective/builders/sm90_gmma_builder.inl
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/default_gemm_universal_with_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_universal.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_universal_decl.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/gemm_universal_with_visitor.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_gemm_array_tma_warpspecialized_input_transform.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_gemm_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_gemm_tma_warpspecialized_input_transform.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_sparse_gemm_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_static_tile_scheduler.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_tile_scheduler.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_tile_scheduler_group.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm100_tile_scheduler_stream_k.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm70_gemm.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm70_gemm_array.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_array_tma_warpspecialized_cooperative.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_array_tma_warpspecialized_pingpong.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_tma.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_tma_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_tma_warpspecialized_cooperative.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_tma_warpspecialized_pingpong.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_warpspecialized.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_warpspecialized_cooperative.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_gemm_warpspecialized_pingpong.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_tile_scheduler.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_tile_scheduler_group.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/sm90_tile_scheduler_stream_k.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/static_tile_scheduler.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/tile_scheduler.hpp
+tilelang/3rdparty/cutlass/include/cutlass/gemm/kernel/tile_scheduler_params.h
+tilelang/3rdparty/cutlass/include/cutlass/gemm/warp/mma_mixed_input_tensor_op.h
+tilelang/3rdparty/cutlass/include/cutlass/pipeline/pipeline.hpp
+tilelang/3rdparty/cutlass/include/cutlass/pipeline/sm100_pipeline.hpp
+tilelang/3rdparty/cutlass/include/cutlass/pipeline/sm90_pipeline.hpp
+tilelang/3rdparty/cutlass/include/cutlass/transform/device/transform_universal_adapter.hpp
+tilelang/3rdparty/cutlass/include/cutlass/transform/kernel/sm90_sparse_gemm_compressor.hpp
+tilelang/3rdparty/cutlass/include/cutlass/transform/kernel/sparse_gemm_compressor.hpp
+/***************************************************************************************************
+ * Copyright (c) 2023 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cutlass/constants.h
+/***************************************************************************************************
+ * Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *                                                                                                  
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cutlass/epilogue/thread/linear_combination_hardswish.h
+/*************************************************************************************************** 
+ * Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cutlass/reduction/threadblock_swizzle.h
+/***************************************************************************************************
+ * Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*
+**************************************************************************************************/
+
+Paths:
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_tile_access_iterator.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_tile_access_iterator_2dthreadtile.h
+tilelang/3rdparty/cutlass/include/cutlass/transform/threadblock/predicated_tile_access_iterator_triangular_matrix.h
+/***************************************************************************************************
+ * Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+ *
+ **************************************************************************************************/
+
+Paths:
+tilelang/src/tl_templates/cuda/nvrtc_std.h
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES.
+ * All rights reserved. SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */

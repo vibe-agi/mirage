@@ -4,13 +4,106 @@ if(NOT TARGET CUDA::cuda_driver OR NOT TARGET CUDA::cublas)
   find_package(CUDAToolkit 13.0 REQUIRED)
 endif()
 
-set(evidence "${CMAKE_CURRENT_SOURCE_DIR}/../../../reports/deepseek-v41-flash-admission-20260919")
+set(MIRAGE_V41_AOT_MODE "legacy" CACHE STRING "Resident cubin inputs: source or legacy")
+set_property(CACHE MIRAGE_V41_AOT_MODE PROPERTY STRINGS source legacy)
+if(NOT MIRAGE_V41_AOT_MODE MATCHES "^(source|legacy)$")
+  message(FATAL_ERROR "MIRAGE_V41_AOT_MODE must be source or legacy")
+endif()
+message(STATUS "V4.1 resident AOT mode: ${MIRAGE_V41_AOT_MODE}")
+set(aot_manifest "${CMAKE_CURRENT_SOURCE_DIR}/aot/manifest.json")
+set(aot_generator "${CMAKE_CURRENT_SOURCE_DIR}/aot/generate.py")
+if(MIRAGE_V41_AOT_MODE STREQUAL "source")
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(MIRAGE_V41_AOT_ARTIFACT_DIR "${CMAKE_CURRENT_BINARY_DIR}/resident-aot" CACHE PATH
+      "Public candidate cubins and artifacts.json")
+  set(MIRAGE_V41_AOT_TILELANG_WHEEL "" CACHE FILEPATH "SHA-pinned TileLang 0.1.12 header wheel")
+  set(MIRAGE_V41_AOT_HOST_CXX "" CACHE FILEPATH "Explicit g++ 13.3.0 executable")
+  set(MIRAGE_V41_AOT_TOOLKIT_ROOT "${CUDAToolkit_LIBRARY_ROOT}" CACHE PATH "CUDA 13.0.88 toolkit root")
+  set(MIRAGE_V41_AOT_HOST_INCLUDE_ROOTS "" CACHE STRING "Explicit host standard-header roots (semicolon list)")
+  set(MIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE "" CACHE FILEPATH "Immutable package/image input provenance JSON")
+  foreach(required MIRAGE_V41_AOT_TILELANG_WHEEL MIRAGE_V41_AOT_HOST_CXX
+      MIRAGE_V41_AOT_TOOLKIT_ROOT MIRAGE_V41_AOT_HOST_INCLUDE_ROOTS MIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE)
+    if(NOT ${required})
+      message(FATAL_ERROR "Source AOT requires ${required}")
+    endif()
+  endforeach()
+  set(aot_receipt "${MIRAGE_V41_AOT_ARTIFACT_DIR}/artifacts.json")
+  # Read the reviewed input manifest, never a receipt that has yet to be built.
+  file(READ "${aot_manifest}" aot_json)
+  string(JSON aot_count LENGTH "${aot_json}" sources)
+  math(EXPR aot_last "${aot_count} - 1")
+  set(aot_inputs "${aot_manifest}" "${aot_generator}" "${MIRAGE_V41_AOT_TILELANG_WHEEL}"
+      "${MIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE}" "${MIRAGE_V41_AOT_HOST_CXX}"
+      "${CUDAToolkit_NVCC_EXECUTABLE}")
+  set(aot_cubins)
+  set(aot_symbols)
+  foreach(index RANGE 0 ${aot_last})
+    string(JSON symbol GET "${aot_json}" sources ${index} symbol)
+    string(JSON source_path GET "${aot_json}" sources ${index} path)
+    list(APPEND aot_symbols "${symbol}")
+    list(APPEND aot_cubins "${MIRAGE_V41_AOT_ARTIFACT_DIR}/cubins/${symbol}.cubin")
+    list(APPEND aot_inputs "${CMAKE_CURRENT_SOURCE_DIR}/aot/${source_path}")
+    string(JSON header_count LENGTH "${aot_json}" sources ${index} headers)
+    if(header_count GREATER 0)
+      math(EXPR header_last "${header_count} - 1")
+      foreach(header RANGE 0 ${header_last})
+        string(JSON header_path GET "${aot_json}" sources ${index} headers ${header} path)
+        list(APPEND aot_inputs "${CMAKE_CURRENT_SOURCE_DIR}/aot/${header_path}")
+      endforeach()
+    endif()
+  endforeach()
+  string(JSON license_count LENGTH "${aot_json}" licenses)
+  math(EXPR license_last "${license_count} - 1")
+  foreach(index RANGE 0 ${license_last})
+    string(JSON license_path GET "${aot_json}" licenses ${index} path)
+    list(APPEND aot_inputs "${CMAKE_CURRENT_SOURCE_DIR}/aot/${license_path}")
+  endforeach()
+  set(aot_host_roots)
+  foreach(root IN LISTS MIRAGE_V41_AOT_HOST_INCLUDE_ROOTS)
+    list(APPEND aot_host_roots --host-include-root "${root}")
+  endforeach()
+  add_custom_command(
+    OUTPUT "${aot_receipt}"
+    BYPRODUCTS ${aot_cubins}
+    COMMAND "${Python3_EXECUTABLE}" "${aot_generator}" build
+      --manifest "${aot_manifest}" --tilelang-wheel "${MIRAGE_V41_AOT_TILELANG_WHEEL}"
+      --nvcc "${CUDAToolkit_NVCC_EXECUTABLE}" --host-cxx "${MIRAGE_V41_AOT_HOST_CXX}"
+      --toolkit-root "${MIRAGE_V41_AOT_TOOLKIT_ROOT}" ${aot_host_roots}
+      --toolchain-provenance "${MIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE}"
+      --output "${MIRAGE_V41_AOT_ARTIFACT_DIR}"
+    DEPENDS ${aot_inputs}
+    VERBATIM)
+  # Always revalidate cached headers/full cubins before a target can reuse them.
+  add_custom_target(mirage_deepseek_v41_aot_verify
+    COMMAND "${Python3_EXECUTABLE}" "${aot_generator}" verify
+      --manifest "${aot_manifest}" --artifacts "${aot_receipt}"
+    DEPENDS "${aot_receipt}" ${aot_cubins} VERBATIM)
+else()
+  set(MIRAGE_V41_AOT_LEGACY_EVIDENCE_ROOT
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../../reports/deepseek-v41-flash-admission-20260919"
+      CACHE PATH "Historical admitted resident cubins and frozen sources")
+  set(evidence "${MIRAGE_V41_AOT_LEGACY_EVIDENCE_ROOT}")
+  if(NOT IS_DIRECTORY "${evidence}")
+    message(FATAL_ERROR "Legacy AOT evidence root is missing: ${evidence}")
+  endif()
+endif()
 set(embed_script "${CMAKE_CURRENT_SOURCE_DIR}/../glm_moe_dsa_resident/cmake/embed_cubin.cmake")
 set(generated_headers)
 
 function(embed_admitted_cubin name input source digest)
   set(output "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_ffn_${name}.hpp")
-  add_custom_command(
+  if(MIRAGE_V41_AOT_MODE STREQUAL "source")
+    add_custom_command(
+      OUTPUT "${output}"
+      COMMAND "${Python3_EXECUTABLE}" "${aot_generator}" embed
+        --manifest "${aot_manifest}" --artifacts "${aot_receipt}"
+        --symbol "${name}" --output "${output}"
+        --cmake "${CMAKE_COMMAND}" --embed-script "${embed_script}"
+      DEPENDS "${aot_receipt}" "${MIRAGE_V41_AOT_ARTIFACT_DIR}/cubins/${name}.cubin"
+        "${aot_generator}" "${aot_manifest}" "${embed_script}"
+      VERBATIM)
+  else()
+    add_custom_command(
     OUTPUT "${output}"
     COMMAND ${CMAKE_COMMAND}
       -DINPUT=${input} -DOUTPUT=${output} -DSOURCE=${source}
@@ -19,9 +112,15 @@ function(embed_admitted_cubin name input source digest)
       -DEXPECTED_SHA256=${digest} -P "${embed_script}"
     DEPENDS "${input}" "${source}" "${embed_script}"
     VERBATIM)
+  endif()
   set(generated_headers ${generated_headers} "${output}" PARENT_SCOPE)
 endfunction()
 
+if(MIRAGE_V41_AOT_MODE STREQUAL "source")
+  foreach(symbol IN LISTS aot_symbols)
+    embed_admitted_cubin("${symbol}" "" "" "")
+  endforeach()
+else()
 set(fp4 "${evidence}/native-aot")
 set(ffn "${evidence}/native-layer0-ffn")
 set(full "${evidence}/native-layer0-full")
@@ -249,6 +348,8 @@ add_custom_command(
   VERBATIM)
 list(APPEND generated_headers "${fp4_gemv_header}")
 
+endif() # Legacy source-built local cubins and historical embedding pins.
+
 # cuda/fp8_gemv_m1.cu: bit-exact M=1 twin of the fp8_gemm_kernel__kernel
 # cubins above (tests/v41_fp8_gemv_test.cu), used for tokens == 1 unless
 # MIRAGE_V41_AOT_FP8_GEMM is set.
@@ -264,6 +365,10 @@ set(v41_long_context_sources
 add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
   cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu ${v41_long_context_sources}
   ${generated_headers} src/nvfp4_plugin.cpp)
+if(MIRAGE_V41_AOT_MODE STREQUAL "source")
+  add_dependencies(mirage_deepseek_v41_ffn_plugin mirage_deepseek_v41_aot_verify)
+  target_compile_definitions(mirage_deepseek_v41_ffn_plugin PRIVATE MIRAGE_V41_AOT_SOURCE_MODE=1)
+endif()
 if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
   target_compile_definitions(mirage_deepseek_v41_ffn_plugin
     PRIVATE MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
@@ -322,8 +427,16 @@ target_link_libraries(mirage_deepseek_v41_fp8_gemv_test PRIVATE
   mirage_deepseek_v41_ffn_plugin CUDA::cuda_driver CUDA::cudart)
 target_compile_options(mirage_deepseek_v41_fp8_gemv_test PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
-add_test(NAME mirage_deepseek_v41_fp8_gemv_test
-  COMMAND mirage_deepseek_v41_fp8_gemv_test "--evidence=${evidence}")
+if(MIRAGE_V41_AOT_MODE STREQUAL "source")
+  add_dependencies(mirage_deepseek_v41_fp8_gemv_test mirage_deepseek_v41_aot_verify mirage_deepseek_v41_ffn_plugin)
+  target_compile_definitions(mirage_deepseek_v41_fp8_gemv_test PRIVATE MIRAGE_V41_AOT_SOURCE_MODE=1)
+  target_include_directories(mirage_deepseek_v41_fp8_gemv_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME mirage_deepseek_v41_fp8_gemv_test
+    COMMAND mirage_deepseek_v41_fp8_gemv_test "--cubins=${MIRAGE_V41_AOT_ARTIFACT_DIR}/cubins")
+else()
+  add_test(NAME mirage_deepseek_v41_fp8_gemv_test
+    COMMAND mirage_deepseek_v41_fp8_gemv_test "--evidence=${evidence}")
+endif()
 set_tests_properties(mirage_deepseek_v41_fp8_gemv_test PROPERTIES
   LABELS "cuda;sm121" TIMEOUT 600)
 
@@ -647,11 +760,16 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
 endif()
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/LICENSES")
-configure_file("${fp4}/licenses/LICENSE.tilelang"
-  "${CMAKE_CURRENT_BINARY_DIR}/LICENSES/TileLang-Apache-2.0.txt" COPYONLY)
+foreach(license DeepSeek-MIT.txt TileLang-MIT.txt CUTLASS-BSD-3-Clause.txt Header-notices.txt Apache-2.0.txt)
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/aot/licenses/${license}"
+    "${CMAKE_CURRENT_BINARY_DIR}/LICENSES/${license}" COPYONLY)
+endforeach()
 
 # Module V5: prefill attention side (M-row twins of the C1 decode).
 include("${CMAKE_CURRENT_SOURCE_DIR}/prefill_v41.cmake")
+if(MIRAGE_V41_AOT_MODE STREQUAL "source")
+  add_dependencies(mirage_deepseek_v41_prefill_attention mirage_deepseek_v41_aot_verify)
+endif()
 
 # Finite distinct-row component windows; the assembly gate separately requires
 # four admitted real banks. Width8 here uses synthetic component state only.
