@@ -634,6 +634,88 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
   check(cudaStreamDestroy(stream));
 }
 
+void test_packed_projection_alignment() {
+  namespace nv = mirage::backends::deepseek_v41_ffn;
+  const auto check = [](cudaError_t status) { assert(status == cudaSuccess); };
+  constexpr int max_rows = 512, n = 128, k = 256;
+  const std::size_t weight_bytes = n * k / 2;
+  const std::size_t scale_bytes = nv::nvfp4_scale_bytes(n, k);
+  const std::size_t scratch_bytes = nv::nvfp4_projection_workspace_bytes(max_rows, n, k);
+  DeviceBuffer input(max_rows * k * 2), aligned_weight(weight_bytes), aligned_scale(scale_bytes),
+      packed_weight(weight_bytes + 8), packed_scale(scale_bytes + 8), weight_scale(4), input_scale(4),
+      indices(max_rows * 4), reference(max_rows * n * 2), output(max_rows * n * 2), scratch(scratch_bytes);
+  auto* weight8 = packed_weight.as<unsigned char>() + 8;
+  auto* scale8 = packed_scale.as<unsigned char>() + 8;
+  assert(reinterpret_cast<std::uintptr_t>(weight8) % 16 == 8);
+  assert(reinterpret_cast<std::uintptr_t>(scale8) % 16 == 8);
+  std::vector<__nv_bfloat16> host_input(max_rows * k), scalar_reference(max_rows * n),
+      expected(max_rows * n), actual(max_rows * n);
+  std::vector<unsigned char> host_weight(weight_bytes), host_scale(scale_bytes, 0);
+  std::vector<int> host_indices(max_rows);
+  for (int row = 0; row < max_rows; ++row) {
+    host_indices[row] = max_rows - 1 - row;
+    for (int col = 0; col < k; ++col)
+      host_input[row * k + col] = __float2bfloat16_rn(
+          ((col % 17) - 8) / 16.0f * (1.0f + (row % 31) / 16.0f) + (row / 31 + 1) / 128.0f);
+    host_input[row * k] = __float2bfloat16_rn((row % 128 + 1) / 128.0f);
+    host_input[row * k + 1] = __float2bfloat16_rn((row / 128 + 1) / 16.0f);
+  }
+  for (int row = 0; row < n; ++row) {
+    for (int packed = 0; packed < k / 2; ++packed)
+      host_weight[row * (k / 2) + packed] = (row + packed) % 3 == 0 ? 0x21 : 0x32;
+    for (int group = 0; group < k / 16; ++group)
+      host_scale[nv::nvfp4_scale_offset(row, group, n, k)] = 0x30 + ((row + group) % 3) * 8;
+  }
+  check(cudaMemcpy(input.data, host_input.data(), host_input.size() * 2, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(indices.data, host_indices.data(), host_indices.size() * 4, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(aligned_weight.data, host_weight.data(), weight_bytes, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(weight8, host_weight.data(), weight_bytes, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(aligned_scale.data, host_scale.data(), scale_bytes, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(scale8, host_scale.data(), scale_bytes, cudaMemcpyHostToDevice));
+  constexpr float weight_scale_value = .25f, input_scale_value = .5f;
+  check(cudaMemcpy(weight_scale.data, &weight_scale_value, 4, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(input_scale.data, &input_scale_value, 4, cudaMemcpyHostToDevice));
+  const nv::Nvfp4ProjectionView aligned{aligned_weight.data, aligned_scale.data,
+      weight_scale.as<float>(), input_scale.as<float>(), n, k};
+  auto weight_misaligned = aligned, scale_misaligned = aligned, both_misaligned = aligned;
+  weight_misaligned.weight = both_misaligned.weight = weight8;
+  scale_misaligned.block_scale = both_misaligned.block_scale = scale8;
+  // Admitted M1 native atom, with identical bytes/scales to every legal
+  // packed view. Distinct activation/scales expose wrong tile row coordinates.
+  for (int row = 0; row < max_rows; ++row)
+    check(nv::nvfp4_project(input.as<__nv_bfloat16>() + row * k, 1, aligned,
+        reference.as<__nv_bfloat16>() + row * n, scratch.data, scratch_bytes, nullptr));
+  check(cudaDeviceSynchronize());
+  check(cudaMemcpy(scalar_reference.data(), reference.data, scalar_reference.size() * 2, cudaMemcpyDeviceToHost));
+  for (const bool gathered : {false, true}) {
+    for (int row = 0; row < max_rows; ++row)
+      std::copy_n(scalar_reference.data() + (gathered ? host_indices[row] : row) * n,
+                  n, expected.data() + row * n);
+    for (const int rows : {1, 16, 17, 128, 512}) {
+      for (const auto view : {aligned, weight_misaligned, scale_misaligned, both_misaligned}) {
+        for (int repeat = 0; repeat < 2; ++repeat) {
+          check(cudaMemset(output.data, 0x7f, max_rows * n * 2));
+          check(nv::nvfp4_project_gathered(input.as<__nv_bfloat16>(), max_rows,
+              gathered ? indices.as<int>() : nullptr, rows, view, output.as<__nv_bfloat16>(),
+              scratch.data, scratch_bytes, nullptr));
+          check(cudaDeviceSynchronize());
+          check(cudaMemcpy(actual.data(), output.data, rows * n * 2, cudaMemcpyDeviceToHost));
+          assert(std::memcmp(actual.data(), expected.data(), rows * n * 2) == 0);
+        }
+      }
+    }
+  }
+  for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+    host_input[16 * k] = __float2bfloat16_rn(bad);
+    check(cudaMemcpy(input.data, host_input.data(), host_input.size() * 2, cudaMemcpyHostToDevice));
+    check(nv::nvfp4_project(input.as<__nv_bfloat16>(), 17, both_misaligned,
+        output.as<__nv_bfloat16>(), scratch.data, scratch_bytes, nullptr));
+    check(cudaDeviceSynchronize());
+    check(cudaMemcpy(actual.data(), output.data, 17 * n * 2, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < 17 * n; ++i) assert(std::isnan(__bfloat162float(actual[i])));
+  }
+}
+
 void test_native_cuda_gate() {
   int count = 0;
   // Registration-only success is forbidden: a configured NVFP4 CTest must run
@@ -1019,6 +1101,7 @@ int main(int argc, char** argv) {
   test_workspace_contract();
   test_plugin_identity_and_fail_closed_launch();
   test_native_cuda_gate();
+  test_packed_projection_alignment();
   test_row_weighted_swiglu();
   std::puts("mirage_deepseek_v41_nvfp4_ffn_test: PASS");
   return 0;

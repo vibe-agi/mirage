@@ -68,13 +68,15 @@ __global__ void quantize(const __nv_bfloat16* in,int rows,int k,const float* glo
   codes[block*8+i]=__nv_cvt_float2_to_fp4x2(v,__NV_E2M1,cudaRoundNearest);
  }
 }
-// Small-M native CUTLASS atom. Same ascending K64 traversal as the collective.
+// Native CUTLASS atom in independent <=16-row tiles. Same ascending K64
+// traversal as the collective; packed operands need only its 4-byte loads.
 // Operand lane/value mappings come directly from MMA_Traits<SM120_16x8x64_TN_VS>.
 __device__ size_t scale_at(int row,int group,int k){return (row/128)*(k/64)*512+(group/4)*512+(row%32)*16+((row%128)/32)*4+group%4;}
 __global__ void __launch_bounds__(128) small_mma(const unsigned char* a,const unsigned char* sa,Nvfp4ProjectionView w,
  int rows,__nv_bfloat16* out,const int* error){
  int lane=threadIdx.x%32,warp=threadIdx.x/32,quad=lane%4,group=lane/4;
  int col=(blockIdx.x*4+warp)*8;
+ int row=blockIdx.y*16+group;
  if(col>=w.n)return;
  const auto* b=static_cast<const unsigned char*>(w.weight);
  const auto* sb=static_cast<const unsigned char*>(w.block_scale);
@@ -82,21 +84,21 @@ __global__ void __launch_bounds__(128) small_mma(const unsigned char* a,const un
  using Atom=cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t,cutlass::float_e2m1_t,float,cutlass::float_ue4m3_t,16>;
  #pragma unroll 4
  for(int kb=0;kb<w.k;kb+=64){
-  unsigned a0=group<rows?*reinterpret_cast<const unsigned*>(a+group*(w.k/2)+kb/2+quad*4):0;
-  unsigned a1=group+8<rows?*reinterpret_cast<const unsigned*>(a+(group+8)*(w.k/2)+kb/2+quad*4):0;
-  unsigned a2=group<rows?*reinterpret_cast<const unsigned*>(a+group*(w.k/2)+kb/2+quad*4+16):0;
-  unsigned a3=group+8<rows?*reinterpret_cast<const unsigned*>(a+(group+8)*(w.k/2)+kb/2+quad*4+16):0;
+  unsigned a0=row<rows?*reinterpret_cast<const unsigned*>(a+row*(w.k/2)+kb/2+quad*4):0;
+  unsigned a1=row+8<rows?*reinterpret_cast<const unsigned*>(a+(row+8)*(w.k/2)+kb/2+quad*4):0;
+  unsigned a2=row<rows?*reinterpret_cast<const unsigned*>(a+row*(w.k/2)+kb/2+quad*4+16):0;
+  unsigned a3=row+8<rows?*reinterpret_cast<const unsigned*>(a+(row+8)*(w.k/2)+kb/2+quad*4+16):0;
   unsigned b0=*reinterpret_cast<const unsigned*>(b+(col+group)*(w.k/2)+kb/2+quad*4);
   unsigned b1=*reinterpret_cast<const unsigned*>(b+(col+group)*(w.k/2)+kb/2+quad*4+16);
-  int sr=group+(lane%2)*8;
+  int sr=row+(lane%2)*8;
   unsigned sfa=sr<rows?*reinterpret_cast<const unsigned*>(sa+scale_at(sr,kb/16,w.k)):0;
   unsigned sfb=*reinterpret_cast<const unsigned*>(sb+scale_at(col+group,kb/16,w.k));
   Atom::fma(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1,d0,d1,d2,d3,sfa,sfb);
  }
  float alpha=__fmul_rn(*w.weight_scale_2,*w.input_scale);
  bool bad=*error||!isfinite(alpha)||*w.weight_scale_2<=0.f;
- if(group<rows){out[group*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d0,alpha));out[group*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d1,alpha));}
- if(group+8<rows){out[(group+8)*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d2,alpha));out[(group+8)*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d3,alpha));}
+ if(row<rows){out[row*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d0,alpha));out[row*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d1,alpha));}
+ if(row+8<rows){out[(row+8)*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d2,alpha));out[(row+8)*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d3,alpha));}
 }
 __global__ void finish(const float* in,__nv_bfloat16* out,int count,const float* w,const float* a,const int* error){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -146,7 +148,14 @@ cudaError_t nvfp4_project_gathered(const __nv_bfloat16* input,int input_rows,con
  quantize<<<(rows*(w.k/16)+127)/128,128,0,stream>>>(input,rows,w.k,w.input_scale,
    base,base+s.s,(int*)(base+s.error),layout(padded(rows),w.k),row_indices,input_rows);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- if(rows<=16){small_mma<<<(w.n+31)/32,128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));return cudaGetLastError();}
+ // Packed W2's projection span is 8 mod 16. Such legal package operands
+ // cannot form a TMA descriptor; keep aligned large projections collective.
+ const bool packed_operand=reinterpret_cast<uintptr_t>(w.weight)%16 ||
+                           reinterpret_cast<uintptr_t>(w.block_scale)%16;
+ if(rows<=16||packed_operand){
+   small_mma<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
+   return cudaGetLastError();
+ }
  Gemm gemm;auto args=arguments(padded(rows),w.n,w.k,base,base+s.s,w.weight,w.block_scale,base+s.d);
  if(gemm.can_implement(args)!=cutlass::Status::kSuccess)return cudaErrorNotSupported;
  if(gemm.initialize(args,base+s.gemm,stream)!=cutlass::Status::kSuccess)return cudaErrorUnknown;
