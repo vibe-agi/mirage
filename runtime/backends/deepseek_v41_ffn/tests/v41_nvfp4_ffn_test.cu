@@ -233,6 +233,87 @@ __global__ void reference_weighted_swiglu(const __nv_bfloat16* gate,
   }
 }
 
+void test_row_weighted_swiglu() {
+  namespace nv = mirage::backends::deepseek_v41_ffn;
+  const auto check = [](cudaError_t status) { assert(status == cudaSuccess); };
+  constexpr int max_rows = 512, columns = 2304;
+  const std::size_t count = max_rows * columns;
+  DeviceBuffer gate(count * 2), up(count * 2), weights(max_rows * 4),
+      reference(count * 2), output(count * 2);
+  std::vector<__nv_bfloat16> host_gate(count), host_up(count), expected(count), actual(count);
+  std::vector<float> host_weights(max_rows);
+  for (int row = 0; row < max_rows; ++row) {
+    host_weights[row] = .25f + row / 2048.0f;
+    for (int col = 0; col < columns; ++col) {
+      host_gate[row * columns + col] = __float2bfloat16_rn((col % 83 - 41) / 2.0f + row / 128.0f);
+      host_up[row * columns + col] = __float2bfloat16_rn((col % 79 - 39) / 2.0f - row / 256.0f);
+    }
+  }
+  check(cudaMemcpy(gate.data, host_gate.data(), count * 2, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(up.data, host_up.data(), count * 2, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(weights.data, host_weights.data(), max_rows * 4, cudaMemcpyHostToDevice));
+  // Existing admitted scalar-weight API is the reference for each row,
+  // including clipping, two RN multiplies and the final BF16 conversion.
+  for (int row = 0; row < max_rows; ++row)
+    check(nv::nvfp4_weighted_swiglu(gate.as<__nv_bfloat16>() + row * columns,
+        up.as<__nv_bfloat16>() + row * columns, weights.as<float>() + row,
+        reference.as<__nv_bfloat16>() + row * columns, columns, nullptr));
+  check(cudaDeviceSynchronize());
+  check(cudaMemcpy(expected.data(), reference.data, count * 2, cudaMemcpyDeviceToHost));
+  for (const int rows : {1, 16, 17, 128, 512}) {
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      check(cudaMemset(output.data, 0x7f, count * 2));
+      check(nv::nvfp4_row_weighted_swiglu(gate.as<__nv_bfloat16>(), up.as<__nv_bfloat16>(),
+          weights.as<float>(), output.as<__nv_bfloat16>(), rows, columns, nullptr));
+      check(cudaDeviceSynchronize());
+      check(cudaMemcpy(actual.data(), output.data, rows * columns * 2, cudaMemcpyDeviceToHost));
+      assert(std::memcmp(actual.data(), expected.data(), rows * columns * 2) == 0);
+    }
+  }
+  // A row width crossing a block boundary exercises the row index division,
+  // rather than accidentally giving each CUDA block a single route weight.
+  constexpr int odd_columns = 73, odd_rows = 17;
+  for (int row = 0; row < odd_rows; ++row)
+    check(nv::nvfp4_weighted_swiglu(gate.as<__nv_bfloat16>() + row * odd_columns,
+        up.as<__nv_bfloat16>() + row * odd_columns, weights.as<float>() + row,
+        reference.as<__nv_bfloat16>() + row * odd_columns, odd_columns, nullptr));
+  check(nv::nvfp4_row_weighted_swiglu(gate.as<__nv_bfloat16>(), up.as<__nv_bfloat16>(),
+      weights.as<float>(), output.as<__nv_bfloat16>(), odd_rows, odd_columns, nullptr));
+  check(cudaDeviceSynchronize());
+  check(cudaMemcpy(expected.data(), reference.data, odd_rows * odd_columns * 2, cudaMemcpyDeviceToHost));
+  check(cudaMemcpy(actual.data(), output.data, odd_rows * odd_columns * 2, cudaMemcpyDeviceToHost));
+  assert(std::memcmp(actual.data(), expected.data(), odd_rows * odd_columns * 2) == 0);
+  for (const auto shape : {std::array<int, 2>{0, columns}, {513, columns},
+                          {1, 0}, {1, 5121}, {512, std::numeric_limits<int>::max()}})
+    assert(nv::nvfp4_row_weighted_swiglu(gate.as<__nv_bfloat16>(), up.as<__nv_bfloat16>(),
+        weights.as<float>(), output.as<__nv_bfloat16>(), shape[0], shape[1], nullptr) == cudaErrorInvalidValue);
+  assert(nv::nvfp4_row_weighted_swiglu(nullptr, up.as<__nv_bfloat16>(), weights.as<float>(),
+      output.as<__nv_bfloat16>(), 1, columns, nullptr) == cudaErrorInvalidValue);
+  assert(nv::nvfp4_row_weighted_swiglu(gate.as<__nv_bfloat16>(), nullptr, weights.as<float>(),
+      output.as<__nv_bfloat16>(), 1, columns, nullptr) == cudaErrorInvalidValue);
+  assert(nv::nvfp4_row_weighted_swiglu(gate.as<__nv_bfloat16>(), up.as<__nv_bfloat16>(), nullptr,
+      output.as<__nv_bfloat16>(), 1, columns, nullptr) == cudaErrorInvalidValue);
+  assert(nv::nvfp4_row_weighted_swiglu(gate.as<__nv_bfloat16>(), up.as<__nv_bfloat16>(), weights.as<float>(),
+      nullptr, 1, columns, nullptr) == cudaErrorInvalidValue);
+  // Reject nonfinite inputs before fminf/fmaxf could turn them into finite
+  // clipping limits. Other rows still use their own independent weights.
+  host_gate[17 * columns + 3] = __float2bfloat16_rn(std::numeric_limits<float>::quiet_NaN());
+  host_up[126 * columns + 4] = __float2bfloat16_rn(std::numeric_limits<float>::infinity());
+  host_weights[511] = std::numeric_limits<float>::infinity();
+  check(cudaMemcpy(gate.data, host_gate.data(), count * 2, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(up.data, host_up.data(), count * 2, cudaMemcpyHostToDevice));
+  check(cudaMemcpy(weights.data, host_weights.data(), max_rows * 4, cudaMemcpyHostToDevice));
+  check(nv::nvfp4_row_weighted_swiglu(gate.as<__nv_bfloat16>(), up.as<__nv_bfloat16>(),
+      weights.as<float>(), output.as<__nv_bfloat16>(), max_rows, columns, nullptr));
+  check(cudaDeviceSynchronize());
+  check(cudaMemcpy(actual.data(), output.data, count * 2, cudaMemcpyDeviceToHost));
+  assert(std::isnan(__bfloat162float(actual[17 * columns + 3])));
+  assert(std::isnan(__bfloat162float(actual[126 * columns + 4])));
+  for (int col = 0; col < columns; ++col)
+    assert(std::isnan(__bfloat162float(actual[511 * columns + col])));
+  assert(std::isfinite(__bfloat162float(actual[18 * columns + 3])));
+}
+
 void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& package,
                                    const mirage::ResidentNodeDescriptorV1& node,
                                    const mirage::RoutedDomainDescriptorV1& domain,
@@ -439,17 +520,66 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
   MirageV41PrefillFfn* ring_ffn{};
   check(mirage_v41_prefill_ffn_create_for(V41ExpertBackend::nvfp4_v1, ring_rows, 1024,
       1024, 0, ring_workspace.data, ring_bytes, &ring_ffn));
-  for (int repeat = 0; repeat < 2; ++repeat) {
-    const MirageV41RowInterval interval{0, ring_rows};
+  for (const int routed_rows : {16, 17, 512, 513, ring_rows}) {
+   for (int repeat = 0; repeat < 2; ++repeat) {
+    const MirageV41RowInterval interval{0, routed_rows};
     std::array<std::uint32_t, 192> counts{};
     check(mirage_v41_prefill_ffn_route_with(ring_ffn, &shared, ring_x.data, &interval, 1,
         ring_ids.as<std::int32_t>(), ring_weights.as<float>(), counts.data(), stream));
+    assert(counts[0] == static_cast<std::uint32_t>(routed_rows));
     check(mirage_v41_prefill_ffn_expert(ring_ffn, 0, block.data, stream));
     float* y{};
     std::size_t count{};
     check(mirage_v41_prefill_ffn_partial(ring_ffn, &y, &count, stream));
     check(cudaStreamSynchronize(stream));
-    assert(count == ring_expected.size());
+    assert(count == static_cast<std::size_t>(routed_rows) * hidden);
+    std::vector<float> actual(count);
+    check(cudaMemcpy(actual.data(), y, count * 4, cudaMemcpyDeviceToHost));
+    assert(std::memcmp(actual.data(), ring_expected.data(), count * 4) == 0);
+    check(mirage_v41_prefill_ffn_finish(ring_ffn, nullptr, ring_branch.data, stream));
+    check(cudaStreamSynchronize(stream));
+   }
+  }
+  // Two 513-pair experts start at different ring offsets. Expert 1 must
+  // split at slot 1024 (511 rows then 2), while expert 0 splits at M512.
+  // Top-k order varies by row; reversed expert arrival must still combine
+  // exactly like the admitted scalar owner entry in canonical expert order.
+  const std::array<mirage::RoutedExpertBindingV1, 4> dual_routes{{
+      {0, 0, 0, 1, block.data, package.slot_bytes},
+      {0, 1, 1, 1, block.data, package.slot_bytes},
+      {0, 1, 1, 1, block.data, package.slot_bytes},
+      {0, 0, 0, 1, block.data, package.slot_bytes}}};
+  const std::array<std::uint32_t, 4> dual_ordinals{0, 1, 6, 7}, dual_experts{0, 1, 1, 0};
+  auto dual_request = request;
+  dual_request.routes = dual_routes.data();
+  dual_request.ordinals = dual_ordinals.data();
+  dual_request.expected_expert_ids = dual_experts.data();
+  dual_request.route_count = dual_routes.size();
+  assert(nv::launch_nvfp4_owner_subset(instance, dual_request) == mirage::KernelStatusV1::success);
+  check(cudaStreamSynchronize(stream));
+  std::vector<float> dual_expected(rows * hidden);
+  check(cudaMemcpy(dual_expected.data(), partial.data, dual_expected.size() * 4, cudaMemcpyDeviceToHost));
+  for (int row = 0; row < ring_rows; ++row) {
+    const int reference_row = row == ring_rows - 1 ? 1 : row % 2;
+    ring_host_ids[row * 6] = reference_row == 0 ? 0 : 1;
+    ring_host_ids[row * 6 + 1] = reference_row == 0 ? 1 : 0;
+    for (int route = 2; route < 6; ++route) ring_host_ids[row * 6 + route] = 190 + route;
+    std::copy_n(dual_expected.data() + reference_row * hidden, hidden, ring_expected.data() + row * hidden);
+  }
+  check(cudaMemcpy(ring_ids.data, ring_host_ids.data(), ring_host_ids.size() * 4, cudaMemcpyHostToDevice));
+  for (const auto arrival : {std::array<int, 2>{1, 0}, std::array<int, 2>{0, 1}}) {
+    const MirageV41RowInterval interval{0, 513};
+    std::array<std::uint32_t, 192> counts{};
+    check(mirage_v41_prefill_ffn_route_with(ring_ffn, &shared, ring_x.data, &interval, 1,
+        ring_ids.as<std::int32_t>(), ring_weights.as<float>(), counts.data(), stream));
+    assert(counts[0] == 513 && counts[1] == 513);
+    for (const int expert : arrival)
+      check(mirage_v41_prefill_ffn_expert(ring_ffn, expert, block.data, stream));
+    float* y{};
+    std::size_t count{};
+    check(mirage_v41_prefill_ffn_partial(ring_ffn, &y, &count, stream));
+    check(cudaStreamSynchronize(stream));
+    assert(count == 513ULL * hidden);
     std::vector<float> actual(count);
     check(cudaMemcpy(actual.data(), y, count * 4, cudaMemcpyDeviceToHost));
     assert(std::memcmp(actual.data(), ring_expected.data(), count * 4) == 0);
@@ -865,6 +995,7 @@ int main(int argc, char** argv) {
   test_workspace_contract();
   test_plugin_identity_and_fail_closed_launch();
   test_native_cuda_gate();
+  test_row_weighted_swiglu();
   std::puts("mirage_deepseek_v41_nvfp4_ffn_test: PASS");
   return 0;
 }
