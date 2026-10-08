@@ -2,6 +2,8 @@
 import hashlib
 import gzip
 import json
+import os
+import signal
 from pathlib import Path
 import struct
 import subprocess
@@ -775,3 +777,635 @@ def test_build_public_language_helper_uses_fixed_inner_rust_prefix(tmp_path, mon
     assert f"{output}/rust-1.93.1:{toolchain.RUST_CONTAINER_PREFIX}:rw" in launched[0]
     assert f"--prefix={toolchain.RUST_CONTAINER_PREFIX}" in launched[0][-1]
     assert str(output) not in launched[0][-1]
+
+# Task 7d3 lifecycle contracts below are CPU fake: no host, Docker or GPU adapter.
+def _guard_sample(**changes):
+    value = dict(now=10.0, observed_at=10.0, boot_id='boot-a', expected_boot_id='boot-a',
+                 gpu_temperature_c=50, mem_available_bytes=9 * 2**30,
+                 hardware_throttle_count=7, links={'data': True})
+    value.update(changes)
+    return value
+
+
+def test_guard_generation_boundaries_cpu_fake():
+    from runtime.experiments.deepseek_v41.nvfp4.guard import qualification_stop_reason as check
+    sample = _guard_sample()
+    assert check(sample, None) is None
+    assert check(_guard_sample(gpu_temperature_c=85), sample) == 'gpu_temperature'
+    assert check(_guard_sample(mem_available_bytes=8 * 2**30), sample) == 'mem_available'
+    assert check(_guard_sample(now=15), sample) is None
+    assert check(_guard_sample(now=15.00001), sample) == 'telemetry_stale'
+    assert check(_guard_sample(hardware_throttle_count=8), sample) == 'hardware_thermal_throttle'
+    assert check(_guard_sample(hardware_throttle_count=None), sample) is None
+    assert check(_guard_sample(hardware_throttle_count=None), None) == 'telemetry_unknown'
+    assert check(_guard_sample(now=15.001, hardware_throttle_count=None), sample) == 'telemetry_stale'
+    assert check(_guard_sample(hardware_throttle_count=6), sample) == 'telemetry_counter_reset'
+    assert check(_guard_sample(boot_id='reboot'), sample) == 'host_reboot'
+    assert check(_guard_sample(links={'data': False}), sample) == 'required_link_lost'
+
+
+def test_lease_generation_authenticated_terminal_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    state = tmp_path / 'protected'
+    guard.protect_directory(state, create=True)
+    intent = {'generation_id': 'a' * 64, 'controller_id': 'b' * 64, 'boot_id': 'boot-a'}
+    guard.put(state / 'intent.json', intent)
+    secret = b'c' * 32
+    guard.initialize_lease(state, intent, now=0)
+    packet = guard.lease_packet(intent, 1, secret)
+    assert guard.accept_lease(state, packet, secret, now=29.999, boot_id='boot-a')['sequence'] == 1
+    with pytest.raises(guard.GuardError):
+        guard.accept_lease(state, packet, secret, now=30, boot_id='boot-a')
+    packet = guard.lease_packet(intent, 2, secret)
+    with pytest.raises(guard.GuardError):
+        guard.accept_lease(state, packet, b'wrong', now=30, boot_id='boot-a')
+    with pytest.raises(guard.GuardError):
+        guard.accept_lease(state, packet, secret, now=59.999, boot_id='boot-a')
+    assert guard.get(state / 'cancel.json')['cancelled'] is True
+    with pytest.raises(guard.GuardError):
+        guard.accept_lease(state, packet, secret, now=60, boot_id='boot-a')
+
+
+def test_stop_generation_single_deadline_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    guard.protect_directory(tmp_path)
+    first = guard.cancel(tmp_path, 'first', now=12, boot_id='boot-a')
+    later = guard.cancel(tmp_path, 'second', now=99, boot_id='boot-a')
+    assert first == later
+    assert later['deadline'] == 142
+    assert guard.remaining(later, now=140, boot_id='boot-a') == 2
+    assert guard.remaining(later, now=140, boot_id='boot-b') == 0
+
+
+def test_stop_reused_process_identity_cpu_fake(monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    original = {'pid': 123, 'boot_id': 'a', 'start_ticks': 1, 'exe_sha256': 'x'}
+    monkeypatch.setattr(guard, 'process_identity', lambda pid: dict(original, start_ticks=2))
+    monkeypatch.setattr(os, 'pidfd_open', lambda *a: pytest.fail('must not open reused PID'))
+    assert guard.signal_owned(original, signal.SIGTERM) == 'identity_changed'
+
+
+def test_prepare_generation_mount_rejects_escape_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    stage = tmp_path/'stage'; stage.mkdir()
+    source = tmp_path/'input'; source.write_bytes(b'payload')
+    row = {**_desc(source), 'source':str(source), 'target':'../escape'}
+    with pytest.raises(deploy.DeployError):
+        deploy.materialize_stage(stage, [row])
+    assert not (tmp_path/'escape').exists()
+
+
+def test_prepare_generation_mount_independent_copy_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    stage = tmp_path/'stage'; stage.mkdir()
+    source = tmp_path/'input'; source.write_bytes(b'payload')
+    row = {'source':str(source), 'target':'model/payload', **_desc(source)}
+    deploy.materialize_stage(stage, [row])
+    assert (stage/'model/payload').read_bytes() == b'payload'
+    assert (stage/'model/payload').stat().st_ino != source.stat().st_ino
+    with pytest.raises(deploy.DeployError):
+        deploy.materialize_stage(stage, [row, row])
+
+
+def test_generation_runtime_exact_controls_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    host = {'rank':0, 'stage':'/rank', 'native':'/build/serve', 'local_address':'10.10.12.11',
+            'peer_address':'10.10.12.21','peer_key_file':'/secret/peer','tokenizer':'/tokenizer',
+            'frontend':'/build/frontend','server_addr':'127.0.0.1:18972','network_env':{}}
+    manifest = {'generation_id':'a'*64,'connection_id':'b'*64,'resident_states':4,
+                'active_limit':3,'tp_port':19000,'bounds':{'activation_seconds':90,
+                'request_seconds':30,'ready_seconds':90}}
+    native, env, frontend = deploy.runtime_commands(manifest, host, Path('/owned'))
+    assert native == ['/build/serve','/rank/activation.json','--serve-session','--cluster',
+                      '10.10.12.11','10.10.12.21','19000','/secret/peer','a'*64,'b'*64]
+    assert env['MIRAGE_V41_SIDE_SLOTS'] == env['MIRAGE_V41_AUX_POSITIONS'] == '0'
+    assert env['MIRAGE_V41_RESIDENT_STATES'] == '4'
+    assert frontend['MIRAGE_CURSOR_MAX_ACTIVE'] == '3'
+    assert frontend['MIRAGE_BACKEND'] == '/owned/attach'
+    assert 'MIRAGE_API_KEY' not in frontend
+
+
+class _CpuFakeGenerationAdapter:
+    """Complete injection boundary: this class has no LinuxAdapter fallback."""
+    def __init__(self, observations=()):
+        self.observations = observations
+        self.stops = []
+        self.fail_rank = None
+    def observe(self,host,manifest,release):
+        return self.observations[host['rank']]
+    def stop(self,host,generation_id,remaining):
+        self.stops.append((host['rank'],generation_id,remaining))
+        if host['rank'] == self.fail_rank:
+            raise OSError('CPU fake unreachable host')
+        return {'confirmed_stopped':True,'cid':str(host['rank'])*64}
+
+
+def _generation_fixture(tmp_path, monkeypatch, n=4, active=4):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy, prepare
+    hosts=[]; observations=[]; packages=[]
+    for rank in (0,1):
+        package={'rank':rank,'build_id':'a'*64}
+        packages.append(package)
+        acceptance={'documents':{'model/model.index.json':{'bytes':10,'sha256':str(rank+1)*64},
+                                 'activation.json':{'bytes':11,'sha256':str(rank+3)*64}},
+                    'package':package,'mem_total_bytes':100000+rank,
+                    'plan':{'overlay_id':'overlay','source_revision':'revision','layout_sha256':'layout',
+                            'model_identity':{'graph_variant':str(rank)},'plan':{'routed_domains':[
+                                {'expert_id_start':0,'expert_count':4,'owned_expert_start':rank*2,'owned_expert_count':2}]}}}
+        host={'rank':rank,'host_id':'host'+str(rank),'stage':'/stage'+str(rank),
+              'native':'/build/serve','frontend':'/build/frontend','artifact_root':'/build',
+              'state_root':'/state','python':'/usr/bin/python3','source_root':'/source',
+              'tokenizer':'/tokenizer','peer_key_file':'/peer','api_token_file':'/token',
+              'local_address':'10.0.0.'+str(rank+1),'peer_address':'10.0.0.'+str(2-rank),
+              'network_env':{'NCCL_IB_DISABLE':'1'},'image_id':'sha256:'+'a'*64,'links':['data'],
+              'transport':{'kind':'local'},'server_addr':'127.0.0.1:18972','boot_id':'boot-a',
+              'acceptance':acceptance,'guard_program':'/state/guard.py'}
+        hosts.append(host)
+        observations.append({'acceptance':acceptance,'local_build':{'rank':rank,'host_id':host['host_id']},
+                             'boot_id':'boot-a','telemetry':_guard_sample()})
+    identity={'hosts':[o['local_build'] for o in observations],'packages':packages}
+    release={'schema_version':1,'kind':'mirage.v41.nvfp4.pair-release','identity':identity,
+             'build_id':build.canonical_digest(identity,'mirage.v41.nvfp4.ordered-pair-release.v1')}
+    release_path=tmp_path/'release.json'; _json_file(release_path,release)
+    target=_target_base(); target.update(package_sha256=['1'*64,'2'*64],activation_sha256=['3'*64,'4'*64])
+    manifest={'schema_version':1,'kind':deploy.DOMAIN,'generation_id':'5'*64,'connection_id':'6'*64,
+              'release':_desc(release_path),'hosts':hosts,'target':build.derive_target(target,release['build_id']),
+              'resident_states':n,'active_limit':active,'positions':[1048576]*n,'physical_lanes':1,
+              'scheduling':prepare.SCHEDULING,'tp_port':19000,
+              'bounds':{'activation_seconds':90,'ready_seconds':120,'request_seconds':30,'qualification_seconds':180},
+              'request':{'prompt':'Say OK.','max_tokens':4},'purpose':'candidate','qualification':None,'component_evidence':None}
+    manifest['generation_sha256']=deploy.digest(manifest)
+    fake=_CpuFakeGenerationAdapter(observations)
+    monkeypatch.setattr(deploy,'ADAPTER',fake)
+    # This fixture isolates generation joins; actual component evidence gets its own tests.
+    monkeypatch.setattr(deploy,'validate_component_evidence',lambda *a:None)
+    return manifest,fake
+
+
+def test_generation_validate_separate_memory_and_actual_artifacts_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,fake=_generation_fixture(tmp_path,monkeypatch)
+    assert deploy.validate_generation(manifest)['valid']
+    assert manifest['hosts'][0]['acceptance']['mem_total_bytes'] != manifest['hosts'][1]['acceptance']['mem_total_bytes']
+    fake.observations[1]['local_build']={'rank':1,'host_id':'swapped'}
+    with pytest.raises(deploy.DeployError,match='actual host'):
+        deploy.validate_generation(manifest)
+
+
+@pytest.mark.parametrize('n',range(1,9))
+def test_generation_public_allocation_range_cpu_fake(tmp_path,monkeypatch,n):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,_=_generation_fixture(tmp_path,monkeypatch,n,n)
+    assert deploy.validate_generation(manifest)['valid']
+
+
+@pytest.mark.parametrize('mutation', ['schema1','activation_canonical','port_collision','wrong_boot','immutable','promotion'])
+def test_generation_rejects_false_joins_cpu_fake(tmp_path,monkeypatch,mutation):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,fake=_generation_fixture(tmp_path,monkeypatch)
+    if mutation == 'schema1': manifest['target']['schema_version']=1
+    if mutation == 'activation_canonical': manifest['target']['activation_sha256'][0]='9'*64
+    if mutation == 'port_collision': manifest['hosts'][0]['server_addr']='127.0.0.1:19001'
+    if mutation == 'wrong_boot': fake.observations[1]['boot_id']='reboot'
+    if mutation == 'promotion': manifest['purpose']='promoted'
+    if mutation == 'immutable': manifest['active_limit']=2
+    else:
+        manifest.pop('generation_sha256'); manifest['generation_sha256']=deploy.digest(manifest)
+    with pytest.raises(deploy.DeployError): deploy.validate_generation(manifest)
+
+
+def test_stop_generation_dispatches_other_host_and_preserves_deadline_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    state=tmp_path/'state'; guard.protect_directory(state,create=True)
+    guard.put(state/'ownership.json',{'generation_id':'a'*64,'hosts':[{'rank':0},{'rank':1}]})
+    fake=_CpuFakeGenerationAdapter(); fake.fail_rank=0
+    monkeypatch.setattr(deploy,'ADAPTER',fake)
+    monkeypatch.setattr(guard,'boottime',lambda:100.0)
+    monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    result=deploy.stop_generation(state,'CPU fake frontend capture failed')
+    assert result['state']=='stop_unconfirmed'
+    assert sorted(row[0] for row in fake.stops)==[0,1]
+    assert all(row[2]<=130 for row in fake.stops)
+    fake.fail_rank=None
+    monkeypatch.setattr(guard,'boottime',lambda:120.0)
+    result=deploy.stop_generation(state,'repeat')
+    assert result['confirmed_stopped'] and result['deadline']==230
+    assert all(row[2]<=110 for row in fake.stops[2:])
+
+
+def test_generation_status_never_renews_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    guard.protect_directory(tmp_path)
+    guard.put(tmp_path/'status.json',{'state':'verifying','ready':False})
+    monkeypatch.setattr(deploy,'ADAPTER',object())
+    before={p.name:p.read_bytes() for p in tmp_path.iterdir()}
+    assert deploy.generation_status(tmp_path)['state']=='verifying'
+    assert before=={p.name:p.read_bytes() for p in tmp_path.iterdir()}
+
+
+def test_generation_late_init_terminal_tombstone_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    guard.protect_directory(tmp_path)
+    state=tmp_path/('a'*64)
+    monkeypatch.setattr(guard,'run',lambda *a,**k:pytest.fail('CPU fake must not run real process'))
+    receipt=guard.tombstone_cleanup(state,'cancel before delayed init')
+    assert receipt['confirmed_stopped']
+    with pytest.raises(guard.GuardError,match='cannot be reused'):
+        guard.initialize(state,{})
+
+
+def test_guard_grace_retains_last_valid_timestamp_cpu_fake():
+    from runtime.experiments.deepseek_v41.nvfp4.guard import qualification_stop_reason as check
+    old=_guard_sample()
+    missing=_guard_sample(now=14,observed_at=14,gpu_temperature_c=None)
+    assert check(missing,old) is None
+    assert check(_guard_sample(now=15.01,observed_at=15.01,gpu_temperature_c=None),old)=='telemetry_stale'
+    assert check(_guard_sample(now=14,observed_at=14,gpu_temperature_c=None,mem_available_bytes=8*2**30),old)=='mem_available'
+
+
+def test_prepare_public_literals_unchanged_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import literals
+    from runtime.experiments.deepseek_v41.full_target_build.build_package import ROPE_PREFIXES
+    output=tmp_path/'literals'
+    receipt=literals.prepare_fixtures(output)
+    assert receipt['full_rope_sha256']==literals.FULL_SHA
+    for name,size,sha in ROPE_PREFIXES:
+        assert (output/name).stat().st_size==size
+        assert hashlib.sha256((output/name).read_bytes()).hexdigest()==sha
+    wheels=json.loads(literals.WHEELS.read_text())['wheels']
+    assert len(wheels)==29 and sum(r['bytes'] for r in wheels)==2862299923
+
+
+def _owned_container_fixture(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    guard.protect_directory(tmp_path)
+    intent={'generation_id':'a'*64,'rank':1,'boot_id':'boot-a','image':'sha256:'+'b'*64,
+            'name':'owned','labels':{'mirage.rank':'1'},'entrypoint':'/python',
+            'container_args':['entry'],'network':'host','mounts':[]}
+    row={'id':'c'*64,'image':intent['image'],'name':'/owned','labels':intent['labels'],
+         'path':'/python','args':['entry'],'network':'host','restart':'no','mounts':[],
+         'running':True,'pid':123}
+    guard.put(tmp_path/'intent.json',intent)
+    guard.put(tmp_path/'container.json',{'cid':row['id']})
+    guard.put(tmp_path/'create-intent.json',{'pending':True})
+    guard.put(tmp_path/'create-terminal.json',{'cid':row['id']})
+    monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    return intent,row
+
+
+@pytest.mark.parametrize('change',[{'id':'d'*64},{'labels':{'mirage.rank':'0'}},{'image':'sha256:'+'e'*64}])
+def test_stop_reused_container_or_wrong_rank_never_removed_cpu_fake(tmp_path,monkeypatch,change):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _,row=_owned_container_fixture(tmp_path,monkeypatch)
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:dict(row,**change))
+    monkeypatch.setattr(guard,'run',lambda *a,**k:pytest.fail('unrelated container must not be removed'))
+    result=guard.cleanup(tmp_path,'CPU fake wrong identity')
+    assert not result['confirmed_stopped'] and result['errors']
+
+
+def test_stop_frontend_signal_failure_does_not_suppress_container_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _,row=_owned_container_fixture(tmp_path,monkeypatch)
+    guard.put(tmp_path/'frontend.json',{'pid':321})
+    monkeypatch.setattr(guard,'signal_owned',lambda *a:(_ for _ in ()).throw(PermissionError()))
+    reads=iter((row,None))
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:next(reads))
+    removed=[]
+    monkeypatch.setattr(guard,'run',lambda argv,**k:(removed.append(argv) or subprocess.CompletedProcess(argv,0)))
+    monkeypatch.setattr(guard,'process_identity',lambda pid:{'pid':pid})
+    result=guard.cleanup(tmp_path,'CPU fake frontend failure')
+    assert removed==[['docker','rm','--force','c'*64]]
+    assert not result['confirmed_stopped']
+
+
+def test_stop_uncertain_create_remains_unconfirmed_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _owned_container_fixture(tmp_path,monkeypatch)
+    (tmp_path/'create-terminal.json').unlink()
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:None)
+    result=guard.cleanup(tmp_path,'CPU fake lost daemon response')
+    assert not result['confirmed_stopped'] and result['pending_launch']
+
+
+def test_generation_entry_after_cancel_cannot_exec_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _owned_container_fixture(tmp_path,monkeypatch)
+    guard.cancel(tmp_path,'late daemon cancellation')
+    monkeypatch.setattr(os,'execve',lambda *a:pytest.fail('late native exec forbidden'))
+    with pytest.raises(guard.GuardError,match='terminal cancellation'):
+        guard.entry(tmp_path)
+
+
+def test_generation_http_success_without_tokens_fails_cpu_fake():
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    response={'type':'message','role':'assistant','model':'deepseek-v4.1-flash',
+              'stop_reason':'end_turn','usage':{'output_tokens':0}}
+    with pytest.raises(deploy.DeployError,match='nonzero'):
+        deploy._check_real_response(response,{'request':{'max_tokens':4}})
+
+
+def test_generation_controller_orders_ranks_and_requires_real_proof_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    manifest,fake=_generation_fixture(tmp_path,monkeypatch)
+    state=tmp_path/'state'; guard.protect_directory(state,create=True)
+    guard.put(state/'manifest.json',manifest)
+    guard.put(state/'controller-intent.json',{'controller_id':'b'*64,'boot_id':'boot-a','qualification_deadline':140.0})
+    guard.put(state/'ownership.json',{'generation_id':manifest['generation_id'],'hosts':manifest['hosts']})
+    (state/'lease.key').write_bytes(b'a'*32)
+    clock=[100.0]
+    monkeypatch.setattr(guard,'boottime',lambda:clock[0])
+    monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    def tick(seconds): clock[0]+=seconds
+    monkeypatch.setattr(deploy.time,'sleep',tick)
+    events=[]
+    fake.initialize=lambda host,*args:events.append(('owner',host['rank']))
+    fake.launch=lambda host,*args:events.append(('launch',host['rank']))
+    fake.renew=lambda host,*args:events.append(('renew',host['rank']))
+    fake.status=lambda host,*args:{'owned_running':True,'artifacts_verified':True,
+                                 'telemetry':_guard_sample(now=clock[0],observed_at=clock[0])}
+    fake.health=lambda *args:{'status':'ok','provenance':manifest['target'],'model':'deepseek-v4.1-flash',
+                 'resident':{'slot_count':4,'active_limit':4,'capacity':1048576,'quantum':4096,
+                             'prefill_duty_percent':50,'prefill_scheduling':'fixed'}}
+    fake.request=lambda *args:{'type':'message','role':'assistant','model':'deepseek-v4.1-flash',
+                              'stop_reason':'end_turn','usage':{'output_tokens':2}}
+    deploy.controller(state)
+    assert events[:4]==[('owner',0),('owner',1),('launch',1),('launch',0)]
+    assert guard.get(state/'request.json')['response']['usage']['output_tokens']==2
+    assert guard.get(state/'stop.json')['confirmed_stopped']
+    assert sorted(row[0] for row in fake.stops)==[0,1]
+
+
+def test_prepare_destination_writes_derived_files_before_completion_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard,prepare
+    from mirage import model_binding,model_activation,rule_h
+    from mirage.adapters import deepseek_v41_nvfp4_pack
+    source=tmp_path/'source'; source.mkdir()
+    for name in deploy.DOCUMENTS:
+        _json_file(source/name,{'old':name})
+    _json_file(source/'activation.json',{'model_package_dir':'model','binding_receipt':'binding.json'})
+    _file(source/'model/payload',b'CPU fake verified portable bytes')
+    _json_file(source/'publication.json',{'old_sealed_completion':True})
+    receipt_path=tmp_path/'source-verification.json'; _json_file(receipt_path,{})
+    package={'package_sha256':'a'*64}
+    monkeypatch.setattr(deploy,'_package_observation',lambda *a:(package,{'synthetic':'CPU fake'}))
+    monkeypatch.setattr(deploy,'_fast_package',lambda *a:(package,{'synthetic':'CPU fake'}))
+    monkeypatch.setattr(rule_h,'read_mem_total',lambda:123456)
+    monkeypatch.setattr(deepseek_v41_nvfp4_pack,'load_nvfp4_kernel_layout',lambda path:object())
+    def bind(model,path,**kw):
+        guard.put(path,{'new_inode':(model/'payload').stat().st_ino})
+    monkeypatch.setattr(model_binding,'bind_model_package',bind)
+    def derive(stage,**kw):
+        activation={'model_package_dir':'model','binding_receipt':'binding.json','slots':23}
+        budget={'MemTotal':kw['mem_total_bytes']}
+        return {'rank':kw['rank'],'resident_states':kw['resident_states'],'active_limit':4,
+                'mem_total_bytes':kw['mem_total_bytes'],'activation':activation,'memory_budget':budget,
+                'activation_sha256':prepare._digest(activation),'memory_budget_sha256':prepare._digest(budget),
+                'profile_sha256':'old'}
+    monkeypatch.setattr(prepare,'prepare_nvfp4_profile',derive)
+    checks=[]
+    def validate(stage,profile,**kw):
+        assert guard.get(stage/'activation.json')==profile['activation']
+        assert guard.get(stage/'memory-budget.json')==profile['memory_budget']
+        checks.append((stage,(stage/'destination-completion.json').exists()))
+    monkeypatch.setattr(prepare,'validate_nvfp4_profile',validate)
+    monkeypatch.setattr(model_activation,'parse_model_activation_manifest',lambda *a,**k:None)
+    monkeypatch.setattr(model_activation,'validate_model_activation',lambda *a:None)
+    destination=tmp_path/'destination'
+    config={'source_stage':str(source),'stage':str(destination),'rank':1,'resident_states':4,
+            'active_limit':2,'mem_total_bytes':123456,'common':{},'source_verification':_desc(receipt_path),
+            'package':{},'expected_package':package}
+    result=deploy.finalize_rank(config)
+    assert checks[0][1] is False and checks[-1]==(destination,True)
+    assert not (destination/'publication.json').exists()
+    assert guard.get(destination/'destination-completion.json')==result
+    assert guard.get(destination/'nvfp4-profile.json')['active_limit']==2
+    assert guard.get(source/'binding.json')=={'old':'binding.json'}
+    assert (source/'model/payload').stat().st_ino!=(destination/'model/payload').stat().st_ino
+    assert result['documents']['activation.json']['sha256'] != result['activation_canonical_sha256']
+
+
+def _component_fixture_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,literals
+    hosts=[]; evidence={'schema_version':1,'kind':'mirage.v41.nvfp4.component-admission','hosts':[]}
+    fixture_hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (literals.FIXTURES/'deepseek_v41_engram_hash').iterdir() if p.name!='README.md'}
+    for rank in (0,1):
+        root=tmp_path/str(rank)
+        artifacts=[]
+        for binary,_ in set(deploy.COMPONENT_GATES.values()):
+            _file(root/binary,b'CPU fake '+binary.encode())
+            artifacts.append({'name':binary,'path':binary,**{k:v for k,v in _desc(root/binary).items() if k!='path'}})
+        host={'host_id':'host'+str(rank),'rank':rank,'local_build_id':str(rank+1)*64,
+              'artifact_bundle':{'bundle_id':'b'*64},'aot':{'artifact_set_id':'c'*64,
+               'cubins':[{'path':'cubins/engram_hash.cubin','sha256':'d'*64}]},'artifacts':artifacts}
+        hosts.append(host)
+        record={'host_id':host['host_id'],'rank':rank,'local_build_id':host['local_build_id'],
+                'artifact_bundle_id':'b'*64,'aot_artifact_set_id':'c'*64,'gates':{}}
+        evidence['hosts'].append(record)
+        for name,(binary,exit_code) in deploy.COMPONENT_GATES.items():
+            directory=root/name; directory.mkdir()
+            artifact=next(a for a in artifacts if a['name']==binary)
+            argv=[str(root/binary)]
+            if name=='fp8': argv+=['--repeats=1','--plugin-cases=3']
+            if name=='engram-negative': argv+=['--negative']
+            launch={k:v for k,v in record.items() if k!='gates'}
+            launch.update(executable_sha256=artifact['sha256'],argv=argv,cid='e'*64,boot_id='boot-a',started_at=10)
+            documents={'launch':launch,'completion':{'container_exit_code':exit_code,'oom_killed':False,
+                        'container_stopped':True,'executed':True,'ended_at':11},
+                       'guard':{'exit_code':exit_code,'child_stopped':True,'stop_reason':None,'timeout':False},
+                       'stop':{'confirmed_stopped':True,'cid':'e'*64}}
+            row={'executable':_desc(root/binary),'summary':None}
+            for key,value in documents.items():
+                path=directory/(key+'.json'); _json_file(path,value); row[key]=_desc(path)
+            telemetry=directory/'telemetry.jsonl'
+            _file(telemetry,(''.join(json.dumps(_guard_sample(now=t,observed_at=t))+'\n' for t in (10,11))).encode())
+            row['telemetry']=_desc(telemetry)
+            stdout=b''
+            if name=='fp8':
+                stdout=(''.join('cases=12 failed=0 values='+str(n)+' mismatched=0 guard_violations=0\n' for n in [1]*7+[700409])+
+                        'cases=96 values=700416 mismatched=0\ncases=3 values=15360 mismatched=0\n').encode()
+            elif name.startswith('engram'):
+                summary={'schema':'mirage.v41.engram-hash-driver-test.v1','cases':2,'module_load_count':1,
+                      'function_load_count':2,'executed_kernel_count':4,'update_cache_launches':2,'hash_ngrams_launches':2,
+                      'hash_values_checked':528,'cache_values_checked':64,'guard_checks':8,'guard_violations':0,
+                      'cache_mismatches':0,'hash_mismatches':1 if name=='engram-negative' else 0,
+                      'negative_reference':name=='engram-negative','skipped':False,'fixture_sha256':fixture_hashes,
+                      'cubin_sha256':'d'*64}
+                _json_file(directory/'summary.json',summary); row['summary']=_desc(directory/'summary.json')
+            else: stdout=(binary+': PASS\n').encode()
+            for key,data in [('stdout',stdout),('stderr',b'')]:
+                _file(directory/(key+'.log'),data); row[key]=_desc(directory/(key+'.log'))
+            record['gates'][name]=row
+    path=tmp_path/'components.json'; _json_file(path,evidence)
+    return path,{'identity':{'hosts':hosts}}
+
+
+@pytest.mark.parametrize('fault',[None,'exit','oom','skipped','stop','artifact','gate_missing','only_passed','raw_swap'])
+def test_generation_component_admission_requires_raw_actual_contract_cpu_fake(tmp_path,fault):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    path,release=_component_fixture_cpu_fake(tmp_path)
+    value=json.loads(path.read_text()); gate=value['hosts'][1]['gates']['engram']
+    if fault in ('exit','oom','skipped','stop'):
+        key='stop' if fault=='stop' else ('summary' if fault=='skipped' else 'completion')
+        target=Path(gate[key]['path']); raw=json.loads(target.read_text())
+        raw.update({'exit':{'container_exit_code':7},'oom':{'oom_killed':True},
+                    'skipped':{'skipped':True},'stop':{'confirmed_stopped':False}}[fault])
+        _json_file(target,raw); gate[key]=_desc(target)
+    if fault=='artifact': release['identity']['hosts'][1]['local_build_id']='f'*64
+    if fault=='gate_missing': value['hosts'][1]['gates'].pop('engram-negative')
+    if fault=='only_passed': value={'passed':True}
+    if fault=='raw_swap': Path(gate['stdout']['path']).write_text('forged')
+    _json_file(path,value)
+    if fault:
+        with pytest.raises(deploy.DeployError): deploy.validate_component_evidence(_desc(path),release)
+    else:
+        assert deploy.validate_component_evidence(_desc(path),release)['hosts'][1]['rank']==1
+
+
+@pytest.mark.parametrize('change',[None,'payload','binding','metadata'])
+def test_generation_repeat_admission_checks_binding_without_payload_reads_cpu_fake(tmp_path,monkeypatch,change):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    from mirage.model_binding import bind_model_package,validate_model_binding,ModelLocalBindingReceipt
+    from test_model_package import _build_package
+    stage=tmp_path/'stage'; model=stage/'model'; model.mkdir(parents=True)
+    _build_package(model)
+    sha=hashlib.sha256((model/'model.index.json').read_bytes()).hexdigest()
+    bind_model_package(model,stage/'binding.json',expected_model_index_sha256=sha)
+    acceptance={'package':{},'documents':{name:{k:v for k,v in _desc(stage/name).items() if k!='path'}
+                 for name in ('binding.json','model/model.index.json')}}
+    def recheck(stage,config,expected):
+        receipt=ModelLocalBindingReceipt.from_dict(guard.get(stage/'binding.json'))
+        validate_model_binding(model,receipt,expected_model_index_sha256=sha)
+        return acceptance
+    # CPU fake profile boundary; actual production binding validator and local file identities.
+    monkeypatch.setattr(deploy,'_rank_acceptance',recheck)
+    real_sha=guard.sha
+    def metadata_only(path):
+        assert not str(path).endswith('.pack'),'repeat admission read payload bytes'
+        return real_sha(path)
+    monkeypatch.setattr(guard,'sha',metadata_only)
+    if change=='payload':
+        path=model/'resident/resident.pack'; data=path.read_bytes(); path.write_bytes(b'X'+data[1:])
+    elif change=='binding':
+        value=guard.get(stage/'binding.json'); value['content_verified']=False; guard.put(stage/'binding.json',value)
+    elif change=='metadata': (model/'model.index.json').write_text('{}')
+    if change:
+        with pytest.raises(Exception): deploy.observe_rank(stage,{},acceptance)
+    else:
+        assert deploy.observe_rank(stage,{},acceptance)==acceptance
+        assert deploy.observe_rank(stage,{},acceptance)==acceptance
+
+
+def test_generation_fast_package_metadata_path_never_rehashes_payload_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    from test_model_package import _build_package
+    stage=tmp_path/'stage'; model=stage/'model'; model.mkdir(parents=True)
+    _build_package(model)
+    _json_file(stage/'package-identity.json',{'tp_rank':0,'build_identity_sha256':'a'*64,
+                    'revision':'source','kernel_layout_sha256':'layout'})
+    _json_file(stage/'overlay-manifest.json',{'synthetic':'CPU fake immutable-release anchor'})
+    source=tmp_path/'source.json'; _json_file(source,{})
+    inventory=tmp_path/'inventory.json'
+    _json_file(inventory,{'schema_version':1,'files':[dict(path=p.relative_to(model).as_posix(),
+          bytes=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(model.rglob('*')) if p.is_file()]})
+    expected={'inventory':{k:v for k,v in _desc(inventory).items() if k!='path'},
+              'package_sha256':guard.sha(model/'model.index.json'),'build_id':'a'*64,
+              'metadata':{name:_desc(stage/name) for name in ('package-identity.json','overlay-manifest.json')}}
+    original_open=Path.open
+    def no_payload_open(path,*args,**kwargs):
+        assert not str(path).endswith('.pack'),'fast path must not read pack payload'
+        return original_open(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'open',no_payload_open)
+    monkeypatch.setattr(build,'verify_tree',lambda *a:pytest.fail('fast path used full tree hashing'))
+    result,_=deploy._fast_package(stage,0,{'inventory':_desc(inventory)},
+                    {'source':{k:v for k,v in _desc(source).items() if k!='path'}},source,expected)
+    assert result==expected
+
+
+def test_prepare_public_declared_layout_is_pinned_consumable_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import literals
+    from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout
+    output=tmp_path/'layout.json'
+    receipt=literals.publish_layout(output)
+    assert receipt['gpu_executed'] is False
+    assert load_nvfp4_kernel_layout(output).layout_sha256=='297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510'
+    with pytest.raises(FileExistsError): literals.publish_layout(output)
+
+
+def test_prepare_generation_publication_never_overwrites_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    output=tmp_path/'generation.json'
+    deploy.publish_json(output,{'generation':1})
+    before=output.read_bytes()
+    with pytest.raises(FileExistsError): deploy.publish_json(output,{'generation':2})
+    assert output.read_bytes()==before
+    assert output.stat().st_mode & 0o777 == 0o600
+
+
+def test_stop_duplicate_generation_wrong_controller_cannot_cancel_original_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    guard.protect_directory(tmp_path)
+    state=tmp_path/('a'*64); guard.protect_directory(state,create=True)
+    guard.put(state/'intent.json',{'controller_id':'original'})
+    monkeypatch.setattr(guard,'cleanup',lambda *a,**k:pytest.fail('wrong controller must not stop original'))
+    with pytest.raises(guard.GuardError,match='controller ownership differs'):
+        guard.tombstone_cleanup(state,'duplicate attempt',controller_id='different')
+    assert not (state/'cancel.json').exists()
+
+
+def test_prepare_frontend_retained_loader_and_resolution_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    root=tmp_path/'artifacts'; root.mkdir()
+    binary=root/'frontend'; binary.write_bytes(b'CPU fake frontend')
+    libraries={}
+    resolved=[]
+    for name in ('ld-linux-aarch64.so.1','libc.so.6','libstdc++.so.6'):
+        actual='/usr/lib/'+name+'.actual'
+        stored='runtime-libraries'+actual
+        p=root/stored; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(name.encode())
+        libraries[actual]={'stored_path':stored,'bytes':p.stat().st_size,'sha256':guard.sha(p)}
+        resolved.append({'soname':name,'resolved_path':actual})
+    closure=root/'runtime-closure.json'
+    guard.put(closure,{'binaries':[{'name':'mirage-model-server','resolved':resolved}],'libraries':libraries})
+    assigned={'runtime_libraries':{'receipt':dict(path='runtime-closure.json',bytes=closure.stat().st_size,sha256=guard.sha(closure)),
+                                    'libraries':libraries}}
+    host={'rank':0,'state_root':str(tmp_path/'state'),'artifact_root':str(root),'frontend':str(binary)}
+    runtime=deploy._frontend_runtime(host,assigned,install=True)
+    assert runtime['argv'][1:3]==['--inhibit-cache','--library-path']
+    assert runtime['argv'][-1]==str(binary)
+    assert Path(runtime['argv'][0]).name=='ld-linux-aarch64.so.1'
+    fake=type('Result',(),{})(); fake.returncode=0
+    fake.stdout='\n'.join(row['path']+' (0x123)' for row in runtime['files'])
+    monkeypatch.setattr(guard,'run',lambda *a,**k:fake)
+    assert deploy._frontend_runtime(host,assigned,check=True)==runtime
+    fake.stdout='/lib/foreign-libc.so.6 (0x123)'
+    with pytest.raises(deploy.DeployError,match='frontend loader resolution differs'):
+        deploy._frontend_runtime(host,assigned,check=True)
+    Path(runtime['files'][0]['path']).chmod(0o600)
+    Path(runtime['files'][0]['path']).write_bytes(b'changed')
+    with pytest.raises(deploy.DeployError,match='retained frontend runtime differs'):
+        deploy._frontend_runtime(host,assigned)
+
+
+def test_guard_frontend_launch_pins_loader_argv_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    state=tmp_path/'state'; guard.protect_directory(state,create=True)
+    token=tmp_path/'token'; token.write_text('CPU-fake-secret'); token.chmod(0o600)
+    frontend=tmp_path/'frontend'; frontend.write_bytes(b'CPU fake frontend')
+    loader=tmp_path/'loader'; loader.write_bytes(b'CPU fake loader')
+    runtime={'argv':[str(loader),'--inhibit-cache','--library-path',str(tmp_path),str(frontend)],
+             'loader_sha256':guard.sha(loader),'files':[_desc(loader)]}
+    intent={'rank':0,'api_token_file':str(token),'frontend_env':{'PATH':'/usr/bin:/bin'},
+            'frontend':str(frontend),'frontend_sha256':guard.sha(frontend),'frontend_runtime':runtime}
+    calls=[]
+    child=type('Child',(),{'pid':123})()
+    def spawn(argv,**kwargs):
+        assert kwargs['env']['MIRAGE_API_KEY']=='CPU-fake-secret'
+        calls.append(argv); return child
+    monkeypatch.setattr(guard,'authority',lambda *a:None)
+    monkeypatch.setattr(guard.subprocess,'Popen',spawn)
+    identity={'pid':123,'exe_sha256':guard.sha(loader),'start_ticks':1,'boot_id':'CPU fake'}
+    monkeypatch.setattr(guard,'process_identity',lambda *a:identity)
+    assert guard.start_frontend(state,intent) is child
+    assert calls==[runtime['argv']]
+    assert guard.get(state/'frontend.json')==identity
+    assert 'CPU-fake-secret' not in (state/'frontend-intent.json').read_text()
