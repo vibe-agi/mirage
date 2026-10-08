@@ -366,11 +366,26 @@ def make_overlay_manifest(rank_metadata: dict[int, Path], patch: Path) -> dict:
     return _make_overlay_manifest(rank_metadata, patch, _PRODUCTION)
 
 
+def _normalize_nvfp4_mounts(mounts, base_stage):
+    """Resolve local sources against their owning stage before publication."""
+    normalized = copy.deepcopy(mounts)
+    for row in normalized.get("mounts", []):
+        source = row.get("source")
+        _require(isinstance(source, str) and bool(source), "NVFP4 mount source is malformed")
+        path = Path(source).expanduser()
+        if not path.is_absolute():
+            path = Path(base_stage) / path
+        row["source"] = str(path.resolve())
+    return normalized
+
+
 def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_binding=None, profile_root=None):
     activation, memory_budget, mounts = map(Path, (activation, memory_budget, mounts))
     base_binding = Path(base_binding) if base_binding is not None else definition.base_stage / 'binding.json'
     pins = [_pin(path) for path in (activation, memory_budget, mounts, base_binding)]
     act, budget, mount = map(_json, (activation, memory_budget, mounts))
+    if definition.source_contract.nvfp4:
+        mount = _normalize_nvfp4_mounts(mount, definition.base_stage)
     root_sha = definition.manifest['ranks'][definition.tp_rank]['content']['model/model.index.json']['sha256']
     plan_sha = definition.manifest['ranks'][definition.tp_rank]['content']['model/plan.json']['sha256']
     _require(act['target'] == definition.base_metadata['model/model.index.json']['identity'] and
@@ -540,7 +555,7 @@ def _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, closure)
                                          source_contract=_NVFP4_SOURCE)
     # Hash the actual mounted expert payload, including every scalar. A binding
     # receipt alone does not establish that an external pack remains unchanged.
-    mounts = _json(Path(base_stage) / "mounts.json")
+    mounts = _normalize_nvfp4_mounts(_json(Path(base_stage) / "mounts.json"), definition.base_stage)
     root = definition.base_metadata["model/model.index.json"]
     for child in root["experts"]:
         expert = definition.base_metadata["model/" + child["relative_path"]]
@@ -548,8 +563,6 @@ def _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, closure)
         rows = [row for row in mounts.get("mounts", []) if row.get("target") == target]
         _require(len(rows) == 1, "NVFP4 expert mount closure differs")
         path = Path(rows[0]["source"])
-        if not path.is_absolute():
-            path = Path(base_stage) / path
         pin = _pin(path, expert["pack_sha256"])
         _require(pin.file.size == expert["pack_bytes"], "NVFP4 expert payload bytes differ")
         definition = replace(definition, input_pins=definition.input_pins + (pin,))

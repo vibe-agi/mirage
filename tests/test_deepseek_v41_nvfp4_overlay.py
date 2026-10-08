@@ -243,3 +243,21 @@ def test_nvfp4_overlay_rejects_stale_base_budget_geometry(inputs, fault):
     _write_json(path,doc)
     with pytest.raises(MirageError,match='NVFP4.*(slot|scratch|workspace)'):
         inspect_inputs(inputs,0)
+
+
+def test_relative_mount_is_normalized_to_owning_stage_before_publication(inputs, tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import prepare
+    stages,_,_,_ = inputs
+    path = stages[0]/'mounts.json'; value = overlay._json(path)
+    value['mounts'][0]['source'] = 'model/experts/node-a/experts.pack'
+    _write_json(path,value)
+    definition = inspect_inputs(inputs,0)
+    normalized = definition.local_metadata['mounts']['mounts'][0]['source']
+    source = stages[0]/'model/experts/node-a/experts.pack'
+    assert normalized == str(source.resolve())
+    # Disk accounting and materialization consume that same admitted path.
+    assert Path(normalized).stat().st_size == value['mounts'][0]['bytes']
+    output = tmp_path/'relative-output'
+    overlay.convert_native_overlay(definition,output)
+    prepare._materialize_mounts(output)
+    assert sha((output/'model/experts/node-a/experts.pack').read_bytes()) == value['mounts'][0]['sha256']

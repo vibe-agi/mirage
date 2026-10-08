@@ -251,8 +251,25 @@ def prepare_nvfp4_profile(stage: Path, *, rank: int, resident_states: int,
 def validate_nvfp4_profile(stage: Path, profile: dict, *, layout: Nvfp4KernelLayout) -> dict:
     """Native startup can call this before allocation to reject stale slots/scratch."""
     validate_nvfp4_profile_document(profile, layout=layout)
+    stage = Path(stage).expanduser().resolve()
+    consumed_pins = tuple(_pin(stage/name) for name in ('activation.json','memory-budget.json'))
+    activation, budget = _json(stage/'activation.json'), _json(stage/'memory-budget.json')
+    # Preparation intentionally derives new allocation documents. Startup must
+    # validate the exact documents the runtime will consume, before rederiving.
+    # Profile v1 identities use canonical JSON, independently of file formatting.
+    if (activation != profile['activation'] or budget != profile['memory_budget'] or
+            _digest(activation) != profile['activation_sha256'] or
+            _digest(budget) != profile['memory_budget_sha256']):
+        raise MirageError('NVFP4 startup stage activation/budget differ from profile identities')
     expected = prepare_nvfp4_profile(stage, rank=profile['rank'],
         resident_states=profile['resident_states'], mem_total_bytes=profile['mem_total_bytes'], layout=layout)
+    _check_pins(consumed_pins)
+    # Admission concurrency is independent of the number of allocated banks.
+    # The document validator admits 1 <= active_limit <= N; preparation defaults
+    # to N, while startup honors a smaller configured limit without resizing banks.
+    expected['active_limit'] = profile['active_limit']
+    expected.pop('profile_sha256')
+    expected['profile_sha256'] = _digest(expected)
     if profile != expected:
         raise MirageError('NVFP4 startup profile differs from actual stage facts')
     return profile
@@ -262,7 +279,10 @@ def _materialize_mounts(stage):
     """Place existing verified files in the candidate, with no invented payloads."""
     mounts = _json(stage/'mounts.json')
     for row in mounts['mounts']:
-        source = Path(row['source']).expanduser().resolve()
+        source = Path(row['source']).expanduser()
+        if not source.is_absolute():
+            raise MirageError('NVFP4 materialization requires stage-normalized absolute mount sources')
+        source = source.resolve()
         destination = stage / row['target']
         if source == destination.resolve(): continue
         pin = _pin(source,row['sha256'])

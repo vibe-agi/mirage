@@ -105,3 +105,29 @@ The second broader run after NumPy installation but with only uppercase `NO_PROX
 - Startup-facing validation is callable Python admission; native service wiring belongs to the following integration task. It does not claim actual CUDA allocation or numerical readiness.
 - Complete pair publication requires both rank stages locally, and duplicates mounted payloads to preserve immutable source bindings. Disk admission counts actual resident and mounted-file sizes plus resident temporary rewrite space; no rounded model-card totals are used.
 - The inherited private-probe package-test import and broad repository collection issues remain visible; none is treated as passing evidence.
+
+## Independent review fix round 1
+
+Review: `.superpowers/sdd/2026-10-07-v41-nvfp4/task-6-review.md`. Scoped review base: `19467de`; native fix `850c2b1` was already committed separately. This round changes only Task 6 Python implementation/tests and this report. No native, resident-stage bridge, public authority, SSH/GPU work or full-repository reruns occurred.
+
+- **I1 fixed:** startup reads both actual `activation.json` and `memory-budget.json`, requires exact document equality and canonical identity joins with the supplied profile, and pins their file identities across stage rederivation. Preparation retains its intentional allocation derivation; startup can no longer repair stale slots/stream counts/queue depth/ceiling or a legacy budget slot/workspace into an accepted profile. Regressions mutate each consumed file while preserving a valid profile and verified synthetic package binding. Budget root/plan identity mismatches are also rejected.
+- **M1 fixed:** NVFP4 mount admission resolves sources against the owning base stage and stores absolute paths in the admitted local metadata. Expert hashing, disk accounting, emitted mount documents and materialization then consume the same path. Raw input mount pins remain provenance. Materialization explicitly rejects any unnormalized relative source. Legacy mount handling is unchanged.
+- **Global active-limit contract fixed:** profile preparation/CLI still default to `active_limit=N`. A consumer may configure any integer `1 <= active_limit <= N` in the profile. Startup admits that independently validated setting when rederiving the stage facts, instead of requiring the default N. The profile identity continues to bind the configured limit; changing it does not change resident-bank count, per-bank context, memory budget, slots or scratch. Stage-level regressions admit active limits 1, 2 and 3 with four unchanged 1M banks.
+
+The stage regression fixture is explicitly CPU/synthetic: it invokes real metadata admission, binding validation and file I/O for a private small resident closure. Its budget declares the full expert-count extent to exercise the 192-slot streaming geometry; its two real padded scalar blocks are not represented as a full production model. This fixture provides startup-file consistency evidence only. Task 6b and genuine paired production publication remain unqualified.
+
+RED command:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest -q tests/test_deepseek_v41_nvfp4_budget.py tests/test_deepseek_v41_nvfp4_overlay.py
+```
+
+Result: **12 failed, 58 passed** (29.37s): eight actual startup-file corruption cases, three legal smaller active-limit cases and relative-source normalization. Failures were observed before implementation.
+
+GREEN command:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest -q tests/test_deepseek_v41_nvfp4_budget.py tests/test_deepseek_v41_nvfp4_overlay.py tests/test_deepseek_v41_native_overlay.py tests/test_deepseek_v41_rank_package.py
+```
+
+Result: **119 passed, 1 skipped** (24.94s). `git diff --check` passed. Independent scoped re-review is pending; the earlier explicit broad collection and private-probe limitations remain unchanged.

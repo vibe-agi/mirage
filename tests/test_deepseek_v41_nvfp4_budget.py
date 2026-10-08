@@ -223,3 +223,68 @@ def test_materialization_preserves_original_binding_identity_and_independent_pay
     assert LocalFileIdentity.from_stat(source.stat()) == original
     (stage/'model/experts.pack').write_bytes(b'independent candidate')
     assert source.read_bytes() == b'original immutable payload'
+
+@pytest.fixture
+def verified_synthetic_stage(tmp_path, monkeypatch):
+    """Private CPU stage, real metadata/binding/payload I/O; no production claim.
+
+    The resident closure is deliberately small. Budgeting uses a declared full
+    expert-count extent so Rule H exercises native 192-slot streaming geometry;
+    this test does not claim that the two synthetic blocks are a full package.
+    """
+    from test_deepseek_v41_nvfp4_overlay import nv_stage
+    from mirage.adapters import deepseek_v41_native_overlay as overlay
+    from runtime.experiments.deepseek_v41.nvfp4 import prepare
+    stage = tmp_path/'rank0'; nv_stage(stage,0)
+    closure = overlay._Closure(weight_shape=(2,6),scale_shape=(1,4),
+        prefix_bytes=None,patch_bytes=None,patch_sha256=None,
+        views=54,pack_bytes=54*4096,changed_bytes=26*8)
+    def stage_documents(path, rank):
+        path = Path(path).resolve()
+        return path, overlay._base_metadata(path,rank,closure,source_contract=overlay._NVFP4_SOURCE)
+    monkeypatch.setattr(prepare,'_stage_documents',stage_documents)
+    original_budget = prepare.deepseek_v41_memory_budget
+    def fixture_budget(plan, **kwargs):
+        return original_budget(plan, **dict(kwargs,expert_block_count=7680))
+    monkeypatch.setattr(prepare,'deepseek_v41_memory_budget',fixture_budget)
+    layout = load_nvfp4_kernel_layout(stage/'kernel-layout.json')
+    profile = prepare.prepare_nvfp4_profile(stage,rank=0,resident_states=4,
+        mem_total_bytes=127_600_752*1024,layout=layout)
+    (stage/'activation.json').write_text(json.dumps(profile['activation']))
+    (stage/'memory-budget.json').write_text(json.dumps(profile['memory_budget']))
+    return stage, profile, layout
+
+@pytest.mark.parametrize('fault', ('slots','streams','queue','budget_slot','budget_scratch','budget_root','budget_plan','activation_ceiling'))
+def test_stage_startup_rejects_corrupt_consumed_files(verified_synthetic_stage, fault):
+    from runtime.experiments.deepseek_v41.nvfp4 import prepare
+    stage, profile, layout = verified_synthetic_stage
+    assert prepare.validate_nvfp4_profile(stage,profile,layout=layout) == profile
+    if fault.startswith('budget_'):
+        path = stage/'memory-budget.json'; value = json.loads(path.read_text())
+        if fault == 'budget_slot': value['slot_bytes'] = 18_800_640
+        elif fault == 'budget_scratch': next(row for row in value['terms'] if row['name']=='prefill_workspace')['bytes'] = 3_318_120_448
+        elif fault == 'budget_root': value['model_index_sha256'] = 'e'*64
+        elif fault == 'budget_plan': value['plan_sha256'] = 'e'*64
+    else:
+        path = stage/'activation.json'; value = json.loads(path.read_text())
+        if fault == 'slots': value['expert_pools'][0]['slots'] = 1
+        elif fault == 'streams': value['expert_pools'][0]['stream_slots'] = 0
+        elif fault == 'queue': value['io']['queue_depth'] = 1
+        elif fault == 'activation_ceiling': value['limits']['cuda_uma_ceiling_bytes'] = 1
+    path.write_text(json.dumps(value))
+    with pytest.raises(MirageError,match='NVFP4.*(activation|budget|stage)'):
+        prepare.validate_nvfp4_profile(stage,profile,layout=layout)
+
+@pytest.mark.parametrize('active_limit', (1,2,3))
+def test_stage_startup_honors_smaller_active_limit_without_reducing_banks(verified_synthetic_stage, active_limit):
+    import hashlib
+    from runtime.experiments.deepseek_v41.nvfp4 import prepare
+    stage, profile, layout = verified_synthetic_stage
+    original_budget = copy.deepcopy(profile['memory_budget'])
+    profile['active_limit'] = active_limit
+    unsigned = dict(profile); unsigned.pop('profile_sha256')
+    profile['profile_sha256'] = hashlib.sha256(json.dumps(unsigned,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    assert prepare.validate_nvfp4_profile_document(profile,layout=layout) == profile
+    assert prepare.validate_nvfp4_profile(stage,profile,layout=layout) == profile
+    assert profile['positions'] == [1_048_576]*4
+    assert profile['memory_budget'] == original_budget
