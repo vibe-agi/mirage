@@ -919,7 +919,9 @@ def _generation_fixture(tmp_path, monkeypatch, n=4, active=4):
               'local_address':'10.0.0.'+str(rank+1),'peer_address':'10.0.0.'+str(2-rank),
               'network_env':{'NCCL_IB_DISABLE':'1'},'image_id':'sha256:'+'a'*64,'links':['data'],
               'transport':{'kind':'local'},'server_addr':'127.0.0.1:18972','boot_id':'boot-a',
-              'acceptance':acceptance,'guard_program':'/state/guard.py'}
+              'acceptance':acceptance,'guard_program':'/state/guard.py',
+              'seccomp_policy':{'path':'/state/seccomp.json','bytes':len(deploy._seccomp_bytes()),
+                                'sha256':hashlib.sha256(deploy._seccomp_bytes()).hexdigest()}}
         hosts.append(host)
         observations.append({'acceptance':acceptance,'local_build':{'rank':rank,'host_id':host['host_id']},
                              'boot_id':'boot-a','telemetry':_guard_sample()})
@@ -1369,7 +1371,9 @@ def test_prepare_frontend_retained_loader_and_resolution_cpu_fake(tmp_path,monke
     assigned={'runtime_libraries':{'receipt':dict(path='runtime-closure.json',bytes=closure.stat().st_size,sha256=guard.sha(closure)),
                                     'libraries':libraries}}
     host={'rank':0,'state_root':str(tmp_path/'state'),'artifact_root':str(root),'frontend':str(binary)}
+    deploy._install_guard(host)
     runtime=deploy._frontend_runtime(host,assigned,install=True)
+    assert deploy._frontend_runtime(host,assigned,install=True)==runtime
     assert runtime['argv'][1:3]==['--inhibit-cache','--library-path']
     assert runtime['argv'][-1]==str(binary)
     assert Path(runtime['argv'][0]).name=='ld-linux-aarch64.so.1'
@@ -1401,7 +1405,7 @@ def test_guard_frontend_launch_pins_loader_argv_cpu_fake(tmp_path,monkeypatch):
     def spawn(argv,**kwargs):
         assert kwargs['env']['MIRAGE_API_KEY']=='CPU-fake-secret'
         calls.append(argv); return child
-    monkeypatch.setattr(guard,'authority',lambda *a:None)
+    monkeypatch.setattr(guard,'authority',lambda *a,**k:None)
     monkeypatch.setattr(guard.subprocess,'Popen',spawn)
     identity={'pid':123,'exe_sha256':guard.sha(loader),'start_ticks':1,'boot_id':'CPU fake'}
     monkeypatch.setattr(guard,'process_identity',lambda *a:identity)
@@ -1409,3 +1413,187 @@ def test_guard_frontend_launch_pins_loader_argv_cpu_fake(tmp_path,monkeypatch):
     assert calls==[runtime['argv']]
     assert guard.get(state/'frontend.json')==identity
     assert 'CPU-fake-secret' not in (state/'frontend-intent.json').read_text()
+
+
+@pytest.mark.parametrize('submitter_alive',[False,True])
+def test_stop_recovers_exact_delayed_create_only_after_submitter_closed_cpu_fake(tmp_path,monkeypatch,submitter_alive):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _,row=_owned_container_fixture(tmp_path,monkeypatch)
+    (tmp_path/'create-terminal.json').unlink(); (tmp_path/'container.json').unlink()
+    original={'pid':123,'boot_id':'boot-a','start_ticks':4,'exe_sha256':'f'*64}
+    guard.put(tmp_path/'create-intent.json',{'process':original,'at':1})
+    monkeypatch.setattr(guard,'process_identity',lambda pid: original if submitter_alive else None)
+    reads=iter((row,None))
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:next(reads))
+    removed=[]
+    monkeypatch.setattr(guard,'run',lambda argv,**k:(removed.append(argv) or subprocess.CompletedProcess(argv,0)))
+    result=guard.cleanup(tmp_path,'CPU fake delayed successful create')
+    assert removed==[['docker','rm','--force',row['id']]]
+    assert result['confirmed_stopped'] is (not submitter_alive)
+    assert result['pending_launch'] is submitter_alive
+    if submitter_alive:
+        monkeypatch.setattr(guard,'process_identity',lambda pid:None)
+        monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:None)
+        assert guard.cleanup(tmp_path,'CPU fake submitter now closed')['confirmed_stopped']
+    terminal=guard.get(tmp_path/'create-terminal.json')
+    assert terminal['cid']==row['id'] and terminal['reconciled'] is True
+
+
+def test_guard_frontend_cancel_between_authority_and_intent_cannot_confirm_then_spawn_cpu_fake(tmp_path,monkeypatch):
+    import threading
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    intent,_=_owned_container_fixture(tmp_path,monkeypatch)
+    token=tmp_path/'token'; token.write_text('CPU-fake-secret'); token.chmod(0o600)
+    binary=tmp_path/'frontend'; binary.write_bytes(b'CPU fake')
+    intent.update(rank=0,api_token_file=str(token),frontend_env={},frontend=str(binary),
+        frontend_sha256=guard.sha(binary),frontend_runtime={'files':[_desc(binary)],'argv':[str(binary)]})
+    guard.put(tmp_path/'intent.json',intent)
+    guard.put(tmp_path/'lease.json',{'boot_id':'boot-a','received_at':guard.boottime()})
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:None)
+    monkeypatch.setattr(guard,'run',lambda *a,**k:pytest.fail('CPU fake must not invoke Docker'))
+    reached=threading.Event(); resume=threading.Event(); stopped=threading.Event()
+    original=guard.authority; count=0
+    def authority(*args,**kwargs):
+        nonlocal count
+        result=original(*args,**kwargs); count+=1
+        if count==2:
+            reached.set(); assert resume.wait(2)
+        return result
+    monkeypatch.setattr(guard,'authority',authority)
+    identity={'pid':333,'exe_sha256':guard.sha(binary),'start_ticks':7,'boot_id':'boot-a'}
+    live={}; launches=[]; failures=[]; reports=[]
+    monkeypatch.setattr(guard,'process_identity',lambda pid:live.get(pid))
+    def spawn(argv,**kwargs):
+        assert stopped.wait(2)
+        assert reports and not reports[0]['confirmed_stopped']
+        assert reports[0]['frontend_pending']
+        launches.append(argv); live[333]=identity
+        return type('Child',(),{'pid':333})()
+    monkeypatch.setattr(guard.subprocess,'Popen',spawn)
+    monkeypatch.setattr(guard,'signal_owned',lambda identity,sig:live.pop(identity['pid'],None))
+    def launch():
+        try: guard.start_frontend(tmp_path,intent)
+        except Exception as exc: failures.append(exc)
+    def stop():
+        try: reports.append(guard.cleanup(tmp_path,'CPU fake interleaved cancel'))
+        finally: stopped.set()
+    launcher=threading.Thread(target=launch); launcher.start(); assert reached.wait(2)
+    stopper=threading.Thread(target=stop); stopper.start()
+    try:
+        assert not stopped.wait(.08),'cleanup must serialize with authority and intent publication'
+    finally:
+        resume.set(); launcher.join(3); stopper.join(3)
+    assert not launcher.is_alive() and not stopper.is_alive()
+    assert launches and failures and isinstance(failures[0],guard.GuardError)
+    assert guard.cleanup(tmp_path,'CPU fake final reconciliation')['confirmed_stopped']
+    assert not live
+
+
+def test_prepare_seccomp_pinned_stock_policy_only_adds_three_syscalls_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    host={'state_root':str(tmp_path/'state')}
+    deploy._install_guard(host)
+    pin=deploy._seccomp_policy(host,install=True)
+    assert deploy._seccomp_policy(host,install=True)==pin
+    original=guard.get(Path(deploy.__file__).parent/'seccomp/moby-default.json')
+    derived=guard.get(pin['path'])
+    added=derived['syscalls'].pop()
+    assert added=={'names':['io_uring_setup','io_uring_enter','io_uring_register'],'action':'SCMP_ACT_ALLOW'}
+    assert derived==original and original['defaultAction']=='SCMP_ACT_ERRNO'
+    host['seccomp_policy']=pin
+    assert deploy._seccomp_policy(host)==pin
+    Path(pin['path']).write_text('{}')
+    with pytest.raises(deploy.DeployError,match='seccomp policy differs'):
+        deploy._seccomp_policy(host)
+
+
+@pytest.mark.parametrize('denied',[None,425,426,427,'timeout'])
+def test_guard_bounded_io_uring_prerequisite_cpu_fake(monkeypatch,denied):
+    import ctypes,platform
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    calls=[]; closed=[]; handlers={}
+    class FakeSyscall:
+        restype=None
+        def __call__(self,number,*args):
+            calls.append(number)
+            if denied=='timeout': handlers[signal.SIGALRM](signal.SIGALRM,None)
+            if number==denied:
+                ctypes.set_errno(1); return -1
+            return 333 if number==425 else 0
+    fake=type('Libc',(),{'syscall':FakeSyscall()})()
+    monkeypatch.setattr(ctypes,'CDLL',lambda *a,**k:fake)
+    monkeypatch.setattr(platform,'machine',lambda:'aarch64')
+    monkeypatch.setattr(os,'open',lambda *a,**k:444)
+    monkeypatch.setattr(os,'close',closed.append)
+    timers=[]
+    monkeypatch.setattr(signal,'setitimer',lambda *a:timers.append(a))
+    monkeypatch.setattr(signal,'signal',lambda sig,handler:handlers.update({sig:handler}))
+    monkeypatch.setattr(signal,'getsignal',lambda *a:None)
+    if denied:
+        with pytest.raises(guard.GuardError,match='io_uring prerequisite'):
+            guard.io_uring_probe()
+    else:
+        proof=guard.io_uring_probe()
+        assert proof['setup']==proof['enter']==proof['register']==proof['unregister']==0
+        assert calls==[425,427,426,427]
+    assert 444 in closed or denied in (425,'timeout')
+    assert (333 in closed)==(denied not in (425,'timeout'))
+    assert timers[0]==(signal.ITIMER_REAL,5) and timers[-1]==(signal.ITIMER_REAL,0)
+
+
+def test_generation_entry_io_uring_failure_prevents_native_exec_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    guard.put(tmp_path/'intent.json',{'verify_files':[],'native_argv':['CPU-fake-native'],'native_env':{}})
+    monkeypatch.setattr(guard,'authority',lambda *a,**k:None)
+    monkeypatch.setattr(guard,'io_uring_probe',lambda:(_ for _ in ()).throw(guard.GuardError('CPU fake EPERM')))
+    monkeypatch.setattr(os,'execve',lambda *a:pytest.fail('model must not launch after prerequisite failure'))
+    with pytest.raises(guard.GuardError,match='EPERM'): guard.entry(tmp_path)
+
+
+def test_generation_initialize_pins_seccomp_in_create_and_actual_inspection_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    host={'rank':1,'state_root':str(tmp_path/'state'),'artifact_root':'/CPU-fake-build',
+        'native':'/CPU-fake-build/serve','frontend':'/CPU-fake-build/frontend','stage':'/CPU-fake-stage',
+        'local_address':'10.0.0.2','peer_address':'10.0.0.1','peer_key_file':'/CPU-fake-peer',
+        'network_env':{},'tokenizer':'/CPU-fake-tokenizer','acceptance':{'documents':{}},
+        'image_id':'sha256:'+'b'*64,'boot_id':'boot-a','container_python':'/usr/bin/python3',
+        'python':'/usr/bin/python3','links':['CPU-fake-link'],
+        'driver':{'bytes':1,'sha256':'d'*64},'runtime_driver':{'path':'/lib/libcuda.so.1','bytes':1,'sha256':'d'*64}}
+    host['guard_program']=deploy._install_guard(host); host['guard_sha256']=guard.sha(host['guard_program'])
+    host['seccomp_policy']=deploy._seccomp_policy(host,install=True)
+    artifacts=[{'name':name,'path':path,'bytes':1,'sha256':'e'*64} for name,path in
+               [('mirage_deepseek_v41_serve','serve'),('mirage-model-server','frontend')]]
+    local={'artifacts':artifacts,'aot':{'cubins':[]},'runtime_libraries':{'libraries':{}}}
+    release={'build_id':'f'*64,'identity':{'hosts':[{},local]}}
+    manifest={'target':{'release_build_id':'f'*64},'generation_id':'a'*64,'connection_id':'c'*64,
+        'resident_states':4,'active_limit':4,'tp_port':19000,'bounds':{'activation_seconds':30,
+        'ready_seconds':30,'request_seconds':10,'qualification_seconds':60}}
+    captured=[]
+    monkeypatch.setattr(guard,'initialize',lambda state,spec:(captured.append(spec) or {'CPU fake':True}))
+    deploy._initialize_local({'host':host,'manifest':manifest,'release':release,'controller_id':'c'*64,'lease_key':'0'*64})
+    intent=captured[0]['intent']; argv=intent['create_argv']
+    assert argv[argv.index('--security-opt')+1]=='no-new-privileges'
+    assert 'seccomp='+host['seccomp_policy']['path'] in argv
+    assert '--privileged' not in argv and 'seccomp=unconfined' not in argv
+    assert host['seccomp_policy'] in intent['verify_files']
+    security=intent['container_security']
+    assert security['readonly'] and security['cap_drop']==['ALL']
+    assert security['security_opt'][1]=='seccomp='+Path(host['seccomp_policy']['path']).read_text().strip()
+    row={'id':'9'*64,'image':intent['image'],'name':'/'+intent['name'],'labels':intent['labels'],
+         'path':intent['entrypoint'],'args':intent['container_args'],'network':'host','restart':'no',
+         'mounts':[{'Source':r['source'],'Destination':r['target'],'RW':False} for r in intent['mounts']],**security}
+    monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    guard.check_container(row,intent)
+    row['security_opt']=['no-new-privileges']
+    with pytest.raises(guard.GuardError,match='security ownership'): guard.check_container(row,intent)
+
+
+def test_guard_expired_authority_inside_launch_lock_cancels_without_relocking_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    guard.put(tmp_path/'lease.json',{'boot_id':'boot-a','received_at':0})
+    monkeypatch.setattr(guard,'boottime',lambda:31)
+    monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    with guard.locked(tmp_path):
+        with pytest.raises(guard.GuardError,match='lease expired'):
+            guard.authority(tmp_path,lock_held=True)
+    assert guard.get(tmp_path/'cancel.json')['reason']=='lease_expired'

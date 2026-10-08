@@ -351,8 +351,12 @@ def _shape(manifest):
             'python','container_python','source_root','state_root','native','frontend','image_id',
             'driver','driver_version','container_runtime','container_runtime_version','runtime_driver',
             'runtime_driver_libraries','local_address','peer_address','links','network_env','tokenizer',
-            'peer_key_file','server_addr','api_token_file','acceptance','boot_id','guard_program','guard_sha256'}
+            'peer_key_file','server_addr','api_token_file','acceptance','boot_id','guard_program','guard_sha256','seccomp_policy'}
         require(set(host) <= allowed_host, 'undeclared host configuration/secret material rejected')
+        policy = host['seccomp_policy']; data = _seccomp_bytes()
+        require(set(policy) == {'path','bytes','sha256'} and policy['bytes'] == len(data) and
+                policy['sha256'] == hashlib.sha256(data).hexdigest(), 'generation seccomp identity differs')
+        absolute(policy['path'],check_links=False)
         require(all(isinstance(value,str) and '\x00' not in value and '\n' not in value and '/stubs/' not in value
                     for value in host['network_env'].values()), 'runtime environment value invalid')
         for key in ('stage','native','frontend','artifact_root','state_root','python','source_root','tokenizer','peer_key_file'):
@@ -590,6 +594,33 @@ def _install_guard(host):
     return str(target)
 
 
+def _seccomp_bytes():
+    # Unmodified official Moby policy, pinned independently of runtime paths.
+    source = Path(__file__).parent/'seccomp/moby-default.json'
+    require(guard.sha(source) == '6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6',
+            'official seccomp base differs')
+    policy = guard.get(source)
+    added = ['io_uring_setup','io_uring_enter','io_uring_register']
+    require(not any(set(row['names']) & set(added) for row in policy['syscalls']),
+            'official seccomp base already declares io_uring')
+    policy['syscalls'].append({'names':added,'action':'SCMP_ACT_ALLOW'})
+    return (json.dumps(policy,sort_keys=True,separators=(',',':'))+'\n').encode()
+
+
+def _seccomp_policy(host, *, install=False):
+    data = _seccomp_bytes()
+    expected = {'path':str(Path(host['state_root'])/('seccomp-'+hashlib.sha256(data).hexdigest()+'.json')),
+                'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+    path = Path(expected['path'])
+    guard.protect_directory(path.parent)
+    if install and not path.exists():
+        publish_json(path,json.loads(data))
+    require(descriptor(path) == expected, 'installed seccomp policy differs')
+    if not install:
+        require(host['seccomp_policy'] == expected, 'generation seccomp policy differs')
+    return expected
+
+
 def _frontend_runtime(host, assigned, *, install=False, check=False):
     """Derive a host frontend runtime solely from the retained build closure."""
     if host['rank'] != 0:
@@ -604,8 +635,9 @@ def _frontend_runtime(host, assigned, *, install=False, check=False):
     rows = next(row['resolved'] for row in closure['binaries'] if row['name'] == 'mirage-model-server')
     directory = Path(host['state_root'])/('frontend-runtime-'+closure_pin['sha256'])
     if install:
-        guard.protect_directory(Path(host['state_root']),create=True)
-        guard.protect_directory(directory,create=True)
+        for path in (Path(host['state_root']),directory):
+            if not path.exists(): guard.protect_directory(path,create=True)
+            guard.protect_directory(path)
     else:
         guard.protect_directory(directory)
     files = []
@@ -657,6 +689,7 @@ def _observe_local(payload):
         require(host[field] == str(Path(host['artifact_root'])/item['path']), 'runtime executable path differs')
     require(guard.sha(guard.regular(host['guard_program'])) == host['guard_sha256'] == guard.sha(guard.__file__),
             'installed public owner bytes differ')
+    _seccomp_policy(host)
     _frontend_runtime(host,assigned,check=True)
     package = release['identity']['packages'][host['rank']]
     config = dict(host['finalization'],source_stage=host['stage'],stage=host['stage'],reuse_same_path=True,
@@ -711,6 +744,8 @@ def _initialize_local(payload):
     state = Path(host['state_root'])/manifest['generation_id']
     require(guard.sha(guard.regular(host['guard_program'])) == host['guard_sha256'], 'standalone owner bytes differ')
     argv,env,frontend = runtime_commands(manifest,host,state)
+    policy = _seccomp_policy(host)
+    security_options = ['no-new-privileges','seccomp='+Path(policy['path']).read_text().strip()]
     release = payload['release']
     require(release['build_id'] == manifest['target']['release_build_id'], 'release join differs')
     assigned = release['identity']['hosts'][host['rank']]
@@ -736,7 +771,7 @@ def _initialize_local(payload):
     target_bytes = (json.dumps(manifest['target'],sort_keys=True,separators=(',',':'))+'\n').encode()
     target_file = {'path':str(state/'target.json'),'bytes':len(target_bytes),
                    'sha256':hashlib.sha256(target_bytes).hexdigest()}
-    files.append(target_file)
+    files.extend((target_file,policy))
     mounts = [dict(source=host['stage'],target=host['stage'],readonly=True),
               dict(source=host['artifact_root'],target=host['artifact_root'],readonly=True),
               dict(source=host['state_root'],target=host['state_root'],readonly=True),
@@ -751,8 +786,9 @@ def _initialize_local(payload):
                   'mirage.release':release['build_id'],'mirage.boot':host['boot_id']},
         'mounts':mounts,'entrypoint':host['container_python'],
         'container_security':{'readonly':True,'user':str(os.getuid())+':'+str(os.getgid()),
-          'cap_drop':['ALL'],'security_opt':['no-new-privileges'],
+          'cap_drop':['ALL'],'security_opt':security_options,
           'devices':[{'Driver':'','Count':-1,'DeviceIDs':None,'Capabilities':[['gpu']],'Options':{}}]},
+        'seccomp_policy':policy,
         'container_args':[host['guard_program'],'entry','--state-dir',str(state)],
         'native_argv':argv,'native_env':env,'native_sha256':native['sha256'],
         'frontend_sha256':frontend_artifact['sha256'],'target_file_sha256':target_file['sha256'],
@@ -761,7 +797,7 @@ def _initialize_local(payload):
         'links':host['links'],'qualification_deadline':guard.boottime()+manifest['bounds']['qualification_seconds']}
     create = ['docker','create','--pull','never','--name',name,'--network','host','--gpus','all',
               '--read-only','--user',str(os.getuid())+':'+str(os.getgid()),'--cap-drop','ALL',
-              '--security-opt','no-new-privileges','--restart','no','--log-driver','none',
+              '--security-opt','no-new-privileges','--security-opt','seccomp='+policy['path'],'--restart','no','--log-driver','none',
               '--ipc','private','--interactive','--entrypoint',intent['entrypoint']]
     for key,value in intent['labels'].items(): create += ['--label',key+'='+value]
     for row in mounts:
@@ -832,7 +868,8 @@ def prepare_generation(draft: dict, state_dir: Path, output: Path) -> dict:
              common=release['identity']['common'],expected_package=release['identity']['packages'][host['rank']])
         observed = ADAPTER.prepare(host,config)
         host.update(acceptance=observed['acceptance'],boot_id=observed['boot_id'],
-                    guard_program=observed['guard_program'],guard_sha256=observed['guard_sha256'])
+                    guard_program=observed['guard_program'],guard_sha256=observed['guard_sha256'],
+                    seccomp_policy=observed['seccomp_policy'])
     base = dict(manifest['target'])
     base.update(package_sha256=[h['acceptance']['documents']['model/model.index.json']['sha256'] for h in manifest['hosts']],
                 activation_sha256=[h['acceptance']['documents']['activation.json']['sha256'] for h in manifest['hosts']])
@@ -1055,7 +1092,8 @@ def main():
             owner = _install_guard(host)
             local, _ = build._pair_host(host['build_host'])
             _frontend_runtime(host,local,install=True)
-            result = {'acceptance':acceptance,'boot_id':guard.boot(),'guard_program':owner,'guard_sha256':guard.sha(owner)}
+            policy = _seccomp_policy(host,install=True)
+            result = {'acceptance':acceptance,'boot_id':guard.boot(),'guard_program':owner,'guard_sha256':guard.sha(owner),'seccomp_policy':policy}
         elif args.operation == 'observe': result = _observe_local(payload)
         elif args.operation == 'initialize': result = _initialize_local(payload)
         elif args.operation == 'health': result = _http_local(payload)

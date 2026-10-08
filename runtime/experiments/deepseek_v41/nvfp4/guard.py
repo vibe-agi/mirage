@@ -212,12 +212,15 @@ def accept_lease(state, packet, secret, *, now=None, boot_id=None):
         return old
 
 
-def authority(state):
+def authority(state, *, lock_held=False):
     if (Path(state)/'cancel.json').exists():
         raise GuardError('terminal cancellation')
     lease = get(Path(state)/'lease.json')
     if lease['boot_id'] != boot() or boottime() - lease['received_at'] >= LEASE_SECONDS:
-        cancel(state, 'lease_expired')
+        if lock_held:
+            _cancel_unlocked(state,'lease_expired',boottime(),boot())
+        else:
+            cancel(state, 'lease_expired')
         raise GuardError('lease expired')
     return lease
 
@@ -335,9 +338,22 @@ def cleanup(state, reason, *, remaining_seconds=None):
             result = run(['docker', 'rm', '--force', row['id']], seconds=20, deadline=deadline)
             report['remove_exit'] = result.returncode
             row = inspect_container(row['id'], deadline=deadline)
+            if row is None and result.returncode == 0:
+                put(state/'create-removal.json',{'cid':report['cid'],'removed':True,
+                    'absence_verified':True,'boot_id':boot(),'at':boottime()})
         pending = (state/'create-intent.json').exists() and not (state/'create-terminal.json').exists()
-        # A lost create response remains pending until its original submitter is
-        # absent and a daemon response proves the intent name cannot still appear.
+        # Absence alone never closes an uncertain create. Require positive exact
+        # CID recovery/removal plus the original submitter's proven disappearance.
+        if pending and row is None and (state/'create-removal.json').exists():
+            removal = get(state/'create-removal.json')
+            submitted = get(state/'create-intent.json').get('process')
+            original = get(state/'container.json')
+            if (submitted and process_identity(submitted['pid']) != submitted and
+                    removal['cid'] == original['cid'] and removal['removed'] and
+                    removal['absence_verified'] and removal['boot_id'] == boot()):
+                put(state/'create-terminal.json',{'cid':original['cid'],'reconciled':True,
+                    'submitter_closed':True,'at':boottime()})
+                pending = False
         report['pending_launch'] = pending
         frontend_pending = ((state/'frontend-intent.json').exists() and not frontend.exists() and
                             not (state/'frontend-terminal.json').exists())
@@ -350,6 +366,49 @@ def cleanup(state, reason, *, remaining_seconds=None):
     return report
 
 
+def io_uring_probe():
+    """Bounded prerequisite in the actual container, before native/model exec.
+
+    No mapped ring, submission, model file, GPU call or persistent allocation.
+    Linux AArch64 syscall ABI; the only registered file is /dev/null.
+    """
+    import ctypes
+    import platform
+    if sys.platform != 'linux' or platform.machine() != 'aarch64':
+        raise GuardError('io_uring prerequisite requires Linux AArch64')
+    libc = ctypes.CDLL(None,use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    ring = harmless = None
+    previous = signal.getsignal(signal.SIGALRM)
+    def timeout(signum, frame):
+        raise GuardError('io_uring prerequisite five-second deadline')
+    signal.signal(signal.SIGALRM,timeout)
+    signal.setitimer(signal.ITIMER_REAL,5)
+    def invoke(number,*args):
+        result = libc.syscall(number,*args)
+        if result < 0:
+            raise GuardError('io_uring prerequisite syscall '+str(number)+' errno '+str(ctypes.get_errno()))
+        return result
+    try:
+        parameters = ctypes.create_string_buffer(120)
+        ring = invoke(425,ctypes.c_uint(2),ctypes.byref(parameters))
+        harmless = os.open('/dev/null',os.O_RDONLY|os.O_CLOEXEC)
+        files = (ctypes.c_int*1)(harmless)
+        registered = invoke(427,ctypes.c_int(ring),ctypes.c_uint(2),ctypes.byref(files),ctypes.c_uint(1))
+        entered = invoke(426,ctypes.c_int(ring),ctypes.c_uint(0),ctypes.c_uint(0),ctypes.c_uint(0),
+                         ctypes.c_void_p(),ctypes.c_size_t(0))
+        unregistered = invoke(427,ctypes.c_int(ring),ctypes.c_uint(3),ctypes.c_void_p(),ctypes.c_uint(0))
+        if any(value != 0 for value in (registered,entered,unregistered)):
+            raise GuardError('io_uring prerequisite unexpected result')
+        return {'schema_version':1,'kind':'mirage.v41.nvfp4.io-uring-prerequisite',
+                'setup':0,'register':registered,'enter':entered,'unregister':unregistered,'entries':2}
+    finally:
+        if harmless is not None: os.close(harmless)
+        if ring is not None: os.close(ring)
+        signal.setitimer(signal.ITIMER_REAL,0)
+        signal.signal(signal.SIGALRM,previous)
+
+
 def entry(state):
     """Runs inside container after any daemon delay, immediately before native."""
     state = protect_directory(state)
@@ -359,6 +418,8 @@ def entry(state):
         path = regular(item['path'])
         if path.stat().st_size != item['bytes'] or sha(path) != item['sha256']:
             raise GuardError('entry artifact differs')
+    authority(state)
+    io_uring_probe()
     authority(state)
     os.execve(intent['native_argv'][0], intent['native_argv'], intent['native_env'])
 
@@ -396,7 +457,7 @@ def runner(state):
         if reason: raise GuardError(reason)
         put(state/'telemetry.json',baseline)
         with locked(state, deadline=boottime()+5):
-            authority(state)
+            authority(state,lock_held=True)
             put(state/'create-intent.json', {'process': process_identity(os.getpid()), 'at':boottime()})
         created = run(intent['create_argv'], seconds=15)
         if created.returncode:
@@ -573,8 +634,12 @@ def start_frontend(state, intent):
             raise GuardError('frontend runtime bytes differ')
     if sha(regular(intent['frontend'])) != intent['frontend_sha256']:
         raise GuardError('frontend executable bytes differ')
-    authority(state)
-    put(state/'frontend-intent.json',{'argv':runtime['argv']})
+    # Cancellation cannot report absence between this final check and intent.
+    # After publication, any slow spawn/capture remains pending until resolved.
+    with locked(state,deadline=boottime()+1):
+        authority(state,lock_held=True)
+        put(state/'frontend-intent.json',{'argv':runtime['argv'],
+                                         'process':process_identity(os.getpid())})
     # Keep credentials out of exception strings, command line and receipts.
     log = os.open(state/'frontend.log',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
     try:
@@ -591,6 +656,9 @@ def start_frontend(state, intent):
             pass
         raise GuardError('frontend exited before identity capture')
     put(state/'frontend.json',identity)
+    if (state/'cancel.json').exists():
+        signal_owned(identity,signal.SIGKILL)
+        raise GuardError('frontend captured after terminal cancellation')
     return child
 
 
@@ -654,11 +722,14 @@ def observe_status(state):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('runner','cleanup','entry','attach','renew','launch','status','init','sample'))
-    parser.add_argument('--state-dir', required=True, type=Path)
+    parser.add_argument('command', choices=('runner','cleanup','entry','attach','renew','launch','status','init','sample','io-probe'))
+    parser.add_argument('--state-dir', type=Path)
     parser.add_argument('--remaining', type=float)
     parser.add_argument('--controller-id')
     args = parser.parse_args()
+    if args.command == 'io-probe':
+        print(json.dumps(io_uring_probe())); return
+    if args.state_dir is None: parser.error('--state-dir is required for ownership commands')
     state = args.state_dir
     if args.command == 'init':
         print(json.dumps(initialize(state,json.load(sys.stdin)))); return

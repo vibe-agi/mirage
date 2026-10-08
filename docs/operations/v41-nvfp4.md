@@ -708,3 +708,29 @@ uses that loader explicitly. The original frontend process identity therefore
 pins the loader executable; the live mapping gate separately requires the
 assigned frontend binary and only pinned runtime-library bytes. The host's
 system loader/libc are not admitted as substitutes. No native rebuild is needed.
+
+The generation host record also contains a `seccomp_policy` file descriptor
+(`path`, `bytes`, full file `sha256`), populated by preparation. Its protected
+file derives from the pinned official [Moby default policy](../../runtime/experiments/deepseek_v41/nvfp4/seccomp/README.md)
+by adding only `io_uring_setup`, `io_uring_enter` and `io_uring_register`. Docker
+create selects that file explicitly; exact ownership inspection verifies its
+compact JSON content alongside nonroot, read-only, cap-drop and
+no-new-privileges settings. Changes to the file fail admission. This is a
+per-container policy; no privileged/unconfined container or daemon/host policy
+change is needed.
+
+Before native/model exec, the standalone entry runs a five-second io_uring
+prerequisite: create a two-entry ring, register `/dev/null`, enter with no work,
+unregister and close both descriptors. A denied/failed syscall prevents model
+launch. Operators can run the same `python3 <installed-guard> io-probe` as the
+command in a separately owned, bounded prerequisite container using the exact
+image, nonroot identity, derived seccomp, read-only and cap-drop settings; retain
+its stdout/exit and exact-CID cleanup evidence. This source change does not claim
+that actual probe has passed on either host.
+
+Frontend authority and durable launch-intent publication now share the
+cancellation lock. Delayed spawn/capture remains pending, and a child captured
+after cancellation is immediately signaled by its original identity. A lost
+Docker-create response can close only after positive owned full-CID recovery,
+successful exact removal/verified absence, and disappearance of the original
+submitter identity. Absence alone still leaves that create unconfirmed.
