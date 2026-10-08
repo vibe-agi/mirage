@@ -1084,3 +1084,24 @@ async fn actual_cpp_joint_http_health_and_concurrent_requests() {
     assert!(health["resident"]["joint"]["calls"].as_u64().unwrap() > 0);
     child.shutdown().await.unwrap();
 }
+
+// Actual C++ CPU arithmetic child -> Rust readiness -> router health serialization.
+#[tokio::test]
+async fn nvfp4_schema2_health_provenance() {
+    for schema in [1, 2] {
+        let child = cpp_with_target_schema(schema).await;
+        let engine = resident(child.clone(), 4, ResidentConfig::default());
+        let app = router(service(engine, config()));
+        let reply = app.oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let health: Value = serde_json::from_str(&body(reply).await).unwrap();
+        let p = &health["provenance"];
+        assert_eq!(p["schema_version"], schema);
+        assert_eq!(p.as_object().unwrap().len(), if schema == 1 { 16 } else { 17 });
+        assert_eq!(p["build_id"], "c".repeat(64));
+        if schema == 2 { assert_eq!(p["release_build_id"], "f".repeat(64)); }
+        else { assert!(!p.as_object().unwrap().contains_key("release_build_id")); }
+        println!("CPU arithmetic health schema{schema} provenance {p}");
+        child.shutdown().await.unwrap();
+    }
+}

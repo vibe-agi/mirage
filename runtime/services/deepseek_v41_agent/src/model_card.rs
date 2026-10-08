@@ -368,6 +368,7 @@ mod tests {
         assert_eq!(DEEPSEEK_V41_NVFP4.context_window, 1_048_576);
         assert!(by_frontend("deepseek-v4.1-nvfp4").is_some());
         let expected = TargetProvenance {
+            release_build_id: None,
             schema_version: 1, kind: "mirage.v41.target".into(),
             model_id: DEEPSEEK_V41_NVFP4.backend_model.into(),
             source_revision: "source".into(), overlay_sha256: "overlay".into(),
@@ -384,5 +385,12 @@ mod tests {
         let mut ready = missing;
         ready.provenance = Some(expected.clone());
         assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_ok());
+        let mut release = expected.clone();
+        release.schema_version = 2;
+        release.release_build_id = Some("a".repeat(64));
+        ready.provenance = Some(release.clone());
+        assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&release)).is_ok());
+        ready.provenance.as_mut().unwrap().release_build_id = Some("b".repeat(64));
+        assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&release)).is_err());
     }
 }

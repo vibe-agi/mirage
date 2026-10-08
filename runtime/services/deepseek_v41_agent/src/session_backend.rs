@@ -1083,4 +1083,16 @@ mod tests {
         assert!(parse_ready(&base.replacen("\"max_positions\":8", "\"max_positions\":8,\"extra\":1", 1)).is_err());
         assert!(parse_ready(&base.replacen("\"served_model\":\"deepseek-v4.1-flash\"", "\"served_model\":\"deepseek-v4.1-flash\",\"extra\":1", 1)).is_err());
     }
+    #[test]
+    fn nvfp4_readiness_exact_provenance_schema() {
+        use crate::engine::nvfp4_test_support::{schema1, schema2, invalid};
+        let wrap = |p: &str| format!(r#"{{"event":"backend_ready","schema_version":2,"model":"cpu","vocab_size":1024,"slots":[{{"max_positions":8}}],"rollback":"exact","prefill_chunk":1,"provenance":{p}}}"#);
+        for value in [schema1(), schema2()] {
+            let wire = wrap(&value.to_string());
+            let parsed = parse_ready(&wire).unwrap();
+            assert_eq!(serde_json::to_value(parsed.provenance.unwrap()).unwrap(), value);
+        }
+        for p in invalid() { let wire = wrap(&p); assert!(parse_ready(&wire).is_err(), "{wire}"); }
+    }
+
 }

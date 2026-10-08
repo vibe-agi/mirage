@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "kind": "mirage.v41.target",
+  "model_id": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+  "source_revision": "3431dde3247c13b5957f682b1e3c6fcae2566079",
+  "kernel_id": "deepseek_v41.nvfp4_routed_expert.v1",
+  "target_sm": "sm_121",
+  "code_arch": "sm_121a",
+  "overlay_sha256": "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5",
+  "quantization_id": "nvfp4-e2m1-e4m3-group16-w4a4-v1",
+  "package_sha256": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  ],
+  "build_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "activation_sha256": [
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  ],
+  "block_bytes": 19910656,
+  "workspace_bytes_per_token": 11149568,
+  "layout_sha256": "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510",
+  "served_model": "deepseek-v4.1-flash"
+}

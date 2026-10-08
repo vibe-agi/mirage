@@ -93,10 +93,15 @@ fn read_nvfp4_manifest(path: &str) -> Result<TargetProvenance, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read NVFP4 target manifest: {e}"))?;
     let value = parse_unique_json(&bytes)?;
     let object = value.as_object().ok_or("NVFP4 target manifest must be an object")?;
-    if object.len() != 16 { return Err("NVFP4 target manifest field set differs".into()); }
+    let exact = match object.get("schema_version").and_then(Value::as_u64) {
+        Some(1) => object.len() == 16 && !object.contains_key("release_build_id"),
+        Some(2) => object.len() == 17 && object.contains_key("release_build_id"),
+        _ => false,
+    };
+    if !exact { return Err("NVFP4 target manifest field set differs".into()); }
     let p: TargetProvenance = serde_json::from_value(value).map_err(|e| format!("invalid NVFP4 target manifest: {e}"))?;
     let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    if p.schema_version != 1 || p.kind != "mirage.v41.target" ||
+    if p.kind != "mirage.v41.target" ||
        p.model_id != "nvidia/DeepSeek-V4.1-Flash-NVFP4" ||
        p.source_revision != "3431dde3247c13b5957f682b1e3c6fcae2566079" ||
        p.kernel_id != "deepseek_v41.nvfp4_routed_expert.v1" || p.target_sm != "sm_121" ||
@@ -512,5 +517,56 @@ mod tests {
             }
         });
         std::process::exit(if result.is_err() { 17 } else { 0 });
+    }
+}
+
+#[cfg(test)]
+mod target_manifest_tests {
+    use super::*;
+    fn fixture(schema: u32) -> Value {
+        let mut p: Value = serde_json::from_str(include_str!("../../../experiments/deepseek_v41/serve/tests/fixtures/target-schema1.json")).unwrap();
+        p["schema_version"] = schema.into();
+        if schema == 2 { p["release_build_id"] = "f".repeat(64).into(); }
+        p
+    }
+    fn read(text: &str) -> Result<TargetProvenance, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!("mirage-target-{}-{}.json", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::write(&path, text).unwrap();
+        let result = read_nvfp4_manifest(path.to_str().unwrap());
+        std::fs::remove_file(path).unwrap(); result
+    }
+    #[test]
+    fn target_manifest_schema_valid_compatibility() {
+        for schema in [1, 2] {
+            let value = fixture(schema); let p = read(&value.to_string()).unwrap();
+            assert_eq!(p.schema_version, schema);
+            assert_eq!(p.build_id, "c".repeat(64));
+            assert_eq!(serde_json::to_value(p).unwrap(), value);
+        }
+    }
+    #[test]
+    fn target_manifest_schema_release_presence_and_digest() {
+        for release in [serde_json::json!(null), serde_json::json!(""), serde_json::json!(1), serde_json::json!("A".repeat(64)), serde_json::json!("z".repeat(64)), serde_json::json!("a".repeat(63)), serde_json::json!("a".repeat(65))] {
+            for schema in [1, 2] { let mut p = fixture(schema); p["release_build_id"] = release.clone(); assert!(read(&p.to_string()).is_err()); }
+        }
+        let mut p = fixture(2); p.as_object_mut().unwrap().remove("release_build_id"); assert!(read(&p.to_string()).is_err());
+        let mut p = fixture(1); p["release_build_id"] = "f".repeat(64).into(); assert!(read(&p.to_string()).is_err());
+    }
+    #[test]
+    fn target_manifest_schema_closed_fields_and_pins() {
+        for schema in [1, 2] {
+            let base = fixture(schema);
+            for key in base.as_object().unwrap().keys() { let mut p = base.clone(); p.as_object_mut().unwrap().remove(key); assert!(read(&p.to_string()).is_err()); }
+            let mut p = base.clone(); p["extra"] = 1.into(); assert!(read(&p.to_string()).is_err());
+            for schema in [0, 3] { let mut p = base.clone(); p["schema_version"] = schema.into(); assert!(read(&p.to_string()).is_err()); }
+            let text = base.to_string(); assert!(read(&format!("{{\"schema_version\":1,{}", &text[1..])).is_err());
+            assert!(read(&format!("{base} {{}}")).is_err());
+            for key in ["source_revision", "overlay_sha256", "layout_sha256", "kernel_id", "quantization_id", "model_id", "target_sm", "code_arch", "served_model", "build_id"] {
+                let mut p = base.clone(); p[key] = "wrong".into(); assert!(read(&p.to_string()).is_err());
+            }
+            for key in ["block_bytes", "workspace_bytes_per_token"] { let mut p = base.clone(); p[key] = 1.into(); assert!(read(&p.to_string()).is_err()); }
+        }
     }
 }

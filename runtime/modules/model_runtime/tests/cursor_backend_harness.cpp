@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "cursor_backend_service.hpp"
+#include "target_manifest.hpp"
 
 namespace s = mirage::model_service;
 namespace {
@@ -86,12 +87,13 @@ class CpuJoint final : public s::JointExecutor {
 int main(int argc, char** argv) {
   try {
     std::size_t count = 2, joint_rows = 0;
-    std::string stats_file;
+    std::string stats_file, target_fixture;
     bool bad_last = false;
     for (int i = 1; i < argc; ++i) {
       const std::string_view arg(argv[i]);
       if (arg == "--bad-last-row") { bad_last = true; continue; }
       if (++i == argc) throw std::runtime_error("missing CPU fixture argument");
+      if (arg == "--target-fixture") { target_fixture = argv[i]; continue; }
       if (arg == "--stats-file") { stats_file = argv[i]; continue; }
       const std::string_view value(argv[i]);
       if (value.size() != 1 || value[0] < '0' || value[0] > '8') throw std::runtime_error("invalid CPU fixture count");
@@ -113,6 +115,15 @@ int main(int argc, char** argv) {
     s::SessionEngine engine(slots, 1024);
     s::SessionBackendInfo info{"cursor-cpu-fixture", 1024,
                              std::vector<std::uint64_t>(count,1048576), true, 256};
+    if (!target_fixture.empty()) {
+      // CPU arithmetic child coverage only: no executable-byte authentication.
+      const auto p = mirage::experiments::deepseek_v41::serve::read_target_manifest(target_fixture);
+      info.provenance = s::SessionBackendInfo::Provenance{
+          p.schema_version, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id,
+          p.target_sm, p.code_arch, p.overlay_sha256, p.quantization_id, p.build_id,
+          p.layout_sha256, p.served_model, p.package_sha256, p.activation_sha256,
+          p.block_bytes, p.workspace_bytes_per_token, p.release_build_id};
+    }
     struct Stats {
       CpuJoint& executor;
       const std::string& path;

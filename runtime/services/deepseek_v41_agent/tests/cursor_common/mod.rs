@@ -45,6 +45,17 @@ pub async fn cpp_with_args(args: &[String]) -> Arc<CursorStdioBackend> {
         .expect("actual C++ child handshake"),
     )
 }
+pub async fn cpp_with_target_schema(schema: u32) -> Arc<CursorStdioBackend> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut p: serde_json::Value = serde_json::from_str(include_str!("../../../../experiments/deepseek_v41/serve/tests/fixtures/target-schema1.json")).unwrap();
+    p["schema_version"] = schema.into();
+    if schema == 2 { p["release_build_id"] = "f".repeat(64).into(); }
+    let path = std::env::temp_dir().join(format!("mirage-cpu-target-{}-{}.json", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&path, p.to_string()).unwrap();
+    let child = cpp_with_args(&["--target-fixture".into(), path.to_str().unwrap().into()]).await;
+    std::fs::remove_file(path).unwrap(); child
+}
 pub fn resident(
     backend: Arc<dyn SessionBackend>,
     queue: usize,

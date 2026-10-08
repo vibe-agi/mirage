@@ -938,3 +938,20 @@ async fn cpp_schema4_fork_cancel_and_sampling_preserve_source() {
     ));
     child.shutdown().await.unwrap();
 }
+
+// CPU arithmetic-child readiness coverage, not real-model or byte qualification.
+#[tokio::test]
+async fn nvfp4_schema2_child_provenance() {
+    use mirage_model_server::engine::SessionBackend;
+    for schema in [1, 2] {
+        let child = cpp_with_target_schema(schema).await;
+        let p = child.info().provenance.clone().unwrap();
+        let value = serde_json::to_value(&p).unwrap();
+        assert_eq!(p.schema_version, schema);
+        assert_eq!(p.build_id, "c".repeat(64));
+        assert_eq!(value.as_object().unwrap().len(), if schema == 1 { 16 } else { 17 });
+        assert_eq!(p.release_build_id, (schema == 2).then(|| "f".repeat(64)));
+        println!("CPU arithmetic child schema{schema} provenance {value}");
+        child.shutdown().await.unwrap();
+    }
+}

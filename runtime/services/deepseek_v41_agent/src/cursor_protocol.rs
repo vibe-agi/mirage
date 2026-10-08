@@ -1059,4 +1059,16 @@ mod tests {
         assert!(parse_closed::<serde_json::Value>(nested.as_bytes()).is_err());
         assert!(parse_closed::<serde_json::Value>(&[b'{', 0xff, b'}']).is_err());
     }
+    #[test]
+    fn nvfp4_readiness_exact_provenance_schema() {
+        use crate::engine::nvfp4_test_support::{schema1, schema2, invalid};
+        let wrap = |p: &str| READY.replacen("\"capabilities\":{", &format!("\"capabilities\":{{\"provenance\":{p},"), 1);
+        for value in [schema1(), schema2()] {
+            let wire = wrap(&value.to_string());
+            let parsed = parse_ready(wire.as_bytes()).unwrap();
+            assert_eq!(serde_json::to_value(parsed.info.provenance.unwrap()).unwrap(), value);
+        }
+        for p in invalid() { let wire = wrap(&p); assert!(parse_ready(wire.as_bytes()).is_err(), "{wire}"); }
+    }
+
 }

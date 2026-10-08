@@ -651,6 +651,15 @@ void read_requests(const std::shared_ptr<Shared>& shared, std::istream& input) {
 }
 }  // namespace
 
+void SessionBackendInfo::Provenance::validate_release_identity() const {
+  const bool digest = release_build_id && release_build_id->size() == 64 &&
+      std::all_of(release_build_id->begin(), release_build_id->end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+      });
+  if (!((schema_version == 1 && !release_build_id) || (schema_version == 2 && digest)))
+    throw std::runtime_error("target provenance schema/release identity differs");
+}
+
 void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
                          std::istream& input, std::ostream& output) {
   if (info.model_id.empty() || info.model_id.size() > 256 || info.vocab_size == 0 ||
@@ -679,6 +688,7 @@ void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
                     {"fork", engine.supports_fork()}};
   if (info.provenance) {
     const auto& p = *info.provenance;
+    p.validate_release_identity();
     ready["provenance"] = Json{{"schema_version", p.schema_version}, {"kind", p.kind},
                                 {"model_id", p.model_id}, {"source_revision", p.source_revision},
                                 {"kernel_id", p.kernel_id}, {"target_sm", p.target_sm},
@@ -689,6 +699,7 @@ void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
                                 {"block_bytes", p.block_bytes},
                                 {"workspace_bytes_per_token", p.workspace_bytes_per_token},
                                 {"layout_sha256", p.layout_sha256}, {"served_model", p.served_model}};
+    if (p.release_build_id) ready["provenance"]["release_build_id"] = *p.release_build_id;
   }
   write(ready);
 

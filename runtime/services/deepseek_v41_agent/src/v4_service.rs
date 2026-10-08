@@ -1820,4 +1820,29 @@ mod admission_tests {
             service.inner.preprocess.try_enter().unwrap().try_charge(4096).unwrap();
         }
     }
+    #[tokio::test]
+    async fn nvfp4_health_preserves_exact_provenance_shape() {
+        use crate::engine::{BackendInfo, BackendRequest, BackendRun, SessionBackend, nvfp4_test_support};
+        struct ReadyOnly(BackendInfo);
+        impl SessionBackend for ReadyOnly {
+            fn info(&self) -> &BackendInfo { &self.0 }
+            fn start(&self, _: BackendRequest) -> Result<BackendRun, String> { Err("health-only fixture".into()) }
+        }
+        for target in [nvfp4_test_support::schema1(), nvfp4_test_support::schema2()] {
+            let backend = ReadyOnly(BackendInfo {
+                model: "cpu-health-fixture".into(), vocab_size: 512, slots: vec![65536],
+                rollback: crate::engine::Rollback::Exact, prefill_chunk: 1,
+                sampling: false, rollback_points: false, fork: false,
+                provenance: Some(serde_json::from_value(target.clone()).unwrap()),
+            });
+            let engine = Engine::new(Arc::new(backend), EngineConfig::default());
+            let service = V4Service::new(&DEEPSEEK_V41_FLASH, engine, Arc::new(byte_level_tokenizer()), ServiceConfig::for_card(&DEEPSEEK_V41_FLASH)).unwrap();
+            let response = router(service).oneshot(Request::get("/healthz").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let health: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(health["provenance"], target);
+        }
+    }
+
 }

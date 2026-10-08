@@ -1533,6 +1533,37 @@ void fork_starts_a_slot_from_another_slots_state() {
           "fork_from on the wire differs");
 }
 
+void nvfp4_provenance_emission() {
+  FakeSlot slot(16);
+  service::SessionEngine engine({&slot}, 1024);
+  service::SessionBackendInfo info{"cpu", 1024, {16}, true, 1};
+  service::SessionBackendInfo::Provenance p{};
+  p.kind = "mirage.v41.target";
+  for (std::uint32_t schema : {1, 2}) {
+    p.schema_version = schema;
+    p.release_build_id = schema == 2 ? std::optional<std::string>(std::string(64, 'f')) : std::nullopt;
+    info.provenance = p;
+    std::istringstream input;
+    std::ostringstream output;
+    service::serve_session_stdio(engine, info, input, output);
+    const auto ready = mirage::detail::parse_strict_json(output.str().substr(0, output.str().find('\n')));
+    const auto& wire = ready["provenance"];
+    require(wire["schema_version"] == schema && wire.size() == (schema == 1 ? 16 : 17) &&
+        wire.contains("release_build_id") == (schema == 2), "provenance shape differs");
+    if (schema == 2) require(wire["release_build_id"] == std::string(64, 'f'), "release ID differs");
+    std::cout << "nvfp4_schema" << schema << "_wire " << wire.dump() << '\n';
+  }
+  for (std::uint32_t schema : {1, 2, 3}) {
+    p.schema_version = schema;
+    p.release_build_id = schema == 1 ? std::optional<std::string>(std::string(64, 'f')) : std::nullopt;
+    info.provenance = p;
+    std::istringstream input;
+    std::ostringstream output;
+    bool refused = false;
+    try { service::serve_session_stdio(engine, info, input, output); } catch (const std::exception&) { refused = true; }
+    require(refused && output.str().empty(), "inconsistent provenance published");
+  }
+}
 int main(int argc, char** argv) {
   // `--serve-fake`: serve protocol v2 on stdio with a fake model, for the Rust
   // frontend's cross-language interop test (MIRAGE_TEST_CXX_BACKEND).
@@ -1552,6 +1583,7 @@ int main(int argc, char** argv) {
     }
   }
   try {
+    nvfp4_provenance_emission();
     cursor_budget_yields();
     cursor_interleaved_matches_isolated();
     cursor_sampled_interleaving();

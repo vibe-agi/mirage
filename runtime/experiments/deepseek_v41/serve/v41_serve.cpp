@@ -56,6 +56,7 @@
 #include "model_package_loader.hpp"
 #include "package_runtime_adapter.hpp"
 #include "strict_json.hpp"
+#include "target_manifest.hpp"
 #include "fail_stop.hpp"
 #include "loopback_collective.hpp"
 #include "memory_guard.hpp"
@@ -212,30 +213,8 @@ struct PackageFacts final {
   std::string package_sha256, activation_sha256;
   std::string model_id, source_revision, kernel_id, target_sm, quantization_id, layout_sha256, build_id;
 };
-struct TargetManifestV1 final {
-  std::string source_revision, overlay_sha256, build_id, layout_sha256;
-  std::array<std::string, 2> package_sha256{}, activation_sha256{};
-  std::string model_id, kernel_id, target_sm, code_arch, quantization_id, served_model;
-  std::uint64_t block_bytes{}, workspace_bytes_per_token{};
-};
-TargetManifestV1 read_target_manifest(const fs::path& path) {
-  std::ifstream stream(path, std::ios::binary);
-  require(static_cast<bool>(stream) && fs::is_regular_file(path), "target manifest is not a regular file");
-  const std::string payload((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-  const auto value = mirage::detail::parse_strict_json(payload);
-  require(value.is_object() && value.size() == 16 && value.at("schema_version") == 1 &&
-          value.at("kind") == "mirage.v41.target", "target manifest schema differs");
-  const auto hex = [](const std::string& s) { return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }); };
-  TargetManifestV1 result{value.at("source_revision"), value.at("overlay_sha256"), value.at("build_id"), value.at("layout_sha256"), {}, {}, value.at("model_id"), value.at("kernel_id"), value.at("target_sm"), value.at("code_arch"), value.at("quantization_id"), value.at("served_model"), value.at("block_bytes"), value.at("workspace_bytes_per_token")};
-  require(result.source_revision == "3431dde3247c13b5957f682b1e3c6fcae2566079" &&
-              result.overlay_sha256 == "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5" &&
-              hex(result.overlay_sha256) &&
-              hex(result.build_id) && hex(result.layout_sha256),
-          "target manifest source/build/hash identity differs");
-  for (const auto& [name, target] : {std::pair{"package_sha256", &result.package_sha256}, std::pair{"activation_sha256", &result.activation_sha256}}) { require(value.at(name).is_array() && value.at(name).size() == 2, "target manifest rank hash count differs"); for (std::size_t i=0;i<2;++i) { target->at(i)=value.at(name).at(i); require(hex(target->at(i)), "target manifest rank hash differs"); } }
-  require(result.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" && result.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && result.target_sm == "sm_121" && result.code_arch == "sm_121a" && result.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && result.block_bytes == 19'910'656 && result.workspace_bytes_per_token == 11'149'568 && result.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e716587a6c320753e353fffd2510" && result.served_model == "deepseek-v4.1-flash", "target manifest identity differs");
-  return result;
-}
+using prefill::TargetManifestV1;
+using prefill::read_target_manifest;
 PackageFacts package_facts(const fs::path& activation) {
   std::ifstream stream(activation, std::ios::binary);
   require(static_cast<bool>(stream), "cannot read the V4.1 Activation manifest");
@@ -1946,10 +1925,10 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       const auto& p = *rank.target_manifest;
       ready_model = p.model_id;
       provenance = service::SessionBackendInfo::Provenance{
-          1, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id, p.target_sm,
+          p.schema_version, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id, p.target_sm,
           p.code_arch, p.overlay_sha256, p.quantization_id, p.build_id, p.layout_sha256,
           p.served_model, p.package_sha256, p.activation_sha256, p.block_bytes,
-          p.workspace_bytes_per_token};
+          p.workspace_bytes_per_token, p.release_build_id};
     }
     const auto steps = tp2::serve_leader(
         replica, ready_model, vocab,

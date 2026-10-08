@@ -518,8 +518,40 @@ void joint_schema4_readiness() {
         ready["capabilities"]["joint_max_rows"] == 2 &&
         ready["capabilities"]["joint_event_count"] == 65, "joint readiness differs");
 }
+void nvfp4_provenance_emission() {
+  Slot slot;
+  s::SessionEngine engine({&slot}, 1024);
+  s::SessionBackendInfo info{"cpu", 1024, {16}, true, 1};
+  s::SessionBackendInfo::Provenance p{};
+  p.kind = "mirage.v41.target";
+  for (std::uint32_t schema : {1, 2}) {
+    p.schema_version = schema;
+    p.release_build_id = schema == 2 ? std::optional<std::string>(std::string(64, 'f')) : std::nullopt;
+    info.provenance = p;
+    std::istringstream input;
+    std::ostringstream output;
+    s::serve_cursor_stdio(engine, info, input, output);
+    const auto ready = J::parse(output.str());
+    const auto& wire = ready["capabilities"]["provenance"];
+    check(wire["schema_version"] == schema && wire.size() == (schema == 1 ? 16 : 17) &&
+        wire.contains("release_build_id") == (schema == 2), "provenance shape differs");
+    if (schema == 2) check(wire["release_build_id"] == std::string(64, 'f'), "release ID differs");
+    std::cout << "nvfp4_schema" << schema << "_wire " << wire.dump() << '\n';
+  }
+  for (std::uint32_t schema : {1, 2, 3}) {
+    p.schema_version = schema;
+    p.release_build_id = schema == 1 ? std::optional<std::string>(std::string(64, 'f')) : std::nullopt;
+    info.provenance = p;
+    std::istringstream input;
+    std::ostringstream output;
+    bool refused = false;
+    try { s::serve_cursor_stdio(engine, info, input, output); } catch (const std::exception&) { refused = true; }
+    check(refused && output.str().empty(), "inconsistent provenance published");
+  }
+}
 int main() {
   try {
+    nvfp4_provenance_emission();
     joint_schema4_readiness();
     std::cout << "joint_schema4_readiness PASS\n";
     all_resident_counts_negotiate_and_fail_closed();

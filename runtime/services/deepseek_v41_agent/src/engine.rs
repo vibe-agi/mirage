@@ -105,7 +105,7 @@ pub struct BackendInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "TargetProvenanceWire")]
 pub struct TargetProvenance {
     pub schema_version: u32,
     pub kind: String,
@@ -123,6 +123,66 @@ pub struct TargetProvenance {
     pub workspace_bytes_per_token: u64,
     pub layout_sha256: String,
     pub served_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_build_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetProvenanceWire {
+    pub schema_version: u32,
+    pub kind: String,
+    pub model_id: String,
+    pub source_revision: String,
+    pub kernel_id: String,
+    pub target_sm: String,
+    pub code_arch: String,
+    pub overlay_sha256: String,
+    pub quantization_id: String,
+    pub package_sha256: [String; 2],
+    pub build_id: String,
+    pub activation_sha256: [String; 2],
+    pub block_bytes: u64,
+    pub workspace_bytes_per_token: u64,
+    pub layout_sha256: String,
+    pub served_model: String,
+    #[serde(default, deserialize_with = "deserialize_release_build_id")]
+    release_build_id: Option<String>,
+}
+
+fn deserialize_release_build_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    // A present null key is forbidden in both target schemas.
+    String::deserialize(d).map(Some)
+}
+
+impl TryFrom<TargetProvenanceWire> for TargetProvenance {
+    type Error = String;
+    fn try_from(w: TargetProvenanceWire) -> Result<Self, Self::Error> {
+        match (w.schema_version, w.release_build_id.as_deref()) {
+            (1, None) => {},
+            (2, Some(id)) if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {},
+            _ => return Err("target provenance schema/release identity differs".into()),
+        }
+        Ok(Self {
+            schema_version: w.schema_version,
+            kind: w.kind,
+            model_id: w.model_id,
+            source_revision: w.source_revision,
+            kernel_id: w.kernel_id,
+            target_sm: w.target_sm,
+            code_arch: w.code_arch,
+            overlay_sha256: w.overlay_sha256,
+            quantization_id: w.quantization_id,
+            package_sha256: w.package_sha256,
+            build_id: w.build_id,
+            activation_sha256: w.activation_sha256,
+            block_bytes: w.block_bytes,
+            workspace_bytes_per_token: w.workspace_bytes_per_token,
+            layout_sha256: w.layout_sha256,
+            served_model: w.served_model,
+            release_build_id: w.release_build_id,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1830,5 +1890,40 @@ mod tests {
         scheduled(&off, agent("a", &prompt(5000), vec![300])).await;
         let (_, cached, _) = scheduled(&off, agent("b", &prompt(6000), vec![300])).await;
         assert!(cached == 0 && stats.lock().unwrap().forks.is_empty(), "forks disabled by configuration");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod nvfp4_test_support {
+    pub fn schema1() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../experiments/deepseek_v41/serve/tests/fixtures/target-schema1.json")).unwrap()
+    }
+    pub fn schema2() -> serde_json::Value {
+        let mut p = schema1(); p["schema_version"] = 2.into(); p["release_build_id"] = "f".repeat(64).into(); p
+    }
+    pub fn invalid() -> Vec<String> {
+        use serde_json::json;
+        let mut out = Vec::new();
+        for release in [json!(null), json!(""), json!(4), json!("F".repeat(64)), json!("g".repeat(64)), json!("a".repeat(63)), json!("a".repeat(65))] {
+            for mut p in [schema1(), schema2()] { p["release_build_id"] = release.clone(); out.push(p.to_string()); }
+        }
+        let mut p = schema1(); p["release_build_id"] = json!("f".repeat(64)); out.push(p.to_string());
+        let mut p = schema2(); p.as_object_mut().unwrap().remove("release_build_id"); out.push(p.to_string());
+        for base in [schema1(), schema2()] {
+            for key in base.as_object().unwrap().keys() { let mut p = base.clone(); p.as_object_mut().unwrap().remove(key); out.push(p.to_string()); }
+            let mut p = base.clone(); p["extra"] = json!(1); out.push(p.to_string());
+            for schema in [0, 3] { let mut p = base.clone(); p["schema_version"] = json!(schema); out.push(p.to_string()); }
+            let text = base.to_string(); out.push(format!("{{\"schema_version\":1,{}", &text[1..]));
+            out.push(format!("{base} {{}}"));
+        }
+        out
+    }
+    #[test]
+    fn nvfp4_typed_provenance_exact_schema() {
+        for value in [schema1(), schema2()] {
+            let p: super::TargetProvenance = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(p).unwrap(), value);
+        }
+        for text in invalid() { assert!(serde_json::from_str::<super::TargetProvenance>(&text).is_err(), "{text}"); }
     }
 }

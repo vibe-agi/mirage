@@ -192,6 +192,7 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
                           {"event_count", event_count}};
   if (info.provenance) {
     const auto& p = *info.provenance;
+    p.validate_release_identity();
     capabilities["provenance"] = Json{{"schema_version", p.schema_version}, {"kind", p.kind},
                                        {"model_id", p.model_id}, {"source_revision", p.source_revision},
                                        {"kernel_id", p.kernel_id}, {"target_sm", p.target_sm},
@@ -202,6 +203,7 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
                                        {"block_bytes", p.block_bytes},
                                        {"workspace_bytes_per_token", p.workspace_bytes_per_token},
                                        {"layout_sha256", p.layout_sha256}, {"served_model", p.served_model}};
+    if (p.release_build_id) capabilities["provenance"]["release_build_id"] = *p.release_build_id;
   }
   if (executor) {
     capabilities["joint_max_rows"] = executor->max_rows();
