@@ -103,4 +103,7 @@ target_compile_definitions(mirage_deepseek_v41_target_manifest_test PRIVATE
 target_include_directories(mirage_deepseek_v41_target_manifest_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
 add_test(NAME mirage_deepseek_v41_target_manifest_test COMMAND mirage_deepseek_v41_target_manifest_test)
 set_tests_properties(mirage_deepseek_v41_target_manifest_test PROPERTIES TIMEOUT 30)
+# Opt in only this integrated test child; standalone generic arithmetic mode
+# has no V4.1 reader/header dependency.
+target_compile_definitions(mirage_cursor_backend_harness PRIVATE MIRAGE_CURSOR_TARGET_FIXTURE=1)
 target_link_libraries(mirage_cursor_backend_harness PRIVATE mirage_deepseek_v41_target_manifest)

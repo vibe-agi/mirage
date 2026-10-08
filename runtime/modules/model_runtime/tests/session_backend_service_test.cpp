@@ -1,6 +1,7 @@
 // Host contract test for protocol v2: SessionEngine keep/rollback/prefill/
 // decode/cancel accounting and the stdio transcript, with a fake SlotModel.
 #include "session_backend_service.hpp"
+#include "provenance_emission_cases.hpp"
 
 #include "strict_json.hpp"
 
@@ -1536,53 +1537,13 @@ void fork_starts_a_slot_from_another_slots_state() {
 void nvfp4_provenance_emission() {
   FakeSlot slot(16);
   service::SessionEngine engine({&slot}, 1024);
-  service::SessionBackendInfo info{"cpu", 1024, {16}, true, 1};
-  service::SessionBackendInfo::Provenance p{};
-  p.kind = "mirage.v41.target";
-  p.model_id = "nvidia/DeepSeek-V4.1-Flash-NVFP4";
-  p.source_revision = "3431dde3247c13b5957f682b1e3c6fcae2566079";
-  p.kernel_id = "deepseek_v41.nvfp4_routed_expert.v1";
-  p.target_sm = "sm_121"; p.code_arch = "sm_121a";
-  p.overlay_sha256 = "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5";
-  p.quantization_id = "nvfp4-e2m1-e4m3-group16-w4a4-v1";
-  p.package_sha256 = {std::string(64, 'a'), std::string(64, 'b')}; p.build_id = std::string(64, 'c');
-  p.activation_sha256 = {std::string(64, 'd'), std::string(64, 'e')};
-  p.block_bytes = 19'910'656; p.workspace_bytes_per_token = 11'149'568;
-  p.layout_sha256 = "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510";
-  p.served_model = "deepseek-v4.1-flash";
-  for (std::uint32_t schema : {1, 2}) {
-    p.schema_version = schema;
-    p.release_build_id = schema == 2 ? std::optional<std::string>(std::string(64, 'f')) : std::nullopt;
-    info.provenance = p;
-    std::istringstream input;
-    std::ostringstream output;
-    service::serve_session_stdio(engine, info, input, output);
-    const auto ready = mirage::detail::parse_strict_json(output.str().substr(0, output.str().find('\n')));
-    const auto& wire = ready["provenance"];
-    require(wire["schema_version"] == schema && wire.size() == (schema == 1 ? 16 : 17) &&
-        wire.contains("release_build_id") == (schema == 2), "provenance shape differs");
-    if (schema == 2) require(wire["release_build_id"] == std::string(64, 'f'), "release ID differs");
-    std::cout << "nvfp4_schema" << schema << "_wire " << wire.dump() << '\n';
-  }
-  for (std::uint32_t schema : {1, 2, 3}) {
-    p.schema_version = schema;
-    p.release_build_id = schema == 1 ? std::optional<std::string>(std::string(64, 'f')) : std::nullopt;
-    info.provenance = p;
-    std::istringstream input;
-    std::ostringstream output;
-    bool refused = false;
-    try { service::serve_session_stdio(engine, info, input, output); } catch (const std::exception&) { refused = true; }
-    require(refused && output.str().empty(), "inconsistent provenance published");
-  }
-  for (const auto& id : {std::string(), std::string(63, 'a'), std::string(65, 'a'), std::string(64, 'A'), std::string(64, 'z')}) {
-    p.schema_version = 2; p.release_build_id = id; info.provenance = p;
-    std::istringstream input; std::ostringstream output;
-    bool refused = false;
-    try { service::serve_session_stdio(engine, info, input, output); } catch (const std::exception&) { refused = true; }
-    require(refused && output.str().empty(), "malformed release ID published");
-  }
-
+  mirage::model_service::test::provenance_emission_cases(
+      [&](const service::SessionBackendInfo& info, std::istream& input, std::ostream& output) {
+        service::serve_session_stdio(engine, info, input, output);
+      },
+      [](const std::string& text) { return mirage::detail::parse_strict_json(text.substr(0, text.find('\n'))).at("provenance"); });
 }
+
 int main(int argc, char** argv) {
   // `--serve-fake`: serve protocol v2 on stdio with a fake model, for the Rust
   // frontend's cross-language interop test (MIRAGE_TEST_CXX_BACKEND).
