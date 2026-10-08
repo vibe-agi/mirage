@@ -432,3 +432,88 @@ real load/ABI/numerical tests including normal/negative Engram driver runs;
 and all other resident/native/whole-model qualification. The controller has
 prepared both public toolchains and owns these actual gates. CPU/static success
 does not promote a candidate receipt or establish production readiness.
+
+## Fix round 4/5 — fresh Make output rules and Ninja directory skeleton
+
+Fresh escalated implementer, base `7a76660951ea82457bfc39ec2266484b8bda0d70`,
+2026-10-08. The controller's retained public-build receipts showed both
+supported public toolchains configure successfully, then Make stop before
+AOT generation because `resident-aot/cubins/wo_b.cubin` had no production rule.
+The round changes only the backend generation graph, one output-directory
+compatibility check, and focused CPU orchestration tests.
+
+All 27 cubins are now explicit outputs of the same custom command as
+`artifacts.json`, instead of Make-invisible byproducts. The receipt/cubin
+file dependencies, always-run verifier and existing standalone consumer
+verifier edges remain in place. A missing cubin causes complete regeneration;
+a cached changed cubin or extracted header fails verification.
+
+Executing Ninja exposed another cold-build issue: it creates the declared
+cubins' parent directory before invoking generation, leaving an empty
+`resident-aot/cubins` tree which the existing ownership guard rejected.
+The controller ruled to accept exactly that empty, nonsymlink child under
+an otherwise empty, already checked output root. The guard still rejects
+other entries, a regular file named `cubins`, nonempty cubins and cubins
+symlinks. Source/dependency overlap and output-root symlink checks precede
+this allowance. No artifact receipt, ABI, ELF, hash or qualification check
+was weakened. No kernel math, frozen inputs or legacy behavior changed.
+
+The new parametrized regression executes real `cmake --build --parallel 4`
+with both Unix Makefiles and Ninja, from an absent artifact directory. It
+uses the existing deliberately synthetic nvcc/ELF fixture and runs the real
+generator, verifier and all 27 embedding commands. It checks compile counts,
+receipt hashes against all files and generated headers, unchanged cached
+receipt bytes/mtime with no recompiles, full regeneration after deleting
+`wo_b.cubin`, and failures after cubin/header mutation with original timestamps
+restored. Separate negative tests preserve unowned files/directories/symlinks.
+The existing static consumer-edge assertions remain effective.
+
+TDD commands, from this worktree:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k 'cold_build and Makefiles'
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k cold_build
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k 'cold_build or build_directory_allowance or unrelated_output'
+```
+
+First RED (before production edits): **1 failed, 68 deselected in 2.63s**;
+actual Make exit 2, `No rule to make target
+'backend/resident-aot/cubins/wo_b.cubin', needed by
+'backend/CMakeFiles/mirage_deepseek_v41_aot_verify'`.
+Second RED (after OUTPUT fix, before empty-directory allowance): **1 failed,
+1 passed, 67 deselected in 25.91s**; Make passed the complete regression,
+Ninja failed in the actual generator with `ValueError: refusing to replace
+an unrelated nonempty output directory`. Inspection established its sole
+entry was the empty cubins directory created by Ninja.
+Focused GREEN after the bounded allowance: **6 passed, 66 deselected in
+47.78s**, exit 0. Subsequently added the fourth ownership-negative case
+(regular file named cubins), and strengthened the other-directory case to
+include an otherwise valid empty cubins sibling; complete final-suite evidence
+follows below.
+
+Local tools: CMake 3.22.1, GNU Make 4.3, Ninja 1.10.1. The existing copied
+CMake harness lowers only the fixture minimum and maps uncompiled CUDA
+translation units to CXX to configure without CUDA. This is actual build-graph
+execution with synthetic compiler outputs, not supported public CMake/CUDA
+build proof or GPU qualification. The controller owns fresh supported
+public-toolchain builds and all GPU/ABI/numerical gates. No SSH, network,
+GPU, model or service action was taken by this implementer.
+
+Self-review: checked the narrow production diff and preserved target/file
+edges, strict ownership and tampering checks, output/hash binding, no-op
+cache behavior, missing-output recovery, and both build generators. The
+controller-owned plan edit is excluded from staging. `git diff --check`
+passed. Files changed: backend `CMakeLists.txt`, `aot/generate.py`,
+`tests/test_deepseek_v41_resident_aot.py`, and this report.
+
+Final complete focused CPU-suite command:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py tests/test_deepseek_v41_engram_hash_fixture.py -q
+```
+
+Result: **79 passed in 165.96s (0:02:45)**, exit 0, no warnings. This includes
+all newly added cases and the existing manifest/ELF/export/receipt/compiler/
+cache/legacy/consumer-edge and original Engram-fixture CPU contracts.
+Remaining limitation: no actual CUDA compile or GPU gate was run locally;
+the controller's fresh public Make builds must validate the committed change.

@@ -2,6 +2,7 @@
 import importlib.util
 import hashlib
 import json
+import os
 import shutil
 import struct
 import zipfile
@@ -233,7 +234,7 @@ def test_embedding_reuses_original_legacy_pin(tmp_path):
     assert 'SHA-256 differs' in result.stderr
 
 
-def cmake_configure(tmp_path, inputs, mode, evidence=None):
+def cmake_configure(tmp_path, inputs, mode, evidence=None, generator='Ninja', synthetic_build=False):
     import subprocess
     wrapper = tmp_path / 'cmake-source'; wrapper.mkdir(exist_ok=True)
     backend = tmp_path / 'cmake-backend'
@@ -243,6 +244,18 @@ def cmake_configure(tmp_path, inputs, mode, evidence=None):
         cmake_file.write_text(cmake_file.read_text().replace('VERSION 3.24', 'VERSION 3.22', 1) + '\n')
         graph_harness = 'file(GLOB_RECURSE stub_cuda_sources "${CMAKE_CURRENT_SOURCE_DIR}/*.cu")\nset_source_files_properties(${stub_cuda_sources} PROPERTIES LANGUAGE CXX)\n'
         cmake_file.write_text(cmake_file.read_text().replace('cmake_minimum_required(VERSION 3.22)\n', 'cmake_minimum_required(VERSION 3.22)\n' + graph_harness, 1))
+        if synthetic_build:
+            # Exercise the real build/embed commands with deliberately synthetic inputs.
+            shutil.copytree(inputs['manifest'].parent.parent, backend, dirs_exist_ok=True)
+            embed_dir = tmp_path / 'glm_moe_dsa_resident/cmake'
+            embed_dir.mkdir(parents=True)
+            shutil.copyfile(ROOT / 'runtime/backends/glm_moe_dsa_resident/cmake/embed_cubin.cmake',
+                            embed_dir / 'embed_cubin.cmake')
+            with cmake_file.open('a') as stream:
+                stream.write('''
+add_custom_target(resident_aot_orchestration_headers DEPENDS ${generated_headers})
+add_dependencies(resident_aot_orchestration_headers mirage_deepseek_v41_aot_verify)
+''')
     wrapper.joinpath('CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.22)
 project(ResidentAotOrchestration LANGUAGES CXX)
 enable_testing()
@@ -256,7 +269,7 @@ file(GLOB_RECURSE cuda_sources "%s/*.cu")
 set_source_files_properties(${cuda_sources} PROPERTIES LANGUAGE CXX)
 add_subdirectory("%s" backend)
 ''' % (backend, backend))
-    command = ['cmake', '-G', 'Ninja', '-S', str(wrapper), '-B', str(tmp_path / 'cmake-build'),
+    command = ['cmake', '-G', generator, '-S', str(wrapper), '-B', str(tmp_path / 'cmake-build'),
                f'-DMIRAGE_V41_AOT_MODE={mode}', f'-DCUDAToolkit_NVCC_EXECUTABLE={inputs["nvcc"]}',
                f'-DMIRAGE_V41_AOT_TILELANG_WHEEL={inputs["tilelang_wheel"]}',
                f'-DMIRAGE_V41_AOT_HOST_CXX={inputs["host_cxx"]}',
@@ -265,6 +278,66 @@ add_subdirectory("%s" backend)
                f'-DMIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE={inputs["toolchain_provenance"]}']
     if evidence: command.append(f'-DMIRAGE_V41_AOT_LEGACY_EVIDENCE_ROOT={evidence}')
     return subprocess.run(command, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize('generator', ['Unix Makefiles', 'Ninja'])
+def test_cmake_cold_build_and_cached_verification(inputs, tmp_path, generator):
+    """Actual build-system execution; fake nvcc/ELF is no CUDA qualification."""
+    import subprocess
+    compile_log = tmp_path / 'synthetic-compiles.log'
+    inputs['nvcc'].write_text(inputs['nvcc'].read_text().replace(
+        'name = out.stem',
+        f'with pathlib.Path({str(compile_log)!r}).open("a") as log: log.write(out.stem + "\\n")\nname = out.stem'))
+    result = cmake_configure(tmp_path, inputs, 'source', generator=generator, synthetic_build=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    build_dir = tmp_path / 'cmake-build'
+    artifact_dir = build_dir / 'backend/resident-aot'
+    receipt = artifact_dir / 'artifacts.json'
+    assert not artifact_dir.exists()
+
+    def build():
+        return subprocess.run(['cmake', '--build', str(build_dir), '--parallel', '4',
+                               '--target', 'resident_aot_orchestration_headers'],
+                              capture_output=True, text=True)
+
+    result = build()
+    assert result.returncode == 0, result.stdout + result.stderr
+    records = json.loads(receipt.read_text())['artifacts']
+    assert len(records) == 27
+    assert sorted(compile_log.read_text().splitlines()) == [r['symbol'] for r in records]
+    for record in records:
+        assert aot.sha256(artifact_dir / record['relative_path']) == record['cubin_sha256']
+        header = build_dir / f'backend/deepseek_v41_ffn_{record["symbol"]}.hpp'
+        assert record['cubin_sha256'] in header.read_text()
+    original_receipt = receipt.read_bytes()
+    original_mtime = receipt.stat().st_mtime_ns
+    result = build()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert receipt.read_bytes() == original_receipt
+    assert receipt.stat().st_mtime_ns == original_mtime
+    assert len(compile_log.read_text().splitlines()) == 27
+
+    # Missing secondary outputs must have a production rule, even with a receipt.
+    cubin = artifact_dir / 'cubins/wo_b.cubin'
+    cubin.unlink()
+    result = build()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(compile_log.read_text().splitlines()) == 54
+    assert aot.sha256(cubin) == next(r['cubin_sha256'] for r in records if r['symbol'] == 'wo_b')
+
+    # Retain timestamps so the always-run verifier, not regeneration, detects tampering.
+    for path, error in ((cubin, 'SHA-256 mismatch'),
+                        (artifact_dir / 'headers/tilelang/src/tl_templates/fake.h', 'extracted headers changed')):
+        original = path.read_bytes()
+        stat = path.stat()
+        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        result = build()
+        assert result.returncode != 0
+        assert error in result.stdout + result.stderr
+        assert len(compile_log.read_text().splitlines()) == 54
+        path.write_bytes(original)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
 
 def test_cmake_source_graph_has_no_private_inputs(inputs, tmp_path):
@@ -338,6 +411,34 @@ def test_unrelated_output_directory_is_preserved(inputs):
     valuable = inputs['output'] / 'keep.txt'; valuable.write_text('user data')
     with pytest.raises(ValueError, match='unrelated'): aot.generate_aot(**inputs)
     assert valuable.read_text() == 'user data'
+
+
+@pytest.mark.parametrize('kind', ['other-directory', 'cubins-file', 'nonempty-cubins', 'symlink-cubins'])
+def test_build_directory_allowance_rejects_unowned_contents(inputs, tmp_path, kind):
+    inputs['output'].mkdir()
+    cubins = inputs['output'] / 'cubins'
+    if kind == 'other-directory':
+        cubins.mkdir()
+        (inputs['output'] / 'unrelated').mkdir()
+    elif kind == 'cubins-file':
+        cubins.write_bytes(b'user data')
+    elif kind == 'nonempty-cubins':
+        cubins.mkdir()
+        (cubins / 'valuable.cubin').write_bytes(b'user data')
+    else:
+        target = tmp_path / 'unowned-cubins'
+        target.mkdir()
+        cubins.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match='unrelated'):
+        aot.generate_aot(**inputs)
+    if kind == 'other-directory':
+        assert (inputs['output'] / 'unrelated').is_dir()
+    elif kind == 'cubins-file':
+        assert cubins.read_bytes() == b'user data'
+    elif kind == 'nonempty-cubins':
+        assert (cubins / 'valuable.cubin').read_bytes() == b'user data'
+    else:
+        assert cubins.is_symlink() and target.is_dir()
 
 
 def test_rehashed_header_receipt_cannot_override_reviewed_wheel_pin(inputs):

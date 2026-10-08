@@ -62,9 +62,10 @@ if(MIRAGE_V41_AOT_MODE STREQUAL "source")
   foreach(root IN LISTS MIRAGE_V41_AOT_HOST_INCLUDE_ROOTS)
     list(APPEND aot_host_roots --host-include-root "${root}")
   endforeach()
+  # Every file consumed below needs a production rule on Make as well as Ninja.
+  # BYPRODUCTS alone leaves fresh Make builds without rules for the cubins.
   add_custom_command(
-    OUTPUT "${aot_receipt}"
-    BYPRODUCTS ${aot_cubins}
+    OUTPUT "${aot_receipt}" ${aot_cubins}
     COMMAND "${Python3_EXECUTABLE}" "${aot_generator}" build
       --manifest "${aot_manifest}" --tilelang-wheel "${MIRAGE_V41_AOT_TILELANG_WHEEL}"
       --nvcc "${CUDAToolkit_NVCC_EXECUTABLE}" --host-cxx "${MIRAGE_V41_AOT_HOST_CXX}"

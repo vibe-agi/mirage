@@ -282,7 +282,12 @@ def generate_aot(*, manifest, tilelang_wheel, nvcc, host_cxx, output,
     for input_path in (tilelang_wheel, nvcc, host_cxx, toolkit_root, toolchain_provenance, *host_include_roots):
         if Path(input_path).resolve().is_relative_to(output): fail('output root overlaps dependency inputs')
     if output.exists() and any(output.iterdir()) and not (output / '.resident-aot-output').is_file():
-        fail('refusing to replace an unrelated nonempty output directory')
+        # Ninja creates parent directories for declared outputs before invoking us.
+        # Permit only that empty cubin directory, never unowned files or symlinks.
+        cubins = output / 'cubins'
+        if (list(output.iterdir()) != [cubins] or cubins.is_symlink()
+                or not cubins.is_dir() or any(cubins.iterdir())):
+            fail('refusing to replace an unrelated nonempty output directory')
     output.parent.mkdir(parents=True, exist_ok=True)
     # Invalidate old success before any input/compiler failure; preserve logs/artifacts.
     if output.exists(): (output / 'artifacts.json').unlink(missing_ok=True)
