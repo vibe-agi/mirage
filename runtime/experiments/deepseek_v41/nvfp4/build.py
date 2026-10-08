@@ -215,6 +215,8 @@ def _verify_vendor(root: Path, receipt: dict, lock_authority: dict) -> None:
             raise BuildError("vendor package authority differs")
         seen.add(key)
         directory = root / _safe_rel(row["directory"])
+        if directory.is_symlink() or not directory.is_dir() or any(p.is_symlink() for p in directory.rglob("*")):
+            raise BuildError("vendor crate tree contains symlink or missing directory")
         checksum_path = directory / ".cargo-checksum.json"
         if _sha(checksum_path) != row.get("checksum_manifest_sha256"):
             raise BuildError("vendor checksum manifest differs")
@@ -289,7 +291,8 @@ def digest(path):
   for chunk in iter(lambda:f.read(8<<20),b''): h.update(chunk)
  return h.hexdigest()
 for name in names:
- matches=[p for p in root.rglob(name) if p.is_file()]
+ matches=([root/'target/release/mirage-model-server'] if name=='mirage-model-server' else
+          [p for p in (root/'native').rglob(name) if p.is_file()])
  if len(matches)!=1: raise SystemExit('binary count differs: '+name)
  binary=matches[0]
  needed=subprocess.run(['readelf','-d',str(binary)],capture_output=True,text=True,timeout=20,check=True).stdout
@@ -362,14 +365,15 @@ def _artifact(path: Path, root: Path) -> dict:
 def _output_artifacts(output: Path) -> tuple[list[dict], dict]:
     result = []
     for target in (*NATIVE_TARGETS, "mirage-model-server"):
-        matches = [p for p in output.rglob(target) if p.is_file() and not p.is_symlink()]
+        matches = ([output / "target/release/mirage-model-server"] if target == "mirage-model-server"
+                   else [p for p in (output / "native").rglob(target) if p.is_file() and not p.is_symlink()])
         if len(matches) != 1:
             raise BuildError(f"required output {target} count {len(matches)}")
         result.append({"name": target, **_artifact(matches[0], output)})
     receipt_path = output / "native/resident-aot/artifacts.json"
     aot = _json(receipt_path)
     artifacts = aot.get("artifacts")
-    if (aot.get("mode") != "source" or not isinstance(aot.get("artifact_set_id"), str) or
+    if (aot.get("mode") != "public-source" or not isinstance(aot.get("artifact_set_id"), str) or
             not HEX.fullmatch(aot["artifact_set_id"]) or not isinstance(artifacts, list) or len(artifacts) != 27):
         raise BuildError("source-mode resident AOT receipt incomplete")
     cubins = [_artifact(p, output) for p in sorted((receipt_path.parent / "cubins").rglob("*.cubin"))]
@@ -506,7 +510,7 @@ def _local(config: dict, output: Path) -> dict:
     if not elf_body.get("libraries") or len(elf_body.get("binaries", [])) != len(artifacts):
         raise BuildError("ELF runtime closure incomplete")
     linked_names = " ".join(elf_body["libraries"])
-    for required in ("libnccl", "libcudart", "libcublas", "libssl", "libstdc++", "libgcc_s", "libc.so"):
+    for required in ("libnccl", "libcudart", "libcublas", "libcrypto", "libstdc++", "libgcc_s", "libc.so"):
         if required not in linked_names:
             raise BuildError(f"ELF runtime library missing: {required}")
     library_identity = {"receipt": _artifact(elf_path, pending),

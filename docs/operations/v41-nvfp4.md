@@ -256,7 +256,7 @@ remain separate. Offline fixture/header/graph tests cannot establish GPU results
 
 ## Public offline local build and ordered pair release
 
-`python3 -m runtime.experiments.deepseek_v41.nvfp4.build --config <config.json> --output <new-directory>` has two schema-1 modes. `local` compiles the pinned native and Rust serving artifacts in networkless, read-only, nonroot arm64 containers with 6 CPUs and bounded memory. `pair` verifies copied receipt and artifact bytes without contacting either host. Both produce candidates. GPU evidence for a newly compiled binary starts at `not_run`; the earlier Task 7c gate receipts apply only to their exact earlier hashes. The host driver and injected `libcuda.so.1` are deployment prerequisites and are never satisfied by the CUDA link stubs.
+`PYTHONDONTWRITEBYTECODE=1 python3 -m runtime.experiments.deepseek_v41.nvfp4.build --config <config.json> --output <new-directory>` has two schema-1 modes. `local` compiles the pinned native and Rust serving artifacts in networkless, read-only, nonroot arm64 containers with 6 CPUs and bounded memory. `pair` verifies copied receipt and artifact bytes without contacting either host. Both produce candidates. GPU evidence for a newly compiled binary starts at `not_run`; the earlier Task 7c gate receipts apply only to their exact earlier hashes. The host driver and injected `libcuda.so.1` are deployment prerequisites and are never satisfied by the CUDA link stubs.
 
 The committed [`toolchain_authority/index.json`](../../runtime/experiments/deepseek_v41/nvfp4/toolchain_authority/index.json) pins the official CUDA arm64 child digest/config/rootfs, all 19 NVIDIA and 137 Ubuntu snapshot `.deb` URLs, sizes, versions and SHA-256 values, the full 7,934-file native CUTLASS tree at `0b55a2f691d69981583568fd9eb69687b1f0de8a`, JSON 3.12.0, TileLang wheel 0.1.12, Rust 1.93.1 components and all 259 Cargo.lock crates. The data files beside the index are the public recipe; no `.superpowers` path is used by production commands. The official CUDA base origin is `nvidia/cuda@sha256:351f28235bee49fbfd8eb97819e8e24934ca33b369edc9656c6d5668bc64ed6c`, Linux/arm64, with config `sha256:bd59924159b366ede44d333b4ba86e8f0021529336f488a7b3506f8f919a0a5e`. Independent derived image IDs may differ.
 
@@ -299,7 +299,52 @@ python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
   --output /path/to/new-installed-toolchain
 ```
 
-Acquire native CUTLASS from `https://github.com/NVIDIA/cutlass.git` at the indexed commit and recursively verify every regular file against `cutlass-public-full-inventory.json`; checking one header is insufficient. Extract the verified JSON archive under an operator-selected directory and select its sole CMake source root. Extract each verified Rust component archive, then run its `install.sh --prefix=/opt/rust --disable-ldconfig` inside the derived image with `/opt/rust` backed by a fresh writable local directory; check `rustc -Vv` and `cargo -V`. These are CPU-only, networkless preparation steps. The public frontend requires Cargo.lock's exact 259 crates: download each `cargo-lock-inventory.json` `download_url` to a task-local Cargo cache with its `checksum`, then run the pinned `/opt/rust/bin/cargo vendor --locked --versioned-dirs --manifest-path <source>/runtime/services/deepseek_v41_agent/Cargo.toml <vendor>` with task-local `CARGO_HOME`. `local` rechecks every vendored `.cargo-checksum.json` file entry against the official crate checksums. The wheel is read only for AOT headers/license extraction and never installed or imported. NumPy/Torch/model data are outside this compiler-only path.
+Acquire native CUTLASS from `https://github.com/NVIDIA/cutlass.git` at the indexed commit and verify the entire exported file tree against `cutlass-public-full-inventory.json`. These commands use caller-selected fresh paths and finite network bounds:
+
+```sh
+export MIRAGE_CUTLASS_REPO=/path/to/new-cutlass-checkout
+export MIRAGE_CUTLASS_EXPORT=/path/to/new-cutlass-export
+timeout --signal=TERM --kill-after=10s 900s git clone --no-checkout https://github.com/NVIDIA/cutlass.git "$MIRAGE_CUTLASS_REPO"
+timeout --signal=TERM --kill-after=10s 900s git -C "$MIRAGE_CUTLASS_REPO" fetch --depth 1 origin 0b55a2f691d69981583568fd9eb69687b1f0de8a
+mkdir "$MIRAGE_CUTLASS_EXPORT"
+set -o pipefail
+git -C "$MIRAGE_CUTLASS_REPO" archive 0b55a2f691d69981583568fd9eb69687b1f0de8a | tar -x -C "$MIRAGE_CUTLASS_EXPORT"
+python3 - <<'PYCODE'
+import json,os,pathlib
+from runtime.experiments.deepseek_v41.nvfp4.build import AUTHORITY,verify_tree
+root=pathlib.Path(os.environ['MIRAGE_CUTLASS_EXPORT'])
+full=json.loads((AUTHORITY.parent/'cutlass-public-full-inventory.json').read_text())
+rows=sorted(({'path':x['path'],'bytes':x['bytes'],'sha256':x['sha256']} for x in full),key=lambda x:x['path'])
+assert len(rows)==7934
+print(verify_tree(root,rows))
+PYCODE
+```
+
+Use the verified download cache and installed image to extract JSON, install the three Rust components with `--disable-ldconfig`, and capture exact tree inventories. These preparation containers are networkless, read only, nonroot and CPU bounded; the Rust prefix is the sole writable mount:
+
+```sh
+export MIRAGE_IMAGE_ID="$(cat /path/to/new-installed-toolchain/installed-image.id)"
+python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
+  --downloads "$MIRAGE_DOWNLOADS" --language-image "$MIRAGE_IMAGE_ID" \
+  --output /path/to/new-language-inputs
+```
+
+The public frontend requires Cargo.lock's exact 259 crates. The separate network acquisition command downloads only `cargo-lock-inventory.json` URLs, verifies each checksum, and records a receipt. The pinned Cargo then makes a fresh `--locked --offline --versioned-dirs` vendor tree in a networkless image and verifies every `.cargo-checksum.json` entry:
+
+```sh
+timeout --signal=TERM --kill-after=10s 3600s \
+  python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
+  --fetch-crates --crate-cache /path/to/new-crate-cache \
+  --output /path/to/new-crate-acquisition-receipt
+python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
+  --downloads "$MIRAGE_DOWNLOADS" --language-image "$MIRAGE_IMAGE_ID" \
+  --vendor-source /path/to/verified-source-export \
+  --rust-prefix /path/to/new-language-inputs/rust-1.93.1 \
+  --crate-cache /path/to/new-crate-cache \
+  --output /path/to/new-vendor-inputs
+```
+
+The wheel is read only for AOT headers/license extraction and never installed or imported. NumPy/Torch/model data are outside this compiler-only path.
 
 A local config uses exactly `schema_version`, `mode="local"`, `host_id`, `rank`, `source`, `inputs_manifest`, `toolchain`, `dependencies`, and `bounds`. `source` has `origin`, full `revision`, a gzip tar `export` file descriptor, and a `tree` `{root,inventory}`. Each file descriptor is `{path,bytes,sha256}`. A tree inventory is `{"schema_version":1,"files":[{"path":"relative/regular-file","bytes":N,"sha256":"..."},...]}` sorted by path, with an exact file set. The source archive and expanded tree are verified against the same inventory. `inputs_manifest` is a pinned JSON file with `schema_version`, `authority_index_sha256`, `source_inventory_sha256`, `dependency_identities`, and `toolchain_receipt_sha256`; its values must equal the actual verified bytes. `toolchain` has `image_id`, `receipt` (the install completion descriptor) and `dpkg_inventory` descriptor. `dependencies` has `cutlass`, `json`, `rust`, and `vendor` tree descriptors plus file descriptors `wheel`, `provenance`, and `vendor_receipt`. `bounds` has positive finite `native_outer_seconds` and `rust_outer_seconds` (at most 2400). Unknown keys and ambient compiler policy overrides are rejected. Source/dependency mounts are read only; the only writable mount is the fresh output directory.
 

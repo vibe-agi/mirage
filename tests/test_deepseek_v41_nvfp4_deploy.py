@@ -250,7 +250,7 @@ def test_build_local_fake_atomic_publication_and_phase_inventory(tmp_path, monke
         assert not (tmp_path / "out/local-build.json").exists()
         if name.endswith("-elf"):
             libraries = {"/lib/" + lib + ".so": {"bytes": 1, "sha256": "a" * 64}
-                         for lib in ("libnccl", "libcudart", "libcublas", "libssl",
+                         for lib in ("libnccl", "libcudart", "libcublas", "libcrypto",
                                      "libstdc++", "libgcc_s", "libc")}
             _json_file(output / "runtime-closure.json", {"libraries": libraries,
                 "binaries": [{}], "missing_host_driver": ["libcuda.so.1"]})
@@ -309,3 +309,48 @@ def test_build_public_authority_closure_and_inventory(tmp_path):
     (root / "c").symlink_to(root / "a")
     with pytest.raises(BuildError, match="symlink"):
         inventory_tree(root)
+
+
+def test_release_target_finalization_excludes_target_from_pair_identity(tmp_path):
+    config = _pair_fixture(tmp_path)
+    provisional = build_nvfp4_release(config, tmp_path / "provisional")
+    activations = []
+    indices = []
+    for rank in (0, 1):
+        activation = tmp_path / f"activation-{rank}.json"
+        _json_file(activation, {"rank": rank, "final": True})
+        activations.append(_desc(activation))
+        indices.append(_desc(Path(config["packages"][rank]["root"]) / "model.index.json"))
+    target = tmp_path / "target-base.json"
+    _json_file(target, {"schema_version": 1, "build_id": "f" * 64,
+                        "package_sha256": [x["sha256"] for x in indices],
+                        "activation_sha256": [x["sha256"] for x in activations]})
+    config["target_inputs"] = {"target": _desc(target), "model_indices": indices,
+                               "activations": activations}
+    finalized = build_nvfp4_release(config, tmp_path / "finalized")
+    emitted = json.loads((tmp_path / "finalized/target.json").read_text())
+    assert finalized["build_id"] == provisional["build_id"]
+    assert emitted["schema_version"] == 2
+    assert emitted["release_build_id"] == finalized["build_id"]
+    assert emitted["build_id"] == "f" * 64
+    assert emitted["activation_sha256"] == [x["sha256"] for x in activations]
+
+
+def test_build_output_inventory_selects_release_cargo_and_public_source_aot(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4.build import NATIVE_TARGETS, _output_artifacts
+    for target in NATIVE_TARGETS:
+        _file(tmp_path / "native/bin" / target, target.encode())
+    _file(tmp_path / "target/debug/mirage-model-server", b"debug-executable")
+    release = _file(tmp_path / "target/release/mirage-model-server", b"release-executable")
+    cubins = []
+    for index in range(27):
+        rel = f"cubins/resident-{index:02d}.cubin"
+        pin = _file(tmp_path / "native/resident-aot" / rel, f"cubin-{index}".encode())
+        cubins.append({"relative_path": rel, "bytes": pin["bytes"], "cubin_sha256": pin["sha256"]})
+    _json_file(tmp_path / "native/resident-aot/artifacts.json", {
+        "mode": "public-source", "artifact_set_id": "a" * 64, "artifacts": cubins})
+    artifacts, aot = _output_artifacts(tmp_path)
+    assert len(artifacts) == len(NATIVE_TARGETS) + 1
+    assert artifacts[-1]["path"] == "target/release/mirage-model-server"
+    assert artifacts[-1]["sha256"] == release["sha256"]
+    assert len(aot["cubins"]) == 27
