@@ -23,8 +23,8 @@ def elf(entries, arch=121, machine=190):
     for entry in entries:
         syms += struct.pack('<IBBHQQ', off, 0x12, 0x10, 1, 0, 1)
         off += len(entry) + 1
-    header = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01' + bytes(9),
-                         2, machine, 1, 0, 0, 64, arch | (arch << 16), 64, 0, 0, 64, 4, 0)
+    header = struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01\x41\x08' + bytes(7),
+                         2, machine, 1, 0, 0, 64, 0x0a000002 | (arch << 8), 64, 0, 0, 64, 4, 0)
     sections = bytes(64)
     sections += struct.pack('<IIQQQQIIQQ', 0, 1, 4, 0, 320, 0, 0, 0, 1, 0)
     sections += struct.pack('<IIQQQQIIQQ', 0, 3, 0, 0, 320, len(strings), 0, 0, 1, 0)
@@ -355,3 +355,20 @@ def test_existing_stable_pending_directory_preserves_failed_evidence(inputs):
     with pytest.raises(ValueError, match='pending'): aot.generate_aot(**inputs)
     assert evidence.read_text() == 'prior failure evidence'
     assert not (inputs['output'] / 'artifacts.json').exists()
+
+
+def test_actual_cuda13_abi8_header_is_supported():
+    fixture = json.loads((ROOT / 'tests/fixtures/resident_aot/cuda13-abi8-csa2-header.json').read_text())
+    header = bytes.fromhex(fixture['header_hex'])
+    # An unmodified real header: NVIDIA's pinned reader reports sm=121/ABI=8.
+    parsed = aot.cuda_elf_header(header)
+    assert parsed[0][7:9] == b'\x41\x08'
+    assert parsed[7] == 0x0a007902
+
+
+@pytest.mark.parametrize('offset,value', [(7, 0), (8, 7), (8, 9), (49, 120), (49, 122), (48, 3), (50, 1), (51, 11)])
+def test_cuda13_header_rejects_other_abi_architecture_or_unknown_flags(offset, value):
+    fixture = json.loads((ROOT / 'tests/fixtures/resident_aot/cuda13-abi8-csa2-header.json').read_text())
+    header = bytearray.fromhex(fixture['header_hex'])
+    header[offset] = value
+    with pytest.raises(ValueError): aot.cuda_elf_header(header)

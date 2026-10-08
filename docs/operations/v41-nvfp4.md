@@ -121,8 +121,14 @@ Use the same declared toolchain for verification; copying just cubins is
 insufficient to reproduce the complete receipt/input contract.
 
 The stdlib structural validator checks little-endian ELF64, CUDA ELF machine,
-`sm_121`/`compute_121` flags, and required defined CUDA kernel functions in
-executable sections. It checks both Engram mangled signatures, including argument
+the pinned CUDA 13 resident header contract (OSABI `0x41`, ABI `8`, complete
+`e_flags=0x0a007902`), and required defined CUDA kernel functions in executable
+sections. NVIDIA's actual CUDA 13.0.88 `cuobjdump` identifies this header as
+`sm=121`, toolkit `13.0`. The reader accepts this exact observed contract and
+rejects other ABI/flag values; it does not infer virtual-architecture semantics
+from the flags. All 27 real source-built outputs must establish this contract
+before the integrated build gate closes. It checks both Engram mangled
+signatures, including argument
 types, and rejects missing or ambiguous matches. Their exact selected names are
 stored in the receipt and generated embedding header, then used by source-mode
 resident loading. Legacy mode keeps its original names. No runtime fuzzy lookup

@@ -3,8 +3,8 @@
 
 Identity JSON is UTF-8, sorted keys, separators (',', ':'), no ASCII escaping.
 IDs hash schema/domain + NUL + canonical payload; absolute commands are provenance.
-ELF checks use a bounded stdlib ELF64 reader (CUDA EM=190, sm_121 flags and
-STO_CUDA_ENTRY defined function symbols), never execute or rewrite the artifact.
+ELF checks use a bounded stdlib ELF64 reader (CUDA EM=190, the pinned CUDA13
+OSABI/ABI/full-flags contract and STO_CUDA_ENTRY defined function symbols), never execute or rewrite the artifact.
 """
 import argparse
 import hashlib
@@ -168,19 +168,35 @@ def extract_wheel(wheel, contract, destination):
         return expected
 
 
+def cuda_elf_header(data):
+    """Pinned CUDA13 resident header, independently identified by NVIDIA's reader.
+
+    CUDA13.0.88 cuobjdump identifies OSABI0x41/ABI8/full flags0x0a007902
+    as sm=121/toolkit13.0. This deliberately accepts that exact observed
+    contract only; it does not infer a virtual architecture or generalize
+    older ABI flag layouts. Unknown ABI/flags fail pending reviewed evidence.
+    """
+    if len(data) < 64 or data[:7] != b'\x7fELF\x02\x01\x01':
+        fail('expected little-endian ELF64 cubin')
+    header = struct.unpack('<16sHHIQQQIHHHHHH', data[:64])
+    ident, type_, machine, version = header[:4]
+    if type_ != 2 or machine != 190 or version != 1 or header[8] != 64:
+        fail('invalid CUDA ELF header')
+    if ident[7] != 0x41 or ident[8] != 8:
+        fail('unsupported CUDA ELF OSABI/ABI: pinned CUDA13 requires 0x41/8')
+    if header[7] != 0x0a007902:
+        fail(f'unsupported CUDA13 resident ELF flags {header[7]:#010x}: expected sm_121 contract 0x0a007902')
+    return header
+
+
 def elf_kernels(path):
     if path.stat().st_size > MAX_FILE: fail('cubin exceeds size limit')
     data = path.read_bytes()
     def region(offset, size):
         if offset < 0 or size < 0 or offset + size > len(data): fail('truncated ELF region')
         return data[offset:offset + size]
-    if len(data) < 64 or data[:7] != b'\x7fELF\x02\x01\x01': fail('expected little-endian ELF64 cubin')
-    header = struct.unpack('<16sHHIQQQIHHHHHH', data[:64])
-    _, type_, machine, version, _, _, section_offset, flags, header_size, _, _, section_size, count, _ = header
-    if type_ != 2 or machine != 190 or version != 1 or header_size != 64:
-        fail('invalid CUDA ELF header')
-    if flags & 0xff != 121 or (flags >> 16) & 0xff != 121:
-        fail('wrong CUDA ELF architecture: expected sm_121/compute_121')
+    header = cuda_elf_header(data)
+    _, _, _, _, _, _, section_offset, _, _, _, _, section_size, count, _ = header
     if section_size != 64 or not 0 < count < 65536: fail('invalid ELF section table')
     table = region(section_offset, count * 64)
     sections = [struct.unpack('<IIQQQQIIQQ', table[i * 64:(i + 1) * 64]) for i in range(count)]

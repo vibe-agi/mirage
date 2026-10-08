@@ -1,0 +1,10 @@
+{
+  "cubin_bytes": 160080,
+  "cubin_sha256": "2f5558606d64a261228cfe05980914387b48560f4d7dc980132ac38c047783f8",
+  "header_hex": "7f454c460201014108000000000000000200be00010000000000000000000000007002000000000080650200000000000279000a40003800060040002a000100",
+  "purpose": "Actual pinned-toolchain ELF header regression only; not driver/ABI/numerical qualification.",
+  "reader": "NVIDIA CUDA 13.0.88 cuobjdump --dump-elf",
+  "reader_header": "64-bit ELF: type=ET_EXEC, ABI=8, sm=121, toolkit=13.0, flags=0xa007902",
+  "schema": "mirage.v41.aot-elf-header-fixture.v1",
+  "source_symbol": "csa2"
+}

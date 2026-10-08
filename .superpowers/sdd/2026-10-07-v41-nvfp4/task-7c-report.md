@@ -223,3 +223,104 @@ Files changed by this fix: backend `CMakeLists.txt`, the existing focused test,
 and this report. Self-review confirmed the dependency is source-only and the
 assertion binds each independent library to the always-run target. The
 controller's plan edit is preserved and excluded from the fix commit.
+
+## Actual compiler fix round 2 — pinned CUDA 13 ABI 8 header
+
+Base: `c5cebed1a306f95588e05d801e17b7af428430d8`. The controller's actual
+CPU-only generator attempt rejected its first compiled candidate,
+`csa2.cubin` (160,080 bytes), because the original checker and synthetic
+fixtures incorrectly assumed an older ELF flags layout. The actual NVIDIA
+CUDA 13 reader reports:
+
+```text
+64-bit ELF: type=ET_EXEC, ABI=8, sm=121, toolkit=13.0, flags=0xa007902
+```
+
+The complete captured cubin SHA is
+`2f5558606d64a261228cfe05980914387b48560f4d7dc980132ac38c047783f8`.
+The controller supplied its actual header/symbol diagnostic and recovered cubin
+under this task's ignored scratch directory. These are compiler/reader evidence,
+not GPU execution or a completed integrated public build.
+
+The controller approved a narrow, fail-closed source-mode contract: OSABI
+`0x41`, ABI `8`, and exact complete `e_flags=0x0a007902`. `cuda_elf_header()` now
+checks that contract together with the existing ELF64, ET_EXEC, CUDA machine,
+version and header-size checks; `elf_kernels()` retains its section/symbol/entry
+validation. Other ABI/flag values fail pending explicit reviewed evidence.
+No flags are deleted, masked away or normalized, and no virtual-architecture
+semantics are invented. The original `compute_121` inference in the initial
+report/docs is superseded by this exact observed header contract. Legacy-mode
+embedding and its pins remain unchanged.
+
+Authoritative format evidence is the actual output of NVIDIA's pinned reader
+above, not a guessed bit-layout decoding. A primary-source web query was
+unavailable (`operation_not_catalogued`); no fetched source or command-based
+network acquisition was used for the fix. Committed portable fixture
+`tests/fixtures/resident_aot/cuda13-abi8-csa2-header.json` preserves all 64 actual
+header bytes, full-cubin size/SHA, reader identity/output and its limited purpose.
+Tests accept the unmodified real header and reject OSABI, older/future ABI,
+altered architecture-associated byte and all other changed flag bytes. Synthetic
+ELF fixtures now model the approved ABI 8 contract instead of the old layout.
+Operations docs describe the exact supported policy and remaining real gate.
+
+Exact actual-cubin RED command from `/workspace/v41-nvfp4-work`:
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import importlib.util
+p=Path('runtime/backends/deepseek_v41_ffn/aot/generate.py');s=importlib.util.spec_from_file_location('aot',p);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
+print(m.elf_kernels(Path('.superpowers/sdd/2026-10-07-v41-nvfp4/task-7c-csa2-cuda13-abi8.cubin')))
+PY
+```
+
+RED: exit 1, `ValueError: wrong CUDA ELF architecture: expected sm_121/compute_121`.
+The exact portable-regression RED command was:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k 'actual_cuda13 or cuda13_header'
+```
+
+RED: exit 1, **9 failed, 39 deselected in 0.12s** before the new header helper
+existed. Actual-cubin rejection above independently demonstrates the substantive
+pre-fix failure on authentic compiled bytes.
+
+Exact amended-test GREEN command:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/workspace/.cache/mirage-nvfp4-testdeps:src:tests:. python3 -m pytest tests/test_deepseek_v41_resident_aot.py -q -k 'actual_cuda13 or cuda13_header or candidate_build or compiler_failure or engram_receipt or rehashed_header'
+```
+
+GREEN: exit 0, **16 passed, 32 deselected in 54.26s**. This covers real-header
+acceptance/mutations plus changed synthetic candidate generation, bounded
+compiler/output rejection, full-hash embedding, Engram receipt binding and
+rehashed-header pin rejection. No unrelated suites were run.
+
+Exact complete actual-cubin GREEN command:
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import importlib.util,json
+p=Path('runtime/backends/deepseek_v41_ffn/aot/generate.py');s=importlib.util.spec_from_file_location('aot',p);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
+cubin=Path('.superpowers/sdd/2026-10-07-v41-nvfp4/task-7c-csa2-cuda13-abi8.cubin');manifest=m.validate_manifest(p.parent/'manifest.json');item=next(e for e in manifest['sources'] if e['symbol']=='csa2');print(json.dumps({'bytes':cubin.stat().st_size,'sha256':m.sha256(cubin),'kernels':m.elf_kernels(cubin),'required_entries':m.select_entries(item,m.elf_kernels(cubin)),'generator_sha256':m.sha256(p)},sort_keys=True))
+PY
+```
+
+GREEN: exit 0. Actual cubin format/sections/symbols pass and resolve exactly
+`{"sparse_attn_kernel__kernel": "sparse_attn_kernel__kernel"}`. Bytes and full
+SHA match the captured identity above. Current generator SHA is
+`7a88c070fd75b92ea3245d27265d8eadd9e931d1d2d78a84d8dcee3e0b612cd4`;
+input manifest and frozen sources are unchanged. The generator change naturally
+changes future recipe identities; old candidate identities do not transfer.
+
+Self-review checked that all existing structural checks remain, unknown headers
+fail closed, no virtual-architecture decoding remains, legacy code/pins and
+frozen/native math are unchanged, and the committed fixture has portable actual
+header provenance rather than a private report dependency. Full actual cubin
+bytes are **not** committed. The controller must rerun real source generation
+and establish the supported contract on all 27 outputs; any different header
+remains a preserved failure requiring evidence-based revision. Linked builds,
+both-host comparison and GPU/ABI/numerical qualification remain separate gates.
+No SSH, GPU, model, service or subagent work occurred. The controller's plan
+edit is preserved and excluded from the fix commit.
