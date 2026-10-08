@@ -767,6 +767,29 @@ def _output_artifacts(output: Path, input_identity: dict | None = None) -> tuple
                     "cubins": cubins}
 
 
+def _dpkg_owner_packages(value: str) -> set[str]:
+    """Parse regular dpkg-query -S owners and usrmerge diversion owners."""
+    if not isinstance(value, str) or not value:
+        raise BuildError("runtime library dpkg owner missing")
+    owners = set()
+    for line in value.splitlines():
+        diverted = re.fullmatch(r"diversion by ([a-z0-9][a-z0-9+.-]*) (?:from|to): /\S+", line)
+        if diverted:
+            owners.add(diverted.group(1))
+            continue
+        packages, separator, path = line.partition(": ")
+        if not separator or not path.startswith("/"):
+            raise BuildError("runtime library dpkg owner malformed")
+        for package in packages.split(", "):
+            match = re.fullmatch(r"([a-z0-9][a-z0-9+.-]*)(?::[a-z0-9-]+)?", package)
+            if not match:
+                raise BuildError("runtime library dpkg owner malformed")
+            owners.add(match.group(1))
+    if not owners:
+        raise BuildError("runtime library dpkg owner missing")
+    return owners
+
+
 def _runtime_closure(output: Path, artifacts: list[dict], installed_packages: dict | None = None) -> dict:
     path = output / "runtime-closure.json"
     body = _json(path)
@@ -791,7 +814,7 @@ def _runtime_closure(output: Path, artifacts: list[dict], installed_packages: di
                 row["stored_path"] != "runtime-libraries/" + absolute.lstrip("/")):
             raise BuildError("runtime library path/owner differs")
         if installed_packages is not None:
-            owners = [part.split(":", 1)[0] for part in row["dpkg_owner"].split(": ")[0].split(", ")]
+            owners = _dpkg_owner_packages(row["dpkg_owner"])
             if not owners or any(owner not in installed_packages for owner in owners):
                 raise BuildError("runtime library owner absent from installed package inventory")
         stored = output / _safe_rel(row["stored_path"])
