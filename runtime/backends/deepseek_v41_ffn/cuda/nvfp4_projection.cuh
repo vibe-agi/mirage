@@ -29,6 +29,11 @@ cudaError_t nvfp4_swiglu(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                          __nv_bfloat16* output, int count, cudaStream_t stream);
 cudaError_t nvfp4_weighted_swiglu(const __nv_bfloat16* gate, const __nv_bfloat16* up,
  const float* weight, __nv_bfloat16* output, int count, cudaStream_t stream);
+// Independent device route_weights[row] for contiguous BF16 [rows][columns].
+// Native batch geometry: 1 <= rows <= 512, 1 <= columns <= 5120. Arithmetic
+// and nonfinite poisoning match the scalar-weight API before W2 quantization.
+cudaError_t nvfp4_row_weighted_swiglu(const __nv_bfloat16* gate, const __nv_bfloat16* up,
+ const float* route_weights, __nv_bfloat16* output, int rows, int columns, cudaStream_t stream);
 // nullptr weight adds an already weighted BF16 projection without weighting
 // again; NVFP4 routes apply their weight before W2 activation quantization.
 cudaError_t nvfp4_accumulate(const __nv_bfloat16* input, float* output,

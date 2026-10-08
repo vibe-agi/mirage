@@ -521,24 +521,24 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
   check(mirage_v41_prefill_ffn_create_for(V41ExpertBackend::nvfp4_v1, ring_rows, 1024,
       1024, 0, ring_workspace.data, ring_bytes, &ring_ffn));
   for (const int routed_rows : {16, 17, 512, 513, ring_rows}) {
-   for (int repeat = 0; repeat < 2; ++repeat) {
-    const MirageV41RowInterval interval{0, routed_rows};
-    std::array<std::uint32_t, 192> counts{};
-    check(mirage_v41_prefill_ffn_route_with(ring_ffn, &shared, ring_x.data, &interval, 1,
-        ring_ids.as<std::int32_t>(), ring_weights.as<float>(), counts.data(), stream));
-    assert(counts[0] == static_cast<std::uint32_t>(routed_rows));
-    check(mirage_v41_prefill_ffn_expert(ring_ffn, 0, block.data, stream));
-    float* y{};
-    std::size_t count{};
-    check(mirage_v41_prefill_ffn_partial(ring_ffn, &y, &count, stream));
-    check(cudaStreamSynchronize(stream));
-    assert(count == static_cast<std::size_t>(routed_rows) * hidden);
-    std::vector<float> actual(count);
-    check(cudaMemcpy(actual.data(), y, count * 4, cudaMemcpyDeviceToHost));
-    assert(std::memcmp(actual.data(), ring_expected.data(), count * 4) == 0);
-    check(mirage_v41_prefill_ffn_finish(ring_ffn, nullptr, ring_branch.data, stream));
-    check(cudaStreamSynchronize(stream));
-   }
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      const MirageV41RowInterval interval{0, routed_rows};
+      std::array<std::uint32_t, 192> counts{};
+      check(mirage_v41_prefill_ffn_route_with(ring_ffn, &shared, ring_x.data, &interval, 1,
+          ring_ids.as<std::int32_t>(), ring_weights.as<float>(), counts.data(), stream));
+      assert(counts[0] == static_cast<std::uint32_t>(routed_rows));
+      check(mirage_v41_prefill_ffn_expert(ring_ffn, 0, block.data, stream));
+      float* y{};
+      std::size_t count{};
+      check(mirage_v41_prefill_ffn_partial(ring_ffn, &y, &count, stream));
+      check(cudaStreamSynchronize(stream));
+      assert(count == static_cast<std::size_t>(routed_rows) * hidden);
+      std::vector<float> actual(count);
+      check(cudaMemcpy(actual.data(), y, count * 4, cudaMemcpyDeviceToHost));
+      assert(std::memcmp(actual.data(), ring_expected.data(), count * 4) == 0);
+      check(mirage_v41_prefill_ffn_finish(ring_ffn, nullptr, ring_branch.data, stream));
+      check(cudaStreamSynchronize(stream));
+    }
   }
   // Two 513-pair experts start at different ring offsets. Expert 1 must
   // split at slot 1024 (511 rows then 2), while expert 0 splits at M512.
@@ -586,6 +586,30 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
     check(mirage_v41_prefill_ffn_finish(ring_ffn, nullptr, ring_branch.data, stream));
     check(cudaStreamSynchronize(stream));
   }
+  // M17 uses the collective projection path. A bad gathered input or a bad
+  // weight on its last row must fail admission before any partial is exposed.
+  for (const float bad : {std::numeric_limits<float>::quiet_NaN(),
+                         std::numeric_limits<float>::infinity()}) {
+    for (const bool bad_weight : {false, true}) {
+      std::vector<__nv_bfloat16> bad_x(ring_host_x.begin(), ring_host_x.begin() + 17 * hidden);
+      std::vector<float> bad_weights(ring_host_weights.begin(), ring_host_weights.begin() + 17 * 6);
+      if (bad_weight) bad_weights[16 * 6] = bad;
+      else bad_x[16 * hidden] = __float2bfloat16_rn(bad);
+      check(cudaMemcpy(ring_x.data, bad_x.data(), bad_x.size() * 2, cudaMemcpyHostToDevice));
+      check(cudaMemcpy(ring_weights.data, bad_weights.data(), bad_weights.size() * 4, cudaMemcpyHostToDevice));
+      const MirageV41RowInterval interval{0, 17};
+      std::array<std::uint32_t, 192> counts{};
+      check(mirage_v41_prefill_ffn_route_with(ring_ffn, &shared, ring_x.data, &interval, 1,
+          ring_ids.as<std::int32_t>(), ring_weights.as<float>(), counts.data(), stream));
+      check(mirage_v41_prefill_ffn_expert(ring_ffn, 0, block.data, stream));
+      check(mirage_v41_prefill_ffn_expert(ring_ffn, 1, block.data, stream));
+      float* y{};
+      std::size_t count{};
+      assert(mirage_v41_prefill_ffn_partial(ring_ffn, &y, &count, stream) != cudaSuccess);
+      assert(y == nullptr && count == 0);
+    }
+  }
+  check(cudaDeviceSynchronize());
   mirage_v41_prefill_ffn_destroy(ring_ffn);
 
   // Projection errors must survive SwiGLU clipping and be rejected before

@@ -102,11 +102,12 @@ __global__ void finish(const float* in,__nv_bfloat16* out,int count,const float*
  int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<count){float alpha=__fmul_rn(*w,*a);out[i]=__float2bfloat16_rn((*error||!isfinite(alpha)||*w<=0.f)?nanf(""):__fmul_rn(in[i],alpha));}
 }
+template <bool RowWeighted>
 __global__ void swiglu_kernel(const __nv_bfloat16* gate,const __nv_bfloat16* up,
-                              const float* weight,__nv_bfloat16* output,int count){
+                              const float* weight,__nv_bfloat16* output,int count,int columns){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<count){float g=__bfloat162float(gate[i]),u=__bfloat162float(up[i]);
-   const float route_weight=weight?*weight:1.f;
+   const float route_weight=weight?weight[RowWeighted?i/columns:0]:1.f;
    if(!isfinite(g)||!isfinite(u)||!isfinite(route_weight)){
      output[i]=__float2bfloat16_rn(nanf(""));return;}
    g=fminf(g,10.0F);u=fminf(fmaxf(u,-10.0F),10.0F);
@@ -159,13 +160,21 @@ cudaError_t nvfp4_project(const __nv_bfloat16* input,int rows,Nvfp4ProjectionVie
 cudaError_t nvfp4_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
                          __nv_bfloat16* output,int count,cudaStream_t stream){
  if(!gate||!up||!output||count<1)return cudaErrorInvalidValue;
- swiglu_kernel<<<(count+255)/256,256,0,stream>>>(gate,up,nullptr,output,count);
+ swiglu_kernel<false><<<(count+255)/256,256,0,stream>>>(gate,up,nullptr,output,count,0);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_weighted_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
  const float* weight,__nv_bfloat16* output,int count,cudaStream_t stream){
  if(!gate||!up||!weight||!output||count<1)return cudaErrorInvalidValue;
- swiglu_kernel<<<(count+255)/256,256,0,stream>>>(gate,up,weight,output,count);
+ swiglu_kernel<false><<<(count+255)/256,256,0,stream>>>(gate,up,weight,output,count,0);
+ return cudaGetLastError();
+}
+cudaError_t nvfp4_row_weighted_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
+ const float* route_weights,__nv_bfloat16* output,int rows,int columns,cudaStream_t stream){
+ if(!gate||!up||!route_weights||!output||rows<1||rows>512||columns<1||columns>5120)
+   return cudaErrorInvalidValue;
+ const int count=rows*columns;
+ swiglu_kernel<true><<<(count+255)/256,256,0,stream>>>(gate,up,route_weights,output,count,columns);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_accumulate(const __nv_bfloat16* input,float* output,

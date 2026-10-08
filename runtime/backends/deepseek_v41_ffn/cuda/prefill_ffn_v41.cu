@@ -1591,31 +1591,35 @@ cudaError_t launch_nv_wave(MirageV41PrefillFfn* f, Wave& wave, cudaStream_t stre
         reinterpret_cast<const float*>(block + nv_projection_span * 2 + nv_weight_scale_2_offset),
         reinterpret_cast<const float*>(block + nv_projection_span * 2 + nv_input_scale_offset),
         kInter, kHidden};
-    for (int pair = begin; pair < end; ++pair) {
+    for (int pair = begin; pair < end;) {
+      // One expert/scales per batch; neither the 512-row projection scratch
+      // nor the contiguous output-ring remainder may be crossed.
+      const int rows = std::min({512, end - pair, f->max_wave_pairs - pair % f->max_wave_pairs});
       const int local = local_begin + pair - begin;
       const auto* row = f->ptr<int32_t>(f->at.pair_row) + pair;
       auto* gate_row = gate + static_cast<std::size_t>(local) * kInter;
       auto* up_row = up + static_cast<std::size_t>(local) * kInter;
       auto* hidden_row = hidden + static_cast<std::size_t>(local) * kInter;
-      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(x, f->rows, row, 1, w1,
+      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(x, f->rows, row, rows, w1,
                                               gate_row, scratch,
                                               nvfp4_projection_workspace_bytes(512, kInter, kHidden), stream);
           status != cudaSuccess)
         return status;
-      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(x, f->rows, row, 1, w3,
+      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(x, f->rows, row, rows, w3,
                                               up_row, scratch,
                                               nvfp4_projection_workspace_bytes(512, kInter, kHidden), stream);
           status != cudaSuccess)
         return status;
-      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_weighted_swiglu(
-              gate_row, up_row, f->ptr<float>(f->at.pair_weight) + pair, hidden_row, kInter, stream);
+      if (cudaError_t status = mirage::backends::deepseek_v41_ffn::nvfp4_row_weighted_swiglu(
+              gate_row, up_row, f->ptr<float>(f->at.pair_weight) + pair, hidden_row, rows, kInter, stream);
           status != cudaSuccess) return status;
       auto* out = f->ptr<__nv_bfloat16>(f->at.pair_out) +
                   static_cast<std::size_t>(pair % f->max_wave_pairs) * kHidden;
-      if (cudaError_t status = nvfp4_project(hidden_row, 1, w2, out, scratch,
+      if (cudaError_t status = nvfp4_project(hidden_row, rows, w2, out, scratch,
                                               nvfp4_projection_workspace_bytes(512, kHidden, kInter), stream);
           status != cudaSuccess)
         return status;
+      pair += rows;
     }
   }
   ++f->waves;
