@@ -1,6 +1,6 @@
 # Native NVFP4 prefill batching: bounded synthetic measurements, 2026-10-08
 
-Batching reduced the synthetic M1025 route/expert/partial median wall time from 121.480970 to 2.865591 ms on Head and from 121.828742 to 2.810435 ms on Worker (42.39× and 43.35×). Both hosts passed exact-byte native correctness and the affected legacy gates after the packed-W2 alignment fix. M1 Head wall time regressed by 1.30%; its repeats and every other measurement are retained below. Scoped independent re-review of the fix and this report is pending.
+Batching reduced the synthetic M1025 route/expert/partial median wall time from 121.480970 to 2.865591 ms on Head and from 121.828742 to 2.810435 ms on Worker (42.39× and 43.35×). Both hosts passed exact-byte native correctness and the affected legacy gates after the packed-W2 alignment fix. M1 Head wall time regressed by 1.30%; its repeats and every other measurement are retained below. Scoped independent re-review approved the fix and this report, including validation of all 91 retained evidence-file digests and all measured timing rows.
 
 This measures one resident owned expert with precomputed routing, distinct BF16 rows and differing positive non-unit route weights. The shared expert uses zero legacy MXFP4 weights. No SSD input, TP2 collective or model execution occurs. The result establishes a bounded component effect; whole-model performance, token throughput, filled-capacity operation and long stability remain unmeasured.
 

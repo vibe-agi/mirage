@@ -4210,7 +4210,7 @@
       "test_source_sha256": "b32d4495de1a4878d337b6884cd49ce8f380ba27168f5e28d2939fbe6348c8ea"
     }
   },
-  "qualification": "bounded synthetic component measurement; corrected CUDA gates pass; scoped independent fix/report re-review pending",
+  "qualification": "bounded synthetic component measurement; corrected CUDA gates pass; scoped independent fix/report re-review approved; whole-model qualification remains pending",
   "raw_receipt_manifest": [
     {
       "bytes": 453,
