@@ -1,0 +1,15 @@
+{
+  "pin": "0b55a2f691d69981583568fd9eb69687b1f0de8a",
+  "files": {
+    "LICENSE.txt": {
+      "url": "https://raw.githubusercontent.com/NVIDIA/cutlass/0b55a2f691d69981583568fd9eb69687b1f0de8a/LICENSE.txt",
+      "sha256": "ad1513ca983da737a6843364ad19e8424a56d860736c2da773b8c5be527e1475",
+      "size": 1861
+    },
+    "examples/79_blackwell_geforce_gemm/79a_blackwell_geforce_nvfp4_bf16_gemm.cu": {
+      "url": "https://raw.githubusercontent.com/NVIDIA/cutlass/0b55a2f691d69981583568fd9eb69687b1f0de8a/examples/79_blackwell_geforce_gemm/79a_blackwell_geforce_nvfp4_bf16_gemm.cu",
+      "sha256": "cecd7cfe7f4c32eecc21f0d84b5d9ee5a294dc3170a5bc42b6c0f9f6f353840b",
+      "size": 22427
+    }
+  }
+}

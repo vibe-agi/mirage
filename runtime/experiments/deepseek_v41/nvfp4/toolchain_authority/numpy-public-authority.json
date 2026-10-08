@@ -1,0 +1,9 @@
+{
+  "version": "2.2.6",
+  "metadata_url": "https://pypi.org/pypi/numpy/2.2.6/json",
+  "metadata_sha256": "161349496c9aa02ec136064b242b66678574fd197214be82b1007dcfff95e6b0",
+  "filename": "numpy-2.2.6-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+  "url": "https://files.pythonhosted.org/packages/f8/35/8c80729f1ff76b3921d5c9487c7ac3de9b2a103b1cd05e905b3090513510/numpy-2.2.6-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+  "sha256": "f2618db89be1b4e05f7a1a847a9c1c0abd63e63a1607d892dd54668dd92faf87",
+  "bytes": 14018462
+}

@@ -1,0 +1,85 @@
+{
+  "cutlass": {
+    "commit": "0b55a2f691d69981583568fd9eb69687b1f0de8a",
+    "tree": "a7f94ab5f420f9a2f38c11908c349aac048b9f51",
+    "url": "https://github.com/NVIDIA/cutlass.git"
+  },
+  "files": [
+    {
+      "bytes": 83088,
+      "path": "cargo-lock-inventory.json",
+      "sha256": "529b25d729c77348c6c2dca2a10898993bd84708d003ffb430c5bfca6e17baf8"
+    },
+    {
+      "bytes": 2430,
+      "path": "cargo-primary-authority.json",
+      "sha256": "60ef3d9a43908c053ade6dac31ae32a578a5ba35289b1e61f51a8264e5f005c7"
+    },
+    {
+      "bytes": 11951,
+      "path": "cuda-base-image-arm64-config.json",
+      "sha256": "bd59924159b366ede44d333b4ba86e8f0021529336f488a7b3506f8f919a0a5e"
+    },
+    {
+      "bytes": 1368,
+      "path": "cuda-base-image-arm64-manifest.json",
+      "sha256": "351f28235bee49fbfd8eb97819e8e24934ca33b369edc9656c6d5668bc64ed6c"
+    },
+    {
+      "bytes": 22468,
+      "path": "cuda-base-image-authority.json",
+      "sha256": "8054c7b821cf268819867adef5569bd3fcc9ee9b94b356c176b8e4562f68f70f"
+    },
+    {
+      "bytes": 20796,
+      "path": "cuda-selected-closure.json",
+      "sha256": "b6ab4a251088745dfb1c1b9f0536b86d27edd52bf25ad839cf6ef11f0f9e9368"
+    },
+    {
+      "bytes": 699,
+      "path": "cutlass-public-authority.json",
+      "sha256": "3e9d3d9f2b5924ec3987d85912ef578d9ca6aa1efbf722f923e16941ebbb1bfa"
+    },
+    {
+      "bytes": 2139,
+      "path": "cutlass-public-commit.json",
+      "sha256": "78a0770f416e8d47ae2d4527ccb4a5b48e7c342825262358a80604daa0821280"
+    },
+    {
+      "bytes": 2110410,
+      "path": "cutlass-public-full-inventory.json",
+      "sha256": "9dff5ac098fee6790f3d8f092273d30285af749eb8c80c8f86e9d660c2fd6692"
+    },
+    {
+      "bytes": 2245264,
+      "path": "cutlass-public-tree.json",
+      "sha256": "e19baa4e125c2bc1a4a17edd40ec4af770115c30dd16a2e53d09a51e7bca29be"
+    },
+    {
+      "bytes": 557,
+      "path": "numpy-public-authority.json",
+      "sha256": "6732c356d1ea8e3175a8a1a38b444390b3ee5c8437ee38a83f0d0b264857803f"
+    },
+    {
+      "bytes": 1924,
+      "path": "rust-public-authority.json",
+      "sha256": "641f21e59f9dc922a164e2d4cbe05693e64fdbf901afc759efb760bbcf57714a"
+    },
+    {
+      "bytes": 298126,
+      "path": "ubuntu-selected-closure.json",
+      "sha256": "85b5a7bdab2ca059db039bd74bfed25597873d48c693982c1b4270c9826d5d8a"
+    }
+  ],
+  "json_source": {
+    "sha256": "42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa",
+    "url": "https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz"
+  },
+  "kind": "mirage-v41-nvfp4-public-toolchain-authority",
+  "schema_version": 1,
+  "tilelang_wheel": {
+    "bytes": 46281933,
+    "sha256": "a1701eba4ad603d73f1b128b88f6a2350f1b1161729e5b2d1e540a1ec7a82d52",
+    "url": "https://files.pythonhosted.org/packages/fb/a4/ff0b14d00d29fe418063cd97490f55aa9cad6f981a6fbbf29124b024637d/tilelang-0.1.12-cp38-abi3-manylinux_2_34_aarch64.whl"
+  }
+}

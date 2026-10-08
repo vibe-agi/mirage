@@ -1,0 +1,35 @@
+{
+  "url": "https://static.rust-lang.org/dist/channel-rust-1.93.1.toml",
+  "sha256": "4812a3c610bacc74eed12c89c312e540722dccccd867bd55096402da13b3a516",
+  "date": "2026-02-12",
+  "artifacts": {
+    "rust": {
+      "available": true,
+      "url": "https://static.rust-lang.org/dist/2026-02-12/rust-1.93.1-aarch64-unknown-linux-gnu.tar.gz",
+      "hash": "bbe822f0aae2c1d31fa950a78446d4749e07ed67e974f87bf0c69146df2a9d9c",
+      "xz_url": "https://static.rust-lang.org/dist/2026-02-12/rust-1.93.1-aarch64-unknown-linux-gnu.tar.xz",
+      "xz_hash": "701d55b62286bed013ceb2393ff7687d0953205605afaa15c62e2cd18024c32c"
+    },
+    "rustc": {
+      "available": true,
+      "url": "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-unknown-linux-gnu.tar.gz",
+      "hash": "9a4d637a9a35889e24093097c0751d9f308aefdf8c311fffd4611952a1639088",
+      "xz_url": "https://static.rust-lang.org/dist/2026-02-12/rustc-1.93.1-aarch64-unknown-linux-gnu.tar.xz",
+      "xz_hash": "7c48ea79360f88145866ebee8dfe1c8971f008c69efe41d69c03ac72ad7ee0a7"
+    },
+    "cargo": {
+      "available": true,
+      "url": "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-unknown-linux-gnu.tar.gz",
+      "hash": "a89113723cc00971044daf7c932cfa95a81e93e04fe8e02b120ff29ebd3fa0d9",
+      "xz_url": "https://static.rust-lang.org/dist/2026-02-12/cargo-1.93.1-aarch64-unknown-linux-gnu.tar.xz",
+      "xz_hash": "0788df66f965bff56643661d30d42a52bf77423185a8081ef81aebc2ba7d6f05"
+    },
+    "rust-std": {
+      "available": true,
+      "url": "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-unknown-linux-gnu.tar.gz",
+      "hash": "b90b066ea8edd7b3f815fcfe4b89b5c9000b886d9b935ca03e29c28ea20cfc81",
+      "xz_url": "https://static.rust-lang.org/dist/2026-02-12/rust-std-1.93.1-aarch64-unknown-linux-gnu.tar.xz",
+      "xz_hash": "56f2cd66ad7167dd6924ff095063ffddfe731812a1909b9200bb0ee21982fc47"
+    }
+  }
+}

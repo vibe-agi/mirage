@@ -253,3 +253,58 @@ hash, GPU/driver/host identity, argv, raw logs and bounded-control records along
 both result summaries. This gate closes coverage of both hash exports only;
 all other required resident/native, independent-build and model/promotion gates
 remain separate. Offline fixture/header/graph tests cannot establish GPU results.
+
+## Public offline local build and ordered pair release
+
+`python3 -m runtime.experiments.deepseek_v41.nvfp4.build --config <config.json> --output <new-directory>` has two schema-1 modes. `local` compiles the pinned native and Rust serving artifacts in networkless, read-only, nonroot arm64 containers with 6 CPUs and bounded memory. `pair` verifies copied receipt and artifact bytes without contacting either host. Both produce candidates. GPU evidence for a newly compiled binary starts at `not_run`; the earlier Task 7c gate receipts apply only to their exact earlier hashes. The host driver and injected `libcuda.so.1` are deployment prerequisites and are never satisfied by the CUDA link stubs.
+
+The committed [`toolchain_authority/index.json`](../../runtime/experiments/deepseek_v41/nvfp4/toolchain_authority/index.json) pins the official CUDA arm64 child digest/config/rootfs, all 19 NVIDIA and 137 Ubuntu snapshot `.deb` URLs, sizes, versions and SHA-256 values, the full 7,934-file native CUTLASS tree at `0b55a2f691d69981583568fd9eb69687b1f0de8a`, JSON 3.12.0, TileLang wheel 0.1.12, Rust 1.93.1 components and all 259 Cargo.lock crates. The data files beside the index are the public recipe; no `.superpowers` path is used by production commands. The official CUDA base origin is `nvidia/cuda@sha256:351f28235bee49fbfd8eb97819e8e24934ca33b369edc9656c6d5668bc64ed6c`, Linux/arm64, with config `sha256:bd59924159b366ede44d333b4ba86e8f0021529336f488a7b3506f8f919a0a5e`. Independent derived image IDs may differ.
+
+Acquisition happens before offline compilation. Download the selected `.deb` records into `<downloads>/nvidia/<Filename>` and `<downloads>/ubuntu/<Filename>` from each record's `public_url`, the official JSON archive into `<downloads>/json.tar.xz`, the indexed wheel into `<downloads>/tilelang.whl`, and the three Rust `.tar.xz` components by their `xz_url` filename. Use a network client with an explicit timeout and verify each complete size/hash before publication; the following small acquisition loop is one reproducible option:
+
+```sh
+export MIRAGE_DOWNLOADS=/path/to/new-download-cache
+timeout --signal=TERM --kill-after=10s 3600s python3 - <<'PY'
+import hashlib,json,os,pathlib,urllib.request
+from runtime.experiments.deepseek_v41.nvfp4.toolchain import selected_debs
+from runtime.experiments.deepseek_v41.nvfp4.build import AUTHORITY
+root=pathlib.Path(os.environ['MIRAGE_DOWNLOADS']); authority=json.loads(AUTHORITY.read_text())
+rust=json.loads((AUTHORITY.parent/'rust-public-authority.json').read_text())
+items=[(root/group/pathlib.PurePosixPath(row['Filename']).name,row['public_url'],int(row['Size']),row['SHA256']) for group,row in selected_debs()]
+items += [(root/'tilelang.whl',authority['tilelang_wheel']['url'],authority['tilelang_wheel']['bytes'],authority['tilelang_wheel']['sha256'])]
+items += [(root/'json.tar.xz',authority['json_source']['url'],None,authority['json_source']['sha256'])]
+items += [(root/pathlib.Path(rust['artifacts'][part]['xz_url']).name,rust['artifacts'][part]['xz_url'],None,rust['artifacts'][part]['xz_hash']) for part in ('rustc','rust-std','cargo')]
+for path,url,size,want in items:
+ path.parent.mkdir(parents=True,exist_ok=True)
+ if not path.exists():
+  pending=path.with_name(path.name+'.pending'); h=hashlib.sha256(); count=0
+  with urllib.request.urlopen(url,timeout=30) as response,pending.open('xb') as out:
+   while block:=response.read(1<<20): out.write(block);h.update(block);count+=len(block)
+  if (size is not None and count!=size) or h.hexdigest()!=want: raise ValueError(f'download differs: {url}')
+  pending.rename(path)
+ h=hashlib.sha256(path.read_bytes()).hexdigest()
+ if h!=want or (size is not None and path.stat().st_size!=size): raise ValueError(f'cache differs: {path}')
+PY
+python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
+  --downloads "$MIRAGE_DOWNLOADS" --output /path/to/new-verification
+```
+
+Pull the arm64 child by the exact digest with the host's normal Docker registry access, then pass its *local config/image ID* to the offline image preparation command. This command checks the official rootfs diff IDs, simulates APT with no download, rejects removals and undeclared versions, installs only the selected local archives in a new networkless container with empty APT sources, creates `/opt/nccl/include` and `/opt/nccl/lib` links, verifies nvcc/g++/CMake/NCCL/NVTX, commits the disposable image, and writes `install-completion.json`, `installed-image.id` and `dpkg-inventory.tsv` under a fresh output path. It does not install host packages.
+
+```sh
+docker pull --platform linux/arm64 nvidia/cuda@sha256:351f28235bee49fbfd8eb97819e8e24934ca33b369edc9656c6d5668bc64ed6c
+python3 -m runtime.experiments.deepseek_v41.nvfp4.toolchain \
+  --downloads "$MIRAGE_DOWNLOADS" \
+  --base-image sha256:bd59924159b366ede44d333b4ba86e8f0021529336f488a7b3506f8f919a0a5e \
+  --output /path/to/new-installed-toolchain
+```
+
+Acquire native CUTLASS from `https://github.com/NVIDIA/cutlass.git` at the indexed commit and recursively verify every regular file against `cutlass-public-full-inventory.json`; checking one header is insufficient. Extract the verified JSON archive under an operator-selected directory and select its sole CMake source root. Extract each verified Rust component archive, then run its `install.sh --prefix=/opt/rust --disable-ldconfig` inside the derived image with `/opt/rust` backed by a fresh writable local directory; check `rustc -Vv` and `cargo -V`. These are CPU-only, networkless preparation steps. The public frontend requires Cargo.lock's exact 259 crates: download each `cargo-lock-inventory.json` `download_url` to a task-local Cargo cache with its `checksum`, then run the pinned `/opt/rust/bin/cargo vendor --locked --versioned-dirs --manifest-path <source>/runtime/services/deepseek_v41_agent/Cargo.toml <vendor>` with task-local `CARGO_HOME`. `local` rechecks every vendored `.cargo-checksum.json` file entry against the official crate checksums. The wheel is read only for AOT headers/license extraction and never installed or imported. NumPy/Torch/model data are outside this compiler-only path.
+
+A local config uses exactly `schema_version`, `mode="local"`, `host_id`, `rank`, `source`, `inputs_manifest`, `toolchain`, `dependencies`, and `bounds`. `source` has `origin`, full `revision`, a gzip tar `export` file descriptor, and a `tree` `{root,inventory}`. Each file descriptor is `{path,bytes,sha256}`. A tree inventory is `{"schema_version":1,"files":[{"path":"relative/regular-file","bytes":N,"sha256":"..."},...]}` sorted by path, with an exact file set. The source archive and expanded tree are verified against the same inventory. `inputs_manifest` is a pinned JSON file with `schema_version`, `authority_index_sha256`, `source_inventory_sha256`, `dependency_identities`, and `toolchain_receipt_sha256`; its values must equal the actual verified bytes. `toolchain` has `image_id`, `receipt` (the install completion descriptor) and `dpkg_inventory` descriptor. `dependencies` has `cutlass`, `json`, `rust`, and `vendor` tree descriptors plus file descriptors `wheel`, `provenance`, and `vendor_receipt`. `bounds` has positive finite `native_outer_seconds` and `rust_outer_seconds` (at most 2400). Unknown keys and ambient compiler policy overrides are rejected. Source/dependency mounts are read only; the only writable mount is the fresh output directory.
+
+The native configure uses CMake Release, `g++-13`, CUDA 13 nvcc, architecture `121a`, layer0 FFN/NVFP4/CUDA platform/CUDART ON, routed/RDMA OFF, source-mode `sm_121` resident AOT, the verified CUTLASS/JSON/wheel and `/opt/nccl`. It builds the serve binary, FP8/Engram/descriptor/FFN gate binaries and the 7d1 target/session/cursor CPU tests. It runs the three relevant CTest cases. Cargo builds `mirage-model-server` with `--locked --offline --release`, then runs the exact child schema and health CPU tests. The build inventories every linked ELF dependency with actual file bytes and dpkg owner, allows unresolved `libcuda.so.1` only as a separately recorded host prerequisite, and rejects runtime resolution through CUDA link stubs. `local-build.json` is published atomically only after all commands and artifact checks pass. Failed pending output and logs remain for diagnosis; use a new output path for retry.
+
+A pair config uses exactly `schema_version`, `mode="pair"`, ordered `hosts` (rank 0 then 1), `packages`, `common`, `comparison`, and `target_inputs`. Each host supplies `host_id`, `rank`, a pinned `local_receipt` descriptor and `{root,inventory}` artifact bundle. The bundle inventory lists exactly the two builds' executable, 27 cubin, AOT receipt and runtime closure files for that host, with full hashes and sizes; execution logs may be kept alongside them but do not enter release identity. Each package supplies `rank`, `root`, full tree `inventory`, original package `build_id`, and `package_sha256` equal to the native consumed `model.index.json` **file-byte** SHA-256 under that root. `common` pins source/layout/overlay/tokenizer file descriptors. `comparison` pins a review evidence file and declares `pending` or `reviewed`; a rebuilt binary requires fresh evidence. `target_inputs` is `null` until both native model indices and activation files are final. At that point supply a pinned schema-1 target descriptor and two ordered file descriptors each for `model_indices` and `activations`; the pure `derive_target` helper emits schema 2 with the pair's `release_build_id`, retaining the package `build_id` and using native file-byte hashes. Profile canonical JSON hashes remain separate. The pair ID excludes target/generation fields, wall-clock observations and future promotion status, preventing an identity cycle. The release remains a candidate until exact-artifact qualification and full-model gates are attached by later tasks.
+
+The public source origin remains an explicit input. An authenticated `git archive` export can prove local compilation of that byte tree, but it does not prove anonymous GitHub acquisition; the observed anonymous API request returned 404 on 2026-10-08. Record the actual source export/origin scope before claiming clean-checkout public reproduction. No registry or repository visibility change is part of this build command.
