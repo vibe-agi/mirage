@@ -7,6 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include <array>
+#include <chrono>
+#include <cstdint>
+#include <string>
 #include <limits>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -585,9 +588,280 @@ void test_native_cuda_gate() {
   check_cuda(cudaFree(input));
 }
 
+// Optional synthetic one-expert route/expert/partial benchmark. Allocations,
+// scalar reference, downloads, comparison and finish are outside the timers.
+// Keep this separate from the default correctness gate and its run time.
+struct PrefillBenchmarkFailure {
+  const char* stage;
+  int cuda_status;
+};
+
+void benchmark_cuda(cudaError_t status, const char* stage) {
+  if (status != cudaSuccess) throw PrefillBenchmarkFailure{stage, static_cast<int>(status)};
+}
+
+struct PrefillBenchmarkResources {
+  std::vector<void*> allocations;
+  cudaStream_t stream{};
+  cudaEvent_t start{}, stop{};
+  MirageV41PrefillFfn* ffn{};
+  void* allocate(std::size_t bytes) {
+    void* allocation{};
+    benchmark_cuda(cudaMalloc(&allocation, bytes + 4095), "allocate");
+    allocations.push_back(allocation);
+    auto* aligned = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(allocation) + 4095) &
+                                           ~std::uintptr_t(4095));
+    benchmark_cuda(cudaMemset(aligned, 0, bytes), "initialize_allocation");
+    return aligned;
+  }
+  ~PrefillBenchmarkResources() {
+    cudaDeviceSynchronize();
+    mirage_v41_prefill_ffn_destroy(ffn);
+    if (stop) cudaEventDestroy(stop);
+    if (start) cudaEventDestroy(start);
+    if (stream) cudaStreamDestroy(stream);
+    for (void* allocation : allocations) cudaFree(allocation);
+  }
+};
+
+std::uint64_t benchmark_hash(const void* data, std::size_t bytes) {
+  const auto* values = static_cast<const unsigned char*>(data);
+  std::uint64_t result = 14695981039346656037ULL;
+  for (std::size_t i = 0; i < bytes; ++i) result = (result ^ values[i]) * 1099511628211ULL;
+  return result;
+}
+
+bool benchmark_prefill_case(int rows) {
+  namespace nv = mirage::backends::deepseek_v41_ffn;
+  constexpr int hidden = 5120, intermediate = 2304, ring = 1024;
+  constexpr std::size_t span = 6'635'528, slot_bytes = 19'910'656;
+  // repeat -2 is setup/reference, -1 is the single fixed priming operation.
+  int repeat = -2;
+  std::printf("{\"benchmark\":\"nvfp4_prefill_one_expert_v1\",\"kind\":\"case_begin\","
+              "\"rows\":%d,\"prime_runs\":1,\"measured_runs\":3}\n", rows);
+  std::fflush(stdout);
+  try {
+    PrefillBenchmarkResources resources;
+    benchmark_cuda(cudaStreamCreate(&resources.stream), "create_stream");
+    benchmark_cuda(cudaEventCreate(&resources.start), "create_start_event");
+    benchmark_cuda(cudaEventCreate(&resources.stop), "create_stop_event");
+    const auto stream = resources.stream;
+    std::vector<unsigned char> host_block(slot_bytes, 0);
+    for (int projection = 0; projection < 3; ++projection) {
+      auto* base = host_block.data() + projection * span;
+      std::fill(base, base + 5'898'240, 0x22);
+      if (projection == 1) {
+        // Retain the admitted fixture's second-half W2 K regression coverage.
+        for (int row = 0; row < hidden; ++row)
+          std::fill(base + row * (intermediate / 2),
+                    base + row * (intermediate / 2) + intermediate / 4, 0);
+      }
+      std::fill(base + 5'898'240, base + 6'635'520, 0x38);
+      const float scale = projection == 2 ? 1.0f / 8192 : 1.0f / 4096;
+      const float input_scale = projection == 2 ? 1.0f / 128 : 1.0f / 256;
+      std::memcpy(base + 6'635'520, &scale, sizeof(float));
+      std::memcpy(base + 6'635'524, &input_scale, sizeof(float));
+    }
+    std::vector<__nv_bfloat16> host_x(static_cast<std::size_t>(rows) * hidden);
+    std::vector<std::int32_t> host_ids(rows * 6);
+    std::vector<float> host_weights(rows * 6);
+    for (int row = 0; row < rows; ++row) {
+      for (int col = 0; col < hidden; ++col)
+        host_x[row * hidden + col] = __float2bfloat16_rn(
+            (col % 7 + 1 + row % 11) / 64.0f + (row / 11) / 256.0f);
+      // Two exact BF16 integer codes make every input row distinct, even
+      // where rounding of the main pattern happens to coincide.
+      host_x[row * hidden] = __float2bfloat16_rn((row % 128 + 1) / 128.0f);
+      host_x[row * hidden + 1] = __float2bfloat16_rn((row / 128 + 1) / 16.0f);
+      const float weight = .25f + row / 2048.0f;
+      for (int route = 0; route < 6; ++route) {
+        host_ids[row * 6 + route] = route == 0 ? 0 : 191 + route;
+        host_weights[row * 6 + route] = route == 0 ? weight : (1.0f - weight) / 5.0f;
+      }
+    }
+    auto* block = static_cast<unsigned char*>(resources.allocate(slot_bytes));
+    auto* x = static_cast<__nv_bfloat16*>(resources.allocate(host_x.size() * 2));
+    auto* ids = static_cast<std::int32_t*>(resources.allocate(host_ids.size() * 4));
+    auto* weights = static_cast<float*>(resources.allocate(host_weights.size() * 4));
+    auto* gate = static_cast<__nv_bfloat16*>(resources.allocate(intermediate * 2));
+    auto* up = static_cast<__nv_bfloat16*>(resources.allocate(intermediate * 2));
+    auto* activation = static_cast<__nv_bfloat16*>(resources.allocate(intermediate * 2));
+    auto* reference = static_cast<__nv_bfloat16*>(resources.allocate(host_x.size() * 2));
+    const auto scratch_bytes = std::max(nv::nvfp4_projection_workspace_bytes(1, intermediate, hidden),
+                                      nv::nvfp4_projection_workspace_bytes(1, hidden, intermediate));
+    void* scratch = resources.allocate(scratch_bytes);
+    benchmark_cuda(cudaMemcpy(block, host_block.data(), slot_bytes, cudaMemcpyHostToDevice), "copy_expert");
+    benchmark_cuda(cudaMemcpy(x, host_x.data(), host_x.size() * 2, cudaMemcpyHostToDevice), "copy_input");
+    benchmark_cuda(cudaMemcpy(ids, host_ids.data(), host_ids.size() * 4, cudaMemcpyHostToDevice), "copy_routes");
+    benchmark_cuda(cudaMemcpy(weights, host_weights.data(), host_weights.size() * 4,
+                              cudaMemcpyHostToDevice), "copy_weights");
+    auto view = [&](int projection) {
+      const auto* base = block + projection * span;
+      return nv::Nvfp4ProjectionView{base, base + 5'898'240,
+          reinterpret_cast<const float*>(base + 6'635'520),
+          reinterpret_cast<const float*>(base + 6'635'524),
+          projection == 1 ? hidden : intermediate,
+          projection == 1 ? intermediate : hidden};
+    };
+    // Admitted M=1 projections plus the existing independent glue reference;
+    // do not derive expected bytes from the production prefill dispatcher.
+    for (int row = 0; row < rows; ++row) {
+      benchmark_cuda(nv::nvfp4_project(x + row * hidden, 1, view(0), gate,
+                      scratch, scratch_bytes, stream), "reference_w1");
+      benchmark_cuda(nv::nvfp4_project(x + row * hidden, 1, view(2), up,
+                      scratch, scratch_bytes, stream), "reference_w3");
+      reference_weighted_swiglu<<<9, 256, 0, stream>>>(gate, up, weights + row * 6, activation);
+      benchmark_cuda(cudaGetLastError(), "reference_swiglu");
+      benchmark_cuda(nv::nvfp4_project(activation, 1, view(1), reference + row * hidden,
+                      scratch, scratch_bytes, stream), "reference_w2");
+    }
+    benchmark_cuda(cudaStreamSynchronize(stream), "reference_sync");
+    std::vector<__nv_bfloat16> host_reference(host_x.size());
+    benchmark_cuda(cudaMemcpy(host_reference.data(), reference, host_reference.size() * 2,
+                              cudaMemcpyDeviceToHost), "copy_reference");
+    std::vector<float> expected(host_reference.size()), actual(host_reference.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      expected[i] = __bfloat162float(host_reference[i]);
+      if (!std::isfinite(expected[i]) || expected[i] <= 0)
+        throw PrefillBenchmarkFailure{"reference_nonpositive_or_nonfinite", 0};
+    }
+    if (rows > ring && std::memcmp(expected.data(), expected.data() + ring * hidden,
+                                  hidden * sizeof(float)) == 0)
+      throw PrefillBenchmarkFailure{"ring_tail_fixture_not_distinct", 0};
+    const auto workspace_bytes = mirage_v41_prefill_ffn_workspace_bytes_for(
+        V41ExpertBackend::nvfp4_v1, rows, ring);
+    if (workspace_bytes == 0) throw PrefillBenchmarkFailure{"workspace_size", 0};
+    void* workspace = resources.allocate(workspace_bytes);
+    void* branch = resources.allocate(host_x.size() * 2);
+    void* shared_weight = resources.allocate(hidden * intermediate);
+    void* shared_scale = resources.allocate((hidden / 32) * (intermediate / 32));
+    benchmark_cuda(cudaMemset(shared_scale, 127, (hidden / 32) * (intermediate / 32)), "shared_scale");
+    MirageV41PrefillFfnWeights shared{};
+    shared.shared_w1 = shared.shared_w2 = shared.shared_w3 = shared_weight;
+    shared.shared_w1_scale = shared.shared_w2_scale = shared.shared_w3_scale = shared_scale;
+    benchmark_cuda(mirage_v41_prefill_ffn_create_for(V41ExpertBackend::nvfp4_v1, rows, ring,
+        ring, 0, workspace, workspace_bytes, &resources.ffn), "create_prefill");
+    std::printf("{\"benchmark\":\"nvfp4_prefill_one_expert_v1\",\"kind\":\"fixture\","
+                "\"rows\":%d,\"hidden\":5120,\"intermediate\":2304,\"owner\":0,\"expert\":0,"
+                "\"owned_pairs\":%d,\"ring_pairs\":1024,\"wave_target_pairs\":1024,"
+                "\"small_path\":1,\"workspace_bytes\":%zu,\"hash\":\"fnv1a64\","
+                "\"input_hash\":\"%016llx\",\"ids_hash\":\"%016llx\","
+                "\"weights_hash\":\"%016llx\",\"expert_hash\":\"%016llx\","
+                "\"expected_hash\":\"%016llx\"}\n", rows, rows, workspace_bytes,
+                static_cast<unsigned long long>(benchmark_hash(host_x.data(), host_x.size() * 2)),
+                static_cast<unsigned long long>(benchmark_hash(host_ids.data(), host_ids.size() * 4)),
+                static_cast<unsigned long long>(benchmark_hash(host_weights.data(), host_weights.size() * 4)),
+                static_cast<unsigned long long>(benchmark_hash(host_block.data(), host_block.size())),
+                static_cast<unsigned long long>(benchmark_hash(expected.data(), expected.size() * 4)));
+    std::fflush(stdout);
+    bool all_samples_pass = true;
+    for (repeat = -1; repeat < 3; ++repeat) {
+      benchmark_cuda(cudaDeviceSynchronize(), "before_operation_sync");
+      const auto wall_start = std::chrono::steady_clock::now();
+      benchmark_cuda(cudaEventRecord(resources.start, stream), "start_event");
+      const MirageV41RowInterval interval{0, rows};
+      std::array<std::uint32_t, 192> counts{};
+      benchmark_cuda(mirage_v41_prefill_ffn_route_with(resources.ffn, &shared, x, &interval, 1,
+          ids, weights, counts.data(), stream), "route_with");
+      if (counts[0] != static_cast<std::uint32_t>(rows) ||
+          std::any_of(counts.begin() + 1, counts.end(), [](auto count) { return count != 0; }))
+        throw PrefillBenchmarkFailure{"route_counts", 0};
+      benchmark_cuda(mirage_v41_prefill_ffn_expert(resources.ffn, 0, block, stream), "expert");
+      float* y{};
+      std::size_t count{};
+      benchmark_cuda(mirage_v41_prefill_ffn_partial(resources.ffn, &y, &count, stream), "partial");
+      benchmark_cuda(cudaEventRecord(resources.stop, stream), "stop_event");
+      benchmark_cuda(cudaDeviceSynchronize(), "operation_device_sync");
+      const double wall_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - wall_start).count();
+      float event_ms{};
+      benchmark_cuda(cudaEventElapsedTime(&event_ms, resources.start, resources.stop), "event_elapsed");
+      if (y == nullptr || count != expected.size()) throw PrefillBenchmarkFailure{"partial_geometry", 0};
+      benchmark_cuda(cudaMemcpy(actual.data(), y, count * 4, cudaMemcpyDeviceToHost), "copy_partial");
+      std::size_t mismatches = 0, first_mismatch = count;
+      for (std::size_t i = 0; i < count; ++i) {
+        if (std::memcmp(&actual[i], &expected[i], sizeof(float)) != 0) {
+          if (first_mismatch == count) first_mismatch = i;
+          ++mismatches;
+        }
+      }
+      MirageV41PrefillFfnDebug debug{};
+      benchmark_cuda(mirage_v41_prefill_ffn_debug(resources.ffn, &debug), "debug");
+      std::printf("{\"benchmark\":\"nvfp4_prefill_one_expert_v1\",\"kind\":\"sample\","
+                  "\"rows\":%d,\"repeat\":%d,\"priming\":%s,\"status\":\"%s\","
+                  "\"event_scope\":\"caller_stream_route_with_expert_partial\","
+                  "\"wall_scope\":\"route_with_expert_partial_device_complete\","
+                  "\"event_ms\":%.6f,\"wall_ms\":%.6f,\"waves\":%d,\"one_stream\":%d,"
+                  "\"mismatches\":%zu,\"first_mismatch\":%lld,\"actual_hash\":\"%016llx\"}\n",
+                  rows, repeat, repeat < 0 ? "true" : "false", mismatches ? "FAIL" : "PASS",
+                  event_ms, wall_ms, debug.waves, debug.one_stream, mismatches,
+                  first_mismatch == count ? -1LL : static_cast<long long>(first_mismatch),
+                  static_cast<unsigned long long>(benchmark_hash(actual.data(), count * 4)));
+      std::fflush(stdout);
+      // Retain every measured byte-comparison failure; finish still drains the
+      // layer so all three repetitions use the same lifecycle and fixture.
+      benchmark_cuda(mirage_v41_prefill_ffn_finish(resources.ffn, nullptr, branch, stream), "finish");
+      benchmark_cuda(cudaDeviceSynchronize(), "finish_sync");
+      if (mismatches) all_samples_pass = false;
+    }
+    return all_samples_pass;
+  } catch (const PrefillBenchmarkFailure& failure) {
+    std::printf("{\"benchmark\":\"nvfp4_prefill_one_expert_v1\",\"kind\":\"failure\","
+                "\"rows\":%d,\"repeat\":%d,\"status\":\"FAIL\",\"stage\":\"%s\","
+                "\"cuda_status\":%d}\n", rows, repeat, failure.stage, failure.cuda_status);
+    std::fflush(stdout);
+    return false;
+  }
+}
+
+int benchmark_prefill(int selected_rows) {
+  int device_count{};
+  cudaDeviceProp properties{};
+  try {
+    benchmark_cuda(cudaGetDeviceCount(&device_count), "get_device_count");
+    if (device_count == 0) throw PrefillBenchmarkFailure{"no_cuda_device", 0};
+    benchmark_cuda(cudaGetDeviceProperties(&properties, 0), "get_device_properties");
+    if (properties.major != 12 || properties.minor != 1)
+      throw PrefillBenchmarkFailure{"requires_sm121", 0};
+  } catch (const PrefillBenchmarkFailure& failure) {
+    std::printf("{\"benchmark\":\"nvfp4_prefill_one_expert_v1\",\"kind\":\"failure\","
+                "\"status\":\"FAIL\",\"stage\":\"%s\",\"cuda_status\":%d}\n",
+                failure.stage, failure.cuda_status);
+    return 1;
+  }
+  int driver{}, runtime{};
+  cudaDriverGetVersion(&driver);
+  cudaRuntimeGetVersion(&runtime);
+  std::printf("{\"benchmark\":\"nvfp4_prefill_one_expert_v1\",\"kind\":\"environment\","
+              "\"sm\":121,\"driver_version\":%d,\"runtime_version\":%d,"
+              "\"shared_weights\":\"zero_legacy_mxfp4\",\"router\":\"precomputed\","
+              "\"shared_completion_in_wall\":true,\"finish_timed\":false}\n", driver, runtime);
+  bool passed = true;
+  for (const int rows : {1, 16, 128, 256, 512, 1025})
+    if (selected_rows == 0 || selected_rows == rows)
+      if (!benchmark_prefill_case(rows)) passed = false;
+  return passed ? 0 : 1;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc >= 2 && std::strcmp(argv[1], "--benchmark-prefill") == 0) {
+    int selected_rows = 0;
+    if (argc == 3) {
+      for (const int rows : {1, 16, 128, 256, 512, 1025})
+        if (std::strcmp(argv[2], std::to_string(rows).c_str()) == 0) selected_rows = rows;
+    }
+    if (argc > 3 || (argc == 3 && selected_rows == 0)) {
+      std::fputs("usage: v41_nvfp4_ffn_test --benchmark-prefill [1|16|128|256|512|1025]\n", stderr);
+      return 2;
+    }
+    return benchmark_prefill(selected_rows);
+  }
+  if (argc != 1) {
+    std::fputs("usage: v41_nvfp4_ffn_test [--benchmark-prefill [1|16|128|256|512|1025]]\n", stderr);
+    return 2;
+  }
   test_workspace_contract();
   test_plugin_identity_and_fail_closed_launch();
   test_native_cuda_gate();
