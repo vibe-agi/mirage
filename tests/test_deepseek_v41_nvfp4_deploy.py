@@ -1123,6 +1123,18 @@ def test_generation_candidate_accepted_joint_zero_keeps_canonical_env_cpu_fake(
     assert native_env['MIRAGE_V41_JOINT_ROWS']==frontend['MIRAGE_CURSOR_JOINT_ROWS']=='0'
 
 
+def test_generation_candidate_accepted_float_duty_keeps_canonical_env_cpu_fake(
+        tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,_=_generation_fixture(tmp_path,monkeypatch)
+    manifest['scheduling']={**manifest['scheduling'],'duty_percent':50.0}
+    manifest['generation_sha256']=deploy.digest({k:v for k,v in manifest.items() if k!='generation_sha256'})
+    # Candidate dictionary equality historically admits 50.0 as duty 50.
+    deploy._shape(manifest)
+    _,_,frontend=deploy.runtime_commands(manifest,manifest['hosts'][0],Path('/owned'))
+    assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT']=='50'
+
+
 @pytest.mark.parametrize('purpose,quantum,accepted',[
     ('diagnostic',1,True), ('diagnostic',4096,True),
     ('diagnostic',8192,True), ('diagnostic',32768,True),

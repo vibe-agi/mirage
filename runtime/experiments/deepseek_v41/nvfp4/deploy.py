@@ -290,6 +290,7 @@ def runtime_commands(manifest, host, state):
     target = str(state/'target.json')
     joint_rows = str(manifest['scheduling']['joint_decode']) if manifest.get('purpose') == 'diagnostic' else '0'
     quantum = str(manifest['scheduling']['quantum']) if manifest.get('purpose') == 'diagnostic' else '4096'
+    duty_percent = str(manifest['scheduling']['duty_percent']) if manifest.get('purpose') == 'diagnostic' else '50'
     argv = [host['native'],str(stage/'activation.json'),'--serve-session','--cluster',
             host['local_address'],host['peer_address'],str(manifest['tp_port']),host['peer_key_file'],
             manifest['generation_id'],manifest['connection_id']]
@@ -307,7 +308,7 @@ def runtime_commands(manifest, host, state):
         'MIRAGE_BACKEND':str(state/'attach'),'MIRAGE_CURSOR_BACKEND':'1',
         'MIRAGE_CURSOR_MAX_ACTIVE':str(manifest['active_limit']),'MIRAGE_CURSOR_QUANTUM':quantum,
         'MIRAGE_CURSOR_PREFILL_SCHEDULING':manifest['scheduling']['prefill_mode'],
-        'MIRAGE_CURSOR_PREFILL_DUTY_PERCENT':str(manifest['scheduling']['duty_percent']),
+        'MIRAGE_CURSOR_PREFILL_DUTY_PERCENT':duty_percent,
         'MIRAGE_CURSOR_JOINT_ROWS':joint_rows,'SERVER_ADDR':host.get('server_addr',''),
         'MIRAGE_CURSOR_READY_S':str(int(manifest['bounds']['ready_seconds'])),
         'MIRAGE_CURSOR_OPERATION_S':str(int(manifest['bounds']['request_seconds'])),
