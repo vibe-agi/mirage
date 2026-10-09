@@ -331,19 +331,23 @@ def _shape(manifest):
             manifest['scheduling'] == prepare.SCHEDULING, 'generation scheduling differs')
     require(type(manifest['tp_port']) is int and 1024 <= manifest['tp_port'] <= 65534,
             'TP port and port+1 must be unprivileged valid ports')
+    require(manifest['purpose'] in ('candidate','promoted','diagnostic'), 'generation purpose differs')
+    require(manifest['purpose'] != 'promoted', 'promoted mode requires pending Task8/9 receipt integration')
+    diagnostic = manifest['purpose'] == 'diagnostic'
     require(set(manifest['bounds']) == {'activation_seconds','ready_seconds','request_seconds','qualification_seconds'},
-            'finite generation bounds required')
+            'generation bounds required')
     require(all(type(v) is int and 0 < v <= 7200
-                for v in manifest['bounds'].values()), 'generation bounds invalid')
-    require(5 <= manifest['bounds']['request_seconds'] <= 120 and
-            manifest['bounds']['qualification_seconds'] >= manifest['bounds']['ready_seconds'],
+                for k,v in manifest['bounds'].items() if k != 'qualification_seconds'), 'generation bounds invalid')
+    qualification = manifest['bounds']['qualification_seconds']
+    require((diagnostic and qualification is None) or
+            (type(qualification) is int and manifest['bounds']['ready_seconds'] <= qualification <= 7200),
+            'qualification bound invalid')
+    require(5 <= manifest['bounds']['request_seconds'] <= (3600 if diagnostic else 120),
             'request/qualification bounds invalid')
     require(set(manifest['request']) == {'prompt','max_tokens'} and
             isinstance(manifest['request']['prompt'],str) and 0 < len(manifest['request']['prompt']) <= 2048 and
             type(manifest['request']['max_tokens']) is int and 1 <= manifest['request']['max_tokens'] <= 64,
             'bounded real request required')
-    require(manifest['purpose'] in ('candidate','promoted'), 'generation purpose differs')
-    require(manifest['purpose'] == 'candidate', 'promoted mode requires pending Task8/9 receipt integration')
     require(len(manifest['hosts']) == 2 and [h['rank'] for h in manifest['hosts']] == [0,1] and
             manifest['hosts'][0]['host_id'] != manifest['hosts'][1]['host_id'], 'ordered unique hosts required')
     for host in manifest['hosts']:
@@ -477,7 +481,11 @@ def validate_generation(manifest: dict) -> dict:
     _shape(manifest)
     release = _release(manifest)
     _target(manifest,release)
-    validate_component_evidence(manifest['component_evidence'],release,manifest['hosts'])
+    if manifest['purpose'] == 'diagnostic':
+        require(manifest['component_evidence'] is None and manifest['qualification'] is None,
+                'diagnostic mode must remain unqualified without component evidence')
+    else:
+        validate_component_evidence(manifest['component_evidence'],release,manifest['hosts'])
     plans = []
     observations = []
     for host, assigned, package in zip(manifest['hosts'],release['identity']['hosts'],release['identity']['packages']):
@@ -739,6 +747,11 @@ def _observe_local(payload):
             'driver':driver,'driver_version':version,'container_runtime':host['container_runtime']}
 
 
+def _qualification_deadline(manifest):
+    seconds = manifest['bounds']['qualification_seconds']
+    return None if seconds is None else guard.boottime() + seconds
+
+
 def _initialize_local(payload):
     host, manifest = payload['host'],payload['manifest']
     state = Path(host['state_root'])/manifest['generation_id']
@@ -794,7 +807,7 @@ def _initialize_local(payload):
         'frontend_sha256':frontend_artifact['sha256'],'target_file_sha256':target_file['sha256'],
         'frontend':host['frontend'],'frontend_runtime':frontend_runtime,'frontend_env':frontend,'api_token_file':host.get('api_token_file'),
         'python':host['python'],'guard_program':host['guard_program'],'verify_files':files,
-        'links':host['links'],'qualification_deadline':guard.boottime()+manifest['bounds']['qualification_seconds']}
+        'links':host['links'],'qualification_deadline':_qualification_deadline(manifest)}
     create = ['docker','create','--pull','never','--name',name,'--network','host','--gpus','all',
               '--read-only','--user',str(os.getuid())+':'+str(os.getgid()),'--cap-drop','ALL',
               '--security-opt','no-new-privileges','--security-opt','seccomp='+policy['path'],'--restart','no','--log-driver','none',
@@ -914,7 +927,7 @@ def start_generation(manifest: dict, state_dir: Path) -> dict:
     guard.put(state/'ownership.json',{'generation_id':manifest['generation_id'],'hosts':owners})
     guard.put(state/'controller-intent.json',{'controller_id':controller_id,
         'boot_id':guard.boot(),'started_at':guard.boottime(),
-        'qualification_deadline':guard.boottime()+manifest['bounds']['qualification_seconds']})
+        'qualification_deadline':_qualification_deadline(manifest)})
     fd = os.open(state/'lease.key',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
     with os.fdopen(fd,'wb') as stream:
         stream.write(os.urandom(32)); stream.flush(); os.fsync(stream.fileno())
@@ -1020,7 +1033,7 @@ def controller(state: Path):
             ADAPTER.launch(manifest['hosts'][rank],manifest)
         _transition(state,'verifying')
         ready_deadline = guard.boottime()+manifest['bounds']['ready_seconds']
-        while guard.boottime() < deadline:
+        while deadline is None or guard.boottime() < deadline:
             require(not (state/'cancel.json').exists(), 'controller cancellation')
             statuses = []
             for rank,host in enumerate(manifest['hosts']):

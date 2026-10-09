@@ -999,6 +999,56 @@ def test_generation_validate_separate_memory_and_actual_artifacts_cpu_fake(tmp_p
     with pytest.raises(deploy.DeployError,match='actual host'):
         deploy.validate_generation(manifest)
 
+def test_diagnostic_lifetime_is_unqualified_and_keeps_other_guards_cpu_fake(tmp_path,monkeypatch):
+    import copy
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    manifest,fake = _generation_fixture(tmp_path,monkeypatch)
+    def signed(value):
+        value.pop('generation_sha256',None)
+        value['generation_sha256'] = deploy.digest(value)
+        return value
+    manifest['bounds']['qualification_seconds'] = 900
+    manifest = signed(manifest)
+    assert deploy.validate_generation(manifest)['valid']
+    assert deploy._qualification_deadline(manifest) > guard.boottime()
+    candidate = copy.deepcopy(manifest)
+    candidate['bounds']['qualification_seconds'] = None
+    with pytest.raises(deploy.DeployError,match='qualification bound'):
+        deploy.validate_generation(signed(candidate))
+    candidate = copy.deepcopy(manifest)
+    candidate['bounds']['request_seconds'] = 121
+    with pytest.raises(deploy.DeployError,match='request/qualification'):
+        deploy.validate_generation(signed(candidate))
+    manifest['purpose'] = 'diagnostic'
+    manifest['bounds'].update(qualification_seconds=None,request_seconds=3600)
+    manifest = signed(manifest)
+    monkeypatch.setattr(deploy,'validate_component_evidence',lambda *args:pytest.fail('diagnostic evidence admission forbidden'))
+    assert deploy.validate_generation(manifest)['valid']
+    assert deploy._qualification_deadline(manifest) is None
+    for key,value in (('request_seconds',3601),('activation_seconds',None),('ready_seconds',0)):
+        invalid = copy.deepcopy(manifest)
+        invalid['bounds'][key] = value
+        with pytest.raises(deploy.DeployError):
+            deploy.validate_generation(signed(invalid))
+    for key in ('component_evidence','qualification'):
+        invalid = copy.deepcopy(manifest)
+        invalid[key] = {'unsupported':'qualification claim'}
+        with pytest.raises(deploy.DeployError,match='diagnostic mode must remain unqualified'):
+            deploy.validate_generation(signed(invalid))
+    fake.observations[1]['boot_id'] = 'reboot'
+    with pytest.raises(deploy.DeployError,match='host reboot'):
+        deploy.validate_generation(manifest)
+    fake.observations[1]['boot_id'] = 'boot-a'
+    for changes,reason in (({'gpu_temperature_c':85},'gpu_temperature'),
+                           ({'mem_available_bytes':8*2**30},'mem_available'),
+                           ({'now':106,'observed_at':100},'telemetry_stale')):
+        sample = _guard_sample(**changes)
+        assert guard.qualification_stop_reason(sample,None) == reason
+        fake.observations[1]['telemetry'] = sample
+        with pytest.raises(deploy.DeployError,match='usable admission telemetry'):
+            deploy.validate_generation(manifest)
+    assert guard.LEASE_SECONDS == 30
+
 
 @pytest.mark.parametrize('n',range(1,9))
 def test_generation_public_allocation_range_cpu_fake(tmp_path,monkeypatch,n):

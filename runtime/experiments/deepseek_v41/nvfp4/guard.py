@@ -513,7 +513,7 @@ def runner(state):
         previous = baseline
         while True:
             authority(state)
-            if boottime() >= intent['qualification_deadline']:
+            if intent['qualification_deadline'] is not None and boottime() >= intent['qualification_deadline']:
                 raise GuardError('qualification bound expired')
             sample = telemetry(intent)
             reason = qualification_stop_reason(sample,previous)
