@@ -1,6 +1,10 @@
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
 #include "nvfp4_projection.cuh"
+#include <cuda.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #endif
 
 #include <cstddef>
@@ -36,8 +40,75 @@ constexpr bool supported_capacity(std::size_t capacity) noexcept {
   return capacity == 1 || capacity == 2 || capacity == 16;
 }
 
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+using ProfileClock = std::chrono::steady_clock;
+struct ProfileTotals final {
+  std::size_t calls{}, routes{}, tokens{}, cuda_samples{}, timing_errors{};
+  double prepare_ms{}, enqueue_ms{}, sync_ms{}, flag_copy_ms{}, total_ms{}, cuda_ms{};
+};
+
+// One physical model lane uses an Instance serially. Events belong to the first
+// launch context; a different context skips CUDA timing rather than reusing them.
+struct OwnerProfile final {
+  bool enabled{};
+  bool attempted{};
+  CUcontext context{};
+  CUevent begin{}, end{};
+  int device{-1};
+  std::uint32_t layer{};
+  std::array<ProfileTotals, 2> totals{};
+
+  bool prepare() noexcept {
+    CUcontext current{};
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS || current == nullptr) return false;
+    if (!attempted) {
+      attempted = true;
+      context = current;
+      static_cast<void>(cuCtxGetDevice(&device));
+      if (cuEventCreate(&begin, CU_EVENT_DEFAULT) != CUDA_SUCCESS ||
+          cuEventCreate(&end, CU_EVENT_DEFAULT) != CUDA_SUCCESS) return false;
+    }
+    return current == context && begin != nullptr && end != nullptr;
+  }
+
+  void emit(std::size_t bin) const noexcept {
+    const auto& t = totals[bin];
+    const char* rank = std::getenv("MIRAGE_V41_TP_RANK");
+    std::fprintf(stderr,
+        "[v41-nvfp4-owner-profile] rank_hint=%s device=%d layer_last=%u tokens_bin=%s "
+        "calls=%zu routes=%zu tokens=%zu cuda_samples=%zu timing_errors=%zu "
+        "prepare_ms=%.3f enqueue_ms=%.3f stream_sync_ms=%.3f flag_copy_ms=%.3f "
+        "owner_ms=%.3f cuda_ms=%.3f cumulative=1\n",
+        rank == nullptr ? "unknown" : rank, device, layer, bin == 0 ? "1" : "other",
+        t.calls, t.routes, t.tokens, t.cuda_samples, t.timing_errors,
+        t.prepare_ms, t.enqueue_ms, t.sync_ms, t.flag_copy_ms, t.total_ms, t.cuda_ms);
+  }
+
+  ~OwnerProfile() noexcept {
+    if (!enabled) return;
+    for (std::size_t i = 0; i < totals.size(); ++i)
+      if (totals[i].calls % 256 != 0) emit(i);
+    if (begin == nullptr && end == nullptr) return;
+    CUcontext current{};
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS) return;
+    const bool push = current != context;
+    if (push && cuCtxPushCurrent(context) != CUDA_SUCCESS) return;
+    if (end != nullptr) static_cast<void>(cuEventDestroy(end));
+    if (begin != nullptr) static_cast<void>(cuEventDestroy(begin));
+    if (push) static_cast<void>(cuCtxPopCurrent(&current));
+  }
+};
+
+double profile_ms(ProfileClock::time_point a, ProfileClock::time_point b) noexcept {
+  return std::chrono::duration<double, std::milli>(b - a).count();
+}
+#endif
+
 struct Instance final {
   std::size_t capacity{};
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  OwnerProfile profile{};
+#endif
 };
 
 bool reject(const char** reason, const char* message) noexcept {
@@ -191,7 +262,13 @@ bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node,
 void* create(const void*, const PackageKernelDescriptor* package, const char** reason) noexcept {
   if (!validate_package(package, reason)) return nullptr;
   auto* instance = new (std::nothrow) Instance{};
-  if (instance != nullptr) instance->capacity = package->workspace_max_tokens;
+  if (instance != nullptr) {
+    instance->capacity = package->workspace_max_tokens;
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+    const char* profile = std::getenv("MIRAGE_V41_NVFP4_PROFILE");
+    instance->profile.enabled = profile != nullptr && std::string_view(profile) == "1";
+#endif
+  }
   if (instance == nullptr && reason != nullptr) *reason = "NVFP4 activation allocation failed";
   return instance;
 }
@@ -215,6 +292,9 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
 #else
   constexpr auto invalid = static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
   constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+  auto* instance = static_cast<Instance*>(opaque);
+  auto* profile = instance != nullptr && instance->profile.enabled ? &instance->profile : nullptr;
+  const auto owner_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
   if (opaque == nullptr || descriptor == nullptr || domain == nullptr ||
       routes == nullptr || hidden == nullptr || route_weights == nullptr ||
       partial == nullptr || workspace == nullptr || raw_stream == nullptr ||
@@ -255,6 +335,10 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
     if (routes[a].expert_id != routes[b].expert_id) return routes[a].expert_id < routes[b].expert_id;
     return oa < ob;
   });
+  bool cuda_timing = profile != nullptr && profile->prepare();
+  const auto enqueue_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
+  if (cuda_timing)
+    cuda_timing = cuEventRecord(profile->begin, reinterpret_cast<CUstream>(stream)) == CUDA_SUCCESS;
   if (cudaMemsetAsync(partial, 0, tokens * kHidden * sizeof(float), stream) != cudaSuccess)
     return static_cast<KernelStatusV1>(failure);
   for (std::size_t position = 0; position < route_count; ++position) {
@@ -294,11 +378,37 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
       nvfp4_check_finite(static_cast<const float*>(partial),
                          static_cast<int>(tokens * kHidden), flag, stream) != cudaSuccess)
     return static_cast<KernelStatusV1>(failure);
+  if (cuda_timing)
+    cuda_timing = cuEventRecord(profile->end, reinterpret_cast<CUstream>(stream)) == CUDA_SUCCESS;
+  const auto sync_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
   if (cudaStreamSynchronize(stream) != cudaSuccess) return static_cast<KernelStatusV1>(failure);
+  const auto copy_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
   int host_flag = 0;
   if (cudaMemcpy(&host_flag, flag, sizeof(host_flag), cudaMemcpyDeviceToHost) != cudaSuccess ||
       host_flag != 0)
     return static_cast<KernelStatusV1>(failure);
+  if (profile != nullptr) {
+    const auto owner_end = ProfileClock::now();
+    float cuda_ms{};
+    // The existing stream sync completed both events. Never add an event sync.
+    cuda_timing = cuda_timing &&
+        cuEventElapsedTime(&cuda_ms, profile->begin, profile->end) == CUDA_SUCCESS;
+    const std::size_t bin = tokens == 1 ? 0 : 1;
+    auto& t = profile->totals[bin];
+    ++t.calls;
+    t.routes += route_count;
+    t.tokens += tokens;
+    t.cuda_samples += cuda_timing ? 1 : 0;
+    t.timing_errors += cuda_timing ? 0 : 1;
+    t.prepare_ms += profile_ms(owner_begin, enqueue_begin);
+    t.enqueue_ms += profile_ms(enqueue_begin, sync_begin);
+    t.sync_ms += profile_ms(sync_begin, copy_begin);
+    t.flag_copy_ms += profile_ms(copy_begin, owner_end);
+    t.total_ms += profile_ms(owner_begin, owner_end);
+    if (cuda_timing) t.cuda_ms += cuda_ms;
+    profile->layer = domain->layer_id;
+    if (t.calls % 256 == 0) profile->emit(bin);
+  }
 #endif
   return KernelStatusV1::success;
 #endif
