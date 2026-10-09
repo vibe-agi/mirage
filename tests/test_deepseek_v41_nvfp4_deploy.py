@@ -1044,6 +1044,7 @@ def _owned_container_fixture(tmp_path,monkeypatch):
     intent={'generation_id':'a'*64,'rank':1,'boot_id':'boot-a','image':'sha256:'+'b'*64,
             'name':'owned','labels':{'mirage.rank':'1'},'entrypoint':'/python',
             'container_args':['entry'],'network':'host','mounts':[]}
+    intent['image_labels']={'image_id':intent['image'],'labels':{}}
     row={'id':'c'*64,'image':intent['image'],'name':'/owned','labels':intent['labels'],
          'path':'/python','args':['entry'],'network':'host','restart':'no','mounts':[],
          'running':True,'pid':123}
@@ -1572,6 +1573,8 @@ def test_generation_initialize_pins_seccomp_in_create_and_actual_inspection_cpu_
     monkeypatch.setattr(guard,'initialize',lambda state,spec:(captured.append(spec) or {'CPU fake':True}))
     deploy._initialize_local({'host':host,'manifest':manifest,'release':release,'controller_id':'c'*64,'lease_key':'0'*64})
     intent=captured[0]['intent']; argv=intent['create_argv']
+    # This test fakes initialize; production initialize supplies observed image metadata.
+    intent['image_labels']={'image_id':intent['image'],'labels':{}}
     assert argv[argv.index('--security-opt')+1]=='no-new-privileges'
     assert 'seccomp='+host['seccomp_policy']['path'] in argv
     assert '--privileged' not in argv and 'seccomp=unconfined' not in argv
@@ -1597,3 +1600,90 @@ def test_guard_expired_authority_inside_launch_lock_cancels_without_relocking_cp
         with pytest.raises(guard.GuardError,match='lease expired'):
             guard.authority(tmp_path,lock_held=True)
     assert guard.get(tmp_path/'cancel.json')['reason']=='lease_expired'
+
+
+@pytest.mark.parametrize('mutation',[None,'null-labels','wrong-image','extra-field','bad-label','daemon-failure'])
+def test_guard_observe_immutable_image_labels_no_environment_cpu_fake(monkeypatch,mutation):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    image='sha256:'+'b'*64
+    body={'image_id':image,'labels':{'mirage.job':'public-toolchain-install-r2','org.opencontainers.image.title':'CUDA'}}
+    if mutation=='null-labels': body['labels']=None
+    if mutation=='wrong-image': body['image_id']='sha256:'+'c'*64
+    if mutation=='extra-field': body['environment']=[]
+    if mutation=='bad-label': body['labels']['mirage.job']=False
+    calls=[]
+    def run(argv,**kwargs):
+        calls.append((argv,kwargs)); return subprocess.CompletedProcess(argv,1 if mutation=='daemon-failure' else 0,json.dumps(body),'')
+    monkeypatch.setattr(guard,'run',run)
+    if mutation not in (None,'null-labels'):
+        with pytest.raises(guard.GuardError,match='image label'): guard.observe_image_labels(image)
+    else:
+        expected=dict(body,labels=body['labels'] or {})
+        assert guard.observe_image_labels(image)==expected
+    assert len(calls)==1 and calls[0][0][:3]==['docker','image','inspect']
+    assert calls[0][0][-1]==image and 'Config.Env' not in calls[0][0][-2]
+    assert calls[0][1]['seconds']==3
+
+
+@pytest.mark.parametrize('mutation',[None,'missing-job','wrong-rank','wrong-generation','wrong-boot','wrong-release','foreign-owner','wrong-provenance','vendor-extra'])
+def test_guard_inherited_image_ownership_merge_and_cleanup_cpu_fake(tmp_path,monkeypatch,mutation):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    intent,row=_owned_container_fixture(tmp_path,monkeypatch)
+    intent['labels'].update({'mirage.generation':intent['generation_id'],'mirage.boot':intent['boot_id'],
+                             'mirage.release':'d'*64})
+    inherited={'mirage.job':'public-toolchain-install-r2','mirage.rank':'image-default',
+               'org.opencontainers.image.title':'CUDA'}
+    intent['image_labels']={'image_id':intent['image'],'labels':inherited}
+    row['labels']=dict(inherited,**intent['labels'])
+    if mutation=='missing-job': del row['labels']['mirage.job']
+    if mutation=='wrong-rank': row['labels']['mirage.rank']='image-default'
+    if mutation in ('wrong-generation','wrong-boot','wrong-release'):
+        row['labels']['mirage.'+mutation.removeprefix('wrong-')]='foreign'
+    if mutation=='foreign-owner': row['labels']['mirage.foreign']='other-generation'
+    if mutation=='wrong-provenance': intent['image_labels']['image_id']='sha256:'+'9'*64
+    if mutation=='vendor-extra': row['labels']['vendor.runtime']='unchanged namespace boundary'
+    guard.put(tmp_path/'intent.json',intent)
+    (tmp_path/'container.json').unlink()  # exercise exact-CID recovery by declared name
+    calls=[]; reads=iter((row,None))
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:next(reads))
+    monkeypatch.setattr(guard,'run',lambda argv,**kwargs:(calls.append(argv) or subprocess.CompletedProcess(argv,0)))
+    result=guard.cleanup(tmp_path,'CPU fake inherited image label')
+    if mutation in (None,'vendor-extra'):
+        assert result['confirmed_stopped']
+        assert calls==[['docker','rm','--force',row['id']]]
+        assert guard.get(tmp_path/'container.json')=={'cid':row['id'],'recovered':True}
+    else:
+        assert not result['confirmed_stopped'] and result['errors']
+        assert calls==[] and not (tmp_path/'container.json').exists()
+
+
+@pytest.mark.parametrize('supplied',[None,'matching','wrong'])
+def test_guard_initialize_freezes_actual_image_labels_before_unit_cpu_fake(tmp_path,monkeypatch,supplied):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    state=tmp_path/('a'*64)
+    image='sha256:'+'b'*64
+    intent={'image':image,'boot_id':'boot-a','generation_id':state.name,'controller_id':'c'*64,
+            'python':'/usr/bin/python3','guard_program':'/CPU-fake-guard.py','unit':'CPU-fake.service',
+            'labels':{'mirage.rank':'1','mirage.generation':state.name}}
+    observed={'image_id':image,'labels':{'mirage.job':'public-toolchain-install-r2'}}
+    if supplied:
+        intent['image_labels']=dict(observed,labels={'mirage.job':'wrong'} if supplied=='wrong' else observed['labels'])
+    calls=[]
+    def run(argv,**kwargs):
+        calls.append(argv)
+        if argv[:3]==['docker','image','inspect']:
+            assert not state.exists(),'image provenance must be observed before generation effects'
+            return subprocess.CompletedProcess(argv,0,json.dumps(observed),'')
+        assert argv[0]=='systemd-run'
+        assert guard.get(state/'intent.json')['image_labels']==observed
+        return subprocess.CompletedProcess(argv,0,'','')
+    monkeypatch.setattr(guard,'run',run); monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    specification={'intent':intent,'lease_key':'01'*32,'target':{'CPU fake':True}}
+    if supplied=='wrong':
+        with pytest.raises(guard.GuardError,match='supplied image label'):
+            guard.initialize(state,specification)
+        assert len(calls)==1 and not state.exists()
+    else:
+        guard.initialize(state,specification)
+        assert len(calls)==2 and calls[0][:3]==['docker','image','inspect']
+    assert ('image_labels' in intent)==bool(supplied),'caller input must remain unchanged'

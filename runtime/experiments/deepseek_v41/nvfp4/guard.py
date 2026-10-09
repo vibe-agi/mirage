@@ -269,6 +269,41 @@ def run(argv, seconds=5, *, deadline=None, stdin=None):
 INSPECT = '{"id":{{json .Id}},"image":{{json .Image}},"name":{{json .Name}},"labels":{{json .Config.Labels}},"path":{{json .Path}},"args":{{json .Args}},"running":{{json .State.Running}},"pid":{{json .State.Pid}},"mounts":{{json .Mounts}},"network":{{json .HostConfig.NetworkMode}},"restart":{{json .HostConfig.RestartPolicy.Name}},"devices":{{json .HostConfig.DeviceRequests}},"readonly":{{json .HostConfig.ReadonlyRootfs}},"user":{{json .Config.User}},"cap_drop":{{json .HostConfig.CapDrop}},"security_opt":{{json .HostConfig.SecurityOpt}}}'
 
 
+def _validate_image_labels(image_id, record):
+    if (not isinstance(image_id,str) or not re.fullmatch('sha256:[a-f0-9]{64}',image_id) or
+            not isinstance(record,dict) or set(record) != {'image_id','labels'} or
+            record['image_id'] != image_id or not isinstance(record['labels'],dict) or
+            any(not isinstance(k,str) or not k or not isinstance(v,str)
+                for k,v in record['labels'].items())):
+        raise GuardError('immutable image label provenance differs')
+    return record
+
+
+def observe_image_labels(image_id):
+    """Bounded immutable image metadata only: never inspect Config.Env."""
+    if not isinstance(image_id,str) or not re.fullmatch('sha256:[a-f0-9]{64}',image_id):
+        raise GuardError('immutable image label query requires full image ID')
+    selected = '{"image_id":{{json .Id}},"labels":{{json .Config.Labels}}}'
+    result = run(['docker','image','inspect','--format',selected,image_id],seconds=3)
+    if result.returncode:
+        raise GuardError('immutable image label observation unavailable')
+    record = json.loads(result.stdout)
+    if isinstance(record,dict) and record.get('labels') is None:
+        record['labels'] = {}
+    return _validate_image_labels(image_id,record)
+
+
+def _ownership_labels(intent):
+    inherited = _validate_image_labels(intent['image'],intent.get('image_labels'))['labels']
+    declared = intent['labels']
+    if (not isinstance(declared,dict) or
+            any(not isinstance(k,str) or not k or not isinstance(v,str) for k,v in declared.items())):
+        raise GuardError('declared ownership labels differ')
+    # Docker's explicit --label values override inherited values. Preserve the
+    # established ownership namespace; vendor labels remain non-authoritative.
+    return {k:v for k,v in dict(inherited,**declared).items() if k.startswith('mirage.')}
+
+
 def inspect_container(identifier, *, deadline):
     result = run(['docker', 'container', 'inspect', '--format', INSPECT, identifier], deadline=deadline)
     if result.returncode == 1 and any(('no such '+noun+': '+identifier).lower() in result.stderr.lower()
@@ -284,7 +319,7 @@ def check_container(row, intent):
         raise GuardError('full container identity missing')
     if (boot() != intent['boot_id'] or row['image'] != intent['image'] or
             row['name'] != '/'+intent['name'] or
-            {k:v for k,v in (row['labels'] or {}).items() if k.startswith('mirage.')} != intent['labels'] or
+            {k:v for k,v in (row['labels'] or {}).items() if k.startswith('mirage.')} != _ownership_labels(intent) or
             row['path'] != intent['entrypoint'] or row['args'] != intent['container_args'] or
             row['network'] != intent['network'] or row['restart'] != 'no'):
         raise GuardError('container ownership differs')
@@ -556,8 +591,13 @@ def initialize(state, specification):
             old = Path(get(prior)['state'])
             if not (old/'stop.json').exists() or not get(old/'stop.json')['confirmed_stopped']:
                 raise GuardError('previous generation is not confirmed stopped')
+        intent = dict(specification['intent'])
+        observed_labels = observe_image_labels(intent['image'])
+        if 'image_labels' in intent and intent['image_labels'] != observed_labels:
+            raise GuardError('supplied image label provenance differs')
+        intent['image_labels'] = observed_labels
+        _ownership_labels(intent)
         protect_directory(state,create=True)
-        intent = specification['intent']
         if intent['boot_id'] != boot() or intent['generation_id'] != state.name:
             raise GuardError('host generation/boot differs')
         put(state/'intent.json',intent)

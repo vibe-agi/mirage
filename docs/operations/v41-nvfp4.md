@@ -734,3 +734,23 @@ after cancellation is immediately signaled by its original identity. A lost
 Docker-create response can close only after positive owned full-CID recovery,
 successful exact removal/verified absence, and disappearance of the original
 submitter identity. Absence alone still leaves that create unconfirmed.
+
+The shared standalone `guard.initialize` observes only the selected immutable
+image's `Id` and `Config.Labels` with a three-second bound before creating the
+generation directory or unit. It freezes `{image_id, labels}` as `image_labels`
+in the durable intent. Deployment, harmless CPU proof and finite-component
+adapters all receive this behavior automatically: pass the exact full `image`
+ID and the explicit launch `labels`; do not invent or remove inherited labels.
+If an adapter supplies `image_labels`, it must exactly match the observation.
+The public `guard.observe_image_labels(image_id)` exposes the same bounded read
+for preflight; it never collects image environment values.
+
+Container ownership compares the exact effective `mirage.*` map: inherited image
+labels merged with explicit intent labels, with explicit values taking
+precedence as Docker does. This permits a pinned image's inherited build-job
+label while rejecting missing or changed inherited ownership labels and foreign
+ownership labels. Non-`mirage.*` vendor labels retain their previous
+non-authoritative status. Cleanup uses the frozen provenance record and the
+original full image/CID/name/boot/command/mount/security joins; it needs neither
+the source checkout nor another image inspection. Old incomplete intents do not
+gain this provenance retroactively—use new generation attempts after review.
