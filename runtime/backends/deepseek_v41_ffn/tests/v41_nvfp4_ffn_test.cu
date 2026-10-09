@@ -24,7 +24,7 @@ namespace {
 void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& package,
                                    const mirage::ResidentNodeDescriptorV1& node,
                                    const mirage::RoutedDomainDescriptorV1& domain,
-                                   void* instance);
+                                   void* instance, bool mapped_weights = false);
 
 void test_batched_owner_m1(const mirage::PackageKernelDescriptor& package,
                            const mirage::ResidentNodeDescriptorV1& node,
@@ -218,7 +218,7 @@ void test_plugin_identity_and_fail_closed_launch() {
   assert(unsetenv("MIRAGE_V41_NVFP4_STAGE_W2") == 0);
   test_native_routed_equivalence(good, node, domain, instance);
   assert(setenv("MIRAGE_V41_NVFP4_STAGE_W2", "1", 1) == 0);
-  test_native_routed_equivalence(good, node, domain, instance);
+  test_native_routed_equivalence(good, node, domain, instance, true);
   if (had_stage_env) assert(setenv("MIRAGE_V41_NVFP4_STAGE_W2", saved_stage_env.c_str(), 1) == 0);
   else assert(unsetenv("MIRAGE_V41_NVFP4_STAGE_W2") == 0);
   test_batched_owner_m1(good, node, domain);
@@ -228,13 +228,22 @@ void test_plugin_identity_and_fail_closed_launch() {
 struct DeviceBuffer {
   void* allocation{};
   void* data{};
-  explicit DeviceBuffer(std::size_t bytes) {
-    assert(cudaMalloc(&allocation, bytes + 4095) == cudaSuccess);
-    data = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(allocation) + 4095) &
+  bool mapped{};
+  explicit DeviceBuffer(std::size_t bytes, bool mapped_weights = false) : mapped(mapped_weights) {
+    void* alias{};
+    if (mapped) {
+      assert(cudaHostAlloc(&allocation, bytes + 4095,
+          cudaHostAllocMapped | cudaHostAllocWriteCombined) == cudaSuccess);
+      assert(cudaHostGetDevicePointer(&alias, allocation, 0) == cudaSuccess);
+    } else {
+      assert(cudaMalloc(&allocation, bytes + 4095) == cudaSuccess);
+      alias = allocation;
+    }
+    data = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(alias) + 4095) &
                                    ~std::uintptr_t(4095));
     assert(cudaMemset(data, 0, bytes) == cudaSuccess);
   }
-  ~DeviceBuffer() { cudaFree(allocation); }
+  ~DeviceBuffer() { if (mapped) cudaFreeHost(allocation); else cudaFree(allocation); }
   DeviceBuffer(const DeviceBuffer&) = delete;
   DeviceBuffer& operator=(const DeviceBuffer&) = delete;
   template <class T> T* as() { return static_cast<T*>(data); }
@@ -339,7 +348,7 @@ void test_row_weighted_swiglu() {
 void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& package,
                                    const mirage::ResidentNodeDescriptorV1& node,
                                    const mirage::RoutedDomainDescriptorV1& domain,
-                                   void* instance) {
+                                   void* instance, bool mapped_weights) {
   namespace nv = mirage::backends::deepseek_v41_ffn;
   const auto check = [](cudaError_t status) { assert(status == cudaSuccess); };
   constexpr int rows = 2, hidden = 5120, intermediate = 2304;
@@ -361,11 +370,11 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
     std::memcpy(base + 6'635'520, &scale, sizeof(float));
     std::memcpy(base + 6'635'524, &input_scale, sizeof(float));
   }
-  DeviceBuffer block(package.slot_bytes), x(rows * hidden * 2), weights(rows * 6 * 4),
+  DeviceBuffer block(package.slot_bytes, mapped_weights), x(rows * hidden * 2), weights(rows * 6 * 4),
       ids(rows * 6 * 4), partial(rows * hidden * 4), workspace(node.workspace_bytes),
       gate(intermediate * 2), up(intermediate * 2), activation(intermediate * 2),
       down(hidden * 2), projection_workspace(package.workspace_bytes_per_token);
-  check(cudaMemcpy(block.data, host_block.data(), host_block.size(), cudaMemcpyHostToDevice));
+  check(cudaMemcpy(block.data, host_block.data(), host_block.size(), cudaMemcpyDefault));
   std::vector<__nv_bfloat16> host_x(rows * hidden);
   for (int row = 0; row < rows; ++row)
     for (int col = 0; col < hidden; ++col)

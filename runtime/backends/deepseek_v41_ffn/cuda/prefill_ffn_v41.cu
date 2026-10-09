@@ -1628,7 +1628,7 @@ cudaError_t launch_nv_wave(MirageV41PrefillFfn* f, Wave& wave, cudaStream_t stre
         // scratch and the side-stream output ring are separate live regions.
         auto* staged = f->workspace + f->at.nv_gate;
         if (cudaError_t status = cudaMemcpyAsync(staged, block + nv_projection_span,
-                nv_projection_span, cudaMemcpyDeviceToDevice, stream); status != cudaSuccess)
+                nv_projection_span, cudaMemcpyDefault, stream); status != cudaSuccess)
           return status;
         down_view = {staged + nv_weight_offset, staged + nv_scale_offset,
             reinterpret_cast<const float*>(staged + nv_weight_scale_2_offset),
