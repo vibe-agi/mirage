@@ -927,6 +927,7 @@ def test_generation_runtime_exact_controls_cpu_fake(tmp_path):
     assert env['MIRAGE_V41_SIDE_SLOTS'] == env['MIRAGE_V41_AUX_POSITIONS'] == '0'
     assert env['MIRAGE_V41_RESIDENT_STATES'] == '4'
     assert env['MIRAGE_V41_PREFILL_OVERLAP'] == '0'
+    assert env['MIRAGE_V41_JOINT_ROWS'] == frontend['MIRAGE_CURSOR_JOINT_ROWS'] == '0'
     assert frontend['MIRAGE_CURSOR_PREFILL_SCHEDULING'] == 'fixed'
     assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT'] == '50'
     assert frontend['MIRAGE_CURSOR_MAX_ACTIVE'] == '3'
@@ -1062,6 +1063,49 @@ def test_generation_diagnostic_prefill_policy_and_runtime_controls_cpu_fake(
     deploy._check_health(health,manifest)
     health['resident']['prefill_scheduling']='wrong'
     with pytest.raises(deploy.DeployError,match='health allocation/scheduling differs'):
+        deploy._check_health(health,manifest)
+
+
+@pytest.mark.parametrize('purpose,n,active,width,accepted',[
+    ('diagnostic',4,4,0,True), ('diagnostic',4,4,2,True),
+    ('diagnostic',4,4,4,True), ('diagnostic',8,8,8,True),
+    ('diagnostic',2,2,2,True), ('diagnostic',4,1,0,True),
+    ('diagnostic',4,1,2,False), ('diagnostic',4,3,4,False),
+    ('diagnostic',4,4,1,False), ('diagnostic',4,4,-1,False),
+    ('diagnostic',8,8,9,False), ('diagnostic',4,4,False,False),
+    ('diagnostic',4,4,True,False), ('diagnostic',4,4,2.0,False),
+    ('diagnostic',4,4,'2',False), ('diagnostic',4,4,None,False),
+    ('candidate',4,4,2,False), ('candidate',4,4,0,True),
+])
+def test_generation_diagnostic_joint_width_env_and_health_cpu_fake(
+        tmp_path,monkeypatch,purpose,n,active,width,accepted):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,_=_generation_fixture(tmp_path,monkeypatch,n=n,active=active)
+    manifest['purpose']=purpose
+    if purpose=='diagnostic': manifest['bounds']['qualification_seconds']=None
+    manifest['scheduling']={**manifest['scheduling'],'joint_decode':width}
+    manifest['generation_sha256']=deploy.digest({k:v for k,v in manifest.items() if k!='generation_sha256'})
+    if not accepted:
+        with pytest.raises(deploy.DeployError,match='generation scheduling differs'): deploy._shape(manifest)
+        return
+    deploy._shape(manifest)
+    _,native_env,frontend=deploy.runtime_commands(manifest,manifest['hosts'][0],Path('/owned'))
+    assert native_env['MIRAGE_V41_JOINT_ROWS']==frontend['MIRAGE_CURSOR_JOINT_ROWS']==str(width)
+    health={'status':'ok','model':'deepseek-v4.1-flash','provenance':manifest['target'],
+        'resident':{'slot_count':n,'active_limit':active,'capacity':1048576,'quantum':4096,
+                    'prefill_duty_percent':50,'prefill_scheduling':'fixed'}}
+    if width:
+        health['resident']['joint']={'effective_limit':width}
+        deploy._check_health(health,manifest)
+        for reported in (0,width-1,float(width),None):
+            health['resident']['joint']={'effective_limit':reported}
+            with pytest.raises(deploy.DeployError,match='health joint negotiation differs'):
+                deploy._check_health(health,manifest)
+        health['resident'].pop('joint')
+        with pytest.raises(deploy.DeployError,match='health joint negotiation differs'):
+            deploy._check_health(health,manifest)
+    else:
+        # Existing scalar health has no joint metadata and remains compatible.
         deploy._check_health(health,manifest)
 
 

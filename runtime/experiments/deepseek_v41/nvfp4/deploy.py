@@ -297,7 +297,7 @@ def runtime_commands(manifest, host, state):
            'MIRAGE_V41_CURSOR_STDIO':'1','MIRAGE_V41_SIDE_SLOTS':'0','MIRAGE_V41_AUX_POSITIONS':'0',
            'MIRAGE_V41_SPECULATE':'0','MIRAGE_V41_LOOKAHEAD':'0',
            'MIRAGE_V41_PREFILL_OVERLAP':'1' if manifest['scheduling']['prefill_overlap'] else '0',
-           'MIRAGE_V41_JOINT_ROWS':'0','MIRAGE_V41_CHECKPOINTS':'8','MIRAGE_V41_AUX_CHECKPOINTS':'4',
+           'MIRAGE_V41_JOINT_ROWS':str(manifest['scheduling']['joint_decode']),'MIRAGE_V41_CHECKPOINTS':'8','MIRAGE_V41_AUX_CHECKPOINTS':'4',
            'MIRAGE_TP2_ACTIVATION_DEADLINE_S':str(manifest['bounds']['activation_seconds'])}
     env.update(host['network_env'])
     frontend = {'PATH':'/usr/bin:/bin','LANG':'C','MIRAGE_FRONTEND':'deepseek-v4.1-nvfp4',
@@ -306,7 +306,7 @@ def runtime_commands(manifest, host, state):
         'MIRAGE_CURSOR_MAX_ACTIVE':str(manifest['active_limit']),'MIRAGE_CURSOR_QUANTUM':'4096',
         'MIRAGE_CURSOR_PREFILL_SCHEDULING':manifest['scheduling']['prefill_mode'],
         'MIRAGE_CURSOR_PREFILL_DUTY_PERCENT':str(manifest['scheduling']['duty_percent']),
-        'MIRAGE_CURSOR_JOINT_ROWS':'0','SERVER_ADDR':host.get('server_addr',''),
+        'MIRAGE_CURSOR_JOINT_ROWS':str(manifest['scheduling']['joint_decode']),'SERVER_ADDR':host.get('server_addr',''),
         'MIRAGE_CURSOR_READY_S':str(int(manifest['bounds']['ready_seconds'])),
         'MIRAGE_CURSOR_OPERATION_S':str(int(manifest['bounds']['request_seconds'])),
         'MIRAGE_CURSOR_SHUTDOWN_S':'5','MIRAGE_CURSOR_QUEUE_S':'5',
@@ -342,8 +342,10 @@ def _shape(manifest):
                 scheduling['prefill_mode'] in ('fixed','adaptive') and
                 type(scheduling['duty_percent']) is int and 1 <= scheduling['duty_percent'] <= 100 and
                 type(scheduling['prefill_overlap']) is bool and
+                type(scheduling['joint_decode']) is int and
+                (scheduling['joint_decode'] == 0 or 2 <= scheduling['joint_decode'] <= min(active,n,8)) and
                 all(type(scheduling[k]) is type(v) and scheduling[k] == v
-                    for k,v in prepare.SCHEDULING.items() if k not in ('prefill_mode','duty_percent','prefill_overlap')),
+                    for k,v in prepare.SCHEDULING.items() if k not in ('prefill_mode','duty_percent','prefill_overlap','joint_decode')),
                 'generation scheduling differs')
     else:
         require(scheduling == prepare.SCHEDULING, 'generation scheduling differs')
@@ -1014,6 +1016,11 @@ def _check_health(health, manifest):
             resident.get('prefill_duty_percent') == manifest['scheduling']['duty_percent'] and
             resident.get('prefill_scheduling') == manifest['scheduling']['prefill_mode'],
             'health allocation/scheduling differs')
+    if manifest.get('purpose') == 'diagnostic' and manifest['scheduling']['joint_decode'] != 0:
+        joint = resident.get('joint')
+        require(type(joint) is dict and type(joint.get('effective_limit')) is int and
+                joint['effective_limit'] == manifest['scheduling']['joint_decode'],
+                'health joint negotiation differs')
 
 
 def _check_real_response(response, manifest):
