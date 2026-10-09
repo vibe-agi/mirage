@@ -20,7 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from mirage.adapters.deepseek_v41_budget import (
-    deepseek_v41_memory_budget, deepseek_v41_nvfp4_prefill_workspace_bytes,
+    EXTERNAL_BASELINE_BYTES, deepseek_v41_memory_budget, deepseek_v41_nvfp4_prefill_workspace_bytes,
     validate_nvfp4_layout,
 )
 from mirage.adapters.deepseek_v41_native_overlay import (
@@ -76,12 +76,15 @@ def _projection_scratch(layout):
 
 def _derive_profile(*, plan, rank, model_index_sha256, plan_sha256,
                     resident_pack_bytes, expert_block_count, activation,
-                    deployment, resident_states, mem_total_bytes, layout):
+                    deployment, resident_states, mem_total_bytes, layout,
+                    additional_host_reserve_bytes=0):
     layout = validate_nvfp4_layout(layout)
     if type(rank) is not int or rank not in (0,1):
         raise MirageError('NVFP4 rank must be 0 or 1')
     if type(resident_states) is not int or not 1 <= resident_states <= 8:
         raise MirageError('NVFP4 resident states must be an integer from 1 through 8')
+    if type(additional_host_reserve_bytes) is not int or additional_host_reserve_bytes < 0:
+        raise MirageError('NVFP4 additional host reserve must be a nonnegative integer')
     admitted = validate_model_plan(plan)
     if admitted.max_positions != POSITIONS or admitted.max_sessions != 1:
         raise MirageError('NVFP4 profiles require one physical lane with full 1048576-position banks')
@@ -100,6 +103,8 @@ def _derive_profile(*, plan, rank, model_index_sha256, plan_sha256,
         resident_pack_bytes=resident_pack_bytes, expert_block_count=expert_block_count,
         slot_bytes=layout.slot_bytes, resident_states=resident_states, side_slots=0,
         prefill_workspace=prefill)
+    # Reserve external host use before assigning the remaining memory to cache.
+    budget['external_baseline_bytes'] += additional_host_reserve_bytes
     rule_h = derive_rule_h(budget, mem_total_bytes=mem_total_bytes)
     act = copy.deepcopy(activation)
     act['expert_pools'][0].update(slots=rule_h['expert_slots'], stream_slots=rule_h['stream_slots'])
@@ -135,6 +140,8 @@ def _derive_profile(*, plan, rank, model_index_sha256, plan_sha256,
         'memory_budget_sha256':_digest(budget), 'activation':act,
         'activation_sha256':_digest(act), 'deployment':copy.deepcopy(deployment),
         'scheduling':dict(SCHEDULING)}
+    if additional_host_reserve_bytes:
+        profile['additional_host_reserve_bytes'] = additional_host_reserve_bytes
     profile['deployment_sha256'] = _digest({
         'source':profile['deployment'], 'activation_sha256':profile['activation_sha256'],
         'memory_budget_sha256':profile['memory_budget_sha256'],
@@ -151,7 +158,9 @@ def validate_nvfp4_profile_document(profile: dict, *, layout: Nvfp4KernelLayout)
     try:
         supplied = dict(profile); digest = supplied.pop('profile_sha256')
         count = profile['resident_states']
+        reserve = profile.get('additional_host_reserve_bytes', 0)
         if (type(count) is not int or not 1 <= count <= 8 or
+                type(reserve) is not int or reserve < 0 or
                 profile['schema_version'] != 1 or profile['kind'] != KIND or
                 type(profile['active_limit']) is not int or not 1 <= profile['active_limit'] <= count or
                 profile['positions'] != [POSITIONS]*count or
@@ -176,6 +185,7 @@ def validate_nvfp4_profile_document(profile: dict, *, layout: Nvfp4KernelLayout)
             'kernel_layout_sha256':layout.layout_sha256, 'rank':profile['rank'],
             'positions':profile['positions'],'scratch':scratch,'scheduling':SCHEDULING})
         if (budget['slot_bytes'] != layout.slot_bytes or budget['tp_rank'] != profile['rank'] or
+                budget['external_baseline_bytes'] != EXTERNAL_BASELINE_BYTES[profile['rank']] + reserve or
                 budget['os_floor_bytes'] != OS_FLOOR_BYTES or budget['stream_slots'] != 192 or
                 profile['deployment_sha256'] != expected_deployment or
                 scratch['history_bank_bytes'] != terms['runtime_state_bank'] or
@@ -222,7 +232,8 @@ def _stage_documents(stage, rank):
 
 
 def prepare_nvfp4_profile(stage: Path, *, rank: int, resident_states: int,
-                          mem_total_bytes: int, layout: Nvfp4KernelLayout) -> dict:
+                          mem_total_bytes: int, layout: Nvfp4KernelLayout,
+                          additional_host_reserve_bytes: int = 0) -> dict:
     """Derive without mutation or context clamping from a complete verified native stage."""
     layout = validate_nvfp4_layout(layout)
     stage, documents = _stage_documents(stage, rank)
@@ -245,7 +256,8 @@ def prepare_nvfp4_profile(stage: Path, *, rank: int, resident_states: int,
         plan_sha256=plan_sha, resident_pack_bytes=root['totals']['resident_pack_bytes'],
         expert_block_count=len(expert['blocks']), activation=_json(stage/'activation.json'),
         deployment=deployment, resident_states=resident_states,
-        mem_total_bytes=mem_total_bytes, layout=layout)
+        mem_total_bytes=mem_total_bytes, layout=layout,
+        additional_host_reserve_bytes=additional_host_reserve_bytes)
 
 
 def validate_nvfp4_profile(stage: Path, profile: dict, *, layout: Nvfp4KernelLayout) -> dict:
@@ -262,7 +274,8 @@ def validate_nvfp4_profile(stage: Path, profile: dict, *, layout: Nvfp4KernelLay
             _digest(budget) != profile['memory_budget_sha256']):
         raise MirageError('NVFP4 startup stage activation/budget differ from profile identities')
     expected = prepare_nvfp4_profile(stage, rank=profile['rank'],
-        resident_states=profile['resident_states'], mem_total_bytes=profile['mem_total_bytes'], layout=layout)
+        resident_states=profile['resident_states'], mem_total_bytes=profile['mem_total_bytes'], layout=layout,
+        additional_host_reserve_bytes=profile.get('additional_host_reserve_bytes', 0))
     _check_pins(consumed_pins)
     # Admission concurrency is independent of the number of allocated banks.
     # The document validator admits 1 <= active_limit <= N; preparation defaults

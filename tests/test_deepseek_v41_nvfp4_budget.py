@@ -254,6 +254,50 @@ def verified_synthetic_stage(tmp_path, monkeypatch):
     (stage/'memory-budget.json').write_text(json.dumps(profile['memory_budget']))
     return stage, profile, layout
 
+def test_additional_host_reserve_reduces_cache_and_validates_actual_stage(verified_synthetic_stage):
+    from runtime.experiments.deepseek_v41.nvfp4 import prepare
+    stage, original, layout = verified_synthetic_stage
+    inputs = dict(rank=0, resident_states=4,
+        mem_total_bytes=original['mem_total_bytes'], layout=layout)
+    assert prepare.prepare_nvfp4_profile(stage, **inputs, additional_host_reserve_bytes=0) == original
+    assert 'additional_host_reserve_bytes' not in original
+    reserve = 8 * 1024**3
+    profile = prepare.prepare_nvfp4_profile(stage, **inputs, additional_host_reserve_bytes=reserve)
+    assert profile['additional_host_reserve_bytes'] == reserve
+    assert profile['slot_count'] < original['slot_count']
+    assert profile['positions'] == original['positions'] == [1_048_576]*4
+    assert profile['active_limit'] == original['active_limit'] == 4
+    assert profile['memory_budget']['terms'] == original['memory_budget']['terms']
+    assert profile['memory_budget']['external_baseline_bytes'] == original['memory_budget']['external_baseline_bytes'] + reserve
+    assert profile['rule_h']['available_bytes'] == original['rule_h']['available_bytes'] - reserve
+    assert profile['headroom_bytes'] == OS_FLOOR_BYTES + profile['rule_h']['headroom_bytes']
+    assert profile['headroom_bytes'] < OS_FLOOR_BYTES + layout.slot_bytes
+    assert derive_rule_h(profile['memory_budget'], mem_total_bytes=inputs['mem_total_bytes']) == profile['rule_h']
+    assert prepare.validate_nvfp4_profile_document(profile, layout=layout) == profile
+    with pytest.raises(MirageError, match='stage activation/budget'):
+        prepare.validate_nvfp4_profile(stage, profile, layout=layout)
+    (stage/'activation.json').write_text(json.dumps(profile['activation']))
+    (stage/'memory-budget.json').write_text(json.dumps(profile['memory_budget']))
+    assert prepare.validate_nvfp4_profile(stage, profile, layout=layout) == profile
+    tampered = copy.deepcopy(profile)
+    tampered['additional_host_reserve_bytes'] += 1
+    tampered.pop('profile_sha256')
+    tampered['profile_sha256'] = prepare._digest(tampered)
+    with pytest.raises(MirageError, match='NVFP4 profile') as rejected:
+        prepare.validate_nvfp4_profile_document(tampered, layout=layout)
+    assert 'budget/activation/slot' in str(rejected.value.__cause__)
+    for invalid in (-1, True, 1.5, '8', None):
+        with pytest.raises(MirageError, match='reserve.*nonnegative integer'):
+            prepare.prepare_nvfp4_profile(stage, **inputs, additional_host_reserve_bytes=invalid)
+        tampered = copy.deepcopy(profile)
+        tampered['additional_host_reserve_bytes'] = invalid
+        tampered.pop('profile_sha256')
+        tampered['profile_sha256'] = prepare._digest(tampered)
+        with pytest.raises(MirageError, match='NVFP4 profile'):
+            prepare.validate_nvfp4_profile_document(tampered, layout=layout)
+    with pytest.raises(MirageError, match='Rule H'):
+        prepare.prepare_nvfp4_profile(stage, **inputs, additional_host_reserve_bytes=inputs['mem_total_bytes'])
+
 @pytest.mark.parametrize('fault', ('slots','streams','queue','budget_slot','budget_scratch','budget_root','budget_plan','activation_ceiling'))
 def test_stage_startup_rejects_corrupt_consumed_files(verified_synthetic_stage, fault):
     from runtime.experiments.deepseek_v41.nvfp4 import prepare
