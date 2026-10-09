@@ -212,7 +212,15 @@ void test_plugin_identity_and_fail_closed_launch() {
   // never reach native MXFP4/NVFP4 work.
   assert(plugin.launch(instance, &request) ==
          static_cast<std::int32_t>(mirage::KernelStatusV1::invalid_launch));
+  const char* stage_env = std::getenv("MIRAGE_V41_NVFP4_STAGE_W2");
+  const bool had_stage_env = stage_env != nullptr;
+  const std::string saved_stage_env = stage_env == nullptr ? "" : stage_env;
+  assert(unsetenv("MIRAGE_V41_NVFP4_STAGE_W2") == 0);
   test_native_routed_equivalence(good, node, domain, instance);
+  assert(setenv("MIRAGE_V41_NVFP4_STAGE_W2", "1", 1) == 0);
+  test_native_routed_equivalence(good, node, domain, instance);
+  if (had_stage_env) assert(setenv("MIRAGE_V41_NVFP4_STAGE_W2", saved_stage_env.c_str(), 1) == 0);
+  else assert(unsetenv("MIRAGE_V41_NVFP4_STAGE_W2") == 0);
   test_batched_owner_m1(good, node, domain);
   plugin.destroy(instance);
 }
@@ -504,6 +512,9 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
     check(mirage_v41_prefill_ffn_finish(ffn, nullptr, branch.data, stream));
     check(cudaStreamSynchronize(stream));
   }
+  std::uint64_t small_staged_calls{};
+  check(mirage_v41_prefill_ffn_debug_staged_w2(ffn, &small_staged_calls));
+  assert(small_staged_calls == 0); // Two-row chunks retain the original path even with flag1.
   check(cudaMemcpy(ids.data, host_ids.data(), sizeof(host_ids), cudaMemcpyHostToDevice));
   check(cudaMemcpy(weights.data, host_weights.data(), sizeof(host_weights), cudaMemcpyHostToDevice));
 
@@ -600,6 +611,11 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
     check(mirage_v41_prefill_ffn_finish(ring_ffn, nullptr, ring_branch.data, stream));
     check(cudaStreamSynchronize(stream));
   }
+  std::uint64_t ring_staged_calls{};
+  check(mirage_v41_prefill_ffn_debug_staged_w2(ring_ffn, &ring_staged_calls));
+  const char* stage_setting = std::getenv("MIRAGE_V41_NVFP4_STAGE_W2");
+  const bool stage_enabled = stage_setting != nullptr && std::strcmp(stage_setting, "1") == 0;
+  assert(stage_enabled ? ring_staged_calls > 0 : ring_staged_calls == 0);
   // M17 uses the collective projection path. A bad gathered input or a bad
   // weight on its last row must fail admission before any partial is exposed.
   for (const float bad : {std::numeric_limits<float>::quiet_NaN(),
@@ -1206,16 +1222,19 @@ bool benchmark_prefill_case(int rows) {
           ++mismatches;
         }
       }
+      std::uint64_t staged_w2_calls{};
+      benchmark_cuda(mirage_v41_prefill_ffn_debug_staged_w2(resources.ffn, &staged_w2_calls), "staged_w2_count");
       MirageV41PrefillFfnDebug debug{};
       benchmark_cuda(mirage_v41_prefill_ffn_debug(resources.ffn, &debug), "debug");
       std::printf("{\"benchmark\":\"nvfp4_prefill_one_expert_v1\",\"kind\":\"sample\","
                   "\"rows\":%d,\"repeat\":%d,\"priming\":%s,\"status\":\"%s\","
                   "\"event_scope\":\"caller_stream_route_with_expert_partial\","
                   "\"wall_scope\":\"route_with_expert_partial_device_complete\","
-                  "\"event_ms\":%.6f,\"wall_ms\":%.6f,\"waves\":%d,\"one_stream\":%d,"
+                  "\"event_ms\":%.6f,\"wall_ms\":%.6f,\"waves\":%d,\"one_stream\":%d,\"staged_w2_calls\":%llu,"
                   "\"mismatches\":%zu,\"first_mismatch\":%lld,\"actual_hash\":\"%016llx\"}\n",
                   rows, repeat, repeat < 0 ? "true" : "false", mismatches ? "FAIL" : "PASS",
-                  event_ms, wall_ms, debug.waves, debug.one_stream, mismatches,
+                  event_ms, wall_ms, debug.waves, debug.one_stream,
+                  static_cast<unsigned long long>(staged_w2_calls), mismatches,
                   first_mismatch == count ? -1LL : static_cast<long long>(first_mismatch),
                   static_cast<unsigned long long>(benchmark_hash(actual.data(), count * 4)));
       std::fflush(stdout);

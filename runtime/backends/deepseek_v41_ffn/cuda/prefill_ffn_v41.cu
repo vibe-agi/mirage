@@ -50,6 +50,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <atomic>
 #include <iterator>
 #include <new>
@@ -1523,6 +1524,8 @@ struct MirageV41PrefillFfn {
   int combined{};                            // pairs [0, combined) are in y
   int frontier{};                            // the owned Expert holding pair `combined`
   int waves{};
+  bool nv_stage_w2{};
+  std::uint64_t nv_staged_w2_calls{};
   // Test hooks (null in serving): debug copies of the up GEMM's BF16 values.
   uint16_t* debug_gate{};
   uint16_t* debug_up{};
@@ -1615,7 +1618,24 @@ cudaError_t launch_nv_wave(MirageV41PrefillFfn* f, Wave& wave, cudaStream_t stre
           status != cudaSuccess) return status;
       auto* out = f->ptr<__nv_bfloat16>(f->at.pair_out) +
                   static_cast<std::size_t>(pair % f->max_wave_pairs) * kHidden;
-      if (cudaError_t status = nvfp4_project(hidden_row, rows, w2, out, scratch,
+      auto down_view = w2;
+      const bool packed_w2 = reinterpret_cast<std::uintptr_t>(w2.weight) % 16 != 0 ||
+                             reinterpret_cast<std::uintptr_t>(w2.block_scale) % 16 != 0;
+      if (f->nv_stage_w2 && rows > 16 && packed_w2 &&
+          f->at.nv_hidden - f->at.nv_gate >= nv_projection_span) {
+        // SwiGLU consumed this chunk's gate/up on the same stream. Other
+        // chunks/experts have not computed their gate/up yet; hidden, projection
+        // scratch and the side-stream output ring are separate live regions.
+        auto* staged = f->workspace + f->at.nv_gate;
+        if (cudaError_t status = cudaMemcpyAsync(staged, block + nv_projection_span,
+                nv_projection_span, cudaMemcpyDeviceToDevice, stream); status != cudaSuccess)
+          return status;
+        down_view = {staged + nv_weight_offset, staged + nv_scale_offset,
+            reinterpret_cast<const float*>(staged + nv_weight_scale_2_offset),
+            reinterpret_cast<const float*>(staged + nv_input_scale_offset), kHidden, kInter};
+        ++f->nv_staged_w2_calls;
+      }
+      if (cudaError_t status = nvfp4_project(hidden_row, rows, down_view, out, scratch,
                                               nvfp4_projection_workspace_bytes(512, kHidden, kInter), stream);
           status != cudaSuccess)
         return status;
@@ -1891,6 +1911,9 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create_for(V41ExpertBackend backen
   f->wave_target = wave_target_pairs;
   f->owner = owner;
   f->backend = backend;
+  const char* stage_w2 = std::getenv("MIRAGE_V41_NVFP4_STAGE_W2");
+  f->nv_stage_w2 = backend == V41ExpertBackend::nvfp4_v1 && stage_w2 != nullptr &&
+                   std::strcmp(stage_w2, "1") == 0;
   f->workspace = static_cast<uint8_t*>(workspace);
   f->at = v41_prefill::layout(backend, max_rows, max_wave_pairs);
   // Mapped: route()'s publish kernel writes counts / status / span ids and the
@@ -2377,6 +2400,13 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_debug(const MirageV41PrefillFfn* f
   out->waves = f->waves;
   out->small_rows = f->small_rows;
   out->one_stream = f->one_stream ? 1 : 0;
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_debug_staged_w2(
+    const MirageV41PrefillFfn* f, std::uint64_t* calls) {
+  if (f == nullptr || calls == nullptr) return cudaErrorInvalidValue;
+  *calls = f->nv_staged_w2_calls;
   return cudaSuccess;
 }
 

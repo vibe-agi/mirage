@@ -248,6 +248,8 @@ typedef struct MirageV41PrefillFfnDebug {
   int one_stream;               // 1: tiny layer (folded planning, combines on the caller's stream)
 } MirageV41PrefillFfnDebug;
 cudaError_t mirage_v41_prefill_ffn_debug(const MirageV41PrefillFfn* ffn, MirageV41PrefillFfnDebug* out);
+// Lifetime count of optional aligned W2 copies; existing debug-struct ABI stays unchanged.
+cudaError_t mirage_v41_prefill_ffn_debug_staged_w2(const MirageV41PrefillFfn* ffn, uint64_t* calls);
 // Optional BF16 copies of every pair's gate / up / SwiGLU output ([pairs][2304],
 // absolute pair index; null to disable); for the gate's diagnostics only.
 cudaError_t mirage_v41_prefill_ffn_debug_capture(MirageV41PrefillFfn* ffn, uint16_t* gate, uint16_t* up,
