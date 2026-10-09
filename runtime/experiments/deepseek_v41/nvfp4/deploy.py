@@ -289,6 +289,7 @@ def runtime_commands(manifest, host, state):
     stage = Path(host['stage'])
     target = str(state/'target.json')
     joint_rows = str(manifest['scheduling']['joint_decode']) if manifest.get('purpose') == 'diagnostic' else '0'
+    quantum = str(manifest['scheduling']['quantum']) if manifest.get('purpose') == 'diagnostic' else '4096'
     argv = [host['native'],str(stage/'activation.json'),'--serve-session','--cluster',
             host['local_address'],host['peer_address'],str(manifest['tp_port']),host['peer_key_file'],
             manifest['generation_id'],manifest['connection_id']]
@@ -304,7 +305,7 @@ def runtime_commands(manifest, host, state):
     frontend = {'PATH':'/usr/bin:/bin','LANG':'C','MIRAGE_FRONTEND':'deepseek-v4.1-nvfp4',
         'MIRAGE_TOKENIZER':host['tokenizer'],'MIRAGE_TARGET_MANIFEST':target,
         'MIRAGE_BACKEND':str(state/'attach'),'MIRAGE_CURSOR_BACKEND':'1',
-        'MIRAGE_CURSOR_MAX_ACTIVE':str(manifest['active_limit']),'MIRAGE_CURSOR_QUANTUM':'4096',
+        'MIRAGE_CURSOR_MAX_ACTIVE':str(manifest['active_limit']),'MIRAGE_CURSOR_QUANTUM':quantum,
         'MIRAGE_CURSOR_PREFILL_SCHEDULING':manifest['scheduling']['prefill_mode'],
         'MIRAGE_CURSOR_PREFILL_DUTY_PERCENT':str(manifest['scheduling']['duty_percent']),
         'MIRAGE_CURSOR_JOINT_ROWS':joint_rows,'SERVER_ADDR':host.get('server_addr',''),
@@ -343,10 +344,11 @@ def _shape(manifest):
                 scheduling['prefill_mode'] in ('fixed','adaptive') and
                 type(scheduling['duty_percent']) is int and 1 <= scheduling['duty_percent'] <= 100 and
                 type(scheduling['prefill_overlap']) is bool and
+                type(scheduling['quantum']) is int and 1 <= scheduling['quantum'] <= 32768 and
                 type(scheduling['joint_decode']) is int and
                 (scheduling['joint_decode'] == 0 or 2 <= scheduling['joint_decode'] <= min(active,n,8)) and
                 all(type(scheduling[k]) is type(v) and scheduling[k] == v
-                    for k,v in prepare.SCHEDULING.items() if k not in ('prefill_mode','duty_percent','prefill_overlap','joint_decode')),
+                    for k,v in prepare.SCHEDULING.items() if k not in ('prefill_mode','duty_percent','prefill_overlap','joint_decode','quantum')),
                 'generation scheduling differs')
     else:
         require(scheduling == prepare.SCHEDULING, 'generation scheduling differs')
@@ -1011,9 +1013,12 @@ def _check_health(health, manifest):
     require(health.get('status') == 'ok' and health.get('provenance') == manifest['target'] and
             health.get('model') == 'deepseek-v4.1-flash', 'health provenance differs')
     resident = health.get('resident') or {}
+    diagnostic = manifest.get('purpose') == 'diagnostic'
+    quantum = manifest['scheduling']['quantum'] if diagnostic else 4096
     require(resident.get('slot_count') == manifest['resident_states'] and
             resident.get('active_limit') == manifest['active_limit'] and
-            resident.get('capacity') == 1_048_576 and resident.get('quantum') == 4096 and
+            resident.get('capacity') == 1_048_576 and resident.get('quantum') == quantum and
+            (not diagnostic or type(resident.get('quantum')) is int) and
             resident.get('prefill_duty_percent') == manifest['scheduling']['duty_percent'] and
             resident.get('prefill_scheduling') == manifest['scheduling']['prefill_mode'],
             'health allocation/scheduling differs')
