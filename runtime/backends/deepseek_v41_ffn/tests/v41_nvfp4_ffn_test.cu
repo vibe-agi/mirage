@@ -16,6 +16,8 @@
 #include <vector>
 #include <memory>
 #include <cstdlib>
+#include <fstream>
+#include <exception>
 
 namespace {
 
@@ -41,12 +43,8 @@ void test_workspace_contract() {
 #endif
 }
 
-void test_plugin_identity_and_fail_closed_launch() {
-  const auto& plugin = mirage::backends::deepseek_v41_ffn::nvfp4_routed_plugin();
-  assert(std::strcmp(plugin.plugin_id, "mirage.deepseek_v41.nvfp4.routed.v1") == 0);
-  assert(plugin.kernel_count == 1);
-  assert(std::strcmp(plugin.kernel_ids[0], "deepseek_v41.nvfp4_routed_expert.v1") == 0);
-  std::array<mirage::TensorViewDescriptor, 12> views{};
+mirage::PackageKernelDescriptor owner_package(
+    std::array<mirage::TensorViewDescriptor,12>& views,std::size_t capacity) {
   constexpr const char* roles[] = {
       "w1_weight_fp4", "w1_scale_e4m3", "w1_weight_scale_2", "w1_input_scale",
       "w2_weight_fp4", "w2_scale_e4m3", "w2_weight_scale_2", "w2_input_scale",
@@ -67,10 +65,19 @@ void test_plugin_identity_and_fail_closed_launch() {
     views[i].element_strides[0] = kind == 0 ? (w2 ? 1152 : 5120) : kind == 1 ? (w2 ? 144 : 320) : 1;
     views[i].element_strides[1] = kind < 2 ? 1 : 0;
   }
-  mirage::PackageKernelDescriptor good{
+  return {
       "deepseek_v41.nvfp4_routed_expert.v1", "sm_121",
       "nvfp4-e2m1-e4m3-group16-w4a4-v1", 19'910'656, 11'149'568,
-      views.data(), views.size(), 4096, 2};
+      views.data(), views.size(), 4096, capacity};
+}
+
+void test_plugin_identity_and_fail_closed_launch() {
+  const auto& plugin = mirage::backends::deepseek_v41_ffn::nvfp4_routed_plugin();
+  assert(std::strcmp(plugin.plugin_id, "mirage.deepseek_v41.nvfp4.routed.v1") == 0);
+  assert(plugin.kernel_count == 1);
+  assert(std::strcmp(plugin.kernel_ids[0], "deepseek_v41.nvfp4_routed_expert.v1") == 0);
+  std::array<mirage::TensorViewDescriptor, 12> views{};
+  auto good=owner_package(views,2);
   const char* reason = nullptr;
   assert(plugin.validate_package(&good, &reason));
   // Every descriptor field is part of the authenticated physical layout.
@@ -1257,9 +1264,189 @@ int benchmark_prefill(int selected_rows) {
   return passed ? 0 : 1;
 }
 
+// Volatile loads/stores make the >2xL2 eviction working set observable.
+__global__ void owner_placement_evict(volatile unsigned* words,std::size_t count,unsigned seed) {
+  for (std::size_t i=blockIdx.x*blockDim.x+threadIdx.x;i<count;i+=gridDim.x*blockDim.x)
+    words[i]=words[i]^(seed+static_cast<unsigned>(i));
+}
+
+struct OwnerPlacementResources : PrefillBenchmarkResources {
+  void* mapped_host{};
+  void* instance{};
+  ~OwnerPlacementResources() {
+    cudaDeviceSynchronize();
+    mirage::backends::deepseek_v41_ffn::nvfp4_routed_plugin().destroy(instance);
+    if (mapped_host) cudaFreeHost(mapped_host);
+  }
+};
+
+int benchmark_owner_placement(const char* path) {
+  namespace nv=mirage::backends::deepseek_v41_ffn;
+  constexpr std::size_t slot_bytes=19'910'656,payload_bytes=3*slot_bytes;
+  constexpr std::size_t hidden=5120,workspace_bytes=11'149'568;
+  constexpr int warmups=2,samples=6;
+  int native_status=0;
+  try {
+    std::ifstream input(path,std::ios::binary|std::ios::ate);
+    if (!input || input.tellg()!=static_cast<std::streamoff>(payload_bytes))
+      throw PrefillBenchmarkFailure{"payload_open_or_exact_size",0};
+    std::vector<unsigned char> payload(payload_bytes),verified(payload_bytes);
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(payload.data()),payload.size()))
+      throw PrefillBenchmarkFailure{"payload_read",0};
+    cudaDeviceProp properties{};int device{},driver{},runtime{};
+    benchmark_cuda(cudaGetDevice(&device),"get_device");
+    benchmark_cuda(cudaGetDeviceProperties(&properties,device),"get_properties");
+    if (properties.major!=12 || properties.minor!=1 || !properties.canMapHostMemory || properties.l2CacheSize<=0)
+      throw PrefillBenchmarkFailure{"requires_sm121_mapped_memory_and_l2",0};
+    benchmark_cuda(cudaDriverGetVersion(&driver),"driver_version");
+    benchmark_cuda(cudaRuntimeGetVersion(&runtime),"runtime_version");
+    const std::size_t eviction_bytes=4*static_cast<std::size_t>(properties.l2CacheSize);
+    OwnerPlacementResources resources;
+    benchmark_cuda(cudaStreamCreate(&resources.stream),"create_stream");
+    benchmark_cuda(cudaEventCreate(&resources.start),"create_start");
+    benchmark_cuda(cudaEventCreate(&resources.stop),"create_stop");
+    benchmark_cuda(cudaHostAlloc(&resources.mapped_host,payload_bytes+4095,
+        cudaHostAllocMapped|cudaHostAllocWriteCombined),"allocate_mapped_write_combined");
+    const auto host_address=reinterpret_cast<std::uintptr_t>(resources.mapped_host);
+    const auto aligned_address=(host_address+4095)&~std::uintptr_t(4095);
+    auto* mapped_host=reinterpret_cast<void*>(aligned_address);
+    void* alias{};
+    benchmark_cuda(cudaHostGetDevicePointer(&alias,resources.mapped_host,0),"mapped_device_alias");
+    auto* mapped=static_cast<unsigned char*>(alias)+(aligned_address-host_address);
+    auto* device_blocks=static_cast<unsigned char*>(resources.allocate(payload_bytes));
+    if (reinterpret_cast<std::uintptr_t>(mapped)%4096 || reinterpret_cast<std::uintptr_t>(device_blocks)%4096)
+      throw PrefillBenchmarkFailure{"expert_alignment",0};
+    std::memcpy(mapped_host,payload.data(),payload_bytes);
+    benchmark_cuda(cudaMemcpy(device_blocks,payload.data(),payload_bytes,cudaMemcpyHostToDevice),"copy_device_experts");
+    for (auto* address:{mapped,device_blocks}) {
+      benchmark_cuda(cudaMemcpy(verified.data(),address,payload_bytes,cudaMemcpyDefault),"verify_expert_copy");
+      if (verified!=payload) throw PrefillBenchmarkFailure{"expert_copy_mismatch",0};
+    }
+    cudaPointerAttributes mapped_attributes{},device_attributes{};
+    benchmark_cuda(cudaPointerGetAttributes(&mapped_attributes,mapped),"mapped_attributes");
+    benchmark_cuda(cudaPointerGetAttributes(&device_attributes,device_blocks),"device_attributes");
+    if (mapped_attributes.type!=cudaMemoryTypeHost || device_attributes.type!=cudaMemoryTypeDevice)
+      throw PrefillBenchmarkFailure{"placement_type_mismatch",0};
+    auto* x=static_cast<__nv_bfloat16*>(resources.allocate(hidden*2));
+    auto* weights=static_cast<float*>(resources.allocate(6*4));
+    auto* partial=static_cast<float*>(resources.allocate(hidden*4));
+    void* workspace=resources.allocate(workspace_bytes);
+    auto* eviction=static_cast<unsigned*>(resources.allocate(eviction_bytes));
+    std::vector<__nv_bfloat16> host_x(hidden);
+    for (std::size_t i=0;i<hidden;++i) host_x[i]=__float2bfloat16_rn((int(i%29)-14)/32.f);
+    constexpr std::array<float,6> host_weights{.125f,.25f,.0625f,.1875f,.125f,.25f};
+    benchmark_cuda(cudaMemcpy(x,host_x.data(),hidden*2,cudaMemcpyHostToDevice),"copy_input");
+    benchmark_cuda(cudaMemcpy(weights,host_weights.data(),sizeof(host_weights),cudaMemcpyHostToDevice),"copy_route_weights");
+    std::array<mirage::TensorViewDescriptor,12> views{};
+    auto package=owner_package(views,1);
+    std::array<mirage::RuntimeTensorDescriptorV1,3> tensors{{
+      {"input",hidden*2,mirage::ScalarType::bf16,2,{1,5120,0,0},{5120,1,0,0}},
+      {"route_ids",6*4,mirage::ScalarType::int32,2,{1,6,0,0},{6,1,0,0}},
+      {"route_weights",6*4,mirage::ScalarType::fp32,2,{1,6,0,0},{6,1,0,0}}}};
+    mirage::RuntimeTensorDescriptorV1 output{"output",hidden*4,mirage::ScalarType::fp32,
+      2,{1,5120,0,0},{5120,1,0,0}};
+    mirage::ResidentNodeDescriptorV1 node{"layer.0.experts",package.kernel_id,"sm_121",
+      workspace_bytes,256,tensors.data(),3,&output,1,nullptr,0,nullptr,0};
+    mirage::RoutedDomainDescriptorV1 domain{0,0,384,6};
+    if (setenv("MIRAGE_V41_NVFP4_BATCHED_OWNER","0",1)!=0)
+      throw PrefillBenchmarkFailure{"force_serial_owner",0};
+    const char* reason=nullptr;
+    const auto& plugin=nv::nvfp4_routed_plugin();
+    resources.instance=plugin.create(nullptr,&package,&reason);
+    if (!resources.instance || !plugin.validate_node(resources.instance,&node,&domain,&reason))
+      throw PrefillBenchmarkFailure{"owner_descriptor",0};
+    std::array<mirage::RoutedExpertBindingV1,3> routes{};
+    constexpr std::array<std::uint32_t,3> ordinals{5,1,3},experts{0,1,2};
+    nv::RoutedOwnerSubsetLaunch request{&node,&domain,routes.data(),ordinals.data(),experts.data(),
+      3,1,0,x,weights,partial,workspace,workspace_bytes,resources.stream};
+    std::vector<float> expected(hidden),actual(hidden);bool has_reference=false;
+    const auto operation=[&](int placement){
+      auto* blocks=placement==0?mapped:device_blocks;
+      for (unsigned r=0;r<3;++r) routes[r]={0,r,r,1,blocks+r*slot_bytes,slot_bytes};
+      benchmark_cuda(cudaEventRecord(resources.start,resources.stream),"start_event");
+      const auto begin=std::chrono::steady_clock::now();
+      native_status=static_cast<int>(nv::launch_nvfp4_owner_subset(resources.instance,request));
+      const auto end=std::chrono::steady_clock::now();
+      if (native_status!=static_cast<int>(mirage::KernelStatusV1::success))
+        throw PrefillBenchmarkFailure{"owner_launch_failure",0};
+      benchmark_cuda(cudaEventRecord(resources.stop,resources.stream),"post_return_stop_event");
+      benchmark_cuda(cudaEventSynchronize(resources.stop),"post_return_event_sync");
+      float event_ms{};
+      benchmark_cuda(cudaEventElapsedTime(&event_ms,resources.start,resources.stop),"event_elapsed");
+      benchmark_cuda(cudaMemcpy(actual.data(),partial,hidden*4,cudaMemcpyDeviceToHost),"copy_partial");
+      for (float value:actual) if (!std::isfinite(value))
+        throw PrefillBenchmarkFailure{"nonfinite_partial",0};
+      if (!has_reference) {expected=actual;has_reference=true;}
+      else if (std::memcmp(expected.data(),actual.data(),hidden*4)!=0)
+        throw PrefillBenchmarkFailure{"placement_output_mismatch",0};
+      return std::array<double,2>{std::chrono::duration<double,std::milli>(end-begin).count(),event_ms};
+    };
+    operation(1); // Device-allocation serial reference; setup is outside samples.
+    const char* profile=std::getenv("MIRAGE_V41_NVFP4_PROFILE");
+    const char* profile_setting=!profile?"unset":std::strcmp(profile,"1")==0?"1":std::strcmp(profile,"0")==0?"0":"other";
+    std::printf("{\"benchmark\":\"nvfp4_owner_placement_v1\",\"kind\":\"environment\","
+      "\"sm\":121,\"driver_version\":%d,\"runtime_version\":%d,\"l2_bytes\":%d,"
+      "\"eviction_bytes\":%zu,\"payload_bytes\":%zu,\"payload_fnv1a64\":\"%016llx\","
+      "\"mapped_pointer_type\":%d,\"device_pointer_type\":%d,\"owner_profile_enabled\":%s,"
+      "\"owner_profile_setting\":\"%s\",\"batched_owner\":false,\"tokens\":1,\"route_count\":3,\"ordinals\":[5,1,3],"
+      "\"warmups_per_placement\":%d,\"samples_per_condition\":%d,"
+      "\"output_bytes\":%zu,\"output_fnv1a64\":\"%016llx\","
+      "\"wall_scope\":\"complete_serial_owner_call\","
+      "\"event_scope\":\"external_events_including_owner_sync_flag_copy_and_host_tail\"}\n",
+      driver,runtime,properties.l2CacheSize,eviction_bytes,payload_bytes,
+      static_cast<unsigned long long>(benchmark_hash(payload.data(),payload_bytes)),
+      static_cast<int>(mapped_attributes.type),static_cast<int>(device_attributes.type),
+      profile&&std::strcmp(profile,"1")==0?"true":"false",profile_setting,warmups,samples,hidden*4,
+      static_cast<unsigned long long>(benchmark_hash(expected.data(),hidden*4)));
+    std::fflush(stdout);
+    for (int repeat=0;repeat<warmups;++repeat) for (int p=0;p<2;++p) operation(p);
+    struct Totals {double wall{},event{};unsigned count{};};
+    std::array<std::array<Totals,2>,2> totals{};unsigned eviction_seed=0;
+    for (int cold=0;cold<2;++cold) for (int repeat=0;repeat<samples;++repeat) for (int order=0;order<2;++order) {
+      const int placement=(repeat+order)%2;
+      if (cold) {
+        owner_placement_evict<<<4096,256,0,resources.stream>>>(eviction,eviction_bytes/4,++eviction_seed);
+        benchmark_cuda(cudaGetLastError(),"l2_eviction_launch");
+        benchmark_cuda(cudaStreamSynchronize(resources.stream),"l2_eviction_complete_untimed");
+      }
+      const auto elapsed=operation(placement);
+      auto& t=totals[cold][placement];t.wall+=elapsed[0];t.event+=elapsed[1];++t.count;
+      std::printf("{\"benchmark\":\"nvfp4_owner_placement_v1\",\"kind\":\"sample\","
+        "\"placement\":\"%s\",\"cache_mode\":\"%s\",\"repeat\":%d,\"order\":%d,"
+        "\"wall_ms\":%.6f,\"event_ms\":%.6f,\"output_equal\":true,\"finite\":true,\"failures\":0}\n",
+        placement==0?"mapped_write_combined":"cuda_malloc",cold?"l2_evicted_control":"warm_reused",
+        repeat,order,elapsed[0],elapsed[1]);
+    }
+    for (int cold=0;cold<2;++cold) for (int placement=0;placement<2;++placement) {
+      const auto& t=totals[cold][placement];
+      std::printf("{\"benchmark\":\"nvfp4_owner_placement_v1\",\"kind\":\"summary\","
+        "\"placement\":\"%s\",\"cache_mode\":\"%s\",\"samples\":%u,"
+        "\"wall_mean_ms\":%.6f,\"event_mean_ms\":%.6f,\"output_equal\":true,\"failures\":0}\n",
+        placement==0?"mapped_write_combined":"cuda_malloc",cold?"l2_evicted_control":"warm_reused",
+        t.count,t.wall/t.count,t.event/t.count);
+    }
+    std::fflush(stdout);return 0;
+  } catch (const PrefillBenchmarkFailure& failure) {
+    std::printf("{\"benchmark\":\"nvfp4_owner_placement_v1\",\"kind\":\"failure\",\"failures\":1,"
+      "\"stage\":\"%s\",\"cuda_status\":%d,\"native_status\":%d}\n",failure.stage,failure.cuda_status,native_status);
+  } catch (const std::exception&) {
+    std::fputs("{\"benchmark\":\"nvfp4_owner_placement_v1\",\"kind\":\"failure\",\"failures\":1,"
+      "\"stage\":\"host_exception\"}\n",stdout);
+  }
+  std::fflush(stdout);return 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc>=2 && std::strcmp(argv[1],"--benchmark-owner-placement")==0) {
+    if (argc!=3) {
+      std::fputs("usage: v41_nvfp4_ffn_test --benchmark-owner-placement PATH\n",stderr);
+      return 2;
+    }
+    return benchmark_owner_placement(argv[2]);
+  }
   if (argc >= 2 && std::strcmp(argv[1], "--benchmark-prefill") == 0) {
     int selected_rows = 0;
     if (argc == 3) {
@@ -1273,7 +1460,7 @@ int main(int argc, char** argv) {
     return benchmark_prefill(selected_rows);
   }
   if (argc != 1) {
-    std::fputs("usage: v41_nvfp4_ffn_test [--benchmark-prefill [1|16|128|256|512|1025]]\n", stderr);
+    std::fputs("usage: v41_nvfp4_ffn_test [--benchmark-prefill [1|16|128|256|512|1025] | --benchmark-owner-placement PATH]\n", stderr);
     return 2;
   }
   test_workspace_contract();
