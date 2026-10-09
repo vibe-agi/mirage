@@ -628,12 +628,14 @@ def test_build_language_preparation_rejects_unpinned_rust_archive(tmp_path):
         build._verify_language({}, identities, "sha256:" + "a" * 64)
 
 
-def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch):
+@pytest.mark.parametrize("manifest_format", ["producer_pretty", "compact"])
+def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch, manifest_format):
     """The package join reads native records, not the caller's build ID alone."""
     from types import SimpleNamespace
     from mirage.adapters import deepseek_v41_native_overlay as overlay_module
     from mirage.adapters import deepseek_v41_nvfp4_pack as pack_module
     from mirage import model_package
+    from mirage.resident_build import _canonical_sha256, _write_json_atomic
     patch = tmp_path / "overlay.safetensors"
     patch_pin = _file(patch, b"bounded-test-patch")
     monkeypatch.setattr(overlay_module, "PATCH_SHA256", patch_pin["sha256"])
@@ -663,13 +665,28 @@ def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch):
                 "base_identity": {"revision": source_doc["revision"],
                                   "source_layout_sha256": source_layout},
                 "patch": {"sha256": patch_pin["sha256"]},
-                "transform": {"id": "tp2-rowwise-column-halves-v1", "world_size": 2}}
-    _json_file(stage / "overlay-manifest.json", manifest)
-    manifest_sha = build._sha(stage / "overlay-manifest.json")
-    _json_file(stage / "overlay-provenance.json", {"manifest_sha256": manifest_sha, "tp_rank": 0})
-    overlay_id = hashlib.sha256(build._canonical(manifest)).hexdigest()
-    overlay_layout = hashlib.sha256(build._canonical({"base_layout": source_layout,
-        "patch": manifest["patch"], "transform": manifest["transform"]})).hexdigest()
+                "transform": {"id": "tp2-rowwise-column-halves-v1", "world_size": 2,
+                              "affected_tensors": ["café"]}}
+    manifest_path = stage / "overlay-manifest.json"
+    if manifest_format == "producer_pretty":
+        _write_json_atomic(manifest_path, manifest)
+    else:
+        _json_file(manifest_path, manifest)
+    raw_manifest_sha = build._sha(manifest_path)
+    manifest_sha = _canonical_sha256(manifest)
+    pretty_bytes = (json.dumps(manifest, allow_nan=False, indent=2, sort_keys=True) + "\n").encode()
+    compact_bytes = (json.dumps(manifest, allow_nan=False, sort_keys=True) + "\n").encode()
+    assert pretty_bytes != compact_bytes
+    assert manifest_path.read_bytes() == (pretty_bytes if manifest_format == "producer_pretty" else compact_bytes)
+    assert hashlib.sha256(pretty_bytes).hexdigest() != hashlib.sha256(compact_bytes).hexdigest()
+    assert raw_manifest_sha != manifest_sha
+    assert hashlib.sha256(build._canonical(manifest)).hexdigest() != manifest_sha
+    provenance_path = stage / "overlay-provenance.json"
+    provenance = {"manifest_sha256": manifest_sha, "tp_rank": 0}
+    _json_file(provenance_path, provenance)
+    overlay_id = manifest_sha
+    overlay_layout = _canonical_sha256({"base_layout": source_layout,
+        "patch": manifest["patch"], "transform": manifest["transform"]})
     model_identity = {"model_id": overlay_module.OVERLAY_MODEL,
                       "revision": f"{overlay_module.OVERLAY_REVISION}+native.{overlay_id}",
                       "source_layout_sha256": overlay_layout,
@@ -695,9 +712,11 @@ def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch):
         "quantization_id": pack_module.QUANTIZATION_ID,
         "source_receipt_sha256": source_doc["acquisition_sha256"],
         "gate_sha256": source_doc["gate_sha256"], "tokenizer_sha256": token_pin["sha256"]})
-    _json_file(stage / "overlay-verification.json", {"manifest_sha256": manifest_sha,
+    verification_path = stage / "overlay-verification.json"
+    verification = {"manifest_sha256": manifest_sha,
         "tp_rank": 0, "model_index_sha256": index_pin["sha256"], "pack_sha256": "e" * 64,
-        "payload_verified": True, "model_executed": False, "model_quality_verified": False})
+        "payload_verified": True, "model_executed": False, "model_quality_verified": False}
+    _json_file(verification_path, verification)
     inventory = tmp_path / "model-inventory.json"
     _json_file(inventory, {"schema_version": 1, "files": [
         {"path": "model.index.json", **index_pin},
@@ -713,13 +732,40 @@ def test_release_portable_package_joins_native_documents(tmp_path, monkeypatch):
               "overlay": patch_pin, "tokenizer": token_pin}
     record, facts = build._package_mapping(item, 0, common, source_path)
     assert record["build_id"] == build_id and facts["model_identity"] == model_identity
+    assert facts["overlay_id"] == manifest_sha
+    assert record["metadata"]["overlay-manifest.json"]["sha256"] == raw_manifest_sha
     assert checked == [(model, False)]
+    for receipt_path, receipt in ((provenance_path, provenance), (verification_path, verification)):
+        for wrong_sha in (raw_manifest_sha, "0" * 64):
+            _json_file(receipt_path, {**receipt, "manifest_sha256": wrong_sha})
+            with pytest.raises(BuildError, match="verification/provenance"):
+                build._package_mapping(item, 0, common, source_path)
+        _json_file(receipt_path, receipt)
+    for receipt_path, receipt, changes in (
+            (provenance_path, provenance, {"tp_rank": 1}),
+            (verification_path, verification, {"tp_rank": 1}),
+            (verification_path, verification, {"model_index_sha256": "0" * 64}),
+            (verification_path, verification, {"pack_sha256": "0" * 64}),
+            (verification_path, verification, {"payload_verified": False}),
+            (verification_path, verification, {"model_executed": True}),
+            (verification_path, verification, {"model_quality_verified": True})):
+        _json_file(receipt_path, {**receipt, **changes})
+        with pytest.raises(BuildError, match="verification/provenance"):
+            build._package_mapping(item, 0, common, source_path)
+        _json_file(receipt_path, receipt)
     with pytest.raises(BuildError, match="producer"):
         build._package_mapping({**item, "build_id": "f" * 64}, 0, common, source_path)
     bad_source = tmp_path / "source-bad.json"
     _json_file(bad_source, {**source_doc, "revision": "wrong"})
     with pytest.raises(BuildError, match="producer"):
         build._package_mapping(item, 0, common, bad_source)
+    changed_manifest = {**manifest, "transform": {**manifest["transform"], "world_size": 4}}
+    if manifest_format == "producer_pretty":
+        _write_json_atomic(manifest_path, changed_manifest)
+    else:
+        _json_file(manifest_path, changed_manifest)
+    with pytest.raises(BuildError, match="overlay/model/package content"):
+        build._package_mapping(item, 0, common, source_path)
 
 
 def test_release_native_pack_inventory_must_match_native_declared_hash(tmp_path):

@@ -1214,6 +1214,7 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> 
     from mirage.adapters.deepseek_v41_native_overlay import OVERLAY_MODEL, OVERLAY_REVISION, PATCH_SHA256
     from mirage.adapters.deepseek_v41_nvfp4_pack import KERNEL_ID, QUANTIZATION_ID, load_nvfp4_kernel_layout
     from mirage.model_package import verify_model_package
+    from mirage.resident_build import _canonical_sha256
     from mirage.errors import MirageError
     _strict(item, {"rank", "root", "inventory", "build_id", "package_sha256"}, "package")
     if item["rank"] != rank or not all(isinstance(item[k], str) and HEX.fullmatch(item[k])
@@ -1264,10 +1265,13 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> 
             common["overlay"]["sha256"] != PATCH_SHA256):
         raise BuildError("package/common source/layout/overlay/tokenizer joins differ")
     model_identity = model.get("identity", {})
-    overlay_id = hashlib.sha256(_canonical(overlay)).hexdigest()
-    expected_source_layout = hashlib.sha256(_canonical({"base_layout":
-        overlay.get("base_identity", {}).get("source_layout_sha256"),
-        "patch": overlay.get("patch"), "transform": overlay.get("transform")})).hexdigest()
+    try:
+        overlay_id = _canonical_sha256(overlay)
+        expected_source_layout = _canonical_sha256({"base_layout":
+            overlay.get("base_identity", {}).get("source_layout_sha256"),
+            "patch": overlay.get("patch"), "transform": overlay.get("transform")})
+    except MirageError as exc:
+        raise BuildError("native overlay identity must be finite JSON") from exc
     if (overlay.get("kind") != "deepseek-v41-native-overlay-content" or
             overlay.get("patch", {}).get("sha256") != PATCH_SHA256 or
             overlay.get("base_identity", {}).get("revision") != source["revision"] or
@@ -1281,9 +1285,9 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> 
             producer.get("kernel_id") != KERNEL_ID or producer.get("quantization_id") != QUANTIZATION_ID):
         raise BuildError("native overlay/model/package content joins differ")
     resident = _json(root / "resident/index.json")
-    if (overlay_provenance.get("manifest_sha256") != _sha(stage / "overlay-manifest.json") or
+    if (overlay_provenance.get("manifest_sha256") != overlay_id or
             overlay_provenance.get("tp_rank") != rank or
-            overlay_verification.get("manifest_sha256") != _sha(stage / "overlay-manifest.json") or
+            overlay_verification.get("manifest_sha256") != overlay_id or
             overlay_verification.get("tp_rank") != rank or
             overlay_verification.get("model_index_sha256") != item["package_sha256"] or
             overlay_verification.get("pack_sha256") != resident.get("pack_sha256") or
