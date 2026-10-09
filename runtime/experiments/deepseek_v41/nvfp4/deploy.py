@@ -303,7 +303,8 @@ def runtime_commands(manifest, host, state):
         'MIRAGE_TOKENIZER':host['tokenizer'],'MIRAGE_TARGET_MANIFEST':target,
         'MIRAGE_BACKEND':str(state/'attach'),'MIRAGE_CURSOR_BACKEND':'1',
         'MIRAGE_CURSOR_MAX_ACTIVE':str(manifest['active_limit']),'MIRAGE_CURSOR_QUANTUM':'4096',
-        'MIRAGE_CURSOR_PREFILL_SCHEDULING':'fixed','MIRAGE_CURSOR_PREFILL_DUTY_PERCENT':'50',
+        'MIRAGE_CURSOR_PREFILL_SCHEDULING':manifest['scheduling']['prefill_mode'],
+        'MIRAGE_CURSOR_PREFILL_DUTY_PERCENT':str(manifest['scheduling']['duty_percent']),
         'MIRAGE_CURSOR_JOINT_ROWS':'0','SERVER_ADDR':host.get('server_addr',''),
         'MIRAGE_CURSOR_READY_S':str(int(manifest['bounds']['ready_seconds'])),
         'MIRAGE_CURSOR_OPERATION_S':str(int(manifest['bounds']['request_seconds'])),
@@ -327,13 +328,23 @@ def _shape(manifest):
     n, active = manifest['resident_states'],manifest['active_limit']
     require(type(n) is int and 1 <= n <= 8 and type(active) is int and 1 <= active <= n,
             'resident/active count outside public range')
-    require(manifest['positions'] == [1_048_576]*n and manifest['physical_lanes'] == 1 and
-            manifest['scheduling'] == prepare.SCHEDULING, 'generation scheduling differs')
+    require(manifest['positions'] == [1_048_576]*n and manifest['physical_lanes'] == 1,
+            'generation scheduling differs')
     require(type(manifest['tp_port']) is int and 1024 <= manifest['tp_port'] <= 65534,
             'TP port and port+1 must be unprivileged valid ports')
     require(manifest['purpose'] in ('candidate','promoted','diagnostic'), 'generation purpose differs')
     require(manifest['purpose'] != 'promoted', 'promoted mode requires pending Task8/9 receipt integration')
     diagnostic = manifest['purpose'] == 'diagnostic'
+    scheduling = manifest['scheduling']
+    if diagnostic:
+        require(type(scheduling) is dict and set(scheduling) == set(prepare.SCHEDULING) and
+                scheduling['prefill_mode'] in ('fixed','adaptive') and
+                type(scheduling['duty_percent']) is int and 1 <= scheduling['duty_percent'] <= 100 and
+                all(type(scheduling[k]) is type(v) and scheduling[k] == v
+                    for k,v in prepare.SCHEDULING.items() if k not in ('prefill_mode','duty_percent')),
+                'generation scheduling differs')
+    else:
+        require(scheduling == prepare.SCHEDULING, 'generation scheduling differs')
     require(set(manifest['bounds']) == {'activation_seconds','ready_seconds','request_seconds','qualification_seconds'},
             'generation bounds required')
     require(all(type(v) is int and 0 < v <= 7200
@@ -998,7 +1009,8 @@ def _check_health(health, manifest):
     require(resident.get('slot_count') == manifest['resident_states'] and
             resident.get('active_limit') == manifest['active_limit'] and
             resident.get('capacity') == 1_048_576 and resident.get('quantum') == 4096 and
-            resident.get('prefill_duty_percent') == 50 and resident.get('prefill_scheduling') == 'fixed',
+            resident.get('prefill_duty_percent') == manifest['scheduling']['duty_percent'] and
+            resident.get('prefill_scheduling') == manifest['scheduling']['prefill_mode'],
             'health allocation/scheduling differs')
 
 

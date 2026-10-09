@@ -919,13 +919,15 @@ def test_generation_runtime_exact_controls_cpu_fake(tmp_path):
             'peer_address':'10.10.12.21','peer_key_file':'/secret/peer','tokenizer':'/tokenizer',
             'frontend':'/build/frontend','server_addr':'127.0.0.1:18972','network_env':{}}
     manifest = {'generation_id':'a'*64,'connection_id':'b'*64,'resident_states':4,
-                'active_limit':3,'tp_port':19000,'bounds':{'activation_seconds':90,
+                'active_limit':3,'tp_port':19000,'scheduling':dict(deploy.prepare.SCHEDULING),'bounds':{'activation_seconds':90,
                 'request_seconds':30,'ready_seconds':90}}
     native, env, frontend = deploy.runtime_commands(manifest, host, Path('/owned'))
     assert native == ['/build/serve','/rank/activation.json','--serve-session','--cluster',
                       '10.10.12.11','10.10.12.21','19000','/secret/peer','a'*64,'b'*64]
     assert env['MIRAGE_V41_SIDE_SLOTS'] == env['MIRAGE_V41_AUX_POSITIONS'] == '0'
     assert env['MIRAGE_V41_RESIDENT_STATES'] == '4'
+    assert frontend['MIRAGE_CURSOR_PREFILL_SCHEDULING'] == 'fixed'
+    assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT'] == '50'
     assert frontend['MIRAGE_CURSOR_MAX_ACTIVE'] == '3'
     assert frontend['MIRAGE_BACKEND'] == '/owned/attach'
     assert 'MIRAGE_API_KEY' not in frontend
@@ -1009,6 +1011,48 @@ def test_generation_rdma_policy_is_explicit_and_diagnostic_only_cpu_fake(
         deploy._shape(manifest)
     else:
         with pytest.raises(deploy.DeployError): deploy._shape(manifest)
+
+
+@pytest.mark.parametrize('purpose,changes,accepted',[
+    ('diagnostic',{'prefill_mode':'adaptive'},True),
+    ('diagnostic',{'duty_percent':1},True),
+    ('diagnostic',{'duty_percent':100},True),
+    ('candidate',{'prefill_mode':'adaptive'},False),
+    ('candidate',{'duty_percent':49},False),
+    ('diagnostic',{'prefill_mode':'unknown'},False),
+    ('diagnostic',{'prefill_mode':None},False),
+    ('diagnostic',{'duty_percent':0},False),
+    ('diagnostic',{'duty_percent':101},False),
+    ('diagnostic',{'duty_percent':True},False),
+    ('diagnostic',{'duty_percent':'50'},False),
+    ('diagnostic',{'duty_percent':50.0},False),
+    ('diagnostic',{'quantum':1},False),
+    ('diagnostic',{'speculation':True},False),
+    ('diagnostic',{'extra':'policy'},False),
+])
+def test_generation_diagnostic_prefill_policy_and_runtime_controls_cpu_fake(
+        tmp_path,monkeypatch,purpose,changes,accepted):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,_=_generation_fixture(tmp_path,monkeypatch)
+    manifest['purpose']=purpose
+    if purpose=='diagnostic': manifest['bounds']['qualification_seconds']=None
+    manifest['scheduling']={**manifest['scheduling'],**changes}
+    manifest['generation_sha256']=deploy.digest({k:v for k,v in manifest.items() if k!='generation_sha256'})
+    if not accepted:
+        with pytest.raises(deploy.DeployError,match='generation scheduling differs'): deploy._shape(manifest)
+        return
+    deploy._shape(manifest)
+    _,_,frontend=deploy.runtime_commands(manifest,manifest['hosts'][0],Path('/owned'))
+    policy=manifest['scheduling']
+    assert frontend['MIRAGE_CURSOR_PREFILL_SCHEDULING']==policy['prefill_mode']
+    assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT']==str(policy['duty_percent'])
+    health={'status':'ok','model':'deepseek-v4.1-flash','provenance':manifest['target'],
+        'resident':{'slot_count':4,'active_limit':4,'capacity':1048576,'quantum':4096,
+                    'prefill_duty_percent':policy['duty_percent'],'prefill_scheduling':policy['prefill_mode']}}
+    deploy._check_health(health,manifest)
+    health['resident']['prefill_scheduling']='wrong'
+    with pytest.raises(deploy.DeployError,match='health allocation/scheduling differs'):
+        deploy._check_health(health,manifest)
 
 
 def test_generation_validate_separate_memory_and_actual_artifacts_cpu_fake(tmp_path,monkeypatch):
@@ -1686,7 +1730,7 @@ def test_generation_initialize_pins_seccomp_in_create_and_actual_inspection_cpu_
     local={'artifacts':artifacts,'aot':{'cubins':[]},'runtime_libraries':{'libraries':{}}}
     release={'build_id':'f'*64,'identity':{'hosts':[{},local]}}
     manifest={'target':{'release_build_id':'f'*64},'generation_id':'a'*64,'connection_id':'c'*64,
-        'resident_states':4,'active_limit':4,'tp_port':19000,'bounds':{'activation_seconds':30,
+        'resident_states':4,'active_limit':4,'tp_port':19000,'scheduling':dict(deploy.prepare.SCHEDULING),'bounds':{'activation_seconds':30,
         'ready_seconds':30,'request_seconds':10,'qualification_seconds':60}}
     captured=[]
     monkeypatch.setattr(guard,'initialize',lambda state,spec:(captured.append(spec) or {'CPU fake':True}))
