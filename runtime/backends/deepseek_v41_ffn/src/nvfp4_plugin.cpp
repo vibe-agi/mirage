@@ -108,6 +108,7 @@ struct Instance final {
   std::size_t capacity{};
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   OwnerProfile profile{};
+  bool batched_owner{};
 #endif
 };
 
@@ -267,6 +268,8 @@ void* create(const void*, const PackageKernelDescriptor* package, const char** r
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
     const char* profile = std::getenv("MIRAGE_V41_NVFP4_PROFILE");
     instance->profile.enabled = profile != nullptr && std::string_view(profile) == "1";
+    const char* batch = std::getenv("MIRAGE_V41_NVFP4_BATCHED_OWNER");
+    instance->batched_owner = batch != nullptr && std::string_view(batch) == "1";
 #endif
   }
   if (instance == nullptr && reason != nullptr) *reason = "NVFP4 activation allocation failed";
@@ -339,37 +342,51 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
   const auto enqueue_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
   if (cuda_timing)
     cuda_timing = cuEventRecord(profile->begin, reinterpret_cast<CUstream>(stream)) == CUDA_SUCCESS;
-  if (cudaMemsetAsync(partial, 0, tokens * kHidden * sizeof(float), stream) != cudaSuccess)
-    return static_cast<KernelStatusV1>(failure);
-  for (std::size_t position = 0; position < route_count; ++position) {
-    const auto i = order[position];
-    const auto& binding = routes[i];
-    const auto ordinal = ordinals == nullptr ? i : ordinals[i];
-    const auto token = ordinal / kTopK;
-    const auto* base = static_cast<const std::byte*>(binding.device_block);
-    auto view = [&](std::size_t projection) {
-      Nvfp4ProjectionView result{};
-      result.weight = base + projection * 6'635'528;
-      result.block_scale = base + projection * 6'635'528 + 5'898'240;
-      result.weight_scale_2 = reinterpret_cast<const float*>(base + projection * 6'635'528 + 6'635'520);
-      result.input_scale = reinterpret_cast<const float*>(base + projection * 6'635'528 + 6'635'524);
-      result.n = projection == 1 ? 5120 : 2304;
-      result.k = projection == 1 ? 2304 : 5120;
-      return result;
-    };
-    const auto* row = static_cast<const __nv_bfloat16*>(hidden) + token * kHidden;
-    auto* gate = reinterpret_cast<__nv_bfloat16*>(scratch + gate_offset);
-    auto* up = reinterpret_cast<__nv_bfloat16*>(scratch + up_offset);
-    auto* activation = reinterpret_cast<__nv_bfloat16*>(scratch + activation_offset);
-    auto* down = reinterpret_cast<__nv_bfloat16*>(scratch + down_offset);
-    if (nvfp4_project(row, 1, view(0), gate, scratch, projection_ws, stream) != cudaSuccess ||
-        nvfp4_project(row, 1, view(2), up, scratch, projection_ws, stream) != cudaSuccess ||
-        nvfp4_weighted_swiglu(gate, up, static_cast<const float*>(route_weights) + ordinal,
-                             activation, 2304, stream) != cudaSuccess ||
-        nvfp4_project(activation, 1, view(1), down, scratch, projection_ws, stream) != cudaSuccess ||
-        nvfp4_accumulate(down, static_cast<float*>(partial) + token * kHidden,
-                         nullptr, 1, kHidden, stream) != cudaSuccess)
+  if (instance->batched_owner && tokens == 1 && route_count <= kTopK) {
+    Nvfp4OwnerBatchM1 batch{};
+    batch.count = static_cast<unsigned>(route_count);
+    for (std::size_t position = 0; position < route_count; ++position) {
+      const auto i = order[position];
+      batch.blocks[position] = routes[i].device_block;
+      batch.ordinals[position] = static_cast<unsigned>(ordinals == nullptr ? i : ordinals[i]);
+    }
+    if (nvfp4_owner_batch_m1(static_cast<const __nv_bfloat16*>(hidden),
+          static_cast<const float*>(route_weights), batch, static_cast<float*>(partial),
+          workspace, workspace_bytes, stream) != cudaSuccess)
       return static_cast<KernelStatusV1>(failure);
+  } else {
+    if (cudaMemsetAsync(partial, 0, tokens * kHidden * sizeof(float), stream) != cudaSuccess)
+      return static_cast<KernelStatusV1>(failure);
+    for (std::size_t position = 0; position < route_count; ++position) {
+      const auto i = order[position];
+      const auto& binding = routes[i];
+      const auto ordinal = ordinals == nullptr ? i : ordinals[i];
+      const auto token = ordinal / kTopK;
+      const auto* base = static_cast<const std::byte*>(binding.device_block);
+      auto view = [&](std::size_t projection) {
+        Nvfp4ProjectionView result{};
+        result.weight = base + projection * 6'635'528;
+        result.block_scale = base + projection * 6'635'528 + 5'898'240;
+        result.weight_scale_2 = reinterpret_cast<const float*>(base + projection * 6'635'528 + 6'635'520);
+        result.input_scale = reinterpret_cast<const float*>(base + projection * 6'635'528 + 6'635'524);
+        result.n = projection == 1 ? 5120 : 2304;
+        result.k = projection == 1 ? 2304 : 5120;
+        return result;
+      };
+      const auto* row = static_cast<const __nv_bfloat16*>(hidden) + token * kHidden;
+      auto* gate = reinterpret_cast<__nv_bfloat16*>(scratch + gate_offset);
+      auto* up = reinterpret_cast<__nv_bfloat16*>(scratch + up_offset);
+      auto* activation = reinterpret_cast<__nv_bfloat16*>(scratch + activation_offset);
+      auto* down = reinterpret_cast<__nv_bfloat16*>(scratch + down_offset);
+      if (nvfp4_project(row, 1, view(0), gate, scratch, projection_ws, stream) != cudaSuccess ||
+          nvfp4_project(row, 1, view(2), up, scratch, projection_ws, stream) != cudaSuccess ||
+          nvfp4_weighted_swiglu(gate, up, static_cast<const float*>(route_weights) + ordinal,
+                               activation, 2304, stream) != cudaSuccess ||
+          nvfp4_project(activation, 1, view(1), down, scratch, projection_ws, stream) != cudaSuccess ||
+          nvfp4_accumulate(down, static_cast<float*>(partial) + token * kHidden,
+                           nullptr, 1, kHidden, stream) != cudaSuccess)
+        return static_cast<KernelStatusV1>(failure);
+    }
   }
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   auto* flag = reinterpret_cast<int*>(static_cast<std::byte*>(workspace) +

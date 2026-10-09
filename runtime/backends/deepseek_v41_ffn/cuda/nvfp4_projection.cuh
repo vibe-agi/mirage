@@ -43,4 +43,13 @@ cudaError_t nvfp4_add_fp32(const float* source, float* destination, int count,
                            cudaStream_t stream);
 cudaError_t nvfp4_check_finite(const float* values, int count, int* flag,
                                cudaStream_t stream);
+// Passed by value as kernel arguments; these pointers refer only to device blocks.
+struct Nvfp4OwnerBatchM1 {
+ const void* blocks[6]{};
+ unsigned ordinals[6]{};
+ unsigned count{};
+};
+cudaError_t nvfp4_owner_batch_m1(const __nv_bfloat16* hidden, const float* route_weights,
+ Nvfp4OwnerBatchM1 routes, float* partial, void* workspace, std::size_t bytes,
+ cudaStream_t stream);
 }

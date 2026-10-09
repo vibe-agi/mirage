@@ -14,6 +14,8 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <vector>
+#include <memory>
+#include <cstdlib>
 
 namespace {
 
@@ -21,6 +23,10 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
                                    const mirage::ResidentNodeDescriptorV1& node,
                                    const mirage::RoutedDomainDescriptorV1& domain,
                                    void* instance);
+
+void test_batched_owner_m1(const mirage::PackageKernelDescriptor& package,
+                           const mirage::ResidentNodeDescriptorV1& node,
+                           const mirage::RoutedDomainDescriptorV1& domain);
 
 void test_workspace_contract() {
   const auto old_bytes = mirage_v41_prefill_ffn_workspace_bytes(32768, 16384);
@@ -200,6 +206,7 @@ void test_plugin_identity_and_fail_closed_launch() {
   assert(plugin.launch(instance, &request) ==
          static_cast<std::int32_t>(mirage::KernelStatusV1::invalid_launch));
   test_native_routed_equivalence(good, node, domain, instance);
+  test_batched_owner_m1(good, node, domain);
   plugin.destroy(instance);
 }
 
@@ -631,6 +638,177 @@ void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& packa
   }
   check(cudaDeviceSynchronize());
   mirage_v41_prefill_ffn_destroy(ffn);
+  check(cudaStreamDestroy(stream));
+}
+
+void test_batched_owner_m1(const mirage::PackageKernelDescriptor& package,
+                           const mirage::ResidentNodeDescriptorV1& original_node,
+                           const mirage::RoutedDomainDescriptorV1& domain) {
+  namespace nv = mirage::backends::deepseek_v41_ffn;
+  const auto check = [](cudaError_t status) { assert(status == cudaSuccess); };
+  constexpr std::size_t hidden=5120, intermediate=2304, span=6'635'528;
+  constexpr std::size_t batch_bytes=5'563'648, guard_bytes=256;
+  const auto& plugin=nv::nvfp4_routed_plugin();
+  std::array<std::unique_ptr<DeviceBuffer>,6> blocks;
+  std::array<std::array<float,3>,6> input_scales{}, weight_scales{};
+  for (int r=0;r<6;++r) {
+    std::vector<unsigned char> payload(package.slot_bytes,0);
+    for (int p=0;p<3;++p) {
+      auto* base=payload.data()+p*span;
+      std::fill(base,base+5'898'240,(p==1 && r==1)?0xaa:0x22);
+      std::fill(base+5'898'240,base+6'635'520,0x38);
+      // Routes 0/1 have opposite large down terms, route 2 a tiny term.
+      // Later routes vary both calibrated scales, independently per projection.
+      weight_scales[r][p]=p==1?(r<2?4.f:r==2?1.f/67108864:std::ldexp(1.f,-12-r)):
+          std::ldexp(1.f,-12-(p==2?1:0)-(r>=3?r-2:0));
+      input_scales[r][p]=std::ldexp(1.f,-8+(p==2?1:0)+(r>=3?r-2:0));
+      std::memcpy(base+6'635'520,&weight_scales[r][p],4);
+      std::memcpy(base+6'635'524,&input_scales[r][p],4);
+    }
+    blocks[r]=std::make_unique<DeviceBuffer>(package.slot_bytes);
+    check(cudaMemcpy(blocks[r]->data,payload.data(),payload.size(),cudaMemcpyHostToDevice));
+  }
+  DeviceBuffer x(hidden*2), weights(6*4), partial(hidden*4+2*guard_bytes);
+  std::vector<__nv_bfloat16> host_x(hidden);
+  for (std::size_t i=0;i<hidden;++i) host_x[i]=__float2bfloat16_rn((int(i%13)-3)/32.f);
+  const std::array<float,6> host_weights{-.25f,.125f,.375f,1.25f,.375f,.375f};
+  check(cudaMemcpy(x.data,host_x.data(),hidden*2,cudaMemcpyHostToDevice));
+  check(cudaMemcpy(weights.data,host_weights.data(),sizeof(host_weights),cudaMemcpyHostToDevice));
+  cudaStream_t stream{};check(cudaStreamCreate(&stream));
+  auto* output=partial.as<unsigned char>()+guard_bytes;
+  const auto check_guard=[&](const void* address){
+    std::array<unsigned char,guard_bytes> bytes{};
+    check(cudaMemcpy(bytes.data(),address,bytes.size(),cudaMemcpyDeviceToHost));
+    for (auto value:bytes) assert(value==0x5a);
+  };
+  const char* old=std::getenv("MIRAGE_V41_NVFP4_BATCHED_OWNER");
+  const bool had_old=old!=nullptr;const std::string saved=old?old:"";
+  for (const std::size_t capacity:{1U,2U,16U}) {
+    auto local_package=package;local_package.workspace_max_tokens=capacity;
+    std::array<mirage::RuntimeTensorDescriptorV1,3> inputs{};
+    for (std::size_t i=0;i<inputs.size();++i) {
+      inputs[i]=original_node.inputs[i];
+      inputs[i].bytes=inputs[i].bytes/static_cast<std::size_t>(inputs[i].shape[0])*capacity;
+      inputs[i].shape[0]=capacity;
+    }
+    auto tensor=original_node.outputs[0];
+    tensor.bytes=capacity*hidden*4;tensor.shape[0]=capacity;
+    auto node=original_node;node.inputs=inputs.data();node.outputs=&tensor;
+    node.workspace_bytes=capacity*package.workspace_bytes_per_token;
+    DeviceBuffer scratch(node.workspace_bytes+2*guard_bytes);
+    auto* workspace=scratch.as<unsigned char>()+guard_bytes;
+    const char* reason=nullptr;
+    assert(setenv("MIRAGE_V41_NVFP4_BATCHED_OWNER","0",1)==0);
+    auto* serial=plugin.create(nullptr,&local_package,&reason);assert(serial);
+    assert(setenv("MIRAGE_V41_NVFP4_BATCHED_OWNER","1",1)==0);
+    auto* batch=plugin.create(nullptr,&local_package,&reason);assert(batch);
+    assert(plugin.validate_node(batch,&node,&domain,&reason));
+    std::array<mirage::RoutedExpertBindingV1,6> routes{};
+    std::array<std::uint32_t,6> ordinals{}, experts{};
+    constexpr std::array<unsigned,6> arrival{2,0,1,5,4,3}, ordinal{5,2,4,0,3,1};
+    nv::RoutedOwnerSubsetLaunch request{&node,&domain,routes.data(),ordinals.data(),experts.data(),
+        0,1,0,x.data,weights.data,output,workspace,node.workspace_bytes,stream};
+    const auto run=[&](void* instance,mirage::KernelStatusV1 expected){
+      check(cudaMemset(scratch.data,0x5a,node.workspace_bytes+2*guard_bytes));
+      check(cudaMemset(workspace,0xa5,node.workspace_bytes));
+      check(cudaMemset(partial.data,0x5a,hidden*4+2*guard_bytes));
+      assert(nv::launch_nvfp4_owner_subset(instance,request)==expected);
+      check(cudaStreamSynchronize(stream));
+      check_guard(scratch.data);check_guard(workspace+node.workspace_bytes);
+      check_guard(partial.data);check_guard(output+hidden*4);
+    };
+    for (unsigned owner=0;owner<2;++owner) {
+      request.owner=owner;
+      for (unsigned i=0;i<6;++i) {
+        const unsigned r=arrival[i];experts[i]=owner*192+r;ordinals[i]=ordinal[r];
+        routes[i]={domain.layer_id,experts[i],r,1,blocks[r]->data,package.slot_bytes};
+      }
+      for (std::size_t count=0;count<=6;++count) {
+        request.route_count=count;
+        std::vector<float> expected(hidden),actual(hidden);
+        run(serial,mirage::KernelStatusV1::success);
+        check(cudaMemcpy(expected.data(),output,hidden*4,cudaMemcpyDeviceToHost));
+        for (int reuse=0;reuse<2;++reuse) {
+          run(batch,mirage::KernelStatusV1::success);
+          check(cudaMemcpy(actual.data(),output,hidden*4,cudaMemcpyDeviceToHost));
+          assert(std::memcmp(expected.data(),actual.data(),hidden*4)==0);
+        }
+        if (count==0) for (float value:actual) assert(value==0.f);
+        if (count==3) for (float value:actual) assert(std::isfinite(value)&&value>0.f);
+      }
+    }
+    if (capacity==1) {
+      // Compare every packed/SFA slice with the scalar quantizer, including
+      // its untouched physical padding. Route order is expert order, not arrival.
+      constexpr std::size_t gate_a=256,gate_s=3'932'416,down_a=4'423'936;
+      constexpr std::size_t down_s=5'308'672,activation=5'474'560;
+      DeviceBuffer codes(128*hidden/2), scales(nv::nvfp4_scale_bytes(128,hidden)), error(256);
+      for (unsigned r=0;r<6;++r) for (unsigned p=0;p<3;++p) {
+        const int k=p==1?intermediate:hidden;
+        const std::size_t a_bytes=128*k/2,s_bytes=nv::nvfp4_scale_bytes(128,k);
+        const unsigned z=p==1?r:2*r+(p==2?1:0);
+        const auto* input=p==1?reinterpret_cast<const __nv_bfloat16*>(workspace+activation)+r*intermediate:
+                                  x.as<__nv_bfloat16>();
+        const auto* scale=reinterpret_cast<const float*>(blocks[r]->as<unsigned char>()+p*span+6'635'524);
+        check(cudaMemset(codes.data,0xa5,a_bytes));check(cudaMemset(scales.data,0xa5,s_bytes));
+        check(cudaMemset(error.data,0,256));
+        check(nv::nvfp4_quantize(input,1,k,scale,codes.data,scales.data,error.as<int>(),stream));
+        check(cudaStreamSynchronize(stream));
+        std::vector<unsigned char> expected(a_bytes),actual(a_bytes);
+        check(cudaMemcpy(expected.data(),codes.data,a_bytes,cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual.data(),workspace+(p==1?down_a:gate_a)+z*a_bytes,a_bytes,cudaMemcpyDeviceToHost));
+        assert(expected==actual);
+        expected.resize(s_bytes);actual.resize(s_bytes);
+        check(cudaMemcpy(expected.data(),scales.data,s_bytes,cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual.data(),workspace+(p==1?down_s:gate_s)+z*s_bytes,s_bytes,cudaMemcpyDeviceToHost));
+        assert(expected==actual);
+      }
+      nv::Nvfp4OwnerBatchM1 native{};native.count=6;
+      for (unsigned r=0;r<6;++r) {native.blocks[r]=blocks[r]->data;native.ordinals[r]=ordinal[r];}
+      assert(nv::nvfp4_owner_batch_m1(x.as<__nv_bfloat16>(),weights.as<float>(),native,
+          reinterpret_cast<float*>(output),workspace,batch_bytes+255,stream)==cudaErrorInvalidValue);
+    }
+    // Rejection and recovery use full subsets at both workspace boundaries.
+    if (capacity==1 || capacity==16) {
+      for (const float bad:{std::numeric_limits<float>::quiet_NaN(),
+                           std::numeric_limits<float>::infinity()}) {
+        host_x[0]=__float2bfloat16_rn(bad);
+        check(cudaMemcpy(x.data,host_x.data(),hidden*2,cudaMemcpyHostToDevice));
+        run(serial,mirage::KernelStatusV1::launch_failure);
+        run(batch,mirage::KernelStatusV1::launch_failure);
+        host_x[0]=__float2bfloat16_rn(-3/32.f);
+        check(cudaMemcpy(x.data,host_x.data(),hidden*2,cudaMemcpyHostToDevice));
+        for (int p=0;p<3;++p) for (int which=0;which<2;++which) {
+          auto* scale=blocks[5]->as<unsigned char>()+p*span+6'635'520+which*4;
+          check(cudaMemcpy(scale,&bad,4,cudaMemcpyHostToDevice));
+          run(serial,mirage::KernelStatusV1::launch_failure);
+          run(batch,mirage::KernelStatusV1::launch_failure);
+          const float good=which==0?weight_scales[5][p]:input_scales[5][p];
+          check(cudaMemcpy(scale,&good,4,cudaMemcpyHostToDevice));
+          run(batch,mirage::KernelStatusV1::success);
+        }
+        check(cudaMemcpy(weights.as<float>()+ordinal[5],&bad,4,cudaMemcpyHostToDevice));
+        run(serial,mirage::KernelStatusV1::launch_failure);
+        run(batch,mirage::KernelStatusV1::launch_failure);
+        check(cudaMemcpy(weights.data,host_weights.data(),sizeof(host_weights),cudaMemcpyHostToDevice));
+        run(batch,mirage::KernelStatusV1::success);
+      }
+      const auto good_generation=routes[0].expected_generation;routes[0].expected_generation=0;
+      run(serial,mirage::KernelStatusV1::invalid_launch);run(batch,mirage::KernelStatusV1::invalid_launch);
+      routes[0].expected_generation=good_generation;
+      const auto good_ordinal=ordinals[0];ordinals[0]=6;
+      run(serial,mirage::KernelStatusV1::invalid_launch);run(batch,mirage::KernelStatusV1::invalid_launch);
+      ordinals[0]=good_ordinal;
+      run(batch,mirage::KernelStatusV1::success);
+      // Unused scratch between the compact batch and final finite flag stays untouched.
+      std::array<unsigned char,guard_bytes> unused{};
+      check(cudaMemcpy(unused.data(),workspace+batch_bytes,unused.size(),cudaMemcpyDeviceToHost));
+      for (auto value:unused) assert(value==0xa5);
+    }
+    plugin.destroy(batch);plugin.destroy(serial);
+  }
+  if (had_old) assert(setenv("MIRAGE_V41_NVFP4_BATCHED_OWNER",saved.c_str(),1)==0);
+  else assert(unsetenv("MIRAGE_V41_NVFP4_BATCHED_OWNER")==0);
   check(cudaStreamDestroy(stream));
 }
 

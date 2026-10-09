@@ -46,11 +46,9 @@ Space space(int rows,int n,int k){
  s.total=s.gemm+align256(Gemm::get_workspace_size(arguments(m,n,k,nullptr,nullptr,nullptr,nullptr,nullptr)));
  return s;
 }
-__global__ void quantize(const __nv_bfloat16* in,int rows,int k,const float* global,
+__device__ void quantize_group(const __nv_bfloat16* in,int block,int k,const float* global,
  unsigned char* codes,unsigned char* scales,int* error,typename Mainloop::LayoutSFA sf,
  const int* row_indices, int input_rows) {
- int block=blockIdx.x*blockDim.x+threadIdx.x;
- if(block>=rows*(k/16))return;
  float a[16],maximum=0.f;bool bad=!isfinite(*global)||*global<=0.f;
  const int row = row_indices ? row_indices[block/(k/16)] : block/(k/16);
  const bool invalid_row = row < 0 || row >= input_rows;
@@ -68,11 +66,17 @@ __global__ void quantize(const __nv_bfloat16* in,int rows,int k,const float* glo
   codes[block*8+i]=__nv_cvt_float2_to_fp4x2(v,__NV_E2M1,cudaRoundNearest);
  }
 }
+__global__ void quantize(const __nv_bfloat16* in,int rows,int k,const float* global,
+ unsigned char* codes,unsigned char* scales,int* error,typename Mainloop::LayoutSFA sf,
+ const int* row_indices, int input_rows) {
+ int block=blockIdx.x*blockDim.x+threadIdx.x;
+ if(block<rows*(k/16)) quantize_group(in,block,k,global,codes,scales,error,sf,row_indices,input_rows);
+}
 // Native CUTLASS atom in independent <=16-row tiles. Same ascending K64
 // traversal as the collective; packed operands need only its 4-byte loads.
 // Operand lane/value mappings come directly from MMA_Traits<SM120_16x8x64_TN_VS>.
 __device__ size_t scale_at(int row,int group,int k){return (row/128)*(k/64)*512+(group/4)*512+(row%32)*16+((row%128)/32)*4+group%4;}
-__global__ void __launch_bounds__(128) small_mma(const unsigned char* a,const unsigned char* sa,Nvfp4ProjectionView w,
+__device__ void small_mma_body(const unsigned char* a,const unsigned char* sa,Nvfp4ProjectionView w,
  int rows,__nv_bfloat16* out,const int* error){
  int lane=threadIdx.x%32,warp=threadIdx.x/32,quad=lane%4,group=lane/4;
  int col=(blockIdx.x*4+warp)*8;
@@ -100,26 +104,86 @@ __global__ void __launch_bounds__(128) small_mma(const unsigned char* a,const un
  if(row<rows){out[row*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d0,alpha));out[row*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d1,alpha));}
  if(row+8<rows){out[(row+8)*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d2,alpha));out[(row+8)*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d3,alpha));}
 }
+__global__ void __launch_bounds__(128) small_mma(const unsigned char* a,const unsigned char* sa,
+ Nvfp4ProjectionView w,int rows,__nv_bfloat16* out,const int* error){
+ small_mma_body(a,sa,w,rows,out,error);
+}
 __global__ void finish(const float* in,__nv_bfloat16* out,int count,const float* w,const float* a,const int* error){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<count){float alpha=__fmul_rn(*w,*a);out[i]=__float2bfloat16_rn((*error||!isfinite(alpha)||*w<=0.f)?nanf(""):__fmul_rn(in[i],alpha));}
+}
+__device__ __nv_bfloat16 weighted_activation(__nv_bfloat16 gate,__nv_bfloat16 up,float weight){
+ float g=__bfloat162float(gate),u=__bfloat162float(up);
+ if(!isfinite(g)||!isfinite(u)||!isfinite(weight)) return __float2bfloat16_rn(nanf(""));
+ g=fminf(g,10.0F);u=fminf(fmaxf(u,-10.0F),10.0F);
+ return __float2bfloat16_rn(__fmul_rn(weight,__fmul_rn(g/(1.f+expf(-g)),u)));
 }
 template <bool RowWeighted>
 __global__ void swiglu_kernel(const __nv_bfloat16* gate,const __nv_bfloat16* up,
                               const float* weight,__nv_bfloat16* output,int count,int columns){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
- if(i<count){float g=__bfloat162float(gate[i]),u=__bfloat162float(up[i]);
-   const float route_weight=weight?weight[RowWeighted?i/columns:0]:1.f;
-   if(!isfinite(g)||!isfinite(u)||!isfinite(route_weight)){
-     output[i]=__float2bfloat16_rn(nanf(""));return;}
-   g=fminf(g,10.0F);u=fminf(fmaxf(u,-10.0F),10.0F);
-   output[i]=__float2bfloat16_rn(__fmul_rn(route_weight,__fmul_rn(g/(1.f+expf(-g)),u)));}
+ if(i<count) output[i]=weighted_activation(gate[i],up[i],weight?weight[RowWeighted?i/columns:0]:1.f);
 }
 __global__ void accumulate_kernel(const __nv_bfloat16* input,float* output,
                                    const float* weight,int rows,int hidden){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<rows*hidden){float value=__bfloat162float(input[i]);
    output[i]=__fadd_rn(output[i],weight?__fmul_rn(value,*weight):value);}
+}
+// Fixed six-route maximum. Packed A and physical SFA retain padded 128-row
+// spans, but the M1 atom needs no FP32 D or collective GEMM workspace.
+struct BatchSpace {size_t gate_a,gate_s,down_a,down_s,gate,up,activation,down,total;};
+BatchSpace batch_space(){
+ BatchSpace s{};size_t at=256;
+ auto reserve=[&](size_t bytes){const auto offset=at;at+=align256(bytes);return offset;};
+ s.gate_a=reserve(12*128*5120/2);s.gate_s=reserve(12*nvfp4_scale_bytes(128,5120));
+ s.down_a=reserve(6*128*2304/2);s.down_s=reserve(6*nvfp4_scale_bytes(128,2304));
+ s.gate=reserve(6*2304*2);s.up=reserve(6*2304*2);s.activation=reserve(6*2304*2);
+ s.down=reserve(6*5120*2);s.total=at;return s;
+}
+__device__ Nvfp4ProjectionView batch_view(Nvfp4OwnerBatchM1 routes,int route,int projection){
+ const auto* base=static_cast<const unsigned char*>(routes.blocks[route])+projection*size_t(6'635'528);
+ return {base,base+5'898'240,reinterpret_cast<const float*>(base+6'635'520),
+  reinterpret_cast<const float*>(base+6'635'524),projection==1?5120:2304,projection==1?2304:5120};
+}
+template<bool GateUp>
+__global__ void batch_quantize(const __nv_bfloat16* hidden,Nvfp4OwnerBatchM1 routes,
+ unsigned char* base,BatchSpace s,typename Mainloop::LayoutSFA sf){
+ const int z=blockIdx.z,route=GateUp?z/2:z,projection=GateUp?(z%2==0?0:2):1;
+ const auto w=batch_view(routes,route,projection);
+ const int block=blockIdx.x*blockDim.x+threadIdx.x;
+ if(block>=w.k/16)return;
+ const auto* input=GateUp?hidden:reinterpret_cast<const __nv_bfloat16*>(base+s.activation)+route*2304;
+ auto* a=base+(GateUp?s.gate_a:s.down_a)+size_t(z)*128*w.k/2;
+ auto* sa=base+(GateUp?s.gate_s:s.down_s)+size_t(z)*128*w.k/16;
+ quantize_group(input,block,w.k,w.input_scale,a,sa,reinterpret_cast<int*>(base)+3*route+projection,sf,nullptr,1);
+}
+template<bool GateUp>
+__global__ void __launch_bounds__(128) batch_mma(Nvfp4OwnerBatchM1 routes,unsigned char* base,BatchSpace s){
+ const int z=blockIdx.z,route=GateUp?z/2:z,projection=GateUp?(z%2==0?0:2):1;
+ const auto w=batch_view(routes,route,projection);
+ const auto* a=base+(GateUp?s.gate_a:s.down_a)+size_t(z)*128*w.k/2;
+ const auto* sa=base+(GateUp?s.gate_s:s.down_s)+size_t(z)*128*w.k/16;
+ auto* output=reinterpret_cast<__nv_bfloat16*>(base+(GateUp?(projection==0?s.gate:s.up):s.down))+route*w.n;
+ small_mma_body(a,sa,w,1,output,reinterpret_cast<const int*>(base)+3*route+projection);
+}
+__global__ void batch_swiglu(Nvfp4OwnerBatchM1 routes,const float* weights,unsigned char* base,BatchSpace s){
+ const int route=blockIdx.z,i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i<2304){
+  const auto* gate=reinterpret_cast<const __nv_bfloat16*>(base+s.gate)+route*2304;
+  const auto* up=reinterpret_cast<const __nv_bfloat16*>(base+s.up)+route*2304;
+  auto* output=reinterpret_cast<__nv_bfloat16*>(base+s.activation)+route*2304;
+  output[i]=weighted_activation(gate[i],up[i],weights[routes.ordinals[route]]);
+ }
+}
+__global__ void batch_combine(Nvfp4OwnerBatchM1 routes,const unsigned char* base,BatchSpace s,float* partial){
+ const int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i<5120){
+  const auto* down=reinterpret_cast<const __nv_bfloat16*>(base+s.down);
+  float sum=0.f;
+  for(unsigned r=0;r<routes.count;++r) sum=__fadd_rn(sum,__bfloat162float(down[r*5120+i]));
+  partial[i]=sum;
+ }
 }
 __global__ void add_fp32_kernel(const float* source,float* destination,int count){
  int i=blockIdx.x*blockDim.x+threadIdx.x; if(i<count) destination[i]+=source[i];
@@ -165,6 +229,31 @@ cudaError_t nvfp4_project_gathered(const __nv_bfloat16* input,int input_rows,con
 }
 cudaError_t nvfp4_project(const __nv_bfloat16* input,int rows,Nvfp4ProjectionView w,__nv_bfloat16* output,void* workspace,size_t bytes,cudaStream_t stream){
  return nvfp4_project_gathered(input,rows,nullptr,rows,w,output,workspace,bytes,stream);
+}
+cudaError_t nvfp4_owner_batch_m1(const __nv_bfloat16* hidden,const float* route_weights,
+ Nvfp4OwnerBatchM1 routes,float* partial,void* workspace,size_t bytes,cudaStream_t stream){
+ if(!hidden||!route_weights||!partial||!workspace||routes.count<1||routes.count>6||
+    reinterpret_cast<uintptr_t>(workspace)%256)return cudaErrorInvalidValue;
+ for(unsigned r=0;r<routes.count;++r)
+  if(!routes.blocks[r]||reinterpret_cast<uintptr_t>(routes.blocks[r])%4096||routes.ordinals[r]>=6)
+   return cudaErrorInvalidValue;
+ if(nvfp4_scale_bytes(128,5120)!=40'960||nvfp4_scale_bytes(128,2304)!=18'432)return cudaErrorNotSupported;
+ const auto s=batch_space();
+ if(s.total!=5'563'648||bytes<256||s.total>bytes-256)return cudaErrorInvalidValue;
+ auto* base=static_cast<unsigned char*>(workspace);
+ auto result=cudaMemsetAsync(base,0,18*sizeof(int),stream);if(result!=cudaSuccess)return result;
+ batch_quantize<true><<<dim3(3,1,2*routes.count),128,0,stream>>>(hidden,routes,base,s,layout(128,5120));
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ batch_mma<true><<<dim3(72,1,2*routes.count),128,0,stream>>>(routes,base,s);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ batch_swiglu<<<dim3(9,1,routes.count),256,0,stream>>>(routes,route_weights,base,s);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ batch_quantize<false><<<dim3(2,1,routes.count),128,0,stream>>>(hidden,routes,base,s,layout(128,2304));
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ batch_mma<false><<<dim3(160,1,routes.count),128,0,stream>>>(routes,base,s);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ batch_combine<<<20,256,0,stream>>>(routes,base,s,partial);
+ return cudaGetLastError();
 }
 cudaError_t nvfp4_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
                          __nv_bfloat16* output,int count,cudaStream_t stream){
