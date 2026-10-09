@@ -990,6 +990,27 @@ def _generation_fixture(tmp_path, monkeypatch, n=4, active=4):
     return manifest,fake
 
 
+@pytest.mark.parametrize('purpose,value,accepted',[
+    ('diagnostic','0',True), ('diagnostic','1',True),
+    ('candidate','0',False), ('candidate','1',True),
+    ('diagnostic','01',False), ('diagnostic','',False),
+    ('diagnostic',None,False), ('diagnostic',0,False),
+])
+def test_generation_rdma_policy_is_explicit_and_diagnostic_only_cpu_fake(
+        tmp_path,monkeypatch,purpose,value,accepted):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,_=_generation_fixture(tmp_path,monkeypatch)
+    manifest['purpose']=purpose
+    if purpose=='diagnostic': manifest['bounds']['qualification_seconds']=None
+    for host in manifest['hosts']:
+        host['network_env']['NCCL_IB_DISABLE']=value
+    manifest['generation_sha256']=deploy.digest({k:v for k,v in manifest.items() if k!='generation_sha256'})
+    if accepted:
+        deploy._shape(manifest)
+    else:
+        with pytest.raises(deploy.DeployError): deploy._shape(manifest)
+
+
 def test_generation_validate_separate_memory_and_actual_artifacts_cpu_fake(tmp_path,monkeypatch):
     from runtime.experiments.deepseek_v41.nvfp4 import deploy
     manifest,fake=_generation_fixture(tmp_path,monkeypatch)
@@ -1647,7 +1668,9 @@ def test_generation_entry_io_uring_failure_prevents_native_exec_cpu_fake(tmp_pat
     with pytest.raises(guard.GuardError,match='EPERM'): guard.entry(tmp_path)
 
 
-def test_generation_initialize_pins_seccomp_in_create_and_actual_inspection_cpu_fake(tmp_path,monkeypatch):
+@pytest.mark.parametrize('pin_device_nodes',[False,True])
+def test_generation_initialize_pins_seccomp_in_create_and_actual_inspection_cpu_fake(
+        tmp_path,monkeypatch,pin_device_nodes):
     from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
     host={'rank':1,'state_root':str(tmp_path/'state'),'artifact_root':'/CPU-fake-build',
         'native':'/CPU-fake-build/serve','frontend':'/CPU-fake-build/frontend','stage':'/CPU-fake-stage',
@@ -1676,6 +1699,12 @@ def test_generation_initialize_pins_seccomp_in_create_and_actual_inspection_cpu_
     assert '--privileged' not in argv and 'seccomp=unconfined' not in argv
     assert host['seccomp_policy'] in intent['verify_files']
     security=intent['container_security']
+    device_nodes=[{'PathOnHost':'/dev/infiniband/rdma_cm',
+                   'PathInContainer':'/dev/infiniband/rdma_cm','CgroupPermissions':'rw'}]
+    ulimits=[{'Name':'memlock','Hard':-1,'Soft':-1}]
+    if pin_device_nodes: security.update(device_nodes=device_nodes,ulimits=ulimits)
+    assert '"ulimits":{{json .HostConfig.Ulimits}}' in guard.INSPECT
+    assert '"device_nodes":{{json .HostConfig.Devices}}' in guard.INSPECT
     assert security['readonly'] and security['cap_drop']==['ALL']
     assert security['security_opt'][1]=='seccomp='+Path(host['seccomp_policy']['path']).read_text().strip()
     row={'id':'9'*64,'image':intent['image'],'name':'/'+intent['name'],'labels':intent['labels'],
@@ -1683,6 +1712,16 @@ def test_generation_initialize_pins_seccomp_in_create_and_actual_inspection_cpu_
          'mounts':[{'Source':r['source'],'Destination':r['target'],'RW':False} for r in intent['mounts']],**security}
     monkeypatch.setattr(guard,'boot',lambda:'boot-a')
     guard.check_container(row,intent)
+    row['device_nodes']=[]
+    if pin_device_nodes:
+        with pytest.raises(guard.GuardError,match='security ownership'): guard.check_container(row,intent)
+        row['device_nodes']=device_nodes
+        row['ulimits']=[{'Name':'memlock','Hard':65536,'Soft':65536}]
+        with pytest.raises(guard.GuardError,match='security ownership'): guard.check_container(row,intent)
+        row['ulimits']=ulimits
+    else:
+        # Existing intents accept additional observed device metadata.
+        guard.check_container(row,intent)
     row['security_opt']=['no-new-privileges']
     with pytest.raises(guard.GuardError,match='security ownership'): guard.check_container(row,intent)
 

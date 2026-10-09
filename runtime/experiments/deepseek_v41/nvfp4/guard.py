@@ -266,7 +266,7 @@ def run(argv, seconds=5, *, deadline=None, stdin=None):
 
 
 # Never request Config.Env: API-token material must not enter logs or receipts.
-INSPECT = '{"id":{{json .Id}},"image":{{json .Image}},"name":{{json .Name}},"labels":{{json .Config.Labels}},"path":{{json .Path}},"args":{{json .Args}},"running":{{json .State.Running}},"pid":{{json .State.Pid}},"mounts":{{json .Mounts}},"network":{{json .HostConfig.NetworkMode}},"restart":{{json .HostConfig.RestartPolicy.Name}},"devices":{{json .HostConfig.DeviceRequests}},"readonly":{{json .HostConfig.ReadonlyRootfs}},"user":{{json .Config.User}},"cap_drop":{{json .HostConfig.CapDrop}},"security_opt":{{json .HostConfig.SecurityOpt}}}'
+INSPECT = '{"id":{{json .Id}},"image":{{json .Image}},"name":{{json .Name}},"labels":{{json .Config.Labels}},"path":{{json .Path}},"args":{{json .Args}},"running":{{json .State.Running}},"pid":{{json .State.Pid}},"mounts":{{json .Mounts}},"network":{{json .HostConfig.NetworkMode}},"restart":{{json .HostConfig.RestartPolicy.Name}},"devices":{{json .HostConfig.DeviceRequests}},"device_nodes":{{json .HostConfig.Devices}},"ulimits":{{json .HostConfig.Ulimits}},"readonly":{{json .HostConfig.ReadonlyRootfs}},"user":{{json .Config.User}},"cap_drop":{{json .HostConfig.CapDrop}},"security_opt":{{json .HostConfig.SecurityOpt}}}'
 
 
 def _validate_image_labels(image_id, record):

@@ -369,7 +369,8 @@ def _shape(manifest):
                 ipaddress.ip_address(host['peer_address']).version == 4, 'socket TP2 requires explicit IPv4 endpoints')
         require(host['network_env'].keys() <= {'NCCL_SOCKET_IFNAME','NCCL_IB_DISABLE','NCCL_PROTO',
                     'NCCL_RUNTIME_CONNECT','NCCL_MAX_NCHANNELS','LD_LIBRARY_PATH'}, 'undeclared runtime policy')
-        require(host['network_env'].get('NCCL_IB_DISABLE') == '1', 'optional RDMA must remain disabled')
+        require(host['network_env'].get('NCCL_IB_DISABLE') in (('0','1') if diagnostic else ('1',)),
+                'optional RDMA must remain disabled outside diagnostic mode')
         require(host['image_id'].startswith('sha256:') and re.fullmatch('sha256:[a-f0-9]{64}',host['image_id']),
                 'immutable runtime image required')
         require(host['links'] and all(re.fullmatch('[A-Za-z0-9_.:-]+',v) for v in host['links']), 'required links missing')
