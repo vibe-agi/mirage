@@ -288,6 +288,7 @@ def _target(manifest, release):
 def runtime_commands(manifest, host, state):
     stage = Path(host['stage'])
     target = str(state/'target.json')
+    joint_rows = str(manifest['scheduling']['joint_decode']) if manifest.get('purpose') == 'diagnostic' else '0'
     argv = [host['native'],str(stage/'activation.json'),'--serve-session','--cluster',
             host['local_address'],host['peer_address'],str(manifest['tp_port']),host['peer_key_file'],
             manifest['generation_id'],manifest['connection_id']]
@@ -297,7 +298,7 @@ def runtime_commands(manifest, host, state):
            'MIRAGE_V41_CURSOR_STDIO':'1','MIRAGE_V41_SIDE_SLOTS':'0','MIRAGE_V41_AUX_POSITIONS':'0',
            'MIRAGE_V41_SPECULATE':'0','MIRAGE_V41_LOOKAHEAD':'0',
            'MIRAGE_V41_PREFILL_OVERLAP':'1' if manifest['scheduling']['prefill_overlap'] else '0',
-           'MIRAGE_V41_JOINT_ROWS':str(manifest['scheduling']['joint_decode']),'MIRAGE_V41_CHECKPOINTS':'8','MIRAGE_V41_AUX_CHECKPOINTS':'4',
+           'MIRAGE_V41_JOINT_ROWS':joint_rows,'MIRAGE_V41_CHECKPOINTS':'8','MIRAGE_V41_AUX_CHECKPOINTS':'4',
            'MIRAGE_TP2_ACTIVATION_DEADLINE_S':str(manifest['bounds']['activation_seconds'])}
     env.update(host['network_env'])
     frontend = {'PATH':'/usr/bin:/bin','LANG':'C','MIRAGE_FRONTEND':'deepseek-v4.1-nvfp4',
@@ -306,7 +307,7 @@ def runtime_commands(manifest, host, state):
         'MIRAGE_CURSOR_MAX_ACTIVE':str(manifest['active_limit']),'MIRAGE_CURSOR_QUANTUM':'4096',
         'MIRAGE_CURSOR_PREFILL_SCHEDULING':manifest['scheduling']['prefill_mode'],
         'MIRAGE_CURSOR_PREFILL_DUTY_PERCENT':str(manifest['scheduling']['duty_percent']),
-        'MIRAGE_CURSOR_JOINT_ROWS':str(manifest['scheduling']['joint_decode']),'SERVER_ADDR':host.get('server_addr',''),
+        'MIRAGE_CURSOR_JOINT_ROWS':joint_rows,'SERVER_ADDR':host.get('server_addr',''),
         'MIRAGE_CURSOR_READY_S':str(int(manifest['bounds']['ready_seconds'])),
         'MIRAGE_CURSOR_OPERATION_S':str(int(manifest['bounds']['request_seconds'])),
         'MIRAGE_CURSOR_SHUTDOWN_S':'5','MIRAGE_CURSOR_QUEUE_S':'5',

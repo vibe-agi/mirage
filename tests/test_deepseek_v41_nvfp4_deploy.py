@@ -1109,6 +1109,19 @@ def test_generation_diagnostic_joint_width_env_and_health_cpu_fake(
         deploy._check_health(health,manifest)
 
 
+@pytest.mark.parametrize('accepted_zero',[False,0.0])
+def test_generation_candidate_accepted_joint_zero_keeps_canonical_env_cpu_fake(
+        tmp_path,monkeypatch,accepted_zero):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,_=_generation_fixture(tmp_path,monkeypatch)
+    manifest['scheduling']={**manifest['scheduling'],'joint_decode':accepted_zero}
+    manifest['generation_sha256']=deploy.digest({k:v for k,v in manifest.items() if k!='generation_sha256'})
+    # Existing candidate dict equality admits these zero-equivalent values.
+    deploy._shape(manifest)
+    _,native_env,frontend=deploy.runtime_commands(manifest,manifest['hosts'][0],Path('/owned'))
+    assert native_env['MIRAGE_V41_JOINT_ROWS']==frontend['MIRAGE_CURSOR_JOINT_ROWS']=='0'
+
+
 def test_generation_validate_separate_memory_and_actual_artifacts_cpu_fake(tmp_path,monkeypatch):
     from runtime.experiments.deepseek_v41.nvfp4 import deploy
     manifest,fake=_generation_fixture(tmp_path,monkeypatch)
