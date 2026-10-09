@@ -926,6 +926,7 @@ def test_generation_runtime_exact_controls_cpu_fake(tmp_path):
                       '10.10.12.11','10.10.12.21','19000','/secret/peer','a'*64,'b'*64]
     assert env['MIRAGE_V41_SIDE_SLOTS'] == env['MIRAGE_V41_AUX_POSITIONS'] == '0'
     assert env['MIRAGE_V41_RESIDENT_STATES'] == '4'
+    assert env['MIRAGE_V41_PREFILL_OVERLAP'] == '0'
     assert frontend['MIRAGE_CURSOR_PREFILL_SCHEDULING'] == 'fixed'
     assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT'] == '50'
     assert frontend['MIRAGE_CURSOR_MAX_ACTIVE'] == '3'
@@ -1015,6 +1016,13 @@ def test_generation_rdma_policy_is_explicit_and_diagnostic_only_cpu_fake(
 
 @pytest.mark.parametrize('purpose,changes,accepted',[
     ('diagnostic',{'prefill_mode':'adaptive'},True),
+    ('diagnostic',{'prefill_overlap':True},True),
+    ('diagnostic',{'prefill_overlap':False},True),
+    ('diagnostic',{'prefill_overlap':1},False),
+    ('diagnostic',{'prefill_overlap':0},False),
+    ('diagnostic',{'prefill_overlap':'true'},False),
+    ('diagnostic',{'prefill_overlap':None},False),
+    ('candidate',{'prefill_overlap':True},False),
     ('diagnostic',{'duty_percent':1},True),
     ('diagnostic',{'duty_percent':100},True),
     ('candidate',{'prefill_mode':'adaptive'},False),
@@ -1042,8 +1050,10 @@ def test_generation_diagnostic_prefill_policy_and_runtime_controls_cpu_fake(
         with pytest.raises(deploy.DeployError,match='generation scheduling differs'): deploy._shape(manifest)
         return
     deploy._shape(manifest)
-    _,_,frontend=deploy.runtime_commands(manifest,manifest['hosts'][0],Path('/owned'))
+    _,native_env,frontend=deploy.runtime_commands(manifest,manifest['hosts'][0],Path('/owned'))
     policy=manifest['scheduling']
+    assert native_env['MIRAGE_V41_PREFILL_OVERLAP']==('1' if policy['prefill_overlap'] else '0')
+    assert native_env['MIRAGE_V41_LOOKAHEAD']==native_env['MIRAGE_V41_SPECULATE']=='0'
     assert frontend['MIRAGE_CURSOR_PREFILL_SCHEDULING']==policy['prefill_mode']
     assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT']==str(policy['duty_percent'])
     health={'status':'ok','model':'deepseek-v4.1-flash','provenance':manifest['target'],

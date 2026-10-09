@@ -295,7 +295,8 @@ def runtime_commands(manifest, host, state):
            'MIRAGE_V41_EXPERT_BACKEND':'nvfp4','MIRAGE_TARGET_MANIFEST':target,
            'MIRAGE_V41_RESIDENT_STATES':str(manifest['resident_states']),
            'MIRAGE_V41_CURSOR_STDIO':'1','MIRAGE_V41_SIDE_SLOTS':'0','MIRAGE_V41_AUX_POSITIONS':'0',
-           'MIRAGE_V41_SPECULATE':'0','MIRAGE_V41_LOOKAHEAD':'0','MIRAGE_V41_PREFILL_OVERLAP':'0',
+           'MIRAGE_V41_SPECULATE':'0','MIRAGE_V41_LOOKAHEAD':'0',
+           'MIRAGE_V41_PREFILL_OVERLAP':'1' if manifest['scheduling']['prefill_overlap'] else '0',
            'MIRAGE_V41_JOINT_ROWS':'0','MIRAGE_V41_CHECKPOINTS':'8','MIRAGE_V41_AUX_CHECKPOINTS':'4',
            'MIRAGE_TP2_ACTIVATION_DEADLINE_S':str(manifest['bounds']['activation_seconds'])}
     env.update(host['network_env'])
@@ -340,8 +341,9 @@ def _shape(manifest):
         require(type(scheduling) is dict and set(scheduling) == set(prepare.SCHEDULING) and
                 scheduling['prefill_mode'] in ('fixed','adaptive') and
                 type(scheduling['duty_percent']) is int and 1 <= scheduling['duty_percent'] <= 100 and
+                type(scheduling['prefill_overlap']) is bool and
                 all(type(scheduling[k]) is type(v) and scheduling[k] == v
-                    for k,v in prepare.SCHEDULING.items() if k not in ('prefill_mode','duty_percent')),
+                    for k,v in prepare.SCHEDULING.items() if k not in ('prefill_mode','duty_percent','prefill_overlap')),
                 'generation scheduling differs')
     else:
         require(scheduling == prepare.SCHEDULING, 'generation scheduling differs')
