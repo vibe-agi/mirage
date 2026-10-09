@@ -2,6 +2,8 @@
 
 Date: 2026-10-09 UTC. Status: exploratory functional success; performance and long-context qualification remain incomplete.
 
+This report preserves the first deployment snapshot. The later [performance report](2026-10-09-v41-nvfp4-performance.md) records subsequent optimizations and the current diagnostic generation.
+
 The two Sparks have generated real answers with `nvidia/DeepSeek-V4.1-Flash-NVFP4` plus the drowzeys overlay. Native readiness and HTTP health both report four independent history slots, each with 1,048,576 positions. Four simultaneous requests occupied four different slots and completed. A tool call, supplied tool result and final answer also completed.
 
 ## Running endpoint

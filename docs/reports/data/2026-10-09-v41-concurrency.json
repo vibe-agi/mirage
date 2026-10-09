@@ -1,0 +1,4922 @@
+{
+  "scope": "same-target short scalar and joint decode screen; not full qualification",
+  "method": "Same ordered workload classes in fresh generations: isolated3, prefill2, shortfunctional4+tool2, fourx128 twice, twox128 twice. Partial prompt reuse differs and is reported. Client wall includes prefill and scheduling.",
+  "configurations": [
+    {
+      "configuration": "scalar",
+      "groups": [
+        {
+          "concurrent_requests": 4,
+          "raw_evidence_sha256": "290f82555cc705c1a074e63bbd0fea25264f478423e1b019ec80e89b828cc3e4",
+          "samples": [
+            {
+              "rep": 0,
+              "generation": "f04737f282ae4ed331ed40929e38a54b7c3df3a82158afd632f90634500d267a",
+              "elapsed_seconds": 57.15415661298903,
+              "aggregate_output_tok_s": 8.958228593362557,
+              "output_tokens": [
+                128,
+                128,
+                128,
+                128
+              ],
+              "requests": [
+                {
+                  "index": 0,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+                  "usage": {
+                    "input_tokens": 22,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 56.026660721050575
+                },
+                {
+                  "index": 1,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+                  "usage": {
+                    "input_tokens": 25,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 57.15250513702631
+                },
+                {
+                  "index": 2,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how an asynchronous event loop schedules tasks, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "2cbf20a52c3f3b264a26c2f44ff8d08ea057053da399120c34dfb7003e949014",
+                  "usage": {
+                    "input_tokens": 23,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 56.846978196001146
+                },
+                {
+                  "index": 3,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how TCP flow control and congestion control work, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "2666d40c15a22a0bcd4593852da3040faa743d1f30ba076b0e44e2b16c5cba4f",
+                  "usage": {
+                    "input_tokens": 24,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 53.80829894397175
+                }
+              ],
+              "server": [
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "24",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "816",
+                  "generated": "128",
+                  "decode_tok_s": "2.42",
+                  "total_ms": "53806",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "1",
+                  "class": "main",
+                  "first_token_ms": "816",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "22",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "2472",
+                  "generated": "128",
+                  "decode_tok_s": "2.39",
+                  "total_ms": "56024",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "3",
+                  "class": "main",
+                  "first_token_ms": "2473",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "23",
+                  "cached": "0",
+                  "queued_ms": "1",
+                  "prefill_ms": "4118",
+                  "generated": "128",
+                  "decode_tok_s": "2.43",
+                  "total_ms": "56845",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "2",
+                  "class": "main",
+                  "first_token_ms": "4120",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "25",
+                  "cached": "0",
+                  "queued_ms": "2",
+                  "prefill_ms": "5811",
+                  "generated": "128",
+                  "decode_tok_s": "2.49",
+                  "total_ms": "57150",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "0",
+                  "class": "main",
+                  "first_token_ms": "5814",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                }
+              ],
+              "joint_before": {
+                "effective_limit": 0,
+                "negotiated_max_rows": 0,
+                "calls": 0,
+                "rows": 0,
+                "widths": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 0,
+                "unprepared": 0,
+                "disabled": 554,
+                "oldest_ready_wait_ms": 0
+              },
+              "joint_after": {
+                "effective_limit": 0,
+                "negotiated_max_rows": 0,
+                "calls": 0,
+                "rows": 0,
+                "widths": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 0,
+                "unprepared": 0,
+                "disabled": 1066,
+                "oldest_ready_wait_ms": 0
+              },
+              "stats_before": {
+                "requests": 12,
+                "completed": 12,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3413,
+                "cached_tokens": 0,
+                "prefilled_tokens": 3413,
+                "generated_tokens": 546,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 122.1502233055699,
+                "last_decode_tokens_per_s": 8.050741681859703
+              },
+              "stats_after": {
+                "requests": 16,
+                "completed": 16,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3507,
+                "cached_tokens": 0,
+                "prefilled_tokens": 3507,
+                "generated_tokens": 1058,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 4.3019066162489015,
+                "last_decode_tokens_per_s": 2.4738535798606094
+              },
+              "interval_counters": [
+                {
+                  "rank": 0,
+                  "host_work": {
+                    "prefill_input_tokens": 90,
+                    "prefill_runs": 4,
+                    "one_row_forward_calls": 509,
+                    "one_row_forward_ns": 52552661103,
+                    "prefill_ns": 2716650928
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "spec": {
+                      "wasted": 0,
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0
+                    },
+                    "prefill_spec": {
+                      "wasted": 0,
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "churn": {
+                      "evictions": 2360,
+                      "promotions": 174,
+                      "ring_recycles": 1024,
+                      "ring_steals": 0
+                    },
+                    "prefill": {
+                      "prefetched": 1098,
+                      "reads": 1098,
+                      "stall_ns": 1654144422,
+                      "ready": 0,
+                      "used": 1098,
+                      "cache_hits": 3469,
+                      "waits": 906,
+                      "inflight": 1098,
+                      "lookups": 4567,
+                      "bytes": 21861900288,
+                      "on_demand": 0
+                    },
+                    "limiter": {
+                      "pauses": 374,
+                      "paused_ns": 331597512,
+                      "throttled_ns": 0
+                    },
+                    "io": {
+                      "reads": 3284,
+                      "busy_ns": 6666662890,
+                      "failures": 0,
+                      "bulk_busy_ns": 1789369650,
+                      "bytes": 65386594304
+                    },
+                    "decode": {
+                      "resident_only_absent": 0,
+                      "ring_hits": 174,
+                      "resident_only_lookups": 0,
+                      "stall_ns": 5611503975,
+                      "misses": 2186,
+                      "waits": 2052,
+                      "inflight": 0,
+                      "miss_bytes": 43524694016,
+                      "hits": 55902,
+                      "lookups": 58262,
+                      "sets": 19962
+                    }
+                  }
+                },
+                {
+                  "rank": 1,
+                  "host_work": {
+                    "prefill_input_tokens": 90,
+                    "prefill_runs": 4,
+                    "one_row_forward_calls": 509,
+                    "one_row_forward_ns": 52396139231,
+                    "prefill_ns": 2710732748
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "spec": {
+                      "wasted": 0,
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0
+                    },
+                    "prefill_spec": {
+                      "wasted": 0,
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "churn": {
+                      "evictions": 2354,
+                      "promotions": 168,
+                      "ring_recycles": 1102,
+                      "ring_steals": 0
+                    },
+                    "prefill": {
+                      "prefetched": 1170,
+                      "reads": 1170,
+                      "stall_ns": 1600279469,
+                      "ready": 0,
+                      "used": 1170,
+                      "cache_hits": 3811,
+                      "waits": 908,
+                      "inflight": 1170,
+                      "lookups": 4981,
+                      "bytes": 23295467520,
+                      "on_demand": 0
+                    },
+                    "limiter": {
+                      "pauses": 0,
+                      "paused_ns": 0,
+                      "throttled_ns": 0
+                    },
+                    "io": {
+                      "reads": 3356,
+                      "busy_ns": 6177739297,
+                      "failures": 0,
+                      "bulk_busy_ns": 1752664923,
+                      "bytes": 66820161536
+                    },
+                    "decode": {
+                      "resident_only_absent": 0,
+                      "ring_hits": 168,
+                      "resident_only_lookups": 0,
+                      "stall_ns": 4936270424,
+                      "misses": 2186,
+                      "waits": 2043,
+                      "inflight": 0,
+                      "miss_bytes": 43524694016,
+                      "hits": 61544,
+                      "lookups": 63898,
+                      "sets": 20129
+                    }
+                  }
+                }
+              ],
+              "gpu_snapshots_before": [
+                "50, 2405 MHz, 11.80 W, 0 %",
+                "58, 2405 MHz, 15.33 W, 0 %"
+              ],
+              "gpu_snapshots_after": [
+                "56, 2398 MHz, 18.72 W, 41 %",
+                "64, 2411 MHz, 20.50 W, 0 %"
+              ]
+            },
+            {
+              "rep": 1,
+              "generation": "f04737f282ae4ed331ed40929e38a54b7c3df3a82158afd632f90634500d267a",
+              "elapsed_seconds": 53.595292024023365,
+              "aggregate_output_tok_s": 9.553077904128275,
+              "output_tokens": [
+                128,
+                128,
+                128,
+                128
+              ],
+              "requests": [
+                {
+                  "index": 0,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+                  "usage": {
+                    "input_tokens": 22,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 53.593728051986545
+                },
+                {
+                  "index": 1,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+                  "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 24,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 53.288844987982884
+                },
+                {
+                  "index": 2,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how an asynchronous event loop schedules tasks, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "2cbf20a52c3f3b264a26c2f44ff8d08ea057053da399120c34dfb7003e949014",
+                  "usage": {
+                    "input_tokens": 23,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 53.179239738034084
+                },
+                {
+                  "index": 3,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how TCP flow control and congestion control work, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "2666d40c15a22a0bcd4593852da3040faa743d1f30ba076b0e44e2b16c5cba4f",
+                  "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 23,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 53.006209232029505
+                }
+              ],
+              "server": [
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "24",
+                  "cached": "23",
+                  "queued_ms": "0",
+                  "prefill_ms": "204",
+                  "generated": "128",
+                  "decode_tok_s": "2.42",
+                  "total_ms": "53004",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "23",
+                  "slot": "1",
+                  "class": "main",
+                  "first_token_ms": "204",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "23",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "1022",
+                  "generated": "128",
+                  "decode_tok_s": "2.45",
+                  "total_ms": "53178",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "3",
+                  "class": "main",
+                  "first_token_ms": "1023",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "25",
+                  "cached": "24",
+                  "queued_ms": "1",
+                  "prefill_ms": "1115",
+                  "generated": "128",
+                  "decode_tok_s": "2.45",
+                  "total_ms": "53287",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "24",
+                  "slot": "0",
+                  "class": "main",
+                  "first_token_ms": "1117",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "22",
+                  "cached": "0",
+                  "queued_ms": "1",
+                  "prefill_ms": "2687",
+                  "generated": "128",
+                  "decode_tok_s": "2.51",
+                  "total_ms": "53592",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "2",
+                  "class": "main",
+                  "first_token_ms": "2688",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                }
+              ],
+              "joint_before": {
+                "effective_limit": 0,
+                "negotiated_max_rows": 0,
+                "calls": 0,
+                "rows": 0,
+                "widths": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 0,
+                "unprepared": 0,
+                "disabled": 1066,
+                "oldest_ready_wait_ms": 0
+              },
+              "joint_after": {
+                "effective_limit": 0,
+                "negotiated_max_rows": 0,
+                "calls": 0,
+                "rows": 0,
+                "widths": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 0,
+                "unprepared": 0,
+                "disabled": 1578,
+                "oldest_ready_wait_ms": 0
+              },
+              "stats_before": {
+                "requests": 16,
+                "completed": 16,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3507,
+                "cached_tokens": 0,
+                "prefilled_tokens": 3507,
+                "generated_tokens": 1058,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 4.3019066162489015,
+                "last_decode_tokens_per_s": 2.4738535798606094
+              },
+              "stats_after": {
+                "requests": 20,
+                "completed": 20,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3601,
+                "cached_tokens": 47,
+                "prefilled_tokens": 3554,
+                "generated_tokens": 1570,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 8.185732094231582,
+                "last_decode_tokens_per_s": 2.494934069866118
+              },
+              "interval_counters": [
+                {
+                  "rank": 0,
+                  "host_work": {
+                    "prefill_input_tokens": 43,
+                    "prefill_runs": 2,
+                    "one_row_forward_calls": 509,
+                    "one_row_forward_ns": 50379770265,
+                    "prefill_ns": 1387319033
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "spec": {
+                      "wasted": 0,
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0
+                    },
+                    "prefill_spec": {
+                      "wasted": 0,
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "churn": {
+                      "evictions": 1533,
+                      "promotions": 46,
+                      "ring_recycles": 420,
+                      "ring_steals": 0
+                    },
+                    "prefill": {
+                      "prefetched": 536,
+                      "reads": 536,
+                      "stall_ns": 809089273,
+                      "ready": 32,
+                      "used": 536,
+                      "cache_hits": 1621,
+                      "waits": 445,
+                      "inflight": 536,
+                      "lookups": 2189,
+                      "bytes": 10672111616,
+                      "on_demand": 0
+                    },
+                    "limiter": {
+                      "pauses": 7,
+                      "paused_ns": 5281536,
+                      "throttled_ns": 0
+                    },
+                    "io": {
+                      "reads": 2023,
+                      "busy_ns": 4690595657,
+                      "failures": 0,
+                      "bulk_busy_ns": 874989051,
+                      "bytes": 40279257088
+                    },
+                    "decode": {
+                      "resident_only_absent": 0,
+                      "ring_hits": 46,
+                      "resident_only_lookups": 0,
+                      "stall_ns": 4298984570,
+                      "misses": 1487,
+                      "waits": 1420,
+                      "inflight": 0,
+                      "miss_bytes": 29607145472,
+                      "hits": 56738,
+                      "lookups": 58271,
+                      "sets": 19963
+                    }
+                  }
+                },
+                {
+                  "rank": 1,
+                  "host_work": {
+                    "prefill_input_tokens": 43,
+                    "prefill_runs": 2,
+                    "one_row_forward_calls": 509,
+                    "one_row_forward_ns": 50232353451,
+                    "prefill_ns": 1386525437
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "spec": {
+                      "wasted": 0,
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0
+                    },
+                    "prefill_spec": {
+                      "wasted": 0,
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "churn": {
+                      "evictions": 1522,
+                      "promotions": 44,
+                      "ring_recycles": 555,
+                      "ring_steals": 0
+                    },
+                    "prefill": {
+                      "prefetched": 675,
+                      "reads": 675,
+                      "stall_ns": 926116036,
+                      "ready": 0,
+                      "used": 675,
+                      "cache_hits": 1753,
+                      "waits": 487,
+                      "inflight": 675,
+                      "lookups": 2428,
+                      "bytes": 13439692800,
+                      "on_demand": 0
+                    },
+                    "limiter": {
+                      "pauses": 0,
+                      "paused_ns": 0,
+                      "throttled_ns": 0
+                    },
+                    "io": {
+                      "reads": 2153,
+                      "busy_ns": 4096804530,
+                      "failures": 0,
+                      "bulk_busy_ns": 999788781,
+                      "bytes": 42867642368
+                    },
+                    "decode": {
+                      "resident_only_absent": 0,
+                      "ring_hits": 44,
+                      "resident_only_lookups": 0,
+                      "stall_ns": 3436363035,
+                      "misses": 1478,
+                      "waits": 1401,
+                      "inflight": 0,
+                      "miss_bytes": 29427949568,
+                      "hits": 62367,
+                      "lookups": 63889,
+                      "sets": 20128
+                    }
+                  }
+                }
+              ],
+              "gpu_snapshots_before": [
+                "56, 2405 MHz, 14.95 W, 0 %",
+                "64, 2411 MHz, 17.24 W, 0 %"
+              ],
+              "gpu_snapshots_after": [
+                "58, 2398 MHz, 19.32 W, 47 %",
+                "67, 2411 MHz, 22.31 W, 0 %"
+              ]
+            }
+          ]
+        },
+        {
+          "concurrent_requests": 2,
+          "raw_evidence_sha256": "5239b2e2aad00e09daa66ef9c61bbc581c291cba012bcb78ad45aec3d92db5f4",
+          "samples": [
+            {
+              "rep": 0,
+              "generation": "f04737f282ae4ed331ed40929e38a54b7c3df3a82158afd632f90634500d267a",
+              "elapsed_seconds": 26.173906543990597,
+              "aggregate_output_tok_s": 9.780733325754781,
+              "output_tokens": [
+                128,
+                128
+              ],
+              "requests": [
+                {
+                  "index": 0,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+                  "usage": {
+                    "input_tokens": 22,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 25.309569520002697
+                },
+                {
+                  "index": 1,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+                  "usage": {
+                    "input_tokens": 25,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 26.17325863597216
+                }
+              ],
+              "server": [
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "22",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "906",
+                  "generated": "128",
+                  "decode_tok_s": "5.25",
+                  "total_ms": "25308",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "1",
+                  "class": "main",
+                  "first_token_ms": "906",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "25",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "2752",
+                  "generated": "128",
+                  "decode_tok_s": "5.47",
+                  "total_ms": "26172",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "3",
+                  "class": "main",
+                  "first_token_ms": "2753",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                }
+              ],
+              "joint_before": {
+                "effective_limit": 0,
+                "negotiated_max_rows": 0,
+                "calls": 0,
+                "rows": 0,
+                "widths": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 0,
+                "unprepared": 0,
+                "disabled": 1578,
+                "oldest_ready_wait_ms": 0
+              },
+              "joint_after": {
+                "effective_limit": 0,
+                "negotiated_max_rows": 0,
+                "calls": 0,
+                "rows": 0,
+                "widths": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 0,
+                "unprepared": 0,
+                "disabled": 1834,
+                "oldest_ready_wait_ms": 0
+              },
+              "stats_before": {
+                "requests": 20,
+                "completed": 20,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3601,
+                "cached_tokens": 47,
+                "prefilled_tokens": 3554,
+                "generated_tokens": 1570,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 8.185732094231582,
+                "last_decode_tokens_per_s": 2.494934069866118
+              },
+              "stats_after": {
+                "requests": 22,
+                "completed": 22,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3648,
+                "cached_tokens": 47,
+                "prefilled_tokens": 3601,
+                "generated_tokens": 1826,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 9.084001625982513,
+                "last_decode_tokens_per_s": 5.42295861511543
+              },
+              "interval_counters": [
+                {
+                  "rank": 0,
+                  "host_work": {
+                    "prefill_ns": 1477472353,
+                    "prefill_input_tokens": 45,
+                    "one_row_forward_calls": 263,
+                    "prefill_runs": 2,
+                    "one_row_forward_ns": 24604152832
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "prefill": {
+                      "reads": 597,
+                      "prefetched": 597,
+                      "on_demand": 0,
+                      "lookups": 2279,
+                      "bytes": 11886661632,
+                      "ready": 0,
+                      "cache_hits": 1682,
+                      "waits": 489,
+                      "stall_ns": 902062123,
+                      "inflight": 597,
+                      "used": 597
+                    },
+                    "io": {
+                      "bulk_busy_ns": 970133902,
+                      "reads": 1029,
+                      "busy_ns": 2131100889,
+                      "bytes": 20488065024,
+                      "failures": 0
+                    },
+                    "limiter": {
+                      "paused_ns": 0,
+                      "throttled_ns": 0,
+                      "pauses": 0
+                    },
+                    "churn": {
+                      "promotions": 49,
+                      "ring_steals": 0,
+                      "ring_recycles": 531,
+                      "evictions": 481
+                    },
+                    "decode": {
+                      "ring_hits": 49,
+                      "lookups": 30261,
+                      "resident_only_absent": 0,
+                      "hits": 29780,
+                      "miss_bytes": 8601403392,
+                      "resident_only_lookups": 0,
+                      "sets": 10310,
+                      "waits": 413,
+                      "stall_ns": 1315632315,
+                      "inflight": 0,
+                      "misses": 432
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "spec": {
+                      "wasted": 0,
+                      "issued": 0,
+                      "promoted": 0,
+                      "cancelled": 0,
+                      "used": 0
+                    },
+                    "prefill_spec": {
+                      "wasted": 0,
+                      "issued": 0,
+                      "promoted": 0,
+                      "cancelled": 0,
+                      "used": 0
+                    }
+                  }
+                },
+                {
+                  "rank": 1,
+                  "host_work": {
+                    "prefill_ns": 1477062851,
+                    "prefill_input_tokens": 45,
+                    "one_row_forward_calls": 263,
+                    "prefill_runs": 2,
+                    "one_row_forward_ns": 24531133206
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "prefill": {
+                      "reads": 696,
+                      "prefetched": 696,
+                      "on_demand": 0,
+                      "lookups": 2496,
+                      "bytes": 13857816576,
+                      "ready": 0,
+                      "cache_hits": 1800,
+                      "waits": 505,
+                      "stall_ns": 962329437,
+                      "inflight": 696,
+                      "used": 696
+                    },
+                    "io": {
+                      "bulk_busy_ns": 1040658319,
+                      "reads": 1096,
+                      "busy_ns": 1884466478,
+                      "bytes": 21822078976,
+                      "failures": 0
+                    },
+                    "limiter": {
+                      "paused_ns": 0,
+                      "throttled_ns": 0,
+                      "pauses": 0
+                    },
+                    "churn": {
+                      "promotions": 48,
+                      "ring_steals": 0,
+                      "ring_recycles": 638,
+                      "evictions": 448
+                    },
+                    "decode": {
+                      "ring_hits": 48,
+                      "lookups": 32859,
+                      "resident_only_absent": 0,
+                      "hits": 32411,
+                      "miss_bytes": 7964262400,
+                      "resident_only_lookups": 0,
+                      "sets": 10393,
+                      "waits": 376,
+                      "stall_ns": 933198083,
+                      "inflight": 0,
+                      "misses": 400
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "spec": {
+                      "wasted": 0,
+                      "issued": 0,
+                      "promoted": 0,
+                      "cancelled": 0,
+                      "used": 0
+                    },
+                    "prefill_spec": {
+                      "wasted": 0,
+                      "issued": 0,
+                      "promoted": 0,
+                      "cancelled": 0,
+                      "used": 0
+                    }
+                  }
+                }
+              ],
+              "gpu_snapshots_before": [
+                "51, 2405 MHz, 11.92 W, 0 %",
+                "60, 2405 MHz, 15.61 W, 0 %"
+              ],
+              "gpu_snapshots_after": [
+                "56, 2398 MHz, 19.78 W, 58 %",
+                "64, 2411 MHz, 22.13 W, 0 %"
+              ]
+            },
+            {
+              "rep": 1,
+              "generation": "f04737f282ae4ed331ed40929e38a54b7c3df3a82158afd632f90634500d267a",
+              "elapsed_seconds": 23.777234567969572,
+              "aggregate_output_tok_s": 10.766601106121014,
+              "output_tokens": [
+                128,
+                128
+              ],
+              "requests": [
+                {
+                  "index": 0,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+                  "usage": {
+                    "input_tokens": 22,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 22.812531135976315
+                },
+                {
+                  "index": 1,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+                  "usage": {
+                    "input_tokens": 25,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 23.776455156039447
+                }
+              ],
+              "server": [
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "22",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "781",
+                  "generated": "128",
+                  "decode_tok_s": "5.81",
+                  "total_ms": "22811",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "0",
+                  "class": "main",
+                  "first_token_ms": "781",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "25",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "2459",
+                  "generated": "128",
+                  "decode_tok_s": "6.01",
+                  "total_ms": "23774",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "2",
+                  "class": "main",
+                  "first_token_ms": "2459",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                }
+              ],
+              "joint_before": {
+                "effective_limit": 0,
+                "negotiated_max_rows": 0,
+                "calls": 0,
+                "rows": 0,
+                "widths": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 0,
+                "unprepared": 0,
+                "disabled": 1834,
+                "oldest_ready_wait_ms": 0
+              },
+              "joint_after": {
+                "effective_limit": 0,
+                "negotiated_max_rows": 0,
+                "calls": 0,
+                "rows": 0,
+                "widths": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 0,
+                "unprepared": 0,
+                "disabled": 2090,
+                "oldest_ready_wait_ms": 0
+              },
+              "stats_before": {
+                "requests": 22,
+                "completed": 22,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3648,
+                "cached_tokens": 47,
+                "prefilled_tokens": 3601,
+                "generated_tokens": 1826,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 9.084001625982513,
+                "last_decode_tokens_per_s": 5.42295861511543
+              },
+              "stats_after": {
+                "requests": 24,
+                "completed": 24,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3695,
+                "cached_tokens": 47,
+                "prefilled_tokens": 3648,
+                "generated_tokens": 2082,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 10.165879589094935,
+                "last_decode_tokens_per_s": 5.9582013762147135
+              },
+              "interval_counters": [
+                {
+                  "rank": 0,
+                  "host_work": {
+                    "prefill_ns": 1397292464,
+                    "prefill_input_tokens": 45,
+                    "one_row_forward_calls": 254,
+                    "prefill_runs": 2,
+                    "one_row_forward_ns": 21433352204
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "prefill": {
+                      "reads": 552,
+                      "prefetched": 552,
+                      "on_demand": 0,
+                      "lookups": 2279,
+                      "bytes": 10990682112,
+                      "ready": 0,
+                      "cache_hits": 1727,
+                      "waits": 456,
+                      "stall_ns": 819159684,
+                      "inflight": 552,
+                      "used": 552
+                    },
+                    "io": {
+                      "bulk_busy_ns": 889673988,
+                      "reads": 552,
+                      "busy_ns": 889673988,
+                      "bytes": 10990682112,
+                      "failures": 0
+                    },
+                    "limiter": {
+                      "paused_ns": 0,
+                      "throttled_ns": 0,
+                      "pauses": 0
+                    },
+                    "churn": {
+                      "promotions": 0,
+                      "ring_steals": 0,
+                      "ring_recycles": 530,
+                      "evictions": 0
+                    },
+                    "decode": {
+                      "ring_hits": 0,
+                      "lookups": 29199,
+                      "resident_only_absent": 0,
+                      "hits": 29199,
+                      "miss_bytes": 0,
+                      "resident_only_lookups": 0,
+                      "sets": 9957,
+                      "waits": 0,
+                      "stall_ns": 0,
+                      "inflight": 0,
+                      "misses": 0
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "spec": {
+                      "wasted": 0,
+                      "issued": 0,
+                      "promoted": 0,
+                      "cancelled": 0,
+                      "used": 0
+                    },
+                    "prefill_spec": {
+                      "wasted": 0,
+                      "issued": 0,
+                      "promoted": 0,
+                      "cancelled": 0,
+                      "used": 0
+                    }
+                  }
+                },
+                {
+                  "rank": 1,
+                  "host_work": {
+                    "prefill_ns": 1394715701,
+                    "prefill_input_tokens": 45,
+                    "one_row_forward_calls": 254,
+                    "prefill_runs": 2,
+                    "one_row_forward_ns": 21355834222
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "prefill": {
+                      "reads": 642,
+                      "prefetched": 642,
+                      "on_demand": 0,
+                      "lookups": 2496,
+                      "bytes": 12782641152,
+                      "ready": 0,
+                      "cache_hits": 1854,
+                      "waits": 485,
+                      "stall_ns": 880078643,
+                      "inflight": 642,
+                      "used": 642
+                    },
+                    "io": {
+                      "bulk_busy_ns": 957310411,
+                      "reads": 642,
+                      "busy_ns": 957310411,
+                      "bytes": 12782641152,
+                      "failures": 0
+                    },
+                    "limiter": {
+                      "paused_ns": 0,
+                      "throttled_ns": 0,
+                      "pauses": 0
+                    },
+                    "churn": {
+                      "promotions": 0,
+                      "ring_steals": 0,
+                      "ring_recycles": 620,
+                      "evictions": 0
+                    },
+                    "decode": {
+                      "ring_hits": 0,
+                      "lookups": 31761,
+                      "resident_only_absent": 0,
+                      "hits": 31761,
+                      "miss_bytes": 0,
+                      "resident_only_lookups": 0,
+                      "sets": 10039,
+                      "waits": 0,
+                      "stall_ns": 0,
+                      "inflight": 0,
+                      "misses": 0
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "spec": {
+                      "wasted": 0,
+                      "issued": 0,
+                      "promoted": 0,
+                      "cancelled": 0,
+                      "used": 0
+                    },
+                    "prefill_spec": {
+                      "wasted": 0,
+                      "issued": 0,
+                      "promoted": 0,
+                      "cancelled": 0,
+                      "used": 0
+                    }
+                  }
+                }
+              ],
+              "gpu_snapshots_before": [
+                "55, 2405 MHz, 16.33 W, 0 %",
+                "64, 2411 MHz, 18.38 W, 0 %"
+              ],
+              "gpu_snapshots_after": [
+                "57, 2398 MHz, 19.92 W, 12 %",
+                "66, 2411 MHz, 22.44 W, 0 %"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "configuration": "joint4",
+      "groups": [
+        {
+          "concurrent_requests": 4,
+          "raw_evidence_sha256": "b9b14a5a05e6e16691a81accdf38882fe386d84b03c31df8899fd1d98c36ec0b",
+          "samples": [
+            {
+              "rep": 0,
+              "generation": "bcea4ee74ad570f1c81e75ced2ce034860764fadb209ff9c415de352f9deb316",
+              "elapsed_seconds": 51.6262445289758,
+              "aggregate_output_tok_s": 9.917436464173456,
+              "output_tokens": [
+                128,
+                128,
+                128,
+                128
+              ],
+              "requests": [
+                {
+                  "index": 0,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+                  "usage": {
+                    "input_tokens": 22,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 51.32519349298673
+                },
+                {
+                  "index": 1,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+                  "usage": {
+                    "input_tokens": 25,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 50.914203242980875
+                },
+                {
+                  "index": 2,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how an asynchronous event loop schedules tasks, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "2cbf20a52c3f3b264a26c2f44ff8d08ea057053da399120c34dfb7003e949014",
+                  "usage": {
+                    "input_tokens": 23,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 51.62452636100352
+                },
+                {
+                  "index": 3,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how TCP flow control and congestion control work, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "2666d40c15a22a0bcd4593852da3040faa743d1f30ba076b0e44e2b16c5cba4f",
+                  "usage": {
+                    "input_tokens": 24,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 50.05546346202027
+                }
+              ],
+              "server": [
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "24",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "810",
+                  "generated": "128",
+                  "decode_tok_s": "2.60",
+                  "total_ms": "50053",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "1",
+                  "class": "main",
+                  "first_token_ms": "810",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "25",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "1985",
+                  "generated": "128",
+                  "decode_tok_s": "2.62",
+                  "total_ms": "50912",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "2",
+                  "class": "main",
+                  "first_token_ms": "1985",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "22",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "3222",
+                  "generated": "128",
+                  "decode_tok_s": "2.66",
+                  "total_ms": "51323",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "3",
+                  "class": "main",
+                  "first_token_ms": "3222",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "23",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "4998",
+                  "generated": "128",
+                  "decode_tok_s": "2.75",
+                  "total_ms": "51622",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "0",
+                  "class": "main",
+                  "first_token_ms": "4999",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                }
+              ],
+              "joint_before": {
+                "effective_limit": 4,
+                "negotiated_max_rows": 4,
+                "calls": 26,
+                "rows": 76,
+                "widths": [
+                  0,
+                  0,
+                  9,
+                  10,
+                  7,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 478,
+                "unprepared": 12,
+                "disabled": 0,
+                "oldest_ready_wait_ms": 0
+              },
+              "joint_after": {
+                "effective_limit": 4,
+                "negotiated_max_rows": 4,
+                "calls": 156,
+                "rows": 582,
+                "widths": [
+                  0,
+                  0,
+                  13,
+                  16,
+                  127,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 484,
+                "unprepared": 16,
+                "disabled": 0,
+                "oldest_ready_wait_ms": 0
+              },
+              "stats_before": {
+                "requests": 12,
+                "completed": 12,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3413,
+                "cached_tokens": 0,
+                "prefilled_tokens": 3413,
+                "generated_tokens": 546,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 130.73764457115726,
+                "last_decode_tokens_per_s": 8.042309596465088
+              },
+              "stats_after": {
+                "requests": 16,
+                "completed": 16,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3507,
+                "cached_tokens": 0,
+                "prefilled_tokens": 3507,
+                "generated_tokens": 1058,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 4.601317059829147,
+                "last_decode_tokens_per_s": 2.723961247264179
+              },
+              "interval_counters": [
+                {
+                  "rank": 0,
+                  "host_work": {
+                    "prefill_ns": 2728023117,
+                    "joint_rows": 506,
+                    "prefill_runs": 4,
+                    "prefill_input_tokens": 90,
+                    "joint_calls": 130,
+                    "one_row_forward_calls": 8,
+                    "joint_ns": 47613340396,
+                    "one_row_forward_ns": 844328136
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "churn": {
+                      "ring_recycles": 1075,
+                      "ring_steals": 0,
+                      "promotions": 142,
+                      "evictions": 2377
+                    },
+                    "io": {
+                      "failures": 0,
+                      "busy_ns": 6513050220,
+                      "bytes": 66820161536,
+                      "bulk_busy_ns": 1804715264,
+                      "reads": 3356
+                    },
+                    "prefill": {
+                      "lookups": 4567,
+                      "on_demand": 0,
+                      "used": 1121,
+                      "stall_ns": 1676053389,
+                      "ready": 0,
+                      "bytes": 22319845376,
+                      "prefetched": 1121,
+                      "cache_hits": 3446,
+                      "inflight": 1121,
+                      "waits": 926,
+                      "reads": 1121
+                    },
+                    "decode": {
+                      "misses": 2235,
+                      "lookups": 50927,
+                      "stall_ns": 5276057423,
+                      "miss_bytes": 44500316160,
+                      "resident_only_lookups": 0,
+                      "inflight": 0,
+                      "waits": 1796,
+                      "resident_only_absent": 0,
+                      "ring_hits": 142,
+                      "sets": 5518,
+                      "hits": 48550
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "limiter": {
+                      "paused_ns": 287807191,
+                      "pauses": 766,
+                      "throttled_ns": 8251603
+                    },
+                    "spec": {
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0,
+                      "wasted": 0
+                    },
+                    "prefill_spec": {
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0,
+                      "wasted": 0
+                    }
+                  }
+                },
+                {
+                  "rank": 1,
+                  "host_work": {
+                    "prefill_ns": 2727058256,
+                    "joint_rows": 506,
+                    "prefill_runs": 4,
+                    "prefill_input_tokens": 90,
+                    "joint_calls": 130,
+                    "one_row_forward_calls": 8,
+                    "joint_ns": 47629859134,
+                    "one_row_forward_ns": 842336322
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "churn": {
+                      "ring_recycles": 1159,
+                      "ring_steals": 0,
+                      "promotions": 141,
+                      "evictions": 2373
+                    },
+                    "io": {
+                      "failures": 0,
+                      "busy_ns": 6203458933,
+                      "bytes": 68313460736,
+                      "bulk_busy_ns": 1810225392,
+                      "reads": 3431
+                    },
+                    "prefill": {
+                      "lookups": 4981,
+                      "on_demand": 0,
+                      "used": 1199,
+                      "stall_ns": 1657189212,
+                      "ready": 0,
+                      "bytes": 23872876544,
+                      "prefetched": 1199,
+                      "cache_hits": 3782,
+                      "inflight": 1199,
+                      "waits": 896,
+                      "reads": 1199
+                    },
+                    "decode": {
+                      "misses": 2232,
+                      "lookups": 54992,
+                      "stall_ns": 4814108040,
+                      "miss_bytes": 44440584192,
+                      "resident_only_lookups": 0,
+                      "inflight": 0,
+                      "waits": 1784,
+                      "resident_only_absent": 0,
+                      "ring_hits": 141,
+                      "sets": 5515,
+                      "hits": 52619
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "limiter": {
+                      "paused_ns": 0,
+                      "pauses": 0,
+                      "throttled_ns": 0
+                    },
+                    "spec": {
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0,
+                      "wasted": 0
+                    },
+                    "prefill_spec": {
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0,
+                      "wasted": 0
+                    }
+                  }
+                }
+              ],
+              "gpu_snapshots_before": [
+                "56, 2398 MHz, 18.10 W, 0 %",
+                "64, 2411 MHz, 20.40 W, 0 %"
+              ],
+              "gpu_snapshots_after": [
+                "59, 2398 MHz, 21.25 W, 17 %",
+                "67, 2411 MHz, 22.72 W, 0 %"
+              ]
+            },
+            {
+              "rep": 1,
+              "generation": "bcea4ee74ad570f1c81e75ced2ce034860764fadb209ff9c415de352f9deb316",
+              "elapsed_seconds": 46.487768950057216,
+              "aggregate_output_tok_s": 11.013649645136818,
+              "output_tokens": [
+                128,
+                128,
+                128,
+                128
+              ],
+              "requests": [
+                {
+                  "index": 0,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+                  "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 21,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 46.48642736399779
+                },
+                {
+                  "index": 1,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+                  "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 24,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 46.48616769700311
+                },
+                {
+                  "index": 2,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how an asynchronous event loop schedules tasks, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "2cbf20a52c3f3b264a26c2f44ff8d08ea057053da399120c34dfb7003e949014",
+                  "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 22,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 46.48589604499284
+                },
+                {
+                  "index": 3,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how TCP flow control and congestion control work, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "2666d40c15a22a0bcd4593852da3040faa743d1f30ba076b0e44e2b16c5cba4f",
+                  "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 23,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 46.486915850953665
+                }
+              ],
+              "server": [
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "23",
+                  "cached": "22",
+                  "queued_ms": "0",
+                  "prefill_ms": "380",
+                  "generated": "128",
+                  "decode_tok_s": "2.78",
+                  "total_ms": "46483",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "22",
+                  "slot": "0",
+                  "class": "main",
+                  "first_token_ms": "380",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "24",
+                  "cached": "23",
+                  "queued_ms": "0",
+                  "prefill_ms": "380",
+                  "generated": "128",
+                  "decode_tok_s": "2.78",
+                  "total_ms": "46484",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "23",
+                  "slot": "1",
+                  "class": "main",
+                  "first_token_ms": "381",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "25",
+                  "cached": "24",
+                  "queued_ms": "0",
+                  "prefill_ms": "380",
+                  "generated": "128",
+                  "decode_tok_s": "2.78",
+                  "total_ms": "46484",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "24",
+                  "slot": "2",
+                  "class": "main",
+                  "first_token_ms": "380",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "22",
+                  "cached": "21",
+                  "queued_ms": "0",
+                  "prefill_ms": "380",
+                  "generated": "128",
+                  "decode_tok_s": "2.78",
+                  "total_ms": "46484",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "21",
+                  "slot": "3",
+                  "class": "main",
+                  "first_token_ms": "380",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                }
+              ],
+              "joint_before": {
+                "effective_limit": 4,
+                "negotiated_max_rows": 4,
+                "calls": 156,
+                "rows": 582,
+                "widths": [
+                  0,
+                  0,
+                  13,
+                  16,
+                  127,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 484,
+                "unprepared": 16,
+                "disabled": 0,
+                "oldest_ready_wait_ms": 0
+              },
+              "joint_after": {
+                "effective_limit": 4,
+                "negotiated_max_rows": 4,
+                "calls": 284,
+                "rows": 1094,
+                "widths": [
+                  0,
+                  0,
+                  13,
+                  16,
+                  255,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 484,
+                "unprepared": 20,
+                "disabled": 0,
+                "oldest_ready_wait_ms": 0
+              },
+              "stats_before": {
+                "requests": 16,
+                "completed": 16,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3507,
+                "cached_tokens": 0,
+                "prefilled_tokens": 3507,
+                "generated_tokens": 1058,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 4.601317059829147,
+                "last_decode_tokens_per_s": 2.723961247264179
+              },
+              "stats_after": {
+                "requests": 20,
+                "completed": 20,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3601,
+                "cached_tokens": 90,
+                "prefilled_tokens": 3511,
+                "generated_tokens": 1570,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 2.631313253974855,
+                "last_decode_tokens_per_s": 2.7546776194285716
+              },
+              "interval_counters": [
+                {
+                  "rank": 0,
+                  "host_work": {
+                    "prefill_ns": 0,
+                    "joint_rows": 508,
+                    "prefill_runs": 0,
+                    "prefill_input_tokens": 0,
+                    "joint_calls": 127,
+                    "one_row_forward_calls": 2,
+                    "joint_ns": 45555899772,
+                    "one_row_forward_ns": 201717792
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "churn": {
+                      "ring_recycles": 0,
+                      "ring_steals": 0,
+                      "promotions": 0,
+                      "evictions": 1523
+                    },
+                    "io": {
+                      "failures": 0,
+                      "busy_ns": 3678583530,
+                      "bytes": 30323929088,
+                      "bulk_busy_ns": 0,
+                      "reads": 1523
+                    },
+                    "prefill": {
+                      "lookups": 0,
+                      "on_demand": 0,
+                      "used": 0,
+                      "stall_ns": 0,
+                      "ready": 0,
+                      "bytes": 0,
+                      "prefetched": 0,
+                      "cache_hits": 0,
+                      "inflight": 0,
+                      "waits": 0,
+                      "reads": 0
+                    },
+                    "decode": {
+                      "misses": 1523,
+                      "lookups": 49457,
+                      "stall_ns": 4122356288,
+                      "miss_bytes": 30323929088,
+                      "resident_only_lookups": 0,
+                      "inflight": 0,
+                      "waits": 1287,
+                      "resident_only_absent": 0,
+                      "ring_hits": 0,
+                      "sets": 5157,
+                      "hits": 47934
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "limiter": {
+                      "paused_ns": 1285874,
+                      "pauses": 2,
+                      "throttled_ns": 0
+                    },
+                    "spec": {
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0,
+                      "wasted": 0
+                    },
+                    "prefill_spec": {
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0,
+                      "wasted": 0
+                    }
+                  }
+                },
+                {
+                  "rank": 1,
+                  "host_work": {
+                    "prefill_ns": 0,
+                    "joint_rows": 508,
+                    "prefill_runs": 0,
+                    "prefill_input_tokens": 0,
+                    "joint_calls": 127,
+                    "one_row_forward_calls": 2,
+                    "joint_ns": 45574248092,
+                    "one_row_forward_ns": 201082445
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "churn": {
+                      "ring_recycles": 0,
+                      "ring_steals": 0,
+                      "promotions": 0,
+                      "evictions": 1519
+                    },
+                    "io": {
+                      "failures": 0,
+                      "busy_ns": 3173180405,
+                      "bytes": 30244286464,
+                      "bulk_busy_ns": 0,
+                      "reads": 1519
+                    },
+                    "prefill": {
+                      "lookups": 0,
+                      "on_demand": 0,
+                      "used": 0,
+                      "stall_ns": 0,
+                      "ready": 0,
+                      "bytes": 0,
+                      "prefetched": 0,
+                      "cache_hits": 0,
+                      "inflight": 0,
+                      "waits": 0,
+                      "reads": 0
+                    },
+                    "decode": {
+                      "misses": 1519,
+                      "lookups": 53636,
+                      "stall_ns": 3503384795,
+                      "miss_bytes": 30244286464,
+                      "resident_only_lookups": 0,
+                      "inflight": 0,
+                      "waits": 1292,
+                      "resident_only_absent": 0,
+                      "ring_hits": 0,
+                      "sets": 5159,
+                      "hits": 52117
+                    },
+                    "prewarm": {
+                      "reads": 0,
+                      "bytes": 0
+                    },
+                    "limiter": {
+                      "paused_ns": 0,
+                      "pauses": 0,
+                      "throttled_ns": 0
+                    },
+                    "spec": {
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0,
+                      "wasted": 0
+                    },
+                    "prefill_spec": {
+                      "used": 0,
+                      "issued": 0,
+                      "cancelled": 0,
+                      "promoted": 0,
+                      "wasted": 0
+                    }
+                  }
+                }
+              ],
+              "gpu_snapshots_before": [
+                "59, 2405 MHz, 16.47 W, 0 %",
+                "67, 2411 MHz, 18.32 W, 0 %"
+              ],
+              "gpu_snapshots_after": [
+                "61, 2398 MHz, 22.78 W, 28 %",
+                "66, 2411 MHz, 24.27 W, 0 %"
+              ]
+            }
+          ]
+        },
+        {
+          "concurrent_requests": 2,
+          "raw_evidence_sha256": "d757b80dcb84d57374dad68b3988007b796ee1087db5bd6d884ff1fe29629e85",
+          "samples": [
+            {
+              "rep": 0,
+              "generation": "bcea4ee74ad570f1c81e75ced2ce034860764fadb209ff9c415de352f9deb316",
+              "elapsed_seconds": 25.534734580025543,
+              "aggregate_output_tok_s": 10.025559466760821,
+              "output_tokens": [
+                128,
+                128
+              ],
+              "requests": [
+                {
+                  "index": 0,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+                  "usage": {
+                    "input_tokens": 22,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 25.533069357974455
+                },
+                {
+                  "index": 1,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+                  "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 24,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 25.53282823396148
+                }
+              ],
+              "server": [
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "25",
+                  "cached": "24",
+                  "queued_ms": "0",
+                  "prefill_ms": "990",
+                  "generated": "128",
+                  "decode_tok_s": "5.22",
+                  "total_ms": "25531",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "24",
+                  "slot": "2",
+                  "class": "main",
+                  "first_token_ms": "991",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "22",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "991",
+                  "generated": "128",
+                  "decode_tok_s": "5.22",
+                  "total_ms": "25531",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "1",
+                  "class": "main",
+                  "first_token_ms": "992",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                }
+              ],
+              "joint_before": {
+                "effective_limit": 4,
+                "negotiated_max_rows": 4,
+                "calls": 284,
+                "rows": 1094,
+                "widths": [
+                  0,
+                  0,
+                  13,
+                  16,
+                  255,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 484,
+                "unprepared": 20,
+                "disabled": 0,
+                "oldest_ready_wait_ms": 0
+              },
+              "joint_after": {
+                "effective_limit": 4,
+                "negotiated_max_rows": 4,
+                "calls": 412,
+                "rows": 1350,
+                "widths": [
+                  0,
+                  0,
+                  141,
+                  16,
+                  255,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 484,
+                "unprepared": 22,
+                "disabled": 0,
+                "oldest_ready_wait_ms": 0
+              },
+              "stats_before": {
+                "requests": 20,
+                "completed": 20,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3601,
+                "cached_tokens": 90,
+                "prefilled_tokens": 3511,
+                "generated_tokens": 1570,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 2.631313253974855,
+                "last_decode_tokens_per_s": 2.7546776194285716
+              },
+              "stats_after": {
+                "requests": 22,
+                "completed": 22,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3648,
+                "cached_tokens": 114,
+                "prefilled_tokens": 3534,
+                "generated_tokens": 1826,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 1.0090823872984136,
+                "last_decode_tokens_per_s": 5.175299880231148
+              },
+              "interval_counters": [
+                {
+                  "rank": 0,
+                  "host_work": {
+                    "prefill_input_tokens": 21,
+                    "joint_calls": 129,
+                    "prefill_runs": 1,
+                    "joint_ns": 24626163453,
+                    "one_row_forward_calls": 0,
+                    "joint_rows": 260,
+                    "prefill_ns": 734996424,
+                    "one_row_forward_ns": 0
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "prewarm": {
+                      "bytes": 0,
+                      "reads": 0
+                    },
+                    "decode": {
+                      "waits": 409,
+                      "lookups": 27397,
+                      "miss_bytes": 8919973888,
+                      "resident_only_absent": 0,
+                      "resident_only_lookups": 0,
+                      "stall_ns": 1308818159,
+                      "ring_hits": 44,
+                      "hits": 26905,
+                      "inflight": 0,
+                      "sets": 5158,
+                      "misses": 448
+                    },
+                    "io": {
+                      "bytes": 14514868224,
+                      "bulk_busy_ns": 464713921,
+                      "reads": 729,
+                      "busy_ns": 1623223132,
+                      "failures": 0
+                    },
+                    "prefill_spec": {
+                      "cancelled": 0,
+                      "wasted": 0,
+                      "used": 0,
+                      "promoted": 0,
+                      "issued": 0
+                    },
+                    "spec": {
+                      "cancelled": 0,
+                      "wasted": 0,
+                      "used": 0,
+                      "promoted": 0,
+                      "issued": 0
+                    },
+                    "limiter": {
+                      "throttled_ns": 0,
+                      "pauses": 0,
+                      "paused_ns": 0
+                    },
+                    "prefill": {
+                      "ready": 21,
+                      "waits": 222,
+                      "lookups": 1073,
+                      "bytes": 5594894336,
+                      "cache_hits": 771,
+                      "stall_ns": 436773489,
+                      "used": 281,
+                      "reads": 281,
+                      "prefetched": 281,
+                      "inflight": 281,
+                      "on_demand": 0
+                    },
+                    "churn": {
+                      "evictions": 492,
+                      "promotions": 44,
+                      "ring_recycles": 176,
+                      "ring_steals": 0
+                    }
+                  }
+                },
+                {
+                  "rank": 1,
+                  "host_work": {
+                    "prefill_input_tokens": 21,
+                    "joint_calls": 129,
+                    "prefill_runs": 1,
+                    "joint_ns": 24619128510,
+                    "one_row_forward_calls": 0,
+                    "joint_rows": 260,
+                    "prefill_ns": 734162716,
+                    "one_row_forward_ns": 0
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "prewarm": {
+                      "bytes": 0,
+                      "reads": 0
+                    },
+                    "decode": {
+                      "waits": 379,
+                      "lookups": 29428,
+                      "miss_bytes": 8262922240,
+                      "resident_only_absent": 0,
+                      "resident_only_lookups": 0,
+                      "stall_ns": 974589756,
+                      "ring_hits": 34,
+                      "hits": 28979,
+                      "inflight": 0,
+                      "sets": 5156,
+                      "misses": 415
+                    },
+                    "io": {
+                      "bytes": 15470579712,
+                      "bulk_busy_ns": 537933607,
+                      "reads": 777,
+                      "busy_ns": 1409456514,
+                      "failures": 0
+                    },
+                    "prefill_spec": {
+                      "cancelled": 0,
+                      "wasted": 0,
+                      "used": 0,
+                      "promoted": 0,
+                      "issued": 0
+                    },
+                    "spec": {
+                      "cancelled": 0,
+                      "wasted": 0,
+                      "used": 0,
+                      "promoted": 0,
+                      "issued": 0
+                    },
+                    "limiter": {
+                      "throttled_ns": 0,
+                      "pauses": 0,
+                      "paused_ns": 0
+                    },
+                    "prefill": {
+                      "ready": 0,
+                      "waits": 259,
+                      "lookups": 1188,
+                      "bytes": 7207657472,
+                      "cache_hits": 826,
+                      "stall_ns": 500337290,
+                      "used": 362,
+                      "reads": 362,
+                      "prefetched": 362,
+                      "inflight": 362,
+                      "on_demand": 0
+                    },
+                    "churn": {
+                      "evictions": 449,
+                      "promotions": 34,
+                      "ring_recycles": 253,
+                      "ring_steals": 0
+                    }
+                  }
+                }
+              ],
+              "gpu_snapshots_before": [
+                "60, 2405 MHz, 17.93 W, 0 %",
+                "66, 2411 MHz, 19.18 W, 0 %"
+              ],
+              "gpu_snapshots_after": [
+                "62, 2411 MHz, 24.28 W, 58 %",
+                "66, 2411 MHz, 24.77 W, 0 %"
+              ]
+            },
+            {
+              "rep": 1,
+              "generation": "bcea4ee74ad570f1c81e75ced2ce034860764fadb209ff9c415de352f9deb316",
+              "elapsed_seconds": 23.489321555010974,
+              "aggregate_output_tok_s": 10.89856935205468,
+              "output_tokens": [
+                128,
+                128
+              ],
+              "requests": [
+                {
+                  "index": 0,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+                  "usage": {
+                    "input_tokens": 1,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 21,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 23.48861898598261
+                },
+                {
+                  "index": 1,
+                  "request": {
+                    "model": "deepseek-v4.1-flash",
+                    "max_tokens": 128,
+                    "temperature": 0,
+                    "thinking": {
+                      "type": "disabled"
+                    },
+                    "messages": [
+                      {
+                        "role": "user",
+                        "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                      }
+                    ]
+                  },
+                  "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+                  "usage": {
+                    "input_tokens": 25,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 128,
+                    "service_tier": "standard"
+                  },
+                  "stop_reason": "max_tokens",
+                  "client_elapsed_seconds": 23.4886156420107
+                }
+              ],
+              "server": [
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "25",
+                  "cached": "0",
+                  "queued_ms": "0",
+                  "prefill_ms": "892",
+                  "generated": "128",
+                  "decode_tok_s": "5.66",
+                  "total_ms": "23487",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "0",
+                  "slot": "0",
+                  "class": "main",
+                  "first_token_ms": "892",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                },
+                {
+                  "model": "deepseek-v4.1-flash",
+                  "prompt": "22",
+                  "cached": "21",
+                  "queued_ms": "0",
+                  "prefill_ms": "892",
+                  "generated": "128",
+                  "decode_tok_s": "5.66",
+                  "total_ms": "23487",
+                  "sampling": "greedy",
+                  "effort": "off",
+                  "kept": "21",
+                  "slot": "3",
+                  "class": "main",
+                  "first_token_ms": "893",
+                  "decode1_ms": "0",
+                  "emit_ms": "-"
+                }
+              ],
+              "joint_before": {
+                "effective_limit": 4,
+                "negotiated_max_rows": 4,
+                "calls": 412,
+                "rows": 1350,
+                "widths": [
+                  0,
+                  0,
+                  141,
+                  16,
+                  255,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 484,
+                "unprepared": 22,
+                "disabled": 0,
+                "oldest_ready_wait_ms": 0
+              },
+              "joint_after": {
+                "effective_limit": 4,
+                "negotiated_max_rows": 4,
+                "calls": 540,
+                "rows": 1606,
+                "widths": [
+                  0,
+                  0,
+                  269,
+                  16,
+                  255,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "singleton": 484,
+                "unprepared": 24,
+                "disabled": 0,
+                "oldest_ready_wait_ms": 0
+              },
+              "stats_before": {
+                "requests": 22,
+                "completed": 22,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3648,
+                "cached_tokens": 114,
+                "prefilled_tokens": 3534,
+                "generated_tokens": 1826,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 1.0090823872984136,
+                "last_decode_tokens_per_s": 5.175299880231148
+              },
+              "stats_after": {
+                "requests": 24,
+                "completed": 24,
+                "failed": 0,
+                "cancelled": 0,
+                "abandoned_in_queue": 0,
+                "prompt_tokens": 3695,
+                "cached_tokens": 135,
+                "prefilled_tokens": 3560,
+                "generated_tokens": 2082,
+                "desyncs": 0,
+                "sampled": 1,
+                "greedy_fallbacks": 0,
+                "sampling_mismatches": 0,
+                "forks": 0,
+                "last_prefill_tokens_per_s": 28.016258646243266,
+                "last_decode_tokens_per_s": 5.620819876697386
+              },
+              "interval_counters": [
+                {
+                  "rank": 0,
+                  "host_work": {
+                    "prefill_input_tokens": 24,
+                    "joint_calls": 126,
+                    "prefill_runs": 1,
+                    "joint_ns": 21912501122,
+                    "one_row_forward_calls": 0,
+                    "joint_rows": 252,
+                    "prefill_ns": 711316787,
+                    "one_row_forward_ns": 0
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "prewarm": {
+                      "bytes": 0,
+                      "reads": 0
+                    },
+                    "decode": {
+                      "waits": 0,
+                      "lookups": 26568,
+                      "miss_bytes": 0,
+                      "resident_only_absent": 0,
+                      "resident_only_lookups": 0,
+                      "stall_ns": 0,
+                      "ring_hits": 0,
+                      "hits": 26568,
+                      "inflight": 0,
+                      "sets": 5038,
+                      "misses": 0
+                    },
+                    "io": {
+                      "bytes": 5674536960,
+                      "bulk_busy_ns": 461824020,
+                      "reads": 285,
+                      "busy_ns": 461824020,
+                      "failures": 0
+                    },
+                    "prefill_spec": {
+                      "cancelled": 0,
+                      "wasted": 0,
+                      "used": 0,
+                      "promoted": 0,
+                      "issued": 0
+                    },
+                    "spec": {
+                      "cancelled": 0,
+                      "wasted": 0,
+                      "used": 0,
+                      "promoted": 0,
+                      "issued": 0
+                    },
+                    "limiter": {
+                      "throttled_ns": 0,
+                      "pauses": 0,
+                      "paused_ns": 0
+                    },
+                    "prefill": {
+                      "ready": 0,
+                      "waits": 228,
+                      "lookups": 1206,
+                      "bytes": 5674536960,
+                      "cache_hits": 921,
+                      "stall_ns": 425933763,
+                      "used": 285,
+                      "reads": 285,
+                      "prefetched": 285,
+                      "inflight": 285,
+                      "on_demand": 0
+                    },
+                    "churn": {
+                      "evictions": 0,
+                      "promotions": 0,
+                      "ring_recycles": 241,
+                      "ring_steals": 0
+                    }
+                  }
+                },
+                {
+                  "rank": 1,
+                  "host_work": {
+                    "prefill_input_tokens": 24,
+                    "joint_calls": 126,
+                    "prefill_runs": 1,
+                    "joint_ns": 21901564984,
+                    "one_row_forward_calls": 0,
+                    "joint_rows": 252,
+                    "prefill_ns": 710609660,
+                    "one_row_forward_ns": 0
+                  },
+                  "joint": {},
+                  "expert_store": {
+                    "prewarm": {
+                      "bytes": 0,
+                      "reads": 0
+                    },
+                    "decode": {
+                      "waits": 0,
+                      "lookups": 28564,
+                      "miss_bytes": 0,
+                      "resident_only_absent": 0,
+                      "resident_only_lookups": 0,
+                      "stall_ns": 0,
+                      "ring_hits": 0,
+                      "hits": 28564,
+                      "inflight": 0,
+                      "sets": 5036,
+                      "misses": 0
+                    },
+                    "io": {
+                      "bytes": 6431141888,
+                      "bulk_busy_ns": 479625347,
+                      "reads": 323,
+                      "busy_ns": 479625347,
+                      "failures": 0
+                    },
+                    "prefill_spec": {
+                      "cancelled": 0,
+                      "wasted": 0,
+                      "used": 0,
+                      "promoted": 0,
+                      "issued": 0
+                    },
+                    "spec": {
+                      "cancelled": 0,
+                      "wasted": 0,
+                      "used": 0,
+                      "promoted": 0,
+                      "issued": 0
+                    },
+                    "limiter": {
+                      "throttled_ns": 0,
+                      "pauses": 0,
+                      "paused_ns": 0
+                    },
+                    "prefill": {
+                      "ready": 0,
+                      "waits": 239,
+                      "lookups": 1308,
+                      "bytes": 6431141888,
+                      "cache_hits": 985,
+                      "stall_ns": 436859255,
+                      "used": 323,
+                      "reads": 323,
+                      "prefetched": 323,
+                      "inflight": 323,
+                      "on_demand": 0
+                    },
+                    "churn": {
+                      "evictions": 0,
+                      "promotions": 0,
+                      "ring_recycles": 289,
+                      "ring_steals": 0
+                    }
+                  }
+                }
+              ],
+              "gpu_snapshots_before": [
+                "61, 2405 MHz, 19.49 W, 0 %",
+                "66, 2411 MHz, 20.01 W, 0 %"
+              ],
+              "gpu_snapshots_after": [
+                "62, 2411 MHz, 24.66 W, 0 %",
+                "67, 2411 MHz, 25.02 W, 0 %"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "functional": [
+    {
+      "configuration": "scalar",
+      "raw_evidence_sha256": "4cc5d9531a3967f116e2b17c555d09922c0e45334d979733cf599efbd0645d52",
+      "generation": "f04737f282ae4ed331ed40929e38a54b7c3df3a82158afd632f90634500d267a",
+      "concurrent": {
+        "results": [
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Explain a Python list comprehension in one short sentence."
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120d35549000008",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "A Python list comprehension is a concise syntax for creating a new list by applying an expression to each item in an iterable, optionally filtered by a condition."
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 14,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 31,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 13.259439207031392,
+            "index": 0
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Return exactly this JSON object and no other text: {\"status\":\"ok\",\"model\":\"nvfp4\"}"
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120d35549000009",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "{\"status\":\"ok\",\"model\":\"nvfp4\"}"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 25,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 11,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 9.862542896007653,
+            "index": 1
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a Python function add(a, b) that returns their sum. Output only the code."
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120d35549000007",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "```python\ndef add(a, b):\n    return a + b\n```"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 23,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 16,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 7.677337438974064,
+            "index": 2
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "用中文一句话解释什么是 TCP。"
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120d3554900000a",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "TCP 是一种通过三次握手建立可靠连接、确保数据按序完整传输的网络通信协议。"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 11,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 20,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 12.604944513004739,
+            "index": 3
+          }
+        ],
+        "elapsed_seconds": 13.261968829960097,
+        "checks": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ]
+      },
+      "tool": {
+        "turns": [
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Use the add tool to calculate 17 + 25. Then report the result in one short sentence."
+                }
+              ],
+              "tools": [
+                {
+                  "name": "add",
+                  "description": "Add two integers.",
+                  "input_schema": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "integer"
+                      },
+                      "b": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b"
+                    ]
+                  }
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120d3554900000b",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "tool_use",
+                  "id": "toolu_msg_1a120d3554900000b_0",
+                  "name": "add",
+                  "input": {
+                    "a": 17,
+                    "b": 25
+                  }
+                }
+              ],
+              "stop_reason": "tool_use",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 293,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 52,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 9.221436952007934
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Use the add tool to calculate 17 + 25. Then report the result in one short sentence."
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "tool_use",
+                      "id": "toolu_msg_1a120d3554900000b_0",
+                      "name": "add",
+                      "input": {
+                        "a": 17,
+                        "b": 25
+                      }
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "tool_result",
+                      "tool_use_id": "toolu_msg_1a120d3554900000b_0",
+                      "content": "42"
+                    }
+                  ]
+                }
+              ],
+              "tools": [
+                {
+                  "name": "add",
+                  "description": "Add two integers.",
+                  "input_schema": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "integer"
+                      },
+                      "b": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b"
+                    ]
+                  }
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120d3554900000c",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "The sum of 17 and 25 is 42."
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 358,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 12,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 4.298638267966453
+          }
+        ],
+        "answer": "The sum of 17 and 25 is 42.",
+        "passed": true
+      },
+      "server": [
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "23",
+          "cached": "0",
+          "queued_ms": "0",
+          "prefill_ms": "982",
+          "generated": "16",
+          "decode_tok_s": "2.41",
+          "total_ms": "7610",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "2",
+          "class": "main",
+          "first_token_ms": "982",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "25",
+          "cached": "0",
+          "queued_ms": "979",
+          "prefill_ms": "3415",
+          "generated": "11",
+          "decode_tok_s": "2.04",
+          "total_ms": "9791",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "0",
+          "class": "main",
+          "first_token_ms": "4395",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "11",
+          "cached": "0",
+          "queued_ms": "979",
+          "prefill_ms": "5280",
+          "generated": "20",
+          "decode_tok_s": "3.19",
+          "total_ms": "12532",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "1",
+          "class": "main",
+          "first_token_ms": "6260",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "14",
+          "cached": "0",
+          "queued_ms": "980",
+          "prefill_ms": "1678",
+          "generated": "31",
+          "decode_tok_s": "2.94",
+          "total_ms": "13189",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "3",
+          "class": "main",
+          "first_token_ms": "2659",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "293",
+          "cached": "0",
+          "queued_ms": "0",
+          "prefill_ms": "2981",
+          "generated": "52",
+          "decode_tok_s": "8.34",
+          "total_ms": "9219",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "2",
+          "class": "main",
+          "first_token_ms": "2982",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "358",
+          "cached": "0",
+          "queued_ms": "0",
+          "prefill_ms": "2930",
+          "generated": "12",
+          "decode_tok_s": "8.78",
+          "total_ms": "4297",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "0",
+          "class": "main",
+          "first_token_ms": "2931",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        }
+      ]
+    },
+    {
+      "configuration": "joint4",
+      "raw_evidence_sha256": "6704002fd1b1503dd5023ed4fe99c6004a0fc005144a4fb4cfe435251a6dd6d5",
+      "generation": "bcea4ee74ad570f1c81e75ced2ce034860764fadb209ff9c415de352f9deb316",
+      "concurrent": {
+        "results": [
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Explain a Python list comprehension in one short sentence."
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120fb6397000007",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "A Python list comprehension is a concise syntax for creating a new list by applying an expression to each item in an iterable, optionally filtered by a condition."
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 14,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 31,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 12.497270211984869,
+            "index": 0
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Return exactly this JSON object and no other text: {\"status\":\"ok\",\"model\":\"nvfp4\"}"
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120fb6397000008",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "{\"status\":\"ok\",\"model\":\"nvfp4\"}"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 25,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 11,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 7.954692439001519,
+            "index": 1
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a Python function add(a, b) that returns their sum. Output only the code."
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120fb6397000009",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "```python\ndef add(a, b):\n    return a + b\n```"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 23,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 16,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 10.457415006007068,
+            "index": 2
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "用中文一句话解释什么是 TCP。"
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120fb639700000a",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "TCP 是一种通过三次握手建立可靠连接、确保数据按序完整传输的网络通信协议。"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 11,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 20,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 12.064492243982386,
+            "index": 3
+          }
+        ],
+        "elapsed_seconds": 12.500095547991805,
+        "checks": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ]
+      },
+      "tool": {
+        "turns": [
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Use the add tool to calculate 17 + 25. Then report the result in one short sentence."
+                }
+              ],
+              "tools": [
+                {
+                  "name": "add",
+                  "description": "Add two integers.",
+                  "input_schema": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "integer"
+                      },
+                      "b": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b"
+                    ]
+                  }
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120fb639700000b",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "tool_use",
+                  "id": "toolu_msg_1a120fb639700000b_0",
+                  "name": "add",
+                  "input": {
+                    "a": 17,
+                    "b": 25
+                  }
+                }
+              ],
+              "stop_reason": "tool_use",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 293,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 52,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 9.107952095975634
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Use the add tool to calculate 17 + 25. Then report the result in one short sentence."
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "tool_use",
+                      "id": "toolu_msg_1a120fb639700000b_0",
+                      "name": "add",
+                      "input": {
+                        "a": 17,
+                        "b": 25
+                      }
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "tool_result",
+                      "tool_use_id": "toolu_msg_1a120fb639700000b_0",
+                      "content": "42"
+                    }
+                  ]
+                }
+              ],
+              "tools": [
+                {
+                  "name": "add",
+                  "description": "Add two integers.",
+                  "input_schema": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "integer"
+                      },
+                      "b": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b"
+                    ]
+                  }
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a120fb639700000c",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "The sum of 17 and 25 is 42."
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 358,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 12,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 4.107755272008944
+          }
+        ],
+        "answer": "The sum of 17 and 25 is 42.",
+        "passed": true
+      },
+      "server": [
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "25",
+          "cached": "0",
+          "queued_ms": "0",
+          "prefill_ms": "1955",
+          "generated": "11",
+          "decode_tok_s": "1.85",
+          "total_ms": "7898",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "3",
+          "class": "main",
+          "first_token_ms": "1956",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "23",
+          "cached": "0",
+          "queued_ms": "521",
+          "prefill_ms": "2849",
+          "generated": "16",
+          "decode_tok_s": "2.28",
+          "total_ms": "10398",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "0",
+          "class": "main",
+          "first_token_ms": "3371",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "11",
+          "cached": "0",
+          "queued_ms": "522",
+          "prefill_ms": "4561",
+          "generated": "20",
+          "decode_tok_s": "2.89",
+          "total_ms": "12004",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "1",
+          "class": "main",
+          "first_token_ms": "5084",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "14",
+          "cached": "0",
+          "queued_ms": "0",
+          "prefill_ms": "619",
+          "generated": "31",
+          "decode_tok_s": "2.62",
+          "total_ms": "12441",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "2",
+          "class": "main",
+          "first_token_ms": "620",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "293",
+          "cached": "0",
+          "queued_ms": "0",
+          "prefill_ms": "2954",
+          "generated": "52",
+          "decode_tok_s": "8.45",
+          "total_ms": "9106",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "3",
+          "class": "main",
+          "first_token_ms": "2955",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        },
+        {
+          "model": "deepseek-v4.1-flash",
+          "prompt": "358",
+          "cached": "0",
+          "queued_ms": "0",
+          "prefill_ms": "2738",
+          "generated": "12",
+          "decode_tok_s": "8.77",
+          "total_ms": "4106",
+          "sampling": "greedy",
+          "effort": "off",
+          "kept": "0",
+          "slot": "0",
+          "class": "main",
+          "first_token_ms": "2738",
+          "decode1_ms": "0",
+          "emit_ms": "-"
+        }
+      ]
+    },
+    {
+      "configuration": "fixed100_quantum32768_joint4_w2_on",
+      "raw_evidence_sha256": "37a2ef2b678b1a510860fc54608605f283d5f6f04705865b3dda41aad9c63c20",
+      "generation": "45d9f2dc051530a55cf8799597a4307792054730d9cceefadbe01380530829f6",
+      "concurrent": {
+        "results": [
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Explain a Python list comprehension in one short sentence."
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a1215ab4ba00001a",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "A Python list comprehension is a concise syntax for creating a new list by applying an expression to each item in an iterable, optionally filtered by a condition."
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 14,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 31,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 11.883884182025213,
+            "index": 0
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Return exactly this JSON object and no other text: {\"status\":\"ok\",\"model\":\"nvfp4\"}"
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a1215ab4ba00001b",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "{\"status\":\"ok\",\"model\":\"nvfp4\"}"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 25,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 11,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 8.19674262899207,
+            "index": 1
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a Python function add(a, b) that returns their sum. Output only the code."
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a1215ab4ba00001d",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "```python\ndef add(a, b):\n    return a + b\n```"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 23,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 16,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 9.923465750005562,
+            "index": 2
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 96,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "用中文一句话解释什么是 TCP。"
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a1215ab4ba00001c",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "TCP 是一种通过三次握手建立可靠连接、确保数据按序完整传输的网络通信协议。"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 11,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 20,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 10.833982064039446,
+            "index": 3
+          }
+        ],
+        "elapsed_seconds": 11.886123973992653,
+        "checks": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ]
+      },
+      "tool": {
+        "turns": [
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Use the add tool to calculate 17 + 25. Then report the result in one short sentence."
+                }
+              ],
+              "tools": [
+                {
+                  "name": "add",
+                  "description": "Add two integers.",
+                  "input_schema": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "integer"
+                      },
+                      "b": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b"
+                    ]
+                  }
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a1215ab4ba00001e",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "tool_use",
+                  "id": "toolu_msg_1a1215ab4ba00001e_0",
+                  "name": "add",
+                  "input": {
+                    "a": 17,
+                    "b": 25
+                  }
+                }
+              ],
+              "stop_reason": "tool_use",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 293,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 52,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 9.151690148981288
+          },
+          {
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Use the add tool to calculate 17 + 25. Then report the result in one short sentence."
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "tool_use",
+                      "id": "toolu_msg_1a1215ab4ba00001e_0",
+                      "name": "add",
+                      "input": {
+                        "a": 17,
+                        "b": 25
+                      }
+                    }
+                  ]
+                },
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "tool_result",
+                      "tool_use_id": "toolu_msg_1a1215ab4ba00001e_0",
+                      "content": "42"
+                    }
+                  ]
+                }
+              ],
+              "tools": [
+                {
+                  "name": "add",
+                  "description": "Add two integers.",
+                  "input_schema": {
+                    "type": "object",
+                    "properties": {
+                      "a": {
+                        "type": "integer"
+                      },
+                      "b": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "a",
+                      "b"
+                    ]
+                  }
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_1a1215ab4ba00001f",
+              "type": "message",
+              "role": "assistant",
+              "model": "deepseek-v4.1-flash",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "The sum of 17 and 25 is 42."
+                }
+              ],
+              "stop_reason": "end_turn",
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 358,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 12,
+                "service_tier": "standard"
+              }
+            },
+            "elapsed_seconds": 4.168938331946265
+          }
+        ],
+        "answer": "The sum of 17 and 25 is 42.",
+        "passed": true
+      }
+    }
+  ],
+  "final_w2_on_check": {
+    "configuration": "fixed100_quantum32768_joint4_w2_on",
+    "raw_evidence_sha256": "925e8c1e91f1f5779d7b63b727373db359908dde44e2d5afeb9c86e0d58ad404",
+    "samples": [
+      {
+        "rep": 0,
+        "generation": "45d9f2dc051530a55cf8799597a4307792054730d9cceefadbe01380530829f6",
+        "elapsed_seconds": 51.203339500993025,
+        "aggregate_output_tok_s": 9.999347796252048,
+        "output_tokens": [
+          128,
+          128,
+          128,
+          128
+        ],
+        "requests": [
+          {
+            "index": 0,
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                }
+              ]
+            },
+            "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+            "usage": {
+              "input_tokens": 22,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "output_tokens": 128,
+              "service_tier": "standard"
+            },
+            "stop_reason": "max_tokens",
+            "client_elapsed_seconds": 51.202001586032566
+          },
+          {
+            "index": 1,
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                }
+              ]
+            },
+            "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+            "usage": {
+              "input_tokens": 25,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "output_tokens": 128,
+              "service_tier": "standard"
+            },
+            "stop_reason": "max_tokens",
+            "client_elapsed_seconds": 51.20146365498658
+          },
+          {
+            "index": 2,
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a detailed explanation of how an asynchronous event loop schedules tasks, at least 200 words."
+                }
+              ]
+            },
+            "response_content_sha256": "2cbf20a52c3f3b264a26c2f44ff8d08ea057053da399120c34dfb7003e949014",
+            "usage": {
+              "input_tokens": 23,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "output_tokens": 128,
+              "service_tier": "standard"
+            },
+            "stop_reason": "max_tokens",
+            "client_elapsed_seconds": 51.20217323699035
+          },
+          {
+            "index": 3,
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a detailed explanation of how TCP flow control and congestion control work, at least 200 words."
+                }
+              ]
+            },
+            "response_content_sha256": "2666d40c15a22a0bcd4593852da3040faa743d1f30ba076b0e44e2b16c5cba4f",
+            "usage": {
+              "input_tokens": 24,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "output_tokens": 128,
+              "service_tier": "standard"
+            },
+            "stop_reason": "max_tokens",
+            "client_elapsed_seconds": 51.201996785996016
+          }
+        ],
+        "server": [
+          {
+            "model": "deepseek-v4.1-flash",
+            "prompt": "25",
+            "cached": "0",
+            "queued_ms": "1",
+            "prefill_ms": "3068",
+            "generated": "128",
+            "decode_tok_s": "2.66",
+            "total_ms": "51199",
+            "sampling": "greedy",
+            "effort": "off",
+            "kept": "0",
+            "slot": "3",
+            "class": "main",
+            "first_token_ms": "3069",
+            "decode1_ms": "0",
+            "emit_ms": "-"
+          },
+          {
+            "model": "deepseek-v4.1-flash",
+            "prompt": "24",
+            "cached": "0",
+            "queued_ms": "0",
+            "prefill_ms": "3069",
+            "generated": "128",
+            "decode_tok_s": "2.66",
+            "total_ms": "51200",
+            "sampling": "greedy",
+            "effort": "off",
+            "kept": "0",
+            "slot": "0",
+            "class": "main",
+            "first_token_ms": "3070",
+            "decode1_ms": "0",
+            "emit_ms": "-"
+          },
+          {
+            "model": "deepseek-v4.1-flash",
+            "prompt": "22",
+            "cached": "0",
+            "queued_ms": "0",
+            "prefill_ms": "3069",
+            "generated": "128",
+            "decode_tok_s": "2.66",
+            "total_ms": "51199",
+            "sampling": "greedy",
+            "effort": "off",
+            "kept": "0",
+            "slot": "1",
+            "class": "main",
+            "first_token_ms": "3070",
+            "decode1_ms": "0",
+            "emit_ms": "-"
+          },
+          {
+            "model": "deepseek-v4.1-flash",
+            "prompt": "23",
+            "cached": "0",
+            "queued_ms": "0",
+            "prefill_ms": "3070",
+            "generated": "128",
+            "decode_tok_s": "2.66",
+            "total_ms": "51200",
+            "sampling": "greedy",
+            "effort": "off",
+            "kept": "0",
+            "slot": "2",
+            "class": "main",
+            "first_token_ms": "3070",
+            "decode1_ms": "0",
+            "emit_ms": "-"
+          }
+        ],
+        "joint_before": {
+          "effective_limit": 4,
+          "negotiated_max_rows": 4,
+          "calls": 21,
+          "rows": 71,
+          "widths": [
+            0,
+            0,
+            4,
+            5,
+            12,
+            0,
+            0,
+            0,
+            0
+          ],
+          "singleton": 489,
+          "unprepared": 14,
+          "disabled": 0,
+          "oldest_ready_wait_ms": 0
+        },
+        "joint_after": {
+          "effective_limit": 4,
+          "negotiated_max_rows": 4,
+          "calls": 149,
+          "rows": 583,
+          "widths": [
+            0,
+            0,
+            4,
+            5,
+            140,
+            0,
+            0,
+            0,
+            0
+          ],
+          "singleton": 489,
+          "unprepared": 18,
+          "disabled": 0,
+          "oldest_ready_wait_ms": 0
+        },
+        "stats_before": {
+          "requests": 14,
+          "completed": 14,
+          "failed": 0,
+          "cancelled": 0,
+          "abandoned_in_queue": 0,
+          "prompt_tokens": 49977,
+          "cached_tokens": 0,
+          "prefilled_tokens": 49977,
+          "generated_tokens": 550,
+          "desyncs": 0,
+          "sampled": 1,
+          "greedy_fallbacks": 0,
+          "sampling_mismatches": 0,
+          "forks": 0,
+          "last_prefill_tokens_per_s": 127.22828326075417,
+          "last_decode_tokens_per_s": 8.128612959703029
+        },
+        "stats_after": {
+          "requests": 18,
+          "completed": 18,
+          "failed": 0,
+          "cancelled": 0,
+          "abandoned_in_queue": 0,
+          "prompt_tokens": 50071,
+          "cached_tokens": 0,
+          "prefilled_tokens": 50071,
+          "generated_tokens": 1062,
+          "desyncs": 0,
+          "sampled": 1,
+          "greedy_fallbacks": 0,
+          "sampling_mismatches": 0,
+          "forks": 0,
+          "last_prefill_tokens_per_s": 8.146753099837028,
+          "last_decode_tokens_per_s": 2.6387151973915763
+        }
+      },
+      {
+        "rep": 1,
+        "generation": "45d9f2dc051530a55cf8799597a4307792054730d9cceefadbe01380530829f6",
+        "elapsed_seconds": 47.44226452399744,
+        "aggregate_output_tok_s": 10.792064947511477,
+        "output_tokens": [
+          128,
+          128,
+          128,
+          128
+        ],
+        "requests": [
+          {
+            "index": 0,
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a detailed explanation of how a hash table handles collisions, at least 200 words."
+                }
+              ]
+            },
+            "response_content_sha256": "fa8375913f256ed3dffa7a87fe15a3248bc40ac1cb6971c92a72e1b41ee1181d",
+            "usage": {
+              "input_tokens": 1,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 21,
+              "output_tokens": 128,
+              "service_tier": "standard"
+            },
+            "stop_reason": "max_tokens",
+            "client_elapsed_seconds": 47.44040999095887
+          },
+          {
+            "index": 1,
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a detailed explanation of how a B+ tree supports database range queries, at least 200 words."
+                }
+              ]
+            },
+            "response_content_sha256": "ad15a8639af8990d71c8f4f07a8c02f9264b72034d9b9dcf500b888394de41c6",
+            "usage": {
+              "input_tokens": 25,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "output_tokens": 128,
+              "service_tier": "standard"
+            },
+            "stop_reason": "max_tokens",
+            "client_elapsed_seconds": 47.44065698800841
+          },
+          {
+            "index": 2,
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a detailed explanation of how an asynchronous event loop schedules tasks, at least 200 words."
+                }
+              ]
+            },
+            "response_content_sha256": "2cbf20a52c3f3b264a26c2f44ff8d08ea057053da399120c34dfb7003e949014",
+            "usage": {
+              "input_tokens": 23,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "output_tokens": 128,
+              "service_tier": "standard"
+            },
+            "stop_reason": "max_tokens",
+            "client_elapsed_seconds": 47.43939625896746
+          },
+          {
+            "index": 3,
+            "request": {
+              "model": "deepseek-v4.1-flash",
+              "max_tokens": 128,
+              "temperature": 0,
+              "thinking": {
+                "type": "disabled"
+              },
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Write a detailed explanation of how TCP flow control and congestion control work, at least 200 words."
+                }
+              ]
+            },
+            "response_content_sha256": "2666d40c15a22a0bcd4593852da3040faa743d1f30ba076b0e44e2b16c5cba4f",
+            "usage": {
+              "input_tokens": 1,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 23,
+              "output_tokens": 128,
+              "service_tier": "standard"
+            },
+            "stop_reason": "max_tokens",
+            "client_elapsed_seconds": 47.44070425402606
+          }
+        ],
+        "server": [
+          {
+            "model": "deepseek-v4.1-flash",
+            "prompt": "23",
+            "cached": "0",
+            "queued_ms": "1",
+            "prefill_ms": "1909",
+            "generated": "128",
+            "decode_tok_s": "2.81",
+            "total_ms": "47438",
+            "sampling": "greedy",
+            "effort": "off",
+            "kept": "0",
+            "slot": "3",
+            "class": "main",
+            "first_token_ms": "1911",
+            "decode1_ms": "0",
+            "emit_ms": "-"
+          },
+          {
+            "model": "deepseek-v4.1-flash",
+            "prompt": "24",
+            "cached": "23",
+            "queued_ms": "0",
+            "prefill_ms": "1910",
+            "generated": "128",
+            "decode_tok_s": "2.81",
+            "total_ms": "47438",
+            "sampling": "greedy",
+            "effort": "off",
+            "kept": "23",
+            "slot": "0",
+            "class": "main",
+            "first_token_ms": "1911",
+            "decode1_ms": "0",
+            "emit_ms": "-"
+          },
+          {
+            "model": "deepseek-v4.1-flash",
+            "prompt": "22",
+            "cached": "21",
+            "queued_ms": "1",
+            "prefill_ms": "1910",
+            "generated": "128",
+            "decode_tok_s": "2.81",
+            "total_ms": "47438",
+            "sampling": "greedy",
+            "effort": "off",
+            "kept": "21",
+            "slot": "1",
+            "class": "main",
+            "first_token_ms": "1911",
+            "decode1_ms": "0",
+            "emit_ms": "-"
+          },
+          {
+            "model": "deepseek-v4.1-flash",
+            "prompt": "25",
+            "cached": "0",
+            "queued_ms": "0",
+            "prefill_ms": "1911",
+            "generated": "128",
+            "decode_tok_s": "2.81",
+            "total_ms": "47438",
+            "sampling": "greedy",
+            "effort": "off",
+            "kept": "0",
+            "slot": "2",
+            "class": "main",
+            "first_token_ms": "1911",
+            "decode1_ms": "0",
+            "emit_ms": "-"
+          }
+        ],
+        "joint_before": {
+          "effective_limit": 4,
+          "negotiated_max_rows": 4,
+          "calls": 149,
+          "rows": 583,
+          "widths": [
+            0,
+            0,
+            4,
+            5,
+            140,
+            0,
+            0,
+            0,
+            0
+          ],
+          "singleton": 489,
+          "unprepared": 18,
+          "disabled": 0,
+          "oldest_ready_wait_ms": 0
+        },
+        "joint_after": {
+          "effective_limit": 4,
+          "negotiated_max_rows": 4,
+          "calls": 277,
+          "rows": 1095,
+          "widths": [
+            0,
+            0,
+            4,
+            5,
+            268,
+            0,
+            0,
+            0,
+            0
+          ],
+          "singleton": 489,
+          "unprepared": 22,
+          "disabled": 0,
+          "oldest_ready_wait_ms": 0
+        },
+        "stats_before": {
+          "requests": 18,
+          "completed": 18,
+          "failed": 0,
+          "cancelled": 0,
+          "abandoned_in_queue": 0,
+          "prompt_tokens": 50071,
+          "cached_tokens": 0,
+          "prefilled_tokens": 50071,
+          "generated_tokens": 1062,
+          "desyncs": 0,
+          "sampled": 1,
+          "greedy_fallbacks": 0,
+          "sampling_mismatches": 0,
+          "forks": 0,
+          "last_prefill_tokens_per_s": 8.146753099837028,
+          "last_decode_tokens_per_s": 2.6387151973915763
+        },
+        "stats_after": {
+          "requests": 22,
+          "completed": 22,
+          "failed": 0,
+          "cancelled": 0,
+          "abandoned_in_queue": 0,
+          "prompt_tokens": 50165,
+          "cached_tokens": 44,
+          "prefilled_tokens": 50121,
+          "generated_tokens": 1574,
+          "desyncs": 0,
+          "sampled": 1,
+          "greedy_fallbacks": 0,
+          "sampling_mismatches": 0,
+          "forks": 0,
+          "last_prefill_tokens_per_s": 12.042432640255104,
+          "last_decode_tokens_per_s": 2.7895814001841743
+        }
+      }
+    ]
+  }
+}
