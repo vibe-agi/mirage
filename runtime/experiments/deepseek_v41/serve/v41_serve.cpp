@@ -366,7 +366,8 @@ const model::BoundModelArtifact& find_artifact(std::span<const model::BoundModel
 // The two Engram row stores of rank 0 (P1: both tables on the Head).
 void bind_engram_tables(std::span<const model::BoundModelArtifact> artifacts,
                         native::ActivationInput& activation, std::string_view expected_model,
-                        std::string_view expected_revision) {
+                        std::string_view expected_revision,
+                        std::string_view expected_source_layout_sha256) {
   require(artifacts.size() == 4, "V4.1 rank 0 requires two Engram descriptors/shards");
   for (std::size_t index = 0; index < table_rows.size(); ++index) {
     const auto prefix = "engram.layer" + std::to_string(table_layers[index]) + ".rows.";
@@ -386,8 +387,7 @@ void bind_engram_tables(std::span<const model::BoundModelArtifact> artifacts,
                 document.at("kind") == "deepseek-v41-engram-shard-store" &&
                 document.at("model_id") == expected_model &&
                 document.at("revision") == expected_revision &&
-                document.at("source_layout_sha256") ==
-                    "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b" &&
+                document.at("source_layout_sha256") == expected_source_layout_sha256 &&
                 table.is_object() && table.size() == 6 && table.at("table_index") == index &&
                 table.at("layer_id") == table_layers[index] &&
                 table.at("rows") == table_rows[index] &&
@@ -1028,7 +1028,12 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
         if (raw->rank != 0) return;
         const auto expected_model = raw->target_manifest ? std::string_view(raw->target_manifest->model_id) : std::string_view(model_id);
         const auto expected_revision = raw->target_manifest ? std::string_view(raw->target_manifest->source_revision) : std::string_view("dba1be0a40aa45a94ad051997016db3960a90277");
-        bind_engram_tables(artifacts, *raw->activation, expected_model, expected_revision);
+        // TargetManifestV1 validates the immutable NVFP4 source identity above.
+        const auto expected_source_layout = raw->target_manifest
+            ? "9012923e7790b530f55b80917f76652aca9c43e5eb23fa9c5a593830cb4870c5"
+            : "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b";
+        bind_engram_tables(artifacts, *raw->activation, expected_model, expected_revision,
+                           expected_source_layout);
         raw->activation->engram_rows =
             open_engram_rows(raw->activation->engram_tables, *hash, &raw->pressure_pool);
       }};
