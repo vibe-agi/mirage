@@ -115,7 +115,7 @@ __device__ void small_mma_body(const unsigned char* a,const unsigned char* sa,Nv
   // consuming the current one; accumulation still visits 0,64,...,K-64.
   // valid() guarantees positive K divisible by128, including the first slice.
   auto current=small_operands(a,sa,b,sb,row,col,rows,w.k,0,lane);
-  #pragma unroll 1
+  #pragma unroll 4
   for(int kb=64;kb<w.k;kb+=64){
    const auto next=small_operands(a,sa,b,sb,row,col,rows,w.k,kb,lane);
    Atom::fma(d0,d1,d2,d3,current.a0,current.a1,current.a2,current.a3,
