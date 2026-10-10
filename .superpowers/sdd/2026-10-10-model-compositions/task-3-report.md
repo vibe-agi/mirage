@@ -80,3 +80,25 @@ All **4/4 passed**, including actual serial/cursor emission and selected startup
 Production CUDA/NCCL header syntax checks used the exact prepared argv from `/tmp/mirage-composition-native-syntax.json` plus each amended absolute `serve/v41_serve.cpp` and `dual_node/owner_executor.cpp`, through Python `subprocess.run(argv + [source], check=True)`. Both passed with actual CUDA13/NCCL/OpenSSL headers, C++20, `-fsyntax-only -Wall -Wextra -Wpedantic -Werror`. This is syntax validation, not a GPU rebuild or runtime/quality/performance claim.
 
 `python3 -m compileall -q runtime/experiments/deepseek_v41/nvfp4/build.py runtime/experiments/deepseek_v41/nvfp4/deploy.py src/mirage/model_composition.py` and `git diff --check` passed. Self-review checked target null/type behavior, source receipt sealing, paired rank joins, portable versus destination receipt identity and selected frontend configuration. Final integrated HTTP coverage and independent review remain the parent Task 4/review handoff.
+
+## Independent review fix round 1
+
+Review found that the selected source receipt's raw bytes were checked against common.source, but that digest was not equated to the producer's generated receipt digest. Semantically identical reserialization could therefore pass despite differing from producer-pinned receipt bytes. Added the missing `common["source"]["sha256"] == producer["source_receipt_sha256"]` equality alongside all existing actual-file, generated-receipt and decoded-content checks. No other admission behavior or files changed.
+
+Added `test_composition_release_rejects_reserialized_source_receipt`: first admits the valid fixture, reserializes its receipt to compact JSON, proves unchanged decoded content but changed bytes, updates the common descriptor, proves its hash differs from the producer pin, and requires rejection.
+
+Exact red command, before production fix:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/tmp/mirage-composition-python:src:. python3 -m pytest -q tests/test_deepseek_v41_composition_serving.py -k reserialized_source_receipt --basetemp=.superpowers/sdd/2026-10-10-model-compositions/pytest-task3-fix1-red > .superpowers/sdd/2026-10-10-model-compositions/task-3-fix1-red.log 2>&1
+```
+
+Result: **1 failed, 7 deselected, 14.73s**, `DID NOT RAISE BuildError`, demonstrating the reviewed gap.
+
+Exact green command after the one-line join fix:
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/tmp/mirage-composition-python:src:. python3 -m pytest -q tests/test_deepseek_v41_composition_serving.py -k 'source_receipt or joins_actual_package' --basetemp=.superpowers/sdd/2026-10-10-model-compositions/pytest-task3-fix1-green > .superpowers/sdd/2026-10-10-model-compositions/task-3-fix1-green.log 2>&1
+```
+
+Result: **4 passed, 4 deselected, 46.61s**, covering valid base-only/patched package admission, the existing resealed false producer receipt, and the new raw reserialization rejection. `git diff --check` passed. No full suites repeated; no native/Rust changes in this fix round.

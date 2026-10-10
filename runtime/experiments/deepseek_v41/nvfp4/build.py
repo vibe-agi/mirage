@@ -1282,6 +1282,7 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
                 producer.get("source_receipt_sha256") != hashlib.sha256(source_receipt_bytes(composition.source)).hexdigest() or
                 producer.get("build_identity_sha256") != expected_build or item["build_id"] != expected_build or
                 common["source"]["sha256"] != _sha(source_path) or
+                common["source"]["sha256"] != producer.get("source_receipt_sha256") or
                 common["layout"]["sha256"] != _sha(stage / "kernel-layout.json") or
                 common["tokenizer"]["sha256"] != composition.source.tokenizer_sha256 or
                 common["composition"]["sha256"] != _sha(stage / "composition-lock.json") or

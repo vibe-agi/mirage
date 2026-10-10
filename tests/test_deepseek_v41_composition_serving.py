@@ -178,6 +178,20 @@ def test_composition_pair_v2_closed_inputs_and_release_identity(published,tmp_pa
     with pytest.raises(build.BuildError,match='composition publication'):build.build_nvfp4_release(config,tmp_path/'stale-rank')
 
 
+def test_composition_release_rejects_reserialized_source_receipt(published):
+    output,lock,items,common,source_path=published
+    build._package_mapping(items[0],0,common,source_path,composition=lock)
+    original=source_path.read_bytes()
+    source_path.write_text(json.dumps(json.loads(original),separators=(',',':')))
+    assert source_path.read_bytes()!=original
+    assert json.loads(source_path.read_bytes())==json.loads(original)
+    common['source']={k:v for k,v in _desc(source_path).items() if k!='path'}
+    producer=overlay._json(output/'rank0/package-identity.json')
+    assert common['source']['sha256']!=producer['source_receipt_sha256']
+    with pytest.raises(build.BuildError,match='composition package/common'):
+        build._package_mapping(items[0],0,common,source_path,composition=lock)
+
+
 def test_composition_release_rejects_resealed_false_source_receipt(published):
     output,lock,items,common,source_path=published
     stage=output/'rank0'
