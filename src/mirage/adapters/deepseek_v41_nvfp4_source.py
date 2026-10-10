@@ -111,4 +111,3 @@ def load_locked_nvfp4_source(source: Path, *, source_lock: Nvfp4SourceLock) -> V
             original_inspection=original,audit=audit,receipt=receipt,gate={},files=files,
             identities=before,provenance=provenance).items():object.__setattr__(verified,name,value)
     return verified
-

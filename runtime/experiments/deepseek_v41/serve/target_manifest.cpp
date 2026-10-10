@@ -16,6 +16,16 @@ namespace {
 void require(bool value, const char* reason) {
   if (!value) throw std::runtime_error(reason);
 }
+bool safe_name(const std::string& s, bool file = false) {
+  if (s.empty() || s.size() > 256 || !std::regex_match(s, std::regex("[A-Za-z0-9][A-Za-z0-9._/-]*")) ||
+      (file && s.find('/') != std::string::npos)) return false;
+  std::size_t start = 0;
+  do { const auto end = s.find('/', start); const auto part = s.substr(start, end - start);
+    if (part.empty() || part == "." || part == "..") return false;
+    if (end == std::string::npos) return true;
+    start = end + 1;
+  } while (true);
+}
 }
 TargetManifestV1 read_target_manifest(const fs::path& path) {
   std::ifstream stream(path, std::ios::binary);
@@ -58,19 +68,10 @@ TargetManifestV1 read_target_manifest(const fs::path& path) {
     result.architecture_profile = value.at("architecture_profile").get<std::string>();
     result.composition_sha256 = value.at("composition_sha256").get<std::string>();
     result.source_layout_sha256 = value.at("source_layout_sha256").get<std::string>();
-    const auto name = [](const std::string& s) {
-      if (s.empty() || s.size() > 256 || !std::regex_match(s, std::regex("[A-Za-z0-9][A-Za-z0-9._/-]*"))) return false;
-      std::size_t start = 0;
-      do { const auto end = s.find('/', start); const auto part = s.substr(start, end - start);
-        if (part.empty() || part == "." || part == "..") return false;
-        if (end == std::string::npos) return true;
-        start = end + 1;
-      } while (true);
-    };
     require(*result.architecture_profile == "deepseek-v41-flash-nvfp4-sm121a-v1" &&
             hex(*result.composition_sha256) && hex(*result.source_layout_sha256) &&
             hex(result.build_id) && (value.at("overlay_sha256").is_null() || hex(result.overlay_sha256)) &&
-            name(result.model_id) && name(result.served_model) &&
+            safe_name(result.model_id) && safe_name(result.served_model) &&
             std::regex_match(result.source_revision, std::regex("[0-9a-f]{40}")), "target composition identity differs");
   }
   require((schema == 3 || (result.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" && result.served_model == "deepseek-v4.1-flash")) && result.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && result.target_sm == "sm_121" && result.code_arch == "sm_121a" && result.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && result.block_bytes == 19'910'656 && result.workspace_bytes_per_token == 11'149'568 && result.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510", "target manifest identity differs");
@@ -223,6 +224,8 @@ void validate_composition_package(const fs::path& stage, const TargetManifestV1&
   }
   const auto& selected = recipe.at("overlay");
   fields(selected, {"kind", "model_id", "revision", "filename", "sha256"});
+  require(safe_name(selected.at("model_id").get<std::string>()) &&
+          safe_name(selected.at("filename").get<std::string>(), true), "composition replacement name differs");
   const auto& replacement = lock.at("replacement");
   fields(replacement, {"file", "header_sha256", "tensors", "transform"});
   const auto manifest = document(stage/"overlay-manifest.json");
@@ -248,7 +251,8 @@ void validate_composition_package(const fs::path& stage, const TargetManifestV1&
   const auto resident = document(stage/"model/resident/index.json");
   require(patch.at("tensors").size() == replacement.at("tensors").size() && !replacement.at("tensors").empty(), "composition replacement inventory differs");
   fields(replacement.at("file"), {"path","bytes","sha256"});
-  require(integer(replacement.at("file").at("bytes")) && digest_string(replacement.at("header_sha256")) &&
+  require(safe_name(replacement.at("file").at("path").get<std::string>(), true) &&
+          integer(replacement.at("file").at("bytes")) && digest_string(replacement.at("header_sha256")) &&
           digest_string(selected.at("revision"),40), "composition replacement lock types differ");
   std::set<std::string> locked_names;
   std::vector<std::pair<std::uint64_t,std::uint64_t>> extents;

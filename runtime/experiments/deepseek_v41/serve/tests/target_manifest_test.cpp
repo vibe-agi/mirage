@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 #include <unistd.h>
 
 using J = nlohmann::json;
@@ -24,7 +25,38 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
   const std::string probe((std::istreambuf_iterator<char>(probe_input)),{});
   const auto begin=probe.find("R\"JSON("); const auto end=probe.find(")JSON\"",begin);
   const auto kernel_layout=J::parse(probe.substr(begin+7,end-begin-7));
-  for (bool patched : {false,true}) {
+  struct NameCase { bool patched; std::string model_id; std::string filename; bool valid; };
+  const std::vector<NameCase> name_cases{
+    {false,"compatible/patch","patch.safetensors",true},
+    {true,"compatible/patch","patch.safetensors",true},
+    {true,"compatible-org/patch_v1.2","patch-v1_2.safetensors",true},
+    {true,std::string(256,'a'),"patch.safetensors",true},
+    {true,"compatible/patch",std::string(256,'a'),true},
+    {true,"compatible/patch","../patch.safetensors",false},
+    {true,"compatible/patch","dir/patch.safetensors",false},
+    {true,"compatible/patch","/patch.safetensors",false},
+    {true,"compatible/patch","",false},
+    {true,"compatible/patch",".",false},
+    {true,"compatible/patch","..",false},
+    {true,"compatible/patch","_patch.safetensors",false},
+    {true,"compatible/patch","patch file.safetensors",false},
+    {true,"compatible/patch","patch\\file.safetensors",false},
+    {true,"compatible/patch",std::string(257,'a'),false},
+    {true,"../patch","patch.safetensors",false},
+    {true,"compatible/../patch","patch.safetensors",false},
+    {true,"compatible/./patch","patch.safetensors",false},
+    {true,"compatible//patch","patch.safetensors",false},
+    {true,"compatible/","patch.safetensors",false},
+    {true,"/compatible/patch","patch.safetensors",false},
+    {true,"","patch.safetensors",false},
+    {true,"_compatible/patch","patch.safetensors",false},
+    {true,"compatible/patch name","patch.safetensors",false},
+    {true,std::string(257,'a'),"patch.safetensors",false},
+  };
+  for (const auto& name_case : name_cases) {
+    const bool patched = name_case.patched;
+    const auto& overlay_model = name_case.model_id;
+    const auto& overlay_filename = name_case.filename;
     const auto stage = dir/(patched ? "patched" : "base"); fs::create_directories(stage/"model");
     J source_files=J::array(); J source;
     for (const auto* name : {"config.json","hf_quant_config.json","model.safetensors.index.json"}) {
@@ -49,21 +81,21 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
       {"source_layout_sha256",std::string(64,'b')},{"tokenizer_sha256",source["tokenizer_sha256"]}};
     J receipt_replacement=nullptr;
     if (patched) {
-      recipe["overlay"]=J{{"kind","tensor-replace"},{"model_id","compatible/patch"},{"revision",std::string(40,'2')},{"filename","patch.safetensors"},{"sha256",std::string(64,'d')}};
+      recipe["overlay"]=J{{"kind","tensor-replace"},{"model_id",overlay_model},{"revision",std::string(40,'2')},{"filename",overlay_filename},{"sha256",std::string(64,'d')}};
       const J scale{{"name","layers.10.attn.wo_b.scale"},{"dtype","F8_E8M0"},{"shape",{160,256}},{"offset",128},{"length",40960}};
       const J tensor{{"name","layers.10.attn.wo_b.weight"},{"dtype","F8_E4M3"},{"shape",{5120,8192}},{"offset",41088},{"length",41943040}};
-      replacement=J{{"file",J{{"path","patch.safetensors"},{"bytes",41984128},{"sha256",std::string(64,'d')}}},{"header_sha256",std::string(64,'a')},
+      replacement=J{{"file",J{{"path",overlay_filename},{"bytes",41984128},{"sha256",std::string(64,'d')}}},{"header_sha256",std::string(64,'a')},
         {"tensors",J::array({scale,tensor})},{"transform","tp2-rowwise-column-halves-v1"}};
       auto observed=tensor; observed["sha256"]=std::string(64,'e'); observed["rank_sha256"]={std::string(64,'f'),std::string(64,'a')};
       auto observed_scale=scale; observed_scale["sha256"]=std::string(64,'e'); observed_scale["rank_sha256"]={std::string(64,'f'),std::string(64,'a')};
-      J patch{{"repository","compatible/patch"},{"revision",std::string(40,'2')},{"filename","patch.safetensors"},{"bytes",41984128},
+      J patch{{"repository",overlay_model},{"revision",std::string(40,'2')},{"filename",overlay_filename},{"bytes",41984128},
         {"sha256",std::string(64,'d')},{"header_sha256",std::string(64,'a')},{"tensors",J::array({observed_scale,observed})}};
       manifest=J{{"base_identity",identity},{"patch",patch},{"transform",J{{"id","tp2-rowwise-column-halves-v1"},{"world_size",2},{"affected_tensors",J::array({scale["name"],tensor["name"]})}}}};
-      identity["model_id"]="compatible/patch"; identity["revision"]=std::string(40,'2')+"+native."+hash(manifest);
+      identity["model_id"]=overlay_model; identity["revision"]=std::string(40,'2')+"+native."+hash(manifest);
       identity["source_layout_sha256"]=hash(J{{"base_layout",std::string(64,'b')},{"patch",patch},{"transform",manifest["transform"]}});
       write(stage/"overlay-manifest.json",manifest);
       write(stage/"overlay-provenance.json",J{{"tp_rank",0},{"manifest_sha256",hash(manifest)}});
-      const J view_source{{"name",tensor["name"]},{"shard","patch.safetensors"},{"offset",tensor["offset"]},{"length",tensor["length"]},{"sha256",observed["sha256"]}};
+      const J view_source{{"name",tensor["name"]},{"shard",overlay_filename},{"offset",tensor["offset"]},{"length",tensor["length"]},{"sha256",observed["sha256"]}};
       const J view{{"view_id","resident.layers.10.attn.wo_b.weight.rank0"},{"sha256",std::string(64,'f')},{"sources",J::array({view_source})}};
       auto scale_source=view_source; scale_source["name"]=scale["name"]; scale_source["offset"]=scale["offset"]; scale_source["length"]=scale["length"];
       auto scale_view=view; scale_view["view_id"]="resident.layers.10.attn.wo_b.scale.rank0"; scale_view["sources"]=J::array({scale_source});
@@ -103,7 +135,14 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
       {"source_lock_sha256",hash(source)},{"tp_rank",0},{"model_index_sha256",target["package_sha256"][0]},{"files",files},{"replacement",receipt_replacement}};
     write(stage/"composition-receipt.json",receipt); write(stage/"target.json",target);
     auto admitted=read_target_manifest(stage/"target.json");
-    validate_composition_package(stage,admitted,0);
+    // All lock, manifest, receipt and native identity pins above follow the selected
+    // names, so malformed names must fail semantic admission rather than stale hashes.
+    bool accepted = false;
+    try { validate_composition_package(stage,admitted,0); accepted = true; }
+    catch (const std::exception&) {}
+    if (accepted != name_case.valid)
+      throw std::runtime_error("composition name acceptance differs: model_id=" + overlay_model + " filename=" + overlay_filename);
+    if (!name_case.valid) continue;
     const auto rejects=[&] { bool rejected=false; try { validate_composition_package(stage,admitted,0); } catch (const std::exception&) { rejected=true; } check(rejected,"stale composition package accepted"); };
     auto bad=receipt; bad.erase("replacement"); write(stage/"composition-receipt.json",bad); rejects();
     bad=receipt; bad["tp_rank"]=1; write(stage/"composition-receipt.json",bad); rejects();
@@ -116,6 +155,7 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
     write(stage/"package-identity.json",producer); receipt["files"]["package-identity.json"]=bytes_hash(stage/"package-identity.json");
     write(stage/"composition-receipt.json",receipt); rejects();
   }
+  std::cout << "composition package names " << name_cases.size() << " cases PASS\n";
 }
 
 int main() {
