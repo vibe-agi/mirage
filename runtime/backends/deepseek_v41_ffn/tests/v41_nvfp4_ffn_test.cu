@@ -21,6 +21,13 @@
 
 namespace {
 
+// The production switch is cached on first small projection; tests never
+// mutate it. Run off/on comparisons in separate processes.
+const char* small_mma_prefetch_setting() {
+  const char* value=std::getenv("MIRAGE_V41_NVFP4_SMALL_MMA_PREFETCH");
+  return !value?"unset":std::strcmp(value,"1")==0?"1":std::strcmp(value,"0")==0?"0":"other";
+}
+
 void test_native_routed_equivalence(const mirage::PackageKernelDescriptor& package,
                                    const mirage::ResidentNodeDescriptorV1& node,
                                    const mirage::RoutedDomainDescriptorV1& domain,
@@ -901,7 +908,7 @@ void test_packed_projection_alignment() {
     for (int row = 0; row < max_rows; ++row)
       std::copy_n(scalar_reference.data() + (gathered ? host_indices[row] : row) * n,
                   n, expected.data() + row * n);
-    for (const int rows : {1, 16, 17, 128, 512}) {
+    for (const int rows : {1, 2, 8, 15, 16, 17, 128, 512}) {
       for (const auto view : {aligned, weight_misaligned, scale_misaligned, both_misaligned}) {
         for (int repeat = 0; repeat < 2; ++repeat) {
           check(cudaMemset(output.data, 0x7f, max_rows * n * 2));
@@ -1283,8 +1290,10 @@ int benchmark_prefill(int selected_rows) {
   cudaRuntimeGetVersion(&runtime);
   std::printf("{\"benchmark\":\"nvfp4_prefill_one_expert_v1\",\"kind\":\"environment\","
               "\"sm\":121,\"driver_version\":%d,\"runtime_version\":%d,"
+              "\"small_mma_prefetch_setting\":\"%s\","
               "\"shared_weights\":\"zero_legacy_mxfp4\",\"router\":\"precomputed\","
-              "\"shared_completion_in_wall\":true,\"finish_timed\":false}\n", driver, runtime);
+              "\"shared_completion_in_wall\":true,\"finish_timed\":false}\n", driver, runtime,
+              small_mma_prefetch_setting());
   bool passed = true;
   for (const int rows : {1, 16, 128, 256, 512, 1025})
     if (selected_rows == 0 || selected_rows == rows)
@@ -1308,7 +1317,7 @@ struct OwnerPlacementResources : PrefillBenchmarkResources {
   }
 };
 
-int benchmark_owner_placement(const char* path) {
+int benchmark_owner_placement(const char* path,const char* reference_path) {
   namespace nv=mirage::backends::deepseek_v41_ffn;
   constexpr std::size_t slot_bytes=19'910'656,payload_bytes=3*slot_bytes;
   constexpr std::size_t hidden=5120,workspace_bytes=11'149'568;
@@ -1418,6 +1427,7 @@ int benchmark_owner_placement(const char* path) {
       "\"eviction_bytes\":%zu,\"payload_bytes\":%zu,\"payload_fnv1a64\":\"%016llx\","
       "\"mapped_pointer_type\":%d,\"device_pointer_type\":%d,\"owner_profile_enabled\":%s,"
       "\"owner_profile_setting\":\"%s\",\"batched_owner\":false,\"tokens\":1,\"route_count\":3,\"ordinals\":[5,1,3],"
+      "\"small_mma_prefetch_setting\":\"%s\","
       "\"warmups_per_placement\":%d,\"samples_per_condition\":%d,"
       "\"output_bytes\":%zu,\"output_fnv1a64\":\"%016llx\","
       "\"wall_scope\":\"complete_serial_owner_call\","
@@ -1425,7 +1435,7 @@ int benchmark_owner_placement(const char* path) {
       driver,runtime,properties.l2CacheSize,eviction_bytes,payload_bytes,
       static_cast<unsigned long long>(benchmark_hash(payload.data(),payload_bytes)),
       static_cast<int>(mapped_attributes.type),static_cast<int>(device_attributes.type),
-      profile&&std::strcmp(profile,"1")==0?"true":"false",profile_setting,warmups,samples,hidden*4,
+      profile&&std::strcmp(profile,"1")==0?"true":"false",profile_setting,small_mma_prefetch_setting(),warmups,samples,hidden*4,
       static_cast<unsigned long long>(benchmark_hash(expected.data(),hidden*4)));
     std::fflush(stdout);
     for (int repeat=0;repeat<warmups;++repeat) for (int p=0;p<2;++p) operation(p);
@@ -1454,6 +1464,16 @@ int benchmark_owner_placement(const char* path) {
         placement==0?"mapped_write_combined":"cuda_malloc",cold?"l2_evicted_control":"warm_reused",
         t.count,t.wall/t.count,t.event/t.count);
     }
+    if (reference_path) {
+      // Every measured partial matched this complete reference. Export only
+      // after success, outside timing, for bytewise cross-process flag0/1 checks.
+      std::ofstream reference(reference_path,std::ios::binary|std::ios::trunc);
+      if (!reference || !reference.write(reinterpret_cast<const char*>(expected.data()),hidden*4))
+        throw PrefillBenchmarkFailure{"reference_output_write",0};
+      reference.close();
+      if (!reference) throw PrefillBenchmarkFailure{"reference_output_close",0};
+      std::printf("{\"benchmark\":\"nvfp4_owner_placement_v1\",\"kind\":\"reference_output\",\"bytes\":%zu}\n",hidden*4);
+    }
     std::fflush(stdout);return 0;
   } catch (const PrefillBenchmarkFailure& failure) {
     std::printf("{\"benchmark\":\"nvfp4_owner_placement_v1\",\"kind\":\"failure\",\"failures\":1,"
@@ -1469,11 +1489,11 @@ int benchmark_owner_placement(const char* path) {
 
 int main(int argc, char** argv) {
   if (argc>=2 && std::strcmp(argv[1],"--benchmark-owner-placement")==0) {
-    if (argc!=3) {
-      std::fputs("usage: v41_nvfp4_ffn_test --benchmark-owner-placement PATH\n",stderr);
+    if (argc!=3 && argc!=4) {
+      std::fputs("usage: v41_nvfp4_ffn_test --benchmark-owner-placement PATH [REFERENCE_OUTPUT]\n",stderr);
       return 2;
     }
-    return benchmark_owner_placement(argv[2]);
+    return benchmark_owner_placement(argv[2],argc==4?argv[3]:nullptr);
   }
   if (argc >= 2 && std::strcmp(argv[1], "--benchmark-prefill") == 0) {
     int selected_rows = 0;
@@ -1488,7 +1508,7 @@ int main(int argc, char** argv) {
     return benchmark_prefill(selected_rows);
   }
   if (argc != 1) {
-    std::fputs("usage: v41_nvfp4_ffn_test [--benchmark-prefill [1|16|128|256|512|1025] | --benchmark-owner-placement PATH]\n", stderr);
+    std::fputs("usage: v41_nvfp4_ffn_test [--benchmark-prefill [1|16|128|256|512|1025] | --benchmark-owner-placement PATH [REFERENCE_OUTPUT]]\n", stderr);
     return 2;
   }
   test_workspace_contract();
@@ -1496,6 +1516,7 @@ int main(int argc, char** argv) {
   test_native_cuda_gate();
   test_packed_projection_alignment();
   test_row_weighted_swiglu();
-  std::puts("mirage_deepseek_v41_nvfp4_ffn_test: PASS");
+  std::printf("mirage_deepseek_v41_nvfp4_ffn_test: PASS small_mma_prefetch_setting=%s\n",
+              small_mma_prefetch_setting());
   return 0;
 }

@@ -7,9 +7,18 @@
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
+#include <cstdlib>
+#include <cstring>
 namespace mirage::backends::deepseek_v41_ffn {
 namespace {
 using namespace cute;
+bool small_mma_prefetch_enabled(){
+ static const bool enabled=[] {
+  const char* value=std::getenv("MIRAGE_V41_NVFP4_SMALL_MMA_PREFETCH");
+  return value!=nullptr && std::strcmp(value,"1")==0;
+ }();
+ return enabled;
+}
 using E=cutlass::nv_float4_t<cutlass::float_e2m1_t>;
 using Tile=Shape<_128,_128,_128>;
 using Cluster=Shape<_1,_1,_1>;
@@ -76,6 +85,21 @@ __global__ void quantize(const __nv_bfloat16* in,int rows,int k,const float* glo
 // traversal as the collective; packed operands need only its 4-byte loads.
 // Operand lane/value mappings come directly from MMA_Traits<SM120_16x8x64_TN_VS>.
 __device__ size_t scale_at(int row,int group,int k){return (row/128)*(k/64)*512+(group/4)*512+(row%32)*16+((row%128)/32)*4+group%4;}
+struct SmallOperands {unsigned a0,a1,a2,a3,b0,b1,sfa,sfb;};
+__device__ __forceinline__ SmallOperands small_operands(const unsigned char* a,const unsigned char* sa,
+ const unsigned char* b,const unsigned char* sb,int row,int col,int rows,int k,int kb,int lane){
+ const int quad=lane%4,group=lane/4,sr=row+(lane%2)*8;
+ return {
+  row<rows?*reinterpret_cast<const unsigned*>(a+row*(k/2)+kb/2+quad*4):0,
+  row+8<rows?*reinterpret_cast<const unsigned*>(a+(row+8)*(k/2)+kb/2+quad*4):0,
+  row<rows?*reinterpret_cast<const unsigned*>(a+row*(k/2)+kb/2+quad*4+16):0,
+  row+8<rows?*reinterpret_cast<const unsigned*>(a+(row+8)*(k/2)+kb/2+quad*4+16):0,
+  *reinterpret_cast<const unsigned*>(b+(col+group)*(k/2)+kb/2+quad*4),
+  *reinterpret_cast<const unsigned*>(b+(col+group)*(k/2)+kb/2+quad*4+16),
+  sr<rows?*reinterpret_cast<const unsigned*>(sa+scale_at(sr,kb/16,k)):0,
+  *reinterpret_cast<const unsigned*>(sb+scale_at(col+group,kb/16,k))};
+}
+template<bool Prefetch=false>
 __device__ void small_mma_body(const unsigned char* a,const unsigned char* sa,Nvfp4ProjectionView w,
  int rows,__nv_bfloat16* out,const int* error){
  int lane=threadIdx.x%32,warp=threadIdx.x/32,quad=lane%4,group=lane/4;
@@ -86,6 +110,21 @@ __device__ void small_mma_body(const unsigned char* a,const unsigned char* sa,Nv
  const auto* sb=static_cast<const unsigned char*>(w.block_scale);
  float d0=0,d1=0,d2=0,d3=0;
  using Atom=cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t,cutlass::float_e2m1_t,float,cutlass::float_ue4m3_t,16>;
+ if constexpr(Prefetch){
+  // Two register bundles only. The next valid K64 slice is loaded before
+  // consuming the current one; accumulation still visits 0,64,...,K-64.
+  // valid() guarantees positive K divisible by128, including the first slice.
+  auto current=small_operands(a,sa,b,sb,row,col,rows,w.k,0,lane);
+  #pragma unroll 1
+  for(int kb=64;kb<w.k;kb+=64){
+   const auto next=small_operands(a,sa,b,sb,row,col,rows,w.k,kb,lane);
+   Atom::fma(d0,d1,d2,d3,current.a0,current.a1,current.a2,current.a3,
+     current.b0,current.b1,d0,d1,d2,d3,current.sfa,current.sfb);
+   current=next;
+  }
+  Atom::fma(d0,d1,d2,d3,current.a0,current.a1,current.a2,current.a3,
+    current.b0,current.b1,d0,d1,d2,d3,current.sfa,current.sfb);
+ }else{
  #pragma unroll 4
  for(int kb=0;kb<w.k;kb+=64){
   unsigned a0=row<rows?*reinterpret_cast<const unsigned*>(a+row*(w.k/2)+kb/2+quad*4):0;
@@ -99,6 +138,7 @@ __device__ void small_mma_body(const unsigned char* a,const unsigned char* sa,Nv
   unsigned sfb=*reinterpret_cast<const unsigned*>(sb+scale_at(col+group,kb/16,w.k));
   Atom::fma(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1,d0,d1,d2,d3,sfa,sfb);
  }
+ }
  float alpha=__fmul_rn(*w.weight_scale_2,*w.input_scale);
  bool bad=*error||!isfinite(alpha)||*w.weight_scale_2<=0.f;
  if(row<rows){out[row*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d0,alpha));out[row*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d1,alpha));}
@@ -107,6 +147,10 @@ __device__ void small_mma_body(const unsigned char* a,const unsigned char* sa,Nv
 __global__ void __launch_bounds__(128) small_mma(const unsigned char* a,const unsigned char* sa,
  Nvfp4ProjectionView w,int rows,__nv_bfloat16* out,const int* error){
  small_mma_body(a,sa,w,rows,out,error);
+}
+__global__ void __launch_bounds__(128) small_mma_prefetch(const unsigned char* a,const unsigned char* sa,
+ Nvfp4ProjectionView w,int rows,__nv_bfloat16* out,const int* error){
+ small_mma_body<true>(a,sa,w,rows,out,error);
 }
 __global__ void finish(const float* in,__nv_bfloat16* out,int count,const float* w,const float* a,const int* error){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -217,7 +261,10 @@ cudaError_t nvfp4_project_gathered(const __nv_bfloat16* input,int input_rows,con
  const bool packed_operand=reinterpret_cast<uintptr_t>(w.weight)%16 ||
                            reinterpret_cast<uintptr_t>(w.block_scale)%16;
  if(rows<=16||packed_operand){
-   small_mma<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
+   if(rows<=16 && small_mma_prefetch_enabled())
+    small_mma_prefetch<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
+   else
+    small_mma<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
    return cudaGetLastError();
  }
  Gemm gemm;auto args=arguments(padded(rows),w.n,w.k,base,base+s.s,w.weight,w.block_scale,base+s.d);
