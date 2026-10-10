@@ -19,11 +19,13 @@ fn parsed_adaptive(active: usize) -> ResidentConfig {
 #[tokio::test(start_paused = true)]
 async fn adaptive_cold_only_dispatches_without_clock_advance() {
     for active in [1, 4, 8] {
-        let (engine, mut h) = fixture(active, active, parsed_adaptive(active));
+        let mut config = parsed_adaptive(active);
+        config.quantum = 32768;
+        let (engine, mut h) = fixture_capacity(active, active, 65536, config);
         let outputs: Vec<_> = (0..active)
             .map(|index| {
                 engine
-                    .submit(job(&format!("cold-{index}"), None, None, 20000, 1))
+                    .submit(job(&format!("cold-{index}"), None, None, 60000, 1))
                     .unwrap()
             })
             .collect();
@@ -38,7 +40,7 @@ async fn adaptive_cold_only_dispatches_without_clock_advance() {
         assert!(matches!(
             second.command,
             CursorCommand::Advance {
-                max_input_tokens: 4096,
+                max_input_tokens: 32768,
                 ..
             }
         ));
@@ -80,6 +82,25 @@ fn adaptive_policy_exact_budgets_and_checked_samples() {
     let narrow = PrefillBudgeter::new(300).unwrap();
     assert_eq!(narrow.budget(false), 300);
     assert_eq!(narrow.budget(true), 256);
+    let mut large = PrefillBudgeter::new(32768).unwrap();
+    assert_eq!(
+        large.status(),
+        AdaptivePrefillStatus {
+            min_tokens: 256,
+            bulk_max_tokens: 32768,
+            contended_max_tokens: 1024,
+            target_ms: 1500
+        }
+    );
+    assert_eq!(large.budget(false), 32768);
+    assert_eq!(large.budget(true), 256);
+    for _ in 0..100 {
+        large.observe(Duration::from_millis(1), 256).unwrap();
+        assert!(large.budget(true) <= 1024);
+    }
+    assert_eq!(large.budget(true), 1024);
+    assert_eq!(large.budget(false), 32768);
+    assert!(large.observe(Duration::ZERO, 1025).is_err());
 }
 
 #[test]
@@ -214,7 +235,9 @@ fn apply_command(actor: &mut Actor, h: &mut Harness, command: &CursorCommand, el
         .unwrap();
 }
 async fn prepared_prefill_actor() -> (Actor, Harness, Vec<resident_mailbox::Receiver>) {
-    let (mut actor, mut h) = actor_fixture(adaptive_config(100));
+    let mut config = adaptive_config(100);
+    config.quantum = 32768;
+    let (mut actor, mut h) = actor_fixture(config);
     let decoder = receive(&mut actor, job("decoder", Some("g"), Some("d"), 1, 1000)).await;
     let prefill = receive(&mut actor, job("prefill", Some("g"), Some("p"), 4000, 1)).await;
     for _ in 0..2 {
@@ -231,6 +254,43 @@ async fn prepared_prefill_actor() -> (Actor, Harness, Vec<resident_mailbox::Rece
     );
     apply_command(&mut actor, &mut h, &first, Duration::from_millis(1));
     (actor, h, vec![decoder, prefill])
+}
+
+#[tokio::test]
+async fn adaptive_large_bulk_yields_to_scalar_and_recovers_after_cancel() {
+    let (mut actor, mut h, _outputs) = prepared_prefill_actor().await;
+    // The helper has completed the first contended prefill. Decode keeps its
+    // next turn, then a validated nonterminal prefill trains the same estimator.
+    let decode = actor.dispatch().unwrap();
+    assert_eq!(
+        (decode.request_id(), advance_budget(&decode)),
+        ("decoder", 1)
+    );
+    apply_command(&mut actor, &mut h, &decode, Duration::ZERO);
+    let prefill = actor.dispatch().unwrap();
+    assert_eq!(
+        (prefill.request_id(), advance_budget(&prefill)),
+        ("prefill", 256)
+    );
+    apply_command(&mut actor, &mut h, &prefill, Duration::from_millis(256));
+    let trained = actor.prefill_budgeter.as_ref().unwrap().budget(true);
+    assert_eq!(trained, 512);
+    actor.active.get_mut("decoder").unwrap().cancel("test");
+    let cancel = actor.dispatch().unwrap();
+    assert!(matches!(cancel, CursorCommand::Cancel { .. }));
+    apply_command(&mut actor, &mut h, &cancel, Duration::ZERO);
+    actor.next_prefill_at = Some(Instant::now() + Duration::from_secs(1));
+    let bulk = actor.dispatch().expect("idle prefill bypasses cooldown");
+    assert_eq!(
+        (bulk.request_id(), advance_budget(&bulk)),
+        ("prefill", 32768)
+    );
+    assert!(!actor.dispatch_context(&bulk).contended);
+    apply_command(&mut actor, &mut h, &bulk, Duration::from_secs(10));
+    assert_eq!(
+        actor.prefill_budgeter.as_ref().unwrap().budget(true),
+        trained
+    );
 }
 
 #[tokio::test]
@@ -473,15 +533,16 @@ async fn adaptive_independent_turns_at_duty100_and_fixed_budgets() {
 async fn adaptive_bulk_is_pinned_across_arrival_cancel_and_deadline() {
     for action in ["arrival", "cancel", "deadline"] {
         let mut config = adaptive_config(50);
+        config.quantum = 32768;
         if action == "deadline" {
             config.request_timeout = Duration::from_secs(1);
             config.queue_timeout = Duration::from_millis(500);
         }
-        let (engine, mut h) = fixture(1, 4, config);
-        let mut cold = Some(engine.submit(job("cold", None, None, 20000, 1)).unwrap());
+        let (engine, mut h) = fixture_capacity(1, 4, 65536, config);
+        let mut cold = Some(engine.submit(job("cold", None, None, 60000, 1)).unwrap());
         h.step().await;
         let held = h.next().await;
-        assert_eq!(advance_budget(&held.command), 4096);
+        assert_eq!(advance_budget(&held.command), 32768);
         let arrival = engine.submit(job("arrival", None, None, 100, 1)).unwrap();
         if action == "cancel" {
             drop(cold.take());

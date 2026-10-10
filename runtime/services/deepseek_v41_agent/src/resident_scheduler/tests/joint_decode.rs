@@ -395,6 +395,57 @@ async fn full_delivery_channel_does_not_block_peer_retirement() {
 }
 
 #[tokio::test]
+async fn adaptive_large_bulk_is_bounded_while_joint_decode_is_ready() {
+    let (mut actor, mut h, _outputs) = ready_actor(4).await;
+    actor.config.prefill_scheduling = PrefillScheduling::Adaptive;
+    actor.config.quantum = 32768;
+    actor.prefill_budgeter = Some(PrefillBudgeter::new(32768).unwrap());
+    let cancel = CursorCommand::Cancel {
+        request_id: "r3".into(),
+    };
+    actor.apply("r3", h.batch(&cancel), true, None).unwrap();
+    let _cold = receive(&mut actor, job("cold", Some("cold"), None, 20000, 1)).await;
+    let begin = actor.admit().unwrap();
+    actor
+        .apply(begin.request_id(), h.batch(&begin), false, None)
+        .unwrap();
+    assert!(actor.pending.is_empty());
+    let mut saw_joint = false;
+    let mut saw_prefill = false;
+    for _ in 0..8 {
+        let command = actor.dispatch().unwrap();
+        if command.request_id() == "cold" {
+            assert!(matches!(
+                command,
+                CursorCommand::Prepare {
+                    max_input_tokens: 256,
+                    ..
+                }
+            ));
+            assert!(actor.scalar_runnable());
+            saw_prefill = true;
+            break;
+        }
+        let (joint, contexts) = actor
+            .form_joint(&command)
+            .expect("ready decode forms a joint turn");
+        actor
+            .apply_joint(
+                &joint,
+                joint_reply(&mut h, &joint),
+                &contexts,
+                Duration::ZERO,
+            )
+            .unwrap();
+        saw_joint = true;
+    }
+    assert!(
+        saw_joint && saw_prefill,
+        "joint decode and contended prefill both progress"
+    );
+}
+
+#[tokio::test]
 async fn replenished_group_and_prefill_make_progress() {
     let (mut actor, mut h, _outputs) = ready_actor(4).await;
     actor.config.prefill_duty_percent = 50;

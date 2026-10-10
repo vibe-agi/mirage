@@ -27,7 +27,7 @@ impl PrefillBudgeter {
         if quantum == 0 {
             return Err("adaptive prefill quantum must be positive".into());
         }
-        let bulk = quantum.min(4096);
+        let bulk = quantum;
         Ok(Self {
             bounds: AdaptivePrefillStatus {
                 min_tokens: bulk.min(256),
