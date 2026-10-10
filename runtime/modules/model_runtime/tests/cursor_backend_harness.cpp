@@ -92,11 +92,15 @@ int main(int argc, char** argv) {
     std::string stats_file;
 #ifdef MIRAGE_CURSOR_TARGET_FIXTURE
     std::string target_fixture;
+    bool admitted_target_info = false;
 #endif
     bool bad_last = false;
     for (int i = 1; i < argc; ++i) {
       const std::string_view arg(argv[i]);
       if (arg == "--bad-last-row") { bad_last = true; continue; }
+#ifdef MIRAGE_CURSOR_TARGET_FIXTURE
+      if (arg == "--admitted-target-info") { admitted_target_info = true; continue; }
+#endif
       if (++i == argc) throw std::runtime_error("missing CPU fixture argument");
       if (arg == "--target-fixture") {
 #ifdef MIRAGE_CURSOR_TARGET_FIXTURE
@@ -127,9 +131,15 @@ int main(int argc, char** argv) {
     s::SessionBackendInfo info{"cursor-cpu-fixture", 1024,
                              std::vector<std::uint64_t>(count,1048576), true, 256};
 #ifdef MIRAGE_CURSOR_TARGET_FIXTURE
+    if (admitted_target_info && target_fixture.empty())
+      throw std::runtime_error("admitted target info requires a target fixture");
     if (!target_fixture.empty()) {
       // CPU arithmetic child coverage only: no executable-byte authentication.
       const auto p = mirage::experiments::deepseek_v41::serve::read_target_manifest(target_fixture);
+      if (admitted_target_info) {
+        info.model_id = p.model_id;
+        info.vocab_size = 129280;
+      }
       info.provenance = s::SessionBackendInfo::Provenance{
           p.schema_version, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id,
           p.target_sm, p.code_arch, p.overlay_sha256, p.quantization_id, p.build_id,

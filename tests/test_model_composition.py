@@ -290,3 +290,66 @@ def test_prepare_cli_loads_whole_lock_and_accepts_base_without_patch(full_bytes,
     prepare.main()
     assert calls[0][1] is None and calls[0][2]['composition']==lock
     assert json.loads(capsys.readouterr().out)=={'checked':True}
+
+
+def test_public_lock_cli_base_and_two_real_byte_replacements(full_bytes,tmp_path,monkeypatch,capsys):
+    """All three recipe forms use the public CLI and full local byte verification."""
+    import hashlib,struct
+    from mirage import model_composition as mc
+    from runtime.experiments.deepseek_v41.nvfp4.composition import main
+    root,tokenizer,_=full_bytes
+    # Add three tiny local wo_b pairs to the otherwise real-byte expert source.
+    # Only replacement tensor geometry is reduced at this private test boundary.
+    shard=root/'model.safetensors';raw=shard.read_bytes();size=struct.unpack('<Q',raw[:8])[0]
+    header=json.loads(raw[8:8+size]);payload=bytearray(raw[8+size:])
+    pairs={}
+    for layer in (10,12,20):
+        for kind,dtype,shape in [('scale','F8_E8M0',[1,4]),('weight','F8_E4M3',[2,6])]:
+            name=f'layers.{layer}.attn.wo_b.{kind}';start=len(payload);length=shape[0]*shape[1]
+            payload.extend(bytes([layer]) * length)
+            header[name]={'dtype':dtype,'shape':shape,'data_offsets':[start,start+length]}
+            pairs[name]=(dtype,tuple(shape),length)
+    encoded=json.dumps(header,separators=(',',':')).encode()
+    shard.write_bytes(struct.pack('<Q',len(encoded))+encoded+payload)
+    index=root/'model.safetensors.index.json';index_doc=json.loads(index.read_bytes())
+    index_doc['weight_map'].update({name:shard.name for name in pairs})
+    index_doc['metadata']['total_size']=len(payload);index.write_text(json.dumps(index_doc))
+    def tiny_replacement(tensors,extent):
+        assert len(tensors)>=2 and len(tensors)%2==0 and extent>8
+        assert all((t.dtype,t.shape,t.length)==pairs[t.name] for t in tensors)
+        prefixes={t.name.rsplit('.',1)[0] for t in tensors}
+        assert {t.name for t in tensors}=={f'{prefix}.{kind}' for prefix in prefixes for kind in ('weight','scale')}
+    monkeypatch.setattr(mc,'_validate_replacement',tiny_replacement)
+    locks=[]
+    for name,layers in [('base',()),('first.safetensors',(10,)),('second.safetensors',(12,20))]:
+        value=recipe();value['served_model']='custom-'+name.replace('.safetensors','')
+        patch=None
+        if layers:
+            patch=tmp_path/name
+            header={};position=0
+            for layer in layers:
+                for kind,dtype,shape in [('scale','F8_E8M0',[1,4]),('weight','F8_E4M3',[2,6])]:
+                    length=shape[0]*shape[1]
+                    header[f'layers.{layer}.attn.wo_b.{kind}']={'dtype':dtype,'shape':shape,
+                        'data_offsets':[position,position+length]}
+                    position+=length
+            encoded=json.dumps(header,sort_keys=True,separators=(',',':')).encode()
+            with patch.open('wb') as stream:
+                stream.write(struct.pack('<Q',len(encoded)));stream.write(encoded)
+                chunk=b'\x05'*(1<<20)
+                for _ in range(position//len(chunk)):stream.write(chunk)
+                stream.write(chunk[:position%len(chunk)])
+            value['overlay']={'kind':'tensor-replace','model_id':'other/patch',
+                'revision':'b'*40,'filename':name,'sha256':hashlib.sha256(patch.read_bytes()).hexdigest()}
+        recipe_path=tmp_path/f'{name}.json';recipe_path.write_text(json.dumps(value))
+        lock_path=tmp_path/f'{name}.lock.json'
+        args=['lock','--recipe',str(recipe_path),'--source',str(root),'--tokenizer',str(tokenizer),
+              '--output',str(lock_path)]
+        if patch is not None:args.extend(['--patch',str(patch)])
+        assert main(args)==0
+        locks.append(load_composition_lock(lock_path))
+    capsys.readouterr()
+    assert locks[0].replacement is None
+    assert [lock.replacement.file.path for lock in locks[1:]]==['first.safetensors','second.safetensors']
+    assert len({lock.composition_sha256 for lock in locks})==3
+    assert len({lock.source.source_sha256 for lock in locks})==1

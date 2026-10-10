@@ -1,5 +1,8 @@
 # V4.1 NVFP4 public resident build
 
+For configuration-selected compatible base and optional replacement weights,
+see [model compositions](model-compositions.md) before preparing a new stage.
+
 The resident AOT source build produces **GPU-unqualified candidates**. It compiles
 21 frozen sources and six existing local cubin groups, preserves complete cubin
 bytes, and records full SHA-256 identities in `artifacts.json`. Legacy numerical

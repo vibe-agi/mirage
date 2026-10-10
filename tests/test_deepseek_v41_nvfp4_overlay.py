@@ -365,6 +365,74 @@ def selected_publication(inputs,tmp_path,monkeypatch,private_profile_flow):
     return stages,prepare
 
 
+def test_three_selected_public_compositions_keep_binary_identity(selected_publication,tmp_path,monkeypatch,capsys):
+    """Base-only and two real-byte patches pass paired publication via one fixture binary identity."""
+    stages,prepare=selected_publication
+    from mirage.model_binding import bind_model_package
+    from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout
+    from mirage.model_composition import FileLock,source_receipt_bytes,write_composition_lock
+    from dataclasses import replace
+    from mirage import model_composition as mc
+    from runtime.experiments.deepseek_v41.nvfp4 import build
+    import hashlib,sys
+    identities=[]
+    for name,layers in [('base',None),('first.safetensors',(10,)),('second.safetensors',(12,20))]:
+        pair=tmp_path/f'{name}-pair';pair.mkdir()
+        for rank,stage in stages.items():
+            target=pair/f'rank{rank}';shutil.copytree(stage,target)
+            (target/'binding.json').unlink()
+            bind_model_package(target/'model',target/'binding.json',expected_model_index_sha256=overlay._pin(target/'model/model.index.json').sha256)
+        patch=None
+        if layers is not None:
+            patch=tmp_path/name;synthetic_patch(patch,layers=layers)
+        composition=selected_composition({rank:pair/f'rank{rank}' for rank in (0,1)},patch)
+        source_lock=replace(composition.source,
+            audit=replace(composition.source.audit,shard_headers_sha256={'fixture.safetensors':'a'*64}),
+            files=tuple(sorted((*composition.source.files,FileLock('fixture.safetensors',1,'b'*64)),key=lambda f:f.path)))
+        composition=replace(composition,source=source_lock)
+        monkeypatch.setattr(mc,'TOKENIZER_SHA256',source_lock.tokenizer_sha256)
+        if patch is not None:
+            def tiny_inventory(tensors,extent):
+                assert all(t.shape in ((2,6),(1,4)) for t in tensors)
+                assert len(tensors)==len(layers)*2 and extent==patch.stat().st_size
+            monkeypatch.setattr(mc,'_validate_replacement',tiny_inventory)
+        for rank in (0,1):
+            stage=pair/f'rank{rank}'
+            _write_json(stage/'source-lock.json',source_lock.to_dict())
+            producer=overlay._json(stage/'package-identity.json')
+            producer.update(source_lock_sha256=source_lock.source_sha256,
+                authority_sha256=source_lock.source_sha256,
+                source_receipt_sha256=hashlib.sha256(source_receipt_bytes(source_lock)).hexdigest())
+            _write_json(stage/'package-identity.json',producer)
+        lock_path=tmp_path/f'{name}-composition-lock.json'
+        write_composition_lock(lock_path,composition)
+        output=tmp_path/f'{name}-published'
+        argv=['prepare','--stage',str(pair),'--rank','0','--resident-states','4',
+            '--rank0-mem-total-bytes',str(128*1024**3),'--rank1-mem-total-bytes',str(128*1024**3),
+            '--composition-lock',str(lock_path),'--output',str(output)]
+        if patch is not None:argv.extend(['--patch',str(patch)])
+        monkeypatch.setattr(sys,'argv',argv)
+        prepare.main();capsys.readouterr()
+        assert prepare.verify_nvfp4_composition_publication(output,composition=composition)
+        producers=[overlay._json(output/f'rank{rank}/package-identity.json') for rank in (0,1)]
+        layout=load_nvfp4_kernel_layout(output/'rank0/kernel-layout.json')
+        binary_ids=[]
+        for producer in producers:
+            binary_ids.append(hashlib.sha256(build._canonical({
+                'compiler_id':'mirage.deepseek_v41.nvfp4.v1','package_schema_version':1,
+                'target_sm':producer['target_sm'],'kernel_id':producer['kernel_id'],
+                'quantization_id':producer['quantization_id'],
+                'kernel_layout_sha256':layout.layout_sha256,
+                'scratch_bytes':layout.scratch_bytes,'alignment':layout.alignment})).hexdigest())
+        assert binary_ids[0]==binary_ids[1]
+        indices=tuple(sha((output/f'rank{rank}/model/model.index.json').read_bytes()) for rank in (0,1))
+        identities.append((composition.composition_sha256,binary_ids[0],indices))
+        assert (output/'rank0/overlay-manifest.json').exists() == (patch is not None)
+    assert len({row[0] for row in identities})==3
+    assert len({row[2] for row in identities})==3
+    assert len({row[1] for row in identities})==1
+
+
 @pytest.mark.parametrize('layers',[None,(10,),(12,35)])
 def test_selected_publication_base_and_patch(selected_publication,tmp_path,layers):
     stages,prepare=selected_publication

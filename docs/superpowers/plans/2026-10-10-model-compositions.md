@@ -1,6 +1,6 @@
 # Configuration-driven model compositions Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Prepare and serve compatible V4.1 NVFP4 base-only and base+replacement combinations by configuration, reusing the same kernel binaries.
 
@@ -39,11 +39,11 @@ The user already selected per-task implementation and independent review. The la
 
 **Interfaces:** Produces immutable `CompositionRecipe`, `Nvfp4SourceLock`, `ReplacementLock`, `CompositionLock`; `load_composition_recipe(path)`, `load_composition_lock(path)`, `create_composition_lock(recipe, *, source: Path, tokenizer: Path, patch: Path | None) -> CompositionLock`, canonical `.to_dict()` and `.composition_sha256` on locks. Recipe exposes `.base`, `.overlay`, `.architecture_profile`, `.served_model`; source lock exposes model_id/revision/audit/files/config_sha256/quantization_metadata_sha256/tokenizer_sha256. Nested records may be typed immutable records, with exact access documented in the task report. Source-related public APIs accept optional keyword-only `source_lock: Nvfp4SourceLock | None`; `VerifiedNvfp4Source` carries it. Existing calls without it remain legacy-compatible.
 
-- [ ] Add failing tests for strict recipe/lock parsing, current built-in recipes, deterministic lock identity, local-path independence, tampered self-digest and unsupported profile/quantization. Use small full-byte fixtures for payload corruption and real-profile metadata fixtures for geometry.
-- [ ] Run the new focused tests and retain the expected failure evidence.
-- [ ] Implement typed strict configuration/lock loading and lock creation CLI: `python3 -m runtime.experiments.deepseek_v41.nvfp4.composition lock --recipe ... --source ... --tokenizer ... [--patch ...] --output ...`. Lock generation verifies actual bytes, no headers-only admission. Keep JSON output atomic and do not overwrite a differing lock.
-- [ ] Parameterize source admission, acquisition verification, expert compilation and stage/literal entry points with `source_lock=`; add `--composition-lock` to affected CLIs and propagate locked identity into all emitted provenance. Preserve existing native shape/scale checks and legacy source authority. A different compatible repo/revision and a correct index must pass; corrupt payload plus forged local receipt must still fail the selected lock. Model-specific legacy fixture constants may remain compatibility aliases but never select the configurable path.
-- [ ] Verify focused composition/source/acquire/package/stage tests once, self-review and commit. Report public signatures/schema sample and evidence for the following tasks.
+- [x] Add failing tests for strict recipe/lock parsing, current built-in recipes, deterministic lock identity, local-path independence, tampered self-digest and unsupported profile/quantization. Use small full-byte fixtures for payload corruption and real-profile metadata fixtures for geometry.
+- [x] Run the new focused tests and retain the expected failure evidence.
+- [x] Implement typed strict configuration/lock loading and lock creation CLI: `python3 -m runtime.experiments.deepseek_v41.nvfp4.composition lock --recipe ... --source ... --tokenizer ... [--patch ...] --output ...`. Lock generation verifies actual bytes, no headers-only admission. Keep JSON output atomic and do not overwrite a differing lock.
+- [x] Parameterize source admission, acquisition verification, expert compilation and stage/literal entry points with `source_lock=`; add `--composition-lock` to affected CLIs and propagate locked identity into all emitted provenance. Preserve existing native shape/scale checks and legacy source authority. A different compatible repo/revision and a correct index must pass; corrupt payload plus forged local receipt must still fail the selected lock. Model-specific legacy fixture constants may remain compatibility aliases but never select the configurable path.
+- [x] Verify focused composition/source/acquire/package/stage tests once, self-review and commit. Report public signatures/schema sample and evidence for the following tasks.
 
 ### Task 2: Publish base-only and configurable replacement packages
 
@@ -51,10 +51,10 @@ The user already selected per-task implementation and independent review. The la
 
 **Interfaces:** Consumes Task1 `CompositionLock`. Public NVFP4 overlay manifest/inspection helpers accept `composition: CompositionLock | None = None`; `publish_nvfp4_profiles(stage, patch: Path | None, *, ..., composition: CompositionLock | None = None)`. New-path paired outputs carry `composition-lock.json` in each rank stage and in common output, plus a small verified composition receipt joining lock digest, rank/package hash and optional patch transform. Exact receipt shape must be documented in the report for Task3. Legacy no-composition behavior stays unchanged.
 
-- [ ] Add failing public-API fixture tests for two different patch filenames/content/layer subsets, base-only output and unchanged expert/unaffected resident bytes. Cover wrong tensor pairs/dtype/shape, recipe versus patch disagreement and rank composition mismatch.
-- [ ] Run the failing focused tests, then implement lock-driven patch inventory/identity/filename throughout manifest, TensorRecord, temporary source mapping and output provenance. Derive layer selection and changed bytes from validated inventory; preserve independent TP2 slice verification.
-- [ ] Implement immutable base-only publication with no fake overlay files, verified bindings and unchanged memory accounting. Thread composition/source contract through `_stage_documents`, NVFP4 base-provenance checks, profile preparation/validation and CLI `--composition-lock`. When recipe overlay is null, `--patch` must be absent; patched recipes require it and verify the selected digest.
-- [ ] Verify focused overlay/stage/profile tests and legacy paths, self-review, commit and report publication/receipt interfaces.
+- [x] Add failing public-API fixture tests for two different patch filenames/content/layer subsets, base-only output and unchanged expert/unaffected resident bytes. Cover wrong tensor pairs/dtype/shape, recipe versus patch disagreement and rank composition mismatch.
+- [x] Run the failing focused tests, then implement lock-driven patch inventory/identity/filename throughout manifest, TensorRecord, temporary source mapping and output provenance. Derive layer selection and changed bytes from validated inventory; preserve independent TP2 slice verification.
+- [x] Implement immutable base-only publication with no fake overlay files, verified bindings and unchanged memory accounting. Thread composition/source contract through `_stage_documents`, NVFP4 base-provenance checks, profile preparation/validation and CLI `--composition-lock`. When recipe overlay is null, `--patch` must be absent; patched recipes require it and verify the selected digest.
+- [x] Verify focused overlay/stage/profile tests and legacy paths, self-review, commit and report publication/receipt interfaces.
 
 ### Task 3: Bind configurable compositions through release and serving
 
@@ -62,11 +62,11 @@ The user already selected per-task implementation and independent review. The la
 
 **Interfaces:** Consumes Task2 lock/receipts. Schema3 target fields and null semantics are exactly the spec. Add an explicit composition lock descriptor in the new pair-build input version and carry its digest through release identity. Expose target derivation with `composition: CompositionLock | None = None` without loosening old calls. `served_model` is read from schema3 manifest by the existing NVFP4 frontend; registered card remains architecture/encoder authority.
 
-- [ ] Add failing tests for schema3 patched and base-only targets, custom base/served name, absent versus null overlay, wrong profile/geometry/digest, extra/duplicate keys and stale rank/package/lock joins. Retain all legacy schema tests.
-- [ ] Implement composition-aware pair package mapping and deployment document sets. Base-only requires base identity; patched packages require full actual replacement joins. Preserve content/binding/binary/library checks. Neither a caller's lock digest alone nor a self-authored payload_verified boolean substitutes for package verification.
-- [ ] Extend C++ target parsing and native package startup joins, Engram source layout and serial/cursor provenance. Select NVFP4 backend from registered kernel/quantization compatibility after model admission, avoiding fixed NVIDIA source names. Preserve legacy source selection behavior.
-- [ ] Extend Rust closed wire parsing/serialization and backend validation, derive API name from admitted target and propagate it into models/health/request checks and deployment probes. Legacy fields/serialization stay unchanged; mismatched readiness must fail.
-- [ ] Verify relevant Python tests, native CPU target/provenance tests and Rust unit tests using controller toolchains. Self-review and commit with no CUDA arithmetic modifications.
+- [x] Add failing tests for schema3 patched and base-only targets, custom base/served name, absent versus null overlay, wrong profile/geometry/digest, extra/duplicate keys and stale rank/package/lock joins. Retain all legacy schema tests.
+- [x] Implement composition-aware pair package mapping and deployment document sets. Base-only requires base identity; patched packages require full actual replacement joins. Preserve content/binding/binary/library checks. Neither a caller's lock digest alone nor a self-authored payload_verified boolean substitutes for package verification.
+- [x] Extend C++ target parsing and native package startup joins, Engram source layout and serial/cursor provenance. Select NVFP4 backend from registered kernel/quantization compatibility after model admission, avoiding fixed NVIDIA source names. Preserve legacy source selection behavior.
+- [x] Extend Rust closed wire parsing/serialization and backend validation, derive API name from admitted target and propagate it into models/health/request checks and deployment probes. Legacy fields/serialization stay unchanged; mismatched readiness must fail.
+- [x] Verify relevant Python tests, native CPU target/provenance tests and Rust unit tests using controller toolchains. Self-review and commit with no CUDA arithmetic modifications.
 
 ### Task 4: Verify public workflow and document reproducible switching
 
@@ -74,8 +74,8 @@ The user already selected per-task implementation and independent review. The la
 
 **Interfaces:** Exercises Task1 lock CLI → source/expert/stage preparation → Task2 optional overlay/publication → Task3 release/target/frontend. Existing native CPU harness must be built with production target-reader linkage and `MIRAGE_CURSOR_TARGET_FIXTURE=1` for schema3 integration. Preserve standalone CPU harness configuration.
 
-- [ ] Add an integration test that passes two distinct compositions through the same compiled native child and Rust HTTP frontend, including base-only null overlay and a custom API alias; check full provenance equality and refusal of cross-composition readiness. Use actual serializers/parsers, not source-text assertions.
-- [ ] Exercise public Python config/lock entry points for two patches and base-only through packaging with small real files; verify unchanged binary identity and distinct composition/package identities. Add any missing cross-stage regression found during the test.
-- [ ] Document exact current commands, supported replacement format, complete-local-source requirement, lock trust/verification, optional overlay, same-binary reuse, fresh generation/cache behavior and compatibility limits. Mark examples versus executable commands accurately.
-- [ ] Run the relevant combined Python, native CPU and Rust suites once after all fixes. Record observed counts and scope; no live GPU/quality/speed claims. Commit results.
+- [x] Add an integration test that passes two distinct compositions through the same compiled native child and Rust HTTP frontend, including base-only null overlay and a custom API alias; check full provenance equality and refusal of cross-composition readiness. Use actual serializers/parsers, not source-text assertions.
+- [x] Exercise public Python config/lock entry points for two patches and base-only with small real files, and separately pass all three forms through the public paired-publication CLI and package receipt verifier. Verify unchanged binary identity and distinct composition/package identities. The two fixture families have different source geometries; their boundary is recorded in the tracked validation report rather than claimed as one full-source compiler run.
+- [x] Document exact current commands, supported replacement format, complete-local-source requirement, lock trust/verification, optional overlay, same-binary reuse, fresh generation/cache behavior and compatibility limits. Mark examples versus executable commands accurately.
+- [x] Run the relevant combined Python, native CPU and Rust suites once after all fixes. Record observed counts and scope in [the tracked validation report](../../reports/2026-10-10-model-compositions.md); no live GPU/quality/speed claims. Commit results.
 - [ ] Request independent whole-branch review; address material findings, integrate into `codex/v41-nvfp4`, push the authorized feature branch and delete only this task's temporary branch after verification.

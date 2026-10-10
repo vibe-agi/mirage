@@ -239,6 +239,9 @@ Experts；单看它会把“需要按 deadline 流水化”误判成整个项目
 
 ## 快速运行
 
+V4.1 NVFP4 基座与可选张量替换的配置、锁定和新服务代流程见
+[model compositions](docs/operations/model-compositions.md)。
+
 需要 Python 3.9+。从源码安装；只有 vLLM response 导入器需要可选的 NumPy：
 
 ```bash
