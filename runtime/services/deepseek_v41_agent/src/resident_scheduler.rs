@@ -29,6 +29,7 @@ pub struct ResidentConfig {
     pub quantum: usize,
     pub prefill_duty_percent: usize,
     pub prefill_scheduling: PrefillScheduling,
+    pub prefill_contended_quantum: Option<usize>,
     pub max_prompt_bytes: usize,
     pub queue_timeout: Duration,
     pub request_timeout: Duration,
@@ -43,6 +44,7 @@ impl Default for ResidentConfig {
             quantum: 256,
             prefill_duty_percent: 100,
             prefill_scheduling: PrefillScheduling::Fixed,
+            prefill_contended_quantum: None,
             max_prompt_bytes: 64 << 20,
             queue_timeout: Duration::from_secs(900),
             request_timeout: Duration::from_secs(7200),
@@ -51,6 +53,16 @@ impl Default for ResidentConfig {
     }
 }
 impl ResidentConfig {
+    pub(crate) fn validate_prefill_policy(&self) -> Result<(), String> {
+        if self.prefill_contended_quantum.is_some_and(|tokens| {
+            self.prefill_scheduling != PrefillScheduling::Adaptive
+                || tokens == 0
+                || tokens > self.quantum
+        }) {
+            return Err("MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM requires adaptive mode and 1..=quantum".into());
+        }
+        Ok(())
+    }
     pub(crate) fn resolve_active_limit(&self, native_max_active: usize) -> Result<usize, String> {
         let limit = self.max_active.unwrap_or(native_max_active);
         if limit == 0 || limit > native_max_active {
@@ -83,6 +95,7 @@ impl ResidentConfig {
         let caps = cursor.capabilities();
         let active_limit = self.resolve_active_limit(caps.max_active)?;
         self.validate_joint_limit(caps)?;
+        self.validate_prefill_policy()?;
         if Instant::now().checked_add(self.request_timeout).is_none()
             || Instant::now().checked_add(self.cancel_timeout).is_none()
             || self.namespace.is_empty()
@@ -189,7 +202,10 @@ impl Handle {
         let slots: Vec<_> = (0..count).map(|_| Mirror::new(capacity)).collect();
         let prefill_budgeter = match config.prefill_scheduling {
             PrefillScheduling::Fixed => None,
-            PrefillScheduling::Adaptive => Some(PrefillBudgeter::new(config.quantum)?),
+            PrefillScheduling::Adaptive => Some(PrefillBudgeter::new(
+                config.quantum,
+                config.prefill_contended_quantum,
+            )?),
         };
         let joint_status = JointStatus {
             effective_limit: config.joint_rows,
@@ -1519,6 +1535,10 @@ impl Actor {
         }
         // Borrow facts before apply can release an Active. Only a validated
         // nonterminal, token-free committed delta can train the estimator.
+        let contended_max = self
+            .prefill_budgeter
+            .as_ref()
+            .map_or(0, |budgeter| budgeter.status().contended_max_tokens);
         let rows = if self.prefill_budgeter.is_some()
             && context.prefill
             && context.contended
@@ -1537,7 +1557,9 @@ impl Actor {
             match &batch.boundary {
                 CursorBoundary::Yield { position, .. } if *position < context.prefill_target => {
                     position.checked_sub(context.position).filter(|rows| {
-                        *rows > 0 && *rows <= context.input_budget.unwrap_or(0) && *rows <= 1024
+                        *rows > 0
+                            && *rows <= context.input_budget.unwrap_or(0)
+                            && *rows <= contended_max
                     })
                 }
                 _ => None,

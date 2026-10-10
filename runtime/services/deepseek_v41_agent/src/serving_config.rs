@@ -29,7 +29,12 @@ impl CursorModeConfig {
             Some(_) => return Err("MIRAGE_CURSOR_JOINT_ROWS must be 0 or 2..8".into()),
         };
         match get("MIRAGE_CURSOR_BACKEND").as_deref() {
-            None | Some("") | Some("0") if joint_rows == 0 => return Ok(Self::Serial),
+            None | Some("") | Some("0") if joint_rows == 0 => {
+                if get("MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM").is_some() {
+                    return Err("MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM requires resident adaptive mode".into());
+                }
+                return Ok(Self::Serial);
+            }
             None | Some("") | Some("0") => {
                 return Err("MIRAGE_CURSOR_JOINT_ROWS requires MIRAGE_CURSOR_BACKEND=1".into());
             }
@@ -89,6 +94,15 @@ impl CursorModeConfig {
                     return Err("MIRAGE_CURSOR_PREFILL_SCHEDULING must be fixed or adaptive".into());
                 }
             },
+            prefill_contended_quantum: get("MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM")
+                .map(|value| {
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0 && value.bytes().all(|b| b.is_ascii_digit()))
+                        .ok_or_else(|| "MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM must be a positive integer".to_string())
+                })
+                .transpose()?,
             max_prompt_bytes: positive("MIRAGE_CURSOR_PROMPT_BYTES", 64 << 20)?,
             queue_timeout: seconds("MIRAGE_CURSOR_QUEUE_S", 900)?,
             request_timeout: seconds("MIRAGE_CURSOR_REQUEST_S", 7200)?,
@@ -103,6 +117,7 @@ impl CursorModeConfig {
         if resident.quantum > crate::cursor_protocol::MAX_ADVANCE_TOKENS {
             return Err("MIRAGE_CURSOR_QUANTUM exceeds 32768".into());
         }
+        resident.validate_prefill_policy()?;
         if resident.request_timeout < resident.queue_timeout {
             return Err("MIRAGE_CURSOR_REQUEST_S must be at least MIRAGE_CURSOR_QUEUE_S".into());
         }
@@ -130,6 +145,7 @@ impl CursorModeConfig {
                 let caps = cursor.capabilities();
                 resident.resolve_active_limit(caps.max_active)?;
                 resident.validate_joint_limit(caps)?;
+                resident.validate_prefill_policy()?;
                 if caps.info.slots.is_empty()
                     || caps.info.slots.iter().any(|capacity| {
                         *capacity < RESIDENT_MIN_POSITIONS || *capacity != caps.info.slots[0]
@@ -152,6 +168,53 @@ impl CursorModeConfig {
 #[cfg(test)]
 mod joint_tests {
     use super::*;
+    #[test]
+    fn contended_quantum_requires_valid_adaptive_configuration() {
+        for value in [None, Some("1"), Some("8192"), Some("32768")] {
+            let mode = CursorModeConfig::parse(|name| match name {
+                "MIRAGE_CURSOR_BACKEND" => Some("1".into()),
+                "MIRAGE_CURSOR_PREFILL_SCHEDULING" => Some("adaptive".into()),
+                "MIRAGE_CURSOR_QUANTUM" => Some("32768".into()),
+                "MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM" => value.map(str::to_string),
+                _ => None,
+            })
+            .unwrap();
+            let CursorModeConfig::Resident { resident, .. } = mode else {
+                panic!("resident")
+            };
+            assert_eq!(
+                resident.prefill_contended_quantum,
+                value.map(|v| v.parse().unwrap())
+            );
+        }
+        for value in [
+            "0", "32769", "-1", "1.0", "true", "", " 1", "1 ", "+1",
+            "999999999999999999999999999999",
+        ] {
+            assert!(
+                CursorModeConfig::parse(|name| match name {
+                    "MIRAGE_CURSOR_BACKEND" => Some("1".into()),
+                    "MIRAGE_CURSOR_PREFILL_SCHEDULING" => Some("adaptive".into()),
+                    "MIRAGE_CURSOR_QUANTUM" => Some("32768".into()),
+                    "MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM" => Some(value.into()),
+                    _ => None,
+                })
+                .is_err(),
+                "accepted {value:?}"
+            );
+        }
+        for backend in ["0", "1"] {
+            assert!(
+                CursorModeConfig::parse(|name| match name {
+                    "MIRAGE_CURSOR_BACKEND" => Some(backend.into()),
+                    "MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM" => Some("1".into()),
+                    _ => None,
+                })
+                .is_err()
+            );
+        }
+        assert_eq!(ResidentConfig::default().prefill_contended_quantum, None);
+    }
     #[test]
     fn joint_rows_defaults_and_admission_mismatches() {
         for value in ["0", "2", "3", "4", "5", "6", "7", "8"] {

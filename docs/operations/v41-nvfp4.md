@@ -593,6 +593,19 @@ speculation/lookahead/overlap/joint rows are explicitly zero; checkpoints are
 8 main/4 auxiliary. Frontend admission uses the configured active count,
 quantum4096 and fixed duty50, with explicit finite cursor timeouts.
 
+Diagnostic generations may select existing adaptive scheduling and optionally
+add `scheduling.contended_quantum`: a strict integer (not boolean), positive and
+no greater than `scheduling.quantum`, valid only with `prefill_mode=adaptive`.
+For example, quantum32768/contended8192 selects32768 for idle prefill and8192
+when decode is ready or admission is pending. The launcher emits
+`MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM` only when supplied and verifies its
+exact `resident.adaptive_prefill.fixed_contended_tokens` health readback. Omission
+keeps the existing adaptive estimator and accepts the old health shape. Candidate
+manifests retain their exact scheduling schema and reject this optional field;
+`prepare.SCHEDULING` is unchanged. This diagnostic control is an input-token
+budget, not exchange preemption or a wall-clock latency guarantee; repeated
+smaller exchanges can increase expert loading work.
+
 The controller continues after the start CLI returns. Increasing authenticated
 host-local leases expire after30 seconds and terminally close execution
 authority. Replay, wrong generation/boot, out-of-order and post-expiry renewal

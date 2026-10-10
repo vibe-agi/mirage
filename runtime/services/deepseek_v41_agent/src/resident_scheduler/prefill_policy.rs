@@ -15,7 +15,10 @@ pub struct AdaptivePrefillStatus {
     pub min_tokens: usize,
     pub bulk_max_tokens: usize,
     pub contended_max_tokens: usize,
+    /// Estimator target; inactive when fixed_contended_tokens is set.
     pub target_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_contended_tokens: Option<usize>,
 }
 
 pub(super) struct PrefillBudgeter {
@@ -23,17 +26,23 @@ pub(super) struct PrefillBudgeter {
     cost_ns: u128,
 }
 impl PrefillBudgeter {
-    pub(super) fn new(quantum: usize) -> Result<Self, String> {
+    pub(super) fn new(quantum: usize, fixed_contended_tokens: Option<usize>) -> Result<Self, String> {
         if quantum == 0 {
             return Err("adaptive prefill quantum must be positive".into());
+        }
+        if fixed_contended_tokens.is_some_and(|tokens| tokens == 0 || tokens > quantum) {
+            return Err(
+                "contended prefill quantum must be positive and no greater than quantum".into(),
+            );
         }
         let bulk = quantum;
         Ok(Self {
             bounds: AdaptivePrefillStatus {
-                min_tokens: bulk.min(256),
+                min_tokens: fixed_contended_tokens.unwrap_or(bulk.min(256)),
                 bulk_max_tokens: bulk,
-                contended_max_tokens: bulk.min(1024),
+                contended_max_tokens: fixed_contended_tokens.unwrap_or(bulk.min(1024)),
                 target_ms: 1500,
+                fixed_contended_tokens,
             },
             cost_ns: 3_000_000,
         })
@@ -44,6 +53,9 @@ impl PrefillBudgeter {
     pub(super) fn budget(&self, contended: bool) -> usize {
         if !contended {
             return self.bounds.bulk_max_tokens;
+        }
+        if let Some(tokens) = self.bounds.fixed_contended_tokens {
+            return tokens;
         }
         if self.bounds.bulk_max_tokens < 256 {
             return self.bounds.bulk_max_tokens;

@@ -1058,6 +1058,7 @@ def test_generation_diagnostic_prefill_policy_and_runtime_controls_cpu_fake(
     assert frontend['MIRAGE_CURSOR_PREFILL_SCHEDULING']==policy['prefill_mode']
     assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT']==str(policy['duty_percent'])
     assert frontend['MIRAGE_CURSOR_QUANTUM']==str(policy['quantum'])
+    assert 'MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM' not in frontend
     health={'status':'ok','model':'deepseek-v4.1-flash','provenance':manifest['target'],
         'resident':{'slot_count':4,'active_limit':4,'capacity':1048576,'quantum':policy['quantum'],
                     'prefill_duty_percent':policy['duty_percent'],'prefill_scheduling':policy['prefill_mode']}}
@@ -1173,6 +1174,56 @@ def test_generation_diagnostic_prefill_quantum_runtime_and_health_cpu_fake(
         # Candidate health keeps its existing numeric-equality compatibility.
         health['resident']['quantum']=4096.0
         deploy._check_health(health,manifest)
+
+
+@pytest.mark.parametrize('purpose,mode,quantum,contended,accepted',[
+    ('diagnostic','adaptive',32768,8192,True),
+    ('diagnostic','adaptive',32768,32768,True),
+    ('diagnostic','adaptive',1,1,True),
+    ('diagnostic','adaptive',32768,0,False),
+    ('diagnostic','adaptive',32768,-1,False),
+    ('diagnostic','adaptive',32768,32769,False),
+    ('diagnostic','adaptive',4096,8192,False),
+    ('diagnostic','adaptive',32768,True,False),
+    ('diagnostic','adaptive',32768,False,False),
+    ('diagnostic','adaptive',32768,8192.0,False),
+    ('diagnostic','adaptive',32768,'8192',False),
+    ('diagnostic','adaptive',32768,None,False),
+    ('diagnostic','fixed',32768,8192,False),
+    ('candidate','fixed',4096,1,False),
+    ('candidate','adaptive',32768,8192,False),
+])
+def test_generation_contended_quantum_policy_runtime_and_health_cpu_fake(
+        tmp_path,monkeypatch,purpose,mode,quantum,contended,accepted):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,_=_generation_fixture(tmp_path,monkeypatch)
+    manifest['purpose']=purpose
+    if purpose=='diagnostic': manifest['bounds']['qualification_seconds']=None
+    manifest['scheduling']={**manifest['scheduling'],'prefill_mode':mode,
+                            'quantum':quantum,'contended_quantum':contended}
+    manifest['generation_sha256']=deploy.digest({k:v for k,v in manifest.items() if k!='generation_sha256'})
+    if not accepted:
+        with pytest.raises(deploy.DeployError): deploy._shape(manifest)
+        return
+    deploy._shape(manifest)
+    _,native,frontend=deploy.runtime_commands(manifest,manifest['hosts'][0],Path('/owned'))
+    assert frontend['MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM']==str(contended)
+    assert 'MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM' not in native
+    health={'status':'ok','model':'deepseek-v4.1-flash','provenance':manifest['target'],
+        'resident':{'slot_count':4,'active_limit':4,'capacity':1048576,'quantum':quantum,
+                    'prefill_duty_percent':50,'prefill_scheduling':'adaptive',
+                    'adaptive_prefill':{'fixed_contended_tokens':contended,
+                        'min_tokens':contended,'contended_max_tokens':contended,
+                        'bulk_max_tokens':quantum,'target_ms':1500}}}
+    deploy._check_health(health,manifest)
+    for wrong in (contended+1,float(contended),str(contended),None,True):
+        health['resident']['adaptive_prefill']['fixed_contended_tokens']=wrong
+        with pytest.raises(deploy.DeployError,match='health contended quantum differs'):
+            deploy._check_health(health,manifest)
+    for missing in ({},None):
+        health['resident']['adaptive_prefill']=missing
+        with pytest.raises(deploy.DeployError,match='health contended quantum differs'):
+            deploy._check_health(health,manifest)
 
 
 def test_generation_validate_separate_memory_and_actual_artifacts_cpu_fake(tmp_path,monkeypatch):

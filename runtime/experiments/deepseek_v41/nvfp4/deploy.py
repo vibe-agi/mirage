@@ -315,6 +315,8 @@ def runtime_commands(manifest, host, state):
         'MIRAGE_CURSOR_SHUTDOWN_S':'5','MIRAGE_CURSOR_QUEUE_S':'5',
         'MIRAGE_CURSOR_REQUEST_S':str(int(manifest['bounds']['request_seconds'])),
         'MIRAGE_CURSOR_CANCEL_S':str(int(manifest['bounds']['request_seconds'])+1)}
+    if manifest.get('purpose') == 'diagnostic' and 'contended_quantum' in manifest['scheduling']:
+        frontend['MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM'] = str(manifest['scheduling']['contended_quantum'])
     return argv,env,frontend
 
 
@@ -341,7 +343,8 @@ def _shape(manifest):
     diagnostic = manifest['purpose'] == 'diagnostic'
     scheduling = manifest['scheduling']
     if diagnostic:
-        require(type(scheduling) is dict and set(scheduling) == set(prepare.SCHEDULING) and
+        require(type(scheduling) is dict and
+                set(prepare.SCHEDULING) <= set(scheduling) <= set(prepare.SCHEDULING) | {'contended_quantum'} and
                 scheduling['prefill_mode'] in ('fixed','adaptive') and
                 type(scheduling['duty_percent']) is int and 1 <= scheduling['duty_percent'] <= 100 and
                 type(scheduling['prefill_overlap']) is bool and
@@ -351,6 +354,11 @@ def _shape(manifest):
                 all(type(scheduling[k]) is type(v) and scheduling[k] == v
                     for k,v in prepare.SCHEDULING.items() if k not in ('prefill_mode','duty_percent','prefill_overlap','joint_decode','quantum')),
                 'generation scheduling differs')
+        if 'contended_quantum' in scheduling:
+            require(scheduling['prefill_mode'] == 'adaptive' and
+                    type(scheduling['contended_quantum']) is int and
+                    1 <= scheduling['contended_quantum'] <= scheduling['quantum'],
+                    'generation contended quantum differs')
     else:
         require(scheduling == prepare.SCHEDULING, 'generation scheduling differs')
     require(set(manifest['bounds']) == {'activation_seconds','ready_seconds','request_seconds','qualification_seconds'},
@@ -1023,6 +1031,12 @@ def _check_health(health, manifest):
             resident.get('prefill_duty_percent') == manifest['scheduling']['duty_percent'] and
             resident.get('prefill_scheduling') == manifest['scheduling']['prefill_mode'],
             'health allocation/scheduling differs')
+    if diagnostic and 'contended_quantum' in manifest['scheduling']:
+        adaptive = resident.get('adaptive_prefill')
+        require(type(adaptive) is dict and
+                type(adaptive.get('fixed_contended_tokens')) is int and
+                adaptive['fixed_contended_tokens'] == manifest['scheduling']['contended_quantum'],
+                'health contended quantum differs')
     if manifest.get('purpose') == 'diagnostic' and manifest['scheduling']['joint_decode'] != 0:
         joint = resident.get('joint')
         require(type(joint) is dict and type(joint.get('effective_limit')) is int and

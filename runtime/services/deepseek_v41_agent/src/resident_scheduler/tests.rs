@@ -1221,6 +1221,26 @@ async fn resident_requires_cursor_and_valid_bounds() {
             ..ResidentConfig::default()
         },
         ResidentConfig {
+            prefill_contended_quantum: Some(1),
+            ..ResidentConfig::default()
+        },
+        ResidentConfig {
+            prefill_scheduling: PrefillScheduling::Adaptive,
+            prefill_contended_quantum: Some(0),
+            ..ResidentConfig::default()
+        },
+        ResidentConfig {
+            prefill_scheduling: PrefillScheduling::Adaptive,
+            prefill_contended_quantum: Some(257),
+            ..ResidentConfig::default()
+        },
+        ResidentConfig {
+            prefill_scheduling: PrefillScheduling::Adaptive,
+            quantum: 32769,
+            prefill_contended_quantum: Some(32769),
+            ..ResidentConfig::default()
+        },
+        ResidentConfig {
             prefill_duty_percent: 0,
             ..ResidentConfig::default()
         },
@@ -1247,6 +1267,13 @@ async fn resident_requires_cursor_and_valid_bounds() {
     ] {
         assert!(config.validate(h.backend.as_ref()).is_err());
     }
+    let adaptive = ResidentConfig {
+        quantum: 32768,
+        prefill_scheduling: PrefillScheduling::Adaptive,
+        prefill_contended_quantum: Some(8192),
+        ..ResidentConfig::default()
+    };
+    assert!(adaptive.validate(h.backend.as_ref()).is_ok());
     let status = engine.resident_status().unwrap();
     assert_eq!(status.admission_capacity, 20);
     assert_eq!(status.slot_count, 4);

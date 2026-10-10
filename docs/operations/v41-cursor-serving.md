@@ -28,6 +28,7 @@ An explicitly empty namespace is invalid. Omitted settings use these defaults.
 | `MIRAGE_CURSOR_NAMESPACE` | `default` | Server-controlled 1..128 UTF-8 bytes |
 | `MIRAGE_CURSOR_QUANTUM` | 256 | Fixed input budget or adaptive upper bound, at most negotiated 32768 |
 | `MIRAGE_CURSOR_PREFILL_SCHEDULING` | `fixed` | Exact `fixed` or `adaptive`; resident opt-in adaptive budgeting |
+| `MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM` | unset | Optional positive integer <= quantum, valid only in resident adaptive mode; exact contended input budget |
 | `MIRAGE_CURSOR_PREFILL_DUTY_PERCENT` | 100 | Operator-set prefill duty, integer 1..100 |
 | `MIRAGE_CURSOR_PROMPT_BYTES` | 67108864 | Aggregate admitted prompt backing bytes |
 | `MIRAGE_CURSOR_READY_S` | 300 | Transport handshake timeout |
@@ -68,7 +69,7 @@ Only exact `fixed` and `adaptive` are accepted: empty, whitespace, case variants
 and unknown values fail resident startup. Serial mode ignores this setting.
 Fixed remains the default, with quantum 256 and duty 100 unchanged.
 
-Adaptive uses bulk advances of at most `min(quantum, 4096)` when no scalar work
+Adaptive uses bulk advances of at most the configured `quantum` when no scalar work
 or pending arrivals exist. Accepted decode-ready requests and cached-first
 probes count as scalar demand; pending arrivals also request smaller advances.
 Contended advances use a 1500 ms target and a conservative elapsed-time per
@@ -78,6 +79,16 @@ multiples of 256, with minimum `min(quantum, 256)` and maximum
 cached-first probes always receive budget 1. Only validated, prepared,
 nonterminal, token-free contended prefill deltas train the estimate; bulk,
 preparation, final, cancellation, replay decreases and invalid replies do not.
+
+An explicit `MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM` replaces the estimator's
+selected budget with that positive integer, bounded by the configured quantum.
+For example, quantum32768 and contended quantum8192 retain large idle exchanges
+while bounding each exchange issued with ready scalar/joint decode or pending
+admissions to8192 input tokens. Short prompts may consume fewer tokens. Validated
+observations retain their bounds and overflow checks but cannot lower this explicit
+budget; the1500ms estimator target is inactive. Unset preserves the existing
+estimator. Fixed and serial mode reject the override. This changes no native
+allocation and cannot preempt an exchange already in flight.
 
 In adaptive mode duty is a reservation for runnable scalar work. With only
 prefill runnable, the scheduler bypasses the gap without accumulating debt;
@@ -334,7 +345,11 @@ effective `active_limit`, active/queued/cancelling counts, admission and
 retained-prompt limits, quantum,
 `prefill_duty_percent`, `prefill_scheduling`, deadlines and mailbox limits.
 `adaptive_prefill` is null in fixed mode; adaptive mode reports effective
-`min_tokens`, `bulk_max_tokens`, `contended_max_tokens` and `target_ms`. `output_window_policy=reserve_full_budget` and
+`min_tokens`, `bulk_max_tokens`, `contended_max_tokens` and `target_ms`.
+When supplied, `fixed_contended_tokens` reports the explicit override and both
+contended minimum and maximum equal it; `target_ms` then describes the inactive
+estimator, not a latency bound. The new field is omitted when unset, preserving
+the old health shape. `output_window_policy=reserve_full_budget` and
 `side_window=null` describe resident admission. `resident=null` and
 `output_window_policy=legacy` describe serial. These report configuration and
 current bookkeeping; they are not measured capacity or throughput qualification.
