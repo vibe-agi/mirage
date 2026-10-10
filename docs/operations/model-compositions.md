@@ -57,6 +57,20 @@ admission reopens and rehashes the actual files. A locally created lock is an
 adoption/reproducibility record, not publisher authentication. Keep independent
 origin evidence for the source and patch.
 
+After locking, run the selected local acquisition check against **that same
+complete existing directory**. For the checked-in recipes the revision below
+is exact; use the selected lock's `recipe.base.revision` for another base. In
+selected mode this command does not fetch missing files: it rechecks source
+bytes against the lock and writes exact `source_receipt_bytes(lock.source)` to
+`/path/to/complete-base/acquisition.json`. Retain those file bytes unchanged
+for the pair release's `common.source` descriptor.
+
+```sh
+python3 -m runtime.experiments.deepseek_v41.nvfp4.acquire \
+  --revision 3431dde3247c13b5957f682b1e3c6fcae2566079 \
+  --output /path/to/complete-base --composition-lock /path/to/selected-lock.json
+```
+
 ## Build the source-only intermediate and publish the selection
 
 Pass the **same lock** at each public boundary. Source planning and admission
@@ -66,6 +80,21 @@ must first be prepared as described in [the NVFP4 build guide](v41-nvfp4.md).
 `/path/to/base-pair` denotes a directory containing complete `rank0` and
 `rank1` native stages. The source-only intermediate must not be skipped merely
 because a patch is available.
+
+The existing literal generator also receives the selected lock's source. Its
+`--evidence` path is the separately prepared public literal fixture evidence
+described in the [NVFP4 build guide](v41-nvfp4.md); `generate` uses CUDA and
+emits the full RoPE bytes plus a receipt. The fixed layout extraction itself
+does not require the lock:
+
+```sh
+python3 -m runtime.experiments.deepseek_v41.nvfp4.literals layout \
+  --output /path/to/kernel-layout.json
+python3 -m runtime.experiments.deepseek_v41.nvfp4.literals generate \
+  --source /path/to/complete-base --evidence /path/to/public-literal-evidence \
+  --output /path/to/full-rope-p1048576.bin \
+  --composition-lock /path/to/selected-lock.json
+```
 
 ```sh
 python3 -m runtime.experiments.deepseek_v41.nvfp4.stage plan \
@@ -122,10 +151,46 @@ with the lock. Base-only output has no overlay manifest, provenance or
 verification document; both outputs include the portable composition lock and
 rank receipts. Pair build mode uses schema-2 composition inputs, requires
 `common.composition` and an explicit `common.overlay` (`null` for base-only),
-and verifies both rank outputs and package bytes. Its exact JSON config and
-host-specific artifact inventories are described in the linked build guide;
-substitute the freshly published rank roots and new inventories. Do not reuse a
-prior composition's package or release identity.
+and verifies both rank outputs and package bytes. The composition **pair input
+config** has exactly these seven top-level keys: `schema_version: 2`,
+`mode: "pair"`, `hosts`, `packages`, `common`, `comparison`, and `target_inputs`.
+`common` has exactly five keys: `source`, `layout`, `overlay`, `tokenizer`, and
+`composition`. Every non-null file descriptor is exactly
+`{"path":"/absolute/regular-file","bytes":INTEGER,"sha256":"64-lowercase-hex"}`;
+the pair builder reopens the actual file and checks both size and raw SHA-256.
+
+| Config field | Selected composition value |
+| --- | --- |
+| `hosts` | Ordered rank 0 then rank 1, distinct `host_id`; each has exactly `host_id`, `rank`, `local_receipt` descriptor and `artifact_bundle: {root, inventory}`. Use independently verified local-build receipts and bundle inventories from the [public build guide](v41-nvfp4.md#public-offline-local-build-and-ordered-pair-release). |
+| `packages` | Ordered rank 0 then rank 1; each has exactly `rank`, `root`, `inventory`, `build_id`, `package_sha256`. `root` is the newly published `rankN/model` directory, `inventory` describes its complete file tree, `build_id` is that source/expert producer's build identity, and `package_sha256` is the actual `model/model.index.json` **file-byte** SHA. Both ranks must belong to one paired publication. |
+| `common.source` | Descriptor of the selected acquire command's exact `/path/to/complete-base/acquisition.json` bytes. It must equal the producer's generated source receipt byte hash; a semantically equal reserialization fails. The legacy `source-verification.json` is wrong for this mode. |
+| `common.layout`, `common.tokenizer` | Descriptors of the published rank's kernel layout and the locked tokenizer file, respectively. |
+| `common.composition` | Descriptor of the complete portable `composition-lock.json` file, such as `/path/to/new-published-pair/composition-lock.json`; its contents must match both rank locks and receipts. |
+| `common.overlay` | **Required** JSON `null` for base-only, otherwise the full selected patch file descriptor matching the replacement lock. Omission, an empty string, or a fake overlay descriptor is invalid. |
+| `comparison` | Exactly `status` (`"pending"` or `"reviewed"`) and a descriptor under `evidence`; a new binary needs evidence for its exact bytes. |
+| `target_inputs` | Required JSON `null` until both finalized native model indices and activations are ready. Then exactly `target` (the pinned 16-field schema-1 base target descriptor), `model_indices` (two ordered actual file descriptors) and `activations` (two ordered actual file descriptors). |
+
+Build the pair only after filling those fields with actual measured paths,
+integer byte counts and hashes:
+
+```sh
+python3 -m runtime.experiments.deepseek_v41.nvfp4.build \
+  --config /path/to/composition-pair-config.json \
+  --output /path/to/new-composition-release
+```
+
+With `target_inputs: null`, the candidate release contains `release.json` and
+`target-contract.json`; it has no final target and cannot start a generation.
+With finalized inputs, the builder checks their actual model-index/activation
+bytes and derives a **20-field schema-3** `target.json`: the existing 16-field
+schema-1 target, `release_build_id`, `architecture_profile`,
+`composition_sha256`, and normalized `source_layout_sha256`. The source/base
+identity, served API name and required nullable overlay must agree with the
+lock; the release build ID is distinct from the reusable binary build ID.
+The historical guide's schema-1 pair input, `source-verification.json`,
+mandatory overlay and schema-2 target describe the **legacy** path only.
+Its local-build receipt, host bundle and full-tree inventory rules still apply
+here. Do not reuse a prior composition's package or release identity.
 
 ## Serving and limits
 
