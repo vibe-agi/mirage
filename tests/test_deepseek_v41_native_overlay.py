@@ -550,3 +550,14 @@ def test_zero_padding_aligned_views_and_end_of_pack(tmp_path, rank, aligned_embe
     corrupt_manifest = overlay._make_overlay_manifest(stages, patch_path, closure)
     with pytest.raises(MirageError, match='base padding is nonzero'):
         overlay._inspect_native_overlay(stages[rank], patch_path, corrupt_manifest, rank, closure)
+
+
+def test_legacy_public_api_retains_pinned_identity(inputs,monkeypatch):
+    stages,patch,closure,*_=inputs
+    monkeypatch.setattr(overlay,'_PRODUCTION',closure)
+    manifest=overlay.make_overlay_manifest(stages,patch)
+    assert manifest['patch']['filename']==overlay.PATCH_NAME
+    assert manifest['patch']['repository']==overlay.OVERLAY_MODEL
+    assert manifest['patch']['revision']==overlay.OVERLAY_REVISION
+    assert manifest==inputs[3]
+    assert inputs[4][0].source_contract.composition is None

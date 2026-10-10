@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 import shutil
 import struct
@@ -22,6 +23,7 @@ from pathlib import Path
 
 from mirage.adapters.deepseek_v41_nvfp4 import MODEL_ID as NVFP4_MODEL, REVISION as NVFP4_REVISION
 from mirage.adapters.deepseek_v41_resident import DeepseekV41ResidentCompiler
+from mirage.model_composition import ARCHITECTURE_PROFILE, CompositionLock
 from mirage.errors import MirageError
 from mirage.inspection import DTypeSummary, ModelInspection, TensorCategorySummary, TensorRecord
 from mirage.io_reader import BufferedPreadReader, LocalFileIdentity
@@ -47,6 +49,7 @@ class _SourceContract:
     model_id: str
     revision: str
     nvfp4: bool = False
+    composition: CompositionLock | None = None
 
 
 _LEGACY_SOURCE = _SourceContract(BASE_MODEL, BASE_REVISION)
@@ -179,7 +182,7 @@ def _validate_header(header, prefix, total, closure):
     _require(prefix + cursor == total, "payload is truncated or has trailing bytes")
 
 
-def _patch_inventory(patch, closure):
+def _patch_inventory(patch, closure, *, composition=None):
     pin = _pin(patch, closure.patch_sha256)
     with closing(BufferedPreadReader(patch)) as reader:
         _require(reader.identity == pin.file, 'patch FD identity differs from hash pin')
@@ -220,7 +223,13 @@ def _patch_inventory(patch, closure):
                             "rank_sha256": [item.hexdigest() for item in halves]})
         reader.verify_unchanged()
     _check_pins((pin,))
-    return {"repository": OVERLAY_MODEL, "revision": OVERLAY_REVISION, "filename": PATCH_NAME,
+    if composition is not None:
+        locked = composition.replacement
+        _require(locked.header_sha256 == hashlib.sha256(raw).hexdigest() and
+                 [t.to_dict() for t in locked.tensors] == [{k: row[k] for k in ("name", "dtype", "shape", "offset", "length")} for row in tensors],
+                 "locked replacement inventory differs")
+    selected = composition.recipe.overlay if composition is not None else None
+    return {"repository": selected.model_id if selected else OVERLAY_MODEL, "revision": selected.revision if selected else OVERLAY_REVISION, "filename": selected.filename if selected else PATCH_NAME,
             "bytes": pin.file.size, "sha256": pin.sha256, "prefix_bytes": prefix,
             "header_sha256": hashlib.sha256(raw).hexdigest(), "tensors": tensors}, pin
 
@@ -281,11 +290,11 @@ def _base_metadata(stage, rank, closure, *, source_contract=_LEGACY_SOURCE):
         _require(expert[key] == identity[key], "base Expert identity differs")
     verify_model_package(package, payload_hashes=False)
     if source_contract.nvfp4:
-        documents.update(_nvfp4_base_provenance(stage, rank, documents))
+        documents.update(_nvfp4_base_provenance(stage, rank, documents, composition=source_contract.composition))
     return documents
 
 
-def _nvfp4_base_provenance(stage, rank, documents):
+def _nvfp4_base_provenance(stage, rank, documents, *, composition=None):
     """Explicit NVIDIA source/ABI extension, independent of legacy admission."""
     from mirage.adapters import deepseek_v41_nvfp4 as source
     from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout, KERNEL_ID, QUANTIZATION_ID
@@ -294,11 +303,22 @@ def _nvfp4_base_provenance(stage, rank, documents):
         "hf_quant_config.json": "332cc3241d36aa7b1facb166638237a2e0a8075b92c5f60d4578cf178c103947",
         "model.safetensors.index.json": source.ORIGINAL_INDEX_SHA256,
     }
+    selected = composition.source if composition is not None else None
+    if selected is not None:
+        if (stage / "composition-lock.json").exists():
+            _require(_json(stage / "composition-lock.json") == composition.to_dict(), "rank composition lock differs")
+        _require(_json(stage / "source-lock.json") == selected.to_dict(), "selected source lock differs")
+        pins = {f.path: f.sha256 for f in selected.files if f.path in pins}
+        _require(len(pins) == 3, "selected source metadata closure differs")
     for name, digest in pins.items():
         _pin(stage / name, digest)
     config, quant = _json(stage / "config.json"), _json(stage / "hf_quant_config.json")
-    _require(_canonical_sha256(config) == source.CONFIG_CANONICAL_SHA256 and
-             _canonical_sha256(quant) == source.QUANTIZATION_METADATA_SHA256,
+    if selected is not None:
+        source.validate_nvfp4_profile(config, quant)
+    config_sha = selected.config_sha256 if selected else source.CONFIG_CANONICAL_SHA256
+    quant_sha = selected.quantization_metadata_sha256 if selected else source.QUANTIZATION_METADATA_SHA256
+    _require(_canonical_sha256(config) == config_sha and
+             _canonical_sha256(quant) == quant_sha,
              "NVFP4 source metadata provenance differs")
     layout = load_nvfp4_kernel_layout(stage / "kernel-layout.json")
     provenance = _json(stage / "package-identity.json")
@@ -318,14 +338,27 @@ def _nvfp4_base_provenance(stage, rank, documents):
         "target_sm": "sm_121", "code_arch": "sm_121a",
         "tokenizer_sha256": identity["tokenizer_sha256"],
     }
+    if selected is not None:
+        source_layout = selected.normalized_layout_sha256
+        expected.update(model_id=selected.model_id, revision=selected.revision,
+            config_sha256=config_sha, quantization_metadata_sha256=quant_sha,
+            original_index_sha256=selected.audit.original_index_sha256,
+            normalized_index_sha256=selected.audit.normalized_index_sha256,
+            source_inventory_sha256=selected.audit.inspection_inventory_sha256,
+            source_layout_sha256=source_layout, tokenizer_sha256=selected.tokenizer_sha256,
+            source_lock_sha256=selected.source_sha256, source_authority="adopted-local-bytes",
+            authority_sha256=selected.source_sha256, gate_sha256=None)
+        _require(identity["tokenizer_sha256"] == selected.tokenizer_sha256, "composition tokenizer differs")
     _require(all(provenance.get(key) == value for key, value in expected.items()),
              "NVFP4 package provenance differs from pinned source/kernel")
-    if identity["model_id"] == source.MODEL_ID:
+    is_base = ((identity["model_id"], identity["revision"]) == (selected.model_id, selected.revision)
+               if selected else identity["model_id"] == source.MODEL_ID)
+    if is_base:
         _require(identity["source_layout_sha256"] == source_layout, "NVFP4 pinned source layout differs")
     root = documents["model/model.index.json"]
     expert = documents["model/" + root["experts"][0]["relative_path"]]
     _require(expert["kernel_id"] == KERNEL_ID and expert["quantization_id"] == QUANTIZATION_ID
-             and expert["config_sha256"] == source.CONFIG_CANONICAL_SHA256
+             and expert["config_sha256"] == config_sha
              and expert["arena_slot_bytes"] == layout.slot_bytes
              and expert["workspace"] == {"bytes_per_token": layout.scratch_bytes, "max_tokens": 1},
              "NVFP4 expert slot/scratch/kernel geometry differs")
@@ -333,7 +366,8 @@ def _nvfp4_base_provenance(stage, rank, documents):
              "NVFP4 runtime target/ABI differs")
     return {"config.json": config, "hf_quant_config.json": quant,
             "model.safetensors.index.json": None,
-            "kernel-layout.json": layout.raw, "package-identity.json": provenance}
+            "kernel-layout.json": layout.raw, "package-identity.json": provenance,
+            **({"source-lock.json": selected.to_dict()} if selected else {})}
 
 
 def _content_pins(stage, documents):
@@ -343,7 +377,7 @@ def _content_pins(stage, documents):
 
 def _make_overlay_manifest(rank_metadata, patch, closure, *, source_contract=_LEGACY_SOURCE):
     _require(set(rank_metadata) == {0, 1} and all(type(rank) is int for rank in rank_metadata), "requires both ranks")
-    inventory, _ = _patch_inventory(patch, closure)
+    inventory, _ = _patch_inventory(patch, closure, composition=source_contract.composition)
     ranks = []
     for rank in (0, 1):
         stage = rank_metadata[rank].absolute()
@@ -377,6 +411,23 @@ def _normalize_nvfp4_mounts(mounts, base_stage):
             path = Path(base_stage) / path
         row["source"] = str(path.resolve())
     return normalized
+
+
+def _validate_mounts(mount, documents):
+    expected_mounts = {}
+    root = documents['model/model.index.json']
+    for child in root['experts']:
+        expert = documents['model/' + child['relative_path']]
+        target = 'model/' + str(Path(child['relative_path']).parent / 'experts.pack')
+        expected_mounts[target] = (expert['pack_bytes'], expert['pack_sha256'])
+    for artifact in root.get('artifacts', []):
+        if artifact['role'] == 'random-access-store':
+            expected_mounts['model/' + artifact['relative_path']] = (artifact['bytes'], artifact['sha256'])
+    rows = mount.get('mounts', [])
+    _require(len(rows) == len(expected_mounts) and
+             {row['target']: (row['bytes'], row['sha256']) for row in rows} == expected_mounts and
+             all(isinstance(row['source'], str) and row['source'] for row in rows),
+             'local mount content closure differs')
 
 
 def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_binding=None, profile_root=None):
@@ -433,20 +484,7 @@ def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_
     binding = ModelLocalBindingReceipt.from_dict(_json(base_binding))
     _require(binding.content_verified and binding.model_index_sha256 == root_sha,
              'original binding is unverified or belongs to another root')
-    expected_mounts = {}
-    root = definition.base_metadata['model/model.index.json']
-    for child in root['experts']:
-        expert = definition.base_metadata['model/' + child['relative_path']]
-        target = 'model/' + str(Path(child['relative_path']).parent / 'experts.pack')
-        expected_mounts[target] = (expert['pack_bytes'], expert['pack_sha256'])
-    for artifact in root.get('artifacts', []):
-        if artifact['role'] == 'random-access-store':
-            expected_mounts['model/' + artifact['relative_path']] = (artifact['bytes'], artifact['sha256'])
-    rows = mount.get('mounts', [])
-    _require(len(rows) == len(expected_mounts) and
-             {row['target']: (row['bytes'], row['sha256']) for row in rows} == expected_mounts and
-             all(isinstance(row['source'], str) and row['source'] for row in rows),
-             'local mount content closure differs')
+    _validate_mounts(mount, definition.base_metadata)
     profiles = {}
     for pool in act['expert_pools']:
         if 'prewarm_profile' in pool:
@@ -464,6 +502,11 @@ def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_
                    contract=replace(definition.contract, transform_contract=transform))
 
 
+def _base_resident_shard(patch_filename):
+    # A selected safe filename may equal the historic internal source alias.
+    return "base-resident-1.pack" if patch_filename == "base-resident.pack" else "base-resident.pack"
+
+
 def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure, *, source_contract=_LEGACY_SOURCE):
     _require(type(tp_rank) is int and tp_rank in (0, 1), "rank must be 0 or 1")
     base_stage, patch = Path(base_stage).absolute(), Path(patch).absolute()
@@ -471,7 +514,7 @@ def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure, *, so
              all(set(row) == {'tp_rank', 'content', 'resident_pack_sha256'} for row in manifest.get('ranks', [])) and
              manifest.get('schema_version') == 1 and manifest.get('kind') == 'deepseek-v41-native-overlay-content' and
              [row.get('tp_rank') for row in manifest.get('ranks', [])] == [0, 1], "common manifest differs")
-    inventory, patch_pin = _patch_inventory(patch, closure)
+    inventory, patch_pin = _patch_inventory(patch, closure, composition=source_contract.composition)
     _require(inventory == manifest['patch'] and manifest['transform'] == {
         'id': 'tp2-rowwise-column-halves-v1', 'world_size': 2,
         'affected_tensors': sorted(closure.tensors())}, "patch/transform manifest differs")
@@ -497,7 +540,7 @@ def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure, *, so
     pins = tuple(_pin(base_stage / name, row['sha256']) for name, row in content.items()) + (pack_pin, patch_pin)
     digest = _canonical_sha256(manifest)
     plan = copy.deepcopy(documents['model/plan.json'])
-    plan['identity'].update(model_id=OVERLAY_MODEL, revision=f'{OVERLAY_REVISION}+native.{digest}',
+    plan['identity'].update(model_id=inventory['repository'], revision=f"{inventory['revision']}+native.{digest}",
                             source_layout_sha256=_canonical_sha256({'base_layout': manifest['base_identity']['source_layout_sha256'],
                                                                    'patch': inventory, 'transform': manifest['transform']}))
     validate_model_plan(plan)
@@ -507,11 +550,11 @@ def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure, *, so
         name = view['view_id'].removeprefix('resident.').removesuffix(f'.rank{tp_rank}')
         row = patch_tensors.get(name)
         if row:
-            record = TensorRecord(name, PATCH_NAME, row['offset'], row['length'], row['dtype'], tuple(row['shape']), 'other', None)
+            record = TensorRecord(name, inventory["filename"], row['offset'], row['length'], row['dtype'], tuple(row['shape']), 'other', None)
             transform, expected = f'tp2-rank{tp_rank}-columns', row['sha256']
             ranges.append((view['offset'], view['length'], row['rank_sha256'][tp_rank]))
         else:
-            record = TensorRecord(view['view_id'], 'base-resident.pack', view['offset'], view['length'],
+            record = TensorRecord(view['view_id'], _base_resident_shard(inventory['filename']), view['offset'], view['length'],
                                   _NATIVE_DTYPES[view['dtype']], tuple(view['shape']), 'other', None)
             transform, expected = 'identity', view['sha256']
         records.append(record)
@@ -527,7 +570,7 @@ def _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure, *, so
         _canonical_sha256([{'view_id': v['view_id'], 'sha256': v['sha256']} for v in resident['views']
                            if 'router' in v['view_id'] or '.gate.' in v['view_id']]),
         (TensorCategorySummary('other', len(records), total, dtypes),), {},
-        {'base-resident.pack': resident['pack_bytes'], PATCH_NAME: inventory['bytes']}, tuple(records), ())
+        {_base_resident_shard(inventory['filename']): resident['pack_bytes'], inventory['filename']: inventory['bytes']}, tuple(records), ())
     expert = documents['model/' + root['experts'][0]['relative_path']]
     contract = ResidentBuildContract('mirage.deepseek_v41.native_overlay.v1', expert['config_sha256'],
         {'manifest_sha256': digest, 'tp_rank': tp_rank, 'local_inputs': [p.to_dict() for p in pins],
@@ -543,16 +586,52 @@ def inspect_native_overlay(base_stage: Path, patch: Path, manifest: dict, tp_ran
                                 memory_budget=base_stage / 'memory-budget.json', mounts=base_stage / 'mounts.json')
 
 
-def make_nvfp4_overlay_manifest(rank_metadata: dict[int, Path], patch: Path) -> dict:
-    """Manifest for two complete, pinned NVIDIA native stages."""
-    return _make_overlay_manifest(rank_metadata, patch, _PRODUCTION, source_contract=_NVFP4_SOURCE)
+def _composition_source(composition):
+    if composition is None:
+        return _NVFP4_SOURCE
+    _require(composition.recipe.architecture_profile == ARCHITECTURE_PROFILE, "unsupported composition architecture profile")
+    _require(composition.recipe.base.model_id == composition.source.model_id and
+             composition.recipe.base.revision == composition.source.revision,
+             "recipe/source disagreement")
+    return _SourceContract(composition.source.model_id, composition.source.revision, True, composition)
 
 
-def _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, closure):
+def _composition_closure(composition, patch=None):
+    if composition is None:
+        return _PRODUCTION
+    selected, replacement = composition.recipe.overlay, composition.replacement
+    _require((selected is None) == (replacement is None), "recipe/replacement disagreement")
+    if replacement is None:
+        _require(patch is None, "base-only composition forbids patch")
+        return replace(_PRODUCTION, layers=(), changed_bytes=0)
+    _require(selected.kind == "tensor-replace" and replacement.transform == "tp2-rowwise-column-halves-v1" and
+             selected.filename == replacement.file.path and selected.sha256 == replacement.file.sha256,
+             "recipe/replacement disagreement")
+    if patch is not None:
+        _require(Path(patch).name == selected.filename, "selected patch filename differs")
+    names = [t.name for t in replacement.tensors]
+    matches = [re.fullmatch(r"layers\.(0|[1-9][0-9]*)\.attn\.wo_b\.(weight|scale)", n) for n in names]
+    _require(bool(names) and all(m is not None and int(m[1]) < 40 for m in matches), "unsupported replacement tensor")
+    layers = tuple(sorted({int(m[1]) for m in matches}))
+    closure = replace(_PRODUCTION, layers=layers, prefix_bytes=None, patch_bytes=replacement.file.bytes,
+                      patch_sha256=replacement.file.sha256,
+                      changed_bytes=sum(t.length // 2 for t in replacement.tensors))
+    expected = closure.tensors()
+    _require(names == sorted(expected) and all((t.dtype, t.shape) == expected[t.name] and
+             t.length == math.prod(t.shape) for t in replacement.tensors), "replacement tensor pair/dtype/shape differs")
+    return closure
+
+
+def make_nvfp4_overlay_manifest(rank_metadata: dict[int, Path], patch: Path, *, composition: CompositionLock | None = None) -> dict:
+    """Manifest for verified native stages and the selected replacement bytes."""
+    return _make_overlay_manifest(rank_metadata, patch, _composition_closure(composition, patch), source_contract=_composition_source(composition))
+
+
+def _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, closure, *, composition=None):
     if not (Path(base_stage) / "model/model.index.json").is_file():
         raise MirageError("NVFP4 overlay requires a complete native stage; Task 3 expert-only packages need a resident model/binding/activation publication first")
     definition = _inspect_native_overlay(base_stage, patch, manifest, tp_rank, closure,
-                                         source_contract=_NVFP4_SOURCE)
+                                         source_contract=_composition_source(composition))
     # Hash the actual mounted expert payload, including every scalar. A binding
     # receipt alone does not establish that an external pack remains unchanged.
     mounts = _normalize_nvfp4_mounts(_json(Path(base_stage) / "mounts.json"), definition.base_stage)
@@ -571,15 +650,15 @@ def _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, closure)
                                 mounts=Path(base_stage) / "mounts.json")
 
 
-def inspect_nvfp4_native_overlay(base_stage: Path, patch: Path, manifest: dict, tp_rank: int) -> OverlayDefinition:
-    """Admit only the pinned NVIDIA source and the original 52-operand patch."""
-    return _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, _PRODUCTION)
+def inspect_nvfp4_native_overlay(base_stage: Path, patch: Path, manifest: dict, tp_rank: int, *, composition: CompositionLock | None = None) -> OverlayDefinition:
+    """Admit a selected composition, or retain the legacy pinned source/patch."""
+    return _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, _composition_closure(composition, patch), composition=composition)
 
 
 def _preserve_nvfp4_provenance(definition, output):
     if not definition.source_contract.nvfp4:
         return
-    for name in _NVFP4_FILES:
+    for name in (*_NVFP4_FILES, *(("source-lock.json",) if definition.source_contract.composition else ())):
         source, destination = definition.base_stage / name, output / name
         if destination.exists():
             _require(_pin(destination).sha256 == _pin(source).sha256, "NVFP4 raw provenance changed")
@@ -688,8 +767,8 @@ def convert_native_overlay(definition: OverlayDefinition, output_stage: Path) ->
         _require(base_reader.identity == pinned[base_reader.path.absolute()] and
                  patch_reader.identity == pinned[patch_reader.path.absolute()],
                  'retained conversion FD identity differs')
-        (source / 'base-resident.pack').symlink_to(base_reader.path)
-        (source / PATCH_NAME).symlink_to(patch_reader.path)
+        (source / _base_resident_shard(definition.manifest['patch']['filename'])).symlink_to(base_reader.path)
+        (source / definition.manifest['patch']['filename']).symlink_to(patch_reader.path)
         compile_resident_package(output / 'model/plan.json', definition.inspection, source, output / 'model/resident',
             contract=definition.contract, recipes=definition.recipes, compile_recipe=compiler, checkpoint_recipes=8)
         base_reader.verify_unchanged()
@@ -759,7 +838,7 @@ def verify_native_overlay(base_stage: Path, output_stage: Path, definition: Over
             pin = _pin(_relative(output / 'model', artifact['relative_path']), artifact['sha256'])
             _require(pin.file.size == artifact['bytes'], 'Engram descriptor byte length differs')
     if definition.source_contract.nvfp4:
-        for name in _NVFP4_FILES:
+        for name in (*_NVFP4_FILES, *(("source-lock.json",) if definition.source_contract.composition else ())):
             _pin(output / name, _pin(definition.base_stage / name).sha256)
     complement = 0
     with closing(BufferedPreadReader(definition.base_stage / 'model/resident/resident.pack')) as base, \
@@ -796,3 +875,103 @@ def verify_native_overlay(base_stage: Path, output_stage: Path, definition: Over
                'model_executed': False, 'model_quality_verified': False}
     _write_json_atomic(output / 'overlay-verification.json', receipt)
     return receipt
+
+
+_COMPOSITION_FILES = ('source-lock.json', 'package-identity.json', 'config.json',
+    'hf_quant_config.json', 'model.safetensors.index.json', 'kernel-layout.json',
+    'model/model.index.json', 'binding.json', 'mounts.json', 'activation.json', 'memory-budget.json', 'nvfp4-profile.json')
+_OVERLAY_FILES = ('overlay-manifest.json', 'overlay-provenance.json', 'overlay-verification.json')
+
+
+def _composition_receipt_facts(stage, rank, composition):
+    """Verify actual package bytes and local binding before deriving portable joins."""
+    from mirage.model_binding import ModelLocalBindingReceipt, validate_model_binding
+    _require(type(rank) is int and rank in (0, 1), 'composition rank differs')
+    stage = Path(stage)
+    _require(_json(stage/'composition-lock.json') == composition.to_dict(), 'rank composition lock differs')
+    closure = _composition_closure(composition)
+    contract = _composition_source(composition)
+    replacement = None
+    if composition.replacement is not None:
+        manifest = _json(stage/'overlay-manifest.json')
+        selected = composition.recipe.overlay
+        inventory = manifest.get('patch',{})
+        locked = composition.replacement
+        _require({key:inventory.get(key) for key in ('repository','revision','filename','bytes','sha256','header_sha256')} == {
+            'repository':selected.model_id,'revision':selected.revision,'filename':selected.filename,
+            'bytes':locked.file.bytes,'sha256':locked.file.sha256,'header_sha256':locked.header_sha256},
+            'composition replacement identity differs')
+        _require([{k:r.get(k) for k in ('name','dtype','shape','offset','length')} for r in inventory.get('tensors',[])] ==
+                 [t.to_dict() for t in locked.tensors] and manifest.get('transform') == {
+                     'id':locked.transform,'world_size':2,'affected_tensors':sorted(closure.tensors())},
+                 'composition replacement inventory/transform differs')
+        base = manifest.get('base_identity',{})
+        _require(base.get('model_id') == composition.source.model_id and
+                 base.get('revision') == composition.source.revision and
+                 base.get('source_layout_sha256') == composition.source.normalized_layout_sha256 and
+                 base.get('tokenizer_sha256') == composition.source.tokenizer_sha256,
+                 'composition replacement base differs')
+        manifest_sha = _canonical_sha256(manifest)
+        contract = _SourceContract(selected.model_id, f'{selected.revision}+native.{manifest_sha}', True, composition)
+        identity = _json(stage/'model/model.index.json')['identity']
+        _require(identity['source_layout_sha256'] == _canonical_sha256({
+            'base_layout':base['source_layout_sha256'],'patch':inventory,'transform':manifest['transform']}),
+            'composition transformed layout differs')
+        provenance = _json(stage/'overlay-provenance.json')
+        verification = _json(stage/'overlay-verification.json')
+        _require(provenance.get('tp_rank') == rank and provenance.get('manifest_sha256') == manifest_sha and
+                 verification.get('tp_rank') == rank and verification.get('manifest_sha256') == manifest_sha,
+                 'composition replacement provenance differs')
+        resident = _json(stage/'model/resident/index.json')
+        views = {v['view_id']:v for v in resident['views']}
+        for tensor in inventory['tensors']:
+            view = views.get(f"resident.{tensor['name']}.rank{rank}")
+            _require(view is not None and view['sha256'] == tensor['rank_sha256'][rank] and
+                     view['sources'] == [{'name':tensor['name'],'shard':selected.filename,
+                         'offset':tensor['offset'],'length':tensor['length'],'sha256':tensor['sha256']}],
+                     'composition replacement rank bytes/source differ')
+        replacement = {'sha256':locked.file.sha256,'transform':locked.transform,'manifest_sha256':manifest_sha}
+    else:
+        _require(not any((stage/name).exists() for name in _OVERLAY_FILES), 'base-only composition has overlay documents')
+    documents = _base_metadata(stage,rank,closure,source_contract=contract)
+    mounts = _json(stage/'mounts.json')
+    _validate_mounts(mounts,documents)
+    root_sha = _pin(stage/'model/model.index.json').sha256
+    _require(mounts.get('model_index_sha256') == root_sha, 'composition mounts package differs')
+    if replacement is not None:
+        _require(verification.get('model_index_sha256') == root_sha and
+                 verification.get('pack_sha256') == resident['pack_sha256'] and
+                 verification.get('pack_bytes') == resident['pack_bytes'] and
+                 verification.get('changed_views') == len(locked.tensors) and
+                 verification.get('changed_bytes') == closure.changed_bytes and
+                 verification.get('complement_bytes') == resident['pack_bytes'] - closure.changed_bytes and
+                 verification.get('payload_verified') is True, 'composition replacement verification differs')
+    verify_model_package(stage/'model',payload_hashes=True)
+    validate_model_binding(stage/'model',ModelLocalBindingReceipt.from_dict(_json(stage/'binding.json')),
+                           expected_model_index_sha256=root_sha)
+    names = (*_COMPOSITION_FILES, *(_OVERLAY_FILES if replacement else ()))
+    files = {name:_pin(stage/name).sha256 for name in sorted(names)}
+    _require(_json(stage/'activation.json').get('model_index_sha256') == root_sha and
+             _json(stage/'memory-budget.json').get('model_index_sha256') == root_sha,
+             'composition activation/budget package differs')
+    return {'schema_version':1,'kind':'mirage.nvfp4-composition-receipt',
+        'composition_sha256':composition.composition_sha256,'source_lock_sha256':composition.source.source_sha256,
+        'tp_rank':rank,'model_index_sha256':root_sha,'files':files,'replacement':replacement}
+
+
+def write_nvfp4_composition_receipt(stage: Path, *, rank: int, composition: CompositionLock) -> dict:
+    """Publish a receipt only after actual payload/binding and selected-lock checks."""
+    facts = _composition_receipt_facts(stage,rank,composition)
+    _put(Path(stage)/'composition-receipt.json',facts)
+    return facts
+
+
+def verify_nvfp4_composition_receipt(stage: Path, *, rank: int, composition: CompositionLock | None = None) -> dict:
+    """Installable consumer API: rehash packages/binding and require the exact receipt."""
+    from mirage.model_composition import load_composition_lock
+    stage = Path(stage)
+    if composition is None:
+        composition = load_composition_lock(stage/'composition-lock.json')
+    expected = _composition_receipt_facts(stage,rank,composition)
+    _require(_json(stage/'composition-receipt.json') == expected, 'composition receipt differs')
+    return expected

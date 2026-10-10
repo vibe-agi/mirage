@@ -42,7 +42,7 @@ from .build_package import (
     _json, _sha, _sha_value, _source_operand_sha256, _validate_rank_plan,
     _validate_source,
 )
-from mirage.model_composition import Nvfp4SourceLock
+from mirage.model_composition import Nvfp4SourceLock, CompositionLock, write_composition_lock
 from mirage.adapters.deepseek_v41_nvfp4_source import (
     VerifiedNvfp4Source, load_locked_nvfp4_source, METADATA_WARNING,
     _identity, _observe, _check_files, _verify_scalar_operands,
@@ -567,12 +567,16 @@ def _validate_stage_provenance(stage, rank):
     return provenance,identities
 
 
-def _bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total_bytes: int) -> dict:
+def _bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total_bytes: int, composition: CompositionLock | None = None) -> dict:
     _rank(rank)
     stage = Path(stage).expanduser().resolve()
     _require(not (stage/'publication.json').exists(), 'refusing to overwrite an existing sealed stage')
     _require(type(resident_states) is int and 1 <= resident_states <= 8, 'resident states must be 1 through 8')
     provenance,identities = _validate_stage_provenance(stage,rank)
+    selected = {'composition':composition} if composition is not None else {}
+    if composition is not None:
+        from .prepare import _stage_documents
+        _stage_documents(stage,rank,composition=composition)
     root_sha = provenance['model_index_sha256']
     model = stage/'model'
     verify_model_package(model,payload_hashes=True)
@@ -595,16 +599,20 @@ def _bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total
         expert_block_count=runtime.expert_block_count,activation=activation,deployment={},
         resident_states=resident_states,mem_total_bytes=mem_total_bytes,layout=layout)
     generated = ('binding.json','activation.json','memory-budget.json','nvfp4-profile.json')
+    if composition is not None:
+        generated += ('composition-lock.json',)
     _require(not any((stage/name).exists() for name in generated), 'partial binding exists; use a new stage')
     try:
+        if composition is not None:
+            write_composition_lock(stage/'composition-lock.json',composition)
         binding = bind_model_package(model,stage/'binding.json',expected_model_index_sha256=root_sha)
         validate_model_binding(model,binding,expected_model_index_sha256=root_sha)
         _put(stage/'activation.json',derived['activation'])
         _put(stage/'memory-budget.json',derived['memory_budget'])
         profile = prepare_nvfp4_profile(stage,rank=rank,resident_states=resident_states,
-            mem_total_bytes=mem_total_bytes,layout=layout)
+            mem_total_bytes=mem_total_bytes,layout=layout,**selected)
         _put(stage/'nvfp4-profile.json',profile)
-        validate_nvfp4_profile(stage,profile,layout=layout)
+        validate_nvfp4_profile(stage,profile,layout=layout,**selected)
         validate_model_activation(parse_model_activation_manifest(profile['activation'],base=stage))
         _check_files(stage,identities)
         validate_model_binding(model,binding,expected_model_index_sha256=root_sha)
@@ -614,6 +622,8 @@ def _bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total
             'activation_sha256':profile['activation_sha256'],'memory_budget_sha256':profile['memory_budget_sha256'],
             'resident_states':resident_states,'positions':[POSITIONS]*resident_states,
             'mem_total_bytes':mem_total_bytes,'model_executed':False}
+        if composition is not None:
+            completion['composition_sha256'] = composition.composition_sha256
         for name in generated:
             with (stage/name).open('rb') as stream:
                 os.fsync(stream.fileno())
@@ -632,7 +642,7 @@ def _bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total
         raise
 
 
-def bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total_bytes: int) -> dict:
+def bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total_bytes: int, composition: CompositionLock | None = None) -> dict:
     stage = Path(stage).expanduser().resolve()
     _require(stage.is_dir(), 'bind requires an existing assembled stage')
     lock = stage/'.bind.lock'
@@ -642,7 +652,7 @@ def bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total_
         raise MirageError('stage bind is already in progress (exclusive .bind.lock)') from exc
     try:
         os.close(descriptor)
-        return _bind_nvfp4_stage(stage, rank=rank, resident_states=resident_states, mem_total_bytes=mem_total_bytes)
+        return _bind_nvfp4_stage(stage, rank=rank, resident_states=resident_states, mem_total_bytes=mem_total_bytes,composition=composition)
     finally:
         lock.unlink(missing_ok=True)
 
@@ -687,9 +697,15 @@ def _check_pair_facts(rank0: Path, rank1: Path) -> dict:
             'literal_provenance_sha256':provenances[0]['literal_provenance_sha256']}
 
 
-def validate_nvfp4_stage_pair(stage: Path) -> dict:
+def validate_nvfp4_stage_pair(stage: Path, *, composition: CompositionLock | None = None) -> dict:
     """Final local handoff check; both stages and real bindings are required."""
     stage = Path(stage).expanduser().resolve()
+    selected = {'composition':composition} if composition is not None else {}
+    if composition is not None:
+        for rank in (0,1):
+            _require(_json(stage/f'rank{rank}/composition-lock.json','composition') == composition.to_dict(), 'paired composition lock differs')
+    else:
+        _require(not any((stage/f'rank{rank}/composition-lock.json').exists() for rank in (0,1)), 'paired composition requires explicit selection')
     facts = _check_pair_facts(stage/'rank0',stage/'rank1')
     ranks = {}
     for rank in (0,1):
@@ -707,8 +723,10 @@ def validate_nvfp4_stage_pair(stage: Path) -> dict:
                  completion.get('mem_total_bytes') == profile.get('mem_total_bytes') and
                  completion.get('resident_states') == profile.get('resident_states') and
                  completion.get('positions') == profile.get('positions'), 'paired completion/profile joins differ')
+        if composition is not None:
+            _require(completion.get('composition_sha256') == composition.composition_sha256,'paired completion composition differs')
         layout = load_nvfp4_kernel_layout(target/'kernel-layout.json')
-        validate_nvfp4_profile(target,profile,layout=layout)
+        validate_nvfp4_profile(target,profile,layout=layout,**selected)
         validate_model_activation(parse_model_activation_manifest(profile['activation'],base=target))
         ranks[str(rank)] = completion
     _require(ranks['0']['resident_states'] == ranks['1']['resident_states'], 'paired allocated history counts differ')
@@ -728,18 +746,21 @@ def main():
     assemble.add_argument('--composition-lock',type=Path)
     assemble.add_argument('--rank',type=int,choices=(0,1),required=True)
     bind = commands.add_parser('bind')
+    bind.add_argument('--composition-lock',type=Path)
     bind.add_argument('--stage',type=Path,required=True)
     bind.add_argument('--rank',type=int,choices=(0,1),required=True)
     bind.add_argument('--resident-states',type=int,choices=range(1,9),required=True)
     bind.add_argument('--mem-total-bytes',type=int,required=True)
     pair = commands.add_parser('check-pair')
+    pair.add_argument('--composition-lock',type=Path)
     pair.add_argument('--stage',type=Path,required=True)
     args = vars(parser.parse_args())
     command = args.pop('command')
     lock_path = args.pop('composition_lock',None)
     if lock_path is not None:
         from mirage.model_composition import load_composition_lock
-        args['source_lock'] = load_composition_lock(lock_path).source
+        composition = load_composition_lock(lock_path)
+        args['source_lock' if command in ('plan','assemble') else 'composition'] = composition.source if command in ('plan','assemble') else composition
     try:
         result = {'plan':plan_nvfp4_stage_inputs,'assemble':assemble_nvfp4_stage,'bind':bind_nvfp4_stage,'check-pair':validate_nvfp4_stage_pair}[command](**args)
     except (MirageError,OSError) as exc:

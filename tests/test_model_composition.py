@@ -255,3 +255,38 @@ def test_selected_audit_receipts_bind_payload_lock_even_with_same_headers(full_b
         receipts.append(receipt)
     assert receipts[0]['source_lock_sha256']!=receipts[1]['source_lock_sha256']
     assert receipts[0]['shard_headers_sha256']==receipts[1]['shard_headers_sha256']
+
+
+@pytest.mark.parametrize('layers',[(0,),(1,39)])
+def test_lock_loader_accepts_arbitrary_supported_replacement_subsets(full_bytes,tmp_path,layers):
+    from dataclasses import replace
+    from mirage.model_composition import OverlayRecipe,ReplacementLock,ReplacementTensor,FileLock,write_composition_lock
+    root,tokenizer,r=full_bytes
+    base=create_composition_lock(r,source=root,tokenizer=tokenizer)
+    tensors=[];cursor=1024
+    for layer in layers:
+        for kind,dtype,shape in [('scale','F8_E8M0',(160,256)),('weight','F8_E4M3',(5120,8192))]:
+            length=shape[0]*shape[1]
+            tensors.append(ReplacementTensor(f'layers.{layer}.attn.wo_b.{kind}',dtype,shape,cursor,length));cursor+=length
+    replacement=ReplacementLock(FileLock('any.safetensors',cursor,'d'*64),'e'*64,tuple(tensors))
+    lock=replace(base,recipe=replace(r,overlay=OverlayRecipe('tensor-replace','custom/patch','b'*40,'any.safetensors','d'*64)),replacement=replacement)
+    output=tmp_path/'selected.json';write_composition_lock(output,lock)
+    assert load_composition_lock(output)==lock
+
+
+def test_prepare_cli_loads_whole_lock_and_accepts_base_without_patch(full_bytes,tmp_path,monkeypatch,capsys):
+    import sys
+    from mirage.model_composition import write_composition_lock
+    from runtime.experiments.deepseek_v41.nvfp4 import prepare
+    root,tokenizer,r=full_bytes
+    lock=create_composition_lock(r,source=root,tokenizer=tokenizer)
+    path=tmp_path/'composition.json';write_composition_lock(path,lock)
+    calls=[]
+    def publish(stage,patch,**options):
+        calls.append((stage,patch,options));return {'checked':True}
+    monkeypatch.setattr(prepare,'publish_nvfp4_profiles',publish)
+    monkeypatch.setattr(sys,'argv',['prepare','--stage',str(tmp_path/'stage'),'--rank','0',
+        '--resident-states','4','--output',str(tmp_path/'output'),'--composition-lock',str(path)])
+    prepare.main()
+    assert calls[0][1] is None and calls[0][2]['composition']==lock
+    assert json.loads(capsys.readouterr().out)=={'checked':True}

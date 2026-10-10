@@ -261,3 +261,235 @@ def test_relative_mount_is_normalized_to_owning_stage_before_publication(inputs,
     overlay.convert_native_overlay(definition,output)
     prepare._materialize_mounts(output)
     assert sha((output/'model/experts/node-a/experts.pack').read_bytes()) == value['mounts'][0]['sha256']
+
+
+def selected_composition(stages, patch=None):
+    """Portable fixture lock; source metadata remains real, resident geometry is tiny."""
+    from mirage.model_composition import (BaseIdentity, CompositionRecipe, CompositionLock,
+        Nvfp4SourceLock, SourceAudit, FileLock, OverlayRecipe, ReplacementLock, ReplacementTensor)
+    root = stages[0]
+    identity=overlay._json(root/'model/model.index.json')['identity']
+    audit = SourceAudit(identity['model_id'], identity['revision'], source.ORIGINAL_INDEX_SHA256,
+        source.NORMALIZED_INDEX_SHA256, source.SOURCE_LAYOUT_SHA256, 1, 2, {}, source.SOURCE_INVENTORY_SHA256)
+    files = tuple(FileLock(n, (root/n).stat().st_size, sha((root/n).read_bytes())) for n in sorted(
+        ('config.json','hf_quant_config.json','model.safetensors.index.json')))
+    tokenizer = overlay._json(root/'model/model.index.json')['identity']['tokenizer_sha256']
+    lock = Nvfp4SourceLock(identity['model_id'], identity['revision'], audit, files,
+        source.CONFIG_CANONICAL_SHA256, source.QUANTIZATION_METADATA_SHA256, tokenizer)
+    replacement = recipe_overlay = None
+    if patch is not None:
+        payload = patch.read_bytes(); size = struct.unpack('<Q', payload[:8])[0]
+        header = json.loads(payload[8:8+size])
+        replacement = ReplacementLock(FileLock(patch.name,len(payload),sha(payload)),sha(payload[8:8+size]),
+            tuple(ReplacementTensor(n,v['dtype'],tuple(v['shape']),8+size+v['data_offsets'][0],
+                  v['data_offsets'][1]-v['data_offsets'][0]) for n,v in sorted(header.items())))
+        recipe_overlay = OverlayRecipe('tensor-replace','custom/replacement','b'*40,patch.name,sha(payload))
+    composition = CompositionLock(CompositionRecipe('deepseek-v41-flash-nvfp4-sm121a-v1',
+        'custom/served',BaseIdentity(lock.model_id,lock.revision),recipe_overlay),lock,replacement)
+    for target in stages.values():
+        _write_json(target/'source-lock.json',lock.to_dict())
+        p=overlay._json(target/'package-identity.json')
+        p.update(source_lock_sha256=lock.source_sha256, source_authority='adopted-local-bytes',
+                 authority_sha256=lock.source_sha256,gate_sha256=None)
+        _write_json(target/'package-identity.json',p)
+    return composition
+
+
+@pytest.mark.parametrize('filename,layers', [('first.safetensors',(10,)),('second.safetensors',(12,20,35)),('base-resident.pack',(10,))])
+def test_selected_public_overlay_inventory_and_unchanged_bytes(inputs,tmp_path,monkeypatch,filename,layers):
+    stages,_,closure,_=inputs
+    monkeypatch.setattr(overlay,'_PRODUCTION',closure)
+    patch=tmp_path/filename; _,values=synthetic_patch(patch,layers=layers)
+    composition=selected_composition(stages,patch)
+    manifest=overlay.make_nvfp4_overlay_manifest(stages,patch,composition=composition)
+    assert manifest['patch']['filename']==filename
+    assert manifest['patch']['repository']=='custom/replacement'
+    for rank in (0,1):
+        definition=overlay.inspect_nvfp4_native_overlay(stages[rank],patch,manifest,rank,composition=composition)
+        target=tmp_path/f'selected{rank}'
+        receipt=overlay.convert_native_overlay(definition,target)
+        assert receipt['changed_views']==len(layers)*2
+        before=(stages[rank]/'model/resident/resident.pack').read_bytes()
+        after=(target/'model/resident/resident.pack').read_bytes()
+        for view in overlay._json(target/'model/resident/index.json')['views']:
+            name=view['view_id'].removeprefix('resident.').removesuffix(f'.rank{rank}')
+            start,end=view['offset'],view['offset']+view['length']
+            if name not in values: assert before[start:end]==after[start:end]
+            else:
+                columns=6 if name.endswith('weight') else 4
+                expected=b''.join(values[name][i+rank*columns//2:i+(rank+1)*columns//2] for i in range(0,len(values[name]),columns))
+                assert after[start:end]==expected
+                assert view['sources'][0]['shard']==filename
+        assert (target/'source-lock.json').read_bytes()==(stages[rank]/'source-lock.json').read_bytes()
+
+
+@pytest.mark.parametrize('fault', ['pair','dtype','shape','recipe','rank'])
+def test_selected_public_overlay_rejects_disagreement(inputs,tmp_path,monkeypatch,fault):
+    from dataclasses import replace
+    stages,_,closure,_=inputs; monkeypatch.setattr(overlay,'_PRODUCTION',closure)
+    def mutate(header):
+        if fault=='pair': header.pop('layers.10.attn.wo_b.scale')
+        if fault=='dtype': header['layers.10.attn.wo_b.weight']['dtype']='U8'
+        if fault=='shape': header['layers.10.attn.wo_b.weight']['shape']=[3,4]
+    patch=tmp_path/'selected.safetensors'; synthetic_patch(patch,layers=(10,),mutate=mutate)
+    composition=selected_composition(stages,patch)
+    if fault=='recipe': composition=replace(composition,recipe=replace(composition.recipe,overlay=replace(composition.recipe.overlay,sha256='f'*64)))
+    if fault=='rank': _write_json(stages[1]/'source-lock.json',{})
+    with pytest.raises(MirageError): overlay.make_nvfp4_overlay_manifest(stages,patch,composition=composition)
+
+from test_deepseek_v41_nvfp4_stage import private_profile_flow
+
+
+@pytest.fixture
+def selected_publication(inputs,tmp_path,monkeypatch,private_profile_flow):
+    from runtime.experiments.deepseek_v41.nvfp4 import prepare,stage
+    stages,_,closure,_=inputs
+    pair=tmp_path/'pair'; pair.mkdir()
+    # Copy rather than rename: source mounts and retained bindings stay valid.
+    for rank,target in list(stages.items()):
+        shutil.copytree(target,pair/f'rank{rank}')
+        stages[rank]=pair/f'rank{rank}'
+        (stages[rank]/'binding.json').unlink()
+        bind_model_package(stages[rank]/'model',stages[rank]/'binding.json',expected_model_index_sha256=overlay._pin(stages[rank]/'model/model.index.json').sha256)
+    monkeypatch.setattr(overlay,'_PRODUCTION',closure)
+    monkeypatch.setattr(prepare,'_PRODUCTION',closure)
+    derive=stage._derive_profile
+    def small_policy(**facts):
+        profile=derive(**facts)
+        profile.update(active_limit=facts['resident_states'],deployment=facts['deployment'])
+        profile.pop('profile_sha256')
+        profile['profile_sha256']=overlay._canonical_sha256(profile)
+        return profile
+    monkeypatch.setattr(prepare,'_derive_profile',small_policy)
+    monkeypatch.setattr(prepare,'validate_nvfp4_profile_document',lambda profile,**kw:profile if profile['synthetic'] else None)
+    return stages,prepare
+
+
+@pytest.mark.parametrize('layers',[None,(10,),(12,35)])
+def test_selected_publication_base_and_patch(selected_publication,tmp_path,layers):
+    stages,prepare=selected_publication
+    patch=None
+    if layers:
+        patch=tmp_path/('selected-'+str(layers[0])+'.safetensors'); synthetic_patch(patch,layers=layers)
+    composition=selected_composition(stages,patch)
+    output=tmp_path/'published'
+    receipt=prepare.publish_nvfp4_profiles(stages[0].parent,patch,rank=0,resident_states=4,
+        output=output,mem_total_bytes=128*1024**3,composition=composition)
+    assert receipt['composition_sha256']==composition.composition_sha256
+    checked=prepare.verify_nvfp4_composition_publication(output,composition=composition)
+    assert checked==receipt
+    for rank in (0,1):
+        target=output/f'rank{rank}'
+        assert overlay._json(target/'composition-lock.json')==composition.to_dict()
+        assert (target/'model/experts/node-a/experts.pack').read_bytes()==(stages[rank]/'model/experts/node-a/experts.pack').read_bytes()
+        if not layers:
+            assert not list(target.glob('overlay-*.json'))
+            assert (target/'model/resident/resident.pack').read_bytes()==(stages[rank]/'model/resident/resident.pack').read_bytes()
+            assert overlay._json(target/'model/model.index.json')['identity']==overlay._json(stages[rank]/'model/model.index.json')['identity']
+        assert overlay.verify_nvfp4_composition_receipt(target,rank=rank,composition=composition)['composition_sha256']==composition.composition_sha256
+    with pytest.raises(MirageError,match='overwrite'):
+        prepare.publish_nvfp4_profiles(stages[0].parent,patch,rank=0,resident_states=4,
+            output=output,mem_total_bytes=128*1024**3,composition=composition)
+    changed=overlay._json(output/'rank1/composition-lock.json'); changed['recipe']['served_model']='different'
+    _write_json(output/'rank1/composition-lock.json',changed)
+    with pytest.raises(MirageError,match='composition'):
+        prepare.verify_nvfp4_composition_publication(output,composition=composition)
+
+
+def test_selected_publication_different_compatible_base(selected_publication,tmp_path):
+    stages,prepare=selected_publication
+    for target in stages.values():
+        model=target/'model'; root=overlay._json(model/'model.index.json')
+        identity=dict(root['identity'],model_id='alternative/base',revision='c'*40)
+        root['identity']=identity
+        plan=overlay._json(model/'plan.json'); plan['identity']=identity
+        root['plan']['index_sha256']=_write_json(model/'plan.json',plan)
+        resident=overlay._json(model/'resident/index.json'); resident['identity']=identity
+        resident['plan_sha256']=root['plan']['index_sha256']
+        root['resident']['index_sha256']=_write_json(model/'resident/index.json',resident)
+        for child in root['experts']:
+            path=model/child['relative_path']; expert=overlay._json(path)
+            expert.update(model_id=identity['model_id'],revision=identity['revision'])
+            child['index_sha256']=_write_json(path,expert)
+        for row in root.get('artifacts',[]):
+            if row['role']=='random-access-index':
+                path=model/row['relative_path']; doc=overlay._json(path)
+                doc.update(model_id=identity['model_id'],revision=identity['revision'])
+                row['sha256']=_write_json(path,doc); row['bytes']=path.stat().st_size
+        root_sha=_write_json(model/'model.index.json',root)
+        for name in ('activation.json','memory-budget.json','mounts.json'):
+            doc=overlay._json(target/name);doc['model_index_sha256']=root_sha
+            if name=='activation.json':doc['target']=identity
+            if name=='memory-budget.json':doc['plan_sha256']=root['plan']['index_sha256']
+            _write_json(target/name,doc)
+        for name in ('profile.json','package-identity.json'):
+            doc=overlay._json(target/name);doc.update(model_id=identity['model_id'],revision=identity['revision']);_write_json(target/name,doc)
+        (target/'binding.json').unlink()
+        bind_model_package(model,target/'binding.json',expected_model_index_sha256=root_sha)
+    composition=selected_composition(stages)
+    output=tmp_path/'custom-base'
+    prepare.publish_nvfp4_profiles(stages[0].parent,None,rank=0,resident_states=4,
+        output=output,mem_total_bytes=128*1024**3,composition=composition)
+    assert overlay._json(output/'rank0/model/model.index.json')['identity']['model_id']=='alternative/base'
+    assert prepare.verify_nvfp4_composition_publication(output,composition=composition)['composition_sha256']==composition.composition_sha256
+
+
+@pytest.mark.parametrize('fault',['payload','receipt','transform','patch-sha','extra-receipt','source-lock','binding'])
+def test_composition_receipt_rechecks_actual_content(selected_publication,tmp_path,fault):
+    stages,prepare=selected_publication
+    patch=tmp_path/'selected.safetensors';synthetic_patch(patch,layers=(10,))
+    composition=selected_composition(stages,patch)
+    output=tmp_path/'published'
+    prepare.publish_nvfp4_profiles(stages[0].parent,patch,rank=0,resident_states=4,
+        output=output,mem_total_bytes=128*1024**3,composition=composition)
+    target=output/'rank0'
+    if fault=='payload':
+        path=target/'model/resident/resident.pack'
+        with path.open('r+b') as stream:stream.seek(4096);stream.write(b'bad')
+    elif fault=='binding':
+        path=target/'model/resident/resident.pack'; data=path.read_bytes();path.unlink();path.write_bytes(data)
+    else:
+        name={'receipt':'composition-receipt.json','extra-receipt':'composition-receipt.json',
+              'transform':'overlay-manifest.json','patch-sha':'overlay-manifest.json','source-lock':'source-lock.json'}[fault]
+        path=target/name;value=overlay._json(path)
+        if fault=='receipt':value['model_index_sha256']='f'*64
+        if fault=='extra-receipt':value['unrecognized']=True
+        if fault=='transform':value['transform']['id']='wrong'
+        if fault=='patch-sha':value['patch']['sha256']='f'*64
+        if fault=='source-lock':value['revision']='f'*40
+        _write_json(path,value)
+    with pytest.raises(MirageError):overlay.verify_nvfp4_composition_receipt(target,rank=0,composition=composition)
+
+
+@pytest.mark.parametrize('patched,provided',[(False,True),(True,False)])
+def test_selected_publication_optional_patch_is_exact(selected_publication,tmp_path,patched,provided):
+    stages,prepare=selected_publication
+    patch=tmp_path/'selected.safetensors';synthetic_patch(patch,layers=(10,))
+    composition=selected_composition(stages,patch if patched else None)
+    with pytest.raises(MirageError,match='patch'):
+        prepare.publish_nvfp4_profiles(stages[0].parent,patch if provided else None,rank=0,resident_states=4,
+            output=tmp_path/'absent',mem_total_bytes=128*1024**3,composition=composition)
+    assert not (tmp_path/'absent').exists()
+
+
+def test_selected_patch_can_use_base_repository_identity(selected_publication,tmp_path):
+    from dataclasses import replace
+    stages,prepare=selected_publication
+    patch=tmp_path/'same-repo.safetensors';synthetic_patch(patch,layers=(10,))
+    composition=selected_composition(stages,patch)
+    composition=replace(composition,recipe=replace(composition.recipe,overlay=replace(composition.recipe.overlay,
+        model_id=composition.source.model_id,revision=composition.source.revision)))
+    prepare.publish_nvfp4_profiles(stages[0].parent,patch,rank=0,resident_states=4,
+        output=tmp_path/'same-repo',mem_total_bytes=128*1024**3,composition=composition)
+
+
+def test_base_only_rejects_unrelated_mounts(selected_publication,tmp_path):
+    stages,prepare=selected_publication
+    composition=selected_composition(stages)
+    path=stages[0]/'mounts.json';mounts=overlay._json(path)
+    mounts['mounts'].append(dict(mounts['mounts'][0],target='unrelated.bin'))
+    _write_json(path,mounts)
+    with pytest.raises(MirageError,match='mount'):
+        prepare.publish_nvfp4_profiles(stages[0].parent,None,rank=0,resident_states=4,
+            output=tmp_path/'bad-mount',mem_total_bytes=128*1024**3,composition=composition)
+    assert not (tmp_path/'bad-mount').exists()

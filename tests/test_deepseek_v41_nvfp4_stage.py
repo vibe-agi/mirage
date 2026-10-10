@@ -1015,3 +1015,34 @@ def test_native_view_rehashed_metadata_or_scalar_cannot_change_contract(native_v
         index['pack_sha256']=stage._sha(pack)
     with pytest.raises(MirageError,match='(native|scalar|operand)'):
         stage._verify_native_expert_views(root,index,physical,layout,pack)
+
+
+def test_bind_and_pair_thread_whole_composition(synthetic_pair,monkeypatch,private_profile_flow,tmp_path):
+    from test_deepseek_v41_nvfp4_overlay import selected_composition
+    _,_,_,stages,closure,_=synthetic_pair
+    monkeypatch.setattr(overlay,'_PRODUCTION',closure)
+    composition=selected_composition(stages)
+    # Seal the fixture's changed selected-source metadata before production binding.
+    for target in stages.values():
+        provenance=stage._json(target/'stage-provenance.json','fixture')
+        provenance['stage_files']['package-identity.json']=stage._sha(target/'package-identity.json')
+        provenance['stage_files']['source-lock.json']=stage._sha(target/'source-lock.json')
+        stage._put(target/'stage-provenance.json',provenance)
+    for rank,target in stages.items():
+        materialize(target)
+        original=stage.prepare_nvfp4_profile
+        def selected_prepare(target,*,composition,**facts):
+            assert composition == selected_lock
+            return original(target,**facts)
+        selected_lock=composition
+        with monkeypatch.context() as m:
+            m.setattr(stage,'prepare_nvfp4_profile',selected_prepare)
+            old_validate=stage.validate_nvfp4_profile
+            m.setattr(stage,'validate_nvfp4_profile',lambda target,profile,*,composition,**facts:old_validate(target,profile,**facts))
+            stage.bind_nvfp4_stage(target,rank=rank,resident_states=4,mem_total_bytes=128*1024**3,composition=composition)
+        assert stage._json(target/'composition-lock.json','composition')==composition.to_dict()
+    # Pair admission must reject a different alias even when all weight bytes match.
+    value=composition.to_dict(); value['recipe']['served_model']='other/alias'
+    stage._put(stages[1]/'composition-lock.json',value)
+    with pytest.raises(MirageError,match='composition'):
+        stage.validate_nvfp4_stage_pair(stages[0].parent,composition=composition)

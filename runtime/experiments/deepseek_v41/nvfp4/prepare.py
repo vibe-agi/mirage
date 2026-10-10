@@ -28,6 +28,8 @@ from mirage.adapters.deepseek_v41_native_overlay import (
     _canonical_sha256, _json, _pin, _put, _require, OVERLAY_MODEL,
     OVERLAY_REVISION, PATCH_SHA256, inspect_nvfp4_native_overlay,
     make_nvfp4_overlay_manifest, convert_native_overlay,
+    _composition_source, _composition_closure, _normalize_nvfp4_mounts, _validate_mounts,
+    write_nvfp4_composition_receipt, verify_nvfp4_composition_receipt,
 )
 from mirage.adapters.deepseek_v41_nvfp4 import MODEL_ID, REVISION
 from mirage.adapters.deepseek_v41_nvfp4_pack import (
@@ -37,7 +39,8 @@ from mirage.errors import MirageError
 from mirage.model_binding import (
     ModelLocalBindingReceipt, bind_model_package, validate_model_binding,
 )
-from mirage.model_package import validate_model_plan
+from mirage.model_composition import CompositionLock, load_composition_lock, write_composition_lock
+from mirage.model_package import validate_model_plan, verify_model_package
 from mirage.resident_build import _fsync_directory
 from mirage.rule_h import OS_FLOOR_BYTES, derive_rule_h, read_mem_total
 
@@ -209,13 +212,39 @@ def validate_nvfp4_profile_document(profile: dict, *, layout: Nvfp4KernelLayout)
     return profile
 
 
-def _stage_documents(stage, rank):
+def _stage_documents(stage, rank, *, composition=None):
     stage = Path(stage).expanduser().resolve()
     if not (stage/'model/model.index.json').is_file():
         raise MirageError('NVFP4 profile requires a complete native stage; Task 3 expert-only packages need resident model/binding/activation publication first')
     identity = _json(stage/'model/model.index.json')['identity']
-    contract = _NVFP4_SOURCE
-    if identity.get('model_id') == OVERLAY_MODEL:
+    contract = _composition_source(composition)
+    closure = _PRODUCTION if composition is None else _composition_closure(composition)
+    if composition is not None:
+        lock_path = stage/'composition-lock.json'
+        if lock_path.exists():
+            _require(_json(lock_path) == composition.to_dict(), 'rank composition lock differs')
+        base = composition.recipe.base
+        selected = composition.recipe.overlay
+        if identity.get('model_id') != base.model_id or identity.get('revision') != base.revision:
+            _require(selected is not None, 'base-only composition identity differs')
+            manifest = _json(stage/'overlay-manifest.json')
+            _require(manifest.get('base_identity',{}).get('model_id') == base.model_id and
+                     manifest['base_identity'].get('revision') == base.revision and
+                     manifest['base_identity'].get('source_layout_sha256') == composition.source.normalized_layout_sha256 and
+                     manifest.get('patch',{}).get('sha256') == selected.sha256 and
+                     manifest['patch'].get('repository') == selected.model_id and
+                     manifest['patch'].get('revision') == selected.revision and
+                     manifest['patch'].get('filename') == selected.filename and
+                     identity.get('model_id') == selected.model_id and
+                     identity.get('revision') == f'{selected.revision}+native.{_digest(manifest)}' and
+                     identity.get('source_layout_sha256') == _digest({
+                         'base_layout':manifest['base_identity']['source_layout_sha256'],
+                         'patch':manifest['patch'],'transform':manifest['transform']}),
+                     'composition overlay identity differs')
+            contract = _SourceContract(selected.model_id, identity['revision'], True, composition)
+        elif any((stage/name).exists() for name in ('overlay-manifest.json','overlay-provenance.json','overlay-verification.json')):
+            raise MirageError('base composition has unexpected overlay documents')
+    elif identity.get('model_id') == OVERLAY_MODEL:
         manifest = _json(stage/'overlay-manifest.json')
         digest = _digest(manifest)
         _require(manifest.get('base_identity',{}).get('model_id') == MODEL_ID and
@@ -227,20 +256,24 @@ def _stage_documents(stage, rank):
                      'patch':manifest['patch'],'transform':manifest['transform']}),
                  'NVFP4 overlay source/patch/target provenance differs')
         contract = _SourceContract(OVERLAY_MODEL, identity['revision'], True)
-    documents = _base_metadata(stage, rank, _PRODUCTION, source_contract=contract)
+    documents = _base_metadata(stage, rank, closure, source_contract=contract)
     return stage, documents
 
 
 def prepare_nvfp4_profile(stage: Path, *, rank: int, resident_states: int,
                           mem_total_bytes: int, layout: Nvfp4KernelLayout,
-                          additional_host_reserve_bytes: int = 0) -> dict:
+                          additional_host_reserve_bytes: int = 0, composition: CompositionLock | None = None) -> dict:
     """Derive without mutation or context clamping from a complete verified native stage."""
     layout = validate_nvfp4_layout(layout)
-    stage, documents = _stage_documents(stage, rank)
+    stage, documents = _stage_documents(stage, rank, **({"composition":composition} if composition is not None else {}))
     if documents['kernel-layout.json'] != layout.raw:
         raise MirageError('NVFP4 stage layout differs from supplied normalized layout')
     root = documents['model/model.index.json']; root_sha = _pin(stage/'model/model.index.json').sha256
     plan = documents['model/plan.json']; plan_sha = _pin(stage/'model/plan.json').sha256
+    if composition is not None:
+        mounts = _json(stage/'mounts.json')
+        _require(mounts.get('model_index_sha256') == root_sha, 'composition mounts package differs')
+        _validate_mounts(mounts, documents)
     binding = ModelLocalBindingReceipt.from_dict(_json(stage/'binding.json'))
     validate_model_binding(stage/'model', binding, expected_model_index_sha256=root_sha)
     expert = documents['model/'+root['experts'][0]['relative_path']]
@@ -250,7 +283,7 @@ def prepare_nvfp4_profile(stage: Path, *, rank: int, resident_states: int,
     deployment.update(model_index_sha256=root_sha, plan_sha256=plan_sha,
         resident_pack_sha256=documents['model/resident/index.json']['pack_sha256'],
         expert_pack_sha256=expert['pack_sha256'], tokenizer_sha256=plan['identity']['tokenizer_sha256'])
-    for name in ('overlay-manifest.json','overlay-provenance.json','overlay-verification.json'):
+    for name in ('overlay-manifest.json','overlay-provenance.json','overlay-verification.json','source-lock.json','composition-lock.json'):
         if (stage/name).exists(): deployment[name] = _pin(stage/name).sha256
     return _derive_profile(plan=plan, rank=rank, model_index_sha256=root_sha,
         plan_sha256=plan_sha, resident_pack_bytes=root['totals']['resident_pack_bytes'],
@@ -260,7 +293,7 @@ def prepare_nvfp4_profile(stage: Path, *, rank: int, resident_states: int,
         additional_host_reserve_bytes=additional_host_reserve_bytes)
 
 
-def validate_nvfp4_profile(stage: Path, profile: dict, *, layout: Nvfp4KernelLayout) -> dict:
+def validate_nvfp4_profile(stage: Path, profile: dict, *, layout: Nvfp4KernelLayout, composition: CompositionLock | None = None) -> dict:
     """Native startup can call this before allocation to reject stale slots/scratch."""
     validate_nvfp4_profile_document(profile, layout=layout)
     stage = Path(stage).expanduser().resolve()
@@ -275,7 +308,8 @@ def validate_nvfp4_profile(stage: Path, profile: dict, *, layout: Nvfp4KernelLay
         raise MirageError('NVFP4 startup stage activation/budget differ from profile identities')
     expected = prepare_nvfp4_profile(stage, rank=profile['rank'],
         resident_states=profile['resident_states'], mem_total_bytes=profile['mem_total_bytes'], layout=layout,
-        additional_host_reserve_bytes=profile.get('additional_host_reserve_bytes', 0))
+        additional_host_reserve_bytes=profile.get('additional_host_reserve_bytes', 0),
+        **({'composition':composition} if composition is not None else {}))
     _check_pins(consumed_pins)
     # Admission concurrency is independent of the number of allocated banks.
     # The document validator admits 1 <= active_limit <= N; preparation defaults
@@ -361,11 +395,19 @@ def _rank_mem_totals(mem_total_bytes, rank_mem_total_bytes):
     return {0:total,1:total}
 
 
-def publish_nvfp4_profiles(stage: Path, patch: Path, *, rank: int, resident_states: int,
+def publish_nvfp4_profiles(stage: Path, patch: Path | None, *, rank: int, resident_states: int,
                            output: Path, mem_total_bytes: int | None = None,
-                           rank_mem_total_bytes: dict[int, int] | None = None) -> dict:
+                           rank_mem_total_bytes: dict[int, int] | None = None,
+                           composition: CompositionLock | None = None) -> dict:
     """Publish both rank overlays, budgets and hashes into a new directory atomically."""
     totals = _rank_mem_totals(mem_total_bytes, rank_mem_total_bytes)
+    selected = {'composition':composition} if composition is not None else {}
+    if composition is None or composition.recipe.overlay is not None:
+        _require(patch is not None, 'patched publication requires patch')
+    else:
+        _require(patch is None, 'base-only composition forbids patch')
+    if composition is not None:
+        _composition_closure(composition, patch)
     output = Path(output).expanduser().absolute()
     if output.exists() or output.is_symlink():
         raise MirageError('NVFP4 refuses to overwrite an existing output')
@@ -380,13 +422,19 @@ def publish_nvfp4_profiles(stage: Path, patch: Path, *, rank: int, resident_stat
         raise MirageError('NVFP4 resident states must be 1 through 8')
     if output.resolve().is_relative_to(stage) or stage.is_relative_to(output.resolve()):
         raise MirageError('NVFP4 output aliases original input')
-    manifest = make_nvfp4_overlay_manifest(ranks,Path(patch))
+    manifest = make_nvfp4_overlay_manifest(ranks,Path(patch),**selected) if patch is not None else None
+    base_profiles, base_pins = {}, {}
     definitions, layouts = {}, {}
     for i in (0,1):
         layouts[i] = load_nvfp4_kernel_layout(ranks[i]/'kernel-layout.json')
         base_profile = prepare_nvfp4_profile(ranks[i], rank=i, resident_states=resident_states,
-                                             mem_total_bytes=totals[i],layout=layouts[i])
-        definition = inspect_nvfp4_native_overlay(ranks[i],Path(patch),manifest,i)
+                                             mem_total_bytes=totals[i],layout=layouts[i],**selected)
+        base_profiles[i] = base_profile
+        if patch is None:
+            verify_model_package(ranks[i]/'model',payload_hashes=True)
+            base_pins[i] = tuple(_pin(p) for p in ranks[i].rglob('*') if p.is_file())
+            continue
+        definition = inspect_nvfp4_native_overlay(ranks[i],Path(patch),manifest,i,**selected)
         local = dict(definition.local_metadata, activation=base_profile['activation'],
                      memory_budget=base_profile['memory_budget'])
         definitions[i] = replace(definition,local_metadata=local)
@@ -396,7 +444,9 @@ def publish_nvfp4_profiles(stage: Path, patch: Path, *, rank: int, resident_stat
     # pack, and independent mounted payload copies. Count actual file sizes.
     output.parent.mkdir(parents=True,exist_ok=True)
     resident_sizes = [d.base_metadata['model/resident/index.json']['pack_bytes'] for d in definitions.values()]
-    required = sum(resident_sizes) + max(resident_sizes)
+    required = sum(resident_sizes) + max(resident_sizes, default=0)
+    if patch is None:
+        required = sum(pin.file.size for pins in base_pins.values() for pin in pins)
     required += sum(Path(row['source']).stat().st_size for d in definitions.values()
                     for row in d.local_metadata['mounts']['mounts'])
     if shutil.disk_usage(output.parent).free < required:
@@ -405,14 +455,31 @@ def publish_nvfp4_profiles(stage: Path, patch: Path, *, rank: int, resident_stat
         profiles = {}
         for i in (0,1):
             target = candidate/f'rank{i}'
-            convert_native_overlay(definitions[i],target)
+            if patch is not None:
+                convert_native_overlay(definitions[i],target)
+            else:
+                _check_pins(base_pins[i])
+                shutil.copytree(ranks[i],target)
+                for name in ('binding.json','activation.json','memory-budget.json','nvfp4-profile.json',
+                             'publication.json','composition-receipt.json','composition-lock.json'):
+                    (target/name).unlink(missing_ok=True)
+                _put(target/'activation.json',base_profiles[i]['activation'])
+                _put(target/'memory-budget.json',base_profiles[i]['memory_budget'])
+                mounts = _normalize_nvfp4_mounts(_json(ranks[i]/'mounts.json'),ranks[i])
+                (target/'mounts.json').unlink()
+                _put(target/'mounts.json',mounts)
+                _check_pins(base_pins[i])
+            if composition is not None:
+                write_composition_lock(target/'composition-lock.json',composition)
             _materialize_mounts(target)
             root_sha = _pin(target/'model/model.index.json').sha256
             bind_model_package(target/'model',target/'binding.json',expected_model_index_sha256=root_sha)
             profile = prepare_nvfp4_profile(target,rank=i,resident_states=resident_states,
-                mem_total_bytes=totals[i],layout=layouts[i])
+                mem_total_bytes=totals[i],layout=layouts[i],**selected)
             _put(target/'nvfp4-profile.json',profile)
-            validate_nvfp4_profile(target,profile,layout=layouts[i])
+            validate_nvfp4_profile(target,profile,layout=layouts[i],**selected)
+            if composition is not None:
+                write_nvfp4_composition_receipt(target,rank=i,composition=composition)
             profiles[str(i)] = {'mem_total_bytes':totals[i], 'profile_sha256':profile['profile_sha256'],
                 'activation_sha256':profile['activation_sha256'],
                 'memory_budget_sha256':profile['memory_budget_sha256'],
@@ -422,16 +489,60 @@ def publish_nvfp4_profiles(stage: Path, patch: Path, *, rank: int, resident_stat
             'positions':[POSITIONS]*resident_states,'ranks':profiles,
             'rank_mem_total_bytes':{str(i):totals[i] for i in (0,1)},
             'required_free_disk_bytes':required,'model_executed':False}
+        if composition is not None:
+            write_composition_lock(candidate/'composition-lock.json',composition)
+            receipt['composition_sha256'] = composition.composition_sha256
+            receipt['composition_receipts'] = {str(i):_pin(candidate/f'rank{i}/composition-receipt.json').sha256 for i in (0,1)}
         receipt['deployment_sha256'] = _digest(receipt)
         _put(candidate/'publication.json',receipt)
+        if composition is not None:
+            verify_nvfp4_composition_publication(candidate,composition=composition)
         return receipt
     return _publish_immutable(output,build)
+
+
+def verify_nvfp4_composition_publication(stage: Path, *, composition: CompositionLock | None = None) -> dict:
+    """Reopen both rank packages, bindings, profiles and selected lock joins."""
+    stage = Path(stage).resolve()
+    if composition is None:
+        composition = load_composition_lock(stage/'composition-lock.json')
+    _require(_json(stage/'composition-lock.json') == composition.to_dict(), 'common composition lock differs')
+    receipt = _json(stage/'publication.json')
+    unsigned = dict(receipt); claimed = unsigned.pop('deployment_sha256',None)
+    _require(claimed == _digest(unsigned) and receipt.get('kind') == 'deepseek-v41-nvfp4-paired-publication' and
+             receipt.get('composition_sha256') == composition.composition_sha256,
+             'composition publication identity differs')
+    common_identity = None
+    manifest = None
+    for rank in (0,1):
+        target = stage/f'rank{rank}'
+        identity = _json(target/'model/model.index.json')['identity']
+        common = {k:v for k,v in identity.items() if k not in ('graph_sha256','graph_variant')}
+        _require(common_identity is None or common_identity == common, 'paired composition package identities differ')
+        common_identity = common
+        if composition.replacement is not None:
+            current = _json(target/'overlay-manifest.json')
+            _require(manifest is None or manifest == current, 'paired composition overlay manifests differ')
+            manifest = current
+        verify_nvfp4_composition_receipt(target,rank=rank,composition=composition)
+        _require(receipt.get('composition_receipts',{}).get(str(rank)) == _pin(target/'composition-receipt.json').sha256,
+                 'composition rank receipt differs')
+        profile = _json(target/'nvfp4-profile.json')
+        validate_nvfp4_profile(target,profile,layout=load_nvfp4_kernel_layout(target/'kernel-layout.json'),composition=composition)
+        expected = {name:profile[name] for name in ('mem_total_bytes','profile_sha256','activation_sha256','memory_budget_sha256','deployment_sha256')}
+        _require(receipt.get('ranks',{}).get(str(rank)) == expected and
+                 receipt.get('resident_states') == profile['resident_states'] and
+                 receipt.get('positions') == profile['positions'] and
+                 receipt.get('rank_mem_total_bytes',{}).get(str(rank)) == profile['mem_total_bytes'],
+                 'composition publication/profile joins differ')
+    return receipt
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stage',type=Path,required=True)
-    parser.add_argument('--patch',type=Path,required=True)
+    parser.add_argument('--patch',type=Path)
+    parser.add_argument('--composition-lock',type=Path)
     parser.add_argument('--rank',type=int,choices=(0,1),required=True)
     parser.add_argument('--resident-states',type=int,choices=range(1,9),required=True)
     parser.add_argument('--output',type=Path,required=True)
@@ -444,7 +555,8 @@ def main():
                     if total is not None}
         result = publish_nvfp4_profiles(args.stage,args.patch,rank=args.rank,
             resident_states=args.resident_states,output=args.output,mem_total_bytes=args.mem_total_bytes,
-            rank_mem_total_bytes=observed if observed else None)
+            rank_mem_total_bytes=observed if observed else None,
+            composition=load_composition_lock(args.composition_lock) if args.composition_lock else None)
     except MirageError as exc:
         parser.exit(1,f'{exc}\n')
     print(json.dumps(result,sort_keys=True,indent=2))
