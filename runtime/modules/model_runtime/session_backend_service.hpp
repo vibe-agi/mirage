@@ -305,6 +305,7 @@ struct SessionBackendInfo final {
     std::array<std::string, 2> package_sha256{}, activation_sha256{};
     std::uint64_t block_bytes{}, workspace_bytes_per_token{};
     std::optional<std::string> release_build_id{};
+    std::optional<std::string> architecture_profile{}, composition_sha256{}, source_layout_sha256{};
     void validate_release_identity() const;
   };
   std::optional<Provenance> provenance{};

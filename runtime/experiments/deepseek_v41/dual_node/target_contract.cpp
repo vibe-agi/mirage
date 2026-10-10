@@ -14,6 +14,12 @@ constexpr V41TargetContract kNvfp4{
     mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1};
 }
 
+const V41TargetContract& require_v41_kernel(std::string_view kernel_id, std::string_view quantization_id) {
+  for (const auto* target : {&kLegacy, &kNvfp4})
+    if (target->kernel_id == kernel_id && target->quantization_id == quantization_id) return *target;
+  throw std::invalid_argument("DeepSeek V4.1 kernel tuple is not admitted");
+}
+
 const V41TargetContract& require_v41_target(
     std::string_view model_id, std::string_view revision,
     std::string_view kernel_id, std::string_view quantization_id) {

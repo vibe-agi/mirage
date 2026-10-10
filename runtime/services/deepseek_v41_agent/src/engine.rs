@@ -114,7 +114,7 @@ pub struct TargetProvenance {
     pub kernel_id: String,
     pub target_sm: String,
     pub code_arch: String,
-    pub overlay_sha256: String,
+    pub overlay_sha256: Option<String>,
     pub quantization_id: String,
     pub package_sha256: [String; 2],
     pub build_id: String,
@@ -127,6 +127,12 @@ pub struct TargetProvenance {
     /// Equality does not authenticate executable bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_build_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composition_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_layout_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +145,8 @@ struct TargetProvenanceWire {
     pub kernel_id: String,
     pub target_sm: String,
     pub code_arch: String,
-    pub overlay_sha256: String,
+    #[serde(deserialize_with = "deserialize_nullable_digest")]
+    pub overlay_sha256: Option<String>,
     pub quantization_id: String,
     pub package_sha256: [String; 2],
     pub build_id: String,
@@ -150,6 +157,16 @@ struct TargetProvenanceWire {
     pub served_model: String,
     #[serde(default, deserialize_with = "deserialize_release_build_id")]
     release_build_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_release_build_id")]
+    architecture_profile: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_release_build_id")]
+    composition_sha256: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_release_build_id")]
+    source_layout_sha256: Option<String>,
+}
+
+fn deserialize_nullable_digest<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
 }
 
 fn deserialize_release_build_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -162,10 +179,14 @@ impl TryFrom<TargetProvenanceWire> for TargetProvenance {
     fn try_from(w: TargetProvenanceWire) -> Result<Self, Self::Error> {
         match (w.schema_version, w.release_build_id.as_deref()) {
             (1, None) => {},
-            (2, Some(id)) if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {},
+            (2 | 3, Some(id)) if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {},
             _ => return Err("target provenance schema/release identity differs".into()),
         }
-        Ok(Self {
+        if w.schema_version < 3 && (w.overlay_sha256.is_none() || w.architecture_profile.is_some() ||
+            w.composition_sha256.is_some() || w.source_layout_sha256.is_some()) {
+            return Err("legacy provenance field set differs".into());
+        }
+        let value = Self {
             schema_version: w.schema_version,
             kind: w.kind,
             model_id: w.model_id,
@@ -183,7 +204,43 @@ impl TryFrom<TargetProvenanceWire> for TargetProvenance {
             layout_sha256: w.layout_sha256,
             served_model: w.served_model,
             release_build_id: w.release_build_id,
-        })
+            architecture_profile: w.architecture_profile,
+            composition_sha256: w.composition_sha256,
+            source_layout_sha256: w.source_layout_sha256,
+        };
+        if value.schema_version == 3 { value.validate_nvfp4()?; }
+        Ok(value)
+    }
+}
+
+impl TargetProvenance {
+    pub fn validate_nvfp4(&self) -> Result<(), String> {
+        let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let name = |s: &str| !s.is_empty() && s.len() <= 256 && s.as_bytes()[0].is_ascii_alphanumeric() &&
+            s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)) &&
+            s.split('/').all(|p| !matches!(p, "" | "." | ".."));
+        let selected = self.schema_version == 3;
+        let identity = if selected {
+            self.architecture_profile.as_deref() == Some("deepseek-v41-flash-nvfp4-sm121a-v1") &&
+            self.composition_sha256.as_deref().is_some_and(|s| hex(s, 64)) &&
+            self.source_layout_sha256.as_deref().is_some_and(|s| hex(s, 64)) &&
+            name(&self.model_id) && name(&self.served_model) && hex(&self.source_revision, 40) &&
+            self.overlay_sha256.as_deref().is_none_or(|s| hex(s, 64))
+        } else {
+            self.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" &&
+            self.source_revision == "3431dde3247c13b5957f682b1e3c6fcae2566079" &&
+            self.served_model == "deepseek-v4.1-flash" &&
+            self.overlay_sha256.as_deref() == Some("5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5")
+        };
+        if !identity || self.kind != "mirage.v41.target" ||
+            self.kernel_id != "deepseek_v41.nvfp4_routed_expert.v1" || self.target_sm != "sm_121" ||
+            self.code_arch != "sm_121a" || self.quantization_id != "nvfp4-e2m1-e4m3-group16-w4a4-v1" ||
+            self.block_bytes != 19_910_656 || self.workspace_bytes_per_token != 11_149_568 ||
+            self.layout_sha256 != "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510" ||
+            !hex(&self.build_id, 64) || self.package_sha256.iter().chain(self.activation_sha256.iter()).any(|s| !hex(s, 64)) {
+            return Err("NVFP4 target manifest compatibility differs".into());
+        }
+        Ok(())
     }
 }
 
@@ -1903,6 +1960,28 @@ pub(crate) mod nvfp4_test_support {
     pub fn schema2() -> serde_json::Value {
         let mut p = schema1(); p["schema_version"] = 2.into(); p["release_build_id"] = "f".repeat(64).into(); p
     }
+    pub fn schema3() -> serde_json::Value {
+        let mut p = schema2(); p["schema_version"] = 3.into();
+        p["architecture_profile"] = "deepseek-v41-flash-nvfp4-sm121a-v1".into();
+        p["composition_sha256"] = "a".repeat(64).into();
+        p["source_layout_sha256"] = "b".repeat(64).into();
+        p["model_id"] = "compatible/base".into(); p["source_revision"] = "1".repeat(40).into();
+        p["served_model"] = "custom/model".into(); p["overlay_sha256"] = serde_json::Value::Null; p
+    }
+    #[test]
+    fn composition_provenance_required_null_and_closed_fields() {
+        for overlay in [serde_json::Value::Null, "d".repeat(64).into()] {
+            let mut value = schema3(); value["overlay_sha256"] = overlay;
+            let p: super::TargetProvenance = serde_json::from_str(&value.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(p).unwrap(), value);
+            for key in value.as_object().unwrap().keys() {
+                let mut bad = value.clone(); bad.as_object_mut().unwrap().remove(key);
+                assert!(serde_json::from_str::<super::TargetProvenance>(&bad.to_string()).is_err(), "{key}");
+            }
+            let text = value.to_string();
+            assert!(serde_json::from_str::<super::TargetProvenance>(&format!("{{\"overlay_sha256\":null,{}", &text[1..])).is_err());
+        }
+    }
     pub fn invalid() -> Vec<String> {
         use serde_json::json;
         let mut out = Vec::new();
@@ -1917,6 +1996,16 @@ pub(crate) mod nvfp4_test_support {
             for schema in [0, 3] { let mut p = base.clone(); p["schema_version"] = json!(schema); out.push(p.to_string()); }
             let text = base.to_string(); out.push(format!("{{\"schema_version\":1,{}", &text[1..]));
             out.push(format!("{base} {{}}"));
+        }
+        for overlay in [serde_json::Value::Null, json!("d".repeat(64))] {
+            let mut base = schema3(); base["overlay_sha256"] = overlay;
+            for key in base.as_object().unwrap().keys() { let mut p=base.clone(); p.as_object_mut().unwrap().remove(key); out.push(p.to_string()); }
+            for (key, value) in [("architecture_profile",json!("wrong")),("source_layout_sha256",json!("F".repeat(64))),
+                ("composition_sha256",json!(null)),("block_bytes",json!(19910656.0)),("schema_version",json!(true)),
+                ("served_model",json!("bad//name")),("model_id",json!("bad/../base")),("source_revision",json!("F".repeat(40)))] {
+                let mut p=base.clone();p[key]=value;out.push(p.to_string());
+            }
+            let text=base.to_string();out.push(format!("{{\"overlay_sha256\":null,{}",&text[1..]));
         }
         out
     }

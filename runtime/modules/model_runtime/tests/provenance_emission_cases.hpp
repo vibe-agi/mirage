@@ -58,5 +58,19 @@ void provenance_emission_cases(Emit emit, ReadProvenance read_provenance) {
     check(refused && output.str().empty(), "malformed release ID published");
   }
 
+  p.schema_version = 3; p.release_build_id = std::string(64, 'f');
+  p.architecture_profile = "deepseek-v41-flash-nvfp4-sm121a-v1";
+  p.composition_sha256 = std::string(64, 'a'); p.source_layout_sha256 = std::string(64, 'b');
+  p.model_id = "compatible/base"; p.served_model = "custom/model";
+  for (const auto& overlay : {std::string(), std::string(64, 'd')}) {
+    p.overlay_sha256 = overlay; info.provenance = p;
+    std::istringstream input; std::ostringstream output; emit(info,input,output);
+    const auto wire = read_provenance(output.str());
+    check(wire.size() == 20 && wire.at("schema_version") == 3 && wire.at("served_model") == "custom/model" &&
+          wire.at("composition_sha256") == *p.composition_sha256 && wire.at("source_layout_sha256") == *p.source_layout_sha256 &&
+          (overlay.empty() ? wire.at("overlay_sha256").is_null() : wire.at("overlay_sha256") == overlay),
+          "composition provenance wire differs");
+  }
+
 }
 }  // namespace mirage::model_service::test

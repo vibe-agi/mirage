@@ -1,3 +1,4 @@
+#include <regex>
 #include "session_backend_service.hpp"
 
 #include "strict_json.hpp"
@@ -656,7 +657,33 @@ void SessionBackendInfo::Provenance::validate_release_identity() const {
       std::all_of(release_build_id->begin(), release_build_id->end(), [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
       });
-  if (!((schema_version == 1 && !release_build_id) || (schema_version == 2 && digest)))
+  const auto hex = [](const std::optional<std::string>& value) {
+    return value && value->size() == 64 && std::all_of(value->begin(), value->end(), [](char c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+  };
+  const auto name = [](const std::string& s) {
+    if (s.empty() || s.size()>256 || !std::regex_match(s,std::regex("[A-Za-z0-9][A-Za-z0-9._/-]*"))) return false;
+    std::size_t start=0;
+    do { const auto end=s.find('/',start); const auto part=s.substr(start,end-start);
+      if (part.empty() || part=="." || part=="..") return false;
+      if (end==std::string::npos) return true;
+      start=end+1;
+    } while(true);
+  };
+  const bool selected = kind == "mirage.v41.target" && name(model_id) && name(served_model) &&
+      std::regex_match(source_revision,std::regex("[0-9a-f]{40}")) &&
+      kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && target_sm == "sm_121" && code_arch == "sm_121a" &&
+      quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && block_bytes == 19'910'656 && workspace_bytes_per_token == 11'149'568 &&
+      layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510" && hex(build_id) &&
+      std::all_of(package_sha256.begin(),package_sha256.end(),[&](const auto& v){return hex(v);}) &&
+      std::all_of(activation_sha256.begin(),activation_sha256.end(),[&](const auto& v){return hex(v);}) &&
+      architecture_profile == "deepseek-v41-flash-nvfp4-sm121a-v1" &&
+      hex(composition_sha256) && hex(source_layout_sha256) &&
+      (overlay_sha256.empty() || hex(overlay_sha256));
+  const bool legacy = !architecture_profile && !composition_sha256 && !source_layout_sha256;
+  if (!((schema_version == 1 && !release_build_id && legacy) || (schema_version == 2 && digest && legacy) ||
+        (schema_version == 3 && digest && selected)))
     throw std::runtime_error("target provenance schema/release identity differs");
 }
 
@@ -700,6 +727,12 @@ void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
                                 {"workspace_bytes_per_token", p.workspace_bytes_per_token},
                                 {"layout_sha256", p.layout_sha256}, {"served_model", p.served_model}};
     if (p.release_build_id) ready["provenance"]["release_build_id"] = *p.release_build_id;
+    if (p.schema_version == 3) {
+      ready["provenance"]["architecture_profile"] = *p.architecture_profile;
+      ready["provenance"]["composition_sha256"] = *p.composition_sha256;
+      ready["provenance"]["source_layout_sha256"] = *p.source_layout_sha256;
+      if (p.overlay_sha256.empty()) ready["provenance"]["overlay_sha256"] = nullptr;
+    }
   }
   write(ready);
 

@@ -232,7 +232,12 @@ def _validate_replacement(tensors, extent):
 
 
 def load_composition_lock(path: Path) -> CompositionLock:
-    value=_read(path); _fields(value,'schema_version kind recipe source replacement composition_sha256','composition lock')
+    return parse_composition_lock(_read(path))
+
+
+def parse_composition_lock(value: dict) -> CompositionLock:
+    """Admit a portable lock already decoded by a duplicate-rejecting reader."""
+    _fields(value,'schema_version kind recipe source replacement composition_sha256','composition lock')
     _require(type(value['schema_version']) is int and value['schema_version']==1 and value['kind']=='mirage.model-composition-lock','unsupported lock schema')
     claimed=_hex(value['composition_sha256']); payload={k:v for k,v in value.items() if k!='composition_sha256'}
     _require(digest(payload)==claimed,'composition self-digest differs')

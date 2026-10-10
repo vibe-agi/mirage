@@ -173,12 +173,16 @@ fn dsv41_budget(effort: Effort) -> dsv41::Effort {
 
 impl ModelCard {
     pub fn validate_backend(&self, info: &BackendInfo, expected: Option<&TargetProvenance>) -> Result<(), String> {
-        if info.model != self.backend_model || info.vocab_size != self.vocab_size {
+        let backend_model = if self.requires_nvfp4 {
+            expected.filter(|p| p.schema_version == 3).map_or(self.backend_model, |p| p.model_id.as_str())
+        } else { self.backend_model };
+        if info.model != backend_model || info.vocab_size != self.vocab_size {
             return Err(format!("backend identity differs for {}", self.frontend));
         }
         if self.requires_nvfp4 {
             let actual = info.provenance.as_ref().ok_or("NVFP4 backend provenance is missing")?;
             let expected = expected.ok_or("NVFP4 expected provenance is missing")?;
+            if expected.schema_version == 3 { expected.validate_nvfp4()?; }
             if actual != expected { return Err("NVFP4 backend provenance differs".into()); }
         }
         Ok(())
@@ -362,6 +366,19 @@ mod tests {
     }
 
     #[test]
+    fn composition_card_matches_base_identity_and_full_ready() {
+        let expected: TargetProvenance = serde_json::from_value(crate::engine::nvfp4_test_support::schema3()).unwrap();
+        let mut ready = BackendInfo { model: expected.model_id.clone(), vocab_size: DEEPSEEK_V41_NVFP4.vocab_size,
+            slots: vec![1_048_576], rollback: crate::engine::Rollback::Exact, prefill_chunk: 1,
+            sampling: false, rollback_points: false, fork: false, provenance: Some(expected.clone()) };
+        assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_ok());
+        ready.provenance.as_mut().unwrap().composition_sha256 = Some("f".repeat(64));
+        assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_err());
+        ready.provenance = Some(expected.clone()); ready.model = DEEPSEEK_V41_NVFP4.backend_model.into();
+        assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_err());
+    }
+
+    #[test]
     fn nvfp4_card_keeps_client_alias_and_requires_matching_provenance() {
         use crate::engine::{BackendInfo, Rollback, TargetProvenance};
         assert_eq!(DEEPSEEK_V41_NVFP4.served_model, "deepseek-v4.1-flash");
@@ -371,7 +388,8 @@ mod tests {
             release_build_id: None,
             schema_version: 1, kind: "mirage.v41.target".into(),
             model_id: DEEPSEEK_V41_NVFP4.backend_model.into(),
-            source_revision: "source".into(), overlay_sha256: "overlay".into(),
+            source_revision: "source".into(), overlay_sha256: Some("overlay".into()),
+            architecture_profile: None, composition_sha256: None, source_layout_sha256: None,
             kernel_id: "deepseek_v41.nvfp4_routed_expert.v1".into(), target_sm: "sm_121".into(), code_arch: "sm_121a".into(),
             quantization_id: "nvfp4-e2m1-e4m3-group16-w4a4-v1".into(),
             package_sha256: ["rank0".into(), "rank1".into()], build_id: "build".into(), activation_sha256: ["a0".into(), "a1".into()], block_bytes: 19_910_656, workspace_bytes_per_token: 11_149_568, layout_sha256: "layout".into(), served_model: "deepseek-v4.1-flash".into(),

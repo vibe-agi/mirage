@@ -21,6 +21,8 @@ import tempfile
 import time
 from typing import Any
 
+from mirage.model_composition import CompositionLock
+
 
 class BuildError(ValueError):
     """A requested build or release has unverified or incompatible inputs."""
@@ -1166,7 +1168,7 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
             "runtime_libraries": receipt["identity"]["runtime_libraries"]}, (receipt, receipt_pin)
 
 
-def derive_target(base: dict, release_build_id: str) -> dict:
+def derive_target(base: dict, release_build_id: str, *, composition: CompositionLock | None = None) -> dict:
     if not isinstance(release_build_id, str) or not HEX.fullmatch(release_build_id):
         raise BuildError("release ID must be a full SHA256")
     _strict(base, {"schema_version", "kind", "source_revision", "overlay_sha256",
@@ -1182,6 +1184,23 @@ def derive_target(base: dict, release_build_id: str) -> dict:
               "code_arch": "sm_121a", "quantization_id": "nvfp4-e2m1-e4m3-group16-w4a4-v1",
               "served_model": "deepseek-v4.1-flash", "block_bytes": 19_910_656,
               "workspace_bytes_per_token": 11_149_568}
+    if composition is not None:
+        from mirage.model_composition import ARCHITECTURE_PROFILE, _recipe
+        try:
+            _recipe(composition.recipe.to_dict())
+        except ValueError as exc:
+            raise BuildError("invalid composition recipe") from exc
+        if (composition.recipe.architecture_profile != ARCHITECTURE_PROFILE or
+                composition.recipe.base.model_id != composition.source.model_id or
+                composition.recipe.base.revision != composition.source.revision or
+                (composition.recipe.overlay is None) != (composition.replacement is None) or
+                not HEX.fullmatch(composition.source.normalized_layout_sha256)):
+            raise BuildError("composition identity differs")
+        pinned.update(model_id=composition.source.model_id, source_revision=composition.source.revision,
+                      served_model=composition.recipe.served_model,
+                      overlay_sha256=None if composition.replacement is None else composition.replacement.file.sha256)
+        if composition.replacement and composition.recipe.overlay.sha256 != composition.replacement.file.sha256:
+            raise BuildError("composition replacement differs")
     if any(base[key] != expected or (type(expected) is int and type(base[key]) is not int)
            for key, expected in pinned.items()):
         raise BuildError("target native allow-list differs")
@@ -1193,6 +1212,10 @@ def derive_target(base: dict, release_build_id: str) -> dict:
     value = dict(base)
     value["schema_version"] = 2
     value["release_build_id"] = release_build_id
+    if composition is not None:
+        value.update(schema_version=3, architecture_profile=composition.recipe.architecture_profile,
+                     composition_sha256=composition.composition_sha256,
+                     source_layout_sha256=composition.source.normalized_layout_sha256)
     return value
 
 
@@ -1210,14 +1233,14 @@ def _join_native_package_inventory(root: Path, inventory: list[dict]) -> None:
             raise BuildError(f"native package payload identity differs: {native.relative_path}")
 
 
-def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> tuple[dict, dict]:
+def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, composition: CompositionLock | None = None) -> tuple[dict, dict]:
     from mirage.adapters.deepseek_v41_native_overlay import OVERLAY_MODEL, OVERLAY_REVISION, PATCH_SHA256
     from mirage.adapters.deepseek_v41_nvfp4_pack import KERNEL_ID, QUANTIZATION_ID, load_nvfp4_kernel_layout
     from mirage.model_package import verify_model_package
     from mirage.resident_build import _canonical_sha256
     from mirage.errors import MirageError
     _strict(item, {"rank", "root", "inventory", "build_id", "package_sha256"}, "package")
-    if item["rank"] != rank or not all(isinstance(item[k], str) and HEX.fullmatch(item[k])
+    if type(item["rank"]) is not int or item["rank"] != rank or not all(isinstance(item[k], str) and HEX.fullmatch(item[k])
                                       for k in ("build_id", "package_sha256")):
         raise BuildError("package rank/identity differs")
     root = Path(item["root"]).expanduser().resolve(strict=True)
@@ -1242,6 +1265,47 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> 
     plan = _json(root / "plan.json")
     producer = _json(stage / "package-identity.json")
     source = _json(source_path)
+    if composition is not None:
+        from mirage.adapters.deepseek_v41_native_overlay import verify_nvfp4_composition_receipt
+        from mirage.model_composition import source_receipt, source_receipt_bytes
+        from .prepare import validate_nvfp4_profile
+        try:
+            receipt = verify_nvfp4_composition_receipt(stage, rank=rank, composition=composition)
+            validate_nvfp4_profile(stage, _json(stage / "nvfp4-profile.json"), layout=layout, composition=composition)
+        except (MirageError, OSError, ValueError) as exc:
+            raise BuildError("composition package admission failed") from exc
+        expected_build = hashlib.sha256(_canonical({"compiler_id": "mirage.deepseek_v41.nvfp4.v1",
+            "package_schema_version": 1, "target_sm": "sm_121", "kernel_id": KERNEL_ID,
+            "quantization_id": QUANTIZATION_ID, "kernel_layout_sha256": layout.layout_sha256,
+            "scratch_bytes": layout.scratch_bytes, "alignment": layout.alignment})).hexdigest()
+        if (source != source_receipt(composition.source) or
+                producer.get("source_receipt_sha256") != hashlib.sha256(source_receipt_bytes(composition.source)).hexdigest() or
+                producer.get("build_identity_sha256") != expected_build or item["build_id"] != expected_build or
+                common["source"]["sha256"] != _sha(source_path) or
+                common["layout"]["sha256"] != _sha(stage / "kernel-layout.json") or
+                common["tokenizer"]["sha256"] != composition.source.tokenizer_sha256 or
+                common["composition"]["sha256"] != _sha(stage / "composition-lock.json") or
+                common["overlay"] != (None if composition.replacement is None else {
+                    "bytes":composition.replacement.file.bytes,"sha256":composition.replacement.file.sha256})):
+            raise BuildError("composition package/common joins differ")
+        identity = model["identity"]
+        if (len(model.get("experts", [])) != 1 or model["experts"][0].get("owner") != f"rank{rank}" or
+                not isinstance(plan.get("routed_domains"), list) or not plan["routed_domains"]):
+            raise BuildError("native rank owner/route closure differs")
+        # Destination binding/profile/receipt bytes change on independent copy;
+        # portable release metadata is the immutable source and replacement authority.
+        names = ["package-identity.json", "kernel-layout.json", "composition-lock.json", "source-lock.json",
+                 "config.json", "hf_quant_config.json", "model.safetensors.index.json"]
+        if composition.replacement is not None:
+            names += ["overlay-manifest.json", "overlay-provenance.json", "overlay-verification.json"]
+        result = {"rank":rank,"build_id":expected_build,"package_sha256":item["package_sha256"],
+                  "inventory":inventory_pin,"tree_id":tree_id,
+                  "metadata":{name:_artifact(stage/name,stage) for name in names}}
+        return result, {"model_identity":identity,"plan":plan,
+                       "overlay_id":None if receipt["replacement"] is None else receipt["replacement"]["manifest_sha256"],
+                       "source_revision":composition.source.revision,"layout_sha256":layout.layout_sha256,
+                       "composition_sha256":composition.composition_sha256,
+                       "source_lock_sha256":composition.source.source_sha256,"verification":verified}
     overlay = _json(stage / "overlay-manifest.json")
     overlay_provenance = _json(stage / "overlay-provenance.json")
     overlay_verification = _json(stage / "overlay-verification.json")
@@ -1310,7 +1374,9 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path) -> 
 
 def _complementary_packages(facts: list[dict]) -> None:
     first, second = facts
-    if (first["overlay_id"] != second["overlay_id"] or
+    if (first.get("composition_sha256") != second.get("composition_sha256") or
+            first.get("source_lock_sha256") != second.get("source_lock_sha256") or
+            first["overlay_id"] != second["overlay_id"] or
             first["source_revision"] != second["source_revision"] or
             first["layout_sha256"] != second["layout_sha256"] or
             {key: value for key, value in first["model_identity"].items()
@@ -1335,7 +1401,7 @@ def _complementary_packages(facts: list[dict]) -> None:
 
 def _pair(config: dict, output: Path) -> dict:
     _strict(config, {"schema_version", "mode", "hosts", "packages", "common", "comparison", "target_inputs"}, "pair config")
-    if config["schema_version"] != 1 or config["mode"] != "pair":
+    if type(config["schema_version"]) is not int or config["schema_version"] not in (1, 2) or config["mode"] != "pair":
         raise BuildError("pair schema/mode differs")
     if not isinstance(config["hosts"], list) or len(config["hosts"]) != 2:
         raise BuildError("pair requires exactly two ranks")
@@ -1345,16 +1411,32 @@ def _pair(config: dict, output: Path) -> dict:
     a, b = (r[0]["identity"]["inputs"] for r in receipts)
     if a["source"] != b["source"] or a["authority_index_sha256"] != b["authority_index_sha256"] or a["dependencies"] != b["dependencies"]:
         raise BuildError("pair common source/dependencies differ")
-    _strict(config["common"], {"source", "layout", "overlay", "tokenizer"}, "common")
+    _strict(config["common"], {"source", "layout", "overlay", "tokenizer"} | ({"composition"} if config["schema_version"] == 2 else set()), "common")
     common = {}
     common_paths = {}
     for key, value in config["common"].items():
+        if config["schema_version"] == 2 and key == "overlay" and value is None:
+            common[key] = None
+            continue
         path, pin = _descriptor(value, key)
         common[key] = pin
         common_paths[key] = path
     if not isinstance(config["packages"], list) or len(config["packages"]) != 2:
         raise BuildError("package mapping requires ranks 0 and 1")
-    package_rows = [_package_mapping(item, rank, common, common_paths["source"])
+    composition = None
+    if config["schema_version"] == 2:
+        from mirage.model_composition import load_composition_lock
+        from .prepare import verify_nvfp4_composition_publication
+        try:
+            composition = load_composition_lock(common_paths["composition"])
+            roots = [Path(item["root"]).resolve().parent for item in config["packages"]]
+            if roots != [roots[0].parent / f"rank{rank}" for rank in (0, 1)]:
+                raise BuildError("composition packages require one paired publication")
+            verify_nvfp4_composition_publication(roots[0].parent, composition=composition)
+        except (OSError, ValueError) as exc:
+            raise BuildError("composition publication admission failed") from exc
+    package_rows = [_package_mapping(item, rank, common, common_paths["source"],
+                    **({"composition":composition} if composition is not None else {}))
                     for rank, item in enumerate(config["packages"])]
     packages = [row[0] for row in package_rows]
     _complementary_packages([row[1] for row in package_rows])
@@ -1366,6 +1448,8 @@ def _pair(config: dict, output: Path) -> dict:
     _, comparison_pin = _descriptor(config["comparison"]["evidence"], "comparison evidence")
     identity = {"hosts": list(hosts), "packages": packages, "common": common,
                 "comparison": {"status": config["comparison"]["status"], "evidence": comparison_pin}}
+    if composition is not None:
+        identity["composition"] = composition.to_dict()
     release_id = canonical_digest(identity, "mirage.v41.nvfp4.ordered-pair-release.v1")
     release = {"schema_version": 1, "kind": "mirage.v41.nvfp4.pair-release", "state": "candidate",
                "build_id": release_id, "identity": identity,
@@ -1390,9 +1474,9 @@ def _pair(config: dict, output: Path) -> dict:
                 _descriptor(desc, key)
         if [x["sha256"] for x in target_inputs["model_indices"]] != [x["package_sha256"] for x in packages]:
             raise BuildError("target native model-index file hashes differ")
-        target = derive_target(_json(target_path), release_id)
+        target = derive_target(_json(target_path), release_id, composition=composition)
         if (target["source_revision"] != package_rows[0][1]["source_revision"] or
-                target["overlay_sha256"] != common["overlay"]["sha256"] or
+                target["overlay_sha256"] != (None if common["overlay"] is None else common["overlay"]["sha256"]) or
                 target["layout_sha256"] != package_rows[0][1]["layout_sha256"]):
             raise BuildError("target source/overlay/layout facts differ from verified packages")
         if target.get("build_id") != packages[0]["build_id"]:

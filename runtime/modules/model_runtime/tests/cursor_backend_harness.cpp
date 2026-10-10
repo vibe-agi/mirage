@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
           p.schema_version, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id,
           p.target_sm, p.code_arch, p.overlay_sha256, p.quantization_id, p.build_id,
           p.layout_sha256, p.served_model, p.package_sha256, p.activation_sha256,
-          p.block_bytes, p.workspace_bytes_per_token, p.release_build_id};
+          p.block_bytes, p.workspace_bytes_per_token, p.release_build_id, p.architecture_profile, p.composition_sha256, p.source_layout_sha256};
     }
 #endif
     struct Stats {

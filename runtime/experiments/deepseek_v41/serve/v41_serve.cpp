@@ -998,6 +998,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   const auto facts = package_facts(manifest);
   if (target_manifest) {
     const auto& target = *target_manifest;
+    if (target.schema_version == 3) prefill::validate_composition_package(manifest.parent_path(), target, rank);
     require(facts.model_id == target.model_id && facts.source_revision == target.source_revision && facts.kernel_id == target.kernel_id &&
                 facts.target_sm == target.target_sm && facts.quantization_id == target.quantization_id &&
                 facts.layout_sha256 == target.layout_sha256 && facts.build_id == target.build_id &&
@@ -1029,7 +1030,8 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
         const auto expected_model = raw->target_manifest ? std::string_view(raw->target_manifest->model_id) : std::string_view(model_id);
         const auto expected_revision = raw->target_manifest ? std::string_view(raw->target_manifest->source_revision) : std::string_view("dba1be0a40aa45a94ad051997016db3960a90277");
         // TargetManifestV1 validates the immutable NVFP4 source identity above.
-        const auto expected_source_layout = raw->target_manifest
+        const std::string expected_source_layout = raw->target_manifest && raw->target_manifest->schema_version == 3
+            ? *raw->target_manifest->source_layout_sha256 : raw->target_manifest
             ? "9012923e7790b530f55b80917f76652aca9c43e5eb23fa9c5a593830cb4870c5"
             : "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b";
         bind_engram_tables(artifacts, *raw->activation, expected_model, expected_revision,
@@ -1933,7 +1935,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
           p.schema_version, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id, p.target_sm,
           p.code_arch, p.overlay_sha256, p.quantization_id, p.build_id, p.layout_sha256,
           p.served_model, p.package_sha256, p.activation_sha256, p.block_bytes,
-          p.workspace_bytes_per_token, p.release_build_id};
+          p.workspace_bytes_per_token, p.release_build_id, p.architecture_profile, p.composition_sha256, p.source_layout_sha256};
     }
     const auto steps = tp2::serve_leader(
         replica, ready_model, vocab,

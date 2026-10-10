@@ -201,6 +201,18 @@ fn env_parse<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
 }
 
 impl ServiceConfig {
+    /// Apply the admitted schema3 API identity while retaining the registered
+    /// card's encoder, tokenizer and generation policy.
+    pub fn select_nvfp4_target(&mut self, target: &crate::engine::TargetProvenance) -> Result<(), String> {
+        target.validate_nvfp4()?;
+        if target.schema_version == 3 {
+            self.served_model = target.served_model.clone();
+            self.aliases = vec![target.served_model.clone()];
+            self.accept_any_model = false;
+        }
+        Ok(())
+    }
+
     pub fn from_env(card: &ModelCard) -> Result<Self, String> {
         let mut config = Self::for_card(card);
         for (name, target) in [
@@ -1750,6 +1762,16 @@ fn prepare_responses(service: &V4Service, headers: &HeaderMap, body: &[u8]) -> R
 
 #[cfg(test)]
 mod admission_tests {
+    #[test]
+    fn composition_target_selects_api_name_from_registered_card() {
+        let mut config=ServiceConfig::for_card(&crate::model_card::DEEPSEEK_V41_NVFP4);
+        let target: crate::engine::TargetProvenance=serde_json::from_value(crate::engine::nvfp4_test_support::schema3()).unwrap();
+        config.select_nvfp4_target(&target).unwrap();
+        assert_eq!(config.served_model,"custom/model");
+        assert_eq!(config.aliases,vec!["custom/model"]);
+        assert!(!config.accept_any_model);
+    }
+
     use super::*;
     use std::sync::{Condvar, atomic::{AtomicBool, AtomicUsize}};
     use axum::http::Request;

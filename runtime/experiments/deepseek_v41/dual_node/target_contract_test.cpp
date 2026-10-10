@@ -13,6 +13,7 @@ int main() {
       "deepseek_v41.nvfp4_routed_expert.v1",
       "nvfp4-e2m1-e4m3-group16-w4a4-v1");
   assert(nv.backend == mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1);
+  assert(require_v41_kernel(nv.kernel_id, nv.quantization_id).backend == nv.backend);
   bool rejected = false;
   try {
     static_cast<void>(require_v41_target(nv.model_id, nv.revision, nv.kernel_id, "stale"));

@@ -92,7 +92,7 @@ add_library(mirage_deepseek_v41_target_manifest STATIC target_manifest.cpp)
 target_compile_features(mirage_deepseek_v41_target_manifest PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_target_manifest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
-target_link_libraries(mirage_deepseek_v41_target_manifest PUBLIC nlohmann_json::nlohmann_json)
+target_link_libraries(mirage_deepseek_v41_target_manifest PUBLIC nlohmann_json::nlohmann_json mirage_sha256)
 target_compile_options(mirage_deepseek_v41_target_manifest PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(mirage_deepseek_v41_target_manifest_test tests/target_manifest_test.cpp)
 target_link_libraries(mirage_deepseek_v41_target_manifest_test PRIVATE mirage_deepseek_v41_target_manifest mirage_sha256)

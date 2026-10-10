@@ -293,13 +293,7 @@ struct OwnerExecutor::Impl final {
     std::memcpy(uuid.data(), actual_uuid.bytes, uuid.size());
 
     const auto contract = runtime->contract();
-    const auto& target = require_v41_target(contract.kernel_id == kernel_id
-                                                ? "deepseek-ai/DeepSeek-V4.1-Flash"
-                                                : "nvidia/DeepSeek-V4.1-Flash-NVFP4",
-                                            contract.kernel_id == kernel_id
-                                                ? "dba1be0a40aa45a94ad051997016db3960a90277"
-                                                : "3431dde3247c13b5957f682b1e3c6fcae2566079",
-                                            contract.kernel_id, contract.quantization_id);
+    const auto& target = require_v41_kernel(contract.kernel_id, contract.quantization_id);
     native_nvfp4 = target.backend == native::V41ExpertBackend::nvfp4_v1;
     require(contract.target_sm == target_sm && contract.block_alignment == 4'096 &&
                 (target.backend == native::V41ExpertBackend::nvfp4_v1

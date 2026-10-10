@@ -123,11 +123,40 @@ def materialize_stage(stage: Path, mounts: list[dict]) -> None:
         verify({'path':str(destination),'bytes':row['bytes'],'sha256':row['sha256']})
 
 
+def _composition(stage, common):
+    from mirage.model_composition import load_composition_lock
+    if 'composition' not in common:
+        require(not (stage/'composition-lock.json').exists(), 'composition requires explicit release selection')
+        return None
+    pin = descriptor(stage/'composition-lock.json')
+    require({k:pin[k] for k in ('bytes','sha256')} == common['composition'], 'release composition bytes differ')
+    return load_composition_lock(stage/'composition-lock.json')
+
+
+def _documents(composition):
+    if composition is None:
+        return DOCUMENTS
+    base = tuple(name for name in DOCUMENTS if not name.startswith('overlay-'))
+    return (*base, 'composition-lock.json', 'composition-receipt.json', 'source-lock.json',
+            'config.json', 'hf_quant_config.json', 'model.safetensors.index.json', 'mounts.json',
+            *(('overlay-manifest.json','overlay-provenance.json','overlay-verification.json')
+              if composition.replacement is not None else ()))
+
+
+def _release_composition(release):
+    from mirage.model_composition import parse_composition_lock
+    value = release['identity'].get('composition')
+    require(('composition' in release['identity'].get('common',{})) == (value is not None), 'release composition selection differs')
+    return None if value is None else parse_composition_lock(value)
+
+
 def _package_observation(stage, rank, package, common, source):
     """Reuse producer admission and its full index/overlay/source joins."""
     row = {'rank':rank,'root':str(stage/'model'),'inventory':package['inventory'],
            'build_id':package['build_id'],'package_sha256':package['package_sha256']}
-    observed, plan = build._package_mapping(row, rank, common, source)
+    composition = _composition(stage, common)
+    observed, plan = build._package_mapping(row, rank, common, source,
+                       **({"composition":composition} if composition is not None else {}))
     plan.pop("verification", None)
     return observed, plan
 
@@ -158,9 +187,32 @@ def _fast_package(stage, rank, package, common, source, expected):
     producer = guard.get(stage/'package-identity.json')
     require(producer['tp_rank'] == rank and producer['build_identity_sha256'] == expected['build_id'],
             'release package rank/producer differs')
+    composition = _composition(stage, common)
+    if composition is not None:
+        # Full payload admission happened at release/reuse preparation. Exact
+        # acceptance document pins precede local binding/stat validation on reuse.
+        receipt = guard.get(stage/'composition-receipt.json')
+        names = {'activation.json','binding.json','config.json','hf_quant_config.json',
+                 'kernel-layout.json','memory-budget.json','model.safetensors.index.json',
+                 'model/model.index.json','mounts.json','nvfp4-profile.json','package-identity.json','source-lock.json'}
+        replacement = None
+        if composition.replacement is not None:
+            names |= {'overlay-manifest.json','overlay-provenance.json','overlay-verification.json'}
+            replacement = {'sha256':composition.replacement.file.sha256,
+                           'transform':composition.replacement.transform,
+                           'manifest_sha256':prepare._digest(guard.get(stage/'overlay-manifest.json'))}
+        require(type(receipt.get('schema_version')) is int and type(receipt.get('tp_rank')) is int and
+                receipt == {'schema_version':1,'kind':'mirage.nvfp4-composition-receipt',
+                'composition_sha256':composition.composition_sha256,
+                'source_lock_sha256':composition.source.source_sha256,'tp_rank':rank,
+                'model_index_sha256':expected['package_sha256'],
+                'files':{name:guard.sha(guard.regular(stage/name)) for name in sorted(names)},
+                'replacement':replacement}, 'composition receipt metadata differs')
     plan = {'model_identity':model['identity'],'plan':guard.get(root/'plan.json'),
-            'overlay_id':prepare._digest(guard.get(stage/'overlay-manifest.json')),
+            'overlay_id':None if composition is not None and composition.replacement is None else prepare._digest(guard.get(stage/'overlay-manifest.json')),
             'source_revision':producer['revision'],'layout_sha256':producer['kernel_layout_sha256']}
+    if composition is not None:
+        plan.update(composition_sha256=composition.composition_sha256,source_lock_sha256=composition.source.source_sha256)
     return expected,plan
 
 
@@ -170,7 +222,8 @@ def _rank_acceptance(stage, config, expected):
     from mirage.rule_h import read_mem_total
     profile = guard.get(stage/'nvfp4-profile.json')
     layout = load_nvfp4_kernel_layout(stage/'kernel-layout.json')
-    prepare.validate_nvfp4_profile(stage,profile,layout=layout)
+    composition = _composition(stage, config["common"])
+    prepare.validate_nvfp4_profile(stage,profile,layout=layout,composition=composition)
     require(profile['rank'] == config['rank'] and profile['resident_states'] == config['resident_states'] and
             profile['active_limit'] == config['active_limit'] and
             profile['mem_total_bytes'] == config['mem_total_bytes'] == read_mem_total(), 'profile allocation differs')
@@ -179,7 +232,7 @@ def _rank_acceptance(stage, config, expected):
                                  verify(config['source_verification']),expected)
     return {'schema_version':1,'kind':'mirage.v41.nvfp4.destination-acceptance',
             'rank':config['rank'],'mem_total_bytes':profile['mem_total_bytes'],'package':observed,
-            'documents':{name:{k:v for k,v in descriptor(stage/name).items() if k != 'path'} for name in DOCUMENTS},
+            'documents':{name:{k:v for k,v in descriptor(stage/name).items() if k != 'path'} for name in _documents(composition)},
             'profile_sha256':profile['profile_sha256'],
             'activation_canonical_sha256':profile['activation_sha256'],
             'memory_budget_canonical_sha256':profile['memory_budget_sha256'],'plan':plan}
@@ -204,6 +257,7 @@ def finalize_rank(config: dict) -> dict:
     require(type(rank) is int and rank in (0,1), 'invalid finalization rank')
     require(read_mem_total() == config['mem_total_bytes'], 'current host MemTotal differs')
     common = config['common']
+    composition = _composition(source, common)
     source_receipt = verify(config['source_verification'])
     expected = config['expected_package']
     if config.get('reuse_same_path'):
@@ -230,7 +284,7 @@ def finalize_rank(config: dict) -> dict:
                 (candidate/rel).mkdir(parents=True,exist_ok=True)
             elif path.is_file():
                 guard.regular(path)
-                if rel.as_posix() in ('binding.json','nvfp4-profile.json','publication.json','destination-completion.json'):
+                if rel.as_posix() in ('binding.json','nvfp4-profile.json','publication.json','destination-completion.json','composition-receipt.json'):
                     continue
                 (candidate/rel).parent.mkdir(parents=True,exist_ok=True)
                 require(shutil.disk_usage(candidate).free >= path.stat().st_size, 'insufficient copy space')
@@ -244,13 +298,16 @@ def finalize_rank(config: dict) -> dict:
                            expected_model_index_sha256=before['package_sha256'])
         layout = load_nvfp4_kernel_layout(candidate/'kernel-layout.json')
         profile = prepare.prepare_nvfp4_profile(candidate,rank=rank,
-                    resident_states=config['resident_states'],mem_total_bytes=config['mem_total_bytes'],layout=layout)
+                    resident_states=config['resident_states'],mem_total_bytes=config['mem_total_bytes'],layout=layout,composition=composition)
         profile['active_limit'] = config['active_limit']
         profile.pop('profile_sha256')
         profile['profile_sha256'] = prepare._digest(profile)
         guard.put(candidate/'activation.json',profile['activation'])
         guard.put(candidate/'memory-budget.json',profile['memory_budget'])
         guard.put(candidate/'nvfp4-profile.json',profile)
+        if composition is not None:
+            from mirage.adapters.deepseek_v41_native_overlay import write_nvfp4_composition_receipt
+            write_nvfp4_composition_receipt(candidate,rank=rank,composition=composition)
         receipt = inspect(candidate)
         # Completion is the final file; copied publication is never authority.
         guard.put(candidate/'destination-completion.json',receipt)
@@ -273,10 +330,22 @@ def _release(manifest):
 
 def _target(manifest, release):
     supplied = copy.deepcopy(manifest['target'])
+    composition = _release_composition(release)
     require(supplied.pop('release_build_id', None) == release['build_id'] and
-            supplied.get('schema_version') == 2, 'schema2 release join required')
+            supplied.get('schema_version') == (3 if composition else 2), 'target release/schema join required')
+    if composition is not None:
+        for name in ('architecture_profile','composition_sha256','source_layout_sha256'):
+            require(name in supplied, 'target composition field missing')
+            supplied.pop(name)
     supplied['schema_version'] = 1
-    require(build.derive_target(supplied,release['build_id']) == manifest['target'], 'target differs')
+    require(build.derive_target(supplied,release['build_id'],composition=composition) == manifest['target'], 'target differs')
+    if composition is not None:
+        for host in manifest['hosts']:
+            acceptance = host['acceptance']
+            require(acceptance['documents']['composition-lock.json'] == release['identity']['common']['composition'] and
+                    acceptance['plan'].get('composition_sha256') == composition.composition_sha256 and
+                    acceptance['plan'].get('source_lock_sha256') == composition.source.source_sha256,
+                    'target destination composition differs')
     require(supplied['package_sha256'] == [h['acceptance']['documents']['model/model.index.json']['sha256']
                                           for h in manifest['hosts']], 'target model-index file bytes differ')
     require(supplied['activation_sha256'] == [h['acceptance']['documents']['activation.json']['sha256']
@@ -858,7 +927,7 @@ def _http_local(payload, request=False):
         endpoint = '127.0.0.1:'+endpoint.rsplit(':',1)[1]
     data = None
     if request:
-        data = json.dumps({'model':'deepseek-v4.1-flash','max_tokens':manifest['request']['max_tokens'],
+        data = json.dumps({'model':manifest['target']['served_model'],'max_tokens':manifest['request']['max_tokens'],
                  'stream':False,'messages':[{'role':'user','content':manifest['request']['prompt']}]}).encode()
     url = 'http://'+endpoint+('/v1/messages' if request else '/healthz')
     req = urllib.request.Request(url,data=data,headers={'x-api-key':token,
@@ -914,7 +983,7 @@ def prepare_generation(draft: dict, state_dir: Path, output: Path) -> dict:
     base = dict(manifest['target'])
     base.update(package_sha256=[h['acceptance']['documents']['model/model.index.json']['sha256'] for h in manifest['hosts']],
                 activation_sha256=[h['acceptance']['documents']['activation.json']['sha256'] for h in manifest['hosts']])
-    manifest['target'] = build.derive_target(base,release['build_id'])
+    manifest['target'] = build.derive_target(base,release['build_id'],composition=_release_composition(release))
     manifest['generation_sha256'] = digest(manifest)
     validate_generation(manifest)
     publish_json(Path(output),manifest)
@@ -1020,7 +1089,7 @@ def generation_status(state_dir: Path) -> dict:
 
 def _check_health(health, manifest):
     require(health.get('status') == 'ok' and health.get('provenance') == manifest['target'] and
-            health.get('model') == 'deepseek-v4.1-flash', 'health provenance differs')
+            health.get('model') == manifest['target']['served_model'], 'health provenance differs')
     resident = health.get('resident') or {}
     diagnostic = manifest.get('purpose') == 'diagnostic'
     quantum = manifest['scheduling']['quantum'] if diagnostic else 4096
@@ -1046,7 +1115,7 @@ def _check_health(health, manifest):
 
 def _check_real_response(response, manifest):
     require(response.get('type') == 'message' and response.get('role') == 'assistant' and
-            response.get('model') == 'deepseek-v4.1-flash' and response.get('stop_reason') in ('end_turn','max_tokens','stop_sequence'),
+            response.get('model') == manifest['target']['served_model'] and response.get('stop_reason') in ('end_turn','max_tokens','stop_sequence'),
             'real response terminal state missing')
     count = (response.get('usage') or {}).get('output_tokens')
     require(type(count) is int and 0 < count <= manifest['request']['max_tokens'],

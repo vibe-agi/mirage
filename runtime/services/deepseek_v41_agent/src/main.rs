@@ -96,23 +96,12 @@ fn read_nvfp4_manifest(path: &str) -> Result<TargetProvenance, String> {
     let exact = match object.get("schema_version").and_then(Value::as_u64) {
         Some(1) => object.len() == 16 && !object.contains_key("release_build_id"),
         Some(2) => object.len() == 17 && object.contains_key("release_build_id"),
+        Some(3) => object.len() == 20,
         _ => false,
     };
     if !exact { return Err("NVFP4 target manifest field set differs".into()); }
     let p: TargetProvenance = serde_json::from_value(value).map_err(|e| format!("invalid NVFP4 target manifest: {e}"))?;
-    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    if p.kind != "mirage.v41.target" ||
-       p.model_id != "nvidia/DeepSeek-V4.1-Flash-NVFP4" ||
-       p.source_revision != "3431dde3247c13b5957f682b1e3c6fcae2566079" ||
-       p.kernel_id != "deepseek_v41.nvfp4_routed_expert.v1" || p.target_sm != "sm_121" ||
-       p.code_arch != "sm_121a" || p.quantization_id != "nvfp4-e2m1-e4m3-group16-w4a4-v1" ||
-       p.block_bytes != 19_910_656 || p.workspace_bytes_per_token != 11_149_568 ||
-       p.layout_sha256 != "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510" ||
-       p.served_model != "deepseek-v4.1-flash" || p.overlay_sha256 != "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5" || p.build_id.is_empty() || !hex(&p.overlay_sha256) ||
-       !hex(&p.build_id) || !hex(&p.layout_sha256) || p.package_sha256.iter().any(|s| !hex(s)) ||
-       p.activation_sha256.iter().any(|s| !hex(s)) {
-        return Err("NVFP4 target manifest identity is not the pinned allow-list".into());
-    }
+    p.validate_nvfp4()?;
     Ok(p)
 }
 
@@ -165,7 +154,20 @@ async fn serve(
             gain => gain,
         },
     };
-    let config = v4_service::ServiceConfig::from_env(card)?;
+    let expected = if card.requires_nvfp4 {
+        let path = std::env::var("MIRAGE_TARGET_MANIFEST").map_err(|_| "NVFP4 requires MIRAGE_TARGET_MANIFEST")?;
+        Some(read_nvfp4_manifest(&path)?)
+    } else { None };
+    let mut config = v4_service::ServiceConfig::from_env(card)?;
+    if let Some(target) = expected.as_ref().filter(|p| p.schema_version == 3) {
+        if std::env::var("MIRAGE_SERVED_MODEL").is_ok_and(|s| !s.is_empty() && s != target.served_model) {
+            return Err("MIRAGE_SERVED_MODEL differs from admitted target".into());
+        }
+        config.select_nvfp4_target(target)?;
+        if std::env::var("MIRAGE_MODEL_ALIASES").is_ok_and(|s| s.split(',').map(str::trim).any(|a| !a.is_empty() && a != target.served_model)) {
+            return Err("MIRAGE_MODEL_ALIASES differs from admitted target".into());
+        }
+    }
     let args: Vec<String> = std::env::var("MIRAGE_BACKEND_ARGS")
         .unwrap_or_default()
         .split_whitespace()
@@ -206,12 +208,6 @@ async fn serve(
     let setup = (|| -> Result<V4Service, String> {
         mode.validate_backend(backend.as_ref())?;
         let info = backend.info().clone();
-        let expected = if card.requires_nvfp4 {
-            let path = std::env::var("MIRAGE_TARGET_MANIFEST").map_err(|_| "NVFP4 requires MIRAGE_TARGET_MANIFEST".to_string())?;
-            Some(read_nvfp4_manifest(&path)?)
-        } else if !is_mock && !unverified {
-            None
-        } else { None };
         if card.requires_nvfp4 || (!is_mock && !unverified) {
             card.validate_backend(&info, expected.as_ref())?;
         }
@@ -526,7 +522,13 @@ mod target_manifest_tests {
     fn fixture(schema: u32) -> Value {
         let mut p: Value = serde_json::from_str(include_str!("../../../experiments/deepseek_v41/serve/tests/fixtures/target-schema1.json")).unwrap();
         p["schema_version"] = schema.into();
-        if schema == 2 { p["release_build_id"] = "f".repeat(64).into(); }
+        if schema >= 2 { p["release_build_id"] = "f".repeat(64).into(); }
+        if schema == 3 {
+            p["architecture_profile"]="deepseek-v41-flash-nvfp4-sm121a-v1".into();
+            p["composition_sha256"]="a".repeat(64).into();p["source_layout_sha256"]="b".repeat(64).into();
+            p["model_id"]="compatible/base".into();p["source_revision"]="1".repeat(40).into();
+            p["served_model"]="custom/model".into();p["overlay_sha256"]=serde_json::Value::Null;
+        }
         p
     }
     fn read(text: &str) -> Result<TargetProvenance, String> {
@@ -539,7 +541,7 @@ mod target_manifest_tests {
     }
     #[test]
     fn target_manifest_schema_valid_compatibility() {
-        for schema in [1, 2] {
+        for schema in [1, 2, 3] {
             let value = fixture(schema); let p = read(&value.to_string()).unwrap();
             assert_eq!(p.schema_version, schema);
             assert_eq!(p.build_id, "c".repeat(64));

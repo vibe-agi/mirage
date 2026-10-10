@@ -1436,7 +1436,7 @@ def test_generation_http_success_without_tokens_fails_cpu_fake():
     response={'type':'message','role':'assistant','model':'deepseek-v4.1-flash',
               'stop_reason':'end_turn','usage':{'output_tokens':0}}
     with pytest.raises(deploy.DeployError,match='nonzero'):
-        deploy._check_real_response(response,{'request':{'max_tokens':4}})
+        deploy._check_real_response(response,{'request':{'max_tokens':4},'target':_target_base()})
 
 
 def test_generation_controller_orders_ranks_and_requires_real_proof_cpu_fake(tmp_path,monkeypatch):
@@ -2037,3 +2037,60 @@ def test_guard_initialize_freezes_actual_image_labels_before_unit_cpu_fake(tmp_p
         guard.initialize(state,specification)
         assert len(calls)==2 and calls[0][:3]==['docker','image','inspect']
     assert ('image_labels' in intent)==bool(supplied),'caller input must remain unchanged'
+
+
+def _composition_target(patched=False):
+    from mirage.model_composition import (BaseIdentity, CompositionRecipe, CompositionLock,
+        Nvfp4SourceLock, SourceAudit, OverlayRecipe, ReplacementLock, FileLock)
+    base = BaseIdentity('compatible/base', '1'*40)
+    source = Nvfp4SourceLock(base.model_id, base.revision,
+        SourceAudit(base.model_id,base.revision,'a'*64,'a'*64,'b'*64,1,1,{},'c'*64),
+        (), 'd'*64,'e'*64,'f'*64)
+    patch = OverlayRecipe('tensor-replace','compatible/patch','2'*40,'patch.safetensors','3'*64) if patched else None
+    replacement = ReplacementLock(FileLock('patch.safetensors',1,'3'*64),'4'*64,()) if patched else None
+    return CompositionLock(CompositionRecipe('deepseek-v41-flash-nvfp4-sm121a-v1','custom/model',base,patch),source,replacement)
+
+
+@pytest.mark.parametrize('patched',[False,True])
+def test_composition_target_derivation(patched):
+    lock = _composition_target(patched)
+    base = _target_base()
+    base.update(model_id=lock.source.model_id,source_revision=lock.source.revision,
+                served_model=lock.recipe.served_model,overlay_sha256=lock.recipe.overlay.sha256 if patched else None)
+    result = derive_target(base,'f'*64,composition=lock)
+    assert result == dict(base,schema_version=3,release_build_id='f'*64,
+        architecture_profile=lock.recipe.architecture_profile,composition_sha256=lock.composition_sha256,
+        source_layout_sha256=lock.source.normalized_layout_sha256)
+    assert len(result)==20
+    for key,value in [('model_id','wrong/base'),('source_revision','2'*40),('served_model','wrong'),
+                      ('overlay_sha256','5'*64),('layout_sha256','6'*64),('block_bytes',1)]:
+        with pytest.raises(BuildError): derive_target(dict(base,**{key:value}),'f'*64,composition=lock)
+    missing = dict(base); missing.pop('overlay_sha256')
+    with pytest.raises(BuildError): derive_target(missing,'f'*64,composition=lock)
+    with pytest.raises(BuildError): derive_target(base,'f'*64)
+
+
+def test_composition_deployment_probes_select_api_name(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    manifest,fake=_generation_fixture(tmp_path,monkeypatch)
+    manifest['target']['served_model']='custom/model'
+    health={'status':'ok','model':'custom/model','provenance':manifest['target'],
+            'resident':{'slot_count':4,'active_limit':4,'capacity':1048576,'quantum':4096,
+                        'prefill_duty_percent':50,'prefill_scheduling':'fixed'}}
+    deploy._check_health(health,manifest)
+    with pytest.raises(deploy.DeployError):deploy._check_health(dict(health,model='deepseek-v4.1-flash'),manifest)
+    response={'type':'message','role':'assistant','model':'custom/model','stop_reason':'end_turn',
+              'usage':{'output_tokens':1}}
+    deploy._check_real_response(response,manifest)
+    with pytest.raises(deploy.DeployError):deploy._check_real_response(dict(response,model='deepseek-v4.1-flash'),manifest)
+    token=tmp_path/'token';token.write_text('test-token');token.chmod(0o600)
+    host=dict(manifest['hosts'][0],api_token_file=str(token))
+    class Response:
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def read(self,n):return b'{}'
+    def request(req,**kwargs):
+        assert json.loads(req.data)['model']=='custom/model'
+        return Response()
+    monkeypatch.setattr(deploy.urllib.request,'urlopen',request)
+    deploy._http_local({'host':host,'manifest':manifest},request=True)

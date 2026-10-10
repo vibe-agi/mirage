@@ -204,6 +204,12 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
                                        {"workspace_bytes_per_token", p.workspace_bytes_per_token},
                                        {"layout_sha256", p.layout_sha256}, {"served_model", p.served_model}};
     if (p.release_build_id) capabilities["provenance"]["release_build_id"] = *p.release_build_id;
+    if (p.schema_version == 3) {
+      capabilities["provenance"]["architecture_profile"] = *p.architecture_profile;
+      capabilities["provenance"]["composition_sha256"] = *p.composition_sha256;
+      capabilities["provenance"]["source_layout_sha256"] = *p.source_layout_sha256;
+      if (p.overlay_sha256.empty()) capabilities["provenance"]["overlay_sha256"] = nullptr;
+    }
   }
   if (executor) {
     capabilities["joint_max_rows"] = executor->max_rows();
