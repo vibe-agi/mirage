@@ -493,3 +493,60 @@ def test_base_only_rejects_unrelated_mounts(selected_publication,tmp_path):
         prepare.publish_nvfp4_profiles(stages[0].parent,None,rank=0,resident_states=4,
             output=tmp_path/'bad-mount',mem_total_bytes=128*1024**3,composition=composition)
     assert not (tmp_path/'bad-mount').exists()
+
+
+def _rewrite_unaffected_descriptor(stage, *, fault):
+    """Refresh every ordinary hash/join/binding; only semantic geometry is wrong."""
+    model=stage/'model';root=overlay._json(model/'model.index.json')
+    plan=overlay._json(model/'plan.json');resident=overlay._json(model/'resident/index.json')
+    view_id='resident.layers.11.attn.wo_b.weight.rank0'
+    for rows in (plan['resident_operands'],resident['views']):
+        row=next(row for row in rows if row['view_id']==view_id)
+        if fault=='shape':row.update(shape=[3,2],element_strides=[2,1])
+        else:row['dtype']='uint8'
+    root['plan']['index_sha256']=_write_json(model/'plan.json',plan)
+    resident['plan_sha256']=root['plan']['index_sha256']
+    root['resident']['index_sha256']=_write_json(model/'resident/index.json',resident)
+    root_sha=_write_json(model/'model.index.json',root)
+    for name in ('activation.json','memory-budget.json','mounts.json'):
+        value=overlay._json(stage/name);value['model_index_sha256']=root_sha
+        if name=='memory-budget.json':value['plan_sha256']=root['plan']['index_sha256']
+        _write_json(stage/name,value)
+    (stage/'binding.json').unlink()
+    bind_model_package(model,stage/'binding.json',expected_model_index_sha256=root_sha)
+
+
+@pytest.mark.parametrize('patched',[False,True])
+@pytest.mark.parametrize('fault',['shape','dtype'])
+def test_public_composition_rejects_unaffected_native_geometry(selected_publication,tmp_path,patched,fault):
+    stages,prepare=selected_publication
+    patch=None
+    if patched:
+        patch=tmp_path/'layer10.safetensors';synthetic_patch(patch,layers=(10,))
+    composition=selected_composition(stages,patch)
+    _rewrite_unaffected_descriptor(stages[0],fault=fault)
+    if patched:
+        with pytest.raises(MirageError,match='native descriptor differs'):
+            overlay.make_nvfp4_overlay_manifest(stages,patch,composition=composition)
+    with pytest.raises(MirageError,match='native descriptor differs'):
+        prepare.publish_nvfp4_profiles(stages[0].parent,patch,rank=0,resident_states=4,
+            output=tmp_path/'bad-geometry',mem_total_bytes=128*1024**3,composition=composition)
+    assert not (tmp_path/'bad-geometry').exists()
+
+
+@pytest.mark.parametrize('patched',[False,True])
+def test_public_composition_receipt_rechecks_unaffected_geometry(selected_publication,tmp_path,patched):
+    stages,prepare=selected_publication
+    patch=None
+    if patched:
+        patch=tmp_path/'layer10.safetensors';synthetic_patch(patch,layers=(10,))
+    composition=selected_composition(stages,patch)
+    output=tmp_path/'published'
+    prepare.publish_nvfp4_profiles(stages[0].parent,patch,rank=0,resident_states=4,
+        output=output,mem_total_bytes=128*1024**3,composition=composition)
+    _rewrite_unaffected_descriptor(output/'rank0',fault='shape')
+    # Require semantic geometry failure, not merely a stale receipt hash.
+    with pytest.raises(MirageError,match='native descriptor differs'):
+        overlay.verify_nvfp4_composition_receipt(output/'rank0',rank=0,composition=composition)
+    with pytest.raises(MirageError,match='native descriptor differs'):
+        prepare.verify_nvfp4_composition_publication(output,composition=composition)

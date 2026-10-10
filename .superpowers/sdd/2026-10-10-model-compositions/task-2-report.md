@@ -134,3 +134,31 @@ The public package fixtures use real local payload files, hashing, bindings, con
 ## Concerns and scope
 
 No unresolved design blocker. Task 3 must explicitly select the same lock and use the paired publication verifier for build admission, then validate the rank profile where startup policy is required. Schema3 serving/target/native/Rust work is deliberately left to Task 3. Source download generalization remains out of scope. No SSH, live-service changes, model downloads, CUDA rebuilds or GPU testing occurred. The unrelated dirty `.superpowers/sdd/2026-10-07-v41-nvfp4/task-7d1-report.md` was preserved and will not be committed with this task.
+
+## Independent review fix round 1 — T2-1
+
+The Important finding was valid: `_composition_closure` narrowed tensor selection to the patch subset (or empty for base-only), and `_base_metadata` reused it as the entire native descriptor geometry authority. Thus rehashing an unaffected layer11 weight's shape/strides from `[2,3]`/`[3,1]` to `[3,2]`/`[2,1]`, or changing its dtype to uint8, could pass base-only publication or a layer10 replacement manifest after refreshing ordinary joins and local binding.
+
+The fix is confined to `_base_metadata`: native geometry is now independently derived from fixed profile shapes/dtypes for all wo_b layers0..39 when a composition is selected. Every present native wo_b descriptor is checked, including unaffected layers. The historical fixed profile's required tensor closure is retained in addition to selected replacement tensor presence. Selected tensors alone still determine the affected set and changed-byte accounting. No profile, transform, payload, binding or receipt check is relaxed; legacy no-composition descriptor checks remain unchanged. This shared admission covers manifest creation, inspection, profile preparation, binding and rank receipt/paired publication reopening.
+
+New public regressions mutate plan and resident descriptors together, refresh plan/resident/root hashes, activation/budget/mount joins and real local bindings, and leave payload bytes unchanged. They cover shape/stride and dtype faults for base-only and a layer10 patch while corrupting unaffected layer11. Further regressions publish valid base-only/patched packages, mutate the unaffected descriptor, then require both rank receipt and paired verifier to reject specifically at semantic native geometry admission, rather than merely rejecting a stale receipt hash.
+
+Exact red/green commands (same environment prefix as above):
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/tmp/mirage-composition-python:src:. python3 -m pytest -q tests/test_deepseek_v41_nvfp4_overlay.py -k unaffected_native_geometry
+```
+
+Before implementation: **4 failed, 36 deselected in 18.27 s**, each `DID NOT RAISE`. An earlier attempt produced three equivalent failures and one setup error from exhausted `/tmp` disk; only this task's old pytest192/193/195 temporary trees were removed before the clean red run. Repository files and other test trees were preserved.
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/tmp/mirage-composition-python:src:. python3 -m pytest -q tests/test_deepseek_v41_nvfp4_overlay.py -k 'unaffected_native_geometry or rechecks_unaffected_geometry'
+```
+
+After implementation: **6 passed, 36 deselected in 14.63 s**.
+
+```sh
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost PYTHONPATH=/tmp/mirage-composition-python:src:. python3 -m pytest -q tests/test_deepseek_v41_nvfp4_overlay.py tests/test_deepseek_v41_native_overlay.py tests/test_deepseek_v41_nvfp4_stage.py -k 'unaffected_native_geometry or rechecks_unaffected_geometry or selected_public_overlay_inventory or selected_publication_base_and_patch or nvfp4_overlay_preserves or rank_halves_reassembly or production_header_closure or legacy_public_api or thread_whole'
+```
+
+**17 passed, 167 deselected in 32.76 s**. `compileall` and `git diff --check` passed. The prior full 458-test suite was not repeated for this localized admission fix. Receipt schema and Task 3 consumer APIs are unchanged. Self-review confirms affected-byte accounting still uses only the selected tensors while geometry/presence no longer narrows with selection. The unrelated Task 7d1 dirty report remains untouched.

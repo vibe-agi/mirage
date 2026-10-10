@@ -258,6 +258,13 @@ def _base_metadata(stage, rank, closure, *, source_contract=_LEGACY_SOURCE):
     cursor = 0
     affected = []
     expected = closure.tensors()
+    # Replacement inventory controls changed bytes, never base geometry. Validate
+    # every native wo_b descriptor, including layers outside the historic patch.
+    geometry = (replace(_PRODUCTION, layers=tuple(range(40))).tensors()
+                if source_contract.composition is not None else expected)
+    required_geometry = (set(_PRODUCTION.tensors()) | set(expected)
+                         if source_contract.composition is not None else set(expected))
+    observed_geometry = set()
     for operand, view in zip(plan['resident_operands'], resident['views']):
         _require(view['view_id'] == operand['view_id'] and view['offset'] == cursor and
                  view['alignment'] == 4096, "base placement/order differs")
@@ -265,15 +272,18 @@ def _base_metadata(stage, rank, closure, *, source_contract=_LEGACY_SOURCE):
             _require(operand[field] == view['length' if field == 'bytes' else field],
                      "base operand descriptor differs")
         name = view['view_id'].removeprefix('resident.').removesuffix(f'.rank{rank}')
-        if name in expected:
-            dtype, shape = expected[name]
+        if name in geometry:
+            dtype, shape = geometry[name]
             _require(view['view_id'] == f'resident.{name}.rank{rank}' and
                      view['dtype'] == ('fp8_e4m3' if dtype == 'F8_E4M3' else 'uint8') and
                      view['element_bytes'] == 1 and view['shape'] == [shape[0], shape[1] // 2] and
                      view['element_strides'] == [shape[1] // 2, 1], "affected native descriptor differs")
+            observed_geometry.add(name)
+        if name in expected:
             affected.append(name)
         cursor = (cursor + view['length'] + 4095) // 4096 * 4096
     _require(len(plan['resident_operands']) == len(resident['views']) and cursor == closure.pack_bytes and
+             required_geometry <= observed_geometry and
              set(affected) == set(expected) and len(affected) == len(expected) and
              sum(math.prod(shape) // 2 for _, shape in expected.values()) == closure.changed_bytes,
              "affected/pack byte closure differs")
