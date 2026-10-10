@@ -1,12 +1,13 @@
 # V4.1 NVFP4 model compositions: controller validation
 
-The configuration path is implemented on `codex/v41-model-compositions` for
-the registered `deepseek-v41-flash-nvfp4-sm121a-v1` profile. Task 1, Task 2
-and Task 3 each received one independent-review fix round and then a clean
-scoped review. Task 4 adds the public workflow, cross-language integration and
-[operator commands](../operations/model-compositions.md). Whole-branch review,
-integration into `codex/v41-nvfp4` and feature-branch push are owned by the
-controller and will be recorded after they occur.
+The configuration path is implemented and integrated into `codex/v41-nvfp4`
+for the registered `deepseek-v41-flash-nvfp4-sm121a-v1` profile. All four tasks
+received independent review, one fix round each, and a clean scoped re-review.
+The whole-branch reviewer found no Critical or Important issues; its two Minor
+findings were fixed and independently re-reviewed before integration. The
+[operator commands](../operations/model-compositions.md) and
+[final independent review record](2026-10-10-model-compositions-review.md)
+are retained with the implementation.
 
 ## Task 4 behavior checked
 
@@ -108,18 +109,12 @@ new actual-child composition test was explicitly run. Ignored
 
 ## Decisions and limits
 
-The user authorized implementation of the recorded configuration design;
-another approval question is unnecessary. The existing isolated worktree was
-used, preserving the unrelated modified Task 7d1 scratch report. Lock creation
-is local/offline and does not download arbitrary repositories. Legacy target
-schemas 1/2 and their historical deployment documents remain closed;
-schema 3 is the configurable path. The Task 4 seat was reassigned after
-fresh-agent thread-limit errors; it ceased its earlier operations-preparation
-work and performed only Task 4. The controller will run one independent
-whole-branch review, then integrate/push the already authorized feature branch
-and remove only this task's temporary branch after verification. Identical-tree
-fast-forward does not require repeating these full suites; focused reruns cover
-any later fixes.
+The user authorized implementation, integration, push and temporary-branch
+cleanup. The existing isolated worktree was used, preserving the unrelated
+modified Task 7d1 report. Lock creation is local/offline; legacy target schemas
+1/2 remain compatibility paths and schema 3 is the configurable path. The
+chronological rulings below include the superseded fixture proposal and each
+behavior explicitly set aside by the final reviewer.
 
 The supported selection is one registered V4.1 NVFP4 base plus either no
 overlay or one paired `wo_b` tensor-replacement patch. Changing client model
@@ -127,3 +122,104 @@ text does not load weights. New weight packages, full-byte receipt admission
 and a fresh generation are required; KV state remains private to it. No result
 here qualifies model quality, GPU numerical correctness, throughput,
 1,048,576-token filling, long-duration stability or production deployment.
+
+## Final review, focused fix and delivery
+
+Whole-branch review covered `e507d78527daa23c4551b76470ec1fe45554713b` through
+`f8b188266b55d758b03037e7d0353f857e6177f5`. The one final fix wave,
+`e362064631f10ade1caf87f41a3fc61da75ef904`, aligned native optional-replacement
+name/path validation with Python and removed an extra source-loader EOF blank.
+The native fixture rebuilds all name-dependent lock/manifest/package/receipt
+pins, so rejection is caused by the name rule. Traversal acceptance reproduced
+before the fix (CTest exit 8); afterward the actual production library passed
+**25 composition name cases and 131 target cases** in the focused CTest
+(1/1 passed, 0.73 s), and the actual-child harness rebuilt. Valid punctuation,
+repository slash names, base-only and the inclusive 256-character boundary
+remain covered. The scoped final review found both findings addressed and no
+new breakage. No findings remain open.
+
+The controller independently inspected the external CPU CMake wrapper and its
+generated compile/link commands: `MIRAGE_CURSOR_TARGET_FIXTURE=1` is set, and
+the child links the library compiled from production `serve/target_manifest.cpp`.
+Final whole-range `git diff --check` passes. The focused native fix did not
+change Rust or the protocol; the earlier Rust/HTTP evidence remains the stated
+run, without claiming it was repeated. Python changed only by EOF whitespace
+in this final wave. No broad suite was redundantly repeated.
+
+Delivery was verified before this documentation closeout:
+
+- Fast-forward integrated the reviewed implementation into `codex/v41-nvfp4`.
+- Pushed and independently checked the remote branch at
+  `e362064631f10ade1caf87f41a3fc61da75ef904`; integrated tree
+  `595cfb0e94c2f69647bb11cd8f9e3113f07b4f49` exactly matched the reviewed branch.
+- Deleted only the local temporary `codex/v41-model-compositions` branch after
+  confirming that merge and remote push.
+- Retained this report, final review and all 14 rulings before cleaning this
+  plan's scratch workspace; other plan directories and the existing worktree
+  are preserved. The unrelated Task 7d1 report retains SHA-256
+  `8a943d8d20033e9d1fa82417e26655eb8a93221b4b191621e6bc87ed6e6c77f5`.
+- The closeout commit contains documentation and this plan's scratch-report
+  removals only; implementation files remain byte-identical to `e362064`.
+
+## Rulings I made
+
+These are every ledger ruling, in chronological order. The eighth was an
+intermediate permission superseded by the ninth; it is retained to make the
+change of decision explicit. Each consequence states the cost or evidence
+limit, rather than silently treating it as verified behavior.
+
+1. execute the recorded configuration design without another approval question — the user explicitly requested implementation after the A+B configuration/build design; developer instructions preserve that authorization over skill approval repetition — wrong scope would be reversible local rework.
+
+   **Consequence:** A mistaken interpretation of the authorized scope would require reversible local rework.
+
+2. use the existing isolated worktree rather than create another — git-dir differs from common-dir, no superproject, prior feature checkout is already isolated — preserve its one unrelated modified task-7d1-report.md.
+
+   **Consequence:** The cost of mistaken isolation would be conflicting edits; the unrelated report hash was explicitly preserved throughout.
+
+3. full-byte lock creation is local/offline; downloading any new model is outside this change — same-format configuration is the requested capability — network acquisition remains supported by explicit locked files where that CLI is used.
+
+   **Consequence:** Operators must acquire and authenticate complete new snapshots separately before using this configuration path.
+
+4. keep legacy schemas1/2 and historical narrow deployment documents closed; schema3 is the new configurable path — compatibility and truthful scope — new compositions must use documented new path.
+
+   **Consequence:** New compositions require schema3-aware binaries once and the documented new release path; legacy schemas do not gain configurable behavior.
+
+5. integrate and push to the existing codex/v41-nvfp4 feature branch after review, then delete this task temporary branch — user already authorized integration, pushing and cleanup; full NVFP4 qualification remains a separate active feature scope — do not blindly merge the entire unfinished feature into main or remove its externally managed worktree.
+
+   **Consequence:** The broader NVFP4 feature still needs its own qualification before integration into main; this delivery is on the feature branch.
+
+6. use meaningful final Task4 suites on the exact reviewed tree and focused checks for any later fixes; no redundant full suite after an identical-tree fast-forward — developer verification guidance takes precedence over generic finishing-skill repeat/menu steps — preserve exact commands/results and remote/tree identity in completion evidence.
+
+   **Consequence:** Later code changes still need covering checks; identical-tree integration and documentation cleanup add no new runtime coverage.
+
+7. Task4 assigned to the previously uninitialized /root/nvfp4_actual_prepare seat after three fresh-spawn attempts returned "agent thread limit reached" — no implementation had run in that seat for this plan, and its new explicit task replaces the stale preparation request — retain independent task/branch review and avoid stalling authorized work on thread allocation.
+
+   **Consequence:** A stale seat assignment could require task rework; its explicit replacement task and independent review preserved the intended scope.
+
+8. the CLI-to-publication integration may reconstruct a tiny stage fixture's source metadata/identity/plan/receipt around the actual CLI-generated lock, while executing unmodified public publication and identity/receipt verifiers — the existing two fixture families have different synthetic geometry/source inventories, and the spec explicitly allows small full-byte fixtures — report this as CLI-lock-to-publication evidence, not full production-size source compilation or GPU math; do not build an unrelated fixture framework.
+
+   **Consequence:** This intermediate proposal risked duplicating producer logic and overstating compiler proof; it was superseded by the next ruling and not used as acceptance.
+
+9. retain separate real-byte public lock-creation and paired-publication tests instead of adding100+ lines that manually reconstruct producer/index/plan/binding/activation identities solely to join incompatible tiny fixtures — this would mirror the producer implementation without verifying genuine source compilation; developer guidance favors meaningful tests, and the user explicitly favors concrete progress over artificial gates — exercise publication through its real file-loading CLI and unmodified publisher/verifiers, record the split honestly, and leave real full-source→stage→GPU artifact qualification as a stated later deployment limit. Whole-branch reviewer must assess this adjustment explicitly.
+
+   **Consequence:** No unified complete-source-to-service execution was proved; later exact deployed-artifact validation remains required.
+
+10. GPU numerical correctness, model quality and throughput remain unqualified by this code-only plan — reviewer declined because no GPU execution is in this scope and no performance claim is made — exact-artifact deployment could still expose numerical/performance issues, so later deployment must measure them.
+
+   **Consequence:** Actual GPU numerics, quality and performance remain unmeasured by this delivery and could reveal new issues.
+
+11. 1M filling and long-duration stability remain separate exact-artifact checks — this change preserves existing controls without exercising those loads — resource behavior under real long sessions remains unproved by this delivery.
+
+   **Consequence:** Real 1M resource behavior and long-session stability remain unproved by this code/data-flow validation.
+
+12. accept the explicitly separated source-lock and paired-publication fixture boundaries for this feature merge — whole-branch inspection found no material integration gap and reproducing the producer manually would not prove compilation — a complete real source-to-service run remains necessary for deployment qualification.
+
+   **Consequence:** The reviewer accepted boundary coverage for the feature merge, while a real source-to-service deployment run remains outstanding.
+
+13. operator-created locks prove adopted-byte reproducibility, not publisher authentication — that is the documented trust boundary and legacy authority checks remain — operators must independently authenticate newly selected model/patch bytes.
+
+   **Consequence:** A lock alone cannot establish that bytes came from the claimed publisher; new selections require independent origin authentication.
+
+14. configurable compositions use schema3 NVFP4; historical MXFP4 and old dual-node deployment instructions remain legacy paths — the registered compute/profile scope is unchanged — other architectures or legacy configurable deployment require separate implementation.
+
+   **Consequence:** Other architectures, quantization formats or configuration through legacy deployment paths need separate support work.
