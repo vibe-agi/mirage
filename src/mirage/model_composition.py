@@ -288,7 +288,7 @@ def source_receipt_bytes(source_lock):
 
 def create_composition_lock(recipe: CompositionRecipe, *, source: Path, tokenizer: Path, patch: Path | None = None) -> CompositionLock:
     from .adapters import deepseek_v41_nvfp4 as nv
-    from runtime.experiments.deepseek_v41.nvfp4.stage import load_verified_nvfp4_source
+    from .adapters.deepseek_v41_nvfp4_source import load_locked_nvfp4_source
     recipe=_recipe(recipe.to_dict()); source=Path(source).resolve()
     _require(not (source/'headers').exists(),'metadata-only evidence cannot create a lock')
     _require((recipe.overlay is None)==(patch is None),'recipe requires matching optional patch')
@@ -299,7 +299,7 @@ def create_composition_lock(recipe: CompositionRecipe, *, source: Path, tokenize
     nv.validate_nvfp4_profile(config,quant)
     files=tuple(hash_file(source/name) for name in sorted(set(inspection.shard_file_bytes)|{'config.json','hf_quant_config.json','model.safetensors.index.json'}))
     lock=Nvfp4SourceLock(recipe.base.model_id,recipe.base.revision,SourceAudit(**asdict(audit)),files,digest(config),digest(quant),TOKENIZER_SHA256)
-    verified=load_verified_nvfp4_source(source,source_lock=lock)
+    verified=load_locked_nvfp4_source(source,source_lock=lock)
     replacement=None
     if patch is not None:
         patch=Path(patch); before=file_identity(patch)

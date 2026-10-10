@@ -68,3 +68,16 @@ Schematic lock (digest placeholders are illustrative, not a loadable file):
 ```
 
 All exact source files are required in `.files`, sorted by path; the abbreviated example omits required quantization/index/shard entries. Lock loading rejects unknown/duplicate fields, missing explicit null replacement/overlay, malformed identities/digests/extents, unsafe names, mismatched recipe/source/patch joins, unsupported profile/tokenizer/transform and altered self-digests. Actual config/quantization compatibility is rechecked against bytes at source admission, not inferred from a caller-supplied digest.
+
+
+## Review fix round 1
+
+Two Important findings were reproduced with failing tests before changes: isolated `python3 -I` with only the installable `src/` package on its path failed lock creation with `ModuleNotFoundError: runtime`; selected metadata audit lacked `source_lock_sha256` (`KeyError` in the new regression).
+
+Moved the complete explicit-lock payload verification primitive into `mirage.adapters.deepseek_v41_nvfp4_source`. Its installable entry point is `load_locked_nvfp4_source(source: Path, *, source_lock: Nvfp4SourceLock) -> VerifiedNvfp4Source`. The verifier result type, scalar validation, ordinary-file checks and before/after identity helpers live there once. `stage` re-exports those helpers/type and delegates selected-lock admission; its existing `load_verified_nvfp4_source(..., source_lock=None)` API still owns legacy publisher-authority validation. `create_composition_lock` now imports only the installable `mirage` verifier. No experiment tree was packaged, and the complete verifier was not duplicated. Stage's existing `LocalFileIdentity` import remains available for compatibility.
+
+The isolated subprocess regression runs from a temporary directory outside the checkout, starts with `-I`, adds only `ROOT/src` (not the repository root), exercises public lock creation to its expected headers-only admission rejection, and asserts that no `runtime` module was imported. Existing real full-byte fixtures continue through the moved primitive for payload and scalar checking.
+
+Selected `source_audit` receipts now include `source_lock_sha256` and `source_authority: adopted-local-bytes`, retaining `metadata_only: true` and `payload_verified: false`. A regression supplies two locks with identical headers/audit but distinct full-payload expectations and verifies distinct selected-source digests in the receipts without claiming payload verification.
+
+Verification: both new regressions failed before the fix; initial targeted checks passed 3 tests afterward. Composition/stage/source run passed 117 tests and found 24 compatibility failures because the moved helpers had also removed stage's incidental `LocalFileIdentity` re-export. Restored that import and reran all 24 affected output-overlap cases successfully. `compileall` and `git diff --check` passed. No SSH, agents, live services, downloads or unrelated report edits occurred.

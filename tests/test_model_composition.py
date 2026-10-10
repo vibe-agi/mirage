@@ -51,7 +51,8 @@ def full_bytes(tmp_path,monkeypatch):
     monkeypatch.setattr(nv,'inspect_deepseek_v41_nvfp4',geometry)
     from runtime.experiments.deepseek_v41.nvfp4 import stage
     original=stage._verify_scalar_operands
-    monkeypatch.setattr(stage,'_verify_scalar_operands',lambda root,contract:original(root,contract,expected_count=12))
+    from mirage.adapters import deepseek_v41_nvfp4_source as source_verifier
+    monkeypatch.setattr(source_verifier,'_verify_scalar_operands',lambda root,contract:original(root,contract,expected_count=12))
     path=tmp_path/'recipe.json';path.write_text(json.dumps(recipe()))
     return root,tokenizer,load_composition_recipe(path)
 
@@ -207,3 +208,50 @@ def test_replacement_strict_inventory_and_recipe_join(full_bytes,tmp_path):
     value=lock.to_dict();value['replacement']={'file':{'path':'different.safetensors','bytes':100,'sha256':'a'*64},'header_sha256':'b'*64,'transform':'other','tensors':[]};value['composition_sha256']=digest({k:v for k,v in value.items() if k!='composition_sha256'})
     output=tmp_path/'bad.json';output.write_text(json.dumps(value))
     with pytest.raises(MirageError,match='transform'):load_composition_lock(output)
+
+
+def test_lock_creation_import_closure_outside_checkout(tmp_path):
+    """The shipped src package must reach validation without experiments imports."""
+    import subprocess, sys
+    script = '''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from mirage.errors import MirageError
+from mirage.model_composition import CompositionRecipe, BaseIdentity, create_composition_lock, ARCHITECTURE_PROFILE
+root = Path.cwd() / 'snapshot'
+root.mkdir()
+(root / 'headers').mkdir()
+recipe = CompositionRecipe(ARCHITECTURE_PROFILE, 'test-model', BaseIdentity('other/model', 'a'*40), None)
+try:
+    create_composition_lock(recipe, source=root, tokenizer=Path('unused'))
+except MirageError as exc:
+    assert 'metadata-only' in str(exc), str(exc)
+else:
+    raise AssertionError('headers-only source unexpectedly admitted')
+assert not any(name == 'runtime' or name.startswith('runtime.') for name in sys.modules)
+'''
+    result=subprocess.run([sys.executable,'-I','-c',script,str(ROOT/'src')],cwd=tmp_path,capture_output=True,text=True)
+    assert result.returncode==0,result.stdout+result.stderr
+
+
+def test_selected_audit_receipts_bind_payload_lock_even_with_same_headers(full_bytes,tmp_path):
+    from dataclasses import replace
+    from mirage.model_composition import write_composition_lock
+    from runtime.experiments.deepseek_v41.nvfp4.source_audit import main
+    root,tokenizer,r=full_bytes
+    first=create_composition_lock(r,source=root,tokenizer=tokenizer)
+    files=tuple(replace(f,sha256='f'*64) if f.path.endswith('.safetensors') else f for f in first.source.files)
+    second=replace(first,source=replace(first.source,files=files))
+    receipts=[]
+    for i,lock in enumerate((first,second)):
+        path=tmp_path/f'lock-{i}.json';write_composition_lock(path,lock)
+        output=tmp_path/f'audit-{i}.json'
+        assert main(['--source',str(root),'--composition-lock',str(path),'--output',str(output)])==0
+        receipt=json.loads(output.read_bytes())
+        assert receipt['source_lock_sha256']==lock.source.source_sha256
+        assert receipt['source_authority']=='adopted-local-bytes'
+        assert receipt['payload_verified'] is False and receipt['metadata_only'] is True
+        receipts.append(receipt)
+    assert receipts[0]['source_lock_sha256']!=receipts[1]['source_lock_sha256']
+    assert receipts[0]['shard_headers_sha256']==receipts[1]['shard_headers_sha256']

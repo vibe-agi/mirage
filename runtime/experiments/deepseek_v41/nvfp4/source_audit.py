@@ -128,6 +128,9 @@ def main(argv=None) -> int:
                 metadata_only=True, payload_verified=False,
                 normalized_layout_sha256=inspection.layout_sha256,
                 derivation=list(inspection.warnings))
+            if source_lock is not None:
+                receipt.update(source_lock_sha256=source_lock.source_sha256,
+                               source_authority='adopted-local-bytes')
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
     except MirageError as exc:
