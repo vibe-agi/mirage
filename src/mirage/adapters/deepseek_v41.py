@@ -15,6 +15,7 @@ from .deepseek_v41_fp4 import (
 )
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
+    from ..model_composition import Nvfp4SourceLock
     from .deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
 
 _ELEMENT_BYTES = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1, "I8": 1}
@@ -405,6 +406,6 @@ def inspect_deepseek_v41(config: dict, inspection: ModelInspection) -> DeepseekV
 
 
 def inspect_deepseek_v41_nvfp4(config: dict, inspection: ModelInspection, *,
-                               hf_quant_config: dict) -> DeepseekV41Contract:
+                               hf_quant_config: dict, source_lock: "Nvfp4SourceLock | None" = None) -> DeepseekV41Contract:
     from .deepseek_v41_nvfp4 import inspect_deepseek_v41_nvfp4 as _inspect
-    return _inspect(config, inspection, hf_quant_config=hf_quant_config)
+    return _inspect(config, inspection, hf_quant_config=hf_quant_config, source_lock=source_lock)

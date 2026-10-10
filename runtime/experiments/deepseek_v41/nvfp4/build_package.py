@@ -25,6 +25,7 @@ from mirage.adapters.deepseek_v41_nvfp4_pack import (
 )
 from mirage.adapters.deepseek_fp4 import DeepseekFp4ExpertSource
 from mirage.errors import MirageError
+from mirage.model_composition import Nvfp4SourceLock, verify_source_files, source_receipt, source_receipt_bytes
 from mirage.execution_build import ExecutionBuildContract, compile_execution_package
 from mirage.model import ExpertKey
 from mirage.physical import load_physical_manifest
@@ -86,7 +87,10 @@ def _json(path: Path, label: str) -> dict[str, object]:
     return value
 
 
-def _validate_source(source: Path) -> tuple[dict[str, object], dict[str, object]]:
+def _validate_source(source: Path, *, source_lock: Nvfp4SourceLock | None = None) -> tuple[dict[str, object], dict[str, object]]:
+    if source_lock is not None:
+        verify_source_files(source,source_lock)
+        return source_receipt(source_lock), {}
     receipt = _json(source / "acquisition.json", "source acquisition receipt")
     if (receipt.get("model_id") != MODEL_ID or receipt.get("revision") != REVISION or
             receipt.get("payload_verified") is not True or receipt.get("source_tree") != "task1-pinned"
@@ -139,17 +143,19 @@ def _expected_provider_contract(rank: int) -> dict[str, object]:
 
 def _validate_rank_plan(plan: dict[str, object], rank: int,
                         source_layout_sha256: str, kernel_layout_sha256: str,
-                        physical: object) -> None:
+                        physical: object, *, source_lock: Nvfp4SourceLock | None = None) -> None:
     if plan.get("schema_version") != 1 or plan.get("plan_kind") != "mirage-model-execution-plan": raise MirageError("rank plan schema is unsupported")
     identity = plan.get("identity")
     if not isinstance(identity, dict): raise MirageError("rank plan identity is missing")
     required = ("model_id", "revision", "source_layout_sha256", "target_sm",
                 "tokenizer_sha256", "graph_sha256")
     if any(not isinstance(identity.get(key), str) or not identity[key] for key in required): raise MirageError("rank plan identity is incomplete")
-    if (identity["model_id"] != MODEL_ID or identity["revision"] != REVISION or
+    if (identity["model_id"] != (source_lock.model_id if source_lock else MODEL_ID) or identity["revision"] != (source_lock.revision if source_lock else REVISION) or
             identity["source_layout_sha256"] != source_layout_sha256 or
             identity["target_sm"] != "sm_121" or identity.get("graph_variant") != f"deepseek-v41-flash-text-decode-tp2-rank{rank}" or
             len(identity["tokenizer_sha256"]) != 64 or any(c not in "0123456789abcdef" for c in identity["tokenizer_sha256"])): raise MirageError("rank plan identity does not match requested package")
+    if source_lock is not None and identity["tokenizer_sha256"] != source_lock.tokenizer_sha256:
+        raise MirageError("rank plan tokenizer differs from selected source lock")
     if identity.get("kernel_layout_sha256") not in (None, kernel_layout_sha256):
         raise MirageError("rank plan kernel layout differs from the loaded layout")
     if identity.get("kernel_id") not in (None, KERNEL_ID) or identity.get("quantization_id") not in (None, QUANTIZATION_ID):
@@ -190,7 +196,7 @@ def _validate_rank_plan(plan: dict[str, object], rank: int,
             raise MirageError("rank plan expert owner range/kernel/quantization differs")
     if seen_layers != set(range(40)):
         raise MirageError("rank plan routed domain layer set is incomplete")
-    full_graph = {"config_canonical_sha256": CONFIG_CANONICAL_SHA256,
+    full_graph = {"config_canonical_sha256": source_lock.config_sha256 if source_lock else CONFIG_CANONICAL_SHA256,
                   "provider_contract": _expected_provider_contract(rank), **graph}
     full_sha = hashlib.sha256(json.dumps(full_graph, sort_keys=True,
                                          separators=(",", ":"), allow_nan=False).encode()).hexdigest()
@@ -209,18 +215,39 @@ def _validate_rank_plan(plan: dict[str, object], rank: int,
 
 def build_package(source: Path, layout: Path, rank: int, output: Path, *,
                   physical_manifest: Path | None = None,
-                  rank_plan: Path | None = None) -> dict[str, object]:
+                  rank_plan: Path | None = None,
+                  source_lock: Nvfp4SourceLock | None = None) -> dict[str, object]:
     if type(rank) is not int or rank not in (0, 1): raise MirageError("rank must be 0 or 1")
     loaded = load_nvfp4_kernel_layout(layout); source = source.expanduser().resolve(); output = output.expanduser().resolve()
-    receipt, _ = _validate_source(source)
+    verified = None
+    if source_lock is not None:
+        from .stage import load_verified_nvfp4_source
+        verified = load_verified_nvfp4_source(source,source_lock=source_lock)
+        receipt = verified.receipt
+    else:
+        receipt, _ = _validate_source(source)
+    model_id = source_lock.model_id if source_lock else MODEL_ID
+    revision = source_lock.revision if source_lock else REVISION
+    config_sha = source_lock.config_sha256 if source_lock else CONFIG_CANONICAL_SHA256
+    quant_sha = source_lock.quantization_metadata_sha256 if source_lock else QUANTIZATION_METADATA_SHA256
+    source_layout = source_lock.normalized_layout_sha256 if source_lock else SOURCE_NORMALIZED_LAYOUT_SHA256
+    original_index = source_lock.audit.original_index_sha256 if source_lock else ORIGINAL_INDEX_SHA256
+    normalized_index = source_lock.audit.normalized_index_sha256 if source_lock else NORMALIZED_INDEX_SHA256
+    inventory_sha = source_lock.audit.inspection_inventory_sha256 if source_lock else SOURCE_INVENTORY_SHA256
     physical_path = physical_manifest if physical_manifest is not None else source / "physical-manifest.json"
     plan_path = rank_plan if rank_plan is not None else source / "rank-plan.json"
     physical, plan = load_physical_manifest(physical_path), _json(plan_path, "rank plan")
-    if (physical.model_id != MODEL_ID or physical.revision != REVISION or
-            physical.layout_sha256 != SOURCE_NORMALIZED_LAYOUT_SHA256 or
+    if (physical.model_id != model_id or physical.revision != revision or
+            physical.layout_sha256 != source_layout or
             Path(physical.source).expanduser().resolve() != source):
         raise MirageError("physical manifest does not match the pinned source inventory")
-    _validate_rank_plan(plan, rank, physical.layout_sha256, loaded.layout_sha256, physical)
+    _validate_rank_plan(plan, rank, physical.layout_sha256, loaded.layout_sha256, physical, source_lock=source_lock)
+    if verified is not None:
+        actual = {t.name:t for t in verified.inspection.tensor_records}
+        for block in physical.experts:
+            for tensor in block.tensors:
+                if actual.get(tensor.name) != tensor:
+                    raise MirageError('physical source operand differs from selected locked inventory')
     by_owner = [block for block in physical.experts if block.owner == f"rank{rank}"]
     if len(physical.experts) != 40 * 384 or len(by_owner) != 40 * 384 // 2: raise MirageError("physical manifest does not contain the complete 40x384 expert grid")
     expected_keys = {ExpertKey(layer, expert) for layer in range(40) for expert in range(384)}
@@ -243,15 +270,15 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
         if roles != EXPECTED_ROLES: raise MirageError(f"physical manifest expert roles are incomplete: {block.expert}")
     contract = DeepseekV41Nvfp4ExpertContract(
         5120, 2304, 40, 384, 6, 10.0, tuple(records),
-        CONFIG_CANONICAL_SHA256, physical.layout_sha256,
-        QUANTIZATION_METADATA_SHA256,
+        config_sha, physical.layout_sha256,
+        quant_sha,
     )
     if output.exists(): raise MirageError("refusing to overwrite an existing package")
     output.parent.mkdir(parents=True, exist_ok=True); stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     try:
         (stage / "inputs").mkdir(); shutil.copy2(physical_path, stage / "inputs/physical-manifest.json"); shutil.copy2(plan_path, stage / "plan.json")
         source_operand_sha256 = _source_operand_sha256(physical)
-        resident_inputs = {"schema_version": 1, "kind": "deepseek-v41-rank-resident-inputs", "model_id": MODEL_ID, "revision": REVISION, "tp_rank": rank, "source_layout_sha256": physical.layout_sha256, "kernel_layout_sha256": loaded.layout_sha256, "index_sha256": ORIGINAL_INDEX_SHA256, "operands": plan.get("resident_operands", [])}
+        resident_inputs = {"schema_version": 1, "kind": "deepseek-v41-rank-resident-inputs", "model_id": model_id, "revision": revision, "tp_rank": rank, "source_layout_sha256": physical.layout_sha256, "kernel_layout_sha256": loaded.layout_sha256, "index_sha256": original_index, "operands": plan.get("resident_operands", [])}
         resident_inputs_sha256 = _sha_value(resident_inputs)
         toolchain_sha256 = _sha_value({"code_arch": loaded.code_arch,
                                        "hardware_compute_capability": loaded.hardware_compute_capability,
@@ -274,7 +301,7 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
                                             "alignment": loaded.alignment})
         identity = {
             "schema_version": 1, "kind": "deepseek-v41-nvfp4-rank-package",
-            "model_id": MODEL_ID, "revision": REVISION, "tp_rank": rank,
+            "model_id": model_id, "revision": revision, "tp_rank": rank,
             "target_sm": HARDWARE_SM, "code_arch": CODE_ARCH,
             "kernel_id": KERNEL_ID, "quantization_id": QUANTIZATION_ID,
             # Keep layout_sha256 as the historical kernel-layout spelling;
@@ -282,19 +309,19 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
             "layout_sha256": loaded.layout_sha256,
             "source_layout_sha256": physical.layout_sha256,
             "kernel_layout_sha256": loaded.layout_sha256,
-            "config_sha256": CONFIG_CANONICAL_SHA256,
-            "quantization_metadata_sha256": QUANTIZATION_METADATA_SHA256,
-            "index_sha256": ORIGINAL_INDEX_SHA256,
-            "original_index_sha256": ORIGINAL_INDEX_SHA256,
-            "normalized_index_sha256": NORMALIZED_INDEX_SHA256,
-            "source_inventory_sha256": SOURCE_INVENTORY_SHA256,
+            "config_sha256": config_sha,
+            "quantization_metadata_sha256": quant_sha,
+            "index_sha256": original_index,
+            "original_index_sha256": original_index,
+            "normalized_index_sha256": normalized_index,
+            "source_inventory_sha256": inventory_sha,
             "source_operand_manifest_sha256": source_operand_sha256,
             "plan_sha256": _sha(plan_path),
             "physical_manifest_sha256": _sha(physical_path),
             "resident_inputs_sha256": resident_inputs_sha256,
             "tokenizer_sha256": plan["identity"]["tokenizer_sha256"],
-            "source_receipt_sha256": _sha(source / "acquisition.json"),
-            "gate_sha256": _sha(source / "task2-gate.json"),
+            "source_receipt_sha256": hashlib.sha256(source_receipt_bytes(source_lock)).hexdigest() if source_lock else _sha(source / "acquisition.json"),
+            "gate_sha256": None if source_lock else _sha(source / "task2-gate.json"),
             "controller_provenance_sha256": CONTROLLER_PROVENANCE_SHA256,
             "controller_source_receipt_sha256": CONTROLLER_SOURCE_RECEIPT_SHA256,
             "source_tree_sha256": SOURCE_TREE_SHA256,
@@ -305,12 +332,17 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
             "cutlass_sha256": cutlass_sha256,
             "cutlass_revision": loaded.cutlass_revision,
         }
+        if source_lock is not None:
+            for key in ('controller_provenance_sha256','controller_source_receipt_sha256','source_tree_sha256','source_metadata_sha256'):
+                identity.pop(key)
+            identity.update(source_authority='adopted-local-bytes',source_lock_sha256=source_lock.source_sha256,
+                            authority_sha256=source_lock.source_sha256)
         (stage / "package-identity.json").write_text(json.dumps(identity, sort_keys=True, indent=2) + "\n")
         (stage / "inputs/resident-inputs.json").write_text(json.dumps(resident_inputs, sort_keys=True, indent=2) + "\n")
         requested = tuple(sorted(block.expert for block in by_owner))
         build = ExecutionBuildContract(
             "mirage.deepseek_v41.nvfp4.v1", "mirage-expert-execution-package",
-            "routed-experts", CONFIG_CANONICAL_SHA256, HARDWARE_SM, KERNEL_ID, 1,
+            "routed-experts", config_sha, HARDWARE_SM, KERNEL_ID, 1,
             QUANTIZATION_ID,
             {"group_size": 16, "layout_sha256": loaded.layout_sha256,
              "source_layout_sha256": physical.layout_sha256},
@@ -321,11 +353,14 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
         if result.arena_slot_bytes != loaded.slot_bytes:
             raise MirageError("generic publication arena slot differs from loaded NVFP4 layout slot")
         memory = {"logical_source_bytes": sum(int(item["bytes"]) for item in receipt["files"]), "stored_block_bytes": result.pack_bytes, "useful_block_bytes": result.data_bytes, "arena_slot_bytes": result.arena_slot_bytes, "layout_slot_bytes": loaded.slot_bytes, "scratch_bytes": loaded.scratch_bytes, "padding_bytes": result.padding_bytes, "host_headroom_bytes": 8 * 1024**3}
-        (stage / "memory-receipt.json").write_text(json.dumps(memory, sort_keys=True, indent=2) + "\n"); (stage / "source-receipt.json").write_bytes((source / "acquisition.json").read_bytes())
+        (stage / "memory-receipt.json").write_text(json.dumps(memory, sort_keys=True, indent=2) + "\n"); (stage / "source-receipt.json").write_bytes(source_receipt_bytes(source_lock) if source_lock else (source / "acquisition.json").read_bytes())
         (stage / "publication.json").write_text(json.dumps({"atomic": True, "identity_sha256": hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "experts": len(requested)}, sort_keys=True, indent=2) + "\n")
         for path in stage.rglob("*"):
             if path.is_file():
                 with path.open("rb") as stream: os.fsync(stream.fileno())
+        if verified is not None:
+            from .stage import _check_files
+            _check_files(source,verified.identities)
         os.replace(stage, output)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True); raise
@@ -336,9 +371,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__); parser.add_argument("--source", type=Path, required=True); parser.add_argument("--layout", type=Path, required=True); parser.add_argument("--rank", type=int, choices=(0, 1), required=True); parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--physical-manifest", type=Path)
     parser.add_argument("--rank-plan", type=Path)
+    parser.add_argument("--composition-lock",type=Path)
     args = parser.parse_args()
+    from mirage.model_composition import load_composition_lock
+    source_lock = load_composition_lock(args.composition_lock).source if args.composition_lock else None
     print(json.dumps(build_package(args.source, args.layout, args.rank, args.output,
-        physical_manifest=args.physical_manifest, rank_plan=args.rank_plan), sort_keys=True, indent=2))
+        physical_manifest=args.physical_manifest, rank_plan=args.rank_plan,source_lock=source_lock), sort_keys=True, indent=2))
 
 
 if __name__ == "__main__": main()

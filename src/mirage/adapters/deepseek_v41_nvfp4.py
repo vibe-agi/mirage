@@ -8,6 +8,9 @@ import struct
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from ..model_composition import Nvfp4SourceLock
 
 from ..errors import MirageError
 from ..inspection import (
@@ -169,11 +172,11 @@ DeepseekV41Nvfp4ExpertContract.__module__ = __name__
 
 
 def inspect_deepseek_v41_nvfp4(config: dict, inspection: ModelInspection, *,
-                               hf_quant_config: dict) -> 'DeepseekV41Contract':
+                               hf_quant_config: dict, source_lock: Nvfp4SourceLock | None = None) -> 'DeepseekV41Contract':
     """Admit the complete V4.1 family with the native NVFP4 expert contract."""
     from .deepseek_v41 import _inspect_deepseek_v41_with_expert
     expert = inspect_deepseek_v41_nvfp4_experts(config, inspection,
-                                                hf_quant_config=hf_quant_config)
+                                                hf_quant_config=hf_quant_config, source_lock=source_lock)
     return _inspect_deepseek_v41_with_expert(config, inspection, expert)
 
 
@@ -220,10 +223,26 @@ def collect_nvfp4_expert_grid(
 
 def inspect_deepseek_v41_nvfp4_experts(
     config: dict, inspection: ModelInspection, *, hf_quant_config: dict,
+    source_lock: Nvfp4SourceLock | None = None,
 ) -> DeepseekV41Nvfp4ExpertContract:
     """Admit only the pinned 40 x 384 production source contract."""
     if type(config) is not dict or type(hf_quant_config) is not dict or not isinstance(inspection, ModelInspection):
         raise MirageError('NVFP4 admission requires config, quant metadata and inspection')
+    if source_lock is not None:
+        validate_nvfp4_profile(config, hf_quant_config)
+        if (_sha(_canonical(config)) != source_lock.config_sha256 or
+                _sha(_canonical(hf_quant_config)) != source_lock.quantization_metadata_sha256):
+            raise MirageError('NVFP4 config/quantization differs from selected lock')
+        audit = source_lock.audit
+        if (inspection.model_id != source_lock.model_id or inspection.revision != source_lock.revision
+                or inspection.layout_sha256 != source_lock.normalized_layout_sha256
+                or inspection.indexed_storage_bytes != audit.observed_bytes
+                or inspection.observed_storage_bytes != audit.observed_bytes
+                or _inventory_sha256(replace(inspection,indexed_storage_bytes=audit.declared_bytes)) != audit.inspection_inventory_sha256):
+            raise MirageError('NVFP4 inspection differs from selected source lock')
+        sources = collect_nvfp4_expert_grid(inspection,5120,2304,40,384)
+        return DeepseekV41Nvfp4ExpertContract(5120,2304,40,384,6,10.0,sources,
+            source_lock.config_sha256,inspection.layout_sha256,source_lock.quantization_metadata_sha256)
     if _sha(_canonical(config)) != CONFIG_CANONICAL_SHA256:
         raise MirageError('NVFP4 config differs from the pinned source')
     if _sha(_canonical(hf_quant_config)) != QUANTIZATION_METADATA_SHA256:
@@ -372,9 +391,20 @@ def _known_correction(audit: Nvfp4IndexAudit) -> bool:
         and audit.observed_bytes - audit.declared_bytes == 16_987_299_840)
 
 
-def audit_nvfp4_index(root: Path, *, model_id: str, revision: str) -> Nvfp4IndexAudit:
+def audit_nvfp4_index(root: Path, *, model_id: str, revision: str, source_lock: Nvfp4SourceLock | None = None) -> Nvfp4IndexAudit:
     """Audit full index/header closure without reading any tensor payload."""
     _, audit, config = _scan(root, model_id=model_id, revision=revision)
+    if source_lock is not None:
+        from dataclasses import asdict
+        if (model_id != source_lock.model_id or revision != source_lock.revision
+                or asdict(audit) != source_lock.audit.to_dict()):
+            raise MirageError('NVFP4 audit differs from selected lock')
+        quant = _json(_read(root / 'hf_quant_config.json'), 'quantization metadata')
+        validate_nvfp4_profile(config,quant)
+        if (_sha(_canonical(config)) != source_lock.config_sha256 or
+                _sha(_canonical(quant)) != source_lock.quantization_metadata_sha256):
+            raise MirageError('NVFP4 source metadata differs from selected lock')
+        return audit
     if audit.declared_bytes != audit.observed_bytes and not _known_correction(audit):
         raise MirageError('unpinned or unexplained NVFP4 index total_size mismatch')
     if model_id == MODEL_ID:
@@ -397,7 +427,7 @@ def _normalized_layout(source_layout: str, normalized_index: str) -> str:
                 + b'\0' + normalized_index.encode())
 
 
-def normalized_nvfp4_inspection(inspection: ModelInspection, audit: Nvfp4IndexAudit) -> ModelInspection:
+def normalized_nvfp4_inspection(inspection: ModelInspection, audit: Nvfp4IndexAudit, *, source_lock: Nvfp4SourceLock | None = None) -> ModelInspection:
     """Bind the corrected inventory to the original source; preserve raw files."""
     if not isinstance(inspection, ModelInspection) or not isinstance(audit, Nvfp4IndexAudit):
         raise MirageError('NVFP4 normalization requires an inspection and audit')
@@ -407,9 +437,13 @@ def normalized_nvfp4_inspection(inspection: ModelInspection, audit: Nvfp4IndexAu
             or inspection.observed_storage_bytes != audit.observed_bytes
             or _inventory_sha256(inspection) != audit.inspection_inventory_sha256):
         raise MirageError('NVFP4 inspection does not match its audited source inventory')
+    if source_lock is not None:
+        from dataclasses import asdict
+        if asdict(audit) != source_lock.audit.to_dict():
+            raise MirageError('NVFP4 correction differs from selected source lock')
     if audit.declared_bytes == audit.observed_bytes:
         return inspection
-    if not _known_correction(audit):
+    if source_lock is None and not _known_correction(audit):
         raise MirageError('unpinned or unexplained NVFP4 correction')
     provenance = (f'NVFP4 metadata-only index correction: original_index_sha256={audit.original_index_sha256}; '
         f'normalized_index_sha256={audit.normalized_index_sha256}; '
@@ -420,3 +454,24 @@ def normalized_nvfp4_inspection(inspection: ModelInspection, audit: Nvfp4IndexAu
     return replace(inspection, indexed_storage_bytes=audit.observed_bytes,
                    layout_sha256=_normalized_layout(audit.source_layout_sha256, audit.normalized_index_sha256),
                    warnings=inspection.warnings + (provenance,))
+
+
+def validate_nvfp4_profile(config: dict, quant: dict) -> None:
+    """Compare every semantic field; only named provenance metadata may differ."""
+    root = Path(__file__).with_name('profiles')
+    expected_config = _json(_read(root/'deepseek_v41_nvfp4_config.json'),'registered config')
+    expected_quant = _json(_read(root/'deepseek_v41_nvfp4_quant.json'),'registered quantization')
+    def semantics(value, *, config=False):
+        result = _json(_canonical(value),'profile')
+        if config:
+            for name in ('_name_or_path','_commit_hash','transformers_version'):
+                result.pop(name,None)
+            if isinstance(result.get('quantization_config'),dict):
+                result['quantization_config'].pop('producer',None)
+        else:
+            result.pop('producer',None)
+        return result
+    if _canonical(semantics(config,config=True)) != _canonical(semantics(expected_config,config=True)):
+        raise MirageError('unsupported NVFP4 semantic config profile')
+    if _canonical(semantics(quant)) != _canonical(semantics(expected_quant)):
+        raise MirageError('unsupported NVFP4 quantization profile')

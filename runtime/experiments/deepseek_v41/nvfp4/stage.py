@@ -43,6 +43,7 @@ from .build_package import (
     _json, _sha, _sha_value, _source_operand_sha256, _validate_rank_plan,
     _validate_source,
 )
+from mirage.model_composition import Nvfp4SourceLock, source_receipt, source_receipt_bytes, verify_source_files
 from .prepare import prepare_nvfp4_profile, validate_nvfp4_profile, _derive_profile, _publish_immutable
 
 TOKENIZER_SHA256 = 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b'
@@ -102,6 +103,7 @@ def _check_output_roots(output, *protected):
 @dataclass(frozen=True, init=False)
 class VerifiedNvfp4Source:
     """In-process verifier result, never decoded from a payload_verified claim."""
+    source_lock: Nvfp4SourceLock | None = None
     root: Path
     inspection: object
     contract: object
@@ -134,13 +136,15 @@ def _verify_scalar_operands(root, contract, *, expected_count=40 * 384 * 3 * 2):
     return len(scalars)
 
 
-def load_verified_nvfp4_source(source: Path) -> VerifiedNvfp4Source:
+def load_verified_nvfp4_source(source: Path, *, source_lock: Nvfp4SourceLock | None = None) -> VerifiedNvfp4Source:
     """Fully authenticate payloads, exact family inventory and all 92,160 scalars.
 
     Only the pinned index-total correction and the metadata-only unverified
     warning can be resolved. Generic Resident Build admission remains strict.
     """
     root = Path(source).expanduser().resolve()
+    if source_lock is not None:
+        return _load_locked_source(root, source_lock)
     _require(not (root / 'headers').exists(), 'metadata-only headers evidence cannot be a build source')
     names = ['config.json', 'hf_quant_config.json', 'model.safetensors.index.json',
              'acquisition.json', 'task2-gate.json']
@@ -183,13 +187,44 @@ def load_verified_nvfp4_source(source: Path) -> VerifiedNvfp4Source:
         'model_executed': False,
     }
     verified = object.__new__(VerifiedNvfp4Source)
-    for name, value in dict(root=root, inspection=inspection, contract=contract,
+    for name, value in dict(source_lock=None, root=root, inspection=inspection, contract=contract,
                             original_inspection=original, audit=audit, receipt=receipt,
                             gate=gate, files=files, identities=before, provenance=provenance).items():
         object.__setattr__(verified, name, value)
     _check_files(root, before)
     return verified
 
+
+
+def _load_locked_source(root, source_lock):
+    names = [f.path for f in source_lock.files]
+    before = _observe(root,names)
+    verify_source_files(root,source_lock)
+    original = nv._metadata_inspection(root,model_id=source_lock.model_id,revision=source_lock.revision)
+    audit = nv.audit_nvfp4_index(root,model_id=source_lock.model_id,revision=source_lock.revision,source_lock=source_lock)
+    normalized = nv.normalized_nvfp4_inspection(original,audit,source_lock=source_lock)
+    _require(original.warnings == (METADATA_WARNING,), 'unexplained NVFP4 metadata warning')
+    contract = nv.inspect_deepseek_v41_nvfp4(_json(root/'config.json','config'),normalized,
+        hf_quant_config=_json(root/'hf_quant_config.json','quantization'),source_lock=source_lock)
+    scalar_count = _verify_scalar_operands(root,contract)
+    _check_files(root,before)
+    receipt = source_receipt(source_lock)
+    inspection = replace(normalized,warnings=())
+    files = {row['path']:dict(row) for row in receipt['files']}
+    provenance = {'schema_version':1,'kind':'deepseek-v41-nvfp4-source-verification',
+        'model_id':source_lock.model_id,'revision':source_lock.revision,
+        'source_lock_sha256':source_lock.source_sha256,'source_authority':'adopted-local-bytes',
+        'acquisition_sha256':hashlib.sha256(source_receipt_bytes(source_lock)).hexdigest(), 'gate_sha256':None,
+        'audit':asdict(audit),'original_warnings':list(normalized.warnings),
+        'resolved_warnings':['full locked payload hashes and exact inventory',
+            'all source expert F32 scalars finite and positive', 'explicit locked index audit'],
+        'scalar_operands_verified':scalar_count,'normalized_source_layout_sha256':inspection.layout_sha256,
+        'files':files,'observed_file_identities':{k:asdict(v) for k,v in before.items()},'model_executed':False}
+    verified = object.__new__(VerifiedNvfp4Source)
+    for name,value in dict(source_lock=source_lock,root=root,inspection=inspection,contract=contract,
+            original_inspection=original,audit=audit,receipt=receipt,gate={},files=files,
+            identities=before,provenance=provenance).items():object.__setattr__(verified,name,value)
+    return verified
 
 def _rank(rank):
     _require(type(rank) is int and rank in (0, 1), 'rank must be 0 or 1')
@@ -205,18 +240,18 @@ def _compile_plans(verified, layout):
     plans = {}
     for rank in (0, 1):
         plan = compile_deepseek_v41_rank_plan(verified.contract, tp_rank=rank,
-            model_id=nv.MODEL_ID, revision=nv.REVISION, tokenizer_sha256=TOKENIZER_SHA256,
+            model_id=verified.inspection.model_id, revision=verified.inspection.revision, tokenizer_sha256=TOKENIZER_SHA256,
             max_positions=POSITIONS)
-        _validate_rank_plan(plan, rank, verified.inspection.layout_sha256, layout.layout_sha256, physical)
+        _validate_rank_plan(plan, rank, verified.inspection.layout_sha256, layout.layout_sha256, physical, source_lock=verified.source_lock)
         _require(plan['limits']['max_positions'] == POSITIONS and plan['limits']['max_sessions'] == 1,
                  'rank plan must use a full 1M lane')
         plans[rank] = plan
     return physical, plans
 
 
-def plan_nvfp4_stage_inputs(source: Path, *, layout: Path, tokenizer: Path, output: Path) -> dict:
+def plan_nvfp4_stage_inputs(source: Path, *, layout: Path, tokenizer: Path, output: Path, source_lock: Nvfp4SourceLock | None = None) -> dict:
     _check_output_roots(output, source)
-    verified = load_verified_nvfp4_source(source)
+    verified = load_verified_nvfp4_source(source, source_lock=source_lock)
     observed = _observe(layout.parent, [layout.name])
     tokenizer_identity = _identity(tokenizer)
     _require(_sha(tokenizer) == TOKENIZER_SHA256, 'tokenizer bytes differ from the pinned contract')
@@ -345,28 +380,33 @@ def _expert_admission(verified, inputs, package, rank, physical, plan, layout):
              'experts/index.json','experts/experts.pack']
     identities = _observe(package, names)
     resident_inputs = {'schema_version':1,'kind':'deepseek-v41-rank-resident-inputs',
-        'model_id':nv.MODEL_ID,'revision':nv.REVISION,'tp_rank':rank,
+        'model_id':verified.inspection.model_id,'revision':verified.inspection.revision,'tp_rank':rank,
         'source_layout_sha256':verified.inspection.layout_sha256,
-        'kernel_layout_sha256':layout.layout_sha256,'index_sha256':nv.ORIGINAL_INDEX_SHA256,
+        'kernel_layout_sha256':layout.layout_sha256,'index_sha256':verified.audit.original_index_sha256,
         'operands':plan['resident_operands']}
     authority_keys = ('controller_provenance_sha256','controller_source_receipt_sha256',
                       'source_tree_sha256','source_metadata_sha256')
     expected = {'schema_version':1,'kind':'deepseek-v41-nvfp4-rank-package',
-        'model_id':nv.MODEL_ID,'revision':nv.REVISION,'tp_rank':rank,
+        'model_id':verified.inspection.model_id,'revision':verified.inspection.revision,'tp_rank':rank,
         'target_sm':HARDWARE_SM,'code_arch':CODE_ARCH,'kernel_id':KERNEL_ID,'quantization_id':QUANTIZATION_ID,
         'layout_sha256':layout.layout_sha256,'source_layout_sha256':verified.inspection.layout_sha256,
-        'kernel_layout_sha256':layout.layout_sha256,'config_sha256':nv.CONFIG_CANONICAL_SHA256,
-        'quantization_metadata_sha256':nv.QUANTIZATION_METADATA_SHA256,
-        'index_sha256':nv.ORIGINAL_INDEX_SHA256,'original_index_sha256':nv.ORIGINAL_INDEX_SHA256,
-        'normalized_index_sha256':nv.NORMALIZED_INDEX_SHA256,'source_inventory_sha256':nv.SOURCE_INVENTORY_SHA256,
+        'kernel_layout_sha256':layout.layout_sha256,'config_sha256':verified.contract.config_canonical_sha256,
+        'quantization_metadata_sha256':verified.contract.expert.quantization_metadata_sha256,
+        'index_sha256':verified.audit.original_index_sha256,'original_index_sha256':verified.audit.original_index_sha256,
+        'normalized_index_sha256':verified.audit.normalized_index_sha256,'source_inventory_sha256':verified.audit.inspection_inventory_sha256,
         'source_operand_manifest_sha256':_source_operand_sha256(physical),
         'plan_sha256':_sha(inputs/f'rank{rank}/plan.json'),
         'physical_manifest_sha256':_sha(inputs/'physical-manifest.json'),
         'resident_inputs_sha256':_sha_value(resident_inputs),'tokenizer_sha256':TOKENIZER_SHA256,
         'source_receipt_sha256':verified.provenance['acquisition_sha256'],
         'gate_sha256':verified.provenance['gate_sha256'],
-        **{key:verified.receipt[key] for key in authority_keys}}
-    expected['authority_sha256'] = _sha_value({key:expected[key] for key in authority_keys})
+        **({key:verified.receipt[key] for key in authority_keys} if verified.source_lock is None else {})}
+    if verified.source_lock is None:
+        expected['authority_sha256'] = _sha_value({key:expected[key] for key in authority_keys})
+    else:
+        expected.update(source_authority='adopted-local-bytes',source_lock_sha256=verified.source_lock.source_sha256,
+                        authority_sha256=verified.source_lock.source_sha256)
+
     expected['toolchain_sha256'] = _sha_value({'code_arch':layout.code_arch,
         'hardware_compute_capability':layout.hardware_compute_capability,'cutlass_revision':layout.cutlass_revision,
         'kernel_id':KERNEL_ID})
@@ -379,7 +419,7 @@ def _expert_admission(verified, inputs, package, rank, physical, plan, layout):
     _require((package/'plan.json').read_bytes() == (inputs/f'rank{rank}/plan.json').read_bytes() and
              (package/'inputs/physical-manifest.json').read_bytes() == (inputs/'physical-manifest.json').read_bytes() and
              _json(package/'inputs/resident-inputs.json','resident inputs') == resident_inputs and
-             (package/'source-receipt.json').read_bytes() == (verified.root/'acquisition.json').read_bytes(),
+             (_json(package/'source-receipt.json','source receipt') == verified.receipt if verified.source_lock is not None else (package/'source-receipt.json').read_bytes() == (verified.root/'acquisition.json').read_bytes()),
              'expert source/plan/operand/resident input joins differ')
     publication = _json(package/'publication.json', 'expert publication')
     _require(publication == {'atomic':True,'identity_sha256':_sha_value(identity),'experts':40*192},
@@ -390,9 +430,9 @@ def _expert_admission(verified, inputs, package, rank, physical, plan, layout):
     keys = [(b['layer_id'],b['expert_id']) for b in index.get('blocks',[])]
     _require(index.get('owner') == f'rank{rank}' and len(keys) == len(set(keys)) and set(keys) == owned,
              'expert pool differs from rank owner closure')
-    _require(index.get('model_id') == nv.MODEL_ID and index.get('revision') == nv.REVISION and
+    _require(index.get('model_id') == verified.inspection.model_id and index.get('revision') == verified.inspection.revision and
              index.get('source_layout_sha256') == verified.inspection.layout_sha256 and
-             index.get('config_sha256') == nv.CONFIG_CANONICAL_SHA256 and
+             index.get('config_sha256') == verified.contract.config_canonical_sha256 and
              index.get('kernel_id') == KERNEL_ID and index.get('quantization_id') == QUANTIZATION_ID and
              index.get('arena_slot_bytes') == layout.slot_bytes and
              index.get('workspace') == {'bytes_per_token':layout.scratch_bytes,'max_tokens':1},
@@ -446,7 +486,7 @@ def _engram_descriptors(verified):
         _require(weight.offset+weight.storage_bytes <= scale.offset or scale.offset+scale.storage_bytes <= weight.offset,
                  'Engram operands overlap')
         result[layer] = {'schema_version':1,'kind':'deepseek-v41-engram-shard-store',
-            'model_id':nv.MODEL_ID,'revision':nv.REVISION,'source_layout_sha256':verified.inspection.layout_sha256,
+            'model_id':verified.inspection.model_id,'revision':verified.inspection.revision,'source_layout_sha256':verified.inspection.layout_sha256,
             'table':{'table_index':table_index,'layer_id':layer,'rows':weight.shape[0],
                 'artifact_id':f'engram.layer{layer}.rows.shard',
                 **{kind:{'offset':record.offset,'bytes':record.storage_bytes,
@@ -540,10 +580,11 @@ def _assemble_model(verified, candidate, rank, plan, expert_package, expert, rec
 
 
 def assemble_nvfp4_stage(source: Path, *, inputs: Path, rank: int, expert_package: Path,
-                         literal_evidence: Path, rope_literal: Path, output: Path) -> dict:
+                         literal_evidence: Path, rope_literal: Path, output: Path,
+                         source_lock: Nvfp4SourceLock | None = None) -> dict:
     _rank(rank)
     _check_output_roots(output, source, inputs, expert_package)
-    verified = load_verified_nvfp4_source(source)
+    verified = load_verified_nvfp4_source(source, source_lock=source_lock)
     inputs,expert_package = Path(inputs).resolve(),Path(expert_package).resolve()
     physical,plans,layout,input_identities = _load_inputs(verified,inputs)
     plan = plans[rank]
@@ -572,6 +613,7 @@ def assemble_nvfp4_stage(source: Path, *, inputs: Path, rank: int, expert_packag
         shutil.copyfile(inputs/'kernel-layout.json',candidate/'kernel-layout.json')
         shutil.copyfile(expert_package/'package-identity.json',candidate/'package-identity.json')
         _put(candidate/'source-verification.json',verified.provenance)
+        if source_lock is not None: _put(candidate/'source-lock.json',source_lock.to_dict())
         _put(candidate/'literal-provenance.json',literal_provenance)
         provenance = {'schema_version':1,'kind':'deepseek-v41-nvfp4-native-stage',
             'tp_rank':rank,'state':'incomplete-unbound','model_executed':False,
@@ -763,6 +805,8 @@ def main():
     assemble = commands.add_parser('assemble')
     for flag in ('source','inputs','expert-package','literal-evidence','rope-literal','output'):
         assemble.add_argument('--'+flag,type=Path,required=True)
+    plan.add_argument('--composition-lock',type=Path)
+    assemble.add_argument('--composition-lock',type=Path)
     assemble.add_argument('--rank',type=int,choices=(0,1),required=True)
     bind = commands.add_parser('bind')
     bind.add_argument('--stage',type=Path,required=True)
@@ -773,6 +817,10 @@ def main():
     pair.add_argument('--stage',type=Path,required=True)
     args = vars(parser.parse_args())
     command = args.pop('command')
+    lock_path = args.pop('composition_lock',None)
+    if lock_path is not None:
+        from mirage.model_composition import load_composition_lock
+        args['source_lock'] = load_composition_lock(lock_path).source
     try:
         result = {'plan':plan_nvfp4_stage_inputs,'assemble':assemble_nvfp4_stage,'bind':bind_nvfp4_stage,'check-pair':validate_nvfp4_stage_pair}[command](**args)
     except (MirageError,OSError) as exc:

@@ -566,7 +566,7 @@ def test_inodes_and_payloads_of_source_and_producer_stay_unchanged(synthetic_pai
 
 
 def test_bad_tokenizer_and_missing_literals_fail_closed(tmp_path,monkeypatch):
-    monkeypatch.setattr(stage,'load_verified_nvfp4_source',lambda source:SimpleNamespace(root=source))
+    monkeypatch.setattr(stage,'load_verified_nvfp4_source',lambda source, **kwargs:SimpleNamespace(root=source))
     source=tmp_path/'source'; source.mkdir()
     layout=PUBLIC/'kernel-layout.synthetic.json'
     tokenizer=tmp_path/'tokenizer.json'; tokenizer.write_bytes(b'synthetic wrong tokenizer')
@@ -606,7 +606,7 @@ def full_metadata_planning_fixture():
     # Private metadata-only planning fixture. It is NEVER a verified payload source.
     contract=nv.inspect_deepseek_v41_nvfp4(Nvfp4FullMetadataTest.config,normalized,
                                          hf_quant_config=Nvfp4FullMetadataTest.quant)
-    fixture=SimpleNamespace(root=Nvfp4FullMetadataTest.root,inspection=normalized,contract=contract,
+    fixture=SimpleNamespace(source_lock=None,root=Nvfp4FullMetadataTest.root,inspection=normalized,contract=contract,
         provenance={'synthetic_private_metadata_planning':True})
     layout=load_nvfp4_kernel_layout(PUBLIC/'kernel-layout.synthetic.json')
     physical,plans=stage._compile_plans(fixture,layout)

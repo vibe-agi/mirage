@@ -22,3 +22,6 @@ where = ["src"]
 
 [tool.ruff]
 target-version = "py39"
+
+[tool.setuptools.package-data]
+"mirage.adapters" = ["profiles/*.json"]

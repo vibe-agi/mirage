@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "kind": "mirage.model-composition",
+  "architecture_profile": "deepseek-v41-flash-nvfp4-sm121a-v1",
+  "served_model": "deepseek-v41-nvfp4-drowzeys",
+  "base": {
+    "model_id": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+    "revision": "3431dde3247c13b5957f682b1e3c6fcae2566079"
+  },
+  "overlay": {
+    "kind": "tensor-replace",
+    "model_id": "drowzeys/DeepSeek-V4.1-Flash-Abliterated-Cybersecurity-Unleashed",
+    "revision": "87bb9850e6f49fd20ad9c8516b7817215cbbf5fc",
+    "filename": "wo_b_l10_35.safetensors",
+    "sha256": "5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5"
+  }
+}

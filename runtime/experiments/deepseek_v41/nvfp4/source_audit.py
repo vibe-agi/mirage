@@ -102,16 +102,22 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', required=True, help='local snapshot or pinned public resolve URL')
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument("--composition-lock",type=Path)
     args = parser.parse_args(argv)
+    from mirage.model_composition import load_composition_lock
+    source_lock = load_composition_lock(args.composition_lock).source if args.composition_lock else None
+    model_id,revision = (source_lock.model_id,source_lock.revision) if source_lock else (MODEL_ID,REVISION)
     try:
         with tempfile.TemporaryDirectory(prefix='mirage-nvfp4-metadata-') as temporary:
             if args.source.startswith(('https://', 'http://')):
+                if source_lock is not None:
+                    raise MirageError('composition audit requires a complete local snapshot')
                 root = Path(temporary); _download_metadata(args.source, root)
             else:
                 root = Path(args.source)
-            audit = audit_nvfp4_index(root, model_id=MODEL_ID, revision=REVISION)
+            audit = audit_nvfp4_index(root, model_id=model_id, revision=revision,source_lock=source_lock)
             inspection = normalized_nvfp4_inspection(
-                _metadata_inspection(root, model_id=MODEL_ID, revision=REVISION), audit)
+                _metadata_inspection(root, model_id=model_id, revision=revision), audit,source_lock=source_lock)
             protected = {root/name for name in ('config.json', 'hf_quant_config.json',
                          'model.safetensors.index.json', 'receipt.json')}
             protected.update(root/name for name in inspection.shard_file_bytes)

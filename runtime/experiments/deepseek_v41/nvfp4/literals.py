@@ -11,6 +11,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from mirage.model_composition import Nvfp4SourceLock
 from . import guard
 
 WHEELS = Path(__file__).with_name('literal_wheels.json')
@@ -92,7 +93,7 @@ def acquire_wheels(output: Path, seconds: float):
     return {'files':len(rows),'bytes':sum(r['bytes'] for r in rows),'model_executed':False}
 
 
-def generate(source: Path, evidence: Path, output: Path):
+def generate(source: Path, evidence: Path, output: Path, *, source_lock: Nvfp4SourceLock | None = None):
     """Execute only under a separately established finite GPU owner/guard."""
     import torch
     from mirage.adapters import deepseek_v41_nvfp4 as nv
@@ -102,10 +103,15 @@ def generate(source: Path, evidence: Path, output: Path):
     )
     if torch.__version__ != '2.13.0+cu130' or torch.version.cuda != '13.0' or torch.cuda.get_device_capability() != (12,1):
         raise ValueError('pinned Torch/CUDA/device differs')
-    inspection = nv._metadata_inspection(source,model_id=nv.MODEL_ID,revision=nv.REVISION)
-    audit = nv.audit_nvfp4_index(source,model_id=nv.MODEL_ID,revision=nv.REVISION)
-    contract = nv.inspect_deepseek_v41_nvfp4(guard.get(source/'config.json'),
-          nv.normalized_nvfp4_inspection(inspection,audit),hf_quant_config=guard.get(source/'hf_quant_config.json'))
+    if source_lock is not None:
+        from .stage import load_verified_nvfp4_source
+        verified = load_verified_nvfp4_source(source,source_lock=source_lock)
+        contract = verified.contract
+    else:
+        inspection = nv._metadata_inspection(source,model_id=nv.MODEL_ID,revision=nv.REVISION)
+        audit = nv.audit_nvfp4_index(source,model_id=nv.MODEL_ID,revision=nv.REVISION)
+        contract = nv.inspect_deepseek_v41_nvfp4(guard.get(source/'config.json'),
+              nv.normalized_nvfp4_inspection(inspection,audit),hf_quant_config=guard.get(source/'hf_quant_config.json'))
     rope = compile_deepseek_v41_rope_literal(contract,ROPE_POSITIONS,device='cuda')
     if len(rope) != 268435456 or hashlib.sha256(rope).hexdigest() != FULL_SHA:
         raise ValueError('full unchanged RoPE literal differs')
@@ -119,6 +125,11 @@ def generate(source: Path, evidence: Path, output: Path):
        'positions':ROPE_POSITIONS,'bytes':len(rope),'sha256':FULL_SHA,'row_bytes':ROPE_ROW_BYTES,
        'device':torch.cuda.get_device_name(),'torch':torch.__version__,'cuda':torch.version.cuda,
        'frozen_oracle_prefixes':[row[0] for row in ROPE_PREFIXES],'direct_prefix_sha256':prefixes}
+    if source_lock is not None:
+        from .stage import _check_files
+        _check_files(verified.root,verified.identities)
+        receipt.update(model_id=source_lock.model_id,revision=source_lock.revision,
+                       source_lock_sha256=source_lock.source_sha256)
     output.parent.mkdir(parents=True,exist_ok=True)
     if output.exists() or output.with_name(output.name+'.json').exists(): raise ValueError('literal output exists')
     _write_new(output,rope)
@@ -133,7 +144,10 @@ def main():
     parser.add_argument('--source',type=Path)
     parser.add_argument('--evidence',type=Path)
     parser.add_argument('--seconds',type=float,default=3600)
+    parser.add_argument("--composition-lock",type=Path)
     args=parser.parse_args()
+    from mirage.model_composition import load_composition_lock
+    source_lock=load_composition_lock(args.composition_lock).source if args.composition_lock else None
     if args.command == 'layout': result=publish_layout(args.output)
     elif args.command == 'fixtures': result=prepare_fixtures(args.output)
     elif args.command == 'acquire-wheels':
@@ -141,7 +155,7 @@ def main():
         result=acquire_wheels(args.output,args.seconds)
     else:
         if args.source is None or args.evidence is None: raise ValueError('source and public fixture evidence required')
-        result=generate(args.source,args.evidence,args.output)
+        result=generate(args.source,args.evidence,args.output,source_lock=source_lock)
     print(json.dumps(result,sort_keys=True))
 
 

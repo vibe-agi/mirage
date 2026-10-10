@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from mirage.adapters.deepseek_v41_nvfp4 import (MODEL_ID, REVISION, SHARD_HEADERS_SHA256,
     CONFIG_CANONICAL_SHA256, QUANTIZATION_METADATA_SHA256, ORIGINAL_INDEX_SHA256)
 from mirage.errors import MirageError
+from mirage.model_composition import Nvfp4SourceLock, source_receipt_bytes
 
 DEFAULT_ENDPOINT = "https://hf-mirror.com"
 SHARD_COUNT = 48
@@ -196,7 +197,15 @@ def required_disk_bytes(source_bytes: int, final_bytes: int | None = None) -> di
             "final_package_bytes": final, "required_free_bytes": source_bytes + final}
 
 
-def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT) -> dict[str, object]:
+def acquire(revision: str, output: Path, endpoint: str = DEFAULT_ENDPOINT, *, source_lock: Nvfp4SourceLock | None = None) -> dict[str, object]:
+    if source_lock is not None:
+        if revision != source_lock.revision:
+            raise MirageError('acquisition revision differs from selected source lock')
+        from .stage import load_verified_nvfp4_source
+        verified = load_verified_nvfp4_source(output,source_lock=source_lock)
+        receipt = verified.receipt
+        _atomic(output/'acquisition.json',source_receipt_bytes(source_lock))
+        return receipt
     if revision != REVISION:
         raise MirageError("NVFP4 acquisition requires the pinned revision")
     output = output.expanduser().resolve(); output.mkdir(parents=True, exist_ok=True)
@@ -323,8 +332,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", required=True); parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
+    parser.add_argument("--composition-lock",type=Path)
     args = parser.parse_args()
-    print(json.dumps(acquire(args.revision, args.output, args.endpoint), sort_keys=True, indent=2))
+    from mirage.model_composition import load_composition_lock
+    source_lock = load_composition_lock(args.composition_lock).source if args.composition_lock else None
+    print(json.dumps(acquire(args.revision, args.output, args.endpoint,source_lock=source_lock), sort_keys=True, indent=2))
 
 
 if __name__ == "__main__":
