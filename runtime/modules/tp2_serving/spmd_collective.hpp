@@ -126,15 +126,15 @@ class SpmdCollective final {
         peer_(detail::connect_peer<Peer>(rank == 1, config_, activation_deadline(), cancelled_,
                                          limits_, retry)) {
     detail::require(rank_ < 2, "TP2 SPMD collective rank differs");
-    // ids[1] is the side communicator's identity (both ranks see the same flag).
+    // ids[1] (zero) only lengthens the frame when `side` is set, so both ranks
+    // must pass the same flag; the side communicator is split from comm_.
     std::array<ncclUniqueId, 2> ids{};
     const std::size_t count = side_ ? 2 : 1;
     const auto bytes = std::span(reinterpret_cast<std::byte*>(ids.data()),
                                  count * sizeof(ncclUniqueId));
     const auto hello = detail::bootstrap_frame(wire::MessageKind::hello, config_, 1, 0, true);
     if (rank_ == 0) {
-      for (std::size_t index = 0; index < count; ++index)
-        detail::nccl(ncclGetUniqueId(&ids[index]), "create TP2 SPMD NCCL identity");
+      detail::nccl(ncclGetUniqueId(&ids[0]), "create TP2 SPMD NCCL identity");
       detail::send_frame(*peer_, config_, hello, bytes, limits_, activation_deadline(),
                          cancelled_);
     } else {
@@ -145,9 +145,17 @@ class SpmdCollective final {
     }
     detail::nccl(ncclCommInitRank(&comm_, 2, ids[0], static_cast<int>(rank_)),
                  "initialize TP2 SPMD NCCL rank");
-    if (side_)
-      detail::nccl(ncclCommInitRank(&side_comm_, 2, ids[1], static_cast<int>(rank_)),
+    // The side communicator is split from the main one with shared resources:
+    // a separately initialized communicator needs its own ~34 MB proxy pool in
+    // /dev/shm, which a container's default 64 MB cannot hold next to the
+    // first. ids[1] stays in the identity frame so both ranks must agree on
+    // `side` (the frame size differs otherwise).
+    if (side_) {
+      ncclConfig_t side_config = NCCL_CONFIG_INITIALIZER;
+      side_config.splitShare = 1;
+      detail::nccl(ncclCommSplit(comm_, 0, static_cast<int>(rank_), &side_comm_, &side_config),
                    "initialize TP2 SPMD side NCCL rank");
+    }
     const auto ready = detail::bootstrap_frame(wire::MessageKind::ready, config_, 1, 0, false);
     if (rank_ == 1) {
       detail::send_frame(*peer_, config_, ready, {}, limits_, activation_deadline(), cancelled_);
