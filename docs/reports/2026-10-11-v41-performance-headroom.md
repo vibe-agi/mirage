@@ -173,3 +173,32 @@ reports' numbers for the same configuration:
 
 Prefill is unchanged, as expected: more than 16 rows use the CUTLASS path. The
 remaining decode items in the next-steps list above still apply.
+
+## Step 2: batched M1 owner on the grouped kernel (commit `0dc60a4`)
+
+`nvfp4_owner_batch_m1` now runs its gate/up and W2 projections through the
+grouped body. The operator sets `MIRAGE_V41_NVFP4_BATCHED_OWNER=1`; the
+earlier default was 0.
+
+Correctness:
+- A 3-route owner layer takes 0.314 ms, versus 0.395 ms per-route and
+  0.751 ms legacy.
+- FP32 partials match the per-route path byte-for-byte (58/58 cases, 1–6
+  routes; `batched_owner_check.cu`).
+- The FFN gate passed on both GPUs.
+- `--generate` tokens and proof hash are unchanged from `dd6e5c0`.
+
+Running generation: `cafc8e9f1cf6…`, release `897f588076fe…`.
+
+| Measurement | `dd6e5c0` | `6c1c84b` | `0dc60a4` |
+| --- | ---: | ---: | ---: |
+| `--generate` warm decode median | 84.0 ms | 64.1 ms | 58.5 ms |
+| Owner GPU per layer, slower rank | 0.987 ms | 0.591 ms | 0.487 ms |
+| HTTP warm decode, 22-token prompt, 128 tokens | 11.53–11.67 tok/s | 14.95 / 15.14 tok/s | 15.98 / 16.32 tok/s |
+| HTTP 16K uncached prefill | 1,180–1,320 tok/s | 1,282 / 1,330 tok/s | 1,327 / 1,370 tok/s |
+| HTTP four concurrent 128-token requests | 9.94–10.79 tok/s | 12.15 / 12.18 tok/s | 12.15 / 12.38 tok/s |
+
+Joint decode (2–4 rows) still runs its experts one at a time through the
+gathered projections. Batching it the same way is the next owner-path step.
+The per-layer finite-flag sync is retained: deferring it would let a
+nonfinite layer feed later layers or a sampled token before detection.
