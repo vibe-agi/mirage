@@ -744,8 +744,12 @@ class OwnerStore final : public model::ExpertStorePort {
     }()};
     CUevent begin{}, end{};
     bool pending{};
-    double total_ms{};
-    std::uint64_t samples{};
+    double total_ms{}, host_ms{}, call_ms{};
+    std::uint64_t samples{}, host_samples{};
+    std::chrono::steady_clock::time_point dispatched{}, called{};
+    // Host time from routed dispatch entry to the all-reduce call, and of the
+    // call itself; together with the GPU interval they locate the wait.
+    void entered() { if (on) dispatched = std::chrono::steady_clock::now(); }
     void before(void* stream) {
       if (!on) return;
       if (begin == nullptr && (cuEventCreate(&begin, CU_EVENT_DEFAULT) != CUDA_SUCCESS ||
@@ -759,14 +763,23 @@ class OwnerStore final : public model::ExpertStorePort {
           total_ms += ms;
           if (++samples % 2560 == 0)
             std::cerr << "[v41-collective-timing] routed_fp32_allreduce samples=" << samples
-                      << " mean_ms=" << total_ms / static_cast<double>(samples) << '\n';
+                      << " mean_ms=" << total_ms / static_cast<double>(samples)
+                      << " host_dispatch_to_call_ms=" << host_ms / static_cast<double>(host_samples)
+                      << " host_call_ms=" << call_ms / static_cast<double>(host_samples) << '\n';
         }
       }
       pending = false;
       static_cast<void>(cuEventRecord(begin, static_cast<CUstream>(stream)));
+      called = std::chrono::steady_clock::now();
     }
     void after(void* stream, std::size_t tokens) {
       if (!on) return;
+      if (tokens == 1) {
+        const auto now = std::chrono::steady_clock::now();
+        host_ms += std::chrono::duration<double, std::milli>(called - dispatched).count();
+        call_ms += std::chrono::duration<double, std::milli>(now - called).count();
+        ++host_samples;
+      }
       pending = tokens == 1 && cuEventRecord(end, static_cast<CUstream>(stream)) == CUDA_SUCCESS;
     }
   };
@@ -775,6 +788,7 @@ class OwnerStore final : public model::ExpertStorePort {
   void dispatch_routed(std::size_t slot, const model::RoutedDispatch& request,
                        const std::atomic_bool& cancelled) override {
     const auto& launch = request.launch;
+    collective_timing_.entered();
     require(request.domain != nullptr && launch.descriptor != nullptr &&
                 launch.inputs != nullptr && launch.outputs != nullptr && launch.tokens != 0 &&
                 request.route_ids.size() == launch.tokens * top_k &&
