@@ -793,8 +793,12 @@ Guard behavior relied on here (2026-10-11 fixes):
 - Concurrent cleanups (ExecStopPost and controller stop) serialize, and a confirmed stop is never downgraded.
 - After a reboot, a previous-boot generation is confirmed once its exited container is removed by exact CID.
 - Before these fixes, either race could leave a state root refusing all new generations until a reboot.
-- The lease accepts any strictly newer authenticated sequence within 16 steps. A renewal that timed out before
-  the guard committed it no longer stops the generation; replays are still rejected.
+- A renewal that fails or times out no longer stops the generation. The controller gives up only after a rank's
+  renewals have failed for 15 s (half the lease).
+- The guard accepts any strictly newer authenticated sequence within 16 steps, so retries stay valid and replays
+  are still rejected.
+- The supervisor allows 3 restarts per hour, counted in process. After repeated stop tests, run
+  `systemctl --user restart mirage-supervisor` to reset the count; `KillMode=process` keeps the generation running.
 
 Serving container and decode settings (2026-10-12):
 - The serving container gets `--shm-size 256m` (`deploy.SHM_SIZE`). Each NCCL communicator keeps a ~34 MB proxy

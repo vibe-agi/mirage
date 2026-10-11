@@ -290,7 +290,7 @@ Remaining timeline at 51 ms/token under `nsys`:
 
 The next bit-exact lever is shared-expert N-split de-replication across ranks, estimated at about 3 ms/token.
 
-## Step 5: TP2 column-split shared expert (commits `3ca0403`, `a0d5bcd`, `601c46c`)
+## Step 5: TP2 column-split shared expert (commits `3ca0403`, `a0d5bcd`, `601c46c`, `76c5cbd`)
 
 Before this step, each rank read the whole FP8 shared expert, ~35 MB per layer, on a side stream. That stream competed with the routed owner for bandwidth.
 
@@ -311,9 +311,12 @@ Two deployment fixes were needed:
 - **Container `/dev/shm` is now 256 MB.** Each NCCL communicator keeps a ~34 MB proxy pool there, so Docker's 64 MB default fits only one.
   - The second communicator failed with ENOSPC ("unhandled system error").
   - `ncclCommSplit` with `splitShare` still allocates its own pool, so it did not help.
-- **The guard's lease accepts a skipped sequence.** A supervisor restart failed once: rank 0's renew call timed out while the rank placed its device copy, and the guard then rejected every later renewal (it required exactly +1).
-  - The guard now accepts any strictly newer authenticated sequence within 16 steps.
+- **Lease renewals tolerate a transient failure (`601c46c`, `76c5cbd`).** A supervisor restart failed once: rank 0's renew call overran its 4 s timeout while the rank placed its device copy.
+  - The controller loop did not catch that renewal's error (`controller-failure.json`: `TimeoutExpired`), so it unwound and stopped the starting generation. The later renew errors only followed that stop.
+  - The controller now gives up only after a rank's renewals have failed for half the 30 s lease. The operator's heartbeat thread retries the same way.
+  - The guard accepts any strictly newer authenticated sequence within 16 steps, so retries after a lost renewal don't desynchronize.
   - The renew timeout is 8 s.
+  - With the final operator, a stop without the pause file recovered unattended in 92–103 s.
 
 | Measurement | Before (sticky flag) | After |
 |---|---|---|
