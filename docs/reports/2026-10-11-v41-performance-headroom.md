@@ -1,0 +1,134 @@
+# V4.1 NVFP4 generality and performance headroom — 2026-10-11
+
+Scope: the deployed DeepSeek-V4.1-Flash-NVFP4 + drowzeys service on the two
+Sparks (release `7a51420831d8`, source `dd6e5c0`). This is an assessment
+with component measurements and one kernel prototype. It is not a
+qualification, and it changes no deployed code. Raw data and benchmark
+sources are in [data/2026-10-11-v41-owner-kernel](data/2026-10-11-v41-owner-kernel/).
+
+## Generality
+
+The engine core is model-independent. That covers the plugin ABI, the
+PackageRuntime (expert arena, page table, faults and io_uring NVMe reads),
+ModelRuntime/Plan, the session and cursor protocols, the TP2 replica/link,
+the sampler, and the offline package formats and validator.
+
+The served product is one model on one topology. The gaps, ranked by how
+much each blocks a new model or new hardware:
+
+1. **No generic serve composition.** `serve/v41_serve.cpp` is a hand-written
+   DeepSeek-V4.1 `main`. It hardcodes hidden 5120, vocab, top-6, 384 experts,
+   Engram, and 512K/1M plans. Qwen3 and GLM have backends but no serving path.
+2. **DeepSeek-shaped serving internals.** These include the state store,
+   layer-major prefill and the owner store. Three copies of the two-host
+   ClusterStore exist.
+3. **DeepSeek-only Rust frontend.** It has three compiled-in cards, a
+   hand-ported chat encoding, DSML tools and V4.1 token constants. V4.1 NVFP4
+   provenance is also hardcoded inside generic C++ (`session_backend_service.cpp`).
+4. **GB10 hardware assumptions.** The NVFP4 kernels are sm_121a-only, the
+   binary checks for 48 SMs, the arena is host-mapped unified memory, and it
+   uses device 0 only.
+5. **Fixed topology.** NCCL world is 2, with one GPU per host.
+
+On the offline side, the generic adapter registry contains only GLM; the
+production DeepSeek builds use one-off scripts. Context length (1M for NVFP4)
+and quantization are code changes, not configuration. Compositions may only
+replace `wo_b`.
+
+API gaps:
+- no stop sequences;
+- `cache_control` is accepted but ignored (automatic prefix reuse instead);
+- server tools are dropped;
+- a queued request that waits longer than `MIRAGE_CURSOR_QUEUE_S` (5 s as
+  deployed) fails with "queue deadline exceeded". It is not a retryable 429.
+
+The deployed decode depends on NCCL over RoCE. The diagnostic operator injects
+that outside the public `network_env` whitelist (`NCCL_NET=IB`, the HCA and the
+RDMA mounts). The public `deploy.py` path uses sockets, which the 10-09 report
+measured as about 20% slower decode. This is the plan's open item "integrate
+diagnostic launch adjustments into public deployment commands".
+
+## Measurements
+
+| Quantity | Value | Source |
+| --- | --- | --- |
+| GPU streaming read, cudaMalloc | 230–255 GB/s | `read_bandwidth_bench.cu` |
+| GPU streaming read, cudaHostAlloc Mapped+WriteCombined (arena mode) | 250–263 GB/s | same |
+| GPU streaming read, cudaHostRegister / pageable ATS | ~165 GB/s | same |
+| NVMe O_DIRECT, 1–16 readers | 9.6–10 GiB/s | `dd` on the expert pack |
+| Warm decode, 22-token prompt, 128 tokens | 84.0 ms/token (11.9 tok/s) | `--generate`, both ranks |
+| Cold decode (3,021 faults, 60 GB) | 139.5 ms/token | same |
+| Owner path GPU time, CUDA events | 0.90 / 0.99 ms per layer, 2.88 / 3.21 routes | `MIRAGE_V41_NVFP4_PROFILE=1`, rank 0 / rank 1 |
+| Owner effective bandwidth | ~64 GB/s, i.e. ~38–40 ms/token on the slower rank | derived |
+| Live decode misses (one 22K session) | 9.1% miss rate, ~213 MB/token/rank, ~24 ms/token stall | production counters |
+| Live prefill | 11.1 of 35.0 s stalled on SSD; I/O ≈ compute ≈ 23–24 s | production counters |
+
+The `--generate` runs used the production containers, packages and
+environment, with these differences: resident states 0, arena 4,198 slots
+instead of 4,094, and no page-cache drop. The warm result matches the
+production report to within 2 ms.
+
+Estimated, not profiled (an nsys timeline was not permitted in this session):
+- the rest of each step is ~45 ms, against an estimated ~22 ms
+  bandwidth floor for ~5.4 GB of dense reads per token per rank;
+- the overall bandwidth floor is ~32 ms/token.
+
+## Owner kernel prototype
+
+`small_mma` (the M≤16 NVFP4 projection) keeps very little in flight. It uses
+72 CTAs × 128 threads issuing 4-byte loads, and launches each expert's
+projections serially. The prototype keeps the arithmetic byte-identical: the
+same `SM120_16x8x64_TN_VS` atom and operands, the same ascending K64 order and
+the same epilogue. It changes only how the operands arrive:
+
+- Each CTA's four warps take the same 8-column tile from each of the four
+  32-column scale groups. The block-scale words for every K step are then one
+  fully used 128-B span.
+- Weights, weight scales, the valid A rows and the A scales are staged in
+  K1024 chunks (16 steps, 2 stages) with `cp.async.ca`.
+- Gate+up of all of a layer's experts go in one launch, and their W2 in a
+  second.
+
+`cp.async.cg` on write-combined mapped memory was the hidden limiter in this
+pattern. The weight-only copy rate rose from 143 GB/s with `.cg` to 264 GB/s
+with `.ca`. Load-only and no-MMA diagnostics showed that neither the MMA chain
+nor the A loads were the limit. The MMA's dependent latency is ~29 cycles,
+and one can issue every 4 cycles per SM.
+
+Results use 24 distinct experts (478 MB, larger than L2) in arena-like
+write-combined memory, with packed W2 at its real 8-mod-16 offset:
+
+| Variant, one 3-expert layer (59.7 MB) | Time | Throughput |
+| --- | ---: | ---: |
+| Production `small_mma`, 9 launches | 0.686 ms | 87 GB/s |
+| Prototype kernel, same 9-launch structure | 0.324 ms | 184 GB/s |
+| Prototype kernel, 2 batched launches | 0.275 ms | 217 GB/s |
+
+Exactness: 288 of 288 cases (rows 1/2/4/16 × 24 experts × W1/W3/W2) produce
+byte-identical BF16 output to `small_mma`. The repository's projection test
+already pins every row count from 1 to 512 to the M=1 bytes, so the prototype
+stays inside the existing numerics contract.
+
+Projected decode impact (estimate): the projections drop from ~0.69 to
+~0.28 ms per layer on the slower rank, which saves ~16 ms of the 84 ms token.
+That gives ~68 ms, ~14.7 tok/s (+24%). Fusing the remaining owner ops
+(quantize, SwiGLU, accumulate, memsets, finite check) and removing the
+per-layer finite-flag sync could add more. None of this has been measured in
+the full model.
+
+## Next steps, in order
+
+1. Integrate the prototype as the body of the existing batched M1 owner path,
+   `nvfp4_owner_batch_m1`, behind `MIRAGE_V41_NVFP4_BATCHED_OWNER`, plus the
+   joint M=2..4 path. Pass the existing FFN/projection tests on both hosts, then
+   do a same-target whole-model comparison against `fa8375913f25…`.
+2. Fuse the remaining owner ops and replace the per-layer finite-flag sync with
+   a per-step sticky flag.
+3. Reduce real-session expert misses with lookahead prefetch or eviction
+   policy. They cost ~24 ms/token at 22K context.
+4. Dense path: an nsys timeline first, then cut host drains and launches, and
+   decide whether to de-replicate the shared expert and Engram `wkv`. That
+   changes reduction order.
+5. Prefill: perfect SSD/compute overlap is worth at most ~31%. Each full
+   expert pass is ~71 GB/rank, so a 22K prompt cannot drop below ~7 s with the
+   current arena.
