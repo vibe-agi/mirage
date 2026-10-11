@@ -535,8 +535,10 @@ std::uint64_t mix(std::uint64_t hash, std::uint64_t value) {
 }
 
 // Unsigned numbers separated by ',' or ':' from the environment (else `fallback`).
-std::vector<std::uint64_t> environment_numbers(const char* name, std::string_view fallback) {
+std::vector<std::uint64_t> environment_numbers(const char* name, std::string_view fallback,
+                                               const char* legacy = nullptr) {
   const char* text = std::getenv(name);
+  if ((!text || !*text) && legacy) text = std::getenv(legacy);
   std::string_view rest = text ? std::string_view(text) : fallback;
   std::vector<std::uint64_t> values;
   while (!rest.empty()) {
@@ -617,7 +619,8 @@ std::vector<ProbeCase> probe_cases_from_environment() {
   const auto numbers = environment_numbers("MIRAGE_V41_PREFILL_GATE_CASES", "0:300,0:3000,0:20000,3000:300");
   check(!numbers.empty() && numbers.size() % 2 == 0, "MIRAGE_V41_PREFILL_GATE_CASES must list P:N pairs");
   const auto generate = environment_numbers("MIRAGE_V41_PREFILL_GATE_GENERATE", "16");
-  const auto interval = environment_numbers("MIRAGE_V41_CHECKPOINT_INTERVAL", "8192");
+  const auto interval = environment_numbers("MIRAGE_SESSION_CHECKPOINT_INTERVAL", "8192",
+                                            "MIRAGE_V41_CHECKPOINT_INTERVAL");
   check(generate.size() == 1 && interval.size() == 1, "gate settings differ");
   std::vector<ProbeCase> cases;
   for (std::size_t index = 0; index < numbers.size(); index += 2) {

@@ -29,11 +29,11 @@
 // generated_ids_i64.bin; rank 1 writes OUTPUT_DIR-rank1 in loopback mode.
 // --serve-session: protocol v2 (session_backend_service.hpp) on stdin/stdout
 // of rank 0; rank 1 replays rank 0's commands (tp2_serving/session_replica.hpp).
-// Slots: main (the Plan's capacity) plus MIRAGE_V41_SIDE_SLOTS side slots
-// (default 3, 0 = main only) of MIRAGE_V41_AUX_POSITIONS each (default
+// Slots: main (the Plan's capacity) plus MIRAGE_SESSION_SIDE_SLOTS side slots
+// (default 3, 0 = main only) of MIRAGE_SESSION_AUX_POSITIONS each (default
 // 131,072; one subagent conversation or side request each; V11's engine places
 // them), exact rollback from M8 checkpoints (V11's V4.1 layout;
-// MIRAGE_V41_CHECKPOINTS 8, _AUX_CHECKPOINTS 4, _CHECKPOINT_INTERVAL 8192),
+// MIRAGE_SESSION_CHECKPOINTS 8, _AUX_CHECKPOINTS 4, _CHECKPOINT_INTERVAL 8192),
 // prompt bodies through V8's layer-major prefill (runs of up to the
 // super-chunk, 32,768 tokens), sampling with the M7 sampler, and Memory Rule
 // H4 (tp2_serving/memory_guard.hpp: refuse below 8 GiB MemAvailable, the Rule H
@@ -1346,7 +1346,7 @@ v4st::DeviceOps state_ops(std::uint64_t* copied_bytes = nullptr) {
   return ops;
 }
 
-// Main + MIRAGE_V41_SIDE_SLOTS side slots (subagent conversations and the
+// Main + MIRAGE_SESSION_SIDE_SLOTS side slots (subagent conversations and the
 // frontend's side requests) with exact rollback: M8 checkpoints in V11's V4.1
 // layout (the 40 window rings and the ratio-2 tails, 5,267,456 B each) at the
 // frontend's turn and shared-prefix points and every `interval` positions.
@@ -1355,25 +1355,25 @@ v4st::DeviceOps state_ops(std::uint64_t* copied_bytes = nullptr) {
 // checkpoints, printed as per_slot_bytes on the `session slots=` line; once:
 // the swap scratch (swap_scratch_bytes, the largest single prefix).
 v4st::Config state_config() {
-  const auto number = [](const char* name, std::uint64_t fallback) {
-    const char* text = std::getenv(name);
+  const auto number = [](const char* generic, const char* legacy, std::uint64_t fallback) {
+    const char* text = v4st::session_environment(generic, legacy);
     if (!text || !*text) return fallback;
     const std::string_view value(text);
     std::uint64_t parsed{};
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
     require(error == std::errc{} && end == value.data() + value.size() && parsed <= (1ULL << 30),
-            std::string(name) + " must be a non-negative integer");
+            std::string(generic) + " must be a non-negative integer");
     return parsed;
   };
   v4st::Config config;
-  config.side_slots = static_cast<std::size_t>(number("MIRAGE_V41_SIDE_SLOTS", 3));
-  config.aux_positions = number("MIRAGE_V41_AUX_POSITIONS", 131072);
-  config.checkpoints = static_cast<std::size_t>(number("MIRAGE_V41_CHECKPOINTS", 8));
-  config.aux_checkpoints = static_cast<std::size_t>(number("MIRAGE_V41_AUX_CHECKPOINTS", 4));
-  config.interval = number("MIRAGE_V41_CHECKPOINT_INTERVAL", 8192);
+  config.side_slots = static_cast<std::size_t>(number("MIRAGE_SESSION_SIDE_SLOTS", "MIRAGE_V41_SIDE_SLOTS", 3));
+  config.aux_positions = number("MIRAGE_SESSION_AUX_POSITIONS", "MIRAGE_V41_AUX_POSITIONS", 131072);
+  config.checkpoints = static_cast<std::size_t>(number("MIRAGE_SESSION_CHECKPOINTS", "MIRAGE_V41_CHECKPOINTS", 8));
+  config.aux_checkpoints = static_cast<std::size_t>(number("MIRAGE_SESSION_AUX_CHECKPOINTS", "MIRAGE_V41_AUX_CHECKPOINTS", 4));
+  config.interval = number("MIRAGE_SESSION_CHECKPOINT_INTERVAL", "MIRAGE_V41_CHECKPOINT_INTERVAL", 8192);
   config.layout = v41st::layout_v41;
-  require(config.aux_positions != 1, "MIRAGE_V41_AUX_POSITIONS must be 0 or at least 2");
-  require(config.side_slots <= 16, "MIRAGE_V41_SIDE_SLOTS must be at most 16");
+  require(config.aux_positions != 1, "MIRAGE_SESSION_AUX_POSITIONS must be 0 or at least 2");
+  require(config.side_slots <= 16, "MIRAGE_SESSION_SIDE_SLOTS must be at most 16");
   return config;
 }
 

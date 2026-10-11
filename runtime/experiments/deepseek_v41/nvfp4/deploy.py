@@ -43,6 +43,42 @@ def require(condition, message):
         raise DeployError(message)
 
 
+# The serving policy is part of the immutable generation document rather than
+# a model-specific launcher constant.  Native admission checks the requested
+# pool against the profile's actual memory budget before allocating it.
+SESSION_POLICY_DEFAULTS = {
+    'side_slots': 0,
+    'side_positions': 0,
+    'checkpoints': 8,
+    'aux_checkpoints': 4,
+    'checkpoint_interval': 8192,
+}
+
+
+def session_policy(manifest):
+    supplied = manifest.get('session_policy', {})
+    require(isinstance(supplied, dict) and set(supplied) <= set(SESSION_POLICY_DEFAULTS),
+            'session policy fields differ')
+    policy = dict(SESSION_POLICY_DEFAULTS)
+    policy.update(supplied)
+    require(all(type(value) is int and value >= 0 for value in policy.values()),
+            'session policy values must be non-negative integers')
+    require(policy['side_slots'] <= 16 and policy['checkpoints'] <= (1 << 30) and
+            policy['aux_checkpoints'] <= (1 << 30),
+            'session policy exceeds the native numeric range')
+    require(policy['side_positions'] == 0 or policy['side_positions'] >= 2,
+            'session policy side_positions must be 0 or at least 2')
+    require(policy['side_positions'] <= 1_048_576,
+            'session policy side_positions exceeds model capacity')
+    require((policy['side_slots'] == 0 and policy['side_positions'] == 0) or
+            (policy['side_slots'] > 0 and policy['side_positions'] >= 2),
+            'session policy side slots and capacity must agree')
+    if manifest.get('resident_states', 0):
+        require(policy['side_slots'] == 0 and policy['side_positions'] == 0,
+                'resident serving requires side slots to be zero')
+    return policy
+
+
 def descriptor(path):
     path = guard.regular(path)
     return {'path':str(path), 'bytes':path.stat().st_size, 'sha256':guard.sha(path)}
@@ -357,6 +393,7 @@ def _target(manifest, release):
 def runtime_commands(manifest, host, state):
     stage = Path(host['stage'])
     target = str(state/'target.json')
+    policy = session_policy(manifest)
     joint_rows = str(manifest['scheduling']['joint_decode']) if manifest.get('purpose') == 'diagnostic' else '0'
     quantum = str(manifest['scheduling']['quantum']) if manifest.get('purpose') == 'diagnostic' else '4096'
     duty_percent = str(manifest['scheduling']['duty_percent']) if manifest.get('purpose') == 'diagnostic' else '50'
@@ -365,11 +402,16 @@ def runtime_commands(manifest, host, state):
             manifest['generation_id'],manifest['connection_id']]
     env = {'PATH':'/usr/bin:/bin','LANG':'C','MIRAGE_V41_TP_RANK':str(host['rank']),
            'MIRAGE_V41_EXPERT_BACKEND':'nvfp4','MIRAGE_TARGET_MANIFEST':target,
-           'MIRAGE_V41_RESIDENT_STATES':str(manifest['resident_states']),
-           'MIRAGE_V41_CURSOR_STDIO':'1','MIRAGE_V41_SIDE_SLOTS':'0','MIRAGE_V41_AUX_POSITIONS':'0',
+           'MIRAGE_SESSION_RESIDENT_STATES':str(manifest['resident_states']),
+           'MIRAGE_SESSION_SIDE_SLOTS':str(policy['side_slots']),
+           'MIRAGE_SESSION_AUX_POSITIONS':str(policy['side_positions']),
+           'MIRAGE_SESSION_CHECKPOINTS':str(policy['checkpoints']),
+           'MIRAGE_SESSION_AUX_CHECKPOINTS':str(policy['aux_checkpoints']),
+           'MIRAGE_SESSION_CHECKPOINT_INTERVAL':str(policy['checkpoint_interval']),
+           'MIRAGE_V41_CURSOR_STDIO':'1',
            'MIRAGE_V41_SPECULATE':'0','MIRAGE_V41_LOOKAHEAD':'0',
            'MIRAGE_V41_PREFILL_OVERLAP':'1' if manifest['scheduling']['prefill_overlap'] else '0',
-           'MIRAGE_V41_JOINT_ROWS':joint_rows,'MIRAGE_V41_CHECKPOINTS':'8','MIRAGE_V41_AUX_CHECKPOINTS':'4',
+           'MIRAGE_V41_JOINT_ROWS':joint_rows,
            'MIRAGE_TP2_ACTIVATION_DEADLINE_S':str(manifest['bounds']['activation_seconds'])}
     env.update(host['network_env'])
     frontend = {'PATH':'/usr/bin:/bin','LANG':'C','MIRAGE_FRONTEND':'deepseek-v4.1-nvfp4',
@@ -393,7 +435,7 @@ def _shape(manifest):
     expected = {'schema_version','kind','generation_id','connection_id','release','hosts','target',
                 'resident_states','active_limit','positions','physical_lanes','scheduling','tp_port',
                 'bounds','request','purpose','qualification','component_evidence','generation_sha256'}
-    require(set(manifest) == expected and manifest['schema_version'] == 1 and
+    require(set(manifest) in (expected, expected | {'session_policy'}) and manifest['schema_version'] == 1 and
             manifest['kind'] == DOMAIN, 'final generation shape differs; draft is not launchable')
     body = dict(manifest); actual = body.pop('generation_sha256')
     require(digest(body) == actual, 'generation immutable digest differs')
@@ -405,6 +447,7 @@ def _shape(manifest):
             'resident/active count outside public range')
     require(manifest['positions'] == [1_048_576]*n and manifest['physical_lanes'] == 1,
             'generation scheduling differs')
+    session_policy(manifest)
     require(type(manifest['tp_port']) is int and 1024 <= manifest['tp_port'] <= 65534,
             'TP port and port+1 must be unprivileged valid ports')
     require(manifest['purpose'] in ('candidate','promoted','diagnostic'), 'generation purpose differs')
@@ -948,6 +991,7 @@ def _draft_shape(draft):
     n,active = draft.get('resident_states'),draft.get('active_limit')
     require(type(n) is int and 1 <= n <= 8 and type(active) is int and 1 <= active <= n,
             'draft allocation range differs')
+    session_policy(draft)
     for host in draft['hosts']:
         for key in ('stage','state_root','source_root','artifact_root'):
             absolute(host[key],check_links=False)

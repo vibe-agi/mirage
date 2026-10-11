@@ -1576,29 +1576,29 @@ v4st::DeviceOps v4_state_ops() {
   return ops;
 }
 
-// MIRAGE_V4_AUX_POSITIONS (default 32768, clamped to the Package; 0 = main slot
-// only), MIRAGE_V4_CHECKPOINTS (per main slot, default 8; 0 = rollback resets
-// and replays, backend_ready "recompute"), MIRAGE_V4_AUX_CHECKPOINTS (4),
-// MIRAGE_V4_CHECKPOINT_INTERVAL (periodic checkpoint positions, default 8192;
-// 0 = only the engine's rollback points). Both ranks must set the same.
+// MIRAGE_SESSION_AUX_POSITIONS (default 32768, clamped to the Package; 0 = main
+// slot only), MIRAGE_SESSION_CHECKPOINTS (per main slot, default 8; 0 = rollback
+// resets and replays, backend_ready "recompute"), MIRAGE_SESSION_AUX_CHECKPOINTS
+// (4), MIRAGE_SESSION_CHECKPOINT_INTERVAL (periodic checkpoint positions, default
+// 8192; 0 = only the engine's rollback points). Both ranks must set the same.
 v4st::Config v4_state_config() {
-  const auto number = [](const char* name, std::uint64_t fallback) {
-    const char* text = std::getenv(name);
+  const auto number = [](const char* generic, const char* legacy, std::uint64_t fallback) {
+    const char* text = v4st::session_environment(generic, legacy);
     if (!text || !*text) return fallback;
     const std::string_view value(text);
     std::uint64_t parsed{};
     const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
     require(result.ec == std::errc{} && result.ptr == value.data() + value.size() &&
                 parsed <= (1ULL << 30),
-            "V4 session-state variable differs");
+            "V4 session-state variable must be a non-negative integer");
     return parsed;
   };
   v4st::Config config;
-  config.aux_positions = number("MIRAGE_V4_AUX_POSITIONS", 32768);
-  config.checkpoints = static_cast<std::size_t>(number("MIRAGE_V4_CHECKPOINTS", 8));
-  config.aux_checkpoints = static_cast<std::size_t>(number("MIRAGE_V4_AUX_CHECKPOINTS", 4));
-  config.interval = number("MIRAGE_V4_CHECKPOINT_INTERVAL", 8192);
-  require(config.aux_positions != 1, "MIRAGE_V4_AUX_POSITIONS must be 0 or at least 2");
+  config.aux_positions = number("MIRAGE_SESSION_AUX_POSITIONS", "MIRAGE_V4_AUX_POSITIONS", 32768);
+  config.checkpoints = static_cast<std::size_t>(number("MIRAGE_SESSION_CHECKPOINTS", "MIRAGE_V4_CHECKPOINTS", 8));
+  config.aux_checkpoints = static_cast<std::size_t>(number("MIRAGE_SESSION_AUX_CHECKPOINTS", "MIRAGE_V4_AUX_CHECKPOINTS", 4));
+  config.interval = number("MIRAGE_SESSION_CHECKPOINT_INTERVAL", "MIRAGE_V4_CHECKPOINT_INTERVAL", 8192);
+  require(config.aux_positions != 1, "MIRAGE_SESSION_AUX_POSITIONS must be 0 or at least 2");
   return config;
 }
 

@@ -207,6 +207,40 @@ void store_round_trip() {
   states.select(0);
 }
 
+// The legacy prefix-swapping store uses the same checkpoint transaction rules
+// as the resident bank.  An unfinished layer-major capture must never cross a
+// slot boundary or be restored as if it were complete.
+void open_checkpoint_blocks_legacy_switch_and_restore() {
+  Plan plan(4096, 4);
+  Port port(plan);
+  v4st::DeviceOps ops{
+      [](std::size_t bytes) { return static_cast<void*>(new unsigned char[bytes]()); },
+      [](void* buffer) { delete[] static_cast<unsigned char*>(buffer); },
+      [](void* target, const void* source, std::size_t bytes) { std::memmove(target, source, bytes); },
+      [](void* target, std::size_t bytes) { std::memset(target, 0, bytes); },
+      [] {}};
+  v4st::Config config;
+  config.aux_positions = 1024;
+  config.side_slots = 1;
+  config.checkpoints = 2;
+  config.aux_checkpoints = 1;
+  config.interval = 0;
+  config.layout = v41::layout_v41;
+  v4st::SessionStates states(port, ops, config);
+  mirage::experiments::deepseek_v41::serve::SessionCheckpoints adapter(states, 40);
+
+  port.set_position(301);
+  adapter.open(301, 1);
+  check(throws([&] { states.select(1); }), "legacy open checkpoint blocks slot switch");
+  check(throws([&] { states.restore(0); }), "legacy open checkpoint blocks restore");
+  check(states.active() == 0 && states.open_checkpoints() == 1,
+        "legacy open checkpoint ownership remains active");
+  adapter.discard();
+  states.select(1);
+  check(states.active() == 1 && states.open_checkpoints() == 0,
+        "legacy switch resumes after explicit discard");
+}
+
 // Three side slots on the V4.1 layout: each keeps its own prefix bytes across
 // switches in any order, main's rows beyond S never move, and the store
 // reserves one prefix backup per side slot plus one swap scratch.
@@ -834,6 +868,7 @@ int main() {
   classification_and_budgets();
   store_round_trip();
   side_slots_round_trip();
+  open_checkpoint_blocks_legacy_switch_and_restore();
   fork_bytes();
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);

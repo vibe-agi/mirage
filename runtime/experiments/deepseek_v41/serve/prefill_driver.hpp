@@ -543,7 +543,7 @@ struct ProbeCase final {
                                                          std::uint64_t vocab = 129280);
 // MIRAGE_V41_PREFILL_GATE_CASES="P:N,P:N,..." (default "0:300,0:3000,0:20000,3000:300"),
 // MIRAGE_V41_PREFILL_GATE_MODES="scalar,layer,ced" (the first is the reference),
-// MIRAGE_V41_PREFILL_GATE_GENERATE=16, MIRAGE_V41_CHECKPOINT_INTERVAL=8192.
+// MIRAGE_V41_PREFILL_GATE_GENERATE=16, MIRAGE_SESSION_CHECKPOINT_INTERVAL=8192.
 [[nodiscard]] std::vector<ProbeCase> probe_cases_from_environment();
 [[nodiscard]] std::vector<ProbeMode> probe_modes_from_environment();
 

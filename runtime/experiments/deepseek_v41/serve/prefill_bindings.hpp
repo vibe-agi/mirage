@@ -124,7 +124,7 @@ class PrefillSession final {
 
 // The S3 gate on this rank: opens a session, binds the driver, runs
 // run_prefill_probe with MIRAGE_V41_PREFILL_GATE_{CASES,MODES,GENERATE} and
-// MIRAGE_V41_CHECKPOINT_INTERVAL, prints the gate lines to `out`. Both ranks
+// MIRAGE_SESSION_CHECKPOINT_INTERVAL, prints the gate lines to `out`. Both ranks
 // call it (cluster: one process each; loopback: one thread each) with the
 // rank's CUDA context current. Returns 0 on PASS (use it as the close proof).
 int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out);

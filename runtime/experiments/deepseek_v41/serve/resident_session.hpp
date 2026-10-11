@@ -1,6 +1,7 @@
 #pragma once
 #include "v41_session_state.hpp"
 #include "../../../modules/model_runtime/model_runtime.hpp"
+#include <array>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
@@ -10,11 +11,12 @@
 namespace mirage::experiments::deepseek_v41::serve {
 namespace resident_model = model_runtime_candidate;
 inline std::size_t resident_state_count() {
-  const char* raw=std::getenv("MIRAGE_V41_RESIDENT_STATES");
+  const char* raw=deepseek_v4_state::session_environment(
+      "MIRAGE_SESSION_RESIDENT_STATES", "MIRAGE_V41_RESIDENT_STATES");
   if(!raw) return 0;
   const std::string_view value(raw);
   deepseek_v4_state::ensure(value.size()==1 && value[0]>='0' && value[0]<='8',
-                           "MIRAGE_V41_RESIDENT_STATES must be a single digit from 0 through 8");
+                           "MIRAGE_SESSION_RESIDENT_STATES must be a single digit from 0 through 8");
   return value[0]-'0';
 }
 inline std::uint64_t resident_budget_term(const std::filesystem::path& manifest,const std::string& name) {
@@ -35,8 +37,9 @@ inline resident_model::ConversationStateConfig resident_config(const std::filesy
   resident_model::ConversationStateConfig config;
   config.count=resident_state_count();
   if(!config.count) return config;
-  for(const auto* name:{"MIRAGE_V41_SIDE_SLOTS","MIRAGE_V41_AUX_POSITIONS"}) {
-    const auto* value=std::getenv(name);
+  for(const auto names:{std::array<const char*,2>{"MIRAGE_SESSION_SIDE_SLOTS","MIRAGE_V41_SIDE_SLOTS"},
+                        std::array<const char*,2>{"MIRAGE_SESSION_AUX_POSITIONS","MIRAGE_V41_AUX_POSITIONS"}}) {
+    const auto* value=deepseek_v4_state::session_environment(names[0], names[1]);
     deepseek_v4_state::ensure(value && std::string_view(value)=="0","resident mode requires explicit side_slots=0 and aux_positions=0");
   }
   const auto* spec=std::getenv("MIRAGE_V41_SPECULATE");

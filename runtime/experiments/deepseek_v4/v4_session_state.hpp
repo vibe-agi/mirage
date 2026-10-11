@@ -53,6 +53,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -68,6 +69,15 @@ namespace mirage::experiments::deepseek_v4_state {
 
 inline void ensure(bool condition, const char* why) {
   if (!condition) throw std::runtime_error(why);
+}
+
+// Session policy is shared by model adapters.  The MIRAGE_V4/MIRAGE_V41
+// names remain accepted for rolling upgrades, but new launchers use the
+// model-neutral MIRAGE_SESSION_* names.  A generic state store must not make
+// callers duplicate model-specific environment parsing.
+inline const char* session_environment(const char* generic, const char* legacy = nullptr) noexcept {
+  if (const auto* value = std::getenv(generic); value && *value) return value;
+  return legacy ? std::getenv(legacy) : nullptr;
 }
 
 // The session seam (the harness adapts model::ModelSession; tests fake it).
@@ -378,6 +388,12 @@ class SessionStates final {
     }
     if (slot == active_) return;
     ensure(!session_.poisoned(), "V4 slot switch on a failed session");
+    // A layer-major prefill owns the active slot until every open checkpoint
+    // is either closed or discarded.  Switching here used to leave the
+    // checkpoint buffer associated with the old slot while subsequent close()
+    // calls published it into the new slot.  Keep this invariant in the
+    // generic state store; callers do not need model-specific sequencing.
+    ensure(open_.empty(), "V4 slot switch during open checkpoint");
     slots_[active_].position = session_.position();
     ops_.fence();
     for (const auto& region : regions()) {
@@ -532,7 +548,7 @@ class SessionStates final {
   // slot). Checkpoints above it belong to the abandoned continuation.
   void restore(std::uint64_t position) {
     validate_resident_active();
-    ensure(!resident_ || open_.empty(), "V4 resident restore during open checkpoint");
+    ensure(open_.empty(), "V4 restore during open checkpoint");
     const auto slot = active_;
     auto& state = slots_[slot];
     if (position == 0) {
