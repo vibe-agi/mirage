@@ -177,7 +177,7 @@ __device__ __forceinline__ void cp_async_ca(void* smem,const void* gmem){
  asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s),"l"(gmem),"n"(Bytes));
 }
 template<int Bytes>
-__global__ void __launch_bounds__(128) grouped_mma(const unsigned char* a,const unsigned char* sa,
+__device__ void grouped_mma_body(const unsigned char* a,const unsigned char* sa,
  Nvfp4ProjectionView w,int rows,__nv_bfloat16* out,const int* error){
  extern __shared__ __align__(16) unsigned char smem[];
  const int blk=blockIdx.x/4,r8=blockIdx.x%4;
@@ -243,6 +243,11 @@ __global__ void __launch_bounds__(128) grouped_mma(const unsigned char* a,const 
  bool bad=*error||!isfinite(alpha)||*w.weight_scale_2<=0.f;
  if(row<rows){out[row*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d0,alpha));out[row*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d1,alpha));}
  if(row+8<rows){out[(row+8)*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d2,alpha));out[(row+8)*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d3,alpha));}
+}
+template<int Bytes>
+__global__ void __launch_bounds__(128) grouped_mma(const unsigned char* a,const unsigned char* sa,
+ Nvfp4ProjectionView w,int rows,__nv_bfloat16* out,const int* error){
+ grouped_mma_body<Bytes>(a,sa,w,rows,out,error);
 }
 cudaError_t launch_grouped_mma(const unsigned char* a,const unsigned char* sa,Nvfp4ProjectionView w,int rows,
  __nv_bfloat16* out,const int* error,cudaStream_t stream){
@@ -317,6 +322,17 @@ __global__ void __launch_bounds__(128) batch_mma(Nvfp4OwnerBatchM1 routes,unsign
  const auto* sa=base+(GateUp?s.gate_s:s.down_s)+size_t(z)*128*w.k/16;
  auto* output=reinterpret_cast<__nv_bfloat16*>(base+(GateUp?(projection==0?s.gate:s.up):s.down))+route*w.n;
  small_mma_body(a,sa,w,1,output,reinterpret_cast<const int*>(base)+3*route+projection);
+}
+// Same per-route operands and outputs as batch_mma; grouped delivery (gate/up
+// spans are 16-B aligned, packed W2 is 8 mod 16 and uses 8-byte copies).
+template<bool GateUp>
+__global__ void __launch_bounds__(128) batch_grouped(Nvfp4OwnerBatchM1 routes,unsigned char* base,BatchSpace s){
+ const int z=blockIdx.z,route=GateUp?z/2:z,projection=GateUp?(z%2==0?0:2):1;
+ const auto w=batch_view(routes,route,projection);
+ const auto* a=base+(GateUp?s.gate_a:s.down_a)+size_t(z)*128*w.k/2;
+ const auto* sa=base+(GateUp?s.gate_s:s.down_s)+size_t(z)*128*w.k/16;
+ auto* output=reinterpret_cast<__nv_bfloat16*>(base+(GateUp?(projection==0?s.gate:s.up):s.down))+route*w.n;
+ grouped_mma_body<GateUp?16:8>(a,sa,w,1,output,reinterpret_cast<const int*>(base)+3*route+projection);
 }
 __global__ void batch_swiglu(Nvfp4OwnerBatchM1 routes,const float* weights,unsigned char* base,BatchSpace s){
  const int route=blockIdx.z,i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -400,13 +416,23 @@ cudaError_t nvfp4_owner_batch_m1(const __nv_bfloat16* hidden,const float* route_
  auto result=cudaMemsetAsync(base,0,18*sizeof(int),stream);if(result!=cudaSuccess)return result;
  batch_quantize<true><<<dim3(3,1,2*routes.count),128,0,stream>>>(hidden,routes,base,s,layout(128,5120));
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- batch_mma<true><<<dim3(72,1,2*routes.count),128,0,stream>>>(routes,base,s);
+ const bool grouped=grouped_mma_enabled();
+ if(grouped){
+  static const cudaError_t configured=[] {
+   cudaError_t r=cudaFuncSetAttribute(batch_grouped<true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+   return r!=cudaSuccess?r:cudaFuncSetAttribute(batch_grouped<false>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+  }();
+  if(configured!=cudaSuccess)return configured;
+  batch_grouped<true><<<dim3(72,1,2*routes.count),128,kGroupedSmem,stream>>>(routes,base,s);
+ }else
+  batch_mma<true><<<dim3(72,1,2*routes.count),128,0,stream>>>(routes,base,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
  batch_swiglu<<<dim3(9,1,routes.count),256,0,stream>>>(routes,route_weights,base,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
  batch_quantize<false><<<dim3(2,1,routes.count),128,0,stream>>>(hidden,routes,base,s,layout(128,2304));
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- batch_mma<false><<<dim3(160,1,routes.count),128,0,stream>>>(routes,base,s);
+ if(grouped) batch_grouped<false><<<dim3(160,1,routes.count),128,kGroupedSmem,stream>>>(routes,base,s);
+ else batch_mma<false><<<dim3(160,1,routes.count),128,0,stream>>>(routes,base,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
  batch_combine<<<20,256,0,stream>>>(routes,base,s,partial);
  return cudaGetLastError();
