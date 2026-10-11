@@ -123,6 +123,13 @@ struct ActivationInput final {
                           void*) noexcept{};
   std::uint32_t tensor_parallel_rank{};
   std::uint32_t tensor_parallel_world{1};
+  // Optional (MIRAGE_V41_SHARED_SPLIT=1): in-place all-gathers on a side
+  // communicator, outputs[i] receiving 2*counts[i] floats with this rank's
+  // half at rank*counts[i], as one group on the launch stream. When present,
+  // a one-token shared Expert computes only this rank's column halves of
+  // gate/up and down and gathers the rest (same bits as the replicated one).
+  bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t,
+                           void*) noexcept{};
 };
 
 // Official ParallelEmbedding / ParallelHead vocabulary half per TP2 rank and

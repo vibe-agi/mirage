@@ -345,9 +345,23 @@ void run_case(const Shape& shape, CUfunction aot, const Case& item, std::uint64_
   check(cudaMemsetAsync(ref.data, 0xa5, out_bytes, stream), "memset ref");
   check(cudaMemsetAsync(got.data, 0x5a, out_bytes, stream), "memset got");
   launch_aot(aot, shape, a.ptr(), b.ptr(), ref.ptr(), sa.ptr(), sb.ptr(), stream);
-  check(mirage_deepseek_v41_fp8_gemv_m1(a.data, b.data, got.data, sa.data, sb.data, shape.n,
-                                        shape.k, stream),
-        "twin launch");
+  // shared_up / shared_down also run as the two TP2 column halves the
+  // MIRAGE_V41_SHARED_SPLIT path launches (B rows and B scale rows offset,
+  // C offset); their concatenation must equal the cubin's full output too.
+  const bool split = (shape.k == 5120 && shape.n == 2304) || (shape.k == 2304 && shape.n == 5120);
+  if (split && (seed & 1) != 0) {
+    const std::size_t half = n / 2;
+    for (std::size_t r = 0; r < 2; ++r)
+      check(mirage_deepseek_v41_fp8_gemv_m1(
+                a.data, b.bytes_ptr() + r * half * k, got.bytes_ptr() + r * half * 2, sa.data,
+                sb.bytes_ptr() + r * (half / 32) * (k / 32), static_cast<int>(half),
+                shape.k, stream),
+            "twin half launch");
+  } else {
+    check(mirage_deepseek_v41_fp8_gemv_m1(a.data, b.data, got.data, sa.data, sb.data, shape.n,
+                                          shape.k, stream),
+          "twin launch");
+  }
   check(cudaStreamSynchronize(stream), "case");
   std::vector<std::uint8_t> expected(out_bytes), actual(out_bytes);
   check(cudaMemcpy(expected.data(), ref.data, out_bytes, cudaMemcpyDeviceToHost), "download");

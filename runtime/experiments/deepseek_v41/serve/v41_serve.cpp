@@ -997,6 +997,8 @@ struct Collectives final {
   bool (*all_reduce_bf16)(void*, const void*, void*, std::size_t, void*) noexcept{};
   bool (*all_reduce_fp32)(void*, const void*, void*, std::size_t, void*) noexcept{};
   bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept{};
+  bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t,
+                           void*) noexcept{};
 };
 
 struct Rank final {
@@ -1048,6 +1050,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   activation.all_reduce_bf16 = collectives.all_reduce_bf16;
   activation.all_reduce_fp32 = collectives.all_reduce_fp32;
   activation.all_gather_fp32 = collectives.all_gather_fp32;
+  activation.side_gather_fp32 = collectives.side_gather_fp32;
   activation.tensor_parallel_rank = rank;
   activation.tensor_parallel_world = 2;
   if (rank == 0) result->route_log = RouteLog::from_env();
@@ -2214,9 +2217,15 @@ int run_cluster(const Arguments& args) {
   // runs after the communicator exists, design 3.2). Rank 1 listens; rank 0
   // retries until it is there (within the activation deadline), so the ranks
   // may start in either order.
-  Collective collective(*args.cluster, rank, false, tp2::spmd_bootstrap_limits,
+  // MIRAGE_V41_SHARED_SPLIT=1 (both ranks): a second communicator for the
+  // shared Expert's side-stream column-half gathers (same bits, half the
+  // shared weight reads per rank).
+  const char* shared_split_text = std::getenv("MIRAGE_V41_SHARED_SPLIT");
+  const bool shared_split = shared_split_text != nullptr && std::string_view(shared_split_text) == "1";
+  Collective collective(*args.cluster, rank, shared_split, tp2::spmd_bootstrap_limits,
                         tp2::ConnectRetry::until_deadline);
-  std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready" << std::endl;
+  std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready shared_split="
+            << shared_split << std::endl;
   // Until finish(): the peer's death (also during activation) or an NCCL
   // asynchronous error ends this rank too.
   collective.watch([&fail_stop](const std::string& why) { fail_stop.fail(why); });
@@ -2225,7 +2234,8 @@ int run_cluster(const Arguments& args) {
     collective.abort();
   };
   const Collectives hooks{&collective, &Collective::reduce_bf16, &Collective::reduce_fp32,
-                          &Collective::gather_fp32};
+                          &Collective::gather_fp32,
+                          shared_split ? &Collective::side_gather_fp32 : nullptr};
   auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate || args.joint_gate);
   const auto inputs =
       binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
