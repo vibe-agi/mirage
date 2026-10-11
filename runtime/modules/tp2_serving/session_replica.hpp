@@ -303,7 +303,8 @@ class SessionReplica final {
             "session run exceeds its slot");
     const auto body = want_token ? tokens.first(tokens.size() - 1) : tokens;
     if (hooks_.prefill && body.size() > 1) {
-      layer_major(body);
+      for (std::size_t offset = 0; offset < body.size();)
+        offset += layer_major(body.subspan(offset));
       return want_token ? step(tokens.back(), true, sampling) : -1;
     }
     for (std::size_t offset = 0;;) {
@@ -787,10 +788,13 @@ class SessionReplica final {
     ++steps_;
   }
 
-  // Layer-major prefill of `body` (>= 2 tokens). A checkpoint wanted at P is
-  // taken here as before; the hook gets the ones wanted in (P, P + body].
-  void layer_major(std::span<const std::int64_t> body) {
-    const auto begin = position(), end = begin + body.size();
+  // Layer-major prefill, bounded by the active slot's checkpoint buffers.
+  // All captures in one transaction may be open together. Split before their
+  // count would exceed the slot's limit, preserving every hint and both ranks'
+  // identical token sequence. Adjacent hints can produce a one-token piece.
+  std::size_t layer_major(std::span<const std::int64_t> body) {
+    const auto begin = position();
+    auto end = begin + body.size();
     if (const auto kind = states_.wanted(begin)) {
       send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
       states_.checkpoint(*kind);
@@ -798,9 +802,28 @@ class SessionReplica final {
     }
     checkpoints_.clear();
     for (auto at = states_.next_boundary(begin, end);; at = states_.next_boundary(at, end)) {
-      if (const auto kind = states_.wanted(at))
+      if (const auto kind = states_.wanted(at)) {
+        const auto limit = states_.checkpoint_limit(states_.active());
+        require(limit != 0, "session checkpoint requested with zero budget");
+        if (checkpoints_.size() == limit) {
+          end = checkpoints_.back().first;
+          body = body.first(static_cast<std::size_t>(end - begin));
+          break;
+        }
         checkpoints_.emplace_back(at, static_cast<std::int64_t>(*kind));
+      }
       if (at == end) break;
+    }
+    // The resident wire contract requires at least two prefill rows. A single
+    // row uses the ordinary exact step and publishes its boundary checkpoint.
+    if (body.size() == 1) {
+      step(body.front(), false, std::nullopt);
+      if (const auto kind = states_.wanted(position())) {
+        send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
+        states_.checkpoint(*kind);
+        complete_bank();
+      }
+      return 1;
     }
     if (link_ || bank_) {
       payload_.clear();
@@ -816,6 +839,7 @@ class SessionReplica final {
     last_token_ = -1;
     complete_bank();
     ++steps_;
+    return body.size();
   }
 
   // One token. A wanted token is drawn with the request's sampling

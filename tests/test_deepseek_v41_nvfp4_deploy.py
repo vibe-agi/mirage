@@ -954,7 +954,7 @@ def test_generation_runtime_session_policy_is_immutable_and_bounded_cpu_fake(tmp
     assert env['MIRAGE_SESSION_CHECKPOINTS'] == '4'
     assert env['MIRAGE_SESSION_AUX_CHECKPOINTS'] == '2'
     assert env['MIRAGE_SESSION_CHECKPOINT_INTERVAL'] == '4096'
-    manifest['session_policy'] = {'side_slots':1,'side_positions':1}
+    manifest['session_policy'] = {'side_slots':1,'side_positions':2}
     with pytest.raises(deploy.DeployError, match='resident serving'):
         deploy.runtime_commands(manifest, host, Path('/owned'))
 

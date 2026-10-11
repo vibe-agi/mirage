@@ -95,6 +95,7 @@ struct ToyStates {
   std::uint64_t taken{};
   std::vector<std::uint64_t> generations{1, 1};
   std::uint64_t mutations{};
+  std::size_t main_checkpoint_limit{8}, side_checkpoint_limit{8};
 
   [[nodiscard]] std::size_t slot_count() const { return capacities.size(); }
   [[nodiscard]] std::uint64_t capacity(std::size_t slot) const { return capacities.at(slot); }
@@ -102,7 +103,9 @@ struct ToyStates {
   [[nodiscard]] bool exact_rollback() const { return true; }
   [[nodiscard]] bool lost(std::size_t) const { return false; }
   [[nodiscard]] std::size_t checkpoint_bytes() const { return 1; }
-  [[nodiscard]] std::size_t checkpoint_limit(std::size_t) const { return 8; }
+  [[nodiscard]] std::size_t checkpoint_limit(std::size_t slot) const {
+    return slot == 0 ? main_checkpoint_limit : side_checkpoint_limit;
+  }
   [[nodiscard]] std::uint64_t interval() const { return 5; }
   [[nodiscard]] std::size_t aux_bytes() const { return 1; }
   [[nodiscard]] std::size_t scratch_bytes() const { return 1; }
@@ -203,6 +206,8 @@ tp2::ReplicaHooks hooks(ToyModel& model, ToyStates& states, bool layer_major) {
   if (layer_major)
     value.prefill = [&model, &states](std::span<const std::int64_t> tokens,
                                       std::span<const std::pair<std::uint64_t, std::int64_t>> checkpoints) {
+      if (checkpoints.size() > states.checkpoint_limit(states.active()))
+        throw std::runtime_error("open checkpoints exceed the slot's limit");
       model.tokens.insert(model.tokens.end(), tokens.begin(), tokens.end());
       // The real hook captures each checkpoint when its layers pass it.
       for (const auto& [at, kind] : checkpoints) {
@@ -1266,6 +1271,45 @@ tp2::ReplicaHooks bank_hooks(ToyModel& model, ToyStates& states, bool prefill = 
   return result;
 }
 
+void checkpoint_budget_prefill() {
+  for (const bool resident : {false, true}) {
+    ToyModel hm, wm;
+    ToyStates hs{hm}, ws{wm};
+    hs.main_checkpoint_limit = ws.main_checkpoint_limit = 4;
+    hs.side_checkpoint_limit = ws.side_checkpoint_limit = resident ? 1 : 2;
+    tp2::LoopbackLink link;
+    Replica head(hs, &link.end(0), resident ? bank_hooks(hm, hs) : hooks(hm, hs, true));
+    Replica worker(ws, nullptr, resident ? bank_hooks(wm, ws) : hooks(wm, ws, true));
+    std::exception_ptr error;
+    std::thread thread([&] {
+      try { worker.follow(link.end(1)); }
+      catch (...) { error = std::current_exception(); link.abort(); }
+    });
+    try {
+      if (resident) head.negotiate();
+      for (std::size_t slot = 0; slot < 2; ++slot) {
+        hs.hint(slot, 1, Kind::shared_prefix);
+        hs.hint(slot, 2, Kind::turn);
+        const auto tokens = sequence(39, 17);
+        ToyModel oracle;
+        oracle.tokens = tokens;
+        check(head.run(slot, tokens, true, {}) == oracle.next(), "budgeted prefill exact output");
+        check(hs.saved.at(slot).at(1).size() == 1 && hs.saved.at(slot).at(2).size() == 2 &&
+                  hs.saved.at(slot).at(35).size() == 35, "budgeted prefill preserves hinted and periodic captures");
+        check(head.truncate(slot, 35) == 35, "budgeted prefill remains restorable");
+        check(head.run(slot, std::span(tokens).subspan(35), true, {}) == oracle.next(),
+              "budgeted prefill rollback replay is exact");
+      }
+      head.close();
+    } catch (...) { link.abort(); thread.join(); throw; }
+    thread.join();
+    if (error) std::rethrow_exception(error);
+    check(hm.tokens == wm.tokens && hs.saved == ws.saved && hs.parked == ws.parked &&
+              hm.prefill_checkpoints == wm.prefill_checkpoints,
+          "budgeted prefill agrees on both ranks and slots");
+  }
+}
+
 void resident_bank_roundtrip() {
   for (auto count : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U}) for (bool sampled : {false, true}) for (bool prefill : {false, true}) {
     ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, count); bank_size(ws, count);
@@ -1360,6 +1404,8 @@ void resident_gate_all_supported_counts() {
 
 void resident_multiframe_prefill() {
   ToyModel hm, wm; ToyStates hs{hm}, ws{wm}; bank_size(hs, 8); bank_size(ws, 8);
+  // Keep this transport test's payload multi-frame despite budgeted splitting.
+  hs.side_checkpoint_limit = ws.side_checkpoint_limit = 5000;
   tp2::LoopbackLink link; auto hh = bank_hooks(hm, hs), wh = bank_hooks(wm, ws);
   hh.max_run_tokens = wh.max_run_tokens = 32768;
   Replica head(hs, &link.end(0), hh), worker(ws, nullptr, wh);
@@ -1709,6 +1755,7 @@ void resident_output_and_post_checks() {
 }
 
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "checkpoint-budget") { checkpoint_budget_prefill(); return failures ? 1 : 0; }
   if (argc > 1 && std::string(argv[1]) == "resident-gate") { resident_gate_all_supported_counts(); return 0; }
   if (argc > 1 && std::string(argv[1]) == "stdio") { stdio_pending_refusal(); return 0; }
   if (argc > 1) { worker_memory_cancellation(); return 0; }
@@ -1719,6 +1766,7 @@ int main(int argc, char** argv) {
   cursor_stdio_opt_in();
   resident_stdio_fatal_post();
   resident_bank_roundtrip();
+  checkpoint_budget_prefill();
   eight_bank_codec_envelopes();
   resident_gate_all_supported_counts();
   bounded_reassembly();
