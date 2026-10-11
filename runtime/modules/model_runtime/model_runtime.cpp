@@ -10,7 +10,9 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace mirage::model_runtime_candidate {
 namespace {
@@ -22,10 +24,15 @@ namespace {
 // routed store). Reported to stderr every 64 single-token steps.
 struct StepTiming {
   using Clock = std::chrono::steady_clock;
-  bool enabled{[] {
+  // 1: per-step phases. 2: also drain after every Resident node and charge the
+  // wait to its kernel ID (perturbs overlap; for ranking, not absolute time).
+  int level{[] {
     const char* value = std::getenv("MIRAGE_RUNTIME_STEP_TIMING");
-    return value != nullptr && value[0] == '1' && value[1] == '\0';
+    if (value == nullptr || value[1] != '\0') return 0;
+    return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
   }()};
+  bool enabled{level != 0};
+  std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> nodes;  // kernel -> (ns, launches)
   std::uint64_t steps{}, enqueue_ns{}, drain_ns{}, route_ns{}, dispatch_ns{}, total_ns{};
   static std::uint64_t since(Clock::time_point begin) {
     return static_cast<std::uint64_t>(
@@ -40,6 +47,15 @@ struct StepTiming {
                  static_cast<unsigned long long>(steps), total_ns / n, enqueue_ns / n, drain_ns / n,
                  route_ns / n, dispatch_ns / n,
                  (static_cast<double>(total_ns) - enqueue_ns - drain_ns - route_ns - dispatch_ns) / n);
+    if (level == 2 && steps % 256 == 0) {
+      std::vector<std::pair<std::uint64_t, std::string>> order;
+      for (const auto& [kernel, value] : nodes) order.emplace_back(value.first, kernel);
+      std::sort(order.rbegin(), order.rend());
+      for (std::size_t i = 0; i < order.size() && i < 24; ++i)
+        std::fprintf(stderr, "[runtime-node-timing] %s ms_per_step=%.3f launches_per_step=%.1f\n",
+                     order[i].second.c_str(), order[i].first / n,
+                     static_cast<double>(nodes[order[i].second].second) / static_cast<double>(steps));
+    }
   }
 };
 
@@ -423,6 +439,14 @@ struct detail::ModelRuntimeState {
         const auto enqueue_begin = mark();
         state->launch_resident_node(node_index, launch);
         if (timed) timing.enqueue_ns += StepTiming::since(enqueue_begin);
+        if (timed && timing.level == 2) {
+          const auto node_begin = StepTiming::Clock::now();
+          state->complete(slot);
+          auto& entry = timing.nodes[source.kernel_id + "/" + source.operation_id];
+          entry.first += StepTiming::since(enqueue_begin);  // this node's enqueue + drain
+          ++entry.second;
+          timing.drain_ns += StepTiming::since(node_begin);
+        }
         // v1 Plugins enqueue only on this stream. Device buffer/workspace
         // dependencies follow stream order; the host arguments above are
         // unique to this node and survive until completion or error drain.
