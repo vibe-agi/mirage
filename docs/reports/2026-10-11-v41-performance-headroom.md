@@ -132,3 +132,44 @@ the full model.
 5. Prefill: perfect SSD/compute overlap is worth at most ~31%. Each full
    expert pass is ~71 GB/rank, so a 22K prompt cannot drop below ~7 s with the
    current arena.
+
+## Deployed result (commit `6c1c84b`)
+
+The grouped kernel replaced the default `small_mma` launch, with
+`MIRAGE_V41_NVFP4_GROUPED_MMA=0` as the legacy escape hatch. It was built on
+both Sparks from `git archive` of `6c1c84b`, reusing the `dd6e5c0` build trees:
+- serve binaries: rank 0 `4b967f38c3b0…`, rank 1 `f0211b920732…`;
+- frontend unchanged (`bcabadd509cb…`).
+
+Checks:
+- `mirage_deepseek_v41_nvfp4_ffn_test` passed on both GPUs.
+- The production `nvfp4_project` API gave 168/168 output hashes identical to
+  the legacy path.
+- In the full model, `--generate`'s generated tokens and proof hash equal the
+  `dd6e5c0` baseline.
+
+Running generation: `5aa368df0d82…`, release `c1c23e059c20…`. It was started
+with `latest-6c1c84bc407e-operator.py start`; that operator also pins the
+rebuilt FFN test binary.
+
+Same harness, same 22-token prompt, 128 tokens:
+
+| `--generate`, both ranks | Before (`dd6e5c0`) | After (`6c1c84b`) |
+| --- | ---: | ---: |
+| Warm decode median | 84.0 ms/token | 64.1 ms/token |
+| Cold decode median | 139.5 ms/token | 120.6 ms/token |
+| Owner GPU per layer, rank 0 / 1 | 0.898 / 0.987 ms | 0.545 / 0.591 ms |
+
+The HTTP service uses the reports' workloads. "Before" is the 10-09/10-10
+reports' numbers for the same configuration:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| 22-token prompt, 128 tokens, warm decode | 11.53–11.67 tok/s | 14.95 / 15.14 tok/s |
+| Same, client time | 11.7–11.8 s | 9.26 / 9.14 s |
+| Same, first (cold) request | 7.26–7.27 tok/s | 8.54 tok/s |
+| 16K uncached prefill (16,393 / 16,397 tokens) | 1,180–1,320 tok/s | 1,282 / 1,330 tok/s |
+| Four concurrent 128-token requests, aggregate | 9.94–10.79 tok/s | 12.15 / 12.18 tok/s |
+
+Prefill is unchanged, as expected: more than 16 rows use the CUTLASS path. The
+remaining decode items in the next-steps list above still apply.
