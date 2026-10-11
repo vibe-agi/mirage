@@ -350,6 +350,32 @@ def owned_container(state, intent, *, deadline):
     return row
 
 
+def _cleanup_previous_boot(state, intent, report):
+    """A reboot ended every unit, runner and process of the intent's boot, and
+    owned containers use restart=no, so none can run again. Remove the exact
+    recorded container if it survived as exited, verify its absence, and only
+    then confirm. A running or substituted container is never touched."""
+    deadline = boottime() + 30
+    try:
+        receipt = state/'container.json'
+        if receipt.exists():
+            cid = get(receipt)['cid']
+            row = inspect_container(cid, deadline=deadline)
+            if row is not None:
+                if row.get('id') != cid or row.get('running') or row.get('restart') != 'no':
+                    raise GuardError('previous-boot container is not an exited owned container')
+                run(['docker', 'rm', '--force', cid], seconds=20, deadline=deadline)
+                if inspect_container(cid, deadline=deadline) is not None:
+                    raise GuardError('previous-boot container remains')
+            report['cid'] = cid
+        report.update(confirmed_stopped=True, previous_boot=intent['boot_id'],
+                      pending_launch=False, frontend_pending=False)
+    except Exception as exc:
+        report['errors'].append('reboot:'+type(exc).__name__)
+    put(state/'stop.json', report)
+    return report
+
+
 @contextmanager
 def _cleanup_locked(state, *, deadline):
     fd = os.open(Path(state) / 'cleanup.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -386,6 +412,8 @@ def cleanup(state, reason, *, remaining_seconds=None):
             previous = get(prior)
             if previous.get('confirmed_stopped') is True and previous.get('boot_id') == boot():
                 return previous
+        if intent['boot_id'] != boot():
+            return _cleanup_previous_boot(state, intent, report)
         # A frontend failure must not suppress exact-CID or pending-create cleanup.
         frontend = state/'frontend.json'
         if frontend.exists():

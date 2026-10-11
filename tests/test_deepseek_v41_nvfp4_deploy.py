@@ -1472,6 +1472,30 @@ def test_stop_confirmed_on_previous_boot_is_reevaluated_cpu_fake(tmp_path,monkey
     assert not result['confirmed_stopped'] and result['boot_id']=='boot-a'
 
 
+def test_stop_after_reboot_removes_exited_container_and_confirms_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _,row=_owned_container_fixture(tmp_path,monkeypatch)
+    monkeypatch.setattr(guard,'boot',lambda:'boot-b')
+    reads=iter((dict(row,running=False),None))
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:next(reads))
+    removed=[]
+    monkeypatch.setattr(guard,'run',lambda argv,**k:(removed.append(argv) or subprocess.CompletedProcess(argv,0)))
+    result=guard.cleanup(tmp_path,'after reboot')
+    assert removed==[['docker','rm','--force','c'*64]]
+    assert result['confirmed_stopped'] and result['previous_boot']=='boot-a'
+
+
+@pytest.mark.parametrize('change',[{'running':True},{'id':'d'*64},{'restart':'always'}])
+def test_stop_after_reboot_never_touches_running_or_foreign_container_cpu_fake(tmp_path,monkeypatch,change):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _,row=_owned_container_fixture(tmp_path,monkeypatch)
+    monkeypatch.setattr(guard,'boot',lambda:'boot-b')
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:dict(row,running=False,**change))
+    monkeypatch.setattr(guard,'run',lambda *a,**k:pytest.fail('must not remove'))
+    result=guard.cleanup(tmp_path,'after reboot')
+    assert not result['confirmed_stopped'] and result['errors']
+
+
 def test_generation_entry_after_cancel_cannot_exec_cpu_fake(tmp_path,monkeypatch):
     from runtime.experiments.deepseek_v41.nvfp4 import guard
     _owned_container_fixture(tmp_path,monkeypatch)
