@@ -46,6 +46,7 @@
 #include <charconv>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -2514,10 +2515,41 @@ std::int32_t launch_attention_tp2(ResidentInstance& instance,
   // then BF16. Two ranks make that one rounding of the exact sum (24 >= 2 * 8
   // + 2 bits), i.e. exactly NCCL's BF16 sum and the central sum_bf16_pair.
   CUdeviceptr attention_output = attention_input;
+  // MIRAGE_V41_COLLECTIVE_TIMING=1: GPU time of the one-token wo_b all-reduce,
+  // including any wait for the peer, read at the next call (the runtime has
+  // drained the stream at a routed node by then); no synchronization added.
+  struct WoBTiming {
+    bool on{[] {
+      const char* value = std::getenv("MIRAGE_V41_COLLECTIVE_TIMING");
+      return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }()};
+    CUevent begin{}, end{};
+    bool pending{};
+    double total_ms{};
+    unsigned long long samples{};
+  };
+  static thread_local WoBTiming wob;
+  const bool wob_timed = wob.on && request.tokens == 1 &&
+      (wob.begin != nullptr || (cuEventCreate(&wob.begin, CU_EVENT_DEFAULT) == CUDA_SUCCESS &&
+                                cuEventCreate(&wob.end, CU_EVENT_DEFAULT) == CUDA_SUCCESS));
+  if (wob_timed) {
+    float ms{};
+    if (wob.pending && cuEventQuery(wob.end) == CUDA_SUCCESS &&
+        cuEventElapsedTime(&ms, wob.begin, wob.end) == CUDA_SUCCESS) {
+      wob.total_ms += ms;
+      if (++wob.samples % 2560 == 0)
+        std::fprintf(stderr, "[v41-collective-timing] wo_b_bf16_allreduce samples=%llu mean_ms=%.6f\n",
+                     wob.samples, wob.total_ms / static_cast<double>(wob.samples));
+    }
+    wob.pending = false;
+    static_cast<void>(cuEventRecord(wob.begin, reinterpret_cast<CUstream>(stream)));
+  }
   ok = ok && activation.all_reduce_bf16(activation.tensor_parallel_opaque,
                                         reinterpret_cast<const void*>(partial),
                                         reinterpret_cast<void*>(attention_output), hidden,
                                         stream);
+  if (wob_timed)
+    wob.pending = cuEventRecord(wob.end, reinterpret_cast<CUstream>(stream)) == CUDA_SUCCESS;
   if (ok) {
     CUdeviceptr residual_argument = hidden_input;
     CUdeviceptr post_argument = post;
