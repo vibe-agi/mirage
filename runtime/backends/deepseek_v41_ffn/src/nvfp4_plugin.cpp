@@ -109,6 +109,13 @@ struct Instance final {
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   OwnerProfile profile{};
   bool batched_owner{};
+  // Sticky per-step nonfinite flag (device). The owner no longer synchronizes
+  // after every layer; ModelRuntime's complete_step reads it once per step,
+  // after stream completion and before the step/output is committed.
+  // MIRAGE_V41_NVFP4_SYNC_FINITE=1 restores the per-layer synchronous check.
+  bool sync_finite{};
+  int* nonfinite{};
+  ~Instance() { if (nonfinite != nullptr) static_cast<void>(cudaFree(nonfinite)); }
 #endif
 };
 
@@ -270,6 +277,8 @@ void* create(const void*, const PackageKernelDescriptor* package, const char** r
     instance->profile.enabled = profile != nullptr && std::string_view(profile) == "1";
     const char* batch = std::getenv("MIRAGE_V41_NVFP4_BATCHED_OWNER");
     instance->batched_owner = batch != nullptr && std::string_view(batch) == "1";
+    const char* sync = std::getenv("MIRAGE_V41_NVFP4_SYNC_FINITE");
+    instance->sync_finite = sync != nullptr && std::string_view(sync) == "1";
 #endif
   }
   if (instance == nullptr && reason != nullptr) *reason = "NVFP4 activation allocation failed";
@@ -389,6 +398,16 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
     }
   }
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  if (!instance->sync_finite && profile == nullptr) {
+    if (instance->nonfinite == nullptr &&
+        (cudaMalloc(&instance->nonfinite, sizeof(int)) != cudaSuccess ||
+         cudaMemset(instance->nonfinite, 0, sizeof(int)) != cudaSuccess))
+      return static_cast<KernelStatusV1>(failure);
+    if (nvfp4_check_finite(static_cast<const float*>(partial),
+                           static_cast<int>(tokens * kHidden), instance->nonfinite, stream) != cudaSuccess)
+      return static_cast<KernelStatusV1>(failure);
+    return KernelStatusV1::success;
+  }
   auto* flag = reinterpret_cast<int*>(static_cast<std::byte*>(workspace) +
                                       workspace_bytes - 256);
   if (cudaMemsetAsync(flag, 0, sizeof(int), stream) != cudaSuccess ||
@@ -444,6 +463,22 @@ std::int32_t launch(void* opaque, const RoutedExpertLaunchV1* request) noexcept 
 }
 
 }  // namespace
+
+bool nvfp4_owner_nonfinite(void* opaque) noexcept {
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  auto* instance = static_cast<Instance*>(opaque);
+  if (instance == nullptr || instance->nonfinite == nullptr) return false;
+  int value = 0;
+  // Called after stream completion; a failed read is treated as nonfinite.
+  if (cudaMemcpy(&value, instance->nonfinite, sizeof(value), cudaMemcpyDeviceToHost) != cudaSuccess)
+    return true;
+  if (value != 0 && cudaMemset(instance->nonfinite, 0, sizeof(int)) != cudaSuccess) return true;
+  return value != 0;
+#else
+  static_cast<void>(opaque);
+  return false;
+#endif
+}
 
 KernelStatusV1 launch_nvfp4_owner_subset(
     void* instance, const RoutedOwnerSubsetLaunch& request) noexcept {

@@ -741,6 +741,11 @@ void test_batched_owner_m1(const mirage::PackageKernelDescriptor& package,
     auto* serial=plugin.create(nullptr,&local_package,&reason);assert(serial);
     assert(setenv("MIRAGE_V41_NVFP4_BATCHED_OWNER","1",1)==0);
     auto* batch=plugin.create(nullptr,&local_package,&reason);assert(batch);
+    // Deferred finite check (production default): launches succeed and the
+    // sticky flag reports the nonfinite partial at step completion instead.
+    assert(setenv("MIRAGE_V41_NVFP4_SYNC_FINITE","0",1)==0);
+    auto* deferred=plugin.create(nullptr,&local_package,&reason);assert(deferred);
+    assert(setenv("MIRAGE_V41_NVFP4_SYNC_FINITE","1",1)==0);
     assert(plugin.validate_node(batch,&node,&domain,&reason));
     std::array<mirage::RoutedExpertBindingV1,6> routes{};
     std::array<std::uint32_t,6> ordinals{}, experts{};
@@ -815,8 +820,12 @@ void test_batched_owner_m1(const mirage::PackageKernelDescriptor& package,
         check(cudaMemcpy(x.data,host_x.data(),hidden*2,cudaMemcpyHostToDevice));
         run(serial,mirage::KernelStatusV1::launch_failure);
         run(batch,mirage::KernelStatusV1::launch_failure);
+        run(deferred,mirage::KernelStatusV1::success);
+        assert(nv::nvfp4_owner_nonfinite(deferred) && !nv::nvfp4_owner_nonfinite(deferred));
         host_x[0]=__float2bfloat16_rn(-3/32.f);
         check(cudaMemcpy(x.data,host_x.data(),hidden*2,cudaMemcpyHostToDevice));
+        run(deferred,mirage::KernelStatusV1::success);
+        assert(!nv::nvfp4_owner_nonfinite(deferred));
         for (int p=0;p<3;++p) for (int which=0;which<2;++which) {
           auto* scale=blocks[5]->as<unsigned char>()+p*span+6'635'520+which*4;
           check(cudaMemcpy(scale,&bad,4,cudaMemcpyHostToDevice));
@@ -844,7 +853,7 @@ void test_batched_owner_m1(const mirage::PackageKernelDescriptor& package,
       check(cudaMemcpy(unused.data(),workspace+batch_bytes,unused.size(),cudaMemcpyDeviceToHost));
       for (auto value:unused) assert(value==0xa5);
     }
-    plugin.destroy(batch);plugin.destroy(serial);
+    plugin.destroy(batch);plugin.destroy(serial);plugin.destroy(deferred);
   }
   if (had_old) assert(setenv("MIRAGE_V41_NVFP4_BATCHED_OWNER",saved.c_str(),1)==0);
   else assert(unsetenv("MIRAGE_V41_NVFP4_BATCHED_OWNER")==0);
@@ -1488,6 +1497,8 @@ int benchmark_owner_placement(const char* path,const char* reference_path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Existing cases assert immediate rejection; the deferred mode has its own case.
+  assert(setenv("MIRAGE_V41_NVFP4_SYNC_FINITE","1",1)==0);
   if (argc>=2 && std::strcmp(argv[1],"--benchmark-owner-placement")==0) {
     if (argc!=3 && argc!=4) {
       std::fputs("usage: v41_nvfp4_ffn_test --benchmark-owner-placement PATH [REFERENCE_OUTPUT]\n",stderr);

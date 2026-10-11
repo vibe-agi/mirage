@@ -860,6 +860,10 @@ class OwnerStore final : public model::ExpertStorePort {
   }
   void complete_step(std::size_t) override {
     if (log_) log_->complete_step();
+    // The owner's sticky nonfinite flag replaces its per-layer synchronization:
+    // reject the step before ModelRuntime commits it (runtime_ports contract).
+    require(!nvfp4_ || !native::nvfp4_owner_nonfinite(instance_.get()),
+            "V4.1 NVFP4 owner produced a nonfinite routed partial");
   }
   // Rank 0's opt-in route log (outlives the runtime; null when off).
   void set_route_log(RouteLog* log) noexcept { log_ = log; }
