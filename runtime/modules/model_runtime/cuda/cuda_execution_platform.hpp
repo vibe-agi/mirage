@@ -29,6 +29,7 @@ class CudaExecutionPlatform final : public ExecutionPlatform {
                                       std::size_t alignment) override;
   void release(MemoryRegion region) noexcept override;
   [[nodiscard]] StreamHandle create_stream() override;
+  [[nodiscard]] StreamHandle create_priority_stream() override;
   void destroy_stream(StreamHandle stream) noexcept override;
   [[nodiscard]] EventHandle create_event() override;
   void destroy_event(EventHandle event) noexcept override;

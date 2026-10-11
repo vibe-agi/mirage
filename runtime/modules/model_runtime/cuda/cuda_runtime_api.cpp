@@ -128,6 +128,18 @@ class RuntimeCudaApi final : public CudaApi {
     return status;
   }
 
+  CudaCallResult stream_create_high_priority(std::uintptr_t* stream) noexcept override {
+    int least = 0, greatest = 0;
+    auto status = result(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    if (status.kind != CudaCallKind::success) return status;
+    cudaStream_t native = nullptr;
+    status = result(cudaStreamCreateWithPriority(&native, cudaStreamNonBlocking, greatest));
+    if (status.kind == CudaCallKind::success) {
+      *stream = reinterpret_cast<std::uintptr_t>(native);
+    }
+    return status;
+  }
+
   CudaCallResult stream_destroy(const std::uintptr_t stream) noexcept override {
     return result(cudaStreamDestroy(stream_from(stream)));
   }

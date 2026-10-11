@@ -161,6 +161,20 @@ void CudaExecutionPlatform::release(const MemoryRegion region) noexcept {
   active_device_bytes_.fetch_sub(region.bytes, std::memory_order_relaxed);
 }
 
+StreamHandle CudaExecutionPlatform::create_priority_stream() {
+  StreamHandle stream = 0;
+  const auto result = api_->stream_create_high_priority(&stream);
+  if (result.kind != CudaCallKind::success || stream == 0) {
+    if (stream != 0 &&
+        api_->stream_destroy(stream).kind != CudaCallKind::success) {
+      cleanup_failure();
+    }
+    fail("CUDA priority stream creation", result);
+  }
+  active_streams_.fetch_add(1, std::memory_order_relaxed);
+  return stream;
+}
+
 StreamHandle CudaExecutionPlatform::create_stream() {
   StreamHandle stream = 0;
   const auto result = api_->stream_create(&stream);

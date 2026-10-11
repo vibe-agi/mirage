@@ -52,6 +52,9 @@ class ExecutionPlatform {
                                               std::size_t alignment) = 0;
   virtual void release(MemoryRegion region) noexcept = 0;
   [[nodiscard]] virtual StreamHandle create_stream() = 0;
+  // A stream whose work the device schedules ahead of default-priority
+  // streams (side forks). Platforms without priorities return create_stream().
+  [[nodiscard]] virtual StreamHandle create_priority_stream() { return create_stream(); }
   virtual void destroy_stream(StreamHandle stream) noexcept = 0;
   [[nodiscard]] virtual EventHandle create_event() = 0;
   virtual void destroy_event(EventHandle event) noexcept = 0;

@@ -1347,7 +1347,15 @@ void allocate_slots(detail::ModelRuntimeState& state) {
         MemoryKind::device, state.workspace_bytes, state.workspace_alignment);
     validate_region(slot.workspace, MemoryKind::device, state.workspace_bytes,
                     state.workspace_alignment);
-    slot.stream = state.platform->create_stream();
+    // MIRAGE_RUNTIME_STREAM_PRIORITY=1: the session stream (Plan order, the
+    // routed owner and its collectives) gets the device's highest priority, so
+    // SMs freed by forked side-stream work go to it first. Scheduling only.
+    static const bool priority = [] {
+      const char* value = std::getenv("MIRAGE_RUNTIME_STREAM_PRIORITY");
+      return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    slot.stream = priority ? state.platform->create_priority_stream()
+                           : state.platform->create_stream();
     slot.event = state.platform->create_event();
     if (slot.stream == 0 || slot.event == 0) {
       throw ModelRuntimeError(ModelRuntimeErrorCode::resource_exhausted,

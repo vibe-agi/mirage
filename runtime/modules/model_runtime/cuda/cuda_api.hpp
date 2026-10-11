@@ -33,6 +33,9 @@ class CudaApi {
   [[nodiscard]] virtual CudaCallResult host_release(void* pointer) noexcept = 0;
   [[nodiscard]] virtual CudaCallResult stream_create(
       std::uintptr_t* stream) noexcept = 0;
+  // Highest device stream priority; APIs without priorities create a normal stream.
+  [[nodiscard]] virtual CudaCallResult stream_create_high_priority(
+      std::uintptr_t* stream) noexcept { return stream_create(stream); }
   [[nodiscard]] virtual CudaCallResult stream_destroy(
       std::uintptr_t stream) noexcept = 0;
   [[nodiscard]] virtual CudaCallResult event_create(
