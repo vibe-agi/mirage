@@ -770,3 +770,26 @@ non-authoritative status. Cleanup uses the frozen provenance record and the
 original full image/CID/name/boot/command/mount/security joins; it needs neither
 the source checkout nor another image inspection. Old incomplete intents do not
 gain this provenance retroactively—use new generation attempts after review.
+
+## Supervisor and host prerequisites (diagnostic service)
+
+`runtime/experiments/deepseek_v41/nvfp4/supervisor.py` runs on the Head as the user unit
+`mirage-supervisor.service` (unit file alongside, installed in `~/.config/systemd/user/` and enabled).
+
+What it does:
+- After 3 failed `/healthz` checks, 20 s apart, it waits until the Worker and both Docker daemons answer.
+- It stops the current generation through `deploy stop`.
+- It starts the configured operator (`supervisor/config.json`) only if both hosts' guards record `confirmed_stopped`.
+- It never restarts while a start is in progress or a stop is uncertain, and allows at most 3 restarts per hour.
+- `supervisor.pause` in the base directory disables it during maintenance.
+- `KillMode=process` keeps the generation's controller alive across supervisor restarts.
+- Log: `supervisor/supervisor.log`.
+
+Host prerequisite: user lingering (`loginctl enable-linger null`) on both hosts. The guard runs both ranks as
+`systemd --user` units; without lingering they die when the last login session ends, and nothing can start
+after a reboot until someone logs in.
+
+Guard behavior relied on here (2026-10-11 fixes):
+- Concurrent cleanups (ExecStopPost and controller stop) serialize, and a confirmed stop is never downgraded.
+- After a reboot, a previous-boot generation is confirmed once its exited container is removed by exact CID.
+- Before these fixes, either race could leave a state root refusing all new generations until a reboot.

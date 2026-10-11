@@ -1,0 +1,13 @@
+[Unit]
+Description=Mirage V4.1 serving supervisor (restarts only after confirmed stops)
+
+[Service]
+ExecStart=/usr/bin/python3 /home/null/mirage-nvfp4-20261008/supervisor/mirage_supervisor.py
+Restart=always
+RestartSec=30
+# Only the supervisor process: the generation controller it starts must survive
+# supervisor restarts.
+KillMode=process
+
+[Install]
+WantedBy=default.target
