@@ -152,6 +152,113 @@ __global__ void __launch_bounds__(128) small_mma_prefetch(const unsigned char* a
  Nvfp4ProjectionView w,int rows,__nv_bfloat16* out,const int* error){
  small_mma_body<true>(a,sa,w,rows,out,error);
 }
+// Grouped small-M projection: the same atom, operands, ascending K64 order and
+// epilogue as small_mma, so outputs are byte-identical; only operand delivery
+// changes. Four warps take the 8-column tile r8 of each 32-column scale group,
+// so every K step's B scales are one fully used 128-B span. Weights, B scales,
+// the CTA's valid A rows and their scales are staged in K1024 chunks with
+// cp.async.ca: on write-combined mapped arenas .cg capped this access pattern
+// near 143 GB/s, .ca streams ~260 GB/s (docs/reports/2026-10-11-v41-performance-headroom.md).
+bool grouped_mma_enabled(){
+ static const bool enabled=[] {
+  const char* value=std::getenv("MIRAGE_V41_NVFP4_GROUPED_MMA");
+  return value==nullptr || std::strcmp(value,"0")!=0;
+ }();
+ return enabled;
+}
+constexpr int kGroupedSteps=16,kGroupedStages=2,kGroupedColStride=kGroupedSteps*32+16;
+constexpr int kGroupedW=32*kGroupedColStride,kGroupedS=kGroupedSteps*128;
+constexpr int kGroupedA=16*kGroupedSteps*32,kGroupedAS=kGroupedSteps*16*16;
+constexpr int kGroupedStage=kGroupedW+kGroupedS+kGroupedA+kGroupedAS;
+constexpr int kGroupedSmem=kGroupedStages*kGroupedStage;
+template<int Bytes>
+__device__ __forceinline__ void cp_async_ca(void* smem,const void* gmem){
+ const unsigned s=static_cast<unsigned>(__cvta_generic_to_shared(smem));
+ asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s),"l"(gmem),"n"(Bytes));
+}
+template<int Bytes>
+__global__ void __launch_bounds__(128) grouped_mma(const unsigned char* a,const unsigned char* sa,
+ Nvfp4ProjectionView w,int rows,__nv_bfloat16* out,const int* error){
+ extern __shared__ __align__(16) unsigned char smem[];
+ const int blk=blockIdx.x/4,r8=blockIdx.x%4;
+ const int tid=threadIdx.x,lane=tid%32,warp=tid/32,quad=lane%4,group=lane/4;
+ const int col=blk*128+32*warp+8*r8,row=blockIdx.y*16+group;
+ const int row0=blockIdx.y*16,valid=min(16,rows-row0);
+ const int span=w.k/2,total_steps=w.k/64,chunks=(total_steps+kGroupedSteps-1)/kGroupedSteps;
+ const auto* b=static_cast<const unsigned char*>(w.weight);
+ const auto* sb=static_cast<const unsigned char*>(w.block_scale)+size_t(blk)*total_steps*512+r8*128;
+ auto load=[&](int chunk){
+  unsigned char* stage=smem+(chunk%kGroupedStages)*kGroupedStage;
+  const int steps=min(kGroupedSteps,total_steps-chunk*kGroupedSteps),per_col=steps*32/Bytes;
+  for(int i=tid;i<32*per_col;i+=128){
+   const int c=i/per_col,part=i%per_col,column=blk*128+32*(c/8)+8*r8+c%8;
+   cp_async_ca<Bytes>(stage+c*kGroupedColStride+part*Bytes,b+size_t(column)*span+chunk*(kGroupedSteps*32)+part*Bytes);
+  }
+  for(int i=tid;i<steps*128/Bytes;i+=128){
+   const int s=i/(128/Bytes),part=i%(128/Bytes);
+   cp_async_ca<Bytes>(stage+kGroupedW+s*128+part*Bytes,sb+size_t(chunk*kGroupedSteps+s)*512+part*Bytes);
+  }
+  // Packed A and its physical scales live in the 256-B aligned workspace.
+  for(int i=tid;i<valid*steps*2;i+=128){
+   const int r=i/(steps*2),part=i%(steps*2);
+   cp_async_ca<16>(stage+kGroupedW+kGroupedS+r*(kGroupedSteps*32)+part*16,a+size_t(row0+r)*span+chunk*(kGroupedSteps*32)+part*16);
+  }
+  for(int i=tid;i<valid*steps;i+=128){
+   const int r=i/steps,s=i%steps;
+   cp_async_ca<16>(stage+kGroupedW+kGroupedS+kGroupedA+(s*16+r)*16,sa+(scale_at(row0+r,(chunk*kGroupedSteps+s)*4,w.k)&~size_t(15)));
+  }
+ };
+ if(chunks>0)load(0);
+ asm volatile("cp.async.commit_group;\n" ::);
+ float d0=0,d1=0,d2=0,d3=0;
+ using Atom=cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t,cutlass::float_e2m1_t,float,cutlass::float_ue4m3_t,16>;
+ const int sr=row+(lane%2)*8,lr=sr-row0,sr_word=static_cast<int>(scale_at(sr,0,w.k)&15);
+ for(int c=0;c<chunks;++c){
+  asm volatile("cp.async.wait_group 0;\n" ::);
+  __syncthreads();
+  if(c+1<chunks)load(c+1);
+  asm volatile("cp.async.commit_group;\n" ::);
+  const unsigned char* stage=smem+(c%kGroupedStages)*kGroupedStage;
+  const unsigned char* mine=stage+(warp*8+group)*kGroupedColStride+quad*4;
+  const unsigned char* sw=stage+kGroupedW+group*16+warp*4;
+  const unsigned char* ar=stage+kGroupedW+kGroupedS;
+  const unsigned char* as=ar+kGroupedA;
+  const int steps=min(kGroupedSteps,total_steps-c*kGroupedSteps);
+  #pragma unroll 4
+  for(int s=0;s<steps;++s){
+   const int r0=group,r1=group+8,off=s*32+quad*4;
+   unsigned a0=r0<valid?*reinterpret_cast<const unsigned*>(ar+r0*(kGroupedSteps*32)+off):0;
+   unsigned a1=r1<valid?*reinterpret_cast<const unsigned*>(ar+r1*(kGroupedSteps*32)+off):0;
+   unsigned a2=r0<valid?*reinterpret_cast<const unsigned*>(ar+r0*(kGroupedSteps*32)+off+16):0;
+   unsigned a3=r1<valid?*reinterpret_cast<const unsigned*>(ar+r1*(kGroupedSteps*32)+off+16):0;
+   unsigned b0=*reinterpret_cast<const unsigned*>(mine+s*32),b1=*reinterpret_cast<const unsigned*>(mine+s*32+16);
+   unsigned sfa=lr<valid?*reinterpret_cast<const unsigned*>(as+(s*16+lr)*16+sr_word):0;
+   unsigned sfb=*reinterpret_cast<const unsigned*>(sw+s*128);
+   Atom::fma(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1,d0,d1,d2,d3,sfa,sfb);
+  }
+  __syncthreads();
+ }
+ asm volatile("cp.async.wait_group 0;\n" ::);
+ float alpha=__fmul_rn(*w.weight_scale_2,*w.input_scale);
+ bool bad=*error||!isfinite(alpha)||*w.weight_scale_2<=0.f;
+ if(row<rows){out[row*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d0,alpha));out[row*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d1,alpha));}
+ if(row+8<rows){out[(row+8)*w.n+col+quad*2]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d2,alpha));out[(row+8)*w.n+col+quad*2+1]=__float2bfloat16_rn(bad?nanf(""):__fmul_rn(d3,alpha));}
+}
+cudaError_t launch_grouped_mma(const unsigned char* a,const unsigned char* sa,Nvfp4ProjectionView w,int rows,
+ __nv_bfloat16* out,const int* error,cudaStream_t stream){
+ static const cudaError_t configured=[] {
+  cudaError_t r=cudaFuncSetAttribute(grouped_mma<16>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+  return r!=cudaSuccess?r:cudaFuncSetAttribute(grouped_mma<8>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+ }();
+ if(configured!=cudaSuccess)return configured;
+ const dim3 grid(w.n/32,(rows+15)/16);
+ // Packed W2 spans are 8 mod 16; such operands use 8-byte copies.
+ if(reinterpret_cast<uintptr_t>(w.weight)%16||reinterpret_cast<uintptr_t>(w.block_scale)%16)
+  grouped_mma<8><<<grid,128,kGroupedSmem,stream>>>(a,sa,w,rows,out,error);
+ else
+  grouped_mma<16><<<grid,128,kGroupedSmem,stream>>>(a,sa,w,rows,out,error);
+ return cudaGetLastError();
+}
 __global__ void finish(const float* in,__nv_bfloat16* out,int count,const float* w,const float* a,const int* error){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<count){float alpha=__fmul_rn(*w,*a);out[i]=__float2bfloat16_rn((*error||!isfinite(alpha)||*w<=0.f)?nanf(""):__fmul_rn(in[i],alpha));}
@@ -263,6 +370,8 @@ cudaError_t nvfp4_project_gathered(const __nv_bfloat16* input,int input_rows,con
  if(rows<=16||packed_operand){
    if(rows<=16 && small_mma_prefetch_enabled())
     small_mma_prefetch<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
+   else if(grouped_mma_enabled())
+    return launch_grouped_mma(base,base+s.s,w,rows,output,(int*)(base+s.error),stream);
    else
     small_mma<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
    return cudaGetLastError();
