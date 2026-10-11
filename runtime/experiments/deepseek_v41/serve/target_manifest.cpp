@@ -155,8 +155,8 @@ void validate_composition_package(const fs::path& stage, const TargetManifestV1&
     }
     require(found, "composition source metadata missing");
   }
-  require(canonical_sha(document(stage/"config.json")) == source.at("config_sha256") &&
-          canonical_sha(document(stage/"hf_quant_config.json")) == source.at("quantization_metadata_sha256"),
+  require(canonical_sha(document(stage/"config.json")) == source.at("config_sha256").get<std::string>() &&
+          canonical_sha(document(stage/"hf_quant_config.json")) == source.at("quantization_metadata_sha256").get<std::string>(),
           "composition source semantic hashes differ");
   // The registered semantics permit only explicitly named provenance metadata.
   auto config = document(stage/"config.json"); auto quant = document(stage/"hf_quant_config.json");
