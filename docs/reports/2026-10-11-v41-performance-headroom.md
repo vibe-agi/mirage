@@ -260,3 +260,32 @@ Operations note:
    - With only ~53% of experts resident per rank, a 6-row verify touches up to 36 experts per layer, mostly paged.
    - Worth an investigation, not an assumption.
 3. **Dense path (~20 ms above floor).** It needs a kernel timeline to target; `nsys` has not been permitted.
+
+## Step 4: sticky non-finite check (commit `e75d5aa`, deployed as `2f9d092`)
+
+An `nsys` pass (production seccomp kept) showed a host sync after every layer's owner projection. It existed only to check that the routed partial was finite.
+- The finite kernel now writes a sticky device flag without a sync.
+- `OwnerStore::complete_step` reads and clears the flag once per step, so a non-finite partial still fails the step.
+- `MIRAGE_V41_NVFP4_SYNC_FINITE=1` restores the per-layer sync.
+- Output bytes are unchanged: the A/B token hash and proof matched the baseline.
+
+Harness warm decode improved from ~57 to 49.3 ms/token.
+
+`2f9d092` also adds an opt-in high-priority session stream (`MIRAGE_RUNTIME_STREAM_PRIORITY=1`). Its gain measured negligible, so it is off in production.
+
+Production HTTP measurements on generation `d468979a1a8c`:
+
+| Case | Result |
+|---|---|
+| Warm decode (22-token prompt, 128 tokens) | 18.61–18.66 tok/s (first, cold request 9.6) |
+| 16K prefill | 1,313–1,363 tok/s |
+| 16K prompt then 128 tokens decode | 12.6 tok/s |
+| Four concurrent requests, aggregate | 12.1–12.6 tok/s |
+
+Remaining timeline at 51 ms/token under `nsys`:
+- Dense GEMVs: ~21 ms, bandwidth-bound.
+- Owner projections: 11.7 ms.
+- NCCL waits: 5.7 ms, from expert-owner imbalance.
+- Idle: 7.3 ms, mostly the shared expert's side stream sharing bandwidth, plus about 55 µs/layer on the router-to-owner host path.
+
+The next bit-exact lever is shared-expert N-split de-replication across ranks, estimated at about 3 ms/token.
