@@ -202,3 +202,61 @@ Joint decode (2–4 rows) still runs its experts one at a time through the
 gathered projections. Batching it the same way is the next owner-path step.
 The per-layer finite-flag sync is retained: deferring it would let a
 nonfinite layer feed later layers or a sampled token before detection.
+
+## Step 3: measurement round and NCCL setting
+
+Diagnostics added, all opt-in and off by default:
+- `MIRAGE_RUNTIME_STEP_TIMING=1|2`: per-step host phases; level 2 adds per-node drains.
+- `MIRAGE_V41_COLLECTIVE_TIMING=1`: GPU and host time of the decode routed FP32 and `wo_b` BF16 all-reduces.
+- Production runs `0dc60a4` without them.
+
+Warm step attribution (`--generate`, ~58–62 ms):
+
+| Phase | Time |
+| --- | --- |
+| Routed dispatch (owner work and its sync) | 19–21 ms |
+| Waits at drains | 37–38 ms |
+| Host enqueue | 2.5–5 ms |
+
+Collectives:
+- The `wo_b` BF16 all-reduce costs 0.023–0.031 ms per layer, so NCCL latency over RoCE is ~25–30 µs.
+- The routed FP32 all-reduce costs 0.26–0.45 ms per layer of GPU time, but its host call takes 5 µs.
+- That time is the wait for the slower rank. Each layer's six routed experts split unevenly between the two owner ranks, so every layer runs at the slower rank's owner time. The measured waits imply ~0.5 ms mean imbalance, i.e. ~0.25 ms per layer and ~10 ms per token.
+- With the shared-expert fork disabled the routed wait was unchanged (0.34–0.38 ms). Contention with the shared expert is not the cause.
+
+Rejected or neutral, all with identical generated tokens:
+
+| Change | Result |
+| --- | --- |
+| Lookahead expert prefetch (`MIRAGE_V41_LOOKAHEAD`, owned K3) | Cold decode 111 → 94–98 ms, but warm +1.5–4 ms. HTTP warm 15.8–16.0 vs 16.3 tok/s; long-context decode inconclusive. Kept off. |
+| Joint decode width 0 vs 4 | Four-request aggregate unchanged (11.5–12.2 vs 11.8–12.9 tok/s). Expert bytes per token, not row batching, bound concurrency. |
+| Pinning ranks to the Cortex-X925 cores | No gain. |
+| `NCCL_NET_GDR_LEVEL=SYS` + `NCCL_DMABUF_ENABLE=1` | GPU Direct RDMA stays disabled on this HCA. |
+
+Adopted: `NCCL_PROTO=^LL128`, `NCCL_MAX_NCHANNELS=2`. Each arm is one fresh generation with four warm samples:
+
+| NCCL setting | Warm decode, mean | Samples (tok/s) |
+| --- | ---: | --- |
+| Baseline | 16.31 tok/s | 16.15 / 16.10 / 16.59 / 16.40 |
+| LL only | 16.38 tok/s | — |
+| LL + 1 channel | 16.50 tok/s | — |
+| LL + 2 channels | 16.75 tok/s | 16.80 / 16.69 / 16.84 / 16.65 |
+
+The production generation with LL + 2 channels measured 16.45–16.92 tok/s warm decode, 1,295–1,380 tok/s for a 16K prefill and 11.9–12.3 tok/s for four concurrent requests.
+
+Operations note:
+- A stop whose Worker confirmation missed the guard's fixed 130 s window left generation `cafc8e9f1cf6` permanently `stop_unconfirmed` on the Worker. The container was verified absent and no process remained.
+- The guard then refused any new generation in that state root ("previous generation is not confirmed stopped"), and the deadline only resets after a reboot.
+- Generations since then use a fresh state root, `first-model-perf-owners-v3`. The unconfirmed records are kept intact in `-v2`.
+
+## Remaining levers (each needs a decision)
+
+1. **Tensor-parallel experts instead of expert-owner split (largest).** Split every routed expert's intermediate dimension across both ranks, as Mia's EP=1 does.
+   - Gains: it removes the ~10 ms/token imbalance wait, and each cache miss would be served by both SSDs in parallel at half size.
+   - Costs: both 152 GB expert packs need rebuilding in a new layout, and decode and prefill kernels need changes.
+   - Numerics: it changes the FP32 summation order of W2, so outputs stop being bit-identical to the current contract.
+2. **Speculative decoding.** Mia's 4-node numbers rely on DSpark (6-token verify window).
+   - Mirage's prompt-lookup design measured P0 at 53 vs 50 ms per drafted token.
+   - With only ~53% of experts resident per rank, a 6-row verify touches up to 36 experts per layer, mostly paged.
+   - Worth an investigation, not an assumption.
+3. **Dense path (~20 ms above floor).** It needs a kernel timeline to target; `nsys` has not been permitted.
