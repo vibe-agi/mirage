@@ -1571,6 +1571,55 @@ def test_generation_controller_orders_ranks_and_requires_real_proof_cpu_fake(tmp
     assert sorted(row[0] for row in fake.stops)==[0,1]
 
 
+def _renew_controller_cpu_fake(tmp_path,monkeypatch,fail):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard
+    manifest,fake=_generation_fixture(tmp_path,monkeypatch)
+    state=tmp_path/'state'; guard.protect_directory(state,create=True)
+    guard.put(state/'manifest.json',manifest)
+    guard.put(state/'controller-intent.json',{'controller_id':'b'*64,'boot_id':'boot-a','qualification_deadline':140.0})
+    guard.put(state/'ownership.json',{'generation_id':manifest['generation_id'],'hosts':manifest['hosts']})
+    (state/'lease.key').write_bytes(b'a'*32)
+    clock=[100.0]
+    monkeypatch.setattr(guard,'boottime',lambda:clock[0])
+    monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    def tick(seconds): clock[0]+=seconds
+    monkeypatch.setattr(deploy.time,'sleep',tick)
+    renewals=[]
+    fake.initialize=lambda *args:None
+    fake.launch=lambda *args:None
+    def renew(host,manifest,controller_id,sequence,secret):
+        renewals.append((host['rank'],sequence))
+        if fail(host['rank'],sequence):
+            clock[0]+=8  # the call's timeout elapses
+            raise subprocess.TimeoutExpired('renew',8)
+    fake.renew=renew
+    fake.status=lambda host,*args:{'owned_running':True,'artifacts_verified':True,
+                                 'telemetry':_guard_sample(now=clock[0],observed_at=clock[0])}
+    fake.health=lambda *args:{'status':'ok','provenance':manifest['target'],'model':'deepseek-v4.1-flash',
+                 'resident':{'slot_count':4,'active_limit':4,'capacity':1048576,'quantum':4096,
+                             'prefill_duty_percent':50,'prefill_scheduling':'fixed'}}
+    fake.request=lambda *args:{'type':'message','role':'assistant','model':'deepseek-v4.1-flash',
+                              'stop_reason':'end_turn','usage':{'output_tokens':2}}
+    deploy.controller(state)
+    return state,renewals
+
+
+def test_controller_survives_one_timed_out_renewal_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    state,renewals=_renew_controller_cpu_fake(tmp_path,monkeypatch,lambda rank,sequence:rank==0 and sequence==1)
+    assert guard.get(state/'request.json')['response']['usage']['output_tokens']==2
+    assert not (state/'controller-failure.json').exists()
+    assert (0,2) in renewals  # the next renewal skips the lost sequence
+
+
+def test_controller_stops_after_renewals_fail_for_half_the_lease_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    state,renewals=_renew_controller_cpu_fake(tmp_path,monkeypatch,lambda rank,sequence:rank==0)
+    assert guard.get(state/'controller-failure.json')=={'error':'TimeoutExpired'}
+    assert [row for row in renewals if row[0]==0]==[(0,1),(0,2)]
+    assert guard.get(state/'stop.json')['confirmed_stopped']
+
+
 def test_prepare_destination_writes_derived_files_before_completion_cpu_fake(tmp_path,monkeypatch):
     from runtime.experiments.deepseek_v41.nvfp4 import deploy,guard,prepare
     from mirage import model_binding,model_activation,rule_h

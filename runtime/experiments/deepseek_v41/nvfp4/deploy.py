@@ -1172,12 +1172,31 @@ def _check_real_response(response, manifest):
             'real nonzero bounded generation required')
 
 
+# A renewal can fail transiently (a starting rank is slow to run its guard);
+# the controller gives up only once a rank's renewals have failed for half the
+# lease, well inside the guard's own expiry. The guard accepts the sequence
+# numbers the failed attempts skipped (guard.LEASE_SEQUENCE_WINDOW).
+RENEW_GRACE_SECONDS = guard.LEASE_SECONDS / 2
+
+
+def _renew(host, manifest, controller_id, sequence, secret, renewed):
+    rank = host['rank']
+    try:
+        ADAPTER.renew(host,manifest,controller_id,sequence,secret)
+    except Exception:
+        if guard.boottime() - renewed[rank] >= RENEW_GRACE_SECONDS:
+            raise
+        return
+    renewed[rank] = guard.boottime()
+
+
 def controller(state: Path):
     manifest = guard.get(state/'manifest.json')
     intent = guard.get(state/'controller-intent.json')
     secret = guard.regular(state/'lease.key').read_bytes()
     controller_id = intent['controller_id']
     sequences = [0,0]
+    renewed = [None,None]  # boottime of each rank's lease start or last renewal
     previous = [None,None]
     deadline = intent['qualification_deadline']
     proof = []
@@ -1190,6 +1209,7 @@ def controller(state: Path):
             require(not (state/'cancel.json').exists(), 'cancelled during owner setup')
             guard.put(state/('owner-intent-'+str(host['rank'])+'.json'),{'rank':host['rank']})
             ADAPTER.initialize(host,manifest,controller_id,secret)
+            renewed[host['rank']] = guard.boottime()
         _transition(state,'starting')
         for rank in (1,0):
             ADAPTER.launch(manifest['hosts'][rank],manifest)
@@ -1200,7 +1220,7 @@ def controller(state: Path):
             statuses = []
             for rank,host in enumerate(manifest['hosts']):
                 sequences[rank] += 1
-                ADAPTER.renew(host,manifest,controller_id,sequences[rank],secret)
+                _renew(host,manifest,controller_id,sequences[rank],secret,renewed)
                 observed = ADAPTER.status(host,manifest['generation_id'])
                 statuses.append(observed)
                 if observed.get('stop'):
