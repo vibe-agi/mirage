@@ -541,6 +541,14 @@ struct detail::ModelRuntimeState {
            std::span<std::size_t>(slot.expert_lookup.data(), domain.expert_count),
            source.workspace_bytes}, slot.cancelled);
       if (timed) timing.dispatch_ns += StepTiming::since(dispatch_begin);
+      if (timed && timing.level == 2) {  // work the routed store enqueued after its own sync
+        const auto after_begin = StepTiming::Clock::now();
+        state->complete(slot);
+        auto& entry = timing.nodes["routed-dispatch-tail/" + source.operation_id.substr(0, source.operation_id.find('.', 6))];
+        entry.first += StepTiming::since(after_begin);
+        ++entry.second;
+        timing.drain_ns += StepTiming::since(after_begin);
+      }
       pending_resident = true;
       pending_release = &store;
     }
