@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -11,6 +14,34 @@
 
 namespace mirage::model_runtime_candidate {
 namespace {
+
+// Opt-in host-side step attribution (MIRAGE_RUNTIME_STEP_TIMING=1). Plan
+// execution drains the stream before each routed node, so host intervals
+// split a step into Resident enqueue, waits for unhidden GPU work, route
+// parsing and routed dispatch (including any synchronization inside the
+// routed store). Reported to stderr every 64 single-token steps.
+struct StepTiming {
+  using Clock = std::chrono::steady_clock;
+  bool enabled{[] {
+    const char* value = std::getenv("MIRAGE_RUNTIME_STEP_TIMING");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+  }()};
+  std::uint64_t steps{}, enqueue_ns{}, drain_ns{}, route_ns{}, dispatch_ns{}, total_ns{};
+  static std::uint64_t since(Clock::time_point begin) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
+  }
+  void report() {
+    if (++steps % 64 != 0) return;
+    const double n = static_cast<double>(steps) * 1e6;
+    std::fprintf(stderr,
+                 "[runtime-step-timing] steps=%llu total_ms=%.3f enqueue_ms=%.3f drain_ms=%.3f "
+                 "route_ms=%.3f dispatch_ms=%.3f other_ms=%.3f (per step, cumulative mean)\n",
+                 static_cast<unsigned long long>(steps), total_ns / n, enqueue_ns / n, drain_ns / n,
+                 route_ns / n, dispatch_ns / n,
+                 (static_cast<double>(total_ns) - enqueue_ns - drain_ns - route_ns - dispatch_ns) / n);
+  }
+};
 
 constexpr std::size_t no_index = std::numeric_limits<std::size_t>::max();
 
@@ -361,6 +392,10 @@ struct detail::ModelRuntimeState {
     // A node launched early on the side stream; the session stream waits for
     // it when the loop reaches the node's own position.
     std::size_t forked = no_index;
+    static thread_local StepTiming timing;
+    const bool timed = timing.enabled && tokens == 1;
+    const auto step_begin = timed ? StepTiming::Clock::now() : StepTiming::Clock::time_point{};
+    auto mark = [&] { return timed ? StepTiming::Clock::now() : StepTiming::Clock::time_point{}; };
     for (std::size_t node_index = 0; node_index < node_limit;
          ++node_index) {
       if (state->shutting_down.load(std::memory_order_acquire)) {
@@ -385,7 +420,9 @@ struct detail::ModelRuntimeState {
       launch.position = position;
       launch.device_position = device_only ? slot.graph_cursor.device : nullptr;
       if (node.kind == NodeKind::resident || node.kind == NodeKind::router) {
+        const auto enqueue_begin = mark();
         state->launch_resident_node(node_index, launch);
+        if (timed) timing.enqueue_ns += StepTiming::since(enqueue_begin);
         // v1 Plugins enqueue only on this stream. Device buffer/workspace
         // dependencies follow stream order; the host arguments above are
         // unique to this node and survive until completion or error drain.
@@ -422,6 +459,7 @@ struct detail::ModelRuntimeState {
       }
       if (device_only) throw ModelRuntimeError(ModelRuntimeErrorCode::unsupported_plugin,
           "graph capture requires a prepared device route for every Expert node");
+      const auto drain_begin = mark();
       if (pending_resident) {
         state->complete(slot);
         pending_resident = false;
@@ -430,6 +468,8 @@ struct detail::ModelRuntimeState {
         pending_release->release(slot_index);
         pending_release = nullptr;
       }
+      if (timed) timing.drain_ns += StepTiming::since(drain_begin);
+      const auto route_begin = mark();
       const auto route_count = checked_product(domain.top_k, tokens, "demand");
       const auto* route_bytes = static_cast<const std::byte*>(
           state->buffer_host(slot, domain.route_ids_buffer));
@@ -467,6 +507,8 @@ struct detail::ModelRuntimeState {
         }
       }
 
+      if (timed) timing.route_ns += StepTiming::since(route_begin);
+      const auto dispatch_begin = mark();
       store.dispatch_routed(slot_index,
           {launch, &node.routed_domain,
            std::span<const std::uint32_t>(slot.route_snapshot.data(), route_count),
@@ -474,6 +516,7 @@ struct detail::ModelRuntimeState {
            std::span<RoutedExpertBindingV1>(slot.route_bindings.data(), route_count),
            std::span<std::size_t>(slot.expert_lookup.data(), domain.expert_count),
            source.workspace_bytes}, slot.cancelled);
+      if (timed) timing.dispatch_ns += StepTiming::since(dispatch_begin);
       pending_resident = true;
       pending_release = &store;
     }
@@ -484,8 +527,14 @@ struct detail::ModelRuntimeState {
     }
     // run() itself owns the completion guarantee. A caller's eventual output
     // copy, capture hook, reset or destructor must not be required to supply it.
+    const auto final_begin = mark();
     if (pending_resident && !device_only) state->complete(slot);
     if (pending_release != nullptr) pending_release->release(slot_index);
+    if (timed) {
+      timing.drain_ns += StepTiming::since(final_begin);
+      timing.total_ns += StepTiming::since(step_begin);
+      timing.report();
+    }
   }
 
   // Failure and teardown drain: the session stream and, with side forks, the
