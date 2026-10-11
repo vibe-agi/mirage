@@ -695,7 +695,9 @@ class LinuxAdapter:
     def renew(self, host, manifest, controller_id, sequence, secret):
         packet = guard.lease_packet({'generation_id':manifest['generation_id'],
               'controller_id':controller_id,'boot_id':host['boot_id']},sequence,secret)
-        return self.guard(host,'renew',manifest['generation_id'],payload=packet,seconds=4)
+        # 8 s: a starting rank can be slow to start the guard (page cache,
+        # device copies); the lease itself lasts 30 s.
+        return self.guard(host,'renew',manifest['generation_id'],payload=packet,seconds=8)
 
     def launch(self, host, manifest):
         return self.guard(host,'launch',manifest['generation_id'],seconds=4)

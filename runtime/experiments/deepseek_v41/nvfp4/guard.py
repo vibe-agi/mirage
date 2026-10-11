@@ -23,6 +23,11 @@ import sys
 import time
 
 LEASE_SECONDS = 30.0
+# A renewal may skip sequence numbers the guard never committed (the
+# controller's call timed out before this process took the lock); any strictly
+# newer authenticated sequence within this window renews, so a lost renewal
+# does not end the generation while replays stay rejected.
+LEASE_SEQUENCE_WINDOW = 16
 STOP_SECONDS = 130.0
 
 
@@ -201,8 +206,12 @@ def accept_lease(state, packet, secret, *, now=None, boot_id=None):
         if boot_id != old['boot_id'] or now - old['received_at'] >= LEASE_SECONDS:
             _cancel_unlocked(state, 'lease_expired', now, boot_id)
             raise GuardError('lease expired')
-        expected = lease_packet(old, old['sequence']+1, secret)
-        if (set(packet) != set(expected) or type(packet.get('sequence')) is not int or
+        sequence = packet.get('sequence')
+        if (type(sequence) is not int or
+                not old['sequence'] < sequence <= old['sequence'] + LEASE_SEQUENCE_WINDOW):
+            raise GuardError('lease authentication/sequence differs')
+        expected = lease_packet(old, sequence, secret)
+        if (set(packet) != set(expected) or
                 any(packet.get(k) != expected[k] for k in expected if k != 'auth') or
                 not isinstance(packet.get('auth'), str) or
                 not hmac.compare_digest(packet['auth'], expected['auth'])):

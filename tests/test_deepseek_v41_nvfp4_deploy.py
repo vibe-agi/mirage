@@ -872,6 +872,33 @@ def test_lease_generation_authenticated_terminal_cpu_fake(tmp_path):
         guard.accept_lease(state, packet, secret, now=60, boot_id='boot-a')
 
 
+def test_lease_accepts_skipped_sequence_rejects_replay_cpu_fake(tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    state = tmp_path / 'protected'
+    guard.protect_directory(state, create=True)
+    intent = {'generation_id': 'a' * 64, 'controller_id': 'b' * 64, 'boot_id': 'boot-a'}
+    guard.put(state / 'intent.json', intent)
+    secret = b'c' * 32
+    guard.initialize_lease(state, intent, now=0)
+    assert guard.accept_lease(state, guard.lease_packet(intent, 1, secret), secret,
+                              now=1, boot_id='boot-a')['sequence'] == 1
+    # Sequence 2 was lost (the controller timed out before the guard ran).
+    assert guard.accept_lease(state, guard.lease_packet(intent, 3, secret), secret,
+                              now=2, boot_id='boot-a')['sequence'] == 3
+    for stale in (1, 3):
+        with pytest.raises(guard.GuardError):
+            guard.accept_lease(state, guard.lease_packet(intent, stale, secret), secret,
+                               now=3, boot_id='boot-a')
+    with pytest.raises(guard.GuardError):
+        guard.accept_lease(state, guard.lease_packet(intent, 3 + guard.LEASE_SEQUENCE_WINDOW + 1,
+                                                     secret), secret, now=3, boot_id='boot-a')
+    forged = dict(guard.lease_packet(intent, 4, secret), sequence=5)
+    with pytest.raises(guard.GuardError):
+        guard.accept_lease(state, forged, secret, now=3, boot_id='boot-a')
+    assert guard.accept_lease(state, guard.lease_packet(intent, 4, secret), secret,
+                              now=4, boot_id='boot-a')['sequence'] == 4
+
+
 def test_stop_generation_single_deadline_cpu_fake(tmp_path):
     from runtime.experiments.deepseek_v41.nvfp4 import guard
     guard.protect_directory(tmp_path)
