@@ -733,6 +733,45 @@ class OwnerStore final : public model::ExpertStorePort {
             reason == nullptr ? "V4.1 EP routed node rejected" : reason);
   }
 
+  // MIRAGE_V41_COLLECTIVE_TIMING=1: GPU time of each decode routed FP32
+  // all-reduce, including any wait for the peer rank, read one layer later
+  // (the runtime drains the stream before the next routed node), so no extra
+  // synchronization is added. Prints the mean every 2560 samples.
+  struct CollectiveTiming {
+    bool on{[] {
+      const char* value = std::getenv("MIRAGE_V41_COLLECTIVE_TIMING");
+      return value != nullptr && std::string_view(value) == "1";
+    }()};
+    CUevent begin{}, end{};
+    bool pending{};
+    double total_ms{};
+    std::uint64_t samples{};
+    void before(void* stream) {
+      if (!on) return;
+      if (begin == nullptr && (cuEventCreate(&begin, CU_EVENT_DEFAULT) != CUDA_SUCCESS ||
+                               cuEventCreate(&end, CU_EVENT_DEFAULT) != CUDA_SUCCESS)) {
+        on = false;
+        return;
+      }
+      if (pending && cuEventQuery(end) == CUDA_SUCCESS) {
+        float ms{};
+        if (cuEventElapsedTime(&ms, begin, end) == CUDA_SUCCESS) {
+          total_ms += ms;
+          if (++samples % 2560 == 0)
+            std::cerr << "[v41-collective-timing] routed_fp32_allreduce samples=" << samples
+                      << " mean_ms=" << total_ms / static_cast<double>(samples) << '\n';
+        }
+      }
+      pending = false;
+      static_cast<void>(cuEventRecord(begin, static_cast<CUstream>(stream)));
+    }
+    void after(void* stream, std::size_t tokens) {
+      if (!on) return;
+      pending = tokens == 1 && cuEventRecord(end, static_cast<CUstream>(stream)) == CUDA_SUCCESS;
+    }
+  };
+  CollectiveTiming collective_timing_;
+
   void dispatch_routed(std::size_t slot, const model::RoutedDispatch& request,
                        const std::atomic_bool& cancelled) override {
     const auto& launch = request.launch;
@@ -777,10 +816,12 @@ class OwnerStore final : public model::ExpertStorePort {
                                : native::launch_routed_owner_subset(instance_.get(), owner);
     require(status == mirage::KernelStatusV1::success,
             "V4.1 EP owner-subset launch failed");
+    collective_timing_.before(launch.stream);
     require(activation_->all_reduce_fp32(activation_->tensor_parallel_opaque, launch.outputs[0],
                                          launch.outputs[0], launch.tokens * hidden,
                                          launch.stream),
             "V4.1 routed FP32 all-reduce failed");
+    collective_timing_.after(launch.stream, launch.tokens);
     ++dispatches_;
     routes_ += count;
     // Decode only, with this layer's experts already enqueued (the GPU is busy):
