@@ -350,6 +350,23 @@ def owned_container(state, intent, *, deadline):
     return row
 
 
+@contextmanager
+def _cleanup_locked(state, *, deadline):
+    fd = os.open(Path(state) / 'cleanup.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if boottime() >= deadline:
+                    raise GuardError('cleanup lock deadline')
+                time.sleep(.05)
+        yield
+    finally:
+        os.close(fd)
+
+
 def cleanup(state, reason, *, remaining_seconds=None):
     """Independent stop, no imports from deployment/source/model packages."""
     state = protect_directory(state)
@@ -359,46 +376,56 @@ def cleanup(state, reason, *, remaining_seconds=None):
               'generation_id': intent['generation_id'], 'rank': intent['rank'],
               'deadline': cancelled['deadline'], 'boot_id': boot()}
     deadline = cancelled['deadline'] if cancelled['boot_id'] == boot() else boottime()
-    # A frontend failure must not suppress exact-CID or pending-create cleanup.
-    frontend = state/'frontend.json'
-    if frontend.exists():
+    # The runner's ExecStopPost and a controller stop can clean up concurrently.
+    # Serialize them on a dedicated lock (the state lock has 1 s holders), and
+    # never downgrade a stop already confirmed on this boot: an observed absence
+    # is a fact, and an overlapping loser must not block the next generation.
+    with _cleanup_locked(state, deadline=deadline):
+        prior = state/'stop.json'
+        if prior.exists():
+            previous = get(prior)
+            if previous.get('confirmed_stopped') is True and previous.get('boot_id') == boot():
+                return previous
+        # A frontend failure must not suppress exact-CID or pending-create cleanup.
+        frontend = state/'frontend.json'
+        if frontend.exists():
+            try:
+                report['frontend_signal'] = signal_owned(get(frontend), signal.SIGKILL)
+            except Exception as exc:
+                report['errors'].append('frontend:'+type(exc).__name__)
         try:
-            report['frontend_signal'] = signal_owned(get(frontend), signal.SIGKILL)
+            row = owned_container(state, intent, deadline=deadline)
+            if row:
+                report['cid'] = row['id']
+                result = run(['docker', 'rm', '--force', row['id']], seconds=20, deadline=deadline)
+                report['remove_exit'] = result.returncode
+                row = inspect_container(row['id'], deadline=deadline)
+                if row is None and result.returncode == 0:
+                    put(state/'create-removal.json',{'cid':report['cid'],'removed':True,
+                        'absence_verified':True,'boot_id':boot(),'at':boottime()})
+            pending = (state/'create-intent.json').exists() and not (state/'create-terminal.json').exists()
+            # Absence alone never closes an uncertain create. Require positive exact
+            # CID recovery/removal plus the original submitter's proven disappearance.
+            if pending and row is None and (state/'create-removal.json').exists():
+                removal = get(state/'create-removal.json')
+                submitted = get(state/'create-intent.json').get('process')
+                original = get(state/'container.json')
+                if (submitted and process_identity(submitted['pid']) != submitted and
+                        removal['cid'] == original['cid'] and removal['removed'] and
+                        removal['absence_verified'] and removal['boot_id'] == boot()):
+                    put(state/'create-terminal.json',{'cid':original['cid'],'reconciled':True,
+                        'submitter_closed':True,'at':boottime()})
+                    pending = False
+            report['pending_launch'] = pending
+            frontend_pending = ((state/'frontend-intent.json').exists() and not frontend.exists() and
+                                not (state/'frontend-terminal.json').exists())
+            frontend_dead = not frontend.exists() or process_identity(get(frontend)['pid']) != get(frontend)
+            report['frontend_pending'] = frontend_pending
+            report['confirmed_stopped'] = row is None and not pending and frontend_dead and not frontend_pending
         except Exception as exc:
-            report['errors'].append('frontend:'+type(exc).__name__)
-    try:
-        row = owned_container(state, intent, deadline=deadline)
-        if row:
-            report['cid'] = row['id']
-            result = run(['docker', 'rm', '--force', row['id']], seconds=20, deadline=deadline)
-            report['remove_exit'] = result.returncode
-            row = inspect_container(row['id'], deadline=deadline)
-            if row is None and result.returncode == 0:
-                put(state/'create-removal.json',{'cid':report['cid'],'removed':True,
-                    'absence_verified':True,'boot_id':boot(),'at':boottime()})
-        pending = (state/'create-intent.json').exists() and not (state/'create-terminal.json').exists()
-        # Absence alone never closes an uncertain create. Require positive exact
-        # CID recovery/removal plus the original submitter's proven disappearance.
-        if pending and row is None and (state/'create-removal.json').exists():
-            removal = get(state/'create-removal.json')
-            submitted = get(state/'create-intent.json').get('process')
-            original = get(state/'container.json')
-            if (submitted and process_identity(submitted['pid']) != submitted and
-                    removal['cid'] == original['cid'] and removal['removed'] and
-                    removal['absence_verified'] and removal['boot_id'] == boot()):
-                put(state/'create-terminal.json',{'cid':original['cid'],'reconciled':True,
-                    'submitter_closed':True,'at':boottime()})
-                pending = False
-        report['pending_launch'] = pending
-        frontend_pending = ((state/'frontend-intent.json').exists() and not frontend.exists() and
-                            not (state/'frontend-terminal.json').exists())
-        frontend_dead = not frontend.exists() or process_identity(get(frontend)['pid']) != get(frontend)
-        report['frontend_pending'] = frontend_pending
-        report['confirmed_stopped'] = row is None and not pending and frontend_dead and not frontend_pending
-    except Exception as exc:
-        report['errors'].append('container:'+type(exc).__name__)
-    put(state/'stop.json', report)
-    return report
+            report['errors'].append('container:'+type(exc).__name__)
+        put(state/'stop.json', report)
+        return report
 
 
 def io_uring_probe():

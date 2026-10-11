@@ -1446,6 +1446,32 @@ def test_stop_uncertain_create_remains_unconfirmed_cpu_fake(tmp_path,monkeypatch
     assert not result['confirmed_stopped'] and result['pending_launch']
 
 
+def test_stop_confirmed_is_not_downgraded_by_overlapping_cleanup_cpu_fake(tmp_path,monkeypatch):
+    # ExecStopPost and a controller stop overlap: the loser sees the container
+    # mid-removal. A stop already confirmed on this boot must survive it.
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _,row=_owned_container_fixture(tmp_path,monkeypatch)
+    reads=iter((row,None))
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:next(reads))
+    monkeypatch.setattr(guard,'run',lambda argv,**k:subprocess.CompletedProcess(argv,0))
+    first=guard.cleanup(tmp_path,'runner ExecStopPost')
+    assert first['confirmed_stopped']
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:dict(row,running=False))
+    monkeypatch.setattr(guard,'run',lambda *a,**k:pytest.fail('confirmed stop must not be redone'))
+    second=guard.cleanup(tmp_path,'controller stop')
+    assert second==first and guard.get(tmp_path/'stop.json')['confirmed_stopped']
+
+
+def test_stop_confirmed_on_previous_boot_is_reevaluated_cpu_fake(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    _,row=_owned_container_fixture(tmp_path,monkeypatch)
+    guard.put(tmp_path/'stop.json',{'confirmed_stopped':True,'boot_id':'boot-old'})
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:row)
+    monkeypatch.setattr(guard,'run',lambda argv,**k:subprocess.CompletedProcess(argv,1))
+    result=guard.cleanup(tmp_path,'after reboot')
+    assert not result['confirmed_stopped'] and result['boot_id']=='boot-a'
+
+
 def test_generation_entry_after_cancel_cannot_exec_cpu_fake(tmp_path,monkeypatch):
     from runtime.experiments.deepseek_v41.nvfp4 import guard
     _owned_container_fixture(tmp_path,monkeypatch)
