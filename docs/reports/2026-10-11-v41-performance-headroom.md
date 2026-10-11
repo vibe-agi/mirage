@@ -259,7 +259,7 @@ Operations note:
    - Mirage's prompt-lookup design measured P0 at 53 vs 50 ms per drafted token.
    - With only ~53% of experts resident per rank, a 6-row verify touches up to 36 experts per layer, mostly paged.
    - Worth an investigation, not an assumption.
-3. **Dense path (~20 ms above floor).** It needs a kernel timeline to target; `nsys` has not been permitted.
+3. **Dense path (~20 ms above floor).** Step 4's `nsys` timeline puts dense GEMVs at ~21 ms/token, bandwidth-bound; the shared expert (step 5) was the replicated part of it.
 
 ## Step 4: sticky non-finite check (commit `e75d5aa`, deployed as `2f9d092`)
 
@@ -289,3 +289,39 @@ Remaining timeline at 51 ms/token under `nsys`:
 - Idle: 7.3 ms, mostly the shared expert's side stream sharing bandwidth, plus about 55 µs/layer on the router-to-owner host path.
 
 The next bit-exact lever is shared-expert N-split de-replication across ranks, estimated at about 3 ms/token.
+
+## Step 5: TP2 column-split shared expert (commits `3ca0403`, `a0d5bcd`, `601c46c`)
+
+Before this step, each rank read the whole FP8 shared expert, ~35 MB per layer, on a side stream. That stream competed with the routed owner for bandwidth.
+
+With `MIRAGE_V41_SHARED_SPLIT=1`, a one-token shared expert is split by output column:
+- Rank r computes gate/up columns `[1152 r, 1152 r + 1152)`, then SwiGLU and the per-32 act quant of that half.
+- A side communicator gathers the FP8 activations and their scales.
+- Rank r then computes down columns `[2560 r, 2560 r + 2560)`, followed by a gather of the BF16 output.
+
+Why the bits are unchanged:
+- Every output column runs the same twin arithmetic as the full launch (`fp8_gemv_m1.cu` computes each column independently), and act quant works per 32-column block.
+- No weights are repacked: the halves are pointer offsets into the resident operands.
+- The FP8 GEMV gate also launches the two halves against the cubin: zero mismatches over 12 cases per shape, including NaN, Inf and subnormal outputs.
+- The 2-rank `--generate` A/B reproduces the baseline token hash and proof (`581e94e6`, `18225371663695156899`).
+
+Prefill and joint decode (tokens > 1) keep the replicated node.
+
+Two deployment fixes were needed:
+- **Container `/dev/shm` is now 256 MB.** Each NCCL communicator keeps a ~34 MB proxy pool there, so Docker's 64 MB default fits only one.
+  - The second communicator failed with ENOSPC ("unhandled system error").
+  - `ncclCommSplit` with `splitShare` still allocates its own pool, so it did not help.
+- **The guard's lease accepts a skipped sequence.** A supervisor restart failed once: rank 0's renew call timed out while the rank placed its device copy, and the guard then rejected every later renewal (it required exactly +1).
+  - The guard now accepts any strictly newer authenticated sequence within 16 steps.
+  - The renew timeout is 8 s.
+
+| Measurement | Before (sticky flag) | After |
+|---|---|---|
+| `--generate` warm decode | 49.30–49.38 ms/token | 45.13–45.25 ms/token |
+| `--generate` cold decode | 104–110 ms/token | 100–101 ms/token |
+| HTTP warm decode (22-token prompt, 128 tokens) | 18.6 tok/s | 20.3 tok/s |
+| HTTP 16K prompt then 128 tokens | 12.6 tok/s | 13.0–16.9 tok/s |
+| HTTP 16K prefill | 1,313–1,363 tok/s | 1,310–1,371 tok/s |
+| HTTP four concurrent, aggregate | 12.1–12.6 tok/s | 11.8–12.3 tok/s |
+
+Over the day, warm decode went from 11.6 to 20.3 tok/s, with outputs bit-identical throughout.

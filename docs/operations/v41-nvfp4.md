@@ -793,3 +793,12 @@ Guard behavior relied on here (2026-10-11 fixes):
 - Concurrent cleanups (ExecStopPost and controller stop) serialize, and a confirmed stop is never downgraded.
 - After a reboot, a previous-boot generation is confirmed once its exited container is removed by exact CID.
 - Before these fixes, either race could leave a state root refusing all new generations until a reboot.
+- The lease accepts any strictly newer authenticated sequence within 16 steps. A renewal that timed out before
+  the guard committed it no longer stops the generation; replays are still rejected.
+
+Serving container and decode settings (2026-10-12):
+- The serving container gets `--shm-size 256m` (`deploy.SHM_SIZE`). Each NCCL communicator keeps a ~34 MB proxy
+  pool in `/dev/shm`, and Docker's 64 MB default holds only one.
+- `MIRAGE_V41_SHARED_SPLIT=1` must be set on both ranks or neither. With it, the one-token shared expert computes
+  column halves per rank and gathers them on a second NCCL communicator; output bits are unchanged.
+- If the ranks disagree on the flag, the bootstrap rejects it with "TP2 SPMD NCCL identity differs".
