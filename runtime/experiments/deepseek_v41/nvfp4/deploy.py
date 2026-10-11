@@ -27,6 +27,10 @@ import urllib.request
 from . import build, guard, prepare
 
 DOMAIN = 'mirage.v41.nvfp4.generation.v1'
+# /dev/shm of the private IPC namespace: each NCCL communicator keeps a ~34 MB
+# proxy pool there (NCCL_MAX_LOCAL_RANKS=72), so Docker's 64 MB default holds
+# only one (MIRAGE_V41_SHARED_SPLIT=1 adds a side communicator).
+SHM_SIZE = '256m'
 TOKENIZER_SHA = 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b'
 DOCUMENTS = ('package-identity.json','kernel-layout.json','overlay-manifest.json',
              'overlay-provenance.json','overlay-verification.json','binding.json',
@@ -951,7 +955,7 @@ def _initialize_local(payload):
     create = ['docker','create','--pull','never','--name',name,'--network','host','--gpus','all',
               '--read-only','--user',str(os.getuid())+':'+str(os.getgid()),'--cap-drop','ALL',
               '--security-opt','no-new-privileges','--security-opt','seccomp='+policy['path'],'--restart','no','--log-driver','none',
-              '--ipc','private','--interactive','--entrypoint',intent['entrypoint']]
+              '--ipc','private','--shm-size',SHM_SIZE,'--interactive','--entrypoint',intent['entrypoint']]
     for key,value in intent['labels'].items(): create += ['--label',key+'='+value]
     for row in mounts:
         require(',' not in row['source'] and ',' not in row['target'], 'Docker mount path contains comma')
