@@ -1,0 +1,83 @@
+# V4.1 NVFP4 production operations (two DGX Spark hosts)
+
+These are the exact host-side tools used to build, gate, deploy and benchmark the production service on 2026-10-12.
+Production then was the TP2 routed-expert column split (colsplit2), build `7f43478`.
+
+They are deliberately host-specific. Paths are under `/home/null/mirage-nvfp4-20261008` (`B` below); the Head is
+`spark-2a59` (rank 0) and the Worker is reached from it at `10.10.12.21` (rank 1). Python runs from a release source
+tree: `PYTHONPATH=$B/latest-<tag>-source/src:$B/latest-<tag>-source`.
+
+Design and results:
+- `docs/superpowers/plans/2026-10-12-v41-expert-column-split.md`
+- `docs/reports/2026-10-11-v41-performance-headroom.md` (steps 4-6)
+
+Stage recipe: `docs/operations/v41-nvfp4.md`, section *TP2 column-split (colsplit2) stages, release and generation*.
+
+## What runs
+
+| Piece | Location |
+|---|---|
+| Operator (generation launcher) | `$B/llc2-<tag>-operator.py`, the same file on both hosts. `operator_colsplit2.py` here is the production copy for tag `7f43478ed55f`. |
+| Supervisor | `runtime/experiments/deepseek_v41/nvfp4/supervisor.py`, user unit `mirage-supervisor`. Its operator is named in `$B/supervisor/config.json`; `$B/supervisor.pause` disables it. |
+| Stages | Head `$B/colsplit2-ea69a7b/rank0`, Worker `$B/colsplit2-ea69a7b-worker/rank1` |
+| Release / draft | `$B/colsplit2-ea69a7b-ordered-pair/release.json`, `$B/colsplit2-ea69a7b-inputs/generation-draft-unresolved.json` |
+| Rollback (EP2) | `$B/llc2-76c5cbd13bf2-operator.py` with build trees `latest-76c5cbd13bf2-rank{0,1}`. The EP2 stages are unchanged. |
+
+## Runbook: ship a new build
+
+Restarts are fine during this; the service is down from step 1 to step 6.
+
+1. **Stop the service.** Pause the supervisor (`touch $B/supervisor.pause`), then
+   `python3 -m runtime.experiments.deepseek_v41.nvfp4.deploy stop --state-dir <current state> --reason ...`.
+   Never build while serving.
+2. **Build.** `git archive` the commit to `$B/latest-<tag>.tar` and extract it to `$B/latest-<tag>-source` on both
+   hosts. Then, on each host, run `python3 build_tree.py <rank> <full commit> latest-<prior tag>`.
+   - The script copies the prior build tree, rebuilds native and frontend in the pinned build container, and runs the
+     CPU checks.
+   - New CMake targets need one rerun: make parses the old Makefile before regeneration. Use the regenerated tree as
+     the prior.
+3. **Pin the rebuilt test binaries** that the release inventory pins: `pin_receipt.py <tag> <rank>` on each host.
+4. **GPU gates.** Run each as `gpu_run.py <rank> <tag> <binary relative to native/> [ENV=VALUE ...]`:
+   - `backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_ffn_test` (includes the colsplit decode gates);
+   - `backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_colsplit_prefill_test`, with and without
+     `MIRAGE_V41_NVFP4_STAGE_W2=1`;
+   - `backends/deepseek_v41_ffn/mirage_deepseek_v41_prefill_ffn_test`;
+   - `backends/deepseek_v41_ffn/mirage_deepseek_v41_fp8_gemv_test`, which needs `-- --cubins=<tree>/native/resident-aot/cubins`.
+5. **Token A/B**, required before switching production: `ab/genrun.sh <tag> ep2|cs <run> --env ...`.
+   - `ab/prof_launch.py` must be at `/home/null/claude-perf-20261011/prof/` on both hosts.
+   - The colsplit mode needs the colsplit target manifest:
+     `--env MIRAGE_TARGET_MANIFEST=<prof>/colsplit-target.json`. Copy it from any colsplit generation's
+     `first-model-perf-owners-v3/<generation>/target.json`.
+   - Required result: token hash `581e94e6` and proof `18225371663695156899` on the 22-token prompt, same as EP2.
+6. **Operator and start.**
+   - Generate the operator: `make_operator.py <tag>` on the Head, then copy `llc2-<tag>-operator.py` to the Worker and
+     compare md5.
+   - Run `dropcache.sh` on both hosts.
+   - Start: `python3 $B/llc2-<tag>-operator.py start`. It must reach `ready`.
+   - Set `supervisor/config.json` to the new operator, `systemctl --user restart mirage-supervisor`, then remove the
+     pause file.
+7. **Benchmark** (needs the frontend API token file on the Head):
+   - `bench/speedtest.py`, with `DECODE_RUNS`, `PREFILL_RUNS`, `LONG_RUNS`, `CONCURRENT_RUNS`;
+   - `bench/prefill_identity.py OUT.json` gives greedy outputs of fixed 16K prompts, to diff across modes.
+8. **Clean up.** `cleanup_builds.py` lists superseded builds, sources, archives and operator copies (production and
+   rollback tags are hard-coded); `--delete` removes them.
+
+## Rollback
+
+1. `touch $B/supervisor.pause`.
+2. Stop the current generation.
+3. Run `dropcache.sh` on both hosts.
+4. `python3 $B/llc2-76c5cbd13bf2-operator.py start`, with `PYTHONPATH` from `latest-76c5cbd13bf2-source`.
+5. Set `supervisor/config.json` to that operator, restart the supervisor unit, and remove the pause file.
+
+## Standing rules
+
+- **Drop the page cache before starts that follow big copies or builds.** A 15-31 GB cache once made every start fail
+  `telemetry_stale`. The guard now allows 20 s, and a supervisor restart with a 112 GB cache passed, but dropping the
+  cache stays cheap insurance.
+- **Keep the 8 GiB host reserve.** Colsplit stages need it in their profiles (recipe `--host-reserve-gib 8`). Without
+  it the arena grows ~8.6 GB and the guard stops on `mem_available`.
+- **Restart budget.** The supervisor allows 3 restarts per hour; `systemctl --user restart mirage-supervisor` resets
+  the count.
+- `reprofile.py` documents how the deployed colsplit stages were re-profiled in place with that reserve. The recipe
+  now does it directly.
