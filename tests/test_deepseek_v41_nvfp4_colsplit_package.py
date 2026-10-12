@@ -145,7 +145,8 @@ def _ep2_block(rng, layer, expert, cursor):
     return bytes(block), tensors
 
 
-def ep2_packages(root, *, layers=(0,), experts=4, seed=3, identity=None, layout_sha256="c" * 64):
+def ep2_packages(root, *, layers=(0,), experts=4, seed=3, identity=None, layout_sha256="c" * 64,
+                 config_sha256="e" * 64):
     """Both ranks' EP2 packages (rank 0 owns the lower half of each layer)."""
     identity = identity or {"model_id": "fixture/overlay", "revision": "fixture-revision",
                             "source_layout_sha256": "a" * 64}
@@ -169,7 +170,7 @@ def ep2_packages(root, *, layers=(0,), experts=4, seed=3, identity=None, layout_
         index = {"schema_version": 1, "package_kind": "mirage-expert-execution-package",
                  "scope": "routed-experts", "compiler_id": "mirage.deepseek_v41.nvfp4.v1",
                  **identity, "source_manifest_sha256": "b" * 64,
-                 "config_sha256": "e" * 64, "owner": f"rank{rank}", "target_sm": "sm_121",
+                 "config_sha256": config_sha256, "owner": f"rank{rank}", "target_sm": "sm_121",
                  "kernel_id": pack.KERNEL_ID, "kernel_plugin_abi": 1,
                  "quantization_id": pack.QUANTIZATION_ID,
                  "quantization": {"group_size": 16, "layout_sha256": layout_sha256,

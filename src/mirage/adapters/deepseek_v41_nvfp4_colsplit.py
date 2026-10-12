@@ -535,6 +535,10 @@ def derive_colsplit_packages(sources: Mapping[int, tuple[dict, Path]], outputs: 
         for rank in ranks:
             for path in (packs[rank], journals[rank]):
                 _require(not path.exists() or path.stat().st_size == 0, f"unowned partial output: {path}")
+            # Own the partial outputs before the first byte is written: a crash
+            # before the first checkpoint resumes from block 0.
+            _write_json_atomic(progress_paths[rank], {"fingerprint": fingerprint, "blocks_done": 0,
+                                                      "pack_prefix_sha256": hashlib.sha256().hexdigest()})
     readers = {rank: _Pread(sources[rank][1], direct_io) for rank in (0, 1)}
     writers = {rank: _Pwrite(packs[rank], direct_io) for rank in ranks}
     digests = {rank: hashlib.sha256() for rank in ranks}
