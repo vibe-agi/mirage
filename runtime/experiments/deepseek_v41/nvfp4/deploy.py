@@ -173,8 +173,12 @@ def _composition(stage, common):
     return load_composition_lock(stage/'composition-lock.json')
 
 
-def _documents(composition):
+def _documents(composition, stage=None):
+    """Acceptance-pinned stage documents; a TP2 column-split stage adds its
+    derivation record (colsplit-provenance.json)."""
     if composition is None:
+        if stage is not None and (Path(stage)/'colsplit-provenance.json').exists():
+            return (*DOCUMENTS, 'colsplit-provenance.json')
         return DOCUMENTS
     base = tuple(name for name in DOCUMENTS if not name.startswith('overlay-'))
     return (*base, 'composition-lock.json', 'composition-receipt.json', 'source-lock.json',
@@ -272,7 +276,7 @@ def _rank_acceptance(stage, config, expected):
                                  verify(config['source_verification']),expected)
     return {'schema_version':1,'kind':'mirage.v41.nvfp4.destination-acceptance',
             'rank':config['rank'],'mem_total_bytes':profile['mem_total_bytes'],'package':observed,
-            'documents':{name:{k:v for k,v in descriptor(stage/name).items() if k != 'path'} for name in _documents(composition)},
+            'documents':{name:{k:v for k,v in descriptor(stage/name).items() if k != 'path'} for name in _documents(composition, stage)},
             'profile_sha256':profile['profile_sha256'],
             'activation_canonical_sha256':profile['activation_sha256'],
             'memory_budget_canonical_sha256':profile['memory_budget_sha256'],'plan':plan}

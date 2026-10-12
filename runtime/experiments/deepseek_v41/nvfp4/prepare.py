@@ -92,20 +92,22 @@ def _derive_profile(*, plan, rank, model_index_sha256, plan_sha256,
     if admitted.max_positions != POSITIONS or admitted.max_sessions != 1:
         raise MirageError('NVFP4 profiles require one physical lane with full 1048576-position banks')
     routed = [node for node in plan['nodes'] if node['node_kind'] == 'routed-expert']
-    if not routed or any(node['kernel_id'] != KERNEL_ID or node['workspace_bytes'] != layout.scratch_bytes for node in routed):
+    # The layout selects the expert kernel: EP2 whole experts or the TP2
+    # column-split (colsplit2) halves; the plan and activation must agree.
+    if not routed or any(node['kernel_id'] != layout.kernel_id or node['workspace_bytes'] != layout.scratch_bytes for node in routed):
         raise MirageError('NVFP4 routed node scratch/kernel differs from layout')
     if (activation.get('target') != plan['identity'] or activation.get('model_index_sha256') != model_index_sha256
             or len(activation.get('expert_pools', [])) != 1):
         raise MirageError('NVFP4 activation target/package joins differ')
     pool = activation['expert_pools'][0]
-    if pool.get('kernel_id') != KERNEL_ID or pool.get('quantization_id') != QUANTIZATION_ID:
+    if pool.get('kernel_id') != layout.kernel_id or pool.get('quantization_id') != QUANTIZATION_ID:
         raise MirageError('NVFP4 activation pool kernel/quantization differs')
     prefill = deepseek_v41_nvfp4_prefill_workspace_bytes(layout)
     budget = deepseek_v41_memory_budget(plan, tp_rank=rank,
         model_index_sha256=model_index_sha256, plan_sha256=plan_sha256,
         resident_pack_bytes=resident_pack_bytes, expert_block_count=expert_block_count,
         slot_bytes=layout.slot_bytes, resident_states=resident_states, side_slots=0,
-        prefill_workspace=prefill)
+        prefill_workspace=prefill, layer_blocks=layout.layer_blocks)
     # Reserve external host use before assigning the remaining memory to cache.
     budget['external_baseline_bytes'] += additional_host_reserve_bytes
     rule_h = derive_rule_h(budget, mem_total_bytes=mem_total_bytes)
@@ -130,7 +132,7 @@ def _derive_profile(*, plan, rank, model_index_sha256, plan_sha256,
     profile = {'schema_version':1, 'kind':KIND, 'rank':rank,
         'resident_states':resident_states, 'positions':[POSITIONS]*resident_states,
         'active_limit':resident_states, 'mem_total_bytes':mem_total_bytes,
-        'kernel_id':KERNEL_ID, 'quantization_id':QUANTIZATION_ID,
+        'kernel_id':layout.kernel_id, 'quantization_id':QUANTIZATION_ID,
         'kernel_layout_sha256':layout.layout_sha256, 'target_sm':'sm_121',
         'code_arch':'sm_121a', 'kernel_plugin_abi':1,
         'slot_bytes':layout.slot_bytes, 'slot_count':rule_h['expert_slots'],
@@ -170,7 +172,7 @@ def validate_nvfp4_profile_document(profile: dict, *, layout: Nvfp4KernelLayout)
                 profile['kernel_layout_sha256'] != layout.layout_sha256 or
                 profile['slot_bytes'] != layout.slot_bytes or
                 profile['protected_floor_bytes'] != OS_FLOOR_BYTES or
-                profile['kernel_id'] != KERNEL_ID or profile['quantization_id'] != QUANTIZATION_ID or
+                profile['kernel_id'] != layout.kernel_id or profile['quantization_id'] != QUANTIZATION_ID or
                 profile['target_sm'] != 'sm_121' or profile['code_arch'] != 'sm_121a' or
                 profile['kernel_plugin_abi'] != 1 or profile['scheduling'] != SCHEDULING or
                 profile['scratch']['prefill'] != deepseek_v41_nvfp4_prefill_workspace_bytes(layout) or
@@ -180,6 +182,7 @@ def validate_nvfp4_profile_document(profile: dict, *, layout: Nvfp4KernelLayout)
         budget = profile['memory_budget']
         derived = derive_rule_h(budget, mem_total_bytes=profile['mem_total_bytes'])
         act = profile['activation']
+        ring = layout.layer_blocks  # one whole layer: 192 EP2, 384 column split
         terms = {row['name']:row['bytes'] for row in budget['terms']}
         scratch = profile['scratch']
         expected_deployment = _digest({'source':profile['deployment'],
@@ -189,23 +192,25 @@ def validate_nvfp4_profile_document(profile: dict, *, layout: Nvfp4KernelLayout)
             'positions':profile['positions'],'scratch':scratch,'scheduling':SCHEDULING})
         if (budget['slot_bytes'] != layout.slot_bytes or budget['tp_rank'] != profile['rank'] or
                 budget['external_baseline_bytes'] != EXTERNAL_BASELINE_BYTES[profile['rank']] + reserve or
-                budget['os_floor_bytes'] != OS_FLOOR_BYTES or budget['stream_slots'] != 192 or
+                budget['os_floor_bytes'] != OS_FLOOR_BYTES or budget['stream_slots'] != ring or
+                budget['minimum_slots'] != ring or
                 profile['deployment_sha256'] != expected_deployment or
                 scratch['history_bank_bytes'] != terms['runtime_state_bank'] or
                 scratch['history_alignment_bytes'] != terms['runtime_state_bank_alignment'] or
                 scratch['checkpoints_bytes'] != terms['checkpoints'] or
                 terms['prefill_workspace'] != scratch['prefill']['workspace_bytes'] or
                 scratch['projection_workspace_bytes'] != layout.scratch_bytes or
-                scratch['streaming_ring_bytes'] != 192 * layout.slot_bytes or
+                scratch['streaming_ring_bytes'] != ring * layout.slot_bytes or
                 derived != profile['rule_h'] or derived['expert_slots'] != profile['slot_count'] or
                 profile['headroom_bytes'] != OS_FLOOR_BYTES + derived['headroom_bytes'] or
                 _digest(budget) != profile['memory_budget_sha256'] or
                 _digest(act) != profile['activation_sha256'] or
                 act['expert_pools'][0]['slots'] != profile['slot_count'] or
-                act['expert_pools'][0]['stream_slots'] != 192 or
+                act['expert_pools'][0]['stream_slots'] != ring or
+                act['expert_pools'][0]['kernel_id'] != layout.kernel_id or
                 act['limits']['positions'] != POSITIONS or
                 act['limits']['cuda_uma_ceiling_bytes'] != derived['cuda_uma_ceiling_bytes'] or
-                act['io']['queue_depth'] != profile['slot_count'] + 192):
+                act['io']['queue_depth'] != profile['slot_count'] + ring):
             raise MirageError('NVFP4 profile budget/activation/slot derivation differs')
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         raise MirageError('NVFP4 profile is malformed') from exc
@@ -283,7 +288,8 @@ def prepare_nvfp4_profile(stage: Path, *, rank: int, resident_states: int,
     deployment.update(model_index_sha256=root_sha, plan_sha256=plan_sha,
         resident_pack_sha256=documents['model/resident/index.json']['pack_sha256'],
         expert_pack_sha256=expert['pack_sha256'], tokenizer_sha256=plan['identity']['tokenizer_sha256'])
-    for name in ('overlay-manifest.json','overlay-provenance.json','overlay-verification.json','source-lock.json','composition-lock.json'):
+    for name in ('overlay-manifest.json','overlay-provenance.json','overlay-verification.json','source-lock.json','composition-lock.json',
+                 'colsplit-provenance.json'):
         if (stage/name).exists(): deployment[name] = _pin(stage/name).sha256
     return _derive_profile(plan=plan, rank=rank, model_index_sha256=root_sha,
         plan_sha256=plan_sha, resident_pack_bytes=root['totals']['resident_pack_bytes'],

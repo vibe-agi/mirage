@@ -1168,6 +1168,13 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
             "runtime_libraries": receipt["identity"]["runtime_libraries"]}, (receipt, receipt_pin)
 
 
+# derive_colsplit_kernel_layout of the pinned full layout 297ec0ff...;
+# tests/test_deepseek_v41_nvfp4_colsplit_release.py rederives it.
+COLSPLIT_TARGET = {"kernel_id": "deepseek_v41.nvfp4_routed_expert.colsplit2.v1",
+                   "layout_sha256": "474ecaef9b0362f5794b028421533ce58471f017c1693ec3a781e5da4a45df9f",
+                   "block_bytes": 9_957_376}
+
+
 def derive_target(base: dict, release_build_id: str, *, composition: CompositionLock | None = None) -> dict:
     if not isinstance(release_build_id, str) or not HEX.fullmatch(release_build_id):
         raise BuildError("release ID must be a full SHA256")
@@ -1184,6 +1191,10 @@ def derive_target(base: dict, release_build_id: str, *, composition: Composition
               "code_arch": "sm_121a", "quantization_id": "nvfp4-e2m1-e4m3-group16-w4a4-v1",
               "served_model": "deepseek-v4.1-flash", "block_bytes": 19_910_656,
               "workspace_bytes_per_token": 11_149_568}
+    if base.get("kernel_id") == COLSPLIT_TARGET["kernel_id"]:
+        # The TP2 column split: the colsplit2 kernel over half-block slots in
+        # the layout derived from the pinned full layout above.
+        pinned.update(COLSPLIT_TARGET)
     if composition is not None:
         from mirage.model_composition import ARCHITECTURE_PROFILE, _recipe
         try:
@@ -1217,6 +1228,47 @@ def derive_target(base: dict, release_build_id: str, *, composition: Composition
                      composition_sha256=composition.composition_sha256,
                      source_layout_sha256=composition.source.normalized_layout_sha256)
     return value
+
+
+COLSPLIT_PROVENANCE = "colsplit-provenance.json"
+
+
+def _build_identity(layout) -> dict:
+    """The producer build identity of a package in ``layout`` (EP2 or the
+    column split); the release build_id is its canonical SHA-256."""
+    from mirage.adapters.deepseek_v41_nvfp4_pack import KERNEL_ID, QUANTIZATION_ID, nvfp4_build_identity
+    if getattr(layout, "column_split", False):
+        return nvfp4_build_identity(layout)
+    return {"compiler_id": "mirage.deepseek_v41.nvfp4.v1", "package_schema_version": 1,
+            "target_sm": "sm_121", "kernel_id": KERNEL_ID, "quantization_id": QUANTIZATION_ID,
+            "kernel_layout_sha256": layout.layout_sha256, "scratch_bytes": layout.scratch_bytes,
+            "alignment": layout.alignment}
+
+
+def _colsplit_provenance(stage: Path, rank: int, model: dict, layout, overlay: dict) -> str:
+    """Join a column-split stage's derivation record to its own package and
+    layout; returns the EP2 overlay model index its overlay verification
+    names (the stage's own verified base)."""
+    from mirage.resident_build import _canonical_sha256
+    record = _json(stage / COLSPLIT_PROVENANCE)
+    base = record.get("base", {}).get(str(rank), {})
+    output = record.get("output", {})
+    if (record.get("schema_version") != 1 or record.get("kind") != "deepseek-v41-nvfp4-colsplit2-stage" or
+            record.get("tp_rank") != rank or record.get("transform") != "tp2-colsplit2-v1" or
+            set(record.get("base", {})) != {"0", "1"} or
+            record.get("layout") != {"base_layout_sha256": layout.raw["column_split"]["base_layout_sha256"],
+                                     "layout_sha256": layout.layout_sha256} or
+            any(item.get("kernel_layout_sha256") != record["layout"]["base_layout_sha256"]
+                for item in record["base"].values()) or
+            output.get("model_index_sha256") != _sha(stage / "model/model.index.json") or
+            output.get("plan_sha256") != model["plan"]["index_sha256"] or
+            output.get("resident_index_sha256") != model["resident"]["index_sha256"] or
+            output.get("expert_index_sha256") != model["experts"][0]["index_sha256"] or
+            record.get("overlay_manifest_sha256") != _canonical_sha256(overlay) or
+            record.get("model_executed") is not False or record.get("model_quality_verified") is not False or
+            not isinstance(base.get("model_index_sha256"), str) or not HEX.fullmatch(base["model_index_sha256"])):
+        raise BuildError("column-split derivation/provenance joins differ")
+    return base["model_index_sha256"]
 
 
 def _join_native_package_inventory(root: Path, inventory: list[dict]) -> None:
@@ -1274,10 +1326,7 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
             validate_nvfp4_profile(stage, _json(stage / "nvfp4-profile.json"), layout=layout, composition=composition)
         except (MirageError, OSError, ValueError) as exc:
             raise BuildError("composition package admission failed") from exc
-        expected_build = hashlib.sha256(_canonical({"compiler_id": "mirage.deepseek_v41.nvfp4.v1",
-            "package_schema_version": 1, "target_sm": "sm_121", "kernel_id": KERNEL_ID,
-            "quantization_id": QUANTIZATION_ID, "kernel_layout_sha256": layout.layout_sha256,
-            "scratch_bytes": layout.scratch_bytes, "alignment": layout.alignment})).hexdigest()
+        expected_build = hashlib.sha256(_canonical(_build_identity(layout))).hexdigest()
         if (source != source_receipt(composition.source) or
                 producer.get("source_receipt_sha256") != hashlib.sha256(source_receipt_bytes(composition.source)).hexdigest() or
                 producer.get("build_identity_sha256") != expected_build or item["build_id"] != expected_build or
@@ -1310,10 +1359,15 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
     overlay = _json(stage / "overlay-manifest.json")
     overlay_provenance = _json(stage / "overlay-provenance.json")
     overlay_verification = _json(stage / "overlay-verification.json")
-    expected_build = hashlib.sha256(_canonical({"compiler_id": "mirage.deepseek_v41.nvfp4.v1",
-        "package_schema_version": 1, "target_sm": "sm_121", "kernel_id": KERNEL_ID,
-        "quantization_id": QUANTIZATION_ID, "kernel_layout_sha256": layout.layout_sha256,
-        "scratch_bytes": layout.scratch_bytes, "alignment": layout.alignment})).hexdigest()
+    expected_build = hashlib.sha256(_canonical(_build_identity(layout))).hexdigest()
+    column_split = bool(getattr(layout, "column_split", False))
+    kernel_id = layout.kernel_id if column_split else KERNEL_ID
+    # A column-split stage keeps its EP2 overlay documents verbatim (they
+    # prove the resident overlay); colsplit-provenance.json joins them to the
+    # derived package, whose model index is therefore not the verified one.
+    verified_index = item["package_sha256"]
+    if column_split:
+        verified_index = _colsplit_provenance(stage, rank, model, layout, overlay)
     if (producer.get("schema_version") != 1 or producer.get("tp_rank") != rank or
             producer.get("build_identity_sha256") != expected_build or item["build_id"] != expected_build or
             producer.get("kernel_layout_sha256") != layout.layout_sha256 or
@@ -1347,14 +1401,14 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
             producer.get("tokenizer_sha256") != model_identity.get("tokenizer_sha256") or
             model_identity.get("graph_variant", "").endswith(f"tp2-rank{rank}") is not True or
             plan.get("identity") != model_identity or
-            producer.get("kernel_id") != KERNEL_ID or producer.get("quantization_id") != QUANTIZATION_ID):
+            producer.get("kernel_id") != kernel_id or producer.get("quantization_id") != QUANTIZATION_ID):
         raise BuildError("native overlay/model/package content joins differ")
     resident = _json(root / "resident/index.json")
     if (overlay_provenance.get("manifest_sha256") != overlay_id or
             overlay_provenance.get("tp_rank") != rank or
             overlay_verification.get("manifest_sha256") != overlay_id or
             overlay_verification.get("tp_rank") != rank or
-            overlay_verification.get("model_index_sha256") != item["package_sha256"] or
+            overlay_verification.get("model_index_sha256") != verified_index or
             overlay_verification.get("pack_sha256") != resident.get("pack_sha256") or
             overlay_verification.get("payload_verified") is not True or
             overlay_verification.get("model_executed") is not False or
@@ -1365,7 +1419,8 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
         raise BuildError("native rank owner/route closure differs")
     metadata = {name: _artifact(stage / name, stage) for name in
                 ("package-identity.json", "kernel-layout.json", "overlay-manifest.json",
-                 "overlay-provenance.json", "overlay-verification.json")}
+                 "overlay-provenance.json", "overlay-verification.json",
+                 *((COLSPLIT_PROVENANCE,) if column_split else ()))}
     result = {"rank": rank, "build_id": expected_build, "package_sha256": item["package_sha256"],
               "inventory": inventory_pin, "tree_id": tree_id, "metadata": metadata}
     return result, {"model_identity": model_identity, "plan": plan,
@@ -1388,6 +1443,18 @@ def _complementary_packages(facts: list[dict]) -> None:
     domains = [row["plan"]["routed_domains"] for row in facts]
     if len(domains[0]) != len(domains[1]):
         raise BuildError("paired routed domain count differs")
+    split = [any(domain.get("expert_kernel_id") == COLSPLIT_TARGET["kernel_id"] for domain in rows)
+             for rows in domains]
+    if split[0] != split[1]:
+        raise BuildError("paired routed expert topologies differ")
+    if split[0]:
+        # TP2 column split: both ranks hold the column half of every Expert.
+        for a, b in zip(*domains):
+            if (a != b or a.get("expert_id_start") != 0 or a.get("expert_count", 0) % 2 or
+                    a.get("owned_expert_start") != 0 or a.get("owned_expert_count") != a.get("expert_count") or
+                    a.get("expert_kernel_id") != COLSPLIT_TARGET["kernel_id"]):
+                raise BuildError("paired column-split routed experts differ")
+        return
     for a, b in zip(*domains):
         owner = {"owned_expert_start", "owned_expert_count"}
         if ({k: v for k, v in a.items() if k not in owner} !=
