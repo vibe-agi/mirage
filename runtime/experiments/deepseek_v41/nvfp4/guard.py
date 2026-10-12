@@ -29,6 +29,14 @@ LEASE_SECONDS = 30.0
 # does not end the generation while replays stay rejected.
 LEASE_SEQUENCE_WINDOW = 16
 STOP_SECONDS = 130.0
+# Grace for missing or aging telemetry, from the last usable observation. A
+# rank's start pins ~81 GB of arena and copies its device image; with a large
+# page cache that reclaim stalls NVML past a few seconds on both hosts (every
+# start failed telemetry_stale with the former 5 s on 2026-10-12). Known
+# hazards (temperature, memory, reboot, link loss) still stop at once.
+TELEMETRY_GRACE_SECONDS = 20.0
+# One nvidia-smi query; a slower one leaves the sample unusable for its turn.
+TELEMETRY_QUERY_SECONDS = 5
 
 
 class GuardError(ValueError):
@@ -38,7 +46,7 @@ class GuardError(ValueError):
 def qualification_stop_reason(sample: dict, previous: dict | None) -> str | None:
     """Pure explicit samples; previous must be the last actually usable sample.
 
-    Missing telemetry has at most five seconds of grace from that observation,
+    Missing telemetry has at most TELEMETRY_GRACE_SECONDS of grace from that observation,
     never from the latest failed read. Known hazards always take precedence.
     """
     if (not sample.get('boot_id') or sample.get('boot_id') != sample.get('expected_boot_id') or
@@ -67,10 +75,10 @@ def qualification_stop_reason(sample: dict, previous: dict | None) -> str | None
     usable = (all(number(v) for v in (temp,available,throttle)) and throttle >= 0 and
               isinstance(links,dict) and bool(links) and all(v is True for v in links.values()))
     if usable:
-        return 'telemetry_stale' if now-observed > 5 else None
+        return 'telemetry_stale' if now-observed > TELEMETRY_GRACE_SECONDS else None
     # A prior partially unknown sample may not extend execution authority.
     if previous and qualification_stop_reason(dict(previous, now=previous.get('observed_at')), None) is None:
-        return 'telemetry_stale' if now-previous['observed_at'] > 5 else None
+        return 'telemetry_stale' if now-previous['observed_at'] > TELEMETRY_GRACE_SECONDS else None
     return 'telemetry_unknown'
 
 
@@ -626,7 +634,7 @@ def telemetry(intent):
             sample['links'][link] = None
     try:
         result = run(['nvidia-smi','--query-gpu=temperature.gpu,clocks_event_reasons_counters.hw_thermal_slowdown',
-                      '--format=csv,noheader,nounits'],seconds=2)
+                      '--format=csv,noheader,nounits'],seconds=TELEMETRY_QUERY_SECONDS)
         rows = result.stdout.strip().splitlines()
         if result.returncode == 0 and len(rows) == 1:
             values = [part.strip() for part in rows[0].split(',')]

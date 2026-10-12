@@ -839,12 +839,13 @@ def test_guard_generation_boundaries_cpu_fake():
     assert check(sample, None) is None
     assert check(_guard_sample(gpu_temperature_c=85), sample) == 'gpu_temperature'
     assert check(_guard_sample(mem_available_bytes=8 * 2**30), sample) == 'mem_available'
-    assert check(_guard_sample(now=15), sample) is None
-    assert check(_guard_sample(now=15.00001), sample) == 'telemetry_stale'
+    assert check(_guard_sample(now=30), sample) is None
+    assert check(_guard_sample(now=30.00001), sample) == 'telemetry_stale'
     assert check(_guard_sample(hardware_throttle_count=8), sample) == 'hardware_thermal_throttle'
     assert check(_guard_sample(hardware_throttle_count=None), sample) is None
     assert check(_guard_sample(hardware_throttle_count=None), None) == 'telemetry_unknown'
-    assert check(_guard_sample(now=15.001, hardware_throttle_count=None), sample) == 'telemetry_stale'
+    assert check(_guard_sample(now=29.999, hardware_throttle_count=None), sample) is None
+    assert check(_guard_sample(now=30.001, hardware_throttle_count=None), sample) == 'telemetry_stale'
     assert check(_guard_sample(hardware_throttle_count=6), sample) == 'telemetry_counter_reset'
     assert check(_guard_sample(boot_id='reboot'), sample) == 'host_reboot'
     assert check(_guard_sample(links={'data': False}), sample) == 'required_link_lost'
@@ -1328,7 +1329,7 @@ def test_diagnostic_lifetime_is_unqualified_and_keeps_other_guards_cpu_fake(tmp_
     fake.observations[1]['boot_id'] = 'boot-a'
     for changes,reason in (({'gpu_temperature_c':85},'gpu_temperature'),
                            ({'mem_available_bytes':8*2**30},'mem_available'),
-                           ({'now':106,'observed_at':100},'telemetry_stale')):
+                           ({'now':121,'observed_at':100},'telemetry_stale')):
         sample = _guard_sample(**changes)
         assert guard.qualification_stop_reason(sample,None) == reason
         fake.observations[1]['telemetry'] = sample
@@ -1404,7 +1405,8 @@ def test_guard_grace_retains_last_valid_timestamp_cpu_fake():
     old=_guard_sample()
     missing=_guard_sample(now=14,observed_at=14,gpu_temperature_c=None)
     assert check(missing,old) is None
-    assert check(_guard_sample(now=15.01,observed_at=15.01,gpu_temperature_c=None),old)=='telemetry_stale'
+    assert check(_guard_sample(now=29.99,observed_at=29.99,gpu_temperature_c=None),old) is None
+    assert check(_guard_sample(now=30.01,observed_at=30.01,gpu_temperature_c=None),old)=='telemetry_stale'
     assert check(_guard_sample(now=14,observed_at=14,gpu_temperature_c=None,mem_available_bytes=8*2**30),old)=='mem_available'
 
 
