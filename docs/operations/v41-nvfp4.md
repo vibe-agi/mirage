@@ -806,3 +806,93 @@ Serving container and decode settings (2026-10-12):
 - `MIRAGE_V41_SHARED_SPLIT=1` must be set on both ranks or neither. With it, the one-token shared expert computes
   column halves per rank and gathers them on a second NCCL communicator; output bits are unchanged.
 - If the ranks disagree on the flag, the bootstrap rejects it with "TP2 SPMD NCCL identity differs".
+
+## TP2 column-split (colsplit2) stages, release and generation
+
+Design: `docs/superpowers/plans/2026-10-12-v41-expert-column-split.md`. A colsplit2 rank stage is the EP2
+overlay stage of the same rank with its routed Experts replaced by rank r's column half of all 384 Experts
+(W1/W3 rows `[1152 r, +1152)`, W2 rows `[2560 r, +2560)`; 15,360 blocks of 9,957,376 B, 152.9 GB per rank).
+`runtime/experiments/deepseek_v41/nvfp4/colsplit.py` derives both stages from the verified EP2 pair in one
+pass:
+- Every EP2 block is checked against its index hash, every operand against its own hash, and every permuted
+  block scale against its logical checkpoint-source hash; each half must be whole 128-row scale tiles.
+- Each colsplit block is a literal byte cut of its EP2 block (`colsplit_block`). Its tensor records name row
+  sub-ranges of the same checkpoint tensors.
+- The resident package, Engram tables and overlay documents are independent O_DIRECT byte copies (no hard
+  links, no dirty page cache).
+- The Plan selects `deepseek_v41.nvfp4_routed_expert.colsplit2.v1` with whole-range ownership. `kernel-layout.json`
+  is the colsplit2 layout derived from the EP2 layout (`297ec0ff…` → `474ecaef…`). `colsplit-provenance.json`
+  joins every EP2 input to the outputs.
+- Each stage is bound and profiled (ring and minimum cache 384 slots; the same Arena bytes in twice the slots).
+
+The EP2 stages are read only and stay valid; rolling back is starting the EP2 operator again.
+
+Inputs on the Head (`B=/home/null/mirage-nvfp4-20261008`, `S` = the source tree with this code):
+- `$B/full-nvfp4-overlay-ea69a7b/rank0`: the production rank-0 stage.
+- `$B/full-nvfp4-overlay-ea69a7b/rank1`: the Head copy of the Worker's rank-1 stage. Its model index
+  `9de740a1…` is the one the Worker's `worker-rank1-portable-ea69a7b` is accepted with.
+- `$B/full-resident-assemble-ea69a7b/rank0/source-verification.json` (`15bba6f9…`): the release's common source
+  receipt.
+- MemTotal: read each host's `/proc/meminfo` again. Observed: Head 130,663,170,048 B, Worker 130,663,165,952 B.
+
+```sh
+export PYTHONPATH=$S/src:$S
+# 1. Head: derive, bind and profile both colsplit2 stages (resumable: rerun the same command after a crash).
+python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit derive-pair \
+  --rank0 $B/full-nvfp4-overlay-ea69a7b/rank0 --rank1 $B/full-nvfp4-overlay-ea69a7b/rank1 \
+  --source-verification $B/full-resident-assemble-ea69a7b/rank0/source-verification.json \
+  --rank0-mem-total-bytes 130663170048 --rank1-mem-total-bytes 130663165952 --resident-states 4 \
+  --output $B/colsplit2-ea69a7b > $B/colsplit2-ea69a7b.json 2> $B/colsplit2-ea69a7b.log
+# 2. Head, optional: independent re-read of every block against its EP2 source (both ranks concurrently).
+python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit verify --pair $B/colsplit2-ea69a7b --rank 0 &
+python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit verify --pair $B/colsplit2-ea69a7b --rank 1 &
+wait
+# 3. Head: the ordered-pair release (the EP2 pair config's hosts, comparison and common inputs; the
+#    colsplit2 packages and layout).
+python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit pair-config \
+  --base-config $B/task7d4-actual-release-inputs-pairjoin/pair-config.json --pair $B/colsplit2-ea69a7b \
+  --output $B/colsplit2-ea69a7b-inputs/pair-config.json
+PYTHONDONTWRITEBYTECODE=1 python3 -m runtime.experiments.deepseek_v41.nvfp4.build \
+  --config $B/colsplit2-ea69a7b-inputs/pair-config.json --output $B/colsplit2-ea69a7b-ordered-pair
+# 4. Head: the Worker finalization input and the operator generation draft.
+python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit finalize-config \
+  --release $B/colsplit2-ea69a7b-ordered-pair/release.json --pair $B/colsplit2-ea69a7b \
+  --transfer-stage $B/colsplit2-ea69a7b-transfer/rank1 --worker-stage $B/colsplit2-ea69a7b-worker/rank1 \
+  --worker-mem-total-bytes 130663165952 --resident-states 4 --active-limit 4 \
+  --output $B/colsplit2-ea69a7b-inputs/finalize-rank1.json
+python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit draft \
+  --base-draft $B/task7d4-actual-release-inputs-pairjoin/generation-draft-unresolved.json \
+  --pair $B/colsplit2-ea69a7b --worker-stage $B/colsplit2-ea69a7b-worker/rank1 \
+  --worker-mem-total-bytes 130663165952 --output $B/colsplit2-ea69a7b-inputs/generation-draft-unresolved.json
+# 5. Head -> Worker: the portable rank-1 stage (160 GB) and the finalization input.
+K="-o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$B/first-model-smoke-known-hosts"
+ssh $K null@10.10.12.21 mkdir -p $B/colsplit2-ea69a7b-transfer $B/colsplit2-ea69a7b-inputs
+scp $K -r $B/colsplit2-ea69a7b/rank1 null@10.10.12.21:$B/colsplit2-ea69a7b-transfer/   # or rsync -a -e "ssh $K"
+scp $K $B/colsplit2-ea69a7b-inputs/finalize-rank1.json null@10.10.12.21:$B/colsplit2-ea69a7b-inputs/
+# 6. Worker (the source tree S is present there too): copy into the final stage, bind and profile locally.
+python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit finalize \
+  --config $B/colsplit2-ea69a7b-inputs/finalize-rank1.json
+rm -rf $B/colsplit2-ea69a7b-transfer   # after finalize succeeded
+```
+
+Then make an operator copy for the colsplit2 generation. Its `start()` loads two fixed inputs; replace them
+with `colsplit2-ea69a7b-inputs/generation-draft-unresolved.json` and
+`colsplit2-ea69a7b-ordered-pair/release.json`. Rank 0 runs the Head stage `$B/colsplit2-ea69a7b/rank0` in
+place. Rank 1 runs the finalized `$B/colsplit2-ea69a7b-worker/rank1`. Both drafts reuse their stage path, and
+host preparation runs `deploy._rank_acceptance` on each host. The draft target names the colsplit2 kernel,
+layout `474ecaef…` and 9,957,376-byte blocks. `build.derive_target` admits exactly that allow-list
+(`build.COLSPLIT_TARGET`).
+
+Disk and time (estimates from sizes and single-core SHA-256 rates; not measured on the Sparks):
+
+| Step | Host | Disk | Time |
+| --- | --- | --- | --- |
+| 1 derive-pair | Head | +522 GB (rank 0 362 GB: experts 153, Engram 203, resident 6.5; rank 1 160 GB) | 25–35 min |
+| 2 verify | Head | none | 10–15 min per rank, concurrent |
+| 3 release | Head | small | about 10 min (hashes both package trees) |
+| 5 transfer | Head→Worker | +160 GB Worker | 3–5 min at 0.5–1 GB/s over ssh |
+| 6 finalize | Worker | +160 GB (transfer copy removed afterwards) | 6–10 min |
+
+Steps 1–5 need no GPU. Step 1 reads about 0.5 TB and writes about 0.5 TB with O_DIRECT, and binding reads the
+outputs through the page cache (clean pages). Step 6 copies through the page cache like any destination
+finalization, so run it with the Worker's service stopped.
