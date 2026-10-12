@@ -264,3 +264,43 @@ def test_colsplit_profile_keeps_the_ep2_arena_bytes_in_twice_the_slots(tmp_path,
         changed['profile_sha256'] = prepare._digest(changed)
         with pytest.raises(MirageError, match='NVFP4'):
             validate_nvfp4_profile_document(changed, layout=layout)
+
+
+# ---- stage pair check ---------------------------------------------------------
+
+def _pair_fact_stages(tmp_path, monkeypatch, domains):
+    from runtime.experiments.deepseek_v41.nvfp4 import stage as stage_module
+    provenance = {'source_verification_sha256': None, 'literal_provenance_sha256': None,
+                  'transform_contract': {'source_layout_sha256': 's' * 64, 'kernel_layout_sha256': 'k' * 64,
+                                         'tokenizer_sha256': 't' * 64}}
+    paths = []
+    for rank in (0, 1):
+        root = tmp_path / f'rank{rank}'
+        verification = _json_file(root / 'source-verification.json', {'v': 1})
+        literal = _json_file(root / 'literal-provenance.json', {'l': 1})
+        provenance.update(source_verification_sha256=verification['sha256'],
+                          literal_provenance_sha256=literal['sha256'])
+        _json_file(root / 'model/plan.json', {
+            'identity': {'source_layout_sha256': 's' * 64, 'tokenizer_sha256': 't' * 64,
+                         'graph_variant': f'deepseek-v41-flash-text-decode-colsplit2-tp2-rank{rank}',
+                         'graph_sha256': str(rank) * 64},
+            'routed_domains': domains[rank]})
+        paths.append(root)
+    monkeypatch.setattr(stage_module, '_validate_stage_provenance', lambda path, rank: (dict(provenance), {}))
+    monkeypatch.setattr(stage_module, 'load_nvfp4_kernel_layout', lambda path: SimpleNamespace(layout_sha256='k' * 64))
+    return stage_module, paths
+
+
+def test_stage_pair_check_accepts_column_split_whole_ranges(tmp_path, monkeypatch):
+    split = {'layer_id': 0, 'expert_id_start': 0, 'expert_count': 4, 'owned_expert_start': 0,
+             'owned_expert_count': 4, 'expert_kernel_id': cs.KERNEL_ID}
+    stage_module, paths = _pair_fact_stages(tmp_path / 'split', monkeypatch, [[split], [dict(split)]])
+    assert stage_module._check_pair_facts(*paths)['owners'] == ['rank0', 'rank1']
+    ep2 = [dict(split, expert_kernel_id=pack.KERNEL_ID, owned_expert_start=2 * r, owned_expert_count=2)
+           for r in (0, 1)]
+    stage_module, paths = _pair_fact_stages(tmp_path / 'ep2', monkeypatch, [[ep2[0]], [ep2[1]]])
+    assert stage_module._check_pair_facts(*paths)['owners'] == ['rank0', 'rank1']
+    for index, pair in enumerate(([[split], [ep2[1]]], [[split], [dict(split, owned_expert_count=2)]])):
+        stage_module, paths = _pair_fact_stages(tmp_path / f'bad{index}', monkeypatch, pair)
+        with pytest.raises(MirageError, match='topologies|column-split'):
+            stage_module._check_pair_facts(*paths)

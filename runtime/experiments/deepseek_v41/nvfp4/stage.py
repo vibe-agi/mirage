@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 
 from mirage.adapters import deepseek_v41_nvfp4 as nv
+from mirage.adapters.deepseek_v41_nvfp4_colsplit import KERNEL_ID as COLSPLIT_KERNEL_ID
 from mirage.adapters.deepseek_v41_nvfp4_pack import (
     CODE_ARCH, HARDWARE_SM, KERNEL_ID, QUANTIZATION_ID, _scalar,
     load_nvfp4_kernel_layout,
@@ -682,8 +683,17 @@ def _check_pair_facts(rank0: Path, rank1: Path) -> dict:
     domains = [{d['layer_id']:d for d in plan['routed_domains']} for plan in plans]
     _require(set(domains[0]) == set(domains[1]) and all(len(d) == len(p['routed_domains'])
              for d,p in zip(domains,plans)), 'paired routed domain closure differs')
+    split = [all(d.get('expert_kernel_id') == COLSPLIT_KERNEL_ID for d in plan['routed_domains']) and
+             bool(plan['routed_domains']) for plan in plans]
+    _require(split[0] == split[1], 'paired routed expert topologies differ')
     for layer in domains[0]:
         first,second = domains[0][layer],domains[1][layer]
+        if split[0]:
+            # TP2 column split: each rank holds the column half of every Expert.
+            _require(first == second and first['expert_id_start'] == 0 and first['expert_count'] % 2 == 0 and
+                     first['owned_expert_start'] == 0 and first['owned_expert_count'] == first['expert_count'],
+                     'paired column-split Expert ranges differ')
+            continue
         owned = {'owned_expert_start','owned_expert_count'}
         _require({k:v for k,v in first.items() if k not in owned} ==
                  {k:v for k,v in second.items() if k not in owned} and
