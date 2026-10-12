@@ -19,14 +19,16 @@ NSYS_ROOT = "/opt/nvidia/nsight-systems"
 NSYS = NSYS_ROOT + "/2025.3.2/target-linux-sbsa-armv8/nsys"
 
 
-def build(rank, run, generation, connection, tokens, prompt, repeats, nsys, extra_env=(), binary_root=None, cpuset=None, stage_root=None):
+def build(rank, run, generation, connection, tokens, prompt, repeats, nsys, extra_env=(), binary_root=None, cpuset=None, stage_root=None, prefill_gate=False):
     intent = json.load(open(os.path.join(STATE, "intent.json")))
     assert intent["rank"] == rank, "intent rank mismatch"
     native = list(intent["native_argv"])
     if binary_root:  # same container, packages and env; a different build tree's binary
         old_root = native[0].split("/native/")[0]
         native[0] = native[0].replace(old_root, binary_root)
-        intent["mounts"] = [dict(m) for m in intent["mounts"]] + [dict(source=binary_root, target=binary_root, readonly=True)]
+        # The override replaces the intent's build tree (which may be deleted), not joins it.
+        intent["mounts"] = [dict(m) for m in intent["mounts"] if m["source"] != old_root] + \
+            [dict(source=binary_root, target=binary_root, readonly=True)]
     assert len(native) == 10 and native[2:4] == ["--serve-session", "--cluster"]
     if stage_root:  # same container and env; a different stage (e.g. the colsplit2 packages)
         old_stage = os.path.dirname(native[1])
@@ -41,7 +43,10 @@ def build(rank, run, generation, connection, tokens, prompt, repeats, nsys, extr
         intent["mounts"] = mounts
     output = os.path.join(OUT, "out", "%s-r%d" % (run, rank))
     cluster = native[3:8] + [generation, connection]
-    argv_native = native[:2] + ["--generate", str(tokens), output] + [str(t) for t in prompt] + cluster
+    if prefill_gate:  # the native prefill probe (MIRAGE_V41_PREFILL_GATE_CASES / _MODES)
+        argv_native = native[:2] + ["--prefill-gate"] + cluster
+    else:
+        argv_native = native[:2] + ["--generate", str(tokens), output] + [str(t) for t in prompt] + cluster
     env = dict(intent["native_env"], HOME="/tmp", TMPDIR="/tmp",
                MIRAGE_V41_JOINT_ROWS="0", MIRAGE_SESSION_RESIDENT_STATES="0",
                MIRAGE_V41_GENERATE_REPEATS=str(repeats))
@@ -98,11 +103,12 @@ if __name__ == "__main__":
     p.add_argument("--binary-root", default=None)
     p.add_argument("--cpuset", default=None)
     p.add_argument("--stage-root", default=None, help="replace the intent's stage directory")
+    p.add_argument("--prefill-gate", action="store_true", help="run --prefill-gate instead of --generate")
     p.add_argument("--exec", action="store_true")
     a = p.parse_args()
     ids = dict(line.strip().split("=", 1) for line in open(a.ids) if "=" in line)
     argv = build(a.rank, a.run, ids["GEN"], ids["CONN"], a.tokens, json.load(open(a.prompt)),
-                 a.repeats, a.nsys, a.env, a.binary_root, a.cpuset, a.stage_root)
+                 a.repeats, a.nsys, a.env, a.binary_root, a.cpuset, a.stage_root, a.prefill_gate)
     if a.exec:
         os.execvp(argv[0], argv)
     json.dump(argv, sys.stdout, indent=1)

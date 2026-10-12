@@ -1273,7 +1273,7 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   const WorkspaceModel workspace_model(selected_expert_backend());
   // A colsplit2 pool runs the V6 column split (NVFP4), as in serving.
   config.colsplit = colsplit_pool(inputs, workspace_model);
-  if (config.colsplit) config.expert_backend = workspace_model.expert_backend;
+  config.expert_backend = workspace_model.expert_backend;  // as serving (NVFP4 for an NVFP4 pool)
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
 
   HookCollective collective(inputs.collectives, inputs.rank, stream);
