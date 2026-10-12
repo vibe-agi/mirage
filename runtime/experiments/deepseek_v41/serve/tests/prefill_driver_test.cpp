@@ -1947,6 +1947,180 @@ void test_adapters() {
   expect(runtime.released.back() == 1009, "PackageStore release_set releases the lease set");
 }
 
+// Column split (PrefillConfig::colsplit): both ranks hold the column half of
+// every Expert, so on both ranks the driver routes 384 counts, prefetches and
+// submits the routed Experts of both halves (ascending ids; a prefetched
+// layer's whole set is all 384), reports first_owned 0, and a span's set is
+// the whole routed union. The model port's collectives are its own business.
+void test_colsplit_ownership() {
+  struct Collective final : sv::CollectivePort {
+    std::uint32_t owner;
+    explicit Collective(std::uint32_t rank) : owner(rank) {}
+    [[nodiscard]] std::uint32_t rank() const override { return owner; }
+    [[nodiscard]] std::uint32_t world() const override { return 2; }
+    void all_reduce_fp32(void*, std::size_t) override {}
+    void all_reduce_bf16(void*, std::size_t) override {}
+    void all_gather(void*, std::size_t) override {}
+    void abort() noexcept override {}
+  };
+  // Row r routes to six Experts on both sides of 192.
+  const auto routes = [](std::uint64_t row, std::int32_t* out) {
+    const std::int32_t ids[6]{static_cast<std::int32_t>(row % 7), static_cast<std::int32_t>(50 + row % 11), 191, 192,
+                              static_cast<std::int32_t>(300 + row % 13), 383};
+    std::copy(ids, ids + 6, out);
+  };
+  struct Model final : sv::ModelPort {
+    void (*router)(std::uint64_t, std::int32_t*){};
+    std::uint64_t at{};
+    std::vector<std::size_t> count_sizes;
+    std::vector<std::vector<std::uint32_t>> submitted;  // per layer call, expert() ids in order
+    std::uint32_t current_layer{~0U};
+    std::array<float, 64> logits{};
+    void submit(std::uint32_t layer, std::uint32_t expert) {
+      if (layer != current_layer) {
+        submitted.emplace_back();
+        current_layer = layer;
+      }
+      submitted.back().push_back(expert);
+    }
+    void engram_prefetch(std::uint64_t, std::span<const std::int64_t>) override {}
+    void begin_chunk(sv::RowInterval) override {}
+    void embed(sv::RowInterval, std::span<const std::int64_t>, sv::CollectivePort&) override {}
+    void engram(std::uint32_t, sv::RowInterval, sv::CollectivePort&) override {}
+    void attention(std::uint32_t, const sv::AttentionSpan&, sv::CollectivePort&) override {}
+    void route(std::uint32_t, std::span<const sv::RowInterval> rows, std::span<std::uint32_t> counts) override {
+      count_sizes.push_back(counts.size());
+      std::fill(counts.begin(), counts.end(), 0U);
+      for (const auto& interval : rows)
+        for (auto row = interval.begin; row < interval.end; ++row) {
+          std::int32_t ids[6];
+          router(row, ids);
+          for (const auto id : ids) ++counts[static_cast<std::size_t>(id)];
+        }
+    }
+    void expert(std::uint32_t layer, std::uint32_t expert, const void* weights) override {
+      expect(weights != nullptr, "colsplit: the store's block reached expert()");
+      submit(layer, expert);
+    }
+    void launch(std::uint32_t) override {}
+    bool predict(std::uint32_t, std::span<const sv::RowInterval>, std::span<std::uint32_t>) override { return false; }
+    void combine(std::uint32_t, std::span<const sv::RowInterval>, sv::CollectivePort&) override { current_layer = ~0U; }
+    void synchronize() override {}
+    [[nodiscard]] std::uint64_t position() const override { return at; }
+    void set_position(std::uint64_t position) override { at = position; }
+    sv::LogitsView decode(std::int64_t, sv::CollectivePort&) override {
+      ++at;
+      return {logits.data(), 4};
+    }
+    void route_span(std::uint32_t, sv::RowInterval rows, std::span<std::uint32_t> counts,
+                    std::span<std::int32_t> ids) override {
+      count_sizes.push_back(counts.size());
+      std::fill(counts.begin(), counts.end(), 0U);
+      for (auto row = rows.begin; row < rows.end; ++row) {
+        router(row, ids.data() + (row - rows.begin) * 6);
+        for (std::size_t k = 0; k < 6; ++k) ++counts[static_cast<std::size_t>(ids[(row - rows.begin) * 6 + k])];
+      }
+    }
+    void begin_verify(std::uint64_t, std::size_t) override {}
+    void rollback_verify(std::size_t) override {}
+    void fence(std::uint32_t) override {}
+    void wait_fence(std::uint32_t) override {}
+    sv::SpanHead span_head(sv::RowInterval rows, std::size_t valid, sv::CollectivePort&) override {
+      return {{logits.data(), rows.size() * 4}, valid, 4 * sizeof(float)};
+    }
+  };
+  struct Store final : sv::ExpertStorePort {
+    std::vector<std::vector<std::uint32_t>> prefetched, sets;
+    void prefetch(std::uint32_t, std::span<const std::uint32_t> experts) override {
+      prefetched.emplace_back(experts.begin(), experts.end());
+    }
+    [[nodiscard]] const void* acquire(std::uint32_t, std::uint32_t) override { return this; }
+    [[nodiscard]] const void* try_acquire(std::uint32_t, std::uint32_t) override { return this; }
+    [[nodiscard]] Arrival acquire_any(std::uint32_t, std::span<const std::uint32_t>) override { return {0, this}; }
+    void speculate(std::uint32_t, std::span<const std::uint32_t>) override {}
+    void acquire_set(std::uint32_t, std::span<const std::uint32_t> experts, std::size_t required,
+                     std::span<const void*> blocks) override {
+      expect(required == experts.size(), "colsplit: a tiny turn's set is required whole");
+      sets.emplace_back(experts.begin(), experts.end());
+      std::fill(blocks.begin(), blocks.end(), this);
+    }
+    void release_set(std::uint32_t) override {}
+    [[nodiscard]] std::size_t max_sets() const override { return 2; }
+    void release_layer(std::uint32_t) override {}
+  };
+  struct Checkpoints final : sv::CheckpointPort {
+    void open(std::uint64_t, std::uint8_t) override {}
+    void capture(std::uint64_t, std::uint32_t) override {}
+    void close(std::uint64_t) override {}
+    void discard() noexcept override {}
+  };
+  // The routed union of rows [begin, end): ascending, both halves.
+  const auto routed = [&](std::uint64_t begin, std::uint64_t end) {
+    std::vector<std::uint32_t> ids;
+    for (auto row = begin; row < end; ++row) {
+      std::int32_t r[6];
+      routes(row, r);
+      for (const auto id : r) ids.push_back(static_cast<std::uint32_t>(id));
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+  };
+  std::vector<std::uint32_t> all(384);
+  for (std::uint32_t id = 0; id < 384; ++id) all[id] = id;
+  for (const std::uint32_t rank : {0U, 1U}) {
+    for (const bool whole_set : {false, true}) {
+      sv::PrefillConfig config;
+      config.colsplit = true;
+      if (whole_set) config.prefetch_min_rows = 1;  // every layer prefetches its whole local set
+      expect(config.local_experts() == 384 && config.first_local_expert(rank) == 0, "colsplit: all Experts local");
+      Model model;
+      model.router = +routes;
+      Store store;
+      Collective collective(rank);
+      Checkpoints checkpoints;
+      sv::PrefillDriver driver(config, model, store, collective, checkpoints, 4096, 4);
+      std::vector<std::uint32_t> firsts;
+      std::vector<std::size_t> sizes;
+      driver.set_route_observer([&](std::uint32_t, std::uint32_t first, std::span<const std::uint32_t> counts, bool) {
+        firsts.push_back(first);
+        sizes.push_back(counts.size());
+      });
+      const std::vector<std::int64_t> tokens(64, 5);
+      const sv::PrefillRequest request{0, tokens.size(), true, {}};
+      driver.run(request, tokens);  // rows [0, 63) prefill, row 63 decodes
+      const auto expected = routed(0, 63);
+      expect(model.count_sizes.size() == 40 &&
+                 std::all_of(model.count_sizes.begin(), model.count_sizes.end(), [](std::size_t n) { return n == 384; }),
+             "colsplit: 384 counts per layer on rank " + std::to_string(rank));
+      expect(firsts.size() == 40 && std::all_of(firsts.begin(), firsts.end(), [](std::uint32_t f) { return f == 0; }) &&
+                 std::all_of(sizes.begin(), sizes.end(), [](std::size_t n) { return n == 384; }),
+             "colsplit: the route observer sees first_owned 0 and 384 counts");
+      expect(store.prefetched.size() == 40 &&
+                 std::all_of(store.prefetched.begin(), store.prefetched.end(),
+                             [&](const std::vector<std::uint32_t>& list) { return list == (whole_set ? all : expected); }),
+             std::string("colsplit: ") + (whole_set ? "whole-set" : "on-demand") + " prefetch of both halves");
+      expect(model.submitted.size() == 40 &&
+                 std::all_of(model.submitted.begin(), model.submitted.end(),
+                             [&](const std::vector<std::uint32_t>& list) { return list == expected; }),
+             "colsplit: every routed Expert of both halves, ascending, per layer");
+      // A tiny turn (span mode, 4 rows): one set per layer, the routed union.
+      model.count_sizes.clear();
+      const std::vector<std::int64_t> span_tokens(4, 6);
+      const auto span = driver.run_span({model.position(), 4, false}, span_tokens);
+      expect(span.valid_rows == 4 && store.sets.size() == 40, "colsplit: span sets");
+      const auto span_union = routed(64, 68);
+      for (const auto& set : store.sets) {
+        auto sorted = set;
+        std::sort(sorted.begin(), sorted.end());
+        expect(sorted == span_union, "colsplit: a span set holds the routed union of both halves");
+      }
+      expect(std::all_of(model.count_sizes.begin(), model.count_sizes.end(), [](std::size_t n) { return n == 384; }),
+             "colsplit: span route counts of 384");
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1967,6 +2141,7 @@ int main(int argc, char** argv) {
       test_spans(world);
       test_session_checkpoints();
       test_adapters();
+      test_colsplit_ownership();
     }
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL: exception %s\n", error.what());

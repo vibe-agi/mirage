@@ -61,7 +61,8 @@
 //     keeps the last token in its own step with sampling).
 //
 // ExpertStorePort (V7 Expert store v2; PackageStore below): prefill admission is
-//   the streaming ring (it must hold one layer's owned set: >= 192 slots).
+//   the streaming ring (it must hold one layer's owned set: >= 192 slots; 384
+//   column-split blocks with PrefillConfig::colsplit).
 //   prefetch(layer, experts) is non-blocking; acquire(layer, expert) blocks for
 //   that block only, pins it and returns its device-visible address;
 //   release_layer(layer), called after the driver's device sync following the
@@ -147,7 +148,9 @@ class ModelPort {
   // ---- small-span mode (PrefillDriver::run_span: w <= 8 rows, verify or a
   // tiny prefill turn; design deepseek-v41-speculative-decode.md §8.1 (A)) ----
   // expert(layer, e, nullptr) skips Expert e (an absent resident-only block of
-  // a verify span): its (row, slot) pairs contribute +0, only invalid rows use it.
+  // a verify span): its (row, slot) pairs contribute +0, only invalid rows use it
+  // (column split: only this rank's half is zeroed; such rows stay finite and
+  // invalid, every other row keeps its bits).
   // The span's Router: route()'s counts plus the [rows][6] global Expert ids
   // on the host (V6 route_async + route_poll: a mapped flag, no stream sync).
   virtual void route_span(std::uint32_t layer, RowInterval rows, std::span<std::uint32_t> counts,

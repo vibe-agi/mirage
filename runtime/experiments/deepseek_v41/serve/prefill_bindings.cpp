@@ -11,6 +11,7 @@
 #include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
 #include "mirage/backends/deepseek_v41_ffn/indexer_score_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/long_context_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/prefill_engram_v41.h"
 #include "prefill_ffn_v41.cuh"
@@ -176,6 +177,29 @@ bool attention_gather(void* opaque, void* data, std::size_t part_bytes, cudaStre
   } catch (...) {
     return false;
   }
+}
+// V6 column split: each wave's SwiGLU halves and the layer's output halves, in
+// place (this rank's `words` FP32 words at data + rank * words), issued by the
+// FFN on the prefill stream in the same order on both ranks.
+int ffn_gather(void* opaque, void* data, std::size_t words, cudaStream_t) {
+  try {
+    static_cast<CollectivePort*>(opaque)->all_gather(data, words * 4);
+    return 1;
+  } catch (...) {
+    return 0;
+  }
+}
+
+// colsplit2 Expert packages (every rank holds the column half of every
+// Expert) run the V6 column split; the package decides, the same on both ranks.
+bool colsplit_pool(const PrefillGateInputs& inputs, const WorkspaceModel& model) {
+  check(inputs.pool != nullptr, "prefill needs the rank's Expert pool");
+  const auto contract = inputs.pool->contract();
+  namespace cs = native::colsplit;
+  if (contract.kernel_id != cs::kernel_id) return false;
+  check(contract.block_bytes == cs::slot_bytes && model.expert_backend == native::V41ExpertBackend::nvfp4_v1,
+        "colsplit2 Experts need colsplit2 blocks and the NVFP4 backend");
+  return true;
 }
 
 // ---- Resident views and session state by id ----------------------------------
@@ -513,7 +537,7 @@ class V41Model final : public JointModelPort {
   }
 
   void route(std::uint32_t layer, std::span<const RowInterval> rows, std::span<std::uint32_t> counts) override {
-    check(layer < layer_count && rows.size() <= intervals_.size() && counts.size() == MIRAGE_V41_PREFILL_OWNED,
+    check(layer < layer_count && rows.size() <= intervals_.size() && counts.size() == local_experts_,
           "FFN rows differ");
     for (std::size_t index = 0; index < rows.size(); ++index) {
       check(rows[index].begin >= chunk_.begin && rows[index].end <= chunk_.end, "FFN rows outside the super-chunk");
@@ -531,7 +555,7 @@ class V41Model final : public JointModelPort {
   void route_span(std::uint32_t layer, RowInterval rows, std::span<std::uint32_t> counts,
                   std::span<std::int32_t> ids) override {
     check(layer < layer_count && rows.begin == chunk_.begin && rows.end == chunk_.end &&
-              rows.size() <= MIRAGE_V41_PREFILL_SPAN_ROWS && counts.size() == MIRAGE_V41_PREFILL_OWNED &&
+              rows.size() <= MIRAGE_V41_PREFILL_SPAN_ROWS && counts.size() == local_experts_ &&
               ids.size() == rows.size() * 6,
           "span route rows differ");
     intervals_[0] = {0, static_cast<std::int32_t>(rows.size())};
@@ -599,7 +623,7 @@ class V41Model final : public JointModelPort {
   // work; valid between route() and partial(); never touches the layer's state).
   bool predict(std::uint32_t layer, std::span<const RowInterval> rows, std::span<std::uint32_t> counts) override {
     if (layer + 1 >= layer_count) return false;
-    check(rows.size() <= intervals_.size() && counts.size() == MIRAGE_V41_PREFILL_OWNED, "predicted rows differ");
+    check(rows.size() <= intervals_.size() && counts.size() == local_experts_, "predicted rows differ");
     for (std::size_t index = 0; index < rows.size(); ++index) {
       check(rows[index].begin >= chunk_.begin && rows[index].end <= chunk_.end, "predicted rows outside the chunk");
       intervals_[index] = {static_cast<std::int32_t>(rows[index].begin - chunk_.begin),
@@ -621,7 +645,8 @@ class V41Model final : public JointModelPort {
     float* y{};
     std::size_t count{};
     rt(mirage_v41_prefill_ffn_partial(ffn_, &y, &count, stream_), "V6 partial failed");
-    collective.all_reduce_fp32(y, count);
+    // EP2: the two owners' partials; the column split gathered y in partial().
+    if (!config_.colsplit) collective.all_reduce_fp32(y, count);
     const MirageV41PrefillHc hc{array(layout_.hc, 0), static_cast<const float*>(array(layout_.ffn_post, 0)),
                                 static_cast<const float*>(array(layout_.ffn_comb, 0)), array(layout_.hc, 0)};
     rt(mirage_v41_prefill_ffn_finish(ffn_, &hc, nullptr, stream_), "V6 finish failed");
@@ -808,10 +833,24 @@ class V41Model final : public JointModelPort {
     const auto ffn_bytes = mirage_v41_prefill_ffn_workspace_bytes_for(
         config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs);
     check(ffn_bytes != 0 && ffn_bytes <= layout_.phase_bytes, "V6 FFN workspace exceeds the phase region");
-    rt(mirage_v41_prefill_ffn_create_for(
-           config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs, 0,
-           static_cast<int>(rank_), array_base(layout_.phase), layout_.phase_bytes, &ffn_),
-       "V6 create failed");
+    if (config_.colsplit) {
+      // The FFN's own TP2 gathers, bound to the prefill stream as the driver's.
+      check(config_.expert_backend == native::V41ExpertBackend::nvfp4_v1, "the column split needs NVFP4");
+      ffn_collective_ = std::make_unique<HookCollective>(inputs.collectives, rank_, stream_);
+      const MirageV41PrefillColsplit split{static_cast<int>(rank_),
+                                           static_cast<CollectivePort*>(ffn_collective_.get()), ffn_gather};
+      rt(mirage_v41_prefill_ffn_create_colsplit(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, &split,
+                                                array_base(layout_.phase), layout_.phase_bytes, &ffn_),
+         "V6 create failed");
+    } else {
+      rt(mirage_v41_prefill_ffn_create_for(
+             config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs, 0,
+             static_cast<int>(rank_), array_base(layout_.phase), layout_.phase_bytes, &ffn_),
+         "V6 create failed");
+    }
+    local_experts_ = config_.local_experts();
+    check(mirage_v41_prefill_ffn_owned(ffn_) == static_cast<int>(local_experts_),
+          "V6 local Experts differ from the prefill configuration");
     for (auto& event : fences_) cu(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "fence event creation failed");
     cu(cuEventCreate(&engram_staged_, CU_EVENT_DISABLE_TIMING), "Engram staging event creation failed");
     engram_module_ = mirage_v41_prefill_engram_create(&reason);
@@ -851,6 +890,8 @@ class V41Model final : public JointModelPort {
   MirageV41Prefill* attention_module_{};
   std::unique_ptr<SpanHeadStage> span_head_;
   MirageV41PrefillFfn* ffn_{};
+  std::unique_ptr<HookCollective> ffn_collective_;  // column split: the FFN's gathers
+  std::size_t local_experts_{};                     // counts arrays: 192 (EP2) or 384
   MirageV41PrefillEngram* engram_module_{};
   std::shared_ptr<native::EngramRowService> service_;
   std::uint64_t engram_rows_at_{}, engram_staging_at_{}, engram_workspace_at_{}, engram_workspace_bytes_{};
@@ -1230,6 +1271,9 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   config.max_positions = session.snapshot().max_positions;
   apply_prefetch_environment(config);  // the same Expert policy as serving
   const WorkspaceModel workspace_model(selected_expert_backend());
+  // A colsplit2 pool runs the V6 column split (NVFP4), as in serving.
+  config.colsplit = colsplit_pool(inputs, workspace_model);
+  if (config.colsplit) config.expert_backend = workspace_model.expert_backend;
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
 
   HookCollective collective(inputs.collectives, inputs.rank, stream);
@@ -1334,6 +1378,7 @@ PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSessio
   check(ced.empty() || ced == "0" || ced == "1", "MIRAGE_V41_CED must be 0 or 1");
   config.ced = ced != "0";
   config.expert_backend = workspace_model.expert_backend;
+  config.colsplit = colsplit_pool(inputs, workspace_model);
   apply_prefetch_environment(config);
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
   return config;

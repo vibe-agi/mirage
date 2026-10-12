@@ -68,8 +68,10 @@ PrefillDriver::PrefillDriver(PrefillConfig config, ModelPort& model, ExpertStore
       checkpoints_(checkpoints) {
   check(collective_.world() == config_.world && collective_.rank() < config_.world,
         "the collective's ranks differ from the Expert owners");
-  owned_ = config_.experts / config_.world;
-  first_owned_ = collective_.rank() * owned_;
+  // EP2: the rank's own 192 Experts; column split: all of them (each rank
+  // computes its column half of every Expert, so both prefetch the full set).
+  owned_ = config_.local_experts();
+  first_owned_ = config_.first_local_expert(collective_.rank());
   owned_ids_.resize(owned_);
   for (std::uint32_t index = 0; index < owned_; ++index) owned_ids_[index] = first_owned_ + index;
   counts_.resize(owned_);

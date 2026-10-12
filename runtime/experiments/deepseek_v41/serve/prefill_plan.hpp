@@ -84,6 +84,14 @@ struct PrefillConfig final {
   bool ced{false};
   mirage::backends::deepseek_v41_ffn::V41ExpertBackend expert_backend{
       mirage::backends::deepseek_v41_ffn::V41ExpertBackend::mxfp4_v1};
+  // Column split (colsplit2 NVFP4 packages): every rank holds the column half
+  // of ALL `experts` (local Experts [0, experts) instead of the owner's
+  // [rank * experts / world, + experts / world)); same on both ranks.
+  bool colsplit{false};
+  [[nodiscard]] std::uint32_t local_experts() const noexcept { return colsplit ? experts : experts / world; }
+  [[nodiscard]] std::uint32_t first_local_expert(std::uint32_t rank) const noexcept {
+    return colsplit ? 0 : rank * local_experts();
+  }
 };
 
 // A checkpoint the request must leave behind: the state after rows < position,

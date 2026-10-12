@@ -8,7 +8,8 @@ void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(re
 JointDecodeDriver::JointDecodeDriver(const PrefillConfig& c, JointModelPort& m,
     ExpertStorePort& s, CollectivePort& p):config_(c),model_(m),store_(s),collective_(p) {
   require(c.layers == 40 && c.experts == 384 && c.world == 2 && p.world() == 2 && p.rank() < 2 &&
-          c.super_chunk_rows >= max_span_rows && c.sub_chunk_rows >= max_span_rows && s.max_sets() > 0,
+          c.super_chunk_rows >= max_span_rows && c.sub_chunk_rows >= max_span_rows && s.max_sets() > 0 &&
+          c.local_experts() <= counts_.size(),
           "joint driver configuration differs");
 }
 void JointDecodeDriver::release_oldest() {
@@ -39,20 +40,23 @@ SpanHead JointDecodeDriver::run(std::span<const JointModelRow> rows) {
       for (std::size_t i=0;i<rows.size();++i) {
         model_.joint_attention(layer,i,rows[i],collective_); ++stats_.attention_calls;
       }
-      model_.route_span(layer,compact,counts_,{ids_.data(),rows.size()*6});
+      // Local Experts: the EP2 owner's 192, or all 384 with the column split
+      // (each rank computes its column half of every routed Expert).
+      const auto owned=config_.local_experts();
+      const auto first=config_.first_local_expert(collective_.rank());
+      model_.route_span(layer,compact,{counts_.data(),owned},{ids_.data(),rows.size()*6});
       ++stats_.router_calls; stats_.router_rows+=rows.size();
-      const auto first=collective_.rank()*192;
       std::size_t n=0;
       // All owned routes are required. Ascending IDs preserve the established
       // FP32 accumulation order and acquire each unique Expert exactly once.
-      for (std::uint32_t id=0;id<192;++id) if (counts_[id]) {
+      for (std::uint32_t id=0;id<owned;++id) if (counts_[id]) {
         require(n<keys_.size(),"joint Expert union exceeds six routes per row");
         keys_[n++]=first+id;
       }
       for (std::size_t i=0;i<rows.size()*6;++i) {
         require(ids_[i]>=0 && ids_[i]<384,"joint route ID invalid");
         const auto id=static_cast<std::uint32_t>(ids_[i]);
-        require(id<first || id>=first+192 || counts_[id-first],"joint route count missing");
+        require(id<first || id>=first+owned || counts_[id-first],"joint route count missing");
       }
       if (!n) {
         // No owned routed work or lease. Combine still supplies the zero

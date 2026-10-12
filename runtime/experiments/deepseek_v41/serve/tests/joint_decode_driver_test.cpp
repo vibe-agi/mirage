@@ -315,6 +315,77 @@ void canonical_sampling_and_native_flag() {
   for(auto words:std::array<std::array<std::int64_t,3>,6>{{{pack(NAN,1),0,7},{pack(1,0),0,7},{pack(1001,1),0,7},{pack(1,INFINITY),0,7},{pack(1,1),-1,7},{pack(1,1),1LL<<32,7}}})
     rejects([&]{sv::validate_joint_sampling(words);});
 }
+// Column split: both ranks run every routed Expert's column half, so each
+// rank's joint driver routes 384 counts and acquires (and submits, ascending)
+// the same union of both halves.
+void colsplit_both_ranks_acquire_the_whole_union() {
+  struct SplitModel final:sv::JointModelPort {
+    std::size_t width{}; std::vector<std::size_t> count_sizes; std::vector<std::vector<std::uint32_t>> submitted;
+    std::array<float,16> logits{};
+    static std::int32_t route(std::size_t row,int k) {
+      constexpr std::array<std::int32_t,6> base{3,191,192,250,383,100};
+      return base[static_cast<std::size_t>(k)]+(k==5?static_cast<std::int32_t>(row):0);
+    }
+    void joint_prepare(std::span<const sv::JointModelRow> rows) override {width=rows.size();}
+    void joint_engram(std::uint32_t,sv::RowInterval,sv::CollectivePort&) override {}
+    void joint_attention(std::uint32_t,std::size_t,const sv::JointModelRow&,sv::CollectivePort&) override {}
+    void begin_chunk(sv::RowInterval) override {}
+    void embed(sv::RowInterval,std::span<const std::int64_t>,sv::CollectivePort&) override {}
+    void route_span(std::uint32_t,sv::RowInterval r,std::span<std::uint32_t> counts,std::span<std::int32_t> ids) override {
+      count_sizes.push_back(counts.size());
+      std::fill(counts.begin(),counts.end(),0);
+      for(std::size_t i=0;i<r.size();++i) for(int k=0;k<6;++k) {
+        ids[i*6+static_cast<std::size_t>(k)]=route(i,k); ++counts[static_cast<std::size_t>(route(i,k))];
+      }
+    }
+    void expert(std::uint32_t,std::uint32_t id,const void* p) override {check(p!=nullptr,"block");submitted.back().push_back(id);}
+    void launch(std::uint32_t) override {}
+    void combine(std::uint32_t,std::span<const sv::RowInterval>,sv::CollectivePort&) override {}
+    void fence(std::uint32_t) override {}
+    void wait_fence(std::uint32_t) override {}
+    void synchronize() override {}
+    sv::SpanHead span_head(sv::RowInterval r,std::size_t n,sv::CollectivePort&) override {return {{logits.data(),r.size()*2},n,2*sizeof(float)};}
+    void engram_prefetch(std::uint64_t,std::span<const std::int64_t>) override {}
+    void engram(std::uint32_t,sv::RowInterval,sv::CollectivePort&) override {}
+    void attention(std::uint32_t,const sv::AttentionSpan&,sv::CollectivePort&) override {}
+    void route(std::uint32_t,std::span<const sv::RowInterval>,std::span<std::uint32_t>) override {throw std::runtime_error("scalar route");}
+    bool predict(std::uint32_t,std::span<const sv::RowInterval>,std::span<std::uint32_t>) override {return false;}
+    std::uint64_t position() const override {return 0;}
+    void set_position(std::uint64_t) override {}
+    sv::LogitsView decode(std::int64_t,sv::CollectivePort&) override {throw std::runtime_error("scalar decode");}
+    void begin_verify(std::uint64_t,std::size_t) override {}
+    void rollback_verify(std::size_t) override {}
+  };
+  struct SplitStore final:sv::ExpertStorePort {
+    SplitModel& model; std::vector<std::vector<std::uint32_t>> unions;
+    explicit SplitStore(SplitModel& m):model(m){}
+    void acquire_set(std::uint32_t,std::span<const std::uint32_t> ids,std::size_t required,std::span<const void*> p) override {
+      check(required==ids.size(),"colsplit joint keys are all required");
+      unions.emplace_back(ids.begin(),ids.end()); model.submitted.emplace_back(); std::fill(p.begin(),p.end(),this);
+    }
+    void release_set(std::uint32_t) override {}
+    std::size_t max_sets() const override {return 2;}
+    void prefetch(std::uint32_t,std::span<const std::uint32_t>) override {throw std::runtime_error("prefetch");}
+    const void* acquire(std::uint32_t,std::uint32_t) override {throw std::runtime_error("scalar acquire");}
+    const void* try_acquire(std::uint32_t,std::uint32_t) override {throw std::runtime_error("resident-only");}
+    Arrival acquire_any(std::uint32_t,std::span<const std::uint32_t>) override {throw std::runtime_error("arrival");}
+    void speculate(std::uint32_t,std::span<const std::uint32_t>) override {throw std::runtime_error("speculation");}
+    void release_layer(std::uint32_t) override {throw std::runtime_error("wrong lease API");}
+  };
+  std::vector<std::vector<std::uint32_t>> per_rank;
+  for(std::uint32_t rank:{0U,1U}) {
+    sv::PrefillConfig c; c.colsplit=true; SplitModel m; SplitStore s(m); Collective p(rank); sv::JointDecodeDriver d(c,m,s,p);
+    const auto result=d.run(rows);
+    check(result.usable_rows==rows.size()&&s.unions.size()==40,"colsplit joint layers");
+    check(std::all_of(m.count_sizes.begin(),m.count_sizes.end(),[](std::size_t n){return n==384;}),"colsplit joint counts of 384");
+    // Rows 0..2: {3, 191, 192, 250, 383} plus 100 + row, ascending and unique.
+    const std::vector<std::uint32_t> expected{3,100,101,102,191,192,250,383};
+    for(std::size_t l=0;l<40;++l)
+      check(s.unions[l]==expected&&m.submitted[l]==expected,"colsplit joint union of both halves, ascending");
+    per_rank.push_back(s.unions.front());
+  }
+  check(per_rank[0]==per_rank[1],"both ranks acquire the same union");
+}
 void actual_both_table_copy_helper() {
   struct Service {
     unsigned char history{};std::array<bool,2> pins{};std::size_t submits{},fills{},releases{};
@@ -339,7 +410,8 @@ void actual_both_table_copy_helper() {
 int main() {
   std::printf("metadata descriptor=%zu driver=%zu head=%zu stats=%zu\n",sizeof(sv::JointModelRow),sizeof(sv::JointDecodeDriver),sizeof(sv::SpanHead),sizeof(sv::JointDecodeStats));
   int failures=0;
-  for(const auto& [name,fn]:std::array<std::pair<const char*,std::function<void()>>,11>{{
+  for(const auto& [name,fn]:std::array<std::pair<const char*,std::function<void()>>,12>{{
+    {"colsplit_both_ranks_acquire_the_whole_union",colsplit_both_ranks_acquire_the_whole_union},
     {"independent_histories_share_ffn_and_head",independent_histories_share_ffn_and_head},
     {"both_engram_tables_survive_next_history",both_engram_tables_survive_next_history},
     {"no_bind_before_external_completion",no_bind_before_external_completion},
