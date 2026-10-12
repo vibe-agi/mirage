@@ -671,11 +671,19 @@ void SessionBackendInfo::Provenance::validate_release_identity() const {
       start=end+1;
     } while(true);
   };
+  // Routed-Expert identity: EP2 (kernel v1, full blocks, the probed layout) or
+  // the TP2 column split (backends/deepseek_v41_ffn/.../nvfp4_colsplit.hpp:
+  // its kernel id and 9,957,376-byte blocks; the layout digest's format only,
+  // as read_target_manifest admits it).
+  const bool ep2 = kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && block_bytes == 19'910'656 &&
+      layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510";
+  const bool column_split = kernel_id == "deepseek_v41.nvfp4_routed_expert.colsplit2.v1" &&
+      block_bytes == 9'957'376 && hex(layout_sha256);
   const bool selected = kind == "mirage.v41.target" && name(model_id) && name(served_model) &&
       std::regex_match(source_revision,std::regex("[0-9a-f]{40}")) &&
-      kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && target_sm == "sm_121" && code_arch == "sm_121a" &&
-      quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && block_bytes == 19'910'656 && workspace_bytes_per_token == 11'149'568 &&
-      layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510" && hex(build_id) &&
+      (ep2 || column_split) && target_sm == "sm_121" && code_arch == "sm_121a" &&
+      quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && workspace_bytes_per_token == 11'149'568 &&
+      hex(build_id) &&
       std::all_of(package_sha256.begin(),package_sha256.end(),[&](const auto& v){return hex(v);}) &&
       std::all_of(activation_sha256.begin(),activation_sha256.end(),[&](const auto& v){return hex(v);}) &&
       architecture_profile == "deepseek-v41-flash-nvfp4-sm121a-v1" &&

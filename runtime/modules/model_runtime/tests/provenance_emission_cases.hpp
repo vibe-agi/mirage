@@ -72,5 +72,32 @@ void provenance_emission_cases(Emit emit, ReadProvenance read_provenance) {
           "composition provenance wire differs");
   }
 
+  // TP2 column split (backends/deepseek_v41_ffn/.../nvfp4_colsplit.hpp): its
+  // kernel id, 9,957,376-byte blocks and a well-formed layout digest are
+  // published; mixing either identity's kernel, block size or layout is not.
+  const std::string colsplit_kernel = "deepseek_v41.nvfp4_routed_expert.colsplit2.v1";
+  const std::string ep2_layout = p.layout_sha256;
+  p.kernel_id = colsplit_kernel; p.block_bytes = 9'957'376; p.layout_sha256 = std::string(64, '9');
+  info.provenance = p;
+  {
+    std::istringstream input; std::ostringstream output; emit(info, input, output);
+    const auto wire = read_provenance(output.str());
+    check(wire.at("kernel_id") == colsplit_kernel && wire.at("block_bytes") == 9'957'376 &&
+          wire.at("layout_sha256") == std::string(64, '9'), "column-split provenance wire differs");
+  }
+  struct Mixed { std::string kernel; std::uint64_t block; std::string layout; };
+  for (const auto& mixed : {Mixed{colsplit_kernel, 19'910'656, std::string(64, '9')},
+                            Mixed{colsplit_kernel, 9'957'376, std::string(63, '9')},
+                            Mixed{colsplit_kernel, 9'957'376, std::string(64, 'G')},
+                            Mixed{"deepseek_v41.nvfp4_routed_expert.v1", 9'957'376, std::string(64, '9')},
+                            Mixed{"deepseek_v41.nvfp4_routed_expert.v1", 19'910'656, std::string(64, '9')},
+                            Mixed{"deepseek_v41.nvfp4_routed_expert.v1", 9'957'376, ep2_layout}}) {
+    p.kernel_id = mixed.kernel; p.block_bytes = mixed.block; p.layout_sha256 = mixed.layout;
+    info.provenance = p;
+    std::istringstream input; std::ostringstream output;
+    bool refused = false;
+    try { emit(info, input, output); } catch (const std::exception&) { refused = true; }
+    check(refused && output.str().empty(), "mixed routed-Expert identity published");
+  }
 }
 }  // namespace mirage::model_service::test
