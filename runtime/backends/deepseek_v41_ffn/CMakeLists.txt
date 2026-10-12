@@ -721,7 +721,8 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
   target_include_directories(mirage_deepseek_v41_nvfp4_native PRIVATE
     "${MIRAGE_CUTLASS_SOURCE_DIR}/include"
     "${MIRAGE_CUTLASS_SOURCE_DIR}/tools/util/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+    "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
   # CUDA 13 instantiates pinned CUTLASS/CuTe helpers with intentionally unused
   # parameters. Keep the native target's normal warning checks and Werror for
   # every other diagnostic, while preventing this third-party warning class

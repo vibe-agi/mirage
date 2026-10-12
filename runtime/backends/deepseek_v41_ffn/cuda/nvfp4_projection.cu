@@ -1,4 +1,5 @@
 #include "nvfp4_projection.cuh"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include "cute/tensor.hpp"
@@ -302,8 +303,18 @@ __device__ Nvfp4ProjectionView batch_view(Nvfp4OwnerBatchM1 routes,int route,int
  return {base,base+5'898'240,reinterpret_cast<const float*>(base+6'635'520),
   reinterpret_cast<const float*>(base+6'635'524),projection==1?5120:2304,projection==1?2304:5120};
 }
-template<bool GateUp>
-__global__ void batch_quantize(const __nv_bfloat16* hidden,Nvfp4OwnerBatchM1 routes,
+// Colsplit2 half block: the full view's format with N halved (nvfp4_colsplit.hpp).
+// Each output column keeps its 128-column tile position, so the batch kernels
+// below run its full-block arithmetic; their outputs are compact half rows.
+__device__ Nvfp4ProjectionView batch_view(Nvfp4ColsplitBatchM1 routes,int route,int projection){
+ namespace c=colsplit;
+ const auto* base=static_cast<const unsigned char*>(routes.blocks[route])+projection*c::projection_span;
+ return {base,base+c::scale_offset,reinterpret_cast<const float*>(base+c::weight_scale_2_offset),
+  reinterpret_cast<const float*>(base+c::input_scale_offset),
+  projection==1?int(c::down_rows):int(c::up_rows),projection==1?int(c::intermediate):int(c::hidden)};
+}
+template<bool GateUp,class Batch>
+__global__ void batch_quantize(const __nv_bfloat16* hidden,Batch routes,
  unsigned char* base,BatchSpace s,typename Mainloop::LayoutSFA sf){
  const int z=blockIdx.z,route=GateUp?z/2:z,projection=GateUp?(z%2==0?0:2):1;
  const auto w=batch_view(routes,route,projection);
@@ -314,8 +325,8 @@ __global__ void batch_quantize(const __nv_bfloat16* hidden,Nvfp4OwnerBatchM1 rou
  auto* sa=base+(GateUp?s.gate_s:s.down_s)+size_t(z)*128*w.k/16;
  quantize_group(input,block,w.k,w.input_scale,a,sa,reinterpret_cast<int*>(base)+3*route+projection,sf,nullptr,1);
 }
-template<bool GateUp>
-__global__ void __launch_bounds__(128) batch_mma(Nvfp4OwnerBatchM1 routes,unsigned char* base,BatchSpace s){
+template<bool GateUp,class Batch>
+__global__ void __launch_bounds__(128) batch_mma(Batch routes,unsigned char* base,BatchSpace s){
  const int z=blockIdx.z,route=GateUp?z/2:z,projection=GateUp?(z%2==0?0:2):1;
  const auto w=batch_view(routes,route,projection);
  const auto* a=base+(GateUp?s.gate_a:s.down_a)+size_t(z)*128*w.k/2;
@@ -325,8 +336,8 @@ __global__ void __launch_bounds__(128) batch_mma(Nvfp4OwnerBatchM1 routes,unsign
 }
 // Same per-route operands and outputs as batch_mma; grouped delivery (gate/up
 // spans are 16-B aligned, packed W2 is 8 mod 16 and uses 8-byte copies).
-template<bool GateUp>
-__global__ void __launch_bounds__(128) batch_grouped(Nvfp4OwnerBatchM1 routes,unsigned char* base,BatchSpace s){
+template<bool GateUp,class Batch>
+__global__ void __launch_bounds__(128) batch_grouped(Batch routes,unsigned char* base,BatchSpace s){
  const int z=blockIdx.z,route=GateUp?z/2:z,projection=GateUp?(z%2==0?0:2):1;
  const auto w=batch_view(routes,route,projection);
  const auto* a=base+(GateUp?s.gate_a:s.down_a)+size_t(z)*128*w.k/2;
@@ -350,6 +361,42 @@ __global__ void batch_combine(Nvfp4OwnerBatchM1 routes,const unsigned char* base
   float sum=0.f;
   for(unsigned r=0;r<routes.count;++r) sum=__fadd_rn(sum,__bfloat162float(down[r*5120+i]));
   partial[i]=sum;
+ }
+}
+// Colsplit2 glue. Gate/up/down hold compact half rows ([route][1152] and
+// [route][2560]); the activation halves travel through the rank-major staging
+// [rank][route][1152] that the caller all-gathers between the phases.
+__global__ void colsplit_swiglu(Nvfp4ColsplitBatchM1 routes,const float* weights,const unsigned char* base,
+ BatchSpace s,__nv_bfloat16* staging){
+ constexpr int n=int(colsplit::up_rows);
+ const int route=blockIdx.z,i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i<n){
+  const auto* gate=reinterpret_cast<const __nv_bfloat16*>(base+s.gate)+route*n;
+  const auto* up=reinterpret_cast<const __nv_bfloat16*>(base+s.up)+route*n;
+  staging[(size_t(routes.rank)*routes.count+route)*n+i]=weighted_activation(gate[i],up[i],weights[routes.ordinals[route]]);
+ }
+}
+__global__ void colsplit_permute(Nvfp4ColsplitBatchM1 routes,unsigned char* base,BatchSpace s,
+ const __nv_bfloat16* staging){
+ constexpr int n=int(colsplit::up_rows),k=int(colsplit::intermediate);
+ const int route=blockIdx.z,i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i<k) reinterpret_cast<__nv_bfloat16*>(base+s.activation)[size_t(route)*k+i]=
+  staging[(size_t(i/n)*routes.count+route)*n+i%n];
+}
+// A and B are today's two EP2 owner partials (routes with expert id < 192,
+// then the rest, each in expert order from +0); their sum is today's FP32
+// all-reduce. Each is checked like the owner partial it replaces.
+__global__ void colsplit_combine(Nvfp4ColsplitBatchM1 routes,const unsigned char* base,BatchSpace s,
+ float* partial,int* nonfinite){
+ constexpr int n=int(colsplit::down_rows);
+ const int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i<n){
+  const auto* down=reinterpret_cast<const __nv_bfloat16*>(base+s.down);
+  float a=0.f,b=0.f;
+  for(unsigned r=0;r<routes.split;++r) a=__fadd_rn(a,__bfloat162float(down[r*n+i]));
+  for(unsigned r=routes.split;r<routes.count;++r) b=__fadd_rn(b,__bfloat162float(down[r*n+i]));
+  if(nonfinite&&(!isfinite(a)||!isfinite(b))) atomicExch(nonfinite,1);
+  partial[routes.rank*n+i]=__fadd_rn(a,b);
  }
 }
 __global__ void add_fp32_kernel(const float* source,float* destination,int count){
@@ -419,8 +466,8 @@ cudaError_t nvfp4_owner_batch_m1(const __nv_bfloat16* hidden,const float* route_
  const bool grouped=grouped_mma_enabled();
  if(grouped){
   static const cudaError_t configured=[] {
-   cudaError_t r=cudaFuncSetAttribute(batch_grouped<true>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
-   return r!=cudaSuccess?r:cudaFuncSetAttribute(batch_grouped<false>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+   cudaError_t r=cudaFuncSetAttribute(batch_grouped<true,Nvfp4OwnerBatchM1>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+   return r!=cudaSuccess?r:cudaFuncSetAttribute(batch_grouped<false,Nvfp4OwnerBatchM1>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
   }();
   if(configured!=cudaSuccess)return configured;
   batch_grouped<true><<<dim3(72,1,2*routes.count),128,kGroupedSmem,stream>>>(routes,base,s);
@@ -435,6 +482,82 @@ cudaError_t nvfp4_owner_batch_m1(const __nv_bfloat16* hidden,const float* route_
  else batch_mma<false><<<dim3(160,1,routes.count),128,0,stream>>>(routes,base,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
  batch_combine<<<20,256,0,stream>>>(routes,base,s,partial);
+ return cudaGetLastError();
+}
+namespace {
+// The staging follows the M1 batch space; the last 256 B of the caller's
+// workspace stay untouched (the plugin's synchronous finite flag), as for
+// nvfp4_owner_batch_m1.
+size_t colsplit_staging_offset(){return batch_space().total;}
+cudaError_t colsplit_admit(const Nvfp4ColsplitBatchM1& routes,const void* workspace,size_t bytes){
+ if(!workspace||routes.count<1||routes.count>6||routes.split>routes.count||routes.rank>1||
+    reinterpret_cast<uintptr_t>(workspace)%256)return cudaErrorInvalidValue;
+ for(unsigned r=0;r<routes.count;++r)
+  if(!routes.blocks[r]||reinterpret_cast<uintptr_t>(routes.blocks[r])%colsplit::alignment||routes.ordinals[r]>=6)
+   return cudaErrorInvalidValue;
+ if(nvfp4_scale_bytes(128,5120)!=40'960||nvfp4_scale_bytes(128,2304)!=18'432)return cudaErrorNotSupported;
+ const auto total=nvfp4_colsplit_m1_workspace_bytes();
+ if(colsplit_staging_offset()!=5'563'648||bytes<256||total>bytes-256)return cudaErrorInvalidValue;
+ return cudaSuccess;
+}
+cudaError_t colsplit_grouped_configured(){
+ static const cudaError_t configured=[] {
+  cudaError_t r=cudaFuncSetAttribute(batch_grouped<true,Nvfp4ColsplitBatchM1>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+  return r!=cudaSuccess?r:cudaFuncSetAttribute(batch_grouped<false,Nvfp4ColsplitBatchM1>,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+ }();
+ return configured;
+}
+}
+std::size_t nvfp4_colsplit_m1_workspace_bytes(){
+ return colsplit_staging_offset()+align256(2*6*colsplit::up_rows*sizeof(__nv_bfloat16));
+}
+void* nvfp4_colsplit_m1_staging(void* workspace,unsigned count){
+ if(!workspace||count<1||count>6)return nullptr;
+ return static_cast<unsigned char*>(workspace)+colsplit_staging_offset();
+}
+cudaError_t nvfp4_colsplit_m1_up(const __nv_bfloat16* hidden,const float* route_weights,
+ Nvfp4ColsplitBatchM1 routes,void* workspace,size_t bytes,cudaStream_t stream){
+ if(!hidden||!route_weights)return cudaErrorInvalidValue;
+ if(const auto admitted=colsplit_admit(routes,workspace,bytes);admitted!=cudaSuccess)return admitted;
+ const auto s=batch_space();
+ auto* base=static_cast<unsigned char*>(workspace);
+ // All 18 error flags start clear here; _down's W2 quantization sets its own.
+ auto result=cudaMemsetAsync(base,0,18*sizeof(int),stream);if(result!=cudaSuccess)return result;
+ batch_quantize<true><<<dim3(3,1,2*routes.count),128,0,stream>>>(hidden,routes,base,s,layout(128,5120));
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ const dim3 grid(unsigned(colsplit::up_rows/32),1,2*routes.count);
+ if(grouped_mma_enabled()){
+  if((result=colsplit_grouped_configured())!=cudaSuccess)return result;
+  batch_grouped<true><<<grid,128,kGroupedSmem,stream>>>(routes,base,s);
+ }else
+  batch_mma<true><<<grid,128,0,stream>>>(routes,base,s);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ colsplit_swiglu<<<dim3(unsigned((colsplit::up_rows+255)/256),1,routes.count),256,0,stream>>>(
+  routes,route_weights,base,s,static_cast<__nv_bfloat16*>(nvfp4_colsplit_m1_staging(workspace,routes.count)));
+ return cudaGetLastError();
+}
+cudaError_t nvfp4_colsplit_m1_down(Nvfp4ColsplitBatchM1 routes,float* partial,int* nonfinite,
+ void* workspace,size_t bytes,cudaStream_t stream){
+ if(!partial)return cudaErrorInvalidValue;
+ if(const auto admitted=colsplit_admit(routes,workspace,bytes);admitted!=cudaSuccess)return admitted;
+ const auto s=batch_space();
+ auto* base=static_cast<unsigned char*>(workspace);
+ colsplit_permute<<<dim3(unsigned(colsplit::intermediate/256),1,routes.count),256,0,stream>>>(
+  routes,base,s,static_cast<const __nv_bfloat16*>(nvfp4_colsplit_m1_staging(workspace,routes.count)));
+ auto result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ // Full 2304-element rows on both ranks: the W2 codes, scales and error flags
+ // are exactly today's.
+ batch_quantize<false><<<dim3(2,1,routes.count),128,0,stream>>>(
+  static_cast<const __nv_bfloat16*>(nullptr),routes,base,s,layout(128,2304));
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ const dim3 grid(unsigned(colsplit::down_rows/32),1,routes.count);
+ if(grouped_mma_enabled()){
+  if((result=colsplit_grouped_configured())!=cudaSuccess)return result;
+  batch_grouped<false><<<grid,128,kGroupedSmem,stream>>>(routes,base,s);
+ }else
+  batch_mma<false><<<grid,128,0,stream>>>(routes,base,s);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ colsplit_combine<<<unsigned(colsplit::down_rows/256),256,0,stream>>>(routes,base,s,partial,nonfinite);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
