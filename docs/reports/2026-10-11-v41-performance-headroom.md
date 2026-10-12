@@ -368,7 +368,12 @@ Expert-store counters over that benchmark:
 - **The gain is overlap:** both ranks now stall on the same misses at the same time, instead of one rank stalling while the other waits at the routed collective.
 - **So it is largest for sparse misses,** as in real sessions (0.17 misses per rank and layer), and smallest right after a long prefill, where misses are dense on both ranks anyway.
 
-Prefill stall is also unchanged (16.8 vs 17.6 / 14.4 s). The -5% prefill comes from the per-wave all-gather of BF16 halves (~38 MB per wave and rank), which sits on the critical path. Follow-ups:
+Prefill stall is also unchanged (16.8 vs 17.6 / 14.4 s). The initial hypothesis
+attributed the -5% prefill to the per-wave all-gather of BF16 halves (~38 MB per
+wave and rank). The [matched prefill profiles](2026-10-12-v41-prefill-profile.md)
+show additional quantization/clearing/launch work and replacement of the old
+routed all-reduce, so all-gather time alone does not explain the regression.
+The earlier communication proposals remain unmeasured candidates:
 - overlap wave w's gather with wave w+1's W1/W3 on the side communicator;
 - or gather the quantized halves (FP4 + scales, -72% bytes; the W2 error flag must then be OR-ed across ranks).
 

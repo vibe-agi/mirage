@@ -898,7 +898,9 @@ outputs through the page cache (clean pages). Step 6 copies through the page cac
 finalization, so run it with the Worker's service stopped.
 
 Production since 2026-10-12: colsplit2 (TP2 routed-expert column split).
-- Operator `llc2-7f43478ed55f-operator.py` (supervisor `config.json`), stages `colsplit2-ea69a7b/rank0` (Head) and
+- Current promoted source: tag `v41-prod-20261012-prefill-gate`. Read the exact operator from
+  `$B/supervisor/config.json` and its `latest-<tag>-rank{0,1}/diagnostic-build.json` receipts for source/ELF pins.
+- Operator `llc2-<source-tag>-operator.py`, stages `colsplit2-ea69a7b/rank0` (Head) and
   `colsplit2-ea69a7b-worker/rank1` (Worker), release `colsplit2-ea69a7b-ordered-pair`.
 - Rollback: pause the supervisor, stop the generation, `llc2-76c5cbd13bf2-operator.py start` (EP2 stages untouched),
   and point `supervisor/config.json` back at it.
@@ -906,5 +908,5 @@ Production since 2026-10-12: colsplit2 (TP2 routed-expert column split).
 - The deployed colsplit2 stages' activation, memory-budget and profile documents were re-derived in place with the
   8 GiB host reserve. Their `publication.json` / `destination-completion.json` receipts predate those documents.
 - Production runbook and the exact host tools (build, gates, token A/B, operator generation, benchmarks, cleanup,
-  rollback): `runtime/experiments/deepseek_v41/nvfp4/ops/README.md`. The deployed source is tagged
+  rollback): `runtime/experiments/deepseek_v41/nvfp4/ops/README.md`. The initial colsplit deployment is tagged
   `v41-prod-20261012-colsplit2` (`7f43478`).

@@ -2,6 +2,8 @@
 
 These are the exact host-side tools used to build, gate, deploy and benchmark the production service on 2026-10-12.
 Production then was the TP2 routed-expert column split (colsplit2), build `7f43478`.
+The subsequent gate/tooling promotion is tagged `v41-prod-20261012-prefill-gate`.
+The Head's `supervisor/config.json` names the current operator; its two build receipts pin the exact source and binaries.
 
 They are deliberately host-specific. Paths are under `/home/null/mirage-nvfp4-20261008` (`B` below); the Head is
 `spark-2a59` (rank 0) and the Worker is reached from it at `10.10.12.21` (rank 1). Python runs from a release source
@@ -59,8 +61,9 @@ Restarts are fine during this; the service is down from step 1 to step 6.
 7. **Benchmark** (needs the frontend API token file on the Head):
    - `bench/speedtest.py`, with `DECODE_RUNS`, `PREFILL_RUNS`, `LONG_RUNS`, `CONCURRENT_RUNS`;
    - `bench/prefill_identity.py OUT.json` gives greedy outputs of fixed 16K prompts, to diff across modes.
-8. **Clean up.** `cleanup_builds.py` lists superseded builds, sources, archives and operator copies (production and
-   rollback tags are hard-coded); `--delete` removes them.
+8. **Optional cleanup.** `cleanup_builds.py` has a historical hard-coded keep set. Before using `--delete`, update
+   that set to include the current operator's source tag, the candidate and every required rollback tag; inspect the
+   dry run first. Do not run deletion with the historical keep set after promoting a newer build.
 
 ## Rollback
 
@@ -69,6 +72,46 @@ Restarts are fine during this; the service is down from step 1 to step 6.
 3. Run `dropcache.sh` on both hosts.
 4. `python3 $B/llc2-76c5cbd13bf2-operator.py start`, with `PYTHONPATH` from `latest-76c5cbd13bf2-source`.
 5. Set `supervisor/config.json` to that operator, restart the supervisor unit, and remove the pause file.
+
+## Compare EP2 and colsplit prefill
+
+Use a build containing `ca84312`: the prefill gate must select the NVFP4 backend
+for EP2 as serving does. Stop/pause the service first, as for other GPU diagnostics.
+Copy the committed `ab/prof_launch.py` to the profiling directory on both hosts.
+
+```bash
+bash runtime/experiments/deepseek_v41/nvfp4/ops/ab/prefill_gate.sh \
+  ca84312ca2e7 ep2 RUN_NAME \
+  --env MIRAGE_V41_PREFILL_GATE_CASES=0:16384 \
+  --env MIRAGE_V41_PREFILL_GATE_MODES=layer,layer,layer,layer \
+  --env MIRAGE_V41_PREFILL_GATE_GENERATE=1 \
+  --env MIRAGE_V41_PREFILL_OVERLAP=1 \
+  --env MIRAGE_V41_NVFP4_STAGE_W2=1
+```
+
+Repeat with `cs` and a distinct run name. The wrapper explicitly selects the
+production batched owner, shared split, `NCCL_PROTO=^LL128` and two channels;
+the historical intent used by `prof_launch.py` alone has different defaults.
+Caller `--env` arguments override those settings for controlled experiments.
+Both ranks must exit successfully and emit PASS and a clean close. Full digest
+lines are printed: a single-mode `match=yes` compares the run with itself and
+does **not** establish EP2/colsplit identity. Compare logits, state, checkpoint,
+generated-step/final-state hashes and tokens across both complete logs.
+
+The first run includes activation skew and CUDA lazy loading. Report it
+separately from subsequent in-process repetitions, which reset model state
+but retain runtime/expert-cache state. This checkpoint-heavy synthetic gate
+is not an HTTP TTFT or serving-throughput measurement.
+
+For one-case GPU attribution use `MODES=layer` and append `--nsys` (both ranks).
+Export each `.nsys-rep` with `nsys export --type=sqlite`, then run
+`python3 ab/prefill_profile.py TRACE.sqlite`. The summary separates the entry
+embedding collective from the GPU window after that collective, ending at
+the prompt's first argmax. Kernel/API totals overlap and are not additive wall
+time. `gpu_busy_ms` uses the union of kernel/copy/memset intervals. NCCL kernel
+names alone do not establish the protocol; retain the launch settings/logs.
+
+Results and limitations: `docs/reports/2026-10-12-v41-prefill-profile.md`.
 
 ## Standing rules
 

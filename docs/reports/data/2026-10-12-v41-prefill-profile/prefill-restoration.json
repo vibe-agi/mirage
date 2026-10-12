@@ -1,0 +1,74 @@
+{
+  "observed_at_utc": "2026-10-12T08:43:50.757953+00:00",
+  "generation_id": "afc6979ecf40005895e44d011bf68414658c64dc1aba258269bf623c4faaa5cf",
+  "operator": "llc2-7f43478ed55f-operator.py",
+  "state": "ready",
+  "health": "ok",
+  "backend_failure": null,
+  "supervisor": "active",
+  "paused": false,
+  "max_positions": 1048576,
+  "resident_slot_count": 4,
+  "stats": {
+    "requests": 13,
+    "completed": 13,
+    "failed": 0,
+    "cancelled": 0,
+    "abandoned_in_queue": 0,
+    "prompt_tokens": 65845,
+    "cached_tokens": 0,
+    "prefilled_tokens": 65845,
+    "generated_tokens": 1426,
+    "desyncs": 0,
+    "sampled": 1,
+    "greedy_fallbacks": 0,
+    "sampling_mismatches": 0,
+    "forks": 0,
+    "last_prefill_tokens_per_s": 23.92989393364544,
+    "last_decode_tokens_per_s": 16.061233739445715
+  },
+  "identity_matches": {
+    "ep2": {
+      "identity-a-7f43": true,
+      "identity-b-91c2": true,
+      "short": true
+    },
+    "colsplit": {
+      "identity-a-7f43": true,
+      "identity-b-91c2": true,
+      "short": true
+    }
+  },
+  "identity_cases": {
+    "identity-a-7f43": {
+      "text_sha256": "2d60fe884cd2a2dc6d9ce61b90c4f4ffb2efbcef280cb0a659961c7eb5599c2a",
+      "usage": {
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "input_tokens": 16411,
+        "output_tokens": 128,
+        "service_tier": "standard"
+      }
+    },
+    "identity-b-91c2": {
+      "text_sha256": "253e26e7ae6218c145b9d491d1b7ca7b42923d34404ac1cbebb3929787a8cabb",
+      "usage": {
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "input_tokens": 16411,
+        "output_tokens": 128,
+        "service_tier": "standard"
+      }
+    },
+    "short": {
+      "text_sha256": "04b13d817f7f22267471845941c81d0c2c0773cde30aa71c39e9ee0b50cc79d3",
+      "usage": {
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "input_tokens": 25,
+        "output_tokens": 128,
+        "service_tier": "standard"
+      }
+    }
+  }
+}

@@ -1,0 +1,3 @@
+{"phase": "prepare_runtime_metadata", "rank": 0}
+{"phase": "prepare_runtime_metadata", "rank": 1}
+{"phase": "controller_started", "state": "/home/null/mirage-nvfp4-20261008/first-model-perf-afc6979ecf40", "generation_id": "afc6979ecf40005895e44d011bf68414658c64dc1aba258269bf623c4faaa5cf"}

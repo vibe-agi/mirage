@@ -1,0 +1,289 @@
+{
+  "scope": "synthetic checkpointed 16K gate; first runs separate from in-process repetitions",
+  "groups": {
+    "historical_defaults": {
+      "ep2": {
+        "trials": [
+          {
+            "run": "CXE1",
+            "rank0_ms": [
+              18881.2
+            ],
+            "rank1_ms": [
+              21442.6
+            ],
+            "max_rank_ms": [
+              21442.6
+            ]
+          },
+          {
+            "run": "CXE2",
+            "rank0_ms": [
+              18622.9,
+              16944.5,
+              16954.3
+            ],
+            "rank1_ms": [
+              17645.1,
+              16911.3,
+              16927.2
+            ],
+            "max_rank_ms": [
+              18622.9,
+              16944.5,
+              16954.3
+            ]
+          },
+          {
+            "run": "CXE3",
+            "rank0_ms": [
+              18592.8,
+              16878.4,
+              16900.2,
+              16912.6
+            ],
+            "rank1_ms": [
+              18626.5,
+              16892.0,
+              16898.9,
+              16900.3
+            ],
+            "max_rank_ms": [
+              18626.5,
+              16892.0,
+              16900.2,
+              16912.6
+            ]
+          }
+        ],
+        "warm_max_rank_ms": [
+          16944.5,
+          16954.3,
+          16892.0,
+          16900.2,
+          16912.6
+        ],
+        "warm_median_ms": 16912.6
+      },
+      "colsplit": {
+        "trials": [
+          {
+            "run": "CXC1",
+            "rank0_ms": [
+              19477.4
+            ],
+            "rank1_ms": [
+              17883.3
+            ],
+            "max_rank_ms": [
+              19477.4
+            ]
+          },
+          {
+            "run": "CXC2",
+            "rank0_ms": [
+              18623.3,
+              17241.9,
+              17248.5
+            ],
+            "rank1_ms": [
+              19761.3,
+              17274.5,
+              17281.3
+            ],
+            "max_rank_ms": [
+              19761.3,
+              17274.5,
+              17281.3
+            ]
+          },
+          {
+            "run": "CXC3",
+            "rank0_ms": [
+              18733.8,
+              17285.6,
+              17292.7,
+              17262.3
+            ],
+            "rank1_ms": [
+              19588.1,
+              17252.4,
+              17262.2,
+              17232.3
+            ],
+            "max_rank_ms": [
+              19588.1,
+              17285.6,
+              17292.7,
+              17262.3
+            ]
+          }
+        ],
+        "warm_max_rank_ms": [
+          17274.5,
+          17281.3,
+          17285.6,
+          17292.7,
+          17262.3
+        ],
+        "warm_median_ms": 17281.3
+      },
+      "colsplit_wall_increase_percent": 2.180031455837672
+    },
+    "production_settings": {
+      "ep2": {
+        "trials": [
+          {
+            "run": "CXEP",
+            "rank0_ms": [
+              18566.4,
+              17060.9,
+              17041.7,
+              17085.4
+            ],
+            "rank1_ms": [
+              19508.1,
+              17061.4,
+              17036.5,
+              17085.3
+            ],
+            "max_rank_ms": [
+              19508.1,
+              17061.4,
+              17041.7,
+              17085.4
+            ]
+          }
+        ],
+        "warm_max_rank_ms": [
+          17061.4,
+          17041.7,
+          17085.4
+        ],
+        "warm_median_ms": 17061.4
+      },
+      "colsplit": {
+        "trials": [
+          {
+            "run": "CXCP",
+            "rank0_ms": [
+              18693.0,
+              17435.4,
+              17503.9,
+              17497.9
+            ],
+            "rank1_ms": [
+              21850.0,
+              17433.6,
+              17506.0,
+              17498.3
+            ],
+            "max_rank_ms": [
+              21850.0,
+              17435.4,
+              17506.0,
+              17498.3
+            ]
+          }
+        ],
+        "warm_max_rank_ms": [
+          17435.4,
+          17506.0,
+          17498.3
+        ],
+        "warm_median_ms": 17498.3
+      },
+      "colsplit_wall_increase_percent": 2.5607511693061413
+    },
+    "historical_profile": {
+      "ep2": {
+        "trials": [
+          {
+            "run": "CXEN",
+            "rank0_ms": [
+              18852.5
+            ],
+            "rank1_ms": [
+              18473.0
+            ],
+            "max_rank_ms": [
+              18852.5
+            ]
+          }
+        ],
+        "warm_max_rank_ms": [],
+        "warm_median_ms": null
+      },
+      "colsplit": {
+        "trials": [
+          {
+            "run": "CXCN",
+            "rank0_ms": [
+              18953.5
+            ],
+            "rank1_ms": [
+              23647.0
+            ],
+            "max_rank_ms": [
+              23647.0
+            ]
+          }
+        ],
+        "warm_max_rank_ms": [],
+        "warm_median_ms": null
+      }
+    },
+    "production_profile": {
+      "ep2": {
+        "trials": [
+          {
+            "run": "CXEPN",
+            "rank0_ms": [
+              18990.2
+            ],
+            "rank1_ms": [
+              18703.3
+            ],
+            "max_rank_ms": [
+              18990.2
+            ]
+          }
+        ],
+        "warm_max_rank_ms": [],
+        "warm_median_ms": null
+      },
+      "colsplit": {
+        "trials": [
+          {
+            "run": "CXCPN",
+            "rank0_ms": [
+              19043.7
+            ],
+            "rank1_ms": [
+              20874.2
+            ],
+            "max_rank_ms": [
+              20874.2
+            ]
+          }
+        ],
+        "warm_max_rank_ms": [],
+        "warm_median_ms": null
+      }
+    }
+  },
+  "identity": {
+    "prefix": "0",
+    "length": "16384",
+    "mode": "layer",
+    "end": "16383",
+    "checkpoints": "5461,8192,10922,16383",
+    "logits": "a0c0b3f38aad4b53",
+    "state": "56c79a3a0be7a5fd",
+    "ckpt": "3fed097c9bcca8fd",
+    "steps": "7bd807250f99a195",
+    "final_state": "da3b8a6131709849",
+    "tokens": "223"
+  },
+  "identical_gate_records": 56
+}

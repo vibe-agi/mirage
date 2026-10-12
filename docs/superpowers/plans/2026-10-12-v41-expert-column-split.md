@@ -1,6 +1,10 @@
 # V4.1 routed-expert column split (TP2, bit-exact)
 
-Status: design, 2026-10-12. Branch `claude/v41-colsplit`.
+Status: implemented and deployed as `7f43478`; same-build EP2/colsplit prefill
+profiling completed on both Sparks with `ca84312`, 2026-10-12. The design below
+records the original contract. See the
+[deployment results](../../reports/2026-10-11-v41-performance-headroom.md) and
+[prefill attribution](../../reports/2026-10-12-v41-prefill-profile.md).
 
 ## Goal
 
