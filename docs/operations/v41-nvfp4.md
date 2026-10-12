@@ -903,3 +903,5 @@ Production since 2026-10-12: colsplit2 (TP2 routed-expert column split).
 - Rollback: pause the supervisor, stop the generation, `llc2-76c5cbd13bf2-operator.py start` (EP2 stages untouched),
   and point `supervisor/config.json` back at it.
 - Before any start that follows large copies or builds, run `bash /data/mirage/dropcache.sh` on both hosts.
+- The deployed colsplit2 stages' activation, memory-budget and profile documents were re-derived in place with the
+  8 GiB host reserve. Their `publication.json` / `destination-completion.json` receipts predate those documents.

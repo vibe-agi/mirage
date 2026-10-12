@@ -377,3 +377,8 @@ Operational findings (fixed or documented):
   - The guard now uses a 20 s grace and a 5 s query (`7f43478`).
   - Drop the cache (`/data/mirage/dropcache.sh`) before starts that follow big copies.
 - **Host reserve.** The colsplit2 recipe at first profiled without production's 8 GiB host reserve, so the arena grew ~8.6 GB and the guard stopped on `mem_available`. The recipe now passes `--host-reserve-gib` (default 8, `b0dca40`).
+
+Further checks on the deployed colsplit2:
+- **Prefill identity with real weights.** The `--generate` A/B feeds the prompt one token per step, so it never runs the batched V6 prefill. Greedy HTTP outputs were therefore compared directly: two fixed 16,411-token prompts (fresh prefills, `cache_read_input_tokens` 0, 128 output tokens each) and one short prompt are text-identical between EP2 and colsplit2.
+- **Unattended recovery under the failure condition.** With the page cache filled to 112-114 GB on both hosts (an EP2 pack read through the cache after a stop), the supervisor restarted `llc2-7f43478ed55f-operator.py` unattended. It was healthy after 100 s; before the telemetry change, every start with 15-31 GB of cache failed.
+- **Profiles rewritten in place.** The deployed stages' `activation.json`, `memory-budget.json` and `nvfp4-profile.json` were re-derived in place with the 8 GiB host reserve, through `prepare_nvfp4_profile` and both stage validators. The stages' `publication.json` (Head) and `destination-completion.json` (Worker) predate those three documents. The committed recipe now produces the same documents directly.
