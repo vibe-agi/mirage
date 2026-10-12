@@ -457,7 +457,10 @@ void gate_case(const Blocks& blocks, const Shared& shared, const Config& config,
     if (out->partial != cudaSuccess) continue;
     expect(same_y(out->y, ref.y, config.rows, [](int) { return true; }), label(config, "colsplit y == y0 + y1"));
     expect(out->branch == ref.branch, label(config, "colsplit finish == EP2 finish"));
-    expect(out->waves == (total + per_wave - 1) / per_wave, label(config, "colsplit wave count"));
+    expect(out->waves == (total + per_wave - 1) / per_wave,
+           label(config, ("colsplit wave count (actual " + std::to_string(out->waves) + ", expected " +
+                          std::to_string((total + per_wave - 1) / per_wave) + ", pairs " + std::to_string(total) +
+                          " per wave " + std::to_string(per_wave) + ")").c_str()));
   }
   expect(r0.y.size() == r1.y.size() && std::memcmp(r0.y.data(), r1.y.data(), r0.y.size() * 4) == 0,
          label(config, "both ranks' gathered y"));
