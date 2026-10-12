@@ -125,7 +125,7 @@ def _derive(ep2_pair, tmp_path, name='colsplit-pair'):
     output = tmp_path / name
     receipt = colsplit.derive_colsplit_pair(stages[0], stages[1], output, source_verification=verification,
                                             mem_total_bytes={0: MEM_TOTAL, 1: MEM_TOTAL}, workers=2,
-                                            direct_io=False, log=lambda message: None)
+                                            direct_io=False, reserve_bytes=0, log=lambda message: None)
     return output, receipt
 
 
@@ -194,12 +194,12 @@ def test_interrupted_pair_resumes_from_its_work_directory(ep2_pair, tmp_path, mo
     with pytest.raises(RuntimeError, match='simulated'):
         colsplit.derive_colsplit_pair(stages[0], stages[1], output, source_verification=verification,
                                       mem_total_bytes={0: MEM_TOTAL, 1: MEM_TOTAL}, workers=1,
-                                      direct_io=False, log=lambda message: None)
+                                      direct_io=False, reserve_bytes=0, log=lambda message: None)
     assert not output.exists() and (tmp_path / '.resumed.colsplit-work').is_dir()
     monkeypatch.setattr(cs, 'derive_blocks', original)
     colsplit.derive_colsplit_pair(stages[0], stages[1], output, source_verification=verification,
                                   mem_total_bytes={0: MEM_TOTAL, 1: MEM_TOTAL}, workers=1,
-                                  direct_io=False, log=lambda message: None)
+                                  direct_io=False, reserve_bytes=0, log=lambda message: None)
     for rank in (0, 1):
         for name in (f'model/experts/rank{rank}/index.json', f'model/experts/rank{rank}/experts.pack',
                      'model/plan.json', 'kernel-layout.json', colsplit.INVENTORY):
@@ -209,7 +209,7 @@ def test_interrupted_pair_resumes_from_its_work_directory(ep2_pair, tmp_path, mo
 def test_inputs_must_be_a_matching_ep2_pair(ep2_pair, tmp_path):
     stages, _, verification = ep2_pair
     kwargs = dict(source_verification=verification, mem_total_bytes={0: MEM_TOTAL, 1: MEM_TOTAL},
-                  direct_io=False, log=lambda message: None)
+                  direct_io=False, reserve_bytes=0, log=lambda message: None)
     with pytest.raises(MirageError):
         colsplit.derive_colsplit_pair(stages[1], stages[0], tmp_path / 'swapped', **kwargs)
     (stages[1] / 'overlay-manifest.json').write_text('{"kind": "another"}\n')
@@ -279,3 +279,17 @@ def test_worker_finalization_and_release_inputs(ep2_pair, tmp_path):
     assert [p['build_id'] for p in config['packages']] == [receipt['ranks'][str(r)]['build_id'] for r in (0, 1)]
     assert config['common']['layout']['sha256'] == colsplit._sha(output / 'rank0/kernel-layout.json')
     assert config['common']['source'] == 'kept' and config['target_inputs'] is None
+
+
+@pytest.mark.parametrize('direct', (True, False))
+@pytest.mark.parametrize('size', (0, 1, 4095, 4096, 4097, (64 << 20) + 12345))
+def test_stream_copy_is_byte_exact_for_unaligned_tails(tmp_path, size, direct):
+    import random
+    source_path = tmp_path / 'source.bin'
+    payload = random.Random(size).randbytes(size)
+    source_path.write_bytes(payload)
+    colsplit._copy_new(source_path, tmp_path / 'copy/out.bin', size=size, direct=direct)
+    assert (tmp_path / 'copy/out.bin').read_bytes() == payload
+    assert not (tmp_path / 'copy/.out.bin.partial').exists()
+    with pytest.raises(MirageError, match='size differs'):
+        colsplit._copy_new(source_path, tmp_path / 'other.bin', size=size + 1, direct=direct)

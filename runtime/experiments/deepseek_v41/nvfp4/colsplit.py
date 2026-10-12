@@ -27,10 +27,12 @@ import ctypes
 import errno
 import hashlib
 import json
+import mmap
 import os
 import shutil
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from mirage.adapters import deepseek_v41_nvfp4_colsplit as cs
@@ -104,18 +106,54 @@ def _descriptor(path: Path) -> dict:
     return {'path': str(path), 'bytes': path.stat().st_size, 'sha256': _sha(path)}
 
 
-def _copy_new(source: Path, destination: Path, *, size: int) -> None:
+def _open(path: Path, flags: int, direct: bool) -> tuple[int, bool]:
+    flags |= getattr(os, 'O_CLOEXEC', 0)
+    if direct and hasattr(os, 'O_DIRECT'):
+        try:
+            return os.open(path, flags | os.O_DIRECT, 0o644), True
+        except OSError:
+            pass
+    return os.open(path, flags, 0o644), False
+
+
+def _stream_copy(source: Path, destination: Path, size: int, *, direct: bool, chunk: int = 64 << 20) -> None:
+    """Sequential copy that bypasses the page cache when the file systems
+    allow it (O_DIRECT; tails are written aligned and truncated), so hundreds
+    of GB of copies leave no dirty cache next to a serving process."""
+    fd_in, _ = _open(source, os.O_RDONLY, direct)
+    try:
+        fd_out, _ = _open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, direct)
+        buffer = mmap.mmap(-1, chunk)
+        try:
+            offset = 0
+            while offset < size:
+                want = min(chunk, size - offset)
+                aligned = (want + 4095) // 4096 * 4096
+                with memoryview(buffer)[:aligned] as view:
+                    got = os.preadv(fd_in, [view], offset)
+                    _require(got == want, f'short read of {source}')
+                    _require(os.pwritev(fd_out, [view], offset) == aligned, f'short write of {destination}')
+                offset += want
+            os.ftruncate(fd_out, size)
+            os.fsync(fd_out)
+        finally:
+            buffer.close()
+            os.close(fd_out)
+    finally:
+        os.close(fd_in)
+
+
+def _copy_new(source: Path, destination: Path, *, size: int, direct: bool = True) -> None:
     """Independent regular-file copy (never a hard link: that changes the
     source inode's ctime and invalidates its binding).  An existing complete
     destination of the same size is kept (resume); binding hashes it later."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file() and destination.stat().st_size == size:
         return
+    _require(Path(source).stat().st_size == size, f'copy source size differs: {source}')
     temporary = destination.with_name(f'.{destination.name}.partial')
     temporary.unlink(missing_ok=True)
-    shutil.copyfile(source, temporary)
-    with temporary.open('rb') as stream:
-        os.fsync(stream.fileno())
+    _stream_copy(Path(source), temporary, size, direct=direct)
     _require(temporary.stat().st_size == size, f'copy size differs: {source}')
     temporary.replace(destination)
 
@@ -205,7 +243,7 @@ def _model_inventory(model: Path) -> dict:
 
 
 def _assemble_rank(item: dict, work: Path, final: Path, plan: dict, expert: dict, split,
-                   source_verification: Path, peer: dict) -> dict:
+                   source_verification: Path, peer: dict, *, direct: bool = True) -> dict:
     rank = item['rank']
     base = item['stage']
     model = work / 'model'
@@ -217,7 +255,7 @@ def _assemble_rank(item: dict, work: Path, final: Path, plan: dict, expert: dict
     resident = copy.deepcopy(item['documents']['model/resident/index.json'])
     resident.update(identity=identity, plan_sha256=plan_sha)
     _copy_new(base / 'model/resident' / resident['pack_relative_path'],
-              model / 'resident' / resident['pack_relative_path'], size=resident['pack_bytes'])
+              model / 'resident' / resident['pack_relative_path'], size=resident['pack_bytes'], direct=direct)
     resident_sha = _put(model / 'resident/index.json', resident)
     root = copy.deepcopy(item['root'])
     mounts = [{'target': f'model/experts/rank{rank}/experts.pack',
@@ -225,7 +263,7 @@ def _assemble_rank(item: dict, work: Path, final: Path, plan: dict, expert: dict
                'bytes': expert['pack_bytes'], 'sha256': expert['pack_sha256']}]
     for artifact in root.get('artifacts', []):
         relative = artifact['relative_path']
-        _copy_new(base / 'model' / relative, model / relative, size=artifact['bytes'])
+        _copy_new(base / 'model' / relative, model / relative, size=artifact['bytes'], direct=direct)
         if artifact['role'] == 'random-access-store':
             mounts.append({'target': f'model/{relative}', 'source': str(final / 'model' / relative),
                            'bytes': artifact['bytes'], 'sha256': artifact['sha256']})
@@ -292,7 +330,7 @@ def _bind_and_profile(work: Path, rank: int, split, *, resident_states: int, mem
 
 def derive_colsplit_pair(rank0: Path, rank1: Path, output: Path, *, source_verification: Path,
                          mem_total_bytes: dict[int, int], resident_states: int = 4, workers: int = 8,
-                         direct_io: bool = True, log=None) -> dict:
+                         direct_io: bool = True, reserve_bytes: int = 16 * 1024**3, log=None) -> dict:
     """Publish ``output``/rank0 and /rank1, both bound and profiled for the
     given per-rank MemTotal, with an atomic no-replace rename of a resumable
     work directory (a rerun after a crash continues the Expert derivation at
@@ -323,7 +361,8 @@ def derive_colsplit_pair(rank0: Path, rank1: Path, output: Path, *, source_verif
             base[rank]['documents']['model/resident/index.json']['pack_bytes'] +
             sum(a['bytes'] for a in base[rank]['root'].get('artifacts', [])) for rank in (0, 1))
         free = shutil.disk_usage(output.parent).free
-        _require(free > required + 16 * 1024**3, f'needs {required} bytes plus 16 GiB free; {free} available')
+        _require(free > required + reserve_bytes,
+                 f'needs {required} bytes plus a {reserve_bytes}-byte reserve free; {free} available')
         work.mkdir(parents=True)
         _put(work / 'work-intent.json', intent)
     stages = {rank: work / f'rank{rank}' for rank in (0, 1)}
@@ -351,16 +390,22 @@ def derive_colsplit_pair(rank0: Path, rank1: Path, output: Path, *, source_verif
         experts = cs.derive_colsplit_packages(
             {rank: (base[rank]['expert'], base[rank]['pack']) for rank in (0, 1)}, roots,
             layout_sha256=split.layout_sha256, workers=workers, direct_io=direct_io, progress=progress)
-    for rank in (0, 1):
+    def assemble(rank):
         _assemble_rank(base[rank], stages[rank], finals[rank], plans[rank], experts[rank], split,
-                       source_verification, base[1 - rank])
+                       source_verification, base[1 - rank], direct=direct_io)
         log(f'rank {rank} assembled ({time.monotonic() - started:.0f} s)')
-    profiles = {}
-    for rank in (0, 1):
-        profiles[rank] = _bind_and_profile(stages[rank], rank, split, resident_states=resident_states,
-                                           mem_total_bytes=mem_total_bytes[rank])
+
+    def bind(rank):
+        # Binding hashes every payload byte; hashlib releases the GIL, so
+        # both ranks hash concurrently.
+        profile = _bind_and_profile(stages[rank], rank, split, resident_states=resident_states,
+                                    mem_total_bytes=mem_total_bytes[rank])
         _put(stages[rank] / INVENTORY, _model_inventory(stages[rank] / 'model'))
         log(f'rank {rank} bound and profiled ({time.monotonic() - started:.0f} s)')
+        return profile
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(assemble, (0, 1)))
+        profiles = dict(zip((0, 1), pool.map(bind, (0, 1))))
     receipt = {'schema_version': 1, 'kind': PAIR_KIND, 'transform': COLSPLIT_TRANSFORM,
                'resident_states': resident_states, 'positions': [prepare.POSITIONS] * resident_states,
                'layout': {'base_layout_sha256': base[0]['layout'].layout_sha256,
@@ -377,9 +422,11 @@ def derive_colsplit_pair(rank0: Path, rank1: Path, output: Path, *, source_verif
                    'inventory_sha256': _sha(stages[rank] / INVENTORY)} for rank in (0, 1)},
                'model_executed': False}
     _put(work / 'publication.json', receipt)
-    (work / 'work-intent.json').unlink()
-    layout_path.unlink()
     _rename_noreplace(work, output)
+    # Work-only files go after publication: a crash before the rename still
+    # finds its owned work directory.
+    for name in ('work-intent.json', layout_path.name):
+        (output / name).unlink(missing_ok=True)
     log(f'published {output} ({time.monotonic() - started:.0f} s)')
     return receipt
 
@@ -482,6 +529,7 @@ def main() -> None:
     derive.add_argument('--resident-states', type=int, default=4, choices=range(1, 9))
     derive.add_argument('--workers', type=int, default=8)
     derive.add_argument('--buffered-io', action='store_true')
+    derive.add_argument('--reserve-gib', type=int, default=16, help='free disk to keep beyond the outputs')
     derive.add_argument('--output', type=Path, required=True)
     check = commands.add_parser('verify')
     check.add_argument('--pair', type=Path, required=True)
@@ -515,7 +563,8 @@ def main() -> None:
             result = derive_colsplit_pair(
                 args.rank0, args.rank1, args.output, source_verification=args.source_verification,
                 mem_total_bytes={0: args.rank0_mem_total_bytes, 1: args.rank1_mem_total_bytes},
-                resident_states=args.resident_states, workers=args.workers, direct_io=not args.buffered_io)
+                resident_states=args.resident_states, workers=args.workers, direct_io=not args.buffered_io,
+                reserve_bytes=args.reserve_gib * 1024**3)
         elif args.command == 'verify':
             receipt = _pair_receipt(args.pair)
             stage = args.stage or args.pair / f'rank{args.rank}'
