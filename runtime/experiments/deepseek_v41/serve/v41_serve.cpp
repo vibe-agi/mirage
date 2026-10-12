@@ -1,10 +1,12 @@
 // DeepSeek-V4.1 TP2/EP2 decode server (docs/plans/deepseek-v41-agent-design.md
 // D1, 3.1, 3.5 P1). One process per rank activates that rank's Package (its
-// column/row halves and the 192 routed Experts per layer it owns) through the
-// generic ModelRuntime. The V4.1 Plugin issues the official collectives
-// through ActivationInput hooks; the EP store below runs the owned routes and
-// reduces the routed FP32 partials. Both ranks compute identical routes, so no
-// route exchange exists.
+// column/row halves and the 192 routed Experts per layer it owns, or with a
+// column-split package its column half of all 384, docs/superpowers/plans/
+// 2026-10-12-v41-expert-column-split.md) through the generic ModelRuntime.
+// The V4.1 Plugin issues the official collectives through ActivationInput
+// hooks; the EP store below runs the owned routes and reduces (EP2) or
+// gathers (column split) the routed FP32 partials. Both ranks compute
+// identical routes, so no route exchange exists.
 //
 //   mirage_deepseek_v41_serve ACTIVATION --generate N OUTPUT_DIR TOKEN... TOPOLOGY
 //   mirage_deepseek_v41_serve ACTIVATION --serve-session TOPOLOGY
@@ -75,6 +77,7 @@
 #include "v4_session_state.hpp"
 #include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
 #include "../dual_node/expert_binding.hpp"
 
@@ -620,10 +623,18 @@ constexpr mirage::TensorViewDescriptor expert_views[]{
      {160, 1, 0, 0}},
 };
 
-// This rank's routed Experts: of every Router top-6 it acquires and runs only
-// the ids it owns ([192 rank, 192 rank + 192), filtered before any read), in
-// ascending id into an FP32 partial that starts at +0 (the official MoE
-// order), then the FP32 all-reduce of both owners (y0 + y1, commutative).
+// This rank's routed Experts, in one of two modes chosen by the pool's kernel:
+// - EP2 (deepseek_v41.nvfp4_routed_expert.v1 / fp4): of every Router top-6 it
+//   acquires and runs only the ids it owns ([192 rank, 192 rank + 192),
+//   filtered before any read), in ascending id into an FP32 partial that
+//   starts at +0 (the official MoE order), then the FP32 all-reduce of both
+//   owners (y0 + y1, commutative).
+// - Column split (colsplit2, nvfp4_colsplit.hpp): the package holds this
+//   rank's column half of all 384 Experts, so the rank acquires and runs every
+//   route and the Plugin writes this rank's 2560 columns of
+//   __fadd_rn(A, B) (A over ids < 192 and B over the rest, each in that same
+//   order: exactly today's y0 + y1); an in-place FP32 all-gather of the two
+//   halves replaces the all-reduce.
 class OwnerStore final : public model::ExpertStorePort {
  public:
   // Host scratch of the store (the Rule-H budget's expert_store_scratch term).
@@ -635,22 +646,31 @@ class OwnerStore final : public model::ExpertStorePort {
         activation_(std::move(activation)), lookahead_(lookahead_config()),
         rank_(activation_->tensor_parallel_rank),
         begin_(rank_ * native::ep2_experts_per_rank) {
+    const auto contract = local_.contract();
+    nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
+    colsplit_ = contract.kernel_id == native::colsplit::kernel_id;
     require(plan.max_sessions == 1 && activation_->tensor_parallel_world == 2 &&
-                activation_->all_reduce_fp32 != nullptr,
+                activation_->tensor_parallel_rank < 2 &&
+                (colsplit_ ? activation_->all_gather_fp32 != nullptr
+                           : activation_->all_reduce_fp32 != nullptr),
             "V4.1 EP store requires one session and a TP2 activation");
+    if (colsplit_) begin_ = 0;
     for (const auto& domain : plan.routed_domains)
       require(domain.expert_id_start == 0 && domain.expert_count == 384 &&
                   domain.top_k == top_k &&
-                  (domain.owned_expert_count == domain.expert_count ||
-                   (domain.owned_expert_start == begin_ &&
-                    domain.owned_expert_count == native::ep2_experts_per_rank)),
+                  (colsplit_ ? domain.owned_expert_start == 0 &&
+                                   domain.owned_expert_count == domain.expert_count
+                             : (domain.owned_expert_count == domain.expert_count ||
+                                (domain.owned_expert_start == begin_ &&
+                                 domain.owned_expert_count == native::ep2_experts_per_rank))),
               "V4.1 routed domain ownership is not this rank's");
-    const auto contract = local_.contract();
-    nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
-    require((nvfp4_ || contract.kernel_id == "deepseek_v41.fp4_routed_expert.v1") &&
+    require((nvfp4_ || colsplit_ || contract.kernel_id == "deepseek_v41.fp4_routed_expert.v1") &&
                 contract.target_sm == "sm_121" &&
-                (nvfp4_ ? contract.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && contract.block_bytes == 19'910'656 && contract.workspace_bytes_per_token == 11'149'568
-                        : contract.quantization_id == "fp4-e2m1-ue8m0-group32-v1" && contract.block_bytes == 18'800'640 && contract.workspace_bytes_per_token == 52'480) &&
+                (colsplit_ ? contract.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" &&
+                                 contract.block_bytes == native::colsplit::slot_bytes &&
+                                 contract.workspace_bytes_per_token == 11'149'568
+                 : nvfp4_ ? contract.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && contract.block_bytes == 19'910'656 && contract.workspace_bytes_per_token == 11'149'568
+                          : contract.quantization_id == "fp4-e2m1-ue8m0-group32-v1" && contract.block_bytes == 18'800'640 && contract.workspace_bytes_per_token == 52'480) &&
                 contract.block_alignment == 4096 && contract.supports_routed_launch,
             "V4.1 routed Expert contract differs");
     const std::string kernel(contract.kernel_id), sm(contract.target_sm),
@@ -661,11 +681,12 @@ class OwnerStore final : public model::ExpertStorePort {
         contract.block_alignment, contract.workspace_max_tokens};
     auto package = legacy_package;
     if (nvfp4_) package = mirage::experiments::deepseek_v41::dual_node::nvfp4_package_descriptor({contract.block_bytes, contract.workspace_bytes_per_token, contract.block_alignment, contract.workspace_max_tokens, {0,6'635'528,13'271'056}, {5'898'240,5'898'240,5'898'240}, {737'280,737'280,737'280}});
+    if (colsplit_) package = native::nvfp4_colsplit_package_descriptor(contract.workspace_max_tokens);
     const char* reason{};
-    const auto& plugin = nvfp4_ ? native::nvfp4_routed_plugin() : native::routed_plugin();
-    instance_.reset(plugin.create(activation_.get(), &package, &reason));
+    instance_.reset(plugin().create(activation_.get(), &package, &reason));
     require(instance_ != nullptr,
             reason == nullptr ? "V4.1 EP Plugin activation failed" : reason);
+    if (colsplit_) collective_timing_.label = "routed_fp32_allgather";
     keys_.reserve(bindings_.size());
     spec_keys_.reserve(12);
     if (lookahead_.on && lookahead_.cap != 0 && lookahead_.async) {
@@ -674,8 +695,7 @@ class OwnerStore final : public model::ExpertStorePort {
   }
   ~OwnerStore() override {
     stop_speculator();
-    if (auto* value = instance_.release())
-      (nvfp4_ ? native::nvfp4_routed_plugin() : native::routed_plugin()).destroy(value);
+    if (auto* value = instance_.release()) plugin().destroy(value);
   }
 
   // MIRAGE_V41_LOOKAHEAD=0|1 (unset: 0; the resident Plugin reads the same
@@ -728,20 +748,21 @@ class OwnerStore final : public model::ExpertStorePort {
                             const mirage::RoutedDomainDescriptorV1& domain) const override {
     local_.validate_routed_node(node, domain);
     const char* reason{};
-    const auto& selected_plugin = nvfp4_ ? native::nvfp4_routed_plugin() : native::routed_plugin();
-    require(selected_plugin.validate_node(instance_.get(), &node, &domain, &reason),
+    require(plugin().validate_node(instance_.get(), &node, &domain, &reason),
             reason == nullptr ? "V4.1 EP routed node rejected" : reason);
   }
 
   // MIRAGE_V41_COLLECTIVE_TIMING=1: GPU time of each decode routed FP32
-  // all-reduce, including any wait for the peer rank, read one layer later
-  // (the runtime drains the stream before the next routed node), so no extra
-  // synchronization is added. Prints the mean every 2560 samples.
+  // collective (the EP2 all-reduce or the column-split all-gather), including
+  // any wait for the peer rank, read one layer later (the runtime drains the
+  // stream before the next routed node), so no extra synchronization is
+  // added. Prints the mean every 2560 samples.
   struct CollectiveTiming {
     bool on{[] {
       const char* value = std::getenv("MIRAGE_V41_COLLECTIVE_TIMING");
       return value != nullptr && std::string_view(value) == "1";
     }()};
+    const char* label{"routed_fp32_allreduce"};
     CUevent begin{}, end{};
     bool pending{};
     double total_ms{}, host_ms{}, call_ms{};
@@ -762,7 +783,7 @@ class OwnerStore final : public model::ExpertStorePort {
         if (cuEventElapsedTime(&ms, begin, end) == CUDA_SUCCESS) {
           total_ms += ms;
           if (++samples % 2560 == 0)
-            std::cerr << "[v41-collective-timing] routed_fp32_allreduce samples=" << samples
+            std::cerr << "[v41-collective-timing] " << label << " samples=" << samples
                       << " mean_ms=" << total_ms / static_cast<double>(samples)
                       << " host_dispatch_to_call_ms=" << host_ms / static_cast<double>(host_samples)
                       << " host_call_ms=" << call_ms / static_cast<double>(host_samples) << '\n';
@@ -821,21 +842,46 @@ class OwnerStore final : public model::ExpertStorePort {
         ++count;
       }
     }
-    const native::RoutedOwnerSubsetLaunch owner{
-        launch.descriptor, request.domain,     bindings_.data(), ordinals_.data(),
-        ids_.data(),       count,              launch.tokens,    rank_,
-        launch.inputs[0],  launch.inputs[2],   launch.outputs[0], launch.workspace,
-        request.workspace_bytes, launch.stream};
-    const auto status = nvfp4_ ? native::launch_nvfp4_owner_subset(instance_.get(), owner)
-                               : native::launch_routed_owner_subset(instance_.get(), owner);
-    require(status == mirage::KernelStatusV1::success,
-            "V4.1 EP owner-subset launch failed");
-    collective_timing_.before(launch.stream);
-    require(activation_->all_reduce_fp32(activation_->tensor_parallel_opaque, launch.outputs[0],
-                                         launch.outputs[0], launch.tokens * hidden,
-                                         launch.stream),
-            "V4.1 routed FP32 all-reduce failed");
-    collective_timing_.after(launch.stream, launch.tokens);
+    if (colsplit_) {
+      // owns() admits every id: every route is bound, in route order.
+      require(count == request.route_ids.size(), "V4.1 column-split route binding differs");
+      const native::RoutedColsplitLaunch split{
+          launch.descriptor, request.domain,   bindings_.data(), ordinals_.data(),
+          count,             launch.tokens,    launch.inputs[0], launch.inputs[2],
+          launch.outputs[0], launch.workspace, request.workspace_bytes, launch.stream};
+      require(native::launch_nvfp4_colsplit(instance_.get(), split) ==
+                  mirage::KernelStatusV1::success,
+              "V4.1 column-split launch failed");
+      collective_timing_.before(launch.stream);
+      // This rank's 2560 columns of each token row sit at row + 2560 rank:
+      // NCCL's in-place all-gather layout (send = recv + rank * count). One
+      // gather per row, in token order on the session stream on both ranks.
+      constexpr std::size_t half = native::colsplit::down_rows;
+      auto* partial = static_cast<float*>(launch.outputs[0]);
+      for (std::size_t token = 0; token < launch.tokens; ++token) {
+        float* row = partial + token * hidden;
+        require(activation_->all_gather_fp32(activation_->tensor_parallel_opaque,
+                                             row + rank_ * half, row, half, launch.stream),
+                "V4.1 routed FP32 all-gather failed");
+      }
+      collective_timing_.after(launch.stream, launch.tokens);
+    } else {
+      const native::RoutedOwnerSubsetLaunch owner{
+          launch.descriptor, request.domain,     bindings_.data(), ordinals_.data(),
+          ids_.data(),       count,              launch.tokens,    rank_,
+          launch.inputs[0],  launch.inputs[2],   launch.outputs[0], launch.workspace,
+          request.workspace_bytes, launch.stream};
+      const auto status = nvfp4_ ? native::launch_nvfp4_owner_subset(instance_.get(), owner)
+                                 : native::launch_routed_owner_subset(instance_.get(), owner);
+      require(status == mirage::KernelStatusV1::success,
+              "V4.1 EP owner-subset launch failed");
+      collective_timing_.before(launch.stream);
+      require(activation_->all_reduce_fp32(activation_->tensor_parallel_opaque, launch.outputs[0],
+                                           launch.outputs[0], launch.tokens * hidden,
+                                           launch.stream),
+              "V4.1 routed FP32 all-reduce failed");
+      collective_timing_.after(launch.stream, launch.tokens);
+    }
     ++dispatches_;
     routes_ += count;
     // Decode only, with this layer's experts already enqueued (the GPU is busy):
@@ -862,7 +908,9 @@ class OwnerStore final : public model::ExpertStorePort {
     if (log_) log_->complete_step();
     // The owner's sticky nonfinite flag replaces its per-layer synchronization:
     // reject the step before ModelRuntime commits it (runtime_ports contract).
-    require(!nvfp4_ || !native::nvfp4_owner_nonfinite(instance_.get()),
+    // Column split: the flag covers A and B of this rank's columns, so the two
+    // ranks together check exactly what both EP2 owners checked.
+    require(!(nvfp4_ || colsplit_) || !native::nvfp4_owner_nonfinite(instance_.get()),
             "V4.1 NVFP4 owner produced a nonfinite routed partial");
   }
   // Rank 0's opt-in route log (outlives the runtime; null when off).
@@ -872,8 +920,15 @@ class OwnerStore final : public model::ExpertStorePort {
   [[nodiscard]] std::uint64_t routes() const noexcept { return routes_; }
 
  private:
+  // EP2: this rank's 192 ids; column split: every id (the package holds this
+  // rank's column half of all 384 Experts).
   [[nodiscard]] bool owns(std::uint32_t expert) const noexcept {
-    return expert >= begin_ && expert - begin_ < native::ep2_experts_per_rank;
+    return colsplit_ || (expert >= begin_ && expert - begin_ < native::ep2_experts_per_rank);
+  }
+  [[nodiscard]] const mirage::RoutedExpertKernelPluginV1& plugin() const noexcept {
+    return colsplit_ ? native::nvfp4_colsplit_routed_plugin()
+           : nvfp4_  ? native::nvfp4_routed_plugin()
+                     : native::routed_plugin();
   }
 
   struct SpecRequest {
@@ -981,7 +1036,7 @@ class OwnerStore final : public model::ExpertStorePort {
   bool stop_{false};
   std::thread speculator_;
   std::uint32_t rank_{}, begin_{};
-  bool nvfp4_{};
+  bool nvfp4_{}, colsplit_{};
   std::unique_ptr<void, mirage::DestroyRoutedKernelV1> instance_{nullptr,
     noop_destroy};
   std::array<mirage::RoutedExpertBindingV1, 16 * top_k> bindings_{};
@@ -1057,6 +1112,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   result->registry.register_resident_plugin(native::resident_plugin(), result->activation);
   result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
   result->registry.register_routed_expert_plugin(native::nvfp4_routed_plugin(), result->activation);
+  result->registry.register_routed_expert_plugin(native::nvfp4_colsplit_routed_plugin(), result->activation);
   const auto facts = package_facts(manifest);
   if (target_manifest) {
     const auto& target = *target_manifest;
