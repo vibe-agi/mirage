@@ -1978,9 +1978,12 @@ void test_colsplit_m1() {
                                                              [](float value) { return value != 0.f; }));
           if (kind == zero_x) assert(std::all_of(expected.begin(), expected.end(),
                                                  [](float value) { return value == 0.f; }));
-          // A bad hidden group or route weight NaNs every column, as today.
+          // A bad hidden group or route weight (set in token 0's inputs only)
+          // NaNs every column of that token, as today; token 1 stays finite.
           if (kind == nan_x || kind == inf_x || kind == nan_weight)
-            assert(std::all_of(expected.begin(), expected.end(), [](float value) { return std::isnan(value); }));
+            assert(token == 0 ? std::all_of(expected.begin(), expected.end(),
+                                            [](float value) { return std::isnan(value); })
+                              : finite);
         }
   }
   // One activation column overflows inside one rank's W1 half (that row's
