@@ -349,13 +349,14 @@ struct ColsplitRun {
       expect(count == static_cast<std::size_t>(config.rows) * kHidden, "colsplit y extent");
       out.y.resize(count);
       check(cudaMemcpy(out.y.data(), y, count * 4, cudaMemcpyDeviceToHost), "colsplit y");
+      // The layer's wave count, before finish() resets the layer.
+      MirageV41PrefillFfnDebug debug{};
+      check(mirage_v41_prefill_ffn_debug(ffn, &debug), "debug");
+      out.waves = debug.waves;
       check(mirage_v41_prefill_ffn_finish(ffn, nullptr, branch.data, stream), "colsplit finish");
       check(cudaStreamSynchronize(stream), "colsplit finish sync");
       out.branch.resize(static_cast<std::size_t>(config.rows) * kHidden);
       check(cudaMemcpy(out.branch.data(), branch.data, out.branch.size() * 2, cudaMemcpyDeviceToHost), "branch");
-      MirageV41PrefillFfnDebug debug{};
-      check(mirage_v41_prefill_ffn_debug(ffn, &debug), "debug");
-      out.waves = debug.waves;
     }
     check(cudaDeviceSynchronize(), "colsplit drain");
     mirage_v41_prefill_ffn_destroy(ffn);
