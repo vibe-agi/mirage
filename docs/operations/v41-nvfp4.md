@@ -905,3 +905,6 @@ Production since 2026-10-12: colsplit2 (TP2 routed-expert column split).
 - Before any start that follows large copies or builds, run `bash /data/mirage/dropcache.sh` on both hosts.
 - The deployed colsplit2 stages' activation, memory-budget and profile documents were re-derived in place with the
   8 GiB host reserve. Their `publication.json` / `destination-completion.json` receipts predate those documents.
+- Production runbook and the exact host tools (build, gates, token A/B, operator generation, benchmarks, cleanup,
+  rollback): `runtime/experiments/deepseek_v41/nvfp4/ops/README.md`. The deployed source is tagged
+  `v41-prod-20261012-colsplit2` (`7f43478`).
