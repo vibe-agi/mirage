@@ -91,7 +91,9 @@ add_test(NAME mirage_deepseek_v41_joint_gate_compare_test COMMAND mirage_deepsee
 add_library(mirage_deepseek_v41_target_manifest STATIC target_manifest.cpp)
 target_compile_features(mirage_deepseek_v41_target_manifest PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_target_manifest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+  # The column-split identity (header-only constants).
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include)
 target_link_libraries(mirage_deepseek_v41_target_manifest PUBLIC nlohmann_json::nlohmann_json mirage_sha256)
 target_compile_options(mirage_deepseek_v41_target_manifest PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(mirage_deepseek_v41_target_manifest_test tests/target_manifest_test.cpp)

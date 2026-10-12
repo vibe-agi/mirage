@@ -1,6 +1,7 @@
 #include "target_manifest.hpp"
 #include "strict_json.hpp"
 #include "sha256.hpp"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include <regex>
 #include <set>
 
@@ -74,7 +75,17 @@ TargetManifestV1 read_target_manifest(const fs::path& path) {
             safe_name(result.model_id) && safe_name(result.served_model) &&
             std::regex_match(result.source_revision, std::regex("[0-9a-f]{40}")), "target composition identity differs");
   }
-  require((schema == 3 || (result.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" && result.served_model == "deepseek-v4.1-flash")) && result.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && result.target_sm == "sm_121" && result.code_arch == "sm_121a" && result.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && result.block_bytes == 19'910'656 && result.workspace_bytes_per_token == 11'149'568 && result.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510", "target manifest identity differs");
+  // The routed-Expert identities this build serves: EP2 full blocks under the
+  // probed layout, or the TP2 column split (nvfp4_colsplit.hpp). A column-split
+  // layout digest is bound to its package at activation (the model index's
+  // layout_sha256 must equal this one) and the colsplit Plugin admits only its
+  // exact operand views, so only the digest's format is checked here.
+  namespace colsplit = mirage::backends::deepseek_v41_ffn::colsplit;
+  const bool ep2 = result.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && result.block_bytes == 19'910'656 &&
+                   result.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510";
+  const bool column_split = result.kernel_id == colsplit::kernel_id &&
+                            result.block_bytes == colsplit::slot_bytes && hex(result.layout_sha256);
+  require((schema == 3 || (result.model_id == "nvidia/DeepSeek-V4.1-Flash-NVFP4" && result.served_model == "deepseek-v4.1-flash")) && (ep2 || column_split) && result.target_sm == "sm_121" && result.code_arch == "sm_121a" && result.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && result.workspace_bytes_per_token == 11'149'568, "target manifest identity differs");
   return result;
 }
 namespace {

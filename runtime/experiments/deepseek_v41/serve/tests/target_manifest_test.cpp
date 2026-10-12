@@ -232,6 +232,34 @@ int main() {
       bad = schema3; bad["block_bytes"] = 19910656.0; accepts(bad.dump(), false);
       auto text = schema3.dump(); text.insert(1, "\"overlay_sha256\":null,"); accepts(text, false);
     }
+    // TP2 column split (backends/deepseek_v41_ffn/.../nvfp4_colsplit.hpp): its
+    // own kernel id and 9,957,376-byte blocks; only the layout digest's format
+    // (activation binds it to the package, the colsplit Plugin pins the views).
+    // Mixing either identity's kernel, block size or layout is rejected.
+    const std::string colsplit_kernel = "deepseek_v41.nvfp4_routed_expert.colsplit2.v1";
+    for (auto base : {schema2, schema3}) {
+      J colsplit = base;
+      colsplit["kernel_id"] = colsplit_kernel;
+      colsplit["block_bytes"] = 9957376;
+      colsplit["layout_sha256"] = std::string(64, '9');
+      accepts(colsplit.dump(), true);
+      p = read_target_manifest(path);
+      check(p.kernel_id == colsplit_kernel && p.block_bytes == 9957376 &&
+            p.layout_sha256 == std::string(64, '9') && p.schema_version == base.at("schema_version"),
+            "column-split target changed");
+      colsplit["layout_sha256"] = schema1.at("layout_sha256"); accepts(colsplit.dump(), true);
+      colsplit["layout_sha256"] = std::string(64, '9');
+      bad = colsplit; bad["block_bytes"] = 19910656; accepts(bad.dump(), false);
+      bad = colsplit; bad["block_bytes"] = 9957376 + 4096; accepts(bad.dump(), false);
+      bad = colsplit; bad["kernel_id"] = "deepseek_v41.nvfp4_routed_expert.v1"; accepts(bad.dump(), false);
+      bad = colsplit; bad["kernel_id"] = colsplit_kernel + "x"; accepts(bad.dump(), false);
+      bad = colsplit; bad["layout_sha256"] = std::string(63, '9'); accepts(bad.dump(), false);
+      bad = colsplit; bad["layout_sha256"] = std::string(64, 'G'); accepts(bad.dump(), false);
+      bad = colsplit; bad["workspace_bytes_per_token"] = 11149568 / 2; accepts(bad.dump(), false);
+      bad = colsplit; bad["quantization_id"] = "fp4-e2m1-ue8m0-group32-v1"; accepts(bad.dump(), false);
+      bad = base; bad["block_bytes"] = 9957376; accepts(bad.dump(), false);
+      bad = base; bad["layout_sha256"] = std::string(64, '9'); accepts(bad.dump(), false);
+    }
     composition_package_cases(dir,schema2);
     fs::remove(path);
     bool rejected = false; try { static_cast<void>(read_target_manifest(path)); } catch (const std::exception&) { rejected = true; }
