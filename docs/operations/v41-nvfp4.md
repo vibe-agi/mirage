@@ -896,3 +896,10 @@ Disk and time (estimates from sizes and single-core SHA-256 rates; not measured 
 Steps 1–5 need no GPU. Step 1 reads about 0.5 TB and writes about 0.5 TB with O_DIRECT, and binding reads the
 outputs through the page cache (clean pages). Step 6 copies through the page cache like any destination
 finalization, so run it with the Worker's service stopped.
+
+Production since 2026-10-12: colsplit2 (TP2 routed-expert column split).
+- Operator `llc2-7f43478ed55f-operator.py` (supervisor `config.json`), stages `colsplit2-ea69a7b/rank0` (Head) and
+  `colsplit2-ea69a7b-worker/rank1` (Worker), release `colsplit2-ea69a7b-ordered-pair`.
+- Rollback: pause the supervisor, stop the generation, `llc2-76c5cbd13bf2-operator.py start` (EP2 stages untouched),
+  and point `supervisor/config.json` back at it.
+- Before any start that follows large copies or builds, run `bash /data/mirage/dropcache.sh` on both hosts.

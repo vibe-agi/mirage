@@ -328,3 +328,52 @@ Two deployment fixes were needed:
 | HTTP four concurrent, aggregate | 12.1–12.6 tok/s | 11.8–12.3 tok/s |
 
 Over the day, warm decode went from 11.6 to 20.3 tok/s, with outputs bit-identical throughout.
+
+## Step 6: routed-expert column split (colsplit2, deployed 2026-10-12)
+
+Design: `docs/superpowers/plans/2026-10-12-v41-expert-column-split.md`; branch `claude/v41-colsplit`, deployed from `7f43478`.
+
+Both ranks now compute every routed expert:
+- Rank r computes W1/W3 rows `[1152 r, +1152)` and W2 rows `[2560 r, +2560)` of a half-block (9,957,376 B).
+- An in-place all-gather of the BF16 SwiGLU halves runs before the unchanged W2 quantization.
+- The routed sum is `__fadd_rn(A, B)`: A over experts < 192 and B over the rest, each in today's order, so it equals the EP2 `y0 + y1`.
+
+The packages are literal byte cuts of the verified EP2 blocks:
+- An independent verifier re-derived all 15,360 blocks per rank: `verified: true` on both ranks.
+- The arenas keep EP2's bytes and its 50.8% coverage (rank 0: 7,803 + 384 slots, 81.52 GB).
+
+Gates:
+- **GPU decode:** byte-identical to the EP2 owner path for 0..6 routes per subset and NaN/Inf/subnormal/overflow inputs, through both the kernels and the plugin entry.
+- **GPU prefill:** byte-identical to EP2 `y0 + y1` and `finish()` for rows 1..4096, joint rows, skips, any arrival order, with and without `STAGE_W2`.
+- **Two-rank `--generate` A/B** (same binary, EP2 stages against colsplit2 stages, two interleaved rounds): token hash `581e94e6` and proof `18225371663695156899` identical.
+
+| `--generate` (22-token prompt, 128 tokens) | EP2 | colsplit2 |
+|---|---|---|
+| Cold decode (expert misses) | 102.0 / 100.4 ms/token | 85.4 / 87.9 ms/token (-15%) |
+| Warm decode | 44.63 / 44.66 ms/token | 43.2 / 41.7 ms/token (-3..-7%) |
+
+HTTP benchmark, each generation fresh after dropping the page cache:
+
+| Case | EP2 | colsplit2 |
+|---|---|---|
+| First (cold) request decode | 9.86 tok/s | 11.88 tok/s (+20%) |
+| Warm decode | 20.50-20.58 tok/s | 21.77-21.96 tok/s (+6%) |
+| 16K prefill | 1,305-1,390 tok/s | 1,238-1,315 tok/s (-5%) |
+| Decode after a fresh 16K prompt, four runs | 12.9 / 17.0 / 17.6 / 15.3 (mean 15.7) | 15.0 / 15.5 / 19.0 / 20.2 (mean 17.4, +11%) |
+| Four concurrent, aggregate | 11.9 tok/s | 12.0 tok/s |
+
+Expert-store counters over that benchmark:
+- **Decode stall per rank is unchanged:** EP2 14.8 / 13.7 s over 6.6 K / 6.4 K misses; colsplit2 16.0 / 13.9 s over 12.8 K / 12.4 K half-misses.
+- **Each half-miss costs ~56%** of a full miss (1.25 vs 2.24 ms).
+- **The gain is overlap:** both ranks now stall on the same misses at the same time, instead of one rank stalling while the other waits at the routed collective.
+- **So it is largest for sparse misses,** as in real sessions (0.17 misses per rank and layer), and smallest right after a long prefill, where misses are dense on both ranks anyway.
+
+Prefill stall is also unchanged (16.8 vs 17.6 / 14.4 s). The -5% prefill comes from the per-wave all-gather of BF16 halves (~38 MB per wave and rank), which sits on the critical path. Follow-ups:
+- overlap wave w's gather with wave w+1's W1/W3 on the side communicator;
+- or gather the quantized halves (FP4 + scales, -72% bytes; the W2 error flag must then be OR-ed across ranks).
+
+Operational findings (fixed or documented):
+- **Page cache at startup.** A large page cache (15-31 GB after builds) made every start fail with `telemetry_stale`: pinning the 81 GB arena stalled NVML past the guard's 2 s query and 5 s grace.
+  - The guard now uses a 20 s grace and a 5 s query (`7f43478`).
+  - Drop the cache (`/data/mirage/dropcache.sh`) before starts that follow big copies.
+- **Host reserve.** The colsplit2 recipe at first profiled without production's 8 GiB host reserve, so the arena grew ~8.6 GB and the guard stopped on `mem_available`. The recipe now passes `--host-reserve-gib` (default 8, `b0dca40`).
