@@ -138,6 +138,9 @@ def test_derived_pair_is_bound_profiled_and_joined_to_its_ep2_inputs(ep2_pair, t
         stage = output / f'rank{rank}'
         layout = load_nvfp4_kernel_layout(stage / 'kernel-layout.json')
         assert layout.column_split and layout.layout_sha256 == receipt['layout']['layout_sha256']
+        # Production's 8 GiB external host reserve (the EP2 stages' value).
+        profile = json.loads((stage / 'nvfp4-profile.json').read_bytes())
+        assert profile['additional_host_reserve_bytes'] == colsplit.HOST_RESERVE_BYTES == 8 * 1024**3
         model = stage / 'model'
         root = json.loads((model / 'model.index.json').read_bytes())
         verify_model_package(model, payload_hashes=True)
@@ -253,6 +256,8 @@ def test_worker_finalization_and_release_inputs(ep2_pair, tmp_path):
     assert json.loads((worker / 'destination-completion.json').read_bytes()) == acceptance
     profile = json.loads((worker / 'nvfp4-profile.json').read_bytes())
     assert (profile['active_limit'], profile['stream_slots'], profile['kernel_id']) == (4, 384, cs.KERNEL_ID)
+    assert config['additional_host_reserve_bytes'] == colsplit.HOST_RESERVE_BYTES
+    assert profile['additional_host_reserve_bytes'] == colsplit.HOST_RESERVE_BYTES
     # The operator's rank acceptance of the finalized stage reproduces it.
     draft_base = {'hosts': [{'rank': rank, 'stage': 'old', 'finalization': {'reuse_same_path': False}}
                             for rank in (0, 1)],

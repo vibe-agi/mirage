@@ -341,8 +341,10 @@ def finalize_rank(config: dict) -> dict:
         bind_model_package(candidate/'model',candidate/'binding.json',
                            expected_model_index_sha256=before['package_sha256'])
         layout = load_nvfp4_kernel_layout(candidate/'kernel-layout.json')
+        # Optional external host reserve beyond the budget baseline (production stages: 8 GiB).
         profile = prepare.prepare_nvfp4_profile(candidate,rank=rank,
-                    resident_states=config['resident_states'],mem_total_bytes=config['mem_total_bytes'],layout=layout,composition=composition)
+                    resident_states=config['resident_states'],mem_total_bytes=config['mem_total_bytes'],layout=layout,
+                    additional_host_reserve_bytes=config.get('additional_host_reserve_bytes',0),composition=composition)
         profile['active_limit'] = config['active_limit']
         profile.pop('profile_sha256')
         profile['profile_sha256'] = prepare._digest(profile)

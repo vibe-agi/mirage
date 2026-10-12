@@ -313,13 +313,23 @@ def _assemble_rank(item: dict, work: Path, final: Path, plan: dict, expert: dict
     return {'root_sha': root_sha}
 
 
-def _bind_and_profile(work: Path, rank: int, split, *, resident_states: int, mem_total_bytes: int) -> dict:
+# External host use reserved beyond the memory budget's baseline: production's
+# EP2 stages are profiled with 8 GiB (nvfp4-profile.json
+# additional_host_reserve_bytes); without it Rule H gives the arena ~8.6 GB
+# more and the first colsplit2 generation fell below the 8 GiB MemAvailable
+# floor (qualification guard: mem_available).
+HOST_RESERVE_BYTES = 8 * 1024**3
+
+
+def _bind_and_profile(work: Path, rank: int, split, *, resident_states: int, mem_total_bytes: int,
+                      host_reserve_bytes: int = HOST_RESERVE_BYTES) -> dict:
     for name in ('binding.json', 'memory-budget.json', 'nvfp4-profile.json'):
         (work / name).unlink(missing_ok=True)
     root_sha = _sha(work / 'model/model.index.json')
     bind_model_package(work / 'model', work / 'binding.json', expected_model_index_sha256=root_sha)
     profile = prepare.prepare_nvfp4_profile(work, rank=rank, resident_states=resident_states,
-                                            mem_total_bytes=mem_total_bytes, layout=split)
+                                            mem_total_bytes=mem_total_bytes, layout=split,
+                                            additional_host_reserve_bytes=host_reserve_bytes)
     _put(work / 'activation.json', profile['activation'])
     _put(work / 'memory-budget.json', profile['memory_budget'])
     _put(work / 'nvfp4-profile.json', profile)
@@ -330,7 +340,8 @@ def _bind_and_profile(work: Path, rank: int, split, *, resident_states: int, mem
 
 def derive_colsplit_pair(rank0: Path, rank1: Path, output: Path, *, source_verification: Path,
                          mem_total_bytes: dict[int, int], resident_states: int = 4, workers: int = 8,
-                         direct_io: bool = True, reserve_bytes: int = 16 * 1024**3, log=None) -> dict:
+                         direct_io: bool = True, reserve_bytes: int = 16 * 1024**3,
+                         host_reserve_bytes: int = HOST_RESERVE_BYTES, log=None) -> dict:
     """Publish ``output``/rank0 and /rank1, both bound and profiled for the
     given per-rank MemTotal, with an atomic no-replace rename of a resumable
     work directory (a rerun after a crash continues the Expert derivation at
@@ -399,7 +410,8 @@ def derive_colsplit_pair(rank0: Path, rank1: Path, output: Path, *, source_verif
         # Binding hashes every payload byte; hashlib releases the GIL, so
         # both ranks hash concurrently.
         profile = _bind_and_profile(stages[rank], rank, split, resident_states=resident_states,
-                                    mem_total_bytes=mem_total_bytes[rank])
+                                    mem_total_bytes=mem_total_bytes[rank],
+                                    host_reserve_bytes=host_reserve_bytes)
         _put(stages[rank] / INVENTORY, _model_inventory(stages[rank] / 'model'))
         log(f'rank {rank} bound and profiled ({time.monotonic() - started:.0f} s)')
         return profile
@@ -494,7 +506,7 @@ def generation_draft(base_draft: Path, pair: Path, *, worker_stage: Path, worker
 
 def finalize_config(release: Path, pair: Path, *, transfer_stage: Path, worker_stage: Path,
                     worker_mem_total_bytes: int, resident_states: int, active_limit: int,
-                    output: Path) -> dict:
+                    output: Path, host_reserve_bytes: int = HOST_RESERVE_BYTES) -> dict:
     """deploy.finalize_rank input for rank 1 on the Worker: copy the
     transferred portable stage into ``worker_stage``, bind and profile it
     there (its binding is local to the Worker's inodes)."""
@@ -511,7 +523,8 @@ def finalize_config(release: Path, pair: Path, *, transfer_stage: Path, worker_s
               'expected_package': expected, 'reuse_same_path': False,
               'package': {'inventory': dict(inventory, path=str(transfer_stage / INVENTORY)),
                           'build_id': expected['build_id'], 'package_sha256': expected['package_sha256']},
-              'resident_states': resident_states, 'active_limit': active_limit}
+              'resident_states': resident_states, 'active_limit': active_limit,
+              'additional_host_reserve_bytes': host_reserve_bytes}
     _require(not Path(output).exists(), 'refusing to overwrite the finalization config')
     _put(Path(output), config)
     return config
@@ -530,6 +543,8 @@ def main() -> None:
     derive.add_argument('--workers', type=int, default=8)
     derive.add_argument('--buffered-io', action='store_true')
     derive.add_argument('--reserve-gib', type=int, default=16, help='free disk to keep beyond the outputs')
+    derive.add_argument('--host-reserve-gib', type=int, default=HOST_RESERVE_BYTES // 1024**3,
+                        help='external host memory reserved beyond the budget baseline (production: 8)')
     derive.add_argument('--output', type=Path, required=True)
     check = commands.add_parser('verify')
     check.add_argument('--pair', type=Path, required=True)
@@ -554,6 +569,7 @@ def main() -> None:
     final.add_argument('--worker-mem-total-bytes', type=int, required=True)
     final.add_argument('--resident-states', type=int, default=4)
     final.add_argument('--active-limit', type=int, default=4)
+    final.add_argument('--host-reserve-gib', type=int, default=HOST_RESERVE_BYTES // 1024**3)
     final.add_argument('--output', type=Path, required=True)
     run = commands.add_parser('finalize')
     run.add_argument('--config', type=Path, required=True)
@@ -564,7 +580,7 @@ def main() -> None:
                 args.rank0, args.rank1, args.output, source_verification=args.source_verification,
                 mem_total_bytes={0: args.rank0_mem_total_bytes, 1: args.rank1_mem_total_bytes},
                 resident_states=args.resident_states, workers=args.workers, direct_io=not args.buffered_io,
-                reserve_bytes=args.reserve_gib * 1024**3)
+                reserve_bytes=args.reserve_gib * 1024**3, host_reserve_bytes=args.host_reserve_gib * 1024**3)
         elif args.command == 'verify':
             receipt = _pair_receipt(args.pair)
             stage = args.stage or args.pair / f'rank{args.rank}'
@@ -587,7 +603,7 @@ def main() -> None:
                                      worker_stage=args.worker_stage,
                                      worker_mem_total_bytes=args.worker_mem_total_bytes,
                                      resident_states=args.resident_states, active_limit=args.active_limit,
-                                     output=args.output)
+                                     output=args.output, host_reserve_bytes=args.host_reserve_gib * 1024**3)
         else:
             from . import deploy
             result = deploy.finalize_rank(_json(args.config))
