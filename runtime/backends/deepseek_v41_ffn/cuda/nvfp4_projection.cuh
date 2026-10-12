@@ -52,4 +52,37 @@ struct Nvfp4OwnerBatchM1 {
 cudaError_t nvfp4_owner_batch_m1(const __nv_bfloat16* hidden, const float* route_weights,
  Nvfp4OwnerBatchM1 routes, float* partial, void* workspace, std::size_t bytes,
  cudaStream_t stream);
+
+// Column-split one-token batch over colsplit2 blocks (nvfp4_colsplit.hpp).
+// blocks/ordinals: every route of the token in (expert id, ordinal) order;
+// split: how many of them have expert id < 192 (sum A), the rest form sum B;
+// rank: this rank's column half.
+struct Nvfp4ColsplitBatchM1 {
+ const void* blocks[6]{};
+ unsigned ordinals[6]{};
+ unsigned count{};
+ unsigned split{};
+ unsigned rank{};
+};
+// Workspace both phases share (the M1 batch space plus the gather staging),
+// at most the node's per-token workspace.
+std::size_t nvfp4_colsplit_m1_workspace_bytes();
+// Phase 1: quantize the full hidden row as today, project this rank's W1/W3
+// halves and write each route's weighted SwiGLU half into the staging buffer,
+// rank-major [rank][route][1152] BF16.
+cudaError_t nvfp4_colsplit_m1_up(const __nv_bfloat16* hidden, const float* route_weights,
+ Nvfp4ColsplitBatchM1 routes, void* workspace, std::size_t bytes, cudaStream_t stream);
+// The staging buffer of `count` routes: count * 1152 BF16 per rank, rank-major.
+// Between the phases the caller all-gathers it in place: FP32 count
+// count * 576 per rank, this rank's part at staging + rank * count * 1152 BF16.
+void* nvfp4_colsplit_m1_staging(void* workspace, unsigned count);
+// Phase 2: rebuild every route's full 2304-element activation row from the
+// gathered halves, quantize it exactly as today (so W2 error flags match on
+// both ranks), project this rank's W2 half and write
+// partial[2560 rank, +2560) = __fadd_rn(A, B), A and B the sequential
+// __fadd_rn sums from +0 over routes [0, split) and [split, count).
+// nonfinite (device int, may be null): set to 1 if A or B is nonfinite in
+// this rank's columns (today's per-rank check of each owner partial).
+cudaError_t nvfp4_colsplit_m1_down(Nvfp4ColsplitBatchM1 routes, float* partial, int* nonfinite,
+ void* workspace, std::size_t bytes, cudaStream_t stream);
 }

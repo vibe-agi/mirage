@@ -1,4 +1,5 @@
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
 #include "nvfp4_projection.cuh"
 #include <cuda.h>
@@ -525,6 +526,38 @@ KernelStatusV1 add_nvfp4_owner_partial(const RoutedOwnerAddLaunch& request) noex
                         reinterpret_cast<cudaStream_t>(request.stream)) == cudaSuccess
              ? KernelStatusV1::success : KernelStatusV1::launch_failure;
 #endif
+}
+
+PackageKernelDescriptor nvfp4_colsplit_package_descriptor(
+    std::size_t workspace_max_tokens) noexcept {
+  // Same roles, dtypes and shape conventions as the full descriptor
+  // (dual_node::nvfp4_package_descriptor): W1/W3 weight [N, K] with K in
+  // elements and scales [N, K/16]; W2 weight [N, K/2] and scales [N, K/16].
+  // Only N is halved and the projection span is colsplit::projection_span.
+  namespace c = colsplit;
+  static constexpr const char* roles[] = {
+      "w1_weight_fp4", "w1_scale_e4m3", "w1_weight_scale_2", "w1_input_scale",
+      "w2_weight_fp4", "w2_scale_e4m3", "w2_weight_scale_2", "w2_input_scale",
+      "w3_weight_fp4", "w3_scale_e4m3", "w3_weight_scale_2", "w3_input_scale"};
+  static TensorViewDescriptor views[12]{};
+  for (std::size_t i = 0; i < 12; ++i) {
+    const auto projection = i / 4;
+    const auto kind = i % 4;
+    const bool w2 = projection == 1;
+    const auto rows = static_cast<std::int64_t>(c::projection_rows(projection));
+    const auto offset = c::projection_offset(projection) +
+                        (kind == 0 ? 0 : kind == 1 ? c::scale_offset :
+                         kind == 2 ? c::weight_scale_2_offset : c::input_scale_offset);
+    const std::int64_t columns = kind == 0 ? (w2 ? 1152 : 5120) : kind == 1 ? (w2 ? 144 : 320) : 0;
+    views[i] = {roles[i], offset, kind == 0 ? c::weight_bytes : kind == 1 ? c::scale_bytes : 4,
+                kind == 0 ? ScalarType::nvfp4_packed :
+                    kind == 1 ? ScalarType::uint8 : ScalarType::fp32,
+                kind < 2 ? 2U : 1U,
+                {kind < 2 ? rows : 1, columns, 0, 0},
+                {kind < 2 ? columns : 1, kind < 2 ? 1 : 0, 0, 0}};
+  }
+  return {c::kernel_id, kTargetSm, kQuantization, c::slot_bytes, kWorkspaceBytes,
+          views, 12, c::alignment, workspace_max_tokens};
 }
 
 const RoutedExpertKernelPluginV1& nvfp4_routed_plugin() noexcept {
