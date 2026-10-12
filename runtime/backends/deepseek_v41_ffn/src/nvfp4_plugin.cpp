@@ -20,6 +20,8 @@ namespace mirage::backends::deepseek_v41_ffn {
 namespace {
 
 constexpr char kPluginId[] = "mirage.deepseek_v41.nvfp4.routed.v1";
+// Distinct from kPluginId: the kernel registry admits each plugin id once.
+constexpr char kColsplitPluginId[] = "mirage.deepseek_v41.nvfp4.colsplit.v1";
 constexpr char kKernelId[] = "deepseek_v41.nvfp4_routed_expert.v1";
 constexpr char kQuantization[] = "nvfp4-e2m1-e4m3-group16-w4a4-v1";
 constexpr char kTargetSm[] = "sm_121";
@@ -103,10 +105,43 @@ struct OwnerProfile final {
 double profile_ms(ProfileClock::time_point a, ProfileClock::time_point b) noexcept {
   return std::chrono::duration<double, std::milli>(b - a).count();
 }
+
+// One synchronous owner launch's profile sample (after its stream sync).
+void account(OwnerProfile& profile, bool cuda_timing, std::size_t routes, std::size_t tokens,
+             std::uint32_t layer, ProfileClock::time_point owner_begin,
+             ProfileClock::time_point enqueue_begin, ProfileClock::time_point sync_begin,
+             ProfileClock::time_point copy_begin) noexcept {
+  const auto owner_end = ProfileClock::now();
+  float cuda_ms{};
+  // The existing stream sync completed both events. Never add an event sync.
+  cuda_timing = cuda_timing &&
+      cuEventElapsedTime(&cuda_ms, profile.begin, profile.end) == CUDA_SUCCESS;
+  const std::size_t bin = tokens == 1 ? 0 : 1;
+  auto& t = profile.totals[bin];
+  ++t.calls;
+  t.routes += routes;
+  t.tokens += tokens;
+  t.cuda_samples += cuda_timing ? 1 : 0;
+  t.timing_errors += cuda_timing ? 0 : 1;
+  t.prepare_ms += profile_ms(owner_begin, enqueue_begin);
+  t.enqueue_ms += profile_ms(enqueue_begin, sync_begin);
+  t.sync_ms += profile_ms(sync_begin, copy_begin);
+  t.flag_copy_ms += profile_ms(copy_begin, owner_end);
+  t.total_ms += profile_ms(owner_begin, owner_end);
+  if (cuda_timing) t.cuda_ms += cuda_ms;
+  profile.layer = layer;
+  if (t.calls % 256 == 0) profile.emit(bin);
+}
 #endif
 
 struct Instance final {
   std::size_t capacity{};
+  // Column split (colsplit2): this rank's column half and the TP2 gather
+  // captured from the ActivationInput at create().
+  bool colsplit{};
+  std::uint32_t rank{};
+  void* collective{};
+  bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept{};
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   OwnerProfile profile{};
   bool batched_owner{};
@@ -173,6 +208,62 @@ bool exact_view(const TensorViewDescriptor& view, const char* role,
   return true;
 }
 
+// The colsplit2 operand view i (nvfp4_colsplit_package_descriptor): the full
+// descriptor's roles, dtypes and shape conventions (W1/W3 weight [N, K] with
+// K in elements and scales [N, K/16]; W2 weight [N, K/2] and scales
+// [N, K/16]), with N halved and the colsplit projection span.
+TensorViewDescriptor colsplit_view(std::size_t i) noexcept {
+  namespace c = colsplit;
+  static constexpr const char* roles[] = {
+      "w1_weight_fp4", "w1_scale_e4m3", "w1_weight_scale_2", "w1_input_scale",
+      "w2_weight_fp4", "w2_scale_e4m3", "w2_weight_scale_2", "w2_input_scale",
+      "w3_weight_fp4", "w3_scale_e4m3", "w3_weight_scale_2", "w3_input_scale"};
+  const auto projection = i / 4;
+  const auto kind = i % 4;
+  const bool w2 = projection == 1;
+  const auto rows = static_cast<std::int64_t>(c::projection_rows(projection));
+  const auto offset = c::projection_offset(projection) +
+                      (kind == 0 ? 0 : kind == 1 ? c::scale_offset :
+                       kind == 2 ? c::weight_scale_2_offset : c::input_scale_offset);
+  const std::int64_t columns = kind == 0 ? (w2 ? 1152 : 5120) : kind == 1 ? (w2 ? 144 : 320) : 0;
+  return {roles[i], offset, kind == 0 ? c::weight_bytes : kind == 1 ? c::scale_bytes : 4,
+          kind == 0 ? ScalarType::nvfp4_packed :
+              kind == 1 ? ScalarType::uint8 : ScalarType::fp32,
+          kind < 2 ? 2U : 1U,
+          {kind < 2 ? rows : 1, columns, 0, 0},
+          {kind < 2 ? columns : 1, kind < 2 ? 1 : 0, 0, 0}};
+}
+
+bool validate_colsplit_package(const PackageKernelDescriptor* package,
+                               const char** reason) noexcept {
+  if (reason != nullptr) *reason = nullptr;
+  if (package == nullptr) return reject(reason, "NVFP4 colsplit package is absent");
+  if (package->kernel_id == nullptr || std::string_view(package->kernel_id) != colsplit::kernel_id)
+    return reject(reason, "NVFP4 colsplit package kernel differs");
+  if (package->target_sm == nullptr || std::string_view(package->target_sm) != kTargetSm)
+    return reject(reason, "NVFP4 colsplit package target differs");
+  if (package->quantization_id == nullptr || std::string_view(package->quantization_id) != kQuantization)
+    return reject(reason, "NVFP4 colsplit package quantization differs");
+  if (package->slot_bytes != colsplit::slot_bytes || package->block_alignment != colsplit::alignment ||
+      package->workspace_bytes_per_token != kWorkspaceBytes ||
+      !workspace_bytes_for(package->workspace_max_tokens, nullptr) ||
+      !supported_capacity(package->workspace_max_tokens))
+    return reject(reason, "NVFP4 colsplit package geometry differs");
+  if (package->views == nullptr || package->view_count != 12)
+    return reject(reason, "NVFP4 colsplit package must expose all 12 projection operands");
+  for (std::size_t i = 0; i < 12; ++i) {
+    const auto expected = colsplit_view(i);
+    if (!exact_view(package->views[i], expected.role, expected.offset, expected.bytes,
+                    expected.dtype, expected.rank, expected.shape[0], expected.shape[1],
+                    expected.element_strides[0], expected.element_strides[1],
+                    package->slot_bytes, reason))
+      return false;
+  }
+  if (package->views[11].offset + package->views[11].bytes != colsplit::payload_bytes)
+    return reject(reason, "NVFP4 colsplit package operand ranges do not close the payload");
+  return true;
+}
+
 bool validate_package(const PackageKernelDescriptor* package, const char** reason) noexcept {
   if (reason != nullptr) *reason = nullptr;
   if (package == nullptr) return reject(reason, "NVFP4 package is absent");
@@ -225,14 +316,19 @@ bool validate_package(const PackageKernelDescriptor* package, const char** reaso
   return true;
 }
 
-bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node,
-                   const RoutedDomainDescriptorV1* domain, const char** reason) noexcept {
+// The routed node schema of both kernel ids; `split` selects the colsplit2
+// kernel id and instance kind.
+bool validate_node_for(bool split, void* opaque, const ResidentNodeDescriptorV1* node,
+                       const RoutedDomainDescriptorV1* domain, const char** reason) noexcept {
   if (reason != nullptr) *reason = nullptr;
   const auto* instance = static_cast<const Instance*>(opaque);
   if (instance == nullptr || instance->capacity == 0)
     return reject(reason, "NVFP4 activation instance is absent");
+  if (instance->colsplit != split)
+    return reject(reason, "NVFP4 activation instance kind differs");
+  const std::string_view kernel_id = split ? colsplit::kernel_id : kKernelId;
   if (node == nullptr || domain == nullptr || node->kernel_id == nullptr ||
-      std::string_view(node->kernel_id) != kKernelId || node->target_sm == nullptr ||
+      std::string_view(node->kernel_id) != kernel_id || node->target_sm == nullptr ||
       std::string_view(node->target_sm) != kTargetSm || node->input_count != 3 ||
       node->inputs == nullptr || node->output_count != 1 || node->outputs == nullptr ||
       node->workspace_alignment != 256 ||
@@ -268,6 +364,16 @@ bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node,
   return true;
 }
 
+bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node,
+                   const RoutedDomainDescriptorV1* domain, const char** reason) noexcept {
+  return validate_node_for(false, opaque, node, domain, reason);
+}
+
+bool validate_colsplit_node(void* opaque, const ResidentNodeDescriptorV1* node,
+                            const RoutedDomainDescriptorV1* domain, const char** reason) noexcept {
+  return validate_node_for(true, opaque, node, domain, reason);
+}
+
 void* create(const void*, const PackageKernelDescriptor* package, const char** reason) noexcept {
   if (!validate_package(package, reason)) return nullptr;
   auto* instance = new (std::nothrow) Instance{};
@@ -287,6 +393,42 @@ void* create(const void*, const PackageKernelDescriptor* package, const char** r
 }
 
 void destroy(void* opaque) noexcept { delete static_cast<Instance*>(opaque); }
+
+// The colsplit launch gathers activation halves between its phases, so the
+// instance needs this rank's TP2 identity and all_gather_fp32 hook.
+void* create_colsplit(const void* activation, const PackageKernelDescriptor* package,
+                      const char** reason) noexcept {
+  if (!validate_colsplit_package(package, reason)) return nullptr;
+  const auto* input = static_cast<const ActivationInput*>(activation);
+  if (input == nullptr || input->tensor_parallel_world != 2 || input->tensor_parallel_rank > 1 ||
+      input->all_gather_fp32 == nullptr) {
+    static_cast<void>(reject(reason, "NVFP4 colsplit requires a TP2 activation with all_gather_fp32"));
+    return nullptr;
+  }
+  auto* instance = new (std::nothrow) Instance{};
+  if (instance == nullptr) {
+    static_cast<void>(reject(reason, "NVFP4 activation allocation failed"));
+    return nullptr;
+  }
+  instance->capacity = package->workspace_max_tokens;
+  instance->colsplit = true;
+  instance->rank = input->tensor_parallel_rank;
+  instance->collective = input->tensor_parallel_opaque;
+  instance->all_gather_fp32 = input->all_gather_fp32;
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  const char* profile = std::getenv("MIRAGE_V41_NVFP4_PROFILE");
+  instance->profile.enabled = profile != nullptr && std::string_view(profile) == "1";
+  const char* sync = std::getenv("MIRAGE_V41_NVFP4_SYNC_FINITE");
+  instance->sync_finite = sync != nullptr && std::string_view(sync) == "1";
+#endif
+  return instance;
+}
+
+// A generic routed launch would leave the other rank's columns ungathered:
+// colsplit2 runs only through launch_nvfp4_colsplit.
+std::int32_t launch_colsplit(void*, const RoutedExpertLaunchV1*) noexcept {
+  return static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
+}
 
 KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descriptor,
                              const RoutedDomainDescriptorV1* domain,
@@ -424,28 +566,9 @@ KernelStatusV1 launch_native(void* opaque, const ResidentNodeDescriptorV1* descr
   if (cudaMemcpy(&host_flag, flag, sizeof(host_flag), cudaMemcpyDeviceToHost) != cudaSuccess ||
       host_flag != 0)
     return static_cast<KernelStatusV1>(failure);
-  if (profile != nullptr) {
-    const auto owner_end = ProfileClock::now();
-    float cuda_ms{};
-    // The existing stream sync completed both events. Never add an event sync.
-    cuda_timing = cuda_timing &&
-        cuEventElapsedTime(&cuda_ms, profile->begin, profile->end) == CUDA_SUCCESS;
-    const std::size_t bin = tokens == 1 ? 0 : 1;
-    auto& t = profile->totals[bin];
-    ++t.calls;
-    t.routes += route_count;
-    t.tokens += tokens;
-    t.cuda_samples += cuda_timing ? 1 : 0;
-    t.timing_errors += cuda_timing ? 0 : 1;
-    t.prepare_ms += profile_ms(owner_begin, enqueue_begin);
-    t.enqueue_ms += profile_ms(enqueue_begin, sync_begin);
-    t.sync_ms += profile_ms(sync_begin, copy_begin);
-    t.flag_copy_ms += profile_ms(copy_begin, owner_end);
-    t.total_ms += profile_ms(owner_begin, owner_end);
-    if (cuda_timing) t.cuda_ms += cuda_ms;
-    profile->layer = domain->layer_id;
-    if (t.calls % 256 == 0) profile->emit(bin);
-  }
+  if (profile != nullptr)
+    account(*profile, cuda_timing, route_count, tokens, domain->layer_id, owner_begin,
+            enqueue_begin, sync_begin, copy_begin);
 #endif
   return KernelStatusV1::success;
 #endif
@@ -528,36 +651,124 @@ KernelStatusV1 add_nvfp4_owner_partial(const RoutedOwnerAddLaunch& request) noex
 #endif
 }
 
+KernelStatusV1 launch_nvfp4_colsplit(void* opaque, const RoutedColsplitLaunch& request) noexcept {
+#ifndef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  static_cast<void>(opaque);
+  static_cast<void>(request);
+  return KernelStatusV1::launch_failure;
+#else
+  constexpr auto invalid = KernelStatusV1::invalid_launch;
+  constexpr auto failure = KernelStatusV1::launch_failure;
+  auto* instance = static_cast<Instance*>(opaque);
+  auto* profile = instance != nullptr && instance->profile.enabled ? &instance->profile : nullptr;
+  const auto owner_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
+  const auto* domain = request.domain;
+  if (instance == nullptr || !instance->colsplit || instance->all_gather_fp32 == nullptr ||
+      request.descriptor == nullptr || domain == nullptr || request.routes == nullptr ||
+      request.ordinals == nullptr || request.hidden == nullptr || request.route_weights == nullptr ||
+      request.partial == nullptr || request.workspace == nullptr || request.stream == nullptr ||
+      request.tokens == 0 || request.tokens > 16 || request.route_count != request.tokens * kTopK ||
+      !validate_colsplit_node(opaque, request.descriptor, domain, nullptr) ||
+      request.workspace_bytes != request.descriptor->workspace_bytes)
+    return invalid;
+  // Each ordinal of the [tokens, 6] route matrix exactly once: six routes per
+  // token, all validated before anything is enqueued (or gathered).
+  std::array<std::size_t, kTopK * 16> route_of{};
+  std::array<bool, kTopK * 16> seen{};
+  for (std::size_t i = 0; i < request.route_count; ++i) {
+    const auto& binding = request.routes[i];
+    const auto ordinal = request.ordinals[i];
+    if (binding.layer_id != domain->layer_id || binding.expert_id >= kExperts ||
+        binding.expected_generation == 0 || binding.device_block == nullptr ||
+        binding.block_bytes != colsplit::slot_bytes ||
+        binding.page_index == std::numeric_limits<std::size_t>::max() ||
+        reinterpret_cast<std::uintptr_t>(binding.device_block) % colsplit::alignment != 0 ||
+        ordinal >= request.route_count || seen[ordinal])
+      return invalid;
+    seen[ordinal] = true;
+    route_of[ordinal] = i;
+  }
+  auto stream = reinterpret_cast<cudaStream_t>(request.stream);
+  bool cuda_timing = profile != nullptr && profile->prepare();
+  const auto enqueue_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
+  if (cuda_timing)
+    cuda_timing = cuEventRecord(profile->begin, reinterpret_cast<CUstream>(stream)) == CUDA_SUCCESS;
+  // Default: the sticky per-step flag ModelRuntime's complete_step reads.
+  // MIRAGE_V41_NVFP4_SYNC_FINITE=1 or profiling: a per-launch flag in the
+  // workspace's last 256 B, rejected here after a synchronization.
+  const bool deferred = !instance->sync_finite && profile == nullptr;
+  auto* flag = reinterpret_cast<int*>(static_cast<std::byte*>(request.workspace) +
+                                      request.workspace_bytes - 256);
+  if (deferred) {
+    if (instance->nonfinite == nullptr &&
+        (cudaMalloc(&instance->nonfinite, sizeof(int)) != cudaSuccess ||
+         cudaMemset(instance->nonfinite, 0, sizeof(int)) != cudaSuccess))
+      return failure;
+    flag = instance->nonfinite;
+  } else if (cudaMemsetAsync(flag, 0, sizeof(int), stream) != cudaSuccess) {
+    return failure;
+  }
+  for (std::size_t token = 0; token < request.tokens; ++token) {
+    std::array<std::size_t, kTopK> order{};
+    for (std::size_t slot = 0; slot < kTopK; ++slot) order[slot] = route_of[token * kTopK + slot];
+    // Expert order, as each EP2 owner sums today; experts < 192 form sum A.
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      const auto& left = request.routes[a];
+      const auto& right = request.routes[b];
+      if (left.expert_id != right.expert_id) return left.expert_id < right.expert_id;
+      return request.ordinals[a] < request.ordinals[b];
+    });
+    Nvfp4ColsplitBatchM1 batch{};
+    batch.count = static_cast<unsigned>(kTopK);
+    batch.rank = instance->rank;
+    for (std::size_t position = 0; position < kTopK; ++position) {
+      const auto i = order[position];
+      batch.blocks[position] = request.routes[i].device_block;
+      batch.ordinals[position] = static_cast<unsigned>(request.ordinals[i] % kTopK);
+      if (request.routes[i].expert_id < colsplit::split_expert) ++batch.split;
+    }
+    auto* staging = static_cast<std::uint16_t*>(
+        nvfp4_colsplit_m1_staging(request.workspace, batch.count));
+    const std::size_t rank_elements = std::size_t{batch.count} * colsplit::up_rows;
+    if (staging == nullptr ||
+        nvfp4_colsplit_m1_up(static_cast<const __nv_bfloat16*>(request.hidden) + token * kHidden,
+                             static_cast<const float*>(request.route_weights) + token * kTopK,
+                             batch, request.workspace, request.workspace_bytes,
+                             stream) != cudaSuccess ||
+        // In place: this rank's BF16 half rows at rank * count * 1152.
+        !instance->all_gather_fp32(instance->collective, staging + batch.rank * rank_elements,
+                                   staging, rank_elements / 2, request.stream) ||
+        nvfp4_colsplit_m1_down(batch, static_cast<float*>(request.partial) + token * kHidden,
+                               flag, request.workspace, request.workspace_bytes,
+                               stream) != cudaSuccess)
+      return failure;
+  }
+  if (deferred) return KernelStatusV1::success;
+  if (cuda_timing)
+    cuda_timing = cuEventRecord(profile->end, reinterpret_cast<CUstream>(stream)) == CUDA_SUCCESS;
+  const auto sync_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
+  if (cudaStreamSynchronize(stream) != cudaSuccess) return failure;
+  const auto copy_begin = profile != nullptr ? ProfileClock::now() : ProfileClock::time_point{};
+  int host_flag = 0;
+  if (cudaMemcpy(&host_flag, flag, sizeof(host_flag), cudaMemcpyDeviceToHost) != cudaSuccess ||
+      host_flag != 0)
+    return failure;
+  if (profile != nullptr)
+    account(*profile, cuda_timing, request.route_count, request.tokens, domain->layer_id,
+            owner_begin, enqueue_begin, sync_begin, copy_begin);
+  return KernelStatusV1::success;
+#endif
+}
+
 PackageKernelDescriptor nvfp4_colsplit_package_descriptor(
     std::size_t workspace_max_tokens) noexcept {
-  // Same roles, dtypes and shape conventions as the full descriptor
-  // (dual_node::nvfp4_package_descriptor): W1/W3 weight [N, K] with K in
-  // elements and scales [N, K/16]; W2 weight [N, K/2] and scales [N, K/16].
-  // Only N is halved and the projection span is colsplit::projection_span.
-  namespace c = colsplit;
-  static constexpr const char* roles[] = {
-      "w1_weight_fp4", "w1_scale_e4m3", "w1_weight_scale_2", "w1_input_scale",
-      "w2_weight_fp4", "w2_scale_e4m3", "w2_weight_scale_2", "w2_input_scale",
-      "w3_weight_fp4", "w3_scale_e4m3", "w3_weight_scale_2", "w3_input_scale"};
-  static TensorViewDescriptor views[12]{};
-  for (std::size_t i = 0; i < 12; ++i) {
-    const auto projection = i / 4;
-    const auto kind = i % 4;
-    const bool w2 = projection == 1;
-    const auto rows = static_cast<std::int64_t>(c::projection_rows(projection));
-    const auto offset = c::projection_offset(projection) +
-                        (kind == 0 ? 0 : kind == 1 ? c::scale_offset :
-                         kind == 2 ? c::weight_scale_2_offset : c::input_scale_offset);
-    const std::int64_t columns = kind == 0 ? (w2 ? 1152 : 5120) : kind == 1 ? (w2 ? 144 : 320) : 0;
-    views[i] = {roles[i], offset, kind == 0 ? c::weight_bytes : kind == 1 ? c::scale_bytes : 4,
-                kind == 0 ? ScalarType::nvfp4_packed :
-                    kind == 1 ? ScalarType::uint8 : ScalarType::fp32,
-                kind < 2 ? 2U : 1U,
-                {kind < 2 ? rows : 1, columns, 0, 0},
-                {kind < 2 ? columns : 1, kind < 2 ? 1 : 0, 0, 0}};
-  }
-  return {c::kernel_id, kTargetSm, kQuantization, c::slot_bytes, kWorkspaceBytes,
-          views, 12, c::alignment, workspace_max_tokens};
+  static const std::array<TensorViewDescriptor, 12> views = [] {
+    std::array<TensorViewDescriptor, 12> result{};
+    for (std::size_t i = 0; i < result.size(); ++i) result[i] = colsplit_view(i);
+    return result;
+  }();
+  return {colsplit::kernel_id, kTargetSm, kQuantization, colsplit::slot_bytes, kWorkspaceBytes,
+          views.data(), views.size(), colsplit::alignment, workspace_max_tokens};
 }
 
 const RoutedExpertKernelPluginV1& nvfp4_routed_plugin() noexcept {
@@ -565,6 +776,14 @@ const RoutedExpertKernelPluginV1& nvfp4_routed_plugin() noexcept {
   static const RoutedExpertKernelPluginV1 plugin{
       kernel_plugin_abi_v1, kPluginId, ids, 1, &validate_package, &create,
       &destroy, &validate_node, &launch, {}};
+  return plugin;
+}
+
+const RoutedExpertKernelPluginV1& nvfp4_colsplit_routed_plugin() noexcept {
+  static constexpr const char* ids[]{colsplit::kernel_id};
+  static const RoutedExpertKernelPluginV1 plugin{
+      kernel_plugin_abi_v1, kColsplitPluginId, ids, 1, &validate_colsplit_package,
+      &create_colsplit, &destroy, &validate_colsplit_node, &launch_colsplit, {}};
   return plugin;
 }
 
