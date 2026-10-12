@@ -781,7 +781,35 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
     COMMAND mirage_deepseek_v41_nvfp4_ffn_test)
   set_tests_properties(mirage_deepseek_v41_nvfp4_ffn_test PROPERTIES
     LABELS "cuda;sm121;nvfp4" TIMEOUT 900)
+
+  # Column-split V6 FFN (colsplit2 half blocks): both ranks in lockstep on one
+  # GPU against the EP2 owners' y0 + y1 and finish(), byte for byte, with the
+  # production MIRAGE_V41_NVFP4_STAGE_W2=1 and without it.
+  add_executable(mirage_deepseek_v41_nvfp4_colsplit_prefill_test tests/v41_nvfp4_colsplit_prefill_test.cu)
+  target_compile_features(mirage_deepseek_v41_nvfp4_colsplit_prefill_test PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_nvfp4_colsplit_prefill_test PRIVATE include cuda)
+  target_link_libraries(mirage_deepseek_v41_nvfp4_colsplit_prefill_test PRIVATE
+    mirage_deepseek_v41_prefill_ffn CUDA::cudart Threads::Threads)
+  target_compile_options(mirage_deepseek_v41_nvfp4_colsplit_prefill_test PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+  add_test(NAME mirage_deepseek_v41_nvfp4_colsplit_prefill_test
+    COMMAND mirage_deepseek_v41_nvfp4_colsplit_prefill_test)
+  add_test(NAME mirage_deepseek_v41_nvfp4_colsplit_prefill_test_stage_w2
+    COMMAND ${CMAKE_COMMAND} -E env MIRAGE_V41_NVFP4_STAGE_W2=1
+      $<TARGET_FILE:mirage_deepseek_v41_nvfp4_colsplit_prefill_test>)
+  set_tests_properties(mirage_deepseek_v41_nvfp4_colsplit_prefill_test
+    mirage_deepseek_v41_nvfp4_colsplit_prefill_test_stage_w2 PROPERTIES
+    LABELS "cuda;sm121;nvfp4" TIMEOUT 900)
 endif()
+
+# CPU gate of the column split's deterministic V6 waves (identical on both
+# ranks whatever the Expert arrival order; cuda/prefill_colsplit_waves_v41.hpp).
+add_executable(mirage_deepseek_v41_prefill_colsplit_waves_test tests/v41_prefill_colsplit_waves_test.cpp)
+target_compile_features(mirage_deepseek_v41_prefill_colsplit_waves_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_prefill_colsplit_waves_test PRIVATE cuda)
+target_compile_options(mirage_deepseek_v41_prefill_colsplit_waves_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_prefill_colsplit_waves_test COMMAND mirage_deepseek_v41_prefill_colsplit_waves_test)
+set_tests_properties(mirage_deepseek_v41_prefill_colsplit_waves_test PROPERTIES LABELS "contract" TIMEOUT 60)
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/LICENSES")
 foreach(license DeepSeek-MIT.txt TileLang-MIT.txt CUTLASS-BSD-3-Clause.txt Header-notices.txt Apache-2.0.txt)

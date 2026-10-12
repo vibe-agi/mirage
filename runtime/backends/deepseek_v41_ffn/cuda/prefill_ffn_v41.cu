@@ -35,7 +35,19 @@
 // + ring), so no live slot is ever overwritten. 16 warps share a 3-stage
 // cp.async activation ring and cooperatively stream / convert the weight
 // columns (FP4 -> E4M3) into double-buffered shared memory.
+//
+// Column split (mirage_v41_prefill_ffn_create_colsplit, colsplit2 packages):
+// every rank applies all 384 Experts to its column half. A wave's up
+// projections + SwiGLU write this rank's 1152 SwiGLU columns of every pair
+// rank-major, one TP2 all-gather completes the rows, the down projection
+// writes this rank's 2560 output columns into a ring of half rows, and the
+// combine keeps the two EP2 owners' sums apart (y_A: Experts < 192, y_B: the
+// rest, each in ascending id) until partial() adds them: fl(y0 + y1), the EP2
+// all-reduce's result. Waves are deterministic (prefill_colsplit_waves_v41.hpp)
+// because each one carries a collective.
 #include "prefill_ffn_v41.cuh"
+#include "prefill_colsplit_waves_v41.hpp"
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
 #include "nvfp4_projection.cuh"
 #endif
@@ -83,7 +95,10 @@ using mirage::backends::deepseek_v41_ffn::nvfp4_projection_workspace_bytes;
 constexpr int kHidden = MIRAGE_V41_PREFILL_HIDDEN;  // 5120
 constexpr int kInter = MIRAGE_V41_PREFILL_INTER;    // 2304
 constexpr int kExperts = MIRAGE_V41_PREFILL_EXPERTS;
-constexpr int kOwned = MIRAGE_V41_PREFILL_OWNED;
+constexpr int kOwned = MIRAGE_V41_PREFILL_OWNED;        // an EP2 owner's local Experts
+constexpr int kMaxOwned = MIRAGE_V41_PREFILL_MAX_OWNED;  // a column-split rank's: all of them
+constexpr int kHalf = kHidden / 2;                      // column split: output columns per rank
+static_assert(kMaxOwned == kExperts && kOwned * 2 == kExperts);
 constexpr int kTopK = MIRAGE_V41_PREFILL_TOP_K;
 constexpr int kMaxRows = MIRAGE_V41_PREFILL_MAX_ROWS;
 constexpr int kMaxIntervals = MIRAGE_V41_PREFILL_MAX_INTERVALS;
@@ -265,25 +280,26 @@ __global__ void expand_rows_kernel(const __grid_constant__ Intervals intervals,
   row_ids[index] = intervals.begin[i] + (index - intervals.offset[i]);
 }
 
-// Mapped host block of a context: counts [0, 192), route check status [192],
-// publication flag [193], route ids of spans of <= kSpanRows rows from
-// kHostRoutes on ([rows][6]).
-constexpr int kHostStatus = kOwned;
-constexpr int kHostFlag = kOwned + 1;
-constexpr int kHostRoutes = 256;
+// Mapped host block of a context: counts [0, owned) (owned <= 384), route
+// check status [384], publication flag [385], route ids of spans of <=
+// kSpanRows rows from kHostRoutes on ([rows][6]).
+constexpr int kHostStatus = kMaxOwned;
+constexpr int kHostFlag = kMaxOwned + 1;
+constexpr int kHostRoutes = 512;
 constexpr int kSpanRows = MIRAGE_V41_PREFILL_SPAN_ROWS;
 constexpr int kHostWords = kHostRoutes + kSpanRows * kTopK;
+static_assert(kHostRoutes > kHostFlag);
 
 // route(): this owner's counts, the status word and (span_words > 0) the route
 // ids into the mapped host block, then the call's sequence number in the flag
 // word after a system-scope fence: once the host sees the flag, the rest is
 // visible.
-__global__ void __launch_bounds__(256) publish_route_kernel(const uint32_t* __restrict__ counts,
+__global__ void __launch_bounds__(256) publish_route_kernel(const uint32_t* __restrict__ counts, int owned,
                                                             const uint32_t* __restrict__ status,
                                                             const int32_t* __restrict__ route_ids, int span_words,
                                                             uint32_t* host, uint32_t sequence) {
   volatile uint32_t* out = host;
-  for (int i = static_cast<int>(threadIdx.x); i < kOwned; i += static_cast<int>(blockDim.x)) out[i] = counts[i];
+  for (int i = static_cast<int>(threadIdx.x); i < owned; i += static_cast<int>(blockDim.x)) out[i] = counts[i];
   for (int i = static_cast<int>(threadIdx.x); i < span_words; i += static_cast<int>(blockDim.x))
     out[kHostRoutes + i] = static_cast<uint32_t>(route_ids[i]);
   if (threadIdx.x == 0) out[kHostStatus] = *status;
@@ -303,19 +319,19 @@ __global__ void __launch_bounds__(320) zero_pairs_kernel(uint16_t* __restrict__ 
 }
 
 // predict(): this owner's per-Expert counts of speculative routes (no route
-// check; ids outside the owner are skipped).
+// check; ids outside the owner's local Experts [first, first + owned) are skipped).
 __global__ void __launch_bounds__(256) predict_counts_kernel(const int32_t* __restrict__ route_ids, int routes,
-                                                             int owner, uint32_t* __restrict__ counts) {
+                                                             int first, int owned, uint32_t* __restrict__ counts) {
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (i >= routes) return;
-  const int local = route_ids[i] - owner * kOwned;
-  if (local >= 0 && local < kOwned) atomicAdd(counts + local, 1U);
+  const int local = route_ids[i] - first;
+  if (local >= 0 && local < owned) atomicAdd(counts + local, 1U);
 }
 
 // The decode route check (ids in [0, 384), distinct in the row) and this owner's
 // counts. status bit 0: a bad route.
 __global__ void __launch_bounds__(256) validate_rows_kernel(const int32_t* __restrict__ route_ids,
-                                                            int rows, int owner,
+                                                            int rows, int first, int owned,
                                                             uint32_t* __restrict__ counts,
                                                             int32_t* __restrict__ row_count,
                                                             uint32_t* __restrict__ status) {
@@ -339,8 +355,8 @@ __global__ void __launch_bounds__(256) validate_rows_kernel(const int32_t* __res
   }
 #pragma unroll
   for (int s = 0; s < kTopK; ++s) {
-    const int e = ids[s] - owner * kOwned;
-    if (e >= 0 && e < kOwned) {
+    const int e = ids[s] - first;
+    if (e >= 0 && e < owned) {
       ++local;
       atomicAdd(counts + e, 1U);
     }
@@ -348,18 +364,18 @@ __global__ void __launch_bounds__(256) validate_rows_kernel(const int32_t* __res
   row_count[row] = local;
 }
 
-__global__ void scan_counts_kernel(const uint32_t* __restrict__ counts, int32_t* __restrict__ offsets) {
-  __shared__ int32_t values[kOwned];
-  const int t = static_cast<int>(threadIdx.x);
-  if (t < kOwned) values[t] = static_cast<int32_t>(counts[t]);
+__global__ void scan_counts_kernel(const uint32_t* __restrict__ counts, int owned, int32_t* __restrict__ offsets) {
+  __shared__ int32_t values[kMaxOwned];
+  for (int i = static_cast<int>(threadIdx.x); i < owned; i += static_cast<int>(blockDim.x))
+    values[i] = static_cast<int32_t>(counts[i]);
   __syncthreads();
-  if (t == 0) {
+  if (threadIdx.x == 0) {
     int32_t sum = 0;
-    for (int e = 0; e < kOwned; ++e) {
+    for (int e = 0; e < owned; ++e) {
       offsets[e] = sum;
       sum += values[e];
     }
-    offsets[kOwned] = sum;
+    offsets[owned] = sum;
   }
 }
 
@@ -367,12 +383,12 @@ __global__ void scan_counts_kernel(const uint32_t* __restrict__ counts, int32_t*
 // pair_row / pair_weight / pair_rank (index among the row's owned routes in
 // ascending id) and row_pair[row][rank].
 __global__ void __launch_bounds__(256) place_pairs_kernel(
-    const int32_t* __restrict__ route_ids, const float* __restrict__ route_weights, int rows, int owner,
+    const int32_t* __restrict__ route_ids, const float* __restrict__ route_weights, int rows, int first,
     const int32_t* __restrict__ offsets, const int32_t* __restrict__ row_count, int32_t* __restrict__ pair_row,
     float* __restrict__ pair_weight, int32_t* __restrict__ pair_rank, int32_t* __restrict__ row_pair) {
   __shared__ int warp_totals[8];
   const int local = static_cast<int>(blockIdx.x);
-  const int expert = owner * kOwned + local;
+  const int expert = first + local;
   const int lane = static_cast<int>(threadIdx.x & 31), warp = static_cast<int>(threadIdx.x >> 5);
   int base = offsets[local];
   for (int chunk = 0; chunk < rows; chunk += 256) {
@@ -383,7 +399,7 @@ __global__ void __launch_bounds__(256) place_pairs_kernel(
       for (int s = 0; s < kTopK; ++s) {
         const int id = route_ids[row * kTopK + s];
         if (id == expert) slot = s;
-        rank += id >= owner * kOwned && id < expert;
+        rank += id >= first && id < expert;
       }
     }
     const unsigned ballot = __ballot_sync(0xffffffffU, slot >= 0);
@@ -408,24 +424,27 @@ __global__ void __launch_bounds__(256) place_pairs_kernel(
 }
 
 // Tiny layers (<= kSmallRows rows): expand_rows + validate_rows + scan_counts +
-// place_pairs + zero_rows (y of rows without an owned route) + publish_route
-// in one CTA, with the same results (integers; pairs numbered by (Expert,
-// row)); given routes are copied into the workspace here as well.
+// place_pairs + zero_rows (y of rows without an owned route; y null: none)
+// + publish_route in one CTA, with the same results (integers; pairs numbered
+// by (Expert, row)); given routes are copied into the workspace here as well.
+// Local Experts [first, first + owned), owned <= kMaxOwned (strided by the
+// CTA's threads).
 constexpr int kSmallRows = 16;
 __global__ void __launch_bounds__(256) plan_small_kernel(
     const __grid_constant__ Intervals intervals, const int32_t* __restrict__ source_ids,
-    const float* __restrict__ source_weights, int rows, int owner, int32_t* __restrict__ row_ids,
+    const float* __restrict__ source_weights, int rows, int first, int owned, int32_t* __restrict__ row_ids,
     int32_t* __restrict__ route_ids, float* __restrict__ route_weights, uint32_t* __restrict__ counts_out,
     int32_t* __restrict__ offsets_out, uint32_t* __restrict__ status_out, int32_t* __restrict__ row_count,
     int32_t* __restrict__ pair_row, float* __restrict__ pair_weight, int32_t* __restrict__ pair_rank,
     int32_t* __restrict__ row_pair, float* __restrict__ y, uint32_t* host, uint32_t sequence) {
-  __shared__ uint32_t counts[kOwned];
-  __shared__ int32_t offsets[kOwned + 1];
+  __shared__ uint32_t counts[kMaxOwned];
+  __shared__ int32_t offsets[kMaxOwned + 1];
   __shared__ int32_t local_count[kSmallRows];
   __shared__ int32_t ids[kSmallRows * kTopK];
   __shared__ uint32_t bad;
   const int t = static_cast<int>(threadIdx.x);
-  if (t < kOwned) counts[t] = 0U;
+  const int threads = static_cast<int>(blockDim.x);
+  for (int e = t; e < owned; e += threads) counts[e] = 0U;
   if (t == 0) bad = 0U;
   if (t < rows * kTopK) {
     ids[t] = source_ids[t];
@@ -453,8 +472,8 @@ __global__ void __launch_bounds__(256) plan_small_kernel(
       local = 0;
 #pragma unroll
       for (int s = 0; s < kTopK; ++s) {
-        const int e = ids[t * kTopK + s] - owner * kOwned;
-        if (e >= 0 && e < kOwned) {
+        const int e = ids[t * kTopK + s] - first;
+        if (e >= 0 && e < owned) {
           ++local;
           atomicAdd(&counts[e], 1U);
         }
@@ -466,24 +485,25 @@ __global__ void __launch_bounds__(256) plan_small_kernel(
   __syncthreads();
   if (t == 0) {
     int32_t sum = 0;
-    for (int e = 0; e < kOwned; ++e) {
+    for (int e = 0; e < owned; ++e) {
       offsets[e] = sum;
       sum += static_cast<int32_t>(counts[e]);
     }
-    offsets[kOwned] = sum;
+    offsets[owned] = sum;
   }
   __syncthreads();
-  if (t < kOwned) {
-    counts_out[t] = counts[t];
-    offsets_out[t] = offsets[t];
+  for (int e = t; e < owned; e += threads) {
+    counts_out[e] = counts[e];
+    offsets_out[e] = offsets[e];
   }
   if (t == 0) {
-    offsets_out[kOwned] = offsets[kOwned];
+    offsets_out[owned] = offsets[owned];
     *status_out = bad;
   }
-  if (t < kOwned && counts[t] != 0U) {  // Expert t's pairs in ascending row order
-    const int expert = owner * kOwned + t;
-    int pair = offsets[t];
+  for (int e = t; e < owned; e += threads) {  // Expert e's pairs in ascending row order
+    if (counts[e] == 0U) continue;
+    const int expert = first + e;
+    int pair = offsets[e];
     for (int row = 0; row < rows; ++row) {
       if (local_count[row] <= 0) continue;
       int slot = -1, rank = 0;
@@ -491,7 +511,7 @@ __global__ void __launch_bounds__(256) plan_small_kernel(
       for (int s = 0; s < kTopK; ++s) {
         const int id = ids[row * kTopK + s];
         if (id == expert) slot = s;
-        rank += id >= owner * kOwned && id < expert;
+        rank += id >= first && id < expert;
       }
       if (slot < 0) continue;
       pair_row[pair] = row;
@@ -501,11 +521,12 @@ __global__ void __launch_bounds__(256) plan_small_kernel(
       ++pair;
     }
   }
-  for (int i = t; i < rows * (kHidden / 4); i += static_cast<int>(blockDim.x))
-    if (local_count[i / (kHidden / 4)] == 0) reinterpret_cast<float4*>(y)[i] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+  if (y != nullptr)
+    for (int i = t; i < rows * (kHidden / 4); i += threads)
+      if (local_count[i / (kHidden / 4)] == 0) reinterpret_cast<float4*>(y)[i] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
   // Publication (publish_route_kernel).
   volatile uint32_t* out = host;
-  for (int i = t; i < kOwned; i += static_cast<int>(blockDim.x)) out[i] = counts[i];
+  for (int i = t; i < owned; i += threads) out[i] = counts[i];
   const int span_words = rows <= kSpanRows ? rows * kTopK : 0;
   for (int i = t; i < span_words; i += static_cast<int>(blockDim.x)) out[kHostRoutes + i] = static_cast<uint32_t>(ids[i]);
   if (t == 0) out[kHostStatus] = bad;
@@ -515,6 +536,8 @@ __global__ void __launch_bounds__(256) plan_small_kernel(
 }
 
 // ------------------------------------------------------------------ grouped GEMM
+// EP2 launches (an owner holds at most kOwned Experts); the column split
+// launches its own deterministic waves (launch_colsplit_wave).
 constexpr int kMaxWaveExperts = kOwned;
 // One launch: pair ranges [pair_begin, pair_end) of owned Experts in any
 // order (pairs are numbered by (Expert, row)); each range's pairs use the
@@ -1301,17 +1324,138 @@ __global__ void __launch_bounds__(320) zero_rows_kernel(const int32_t* __restric
   for (int i = 0; i < 4; ++i) target[i] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
 }
 
+// ---- column split ----------------------------------------------------------
+// The a pairs of a row below split_pair (its Experts < 192) feed y_A, the rest
+// y_B: row_pair lists the row's pairs in ascending Expert id, and pairs are
+// numbered by (Expert, row).
+__device__ __forceinline__ int split_routes(const int32_t* __restrict__ row_pair, int row, int count,
+                                            int split_pair) {
+  int a = 0;
+  for (int j = 0; j < count; ++j) a += row_pair[row * kTopK + j] < split_pair ? 1 : 0;
+  return a;
+}
+
+// Rank-major gathered SwiGLU halves -> full rows: row[pair] = half0[pair] ++
+// half1[pair] (2 x 1152 BF16 = 2 x 144 uint4), BF16 bits copied unchanged.
+__global__ void __launch_bounds__(288) colsplit_rows_kernel(const uint4* __restrict__ halves, int pairs,
+                                                            uint4* __restrict__ rows) {
+  const int pair = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
+  const int half = t / 144, word = t % 144;
+  rows[static_cast<std::size_t>(pair) * 288 + t] =
+      halves[(static_cast<std::size_t>(half) * pairs + pair) * 144 + word];
+}
+
+// The EP2 combine with the two owners' sums kept apart: per row (its first
+// pair in [pair0, pair_end) leads), over this rank's 2560 columns, y_A = (+0 at
+// the row's first Expert < 192, else y_A) + its pair outputs below split_pair,
+// y_B likewise from its first Expert >= 192, each in ascending Expert id: the
+// decode owner subsets' own orders, whatever the waves' slicing.
+__global__ void __launch_bounds__(320) colsplit_combine_kernel(const int32_t* __restrict__ pair_row,
+                                                               const int32_t* __restrict__ pair_rank,
+                                                               const int32_t* __restrict__ row_pair,
+                                                               const int32_t* __restrict__ row_count,
+                                                               const uint16_t* __restrict__ pair_out, int ring,
+                                                               int pair0, int pair_end, int split_pair,
+                                                               float* __restrict__ y_a, float* __restrict__ y_b) {
+  const int p = pair0 + static_cast<int>(blockIdx.x);
+  const int row = pair_row[p], rank = pair_rank[p];
+  if (rank > 0 && row_pair[row * kTopK + rank - 1] >= pair0) return;
+  const int count = row_count[row];
+  const int a = split_routes(row_pair, row, count, split_pair);
+  const int column = 8 * static_cast<int>(threadIdx.x);
+  bool b = rank >= a;
+  float* target = (b ? y_b : y_a) + static_cast<std::size_t>(row) * kHalf + column;
+  float acc[8];
+  if (rank == (b ? a : 0)) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0F;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; i += 4) {
+      const float4 v = *reinterpret_cast<const float4*>(target + i);
+      acc[i] = v.x;
+      acc[i + 1] = v.y;
+      acc[i + 2] = v.z;
+      acc[i + 3] = v.w;
+    }
+  }
+  for (int j = rank; j < count; ++j) {
+    const int pair = row_pair[row * kTopK + j];
+    if (pair >= pair_end) break;
+    if (!b && j == a) {  // the row's first Expert >= 192: y_A is complete, y_B starts at +0
+#pragma unroll
+      for (int i = 0; i < 8; i += 4)
+        *reinterpret_cast<float4*>(target + i) = make_float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
+      b = true;
+      target = y_b + static_cast<std::size_t>(row) * kHalf + column;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[i] = 0.0F;
+    }
+    const uint4 v = *reinterpret_cast<const uint4*>(pair_out + static_cast<std::size_t>(pair % ring) * kHalf + column);
+    const unsigned words[4]{v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      acc[2 * w] = __fadd_rn(acc[2 * w], bf16_bits_to_float(words[w] & 0xffffU));
+      acc[2 * w + 1] = __fadd_rn(acc[2 * w + 1], bf16_bits_to_float(words[w] >> 16));
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; i += 4)
+    *reinterpret_cast<float4*>(target + i) = make_float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
+}
+
+// A row with no Expert < 192 (>= 192) never writes y_A (y_B): the decode
+// owner's memset (+0) of that subset.
+__global__ void __launch_bounds__(320) colsplit_zero_kernel(const int32_t* __restrict__ row_pair,
+                                                            const int32_t* __restrict__ row_count, int split_pair,
+                                                            float* __restrict__ y_a, float* __restrict__ y_b) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int count = row_count[row];
+  const int a = split_routes(row_pair, row, count, split_pair);
+  const std::size_t at = static_cast<std::size_t>(row) * kHalf + 8 * threadIdx.x;
+  const float4 zero = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+  if (a == 0) {
+    *reinterpret_cast<float4*>(y_a + at) = zero;
+    *reinterpret_cast<float4*>(y_a + at + 4) = zero;
+  }
+  if (a == count) {
+    *reinterpret_cast<float4*>(y_b + at) = zero;
+    *reinterpret_cast<float4*>(y_b + at + 4) = zero;
+  }
+}
+
+// y_A = fl(y_A + y_B) over this rank's half: the EP2 FP32 all-reduce of the two
+// owners' partials (one round-to-nearest add, commutative).
+__global__ void __launch_bounds__(256) colsplit_sum_kernel(float* __restrict__ y_a, const float* __restrict__ y_b,
+                                                           long long count4) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count4) return;
+  float4 a = reinterpret_cast<const float4*>(y_a)[i];
+  const float4 b = reinterpret_cast<const float4*>(y_b)[i];
+  a.x = __fadd_rn(a.x, b.x);
+  a.y = __fadd_rn(a.y, b.y);
+  a.z = __fadd_rn(a.z, b.z);
+  a.w = __fadd_rn(a.w, b.w);
+  reinterpret_cast<float4*>(y_a)[i] = a;
+}
+
 // branch = bf16(y + shared) (deepseek_v41_combine / ffn_finish); with hc the
 // ffn_finish hc_post of all four copies of the thread's columns (in place ok).
+// half_rows 0: y is [rows][5120]; else the column split's gathered rank-major
+// halves [2][half_rows][2560].
 __global__ void __launch_bounds__(256) finish_kernel(const float* __restrict__ y,
                                                      const uint16_t* __restrict__ shared,
                                                      const int32_t* __restrict__ row_ids,
-                                                     MirageV41PrefillHc hc, uint16_t* branch_out) {
+                                                     MirageV41PrefillHc hc, uint16_t* branch_out, int half_rows) {
   const int compact = static_cast<int>(blockIdx.y);
   const int column = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) * 2;
   if (column >= kHidden) return;
   const std::size_t row = static_cast<std::size_t>(row_ids[compact]);
-  const float2 routed = *reinterpret_cast<const float2*>(y + static_cast<std::size_t>(compact) * kHidden + column);
+  const float* routed_at =
+      half_rows == 0 ? y + static_cast<std::size_t>(compact) * kHidden + column
+                     : y + static_cast<std::size_t>(column / kHalf) * half_rows * kHalf +
+                           static_cast<std::size_t>(compact) * kHalf + column % kHalf;
+  const float2 routed = *reinterpret_cast<const float2*>(routed_at);
   const unsigned shared_pair =
       *reinterpret_cast<const unsigned*>(shared + static_cast<std::size_t>(compact) * kHidden + column);
   const float branch[2]{bf16_round(__fadd_rn(routed.x, bf16_bits_to_float(shared_pair & 0xffffU))),
@@ -1379,8 +1523,8 @@ Layout layout(V41ExpertBackend backend, int max_rows, int max_wave_pairs) {
   l.route_weights = take(rows * kTopK * 4);
   l.x_fp8 = take(rows * kHidden);
   l.x_scale = take(rows * (kHidden / 32) * 4);
-  l.counts = take(kOwned * 4);
-  l.offsets = take((kOwned + 1) * 4);
+  l.counts = take(kMaxOwned * 4);
+  l.offsets = take((kMaxOwned + 1) * 4);
   l.status = take(4);
   l.row_count = take(rows * 4);
   l.row_pair = take(rows * kTopK * 4);
@@ -1489,6 +1633,9 @@ int choose_bm(int pairs, int experts, int forced) {
 // ------------------------------------------------------------------ context
 struct MirageV41PrefillFfn {
   int max_rows{}, max_wave_pairs{}, wave_target{}, owner{};
+  // Local Experts [first, first + owned): an EP2 owner's 192 from owner * 192,
+  // or all 384 from 0 with the column split.
+  int first{}, owned{v41_prefill::kOwned};
   V41ExpertBackend backend{V41ExpertBackend::mxfp4_v1};
   int layer_target{};  // this layer's auto-launch threshold
   uint8_t* workspace{};
@@ -1510,20 +1657,30 @@ struct MirageV41PrefillFfn {
   bool pending{}, pending_empty{};  // route enqueued, not yet consumed (poll / route())
   int rows{};
   const MirageV41PrefillFfnWeights* weights{};
-  uint32_t counts[v41_prefill::kOwned]{};
-  int offsets[v41_prefill::kOwned + 1]{};
+  uint32_t counts[v41_prefill::kMaxOwned]{};
+  int offsets[v41_prefill::kMaxOwned + 1]{};
   // Arrival bookkeeping. Experts arrive in any order; their not yet launched
   // pairs [launch_begin, offsets[e + 1]) wait in the queue. Pair outputs live
   // in a ring of max_wave_pairs slots (slot = pair % max_wave_pairs): a pair can
   // be launched only inside the window [combined, combined + max_wave_pairs),
   // `combined` = the first pair not yet added to y (all lower Experts done).
-  bool arrived[v41_prefill::kOwned]{};
-  const void* block[v41_prefill::kOwned]{};
-  int launch_begin[v41_prefill::kOwned]{};  // first pair of e not yet launched
-  int queued_pairs{};                        // arrived, not yet launched
-  int combined{};                            // pairs [0, combined) are in y
-  int frontier{};                            // the owned Expert holding pair `combined`
+  bool arrived[v41_prefill::kMaxOwned]{};
+  const void* block[v41_prefill::kMaxOwned]{};
+  int launch_begin[v41_prefill::kMaxOwned]{};  // first pair of e not yet launched
+  int queued_pairs{};                           // arrived, not yet launched
+  int combined{};                               // pairs [0, combined) are in y
+  int frontier{};                               // the owned Expert holding pair `combined`
   int waves{};
+  // Column split (mirage_v41_prefill_ffn_create_colsplit): this rank's column
+  // half, the TP2 all-gather between each wave's up and down projections, the
+  // layer's deterministic waves (they replace the EP2 queue above) and the
+  // first pair of an Expert >= 192 (pairs below it feed y_A, the rest y_B).
+  bool colsplit{};
+  int split_rank{};
+  void* split_opaque{};
+  int (*split_gather)(void*, void*, size_t, cudaStream_t){};
+  v41_prefill::ColsplitWaves split_waves{};
+  int split_pair{};
   bool nv_stage_w2{};
   std::uint64_t nv_staged_w2_calls{};
   // Test hooks (null in serving): debug copies of the up GEMM's BF16 values.
@@ -1793,14 +1950,15 @@ cudaError_t launch_wave(MirageV41PrefillFfn* f, Wave& wave, int pairs, cudaStrea
 // that starts at the frontier (one combine on the side stream).
 cudaError_t advance(MirageV41PrefillFfn* f, cudaStream_t stream) {
   const int first = f->combined;
-  while (f->frontier < kOwned &&
+  const int owned = f->owned;
+  while (f->frontier < owned &&
          (f->counts[f->frontier] == 0 || (f->arrived[f->frontier] &&
                                           f->launch_begin[f->frontier] == f->offsets[f->frontier + 1]))) {
     ++f->frontier;
   }
-  int last = f->frontier < kOwned ? f->offsets[f->frontier] : f->offsets[kOwned];
+  int last = f->frontier < owned ? f->offsets[f->frontier] : f->offsets[owned];
   // A frontier Expert larger than the ring is combined in launched pieces.
-  if (f->frontier < kOwned && f->arrived[f->frontier]) last = f->launch_begin[f->frontier];
+  if (f->frontier < owned && f->arrived[f->frontier]) last = f->launch_begin[f->frontier];
   if (last == first) return cudaSuccess;
   cudaError_t status;
   // Tiny layers combine on the caller's stream (no cross-stream hop per launch).
@@ -1826,7 +1984,7 @@ cudaError_t launch_queued(MirageV41PrefillFfn* f, cudaStream_t stream) {
     Wave wave{};
     int pairs = 0, zeroed = 0;
     const int window = f->combined + f->max_wave_pairs;
-    for (int e = 0; e < kOwned && pairs < f->max_wave_pairs; ++e) {
+    for (int e = 0; e < f->owned && pairs < f->max_wave_pairs; ++e) {
       if (!f->arrived[e]) continue;
       const int begin = f->launch_begin[e], end = std::min(f->offsets[e + 1], window);
       if (begin >= end) continue;
@@ -1874,7 +2032,165 @@ void reset_layer(MirageV41PrefillFfn* f) {
   f->combined = 0;
   f->frontier = 0;
   f->waves = 0;
+  f->split_waves.reset(f->offsets, 0, 1);
+  f->split_pair = 0;
 }
+
+// ---- column split (host) -----------------------------------------------------
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+namespace cs = mirage::backends::deepseek_v41_ffn::colsplit;
+constexpr int kUpHalf = static_cast<int>(cs::up_rows);  // 1152 SwiGLU columns per rank
+static_assert(static_cast<int>(cs::down_rows) == kHalf && kUpHalf * 2 == kInter);
+
+// One colsplit2 projection half at `base` (a block's projection offset or a
+// staged copy of that span): N halved, the full layout's K.
+Nvfp4ProjectionView colsplit_view(const std::uint8_t* base, int projection) {
+  return {base, base + cs::scale_offset, reinterpret_cast<const float*>(base + cs::weight_scale_2_offset),
+          reinterpret_cast<const float*>(base + cs::input_scale_offset), projection == 1 ? kHalf : kUpHalf,
+          projection == 1 ? kInter : kHidden};
+}
+
+// y_A (this rank's half slot) and y_B (the peer's slot, until the gather).
+float* colsplit_y(MirageV41PrefillFfn* f, bool second) {
+  const int slot = second ? 1 - f->split_rank : f->split_rank;
+  return f->ptr<float>(f->at.y) + static_cast<std::size_t>(slot) * f->rows * kHalf;
+}
+
+// Adds pairs [combined, last) (all launched) to y_A / y_B: on the side stream
+// behind the caller's last down GEMM, or on the caller's stream for tiny layers.
+cudaError_t colsplit_combine(MirageV41PrefillFfn* f, int last, cudaStream_t stream) {
+  const int first = f->combined;
+  if (last == first) return cudaSuccess;
+  cudaError_t status;
+  const cudaStream_t combine_stream = f->one_stream ? stream : f->side;
+  if (!f->one_stream && ((status = cudaEventRecord(f->down_done, stream)) != cudaSuccess ||
+                         (status = cudaStreamWaitEvent(f->side, f->down_done, 0)) != cudaSuccess))
+    return status;
+  colsplit_combine_kernel<<<static_cast<unsigned>(last - first), 320, 0, combine_stream>>>(
+      f->ptr<int32_t>(f->at.pair_row), f->ptr<int32_t>(f->at.pair_rank), f->ptr<int32_t>(f->at.row_pair),
+      f->ptr<int32_t>(f->at.row_count), f->ptr<uint16_t>(f->at.pair_out), f->max_wave_pairs, first, last,
+      f->split_pair, colsplit_y(f, false), colsplit_y(f, true));
+  if ((status = cudaGetLastError()) == cudaSuccess) status = cudaEventRecord(f->combine_done, combine_stream);
+  f->combined = last;
+  return status;
+}
+
+// One deterministic wave [p0, p1) (prefill_colsplit_waves_v41.hpp), in the EP2
+// wave's piece and 512-row chunking (one Expert per projection call, never
+// across the ring's end). Phase 1, per chunk: W1 / W3 column halves of the
+// gathered BF16 rows (n = 1152, gate | up halves in nv_gate) and the row-
+// weighted SwiGLU of this rank's 1152 columns into the rank-major halves
+// [2][pairs][1152] (nv_hidden). One in-place all-gather of those halves, the
+// full rows [pairs][2304] (nv_up), then phase 2: W2 output half (n = 2560) of
+// the full rows into the ring of half rows (slot = pair % max_wave_pairs);
+// MIRAGE_V41_NVFP4_STAGE_W2 copies the half span to nv_gate (dead in phase 2)
+// for the aligned large-M path. A skipped Expert (block null) writes +0 halves
+// in both phases. Ends with the combine of the wave's pairs.
+cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t stream) {
+  const auto& waves = f->split_waves;
+  const int p0 = waves.begin(wave), p1 = waves.end(wave), pairs = p1 - p0;
+  const int ring = f->max_wave_pairs;
+  const auto* x = f->ptr<const __nv_bfloat16>(f->at.x_bf16);
+  auto* gate = f->ptr<__nv_bfloat16>(f->at.nv_gate);
+  auto* up = gate + static_cast<std::size_t>(ring) * kUpHalf;
+  auto* halves = f->ptr<__nv_bfloat16>(f->at.nv_hidden);
+  auto* mine = halves + static_cast<std::size_t>(f->split_rank) * pairs * kUpHalf;
+  auto* full = f->ptr<__nv_bfloat16>(f->at.nv_up);
+  auto* scratch = f->workspace + f->at.nv_scratch;
+  const auto up_bytes = nvfp4_projection_workspace_bytes(512, kUpHalf, kHidden);
+  const auto down_bytes = nvfp4_projection_workspace_bytes(512, kHalf, kInter);
+  const int first_expert = waves.first_expert(wave), last_expert = waves.last_expert(wave);
+  const auto piece = [&](int e, int& begin, int& end) {
+    begin = std::max(p0, f->offsets[e]);
+    end = std::min(p1, f->offsets[e + 1]);
+    return begin < end;
+  };
+  for (int e = first_expert; e <= last_expert; ++e) {
+    int begin, end;
+    if (!piece(e, begin, end)) continue;
+    const auto* block = static_cast<const std::uint8_t*>(f->block[e]);
+    for (int pair = begin; pair < end;) {
+      const int rows = std::min({512, end - pair, ring - pair % ring});
+      const int local = pair - p0;
+      cudaError_t status;
+      if (block == nullptr) {
+        status = cudaMemsetAsync(mine + static_cast<std::size_t>(local) * kUpHalf, 0,
+                                 static_cast<std::size_t>(rows) * kUpHalf * sizeof(__nv_bfloat16), stream);
+      } else {
+        const auto* row = f->ptr<int32_t>(f->at.pair_row) + pair;
+        auto* gate_row = gate + static_cast<std::size_t>(local) * kUpHalf;
+        auto* up_row = up + static_cast<std::size_t>(local) * kUpHalf;
+        status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(
+            x, f->rows, row, rows, colsplit_view(block + cs::w1_offset, 0), gate_row, scratch, up_bytes, stream);
+        if (status == cudaSuccess)
+          status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(
+              x, f->rows, row, rows, colsplit_view(block + cs::w3_offset, 2), up_row, scratch, up_bytes, stream);
+        if (status == cudaSuccess)
+          status = mirage::backends::deepseek_v41_ffn::nvfp4_row_weighted_swiglu(
+              gate_row, up_row, f->ptr<float>(f->at.pair_weight) + pair,
+              mine + static_cast<std::size_t>(local) * kUpHalf, rows, kUpHalf, stream);
+      }
+      if (status != cudaSuccess) return status;
+      pair += rows;
+    }
+  }
+  // Both ranks' SwiGLU halves of every pair: FP32 words, this rank's part at
+  // halves + rank * pairs * 1152 BF16 (mine).
+  if (f->split_gather(f->split_opaque, halves, static_cast<size_t>(pairs) * kUpHalf / 2, stream) == 0)
+    return cudaErrorLaunchFailure;
+  colsplit_rows_kernel<<<static_cast<unsigned>(pairs), 288, 0, stream>>>(reinterpret_cast<const uint4*>(halves),
+                                                                         pairs, reinterpret_cast<uint4*>(full));
+  if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+  // The previous wave's side-stream combine still reads its ring slots.
+  if (!f->one_stream)
+    if (cudaError_t status = cudaStreamWaitEvent(stream, f->combine_done, 0); status != cudaSuccess) return status;
+  auto* ring_out = f->ptr<__nv_bfloat16>(f->at.pair_out);
+  for (int e = first_expert; e <= last_expert; ++e) {
+    int begin, end;
+    if (!piece(e, begin, end)) continue;
+    const auto* block = static_cast<const std::uint8_t*>(f->block[e]);
+    for (int pair = begin; pair < end;) {
+      const int rows = std::min({512, end - pair, ring - pair % ring});
+      const int local = pair - p0;
+      auto* out = ring_out + static_cast<std::size_t>(pair % ring) * kHalf;
+      cudaError_t status;
+      if (block == nullptr) {
+        status = cudaMemsetAsync(out, 0, static_cast<std::size_t>(rows) * kHalf * sizeof(__nv_bfloat16), stream);
+      } else {
+        auto down_view = colsplit_view(block + cs::w2_offset, 1);
+        const bool packed_w2 = reinterpret_cast<std::uintptr_t>(down_view.weight) % 16 != 0 ||
+                               reinterpret_cast<std::uintptr_t>(down_view.block_scale) % 16 != 0;
+        status = cudaSuccess;
+        if (f->nv_stage_w2 && rows > 16 && packed_w2 && f->at.nv_up - f->at.nv_gate >= cs::projection_span) {
+          // nv_gate's gate/up halves are dead once the gather ran; the full
+          // rows (nv_up) stay untouched.
+          auto* staged = f->workspace + f->at.nv_gate;
+          status = cudaMemcpyAsync(staged, block + cs::w2_offset, cs::projection_span, cudaMemcpyDefault, stream);
+          down_view = colsplit_view(staged, 1);
+          ++f->nv_staged_w2_calls;
+        }
+        if (status == cudaSuccess)
+          status = nvfp4_project(full + static_cast<std::size_t>(local) * kInter, rows, down_view, out, scratch,
+                                 down_bytes, stream);
+      }
+      if (status != cudaSuccess) return status;
+      pair += rows;
+    }
+  }
+  ++f->waves;
+  return colsplit_combine(f, p1, stream);
+}
+
+// Every launchable wave, in order (a wave whose Experts are not all here yet
+// stops the run; a later call resumes there).
+cudaError_t launch_colsplit_ready(MirageV41PrefillFfn* f, cudaStream_t stream) {
+  for (int wave; (wave = f->split_waves.take(f->arrived)) >= 0;)
+    if (cudaError_t status = launch_colsplit_wave(f, wave, stream); status != cudaSuccess) return status;
+  return cudaSuccess;
+}
+#else
+cudaError_t launch_colsplit_ready(MirageV41PrefillFfn*, cudaStream_t) { return cudaErrorNotSupported; }
+#endif
 
 }  // namespace v41_prefill
 
@@ -1910,6 +2226,8 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create_for(V41ExpertBackend backen
   f->max_wave_pairs = max_wave_pairs;
   f->wave_target = wave_target_pairs;
   f->owner = owner;
+  f->first = owner * v41_prefill::kOwned;
+  f->owned = v41_prefill::kOwned;
   f->backend = backend;
   const char* stage_w2 = std::getenv("MIRAGE_V41_NVFP4_STAGE_W2");
   f->nv_stage_w2 = backend == V41ExpertBackend::nvfp4_v1 && stage_w2 != nullptr &&
@@ -1944,6 +2262,52 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create(int max_rows, int max_wave_
                                                      MirageV41PrefillFfn** out) {
   return mirage_v41_prefill_ffn_create_for(V41ExpertBackend::mxfp4_v1, max_rows, max_wave_pairs,
                                            wave_target_pairs, owner, workspace, workspace_bytes, out);
+}
+
+// The NVFP4 context with all 384 Experts local. Its buffers are the NVFP4
+// layout's: gate | up halves in nv_gate, the rank-major SwiGLU halves in
+// nv_hidden, the gathered full rows in nv_up, half rows in the pair ring and
+// y_A / y_B (then the gathered y) in y.
+extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int max_wave_pairs,
+                                                              int wave_target_pairs,
+                                                              const MirageV41PrefillColsplit* split,
+                                                              void* workspace, size_t workspace_bytes,
+                                                              MirageV41PrefillFfn** out) {
+  if (out == nullptr) return cudaErrorInvalidValue;
+  *out = nullptr;
+#ifndef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+  (void)max_rows;
+  (void)max_wave_pairs;
+  (void)wave_target_pairs;
+  (void)split;
+  (void)workspace;
+  (void)workspace_bytes;
+  return cudaErrorNotSupported;
+#else
+  if (split == nullptr || (split->rank != 0 && split->rank != 1) || split->all_gather == nullptr)
+    return cudaErrorInvalidValue;
+  MirageV41PrefillFfn* f{};
+  if (cudaError_t status = mirage_v41_prefill_ffn_create_for(V41ExpertBackend::nvfp4_v1, max_rows, max_wave_pairs,
+                                                             wave_target_pairs, 0, workspace, workspace_bytes, &f);
+      status != cudaSuccess)
+    return status;
+  f->colsplit = true;
+  f->first = 0;
+  f->owned = v41_prefill::kMaxOwned;
+  f->split_rank = split->rank;
+  f->split_opaque = split->opaque;
+  f->split_gather = split->all_gather;
+  *out = f;
+  return cudaSuccess;
+#endif
+}
+
+extern "C" int mirage_v41_prefill_ffn_owned(const MirageV41PrefillFfn* ffn) {
+  return ffn == nullptr ? 0 : ffn->owned;
+}
+
+extern "C" int mirage_v41_prefill_ffn_colsplit(const MirageV41PrefillFfn* ffn) {
+  return ffn != nullptr && ffn->colsplit ? 1 : 0;
 }
 
 extern "C" void mirage_v41_prefill_ffn_destroy(MirageV41PrefillFfn* ffn) {
@@ -2066,12 +2430,15 @@ cudaError_t enqueue_route(MirageV41PrefillFfn* f, const MirageV41PrefillFfnWeigh
       if ((status = cudaGetLastError()) != cudaSuccess) return status;
     }
     ++f->sequence;
+    // The column split zeroes its y_A / y_B rows in partial() (no row lacks a
+    // local route there).
     plan_small_kernel<<<1, 256, 0, stream>>>(
         list, given_ids != nullptr ? given_ids : route_ids, given_ids != nullptr ? given_weights : route_weights,
-        total, f->owner, row_ids, route_ids, route_weights, f->ptr<uint32_t>(f->at.counts),
+        total, f->first, f->owned, row_ids, route_ids, route_weights, f->ptr<uint32_t>(f->at.counts),
         f->ptr<int32_t>(f->at.offsets), f->ptr<uint32_t>(f->at.status), f->ptr<int32_t>(f->at.row_count),
         f->ptr<int32_t>(f->at.pair_row), f->ptr<float>(f->at.pair_weight), f->ptr<int32_t>(f->at.pair_rank),
-        f->ptr<int32_t>(f->at.row_pair), f->ptr<float>(f->at.y), f->host_device, f->sequence);
+        f->ptr<int32_t>(f->at.row_pair), f->colsplit ? nullptr : f->ptr<float>(f->at.y), f->host_device,
+        f->sequence);
     if ((status = cudaGetLastError()) != cudaSuccess) return status;
     const long long quads = static_cast<long long>(total) * (kHidden / 4);
     act_quant_kernel<<<static_cast<unsigned>((quads + 255) / 256), 256, 0, stream>>>(
@@ -2112,19 +2479,20 @@ cudaError_t enqueue_route(MirageV41PrefillFfn* f, const MirageV41PrefillFfnWeigh
   auto* device_counts = f->ptr<uint32_t>(f->at.counts);
   auto* status_word = f->ptr<uint32_t>(f->at.status);
   if ((status = cudaGetLastError()) != cudaSuccess ||
-      (status = cudaMemsetAsync(device_counts, 0, kOwned * 4, stream)) != cudaSuccess ||
+      (status = cudaMemsetAsync(device_counts, 0, static_cast<std::size_t>(f->owned) * 4, stream)) != cudaSuccess ||
       (status = cudaMemsetAsync(status_word, 0, 4, stream)) != cudaSuccess)
     return status;
-  validate_rows_kernel<<<(total + 255) / 256, 256, 0, stream>>>(route_ids, total, f->owner, device_counts,
-                                                                f->ptr<int32_t>(f->at.row_count), status_word);
-  scan_counts_kernel<<<1, 256, 0, stream>>>(device_counts, f->ptr<int32_t>(f->at.offsets));
-  place_pairs_kernel<<<kOwned, 256, 0, stream>>>(
-      route_ids, route_weights, total, f->owner, f->ptr<int32_t>(f->at.offsets), f->ptr<int32_t>(f->at.row_count),
+  validate_rows_kernel<<<(total + 255) / 256, 256, 0, stream>>>(route_ids, total, f->first, f->owned,
+                                                                device_counts, f->ptr<int32_t>(f->at.row_count),
+                                                                status_word);
+  scan_counts_kernel<<<1, 256, 0, stream>>>(device_counts, f->owned, f->ptr<int32_t>(f->at.offsets));
+  place_pairs_kernel<<<static_cast<unsigned>(f->owned), 256, 0, stream>>>(
+      route_ids, route_weights, total, f->first, f->ptr<int32_t>(f->at.offsets), f->ptr<int32_t>(f->at.row_count),
       f->ptr<int32_t>(f->at.pair_row), f->ptr<float>(f->at.pair_weight), f->ptr<int32_t>(f->at.pair_rank),
       f->ptr<int32_t>(f->at.row_pair));
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   ++f->sequence;
-  publish_route_kernel<<<1, 256, 0, stream>>>(device_counts, status_word, route_ids,
+  publish_route_kernel<<<1, 256, 0, stream>>>(device_counts, f->owned, status_word, route_ids,
                                               total <= kSpanRows ? total * kTopK : 0, f->host_device, f->sequence);
   if ((status = cudaGetLastError()) != cudaSuccess || (status = cudaEventRecord(f->counted, stream)) != cudaSuccess)
     return status;
@@ -2138,24 +2506,30 @@ cudaError_t consume_route(MirageV41PrefillFfn* f, uint32_t* counts, int32_t* ids
   f->pending = false;
   if (!f->pending_empty && f->host[kHostStatus] != 0) return cudaErrorInvalidValue;  // decode route check failed
   int sum = 0;
-  for (int e = 0; e < kOwned; ++e) {
+  for (int e = 0; e < f->owned; ++e) {
     f->counts[e] = f->pending_empty ? 0U : f->host[e];
     counts[e] = f->counts[e];
     f->offsets[e] = sum;
     sum += static_cast<int>(f->counts[e]);
   }
-  f->offsets[kOwned] = sum;
+  f->offsets[f->owned] = sum;
   // Rows kernels when every owned Expert holds <= 16 pairs (8-row variant up
   // to 8): a function of this layer's counts only, so every launch of the layer
   // (any arrival order, any slicing) takes the same path.
   uint32_t most = 0U;
-  for (int e = 0; e < kOwned; ++e) most = std::max(most, f->counts[e]);
+  for (int e = 0; e < f->owned; ++e) most = std::max(most, f->counts[e]);
   f->small_rows = !f->small_enabled || most > static_cast<uint32_t>(kSmallPairs) ? 0 : most <= 8U ? 8 : 16;
   if (ids != nullptr && f->rows > 0)
     std::memcpy(ids, f->host + kHostRoutes, static_cast<std::size_t>(f->rows) * kTopK * sizeof(int32_t));
   // Automatic (0): about four launches per layer, at least 2048 pairs each.
   f->layer_target = f->wave_target != 0 ? f->wave_target
                                         : std::min(f->max_wave_pairs, std::max(2048, (sum + 3) / 4));
+  if (f->colsplit) {
+    // The layer's waves and the y_A / y_B boundary: functions of the counts
+    // and the shared configuration only, the same on both ranks.
+    f->split_waves.reset(f->offsets, f->owned, ColsplitWaves::wave_pairs(sum, f->max_wave_pairs, f->wave_target));
+    f->split_pair = f->offsets[mirage::backends::deepseek_v41_ffn::colsplit::split_expert];
+  }
   f->routed = true;
   return cudaSuccess;
 }
@@ -2235,10 +2609,12 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_expert(MirageV41PrefillFfn* f, uin
   using namespace v41_prefill;
   if (f == nullptr || !f->routed || reinterpret_cast<std::uintptr_t>(block) % 4096 != 0)
     return cudaErrorInvalidValue;  // block == nullptr: skip the Expert (its pairs add +0)
-  const int local = static_cast<int>(expert) - f->owner * kOwned;
-  if (local < 0 || local >= kOwned || f->counts[local] == 0 || f->arrived[local]) return cudaErrorInvalidValue;
+  const int local = static_cast<int>(expert) - f->first;
+  if (local < 0 || local >= f->owned || f->counts[local] == 0 || f->arrived[local]) return cudaErrorInvalidValue;
   f->arrived[local] = true;
   f->block[local] = block;
+  // Column split: every wave this arrival completes launches now, in order.
+  if (f->colsplit) return launch_colsplit_ready(f, stream);
   f->launch_begin[local] = f->offsets[local];
   f->queued_pairs += static_cast<int>(f->counts[local]);
   return f->queued_pairs >= f->layer_target ? launch_queued(f, stream) : cudaSuccess;
@@ -2246,7 +2622,7 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_expert(MirageV41PrefillFfn* f, uin
 
 extern "C" cudaError_t mirage_v41_prefill_ffn_launch(MirageV41PrefillFfn* f, cudaStream_t stream) {
   if (f == nullptr || !f->routed) return cudaErrorInvalidValue;
-  return v41_prefill::launch_queued(f, stream);
+  return f->colsplit ? v41_prefill::launch_colsplit_ready(f, stream) : v41_prefill::launch_queued(f, stream);
 }
 
 extern "C" cudaError_t mirage_v41_prefill_ffn_predict(MirageV41PrefillFfn* f, const MirageV41PrefillFfnWeights* next,
@@ -2266,7 +2642,7 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_predict(MirageV41PrefillFfn* f, co
     total += rows[i].end - rows[i].begin;
     if (total > f->max_rows) return cudaErrorInvalidValue;
   }
-  std::memset(counts, 0, kOwned * sizeof(uint32_t));
+  std::memset(counts, 0, static_cast<std::size_t>(f->owned) * sizeof(uint32_t));
   if (total == 0 || f->rows == 0) return cudaSuccess;
   // Scratch: the shared Expert's output rows, unused from route() (which has
   // synchronized on everything before it) until partial() starts the shared
@@ -2293,19 +2669,20 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_predict(MirageV41PrefillFfn* f, co
                                                                                 logits, route_ids, route_weights);
     status = cudaGetLastError();
   }
-  if (status == cudaSuccess) status = cudaMemsetAsync(device_counts, 0, kOwned * 4, s);
+  const std::size_t count_bytes = static_cast<std::size_t>(f->owned) * 4;
+  if (status == cudaSuccess) status = cudaMemsetAsync(device_counts, 0, count_bytes, s);
   if (status == cudaSuccess) {
-    predict_counts_kernel<<<(total * kTopK + 255) / 256, 256, 0, s>>>(route_ids, total * kTopK, f->owner,
+    predict_counts_kernel<<<(total * kTopK + 255) / 256, 256, 0, s>>>(route_ids, total * kTopK, f->first, f->owned,
                                                                       device_counts);
     status = cudaGetLastError();
   }
   if (status == cudaSuccess)
-    status = cudaMemcpyAsync(f->host, device_counts, kOwned * 4, cudaMemcpyDeviceToHost, s);
+    status = cudaMemcpyAsync(f->host, device_counts, count_bytes, cudaMemcpyDeviceToHost, s);
   // Always drain: partial()'s shared Expert reuses the scratch.
   const cudaError_t drained = cudaStreamSynchronize(s);
   if (status == cudaSuccess) status = drained;
   if (status != cudaSuccess) return status;
-  std::memcpy(counts, f->host, kOwned * sizeof(uint32_t));
+  std::memcpy(counts, f->host, count_bytes);
   return cudaSuccess;
 }
 
@@ -2313,15 +2690,30 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
                                                       cudaStream_t stream) {
   using namespace v41_prefill;
   if (f == nullptr || !f->routed || y == nullptr || count == nullptr) return cudaErrorInvalidValue;
-  // Every queued pair fits once the frontier reaches it: drain in window steps.
-  while (f->queued_pairs > 0) {
-    const int before = f->queued_pairs;
-    if (cudaError_t status = launch_queued(f, stream); status != cudaSuccess) return status;
-    if (f->queued_pairs == before) return cudaErrorInvalidValue;  // stuck: the frontier Expert never arrived
+  if (f->colsplit) {
+    // The remaining waves, in order; one whose Experts never all arrived is
+    // an Expert with rows that never arrived.
+    if (cudaError_t status = launch_colsplit_ready(f, stream); status != cudaSuccess) return status;
+    if (f->split_waves.next() != f->split_waves.waves()) return cudaErrorInvalidValue;
+  } else {
+    // Every queued pair fits once the frontier reaches it: drain in window steps.
+    while (f->queued_pairs > 0) {
+      const int before = f->queued_pairs;
+      if (cudaError_t status = launch_queued(f, stream); status != cudaSuccess) return status;
+      if (f->queued_pairs == before) return cudaErrorInvalidValue;  // stuck: the frontier Expert never arrived
+    }
+    if (f->combined != f->offsets[f->owned]) return cudaErrorInvalidValue;  // an Expert with rows never arrived
   }
-  if (f->combined != f->offsets[kOwned]) return cudaErrorInvalidValue;  // an Expert with rows never arrived
   if (f->rows > 0) {
     cudaError_t status = cudaSuccess;
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+    if (f->colsplit) {  // rows without an Expert < 192 (>= 192): y_A (y_B) = +0
+      colsplit_zero_kernel<<<static_cast<unsigned>(f->rows), 320, 0, stream>>>(
+          f->ptr<int32_t>(f->at.row_pair), f->ptr<int32_t>(f->at.row_count), f->split_pair, colsplit_y(f, false),
+          colsplit_y(f, true));
+      status = cudaGetLastError();
+    } else
+#endif
     if (!f->one_stream) {  // tiny layers: plan_small_kernel wrote these rows' +0
       zero_rows_kernel<<<static_cast<unsigned>(f->rows), 320, 0, stream>>>(f->ptr<int32_t>(f->at.row_count),
                                                                           f->ptr<float>(f->at.y));
@@ -2340,7 +2732,8 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   if (f->backend == V41ExpertBackend::nvfp4_v1 && f->rows > 0) {
     // Projection failures are carried as NaNs on device. Check only after
-    // the last ordered combine, before exposing a partial to TP2/finish.
+    // the last ordered combine, before exposing a partial to TP2/finish
+    // (column split: y_A and y_B, each EP2 owner's partial, on this half).
     auto* flag = f->ptr<int>(f->at.status);
     cudaError_t status = cudaMemsetAsync(flag, 0, sizeof(int), stream);
     if (status == cudaSuccess)
@@ -2352,6 +2745,16 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
     if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
     if (status != cudaSuccess) return status;
     if (invalid) return cudaErrorInvalidValue;
+  }
+  if (f->colsplit && f->rows > 0) {
+    // fl(y_A + y_B) on this half (the EP2 all-reduce's sum), then both halves
+    // on both ranks: rank-major [2][rows][2560], read so by finish().
+    const long long count4 = static_cast<long long>(f->rows) * kHalf / 4;
+    colsplit_sum_kernel<<<static_cast<unsigned>((count4 + 255) / 256), 256, 0, stream>>>(
+        colsplit_y(f, false), colsplit_y(f, true), count4);
+    if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+    if (f->split_gather(f->split_opaque, f->ptr<float>(f->at.y), static_cast<size_t>(f->rows) * kHalf, stream) == 0)
+      return cudaErrorLaunchFailure;
   }
 #endif
   *y = f->ptr<float>(f->at.y);
@@ -2373,7 +2776,7 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_finish(MirageV41PrefillFfn* f, con
     if (hc != nullptr) view = *hc;
     finish_kernel<<<dim3(kHidden / 2 / 256, static_cast<unsigned>(f->rows)), 256, 0, stream>>>(
         f->ptr<float>(f->at.y), f->ptr<uint16_t>(f->at.shared), f->ptr<int32_t>(f->at.row_ids), view,
-        static_cast<uint16_t*>(branch));
+        static_cast<uint16_t*>(branch), f->colsplit ? f->rows : 0);
     if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
   }
   reset_layer(f);
@@ -2396,7 +2799,7 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_debug(const MirageV41PrefillFfn* f
   out->h = f->ptr<uint8_t>(f->at.h);
   out->h_scale = f->ptr<float>(f->at.h_scale);
   out->pair_out = f->ptr<uint16_t>(f->at.pair_out);
-  out->total_pairs = f->offsets[v41_prefill::kOwned];
+  out->total_pairs = f->offsets[f->owned];
   out->waves = f->waves;
   out->small_rows = f->small_rows;
   out->one_stream = f->one_stream ? 1 : 0;

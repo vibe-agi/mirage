@@ -56,7 +56,8 @@ using mirage::backends::deepseek_v41_ffn::V41ExpertBackend;
 #define MIRAGE_V41_PREFILL_HIDDEN 5120
 #define MIRAGE_V41_PREFILL_INTER 2304
 #define MIRAGE_V41_PREFILL_EXPERTS 384
-#define MIRAGE_V41_PREFILL_OWNED 192
+#define MIRAGE_V41_PREFILL_OWNED 192      // local Experts of an EP2 owner
+#define MIRAGE_V41_PREFILL_MAX_OWNED 384  // local Experts of a column-split rank (all)
 #define MIRAGE_V41_PREFILL_TOP_K 6
 #define MIRAGE_V41_PREFILL_MAX_ROWS 32768
 #define MIRAGE_V41_PREFILL_MAX_INTERVALS 64
@@ -124,12 +125,56 @@ cudaError_t mirage_v41_prefill_ffn_create_for(V41ExpertBackend backend,
                                               int wave_target_pairs, int owner,
                                               void* workspace, size_t workspace_bytes,
                                               MirageV41PrefillFfn** out);
+
+// Column split (colsplit2 NVFP4 packages, mirage/backends/deepseek_v41_ffn/
+// nvfp4_colsplit.hpp): every rank applies ALL 384 routed Experts, each to its
+// column half `rank` (W1/W3 output rows [1152 rank, +1152), W2 output rows
+// [2560 rank, +2560)), and the layer's output bits equal the EP2 owners'
+// fl(y0 + y1). Differences from the EP2 contract above:
+//   - counts arrays (route / route_poll / predict) hold all 384 Experts and
+//     expert() takes any id with a count > 0 (mirage_v41_prefill_ffn_owned());
+//     blocks are colsplit2 half blocks;
+//   - launches are deterministic waves: pair ranges [w T, (w + 1) T) in
+//     (Expert, row) order with T from the layer's routing
+//     (prefill_colsplit_waves_v41.hpp), each launched once all its Experts have
+//     arrived, in wave order. Each wave runs the up projections and SwiGLU of
+//     its pairs' column halves, ONE in-place all_gather of the BF16 halves
+//     (FP32 words, rank-major: this rank's part at data + rank * words), then
+//     the down projections of the full rows; both ranks therefore issue the
+//     same gathers in the same order on `stream`;
+//   - partial() combines per row y_A (Experts < 192) and y_B (>= 192) in
+//     ascending id, rejects nonfinite y_A / y_B (each rank its half), writes
+//     y_A + y_B and all-gathers the halves itself: *y is then complete
+//     (rank-major [2][rows][2560]) and the caller must NOT all-reduce it;
+//     finish() reads that layout;
+//   - expert(id, NULL) zeroes the Expert's half on this rank only: its rows'
+//     outputs are then meaningless (as in EP2, only discarded rows may use it)
+//     but finite, and every other row's bits are unchanged.
+// all_gather returns nonzero on success; it runs on (and orders with) the
+// stream it is given. workspace_bytes: mirage_v41_prefill_ffn_workspace_bytes_for
+// (nvfp4_v1, ...) (the colsplit layout fits the EP2 NVFP4 one).
+typedef struct MirageV41PrefillColsplit {
+  int rank;  // 0 or 1: this rank's column half
+  void* opaque;
+  int (*all_gather)(void* opaque, void* data, size_t words, cudaStream_t stream);
+} MirageV41PrefillColsplit;
+cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int max_wave_pairs,
+                                                   int wave_target_pairs,
+                                                   const MirageV41PrefillColsplit* split,
+                                                   void* workspace, size_t workspace_bytes,
+                                                   MirageV41PrefillFfn** out);
+// Local Experts: MIRAGE_V41_PREFILL_OWNED (EP2) or MIRAGE_V41_PREFILL_MAX_OWNED
+// (column split); the length of every counts array. 0 for NULL.
+int mirage_v41_prefill_ffn_owned(const MirageV41PrefillFfn* ffn);
+// 1 when created by mirage_v41_prefill_ffn_create_colsplit, else 0.
+int mirage_v41_prefill_ffn_colsplit(const MirageV41PrefillFfn* ffn);
 void mirage_v41_prefill_ffn_destroy(MirageV41PrefillFfn* ffn);
 
 // Starts a layer: x is the FFN input (ffn_norm output), BF16 [super-chunk
 // rows][5120] with row stride 5120. rows: <= 64 disjoint ascending intervals,
-// at most max_rows rows in total. Writes counts[192] (host): the number of
-// rows routed to each owned Expert, ascending from the owner's first id.
+// at most max_rows rows in total. Writes counts[owned] (host; owned =
+// mirage_v41_prefill_ffn_owned(), 192 for an EP2 owner): the number of rows
+// routed to each owned Expert, ascending from the owner's first id.
 // Returns cudaErrorInvalidValue for an invalid route (id outside [0, 384),
 // a duplicate id in a row: the decode route check) or bad arguments. Blocks
 // until the counts are known (one host sync); later work stays queued on
@@ -166,7 +211,7 @@ cudaError_t mirage_v41_prefill_ffn_route_with_async(MirageV41PrefillFfn* ffn,
                                                     cudaStream_t stream);
 // Polls a route_async(): never blocks (one acquire load of the flag; an event
 // query while not ready, so a failed launch is returned instead of polling
-// forever). *ready = 0: not yet, nothing written. *ready = 1: counts[192] as
+// forever). *ready = 0: not yet, nothing written. *ready = 1: counts[owned] as
 // route() and, with ids != NULL (layer rows <= MIRAGE_V41_PREFILL_SPAN_ROWS),
 // the [rows][6] global route ids in compact row order are written and the
 // layer is routed. cudaErrorInvalidValue for a failed route check (as route()),
@@ -198,7 +243,7 @@ cudaError_t mirage_v41_prefill_ffn_launch(MirageV41PrefillFfn* ffn, cudaStream_t
 // Speculative lookahead (exactness irrelevant; drives Expert prefetch only):
 // layer L+1's Router (next->router_weight / router_bias; nothing else is read)
 // over this layer's FFN input x and rows (same conventions as route(); <=
-// max_rows rows), top-6 per row exactly as route(); counts[192] (host) gets
+// max_rows rows), top-6 per row exactly as route(); counts[owned] (host) gets
 // this owner's predicted per-Expert row counts. Valid between route() and
 // partial() of the current layer, at any point among expert() / launch()
 // (else cudaErrorInvalidValue); a layer routed with 0 rows gives zeros. Leaves
