@@ -307,7 +307,7 @@ def _base_metadata(stage, rank, closure, *, source_contract=_LEGACY_SOURCE):
 def _nvfp4_base_provenance(stage, rank, documents, *, composition=None):
     """Explicit NVIDIA source/ABI extension, independent of legacy admission."""
     from mirage.adapters import deepseek_v41_nvfp4 as source
-    from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout, KERNEL_ID, QUANTIZATION_ID
+    from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout, QUANTIZATION_ID
     pins = {
         "config.json": "6f53b8f185a587f8e4b9ebd859c158ba92459cc119d11243e0c8291a02a0e265",
         "hf_quant_config.json": "332cc3241d36aa7b1facb166638237a2e0a8075b92c5f60d4578cf178c103947",
@@ -344,7 +344,8 @@ def _nvfp4_base_provenance(stage, rank, documents, *, composition=None):
         "source_inventory_sha256": source.SOURCE_INVENTORY_SHA256,
         "source_layout_sha256": source_layout,
         "kernel_layout_sha256": layout.layout_sha256,
-        "kernel_id": KERNEL_ID, "quantization_id": QUANTIZATION_ID,
+        # The stage layout selects EP2 whole experts or the colsplit2 halves.
+        "kernel_id": layout.kernel_id, "quantization_id": QUANTIZATION_ID,
         "target_sm": "sm_121", "code_arch": "sm_121a",
         "tokenizer_sha256": identity["tokenizer_sha256"],
     }
@@ -367,7 +368,7 @@ def _nvfp4_base_provenance(stage, rank, documents, *, composition=None):
         _require(identity["source_layout_sha256"] == source_layout, "NVFP4 pinned source layout differs")
     root = documents["model/model.index.json"]
     expert = documents["model/" + root["experts"][0]["relative_path"]]
-    _require(expert["kernel_id"] == KERNEL_ID and expert["quantization_id"] == QUANTIZATION_ID
+    _require(expert["kernel_id"] == layout.kernel_id and expert["quantization_id"] == QUANTIZATION_ID
              and expert["config_sha256"] == config_sha
              and expert["arena_slot_bytes"] == layout.slot_bytes
              and expert["workspace"] == {"bytes_per_token": layout.scratch_bytes, "max_tokens": 1},

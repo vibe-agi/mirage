@@ -233,8 +233,16 @@ def deepseek_v41_memory_budget(
     side_positions: int = SIDE_POSITIONS,
     resident_states: int = 0,
     prefill_workspace: dict[str, int] | None = None,
+    layer_blocks: int = STREAMING_RING_SLOTS,
 ) -> dict[str, object]:
-    """Rule H document for one rank Package (bound to its root and Plan)."""
+    """Rule H document for one rank Package (bound to its root and Plan).
+
+    ``layer_blocks`` is the rank's expert blocks per layer: both the stream
+    ring and the minimum cache hold one whole layer (EP2: 192 owned experts;
+    TP2 column split: the halves of all 384).
+    """
+    if type(layer_blocks) is not int or layer_blocks not in (STREAMING_RING_SLOTS, 2 * STREAMING_RING_SLOTS):
+        raise MirageError("DeepSeek Rule H layer blocks must be 192 (EP2) or 384 (column split)")
     validation = validate_model_plan(plan)
     if (
         type(tp_rank) is not int
@@ -428,9 +436,9 @@ def deepseek_v41_memory_budget(
         "plan_sha256": plan_sha256,
         "tp_rank": tp_rank,
         "slot_bytes": slot_bytes,
-        "minimum_slots": MINIMUM_CACHE_SLOTS,
+        "minimum_slots": layer_blocks,
         "maximum_slots": expert_block_count,
-        "stream_slots": STREAMING_RING_SLOTS,
+        "stream_slots": layer_blocks,
         "external_baseline_bytes": EXTERNAL_BASELINE_BYTES[tp_rank],
         "os_floor_bytes": OS_FLOOR_BYTES,
         "terms": terms,

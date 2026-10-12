@@ -21,17 +21,30 @@ from ..model import ExpertKey
 from ..package import ExecutionTensorView
 from ..physical import ExpertBlock
 from ..source_reader import SourceTensorReader
+from . import deepseek_v41_nvfp4_colsplit as colsplit
 from .deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
 
 KERNEL_ID = "deepseek_v41.nvfp4_routed_expert.v1"
 QUANTIZATION_ID = "nvfp4-e2m1-e4m3-group16-w4a4-v1"
 CODE_ARCH = "sm_121a"
 HARDWARE_SM = "sm_121"
+LAYOUT_ID = "mirage.nvfp4.cutlass.sm121.v1"
+COMPILER_ID = "mirage.deepseek_v41.nvfp4.v1"
+# The TP2 column-split variant (deepseek_v41_nvfp4_colsplit): the same layout
+# with N halved, derived from the full layout by derive_colsplit_kernel_layout.
+COLSPLIT_COMPILER_ID = "mirage.deepseek_v41.nvfp4.colsplit2.v1"
+COLSPLIT_TRANSFORM = "tp2-colsplit2-v1"
 MIN_SLOT_BYTES = 19_906_584
 # Task 2's integrated probe reports the maximum projection workspace for a
 # full routed expert.  52,480 B is the legacy MXFP4 scratch value and cannot
-# describe this native NVFP4 kernel.
+# describe this native NVFP4 kernel.  The column-split kernel keeps the same
+# per-token workspace (nvfp4_plugin.cpp kWorkspaceBytes).
 MIN_PROJECTION_WORKSPACE_BYTES = 11_149_568
+# Expert blocks one rank holds per layer: the stream-ring and minimum-cache
+# floor (one whole layer).  EP2 owns 192 whole experts; colsplit2 holds the
+# column half of all 384.
+EP2_LAYER_BLOCKS = 192
+COLSPLIT_LAYER_BLOCKS = colsplit.EXPERTS
 
 
 def _canonical(value: object) -> bytes:
@@ -84,6 +97,29 @@ class Nvfp4KernelLayout:
             for projection, views in self.raw["views"].items()
         }
 
+    @property
+    def column_split(self) -> bool:
+        """True for the TP2 column-split (colsplit2) half-block layout."""
+        return self.layout_id == colsplit.LAYOUT_ID
+
+    @property
+    def kernel_id(self) -> str:
+        return colsplit.KERNEL_ID if self.column_split else KERNEL_ID
+
+    @property
+    def compiler_id(self) -> str:
+        return COLSPLIT_COMPILER_ID if self.column_split else COMPILER_ID
+
+    @property
+    def projection_span(self) -> int:
+        return colsplit.PROJECTION_SPAN if self.column_split else colsplit.FULL_PROJECTION_SPAN
+
+    @property
+    def layer_blocks(self) -> int:
+        """Expert blocks of one layer on one rank (the stream ring and the
+        minimum cache: a layer is pinned whole)."""
+        return COLSPLIT_LAYER_BLOCKS if self.column_split else EP2_LAYER_BLOCKS
+
     def scale_bytes(self, rows: int, columns: int) -> int:
         if rows <= 0 or columns <= 0:
             raise MirageError("NVFP4 scale rows do not satisfy physical padding")
@@ -119,7 +155,17 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
             raise MirageError(f"NVFP4 kernel layout {key} is malformed")
     if value["alignment"] & (value["alignment"] - 1):
         raise MirageError("NVFP4 kernel layout alignment is not a power of two")
-    if value["slot_bytes"] < MIN_SLOT_BYTES:
+    layout_id = value.get("layout_id")
+    if layout_id not in (LAYOUT_ID, colsplit.LAYOUT_ID):
+        raise MirageError("NVFP4 kernel layout layout_id is unsupported")
+    split = layout_id == colsplit.LAYOUT_ID
+    if split:
+        _check_column_split(value)
+        if value["slot_bytes"] != colsplit.SLOT_BYTES:
+            raise MirageError("NVFP4 column-split layout slot differs from the colsplit2 contract")
+    elif "column_split" in value:
+        raise MirageError("NVFP4 full layout cannot declare a column split")
+    if value["slot_bytes"] < (colsplit.PAYLOAD_BYTES if split else MIN_SLOT_BYTES):
         raise MirageError("NVFP4 kernel layout slot is below the expert payload floor")
     if value["slot_bytes"] % value["alignment"]:
         raise MirageError("NVFP4 kernel layout slot is not aligned")
@@ -139,6 +185,9 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
         if not isinstance(raw_projection, dict) or set(raw_projection) != expected_view_names:
             raise MirageError(f"NVFP4 kernel layout {projection} views differ from the native contract")
         rows, columns = ((5120, 2304) if projection == "w2" else (2304, 5120))
+        if split:
+            # One rank's output-row half; K (the column extent) is unchanged.
+            rows //= colsplit.RANKS
         expected_shapes = {
             # W1/W3 retain the logical K extent in their descriptor.  W2 is
             # the native transposed packed operand and exposes K/2 columns.
@@ -188,13 +237,16 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
         if ranges[-1][1] > value["slot_bytes"]:
             raise MirageError(f"NVFP4 {projection} views exceed the arena slot")
         normalized_views[projection] = projection_views
-    if projection_spans != {6_635_528}:
+    expected_span = colsplit.PROJECTION_SPAN if split else colsplit.FULL_PROJECTION_SPAN
+    if projection_spans != {expected_span}:
         raise MirageError("NVFP4 projection view spans differ from the native contract")
+    if expected_span * 3 > value["slot_bytes"]:
+        raise MirageError("NVFP4 projection views exceed the expert slot")
     value = dict(value)
     value["views"] = normalized_views
     checks = {
         "schema_version": 1, "code_arch": CODE_ARCH,
-        "hardware_compute_capability": "12.1", "layout_id": "mirage.nvfp4.cutlass.sm121.v1",
+        "hardware_compute_capability": "12.1", "layout_id": layout_id,
         "cutlass_revision": "0b55a2f691d69981583568fd9eb69687b1f0de8a",
         "scale_offset": "(row/128)*(K/64)*512+(group/4)*512+(row%32)*16+((row%128)/32)*4+group%4",
         "scale_padding_rows": 128, "scale_padding_groups": 4,
@@ -219,6 +271,74 @@ def load_nvfp4_kernel_layout(path: Path) -> Nvfp4KernelLayout:
         checks["scale_offset"], 128, 4, (128, 128, 128), 128, 256, 16,
         False, False, digest, dict(value),
     )
+
+
+def _column_split_facts(base_layout_sha256: str) -> dict[str, object]:
+    return {"transform": COLSPLIT_TRANSFORM, "ranks": colsplit.RANKS,
+            "base_layout_id": LAYOUT_ID, "base_layout_sha256": base_layout_sha256,
+            "split_expert": colsplit.SPLIT_EXPERT,
+            "row_halves": {"w1": [colsplit.UP_ROWS, colsplit.INTERMEDIATE],
+                           "w2": [colsplit.DOWN_ROWS, colsplit.HIDDEN],
+                           "w3": [colsplit.UP_ROWS, colsplit.INTERMEDIATE]}}
+
+
+def _check_column_split(value: dict[str, object]) -> None:
+    facts = value.get("column_split")
+    base = facts.get("base_layout_sha256") if isinstance(facts, dict) else None
+    if (not isinstance(base, str) or len(base) != 64 or
+            any(character not in "0123456789abcdef" for character in base) or
+            facts != _column_split_facts(base)):
+        raise MirageError("NVFP4 column-split layout facts differ from the colsplit2 contract")
+
+
+def derive_colsplit_kernel_layout(full: Nvfp4KernelLayout) -> dict[str, object]:
+    """The colsplit2 layout document derived from an admitted full layout.
+
+    Every fact is the full layout's except N: each projection keeps its
+    weight/scale/scalar views in the same order and conventions over one
+    rank's output-row half (whole 128-row scale tiles), the slot is the
+    half-block slot, and ``column_split`` binds the base layout identity.
+    The result re-admits through load_nvfp4_kernel_layout.
+    """
+    if not isinstance(full, Nvfp4KernelLayout) or full.column_split:
+        raise MirageError("colsplit2 layout derivation requires an admitted full NVFP4 layout")
+    value = json.loads(json.dumps(full.raw))
+    value.pop("layout_sha256", None)
+    views: dict[str, dict[str, dict[str, object]]] = {}
+    for index, projection in enumerate(colsplit.PROJECTIONS):
+        rows, k = colsplit.projection_rows(index), colsplit.projection_k(index)
+        weight_shape = [rows, k // 2 if projection == "w2" else k]
+        scale_shape = [rows, k // 16]
+        views[projection] = {
+            "weight": {"offset": 0, "shape": weight_shape, "strides": [weight_shape[1], 1],
+                       "dtype": "NVFP4_PACKED", "bytes": colsplit.WEIGHT_BYTES},
+            "block_scale": {"offset": colsplit.SCALE_OFFSET, "shape": scale_shape,
+                            "strides": [scale_shape[1], 1], "dtype": "U8",
+                            "bytes": colsplit.SCALE_BYTES},
+            "weight_scale_2": {"offset": colsplit.WEIGHT_SCALE_2_OFFSET, "shape": [1],
+                               "strides": [1], "dtype": "F32", "bytes": 4},
+            "input_scale": {"offset": colsplit.INPUT_SCALE_OFFSET, "shape": [1],
+                            "strides": [1], "dtype": "F32", "bytes": 4},
+        }
+    value.update(layout_id=colsplit.LAYOUT_ID, slot_bytes=colsplit.SLOT_BYTES, views=views,
+                 column_split=_column_split_facts(full.layout_sha256))
+    value["layout_sha256"] = hashlib.sha256(_canonical(value)).hexdigest()
+    return value
+
+
+def colsplit_kernel_layout_bytes(full: Nvfp4KernelLayout) -> bytes:
+    """Deterministic file bytes of the derived colsplit2 layout."""
+    return (json.dumps(derive_colsplit_kernel_layout(full), sort_keys=True,
+                       separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def nvfp4_build_identity(layout: Nvfp4KernelLayout) -> dict[str, object]:
+    """The producer build identity (package-identity.json build_identity_sha256
+    is its canonical SHA-256) of a package in ``layout``."""
+    return {"compiler_id": layout.compiler_id, "package_schema_version": 1,
+            "target_sm": HARDWARE_SM, "kernel_id": layout.kernel_id,
+            "quantization_id": QUANTIZATION_ID, "kernel_layout_sha256": layout.layout_sha256,
+            "scratch_bytes": layout.scratch_bytes, "alignment": layout.alignment}
 
 
 def _scale_permutation(logical: bytes, rows: int, columns: int,

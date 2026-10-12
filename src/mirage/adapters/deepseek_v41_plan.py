@@ -27,6 +27,7 @@ exact and replayed by the ``.v2`` kernels, so the official arithmetic is kept.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -34,6 +35,7 @@ from collections.abc import Mapping
 
 from ..errors import MirageError
 from ..model_package import MODEL_PLAN_KIND_V1, validate_model_plan
+from . import deepseek_v41_nvfp4_colsplit as colsplit
 from .deepseek_v41 import DeepseekV41Contract, DeepseekV41SourceTensor
 from .deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
 
@@ -98,9 +100,108 @@ def deepseek_v41_workspace_bytes() -> dict[str, int]:
     }
 
 
-def deepseek_v41_rank_graph_variant(tp_rank: int) -> str:
+def deepseek_v41_rank_graph_variant(tp_rank: int, *, column_split: bool = False) -> str:
     _rank(tp_rank)
+    if column_split:
+        return f"deepseek-v41-flash-text-decode-colsplit2-tp2-rank{tp_rank}"
     return f"deepseek-v41-flash-text-decode-tp2-rank{tp_rank}"
+
+
+def deepseek_v41_provider_contract(tp_rank: int, *, column_split: bool = False) -> dict[str, object]:
+    """The official TP2 provider contract hashed into a rank Plan's graph_sha256.
+
+    These are the values compile_deepseek_v41_rank_plan derives for the one
+    admitted contract (_check_official_contract). ``column_split`` selects the
+    colsplit2 routed-Expert topology: every rank holds the column half of all
+    384 Experts (W1/W3 rows [1152 r, +1152), W2 rows [2560 r, +2560)) and the
+    routed output halves are all-gathered instead of all-reduced.
+    """
+    rank = _rank(tp_rank)
+    contract: dict[str, object] = {
+        "execution_topology": "spmd-tp2-ep2-v1", "tp_world_size": DEEPSEEK_V41_TP_WORLD,
+        "tp_rank": rank, "local_heads": 32, "csa2_head_chunk": 16,
+        "csa2_launches_per_rank": 2, "local_index_heads": 16, "local_o_groups": 4,
+        "vocab_shard": [rank * 64640, 64640], "expert_owner_range": [rank * 192, 192],
+        "collectives": {
+            "embedding": "bf16-all-reduce", "engram_rows": "bf16-all-reduce",
+            "index_score": "bf16-all-reduce", "wo_b": "fp32-all-reduce",
+            "routed_experts": "fp32-all-reduce", "lm_head": "fp32-all-gather"},
+        "engram_row_store": ("verified-random-access-artifact-v1" if rank == 0
+                             else "peer-contributes-zero-v1"),
+    }
+    if column_split:
+        collectives = dict(contract["collectives"],
+                           routed_experts="fp32-all-gather-columns",
+                           routed_activation="bf16-all-gather-columns")
+        contract.update(
+            execution_topology="spmd-tp2-colsplit2-v1",
+            expert_owner_range=[0, colsplit.EXPERTS],
+            expert_column_half={"transform": "tp2-colsplit2-v1", "rank": rank,
+                                "w1_w3_rows": [colsplit.UP_ROWS * rank, colsplit.UP_ROWS],
+                                "w2_rows": [colsplit.DOWN_ROWS * rank, colsplit.DOWN_ROWS],
+                                "split_expert": colsplit.SPLIT_EXPERT},
+            collectives=collectives)
+    return contract
+
+
+def deepseek_v41_graph_sha256(plan: Mapping[str, object], *, config_canonical_sha256: str,
+                              provider_contract: Mapping[str, object]) -> str:
+    """graph_sha256 exactly as compile_deepseek_v41_rank_plan computes it."""
+    graph = {"config_canonical_sha256": config_canonical_sha256,
+             "provider_contract": provider_contract,
+             **{name: plan[name] for name in ("buffers", "resident_operands", "nodes", "routed_domains")}}
+    return hashlib.sha256(json.dumps(
+        graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def deepseek_v41_colsplit_rank_plan(plan: Mapping[str, object], *, tp_rank: int,
+                                    config_canonical_sha256: str) -> dict[str, object]:
+    """The colsplit2 rank Plan of an audited EP2 NVFP4 rank Plan.
+
+    Buffers, resident operands, nodes and their order are unchanged. Every
+    routed-expert node selects the colsplit2 kernel, every routed domain owns
+    its whole Expert range on this rank, the graph variant names the column
+    split and graph_sha256 is recomputed over the colsplit2 provider contract.
+    The input must be the EP2 graph its own digest claims (EP2 provider
+    contract, complementary half ownership, the native NVFP4 kernel).
+    """
+    rank = _rank(tp_rank)
+    validate_model_plan(plan)
+    identity = plan.get("identity")
+    if (not isinstance(identity, Mapping) or
+            identity.get("graph_variant") != deepseek_v41_rank_graph_variant(rank) or
+            identity.get("graph_sha256") != deepseek_v41_graph_sha256(
+                plan, config_canonical_sha256=config_canonical_sha256,
+                provider_contract=deepseek_v41_provider_contract(rank))):
+        raise MirageError("colsplit2 Plan requires the audited EP2 rank Plan of this rank")
+    routed = [node for node in plan["nodes"] if node.get("node_kind") == "routed-expert"]
+    domains = plan["routed_domains"]
+    if (not routed or len(routed) != len(domains) or
+            any(node.get("kernel_id") != _NVFP4_EXPERT_KERNEL for node in routed)):
+        raise MirageError("colsplit2 Plan requires native NVFP4 routed-expert nodes")
+    for domain in domains:
+        owned = domain.get("owned_expert_count")
+        if (domain.get("expert_kernel_id") != _NVFP4_EXPERT_KERNEL or
+                domain.get("quantization_id") != _NVFP4_EXPERT_QUANTIZATION or
+                domain.get("expert_id_start") != 0 or type(owned) is not int or
+                owned * DEEPSEEK_V41_TP_WORLD != domain.get("expert_count") or
+                domain.get("owned_expert_start") != rank * owned):
+            raise MirageError("colsplit2 Plan requires complementary EP2 ownership")
+    result = copy.deepcopy(dict(plan))
+    for node in result["nodes"]:
+        if node["node_kind"] == "routed-expert":
+            node["kernel_id"] = colsplit.KERNEL_ID
+    for domain in result["routed_domains"]:
+        domain.update(owned_expert_start=domain["expert_id_start"],
+                      owned_expert_count=domain["expert_count"],
+                      expert_kernel_id=colsplit.KERNEL_ID)
+    result["identity"] = dict(identity, graph_variant=deepseek_v41_rank_graph_variant(
+        rank, column_split=True))
+    result["identity"]["graph_sha256"] = deepseek_v41_graph_sha256(
+        result, config_canonical_sha256=config_canonical_sha256,
+        provider_contract=deepseek_v41_provider_contract(rank, column_split=True))
+    validate_model_plan(result)
+    return result
 
 
 def _rank(tp_rank: object) -> int:
