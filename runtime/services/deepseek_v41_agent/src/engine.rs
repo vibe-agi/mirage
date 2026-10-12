@@ -232,11 +232,16 @@ impl TargetProvenance {
             self.served_model == "deepseek-v4.1-flash" &&
             self.overlay_sha256.as_deref() == Some("5a777976d86d03b681fde951c08908bc49e3b243007e8cfed3c1934bcb07a2c5")
         };
-        if !identity || self.kind != "mirage.v41.target" ||
-            self.kernel_id != "deepseek_v41.nvfp4_routed_expert.v1" || self.target_sm != "sm_121" ||
+        // Routed-Expert identities: EP2 full blocks under the probed layout, or
+        // the TP2 column split (nvfp4_colsplit.hpp), whose layout digest the
+        // native activation binds to its package (as target_manifest.cpp).
+        let ep2 = self.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1" && self.block_bytes == 19_910_656 &&
+            self.layout_sha256 == "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510";
+        let column_split = self.kernel_id == "deepseek_v41.nvfp4_routed_expert.colsplit2.v1" &&
+            self.block_bytes == 9_957_376 && hex(&self.layout_sha256, 64);
+        if !identity || self.kind != "mirage.v41.target" || !(ep2 || column_split) || self.target_sm != "sm_121" ||
             self.code_arch != "sm_121a" || self.quantization_id != "nvfp4-e2m1-e4m3-group16-w4a4-v1" ||
-            self.block_bytes != 19_910_656 || self.workspace_bytes_per_token != 11_149_568 ||
-            self.layout_sha256 != "297ec0ff95e41a73bf4a86c761747f52881e7165873a6c320753e353fffd2510" ||
+            self.workspace_bytes_per_token != 11_149_568 ||
             !hex(&self.build_id, 64) || self.package_sha256.iter().chain(self.activation_sha256.iter()).any(|s| !hex(s, 64)) {
             return Err("NVFP4 target manifest compatibility differs".into());
         }
@@ -1967,6 +1972,25 @@ pub(crate) mod nvfp4_test_support {
         p["source_layout_sha256"] = "b".repeat(64).into();
         p["model_id"] = "compatible/base".into(); p["source_revision"] = "1".repeat(40).into();
         p["served_model"] = "custom/model".into(); p["overlay_sha256"] = serde_json::Value::Null; p
+    }
+    pub fn colsplit3() -> serde_json::Value {
+        let mut p = schema3();
+        p["kernel_id"] = "deepseek_v41.nvfp4_routed_expert.colsplit2.v1".into();
+        p["block_bytes"] = 9_957_376.into();
+        p["layout_sha256"] = "c".repeat(64).into(); p
+    }
+    #[test]
+    fn column_split_provenance_and_mixed_identities() {
+        use serde_json::json;
+        let p: super::TargetProvenance = serde_json::from_value(colsplit3()).unwrap();
+        assert_eq!(serde_json::to_value(p).unwrap(), colsplit3());
+        for (key, value) in [("block_bytes", json!(19_910_656)),
+            ("kernel_id", json!("deepseek_v41.nvfp4_routed_expert.v1")), ("layout_sha256", json!("C".repeat(64)))] {
+            let mut bad = colsplit3(); bad[key] = value;
+            assert!(serde_json::from_value::<super::TargetProvenance>(bad).is_err(), "{key}");
+        }
+        let mut ep2 = schema3(); ep2["block_bytes"] = json!(9_957_376);
+        assert!(serde_json::from_value::<super::TargetProvenance>(ep2).is_err());
     }
     #[test]
     fn composition_provenance_required_null_and_closed_fields() {
