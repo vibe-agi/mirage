@@ -135,6 +135,7 @@ import json  # noqa: E402
 import mmap  # noqa: E402
 import os  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 from pathlib import Path  # noqa: E402
 from typing import Callable, Mapping  # noqa: E402
@@ -366,22 +367,35 @@ class _Pread:
     def __init__(self, path: Path, direct: bool) -> None:
         self.path = Path(path)
         self.fd, self.direct = _open_reader(self.path, direct)
+        self._fallback = threading.Lock()  # readers are shared by worker threads
 
     def read(self, offset: int, length: int) -> mmap.mmap:
         buffer = mmap.mmap(-1, length)
         try:
-            count = os.preadv(self.fd, [buffer], offset)
-        except OSError:
-            if not self.direct:
-                raise
-            os.close(self.fd)
-            self.fd, self.direct = _open_reader(self.path, False)
-            count = os.preadv(self.fd, [buffer], offset)
-        _require(count == length, f"short read of {self.path}")
+            fd = self.fd
+            try:
+                count = os.preadv(fd, [buffer], offset)
+            except OSError:
+                # A file system that admits O_DIRECT opens but not these reads:
+                # switch this reader to buffered I/O once, for every thread.
+                with self._fallback:
+                    if self.direct:
+                        self.fd, self.direct = _open_reader(self.path, False)
+                        self._retired = fd
+                    elif fd == self.fd:
+                        raise
+                count = os.preadv(self.fd, [buffer], offset)
+            _require(count == length, f"short read of {self.path}")
+        except BaseException:
+            buffer.close()
+            raise
         return buffer
 
     def close(self) -> None:
         os.close(self.fd)
+        retired = getattr(self, "_retired", None)
+        if retired is not None:
+            os.close(retired)
 
 
 class _Pwrite:
