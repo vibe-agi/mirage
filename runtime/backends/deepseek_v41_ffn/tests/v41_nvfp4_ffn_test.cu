@@ -1,3 +1,4 @@
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
 #include "nvfp4_projection.cuh"
 #include "prefill_ffn_v41.cuh"
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <string>
 #include <limits>
@@ -15,9 +17,11 @@
 #include <algorithm>
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <cstdlib>
 #include <fstream>
 #include <exception>
+#include <thread>
 
 namespace {
 
@@ -1494,6 +1498,612 @@ int benchmark_owner_placement(const char* path,const char* reference_path) {
   std::fflush(stdout);return 1;
 }
 
+// ---- Column split (colsplit2) ---------------------------------------------
+// Bit-exact gate: both ranks' column halves, combined, must reproduce today's
+// EP2 result (each owner subset through the production owner entry, then the
+// two-rank FP32 sum) byte for byte, including the error and NaN paths.
+namespace cs = mirage::backends::deepseek_v41_ffn::colsplit;
+constexpr std::size_t kColsplitFullSlot = 19'910'656, kColsplitFullSpan = 6'635'528;
+constexpr std::size_t kColsplitNodeWorkspace = 11'149'568;
+constexpr char kColsplitEpKernel[] = "deepseek_v41.nvfp4_routed_expert.v1";
+
+std::uint64_t colsplit_mix(std::uint64_t value) {
+  value += 0x9e3779b97f4a7c15ULL;
+  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+  return value ^ (value >> 31);
+}
+
+// A full EP2 block whose packed weights and block scales vary per output row,
+// so a half cut from the wrong rows or tiles cannot reproduce the reference.
+std::vector<unsigned char> colsplit_full_block(unsigned seed) {
+  std::vector<unsigned char> block(kColsplitFullSlot, 0);
+  std::uint64_t state = 0x5eed0000ULL + seed * 0x10000ULL;
+  for (int p = 0; p < 3; ++p) {
+    auto* base = block.data() + p * kColsplitFullSpan;
+    for (std::size_t i = 0; i < 5'898'240; i += 8) {
+      const auto word = colsplit_mix(state++);
+      std::memcpy(base + i, &word, 8);
+    }
+    for (std::size_t i = 0; i < 737'280; ++i)  // E4M3 0.5 .. 1.875
+      base[5'898'240 + i] = static_cast<unsigned char>(0x30 + colsplit_mix(state++) % 16);
+    const float weight_scale = std::ldexp(1.f, -9 - p - static_cast<int>(seed % 3));
+    const float input_scale = std::ldexp(1.f, (p == 1 ? -6 : -4) + static_cast<int>(seed % 2));
+    std::memcpy(base + 6'635'520, &weight_scale, 4);
+    std::memcpy(base + 6'635'524, &input_scale, 4);
+  }
+  return block;
+}
+
+// Rank r's colsplit2 block cut from a full block (nvfp4_colsplit.hpp pieces).
+void colsplit_cut(const void* full, void* half, unsigned rank) {
+  const auto* in = static_cast<const unsigned char*>(full);
+  auto* out = static_cast<unsigned char*>(half);
+  assert(cudaMemset(half, 0, cs::slot_bytes) == cudaSuccess);
+  for (std::size_t p = 0; p < 3; ++p)
+    for (const auto piece : {cs::weight_piece(p, rank), cs::scale_piece(p, rank), cs::scalars_piece(p)})
+      assert(cudaMemcpy(out + piece.destination, in + piece.source, piece.bytes,
+                        cudaMemcpyDeviceToDevice) == cudaSuccess);
+}
+
+struct ColsplitNode {
+  std::array<mirage::RuntimeTensorDescriptorV1, 3> inputs{};
+  mirage::RuntimeTensorDescriptorV1 output{};
+  mirage::ResidentNodeDescriptorV1 node{};
+  ColsplitNode(const char* kernel_id, std::size_t capacity) {
+    const auto rows = static_cast<std::int64_t>(capacity);
+    inputs[0] = {"input", capacity * 5120 * 2, mirage::ScalarType::bf16, 2, {rows, 5120, 0, 0}, {5120, 1, 0, 0}};
+    inputs[1] = {"route_ids", capacity * 6 * 4, mirage::ScalarType::int32, 2, {rows, 6, 0, 0}, {6, 1, 0, 0}};
+    inputs[2] = {"route_weights", capacity * 6 * 4, mirage::ScalarType::fp32, 2, {rows, 6, 0, 0}, {6, 1, 0, 0}};
+    output = {"output", capacity * 5120 * 4, mirage::ScalarType::fp32, 2, {rows, 5120, 0, 0}, {5120, 1, 0, 0}};
+    node = {"layer.0.experts", kernel_id, "sm_121", capacity * kColsplitNodeWorkspace, 256,
+            inputs.data(), inputs.size(), &output, 1, nullptr, 0, nullptr, 0};
+  }
+  ColsplitNode(const ColsplitNode&) = delete;
+  ColsplitNode& operator=(const ColsplitNode&) = delete;
+};
+
+struct ColsplitEnv {
+  std::string name, saved;
+  bool had{};
+  ColsplitEnv(const char* key, const char* value) : name(key) {
+    const char* old = std::getenv(key);
+    had = old != nullptr;
+    if (had) saved = old;
+    assert(setenv(key, value, 1) == 0);
+  }
+  ~ColsplitEnv() {
+    if (had) setenv(name.c_str(), saved.c_str(), 1);
+    else unsetenv(name.c_str());
+  }
+  ColsplitEnv(const ColsplitEnv&) = delete;
+  ColsplitEnv& operator=(const ColsplitEnv&) = delete;
+};
+
+// In-process stand-in for the TP2 all_gather_fp32: each rank's launch runs on
+// its own host thread; the hook drains its stream, meets the peer, copies the
+// peer's part into its own buffer (in place, as NCCL), and meets again so no
+// rank reuses its buffer while the peer still reads it.
+struct ColsplitLoopback {
+  std::mutex mutex;
+  std::condition_variable changed;
+  int arrived{}, generation{};
+  std::array<void*, 2> outputs{};
+  std::array<std::size_t, 2> counts{};
+  std::size_t calls{};
+  bool meet() {
+    std::unique_lock lock(mutex);
+    const int current = generation;
+    if (++arrived == 2) {
+      arrived = 0;
+      ++generation;
+      changed.notify_all();
+      return true;
+    }
+    // A peer that never arrives fails the gather rather than hanging the test.
+    return changed.wait_for(lock, std::chrono::seconds(60), [&] { return generation != current; });
+  }
+};
+struct ColsplitPeer {
+  ColsplitLoopback* loopback{};
+  unsigned rank{};
+};
+bool colsplit_loopback_gather(void* opaque, const void* input, void* output, std::size_t count,
+                              void* stream) noexcept {
+  try {
+    auto* peer = static_cast<ColsplitPeer*>(opaque);
+    auto& loop = *peer->loopback;
+    if (input != static_cast<const float*>(output) + peer->rank * count ||
+        cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) != cudaSuccess)
+      return false;
+    {
+      const std::lock_guard lock(loop.mutex);
+      loop.outputs[peer->rank] = output;
+      loop.counts[peer->rank] = count;
+      ++loop.calls;
+    }
+    if (!loop.meet()) return false;
+    const unsigned other = 1 - peer->rank;
+    const bool copied = loop.counts[other] == count &&
+        cudaMemcpy(static_cast<float*>(output) + other * count,
+                   static_cast<const float*>(loop.outputs[other]) + other * count,
+                   count * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess;
+    return loop.meet() && copied;
+  } catch (...) {
+    return false;
+  }
+}
+bool colsplit_refusing_gather(void* opaque, const void*, void*, std::size_t, void*) noexcept {
+  ++*static_cast<std::size_t*>(opaque);
+  return false;
+}
+
+void test_colsplit_contract() {
+  namespace nv = mirage::backends::deepseek_v41_ffn;
+  const auto check = [](cudaError_t status) { assert(status == cudaSuccess); };
+  const auto& plugin = nv::nvfp4_colsplit_routed_plugin();
+  const auto& full_plugin = nv::nvfp4_routed_plugin();
+  // Its own registry id and kernel id; launch is non-null (it fails closed).
+  assert(std::strcmp(plugin.plugin_id, "mirage.deepseek_v41.nvfp4.colsplit.v1") == 0 &&
+         std::strcmp(plugin.plugin_id, full_plugin.plugin_id) != 0 && plugin.launch != nullptr);
+  assert(plugin.kernel_count == 1 && std::strcmp(plugin.kernel_ids[0], cs::kernel_id) == 0);
+  const char* reason = nullptr;
+  for (const std::size_t capacity : {1U, 2U, 16U}) {
+    const auto package = nv::nvfp4_colsplit_package_descriptor(capacity);
+    assert(plugin.validate_package(&package, &reason));
+    // Neither plugin admits the other's package.
+    assert(!full_plugin.validate_package(&package, &reason));
+  }
+  std::array<mirage::TensorViewDescriptor, 12> full_views{};
+  const auto full_package = owner_package(full_views, 2);
+  assert(!plugin.validate_package(&full_package, &reason));
+  const auto good = nv::nvfp4_colsplit_package_descriptor(2);
+  for (std::size_t i = 0; i < 12; ++i) {
+    const auto& view = good.views[i];
+    const auto projection = i / 4, kind = i % 4;
+    // The full view's role, dtype and strides; N halved; colsplit offsets.
+    assert(std::strcmp(view.role, full_views[i].role) == 0 && view.dtype == full_views[i].dtype &&
+           view.rank == full_views[i].rank &&
+           view.element_strides[0] == full_views[i].element_strides[0] &&
+           view.shape[1] == full_views[i].shape[1]);
+    assert(view.offset == cs::projection_offset(projection) +
+                              (kind == 0 ? 0 : kind == 1 ? cs::scale_offset :
+                               kind == 2 ? cs::weight_scale_2_offset : cs::input_scale_offset));
+    assert(kind >= 2 ? view.bytes == 4 && view.shape[0] == 1 :
+           view.shape[0] * 2 == full_views[i].shape[0] && view.bytes * 2 == full_views[i].bytes);
+  }
+  std::array<mirage::TensorViewDescriptor, 12> views{};
+  std::copy_n(good.views, views.size(), views.begin());
+  auto copied = good;
+  copied.views = views.data();
+  assert(plugin.validate_package(&copied, &reason));
+  for (std::size_t i = 0; i < views.size(); ++i) {
+    auto mutate = [&](auto fn) {
+      auto copy = views;
+      fn(copy[i]);
+      auto candidate = good;
+      candidate.views = copy.data();
+      assert(!plugin.validate_package(&candidate, &reason));
+    };
+    mutate([](auto& view) { view.dtype = mirage::ScalarType::bf16; });
+    mutate([](auto& view) { view.rank = view.rank == 1 ? 2 : 1; });
+    mutate([](auto& view) { view.shape[0] += 1; });
+    mutate([](auto& view) { view.element_strides[0] += 1; });
+    mutate([](auto& view) { view.bytes -= 1; });
+    mutate([](auto& view) { view.offset += 1; });
+  }
+  for (const auto change : {0, 1, 2, 3}) {
+    auto candidate = good;
+    if (change == 0) candidate.slot_bytes = kColsplitFullSlot;
+    if (change == 1) candidate.workspace_max_tokens = 3;
+    if (change == 2) candidate.workspace_max_tokens = std::numeric_limits<std::size_t>::max();
+    if (change == 3) candidate.kernel_id = kColsplitEpKernel;
+    assert(!plugin.validate_package(&candidate, &reason));
+  }
+
+  // create() needs this rank's TP2 identity and gather hook.
+  std::size_t refused = 0;
+  nv::ActivationInput activation{};
+  activation.tensor_parallel_world = 2;
+  activation.tensor_parallel_rank = 1;
+  activation.tensor_parallel_opaque = &refused;
+  activation.all_gather_fp32 = &colsplit_refusing_gather;
+  reason = nullptr;
+  assert(plugin.create(nullptr, &good, &reason) == nullptr && reason != nullptr);
+  for (const auto change : {0, 1, 2}) {
+    auto bad = activation;
+    if (change == 0) bad.tensor_parallel_world = 1;
+    if (change == 1) bad.tensor_parallel_rank = 2;
+    if (change == 2) bad.all_gather_fp32 = nullptr;
+    reason = nullptr;
+    assert(plugin.create(&bad, &good, &reason) == nullptr && reason != nullptr);
+  }
+  auto* instance = plugin.create(&activation, &good, &reason);
+  assert(instance != nullptr);
+  auto* full_instance = full_plugin.create(nullptr, &full_package, &reason);
+  assert(full_instance != nullptr);
+  const mirage::RoutedDomainDescriptorV1 domain{3, 0, 384, 6};
+  ColsplitNode node(cs::kernel_id, 2), full_node(kColsplitEpKernel, 2);
+  assert(plugin.validate_node(instance, &node.node, &domain, &reason));
+  assert(!plugin.validate_node(instance, &full_node.node, &domain, &reason));
+  assert(!plugin.validate_node(full_instance, &node.node, &domain, &reason));
+  assert(!full_plugin.validate_node(instance, &full_node.node, &domain, &reason));
+  assert(full_plugin.validate_node(full_instance, &full_node.node, &domain, &reason));
+  // A generic routed launch would leave the peer's columns ungathered.
+  mirage::RoutedExpertLaunchV1 generic{&node.node, &domain, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
+      nullptr, 2 * kColsplitNodeWorkspace, 1, 0, 0, nullptr};
+  assert(plugin.launch(instance, &generic) ==
+         static_cast<std::int32_t>(mirage::KernelStatusV1::invalid_launch));
+
+  // Every malformed launch is rejected before any work or gather.
+  std::array<std::unique_ptr<DeviceBuffer>, 6> blocks;
+  for (auto& block : blocks) block = std::make_unique<DeviceBuffer>(cs::slot_bytes);
+  DeviceBuffer x(2 * 5120 * 2), weights(2 * 6 * 4), partial(2 * 5120 * 4),
+      workspace(2 * kColsplitNodeWorkspace);
+  cudaStream_t stream{};
+  check(cudaStreamCreate(&stream));
+  std::array<mirage::RoutedExpertBindingV1, 12> routes{};
+  std::array<std::uint32_t, 12> ordinals{};
+  for (unsigned i = 0; i < 12; ++i) {
+    routes[i] = {3, 10 + 30 * i, i, 1, blocks[i % 6]->data, cs::slot_bytes};
+    ordinals[i] = 11 - i;
+  }
+  const nv::RoutedColsplitLaunch request{&node.node, &domain, routes.data(), ordinals.data(), 12, 2,
+      x.data, weights.data, partial.data, workspace.data, 2 * kColsplitNodeWorkspace, stream};
+  const auto rejected = [&](auto mutate) {
+    auto routes_copy = routes;
+    auto ordinals_copy = ordinals;
+    auto candidate = request;
+    candidate.routes = routes_copy.data();
+    candidate.ordinals = ordinals_copy.data();
+    mutate(candidate, routes_copy, ordinals_copy);
+    assert(nv::launch_nvfp4_colsplit(instance, candidate) == mirage::KernelStatusV1::invalid_launch);
+  };
+  rejected([](auto& r, auto&, auto&) { r.route_count = 11; });
+  rejected([](auto& r, auto&, auto&) { r.tokens = 0; });
+  rejected([](auto& r, auto&, auto&) { r.workspace_bytes -= 256; });
+  rejected([](auto& r, auto&, auto&) { r.partial = nullptr; });
+  rejected([](auto&, auto& b, auto&) { b[4].block_bytes = kColsplitFullSlot; });
+  rejected([](auto&, auto& b, auto&) { b[4].expert_id = 384; });
+  rejected([](auto&, auto& b, auto&) { b[4].expected_generation = 0; });
+  rejected([](auto&, auto& b, auto&) { b[4].layer_id = 4; });
+  rejected([&](auto&, auto& b, auto&) {
+    b[4].device_block = static_cast<const unsigned char*>(blocks[0]->data) + 256;
+  });
+  rejected([](auto&, auto&, auto& o) { o[4] = o[5]; });   // a token with 7 routes
+  rejected([](auto&, auto&, auto& o) { o[4] = 12; });     // outside [tokens, 6]
+  assert(nv::launch_nvfp4_colsplit(full_instance, request) == mirage::KernelStatusV1::invalid_launch);
+  assert(refused == 0);
+  // A well-formed launch whose gather fails reports a launch failure.
+  assert(nv::launch_nvfp4_colsplit(instance, request) == mirage::KernelStatusV1::launch_failure);
+  assert(refused == 1);
+  check(cudaStreamSynchronize(stream));
+  // The full owner entry refuses a colsplit instance.
+  const std::array<std::uint32_t, 1> one_ordinal{0}, one_expert{10};
+  const nv::RoutedOwnerSubsetLaunch owner_request{&full_node.node, &domain, routes.data(), one_ordinal.data(),
+      one_expert.data(), 1, 1, 0, x.data, weights.data, partial.data, workspace.data,
+      2 * kColsplitNodeWorkspace, stream};
+  assert(nv::launch_nvfp4_owner_subset(instance, owner_request) == mirage::KernelStatusV1::invalid_launch);
+  check(cudaStreamDestroy(stream));
+  plugin.destroy(instance);
+  full_plugin.destroy(full_instance);
+}
+
+void test_colsplit_m1() {
+  namespace nv = mirage::backends::deepseek_v41_ffn;
+  const auto check = [](cudaError_t status) { assert(status == cudaSuccess); };
+  constexpr std::size_t hidden = 5120, node_ws = kColsplitNodeWorkspace;
+  const mirage::RoutedDomainDescriptorV1 domain{0, 0, 384, 6};
+  // Six routed experts: route ordinal o of a token runs full block o.
+  std::array<std::vector<unsigned char>, 6> host_blocks;
+  std::array<std::unique_ptr<DeviceBuffer>, 6> full;
+  std::array<std::array<std::unique_ptr<DeviceBuffer>, 6>, 2> half;
+  for (unsigned o = 0; o < 6; ++o) {
+    host_blocks[o] = colsplit_full_block(o);
+    full[o] = std::make_unique<DeviceBuffer>(kColsplitFullSlot);
+    for (unsigned rank = 0; rank < 2; ++rank) half[rank][o] = std::make_unique<DeviceBuffer>(cs::slot_bytes);
+  }
+  const auto upload = [&](unsigned o) {
+    check(cudaMemcpy(full[o]->data, host_blocks[o].data(), kColsplitFullSlot, cudaMemcpyHostToDevice));
+    for (unsigned rank = 0; rank < 2; ++rank) colsplit_cut(full[o]->data, half[rank][o]->data, rank);
+  };
+  for (unsigned o = 0; o < 6; ++o) upload(o);
+  {
+    // The cut is the documented piece copy, and the two halves differ.
+    std::vector<unsigned char> h0(cs::slot_bytes), h1(cs::slot_bytes);
+    check(cudaMemcpy(h0.data(), half[0][2]->data, cs::slot_bytes, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(h1.data(), half[1][2]->data, cs::slot_bytes, cudaMemcpyDeviceToHost));
+    for (unsigned rank = 0; rank < 2; ++rank)
+      for (std::size_t p = 0; p < 3; ++p)
+        for (const auto piece : {cs::weight_piece(p, rank), cs::scale_piece(p, rank), cs::scalars_piece(p)})
+          assert(std::memcmp((rank == 0 ? h0 : h1).data() + piece.destination,
+                             host_blocks[2].data() + piece.source, piece.bytes) == 0);
+    assert(std::memcmp(h0.data(), h1.data(), cs::weight_bytes) != 0);
+    for (std::size_t i = cs::payload_bytes; i < cs::slot_bytes; ++i) assert(h0[i] == 0 && h1[i] == 0);
+  }
+
+  // Today's EP2 reference: production owner entry per subset (batched M1,
+  // deferred finite flag), then the two-rank FP32 sum NCCL performs.
+  std::array<mirage::TensorViewDescriptor, 12> ep_views{};
+  const auto ep_package = owner_package(ep_views, 1);
+  ColsplitNode ep_node(kColsplitEpKernel, 1);
+  void* ep{};
+  {
+    ColsplitEnv batched("MIRAGE_V41_NVFP4_BATCHED_OWNER", "1"), deferred("MIRAGE_V41_NVFP4_SYNC_FINITE", "0");
+    const char* reason = nullptr;
+    ep = nv::nvfp4_routed_plugin().create(nullptr, &ep_package, &reason);
+    assert(ep != nullptr);
+  }
+  DeviceBuffer x(2 * hidden * 2), weights(2 * 6 * 4), ep_partial(2 * hidden * 4), ep_ws(node_ws),
+      ws0(node_ws), ws1(node_ws), part0(hidden * 4), part1(hidden * 4), flags(256);
+  cudaStream_t stream{};
+  check(cudaStreamCreate(&stream));
+  const auto reference = [&](std::size_t token, const std::array<std::uint32_t, 6>& experts,
+                             bool& nonfinite) {
+    float* partials[2] = {ep_partial.as<float>(), ep_partial.as<float>() + hidden};
+    for (unsigned owner = 0; owner < 2; ++owner) {
+      std::array<mirage::RoutedExpertBindingV1, 6> routes{};
+      std::array<std::uint32_t, 6> ordinals{}, ids{};
+      std::size_t count = 0;
+      for (unsigned o = 0; o < 6; ++o) {
+        if (experts[o] / 192 != owner) continue;
+        routes[count] = {0, experts[o], o, 1, full[o]->data, kColsplitFullSlot};
+        ordinals[count] = o;
+        ids[count] = experts[o];
+        ++count;
+      }
+      const nv::RoutedOwnerSubsetLaunch request{&ep_node.node, &domain, routes.data(), ordinals.data(),
+          ids.data(), count, 1, owner, x.as<__nv_bfloat16>() + token * hidden,
+          weights.as<float>() + token * 6, partials[owner], ep_ws.data, node_ws, stream};
+      assert(nv::launch_nvfp4_owner_subset(ep, request) == mirage::KernelStatusV1::success);
+    }
+    check(nv::nvfp4_add_fp32(partials[1], partials[0], static_cast<int>(hidden), stream));
+    check(cudaStreamSynchronize(stream));
+    nonfinite = nv::nvfp4_owner_nonfinite(ep);
+    std::vector<float> result(hidden);
+    check(cudaMemcpy(result.data(), partials[0], hidden * 4, cudaMemcpyDeviceToHost));
+    return result;
+  };
+  // Each rank's half must stay inside its 2560 columns.
+  const auto untouched = [](const float* values, std::size_t count) {
+    std::vector<unsigned char> bytes(count * 4);
+    std::memcpy(bytes.data(), values, bytes.size());
+    return std::all_of(bytes.begin(), bytes.end(), [](unsigned char value) { return value == 0x5a; });
+  };
+  // Both ranks through the two phases, the gather as an in-place loopback copy.
+  const auto colsplit = [&](std::size_t token, const std::array<std::uint32_t, 6>& experts,
+                            bool& nonfinite) {
+    std::array<unsigned, 6> order{0, 1, 2, 3, 4, 5};
+    std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+      return experts[a] != experts[b] ? experts[a] < experts[b] : a < b;
+    });
+    DeviceBuffer* ws[2] = {&ws0, &ws1};
+    DeviceBuffer* parts[2] = {&part0, &part1};
+    std::array<nv::Nvfp4ColsplitBatchM1, 2> batch{};
+    check(cudaMemset(flags.data, 0, 256));
+    for (unsigned rank = 0; rank < 2; ++rank) {
+      check(cudaMemset(parts[rank]->data, 0x5a, hidden * 4));
+      batch[rank].count = 6;
+      batch[rank].rank = rank;
+      for (unsigned i = 0; i < 6; ++i) {
+        batch[rank].blocks[i] = half[rank][order[i]]->data;
+        batch[rank].ordinals[i] = order[i];
+        batch[rank].split += experts[order[i]] < cs::split_expert ? 1U : 0U;
+      }
+      check(nv::nvfp4_colsplit_m1_up(x.as<__nv_bfloat16>() + token * hidden,
+          weights.as<float>() + token * 6, batch[rank], ws[rank]->data, node_ws, stream));
+    }
+    const std::size_t part_bytes = 6 * cs::up_rows * sizeof(std::uint16_t);
+    auto* s0 = static_cast<unsigned char*>(nv::nvfp4_colsplit_m1_staging(ws0.data, 6));
+    auto* s1 = static_cast<unsigned char*>(nv::nvfp4_colsplit_m1_staging(ws1.data, 6));
+    assert(s0 != nullptr && s1 != nullptr);
+    check(cudaMemcpyAsync(s1, s0, part_bytes, cudaMemcpyDeviceToDevice, stream));
+    check(cudaMemcpyAsync(s0 + part_bytes, s1 + part_bytes, part_bytes, cudaMemcpyDeviceToDevice, stream));
+    for (unsigned rank = 0; rank < 2; ++rank)
+      check(nv::nvfp4_colsplit_m1_down(batch[rank], parts[rank]->as<float>(), flags.as<int>() + rank,
+          ws[rank]->data, node_ws, stream));
+    check(cudaStreamSynchronize(stream));
+    std::vector<float> host0(hidden), host1(hidden), result(hidden);
+    check(cudaMemcpy(host0.data(), part0.data, hidden * 4, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(host1.data(), part1.data, hidden * 4, cudaMemcpyDeviceToHost));
+    assert(untouched(host0.data() + cs::down_rows, cs::down_rows) && untouched(host1.data(), cs::down_rows));
+    std::copy_n(host0.data(), cs::down_rows, result.data());
+    std::copy_n(host1.data() + cs::down_rows, cs::down_rows, result.data() + cs::down_rows);
+    std::array<int, 2> host_flags{};
+    check(cudaMemcpy(host_flags.data(), flags.data, sizeof(host_flags), cudaMemcpyDeviceToHost));
+    nonfinite = host_flags[0] != 0 || host_flags[1] != 0;
+    return result;
+  };
+  const auto same_bits = [](const std::vector<float>& actual, const std::vector<float>& expected,
+                            const char* what) {
+    if (std::memcmp(actual.data(), expected.data(), expected.size() * 4) == 0) return;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+      if (std::memcmp(&actual[i], &expected[i], 4) != 0) {
+        std::fprintf(stderr, "colsplit mismatch (%s) at column %zu: colsplit %.9g reference %.9g\n",
+                     what, i, actual[i], expected[i]);
+        break;
+      }
+    assert(false);
+  };
+
+  // Routed experts per ordinal: `split` of them below 192, in a top-k order
+  // that differs from expert order.
+  const std::array<std::uint32_t, 6> lo{7, 33, 64, 101, 150, 191}, hi{192, 205, 256, 300, 351, 383};
+  constexpr std::array<unsigned, 6> shuffle{3, 0, 5, 1, 4, 2};
+  const auto experts_for = [&](unsigned split, unsigned twist) {
+    std::array<std::uint32_t, 6> chosen{}, by_ordinal{};
+    for (unsigned i = 0; i < 6; ++i) chosen[i] = i < split ? lo[(i + twist) % 6] : hi[(i + twist) % 6];
+    for (unsigned o = 0; o < 6; ++o) by_ordinal[o] = chosen[shuffle[(o + twist) % 6]];
+    return by_ordinal;
+  };
+  std::vector<__nv_bfloat16> host_x(2 * hidden);
+  std::array<float, 12> host_weights{};
+  std::uint64_t state = 0xc015917ULL;
+  const auto uniform = [&](float low, float high) {
+    return low + (high - low) * static_cast<float>(colsplit_mix(state++) >> 40) / 16777216.f;
+  };
+  enum Input { random_x, zero_x, subnormal_x, nan_x, inf_x, nan_weight, positive_x };
+  const auto set_inputs = [&](Input kind) {
+    for (std::size_t i = 0; i < host_x.size(); ++i) {
+      float value = kind == positive_x ? uniform(.5f, 2.f) : uniform(-2.f, 2.f);
+      if (kind == zero_x) value = 0.f;
+      if (kind == subnormal_x) value = (i % 2 ? -1.f : 1.f) * 1e-39f * static_cast<float>(1 + i % 5);
+      host_x[i] = __float2bfloat16_rn(value);
+    }
+    for (auto& value : host_weights) value = uniform(.05f, .4f);
+    if (kind == nan_x) host_x[17] = __float2bfloat16_rn(std::numeric_limits<float>::quiet_NaN());
+    if (kind == inf_x) host_x[4096] = __float2bfloat16_rn(std::numeric_limits<float>::infinity());
+    if (kind == nan_weight) host_weights[2] = std::numeric_limits<float>::quiet_NaN();
+    check(cudaMemcpy(x.data, host_x.data(), host_x.size() * 2, cudaMemcpyHostToDevice));
+    check(cudaMemcpy(weights.data, host_weights.data(), sizeof(host_weights), cudaMemcpyHostToDevice));
+  };
+  const auto compare = [&](std::size_t token, const std::array<std::uint32_t, 6>& experts,
+                           const char* what) {
+    bool ep_nonfinite = false, split_nonfinite = false;
+    const auto expected = reference(token, experts, ep_nonfinite);
+    const auto actual = colsplit(token, experts, split_nonfinite);
+    same_bits(actual, expected, what);
+    assert(ep_nonfinite == split_nonfinite);
+    return expected;
+  };
+  for (const Input kind : {random_x, zero_x, subnormal_x, nan_x, inf_x, nan_weight}) {
+    set_inputs(kind);
+    for (unsigned split = 0; split <= 6; ++split)
+      for (unsigned twist = 0; twist < 2; ++twist)
+        for (std::size_t token = 0; token < 2; ++token) {
+          const auto expected = compare(token, experts_for(split, twist), "inputs");
+          const bool finite = std::all_of(expected.begin(), expected.end(),
+                                          [](float value) { return std::isfinite(value); });
+          if (kind == random_x) assert(finite && std::any_of(expected.begin(), expected.end(),
+                                                             [](float value) { return value != 0.f; }));
+          if (kind == zero_x) assert(std::all_of(expected.begin(), expected.end(),
+                                                 [](float value) { return value == 0.f; }));
+          // A bad hidden group or route weight NaNs every column, as today.
+          if (kind == nan_x || kind == inf_x || kind == nan_weight)
+            assert(std::all_of(expected.begin(), expected.end(), [](float value) { return std::isnan(value); }));
+        }
+  }
+  // One activation column overflows inside one rank's W1 half (that row's
+  // packed weights at E2M1 6, its scales at E4M3 448, a huge weight_scale_2):
+  // SwiGLU turns it into NaN, the full-row W2 quantization of both ranks
+  // raises route 4's W2 error flag, and all 5120 columns are NaN as today.
+  set_inputs(positive_x);
+  for (const std::size_t row : {std::size_t{37}, cs::up_rows + 37}) {
+    auto& block = host_blocks[4];
+    for (std::size_t i = 0; i < 5120 / 2; ++i) block[row * 2560 + i] = 0x77;
+    for (int group = 0; group < 320; ++group)
+      block[5'898'240 + nv::nvfp4_scale_offset(static_cast<int>(row), group, 2304, 5120)] = 0x7e;
+    const float huge = std::ldexp(1.f, 110);
+    std::memcpy(block.data() + 6'635'520, &huge, 4);
+    upload(4);
+    for (const unsigned split : {0U, 3U, 6U}) {
+      const auto expected = compare(0, experts_for(split, 1), "activation overflow");
+      assert(std::all_of(expected.begin(), expected.end(), [](float value) { return std::isnan(value); }));
+    }
+    block = colsplit_full_block(4);
+    upload(4);
+  }
+
+  // ---- the plugin entry: two ranks on two host threads, two tokens -------
+  ColsplitLoopback loopback;
+  std::array<ColsplitPeer, 2> peers{{{&loopback, 0}, {&loopback, 1}}};
+  std::array<nv::ActivationInput, 2> activations{};
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    activations[rank].tensor_parallel_world = 2;
+    activations[rank].tensor_parallel_rank = rank;
+    activations[rank].tensor_parallel_opaque = &peers[rank];
+    activations[rank].all_gather_fp32 = &colsplit_loopback_gather;
+  }
+  const auto& plugin = nv::nvfp4_colsplit_routed_plugin();
+  const auto package = nv::nvfp4_colsplit_package_descriptor(2);
+  ColsplitNode node(cs::kernel_id, 2);
+  std::array<void*, 2> synchronous{}, deferred{};
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    const char* reason = nullptr;
+    synchronous[rank] = plugin.create(&activations[rank], &package, &reason);  // main(): SYNC_FINITE=1
+    assert(synchronous[rank] != nullptr);
+    ColsplitEnv sticky("MIRAGE_V41_NVFP4_SYNC_FINITE", "0");
+    deferred[rank] = plugin.create(&activations[rank], &package, &reason);
+    assert(deferred[rank] != nullptr && plugin.validate_node(deferred[rank], &node.node, &domain, &reason));
+  }
+  DeviceBuffer pws0(2 * node_ws), pws1(2 * node_ws), pout0(2 * hidden * 4), pout1(2 * hidden * 4);
+  std::array<cudaStream_t, 2> streams{};
+  for (auto& value : streams) check(cudaStreamCreate(&value));
+  const auto run_plugin = [&](const std::array<void*, 2>& instances,
+                              const std::array<std::array<std::uint32_t, 6>, 2>& experts,
+                              std::array<mirage::KernelStatusV1, 2>& status) {
+    // Bindings in scrambled order: the launch restores expert order per token.
+    constexpr std::array<unsigned, 12> scramble{7, 2, 11, 0, 5, 9, 1, 10, 4, 6, 3, 8};
+    std::array<std::array<mirage::RoutedExpertBindingV1, 12>, 2> routes{};
+    std::array<std::array<std::uint32_t, 12>, 2> ordinals{};
+    for (unsigned rank = 0; rank < 2; ++rank)
+      for (unsigned i = 0; i < 12; ++i) {
+        const unsigned ordinal = scramble[i], token = ordinal / 6, slot = ordinal % 6;
+        routes[rank][i] = {0, experts[token][slot], ordinal, 1, half[rank][slot]->data, cs::slot_bytes};
+        ordinals[rank][i] = ordinal;
+      }
+    DeviceBuffer* outs[2] = {&pout0, &pout1};
+    DeviceBuffer* wss[2] = {&pws0, &pws1};
+    const auto launch_rank = [&](unsigned rank) {
+      check(cudaMemset(outs[rank]->data, 0x5a, 2 * hidden * 4));
+      const nv::RoutedColsplitLaunch request{&node.node, &domain, routes[rank].data(), ordinals[rank].data(),
+          12, 2, x.data, weights.data, outs[rank]->data, wss[rank]->data, 2 * node_ws, streams[rank]};
+      status[rank] = nv::launch_nvfp4_colsplit(instances[rank], request);
+      check(cudaStreamSynchronize(streams[rank]));
+    };
+    std::thread peer([&] { launch_rank(1); });
+    launch_rank(0);
+    peer.join();
+  };
+  const auto plugin_result = [&](std::size_t token) {
+    std::vector<float> host0(hidden), host1(hidden), result(hidden);
+    check(cudaMemcpy(host0.data(), pout0.as<float>() + token * hidden, hidden * 4, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(host1.data(), pout1.as<float>() + token * hidden, hidden * 4, cudaMemcpyDeviceToHost));
+    assert(untouched(host0.data() + cs::down_rows, cs::down_rows) && untouched(host1.data(), cs::down_rows));
+    std::copy_n(host0.data(), cs::down_rows, result.data());
+    std::copy_n(host1.data() + cs::down_rows, cs::down_rows, result.data() + cs::down_rows);
+    return result;
+  };
+  for (const Input kind : {random_x, nan_x}) {
+    set_inputs(kind);
+    for (const auto splits : {std::array<unsigned, 2>{2, 5}, {6, 0}, {3, 3}}) {
+      const std::array<std::array<std::uint32_t, 6>, 2> experts{experts_for(splits[0], 0),
+                                                                 experts_for(splits[1], 1)};
+      std::array<std::vector<float>, 2> expected;
+      bool ep_nonfinite = false;
+      for (std::size_t token = 0; token < 2; ++token) {
+        bool token_nonfinite = false;
+        expected[token] = reference(token, experts[token], token_nonfinite);
+        ep_nonfinite = ep_nonfinite || token_nonfinite;
+      }
+      std::array<mirage::KernelStatusV1, 2> status{};
+      const auto calls = loopback.calls;
+      run_plugin(synchronous, experts, status);
+      assert(loopback.calls == calls + 4);  // one gather per token and rank
+      for (std::size_t token = 0; token < 2; ++token) same_bits(plugin_result(token), expected[token], "plugin");
+      // Synchronous finite checks reject on every rank whose half is nonfinite;
+      // here a bad input NaNs both halves.
+      for (const auto value : status)
+        assert(value == (ep_nonfinite ? mirage::KernelStatusV1::launch_failure : mirage::KernelStatusV1::success));
+      run_plugin(deferred, experts, status);
+      for (std::size_t token = 0; token < 2; ++token) same_bits(plugin_result(token), expected[token], "deferred");
+      bool split_nonfinite = false;
+      for (unsigned rank = 0; rank < 2; ++rank) {
+        assert(status[rank] == mirage::KernelStatusV1::success);
+        split_nonfinite = nv::nvfp4_owner_nonfinite(deferred[rank]) || split_nonfinite;
+      }
+      assert(split_nonfinite == ep_nonfinite && !nv::nvfp4_owner_nonfinite(deferred[0]));
+    }
+  }
+  for (auto value : streams) check(cudaStreamDestroy(value));
+  for (unsigned rank = 0; rank < 2; ++rank) {
+    plugin.destroy(synchronous[rank]);
+    plugin.destroy(deferred[rank]);
+  }
+  nv::nvfp4_routed_plugin().destroy(ep);
+  check(cudaStreamDestroy(stream));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1524,6 +2134,8 @@ int main(int argc, char** argv) {
   }
   test_workspace_contract();
   test_plugin_identity_and_fail_closed_launch();
+  test_colsplit_contract();
+  test_colsplit_m1();
   test_native_cuda_gate();
   test_packed_projection_alignment();
   test_row_weighted_swiglu();
