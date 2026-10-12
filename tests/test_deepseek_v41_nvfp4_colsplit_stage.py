@@ -281,6 +281,45 @@ def test_worker_finalization_and_release_inputs(ep2_pair, tmp_path):
     assert config['common']['source'] == 'kept' and config['target_inputs'] is None
 
 
+def test_cli_verify_and_release_inputs(ep2_pair, tmp_path):
+    import subprocess
+    import sys
+    output, receipt = _derive(ep2_pair, tmp_path)
+
+    def cli(*arguments):
+        result = subprocess.run([sys.executable, '-m', 'runtime.experiments.deepseek_v41.nvfp4.colsplit',
+                                 *map(str, arguments)], capture_output=True, text=True, timeout=600)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+    for rank in (0, 1):
+        assert cli('verify', '--pair', output, '--rank', rank, '--workers', 2)['verified'] is True
+    _write_json(tmp_path / 'pair-base.json', {'schema_version': 1, 'mode': 'pair', 'hosts': [],
+                                              'packages': [{}, {}], 'common': {'layout': None},
+                                              'comparison': {}, 'target_inputs': None})
+    config = cli('pair-config', '--base-config', tmp_path / 'pair-base.json', '--pair', output,
+                 '--output', tmp_path / 'inputs/pair-config.json')
+    assert config['packages'][1]['package_sha256'] == receipt['ranks']['1']['model_index_sha256']
+    _write_json(tmp_path / 'draft-base.json', {'hosts': [{'rank': r, 'finalization': {}} for r in (0, 1)],
+                                               'target': {}})
+    draft = cli('draft', '--base-draft', tmp_path / 'draft-base.json', '--pair', output,
+                '--worker-stage', tmp_path / 'worker/rank1', '--worker-mem-total-bytes', MEM_TOTAL,
+                '--output', tmp_path / 'inputs/draft.json')
+    assert draft['target']['kernel_id'] == cs.KERNEL_ID
+    release = {'kind': 'mirage.v41.nvfp4.pair-release',
+               'identity': {'packages': [{}, {'build_id': 'b' * 64, 'package_sha256': 'c' * 64}],
+                            'common': {'source': {}}}}
+    _write_json(tmp_path / 'release.json', release)
+    final = cli('finalize-config', '--release', tmp_path / 'release.json', '--pair', output,
+                '--transfer-stage', tmp_path / 'transfer/rank1', '--worker-stage', tmp_path / 'worker/rank1',
+                '--worker-mem-total-bytes', MEM_TOTAL, '--output', tmp_path / 'inputs/finalize.json')
+    assert final['package']['inventory']['path'] == str(tmp_path / 'transfer/rank1' / colsplit.INVENTORY)
+    result = subprocess.run([sys.executable, '-m', 'runtime.experiments.deepseek_v41.nvfp4.colsplit',
+                             'pair-config', '--base-config', str(tmp_path / 'pair-base.json'), '--pair',
+                             str(output), '--output', str(tmp_path / 'inputs/pair-config.json')],
+                            capture_output=True, text=True, timeout=600)
+    assert result.returncode == 1 and 'overwrite' in result.stderr
+
+
 @pytest.mark.parametrize('direct', (True, False))
 @pytest.mark.parametrize('size', (0, 1, 4095, 4096, 4097, (64 << 20) + 12345))
 def test_stream_copy_is_byte_exact_for_unaligned_tails(tmp_path, size, direct):
