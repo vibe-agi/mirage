@@ -1120,6 +1120,30 @@ def test_generation_diagnostic_prefill_policy_and_runtime_controls_cpu_fake(
         deploy._check_health(health,manifest)
 
 
+def test_host_prefill_policy_reaches_runtime_and_health_contract(tmp_path, monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    from runtime.experiments.deepseek_v41.nvfp4.ops.mirage_prefill_policy import apply_prefill_policy
+    manifest, _ = _generation_fixture(tmp_path, monkeypatch)
+    manifest['purpose'] = 'diagnostic'
+    manifest['bounds']['qualification_seconds'] = None
+    manifest['scheduling'] = {**manifest['scheduling'], 'prefill_mode':'adaptive',
+                              'contended_quantum':8192, 'duty_percent':100}
+    path = tmp_path/'prefill-policy.json'
+    path.write_text('{"prefill_mode":"fixed","quantum":8192,"duty_percent":50}')
+    apply_prefill_policy(manifest, path)
+    manifest['generation_sha256'] = deploy.digest({k:v for k,v in manifest.items() if k!='generation_sha256'})
+    deploy._shape(manifest)
+    _, _, frontend = deploy.runtime_commands(manifest, manifest['hosts'][0], Path('/owned'))
+    assert frontend['MIRAGE_CURSOR_PREFILL_SCHEDULING'] == 'fixed'
+    assert frontend['MIRAGE_CURSOR_QUANTUM'] == '8192'
+    assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT'] == '50'
+    assert 'MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM' not in frontend
+    health = {'status':'ok', 'model':'deepseek-v4.1-flash', 'provenance':manifest['target'],
+              'resident':{'slot_count':4, 'active_limit':4, 'capacity':1048576, 'quantum':8192,
+                          'prefill_duty_percent':50, 'prefill_scheduling':'fixed'}}
+    deploy._check_health(health, manifest)
+
+
 @pytest.mark.parametrize('purpose,n,active,width,accepted',[
     ('diagnostic',4,4,0,True), ('diagnostic',4,4,2,True),
     ('diagnostic',4,4,4,True), ('diagnostic',8,8,8,True),

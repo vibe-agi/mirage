@@ -19,7 +19,7 @@ Stage recipe: `docs/operations/v41-nvfp4.md`, section *TP2 column-split (colspli
 
 | Piece | Location |
 |---|---|
-| Operator (generation launcher) | `$B/llc2-<tag>-operator.py`, the same file on both hosts. `operator_colsplit2.py` here is the production copy for tag `7f43478ed55f`. |
+| Operator (generation launcher) | `$B/llc2-<tag>-operator.py`, the same file on both hosts. `operator_colsplit2.py` here is the template for tag `7f43478ed55f`; `mirage_prefill_policy.py` is installed beside the generated operator. |
 | Supervisor | `runtime/experiments/deepseek_v41/nvfp4/supervisor.py`, user unit `mirage-supervisor`. Its operator is named in `$B/supervisor/config.json`; `$B/supervisor.pause` disables it for manual maintenance. Recovery progress is in `$B/supervisor/status.json`. |
 | Stages | Head `$B/colsplit2-ea69a7b/rank0`, Worker `$B/colsplit2-ea69a7b-worker/rank1` |
 | Release / draft | `$B/colsplit2-ea69a7b-ordered-pair/release.json`, `$B/colsplit2-ea69a7b-inputs/generation-draft-unresolved.json` |
@@ -53,7 +53,7 @@ Restarts are fine during this; the service is down from step 1 to step 6.
    - Required result: token hash `581e94e6` and proof `18225371663695156899` on the 22-token prompt, same as EP2.
 6. **Operator and start.**
    - Generate the operator: `make_operator.py <tag>` on the Head, then copy `llc2-<tag>-operator.py` to the Worker and
-     compare md5.
+     compare SHA-256. Also copy the generated companion `mirage_prefill_policy.py` to the Worker.
    - Run `dropcache.sh` on both hosts.
    - Start: `python3 $B/llc2-<tag>-operator.py start`. It must reach `ready`.
    - Set `supervisor/config.json` to the new operator, `systemctl --user restart mirage-supervisor`, then remove the
@@ -72,6 +72,35 @@ Restarts are fine during this; the service is down from step 1 to step 6.
 3. Run `dropcache.sh` on both hosts.
 4. `python3 $B/llc2-76c5cbd13bf2-operator.py start`, with `PYTHONPATH` from `latest-76c5cbd13bf2-source`.
 5. Set `supervisor/config.json` to that operator, restart the supervisor unit, and remove the pause file.
+
+## Sustained cold-prefill pacing
+
+The optional `$B/prefill-policy.json` on the Head is read once at generation creation. Without it, the operator
+keeps its adaptive, 32768-token, duty-100 defaults. A bounded operations profile can use the existing scheduler:
+
+```json
+{"prefill_mode":"fixed","quantum":8192,"duty_percent":50}
+```
+
+The checked-in example is `ops/prefill-policy-paced.json`; installing it as `$B/prefill-policy.json` selects it.
+
+Fixed duty-50 inserts a wait equal to each prefill turn's elapsed time before the next prefill turn. Decode can
+run during that interval. This reduces sustained prefill load and increases cold-prompt latency; it does not set
+GPU clocks or power limits. It is a mitigation to validate with real temperatures, not a thermal guarantee.
+Adaptive mode can bypass duty waits when no scalar work is runnable, so merely reducing adaptive duty does not
+bound a sole cold request. Fixed mode removes the adaptive-only `contended_quantum` setting.
+
+The file must contain exactly `prefill_mode`, `quantum` (integer 1..32768), and `duty_percent` (integer 1..100).
+Invalid files fail before a generation starts. The effective settings are included in the digested manifest;
+the generation's `prefill-policy.json` records the input SHA-256 and selected settings. Check `/healthz` for
+`resident.prefill_scheduling`, `resident.quantum`, and `resident.prefill_duty_percent` after starting. Copy the
+profile to the Worker for operations parity; the Head's manifest controls both ranks.
+
+Install the helper and updated operator on both hosts before publishing the profile atomically. A running
+generation does not reread it. Apply it at a controlled restart after both owners have confirmed stop and both
+GPUs have cooled; retain the restart history and the existing guard thresholds. Remove the profile before the
+next start to return to defaults. Keep a backup and a receipt of operator/helper/profile hashes when updating
+operations tooling without rebuilding the model binaries.
 
 ## Compare EP2 and colsplit prefill
 

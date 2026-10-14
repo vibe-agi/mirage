@@ -11,6 +11,8 @@ import subprocess
 import threading
 import time
 
+from mirage_prefill_policy import apply_prefill_policy
+
 from runtime.experiments.deepseek_v41.nvfp4 import build, deploy as d, guard as g
 
 BASE = Path('/home/null/mirage-nvfp4-20261008')
@@ -117,6 +119,7 @@ def start():
     manifest['scheduling']['contended_quantum'] = 8192
     manifest['scheduling']['prefill_overlap'] = True
     manifest['scheduling']['joint_decode'] = 4
+    prefill_policy = apply_prefill_policy(manifest, BASE/'prefill-policy.json')
     manifest['bounds'].update(request_seconds=3600, ready_seconds=600, qualification_seconds=None)
     manifest['request'] = {'prompt':'Say OK.', 'max_tokens':16}
     release = d._release(manifest)
@@ -147,6 +150,8 @@ def start():
     d._target(manifest, release)
     state = g.protect_directory(BASE/('first-model-perf-'+manifest['generation_id'][:12]), create=True)
     g.put(state/'manifest.json', manifest)
+    if prefill_policy is not None:
+        g.put(state/'prefill-policy.json', prefill_policy)
     g.put(state/'diagnostic-scope.json', {'scope':'latest source 7f43478ed55f; grouped NVFP4 projection, batched owner, guard stop fixes, NCCL LL+2ch; sticky finite flag; TP2 column-split shared expert, 256 MB shm; lease sequence window; tolerant renewals; TP2 routed-expert column split (colsplit2); 20 s telemetry grace; 1M four resident slots',
           'component_tests':'both-host latest native checkpoint/session CPU tests and frontend tests; actual generation smoke recorded separately', 'quality_performance_stability':'not qualified',
           'authorization':'user explicitly requested latest implementation deployed for direct access', 'started_at':time.time()})

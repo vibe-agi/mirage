@@ -3,6 +3,7 @@ llc2-76c5cbd13bf2-operator.py, starting the colsplit2 generation (its draft and
 ordered-pair release from runtime/experiments/deepseek_v41/nvfp4/colsplit.py)."""
 import sys
 from pathlib import Path
+import shutil
 base = Path('/home/null/mirage-nvfp4-20261008')
 new = sys.argv[1]
 assert len(new) == 12 and all(c in '0123456789abcdef' for c in new)
@@ -32,6 +33,22 @@ s = s.replace(old, old + "        for key, name in (('target_manifest_test','mir
               "            row = next((r for r in assigned['artifacts'] if r['name']==name), None)\n"
               "            if row is not None and key in receipt:\n"
               "                row.update(bytes=receipt[key]['bytes'],sha256=receipt[key]['sha256'])\n")
+# Keep the historical build template, adding the same optional policy hook as
+# operator_colsplit2.py. The helper travels with the operator, independently of
+# the immutable source/build tree used by an existing native release.
+for old, replacement in (
+    ('import time\n', 'import time\n\nfrom mirage_prefill_policy import apply_prefill_policy\n'),
+    ("    manifest['scheduling']['joint_decode'] = 4\n",
+     "    manifest['scheduling']['joint_decode'] = 4\n"
+     "    prefill_policy = apply_prefill_policy(manifest, BASE/'prefill-policy.json')\n"),
+    ("    g.put(state/'manifest.json', manifest)\n",
+     "    g.put(state/'manifest.json', manifest)\n"
+     "    if prefill_policy is not None:\n"
+     "        g.put(state/'prefill-policy.json', prefill_policy)\n"),
+):
+    assert s.count(old) == 1, old
+    s = s.replace(old, replacement)
 compile(s, 'operator', 'exec')
+shutil.copyfile(Path(__file__).with_name('mirage_prefill_policy.py'), base/'mirage_prefill_policy.py')
 (base / f'llc2-{new}-operator.py').write_text(s)
 print('operator', f'llc2-{new}-operator.py', s.count(new), 'tag refs')
