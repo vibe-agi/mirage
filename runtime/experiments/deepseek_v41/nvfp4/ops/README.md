@@ -20,7 +20,7 @@ Stage recipe: `docs/operations/v41-nvfp4.md`, section *TP2 column-split (colspli
 | Piece | Location |
 |---|---|
 | Operator (generation launcher) | `$B/llc2-<tag>-operator.py`, the same file on both hosts. `operator_colsplit2.py` here is the production copy for tag `7f43478ed55f`. |
-| Supervisor | `runtime/experiments/deepseek_v41/nvfp4/supervisor.py`, user unit `mirage-supervisor`. Its operator is named in `$B/supervisor/config.json`; `$B/supervisor.pause` disables it. |
+| Supervisor | `runtime/experiments/deepseek_v41/nvfp4/supervisor.py`, user unit `mirage-supervisor`. Its operator is named in `$B/supervisor/config.json`; `$B/supervisor.pause` disables it for manual maintenance. Recovery progress is in `$B/supervisor/status.json`. |
 | Stages | Head `$B/colsplit2-ea69a7b/rank0`, Worker `$B/colsplit2-ea69a7b-worker/rank1` |
 | Release / draft | `$B/colsplit2-ea69a7b-ordered-pair/release.json`, `$B/colsplit2-ea69a7b-inputs/generation-draft-unresolved.json` |
 | Rollback (EP2) | `$B/llc2-76c5cbd13bf2-operator.py` with build trees `latest-76c5cbd13bf2-rank{0,1}`. The EP2 stages are unchanged. |
@@ -120,7 +120,18 @@ Results and limitations: `docs/reports/2026-10-12-v41-prefill-profile.md`.
   cache stays cheap insurance.
 - **Keep the 8 GiB host reserve.** Colsplit stages need it in their profiles (recipe `--host-reserve-gib 8`). Without
   it the arena grows ~8.6 GB and the guard stops on `mem_available`.
-- **Restart budget.** The supervisor allows 3 restarts per hour; `systemctl --user restart mirage-supervisor` resets
-  the count.
+- **Automatic cooling and recovery.** Three failed health checks trigger recovery. Both hosts must confirm the
+  previous generation stopped, and fresh GPU temperature readings must stay at or below 65 C for 60 s before
+  another start. Hot or missing readings reset that interval. No GPU clocks, power limits, prefill duty settings,
+  or the existing 85 C stop threshold are changed. Cooling is automatic; do not create `supervisor.pause` for it.
+- **Restart budget.** The supervisor allows 3 starts per rolling hour and persists attempts in
+  `supervisor/recovery.json`, including failed launches. Restarting its systemd unit does not reset the count.
+  An exhausted budget resumes automatically after the oldest attempt expires; `supervisor/status.json` records
+  `retry_at`. Cleanup of a failed generation still runs while the start budget is exhausted.
+- **Maintenance pause.** `supervisor.pause` remains an indefinite manual pause. Remove it when maintenance ends;
+  unlike a cooling or retry wait, it deliberately never clears itself. `status.json` distinguishes these states.
+- **Supervisor-only updates.** The installed script is `$B/supervisor/mirage_supervisor.py`. Back it up, atomically
+  replace it with the tested source, and restart `mirage-supervisor`. `KillMode=process` preserves a healthy serving
+  generation. Record the supervisor source commit/hash separately from the unchanged operator/build receipts.
 - `reprofile.py` documents how the deployed colsplit stages were re-profiled in place with that reserve. The recipe
   now does it directly.

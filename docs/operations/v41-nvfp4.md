@@ -780,10 +780,17 @@ What it does:
 - After 3 failed `/healthz` checks, 20 s apart, it waits until the Worker and both Docker daemons answer.
 - It stops the current generation through `deploy stop`.
 - It starts the configured operator (`supervisor/config.json`) only if both hosts' guards record `confirmed_stopped`.
-- It never restarts while a start is in progress or a stop is uncertain, and allows at most 3 restarts per hour.
-- `supervisor.pause` in the base directory disables it during maintenance.
+- It waits for fresh temperature readings from both GPUs at or below 65 C for 60 s before restarting. Hot or
+  unavailable readings reset the wait. This does not change GPU clocks, power settings, prefill duty or the
+  existing 85 C guard threshold.
+- It never restarts while a start is in progress or a stop is uncertain, and allows at most 3 starts per rolling
+  hour. Attempts, including failed launches, persist in `supervisor/recovery.json` across supervisor restarts.
+  Once the oldest attempt expires it retries automatically; cleanup is not blocked by the start budget.
+- `supervisor.pause` in the base directory disables it indefinitely during manual maintenance. Remove the marker
+  to resume. Automatic cooling and backoff do not create that marker and need no manual resume.
 - `KillMode=process` keeps the generation's controller alive across supervisor restarts.
-- Log: `supervisor/supervisor.log`.
+- Log: `supervisor/supervisor.log`. Current state: `supervisor/status.json`, including cooling temperatures or
+  `retry_at` when waiting for the restart budget or a cleanup retry.
 
 Host prerequisite: user lingering (`loginctl enable-linger null`) on both hosts. The guard runs both ranks as
 `systemd --user` units; without lingering they die when the last login session ends, and nothing can start
@@ -797,8 +804,8 @@ Guard behavior relied on here (2026-10-11 fixes):
   renewals have failed for 15 s (half the lease).
 - The guard accepts any strictly newer authenticated sequence within 16 steps, so retries stay valid and replays
   are still rejected.
-- The supervisor allows 3 restarts per hour, counted in process. After repeated stop tests, run
-  `systemctl --user restart mirage-supervisor` to reset the count; `KillMode=process` keeps the generation running.
+- The supervisor allows 3 starts per hour. Its durable attempt history prevents a systemd restart from bypassing
+  that limit; `KillMode=process` still keeps the generation running during supervisor-only updates.
 
 Serving container and decode settings (2026-10-12):
 - The serving container gets `--shm-size 256m` (`deploy.SHM_SIZE`). Each NCCL communicator keeps a ~34 MB proxy
