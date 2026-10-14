@@ -194,6 +194,88 @@ fn weather_tool_anthropic() -> Value {
     }])
 }
 
+fn null_escape_tool_schema(pattern_properties: bool) -> Value {
+    let env = if pattern_properties {
+        json!({"type": "object", "patternProperties": {r"^[^=\0]+$": {"type": "string"}}})
+    } else {
+        json!({"type": "object", "propertyNames": {"pattern": r"^[^=\0]+$"},
+               "additionalProperties": {"type": "string"}})
+    };
+    json!({"type": "object", "properties": {"env": env}, "required": ["env"]})
+}
+
+#[tokio::test]
+async fn schema_null_escape_is_accepted_by_all_tool_apis() {
+    for pattern_properties in [false, true] {
+        for (path, mut request) in [
+            ("/v1/messages", json!({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "hello"}]})),
+            ("/v1/messages/count_tokens", json!({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "hello"}]})),
+            ("/v1/chat/completions", json!({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "hello"}]})),
+            ("/v1/responses", json!({"model": "m", "max_output_tokens": 16, "input": "hello"})),
+        ] {
+            let mut config = test_config_for(V41);
+            config.thinking_override = Some(false);
+            let h = harness_card(V41, replies(&["Hello!"]), mock_config(), config);
+            let schema = null_escape_tool_schema(pattern_properties);
+            request["tools"] = json!([match path {
+                "/v1/chat/completions" => json!({"type": "function", "function": {"name": "env_probe", "parameters": schema}}),
+                "/v1/responses" => json!({"type": "function", "name": "env_probe", "parameters": schema}),
+                _ => json!({"type": "custom", "name": "env_probe", "input_schema": schema}),
+            }]);
+            let (status, body) = post(&h.app, path, request.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{path} pattern_properties={pattern_properties}: {body}");
+            let response: Value = serde_json::from_str(&body).unwrap();
+            if path.ends_with("count_tokens") {
+                assert!(response["input_tokens"].as_u64().unwrap() > 0);
+            } else {
+                assert!(body.contains("Hello!"), "{path}: {body}");
+            }
+            // This compatibility rewrite must not disable schema validation.
+            let invalid = json!({"type": "object", "properties": {"x": {"type": "string", "pattern": "["}}});
+            match path {
+                "/v1/chat/completions" => request["tools"][0]["function"]["parameters"] = invalid,
+                "/v1/responses" => request["tools"][0]["parameters"] = invalid,
+                _ => request["tools"][0]["input_schema"] = invalid,
+            }
+            let (status, body) = post(&h.app, path, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert!(body.contains("regex"), "{path}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn schema_null_escape_claude_code_tool_round_trip() {
+    let tool_call = "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"env_probe\">\n<｜DSML｜parameter name=\"env\" string=\"false\">{\"HELLO\":\"world\"}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+    let mut config = test_config_for(V41);
+    config.thinking_override = Some(false);
+    let h = harness_card(V41, replies(&[tool_call, "Done."]), mock_config(), config);
+    let mut tools: Vec<Value> = (0..50).map(|i| json!({"name": format!("noop_{i}"), "input_schema": {"type": "object"}})).collect();
+    tools.push(json!({"type": "custom", "name": "env_probe", "input_schema": null_escape_tool_schema(false)}));
+    let first = json!({"model": "m", "max_tokens": 256, "tools": tools,
+        "messages": [{"role": "user", "content": "Set HELLO to world."}]});
+    let (status, body) = post(&h.app, "/v1/messages", first.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["stop_reason"], "tool_use");
+    let call = response["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+    assert_eq!(call["name"], "env_probe");
+    assert_eq!(call["input"], json!({"env": {"HELLO": "world"}}));
+    let mut second = first;
+    second["stream"] = json!(true);
+    second["messages"] = json!([
+        {"role": "user", "content": "Set HELLO to world."},
+        {"role": "assistant", "content": response["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": "ok"}]}
+    ]);
+    let (status, body) = post(&h.app, "/v1/messages", second).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = json_events(&body);
+    let text: String = events.iter().filter_map(|v| v["delta"]["text"].as_str()).collect();
+    assert_eq!(text, "Done.");
+    assert_eq!(events.last().unwrap()["type"], "message_stop");
+}
+
 #[tokio::test]
 async fn anthropic_streaming_golden_transcript() {
     let h = harness(&["Let me think.</think>Hello there!"]);

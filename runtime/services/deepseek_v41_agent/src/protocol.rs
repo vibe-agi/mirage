@@ -164,6 +164,80 @@ fn obj(value: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
     value.as_object_mut()
 }
 
+/// JSON Schema uses ECMAScript regexes, where `\0` (without a following
+/// decimal digit) denotes NUL. The pinned recipe's Rust regex validator
+/// rejects that spelling; `\u0000` has the same meaning in both dialects.
+/// Consume escapes in pairs so a literal `\\0` stays literal.
+fn normalize_schema_pattern(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('0') if !chars.peek().is_some_and(char::is_ascii_digit) => {
+                    out.push_str(r"\u0000");
+                }
+                Some(escaped) => {
+                    out.push(ch);
+                    out.push(escaped);
+                }
+                None => out.push(ch),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Visit schema positions only. Property names, descriptions, defaults,
+/// examples and enum/const values are user data, even when named `pattern`.
+fn normalize_tool_schema(schema: &mut Value) {
+    let Some(map) = schema.as_object_mut() else { return };
+    if let Some(Value::String(pattern)) = map.get_mut("pattern") {
+        *pattern = normalize_schema_pattern(pattern);
+    }
+    if let Some(patterns) = map.get_mut("patternProperties").and_then(Value::as_object_mut) {
+        let mut normalized = serde_json::Map::new();
+        for (pattern, mut child) in std::mem::take(patterns) {
+            normalize_tool_schema(&mut child);
+            let pattern = normalize_schema_pattern(&pattern);
+            if let Some(previous) = normalized.remove(&pattern) {
+                // Equivalent spellings can coexist; both constraints apply.
+                child = json!({"allOf": [previous, child]});
+            }
+            normalized.insert(pattern, child);
+        }
+        *patterns = normalized;
+    }
+    for key in ["properties", "$defs", "definitions", "dependentSchemas", "dependencies"] {
+        if let Some(children) = map.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                normalize_tool_schema(child);
+            }
+        }
+    }
+    for key in [
+        "additionalProperties", "unevaluatedProperties", "propertyNames",
+        "additionalItems", "unevaluatedItems", "contains", "not", "if", "then", "else",
+    ] {
+        if let Some(child) = map.get_mut(key) {
+            normalize_tool_schema(child);
+        }
+    }
+    for key in ["items", "prefixItems", "allOf", "anyOf", "oneOf"] {
+        if let Some(child) = map.get_mut(key) {
+            if let Some(children) = child.as_array_mut() {
+                for child in children {
+                    normalize_tool_schema(child);
+                }
+            } else if key == "items" {
+                normalize_tool_schema(child);
+            }
+        }
+    }
+}
+
 fn unsupported_text(kind: &str, text_type: &str) -> Value {
     json!({"type": text_type, "text": format!("[Unsupported {kind}]")})
 }
@@ -305,6 +379,9 @@ pub fn normalize_anthropic(
     if let Some(tools) = root.get_mut("tools").and_then(Value::as_array_mut) {
         let mut kept = Vec::with_capacity(tools.len());
         for mut tool in tools.drain(..) {
+            if let Some(schema) = tool.get_mut("input_schema") {
+                normalize_tool_schema(schema);
+            }
             let kind = tool.get("type").and_then(Value::as_str).map(str::to_string);
             match kind.as_deref() {
                 None => kept.push(tool),
@@ -440,6 +517,11 @@ pub fn normalize_chat(value: &mut Value) -> Result<Hints, String> {
             tool.get("type").and_then(Value::as_str) == Some("function")
                 && tool.get("function").is_some_and(Value::is_object)
         });
+        for tool in tools {
+            if let Some(schema) = tool.get_mut("function").and_then(|f| f.get_mut("parameters")) {
+                normalize_tool_schema(schema);
+            }
+        }
     }
     if let Some(choice) = root.get("tool_choice") {
         if choice.is_object() && choice.get("type").and_then(Value::as_str) != Some("function") {
@@ -593,6 +675,11 @@ pub fn normalize_responses(value: &mut Value) -> Result<Hints, String> {
                 hints.custom_tools.insert(name.clone());
                 *tool = freeform_function(tool, &name);
             }
+            if tool.get("type").and_then(Value::as_str) == Some("function") {
+                if let Some(schema) = tool.get_mut("parameters") {
+                    normalize_tool_schema(schema);
+                }
+            }
         }
     }
     if let Some(choice) = root.get("tool_choice") {
@@ -638,6 +725,58 @@ pub fn normalize_responses(value: &mut Value) -> Result<Hints, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_null_escape_preserves_literals_and_non_null_escapes() {
+        for (pattern, expected) in [
+            (r"^[^=\0]+$", r"^[^=\u0000]+$"),
+            (r"\0", r"\u0000"),
+            (r"\0é", r"\u0000é"),
+            (r"\0０", r"\u0000０"),
+            (r"\\0", r"\\0"),
+            (r"\\\0", r"\\\u0000"),
+            (r"\01", r"\01"),
+            (r"\08", r"\08"),
+            (r"\d+\u0000\x00", r"\d+\u0000\x00"),
+            (r"trailing\", r"trailing\"),
+            ("literal\0", "literal\0"),
+        ] {
+            assert_eq!(normalize_schema_pattern(pattern), expected, "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn schema_null_escape_only_changes_schema_regex_positions() {
+        let mut schema = json!({
+            "type": "object",
+            "description": r"Leave \0 alone",
+            "default": {"pattern": r"\0"},
+            "examples": [{"properties": {"pattern": r"\0"}}],
+            "enum": [{"pattern": r"\0"}],
+            "const": {"pattern": r"\0"},
+            "properties": {
+                "pattern": {"type": "string", "pattern": r"\0", "default": r"\0"},
+                "env": {"type": "object", "propertyNames": {"pattern": r"^[^=\0]+$"}},
+                "items": {"type": "array", "items": {"anyOf": [{"pattern": r"\0"}]}}
+            },
+            "$defs": {"value": {"pattern": r"\0"}},
+            "allOf": [{"properties": {"ref": {"$ref": "#/$defs/value"}}}],
+            "dependencies": {"pattern": ["pattern", r"\0"]},
+            "patternProperties": {r"^\0$": {"type": "string"}, r"^\u0000$": {"maxLength": 4}}
+        });
+        let mut expected = schema.clone();
+        expected["properties"]["pattern"]["pattern"] = json!(r"\u0000");
+        expected["properties"]["env"]["propertyNames"]["pattern"] = json!(r"^[^=\u0000]+$");
+        expected["properties"]["items"]["items"]["anyOf"][0]["pattern"] = json!(r"\u0000");
+        expected["$defs"]["value"]["pattern"] = json!(r"\u0000");
+        expected["patternProperties"] = json!({r"^\u0000$": {
+            "allOf": [{"type": "string"}, {"maxLength": 4}]
+        }});
+        normalize_tool_schema(&mut schema);
+        assert_eq!(schema, expected);
+        normalize_tool_schema(&mut schema);
+        assert_eq!(schema, expected, "normalization is idempotent");
+    }
 
     #[test]
     fn anthropic_normalization_keeps_claude_code_requests_convertible() {
