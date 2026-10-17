@@ -1914,8 +1914,9 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     });
   }
   const auto* joint_cursor=std::getenv("MIRAGE_V41_CURSOR_STDIO");
+  const auto speculation = speculation_from_environment();
   const auto joint_limit=prefill::joint_rows_configuration(session.conversation_state_count(),
-      joint_cursor && std::string_view(joint_cursor)=="1",speculation_from_environment().enabled);
+      joint_cursor && std::string_view(joint_cursor)=="1",speculation.enabled);
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
                              rank.route_log.get(), metrics.get());
   if (resident) {
@@ -1923,7 +1924,13 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       const auto value = resident_port->snapshot(slot);
       return tp2::ReplicaStateSnapshot{value.generation, value.position, value.max_positions};
     };
-    hooks.verify = {}; hooks.commit = {}; hooks.max_verify_rows = 0;
+    // Keep verify/commit when SPECULATE=1 so the bank can advertise speculate;
+    // otherwise clear (production default) so hello stays fail-closed.
+    if (!speculation.enabled) {
+      hooks.verify = {};
+      hooks.commit = {};
+      hooks.max_verify_rows = 0;
+    }
     if(joint_limit) {
       hooks.max_joint_rows=joint_limit;
       hooks.joint_abort=[&prefill] {prefill.poison_joint();};
@@ -1981,7 +1988,6 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   std::cerr << "V4.1 rank " << rank.rank << " session open: mem_available_gib="
             << tp2::mem_available_bytes() / double(1ULL << 30) << std::endl;
   try {
-    const auto speculation = speculation_from_environment();
     const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
     const bool cursor_stdio = cursor_env && std::string_view(cursor_env) == "1";
     require(!cursor_stdio || (resident && !speculation.enabled),

@@ -127,8 +127,10 @@ class SessionReplica final {
   [[nodiscard]] std::uint64_t steps() const noexcept { return steps_; }
   [[nodiscard]] bool can_sample() const noexcept { return static_cast<bool>(hooks_.draw); }
   [[nodiscard]] bool can_speculate() const noexcept {
-    return !hooks_.state_snapshot && hooks_.max_verify_rows >= 2 &&
-           static_cast<bool>(hooks_.verify) && static_cast<bool>(hooks_.commit);
+    // Resident banks may speculate when verify/commit hooks are present; the
+    // bank hello advertises resident_protocol::speculate (see initial_bank).
+    return hooks_.max_verify_rows >= 2 && static_cast<bool>(hooks_.verify) &&
+           static_cast<bool>(hooks_.commit);
   }
   // Speculation counters (rank 0): verify forwards, rows run, rows kept; rows
   // the hook returned (usable: rows >= 1 hit resident-only Experts), and
@@ -358,7 +360,6 @@ class SessionReplica final {
   // committed (with the unused rows dropped) by the first other call.
   std::int64_t verify(std::size_t slot, std::span<const std::int64_t> inputs,
                       const std::optional<SamplingWords>& sampling) {
-    require(!hooks_.state_snapshot, "resident bank excludes speculation");
     select(slot);
     require(can_speculate() && inputs.size() >= 2 && position() + 1 <= states_.capacity(slot),
             "speculative verify differs");
@@ -374,14 +375,13 @@ class SessionReplica final {
     const auto used = inputs.first(rows);
     const bool sample = sampling.has_value();
     const bool check = last_token_ >= 0;
-    if (link_) {
-      payload_.assign(1, static_cast<std::int64_t>(rows));
-      payload_.insert(payload_.end(), used.begin(), used.end());
-      if (check) payload_.push_back(last_token_);
-      if (sample) payload_.insert(payload_.end(), sampling->begin(), sampling->end());
-      send_long(*link_, session_verify, (check ? session_check_greedy : 0U) | (sample ? session_sample : 0U), at,
-                payload_);
-    }
+    payload_.assign(1, static_cast<std::int64_t>(rows));
+    payload_.insert(payload_.end(), used.begin(), used.end());
+    if (check) payload_.push_back(last_token_);
+    if (sample) payload_.insert(payload_.end(), sampling->begin(), sampling->end());
+    // Resident banks must envelope VERIFY; legacy peers still get the raw opcode.
+    transmit(session_verify, (check ? session_check_greedy : 0U) | (sample ? session_sample : 0U), at,
+             payload_);
     last_token_ = -1;
     auto drawn = hooks_.verify(used, sampling);
     require(!drawn.empty() && drawn.size() <= rows, "verify returned no rows");
@@ -392,6 +392,7 @@ class SessionReplica final {
     usable_rows_ += pending_->drawn.size();
     if (pending_->inputs[1] == pending_->drawn[0]) ++draft_hits_;
     ++steps_;
+    complete_bank();
     if (on_token_step) on_token_step();
     return pending_->drawn[0];
   }
@@ -411,17 +412,16 @@ class SessionReplica final {
     require_negotiated();
     if (!pending_) return;
     const auto kept = pending_->served;
-    if (link_) {
-      payload_.assign(1, static_cast<std::int64_t>(kept));
-      payload_.insert(payload_.end(), pending_->drawn.begin(),
-                      pending_->drawn.begin() + static_cast<std::ptrdiff_t>(kept));
-      send_long(*link_, session_commit, 0, position(), payload_);
-    }
+    payload_.assign(1, static_cast<std::int64_t>(kept));
+    payload_.insert(payload_.end(), pending_->drawn.begin(),
+                    pending_->drawn.begin() + static_cast<std::ptrdiff_t>(kept));
+    transmit(session_commit, 0, position(), payload_);
     const auto last = pending_->drawn[kept - 1];
     pending_.reset();
     hooks_.commit(kept);
     kept_rows_ += kept;
     last_token_ = last;
+    complete_bank();
   }
 
   // A model-defined command to rank 1 (the caller then acts locally). Rank 0
@@ -673,13 +673,15 @@ class SessionReplica final {
   }
 
   resident_protocol::Bank initial_bank() const {
-    require(!hooks_.verify && !hooks_.commit && hooks_.max_verify_rows == 0,
+    const bool want_spec = can_speculate();
+    require(want_spec || (!hooks_.verify && !hooks_.commit && hooks_.max_verify_rows == 0),
             "resident bank excludes speculation");
     resident_protocol::Bank bank;
     bank.max_run_tokens = hooks_.max_run_tokens;
     bank.features = (hooks_.prefill ? resident_protocol::prefill : 0) |
                     (hooks_.chunk ? resident_protocol::chunk : 0) |
                     (hooks_.draw ? resident_protocol::sampling : 0);
+    if (want_spec) bank.features |= resident_protocol::speculate;
     if (hooks_.max_joint_rows) {
       bank.version = 2;
       bank.max_joint_rows = hooks_.max_joint_rows;

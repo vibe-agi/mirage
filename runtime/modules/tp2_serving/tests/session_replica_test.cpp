@@ -1524,6 +1524,45 @@ void resident_speculate_feature_wire() {
   std::cout << "resident speculate feature wire\n";
 }
 
+// Resident hello accepts verify hooks when the speculate feature is complete.
+void resident_speculate_negotiate() {
+  ToyModel hm, wm;
+  ToyStates hs{hm}, ws{wm};
+  bank_size(hs, 2);
+  bank_size(ws, 2);
+  tp2::LoopbackLink link;
+  auto hh = bank_hooks(hm, hs), wh = bank_hooks(wm, ws);
+  for (auto* hooks : {&hh, &wh}) {
+    hooks->max_verify_rows = 4;
+    hooks->verify = [](std::span<const std::int64_t>, const std::optional<tp2::SamplingWords>&) {
+      return std::vector<std::int64_t>{1, 2};
+    };
+    hooks->commit = [](std::size_t) {};
+  }
+  Replica head(hs, &link.end(0), std::move(hh)), worker(ws, nullptr, std::move(wh));
+  std::exception_ptr error;
+  std::thread thread([&] {
+    try {
+      worker.follow(link.end(1));
+    } catch (...) {
+      error = std::current_exception();
+      link.abort();
+    }
+  });
+  try {
+    head.negotiate();
+    assert(head.can_speculate());
+    head.close();
+  } catch (...) {
+    link.abort();
+    thread.join();
+    throw;
+  }
+  thread.join();
+  if (error) std::rethrow_exception(error);
+  std::cout << "resident speculate negotiate\n";
+}
+
 // VERIFY advances by w with provisional_rows; COMMIT rewinds to p0+e.
 void resident_speculate_verify_commit_transition() {
   ToyModel model;
@@ -1816,6 +1855,7 @@ int main(int argc, char** argv) {
   if (argc > 1) { worker_memory_cancellation(); return 0; }
   resident_speculate_feature_wire();
   resident_speculate_verify_commit_transition();
+  resident_speculate_negotiate();
   resident_hello_rejections();
   resident_command_rejections();
   resident_output_and_post_checks();

@@ -143,16 +143,16 @@ Resident `transmit()` wraps opcodes in `session_bank_command` via
 `send_long(session_verify)` and would desync a banked peer. Required shape:
 
 1. Feature bit `speculate = 16` on the hello. **Done.**
-2. `transition(session_verify/commit)` with `Bank::provisional_rows`: VERIFY
-   advances by `w`; COMMIT rewinds `w` then keeps `e` → position `p0+e`.
-   **Done** (toy `resident_speculate_verify_commit_transition` on Spark).
-3. Rank 0 verify/resolve must call `transmit`, not raw `send_long`. **Next.**
-4. `initial_bank` / `can_speculate` / `v41_serve` keep verify hooks only when
-   the feature is negotiated and `MIRAGE_V41_SPECULATE=1`. **Next.**
+2. `transition(session_verify/commit)` with `Bank::provisional_rows`. **Done.**
+3. Rank 0 verify/resolve use `transmit`. **Done.**
+4. `initial_bank` / `can_speculate` / `v41_serve` keep verify hooks when
+   `MIRAGE_V41_SPECULATE=1` (else clear). **Done** (toy negotiate green;
+   production default still 0).
 
 ## Next concrete actions
 
-1. Maintenance window: GPU-gate projection fuse (T2) + nsys T3.1.
-2. CPU: wire SessionReplica verify through `transmit` + lift mutual exclusion
-   behind speculate feature (still default-off).
+1. Maintenance window: GPU-gate projection fuse (T2) + nsys T3.1 (must pay
+   before enabling SPECULATE on a side generation).
+2. Optional: resident+speculate token-stream identity toy (on vs off) before
+   side-gen HTTP.
 3. Keep adaptive prefill schedule (T1 hold).

@@ -244,13 +244,12 @@ Maintenance-window nsys: all-hit `run_span` w=3/5 vs C1. Prefer host-structure
 fixes first (Router drains, remaining syncs); then wide twins behind V5/V6
 entries. Re-measure drafted ms/token; must beat C1 before enable.
 
-- [ ] **Step 2: T3.2 — resident bank VERIFY/COMMIT (CPU first, TDD)**
+- [x] **Step 2: T3.2 — resident bank VERIFY/COMMIT (CPU first, TDD)**
 
-Failing toy tests first: negotiate with speculate feature + verify hooks;
-VERIFY/COMMIT through `session_bank_command` envelopes; provisional rows until
-commit; reject VERIFY when feature absent (keep today’s fail-closed). Green:
-`resident_protocol` transitions, `initial_bank` / `can_speculate` / `verify`
-use `transmit`, `v41_serve` keeps hooks when env=1 and feature negotiated.
+Landed: `speculate=16`, provisional VERIFY/COMMIT transitions, SessionReplica
+`transmit` path, `v41_serve` keeps hooks when `MIRAGE_V41_SPECULATE=1`. Toy
+gates: feature wire, transition, negotiate (+ existing hello rejection when
+hooks incomplete). Still default-off; no live enable until Step 1 pays.
 
 - [ ] **Step 3: Quality gate**
 
