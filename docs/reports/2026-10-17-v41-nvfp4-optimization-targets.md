@@ -84,15 +84,15 @@ gather/W1 overlap). Hold ≥ 1,200 as hard floor.
 ## Ordered execution (updated)
 
 1. **Done:** restore adaptive prefill (T1).
-2. **T2 fuse:** source landed + Spark side-tree rebuild; **GPU gate deferred**
-   (serve holds GPUs).
-3. **Done (docs):** T3.0 speculation research — resident×verify mutual exclusion
-   mapped; P0 does not pay; Y then resident protocol.
-4. **Next maintenance window:** GPU-gate T2 fuse; nsys T3.1 w=3 vs C1.
-5. **CPU track (T3.2):** resident speculate feature + transitions + `transmit`
-   + serve keeps hooks when SPECULATE=1 — toy green on Spark. **Do not enable
-   live** until T3.1 verify cost pays.
-6. **Later:** T4 batch projection launches; warm-safe miss hints.
+2. **T2 fuse:** GPU gates PASS both ranks (ffn + colsplit prefill ± STAGE_W2).
+   See `docs/reports/2026-10-17-v41-nvfp4-t2-t31-measurement.md`.
+3. **T3.1 measured:** verify w=5 ≈ **143 ms** vs C1 ≈ **44.5 ms**; at V10
+   acceptance still **~0.91× slower**. SPECULATE stays off. Need ~−19 ms on
+   verify (or higher acceptance) to break even.
+4. **T3.2 (CPU):** resident bank VERIFY path landed; default env 0.
+5. **Next:** cut verify fixed ~36 ms (host structure / wide twins); then
+   re-bench. T4 batch projection launches; warm-safe miss hints.
+6. **Ops:** generation stopped, `supervisor.pause` set for experiments.
 
 ## Borrow inventory (updated)
 

@@ -149,10 +149,16 @@ Resident `transmit()` wraps opcodes in `session_bank_command` via
    `MIRAGE_V41_SPECULATE=1` (else clear). **Done** (toy negotiate green;
    production default still 0).
 
+## T3.1 measurement (2026-10-17, VBENCH04)
+
+Context 0, all-hit, colsplit2 NVFP4: C1 **44.5 ms**; verify w=1/3/5 **80 / 116 /
+143 ms**. Projected with V10 acceptance ≈ **48.7 ms/token** (slower than C1).
+Break-even verify ≲ **124 ms**. Detail:
+`docs/reports/2026-10-17-v41-nvfp4-t2-t31-measurement.md`.
+
 ## Next concrete actions
 
-1. Maintenance window: GPU-gate projection fuse (T2) + nsys T3.1 (must pay
-   before enabling SPECULATE on a side generation).
-2. Optional: resident+speculate token-stream identity toy (on vs off) before
-   side-gen HTTP.
-3. Keep adaptive prefill schedule (T1 hold).
+1. Reduce verify fixed ~36 ms (Router/host drains, then wide twins); re-run
+   `MIRAGE_V41_VERIFY_BENCH` until ms/token &lt; C1.
+2. Optional: resident+speculate token-stream identity toy before side-gen HTTP.
+3. Keep SPECULATE default 0; T1 adaptive prefill hold.

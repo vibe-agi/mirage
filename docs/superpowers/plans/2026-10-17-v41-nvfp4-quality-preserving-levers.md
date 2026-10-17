@@ -238,11 +238,16 @@ rejects speculation at hello and `transition()` `default`-rejects VERIFY.
 `docs/reports/2026-10-17-v41-nvfp4-speculation-research.md` — T3.0–T3.3 split;
 external DSpark confidence/adaptive-k deferred; EXL3 drafter rejected.
 
-- [ ] **Step 1: T3.1 — make verify cheaper than sequential (design Y)**
+- [x] **Step 1a: T3.1 baseline measure (VBENCH04)**
 
-Maintenance-window nsys: all-hit `run_span` w=3/5 vs C1. Prefer host-structure
-fixes first (Router drains, remaining syncs); then wide twins behind V5/V6
-entries. Re-measure drafted ms/token; must beat C1 before enable.
+Measured: C1 44.5 ms; verify w=5 143 ms → still does not pay (~0.91×). Report:
+`docs/reports/2026-10-17-v41-nvfp4-t2-t31-measurement.md`.
+
+- [ ] **Step 1b: T3.1 — cut verify cost below break-even (~124 ms at w=5)**
+
+Prefer host-structure fixes first (Router drains, remaining syncs); then wide
+twins behind V5/V6 entries. Re-run verify bench; drafted ms/token must beat C1
+before enable.
 
 - [x] **Step 2: T3.2 — resident bank VERIFY/COMMIT (CPU first, TDD)**
 
