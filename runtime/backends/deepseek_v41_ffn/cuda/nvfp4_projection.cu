@@ -419,10 +419,16 @@ cudaError_t nvfp4_project_gathered(const __nv_bfloat16* input,int input_rows,con
  if(!valid(rows,w.n,w.k)||!input||!output||!workspace||!w.weight||!w.block_scale||!w.weight_scale_2||!w.input_scale||reinterpret_cast<uintptr_t>(workspace)%256)return cudaErrorInvalidValue;
  if(input_rows<1||(!row_indices&&input_rows<rows))return cudaErrorInvalidValue;
  auto s=space(rows,w.n,w.k);if(bytes<s.total)return cudaErrorInvalidValue;
- auto* base=static_cast<unsigned char*>(workspace);
- auto result=cudaSuccess;
- if(rows>16){result=cudaMemsetAsync(base,0,s.d,stream);if(result!=cudaSuccess)return result;}
- result=cudaMemsetAsync(base+s.error,0,sizeof(int),stream);if(result!=cudaSuccess)return result;
+  auto* base=static_cast<unsigned char*>(workspace);
+  auto result=cudaSuccess;
+  // Large projections: one clear covers FP4 staging [0, s.d), the float
+  // accumulator pad up to s.error, and the error word. The previous two
+  // MemsetAsync calls (staging then error) left the same bytes zero; gemm
+  // workspace begins at s.error+256 and is untouched. Small-M paths only need
+  // the error word: quantize overwrites staging.
+  if(rows>16) result=cudaMemsetAsync(base,0,s.error+sizeof(int),stream);
+  else result=cudaMemsetAsync(base+s.error,0,sizeof(int),stream);
+  if(result!=cudaSuccess)return result;
  quantize<<<(rows*(w.k/16)+127)/128,128,0,stream>>>(input,rows,w.k,w.input_scale,
    base,base+s.s,(int*)(base+s.error),layout(padded(rows),w.k),row_indices,input_rows);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;

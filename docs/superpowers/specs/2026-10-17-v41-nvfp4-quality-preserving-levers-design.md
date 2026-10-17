@@ -122,6 +122,16 @@ explicit “different weights / client” footnote.
 - Builds and deploys follow `docs/operations/v41-nvfp4.md` and
   `runtime/experiments/deepseek_v41/nvfp4/ops/`.
 
+## Numeric targets
+
+See `docs/reports/2026-10-17-v41-nvfp4-optimization-targets.md`:
+
+- Hold: warm ~22 tok/s, 16K prefill ≥ 1,200 (restored adaptive schedule).
+- Near-term bit-exact: warm **24–26** tok/s; prefill polish toward **1.5–1.8k**.
+- Mid-term: output-invariant speculation **26–30** tok/s (resident path still
+  blocks `MIRAGE_V41_SPECULATE=1`; P0 M-row verify does not pay — need P1).
+- Non-targets: EXL3, 103 tok/s headline, quality trade-offs.
+
 ## Decision log
 
 - 2026-10-17: User corrected target to NVIDIA NVFP4 + ablation overlay; required
@@ -129,3 +139,6 @@ explicit “different weights / client” footnote.
   levers first.
 - External 103 tok/s is treated as motivation and technique inventory, not a
   numeric acceptance gate.
+- 2026-10-17: Prefill paced-policy drift fixed; adaptive defaults restored.
+- 2026-10-17: Research — speculation host/hooks exist but resident clears them;
+  next code lever is NVFP4 projection/prefill polish then resident speculation P1.

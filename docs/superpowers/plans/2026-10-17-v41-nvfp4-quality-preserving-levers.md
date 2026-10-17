@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-10-17-v41-nvfp4-quality-preserving-levers-design.md`
 
+**Targets:** `docs/reports/2026-10-17-v41-nvfp4-optimization-targets.md` (T1 hold schedule; T2 24–26 warm; T3 speculation 26–30; T4 prefill 1.5–1.8k)
+
 ## Global Constraints
 
 - Product identity: `nvidia/DeepSeek-V4.1-Flash-NVFP4` + pinned drowzeys `wo_b` overlay SHA; kernel `deepseek_v41.nvfp4_routed_expert.colsplit2.v1`.
@@ -145,7 +147,7 @@ Prefill 1,240 / 1,284 tok/s; warm 21.87 / 21.77. See prefill-drift report.
 
 Prefill within frozen band → Task 2 (dense) unblocked.
 
-### Task 2: P1 — dense-path bit-exact win (profile-guided)
+### Task 2: T2/T4 — bit-exact NVFP4 projection/prefill polish (profile-guided)
 
 **Files:**
 - Modify: dense / session decode path under `runtime/experiments/deepseek_v41/serve/` and NVFP4 dense kernels under `runtime/backends/deepseek_v41_ffn/` (exact files chosen from the Task 1 nsys/idle breakdown; start from the headroom report’s “Dense GEMVs ~21 ms/token”)
