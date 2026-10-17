@@ -56,19 +56,17 @@ live `$B/prefill-policy.json` without an explicit thermal trade-off decision.
 ### T3 — Mid-term: output-invariant speculation (article L3 analogue)
 
 **Goal:** warm decode **26–30 tok/s** effective (×1.2–1.35 on T2 or on 22).
-**Research status (repo, 2026-10-17):**
+**Research:** `docs/reports/2026-10-17-v41-nvfp4-speculation-research.md`.
 
-- Host drafter + accept rule: **done** (`speculation.hpp`, replica `verify`).
-- Prefill-driver verify/commit hooks: **wired** in `replica_hooks`, then
-  **cleared** for resident bank (`v41_serve.cpp` sets
-  `hooks.verify/commit/max_verify_rows` empty when `state_snapshot` is set).
-- `can_speculate()` requires `!state_snapshot` → **production resident path
-  cannot enable `MIRAGE_V41_SPECULATE=1` today**.
-- Design §8 measured P0 M-row verify: **does not pay** (~53 vs 50 ms/token);
-  needs P1 (decode-structured small-span / fewer per-layer syncs + wide twins).
+| Sub | Work | Gate |
+| --- | --- | --- |
+| T3.0 | Inventory + gap pin (done) | this targets table |
+| T3.1 | Design Y speed: nsys + host drains / wide twins so verify beats C1 | vbench ms/token |
+| T3.2 | Resident bank protocol for VERIFY/COMMIT (feature bit; `transmit` path) | toy + token identity |
+| T3.3 | Side-gen HTTP enable, default env still 0 | Task 6 human OK |
 
-**Work:** resident-compatible verify (design Y), then enable env default-off
-until gates pass. Reject EXL3 DSpark drafter weights.
+External DSpark confidence/adaptive-k: **defer** until prompt-lookup verify pays.
+Reject EXL3 drafter weights.
 
 ### T4 — Prefill stretch
 
@@ -86,15 +84,15 @@ gather/W1 overlap). Hold ≥ 1,200 as hard floor.
 ## Ordered execution (updated)
 
 1. **Done:** restore adaptive prefill (T1).
-2. **In progress:** T2/T4 bit-exact FFN prefill polish — fused
-   `nvfp4_project_gathered` workspace clear (one `MemsetAsync` for large
-   projections). Source patched; Spark side-tree
-   `proj-init-fuse-20261017-rank0` rebuilt FFN/colsplit-prefill test binaries
-   (31 s). **GPU gates + live deploy deferred** until a maintenance window
-   (serve holds both GPUs).
-3. **Then:** T3 resident speculation P1 (largest transferable article lever).
-4. **Later:** warm-safe miss hints; dense GEMV bandwidth if nsys still shows
-   drain above floor.
+2. **T2 fuse:** source landed + Spark side-tree rebuild; **GPU gate deferred**
+   (serve holds GPUs).
+3. **Done (docs):** T3.0 speculation research — resident×verify mutual exclusion
+   mapped; P0 does not pay; Y then resident protocol.
+4. **Next maintenance window:** GPU-gate T2 fuse; nsys T3.1 w=3 vs C1.
+5. **CPU track:** T3.2 feature bit + VERIFY/COMMIT `transition` (provisional
+   rows) green on Spark. Next: SessionReplica `transmit` path + lift
+   resident mutual exclusion behind the feature (still env default 0).
+6. **Later:** T4 batch projection launches; warm-safe miss hints.
 
 ## Borrow inventory (updated)
 

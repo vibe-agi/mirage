@@ -214,53 +214,61 @@ EOF
 
 **Files:**
 - Read: `docs/plans/deepseek-v41-speculative-decode.md` (contract of record)
-- Modify: serve session / prefill driver verify span hooks under
-  `runtime/experiments/deepseek_v41/serve/`
-- Modify: link protocol if VERIFY frame is not yet present
-- Test: CPU toy tests for accept/rollback; GPU row-identity tests cited in the
-  design note; full TP2 `--generate` with speculation on
-- Create: `docs/reports/2026-10-17-v41-nvfp4-speculation-p0.md`
+- Read: `docs/reports/2026-10-17-v41-nvfp4-speculation-research.md` (gap pin)
+- Modify: `resident_protocol.hpp` (VERIFY/COMMIT transitions + feature bit);
+  `session_replica.hpp` (lift mutual exclusion; verify via `transmit`);
+  `v41_serve.cpp` (keep hooks under resident when negotiated)
+- Modify: prefill driver small-span / wide twins only as T3.1 nsys directs
+- Test: extend `session_replica_test` resident hello/command + on/off identity;
+  GPU row-identity / vbench for T3.1
+- Create: `docs/reports/2026-10-17-v41-nvfp4-speculation-p1.md` (speed + resident)
 
 **Interfaces:**
-- Consumes: M-row prefill path that is already row-identical to C1 decode
-- Produces: `MIRAGE_V41_SPECULATION=0|1` (default 0 until gates pass); when 1,
-  greedy and seeded streams match speculation-off bit for bit
+- Consumes: existing `speculation.hpp` drafter (already done) + `run_span(verify)`
+- Produces: `MIRAGE_V41_SPECULATE=0|1` (default 0); when 1 on resident after
+  T3.1+T3.2, greedy/seeded streams match off bit for bit
 
-- [ ] **Step 1: Implement draft proposal on rank 0 host only**
+**Research finding (do not re-implement host drafter):** Prompt-lookup, accept
+rule, VERIFY link, and span verify mode already exist. Blockers are (a) P0
+span cost ~+42 ms fixed so it does not pay, (b) resident bank explicitly
+rejects speculation at hello and `transition()` `default`-rejects VERIFY.
 
-Prompt-lookup: suffix n-gram match n=5..2 over the slot history, k≤4, as in
-the design note. No draft → ordinary one-row decode.
+- [x] **Step 0: Research pin**
 
-- [ ] **Step 2: Implement verify span with resident-only rows ≥1**
+`docs/reports/2026-10-17-v41-nvfp4-speculation-research.md` — T3.0–T3.3 split;
+external DSpark confidence/adaptive-k deferred; EXL3 drafter rejected.
 
-Row 0 demand-pages; speculative rows never issue Expert Faults; invalid mask
-rides the LM-head all-gather once per forward (design §3).
+- [ ] **Step 1: T3.1 — make verify cheaper than sequential (design Y)**
 
-- [ ] **Step 3: Rollback journal for rejected/invalid rows**
+Maintenance-window nsys: all-hit `run_span` w=3/5 vs C1. Prefer host-structure
+fixes first (Router drains, remaining syncs); then wide twins behind V5/V6
+entries. Re-measure drafted ms/token; must beat C1 before enable.
 
-Restore window / compressed KV / compressor tails / candidates exactly
-(design §4). Add a CPU test that mutates then rolls back to a golden snapshot.
+- [ ] **Step 2: T3.2 — resident bank VERIFY/COMMIT (CPU first, TDD)**
 
-- [ ] **Step 4: Quality gate**
+Failing toy tests first: negotiate with speculate feature + verify hooks;
+VERIFY/COMMIT through `session_bank_command` envelopes; provisional rows until
+commit; reject VERIFY when feature absent (keep today’s fail-closed). Green:
+`resident_protocol` transitions, `initial_bank` / `can_speculate` / `verify`
+use `transmit`, `v41_serve` keeps hooks when env=1 and feature negotiated.
 
-Run S1-style fixed generation with speculation on and off; require identical
-tokens, logits digests, and session-state digests. Then HTTP warm decode with
-speculation on; record acceptance rate and tok/s. Expect roughly ×1.2–1.3 if
-acceptance matches the design cost model — do not fail the task solely for
-missing ×2.
+- [ ] **Step 3: Quality gate**
 
-- [ ] **Step 5: Report + commit**
+Spec on vs off token/proof/state identity (toy + TP2 `--generate`). Side-gen
+HTTP warm with acceptance counters. Expect ~×1.2–1.3 if cost model holds —
+do not fail solely for missing ×2.
 
-Write `docs/reports/2026-10-17-v41-nvfp4-speculation-p0.md`. Default remains
-off in production until the operator recipe explicitly enables it after the
-report.
+- [ ] **Step 4: Report + commit**
+
+Write `docs/reports/2026-10-17-v41-nvfp4-speculation-p1.md`. Production default
+stays 0 until Task 6.
 
 ```bash
 git commit -m "$(cat <<'EOF'
-Add output-invariant prompt-lookup speculation for V4.1 NVFP4.
+Land resident-compatible output-invariant speculation for V4.1 NVFP4.
 
-Verify spans keep greedy and seeded streams bit-identical to sequential
-decode; production default stays off until the P0 report enables it.
+Bank VERIFY/COMMIT and design-Y verify cost so warm decode can enable
+MIRAGE_V41_SPECULATE behind gates; production default stays off.
 EOF
 )"
 ```

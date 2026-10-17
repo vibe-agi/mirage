@@ -128,9 +128,10 @@ See `docs/reports/2026-10-17-v41-nvfp4-optimization-targets.md`:
 
 - Hold: warm ~22 tok/s, 16K prefill ≥ 1,200 (restored adaptive schedule).
 - Near-term bit-exact: warm **24–26** tok/s; prefill polish toward **1.5–1.8k**.
-- Mid-term: output-invariant speculation **26–30** tok/s (resident path still
-  blocks `MIRAGE_V41_SPECULATE=1`; P0 M-row verify does not pay — need P1).
+- Mid-term: output-invariant speculation **26–30** tok/s (see speculation
+  research: T3.1 design-Y speed, then T3.2 resident bank VERIFY/COMMIT).
 - Non-targets: EXL3, 103 tok/s headline, quality trade-offs.
+  Detail: `docs/reports/2026-10-17-v41-nvfp4-speculation-research.md`.
 
 ## Decision log
 
@@ -142,3 +143,6 @@ See `docs/reports/2026-10-17-v41-nvfp4-optimization-targets.md`:
 - 2026-10-17: Prefill paced-policy drift fixed; adaptive defaults restored.
 - 2026-10-17: Research — speculation host/hooks exist but resident clears them;
   next code lever is NVFP4 projection/prefill polish then resident speculation P1.
+- 2026-10-17: Speculation research pin — P0 span does not pay; resident hello
+  and `transition()` reject VERIFY; DSpark confidence/adaptive-k deferred;
+  T3 split into T3.1 speed / T3.2 bank protocol / T3.3 enable.

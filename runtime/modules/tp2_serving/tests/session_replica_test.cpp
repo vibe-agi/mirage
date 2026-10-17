@@ -1501,6 +1501,61 @@ rp::Bank bank_context(const ToyStates& states, bool prefill = true) {
   return result;
 }
 
+// T3.2: speculate feature bit on the hello; a smuggled VERIFY opcode on a RUN
+// envelope still fail-closes (payload shape / re-encode mismatch).
+void resident_speculate_feature_wire() {
+  ToyModel model;
+  ToyStates states{model};
+  bank_size(states, 2);
+  auto bank = bank_context(states);
+  bank.features |= rp::speculate;
+  const auto words = rp::hello(bank);
+  assert(words.size() >= 4 && rp::bits(words[3]) == bank.features);
+  assert((bank.features & rp::speculate) != 0);
+  auto command = rp::encode(bank, {tp2::session_run, tp2::session_want_greedy, 0, {7}});
+  bool verify_rejected = false;
+  try {
+    command.values[2] = tp2::session_verify;
+    static_cast<void>(rp::decode(bank, command));
+  } catch (const std::runtime_error&) {
+    verify_rejected = true;
+  }
+  assert(verify_rejected);
+  std::cout << "resident speculate feature wire\n";
+}
+
+// VERIFY advances by w with provisional_rows; COMMIT rewinds to p0+e.
+void resident_speculate_verify_commit_transition() {
+  ToyModel model;
+  ToyStates states{model};
+  bank_size(states, 2);
+  auto bank = bank_context(states);
+  bank.features |= rp::speculate;
+  bool no_feature = false;
+  try {
+    auto plain = bank_context(states);
+    static_cast<void>(rp::transition(plain, {tp2::session_verify, 0, 0, {2, 1, 2}}));
+  } catch (const std::runtime_error&) {
+    no_feature = true;
+  }
+  assert(no_feature);
+  const tp2::Command verify{tp2::session_verify, 0, 0, {3, 10, 11, 12}};
+  const auto after_verify = rp::transition(bank, verify).post;
+  assert(after_verify.states[0].snapshot.position == 3 && after_verify.provisional_rows == 3);
+  static_cast<void>(rp::encode(bank, verify));  // round-trip envelope
+  const tp2::Command commit{tp2::session_commit, 0, 3, {2, 20, 21}};
+  const auto after_commit = rp::transition(after_verify, commit).post;
+  assert(after_commit.states[0].snapshot.position == 2 && after_commit.provisional_rows == 0);
+  bool nested = false;
+  try {
+    static_cast<void>(rp::transition(after_verify, verify));
+  } catch (const std::runtime_error&) {
+    nested = true;
+  }
+  assert(nested);
+  std::cout << "resident speculate verify/commit transition\n";
+}
+
 void resident_hello_rejections() {
   for (const std::string fault : {"version", "count", "capacity", "generation", "features", "max_run",
                                  "position", "active", "speculation", "zero_generation", "invalid_count", "max_run_overflow",
@@ -1759,6 +1814,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "resident-gate") { resident_gate_all_supported_counts(); return 0; }
   if (argc > 1 && std::string(argv[1]) == "stdio") { stdio_pending_refusal(); return 0; }
   if (argc > 1) { worker_memory_cancellation(); return 0; }
+  resident_speculate_feature_wire();
+  resident_speculate_verify_commit_transition();
   resident_hello_rejections();
   resident_command_rejections();
   resident_output_and_post_checks();

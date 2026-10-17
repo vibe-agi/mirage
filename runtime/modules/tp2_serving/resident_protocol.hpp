@@ -15,7 +15,8 @@ struct ReplicaStateSnapshot final {
 
 namespace resident_protocol {
 inline constexpr std::int64_t version = 1;
-inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8;
+inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8,
+                               speculate = 16;
 inline void require(bool ok) {
   if (!ok) throw std::runtime_error("TP2 resident protocol differs");
 }
@@ -37,15 +38,20 @@ struct Bank final {
   std::uint64_t features{};
   std::int64_t version{1};
   std::size_t max_joint_rows{};
+  // Rows of an in-flight VERIFY still provisional on the active slot (0: none).
+  // Rank-local: both sides reconstruct it via transition; not on the hello wire.
+  std::size_t provisional_rows{};
 };
 inline std::size_t bound(std::size_t max_run_tokens) {
   require(max_run_tokens >= 1 && max_run_tokens <= 32768 &&
           max_run_tokens <= (std::numeric_limits<std::size_t>::max() - 64) / 3);
   return 3 * max_run_tokens + 64;
 }
+// speculate (16): wire advertisement + VERIFY/COMMIT transitions (provisional
+// rows). SessionReplica still fail-closes hooks until transmit path lands.
 inline void validate_version(const Bank& bank) {
-  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~7ULL) == 0) ||
-          (bank.version == 2 && (bank.features & joint) && (bank.features & ~15ULL) == 0 &&
+  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~23ULL) == 0) ||
+          (bank.version == 2 && (bank.features & joint) && (bank.features & ~31ULL) == 0 &&
            bank.max_joint_rows >= 2 && bank.max_joint_rows <= 8));
 }
 inline std::size_t bound(const Bank& bank) {
@@ -87,6 +93,11 @@ inline Transition transition(const Bank& before, const Command& command) {
     require(state.generation != std::numeric_limits<std::uint64_t>::max());
     ++state.generation; state.position = 0; invalidate();
   };
+  // A provisional VERIFY must COMMIT (or the session fail) before any other op.
+  if (command.opcode == session_commit)
+    require(before.provisional_rows != 0 && (before.features & speculate));
+  else
+    require(before.provisional_rows == 0);
   switch (command.opcode) {
     case session_joint_run: return joint_transition(before, command);
     case session_run: {
@@ -147,7 +158,36 @@ inline Transition transition(const Bank& before, const Command& command) {
     case session_model:
       require((flags == session_stats_begin || flags == session_stats_end) && v.empty());
       invalidate(); break;
-    default: require(false); // Includes speculative VERIFY/COMMIT and unknown opcodes.
+    case session_verify: {
+      // values = [w, d_0 .. d_{w-1}, (last drawn), (3 sampling words)]
+      const bool check = flags & session_check_greedy, sample = flags & session_sample;
+      require((bank.features & speculate) && !v.empty() &&
+              (flags & ~(session_check_greedy | session_sample)) == 0 &&
+              (!sample || (bank.features & sampling)));
+      const auto rows = count(v[0]);
+      require(rows >= 2 && rows <= 8 &&
+              v.size() == 1U + rows + (check ? 1U : 0U) + (sample ? 3U : 0U));
+      for (std::size_t i = 1; i <= rows; ++i) require(v[i] >= 0);
+      if (check) require(v[1 + rows] == before.states[before.active].last_drawn_token);
+      result.committed = rows;
+      bank.provisional_rows = rows;
+      invalidate();
+      break;
+    }
+    case session_commit: {
+      // values = [e, t_0 .. t_{e-1}]; rewind provisional w then keep e.
+      require(flags == 0 && !v.empty());
+      const auto kept = count(v[0]);
+      require(kept >= 1 && kept <= before.provisional_rows && v.size() == 1U + kept);
+      for (std::size_t i = 1; i <= kept; ++i) require(v[i] >= 0);
+      auto& snap = bank.states[bank.active].snapshot;
+      require(snap.position >= before.provisional_rows);
+      snap.position -= before.provisional_rows;
+      bank.provisional_rows = 0;
+      result.committed = kept;
+      break;
+    }
+    default: require(false); // Unknown opcodes.
   }
   require(result.committed <= before.max_run_tokens);
   auto& active = bank.states[bank.active].snapshot;
