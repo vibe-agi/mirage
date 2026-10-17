@@ -136,15 +136,14 @@ host `prefill-policy.json` (`fixed` / `8192` / duty `50`, from the
 Skipped: scheduling override alone matches the documented slower solo-prefill
 shape; counter deep-dive only if Step 3 fix fails.
 
-- [ ] **Step 3: One corrective experiment (bit-exact class)**
+- [x] **Step 3: One corrective experiment (bit-exact class)**
 
-**Needs user OK to restart.** Restore adaptive policy (or remove override),
-restart generation, re-run `speedtest.py`.
+Removed paced `prefill-policy.json`, restarted generation `2b8a38b1ef69…`.
+Prefill 1,240 / 1,284 tok/s; warm 21.87 / 21.77. See prefill-drift report.
 
-- [ ] **Step 4: Report + decide**
+- [x] **Step 4: Report + decide**
 
-If prefill returns within ~10% of frozen → proceed to Task 2 (dense).
-If not → keep Task 1b open; do not claim P4 polish until drift is closed.
+Prefill within frozen band → Task 2 (dense) unblocked.
 
 ### Task 2: P1 — dense-path bit-exact win (profile-guided)
 

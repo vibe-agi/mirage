@@ -84,8 +84,37 @@ Env/scheduling only; no weight, overlay, or kernel arithmetic change. Still
 requires the usual post-restart smoke (health ok + identity prompts) before
 calling the lever closed.
 
+## Fix applied (2026-10-17)
+
+User authorized restart. Procedure on both Sparks:
+
+1. `touch $B/supervisor.pause`
+2. Backed up paced file to `prefill-policy.json.bak-paced-20261017`; **removed**
+   `$B/prefill-policy.json` (operator defaults apply)
+3. `deploy stop` on state `first-model-perf-9b8502a24fbe` → `confirmed_stopped`
+4. `dropcache.sh` on Head and Worker
+5. `python3 $B/llc2-5801937e18c3-operator.py start` → generation
+   `2b8a38b1ef69…`, state `first-model-perf-2b8a38b1ef69`
+6. Removed `supervisor.pause`; supervisor `healthy`
+
+Live health after start: `prefill_scheduling=adaptive`, `quantum=32768`,
+`prefill_duty_percent=100`, `adaptive_prefill` present with
+`bulk_max_tokens=32768` / `contended_max_tokens=8192`.
+
+## Verification (`speedtest.py` → `restore-adaptive-20261017.jsonl`)
+
+| Case | Frozen | Before (paced) | After (defaults) |
+| --- | ---: | ---: | ---: |
+| Cold decode 22→128 | 11.88 | (not cold) 15.41 | **11.72** |
+| Warm decode | 21.77–21.96 | 21.53 / 21.64 | **21.87 / 21.77** |
+| 16K prefill | 1,234–1,315 | **488–500** | **1,240 / 1,284** |
+| Four concurrent | 12.0–12.15 | 12.44 | **12.48** |
+
+Prefill restored within the frozen band (~2.5× recovery). Warm decode unchanged.
+No weight/overlay/kernel change.
+
 ## Status
 
 - Diagnosis: **complete**
-- Live fix / restart: **blocked on user approval** (Task 6 / deploy gate)
-- Dense-path P1: **deferred** until prefill is restored or explicitly waived
+- Live fix / restart: **done**
+- Dense-path P1: **unblocked**
