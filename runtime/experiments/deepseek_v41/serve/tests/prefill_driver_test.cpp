@@ -1831,30 +1831,52 @@ void test_session_checkpoints() {
 // The adapters over V3's raw collective API and V7's PackageRuntime compile
 // and forward as documented.
 void test_adapters() {
+  struct Stream final {};
+  Stream default_stream, alternate_stream;
   struct RawCollective final {
     int calls{};
     bool ok{true};
-    bool all_reduce_fp32(const void* input, void* output, std::size_t count, int stream) {
+    Stream* last_stream{};
+    bool all_reduce_fp32(const void* input, void* output, std::size_t count, Stream* stream) {
       ++calls;
-      return ok && input == output && count == 3 && stream == 9;
+      last_stream = stream;
+      return ok && input == output && count == 3;
     }
-    bool all_reduce_bf16(const void* input, void* output, std::size_t, int) {
+    bool all_reduce_bf16(const void* input, void* output, std::size_t count, Stream* stream) {
       ++calls;
-      return input == output;
+      last_stream = stream;
+      return input == output && count == 8;
     }
-    bool all_gather_fp32(const void* input, void* output, std::size_t count, int) {
+    bool all_gather_fp32(const void* input, void* output, std::size_t count, Stream* stream) {
       ++calls;
+      last_stream = stream;
       return static_cast<const unsigned char*>(input) == static_cast<unsigned char*>(output) + 16 && count == 4;
     }
     void abort() noexcept { ++calls; }
   } raw;
-  sv::BoundCollective<RawCollective, int> bound(raw, 9, 1, 2);
+  sv::BoundCollective<RawCollective, Stream*> bound(raw, &default_stream, 1, 2);
   std::array<float, 8> data{};
   bound.all_reduce_fp32(data.data(), 3);
+  expect(raw.last_stream == &default_stream, "BoundCollective FP32 reduction uses the bound stream");
   bound.all_reduce_bf16(data.data(), 8);
+  expect(raw.last_stream == &default_stream, "BoundCollective BF16 reduction uses the bound stream");
   bound.all_gather(data.data(), 16);
+  expect(raw.last_stream == &default_stream, "BoundCollective gather uses the bound stream");
   bound.abort();
   expect(raw.calls == 4, "BoundCollective forwards");
+  bound.all_reduce_fp32_on(data.data(), 3, &alternate_stream);
+  expect(raw.last_stream == &alternate_stream, "BoundCollective FP32 reduction forwards an explicit stream");
+  bound.all_reduce_fp32_on(data.data(), 3, nullptr);
+  expect(raw.last_stream == &default_stream, "BoundCollective FP32 reduction falls back to the bound stream");
+  bound.all_reduce_bf16_on(data.data(), 8, &alternate_stream);
+  expect(raw.last_stream == &alternate_stream, "BoundCollective BF16 reduction forwards an explicit stream");
+  bound.all_reduce_bf16_on(data.data(), 8, nullptr);
+  expect(raw.last_stream == &default_stream, "BoundCollective BF16 reduction falls back to the bound stream");
+  bound.all_gather_on_stream(data.data(), 16, &alternate_stream);
+  expect(raw.last_stream == &alternate_stream, "BoundCollective gather forwards an explicit stream");
+  bound.all_gather_on_stream(data.data(), 16, nullptr);
+  expect(raw.last_stream == &default_stream, "BoundCollective gather falls back to the bound stream");
+  expect(raw.calls == 10, "BoundCollective forwards explicit-stream calls");
   raw.ok = false;
   bool threw = false;
   try {
