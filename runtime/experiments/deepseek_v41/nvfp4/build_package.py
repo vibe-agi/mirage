@@ -143,7 +143,34 @@ def _expected_provider_contract(rank: int) -> dict[str, object]:
 
 def _validate_rank_plan(plan: dict[str, object], rank: int,
                         source_layout_sha256: str, kernel_layout_sha256: str,
-                        physical: object, *, source_lock: Nvfp4SourceLock | None = None) -> None:
+                        physical: object, *, source_lock: Nvfp4SourceLock | None = None,
+                        architecture_profile: str | None = None) -> None:
+    from mirage.model_composition import NativeSourceLock
+    from mirage.adapters.deepseek_v41_composition_profile import (
+        resolve_v41_composition_profile, load_native_expert_layout,
+    )
+    kernel_id, quantization_id = KERNEL_ID, QUANTIZATION_ID
+    kernel_description = 'native NVFP4 kernel'
+    workspace = MIN_PROJECTION_WORKSPACE_BYTES
+    graph_variant = f"deepseek-v41-flash-text-decode-tp2-rank{rank}"
+    provider = _expected_provider_contract(rank)
+    config_sha = source_lock.config_sha256 if source_lock else CONFIG_CANONICAL_SHA256
+    native = type(source_lock) is NativeSourceLock
+    if architecture_profile is not None:
+        profile = resolve_v41_composition_profile(architecture_profile)
+        if (profile.source_format == 'mxfp4') != native:
+            raise MirageError("rank plan source/profile format differs")
+    if native:
+        if architecture_profile is None:
+            raise MirageError("native rank plan requires an explicit native architecture profile")
+        layout = load_native_expert_layout()
+        if kernel_layout_sha256 != layout.layout_sha256:
+            raise MirageError("rank plan native layout differs from registered definition")
+        kernel_id, quantization_id = layout.kernel_id, layout.quantization_id
+        kernel_description = 'native FP4 kernel'
+        workspace = layout.workspace_bytes_per_token
+        graph_variant = f"deepseek-v41-flash-1017-text-decode-tp2-rank{rank}"
+        provider = {**provider, 'attention_profile': profile.attention_profile}
     if plan.get("schema_version") != 1 or plan.get("plan_kind") != "mirage-model-execution-plan": raise MirageError("rank plan schema is unsupported")
     identity = plan.get("identity")
     if not isinstance(identity, dict): raise MirageError("rank plan identity is missing")
@@ -152,25 +179,25 @@ def _validate_rank_plan(plan: dict[str, object], rank: int,
     if any(not isinstance(identity.get(key), str) or not identity[key] for key in required): raise MirageError("rank plan identity is incomplete")
     if (identity["model_id"] != (source_lock.model_id if source_lock else MODEL_ID) or identity["revision"] != (source_lock.revision if source_lock else REVISION) or
             identity["source_layout_sha256"] != source_layout_sha256 or
-            identity["target_sm"] != "sm_121" or identity.get("graph_variant") != f"deepseek-v41-flash-text-decode-tp2-rank{rank}" or
+            identity["target_sm"] != "sm_121" or identity.get("graph_variant") != graph_variant or
             len(identity["tokenizer_sha256"]) != 64 or any(c not in "0123456789abcdef" for c in identity["tokenizer_sha256"])): raise MirageError("rank plan identity does not match requested package")
     if source_lock is not None and identity["tokenizer_sha256"] != source_lock.tokenizer_sha256:
         raise MirageError("rank plan tokenizer differs from selected source lock")
     if identity.get("kernel_layout_sha256") not in (None, kernel_layout_sha256):
         raise MirageError("rank plan kernel layout differs from the loaded layout")
-    if identity.get("kernel_id") not in (None, KERNEL_ID) or identity.get("quantization_id") not in (None, QUANTIZATION_ID):
+    if identity.get("kernel_id") not in (None, kernel_id) or identity.get("quantization_id") not in (None, quantization_id):
         raise MirageError("rank plan native kernel identity differs")
     graph = {name: plan.get(name) for name in ("buffers", "resident_operands", "nodes", "routed_domains")}
     graph_sha = hashlib.sha256(json.dumps(graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     nodes = plan.get("nodes")
     if not isinstance(nodes, list) or not nodes: raise MirageError("rank plan has no nodes")
-    if KERNEL_ID not in {node.get("kernel_id") for node in nodes if isinstance(node, dict)}: raise MirageError("rank plan does not select the native NVFP4 kernel")
+    if kernel_id not in {node.get("kernel_id") for node in nodes if isinstance(node, dict)}: raise MirageError(f"rank plan does not select the {kernel_description}")
     routed_nodes = [node for node in nodes if isinstance(node, dict) and node.get("node_kind") == "routed-expert"]
     if (len(routed_nodes) != 40 or any(
-            node.get("kernel_id") != KERNEL_ID or node.get("kernel_plugin_abi") != 1 or
-            node.get("workspace_bytes") != MIN_PROJECTION_WORKSPACE_BYTES
+            node.get("kernel_id") != kernel_id or node.get("kernel_plugin_abi") != 1 or
+            node.get("workspace_bytes") != workspace
             for node in routed_nodes)):
-        raise MirageError("rank plan routed expert nodes do not select the native NVFP4 kernel")
+        raise MirageError(f"rank plan routed expert nodes do not select the {kernel_description}")
     domains = plan.get("routed_domains")
     if not isinstance(domains, list) or len(domains) != 40:
         raise MirageError("rank plan does not contain all routed domains")
@@ -189,15 +216,15 @@ def _validate_rank_plan(plan: dict[str, object], rank: int,
         if (domain.get("expert_id_start") != 0 or domain.get("expert_count") != 384
                 or domain.get("owned_expert_start") != rank * 192
                 or domain.get("owned_expert_count") != 192
-                or domain.get("expert_kernel_id") != KERNEL_ID
+                or domain.get("expert_kernel_id") != kernel_id
                 or domain.get("expert_kernel_plugin_abi") != 1
-                or domain.get("quantization_id") != QUANTIZATION_ID
+                or domain.get("quantization_id") != quantization_id
                 or domain.get("router_node_id") != f"layer.{layer}.router"):
             raise MirageError("rank plan expert owner range/kernel/quantization differs")
     if seen_layers != set(range(40)):
         raise MirageError("rank plan routed domain layer set is incomplete")
-    full_graph = {"config_canonical_sha256": source_lock.config_sha256 if source_lock else CONFIG_CANONICAL_SHA256,
-                  "provider_contract": _expected_provider_contract(rank), **graph}
+    full_graph = {"config_canonical_sha256": config_sha,
+                  "provider_contract": provider, **graph}
     full_sha = hashlib.sha256(json.dumps(full_graph, sort_keys=True,
                                          separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     if identity["graph_sha256"] != full_sha:

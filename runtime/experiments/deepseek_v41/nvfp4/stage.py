@@ -43,7 +43,14 @@ from .build_package import (
     _json, _sha, _sha_value, _source_operand_sha256, _validate_rank_plan,
     _validate_source,
 )
-from mirage.model_composition import Nvfp4SourceLock, CompositionLock, write_composition_lock
+from mirage.model_composition import (
+    Nvfp4SourceLock, NativeSourceLock, CompositionLock, load_composition_source,
+    write_composition_lock,
+)
+from mirage.adapters.deepseek_v41_composition_profile import (
+    resolve_v41_composition_profile, load_native_expert_layout,
+)
+from mirage.adapters.deepseek_v41_native_source import _check_native_exclusions
 from mirage.adapters.deepseek_v41_nvfp4_source import (
     VerifiedNvfp4Source, load_locked_nvfp4_source, METADATA_WARNING,
     _identity, _observe, _check_files, _verify_scalar_operands,
@@ -94,6 +101,7 @@ def load_verified_nvfp4_source(source: Path, *, source_lock: Nvfp4SourceLock | N
     """
     root = Path(source).expanduser().resolve()
     if source_lock is not None:
+        _require(type(source_lock) is Nvfp4SourceLock, 'NVFP4 source requires Nvfp4SourceLock')
         return load_locked_nvfp4_source(root, source_lock=source_lock)
     _require(not (root / 'headers').exists(), 'metadata-only headers evidence cannot be a build source')
     names = ['config.json', 'hf_quant_config.json', 'model.safetensors.index.json',
@@ -150,7 +158,24 @@ def _rank(rank):
     _require(type(rank) is int and rank in (0, 1), 'rank must be 0 or 1')
 
 
-def _compile_plans(verified, layout):
+def _native_profile(composition):
+    _require(type(composition) is CompositionLock and type(composition.source) is NativeSourceLock,
+             'native stage requires an explicit native CompositionLock')
+    profile = resolve_v41_composition_profile(composition.recipe.architecture_profile)
+    _require(profile.source_format == 'mxfp4', 'native stage requires the native architecture profile')
+    return profile
+
+
+def _compile_plans(verified, layout, *, composition=None):
+    selected = {}
+    validation = {}
+    if composition is not None:
+        profile = _native_profile(composition)
+        _require(verified.source_lock == composition.source,
+                 'verified source differs from selected source lock')
+        _require(layout == load_native_expert_layout(), 'native layout differs from registered definition')
+        selected = {'attention_profile': profile.attention_profile}
+        validation = {'architecture_profile': profile.profile_id}
     physical = build_physical_manifest(verified.inspection,
         plan_expert_ownership(verified.inspection, ('rank0', 'rank1')))
     _require(len(physical.experts) == 40 * 384 and
@@ -161,8 +186,9 @@ def _compile_plans(verified, layout):
     for rank in (0, 1):
         plan = compile_deepseek_v41_rank_plan(verified.contract, tp_rank=rank,
             model_id=verified.inspection.model_id, revision=verified.inspection.revision, tokenizer_sha256=TOKENIZER_SHA256,
-            max_positions=POSITIONS)
-        _validate_rank_plan(plan, rank, verified.inspection.layout_sha256, layout.layout_sha256, physical, source_lock=verified.source_lock)
+            max_positions=POSITIONS, **selected)
+        _validate_rank_plan(plan, rank, verified.inspection.layout_sha256, layout.layout_sha256, physical,
+                            source_lock=verified.source_lock, **validation)
         _require(plan['limits']['max_positions'] == POSITIONS and plan['limits']['max_sessions'] == 1,
                  'rank plan must use a full 1M lane')
         plans[rank] = plan
@@ -177,10 +203,38 @@ def plan_nvfp4_stage_inputs(source: Path, *, layout: Path, tokenizer: Path, outp
     _require(_sha(tokenizer) == TOKENIZER_SHA256, 'tokenizer bytes differ from the pinned contract')
     loaded = load_nvfp4_kernel_layout(layout)
     physical, plans = _compile_plans(verified, loaded)
+    return _publish(output, _stage_inputs_writer(verified, loaded, physical, plans,
+        tokenizer, tokenizer_identity, layout_path=layout, layout_identities=observed))
+
+
+def plan_composition_inputs(source: Path, *, composition: CompositionLock,
+                            tokenizer: Path, output: Path) -> dict:
+    """Freeze authenticated native base inputs without consuming an overlay."""
+    _check_output_roots(output, source, tokenizer)
+    _native_profile(composition)
+    verified = load_composition_source(source, composition=composition)
+    tokenizer = Path(tokenizer)
+    tokenizer_identity = _identity(tokenizer)
+    _require(_sha(tokenizer) == TOKENIZER_SHA256 == composition.source.tokenizer_sha256,
+             'tokenizer bytes differ from the pinned contract')
+    layout = load_native_expert_layout()
+    physical, plans = _compile_plans(verified, layout, composition=composition)
+    return _publish(output, _stage_inputs_writer(verified, layout, physical, plans,
+        tokenizer, tokenizer_identity, composition=composition))
+
+
+def _stage_inputs_writer(verified, layout, physical, plans, tokenizer, tokenizer_identity, *,
+                         layout_path=None, layout_identities=None, composition=None):
+    """Share candidate emission while retaining each format's frozen documents."""
+    profile = _native_profile(composition) if composition is not None else None
     def build(candidate):
         _put(candidate / 'physical-manifest.json', physical.to_dict())
         _put(candidate / 'source-verification.json', verified.provenance)
-        shutil.copyfile(layout, candidate / 'kernel-layout.json')
+        if profile is None:
+            shutil.copyfile(layout_path, candidate / 'kernel-layout.json')
+        else:
+            _put(candidate / 'source-lock.json', composition.source.to_dict())
+            _put(candidate / 'kernel-layout.json', layout.to_dict())
         shutil.copyfile(tokenizer, candidate / 'tokenizer.json')
         for rank, plan in plans.items():
             _put(candidate / f'rank{rank}/plan.json', plan)
@@ -188,37 +242,76 @@ def plan_nvfp4_stage_inputs(source: Path, *, layout: Path, tokenizer: Path, outp
         manifest = {'schema_version': 1, 'kind': 'deepseek-v41-nvfp4-stage-inputs',
                     'source': str(verified.root), 'files': files, 'positions': POSITIONS,
                     'owners': ['rank0', 'rank1'], 'model_executed': False}
+        if profile is not None:
+            manifest.update(kind='deepseek-v41-native-stage-inputs',
+                architecture_profile=profile.profile_id, attention_profile=profile.attention_profile,
+                source_lock_sha256=composition.source.source_sha256)
         _put(candidate / 'build-inputs.json', manifest)
+        if profile is not None:
+            _check_native_exclusions(verified.root)
         _check_files(verified.root, verified.identities)
-        _check_files(layout.parent, observed)
+        if layout_path is not None:
+            _check_files(layout_path.parent, layout_identities)
         _require(_identity(tokenizer) == tokenizer_identity and _sha(candidate/'tokenizer.json') == TOKENIZER_SHA256,
                  'tokenizer changed during planning')
         return manifest
-    return _publish(output, build)
+    return build
 
 
-def _load_inputs(verified, inputs):
+def _load_inputs(verified, inputs, *, composition=None):
+    profile = _native_profile(composition) if composition is not None else None
+    if profile is not None:
+        manifest_identity = _identity(inputs / 'build-inputs.json')
     manifest = _json(inputs / 'build-inputs.json', 'build input manifest')
     expected_names = {'physical-manifest.json','source-verification.json','kernel-layout.json',
                       'tokenizer.json','rank0/plan.json','rank1/plan.json'}
-    _require(manifest.get('schema_version') == 1 and manifest.get('kind') == 'deepseek-v41-nvfp4-stage-inputs' and
+    kind = 'deepseek-v41-nvfp4-stage-inputs'
+    if profile is not None:
+        kind = 'deepseek-v41-native-stage-inputs'
+        expected_names.add('source-lock.json')
+        _require(type(manifest.get('schema_version')) is int and
+                 set(manifest) == {'schema_version','kind','source','positions','owners','files',
+                                  'architecture_profile','attention_profile','source_lock_sha256','model_executed'} and
+                 manifest.get('architecture_profile') == profile.profile_id and
+                 manifest.get('attention_profile') == profile.attention_profile and
+                 manifest.get('source_lock_sha256') == composition.source.source_sha256 and
+                 manifest.get('model_executed') is False,
+                 'frozen native build input manifest differs')
+        paths = list(inputs.rglob('*'))
+        _require(not any(p.is_symlink() for p in paths) and
+                 {str(p.relative_to(inputs)) for p in paths if not p.is_dir()} ==
+                 expected_names | {'build-inputs.json'}, 'frozen native input file closure differs')
+    _require(manifest.get('schema_version') == 1 and manifest.get('kind') == kind and
              manifest.get('source') == str(verified.root) and manifest.get('positions') == POSITIONS and
              manifest.get('owners') == ['rank0','rank1'] and isinstance(manifest.get('files'),dict) and
              set(manifest['files']) == expected_names,
              'frozen build input manifest differs')
     identities = _observe(inputs, expected_names | {'build-inputs.json'})
+    if profile is not None:
+        _require(identities['build-inputs.json'] == manifest_identity,
+                 'input manifest changed during verification')
     _require(all(_sha(inputs/name) == digest for name,digest in manifest['files'].items()), 'frozen input hash differs')
     _require(_sha(inputs/'tokenizer.json') == TOKENIZER_SHA256, 'tokenizer bytes differ from pinned contract')
-    layout = load_nvfp4_kernel_layout(inputs/'kernel-layout.json')
-    physical, plans = _compile_plans(verified, layout)
+    if profile is None:
+        layout = load_nvfp4_kernel_layout(inputs/'kernel-layout.json')
+        physical, plans = _compile_plans(verified, layout)
+    else:
+        layout = load_native_expert_layout(inputs/'kernel-layout.json')
+        physical, plans = _compile_plans(verified, layout, composition=composition)
     # Recompute from authenticated source. A caller cannot bless modified input
     # metadata by updating its manifest's untrusted JSON hashes.
     expected = {'physical-manifest.json': physical.to_dict(),
                 'source-verification.json': verified.provenance,
                 **{f'rank{r}/plan.json': p for r,p in plans.items()}}
+    if profile is not None:
+        expected.update({'source-lock.json': composition.source.to_dict(),
+                         'kernel-layout.json': layout.to_dict()})
     _require(all((inputs/name).read_bytes() == _encoded(value) for name,value in expected.items()),
              'frozen input differs from verified source or recompiled plan')
     _check_files(inputs, identities)
+    if profile is not None:
+        _check_native_exclusions(verified.root)
+        _check_files(verified.root, verified.identities)
     return physical, plans, layout, identities
 
 
