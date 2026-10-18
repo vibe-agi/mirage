@@ -206,6 +206,7 @@ struct Output {
   std::vector<float> y;          // EP2: [rows][5120]; colsplit: rank-major [2][rows][2560]
   std::vector<std::uint16_t> branch;
   int waves{};
+  int gathers{};
 };
 
 // One EP2 owner: route, its Experts in `order` (ascending or descending), partial.
@@ -255,6 +256,7 @@ struct Exchange {
 struct Peer {
   Exchange* exchange;
   int rank;
+  int gathers{};
 };
 
 bool meet(Exchange& x, std::unique_lock<std::mutex>& lock) {
@@ -272,6 +274,7 @@ bool meet(Exchange& x, std::unique_lock<std::mutex>& lock) {
 // peer's part is copied in from the peer's buffer once both have arrived.
 int loopback_gather(void* opaque, void* data, std::size_t words, cudaStream_t stream) {
   auto& peer = *static_cast<Peer*>(opaque);
+  ++peer.gathers;
   auto& x = *peer.exchange;
   if (cudaStreamSynchronize(stream) != cudaSuccess) return 0;
   std::unique_lock lock(x.mutex);
@@ -344,6 +347,7 @@ struct ColsplitRun {
     float* y{};
     std::size_t count{};
     out.partial = mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream);
+    out.gathers = peer->gathers;
     if (out.partial == cudaSuccess) {
       check(cudaStreamSynchronize(stream), "colsplit partial");
       expect(count == static_cast<std::size_t>(config.rows) * kHidden, "colsplit y extent");
@@ -440,7 +444,8 @@ bool same_y(const std::vector<float>& split, const std::vector<float>& full, int
   return true;
 }
 
-void gate_case(const Blocks& blocks, const Shared& shared, const Config& config, bool poll, std::uint64_t seed) {
+void gate_case(const Blocks& blocks, const Shared& shared, const Config& config, bool poll, std::uint64_t seed,
+               int expected_gathers = 0) {
   const auto routing = make_routing(blocks, config.rows, seed);
   const Inputs inputs(config.rows, routing, seed * 31 + 7);
   const auto ref = reference(blocks, shared, inputs, config);
@@ -454,6 +459,10 @@ void gate_case(const Blocks& blocks, const Shared& shared, const Config& config,
   const int total = config.rows * kTopK;
   const int per_wave = v41_prefill::ColsplitWaves::wave_pairs(total, config.ring, config.wave_target);
   for (const auto* out : {&r0, &r1}) {
+    if (expected_gathers != 0)
+      expect(out->gathers == expected_gathers,
+             label(config, ("colsplit gather count (actual " + std::to_string(out->gathers) + ", expected " +
+                            std::to_string(expected_gathers) + ")").c_str()));
     expect(out->partial == cudaSuccess, label(config, "colsplit partial"));
     if (out->partial != cudaSuccess) continue;
     expect(same_y(out->y, ref.y, config.rows, [](int) { return true; }), label(config, "colsplit y == y0 + y1"));
@@ -523,8 +532,10 @@ int main() {
   const Shared shared;
   std::uint64_t seed = 11;
   for (const int rows : {1, 2, 8}) {
-    gate_case(blocks, shared, {rows, 1024, 0}, false, ++seed);
-    gate_case(blocks, shared, {rows, 1024, 0}, true, ++seed);  // the span / joint route_poll path
+    // The small ring cannot fit rows8's span scratch: one wave gather plus y.
+    const int gathers = rows == 8 ? 2 : 0;
+    gate_case(blocks, shared, {rows, 1024, 0}, false, ++seed, gathers);
+    gate_case(blocks, shared, {rows, 1024, 0}, true, ++seed, gathers);  // the span / joint route_poll path
   }
   for (const int rows : {16, 17, 512, 513, 4096}) {
     gate_case(blocks, shared, {rows, 1024, 0}, false, ++seed);
@@ -535,6 +546,16 @@ int main() {
   skip_case(blocks, shared, {513, 1024, 300}, ++seed);
   for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()})
     for (const bool weight : {false, true}) bad_case(blocks, shared, {17, 1024, 0}, weight, bad);
+  // A large ring retains the span: eight token gathers plus y. Honor explicit
+  // span opt-out, and leave fused-AG probes to the exact output checks because
+  // they intentionally use a different collective schedule.
+  const char* span = std::getenv("MIRAGE_V41_PREFILL_SPAN_M1");
+  const char* fused = std::getenv("MIRAGE_V41_PREFILL_SPAN_AG_FUSED");
+  const int span_gathers = span != nullptr && std::strcmp(span, "0") == 0
+                               ? 2
+                               : fused != nullptr && std::strcmp(fused, "1") == 0 ? 0 : 9;
+  gate_case(blocks, shared, {8, 16384, 0}, false, ++seed, span_gathers);
+  gate_case(blocks, shared, {8, 16384, 0}, true, ++seed, span_gathers);
   if (failures != 0) {
     std::fprintf(stderr, "v41_nvfp4_colsplit_prefill_test: %d failures (stage_w2=%s)\n", failures,
                  stage ? stage : "unset");

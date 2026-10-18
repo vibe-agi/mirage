@@ -2207,6 +2207,16 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
 // nvfp4_colsplit_m1_up → TP2 AG → nvfp4_colsplit_m1_down (batch_grouped),
 // writing this rank's half into y_A. Same bits as OwnerStore colsplit M1;
 // opt out with MIRAGE_V41_PREFILL_SPAN_M1=0.
+std::size_t colsplit_span_m1_workspace_bytes(int rows) {
+  // Staging for each token, then fused up/down MMA in the same region across
+  // phases. Keep the conservative bound for every span implementation.
+  const std::size_t staging_bytes =
+      nvfp4_colsplit_m1_workspace_bytes() +
+      (rows > 1 ? static_cast<std::size_t>(rows - 1) * nvfp4_colsplit_m1_staging_stride() : 0);
+  const std::size_t span_mma = rows > 1 ? static_cast<std::size_t>(rows) * 5'563'648 + 256 : 0;
+  return staging_bytes + span_mma + 256;
+}
+
 bool colsplit_span_m1_enabled(const MirageV41PrefillFfn* f) {
   // rows 2..4: serve-session SPECULATE hits V6 route_poll invalid argument on
   // both ranks (VBENCH gate still bit-exact for those widths). Keep M1 for
@@ -2215,6 +2225,9 @@ bool colsplit_span_m1_enabled(const MirageV41PrefillFfn* f) {
       f->rows <= 0 || f->rows > kSpanRows)
     return false;
   if (f->rows >= 2 && f->rows <= 4) return false;
+  // Small rings may not fit span scratch in the aliased wave buffers. Use
+  // the normal wave path before any span work is queued in that case.
+  if (f->at.nv_scratch - f->at.nv_gate < colsplit_span_m1_workspace_bytes(f->rows)) return false;
   const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_M1");
   return env == nullptr || std::strcmp(env, "0") != 0;
 }
@@ -2228,16 +2241,7 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
   const auto* host_ids = reinterpret_cast<const int32_t*>(f->host + kHostRoutes);
   void* workspace = f->workspace + f->at.nv_gate;
   const std::size_t workspace_bytes = f->at.nv_scratch - f->at.nv_gate;
-  // Staging for `rows` tokens, then (when rows>1) fused up/down MMA after the
-  // last staging slot (same region reused across phases; AG sits between).
-  const std::size_t staging_bytes =
-      nvfp4_colsplit_m1_workspace_bytes() +
-      (rows > 1 ? static_cast<std::size_t>(rows - 1) * nvfp4_colsplit_m1_staging_stride() : 0);
-  // Fused span MMA ≈ tokens * M1 batch_space; pad covers up (larger) and down.
-  const std::size_t span_mma =
-      rows > 1 ? static_cast<std::size_t>(rows) * 5'563'648 + 256 : 0;
-  const std::size_t need = staging_bytes + span_mma + 256;
-  if (workspace_bytes < need) return cudaErrorInvalidValue;
+  if (workspace_bytes < colsplit_span_m1_workspace_bytes(rows)) return cudaErrorInvalidValue;
   // y_A / y_B start at +0 so partial()'s zero/sum kernels stay no-ops on empty
   // owner subsets; m1_down writes only this rank's half into y_A.
   if (cudaError_t status =
