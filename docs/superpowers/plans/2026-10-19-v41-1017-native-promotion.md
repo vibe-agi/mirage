@@ -267,7 +267,8 @@ Add a CPU test seam around admission/activation configuration that records wheth
 ### Task 5: Rust target selection, provenance equality and unchanged public alias
 
 **Files:**
-- Modify: `runtime/services/deepseek_v41_agent/src/{engine.rs,main.rs,model_card.rs,v4_service.rs}`.
+- Modify: `runtime/services/deepseek_v41_agent/src/{engine.rs,main.rs,model_card.rs,v4_service.rs,dsv41.rs}`.
+- Create: `runtime/services/deepseek_v41_agent/tests/dsv41_1017_fixtures.rs` and a separately pinned `tests/fixtures/dsv41_1017/` text fixture set. Extend the common fixture helper only if it retains explicit per-source identity checks; do not weaken or relabel the September fixtures.
 - Test: those modules’ existing unit/protocol tests; use the shared native target fixture.
 
 **Interfaces:**
@@ -290,6 +291,10 @@ assert!(!config.accept_any_model);
 
 `NATIVE_SCHEMA3` is `include_str!` of the shared fixture; compute its relative path from the Rust source file and keep the fixture bytes common with C++/Python tests.
 
+- [ ] **Step 1b: Add RED official 1017 tool-continuation and text-golden tests.** Read the authenticated local evidence `reports/v41-1017-adoption-20261018/encoding-1017/` and its copy receipt (13 Git blobs verified against the pinned official download manifest). The exact source SHA is in the spec; these are primary examples, not model output. For `q1 → assistant(a1,r1) → q2 → assistant(r2,lookup) → tool(value)` with thinking, dropping enabled and no tools declaration, assert `r1` is gone, `<think>r2</think>` remains, and the suffix is `<tool_result>value</tool_result><｜Assistant｜><think>`. Appending real user `q3` must remove `r2`. Exercise joined segments plus full `encode_messages` bytes, the service `Conversation` path with `tool_choice=none`, declared-tools retention, mixed text/tool-result blocks, and retained empty/missing-block/mid-system behavior.
+
+Use official text input/output pairs 1–4 for a distinct 1017 fixture set with raw source/file hashes and provenance. Attach top-level tools as official `load_cases` specifies. Preserve every existing September fixture byte/hash; the current common harness intentionally pins that source. Do not execute the downloaded Python suite or import publisher helpers merely to copy these already authenticated expected outputs. Current parser namespace normalization and permissive malformed-output handling remain unchanged; valid spaced-completion coverage is scoped accordingly. Record the pre-fix missing-current-reasoning failure.
+
 - [ ] **Step 2: Run RED with the existing Cargo lock/dependency environment.**
 
 ```sh
@@ -300,7 +305,7 @@ Name the new focused tests with `native_target` so this filter executes them; as
 
 - [ ] **Step 3: Implement neutral target validation and selection.** Deserialization of schema3 calls `validate_target`; legacy schemas keep their old requirements. In main, read a supplied `MIRAGE_TARGET_MANIFEST` for the native card too; existing NVFP4 card still requires one. Require encoder/tokenizer/vocab compatibility and exact profile-to-card backend compatibility. In `ModelCard::validate_backend`, selected target changes expected base identity and requires exact provenance equality for both formats. Do not accept arbitrary backend IDs just because a target exists. Preserve explicit served-model/alias conflict rejection.
 
-Health/model display must show actual 1017 source revision/new patch SHA/profile/composition/release, while API requests retain the alias. Existing card sampling/encoder defaults remain unchanged; this task changes provenance selection only. Add a test where a request uses `deepseek-v4.1-flash` but a September or wrong-patch backend is supplied: startup fails rather than hiding it behind the alias.
+Port only the official nonempty-block guard in `dsv41.rs::find_last_user_index` so tool-only messages remain in their current turn. Do not add a new chat abstraction or revision flag; this narrow correctness fix is the explicit rendering exception in the spec. Health/model display must show actual 1017 source revision/new patch SHA/profile/composition/release, while API requests retain the alias. Existing card sampling/encoder defaults remain unchanged; this task changes provenance selection only. Add a test where a request uses `deepseek-v4.1-flash` but a September or wrong-patch backend is supplied: startup fails rather than hiding it behind the alias.
 
 - [ ] **Step 4: Run affected Rust CPU tests and commit.** Run the focused tests, then the existing engine target/protocol, model card, main manifest and service health tests. Record nonzero counts and existing ignores separately; no broad GPU work. `git diff --check`; commit message `feat: validate native 1017 frontend target provenance`.
 
@@ -309,6 +314,9 @@ cargo test --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml --lock
 cargo test --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml --locked --offline --lib model_card
 cargo test --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml --locked --offline --lib health
 cargo test --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml --locked --offline --bin mirage-model-server target_manifest_schema
+cargo test --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml --locked --offline --lib dsv41
+cargo test --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml --locked --offline --test dsv41_fixtures
+cargo test --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml --locked --offline --test dsv41_1017_fixtures
 git diff --check
 ```
 
