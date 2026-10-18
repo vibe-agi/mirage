@@ -63,14 +63,22 @@ inline std::size_t bound(const Bank& bank) {
 inline std::vector<std::int64_t> hello(const Bank& bank) {
   require(bank_count(bank.states.size()) && bank.active == 0);
   static_cast<void>(bound(bank));
-  std::vector<std::int64_t> result{bank.version, static_cast<std::int64_t>(bank.states.size()),
-      static_cast<std::int64_t>(bank.max_run_tokens), word(bank.features)};
-  if (bank.version == 2) result.push_back(static_cast<std::int64_t>(bank.max_joint_rows));
+  // Validation bounds the complete hello to at most 5 + 4 * 8 words.
+  const std::size_t header_words = bank.version == 2 ? 5 : 4;
+  std::vector<std::int64_t> result(header_words + 4 * bank.states.size());
+  result[0] = bank.version;
+  result[1] = static_cast<std::int64_t>(bank.states.size());
+  result[2] = static_cast<std::int64_t>(bank.max_run_tokens);
+  result[3] = word(bank.features);
+  if (bank.version == 2) result[4] = static_cast<std::int64_t>(bank.max_joint_rows);
   for (std::size_t slot = 0; slot < bank.states.size(); ++slot) {
     const auto& s = bank.states[slot].snapshot;
     require(s.generation != 0 && s.position == 0 && s.max_positions > 0);
-    result.insert(result.end(), {static_cast<std::int64_t>(slot + 1), word(s.generation),
-                                word(s.position), word(s.max_positions)});
+    const auto offset = header_words + 4 * slot;
+    result[offset] = static_cast<std::int64_t>(slot + 1);
+    result[offset + 1] = word(s.generation);
+    result[offset + 2] = word(s.position);
+    result[offset + 3] = word(s.max_positions);
   }
   return result;
 }

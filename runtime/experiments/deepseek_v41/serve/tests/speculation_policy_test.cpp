@@ -18,6 +18,73 @@ void expect(bool ok, const char* what) {
   if (!ok) { ++failures; std::fprintf(stderr, "FAIL %s\n", what); }
 }
 
+void resident_hello_cases() {
+  namespace rp = tp2::resident_protocol;
+  constexpr auto high = std::numeric_limits<std::int64_t>::min();
+  rp::Bank legacy;
+  legacy.max_run_tokens = 1;
+  legacy.states = {{{UINT64_MAX, 0, 1ULL << 63}, -1}};
+  expect(rp::hello(legacy) == std::vector<std::int64_t>{1, 1, 1, 0, 1, -1, 0, high},
+         "v1 one-slot hello preserves the legacy header and high-bit generation/capacity");
+
+  auto joint = legacy;
+  joint.version = 2; joint.features = 31; joint.max_joint_rows = 8; joint.max_run_tokens = 32768;
+  joint.states = {{{1ULL << 63, 0, UINT64_MAX}, 42}};
+  // Sequence, retained draws and provisional rows are rank-local, not hello fields.
+  joint.sequence = 0; joint.provisional_rows = 3;
+  expect(rp::hello(joint) == std::vector<std::int64_t>{2, 1, 32768, 31, 8, 1, high, 0, -1},
+         "v2 one-slot hello preserves high-bit generation/capacity and omits local metadata");
+
+  legacy.features = 23; legacy.max_run_tokens = 32768; legacy.states.clear();
+  joint.max_joint_rows = 2; joint.max_run_tokens = 1; joint.states.clear();
+  for (std::size_t i = 0; i < 8; ++i) {
+    legacy.states.push_back({{i + 1, 0, 100 * (i + 1)}, -1});
+    joint.states.push_back({{(1ULL << 63) + i, 0, UINT64_MAX - i}, -1});
+  }
+  expect(rp::hello(legacy) == std::vector<std::int64_t>{
+      1, 8, 32768, 23,
+      1, 1, 0, 100, 2, 2, 0, 200, 3, 3, 0, 300, 4, 4, 0, 400,
+      5, 5, 0, 500, 6, 6, 0, 600, 7, 7, 0, 700, 8, 8, 0, 800},
+      "v1 eight-slot hello has all four state words in one-based slot order");
+  expect(rp::hello(joint) == std::vector<std::int64_t>{
+      2, 8, 1, 31, 2,
+      1, high, 0, -1, 2, high + 1, 0, -2, 3, high + 2, 0, -3, 4, high + 3, 0, -4,
+      5, high + 4, 0, -5, 6, high + 5, 0, -6, 7, high + 6, 0, -7, 8, high + 7, 0, -8},
+      "v2 eight-slot hello has the exact extended header and bit-preserving state words");
+
+  const auto invalid = [](const rp::Bank& valid, auto change, const char* what) {
+    auto bank = valid;
+    change(bank);
+    bool rejected = false;
+    try { static_cast<void>(rp::hello(bank)); }
+    catch (const std::runtime_error& error) {
+      rejected = std::string_view(error.what()) == "TP2 resident protocol differs";
+    }
+    expect(rejected, what);
+  };
+  invalid(legacy, [](auto& b) { b.states.clear(); }, "hello rejects zero slots");
+  invalid(legacy, [](auto& b) { b.states.push_back(b.states.back()); }, "hello rejects nine slots");
+  invalid(legacy, [](auto& b) { b.active = 1; }, "hello rejects a nonzero active slot");
+  for (const auto tokens : {std::size_t{0}, std::size_t{32769}, std::numeric_limits<std::size_t>::max()})
+    invalid(legacy, [tokens](auto& b) { b.max_run_tokens = tokens; }, "hello rejects invalid run bounds");
+  for (const auto version : {0, 3})
+    invalid(legacy, [version](auto& b) { b.version = version; }, "hello rejects unsupported versions");
+  invalid(legacy, [](auto& b) { b.max_joint_rows = 2; }, "v1 hello rejects joint row bounds");
+  invalid(legacy, [](auto& b) { b.features |= 8; }, "v1 hello rejects the joint feature");
+  for (const auto feature : {32ULL, 1ULL << 63}) {
+    invalid(legacy, [feature](auto& b) { b.features |= feature; }, "v1 hello rejects unknown feature bits");
+    invalid(joint, [feature](auto& b) { b.features |= feature; }, "v2 hello rejects unknown feature bits");
+  }
+  invalid(joint, [](auto& b) { b.features &= ~8ULL; }, "v2 hello requires the joint feature");
+  for (const auto rows : {std::size_t{0}, std::size_t{1}, std::size_t{9}})
+    invalid(joint, [rows](auto& b) { b.max_joint_rows = rows; }, "v2 hello rejects invalid joint row bounds");
+  for (const auto* valid : {&legacy, &joint}) {
+    invalid(*valid, [](auto& b) { b.states.back().snapshot.generation = 0; }, "hello rejects a zero generation in the last slot");
+    invalid(*valid, [](auto& b) { b.states.back().snapshot.position = 1; }, "hello rejects a nonzero position in the last slot");
+    invalid(*valid, [](auto& b) { b.states.back().snapshot.max_positions = 0; }, "hello rejects a zero capacity in the last slot");
+  }
+}
+
 struct Environment {
   static constexpr std::array names{"MIRAGE_V41_SPECULATE", "MIRAGE_V41_SPEC_ADAPT", "MIRAGE_V41_SPEC_K",
                                     "MIRAGE_V41_SPEC_NMIN", "MIRAGE_V41_SPEC_FAULT", "MIRAGE_V41_SPEC_FAULT_MAX"};
@@ -360,6 +427,7 @@ void failed_verify_cases() {
 
 int main() {
   try {
+    resident_hello_cases();
     environment_cases();
     failed_verify_cases();
     verify_width_cases();
