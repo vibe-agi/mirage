@@ -479,7 +479,9 @@ unsigned long long mirage_v41_prefill_attention_workspace(int layer, int max_row
 
 cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const MirageV41PrefillAttentionV1* a,
                                          cudaStream_t stream) {
-  if (prefill == nullptr || a == nullptr || a->layer < 0 || a->layer >= 40 || a->rows <= 0 || a->position < 0 ||
+  if (prefill == nullptr || a == nullptr ||
+      !mirage::backends::deepseek_v41_ffn::valid_attention_profile(a->attention_profile) ||
+      a->layer < 0 || a->layer >= 40 || a->rows <= 0 || a->position < 0 ||
       a->project_rows < 0 || a->window_end < a->project_rows || a->window_end > a->rows ||
       (a->project_rows != 0 && a->layer != 20) || a->hc == nullptr || a->pre == nullptr ||
       a->workspace == nullptr)
@@ -676,6 +678,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     w.out = attention_out;
     w.all_reduce = a->all_reduce;
     w.collective = a->collective;
+    w.attention_profile = a->attention_profile;
     V5_TRY(wo(k, w, stream));
     // (10) hc_post into the HC stream (in place), then the FFN-side mHC:
     //      next pre / post / comb, ffn_input = ffn_norm(hc_pre(residual, attention pre)).

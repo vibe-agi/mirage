@@ -17,7 +17,8 @@ target_compile_features(mirage_deepseek_v41_prefill_attention PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_prefill_attention
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
   PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(mirage_deepseek_v41_prefill_attention PUBLIC CUDA::cuda_driver CUDA::cudart)
+target_link_libraries(mirage_deepseek_v41_prefill_attention PUBLIC
+  mirage_deepseek_v41_ffn_plugin CUDA::cuda_driver CUDA::cudart)
 target_compile_options(mirage_deepseek_v41_prefill_attention PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
 

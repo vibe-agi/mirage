@@ -1,6 +1,12 @@
 # Shared host-only store targets. Source paths are relative to this file so
 # both runtime/ and runtime/host/ can include it without duplicating sources.
 get_filename_component(MIRAGE_CPU_RUNTIME_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+add_executable(mirage_deepseek_v41_attention_profile_test
+  "${MIRAGE_CPU_RUNTIME_DIR}/backends/deepseek_v41_ffn/tests/v41_attention_profile_test.cpp")
+target_include_directories(mirage_deepseek_v41_attention_profile_test PRIVATE
+  "${MIRAGE_CPU_RUNTIME_DIR}/include" "${MIRAGE_CPU_RUNTIME_DIR}/backends/deepseek_v41_ffn/include")
+target_compile_options(mirage_deepseek_v41_attention_profile_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_attention_profile_test COMMAND mirage_deepseek_v41_attention_profile_test)
 find_package(OpenSSL 3.0...<4 REQUIRED COMPONENTS Crypto)
 find_package(Threads REQUIRED)
 

@@ -1005,11 +1005,94 @@ MirageV41PrefillAttentionV1 attention_args(const LayerWeights& w, int rank, Chai
   return a;
 }
 
+// The profile gate exercises the real wo(), including chunk-major addressing,
+// both WO-A schedules and o_fp8's scale -> post-WO-A-quantized-output lifetime.
+// Its independent reference is the admitted N512 in-place cubin followed by
+// grouped cuBLAS on the BF16 fold and the existing WO-B decode reference.
+void attention_profile_wo_gates(Gates& g, const MirageV41Prefill* k, Decode& d, cudaStream_t s) {
+  using mirage::backends::deepseek_v41_ffn::V41AttentionProfile;
+  constexpr int max_rows = 33;
+  Buffer w8(4096ULL * 4096), ws(128 * 128), wf(4096ULL * 4096 * 2);
+  Buffer wb(5120ULL * 4096), wbs(160 * 128);
+  Buffer input(max_rows * 16384ULL * 2), reference(input.bytes), actual(input.bytes);
+  Buffer scales(max_rows * 512), packed(16384 * 2), ref_lora(max_rows * 4096ULL * 2);
+  Buffer ref_fp8(max_rows * 4096), ref_scale(max_rows * 128), expected(max_rows * 5120ULL * 2);
+  Buffer lora(ref_lora.bytes), fp8(ref_fp8.bytes), scale(ref_scale.bytes), partial(expected.bytes);
+  Buffer partial32(max_rows * 5120ULL * 4), out(expected.bytes);
+  Buffer gemm(pf::fp8_gemm_scratch_bytes(max_rows, 4096));
+  rand_fp8(w8.p, 4096ULL * 4096, 811, 2.0F);
+  rand_u8(ws.p, 128 * 128, 812, 118, 121);
+  fold_wo_a(w8.p, ws.p, wf.p);
+  rand_fp8(wb.p, 5120ULL * 4096, 813, 2.0F);
+  rand_u8(wbs.p, 160 * 128, 814, 118, 121);
+  rand_bf16(input.p, max_rows * 16384ULL, 815, -2.0F, 2.0F);
+  CK(cudaDeviceSynchronize());
+  for (int rows : {1, 2, 4, 8, 16, 33}) {
+    const std::size_t input_bytes = static_cast<std::size_t>(rows) * 16384 * 2;
+    for (auto profile : {V41AttentionProfile::september_v1, V41AttentionProfile::flash_1017_v1}) {
+      CK(cudaMemcpyAsync(reference.p, input.p, input_bytes, cudaMemcpyDeviceToDevice, s));
+      if (profile == V41AttentionProfile::flash_1017_v1)
+        d.quant(d.act_kv, reference.p, reference.p, scales.p, 16, s, rows * 32);
+      for (int r = 0; r < rows; ++r) {
+        // Reference grouped GEMM wants token-major [4][4096]; production
+        // wo() consumes [2][rows][8192] directly, without this test-only pack.
+        for (int group = 0; group < 4; ++group)
+          CK(cudaMemcpyAsync(packed.as<__nv_bfloat16>() + group * 4096,
+                reference.as<__nv_bfloat16>() + (group / 2 * rows + r) * 8192 + group % 2 * 4096,
+                4096 * 2, cudaMemcpyDeviceToDevice, s));
+        d.grouped_gemv(packed.p, wf.p, ref_lora.as<__nv_bfloat16>() + r * 4096);
+      }
+      d.quant(d.act_o_lora, ref_lora.p, ref_fp8.p, ref_scale.p, 128, s, rows);
+      for (int r = 0; r < rows; ++r)
+        d.fp8(ref_fp8.as<unsigned char>() + r * 4096, wb.p,
+               expected.as<__nv_bfloat16>() + r * 5120, ref_scale.as<unsigned char>() + r * 128,
+               wbs.p, 5120, 4096, s);
+      for (bool alias_partial : {false, true}) {
+        CK(cudaMemcpyAsync(actual.p, input.p, input.bytes, cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemsetAsync(fp8.p, 0xa5, fp8.bytes, s));
+        pf::WoArgs a{};
+        a.rows = rows; a.o = actual.p; a.wo_a = w8.p; a.wo_a_scale = ws.p;
+        a.wo_b = wb.p; a.wo_b_scale = wbs.p; a.o_lora = lora.p; a.o_fp8 = fp8.p;
+        a.o_scale = scale.p; a.partial = partial.p; a.partial32 = partial32.as<float>();
+        a.gemm_scratch = gemm.p; a.out = alias_partial ? partial.p : out.p;
+        a.attention_profile = profile;
+        CK(pf::wo(*k, a, s));
+        CK(cudaStreamSynchronize(s));
+        const std::string label = "wo profile=" + std::to_string(static_cast<std::uint32_t>(profile)) +
+            " rows=" + std::to_string(rows) + " alias_partial=" + std::to_string(alias_partial);
+        g.compare(label + " attended", actual.p, reference.p, input_bytes);
+        g.compare(label + " grouped WO-A", lora.p, ref_lora.p, static_cast<std::size_t>(rows) * 4096 * 2);
+        g.compare(label + " reused o_fp8", fp8.p, ref_fp8.p, static_cast<std::size_t>(rows) * 4096, 1);
+        g.compare(label + " WO-B", a.out, expected.p, static_cast<std::size_t>(rows) * 5120 * 2);
+        g.compare(label + " attended tail", actual.as<unsigned char>() + input_bytes,
+                  input.as<unsigned char>() + input_bytes, input.bytes - input_bytes);
+        auto invalid = a;
+        invalid.attention_profile = static_cast<V41AttentionProfile>(2);
+        const auto before = download(actual.p, actual.bytes);
+        g.record(label + " invalid WO profile", pf::wo(*k, invalid, s) == cudaErrorInvalidValue ? 0 : 1, 1);
+        CK(cudaStreamSynchronize(s));
+        g.record(label + " invalid WO leaves attended", download(actual.p, actual.bytes) == before ? 0 : 1, 1);
+      }
+    }
+  }
+  MirageV41PrefillAttentionV1 invalid{};
+  invalid.layer = 0; invalid.rows = 1; invalid.hc = actual.p;
+  invalid.pre = partial32.as<float>(); invalid.workspace = actual.p;
+  invalid.workspace_bytes = input.bytes;
+  invalid.ffn_input = out.p; invalid.ffn_post = partial32.as<float>(); invalid.ffn_comb = partial32.as<float>();
+  invalid.attention_profile = static_cast<V41AttentionProfile>(2);
+  const auto before = download(actual.p, actual.bytes);
+  g.record("public attention rejects unknown profile", mirage_v41_prefill_attention(k, &invalid, s) == cudaErrorInvalidValue ? 0 : 1, 1);
+  CK(cudaStreamSynchronize(s));
+  g.record("public attention rejects before mutation", download(actual.p, actual.bytes) == before ? 0 : 1, 1);
+}
+
 // --------------------------------------------------------------- components
 void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick) {
   cudaStream_t s;
   CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   d.set_stream(s);
+  attention_profile_wo_gates(g, k, d, s);
   const std::vector<int> row_counts = joint_components ? std::vector<int>{1,2,3,4,8} : quick ? std::vector<int>{1, 37, 300} : std::vector<int>{1, 37, 300, 4096};
   const int max_rows = row_counts.back();
   // gemvx twins vs cuBLAS n = 1 per row.

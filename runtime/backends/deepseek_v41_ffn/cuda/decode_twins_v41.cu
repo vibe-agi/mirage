@@ -24,6 +24,7 @@
 // one CTA per (block, output) as cuBLAS's grid, and the last of the 432 CTAs
 // does the reduction (one launch instead of two).
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
 #include "pdl_launch_v41.hpp"
 #include "pdl_v41.cuh"
 
@@ -213,6 +214,16 @@ extern "C" cudaError_t mirage_v41_act_quant_inplace(void* x, void* scale_bytes, 
                                dim3(256), 0, stream, static_cast<const __nv_bfloat16*>(x),
                                static_cast<std::uint8_t*>(nullptr), static_cast<std::uint8_t*>(scale_bytes),
                                static_cast<__nv_bfloat16*>(x), rows, columns);
+}
+
+extern "C" cudaError_t mirage_v41_attention_input_quant(void* attended, void* temporary_scale_bytes,
+                                                        int rows, std::uint32_t profile,
+                                                        cudaStream_t stream) {
+  using namespace mirage::backends::deepseek_v41_ffn;
+  if (!valid_attention_profile(static_cast<V41AttentionProfile>(profile))) return cudaErrorInvalidValue;
+  if (rows < 1 || rows > 65536) return cudaErrorInvalidValue;
+  if (profile == static_cast<std::uint32_t>(V41AttentionProfile::september_v1)) return cudaSuccess;
+  return mirage_v41_act_quant_inplace(attended, temporary_scale_bytes, rows, 16384, stream);
 }
 
 extern "C" cudaError_t mirage_v41_mhc_dot(const float* fn, const float* flat, float* partial,

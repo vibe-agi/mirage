@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mirage/kernel_plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
 
 #include <array>
 #include <atomic>
@@ -130,6 +131,7 @@ struct ActivationInput final {
   // gate/up and down and gathers the rest (same bits as the replicated one).
   bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t,
                            void*) noexcept{};
+  V41AttentionProfile attention_profile{V41AttentionProfile::september_v1};
 };
 
 // Official ParallelEmbedding / ParallelHead vocabulary half per TP2 rank and

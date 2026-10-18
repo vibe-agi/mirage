@@ -16,6 +16,7 @@
 //      wide magnitude ranges, NaN / Inf entries.
 // Both run with programmatic dependent launches unless MIRAGE_V41_PDL=0.
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
 
 #include "deepseek_v41_ffn_quant_hidden.hpp"
 #include "deepseek_v41_ffn_quant_kv_inplace.hpp"
@@ -27,6 +28,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -164,6 +166,88 @@ int quant_case(const Quant& q, CUfunction aot, int rows, int kind, std::mt19937&
   return bad;
 }
 
+// Catch a missing/incorrect profile branch, group extent, or quantization order.
+// N=512 is baked into the admitted cubin: M=32*logical_rows covers exactly
+// logical_rows*16384 BF16 values, with no extra physical rows or padding.
+int attention_profile_cases(CUfunction official, std::mt19937& rng, cudaStream_t stream) {
+  using mirage::backends::deepseek_v41_ffn::V41AttentionProfile;
+  constexpr auto september = static_cast<std::uint32_t>(V41AttentionProfile::september_v1);
+  constexpr auto flash = static_cast<std::uint32_t>(V41AttentionProfile::flash_1017_v1);
+  int bad = 0;
+  for (int rows : {1, 2, 4, 8, 16, 33}) {
+    const std::size_t n = static_cast<std::size_t>(rows) * 16384;
+    Device<std::uint16_t> reference(n + 128), actual(n + 128), old(n + 128);
+    Device<std::uint8_t> rs(rows * 512), scratch(rows * 4096 + 256);
+    for (int kind = 0; kind < 6; ++kind) {
+      auto input = quant_data(kind < 5 ? kind : 0, rows, 16384, rng);
+      if (kind == 5) {
+        // Separate blocks preserve zero signs and exercise the floor and
+        // finite BF16 extremes. 446/448/450 straddle the scale exponent
+        // boundary; amax=448 fixes s=1 for the E4M3 halfway cases.
+        for (std::size_t block = 0; block < n / 32; ++block) {
+          for (int j = 0; j < 32; ++j) {
+            std::uint16_t code{};
+            switch (block % 6) {
+              case 0: code = 0; break;
+              case 1: code = 0x8000; break;
+              case 2: code = j % 2 ? 1 : bf16(-1e-7F); break;
+              case 3: code = j % 2 ? 0x7f7f : 0xff7f; break;
+              case 4: code = bf16(j == 31 ? (block / 6 % 3 == 0 ? 446.0F :
+                                  block / 6 % 3 == 1 ? 448.0F : 450.0F) :
+                                  (j % 2 ? -1.0F : 0.99609375F)); break;
+              default: code = bf16(j == 31 ? 448.0F : (j % 2 ? -1.0625F : 1.1875F)); break;
+            }
+            input[block * 32 + j] = code;
+          }
+        }
+      }
+      input.resize(n + 128, 0x5a5a);
+      reference.put(input); actual.put(input); old.put(input);
+      std::vector<std::uint8_t> untouched(scratch.n, 0xa5);
+      scratch.put(untouched);
+      check(cudaDeviceSynchronize(), "profile setup");
+      CUdeviceptr scale = reinterpret_cast<CUdeviceptr>(rs.p);
+      CUdeviceptr values = reinterpret_cast<CUdeviceptr>(reference.p);
+      int physical_rows = rows * 32;
+      void* arguments[] = {&scale, &values, &values, &physical_rows};
+      check(cuLaunchKernel(official, rows, 16, 1, 128, 1, 1, 2048,
+                           reinterpret_cast<CUstream>(stream), arguments, nullptr), "official attention Q/DQ");
+      check(mirage_v41_attention_input_quant(old.p, scratch.p, rows, september, stream), "September no-op");
+      check(cudaStreamSynchronize(stream), "September sync");
+      if (old.get() != input || scratch.get() != untouched) ++bad;
+      check(mirage_v41_attention_input_quant(actual.p, scratch.p, rows, flash, stream), "1017 attention Q/DQ");
+      check(cudaStreamSynchronize(stream), "profile sync");
+      if (actual.get() != reference.get()) ++bad;  // includes the trailing guard
+      const auto scales = scratch.get();
+      const auto expected_scales = rs.get();
+      if (!std::equal(expected_scales.begin(), expected_scales.end(), scales.begin())) ++bad;
+      if (!std::all_of(scales.begin() + rows * 512, scales.end(), [](auto x) { return x == 0xa5; })) ++bad;
+
+      // Every rejected call must leave both writable regions untouched.
+      const auto before = actual.get();
+      auto reject = [&](void* x, void* tmp, int m, std::uint32_t profile) {
+        if (mirage_v41_attention_input_quant(x, tmp, m, profile, stream) != cudaErrorInvalidValue) ++bad;
+      };
+      reject(actual.p, scratch.p, rows, 2);
+      reject(actual.p, scratch.p, rows, UINT32_MAX);
+      for (auto profile : {september, flash}) {
+        reject(actual.p, scratch.p, 0, profile);
+        reject(actual.p, scratch.p, -1, profile);
+        reject(actual.p, scratch.p, 65537, profile);
+      }
+      reject(nullptr, scratch.p, rows, flash);
+      reject(actual.p, nullptr, rows, flash);
+      reject(reinterpret_cast<unsigned char*>(actual.p) + 2, scratch.p, rows, flash);
+      check(mirage_v41_attention_input_quant(nullptr, nullptr, rows, september, stream), "no-op needs no pointers");
+      check(mirage_v41_attention_input_quant(nullptr, nullptr, 65536, september, stream), "maximum no-op rows");
+      check(cudaStreamSynchronize(stream), "validation sync");
+      if (actual.get() != before || scratch.get() != scales) ++bad;
+    }
+  }
+  std::printf("attention profiles (N512 oracle, complete BF16 bytes + scratch guards): %s\n", bad ? "MISMATCH" : "bit-identical");
+  return bad;
+}
+
 // ---- mHC dot ------------------------------------------------------------------
 int mhc_case(cublasHandle_t blas, int kind, std::mt19937& rng, cudaStream_t stream, float* fn_d, float* flat_d,
              float* out_a, float* out_b, float* partial, unsigned* counter) {
@@ -251,6 +335,10 @@ int main() {
       std::printf("act_quant %-16s (%4d columns%s): %s\n", q.name, q.columns, q.inplace ? ", in place" : "",
                   bad ? "MISMATCH" : "bit-identical");
       failures += bad;
+      if (q.inplace) {
+        failures += attention_profile_cases(aot, rng, stream);
+        cases += 36;
+      }
       cuModuleUnload(module);
     }
     cublasHandle_t blas{};

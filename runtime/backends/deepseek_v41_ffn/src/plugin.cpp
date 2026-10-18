@@ -1316,6 +1316,7 @@ void* create_resident(const void* opaque,
   if (reason != nullptr) *reason = nullptr;
   const auto* activation = static_cast<const ActivationInput*>(opaque);
   if (activation == nullptr || activation->expected_context == nullptr ||
+      !valid_attention_profile(activation->attention_profile) ||
       !activation->context_owner || nodes == nullptr || count == 0 ||
       (activation->layer_attention_kv_trace != nullptr &&
        (activation->layer_attention_kv_trace_rows < 641 ||
@@ -2511,6 +2512,10 @@ std::int32_t launch_attention_tp2(ResidentInstance& instance,
   ok = ok &&
        (sparse ? launch_rope(instance.rope, attended, operand(at.rope), pos, 32, true, stream)
                : launch_base_rope(instance.base_rope, attended, pos, 32, true, stream)) &&
+       // o_fp8 reserves 4096 bytes; these 512 temporary scales expire at WO-A.
+       mirage_v41_attention_input_quant(reinterpret_cast<void*>(attended),
+           reinterpret_cast<void*>(o_fp8), 1, static_cast<std::uint32_t>(activation.attention_profile),
+           reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess &&
        mirage_v41_wo_a_fp8(reinterpret_cast<const void*>(attended),
                            reinterpret_cast<const void*>(operand(at.wo_a)),
                            reinterpret_cast<const void*>(operand(at.wo_a_scale)),
@@ -3682,7 +3687,14 @@ std::int32_t launch_resident(void* opaque,
                                 true, stream);
         }
       }
-      ok = ok && launch_bf16_grouped_gemv(
+      // Each rank owns tokens*16384 attended BF16 values and tokens*4096
+      // o_fp8 bytes. All inverse RoPE writes above finish before this Q/DQ;
+      // its tokens*512 scale bytes expire before quant_o_lora below.
+      ok = ok && mirage_v41_attention_input_quant(reinterpret_cast<void*>(attended[rank]),
+                     reinterpret_cast<void*>(o_fp8[rank]), tokens,
+                     static_cast<std::uint32_t>(instance->activation.attention_profile),
+                     reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess &&
+                 launch_bf16_grouped_gemv(
                      *instance, attended[rank], operand(16 + rank),
                      o_lora[rank], 4, 1024, 4096, tokens);
       if (ok && trace_attention &&
@@ -4331,6 +4343,7 @@ void* create_routed(const void* opaque, const PackageKernelDescriptor* package,
   if (reason != nullptr) *reason = nullptr;
   const auto* activation = static_cast<const ActivationInput*>(opaque);
   if (activation == nullptr || activation->expected_context == nullptr ||
+      !valid_attention_profile(activation->attention_profile) ||
       !activation->context_owner || !validate_package(package, reason) ||
       !current_sm121(activation->expected_context)) return nullptr;
   try {

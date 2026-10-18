@@ -295,7 +295,9 @@ class V41Model final : public JointModelPort {
               config_.sub_chunk_rows <= config_.super_chunk_rows,
           "prefill configuration differs from V4.1's");
     const Views views(*inputs.runtime, session_, rank_);
-    bind_layers(views);
+    check(inputs.activation != nullptr && native::valid_attention_profile(inputs.activation->attention_profile),
+          "prefill attention profile differs");
+    bind_layers(views, inputs.activation->attention_profile);
     embed_table_ = views.resident("resident.embed.weight.rank" + std::to_string(rank_), vocab_half * hidden * 2);
     token_map_.resize(vocab);
     const auto map_view = views.resident_view("resident.engram.token_map");
@@ -727,12 +729,13 @@ class V41Model final : public JointModelPort {
     return reinterpret_cast<std::byte*>(workspace_) + item.offset + row * item.row_bytes;
   }
 
-  void bind_layers(const Views& views) {
+  void bind_layers(const Views& views, native::V41AttentionProfile attention_profile) {
     const auto rope = views.resident_view("resident.rope.compressed");
     check(rope.bytes >= config_.max_positions * 32 * 2 * sizeof(float), "resident.rope.compressed is too short");
     for (std::uint32_t layer = 0; layer < layer_count; ++layer) {
       auto& a = attention_[layer];
       a = MirageV41PrefillAttentionV1{};
+      a.attention_profile = attention_profile;
       a.layer = static_cast<int>(layer);
       a.rank = static_cast<int>(rank_);  // S5: scores the full rows p with (p / 2048) % 2 == rank
       a.hc_attn_fn = static_cast<const float*>(views.layer(layer, "hc_attn_fn", 24 * 20480 * 4));

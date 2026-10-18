@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
+#include <cstdint>
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +23,12 @@ cudaError_t mirage_v41_act_quant(const void* x, void* fp8, void* scale_bytes, in
 // scale bytes as above.
 cudaError_t mirage_v41_act_quant_inplace(void* x, void* scale_bytes, int rows, int columns,
                                          cudaStream_t stream);
+
+// Profile-selected main attention Q/DQ before WO-A. September is a no-op;
+// 1017 writes attended BF16 [rows][16384] and temporary [rows][512] scale
+// bytes. Callers reuse o_fp8 [rows][4096], before quant_o_lora overwrites it.
+cudaError_t mirage_v41_attention_input_quant(void* attended, void* temporary_scale_bytes, int rows,
+                                             std::uint32_t profile, cudaStream_t stream);
 
 // The decode mHC projection at tokens == 1: mixes[24] =
 // cublasGemmEx(T, N, 24, 1, 20480, fn FP32 [24][20480], flat FP32 [20480],

@@ -28,6 +28,8 @@
 // owns the row at 24/28/32/36, which read them. No score crosses the link.
 #pragma once
 
+#include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -186,6 +188,8 @@ typedef struct MirageV41PrefillAttentionV1 {
   // layer back to "rows [0, accepted) applied". rows <= kMirageV41JournalMaxRows.
   void* journal;                       // device, 256-byte aligned
   unsigned long long journal_bytes;    // >= mirage_v41_prefill_journal_bytes(layer, rows)
+  mirage::backends::deepseek_v41_ffn::V41AttentionProfile attention_profile{
+      mirage::backends::deepseek_v41_ffn::V41AttentionProfile::september_v1};
 } MirageV41PrefillAttentionV1;
 
 // Workspace bytes of one span of <= max_rows rows at `layer` (O(1) in the

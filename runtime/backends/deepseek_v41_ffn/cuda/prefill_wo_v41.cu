@@ -18,6 +18,7 @@
 //             official widen→FP32 AR→narrow path: MIRAGE_V41_PREFILL_WO_B_FP32=1.
 #include "prefill_common_v41.cuh"
 #include "prefill_internal_v41.hpp"
+#include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 
 #include <cstdlib>
 
@@ -55,8 +56,15 @@ cudaError_t fp32_to_bf16(const float* in, void* out, long long count, cudaStream
 }
 
 cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) {
+  if (!mirage::backends::deepseek_v41_ffn::valid_attention_profile(a.attention_profile))
+    return cudaErrorInvalidValue;
   if (a.rows <= 0) return cudaSuccess;
-  cudaError_t status = cudaSuccess;
+  // o is mutable workspace (the expired Q allocation). Both chunk boundaries
+  // and each physical row preserve group-32 boundaries. Temporary scales need
+  // rows*512 bytes of o_fp8's rows*4096; act_o_lora overwrites them after WO-A.
+  cudaError_t status = mirage_v41_attention_input_quant(
+      a.o, a.o_fp8, a.rows, static_cast<std::uint32_t>(a.attention_profile), stream);
+  if (status != cudaSuccess) return status;
   const auto* o = static_cast<const __nv_bfloat16*>(a.o);
   const auto* wo_a = static_cast<const std::uint8_t*>(a.wo_a);
   const auto* wo_a_scale = static_cast<const std::uint8_t*>(a.wo_a_scale);

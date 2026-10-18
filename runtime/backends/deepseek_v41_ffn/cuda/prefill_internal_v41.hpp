@@ -176,7 +176,7 @@ cudaError_t sparse_attention(const MirageV41Prefill& k, const SparseArgs& a, cud
 // ---- WO-A / WO-B (prefill_wo_v41.cu) ----------------------------------------------
 struct WoArgs {
   int rows;
-  const void* o;          // bf16 [2][rows][16][512] chunk-major attention output (inverse RoPE applied)
+  void* o;               // writable bf16 [2][rows][16][512], inverse RoPE applied; 1017 Q/DQ in place
   const void* wo_a;       // fp8 e4m3 [4][1024][4096]
   const void* wo_a_scale; // ue8m0 [128][128] (32 x 32 blocks)
   const void* wo_b;       // fp8 [5120][4096]
@@ -190,6 +190,8 @@ struct WoArgs {
   void* out;              // bf16 [rows][5120]: reduced sum (default BF16 AR; see wo())
   MirageV41AllReduce all_reduce;
   void* collective;
+  mirage::backends::deepseek_v41_ffn::V41AttentionProfile attention_profile{
+      mirage::backends::deepseek_v41_ffn::V41AttentionProfile::september_v1};
 };
 cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
 
