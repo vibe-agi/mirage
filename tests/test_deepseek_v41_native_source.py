@@ -160,7 +160,8 @@ def test_registered_1017_config_admits_real_full_native_family():
     with pytest.raises(MirageError):_admit_native_family(_registered_native_config(),replace(inspection,tensor_records=inspection.tensor_records[:-1]))
 
 
-def test_native_replacement_uses_shared_pair_and_source_view_checks(native_bytes,tmp_path):
+@pytest.fixture
+def native_replacement_bytes(native_bytes,tmp_path):
     source,tokenizer,recipe=native_bytes
     # A real full-size attention pair is appended to this otherwise tiny shard.
     path=source/'model.safetensors';raw=path.read_bytes();size=struct.unpack('<Q',raw[:8])[0]
@@ -174,12 +175,19 @@ def test_native_replacement_uses_shared_pair_and_source_view_checks(native_bytes
     index['metadata']['total_size']=len(data);index['weight_map'].update({name:path.name for name in patch_header});index_path.write_text(json.dumps(index))
     patch=tmp_path/'patch.safetensors';encoded=json.dumps(patch_header).encode();patch.write_bytes(struct.pack('<Q',len(encoded))+encoded+patch_data)
     recipe=replace(recipe,overlay=mc.OverlayRecipe('tensor-replace','compatible/patch','a'*40,patch.name,hashlib.sha256(patch.read_bytes()).hexdigest()))
+    return source,tokenizer,recipe,patch
+
+
+def test_native_replacement_uses_shared_pair_and_source_view_checks(native_replacement_bytes):
+    source,tokenizer,recipe,patch=native_replacement_bytes
     lock=mc.create_composition_lock(recipe,source=source,tokenizer=tokenizer,patch=patch)
     assert len(lock.replacement.tensors)==2 and mc.parse_composition_lock(lock.to_dict())==lock
     doc=lock.to_dict();doc['replacement']['tensors']=doc['replacement']['tensors'][:1]
     doc['composition_sha256']=mc.digest({k:v for k,v in doc.items() if k!='composition_sha256'})
     with pytest.raises(MirageError,match='unpaired'):mc.parse_composition_lock(doc)
     # The valid patch may not target a differently shaped native source view.
+    path=source/'model.safetensors';raw=path.read_bytes();size=struct.unpack('<Q',raw[:8])[0]
+    header=json.loads(raw[8:8+size]);data=raw[8+size:]
     header['layers.0.attn.wo_b.weight']['shape']=[8192,5120]
     encoded=json.dumps(header).encode();path.write_bytes(struct.pack('<Q',len(encoded))+encoded+data)
     with pytest.raises(MirageError,match='incompatible with base view'):mc.create_composition_lock(recipe,source=source,tokenizer=tokenizer,patch=patch)
@@ -209,3 +217,51 @@ def test_native_lock_cli_and_header_name_closure(native_bytes,tmp_path):
     header=json.loads(raw[8:8+size]);header.pop(next(iter(header)))
     encoded=json.dumps(header).encode();path.write_bytes(struct.pack('<Q',len(encoded))+encoded+raw[8+size:])
     with pytest.raises(MirageError,match='name closure'):mc.create_composition_lock(recipe,source=source,tokenizer=tokenizer)
+
+
+def _add_native_forbidden_entry(source,name,entry_kind):
+    path=source/name
+    if entry_kind=='dangling_symlink':
+        path.symlink_to(source/'missing-excluded-target')
+        assert path.is_symlink() and not path.exists()
+    elif name=='headers':
+        path.mkdir()
+    else:
+        path.write_text('{}')
+
+
+@pytest.mark.parametrize('name',['hf_quant_config.json','headers'])
+@pytest.mark.parametrize('entry_kind',['ordinary','dangling_symlink'])
+def test_native_rejects_excluded_entry_added_during_family_admission(native_bytes,monkeypatch,name,entry_kind):
+    from mirage.adapters import deepseek_v41_native_source as native
+    source,tokenizer,recipe=native_bytes
+    lock=mc.create_composition_lock(recipe,source=source,tokenizer=tokenizer)
+    original=native._admit_native_family
+    def mutate(config,inspection):
+        contract=original(config,inspection)
+        _add_native_forbidden_entry(source,name,entry_kind)
+        return contract
+    monkeypatch.setattr(native,'_admit_native_family',mutate)
+    with pytest.raises(MirageError,match='native source must not contain '+name):
+        native.load_locked_native_source(source,source_lock=lock.source)
+
+
+@pytest.mark.parametrize('name',['hf_quant_config.json','headers'])
+@pytest.mark.parametrize('entry_kind',['ordinary','dangling_symlink'])
+def test_native_rejects_excluded_entry_added_during_replacement_processing(native_replacement_bytes,monkeypatch,name,entry_kind):
+    source,tokenizer,recipe,patch=native_replacement_bytes
+    original=mc._validate_replacement
+    def mutate(tensors,extent):
+        original(tensors,extent)
+        _add_native_forbidden_entry(source,name,entry_kind)
+    monkeypatch.setattr(mc,'_validate_replacement',mutate)
+    with pytest.raises(MirageError,match='native source must not contain '+name):
+        mc.create_composition_lock(recipe,source=source,tokenizer=tokenizer,patch=patch)
+
+
+@pytest.mark.parametrize('name',['hf_quant_config.json','headers'])
+def test_native_rejects_existing_dangling_excluded_entry(native_bytes,name):
+    source,tokenizer,recipe=native_bytes
+    _add_native_forbidden_entry(source,name,'dangling_symlink')
+    with pytest.raises(MirageError,match='native source must not contain '+name):
+        mc.create_composition_lock(recipe,source=source,tokenizer=tokenizer)

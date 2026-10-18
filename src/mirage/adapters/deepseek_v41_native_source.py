@@ -40,9 +40,16 @@ def _admit_native_family(config, inspection):
     return inspect_deepseek_v41(config,inspection)
 
 
+def _check_native_exclusions(root: Path) -> None:
+    """Recheck entries excluded from native sources, including dangling links."""
+    for name in ('hf_quant_config.json','headers'):
+        path=root/name
+        _require(not path.exists() and not path.is_symlink(),
+                 f'native source must not contain {name}')
+
+
 def _scan_native_source(root, *, model_id, revision):
-    _require(not (root/'hf_quant_config.json').exists() and not (root/'hf_quant_config.json').is_symlink(),
-             'native source must not contain hf_quant_config.json')
+    _check_native_exclusions(root)
     inspection,audit,config=scan_source_metadata(root,model_id=model_id,revision=revision,native=True)
     audit=SourceAudit(**asdict(audit))
     _require(audit.declared_bytes==audit.observed_bytes,'native index total differs')
@@ -73,6 +80,7 @@ def load_locked_native_source(source: Path, *, source_lock: NativeSourceLock) ->
     for name,value in dict(source_lock=source_lock,root=root,inspection=inspection,contract=contract,
             audit=audit,files=files,identities=before,receipt=receipt,provenance=provenance).items():
         object.__setattr__(verified,name,value)
+    _check_native_exclusions(root)
     return verified
 
 

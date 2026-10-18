@@ -399,6 +399,9 @@ def create_composition_lock(recipe: CompositionRecipe, *, source: Path, tokenize
     _check_files(source,metadata_before)
     _check_files(source,source_before)
     _require(tokenizer_identity==file_identity(tokenizer),'tokenizer changed during lock creation')
+    if profile.source_format == 'mxfp4':
+        from .adapters.deepseek_v41_native_source import _check_native_exclusions
+        _check_native_exclusions(source)
     return CompositionLock(recipe,lock,replacement)
 
 
