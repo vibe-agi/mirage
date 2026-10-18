@@ -33,11 +33,13 @@ Restarts are fine during this; the service is down from step 1 to step 6.
    `python3 -m runtime.experiments.deepseek_v41.nvfp4.deploy stop --state-dir <current state> --reason ...`.
    Never build while serving.
 2. **Build.** `git archive` the commit to `$B/latest-<tag>.tar` and extract it to `$B/latest-<tag>-source` on both
-   hosts. Then, on each host, run `python3 build_tree.py <rank> <full commit> latest-<prior tag>`.
+   hosts, verifying that the archive SHA-256 matches. Then, on each host, run
+   `python3 $B/latest-<tag>-source/runtime/experiments/deepseek_v41/nvfp4/ops/build_tree.py <rank> <full commit> latest-<prior tag>`.
+   Run it from the complete source tree so its sibling `build_checks.py` is available.
    - The script copies the prior build tree, rebuilds native and frontend in the pinned build container, and runs the
      CPU checks.
-   - New CMake targets need one rerun: make parses the old Makefile before regeneration. Use the regenerated tree as
-     the prior.
+   - An explicit CMake configure runs before the build so newly added targets are available on the first attempt.
+     A failed output tree may be the prior cache for a new revision; it is not a successful release receipt.
 3. **Pin the rebuilt test binaries** that the release inventory pins: `pin_receipt.py <tag> <rank>` on each host.
 4. **GPU gates.** Run each as `gpu_run.py <rank> <tag> <binary relative to native/> [ENV=VALUE ...]`:
    - `backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_ffn_test` (includes the colsplit decode gates);
