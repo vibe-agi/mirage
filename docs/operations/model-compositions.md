@@ -35,10 +35,72 @@ bytes; native acquisition/verification receipts state adopted-local authority,
 without scalar-calibration claims. Locks record reproducibility, not publisher
 authentication or executed-model quality.
 
-This phase provides source admission only. Native package production,
-authenticated execution, deployment commands and real two-Spark qualification
-remain pending later implementation. The remaining commands in this document
-apply to the existing NVFP4 workflow.
+## Native source-only packages and unbound stages
+
+The neutral `composition_stage` CLI supports the registered native 1017
+profile. Run `inputs` once, then `experts` for ranks 0 and 1, then `assemble`
+for ranks 0 and 1. Every output must be a new path. Atomic output publication
+requires Linux `renameat2(RENAME_NOREPLACE)`; unsupported hosts fail closed.
+These commands perform offline CPU verification and packaging.
+
+The following commands are operator templates; replace every `/path/to/...`
+and supply an independently reviewed original RoPE generation receipt digest:
+
+```sh
+python3 -m runtime.experiments.deepseek_v41.composition_stage inputs \
+  --source /path/to/complete-1017-base --composition-lock /path/to/new-1017-lock.json \
+  --tokenizer /path/to/tokenizer.json --output /path/to/new-native-inputs
+
+python3 -m runtime.experiments.deepseek_v41.composition_stage experts \
+  --source /path/to/complete-1017-base --composition-lock /path/to/new-1017-lock.json \
+  --inputs /path/to/new-native-inputs --rank 0 --output /path/to/new-native-expert-rank0
+python3 -m runtime.experiments.deepseek_v41.composition_stage experts \
+  --source /path/to/complete-1017-base --composition-lock /path/to/new-1017-lock.json \
+  --inputs /path/to/new-native-inputs --rank 1 --output /path/to/new-native-expert-rank1
+
+python3 -m runtime.experiments.deepseek_v41.composition_stage assemble \
+  --source /path/to/complete-1017-base --composition-lock /path/to/new-1017-lock.json \
+  --inputs /path/to/new-native-inputs --rank 0 \
+  --expert-package /path/to/new-native-expert-rank0 \
+  --literal-evidence /path/to/original-literal-evidence --rope-literal /path/to/rope.bin \
+  --rope-receipt-sha256 "$reviewed_original_rope_receipt_sha256" \
+  --output /path/to/new-native-rank0
+python3 -m runtime.experiments.deepseek_v41.composition_stage assemble \
+  --source /path/to/complete-1017-base --composition-lock /path/to/new-1017-lock.json \
+  --inputs /path/to/new-native-inputs --rank 1 \
+  --expert-package /path/to/new-native-expert-rank1 \
+  --literal-evidence /path/to/original-literal-evidence --rope-literal /path/to/rope.bin \
+  --rope-receipt-sha256 "$reviewed_original_rope_receipt_sha256" \
+  --output /path/to/new-native-rank1
+```
+
+All three commands consume only the base/source/profile of either a base-only
+or patched lock. They never open or apply the patch. For identical source and
+input paths, both locks produce identical base artifacts; the artifacts bind
+the source-lock and architecture profile, without a composition or overlay
+digest. The public module also exports `plan_composition_inputs`,
+`build_composition_experts`, and `assemble_composition_stage` directly from
+their implementation modules. Existing NVFP4 entry points remain NVFP4-only.
+
+`--rope-receipt-sha256` is mandatory and pins the raw bytes of the retained
+original generation receipt. Obtain the reviewed digest independently of the
+mutable receipt being consumed. Assembly verifies existing RoPE bytes and
+deterministic Engram tokenizer/hash lookup, primes, offsets and multipliers
+against their original receipts and the authenticated 1017 semantic inputs.
+It preserves the original receipt bytes and generator claims and records
+`mode=verified-existing-literal-bytes`, `generator_executed=false` in the new
+literal provenance. Actual Engram embedding weight and scale tables must come
+from the authenticated 1017 source.
+
+Native inputs have kind `deepseek-v41-native-stage-inputs`; complete expert
+packages have identity kind `deepseek-v41-native-rank-package`. The assembled
+rank stage has kind `deepseek-v41-native-stage`, state `incomplete-unbound`,
+and `model_executed=false`. External expert packs and rank-0 Engram shards
+have empty ordinary-file placeholders with authenticated mount descriptors.
+These outputs are not bound or executable. Binding, overlays, runtime
+admission, deployment and real two-Spark qualification remain later work;
+this phase makes no new model performance or quality claim. The remaining
+commands in this document apply to the existing NVFP4 workflow.
 
 ## NVFP4 compositions
 

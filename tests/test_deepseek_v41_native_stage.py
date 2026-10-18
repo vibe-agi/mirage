@@ -1173,3 +1173,204 @@ def test_native_tp_halves_reconstruct_source_and_patch_is_ignored(native_private
     assert tree(patched) == tree(outputs[0])
     assert not any(key in json.dumps(stage._json(patched / 'stage-provenance.json', 'provenance'))
         for key in ('composition_sha256', 'overlay_sha256', 'replacement_sha256'))
+
+
+def _native_cli_args(tmp_path, command, rank=0):
+    args = [command, '--source', str(tmp_path / 'source'),
+            '--composition-lock', str(tmp_path / 'lock.json'),
+            '--output', str(tmp_path / 'out')]
+    if command == 'inputs':
+        return args + ['--tokenizer', str(tmp_path / 'tokenizer.json')]
+    args += ['--inputs', str(tmp_path / 'inputs'), '--rank', str(rank)]
+    if command == 'assemble':
+        args += ['--expert-package', str(tmp_path / 'experts'),
+                 '--literal-evidence', str(tmp_path / 'literals'),
+                 '--rope-literal', str(tmp_path / 'rope'),
+                 '--rope-receipt-sha256', 'a' * 64]
+    return args
+
+
+def test_native_cli_reexports_original_functions_and_signatures():
+    import inspect
+    from runtime.experiments.deepseek_v41 import composition_stage as cli
+    from runtime.experiments.deepseek_v41.nvfp4 import build_package
+    expected = (
+        ('plan_composition_inputs', stage.plan_composition_inputs,
+         ('source', 'composition', 'tokenizer', 'output')),
+        ('build_composition_experts', build_package.build_composition_experts,
+         ('source', 'inputs', 'composition', 'rank', 'output')),
+        ('assemble_composition_stage', stage.assemble_composition_stage,
+         ('source', 'inputs', 'composition', 'rank', 'expert_package',
+          'literal_evidence', 'rope_literal', 'rope_receipt_sha256', 'output')),
+    )
+    for name, implementation, names in expected:
+        exported = getattr(cli, name)
+        assert exported is implementation
+        parameters = inspect.signature(exported).parameters
+        assert tuple(parameters) == names
+        assert parameters['source'].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert all(parameters[name].kind is inspect.Parameter.KEYWORD_ONLY for name in names[1:])
+        assert all(parameter.default is inspect.Parameter.empty for parameter in parameters.values())
+    signature = inspect.signature(cli.main)
+    assert tuple(signature.parameters) == ('argv',)
+    assert signature.parameters['argv'].default is None
+    assert signature.parameters['argv'].annotation == 'list[str] | None'
+    assert signature.return_annotation == 'int'
+
+
+@pytest.mark.parametrize('command,rank', [('inputs', 0), ('experts', 0), ('experts', 1),
+                                          ('assemble', 0), ('assemble', 1)])
+@pytest.mark.parametrize('patched', (False, True))
+def test_native_cli_routes_exact_paths_rank_and_lock(
+        native_inputs_context, tmp_path, monkeypatch, capsys, command, rank, patched):
+    from runtime.experiments.deepseek_v41 import composition_stage as cli
+    composition = native_inputs_context.composition
+    if patched:
+        recipe = mc.load_composition_recipe(Path(__file__).resolve().parents[1] /
+            'configs/models/deepseek-v41-1017-native-drowzeys.json')
+        composition = replace(composition, recipe=recipe,
+            replacement=mc.ReplacementLock(mc.FileLock(recipe.overlay.filename,
+                41988096, recipe.overlay.sha256), 'b' * 64, (
+                    mc.ReplacementTensor('layers.10.attn.wo_b.scale', 'F8_E8M0',
+                                         (160, 256), 4096, 40960),
+                    mc.ReplacementTensor('layers.10.attn.wo_b.weight', 'F8_E4M3',
+                                         (5120, 8192), 45056, 41943040))))
+        assert not (tmp_path / recipe.overlay.filename).exists()
+    mc.write_composition_lock(tmp_path / 'lock.json', composition)
+    expected = dict(composition=composition, output=tmp_path / 'out')
+    if command == 'inputs':
+        expected['tokenizer'] = tmp_path / 'tokenizer.json'
+    else:
+        expected.update(inputs=tmp_path / 'inputs', rank=rank)
+    if command == 'assemble':
+        expected.update(expert_package=tmp_path / 'experts',
+            literal_evidence=tmp_path / 'literals', rope_literal=tmp_path / 'rope',
+            rope_receipt_sha256='a' * 64)
+    calls = []
+    def selected(source, **kwargs):
+        assert source == tmp_path / 'source'
+        assert isinstance(source, Path)
+        assert kwargs == expected
+        assert all(isinstance(value, Path) for key, value in kwargs.items()
+                   if key not in ('composition', 'rank', 'rope_receipt_sha256'))
+        calls.append(command)
+        return {'z': rank, 'a': command}
+    def forbidden(*args, **kwargs):
+        pytest.fail('unselected producer or artifact I/O')
+    functions = {'inputs': 'plan_composition_inputs', 'experts': 'build_composition_experts',
+                 'assemble': 'assemble_composition_stage'}
+    for name in functions.values():
+        monkeypatch.setattr(cli, name, forbidden)
+    monkeypatch.setattr(cli, functions[command], selected)
+    original_read = Path.read_bytes
+    def read_only_lock(path):
+        assert path == tmp_path / 'lock.json', f'unexpected artifact read: {path}'
+        return original_read(path)
+    monkeypatch.setattr(Path, 'read_bytes', read_only_lock)
+    # Permit the lock loader's one ordinary file open only.
+    original_open = __import__('io').open
+    def open_only_lock(path, *args, **kwargs):
+        assert path == tmp_path / 'lock.json', f'unexpected artifact open: {path}'
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', open_only_lock)
+    assert cli.main(_native_cli_args(tmp_path, command, rank)) == 0
+    assert calls == [command]
+    assert capsys.readouterr().out == json.dumps({'a': command, 'z': rank}, sort_keys=True, indent=2) + '\n'
+    assert not (tmp_path / 'out').exists()
+
+
+@pytest.mark.parametrize('command,missing', [
+    ('inputs', '--source'), ('inputs', '--composition-lock'), ('inputs', '--output'),
+    ('inputs', '--tokenizer'), ('experts', '--inputs'), ('experts', '--rank'),
+    ('assemble', '--inputs'), ('assemble', '--rank'), ('assemble', '--expert-package'),
+    ('assemble', '--literal-evidence'), ('assemble', '--rope-literal'),
+    ('assemble', '--rope-receipt-sha256')])
+def test_native_cli_requires_fields_before_io(tmp_path, monkeypatch, command, missing):
+    from runtime.experiments.deepseek_v41 import composition_stage as cli
+    def forbidden(*args, **kwargs):
+        pytest.fail('invalid arguments reached I/O')
+    monkeypatch.setattr(cli, 'load_composition_lock', forbidden)
+    monkeypatch.setattr(Path, 'open', forbidden)
+    args = _native_cli_args(tmp_path, command)
+    index = args.index(missing)
+    del args[index:index + 2]
+    with pytest.raises(SystemExit) as caught:
+        cli.main(args)
+    assert caught.value.code == 2
+    assert not (tmp_path / 'out').exists()
+
+
+@pytest.mark.parametrize('command', ('experts', 'assemble'))
+@pytest.mark.parametrize('rank', ('-1', '2', 'invalid'))
+def test_native_cli_rejects_rank_before_io(tmp_path, monkeypatch, command, rank):
+    from runtime.experiments.deepseek_v41 import composition_stage as cli
+    def forbidden(*args, **kwargs):
+        pytest.fail('invalid rank reached I/O')
+    monkeypatch.setattr(cli, 'load_composition_lock', forbidden)
+    monkeypatch.setattr(Path, 'open', forbidden)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(_native_cli_args(tmp_path, command, rank))
+    assert caught.value.code == 2
+    assert not (tmp_path / 'out').exists()
+
+
+@pytest.mark.parametrize('option', ('--patch', '--overlay', '--layout', '--positions',
+                                    '--resident-states', '--allow-publication', '--rope-receipt'))
+def test_native_cli_rejects_extra_options_before_io(tmp_path, monkeypatch, option):
+    from runtime.experiments.deepseek_v41 import composition_stage as cli
+    def forbidden(*args, **kwargs):
+        pytest.fail('unknown option reached I/O')
+    monkeypatch.setattr(cli, 'load_composition_lock', forbidden)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(_native_cli_args(tmp_path, 'assemble') + [option, 'unused'])
+    assert caught.value.code == 2
+    assert not (tmp_path / 'out').exists()
+
+
+@pytest.mark.parametrize('command', ('bind', 'check-pair', 'plan'))
+def test_native_cli_rejects_other_commands(tmp_path, monkeypatch, command):
+    from runtime.experiments.deepseek_v41 import composition_stage as cli
+    def forbidden(*args, **kwargs):
+        pytest.fail('unknown command reached I/O')
+    monkeypatch.setattr(cli, 'load_composition_lock', forbidden)
+    with pytest.raises(SystemExit) as caught:
+        cli.main([command])
+    assert caught.value.code == 2
+
+
+@pytest.mark.parametrize('failure', (MirageError('invalid native input'), OSError('unreadable input')))
+@pytest.mark.parametrize('where', ('lock', 'producer'))
+def test_native_cli_reports_input_errors(tmp_path, monkeypatch, capsys, failure, where):
+    from runtime.experiments.deepseek_v41 import composition_stage as cli
+    def fail(*args, **kwargs):
+        raise failure
+    monkeypatch.setattr(cli, 'load_composition_lock', fail if where == 'lock' else lambda path: object())
+    monkeypatch.setattr(cli, 'plan_composition_inputs', fail)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(_native_cli_args(tmp_path, 'inputs'))
+    assert caught.value.code == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert str(failure) in captured.err
+    assert 'Traceback' not in captured.err
+
+
+def test_native_cli_import_has_no_artifact_or_execution_side_effects():
+    import subprocess
+    code = '''
+from pathlib import Path
+import sys
+def forbidden(*args, **kwargs):
+    raise AssertionError('import performed artifact I/O or execution')
+for name in ('open', 'read_bytes', 'read_text', 'write_bytes', 'write_text', 'mkdir', 'iterdir', 'glob', 'rglob'):
+    setattr(Path, name, forbidden)
+def audit(event, args):
+    if event in ('socket.__new__', 'subprocess.Popen', 'os.system', 'os.posix_spawn'):
+        forbidden()
+sys.addaudithook(audit)
+import runtime.experiments.deepseek_v41.composition_stage
+assert 'torch' not in sys.modules
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert not result.stdout
