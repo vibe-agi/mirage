@@ -80,10 +80,12 @@ assert any(row[1][0].endswith("/mirage_session_backend_service_test") for row in
 
 ## Task 4: Exercise the complete HTTP service on the latest candidate
 
-**Files/artifacts:** snapshot `ops/make_operator.py`, generated operator/helper, current release/manifest receipts, HTTP qualification JSON and request logs.
+**Files/artifacts:** `runtime/experiments/deepseek_v41/dual_node/test_agent_roundtrip.py`, `tests/test_deepseek_v41_agent_roundtrip.py`, snapshot `ops/make_operator.py`, generated operator/helper, current release/manifest receipts, HTTP qualification JSON and request logs.
 
 **Interfaces:** Produce an immutable operator/release/configuration set for Task 5. The API token remains at the existing protected host path and is read only into request-client memory.
 
+- [ ] Make the existing real tool/response/SSE gate usable against an authenticated endpoint: preserve `run(base_url)` compatibility, add keyword-only `api_token=None` and optional CLI `--api-token-file`, and send the token only in the API request header. Do not print/store the supplied token or use it in a URL/argv. Reject redirects instead of forwarding credentials to another endpoint. Keep the arithmetic-only tool handler and capacity/tool-result/READY assertions.
+- [ ] Add local HTTP-server regression tests before that harness change. Cover authenticated and unauthenticated compatibility, CLI token-file reading and empty-file rejection, incomplete/duplicate/out-of-order SSE terminal events, stream errors, and credential-safe redirect rejection. A valid stream must contain exactly one message_start, message_delta with stop_reason=end_turn, and terminal message_stop, in order. These CPU tests qualify the client harness only; real model gates below remain mandatory.
 - [ ] Generate the candidate operator from the qualified tag and preserve the historical template. For isolated HTTP qualification, make a separate operator copy on both hosts with its own `SCRIPT` filename and `server_addr=0.0.0.0:18972`; assert each expected replacement occurs once. Record both hashes. Keep canonical final operator at 18971.
 - [ ] Follow existing owner preparation and start flow; do not bypass admission checks or alter unknown mismatched pins. The candidate may use the repository's diagnostic release mechanism, but its actual test coverage and remaining qualification scope must be stated honestly.
 - [ ] Verify `/healthz`, target identity, capacity, scheduling, and both owner states. From the controller, exercise authenticated OpenAI and Anthropic requests, streaming completion, an actual emitted tool call followed by a tool result and final response, seeded sampling, two concurrent requests, and automatic prefix reuse on a multi-turn history.
