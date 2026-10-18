@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+from build_checks import native_checks, rust_checks
+
 base = Path('/home/null/mirage-nvfp4-20261008')
 rank, commit = int(sys.argv[1]), sys.argv[2]
 tag = 'latest-' + commit[:12]
@@ -54,37 +56,15 @@ for language in ('native', 'rust'):
             if target == '/workspace/src': argv[i+1] = f'{source}:{target}:ro'
             if target == '/workspace/output': argv[i+1] = f'{out}:{target}:rw'
             if target == '/inputs/config.toml': argv[i+1] = f'{original}/vendor-config.toml:{target}:ro'
-    if language == 'native':
-        checks = [
-            ['native-build', ['cmake', '--build', '/workspace/output/native', '--parallel', '2', '--target',
-                              'mirage_deepseek_v41_serve', 'mirage_deepseek_v41_nvfp4_ffn_test', 'mirage_deepseek_v41_fp8_gemv_test', 'mirage_tp2_serving_test',
-                              'mirage_deepseek_v41_session_state_test', 'mirage_deepseek_v41_target_manifest_test',
-                              'mirage_session_backend_service_test',
-                              'mirage_deepseek_v41_nvfp4_colsplit_prefill_test', 'mirage_deepseek_v41_prefill_ffn_test',
-                              'mirage_deepseek_v41_prefill_colsplit_waves_test', 'mirage_deepseek_v41_prefill_driver_test',
-                              'mirage_deepseek_v41_joint_decode_driver_test', 'mirage_deepseek_v41_prefill_plan_test'], 2400],
-            ['checkpoint-tests', ['/workspace/output/native/modules/tp2_serving/mirage_tp2_serving_test'], 90],
-            ['session-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_session_state_test'], 90],
-            ['target-manifest-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_target_manifest_test'], 90],
-            ['colsplit-waves-tests', ['/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_prefill_colsplit_waves_test'], 300],
-            ['prefill-driver-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_prefill_driver_test'], 300],
-            ['joint-driver-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_joint_decode_driver_test'], 300],
-            ['prefill-plan-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_prefill_plan_test'], 300],
-        ]
-    else:
-        common = ['--locked', '--offline', '--manifest-path',
-                  '/workspace/src/runtime/services/deepseek_v41_agent/Cargo.toml',
-                  '--jobs', '4', '--config', '/inputs/config.toml']
-        checks = [
-            ['frontend-lib-tests', ['/opt/rust/bin/cargo', 'test', *common, '--lib'], 300],
-            ['frontend-bin-tests', ['/opt/rust/bin/cargo', 'test', *common, '--bin', 'mirage-model-server'], 300],
-            ['frontend-build', ['/opt/rust/bin/cargo', 'build', *common, '--release', '--bin', 'mirage-model-server'], 600],
-        ]
+    checks = native_checks() if language == 'native' else rust_checks()
     argv[-1] = json.dumps(checks)
     commands.append(argv)
     print(json.dumps({'phase': language, 'rank': rank, 'source_commit': commit}), flush=True)
     with (out/(language+'-driver.stdout')).open('wb') as stdout, (out/(language+'-driver.stderr')).open('wb') as stderr:
-        result = subprocess.run(argv, stdout=stdout, stderr=stderr, timeout=1600)
+        # The runner executes checks sequentially; allow every inner timeout
+        # plus bounded container startup and receipt-writing overhead.
+        phase_timeout = sum(timeout for _, _, timeout in checks) + 120
+        result = subprocess.run(argv, stdout=stdout, stderr=stderr, timeout=phase_timeout)
     for name, _, _ in checks:
         if (out/(name+'.json')).exists():
             phases.append({'name': name, **json.loads((out/(name+'.json')).read_text())})
