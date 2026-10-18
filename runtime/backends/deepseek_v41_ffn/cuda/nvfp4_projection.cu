@@ -831,7 +831,7 @@ cudaError_t nvfp4_colsplit_span_up_mx(const __nv_bfloat16* hidden,int hidden_str
  const int* expert_ids,int topk,void* workspace,size_t bytes,cudaStream_t stream,
  void* const* staging_rows){
  if(!hidden||!route_weights||!batches||!expert_ids||!workspace||!staging_rows||
-    tokens<1||tokens>8||topk<1||topk>6)
+    tokens<1||tokens>8||topk!=6)
   return cudaErrorInvalidValue;
  SpanMx b{};
  b.rank=batches[0].rank;

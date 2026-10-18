@@ -3102,26 +3102,20 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
   }
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   if (f->backend == V41ExpertBackend::nvfp4_v1 && f->rows > 0) {
-    // Projection failures are carried as NaNs on device. Large-M prefill keeps
-    // the per-layer host sync. Small spans (verify / w<=kSpanRows) skip it by
-    // default: 40 layers × cudaStreamSynchronize was material in the combine
-    // bucket (~17 ms). Same env as decode: MIRAGE_V41_NVFP4_SYNC_FINITE=1
-    // restores the synchronous check. Bit-exact gates still catch NaNs.
-    const char* sync = std::getenv("MIRAGE_V41_NVFP4_SYNC_FINITE");
-    const bool force_sync = sync != nullptr && sync[0] == '1' && sync[1] == '\0';
-    if (f->rows > kSpanRows || force_sync) {
-      auto* flag = f->ptr<int>(f->at.status);
-      cudaError_t status = cudaMemsetAsync(flag, 0, sizeof(int), stream);
-      if (status == cudaSuccess)
-        status = mirage::backends::deepseek_v41_ffn::nvfp4_check_finite(
-            f->ptr<float>(f->at.y), f->rows * kHidden, flag, stream);
-      int invalid = 0;
-      if (status == cudaSuccess)
-        status = cudaMemcpyAsync(&invalid, flag, sizeof(int), cudaMemcpyDeviceToHost, stream);
-      if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
-      if (status != cudaSuccess) return status;
-      if (invalid) return cudaErrorInvalidValue;
-    }
+    // Projection failures are carried as NaNs on device. Every nonempty
+    // NVFP4 prefill must reject them before publishing the partial; unlike
+    // decode, this context has no deferred sticky finite check.
+    auto* flag = f->ptr<int>(f->at.status);
+    cudaError_t status = cudaMemsetAsync(flag, 0, sizeof(int), stream);
+    if (status == cudaSuccess)
+      status = mirage::backends::deepseek_v41_ffn::nvfp4_check_finite(
+          f->ptr<float>(f->at.y), f->rows * kHidden, flag, stream);
+    int invalid = 0;
+    if (status == cudaSuccess)
+      status = cudaMemcpyAsync(&invalid, flag, sizeof(int), cudaMemcpyDeviceToHost, stream);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
+    if (status != cudaSuccess) return status;
+    if (invalid) return cudaErrorInvalidValue;
   }
   if (f->colsplit && f->rows > 0) {
     // fl(y_A + y_B) on this half (the EP2 all-reduce's sum), then both halves

@@ -306,6 +306,8 @@ struct ColsplitRun {
   int skip;  // an Expert this rank skips (block null), or -1
   Peer* peer;
   Output out;
+  const Inputs* recovery{};
+  Output recovered;
 
   void operator()() {
     cudaStream_t stream{};
@@ -320,47 +322,59 @@ struct ColsplitRun {
     expect(mirage_v41_prefill_ffn_owned(ffn) == MIRAGE_V41_PREFILL_MAX_OWNED &&
                mirage_v41_prefill_ffn_colsplit(ffn) == 1,
            "colsplit context identity");
-    const MirageV41RowInterval interval{0, config.rows};
-    std::vector<std::uint32_t> counts(MIRAGE_V41_PREFILL_MAX_OWNED);
-    const auto* ids = reinterpret_cast<const std::int32_t*>(inputs->ids.data);
-    const auto* weights = reinterpret_cast<const float*>(inputs->weights.data);
-    if (poll) {
-      check(mirage_v41_prefill_ffn_route_with_async(ffn, &shared->view, inputs->x.data, &interval, 1, ids, weights,
-                                                    stream),
-            "colsplit route_async");
-      std::vector<std::int32_t> polled(static_cast<std::size_t>(config.rows) * kTopK);
-      for (int ready = 0; ready == 0;)
-        check(mirage_v41_prefill_ffn_route_poll(ffn, counts.data(), polled.data(), &ready), "colsplit route_poll");
-    } else {
-      check(mirage_v41_prefill_ffn_route_with(ffn, &shared->view, inputs->x.data, &interval, 1, ids, weights,
-                                              counts.data(), stream),
-            "colsplit route");
-    }
-    std::vector<int> routed;
-    for (const int id : blocks->ids)
-      if (counts[static_cast<std::size_t>(id)] != 0) routed.push_back(id);
-    if (descending) std::reverse(routed.begin(), routed.end());
-    for (const int id : routed)
-      check(mirage_v41_prefill_ffn_expert(ffn, static_cast<std::uint32_t>(id),
-                                          id == skip ? nullptr : blocks->half_block(rank, id), stream),
-            "colsplit expert");
-    float* y{};
-    std::size_t count{};
-    out.partial = mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream);
-    out.gathers = peer->gathers;
-    if (out.partial == cudaSuccess) {
-      check(cudaStreamSynchronize(stream), "colsplit partial");
-      expect(count == static_cast<std::size_t>(config.rows) * kHidden, "colsplit y extent");
-      out.y.resize(count);
-      check(cudaMemcpy(out.y.data(), y, count * 4, cudaMemcpyDeviceToHost), "colsplit y");
-      // The layer's wave count, before finish() resets the layer.
-      MirageV41PrefillFfnDebug debug{};
-      check(mirage_v41_prefill_ffn_debug(ffn, &debug), "debug");
-      out.waves = debug.waves;
-      check(mirage_v41_prefill_ffn_finish(ffn, nullptr, branch.data, stream), "colsplit finish");
-      check(cudaStreamSynchronize(stream), "colsplit finish sync");
-      out.branch.resize(static_cast<std::size_t>(config.rows) * kHidden);
-      check(cudaMemcpy(out.branch.data(), branch.data, out.branch.size() * 2, cudaMemcpyDeviceToHost), "branch");
+    const auto run_layer = [&](const Inputs& layer_inputs, Output& result) {
+      const int gathers_before = peer->gathers;
+      const MirageV41RowInterval interval{0, config.rows};
+      std::vector<std::uint32_t> counts(MIRAGE_V41_PREFILL_MAX_OWNED);
+      const auto* ids = reinterpret_cast<const std::int32_t*>(layer_inputs.ids.data);
+      const auto* weights = reinterpret_cast<const float*>(layer_inputs.weights.data);
+      if (poll) {
+        check(mirage_v41_prefill_ffn_route_with_async(ffn, &shared->view, layer_inputs.x.data, &interval, 1, ids, weights,
+                                                      stream),
+              "colsplit route_async");
+        std::vector<std::int32_t> polled(static_cast<std::size_t>(config.rows) * kTopK);
+        for (int ready = 0; ready == 0;)
+          check(mirage_v41_prefill_ffn_route_poll(ffn, counts.data(), polled.data(), &ready), "colsplit route_poll");
+      } else {
+        check(mirage_v41_prefill_ffn_route_with(ffn, &shared->view, layer_inputs.x.data, &interval, 1, ids, weights,
+                                                counts.data(), stream),
+              "colsplit route");
+      }
+      std::vector<int> routed;
+      for (const int id : blocks->ids)
+        if (counts[static_cast<std::size_t>(id)] != 0) routed.push_back(id);
+      if (descending) std::reverse(routed.begin(), routed.end());
+      for (const int id : routed)
+        check(mirage_v41_prefill_ffn_expert(ffn, static_cast<std::uint32_t>(id),
+                                            id == skip ? nullptr : blocks->half_block(rank, id), stream),
+              "colsplit expert");
+      float* y{};
+      std::size_t count{};
+      result.partial = mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream);
+      result.gathers = peer->gathers - gathers_before;
+      if (result.partial == cudaSuccess) {
+        check(cudaStreamSynchronize(stream), "colsplit partial");
+        expect(count == static_cast<std::size_t>(config.rows) * kHidden, "colsplit y extent");
+        result.y.resize(count);
+        check(cudaMemcpy(result.y.data(), y, count * 4, cudaMemcpyDeviceToHost), "colsplit y");
+        // The layer's wave count, before finish() resets the layer.
+        MirageV41PrefillFfnDebug debug{};
+        check(mirage_v41_prefill_ffn_debug(ffn, &debug), "debug");
+        result.waves = debug.waves;
+        check(mirage_v41_prefill_ffn_finish(ffn, nullptr, branch.data, stream), "colsplit finish");
+        check(cudaStreamSynchronize(stream), "colsplit finish sync");
+        result.branch.resize(static_cast<std::size_t>(config.rows) * kHidden);
+        check(cudaMemcpy(result.branch.data(), branch.data, result.branch.size() * 2, cudaMemcpyDeviceToHost), "branch");
+      } else if (recovery != nullptr) {
+        expect(y == nullptr && count == 0, "failed partial leaves output descriptors unpublished");
+      }
+    };
+    run_layer(*inputs, out);
+    if (recovery != nullptr) {
+      if (out.partial != cudaSuccess)
+        expect(mirage_v41_prefill_ffn_finish(ffn, nullptr, branch.data, stream) == cudaErrorInvalidValue,
+               "failed small prefill cannot finish");
+      run_layer(*recovery, recovered);  // same context, workspace, stream and events
     }
     check(cudaDeviceSynchronize(), "colsplit drain");
     mirage_v41_prefill_ffn_destroy(ffn);
@@ -372,8 +386,8 @@ std::pair<Output, Output> run_colsplit(const Blocks& blocks, const Shared& share
                                        const Config& config, bool poll, int skip_rank, int skip_expert) {
   Exchange exchange;
   Peer peers[2]{{&exchange, 0}, {&exchange, 1}};
-  ColsplitRun runs[2]{{&blocks, &shared, &inputs, config, 0, false, poll, skip_rank == 0 ? skip_expert : -1, &peers[0], {}},
-                      {&blocks, &shared, &inputs, config, 1, true, poll, skip_rank == 1 ? skip_expert : -1, &peers[1], {}}};
+  ColsplitRun runs[2]{{&blocks, &shared, &inputs, config, 0, false, poll, skip_rank == 0 ? skip_expert : -1, &peers[0], {}, nullptr, {}},
+                      {&blocks, &shared, &inputs, config, 1, true, poll, skip_rank == 1 ? skip_expert : -1, &peers[1], {}, nullptr, {}}};
   std::thread rank1(std::ref(runs[1]));
   runs[0]();
   rank1.join();
@@ -522,6 +536,52 @@ void bad_case(const Blocks& blocks, const Shared& shared, const Config& config, 
          label(config, bad_weight ? "nonfinite weight rejected on both ranks" : "nonfinite input rejected on both ranks"));
 }
 
+
+// A numerical failure must fail partial() before publication and allow a new
+// finite layer in the same context/arena, including both span and wave paths.
+void bad_reuse_case(const Blocks& blocks, const Shared& shared, const Config& config,
+                    bool bad_weight, float bad) {
+  const auto routing = make_routing(blocks, config.rows, 99);
+  const Inputs finite(config.rows, routing, 1234), poisoned(config.rows, routing, 1234);
+  const int row = config.rows - 1;
+  if (bad_weight)
+    check(cudaMemcpy(poisoned.weights.data + static_cast<std::size_t>(row) * kTopK * 4,
+                     &bad, 4, cudaMemcpyHostToDevice), "poison small prefill weight");
+  else {
+    const auto value = __float2bfloat16_rn(bad);
+    check(cudaMemcpy(poisoned.x.data + static_cast<std::size_t>(row) * kHidden * 2,
+                     &value, 2, cudaMemcpyHostToDevice), "poison small prefill input");
+  }
+  const auto ref = reference(blocks, shared, finite, config);
+  expect(ref.ok, label(config, "finite recovery reference"));
+  Exchange exchange;
+  Peer peers[2]{{&exchange, 0}, {&exchange, 1}};
+  ColsplitRun runs[2]{
+      {&blocks, &shared, &poisoned, config, 0, false, false, -1, &peers[0], {}, &finite, {}},
+      {&blocks, &shared, &poisoned, config, 1, true, false, -1, &peers[1], {}, &finite, {}}};
+  std::thread rank1(std::ref(runs[1]));
+  runs[0]();
+  rank1.join();
+  const char* span = std::getenv("MIRAGE_V41_PREFILL_SPAN_M1");
+  const char* fused = std::getenv("MIRAGE_V41_PREFILL_SPAN_AG_FUSED");
+  const bool span8 = config.rows == 8 && config.ring == 16384 &&
+                    !(span && std::strcmp(span, "0") == 0) &&
+                    !(fused && std::strcmp(fused, "1") == 0);
+  const int phase_gathers = span8 ? 8 : 1;
+  for (const auto& run : runs) {
+    expect(run.out.partial == cudaErrorInvalidValue,
+           label(config, bad_weight ? "small nonfinite weight rejected" : "small nonfinite input rejected"));
+    expect(run.out.y.empty() && run.out.branch.empty(), label(config, "failed small prefill not published"));
+    expect(run.out.gathers == phase_gathers, label(config, "failed layer span/wave gather count"));
+    expect(run.recovered.partial == cudaSuccess, label(config, "finite layer after failed small prefill"));
+    expect(run.recovered.gathers == phase_gathers + 1, label(config, "reused layer span/wave gather count"));
+    if (run.recovered.partial != cudaSuccess || !ref.ok) continue;
+    expect(same_y(run.recovered.y, ref.y, config.rows, [](int) { return true; }),
+           label(config, "reused finite y matches clean EP2 reference"));
+    expect(run.recovered.branch == ref.branch, label(config, "reused finite finish matches clean reference"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -547,6 +607,10 @@ int main() {
   skip_case(blocks, shared, {513, 1024, 300}, ++seed);
   for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()})
     for (const bool weight : {false, true}) bad_case(blocks, shared, {17, 1024, 0}, weight, bad);
+  for (const Config config : {Config{1, 1024, 0}, Config{8, 1024, 0}, Config{8, 16384, 0}})
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()})
+      for (const bool weight : {false, true}) bad_reuse_case(blocks, shared, config, weight, bad);
   // A large ring retains the span: eight token gathers plus y. Honor explicit
   // span opt-out, and leave fused-AG probes to the exact output checks because
   // they intentionally use a different collective schedule.
@@ -562,7 +626,8 @@ int main() {
                  stage ? stage : "unset");
     return 1;
   }
-  std::printf("v41_nvfp4_colsplit_prefill_test: PASS (stage_w2=%s paired_quant=%s)\n",
-              stage ? stage : "unset", paired ? paired : "unset");
+  std::printf("v41_nvfp4_colsplit_prefill_test: PASS (stage_w2=%s paired_quant=%s sync_finite=%s)\n",
+              stage ? stage : "unset", paired ? paired : "unset",
+              std::getenv("MIRAGE_V41_NVFP4_SYNC_FINITE") ? std::getenv("MIRAGE_V41_NVFP4_SYNC_FINITE") : "unset");
   return 0;
 }

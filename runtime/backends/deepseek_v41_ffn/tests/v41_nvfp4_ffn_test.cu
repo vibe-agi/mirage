@@ -1966,6 +1966,67 @@ void test_colsplit_m1() {
     assert(ep_nonfinite == split_nonfinite);
     return expected;
   };
+
+  // MX up is a fixed top6 API. Exercise both ranks and multiple token counts
+  // against the established span-up staging bytes, then reject every other k
+  // without touching staging, scratch, hidden inputs or route weights.
+  {
+    set_inputs(random_x);
+    constexpr std::size_t span_bytes = 2 * node_ws;
+    DeviceBuffer sequential(span_bytes), mx(span_bytes);
+    std::array<nv::Nvfp4ColsplitBatchM1, 2> batches{};
+    std::array<int, 12> ids{};
+    std::array<void*, 2> seq_staging{}, mx_staging{};
+    for (unsigned rank = 0; rank < 2; ++rank) {
+      for (int t = 0; t < 2; ++t) {
+        batches[t].count = 6; batches[t].rank = rank; batches[t].split = 3;
+        for (int r = 0; r < 6; ++r) {
+          const int ordinal = (r + t) % 6;
+          batches[t].blocks[r] = half[rank][ordinal]->data;
+          batches[t].ordinals[r] = unsigned(ordinal);
+          ids[t * 6 + r] = ordinal;
+        }
+        seq_staging[t] = nv::nvfp4_colsplit_m1_staging(sequential.data, 6, unsigned(t));
+        mx_staging[t] = nv::nvfp4_colsplit_m1_staging(mx.data, 6, unsigned(t));
+      }
+      for (int tokens : {1, 2}) {
+        check(cudaMemset(sequential.data, 0x5a, span_bytes));
+        check(cudaMemset(mx.data, 0x5a, span_bytes));
+        check(nv::nvfp4_colsplit_span_up(x.as<__nv_bfloat16>(), int(hidden), weights.as<float>(), 6,
+            batches.data(), tokens, sequential.data, span_bytes, stream, seq_staging.data()));
+        check(nv::nvfp4_colsplit_span_up_mx(x.as<__nv_bfloat16>(), int(hidden), weights.as<float>(), 6,
+            batches.data(), tokens, ids.data(), 6, mx.data, span_bytes, stream, mx_staging.data()));
+        check(cudaStreamSynchronize(stream));
+        const auto staging_bytes = std::size_t(tokens) * nv::nvfp4_colsplit_m1_staging_stride();
+        std::vector<unsigned char> expected(staging_bytes), actual(staging_bytes);
+        check(cudaMemcpy(expected.data(), seq_staging[0], staging_bytes, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual.data(), mx_staging[0], staging_bytes, cudaMemcpyDeviceToHost));
+        assert(actual == expected);
+      }
+      for (int topk : {0, 1, 2, 3, 4, 5, 7}) {
+        for (auto& batch : batches) { batch.count = unsigned(topk); batch.split = unsigned(std::min(3, topk)); }
+        check(cudaMemset(mx.data, 0xa5, span_bytes));
+        std::vector<unsigned char> before(span_bytes), after(span_bytes);
+        check(cudaMemcpy(before.data(), mx.data, span_bytes, cudaMemcpyDeviceToHost));
+        const auto status = nv::nvfp4_colsplit_span_up_mx(x.as<__nv_bfloat16>(), int(hidden),
+            weights.as<float>(), 6, batches.data(), 2, ids.data(), topk, mx.data, span_bytes,
+            stream, mx_staging.data());
+        if (status != cudaErrorInvalidValue)
+          std::fprintf(stderr, "MX up must reject topk=%d rank=%u before enqueue, actual=%d\n", topk, rank, int(status));
+        assert(status == cudaErrorInvalidValue);
+        check(cudaStreamSynchronize(stream));
+        check(cudaMemcpy(after.data(), mx.data, span_bytes, cudaMemcpyDeviceToHost));
+        assert(after == before);
+      }
+    }
+    std::vector<__nv_bfloat16> unchanged_x(host_x.size());
+    std::array<float, 12> unchanged_weights{};
+    check(cudaMemcpy(unchanged_x.data(), x.data, host_x.size() * 2, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(unchanged_weights.data(), weights.data, sizeof(host_weights), cudaMemcpyDeviceToHost));
+    assert(std::memcmp(unchanged_x.data(), host_x.data(), host_x.size() * 2) == 0);
+    assert(std::memcmp(unchanged_weights.data(), host_weights.data(), sizeof(host_weights)) == 0);
+    std::printf("MX up top6 identity and rejected-shape scratch/state checks: PASS\n");
+  }
   for (const Input kind : {random_x, zero_x, subnormal_x, nan_x, inf_x, nan_weight}) {
     set_inputs(kind);
     for (unsigned split = 0; split <= 6; ++split)

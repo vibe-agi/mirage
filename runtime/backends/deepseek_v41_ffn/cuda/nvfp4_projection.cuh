@@ -90,7 +90,9 @@ cudaError_t nvfp4_colsplit_span_up(const __nv_bfloat16* hidden, int hidden_strid
  void* workspace, std::size_t bytes, cudaStream_t stream, void* const* staging_rows);
 // Expert-grouped multi-token phase-1: unique experts across tokens share one W
 // load (grouped_mma rows=m). expert_ids[t*topk + slot] matches batches[t] slot
-// order. No host sync; route_weights stay on device. Opt-in via SPAN_MX.
+// order. Fixed top6 only: topk and every batch.count must equal 6, matching
+// the rank-major staging stride. No host sync; route_weights stay on device.
+// Opt-in via SPAN_MX.
 cudaError_t nvfp4_colsplit_span_up_mx(const __nv_bfloat16* hidden, int hidden_stride,
  const float* route_weights, int weight_stride, const Nvfp4ColsplitBatchM1* batches, int tokens,
  const int* expert_ids, int topk, void* workspace, std::size_t bytes, cudaStream_t stream,
