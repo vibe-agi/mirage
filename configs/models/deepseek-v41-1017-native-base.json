@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "kind": "mirage.model-composition",
+  "architecture_profile": "deepseek-v41-flash-1017-mxfp4-sm121a-v1",
+  "served_model": "deepseek-v4.1-flash",
+  "base": {
+    "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170"
+  },
+  "overlay": null
+}

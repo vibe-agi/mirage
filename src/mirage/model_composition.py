@@ -13,6 +13,10 @@ from types import MappingProxyType
 from typing import Mapping
 
 from .errors import MirageError
+from .adapters.deepseek_v41_composition_profile import (
+    NATIVE_1017_PROFILE, NATIVE_MODEL_ID, NATIVE_REVISION,
+    resolve_v41_composition_profile,
+)
 
 ARCHITECTURE_PROFILE = 'deepseek-v41-flash-nvfp4-sm121a-v1'
 TOKENIZER_SHA256 = 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b'
@@ -81,15 +85,17 @@ class CompositionRecipe:
 def _recipe(value):
     _fields(value, 'schema_version kind architecture_profile served_model base overlay', 'recipe')
     _require(type(value['schema_version']) is int and value['schema_version'] == 1 and value['kind'] == 'mirage.model-composition', 'unsupported recipe schema')
-    _require(value['architecture_profile'] == ARCHITECTURE_PROFILE, 'unsupported architecture profile')
+    profile = resolve_v41_composition_profile(value['architecture_profile'])
     base = value['base']; _fields(base, 'model_id revision', 'base')
     identity = BaseIdentity(_name(base['model_id']), _hex(base['revision'], 40))
+    if profile.profile_id == NATIVE_1017_PROFILE:
+        _require((identity.model_id, identity.revision) == (NATIVE_MODEL_ID, NATIVE_REVISION), 'native 1017 identity differs')
     overlay = value['overlay']
     if overlay is not None:
         _fields(overlay, 'kind model_id revision filename sha256', 'overlay')
         _require(overlay['kind'] == 'tensor-replace', 'unsupported overlay kind')
         overlay = OverlayRecipe('tensor-replace', _name(overlay['model_id']), _hex(overlay['revision'],40), _name(overlay['filename'],file=True), _hex(overlay['sha256']))
-    return CompositionRecipe(ARCHITECTURE_PROFILE, _name(value['served_model']), identity, overlay)
+    return CompositionRecipe(profile.profile_id, _name(value['served_model']), identity, overlay)
 
 
 def load_composition_recipe(path: Path) -> CompositionRecipe:
@@ -150,6 +156,29 @@ class Nvfp4SourceLock:
 
 
 @dataclass(frozen=True)
+class NativeSourceLock:
+    model_id: str
+    revision: str
+    audit: SourceAudit
+    files: tuple[FileLock, ...]
+    config_sha256: str
+    tokenizer_sha256: str
+
+    def to_dict(self):
+        return dict(model_id=self.model_id,revision=self.revision,audit=self.audit.to_dict(),
+                    files=[f.to_dict() for f in self.files],config_sha256=self.config_sha256,
+                    tokenizer_sha256=self.tokenizer_sha256)
+
+    @property
+    def source_sha256(self):
+        return digest(self.to_dict())
+
+    @property
+    def normalized_layout_sha256(self):
+        return self.audit.source_layout_sha256
+
+
+@dataclass(frozen=True)
 class ReplacementTensor:
     name: str
     dtype: str
@@ -175,11 +204,11 @@ class ReplacementLock:
 @dataclass(frozen=True)
 class CompositionLock:
     recipe: CompositionRecipe
-    source: Nvfp4SourceLock
+    source: Nvfp4SourceLock | NativeSourceLock
     replacement: ReplacementLock | None
 
     def _payload(self):
-        return dict(schema_version=1,kind='mirage.model-composition-lock',recipe=self.recipe.to_dict(),source=self.source.to_dict(),replacement=None if self.replacement is None else self.replacement.to_dict())
+        return dict(schema_version=2 if type(self.source) is NativeSourceLock else 1,kind='mirage.model-composition-lock',recipe=self.recipe.to_dict(),source=self.source.to_dict(),replacement=None if self.replacement is None else self.replacement.to_dict())
 
     @property
     def composition_sha256(self):
@@ -195,8 +224,10 @@ def _file(value):
     return FileLock(_name(value['path'],file=True),value['bytes'],_hex(value['sha256']))
 
 
-def _source(value):
-    _fields(value,'model_id revision audit files config_sha256 quantization_metadata_sha256 tokenizer_sha256','source lock')
+def _source(value, profile_id=ARCHITECTURE_PROFILE):
+    native = resolve_v41_composition_profile(profile_id).source_format == 'mxfp4'
+    names = 'model_id revision audit files config_sha256 tokenizer_sha256'
+    _fields(value,names if native else names+' quantization_metadata_sha256','source lock')
     a = value['audit']; _fields(a,' '.join(f.name for f in fields(SourceAudit)),'source audit')
     _name(a['model_id']); _hex(a['revision'],40)
     for key in ('original_index_sha256','normalized_index_sha256','source_layout_sha256','inspection_inventory_sha256'):_hex(a[key])
@@ -207,9 +238,15 @@ def _source(value):
     _require(type(value['files']) is list,'invalid files array')
     files = tuple(_file(f) for f in value['files'])
     names = [f.path for f in files]
-    _require(names == sorted(set(names)) and set(names) == set(a['shard_headers_sha256']) | {'config.json','hf_quant_config.json','model.safetensors.index.json'},'source file closure differs')
+    _require(names == sorted(set(names)) and set(names) == set(a['shard_headers_sha256']) | set(resolve_v41_composition_profile(profile_id).metadata_filenames),'source file closure differs')
     _require(value['model_id'] == a['model_id'] and value['revision'] == a['revision'],'source audit identity differs')
     _require(value['tokenizer_sha256'] == TOKENIZER_SHA256,'unsupported tokenizer')
+    if native:
+        _require((a['model_id'],a['revision']) == (NATIVE_MODEL_ID,NATIVE_REVISION),'native 1017 identity differs')
+        _require(a['declared_bytes'] == a['observed_bytes'],'native index total differs')
+        from .adapters.deepseek_v41_composition_profile import NATIVE_CONFIG_SHA256
+        _require(value['config_sha256'] == NATIVE_CONFIG_SHA256,'native semantic config differs')
+        return NativeSourceLock(a['model_id'],a['revision'],SourceAudit(**a),files,_hex(value['config_sha256']),value['tokenizer_sha256'])
     return Nvfp4SourceLock(a['model_id'],a['revision'],SourceAudit(**a),files,_hex(value['config_sha256']),_hex(value['quantization_metadata_sha256']),value['tokenizer_sha256'])
 
 
@@ -238,10 +275,15 @@ def load_composition_lock(path: Path) -> CompositionLock:
 def parse_composition_lock(value: dict) -> CompositionLock:
     """Admit a portable lock already decoded by a duplicate-rejecting reader."""
     _fields(value,'schema_version kind recipe source replacement composition_sha256','composition lock')
-    _require(type(value['schema_version']) is int and value['schema_version']==1 and value['kind']=='mirage.model-composition-lock','unsupported lock schema')
+    _require(type(value['schema_version']) is int and value['schema_version'] in (1,2) and value['kind']=='mirage.model-composition-lock','unsupported lock schema')
+    recipe=_recipe(value['recipe'])
+    native=recipe.architecture_profile == NATIVE_1017_PROFILE
+    _require(value['schema_version'] == (2 if native else 1),'lock schema/profile differs')
+    # Validate the variant shape before looking into its source payload.
+    _fields(value['source'],'model_id revision audit files config_sha256 tokenizer_sha256'+('' if native else ' quantization_metadata_sha256'),'source lock')
     claimed=_hex(value['composition_sha256']); payload={k:v for k,v in value.items() if k!='composition_sha256'}
     _require(digest(payload)==claimed,'composition self-digest differs')
-    recipe=_recipe(value['recipe']); source=_source(value['source']); r=value['replacement']
+    source=_source(value['source'],recipe.architecture_profile); r=value['replacement']
     _require((source.model_id,source.revision)==(recipe.base.model_id,recipe.base.revision),'recipe/source disagreement')
     if r is not None:
         _fields(r,'file header_sha256 tensors transform','replacement lock')
@@ -273,18 +315,24 @@ def hash_file(path, *, name=None):
     return FileLock(name or path.name,before[2],sha.hexdigest())
 
 
-def verify_source_files(source: Path, source_lock: Nvfp4SourceLock):
+def verify_source_files(source: Path, source_lock: Nvfp4SourceLock | NativeSourceLock):
     """Rehash complete payloads against selected lock; local receipts are not authority."""
-    _source(source_lock.to_dict())
+    _require(type(source_lock) in (Nvfp4SourceLock, NativeSourceLock),'unsupported source lock type')
+    _source(source_lock.to_dict(),NATIVE_1017_PROFILE if type(source_lock) is NativeSourceLock else ARCHITECTURE_PROFILE)
     _require(not (source/'headers').exists(),'metadata-only evidence cannot verify payloads')
+    from .adapters.deepseek_v41_nvfp4_source import _observe
     before={f.path:file_identity(source/f.path) for f in source_lock.files}
+    _observe(source,[f.path for f in source_lock.files])
     for f in source_lock.files:_require(hash_file(source/f.path)==f,f'locked source payload differs: {f.path}')
     _require(before=={name:file_identity(source/name) for name in before},'source changed during verification')
     return before
 
 
 def source_receipt(source_lock):
-    return dict(schema_version=1,kind='deepseek-v41-nvfp4-source-acquisition',model_id=source_lock.model_id,revision=source_lock.revision,payload_verified=True,source_tree='composition-lock-adopted-local',source_lock_sha256=source_lock.source_sha256,files=[f.to_dict() for f in source_lock.files])
+    _require(type(source_lock) in (Nvfp4SourceLock, NativeSourceLock),'unsupported source lock type')
+    native = type(source_lock) is NativeSourceLock
+    if native:_source(source_lock.to_dict(),NATIVE_1017_PROFILE)
+    return dict(schema_version=1,kind='deepseek-v41-native-source-acquisition' if native else 'deepseek-v41-nvfp4-source-acquisition',model_id=source_lock.model_id,revision=source_lock.revision,payload_verified=True,source_tree='composition-lock-adopted-local',source_lock_sha256=source_lock.source_sha256,files=[f.to_dict() for f in source_lock.files])
 
 
 def source_receipt_bytes(source_lock):
@@ -299,12 +347,34 @@ def create_composition_lock(recipe: CompositionRecipe, *, source: Path, tokenize
     _require((recipe.overlay is None)==(patch is None),'recipe requires matching optional patch')
     tokenizer_identity=file_identity(tokenizer)
     _require(hash_file(tokenizer).sha256==TOKENIZER_SHA256,'unsupported tokenizer')
-    inspection,audit,config=nv._scan(source,model_id=recipe.base.model_id,revision=recipe.base.revision)
-    quant=nv._json(nv._read(source/'hf_quant_config.json'),'quantization')
-    nv.validate_nvfp4_profile(config,quant)
-    files=tuple(hash_file(source/name) for name in sorted(set(inspection.shard_file_bytes)|{'config.json','hf_quant_config.json','model.safetensors.index.json'}))
-    lock=Nvfp4SourceLock(recipe.base.model_id,recipe.base.revision,SourceAudit(**asdict(audit)),files,digest(config),digest(quant),TOKENIZER_SHA256)
-    verified=load_locked_nvfp4_source(source,source_lock=lock)
+    from .adapters.deepseek_v41_nvfp4_source import _observe, _check_files
+    profile=resolve_v41_composition_profile(recipe.architecture_profile)
+    # Observe metadata before it can select the shard inventory, then all files
+    # before scanning/hashing/admission; recheck both observations at the end.
+    metadata_before=_observe(source,profile.metadata_filenames)
+    if profile.source_format == 'mxfp4':
+        from .adapters.deepseek_v41_native_source import _scan_native_source, load_locked_native_source
+        from .adapters.deepseek_v41_composition_profile import validate_native_profile
+        index=nv._json(nv._read(source/'model.safetensors.index.json'),'index')
+        weight_map=index.get('weight_map')
+        _require(type(weight_map) is dict and weight_map,'native index requires weight_map')
+        names=sorted({nv._safe_shard(name) for name in weight_map.values()} | set(profile.metadata_filenames))
+        source_before=_observe(source,names)
+        inspection,audit,config=_scan_native_source(source,model_id=recipe.base.model_id,revision=recipe.base.revision)
+        validate_native_profile(config)
+        files=tuple(hash_file(source/name) for name in names)
+        lock=NativeSourceLock(recipe.base.model_id,recipe.base.revision,audit,files,digest(config),TOKENIZER_SHA256)
+        verified=load_locked_native_source(source,source_lock=lock)
+    else:
+        inspection,audit,config=nv._scan(source,model_id=recipe.base.model_id,revision=recipe.base.revision)
+        quant=nv._json(nv._read(source/'hf_quant_config.json'),'quantization')
+        nv.validate_nvfp4_profile(config,quant)
+        files=tuple(hash_file(source/name) for name in sorted(set(inspection.shard_file_bytes)|{'config.json','hf_quant_config.json','model.safetensors.index.json'}))
+        lock=Nvfp4SourceLock(recipe.base.model_id,recipe.base.revision,SourceAudit(**asdict(audit)),files,digest(config),digest(quant),TOKENIZER_SHA256)
+        verified=load_locked_nvfp4_source(source,source_lock=lock)
+        source_before=verified.identities
+    _check_files(source,metadata_before)
+    _check_files(source,source_before)
     replacement=None
     if patch is not None:
         patch=Path(patch); before=file_identity(patch)
@@ -326,8 +396,16 @@ def create_composition_lock(recipe: CompositionRecipe, *, source: Path, tokenize
         base={t.name:t for t in verified.inspection.tensor_records}
         for t in tensors:_require(t.name in base and (base[t.name].dtype,base[t.name].shape,base[t.name].storage_bytes)==(t.dtype,t.shape,t.length),'replacement incompatible with base view')
         _require(before==file_identity(patch),'patch changed during lock creation')
+    _check_files(source,metadata_before)
+    _check_files(source,source_before)
     _require(tokenizer_identity==file_identity(tokenizer),'tokenizer changed during lock creation')
     return CompositionLock(recipe,lock,replacement)
+
+
+def load_composition_source(source: Path, *, composition: CompositionLock):
+    """Dispatch complete-byte verification according to the admitted lock variant."""
+    from .adapters.deepseek_v41_native_source import load_composition_source as load_source
+    return load_source(source,composition=composition)
 
 
 def write_composition_lock(path: Path, lock: CompositionLock):

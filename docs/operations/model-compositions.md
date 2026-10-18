@@ -1,4 +1,46 @@
-# V4.1 NVFP4 model compositions
+# V4.1 model compositions
+
+## Official 1017 native source locks
+
+The registered `deepseek-v41-flash-1017-mxfp4-sm121a-v1` profile admits exactly
+`deepseek-ai/DeepSeek-V4.1-Flash-1017@1bae0e1088993b9b82de08f59de5be5a34e42170`
+with its complete official config and tokenizer. It retains all six MXFP4
+expert operands unchanged and selects `flash_1017_v1` attention. Native source
+files are ordinary `config.json`, `model.safetensors.index.json` and every
+indexed complete safetensors shard. Admission rejects `hf_quant_config.json`,
+headers-only evidence, stale index totals, incomplete payload extents and
+config differences. Upstream documentation/code may remain beside those files.
+
+The base-only recipe is
+[`deepseek-v41-1017-native-base.json`](../../configs/models/deepseek-v41-1017-native-base.json).
+The paired recipe
+[`deepseek-v41-1017-native-drowzeys.json`](../../configs/models/deepseek-v41-1017-native-drowzeys.json)
+selects the immutable drowzeys 1017 patch; both serve `deepseek-v4.1-flash`.
+After separately authenticating and obtaining complete local inputs:
+
+```sh
+python3 -m runtime.experiments.deepseek_v41.nvfp4.composition lock \
+  --recipe configs/models/deepseek-v41-1017-native-drowzeys.json \
+  --source /path/to/complete-1017-base --tokenizer /path/to/tokenizer.json \
+  --patch /path/to/wo_b_l10_35_1017.safetensors \
+  --output /path/to/new-1017-lock.json
+```
+
+Use the base-only recipe and omit `--patch` for the base-only lock. Recipe
+schema remains 1; native locks use schema 2 and omit quantization-metadata
+fields. Lock creation hashes every complete file and checks exact config,
+native full-family inventory, paired replacement/source views and unchanged
+file identities. `load_composition_source` reopens and verifies those locked
+bytes; native acquisition/verification receipts state adopted-local authority,
+without scalar-calibration claims. Locks record reproducibility, not publisher
+authentication or executed-model quality.
+
+This phase provides source admission only. Native package production,
+authenticated execution, deployment commands and real two-Spark qualification
+remain pending later implementation. The remaining commands in this document
+apply to the existing NVFP4 workflow.
+
+## NVFP4 compositions
 
 The registered `deepseek-v41-flash-nvfp4-sm121a-v1` profile can serve a
 compatible V4.1 NVFP4 base by itself or with one whole-tensor replacement

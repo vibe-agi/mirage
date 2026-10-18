@@ -353,3 +353,25 @@ def test_public_lock_cli_base_and_two_real_byte_replacements(full_bytes,tmp_path
     assert [lock.replacement.file.path for lock in locks[1:]]==['first.safetensors','second.safetensors']
     assert len({lock.composition_sha256 for lock in locks})==3
     assert len({lock.source.source_sha256 for lock in locks})==1
+
+
+def test_legacy_serialization_frozen_before_native_change(full_bytes):
+    import hashlib
+    from mirage.model_composition import canonical, source_receipt_bytes
+    root,tokenizer,r=full_bytes
+    lock=create_composition_lock(r,source=root,tokenizer=tokenizer)
+    expected=json.loads((ROOT/'tests/fixtures/legacy-v41-composition-goldens.json').read_bytes())
+    assert {
+        'recipe_sha256':hashlib.sha256(canonical(r.to_dict())).hexdigest(),
+        'lock_sha256':hashlib.sha256(canonical(lock.to_dict())).hexdigest(),
+        'receipt_sha256':hashlib.sha256(source_receipt_bytes(lock.source)).hexdigest(),
+    } == expected
+
+
+def test_composition_source_dispatch_preserves_nvfp4_verifier(full_bytes):
+    from mirage.model_composition import load_composition_source
+    from mirage.adapters.deepseek_v41_nvfp4_source import VerifiedNvfp4Source
+    root,tokenizer,r=full_bytes
+    lock=create_composition_lock(r,source=root,tokenizer=tokenizer)
+    result=load_composition_source(root,composition=lock)
+    assert isinstance(result,VerifiedNvfp4Source) and result.source_lock==lock.source

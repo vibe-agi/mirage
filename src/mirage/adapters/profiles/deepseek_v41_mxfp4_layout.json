@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "kind": "deepseek-v41-mxfp4-kernel-layout",
+  "kernel_id": "deepseek_v41.fp4_routed_expert.v1",
+  "quantization_id": "fp4-e2m1-ue8m0-group32-v1",
+  "target_sm": "sm_121",
+  "code_arch": "sm_121a",
+  "alignment": 4096,
+  "block_bytes": 18800640,
+  "workspace_bytes_per_token": 52480,
+  "layer_blocks": 192,
+  "views": [
+    {
+      "role": "w1_weight_fp4",
+      "block_offset": 0,
+      "length": 5898240,
+      "dtype": "NVFP4_PACKED",
+      "shape": [
+        2304,
+        5120
+      ],
+      "element_strides": [
+        5120,
+        1
+      ]
+    },
+    {
+      "role": "w1_scale_e8m0",
+      "block_offset": 5898240,
+      "length": 368640,
+      "dtype": "U8",
+      "shape": [
+        2304,
+        160
+      ],
+      "element_strides": [
+        160,
+        1
+      ]
+    },
+    {
+      "role": "w2_weight_fp4",
+      "block_offset": 6266880,
+      "length": 5898240,
+      "dtype": "NVFP4_PACKED",
+      "shape": [
+        5120,
+        2304
+      ],
+      "element_strides": [
+        2304,
+        1
+      ]
+    },
+    {
+      "role": "w2_scale_e8m0",
+      "block_offset": 12165120,
+      "length": 368640,
+      "dtype": "U8",
+      "shape": [
+        5120,
+        72
+      ],
+      "element_strides": [
+        72,
+        1
+      ]
+    },
+    {
+      "role": "w3_weight_fp4",
+      "block_offset": 12533760,
+      "length": 5898240,
+      "dtype": "NVFP4_PACKED",
+      "shape": [
+        2304,
+        5120
+      ],
+      "element_strides": [
+        5120,
+        1
+      ]
+    },
+    {
+      "role": "w3_scale_e8m0",
+      "block_offset": 18432000,
+      "length": 368640,
+      "dtype": "U8",
+      "shape": [
+        2304,
+        160
+      ],
+      "element_strides": [
+        160,
+        1
+      ]
+    }
+  ],
+  "layout_sha256": "adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad"
+}

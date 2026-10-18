@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "kind": "mirage.model-composition",
+  "architecture_profile": "deepseek-v41-flash-1017-mxfp4-sm121a-v1",
+  "served_model": "deepseek-v4.1-flash",
+  "base": {
+    "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170"
+  },
+  "overlay": {
+    "kind": "tensor-replace",
+    "model_id": "drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated",
+    "revision": "1aa2ab915d75d7686ce28274877e764769552662",
+    "filename": "wo_b_l10_35_1017.safetensors",
+    "sha256": "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"
+  }
+}
