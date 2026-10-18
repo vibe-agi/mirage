@@ -22,14 +22,15 @@ for path in ('colsplit2-ea69a7b-inputs/generation-draft-unresolved.json', 'colsp
     assert (base / path).exists(), path
 s = s.replace("lease sequence window; tolerant renewals;",
               "lease sequence window; tolerant renewals; TP2 routed-expert column split (colsplit2); 20 s telemetry grace;")
-# Rebuilt test binaries the artifact inventory pins (pin_receipt.py keys).
+# Rebuilt test/harness binaries the artifact inventory pins (pin_receipt.py keys).
 old = "for key in ('native','frontend','nvfp4_ffn_test','fp8_gemv_test') if key in receipt}"
 assert s.count(old) == 1
-s = s.replace(old, "for key in ('native','frontend','nvfp4_ffn_test','fp8_gemv_test','target_manifest_test','session_backend_service_test') if key in receipt}")
+s = s.replace(old, "for key in ('native','frontend','nvfp4_ffn_test','fp8_gemv_test','target_manifest_test','session_backend_service_test','cursor_backend_harness') if key in receipt}")
 old = "        if gemv is not None and 'fp8_gemv_test' in receipt:\n            gemv.update(bytes=receipt['fp8_gemv_test']['bytes'],sha256=receipt['fp8_gemv_test']['sha256'])\n"
 assert s.count(old) == 1
 s = s.replace(old, old + "        for key, name in (('target_manifest_test','mirage_deepseek_v41_target_manifest_test'),\n"
-              "                          ('session_backend_service_test','mirage_session_backend_service_test')):\n"
+              "                          ('session_backend_service_test','mirage_session_backend_service_test'),\n"
+              "                          ('cursor_backend_harness','mirage_cursor_backend_harness')):\n"
               "            row = next((r for r in assigned['artifacts'] if r['name']==name), None)\n"
               "            if row is not None and key in receipt:\n"
               "                row.update(bytes=receipt[key]['bytes'],sha256=receipt[key]['sha256'])\n")

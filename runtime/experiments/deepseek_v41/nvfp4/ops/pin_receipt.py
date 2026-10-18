@@ -1,4 +1,4 @@
-"""pin_receipt.py TAG RANK: add the rebuilt test binaries' pins to latest-TAG-rankRANK/diagnostic-build.json."""
+"""pin_receipt.py TAG RANK: add rebuilt test/harness pins to latest-TAG-rankRANK/diagnostic-build.json."""
 import hashlib, json, sys
 from pathlib import Path
 base = Path('/home/null/mirage-nvfp4-20261008')
@@ -10,7 +10,8 @@ def pin(p):
 PINS = {'nvfp4_ffn_test': 'native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_ffn_test',
         'fp8_gemv_test': 'native/backends/deepseek_v41_ffn/mirage_deepseek_v41_fp8_gemv_test',
         'target_manifest_test': 'native/experiments/deepseek_v41/serve/mirage_deepseek_v41_target_manifest_test',
-        'session_backend_service_test': 'native/modules/model_runtime/mirage_session_backend_service_test'}
+        'session_backend_service_test': 'native/modules/model_runtime/mirage_session_backend_service_test',
+        'cursor_backend_harness': 'native/modules/model_runtime/mirage_cursor_backend_harness'}
 path = out / 'diagnostic-build.json'
 r = json.loads(path.read_text()); assert r['exit_code'] == 0
 for key, rel in PINS.items(): r[key] = pin(out / rel)
