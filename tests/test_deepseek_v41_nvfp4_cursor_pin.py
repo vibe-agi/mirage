@@ -154,8 +154,21 @@ def diagnostic(tmp_path, monkeypatch):
     return tmp_path, manifest, release, namespace['diagnostic_rebuild']
 
 
-def test_generated_operator_pins_rebuilt_inventory_and_both_release_hosts(diagnostic):
+def restore_published_cursor(base, rank):
+    out = base / f'latest-{TAG}-rank{rank}'
+    put(out / CURSOR, b'old published bytes')
+    path = out / 'diagnostic-build.json'
+    receipt = json.loads(path.read_text())
+    receipt['cursor_backend_harness'] = pin(out / CURSOR)
+    path.write_text(json.dumps(receipt))
+
+
+@pytest.mark.parametrize('unchanged_cursor', [False, True])
+def test_generated_operator_pins_rebuilt_inventory_and_both_release_hosts(diagnostic, unchanged_cursor):
     base, manifest, release, rebuild = diagnostic
+    if unchanged_cursor:
+        for rank in (0, 1):
+            restore_published_cursor(base, rank)
     updated = rebuild(manifest, release)
 
     for rank, assigned in enumerate(updated['identity']['hosts']):
@@ -175,9 +188,12 @@ def test_generated_operator_pins_rebuilt_inventory_and_both_release_hosts(diagno
     assert (base / f'latest-{TAG}-release-v2.json').is_file()
 
 
-@pytest.mark.parametrize('corruption', ['unrelated', 'bytes', 'sha256', 'path', 'missing'])
-def test_generated_operator_rejects_unaccounted_or_mismatched_pin(diagnostic, corruption):
+@pytest.mark.parametrize('unchanged_cursor', [False, True])
+@pytest.mark.parametrize('corruption', ['unrelated', 'bytes', 'sha256', 'path', 'missing', 'path_and_identity'])
+def test_generated_operator_rejects_unaccounted_or_mismatched_pin(diagnostic, corruption, unchanged_cursor):
     base, manifest, release, rebuild = diagnostic
+    if unchanged_cursor:
+        restore_published_cursor(base, 0)
     out = base / f'latest-{TAG}-rank0'
     receipt_path = out / 'diagnostic-build.json'
     receipt = json.loads(receipt_path.read_text())
@@ -185,6 +201,10 @@ def test_generated_operator_rejects_unaccounted_or_mismatched_pin(diagnostic, co
         put(out / 'native/unchanged-library.so', b'unaccounted rebuild')
     elif corruption == 'missing':
         del receipt['cursor_backend_harness']
+    elif corruption == 'path_and_identity':
+        receipt['cursor_backend_harness'] = {
+            'path': str(out / 'wrong-harness'), 'bytes': 1, 'sha256': '0' * 64,
+        }
     else:
         receipt['cursor_backend_harness'][corruption] = {
             'bytes': 1, 'sha256': '0' * 64, 'path': str(out / 'wrong-harness'),

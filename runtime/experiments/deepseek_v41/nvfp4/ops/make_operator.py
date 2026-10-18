@@ -23,6 +23,9 @@ for path in ('colsplit2-ea69a7b-inputs/generation-draft-unresolved.json', 'colsp
 s = s.replace("lease sequence window; tolerant renewals;",
               "lease sequence window; tolerant renewals; TP2 routed-expert column split (colsplit2); 20 s telemetry grace;")
 # Rebuilt test/harness binaries the artifact inventory pins (pin_receipt.py keys).
+old = "receipt=json.loads((p/'diagnostic-build.json').read_text()); assert receipt['exit_code']==0\n"
+assert s.count(old) == 1
+s = s.replace(old, old + "assert receipt.get('cursor_backend_harness')==pin(p/'native/modules/model_runtime/mirage_cursor_backend_harness'), 'cursor_backend_harness pin mismatch'\n")
 old = "for key in ('native','frontend','nvfp4_ffn_test','fp8_gemv_test') if key in receipt}"
 assert s.count(old) == 1
 s = s.replace(old, "for key in ('native','frontend','nvfp4_ffn_test','fp8_gemv_test','target_manifest_test','session_backend_service_test','cursor_backend_harness') if key in receipt}")
