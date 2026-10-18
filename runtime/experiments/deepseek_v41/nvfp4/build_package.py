@@ -245,6 +245,8 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
                   rank_plan: Path | None = None,
                   source_lock: Nvfp4SourceLock | None = None) -> dict[str, object]:
     if type(rank) is not int or rank not in (0, 1): raise MirageError("rank must be 0 or 1")
+    if source_lock is not None and type(source_lock) is not Nvfp4SourceLock:
+        raise MirageError('NVFP4 expert package requires Nvfp4SourceLock')
     loaded = load_nvfp4_kernel_layout(layout); source = source.expanduser().resolve(); output = output.expanduser().resolve()
     verified = None
     if source_lock is not None:
@@ -303,7 +305,6 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
     if output.exists(): raise MirageError("refusing to overwrite an existing package")
     output.parent.mkdir(parents=True, exist_ok=True); stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     try:
-        (stage / "inputs").mkdir(); shutil.copy2(physical_path, stage / "inputs/physical-manifest.json"); shutil.copy2(plan_path, stage / "plan.json")
         source_operand_sha256 = _source_operand_sha256(physical)
         resident_inputs = {"schema_version": 1, "kind": "deepseek-v41-rank-resident-inputs", "model_id": model_id, "revision": revision, "tp_rank": rank, "source_layout_sha256": physical.layout_sha256, "kernel_layout_sha256": loaded.layout_sha256, "index_sha256": original_index, "operands": plan.get("resident_operands", [])}
         resident_inputs_sha256 = _sha_value(resident_inputs)
@@ -364,8 +365,6 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
                 identity.pop(key)
             identity.update(source_authority='adopted-local-bytes',source_lock_sha256=source_lock.source_sha256,
                             authority_sha256=source_lock.source_sha256)
-        (stage / "package-identity.json").write_text(json.dumps(identity, sort_keys=True, indent=2) + "\n")
-        (stage / "inputs/resident-inputs.json").write_text(json.dumps(resident_inputs, sort_keys=True, indent=2) + "\n")
         requested = tuple(sorted(block.expert for block in by_owner))
         build = ExecutionBuildContract(
             "mirage.deepseek_v41.nvfp4.v1", "mirage-expert-execution-package",
@@ -376,15 +375,13 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
             {"bytes_per_token": loaded.scratch_bytes, "max_tokens": 1},
             alignment=loaded.alignment,
         )
-        result = compile_execution_package(physical, source, stage / "experts", owner=f"rank{rank}", experts=requested, contract=build, compile_block=DeepseekV41Nvfp4ExpertBlockCompiler(contract, loaded))
-        if result.arena_slot_bytes != loaded.slot_bytes:
-            raise MirageError("generic publication arena slot differs from loaded NVFP4 layout slot")
-        memory = {"logical_source_bytes": sum(int(item["bytes"]) for item in receipt["files"]), "stored_block_bytes": result.pack_bytes, "useful_block_bytes": result.data_bytes, "arena_slot_bytes": result.arena_slot_bytes, "layout_slot_bytes": loaded.slot_bytes, "scratch_bytes": loaded.scratch_bytes, "padding_bytes": result.padding_bytes, "host_headroom_bytes": 8 * 1024**3}
-        (stage / "memory-receipt.json").write_text(json.dumps(memory, sort_keys=True, indent=2) + "\n"); (stage / "source-receipt.json").write_bytes(source_receipt_bytes(source_lock) if source_lock else (source / "acquisition.json").read_bytes())
-        (stage / "publication.json").write_text(json.dumps({"atomic": True, "identity_sha256": hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "experts": len(requested)}, sort_keys=True, indent=2) + "\n")
-        for path in stage.rglob("*"):
-            if path.is_file():
-                with path.open("rb") as stream: os.fsync(stream.fileno())
+        _emit_candidate(stage, source=source, physical=physical, physical_path=physical_path,
+            plan_path=plan_path, rank=rank, requested=requested, identity=identity,
+            resident_inputs=resident_inputs, build=build,
+            compiler=DeepseekV41Nvfp4ExpertBlockCompiler(contract, loaded),
+            layout_slot_bytes=loaded.slot_bytes, scratch_bytes=loaded.scratch_bytes,
+            logical_source_bytes=sum(int(item["bytes"]) for item in receipt["files"]),
+            receipt_bytes=source_receipt_bytes(source_lock) if source_lock else (source / "acquisition.json").read_bytes())
         if verified is not None:
             from .stage import _check_files
             _check_files(source,verified.identities)
@@ -392,6 +389,80 @@ def build_package(source: Path, layout: Path, rank: int, output: Path, *,
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True); raise
     return identity
+
+
+def _emit_candidate(candidate, *, source, physical, physical_path, plan_path, rank,
+                    requested, identity, resident_inputs, build, compiler,
+                    layout_slot_bytes, scratch_bytes, logical_source_bytes,
+                    receipt_bytes, native=False):
+    """Emit shared package bytes; callers own format admission and publication."""
+    (candidate / 'inputs').mkdir()
+    shutil.copy2(physical_path, candidate / 'inputs/physical-manifest.json')
+    shutil.copy2(plan_path, candidate / 'plan.json')
+    def put(name, value):
+        (candidate / name).write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
+    put('package-identity.json', identity)
+    put('inputs/resident-inputs.json', resident_inputs)
+    result = compile_execution_package(physical, source, candidate / 'experts',
+        owner=f'rank{rank}', experts=requested, contract=build, compile_block=compiler)
+    if result.arena_slot_bytes != layout_slot_bytes:
+        raise MirageError('generic publication arena slot differs from loaded layout slot')
+    memory = {'logical_source_bytes': logical_source_bytes,
+        'stored_block_bytes': result.pack_bytes, 'useful_block_bytes': result.data_bytes,
+        'arena_slot_bytes': result.arena_slot_bytes, 'layout_slot_bytes': layout_slot_bytes,
+        'scratch_bytes': scratch_bytes, 'padding_bytes': result.padding_bytes}
+    if not native:
+        memory['host_headroom_bytes'] = 8 * 1024**3
+    put('memory-receipt.json', memory)
+    (candidate / 'source-receipt.json').write_bytes(receipt_bytes)
+    put('publication.json', {'atomic': True, 'identity_sha256': _sha_value(identity),
+                             'experts': len(requested)})
+    for path in candidate.rglob('*'):
+        if path.is_file():
+            with path.open('rb') as stream:
+                os.fsync(stream.fileno())
+
+
+def build_composition_experts(source: Path, *, inputs: Path, composition,
+                              rank: int, output: Path) -> dict:
+    """Compile a registered native base rank without reading its optional patch."""
+    from mirage.adapters.deepseek_v41_fp4 import DeepseekV41Fp4ExpertBlockCompiler
+    from mirage.adapters.deepseek_v41_native_source import _check_native_exclusions
+    from .. import native_package as native
+    from . import stage
+    stage._check_output_roots(output, source, inputs)
+    stage._rank(rank)
+    stage._native_profile(composition)
+    source, inputs = Path(source).expanduser().resolve(), Path(inputs).expanduser().resolve()
+    verified = stage.load_composition_source(source, composition=composition)
+    physical, plans, layout, input_identities = stage._load_inputs(
+        verified, inputs, composition=composition)
+    actual = {t.name: t for t in verified.inspection.tensor_records}
+    for block in physical.experts:
+        for tensor in block.tensors:
+            stage._require(actual.get(tensor.name) == tensor,
+                'physical source operand differs from selected locked native inventory')
+    identity = native.native_producer_identity(verified, inputs, rank, physical,
+        plans[rank], layout, composition=composition)
+    requested = tuple(sorted(b.expert for b in physical.experts if b.owner == f'rank{rank}'))
+    stage._require(len(requested) == 7680, 'native expert owner closure differs')
+    def build(candidate):
+        _emit_candidate(candidate, source=source, physical=physical,
+            physical_path=inputs / 'physical-manifest.json',
+            plan_path=inputs / f'rank{rank}/plan.json', rank=rank, requested=requested,
+            identity=identity, resident_inputs=native._resident_inputs(verified, rank, plans[rank], layout),
+            build=native.native_execution_contract(verified, layout),
+            compiler=DeepseekV41Fp4ExpertBlockCompiler(verified.contract.expert),
+            layout_slot_bytes=layout.block_bytes, scratch_bytes=layout.workspace_bytes_per_token,
+            logical_source_bytes=sum(f.bytes for f in composition.source.files),
+            receipt_bytes=source_receipt_bytes(composition.source), native=True)
+        stage._expert_admission(verified, inputs, candidate, rank, physical, plans[rank],
+                                layout, composition=composition)
+        stage._check_files(inputs, input_identities)
+        stage._check_files(source, verified.identities)
+        _check_native_exclusions(source)
+        return identity
+    return stage._publish(output, build)
 
 
 def main() -> None:

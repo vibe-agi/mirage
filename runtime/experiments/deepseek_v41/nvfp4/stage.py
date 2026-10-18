@@ -386,7 +386,11 @@ def _verify_native_expert_views(source, index, physical, layout, pack):
             reader.verify_unchanged()
 
 
-def _expert_admission(verified, inputs, package, rank, physical, plan, layout):
+def _expert_admission(verified, inputs, package, rank, physical, plan, layout, *, composition=None):
+    if composition is not None:
+        from ..native_package import _admit_native_experts
+        return _admit_native_experts(verified, inputs, package, rank, physical, plan, layout,
+                                     composition=composition)
     identity = _json(package/'package-identity.json', 'expert producer identity')
     names = ['package-identity.json','publication.json','source-receipt.json',
              'plan.json','inputs/physical-manifest.json','inputs/resident-inputs.json',

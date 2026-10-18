@@ -390,3 +390,395 @@ def test_nvfp4_inputs_entry_rejects_native_lock(native_inputs_context, tmp_path)
             layout=tmp_path / 'absent-layout', tokenizer=context.tokenizer,
             source_lock=context.composition.source, output=tmp_path / 'nv-inputs')
     assert not (tmp_path / 'nv-inputs').exists()
+
+# Task 3 exercises real direct bytes independently of public source admission.
+def test_native_compiler_preserves_six_actual_source_operands(tmp_path):
+    from test_deepseek_v41_fp4 import fixture
+    from mirage.adapters.deepseek_v41_fp4 import DeepseekV41Fp4ExpertBlockCompiler
+    from mirage.source_reader import SourceTensorReader
+    source = tmp_path / 'source'
+    _, _, contract, physical, tensors = fixture(source)
+    block = physical.experts[0]
+    with SourceTensorReader.for_expert_blocks(source, physical, (block,)) as reader:
+        result = DeepseekV41Fp4ExpertBlockCompiler(contract)(block, reader)
+    names = [f'layers.0.ffn.experts.0.w{p}.{k}'
+             for p in (1, 2, 3) for k in ('weight', 'scale')]
+    assert result.payload == b''.join(tensors[n][2] for n in names)
+    assert len(result.tensors) == 6
+    assert all(v.sha256 == v.sources[0].sha256 for v in result.tensors)
+
+
+@pytest.fixture
+def native_direct_expert(tmp_path):
+    import struct
+    from test_deepseek_v41_fp4 import fixture
+    from mirage.inspection import inspect_model
+    from mirage.adapters.deepseek_v41_fp4 import (
+        inspect_deepseek_v41_fp4_experts, DeepseekV41Fp4ExpertBlockCompiler)
+    from mirage.ownership import plan_expert_ownership
+    from mirage.physical import build_physical_manifest
+    from mirage.execution_build import compile_execution_package
+    from runtime.experiments.deepseek_v41 import native_package as native
+    config, *_ = fixture(tmp_path / 'tiny')
+    config['text_config'].update(hidden_size=5120, moe_intermediate_size=2304,
+        n_routed_experts=1, num_experts_per_tok=1)
+    source = tmp_path / 'direct-source'; source.mkdir()
+    layout = load_native_expert_layout()
+    header, payload = {}, bytearray()
+    for i, view in enumerate(layout.views):
+        projection, kind, _ = view.role.split('_')
+        name = f'layers.0.ffn.experts.0.{projection}.{"weight" if kind == "weight" else "scale"}'
+        shape = list(view.shape)
+        if kind == 'weight': shape[1] //= 2
+        header[name] = dict(dtype='I8' if kind == 'weight' else 'F8_E8M0',
+            shape=shape, data_offsets=[len(payload), len(payload) + view.length])
+        payload.extend(bytes([17 + i]) * view.length)
+    raw = json.dumps(header, separators=(',', ':')).encode(); raw += b' ' * (-len(raw) % 8)
+    (source / 'model.safetensors').write_bytes(struct.pack('<Q', len(raw)) + raw + payload)
+    stage._put(source / 'config.json', config)
+    stage._put(source / 'model.safetensors.index.json', dict(
+        metadata={'total_size': len(payload)}, weight_map={n: 'model.safetensors' for n in header}))
+    inspection = inspect_model(source, hash_router=False)
+    expert = inspect_deepseek_v41_fp4_experts(config, inspection)
+    physical = build_physical_manifest(inspection, plan_expert_ownership(inspection, ('rank0',)))
+    verified = SimpleNamespace(inspection=inspection, contract=SimpleNamespace(
+        expert=expert, config_canonical_sha256=expert.config_canonical_sha256))
+    output = tmp_path / 'direct-experts'
+    result = compile_execution_package(physical, source, output, owner='rank0',
+        experts=(physical.experts[0].expert,), contract=native.native_execution_contract(verified, layout),
+        compile_block=DeepseekV41Fp4ExpertBlockCompiler(expert))
+    return SimpleNamespace(source=source, physical=physical, layout=layout,
+        output=output, index=result.to_dict(), verified=verified)
+
+
+def test_native_production_shaped_compiler_matches_registered_views(native_direct_expert):
+    from runtime.experiments.deepseek_v41 import native_package as native
+    from mirage.package import verify_execution_package
+    c = native_direct_expert
+    block = c.index['blocks'][0]
+    assert [{k: v for k, v in view.items() if k not in ('sha256', 'sources')}
+            for view in block['tensors']] == c.layout.to_dict()['views']
+    assert block['useful_bytes'] == block['stored_bytes'] == 18_800_640
+    assert block['padding_bytes'] == 0
+    native.verify_native_expert_views(c.source, c.index, c.physical, c.layout,
+                                     c.output / 'experts.pack')
+    assert verify_execution_package(c.output).verified_tensor_views == 6
+
+
+@pytest.mark.parametrize('role', range(6))
+@pytest.mark.parametrize('fault', ('coordinate', 'resealed-payload', 'source-hash', 'shape', 'stride', 'abi-float'))
+def test_native_expert_rejects_source_view_substitution(native_direct_expert, role, fault):
+    from runtime.experiments.deepseek_v41 import native_package as native
+    from mirage.package import verify_execution_package
+    c = native_direct_expert
+    block = c.index['blocks'][0]; view = block['tensors'][role]
+    if fault == 'coordinate': view['sources'][0]['offset'] += 1
+    elif fault == 'source-hash': view['sources'][0]['sha256'] = 'a' * 64
+    elif fault == 'shape': view['shape'][0] += 1
+    elif fault == 'stride': view['element_strides'][0] += 1
+    elif fault == 'abi-float': view['shape'][0] = float(view['shape'][0])
+    else:
+        path = c.output / 'experts.pack'; raw = bytearray(path.read_bytes())
+        raw[view['block_offset']] ^= 1; path.write_bytes(raw)
+        digest = hashlib.sha256(raw[view['block_offset']:view['block_offset']+view['length']]).hexdigest()
+        view['sha256'] = view['sources'][0]['sha256'] = digest
+        block['sha256'] = c.index['pack_sha256'] = hashlib.sha256(raw).hexdigest()
+        stage._put(c.output / 'index.json', c.index)
+        # Generic integrity alone accepts this internally consistent forgery.
+        assert verify_execution_package(c.output).verified_tensor_views == 6
+    with pytest.raises(MirageError):
+        native.verify_native_expert_views(c.source, c.index, c.physical, c.layout,
+                                         c.output / 'experts.pack')
+
+
+@pytest.mark.parametrize('rank', (0, 1))
+def test_native_producer_identity_at_real_compiler_boundary(native_inputs_context, tmp_path, monkeypatch, rank):
+    from mirage.adapters.deepseek_v41_fp4 import DeepseekV41Fp4ExpertBlockCompiler
+    from runtime.experiments.deepseek_v41.nvfp4 import build_package as producer
+    c = native_inputs_context; inputs = tmp_path / 'inputs'
+    _freeze_private_native_inputs(c, inputs)
+    observed = stage._observe(c.verified.root, [f.path for f in c.composition.source.files])
+    def boundary(physical, source, output, **kwargs):
+        identity = stage._json(output.parent / 'package-identity.json', 'identity')
+        assert identity['kind'] == 'deepseek-v41-native-rank-package'
+        assert identity['architecture_profile'] == NATIVE_1017_PROFILE
+        assert identity['attention_profile'] == 'flash_1017_v1'
+        assert identity['source_lock_sha256'] == c.composition.source.source_sha256
+        assert identity['plan_sha256'] == stage._sha(inputs / f'rank{rank}/plan.json')
+        assert identity['physical_manifest_sha256'] == stage._sha(inputs / 'physical-manifest.json')
+        assert identity['source_receipt_sha256'] == hashlib.sha256(mc.source_receipt_bytes(c.composition.source)).hexdigest()
+        assert identity['build_identity_sha256'] == stage._sha_value({
+            'compiler_id': 'mirage.deepseek_v41.fp4_direct.v1', 'package_schema_version': 1,
+            'target_sm': 'sm_121', 'kernel_id': 'deepseek_v41.fp4_routed_expert.v1',
+            'quantization_id': 'fp4-e2m1-ue8m0-group32-v1',
+            'kernel_layout_sha256': 'adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad',
+            'scratch_bytes': 52480, 'alignment': 4096})
+        assert not ({'gate_sha256', 'quantization_metadata_sha256', 'toolchain_sha256',
+            'cutlass_sha256', 'cutlass_revision', 'controller_provenance_sha256',
+            'controller_source_receipt_sha256', 'source_tree_sha256', 'source_metadata_sha256'} & identity.keys())
+        assert len(kwargs['experts']) == 7680
+        assert all(e.expert_id // 192 == rank for e in kwargs['experts'])
+        assert isinstance(kwargs['compile_block'], DeepseekV41Fp4ExpertBlockCompiler)
+        build = kwargs['contract']
+        assert build.compiler_id == 'mirage.deepseek_v41.fp4_direct.v1'
+        assert build.quantization == {'method': 'fp4', 'weight': 'e2m1-packed', 'scale': 'e8m0',
+            'group_size': 32, 'online_repack': False, 'layout_sha256': c_layout.layout_sha256,
+            'source_layout_sha256': c.verified.inspection.layout_sha256}
+        assert build.workspace == {'bytes_per_token': 52480, 'max_tokens': 1}
+        raise MirageError('private native compiler sentinel')
+    c_layout = load_native_expert_layout()
+    monkeypatch.setattr(producer, 'compile_execution_package', boundary)
+    output = tmp_path / 'native-package'
+    with pytest.raises(MirageError, match='private native compiler sentinel'):
+        producer.build_composition_experts(c.verified.root, inputs=inputs,
+            composition=c.composition, rank=rank, output=output)
+    assert not output.exists() and not list(tmp_path.glob('.native-package.*'))
+    stage._check_files(c.verified.root, observed)
+
+
+@pytest.mark.parametrize('protected', ('source', 'inputs'))
+def test_native_expert_output_overlap_rejected_before_admission(tmp_path, monkeypatch, protected):
+    from runtime.experiments.deepseek_v41.nvfp4 import build_package as producer
+    def forbidden(*args, **kwargs): pytest.fail('overlap reached source admission')
+    monkeypatch.setattr(stage, 'load_composition_source', forbidden)
+    source, inputs = tmp_path / 'source', tmp_path / 'inputs'
+    with pytest.raises(MirageError, match='output.*overlap'):
+        producer.build_composition_experts(source, inputs=inputs, composition=None,
+            rank=0, output=(source if protected == 'source' else inputs) / 'out')
+
+
+@pytest.fixture
+def native_admission_metadata(native_inputs_context, tmp_path):
+    """Full rank metadata only; the byte-verifier sentinel forbids payload use."""
+    from dataclasses import asdict
+    from runtime.experiments.deepseek_v41 import native_package as native
+    c = native_inputs_context
+    inputs = tmp_path / 'inputs'; _freeze_private_native_inputs(c, inputs)
+    physical, plans, layout, _ = stage._load_inputs(c.verified, inputs, composition=c.composition)
+    package = tmp_path / 'package'
+    identity = native.native_producer_identity(c.verified, inputs, 0, physical,
+        plans[0], layout, composition=c.composition)
+    for name, value in {
+        'package-identity.json': identity,
+        'inputs/resident-inputs.json': native._resident_inputs(c.verified, 0, plans[0], layout),
+        'publication.json': {'atomic': True, 'identity_sha256': stage._sha_value(identity), 'experts': 7680},
+        'memory-receipt.json': {'logical_source_bytes': sum(f.bytes for f in c.composition.source.files),
+            'stored_block_bytes': 144388915200, 'useful_block_bytes': 144388915200,
+            'arena_slot_bytes': 18800640, 'layout_slot_bytes': 18800640,
+            'scratch_bytes': 52480, 'padding_bytes': 0},
+    }.items(): stage._put(package / name, value)
+    (package / 'source-receipt.json').write_bytes(mc.source_receipt_bytes(c.composition.source))
+    (package / 'plan.json').write_bytes((inputs / 'rank0/plan.json').read_bytes())
+    (package / 'inputs/physical-manifest.json').write_bytes((inputs / 'physical-manifest.json').read_bytes())
+    portable = physical.to_dict(); portable.pop('source')
+    index = dict(asdict(native.native_execution_contract(c.verified, layout)),
+        schema_version=1, model_id=MODEL, revision=REVISION,
+        source_layout_sha256=c.verified.inspection.layout_sha256,
+        source_manifest_sha256=stage._sha_value(portable), owner='rank0',
+        arena_slot_bytes=18800640, data_bytes=144388915200,
+        pack_bytes=144388915200, padding_bytes=0,
+        blocks=[{'layer_id': l, 'expert_id': e} for l in range(40) for e in range(192)])
+    stage._put(package / 'experts/index.json', index)
+    (package / 'experts/experts.pack').write_bytes(b'private metadata sentinel; not a real rank pack')
+    return SimpleNamespace(context=c, inputs=inputs, physical=physical, plan=plans[0],
+                           layout=layout, package=package, index=index)
+
+
+@pytest.mark.parametrize('fault', ('none', 'compiler_id', 'kernel_id', 'workspace',
+    'quantization', 'source_manifest_sha256', 'alignment', 'owner', 'missing-block',
+    'wrong-rank-block', 'duplicate-block', 'receipt-bytes', 'identity-extra',
+    'publication', 'memory-receipt', 'identity-schema-bool', 'quantization-float'))
+def test_native_expert_admission_rejects_resealed_metadata(native_admission_metadata, monkeypatch, fault):
+    from runtime.experiments.deepseek_v41 import native_package as native
+    c = native_admission_metadata
+    if fault in ('compiler_id', 'kernel_id', 'source_manifest_sha256', 'alignment', 'owner'):
+        c.index[fault] = {'compiler_id': 'mirage.deepseek_v41.nvfp4.v1', 'kernel_id': 'wrong',
+            'source_manifest_sha256': 'a' * 64, 'alignment': 8192, 'owner': 'rank1'}[fault]
+    elif fault == 'workspace': c.index['workspace']['bytes_per_token'] = 1
+    elif fault == 'quantization-float': c.index['quantization']['group_size'] = 32.0
+    elif fault == 'quantization': c.index['quantization']['online_repack'] = True
+    elif fault == 'missing-block': c.index['blocks'].pop()
+    elif fault == 'wrong-rank-block': c.index['blocks'][0]['expert_id'] = 192
+    elif fault == 'duplicate-block': c.index['blocks'][0] = c.index['blocks'][1]
+    elif fault == 'receipt-bytes':
+        path = c.package / 'source-receipt.json'; path.write_bytes(path.read_bytes() + b' ')
+    elif fault == 'identity-schema-bool':
+        path = c.package / 'package-identity.json'; value = stage._json(path, 'identity')
+        value['schema_version'] = True; stage._put(path, value)
+    elif fault == 'identity-extra':
+        path = c.package / 'package-identity.json'; value = stage._json(path, 'identity')
+        value['gate_sha256'] = None; stage._put(path, value)
+        stage._put(c.package / 'publication.json', {'atomic': True,
+            'identity_sha256': stage._sha_value(value), 'experts': 7680})
+    elif fault == 'publication':
+        stage._put(c.package / 'publication.json', {'atomic': True, 'experts': 7680})
+    elif fault == 'memory-receipt':
+        path = c.package / 'memory-receipt.json'; value = stage._json(path, 'memory')
+        value['host_headroom_bytes'] = 1; stage._put(path, value)
+    stage._put(c.package / 'experts/index.json', c.index)
+    def sentinel(*args): raise MirageError('private full-rank byte verifier sentinel')
+    monkeypatch.setattr(native, 'verify_native_expert_views', sentinel)
+    with pytest.raises(MirageError) as exc:
+        stage._expert_admission(c.context.verified, c.inputs, c.package, 0, c.physical,
+            c.plan, c.layout, composition=c.context.composition)
+    assert ('private full-rank byte verifier sentinel' in str(exc.value)) == (fault == 'none')
+
+
+def test_native_expert_writer_preserves_raw_receipt_bytes(native_direct_expert, tmp_path):
+    from mirage.adapters.deepseek_v41_fp4 import DeepseekV41Fp4ExpertBlockCompiler
+    from runtime.experiments.deepseek_v41.nvfp4 import build_package as producer
+    from runtime.experiments.deepseek_v41 import native_package as native
+    c = native_direct_expert; candidate = tmp_path / 'candidate'; candidate.mkdir()
+    physical_path, plan_path = tmp_path / 'physical.json', tmp_path / 'plan.json'
+    stage._put(physical_path, c.physical.to_dict()); plan_path.write_bytes(b'{"private":true}\n')
+    raw_receipt = b'{ "private_raw_receipt" : true }\n\n'
+    before = stage._observe(c.source, [p.name for p in c.source.iterdir()])
+    producer._emit_candidate(candidate, source=c.source, physical=c.physical,
+        physical_path=physical_path, plan_path=plan_path, rank=0,
+        requested=(c.physical.experts[0].expert,), identity={'private': True}, resident_inputs={},
+        build=native.native_execution_contract(c.verified, c.layout),
+        compiler=DeepseekV41Fp4ExpertBlockCompiler(c.verified.contract.expert),
+        layout_slot_bytes=c.layout.block_bytes, scratch_bytes=c.layout.workspace_bytes_per_token,
+        logical_source_bytes=18800640, receipt_bytes=raw_receipt, native=True)
+    assert (candidate / 'source-receipt.json').read_bytes() == raw_receipt
+    assert (candidate / 'plan.json').read_bytes() == plan_path.read_bytes()
+    assert (candidate / 'experts/experts.pack').read_bytes() == (c.output / 'experts.pack').read_bytes()
+    assert stage._json(candidate / 'memory-receipt.json', 'memory') == {
+        'logical_source_bytes': 18800640, 'stored_block_bytes': 18800640,
+        'useful_block_bytes': 18800640, 'arena_slot_bytes': 18800640,
+        'layout_slot_bytes': 18800640, 'scratch_bytes': 52480, 'padding_bytes': 0}
+    stage._check_files(c.source, before)
+
+
+@pytest.mark.parametrize('fault', ('hf_quant_config.json', 'headers', 'source', 'input'))
+def test_native_expert_rechecks_after_long_work(native_inputs_context, tmp_path, monkeypatch, fault):
+    from runtime.experiments.deepseek_v41.nvfp4 import build_package as producer
+    c = native_inputs_context; inputs = tmp_path / 'inputs'
+    _freeze_private_native_inputs(c, inputs)
+    def emit(candidate, **kwargs):
+        (candidate / 'private').write_bytes(b'candidate before final checks')
+        if fault in ('hf_quant_config.json', 'headers'):
+            (c.verified.root / fault).symlink_to('missing-forbidden-target')
+        elif fault == 'source': (c.verified.root / 'model.safetensors').write_bytes(b'changed source')
+        else: (inputs / 'tokenizer.json').write_bytes(b'changed input')
+    # No 144GB payload is emitted by this private post-compile boundary test.
+    monkeypatch.setattr(producer, '_emit_candidate', emit)
+    monkeypatch.setattr(stage, '_expert_admission', lambda *a, **k: None)
+    output = tmp_path / 'output'
+    with pytest.raises(MirageError, match='native source must not contain|changed'):
+        producer.build_composition_experts(c.verified.root, inputs=inputs,
+            composition=c.composition, rank=0, output=output)
+    assert not output.exists() and not list(tmp_path.glob('.output.*'))
+
+
+@pytest.mark.parametrize('race', (False, True))
+def test_native_expert_atomic_publisher_boundary(native_inputs_context, tmp_path, monkeypatch, race):
+    from runtime.experiments.deepseek_v41.nvfp4 import build_package as producer
+    c = native_inputs_context; inputs = tmp_path / 'inputs'
+    _freeze_private_native_inputs(c, inputs)
+    output = tmp_path / 'output'
+    source_before = dict(c.verified.identities)
+    input_before = stage._observe(inputs, [str(p.relative_to(inputs)) for p in inputs.rglob('*') if p.is_file()])
+    def emit(candidate, **kwargs):
+        (candidate / 'private').write_bytes(b'fully built private publisher fixture')
+        if race:
+            output.mkdir(); (output / 'sentinel').write_bytes(b'concurrent owner')
+    monkeypatch.setattr(producer, '_emit_candidate', emit)
+    monkeypatch.setattr(stage, '_expert_admission', lambda *a, **k: None)
+    if sys.platform == 'linux' and not race:
+        identity = producer.build_composition_experts(c.verified.root, inputs=inputs,
+            composition=c.composition, rank=0, output=output)
+        assert identity['kind'] == 'deepseek-v41-native-rank-package'
+        assert (output / 'private').read_bytes() == b'fully built private publisher fixture'
+    else:
+        with pytest.raises(MirageError, match='appeared during publication|requires Linux renameat2'):
+            producer.build_composition_experts(c.verified.root, inputs=inputs,
+                composition=c.composition, rank=0, output=output)
+        if race:
+            assert {p.name for p in output.iterdir()} == {'sentinel'}
+            assert (output / 'sentinel').read_bytes() == b'concurrent owner'
+        else: assert not output.exists()
+    assert not list(tmp_path.glob('.output.*'))
+    stage._check_files(c.verified.root, source_before); stage._check_files(inputs, input_before)
+
+
+def test_nvfp4_expert_entry_rejects_native_lock(native_inputs_context, tmp_path):
+    from runtime.experiments.deepseek_v41.nvfp4 import build_package as producer
+    c = native_inputs_context
+    with pytest.raises(MirageError, match='Nvfp4SourceLock'):
+        producer.build_package(c.verified.root, tmp_path / 'absent-layout', 0, tmp_path / 'out',
+                               source_lock=c.composition.source)
+
+
+@pytest.mark.parametrize('mutation', ('same-bytes-replacement', 'in-place-change'))
+def test_native_expert_retains_source_file_identity(native_direct_expert, tmp_path, monkeypatch, mutation):
+    from mirage.io_reader import BufferedPreadReader
+    from runtime.experiments.deepseek_v41 import native_package as native
+    c = native_direct_expert; original = BufferedPreadReader.read_exact
+    last = c.physical.experts[0].tensors[-1]
+    def mutate(reader, offset, length, name):
+        raw = original(reader, offset, length, name)
+        assert length <= 8 * 1024 * 1024
+        if reader.path == c.source / last.shard and offset == last.offset:
+            if mutation == 'same-bytes-replacement':
+                replacement = tmp_path / 'replacement'; replacement.write_bytes(reader.path.read_bytes())
+                replacement.replace(reader.path)
+            else:
+                with reader.path.open('r+b') as stream:
+                    stream.seek(last.offset); stream.write(b'changed')
+        return raw
+    monkeypatch.setattr(BufferedPreadReader, 'read_exact', mutate)
+    with pytest.raises(MirageError, match='changed'):
+        native.verify_native_expert_views(c.source, c.index, c.physical, c.layout,
+                                         c.output / 'experts.pack')
+
+
+def test_common_expert_writer_preserves_legacy_document_bytes(tmp_path):
+    from test_deepseek_v41_fp4 import fixture
+    from mirage.adapters.deepseek_v41_fp4 import DeepseekV41Fp4ExpertBlockCompiler
+    from mirage.execution_build import ExecutionBuildContract
+    from runtime.experiments.deepseek_v41.nvfp4 import build_package as producer
+    source = tmp_path / 'source'
+    from mirage.physical import build_physical_manifest
+    from mirage.ownership import plan_expert_ownership
+    _, inspection, contract, _, _ = fixture(source)
+    physical = build_physical_manifest(inspection, plan_expert_ownership(inspection, ('rank0',)))
+    physical_path, plan_path = tmp_path / 'physical.json', tmp_path / 'plan.json'
+    stage._put(physical_path, physical.to_dict()); plan_path.write_bytes(b'{"plan":"original"}\n')
+    candidate = tmp_path / 'candidate'; candidate.mkdir()
+    build = ExecutionBuildContract('legacy-fixture', 'fixture', 'experts',
+        contract.config_canonical_sha256, 'sm_121', 'fixture.kernel.v1', 1,
+        'fp4-e2m1-ue8m0-group32-v1', {}, {'bytes_per_token': 1536, 'max_tokens': 1})
+    producer._emit_candidate(candidate, source=source, physical=physical,
+        physical_path=physical_path, plan_path=plan_path, rank=0,
+        requested=(physical.experts[0].expert,), identity={'legacy': True},
+        resident_inputs={'kind': 'deepseek-v41-rank-resident-inputs'}, build=build,
+        compiler=DeepseekV41Fp4ExpertBlockCompiler(contract), layout_slot_bytes=4096,
+        scratch_bytes=1536, logical_source_bytes=3264, receipt_bytes=b'original raw receipt\n')
+    assert (candidate / 'memory-receipt.json').read_bytes() == (
+        b'{\n  "arena_slot_bytes": 4096,\n  "host_headroom_bytes": 8589934592,\n'
+        b'  "layout_slot_bytes": 4096,\n  "logical_source_bytes": 3264,\n'
+        b'  "padding_bytes": 832,\n  "scratch_bytes": 1536,\n'
+        b'  "stored_block_bytes": 4096,\n  "useful_block_bytes": 3264\n}\n')
+    assert (candidate / 'package-identity.json').read_bytes() == b'{\n  "legacy": true\n}\n'
+    assert (candidate / 'inputs/resident-inputs.json').read_bytes() == (
+        b'{\n  "kind": "deepseek-v41-rank-resident-inputs"\n}\n')
+    assert (candidate / 'source-receipt.json').read_bytes() == b'original raw receipt\n'
+    assert (candidate / 'plan.json').read_bytes() == b'{"plan":"original"}\n'
+
+
+def test_native_expert_identity_ignores_optional_patch(native_admission_metadata):
+    from runtime.experiments.deepseek_v41 import native_package as native
+    c = native_admission_metadata
+    recipe = mc.load_composition_recipe(Path(__file__).resolve().parents[1] /
+        'configs/models/deepseek-v41-1017-native-drowzeys.json')
+    patched = replace(c.context.composition, recipe=recipe,
+        replacement=mc.ReplacementLock(mc.FileLock(recipe.overlay.filename,
+            41988096, recipe.overlay.sha256), 'b' * 64, (
+                mc.ReplacementTensor('layers.10.attn.wo_b.scale', 'F8_E8M0', (160, 256), 4096, 40960),
+                mc.ReplacementTensor('layers.10.attn.wo_b.weight', 'F8_E4M3', (5120, 8192), 45056, 41943040))))
+    assert mc.parse_composition_lock(patched.to_dict()) == patched
+    identity = native.native_producer_identity(c.context.verified, c.inputs, 0,
+        c.physical, c.plan, c.layout, composition=patched)
+    assert identity == stage._json(c.package / 'package-identity.json', 'base identity')
+    assert not ({'composition_sha256', 'overlay_sha256', 'replacement_sha256'} & identity.keys())
