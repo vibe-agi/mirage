@@ -22,7 +22,19 @@ ARTIFACTS = {
     'target_manifest_test': 'native/experiments/deepseek_v41/serve/mirage_deepseek_v41_target_manifest_test',
     'session_backend_service_test': 'native/modules/model_runtime/mirage_session_backend_service_test',
     'cursor_backend_harness': CURSOR,
+    'engram_hash_driver_test': 'native/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test',
+    'nvfp4_descriptor_contract_test': 'native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_descriptor_contract_test',
+    'cursor_backend_service_test': 'native/modules/model_runtime/mirage_cursor_backend_service_test',
 }
+REQUIRED_PINS = ('cursor_backend_harness', 'engram_hash_driver_test',
+                 'nvfp4_descriptor_contract_test', 'cursor_backend_service_test')
+
+
+def load_build():
+    spec = importlib.util.spec_from_file_location('diagnostic_build', OPS.parent / 'build.py')
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    return build
 
 
 def put(path, content):
@@ -47,19 +59,22 @@ def run_ops(name, base, argv, monkeypatch):
         runpy.run_path(str(OPS / name), run_name='__main__')
 
 
-def test_pin_receipt_emits_fresh_cursor_harness_pin(tmp_path, monkeypatch):
+def test_pin_receipt_emits_all_published_native_pins(tmp_path, monkeypatch):
     out = tmp_path / f'latest-{TAG}-rank0'
     for rel in ARTIFACTS.values():
         put(out / rel, b'fresh rebuilt executable')
     path = out / 'diagnostic-build.json'
-    path.write_text(json.dumps({'exit_code': 0, 'source_commit': TAG + '0' * 28}))
+    path.write_text(json.dumps({'exit_code': 0, 'source_commit': TAG + '0' * 28,
+                               'native': pin(out / ARTIFACTS['native']),
+                               'frontend': pin(out / ARTIFACTS['frontend'])}))
 
     run_ops('pin_receipt.py', tmp_path, [TAG, '0'], monkeypatch)
 
     receipt = json.loads(path.read_text())
-    assert receipt['cursor_backend_harness'] == pin(out / CURSOR)
-    for key in ('nvfp4_ffn_test', 'fp8_gemv_test', 'target_manifest_test',
-                'session_backend_service_test'):
+    assert set(load_build().NATIVE_TARGETS) <= {
+        Path(value['path']).name for value in receipt.values()
+        if isinstance(value, dict) and 'path' in value}
+    for key in ARTIFACTS:
         assert receipt[key] == pin(out / ARTIFACTS[key])
 
 
@@ -144,9 +159,7 @@ def diagnostic(tmp_path, monkeypatch):
     def publish(path, value):
         path.write_text(json.dumps(value))
 
-    spec = importlib.util.spec_from_file_location('diagnostic_build', OPS.parent / 'build.py')
-    build = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(build)
+    build = load_build()
     namespace = dict(BASE=tmp_path, Path=Path, build=build,
                      d=SimpleNamespace(ADAPTER=SimpleNamespace(command=command),
                                        publish_json=publish, descriptor=pin))
@@ -154,24 +167,26 @@ def diagnostic(tmp_path, monkeypatch):
     return tmp_path, manifest, release, namespace['diagnostic_rebuild']
 
 
-def restore_published_cursor(base, rank):
+def restore_published_artifacts(base, rank):
     out = base / f'latest-{TAG}-rank{rank}'
-    put(out / CURSOR, b'old published bytes')
     path = out / 'diagnostic-build.json'
     receipt = json.loads(path.read_text())
-    receipt['cursor_backend_harness'] = pin(out / CURSOR)
+    for key in REQUIRED_PINS:
+        put(out / ARTIFACTS[key], b'old published bytes')
+        receipt[key] = pin(out / ARTIFACTS[key])
     path.write_text(json.dumps(receipt))
 
 
-@pytest.mark.parametrize('unchanged_cursor', [False, True])
-def test_generated_operator_pins_rebuilt_inventory_and_both_release_hosts(diagnostic, unchanged_cursor):
+@pytest.mark.parametrize('unchanged_artifacts', [False, True])
+def test_generated_operator_pins_rebuilt_inventory_and_both_release_hosts(diagnostic, unchanged_artifacts):
     base, manifest, release, rebuild = diagnostic
-    if unchanged_cursor:
+    if unchanged_artifacts:
         for rank in (0, 1):
-            restore_published_cursor(base, rank)
+            restore_published_artifacts(base, rank)
     updated = rebuild(manifest, release)
 
     for rank, assigned in enumerate(updated['identity']['hosts']):
+        assert set(load_build().NATIVE_TARGETS) <= {row['name'] for row in assigned['artifacts']}
         out = base / f'latest-{TAG}-rank{rank}'
         inventory = json.loads((out / 'diagnostic-artifact-inventory.json').read_text())
         for key, rel in ARTIFACTS.items():
@@ -188,25 +203,27 @@ def test_generated_operator_pins_rebuilt_inventory_and_both_release_hosts(diagno
     assert (base / f'latest-{TAG}-release-v2.json').is_file()
 
 
-@pytest.mark.parametrize('unchanged_cursor', [False, True])
+@pytest.mark.parametrize('key', REQUIRED_PINS)
+@pytest.mark.parametrize('unchanged_artifacts', [False, True])
 @pytest.mark.parametrize('corruption', ['unrelated', 'bytes', 'sha256', 'path', 'missing', 'path_and_identity'])
-def test_generated_operator_rejects_unaccounted_or_mismatched_pin(diagnostic, corruption, unchanged_cursor):
+def test_generated_operator_rejects_unaccounted_or_mismatched_pin(diagnostic, corruption, unchanged_artifacts, key):
     base, manifest, release, rebuild = diagnostic
-    if unchanged_cursor:
-        restore_published_cursor(base, 0)
+    if unchanged_artifacts:
+        for rank in (0, 1):
+            restore_published_artifacts(base, rank)
     out = base / f'latest-{TAG}-rank0'
     receipt_path = out / 'diagnostic-build.json'
     receipt = json.loads(receipt_path.read_text())
     if corruption == 'unrelated':
         put(out / 'native/unchanged-library.so', b'unaccounted rebuild')
     elif corruption == 'missing':
-        del receipt['cursor_backend_harness']
+        del receipt[key]
     elif corruption == 'path_and_identity':
-        receipt['cursor_backend_harness'] = {
+        receipt[key] = {
             'path': str(out / 'wrong-harness'), 'bytes': 1, 'sha256': '0' * 64,
         }
     else:
-        receipt['cursor_backend_harness'][corruption] = {
+        receipt[key][corruption] = {
             'bytes': 1, 'sha256': '0' * 64, 'path': str(out / 'wrong-harness'),
         }[corruption]
     receipt_path.write_text(json.dumps(receipt))

@@ -49,11 +49,20 @@ def test_native_configures_before_build():
         'cmake', '-S', '/workspace/src/runtime', '-B', '/workspace/output/native']
 
 
+def test_native_builds_every_published_artifact():
+    spec = importlib.util.spec_from_file_location('published_build', OPS.parent / 'build.py')
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    argv = next(argv for name, argv, _ in load_checks().native_checks() if name == 'native-build')
+    assert set(build.NATIVE_TARGETS) <= set(argv[6:])
+
+
 @pytest.mark.parametrize('target,directory', [
     ('mirage_tp2_speculation_test', 'modules/tp2_serving'),
     ('mirage_deepseek_v41_speculation_policy_test', 'experiments/deepseek_v41/serve'),
     ('mirage_session_backend_service_test', 'modules/model_runtime'),
     ('mirage_cursor_backend_service_test', 'modules/model_runtime'),
+    ('mirage_deepseek_v41_nvfp4_descriptor_contract_test', 'backends/deepseek_v41_ffn'),
 ])
 def test_native_builds_and_runs_correctness_gate(target, directory):
     checks = load_checks().native_checks()
@@ -84,6 +93,7 @@ def test_existing_native_build_targets_and_checks_keep_resource_limits():
         ['session-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_session_state_test'], 90],
         ['target-manifest-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_target_manifest_test'], 90],
         ['cursor-backend-tests', ['/workspace/output/native/modules/model_runtime/mirage_cursor_backend_service_test'], 90],
+        ['descriptor-contract-tests', ['/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_descriptor_contract_test'], 90],
         ['colsplit-waves-tests', ['/workspace/output/native/backends/deepseek_v41_ffn/mirage_deepseek_v41_prefill_colsplit_waves_test'], 300],
         ['prefill-driver-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_prefill_driver_test'], 300],
         ['joint-driver-tests', ['/workspace/output/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_joint_decode_driver_test'], 300],

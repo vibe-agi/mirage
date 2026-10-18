@@ -25,15 +25,21 @@ s = s.replace("lease sequence window; tolerant renewals;",
 # Rebuilt test/harness binaries the artifact inventory pins (pin_receipt.py keys).
 old = "receipt=json.loads((p/'diagnostic-build.json').read_text()); assert receipt['exit_code']==0\n"
 assert s.count(old) == 1
-s = s.replace(old, old + "assert receipt.get('cursor_backend_harness')==pin(p/'native/modules/model_runtime/mirage_cursor_backend_harness'), 'cursor_backend_harness pin mismatch'\n")
+s = s.replace(old, old + "assert receipt.get('cursor_backend_harness')==pin(p/'native/modules/model_runtime/mirage_cursor_backend_harness'), 'cursor_backend_harness pin mismatch'\n"
+              "assert receipt.get('engram_hash_driver_test')==pin(p/'native/backends/deepseek_v41_ffn/mirage_deepseek_v41_engram_hash_driver_test'), 'engram_hash_driver_test pin mismatch'\n"
+              "assert receipt.get('nvfp4_descriptor_contract_test')==pin(p/'native/backends/deepseek_v41_ffn/mirage_deepseek_v41_nvfp4_descriptor_contract_test'), 'nvfp4_descriptor_contract_test pin mismatch'\n"
+              "assert receipt.get('cursor_backend_service_test')==pin(p/'native/modules/model_runtime/mirage_cursor_backend_service_test'), 'cursor_backend_service_test pin mismatch'\n")
 old = "for key in ('native','frontend','nvfp4_ffn_test','fp8_gemv_test') if key in receipt}"
 assert s.count(old) == 1
-s = s.replace(old, "for key in ('native','frontend','nvfp4_ffn_test','fp8_gemv_test','target_manifest_test','session_backend_service_test','cursor_backend_harness') if key in receipt}")
+s = s.replace(old, "for key in ('native','frontend','nvfp4_ffn_test','fp8_gemv_test','target_manifest_test','session_backend_service_test','cursor_backend_harness','engram_hash_driver_test','nvfp4_descriptor_contract_test','cursor_backend_service_test') if key in receipt}")
 old = "        if gemv is not None and 'fp8_gemv_test' in receipt:\n            gemv.update(bytes=receipt['fp8_gemv_test']['bytes'],sha256=receipt['fp8_gemv_test']['sha256'])\n"
 assert s.count(old) == 1
 s = s.replace(old, old + "        for key, name in (('target_manifest_test','mirage_deepseek_v41_target_manifest_test'),\n"
               "                          ('session_backend_service_test','mirage_session_backend_service_test'),\n"
-              "                          ('cursor_backend_harness','mirage_cursor_backend_harness')):\n"
+              "                          ('cursor_backend_harness','mirage_cursor_backend_harness'),\n"
+              "                          ('engram_hash_driver_test','mirage_deepseek_v41_engram_hash_driver_test'),\n"
+              "                          ('nvfp4_descriptor_contract_test','mirage_deepseek_v41_nvfp4_descriptor_contract_test'),\n"
+              "                          ('cursor_backend_service_test','mirage_cursor_backend_service_test')):\n"
               "            row = next((r for r in assigned['artifacts'] if r['name']==name), None)\n"
               "            if row is not None and key in receipt:\n"
               "                row.update(bytes=receipt[key]['bytes'],sha256=receipt[key]['sha256'])\n")
