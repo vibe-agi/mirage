@@ -83,6 +83,20 @@ __global__ void quantize(const __nv_bfloat16* in,int rows,int k,const float* glo
  int block=blockIdx.x*blockDim.x+threadIdx.x;
  if(block<rows*(k/16)) quantize_group(in,block,k,global,codes,scales,error,sf,row_indices,input_rows);
 }
+struct GatheredQuantizationView {
+ const float* input_scale;
+ unsigned char* codes;
+ unsigned char* scales;
+ int* error;
+};
+__global__ void quantize_gathered_pair(const __nv_bfloat16* in,int rows,int k,
+ GatheredQuantizationView first,GatheredQuantizationView second,
+ typename Mainloop::LayoutSFA sf,const int* row_indices,int input_rows) {
+ const int block=blockIdx.x*blockDim.x+threadIdx.x;
+ const auto view=blockIdx.y==0?first:second;
+ if(block<rows*(k/16))
+  quantize_group(in,block,k,view.input_scale,view.codes,view.scales,view.error,sf,row_indices,input_rows);
+}
 // Native CUTLASS atom in independent <=16-row tiles. Same ascending K64
 // traversal as the collective; packed operands need only its 4-byte loads.
 // Operand lane/value mappings come directly from MMA_Traits<SM120_16x8x64_TN_VS>.
@@ -428,6 +442,28 @@ __global__ void finite_kernel(const float* values,int count,int* flag){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<count && !isfinite(values[i])) atomicExch(flag,1);
 }
+cudaError_t project_quantized(int rows,Nvfp4ProjectionView w,__nv_bfloat16* output,
+ unsigned char* base,Space s,cudaStream_t stream) {
+ // Packed W2's projection span is 8 mod 16. Such legal package operands
+ // cannot form a TMA descriptor; keep aligned large projections collective.
+ const bool packed_operand=reinterpret_cast<uintptr_t>(w.weight)%16 ||
+                           reinterpret_cast<uintptr_t>(w.block_scale)%16;
+ if(rows<=16||packed_operand){
+   if(rows<=16 && small_mma_prefetch_enabled())
+    small_mma_prefetch<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
+   else if(grouped_mma_enabled())
+    return launch_grouped_mma(base,base+s.s,w,rows,output,(int*)(base+s.error),stream);
+   else
+    small_mma<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
+   return cudaGetLastError();
+ }
+ Gemm gemm;auto args=arguments(padded(rows),w.n,w.k,base,base+s.s,w.weight,w.block_scale,base+s.d);
+ if(gemm.can_implement(args)!=cutlass::Status::kSuccess)return cudaErrorNotSupported;
+ if(gemm.initialize(args,base+s.gemm,stream)!=cutlass::Status::kSuccess)return cudaErrorUnknown;
+ if(gemm.run(stream)!=cutlass::Status::kSuccess)return cudaErrorUnknown;
+ finish<<<(rows*w.n+255)/256,256,0,stream>>>((float*)(base+s.d),output,rows*w.n,w.weight_scale_2,w.input_scale,(int*)(base+s.error));
+ return cudaGetLastError();
+}
 }
 std::size_t nvfp4_scale_bytes(int rows,int k){return cute::size(cute::filter_zeros(layout(rows,k)));}
 std::size_t nvfp4_scale_offset(int row,int group,int rows,int k){return layout(rows,k)(cute::make_coord(row,group*16,0));}
@@ -454,25 +490,52 @@ cudaError_t nvfp4_project_gathered(const __nv_bfloat16* input,int input_rows,con
  quantize<<<(rows*(w.k/16)+127)/128,128,0,stream>>>(input,rows,w.k,w.input_scale,
    base,base+s.s,(int*)(base+s.error),layout(padded(rows),w.k),row_indices,input_rows);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- // Packed W2's projection span is 8 mod 16. Such legal package operands
- // cannot form a TMA descriptor; keep aligned large projections collective.
- const bool packed_operand=reinterpret_cast<uintptr_t>(w.weight)%16 ||
-                           reinterpret_cast<uintptr_t>(w.block_scale)%16;
- if(rows<=16||packed_operand){
-   if(rows<=16 && small_mma_prefetch_enabled())
-    small_mma_prefetch<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
-   else if(grouped_mma_enabled())
-    return launch_grouped_mma(base,base+s.s,w,rows,output,(int*)(base+s.error),stream);
-   else
-    small_mma<<<dim3((w.n+31)/32,(rows+15)/16),128,0,stream>>>(base,base+s.s,w,rows,output,(int*)(base+s.error));
-   return cudaGetLastError();
- }
- Gemm gemm;auto args=arguments(padded(rows),w.n,w.k,base,base+s.s,w.weight,w.block_scale,base+s.d);
- if(gemm.can_implement(args)!=cutlass::Status::kSuccess)return cudaErrorNotSupported;
- if(gemm.initialize(args,base+s.gemm,stream)!=cutlass::Status::kSuccess)return cudaErrorUnknown;
- if(gemm.run(stream)!=cutlass::Status::kSuccess)return cudaErrorUnknown;
- finish<<<(rows*w.n+255)/256,256,0,stream>>>((float*)(base+s.d),output,rows*w.n,w.weight_scale_2,w.input_scale,(int*)(base+s.error));
- return cudaGetLastError();
+ return project_quantized(rows,w,output,base,s,stream);
+}
+std::size_t nvfp4_projection_gathered_pair_workspace_bytes(int rows,int n,int k) {
+ if(rows<17||rows>512||n!=1152||k!=5120)return 0;
+ const auto s=space(rows,n,k);
+ return align256(s.total)+s.total;
+}
+cudaError_t nvfp4_project_gathered_pair(const __nv_bfloat16* input,int input_rows,
+ const int* row_indices,int rows,Nvfp4ProjectionView first,__nv_bfloat16* first_output,
+ Nvfp4ProjectionView second,__nv_bfloat16* second_output,void* workspace,size_t bytes,cudaStream_t stream) {
+ const auto needed=nvfp4_projection_gathered_pair_workspace_bytes(rows,first.n,first.k);
+ if(!needed||second.n!=first.n||second.k!=first.k)return cudaErrorNotSupported;
+ const auto aligned=[](const void* p,size_t alignment){return p&&reinterpret_cast<uintptr_t>(p)%alignment==0;};
+ const auto descriptor_valid=[&](Nvfp4ProjectionView w){
+  return w.weight&&w.block_scale&&
+         aligned(w.weight_scale_2,alignof(float))&&aligned(w.input_scale,alignof(float));
+ };
+ if(!aligned(input,alignof(__nv_bfloat16))||input_rows<1||!aligned(row_indices,alignof(int))||
+    !aligned(first_output,alignof(__nv_bfloat16))||!aligned(second_output,alignof(__nv_bfloat16))||
+    !aligned(workspace,256)||bytes<needed||!descriptor_valid(first)||!descriptor_valid(second))
+  return cudaErrorInvalidValue;
+ if(!aligned(first.weight,16)||!aligned(first.block_scale,16)||
+    !aligned(second.weight,16)||!aligned(second.block_scale,16))return cudaErrorNotSupported;
+ const auto first_space=space(rows,first.n,first.k),second_space=space(rows,second.n,second.k);
+ auto* first_base=static_cast<unsigned char*>(workspace);
+ auto* second_base=first_base+align256(first_space.total);
+ // All descriptor and selected-GEMM checks precede either clear. Unsupported
+ // operands can therefore use the old sequential path without partial work.
+ const auto first_args=arguments(padded(rows),first.n,first.k,first_base,first_base+first_space.s,
+                                 first.weight,first.block_scale,first_base+first_space.d);
+ const auto second_args=arguments(padded(rows),second.n,second.k,second_base,second_base+second_space.s,
+                                  second.weight,second.block_scale,second_base+second_space.d);
+ if(Gemm::can_implement(first_args)!=cutlass::Status::kSuccess||
+    Gemm::can_implement(second_args)!=cutlass::Status::kSuccess)return cudaErrorNotSupported;
+ auto result=cudaMemsetAsync(first_base,0,first_space.error+sizeof(int),stream);
+ if(result!=cudaSuccess)return result;
+ result=cudaMemsetAsync(second_base,0,second_space.error+sizeof(int),stream);
+ if(result!=cudaSuccess)return result;
+ quantize_gathered_pair<<<dim3((rows*(first.k/16)+127)/128,2),128,0,stream>>>(input,rows,first.k,
+  {first.input_scale,first_base,first_base+first_space.s,reinterpret_cast<int*>(first_base+first_space.error)},
+  {second.input_scale,second_base,second_base+second_space.s,reinterpret_cast<int*>(second_base+second_space.error)},
+  layout(padded(rows),first.k),row_indices,input_rows);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ result=project_quantized(rows,first,first_output,first_base,first_space,stream);
+ if(result!=cudaSuccess)return result;
+ return project_quantized(rows,second,second_output,second_base,second_space,stream);
 }
 cudaError_t nvfp4_project(const __nv_bfloat16* input,int rows,Nvfp4ProjectionView w,__nv_bfloat16* output,void* workspace,size_t bytes,cudaStream_t stream){
  return nvfp4_project_gathered(input,rows,nullptr,rows,w,output,workspace,bytes,stream);

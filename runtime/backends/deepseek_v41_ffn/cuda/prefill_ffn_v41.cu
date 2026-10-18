@@ -2120,6 +2120,13 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
   auto* full = f->ptr<__nv_bfloat16>(f->at.nv_up);
   auto* scratch = f->workspace + f->at.nv_scratch;
   const auto up_bytes = nvfp4_projection_workspace_bytes(512, kUpHalf, kHidden);
+  // layout() reserves this final region for the larger full-EP2 projection.
+  // Keep the allocation fixed; the paired experiment must fit its actual bound.
+  const auto reserved_scratch_bytes = f->at.total - f->at.nv_scratch;
+  static const bool paired_quantization = [] {
+    const char* value = std::getenv("MIRAGE_V41_NVFP4_PAIRED_GATHERED_QUANT");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+  }();
   const auto down_bytes = nvfp4_projection_workspace_bytes(512, kHalf, kInter);
   const int first_expert = waves.first_expert(wave), last_expert = waves.last_expert(wave);
   const auto piece = [&](int e, int& begin, int& end) {
@@ -2142,11 +2149,22 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
         const auto* row = f->ptr<int32_t>(f->at.pair_row) + pair;
         auto* gate_row = gate + static_cast<std::size_t>(local) * kUpHalf;
         auto* up_row = up + static_cast<std::size_t>(local) * kUpHalf;
-        status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(
-            x, f->rows, row, rows, colsplit_view(block + cs::w1_offset, 0), gate_row, scratch, up_bytes, stream);
-        if (status == cudaSuccess)
+        const auto w1 = colsplit_view(block + cs::w1_offset, 0);
+        const auto w3 = colsplit_view(block + cs::w3_offset, 2);
+        const auto paired_bytes = paired_quantization
+            ? mirage::backends::deepseek_v41_ffn::nvfp4_projection_gathered_pair_workspace_bytes(rows, kUpHalf, kHidden)
+            : 0;
+        status = cudaErrorNotSupported;
+        if (paired_bytes != 0 && paired_bytes <= reserved_scratch_bytes)
+          status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered_pair(
+              x, f->rows, row, rows, w1, gate_row, w3, up_row, scratch, reserved_scratch_bytes, stream);
+        if (status == cudaErrorNotSupported) {
           status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(
-              x, f->rows, row, rows, colsplit_view(block + cs::w3_offset, 2), up_row, scratch, up_bytes, stream);
+              x, f->rows, row, rows, w1, gate_row, scratch, up_bytes, stream);
+          if (status == cudaSuccess)
+            status = mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered(
+                x, f->rows, row, rows, w3, up_row, scratch, up_bytes, stream);
+        }
         if (status == cudaSuccess)
           status = mirage::backends::deepseek_v41_ffn::nvfp4_row_weighted_swiglu(
               gate_row, up_row, f->ptr<float>(f->at.pair_weight) + pair,

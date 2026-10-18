@@ -527,6 +527,7 @@ void bad_case(const Blocks& blocks, const Shared& shared, const Config& config, 
 int main() {
   check(cudaSetDevice(0), "device");
   const char* stage = std::getenv("MIRAGE_V41_NVFP4_STAGE_W2");
+  const char* paired = std::getenv("MIRAGE_V41_NVFP4_PAIRED_GATHERED_QUANT");
   Blocks blocks;
   make_blocks(blocks);
   const Shared shared;
@@ -561,6 +562,7 @@ int main() {
                  stage ? stage : "unset");
     return 1;
   }
-  std::printf("v41_nvfp4_colsplit_prefill_test: PASS (stage_w2=%s)\n", stage ? stage : "unset");
+  std::printf("v41_nvfp4_colsplit_prefill_test: PASS (stage_w2=%s paired_quant=%s)\n",
+              stage ? stage : "unset", paired ? paired : "unset");
   return 0;
 }
