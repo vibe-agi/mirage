@@ -125,14 +125,26 @@ def deepseek_v41_workspace_bytes() -> dict[str, int]:
     }
 
 
-def deepseek_v41_rank_graph_variant(tp_rank: int, *, column_split: bool = False) -> str:
+def _check_attention_profile(attention_profile: str, *, column_split: bool = False) -> None:
+    if attention_profile not in ("september_v1", "flash_1017_v1"):
+        raise MirageError("unsupported V4.1 attention profile")
+    if attention_profile == "flash_1017_v1" and column_split:
+        raise MirageError("1017 native attention requires EP2")
+
+
+def deepseek_v41_rank_graph_variant(tp_rank: int, *, column_split: bool = False,
+                                    attention_profile: str = "september_v1") -> str:
     _rank(tp_rank)
+    _check_attention_profile(attention_profile, column_split=column_split)
+    if attention_profile == "flash_1017_v1":
+        return f"deepseek-v41-flash-1017-text-decode-tp2-rank{tp_rank}"
     if column_split:
         return f"deepseek-v41-flash-text-decode-colsplit2-tp2-rank{tp_rank}"
     return f"deepseek-v41-flash-text-decode-tp2-rank{tp_rank}"
 
 
-def deepseek_v41_provider_contract(tp_rank: int, *, column_split: bool = False) -> dict[str, object]:
+def deepseek_v41_provider_contract(tp_rank: int, *, column_split: bool = False,
+                                   attention_profile: str = "september_v1") -> dict[str, object]:
     """The official TP2 provider contract hashed into a rank Plan's graph_sha256.
 
     These are the values compile_deepseek_v41_rank_plan derives for the one
@@ -142,6 +154,7 @@ def deepseek_v41_provider_contract(tp_rank: int, *, column_split: bool = False) 
     routed output halves are all-gathered instead of all-reduced.
     """
     rank = _rank(tp_rank)
+    _check_attention_profile(attention_profile, column_split=column_split)
     contract: dict[str, object] = {
         "execution_topology": "spmd-tp2-ep2-v1", "tp_world_size": DEEPSEEK_V41_TP_WORLD,
         "tp_rank": rank, "local_heads": 32, "csa2_head_chunk": 16,
@@ -154,6 +167,8 @@ def deepseek_v41_provider_contract(tp_rank: int, *, column_split: bool = False) 
         "engram_row_store": ("verified-random-access-artifact-v1" if rank == 0
                              else "peer-contributes-zero-v1"),
     }
+    if attention_profile == "flash_1017_v1":
+        contract["attention_profile"] = attention_profile
     if column_split:
         collectives = dict(contract["collectives"],
                            routed_experts="fp32-all-gather-columns",
@@ -271,11 +286,13 @@ def compile_deepseek_v41_rank_plan(
     max_positions: int,
     workspace_bytes: Mapping[str, int] | None = None,
     target_sm: str = "sm_121",
+    attention_profile: str = "september_v1",
 ) -> dict[str, object]:
     """Compile rank ``tp_rank``'s complete 40-layer C1 text graph."""
     if not isinstance(contract, DeepseekV41Contract):
         raise MirageError("DeepSeek Plan requires its validated source-family contract")
     rank = _rank(tp_rank)
+    _check_attention_profile(attention_profile)
     if target_sm != "sm_121":
         raise MirageError("DeepSeek rank Plan requires sm_121")
     if (type(max_positions) is not int or
@@ -292,6 +309,8 @@ def compile_deepseek_v41_rank_plan(
             raise MirageError("DeepSeek Plan workspace facts are malformed")
     _check_official_contract(contract)
     native_nvfp4 = isinstance(contract.expert, DeepseekV41Nvfp4ExpertContract)
+    if attention_profile == "flash_1017_v1" and native_nvfp4:
+        raise MirageError("1017 native attention requires native FP4")
     expert_kernel = _NVFP4_EXPERT_KERNEL if native_nvfp4 else _EXPERT_KERNEL
     expert_quantization = _NVFP4_EXPERT_QUANTIZATION if native_nvfp4 else _EXPERT_QUANTIZATION
     if native_nvfp4:
@@ -647,6 +666,8 @@ def compile_deepseek_v41_rank_plan(
         "buffers": buffers, "resident_operands": views, "nodes": nodes,
         "routed_domains": domains,
     }
+    if attention_profile == "flash_1017_v1":
+        graph["provider_contract"]["attention_profile"] = attention_profile
     graph_sha = hashlib.sha256(json.dumps(
         graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     plan = {
@@ -654,7 +675,8 @@ def compile_deepseek_v41_rank_plan(
         "identity": {"model_id": model_id, "revision": revision,
                      "source_layout_sha256": contract.source_layout_sha256,
                      "graph_sha256": graph_sha,
-                     "graph_variant": deepseek_v41_rank_graph_variant(rank),
+                     "graph_variant": deepseek_v41_rank_graph_variant(
+                         rank, attention_profile=attention_profile),
                      "target_sm": target_sm, "kernel_plugin_abi": 1,
                      "checkpoint_storage_dtype": "fp8-fp4-mixed",
                      "compute_dtype": "bf16", "accumulation_dtype": "fp32",
