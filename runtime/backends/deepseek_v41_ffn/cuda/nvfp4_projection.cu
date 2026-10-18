@@ -398,6 +398,10 @@ __global__ void colsplit_permute(Nvfp4ColsplitBatchM1 routes,unsigned char* base
  const __nv_bfloat16* staging){
  constexpr int n=int(colsplit::up_rows),k=int(colsplit::intermediate);
  const int route=blockIdx.z,i=blockIdx.x*blockDim.x+threadIdx.x;
+ // One writer per route resets this down projection's scratch before the
+ // same-stream quantization. A previous token's NaN must not poison this one;
+ // the caller's separate sticky nonfinite flag is preserved.
+ if(i==0) reinterpret_cast<int*>(base)[3*route+1]=0;
  if(i<k) reinterpret_cast<__nv_bfloat16*>(base+s.activation)[size_t(route)*k+i]=
   staging[(size_t(i/n)*routes.count+route)*n+i%n];
 }

@@ -2067,7 +2067,9 @@ void test_colsplit_m1() {
     std::copy_n(host1.data() + cs::down_rows, cs::down_rows, result.data() + cs::down_rows);
     return result;
   };
-  for (const Input kind : {random_x, nan_x}) {
+  // A bad token 0 must not poison finite token 1 when the launch queues all
+  // ups before all downs. Reuse both instances for finite input afterward too.
+  for (const Input kind : {random_x, nan_x, random_x}) {
     set_inputs(kind);
     for (const auto splits : {std::array<unsigned, 2>{2, 5}, {6, 0}, {3, 3}}) {
       const std::array<std::array<std::uint32_t, 6>, 2> experts{experts_for(splits[0], 0),
