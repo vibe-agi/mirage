@@ -309,7 +309,7 @@ struct ColsplitRun {
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "colsplit stream");
     const auto bytes = mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend::nvfp4_v1, config.rows, config.ring);
     Device workspace(bytes), branch(static_cast<std::size_t>(config.rows) * kHidden * 2);
-    const MirageV41PrefillColsplit split{rank, peer, loopback_gather};
+    const MirageV41PrefillColsplit split{rank, peer, loopback_gather, nullptr};
     MirageV41PrefillFfn* ffn{};
     check(mirage_v41_prefill_ffn_create_colsplit(config.rows, config.ring, config.wave_target, &split, workspace.data,
                                                  bytes, &ffn),
