@@ -35,6 +35,11 @@ from mirage.adapters.deepseek_v41_nvfp4 import MODEL_ID, REVISION
 from mirage.adapters.deepseek_v41_nvfp4_pack import (
     KERNEL_ID, QUANTIZATION_ID, Nvfp4KernelLayout, load_nvfp4_kernel_layout,
 )
+from mirage.adapters.deepseek_v41_native_promotion import (
+    derive_native_profile, validate_native_profile_document,
+)
+from mirage.adapters.deepseek_v41_native_source import _check_native_exclusions
+from mirage.adapters.deepseek_v41_composition_profile import load_native_expert_layout
 from mirage.errors import MirageError
 from mirage.model_binding import (
     ModelLocalBindingReceipt, bind_model_package, validate_model_binding,
@@ -325,6 +330,232 @@ def validate_nvfp4_profile(stage: Path, profile: dict, *, layout: Nvfp4KernelLay
     expected['profile_sha256'] = _digest(expected)
     if profile != expected:
         raise MirageError('NVFP4 startup profile differs from actual stage facts')
+    return profile
+
+
+def _check_native_stage_namespace(stage):
+    _check_native_exclusions(stage)
+    for name in ('nvfp4-profile.json', 'colsplit-provenance.json'):
+        path = stage/name
+        _require(not path.exists() and not path.is_symlink(), f'native stage must not contain {name}')
+
+
+def _native_package_provenance(stage, rank, documents, *, composition):
+    try:
+        return _native_package_provenance_checked(stage, rank, documents, composition=composition)
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        raise MirageError('native retained package provenance is malformed') from exc
+
+
+def _native_package_provenance_checked(stage, rank, documents, *, composition):
+    """Admit retained source/producer/literal joins without reopening raw shards."""
+    from ..native_package import native_build_identity, _LITERAL_SOURCE_SHA256, _ROPE_BYTES, _ROPE_SHA256
+    from mirage.model_composition import source_receipt_bytes, source_receipt, parse_composition_lock
+    from mirage.adapters.deepseek_v41_plan import deepseek_v41_graph_sha256, deepseek_v41_provider_contract
+    from mirage.adapters.deepseek_v41_composition_profile import validate_native_profile
+    from .stage import _native_profile
+    composition = parse_composition_lock(composition.to_dict())
+    selected = composition.source
+    profile = _native_profile(composition)
+    layout = load_native_expert_layout(stage/'kernel-layout.json')
+    _require(_json(stage/'source-lock.json') == selected.to_dict(), 'native source lock differs')
+    for name in profile.metadata_filenames:
+        row = next((f for f in selected.files if f.path == name), None)
+        _require(row is not None, 'native source metadata absent from lock')
+        pin = _pin(stage/name, row.sha256)
+        _require(pin.file.size == row.bytes, 'native source metadata size differs')
+    validate_native_profile(documents['config.json'])
+    root, plan = documents['model/model.index.json'], documents['model/plan.json']
+    resident = documents['model/resident/index.json']
+    expert = documents['model/' + root['experts'][0]['relative_path']]
+    identity = root['identity']
+    _require(identity['model_id'] == selected.model_id and identity['revision'] == selected.revision and
+        identity['source_layout_sha256'] == selected.normalized_layout_sha256 and
+        identity['tokenizer_sha256'] == selected.tokenizer_sha256 and
+        identity['graph_variant'] == f'deepseek-v41-flash-1017-text-decode-tp2-rank{rank}' and
+        root['compiler_id'] == 'mirage.deepseek_v41.rank_local_text.v1' and
+        resident['compiler_id'] == 'mirage.deepseek_v41.rank_resident.v1' and
+        len(resident['views']) == 1219 and resident['pack_bytes'] == 6473715712,
+        'native model/resident source/geometry differs')
+    _require(identity['graph_sha256'] == deepseek_v41_graph_sha256(plan,
+        config_canonical_sha256=selected.config_sha256,
+        provider_contract=deepseek_v41_provider_contract(rank, attention_profile=profile.attention_profile)),
+        'native plan graph/source digest differs')
+    producer = documents['package-identity.json']
+    expected = dict(schema_version=1, kind='deepseek-v41-native-rank-package',
+        model_id=selected.model_id, revision=selected.revision, tp_rank=rank,
+        architecture_profile=profile.profile_id, attention_profile=profile.attention_profile,
+        target_sm=layout.target_sm, code_arch=layout.code_arch,
+        kernel_id=layout.kernel_id, quantization_id=layout.quantization_id,
+        layout_sha256=layout.layout_sha256, kernel_layout_sha256=layout.layout_sha256,
+        source_layout_sha256=selected.normalized_layout_sha256, config_sha256=selected.config_sha256,
+        index_sha256=selected.audit.original_index_sha256,
+        original_index_sha256=selected.audit.original_index_sha256,
+        normalized_index_sha256=selected.audit.normalized_index_sha256,
+        source_inventory_sha256=selected.audit.inspection_inventory_sha256,
+        plan_sha256=_pin(stage/'model/plan.json').sha256, tokenizer_sha256=selected.tokenizer_sha256,
+        source_receipt_sha256=hashlib.sha256(source_receipt_bytes(selected)).hexdigest(),
+        source_lock_sha256=selected.source_sha256, source_authority='adopted-local-bytes',
+        authority_sha256=selected.source_sha256, build_identity_sha256=_digest(native_build_identity(layout)))
+    producer_fields = set(expected) | {'source_operand_manifest_sha256', 'physical_manifest_sha256', 'resident_inputs_sha256'}
+    _require(set(producer) == producer_fields and
+        _digest({k: producer.get(k) for k in expected}) == _digest(expected),
+        'native producer source/build identity differs')
+    _require(producer['resident_inputs_sha256'] == _digest({
+        'schema_version': 1, 'kind': 'deepseek-v41-rank-resident-inputs',
+        'model_id': selected.model_id, 'revision': selected.revision, 'tp_rank': rank,
+        'source_layout_sha256': selected.normalized_layout_sha256,
+        'kernel_layout_sha256': layout.layout_sha256, 'index_sha256': selected.audit.original_index_sha256,
+        'operands': plan['resident_operands']}), 'native producer resident-input joins differ')
+    _require(expert['compiler_id'] == 'mirage.deepseek_v41.fp4_direct.v1' and
+        expert['kernel_id'] == layout.kernel_id and expert['quantization_id'] == layout.quantization_id and
+        expert['config_sha256'] == selected.config_sha256 and
+        expert['target_sm'] == layout.target_sm and expert['kernel_plugin_abi'] == 1 and
+        expert['alignment'] == layout.alignment and expert['pack_gap_bytes'] == 0 and
+        expert['pack_bytes'] == expert['data_bytes'] == 7680*layout.block_bytes and
+        expert['padding_bytes'] == 0 and
+        expert['model_id'] == selected.model_id and expert['revision'] == selected.revision and
+        expert['source_layout_sha256'] == selected.normalized_layout_sha256 and
+        expert['quantization'] == {'method': 'fp4', 'weight': 'e2m1-packed', 'scale': 'e8m0',
+            'group_size': 32, 'online_repack': False, 'layout_sha256': layout.layout_sha256,
+            'source_layout_sha256': selected.normalized_layout_sha256} and
+        expert['arena_slot_bytes'] == layout.block_bytes and
+        expert['workspace'] == {'bytes_per_token': layout.workspace_bytes_per_token, 'max_tokens': 1} and
+        len(expert['blocks']) == 7680 and expert['owner'] == f'rank{rank}',
+        'native expert ABI/owner geometry differs')
+    owned = {(l, e) for l in range(40) for e in range(rank*192, (rank+1)*192)}
+    _require({(b['layer_id'], b['expert_id']) for b in expert['blocks']} == owned,
+        'native expert owner closure differs')
+    for block in expert['blocks']:
+        views = {v['role']: v for v in block['tensors']}
+        _require(len(block['tensors']) == len(views) == len(layout.views) and
+            set(views) == {v.role for v in layout.views} and block['stored_bytes'] == block['useful_bytes'] == layout.block_bytes and block['padding_bytes'] == 0,
+            'native expert view closure differs')
+        for v in layout.views:
+            _require(all(views[v.role][key] == value for key, value in v.to_dict().items()),
+                'native expert registered view differs')
+    provenance = documents['stage-provenance.json']
+    source = documents['source-verification.json']
+    _require(type(source.get('schema_version')) is int and source['schema_version'] == 1 and
+        source.get('kind') == 'deepseek-v41-native-source-verification' and
+        source.get('model_id') == selected.model_id and source.get('revision') == selected.revision and
+        source.get('source_lock_sha256') == selected.source_sha256 and
+        source.get('source_authority') == 'adopted-local-bytes' and
+        source.get('acquisition_sha256') == hashlib.sha256(source_receipt_bytes(selected)).hexdigest() and
+        source.get('audit') == selected.audit.to_dict() and
+        source.get('normalized_source_layout_sha256') == selected.normalized_layout_sha256 and
+        source.get('files') == {f['path']: f for f in source_receipt(selected)['files']} and
+        source.get('model_executed') is False, 'native retained source provenance differs')
+    literal = documents['literal-provenance.json']
+    expected_literal = dict(schema_version=1, kind='deepseek-v41-native-literal-verification',
+        architecture_profile=profile.profile_id, attention_profile=profile.attention_profile,
+        model_id=selected.model_id, revision=selected.revision, source_lock_sha256=selected.source_sha256,
+        config_sha256=selected.config_sha256, source_code_sha256=_LITERAL_SOURCE_SHA256,
+        kernel_layout_sha256=layout.layout_sha256,
+        rope_inputs=dict(positions=1048576, rope_head_dim=64, compress_rope_theta=160000,
+            rope_factor=16, rope_original_seq_len=65536, rope_beta_fast=32, rope_beta_slow=1),
+        engram_inputs=dict(layer_ids=[1,14], max_ngram_size=4, heads=8,
+            num_embeddings=[384006168,384016682], vocab_size=129280, pad_id=2, compressed_vocab_size=99092),
+        mode='verified-existing-literal-bytes', generator_executed=False)
+    _require(_digest({k: literal.get(k) for k in expected_literal}) == _digest(expected_literal),
+        'native retained literal source/semantics differs')
+    for name in ('rope-generation-receipt.json', 'engram-hash-receipt.json'):
+        _pin(stage/'literal-inputs'/name, literal['original_receipt_sha256'][name])
+    rope = documents['literal-inputs/rope-generation-receipt.json']
+    hash_receipt = documents['literal-inputs/engram-hash-receipt.json']
+    _require(rope.get('kind') == 'deepseek-v41-compressed-rope-literal' and
+        rope.get('positions') == POSITIONS and rope.get('row_bytes') == 256 and
+        rope.get('bytes') == _ROPE_BYTES and rope.get('sha256') == _ROPE_SHA256 and
+        literal['original_generator_provenance']['rope_receipt'] == rope and
+        hash_receipt.get('engram_source_sha256') == _LITERAL_SOURCE_SHA256['inference/engram.py'] and
+        hash_receipt.get('tokenizer_json_sha256') == selected.tokenizer_sha256,
+        'native original literal receipt bindings differ')
+    hc = hash_receipt.get('contract', {})
+    _require(all(hc.get('pad_compressed_id' if k == 'pad_id' else k) == v
+        for k, v in expected_literal['engram_inputs'].items()
+        if k in ('layer_ids', 'max_ngram_size', 'heads', 'compressed_vocab_size', 'pad_id')),
+        'native original Engram receipt semantics differ')
+    views = {v['view_id']: v for v in resident['views']}
+    from .stage import HASH_LITERALS, HASH_RECEIPT_SHA
+    _pin(stage/'literal-inputs/engram-hash-receipt.json', HASH_RECEIPT_SHA)
+    _require(set(literal['literal_sha256']) == set(HASH_LITERALS) | {'resident.rope.compressed'} and all(name in views and views[name]['sha256'] == digest
+        for name, digest in literal['literal_sha256'].items()), 'native resident literal bindings differ')
+    transform = provenance['transform_contract']
+    _require(all(transform.get(k) == v for k, v in literal.items()) and
+        transform.get('plan_sha256') == producer['plan_sha256'] and
+        transform.get('source_layout_sha256') == selected.normalized_layout_sha256 and
+        transform.get('kernel_layout_sha256') == layout.layout_sha256 and
+        transform.get('source_audit') == selected.audit.to_dict() and
+        transform.get('tokenizer_sha256') == selected.tokenizer_sha256 and
+        transform.get('tp_rank') == rank, 'native retained transform joins differ')
+
+
+def _native_stage_documents(stage, rank, *, composition):
+    """Reusable native admission seam; the base remains composition independent."""
+    from .stage import _native_profile, _validate_stage_provenance
+    _native_profile(composition)
+    _validate_stage_provenance(Path(stage), rank, composition=composition)
+    stage = Path(stage).expanduser().resolve()
+    _check_native_stage_namespace(stage)
+    verify_model_package(stage/'model', payload_hashes=False)
+    root = _json(stage/'model/model.index.json')
+    _require(len(root['experts']) == 1, 'native stage requires one expert pool')
+    names = {'model/model.index.json', 'stage-provenance.json', 'config.json', 'kernel-layout.json',
+        'model.safetensors.index.json', 'package-identity.json', 'source-verification.json',
+        'literal-provenance.json', 'literal-inputs/rope-generation-receipt.json',
+        'literal-inputs/engram-hash-receipt.json', 'source-lock.json', 'mounts.json', 'byte-audit.json'}
+    names.update('model/'+child['relative_path'] for child in [root['plan'], root['resident'], *root['experts']])
+    pins = tuple(_pin(stage/name) for name in names)
+    documents = {name: _json(stage/name) for name in names}
+    _native_package_provenance(stage, rank, documents, composition=composition)
+    _require(documents['mounts.json'].get('model_index_sha256') == _pin(stage/'model/model.index.json').sha256,
+        'native mounts package differs')
+    _validate_mounts(documents['mounts.json'], documents)
+    _check_pins(pins)
+    _check_native_stage_namespace(stage)
+    return stage, documents
+
+
+def prepare_composition_profile(stage, *, composition, rank, resident_states,
+        mem_total_bytes, additional_host_reserve_bytes, scheduling) -> dict:
+    stage, documents = _native_stage_documents(stage, rank, composition=composition)
+    names = tuple(documents) + ('binding.json',)
+    pins = tuple(_pin(stage/name) for name in names)
+    root_sha = _pin(stage/'model/model.index.json').sha256
+    binding = ModelLocalBindingReceipt.from_dict(_json(stage/'binding.json'))
+    validate_model_binding(stage/'model', binding, expected_model_index_sha256=root_sha)
+    root = documents['model/model.index.json']
+    plan = documents['model/plan.json']
+    expert = documents['model/' + root['experts'][0]['relative_path']]
+    deployment = {name: _pin(stage/name).sha256 for name in names}
+    deployment.update(model_index_sha256=root_sha, plan_sha256=_pin(stage/'model/plan.json').sha256,
+        resident_pack_sha256=documents['model/resident/index.json']['pack_sha256'],
+        expert_pack_sha256=expert['pack_sha256'], tokenizer_sha256=plan['identity']['tokenizer_sha256'])
+    result = derive_native_profile(plan=plan, rank=rank, model_index_sha256=root_sha,
+        plan_sha256=_pin(stage/'model/plan.json').sha256,
+        resident_pack_bytes=root['totals']['resident_pack_bytes'], expert_block_count=len(expert['blocks']),
+        activation=_json(stage/'activation.json'), deployment=deployment, resident_states=resident_states,
+        mem_total_bytes=mem_total_bytes, source_lock_sha256=composition.source.source_sha256,
+        additional_host_reserve_bytes=additional_host_reserve_bytes, scheduling=scheduling)
+    _check_pins(pins)
+    _check_native_stage_namespace(stage)
+    return result
+
+
+def validate_composition_profile(stage, profile, *, composition) -> dict:
+    validate_native_profile_document(profile)
+    stage = Path(stage).expanduser().resolve()
+    pins = tuple(_pin(stage/name) for name in ('activation.json', 'memory-budget.json', 'runtime-profile.json'))
+    _require(_json(stage/'activation.json') == profile['activation'] and
+        _json(stage/'memory-budget.json') == profile['memory_budget'] and
+        _json(stage/'runtime-profile.json') == profile,
+        'native startup stage allocation/profile differs')
+    expected = prepare_composition_profile(stage, composition=composition, rank=profile['rank'],
+        resident_states=profile['resident_states'], mem_total_bytes=profile['mem_total_bytes'],
+        additional_host_reserve_bytes=profile['additional_host_reserve_bytes'], scheduling=profile['scheduling'])
+    _require(_digest(profile) == _digest(expected), 'native startup profile differs from actual admitted stage facts')
+    _check_pins(pins)
+    _check_native_stage_namespace(stage)
     return profile
 
 

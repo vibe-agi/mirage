@@ -55,7 +55,10 @@ from mirage.adapters.deepseek_v41_nvfp4_source import (
     VerifiedNvfp4Source, load_locked_nvfp4_source, METADATA_WARNING,
     _identity, _observe, _check_files, _verify_scalar_operands,
 )
-from .prepare import prepare_nvfp4_profile, validate_nvfp4_profile, _derive_profile, _publish_immutable
+from .prepare import (prepare_nvfp4_profile, validate_nvfp4_profile, _derive_profile, _publish_immutable,
+    prepare_composition_profile, validate_composition_profile, _native_stage_documents,
+    _check_native_stage_namespace)
+from mirage.adapters.deepseek_v41_native_promotion import derive_native_profile
 
 TOKENIZER_SHA256 = 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b'
 POSITIONS = 1_048_576
@@ -730,9 +733,10 @@ def assemble_composition_stage(source: Path, *, inputs: Path, composition: Compo
     return _publish(output, build)
 
 
-def _validate_stage_provenance(stage, rank):
+def _validate_stage_provenance(stage, rank, *, composition=None):
     provenance = _json(stage/'stage-provenance.json','stage provenance')
-    _require(provenance.get('kind') == 'deepseek-v41-nvfp4-native-stage' and
+    expected_kind = 'deepseek-v41-nvfp4-native-stage' if composition is None else 'deepseek-v41-native-stage'
+    _require(provenance.get('kind') == expected_kind and
              provenance.get('tp_rank') == rank and provenance.get('state') == 'incomplete-unbound' and
              provenance.get('model_executed') is False, 'stage assembly provenance differs')
     files = provenance.get('stage_files')
@@ -742,6 +746,28 @@ def _validate_stage_provenance(stage, rank):
     identities = _observe(stage,set(files)|{'stage-provenance.json'})
     _require(all(_sha(stage/name) == digest for name,digest in files.items()), 'assembled stage metadata changed')
     _require(_sha(stage/'model/model.index.json') == provenance['model_index_sha256'], 'stage root differs')
+    if composition is not None:
+        profile = _native_profile(composition)
+        _check_native_stage_namespace(stage)
+        transform = provenance.get('transform_contract', {})
+        _require(provenance.get('architecture_profile') == profile.profile_id and
+            provenance.get('attention_profile') == profile.attention_profile and
+            provenance.get('source_lock_sha256') == composition.source.source_sha256 and
+            transform.get('source_lock_sha256') == composition.source.source_sha256,
+            'native stage source/profile differs')
+        root = _json(stage/'model/model.index.json', 'native root')
+        resident = _json(stage/'model/resident/index.json', 'native resident')
+        expert = _json(stage/'model'/root['experts'][0]['relative_path'], 'native expert')
+        _require(provenance.get('resident_pack_sha256') == resident['pack_sha256'] and
+            provenance.get('expert_pack_sha256') == expert['pack_sha256'], 'native stage payload provenance differs')
+        for name, field in (('source-verification.json', 'source_verification_sha256'),
+                ('literal-provenance.json', 'literal_provenance_sha256'),
+                ('package-identity.json', 'expert_producer_identity_sha256')):
+            _require(_sha(stage/name) == provenance.get(field), 'native stage retained provenance differs')
+        literal = _json(stage/'literal-provenance.json', 'native literal')
+        _require(all(_sha(stage/'literal-inputs'/name) == literal['original_receipt_sha256'][name]
+            for name in ('rope-generation-receipt.json', 'engram-hash-receipt.json')),
+            'native stage original literal receipts differ')
     return provenance,identities
 
 
@@ -831,6 +857,125 @@ def bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total_
     try:
         os.close(descriptor)
         return _bind_nvfp4_stage(stage, rank=rank, resident_states=resident_states, mem_total_bytes=mem_total_bytes,composition=composition)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _bind_composition_stage(stage, *, composition, rank, resident_states, mem_total_bytes,
+        additional_host_reserve_bytes, scheduling):
+    _rank(rank)
+    _native_profile(composition)
+    _check_native_stage_namespace(stage)
+    _require(not (stage/'publication.json').exists() and not (stage/'publication.json').is_symlink(),
+        'refusing to overwrite an existing sealed stage')
+    generated = ('binding.json', 'activation.json', 'memory-budget.json', 'runtime-profile.json')
+    forbidden = ('composition-lock.json', 'composition-receipt.json', 'overlay-manifest.json',
+        'overlay-provenance.json', 'overlay-verification.json', '.publication.json.tmp')
+    _require(not any((stage/name).exists() or (stage/name).is_symlink()
+        for name in (*generated, *forbidden)), 'partial binding or composition exists; use a new base stage')
+    provenance, identities = _validate_stage_provenance(stage, rank, composition=composition)
+    _native_stage_documents(stage, rank, composition=composition)
+    root_sha = provenance['model_index_sha256']
+    model = stage/'model'
+    # Payload ownership stays with the caller: verify, never copy or mount.
+    verify_model_package(model, payload_hashes=True)
+    runtime = describe_model_runtime_package(model)
+    _require(len(runtime.expert_pools) == 1, 'native stage requires one expert pool')
+    plan = _json(model/'plan.json', 'native plan')
+    pool = runtime.expert_pools[0]
+    activation = {'schema_version': 1, 'runtime_abi': 'mirage-model-runtime-v1',
+        'target': plan['identity'], 'model_package_dir': 'model', 'binding_receipt': 'binding.json',
+        'model_index_sha256': root_sha,
+        'limits': {'sessions': 1, 'positions': POSITIONS, 'cuda_uma_ceiling_bytes': mem_total_bytes},
+        'expert_pools': [{'pool_id': 'text-routed', 'kernel_id': pool.kernel_id,
+            'quantization_id': pool.quantization_id, 'slots': 1, 'stream_slots': 0,
+            'demand_slots': 1, 'prewarm_blocks': 0}],
+        'io': {'mode': 'io-uring-direct', 'queue_depth': 1, 'register_files': True,
+            'register_buffers': 'disabled'},
+        'integrity': {'activation': 'verified-model-binding', 'fault': 'retained-fd'}}
+    derived = derive_native_profile(plan=plan, rank=rank, model_index_sha256=root_sha,
+        plan_sha256=_sha(model/'plan.json'), resident_pack_bytes=runtime.resident_pack_bytes,
+        expert_block_count=runtime.expert_block_count, activation=activation, deployment={},
+        resident_states=resident_states, mem_total_bytes=mem_total_bytes,
+        source_lock_sha256=composition.source.source_sha256, scheduling=scheduling,
+        additional_host_reserve_bytes=additional_host_reserve_bytes)
+    mounts = _json(stage/'mounts.json', 'native mounts')['mounts']
+    # Only the small mounted-file set is retained here; no repeated full source
+    # rehash is needed for a namespace recheck at the publication boundary.
+    source_pins = []
+    for row in mounts:
+        path = Path(row['source']).expanduser().absolute()
+        if path.exists() or path.is_symlink():
+            source_pins.append((path, _identity(path)))
+    generated_identities = None
+    def check_boundary():
+        _check_files(stage, identities)
+        if generated_identities is not None:
+            _check_files(stage, generated_identities)
+        _check_native_stage_namespace(stage)
+        for path, identity in source_pins:
+            _require(_identity(path) == identity, 'native mounted source changed during binding')
+            _check_native_exclusions(path.parent)
+    check_boundary()
+    completion_created = False
+    try:
+        binding = bind_model_package(model, stage/'binding.json', expected_model_index_sha256=root_sha)
+        validate_model_binding(model, binding, expected_model_index_sha256=root_sha)
+        _put(stage/'activation.json', derived['activation'])
+        _put(stage/'memory-budget.json', derived['memory_budget'])
+        profile = prepare_composition_profile(stage, composition=composition, rank=rank,
+            resident_states=resident_states, mem_total_bytes=mem_total_bytes,
+            additional_host_reserve_bytes=additional_host_reserve_bytes, scheduling=scheduling)
+        _put(stage/'runtime-profile.json', profile)
+        validate_composition_profile(stage, profile, composition=composition)
+        validate_model_activation(parse_model_activation_manifest(profile['activation'], base=stage))
+        generated_identities = _observe(stage, generated)
+        check_boundary()
+        validate_model_binding(model, binding, expected_model_index_sha256=root_sha)
+        completion = {'schema_version': 1, 'kind': 'deepseek-v41-native-stage-completion',
+            'tp_rank': rank, 'architecture_profile': composition.recipe.architecture_profile,
+            'attention_profile': 'flash_1017_v1', 'source_lock_sha256': composition.source.source_sha256,
+            'model_index_sha256': root_sha, 'stage_provenance_sha256': _sha(stage/'stage-provenance.json'),
+            'binding_sha256': _sha(stage/'binding.json'), 'profile_sha256': profile['profile_sha256'],
+            'activation_sha256': profile['activation_sha256'],
+            'memory_budget_sha256': profile['memory_budget_sha256'], 'resident_states': resident_states,
+            'positions': profile['positions'], 'mem_total_bytes': mem_total_bytes,
+            'slot_count': profile['slot_count'], 'stream_slots': profile['stream_slots'],
+            'slot_bytes': profile['slot_bytes'], 'model_executed': False}
+        for name in generated:
+            with (stage/name).open('rb') as stream: os.fsync(stream.fileno())
+        _fsync_directory(stage)
+        temporary = stage/'.publication.json.tmp'
+        _put(temporary, completion)
+        with temporary.open('rb') as stream: os.fsync(stream.fileno())
+        check_boundary()
+        validate_model_binding(model, binding, expected_model_index_sha256=root_sha)
+        os.link(temporary, stage/'publication.json')
+        completion_created = True
+        temporary.unlink()
+        _fsync_directory(stage)
+        check_boundary()
+        return completion
+    except BaseException:
+        for name in (*generated, '.publication.json.tmp', *(('publication.json',) if completion_created else ())):
+            (stage/name).unlink(missing_ok=True)
+        raise
+
+
+def bind_composition_stage(stage, *, composition, rank, resident_states,
+        mem_total_bytes, additional_host_reserve_bytes, scheduling) -> dict:
+    stage = Path(stage).expanduser().resolve()
+    _require(stage.is_dir(), 'bind requires an existing assembled stage')
+    lock = stage/'.bind.lock'
+    try:
+        descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise MirageError('stage bind is already in progress (exclusive .bind.lock)') from exc
+    try:
+        os.close(descriptor)
+        return _bind_composition_stage(stage, composition=composition, rank=rank,
+            resident_states=resident_states, mem_total_bytes=mem_total_bytes,
+            additional_host_reserve_bytes=additional_host_reserve_bytes, scheduling=scheduling)
     finally:
         lock.unlink(missing_ok=True)
 
