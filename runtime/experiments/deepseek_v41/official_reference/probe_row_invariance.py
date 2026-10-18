@@ -34,7 +34,13 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import indexer_order  # noqa: E402
-from official_source import environment, load_official, set_globals  # noqa: E402
+from official_source import (  # noqa: E402
+    REVISION,
+    SOURCE_REVISIONS,
+    environment,
+    load_official,
+    set_globals,
+)
 
 DEVICE = "cuda"
 ONLY: tuple[str, ...] = ()
@@ -597,6 +603,7 @@ def main() -> None:
         "--device", default="cuda", help="cpu only smoke-tests the code paths"
     )
     parser.add_argument("--kernel-override", type=Path, help="CPU smoke tests only")
+    parser.add_argument("--source-revision", choices=SOURCE_REVISIONS, default=REVISION)
     parser.add_argument("--only", default="", help="comma list of test-name prefixes")
     args = parser.parse_args()
     if args.output.exists():
@@ -611,7 +618,9 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
     official, kernel, provenance = load_official(
-        args.model, kernel_override=args.kernel_override
+        args.model,
+        kernel_override=args.kernel_override,
+        source_revision=getattr(args, "source_revision", REVISION),
     )
     set_globals(official, torch, world=1, rank=0)
     torch.set_default_device(DEVICE)

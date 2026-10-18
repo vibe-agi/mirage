@@ -11,6 +11,14 @@ their value+0 normalisation, FP32 all-gather of the LM head) -- for a token sche
                 offline position/cache/mask adapter), then stepwise tokens; only to
                 reproduce the frozen p513 Oracle (aligned_c16.py).
 
+The September source revision remains the default. To select authenticated 1017
+source explicitly (source verification does not authenticate checkpoint payloads):
+
+    python3 runtime/experiments/deepseek_v41/official_reference/reference.py \\
+      /path/to/authenticated-1017 /path/to/new-reference-output \\
+      --source-revision 1bae0e1088993b9b82de08f59de5be5a34e42170 \\
+      --tokens 0,1 --decode 0
+
 Execution is layer-major with exact token-major semantics (engine.py).  Contract R-own
 (default ``--index-k-policy owner``): every index-key owner (layers 2/8/14/20) scores against
 its OWN index keys, as the official start_pos == 0 prefill does.  ``--index-k-policy
@@ -57,6 +65,8 @@ import tp2  # noqa: E402
 from engine import Layout, Runner, Step, plan_passes  # noqa: E402
 from official_source import (  # noqa: E402
     Checkpoint,
+    REVISION,
+    SOURCE_REVISIONS,
     environment,
     file_sha256,
     install_gb10_sparse_attention,
@@ -701,7 +711,9 @@ def run(args) -> None:
         torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
     official, kernel, provenance = load_official(
-        args.model, kernel_override=args.kernel_override
+        args.model,
+        kernel_override=args.kernel_override,
+        source_revision=getattr(args, "source_revision", REVISION),
     )
     install_gb10_sparse_attention(official, torch)
     set_globals(official, torch, world=2, rank=0)
@@ -1421,6 +1433,7 @@ def main() -> None:
     )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--kernel-override", type=Path, help="CPU unit tests only")
+    parser.add_argument("--source-revision", choices=SOURCE_REVISIONS, default=REVISION)
     parser.add_argument(
         "--indexer-score-lib",
         help="contract R-idx: .so with mirage_v41_indexer_score, or .py score(q, kv)",

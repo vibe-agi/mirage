@@ -3,9 +3,10 @@
 Offline reference tooling only; nothing here enters online Mirage.
 
 * Source: ``inference/{model,kernel,engram}.py`` and ``inference/config.json`` of
+  the two explicitly selected, pinned official revisions below. The default remains
   deepseek-ai/DeepSeek-V4.1-Flash revision dba1be0a..., as frozen by the V4.1 bring-up
-  (reports/deepseek-v41-flash-admission-20260919/bounded-inputs/reference).  The SHA-256
-  pins below are the ones every frozen V4.1 TP2 Oracle receipt records.
+  (reports/deepseek-v41-flash-admission-20260919/bounded-inputs/reference). The legacy
+  SHA-256 constants retain the pins every frozen V4.1 TP2 Oracle receipt records.
 * ``image_processor`` / ``vision`` are replaced by text-only stubs (constructing a vision
   module fails closed), exactly as the frozen Oracle drivers do.
 * GB10 has 101,376 B of opt-in shared memory; the official ``sparse_attn`` launch for the
@@ -28,7 +29,8 @@ import struct
 import sys
 import types
 from pathlib import Path
-from types import ModuleType
+from types import MappingProxyType, ModuleType
+from typing import NamedTuple
 
 REVISION = "dba1be0a40aa45a94ad051997016db3960a90277"
 OFFICIAL_MODEL_SHA = "4e9ae23620edc8028ccc5d5fef552ab7fdc7dcd6f79608754fe9f67644056f65"
@@ -36,6 +38,41 @@ OFFICIAL_KERNEL_SHA = "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed48453
 OFFICIAL_ENGRAM_SHA = "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"
 INFERENCE_CONFIG_SHA = (
     "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"
+)
+
+
+class _SourceSpec(NamedTuple):
+    model_id: str
+    revision: str
+    model_sha256: str
+    kernel_sha256: str
+    engram_sha256: str
+    config_sha256: str
+
+
+SOURCE_REVISIONS = (
+    REVISION,
+    "1bae0e1088993b9b82de08f59de5be5a34e42170",
+)
+_SOURCE_SPECS = MappingProxyType(
+    {
+        REVISION: _SourceSpec(
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            REVISION,
+            OFFICIAL_MODEL_SHA,
+            OFFICIAL_KERNEL_SHA,
+            OFFICIAL_ENGRAM_SHA,
+            INFERENCE_CONFIG_SHA,
+        ),
+        SOURCE_REVISIONS[1]: _SourceSpec(
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            SOURCE_REVISIONS[1],
+            "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d",
+            "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455",
+            "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897",
+            "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809",
+        ),
+    }
 )
 INDEX_SHA = "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8"
 TOKENIZER_SHA = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
@@ -88,29 +125,45 @@ def text_only_stubs() -> None:
 
 
 def load_official(
-    root: Path, *, kernel_override: Path | None = None, verify: bool = True
+    root: Path,
+    *,
+    kernel_override: Path | None = None,
+    verify: bool = True,
+    source_revision: str = REVISION,
 ) -> tuple[ModuleType, ModuleType, dict]:
     """Import ``engram``, ``kernel`` and ``model`` from ``root/inference``.
 
     ``kernel_override`` replaces the TileLang kernel module (CPU unit tests only);
-    the provenance then records that no official kernel executed.
+    the provenance then records that no official kernel executed. ``source_verified``
+    is true only when all selected official sources/config passed verification and
+    no kernel override is used. It makes no claim about checkpoint payloads.
     """
+    require(source_revision in _SOURCE_SPECS, "unsupported source revision")
+    selected = _SOURCE_SPECS[source_revision]
+    require(
+        verify or source_revision == REVISION,
+        "source verification is required for 1017",
+    )
     inference = root / "inference"
     sources = {
         name: (inference / f"{name}.py").read_bytes()
         for name in ("model", "kernel", "engram")
     }
+    config = (inference / "config.json").read_bytes()
+    digests = {name: sha256(payload) for name, payload in sources.items()}
+    config_digest = sha256(config)
     if verify:
         require(
-            sha256(sources["model"]) == OFFICIAL_MODEL_SHA, "official model.py differs"
+            digests["model"] == selected.model_sha256, "official model.py differs"
         )
         require(
-            sha256(sources["engram"]) == OFFICIAL_ENGRAM_SHA,
+            digests["engram"] == selected.engram_sha256,
             "official engram.py differs",
         )
+        require(config_digest == selected.config_sha256, "official config.json differs")
         if kernel_override is None:
             require(
-                sha256(sources["kernel"]) == OFFICIAL_KERNEL_SHA,
+                digests["kernel"] == selected.kernel_sha256,
                 "official kernel.py differs",
             )
     text_only_stubs()
@@ -137,14 +190,16 @@ def load_official(
         "the expected kernel module was not the one imported",
     )
     provenance = {
-        "revision": REVISION,
-        "model_py_sha256": sha256(sources["model"]),
-        "kernel_py_sha256": sha256(sources["kernel"]),
-        "engram_py_sha256": sha256(sources["engram"]),
+        "model_id": selected.model_id,
+        "revision": selected.revision,
+        "source_verified": bool(verify and kernel_override is None),
+        "model_py_sha256": digests["model"],
+        "kernel_py_sha256": digests["kernel"],
+        "engram_py_sha256": digests["engram"],
         "kernel_override": str(kernel_override)
         if kernel_override is not None
         else None,
-        "inference_config_sha256": file_sha256(inference / "config.json"),
+        "inference_config_sha256": config_digest,
         "gb10_sparse_attention": f"heads split into independent {GB10_SPARSE_HEADS}-head launches",
     }
     return official, kernel, provenance

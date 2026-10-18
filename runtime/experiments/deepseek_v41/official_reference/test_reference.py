@@ -198,6 +198,38 @@ TINY_CONFIG = {
     "image_token_id": 500,
 }
 
+SYNTHETIC_REFERENCE_BOOTSTRAP = r'''
+"""Run the real CLI with an explicitly unverified September CPU fixture loader."""
+import runpy, sys
+from pathlib import Path
+
+reference_dir = Path(sys.argv.pop(1))
+fixture_kernel = Path(sys.argv.pop(1)).resolve()
+fixture_root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(reference_dir))
+import official_source
+
+real_load_official = official_source.load_official
+
+def load_fixture(root, *, kernel_override=None, verify=True,
+                 source_revision=official_source.REVISION):
+    if (source_revision != official_source.REVISION
+            or Path(root).resolve() != fixture_root
+            or kernel_override is None
+            or Path(kernel_override).resolve() != fixture_kernel):
+        raise ValueError("synthetic reference fixture requires its September CPU override")
+    return real_load_official(
+        root, kernel_override=kernel_override, verify=False,
+        source_revision=source_revision,
+    )
+
+official_source.load_official = load_fixture
+script = reference_dir / "reference.py"
+sys.argv[0] = str(script)
+runpy.run_path(str(script), run_name="__main__")
+'''
+
+
 OFFICIAL_TP2_LOOP = r'''
 """Unmodified official Transformer under torchrun (gloo), convert.py-style shards."""
 import json, sys
@@ -578,7 +610,10 @@ class OfficialOrchestrationTests(unittest.TestCase):
         output = self.directory / name
         command = [
             sys.executable,
-            str(HERE / "reference.py"),
+            "-c",
+            SYNTHETIC_REFERENCE_BOOTSTRAP,
+            str(HERE),
+            str(self.stub),
             str(self.root),
             str(output),
             "--device",
@@ -908,7 +943,10 @@ class OfficialOrchestrationTests(unittest.TestCase):
         failing = subprocess.run(
             [
                 sys.executable,
-                str(HERE / "reference.py"),
+                "-c",
+                SYNTHETIC_REFERENCE_BOOTSTRAP,
+                str(HERE),
+                str(self.stub),
                 str(self.root),
                 str(self.directory / "seg-fail"),
                 "--device",
