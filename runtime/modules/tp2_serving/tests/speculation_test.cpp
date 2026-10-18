@@ -1,6 +1,7 @@
 // Host-only gate of speculation.hpp: the incremental prompt-lookup index against a
 // direct scan (V10 §14 semantics) over random histories with small alphabets,
-// appends and truncations; the acceptance rule's cases.
+// appends and truncations; the acceptance rule's cases; AdaptiveSpec (C′).
+#include "adaptive_spec.hpp"
 #include "speculation.hpp"
 
 #include <cstdio>
@@ -114,11 +115,124 @@ void acceptance_cases() {
   std::printf("ok   acceptance cases\n");
 }
 
+void adaptive_cases() {
+  ts::AdaptiveSpecConfig cfg;
+  cfg.enabled = true;
+  cfg.k_min = 1;
+  cfg.k_max = 5;
+  cfg.ema_alpha = 0.5;  // react quickly in the gate
+  cfg.promote_accept = 2.5;
+  cfg.demote_accept = 1.35;
+  cfg.fault_k_min = 3;
+  cfg.fault_promote_accept = 2.0;
+  cfg.fault_demote_accept = 1.2;
+  ts::AdaptiveSpec adapt(cfg);
+  expect(adapt.k() == 2 && !adapt.fault_all(), "adapt starts conservative");
+  // Chat-like: accept 1 forever → demote toward k_min, stay row0.
+  for (int i = 0; i < 20; ++i) adapt.observe(1, 1);
+  expect(adapt.k() == 1 && !adapt.fault_all(), "low accept keeps k=1 and row0");
+  // Censored row0 results: first-draft matches discover a bounded all-row
+  // probe without inventing accepted rows in the measured EMA.
+  for (int i = 0; i < 3; ++i) adapt.observe(1, adapt.k(), true);
+  expect(!adapt.fault_all(), "discovery requires sustained hits");
+  adapt.observe(1, adapt.k(), false);
+  for (int i = 0; i < 3; ++i) adapt.observe(1, adapt.k(), true);
+  expect(!adapt.fault_all(), "a miss resets the discovery streak");
+  adapt.observe(1, adapt.k(), true);
+  expect(adapt.k() >= 3 && adapt.fault_all() && adapt.ema_accept() == 1.0,
+         "cold row0 hits start a probe with measured EMA unchanged");
+  // Rep-like: all rows really usable, with acceptance bounded by current k.
+  for (int i = 0; i < 20; ++i) {
+    const auto k = adapt.k();
+    adapt.observe(k + 1, k, true);
+  }
+  expect(adapt.k() == 5 && adapt.fault_all(), "high accept reaches k_max and FAULT=all");
+  // Collapse → return to row0 and shrink k.
+  for (int i = 0; i < 20; ++i) adapt.observe(1, adapt.k());
+  expect(!adapt.fault_all() && adapt.k() < 5, "collapse clears FAULT and shrinks k");
+
+  // Feed only acceptance that the current draft width can actually produce.
+  // A one-token draft can accept at most two rows; a fixed 2.5 threshold
+  // otherwise leaves k=1 permanently stuck even with perfect drafts.
+  ts::AdaptiveSpec recovery(cfg);
+  recovery.observe(1, recovery.k());
+  for (int i = 0; i < 30; ++i) {
+    const auto k = recovery.k();
+    recovery.observe(k + 1, k);
+  }
+  expect(recovery.k() == cfg.k_max && recovery.fault_all(), "full acceptance recovers from k=1");
+
+  cfg.ema_alpha = 1.0;
+  cfg.demote_accept = 2.1;
+  ts::AdaptiveSpec gate(cfg);
+  gate.observe(3, 2);
+  expect(gate.k() == 3 && gate.fault_all(), "measured acceptance enables all");
+  gate.observe(2, 3);
+  expect(gate.k() == 2 && !gate.fault_all(), "all stops immediately below its minimum k");
+
+  cfg = {};
+  cfg.enabled = true;
+  ts::AdaptiveSpec failed_probe(cfg);
+  for (int i = 0; i < 4; ++i) failed_probe.observe(1, failed_probe.k(), true);
+  expect(failed_probe.fault_all(), "failed-probe fixture enters all");
+  for (int i = 0; i < 2; ++i) {
+    failed_probe.observe(1, failed_probe.k(), true);
+    expect(failed_probe.fault_all() && failed_probe.probing(), "failed probe has three verify opportunities");
+  }
+  failed_probe.observe(1, failed_probe.k(), true);
+  expect(!failed_probe.fault_all() && !failed_probe.probing(),
+         "third verify ends probe without measured acceptance even when first draft hits");
+  failed_probe.observe(1, failed_probe.k(), true);
+  expect(!failed_probe.fault_all(), "failed probe must earn a new discovery streak");
+  for (int i = 0; i < 3; ++i) failed_probe.observe(1, failed_probe.k(), true);
+  expect(failed_probe.fault_all(), "a fresh hit streak can retry discovery");
+  for (int i = 0; i < 20; ++i) {
+    const auto k = failed_probe.k();
+    failed_probe.observe(k + 1, k, true);
+  }
+  expect(failed_probe.k() == cfg.k_max && failed_probe.fault_all(), "successful retry grows to k_max");
+
+  for (std::size_t accepted : {1U, 2U}) {
+    ts::AdaptiveSpec clipped_probe(cfg);
+    for (int i = 0; i < 4; ++i) clipped_probe.observe(1, clipped_probe.k(), true);
+    for (int i = 0; i < 2; ++i) {
+      clipped_probe.observe(accepted, 1, true);
+      expect(clipped_probe.fault_all() && clipped_probe.probing(), "short verifies consume one probe opportunity");
+    }
+    clipped_probe.observe(accepted, 1, true);
+    expect(!clipped_probe.fault_all() && !clipped_probe.probing() && clipped_probe.ema_accept() == 1.0,
+           "short drafts expire the probe without manufacturing multi-row utility");
+    for (int i = 0; i < 3; ++i) clipped_probe.observe(1, clipped_probe.k(), true);
+    expect(!clipped_probe.fault_all(), "expired clipped probe requires a fresh four-hit streak");
+    clipped_probe.observe(1, clipped_probe.k(), true);
+    expect(clipped_probe.fault_all() && clipped_probe.probing(), "clipped probe can retry after four fresh hits");
+  }
+
+  ts::AdaptiveSpec mismatch_probe(cfg);
+  for (int i = 0; i < 4; ++i) mismatch_probe.observe(1, mismatch_probe.k(), true);
+  for (int i = 0; i < 3; ++i) mismatch_probe.observe(1, 1, false);
+  expect(!mismatch_probe.fault_all() && !mismatch_probe.probing(), "short mismatches also expire a probe");
+  mismatch_probe.observe(1, mismatch_probe.k(), false);
+  expect(mismatch_probe.k() < cfg.fault_k_min, "failed discovery resumes demotion after its bounded probe");
+
+  for (std::size_t cap : {1U, 2U}) {
+    cfg.k_max = cap;
+    ts::AdaptiveSpec narrow(cfg);
+    for (int i = 0; i < 40; ++i) narrow.observe(1, narrow.k(), true);
+    expect(narrow.k() <= cap && !narrow.fault_all(), "k_max below three never probes all");
+  }
+  ts::AdaptiveSpec off;
+  for (int i = 0; i < 20; ++i) off.observe(6, 5, true);
+  expect(off.k() == 2 && off.ema_accept() == 1 && !off.fault_all(), "disabled controller does not adapt");
+  std::printf("ok   adaptive spec cases\n");
+}
+
 }  // namespace
 
 int main() {
   drafter_cases();
   acceptance_cases();
+  adaptive_cases();
   std::printf("%s: %d failures\n", failures == 0 ? "PASS" : "FAIL", failures);
   return failures == 0 ? 0 : 1;
 }

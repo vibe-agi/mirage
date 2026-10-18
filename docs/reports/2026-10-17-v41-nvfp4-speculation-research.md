@@ -13,7 +13,7 @@ DSpark paper / vLLM PR #47808, christopherowen/spark-ds41f notes.
 | --- | --- | --- |
 | EXL3 drafter + target | Lossy EXL3 pack | **Reject** (product identity) |
 | DSpark trained 5-token block + confidence head | Checkpoint-native drafter | **Defer** until prompt-lookup pays |
-| Adaptive verify depth / cost table | Schedules k under load | **Later** (ops lever on top of exact verify) |
+| Adaptive verify depth / cost table | Schedules k under load | **C′ host-stable, default-off:** `MIRAGE_V41_SPEC_ADAPT` EMA accept→k + bounded cold probe + FAULT gate; strict ASan/UBSan host gates pass. [Review / prerequisites / Spark A/B](2026-10-18-v41-adaptive-spec-review.md); GPU thresholds and throughput unmeasured; no DSpark confidence head |
 | Prompt / n-gram style drafting | Not their primary | **Ours** (already in `speculation.hpp`) |
 | Wide decode kernels for verify | `exl3_mrow` / MoE batch | **Analogue:** design §8 P1 wide twins |
 | Skip experts on low-survival draft rows | Confidence-gated | Partial: resident-only rows ≥1 + invalid mask |
@@ -47,8 +47,11 @@ Four hard exclusions, all intentional:
    - Toy gate `resident_hello_rejections` fault `"speculation"` (max_verify_rows=2)
    - Command gate rejects `session_verify` / `session_commit` on the bank path
 
-So enabling `MIRAGE_V41_SPECULATE=1` on today’s live generation fails closed:
-`"needs the verify path (this build has none)"`.
+Historical: enabling `MIRAGE_V41_SPECULATE=1` on resident serve failed closed
+(`"needs the verify path"` / cleared verify hooks). **Lifted for Phase B:**
+keep verify/commit when SPECULATE=1; `can_speculate` no longer rejects
+`state_snapshot`; `session_health` allowed while VERIFY is provisional.
+Serve-session SPECS0/1: bit-identical 48-token streams, `verifies=11`.
 
 ## Why P0 alone does not pay (design §8)
 
@@ -126,7 +129,22 @@ Still the near-term decode/prefill lever while GPUs are busy:
 | Item | Status |
 | --- | --- |
 | Fused large `nvfp4_project_gathered` workspace clear | Source landed; Spark side-tree rebuilt; **GPU gate deferred** |
-| Batch projection/quant launches across experts | Next after fuse gate (prefill profile §Next #2) |
+| Expert-union `SPAN_MX` (host-side per-expert gather) | Bit-exact; **regressed** w=5 128→145; replaced |
+| Fused expert-grouped `span_up_mx` (shared W grid) | VBENCHA32: w=5 **103.6**, bit-exact; default on |
+| `gemvx_fast` for rows≤8 (was M=1 only) | VBENCH19: w=5 **127.9** |
+| Fused `nvfp4_colsplit_span_up` (tokens×routes) | VBENCH21: w=5 **123.9**, bit-exact; default on; ~7 ms to ~117 |
+| Fused `nvfp4_colsplit_span_down` | VBENCH22 / VBENCHESPANDOWN: PASS but <3 ms; opt-in `SPAN_DOWN=1` |
+| Expert-grouped `span_down_mx` (shared W2) | VBENCHEDOWNMX: verify_span **95.5** vs off **104.2** (≈−8.7 ms); default on |
+| `span_mx_grouped` up Steps 16→32 / Stages=2 | VBENCHMXUP: **launch-fail** (smem 121 KiB > SM121 opt-in 101376) |
+| Same Steps=32 / Stages=1 | VBENCHMXUP2: PASS bit-exact; verify_span **94.8** vs 96.6 (Δ≈−1.8 ms <3); reverted |
+| `fp8_gemm_small` N 32→64 / Stages 3→2 | VBENCHN64: PASS bit-exact; verify_span **99.3** (+2.7 ms); reverted |
+| `span_mx_grouped_down` Steps 16→20 | VBENCHDN20: PASS bit-exact; verify_span **95.3** (Δ≈−1.3 ms <3); reverted |
+| WO-A rows≤8 per-row `wo_a_fp8`+pack | VBENCH23: PASS but w=5 **127.2**; reverted |
+| `wo_a_fp8_rows` (shared W, no pack) | VBENCH24: PASS; w=5 **124.3**, w=3 **94.8**; default on |
+| Fused FFN staging AG (pack/unpack) | VBENCH25: PASS but w=5 **125.7**; opt-in |
+| Prefill WO-B BF16 AR (C1 twin) + attn stream honor | VBENCH26: PASS; w=5 median **123.1** (118–123); FP32 A/B ~122; default on; ~6 ms to ~117 |
+| Cross-layer attention AG fuse | Abandoned (deps + tiny list AG) |
+| True M>1 beyond SPAN_MX | **Done (A32):** in-kernel unique-expert `batch_grouped` |
 | Warm-safe miss hints | Task 4 after T3 or if T3.1 blocked |
 
 ## Explicit non-borrows this cycle
@@ -158,7 +176,40 @@ Break-even verify ≲ **124 ms**. Detail:
 
 ## Next concrete actions
 
-1. Reduce verify fixed ~36 ms (Router/host drains, then wide twins); re-run
-   `MIRAGE_V41_VERIFY_BENCH` until ms/token &lt; C1.
-2. Optional: resident+speculate token-stream identity toy before side-gen HTTP.
-3. Keep SPECULATE default 0; T1 adaptive prefill hold.
+1. **Done (partial):** nsys showed kernel path, not host drains. Landed M=1
+   `fp8_gemv_m1` + BF16 `gemvx_fast` + WO-A `mirage_v41_wo_a_fp8` (rows==1);
+   verify w=1 80→~70 ms. Grouped colsplit/FFN AllGathers (V08–V09): no w=5 win
+   (wrong code path — plugin, not prefill_ffn).
+2. **Done (V11):** prefill_ffn colsplit small-span → decode
+   `nvfp4_colsplit_m1_*`. VBENCH11: w=5 **132.3** ms.
+3. **Done (V13):** `ffn_gather` honors stream; span M1 grouped
+   `side_gather_fp32` under `SHARED_SPLIT=1`. VBENCH13: w=1/3/5 =
+   **59.6 / 99.5 / 128.6** ms; stepwise yes; gap to break-even ~4.6 ms.
+   Side-stream AG∩up pipeline (V12) regressed — opt-in only.
+4. **Done (TRACE):** span↔LM gap ≈ `span_head` (~4 ms); expert matched.
+   C1~42 → break-even V ≲ ~117 ms (~−12 ms absolute). Set-release∩LM-head
+   overlap tried; regressed — reverted.
+5. **Done (V22):** fused `span_down` — bit-exact but no win (125.5); opt-in.
+6. **Done (V23):** WO-A M≤8 per-row twin — bit-exact but slower; reverted.
+7. **Done (V24):** `wo_a_fp8_rows` shared-W — default on; w=5 ~flat, w=3 −6.5.
+8. **Done (V25):** fused FFN AG — no win; opt-in. Best stack = V21+V24 ≈ **124**.
+9. **Done (V26):** WO-B BF16 AR + attention collective stream honor. Bit-exact;
+   w=5 median **123.1** (noisy vs FP32 A/B). Gap to ~117 ≈ **6 ms**.
+   Cross-layer attn fuse abandoned; SPAN_MX-style M>1 already exhausted.
+10. **Done (plan):** `docs/superpowers/plans/2026-10-18-v41-speculate-action-order.md`
+    — Mirage map of sudoingX action order (A verify pays → B SPECULATE+k → C
+    proven overlap). Goal active in Cursor.
+11. **Done (VBENCHA27 TRACE, V26):** verify w=5 **123.5**; traced wall 124.8
+    (expert 62 / attn 33.7 / combine 17.5 / span_head 4.0). layer_major 118.5.
+12. **Done (VBENCHA28):** defer small-span finite host-sync in
+    `prefill_ffn` `partial()` (`MIRAGE_V41_NVFP4_SYNC_FINITE=1` restores).
+    Verify w=5 **112.2** (was 123.5); C1 **42.3**; stepwise yes. Phase A
+    break-even ≲117 **PASS** (~5 ms headroom).
+13. **Phase B probe (SPECB0/1):** `--generate` ignores `MIRAGE_V41_SPECULATE`
+    (no SessionReplica verify path). Token streams identical at 64 greedy
+    tokens by construction of the generate path — not a speculate proof.
+    Need `--serve-session` (or a generate hook into verify) for identity +
+    acceptance. Warm decode ~41.5 ms both runs (C1 hold).
+14. Keep SPECULATE default 0 until serve-session B gates; T1 adaptive prefill hold.
+15. Multi-Spark ring: TP2/world=2 hardcodes inventoried in t2-t31 report;
+    block adding ranks until collectives are world-size-aware.

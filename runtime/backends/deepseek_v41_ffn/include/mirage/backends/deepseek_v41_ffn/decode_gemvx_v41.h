@@ -32,6 +32,12 @@ cudaError_t mirage_v41_lm_head_bf16_rows(const void* x_bf16, long long x_ld, con
 cudaError_t mirage_v41_wo_a_fp8(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
                                 void* y_bf16, cudaStream_t stream);
 
+// Multi-token wo_a (2..8): chunk-major x BF16 [2][tokens][8192], y BF16 [tokens][4096].
+// Per (token, group, row) bit-exact with repeated mirage_v41_wo_a_fp8 after packing; one
+// weight stage serves all tokens. tokens == 1 runs mirage_v41_wo_a_fp8 (decode store).
+cudaError_t mirage_v41_wo_a_fp8_rows(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
+                                     void* y_bf16, int tokens, cudaStream_t stream);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

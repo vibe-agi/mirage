@@ -192,8 +192,8 @@ typedef struct MirageV41PrefillAttentionV1 {
 // context: the Indexer score tile is capped at kMirageV41ScoreTileBytes).
 // Collective calls of a span, in order on both ranks: at an index source with
 // full rows, one all_gather of part_bytes = max(n0, n1) * 2048 (n_r = the full
-// rows rank r owns); with full rows, one FP32 all_reduce of (rows - window_end)
-// * 5120 elements.
+// rows rank r owns); with full rows, one BF16 all_reduce of (rows - window_end)
+// * 5120 elements (C1 twin; MIRAGE_V41_PREFILL_WO_B_FP32=1 restores FP32 AR).
 unsigned long long mirage_v41_prefill_attention_workspace(int layer, int max_rows);
 cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill,
                                          const MirageV41PrefillAttentionV1* args,

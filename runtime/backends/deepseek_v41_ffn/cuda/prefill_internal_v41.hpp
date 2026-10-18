@@ -187,7 +187,7 @@ struct WoArgs {
   void* partial;          // scratch bf16 [rows][5120]
   float* partial32;       // scratch fp32 [rows][5120]
   void* gemm_scratch;     // fp8_gemm_scratch_bytes(rows, 4096)
-  void* out;              // bf16 [rows][5120]: bf16(sum over ranks of fp32(partial))
+  void* out;              // bf16 [rows][5120]: reduced sum (default BF16 AR; see wo())
   MirageV41AllReduce all_reduce;
   void* collective;
 };

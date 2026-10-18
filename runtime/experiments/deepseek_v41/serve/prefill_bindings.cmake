@@ -6,6 +6,7 @@
 # mirage_deepseek_v41_serve (so CMAKE_CURRENT_SOURCE_DIR is that directory:
 # sources are relative to this file).
 foreach(required mirage_deepseek_v41_serve mirage_deepseek_v41_prefill_driver
+                 mirage_tp2_serving
                  mirage_deepseek_v41_prefill_attention mirage_deepseek_v41_prefill_ffn
                  mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_engram_rows
                  mirage_deepseek_v41_long_context)
@@ -25,7 +26,7 @@ target_link_libraries(mirage_deepseek_v41_prefill_bindings
   PRIVATE mirage_deepseek_v41_prefill_attention mirage_deepseek_v41_prefill_ffn
           mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_engram_rows
           mirage_deepseek_v41_long_context mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
-          mirage_package_runtime
+          mirage_package_runtime mirage_tp2_serving
           nlohmann_json::nlohmann_json CUDA::cuda_driver CUDA::cudart)
 target_compile_options(mirage_deepseek_v41_prefill_bindings PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>

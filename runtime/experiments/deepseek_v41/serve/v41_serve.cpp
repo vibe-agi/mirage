@@ -14,11 +14,12 @@
 //       (V8's layer-major prefill gate, serve/prefill_bindings.hpp)
 // TOPOLOGY:
 //   --cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION
-//       one rank per host (MIRAGE_V41_TP_RANK=0|1), NCCL collectives over the
-//       private link (unless set: NCCL_PROTO=Simple, NCCL_RUNTIME_CONNECT=0,
-//       NCCL_MAX_NCHANNELS=16; see run_cluster), PORT = the NCCL
-//       bootstrap, PORT + 1 = the session control link; rank 1 listens and
-//       rank 0 retries its connects, so the ranks may start in either order.
+//       one rank per host (MIRAGE_V41_TP_RANK in [0, world); world from
+//       MIRAGE_V41_TP_WORLD, default 2, even only; >2 needs multi-Spark R1/R2),
+//       NCCL collectives over the private link (unless set: NCCL_PROTO=Simple,
+//       NCCL_RUNTIME_CONNECT=0, NCCL_MAX_NCHANNELS=16; see run_cluster), PORT =
+//       the NCCL bootstrap, PORT + 1 = the session control link; rank 1 listens
+//       and rank 0 retries its connects, so the ranks may start in either order.
 //   --loopback RANK1_ACTIVATION
 //       both ranks in this process on one GPU (rank 0: ACTIVATION); host-
 //       emulated collectives with NCCL's two-rank arithmetic. Development only.
@@ -64,6 +65,7 @@
 #include "memory_guard.hpp"
 #include "prefill_bindings.hpp"
 #include "prefill_backend_selection.hpp"
+#include "speculation_policy.hpp"
 #include "resident_session.hpp"
 #include "resident_metrics.hpp"
 #include "resident_gate.hpp"
@@ -72,6 +74,7 @@
 #include "sha256.hpp"
 #include "spmd_collective.hpp"
 #include "tp2_link.hpp"
+#include "tp_world.hpp"
 #include "v41_session_state.hpp"
 #include "v4_sampler.hpp"
 #include "v4_session_state.hpp"
@@ -649,8 +652,9 @@ class OwnerStore final : public model::ExpertStorePort {
     const auto contract = local_.contract();
     nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
     colsplit_ = contract.kernel_id == native::colsplit::kernel_id;
-    require(plan.max_sessions == 1 && activation_->tensor_parallel_world == 2 &&
-                activation_->tensor_parallel_rank < 2 &&
+    require(plan.max_sessions == 1 &&
+                activation_->tensor_parallel_world == tp2::kAdmittedTpWorld &&
+                activation_->tensor_parallel_rank < activation_->tensor_parallel_world &&
                 (colsplit_ ? activation_->all_gather_fp32 != nullptr
                            : activation_->all_reduce_fp32 != nullptr),
             "V4.1 EP store requires one session and a TP2 activation");
@@ -854,15 +858,28 @@ class OwnerStore final : public model::ExpertStorePort {
               "V4.1 column-split launch failed");
       collective_timing_.before(launch.stream);
       // This rank's 2560 columns of each token row sit at row + 2560 rank:
-      // NCCL's in-place all-gather layout (send = recv + rank * count). One
-      // gather per row, in token order on the session stream on both ranks.
+      // NCCL's in-place all-gather layout (send = recv + rank * count). When the
+      // side communicator is wired (MIRAGE_V41_SHARED_SPLIT=1), group every
+      // token's gather into one ncclGroup; otherwise one gather per row.
       constexpr std::size_t half = native::colsplit::down_rows;
       auto* partial = static_cast<float*>(launch.outputs[0]);
-      for (std::size_t token = 0; token < launch.tokens; ++token) {
-        float* row = partial + token * hidden;
-        require(activation_->all_gather_fp32(activation_->tensor_parallel_opaque,
-                                             row + rank_ * half, row, half, launch.stream),
+      if (activation_->side_gather_fp32 != nullptr && launch.tokens > 1) {
+        std::array<void*, 16> rows{};
+        std::array<std::size_t, 16> counts{};
+        for (std::size_t token = 0; token < launch.tokens; ++token) {
+          rows[token] = partial + token * hidden;
+          counts[token] = half;
+        }
+        require(activation_->side_gather_fp32(activation_->tensor_parallel_opaque, rows.data(),
+                                              counts.data(), launch.tokens, launch.stream),
                 "V4.1 routed FP32 all-gather failed");
+      } else {
+        for (std::size_t token = 0; token < launch.tokens; ++token) {
+          float* row = partial + token * hidden;
+          require(activation_->all_gather_fp32(activation_->tensor_parallel_opaque,
+                                               row + rank_ * half, row, half, launch.stream),
+                  "V4.1 routed FP32 all-gather failed");
+        }
       }
       collective_timing_.after(launch.stream, launch.tokens);
     } else {
@@ -1054,6 +1071,8 @@ struct Collectives final {
   bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept{};
   bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t,
                            void*) noexcept{};
+  // Mirrors Spmd/LoopbackCollective::world(); pair-only until multi-Spark R1.
+  std::uint32_t world{2};
 };
 
 struct Rank final {
@@ -1107,7 +1126,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   activation.all_gather_fp32 = collectives.all_gather_fp32;
   activation.side_gather_fp32 = collectives.side_gather_fp32;
   activation.tensor_parallel_rank = rank;
-  activation.tensor_parallel_world = 2;
+  activation.tensor_parallel_world = collectives.world;
   if (rank == 0) result->route_log = RouteLog::from_env();
   result->registry.register_resident_plugin(native::resident_plugin(), result->activation);
   result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
@@ -1819,8 +1838,6 @@ class RequestStats final {
   bool linked_{};
 };
 
-tp2::SpeculationConfig speculation_from_environment();
-
 // Rank 0, before the ready line: tp2::warm_up (3-token prompt: a layer-major
 // prefill, greedy and sampled steps, a full reset), so the first request's
 // lazy allocations (CUDA modules, kernel local memory, cuBLAS, the sampler)
@@ -1914,23 +1931,19 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     });
   }
   const auto* joint_cursor=std::getenv("MIRAGE_V41_CURSOR_STDIO");
-  const auto speculation = speculation_from_environment();
+  const auto speculation = prefill::speculation_from_environment();
+  const auto spec_fault = prefill::spec_fault_from_environment();
   const auto joint_limit=prefill::joint_rows_configuration(session.conversation_state_count(),
       joint_cursor && std::string_view(joint_cursor)=="1",speculation.enabled);
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
                              rank.route_log.get(), metrics.get());
+  prefill::configure_speculation(hooks, speculation, spec_fault,
+                                 [&prefill](bool all) { prefill.set_spec_fault_all(all); });
   if (resident) {
     hooks.state_snapshot = [&](std::size_t slot) {
       const auto value = resident_port->snapshot(slot);
       return tp2::ReplicaStateSnapshot{value.generation, value.position, value.max_positions};
     };
-    // Keep verify/commit when SPECULATE=1 so the bank can advertise speculate;
-    // otherwise clear (production default) so hello stays fail-closed.
-    if (!speculation.enabled) {
-      hooks.verify = {};
-      hooks.commit = {};
-      hooks.max_verify_rows = 0;
-    }
     if(joint_limit) {
       hooks.max_joint_rows=joint_limit;
       hooks.joint_abort=[&prefill] {prefill.poison_joint();};
@@ -1983,6 +1996,17 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   tp2::SessionReplica<v4st::SessionStates> replica(states, rank.rank == 0 ? link : nullptr,
                                                    std::move(hooks));
   replica.describe(std::cerr);
+  const auto log_speculation = [&] {
+    if (!replica.verifies()) return;
+    std::cerr << "V4.1 speculation: rank=" << rank.rank << " verifies=" << replica.verifies()
+              << " rows=" << replica.verify_rows() << " kept=" << replica.kept_rows()
+              << " usable=" << replica.usable_rows() << " draft_hits=" << replica.draft_hits();
+    if (speculation.controller)
+      std::cerr << " adapt_k=" << speculation.controller->k()
+                << " adapt_ema_accept=" << speculation.controller->ema_accept()
+                << " adapt_probe=" << speculation.controller->probing();
+    std::cerr << " spec_fault=" << prefill.spec_fault() << " spec_fault_locked=" << spec_fault.locked << std::endl;
+  };
   // This host's MemAvailable with every session buffer allocated, before the
   // warm-up (rank 1 replays it as its first commands).
   std::cerr << "V4.1 rank " << rank.rank << " session open: mem_available_gib="
@@ -1996,6 +2020,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
             "MIRAGE_V41_SPECULATE=1 needs the verify path (this build has none)");
     if (rank.rank == 1) {
       const auto proof = replica.follow(*link, guard);
+      log_speculation();
       if (metrics) metrics->close();
       if (resident_gate) {
         const auto memory = rank.runtime->state_bank_memory();
@@ -2063,15 +2088,18 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     }
     const auto steps = tp2::serve_leader(
         replica, ready_model, vocab,
-        [&replica, &prefill, &speculation](std::ostream& log, const std::vector<std::uint64_t>& positions) {
+        [&replica, &prefill, &speculation, &spec_fault](std::ostream& log, const std::vector<std::uint64_t>& positions) {
           log << "V4.1 session service ready: max_positions=" << positions.front()
               << " slots=" << positions.size() << " vocab=" << vocab << " ced=" << prefill.ced()
               << " rollback=" << (replica.states().exact_rollback() ? "exact" : "recompute")
               << " prefill_chunk=" << replica.max_run_tokens()
               << " sampling=" << replica.can_sample() << " speculate=" << speculation.enabled
-              << " spec_fault=" << prefill.spec_fault();
-          if (speculation.enabled)
+              << " spec_adapt=" << speculation.adapt.enabled
+              << " spec_fault=" << prefill.spec_fault() << " spec_fault_locked=" << spec_fault.locked;
+          if (speculation.enabled) {
             log << " spec_k=" << speculation.draft.k << " spec_nmin=" << speculation.draft.nmin;
+            if (speculation.controller) log << " spec_k_now=" << speculation.controller->k();
+          }
           log << std::endl;
         },
         std::cin, std::cout, std::cerr, guard, begin_stats, end_stats, speculation,
@@ -2079,10 +2107,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
         std::move(provenance));
     replica.close();
     if (metrics) metrics->close();
-    if (replica.verifies())
-      std::cerr << "V4.1 speculation: verifies=" << replica.verifies() << " rows=" << replica.verify_rows()
-                << " kept=" << replica.kept_rows() << " usable=" << replica.usable_rows()
-                << " draft_hits=" << replica.draft_hits() << std::endl;
+    log_speculation();
     if (sampler.draws())
       std::cerr << "V4.1 session sampler: draws=" << sampler.draws()
                 << " mean_us=" << sampler.mean_us() << std::endl;
@@ -2091,31 +2116,6 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     fail("session failed: " + describe(std::current_exception()));
     throw;
   }
-}
-
-// Output-invariant speculative decoding (docs/plans/deepseek-v41-speculative-decode.md):
-// MIRAGE_V41_SPECULATE=0|1 (default 0: the decode path is today's),
-// MIRAGE_V41_SPEC_K draft tokens (default 3, 1..7), MIRAGE_V41_SPEC_NMIN the
-// shortest prompt-lookup n-gram (default 2, 1..5; the longest is 5). Malformed
-// values fail closed; both ranks must run with the same values (rank 1 rejects
-// a VERIFY it cannot replay).
-tp2::SpeculationConfig speculation_from_environment() {
-  const auto number = [](const char* name, std::size_t fallback, std::size_t lo, std::size_t hi) {
-    const char* text = std::getenv(name);
-    if (text == nullptr || *text == '\0') return fallback;
-    std::size_t value{};
-    const std::string_view view(text);
-    const auto [end, error] = std::from_chars(view.data(), view.data() + view.size(), value);
-    require(error == std::errc{} && end == view.data() + view.size() && value >= lo && value <= hi,
-            std::string(name) + " must be an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
-    return value;
-  };
-  tp2::SpeculationConfig config;
-  config.enabled = number("MIRAGE_V41_SPECULATE", 0, 0, 1) == 1;
-  config.draft.k = number("MIRAGE_V41_SPEC_K", 3, 1, 7);
-  config.draft.nmin = number("MIRAGE_V41_SPEC_NMIN", 2, 1, 5);
-  config.draft.nmax = 5;
-  return config;
 }
 
 // V8's layer-major prefill gate (S3). Both ranks call it with their collective
@@ -2135,7 +2135,8 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
           rank.pool,
           rank.activation.get(),
           {hooks.opaque, hooks.all_reduce_bf16, hooks.all_reduce_fp32, hooks.all_gather_fp32,
-           std::move(abort), max_words},
+           hooks.side_gather_fp32, std::move(abort), max_words,
+           hooks.world},  // from Spmd/Loopback::world(); still 2 until R1
           activation};
 }
 
@@ -2197,11 +2198,11 @@ Arguments parse(int argc, char** argv) {
   const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
   if (cursor_env && std::string_view(cursor_env) == "1")
     require(args[1] == "--serve-session" && prefill::resident_state_count() != 0 &&
-                !speculation_from_environment().enabled,
+                !prefill::speculation_from_environment().enabled,
             "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving and speculation off");
   static_cast<void>(prefill::joint_rows_configuration(prefill::resident_state_count(),
       args[1]=="--serve-session" && cursor_env && std::string_view(cursor_env)=="1",
-      speculation_from_environment().enabled));
+      prefill::speculation_from_environment().enabled));
   if (args[1] == "--serve-session" || args[1] == "--prefill-gate" || args[1] == "--resident-gate" || args[1]=="--joint-decode-gate") {
     require(args.size() == 2, std::string(args[1]) + " takes no further arguments");
     result.serve = args[1] == "--serve-session";
@@ -2236,11 +2237,14 @@ std::size_t generate_passes() {
   return std::string_view(text) == "0" ? 1 : 1 + positive(text, "MIRAGE_V41_GENERATE_REPEATS");
 }
 
-std::uint32_t configured_rank() {
-  const char* text = std::getenv("MIRAGE_V41_TP_RANK");
-  require(text != nullptr && (std::string_view(text) == "0" || std::string_view(text) == "1"),
-          "--cluster requires MIRAGE_V41_TP_RANK=0 or 1");
-  return static_cast<std::uint32_t>(text[0] - '0');
+std::uint32_t configured_world() {
+  const auto world = tp2::configured_tp_world();
+  tp2::require_admitted_tp_world(world);
+  return world;
+}
+
+std::uint32_t configured_rank(std::uint32_t world) {
+  return tp2::configured_tp_rank(world);
 }
 
 std::uint64_t fnv1a(std::span<const std::int64_t> values) {
@@ -2253,7 +2257,8 @@ std::uint64_t fnv1a(std::span<const std::int64_t> values) {
 }
 
 int run_cluster(const Arguments& args) {
-  const auto rank = configured_rank();
+  const auto world = configured_world();
+  const auto rank = configured_rank(world);
   // Official references and the service share one NCCL protocol. Every NCCL
   // connection (with its pinned proxy buffers) is made at communicator init,
   // not at a collective's first use, so it exists before activation measures
@@ -2265,7 +2270,8 @@ int run_cluster(const Arguments& args) {
   setenv("NCCL_PROTO", "Simple", 0);
   setenv("NCCL_RUNTIME_CONNECT", "0", 0);
   setenv("NCCL_MAX_NCHANNELS", "16", 0);
-  std::cerr << "V4.1 TP2 rank " << rank << " NCCL_PROTO=" << std::getenv("NCCL_PROTO")
+  std::cerr << "V4.1 TP world=" << world << " rank=" << rank
+            << " NCCL_PROTO=" << std::getenv("NCCL_PROTO")
             << " NCCL_RUNTIME_CONNECT=" << std::getenv("NCCL_RUNTIME_CONNECT")
             << " NCCL_MAX_NCHANNELS=" << std::getenv("NCCL_MAX_NCHANNELS")
             << " activation_deadline_s=" << tp2::activation_timeout().count() << std::endl;
@@ -2285,9 +2291,9 @@ int run_cluster(const Arguments& args) {
   const char* shared_split_text = std::getenv("MIRAGE_V41_SHARED_SPLIT");
   const bool shared_split = shared_split_text != nullptr && std::string_view(shared_split_text) == "1";
   Collective collective(*args.cluster, rank, shared_split, tp2::spmd_bootstrap_limits,
-                        tp2::ConnectRetry::until_deadline);
+                        tp2::ConnectRetry::until_deadline, world);
   std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready shared_split="
-            << shared_split << std::endl;
+            << shared_split << " world=" << collective.world() << std::endl;
   // Until finish(): the peer's death (also during activation) or an NCCL
   // asynchronous error ends this rank too.
   collective.watch([&fail_stop](const std::string& why) { fail_stop.fail(why); });
@@ -2297,7 +2303,8 @@ int run_cluster(const Arguments& args) {
   };
   const Collectives hooks{&collective, &Collective::reduce_bf16, &Collective::reduce_fp32,
                           &Collective::gather_fp32,
-                          shared_split ? &Collective::side_gather_fp32 : nullptr};
+                          shared_split ? &Collective::side_gather_fp32 : nullptr,
+                          collective.world()};
   auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate || args.joint_gate);
   const auto inputs =
       binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
@@ -2347,14 +2354,15 @@ int run_loopback(const Arguments& args) {
   // thread must not meet the other's context-wide synchronization, so the
   // loopback samples eagerly (the same kernels and tokens, no graphs).
   setenv("MIRAGE_V4_SAMPLER_EAGER", "1", 1);
+  const auto world = configured_world();
   auto context = std::make_shared<Context>();
-  tp2::LoopbackCollective collective;
+  tp2::LoopbackCollective collective(world);
   std::array<std::unique_ptr<Rank>, 2> ranks;
   std::array<Collectives, 2> hooks;
-  for (std::uint32_t rank = 0; rank < 2; ++rank) {
+  for (std::uint32_t rank = 0; rank < collective.world(); ++rank) {
     hooks[rank] = {&collective.handle(rank), &tp2::LoopbackCollective::all_reduce_bf16,
                    &tp2::LoopbackCollective::all_reduce_fp32,
-                   &tp2::LoopbackCollective::all_gather_fp32};
+                   &tp2::LoopbackCollective::all_gather_fp32, nullptr, collective.world()};
     ranks[rank] = activate_rank(rank, rank == 0 ? args.activation : *args.loopback, context,
                                 hooks[rank], args.serve || args.resident_gate || args.joint_gate);
   }
@@ -2403,9 +2411,9 @@ int run_loopback(const Arguments& args) {
   std::thread follower(body, 1U);
   body(0);
   follower.join();
-  for (std::uint32_t rank = 0; rank < 2; ++rank)
+  for (std::uint32_t rank = 0; rank < world; ++rank)
     if (!errors[rank].empty()) std::cerr << "V4.1 loopback rank " << rank << " failed: " << errors[rank] << '\n';
-  for (std::uint32_t rank = 0; rank < 2; ++rank)
+  for (std::uint32_t rank = 0; rank < world; ++rank)
     require(errors[rank].empty(), "V4.1 loopback rank " + std::to_string(rank) + ": " + errors[rank]);
   require(proofs[0] == proofs[1], "V4.1 loopback ranks disagree on the close proof");
   require(!(args.prefill_gate || args.joint_gate) || proofs[0] == 0, "V4.1 prefill gate failed");

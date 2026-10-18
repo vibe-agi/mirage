@@ -60,9 +60,10 @@ void SpanHeadStage::release() noexcept {
 
 SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::size_t rows,
                                          std::size_t valid_rows, CollectivePort& collective, bool require_finite) {
+  // Staging is [world][rows][half+1] for world=2 (colsplit vocab halves) until R2.
   if (hc == nullptr || pre == nullptr || rows == 0 || rows > max_rows || valid_rows == 0 || valid_rows > rows ||
-      collective.world() != 2 || collective.rank() != rank_)
-    throw std::invalid_argument("V4.1 span head rows differ");
+      collective.world() != 2 || collective.rank() >= collective.world() || collective.rank() != rank_)
+    throw std::invalid_argument("V4.1 span head rows/world differ");
   const auto stream = reinterpret_cast<cudaStream_t>(stream_);
   const int w = static_cast<int>(rows);
   // Final collapse + norm per row, exactly the final_norm node (V5).

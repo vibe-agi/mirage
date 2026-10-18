@@ -142,6 +142,8 @@ struct Instance final {
   std::uint32_t rank{};
   void* collective{};
   bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept{};
+  bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t,
+                           void*) noexcept{};
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   OwnerProfile profile{};
   bool batched_owner{};
@@ -151,7 +153,20 @@ struct Instance final {
   // MIRAGE_V41_NVFP4_SYNC_FINITE=1 restores the per-layer synchronous check.
   bool sync_finite{};
   int* nonfinite{};
-  ~Instance() { if (nonfinite != nullptr) static_cast<void>(cudaFree(nonfinite)); }
+  // Hide per-token staging AllGather behind the next token's up (tokens>1).
+  // Opt out: MIRAGE_V41_NVFP4_AG_PIPELINE=0.
+  bool ag_pipeline{};
+  cudaStream_t ag_stream{};
+  std::array<cudaEvent_t, 16> up_done{};
+  std::array<cudaEvent_t, 16> ag_done{};
+  ~Instance() {
+    if (nonfinite != nullptr) static_cast<void>(cudaFree(nonfinite));
+    for (auto event : up_done)
+      if (event != nullptr) static_cast<void>(cudaEventDestroy(event));
+    for (auto event : ag_done)
+      if (event != nullptr) static_cast<void>(cudaEventDestroy(event));
+    if (ag_stream != nullptr) static_cast<void>(cudaStreamDestroy(ag_stream));
+  }
 #endif
 };
 
@@ -400,9 +415,14 @@ void* create_colsplit(const void* activation, const PackageKernelDescriptor* pac
                       const char** reason) noexcept {
   if (!validate_colsplit_package(package, reason)) return nullptr;
   const auto* input = static_cast<const ActivationInput*>(activation);
-  if (input == nullptr || input->tensor_parallel_world != 2 || input->tensor_parallel_rank > 1 ||
+  // Colsplit2 layout is pair-only (R2 generalizes ranks). World comes from
+  // MIRAGE_V41_TP_WORLD via ActivationInput — not a silent reinterpret.
+  if (input == nullptr || input->tensor_parallel_world != 2 ||
+      input->tensor_parallel_rank >= input->tensor_parallel_world ||
       input->all_gather_fp32 == nullptr) {
-    static_cast<void>(reject(reason, "NVFP4 colsplit requires a TP2 activation with all_gather_fp32"));
+    static_cast<void>(reject(reason,
+                             "NVFP4 colsplit requires tensor_parallel_world=2 "
+                             "(MIRAGE_V41_TP_WORLD) with all_gather_fp32"));
     return nullptr;
   }
   auto* instance = new (std::nothrow) Instance{};
@@ -415,11 +435,28 @@ void* create_colsplit(const void* activation, const PackageKernelDescriptor* pac
   instance->rank = input->tensor_parallel_rank;
   instance->collective = input->tensor_parallel_opaque;
   instance->all_gather_fp32 = input->all_gather_fp32;
+  instance->side_gather_fp32 = input->side_gather_fp32;
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   const char* profile = std::getenv("MIRAGE_V41_NVFP4_PROFILE");
   instance->profile.enabled = profile != nullptr && std::string_view(profile) == "1";
   const char* sync = std::getenv("MIRAGE_V41_NVFP4_SYNC_FINITE");
   instance->sync_finite = sync != nullptr && std::string_view(sync) == "1";
+  const char* pipe = std::getenv("MIRAGE_V41_NVFP4_AG_PIPELINE");
+  instance->ag_pipeline = pipe == nullptr || pipe[0] != '0';
+  if (instance->ag_pipeline) {
+    if (cudaStreamCreateWithFlags(&instance->ag_stream, cudaStreamNonBlocking) != cudaSuccess) {
+      instance->ag_pipeline = false;
+      instance->ag_stream = nullptr;
+    } else {
+      for (std::size_t i = 0; i < instance->up_done.size(); ++i) {
+        if (cudaEventCreateWithFlags(&instance->up_done[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&instance->ag_done[i], cudaEventDisableTiming) != cudaSuccess) {
+          instance->ag_pipeline = false;
+          break;
+        }
+      }
+    }
+  }
 #endif
   return instance;
 }
@@ -708,6 +745,18 @@ KernelStatusV1 launch_nvfp4_colsplit(void* opaque, const RoutedColsplitLaunch& r
   } else if (cudaMemsetAsync(flag, 0, sizeof(int), stream) != cudaSuccess) {
     return failure;
   }
+  // Per-token staging slots. For tokens>1, default to AG on a side stream so
+  // gather(i) overlaps up(i+1) on the launch stream (same bits; env opt-out
+  // MIRAGE_V41_NVFP4_AG_PIPELINE=0). Else: grouped side_gather or serial AG.
+  std::array<Nvfp4ColsplitBatchM1, 16> batches{};
+  std::array<void*, 16> staging_rows{};
+  std::array<std::size_t, 16> staging_counts{};
+  const std::size_t staging_need =
+      nvfp4_colsplit_m1_workspace_bytes() +
+      (request.tokens > 1 ? (request.tokens - 1) * nvfp4_colsplit_m1_staging_stride() : 0);
+  if (staging_need + 256 > request.workspace_bytes) return invalid;
+  const bool pipeline =
+      instance->ag_pipeline && instance->ag_stream != nullptr && request.tokens > 1;
   for (std::size_t token = 0; token < request.tokens; ++token) {
     std::array<std::size_t, kTopK> order{};
     for (std::size_t slot = 0; slot < kTopK; ++slot) order[slot] = route_of[token * kTopK + slot];
@@ -718,7 +767,7 @@ KernelStatusV1 launch_nvfp4_colsplit(void* opaque, const RoutedColsplitLaunch& r
       if (left.expert_id != right.expert_id) return left.expert_id < right.expert_id;
       return request.ordinals[a] < request.ordinals[b];
     });
-    Nvfp4ColsplitBatchM1 batch{};
+    auto& batch = batches[token];
     batch.count = static_cast<unsigned>(kTopK);
     batch.rank = instance->rank;
     for (std::size_t position = 0; position < kTopK; ++position) {
@@ -728,19 +777,49 @@ KernelStatusV1 launch_nvfp4_colsplit(void* opaque, const RoutedColsplitLaunch& r
       if (request.routes[i].expert_id < colsplit::split_expert) ++batch.split;
     }
     auto* staging = static_cast<std::uint16_t*>(
-        nvfp4_colsplit_m1_staging(request.workspace, batch.count));
+        nvfp4_colsplit_m1_staging(request.workspace, batch.count, static_cast<unsigned>(token)));
     const std::size_t rank_elements = std::size_t{batch.count} * colsplit::up_rows;
+    staging_rows[token] = staging;
+    staging_counts[token] = rank_elements / 2;
     if (staging == nullptr ||
         nvfp4_colsplit_m1_up(static_cast<const __nv_bfloat16*>(request.hidden) + token * kHidden,
                              static_cast<const float*>(request.route_weights) + token * kTopK,
-                             batch, request.workspace, request.workspace_bytes,
-                             stream) != cudaSuccess ||
-        // In place: this rank's BF16 half rows at rank * count * 1152.
-        !instance->all_gather_fp32(instance->collective, staging + batch.rank * rank_elements,
-                                   staging, rank_elements / 2, request.stream) ||
-        nvfp4_colsplit_m1_down(batch, static_cast<float*>(request.partial) + token * kHidden,
-                               flag, request.workspace, request.workspace_bytes,
-                               stream) != cudaSuccess)
+                             batch, request.workspace, request.workspace_bytes, stream,
+                             staging) != cudaSuccess)
+      return failure;
+    if (pipeline) {
+      if (cudaEventRecord(instance->up_done[token], stream) != cudaSuccess ||
+          cudaStreamWaitEvent(instance->ag_stream, instance->up_done[token], 0) != cudaSuccess ||
+          !instance->all_gather_fp32(instance->collective, staging + instance->rank * rank_elements,
+                                     staging, staging_counts[token], instance->ag_stream) ||
+          cudaEventRecord(instance->ag_done[token], instance->ag_stream) != cudaSuccess)
+        return failure;
+    }
+  }
+  if (!pipeline) {
+    if (instance->side_gather_fp32 != nullptr && request.tokens > 1) {
+      if (!instance->side_gather_fp32(instance->collective, staging_rows.data(), staging_counts.data(),
+                                      request.tokens, request.stream))
+        return failure;
+    } else {
+      for (std::size_t token = 0; token < request.tokens; ++token) {
+        auto* staging = static_cast<std::uint16_t*>(staging_rows[token]);
+        const auto rank_elements = staging_counts[token] * 2;
+        if (!instance->all_gather_fp32(instance->collective,
+                                       staging + instance->rank * rank_elements, staging,
+                                       staging_counts[token], request.stream))
+          return failure;
+      }
+    }
+  }
+  for (std::size_t token = 0; token < request.tokens; ++token) {
+    if (pipeline &&
+        cudaStreamWaitEvent(stream, instance->ag_done[token], 0) != cudaSuccess)
+      return failure;
+    if (nvfp4_colsplit_m1_down(batches[token],
+                               static_cast<float*>(request.partial) + token * kHidden, flag,
+                               request.workspace, request.workspace_bytes, stream,
+                               staging_rows[token]) != cudaSuccess)
       return failure;
   }
   if (deferred) return KernelStatusV1::success;

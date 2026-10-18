@@ -6,6 +6,12 @@
 # V6 FFN, V7 Expert store, V9 Engram rows, the M8 checkpoint store).
 find_package(Threads REQUIRED)
 
+add_executable(mirage_deepseek_v41_speculation_policy_test tests/speculation_policy_test.cpp)
+target_link_libraries(mirage_deepseek_v41_speculation_policy_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_deepseek_v41_speculation_policy_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_speculation_policy_test COMMAND mirage_deepseek_v41_speculation_policy_test)
+set_tests_properties(mirage_deepseek_v41_speculation_policy_test PROPERTIES TIMEOUT 60)
+
 add_library(mirage_deepseek_v41_prefill_driver STATIC prefill_plan.cpp prefill_driver.cpp joint_decode_driver.cpp ../dual_node/expert_binding.cpp)
 target_compile_features(mirage_deepseek_v41_prefill_driver PUBLIC cxx_std_20)
 # prefill_checkpoints.hpp adapts the M8 store (experiments/deepseek_v4/v4_session_state.hpp).

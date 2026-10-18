@@ -20,6 +20,7 @@
 #include "memory_guard.hpp"
 #include "session_backend_service.hpp"
 #include "cursor_backend_service.hpp"
+#include "adaptive_spec.hpp"
 #include "speculation.hpp"
 #include "tp2_link.hpp"
 #include "resident_protocol.hpp"
@@ -94,6 +95,10 @@ struct ReplicaHooks final {
       verify;
   std::function<void(std::size_t accepted)> commit;
   std::size_t max_verify_rows{0};  // < 2: no speculation
+  // Optional: exactly once after each successful verify on BOTH ranks,
+  // (accepted bound before caller stop/truncation, verify rows, first draft hit).
+  // Inputs must be rank-invariant; AdaptiveSpec uses them for k / SPEC_FAULT.
+  std::function<void(std::size_t accepted, std::size_t rows, bool draft_hit)> on_verify_stats;
   // Model-defined commands (session_model): rank 0 calls
   // SessionReplica::send_model and acts locally; rank 1 runs `extension` with
   // the assembled command.
@@ -132,7 +137,7 @@ class SessionReplica final {
     return hooks_.max_verify_rows >= 2 && static_cast<bool>(hooks_.verify) &&
            static_cast<bool>(hooks_.commit);
   }
-  // Speculation counters (rank 0): verify forwards, rows run, rows kept; rows
+  // Speculation counters (both ranks): verify forwards, rows run, rows kept; rows
   // the hook returned (usable: rows >= 1 hit resident-only Experts), and
   // verifies whose first drafted input equals t_0 (drafter right about row 1).
   [[nodiscard]] std::uint64_t verifies() const noexcept { return verifies_; }
@@ -386,11 +391,7 @@ class SessionReplica final {
     auto drawn = hooks_.verify(used, sampling);
     require(!drawn.empty() && drawn.size() <= rows, "verify returned no rows");
     pending_.emplace(Pending{slot, std::vector<std::int64_t>(used.begin(), used.end()), std::move(drawn), 0, 1});
-    pending_->bound = accepted_rows(pending_->inputs, pending_->drawn_padded(), pending_->drawn.size());
-    ++verifies_;
-    verify_rows_ += rows;
-    usable_rows_ += pending_->drawn.size();
-    if (pending_->inputs[1] == pending_->drawn[0]) ++draft_hits_;
+    observe_verify();
     ++steps_;
     complete_bank();
     if (on_token_step) on_token_step();
@@ -608,7 +609,7 @@ class SessionReplica final {
         require(!drawn.empty() && drawn.size() <= rows, "verify returned no rows");
         pending_.emplace(Pending{states_.active(), std::vector<std::int64_t>(inputs.begin(), inputs.end()),
                                  std::move(drawn), 0, 0});
-        pending_->bound = accepted_rows(pending_->inputs, pending_->drawn_padded(), pending_->drawn.size());
+        observe_verify();
         ++steps_;
         complete_bank();
         continue;
@@ -624,6 +625,7 @@ class SessionReplica final {
         const auto last = pending_->drawn[kept - 1];
         pending_.reset();
         hooks_.commit(kept);
+        kept_rows_ += kept;
         last_token_ = last;
         complete_bank();
         continue;
@@ -663,6 +665,20 @@ class SessionReplica final {
   }
 
  private:
+  // Share acceptance and feedback code so the follower cannot silently learn
+  // a different policy. The model hook has already agreed on usable rows and
+  // drawn tokens; no rank-local cache/timing or caller stop input is used here.
+  void observe_verify() {
+    pending_->bound = accepted_rows(pending_->inputs, pending_->drawn_padded(), pending_->drawn.size());
+    const auto rows = pending_->inputs.size();
+    const bool draft_hit = pending_->inputs[1] == pending_->drawn[0];
+    ++verifies_;
+    verify_rows_ += rows;
+    usable_rows_ += pending_->drawn.size();
+    if (draft_hit) ++draft_hits_;
+    if (hooks_.on_verify_stats) hooks_.on_verify_stats(pending_->bound, rows, draft_hit);
+  }
+
   void require(bool condition, const std::string& why) const {
     if (!condition) throw std::runtime_error(hooks_.label + " " + why);
   }
@@ -903,9 +919,12 @@ class SessionReplica final {
 
 // Output-invariant speculative decoding of a slot (speculation.hpp; off by
 // default): k draft tokens from prompt lookup over the slot's history.
+// Optional AdaptiveSpec (C′): shared controller adjusts k and FAULT=all.
 struct SpeculationConfig final {
   bool enabled{false};
   DraftConfig draft{2, 5, 3};
+  AdaptiveSpecConfig adapt{};
+  std::shared_ptr<AdaptiveSpec> controller;
 };
 
 // One executor shared by every bank of a replica. Admission precedes all
@@ -955,7 +974,11 @@ class ReplicaSlotModel final : public model_service::SlotModel {
                    SpeculationConfig speculation = {},
                    ReplicaJointExecutor<States>* joint = nullptr)
       : replica_(replica), slot_(slot), guard_(guard),
-        speculate_(speculation.enabled && replica.can_speculate()), lookup_(speculation.draft), joint_(joint) {}
+        speculate_(speculation.enabled && replica.can_speculate()),
+        lookup_(speculation.draft),
+        controller_(speculation.controller && speculation.adapt.enabled ? speculation.controller
+                                                                        : nullptr),
+        joint_(joint) {}
 
   std::optional<model_service::JointStateSnapshot> joint_state() const override {
     return replica_.joint_state(slot_);
@@ -1006,8 +1029,12 @@ class ReplicaSlotModel final : public model_service::SlotModel {
       }
     if (speculate_) lookup_.append(tokens);
     if (speculate_ && want_token && tokens.size() == 1) {
+      // Lookup indexes with k_max; AdaptiveSpec may use a shorter prefix.
+      const std::size_t k_cap =
+          controller_ ? std::min(lookup_.config().k, controller_->k()) : lookup_.config().k;
       draft_.resize(lookup_.config().k);
-      const auto count = lookup_.draft(draft_);
+      auto count = lookup_.draft(draft_);
+      if (count > k_cap) count = k_cap;
       if (count != 0) {
         inputs_.assign(1, tokens[0]);
         inputs_.insert(inputs_.end(), draft_.begin(), draft_.begin() + static_cast<std::ptrdiff_t>(count));
@@ -1049,6 +1076,7 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   std::optional<SamplingWords> sampling_;
   bool speculate_;
   PromptLookup lookup_;  // the slot's history as fed through run()
+  std::shared_ptr<AdaptiveSpec> controller_;
   std::vector<std::int64_t> draft_, inputs_;
   ReplicaJointExecutor<States>* joint_;
 };

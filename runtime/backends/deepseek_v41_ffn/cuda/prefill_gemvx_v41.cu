@@ -38,6 +38,8 @@
 //  * V = 16 (index wk, 268 MFLOP per 4096 rows): a plain tile.
 #include "decode_gemvx_v41.cuh"
 #include "prefill_common_v41.cuh"
+
+#include <cstdlib>
 #include "prefill_internal_v41.hpp"
 
 #include <cuda.h>
@@ -631,7 +633,15 @@ cudaError_t gemvx(const void* x, int ldx, const void* w, bool w_fp32, void* y, i
   if (outputs <= 0 || k <= 0 || ldx % 8 != 0 || reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||
       reinterpret_cast<std::uintptr_t>(w) % 16 != 0)
     return cudaErrorInvalidValue;
-  if (!w_fp32 && (tx == 16 || tx == 32) && k % 64 == 0) {
+  // TMA tiles win at larger M; nsys on verify/small-span shows them slower than
+  // gemvx_fast for M<=8 (span width). Prefer gemvx_fast when its K schedule fits;
+  // force TMA with MIRAGE_V41_PREFILL_GEMVX_TMA=1.
+  const char* force_tma = std::getenv("MIRAGE_V41_PREFILL_GEMVX_TMA");
+  const bool fast_ok =
+      (tx == 32 && k % (32 * Geometry<32>::STEPS) == 0) || (tx == 16 && k % (16 * Geometry<16>::STEPS) == 0);
+  const bool use_tma =
+      !fast_ok || rows > 8 || (force_tma != nullptr && force_tma[0] == '1');
+  if (use_tma && !w_fp32 && (tx == 16 || tx == 32) && k % 64 == 0) {
     if (tx == 16) return y_bf16 ? tma::launch<tma::Tile16, true>(x, ldx, w, y, ldy, rows, outputs, k, stream)
                                 : tma::launch<tma::Tile16, false>(x, ldx, w, y, ldy, rows, outputs, k, stream);
     return y_bf16 ? tma::launch<tma::Tile32, true>(x, ldx, w, y, ldy, rows, outputs, k, stream)

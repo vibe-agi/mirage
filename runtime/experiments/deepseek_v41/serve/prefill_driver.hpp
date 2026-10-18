@@ -116,6 +116,16 @@ class CollectivePort {
   virtual void all_reduce_bf16(void* data, std::size_t count) = 0;
   // Rank r's `bytes` at data + r * bytes are copied to every rank.
   virtual void all_gather(void* data, std::size_t bytes) = 0;
+  // Stream-aware variants; default uses the port's bound stream (ignore `stream`).
+  virtual void all_reduce_fp32_on(void* data, std::size_t count, void* /*stream*/) {
+    all_reduce_fp32(data, count);
+  }
+  virtual void all_reduce_bf16_on(void* data, std::size_t count, void* /*stream*/) {
+    all_reduce_bf16(data, count);
+  }
+  virtual void all_gather_on_stream(void* data, std::size_t bytes, void* /*stream*/) {
+    all_gather(data, bytes);
+  }
   virtual void abort() noexcept = 0;
 };
 
@@ -233,14 +243,28 @@ class BoundCollective final : public CollectivePort {
     ok(collective_.all_reduce_bf16(data, data, count, stream_), "BF16 all-reduce");
   }
   void all_gather(void* data, std::size_t bytes) override {
-    if (bytes % 4 != 0) throw std::invalid_argument("V4.1 TP2 all-gather needs whole 4-byte words");
-    auto* output = static_cast<unsigned char*>(data);
-    ok(collective_.all_gather_fp32(output + static_cast<std::size_t>(rank_) * bytes, output, bytes / 4, stream_),
-       "all-gather");
+    gather_on(data, bytes, stream_);
+  }
+  void all_reduce_fp32_on(void* data, std::size_t count, void* stream) override {
+    const Stream s = stream != nullptr ? static_cast<Stream>(stream) : stream_;
+    ok(collective_.all_reduce_fp32(data, data, count, s), "FP32 all-reduce");
+  }
+  void all_reduce_bf16_on(void* data, std::size_t count, void* stream) override {
+    const Stream s = stream != nullptr ? static_cast<Stream>(stream) : stream_;
+    ok(collective_.all_reduce_bf16(data, data, count, s), "BF16 all-reduce");
+  }
+  void all_gather_on_stream(void* data, std::size_t bytes, void* stream) override {
+    gather_on(data, bytes, stream != nullptr ? static_cast<Stream>(stream) : stream_);
   }
   void abort() noexcept override { collective_.abort(); }
 
  private:
+  void gather_on(void* data, std::size_t bytes, Stream stream) {
+    if (bytes % 4 != 0) throw std::invalid_argument("V4.1 TP2 all-gather needs whole 4-byte words");
+    auto* output = static_cast<unsigned char*>(data);
+    ok(collective_.all_gather_fp32(output + static_cast<std::size_t>(rank_) * bytes, output, bytes / 4, stream),
+       "all-gather");
+  }
   static void ok(bool success, const char* what) {
     if (!success) throw std::runtime_error(std::string("V4.1 TP2 ") + what + " failed");
   }

@@ -157,6 +157,10 @@ typedef struct MirageV41PrefillColsplit {
   int rank;  // 0 or 1: this rank's column half
   void* opaque;
   int (*all_gather)(void* opaque, void* data, size_t words, cudaStream_t stream);
+  // Optional: one NCCL group of in-place gathers (nullptr: serial all_gather).
+  // rows[i] holds words[i] FP32 words at data + rank * words (same layout).
+  int (*side_gather)(void* opaque, void* const* rows, const size_t* words, size_t count,
+                     cudaStream_t stream);
 } MirageV41PrefillColsplit;
 cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int max_wave_pairs,
                                                    int wave_target_pairs,

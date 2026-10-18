@@ -1,6 +1,7 @@
 #include "prefill_bindings.hpp"
 #include "prefill_backend_selection.hpp"
 #include "prefill_state_binding.hpp"
+#include "speculation_policy.hpp"
 
 #include "prefill_checkpoints.hpp"
 #include "v41_session_state.hpp"
@@ -103,28 +104,52 @@ std::uint32_t kv_source_of(std::uint32_t layer) {
 class HookCollective final : public CollectivePort {
  public:
   HookCollective(const CollectiveHooks& hooks, std::uint32_t rank, CUstream stream)
-      : hooks_(hooks), rank_(rank), stream_(stream) {
-    check(hooks_.all_reduce_bf16 && hooks_.all_reduce_fp32 && hooks_.all_gather_fp32 && rank_ < 2,
+      : hooks_(hooks), rank_(rank), world_(hooks.world ? hooks.world : 2), stream_(stream) {
+    check(hooks_.all_reduce_bf16 && hooks_.all_reduce_fp32 && hooks_.all_gather_fp32 &&
+              world_ >= 2 && rank_ < world_,
           "collective hooks are missing");
   }
   [[nodiscard]] std::uint32_t rank() const override { return rank_; }
-  [[nodiscard]] std::uint32_t world() const override { return 2; }
+  [[nodiscard]] std::uint32_t world() const override { return world_; }
   void all_reduce_fp32(void* data, std::size_t count) override {
-    reduce(hooks_.all_reduce_fp32, data, count, 4, "FP32 all-reduce");
+    reduce(hooks_.all_reduce_fp32, data, count, 4, "FP32 all-reduce", stream_);
   }
   void all_reduce_bf16(void* data, std::size_t count) override {
-    reduce(hooks_.all_reduce_bf16, data, count, 2, "BF16 all-reduce");
+    reduce(hooks_.all_reduce_bf16, data, count, 2, "BF16 all-reduce", stream_);
+  }
+  void all_reduce_fp32_on(void* data, std::size_t count, void* stream) override {
+    const CUstream s = stream != nullptr ? static_cast<CUstream>(stream) : stream_;
+    reduce(hooks_.all_reduce_fp32, data, count, 4, "FP32 all-reduce", s);
+  }
+  void all_reduce_bf16_on(void* data, std::size_t count, void* stream) override {
+    const CUstream s = stream != nullptr ? static_cast<CUstream>(stream) : stream_;
+    reduce(hooks_.all_reduce_bf16, data, count, 2, "BF16 all-reduce", s);
   }
   // In place: this rank's part at data + rank * bytes; afterwards both parts
   // on both ranks. The FP32 hook only copies words, so any 4-byte data (the
   // S5 int32 top-k lists) arrives byte for byte.
-  void all_gather(void* data, std::size_t bytes) override {
+  void all_gather(void* data, std::size_t bytes) override { all_gather_on(data, bytes, stream_); }
+  void all_gather_on_stream(void* data, std::size_t bytes, void* stream) override {
+    all_gather_on(data, bytes, stream != nullptr ? static_cast<CUstream>(stream) : stream_);
+  }
+  // Same in-place contract on an explicit stream (FFN colsplit waves / span
+  // AG pipeline pass the launch or side stream).
+  void all_gather_on(void* data, std::size_t bytes, CUstream stream) {
     check(bytes % 4 == 0 && (hooks_.max_words == 0 || bytes / 4 <= hooks_.max_words),
           "all-gather exceeds the collective's capacity");
     if (bytes == 0) return;
     auto* output = static_cast<unsigned char*>(data);
-    check(hooks_.all_gather_fp32(hooks_.opaque, output + rank_ * bytes, output, bytes / 4, stream_),
+    const CUstream s = stream != nullptr ? stream : stream_;
+    check(hooks_.all_gather_fp32(hooks_.opaque, output + rank_ * bytes, output, bytes / 4, s),
           "TP2 all-gather failed");
+  }
+  // Grouped in-place gathers on the side communicator when the harness
+  // provided side_gather_fp32 (MIRAGE_V41_SHARED_SPLIT=1).
+  bool side_gather_on(void* const* rows, const std::size_t* words, std::size_t count, CUstream stream) {
+    if (hooks_.side_gather_fp32 == nullptr || rows == nullptr || words == nullptr || count == 0)
+      return false;
+    const CUstream s = stream != nullptr ? stream : stream_;
+    return hooks_.side_gather_fp32(hooks_.opaque, rows, words, count, s);
   }
   void abort() noexcept override {
     if (!hooks_.abort) return;
@@ -139,30 +164,33 @@ class HookCollective final : public CollectivePort {
   // counts). `max_words` bounds the element count of one call for every kind:
   // LoopbackCollective rejects count > capacity_words for BF16 too.
   void reduce(bool (*function)(void*, const void*, void*, std::size_t, void*) noexcept, void* data,
-              std::size_t count, std::size_t element, const char* what) {
+              std::size_t count, std::size_t element, const char* what, CUstream stream) {
     if (count == 0) return;
     const std::size_t step = hooks_.max_words ? hooks_.max_words : count;
     auto* bytes = static_cast<unsigned char*>(data);
+    const CUstream s = stream != nullptr ? stream : stream_;
     for (std::size_t at = 0; at < count; at += step) {
       auto* piece = bytes + at * element;
-      check(function(hooks_.opaque, piece, piece, std::min(step, count - at), stream_),
+      check(function(hooks_.opaque, piece, piece, std::min(step, count - at), s),
             std::string("TP2 ") + what + " failed");
     }
   }
 
   CollectiveHooks hooks_;
   std::uint32_t rank_;
+  std::uint32_t world_;
   CUstream stream_;
 };
 
-// V5's collective hooks: the port's collective (its stream is the port's).
-bool attention_reduce(void* opaque, void* data, std::size_t count, int dtype, cudaStream_t) {
+// V5's collective hooks: honor the caller's stream (WO-B / list AG on the
+// attention launch stream), matching ffn_gather.
+bool attention_reduce(void* opaque, void* data, std::size_t count, int dtype, cudaStream_t stream) {
   try {
     auto& collective = *static_cast<CollectivePort*>(opaque);
     if (dtype == 0)
-      collective.all_reduce_bf16(data, count);
+      collective.all_reduce_bf16_on(data, count, stream);
     else
-      collective.all_reduce_fp32(data, count);
+      collective.all_reduce_fp32_on(data, count, stream);
     return true;
   } catch (...) {
     return false;
@@ -170,21 +198,31 @@ bool attention_reduce(void* opaque, void* data, std::size_t count, int dtype, cu
 }
 // S5 query split: in place, rank r's part at data + r * part_bytes (its owned
 // rows' int32 top-k lists); afterwards both parts on both ranks, byte-exact.
-bool attention_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream_t) {
+bool attention_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream_t stream) {
   try {
-    static_cast<CollectivePort*>(opaque)->all_gather(data, part_bytes);
+    static_cast<CollectivePort*>(opaque)->all_gather_on_stream(data, part_bytes, stream);
     return true;
   } catch (...) {
     return false;
   }
 }
 // V6 column split: each wave's SwiGLU halves and the layer's output halves, in
-// place (this rank's `words` FP32 words at data + rank * words), issued by the
-// FFN on the prefill stream in the same order on both ranks.
-int ffn_gather(void* opaque, void* data, std::size_t words, cudaStream_t) {
+// place (this rank's `words` FP32 words at data + rank * words). Honors
+// `stream` so the FFN can pipeline AG on its side stream (contract in
+// prefill_ffn_v41.cuh); both ranks still issue the same gathers in order.
+int ffn_gather(void* opaque, void* data, std::size_t words, cudaStream_t stream) {
   try {
-    static_cast<CollectivePort*>(opaque)->all_gather(data, words * 4);
+    static_cast<HookCollective*>(opaque)->all_gather_on(data, words * 4, stream);
     return 1;
+  } catch (...) {
+    return 0;
+  }
+}
+// Optional grouped gathers for small-span M1 (one NCCL group on the side comm).
+int ffn_side_gather(void* opaque, void* const* rows, const size_t* words, size_t count,
+                    cudaStream_t stream) {
+  try {
+    return static_cast<HookCollective*>(opaque)->side_gather_on(rows, words, count, stream) ? 1 : 0;
   } catch (...) {
     return 0;
   }
@@ -614,7 +652,8 @@ class V41Model final : public JointModelPort {
           "span head rows differ");
     const auto row = rows.begin - chunk_.begin;
     const auto result = span_head_->run(array(layout_.hc, row), static_cast<const float*>(array(layout_.pre, row)),
-                                        static_cast<std::size_t>(rows.end - rows.begin), valid_rows, collective,joint_head_);
+                                        static_cast<std::size_t>(rows.end - rows.begin), valid_rows, collective,
+                                        joint_head_);
     return {result.logits, result.usable_rows, SpanHeadStage::vocab * sizeof(float)};
   }
 
@@ -838,7 +877,9 @@ class V41Model final : public JointModelPort {
       check(config_.expert_backend == native::V41ExpertBackend::nvfp4_v1, "the column split needs NVFP4");
       ffn_collective_ = std::make_unique<HookCollective>(inputs.collectives, rank_, stream_);
       const MirageV41PrefillColsplit split{static_cast<int>(rank_),
-                                           static_cast<CollectivePort*>(ffn_collective_.get()), ffn_gather};
+                                           static_cast<CollectivePort*>(ffn_collective_.get()), ffn_gather,
+                                           inputs.collectives.side_gather_fp32 != nullptr ? ffn_side_gather
+                                                                                         : nullptr};
       rt(mirage_v41_prefill_ffn_create_colsplit(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, &split,
                                                 array_base(layout_.phase), layout_.phase_bytes, &ffn_),
          "V6 create failed");
@@ -1084,22 +1125,8 @@ bool environment_switch(const char* name) {
 // MIRAGE_V41_SPEC_FAULT_MAX=N (all only): at most N misses of rows >= 1 per
 // verify span. Never changes the bits of a usable row.
 void apply_spec_fault_environment(PrefillDriver& driver) {
-  const char* mode_text = std::getenv("MIRAGE_V41_SPEC_FAULT");
-  const std::string_view mode = mode_text ? mode_text : "";
-  check(mode.empty() || mode == "row0" || mode == "all", "MIRAGE_V41_SPEC_FAULT must be row0 or all");
-  const char* cap_text = std::getenv("MIRAGE_V41_SPEC_FAULT_MAX");
-  const std::string_view cap_value = cap_text ? cap_text : "";
-  std::size_t cap = spec_fault_unlimited;
-  if (!cap_value.empty()) {
-    check(mode == "all", "MIRAGE_V41_SPEC_FAULT_MAX needs MIRAGE_V41_SPEC_FAULT=all");
-    std::uint64_t value{};
-    const auto parsed = std::from_chars(cap_value.data(), cap_value.data() + cap_value.size(), value);
-    check(parsed.ec == std::errc{} && parsed.ptr == cap_value.data() + cap_value.size() &&
-              value < spec_fault_unlimited,
-          "MIRAGE_V41_SPEC_FAULT_MAX must be a miss count");
-    cap = static_cast<std::size_t>(value);
-  }
-  driver.set_spec_fault(mode == "all" ? SpecFault::all : SpecFault::row0, cap);
+  const auto fault = spec_fault_from_environment();
+  driver.set_spec_fault(fault.all ? SpecFault::all : SpecFault::row0, fault.cap);
 }
 
 // MIRAGE_V41_VERIFY_BENCH (speculative decoding P0 harness, V3; design
@@ -1142,7 +1169,7 @@ std::vector<std::uint64_t> bench_numbers(std::string_view text) {
 }  // namespace
 
 static bool run_verify_bench(const char* spec, PrefillDriver& driver, V41Model& model, v4st::SessionStates& states,
-                      std::uint64_t max_positions, std::ostream& out) {
+                      std::uint64_t max_positions, std::ostream& out, PrefillTrace* trace = nullptr) {
   const std::string_view text(spec);
   const auto first = text.find('/'), second = text.rfind('/');
   check(first != std::string_view::npos && second != first, "MIRAGE_V41_VERIFY_BENCH must be \"C,../W,../R\"");
@@ -1251,6 +1278,22 @@ static bool run_verify_bench(const char* spec, PrefillDriver& driver, V41Model& 
           << " small_span_ms_min=" << *std::min_element(small_ms.begin(), small_ms.end())
           << " verify_span_ms_median=" << median(verify_ms) << " verify_usable_rows_min=" << usable_min
           << " decode_step_ms_median=" << median(step_ms) << " state_matches_stepwise=" << small_match << std::endl;
+      // One traced verify span + layer-major after the timed reps (not in median).
+      if (trace != nullptr && w == w_max) {
+        rewind();
+        const auto started = now();
+        static_cast<void>(driver.run_span({context, w, true}, rows.first(w)));
+        const auto wall = ms(started, now());
+        driver.rollback_span(1);
+        out << "v41_verify_bench_trace kind=run_span_verify" << std::endl;
+        trace->print(out, 0, w, wall);
+        rewind();
+        const auto started_lm = now();
+        driver.run(PrefillRequest{context, w, false, {}}, rows.first(w));
+        cu(cuCtxSynchronize(), "bench traced layer-major failed");
+        out << "v41_verify_bench_trace kind=layer_major" << std::endl;
+        trace->print(out, 0, w, ms(started_lm, now()));
+      }
     }
   }
   out << "v41_verify_bench_result=" << (all_match ? "PASS" : "FAIL") << std::endl;
@@ -1258,7 +1301,9 @@ static bool run_verify_bench(const char* spec, PrefillDriver& driver, V41Model& 
 }
 
 int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
-  check(inputs.runtime != nullptr && inputs.pool != nullptr && inputs.rank < 2, "gate inputs are missing");
+  const auto world = inputs.collectives.world ? inputs.collectives.world : 2U;
+  check(inputs.runtime != nullptr && inputs.pool != nullptr && inputs.rank < world,
+        "gate inputs are missing");
   auto session = inputs.runtime->open_session();
   CUstream stream{};
   cu(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "prefill stream creation failed");
@@ -1268,6 +1313,7 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   } stream_owner{stream};
 
   PrefillConfig config;
+  config.world = world;
   config.max_positions = session.snapshot().max_positions;
   apply_prefetch_environment(config);  // the same Expert policy as serving
   const WorkspaceModel workspace_model(selected_expert_backend());
@@ -1294,6 +1340,13 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   driver.set_overlap(environment_switch("MIRAGE_V41_PREFILL_OVERLAP"));  // lever 1, as in serving
   driver.set_lookahead(environment_switch("MIRAGE_V41_PREFILL_LOOKAHEAD"));  // step 2, as in serving
   apply_spec_fault_environment(driver);  // verify spans' Expert misses, as in serving
+  // Measurement: MIRAGE_V41_PREFILL_TRACE=1 books phases inside run/run_span;
+  // verify_bench prints one summary after the last W=w_max verify span.
+  std::unique_ptr<PrefillTrace> bench_trace;
+  if (environment_switch("MIRAGE_V41_PREFILL_TRACE")) {
+    bench_trace = std::make_unique<PrefillTrace>(config.layers);
+    driver.set_trace(bench_trace.get());
+  }
 
   Digest digest;
   ProbeHooks hooks;
@@ -1337,7 +1390,7 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   bool passed = false;
   if (const char* bench = std::getenv("MIRAGE_V41_VERIFY_BENCH"); bench != nullptr && *bench != '\0') {
     driver.set_validate(false);
-    passed = run_verify_bench(bench, driver, model, states, config.max_positions, lines);
+    passed = run_verify_bench(bench, driver, model, states, config.max_positions, lines, bench_trace.get());
   } else {
     const auto cases = probe_cases_from_environment();
     const auto modes = probe_modes_from_environment();
@@ -1372,6 +1425,7 @@ class OwnedStream final {
 PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSession& session,
                              const WorkspaceModel& workspace_model) {
   PrefillConfig config;
+  config.world = inputs.collectives.world ? inputs.collectives.world : 2U;
   config.max_positions = session.snapshot().max_positions;
   const char* ced_env = std::getenv("MIRAGE_V41_CED");
   const std::string_view ced = ced_env ? ced_env : "";
@@ -1436,7 +1490,9 @@ struct PrefillSession::Impl final {
   }
 
   static PackageRuntime* checked_pool(const PrefillGateInputs& inputs) {
-    check(inputs.runtime != nullptr && inputs.pool != nullptr && inputs.rank < 2, "serving inputs are missing");
+    const auto world = inputs.collectives.world ? inputs.collectives.world : 2U;
+    check(inputs.runtime != nullptr && inputs.pool != nullptr && inputs.rank < world,
+          "serving inputs are missing");
     return inputs.pool;
   }
 
@@ -1488,9 +1544,13 @@ bool PrefillSession::ced() const noexcept { return impl_->config.ced; }
 
 std::string PrefillSession::spec_fault() const {
   const auto& driver = impl_->driver;
-  if (driver.spec_fault() == SpecFault::row0) return "row0";
-  if (driver.spec_fault_cap() == spec_fault_unlimited) return "all";
-  return "all spec_fault_max=" + std::to_string(driver.spec_fault_cap());
+  const std::string mode = driver.spec_fault() == SpecFault::row0 ? "row0" : "all";
+  if (driver.spec_fault_cap() == spec_fault_unlimited) return mode;
+  return mode + " spec_fault_max=" + std::to_string(driver.spec_fault_cap());
+}
+
+void PrefillSession::set_spec_fault_all(bool all) noexcept {
+  impl_->driver.set_spec_fault(all ? SpecFault::all : SpecFault::row0, impl_->driver.spec_fault_cap());
 }
 
 SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verify) {

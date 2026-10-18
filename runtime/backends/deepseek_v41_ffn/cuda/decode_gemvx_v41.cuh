@@ -457,5 +457,117 @@ cudaError_t launch_staged_rows(int& configured, int rows, cudaStream_t stream, b
   return cudaLaunchKernelEx(&config, kernel, x, x_ld, w, y, y_ld, k);
 }
 
+// ---- T token rows, FP8 wo_a (chunk-major x [2][T][8192], y [T][4*1024]) --------------------
+// Per (token, group, output) the arithmetic of gemv_staged<TX, true, ...>; one weight stage
+// serves all T tokens. grid (out_tiles, groups).
+template <int TX, int KC, int STAGES, int T>
+__global__ void __launch_bounds__(256) gemv_staged_fp8_rows(const __nv_bfloat16* __restrict__ x, int tokens,
+                                                            const void* __restrict__ w_raw, long long w_stride,
+                                                            const std::uint8_t* __restrict__ scale,
+                                                            __nv_bfloat16* __restrict__ y, int rows, int k) {
+  using P = Staged<TX, true, KC, STAGES>;
+  static_assert(P::CPT == 4, "FP8 rows: four chains per lane");
+  extern __shared__ __align__(16) unsigned char smem[];
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  const int tid = static_cast<int>(threadIdx.x);
+  const int group = static_cast<int>(blockIdx.y);
+  const int row0 = static_cast<int>(blockIdx.x) * P::kRows;
+  const auto* wbase = static_cast<const unsigned char*>(w_raw) +
+                      (static_cast<std::size_t>(group) * static_cast<std::size_t>(w_stride) +
+                       static_cast<std::size_t>(row0) * static_cast<std::size_t>(k)) *
+                          P::kElem;
+  const std::size_t row_bytes = static_cast<std::size_t>(k) * P::kElem;
+  const int chunks = k / KC;
+  const auto issue = [&](int chunk) {
+    if (chunk < chunks) {
+      unsigned char* dst = smem + (chunk % STAGES) * P::kStageBytes;
+#pragma unroll
+      for (int n = 0; n < P::kVecPerChunk / P::kThreads; ++n) {
+        const int v = tid + P::kThreads * n;
+        const int r = v / P::kVecPerRow, c = v % P::kVecPerRow;
+        cp_async16(dst + r * P::kStride + c * 16,
+                   wbase + static_cast<std::size_t>(r) * row_bytes + static_cast<std::size_t>(chunk) * P::kRowBytes +
+                       c * 16);
+      }
+    }
+    cp_async_commit();
+  };
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) issue(s);
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const int lane = tid & 31, warp = tid >> 5;
+  const int l = lane % P::kLanesPerRow;
+  const int r = warp * (32 / P::kLanesPerRow) + lane / P::kLanesPerRow;
+  const std::uint8_t* srow =
+      scale + static_cast<std::size_t>((group * rows + row0 + r) / 32) * static_cast<std::size_t>(k / 32);
+  float acc[T][4];
+#pragma unroll
+  for (int t = 0; t < T; ++t)
+#pragma unroll
+    for (int c = 0; c < 4; ++c) acc[t][c] = 0.0F;
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    issue(chunk + STAGES - 1);
+    cp_async_wait<STAGES - 1>();
+    __syncthreads();
+    const unsigned char* row = smem + (chunk % STAGES) * P::kStageBytes + r * P::kStride;
+#pragma unroll
+    for (int p = 0; p < P::kPeriods; ++p) {
+      const int e = p * TX + l * P::CPT;
+      const int j = chunk * KC + e;
+      const unsigned q = *reinterpret_cast<const unsigned*>(row + e);
+      const float s = e8m0_to_float(__ldg(srow + j / 32));
+      float wv[4];
+      fp8x2_dequant(q, s, wv[0], wv[1]);
+      fp8x2_dequant(q >> 16, s, wv[2], wv[3]);
+#pragma unroll
+      for (int t = 0; t < T; ++t) {
+        const auto* xt = x + (static_cast<std::size_t>(group / 2) * tokens + t) * 8192 +
+                         static_cast<std::size_t>(group % 2) * 4096;
+        const uint2 xx = __ldg(reinterpret_cast<const uint2*>(xt + j));
+        acc[t][0] = fma_rn(wv[0], bf_lo(xx.x), acc[t][0]);
+        acc[t][1] = fma_rn(wv[1], bf_hi(xx.x), acc[t][1]);
+        acc[t][2] = fma_rn(wv[2], bf_lo(xx.y), acc[t][2]);
+        acc[t][3] = fma_rn(wv[3], bf_hi(xx.y), acc[t][3]);
+      }
+    }
+    __syncthreads();
+  }
+  cp_async_wait<0>();
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    halving_tree<TX / 2, P::CPT, P::kLanesPerRow>(acc[t], l);
+    if (l == 0)
+      y[static_cast<std::size_t>(t) * 4096 + static_cast<std::size_t>(group) * 1024 + row0 + r] =
+          __float2bfloat16_rn(add_rn(fma_rn(1.0F, acc[t][0], 0.0F), 0.0F));
+  }
+}
+
+template <int TX, int KC, int STAGES, int T>
+cudaError_t launch_staged_fp8_rows(int& configured, int rows, int tokens, int groups, cudaStream_t stream, bool pdl,
+                                   const __nv_bfloat16* x, const void* w, long long w_stride,
+                                   const std::uint8_t* scale, __nv_bfloat16* y, int k) {
+  using P = Staged<TX, true, KC, STAGES>;
+  const auto kernel = gemv_staged_fp8_rows<TX, KC, STAGES, T>;
+  const std::size_t bytes = static_cast<std::size_t>(STAGES) * P::kStageBytes;
+  if (configured == 0) {
+    const cudaError_t status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
+    if (status != cudaSuccess) return status;
+    configured = 1;
+  }
+  if (bytes > 64 * 1024 || rows % P::kRows != 0 || k % KC != 0 || tokens != T || groups < 1)
+    return cudaErrorInvalidValue;
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attribute.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(static_cast<unsigned>(rows / P::kRows), static_cast<unsigned>(groups), 1);
+  config.blockDim = dim3(P::kThreads, 1, 1);
+  config.dynamicSmemBytes = bytes;
+  config.stream = stream;
+  config.attrs = &attribute;
+  config.numAttrs = pdl ? 1U : 0U;
+  return cudaLaunchKernelEx(&config, kernel, x, tokens, w, w_stride, scale, y, rows, k);
+}
+
 }  // namespace
 }  // namespace mirage_v41_gemvx

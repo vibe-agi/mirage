@@ -1,0 +1,104 @@
+// Host-testable serving policy shared by resident and legacy sessions.
+// Both ranks must use identical environment settings, including the fault cap
+// and lock. SPECULATE and SPEC_ADAPT default off; SPEC_K (1..7, default 3)
+// is the fixed depth or adaptive ceiling, and SPEC_NMIN (1..5, default 2)
+// is the shortest lookup n-gram. Malformed values fail closed.
+#pragma once
+
+#include "../../../modules/tp2_serving/session_replica.hpp"
+
+#include <charconv>
+#include <cstdlib>
+#include <limits>
+#include <string_view>
+
+namespace mirage::experiments::deepseek_v41::serve {
+
+inline std::size_t speculation_number(const char* name, std::size_t fallback,
+                                      std::size_t lo, std::size_t hi) {
+  const char* text = std::getenv(name);
+  if (text == nullptr || *text == '\0') return fallback;
+  std::size_t value{};
+  const std::string_view view(text);
+  const auto [end, error] = std::from_chars(view.data(), view.data() + view.size(), value);
+  if (error != std::errc{} || end != view.data() + view.size() || value < lo || value > hi)
+    throw std::runtime_error(std::string(name) + " must be an integer in [" + std::to_string(lo) + ", " +
+                             std::to_string(hi) + "]");
+  return value;
+}
+
+inline tp2_serving::SpeculationConfig speculation_from_environment() {
+  tp2_serving::SpeculationConfig config;
+  config.enabled = speculation_number("MIRAGE_V41_SPECULATE", 0, 0, 1) == 1;
+  config.draft.k = speculation_number("MIRAGE_V41_SPEC_K", 3, 1, 7);
+  config.draft.nmin = speculation_number("MIRAGE_V41_SPEC_NMIN", 2, 1, 5);
+  config.draft.nmax = 5;
+  const bool adapt = speculation_number("MIRAGE_V41_SPEC_ADAPT", 0, 0, 1) == 1;
+  config.adapt.enabled = config.enabled && adapt;
+  if (config.adapt.enabled) {
+    config.adapt.k_max = config.draft.k;
+    config.controller = std::make_shared<tp2_serving::AdaptiveSpec>(config.adapt);
+  }
+  return config;
+}
+
+struct SpecFaultSettings final {
+  bool all{}, locked{};
+  std::size_t cap{std::numeric_limits<std::size_t>::max()};
+};
+
+inline SpecFaultSettings spec_fault_from_environment() {
+  const char* text = std::getenv("MIRAGE_V41_SPEC_FAULT");
+  const std::string_view mode = text ? text : "";
+  if (!mode.empty() && mode != "row0" && mode != "all")
+    throw std::runtime_error("MIRAGE_V41_SPEC_FAULT must be row0 or all");
+  SpecFaultSettings settings{mode == "all", !mode.empty()};
+  text = std::getenv("MIRAGE_V41_SPEC_FAULT_MAX");
+  if (text && *text) {
+    const bool automatic = !settings.locked &&
+        speculation_number("MIRAGE_V41_SPECULATE", 0, 0, 1) == 1 &&
+        speculation_number("MIRAGE_V41_SPEC_ADAPT", 0, 0, 1) == 1;
+    if (!settings.all && !automatic)
+      throw std::runtime_error("MIRAGE_V41_SPEC_FAULT_MAX needs SPEC_FAULT=all or SPECULATE=1 with SPEC_ADAPT=1");
+    settings.cap = speculation_number("MIRAGE_V41_SPEC_FAULT_MAX", settings.cap, 0, settings.cap - 1);
+  }
+  return settings;
+}
+
+// Call on both ranks before constructing the replica, outside resident-only
+// wiring. The controller and setters belong to this rank's serial session
+// thread. The existing verify hook remains the sole model-failure handler.
+template <class SetFault>
+void configure_speculation(tp2_serving::ReplicaHooks& hooks,
+                           const tp2_serving::SpeculationConfig& config,
+                           const SpecFaultSettings& fault, SetFault set_fault) {
+  if (!config.enabled) {
+    hooks.verify = {};
+    hooks.commit = {};
+    hooks.max_verify_rows = 0;
+    return;
+  }
+  if (!config.controller || !config.adapt.enabled || !hooks.verify || !hooks.commit || hooks.max_verify_rows < 2)
+    return;
+  const auto adapt = config.controller;
+  auto previous_stats = std::move(hooks.on_verify_stats);
+  hooks.on_verify_stats = [adapt, locked = fault.locked, previous_stats = std::move(previous_stats)](
+                             std::size_t accepted, std::size_t rows, bool hit) {
+    if (previous_stats) previous_stats(accepted, rows, hit);
+    // A locked row0 policy cannot probe; a locked all policy already supplies
+    // uncensored acceptance. Neither needs draft-hit discovery.
+    adapt->observe(accepted, rows > 0 ? rows - 1 : 0, hit && !locked);
+  };
+  if (!fault.locked) set_fault(adapt->fault_all());
+  auto inner_verify = std::move(hooks.verify);
+  hooks.verify = [adapt, locked = fault.locked, set_fault = std::move(set_fault),
+                  inner_verify = std::move(inner_verify)](
+                     std::span<const std::int64_t> inputs,
+                     const std::optional<tp2_serving::SamplingWords>& words) {
+    // Check actual width too: lookup, checkpoints and capacity can shorten k.
+    if (!locked) set_fault(adapt->fault_all() && inputs.size() > adapt->config().fault_k_min);
+    return inner_verify(inputs, words);
+  };
+}
+
+}  // namespace mirage::experiments::deepseek_v41::serve

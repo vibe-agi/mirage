@@ -91,9 +91,11 @@ class ResidentMetrics final {
   ResidentMetrics(ResidentMetricsConfig config, Provider provider, ResidentMetricsSeams seams = {})
       : config_(std::move(config)), provider_(std::move(provider)), seams_(std::move(seams)) {
     if (!config_.enabled()) return;
+    // Rank bound matches admitted TP world (2) until multi-Spark R1/R2.
     if (config_.interval_ms < 1000 || config_.interval_ms > 60000 ||
-        config_.max_bytes < 1024 * 1024 || config_.max_bytes > 256 * 1024 * 1024 || config_.rank > 1)
-      throw std::runtime_error("invalid resident metrics configuration");
+        config_.max_bytes < 1024 * 1024 || config_.max_bytes > 256 * 1024 * 1024 ||
+        config_.rank >= 2)
+      throw std::runtime_error("invalid resident metrics configuration (tp2 rank)");
     const std::string name = "rank-" + std::to_string(config_.rank) + ".metrics.jsonl";
     const int directory = ::open(config_.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) throw std::runtime_error("cannot open resident metrics directory");

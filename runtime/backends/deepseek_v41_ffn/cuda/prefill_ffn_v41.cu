@@ -44,7 +44,9 @@
 // combine keeps the two EP2 owners' sums apart (y_A: Experts < 192, y_B: the
 // rest, each in ascending id) until partial() adds them: fl(y0 + y1), the EP2
 // all-reduce's result. Waves are deterministic (prefill_colsplit_waves_v41.hpp)
-// because each one carries a collective.
+// because each one carries a collective. Small spans (rows <= kSpanRows) use
+// the decode colsplit M1 schedule (nvfp4_colsplit_m1_up/down per token) so
+// verify does not pay large-M grouped_mma over sparse pair waves.
 #include "prefill_ffn_v41.cuh"
 #include "prefill_colsplit_waves_v41.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
@@ -59,11 +61,13 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <cstdio>
 #include <cstdlib>
-#include <atomic>
+#include <cstring>
 #include <iterator>
 #include <new>
 
@@ -87,9 +91,21 @@ namespace v41_prefill {
 // The native projection declarations keep the public backend namespace.  Bind
 // only this translation unit's NVFP4 path to those declarations; the legacy
 // MXFP4 path remains unchanged when the build define is absent.
+using mirage::backends::deepseek_v41_ffn::Nvfp4ColsplitBatchM1;
 using mirage::backends::deepseek_v41_ffn::Nvfp4ProjectionView;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_m1_down;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_m1_staging;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_m1_staging_stride;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_m1_up;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_span_down;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_span_down_mx;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_span_up;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_span_up_mx;
+using mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_m1_workspace_bytes;
 using mirage::backends::deepseek_v41_ffn::nvfp4_project;
+using mirage::backends::deepseek_v41_ffn::nvfp4_project_gathered;
 using mirage::backends::deepseek_v41_ffn::nvfp4_projection_workspace_bytes;
+using mirage::backends::deepseek_v41_ffn::nvfp4_row_weighted_swiglu;
 #endif
 
 constexpr int kHidden = MIRAGE_V41_PREFILL_HIDDEN;  // 5120
@@ -1679,8 +1695,13 @@ struct MirageV41PrefillFfn {
   int split_rank{};
   void* split_opaque{};
   int (*split_gather)(void*, void*, size_t, cudaStream_t){};
+  int (*split_side_gather)(void*, void* const*, const size_t*, size_t, cudaStream_t){};
   v41_prefill::ColsplitWaves split_waves{};
   int split_pair{};
+  bool span_m1_y{};  // M1 wrote fl(A+B) into y_A; skip zero/sum in partial()
+  // Per-token fences for span M1 AG pipeline (opt-in MIRAGE_V41_PREFILL_SPAN_AG_PIPELINE=1).
+  cudaEvent_t span_up_done[v41_prefill::kSpanRows]{};
+  cudaEvent_t span_ag_done[v41_prefill::kSpanRows]{};
   bool nv_stage_w2{};
   std::uint64_t nv_staged_w2_calls{};
   // Test hooks (null in serving): debug copies of the up GEMM's BF16 values.
@@ -2034,6 +2055,7 @@ void reset_layer(MirageV41PrefillFfn* f) {
   f->waves = 0;
   f->split_waves.reset(f->offsets, 0, 1);
   f->split_pair = 0;
+  f->span_m1_y = false;
 }
 
 // ---- column split (host) -----------------------------------------------------
@@ -2181,9 +2203,306 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
   return colsplit_combine(f, p1, stream);
 }
 
+// Decode-structured small-span path: one token's top-6 through
+// nvfp4_colsplit_m1_up → TP2 AG → nvfp4_colsplit_m1_down (batch_grouped),
+// writing this rank's half into y_A. Same bits as OwnerStore colsplit M1;
+// opt out with MIRAGE_V41_PREFILL_SPAN_M1=0.
+bool colsplit_span_m1_enabled(const MirageV41PrefillFfn* f) {
+  // rows 2..4: serve-session SPECULATE hits V6 route_poll invalid argument on
+  // both ranks (VBENCH gate still bit-exact for those widths). Keep M1 for
+  // decode rows=1 and Phase A/B gate widths w>=5. Opt out: SPAN_M1=0.
+  if (!f->colsplit || f->backend != V41ExpertBackend::nvfp4_v1 || !f->small_enabled ||
+      f->rows <= 0 || f->rows > kSpanRows)
+    return false;
+  if (f->rows >= 2 && f->rows <= 4) return false;
+  const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_M1");
+  return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream) {
+  if (f->combined == f->offsets[f->owned] && f->split_waves.next() == f->split_waves.waves())
+    return cudaSuccess;
+  const int rows = f->rows;
+  const auto* x = f->ptr<const __nv_bfloat16>(f->at.x_bf16);
+  const auto* route_weights = f->ptr<const float>(f->at.route_weights);
+  const auto* host_ids = reinterpret_cast<const int32_t*>(f->host + kHostRoutes);
+  void* workspace = f->workspace + f->at.nv_gate;
+  const std::size_t workspace_bytes = f->at.nv_scratch - f->at.nv_gate;
+  // Staging for `rows` tokens, then (when rows>1) fused up/down MMA after the
+  // last staging slot (same region reused across phases; AG sits between).
+  const std::size_t staging_bytes =
+      nvfp4_colsplit_m1_workspace_bytes() +
+      (rows > 1 ? static_cast<std::size_t>(rows - 1) * nvfp4_colsplit_m1_staging_stride() : 0);
+  // Fused span MMA ≈ tokens * M1 batch_space; pad covers up (larger) and down.
+  const std::size_t span_mma =
+      rows > 1 ? static_cast<std::size_t>(rows) * 5'563'648 + 256 : 0;
+  const std::size_t need = staging_bytes + span_mma + 256;
+  if (workspace_bytes < need) return cudaErrorInvalidValue;
+  // y_A / y_B start at +0 so partial()'s zero/sum kernels stay no-ops on empty
+  // owner subsets; m1_down writes only this rank's half into y_A.
+  if (cudaError_t status =
+          cudaMemsetAsync(f->ptr<float>(f->at.y), 0, static_cast<std::size_t>(rows) * kHidden * sizeof(float), stream);
+      status != cudaSuccess)
+    return status;
+  std::array<Nvfp4ColsplitBatchM1, kSpanRows> batches{};
+  std::array<void*, kSpanRows> staging_rows{};
+  std::array<std::size_t, kSpanRows> staging_words{};
+  float* y_a = colsplit_y(f, false);
+  // Opt-in: gather(i) on side overlaps up(i+1). Default off (VBENCH12 regress).
+  const char* pipe_env = std::getenv("MIRAGE_V41_PREFILL_SPAN_AG_PIPELINE");
+  const bool pipeline = rows > 1 && !f->one_stream && f->side != nullptr &&
+                        f->span_up_done[0] != nullptr && pipe_env != nullptr &&
+                        std::strcmp(pipe_env, "1") == 0;
+  // M>1 overlap probe (MIRAGE_V41_PREFILL_SPAN_MX_STATS=1): accumulate one span.
+  static int mx_layers = 0, mx_identical_groups = 0, mx_identical_extra = 0;
+  static int mx_unique = 0, mx_multi = 0, mx_multi_slots = 0, mx_route_slots = 0;
+  static bool mx_stats_on = false, mx_stats_done = false;
+  if (!mx_stats_done && rows > 1) {
+    static const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_MX_STATS");
+    mx_stats_on = env != nullptr && std::strcmp(env, "0") != 0;
+  }
+  const bool mx_stats = mx_stats_on && !mx_stats_done;
+  std::array<std::array<int, kTopK>, kSpanRows> row_experts{};
+  for (int row = 0; row < rows; ++row) {
+    std::array<int, kTopK> order{};
+    for (int i = 0; i < kTopK; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      const int ea = host_ids[row * kTopK + a], eb = host_ids[row * kTopK + b];
+      return ea != eb ? ea < eb : a < b;
+    });
+    auto& batch = batches[row];
+    batch.count = static_cast<unsigned>(kTopK);
+    batch.rank = static_cast<unsigned>(f->split_rank);
+    for (int i = 0; i < kTopK; ++i) {
+      const int slot = order[i];
+      const int expert = host_ids[row * kTopK + slot];
+      if (expert < 0 || expert >= f->owned || !f->arrived[expert] || f->block[expert] == nullptr)
+        return cudaErrorInvalidValue;
+      batch.blocks[i] = f->block[expert];
+      batch.ordinals[i] = static_cast<unsigned>(slot);
+      if (expert < static_cast<int>(cs::split_expert)) ++batch.split;
+      row_experts[row][i] = expert;
+    }
+    auto* staging = nvfp4_colsplit_m1_staging(workspace, batch.count, static_cast<unsigned>(row));
+    staging_rows[row] = staging;
+    staging_words[row] =
+        static_cast<std::size_t>(batch.count) * static_cast<std::size_t>(kUpHalf) / 2;
+    if (staging == nullptr) return cudaErrorInvalidValue;
+  }
+  if (mx_stats) {
+    std::array<bool, kSpanRows> grouped{};
+    for (int a = 0; a < rows; ++a) {
+      if (grouped[a]) continue;
+      int size = 1;
+      for (int b = a + 1; b < rows; ++b) {
+        if (grouped[b]) continue;
+        if (std::memcmp(batches[a].blocks, batches[b].blocks, sizeof(batches[a].blocks)) == 0 &&
+            std::memcmp(batches[a].ordinals, batches[b].ordinals, sizeof(batches[a].ordinals)) == 0 &&
+            batches[a].split == batches[b].split) {
+          grouped[b] = true;
+          ++size;
+        }
+      }
+      if (size > 1) {
+        ++mx_identical_groups;
+        mx_identical_extra += size - 1;
+      }
+    }
+    std::array<int, 384> hit{};
+    for (int row = 0; row < rows; ++row)
+      for (int i = 0; i < kTopK; ++i) {
+        const int e = row_experts[row][i];
+        if (e < 0 || e >= 384) continue;
+        if (hit[e] == 0) ++mx_unique;
+        ++hit[e];
+      }
+    for (int e = 0; e < 384; ++e)
+      if (hit[e] > 1) {
+        ++mx_multi;
+        mx_multi_slots += hit[e];
+      }
+    mx_route_slots += rows * kTopK;
+    ++mx_layers;
+    // One full verify span is 40 FFN layers.
+    if (mx_layers >= 40) {
+      mx_stats_done = true;
+      std::fprintf(stderr,
+                   "v41_span_mx_stats layers=%d rows=%d identical_groups=%d identical_extra_tokens=%d "
+                   "unique_expert_refs=%d multi_experts=%d multi_slots=%d route_slots=%d "
+                   "weight_reuse_frac=%.3f\n",
+                   mx_layers, rows, mx_identical_groups, mx_identical_extra, mx_unique, mx_multi,
+                   mx_multi_slots, mx_route_slots,
+                   mx_route_slots ? 1.0 - double(mx_unique) / double(mx_route_slots) : 0.0);
+    }
+  }
+  // Expert-grouped up (default on): unique experts share one W load via
+  // nvfp4_colsplit_span_up_mx. Opt out: MIRAGE_V41_PREFILL_SPAN_MX=0.
+  // VBENCHA32: w=5 verify 103.6 vs A28 112.2; bit-exact.
+  static const bool span_mx = [] {
+    const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_MX");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  const bool use_mx = span_mx && rows > 1;
+  const bool use_pipeline = pipeline && !use_mx;
+  std::array<int, kSpanRows * kTopK> expert_ids{};
+  if (use_mx) {
+    // Fused unique-expert up: one grid, shared W per expert (replaces serial
+    // project_gathered SPAN_MX). Host only builds the expert hit list.
+    for (int row = 0; row < rows; ++row)
+      for (int r = 0; r < kTopK; ++r) expert_ids[row * kTopK + r] = row_experts[row][r];
+    if (nvfp4_colsplit_span_up_mx(x, kHidden, route_weights, kTopK, batches.data(), rows,
+                                  expert_ids.data(), kTopK, workspace, workspace_bytes, stream,
+                                  staging_rows.data()) != cudaSuccess)
+      return cudaErrorLaunchFailure;
+  } else if (rows > 1 && !use_pipeline) {
+    // Fused tokens×routes up (VBENCH21). Opt out: MIRAGE_V41_PREFILL_SPAN_UP=0.
+    static const bool span_up = [] {
+      const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_UP");
+      return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    if (span_up) {
+      if (nvfp4_colsplit_span_up(x, kHidden, route_weights, kTopK, batches.data(), rows, workspace,
+                                 workspace_bytes, stream, staging_rows.data()) != cudaSuccess)
+        return cudaErrorLaunchFailure;
+    } else {
+      for (int row = 0; row < rows; ++row)
+        if (nvfp4_colsplit_m1_up(x + static_cast<std::size_t>(row) * kHidden,
+                                 route_weights + static_cast<std::size_t>(row) * kTopK, batches[row],
+                                 workspace, workspace_bytes, stream, staging_rows[row]) != cudaSuccess)
+          return cudaErrorLaunchFailure;
+    }
+  } else {
+    for (int row = 0; row < rows; ++row) {
+      auto& batch = batches[row];
+      auto* staging = staging_rows[row];
+      if (nvfp4_colsplit_m1_up(x + static_cast<std::size_t>(row) * kHidden,
+                               route_weights + static_cast<std::size_t>(row) * kTopK, batch, workspace,
+                               workspace_bytes, stream, staging) != cudaSuccess)
+        return cudaErrorLaunchFailure;
+      if (use_pipeline) {
+        if (cudaError_t status = cudaEventRecord(f->span_up_done[row], stream); status != cudaSuccess)
+          return status;
+        if (cudaError_t status = cudaStreamWaitEvent(f->side, f->span_up_done[row], 0); status != cudaSuccess)
+          return status;
+        if (f->split_gather(f->split_opaque, staging, staging_words[row], f->side) == 0)
+          return cudaErrorLaunchFailure;
+        if (cudaError_t status = cudaEventRecord(f->span_ag_done[row], f->side); status != cudaSuccess)
+          return status;
+      }
+    }
+  }
+  if (!use_pipeline) {
+    // One AllGather of all token rank-halves (pack → AG → unpack). Opt-in:
+    // MIRAGE_V41_PREFILL_SPAN_AG_FUSED=1 (VBENCH25: PASS but w=5 125.7 vs V24
+    // 124.3 — pack/unpack outweighs fewer NCCL round-trips).
+    static const bool fused_ag = [] {
+      const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_AG_FUSED");
+      return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    if (rows > 1 && fused_ag) {
+      const std::size_t stride = nvfp4_colsplit_m1_staging_stride();
+      const std::size_t half_bytes = stride / 2;
+      const std::size_t half_bf16 = half_bytes / sizeof(__nv_bfloat16);
+      auto* pack = static_cast<unsigned char*>(staging_rows[0]) + static_cast<std::size_t>(rows) * stride;
+      if (static_cast<std::size_t>(pack - static_cast<unsigned char*>(workspace)) +
+              static_cast<std::size_t>(rows) * stride + 256 >
+          workspace_bytes)
+        return cudaErrorInvalidValue;
+      auto* mine = pack + static_cast<std::size_t>(f->split_rank) * rows * half_bytes;
+      for (int t = 0; t < rows; ++t) {
+        const auto* src =
+            static_cast<const __nv_bfloat16*>(staging_rows[t]) + static_cast<std::size_t>(f->split_rank) * half_bf16;
+        if (cudaMemcpyAsync(mine + static_cast<std::size_t>(t) * half_bytes, src, half_bytes,
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+          return cudaErrorLaunchFailure;
+      }
+      if (f->split_gather(f->split_opaque, pack, static_cast<size_t>(rows) * staging_words[0], stream) == 0)
+        return cudaErrorLaunchFailure;
+      for (int t = 0; t < rows; ++t) {
+        for (int r = 0; r < 2; ++r) {
+          auto* dst =
+              static_cast<__nv_bfloat16*>(staging_rows[t]) + static_cast<std::size_t>(r) * half_bf16;
+          const auto* src = reinterpret_cast<const __nv_bfloat16*>(
+              pack + static_cast<std::size_t>(r) * rows * half_bytes + static_cast<std::size_t>(t) * half_bytes);
+          if (cudaMemcpyAsync(dst, src, half_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+            return cudaErrorLaunchFailure;
+        }
+      }
+    } else if (rows > 1 && f->split_side_gather != nullptr) {
+      // Prefer one NCCL group on the side communicator (SHARED_SPLIT); else serial.
+      if (f->split_side_gather(f->split_opaque, staging_rows.data(), staging_words.data(),
+                               static_cast<std::size_t>(rows), stream) == 0)
+        return cudaErrorLaunchFailure;
+    } else {
+      for (int row = 0; row < rows; ++row)
+        if (f->split_gather(f->split_opaque, staging_rows[row], staging_words[row], stream) == 0)
+          return cudaErrorLaunchFailure;
+    }
+  }
+  // Expert-grouped down (mirror SPAN_MX up): default with use_mx. Opt out:
+  // MIRAGE_V41_PREFILL_SPAN_DOWN_MX=0. Legacy tokens×routes SPAN_DOWN stays
+  // opt-in (VBENCH22 / VBENCHESPANDOWN: <3 ms on MX stack).
+  static const bool span_down_mx = [] {
+    const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_DOWN_MX");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  static const bool span_down = [] {
+    const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_DOWN");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+  }();
+  if (use_mx && span_down_mx) {
+    float* partial0 = y_a - static_cast<std::size_t>(f->split_rank) * kHalf;
+    if (nvfp4_colsplit_span_down_mx(batches.data(), rows, partial0, kHalf, expert_ids.data(), kTopK,
+                                    workspace, workspace_bytes, stream, staging_rows.data()) !=
+        cudaSuccess)
+      return cudaErrorLaunchFailure;
+  } else if (rows > 1 && !use_pipeline && span_down) {
+    // m1_down writes partial[rank * 2560 + i]; aim token 0 at y_A[0], stride kHalf.
+    float* partial0 = y_a - static_cast<std::size_t>(f->split_rank) * kHalf;
+    if (nvfp4_colsplit_span_down(batches.data(), rows, partial0, kHalf, workspace, workspace_bytes,
+                                 stream, staging_rows.data()) != cudaSuccess)
+      return cudaErrorLaunchFailure;
+  } else {
+    for (int row = 0; row < rows; ++row) {
+      if (use_pipeline)
+        if (cudaError_t status = cudaStreamWaitEvent(stream, f->span_ag_done[row], 0);
+            status != cudaSuccess)
+          return status;
+      // m1_down writes partial[rank * 2560 + i]; aim that at y_A[row * 2560 + i].
+      float* partial =
+          y_a + static_cast<std::size_t>(row) * kHalf - static_cast<std::size_t>(f->split_rank) * kHalf;
+      if (nvfp4_colsplit_m1_down(batches[row], partial, nullptr, workspace, workspace_bytes, stream,
+                                 staging_rows[row]) != cudaSuccess)
+        return cudaErrorLaunchFailure;
+    }
+  }
+  // Drain the deterministic wave cursor without launching large-M waves so
+  // partial()'s completeness check matches the wave path.
+  while (f->split_waves.take(f->arrived) >= 0) {
+  }
+  f->combined = f->offsets[f->owned];
+  f->waves += rows > 0 ? 1 : 0;
+  f->span_m1_y = true;
+  return cudaEventRecord(f->combine_done, stream);
+}
+
 // Every launchable wave, in order (a wave whose Experts are not all here yet
-// stops the run; a later call resumes there).
+// stops the run; a later call resumes there). Small spans take the M1 path
+// once every positive-count Expert has arrived (skipped Experts keep waves).
 cudaError_t launch_colsplit_ready(MirageV41PrefillFfn* f, cudaStream_t stream) {
+  if (colsplit_span_m1_enabled(f)) {
+    bool ready = true, any_null = false;
+    for (int e = 0; e < f->owned; ++e) {
+      if (f->counts[e] == 0) continue;
+      if (!f->arrived[e]) {
+        ready = false;
+        break;
+      }
+      if (f->block[e] == nullptr) any_null = true;
+    }
+    if (!ready) return cudaSuccess;
+    if (!any_null) return launch_colsplit_span_m1(f, stream);
+  }
   for (int wave; (wave = f->split_waves.take(f->arrived)) >= 0;)
     if (cudaError_t status = launch_colsplit_wave(f, wave, stream); status != cudaSuccess) return status;
   return cudaSuccess;
@@ -2297,6 +2616,17 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int 
   f->split_rank = split->rank;
   f->split_opaque = split->opaque;
   f->split_gather = split->all_gather;
+  f->split_side_gather = split->side_gather;
+  cudaError_t status = cudaSuccess;
+  for (int i = 0; i < v41_prefill::kSpanRows && status == cudaSuccess; ++i) {
+    status = cudaEventCreateWithFlags(&f->span_up_done[i], cudaEventDisableTiming);
+    if (status == cudaSuccess)
+      status = cudaEventCreateWithFlags(&f->span_ag_done[i], cudaEventDisableTiming);
+  }
+  if (status != cudaSuccess) {
+    mirage_v41_prefill_ffn_destroy(f);
+    return status;
+  }
   *out = f;
   return cudaSuccess;
 #endif
@@ -2314,6 +2644,10 @@ extern "C" void mirage_v41_prefill_ffn_destroy(MirageV41PrefillFfn* ffn) {
   if (ffn == nullptr) return;
   for (cudaEvent_t event : {ffn->counted, ffn->down_done, ffn->combine_done, ffn->side_done})
     if (event != nullptr) cudaEventDestroy(event);
+  for (int i = 0; i < v41_prefill::kSpanRows; ++i) {
+    if (ffn->span_up_done[i] != nullptr) cudaEventDestroy(ffn->span_up_done[i]);
+    if (ffn->span_ag_done[i] != nullptr) cudaEventDestroy(ffn->span_ag_done[i]);
+  }
   if (ffn->side != nullptr) cudaStreamDestroy(ffn->side);
   if (ffn->predict != nullptr) cudaStreamDestroy(ffn->predict);
   if (ffn->host != nullptr) cudaFreeHost(ffn->host);
@@ -2614,7 +2948,13 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_expert(MirageV41PrefillFfn* f, uin
   f->arrived[local] = true;
   f->block[local] = block;
   // Column split: every wave this arrival completes launches now, in order.
-  if (f->colsplit) return launch_colsplit_ready(f, stream);
+  // Small-span M1 needs every routed Expert before the first collective.
+  if (f->colsplit) {
+#ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
+    if (colsplit_span_m1_enabled(f)) return cudaSuccess;
+#endif
+    return launch_colsplit_ready(f, stream);
+  }
   f->launch_begin[local] = f->offsets[local];
   f->queued_pairs += static_cast<int>(f->counts[local]);
   return f->queued_pairs >= f->layer_target ? launch_queued(f, stream) : cudaSuccess;
@@ -2708,10 +3048,12 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
     cudaError_t status = cudaSuccess;
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
     if (f->colsplit) {  // rows without an Expert < 192 (>= 192): y_A (y_B) = +0
-      colsplit_zero_kernel<<<static_cast<unsigned>(f->rows), 320, 0, stream>>>(
-          f->ptr<int32_t>(f->at.row_pair), f->ptr<int32_t>(f->at.row_count), f->split_pair, colsplit_y(f, false),
-          colsplit_y(f, true));
-      status = cudaGetLastError();
+      if (!f->span_m1_y) {
+        colsplit_zero_kernel<<<static_cast<unsigned>(f->rows), 320, 0, stream>>>(
+            f->ptr<int32_t>(f->at.row_pair), f->ptr<int32_t>(f->at.row_count), f->split_pair, colsplit_y(f, false),
+            colsplit_y(f, true));
+        status = cudaGetLastError();
+      }
     } else
 #endif
     if (!f->one_stream) {  // tiny layers: plan_small_kernel wrote these rows' +0
@@ -2720,39 +3062,56 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
       status = cudaGetLastError();
     }
     // The shared Expert reuses the wave h buffers: after the last down GEMM
-    // (the side stream is behind it already when there were waves).
-    if (status == cudaSuccess) status = cudaEventRecord(f->down_done, stream);
-    if (status == cudaSuccess) status = cudaStreamWaitEvent(f->side, f->down_done, 0);
-    if (status == cudaSuccess) status = launch_shared(f, f->side);
-    if (status == cudaSuccess) status = cudaEventRecord(f->side_done, f->side);
+    // (the side stream is behind it already when there were waves). Tiny
+    // layers (one_stream, including verify spans) keep shared on the caller
+    // stream so finish() does not pay a cross-stream wait for side_done.
+    const cudaStream_t shared_stream =
+        (f->one_stream || f->side == nullptr) ? stream : f->side;
+    if (shared_stream != stream) {
+      if (status == cudaSuccess) status = cudaEventRecord(f->down_done, stream);
+      if (status == cudaSuccess) status = cudaStreamWaitEvent(shared_stream, f->down_done, 0);
+    }
+    if (status == cudaSuccess) status = launch_shared(f, shared_stream);
+    if (status == cudaSuccess) status = cudaEventRecord(f->side_done, shared_stream);
     // y is complete in `stream` order once the last combine has run.
-    if (status == cudaSuccess) status = cudaStreamWaitEvent(stream, f->combine_done, 0);
+    if (status == cudaSuccess && !f->one_stream)
+      status = cudaStreamWaitEvent(stream, f->combine_done, 0);
     if (status != cudaSuccess) return status;
   }
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
   if (f->backend == V41ExpertBackend::nvfp4_v1 && f->rows > 0) {
-    // Projection failures are carried as NaNs on device. Check only after
-    // the last ordered combine, before exposing a partial to TP2/finish
-    // (column split: y_A and y_B, each EP2 owner's partial, on this half).
-    auto* flag = f->ptr<int>(f->at.status);
-    cudaError_t status = cudaMemsetAsync(flag, 0, sizeof(int), stream);
-    if (status == cudaSuccess)
-      status = mirage::backends::deepseek_v41_ffn::nvfp4_check_finite(
-          f->ptr<float>(f->at.y), f->rows * kHidden, flag, stream);
-    int invalid = 0;
-    if (status == cudaSuccess)
-      status = cudaMemcpyAsync(&invalid, flag, sizeof(int), cudaMemcpyDeviceToHost, stream);
-    if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
-    if (status != cudaSuccess) return status;
-    if (invalid) return cudaErrorInvalidValue;
+    // Projection failures are carried as NaNs on device. Large-M prefill keeps
+    // the per-layer host sync. Small spans (verify / w<=kSpanRows) skip it by
+    // default: 40 layers × cudaStreamSynchronize was material in the combine
+    // bucket (~17 ms). Same env as decode: MIRAGE_V41_NVFP4_SYNC_FINITE=1
+    // restores the synchronous check. Bit-exact gates still catch NaNs.
+    const char* sync = std::getenv("MIRAGE_V41_NVFP4_SYNC_FINITE");
+    const bool force_sync = sync != nullptr && sync[0] == '1' && sync[1] == '\0';
+    if (f->rows > kSpanRows || force_sync) {
+      auto* flag = f->ptr<int>(f->at.status);
+      cudaError_t status = cudaMemsetAsync(flag, 0, sizeof(int), stream);
+      if (status == cudaSuccess)
+        status = mirage::backends::deepseek_v41_ffn::nvfp4_check_finite(
+            f->ptr<float>(f->at.y), f->rows * kHidden, flag, stream);
+      int invalid = 0;
+      if (status == cudaSuccess)
+        status = cudaMemcpyAsync(&invalid, flag, sizeof(int), cudaMemcpyDeviceToHost, stream);
+      if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
+      if (status != cudaSuccess) return status;
+      if (invalid) return cudaErrorInvalidValue;
+    }
   }
   if (f->colsplit && f->rows > 0) {
     // fl(y_A + y_B) on this half (the EP2 all-reduce's sum), then both halves
     // on both ranks: rank-major [2][rows][2560], read so by finish().
-    const long long count4 = static_cast<long long>(f->rows) * kHalf / 4;
-    colsplit_sum_kernel<<<static_cast<unsigned>((count4 + 255) / 256), 256, 0, stream>>>(
-        colsplit_y(f, false), colsplit_y(f, true), count4);
-    if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+    // Span M1 already wrote fl(A+B) into y_A (y_B is +0); zero/sum would
+    // wipe rows whose routes are all Experts >= 192.
+    if (!f->span_m1_y) {
+      const long long count4 = static_cast<long long>(f->rows) * kHalf / 4;
+      colsplit_sum_kernel<<<static_cast<unsigned>((count4 + 255) / 256), 256, 0, stream>>>(
+          colsplit_y(f, false), colsplit_y(f, true), count4);
+      if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+    }
     if (f->split_gather(f->split_opaque, f->ptr<float>(f->at.y), static_cast<size_t>(f->rows) * kHalf, stream) == 0)
       return cudaErrorLaunchFailure;
   }
@@ -2771,7 +3130,11 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_finish(MirageV41PrefillFfn* f, con
                          hc->output == nullptr)))
     return cudaErrorInvalidValue;
   if (f->rows > 0) {
-    if (cudaError_t status = cudaStreamWaitEvent(stream, f->side_done, 0); status != cudaSuccess) return status;
+    // one_stream: shared already ran on `stream` in partial(); skip the wait.
+    if (!f->one_stream) {
+      if (cudaError_t status = cudaStreamWaitEvent(stream, f->side_done, 0); status != cudaSuccess)
+        return status;
+    }
     MirageV41PrefillHc view{};
     if (hc != nullptr) view = *hc;
     finish_kernel<<<dim3(kHidden / 2 / 256, static_cast<unsigned>(f->rows)), 256, 0, stream>>>(

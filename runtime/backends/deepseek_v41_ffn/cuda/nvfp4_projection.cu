@@ -8,6 +8,7 @@
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 #include "cutlass/util/packed_stride.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 namespace mirage::backends::deepseek_v41_ffn {
@@ -172,41 +173,48 @@ constexpr int kGroupedW=32*kGroupedColStride,kGroupedS=kGroupedSteps*128;
 constexpr int kGroupedA=16*kGroupedSteps*32,kGroupedAS=kGroupedSteps*16*16;
 constexpr int kGroupedStage=kGroupedW+kGroupedS+kGroupedA+kGroupedAS;
 constexpr int kGroupedSmem=kGroupedStages*kGroupedStage;
+// GB10 / SM121 opt-in dynamic smem ceiling (cudaDevAttrMaxSharedMemoryPerBlockOptin).
+// Stages=2×Steps=32 needs ~121 KiB and launch-faults above this.
+constexpr int kSm121MaxDynamicSmem=101376;
+static_assert(kGroupedSmem<=kSm121MaxDynamicSmem,"grouped smem exceeds SM121 opt-in");
 template<int Bytes>
 __device__ __forceinline__ void cp_async_ca(void* smem,const void* gmem){
  const unsigned s=static_cast<unsigned>(__cvta_generic_to_shared(smem));
  asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s),"l"(gmem),"n"(Bytes));
 }
-template<int Bytes>
+template<int Bytes,int Steps=kGroupedSteps,int Stages=kGroupedStages>
 __device__ void grouped_mma_body(const unsigned char* a,const unsigned char* sa,
  Nvfp4ProjectionView w,int rows,__nv_bfloat16* out,const int* error){
+ constexpr int ColStride=Steps*32+16;
+ constexpr int W=32*ColStride,S=Steps*128,A=16*Steps*32,AS=Steps*16*16;
+ constexpr int Stage=W+S+A+AS;
  extern __shared__ __align__(16) unsigned char smem[];
  const int blk=blockIdx.x/4,r8=blockIdx.x%4;
  const int tid=threadIdx.x,lane=tid%32,warp=tid/32,quad=lane%4,group=lane/4;
  const int col=blk*128+32*warp+8*r8,row=blockIdx.y*16+group;
  const int row0=blockIdx.y*16,valid=min(16,rows-row0);
- const int span=w.k/2,total_steps=w.k/64,chunks=(total_steps+kGroupedSteps-1)/kGroupedSteps;
+ const int span=w.k/2,total_steps=w.k/64,chunks=(total_steps+Steps-1)/Steps;
  const auto* b=static_cast<const unsigned char*>(w.weight);
  const auto* sb=static_cast<const unsigned char*>(w.block_scale)+size_t(blk)*total_steps*512+r8*128;
  auto load=[&](int chunk){
-  unsigned char* stage=smem+(chunk%kGroupedStages)*kGroupedStage;
-  const int steps=min(kGroupedSteps,total_steps-chunk*kGroupedSteps),per_col=steps*32/Bytes;
+  unsigned char* stage=smem+(chunk%Stages)*Stage;
+  const int steps=min(Steps,total_steps-chunk*Steps),per_col=steps*32/Bytes;
   for(int i=tid;i<32*per_col;i+=128){
    const int c=i/per_col,part=i%per_col,column=blk*128+32*(c/8)+8*r8+c%8;
-   cp_async_ca<Bytes>(stage+c*kGroupedColStride+part*Bytes,b+size_t(column)*span+chunk*(kGroupedSteps*32)+part*Bytes);
+   cp_async_ca<Bytes>(stage+c*ColStride+part*Bytes,b+size_t(column)*span+chunk*(Steps*32)+part*Bytes);
   }
   for(int i=tid;i<steps*128/Bytes;i+=128){
    const int s=i/(128/Bytes),part=i%(128/Bytes);
-   cp_async_ca<Bytes>(stage+kGroupedW+s*128+part*Bytes,sb+size_t(chunk*kGroupedSteps+s)*512+part*Bytes);
+   cp_async_ca<Bytes>(stage+W+s*128+part*Bytes,sb+size_t(chunk*Steps+s)*512+part*Bytes);
   }
   // Packed A and its physical scales live in the 256-B aligned workspace.
   for(int i=tid;i<valid*steps*2;i+=128){
    const int r=i/(steps*2),part=i%(steps*2);
-   cp_async_ca<16>(stage+kGroupedW+kGroupedS+r*(kGroupedSteps*32)+part*16,a+size_t(row0+r)*span+chunk*(kGroupedSteps*32)+part*16);
+   cp_async_ca<16>(stage+W+S+r*(Steps*32)+part*16,a+size_t(row0+r)*span+chunk*(Steps*32)+part*16);
   }
   for(int i=tid;i<valid*steps;i+=128){
    const int r=i/steps,s=i%steps;
-   cp_async_ca<16>(stage+kGroupedW+kGroupedS+kGroupedA+(s*16+r)*16,sa+(scale_at(row0+r,(chunk*kGroupedSteps+s)*4,w.k)&~size_t(15)));
+   cp_async_ca<16>(stage+W+S+A+(s*16+r)*16,sa+(scale_at(row0+r,(chunk*Steps+s)*4,w.k)&~size_t(15)));
   }
  };
  if(chunks>0)load(0);
@@ -217,27 +225,37 @@ __device__ void grouped_mma_body(const unsigned char* a,const unsigned char* sa,
  for(int c=0;c<chunks;++c){
   asm volatile("cp.async.wait_group 0;\n" ::);
   __syncthreads();
-  if(c+1<chunks)load(c+1);
-  asm volatile("cp.async.commit_group;\n" ::);
-  const unsigned char* stage=smem+(c%kGroupedStages)*kGroupedStage;
-  const unsigned char* mine=stage+(warp*8+group)*kGroupedColStride+quad*4;
-  const unsigned char* sw=stage+kGroupedW+group*16+warp*4;
-  const unsigned char* ar=stage+kGroupedW+kGroupedS;
-  const unsigned char* as=ar+kGroupedA;
-  const int steps=min(kGroupedSteps,total_steps-c*kGroupedSteps);
+  // Stages>1: prefetch next into the other buffer before compute. Stages==1:
+  // compute first, then load next (same buffer; prefetch would race).
+  if constexpr(Stages>1){
+   if(c+1<chunks)load(c+1);
+   asm volatile("cp.async.commit_group;\n" ::);
+  }
+  const unsigned char* stage=smem+(c%Stages)*Stage;
+  const unsigned char* mine=stage+(warp*8+group)*ColStride+quad*4;
+  const unsigned char* sw=stage+W+group*16+warp*4;
+  const unsigned char* ar=stage+W+S;
+  const unsigned char* as=ar+A;
+  const int steps=min(Steps,total_steps-c*Steps);
   #pragma unroll 4
   for(int s=0;s<steps;++s){
    const int r0=group,r1=group+8,off=s*32+quad*4;
-   unsigned a0=r0<valid?*reinterpret_cast<const unsigned*>(ar+r0*(kGroupedSteps*32)+off):0;
-   unsigned a1=r1<valid?*reinterpret_cast<const unsigned*>(ar+r1*(kGroupedSteps*32)+off):0;
-   unsigned a2=r0<valid?*reinterpret_cast<const unsigned*>(ar+r0*(kGroupedSteps*32)+off+16):0;
-   unsigned a3=r1<valid?*reinterpret_cast<const unsigned*>(ar+r1*(kGroupedSteps*32)+off+16):0;
+   unsigned a0=r0<valid?*reinterpret_cast<const unsigned*>(ar+r0*(Steps*32)+off):0;
+   unsigned a1=r1<valid?*reinterpret_cast<const unsigned*>(ar+r1*(Steps*32)+off):0;
+   unsigned a2=r0<valid?*reinterpret_cast<const unsigned*>(ar+r0*(Steps*32)+off+16):0;
+   unsigned a3=r1<valid?*reinterpret_cast<const unsigned*>(ar+r1*(Steps*32)+off+16):0;
    unsigned b0=*reinterpret_cast<const unsigned*>(mine+s*32),b1=*reinterpret_cast<const unsigned*>(mine+s*32+16);
    unsigned sfa=lr<valid?*reinterpret_cast<const unsigned*>(as+(s*16+lr)*16+sr_word):0;
    unsigned sfb=*reinterpret_cast<const unsigned*>(sw+s*128);
    Atom::fma(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1,d0,d1,d2,d3,sfa,sfb);
   }
   __syncthreads();
+  if constexpr(Stages==1){
+   if(c+1<chunks){
+    load(c+1);
+    asm volatile("cp.async.commit_group;\n" ::);
+   }
+  }
  }
  asm volatile("cp.async.wait_group 0;\n" ::);
  float alpha=__fmul_rn(*w.weight_scale_2,*w.input_scale);
@@ -514,17 +532,27 @@ cudaError_t colsplit_grouped_configured(){
  return configured;
 }
 }
-std::size_t nvfp4_colsplit_m1_workspace_bytes(){
- return colsplit_staging_offset()+align256(2*6*colsplit::up_rows*sizeof(__nv_bfloat16));
+std::size_t nvfp4_colsplit_m1_staging_stride(){
+ return align256(2*6*colsplit::up_rows*sizeof(__nv_bfloat16));
 }
-void* nvfp4_colsplit_m1_staging(void* workspace,unsigned count){
- if(!workspace||count<1||count>6)return nullptr;
- return static_cast<unsigned char*>(workspace)+colsplit_staging_offset();
+std::size_t nvfp4_colsplit_m1_workspace_bytes(){
+ return colsplit_staging_offset()+nvfp4_colsplit_m1_staging_stride();
+}
+void* nvfp4_colsplit_m1_staging(void* workspace,unsigned count,unsigned token_slot){
+ if(!workspace||count<1||count>6||token_slot>=16)return nullptr;
+ return static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+
+        std::size_t{token_slot}*nvfp4_colsplit_m1_staging_stride();
 }
 cudaError_t nvfp4_colsplit_m1_up(const __nv_bfloat16* hidden,const float* route_weights,
- Nvfp4ColsplitBatchM1 routes,void* workspace,size_t bytes,cudaStream_t stream){
+ Nvfp4ColsplitBatchM1 routes,void* workspace,size_t bytes,cudaStream_t stream,void* staging){
  if(!hidden||!route_weights)return cudaErrorInvalidValue;
  if(const auto admitted=colsplit_admit(routes,workspace,bytes);admitted!=cudaSuccess)return admitted;
+ auto* stage=static_cast<__nv_bfloat16*>(
+  staging?staging:nvfp4_colsplit_m1_staging(workspace,routes.count,0));
+ if(stage==nullptr)return cudaErrorInvalidValue;
+ if(reinterpret_cast<unsigned char*>(stage)+nvfp4_colsplit_m1_staging_stride()>
+    static_cast<unsigned char*>(workspace)+(bytes-256))
+  return cudaErrorInvalidValue;
  const auto s=batch_space();
  auto* base=static_cast<unsigned char*>(workspace);
  // All 18 error flags start clear here; _down's W2 quantization sets its own.
@@ -539,17 +567,549 @@ cudaError_t nvfp4_colsplit_m1_up(const __nv_bfloat16* hidden,const float* route_
   batch_mma<true><<<grid,128,0,stream>>>(routes,base,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
  colsplit_swiglu<<<dim3(unsigned((colsplit::up_rows+255)/256),1,routes.count),256,0,stream>>>(
-  routes,route_weights,base,s,static_cast<__nv_bfloat16*>(nvfp4_colsplit_m1_staging(workspace,routes.count)));
+  routes,route_weights,base,s,stage);
+ return cudaGetLastError();
+}
+namespace {
+// Up-only space for T tokens (gate/up halves); lives after M1 staging so the
+// fixed 5.5 MiB M1 batch_space + staging layout stays intact for m1_down.
+BatchSpace batch_space_up(int tokens){
+ BatchSpace s{};size_t at=0;
+ auto reserve=[&](size_t bytes){const auto offset=at;at+=align256(bytes);return offset;};
+ const int t=tokens;
+ reserve(size_t(t)*6*2*sizeof(int));  // per-(token,route,proj) error flags at +0
+ s.gate_a=reserve(size_t(t)*12*128*5120/2);s.gate_s=reserve(size_t(t)*12*nvfp4_scale_bytes(128,5120));
+ s.down_a=0;s.down_s=0;
+ s.gate=reserve(size_t(t)*6*2304*2);s.up=reserve(size_t(t)*6*2304*2);
+ s.activation=0;s.down=0;s.total=at;return s;
+}
+struct SpanUp {
+ Nvfp4ColsplitBatchM1 tok[8];
+ unsigned rows;
+ unsigned count;
+};
+__device__ Nvfp4ProjectionView span_view(SpanUp b,int token,int route,int projection){
+ return batch_view(b.tok[token],route,projection);
+}
+__global__ void span_quantize(const __nv_bfloat16* hidden,int hidden_stride,SpanUp b,
+ unsigned char* base,BatchSpace s,typename Mainloop::LayoutSFA sf){
+ // z: [token][route][w1|w3] → token*(2*count) + route*2 + (0|1)
+ const int z=blockIdx.z,per=int(b.count)*2,token=z/per,local=z%per;
+ const int route=local/2,projection=local%2==0?0:2;
+ const auto w=span_view(b,token,route,projection);
+ const int block=blockIdx.x*blockDim.x+threadIdx.x;
+ if(block>=w.k/16)return;
+ const auto* input=hidden+size_t(token)*hidden_stride;
+ auto* a=base+s.gate_a+size_t(z)*128*w.k/2;
+ auto* sa=base+s.gate_s+size_t(z)*128*w.k/16;
+ quantize_group(input,block,w.k,w.input_scale,a,sa,reinterpret_cast<int*>(base)+z,sf,nullptr,1);
+}
+__global__ void __launch_bounds__(128) span_grouped(SpanUp b,unsigned char* base,BatchSpace s){
+ const int z=blockIdx.z,per=int(b.count)*2,token=z/per,local=z%per;
+ const int route=local/2,projection=local%2==0?0:2;
+ const auto w=span_view(b,token,route,projection);
+ const auto* a=base+s.gate_a+size_t(z)*128*w.k/2;
+ const auto* sa=base+s.gate_s+size_t(z)*128*w.k/16;
+ auto* output=reinterpret_cast<__nv_bfloat16*>(base+(projection==0?s.gate:s.up))+
+              (size_t(token)*b.count+route)*w.n;
+ grouped_mma_body<16>(a,sa,w,1,output,reinterpret_cast<const int*>(base)+z);
+}
+__global__ void span_swiglu(SpanUp b,const float* weights,int weight_stride,const unsigned char* base,
+ BatchSpace s,__nv_bfloat16* staging0,size_t staging_stride){
+ constexpr int n=int(colsplit::up_rows);
+ const int z=blockIdx.z,token=z/int(b.count),route=z%int(b.count);
+ const int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i>=n)return;
+ const auto* gate=reinterpret_cast<const __nv_bfloat16*>(base+s.gate)+(size_t(token)*b.count+route)*n;
+ const auto* up=reinterpret_cast<const __nv_bfloat16*>(base+s.up)+(size_t(token)*b.count+route)*n;
+ auto* stage=staging0+size_t(token)*staging_stride;
+ stage[(size_t(b.tok[token].rank)*b.count+route)*n+i]=
+  weighted_activation(gate[i],up[i],weights[size_t(token)*weight_stride+b.tok[token].ordinals[route]]);
+}
+}  // namespace
+cudaError_t nvfp4_colsplit_span_up(const __nv_bfloat16* hidden,int hidden_stride,
+ const float* route_weights,int weight_stride,const Nvfp4ColsplitBatchM1* batches,int tokens,
+ void* workspace,size_t bytes,cudaStream_t stream,void* const* staging_rows){
+ if(!hidden||!route_weights||!batches||!workspace||!staging_rows||tokens<1||tokens>8)
+  return cudaErrorInvalidValue;
+ SpanUp b{};b.rows=unsigned(tokens);b.count=batches[0].count;
+ if(b.count<1||b.count>6)return cudaErrorInvalidValue;
+ for(int t=0;t<tokens;++t){
+  if(batches[t].count!=b.count||batches[t].rank!=batches[0].rank||batches[t].split>b.count)
+   return cudaErrorInvalidValue;
+  if(const auto admitted=colsplit_admit(batches[t],workspace,bytes);admitted!=cudaSuccess)return admitted;
+  if(staging_rows[t]==nullptr)return cudaErrorInvalidValue;
+  b.tok[t]=batches[t];
+ }
+ // Staging occupies [offset, offset+tokens*stride); MMA follows it.
+ const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride();
+ const auto s=batch_space_up(tokens);
+ auto* mma=static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+staging_bytes;
+ if(size_t(mma-static_cast<unsigned char*>(workspace))+s.total+256>bytes)return cudaErrorInvalidValue;
+ if(reinterpret_cast<uintptr_t>(mma)%256)return cudaErrorInvalidValue;
+ auto* staging0=static_cast<__nv_bfloat16*>(staging_rows[0]);
+ const size_t staging_stride=
+  nvfp4_colsplit_m1_staging_stride()/sizeof(__nv_bfloat16);
+ for(int t=1;t<tokens;++t)
+  if(static_cast<__nv_bfloat16*>(staging_rows[t])!=staging0+size_t(t)*staging_stride)
+   return cudaErrorInvalidValue;
+ auto result=cudaMemsetAsync(mma,0,size_t(tokens)*b.count*2*sizeof(int),stream);
+ if(result!=cudaSuccess)return result;
+ const dim3 qgrid(unsigned((5120/16+127)/128),1,unsigned(tokens)*b.count*2);
+ span_quantize<<<qgrid,128,0,stream>>>(hidden,hidden_stride,b,mma,s,layout(128,5120));
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ static const cudaError_t span_grouped_cfg=[] {
+  return cudaFuncSetAttribute(span_grouped,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+ }();
+ if(span_grouped_cfg!=cudaSuccess)return span_grouped_cfg;
+ const dim3 ggrid(unsigned(colsplit::up_rows/32),1,unsigned(tokens)*b.count*2);
+ span_grouped<<<ggrid,128,kGroupedSmem,stream>>>(b,mma,s);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ span_swiglu<<<dim3(unsigned((colsplit::up_rows+255)/256),1,unsigned(tokens)*b.count),256,0,stream>>>(
+  b,route_weights,weight_stride,mma,s,staging0,staging_stride);
+ return cudaGetLastError();
+}
+namespace {
+// Unique-expert span up: z indexes experts×{W1,W3}; each CTA loads W once and
+// runs grouped_mma over the m tokens that hit that expert (pad ≤8).
+constexpr int kMxExperts=48,kMxPad=8;
+// Device-visible slot layout (256-B aligned; matches nvfp4_scale_bytes(128,5120)=40960).
+constexpr size_t kMxA=327680,kMxS=40960,kMxOut=kMxA+kMxS;
+constexpr size_t kMxSlot=kMxOut+18432;  // + align256(8*1152*2)
+struct SpanMx {
+ const void* blocks[kMxExperts]{};
+ unsigned char m[kMxExperts]{};
+ unsigned char tok[kMxExperts][kMxPad]{};
+ unsigned char route[kMxExperts][kMxPad]{};
+ unsigned char ordinal[kMxExperts][kMxPad]{};
+ unsigned char split[kMxPad]{};  // per-token EP2 split (down combine)
+ unsigned n{};
+ unsigned rank{};
+ unsigned rows{};   // token count (down)
+ unsigned count{};  // topk / routes per token
+};
+__device__ Nvfp4ProjectionView mx_view(const void* block,int projection){
+ namespace c=colsplit;
+ const auto* base=static_cast<const unsigned char*>(block)+projection*c::projection_span;
+ return {base,base+c::scale_offset,reinterpret_cast<const float*>(base+c::weight_scale_2_offset),
+  reinterpret_cast<const float*>(base+c::input_scale_offset),
+  projection==1?int(c::down_rows):int(c::up_rows),projection==1?int(c::intermediate):int(c::hidden)};
+}
+size_t mx_slot_bytes(){return kMxSlot;}
+size_t mx_workspace_bytes(unsigned n_experts){
+ return align256(size_t(n_experts)*2*sizeof(int))+size_t(n_experts)*2*kMxSlot;
+}
+// Per-(expert,proj) quantize: each work item is (row, group). Hidden rows are
+// addressed by token id (hidden_stride==k); codes/scales use packed row order.
+__global__ void span_mx_quantize2(const __nv_bfloat16* hidden,int hidden_stride,SpanMx b,
+ int* flags,unsigned char* slots,typename Mainloop::LayoutSFA sf){
+ const int z=blockIdx.z,expert=z/2,projection=z%2==0?0:2;
+ if(expert>=int(b.n))return;
+ const int m=b.m[expert];
+ const auto w=mx_view(b.blocks[expert],projection);
+ const int work=blockIdx.x*blockDim.x+threadIdx.x;
+ if(work>=m*(w.k/16))return;
+ const int row=work/(w.k/16),group=work%(w.k/16);
+ auto* slot=slots+size_t(z)*kMxSlot;
+ auto* a=slot;
+ auto* sa=slot+kMxA;
+ const auto* in=hidden+size_t(b.tok[expert][row])*hidden_stride;
+ float vals[16],maximum=0.f;bool bad=!isfinite(*w.input_scale)||*w.input_scale<=0.f;
+ for(int i=0;i<16;++i){
+  vals[i]=__bfloat162float(in[group*16+i]);
+  bad|=!isfinite(vals[i]);maximum=fmaxf(maximum,fabsf(vals[i]));
+ }
+ if(bad){atomicExch(flags+z,1);maximum=0.f;}
+ float scale=bad?0.f:fminf(448.f,__fdiv_rn(__fdiv_rn(maximum,6.f),*w.input_scale));
+ __nv_fp8_e4m3 s(scale);float decode=static_cast<float>(s);
+ sa[sf(make_coord(row,group*16,0))]=s.__x;
+ float encode=decode>0.f?__fdiv_rn(1.f,__fmul_rn(decode,*w.input_scale)):0.f;
+ for(int i=0;i<8;++i){
+  float2 v=make_float2(bad?0.f:__fmul_rn(vals[2*i],encode),bad?0.f:__fmul_rn(vals[2*i+1],encode));
+  a[(row*(w.k/16)+group)*8+i]=__nv_cvt_float2_to_fp4x2(v,__NV_E2M1,cudaRoundNearest);
+ }
+}
+__global__ void __launch_bounds__(128) span_mx_grouped(SpanMx b,int* flags,unsigned char* slots){
+ const int z=blockIdx.z,expert=z/2,projection=z%2==0?0:2;
+ if(expert>=int(b.n))return;
+ const int m=b.m[expert];
+ const auto w=mx_view(b.blocks[expert],projection);
+ auto* slot=slots+size_t(z)*kMxSlot;
+ const auto* a=slot;
+ const auto* sa=slot+kMxA;
+ auto* output=reinterpret_cast<__nv_bfloat16*>(slot+kMxOut);
+ grouped_mma_body<16>(a,sa,w,m,output,flags+z);
+}
+__global__ void span_mx_swiglu(SpanMx b,const float* weights,int weight_stride,
+ unsigned char* slots,__nv_bfloat16* staging0,size_t staging_stride){
+ constexpr int n=int(colsplit::up_rows);
+ const int expert=blockIdx.z;
+ if(expert>=int(b.n))return;
+ const int m=b.m[expert];
+ const int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i>=n)return;
+ const auto* gate=reinterpret_cast<const __nv_bfloat16*>(slots+size_t(expert*2)*kMxSlot+kMxOut);
+ const auto* up=reinterpret_cast<const __nv_bfloat16*>(slots+size_t(expert*2+1)*kMxSlot+kMxOut);
+ for(int row=0;row<m;++row){
+  const int token=b.tok[expert][row];
+  const int route=b.route[expert][row];
+  const float w=weights[size_t(token)*weight_stride+b.ordinal[expert][row]];
+  auto* stage=staging0+size_t(token)*staging_stride;
+  stage[(size_t(b.rank)*6+route)*n+i]=weighted_activation(gate[row*n+i],up[row*n+i],w);
+ }
+}
+}  // namespace
+cudaError_t nvfp4_colsplit_span_up_mx(const __nv_bfloat16* hidden,int hidden_stride,
+ const float* route_weights,int weight_stride,const Nvfp4ColsplitBatchM1* batches,int tokens,
+ const int* expert_ids,int topk,void* workspace,size_t bytes,cudaStream_t stream,
+ void* const* staging_rows){
+ if(!hidden||!route_weights||!batches||!expert_ids||!workspace||!staging_rows||
+    tokens<1||tokens>8||topk<1||topk>6)
+  return cudaErrorInvalidValue;
+ SpanMx b{};
+ b.rank=batches[0].rank;
+ // Build unique-expert hit lists (host); no device sync.
+ int hit_count[384]{};
+ int hit_experts[kMxExperts]{};
+ int n_experts=0;
+ unsigned char tok[384][kMxPad]{},route[384][kMxPad]{},ordinal[384][kMxPad]{};
+ for(int t=0;t<tokens;++t){
+  if(batches[t].count!=unsigned(topk)||batches[t].rank!=b.rank)return cudaErrorInvalidValue;
+  if(const auto admitted=colsplit_admit(batches[t],workspace,bytes);admitted!=cudaSuccess)
+   return admitted;
+  if(staging_rows[t]==nullptr)return cudaErrorInvalidValue;
+  for(int r=0;r<topk;++r){
+   const int e=expert_ids[t*topk+r];
+   if(e<0||e>=384)return cudaErrorInvalidValue;
+   if(hit_count[e]==0){
+    if(n_experts>=kMxExperts)return cudaErrorInvalidValue;
+    hit_experts[n_experts++]=e;
+   }
+   if(hit_count[e]>=kMxPad)return cudaErrorInvalidValue;
+   const int slot=hit_count[e]++;
+   tok[e][slot]=static_cast<unsigned char>(t);
+   route[e][slot]=static_cast<unsigned char>(r);
+   ordinal[e][slot]=static_cast<unsigned char>(batches[t].ordinals[r]);
+  }
+ }
+ if(n_experts<1)return cudaErrorInvalidValue;
+ std::sort(hit_experts,hit_experts+n_experts);
+ b.n=unsigned(n_experts);
+ for(int i=0;i<n_experts;++i){
+  const int e=hit_experts[i];
+  b.m[i]=static_cast<unsigned char>(hit_count[e]);
+  for(int j=0;j<hit_count[e];++j){
+   b.tok[i][j]=tok[e][j];
+   b.route[i][j]=route[e][j];
+   b.ordinal[i][j]=ordinal[e][j];
+  }
+  const int t0=b.tok[i][0],r0=b.route[i][0];
+  b.blocks[i]=batches[t0].blocks[r0];
+  if(b.blocks[i]==nullptr)return cudaErrorInvalidValue;
+ }
+ if(mx_slot_bytes()!=kMxSlot||nvfp4_scale_bytes(128,5120)!=kMxS)return cudaErrorNotSupported;
+ const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride();
+ const auto mma_bytes=mx_workspace_bytes(b.n);
+ auto* flags=reinterpret_cast<int*>(
+  static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+staging_bytes);
+ if(size_t(reinterpret_cast<unsigned char*>(flags)-static_cast<unsigned char*>(workspace))+
+     mma_bytes+256>bytes)
+  return cudaErrorInvalidValue;
+ if(reinterpret_cast<uintptr_t>(flags)%256)return cudaErrorInvalidValue;
+ auto* slots=reinterpret_cast<unsigned char*>(flags)+align256(size_t(b.n)*2*sizeof(int));
+ auto* staging0=static_cast<__nv_bfloat16*>(staging_rows[0]);
+ const size_t staging_stride=nvfp4_colsplit_m1_staging_stride()/sizeof(__nv_bfloat16);
+ for(int t=1;t<tokens;++t)
+  if(static_cast<__nv_bfloat16*>(staging_rows[t])!=staging0+size_t(t)*staging_stride)
+   return cudaErrorInvalidValue;
+ auto result=cudaMemsetAsync(flags,0,align256(size_t(b.n)*2*sizeof(int)),stream);
+ if(result!=cudaSuccess)return result;
+ const int max_m=*std::max_element(b.m,b.m+n_experts);
+ const dim3 qgrid(unsigned((max_m*(5120/16)+127)/128),1,unsigned(b.n)*2);
+ span_mx_quantize2<<<qgrid,128,0,stream>>>(hidden,hidden_stride,b,flags,slots,layout(128,5120));
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ static const cudaError_t mx_grouped_cfg=[] {
+  return cudaFuncSetAttribute(span_mx_grouped,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+ }();
+ if(mx_grouped_cfg!=cudaSuccess)return mx_grouped_cfg;
+ span_mx_grouped<<<dim3(unsigned(colsplit::up_rows/32),1,unsigned(b.n)*2),128,kGroupedSmem,stream>>>(
+  b,flags,slots);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ span_mx_swiglu<<<dim3(unsigned((colsplit::up_rows+255)/256),1,unsigned(b.n)),256,0,stream>>>(
+  b,route_weights,weight_stride,slots,staging0,staging_stride);
+ return cudaGetLastError();
+}
+namespace {
+// Down MX slot: act (m≤8×2304 BF16) | codes (128×2304/2) | scales | out (m≤8×2560 BF16).
+constexpr size_t kMxDownAct=36864;   // align256(8*2304*2)
+constexpr size_t kMxDownA=147456;    // 128*2304/2
+constexpr size_t kMxDownS=18432;     // nvfp4_scale_bytes(128,2304)
+constexpr size_t kMxDownOutOff=kMxDownAct+kMxDownA+kMxDownS;
+constexpr size_t kMxDownSlot=kMxDownOutOff+40960;  // + align256(8*2560*2)
+size_t mx_down_workspace_bytes(unsigned n_experts){
+ return align256(size_t(n_experts)*sizeof(int))+size_t(n_experts)*kMxDownSlot;
+}
+__global__ void span_mx_permute_down(SpanMx b,const __nv_bfloat16* staging0,size_t staging_stride,
+ unsigned char* slots){
+ constexpr int n=int(colsplit::up_rows),k=int(colsplit::intermediate);
+ const int expert=blockIdx.z;
+ if(expert>=int(b.n))return;
+ const int m=b.m[expert];
+ const int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i>=k)return;
+ auto* act=reinterpret_cast<__nv_bfloat16*>(slots+size_t(expert)*kMxDownSlot);
+ for(int row=0;row<m;++row){
+  const int token=b.tok[expert][row],route=b.route[expert][row];
+  const auto* stage=staging0+size_t(token)*staging_stride;
+  act[size_t(row)*k+i]=stage[(size_t(i/n)*b.count+route)*n+i%n];
+ }
+}
+__global__ void span_mx_quantize_down(SpanMx b,int* flags,unsigned char* slots,
+ typename Mainloop::LayoutSFA sf){
+ const int expert=blockIdx.z;
+ if(expert>=int(b.n))return;
+ const int m=b.m[expert];
+ const auto w=mx_view(b.blocks[expert],1);
+ const int work=blockIdx.x*blockDim.x+threadIdx.x;
+ if(work>=m*(w.k/16))return;
+ const int row=work/(w.k/16),group=work%(w.k/16);
+ auto* slot=slots+size_t(expert)*kMxDownSlot;
+ const auto* input=reinterpret_cast<const __nv_bfloat16*>(slot);
+ auto* a=slot+kMxDownAct;
+ auto* sa=slot+kMxDownAct+kMxDownA;
+ float vals[16],maximum=0.f;bool bad=!isfinite(*w.input_scale)||*w.input_scale<=0.f;
+ for(int i=0;i<16;++i){
+  vals[i]=__bfloat162float(input[size_t(row)*w.k+group*16+i]);
+  bad|=!isfinite(vals[i]);maximum=fmaxf(maximum,fabsf(vals[i]));
+ }
+ if(bad){atomicExch(flags+expert,1);maximum=0.f;}
+ float scale=bad?0.f:fminf(448.f,__fdiv_rn(__fdiv_rn(maximum,6.f),*w.input_scale));
+ __nv_fp8_e4m3 s(scale);float decode=static_cast<float>(s);
+ sa[sf(make_coord(row,group*16,0))]=s.__x;
+ float encode=decode>0.f?__fdiv_rn(1.f,__fmul_rn(decode,*w.input_scale)):0.f;
+ for(int i=0;i<8;++i){
+  float2 v=make_float2(bad?0.f:__fmul_rn(vals[2*i],encode),bad?0.f:__fmul_rn(vals[2*i+1],encode));
+  a[(row*(w.k/16)+group)*8+i]=__nv_cvt_float2_to_fp4x2(v,__NV_E2M1,cudaRoundNearest);
+ }
+}
+__global__ void __launch_bounds__(128) span_mx_grouped_down(SpanMx b,int* flags,unsigned char* slots){
+ const int expert=blockIdx.z;
+ if(expert>=int(b.n))return;
+ const int m=b.m[expert];
+ const auto w=mx_view(b.blocks[expert],1);
+ auto* slot=slots+size_t(expert)*kMxDownSlot;
+ const auto* a=slot+kMxDownAct;
+ const auto* sa=slot+kMxDownAct+kMxDownA;
+ auto* output=reinterpret_cast<__nv_bfloat16*>(slot+kMxDownOutOff);
+ grouped_mma_body<8>(a,sa,w,m,output,flags+expert);
+}
+__global__ void span_mx_combine_down(SpanMx b,const unsigned char* slots,float* partial0,
+ int partial_stride){
+ constexpr int n=int(colsplit::down_rows);
+ const int token=blockIdx.y,i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(token>=int(b.rows)||i>=n)return;
+ float a=0.f,bsum=0.f;
+ auto pick=[&](unsigned route)->__nv_bfloat16{
+  for(unsigned e=0;e<b.n;++e)
+   for(int j=0;j<b.m[e];++j)
+    if(b.tok[e][j]==token&&b.route[e][j]==int(route))
+     return reinterpret_cast<const __nv_bfloat16*>(slots+size_t(e)*kMxDownSlot+kMxDownOutOff)
+      [size_t(j)*n+i];
+  return __float2bfloat16_rn(nanf(""));
+ };
+ for(unsigned r=0;r<b.split[token];++r) a=__fadd_rn(a,__bfloat162float(pick(r)));
+ for(unsigned r=b.split[token];r<b.count;++r) bsum=__fadd_rn(bsum,__bfloat162float(pick(r)));
+ partial0[size_t(token)*partial_stride+size_t(b.rank)*n+i]=__fadd_rn(a,bsum);
+}
+BatchSpace batch_space_down(int tokens){
+ BatchSpace s{};size_t at=0;
+ auto reserve=[&](size_t bytes){const auto offset=at;at+=align256(bytes);return offset;};
+ const int t=tokens;
+ reserve(size_t(t)*6*sizeof(int));  // W2 error flags
+ s.gate_a=0;s.gate_s=0;s.gate=0;s.up=0;
+ s.down_a=reserve(size_t(t)*6*128*2304/2);
+ s.down_s=reserve(size_t(t)*6*nvfp4_scale_bytes(128,2304));
+ s.activation=reserve(size_t(t)*6*2304*2);
+ s.down=reserve(size_t(t)*6*size_t(colsplit::down_rows)*2);
+ s.total=at;return s;
+}
+__global__ void span_permute(SpanUp b,unsigned char* base,BatchSpace s,
+ const __nv_bfloat16* staging0,size_t staging_stride){
+ constexpr int n=int(colsplit::up_rows),k=int(colsplit::intermediate);
+ const int z=blockIdx.z,token=z/int(b.count),route=z%int(b.count);
+ const int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i>=k)return;
+ const auto* stage=staging0+size_t(token)*staging_stride;
+ reinterpret_cast<__nv_bfloat16*>(base+s.activation)[(size_t(token)*b.count+route)*k+i]=
+  stage[(size_t(i/n)*b.count+route)*n+i%n];
+}
+__global__ void span_quantize_down(SpanUp b,unsigned char* base,BatchSpace s,
+ typename Mainloop::LayoutSFA sf){
+ const int z=blockIdx.z,token=z/int(b.count),route=z%int(b.count);
+ const auto w=span_view(b,token,route,1);
+ const int block=blockIdx.x*blockDim.x+threadIdx.x;
+ if(block>=w.k/16)return;
+ const auto* input=reinterpret_cast<const __nv_bfloat16*>(base+s.activation)+
+                   (size_t(token)*b.count+route)*int(colsplit::intermediate);
+ auto* a=base+s.down_a+size_t(z)*128*w.k/2;
+ auto* sa=base+s.down_s+size_t(z)*128*w.k/16;
+ quantize_group(input,block,w.k,w.input_scale,a,sa,reinterpret_cast<int*>(base)+z,sf,nullptr,1);
+}
+__global__ void __launch_bounds__(128) span_grouped_down(SpanUp b,unsigned char* base,BatchSpace s){
+ const int z=blockIdx.z,token=z/int(b.count),route=z%int(b.count);
+ const auto w=span_view(b,token,route,1);
+ const auto* a=base+s.down_a+size_t(z)*128*w.k/2;
+ const auto* sa=base+s.down_s+size_t(z)*128*w.k/16;
+ auto* output=reinterpret_cast<__nv_bfloat16*>(base+s.down)+(size_t(token)*b.count+route)*w.n;
+ grouped_mma_body<8>(a,sa,w,1,output,reinterpret_cast<const int*>(base)+z);
+}
+__global__ void span_combine(SpanUp b,const unsigned char* base,BatchSpace s,
+ float* partial0,int partial_stride){
+ constexpr int n=int(colsplit::down_rows);
+ const int token=blockIdx.y,i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(token>=int(b.rows)||i>=n)return;
+ const auto* down=reinterpret_cast<const __nv_bfloat16*>(base+s.down)+size_t(token)*b.count*n;
+ float a=0.f,bsum=0.f;
+ for(unsigned r=0;r<b.tok[token].split;++r) a=__fadd_rn(a,__bfloat162float(down[r*n+i]));
+ for(unsigned r=b.tok[token].split;r<b.count;++r) bsum=__fadd_rn(bsum,__bfloat162float(down[r*n+i]));
+ partial0[size_t(token)*partial_stride+size_t(b.tok[token].rank)*n+i]=__fadd_rn(a,bsum);
+}
+}  // namespace
+cudaError_t nvfp4_colsplit_span_down_mx(const Nvfp4ColsplitBatchM1* batches,int tokens,float* partial0,
+ int partial_stride,const int* expert_ids,int topk,void* workspace,size_t bytes,cudaStream_t stream,
+ void* const* staging_rows){
+ if(!batches||!partial0||!expert_ids||!workspace||!staging_rows||tokens<1||tokens>8||topk<1||topk>6||
+    partial_stride<int(colsplit::down_rows))
+  return cudaErrorInvalidValue;
+ SpanMx b{};
+ b.rank=batches[0].rank;b.rows=unsigned(tokens);b.count=unsigned(topk);
+ int hit_count[384]{};
+ int hit_experts[kMxExperts]{};
+ int n_experts=0;
+ unsigned char tok[384][kMxPad]{},route[384][kMxPad]{},ordinal[384][kMxPad]{};
+ for(int t=0;t<tokens;++t){
+  if(batches[t].count!=unsigned(topk)||batches[t].rank!=b.rank||batches[t].split>unsigned(topk))
+   return cudaErrorInvalidValue;
+  if(const auto admitted=colsplit_admit(batches[t],workspace,bytes);admitted!=cudaSuccess)
+   return admitted;
+  if(staging_rows[t]==nullptr)return cudaErrorInvalidValue;
+  b.split[t]=static_cast<unsigned char>(batches[t].split);
+  for(int r=0;r<topk;++r){
+   const int e=expert_ids[t*topk+r];
+   if(e<0||e>=384)return cudaErrorInvalidValue;
+   if(hit_count[e]==0){
+    if(n_experts>=kMxExperts)return cudaErrorInvalidValue;
+    hit_experts[n_experts++]=e;
+   }
+   if(hit_count[e]>=kMxPad)return cudaErrorInvalidValue;
+   const int slot=hit_count[e]++;
+   tok[e][slot]=static_cast<unsigned char>(t);
+   route[e][slot]=static_cast<unsigned char>(r);
+   ordinal[e][slot]=static_cast<unsigned char>(batches[t].ordinals[r]);
+  }
+ }
+ if(n_experts<1)return cudaErrorInvalidValue;
+ std::sort(hit_experts,hit_experts+n_experts);
+ b.n=unsigned(n_experts);
+ for(int i=0;i<n_experts;++i){
+  const int e=hit_experts[i];
+  b.m[i]=static_cast<unsigned char>(hit_count[e]);
+  for(int j=0;j<hit_count[e];++j){
+   b.tok[i][j]=tok[e][j];
+   b.route[i][j]=route[e][j];
+   b.ordinal[i][j]=ordinal[e][j];
+  }
+  const int t0=b.tok[i][0],r0=b.route[i][0];
+  b.blocks[i]=batches[t0].blocks[r0];
+  if(b.blocks[i]==nullptr)return cudaErrorInvalidValue;
+ }
+ if(nvfp4_scale_bytes(128,2304)!=kMxDownS)return cudaErrorNotSupported;
+ const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride();
+ const auto mma_bytes=mx_down_workspace_bytes(b.n);
+ auto* flags=reinterpret_cast<int*>(
+  static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+staging_bytes);
+ if(size_t(reinterpret_cast<unsigned char*>(flags)-static_cast<unsigned char*>(workspace))+
+     mma_bytes+256>bytes)
+  return cudaErrorInvalidValue;
+ if(reinterpret_cast<uintptr_t>(flags)%256)return cudaErrorInvalidValue;
+ auto* slots=reinterpret_cast<unsigned char*>(flags)+align256(size_t(b.n)*sizeof(int));
+ auto* staging0=static_cast<__nv_bfloat16*>(staging_rows[0]);
+ const size_t staging_stride=nvfp4_colsplit_m1_staging_stride()/sizeof(__nv_bfloat16);
+ for(int t=1;t<tokens;++t)
+  if(static_cast<__nv_bfloat16*>(staging_rows[t])!=staging0+size_t(t)*staging_stride)
+   return cudaErrorInvalidValue;
+ auto result=cudaMemsetAsync(flags,0,align256(size_t(b.n)*sizeof(int)),stream);
+ if(result!=cudaSuccess)return result;
+ span_mx_permute_down<<<dim3(unsigned((colsplit::intermediate+255)/256),1,unsigned(b.n)),256,0,stream>>>(
+  b,staging0,staging_stride,slots);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ const int max_m=*std::max_element(b.m,b.m+n_experts);
+ span_mx_quantize_down<<<dim3(unsigned((max_m*(2304/16)+127)/128),1,unsigned(b.n)),128,0,stream>>>(
+  b,flags,slots,layout(128,2304));
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ static const cudaError_t mx_down_cfg=[] {
+  return cudaFuncSetAttribute(span_mx_grouped_down,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+ }();
+ if(mx_down_cfg!=cudaSuccess)return mx_down_cfg;
+ span_mx_grouped_down<<<dim3(unsigned(colsplit::down_rows/32),1,unsigned(b.n)),128,kGroupedSmem,stream>>>(
+  b,flags,slots);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ span_mx_combine_down<<<dim3(unsigned((colsplit::down_rows+255)/256),unsigned(tokens)),256,0,stream>>>(
+  b,slots,partial0,partial_stride);
+ return cudaGetLastError();
+}
+cudaError_t nvfp4_colsplit_span_down(const Nvfp4ColsplitBatchM1* batches,int tokens,float* partial0,
+ int partial_stride,void* workspace,size_t bytes,cudaStream_t stream,void* const* staging_rows){
+ if(!batches||!partial0||!workspace||!staging_rows||tokens<1||tokens>8||partial_stride<int(colsplit::down_rows))
+  return cudaErrorInvalidValue;
+ SpanUp b{};b.rows=unsigned(tokens);b.count=batches[0].count;
+ if(b.count<1||b.count>6)return cudaErrorInvalidValue;
+ for(int t=0;t<tokens;++t){
+  if(batches[t].count!=b.count||batches[t].rank!=batches[0].rank||batches[t].split>b.count)
+   return cudaErrorInvalidValue;
+  if(const auto admitted=colsplit_admit(batches[t],workspace,bytes);admitted!=cudaSuccess)return admitted;
+  if(staging_rows[t]==nullptr)return cudaErrorInvalidValue;
+  b.tok[t]=batches[t];
+ }
+ const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride();
+ const auto s=batch_space_down(tokens);
+ auto* mma=static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+staging_bytes;
+ if(size_t(mma-static_cast<unsigned char*>(workspace))+s.total+256>bytes)return cudaErrorInvalidValue;
+ if(reinterpret_cast<uintptr_t>(mma)%256)return cudaErrorInvalidValue;
+ auto* staging0=static_cast<__nv_bfloat16*>(staging_rows[0]);
+ const size_t staging_stride=nvfp4_colsplit_m1_staging_stride()/sizeof(__nv_bfloat16);
+ for(int t=1;t<tokens;++t)
+  if(static_cast<__nv_bfloat16*>(staging_rows[t])!=staging0+size_t(t)*staging_stride)
+   return cudaErrorInvalidValue;
+ auto result=cudaMemsetAsync(mma,0,size_t(tokens)*b.count*sizeof(int),stream);
+ if(result!=cudaSuccess)return result;
+ span_permute<<<dim3(unsigned((colsplit::intermediate+255)/256),1,unsigned(tokens)*b.count),256,0,stream>>>(
+  b,mma,s,staging0,staging_stride);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ span_quantize_down<<<dim3(2,1,unsigned(tokens)*b.count),128,0,stream>>>(b,mma,s,layout(128,2304));
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ static const cudaError_t span_down_cfg=[] {
+  return cudaFuncSetAttribute(span_grouped_down,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
+ }();
+ if(span_down_cfg!=cudaSuccess)return span_down_cfg;
+ span_grouped_down<<<dim3(unsigned(colsplit::down_rows/32),1,unsigned(tokens)*b.count),128,kGroupedSmem,stream>>>(
+  b,mma,s);
+ result=cudaGetLastError();if(result!=cudaSuccess)return result;
+ span_combine<<<dim3(unsigned((colsplit::down_rows+255)/256),unsigned(tokens)),256,0,stream>>>(
+  b,mma,s,partial0,partial_stride);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_colsplit_m1_down(Nvfp4ColsplitBatchM1 routes,float* partial,int* nonfinite,
- void* workspace,size_t bytes,cudaStream_t stream){
+ void* workspace,size_t bytes,cudaStream_t stream,const void* staging){
  if(!partial)return cudaErrorInvalidValue;
  if(const auto admitted=colsplit_admit(routes,workspace,bytes);admitted!=cudaSuccess)return admitted;
+ const auto* stage=static_cast<const __nv_bfloat16*>(
+  staging?staging:nvfp4_colsplit_m1_staging(workspace,routes.count,0));
+ if(stage==nullptr)return cudaErrorInvalidValue;
  const auto s=batch_space();
  auto* base=static_cast<unsigned char*>(workspace);
  colsplit_permute<<<dim3(unsigned(colsplit::intermediate/256),1,routes.count),256,0,stream>>>(
-  routes,base,s,static_cast<const __nv_bfloat16*>(nvfp4_colsplit_m1_staging(workspace,routes.count)));
+  routes,base,s,stage);
  auto result=cudaGetLastError();if(result!=cudaSuccess)return result;
  // Full 2304-element rows on both ranks: the W2 codes, scales and error flags
  // are exactly today's.

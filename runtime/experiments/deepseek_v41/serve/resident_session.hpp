@@ -42,8 +42,8 @@ inline resident_model::ConversationStateConfig resident_config(const std::filesy
     const auto* value=deepseek_v4_state::session_environment(names[0], names[1]);
     deepseek_v4_state::ensure(value && std::string_view(value)=="0","resident mode requires explicit side_slots=0 and aux_positions=0");
   }
-  const auto* spec=std::getenv("MIRAGE_V41_SPECULATE");
-  deepseek_v4_state::ensure(!spec||std::string_view(spec)=="0","resident mode requires speculation off");
+  // SPECULATE=1 is allowed when v41_serve keeps verify/commit hooks (Phase B).
+  // Fail-closed production default remains MIRAGE_V41_SPECULATE=0.
   const auto bytes=resident_budget_term(manifest,"runtime_state_bank");
   deepseek_v4_state::ensure(bytes && bytes<=SIZE_MAX,"resident bank budget invalid");
   config.max_reserved_bytes=static_cast<std::size_t>(bytes);

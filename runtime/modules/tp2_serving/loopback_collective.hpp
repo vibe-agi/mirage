@@ -55,7 +55,12 @@ class LoopbackCollective final {
   static constexpr std::size_t capacity_words = 1U << 21;
 
   // Needs the shared CUDA context current (pinned staging).
-  LoopbackCollective() {
+  // `world` from MIRAGE_V41_TP_WORLD; staging is still pair-sized until R1.
+  explicit LoopbackCollective(std::uint32_t world = 2) : world_(world) {
+    if (world_ != 2)
+      throw std::runtime_error(
+          "LoopbackCollective admits world=2 until multi-Spark R1 (got " +
+          std::to_string(world_) + ")");
     for (auto* buffer : {&staging_[0], &staging_[1], &results_[0], &results_[1]}) {
       void* host{};
       if (cuMemHostAlloc(&host, 2 * capacity_words * 4, 0) != CUDA_SUCCESS)
@@ -77,6 +82,7 @@ class LoopbackCollective final {
     std::uint32_t rank{};
   };
   [[nodiscard]] Handle& handle(std::uint32_t rank) noexcept { return handles_[rank & 1U]; }
+  [[nodiscard]] std::uint32_t world() const noexcept { return world_; }
 
   static bool all_reduce_fp32(void* opaque, const void* input, void* output,
                               std::size_t count, void* stream) noexcept {
@@ -115,7 +121,7 @@ class LoopbackCollective final {
   bool exchange(std::uint32_t rank, Kind kind, const void* input, void* output,
                 std::size_t count, CUstream stream) noexcept {
     const std::size_t element = kind == Kind::sum_bf16 ? 2 : 4;
-    if (count > capacity_words || rank > 1) return fail();
+    if (count > capacity_words || rank >= world_) return fail();
     // The stream drain also retires this rank's previous result upload.
     if (cuMemcpyDtoHAsync(staging_[rank], reinterpret_cast<CUdeviceptr>(input),
                           count * element, stream) != CUDA_SUCCESS ||
@@ -167,7 +173,7 @@ class LoopbackCollective final {
   bool barrier(std::unique_lock<std::mutex>& lock) noexcept {
     if (aborted_) return false;
     const auto round = rounds_;
-    if (++arrived_ == 2) {
+    if (++arrived_ == world_) {
       arrived_ = 0;
       ++rounds_;
       changed_.notify_all();
@@ -191,6 +197,7 @@ class LoopbackCollective final {
 
   std::mutex mutex_;
   std::condition_variable changed_;
+  std::uint32_t world_{2};
   std::array<Handle, 2> handles_{Handle{this, 0}, Handle{this, 1}};
   std::array<std::uint32_t*, 2> staging_{}, results_{};
   std::array<std::array<std::uint64_t, 2>, 2> shape_{};

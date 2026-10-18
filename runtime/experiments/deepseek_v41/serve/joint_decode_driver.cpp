@@ -7,9 +7,12 @@ void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(re
 }
 JointDecodeDriver::JointDecodeDriver(const PrefillConfig& c, JointModelPort& m,
     ExpertStorePort& s, CollectivePort& p):config_(c),model_(m),store_(s),collective_(p) {
-  require(c.layers == 40 && c.experts == 384 && c.world == 2 && p.world() == 2 && p.rank() < 2 &&
-          c.super_chunk_rows >= max_span_rows && c.sub_chunk_rows >= max_span_rows && s.max_sets() > 0 &&
-          c.local_experts() <= counts_.size(),
+  // Pair layout (span head staging) until R2; world comes from PrefillConfig /
+  // CollectivePort (MIRAGE_V41_TP_WORLD), not a silent literal.
+  require(c.layers == 40 && c.experts == 384 && c.world == p.world() && p.world() == 2 &&
+              p.rank() < p.world() && c.super_chunk_rows >= max_span_rows &&
+              c.sub_chunk_rows >= max_span_rows && s.max_sets() > 0 &&
+              c.local_experts() <= counts_.size(),
           "joint driver configuration differs");
 }
 void JointDecodeDriver::release_oldest() {

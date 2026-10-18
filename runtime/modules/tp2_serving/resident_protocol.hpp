@@ -94,9 +94,11 @@ inline Transition transition(const Bank& before, const Command& command) {
     ++state.generation; state.position = 0; invalidate();
   };
   // A provisional VERIFY must COMMIT (or the session fail) before any other op.
+  // session_health is allowed while provisional: peer_memory probes at the
+  // current (possibly provisional) position without resolving (SessionReplica).
   if (command.opcode == session_commit)
     require(before.provisional_rows != 0 && (before.features & speculate));
-  else
+  else if (command.opcode != session_health)
     require(before.provisional_rows == 0);
   switch (command.opcode) {
     case session_joint_run: return joint_transition(before, command);

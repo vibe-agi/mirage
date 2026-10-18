@@ -1326,13 +1326,14 @@ void* create_resident(const void* opaque,
   }
   // Rank-local TP2: both halves run their own process; every collective is a
   // hook; one token per launch; no central diagnostic traces.
-  const bool tp2 = activation->tensor_parallel_world == 2;
-  if ((activation->tensor_parallel_world != 1 && !tp2) ||
-      (tp2 && (activation->tensor_parallel_rank > 1 ||
+  const auto world = activation->tensor_parallel_world;
+  const bool tp2 = world == 2;
+  if ((world != 1 && !tp2) ||
+      (tp2 && (activation->tensor_parallel_rank >= world ||
                activation->all_reduce_bf16 == nullptr ||
                activation->all_reduce_fp32 == nullptr ||
                activation->all_gather_fp32 == nullptr || traced(*activation)))) {
-    reject(reason, "DeepSeek TP2 activation differs (rank, collectives or traces)");
+    reject(reason, "DeepSeek TP activation differs (world, rank, collectives or traces)");
     return nullptr;
   }
   bool need_embedding{}, need_engram{}, need_streamed_engram{}, need_engram_hash{};

@@ -111,7 +111,8 @@ void fields(const Json& value, std::initializer_list<const char*> names) {
 }
 
 void validate_composition_package(const fs::path& stage, const TargetManifestV1& target, std::uint32_t rank) {
-  require(target.schema_version == 3 && rank < 2, "composition startup schema/rank differs");
+  // Manifest transform is still tp2 (world_size==2) until R2; rank bound matches.
+  require(target.schema_version == 3 && rank < 2, "composition startup schema/rank differs (tp2)");
   auto lock = document(stage / "composition-lock.json");
   fields(lock, {"schema_version", "kind", "recipe", "source", "replacement", "composition_sha256"});
   require(integer(lock.at("schema_version")) && lock.at("schema_version") == 1 && lock.at("kind") == "mirage.model-composition-lock" &&

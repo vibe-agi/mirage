@@ -50,6 +50,42 @@ extern "C" cudaError_t mirage_v41_wo_a_fp8(const void* x_bf16, const void* w_fp8
       static_cast<const std::uint8_t*>(scale_e8m0), y_bf16, static_cast<long long>(rows), rows, k);
 }
 
+namespace mirage_v41_gemvx_state {
+int wo_a_rows_configured[9] = {};
+}  // namespace mirage_v41_gemvx_state
+
+extern "C" cudaError_t mirage_v41_wo_a_fp8_rows(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
+                                                void* y_bf16, int tokens, cudaStream_t stream) {
+  constexpr int groups = 4, rows = 1024, k = 4096;
+  if (tokens == 1) return mirage_v41_wo_a_fp8(x_bf16, w_fp8, scale_e8m0, y_bf16, stream);
+  if (x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || y_bf16 == nullptr || tokens < 2 ||
+      tokens > 8)
+    return cudaErrorInvalidValue;
+  const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
+  auto* y = static_cast<__nv_bfloat16*>(y_bf16);
+  auto& configured = mirage_v41_gemvx_state::wo_a_rows_configured[tokens];
+  const bool pdl = mirage_v41_pdl_enabled();
+  const long long w_stride = static_cast<long long>(rows) * k;
+  switch (tokens) {
+#define MIRAGE_V41_WO_A_ROWS(T)                                                                                      \
+  case T:                                                                                                          \
+    return g::launch_staged_fp8_rows<32, wo_a_kc, wo_a_stages, T>(configured, rows, tokens, groups, stream, pdl, x, \
+                                                                  w_fp8, w_stride,                                 \
+                                                                  static_cast<const std::uint8_t*>(scale_e8m0), y,  \
+                                                                  k);
+    MIRAGE_V41_WO_A_ROWS(2)
+    MIRAGE_V41_WO_A_ROWS(3)
+    MIRAGE_V41_WO_A_ROWS(4)
+    MIRAGE_V41_WO_A_ROWS(5)
+    MIRAGE_V41_WO_A_ROWS(6)
+    MIRAGE_V41_WO_A_ROWS(7)
+    MIRAGE_V41_WO_A_ROWS(8)
+#undef MIRAGE_V41_WO_A_ROWS
+    default:
+      return cudaErrorInvalidValue;
+  }
+}
+
 // T token rows over one weight read (speculative verify, design §8.1 (B)); tokens == 1 is the
 // production kernel above.
 namespace mirage_v41_gemvx_state {

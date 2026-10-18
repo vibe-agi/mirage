@@ -115,17 +115,21 @@ inline wire::FrameHeader bootstrap_frame(wire::MessageKind kind, const EndpointC
 template <class Peer>
 class SpmdCollective final {
  public:
+  // `world`: from MIRAGE_V41_TP_WORLD (serve admits 2 until R1). Bootstrap and
+  // SessionLink remain a single peer until R1; ncclCommInitRank uses `world`.
   // `side`: also create a second communicator for side-stream exchanges.
   // `limits`: the Peer's frame capacity (an RdmaPeer registers it).
   // `retry`: whether rank 0 retries its connect to the listening rank 1.
   SpmdCollective(EndpointConfig config, std::uint32_t rank, bool side,
                  wire::FrameLimits limits = spmd_bootstrap_limits,
-                 ConnectRetry retry = ConnectRetry::none)
-      : config_(std::move(config)), rank_(rank), side_(side),
+                 ConnectRetry retry = ConnectRetry::none,
+                 std::uint32_t world = 2)
+      : config_(std::move(config)), rank_(rank), world_(world), side_(side),
         limits_(limits),
         peer_(detail::connect_peer<Peer>(rank == 1, config_, activation_deadline(), cancelled_,
                                          limits_, retry)) {
-    detail::require(rank_ < 2, "TP2 SPMD collective rank differs");
+    detail::require(world_ >= 2 && (world_ % 2) == 0 && rank_ < world_,
+                    "TP2 SPMD collective world/rank differs");
     // ids[1] is the side communicator's identity (both ranks see the same flag).
     std::array<ncclUniqueId, 2> ids{};
     const std::size_t count = side_ ? 2 : 1;
@@ -143,10 +147,11 @@ class SpmdCollective final {
       detail::require(received.header == hello && received.payload_bytes == bytes.size(),
                       "TP2 SPMD NCCL identity differs");
     }
-    detail::nccl(ncclCommInitRank(&comm_, 2, ids[0], static_cast<int>(rank_)),
+    detail::nccl(ncclCommInitRank(&comm_, static_cast<int>(world_), ids[0], static_cast<int>(rank_)),
                  "initialize TP2 SPMD NCCL rank");
     if (side_)
-      detail::nccl(ncclCommInitRank(&side_comm_, 2, ids[1], static_cast<int>(rank_)),
+      detail::nccl(ncclCommInitRank(&side_comm_, static_cast<int>(world_), ids[1],
+                                    static_cast<int>(rank_)),
                    "initialize TP2 SPMD side NCCL rank");
     const auto ready = detail::bootstrap_frame(wire::MessageKind::ready, config_, 1, 0, false);
     if (rank_ == 1) {
@@ -205,6 +210,7 @@ class SpmdCollective final {
 
   [[nodiscard]] bool side() const noexcept { return side_comm_ != nullptr && !aborted_.load(); }
   [[nodiscard]] std::uint32_t rank() const noexcept { return rank_; }
+  [[nodiscard]] std::uint32_t world() const noexcept { return world_; }
 
   [[nodiscard]] bool all_reduce_fp32(const void* input, void* output, std::size_t count,
                                      void* stream) noexcept {
@@ -336,6 +342,7 @@ class SpmdCollective final {
 
   EndpointConfig config_;
   std::uint32_t rank_{};
+  std::uint32_t world_{2};
   bool side_{};
   wire::FrameLimits limits_{};
   std::atomic_bool cancelled_{false};

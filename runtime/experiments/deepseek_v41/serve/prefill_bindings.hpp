@@ -61,8 +61,14 @@ struct CollectiveHooks final {
   bool (*all_reduce_bf16)(void*, const void*, void*, std::size_t, void*) noexcept {};
   bool (*all_reduce_fp32)(void*, const void*, void*, std::size_t, void*) noexcept {};
   bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept {};
+  // Optional second-communicator grouped gathers (nullptr: serial all_gather).
+  bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t, void*) noexcept {};
   std::function<void()> abort;
   std::size_t max_words{};
+  // Tensor-parallel world size. Default 2 (today's TP2 / colsplit2). Callers that
+  // build NCCL hooks for N>2 must set this; serve paths that still assume pair
+  // geometry keep checking world==2 at their own gates.
+  std::uint32_t world{2};
 };
 
 struct PrefillGateInputs final {
@@ -98,8 +104,11 @@ class PrefillSession final {
   // Exact decoder-cone skipping (CED): on unless MIRAGE_V41_CED=0.
   [[nodiscard]] bool ced() const noexcept;
   // Verify spans' Expert-miss policy as the service-ready line prints it:
-  // "row0", "all" or "all spec_fault_max=N" (MIRAGE_V41_SPEC_FAULT / _MAX).
+  // "row0" or "all", optionally with " spec_fault_max=N" (also during
+  // automatic row0/all selection with MIRAGE_V41_SPEC_ADAPT=1).
   [[nodiscard]] std::string spec_fault() const;
+  // AdaptiveSpec (C′): flip demand-page policy between verifies. Cap unchanged.
+  void set_spec_fault_all(bool all) noexcept;
   // One small span (V8 run_span, design §8.1 (A)) of 1 .. max_span_rows tokens at
   // the session position, after the decode work already issued: logits for every
   // row (row j drawn at position p0 + j + 1), usable_rows = rows both ranks

@@ -31,6 +31,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 from collections.abc import Mapping
 
 from ..errors import MirageError
@@ -39,7 +40,31 @@ from . import deepseek_v41_nvfp4_colsplit as colsplit
 from .deepseek_v41 import DeepseekV41Contract, DeepseekV41SourceTensor
 from .deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
 
-DEEPSEEK_V41_TP_WORLD = 2
+# Tensor-parallel world: DEEPSEEK_V41_TP_WORLD or MIRAGE_V41_TP_WORLD (even, [2,64]).
+# Plan/colsplit layouts admit 2 until multi-Spark R2; larger values fail closed.
+def _configured_tp_world() -> int:
+    text = os.environ.get("DEEPSEEK_V41_TP_WORLD") or os.environ.get("MIRAGE_V41_TP_WORLD") or "2"
+    try:
+        value = int(text, 10)
+    except ValueError as exc:
+        raise MirageError(
+            "DEEPSEEK_V41_TP_WORLD/MIRAGE_V41_TP_WORLD must be an even integer in [2, 64] "
+            f"(unset defaults to 2); got {text!r}"
+        ) from exc
+    if value < 2 or value > 64 or value % 2 != 0:
+        raise MirageError(
+            "DEEPSEEK_V41_TP_WORLD/MIRAGE_V41_TP_WORLD must be an even integer in [2, 64] "
+            f"(unset defaults to 2); got {value}"
+        )
+    if value != 2:
+        raise MirageError(
+            f"DEEPSEEK_V41_TP_WORLD={value} needs multi-Spark R2 (column-split-N / EP factoring); "
+            "admitted now: 2"
+        )
+    return value
+
+
+DEEPSEEK_V41_TP_WORLD = _configured_tp_world()
 # Admitted serving capacities (design §3.6 / §4.4 U4); every RoPE table is a
 # prefix of the proven 1,048,576-row literal.
 DEEPSEEK_V41_POSITION_CAPACITIES = (65_536, 131_072, 524_288, 1_048_576)
