@@ -542,13 +542,15 @@ def _audit_nvfp4_resident(verified, result, rank):
 
 
 def _assemble_model(verified, candidate, rank, plan, expert_package, expert, recipes,
-                    literals, transform, *, resident_views, resident_pack_bytes, byte_audit):
+                    literals, transform, *, resident_views, resident_pack_bytes, byte_audit,
+                    resident_compiler_id='mirage.deepseek_v41.nvfp4.rank_resident.v1',
+                    model_compiler_id='mirage.deepseek_v41.nvfp4.rank_local_text.v1'):
     """Internal assembly core; tests supply tiny private closure and real files."""
     package = candidate/'model'
     _put(package/'plan.json',plan)
     result = compile_resident_package(package/'plan.json',verified.inspection,verified.root,
         package/'resident',contract=ResidentBuildContract(
-            'mirage.deepseek_v41.nvfp4.rank_resident.v1',verified.contract.config_canonical_sha256,transform),
+            resident_compiler_id,verified.contract.config_canonical_sha256,transform),
         recipes=recipes,compile_recipe=DeepseekV41ResidentCompiler({r.recipe_id:r for r in recipes},literals),
         checkpoint_recipes=8)
     _require(len(result['views']) == resident_views and result['pack_bytes'] == resident_pack_bytes,
@@ -581,7 +583,7 @@ def _assemble_model(verified, candidate, rank, plan, expert_package, expert, rec
                 {'artifact_id':f'engram.layer{layer}.rows.shard','role':'random-access-store',
                  'relative_path':str(shard_path.relative_to(package)),'bytes':row['bytes'],'sha256':row['sha256']}]
     root = {'schema_version':1,'package_kind':'mirage-model-execution-package',
-        'compiler_id':'mirage.deepseek_v41.nvfp4.rank_local_text.v1','identity':plan['identity'],
+        'compiler_id':model_compiler_id,'identity':plan['identity'],
         'plan':{'relative_path':'plan.json','index_sha256':_sha(package/'plan.json')},
         'resident':{'relative_path':'resident/index.json','index_sha256':_sha(package/'resident/index.json')},
         'experts':[{'owner':owner,'relative_path':f'experts/{owner}/index.json','index_sha256':_sha(destination/'index.json')}],
@@ -648,6 +650,84 @@ def assemble_nvfp4_stage(source: Path, *, inputs: Path, rank: int, expert_packag
         _check_files(rope_literal.parent,rope_identities)
         return provenance
     return _publish(output,build)
+
+
+def assemble_composition_stage(source: Path, *, inputs: Path, composition: CompositionLock,
+                               rank: int, expert_package: Path, literal_evidence: Path,
+                               rope_literal: Path, rope_receipt_sha256: str, output: Path) -> dict:
+    """Assemble source-only native bytes and external placeholders, still unbound."""
+    from ..native_package import verify_native_literal_inputs, _literal_identities
+    _rank(rank)
+    rope_path = Path(rope_literal).expanduser()
+    _check_output_roots(output, source, inputs, expert_package, literal_evidence,
+                        rope_path, rope_path.with_name(rope_path.name + '.json'))
+    profile = _native_profile(composition)
+    verified = load_composition_source(source, composition=composition)
+    inputs, expert_package = Path(inputs).resolve(), Path(expert_package).resolve()
+    physical, plans, layout, input_identities = _load_inputs(verified, inputs, composition=composition)
+    plan = plans[rank]
+    expert, expert_identities = _expert_admission(verified, inputs, expert_package, rank,
+        physical, plan, layout, composition=composition)
+    literal_evidence, rope_literal = Path(literal_evidence).resolve(), rope_path.absolute()
+    literal_identities = _literal_identities(verified, literal_evidence, rope_literal)
+    literals, literal_provenance, original_receipts = verify_native_literal_inputs(
+        verified, composition.source, evidence=literal_evidence, rope_literal=rope_literal,
+        receipt_sha256=rope_receipt_sha256)
+    recipes = compile_deepseek_v41_rank_resident_recipes(verified.contract, plan, rank)
+    transform = {'architecture_profile': profile.profile_id, 'attention_profile': profile.attention_profile,
+        'source_lock_sha256': composition.source.source_sha256,
+        'source_verification_sha256': _sha(inputs / 'source-verification.json'),
+        'source_audit': verified.audit.to_dict(), 'source_layout_sha256': verified.inspection.layout_sha256,
+        'kernel_layout_sha256': layout.layout_sha256, 'tp_rank': rank,
+        'transform': f'official-tp2-rank{rank}-shard-v2',
+        'plan_sha256': _sha(inputs / f'rank{rank}/plan.json'),
+        'build_inputs_sha256': _sha(inputs / 'build-inputs.json'),
+        'tokenizer_sha256': composition.source.tokenizer_sha256, **literal_provenance}
+    def build(candidate):
+        def audit(result):
+            value = audit_rank_resident([(t.name, t.dtype, t.shape)
+                for t in verified.inspection.tensor_records], result['views'], tp_rank=rank,
+                compress_ratios=verified.contract.compress_ratios)
+            _require(value['package_resident_bytes'] == result['data_bytes'],
+                     'computed native resident data byte audit differs')
+            return value
+        root_sha, result = _assemble_model(verified, candidate, rank, plan, expert_package,
+            expert, recipes, literals, transform, resident_views=RESIDENT_VIEWS,
+            resident_pack_bytes=RESIDENT_PACK_BYTES, byte_audit=audit,
+            resident_compiler_id='mirage.deepseek_v41.rank_resident.v1',
+            model_compiler_id='mirage.deepseek_v41.rank_local_text.v1')
+        for name in profile.metadata_filenames:
+            shutil.copyfile(verified.root / name, candidate / name)
+        for name in ('kernel-layout.json', 'source-lock.json'):
+            shutil.copyfile(inputs / name, candidate / name)
+        shutil.copyfile(expert_package / 'package-identity.json', candidate / 'package-identity.json')
+        for name, raw in original_receipts.items():
+            path = candidate / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        _put(candidate / 'source-verification.json', verified.provenance)
+        _put(candidate / 'literal-provenance.json', literal_provenance)
+        provenance = {'schema_version': 1, 'kind': 'deepseek-v41-native-stage',
+            'tp_rank': rank, 'state': 'incomplete-unbound', 'model_executed': False,
+            'architecture_profile': profile.profile_id, 'attention_profile': profile.attention_profile,
+            'source_lock_sha256': composition.source.source_sha256,
+            'model_index_sha256': root_sha, 'resident_pack_sha256': result['pack_sha256'],
+            'expert_pack_sha256': expert['pack_sha256'],
+            'expert_producer_identity_sha256': _sha(candidate / 'package-identity.json'),
+            'transform_contract': transform,
+            'source_verification_sha256': _sha(candidate / 'source-verification.json'),
+            'literal_provenance_sha256': _sha(candidate / 'literal-provenance.json')}
+        provenance['stage_files'] = {str(p.relative_to(candidate)): _sha(p)
+            for p in candidate.rglob('*') if p.is_file() and p.stat().st_size and p.name != 'resident.pack'}
+        _put(candidate / 'stage-provenance.json', provenance)
+        _check_files(verified.root, verified.identities)
+        _check_files(inputs, input_identities)
+        _check_files(expert_package, expert_identities)
+        for root, observed in literal_identities:
+            _check_files(root, observed)
+        _check_native_exclusions(verified.root)
+        return provenance
+    return _publish(output, build)
 
 
 def _validate_stage_provenance(stage, rank):

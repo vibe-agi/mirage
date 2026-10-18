@@ -782,3 +782,394 @@ def test_native_expert_identity_ignores_optional_patch(native_admission_metadata
         c.physical, c.plan, c.layout, composition=patched)
     assert identity == stage._json(c.package / 'package-identity.json', 'base identity')
     assert not ({'composition_sha256', 'overlay_sha256', 'replacement_sha256'} & identity.keys())
+
+
+# Private literal bytes retain all ordinary-file and hash-reader checks.
+from runtime.experiments.deepseek_v41 import native_package as native
+from runtime.experiments.deepseek_v41.nvfp4 import stage, literals
+from runtime.experiments.deepseek_v41.full_target_build import build_package as legacy_literals
+from mirage.errors import MirageError
+
+@pytest.fixture
+def literal_files(tmp_path, monkeypatch, native_metadata):
+    source = tmp_path/'literal-source'
+    inference = source/'inference'
+    inference.mkdir(parents=True)
+    cfg = {
+        'rope_head_dim':64, 'compress_rope_theta':160000, 'rope_factor':16,
+        'original_seq_len':65536, 'beta_fast':32, 'beta_slow':1,
+        'engram_layer_ids':[1,14], 'engram_max_ngram_size':4, 'engram_n_heads':8,
+        'engram_num_embeddings':[384006168,384016682], 'vocab_size':129280,
+        'engram_pad_id':2, 'engram_compressed_vocab_size':99092,
+    }
+    payloads = {'inference/config.json': json.dumps(cfg).encode(),
+                'inference/kernel.py': b'# private inert kernel source\n',
+                'inference/engram.py': b'# private inert engram source\n'}
+    for name, raw in payloads.items():
+        (source/name).write_bytes(raw)
+    monkeypatch.setattr(native, '_LITERAL_SOURCE_SHA256',
+        {name:hashlib.sha256(raw).hexdigest() for name,raw in payloads.items()})
+    evidence = tmp_path/'evidence'
+    literals.prepare_fixtures(evidence)
+    # Keep the real small literal payloads, with a distinctly private pinned
+    # receipt matching the inert private source above. Production pins stay fixed.
+    hash_receipt = evidence/'native-engram-hash/oracle/receipt.json'
+    hash_doc = json.loads(hash_receipt.read_bytes())
+    hash_doc['engram_source_sha256'] = hashlib.sha256(payloads['inference/engram.py']).hexdigest()
+    hash_raw = (json.dumps(hash_doc,sort_keys=True)+'\n').encode()
+    hash_receipt.write_bytes(hash_raw)
+    hash_pin = hashlib.sha256(hash_raw).hexdigest()
+    monkeypatch.setattr(legacy_literals, 'HASH_RECEIPT_SHA', hash_pin)
+    monkeypatch.setattr(stage, 'HASH_RECEIPT_SHA', hash_pin)
+    rope = tmp_path/'rope.bin'
+    rope.write_bytes(b'private finite rope bytes')
+    monkeypatch.setattr(native, '_ROPE_BYTES', rope.stat().st_size)
+    monkeypatch.setattr(native, '_ROPE_SHA256', hashlib.sha256(rope.read_bytes()).hexdigest())
+    receipt = {'schema_version':1, 'kind':'deepseek-v41-compressed-rope-literal',
+               'positions':1048576, 'row_bytes':256, 'bytes':rope.stat().st_size,
+               'sha256':hashlib.sha256(rope.read_bytes()).hexdigest(),
+               'device':'private fixture', 'torch':'private fixture', 'cuda':'private fixture',
+               'source':'retained-original-generator'}
+    receipt_path = rope.with_name(rope.name+'.json')
+    receipt_raw = (json.dumps(receipt,sort_keys=True)+'\n').encode()
+    receipt_path.write_bytes(receipt_raw)
+    def read_private(e, r):
+        data = stage._hash_literals(e)
+        data['resident.rope.compressed'] = r.read_bytes()
+        return data, {'rope_receipt':json.loads(receipt_path.read_bytes())}
+    monkeypatch.setattr(stage, '_load_literals', read_private)
+    lock = SimpleNamespace(source_sha256='a'*64, config_sha256=native_metadata.contract.config_canonical_sha256,
+                           model_id=MODEL, revision=REVISION, tokenizer_sha256=TOKENIZER)
+    verified = SimpleNamespace(root=source, contract=native_metadata.contract)
+    return SimpleNamespace(source=source, evidence=evidence, rope=rope, receipt_path=receipt_path,
+        receipt_raw=receipt_raw, receipt_sha=hashlib.sha256(receipt_raw).hexdigest(),
+        verified=verified, lock=lock)
+
+@pytest.mark.parametrize('fault', (
+    'receipt_raw_sha', 'rope_full_sha', 'kernel_source_sha',
+    'engram_source_sha', 'inference_config_sha', 'tokenizer_sha',
+    'rope_semantics', 'engram_semantics', 'hash_literal_bytes', 'source_lock_config',
+))
+def test_literal_reuse_rejects_changed_authority(literal_files, fault):
+    f = literal_files
+    files = {'receipt_raw_sha': f.receipt_path, 'rope_full_sha': f.rope,
+             'kernel_source_sha': f.source/'inference/kernel.py',
+             'engram_source_sha': f.source/'inference/engram.py',
+             'inference_config_sha': f.source/'inference/config.json',
+             'hash_literal_bytes': f.evidence/'native-engram-hash/oracle/token_map.i32'}
+    if fault in files:
+        path = files[fault]
+        path.write_bytes(path.read_bytes()+b'!')
+    elif fault == 'tokenizer_sha':
+        f.lock.tokenizer_sha256 = '0'*64
+    elif fault == 'source_lock_config':
+        f.lock.config_sha256 = '0' * 64
+    elif fault == 'rope_semantics':
+        f.verified.contract = replace(f.verified.contract, rope_factor=15)
+    else:
+        f.verified.contract = replace(f.verified.contract, engram_max_ngram_size=3)
+    with pytest.raises(MirageError):
+        native.verify_native_literal_inputs(f.verified, f.lock, evidence=f.evidence,
+            rope_literal=f.rope, receipt_sha256=f.receipt_sha)
+
+def test_literal_reuse_preserves_original_receipt_bytes(literal_files):
+    f = literal_files
+    _, provenance, originals = native.verify_native_literal_inputs(
+        f.verified, f.lock, evidence=f.evidence, rope_literal=f.rope,
+        receipt_sha256=f.receipt_sha)
+    assert originals['literal-inputs/rope-generation-receipt.json'] == f.receipt_raw
+    assert provenance['generator_executed'] is False
+    assert provenance['source_lock_sha256'] == f.lock.source_sha256
+    assert provenance['config_sha256'] == f.lock.config_sha256
+    assert provenance['kernel_layout_sha256'] == load_native_expert_layout().layout_sha256
+    assert provenance['original_generator_provenance']['rope_receipt'] == json.loads(f.receipt_raw)
+
+
+def test_native_literal_metadata_matches_registered_config_and_original_hash(native_metadata):
+    cfg = json.loads((Path(__file__).resolve().parents[1] /
+        'src/mirage/adapters/profiles/deepseek_v41_flash_1017_native_config.json').read_bytes())['text_config']
+    c = native_metadata.contract
+    receipt = json.loads((Path(__file__).parent / 'fixtures/deepseek_v41_engram_hash/receipt.json').read_bytes())
+    assert (c.rope_head_dim, c.compress_rope_theta, c.rope_factor,
+        c.rope_original_seq_len, c.rope_beta_fast, c.rope_beta_slow) == (
+        cfg['qk_rope_head_dim'], cfg['compress_rope_theta'], cfg['rope_scaling']['factor'],
+        cfg['rope_scaling']['original_max_position_embeddings'],
+        cfg['rope_scaling']['beta_fast'], cfg['rope_scaling']['beta_slow']) == (64, 160000, 16, 65536, 32, 1)
+    assert list(c.engram_layer_ids) == cfg['engram_layer_ids'] == receipt['contract']['layer_ids']
+    assert list(c.engram_num_embeddings) == cfg['engram_num_embeddings'] == [384006168, 384016682]
+    assert c.engram_n_heads == cfg['engram_n_heads'] == receipt['contract']['heads'] == 8
+    assert c.engram_max_ngram_size == cfg['engram_max_ngram_size'] == receipt['contract']['max_ngram_size'] == 4
+    assert c.vocab_size == cfg['vocab_size'] == receipt['artifacts']['token_map']['shape'][0] == 129280
+    assert cfg['engram_pad_token_id'] == receipt['contract']['pad_compressed_id'] == 2
+    assert cfg['engram_compressed_vocab_size'] == receipt['contract']['compressed_vocab_size'] == 99092
+
+
+@pytest.fixture
+def native_private_stage(tmp_path, monkeypatch, literal_files, native_inputs_context):
+    import shutil
+    from test_deepseek_v41_nvfp4_stage import private_fixture
+    verified, plans, producers, _, closure, values = private_fixture(tmp_path / 'resident-fixture')
+    f = literal_files; c = native_inputs_context
+    shutil.copytree(f.source / 'inference', verified.root / 'inference')
+    # Explicit private metadata replacement: public full-source admission cannot
+    # accept this tiny closure. Real source reads, TP transforms and assembly run.
+    records = tuple(replace(r, dtype='I8') if r.category == 'routed_expert' else r
+                    for r in verified.inspection.tensor_records)
+    verified.inspection = replace(verified.inspection, model_id=MODEL, revision=REVISION,
+                                  tensor_records=records)
+    verified.contract = SimpleNamespace(**vars(verified.contract),
+        **{k: getattr(f.verified.contract, k) for k in ('rope_head_dim', 'compress_rope_theta',
+            'rope_factor', 'rope_original_seq_len', 'rope_beta_fast', 'rope_beta_slow',
+            'engram_layer_ids', 'engram_num_embeddings', 'engram_max_ngram_size',
+            'engram_n_heads', 'vocab_size')})
+    verified.contract.config_canonical_sha256 = c.composition.source.config_sha256
+    verified.identities = stage._observe(verified.root, [p.name for p in verified.root.iterdir() if p.is_file()])
+    verified.provenance = {'kind': 'private-native-source-verification'}
+    verified.audit.to_dict = lambda: {'private': True}
+    for name in ('config.json', 'model.safetensors.index.json'):
+        (verified.root / name).write_bytes(b'private native source metadata')
+    verified.identities = stage._observe(verified.root, [p.name for p in verified.root.iterdir() if p.is_file()])
+    c.composition = replace(c.composition, source=replace(c.composition.source,
+        tokenizer_sha256=TOKENIZER))
+    monkeypatch.setattr(stage, 'TOKENIZER_SHA256', TOKENIZER)
+    inputs = tmp_path / 'native-private-inputs'
+    stage._put(inputs / 'source-lock.json', c.composition.source.to_dict())
+    stage._put(inputs / 'source-verification.json', verified.provenance)
+    stage._put(inputs / 'build-inputs.json', {'private': True})
+    stage._put(inputs / 'kernel-layout.json', load_native_expert_layout().to_dict())
+    for rank, plan in plans.items():
+        plan['identity'].update(model_id=MODEL, revision=REVISION,
+            graph_variant=f'deepseek-v41-flash-1017-text-decode-tp2-rank{rank}')
+        for node in plan['nodes']:
+            if node['node_kind'] == 'routed-expert': node['kernel_id'] = native.KERNEL_ID
+        for domain in plan['routed_domains']:
+            domain.update(expert_kernel_id=native.KERNEL_ID, quantization_id=native.QUANTIZATION_ID)
+        stage._put(inputs / f'rank{rank}/plan.json', plan)
+        index = stage._json(producers[rank] / 'experts/index.json', 'private expert')
+        index.update(model_id=MODEL, revision=REVISION, compiler_id=native.COMPILER_ID,
+            kernel_id=native.KERNEL_ID, quantization_id=native.QUANTIZATION_ID)
+        stage._put(producers[rank] / 'experts/index.json', index)
+        stage._put(producers[rank] / 'package-identity.json', {'kind': 'private-native-producer'})
+    monkeypatch.setattr(stage, 'load_composition_source', lambda *a, **kw: verified)
+    monkeypatch.setattr(stage, '_load_inputs', lambda *a, **kw: (
+        None, plans, load_native_expert_layout(), stage._observe(inputs,
+            [str(p.relative_to(inputs)) for p in inputs.rglob('*') if p.is_file()])))
+    def expert_admission(v, i, package, rank, *args, **kwargs):
+        return stage._json(package / 'experts/index.json', 'private expert'), stage._observe(package,
+            ['experts/index.json', 'experts/experts.pack', 'package-identity.json'])
+    monkeypatch.setattr(stage, '_expert_admission', expert_admission)
+    assemble = stage._assemble_model
+    def small_assembly(*args, **kwargs):
+        assert kwargs['resident_compiler_id'] == 'mirage.deepseek_v41.rank_resident.v1'
+        assert kwargs['model_compiler_id'] == 'mirage.deepseek_v41.rank_local_text.v1'
+        kwargs.update(resident_views=closure.views, resident_pack_bytes=closure.pack_bytes)
+        return assemble(*args, **kwargs)
+    monkeypatch.setattr(stage, '_assemble_model', small_assembly)
+    return SimpleNamespace(verified=verified, composition=c.composition, inputs=inputs,
+        producers=producers, literals=f, values=values)
+
+
+def _assemble_private_native(c, rank, output):
+    return stage.assemble_composition_stage(c.verified.root, inputs=c.inputs,
+        composition=c.composition, rank=rank, expert_package=c.producers[rank],
+        literal_evidence=c.literals.evidence, rope_literal=c.literals.rope,
+        rope_receipt_sha256=c.literals.receipt_sha, output=output)
+
+
+@pytest.mark.parametrize('rank', (0, 1))
+def test_native_stage_real_assembly_is_unbound(native_private_stage, tmp_path, monkeypatch, rank):
+    c = native_private_stage; output = tmp_path / f'output{rank}'
+    # Inspect the completed candidate on every host; immutable publication is
+    # separately integrated on Linux and must still fail closed on macOS.
+    captured = {}
+    def inspect_candidate(path, build):
+        path.mkdir(); captured.update(build(path)); return captured
+    monkeypatch.setattr(stage, '_publish', inspect_candidate)
+    provenance = _assemble_private_native(c, rank, output)
+    assert provenance['kind'] == 'deepseek-v41-native-stage'
+    assert provenance['state'] == 'incomplete-unbound'
+    assert provenance['model_executed'] is False
+    assert provenance['source_lock_sha256'] == c.composition.source.source_sha256
+    assert stage._json(output / 'literal-provenance.json', 'literal')['generator_executed'] is False
+    assert (output / 'literal-inputs/rope-generation-receipt.json').read_bytes() == c.literals.receipt_raw
+    for name in ('binding.json', 'activation.json', 'memory-budget.json', 'nvfp4-profile.json',
+        'runtime-profile.json', 'publication.json', 'composition-lock.json',
+        'composition-receipt.json', 'overlay-manifest.json', 'hf_quant_config.json'):
+        assert not (output / name).exists()
+    root = stage._json(output / 'model/model.index.json', 'model')
+    assert root['compiler_id'] == 'mirage.deepseek_v41.rank_local_text.v1'
+    index = stage._json(output / 'model/resident/index.json', 'resident')
+    assert index['compiler_id'] == 'mirage.deepseek_v41.rank_resident.v1'
+    pack = (output / 'model/resident/resident.pack').read_bytes()
+    for view in index['views']:
+        name = view['view_id'].removeprefix('resident.').removesuffix(f'.rank{rank}')
+        value = c.values[name]
+        if name == 'embed.weight': expected = value[rank*4:(rank+1)*4]
+        elif '.attn.wo_b.' in name:
+            cols = 6 if name.endswith('weight') else 4
+            expected = b''.join(value[p+rank*cols//2:p+(rank+1)*cols//2] for p in range(0,len(value),cols))
+        else: expected = value
+        assert pack[view['offset']:view['offset'] + view['length']] == expected
+    mounts = stage._json(output / 'mounts.json', 'mounts')['mounts']
+    assert len(mounts) == (3 if rank == 0 else 1)
+    for mount in mounts:
+        assert (output / mount['target']).stat().st_size == 0
+        assert stage._sha(Path(mount['source'])) == mount['sha256']
+    assert len(root.get('artifacts', [])) == (4 if rank == 0 else 0)
+    audit = stage._json(output / 'byte-audit.json', 'audit')
+    assert audit['byte_exact'] is True and 'nvfp4_partition' not in audit
+    assert audit['package_resident_bytes'] == index['data_bytes']
+    assert provenance['stage_files'] == {str(p.relative_to(output)): stage._sha(p)
+        for p in output.rglob('*') if p.is_file() and p.stat().st_size
+        and p.name not in ('resident.pack', 'stage-provenance.json')}
+
+
+@pytest.mark.parametrize('rank', (0, 1))
+def test_native_full_metadata_resident_recipes_and_geometry(native_metadata, rank):
+    from mirage.adapters.deepseek_v41_resident import compile_deepseek_v41_rank_resident_recipes
+    from mirage.adapters.deepseek_v41_rank_audit import audit_rank_resident
+    plan = compile_deepseek_v41_rank_plan(native_metadata.contract,
+        attention_profile='flash_1017_v1', **_plan_kwargs(rank))
+    recipes = compile_deepseek_v41_rank_resident_recipes(native_metadata.contract, plan, rank)
+    assert len({v for recipe in recipes for v in recipe.view_ids}) == 1219
+    audit = audit_rank_resident([(r.name, r.dtype, r.shape) for r in native_metadata.inspection.tensor_records],
+        plan['resident_operands'], tp_rank=rank, compress_ratios=native_metadata.contract.compress_ratios)
+    assert audit['package_resident_bytes'] == 6_472_161_536
+    assert sum((v['bytes'] + 4095) // 4096 * 4096 for v in plan['resident_operands']) == 6_473_715_712
+    assert len(plan['resident_operands']) == 1219
+    old = compile_deepseek_v41_rank_plan(native_metadata.contract, **_plan_kwargs(rank))
+    assert compile_deepseek_v41_rank_resident_recipes(native_metadata.contract, old, rank) == recipes
+    for bad in (f'deepseek-v41-flash-1017-text-decode-tp2-rank{1-rank}',
+                f'deepseek-v41-flash-unknown-text-decode-tp2-rank{rank}'):
+        import copy
+        broken = copy.deepcopy(plan); broken['identity']['graph_variant'] = bad
+        with pytest.raises(MirageError, match='Resident Plan identity differs'):
+            compile_deepseek_v41_rank_resident_recipes(native_metadata.contract, broken, rank)
+
+
+@pytest.mark.parametrize('protected', ('source', 'inputs', 'producer', 'evidence', 'rope', 'receipt'))
+def test_native_stage_output_overlap_precedes_admission(tmp_path, monkeypatch, protected):
+    source, inputs, producer, evidence, rope = (tmp_path / n for n in ('source', 'inputs', 'producer', 'evidence', 'rope'))
+    roots = dict(source=source, inputs=inputs, producer=producer, evidence=evidence,
+                 rope=rope, receipt=rope.with_name(rope.name + '.json'))
+    def forbidden(*a, **kw): pytest.fail('overlap reached expensive admission/publication')
+    monkeypatch.setattr(stage, 'load_composition_source', forbidden)
+    monkeypatch.setattr(stage, '_publish', forbidden)
+    with pytest.raises(MirageError, match='output.*overlap'):
+        stage.assemble_composition_stage(source, inputs=inputs, composition=None, rank=0,
+            expert_package=producer, literal_evidence=evidence, rope_literal=rope,
+            rope_receipt_sha256='a' * 64, output=roots[protected])
+
+
+@pytest.mark.parametrize('fault', ('source', 'producer', 'input', 'literal', 'receipt',
+                                  'kernel', 'headers', 'hf_quant_config.json', 'missing-metadata'))
+def test_native_stage_rechecks_files_after_long_writes(native_private_stage, tmp_path, monkeypatch, fault):
+    c = native_private_stage; output = tmp_path / 'output'
+    original_put = stage._put
+    def mutate(path, value):
+        original_put(path, value)
+        if path.name == 'stage-provenance.json':
+            if fault in ('headers', 'hf_quant_config.json'):
+                (c.verified.root / fault).symlink_to('missing-forbidden-entry')
+            else:
+                selected = {'source': c.verified.root / 'resident.safetensors',
+                    'producer': c.producers[0] / 'experts/experts.pack',
+                    'input': c.inputs / 'rank0/plan.json', 'literal': c.literals.rope,
+                    'receipt': c.literals.receipt_path,
+                    'kernel': c.verified.root / 'inference/kernel.py',
+                    'missing-metadata': c.verified.root / 'config.json'}[fault]
+                if fault == 'missing-metadata': selected.unlink()
+                else: selected.write_bytes(selected.read_bytes() + b'!')
+    monkeypatch.setattr(stage, '_put', mutate)
+    with pytest.raises(MirageError, match='changed|must not contain|missing'):
+        _assemble_private_native(c, 0, output)
+    assert not output.exists() and not list(tmp_path.glob('.output.*'))
+
+
+def test_native_stage_stale_literal_aborts_before_candidate(native_private_stage, tmp_path, monkeypatch):
+    c = native_private_stage
+    c.literals.receipt_path.write_bytes(c.literals.receipt_raw + b' ')
+    def forbidden(*a, **kw): pytest.fail('stale receipt reached candidate creation')
+    monkeypatch.setattr(stage, '_publish', forbidden)
+    with pytest.raises(MirageError, match='receipt raw SHA256'):
+        _assemble_private_native(c, 0, tmp_path / 'output')
+
+
+def test_native_stage_wrong_producer_aborts_before_literals(native_admission_metadata, tmp_path):
+    c = native_admission_metadata
+    identity = stage._json(c.package / 'package-identity.json', 'producer')
+    identity['tp_rank'] = 1; stage._put(c.package / 'package-identity.json', identity)
+    with pytest.raises(MirageError, match='producer identity joins differ'):
+        stage.assemble_composition_stage(c.context.verified.root, inputs=c.inputs,
+            composition=c.context.composition, rank=0, expert_package=c.package,
+            literal_evidence=tmp_path / 'missing-literals', rope_literal=tmp_path / 'missing-rope',
+            rope_receipt_sha256='a' * 64, output=tmp_path / 'output')
+    assert not (tmp_path / 'output').exists()
+
+
+@pytest.mark.parametrize('pin', ('', None, 'A' * 64, 'a' * 63, 'g' * 64))
+def test_native_literal_requires_explicit_raw_receipt_pin(tmp_path, pin):
+    with pytest.raises(MirageError, match='explicit lowercase SHA256'):
+        native.verify_native_literal_inputs(None, None, evidence=tmp_path,
+            rope_literal=tmp_path / 'absent', receipt_sha256=pin)
+
+
+@pytest.mark.parametrize('fault', ('missing-payload', 'symlink-payload', 'missing-receipt', 'symlink-rope'))
+def test_native_literal_rejects_missing_or_nonordinary_files(literal_files, fault):
+    f = literal_files
+    path = f.evidence / 'native-engram-hash/oracle/token_map.i32'
+    if fault == 'missing-receipt': path = f.receipt_path
+    elif fault == 'symlink-rope': path = f.rope
+    if fault.startswith('symlink'):
+        target = path.with_name(path.name + '.target'); path.rename(target); path.symlink_to(target)
+    else: path.unlink()
+    with pytest.raises(MirageError, match='missing|ordinary'):
+        native.verify_native_literal_inputs(f.verified, f.lock, evidence=f.evidence,
+            rope_literal=f.rope, receipt_sha256=f.receipt_sha)
+
+
+def test_native_stage_preserves_rope_ordinary_file_requirement(native_private_stage, tmp_path, monkeypatch):
+    c = native_private_stage
+    rope = c.literals.rope; target = rope.with_name('original-rope'); rope.rename(target); rope.symlink_to(target)
+    target.with_name(target.name + '.json').write_bytes(c.literals.receipt_raw)
+    def forbidden(*a, **kw): pytest.fail('nonordinary rope reached candidate')
+    monkeypatch.setattr(stage, '_publish', forbidden)
+    with pytest.raises(MirageError, match='ordinary'):
+        _assemble_private_native(c, 0, tmp_path / 'output')
+
+
+def test_native_tp_halves_reconstruct_source_and_patch_is_ignored(native_private_stage, tmp_path, monkeypatch):
+    c = native_private_stage
+    def inspect_candidate(path, build): path.mkdir(); return build(path)
+    monkeypatch.setattr(stage, '_publish', inspect_candidate)
+    outputs = {rank: tmp_path / f'base-rank{rank}' for rank in (0, 1)}
+    chunks = {}
+    for rank, output in outputs.items():
+        _assemble_private_native(c, rank, output)
+        index = stage._json(output / 'model/resident/index.json', 'resident')
+        payload = (output / 'model/resident/resident.pack').read_bytes()
+        for view in index['views']:
+            name = view['view_id'].removeprefix('resident.').removesuffix(f'.rank{rank}')
+            chunks[name, rank] = payload[view['offset']:view['offset'] + view['length']]
+    for name, value in c.values.items():
+        first, second = chunks[name, 0], chunks[name, 1]
+        if name == 'embed.weight': assert first + second == value
+        elif '.attn.wo_b.' in name:
+            width = 3 if name.endswith('weight') else 2
+            assert b''.join(first[p:p+width] + second[p:p+width]
+                for p in range(0, len(first), width)) == value
+        else: assert first == second == value
+    recipe = mc.load_composition_recipe(Path(__file__).resolve().parents[1] /
+        'configs/models/deepseek-v41-1017-native-drowzeys.json')
+    c.composition = replace(c.composition, recipe=recipe,
+        replacement=mc.ReplacementLock(mc.FileLock(recipe.overlay.filename,
+            41988096, recipe.overlay.sha256), 'b' * 64, (
+                mc.ReplacementTensor('layers.10.attn.wo_b.scale', 'F8_E8M0', (160, 256), 4096, 40960),
+                mc.ReplacementTensor('layers.10.attn.wo_b.weight', 'F8_E4M3', (5120, 8192), 45056, 41943040))))
+    patched = tmp_path / 'patched-rank0'
+    _assemble_private_native(c, 0, patched)
+    def tree(root):
+        return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    assert tree(patched) == tree(outputs[0])
+    assert not any(key in json.dumps(stage._json(patched / 'stage-provenance.json', 'provenance'))
+        for key in ('composition_sha256', 'overlay_sha256', 'replacement_sha256'))

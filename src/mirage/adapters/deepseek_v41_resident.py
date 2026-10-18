@@ -139,7 +139,9 @@ def compile_deepseek_v41_rank_resident_recipes(
     """Close one rank-local Plan with one source-backed or generated recipe per view."""
     validation = validate_model_plan(plan)
     _require(validation.identity.source_layout_sha256 == contract.source_layout_sha256 and
-             validation.identity.graph_variant == deepseek_v41_rank_graph_variant(tp_rank),
+             validation.identity.graph_variant in {
+                 deepseek_v41_rank_graph_variant(tp_rank),
+                 deepseek_v41_rank_graph_variant(tp_rank, attention_profile="flash_1017_v1")},
              "DeepSeek rank Resident Plan identity differs")
     remaining = {
         source.tensor.name: source.tensor for source in contract.source_tensors

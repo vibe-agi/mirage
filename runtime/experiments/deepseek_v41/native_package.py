@@ -222,3 +222,107 @@ def _admit_native_experts(verified, inputs, package, rank, physical, plan, layou
     _check_native_exclusions(verified.root)
     _check_files(verified.root, verified.identities)
     return index, identities
+
+
+_ROPE_BYTES = 268_435_456
+_ROPE_SHA256 = '05106ae8c428f59e11ea3e53aeda4e5fa8e31b554d2b30c652e0f03e074cd1e8'
+_LITERAL_SOURCE_SHA256 = {
+    'inference/kernel.py': '1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455',
+    'inference/engram.py': '11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897',
+    'inference/config.json': '2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809',
+}
+
+
+def _literal_identities(verified, evidence, rope_literal):
+    from .nvfp4.stage import _observe, HASH_LITERALS
+    from .full_target_build.build_package import ROPE_PREFIXES
+    return [(verified.root, _observe(verified.root, _LITERAL_SOURCE_SHA256)),
+        (evidence, _observe(evidence, ['native-engram-hash/oracle/receipt.json',
+            *[f'native-engram-hash/oracle/{name}' for name in HASH_LITERALS.values()],
+            *[row[0] for row in ROPE_PREFIXES]])),
+        (rope_literal.parent, _observe(rope_literal.parent,
+            [rope_literal.name, rope_literal.name + '.json']))]
+
+
+def verify_native_literal_inputs(verified, source_lock, *, evidence, rope_literal, receipt_sha256):
+    """Verify retained deterministic metadata without executing its generators."""
+    import hashlib
+    import re
+    from pathlib import Path
+    from mirage.errors import MirageError
+    from mirage.adapters.deepseek_v41_composition_profile import NATIVE_1017_PROFILE, load_native_expert_layout
+    from .nvfp4 import stage
+    evidence, rope_literal = Path(evidence), Path(rope_literal)
+    stage._require(isinstance(receipt_sha256, str) and
+        re.fullmatch('[0-9a-f]{64}', receipt_sha256) is not None,
+        'original RoPE receipt requires an explicit lowercase SHA256 pin')
+    identities = _literal_identities(verified, evidence, rope_literal)
+    receipt_path = rope_literal.with_name(rope_literal.name + '.json')
+    receipt_raw = receipt_path.read_bytes()
+    stage._require(hashlib.sha256(receipt_raw).hexdigest() == receipt_sha256,
+                   'original RoPE receipt raw SHA256 differs')
+    source_hashes = {name: stage._sha(verified.root / name) for name in _LITERAL_SOURCE_SHA256}
+    stage._require(source_hashes == _LITERAL_SOURCE_SHA256, 'literal source code/config SHA256 differs')
+    cfg = stage._json(verified.root / 'inference/config.json', 'literal inference config')
+    contract = verified.contract
+    stage._require(source_lock.config_sha256 == contract.config_canonical_sha256,
+                   'native literal source-lock/config join differs')
+    rope = {'positions': stage.POSITIONS, **{name: getattr(contract, name) for name in (
+        'rope_head_dim', 'compress_rope_theta', 'rope_factor', 'rope_original_seq_len',
+        'rope_beta_fast', 'rope_beta_slow')}}
+    expected_rope = dict(positions=1048576, rope_head_dim=64, compress_rope_theta=160000,
+        rope_factor=16, rope_original_seq_len=65536, rope_beta_fast=32, rope_beta_slow=1)
+    inference_rope = {name: cfg.get({'rope_original_seq_len': 'original_seq_len',
+        'rope_beta_fast': 'beta_fast', 'rope_beta_slow': 'beta_slow'}.get(name, name))
+        for name in expected_rope if name != 'positions'}
+    stage._require(stage._sha_value(rope) == stage._sha_value(expected_rope) and
+        stage._sha_value(inference_rope) == stage._sha_value({k: v for k, v in expected_rope.items()
+            if k != 'positions'}), 'native RoPE semantic inputs differ')
+    engram = dict(layer_ids=list(contract.engram_layer_ids),
+        max_ngram_size=contract.engram_max_ngram_size, heads=contract.engram_n_heads,
+        num_embeddings=list(contract.engram_num_embeddings), vocab_size=contract.vocab_size,
+        pad_id=cfg.get('engram_pad_id'), compressed_vocab_size=cfg.get('engram_compressed_vocab_size'))
+    expected_engram = dict(layer_ids=[1, 14], max_ngram_size=4, heads=8,
+        num_embeddings=[384006168, 384016682], vocab_size=129280, pad_id=2,
+        compressed_vocab_size=99092)
+    inference_engram = {name: cfg.get({'layer_ids': 'engram_layer_ids',
+        'max_ngram_size': 'engram_max_ngram_size', 'heads': 'engram_n_heads',
+        'num_embeddings': 'engram_num_embeddings', 'pad_id': 'engram_pad_id',
+        'compressed_vocab_size': 'engram_compressed_vocab_size'}.get(name, name))
+        for name in expected_engram}
+    stage._require(stage._sha_value(engram) == stage._sha_value(expected_engram) and
+        stage._sha_value(inference_engram) == stage._sha_value(expected_engram),
+        'native Engram semantic inputs differ')
+    hash_path = evidence / 'native-engram-hash/oracle/receipt.json'
+    hash_raw = hash_path.read_bytes()
+    hash_receipt = stage._json(hash_path, 'Engram hash receipt')
+    hash_contract = hash_receipt.get('contract', {})
+    compared_hash = {name: hash_contract.get('pad_compressed_id' if name == 'pad_id' else name)
+        for name in ('layer_ids', 'max_ngram_size', 'heads', 'compressed_vocab_size', 'pad_id')}
+    stage._require(stage._sha_value(compared_hash) == stage._sha_value({k: expected_engram[k]
+        for k in compared_hash}) and hash_receipt.get('engram_source_sha256') ==
+        source_hashes['inference/engram.py'] and hash_receipt.get('tokenizer_json_sha256') ==
+        source_lock.tokenizer_sha256 == stage.TOKENIZER_SHA256,
+        'original Engram receipt source/tokenizer/semantic inputs differ')
+    stage._require(rope_literal.stat().st_size == _ROPE_BYTES and
+        stage._sha(rope_literal) == _ROPE_SHA256, 'full retained RoPE bytes differ')
+    try:
+        literals, original = stage._load_literals(evidence, rope_literal)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise MirageError('invalid retained native literal inputs') from exc
+    provenance = dict(schema_version=1, kind='deepseek-v41-native-literal-verification',
+        architecture_profile=NATIVE_1017_PROFILE, attention_profile='flash_1017_v1',
+        model_id=source_lock.model_id, revision=source_lock.revision,
+        source_lock_sha256=source_lock.source_sha256,
+        config_sha256=source_lock.config_sha256, source_code_sha256=source_hashes,
+        kernel_layout_sha256=load_native_expert_layout().layout_sha256,
+        rope_inputs=rope, engram_inputs=engram,
+        original_receipt_sha256={'rope-generation-receipt.json': receipt_sha256,
+            'engram-hash-receipt.json': hashlib.sha256(hash_raw).hexdigest()},
+        literal_sha256={name: hashlib.sha256(value).hexdigest() for name, value in literals.items()},
+        mode='verified-existing-literal-bytes', generator_executed=False,
+        original_generator_provenance=original)
+    for root, observed in identities:
+        stage._check_files(root, observed)
+    return literals, provenance, {'literal-inputs/rope-generation-receipt.json': receipt_raw,
+        'literal-inputs/engram-hash-receipt.json': hash_raw}
