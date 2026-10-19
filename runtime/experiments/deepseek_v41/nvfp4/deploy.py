@@ -1551,7 +1551,7 @@ def _transition(state, name, **fields):
         guard.put(Path(state)/'status.json',{'state':name,'ready':name == 'ready',**fields})
 
 
-def start_generation(manifest: dict, state_dir: Path) -> dict:
+def start_generation(manifest: dict, state_dir: Path, *, on_controller_started=None) -> dict:
     """Validate before effects, install persistent controller, await real proof."""
     validation = validate_generation(manifest)
     state = guard.protect_directory(state_dir,create=True)
@@ -1571,6 +1571,11 @@ def start_generation(manifest: dict, state_dir: Path) -> dict:
         stream.write(os.urandom(32)); stream.flush(); os.fsync(stream.fileno())
     try:
         ADAPTER.spawn_controller(state)
+        if on_controller_started is not None:
+            identity = guard.get(state/'controller.json')
+            require(guard.process_identity(identity['pid']) == identity,
+                    'controller lost before notification')
+            on_controller_started(state,manifest)
         deadline = guard.boottime()+manifest['bounds']['ready_seconds']+manifest['bounds']['request_seconds']
         while guard.boottime() < deadline:
             status = generation_status(state)

@@ -231,3 +231,32 @@ def test_failed_stop_probe_is_not_a_confirmation(monkeypatch):
     monkeypatch.setattr(s.subprocess, 'run', Mock(return_value=SimpleNamespace(
         stdout='True\n', returncode=1)))
     assert s.host_stop_confirmed('a' * 64) is False
+
+
+def test_native_operator_keeps_supervisor_filename_mapping(tmp_path, monkeypatch):
+    monkeypatch.setattr(s,'BASE',tmp_path)
+    env=s.source_env('llc2-012345abcdef-operator.py')
+    root=tmp_path/'latest-012345abcdef-source'
+    assert env['PYTHONPATH'] == f'{root}/src:{root}'
+    for name in ('native-012345abcdef-operator.py','../llc2-012345abcdef-operator.py',
+                 'llc2-012345ABCDEf-operator.py','llc2-012345abcdef0-operator.py'):
+        with pytest.raises(ValueError): s.source_env(name)
+
+
+@pytest.mark.parametrize('value',[None,{}, {'operator':'x','native':None},
+    {'operator':'llc2-012345abcdef-operator.py','extra':True}])
+def test_supervisor_config_is_closed(tmp_path,monkeypatch,value):
+    monkeypatch.setattr(s,'HOME',tmp_path)
+    (tmp_path/'config.json').write_text(json.dumps(value))
+    with pytest.raises(ValueError): s.config()
+
+
+def test_standalone_legacy_supervisor_mapping_needs_no_runtime_import(tmp_path):
+    """Installed supervisor is copied away from the source package."""
+    from pathlib import Path
+    source=Path(s.__file__).read_text()
+    namespace={'__name__':'standalone_supervisor','__package__':None}
+    exec(compile(source,'standalone_supervisor','exec'),namespace)
+    namespace['BASE']=tmp_path
+    assert namespace['source_env']('llc2-012345abcdef-operator.py')['PYTHONPATH']==(
+        f'{tmp_path}/latest-012345abcdef-source/src:{tmp_path}/latest-012345abcdef-source')

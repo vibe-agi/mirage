@@ -449,3 +449,80 @@ old operator templates retain their historical behavior; the separate native
 operator must revalidate its pinned recipe on recovery. CPU completion alone
 leaves actual canonical native service and the external qualification work
 outstanding.
+
+Native recovery uses the separate config-driven generator
+`python3 -m runtime.experiments.deepseek_v41.nvfp4.ops.make_native_operator
+--config <approved-operator.json> --output <fresh-directory>`. It publishes
+`llc2-<tag>-operator.py` and its sibling `.json`; `<tag>` is the first twelve
+characters of the full runtime source revision. The script embeds the raw
+config SHA256, compiles without execution, and delegates to the public
+prepare/start/status/stop functions. It never imports or rewrites the old
+colsplit operator templates. The output directory must be new. Root installs
+the two files explicitly under the chosen base after qualification.
+
+The closed operator document has exactly `schema_version=1`,
+`kind=mirage.v41.native.operator`, `recipe`, `release`, `architecture_profile`,
+`source_revision`, `source_root`, `source_inventory`, `base`, `state_root`,
+`release_build_id`, `served_model`, `policy_sha256`, `rollback_operator`, and
+`rollback_config`. The recipe is a byte-pinned native generation draft;
+release, source inventory, and retained rollback files are descriptors with
+exactly `path`, `bytes`, and `sha256`. `source_revision` identifies the runtime
+Git revision, distinct from the target's Hugging Face model revision.
+`source_root` must equal `base/latest-<tag>-source`. Its complete actual
+inventory/tree and full revision must match rank0's admitted native local
+identity receipt and the ordered release; existing preparation/admission
+checks rank1. The architecture profile is
+`deepseek-v41-flash-1017-mxfp4-sm121a-v1`. The scheduling-only policy digest is
+`canonical_digest(scheduling, "mirage.v41.native.operator-policy.v1")`;
+resident4/active4, one-million-position capacity and the additional 8GiB host
+reserve are independently enforced by native draft/profile/runtime/health
+admission. Every start rechecks pins and uses fresh generation/connection
+nonces and separate preparation/controller directories under `state_root`.
+
+The original supervisor configuration remains `{operator: filename}`. Native
+installation explicitly selects `{operator: filename, native: {...}}`, whose
+closed native object has exactly `operator_sha256`, `operator_config_sha256`,
+`architecture_profile`, `source_revision`, `source_root`, `release_build_id`,
+`served_model`, and `policy_sha256`. The config hash transitively pins the
+complete operator document; the supervisor pins the script separately,
+avoiding a self-hash cycle. Filename, source tag, full revision, release,
+profile, alias and policy must agree before recovery mutates state.
+
+The installed supervisor is a copied standalone script. Its old one-key
+configuration needs no runtime import environment. For native installation,
+root must preserve the old unit/drop-in state and explicitly install a native
+unit drop-in with `PYTHONPATH=<source_root>/src:<source_root>` and
+`PYTHONDONTWRITEBYTECODE=1`. Native recovery rejects missing/wrong environment
+or deployment modules imported from another source tree; it never derives or
+changes `sys.path` from configuration. Generated wrappers disable bytecode
+writes before importing the runtime. No `__pycache__` may be added to the
+exact pinned export. Reverting the saved unit/drop-in and selecting the saved
+old config/operator is an explicit root rollback operation.
+
+After the existing two-host confirmed stop, native recovery additionally
+requires fresh successful, empty compute-process observations on both
+configured hosts before cooling and again before launch. Active or unknown
+GPU work resets cooling and waits; unrelated jobs are never killed. These
+are observations under the existing cooperative ownership and
+`supervisor.pause` maintenance protocol, not an atomic hardware reservation
+against arbitrary external jobs. Pause, peer readiness, cooling and durable
+restart limits remain in force. Native health checks the current admitted
+target and fixed16K/duty75/four-bank policy through deployment health
+validation; an old `status=ok` response is insufficient.
+
+The controller-start notification occurs only after durable ownership and a
+matching live controller identity. It atomically updates
+`first-model-smoke-current.json` with `{state,generation_id}` and emits the
+existing `phase=controller_started` event. Readiness still comes from the
+controller's actual health and request checks. A native `validated` state
+suppresses recovery only while its admitted matching controller/boot/owners
+remain live within its finite readiness deadline. Expiration, controller
+death or stale ownership returns to normal confirmed-stop recovery. Failed
+starts retain inspectable generation/stop evidence and the pinned rollback
+files; no automatic model/config substitution occurs.
+
+CPU/fake recovery tests do not qualify the installed service. Root's later
+exclusive gate must restart the actual admitted native generation once,
+verify target/policy/alias and reserve again, and restore and verify the
+chosen final state. This implementation performs no installation, restart,
+GPU work or automatic supervisor config selection.

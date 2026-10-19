@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -42,7 +43,32 @@ def log(event, **fields):
 
 
 def config():
-    return json.loads((HOME / 'config.json').read_text())
+    value = json.loads((HOME / 'config.json').read_text())
+    if type(value) is not dict or set(value) not in ({'operator'}, {'operator','native'}):
+        raise ValueError('supervisor config fields differ')
+    source_env(value['operator'])
+    if 'native' in value:
+        if (os.environ.get('PYTHONPATH') != source_env(value['operator'])['PYTHONPATH'] or
+                os.environ.get('PYTHONDONTWRITEBYTECODE') != '1'):
+            raise ValueError('native supervisor pinned environment differs')
+        sys.dont_write_bytecode = True
+        from runtime.experiments.deepseek_v41.nvfp4.ops import native_operator as native
+        pins = value['native']
+        if type(pins) is not dict or set(pins) != native.NATIVE_FIELDS:
+            raise ValueError('native supervisor fields differ')
+        for key in ('operator_sha256','operator_config_sha256','release_build_id','policy_sha256'):
+            if type(pins[key]) is not str or re.fullmatch('[0-9a-f]{64}',pins[key]) is None:
+                raise ValueError('native supervisor hash differs')
+        script = BASE / value['operator']
+        if native.guard.sha(native.guard.regular(script)) != pins['operator_sha256']:
+            raise ValueError('native operator script bytes differ')
+        admitted,_ = native.load(script.with_suffix('.json'),pins['operator_config_sha256'])
+        native.validate_runtime_source(admitted)
+        if any(pins[key] != admitted[key] for key in pins
+               if key not in ('operator_sha256','operator_config_sha256')) or admitted['base'] != str(BASE) or (
+                   str(operator_source_root(BASE,value['operator'])) != admitted['source_root']):
+            raise ValueError('native supervisor identity differs')
+    return value
 
 
 def put_json(path, value):
@@ -55,12 +81,15 @@ def put_json(path, value):
     temporary.replace(path)
 
 
-def source_env(operator):
-    match = re.fullmatch(r'llc2-([0-9a-f]{12})-operator\.py', operator)
+def operator_source_root(base, operator):
+    match = re.fullmatch(r'llc2-([0-9a-f]{12})-operator\.py',operator)
     if match is None:
         raise ValueError('invalid operator filename')
-    tag = match.group(1)
-    source = BASE / f'latest-{tag}-source'
+    return Path(base) / f'latest-{match.group(1)}-source'
+
+
+def source_env(operator):
+    source = operator_source_root(BASE,operator)
     return dict(os.environ, PYTHONPATH=f'{source}/src:{source}')
 
 
@@ -69,6 +98,17 @@ def healthy():
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open('http://127.0.0.1:18971/healthz', timeout=5) as response:
             health = json.load(response)
+        selected = config()
+        if 'native' in selected:
+            from runtime.experiments.deepseek_v41.nvfp4 import deploy
+            from runtime.experiments.deepseek_v41.nvfp4.ops import native_operator as native
+            admitted,_ = native.load((BASE/selected['operator']).with_suffix('.json'),
+                                     selected['native']['operator_config_sha256'])
+            current = current_state()
+            if current is None:
+                return False
+            manifest = native.current_manifest(admitted,current)
+            deploy._check_health(health,manifest)
         return health.get('status') == 'ok' and health.get('backend_failure') is None
     except Exception:
         return False
@@ -86,11 +126,65 @@ def status_of(state_dir):
     return json.loads(path.read_text()).get('state'), path.stat().st_mtime
 
 
-def worker_command(argv):
+def native_starting(current):
+    """Bounded immunity only for the matching live, admitted controller."""
+    selected = config()
+    if 'native' not in selected:
+        return False
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy
+    guard = deploy.guard
+    from runtime.experiments.deepseek_v41.nvfp4.ops import native_operator as native
+    admitted,_ = native.load((BASE/selected['operator']).with_suffix('.json'),
+                             selected['native']['operator_config_sha256'])
+    try:
+        manifest = native.current_manifest(admitted,current)
+        state = Path(current['state'])
+        intent = guard.get(state/'controller-intent.json')
+        identity = guard.get(state/'controller.json')
+        ownership = guard.get(state/'ownership.json')
+        now = guard.boottime()
+        started = intent['started_at']
+        bound = manifest['bounds']['ready_seconds'] + manifest['bounds']['request_seconds']
+        return (type(started) in (int,float) and math.isfinite(started) and
+                intent['boot_id'] == guard.boot() and 0 <= now-started < bound and
+                len(ownership['hosts']) == 2 and all(
+                    owner['controller_id'] == intent['controller_id'] and
+                    all(owner[key] == host[key] for key in
+                        ('rank','host_id','transport','python','state_root','guard_program','boot_id'))
+                    for owner,host in zip(ownership['hosts'],manifest['hosts'])) and
+                guard.process_identity(identity['pid']) == identity and not (state/'cancel.json').exists())
+    except (ValueError, OSError, KeyError, TypeError):
+        return False
+
+
+def worker_command(argv, transport=None):
+    known_hosts = transport['known_hosts'] if transport is not None else KNOWN_HOSTS
+    worker = transport['destination'] if transport is not None else WORKER
     return ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-            '-o', f'UserKnownHostsFile={KNOWN_HOSTS}', '-o', 'ConnectTimeout=5',
+            '-o', f'UserKnownHostsFile={known_hosts}', '-o', 'ConnectTimeout=5',
             '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
-            WORKER, shlex.join(argv)]
+            worker, shlex.join(argv)]
+
+
+def native_gpus_idle(operator):
+    """Fresh cooperative exclusivity observations; unrelated jobs are never killed."""
+    selected = config()
+    if selected['operator'] != operator or 'native' not in selected:
+        raise ValueError('native operator selection changed')
+    from runtime.experiments.deepseek_v41.nvfp4.ops import native_operator as native
+    _,draft = native.load((BASE/operator).with_suffix('.json'),
+                          selected['native']['operator_config_sha256'])
+    query = ['nvidia-smi','--query-compute-apps=pid','--format=csv,noheader,nounits']
+    try:
+        for host in draft['hosts']:
+            transport = host['transport']
+            argv = query if transport['kind'] == 'local' else worker_command(query,transport)
+            result = subprocess.run(argv,capture_output=True,text=True,timeout=15)
+            if result.returncode != 0 or result.stdout.strip():
+                return False
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def peers_ready():
@@ -142,6 +236,9 @@ def stop(state_dir, operator):
 
 
 def start(operator):
+    selected = config()
+    if selected['operator'] != operator:
+        raise ValueError('operator selection changed')
     result = subprocess.run(['python3', operator, 'start'], cwd=BASE, env=source_env(operator),
                             capture_output=True, text=True, timeout=900)
     started = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
@@ -205,7 +302,8 @@ class Supervisor:
         current = current_state()
         if current is not None:
             state, mtime = status_of(current['state'])
-            if state in STARTING_STATES and time.time() - (mtime or 0) < 900:
+            if ((state in STARTING_STATES and time.time() - (mtime or 0) < 900) or
+                    (state == 'validated' and native_starting(current))):
                 self.cool_since = None
                 self.report('starting', generation=current['generation_id'], controller_state=state)
                 return  # a start is in progress (ours or an operator's)
@@ -216,7 +314,8 @@ class Supervisor:
             self.cool_since = None
             self.report('waiting-for-peers')
             return
-        operator = config()['operator']
+        selected = config()
+        operator = selected['operator']
         source_env(operator)  # validate before any mutation
         if self.paused():
             return
@@ -234,6 +333,11 @@ class Supervisor:
                 self.report('stop-unconfirmed-not-restarting', generation=current['generation_id'],
                             retry_at=self.retry_at)
                 return
+
+        if 'native' in selected and not native_gpus_idle(operator):
+            self.cool_since = None
+            self.report('waiting-for-gpu-idle')
+            return
 
         generation = current['generation_id'] if current else None
         if generation != self.cool_generation:
@@ -264,9 +368,13 @@ class Supervisor:
             self.report('restart-budget-exhausted', retry_at=min(self.restarts) + 3600,
                         temperatures=observed)
             return
+        if 'native' in selected and not native_gpus_idle(operator):
+            self.cool_since = None
+            self.report('waiting-for-gpu-idle')
+            return
         if self.paused():
             return
-        if current_state() != current or config()['operator'] != operator:
+        if current_state() != current or config() != selected:
             self.cool_since = None
             self.report('recovery-state-changed')
             return
