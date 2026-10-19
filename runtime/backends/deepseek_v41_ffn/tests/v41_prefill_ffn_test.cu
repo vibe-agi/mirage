@@ -1915,8 +1915,10 @@ int main(int argc, char** argv) {
           layer_round(kernels, model, router, routed, shared, stream, gate_rows, seed, true, round % 2 ? 1024 : wave_pairs,
                       round % 2 ? 128 : 0, totals);
           const int subset_rows = explicit_sizes ? std::max(1, gate_rows / 2) : gate_rows / 2;
+          int subset_wave_pairs = round % 2 ? wave_pairs : 6 * gate_rows;
+          if (explicit_sizes) subset_wave_pairs = std::max(1024, subset_wave_pairs);
           layer_round(kernels, model, router, routed, shared, stream, subset_rows, seed + 7, false,
-                      round % 2 ? wave_pairs : 6 * gate_rows, round % 2 ? 0 : 128, totals);
+                      subset_wave_pairs, round % 2 ? 0 : 128, totals);
         }
         if (explicit_sizes)
           std::printf("native_prefill_coverage rows=%d rounds=%d ordered_arrival=1 subset=1 mismatches=%zu\n",

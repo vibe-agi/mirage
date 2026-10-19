@@ -479,3 +479,35 @@ def test_native_generation_retains_release_identity_through_host_admission(tmp_p
         return result
     fake.observe=replace_after_observation
     with pytest.raises(deploy.DeployError):deploy.validate_generation(manifest)
+
+
+def test_native_prefill_subset_wave_capacity_matches_backend_minimum():
+    """Inspect actual caller construction and evaluate its scalar CPU boundaries.
+
+    This cannot establish CUDA correctness. It prevents the exact admitted
+    sizes from passing an impossible workspace capacity before any kernel runs.
+    """
+    import re
+    source=Path('runtime/backends/deepseek_v41_ffn/tests/v41_prefill_ffn_test.cu').read_text()
+    backend=Path('runtime/backends/deepseek_v41_ffn/cuda/prefill_ffn_v41.cu').read_text()
+    minimum=int(re.search(r'max_wave_pairs < (\d+)',backend).group(1))
+    loop=source.split('for (const int gate_rows : gate_sizes)',1)[1]
+    call=re.search(r'layer_round\([^;]+subset_rows, seed \+ 7, false,\s*([^,]+), round % 2 \? 0 : 128, totals\);',loop)
+    assert call
+    expression=re.search(r'int subset_wave_pairs = ([^;]+);',loop)
+    conditional,yes,no=map(str.strip,re.split(r'[?:]',expression.group(1) if expression else call.group(1)))
+    clamp=re.search(r'if \(explicit_sizes\) subset_wave_pairs = std::max\((\d+), subset_wave_pairs\);',loop)
+    for explicit in (False,True):
+        for round_index in (0,1):
+            for size in (1,16,256,16384):
+                facts={'round':round_index,'wave_pairs':4096,'gate_rows':size}
+                raw=eval(yes if eval(conditional,{'__builtins__':{}},facts) else no,{'__builtins__':{}},facts)
+                passed=max(int(clamp.group(1)),raw) if explicit and clamp else raw
+                if explicit:
+                    assert passed >= minimum
+                    if round_index == 0 and size in (1,16): assert passed == minimum
+                else:
+                    assert passed == (4096 if round_index % 2 else 6*size)
+
+    assert expression and call.group(1).strip() == 'subset_wave_pairs'
+    assert clamp and int(clamp.group(1)) == minimum
