@@ -67,6 +67,8 @@ Native publication and receipt execution use the full pinned repository source r
 
 ## Builds, releases and portable deployment
 
+For native pair-host `identity_receipt_id`, use domain `mirage.v41.native.local-identity-receipt.v1` with the existing field shape; preserve the old NVFP4 domain and identity bytes on old profiles.
+
 Keep the existing offline source/toolchain/library/Cargo/AOT closure and no-replace build publisher. A native local profile builds the current common runtime plus native FP4 GEMV, prefill FFN, decode twins, and prefill attention gate executables. Building those binaries is CPU work; the local build command list must run only CPU tests. Retain real CUTLASS dependency facts where the common binary actually links NVFP4 code; prohibit fake CUTLASS **model-package compiler** provenance, not truthful runtime dependency records. [Build recipe](../../../runtime/experiments/deepseek_v41/nvfp4/build.py#L415), [artifact closure](../../../runtime/experiments/deepseek_v41/nvfp4/build.py#L688).
 
 Pair admission rechecks both actual local receipts/artifact bundles, native model packages, source receipt bytes, new runtime profiles, native exact document closure, and complementary ownership. Existing NVFP4 local/pair IDs are never relabeled or accepted as native builds. Preserve the release identity’s exclusion of future target/generation fields to avoid cycles. Native target `build_id` is the stage phase’s native expert build-identity digest; `release_build_id` is the native ordered-pair release digest.
