@@ -35,7 +35,9 @@ def operator_case(tmp_path, monkeypatch):
     _, source_identity = build._tree({'root':str(source),'inventory':inventory}, 'source')
     for host in m['hosts']:
         host['source_root'] = str(source)
-        host['finalization'].update(source_stage=host['stage'],mem_total_bytes=140000000000)
+        host['finalization'].update(source_stage=host['stage'],mem_total_bytes=140000000000,reuse_same_path=True,
+            source_verification=pin(tmp_path/f"source-verification{host['rank']}.json",{'source':True}),
+            package={'inventory':pin(tmp_path/f"package-inventory{host['rank']}.json",{'files':[]})})
         host['build_host'] = {'local_receipt':pin(tmp_path/f"local{host['rank']}.json",
             {'identity':{'inputs':{'source':dict(source_identity,revision=revision)}}})}
     m['kind'] = deploy.NATIVE_DRAFT
@@ -289,13 +291,15 @@ def test_native_validated_start_requires_live_matching_owner_and_finite_bound(op
     assert s.native_starting(current) is (fault=='none')
 
 
-@pytest.mark.parametrize('artifact',['recipe','release','config','source','rollback','source-new'])
+@pytest.mark.parametrize('artifact',['recipe','release','config','source','rollback','source-new','source-verification','package-inventory'])
 def test_start_rechecks_admitted_file_identities_after_preparation(operator_case,monkeypatch,artifact):
     c=operator_case; desc=pin(c.base/'operator.json',c.config)
     target={'recipe':Path(c.config['recipe']['path']),'release':Path(c.config['release']['path']),
         'config':Path(desc['path']),'source':Path(c.config['source_root'])/'entry.py',
         'rollback':Path(c.config['rollback_operator']['path']),
-        'source-new':Path(c.config['source_root'])/'new.py'}[artifact]
+        'source-new':Path(c.config['source_root'])/'new.py',
+        'source-verification':Path(c.draft['hosts'][0]['finalization']['source_verification']['path']),
+        'package-inventory':Path(c.draft['hosts'][1]['finalization']['package']['inventory']['path'])}[artifact]
     def prepare(*args):
         # Byte-identical replacement is still a different ordinary-file identity.
         if artifact=='source-new':target.write_text('pass\n')
@@ -536,3 +540,159 @@ def test_generated_script_disables_bytecode_before_import(operator_case):
     script=Path(result['operator']['path']).read_text()
     assert script.index('sys.dont_write_bytecode = True') < script.index('from runtime.')
     assert not list(Path(c.config['source_root']).rglob('__pycache__'))
+
+
+@pytest.mark.parametrize('fault',['missing','false','integer','copy','source-pin','inventory-pin'])
+def test_operator_requires_recovery_ready_same_path_evidence(operator_case,monkeypatch,fault):
+    c=operator_case;draft=copy.deepcopy(c.draft)
+    f=draft['hosts'][1]['finalization']
+    if fault=='missing':f.pop('reuse_same_path')
+    if fault=='false':f['reuse_same_path']=False
+    if fault=='integer':f['reuse_same_path']=1
+    if fault=='copy':f['source_stage']=str(c.base/'incoming')
+    if fault=='source-pin':f['source_verification']['sha256']='f'*64
+    if fault=='inventory-pin':f['package']['inventory']['sha256']='f'*64
+    bad=copy.deepcopy(c.config);bad['recipe']=pin(c.base/'unrestartable-recipe.json',draft)
+    desc=pin(c.base/'operator.json',bad)
+    prepare=Mock();monkeypatch.setattr(deploy,'prepare_generation',prepare)
+    monkeypatch.setattr(deploy,'start_generation',Mock(return_value={'ready':True}))
+    with pytest.raises(ValueError):c.op.main(Path(desc['path']),desc['sha256'],['start'])
+    prepare.assert_not_called()
+
+
+def inert_export(tmp_path):
+    root=tmp_path/'inert-export';root.mkdir()
+    for name in ('runtime','runtime/experiments','runtime/experiments/deepseek_v41','runtime/experiments/deepseek_v41/nvfp4'):
+        path=root/name;path.mkdir(exist_ok=True);(path/'__init__.py').write_text('')
+    package=root/'runtime/experiments/deepseek_v41/nvfp4'
+    (package/'helper.py').write_text('VALUE = 7\n')
+    (package/'deploy.py').write_text('''import json,sys,os
+from pathlib import Path
+sys.pycache_prefix = None
+from .helper import VALUE
+result = {'dont_write_bytecode':sys.dont_write_bytecode,'value':VALUE,
+          'bytecode_environment':os.environ.get('PYTHONDONTWRITEBYTECODE'),
+          'bytecode_flag':sys.flags.dont_write_bytecode}
+if 'controller' in sys.argv:
+    Path(sys.argv[-1],'child.json').write_text(json.dumps(result))
+else:
+    print(json.dumps(result))
+''')
+    return root
+
+
+@pytest.mark.parametrize('native',[False,True])
+def test_linux_adapter_source_actual_child_preserves_native_no_bytecode_only(tmp_path,monkeypatch,native):
+    import sys
+    source=inert_export(tmp_path);monkeypatch.chdir(tmp_path)
+    before={p.relative_to(source) for p in source.rglob('*') if p.is_file()}
+    host={'transport':{'kind':'local'},'source_root':str(source),'python':sys.executable}
+    # The local environment builder must deliberately carry the opt-in; parent
+    # flags do not grant authority to change legacy subprocess defaults.
+    result=deploy.LinuxAdapter().source(host,'observe',{},**({'native':True} if native else {}))
+    assert result=={'dont_write_bytecode':native,'value':7,
+                    'bytecode_environment':'1' if native else None,'bytecode_flag':int(native)}
+    after={p.relative_to(source) for p in source.rglob('*') if p.is_file()}
+    if native:assert after==before
+    else:assert after>before  # inert helper forced the interpreter's local cache path
+
+
+@pytest.mark.parametrize('native',[False,True])
+def test_linux_adapter_controller_actual_child_preserves_native_no_bytecode_only(tmp_path,monkeypatch,native):
+    import sys
+    source=inert_export(tmp_path);monkeypatch.chdir(tmp_path)
+    state=tmp_path/'state';state.mkdir()
+    guard.put(state/'manifest.json',{'target':{'architecture_profile':NATIVE_1017_PROFILE if native else 'old'}})
+    before={p.relative_to(source) for p in source.rglob('*') if p.is_file()}
+    monkeypatch.setattr(sys,'path',[str(source/'src'),str(source)])
+    fake_guard=SimpleNamespace(get=guard.get,put=guard.put,process_identity=lambda pid:{'pid':pid,'fake':'owned'})
+    monkeypatch.setattr(deploy,'guard',fake_guard)
+    child=deploy.LinuxAdapter().spawn_controller(state)
+    assert child.wait(timeout=10)==0
+    result=json.loads((state/'child.json').read_text())
+    assert result=={'dont_write_bytecode':native,'value':7,
+                    'bytecode_environment':'1' if native else None,'bytecode_flag':int(native)}
+    after={p.relative_to(source) for p in source.rglob('*') if p.is_file()}
+    if native:assert after==before
+    else:assert after>before
+
+
+from test_deepseek_v41_native_release import (
+    native_published, native_retained_metadata, native_plans, literal_files,
+    native_metadata, september_metadata, native_composition_pair, native_inputs_context,
+    destination_config, MEMORY,
+)
+
+
+def test_actual_prepare_reuses_finalized_native_destinations_twice_after_incoming_removal(native_published,tmp_path,monkeypatch):
+    """Real prepare/finalize/package checks; fake transport, no runtime or GPU."""
+    import shutil
+    from mirage import rule_h
+    from runtime.experiments.deepseek_v41.nvfp4 import prepare
+    from test_deepseek_v41_native_deploy import native_joined_generation
+    incoming,lock,_,common,_=native_published
+    configs=[];acceptances=[]
+    for rank in (0,1):
+        config=destination_config(native_published,tmp_path,rank)
+        monkeypatch.setattr(rule_h,'read_mem_total',lambda rank=rank:MEMORY[rank])
+        acceptance=deploy.finalize_rank(config)  # separate initial copying API
+        config.update(source_stage=config['stage'],reuse_same_path=True)
+        config['package']=dict(config['package'],root=str(Path(config['stage'])/'model'))
+        configs.append(config);acceptances.append(acceptance)
+    # Neither source-verification nor package inventory may depend on disposable
+    # incoming package trees once the finalized operator is approved.
+    shutil.rmtree(incoming)
+    assert all(Path(c['source_verification']['path']).is_file() and
+               Path(c['package']['inventory']['path']).is_file() for c in configs)
+    work=tmp_path/'joined';work.mkdir()
+    m,fake,release=native_joined_generation(work,monkeypatch,lock)
+    release['identity']['common']=common
+    release['identity']['packages']=[c['expected_package'] for c in configs]
+    release['build_id']=build.canonical_digest(release['identity'],'mirage.v41.native.ordered-pair-release.v1')
+    m['release']=pin(work/'release.json',release)
+    m['target']['release_build_id']=release['build_id']
+    m['kind']=deploy.NATIVE_DRAFT
+    for key in ('generation_sha256','generation_id','connection_id'):m.pop(key)
+    calls=[]
+    for rank,host in enumerate(m['hosts']):
+        host.update(stage=configs[rank]['stage'],finalization=configs[rank],guard_sha256='d'*64)
+    def actual_prepare(host,config,*,native):
+        assert native is True and config['reuse_same_path'] is True
+        monkeypatch.setattr(rule_h,'read_mem_total',lambda:MEMORY[host['rank']])
+        acceptance=deploy.finalize_rank(config)
+        assert acceptance.pop('reuse_same_path') is True
+        assert acceptance==acceptances[host['rank']]
+        calls.append(host['rank'])
+        return dict(acceptance=acceptance,**{k:host[k] for k in
+            ('boot_id','guard_program','guard_sha256','seccomp_policy')})
+    fake.prepare=actual_prepare
+    # Model/build host observation is a different authority tested by the native
+    # deployment suite. This regression owns the real preparation/finalization
+    # boundary and pure sealed manifest validation, never a prepare stub.
+    monkeypatch.setattr(deploy,'validate_generation',lambda manifest:deploy._shape(manifest) or {'valid':True})
+    monkeypatch.setattr(prepare,'_publish_immutable',lambda *a,**kw:pytest.fail('restart must never publish a model destination'))
+    generations=[deploy.prepare_generation(m,tmp_path/f'preparation{i}',tmp_path/f'generation{i}.json') for i in (0,1)]
+    assert calls==[0,1,0,1]
+    assert generations[0]['generation_id']!=generations[1]['generation_id']
+    assert generations[0]['connection_id']!=generations[1]['connection_id']
+    assert generations[0]['target']==generations[1]['target']
+    assert generations[0]['scheduling']==generations[1]['scheduling']
+
+
+@pytest.mark.parametrize('native',[False,True])
+def test_native_no_bytecode_opt_in_follows_generation_selection_for_all_source_operations(monkeypatch,native):
+    adapter=deploy.LinuxAdapter();calls=[]
+    monkeypatch.setattr(adapter,'source',lambda *a,**kw:calls.append((a,kw)))
+    monkeypatch.setattr(deploy,'_release',lambda manifest:{'release':'pinned'})
+    manifest={'target':{'architecture_profile':NATIVE_1017_PROFILE if native else 'old'},
+              'bounds':{'request_seconds':5}}
+    host={}
+    adapter.observe(host,manifest,{})
+    adapter.initialize(host,manifest,'controller',b'secret')
+    adapter.request(host,manifest)
+    adapter.health(host,manifest)
+    adapter.prepare(host,{},**({'native':True} if native else {}))
+    assert [a[1] for a,_ in calls]==['observe','initialize','request','health','prepare']
+    for _,kw in calls:
+        if native:assert kw['native'] is True
+        else:assert 'native' not in kw

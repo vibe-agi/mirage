@@ -330,7 +330,7 @@ def test_native_generation_joins_real_lock_target_and_fake_transport(tmp_path,mo
     for field in ('generation_sha256','generation_id','connection_id'): draft.pop(field)
     for host in draft['hosts']:
         host['finalization'].update(source_stage=host['stage'],mem_total_bytes=host['acceptance']['mem_total_bytes'])
-    fake.prepare=lambda host,config:{k:host[k] for k in ('acceptance','boot_id','guard_program','guard_sha256','seccomp_policy')}
+    fake.prepare=lambda host,config,**kwargs:{k:host[k] for k in ('acceptance','boot_id','guard_program','guard_sha256','seccomp_policy')}
     for host in draft['hosts']: host['guard_sha256']='d'*64
     sealed=deploy.prepare_generation(draft,tmp_path/'prepare-state',tmp_path/'sealed.json')
     assert sealed['kind']==NATIVE_DOMAIN and sealed['purpose']=='candidate'

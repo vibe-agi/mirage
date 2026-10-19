@@ -1136,7 +1136,7 @@ def validate_generation(manifest: dict) -> dict:
 
 class LinuxAdapter:
     """Explicit bounded SSH/local operations; never shell-interpolate inputs."""
-    def command(self, host, argv, *, payload=None, seconds=10):
+    def command(self, host, argv, *, payload=None, seconds=10, native=False):
         transport = host['transport']
         if transport['kind'] == 'ssh':
             command = ['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
@@ -1145,23 +1145,29 @@ class LinuxAdapter:
                        transport['destination'],shlex.join(argv)]
         else:
             command = argv
+        environment = {'PATH':'/usr/bin:/bin','HOME':str(Path.home()),'LANG':'C'}
+        if native: environment['PYTHONDONTWRITEBYTECODE'] = '1'
         result = subprocess.run(command,input=None if payload is None else json.dumps(payload,allow_nan=False),
                      capture_output=True,text=True,timeout=seconds,
-                     env={'PATH':'/usr/bin:/bin','HOME':str(Path.home()),'LANG':'C'})
+                     env=environment)
         require(result.returncode == 0, 'host operation failed (details withheld; inspect protected host state)')
         return json.loads(result.stdout)
 
-    def source(self, host, operation, payload, seconds=7200):
+    def source(self, host, operation, payload, seconds=7200, *, native=False):
         argv = ['env','PYTHONPATH='+host['source_root']+'/src:'+host['source_root'],
                 host['python'],'-m','runtime.experiments.deepseek_v41.nvfp4.deploy',
                 'host','--operation',operation]
-        return self.command(host,argv,payload=payload,seconds=seconds)
+        if native:
+            argv.insert(2,'PYTHONDONTWRITEBYTECODE=1')
+            argv.insert(4,'-B')
+        return self.command(host,argv,payload=payload,seconds=seconds,**({'native':True} if native else {}))
 
     def observe(self, host, manifest, release):
-        return self.source(host,'observe',{'host':host,'manifest':manifest,'release':release})
+        return self.source(host,'observe',{'host':host,'manifest':manifest,'release':release},
+                           **({'native':True} if _native_generation(manifest) else {}))
 
-    def prepare(self, host, config):
-        return self.source(host,'prepare',config)
+    def prepare(self, host, config, *, native=False):
+        return self.source(host,'prepare',config,**({'native':True} if native else {}))
 
     def guard(self, host, command, generation_id, *, payload=None, seconds=10, remaining=None):
         argv = [host['python'],host['guard_program'],command,'--state-dir',
@@ -1174,7 +1180,8 @@ class LinuxAdapter:
 
     def initialize(self, host, manifest, controller_id, secret):
         return self.source(host,'initialize',{'host':host,'manifest':manifest,
-                    'controller_id':controller_id,'lease_key':secret.hex(),'release':_release(manifest)},seconds=20)
+                    'controller_id':controller_id,'lease_key':secret.hex(),'release':_release(manifest)},seconds=20,
+                           **({'native':True} if _native_generation(manifest) else {}))
 
     def renew(self, host, manifest, controller_id, sequence, secret):
         packet = guard.lease_packet({'generation_id':manifest['generation_id'],
@@ -1194,18 +1201,25 @@ class LinuxAdapter:
 
     def request(self, host, manifest):
         return self.source(host,'request',{'host':host,'manifest':manifest},
-                           seconds=manifest['bounds']['request_seconds']+2)
+                           seconds=manifest['bounds']['request_seconds']+2,
+                           **({'native':True} if _native_generation(manifest) else {}))
 
     def health(self, host, manifest):
-        return self.source(host,'health',{'host':host,'manifest':manifest},seconds=4)
+        return self.source(host,'health',{'host':host,'manifest':manifest},seconds=4,
+                           **({'native':True} if _native_generation(manifest) else {}))
 
     def spawn_controller(self, state):
+        native = _native_generation(guard.get(state/'manifest.json'))
+        argv = [sys.executable] + (['-B'] if native else []) + [
+            '-m','runtime.experiments.deepseek_v41.nvfp4.deploy','controller','--state-dir',str(state)]
+        environment = {'PATH':'/usr/bin:/bin','HOME':str(Path.home()),'LANG':'C',
+                       'PYTHONPATH':os.pathsep.join(sys.path)}
+        if native: environment['PYTHONDONTWRITEBYTECODE'] = '1'
         log = os.open(state/'controller.log',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
         try:
-            child = subprocess.Popen([sys.executable,'-m','runtime.experiments.deepseek_v41.nvfp4.deploy','controller','--state-dir',str(state)],
+            child = subprocess.Popen(argv,
                 stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True,
-                env={'PATH':'/usr/bin:/bin','HOME':str(Path.home()),'LANG':'C',
-                     'PYTHONPATH':os.pathsep.join(sys.path)})
+                env=environment)
         finally:
             os.close(log)
         identity = guard.process_identity(child.pid)
@@ -1512,7 +1526,7 @@ def prepare_generation(draft: dict, state_dir: Path, output: Path) -> dict:
         config = dict(host['finalization'],host=host,rank=host['rank'],stage=host['stage'],
              resident_states=manifest['resident_states'],active_limit=manifest['active_limit'],
              common=release['identity']['common'],expected_package=release['identity']['packages'][host['rank']])
-        observed = ADAPTER.prepare(host,config)
+        observed = ADAPTER.prepare(host,config,**({'native':True} if native_reader is not None else {}))
         host.update(acceptance=observed['acceptance'],boot_id=observed['boot_id'],
                     guard_program=observed['guard_program'],guard_sha256=observed['guard_sha256'],
                     seccomp_policy=observed['seccomp_policy'])

@@ -61,6 +61,12 @@ def admit(config, *, _reader=None):
     deploy.require(draft.get('kind') == deploy.NATIVE_DRAFT and deploy._native_generation(draft),
                    'native recipe required')
     deploy._draft_shape(draft)
+    for host in draft['hosts']:
+        finalization = host['finalization']
+        deploy.require(finalization.get('reuse_same_path') is True and
+            finalization['source_stage'] == host['stage'], 'native operator requires finalized same-path reuse')
+        reader.path(finalization['source_verification'],retain=False)
+        reader.path(finalization['package']['inventory'],retain=False)
     deploy.require(draft['release'] == config['release'], 'native recipe release descriptor differs')
     release = deploy._release(draft,reader=reader)
     deploy.require(release.get('kind') == 'mirage.v41.native.pair-release' and

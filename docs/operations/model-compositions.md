@@ -464,8 +464,18 @@ The closed operator document has exactly `schema_version=1`,
 `kind=mirage.v41.native.operator`, `recipe`, `release`, `architecture_profile`,
 `source_revision`, `source_root`, `source_inventory`, `base`, `state_root`,
 `release_build_id`, `served_model`, `policy_sha256`, `rollback_operator`, and
-`rollback_config`. The recipe is a byte-pinned native generation draft;
-release, source inventory, and retained rollback files are descriptors with
+`rollback_config`. The recipe is a byte-pinned native generation draft for already finalized
+stages; each host must have `finalization.reuse_same_path=true` and
+`finalization.source_stage` equal to its destination `stage`. Initial copying
+and destination finalization use the separate public preparation API before
+operator publication. The operator rejects a one-shot copying recipe.
+The recipe must retain both hosts' `source_verification` and
+`package.inventory` descriptor files outside disposable incoming payload
+trees. Root installs this small metadata closure controller-readable and
+available to each owning host at the same absolute recipe paths; admission
+authenticates and retains their ordinary-file identities. A restart can then
+reuse each finalized destination after the incoming trees are removed.
+Release, source inventory, and retained rollback files are descriptors with
 exactly `path`, `bytes`, and `sha256`. `source_revision` identifies the runtime
 Git revision, distinct from the target's Hugging Face model revision.
 `source_root` must equal `base/latest-<tag>-source`. Its complete actual
@@ -495,7 +505,10 @@ unit drop-in with `PYTHONPATH=<source_root>/src:<source_root>` and
 `PYTHONDONTWRITEBYTECODE=1`. Native recovery rejects missing/wrong environment
 or deployment modules imported from another source tree; it never derives or
 changes `sys.path` from configuration. Generated wrappers disable bytecode
-writes before importing the runtime. No `__pycache__` may be added to the
+writes before importing the runtime. Authenticated native source operations
+and controller launch also carry `-B` and `PYTHONDONTWRITEBYTECODE=1` through
+their explicitly constructed child environments; legacy launch defaults are
+unchanged. No `__pycache__` may be added to the
 exact pinned export. Reverting the saved unit/drop-in and selecting the saved
 old config/operator is an explicit root rollback operation.
 
