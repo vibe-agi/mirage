@@ -79,6 +79,13 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
         std::ifstream in(profiles/(std::string(name)=="config.json" ? (native ? "deepseek_v41_flash_1017_native_config.json" : "deepseek_v41_nvfp4_config.json") : "deepseek_v41_nvfp4_quant.json")); in >> doc;
       }
       write(stage/name,doc);
+      if (native && std::string(name)=="model.safetensors.index.json") {
+        // The same index content has distinct raw and canonical hashes. Match
+        // Python's sorted, compact JSON canonicalization without rewriting it.
+        std::ofstream out(stage/name);
+        out << "{\n  \"weight_map\": {\"fixture.weight\": \"fixture.safetensors\"},\n"
+               "  \"metadata\": {\"total_size\": 1}\n}\n";
+      }
       source_files.push_back(J{{"path",name},{"bytes",fs::file_size(stage/name)},{"sha256",bytes_hash(stage/name)}});
       if (std::string(name)=="config.json") source["config_sha256"]=hash(doc);
       if (std::string(name)=="hf_quant_config.json") source["quantization_metadata_sha256"]=hash(doc);
@@ -90,6 +97,22 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
     source["audit"]=J{{"model_id",source["model_id"]},{"revision",source["revision"]},{"original_index_sha256",std::string(64,'a')},
       {"normalized_index_sha256",std::string(64,'a')},{"source_layout_sha256",std::string(64,'b')},{"declared_bytes",1},{"observed_bytes",1},
       {"inspection_inventory_sha256",std::string(64,'a')},{"shard_headers_sha256",J{{"fixture.safetensors",std::string(64,'a')}}}};
+    if (native) {
+      J index; { std::ifstream in(stage/"model.safetensors.index.json"); in >> index; }
+      source["audit"]["original_index_sha256"]=bytes_hash(stage/"model.safetensors.index.json");
+      source["audit"]["normalized_index_sha256"]=hash(index);
+      check(source["audit"]["normalized_index_sha256"]=="ebd40f690beef46269d531c7355f1c71f3a65fb4d37121c392d004e701a93971",
+        "C++ index canonical hash differs from Python sorted compact JSON");
+      check(source["audit"]["original_index_sha256"]!=source["audit"]["normalized_index_sha256"],"index fixture lost raw/canonical distinction");
+      if (review_mutation) {
+        const std::string mode=review_mutation;
+        if (mode=="--index-raw") source["audit"]["original_index_sha256"]=std::string(64,'9');
+        if (mode=="--index-normalized") source["audit"]["normalized_index_sha256"]=std::string(64,'9');
+        if (mode=="--index-correction") source["audit"]["observed_bytes"]=2;
+        if (mode=="--index-total") { source["audit"]["declared_bytes"]=2; source["audit"]["observed_bytes"]=2; }
+        if (mode=="--index-zero") { source["audit"]["declared_bytes"]=0; source["audit"]["observed_bytes"]=0; }
+      }
+    }
     J recipe{{"schema_version",1},{"kind","mirage.model-composition"},{"architecture_profile","deepseek-v41-flash-nvfp4-sm121a-v1"},
       {"served_model","custom/model"},{"base",J{{"model_id",source["model_id"]},{"revision",source["revision"]}}},{"overlay",nullptr}};
     if (native) recipe["architecture_profile"]=schema2["architecture_profile"];
@@ -343,6 +366,20 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
     }
     // All lock, manifest, receipt and native identity pins above follow the selected
     // names, so malformed names must fail semantic admission rather than stale hashes.
+    if (native && review_mutation && std::string(review_mutation).starts_with("--index-")) {
+      bool refused=false;
+      try { validate_composition_package(stage,admitted,0); }
+      catch (const std::exception& e) {
+        refused=true;
+        const std::string mode=review_mutation;
+        const std::string expected=mode=="--index-raw" ? "native original index hash differs" :
+          mode=="--index-normalized" ? "native canonical index hash differs" :
+          mode=="--index-total" ? "native index total differs" : "native source correction is forbidden";
+        check(e.what()==expected,"index tamper rejected by wrong guard");
+      }
+      check(refused,"native index tamper accepted");
+      std::cout << review_mutation << " rejection PASS\n"; return;
+    }
     bool accepted = false;
     try { validate_composition_package(stage,admitted,0); accepted = true; }
     catch (const std::exception& e) { if (name_case.valid) std::cerr << "package admission: " << e.what() << "\n"; }
@@ -622,6 +659,8 @@ int main(int argc, char** argv) {
     composition_package_cases(dir,native_json,true,1,1);
     composition_package_cases(dir,native_json,true,6473715712ULL,1);
     composition_package_cases(dir,native_json,true,6473715712ULL,6473715712ULL,nullptr,1);
+    for (const auto* mode : {"--index-raw","--index-normalized","--index-correction","--index-total","--index-zero"})
+      composition_package_cases(dir,native_json,true,6473715712ULL,6473715712ULL,mode);
     composition_package_cases(dir,schema2);
     fs::remove(path);
     bool rejected = false; try { static_cast<void>(read_target_manifest(path)); } catch (const std::exception&) { rejected = true; }

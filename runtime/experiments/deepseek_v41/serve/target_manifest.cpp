@@ -435,8 +435,19 @@ static void validate_composition_package_impl(const fs::path& stage, const Targe
     require(digest_string(audit.at(key)), "composition audit digest differs");
   const auto& headers=audit.at("shard_headers_sha256");
   require(headers.is_object() && !headers.empty(), "composition source headers missing");
-  if (native) require(audit.at("declared_bytes")==audit.at("observed_bytes") && audit.at("declared_bytes")>0 &&
-      audit.at("original_index_sha256")==audit.at("normalized_index_sha256"), "native source correction is forbidden");
+  if (native) {
+    require(audit.at("declared_bytes")==audit.at("observed_bytes") && audit.at("declared_bytes")>0,
+            "native source correction is forbidden");
+    const auto& raw_index=document_bytes(stage/"model.safetensors.index.json");
+    require(mirage::detail::sha256_hex(raw_index)==audit.at("original_index_sha256").get<std::string>(), "native original index hash differs");
+    const auto index=mirage::detail::parse_strict_json(raw_index);
+    require(index.contains("metadata") && index.at("metadata").is_object() && index.at("metadata").contains("total_size") &&
+            integer(index.at("metadata").at("total_size")) && index.at("metadata").at("total_size")==audit.at("declared_bytes"),
+            "native index total differs");
+    // Python audits hash raw source bytes and sorted compact JSON separately;
+    // native admission canonicalizes the same index without correcting values.
+    require(canonical_sha(index)==audit.at("normalized_index_sha256").get<std::string>(), "native canonical index hash differs");
+  }
   std::set<std::string> source_names{"config.json","model.safetensors.index.json"};
   if (!native) source_names.insert("hf_quant_config.json");
   for (const auto& [name,sha] : headers.items()) {
