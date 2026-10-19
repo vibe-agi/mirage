@@ -121,6 +121,30 @@ def _native_generation(manifest):
     return manifest.get('target', {}).get('architecture_profile') == NATIVE_1017_PROFILE
 
 
+# Binary defaults when these are unset: Simple, runtime connect off, 16 channels.
+# The rdma tuple is the historical two-rank closure (IB on, LL128, 2 channels).
+# It is opt-in and does not change weights, attention Q/DQ, thinking, or context.
+_NCCL_IDENTITY = ('NCCL_IB_DISABLE','NCCL_PROTO','NCCL_RUNTIME_CONNECT','NCCL_MAX_NCHANNELS')
+
+
+def _nccl_transport(env):
+    if type(env) is not dict: return None
+    ib = env.get('NCCL_IB_DISABLE')
+    proto = env.get('NCCL_PROTO', 'Simple')
+    connect = env.get('NCCL_RUNTIME_CONNECT', '0')
+    channels = env.get('NCCL_MAX_NCHANNELS', '16')
+    if ib == '1' and proto == 'Simple' and connect == '0' and channels == '16':
+        return 'socket'
+    if (ib == '0' and env.get('NCCL_PROTO') == '^LL128' and
+            env.get('NCCL_RUNTIME_CONNECT') == '0' and env.get('NCCL_MAX_NCHANNELS') == '2'):
+        return 'rdma'
+    return None
+
+
+def _declared_nccl(env):
+    return {key: env[key] for key in _NCCL_IDENTITY if key in env}
+
+
 def _native_generation_policy(manifest):
     from mirage.adapters.deepseek_v41_native_promotion import validate_native_scheduling
     from mirage.errors import MirageError
@@ -143,6 +167,8 @@ def _native_generation_policy(manifest):
         require(type(host['network_env']) is dict and host['network_env'].keys() <=
                 {'NCCL_SOCKET_IFNAME','NCCL_IB_DISABLE','NCCL_PROTO','NCCL_RUNTIME_CONNECT',
                  'NCCL_MAX_NCHANNELS','LD_LIBRARY_PATH'}, 'native runtime environment conflict')
+        require(_nccl_transport(host['network_env']) in ('socket','rdma'),
+                'native NCCL transport must be the socket default or the sealed rdma profile')
         if 'acceptance' in host:
             require(host['acceptance'].get('kind') == 'mirage.v41.native.destination-acceptance',
                     'native destination acceptance kind differs')
@@ -155,6 +181,9 @@ def _native_generation_policy(manifest):
                 config['additional_host_reserve_bytes'] == 8*1024**3,
                 'native additional reserve differs')
         require(config.get('scheduling') == manifest['scheduling'], 'native host/runtime scheduling differs')
+    require(_declared_nccl(manifest['hosts'][0]['network_env']) ==
+            _declared_nccl(manifest['hosts'][1]['network_env']),
+            'native ranks must declare the same NCCL transport')
 
 
 def _validate_native_job_intervals(jobs):
@@ -738,8 +767,10 @@ def _shape(manifest):
                 ipaddress.ip_address(host['peer_address']).version == 4, 'socket TP2 requires explicit IPv4 endpoints')
         require(host['network_env'].keys() <= {'NCCL_SOCKET_IFNAME','NCCL_IB_DISABLE','NCCL_PROTO',
                     'NCCL_RUNTIME_CONNECT','NCCL_MAX_NCHANNELS','LD_LIBRARY_PATH'}, 'undeclared runtime policy')
-        require(host['network_env'].get('NCCL_IB_DISABLE') in (('0','1') if diagnostic else ('1',)),
-                'optional RDMA must remain disabled outside diagnostic mode')
+        ib = host['network_env'].get('NCCL_IB_DISABLE')
+        native_rdma = _native_generation(manifest) and _nccl_transport(host['network_env']) == 'rdma'
+        require(ib in (('0','1') if diagnostic or native_rdma else ('1',)),
+                'optional RDMA must remain disabled outside diagnostic mode or the sealed 1017 rdma profile')
         require(host['image_id'].startswith('sha256:') and re.fullmatch('sha256:[a-f0-9]{64}',host['image_id']),
                 'immutable runtime image required')
         require(host['links'] and all(re.fullmatch('[A-Za-z0-9_.:-]+',v) for v in host['links']), 'required links missing')

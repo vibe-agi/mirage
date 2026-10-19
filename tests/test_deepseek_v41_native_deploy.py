@@ -51,6 +51,78 @@ def test_native_generation_domain_and_runtime_controls(tmp_path, monkeypatch):
     with pytest.raises(deploy.DeployError): deploy._check_health(health,m)
 
 
+def _reseal(manifest):
+    manifest.pop('generation_sha256', None)
+    manifest['generation_sha256'] = deploy.digest(manifest)
+    return manifest
+
+
+def test_native_socket_default_stays_admitted(tmp_path, monkeypatch):
+    m, _ = native_manifest(tmp_path, monkeypatch)
+    deploy._shape(m)
+    _, env, _ = deploy.runtime_commands(m, m['hosts'][0], Path('/owned'))
+    assert env['NCCL_IB_DISABLE'] == '1'
+    assert 'NCCL_PROTO' not in env
+    assert deploy._nccl_transport(m['hosts'][0]['network_env']) == 'socket'
+
+
+def test_native_sealed_rdma_profile_is_admitted_without_diagnostic(tmp_path, monkeypatch):
+    m, _ = native_manifest(tmp_path, monkeypatch)
+    rdma = {'NCCL_IB_DISABLE':'0','NCCL_PROTO':'^LL128','NCCL_RUNTIME_CONNECT':'0','NCCL_MAX_NCHANNELS':'2'}
+    for host in m['hosts']:
+        host['network_env'] = dict(rdma)
+    _reseal(m)
+    deploy._shape(m)
+    _, env, _ = deploy.runtime_commands(m, m['hosts'][1], Path('/owned'))
+    assert env['MIRAGE_V41_EXPERT_BACKEND'] == 'mxfp4'
+    assert env['NCCL_PROTO'] == '^LL128' and env['NCCL_MAX_NCHANNELS'] == '2'
+    assert env['NCCL_IB_DISABLE'] == '0' and env['NCCL_RUNTIME_CONNECT'] == '0'
+
+
+@pytest.mark.parametrize('env', [
+    {'NCCL_IB_DISABLE':'0'},
+    {'NCCL_IB_DISABLE':'0','NCCL_PROTO':'Simple','NCCL_RUNTIME_CONNECT':'0','NCCL_MAX_NCHANNELS':'16'},
+    {'NCCL_IB_DISABLE':'0','NCCL_PROTO':'^LL128','NCCL_RUNTIME_CONNECT':'0','NCCL_MAX_NCHANNELS':'16'},
+    {'NCCL_IB_DISABLE':'1','NCCL_PROTO':'^LL128','NCCL_RUNTIME_CONNECT':'0','NCCL_MAX_NCHANNELS':'2'},
+    {'NCCL_IB_DISABLE':'0','NCCL_PROTO':'^LL128','NCCL_RUNTIME_CONNECT':'1','NCCL_MAX_NCHANNELS':'2'},
+])
+def test_native_partial_rdma_is_rejected(tmp_path, monkeypatch, env):
+    m, _ = native_manifest(tmp_path, monkeypatch)
+    for host in m['hosts']:
+        host['network_env'] = dict(env)
+    _reseal(m)
+    with pytest.raises(deploy.DeployError):
+        deploy._shape(m)
+
+
+def test_native_socket_ifname_may_differ_by_rank(tmp_path, monkeypatch):
+    m, _ = native_manifest(tmp_path, monkeypatch)
+    m['hosts'][0]['network_env']['NCCL_SOCKET_IFNAME'] = 'enp1s0f0np0'
+    m['hosts'][1]['network_env']['NCCL_SOCKET_IFNAME'] = 'enp1s0f1np1'
+    _reseal(m)
+    deploy._shape(m)
+
+
+def test_native_rdma_ranks_must_match(tmp_path, monkeypatch):
+    m, _ = native_manifest(tmp_path, monkeypatch)
+    m['hosts'][0]['network_env'] = {'NCCL_IB_DISABLE':'0','NCCL_PROTO':'^LL128',
+        'NCCL_RUNTIME_CONNECT':'0','NCCL_MAX_NCHANNELS':'2'}
+    m['hosts'][1]['network_env'] = {'NCCL_IB_DISABLE':'1'}
+    _reseal(m)
+    with pytest.raises(deploy.DeployError):
+        deploy._shape(m)
+
+
+def test_non_native_candidate_still_rejects_rdma(tmp_path, monkeypatch):
+    m, _ = _generation_fixture(tmp_path, monkeypatch)
+    for host in m['hosts']:
+        host['network_env'] = {'NCCL_IB_DISABLE':'0','NCCL_PROTO':'^LL128',
+            'NCCL_RUNTIME_CONNECT':'0','NCCL_MAX_NCHANNELS':'2'}
+    _reseal(m)
+    with pytest.raises(deploy.DeployError):
+        deploy._shape(m)
+
+
 @pytest.mark.parametrize('field,value', [('quantum',True), ('duty_percent',75.0),
     ('joint_decode',False), ('prefill_overlap',1), ('paired_gathered_quant',True)])
 def test_native_policy_rejects_json_type_substitution(tmp_path,monkeypatch,field,value):
