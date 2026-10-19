@@ -28,6 +28,8 @@ from . import build, guard, prepare
 from mirage.adapters.deepseek_v41_composition_profile import NATIVE_1017_PROFILE
 
 DOMAIN = 'mirage.v41.nvfp4.generation.v1'
+NATIVE_DOMAIN = 'mirage.v41.native.generation.v1'
+NATIVE_DRAFT = 'mirage.v41.native.generation-draft'
 # /dev/shm of the private IPC namespace: each NCCL communicator keeps a ~34 MB
 # proxy pool there (NCCL_MAX_LOCAL_RANKS=72), so Docker's 64 MB default holds
 # only one (MIRAGE_V41_SHARED_SPLIT=1 adds a side communicator).
@@ -112,7 +114,69 @@ def publish_json(path, value):
     finally: os.close(fd)
 
 def digest(value):
-    return build.canonical_digest(value, DOMAIN)
+    return build.canonical_digest(value, NATIVE_DOMAIN if _native_generation(value) else DOMAIN)
+
+
+def _native_generation(manifest):
+    return manifest.get('target', {}).get('architecture_profile') == NATIVE_1017_PROFILE
+
+
+def _native_generation_policy(manifest):
+    from mirage.adapters.deepseek_v41_native_promotion import validate_native_scheduling
+    from mirage.errors import MirageError
+    try:
+        validate_native_scheduling(manifest.get('scheduling'))
+    except MirageError as exc:
+        raise DeployError(str(exc)) from exc
+    require(type(manifest.get('resident_states')) is int and manifest['resident_states'] == 4 and
+            type(manifest.get('active_limit')) is int and manifest['active_limit'] == 4,
+            'native candidate requires resident4/active4')
+    require(type(manifest['schema_version']) is int, 'native generation schema requires integer')
+    if 'physical_lanes' in manifest:
+        require(type(manifest['physical_lanes']) is int and manifest['physical_lanes'] == 1 and
+                type(manifest['positions']) is list and len(manifest['positions']) == 4 and
+                all(type(p) is int and p == 1048576 for p in manifest['positions']), 'native physical allocation differs')
+    require(manifest['target'].get('served_model') == 'deepseek-v4.1-flash', 'native alias differs')
+    require(manifest['hosts'][0].get('server_addr') == '100.64.0.9:18971', 'native canonical endpoint differs')
+    for rank,host in enumerate(manifest['hosts']):
+        require(type(host['rank']) is int and host['rank'] == rank, 'native host rank differs')
+        require(type(host['network_env']) is dict and host['network_env'].keys() <=
+                {'NCCL_SOCKET_IFNAME','NCCL_IB_DISABLE','NCCL_PROTO','NCCL_RUNTIME_CONNECT',
+                 'NCCL_MAX_NCHANNELS','LD_LIBRARY_PATH'}, 'native runtime environment conflict')
+        if 'acceptance' in host:
+            require(host['acceptance'].get('kind') == 'mirage.v41.native.destination-acceptance',
+                    'native destination acceptance kind differs')
+        config = host['finalization']
+        try:
+            validate_native_scheduling(config.get('scheduling'))
+        except MirageError as exc:
+            raise DeployError(str(exc)) from exc
+        require(type(config.get('additional_host_reserve_bytes')) is int and
+                config['additional_host_reserve_bytes'] == 8*1024**3,
+                'native additional reserve differs')
+        require(config.get('scheduling') == manifest['scheduling'], 'native host/runtime scheduling differs')
+
+
+def _validate_native_job_intervals(jobs):
+    require(type(jobs) is list and bool(jobs), 'native jobs required')
+    ids, intervals = set(), []
+    for job in jobs:
+        require(type(job) is dict and {'job_id','hosts','started_at','ended_at'} <= set(job),
+                'complete native job interval required')
+        identity, hosts = job['job_id'], job['hosts']
+        require(type(identity) is str and bool(identity) and identity not in ids,
+                'unique native job IDs required')
+        ids.add(identity)
+        require(type(hosts) is list and bool(hosts) and
+                all(type(h) is str and bool(h) for h in hosts) and len(set(hosts)) == len(hosts),
+                'distinct nonempty native job hosts required')
+        start, end = job['started_at'], job['ended_at']
+        require(all(type(v) in (int,float) and math.isfinite(v) for v in (start,end)) and start < end,
+                'finite ordered native job bounds required')
+        intervals.append((start,end))
+    intervals.sort()
+    require(all(a[1] <= b[0] for a,b in zip(intervals,intervals[1:])),
+            'native GPU jobs overlap across the two-host reservation')
 
 
 def relative(value):
@@ -457,13 +521,21 @@ def finalize_rank(config: dict) -> dict:
     return receipt
 
 
-def _release(manifest):
-    release = guard.get(verify(manifest['release']))
-    require(release.get('schema_version') == 1 and release.get('kind') == 'mirage.v41.nvfp4.pair-release',
+def _release(manifest, *, reader=None):
+    native = _native_generation(manifest)
+    if native:
+        reader = reader or _NativeEvidence()
+        release = reader.json(manifest['release'])
+    else:
+        release = guard.get(verify(manifest['release']))
+    family = 'native' if native else 'nvfp4'
+    require(release.get('schema_version') == 1 and release.get('kind') == f'mirage.v41.{family}.pair-release',
             'pair release required')
     require(release['build_id'] == build.canonical_digest(release['identity'],
-                'mirage.v41.nvfp4.ordered-pair-release.v1'), 'pair release digest differs')
+                f'mirage.v41.{family}.ordered-pair-release.v1'), 'pair release digest differs')
+    require(_native_composition(_release_composition(release)) == native, 'release/generation profile differs')
     require([r['rank'] for r in release['identity']['hosts']] == [0,1], 'release rank order differs')
+    if native: reader.check()
     return release
 
 
@@ -497,14 +569,20 @@ def runtime_commands(manifest, host, state):
     stage = Path(host['stage'])
     target = str(state/'target.json')
     policy = session_policy(manifest)
-    joint_rows = str(manifest['scheduling']['joint_decode']) if manifest.get('purpose') == 'diagnostic' else '0'
-    quantum = str(manifest['scheduling']['quantum']) if manifest.get('purpose') == 'diagnostic' else '4096'
-    duty_percent = str(manifest['scheduling']['duty_percent']) if manifest.get('purpose') == 'diagnostic' else '50'
+    native = _native_generation(manifest)
+    if native:
+        _native_generation_policy(manifest)
+        require(type(host.get('rank')) is int and host['rank'] in (0,1) and
+                host == manifest['hosts'][host['rank']], 'native runtime host differs from generation')
+    explicit = native or manifest.get('purpose') == 'diagnostic'
+    joint_rows = str(manifest['scheduling']['joint_decode']) if explicit else '0'
+    quantum = str(manifest['scheduling']['quantum']) if explicit else '4096'
+    duty_percent = str(manifest['scheduling']['duty_percent']) if explicit else '50'
     argv = [host['native'],str(stage/'activation.json'),'--serve-session','--cluster',
             host['local_address'],host['peer_address'],str(manifest['tp_port']),host['peer_key_file'],
             manifest['generation_id'],manifest['connection_id']]
     env = {'PATH':'/usr/bin:/bin','LANG':'C','MIRAGE_V41_TP_RANK':str(host['rank']),
-           'MIRAGE_V41_EXPERT_BACKEND':'nvfp4','MIRAGE_TARGET_MANIFEST':target,
+           'MIRAGE_V41_EXPERT_BACKEND':'mxfp4' if native else 'nvfp4','MIRAGE_TARGET_MANIFEST':target,
            'MIRAGE_SESSION_RESIDENT_STATES':str(manifest['resident_states']),
            'MIRAGE_SESSION_SIDE_SLOTS':str(policy['side_slots']),
            'MIRAGE_SESSION_AUX_POSITIONS':str(policy['side_positions']),
@@ -516,8 +594,9 @@ def runtime_commands(manifest, host, state):
            'MIRAGE_V41_PREFILL_OVERLAP':'1' if manifest['scheduling']['prefill_overlap'] else '0',
            'MIRAGE_V41_JOINT_ROWS':joint_rows,
            'MIRAGE_TP2_ACTIVATION_DEADLINE_S':str(manifest['bounds']['activation_seconds'])}
+    if native: env['MIRAGE_V41_NVFP4_PAIRED_GATHERED_QUANT'] = '0'
     env.update(host['network_env'])
-    frontend = {'PATH':'/usr/bin:/bin','LANG':'C','MIRAGE_FRONTEND':'deepseek-v4.1-nvfp4',
+    frontend = {'PATH':'/usr/bin:/bin','LANG':'C','MIRAGE_FRONTEND':'deepseek-v4.1' if native else 'deepseek-v4.1-nvfp4',
         'MIRAGE_TOKENIZER':host['tokenizer'],'MIRAGE_TARGET_MANIFEST':target,
         'MIRAGE_BACKEND':str(state/'attach'),'MIRAGE_CURSOR_BACKEND':'1',
         'MIRAGE_CURSOR_MAX_ACTIVE':str(manifest['active_limit']),'MIRAGE_CURSOR_QUANTUM':quantum,
@@ -539,7 +618,7 @@ def _shape(manifest):
                 'resident_states','active_limit','positions','physical_lanes','scheduling','tp_port',
                 'bounds','request','purpose','qualification','component_evidence','generation_sha256'}
     require(set(manifest) in (expected, expected | {'session_policy'}) and manifest['schema_version'] == 1 and
-            manifest['kind'] == DOMAIN, 'final generation shape differs; draft is not launchable')
+            manifest['kind'] == (NATIVE_DOMAIN if _native_generation(manifest) else DOMAIN), 'final generation shape differs; draft is not launchable')
     body = dict(manifest); actual = body.pop('generation_sha256')
     require(digest(body) == actual, 'generation immutable digest differs')
     for key in ('generation_id','connection_id'):
@@ -557,7 +636,9 @@ def _shape(manifest):
     require(manifest['purpose'] != 'promoted', 'promoted mode requires pending Task8/9 receipt integration')
     diagnostic = manifest['purpose'] == 'diagnostic'
     scheduling = manifest['scheduling']
-    if diagnostic:
+    if _native_generation(manifest):
+        _native_generation_policy(manifest)
+    elif diagnostic:
         require(type(scheduling) is dict and
                 set(prepare.SCHEDULING) <= set(scheduling) <= set(prepare.SCHEDULING) | {'contended_quantum'} and
                 scheduling['prefill_mode'] in ('fixed','adaptive') and
@@ -637,14 +718,295 @@ COMPONENT_GATES = {'fp8':('mirage_deepseek_v41_fp8_gemv_test',0),
     'nvfp4-ffn':('mirage_deepseek_v41_nvfp4_ffn_test',0)}
 
 
-def validate_component_evidence(desc, release, hosts=None):
+NATIVE_RECORD_FIELDS = ('launch','completion','guard','telemetry','stop')
+NATIVE_EXCLUSIVITY_FIELDS = {'schema_version','kind','reservation_id','controller','hosts',
+    'started_at','ended_at','prior','jobs'}
+NATIVE_JOB_FIELDS = {'job_id','hosts','started_at','ended_at','observation','records'}
+
+
+class _NativeEvidence:
+    """Hash the same byte snapshots we parse; retain every ordinary-file identity."""
+    def __init__(self):
+        self.pins = []
+        self.snapshots = {}
+
+    def path(self, pin, *, retain=True):
+        from mirage.io_reader import LocalFileIdentity
+        require(type(pin) is dict and set(pin) == {'path','bytes','sha256'} and
+                type(pin['bytes']) is int and pin['bytes'] >= 0 and type(pin['sha256']) is str and
+                re.fullmatch('[a-f0-9]{64}',pin['sha256']), 'native file pin types differ')
+        path = guard.regular(pin['path'])
+        captured, = build._native_file_pins([path])
+        digest, chunks, total = hashlib.sha256(), [], 0
+        with path.open('rb') as stream:
+            require(LocalFileIdentity.from_stat(os.fstat(stream.fileno())) == captured.file,
+                    'native evidence changed before opening')
+            while chunk := stream.read(1024*1024):
+                digest.update(chunk); total += len(chunk)
+                if retain: chunks.append(chunk)
+            require(LocalFileIdentity.from_stat(os.fstat(stream.fileno())) == captured.file,
+                    'native evidence changed while reading')
+        require(total == pin['bytes'] and digest.hexdigest() == pin['sha256'], 'native evidence bytes differ')
+        self.pins.append(captured)
+        if retain: self.snapshots[path] = b''.join(chunks)
+        guard.regular(path)
+        require(LocalFileIdentity.from_stat(path.stat()) == captured.file, 'native evidence path identity changed')
+        return path
+
+    def json(self, pin):
+        return self.load(self.path(pin))
+
+    def load(self, path):
+        return json.loads(self.snapshots[path])
+
+    def text(self, path):
+        return self.snapshots[path].decode('utf-8')
+
+    def check(self):
+        from mirage.adapters.deepseek_v41_native_overlay import _check_pins
+        try:
+            # regular() also rejects new symlink traversal at the final boundary.
+            for pin in self.pins: guard.regular(pin.path)
+            _check_pins(self.pins)
+        except (OSError,ValueError) as exc:
+            raise DeployError('native evidence ordinary-file identity changed') from exc
+
+
+def _native_bounds(start, end):
+    require(all(type(v) in (int,float) and math.isfinite(v) and v >= 0 for v in (start,end)) and start < end,
+            'finite native evidence bounds required')
+
+
+def _native_identity(value):
+    return type(value) is str and bool(value) and '\x00' not in value and '\n' not in value
+
+
+def _validate_native_exclusivity(receipt, gate_intervals):
+    require(type(receipt) is dict and set(receipt) == NATIVE_EXCLUSIVITY_FIELDS and
+            type(receipt['schema_version']) is int and receipt['schema_version'] == 1 and
+            receipt['kind'] == 'mirage.v41.native.exclusivity', 'native exclusivity shape differs')
+    require(type(receipt['reservation_id']) is str and re.fullmatch('[a-f0-9]{64}',receipt['reservation_id']) and
+            receipt['reservation_id'] != '0'*64, 'native reservation identity differs')
+    controller = receipt['controller']
+    require(type(controller) is dict and set(controller) == {'host_id','boot_id'} and
+            all(_native_identity(v) for v in controller.values()), 'native controller identity required')
+    hosts = receipt['hosts']
+    require(type(hosts) is list and len(hosts) == 2 and
+            all(type(h) is dict and set(h) == {'rank','host_id','boot_id'} and type(h['rank']) is int and
+                h['rank'] == r and _native_identity(h['host_id']) and _native_identity(h['boot_id'])
+                for r,h in enumerate(hosts)) and hosts[0]['host_id'] != hosts[1]['host_id'],
+            'native ordered host/boot identities required')
+    _native_bounds(receipt['started_at'],receipt['ended_at'])
+    prior = receipt['prior']
+    require(type(prior) is dict and set(prior) == {'ownership','stop','host_stops','observation','record_pins'}, 'native prior stop closure differs')
+    ownership, aggregate, stops = prior['ownership'], prior['stop'], prior['host_stops']
+    observation = prior['observation']
+    require(set(prior['record_pins']) == {'ownership','stop','host_stops'} and
+            set(observation) == {'schema_version','kind','reservation_id','controller','hosts','observed_at','records_sha256'} and
+            type(observation['schema_version']) is int and observation['schema_version'] == 1 and
+            observation['kind'] == 'mirage.v41.native.prior-stop-observation' and
+            observation['reservation_id'] == receipt['reservation_id'] and observation['controller'] == controller and
+            build._canonical(observation['hosts']) == build._canonical(hosts) and
+            type(observation['observed_at']) in (int,float) and math.isfinite(observation['observed_at']) and
+            receipt['started_at'] <= observation['observed_at'] <= receipt['ended_at'] and
+            observation['records_sha256'] == build.canonical_digest(prior['record_pins'],
+                'mirage.v41.native.prior-stop-records.v1'), 'native prior stop controller observation differs')
+    stopped_at = observation['observed_at']
+    generation = ownership['generation_id']
+    require(type(generation) is str and re.fullmatch('[a-f0-9]{64}',generation) and generation != '0'*64 and
+            aggregate['generation_id'] == generation and aggregate['confirmed_stopped'] is True and
+            aggregate['state'] == 'stopped' and len(ownership['hosts']) == len(aggregate['hosts']) == len(stops) == 2,
+            'native confirmed prior model stop required')
+    for host,owner,result,stop in zip(hosts,ownership['hosts'],aggregate['hosts'],stops):
+        require(all(owner[k] == host[k] and type(owner[k]) is type(host[k]) for k in host) and
+                result['ok'] is True and result['value'] == stop and stop['generation_id'] == generation and
+                type(stop['rank']) is int and stop['rank'] == host['rank'] and stop['boot_id'] == host['boot_id'] and
+                stop['confirmed_stopped'] is True and stop['errors'] == [] and
+                stop['pending_launch'] is False and stop['frontend_pending'] is False,
+                'native prior host stop/ownership/boot join differs')
+    jobs = receipt['jobs']
+    _validate_native_job_intervals(jobs)
+    declared = []
+    for job in jobs:
+        require(set(job) == NATIVE_JOB_FIELDS | {'record_pins'}, 'normalized native job shape differs')
+        require(all(h in [host['host_id'] for host in hosts] for h in job['hosts']) and
+                stopped_at <= job['started_at'] < job['ended_at'] <= receipt['ended_at'],
+                'native job outside reservation')
+        observation = job['observation']
+        require(set(observation) == {'schema_version','kind','reservation_id','job_id','controller','hosts',
+                'started_at','ended_at','records_sha256'} and type(observation['schema_version']) is int and
+                observation['schema_version'] == 1 and observation['kind'] == 'mirage.v41.native.job-observation' and
+                observation['controller'] == controller and observation['reservation_id'] == receipt['reservation_id'] and
+                all(type(observation[k]) is type(job[k]) and observation[k] == job[k]
+                    for k in ('job_id','hosts','started_at','ended_at')) and
+                observation['records_sha256'] == build.canonical_digest(job['record_pins'],'mirage.v41.native.job-records.v1'),
+                'native controller job observation differs')
+        require(type(job['records']) is list and len(job['records']) == len(job['record_pins']) == len(job['hosts']),
+                'native job host record closure differs')
+        ranks = []
+        for record,pins in zip(job['records'],job['record_pins']):
+            require(set(record) == set(pins) == {'rank',*NATIVE_RECORD_FIELDS} and
+                    type(record['rank']) is int and type(pins['rank']) is int and
+                    record['rank'] == pins['rank'] and record['rank'] in (0,1), 'native record rank differs')
+            host = hosts[record['rank']]; ranks.append(record['rank'])
+            launch,completion,screen,stop = (record[k] for k in ('launch','completion','guard','stop'))
+            require(launch['host_id'] == host['host_id'] and type(launch['rank']) is int and
+                    launch['rank'] == host['rank'] and launch['boot_id'] == host['boot_id'] and
+                    stop['boot_id'] == host['boot_id'] and stop['cid'] == launch['cid'] and
+                    type(launch['cid']) is str and re.fullmatch('[a-f0-9]{64}',launch['cid']) and
+                    ('job_id' not in launch or launch['job_id'] == job['job_id']), 'native job host/boot/CID join differs')
+            require(completion['executed'] is True and completion['container_stopped'] is True and
+                    completion['oom_killed'] is False and type(completion['container_exit_code']) is int and
+                    type(screen['exit_code']) is int and screen['exit_code'] == completion['container_exit_code'] and
+                    screen['child_stopped'] is True and screen['stop_reason'] is None and screen['timeout'] is False and
+                    stop['confirmed_stopped'] is True, 'native job closure/guard failed')
+            _native_bounds(launch['started_at'],completion['ended_at'])
+            samples = record['telemetry']
+            require(type(samples) is list and len(samples) >= 2, 'native local telemetry required')
+            previous = None
+            for sample in samples:
+                require(all(type(sample[k]) in (int,float) and math.isfinite(sample[k])
+                            for k in ('observed_at','now')) and sample['boot_id'] == host['boot_id'] and
+                        guard.qualification_stop_reason(sample,previous) is None and
+                        guard.qualification_stop_reason(sample,None) is None and
+                        (previous is None or 0 <= sample['observed_at']-previous['observed_at'] <= 5),
+                        'native local telemetry/boot/reserve failed')
+                previous = sample
+            require(samples[0]['observed_at'] <= launch['started_at'] < completion['ended_at'] <= samples[-1]['now'],
+                    'native local telemetry coverage differs')
+        require(ranks == sorted(set(ranks)) and [hosts[r]['host_id'] for r in ranks] == job['hosts'],
+                'native job ordered hosts differ')
+        declared.append({k:job[k] for k in ('job_id','hosts','started_at','ended_at')})
+    require(type(gate_intervals) is list and declared == gate_intervals,
+            'native declared job list differs from authenticated gate intervals')
+
+
+def validate_native_exclusivity(receipt: dict, gate_intervals: list[dict]) -> None:
+    """Pure validation of decoded, already byte-authenticated root evidence.
+
+    The normalized shape retains serialized descriptor records as record_pins;
+    prior/observations/records contain decoded bodies, telemetry a sample list.
+    Controller times establish global order; host-local times only prove coverage.
+    """
+    try:
+        _validate_native_exclusivity(receipt,gate_intervals)
+    except (KeyError,TypeError,ValueError,IndexError) as exc:
+        if isinstance(exc,DeployError): raise
+        raise DeployError('malformed native exclusivity evidence') from exc
+
+
+def _native_component_exclusivity(evidence, hosts, reader):
+    try:
+        receipt = reader.json(evidence['exclusivity'])
+        require(set(receipt) == NATIVE_EXCLUSIVITY_FIELDS, 'native exclusivity shape differs')
+        require(set(receipt['prior']) == {'ownership','stop','host_stops','observation'}, 'native prior evidence shape differs')
+        original_jobs = copy.deepcopy(receipt['jobs'])
+        prior_pins = {k:copy.deepcopy(receipt['prior'][k]) for k in ('ownership','stop','host_stops')}
+        receipt['prior'] = {'record_pins':prior_pins,'observation':reader.json(receipt['prior']['observation']),
+            'ownership':reader.json(receipt['prior']['ownership']),
+            'stop':reader.json(receipt['prior']['stop']),
+            'host_stops':[reader.json(pin) for pin in receipt['prior']['host_stops']]}
+        intervals = []
+        gates = {(row['rank'],gate['job_id']):gate for row in evidence['hosts'] for gate in row['gates'].values()}
+        require(len(gates) == len(original_jobs) == 14, 'native component requires fourteen unique jobs')
+        for job in receipt['jobs']:
+            require(set(job) == NATIVE_JOB_FIELDS and len(job['records']) == len(job['hosts']) == 1,
+                    'native component one-host job closure differs')
+            job['record_pins'] = copy.deepcopy(job['records'])
+            job['observation'] = reader.json(job['observation'])
+            decoded = []
+            for pins in job['record_pins']:
+                require(set(pins) == {'rank',*NATIVE_RECORD_FIELDS}, 'native job record pin shape differs')
+                gate = gates.pop((pins['rank'],job['job_id']))
+                require(all(gate[k] == pins[k] for k in NATIVE_RECORD_FIELDS), 'native gate/job raw descriptors differ')
+                record = {'rank':pins['rank']}
+                for key in NATIVE_RECORD_FIELDS:
+                    path = reader.path(pins[key])
+                    record[key] = ([json.loads(line) for line in reader.text(path).splitlines() if line.strip()]
+                                   if key == 'telemetry' else reader.load(path))
+                decoded.append(record)
+            job['records'] = decoded
+            intervals.append({k:job['observation'][k] for k in ('job_id','hosts','started_at','ended_at')})
+        require(not gates, 'native component job omitted')
+        if hosts is not None:
+            require(receipt['hosts'] == [{k:h[k] for k in ('rank','host_id','boot_id')} for h in hosts],
+                    'native current runtime host boots differ')
+        else:
+            require([(h['rank'],h['host_id']) for h in receipt['hosts']] ==
+                    [(h['rank'],h['host_id']) for h in evidence['hosts']], 'native component host identities differ')
+        validate_native_exclusivity(receipt,intervals)
+    except (KeyError,TypeError,ValueError,IndexError) as exc:
+        if isinstance(exc,DeployError): raise
+        raise DeployError('malformed native component exclusivity') from exc
+
+
+NATIVE_COMPONENT_GATES = {
+    'fp8': ('mirage_deepseek_v41_fp8_gemv_test', 0),
+    'engram-positive': ('mirage_deepseek_v41_engram_hash_driver_test', 0),
+    'engram-negative': ('mirage_deepseek_v41_engram_hash_driver_test', 2),
+    'native-fp4': ('mirage_deepseek_v41_fp4_gemv_test', 0),
+    'native-prefill-ffn': ('mirage_deepseek_v41_prefill_ffn_test', 0),
+    'attention-1017-quant': ('mirage_deepseek_v41_decode_twins_test', 0),
+    'attention-1017-wo': ('mirage_deepseek_v41_prefill_attention_test', 0),
+}
+
+
+def _validate_native_numerical(name, argv, stdout, assigned):
+    arguments = {
+        'native-fp4': ['--rounds=1'],
+        'native-prefill-ffn': ['--rounds=1','--sizes=1,16,256,16384','--wave-pairs=4096'],
+        'attention-1017-quant': [], 'attention-1017-wo': ['--components'],
+    }
+    require(argv[1:] == arguments[name], 'native gate exact command differs')
+    if name == 'native-fp4':
+        require('V4.1 fp4_gemv_m1 bit-exact gate passed' in stdout and
+                'admitted cubins: SHA-256 pins verified (built-in)' in stdout,
+                'native FP4 actual bit-exact/AOT execution missing')
+        twin = next((a for a in assigned['aot']['cubins'] if a['path'].endswith('/fp4_gemv.cubin')), None)
+        require(twin is not None and 'twin cubin SHA-256 '+twin['sha256'] in stdout,
+                'native FP4 executed twin pin differs')
+        counts = re.findall(r'owner-subset cases by route count 0\.\.6:((?: \d+){7}) \(x2 owners, capacity 1 and 16\)', stdout)
+        require(counts and all(all(int(n) > 0 for n in row.split()) for row in counts),
+                'native FP4 owner coverage missing')
+        negative = re.findall(r'negative control \(one activation scale \+1 ulp for the twin\): mismatched=(\d+) \(must be > 0\)', stdout)
+        tallies = re.findall(r'cases=(\d+) failed_cases=(\d+) values=(\d+) mismatched=(\d+)', stdout)
+        require(negative and all(int(n) > 0 for n in negative) and tallies and
+                all(int(c) > 0 and int(v) > 0 and f == m == '0' for c,f,v,m in tallies),
+                'native FP4 numerical/negative control failed')
+    elif name == 'native-prefill-ffn':
+        coverage = re.findall(r'^native_prefill_coverage rows=(\d+) rounds=1 ordered_arrival=1 subset=1 mismatches=0$', stdout, re.M)
+        require(coverage == ['1','16','256','16384'] and
+                re.search(r'^GATE 1 round\(s\),', stdout, re.M) and
+                re.search(r'TOTAL\s+values\s+[1-9]\d*\s+mismatches 0', stdout) and
+                stdout.rstrip().endswith('PASS'), 'native prefill actual size/arrival/subset coverage missing')
+    elif name == 'attention-1017-quant':
+        require('attention profiles (N512 oracle, complete BF16 bytes + scratch guards): bit-identical' in stdout and
+                re.search(r'decode twins: [1-9]\d* cases, 0 failing', stdout),
+                'native 1017 quantization coverage missing')
+    else:
+        for rows in (1,2,4,8,16,33):
+            for alias in (0,1):
+                for check in ('attended','grouped WO-A','reused o_fp8','WO-B','attended tail',
+                              'invalid WO profile','invalid WO leaves attended'):
+                    label = f'PASS wo profile=1 rows={rows} alias_partial={alias} {check}: 0 / '
+                    require(label in stdout, 'native 1017 WO byte/profile coverage missing')
+        require(re.search(r'v41_prefill_attention_test: [1-9]\d* passed, 0 failed', stdout),
+                'native 1017 WO final zero failures missing')
+
+
+def validate_component_evidence(desc, release, hosts=None, _reader=None):
     """Narrow new wrapper around actual byte-pinned gate/guard/stop evidence.
 
     This is component correctness only, never a Task8/9 promotion grant.
     """
-    evidence = guard.get(verify(desc))
-    require(set(evidence) == {'schema_version','kind','hosts'} and evidence['schema_version'] == 1 and
-            evidence['kind'] == 'mirage.v41.nvfp4.component-admission' and len(evidence['hosts']) == 2,
+    native = release.get('kind') == 'mirage.v41.native.pair-release'
+    reader = (_reader or _NativeEvidence()) if native else None
+    evidence = reader.json(desc) if native else guard.get(verify(desc))
+    gates = NATIVE_COMPONENT_GATES if native else COMPONENT_GATES
+    if native:
+        require(type(evidence['schema_version']) is int, 'native component schema requires integer')
+    require(set(evidence) == ({'schema_version','kind','hosts','exclusivity'} if native else {'schema_version','kind','hosts'}) and evidence['schema_version'] == 1 and
+            evidence['kind'] == ('mirage.v41.native.component-admission' if native else 'mirage.v41.nvfp4.component-admission') and len(evidence['hosts']) == 2,
             'new exact component evidence required')
     from .literals import FIXTURES
     fixture_hashes = {p.name:guard.sha(p) for p in (FIXTURES/'deepseek_v41_engram_hash').iterdir()
@@ -658,16 +1020,17 @@ def validate_component_evidence(desc, release, hosts=None):
             require(row.get(key) == assigned[key], 'component host/build join differs')
         require(row.get('artifact_bundle_id') == assigned['artifact_bundle']['bundle_id'] and
                 row.get('aot_artifact_set_id') == assigned['aot']['artifact_set_id'], 'component artifact/AOT set differs')
-        require(set(row['gates']) == set(COMPONENT_GATES), 'complete five-gate inventory required')
-        for name,(binary,exit_code) in COMPONENT_GATES.items():
+        require(set(row['gates']) == set(gates), 'complete component gate inventory required')
+        for name,(binary,exit_code) in gates.items():
             gate = row['gates'][name]
-            require(set(gate) == {'executable','launch','completion','guard','telemetry','stop','stdout','stderr','summary'},
+            require(set(gate) == ({'executable','launch','completion','guard','telemetry','stop','stdout','stderr','summary','job_id'} if native else {'executable','launch','completion','guard','telemetry','stop','stdout','stderr','summary'}),
                     'component raw evidence closure differs')
-            paths = {key:verify(pin) for key,pin in gate.items() if pin is not None}
+            paths = {key:(reader.path(pin,retain=key != 'executable') if native else verify(pin))
+                     for key,pin in gate.items() if pin is not None and key != 'job_id'}
             artifact = next(item for item in assigned['artifacts'] if item['name'] == binary)
             require(gate['executable']['sha256'] == artifact['sha256'] and
                     gate['executable']['bytes'] == artifact['bytes'], 'component executable differs')
-            launch,completion,screen,stop = (guard.get(paths[k]) for k in ('launch','completion','guard','stop'))
+            launch,completion,screen,stop = ((reader.load(paths[k]) if native else guard.get(paths[k])) for k in ('launch','completion','guard','stop'))
             require(all(launch.get(k) == row[k] for k in ('rank','host_id','local_build_id','artifact_bundle_id','aot_artifact_set_id')),
                     'component launch identity differs')
             require(launch.get('executable_sha256') == artifact['sha256'] and
@@ -680,7 +1043,8 @@ def validate_component_evidence(desc, release, hosts=None):
                     screen.get('stop_reason') is None and screen.get('timeout') is False and
                     stop.get('confirmed_stopped') is True and stop.get('cid') == launch['cid'],
                     'component execution/guard/closure failed')
-            samples = [json.loads(line) for line in paths['telemetry'].read_text().splitlines() if line.strip()]
+            samples = [json.loads(line) for line in
+                       (reader.text(paths['telemetry']) if native else paths['telemetry'].read_text()).splitlines() if line.strip()]
             require(len(samples) >= 2, 'component telemetry before/after required')
             previous = None
             for sample in samples:
@@ -692,7 +1056,17 @@ def validate_component_evidence(desc, release, hosts=None):
                 previous = sample
             require(samples[0]['observed_at'] <= launch['started_at'] <= completion['ended_at'] <= samples[-1]['now'],
                     'component telemetry does not cover execution')
-            stdout = paths['stdout'].read_text()
+            stdout = reader.text(paths['stdout']) if native else paths['stdout'].read_text()
+            if native and name == 'fp8':
+                flags = launch['argv'][1:]
+                require(len(flags) == 3 and '--repeats=1' in flags and '--plugin-cases=3' in flags and
+                        sum(flag.startswith('--cubins=/') for flag in flags) == 1, 'native FP8 fixed arguments differ')
+            if native and name.startswith('engram'):
+                flags = launch['argv'][1:]
+                require(len(flags) == (3 if name == 'engram-negative' else 2) and
+                        sum(flag.startswith('--fixture=/') for flag in flags) == 1 and
+                        '--summary='+str(paths['summary']) in flags and
+                        ('--negative' in flags) == (name == 'engram-negative'), 'native original Engram fixed arguments differ')
             if name == 'fp8':
                 cases = re.findall(r'cases=12 failed=0 values=(\d+) mismatched=0 guard_violations=0',stdout)
                 require(len(cases) == 8 and sum(map(int,cases)) == 700416 and
@@ -702,33 +1076,43 @@ def validate_component_evidence(desc, release, hosts=None):
                         'FP8 actual numerical/guard coverage differs')
             elif name.startswith('engram'):
                 require(gate['summary'] is not None, 'Engram actual summary required')
-                summary = guard.get(paths['summary'])
+                summary = reader.load(paths['summary']) if native else guard.get(paths['summary'])
                 expected = {'schema':'mirage.v41.engram-hash-driver-test.v1','cases':2,
                     'module_load_count':1,'function_load_count':2,'executed_kernel_count':4,
                     'update_cache_launches':2,'hash_ngrams_launches':2,'hash_values_checked':528,
                     'cache_values_checked':64,'guard_checks':8,'guard_violations':0,'cache_mismatches':0,
                     'hash_mismatches':1 if name == 'engram-negative' else 0,
                     'negative_reference':name == 'engram-negative','skipped':False}
-                require(all(summary.get(k) == value for k,value in expected.items()) and
+                require(all(summary.get(k) == value and (not native or type(summary.get(k)) is type(value))
+                            for k,value in expected.items()) and
                         summary.get('fixture_sha256') == fixture_hashes and
                         ('--negative' in launch['argv']) == (name == 'engram-negative'),
                         'Engram execution/negative/original fixture differs')
                 cubin = next(item for item in assigned['aot']['cubins'] if item['path'].endswith('/engram_hash.cubin'))
                 require(summary.get('cubin_sha256') == cubin['sha256'], 'executed Engram cubin differs')
+            elif native:
+                _validate_native_numerical(name,launch['argv'],stdout,assigned)
             else:
                 require(stdout.strip() == binary+': PASS' and len(launch['argv']) == 1,
                         'native descriptor/FFN actual PASS execution missing')
+    if native:
+        _native_component_exclusivity(evidence,hosts,reader)
+        reader.check()
     return evidence
 
 def validate_generation(manifest: dict) -> dict:
     _shape(manifest)
-    release = _release(manifest)
+    native_reader = _NativeEvidence() if _native_generation(manifest) else None
+    release = _release(manifest,reader=native_reader)
     _target(manifest,release)
     if manifest['purpose'] == 'diagnostic':
         require(manifest['component_evidence'] is None and manifest['qualification'] is None,
                 'diagnostic mode must remain unqualified without component evidence')
     else:
-        validate_component_evidence(manifest['component_evidence'],release,manifest['hosts'])
+        if native_reader is not None:
+            validate_component_evidence(manifest['component_evidence'],release,manifest['hosts'],native_reader)
+        else:
+            validate_component_evidence(manifest['component_evidence'],release,manifest['hosts'])
     plans = []
     observations = []
     for host, assigned, package in zip(manifest['hosts'],release['identity']['hosts'],release['identity']['packages']):
@@ -745,6 +1129,7 @@ def validate_generation(manifest: dict) -> dict:
         raise DeployError('promoted mode requires pending Task8/9 receipt integration')
     else:
         require(manifest['qualification'] is None, 'candidate cannot inherit promotion')
+    if native_reader is not None: native_reader.check()
     return {'valid':True,'generation_sha256':manifest['generation_sha256'],
             'release_build_id':release['build_id'],'observations':observations}
 
@@ -933,7 +1318,7 @@ def _observe_local(payload):
     require(not (Path(host['state_root'])/manifest['generation_id']).exists(),
             'generation attempt already used; prepare a new generation')
     assigned = release['identity']['hosts'][host['rank']]
-    local, _ = build._pair_host(host['build_host'])
+    local, _ = build._pair_host(host['build_host'], **({'profile_id':NATIVE_1017_PROFILE} if _native_generation(manifest) else {}))
     require(local == assigned, 'assigned release bytes differ')
     require(host['artifact_root'] == host['build_host']['artifact_bundle']['root'],
             'runtime artifact root differs from verified bundle')
@@ -1088,11 +1473,12 @@ def _http_local(payload, request=False):
 
 
 def _draft_shape(draft):
-    require(draft.get('schema_version') == 1 and draft.get('kind') == 'mirage.v41.nvfp4.generation-draft',
+    require(draft.get('schema_version') == 1 and draft.get('kind') == (NATIVE_DRAFT if _native_generation(draft) else 'mirage.v41.nvfp4.generation-draft'),
             'draft schema/kind differs')
     require(isinstance(draft.get('hosts'),list) and len(draft['hosts']) == 2 and
             [h.get('rank') for h in draft['hosts']] == [0,1] and
             draft['hosts'][0]['host_id'] != draft['hosts'][1]['host_id'], 'draft host/rank mapping differs')
+    if _native_generation(draft): _native_generation_policy(draft)
     n,active = draft.get('resident_states'),draft.get('active_limit')
     require(type(n) is int and 1 <= n <= 8 and type(active) is int and 1 <= active <= n,
             'draft allocation range differs')
@@ -1114,11 +1500,12 @@ def prepare_generation(draft: dict, state_dir: Path, output: Path) -> dict:
     _draft_shape(draft)
     require(not Path(output).exists(), 'generation output already exists')
     manifest = copy.deepcopy(draft)
-    manifest['kind'] = DOMAIN
+    manifest['kind'] = NATIVE_DOMAIN if _native_generation(manifest) else DOMAIN
     manifest['generation_id'] = os.urandom(32).hex()
     manifest['connection_id'] = os.urandom(32).hex()
     manifest.pop('generation_sha256',None)
-    release = _release(manifest)
+    native_reader = _NativeEvidence() if _native_generation(manifest) else None
+    release = _release(manifest,reader=native_reader)
     guard.protect_directory(state_dir,create=True)
     guard.put(Path(state_dir)/'preparation-intent.json',{'generation_id':manifest['generation_id']})
     for host in manifest['hosts']:
@@ -1130,11 +1517,16 @@ def prepare_generation(draft: dict, state_dir: Path, output: Path) -> dict:
                     guard_program=observed['guard_program'],guard_sha256=observed['guard_sha256'],
                     seccomp_policy=observed['seccomp_policy'])
     base = dict(manifest['target'])
+    if _native_generation(manifest):
+        for key in ('release_build_id','architecture_profile','composition_sha256','source_layout_sha256'):
+            base.pop(key,None)
+        base['schema_version'] = 1
     base.update(package_sha256=[h['acceptance']['documents']['model/model.index.json']['sha256'] for h in manifest['hosts']],
                 activation_sha256=[h['acceptance']['documents']['activation.json']['sha256'] for h in manifest['hosts']])
     manifest['target'] = build.derive_target(base,release['build_id'],composition=_release_composition(release))
     manifest['generation_sha256'] = digest(manifest)
     validate_generation(manifest)
+    if native_reader is not None: native_reader.check()
     publish_json(Path(output),manifest)
     guard.put(Path(state_dir)/'preparation-completion.json',{'generation_sha256':manifest['generation_sha256']})
     return manifest
@@ -1240,8 +1632,12 @@ def _check_health(health, manifest):
     require(health.get('status') == 'ok' and health.get('provenance') == manifest['target'] and
             health.get('model') == manifest['target']['served_model'], 'health provenance differs')
     resident = health.get('resident') or {}
+    if _native_generation(manifest):
+        require(all(type(resident.get(k)) is int for k in
+                    ('slot_count','active_limit','capacity','quantum','prefill_duty_percent')),
+                'native health allocation/scheduling types differ')
     diagnostic = manifest.get('purpose') == 'diagnostic'
-    quantum = manifest['scheduling']['quantum'] if diagnostic else 4096
+    quantum = manifest['scheduling']['quantum'] if diagnostic or _native_generation(manifest) else 4096
     require(resident.get('slot_count') == manifest['resident_states'] and
             resident.get('active_limit') == manifest['active_limit'] and
             resident.get('capacity') == 1_048_576 and resident.get('quantum') == quantum and
@@ -1384,7 +1780,8 @@ def main():
             acceptance = finalize_rank(payload)
             acceptance.pop('reuse_same_path',None)
             owner = _install_guard(host)
-            local, _ = build._pair_host(host['build_host'])
+            native = acceptance.get('kind') == 'mirage.v41.native.destination-acceptance'
+            local, _ = build._pair_host(host['build_host'], **({'profile_id':NATIVE_1017_PROFILE} if native else {}))
             _frontend_runtime(host,local,install=True)
             policy = _seccomp_policy(host,install=True)
             result = {'acceptance':acceptance,'boot_id':guard.boot(),'guard_program':owner,'guard_sha256':guard.sha(owner),'seccomp_policy':policy}

@@ -473,12 +473,14 @@ def cleanup(state, reason, *, remaining_seconds=None):
         return report
 
 
-def io_uring_probe():
+def io_uring_probe(*, native=False):
     """Bounded prerequisite in the actual container, before native/model exec.
 
     No mapped ring, submission, model file, GPU call or persistent allocation.
     Linux AArch64 syscall ABI; the only registered file is /dev/null.
     """
+    if type(native) is not bool:
+        raise GuardError('io_uring prerequisite profile selection requires boolean')
     import ctypes
     import platform
     if sys.platform != 'linux' or platform.machine() != 'aarch64':
@@ -507,7 +509,7 @@ def io_uring_probe():
         unregistered = invoke(427,ctypes.c_int(ring),ctypes.c_uint(3),ctypes.c_void_p(),ctypes.c_uint(0))
         if any(value != 0 for value in (registered,entered,unregistered)):
             raise GuardError('io_uring prerequisite unexpected result')
-        return {'schema_version':1,'kind':'mirage.v41.nvfp4.io-uring-prerequisite',
+        return {'schema_version':1,'kind':'mirage.v41.native.io-uring-prerequisite' if native else 'mirage.v41.nvfp4.io-uring-prerequisite',
                 'setup':0,'register':registered,'enter':entered,'unregister':unregistered,'entries':2}
     finally:
         if harmless is not None: os.close(harmless)
@@ -526,7 +528,10 @@ def entry(state):
         if path.stat().st_size != item['bytes'] or sha(path) != item['sha256']:
             raise GuardError('entry artifact differs')
     authority(state)
-    io_uring_probe()
+    if intent['native_env'].get('MIRAGE_V41_EXPERT_BACKEND') == 'mxfp4':
+        io_uring_probe(native=True)
+    else:
+        io_uring_probe()
     authority(state)
     os.execve(intent['native_argv'][0], intent['native_argv'], intent['native_env'])
 

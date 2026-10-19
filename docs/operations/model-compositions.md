@@ -315,3 +315,137 @@ package/receipt verification and a fresh generation with private KV state.
 These controller CPU workflows do not establish GPU numerical quality,
 throughput, long-context fill or deployment readiness; the real component and
 driver gates in the linked guide still apply.
+
+## Native candidate binding and admission
+
+After materializing or explicitly mounting the expert and Engram payloads in
+both source-only stages, bind each rank with its independently observed
+MemTotal. The neutral facade delegates to the existing native producers:
+
+```sh
+python3 -m runtime.experiments.deepseek_v41.composition_promote bind \
+  --stage /path/to/base/rank0 --lock /path/to/native-lock.json --rank 0 \
+  --mem-total "$rank0_mem_total_bytes" --reserve 8589934592 --states 4 \
+  --scheduling /path/to/native-scheduling.json
+python3 -m runtime.experiments.deepseek_v41.composition_promote bind \
+  --stage /path/to/base/rank1 --lock /path/to/native-lock.json --rank 1 \
+  --mem-total "$rank1_mem_total_bytes" --reserve 8589934592 --states 4 \
+  --scheduling /path/to/native-scheduling.json
+python3 -m runtime.experiments.deepseek_v41.composition_promote publish \
+  --stage /path/to/base --lock /path/to/native-lock.json \
+  --rank0-mem-total "$rank0_mem_total_bytes" --rank1-mem-total "$rank1_mem_total_bytes" \
+  --reserve 8589934592 --states 4 --scheduling /path/to/native-scheduling.json \
+  --output /path/to/new-publication
+python3 -m runtime.experiments.deepseek_v41.composition_promote verify-publication \
+  --stage /path/to/new-publication --lock /path/to/native-lock.json
+python3 -m runtime.experiments.deepseek_v41.composition_promote build \
+  --config /path/to/native-local-or-pair-config.json --output /path/to/new-build
+```
+
+For the paired patch, supply the selected patched lock and `--patch` to
+`publish`; the bound base remains reusable. The explicit scheduling document
+for the first candidate is:
+
+```json
+{"joint_decode":0,"speculation":false,"lookahead":false,"prefill_overlap":true,"prefill_mode":"fixed","quantum":16384,"duty_percent":75,"paired_gathered_quant":false}
+```
+
+The pure policy helper also validates an explicitly supplied `prefill_overlap=false`;
+missing or nonboolean overlap is rejected. Each rank retains four full 1M
+histories, active4, and 8GiB additional reserve. New local schema2 and pair
+schema3 configs require architecture profile
+`deepseek-v41-flash-1017-mxfp4-sm121a-v1`. Build receipts admit CPU checks and
+candidate artifacts; they do not establish numerical or model qualification.
+Portable destination finalization independently binds the current payloads
+and memory, then native release/target admission pins the destination package
+and activation file bytes. The existing `nvfp4.deploy` destination,
+prepare/validate/start/stop/status/controller interfaces dispatch by the
+explicit native profile. A native draft uses
+`mirage.v41.native.generation-draft`; sealing uses kind and digest domain
+`mirage.v41.native.generation.v1`. Its target is the native schema3 target;
+sealing updates destination file hashes and derives the final target through
+the same release authority.
+
+The native runtime uses backend `mxfp4`, frontend `deepseek-v4.1`, a required
+authenticated target, fixed quantum16384/duty75, joint0/speculation0/lookahead0,
+and paired gathered quantization0. Health must join the same target, served
+alias `deepseek-v4.1-flash`, allocation and scheduling. The configured canonical
+endpoint remains `http://100.64.0.9:18971/v1`. Candidate and diagnostic purposes
+remain explicit; `purpose=promoted` is rejected.
+
+Root owns an exclusive reservation covering both hosts. Before any numerical
+gate, retain the actual old generation ownership, aggregate confirmed stop,
+and both host stop records. Run the seven gates on each rank as fourteen
+sequential one-host jobs: `fp8`, `engram-positive`, `engram-negative`,
+`native-fp4`, `native-prefill-ffn`, `attention-1017-quant`, and
+`attention-1017-wo`. The native component evidence kind is
+`mirage.v41.native.component-admission`; its exact fields are
+`schema_version`, `kind`, `hosts`, `exclusivity`. Each gate retains the existing
+raw executable/launch/completion/guard/telemetry/stop/stdout/stderr/summary
+descriptors and adds `job_id`. SHA256 and byte length authenticate the exact byte snapshots parsed. All
+ordinary-file identities are retained and rechecked at final acceptance;
+executables are streamed for hashing without retaining their complete bytes. Executables and AOT sets must match the assigned native
+release. Numerical admission requires actual coverage and the intended
+negative controls, with finite telemetry bounds, no OOM, no reserve stop,
+and confirmed closure.
+
+The serialized exclusivity receipt has exactly:
+
+```text
+schema_version=1, kind=mirage.v41.native.exclusivity,
+reservation_id, controller={host_id,boot_id},
+hosts=[{rank,host_id,boot_id},{rank,host_id,boot_id}],
+started_at, ended_at,
+prior={ownership:<descriptor>,stop:<descriptor>,host_stops:[<descriptor>,<descriptor>],
+       observation:<descriptor>},
+jobs=[{job_id,hosts,started_at,ended_at,observation:<descriptor>,
+       records:[{rank,launch:<descriptor>,completion:<descriptor>,guard:<descriptor>,
+                 telemetry:<descriptor>,stop:<descriptor>}]}]
+```
+
+Each descriptor has exactly `path`, `bytes`, and `sha256`. An observation has
+exactly `schema_version=1`, `kind=mirage.v41.native.job-observation`,
+`reservation_id`, `job_id`, `controller`, `hosts`, `started_at`, `ended_at`,
+and `records_sha256`. The latter is `canonical_digest(records,
+"mirage.v41.native.job-records.v1")`. All global times belong to the one
+pinned controller's monotonic clock. Capture a job's start before requesting
+launch, and its end only after confirmed closure on every listed host.
+Host-local launch/completion/telemetry clocks prove local coverage; their
+values are never compared between hosts. The receipt joins the actual old
+generation and observed boots, with successful stop transport, empty errors,
+and no pending launch or frontend. An `exclusive=true` claim is insufficient.
+Component jobs and gate descriptors must match exactly, with no omitted or
+extra jobs and no intersecting intervals anywhere in the reservation.
+
+The IO-free `validate_native_exclusivity(receipt, gate_intervals)` accepts the
+normalized form: resolve prior descriptors, job observations and per-host
+records to decoded bodies; telemetry becomes a list of samples. Preserve
+original descriptor records under each job's added `record_pins` key. All
+other fields stay unchanged. `gate_intervals` is the ordered list of
+`{job_id,hosts,started_at,ended_at}` derived from authenticated observations.
+The normalized prior also retains its original `ownership`, `stop` and
+`host_stops` descriptors in `prior.record_pins`. Its observation has exactly
+`schema_version=1`, `kind=mirage.v41.native.prior-stop-observation`,
+`reservation_id`, `controller`, `hosts`, `observed_at`, and `records_sha256`.
+The hash uses domain `mirage.v41.native.prior-stop-records.v1` over that
+original descriptor object. Root records `observed_at` on the controller
+clock only after both actual host closures. It must fall within the
+reservation and precede every GPU job; a cancellation deadline is not a
+stop-completion timestamp. The pure validator checks exact equality with the declared list. The generic
+interval helper supports a single TP2 job with both hosts, while component
+admission requires exactly the fourteen individual one-host jobs.
+
+The FFN test now executes numerical gates for explicit `--sizes` and emits
+`native_prefill_coverage` after each size. Rebuild
+`mirage_deepseek_v41_prefill_ffn_test` from this source and create new native
+local/pair receipts before collecting evidence. Old binaries cannot supply
+this coverage. No GPU execution is part of CPU implementation validation.
+
+After component admission, root runs one TP2 candidate at a time for separate
+base/patched quality, capability, performance and capacity evidence, then
+chooses a controlled canonical cutover with rollback evidence. Preserve the
+old rollback operator, supervisor config and generation recipe. The existing
+old operator templates retain their historical behavior; the separate native
+operator must revalidate its pinned recipe on recovery. CPU completion alone
+leaves actual canonical native service and the external qualification work
+outstanding.

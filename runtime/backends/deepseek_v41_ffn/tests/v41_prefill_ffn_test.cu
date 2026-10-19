@@ -1807,6 +1807,7 @@ int main(int argc, char** argv) {
   bool do_bench = false, bench_only = false, mapped = false, arrival_only = false, small_only = false;
   std::vector<int> widths{1, 2, 4, 5, 8};
   std::vector<int> sizes{2048, 8192, 32768};
+  bool explicit_sizes = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg.rfind("--rounds=", 0) == 0) rounds = std::atoi(arg.c_str() + 9);
@@ -1830,6 +1831,7 @@ int main(int argc, char** argv) {
       }
     }
     else if (arg.rfind("--sizes=", 0) == 0) {
+      explicit_sizes = true;
       sizes.clear();
       for (const char* p = arg.c_str() + 8; *p != '\0';) {
         sizes.push_back(std::atoi(p));
@@ -1902,15 +1904,23 @@ int main(int argc, char** argv) {
       for (const int w : {4, 8, 9, 16})
         layer_round(kernels, model, router, routed, shared, stream, w, 0xa00 + static_cast<std::uint64_t>(w), true,
                     1024, 0, totals, true);
-      for (int round = 0; round < rounds; ++round) {
-        const std::uint64_t seed = 0x100 + static_cast<std::uint64_t>(round) * 17;
-        if (round > 0) model.fill(0x6a11 + static_cast<std::uint64_t>(round));
-        // Small waves split Experts across waves; big waves hold the layer.
-        // Odd rounds: small waves (Experts split across waves) and 128-row tiles.
-        layer_round(kernels, model, router, routed, shared, stream, rows, seed, true, round % 2 ? 1024 : wave_pairs,
-                    round % 2 ? 128 : 0, totals);
-        layer_round(kernels, model, router, routed, shared, stream, rows / 2, seed + 7, false,
-                    round % 2 ? wave_pairs : 6 * rows, round % 2 ? 0 : 128, totals);
+      const std::vector<int> gate_sizes = explicit_sizes ? sizes : std::vector<int>{rows};
+      for (const int gate_rows : gate_sizes) {
+        if (explicit_sizes && (gate_rows < 1 || rounds < 1)) throw std::runtime_error("positive gate sizes and rounds required");
+        for (int round = 0; round < rounds; ++round) {
+          const std::uint64_t seed = 0x100 + static_cast<std::uint64_t>(round) * 17;
+          if (round > 0) model.fill(0x6a11 + static_cast<std::uint64_t>(round));
+          // Small waves split Experts across waves; big waves hold the layer.
+          // Odd rounds: small waves (Experts split across waves) and 128-row tiles.
+          layer_round(kernels, model, router, routed, shared, stream, gate_rows, seed, true, round % 2 ? 1024 : wave_pairs,
+                      round % 2 ? 128 : 0, totals);
+          const int subset_rows = explicit_sizes ? std::max(1, gate_rows / 2) : gate_rows / 2;
+          layer_round(kernels, model, router, routed, shared, stream, subset_rows, seed + 7, false,
+                      round % 2 ? wave_pairs : 6 * gate_rows, round % 2 ? 0 : 128, totals);
+        }
+        if (explicit_sizes)
+          std::printf("native_prefill_coverage rows=%d rounds=%d ordered_arrival=1 subset=1 mismatches=%zu\n",
+                      gate_rows, rounds, static_cast<std::size_t>(totals.mismatches()));
       }
       const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
       std::printf("GATE %d round(s), %.1f s:\n", rounds, seconds);
