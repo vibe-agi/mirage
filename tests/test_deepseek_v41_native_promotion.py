@@ -561,3 +561,45 @@ def test_bind_rollback_preserves_replaced_generated_inode(bindable_native, monke
     assert path.read_bytes() == b'foreign replacement'
     assert stage._identity(path) == foreign['identity']
     assert not (target/'publication.json').exists()
+
+
+def test_bind_rolls_back_when_completion_descriptor_duplication_fails(bindable_native, monkeypatch):
+    import errno
+    target, c = bindable_native
+    original = stage.os.dup
+    injected = []
+    def duplicate(descriptor):
+        marker = target/'.publication.json.tmp'
+        if marker.exists():
+            actual, candidate = stage.os.fstat(descriptor), marker.stat()
+            if candidate.st_size and (actual.st_dev, actual.st_ino) == (candidate.st_dev, candidate.st_ino):
+                injected.append(True)
+                raise OSError(errno.EMFILE, 'injected completion descriptor exhaustion')
+        return original(descriptor)
+    monkeypatch.setattr(stage.os, 'dup', duplicate)
+    with pytest.raises(OSError, match='completion descriptor exhaustion') as exc:
+        bind_native(target, c)
+    assert exc.value.errno == errno.EMFILE
+    assert injected == [True]
+    for name in ('binding.json', 'activation.json', 'memory-budget.json', 'runtime-profile.json',
+                 '.publication.json.tmp', 'publication.json', '.bind.lock'):
+        assert not (target/name).exists()
+
+
+def test_completion_link_collision_preserves_foreign_link_to_temporary_inode(bindable_native, monkeypatch):
+    target, c = bindable_native
+    original = stage.os.link
+    foreign = {}
+    def link(source, destination):
+        original(source, destination)  # Another writer wins the same final name.
+        foreign['bytes'] = Path(destination).read_bytes()
+        foreign['inode'] = stage._identity(Path(destination)).inode
+        return original(source, destination)  # The transaction gets real EEXIST.
+    monkeypatch.setattr(stage.os, 'link', link)
+    with pytest.raises(FileExistsError):
+        bind_native(target, c)
+    assert (target/'publication.json').read_bytes() == foreign['bytes']
+    assert stage._identity(target/'publication.json').inode == foreign['inode']
+    for name in ('binding.json', 'activation.json', 'memory-budget.json', 'runtime-profile.json',
+                 '.publication.json.tmp', '.bind.lock'):
+        assert not (target/name).exists()

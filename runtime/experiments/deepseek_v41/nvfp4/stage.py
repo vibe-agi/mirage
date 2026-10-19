@@ -905,8 +905,14 @@ class _NativeBindOutputs:
         temporary, final = '.publication.json.tmp', 'publication.json'
         self.check()
         before = self.identities[temporary]
-        os.link(self.root/temporary, self.root/final)
         self.descriptors[final] = os.dup(self.descriptors[temporary])
+        try:
+            os.link(self.root/temporary, self.root/final)
+        except FileExistsError:
+            # A colliding name was not created by this transaction, even if
+            # another writer linked it to our temporary inode.
+            os.close(self.descriptors.pop(final))
+            raise
         self.hashes[final] = self.hashes[temporary]
         _require(_unlink_native_owned(self.root/temporary, self.descriptors[temporary]),
             'native completion temporary inode changed')
