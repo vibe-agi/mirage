@@ -172,18 +172,36 @@ fn dsv41_budget(effort: Effort) -> dsv41::Effort {
 }
 
 impl ModelCard {
+    /// Admit only the registered encoder/tokenizer/backend for this profile.
+    pub fn validate_target(&self, target: &TargetProvenance) -> Result<(), String> {
+        if target.schema_version < 3 {
+            return if self.requires_nvfp4 { Ok(()) } else { Err("legacy target requires NVFP4 card".into()) };
+        }
+        target.validate_target()?;
+        let registered = match target.architecture_profile.as_deref() {
+            Some("deepseek-v41-flash-nvfp4-sm121a-v1") => &DEEPSEEK_V41_NVFP4,
+            Some("deepseek-v41-flash-1017-mxfp4-sm121a-v1") => &DEEPSEEK_V41_FLASH,
+            _ => return Err("target profile has no compatible model card".into()),
+        };
+        if self.backend_model != registered.backend_model || self.requires_nvfp4 != registered.requires_nvfp4 ||
+            self.encoder != registered.encoder || self.tokenizer_sha256 != registered.tokenizer_sha256 ||
+            self.vocab_size != registered.vocab_size {
+            return Err("target profile differs from model card".into());
+        }
+        Ok(())
+    }
+
     pub fn validate_backend(&self, info: &BackendInfo, expected: Option<&TargetProvenance>) -> Result<(), String> {
-        let backend_model = if self.requires_nvfp4 {
-            expected.filter(|p| p.schema_version == 3).map_or(self.backend_model, |p| p.model_id.as_str())
-        } else { self.backend_model };
+        if let Some(target) = expected { self.validate_target(target)?; }
+        let backend_model = expected.filter(|p| p.schema_version == 3)
+            .map_or(self.backend_model, |p| p.model_id.as_str());
         if info.model != backend_model || info.vocab_size != self.vocab_size {
             return Err(format!("backend identity differs for {}", self.frontend));
         }
-        if self.requires_nvfp4 {
-            let actual = info.provenance.as_ref().ok_or("NVFP4 backend provenance is missing")?;
-            let expected = expected.ok_or("NVFP4 expected provenance is missing")?;
-            if expected.schema_version == 3 { expected.validate_nvfp4()?; }
-            if actual != expected { return Err("NVFP4 backend provenance differs".into()); }
+        if self.requires_nvfp4 || expected.is_some() {
+            let actual = info.provenance.as_ref().ok_or("backend provenance is missing")?;
+            let expected = expected.ok_or("expected provenance is missing")?;
+            if actual != expected { return Err("backend provenance differs".into()); }
         }
         Ok(())
     }
@@ -326,6 +344,42 @@ pub fn load_tokenizer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_target_card_requires_exact_ready_provenance_and_registered_profile() {
+        use crate::engine::{native_target_tests::native, Rollback};
+        let expected=native();
+        let mut ready=BackendInfo { model:expected.model_id.clone(),vocab_size:DEEPSEEK_V41_FLASH.vocab_size,
+            slots:vec![1024],rollback:Rollback::Exact,prefill_chunk:1,sampling:false,rollback_points:false,fork:false,
+            provenance:Some(expected.clone()) };
+        assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,Some(&expected)).is_ok());
+        assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,None).is_err());
+        assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready,Some(&expected)).is_err());
+        assert!(DEEPSEEK_V4_FLASH_0731.validate_backend(&ready,Some(&expected)).is_err());
+        ready.provenance=None;
+        assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,Some(&expected)).is_err());
+        ready.provenance=Some(expected.clone());
+        for field in ["overlay", "revision", "composition", "release"] {
+            let actual=ready.provenance.as_mut().unwrap();
+            match field {
+                "overlay" => actual.overlay_sha256=Some("d".repeat(64)),
+                "revision" => actual.source_revision="dba1be0a40aa45a94ad051997016db3960a90277".into(),
+                "composition" => actual.composition_sha256=Some("c".repeat(64)),
+                _ => actual.release_build_id=Some("c".repeat(64)),
+            }
+            assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,Some(&expected)).is_err(),"{field}");
+            ready.provenance=Some(expected.clone());
+        }
+        ready.model=DEEPSEEK_V41_FLASH.backend_model.into();
+        assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,Some(&expected)).is_err(),"September backend hidden behind alias");
+        ready.provenance=None;
+        assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,None).is_ok(),"old no-target behavior");
+        let mut wrong_card=ModelCard { tokenizer_sha256:"wrong",..DEEPSEEK_V41_FLASH };
+        ready.model=expected.model_id.clone(); ready.provenance=Some(expected.clone());
+        assert!(wrong_card.validate_backend(&ready,Some(&expected)).is_err());
+        wrong_card.tokenizer_sha256=DEEPSEEK_V41_FLASH.tokenizer_sha256; wrong_card.encoder=Encoder::Dsv4;
+        assert!(wrong_card.validate_backend(&ready,Some(&expected)).is_err());
+    }
 
     #[test]
     fn cards_are_selected_by_frontend_and_map_efforts() {

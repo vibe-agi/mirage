@@ -205,6 +205,11 @@ impl ServiceConfig {
     /// card's encoder, tokenizer and generation policy.
     pub fn select_nvfp4_target(&mut self, target: &crate::engine::TargetProvenance) -> Result<(), String> {
         target.validate_nvfp4()?;
+        self.select_target(target)
+    }
+
+    pub fn select_target(&mut self, target: &crate::engine::TargetProvenance) -> Result<(), String> {
+        target.validate_target()?;
         if target.schema_version == 3 {
             self.served_model = target.served_model.clone();
             self.aliases = vec![target.served_model.clone()];
@@ -1512,7 +1517,7 @@ async fn responses(
 
 fn model_object(service: &V4Service, id: &str) -> Value {
     let card = service.card();
-    json!({
+    let mut object = json!({
         "id": id,
         "object": "model",
         "type": "model",
@@ -1522,7 +1527,11 @@ fn model_object(service: &V4Service, id: &str) -> Value {
         "display_name": card.display_name,
         "context_window": service.inner.engine.capacity(),
         "backend_model": service.inner.engine.backend_info().model,
-    })
+    });
+    if let Some(provenance) = &service.inner.engine.backend_info().provenance {
+        object["provenance"] = json!(provenance);
+    }
+    object
 }
 
 async fn list_models(State(service): State<V4Service>, headers: HeaderMap) -> Response {
@@ -1842,6 +1851,55 @@ mod admission_tests {
             service.inner.preprocess.try_enter().unwrap().try_charge(4096).unwrap();
         }
     }
+    #[test]
+    fn native_target_no_target_model_display_preserves_legacy_shape() {
+        let engine=Engine::new(Arc::new(MockBackend::new(MockConfig { slots:vec![65536],vocab_size:512,
+            ..MockConfig::default() },Arc::new(|_|vec![32]))),EngineConfig::default());
+        let config=ServiceConfig::for_card(&DEEPSEEK_V41_FLASH);
+        assert!(config.accept_any_model);
+        assert_eq!(config.aliases,DEEPSEEK_V41_FLASH.aliases);
+        let service=V4Service::new(&DEEPSEEK_V41_FLASH,engine,Arc::new(byte_level_tokenizer()),config).unwrap();
+        let object=model_object(&service,DEEPSEEK_V41_FLASH.served_model);
+        assert!(object.get("provenance").is_none(),"no-target model field set changed");
+    }
+
+    #[tokio::test]
+    async fn native_target_health_and_model_display_keep_alias_and_actual_identity() {
+        use crate::engine::{BackendInfo, BackendRequest, BackendRun, SessionBackend, native_target_tests::native};
+        struct ReadyOnly(BackendInfo);
+        impl SessionBackend for ReadyOnly {
+            fn info(&self) -> &BackendInfo { &self.0 }
+            fn start(&self, _:BackendRequest) -> Result<BackendRun,String> { Err("CPU metadata only".into()) }
+        }
+        let mut target=native(); target.overlay_sha256=Some("d".repeat(64));
+        target.validate_target().unwrap();
+        let info=BackendInfo { model:target.model_id.clone(),vocab_size:512,slots:vec![65536],
+            rollback:crate::engine::Rollback::Exact,prefill_chunk:1,sampling:false,rollback_points:false,fork:false,
+            provenance:Some(target.clone()) };
+        let engine=Engine::new(Arc::new(ReadyOnly(info)),EngineConfig::default());
+        let mut config=ServiceConfig::for_card(&DEEPSEEK_V41_FLASH);
+        assert!(config.select_nvfp4_target(&target).is_err());
+        config.select_target(&target).unwrap();
+        assert_eq!(config.aliases,vec!["deepseek-v4.1-flash"]); assert!(!config.accept_any_model);
+        assert_eq!(config.default_temperature,DEEPSEEK_V41_FLASH.default_temperature);
+        assert_eq!(config.default_effort,DEEPSEEK_V41_FLASH.default_effort);
+        let service=V4Service::new(&DEEPSEEK_V41_FLASH,engine,Arc::new(byte_level_tokenizer()),config).unwrap();
+        let app=router(service);
+        for path in ["/healthz","/v1/models"] {
+            let response=app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::OK);
+            let bytes=axum::body::to_bytes(response.into_body(),1<<20).await.unwrap();
+            let body:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+            let obj=if path=="/healthz" { &body } else { &body["data"][0] };
+            assert_eq!(obj["backend_model"],target.model_id);
+            assert_eq!(obj["provenance"],serde_json::to_value(&target).unwrap());
+            assert_eq!(obj[if path=="/healthz" {"model"} else {"id"}],"deepseek-v4.1-flash");
+        }
+        let request=Request::post("/v1/messages/count_tokens").header("content-type","application/json")
+            .body(Body::from(json!({"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}).to_string())).unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(),StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn nvfp4_health_preserves_exact_provenance_shape() {
         use crate::engine::{BackendInfo, BackendRequest, BackendRun, SessionBackend, nvfp4_test_support};

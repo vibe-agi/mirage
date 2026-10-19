@@ -208,12 +208,39 @@ impl TryFrom<TargetProvenanceWire> for TargetProvenance {
             composition_sha256: w.composition_sha256,
             source_layout_sha256: w.source_layout_sha256,
         };
-        if value.schema_version == 3 { value.validate_nvfp4()?; }
+        if value.schema_version == 3 { value.validate_target()?; }
         Ok(value)
     }
 }
 
 impl TargetProvenance {
+    /// Closed target compatibility shared with native readiness admission.
+    pub fn validate_target(&self) -> Result<(), String> {
+        if self.architecture_profile.as_deref() != Some("deepseek-v41-flash-1017-mxfp4-sm121a-v1") {
+            return self.validate_nvfp4();
+        }
+        let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let name = |s: &str| !s.is_empty() && s.len() <= 256 && s.as_bytes()[0].is_ascii_alphanumeric() &&
+            s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)) &&
+            s.split('/').all(|p| !matches!(p, "" | "." | ".."));
+        if self.schema_version != 3 || self.kind != "mirage.v41.target" ||
+            self.model_id != "deepseek-ai/DeepSeek-V4.1-Flash-1017" ||
+            self.source_revision != "1bae0e1088993b9b82de08f59de5be5a34e42170" ||
+            self.kernel_id != "deepseek_v41.fp4_routed_expert.v1" ||
+            self.layout_sha256 != "adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad" ||
+            self.build_id != "ce7c85f2696a95e8e4fbdc1361becc4e0d57797c176a4f6651ae58df799b546a" ||
+            self.block_bytes != 18_800_640 || self.workspace_bytes_per_token != 52_480 ||
+            self.quantization_id != "fp4-e2m1-ue8m0-group32-v1" ||
+            self.target_sm != "sm_121" || self.code_arch != "sm_121a" || !name(&self.served_model) ||
+            self.overlay_sha256.as_deref().is_some_and(|s| !hex(s, 64)) ||
+            [self.release_build_id.as_deref(), self.composition_sha256.as_deref(), self.source_layout_sha256.as_deref()]
+                .iter().any(|s| !s.is_some_and(|s| hex(s, 64))) ||
+            self.package_sha256.iter().chain(self.activation_sha256.iter()).any(|s| !hex(s, 64)) {
+            return Err("native target manifest compatibility differs".into());
+        }
+        Ok(())
+    }
+
     pub fn validate_nvfp4(&self) -> Result<(), String> {
         let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let name = |s: &str| !s.is_empty() && s.len() <= 256 && s.as_bytes()[0].is_ascii_alphanumeric() &&
@@ -2040,5 +2067,64 @@ pub(crate) mod nvfp4_test_support {
             assert_eq!(serde_json::to_value(p).unwrap(), value);
         }
         for text in invalid() { assert!(serde_json::from_str::<super::TargetProvenance>(&text).is_err(), "{text}"); }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod native_target_tests {
+    pub const NATIVE_SCHEMA3: &str = include_str!("../../../../tests/fixtures/v41_native_target_schema3.json");
+    pub fn native() -> super::TargetProvenance { serde_json::from_str(NATIVE_SCHEMA3).unwrap() }
+
+    #[test]
+    fn native_target_cursor_readiness_retains_exact_metadata() {
+        use serde_json::json;
+        let expected=native();
+        let mut frame=json!({"schema_version":3,"event":"backend_ready","capabilities":{
+            "model":expected.model_id,"vocab_size":129280,"slots":[{"max_positions":64},{"max_positions":64}],
+            "rollback":"exact","prefill_chunk":4,"sampling":true,"rollback_points":true,"fork":true,
+            "cursor_protocol":1,"max_active":2,"max_advance_tokens":32768,"command_bytes":16777216,
+            "event_bytes":65536,"event_count":8,"provenance":expected}});
+        let ready=crate::cursor_protocol::parse_ready(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        assert_eq!(ready.info.provenance.as_ref(),Some(&expected));
+        crate::model_card::DEEPSEEK_V41_FLASH.validate_backend(&ready.info,Some(&expected)).unwrap();
+        frame["capabilities"]["provenance"]["source_revision"]=json!("1".repeat(40));
+        assert!(crate::cursor_protocol::parse_ready(&serde_json::to_vec(&frame).unwrap()).is_err());
+    }
+
+    #[test]
+    fn native_target_schema3_is_closed_and_cross_fields_agree() {
+        use serde_json::{Value, json};
+        let original: Value = serde_json::from_str(NATIVE_SCHEMA3).unwrap();
+        let native = native();
+        assert!(native.validate_nvfp4().is_err());
+        assert_eq!(serde_json::to_value(native).unwrap(), original);
+        for (key, value) in [
+            ("architecture_profile", json!("deepseek-v41-flash-nvfp4-sm121a-v1")),
+            ("model_id", json!("deepseek-ai/DeepSeek-V4.1-Flash")),
+            ("source_revision", json!("1".repeat(40))),
+            ("kernel_id", json!("deepseek_v41.nvfp4_routed_expert.v1")),
+            ("quantization_id", json!("nvfp4-e2m1-e4m3-group16-w4a4-v1")),
+            ("layout_sha256", json!("c".repeat(64))), ("build_id", json!("c".repeat(64))),
+            ("block_bytes", json!(19_910_656)), ("workspace_bytes_per_token", json!(11_149_568)),
+            ("target_sm", json!("sm_120")), ("code_arch", json!("sm_120a")),
+            ("package_sha256", json!(["z".repeat(64), "b".repeat(64)])),
+            ("activation_sha256", json!(["a".repeat(64)])),
+            ("release_build_id", json!(null)), ("composition_sha256", json!(null)),
+            ("source_layout_sha256", json!("B".repeat(64))), ("served_model", json!("bad//alias")),
+            ("overlay_sha256", json!("wrong")), ("kind", json!("wrong")),
+            ("schema_version", json!(2)), ("block_bytes", json!(18_800_640.0)),
+        ] {
+            let mut bad=original.clone(); bad[key]=value;
+            assert!(serde_json::from_value::<super::TargetProvenance>(bad).is_err(), "{key}");
+        }
+        for key in original.as_object().unwrap().keys() {
+            let mut bad=original.clone(); bad.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<super::TargetProvenance>(bad).is_err(), "missing {key}");
+        }
+        let mut patched=original.clone(); patched["overlay_sha256"]=json!("d".repeat(64));
+        assert!(serde_json::from_value::<super::TargetProvenance>(patched).is_ok());
+        let mut extra=original; extra["extra"]=json!(true);
+        assert!(serde_json::from_value::<super::TargetProvenance>(extra).is_err());
+        assert!(serde_json::from_str::<super::TargetProvenance>(&format!("{{\"overlay_sha256\":null,{}", &NATIVE_SCHEMA3.trim()[1..])).is_err());
     }
 }

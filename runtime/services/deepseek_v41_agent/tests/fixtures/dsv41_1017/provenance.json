@@ -1,0 +1,69 @@
+{
+  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+  "authority_manifest_sha256": "a63783744b40bd21f3ced0fd3e2d9cd1424bf8d3bab6a3015cca771d45d154c1",
+  "encoding": {
+    "path": "encoding/encoding.py",
+    "bytes": 37962,
+    "git_blob": "3c7c357dc9ae3ed37adacb8572a2e9498b7d1bcb",
+    "sha256": "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2"
+  },
+  "files": [
+    {
+      "path": "encoding/tests/test_input_1.json",
+      "bytes": 2761,
+      "git_blob": "c7435727e24c5f7b5cf28b470cf03814101eb37a",
+      "sha256": "6a5a86694e47169c8f0c9243a7e24cc5db05447be0d3d3a9891034e913c518de"
+    },
+    {
+      "path": "encoding/tests/test_input_2.json",
+      "bytes": 527,
+      "git_blob": "132bb05a51e79204324f160cfde2880b5d0077ba",
+      "sha256": "fd985cda88e8640b8e2404d8e659f7006cad204eb41f73c9e6662b1f218c01aa"
+    },
+    {
+      "path": "encoding/tests/test_input_3.json",
+      "bytes": 2554,
+      "git_blob": "6d2612113c71fb9a897255ec694b7b8a41d0432b",
+      "sha256": "4207613f15c79b95ad92074bdb8b2b81c5ce9cfdf15b7a67f58ded6bb3ec4fa5"
+    },
+    {
+      "path": "encoding/tests/test_input_4.json",
+      "bytes": 712,
+      "git_blob": "86cd1f0a68075a412654ea10f9558c69162b271a",
+      "sha256": "4c3890a7bc042ec6396d98d024a39a73cdcffbe1d0253e852da0c35e65296f3e"
+    },
+    {
+      "path": "encoding/tests/test_output_1.txt",
+      "bytes": 2476,
+      "git_blob": "3dc9bfe936d251bf69f6db738d1302bfa8c4c705",
+      "sha256": "91f79aa955717b414a82aabfb38bcd83ab5a998bd47db89d2a26338e8d3de550"
+    },
+    {
+      "path": "encoding/tests/test_output_2.txt",
+      "bytes": 294,
+      "git_blob": "78eb6be5de6f3cda7c5065b3c3bd01bac28ef1dc",
+      "sha256": "9fa162587b73ab9b315be5c88d433f9e0e681b4b36926952f289099ed9bc1dab"
+    },
+    {
+      "path": "encoding/tests/test_output_3.txt",
+      "bytes": 2481,
+      "git_blob": "90b2b6b74beaa471dfbbba1d7e7a5eb88c9e7da0",
+      "sha256": "cf2b801d0738c88abb691bf4a096000c0e0737faab8a54a4ba5243c5513a3711"
+    },
+    {
+      "path": "encoding/tests/test_output_4.txt",
+      "bytes": 574,
+      "git_blob": "efad296eb4ff95754f322476db4d26e72682a586",
+      "sha256": "94433b68370dcc69fa61efc5011b5d0e28685e4716fee1ee77fbbfc0c9935b54"
+    }
+  ],
+  "method": "Raw authenticated official text examples 1\u20134; copied without executing publisher code. Top-level tools attach to the first message per official load_cases. Example 5 is multimodal and excluded.",
+  "parser_example_source": {
+    "path": "encoding/test_encoding.py",
+    "bytes": 22449,
+    "git_blob": "63ea61ae6d35efba3e35c5a5a50b9ac077b2d469",
+    "sha256": "288b79c9ea7d018ae03b0dd3e54a8220cc3a2df1ff97f59907e75ed8112765d6",
+    "symbol": "V41_TOOL_CALL_OUTPUT"
+  }
+}

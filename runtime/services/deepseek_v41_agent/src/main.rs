@@ -89,18 +89,24 @@ fn parse_unique_json(bytes: &[u8]) -> Result<Value, String> {
     Ok(value)
 }
 
-fn read_nvfp4_manifest(path: &str) -> Result<TargetProvenance, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read NVFP4 target manifest: {e}"))?;
+fn read_target_manifest(path: &str) -> Result<TargetProvenance, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read target manifest: {e}"))?;
     let value = parse_unique_json(&bytes)?;
-    let object = value.as_object().ok_or("NVFP4 target manifest must be an object")?;
+    let object = value.as_object().ok_or("target manifest must be an object")?;
     let exact = match object.get("schema_version").and_then(Value::as_u64) {
         Some(1) => object.len() == 16 && !object.contains_key("release_build_id"),
         Some(2) => object.len() == 17 && object.contains_key("release_build_id"),
         Some(3) => object.len() == 20,
         _ => false,
     };
-    if !exact { return Err("NVFP4 target manifest field set differs".into()); }
-    let p: TargetProvenance = serde_json::from_value(value).map_err(|e| format!("invalid NVFP4 target manifest: {e}"))?;
+    if !exact { return Err("target manifest field set differs".into()); }
+    let p: TargetProvenance = serde_json::from_value(value).map_err(|e| format!("invalid target manifest: {e}"))?;
+    p.validate_target()?;
+    Ok(p)
+}
+
+fn read_nvfp4_manifest(path: &str) -> Result<TargetProvenance, String> {
+    let p = read_target_manifest(path)?;
     p.validate_nvfp4()?;
     Ok(p)
 }
@@ -129,11 +135,17 @@ async fn serve(
         .ok_or("MIRAGE_BACKEND is required (executable path or `mock`)")?;
     let is_mock = backend_spec == "mock";
     let unverified = std::env::var("MIRAGE_ALLOW_UNVERIFIED_TOKENIZER").as_deref() == Ok("1");
+    let expected = match std::env::var("MIRAGE_TARGET_MANIFEST") {
+        Ok(path) => Some(if card.requires_nvfp4 { read_nvfp4_manifest(&path)? } else { read_target_manifest(&path)? }),
+        Err(_) if card.requires_nvfp4 => return Err("NVFP4 requires MIRAGE_TARGET_MANIFEST".into()),
+        Err(_) => None,
+    };
+    if let Some(target) = &expected { card.validate_target(target)?; }
     let tokenizer = Arc::new(match std::env::var_os("MIRAGE_TOKENIZER") {
         Some(path) if !path.is_empty() => {
-            model_card::load_tokenizer(card, Path::new(&path), !unverified || card.requires_nvfp4)?
+            model_card::load_tokenizer(card, Path::new(&path), !unverified || card.requires_nvfp4 || expected.is_some())?
         }
-        _ if is_mock => testing::byte_level_tokenizer(),
+        _ if is_mock && expected.is_none() => testing::byte_level_tokenizer(),
         _ => return Err("MIRAGE_TOKENIZER is required".into()),
     });
     // Configuration errors precede child creation. The serial watcher never
@@ -154,16 +166,12 @@ async fn serve(
             gain => gain,
         },
     };
-    let expected = if card.requires_nvfp4 {
-        let path = std::env::var("MIRAGE_TARGET_MANIFEST").map_err(|_| "NVFP4 requires MIRAGE_TARGET_MANIFEST")?;
-        Some(read_nvfp4_manifest(&path)?)
-    } else { None };
     let mut config = v4_service::ServiceConfig::from_env(card)?;
     if let Some(target) = expected.as_ref().filter(|p| p.schema_version == 3) {
         if std::env::var("MIRAGE_SERVED_MODEL").is_ok_and(|s| !s.is_empty() && s != target.served_model) {
             return Err("MIRAGE_SERVED_MODEL differs from admitted target".into());
         }
-        config.select_nvfp4_target(target)?;
+        config.select_target(target)?;
         if std::env::var("MIRAGE_MODEL_ALIASES").is_ok_and(|s| s.split(',').map(str::trim).any(|a| !a.is_empty() && a != target.served_model)) {
             return Err("MIRAGE_MODEL_ALIASES differs from admitted target".into());
         }
@@ -208,7 +216,7 @@ async fn serve(
     let setup = (|| -> Result<V4Service, String> {
         mode.validate_backend(backend.as_ref())?;
         let info = backend.info().clone();
-        if card.requires_nvfp4 || (!is_mock && !unverified) {
+        if expected.is_some() || card.requires_nvfp4 || (!is_mock && !unverified) {
             card.validate_backend(&info, expected.as_ref())?;
         }
         let engine = match &mode {
@@ -539,6 +547,26 @@ mod target_manifest_tests {
         let result = read_nvfp4_manifest(path.to_str().unwrap());
         std::fs::remove_file(path).unwrap(); result
     }
+    #[test]
+    fn target_manifest_schema_native_target_neutral_reader_is_strict() {
+        let text=include_str!("../../../../tests/fixtures/v41_native_target_schema3.json");
+        // The old reader remains format-specific.
+        assert!(read(text).is_err());
+        let path=std::env::temp_dir().join(format!("mirage-native-target-{}.json",std::process::id()));
+        let cases=[text.to_string(),format!("{{\"overlay_sha256\":null,{}",&text.trim()[1..]),
+            text.replace("\"overlay_sha256\": null,",""),
+            text.replace("\"schema_version\": 3", "\"schema_version\": 3, \"extra\": true"),
+            text.replace("\"block_bytes\": 18800640", "\"block_bytes\": 18800640.0"),
+            text.replace("\"composition_sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "\"composition_sha256\": null"),
+            format!("{text} {{}}")];
+        for (i,case) in cases.iter().enumerate() {
+            std::fs::write(&path,case).unwrap();
+            let result=read_target_manifest(path.to_str().unwrap());
+            assert_eq!(result.is_ok(),i==0,"case {i}: {result:?}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn target_manifest_schema_valid_compatibility() {
         for schema in [1, 2, 3] {

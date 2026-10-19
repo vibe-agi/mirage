@@ -2,7 +2,9 @@
 //! `encoding/encoding.py` of DeepSeek-V4.1-Flash (revision
 //! `dba1be0a40aa45a94ad051997016db3960a90277`, file SHA-256
 //! `502bdaec8a3fd88ebc24c4721a7038fbe42f2063c664638127056107920035c1`; see
-//! `PROVENANCE.md`).
+//! `PROVENANCE.md`). The last-real-user guard additionally follows authenticated
+//! 1017 revision `1bae0e1088993b9b82de08f59de5be5a34e42170`, encoding.py SHA-256
+//! `13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2`.
 //!
 //! The port works on the official message model itself: OpenAI-format message
 //! objects (`role`, `content`, `content_blocks`, `reasoning_content`,
@@ -651,7 +653,17 @@ pub fn sort_tool_results_by_call_order(messages: &mut [Value]) {
 pub fn find_last_user_index(messages: &[Value]) -> Option<usize> {
     messages.iter().enumerate().rev().find_map(|(index, message)| {
         let role = role_of(message);
-        (role == Some("user") || (role == Some("system") && index > 0)).then_some(index)
+        if role == Some("user") || (role == Some("system") && index > 0) {
+            // Official 1017: nonempty tool-only blocks continue the same turn.
+            if let Some(blocks) = message.get("content_blocks").and_then(Value::as_array) {
+                if !blocks.is_empty() && !blocks.iter().any(|block|
+                    matches!(block.get("type").and_then(Value::as_str), Some("text" | "image" | "image_url"))) {
+                    return None;
+                }
+            }
+            return Some(index);
+        }
+        None
     })
 }
 
@@ -1179,6 +1191,59 @@ mod tests {
 
     fn user(text: &str) -> Value {
         json!({"role": "user", "content": text})
+    }
+
+    // Official 1017 test_encoding.py::test_v41_drop_thinking_without_tools.
+    fn native_target_tool_continuation() -> Vec<Value> {
+        vec![user("q1"), json!({"role":"assistant","content":"a1","reasoning_content":"r1"}),
+            user("q2"), json!({"role":"assistant","reasoning_content":"r2","tool_calls":[
+                {"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"value"})]
+    }
+
+    #[test]
+    fn native_target_tool_continuation_retains_current_reasoning() {
+        let mut messages = native_target_tool_continuation();
+        let prompt=encode_messages(&messages,true,true,Effort::DEFAULT).unwrap();
+        let joined: String=render_segments(&messages,true,true,Effort::DEFAULT).unwrap().iter().map(Segment::text).collect();
+        assert_eq!(joined,prompt);
+        let expected = format!("{BOS}{SYSTEM}Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n{USER}q1{ASSISTANT}{THINK_END}a1{EOS}{USER}q2{ASSISTANT}{THINK_START}r2{THINK_END}\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>{EOS}{USER}<tool_result>value</tool_result>{ASSISTANT}{THINK_START}");
+        assert_eq!(prompt, expected);
+        assert!(!prompt.contains("r1"));
+        assert!(prompt.contains("<think>r2</think>"), "missing current-turn reasoning: {prompt}");
+        assert!(prompt.ends_with("<tool_result>value</tool_result><｜Assistant｜><think>"));
+        messages.push(user("q3"));
+        let next=encode_messages(&messages,true,true,Effort::DEFAULT).unwrap();
+        assert!(!next.contains("r2"));
+        assert!(next.ends_with("q3<｜Assistant｜><think>"));
+        messages.pop();
+        messages.push(json!({"role":"user","content_blocks":[
+            {"type":"tool_result","content":"another value"},{"type":"text","text":"q3"}]}));
+        let mixed=encode_messages(&messages,true,true,Effort::DEFAULT).unwrap();
+        assert!(!mixed.contains("r2"));
+        assert!(mixed.ends_with("<tool_result>another value</tool_result>\n\nq3<｜Assistant｜><think>"));
+    }
+
+    #[test]
+    fn native_target_last_real_user_guard_preserves_other_boundaries() {
+        let mut messages=vec![user("q"),json!({"role":"user","content_blocks":[{"type":"tool_result","content":"v"}]})];
+        assert_eq!(find_last_user_index(&messages),Some(0));
+        for blocks in [json!([]), json!([{"type":"text","text":"next"},{"type":"tool_result","content":"v"}]),
+            json!([{"type":"image"}]),json!([{"type":"image_url"}])] {
+            messages[1]["content_blocks"]=blocks;
+            assert_eq!(find_last_user_index(&messages),Some(1));
+        }
+        messages[1]=user(""); assert_eq!(find_last_user_index(&messages),Some(1));
+        messages[1]=json!({"role":"system","content":"mid"}); assert_eq!(find_last_user_index(&messages),Some(1));
+        assert_eq!(find_last_user_index(&[json!({"role":"system","content":"initial"})]),None);
+    }
+
+    #[test]
+    fn native_target_declared_tools_retain_all_reasoning() {
+        let mut messages=native_target_tool_continuation();
+        messages[0]["tools"]=json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]);
+        let prompt=encode_messages(&messages,true,true,Effort::DEFAULT).unwrap();
+        assert!(prompt.contains("r1") && prompt.contains("r2"));
     }
 
     #[test]
