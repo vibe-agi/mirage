@@ -127,7 +127,7 @@ def _signal_group(child, sig):
     except ProcessLookupError:pass
 
 
-def run_owned(argv, *, seconds, input=None, grace=5, **kwargs):
+def run_owned(argv, *, seconds, input=None, grace=5, _closure=None, **kwargs):
     child=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                            text=True,start_new_session=True,**kwargs)
     try:
@@ -152,6 +152,9 @@ def run_owned(argv, *, seconds, input=None, grace=5, **kwargs):
             if time.monotonic() >= deadline:
                 raise ClosureUnconfirmed(child.pid)
             time.sleep(.02)
+        # Only this completed observation authorizes an acknowledgement. An
+        # interrupt can also arrive during spawn, reaping or this cleanup loop.
+        if _closure is not None:_closure['closed']=True
 
 
 def interrupted(signum, frame):
@@ -165,11 +168,12 @@ def host_run(record, seconds, argv, payload):
     if record.exists():raise ValueError('native operation identity already exists')
     _put(record,{'closed':False})
     result={'closed':False,'returncode':1,'stdout':''}
+    closure={'closed':False}
     try:
-        completed=run_owned(argv,seconds=seconds,input=payload)
-        result.update(returncode=completed.returncode,stdout=completed.stdout,closed=True)
+        completed=run_owned(argv,seconds=seconds,input=payload,_closure=closure)
+        result.update(returncode=completed.returncode,stdout=completed.stdout,closed=closure['closed'])
     except (subprocess.TimeoutExpired,InterruptedError):
-        result.update(closed=True,returncode=124)
+        result.update(closed=closure['closed'],returncode=124)
     finally:_put(record,result)
     return result
 
@@ -224,11 +228,12 @@ def main():
     signal.signal(signal.SIGALRM,interrupted)
     signal.setitimer(signal.ITIMER_REAL,seconds+TRANSPORT_GRACE)
     try:
-        result=host_run(sys.argv[2],seconds,sys.argv[4:],sys.stdin.read())
-    except InterruptedError:
-        # Cancellation while reading stdin: no operation child was created.
-        result={'closed':True,'returncode':124,'stdout':''}
-        _put(Path(sys.argv[2]),result)
+        try:payload=sys.stdin.read()
+        except InterruptedError:
+            # This catch covers only input receipt, before any child exists.
+            result={'closed':True,'returncode':124,'stdout':''}
+            _put(Path(sys.argv[2]),result)
+        else:result=host_run(sys.argv[2],seconds,sys.argv[4:],payload)
     finally:signal.setitimer(signal.ITIMER_REAL,0)
     print(json.dumps(result),flush=True)
 

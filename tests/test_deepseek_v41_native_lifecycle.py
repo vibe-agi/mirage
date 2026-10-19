@@ -59,6 +59,45 @@ def test_host_watchdog_records_expiry_and_explicit_closure(tmp_path):
     assert json.loads(record.read_text()) == result
 
 
+def test_watchdog_interruption_during_group_closure_is_unconfirmed(tmp_path, monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle as life
+    from types import SimpleNamespace
+    child=SimpleNamespace(pid=12345,returncode=0,communicate=lambda **kw:('', ''))
+    monkeypatch.setattr(life.subprocess,'Popen',lambda *a,**kw:child)
+    monkeypatch.setattr(life.os,'killpg',lambda *a:None)  # leader reaped; group still exists
+    def interrupt(_):raise InterruptedError('watchdog during group observation')
+    monkeypatch.setattr(life.time,'sleep',interrupt)
+    record=tmp_path/'interrupted-closure.json'
+    result=life.host_run(record,.05,['inert-placeholder'],'')
+    assert result['closed'] is False
+    assert json.loads(record.read_text())['closed'] is False
+
+
+def test_interrupted_process_construction_cannot_acknowledge_closure(tmp_path, monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle as life
+    def interrupt(*a,**kw):raise InterruptedError('process construction interrupted')
+    monkeypatch.setattr(life.subprocess,'Popen',interrupt)
+    record=tmp_path/'interrupted-construction.json'
+    assert life.host_run(record,.05,['inert-placeholder'],'')['closed'] is False
+    assert json.loads(record.read_text())['closed'] is False
+
+
+def test_main_does_not_treat_host_record_interruption_as_stalled_input(tmp_path, monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle as life
+    import io
+    record=tmp_path/'operation.json'
+    monkeypatch.setattr(life.sys,'argv',['watchdog','run',str(record),'.05','inert-placeholder'])
+    monkeypatch.setattr(life.sys,'stdin',io.StringIO('payload'))
+    monkeypatch.setattr(life.signal,'signal',lambda *a:None)
+    monkeypatch.setattr(life.signal,'setitimer',lambda *a:None)
+    def interrupt(*a):
+        record.write_text('{"closed":false}')
+        raise InterruptedError('host record interrupted')
+    monkeypatch.setattr(life,'host_run',interrupt)
+    with pytest.raises(InterruptedError):life.main()
+    assert json.loads(record.read_text())['closed'] is False
+
+
 def test_reconciliation_cannot_close_a_live_operator(tmp_path):
     from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle as life
     config={'base':str(tmp_path),'state_root':str(tmp_path/'generations')}
