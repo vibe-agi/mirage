@@ -10,6 +10,12 @@
 #include <iterator>
 #include <stdexcept>
 #include <utility>
+#include <cerrno>
+#include <fcntl.h>
+#include <map>
+#include <memory>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace mirage::experiments::deepseek_v41::serve {
 namespace fs = std::filesystem;
@@ -148,13 +154,85 @@ std::array<std::byte,32> native_target_connection(const std::array<std::byte,32>
 }
 namespace {
 using Json = nlohmann::json;
-std::string document_bytes(const fs::path& path) {
+std::string legacy_document_bytes(const fs::path& path) {
   require(!fs::is_symlink(path) && fs::is_regular_file(path), "composition document must be regular");
   std::ifstream input(path, std::ios::binary);
   require(static_cast<bool>(input), "composition document unreadable");
   return {(std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()};
 }
-Json document(const fs::path& path) { return mirage::detail::parse_strict_json(document_bytes(path)); }
+Json document(const fs::path& path) { return mirage::detail::parse_strict_json(legacy_document_bytes(path)); }
+// Native admission hashes and parses one cached byte snapshot per ordinary
+// document. Descriptors remain open through the final callback boundary, so a
+// replaced pathname cannot reuse its inode and in-place writes change the
+// retained size/mtime/ctime identity even when their JSON is later restored.
+class NativeReadSet final {
+ public:
+  const std::string& bytes(const fs::path& path) {
+    auto& entry=observe(path);
+    if (!entry.bytes) {
+      std::string payload(static_cast<std::size_t>(entry.identity.st_size),'\0');
+      std::size_t offset=0;
+      while (offset<payload.size()) {
+        const auto count=::pread(entry.fd,payload.data()+offset,
+          std::min<std::size_t>(payload.size()-offset,64*1024),static_cast<off_t>(offset));
+        if (count<0 && errno==EINTR) continue;
+        require(count>0,"native document changed or failed during read");
+        offset+=static_cast<std::size_t>(count);
+      }
+      verify_entry(entry);
+      entry.bytes=std::move(payload);
+    }
+    return *entry.bytes;
+  }
+  std::uint64_t size(const fs::path& path) { return static_cast<std::uint64_t>(observe(path).identity.st_size); }
+  void verify() const { for (const auto& [path,entry]:entries_) { static_cast<void>(path); verify_entry(*entry); } }
+ private:
+  struct Entry final {
+    fs::path path;
+    int fd{-1};
+    struct stat identity{};
+    std::optional<std::string> bytes;
+    ~Entry() { if (fd>=0) ::close(fd); }
+  };
+  static bool same_identity(const struct stat& a,const struct stat& b) {
+#if defined(__APPLE__)
+    const bool timestamps=a.st_mtimespec.tv_sec==b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec==b.st_mtimespec.tv_nsec &&
+      a.st_ctimespec.tv_sec==b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec==b.st_ctimespec.tv_nsec;
+#else
+    const bool timestamps=a.st_mtim.tv_sec==b.st_mtim.tv_sec && a.st_mtim.tv_nsec==b.st_mtim.tv_nsec &&
+      a.st_ctim.tv_sec==b.st_ctim.tv_sec && a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
+#endif
+    return S_ISREG(b.st_mode) && a.st_dev==b.st_dev && a.st_ino==b.st_ino && a.st_size==b.st_size &&
+      a.st_mode==b.st_mode && a.st_nlink==b.st_nlink && timestamps;
+  }
+  static void verify_entry(const Entry& entry) {
+    struct stat descriptor{},pathname{};
+    require(::fstat(entry.fd,&descriptor)==0 && ::lstat(entry.path.c_str(),&pathname)==0 &&
+      same_identity(entry.identity,descriptor) && same_identity(entry.identity,pathname),
+      "native consumed file identity changed during admission");
+  }
+  Entry& observe(const fs::path& path) {
+    const auto key=fs::absolute(path); // Preserve kernel path semantics through any parent symlinks.
+    if (const auto found=entries_.find(key);found!=entries_.end()) { verify_entry(*found->second); return *found->second; }
+    auto entry=std::make_unique<Entry>(); entry->path=key;
+    entry->fd=::open(key.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    require(entry->fd>=0 && ::fstat(entry->fd,&entry->identity)==0 && S_ISREG(entry->identity.st_mode) && entry->identity.st_size>=0,
+      "native consumed file must be ordinary and readable");
+    verify_entry(*entry);
+    auto* result=entry.get(); entries_.emplace(key,std::move(entry)); return *result;
+  }
+  std::map<fs::path,std::unique_ptr<Entry>> entries_;
+};
+void native_exclusions(const fs::path& stage,const TargetManifestV1& target) {
+  for (const auto* name:{"hf_quant_config.json","headers","nvfp4-profile.json","colsplit-provenance.json"})
+    require(fs::symlink_status(stage/name).type()==fs::file_type::not_found,"native stage contains excluded entry");
+  if (target.overlay_sha256.empty()) for (const auto* name:{"overlay-manifest.json","overlay-provenance.json","overlay-verification.json"})
+    require(fs::symlink_status(stage/name).type()==fs::file_type::not_found,"native base contains overlay entry");
+}
+void native_final_boundary(const NativeReadSet& reads,const fs::path& stage,const TargetManifestV1& target) {
+  reads.verify(); native_exclusions(stage,target);
+}
+
 std::string canonical_sha(const Json& value) { return mirage::detail::sha256_hex(value.dump(-1, ' ', true)); }
 bool digest_string(const Json& value, std::size_t size = 64) {
   if (!value.is_string()) return false;
@@ -233,7 +311,7 @@ void validate_native_ledger(const Json& profile, const Json& plan, const Json& a
   const auto alignment=add(multiply(10,buffer_alignment-1),multiply(2,workspace_alignment-1));
   const auto resident=u64(profile.at("derivation_inputs").at("resident_pack_bytes"));
   const auto blocks=u64(profile.at("derivation_inputs").at("expert_block_count"));
-  require(blocks==7680,"native expert count differs");
+  require(resident==6473715712ULL && blocks==7680,"native registered resident/expert geometry differs");
   const Json prefill{{"per_row_arrays",2017984512},{"phase_region",1952321536},{"attention_scratch",1952321536},{"ffn_y_and_scratch",1410605056}};
   const Json expected_scratch{{"prefill",prefill},{"projection_workspace_bytes",52480},{"projection_workspace_shared",true},
     {"history_bank_bytes",payload},{"history_alignment_bytes",alignment},{"checkpoints_bytes",multiply(20,checkpoint)},
@@ -310,14 +388,17 @@ void validate_native_ledger(const Json& profile, const Json& plan, const Json& a
 
 }
 
-void validate_composition_package(const fs::path& stage, const TargetManifestV1& target, std::uint32_t rank) {
+static void validate_composition_package_impl(const fs::path& stage, const TargetManifestV1& target,
+                                              std::uint32_t rank, NativeReadSet* reads) {
+  const auto document_bytes=[&](const fs::path& path) { return reads ? reads->bytes(path) : legacy_document_bytes(path); };
+  const auto document=[&](const fs::path& path) { return mirage::detail::parse_strict_json(document_bytes(path)); };
   const bool native = attention_profile_for(target)==V41AttentionProfile::flash_1017_v1;
   const auto absent = [&](const char* name) {
     require(fs::symlink_status(stage/name).type()==fs::file_type::not_found,
             "native/base stage contains excluded entry");
   };
   const auto excluded = [&] {
-    if (native) for (const auto* name : {"hf_quant_config.json","headers","nvfp4-profile.json","colsplit-provenance.json"}) absent(name);
+    if (native) native_exclusions(stage,target);
     if (target.overlay_sha256.empty()) for (const auto* name : {"overlay-manifest.json","overlay-provenance.json","overlay-verification.json"}) absent(name);
   };
   excluded();
@@ -377,7 +458,7 @@ void validate_composition_package(const fs::path& stage, const TargetManifestV1&
     if (native && std::string_view(name)=="hf_quant_config.json") continue;
     bool found = false;
     for (const auto& file : source.at("files")) if (file.at("path") == name) {
-      require(!found && file.at("bytes") == fs::file_size(stage/name) &&
+      require(!found && file.at("bytes") == (native ? document_bytes(stage/name).size() : fs::file_size(stage/name)) &&
               file.at("sha256") == mirage::detail::sha256_hex(document_bytes(stage/name)), "composition source metadata bytes differ");
       found = true;
     }
@@ -528,6 +609,37 @@ void validate_composition_package(const fs::path& stage, const TargetManifestV1&
         profile.at("source_lock_sha256")==source_sha, "native runtime profile identity differs");
     const auto& facts=profile.at("derivation_inputs"); fields(facts,{"plan","resident_pack_bytes","expert_block_count"});
     same(facts.at("plan"),plan,"native retained plan JSON types differ");
+    require(u64(facts.at("resident_pack_bytes"))==6473715712ULL &&
+      u64(model.at("totals").at("resident_pack_bytes"))==6473715712ULL,"native registered resident size differs");
+    const auto resident_path=model.at("resident").at("relative_path").get<std::string>();
+    require(resident_path=="resident/index.json" && model.at("resident").at("index_sha256")==
+      mirage::detail::sha256_hex(document_bytes(stage/"model"/resident_path)),"native resident index byte pin differs");
+    const auto resident=document(stage/"model"/resident_path);
+    same(resident.at("identity"),identity,"native resident logical identity differs");
+    require(u64(resident.at("schema_version"))==1 && resident.at("package_kind")=="mirage-resident-execution-package" &&
+      resident.at("compiler_id")==(patched ? "mirage.deepseek_v41.native_overlay.v1" : "mirage.deepseek_v41.rank_resident.v1") &&
+      resident.at("plan_sha256")==mirage::detail::sha256_hex(document_bytes(stage/"model/plan.json")) &&
+      resident.at("pack_relative_path")=="resident.pack" && digest_string(resident.at("pack_sha256")) &&
+      u64(resident.at("pack_bytes"))==6473715712ULL && u64(resident.at("alignment"))==4096 &&
+      add(u64(resident.at("data_bytes")),u64(resident.at("padding_bytes")))==6473715712ULL &&
+      resident.at("views").is_array() && resident.at("views").size()==1219,
+      "native resident index geometry differs");
+    require(reads!=nullptr && reads->size(stage/"model/resident/resident.pack")==6473715712ULL,
+      "native ordinary resident pack size differs");
+    std::uint64_t resident_data=0; std::set<std::string> resident_ids;
+    std::vector<std::pair<std::uint64_t,std::uint64_t>> resident_extents;
+    for (const auto& view:resident.at("views")) {
+      const auto offset=u64(view.at("offset")), length=u64(view.at("length")), alignment=u64(view.at("alignment"));
+      require(length>0 && alignment>0 && (alignment&(alignment-1))==0 && offset%alignment==0 &&
+        add(offset,length)<=6473715712ULL && resident_ids.insert(view.at("view_id").get<std::string>()).second,
+        "native resident view extent/identity differs");
+      resident_data=add(resident_data,length); resident_extents.emplace_back(offset,length);
+    }
+    std::sort(resident_extents.begin(),resident_extents.end());
+    for (std::size_t i=1;i<resident_extents.size();++i)
+      require(add(resident_extents[i-1].first,resident_extents[i-1].second)<=resident_extents[i].first,"native resident views overlap");
+    require(resident_data==u64(resident.at("data_bytes")) &&
+      add(resident_extents.back().first,resident_extents.back().second)==6473715712ULL,"native resident data geometry differs");
     const auto expert_path=model.at("experts").at(0).at("relative_path").get<std::string>();
     require(safe_name(expert_path), "native expert index path differs");
     const auto expert=document(stage/"model"/expert_path);
@@ -693,6 +805,14 @@ void validate_composition_package(const fs::path& stage, const TargetManifestV1&
   // Actual payload and binding admission remains in native model activation.
 }
 
+void validate_composition_package(const fs::path& stage,const TargetManifestV1& target,std::uint32_t rank) {
+  if (attention_profile_for(target)==V41AttentionProfile::flash_1017_v1) {
+    NativeReadSet reads;
+    validate_composition_package_impl(stage,target,rank,&reads);
+    native_final_boundary(reads,stage,target);
+  } else validate_composition_package_impl(stage,target,rank,nullptr);
+}
+
 void admit_rank_execution(const fs::path& activation_path, const std::optional<TargetManifestV1>& target,
     std::uint32_t rank, const char* expert_backend,
     const std::function<void(V41AttentionProfile)>& create_plugins) {
@@ -700,9 +820,17 @@ void admit_rank_execution(const fs::path& activation_path, const std::optional<T
   auto attention=V41AttentionProfile::september_v1;
   if (target) {
     attention=attention_profile_for(*target);
-    if (attention==V41AttentionProfile::flash_1017_v1)
+    if (attention==V41AttentionProfile::flash_1017_v1) {
       require(expert_backend==nullptr || *expert_backend=='\0' || std::string_view(expert_backend)=="mxfp4",
               "native target conflicts with expert backend environment");
+      NativeReadSet reads;
+      require(mirage::detail::sha256_hex(reads.bytes(activation_path))==target->activation_sha256.at(rank),
+        "native activation pathname bytes differ from target");
+      validate_composition_package_impl(activation_path.parent_path(),*target,rank,&reads);
+      native_final_boundary(reads,activation_path.parent_path(),*target);
+      create_plugins(attention); // Retain all consumed descriptors through registration.
+      return;
+    }
     if (target->schema_version==3) validate_composition_package(activation_path.parent_path(),*target,rank);
   } else {
     const auto activation=document(activation_path);

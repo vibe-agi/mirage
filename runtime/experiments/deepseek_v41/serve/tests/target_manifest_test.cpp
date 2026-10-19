@@ -7,6 +7,10 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using J = nlohmann::json;
@@ -15,7 +19,10 @@ using mirage::experiments::deepseek_v41::serve::read_target_manifest;
 void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 // Host-only startup joins. Payload/binding execution stays in model activation;
 // these files exercise the production composition metadata admission seam.
-void composition_package_cases(const fs::path& dir, const J& schema2, bool native = false) {
+void composition_package_cases(const fs::path& dir, const J& schema2, bool native = false,
+    std::uint64_t resident_bytes = 6473715712ULL, std::uint64_t actual_pack_bytes = 6473715712ULL,
+    const char* review_mutation = nullptr, std::uint64_t resident_index_bytes = 0) {
+  const auto index_bytes=resident_index_bytes ? resident_index_bytes : resident_bytes;
   using mirage::detail::sha256_hex;
   using mirage::experiments::deepseek_v41::serve::validate_composition_package;
   const auto hash = [](const J& v) { return sha256_hex(v.dump(-1,' ',true)); };
@@ -58,6 +65,7 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
   std::size_t executed=0;
   for (const auto& name_case : name_cases) {
     if (native && (&name_case-name_cases.data())>=2) continue;
+    if (native && name_case.patched && (resident_bytes!=6473715712ULL || actual_pack_bytes!=6473715712ULL || index_bytes!=6473715712ULL || review_mutation)) continue;
     ++executed;
     const bool patched = name_case.patched;
     const auto& overlay_model = name_case.model_id;
@@ -189,8 +197,25 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
           {"model_id",source["model_id"]},{"revision",source["revision"]},{"tp_rank",0},{"source_layout_sha256",target["source_layout_sha256"]},
           {"kernel_layout_sha256",target["layout_sha256"]},{"index_sha256",source["audit"]["original_index_sha256"]},{"operands",plan["resident_operands"]}})}});
       write(stage/"package-identity.json",producer);
+      J resident;
+      if (patched) { std::ifstream in(stage/"model/resident/index.json"); in >> resident; }
+      else resident=J{{"pack_sha256",std::string(64,'c')},{"views",J::array()}};
+      while (resident["views"].size()<1219) resident["views"].push_back(J{{"view_id","synthetic.view."+std::to_string(resident["views"].size())}});
+      std::uint64_t resident_offset=0;
+      for (std::size_t i=0;i<resident["views"].size();++i) {
+        auto& view=resident["views"][i]; view["offset"]=resident_offset;
+        view["length"]=index_bytes>=1218*4096ULL ? (i==1218 ? index_bytes-resident_offset : 4096ULL) : (i==1218 ? index_bytes : 0ULL);
+        view["alignment"]=4096; resident_offset+=view["length"].get<std::uint64_t>();
+      }
+      resident.update(J{{"schema_version",1},{"package_kind","mirage-resident-execution-package"},
+        {"compiler_id",patched ? "mirage.deepseek_v41.native_overlay.v1" : "mirage.deepseek_v41.rank_resident.v1"},
+        {"identity",identity},{"plan_sha256",bytes_hash(stage/"model/plan.json")},{"pack_relative_path","resident.pack"},
+        {"pack_bytes",index_bytes},{"data_bytes",index_bytes},{"padding_bytes",0},{"alignment",4096}});
+      write(stage/"model/resident/index.json",resident);
+      { std::ofstream pack(stage/"model/resident/resident.pack",std::ios::binary); }
+      fs::resize_file(stage/"model/resident/resident.pack",actual_pack_bytes); // Ordinary sparse size/identity fixture; no payload claim.
       write(stage/"model/model.index.json",J{{"identity",identity},
-        {"totals",J{{"resident_pack_bytes",6473715712ULL}}},{"plan",J{{"index_sha256",bytes_hash(stage/"model/plan.json")}}},{"experts",J::array({J{{"relative_path","experts/index.json"},{"index_sha256",bytes_hash(stage/"model/experts/index.json")}}})}});
+        {"totals",J{{"resident_pack_bytes",resident_bytes}}},{"resident",J{{"relative_path","resident/index.json"},{"index_sha256",bytes_hash(stage/"model/resident/index.json")}}},{"plan",J{{"index_sha256",bytes_hash(stage/"model/plan.json")}}},{"experts",J::array({J{{"relative_path","experts/index.json"},{"index_sha256",bytes_hash(stage/"model/experts/index.json")}}})}});
       target["package_sha256"][0]=bytes_hash(stage/"model/model.index.json");
       J activation{{"schema_version",1},{"runtime_abi","mirage-model-runtime-v1"},{"target",identity},
         {"model_package_dir","model"},{"binding_receipt","binding.json"},{"model_index_sha256",target["package_sha256"][0]},
@@ -202,7 +227,7 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
       write(stage/"activation.json",activation); target["activation_sha256"][0]=bytes_hash(stage/"activation.json");
       if (patched) { J verification; std::ifstream in(stage/"overlay-verification.json"); in >> verification;
         verification["model_index_sha256"]=target["package_sha256"][0]; write(stage/"overlay-verification.json",verification); }
-      const J facts{{"plan",plan},{"resident_pack_bytes",6473715712ULL},{"expert_block_count",7680}};
+      const J facts{{"plan",plan},{"resident_pack_bytes",resident_bytes},{"expert_block_count",7680}};
       J profile{{"schema_version",1},{"kind","deepseek-v41-native-runtime-profile"},{"rank",0},
         {"architecture_profile",recipe["architecture_profile"]},{"attention_profile","flash_1017_v1"},
         {"source_lock_sha256",hash(source)},{"derivation_inputs",facts},{"activation",activation},
@@ -212,8 +237,8 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
       const auto term=[&](const char* name,std::uint64_t bytes,const char* source,bool loader,bool steady=true) {
         terms.push_back(J{{"name",name},{"bytes",bytes},{"source",source},{"loader_ledger",loader},{"steady_state",steady},{"note","synthetic CPU ledger"}});
       };
-      term("resident_mapped_source",6473715712ULL,"package",true,false);
-      term("resident_device_image",6476005376ULL,"package",true);
+      term("resident_mapped_source",resident_bytes,"package",true,false);
+      term("resident_device_image",((resident_bytes+2097152+1048575)/1048576)*1048576,"package",true);
       term("runtime_state_bank",16887802ULL,"plan",true); // 4*(1024+255)+2*(52480+255)+16 MiB
       term("runtime_state_bank_alignment",3060,"plan",true);
       term("expert_page_table",7680*24,"package",true); term("expert_store_scratch",67108864,"declared",true);
@@ -309,6 +334,13 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
       {"source_lock_sha256",hash(source)},{"tp_rank",0},{"model_index_sha256",target["package_sha256"][0]},{"files",files},{"replacement",receipt_replacement}};
     write(stage/"composition-receipt.json",receipt); write(stage/"target.json",target);
     auto admitted=read_target_manifest(stage/"target.json");
+    if (native && (resident_bytes!=6473715712ULL || actual_pack_bytes!=6473715712ULL || index_bytes!=6473715712ULL)) {
+      bool reached=false, refused=false;
+      try { mirage::experiments::deepseek_v41::serve::admit_rank_execution(stage/"activation.json",admitted,0,nullptr,[&](auto){reached=true;}); }
+      catch(const std::exception&) { refused=true; }
+      check(refused && !reached,"consistently resealed invalid native resident facts reached callback");
+      std::cout << "resealed native resident rejection PASS\n"; return;
+    }
     // All lock, manifest, receipt and native identity pins above follow the selected
     // names, so malformed names must fail semantic admission rather than stale hashes.
     bool accepted = false;
@@ -323,6 +355,59 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
       reached=true; check(profile==(native ? V41AttentionProfile::flash_1017_v1 : V41AttentionProfile::september_v1),"admission selected wrong attention");
     });
     check(reached,"admission never reached plugin creation");
+    if (native && !patched) {
+      const auto mutation_case=[&](const char* mode) {
+        // The expert-index FD is a controlled phase barrier: config/source and
+        // literal bytes were authenticated before that file is opened. The
+        // existing long expert checks leave time for the independent mutator.
+        struct stat expert_identity{}; check(::stat((stage/"model/experts/index.json").c_str(),&expert_identity)==0,"expert identity missing");
+        const bool pack_change=std::string(mode)=="pack-in-place";
+        const auto changed_path=stage/(pack_change ? "model/resident/resident.pack" : std::string(mode)=="literal-in-place" ? "literal-inputs/rope-generation-receipt.json" : "config.json");
+        std::string original; { std::ifstream in(changed_path,std::ios::binary); if (pack_change) original.push_back(static_cast<char>(in.get())); else original.assign(std::istreambuf_iterator<char>(in),{}); }
+        std::atomic<bool> ready=false, stop=false, mutated=false, mutated_at_callback=false;
+        std::atomic<std::int64_t> opened_us=-1, mutation_us=-1, callback_us=-1;
+        const auto start=std::chrono::steady_clock::now();
+        const auto elapsed=[&] { return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count(); };
+        std::exception_ptr mutation_error;
+        std::thread changer([&] {
+          ready.store(true);
+          try {
+            while (!stop.load()) {
+              bool opened=false;
+              for (int fd=3;fd<256;++fd) { struct stat current{};
+                if (::fstat(fd,&current)==0 && current.st_dev==expert_identity.st_dev && current.st_ino==expert_identity.st_ino) { opened=true; break; }
+              }
+              if (opened) {
+                opened_us.store(elapsed());
+                if (std::string(mode)=="replace") {
+                  { std::ofstream out(stage/"config.replacement"); out << "{}"; }
+                  fs::rename(stage/"config.replacement",changed_path);
+                } else { std::fstream out(changed_path,std::ios::in|std::ios::out|std::ios::binary); out.put(' '); out.flush(); }
+                mutation_us.store(elapsed()); mutated.store(true); break;
+              }
+              std::this_thread::yield();
+            }
+          } catch(...) { mutation_error=std::current_exception(); }
+        });
+        while (!ready.load()) std::this_thread::yield();
+        reached=false; bool refused=false; std::string refusal;
+        try { admit_rank_execution(stage/"activation.json",admitted,0,nullptr,[&](auto) {
+          callback_us.store(elapsed()); mutated_at_callback.store(mutated.load()); reached=true;
+        }); }
+        catch(const std::exception& e) { refused=true; refusal=e.what(); }
+        stop.store(true); changer.join();
+        if (pack_change) { std::fstream out(changed_path,std::ios::in|std::ios::out|std::ios::binary); out << original; }
+        else { std::ofstream out(changed_path,std::ios::binary|std::ios::trunc); out << original; }
+        if (mutation_error) std::rethrow_exception(mutation_error);
+        check(mutated.load(),"controlled admission mutation phase not reached");
+        if (!refused || reached) throw std::runtime_error("changed consumed file reached plugin callback: "+std::string(mode)+
+          " expert_open_us="+std::to_string(opened_us.load())+" mutation_us="+std::to_string(mutation_us.load())+
+          " callback_us="+std::to_string(callback_us.load())+" callback_observed_mutated="+std::to_string(mutated_at_callback.load()));
+        check(refusal=="native consumed file identity changed during admission","controlled mutation missed final identity boundary");
+      };
+      if (review_mutation) { mutation_case(review_mutation); std::cout << "controlled mutation rejection PASS\n"; return; }
+      mutation_case("replace"); mutation_case("in-place"); mutation_case("literal-in-place"); mutation_case("pack-in-place");
+    }
     if (native) {
       // Bootstrap owns this typed snapshot. Replacing the operator path cannot
       // change the target later used by activation or its attention selection.
@@ -361,6 +446,11 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
       mutate("source-verification.json",[](auto& doc){doc["acquisition_sha256"]=std::string(64,'9');});
       mutate("literal-provenance.json",[](auto& doc){doc["original_receipt_sha256"]["rope-generation-receipt.json"]=std::string(64,'9');});
       mutate("kernel-layout.json",[](auto& doc){doc["views"][0]["shape"][0]=1;});
+      J resident; { std::ifstream in(stage/"model/resident/index.json"); in >> resident; }
+      auto mismatched=resident; mismatched["pack_bytes"]=1; write(stage/"model/resident/index.json",mismatched);
+      reject_before_plugins(admitted,nullptr); write(stage/"model/resident/index.json",resident);
+      fs::resize_file(stage/"model/resident/resident.pack",6473715711ULL); reject_before_plugins(admitted,nullptr);
+      fs::resize_file(stage/"model/resident/resident.pack",6473715712ULL);
     }
     const auto rejects=[&] { bool rejected=false; try { validate_composition_package(stage,admitted,0); } catch (const std::exception&) { rejected=true; } check(rejected,"stale composition package accepted"); };
     auto bad=receipt; bad.erase("replacement"); write(stage/"composition-receipt.json",bad); rejects();
@@ -377,12 +467,21 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
   std::cout << (native ? "native composition package " : "composition package names ") << executed << " cases PASS\n";
 }
 
-int main() {
+int main(int argc, char** argv) {
   const auto dir = fs::temp_directory_path() / ("mirage-target-manifest-" + std::to_string(getpid()));
   fs::create_directory(dir);
   const auto path = dir / "target.json";
   std::size_t cases = 0;
   try {
+    if (argc==2) {
+      std::ifstream in(MIRAGE_NATIVE_TARGET_FIXTURE_PATH); const J native=J::parse(in);
+      const std::string mode=argv[1];
+      if (mode=="--review-resident") composition_package_cases(dir,native,true,1,1);
+      else if (mode=="--review-resident-index") composition_package_cases(dir,native,true,6473715712ULL,6473715712ULL,nullptr,1);
+      else if (mode=="--review-pack") composition_package_cases(dir,native,true,6473715712ULL,1);
+      else composition_package_cases(dir,native,true,6473715712ULL,6473715712ULL,argv[1]);
+      fs::remove_all(dir); return 0;
+    }
     std::ifstream input(MIRAGE_TARGET_FIXTURE_PATH);
     const J schema1 = J::parse(input);
     auto accepts = [&](const std::string& text, bool valid) {
@@ -520,6 +619,9 @@ int main() {
       auto changed=native_json; changed[field]="unsupported"; accepts(changed.dump(),false);
     }
     composition_package_cases(dir,native_json,true);
+    composition_package_cases(dir,native_json,true,1,1);
+    composition_package_cases(dir,native_json,true,6473715712ULL,1);
+    composition_package_cases(dir,native_json,true,6473715712ULL,6473715712ULL,nullptr,1);
     composition_package_cases(dir,schema2);
     fs::remove(path);
     bool rejected = false; try { static_cast<void>(read_target_manifest(path)); } catch (const std::exception&) { rejected = true; }

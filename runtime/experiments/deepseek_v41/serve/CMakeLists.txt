@@ -102,7 +102,7 @@ target_include_directories(mirage_deepseek_v41_target_manifest PUBLIC ${CMAKE_CU
 target_link_libraries(mirage_deepseek_v41_target_manifest PUBLIC nlohmann_json::nlohmann_json mirage_sha256)
 target_compile_options(mirage_deepseek_v41_target_manifest PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(mirage_deepseek_v41_target_manifest_test tests/target_manifest_test.cpp)
-target_link_libraries(mirage_deepseek_v41_target_manifest_test PRIVATE mirage_deepseek_v41_target_manifest mirage_sha256)
+target_link_libraries(mirage_deepseek_v41_target_manifest_test PRIVATE mirage_deepseek_v41_target_manifest mirage_sha256 Threads::Threads)
 target_compile_options(mirage_deepseek_v41_target_manifest_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_compile_definitions(mirage_deepseek_v41_target_manifest_test PRIVATE
   MIRAGE_TARGET_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/target-schema1.json"
