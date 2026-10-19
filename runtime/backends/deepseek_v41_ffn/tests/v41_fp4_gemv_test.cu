@@ -160,11 +160,22 @@ AotCubins load_aot(const std::string& directory) {
     result.glue = read_file(directory + "/glue.cubin");
   }
   const std::array<std::pair<const Image*, const char*>, 5> pins{{
+#ifdef MIRAGE_V41_FP4_TEST_EMBEDDED
+      // CMake admits the actual source-build artifacts before embedding them.
+      // Their hashes can differ from the historical compiler's cubins below.
+      {&result.quant_hidden, e::quant_hidden_cubin_sha256},
+      {&result.gemm_up, e::gemm_up_cubin_sha256},
+      {&result.quant_swiglu, e::quant_swiglu_cubin_sha256},
+      {&result.gemm_down, e::gemm_down_cubin_sha256},
+      {&result.glue, e::glue_cubin_sha256},
+#else
       {&result.quant_hidden, "0226f36a130d6994569282245a27b891b106754f39e63019a8d682654ceb10f7"},
       {&result.gemm_up, "7c7d2e4bec02a47ba29d2ff0bc8d3f9e59e5259d5e6f69387ade8fbf8e079858"},
       {&result.quant_swiglu, "e2a9f4a1a7721367cdac964092e625f0a3e64a04098f2eff3a53ea40d7f9a9de"},
       {&result.gemm_down, "d4a8e2b263a76b934f6e343d9875cf259e5019815b9157462bfaca66314f9b85"},
-      {&result.glue, "1ce80665aab623d5fd951ea018077b4c65820e8fe0f62b0c1e46a995d3b5fed0"}}};
+      {&result.glue, "1ce80665aab623d5fd951ea018077b4c65820e8fe0f62b0c1e46a995d3b5fed0"},
+#endif
+  }};
   for (const auto& [image, digest] : pins) {
     if (image->bytes.empty()) throw std::runtime_error("admitted cubins not available (--cubins=DIR)");
     if (sha256(image->bytes) != digest)
