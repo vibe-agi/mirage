@@ -1,5 +1,6 @@
 #include "target_manifest.hpp"
 #include "sha256.hpp"
+#include "../../../../modules/expert_transport/transport.hpp"
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
@@ -14,7 +15,7 @@ using mirage::experiments::deepseek_v41::serve::read_target_manifest;
 void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 // Host-only startup joins. Payload/binding execution stays in model activation;
 // these files exercise the production composition metadata admission seam.
-void composition_package_cases(const fs::path& dir, const J& schema2) {
+void composition_package_cases(const fs::path& dir, const J& schema2, bool native = false) {
   using mirage::detail::sha256_hex;
   using mirage::experiments::deepseek_v41::serve::validate_composition_package;
   const auto hash = [](const J& v) { return sha256_hex(v.dump(-1,' ',true)); };
@@ -24,7 +25,8 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
   std::ifstream probe_input(MIRAGE_LAYOUT_PROBE_PATH);
   const std::string probe((std::istreambuf_iterator<char>(probe_input)),{});
   const auto begin=probe.find("R\"JSON("); const auto end=probe.find(")JSON\"",begin);
-  const auto kernel_layout=J::parse(probe.substr(begin+7,end-begin-7));
+  auto kernel_layout=J::parse(probe.substr(begin+7,end-begin-7));
+  if (native) { std::ifstream in(profiles/"deepseek_v41_mxfp4_layout.json"); in >> kernel_layout; }
   struct NameCase { bool patched; std::string model_id; std::string filename; bool valid; };
   const std::vector<NameCase> name_cases{
     {false,"compatible/patch","patch.safetensors",true},
@@ -53,16 +55,20 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
     {true,"compatible/patch name","patch.safetensors",false},
     {true,std::string(257,'a'),"patch.safetensors",false},
   };
+  std::size_t executed=0;
   for (const auto& name_case : name_cases) {
+    if (native && (&name_case-name_cases.data())>=2) continue;
+    ++executed;
     const bool patched = name_case.patched;
     const auto& overlay_model = name_case.model_id;
     const auto& overlay_filename = name_case.filename;
-    const auto stage = dir/(patched ? "patched" : "base"); fs::create_directories(stage/"model");
+    const auto stage = dir/(native ? (patched ? "native-patched" : "native-base") : (patched ? "patched" : "base")); fs::create_directories(stage/"model");
     J source_files=J::array(); J source;
     for (const auto* name : {"config.json","hf_quant_config.json","model.safetensors.index.json"}) {
+      if (native && std::string(name)=="hf_quant_config.json") continue;
       J doc=J::object();
       if (std::string(name)!="model.safetensors.index.json") {
-        std::ifstream in(profiles/(std::string(name)=="config.json" ? "deepseek_v41_nvfp4_config.json" : "deepseek_v41_nvfp4_quant.json")); in >> doc;
+        std::ifstream in(profiles/(std::string(name)=="config.json" ? (native ? "deepseek_v41_flash_1017_native_config.json" : "deepseek_v41_nvfp4_config.json") : "deepseek_v41_nvfp4_quant.json")); in >> doc;
       }
       write(stage/name,doc);
       source_files.push_back(J{{"path",name},{"bytes",fs::file_size(stage/name)},{"sha256",bytes_hash(stage/name)}});
@@ -71,19 +77,25 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
     }
     source_files.insert(source_files.begin()+1,J{{"path","fixture.safetensors"},{"bytes",1},{"sha256",std::string(64,'a')}});
     source["model_id"]="compatible/base"; source["revision"]=std::string(40,'1'); source["files"]=source_files;
+    if (native) { source["model_id"]=schema2["model_id"]; source["revision"]=schema2["source_revision"]; }
     source["tokenizer_sha256"]="c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b";
     source["audit"]=J{{"model_id",source["model_id"]},{"revision",source["revision"]},{"original_index_sha256",std::string(64,'a')},
       {"normalized_index_sha256",std::string(64,'a')},{"source_layout_sha256",std::string(64,'b')},{"declared_bytes",1},{"observed_bytes",1},
       {"inspection_inventory_sha256",std::string(64,'a')},{"shard_headers_sha256",J{{"fixture.safetensors",std::string(64,'a')}}}};
     J recipe{{"schema_version",1},{"kind","mirage.model-composition"},{"architecture_profile","deepseek-v41-flash-nvfp4-sm121a-v1"},
       {"served_model","custom/model"},{"base",J{{"model_id",source["model_id"]},{"revision",source["revision"]}}},{"overlay",nullptr}};
+    if (native) recipe["architecture_profile"]=schema2["architecture_profile"];
     J replacement=nullptr, manifest, identity{{"model_id",source["model_id"]},{"revision",source["revision"]},
       {"source_layout_sha256",std::string(64,'b')},{"tokenizer_sha256",source["tokenizer_sha256"]}};
+    if (native) identity.update(J{{"target_sm","sm_121"},{"kernel_plugin_abi",1},{"checkpoint_storage_dtype","mixed-native"},
+      {"compute_dtype","bf16"},{"accumulation_dtype","fp32"},{"router_scoring_dtype","fp32"}});
     J receipt_replacement=nullptr;
     if (patched) {
       recipe["overlay"]=J{{"kind","tensor-replace"},{"model_id",overlay_model},{"revision",std::string(40,'2')},{"filename",overlay_filename},{"sha256",std::string(64,'d')}};
-      const J scale{{"name","layers.10.attn.wo_b.scale"},{"dtype","F8_E8M0"},{"shape",{160,256}},{"offset",128},{"length",40960}};
-      const J tensor{{"name","layers.10.attn.wo_b.weight"},{"dtype","F8_E4M3"},{"shape",{5120,8192}},{"offset",41088},{"length",41943040}};
+      J scale{{"name","layers.10.attn.wo_b.scale"},{"dtype","F8_E8M0"},{"shape",{160,256}},{"offset",128},{"length",40960}};
+      J tensor{{"name","layers.10.attn.wo_b.weight"},{"dtype","F8_E4M3"},{"shape",{5120,8192}},{"offset",41088},{"length",41943040}};
+      // Lexically first tensor need not be physically first in safetensors.
+      if (native) { scale["offset"]=41943168; tensor["offset"]=128; }
       replacement=J{{"file",J{{"path",overlay_filename},{"bytes",41984128},{"sha256",std::string(64,'d')}}},{"header_sha256",std::string(64,'a')},
         {"tensors",J::array({scale,tensor})},{"transform","tp2-rowwise-column-halves-v1"}};
       auto observed=tensor; observed["sha256"]=std::string(64,'e'); observed["rank_sha256"]={std::string(64,'f'),std::string(64,'a')};
@@ -91,8 +103,15 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
       J patch{{"repository",overlay_model},{"revision",std::string(40,'2')},{"filename",overlay_filename},{"bytes",41984128},
         {"sha256",std::string(64,'d')},{"header_sha256",std::string(64,'a')},{"tensors",J::array({observed_scale,observed})}};
       manifest=J{{"base_identity",identity},{"patch",patch},{"transform",J{{"id","tp2-rowwise-column-halves-v1"},{"world_size",2},{"affected_tensors",J::array({scale["name"],tensor["name"]})}}}};
+      if (native) {
+        manifest["schema_version"]=1; manifest["kind"]="deepseek-v41-native-overlay-content";
+        manifest["ranks"]=J::array();
+        for (int rank=0;rank<2;++rank) manifest["ranks"].push_back(J{{"tp_rank",rank},{"resident_pack_sha256",std::string(64,'a')},
+          {"content",J{{"synthetic-base-evidence.json",J{{"bytes",1},{"sha256",std::string(64,'b')}}}}}});
+        manifest["patch"]["prefix_bytes"]=128;
+      }
       identity["model_id"]=overlay_model; identity["revision"]=std::string(40,'2')+"+native."+hash(manifest);
-      identity["source_layout_sha256"]=hash(J{{"base_layout",std::string(64,'b')},{"patch",patch},{"transform",manifest["transform"]}});
+      identity["source_layout_sha256"]=hash(J{{"base_layout",std::string(64,'b')},{"patch",manifest["patch"]},{"transform",manifest["transform"]}});
       write(stage/"overlay-manifest.json",manifest);
       write(stage/"overlay-provenance.json",J{{"tp_rank",0},{"manifest_sha256",hash(manifest)}});
       const J view_source{{"name",tensor["name"]},{"shard",overlay_filename},{"offset",tensor["offset"]},{"length",tensor["length"]},{"sha256",observed["sha256"]}};
@@ -103,11 +122,13 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
       receipt_replacement=J{{"sha256",std::string(64,'d')},{"transform","tp2-rowwise-column-halves-v1"},{"manifest_sha256",hash(manifest)}};
     }
     J lock{{"schema_version",1},{"kind","mirage.model-composition-lock"},{"recipe",recipe},{"source",source},{"replacement",replacement}};
+    if (native) lock["schema_version"]=2;
     lock["composition_sha256"]=hash(lock); write(stage/"composition-lock.json",lock); write(stage/"source-lock.json",source);
     J target=schema2;
     target["build_id"]=hash(J{{"compiler_id","mirage.deepseek_v41.nvfp4.v1"},{"package_schema_version",1},
       {"target_sm",target["target_sm"]},{"kernel_id",target["kernel_id"]},{"quantization_id",target["quantization_id"]},
-      {"kernel_layout_sha256",target["layout_sha256"]},{"scratch_bytes",kernel_layout["scratch_bytes"]},{"alignment",kernel_layout["alignment"]}});
+      {"kernel_layout_sha256",target["layout_sha256"]},{"scratch_bytes",kernel_layout[native ? "workspace_bytes_per_token" : "scratch_bytes"]},{"alignment",kernel_layout["alignment"]}});
+    if (native) target["build_id"]=schema2["build_id"];
     target["schema_version"]=3; target["architecture_profile"]=recipe["architecture_profile"];
     target["composition_sha256"]=lock["composition_sha256"]; target["source_layout_sha256"]=std::string(64,'b');
     target["model_id"]=source["model_id"]; target["source_revision"]=source["revision"]; target["served_model"]=recipe["served_model"];
@@ -118,7 +139,7 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
     target["activation_sha256"][0]=bytes_hash(stage/"activation.json");
     if (patched) write(stage/"overlay-verification.json",J{{"tp_rank",0},{"manifest_sha256",hash(manifest)},
       {"model_index_sha256",target["package_sha256"][0]},{"pack_sha256",std::string(64,'c')}});
-    const J source_receipt{{"schema_version",1},{"kind","deepseek-v41-nvfp4-source-acquisition"},
+    const J source_receipt{{"schema_version",1},{"kind",native ? "deepseek-v41-native-source-acquisition" : "deepseek-v41-nvfp4-source-acquisition"},
       {"model_id",source["model_id"]},{"revision",source["revision"]},{"payload_verified",true},
       {"source_tree","composition-lock-adopted-local"},{"source_lock_sha256",hash(source)},{"files",source_files}};
     write(stage/"package-identity.json",J{{"tp_rank",0},{"model_id",source["model_id"]},{"revision",source["revision"]},
@@ -127,11 +148,164 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
       {"quantization_id",target["quantization_id"]},{"build_identity_sha256",target["build_id"]},{"gate_sha256",nullptr},
       {"source_receipt_sha256",sha256_hex(source_receipt.dump(2,' ',true)+"\n")}});
     for (const auto* name : {"binding.json","memory-budget.json","mounts.json","nvfp4-profile.json"}) write(stage/name,J::object());
+    if (native) {
+      fs::remove(stage/"nvfp4-profile.json");
+      J producer; { std::ifstream in(stage/"package-identity.json"); in >> producer; }
+      producer.erase("gate_sha256"); producer["schema_version"]=1; producer["kind"]="deepseek-v41-native-rank-package";
+      producer["architecture_profile"]=recipe["architecture_profile"]; producer["attention_profile"]="flash_1017_v1";
+      producer["config_sha256"]=source["config_sha256"]; write(stage/"package-identity.json",producer);
+      J plan{{"identity",identity},{"buffers",J::array()},{"resident_operands",J::array()},
+        {"nodes",J::array()},{"routed_domains",J::array()}};
+      plan["identity"]["graph_variant"]="deepseek-v41-flash-1017-text-decode-tp2-rank0";
+      const J provider{{"execution_topology","spmd-tp2-ep2-v1"},{"tp_world_size",2},{"tp_rank",0},
+        {"local_heads",32},{"csa2_head_chunk",16},{"csa2_launches_per_rank",2},{"local_index_heads",16},
+        {"local_o_groups",4},{"vocab_shard",{0,64640}},{"expert_owner_range",{0,192}},
+        {"engram_row_store","verified-random-access-artifact-v1"},{"attention_profile","flash_1017_v1"},
+        {"collectives",J{{"embedding","bf16-all-reduce"},{"engram_rows","bf16-all-reduce"},
+          {"index_score","bf16-all-reduce"},{"wo_b","fp32-all-reduce"},{"routed_experts","fp32-all-reduce"},{"lm_head","fp32-all-gather"}}}};
+      plan["limits"]=J{{"max_positions",1048576},{"max_sessions",1}};
+      plan["buffers"].push_back(J{{"buffer_id","state.layer.0.window_kv"},{"storage","session-state"},{"bytes",1024},{"alignment",256},{"shape",{1,512}}});
+      for (int layer=0;layer<40;++layer) {
+        plan["nodes"].push_back(J{{"node_kind","routed-expert"},{"kernel_id",target["kernel_id"]},{"workspace_bytes",52480},{"workspace_alignment",256}});
+        plan["routed_domains"].push_back(J{{"layer_id",layer},{"expert_count",384},{"owned_expert_start",0},{"owned_expert_count",192},
+          {"expert_kernel_id",target["kernel_id"]},{"quantization_id",target["quantization_id"]}});
+      }
+      J expert{{"blocks",J::array()}};
+      for (int layer=0;layer<40;++layer) for (int e=0;e<192;++e) expert["blocks"].push_back(J{
+        {"layer_id",layer},{"expert_id",e},{"stored_bytes",18800640},{"useful_bytes",18800640},{"padding_bytes",0},{"tensors",kernel_layout["views"]}});
+      write(stage/"model/experts/index.json",expert);
+      J graph{{"config_canonical_sha256",source["config_sha256"]},{"provider_contract",provider}};
+      for (const auto* name : {"buffers","resident_operands","nodes","routed_domains"}) graph[name]=plan[name];
+      plan["identity"]["graph_sha256"]=hash(graph); identity=plan["identity"];
+      write(stage/"model/plan.json",plan); { std::ofstream out(stage/"model/plan.json",std::ios::app); out << '\n'; }
+      auto original_plan=plan; original_plan["identity"]["model_id"]=source["model_id"]; original_plan["identity"]["revision"]=source["revision"];
+      original_plan["identity"]["source_layout_sha256"]=target["source_layout_sha256"];
+      producer.update(J{{"target_sm","sm_121"},{"code_arch","sm_121a"},{"layout_sha256",target["layout_sha256"]},
+        {"index_sha256",source["audit"]["original_index_sha256"]},{"original_index_sha256",source["audit"]["original_index_sha256"]},
+        {"normalized_index_sha256",source["audit"]["normalized_index_sha256"]},{"source_inventory_sha256",source["audit"]["inspection_inventory_sha256"]},
+        {"plan_sha256",sha256_hex(original_plan.dump(2,' ',true)+"\n")},{"tokenizer_sha256",source["tokenizer_sha256"]},
+        {"source_operand_manifest_sha256",std::string(64,'a')},{"physical_manifest_sha256",std::string(64,'a')},
+        {"resident_inputs_sha256",hash(J{{"schema_version",1},{"kind","deepseek-v41-rank-resident-inputs"},
+          {"model_id",source["model_id"]},{"revision",source["revision"]},{"tp_rank",0},{"source_layout_sha256",target["source_layout_sha256"]},
+          {"kernel_layout_sha256",target["layout_sha256"]},{"index_sha256",source["audit"]["original_index_sha256"]},{"operands",plan["resident_operands"]}})}});
+      write(stage/"package-identity.json",producer);
+      write(stage/"model/model.index.json",J{{"identity",identity},
+        {"totals",J{{"resident_pack_bytes",6473715712ULL}}},{"plan",J{{"index_sha256",bytes_hash(stage/"model/plan.json")}}},{"experts",J::array({J{{"relative_path","experts/index.json"},{"index_sha256",bytes_hash(stage/"model/experts/index.json")}}})}});
+      target["package_sha256"][0]=bytes_hash(stage/"model/model.index.json");
+      J activation{{"schema_version",1},{"runtime_abi","mirage-model-runtime-v1"},{"target",identity},
+        {"model_package_dir","model"},{"binding_receipt","binding.json"},{"model_index_sha256",target["package_sha256"][0]},
+        {"limits",J{{"sessions",1},{"positions",1048576},{"cuda_uma_ceiling_bytes",1}}},
+        {"expert_pools",J::array({J{{"pool_id","text-routed"},{"kernel_id",target["kernel_id"]},{"quantization_id",target["quantization_id"]},
+          {"slots",192},{"stream_slots",192},{"demand_slots",1},{"prewarm_blocks",0}}})},
+        {"io",J{{"mode","io-uring-direct"},{"queue_depth",384},{"register_files",true},{"register_buffers","disabled"}}},
+        {"integrity",J{{"activation","verified-model-binding"},{"fault","retained-fd"}}}};
+      write(stage/"activation.json",activation); target["activation_sha256"][0]=bytes_hash(stage/"activation.json");
+      if (patched) { J verification; std::ifstream in(stage/"overlay-verification.json"); in >> verification;
+        verification["model_index_sha256"]=target["package_sha256"][0]; write(stage/"overlay-verification.json",verification); }
+      const J facts{{"plan",plan},{"resident_pack_bytes",6473715712ULL},{"expert_block_count",7680}};
+      J profile{{"schema_version",1},{"kind","deepseek-v41-native-runtime-profile"},{"rank",0},
+        {"architecture_profile",recipe["architecture_profile"]},{"attention_profile","flash_1017_v1"},
+        {"source_lock_sha256",hash(source)},{"derivation_inputs",facts},{"activation",activation},
+        {"activation_sha256",hash(activation)},{"memory_budget",J::object()},{"memory_budget_sha256",hash(J::object())}};
+      const J prefill{{"per_row_arrays",2017984512},{"phase_region",1952321536},{"attention_scratch",1952321536},{"ffn_y_and_scratch",1410605056}};
+      J terms=J::array();
+      const auto term=[&](const char* name,std::uint64_t bytes,const char* source,bool loader,bool steady=true) {
+        terms.push_back(J{{"name",name},{"bytes",bytes},{"source",source},{"loader_ledger",loader},{"steady_state",steady},{"note","synthetic CPU ledger"}});
+      };
+      term("resident_mapped_source",6473715712ULL,"package",true,false);
+      term("resident_device_image",6476005376ULL,"package",true);
+      term("runtime_state_bank",16887802ULL,"plan",true); // 4*(1024+255)+2*(52480+255)+16 MiB
+      term("runtime_state_bank_alignment",3060,"plan",true);
+      term("expert_page_table",7680*24,"package",true); term("expert_store_scratch",67108864,"declared",true);
+      term("aux_slot_state",0,"plan",false); term("checkpoints",20*1024,"plan",false); term("swap_scratch",0,"plan",false);
+      term("prefill_workspace",3970306048ULL,"declared",false); term("engram_row_cache",1071378432,"declared",true);
+      term("expert_store_metadata",16777216,"declared",true); term("cuda_context_collectives",2000000000,"declared",false);
+      term("runtime_warmup",1700000000,"measured",false);
+      const char* notes[]{
+        "released right after device placement, before the Arena",
+        "round_up(resident + 2 MiB alignment slack, 1 MiB)",
+        "4 resident states: sum((bytes + alignment - 1) x persistent multiplicity; shared scratch x 1) + 2 x (max node workspace + max workspace alignment - 1) + 16 MiB native metadata reserve (launch arrays, bank and optional side-fork records); computed admission ceiling, exact native payload admission required",
+        "physical arena alignment bound: 2 x (states + 1) x (max buffer alignment - 1) + 2 x (max workspace alignment - 1)",
+        "",
+        "owner ExpertStoreFactory host scratch (V3)",
+        "resident state bank: no parked auxiliary prefixes",
+        "8 main + 4 x 3 other resident states: checkpoints of (40 window rings + compressor tails)",
+        "slot switch scratch: the largest single parked buffer prefix",
+        "V8 WorkspaceModel: per_row_arrays 2017984512, phase_region 1952321536, attention_scratch 1952321536, ffn_y_and_scratch 1410605056",
+        "EngramRowService upper bound, both tables (V9), declared as ModelArtifactFactory.additional_allocation_bytes",
+        "Expert store tables and io_uring rings (V7)",
+        "CUDA context, cuBLAS 32 MiB, NCCL/RDMA, pinned staging, heaps",
+        "V3 window3 (v3f, NCCL_MAX_NCHANNELS=16): warm-up start to end 1,559 MB per rank (1,605 MB at 64 channels), rank 0 = rank 1; GPU +1,055 MiB at the first layer-major prefill (modules, local memory, cuBLAS) + ~0.43 GiB host; nothing grows after ready; declared max + ~6%"};
+      for (std::size_t i=0;i<terms.size();++i) terms[i]["note"]=notes[i];
+      J budget{{"schema_version",1},{"kind","mirage-memory-budget-rule-h-v1"},{"model_index_sha256",target["package_sha256"][0]},
+        {"plan_sha256",bytes_hash(stage/"model/plan.json")},{"tp_rank",0},{"slot_bytes",18800640},{"minimum_slots",192},
+        {"maximum_slots",7680},{"stream_slots",192},{"external_baseline_bytes",11589934592ULL},{"os_floor_bytes",8589934592ULL},{"terms",terms}};
+      std::uint64_t steady=192ULL*18800640,outside=0;
+      for (const auto& t:terms) if (t["steady_state"]) { steady+=t["bytes"].get<std::uint64_t>(); if (!t["loader_ledger"]) outside+=t["bytes"].get<std::uint64_t>(); }
+      const std::uint64_t available=130661142528ULL-8589934592ULL-11589934592ULL;
+      const auto slots=(available-steady)/18800640;
+      auto rule_terms=terms; rule_terms.push_back(J{{"name","expert_streaming_ring"},{"bytes",192ULL*18800640},{"source","declared"},
+        {"loader_ledger",true},{"steady_state",true},{"note","192 ring slots in the Expert Arena"}});
+      J rule{{"mem_total_bytes",130661142528ULL},{"os_floor_bytes",8589934592ULL},{"external_baseline_bytes",11589934592ULL},
+        {"available_bytes",available},{"fixed_steady_state_bytes",steady},{"expert_slots",slots},{"stream_slots",192},
+        {"expert_arena_bytes",slots*18800640},{"slot_bytes",18800640},{"headroom_bytes",available-steady-slots*18800640},
+        {"cuda_uma_ceiling_bytes",available-outside},{"terms",rule_terms}};
+      activation["limits"]["cuda_uma_ceiling_bytes"]=available-outside; activation["expert_pools"][0]["slots"]=slots; activation["io"]["queue_depth"]=slots+192;
+      write(stage/"activation.json",activation); target["activation_sha256"][0]=bytes_hash(stage/"activation.json");
+      profile["activation"]=activation; profile["activation_sha256"]=hash(activation); profile["memory_budget"]=budget; profile["memory_budget_sha256"]=hash(budget);
+      profile.update(J{{"resident_states",4},{"positions",{1048576,1048576,1048576,1048576}},{"active_limit",4},{"mem_total_bytes",130661142528ULL},
+        {"additional_host_reserve_bytes",8589934592ULL},{"kernel_id",target["kernel_id"]},{"quantization_id",target["quantization_id"]},
+        {"kernel_layout_sha256",target["layout_sha256"]},{"target_sm","sm_121"},{"code_arch","sm_121a"},{"kernel_plugin_abi",1},
+        {"slot_bytes",18800640},{"slot_count",slots},{"stream_slots",192},{"protected_floor_bytes",8589934592ULL},
+        {"headroom_bytes",8589934592ULL+rule["headroom_bytes"].get<std::uint64_t>()},{"rule_h",rule},
+        {"scratch",J{{"prefill",prefill},{"projection_workspace_bytes",52480},{"projection_workspace_shared",true},
+          {"history_bank_bytes",16887802},{"history_alignment_bytes",3060},{"checkpoints_bytes",20480},{"expert_store_scratch_bytes",67108864},
+          {"streaming_ring_bytes",192ULL*18800640},{"plan_maximum_node_workspace_bytes",52480},{"node_workspace_copies",2},{"native_metadata_reserve_bytes",16777216}}},
+        {"deployment",J::object()},{"scheduling",J{{"joint_decode",0},{"speculation",false},{"lookahead",false},{"prefill_overlap",true},
+          {"prefill_mode","fixed"},{"quantum",16384},{"duty_percent",75},{"paired_gathered_quant",false}}}});
+      profile["deployment_sha256"]=hash(J{{"source",profile["deployment"]},{"activation_sha256",profile["activation_sha256"]},
+        {"memory_budget_sha256",profile["memory_budget_sha256"]},{"architecture_profile",recipe["architecture_profile"]},
+        {"source_lock_sha256",hash(source)},{"kernel_layout_sha256",target["layout_sha256"]},{"rank",0},{"positions",profile["positions"]},
+        {"scratch",profile["scratch"]},{"scheduling",profile["scheduling"]}});
+      write(stage/"memory-budget.json",budget);
+      if (patched) profile["composition_context"]=J{{"composition_lock",lock},{"overlay_manifest",manifest}};
+      profile["profile_sha256"]=hash(profile); write(stage/"runtime-profile.json",profile);
+      J verification{{"schema_version",1},{"kind","deepseek-v41-native-source-verification"},
+        {"model_id",source["model_id"]},{"revision",source["revision"]},{"source_lock_sha256",hash(source)},
+        {"source_authority","adopted-local-bytes"},{"acquisition_sha256",sha256_hex(source_receipt.dump(2,' ',true)+"\n")},
+        {"audit",source["audit"]},{"normalized_source_layout_sha256",target["source_layout_sha256"]},{"model_executed",false}};
+      verification["files"]=J::object(); for (const auto& f:source_files) verification["files"][f["path"].get<std::string>()]=f;
+      write(stage/"source-verification.json",verification);
+      const J rope{{"kind","deepseek-v41-compressed-rope-literal"},{"positions",1048576},{"row_bytes",256},
+        {"bytes",268435456},{"sha256","05106ae8c428f59e11ea3e53aeda4e5fa8e31b554d2b30c652e0f03e074cd1e8"}};
+      write(stage/"literal-inputs/rope-generation-receipt.json",rope);
+      fs::copy_file(profiles/"../../../../tests/fixtures/deepseek_v41_engram_hash/receipt.json",
+        stage/"literal-inputs/engram-hash-receipt.json",fs::copy_options::overwrite_existing);
+      J literal{{"schema_version",1},{"kind","deepseek-v41-native-literal-verification"},{"source_lock_sha256",hash(source)},
+        {"model_id",source["model_id"]},{"revision",source["revision"]},{"config_sha256",source["config_sha256"]},
+        {"architecture_profile",recipe["architecture_profile"]},{"attention_profile","flash_1017_v1"},
+        {"kernel_layout_sha256",target["layout_sha256"]},{"original_receipt_sha256",J::object()},
+        {"source_code_sha256",J{{"inference/kernel.py","1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455"},
+          {"inference/engram.py","11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"},
+          {"inference/config.json","2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"}}},
+        {"rope_inputs",J{{"positions",1048576},{"rope_head_dim",64},{"compress_rope_theta",160000},{"rope_factor",16},
+          {"rope_original_seq_len",65536},{"rope_beta_fast",32},{"rope_beta_slow",1}}},
+        {"engram_inputs",J{{"layer_ids",{1,14}},{"max_ngram_size",4},{"heads",8},{"num_embeddings",{384006168,384016682}},
+          {"vocab_size",129280},{"pad_id",2},{"compressed_vocab_size",99092}}},
+        {"mode","verified-existing-literal-bytes"},{"generator_executed",false},{"original_generator_provenance",J{{"rope_receipt",rope}}}};
+      for (const auto* name : {"rope-generation-receipt.json","engram-hash-receipt.json"}) literal["original_receipt_sha256"][name]=bytes_hash(stage/"literal-inputs"/name);
+      write(stage/"literal-provenance.json",literal); write(stage/"byte-audit.json",J::object()); write(stage/"stage-provenance.json",J::object());
+    }
     write(stage/"kernel-layout.json",kernel_layout);
     J files=J::object();
-    for (const auto* name : {"activation.json","binding.json","config.json","hf_quant_config.json","kernel-layout.json","memory-budget.json", "model.safetensors.index.json","model/model.index.json","mounts.json","nvfp4-profile.json","package-identity.json","source-lock.json"}) files[name]=bytes_hash(stage/name);
+    for (const auto* name : {"activation.json","binding.json","config.json","hf_quant_config.json","kernel-layout.json","memory-budget.json", "model.safetensors.index.json","model/model.index.json","mounts.json","nvfp4-profile.json","package-identity.json","source-lock.json"}) { if (!native || (std::string(name)!="hf_quant_config.json" && std::string(name)!="nvfp4-profile.json")) files[name]=bytes_hash(stage/name); }
+    if (native) {
+      files.erase("hf_quant_config.json"); files.erase("nvfp4-profile.json");
+      for (const auto* name : {"runtime-profile.json","source-verification.json","literal-provenance.json",
+          "literal-inputs/rope-generation-receipt.json","literal-inputs/engram-hash-receipt.json","byte-audit.json","stage-provenance.json"}) files[name]=bytes_hash(stage/name);
+    }
     if (patched) for (const auto* name : {"overlay-manifest.json","overlay-provenance.json","overlay-verification.json"}) files[name]=bytes_hash(stage/name);
-    J receipt{{"schema_version",1},{"kind","mirage.nvfp4-composition-receipt"},{"composition_sha256",lock["composition_sha256"]},
+    J receipt{{"schema_version",1},{"kind",native ? "mirage.v41-composition-receipt" : "mirage.nvfp4-composition-receipt"},{"composition_sha256",lock["composition_sha256"]},
       {"source_lock_sha256",hash(source)},{"tp_rank",0},{"model_index_sha256",target["package_sha256"][0]},{"files",files},{"replacement",receipt_replacement}};
     write(stage/"composition-receipt.json",receipt); write(stage/"target.json",target);
     auto admitted=read_target_manifest(stage/"target.json");
@@ -139,10 +313,55 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
     // names, so malformed names must fail semantic admission rather than stale hashes.
     bool accepted = false;
     try { validate_composition_package(stage,admitted,0); accepted = true; }
-    catch (const std::exception&) {}
+    catch (const std::exception& e) { if (name_case.valid) std::cerr << "package admission: " << e.what() << "\n"; }
     if (accepted != name_case.valid)
       throw std::runtime_error("composition name acceptance differs: model_id=" + overlay_model + " filename=" + overlay_filename);
     if (!name_case.valid) continue;
+    using namespace mirage::experiments::deepseek_v41::serve;
+    bool reached=false;
+    admit_rank_execution(stage/"activation.json",admitted,0,native ? "mxfp4" : nullptr,[&](auto profile) {
+      reached=true; check(profile==(native ? V41AttentionProfile::flash_1017_v1 : V41AttentionProfile::september_v1),"admission selected wrong attention");
+    });
+    check(reached,"admission never reached plugin creation");
+    if (native) {
+      // Bootstrap owns this typed snapshot. Replacing the operator path cannot
+      // change the target later used by activation or its attention selection.
+      write(stage/"target.json",J{{"invalid","replacement after bootstrap"}});
+      reached=false;
+      admit_rank_execution(stage/"activation.json",admitted,0,nullptr,[&](auto attention) {
+        reached=true; check(attention==V41AttentionProfile::flash_1017_v1,"frozen target reread");
+      });
+      check(reached,"frozen bootstrap target not used"); write(stage/"target.json",target);
+    }
+    if (native) {
+      const auto reject_before_plugins=[&](const std::optional<TargetManifestV1>& t,const char* backend) {
+        reached=false; bool refused=false;
+        try { admit_rank_execution(stage/"activation.json",t,0,backend,[&](auto){reached=true;}); } catch(const std::exception&) { refused=true; }
+        check(refused && !reached,"rejected native admission reached plugins");
+      };
+      reject_before_plugins(admitted,"nvfp4"); reject_before_plugins(std::nullopt,nullptr);
+      for (const auto* name : {"hf_quant_config.json","headers","nvfp4-profile.json","colsplit-provenance.json"}) {
+        fs::create_symlink("does-not-exist",stage/name); reject_before_plugins(admitted,nullptr); fs::remove(stage/name);
+      }
+      // Rehash the receipt and profile after each edit: semantic checks must
+      // reject independently of stale self hashes or file-byte receipt pins.
+      const auto mutate=[&](const char* filename,const auto& edit) {
+        J original; { std::ifstream in(stage/filename); in >> original; }
+        auto changed=original; edit(changed);
+        if (std::string(filename)=="runtime-profile.json") { changed.erase("profile_sha256"); changed["profile_sha256"]=hash(changed); }
+        write(stage/filename,changed); auto changed_receipt=receipt; changed_receipt["files"][filename]=bytes_hash(stage/filename);
+        write(stage/"composition-receipt.json",changed_receipt); reject_before_plugins(admitted,nullptr);
+        write(stage/filename,original); write(stage/"composition-receipt.json",receipt);
+      };
+      mutate("runtime-profile.json",[](auto& doc){doc["scheduling"]["quantum"]=4096;});
+      mutate("runtime-profile.json",[](auto& doc){doc["derivation_inputs"]["resident_pack_bytes"]=1;});
+      mutate("runtime-profile.json",[](auto& doc){doc["derivation_inputs"]["expert_block_count"]=1;});
+      mutate("runtime-profile.json",[](auto& doc){doc["derivation_inputs"]["plan"]["nodes"][0]["workspace_bytes"]=52480.0;});
+      mutate("runtime-profile.json",[](auto& doc){doc["activation"]["limits"]["positions"]=16;});
+      mutate("source-verification.json",[](auto& doc){doc["acquisition_sha256"]=std::string(64,'9');});
+      mutate("literal-provenance.json",[](auto& doc){doc["original_receipt_sha256"]["rope-generation-receipt.json"]=std::string(64,'9');});
+      mutate("kernel-layout.json",[](auto& doc){doc["views"][0]["shape"][0]=1;});
+    }
     const auto rejects=[&] { bool rejected=false; try { validate_composition_package(stage,admitted,0); } catch (const std::exception&) { rejected=true; } check(rejected,"stale composition package accepted"); };
     auto bad=receipt; bad.erase("replacement"); write(stage/"composition-receipt.json",bad); rejects();
     bad=receipt; bad["tp_rank"]=1; write(stage/"composition-receipt.json",bad); rejects();
@@ -155,7 +374,7 @@ void composition_package_cases(const fs::path& dir, const J& schema2) {
     write(stage/"package-identity.json",producer); receipt["files"]["package-identity.json"]=bytes_hash(stage/"package-identity.json");
     write(stage/"composition-receipt.json",receipt); rejects();
   }
-  std::cout << "composition package names " << name_cases.size() << " cases PASS\n";
+  std::cout << (native ? "native composition package " : "composition package names ") << executed << " cases PASS\n";
 }
 
 int main() {
@@ -188,6 +407,10 @@ int main() {
     accepts(schema1.dump(), true);
     auto p = read_target_manifest(path);
     check(p.schema_version == 1 && !p.release_build_id && p.build_id == std::string(64, 'c'), "schema1 changed");
+    check(mirage::experiments::deepseek_v41::serve::attention_profile_for(p)==mirage::experiments::deepseek_v41::serve::V41AttentionProfile::september_v1,"legacy selector drift");
+    fs::create_symlink(path.filename(),dir/"target-link.json");
+    check(read_target_manifest(dir/"target-link.json").schema_version==1,"legacy target symlink drift");
+    fs::remove(dir/"target-link.json");
     J schema2 = schema1; schema2["schema_version"] = 2; schema2["release_build_id"] = std::string(64, 'f');
     accepts(schema2.dump(), true); p = read_target_manifest(path);
     check(p.schema_version == 2 && p.release_build_id == std::string(64, 'f') && p.build_id == std::string(64, 'c'), "schema2 changed package ID");
@@ -260,6 +483,43 @@ int main() {
       bad = base; bad["block_bytes"] = 9957376; accepts(bad.dump(), false);
       bad = base; bad["layout_sha256"] = std::string(64, '9'); accepts(bad.dump(), false);
     }
+    // Shared synthetic NON-PAYLOAD fixture: only the registered execution tuple
+    // and producer build digest are real; package/activation/source-layout,
+    // composition and release hashes are synthetic labels, not GPU evidence.
+    std::ifstream native_input(MIRAGE_NATIVE_TARGET_FIXTURE_PATH);
+    const J native_json = J::parse(native_input);
+    accepts(native_json.dump(), true);
+    using namespace mirage::experiments::deepseek_v41::serve;
+    check(attention_profile_for(read_target_manifest(path))==V41AttentionProfile::flash_1017_v1,"native selector");
+    const auto selected=read_target_manifest(path);
+    std::array<std::byte,32> nonce{}; nonce[0]=std::byte{1};
+    const auto connection=native_target_connection(nonce,selected);
+    std::string hex; constexpr char digits[]="0123456789abcdef";
+    for (auto byte:connection) { const auto v=std::to_integer<unsigned>(byte); hex+=digits[v>>4]; hex+=digits[v&15]; }
+    check(hex=="9d7db8f13726ee686a27f17e29b5857cd1159f5c09b614f9e4fa996a49d5cab6","native connection domain/canonical vector differs");
+    auto changed_typed=selected; changed_typed.package_sha256[0]=std::string(64,'9');
+    check(connection!=native_target_connection(nonce,changed_typed),"typed target digest cached across mutation");
+    changed_typed=selected; changed_typed.architecture_profile="unsupported";
+    bool unsupported=false; try { static_cast<void>(native_target_connection(nonce,changed_typed)); } catch(const std::exception&) { unsupported=true; }
+    check(unsupported,"unsupported typed profile hashed as admitted target");
+    nonce[0]=std::byte{2}; check(connection!=native_target_connection(nonce,selected),"nonce discarded"); nonce[0]=std::byte{1};
+    for (const auto* field : {"package_sha256","activation_sha256"}) for (int rank : {0,1}) {
+      auto changed=native_json; changed[field][rank]=std::string(64,'9'); accepts(changed.dump(),true);
+      check(connection!=native_target_connection(nonce,read_target_manifest(path)),"rank hash omitted from connection");
+    }
+    for (const auto* field : {"release_build_id","composition_sha256","source_layout_sha256","served_model","overlay_sha256"}) {
+      auto changed=native_json; changed[field]=std::string(64,'9'); accepts(changed.dump(),true);
+      const auto other=native_target_connection(nonce,read_target_manifest(path));
+      check(connection!=other,"target field omitted from connection");
+      mirage::expert_transport::FrameHeader a{}, b{}; a.connection=connection; b.connection=other;
+      check(a!=b,"different native targets share authenticated header identity");
+      b.connection=nonce; check(a!=b,"native and legacy share authenticated header identity");
+    }
+    accepts(native_json.dump(4),true); check(connection==native_target_connection(nonce,read_target_manifest(path)),"JSON formatting affects connection");
+    for (const auto* field : {"architecture_profile","model_id","source_revision","kernel_id","layout_sha256","quantization_id","build_id"}) {
+      auto changed=native_json; changed[field]="unsupported"; accepts(changed.dump(),false);
+    }
+    composition_package_cases(dir,native_json,true);
     composition_package_cases(dir,schema2);
     fs::remove(path);
     bool rejected = false; try { static_cast<void>(read_target_manifest(path)); } catch (const std::exception&) { rejected = true; }

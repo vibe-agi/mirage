@@ -1102,11 +1102,13 @@ struct Rank final {
 
 std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest,
                                     std::shared_ptr<Context> context,
-                                    const Collectives& collectives, bool serving = false) {
+                                    const Collectives& collectives, bool serving = false,
+                                    const std::optional<TargetManifestV1>* bootstrap_target = nullptr) {
   std::optional<TargetManifestV1> target_manifest;
-  if (const char* target = std::getenv("MIRAGE_TARGET_MANIFEST"); target != nullptr && *target != '\0')
+  if (bootstrap_target != nullptr) target_manifest=*bootstrap_target;
+  else if (const char* target = std::getenv("MIRAGE_TARGET_MANIFEST"); target != nullptr && *target != '\0')
     target_manifest = read_target_manifest(target);
-  else if (prefill::expert_backend_from_environment(std::getenv("MIRAGE_V41_EXPERT_BACKEND")) ==
+  if (!target_manifest && prefill::expert_backend_from_environment(std::getenv("MIRAGE_V41_EXPERT_BACKEND")) ==
            mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1)
     throw std::runtime_error("NVFP4 requires a validated MIRAGE_TARGET_MANIFEST");
   const auto bank_config = serving ? prefill::resident_config(manifest) : model::ConversationStateConfig{};
@@ -1128,21 +1130,27 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   activation.tensor_parallel_rank = rank;
   activation.tensor_parallel_world = collectives.world;
   if (rank == 0) result->route_log = RouteLog::from_env();
-  result->registry.register_resident_plugin(native::resident_plugin(), result->activation);
-  result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
-  result->registry.register_routed_expert_plugin(native::nvfp4_routed_plugin(), result->activation);
-  result->registry.register_routed_expert_plugin(native::nvfp4_colsplit_routed_plugin(), result->activation);
   const auto facts = package_facts(manifest);
   if (target_manifest) {
     const auto& target = *target_manifest;
-    if (target.schema_version == 3) prefill::validate_composition_package(manifest.parent_path(), target, rank);
-    require(facts.model_id == target.model_id && facts.source_revision == target.source_revision && facts.kernel_id == target.kernel_id &&
+    // Composition admission separately authenticates the immutable source and
+    // the current (possibly patched) logical model identity.
+    require((target.architecture_profile == "deepseek-v41-flash-1017-mxfp4-sm121a-v1" ||
+             (facts.model_id == target.model_id && facts.source_revision == target.source_revision)) && facts.kernel_id == target.kernel_id &&
                 facts.target_sm == target.target_sm && facts.quantization_id == target.quantization_id &&
                 facts.layout_sha256 == target.layout_sha256 && facts.build_id == target.build_id &&
                 facts.package_sha256 == target.package_sha256.at(rank) &&
                 facts.activation_sha256 == target.activation_sha256.at(rank),
-            "NVFP4 package or activation provenance differs from TargetManifestV1");
+            "package or activation provenance differs from TargetManifestV1");
   }
+  prefill::admit_rank_execution(manifest,target_manifest,rank,
+      std::getenv("MIRAGE_V41_EXPERT_BACKEND"),[&](prefill::V41AttentionProfile attention) {
+    activation.attention_profile=attention;
+    result->registry.register_resident_plugin(native::resident_plugin(), result->activation);
+    result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
+    result->registry.register_routed_expert_plugin(native::nvfp4_routed_plugin(), result->activation);
+    result->registry.register_routed_expert_plugin(native::nvfp4_colsplit_routed_plugin(), result->activation);
+  });
   auto* raw = result.get();
   const model::ExpertStoreFactory factory{
       OwnerStore::additional_allocation_reserve,
@@ -2259,6 +2267,20 @@ std::uint64_t fnv1a(std::span<const std::int64_t> values) {
 int run_cluster(const Arguments& args) {
   const auto world = configured_world();
   const auto rank = configured_rank(world);
+  auto cluster=*args.cluster;
+  std::optional<TargetManifestV1> bootstrap_target;
+  if (const char* path=std::getenv("MIRAGE_TARGET_MANIFEST"); path!=nullptr && *path!='\0') {
+    bootstrap_target=read_target_manifest(path);
+    const auto& target=*bootstrap_target;
+    if (prefill::attention_profile_for(target)==prefill::V41AttentionProfile::flash_1017_v1) {
+      const auto nonce=cluster.connection;
+      cluster.connection=prefill::native_target_connection(nonce,target);
+      std::cerr << "V4.1 native operator_connection=";
+      const auto hex=[](const auto& bytes) { std::string out; constexpr char digits[]="0123456789abcdef";
+        for (const auto byte:bytes) { const auto v=std::to_integer<unsigned>(byte); out+=digits[v>>4]; out+=digits[v&15]; } return out; };
+      std::cerr << hex(nonce) << " wire_connection=" << hex(cluster.connection) << std::endl;
+    }
+  }
   // Official references and the service share one NCCL protocol. Every NCCL
   // connection (with its pinned proxy buffers) is made at communicator init,
   // not at a collective's first use, so it exists before activation measures
@@ -2290,7 +2312,7 @@ int run_cluster(const Arguments& args) {
   // shared weight reads per rank).
   const char* shared_split_text = std::getenv("MIRAGE_V41_SHARED_SPLIT");
   const bool shared_split = shared_split_text != nullptr && std::string_view(shared_split_text) == "1";
-  Collective collective(*args.cluster, rank, shared_split, tp2::spmd_bootstrap_limits,
+  Collective collective(cluster, rank, shared_split, tp2::spmd_bootstrap_limits,
                         tp2::ConnectRetry::until_deadline, world);
   std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready shared_split="
             << shared_split << " world=" << collective.world() << std::endl;
@@ -2305,7 +2327,8 @@ int run_cluster(const Arguments& args) {
                           &Collective::gather_fp32,
                           shared_split ? &Collective::side_gather_fp32 : nullptr,
                           collective.world()};
-  auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate || args.joint_gate);
+  auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate || args.joint_gate,
+                               &bootstrap_target);
   const auto inputs =
       binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
   std::uint64_t proof{};
@@ -2319,7 +2342,7 @@ int run_cluster(const Arguments& args) {
       tp2::MemoryGuard guard(tp2::MemoryGuard::limits_from_environment(),
                              "V4.1 TP2 rank " + std::to_string(rank), std::cerr);
       std::unique_ptr<tp2::SessionLink> link =
-          std::make_unique<tp2::SessionLink>(*args.cluster, rank);
+          std::make_unique<tp2::SessionLink>(cluster, rank);
       proof = run_session(*runtime, link.get(), inputs, &guard, fail, args.resident_gate);
     } else {
       const auto result = run_generation(*runtime, args.prompt, args.new_tokens, generate_passes());

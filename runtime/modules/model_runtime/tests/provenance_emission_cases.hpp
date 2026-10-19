@@ -72,6 +72,35 @@ void provenance_emission_cases(Emit emit, ReadProvenance read_provenance) {
           "composition provenance wire differs");
   }
 
+  {
+    auto n = p;
+    n.architecture_profile = "deepseek-v41-flash-1017-mxfp4-sm121a-v1";
+    n.model_id = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+    n.source_revision = "1bae0e1088993b9b82de08f59de5be5a34e42170";
+    n.kernel_id = "deepseek_v41.fp4_routed_expert.v1";
+    n.quantization_id = "fp4-e2m1-ue8m0-group32-v1";
+    n.block_bytes = 18'800'640; n.workspace_bytes_per_token = 52'480;
+    n.layout_sha256 = "adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad";
+    n.build_id = "ce7c85f2696a95e8e4fbdc1361becc4e0d57797c176a4f6651ae58df799b546a";
+    n.overlay_sha256.clear(); info.provenance = n;
+    std::istringstream input; std::ostringstream output; emit(info,input,output);
+    const auto wire = read_provenance(output.str());
+    check(wire.size()==20 && wire.at("architecture_profile")==*n.architecture_profile &&
+          wire.at("overlay_sha256").is_null(), "native readiness differs");
+    for (const auto* field : {"source_revision", "model_id", "kernel_id", "quantization_id", "layout_sha256", "build_id"}) {
+      auto bad=n;
+      if (std::string(field)=="source_revision") bad.source_revision=std::string(40,'1');
+      if (std::string(field)=="model_id") bad.model_id="compatible/base";
+      if (std::string(field)=="kernel_id") bad.kernel_id=p.kernel_id;
+      if (std::string(field)=="quantization_id") bad.quantization_id=p.quantization_id;
+      if (std::string(field)=="layout_sha256") bad.layout_sha256=std::string(64,'a');
+      if (std::string(field)=="build_id") bad.build_id=std::string(64,'a');
+      info.provenance=bad; std::istringstream empty; std::ostringstream rejected;
+      bool refused=false; try { emit(info,empty,rejected); } catch(const std::exception&) { refused=true; }
+      check(refused && rejected.str().empty(), "mixed native readiness published");
+    }
+  }
+
   // TP2 column split (backends/deepseek_v41_ffn/.../nvfp4_colsplit.hpp): its
   // kernel id, 9,957,376-byte blocks and a well-formed layout digest are
   // published; mixing either identity's kernel, block size or layout is not.

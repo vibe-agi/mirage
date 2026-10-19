@@ -2,7 +2,10 @@
 
 #include <array>
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
+#include <functional>
+#include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
 #include <optional>
 #include <string>
 
@@ -21,5 +24,15 @@ struct TargetManifestV1 final {
 };
 void validate_composition_package(const std::filesystem::path& stage,
                                   const TargetManifestV1& target, std::uint32_t rank);
+using V41AttentionProfile = mirage::backends::deepseek_v41_ffn::V41AttentionProfile;
+V41AttentionProfile attention_profile_for(const TargetManifestV1& target);
+std::array<std::byte,32> native_target_connection(
+    const std::array<std::byte,32>& nonce, const TargetManifestV1& target);
+// CUDA-independent admission boundary; the callback creates/registers plugins
+// only after the stage and selected attention profile have been admitted.
+void admit_rank_execution(const std::filesystem::path& activation,
+    const std::optional<TargetManifestV1>& target, std::uint32_t rank,
+    const char* expert_backend,
+    const std::function<void(V41AttentionProfile)>& create_plugins);
 TargetManifestV1 read_target_manifest(const std::filesystem::path& path);
 }

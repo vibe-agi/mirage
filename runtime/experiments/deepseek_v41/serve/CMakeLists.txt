@@ -97,9 +97,8 @@ add_test(NAME mirage_deepseek_v41_joint_gate_compare_test COMMAND mirage_deepsee
 add_library(mirage_deepseek_v41_target_manifest STATIC target_manifest.cpp)
 target_compile_features(mirage_deepseek_v41_target_manifest PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_target_manifest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
-  # The column-split identity (header-only constants).
-  ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include)
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
 target_link_libraries(mirage_deepseek_v41_target_manifest PUBLIC nlohmann_json::nlohmann_json mirage_sha256)
 target_compile_options(mirage_deepseek_v41_target_manifest PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(mirage_deepseek_v41_target_manifest_test tests/target_manifest_test.cpp)
@@ -107,10 +106,11 @@ target_link_libraries(mirage_deepseek_v41_target_manifest_test PRIVATE mirage_de
 target_compile_options(mirage_deepseek_v41_target_manifest_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_compile_definitions(mirage_deepseek_v41_target_manifest_test PRIVATE
   MIRAGE_TARGET_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/target-schema1.json"
+  MIRAGE_NATIVE_TARGET_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../../../tests/fixtures/v41_native_target_schema3.json"
   MIRAGE_LAYOUT_PROBE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../nvfp4/probe.cu")
 target_include_directories(mirage_deepseek_v41_target_manifest_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
 add_test(NAME mirage_deepseek_v41_target_manifest_test COMMAND mirage_deepseek_v41_target_manifest_test)
-set_tests_properties(mirage_deepseek_v41_target_manifest_test PROPERTIES TIMEOUT 30)
+set_tests_properties(mirage_deepseek_v41_target_manifest_test PROPERTIES TIMEOUT 180)
 # Opt in only this integrated test child; standalone generic arithmetic mode
 # has no V4.1 reader/header dependency.
 target_compile_definitions(mirage_cursor_backend_harness PRIVATE MIRAGE_CURSOR_TARGET_FIXTURE=1)
