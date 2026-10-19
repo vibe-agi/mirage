@@ -511,3 +511,168 @@ def test_native_prefill_subset_wave_capacity_matches_backend_minimum():
 
     assert expression and call.group(1).strip() == 'subset_wave_pairs'
     assert clamp and int(clamp.group(1)) == minimum
+
+
+def test_native_status_adapter_has_finite_eight_second_budget_and_legacy_four():
+    import subprocess
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    budgets=[]
+    class Adapter(deploy.LinuxAdapter):
+        def command(self,host,argv,**kwargs):
+            assert argv[2]=='status'
+            budgets.append(kwargs['seconds'])
+            assert not kwargs.get('owned',False)
+            if kwargs['seconds']<6:raise subprocess.TimeoutExpired('status-hash',kwargs['seconds'])
+            return {'artifacts_verified':True}
+    host={'python':'python','guard_program':'guard','state_root':'/owned','transport':{'kind':'local'}}
+    adapter=Adapter()
+    with pytest.raises(subprocess.TimeoutExpired):adapter.status(host,'generation')
+    assert adapter.status(host,'generation',native=True)['artifacts_verified']
+    assert budgets==[4,8]
+    assert guard.LEASE_SECONDS==30
+
+
+@pytest.mark.parametrize('fault',[None,'timeout','stale','mutation','late'])
+def test_native_controller_renews_both_then_parallel_status_and_stops_on_fault(tmp_path,monkeypatch,fault):
+    import subprocess
+    import threading
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    from test_deepseek_v41_nvfp4_deploy import _guard_sample
+    manifest,fake=native_manifest(tmp_path,monkeypatch)
+    state=tmp_path/'controller';guard.protect_directory(state,create=True)
+    guard.put(state/'manifest.json',manifest)
+    guard.put(state/'controller-intent.json',{'controller_id':'b'*64,'boot_id':'boot-a','qualification_deadline':170.0})
+    guard.put(state/'ownership.json',{'generation_id':manifest['generation_id'],'hosts':manifest['hosts']})
+    (state/'lease.key').write_bytes(b'a'*32)
+    clock=[100.0];events=[];renewals=[[],[]]
+    monkeypatch.setattr(guard,'boottime',lambda:clock[0])
+    monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    monkeypatch.setattr(deploy.time,'sleep',lambda seconds:clock.__setitem__(0,clock[0]+seconds))
+    fake.initialize=lambda *a:None;fake.launch=lambda *a:None
+    def renew(host,*args):
+        rank=host['rank'];renewals[rank].append(clock[0]);events.append(('renew',rank));clock[0]+=8
+    fake.renew=renew
+    barrier=threading.Barrier(2)
+    def status(host,generation,*,native=False):
+        assert native is True
+        rank=host['rank'];events.append(('status',rank))
+        # Both real worker threads must enter before either finishes.
+        barrier.wait(timeout=1)
+        if rank==1 and fault=='timeout':raise subprocess.TimeoutExpired('status',8)
+        if rank==1 and fault=='mutation':raise guard.GuardError('running mapped executable/library outside pinned closure')
+        return {'owned_running':True,'artifacts_verified':True,
+                'telemetry':_guard_sample(now=clock[0]+8,observed_at=clock[0]+8-(21 if fault=='stale' else 0))}
+    fake.status=status
+    parallel=deploy._parallel_calls;phase_budgets=[]
+    def timed_phase(calls,deadline):
+        if deadline-clock[0]==8:
+            phase_budgets.append(deadline-clock[0])
+            result=parallel(calls,deadline)
+            clock[0]+=8.01 if fault=='late' else 8  # elapsed whole shared phase, after both workers finish
+            return result
+        return parallel(calls,deadline)
+    monkeypatch.setattr(deploy,'_parallel_calls',timed_phase)
+    def health(*args):
+        clock[0]+=4
+        return None
+    fake.health=health
+    deploy.controller(state)
+    assert phase_budgets and all(seconds==8 for seconds in phase_budgets)
+    assert events[:2]==[('renew',0),('renew',1)]
+    assert sorted(events[2:4])==[('status',0),('status',1)]
+    assert guard.get(state/'stop.json')['confirmed_stopped']
+    assert sorted(row[0] for row in fake.stops)==[0,1]
+    if fault is None:
+        assert not (state/'controller-failure.json').exists()
+        assert all(b-a<=29<guard.LEASE_SECONDS for series in renewals for a,b in zip(series,series[1:]))
+    else:
+        assert (state/'controller-failure.json').exists()
+
+
+@pytest.mark.parametrize('refresh',[True,False,'mutation'])
+def test_guard_status_reloads_owner_telemetry_after_full_mapped_hashes(tmp_path,monkeypatch,refresh):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    from test_deepseek_v41_nvfp4_deploy import _guard_sample
+    state=guard.protect_directory(tmp_path/'guard',create=True)
+    original={'pid':123,'exe_sha256':'native'}
+    for name,value in {
+        'container':{'cid':'owned'},'container-process':original,
+        'lease':{'boot_id':'boot-a','received_at':95},
+        'telemetry':_guard_sample(observed_at=100),
+        'intent':{'target_file_sha256':'target','rank':1,'native_sha256':'native',
+                  'verify_files':[{'sha256':'mapped'}],'release_build_id':'release','generation_id':'generation'}
+    }.items():guard.put(state/(name+'.json'),value)
+    clock=[100.0];hashed=[]
+    monkeypatch.setattr(guard,'boottime',lambda:clock[0]);monkeypatch.setattr(guard,'boot',lambda:'boot-a')
+    monkeypatch.setattr(guard,'inspect_container',lambda *a,**k:{'running':True,'pid':123})
+    monkeypatch.setattr(guard,'check_container',lambda *a:None)
+    monkeypatch.setattr(guard,'process_identity',lambda pid:original)
+    read_text=Path.read_text
+    def maps(path,*a,**kw):
+        if str(path)=='/proc/123/maps':return '0-1 r-xp 0 0 0 /native-library\n'
+        return read_text(path,*a,**kw)
+    monkeypatch.setattr(Path,'read_text',maps)
+    def sha(path):
+        if path==state/'target.json':return 'target'
+        hashed.append(str(path));clock[0]=122.0
+        if refresh:guard.put(state/'telemetry.json',_guard_sample(observed_at=121))
+        return 'foreign-mapped-bytes' if refresh=='mutation' else 'mapped'
+    monkeypatch.setattr(guard,'sha',sha)
+    if refresh=='mutation':
+        with pytest.raises(guard.GuardError,match='outside pinned closure'):guard.observe_status(state)
+        assert hashed==['/proc/123/root/native-library']
+        return
+    observed=guard.observe_status(state)
+    assert observed['artifacts_verified'] and hashed==['/proc/123/root/native-library']
+    assert observed['telemetry']['now']==122
+    assert observed['telemetry']['observed_at']==(121 if refresh else 100)
+    assert guard.qualification_stop_reason(observed['telemetry'],None)==(None if refresh else 'telemetry_stale')
+
+
+def test_native_generation_status_deadline_cannot_publish_late_ready(tmp_path,monkeypatch):
+    import threading
+    import time
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    manifest,fake=native_manifest(tmp_path,monkeypatch)
+    state=guard.protect_directory(tmp_path/'status',create=True)
+    guard.put(state/'manifest.json',manifest)
+    guard.put(state/'ownership.json',{'generation_id':manifest['generation_id'],'hosts':manifest['hosts']})
+    guard.put(state/'status.json',{'ready':True})
+    release=threading.Event();started=[];finished=[]
+    def status(host,generation,*,native=False):
+        assert native is True
+        started.append(host['rank'])
+        release.wait(timeout=1)
+        finished.append(host['rank'])
+        return {'owned_running':True,'artifacts_verified':True}
+    fake.status=status
+    monotonic=time.monotonic;monkeypatch.setattr(guard,'boottime',monotonic)
+    parallel=deploy._parallel_calls
+    def shortened(calls,deadline):
+        assert 7.9<deadline-monotonic()<=8
+        return parallel(calls,monotonic()+.03)
+    monkeypatch.setattr(deploy,'_parallel_calls',shortened)
+    try:
+        observed=deploy.generation_status(state)
+        assert sorted(started)==[0,1] and not finished
+        assert observed['ready'] is False
+        assert all(not row['ok'] for row in observed['host_status'])
+    finally:release.set()
+    # A late worker only fills the abandoned worker result slot, never this snapshot.
+    assert observed['ready'] is False
+
+
+def test_native_status_rejects_completed_results_after_shared_deadline(tmp_path,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    manifest,_=native_manifest(tmp_path,monkeypatch)
+    state=guard.protect_directory(tmp_path/'late-status',create=True)
+    guard.put(state/'manifest.json',manifest)
+    guard.put(state/'ownership.json',{'generation_id':manifest['generation_id'],'hosts':manifest['hosts']})
+    guard.put(state/'status.json',{'ready':True})
+    clock=[100.0];monkeypatch.setattr(guard,'boottime',lambda:clock[0])
+    def late(calls,deadline):
+        assert deadline==108
+        clock[0]=108.01
+        return [{'ok':True,'value':{'owned_running':True}} for _ in calls]
+    monkeypatch.setattr(deploy,'_parallel_calls',late)
+    assert deploy.generation_status(state)['ready'] is False

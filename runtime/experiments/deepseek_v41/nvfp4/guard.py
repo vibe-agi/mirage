@@ -784,28 +784,33 @@ def observe_status(state):
     state = protect_directory(state)
     output = {p.stem:get(p) for p in state.glob('*.json') if p.name in
               ('runner.json','lease.json','stop.json','cancel.json','container.json',
-               'container-process.json','frontend.json','telemetry.json')}
-    if 'telemetry' in output:
-        output['telemetry']['now'] = boottime()
+               'container-process.json','frontend.json')}
+    def finish():
+        # Mapped-library hashing can outlast several owner samples. Return the
+        # authoritative latest sample and host-local return time, not entry time.
+        if (state/'telemetry.json').exists():
+            output['telemetry'] = get(state/'telemetry.json')
+            output['telemetry']['now'] = boottime()
+        return output
     output.update(owned_running=False,artifacts_verified=False)
     if 'stop' in output or 'cancel' in output or 'container' not in output:
-        return output
+        return finish()
     intent = get(state/'intent.json')
     if sha(state/'target.json') != intent['target_file_sha256']:
         raise GuardError('running target file bytes differ')
     output['target_file_sha256'] = intent['target_file_sha256']
     lease = output.get('lease',{})
     if lease.get('boot_id') != boot() or boottime()-lease.get('received_at',0) >= LEASE_SECONDS:
-        return output
+        return finish()
     row = inspect_container(output['container']['cid'],deadline=boottime()+3)
     check_container(row,intent)
     original = output.get('container-process')
     if not row['running'] or not original or process_identity(row['pid']) != original:
-        return output
+        return finish()
     if intent['rank'] == 0:
         frontend = output.get('frontend')
         if not frontend or process_identity(frontend['pid']) != frontend:
-            return output
+            return finish()
         if frontend['exe_sha256'] != intent['frontend_runtime']['loader_sha256']:
             raise GuardError('running frontend loader bytes differ')
     allowed = {item['sha256'] for item in intent['verify_files']}
@@ -835,7 +840,7 @@ def observe_status(state):
     output.update(owned_running=True,artifacts_verified=True,mapped_libraries=mapped,
                   release_build_id=intent['release_build_id'],rank=intent['rank'],
                   generation_id=intent['generation_id'])
-    return output
+    return finish()
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

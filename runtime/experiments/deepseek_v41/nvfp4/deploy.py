@@ -1249,8 +1249,8 @@ class LinuxAdapter:
     def launch(self, host, manifest):
         return self.guard(host,'launch',manifest['generation_id'],seconds=4)
 
-    def status(self, host, generation_id):
-        return self.guard(host,'status',generation_id,seconds=4)
+    def status(self, host, generation_id, *, native=False):
+        return self.guard(host,'status',generation_id,seconds=8 if native else 4)
 
     def stop(self, host, generation_id, remaining):
         return self.guard(host,'cleanup',generation_id,seconds=max(.1,remaining),remaining=remaining)
@@ -1623,6 +1623,16 @@ def _parallel_calls(calls, deadline):
     return [row or {'ok':False,'error':'deadline'} for row in results]
 
 
+def _native_statuses(hosts, generation_id):
+    """One ordered, finite phase; late completions cannot become readiness."""
+    deadline = guard.boottime()+8
+    results = _parallel_calls([lambda host=host: ADAPTER.status(host,generation_id,native=True)
+                              for host in hosts],deadline)
+    if guard.boottime() > deadline:
+        return [{'ok':False,'error':'deadline'} for _ in hosts]
+    return results
+
+
 def _transition(state, name, **fields):
     with guard.locked(state,deadline=guard.boottime()+1):
         if (Path(state)/'cancel.json').exists() and name not in ('stopping','stopped','stop_unconfirmed'):
@@ -1702,8 +1712,10 @@ def generation_status(state_dir: Path) -> dict:
             status['ready'] = False
     if status.get('ready') and (state/'ownership.json').exists():
         owners = guard.get(state/'ownership.json')
-        observations = _parallel_calls([lambda host=host: ADAPTER.status(host,owners['generation_id'])
-                 for host in owners['hosts']],guard.boottime()+5)
+        native = (state/'manifest.json').exists() and _native_generation(guard.get(state/'manifest.json'))
+        observations = (_native_statuses(owners['hosts'],owners['generation_id']) if native else
+            _parallel_calls([lambda host=host: ADAPTER.status(host,owners['generation_id'])
+                 for host in owners['hosts']],guard.boottime()+5))
         status['host_status'] = observations
         status['ready'] = all(row['ok'] and row['value'].get('owned_running') for row in observations)
     if (state/'cancel.json').exists():
@@ -1780,6 +1792,7 @@ def controller(state: Path):
     deadline = intent['qualification_deadline']
     proof = []
     proof_thread = None
+    native = _native_generation(manifest)
     try:
         require(intent['boot_id'] == guard.boot(), 'controller boot changed')
         _transition(state,'preparing')
@@ -1797,11 +1810,21 @@ def controller(state: Path):
         while deadline is None or guard.boottime() < deadline:
             require(not (state/'cancel.json').exists(), 'controller cancellation')
             statuses = []
+            if native:
+                # Renew both owners before either full mapped-file hash pass.
+                # One shared 8 s phase replaces two serial 4 s status calls.
+                for rank,host in enumerate(manifest['hosts']):
+                    sequences[rank] += 1
+                    _renew(host,manifest,controller_id,sequences[rank],secret,renewed)
+                results = _native_statuses(manifest['hosts'],manifest['generation_id'])
+                require(all(row['ok'] for row in results),'native host status failed or timed out')
+                statuses = [row['value'] for row in results]
             for rank,host in enumerate(manifest['hosts']):
-                sequences[rank] += 1
-                _renew(host,manifest,controller_id,sequences[rank],secret,renewed)
-                observed = ADAPTER.status(host,manifest['generation_id'])
-                statuses.append(observed)
+                if not native:
+                    sequences[rank] += 1
+                    _renew(host,manifest,controller_id,sequences[rank],secret,renewed)
+                    statuses.append(ADAPTER.status(host,manifest['generation_id']))
+                observed = statuses[rank]
                 if observed.get('stop'):
                     raise DeployError('independent host stopped')
                 sample = observed.get('telemetry')
