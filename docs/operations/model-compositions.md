@@ -469,9 +469,17 @@ stages; each host must have `finalization.reuse_same_path=true` and
 `finalization.source_stage` equal to its destination `stage`. Initial copying
 and destination finalization use the separate public preparation API before
 operator publication. The operator rejects a one-shot copying recipe.
-The recipe must retain both hosts' `source_verification` and
-`package.inventory` descriptor files outside disposable incoming payload
-trees. Root installs this small metadata closure controller-readable and
+The recipe must retain both hosts' `source_verification`,
+`package.inventory`, and `finalization.approved_acceptance` descriptor files
+outside disposable incoming payload trees. `approved_acceptance` pins the
+original destination's `destination-completion.json` bytes; retain a verbatim
+copy, and put that exact parsed acceptance in `host.acceptance`. The target's
+package and activation byte hashes must already match this approval. The
+owning host's actual completion must match the retained bytes before any
+binding/stat observation. Recovery preserves this authority; it cannot
+rebind or accept a newly resealed profile/receipt. Initial non-reuse
+finalization performs the full payload audit and rejects this recovery
+descriptor. Root installs this small metadata closure controller-readable and
 available to each owning host at the same absolute recipe paths; admission
 authenticates and retains their ordinary-file identities. A restart can then
 reuse each finalized destination after the incoming trees are removed.
@@ -533,6 +541,32 @@ remain live within its finite readiness deadline. Expiration, controller
 death or stale ownership returns to normal confirmed-stop recovery. Failed
 starts retain inspectable generation/stop evidence and the pinned rollback
 files; no automatic model/config substitution occurs.
+
+Native recovery metadata operations (`prepare` and `observe`) each have a
+300-second host watchdog and 15 seconds of transport grace. The preparation
+phase allows 2205 seconds: six serial host operations (two preparations and
+two observations in each of two validations), plus one local metadata
+allowance. On durable controller notification the operator switches to the
+admitted `ready_seconds + request_seconds` bound. The enclosing supervisor
+allows `2205 + ready_seconds + request_seconds`, then TERM with 150 seconds
+for existing cleanup, KILL/reap if necessary, and bounded closure checks.
+These are finite admission limits, not measured startup latency. Legacy
+supervisor argv, environment and 900-second timeout remain unchanged.
+
+Before spawning, native recovery writes `base/native-start-attempt.json`
+with its nonce and intended state path. An operator holds the separate
+`.owner.lock` through preparation and cleanup. Each metadata operation is
+recorded before dispatch and has a durable owning-host acknowledgement under
+`host.state_root/native-preparation/<operation-id>.json`; only a reaped child
+and absent process group permit `closed=true`. The attempt retains pending
+operations if transport loses an acknowledgement. Restart reconciliation
+reads those acknowledgements and invokes existing generation cleanup if
+`ownership.json` exists, even when no controller notification was delivered.
+A live operator lock, missing/negative acknowledgement, surviving local
+process group, or unconfirmed generation stop blocks another start. Do not
+delete the attempt barrier to force retry; investigate retained host records
+and ownership first. An absent remote record remains unconfirmed because a
+lost dispatch has no positive completion evidence.
 
 CPU/fake recovery tests do not qualify the installed service. Root's later
 exclusive gate must restart the actual admitted native generation once,

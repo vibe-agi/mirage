@@ -452,10 +452,13 @@ def test_native_reuse_rejects_equal_value_json_type_substitution(native_publishe
 def test_native_same_path_requires_the_original_pinned_package_inventory(native_published,tmp_path,monkeypatch):
     from mirage import rule_h
     config=destination_config(native_published,tmp_path)
-    config.update(stage=config['source_stage'],reuse_same_path=True)
     monkeypatch.setattr(rule_h,'read_mem_total',lambda:MEMORY[0])
     acceptance=deploy.finalize_rank(config)
-    assert acceptance.pop('reuse_same_path') is True
+    config.update(source_stage=config['stage'],reuse_same_path=True,
+                  approved_acceptance=deploy.descriptor(Path(config['stage'])/'destination-completion.json'))
+    reused=deploy.finalize_rank(config)
+    assert reused.pop('reuse_same_path') is True
+    assert reused==acceptance
     assert deploy.observe_rank(Path(config['stage']),config,acceptance)==acceptance
     payload=Path(config['stage'],'model/resident/resident.pack')
     raw=payload.read_bytes();payload.write_bytes(bytes([raw[0]^1])+raw[1:])
@@ -551,3 +554,44 @@ def test_native_host_admission_pins_descriptors_before_first_verification(tmp_pa
         return result
     monkeypatch.setattr(build,'verify_file',change_only_first_verification)
     with pytest.raises(ValueError):build._pair_host(host,profile_id=NATIVE_1017_PROFILE)
+
+@pytest.mark.parametrize('fault',['resealed','inode','missing','completion-bytes','boolean'])
+def test_native_recovery_requires_original_approval(native_published,tmp_path,monkeypatch,fault):
+    from mirage import rule_h
+    from runtime.experiments.deepseek_v41.nvfp4 import guard
+    from mirage.adapters.deepseek_v41_native_overlay import write_composition_receipt
+    monkeypatch.setattr(rule_h,'read_mem_total',lambda:MEMORY[0])
+    config=destination_config(native_published,tmp_path)
+    original=deploy.finalize_rank(config)
+    root=Path(config['stage'])
+    retained=tmp_path/'approved.json';retained.write_bytes((root/'destination-completion.json').read_bytes())
+    config.update(source_stage=str(root),reuse_same_path=True,approved_acceptance=deploy.descriptor(retained))
+    if fault=='missing':config.pop('approved_acceptance')
+    if fault=='completion-bytes':(root/'destination-completion.json').write_bytes(b'\n'+retained.read_bytes())
+    if fault=='boolean':
+        original['rank']=False
+        retained.write_text(json.dumps(original));config['approved_acceptance']=deploy.descriptor(retained)
+        (root/'destination-completion.json').write_bytes(retained.read_bytes())
+    if fault in ('resealed','inode'):
+        if fault=='inode':
+            payload=root/'model/resident/resident.pack'
+            replacement=payload.with_suffix('.new');replacement.write_bytes(payload.read_bytes());replacement.replace(payload)
+            from mirage.model_binding import bind_model_package
+            (root/'binding.json').unlink()
+            bind_model_package(root/'model',root/'binding.json',expected_model_index_sha256=original['package']['package_sha256'])
+        else:
+            binding=root/'binding.json';binding.write_bytes(b'\n'+binding.read_bytes())
+        profile=prepare.prepare_composition_profile(root,composition=native_published[1],rank=0,
+            resident_states=4,mem_total_bytes=MEMORY[0],additional_host_reserve_bytes=config['additional_host_reserve_bytes'],scheduling=config['scheduling'])
+        guard.put(root/'runtime-profile.json',profile)
+        (root/'composition-receipt.json').unlink()
+        write_composition_receipt(root,rank=0,composition=native_published[1])
+    with pytest.raises(ValueError):deploy.finalize_rank(config)
+
+
+def test_native_initial_copy_rejects_recovery_descriptor(native_published,tmp_path,monkeypatch):
+    from mirage import rule_h
+    monkeypatch.setattr(rule_h,'read_mem_total',lambda:MEMORY[0])
+    config=destination_config(native_published,tmp_path)
+    config['approved_acceptance']={'path':str(tmp_path/'unused'),'bytes':0,'sha256':'0'*64}
+    with pytest.raises(ValueError):deploy.finalize_rank(config)

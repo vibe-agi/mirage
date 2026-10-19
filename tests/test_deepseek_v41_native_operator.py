@@ -60,6 +60,14 @@ def operator_case(tmp_path, monkeypatch):
     release = {'schema_version':1,'kind':'mirage.v41.native.pair-release',
         'build_id':build.canonical_digest(identity,'mirage.v41.native.ordered-pair-release.v1'),'identity':identity}
     m['target']=build.derive_target(native_target(lock),release['build_id'],composition=lock)
+    identity['packages']=[h['acceptance']['package'] for h in m['hosts']]
+    release['build_id']=build.canonical_digest(identity,'mirage.v41.native.ordered-pair-release.v1')
+    m['target']['release_build_id']=release['build_id']
+    for host in m['hosts']:
+        a=host['acceptance'];a.update(schema_version=1,rank=host['rank'],mem_total_bytes=host['finalization']['mem_total_bytes'])
+        a['documents']['model/model.index.json']['sha256']=m['target']['package_sha256'][host['rank']]
+        a['documents']['activation.json']['sha256']=m['target']['activation_sha256'][host['rank']]
+        host['finalization']['approved_acceptance']=pin(tmp_path/f"approved{host['rank']}.json",a)
     m['release'] = pin(tmp_path/'native-release.json', release)
     recipe = pin(tmp_path/'recipe.json',m)
     c = dict(schema_version=1,kind='mirage.v41.native.operator',recipe=recipe,release=m['release'],
@@ -330,6 +338,7 @@ def test_valid_start_then_supervisor_recovery_preserves_native_identity(rig,oper
     monkeypatch.setattr(s,'native_gpus_idle',Mock(return_value=True))
     observed=[]
     def prepare(draft,state,output):
+        if observed:rig.clock[0] += 1000  # preparation exceeds legacy900, within native2205
         m=sealed(c);m['generation_id']=os.urandom(32).hex();m['connection_id']=os.urandom(32).hex()
         m.pop('generation_sha256');m['generation_sha256']=deploy.digest(m)
         return m
@@ -372,14 +381,18 @@ def test_valid_start_then_supervisor_recovery_preserves_native_identity(rig,oper
         assert argv==['python3',selected['operator'],'start']
         assert kwargs['env']['PYTHONPATH']==f"{c.config['source_root']}/src:{c.config['source_root']}"
         out=io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), monkeypatch.context() as child_env:
+            child_env.setenv('MIRAGE_NATIVE_START_ATTEMPT',kwargs['env']['MIRAGE_NATIVE_START_ATTEMPT'])
+            assert kwargs['seconds'] > 1000
             try: rc=c.op.main(config_path,sha,['start'])
             except deploy.DeployError: rc=1
         s.status_of.return_value=('stopped' if rc else 'ready',rig.clock[0])
         s.healthy.return_value=not rc
         s.current_state.return_value=guard.get(c.base/'first-model-smoke-current.json')
         return SimpleNamespace(stdout=out.getvalue(),returncode=rc)
-    monkeypatch.setattr(s.subprocess,'run',subprocess);monkeypatch.setattr(s,'start',_REAL_START)
+    from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle as life
+    monkeypatch.setattr(life,'run_owned',subprocess);monkeypatch.setattr(s,'start',_REAL_START)
+    monkeypatch.setattr(deploy,'stop_generation',lambda state,reason:guard.get(Path(state)/'stop.json'))
     rig.tick(60)
     assert rig.status()['state']==('start-failed' if failed_recovery else 'healthy')
     assert len(observed)==2
@@ -566,6 +579,8 @@ def inert_export(tmp_path):
         path=root/name;path.mkdir(exist_ok=True);(path/'__init__.py').write_text('')
     package=root/'runtime/experiments/deepseek_v41/nvfp4'
     (package/'helper.py').write_text('VALUE = 7\n')
+    from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle
+    (package/'native_lifecycle.py').write_bytes(Path(native_lifecycle.__file__).read_bytes())
     (package/'deploy.py').write_text('''import json,sys,os
 from pathlib import Path
 sys.pycache_prefix = None
@@ -586,7 +601,7 @@ def test_linux_adapter_source_actual_child_preserves_native_no_bytecode_only(tmp
     import sys
     source=inert_export(tmp_path);monkeypatch.chdir(tmp_path)
     before={p.relative_to(source) for p in source.rglob('*') if p.is_file()}
-    host={'transport':{'kind':'local'},'source_root':str(source),'python':sys.executable}
+    host={'transport':{'kind':'local'},'source_root':str(source),'python':sys.executable,'state_root':str(tmp_path/'owners')}
     # The local environment builder must deliberately carry the opt-in; parent
     # flags do not grant authority to change legacy subprocess defaults.
     result=deploy.LinuxAdapter().source(host,'observe',{},**({'native':True} if native else {}))
@@ -624,7 +639,8 @@ from test_deepseek_v41_native_release import (
 )
 
 
-def test_actual_prepare_reuses_finalized_native_destinations_twice_after_incoming_removal(native_published,tmp_path,monkeypatch):
+@pytest.mark.parametrize('mutation',[None,'resealed','inode'])
+def test_actual_prepare_reuses_finalized_native_destinations_twice_after_incoming_removal(native_published,tmp_path,monkeypatch,mutation):
     """Real prepare/finalize/package checks; fake transport, no runtime or GPU."""
     import shutil
     from mirage import rule_h
@@ -636,7 +652,9 @@ def test_actual_prepare_reuses_finalized_native_destinations_twice_after_incomin
         config=destination_config(native_published,tmp_path,rank)
         monkeypatch.setattr(rule_h,'read_mem_total',lambda rank=rank:MEMORY[rank])
         acceptance=deploy.finalize_rank(config)  # separate initial copying API
-        config.update(source_stage=config['stage'],reuse_same_path=True)
+        retained=tmp_path/f'approved{rank}.json'
+        retained.write_bytes((Path(config['stage'])/'destination-completion.json').read_bytes())
+        config.update(source_stage=config['stage'],reuse_same_path=True,approved_acceptance=deploy.descriptor(retained))
         config['package']=dict(config['package'],root=str(Path(config['stage'])/'model'))
         configs.append(config);acceptances.append(acceptance)
     # Neither source-verification nor package inventory may depend on disposable
@@ -655,7 +673,9 @@ def test_actual_prepare_reuses_finalized_native_destinations_twice_after_incomin
     for key in ('generation_sha256','generation_id','connection_id'):m.pop(key)
     calls=[]
     for rank,host in enumerate(m['hosts']):
-        host.update(stage=configs[rank]['stage'],finalization=configs[rank],guard_sha256='d'*64)
+        host.update(stage=configs[rank]['stage'],finalization=configs[rank],acceptance=acceptances[rank],guard_sha256='d'*64)
+        m['target']['package_sha256'][rank]=acceptances[rank]['documents']['model/model.index.json']['sha256']
+        m['target']['activation_sha256'][rank]=acceptances[rank]['documents']['activation.json']['sha256']
     def actual_prepare(host,config,*,native):
         assert native is True and config['reuse_same_path'] is True
         monkeypatch.setattr(rule_h,'read_mem_total',lambda:MEMORY[host['rank']])
@@ -671,6 +691,37 @@ def test_actual_prepare_reuses_finalized_native_destinations_twice_after_incomin
     # boundary and pure sealed manifest validation, never a prepare stub.
     monkeypatch.setattr(deploy,'validate_generation',lambda manifest:deploy._shape(manifest) or {'valid':True})
     monkeypatch.setattr(prepare,'_publish_immutable',lambda *a,**kw:pytest.fail('restart must never publish a model destination'))
+    monkeypatch.setattr(deploy,'_package_observation',lambda *a,**kw:pytest.fail('recovery must not rehash payloads'))
+    if mutation:
+        from mirage.adapters.deepseek_v41_native_overlay import write_composition_receipt
+        root=Path(configs[0]['stage'])
+        if mutation=='inode':
+            from mirage.model_binding import bind_model_package
+            payload=root/'model/resident/resident.pack'
+            changed=payload.with_suffix('.replacement');changed.write_bytes(payload.read_bytes());changed.replace(payload)
+            (root/'binding.json').unlink()
+            bind_model_package(root/'model',root/'binding.json',expected_model_index_sha256=acceptances[0]['package']['package_sha256'])
+        else:
+            binding=root/'binding.json';binding.write_bytes(b'\n'+binding.read_bytes())
+        profile=prepare.prepare_composition_profile(root,composition=lock,rank=0,
+            resident_states=4,mem_total_bytes=MEMORY[0],additional_host_reserve_bytes=8*1024**3,scheduling=m['scheduling'])
+        guard.put(root/'runtime-profile.json',profile)
+        (root/'composition-receipt.json').unlink();write_composition_receipt(root,rank=0,composition=lock)
+        start=Mock();monkeypatch.setattr(deploy,'start_generation',start)
+        with pytest.raises(ValueError):
+            manifest=deploy.prepare_generation(m,tmp_path/'failed-preparation',tmp_path/'failed-generation.json')
+            deploy.start_generation(manifest,tmp_path/'must-not-start')
+        start.assert_not_called()
+        assert not (tmp_path/'failed-generation.json').exists()
+        return
+    payloads={Path(c['stage'])/'model'/row['path'] for c in configs
+              for row in guard.get(c['package']['inventory']['path'])['files']
+              if not row['path'].endswith('.json')}
+    original_open=Path.open
+    def metadata_only(path,*args,**kwargs):
+        assert path not in payloads, 'recovery must not read model payload bytes'
+        return original_open(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'open',metadata_only)
     generations=[deploy.prepare_generation(m,tmp_path/f'preparation{i}',tmp_path/f'generation{i}.json') for i in (0,1)]
     assert calls==[0,1,0,1]
     assert generations[0]['generation_id']!=generations[1]['generation_id']
@@ -696,3 +747,97 @@ def test_native_no_bytecode_opt_in_follows_generation_selection_for_all_source_o
     for _,kw in calls:
         if native:assert kw['native'] is True
         else:assert 'native' not in kw
+
+
+@pytest.mark.parametrize('owned',[False,True])
+def test_native_supervisor_expiry_closes_attempt_before_retry(operator_case,monkeypatch,owned):
+    from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle as life
+    import subprocess
+    c=operator_case;s,selected=install_case(c,monkeypatch)
+    events=[]
+    def expired(argv,**kw):
+        attempt=guard.get(life.attempt_path(c.config))
+        assert kw['seconds']==life.budgets(c.draft)['start_seconds']
+        assert kw['grace']==150
+        if owned:
+            state=Path(attempt['state']);state.mkdir(parents=True)
+            guard.put(state/'ownership.json',{'owned':True})
+        events.append('operator-reaped')
+        raise subprocess.TimeoutExpired(argv,kw['seconds'])
+    def stop(state,reason):
+        assert events[-1]=='operator-reaped'
+        events.append('controller-closed')
+        return {'confirmed_stopped':True}
+    monkeypatch.setattr(life,'run_owned',expired)
+    monkeypatch.setattr(deploy,'stop_generation',stop)
+    state,outcome=s.start(selected['operator'])
+    assert outcome=='start-failed'
+    assert guard.get(life.attempt_path(c.config))['closed'] is True
+    assert events==(['operator-reaped','controller-closed'] if owned else ['operator-reaped'])
+    assert life.begin(c.config)['state']!=state
+
+
+def test_prepare_cannot_replace_approved_acceptance(operator_case,tmp_path,monkeypatch):
+    c=operator_case
+    def replacement(host,config,**kw):
+        a=copy.deepcopy(host['acceptance']);a['rank']=bool(a['rank'])
+        return {'acceptance':a}
+    c.fake.prepare=replacement
+    with pytest.raises(ValueError,match='replaced approved'):
+        deploy.prepare_generation(c.draft,tmp_path/'prep',tmp_path/'generation.json')
+
+
+@pytest.mark.parametrize('fault',['missing','changed-bytes','host-replacement','rank','mem-total','package','target'])
+def test_operator_rejects_unapproved_acceptance_before_preparation(operator_case,monkeypatch,fault):
+    c=operator_case;draft=copy.deepcopy(c.draft);host=draft['hosts'][0]
+    if fault=='missing':host['finalization'].pop('approved_acceptance')
+    if fault=='changed-bytes':Path(host['finalization']['approved_acceptance']['path']).write_text('{}')
+    if fault=='host-replacement':host['acceptance']['rank']=False
+    if fault in ('rank','mem-total','package'):
+        a=copy.deepcopy(host['acceptance'])
+        if fault=='rank':a['rank']=False
+        if fault=='mem-total':a['mem_total_bytes']+=4096
+        if fault=='package':a['package']={'unapproved':True}
+        host['acceptance']=a
+        host['finalization']['approved_acceptance']=pin(c.base/'altered-approval.json',a)
+    if fault=='target':draft['target']['activation_sha256'][0]='f'*64
+    config=copy.deepcopy(c.config);config['recipe']=pin(c.base/'altered-recipe.json',draft)
+    desc=pin(c.base/'operator.json',config)
+    prepare=Mock();start=Mock()
+    monkeypatch.setattr(deploy,'prepare_generation',prepare);monkeypatch.setattr(deploy,'start_generation',start)
+    with pytest.raises(ValueError):c.op.main(Path(desc['path']),desc['sha256'],['start'])
+    prepare.assert_not_called();start.assert_not_called()
+
+
+def test_native_unreaped_operator_group_blocks_retry_until_absent(operator_case,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle as life
+    c=operator_case;s,selected=install_case(c,monkeypatch)
+    calls=[]
+    def unclosed(*a,**kw):
+        calls.append('spawned')
+        raise life.ClosureUnconfirmed(123456)
+    monkeypatch.setattr(life,'run_owned',unclosed)
+    monkeypatch.setattr(life.os,'killpg',lambda *a:None)
+    state,outcome=s.start(selected['operator'])
+    assert outcome=='closure-unconfirmed'
+    with pytest.raises(ValueError,match='closure'):s.start(selected['operator'])
+    assert calls==['spawned']
+    def absent(*a):raise ProcessLookupError()
+    monkeypatch.setattr(life.os,'killpg',absent)
+    attempt=guard.get(life.attempt_path(c.config))
+    assert life.reconcile(c.config,attempt,deploy.ADAPTER) is True
+    assert life.begin(c.config)['state']!=state
+
+
+def test_native_preparation_alarm_cancels_before_controller(operator_case,monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4 import native_lifecycle as life
+    import time
+    c=operator_case;desc=pin(c.base/'operator.json',c.config)
+    monkeypatch.setattr(life,'budgets',lambda draft:{'metadata_seconds':300,'preparation_seconds':.05,'start_seconds':1})
+    monkeypatch.setattr(deploy,'prepare_generation',lambda *a:time.sleep(10))
+    start=Mock();monkeypatch.setattr(deploy,'start_generation',start)
+    with pytest.raises(InterruptedError):c.op.main(Path(desc['path']),desc['sha256'],['start'])
+    start.assert_not_called()
+    old=guard.get(life.attempt_path(c.config))
+    assert old['closed'] is True
+    assert life.begin(c.config)['id'] != old['id']

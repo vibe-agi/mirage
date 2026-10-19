@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 
 from mirage.adapters import deepseek_v41_composition_profile as profile
 from mirage.adapters.deepseek_v41_composition_profile import NATIVE_1017_PROFILE
-from .. import build, deploy, guard
+from .. import build, deploy, guard, native_lifecycle
 from ..supervisor import operator_source_root
 
 KIND = 'mirage.v41.native.operator'
@@ -29,7 +30,7 @@ def policy_sha256(manifest):
 def runtime_source_roots():
     """All imported deployment authorities must originate in the pinned export."""
     return {Path(__file__).resolve().parents[5],
-            *(Path(module.__file__).resolve().parents[4] for module in (build,deploy,guard)),
+            *(Path(module.__file__).resolve().parents[4] for module in (build,deploy,guard,native_lifecycle)),
             Path(profile.__file__).resolve().parents[3]}
 
 
@@ -61,6 +62,8 @@ def admit(config, *, _reader=None):
     deploy.require(draft.get('kind') == deploy.NATIVE_DRAFT and deploy._native_generation(draft),
                    'native recipe required')
     deploy._draft_shape(draft)
+    from ..native_lifecycle import budgets
+    budgets(draft)
     for host in draft['hosts']:
         finalization = host['finalization']
         deploy.require(finalization.get('reuse_same_path') is True and
@@ -73,6 +76,8 @@ def admit(config, *, _reader=None):
                    release['identity'].get('architecture_profile') == NATIVE_1017_PROFILE and
                    release['build_id'] == config['release_build_id'] == draft['target'].get('release_build_id'),
                    'native release identity differs')
+    for host in draft['hosts']:
+        deploy._approved_host(draft,host,release,reader)
     base_target = dict(draft['target'])
     for key in ('release_build_id','architecture_profile','composition_sha256','source_layout_sha256'):
         base_target.pop(key,None)
@@ -142,11 +147,12 @@ def current_manifest(config, current):
         manifest['target']['served_model'] == config['served_model'] and
         policy_sha256(manifest) == config['policy_sha256'] and
         manifest['hosts'][0]['source_root'] == config['source_root'], 'native current generation differs')
-    # Every stable target fact belongs to the pinned draft; destination byte hashes
-    # are independently derived by prepare_generation, then sealed by _shape.
+    # Recovery retains the approved destination byte hashes as well as policy.
     draft = guard.get(deploy.verify(config['recipe']))
-    deploy.require(all(manifest['target'].get(k) == v for k,v in draft['target'].items()
-        if k not in ('package_sha256','activation_sha256')), 'native current target differs')
+    deploy.require(deploy._exact(manifest['target'],draft['target']), 'native current target differs')
+    for host, approved in zip(manifest['hosts'],draft['hosts']):
+        deploy.require(deploy._exact(host['acceptance'],approved['acceptance']) and
+            deploy._exact(host['finalization'],approved['finalization']), 'native current approval differs')
     ownership = guard.get(state/'ownership.json')
     deploy.require(ownership['generation_id'] == current['generation_id'], 'native ownership differs')
     return manifest
@@ -161,19 +167,46 @@ def main(config_path: Path, expected_sha256: str, argv: list[str] | None = None)
     args = parser.parse_args(argv)
     base = Path(config['base'])
     if args.command == 'start':
+        from .. import native_lifecycle as life
         root = Path(config['state_root'])
         root.mkdir(mode=0o700,parents=True,exist_ok=True)
-        nonce = os.urandom(16).hex()
-        state = root/nonce
-        manifest = deploy.prepare_generation(draft,root/(nonce+'-preparation'),root/(nonce+'-generation.json'))
-        check_admission(config,reader)
-        def announced(owned_state,owned_manifest):
+        owner = life.owner_lock(config)
+        owner.__enter__()
+        try:
+            token = os.environ.get('MIRAGE_NATIVE_START_ATTEMPT')
+            attempt = life.claim(config,token) if token else life.claim(config,life.begin(config)['id'])
+        except BaseException:
+            owner.__exit__(None,None,None)
+            raise
+        state = Path(attempt['state'])
+        nonce = attempt['id']
+        previous = signal.signal(signal.SIGTERM,life.interrupted)
+        previous_alarm = signal.signal(signal.SIGALRM,life.interrupted)
+        life.ACTIVE = (config,attempt)
+        successful = False
+        signal.setitimer(signal.ITIMER_REAL,life.budgets(draft)['preparation_seconds'])
+        try:
+            manifest = deploy.prepare_generation(draft,root/(nonce+'-preparation'),root/(nonce+'-generation.json'))
             check_admission(config,reader)
-            deploy.require(owned_state == state and owned_manifest == manifest,'controller notification identity differs')
-            guard.put(base/'first-model-smoke-current.json',
-                {'state':str(state),'generation_id':manifest['generation_id']})
-            print(json.dumps({'phase':'controller_started','state':str(state)}),flush=True)
-        result = deploy.start_generation(manifest,state,on_controller_started=announced)
+            def announced(owned_state,owned_manifest):
+                signal.setitimer(signal.ITIMER_REAL,draft['bounds']['ready_seconds']+draft['bounds']['request_seconds'])
+                check_admission(config,reader)
+                deploy.require(owned_state == state and owned_manifest == manifest,'controller notification identity differs')
+                guard.put(base/'first-model-smoke-current.json',
+                    {'state':str(state),'generation_id':manifest['generation_id']})
+                print(json.dumps({'phase':'controller_started','state':str(state)}),flush=True)
+            result = deploy.start_generation(manifest,state,on_controller_started=announced)
+            successful = result.get('ready') is True
+        finally:
+            signal.setitimer(signal.ITIMER_REAL,0)
+            # Do not interrupt the bounded existing stop protocol on a second TERM.
+            signal.signal(signal.SIGTERM,signal.SIG_IGN)
+            try:life.finish(config,attempt,successful=successful)
+            finally:
+                life.ACTIVE = None
+                signal.signal(signal.SIGTERM,previous)
+                signal.signal(signal.SIGALRM,previous_alarm)
+                owner.__exit__(None,None,None)
     else:
         current = guard.get(base/'first-model-smoke-current.json')
         current_manifest(config,current)

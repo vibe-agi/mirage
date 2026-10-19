@@ -402,12 +402,47 @@ def _rank_acceptance(stage, config, expected):
     return result
 
 
+def _exact(left, right):
+    """JSON canonical equality without Python's bool/int/float aliases."""
+    return json.dumps(left,sort_keys=True,separators=(',',':'),allow_nan=False) == json.dumps(
+        right,sort_keys=True,separators=(',',':'),allow_nan=False)
+
+
+def _approved_acceptance(config, *, reader=None):
+    reader = reader or _NativeEvidence()
+    require('approved_acceptance' in config, 'native recovery requires approved acceptance')
+    acceptance = reader.json(config['approved_acceptance'])
+    require(type(acceptance) is dict and type(acceptance.get('schema_version')) is int and
+            acceptance['schema_version'] == 1 and
+            acceptance.get('kind') == 'mirage.v41.native.destination-acceptance' and
+            type(acceptance.get('rank')) is int and acceptance['rank'] == config['rank'] and
+            type(acceptance.get('mem_total_bytes')) is int and
+            acceptance['mem_total_bytes'] == config['mem_total_bytes'] and
+            _exact(acceptance.get('package'),config['expected_package']),
+            'approved acceptance rank/package/MemTotal differs')
+    reader.check()
+    return acceptance
+
+
+def _approved_host(manifest, host, release, reader):
+    config = dict(host['finalization'],rank=host['rank'],
+                  expected_package=release['identity']['packages'][host['rank']])
+    approved = _approved_acceptance(config,reader=reader)
+    require(_exact(host.get('acceptance'),approved), 'host acceptance differs from approval')
+    require(approved['documents']['model/model.index.json']['sha256'] ==
+            manifest['target']['package_sha256'][host['rank']] and
+            approved['documents']['activation.json']['sha256'] ==
+            manifest['target']['activation_sha256'][host['rank']], 'approved target bytes differ')
+    return approved
+
+
 def observe_rank(stage, config, acceptance):
     """Pinned binding bytes precede stat validation: changed payloads cannot rebind themselves."""
     for name,pin in acceptance['documents'].items():
         verify(dict(path=str(stage/name),**pin))
     observed = _rank_acceptance(stage,config,acceptance['package'])
-    require(observed == acceptance, 'sealed acceptance differs from current local facts')
+    same = _exact(observed,acceptance) if acceptance.get('kind') == 'mirage.v41.native.destination-acceptance' else observed == acceptance
+    require(same, 'sealed acceptance differs from current local facts')
     return observed
 
 def finalize_rank(config: dict) -> dict:
@@ -423,6 +458,17 @@ def finalize_rank(config: dict) -> dict:
     common = config['common']
     composition = _composition(source, common)
     native = _native_composition(composition)
+    if native:
+        if config.get('reuse_same_path'):
+            require(config['reuse_same_path'] is True and source == destination,
+                    'native reuse requires identical runtime path')
+            reader = _NativeEvidence()
+            approved = _approved_acceptance(config,reader=reader)
+            reader.path(dict(config['approved_acceptance'],path=str(destination/'destination-completion.json')))
+            observed = observe_rank(destination,config,approved)
+            reader.check()
+            return dict(observed,reuse_same_path=True)
+        require('approved_acceptance' not in config, 'initial finalization rejects recovery approval')
     native_pins = ()
     if native:
         from mirage.adapters.deepseek_v41_native_overlay import _check_pins
@@ -438,12 +484,12 @@ def finalize_rank(config: dict) -> dict:
             prepare._check_native_stage_namespace(source)
     source_receipt = verify(config['source_verification'])
     expected = config['expected_package']
-    if config.get('reuse_same_path'):
+    if native or config.get('reuse_same_path'):
         # Initial acceptance alone performs a complete portable byte audit.
         before,_ = _package_observation(source,rank,config['package'],common,source_receipt)
     else:
         before,_ = _fast_package(source,rank,config['package'],common,source_receipt,expected)
-    require(before == expected, 'portable source differs from release')
+    require(_exact(before,expected) if native else before == expected, 'portable source differs from release')
     check_source()
     def inspect(stage):
         return _rank_acceptance(stage,config,before)
@@ -1115,11 +1161,14 @@ def validate_generation(manifest: dict) -> dict:
             validate_component_evidence(manifest['component_evidence'],release,manifest['hosts'])
     plans = []
     observations = []
+    equal = _exact if native_reader is not None else lambda left,right:left == right
     for host, assigned, package in zip(manifest['hosts'],release['identity']['hosts'],release['identity']['packages']):
-        require(host['host_id'] == assigned['host_id'] and host['acceptance']['package'] == package,
+        require(host['host_id'] == assigned['host_id'] and equal(host['acceptance']['package'],package),
                 'host/package release mapping differs')
+        if native_reader is not None and host['finalization'].get('reuse_same_path'):
+            _approved_host(manifest,host,release,native_reader)
         observed = ADAPTER.observe(host,manifest,release)
-        require(observed['acceptance'] == host['acceptance'] and observed['local_build'] == assigned,
+        require(equal(observed['acceptance'],host['acceptance']) and observed['local_build'] == assigned,
                 'actual host/package/artifact join differs')
         require(observed['boot_id'] == host['boot_id'], 'host reboot requires new generation')
         require(guard.qualification_stop_reason(observed['telemetry'],None) is None, 'usable admission telemetry required')
@@ -1136,7 +1185,7 @@ def validate_generation(manifest: dict) -> dict:
 
 class LinuxAdapter:
     """Explicit bounded SSH/local operations; never shell-interpolate inputs."""
-    def command(self, host, argv, *, payload=None, seconds=10, native=False):
+    def command(self, host, argv, *, payload=None, seconds=10, native=False, owned=False):
         transport = host['transport']
         if transport['kind'] == 'ssh':
             command = ['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
@@ -1147,9 +1196,13 @@ class LinuxAdapter:
             command = argv
         environment = {'PATH':'/usr/bin:/bin','HOME':str(Path.home()),'LANG':'C'}
         if native: environment['PYTHONDONTWRITEBYTECODE'] = '1'
-        result = subprocess.run(command,input=None if payload is None else json.dumps(payload,allow_nan=False),
-                     capture_output=True,text=True,timeout=seconds,
-                     env=environment)
+        if owned:
+            from .native_lifecycle import run_owned
+            result = run_owned(command,input=None if payload is None else json.dumps(payload,allow_nan=False),
+                               seconds=seconds,env=environment)
+        else:
+            result = subprocess.run(command,input=None if payload is None else json.dumps(payload,allow_nan=False),
+                         capture_output=True,text=True,timeout=seconds,env=environment)
         require(result.returncode == 0, 'host operation failed (details withheld; inspect protected host state)')
         return json.loads(result.stdout)
 
@@ -1160,6 +1213,9 @@ class LinuxAdapter:
         if native:
             argv.insert(2,'PYTHONDONTWRITEBYTECODE=1')
             argv.insert(4,'-B')
+        if native and (operation == 'observe' or operation == 'prepare' and payload.get('reuse_same_path') is True):
+            from . import native_lifecycle
+            return native_lifecycle.source(self,host,argv,payload,min(seconds,native_lifecycle.METADATA_SECONDS))
         return self.command(host,argv,payload=payload,seconds=seconds,**({'native':True} if native else {}))
 
     def observe(self, host, manifest, release):
@@ -1348,7 +1404,12 @@ def _observe_local(payload):
           rank=host['rank'],resident_states=manifest['resident_states'],active_limit=manifest['active_limit'],
           mem_total_bytes=host['acceptance']['mem_total_bytes'],common=release['identity']['common'],
           expected_package=package)
+    if _native_generation(manifest) and host['finalization'].get('reuse_same_path'):
+        reader = _NativeEvidence()
+        _approved_host(manifest,host,release,reader)
+        reader.path(dict(config['approved_acceptance'],path=str(Path(host['stage'])/'destination-completion.json')))
     acceptance = observe_rank(Path(host['stage']),config,host['acceptance'])
+    if _native_generation(manifest) and host['finalization'].get('reuse_same_path'): reader.check()
     require(read_mem_total() == acceptance['mem_total_bytes'], 'host MemTotal changed')
     require(guard.sha(guard.regular(host['tokenizer'])) == TOKENIZER_SHA, 'pinned tokenizer differs')
     protected_secret(host['peer_key_file'],peer=True)
@@ -1526,8 +1587,12 @@ def prepare_generation(draft: dict, state_dir: Path, output: Path) -> dict:
         config = dict(host['finalization'],host=host,rank=host['rank'],stage=host['stage'],
              resident_states=manifest['resident_states'],active_limit=manifest['active_limit'],
              common=release['identity']['common'],expected_package=release['identity']['packages'][host['rank']])
+        approved = (_approved_host(manifest,host,release,native_reader)
+                    if native_reader is not None and config.get('reuse_same_path') else None)
         observed = ADAPTER.prepare(host,config,**({'native':True} if native_reader is not None else {}))
-        host.update(acceptance=observed['acceptance'],boot_id=observed['boot_id'],
+        if approved is not None:
+            require(_exact(observed['acceptance'],approved), 'preparation replaced approved acceptance')
+        host.update(acceptance=approved if approved is not None else observed['acceptance'],boot_id=observed['boot_id'],
                     guard_program=observed['guard_program'],guard_sha256=observed['guard_sha256'],
                     seccomp_policy=observed['seccomp_policy'])
     base = dict(manifest['target'])

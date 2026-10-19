@@ -239,6 +239,8 @@ def start(operator):
     selected = config()
     if selected['operator'] != operator:
         raise ValueError('operator selection changed')
+    if 'native' in selected:
+        return native_start(operator,selected)
     result = subprocess.run(['python3', operator, 'start'], cwd=BASE, env=source_env(operator),
                             capture_output=True, text=True, timeout=900)
     started = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
@@ -254,6 +256,35 @@ def start(operator):
             return state, current
         time.sleep(5)
     return state, 'ready-timeout'
+
+
+def native_start(operator, selected):
+    from runtime.experiments.deepseek_v41.nvfp4 import deploy, native_lifecycle as life
+    from runtime.experiments.deepseek_v41.nvfp4.ops import native_operator as native
+    admitted,draft=native.load((BASE/operator).with_suffix('.json'),
+                              selected['native']['operator_config_sha256'])
+    attempt=life.begin(admitted)
+    env=dict(source_env(operator),MIRAGE_NATIVE_START_ATTEMPT=attempt['id'])
+    failure=None
+    try:
+        result=life.run_owned(['python3',operator,'start'],cwd=BASE,env=env,
+                             seconds=life.budgets(draft)['start_seconds'],grace=life.CLOSE_SECONDS)
+        if result.returncode == 0:
+            current=current_state()
+            if current is not None and current['state']==attempt['state']:
+                state,_=status_of(attempt['state'])
+                if state=='ready' and healthy() and json.loads(life.attempt_path(admitted).read_text())['closed']:
+                    return attempt['state'],'ready'
+    except BaseException as exc:
+        failure=exc
+        if isinstance(exc,life.ClosureUnconfirmed):
+            life._update(admitted,attempt,lambda row:row.update(closed=False,unconfirmed_group=exc.group))
+    # The operator is reaped before any reconciliation/cleanup. Controller
+    # ownership may exist even if its notification never reached stdout.
+    closed=life.reconcile(admitted,attempt,deploy.ADAPTER)
+    if failure is not None and not isinstance(failure,(subprocess.TimeoutExpired,OSError,life.ClosureUnconfirmed)):
+        raise failure
+    return attempt['state'],'start-failed' if closed else 'closure-unconfirmed'
 
 
 class Supervisor:
@@ -334,6 +365,16 @@ class Supervisor:
                             retry_at=self.retry_at)
                 return
 
+        if 'native' in selected:
+            from runtime.experiments.deepseek_v41.nvfp4 import deploy, native_lifecycle as life
+            from runtime.experiments.deepseek_v41.nvfp4.ops import native_operator as native
+            barrier=BASE/'native-start-attempt.json'
+            if barrier.exists() and not json.loads(barrier.read_text()).get('closed'):
+                admitted,_=native.load((BASE/operator).with_suffix('.json'),
+                    selected['native']['operator_config_sha256'])
+                if not life.reconcile(admitted,json.loads(barrier.read_text()),deploy.ADAPTER):
+                    self.report('start-closure-unconfirmed')
+                    return
         if 'native' in selected and not native_gpus_idle(operator):
             self.cool_since = None
             self.report('waiting-for-gpu-idle')
