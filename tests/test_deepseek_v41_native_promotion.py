@@ -134,6 +134,37 @@ from test_deepseek_v41_native_stage import (native_inputs_context, literal_files
 from runtime.experiments.deepseek_v41.nvfp4 import prepare, stage
 
 
+def _derive_private_native_profile(**f):
+    from mirage.rule_h import budget_term
+    from mirage.model_package import validate_model_plan
+    layout = load_native_expert_layout()
+    validation = validate_model_plan(f['plan'])
+    doc = {'schema_version': 1, 'kind': 'mirage-memory-budget-rule-h-v1',
+        'model_index_sha256': f['model_index_sha256'], 'plan_sha256': f['plan_sha256'],
+        'tp_rank': f['rank'], 'slot_bytes': 4, 'minimum_slots': 1,
+        'maximum_slots': f['expert_block_count'], 'stream_slots': 0,
+        'external_baseline_bytes': RESERVE, 'os_floor_bytes': OS_FLOOR_BYTES,
+        'terms': [budget_term('resident', f['resident_pack_bytes'], source='package', loader_ledger=True),
+            budget_term('runtime_state_bank', validation.session_state_bytes*4, source='plan', loader_ledger=True),
+            budget_term('workspace', validation.maximum_workspace_bytes, source='plan', loader_ledger=True)]}
+    rule = derive_rule_h(doc, mem_total_bytes=f['mem_total_bytes'])
+    act = copy.deepcopy(f['activation'])
+    act['expert_pools'][0].update(slots=rule['expert_slots'], stream_slots=0)
+    act['io']['queue_depth'] = rule['expert_slots']
+    act['limits']['cuda_uma_ceiling_bytes'] = rule['cuda_uma_ceiling_bytes']
+    result = {'kind': 'private-native-bind-transaction', 'rank': f['rank'],
+        'resident_states': 4, 'positions': [1048576]*4, 'mem_total_bytes': f['mem_total_bytes'],
+        'slot_count': rule['expert_slots'], 'stream_slots': 0, 'slot_bytes': 4,
+        'additional_host_reserve_bytes': RESERVE, 'scheduling': f['scheduling'],
+        'source_lock_sha256': f['source_lock_sha256'], 'deployment': f['deployment'],
+        'activation': act, 'memory_budget': doc, 'rule_h': rule,
+        'activation_sha256': digest(act), 'memory_budget_sha256': digest(doc),
+        'derivation_inputs': {k: f[k] for k in ('plan', 'resident_pack_bytes', 'expert_block_count')}}
+    result['deployment_sha256'] = digest(result['deployment'])
+    result['profile_sha256'] = digest(result)
+    return result
+
+
 @pytest.fixture
 def bindable_native(native_private_stage, tmp_path, monkeypatch):
     c = native_private_stage
@@ -152,36 +183,8 @@ def bindable_native(native_private_stage, tmp_path, monkeypatch):
     # A tiny two-block pool cannot use production Rule H. Keep the alternative
     # test-only arithmetic distinctly labelled; production ledger tests above
     # exercise the full native implementation without this substitute.
-    def derive(**f):
-        from mirage.rule_h import budget_term
-        from mirage.model_package import validate_model_plan
-        layout = load_native_expert_layout()
-        validation = validate_model_plan(f['plan'])
-        doc = {'schema_version': 1, 'kind': 'mirage-memory-budget-rule-h-v1',
-            'model_index_sha256': f['model_index_sha256'], 'plan_sha256': f['plan_sha256'],
-            'tp_rank': f['rank'], 'slot_bytes': 4, 'minimum_slots': 1,
-            'maximum_slots': f['expert_block_count'], 'stream_slots': 0,
-            'external_baseline_bytes': RESERVE, 'os_floor_bytes': OS_FLOOR_BYTES,
-            'terms': [budget_term('resident', f['resident_pack_bytes'], source='package', loader_ledger=True),
-                budget_term('runtime_state_bank', validation.session_state_bytes*4, source='plan', loader_ledger=True),
-                budget_term('workspace', validation.maximum_workspace_bytes, source='plan', loader_ledger=True)]}
-        rule = derive_rule_h(doc, mem_total_bytes=f['mem_total_bytes'])
-        act = copy.deepcopy(f['activation'])
-        act['expert_pools'][0].update(slots=rule['expert_slots'], stream_slots=0)
-        act['io']['queue_depth'] = rule['expert_slots']
-        act['limits']['cuda_uma_ceiling_bytes'] = rule['cuda_uma_ceiling_bytes']
-        result = {'kind': 'private-native-bind-transaction', 'rank': f['rank'],
-            'resident_states': 4, 'positions': [1048576]*4, 'mem_total_bytes': f['mem_total_bytes'],
-            'slot_count': rule['expert_slots'], 'stream_slots': 0, 'slot_bytes': 4,
-            'additional_host_reserve_bytes': RESERVE, 'scheduling': f['scheduling'],
-            'source_lock_sha256': f['source_lock_sha256'], 'deployment': f['deployment'],
-            'activation': act, 'memory_budget': doc, 'rule_h': rule,
-            'activation_sha256': digest(act), 'memory_budget_sha256': digest(doc),
-            'derivation_inputs': {k: f[k] for k in ('plan', 'resident_pack_bytes', 'expert_block_count')}}
-        result['profile_sha256'] = digest(result)
-        return result
-    monkeypatch.setattr(prepare, 'derive_native_profile', derive, raising=False)
-    monkeypatch.setattr(stage, 'derive_native_profile', derive, raising=False)
+    monkeypatch.setattr(prepare, 'derive_native_profile', _derive_private_native_profile, raising=False)
+    monkeypatch.setattr(stage, 'derive_native_profile', _derive_private_native_profile, raising=False)
     monkeypatch.setattr(prepare, 'validate_native_profile_document', lambda p: p, raising=False)
     for row in stage._json(target/'mounts.json', 'mounts')['mounts']:
         shutil.copyfile(row['source'], target/row['target'])
@@ -603,3 +606,382 @@ def test_completion_link_collision_preserves_foreign_link_to_temporary_inode(bin
     for name in ('binding.json', 'activation.json', 'memory-budget.json', 'runtime-profile.json',
                  '.publication.json.tmp', '.bind.lock'):
         assert not (target/name).exists()
+
+
+@pytest.mark.parametrize('patched', (False, True))
+def test_native_composition_file_closure_is_exact(patched):
+    from mirage.adapters.deepseek_v41_native_promotion import native_composition_files
+    files = set(native_composition_files(patched=patched))
+    assert files == {'activation.json', 'binding.json', 'config.json', 'kernel-layout.json',
+        'memory-budget.json', 'model.safetensors.index.json', 'model/model.index.json',
+        'mounts.json', 'runtime-profile.json', 'package-identity.json', 'source-lock.json',
+        'source-verification.json', 'literal-provenance.json', 'byte-audit.json', 'stage-provenance.json',
+        'literal-inputs/rope-generation-receipt.json', 'literal-inputs/engram-hash-receipt.json'} | (
+        {'overlay-manifest.json', 'overlay-provenance.json', 'overlay-verification.json'} if patched else set())
+
+
+def test_native_composition_interfaces_exist():
+    from mirage.adapters import deepseek_v41_native_overlay as overlay
+    for name in ('make_composition_overlay_manifest', 'inspect_composition_overlay',
+                 'write_composition_receipt', 'verify_composition_receipt'):
+        assert callable(getattr(overlay, name))
+    for name in ('publish_composition_profiles', 'verify_composition_publication'):
+        assert callable(getattr(prepare, name))
+
+
+@pytest.fixture
+def native_overlay_context(native_retained_metadata):
+    from dataclasses import replace
+    from mirage.model_composition import FileLock, OverlayRecipe, ReplacementLock, ReplacementTensor
+    target, composition, documents = native_retained_metadata
+    tensors = (ReplacementTensor('layers.10.attn.wo_b.scale', 'F8_E8M0', (160,256), 1024, 40960),
+        ReplacementTensor('layers.10.attn.wo_b.weight', 'F8_E4M3', (5120,8192), 41984, 41943040))
+    patch = FileLock('selected.safetensors', 41985024, '5'*64)
+    selected = OverlayRecipe('tensor-replace', 'custom/native-patch', '6'*40, patch.path, patch.sha256)
+    composition = replace(composition, recipe=replace(composition.recipe, overlay=selected),
+        replacement=ReplacementLock(patch, '7'*64, tensors))
+    base = {k:v for k,v in documents['model/plan.json']['identity'].items()
+        if k not in ('graph_sha256', 'graph_variant')}
+    manifest = {'schema_version':1, 'kind':'deepseek-v41-native-overlay-content', 'base_identity':base,
+        'ranks':[{'tp_rank':rank, 'content':{'model/plan.json':{'bytes':1,'sha256':'8'*64}},
+            'resident_pack_sha256':'9'*64} for rank in (0,1)],
+        'patch':dict(repository=selected.model_id, revision=selected.revision, filename=patch.path,
+            bytes=patch.bytes, sha256=patch.sha256, prefix_bytes=1024, header_sha256='7'*64,
+            tensors=[dict(t.to_dict(), sha256='a'*64, rank_sha256=['b'*64,'c'*64]) for t in tensors]),
+        'transform':{'id':'tp2-rowwise-column-halves-v1', 'world_size':2,
+            'affected_tensors':[t.name for t in tensors]}}
+    return {'composition_lock':composition.to_dict(), 'overlay_manifest':manifest}
+
+
+def test_native_overlay_profile_requires_authenticated_context(native_plans, native_overlay_context):
+    from mirage.adapters.deepseek_v41_native_promotion import derive_native_profile, validate_native_profile_document
+    context = native_overlay_context
+    manifest = context['overlay_manifest']
+    inputs = facts(copy.deepcopy(native_plans[0]), 0)
+    from mirage.model_composition import parse_composition_lock
+    inputs['source_lock_sha256'] = parse_composition_lock(context['composition_lock']).source.source_sha256
+    inputs['plan']['identity'].update(model_id=manifest['patch']['repository'],
+        revision=manifest['patch']['revision']+'+native.'+digest(manifest),
+        source_layout_sha256=digest({'base_layout':manifest['base_identity']['source_layout_sha256'],
+            'patch':manifest['patch'], 'transform':manifest['transform']}))
+    inputs['activation']['target'] = inputs['plan']['identity']
+    with pytest.raises(MirageError): derive_native_profile(**inputs)
+    profile = derive_native_profile(**inputs, composition_context=context)
+    assert profile['composition_context'] == context
+    assert validate_native_profile_document(profile) == profile
+    for mutation in ('identity', 'inventory', 'extra', 'source'):
+        bad = copy.deepcopy(inputs); changed = copy.deepcopy(context)
+        if mutation == 'identity': bad['plan']['identity']['revision'] = 'f'*40
+        elif mutation == 'inventory': changed['overlay_manifest']['patch']['tensors'][0]['length'] -= 1
+        elif mutation == 'extra': changed['unexpected'] = True
+        else: bad['source_lock_sha256'] = 'f'*64
+        with pytest.raises(MirageError): derive_native_profile(**bad, composition_context=changed)
+
+
+@pytest.fixture
+def native_composition_pair(native_retained_metadata, tmp_path, monkeypatch):
+    """Real tiny package/copy/receipt paths; synthetic geometry is never public admission."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from test_deepseek_v41_native_overlay import stage_fixture, synthetic_patch, sha
+    from test_model_package import _write_json
+    from mirage.adapters import deepseek_v41_native_overlay as overlay
+    from mirage.adapters import deepseek_v41_native_promotion as promotion
+    from mirage.model_composition import OverlayRecipe, ReplacementLock, ReplacementTensor, FileLock
+    from mirage.model_binding import bind_model_package
+    import struct
+    _, base_composition, _ = native_retained_metadata
+    pair = tmp_path/'native-pair'; pair.mkdir()
+    lock = base_composition.source
+    originals = {}
+    for rank in (0,1):
+        root = pair/f'rank{rank}'
+        stage_fixture(root, rank)
+        index = overlay._json(root/'model/model.index.json')
+        identity = dict(index['identity'], model_id=lock.model_id, revision=lock.revision,
+            source_layout_sha256=lock.normalized_layout_sha256, tokenizer_sha256=lock.tokenizer_sha256)
+        index['identity'] = identity
+        for name in ('plan.json','resident/index.json'):
+            doc = overlay._json(root/'model'/name); doc['identity'] = identity
+            if name == 'resident/index.json': doc['plan_sha256'] = index['plan']['index_sha256']
+            digest_ = _write_json(root/'model'/name, doc)
+            index['plan' if name == 'plan.json' else 'resident']['index_sha256'] = digest_
+        expert_path = root/'model'/index['experts'][0]['relative_path']
+        expert = overlay._json(expert_path)
+        expert.update({k:identity[k] for k in ('model_id','revision','source_layout_sha256')})
+        index['experts'][0]['index_sha256'] = _write_json(expert_path, expert)
+        root_sha = _write_json(root/'model/model.index.json', index)
+        for name in ('activation.json','memory-budget.json','mounts.json'):
+            doc = overlay._json(root/name); doc['model_index_sha256'] = root_sha
+            if name == 'activation.json': doc['target'] = identity
+            if name == 'memory-budget.json': doc['plan_sha256'] = index['plan']['index_sha256']
+            _write_json(root/name, doc)
+        profile = overlay._json(root/'profile.json'); profile.update(model_id=lock.model_id, revision=lock.revision)
+        _write_json(root/'profile.json', profile)
+        (root/'binding.json').unlink()
+        bind_model_package(root/'model', root/'binding.json', expected_model_index_sha256=root_sha)
+        _write_json(root/'source-lock.json', lock.to_dict())
+        for name in ('config.json','kernel-layout.json','model.safetensors.index.json','package-identity.json',
+                     'source-verification.json','literal-provenance.json','byte-audit.json'):
+            _write_json(root/name, {'private_native_metadata_fixture':name})
+        # Deliberate whitespace and key order pin ORIGINAL receipt bytes.
+        for name, raw in (('rope-generation-receipt.json', b'{ "rope" : 1 }\n'),
+                          ('engram-hash-receipt.json', b'{"hash":2}\n\n')):
+            path = root/'literal-inputs'/name; path.parent.mkdir(exist_ok=True); path.write_bytes(raw)
+        _write_json(root/'literal-provenance.json', {'original_receipt_sha256': {
+            name:overlay._pin(root/'literal-inputs'/name).sha256 for name in
+            ('rope-generation-receipt.json','engram-hash-receipt.json')}})
+        provenance = dict(schema_version=1, kind='deepseek-v41-native-stage', tp_rank=rank,
+            state='incomplete-unbound', model_executed=False, architecture_profile=base_composition.recipe.architecture_profile,
+            attention_profile='flash_1017_v1', source_lock_sha256=lock.source_sha256,
+            model_index_sha256=root_sha, resident_pack_sha256=overlay._json(root/'model/resident/index.json')['pack_sha256'],
+            expert_pack_sha256=expert['pack_sha256'], transform_contract={'source_lock_sha256':lock.source_sha256},
+            expert_producer_identity_sha256=overlay._pin(root/'package-identity.json').sha256,
+            source_verification_sha256=overlay._pin(root/'source-verification.json').sha256,
+            literal_provenance_sha256=overlay._pin(root/'literal-provenance.json').sha256)
+        evidence_names = ('source-lock.json','config.json','kernel-layout.json','model.safetensors.index.json',
+            'package-identity.json','source-verification.json','literal-provenance.json','byte-audit.json','mounts.json',
+            'literal-inputs/rope-generation-receipt.json','literal-inputs/engram-hash-receipt.json',
+            'model/model.index.json','model/plan.json','model/resident/index.json',
+            'model/'+index['experts'][0]['relative_path'])
+        provenance['stage_files'] = {name:overlay._pin(root/name).sha256 for name in evidence_names}
+        _write_json(root/'stage-provenance.json', provenance)
+        originals[rank] = {name:(root/name).read_bytes() for name in (*evidence_names,'stage-provenance.json') if not name.startswith('model/')}
+    monkeypatch.setattr(prepare, '_native_package_provenance', lambda *a, **kw: None)
+    monkeypatch.setattr(prepare, 'derive_native_profile', _derive_private_native_profile)
+    monkeypatch.setattr(prepare, 'validate_native_profile_document', lambda p:p)
+    monkeypatch.setattr(promotion, 'validate_native_profile_document', lambda p:p)
+    # Only tiny lock geometry substitutes; public pure-context tests above use the real native lock parser.
+    monkeypatch.setattr(prepare, 'native_composition_context_identity', lambda context:(None,None))
+    closure = overlay._Closure(layers=(10,), weight_shape=(2,6), scale_shape=(1,4),
+        prefix_bytes=None, patch_bytes=None, patch_sha256=None, views=4, pack_bytes=4*4096, changed_bytes=8)
+    monkeypatch.setattr(overlay, '_PRODUCTION', closure)
+    for rank in (0,1):
+        root = pair/f'rank{rank}'
+        profile = prepare.prepare_composition_profile(root, composition=base_composition, rank=rank,
+            resident_states=4, mem_total_bytes=MEMORY[rank], additional_host_reserve_bytes=RESERVE,
+            scheduling=promotion.native_scheduling(prefill_overlap=True))
+        _write_json(root/'activation.json',profile['activation']); _write_json(root/'memory-budget.json',profile['memory_budget'])
+        _write_json(root/'runtime-profile.json',profile)
+        completion = dict(schema_version=1, kind='deepseek-v41-native-stage-completion', tp_rank=rank,
+            architecture_profile=base_composition.recipe.architecture_profile, attention_profile='flash_1017_v1',
+            source_lock_sha256=lock.source_sha256, model_index_sha256=overlay._pin(root/'model/model.index.json').sha256,
+            stage_provenance_sha256=overlay._pin(root/'stage-provenance.json').sha256,
+            binding_sha256=overlay._pin(root/'binding.json').sha256, model_executed=False,
+            **{k:profile[k] for k in ('profile_sha256','activation_sha256','memory_budget_sha256',
+                'resident_states','positions','mem_total_bytes','slot_count','stream_slots','slot_bytes')})
+        _write_json(root/'publication.json',completion)
+    patch = tmp_path/'tiny-native.safetensors'; header,values = synthetic_patch(patch)
+    raw = patch.read_bytes(); size = struct.unpack('<Q',raw[:8])[0]
+    replacement = ReplacementLock(FileLock(patch.name,len(raw),sha(raw)),sha(raw[8:8+size]),
+        tuple(ReplacementTensor(name,v['dtype'],tuple(v['shape']),8+size+v['data_offsets'][0],
+            v['data_offsets'][1]-v['data_offsets'][0]) for name,v in sorted(header.items())))
+    patched = replace(base_composition, recipe=replace(base_composition.recipe,
+        overlay=OverlayRecipe('tensor-replace','private/native-patch','c'*40,patch.name,sha(raw))), replacement=replacement)
+    # Test only the candidate builder on macOS; Linux no-replace publication remains unmodified.
+    def private_publish(output, build, *, final_check=None):
+        output.mkdir()
+        try:
+            result = build(output)
+            if final_check is not None: final_check(output)
+            return result
+        except BaseException:
+            shutil.rmtree(output); raise
+    monkeypatch.setattr(prepare, '_publish_immutable', private_publish)
+    return SimpleNamespace(pair=pair, base=base_composition, patched=patched, patch=patch,
+        originals=originals, values=values, closure=closure)
+
+
+@pytest.mark.parametrize('patched',(False,True))
+def test_native_composition_publication_preserves_original_receipts_and_payloads(native_composition_pair,tmp_path,patched):
+    from mirage.adapters import deepseek_v41_native_overlay as overlay
+    from mirage.adapters.deepseek_v41_native_promotion import native_composition_files, native_scheduling
+    c = native_composition_pair
+    composition = c.patched if patched else c.base
+    output = tmp_path/'published-native'
+    original_payloads = {p: (p.stat().st_ino,p.read_bytes()) for p in c.pair.rglob('*.pack')}
+    receipt = prepare.publish_composition_profiles(c.pair,c.patch if patched else None,composition=composition,
+        output=output,resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),
+        additional_host_reserve_bytes=RESERVE,scheduling=native_scheduling(prefill_overlap=True))
+    assert receipt['kind']=='deepseek-v41-native-paired-publication'
+    assert prepare.verify_composition_publication(output,composition=composition)==receipt
+    assert {p:(p.stat().st_ino,p.read_bytes()) for p in original_payloads} == original_payloads
+    halves = {}
+    for rank in (0,1):
+        root = output/f'rank{rank}'
+        assert not (root/'publication.json').exists()
+        rank_receipt = overlay.verify_composition_receipt(root,rank=rank,composition=composition)
+        assert rank_receipt['kind']=='mirage.v41-composition-receipt'
+        assert set(rank_receipt['files'])==set(native_composition_files(patched=patched))
+        for name, raw in c.originals[rank].items():
+            if name != 'mounts.json': assert (root/name).read_bytes()==raw
+        for path in root.rglob('*.pack'):
+            assert path.stat().st_ino != (c.pair/f'rank{rank}'/path.relative_to(root)).stat().st_ino
+        if patched:
+            pack = (root/'model/resident/resident.pack').read_bytes()
+            views = overlay._json(root/'model/resident/index.json')['views']
+            old_pack = (c.pair/f'rank{rank}/model/resident/resident.pack').read_bytes()
+            for view in views:
+                name=view['view_id'].removeprefix('resident.').removesuffix(f'.rank{rank}')
+                payload=pack[view['offset']:view['offset']+view['length']]
+                if name in c.values: halves[rank,name]=payload
+                else: assert payload==old_pack[view['offset']:view['offset']+view['length']]
+            assert overlay._json(root/'overlay-verification.json')['changed_views']==2
+    if patched:
+        for name, value in c.values.items():
+            columns=6 if name.endswith('weight') else 4; width=columns//2
+            assert b''.join(halves[0,name][start:start+width]+halves[1,name][start:start+width]
+                for start in range(0,len(halves[0,name]),width))==value
+
+
+@pytest.mark.parametrize('patched,provided', ((False,True),(True,False)))
+def test_native_publication_requires_exact_optional_patch(native_composition_pair,tmp_path,patched,provided):
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    c=native_composition_pair
+    with pytest.raises(MirageError, match='patch'):
+        prepare.publish_composition_profiles(c.pair,c.patch if provided else None,
+            composition=c.patched if patched else c.base,output=tmp_path/'bad-native',
+            resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),
+            additional_host_reserve_bytes=RESERVE,scheduling=native_scheduling(prefill_overlap=True))
+    assert not (tmp_path/'bad-native').exists()
+
+
+@pytest.mark.parametrize('totals', (None,{}, {0:MEMORY[0]}, {0:MEMORY[0],1:True}))
+def test_native_publication_requires_two_explicit_memory_observations(native_composition_pair,tmp_path,totals):
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    c=native_composition_pair
+    with pytest.raises(MirageError, match='MemTotal'):
+        prepare.publish_composition_profiles(c.pair,None,composition=c.base,output=tmp_path/'bad-native',
+            resident_states=4,rank_mem_total_bytes=totals,additional_host_reserve_bytes=RESERVE,
+            scheduling=native_scheduling(prefill_overlap=True))
+
+
+@pytest.mark.parametrize('name', ('hf_quant_config.json','headers','nvfp4-profile.json','colsplit-provenance.json'))
+@pytest.mark.parametrize('entry',('ordinary','dangling'))
+def test_native_publication_rechecks_namespace_after_pair_verification(native_composition_pair,tmp_path,monkeypatch,name,entry):
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    c=native_composition_pair
+    original=prepare.verify_composition_publication
+    def insert(stage,**kwargs):
+        result=original(stage,**kwargs)
+        path=stage/'rank0'/name
+        if entry=='ordinary': path.touch()
+        else: path.symlink_to('absent-forbidden')
+        return result
+    monkeypatch.setattr(prepare,'verify_composition_publication',insert)
+    with pytest.raises(MirageError,match='must not contain'):
+        prepare.publish_composition_profiles(c.pair,c.patch,composition=c.patched,output=tmp_path/'bad-native',
+            resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),additional_host_reserve_bytes=RESERVE,
+            scheduling=native_scheduling(prefill_overlap=True))
+    assert not (tmp_path/'bad-native').exists()
+
+
+@pytest.mark.parametrize('fault',('none','producer','literal','context','plan'))
+def test_native_transformed_retained_metadata_keeps_original_base_joins(native_retained_metadata,native_overlay_context,fault):
+    from mirage.model_composition import parse_composition_lock
+    target,_,documents=native_retained_metadata
+    context=copy.deepcopy(native_overlay_context)
+    composition=parse_composition_lock(context['composition_lock'])
+    manifest=context['overlay_manifest']
+    manifest['ranks'][0]['content']['model/plan.json']['sha256']=prepare._pin(target/'model/plan.json').sha256
+    plan=documents['model/plan.json']
+    identity=dict(plan['identity'],model_id=manifest['patch']['repository'],
+        revision=manifest['patch']['revision']+'+native.'+digest(manifest),
+        source_layout_sha256=digest(dict(base_layout=manifest['base_identity']['source_layout_sha256'],
+            patch=manifest['patch'],transform=manifest['transform'])))
+    for name in ('model/plan.json','model/model.index.json'):
+        documents[name]['identity']=identity
+    documents['model/model.index.json']['compiler_id']='mirage.deepseek_v41.native_overlay.v1'
+    documents['model/resident/index.json']['compiler_id']='mirage.deepseek_v41.native_overlay.v1'
+    expert=documents['model/experts/rank0/index.json']
+    expert.update({k:identity[k] for k in ('model_id','revision','source_layout_sha256')})
+    stage._put(target/'model/plan.json',plan); stage._put(target/'overlay-manifest.json',manifest)
+    if fault=='producer': documents['package-identity.json']['plan_sha256']='f'*64
+    elif fault=='literal': documents['literal-provenance.json']['original_receipt_sha256']['rope-generation-receipt.json']='f'*64
+    elif fault=='context': context['composition_lock']['composition_sha256']='f'*64
+    elif fault=='plan': documents['model/plan.json']['identity']['revision']='f'*40
+    if fault=='none': prepare._native_package_provenance(target,0,documents,composition=composition,composition_context=context)
+    else:
+        with pytest.raises(MirageError):
+            prepare._native_package_provenance(target,0,documents,composition=composition,composition_context=context)
+
+
+@pytest.mark.parametrize('mutation',('base_extra','base_type','rank_boolean','transform_boolean','tensor_boolean'))
+def test_native_overlay_context_schema_is_closed(native_overlay_context,mutation):
+    from mirage.adapters.deepseek_v41_native_promotion import native_composition_context_identity
+    context=copy.deepcopy(native_overlay_context); manifest=context['overlay_manifest']
+    if mutation=='base_extra': manifest['base_identity']['unrecognized']=1
+    elif mutation=='base_type': manifest['base_identity']['compute_dtype']=False
+    elif mutation=='rank_boolean': manifest['ranks'][0]['tp_rank']=False
+    elif mutation=='transform_boolean': manifest['transform']['world_size']=True
+    else: manifest['patch']['tensors'][0]['offset']=True
+    with pytest.raises(MirageError): native_composition_context_identity(context)
+
+
+@pytest.mark.parametrize('fault',('namespace','receipt'))
+def test_native_publication_checks_final_pre_rename_boundary(native_composition_pair,tmp_path,monkeypatch,fault):
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    c=native_composition_pair
+    def publish(path,build,**kwargs):
+        path.mkdir()
+        result=build(path)
+        if fault=='namespace': (path/'rank0/headers').symlink_to('missing-forbidden')
+        else: (path/'rank0/composition-receipt.json').write_bytes(b'{}')
+        kwargs['final_check'](path)
+        return result
+    monkeypatch.setattr(prepare,'_publish_immutable',publish)
+    with pytest.raises(MirageError):
+        prepare.publish_composition_profiles(c.pair,None,composition=c.base,output=tmp_path/'bad-final',
+            resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),additional_host_reserve_bytes=RESERVE,
+            scheduling=native_scheduling(prefill_overlap=True))
+
+
+def test_native_rank_receipt_rederives_profile_from_actual_stage(native_composition_pair,tmp_path):
+    from mirage.adapters import deepseek_v41_native_overlay as overlay
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    from test_model_package import _write_json
+    c=native_composition_pair; output=tmp_path/'profile-receipt'
+    prepare.publish_composition_profiles(c.pair,None,composition=c.base,output=output,
+        resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),additional_host_reserve_bytes=RESERVE,
+        scheduling=native_scheduling(prefill_overlap=True))
+    root=output/'rank0'; profile=overlay._json(root/'runtime-profile.json')
+    profile['derivation_inputs']['plan']['limits']['max_positions']=42
+    profile.pop('profile_sha256'); profile['profile_sha256']=digest(profile)
+    _write_json(root/'runtime-profile.json',profile)
+    receipt=overlay._json(root/'composition-receipt.json')
+    receipt['files']['runtime-profile.json']=overlay._pin(root/'runtime-profile.json').sha256
+    _write_json(root/'composition-receipt.json',receipt)
+    with pytest.raises(MirageError): overlay.verify_composition_receipt(root,rank=0,composition=c.base)
+
+
+def test_native_publication_checks_namespace_after_each_mount_copy(native_composition_pair,tmp_path,monkeypatch):
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    c=native_composition_pair; output=tmp_path/'between-copies'; original=shutil.copyfile
+    def copy(source,destination,*args,**kwargs):
+        result=original(source,destination,*args,**kwargs)
+        destination=Path(destination)
+        if destination.is_relative_to(output/'rank0'):
+            forbidden=output/'rank0/hf_quant_config.json'
+            if destination.name=='experts.pack': forbidden.touch()
+            elif destination.suffix=='.bin': forbidden.unlink(missing_ok=True)
+        return result
+    monkeypatch.setattr(shutil,'copyfile',copy)
+    with pytest.raises(MirageError,match='must not contain'):
+        prepare.publish_composition_profiles(c.pair,c.patch,composition=c.patched,output=output,
+            resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),additional_host_reserve_bytes=RESERVE,
+            scheduling=native_scheduling(prefill_overlap=True))
+
+
+def test_native_pair_verification_retains_first_rank_identities(native_composition_pair,tmp_path,monkeypatch):
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    c=native_composition_pair; output=tmp_path/'cross-rank-mutation'
+    prepare.publish_composition_profiles(c.pair,None,composition=c.base,output=output,
+        resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),additional_host_reserve_bytes=RESERVE,
+        scheduling=native_scheduling(prefill_overlap=True))
+    original=prepare.validate_composition_profile
+    def mutate(root,profile,**kwargs):
+        result=original(root,profile,**kwargs)
+        if root.name=='rank1': (output/'rank0/composition-receipt.json').write_bytes(b'{}')
+        return result
+    monkeypatch.setattr(prepare,'validate_composition_profile',mutate)
+    with pytest.raises(MirageError): prepare.verify_composition_publication(output,composition=c.base)

@@ -102,9 +102,68 @@ def _validate_activation(act, layout):
         raise MirageError('native activation schema/policy differs')
 
 
+def native_composition_context_identity(context):
+    """Validate portable transform authority and return its exact logical identity."""
+    from mirage.model_composition import parse_composition_lock
+    from pathlib import PurePosixPath
+    def require(ok):
+        if not ok:
+            raise MirageError('native composition context differs')
+    def sha(value):
+        return type(value) is str and re.fullmatch('[0-9a-f]{64}', value) is not None
+    try:
+        require(type(context) is dict and set(context) == {'composition_lock', 'overlay_manifest'})
+        composition = parse_composition_lock(context['composition_lock'])
+        require(composition.recipe.architecture_profile == NATIVE_1017_PROFILE and composition.replacement is not None)
+        manifest = context['overlay_manifest']
+        require(type(manifest) is dict and set(manifest) == {'schema_version', 'kind', 'base_identity', 'ranks', 'patch', 'transform'})
+        require(type(manifest['schema_version']) is int and manifest['schema_version'] == 1 and
+            manifest['kind'] == 'deepseek-v41-native-overlay-content')
+        base, selected, locked = manifest['base_identity'], composition.recipe.overlay, composition.replacement
+        require(type(base) is dict and set(base) == {'model_id','revision','source_layout_sha256',
+            'target_sm','kernel_plugin_abi','checkpoint_storage_dtype','compute_dtype','accumulation_dtype',
+            'router_scoring_dtype','tokenizer_sha256'} and
+            all(type(v) is str and bool(v) for k,v in base.items() if k != 'kernel_plugin_abi') and base.get('model_id') == composition.source.model_id and
+            base.get('revision') == composition.source.revision and
+            base.get('source_layout_sha256') == composition.source.normalized_layout_sha256 and
+            base.get('tokenizer_sha256') == composition.source.tokenizer_sha256 and
+            base.get('target_sm') == 'sm_121' and type(base.get('kernel_plugin_abi')) is int and
+            base['kernel_plugin_abi'] == 1 and 'graph_sha256' not in base and 'graph_variant' not in base)
+        require(type(manifest['ranks']) is list and len(manifest['ranks']) == 2)
+        for rank, row in enumerate(manifest['ranks']):
+            require(type(row) is dict and set(row) == {'tp_rank', 'content', 'resident_pack_sha256'} and
+                type(row['tp_rank']) is int and row['tp_rank'] == rank and sha(row['resident_pack_sha256']) and
+                type(row['content']) is dict and bool(row['content']))
+            for name, pin in row['content'].items():
+                require(type(name) is str and bool(name) and not PurePosixPath(name).is_absolute() and
+                    '..' not in PurePosixPath(name).parts and name != '.' and type(pin) is dict and
+                    set(pin) == {'bytes', 'sha256'} and type(pin['bytes']) is int and pin['bytes'] > 0 and sha(pin['sha256']))
+        patch = manifest['patch']
+        require(type(patch) is dict and set(patch) == {'repository','revision','filename','bytes','sha256','prefix_bytes','header_sha256','tensors'})
+        require({k: patch[k] for k in ('repository','revision','filename','bytes','sha256','header_sha256')} ==
+            dict(repository=selected.model_id, revision=selected.revision, filename=selected.filename,
+                bytes=locked.file.bytes, sha256=locked.file.sha256, header_sha256=locked.header_sha256))
+        require(type(patch['bytes']) is int and type(patch['prefix_bytes']) is int and
+            patch['prefix_bytes'] == min(t.offset for t in locked.tensors) and
+            type(patch['tensors']) is list and len(patch['tensors']) == len(locked.tensors))
+        for row, tensor in zip(patch['tensors'], locked.tensors):
+            require(type(row) is dict and set(row) == {'name','dtype','shape','offset','length','sha256','rank_sha256'} and
+                _digest({k: row[k] for k in tensor.to_dict()}) == _digest(tensor.to_dict()) and sha(row['sha256']) and
+                type(row['rank_sha256']) is list and len(row['rank_sha256']) == 2 and all(sha(v) for v in row['rank_sha256']))
+        require(_digest(manifest['transform']) == _digest(dict(id=locked.transform, world_size=2,
+            affected_tensors=[t.name for t in locked.tensors])))
+        return composition, dict(base, model_id=selected.model_id,
+            revision=selected.revision+'+native.'+_digest(manifest),
+            source_layout_sha256=_digest(dict(base_layout=base['source_layout_sha256'], patch=patch, transform=manifest['transform'])),
+            tokenizer_sha256=composition.source.tokenizer_sha256)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
+        raise MirageError('native composition context is malformed') from exc
+
+
 def derive_native_profile(*, plan, rank, model_index_sha256, plan_sha256,
         resident_pack_bytes, expert_block_count, activation, deployment, resident_states,
-        mem_total_bytes, source_lock_sha256, scheduling, additional_host_reserve_bytes) -> dict:
+        mem_total_bytes, source_lock_sha256, scheduling, additional_host_reserve_bytes,
+        composition_context=None) -> dict:
     """Derive from admitted factual inputs without reading a model or source tree."""
     layout = _NATIVE_GEOMETRY
     scheduling = validate_native_scheduling(scheduling)
@@ -123,7 +182,12 @@ def derive_native_profile(*, plan, rank, model_index_sha256, plan_sha256,
     if admitted.max_positions != POSITIONS or admitted.max_sessions != 1:
         raise MirageError('native profile requires one lane with full 1048576-position banks')
     identity = plan['identity']
-    if (identity['model_id'] != NATIVE_MODEL_ID or identity['revision'] != NATIVE_REVISION or
+    expected_identity = dict(model_id=NATIVE_MODEL_ID, revision=NATIVE_REVISION)
+    if composition_context is not None:
+        selected_composition, expected_identity = native_composition_context_identity(composition_context)
+        if selected_composition.source.source_sha256 != source_lock_sha256:
+            raise MirageError('native composition context source lock differs')
+    if (any(identity.get(k) != v for k, v in expected_identity.items()) or
             identity['target_sm'] != layout.target_sm or identity['graph_variant'] !=
             f'deepseek-v41-flash-1017-text-decode-tp2-rank{rank}'):
         raise MirageError('native profile rank/graph/source identity differs')
@@ -192,6 +256,8 @@ def derive_native_profile(*, plan, rank, model_index_sha256, plan_sha256,
         # reconstruct every budget term instead of trusting a signed subtotal.
         'derivation_inputs': {'plan': copy.deepcopy(plan), 'resident_pack_bytes': resident_pack_bytes,
             'expert_block_count': expert_block_count}}
+    if composition_context is not None:
+        profile['composition_context'] = copy.deepcopy(composition_context)
     profile['deployment_sha256'] = _digest({'source': profile['deployment'],
         'activation_sha256': profile['activation_sha256'], 'memory_budget_sha256': profile['memory_budget_sha256'],
         'architecture_profile': NATIVE_1017_PROFILE, 'source_lock_sha256': source_lock_sha256,
@@ -214,7 +280,8 @@ def validate_native_profile_document(profile: dict) -> dict:
             activation=profile['activation'], deployment=profile['deployment'],
             resident_states=profile['resident_states'], mem_total_bytes=profile['mem_total_bytes'],
             source_lock_sha256=profile['source_lock_sha256'], scheduling=profile['scheduling'],
-            additional_host_reserve_bytes=profile['additional_host_reserve_bytes'])
+            additional_host_reserve_bytes=profile['additional_host_reserve_bytes'],
+            composition_context=profile.get('composition_context'))
         if _digest(profile) != _digest(expected):
             raise MirageError('native runtime profile differs from full budget/activation derivation')
     except (KeyError, TypeError, ValueError, IndexError) as exc:

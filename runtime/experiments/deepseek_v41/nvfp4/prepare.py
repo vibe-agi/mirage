@@ -24,23 +24,26 @@ from mirage.adapters.deepseek_v41_budget import (
     validate_nvfp4_layout,
 )
 from mirage.adapters.deepseek_v41_native_overlay import (
-    _PRODUCTION, _NVFP4_SOURCE, _SourceContract, _base_metadata, _check_pins,
+    _PRODUCTION, _NVFP4_SOURCE, _SourceContract, _InputPin, _base_metadata, _check_pins,
     _canonical_sha256, _json, _pin, _put, _require, OVERLAY_MODEL,
     OVERLAY_REVISION, PATCH_SHA256, inspect_nvfp4_native_overlay,
     make_nvfp4_overlay_manifest, convert_native_overlay,
     _composition_source, _composition_closure, _normalize_nvfp4_mounts, _validate_mounts,
     write_nvfp4_composition_receipt, verify_nvfp4_composition_receipt,
+    make_composition_overlay_manifest, inspect_composition_overlay,
+    write_composition_receipt, verify_composition_receipt,
 )
 from mirage.adapters.deepseek_v41_nvfp4 import MODEL_ID, REVISION
 from mirage.adapters.deepseek_v41_nvfp4_pack import (
     KERNEL_ID, QUANTIZATION_ID, Nvfp4KernelLayout, load_nvfp4_kernel_layout,
 )
 from mirage.adapters.deepseek_v41_native_promotion import (
-    derive_native_profile, validate_native_profile_document,
+    derive_native_profile, validate_native_profile_document, native_composition_context_identity,
 )
 from mirage.adapters.deepseek_v41_native_source import _check_native_exclusions
 from mirage.adapters.deepseek_v41_composition_profile import load_native_expert_layout
 from mirage.errors import MirageError
+from mirage.io_reader import LocalFileIdentity
 from mirage.model_binding import (
     ModelLocalBindingReceipt, bind_model_package, validate_model_binding,
 )
@@ -223,6 +226,7 @@ def validate_nvfp4_profile_document(profile: dict, *, layout: Nvfp4KernelLayout)
 
 
 def _stage_documents(stage, rank, *, composition=None):
+    _require(composition is None or composition.recipe.architecture_profile == 'deepseek-v41-flash-nvfp4-sm121a-v1', 'NVFP4 wrapper requires NVFP4 composition')
     stage = Path(stage).expanduser().resolve()
     if not (stage/'model/model.index.json').is_file():
         raise MirageError('NVFP4 profile requires a complete native stage; Task 3 expert-only packages need resident model/binding/activation publication first')
@@ -340,16 +344,16 @@ def _check_native_stage_namespace(stage):
         _require(not path.exists() and not path.is_symlink(), f'native stage must not contain {name}')
 
 
-def _native_package_provenance(stage, rank, documents, *, composition):
+def _native_package_provenance(stage, rank, documents, *, composition, composition_context=None):
     try:
-        return _native_package_provenance_checked(stage, rank, documents, composition=composition)
+        return _native_package_provenance_checked(stage, rank, documents, composition=composition, composition_context=composition_context)
     except MirageError:
         raise
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         raise MirageError('native retained package provenance is malformed') from exc
 
 
-def _native_package_provenance_checked(stage, rank, documents, *, composition):
+def _native_package_provenance_checked(stage, rank, documents, *, composition, composition_context=None):
     """Admit retained source/producer/literal joins without reopening raw shards."""
     from ..native_package import native_build_identity, _LITERAL_SOURCE_SHA256, _ROPE_BYTES, _ROPE_SHA256
     from mirage.model_composition import source_receipt_bytes, source_receipt, parse_composition_lock
@@ -371,12 +375,25 @@ def _native_package_provenance_checked(stage, rank, documents, *, composition):
     resident = documents['model/resident/index.json']
     expert = documents['model/' + root['experts'][0]['relative_path']]
     identity = root['identity']
-    _require(identity['model_id'] == selected.model_id and identity['revision'] == selected.revision and
-        identity['source_layout_sha256'] == selected.normalized_layout_sha256 and
+    expected_identity = dict(model_id=selected.model_id, revision=selected.revision,
+        source_layout_sha256=selected.normalized_layout_sha256)
+    original_plan_sha = _pin(stage/'model/plan.json').sha256
+    if composition_context is not None:
+        context_composition, expected_identity = native_composition_context_identity(composition_context)
+        _require(context_composition.to_dict() == composition.to_dict() and
+            composition_context['overlay_manifest'] == _json(stage/'overlay-manifest.json'),
+            'native stage composition context differs from selected authority')
+        original_plan = copy.deepcopy(plan)
+        original_plan['identity'].update(model_id=selected.model_id, revision=selected.revision,
+            source_layout_sha256=selected.normalized_layout_sha256)
+        original_plan_sha = hashlib.sha256((json.dumps(original_plan, allow_nan=False, indent=2, sort_keys=True)+'\n').encode()).hexdigest()
+        _require(original_plan_sha == composition_context['overlay_manifest']['ranks'][rank]['content']['model/plan.json']['sha256'],
+            'native transformed plan original-base pin differs')
+    _require(all(identity.get(k) == v for k,v in expected_identity.items()) and
         identity['tokenizer_sha256'] == selected.tokenizer_sha256 and
         identity['graph_variant'] == f'deepseek-v41-flash-1017-text-decode-tp2-rank{rank}' and
-        root['compiler_id'] == 'mirage.deepseek_v41.rank_local_text.v1' and
-        resident['compiler_id'] == 'mirage.deepseek_v41.rank_resident.v1' and
+        root['compiler_id'] == ('mirage.deepseek_v41.native_overlay.v1' if composition_context else 'mirage.deepseek_v41.rank_local_text.v1') and
+        resident['compiler_id'] == ('mirage.deepseek_v41.native_overlay.v1' if composition_context else 'mirage.deepseek_v41.rank_resident.v1') and
         len(resident['views']) == 1219 and resident['pack_bytes'] == 6473715712,
         'native model/resident source/geometry differs')
     _require(identity['graph_sha256'] == deepseek_v41_graph_sha256(plan,
@@ -395,7 +412,7 @@ def _native_package_provenance_checked(stage, rank, documents, *, composition):
         original_index_sha256=selected.audit.original_index_sha256,
         normalized_index_sha256=selected.audit.normalized_index_sha256,
         source_inventory_sha256=selected.audit.inspection_inventory_sha256,
-        plan_sha256=_pin(stage/'model/plan.json').sha256, tokenizer_sha256=selected.tokenizer_sha256,
+        plan_sha256=original_plan_sha, tokenizer_sha256=selected.tokenizer_sha256,
         source_receipt_sha256=hashlib.sha256(source_receipt_bytes(selected)).hexdigest(),
         source_lock_sha256=selected.source_sha256, source_authority='adopted-local-bytes',
         authority_sha256=selected.source_sha256, build_identity_sha256=_digest(native_build_identity(layout)))
@@ -416,8 +433,7 @@ def _native_package_provenance_checked(stage, rank, documents, *, composition):
         expert['alignment'] == layout.alignment and expert['pack_gap_bytes'] == 0 and
         expert['pack_bytes'] == expert['data_bytes'] == 7680*layout.block_bytes and
         expert['padding_bytes'] == 0 and
-        expert['model_id'] == selected.model_id and expert['revision'] == selected.revision and
-        expert['source_layout_sha256'] == selected.normalized_layout_sha256 and
+        all(expert.get(k) == expected_identity[k] for k in ('model_id','revision','source_layout_sha256')) and
         expert['quantization'] == {'method': 'fp4', 'weight': 'e2m1-packed', 'scale': 'e8m0',
             'group_size': 32, 'online_repack': False, 'layout_sha256': layout.layout_sha256,
             'source_layout_sha256': selected.normalized_layout_sha256} and
@@ -501,11 +517,86 @@ def _native_package_provenance_checked(stage, rank, documents, *, composition):
         transform.get('tp_rank') == rank, 'native retained transform joins differ')
 
 
+def _native_overlay_context(stage, composition):
+    path = Path(stage)/'overlay-manifest.json'
+    if not path.exists() and not path.is_symlink():
+        return None
+    pin = _pin(path)
+    context = dict(composition_lock=composition.to_dict(), overlay_manifest=_json(path))
+    native_composition_context_identity(context)
+    _check_pins((pin,))
+    return context
+
+
+def _validate_native_overlay_origin(stage, rank, composition, context):
+    """Original stage receipts prove the base, never the transformed output root."""
+    from .stage import _native_profile
+    profile = _native_profile(composition)
+    manifest = context['overlay_manifest']
+    content = manifest['ranks'][rank]['content']
+    provenance = _json(stage/'stage-provenance.json')
+    _require(provenance.get('kind') == 'deepseek-v41-native-stage' and
+        provenance.get('tp_rank') == rank and provenance.get('state') == 'incomplete-unbound' and
+        provenance.get('model_executed') is False and provenance.get('architecture_profile') == profile.profile_id and
+        provenance.get('attention_profile') == profile.attention_profile and
+        provenance.get('source_lock_sha256') == composition.source.source_sha256,
+        'native original stage identity differs')
+    changed = {'model/model.index.json', 'model/plan.json', 'model/resident/index.json', 'mounts.json'}
+    root = _json(stage/'model/model.index.json')
+    changed.update('model/'+child['relative_path'] for child in root['experts'])
+    files = provenance.get('stage_files')
+    _require(isinstance(files,dict) and bool(files), 'native original stage files absent')
+    for name, digest in files.items():
+        _require(name in content and content[name]['sha256'] == digest, 'native original stage manifest pin differs')
+        if name not in changed:
+            _pin(stage/name, digest)
+    for name in ('stage-provenance.json', 'byte-audit.json', 'package-identity.json',
+            'source-verification.json', 'literal-provenance.json',
+            'literal-inputs/rope-generation-receipt.json', 'literal-inputs/engram-hash-receipt.json'):
+        _pin(stage/name, content[name]['sha256'])
+    _require(provenance['model_index_sha256'] == content['model/model.index.json']['sha256'] and
+        provenance['resident_pack_sha256'] == manifest['ranks'][rank]['resident_pack_sha256'] and
+        provenance['expert_pack_sha256'] == _json(stage/'model'/root['experts'][0]['relative_path'])['pack_sha256'],
+        'native original stage payload/root joins differ')
+    for name, field in (('source-verification.json','source_verification_sha256'),
+            ('literal-provenance.json','literal_provenance_sha256'),
+            ('package-identity.json','expert_producer_identity_sha256')):
+        _require(_pin(stage/name).sha256 == provenance.get(field), 'native original stage retained receipt differs')
+    _check_native_stage_namespace(stage)
+
+
+def _native_overlay_documents(stage, rank, documents, *, composition):
+    """Native source authority for converter and installable receipt dispatch."""
+    from .stage import _validate_stage_provenance
+    stage = Path(stage)
+    _check_native_stage_namespace(stage)
+    names = ('config.json', 'kernel-layout.json', 'model.safetensors.index.json',
+        'package-identity.json', 'source-lock.json', 'source-verification.json', 'literal-provenance.json',
+        'literal-inputs/rope-generation-receipt.json', 'literal-inputs/engram-hash-receipt.json',
+        'byte-audit.json', 'stage-provenance.json', 'mounts.json')
+    pins = tuple(_pin(stage/name) for name in names)
+    retained = {name:_json(stage/name) for name in names}
+    context = _native_overlay_context(stage, composition)
+    if context is None:
+        _validate_stage_provenance(stage, rank, composition=composition)
+    else:
+        _validate_native_overlay_origin(stage, rank, composition, context)
+    _native_package_provenance(stage, rank, dict(documents, **retained), composition=composition,
+        **({'composition_context':context} if context else {}))
+    _check_pins(pins)
+    _check_native_stage_namespace(stage)
+    return retained
+
+
 def _native_stage_documents(stage, rank, *, composition):
     """Reusable native admission seam; the base remains composition independent."""
     from .stage import _native_profile, _validate_stage_provenance
     _native_profile(composition)
-    _validate_stage_provenance(Path(stage), rank, composition=composition)
+    context = _native_overlay_context(Path(stage), composition)
+    if context is None:
+        _validate_stage_provenance(Path(stage), rank, composition=composition)
+    else:
+        _validate_native_overlay_origin(Path(stage), rank, composition, context)
     stage = Path(stage).expanduser().resolve()
     _check_native_stage_namespace(stage)
     verify_model_package(stage/'model', payload_hashes=False)
@@ -516,9 +607,11 @@ def _native_stage_documents(stage, rank, *, composition):
         'literal-provenance.json', 'literal-inputs/rope-generation-receipt.json',
         'literal-inputs/engram-hash-receipt.json', 'source-lock.json', 'mounts.json', 'byte-audit.json'}
     names.update('model/'+child['relative_path'] for child in [root['plan'], root['resident'], *root['experts']])
+    names.update(name for name in ('overlay-manifest.json','overlay-provenance.json','overlay-verification.json')
+        if (stage/name).exists() or (stage/name).is_symlink())
     pins = tuple(_pin(stage/name) for name in names)
     documents = {name: _json(stage/name) for name in names}
-    _native_package_provenance(stage, rank, documents, composition=composition)
+    _native_package_provenance(stage, rank, documents, composition=composition, **({'composition_context':context} if context else {}))
     _require(documents['mounts.json'].get('model_index_sha256') == _pin(stage/'model/model.index.json').sha256,
         'native mounts package differs')
     _validate_mounts(documents['mounts.json'], documents)
@@ -547,7 +640,8 @@ def prepare_composition_profile(stage, *, composition, rank, resident_states,
         resident_pack_bytes=root['totals']['resident_pack_bytes'], expert_block_count=len(expert['blocks']),
         activation=_json(stage/'activation.json'), deployment=deployment, resident_states=resident_states,
         mem_total_bytes=mem_total_bytes, source_lock_sha256=composition.source.source_sha256,
-        additional_host_reserve_bytes=additional_host_reserve_bytes, scheduling=scheduling)
+        additional_host_reserve_bytes=additional_host_reserve_bytes, scheduling=scheduling,
+        **({'composition_context':_native_overlay_context(stage, composition)} if (stage/'overlay-manifest.json').exists() else {}))
     _check_pins(pins)
     _check_native_stage_namespace(stage)
     return result
@@ -570,7 +664,7 @@ def validate_composition_profile(stage, profile, *, composition) -> dict:
     return profile
 
 
-def _materialize_mounts(stage):
+def _materialize_mounts(stage, *, check_boundary=None):
     """Place existing verified files in the candidate, with no invented payloads."""
     mounts = _json(stage/'mounts.json')
     for row in mounts['mounts']:
@@ -581,6 +675,7 @@ def _materialize_mounts(stage):
         destination = stage / row['target']
         if source == destination.resolve(): continue
         pin = _pin(source,row['sha256'])
+        if check_boundary is not None: check_boundary()
         if pin.file.size != row['bytes']: raise MirageError('NVFP4 mount byte count differs')
         destination.unlink(missing_ok=True)
         # Hard links alter the source inode's ctime, invalidating its binding,
@@ -588,10 +683,12 @@ def _materialize_mounts(stage):
         if shutil.disk_usage(stage).free < row['bytes']:
             raise MirageError('NVFP4 immutable candidate lacks disk space for independent payload copy')
         shutil.copyfile(source,destination)
+        if check_boundary is not None: check_boundary()
         _pin(destination,row['sha256'])
+        if check_boundary is not None: check_boundary()
 
 
-def _publish_immutable(output, build):
+def _publish_immutable(output, build, *, final_check=None):
     """Publish a fully checked candidate using Linux atomic no-replace rename."""
     output = Path(output).absolute()
     if output.exists() or output.is_symlink():
@@ -609,6 +706,8 @@ def _publish_immutable(output, build):
                            key=lambda p:len(p.parts),reverse=True):
             _fsync_directory(path)
         _fsync_directory(candidate)
+        if final_check is not None:
+            final_check(candidate)
         libc = ctypes.CDLL(None,use_errno=True)
         rename = getattr(libc,'renameat2',None)
         if rename is None:
@@ -648,6 +747,7 @@ def publish_nvfp4_profiles(stage: Path, patch: Path | None, *, rank: int, reside
                            rank_mem_total_bytes: dict[int, int] | None = None,
                            composition: CompositionLock | None = None) -> dict:
     """Publish both rank overlays, budgets and hashes into a new directory atomically."""
+    _require(composition is None or composition.recipe.architecture_profile == 'deepseek-v41-flash-nvfp4-sm121a-v1', 'NVFP4 wrapper requires NVFP4 composition')
     totals = _rank_mem_totals(mem_total_bytes, rank_mem_total_bytes)
     selected = {'composition':composition} if composition is not None else {}
     if composition is None or composition.recipe.overlay is not None:
@@ -754,6 +854,7 @@ def verify_nvfp4_composition_publication(stage: Path, *, composition: Compositio
     stage = Path(stage).resolve()
     if composition is None:
         composition = load_composition_lock(stage/'composition-lock.json')
+    _require(composition.recipe.architecture_profile == 'deepseek-v41-flash-nvfp4-sm121a-v1', 'NVFP4 wrapper requires NVFP4 composition')
     _require(_json(stage/'composition-lock.json') == composition.to_dict(), 'common composition lock differs')
     receipt = _json(stage/'publication.json')
     unsigned = dict(receipt); claimed = unsigned.pop('deployment_sha256',None)
@@ -783,6 +884,197 @@ def verify_nvfp4_composition_publication(stage: Path, *, composition: Compositio
                  receipt.get('positions') == profile['positions'] and
                  receipt.get('rank_mem_total_bytes',{}).get(str(rank)) == profile['mem_total_bytes'],
                  'composition publication/profile joins differ')
+    return receipt
+
+
+def _native_base_completion(stage, rank, profile, composition):
+    expected = {'schema_version':1, 'kind':'deepseek-v41-native-stage-completion', 'tp_rank':rank,
+        'architecture_profile':composition.recipe.architecture_profile, 'attention_profile':'flash_1017_v1',
+        'source_lock_sha256':composition.source.source_sha256,
+        'model_index_sha256':_pin(stage/'model/model.index.json').sha256,
+        'stage_provenance_sha256':_pin(stage/'stage-provenance.json').sha256,
+        'binding_sha256':_pin(stage/'binding.json').sha256, 'model_executed':False}
+    expected.update({k:profile[k] for k in ('profile_sha256','activation_sha256','memory_budget_sha256',
+        'resident_states','positions','mem_total_bytes','slot_count','stream_slots','slot_bytes')})
+    _require(_digest(_json(stage/'publication.json')) == _digest(expected), 'native bound base completion differs')
+    return expected
+
+
+def publish_composition_profiles(stage, patch, *, composition, output, resident_states,
+        rank_mem_total_bytes, additional_host_reserve_bytes, scheduling) -> dict:
+    """Publish an independent, freshly bound native pair under a selected lock."""
+    from .stage import _native_profile
+    from mirage.adapters.deepseek_v41_native_promotion import validate_native_scheduling, ADDITIONAL_HOST_RESERVE_BYTES
+    _native_profile(composition)
+    validate_native_scheduling(scheduling)
+    _require(type(resident_states) is int and resident_states == 4 and
+        type(additional_host_reserve_bytes) is int and additional_host_reserve_bytes == ADDITIONAL_HOST_RESERVE_BYTES,
+        'native publication requires four states and 8GiB reserve')
+    _require(rank_mem_total_bytes is not None, 'native publication requires both rank MemTotal observations')
+    totals = _rank_mem_totals(None, rank_mem_total_bytes)
+    _require((patch is None) == (composition.replacement is None), 'optional patch differs from composition')
+    _composition_closure(composition, patch)
+    stage = Path(stage).expanduser().resolve()
+    output = Path(output).expanduser().absolute()
+    _require(not output.resolve().is_relative_to(stage) and not stage.is_relative_to(output.resolve()),
+        'native output aliases original input')
+    ranks = {rank:stage/f'rank{rank}' for rank in (0,1)}
+    base_pins, definitions, mounted_pins = {}, {}, []
+    for rank, root in ranks.items():
+        _check_native_stage_namespace(root)
+        _require(not any((root/name).exists() or (root/name).is_symlink() for name in
+            ('composition-lock.json','composition-receipt.json','overlay-manifest.json','overlay-provenance.json','overlay-verification.json')),
+            'native publication requires uncomposed official bases')
+        # Admission below hashes/validates the actual payloads. Retain path
+        # identities across it instead of rehashing the entire base afterward.
+        base_pins[rank] = tuple(_InputPin(p.absolute(), LocalFileIdentity.from_stat(p.stat()), '')
+            for p in root.rglob('*') if p.is_file())
+        profile = _json(root/'runtime-profile.json')
+        validate_composition_profile(root, profile, composition=composition)
+        _require(profile['rank'] == rank and profile['mem_total_bytes'] == totals[rank] and
+            profile['scheduling'] == scheduling and profile['resident_states'] == resident_states and
+            profile['additional_host_reserve_bytes'] == additional_host_reserve_bytes,
+            'native base profile differs from observed memory/policy')
+        _native_base_completion(root, rank, profile, composition)
+        verify_model_package(root/'model', payload_hashes=True)
+        for row in _normalize_nvfp4_mounts(_json(root/'mounts.json'), root)['mounts']:
+            source = Path(row['source'])
+            mounted_pins.append(_InputPin(source, LocalFileIdentity.from_stat(source.stat()), row['sha256']))
+            _check_native_exclusions(source.parent)
+        _check_pins(base_pins[rank])
+        _check_native_stage_namespace(root)
+    manifest = make_composition_overlay_manifest(ranks, Path(patch), composition=composition) if patch is not None else None
+    if manifest is not None:
+        definitions = {rank:inspect_composition_overlay(root, Path(patch), manifest, rank, composition=composition)
+            for rank,root in ranks.items()}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    required = sum(pin.file.size for pins in base_pins.values() for pin in pins)
+    if definitions:
+        required += max(d.base_metadata['model/resident/index.json']['pack_bytes'] for d in definitions.values())
+    required += sum(row['bytes'] for rank in (0,1) for row in _json(ranks[rank]/'mounts.json')['mounts'])
+    _require(shutil.disk_usage(output.parent).free >= required, 'native publication lacks space for independent copies')
+    output_pins = []
+    def boundary(candidate=None):
+        _check_pins(mounted_pins)
+        for pin in mounted_pins:
+            _check_native_exclusions(pin.path.parent)
+        _check_pins(output_pins)
+        for rank in (0,1):
+            _check_pins(base_pins[rank])
+            _check_native_stage_namespace(ranks[rank])
+            if candidate is not None:
+                _check_native_stage_namespace(candidate/f'rank{rank}')
+    def build(candidate):
+        profiles = {}
+        for rank in (0,1):
+            target = candidate/f'rank{rank}'
+            boundary()
+            if patch is not None:
+                convert_native_overlay(definitions[rank], target)
+            else:
+                shutil.copytree(ranks[rank], target)
+                for name in ('binding.json','runtime-profile.json','publication.json'):
+                    (target/name).unlink()
+                mounts = _normalize_nvfp4_mounts(_json(target/'mounts.json'), ranks[rank])
+                (target/'mounts.json').unlink()
+                _put(target/'mounts.json', mounts)
+            _check_native_stage_namespace(target)
+            def copy_boundary():
+                boundary()
+                _check_native_stage_namespace(target)
+            _materialize_mounts(target, check_boundary=copy_boundary)
+            boundary()
+            root_sha = _pin(target/'model/model.index.json').sha256
+            bind_model_package(target/'model', target/'binding.json', expected_model_index_sha256=root_sha)
+            profile = prepare_composition_profile(target, composition=composition, rank=rank,
+                resident_states=resident_states, mem_total_bytes=totals[rank],
+                additional_host_reserve_bytes=additional_host_reserve_bytes, scheduling=scheduling)
+            from mirage.resident_build import _write_json_atomic
+            _write_json_atomic(target/'activation.json', profile['activation'])
+            _write_json_atomic(target/'memory-budget.json', profile['memory_budget'])
+            _put(target/'runtime-profile.json', profile)
+            write_composition_lock(target/'composition-lock.json', composition)
+            validate_composition_profile(target, profile, composition=composition)
+            write_composition_receipt(target, rank=rank, composition=composition)
+            profiles[str(rank)] = {k:profile[k] for k in ('mem_total_bytes','profile_sha256',
+                'activation_sha256','memory_budget_sha256','deployment_sha256')}
+            boundary()
+        write_composition_lock(candidate/'composition-lock.json', composition)
+        receipt = dict(schema_version=1, kind='deepseek-v41-native-paired-publication', selected_rank=0,
+            architecture_profile=composition.recipe.architecture_profile, attention_profile='flash_1017_v1',
+            source_lock_sha256=composition.source.source_sha256, composition_sha256=composition.composition_sha256,
+            resident_states=resident_states, positions=[POSITIONS]*resident_states, ranks=profiles,
+            rank_mem_total_bytes={str(i):totals[i] for i in (0,1)}, required_free_disk_bytes=required,
+            composition_receipts={str(i):_pin(candidate/f'rank{i}/composition-receipt.json').sha256 for i in (0,1)},
+            model_executed=False)
+        receipt['deployment_sha256'] = _digest(receipt)
+        _put(candidate/'publication.json', receipt)
+        # Pair admission below hashes the payloads. Retain ordinary-file
+        # identities across verification and fsync without an extra full hash.
+        output_pins.extend(_InputPin(p.absolute(), LocalFileIdentity.from_stat(p.stat()), '')
+            for p in candidate.rglob('*') if p.is_file())
+        verify_composition_publication(candidate, composition=composition)
+        boundary(candidate)
+        return receipt
+    return _publish_immutable(output, build, final_check=boundary)
+
+
+def verify_composition_publication(stage, *, composition=None) -> dict:
+    """Re-admit current native bytes, exact receipts, profiles and pair joins."""
+    from .stage import _native_profile
+    stage = Path(stage).resolve()
+    if composition is None:
+        composition = load_composition_lock(stage/'composition-lock.json')
+    _native_profile(composition)
+    pins = tuple(_pin(stage/name) for name in ('composition-lock.json','publication.json'))
+    _require(_json(stage/'composition-lock.json') == composition.to_dict(), 'common composition lock differs')
+    receipt = _json(stage/'publication.json')
+    unsigned = dict(receipt); claimed = unsigned.pop('deployment_sha256',None)
+    _require(set(receipt) == {'schema_version','kind','selected_rank','architecture_profile','attention_profile',
+        'source_lock_sha256','composition_sha256','resident_states','positions','ranks','rank_mem_total_bytes',
+        'required_free_disk_bytes','composition_receipts','model_executed','deployment_sha256'} and
+        type(receipt.get('schema_version')) is int and receipt['schema_version'] == 1 and
+        type(receipt.get('selected_rank')) is int and receipt['selected_rank'] == 0 and
+        type(receipt.get('required_free_disk_bytes')) is int and receipt['required_free_disk_bytes'] > 0 and
+        claimed == _digest(unsigned) and receipt.get('kind') == 'deepseek-v41-native-paired-publication' and
+        receipt.get('architecture_profile') == composition.recipe.architecture_profile and
+        receipt.get('attention_profile') == 'flash_1017_v1' and
+        receipt.get('source_lock_sha256') == composition.source.source_sha256 and
+        receipt.get('composition_sha256') == composition.composition_sha256 and
+        receipt.get('model_executed') is False and set(receipt.get('ranks',{})) == {'0','1'} and
+        set(receipt.get('rank_mem_total_bytes',{})) == {'0','1'} and
+        set(receipt.get('composition_receipts',{})) == {'0','1'}, 'native paired publication identity differs')
+    pair_pins = tuple(_InputPin(p.absolute(), LocalFileIdentity.from_stat(p.stat()), '')
+        for rank in (0,1) for p in (stage/f'rank{rank}').rglob('*') if p.is_file())
+    common_identity = manifest = None
+    for rank in (0,1):
+        target = stage/f'rank{rank}'
+        _check_native_stage_namespace(target)
+        rank_pins = tuple(_pin(target/name) for name in ('runtime-profile.json','composition-receipt.json','composition-lock.json'))
+        identity = _json(target/'model/model.index.json')['identity']
+        common = {k:v for k,v in identity.items() if k not in ('graph_sha256','graph_variant')}
+        _require(common_identity is None or common_identity == common, 'native paired package identities differ')
+        common_identity = common
+        if composition.replacement is not None:
+            current = _json(target/'overlay-manifest.json')
+            _require(manifest is None or manifest == current, 'native paired overlay manifests differ')
+            manifest = current
+        verify_composition_receipt(target, rank=rank, composition=composition)
+        _require(receipt['composition_receipts'][str(rank)] == _pin(target/'composition-receipt.json').sha256,
+            'native pair rank receipt differs')
+        profile = _json(target/'runtime-profile.json')
+        validate_composition_profile(target, profile, composition=composition)
+        expected = {k:profile[k] for k in ('mem_total_bytes','profile_sha256','activation_sha256',
+            'memory_budget_sha256','deployment_sha256')}
+        _require(profile['rank'] == rank and receipt['ranks'][str(rank)] == expected and
+            receipt['resident_states'] == profile['resident_states'] and receipt['positions'] == profile['positions'] and
+            receipt['rank_mem_total_bytes'][str(rank)] == profile['mem_total_bytes'], 'native pair profile joins differ')
+        _check_pins(rank_pins)
+        _check_native_stage_namespace(target)
+    _check_pins(pins)
+    _check_pins(pair_pins)
+    for rank in (0,1):
+        _check_native_stage_namespace(stage/f'rank{rank}')
     return receipt
 
 

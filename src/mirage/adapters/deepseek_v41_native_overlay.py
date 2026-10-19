@@ -24,6 +24,7 @@ from pathlib import Path
 from mirage.adapters.deepseek_v41_nvfp4 import MODEL_ID as NVFP4_MODEL, REVISION as NVFP4_REVISION
 from mirage.adapters.deepseek_v41_resident import DeepseekV41ResidentCompiler
 from mirage.model_composition import ARCHITECTURE_PROFILE, CompositionLock
+from mirage.adapters.deepseek_v41_composition_profile import NATIVE_1017_PROFILE
 from mirage.errors import MirageError
 from mirage.inspection import DTypeSummary, ModelInspection, TensorCategorySummary, TensorRecord
 from mirage.io_reader import BufferedPreadReader, LocalFileIdentity
@@ -299,6 +300,9 @@ def _base_metadata(stage, rank, closure, *, source_contract=_LEGACY_SOURCE):
     for key in ('model_id', 'revision', 'source_layout_sha256'):
         _require(expert[key] == identity[key], "base Expert identity differs")
     verify_model_package(package, payload_hashes=False)
+    if source_contract.composition is not None and not source_contract.nvfp4:
+        from runtime.experiments.deepseek_v41.nvfp4.prepare import _native_overlay_documents
+        documents.update(_native_overlay_documents(stage, rank, documents, composition=source_contract.composition))
     if source_contract.nvfp4:
         documents.update(_nvfp4_base_provenance(stage, rank, documents, composition=source_contract.composition))
     return documents
@@ -446,7 +450,7 @@ def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_
     base_binding = Path(base_binding) if base_binding is not None else definition.base_stage / 'binding.json'
     pins = [_pin(path) for path in (activation, memory_budget, mounts, base_binding)]
     act, budget, mount = map(_json, (activation, memory_budget, mounts))
-    if definition.source_contract.nvfp4:
+    if definition.source_contract.nvfp4 or definition.source_contract.composition is not None:
         mount = _normalize_nvfp4_mounts(mount, definition.base_stage)
     root_sha = definition.manifest['ranks'][definition.tp_rank]['content']['model/model.index.json']['sha256']
     plan_sha = definition.manifest['ranks'][definition.tp_rank]['content']['model/plan.json']['sha256']
@@ -479,7 +483,9 @@ def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_
             _require(profile["memory_budget"] == budget and profile["activation"] == act,
                      "NVFP4 base activation/budget differ from derived profile slots")
             pins.append(_pin(profile_path))
-    if not definition.source_contract.nvfp4 and len(definition.plan['resident_operands']) == _PRODUCTION.views:
+    native_selected = (definition.source_contract.composition is not None and
+        definition.source_contract.composition.recipe.architecture_profile == NATIVE_1017_PROFILE)
+    if definition.source_contract.composition is None and not definition.source_contract.nvfp4 and len(definition.plan['resident_operands']) == _PRODUCTION.views:
         pools = act['expert_pools']
         expected_slots = (4141, 4188)[definition.tp_rank]
         terms = {row['name']: row['bytes'] for row in budget['terms']}
@@ -491,6 +497,13 @@ def _with_local_metadata(definition, *, activation, memory_budget, mounts, base_
                  terms.get('runtime_state_bank') == 13_515_721_979 and
                  terms.get('runtime_state_bank_alignment') == 3060,
                  'production 1M/four-state admitted capacity differs')
+    if native_selected:
+        from mirage.adapters.deepseek_v41_native_promotion import validate_native_profile_document
+        profile_path = definition.base_stage / 'runtime-profile.json'
+        profile = validate_native_profile_document(_json(profile_path))
+        _require(profile['activation'] == act and profile['memory_budget'] == budget,
+            'native base activation/budget differs')
+        pins.append(_pin(profile_path))
     from mirage.model_binding import ModelLocalBindingReceipt
     binding = ModelLocalBindingReceipt.from_dict(_json(base_binding))
     _require(binding.content_verified and binding.model_index_sha256 == root_sha,
@@ -600,11 +613,12 @@ def inspect_native_overlay(base_stage: Path, patch: Path, manifest: dict, tp_ran
 def _composition_source(composition):
     if composition is None:
         return _NVFP4_SOURCE
-    _require(composition.recipe.architecture_profile == ARCHITECTURE_PROFILE, "unsupported composition architecture profile")
+    _require(composition.recipe.architecture_profile in (ARCHITECTURE_PROFILE, NATIVE_1017_PROFILE), "unsupported composition architecture profile")
     _require(composition.recipe.base.model_id == composition.source.model_id and
              composition.recipe.base.revision == composition.source.revision,
              "recipe/source disagreement")
-    return _SourceContract(composition.source.model_id, composition.source.revision, True, composition)
+    return _SourceContract(composition.source.model_id, composition.source.revision,
+        composition.recipe.architecture_profile == ARCHITECTURE_PROFILE, composition)
 
 
 def _composition_closure(composition, patch=None):
@@ -635,6 +649,7 @@ def _composition_closure(composition, patch=None):
 
 def make_nvfp4_overlay_manifest(rank_metadata: dict[int, Path], patch: Path, *, composition: CompositionLock | None = None) -> dict:
     """Manifest for verified native stages and the selected replacement bytes."""
+    _require(composition is None or composition.recipe.architecture_profile == ARCHITECTURE_PROFILE, "NVFP4 wrapper requires NVFP4 composition")
     return _make_overlay_manifest(rank_metadata, patch, _composition_closure(composition, patch), source_contract=_composition_source(composition))
 
 
@@ -663,18 +678,29 @@ def _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, closure,
 
 def inspect_nvfp4_native_overlay(base_stage: Path, patch: Path, manifest: dict, tp_rank: int, *, composition: CompositionLock | None = None) -> OverlayDefinition:
     """Admit a selected composition, or retain the legacy pinned source/patch."""
+    _require(composition is None or composition.recipe.architecture_profile == ARCHITECTURE_PROFILE, "NVFP4 wrapper requires NVFP4 composition")
     return _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank, _composition_closure(composition, patch), composition=composition)
 
 
+def _preserved_provenance_files(definition):
+    if definition.source_contract.nvfp4:
+        return (*_NVFP4_FILES, *(("source-lock.json",) if definition.source_contract.composition else ()))
+    if definition.source_contract.composition is not None:
+        return ('config.json', 'kernel-layout.json', 'model.safetensors.index.json',
+            'package-identity.json', 'source-lock.json', 'source-verification.json',
+            'literal-provenance.json', 'literal-inputs/rope-generation-receipt.json',
+            'literal-inputs/engram-hash-receipt.json', 'byte-audit.json', 'stage-provenance.json')
+    return ()
+
+
 def _preserve_nvfp4_provenance(definition, output):
-    if not definition.source_contract.nvfp4:
-        return
-    for name in (*_NVFP4_FILES, *(("source-lock.json",) if definition.source_contract.composition else ())):
+    for name in _preserved_provenance_files(definition):
         source, destination = definition.base_stage / name, output / name
         if destination.exists():
             _require(_pin(destination).sha256 == _pin(source).sha256, "NVFP4 raw provenance changed")
             continue
-        with tempfile.NamedTemporaryFile(dir=output, delete=False) as stream:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
             temporary = Path(stream.name)
         try:
             shutil.copyfile(source, temporary)
@@ -757,7 +783,9 @@ def _metadata_outputs(definition, output):
 
 
 def convert_native_overlay(definition: OverlayDefinition, output_stage: Path) -> dict:
+    _check_composition_namespace(definition.base_stage, definition.source_contract.composition)
     output = _output_path(definition, output_stage)
+    _check_composition_namespace(output, definition.source_contract.composition)
     _check_pins(definition.input_pins)
     output.mkdir(parents=True, exist_ok=True)
     _put(output / 'model/plan.json', definition.plan)
@@ -821,7 +849,9 @@ def convert_native_overlay(definition: OverlayDefinition, output_stage: Path) ->
 
 def verify_native_overlay(base_stage: Path, output_stage: Path, definition: OverlayDefinition) -> dict:
     _require(Path(base_stage).resolve() == definition.base_stage.resolve(), "verification base differs")
+    _check_composition_namespace(definition.base_stage, definition.source_contract.composition)
     output = _output_path(definition, output_stage)
+    _check_composition_namespace(output, definition.source_contract.composition)
     _check_pins(definition.input_pins)
     _require(_json(output / 'model/plan.json') == definition.plan, "derived Plan changed")
     resident = _json(output / 'model/resident/index.json')
@@ -848,9 +878,8 @@ def verify_native_overlay(base_stage: Path, output_stage: Path, definition: Over
         if artifact['role'] == 'random-access-index':
             pin = _pin(_relative(output / 'model', artifact['relative_path']), artifact['sha256'])
             _require(pin.file.size == artifact['bytes'], 'Engram descriptor byte length differs')
-    if definition.source_contract.nvfp4:
-        for name in (*_NVFP4_FILES, *(("source-lock.json",) if definition.source_contract.composition else ())):
-            _pin(output / name, _pin(definition.base_stage / name).sha256)
+    for name in _preserved_provenance_files(definition):
+        _pin(output / name, _pin(definition.base_stage / name).sha256)
     complement = 0
     with closing(BufferedPreadReader(definition.base_stage / 'model/resident/resident.pack')) as base, \
             closing(BufferedPreadReader(output / 'model/resident/resident.pack')) as changed:
@@ -884,6 +913,8 @@ def verify_native_overlay(base_stage: Path, output_stage: Path, definition: Over
                'changed_bytes': sum(length for _, length, _ in definition.affected_ranges),
                'complement_bytes': complement, 'payload_verified': True,
                'model_executed': False, 'model_quality_verified': False}
+    _check_composition_namespace(definition.base_stage, definition.source_contract.composition)
+    _check_composition_namespace(output, definition.source_contract.composition)
     _write_json_atomic(output / 'overlay-verification.json', receipt)
     return receipt
 
@@ -900,6 +931,11 @@ def _composition_receipt_facts(stage, rank, composition):
     _require(type(rank) is int and rank in (0, 1), 'composition rank differs')
     stage = Path(stage)
     _require(_json(stage/'composition-lock.json') == composition.to_dict(), 'rank composition lock differs')
+    native = composition.recipe.architecture_profile == NATIVE_1017_PROFILE
+    if native:
+        from mirage.adapters.deepseek_v41_native_promotion import native_composition_files
+        native_pins = tuple(_pin(stage/name) for name in native_composition_files(patched=composition.replacement is not None))
+        _check_composition_namespace(stage, composition)
     closure = _composition_closure(composition)
     contract = _composition_source(composition)
     replacement = None
@@ -923,7 +959,8 @@ def _composition_receipt_facts(stage, rank, composition):
                  base.get('tokenizer_sha256') == composition.source.tokenizer_sha256,
                  'composition replacement base differs')
         manifest_sha = _canonical_sha256(manifest)
-        contract = _SourceContract(selected.model_id, f'{selected.revision}+native.{manifest_sha}', True, composition)
+        contract = _SourceContract(selected.model_id, f'{selected.revision}+native.{manifest_sha}',
+            composition.recipe.architecture_profile == ARCHITECTURE_PROFILE, composition)
         identity = _json(stage/'model/model.index.json')['identity']
         _require(identity['source_layout_sha256'] == _canonical_sha256({
             'base_layout':base['source_layout_sha256'],'patch':inventory,'transform':manifest['transform']}),
@@ -943,7 +980,7 @@ def _composition_receipt_facts(stage, rank, composition):
                      'composition replacement rank bytes/source differ')
         replacement = {'sha256':locked.file.sha256,'transform':locked.transform,'manifest_sha256':manifest_sha}
     else:
-        _require(not any((stage/name).exists() for name in _OVERLAY_FILES), 'base-only composition has overlay documents')
+        _require(not any((stage/name).exists() or (stage/name).is_symlink() for name in _OVERLAY_FILES), 'base-only composition has overlay documents')
     documents = _base_metadata(stage,rank,closure,source_contract=contract)
     mounts = _json(stage/'mounts.json')
     _validate_mounts(mounts,documents)
@@ -960,18 +997,29 @@ def _composition_receipt_facts(stage, rank, composition):
     verify_model_package(stage/'model',payload_hashes=True)
     validate_model_binding(stage/'model',ModelLocalBindingReceipt.from_dict(_json(stage/'binding.json')),
                            expected_model_index_sha256=root_sha)
-    names = (*_COMPOSITION_FILES, *(_OVERLAY_FILES if replacement else ()))
+    native = composition.recipe.architecture_profile == NATIVE_1017_PROFILE
+    if native:
+        from mirage.adapters.deepseek_v41_native_promotion import native_composition_files
+        names = native_composition_files(patched=replacement is not None)
+        from runtime.experiments.deepseek_v41.nvfp4.prepare import validate_composition_profile
+        validate_composition_profile(stage, _json(stage/'runtime-profile.json'), composition=composition)
+    else:
+        names = (*_COMPOSITION_FILES, *(_OVERLAY_FILES if replacement else ()))
     files = {name:_pin(stage/name).sha256 for name in sorted(names)}
     _require(_json(stage/'activation.json').get('model_index_sha256') == root_sha and
              _json(stage/'memory-budget.json').get('model_index_sha256') == root_sha,
              'composition activation/budget package differs')
-    return {'schema_version':1,'kind':'mirage.nvfp4-composition-receipt',
+    if native:
+        _check_pins(native_pins)
+    _check_composition_namespace(stage, composition)
+    return {'schema_version':1,'kind':'mirage.v41-composition-receipt' if native else 'mirage.nvfp4-composition-receipt',
         'composition_sha256':composition.composition_sha256,'source_lock_sha256':composition.source.source_sha256,
         'tp_rank':rank,'model_index_sha256':root_sha,'files':files,'replacement':replacement}
 
 
 def write_nvfp4_composition_receipt(stage: Path, *, rank: int, composition: CompositionLock) -> dict:
     """Publish a receipt only after actual payload/binding and selected-lock checks."""
+    _require(composition.recipe.architecture_profile == ARCHITECTURE_PROFILE, "NVFP4 wrapper requires NVFP4 composition")
     facts = _composition_receipt_facts(stage,rank,composition)
     _put(Path(stage)/'composition-receipt.json',facts)
     return facts
@@ -983,6 +1031,56 @@ def verify_nvfp4_composition_receipt(stage: Path, *, rank: int, composition: Com
     stage = Path(stage)
     if composition is None:
         composition = load_composition_lock(stage/'composition-lock.json')
+    _require(composition.recipe.architecture_profile == ARCHITECTURE_PROFILE, "NVFP4 wrapper requires NVFP4 composition")
     expected = _composition_receipt_facts(stage,rank,composition)
     _require(_json(stage/'composition-receipt.json') == expected, 'composition receipt differs')
+    return expected
+
+
+def _check_composition_namespace(stage, composition):
+    if composition is not None and composition.recipe.architecture_profile == NATIVE_1017_PROFILE:
+        from mirage.adapters.deepseek_v41_native_source import _check_native_exclusions
+        _check_native_exclusions(Path(stage))
+        for name in ('nvfp4-profile.json', 'colsplit-provenance.json'):
+            path = Path(stage)/name
+            _require(not path.exists() and not path.is_symlink(), 'native stage must not contain '+name)
+
+
+def make_composition_overlay_manifest(rank_metadata, patch, *, composition):
+    _require(composition.recipe.architecture_profile == NATIVE_1017_PROFILE, 'native composition required')
+    _require(composition.replacement is not None and patch is not None, 'patched composition requires patch')
+    result = _make_overlay_manifest(rank_metadata, Path(patch), _composition_closure(composition, patch),
+        source_contract=_composition_source(composition))
+    for root in rank_metadata.values():
+        _check_composition_namespace(root, composition)
+    return result
+
+
+def inspect_composition_overlay(base_stage, patch, manifest, tp_rank, *, composition):
+    _require(composition.recipe.architecture_profile == NATIVE_1017_PROFILE, 'native composition required')
+    result = _inspect_nvfp4_native_overlay(base_stage, patch, manifest, tp_rank,
+        _composition_closure(composition, patch), composition=composition)
+    _check_composition_namespace(base_stage, composition)
+    return result
+
+
+def write_composition_receipt(stage, *, rank, composition):
+    _require(composition.recipe.architecture_profile == NATIVE_1017_PROFILE, 'native composition required')
+    facts = _composition_receipt_facts(stage, rank, composition)
+    _put(Path(stage)/'composition-receipt.json', facts)
+    _check_composition_namespace(stage, composition)
+    return facts
+
+
+def verify_composition_receipt(stage, *, rank, composition=None):
+    from mirage.model_composition import load_composition_lock
+    stage = Path(stage)
+    if composition is None:
+        composition = load_composition_lock(stage/'composition-lock.json')
+    _require(composition.recipe.architecture_profile == NATIVE_1017_PROFILE, 'native composition required')
+    pins = tuple(_pin(stage/name) for name in ('composition-receipt.json', 'composition-lock.json'))
+    expected = _composition_receipt_facts(stage, rank, composition)
+    _require(_canonical_sha256(_json(stage/'composition-receipt.json')) == _canonical_sha256(expected), 'composition receipt differs')
+    _check_pins(pins)
+    _check_composition_namespace(stage, composition)
     return expected
