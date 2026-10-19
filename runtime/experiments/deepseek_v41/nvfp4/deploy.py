@@ -25,6 +25,7 @@ import time
 import urllib.request
 
 from . import build, guard, prepare
+from mirage.adapters.deepseek_v41_composition_profile import NATIVE_1017_PROFILE
 
 DOMAIN = 'mirage.v41.nvfp4.generation.v1'
 # /dev/shm of the private IPC namespace: each NCCL communicator keeps a ~34 MB
@@ -173,6 +174,22 @@ def _composition(stage, common):
     return load_composition_lock(stage/'composition-lock.json')
 
 
+def _native_composition(composition):
+    return composition is not None and composition.recipe.architecture_profile == NATIVE_1017_PROFILE
+
+
+def _native_destination_policy(config):
+    from mirage.adapters.deepseek_v41_native_promotion import (
+        ADDITIONAL_HOST_RESERVE_BYTES, validate_native_scheduling)
+    require(all(type(config.get(key)) is int for key in
+        ('rank', 'resident_states', 'active_limit', 'mem_total_bytes', 'additional_host_reserve_bytes')),
+        'native destination allocation requires integer facts')
+    require(config['resident_states'] == config['active_limit'] == 4 and
+            config['additional_host_reserve_bytes'] == ADDITIONAL_HOST_RESERVE_BYTES,
+            'native destination allocation policy differs')
+    validate_native_scheduling(config.get('scheduling'))
+
+
 def _documents(composition, stage=None):
     """Acceptance-pinned stage documents; a TP2 column-split stage adds its
     derivation record (colsplit-provenance.json)."""
@@ -180,6 +197,10 @@ def _documents(composition, stage=None):
         if stage is not None and (Path(stage)/'colsplit-provenance.json').exists():
             return (*DOCUMENTS, 'colsplit-provenance.json')
         return DOCUMENTS
+    if _native_composition(composition):
+        from mirage.adapters.deepseek_v41_native_promotion import native_composition_files
+        return (*native_composition_files(patched=composition.replacement is not None),
+                'model/plan.json', 'composition-lock.json', 'composition-receipt.json')
     base = tuple(name for name in DOCUMENTS if not name.startswith('overlay-'))
     return (*base, 'composition-lock.json', 'composition-receipt.json', 'source-lock.json',
             'config.json', 'hf_quant_config.json', 'model.safetensors.index.json', 'mounts.json',
@@ -209,6 +230,12 @@ def _package_observation(stage, rank, package, common, source):
 def _fast_package(stage, rank, package, common, source, expected):
     """Recheck a sealed release's metadata/declared closure, without payload I/O."""
     from mirage.model_package import verify_model_package
+    composition = _composition(stage, common)
+    native = _native_composition(composition)
+    native_pins = ()
+    if native:
+        prepare._check_native_stage_namespace(stage)
+        native_pins = build._native_package_pins(stage, composition)
     inventory_path = verify(package['inventory'])
     require({k:v for k,v in package['inventory'].items() if k != 'path'} == expected['inventory'],
             'release package inventory pin differs')
@@ -239,6 +266,9 @@ def _fast_package(stage, rank, package, common, source, expected):
         names = {'activation.json','binding.json','config.json','hf_quant_config.json',
                  'kernel-layout.json','memory-budget.json','model.safetensors.index.json',
                  'model/model.index.json','mounts.json','nvfp4-profile.json','package-identity.json','source-lock.json'}
+        if native:
+            from mirage.adapters.deepseek_v41_native_promotion import native_composition_files
+            names = set(native_composition_files(patched=composition.replacement is not None))
         replacement = None
         if composition.replacement is not None:
             names |= {'overlay-manifest.json','overlay-provenance.json','overlay-verification.json'}
@@ -246,7 +276,7 @@ def _fast_package(stage, rank, package, common, source, expected):
                            'transform':composition.replacement.transform,
                            'manifest_sha256':prepare._digest(guard.get(stage/'overlay-manifest.json'))}
         require(type(receipt.get('schema_version')) is int and type(receipt.get('tp_rank')) is int and
-                receipt == {'schema_version':1,'kind':'mirage.nvfp4-composition-receipt',
+                receipt == {'schema_version':1,'kind':'mirage.v41-composition-receipt' if native else 'mirage.nvfp4-composition-receipt',
                 'composition_sha256':composition.composition_sha256,
                 'source_lock_sha256':composition.source.source_sha256,'tp_rank':rank,
                 'model_index_sha256':expected['package_sha256'],
@@ -257,6 +287,11 @@ def _fast_package(stage, rank, package, common, source, expected):
             'source_revision':producer['revision'],'layout_sha256':producer['kernel_layout_sha256']}
     if composition is not None:
         plan.update(composition_sha256=composition.composition_sha256,source_lock_sha256=composition.source.source_sha256)
+    if native:
+        from mirage.adapters.deepseek_v41_native_overlay import _check_pins
+        plan.update(architecture_profile=NATIVE_1017_PROFILE, attention_profile='flash_1017_v1')
+        _check_pins(native_pins)
+        prepare._check_native_stage_namespace(stage)
     return expected,plan
 
 
@@ -264,22 +299,39 @@ def _rank_acceptance(stage, config, expected):
     from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout
     from mirage.model_activation import parse_model_activation_manifest, validate_model_activation
     from mirage.rule_h import read_mem_total
-    profile = guard.get(stage/'nvfp4-profile.json')
-    layout = load_nvfp4_kernel_layout(stage/'kernel-layout.json')
     composition = _composition(stage, config["common"])
-    prepare.validate_nvfp4_profile(stage,profile,layout=layout,composition=composition)
+    native = _native_composition(composition)
+    native_pins = ()
+    if native:
+        from mirage.adapters.deepseek_v41_native_overlay import _check_pins
+        prepare._check_native_stage_namespace(stage)
+        native_pins = build._native_package_pins(stage, composition)
+        _native_destination_policy(config)
+        profile = guard.get(stage/'runtime-profile.json')
+        prepare.validate_composition_profile(stage,profile,composition=composition)
+        require(config['active_limit'] == profile['active_limit'] == 4 and
+                config['additional_host_reserve_bytes'] == profile['additional_host_reserve_bytes'] and
+                config['scheduling'] == profile['scheduling'], 'native destination policy differs')
+    else:
+        profile = guard.get(stage/'nvfp4-profile.json')
+        layout = load_nvfp4_kernel_layout(stage/'kernel-layout.json')
+        prepare.validate_nvfp4_profile(stage,profile,layout=layout,composition=composition)
     require(profile['rank'] == config['rank'] and profile['resident_states'] == config['resident_states'] and
             profile['active_limit'] == config['active_limit'] and
             profile['mem_total_bytes'] == config['mem_total_bytes'] == read_mem_total(), 'profile allocation differs')
     validate_model_activation(parse_model_activation_manifest(profile['activation'],base=stage))
     observed,plan = _fast_package(stage,config['rank'],config['package'],config['common'],
                                  verify(config['source_verification']),expected)
-    return {'schema_version':1,'kind':'mirage.v41.nvfp4.destination-acceptance',
+    result = {'schema_version':1,'kind':'mirage.v41.native.destination-acceptance' if native else 'mirage.v41.nvfp4.destination-acceptance',
             'rank':config['rank'],'mem_total_bytes':profile['mem_total_bytes'],'package':observed,
             'documents':{name:{k:v for k,v in descriptor(stage/name).items() if k != 'path'} for name in _documents(composition, stage)},
             'profile_sha256':profile['profile_sha256'],
             'activation_canonical_sha256':profile['activation_sha256'],
             'memory_budget_canonical_sha256':profile['memory_budget_sha256'],'plan':plan}
+    if native:
+        _check_pins(native_pins)
+        prepare._check_native_stage_namespace(stage)
+    return result
 
 
 def observe_rank(stage, config, acceptance):
@@ -302,7 +354,20 @@ def finalize_rank(config: dict) -> dict:
     require(read_mem_total() == config['mem_total_bytes'], 'current host MemTotal differs')
     common = config['common']
     composition = _composition(source, common)
+    native = _native_composition(composition)
+    native_pins = ()
+    if native:
+        from mirage.adapters.deepseek_v41_native_overlay import _check_pins
+        _native_destination_policy(config)
+        prepare._check_native_stage_namespace(source)
+        native_pins = build._native_package_pins(source, composition)
+    def check_source():
+        if native:
+            _check_pins(native_pins)
+            prepare._check_native_stage_namespace(source)
     source_receipt = verify(config['source_verification'])
+    if native:
+        native_pins += build._native_file_pins([source_receipt])
     expected = config['expected_package']
     if config.get('reuse_same_path'):
         # Initial acceptance alone performs a complete portable byte audit.
@@ -310,12 +375,14 @@ def finalize_rank(config: dict) -> dict:
     else:
         before,_ = _fast_package(source,rank,config['package'],common,source_receipt,expected)
     require(before == expected, 'portable source differs from release')
+    check_source()
     def inspect(stage):
         return _rank_acceptance(stage,config,before)
 
     if config.get('reuse_same_path'):
         require(source == destination, 'reuse requires identical runtime path')
         receipt = inspect(source)
+        check_source()
         receipt['reuse_same_path'] = True
         return receipt
     require(source != destination and source not in destination.parents and destination not in source.parents,
@@ -328,11 +395,12 @@ def finalize_rank(config: dict) -> dict:
                 (candidate/rel).mkdir(parents=True,exist_ok=True)
             elif path.is_file():
                 guard.regular(path)
-                if rel.as_posix() in ('binding.json','nvfp4-profile.json','publication.json','destination-completion.json','composition-receipt.json'):
+                if rel.as_posix() in ('binding.json','nvfp4-profile.json','publication.json','destination-completion.json','composition-receipt.json') or (native and rel.as_posix() == 'runtime-profile.json'):
                     continue
                 (candidate/rel).parent.mkdir(parents=True,exist_ok=True)
                 require(shutil.disk_usage(candidate).free >= path.stat().st_size, 'insufficient copy space')
                 shutil.copyfile(path,candidate/rel)
+                check_source()
             else:
                 raise DeployError('portable tree contains nonregular file')
         seed = guard.get(candidate/'activation.json')
@@ -340,25 +408,45 @@ def finalize_rank(config: dict) -> dict:
         guard.put(candidate/'activation.json',seed)
         bind_model_package(candidate/'model',candidate/'binding.json',
                            expected_model_index_sha256=before['package_sha256'])
-        layout = load_nvfp4_kernel_layout(candidate/'kernel-layout.json')
-        # Optional external host reserve beyond the budget baseline (production stages: 8 GiB).
-        profile = prepare.prepare_nvfp4_profile(candidate,rank=rank,
-                    resident_states=config['resident_states'],mem_total_bytes=config['mem_total_bytes'],layout=layout,
-                    additional_host_reserve_bytes=config.get('additional_host_reserve_bytes',0),composition=composition)
-        profile['active_limit'] = config['active_limit']
-        profile.pop('profile_sha256')
-        profile['profile_sha256'] = prepare._digest(profile)
+        if native:
+            require(config['active_limit'] == 4, 'native destination active_limit differs')
+            profile = prepare.prepare_composition_profile(candidate,composition=composition,rank=rank,
+                resident_states=config['resident_states'],mem_total_bytes=config['mem_total_bytes'],
+                additional_host_reserve_bytes=config['additional_host_reserve_bytes'],scheduling=config['scheduling'])
+            filename = 'runtime-profile.json'
+        else:
+            layout = load_nvfp4_kernel_layout(candidate/'kernel-layout.json')
+            # Optional external host reserve beyond the budget baseline (production stages: 8 GiB).
+            profile = prepare.prepare_nvfp4_profile(candidate,rank=rank,
+                        resident_states=config['resident_states'],mem_total_bytes=config['mem_total_bytes'],layout=layout,
+                        additional_host_reserve_bytes=config.get('additional_host_reserve_bytes',0),composition=composition)
+            profile['active_limit'] = config['active_limit']
+            profile.pop('profile_sha256')
+            profile['profile_sha256'] = prepare._digest(profile)
+            filename = 'nvfp4-profile.json'
         guard.put(candidate/'activation.json',profile['activation'])
         guard.put(candidate/'memory-budget.json',profile['memory_budget'])
-        guard.put(candidate/'nvfp4-profile.json',profile)
+        guard.put(candidate/filename,profile)
         if composition is not None:
-            from mirage.adapters.deepseek_v41_native_overlay import write_nvfp4_composition_receipt
-            write_nvfp4_composition_receipt(candidate,rank=rank,composition=composition)
+            from mirage.adapters.deepseek_v41_native_overlay import write_nvfp4_composition_receipt, write_composition_receipt
+            writer = write_composition_receipt if native else write_nvfp4_composition_receipt
+            writer(candidate,rank=rank,composition=composition)
+        check_source()
         receipt = inspect(candidate)
         # Completion is the final file; copied publication is never authority.
         guard.put(candidate/'destination-completion.json',receipt)
+        check_source()
+        if native:
+            prepare._check_native_stage_namespace(candidate)
         return receipt
-    prepare._publish_immutable(destination,publish)
+    def final_check(candidate):
+        check_source()
+        prepare._check_native_stage_namespace(candidate)
+        completion_pins = build._native_file_pins([candidate/'destination-completion.json'])
+        require(guard.get(candidate/'destination-completion.json') == inspect(candidate), 'final destination completion differs')
+        _check_pins(completion_pins)
+        check_source()
+    prepare._publish_immutable(destination,publish,**({'final_check':final_check} if native else {}))
     receipt = inspect(destination)
     require(guard.get(destination/'destination-completion.json') == receipt, 'published completion differs')
     return receipt

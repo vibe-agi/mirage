@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from mirage.model_composition import CompositionLock
+from mirage.adapters.deepseek_v41_composition_profile import NATIVE_1017_PROFILE
 
 
 class BuildError(ValueError):
@@ -39,6 +40,26 @@ NATIVE_TARGETS = (
     "mirage_deepseek_v41_target_manifest_test",
     "mirage_session_backend_service_test", "mirage_cursor_backend_service_test",
 )
+NATIVE_1017_TARGETS = (
+    "mirage_deepseek_v41_fp4_gemv_test", "mirage_deepseek_v41_prefill_ffn_test",
+    "mirage_deepseek_v41_decode_twins_test", "mirage_deepseek_v41_prefill_attention_test",
+)
+
+
+def _native_profile(profile_id=None) -> bool:
+    if profile_id not in (None, NATIVE_1017_PROFILE):
+        raise BuildError("unsupported build architecture profile")
+    return profile_id == NATIVE_1017_PROFILE
+
+
+def _targets(profile_id=None):
+    return NATIVE_TARGETS + (NATIVE_1017_TARGETS if _native_profile(profile_id) else ())
+
+
+def _domain(suffix, profile_id=None):
+    return "mirage.v41." + ("native." if _native_profile(profile_id) else "nvfp4.") + suffix
+
+
 CPU_CTEST = "^mirage_(deepseek_v41_target_manifest|session_backend_service|cursor_backend_service)_test$"
 
 
@@ -412,7 +433,7 @@ def _verify_language(paths: dict, identities: dict, image: str) -> dict:
             "json_tree_id": identities["json"]["tree_id"], "rust_tree_id": identities["rust"]["tree_id"]}
 
 
-def _native_commands() -> list[list[Any]]:
+def _native_commands(profile_id=None) -> list[list[Any]]:
     configure = ["cmake", "-S", "/workspace/src/runtime", "-B", "/workspace/output/native", "-G", "Unix Makefiles",
         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=/usr/bin/g++-13",
         "-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc", "-DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13",
@@ -428,7 +449,7 @@ def _native_commands() -> list[list[Any]]:
         "-DMIRAGE_V41_AOT_TOOLKIT_ROOT=/usr/local/cuda-13.0",
         "-DMIRAGE_V41_AOT_HOST_INCLUDE_ROOTS=/usr/include;/usr/lib/gcc/aarch64-linux-gnu/13",
         "-DMIRAGE_V41_AOT_TOOLCHAIN_PROVENANCE=/metadata/toolchain.json"]
-    build = ["cmake", "--build", "/workspace/output/native", "--parallel", "2", "--target", *NATIVE_TARGETS]
+    build = ["cmake", "--build", "/workspace/output/native", "--parallel", "2", "--target", *_targets(profile_id)]
     ctest = ["ctest", "--test-dir", "/workspace/output/native", "--output-on-failure", "-R", CPU_CTEST]
     aot = ["python3", "-m", "runtime.backends.deepseek_v41_ffn.aot.generate", "verify",
            "--manifest", "/workspace/src/runtime/backends/deepseek_v41_ffn/aot/manifest.json",
@@ -542,6 +563,13 @@ for path,row in libraries.items():
 root.joinpath('native-consumed-files.json').write_text(json.dumps({'schema_version':1,
  'files':consumed},sort_keys=True,indent=2)+'\n')
 '''
+
+
+def _elf_inventory(profile_id=None):
+    if not _native_profile(profile_id):
+        return _ELF_INVENTORY
+    return _ELF_INVENTORY.replace("libraries={}; binaries=[]",
+        "names += " + repr(list(NATIVE_1017_TARGETS)) + "\nlibraries={}; binaries=[]", 1)
 
 
 def _docker_run(image: str, name: str, mounts: list[tuple[Path, str, str]], output: Path,
@@ -685,9 +713,9 @@ def _aot_recipe_contract(recipe: dict, provenance: dict, manifest: dict,
         raise BuildError("source AOT commands/environment/version evidence differs")
 
 
-def _output_artifacts(output: Path, input_identity: dict | None = None) -> tuple[list[dict], dict]:
+def _output_artifacts(output: Path, input_identity: dict | None = None, profile_id=None) -> tuple[list[dict], dict]:
     result = []
-    for target in (*NATIVE_TARGETS, "mirage-model-server"):
+    for target in (*_targets(profile_id), "mirage-model-server"):
         matches = ([output / "target/release/mirage-model-server"] if target == "mirage-model-server"
                    else [p for p in (output / "native").rglob(target) if p.is_file() and not p.is_symlink()])
         if len(matches) != 1:
@@ -841,9 +869,10 @@ def _runtime_closure(output: Path, artifacts: list[dict], installed_packages: di
 
 
 def _preflight_local(config: dict) -> tuple[dict, dict]:
+    native = _native_profile(config.get("architecture_profile"))
     _strict(config, {"schema_version", "mode", "host_id", "rank", "source", "inputs_manifest",
-                     "toolchain", "dependencies", "bounds"}, "local config")
-    if config["schema_version"] != 1 or config["mode"] != "local" or type(config["rank"]) is not int or config["rank"] not in (0, 1):
+                     "toolchain", "dependencies", "bounds"} | ({"architecture_profile"} if native else set()), "local config")
+    if type(config["schema_version"]) is not int or config["schema_version"] != (2 if native else 1) or config["mode"] != "local" or type(config["rank"]) is not int or config["rank"] not in (0, 1):
         raise BuildError("local schema/mode/rank differs")
     if not isinstance(config["host_id"], str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", config["host_id"]):
         raise BuildError("invalid host_id")
@@ -979,6 +1008,7 @@ def _publish_pending(pending: Path, output: Path) -> None:
 
 
 def _local(config: dict, output: Path) -> dict:
+    profile_id = config.get("architecture_profile")
     resolved, inputs = _preflight_local(config)
     if output.exists():
         raise BuildError("output already exists")
@@ -997,7 +1027,7 @@ def _local(config: dict, output: Path) -> dict:
                    (paths["rust"], "/opt/rust", "ro"), (config_path, "/inputs/config.toml", "ro")]
     name_base = "mirage-v41-nvfp4-" + hashlib.sha256((str(output) + config["host_id"]).encode()).hexdigest()[:16]
     native = _docker_run(resolved["image"], name_base + "-native", native_mounts, pending,
-                         _native_commands(), {"PATH": "/usr/local/cuda-13.0/bin:/usr/bin:/bin",
+                         _native_commands(**({"profile_id":profile_id} if profile_id else {})), {"PATH": "/usr/local/cuda-13.0/bin:/usr/bin:/bin",
                                               "LIBRARY_PATH": "/usr/local/cuda-13.0/targets/sbsa-linux/lib/stubs"},
                          resolved["bounds"]["native_outer_seconds"], "16g")
     ctest_out = (pending / "cpu-ctest.stdout").read_text(errors="replace")
@@ -1015,9 +1045,9 @@ def _local(config: dict, output: Path) -> dict:
         if not re.search(r"test result: ok\. 1 passed; 0 failed; 0 ignored", test_output):
             raise BuildError(f"{phase} selected no exact CPU test")
     elf = _docker_run(resolved["image"], name_base + "-elf", [(resolved["source"], "/workspace/src", "ro")], pending,
-                      [["elf-inventory", ["python3", "-c", _ELF_INVENTORY], 120]],
+                      [["elf-inventory", ["python3", "-c", _elf_inventory(profile_id)], 120]],
                       {"PATH": "/usr/local/cuda-13.0/bin:/usr/bin:/bin"}, 180, "4g")
-    artifacts, aot = _output_artifacts(pending, inputs)
+    artifacts, aot = _output_artifacts(pending, inputs, **({"profile_id":profile_id} if profile_id else {}))
     library_identity = _runtime_closure(pending, artifacts, inputs["toolchain"]["installed_packages"])
     native_origins = _archive_file_origins(resolved["deb_roots"], pending / "native-consumed-files.json")
     ldd_observation = _artifact(pending / "runtime-ldd-observation.json", pending)
@@ -1025,8 +1055,10 @@ def _local(config: dict, output: Path) -> dict:
                 "artifacts": artifacts, "aot": aot, "runtime_libraries": library_identity,
                 "native_file_origins": native_origins,
                 "required_cpu_gates": ["cpu-ctest", "cargo-schema-test", "cargo-health-test"]}
-    local_id = canonical_digest(identity, "mirage.v41.nvfp4.local-build.v1")
-    receipt = {"schema_version": 1, "kind": "mirage.v41.nvfp4.local-build", "state": "candidate",
+    if profile_id is not None:
+        identity["architecture_profile"] = profile_id
+    local_id = canonical_digest(identity, _domain("local-build.v1", profile_id))
+    receipt = {"schema_version": 1, "kind": _domain("local-build", profile_id), "state": "candidate",
                "local_build_id": local_id, "identity": identity, "execution": {"native": native, "rust": rust, "elf": elf},
                "observations": {**resolved["observations"], "ldd": ldd_observation},
                "gpu_evidence": "not_run", "runtime_prerequisite": "host-injected libcuda/driver required at deployment"}
@@ -1035,7 +1067,7 @@ def _local(config: dict, output: Path) -> dict:
     return receipt
 
 
-def _bundle(root: Path, inventory: list[dict]) -> dict:
+def _bundle(root: Path, inventory: list[dict], profile_id=None) -> dict:
     if not isinstance(inventory, list) or not inventory:
         raise BuildError("artifact inventory missing")
     previous = ""
@@ -1045,13 +1077,13 @@ def _bundle(root: Path, inventory: list[dict]) -> dict:
             raise BuildError("artifact inventory must be sorted and unique")
         previous = row["path"]
         verify_file(root / _safe_rel(row["path"]), {"bytes": row["bytes"], "sha256": row["sha256"]})
-    return {"bundle_id": canonical_digest(inventory, "mirage.v41.nvfp4.artifact-bundle.v1"), "files": inventory}
+    return {"bundle_id": canonical_digest(inventory, _domain("artifact-bundle.v1", profile_id)), "files": inventory}
 
 
-def _completed_cpu_execution(execution: dict) -> None:
+def _completed_cpu_execution(execution: dict, profile_id=None) -> None:
     _strict(execution, {"native", "rust", "elf"}, "local CPU execution")
-    for group, commands in (("native", _native_commands()), ("rust", _cargo_commands()),
-                            ("elf", [["elf-inventory", ["python3", "-c", _ELF_INVENTORY], 120]])):
+    for group, commands in (("native", _native_commands(profile_id)), ("rust", _cargo_commands()),
+                            ("elf", [["elf-inventory", ["python3", "-c", _elf_inventory(profile_id)], 120]])):
         record = execution[group]
         if not isinstance(record, dict) or record.get("outer_exit_code") != 0:
             raise BuildError("local CPU container did not finish")
@@ -1064,7 +1096,41 @@ def _completed_cpu_execution(execution: dict) -> None:
                 raise BuildError("required CPU command failed or differs")
 
 
-def _pair_host(row: dict) -> tuple[dict, dict]:
+def _native_file_pins(paths):
+    """Retain already-admitted ordinary-file facts without rereading payloads."""
+    from mirage.adapters.deepseek_v41_native_overlay import _InputPin
+    from mirage.io_reader import LocalFileIdentity
+    result = []
+    for value in paths:
+        path = Path(value).absolute()
+        if path.is_symlink() or not path.is_file():
+            raise BuildError("native admission requires an ordinary file")
+        result.append(_InputPin(path, LocalFileIdentity.from_stat(path.stat()), ''))
+    return tuple(result)
+
+
+def _native_host_pins(row):
+    _strict(row, {"host_id", "rank", "local_receipt", "artifact_bundle"}, "pair host")
+    _strict(row["artifact_bundle"], {"root", "inventory"}, "artifact bundle")
+    receipt, _ = _descriptor(row["local_receipt"], "local receipt")
+    inventory, _ = _descriptor(row["artifact_bundle"]["inventory"], "bundle inventory")
+    root = Path(row["artifact_bundle"]["root"]).expanduser().resolve(strict=True)
+    manifest = _json(inventory)
+    _strict(manifest, {"schema_version", "files"}, "bundle inventory body")
+    if not isinstance(manifest["files"], list):
+        raise BuildError("artifact inventory missing")
+    return _native_file_pins([receipt, inventory, *(root / _safe_rel(item["path"])
+                                                   for item in manifest["files"])])
+
+
+def _native_package_pins(stage, composition):
+    from mirage.adapters.deepseek_v41_native_overlay import _native_receipt_input_pins
+    return (_native_receipt_input_pins(stage, composition) +
+            _native_file_pins([Path(stage)/'composition-receipt.json']))
+
+
+def _pair_host(row: dict, profile_id=None) -> tuple[dict, dict]:
+    native_pins = _native_host_pins(row) if _native_profile(profile_id) else ()
     _strict(row, {"host_id", "rank", "local_receipt", "artifact_bundle"}, "pair host")
     if type(row["rank"]) is not int or row["rank"] not in (0, 1):
         raise BuildError("pair rank must be 0 or 1")
@@ -1072,11 +1138,15 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
     receipt = _json(receipt_path)
     _strict(receipt, {"schema_version", "kind", "state", "local_build_id", "identity",
                       "execution", "observations", "gpu_evidence", "runtime_prerequisite"}, "local receipt")
-    if (receipt["schema_version"] != 1 or receipt["kind"] != "mirage.v41.nvfp4.local-build" or
-            receipt.get("local_build_id") != canonical_digest(receipt.get("identity"), "mirage.v41.nvfp4.local-build.v1")):
+    if (receipt["schema_version"] != 1 or receipt["kind"] != _domain("local-build", profile_id) or
+            (_native_profile(profile_id) and type(receipt["schema_version"]) is not int) or
+            receipt.get("local_build_id") != canonical_digest(receipt.get("identity"), _domain("local-build.v1", profile_id))):
         raise BuildError("local receipt ID differs")
     _strict(receipt["identity"], {"host_id", "rank", "inputs", "artifacts", "aot",
-                                   "runtime_libraries", "native_file_origins", "required_cpu_gates"}, "local identity")
+                                   "runtime_libraries", "native_file_origins", "required_cpu_gates"} |
+            ({"architecture_profile"} if _native_profile(profile_id) else set()), "local identity")
+    if profile_id is not None and receipt["identity"]["architecture_profile"] != profile_id:
+        raise BuildError("local receipt architecture profile differs")
     if (receipt.get("state") != "candidate" or receipt.get("gpu_evidence") != "not_run" or
             receipt["identity"]["rank"] != row["rank"] or
             receipt["identity"]["host_id"] != row["host_id"]):
@@ -1099,7 +1169,7 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
         raise BuildError("local public toolchain identity differs")
     if receipt["identity"]["required_cpu_gates"] != ["cpu-ctest", "cargo-schema-test", "cargo-health-test"]:
         raise BuildError("required CPU gate identity differs")
-    _completed_cpu_execution(receipt["execution"])
+    _completed_cpu_execution(receipt["execution"], profile_id)
     _strict(row["artifact_bundle"], {"root", "inventory"}, "artifact bundle")
     root = Path(row["artifact_bundle"]["root"]).expanduser().resolve(strict=True)
     manifest_path, manifest_pin = _descriptor(row["artifact_bundle"]["inventory"], "bundle inventory")
@@ -1107,8 +1177,8 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
     _strict(manifest, {"schema_version", "files"}, "bundle inventory body")
     if manifest["schema_version"] != 1:
         raise BuildError("bundle inventory schema differs")
-    bundle = _bundle(root, manifest["files"])
-    actual_artifacts, actual_aot = _output_artifacts(root, receipt["identity"]["inputs"])
+    bundle = _bundle(root, manifest["files"], profile_id)
+    actual_artifacts, actual_aot = _output_artifacts(root, receipt["identity"]["inputs"], **({"profile_id":profile_id} if profile_id else {}))
     actual_libraries = _runtime_closure(root, actual_artifacts,
                                         receipt["identity"]["inputs"]["toolchain"]["installed_packages"])
     origin_body = _json(root / "native-consumed-files.json")
@@ -1160,9 +1230,12 @@ def _pair_host(row: dict) -> tuple[dict, dict]:
     required = [{key: record[key] for key in ("path", "bytes", "sha256")} for record in required]
     if manifest["files"] != sorted(required, key=lambda x: x["path"]):
         raise BuildError("local artifact bundle file set differs")
+    if native_pins:
+        from mirage.adapters.deepseek_v41_native_overlay import _check_pins
+        _check_pins(native_pins)
     return {"host_id": row["host_id"], "rank": row["rank"],
             "local_build_id": receipt["local_build_id"],
-            "identity_receipt_id": canonical_digest(receipt["identity"], "mirage.v41.nvfp4.local-identity-receipt.v1"),
+            "identity_receipt_id": canonical_digest(receipt["identity"], _domain("local-identity-receipt.v1", profile_id)),
             "artifact_bundle": {"inventory": manifest_pin, "bundle_id": bundle["bundle_id"]},
             "artifacts": receipt["identity"]["artifacts"], "aot": receipt["identity"]["aot"],
             "runtime_libraries": receipt["identity"]["runtime_libraries"]}, (receipt, receipt_pin)
@@ -1201,12 +1274,24 @@ def derive_target(base: dict, release_build_id: str, *, composition: Composition
             _recipe(composition.recipe.to_dict())
         except ValueError as exc:
             raise BuildError("invalid composition recipe") from exc
-        if (composition.recipe.architecture_profile != ARCHITECTURE_PROFILE or
+        if (composition.recipe.architecture_profile not in (ARCHITECTURE_PROFILE, NATIVE_1017_PROFILE) or
                 composition.recipe.base.model_id != composition.source.model_id or
                 composition.recipe.base.revision != composition.source.revision or
                 (composition.recipe.overlay is None) != (composition.replacement is None) or
                 not HEX.fullmatch(composition.source.normalized_layout_sha256)):
             raise BuildError("composition identity differs")
+        if composition.recipe.architecture_profile == NATIVE_1017_PROFILE:
+            from mirage.model_composition import parse_composition_lock
+            from mirage.adapters.deepseek_v41_composition_profile import load_native_expert_layout
+            try:
+                parse_composition_lock(composition.to_dict())
+            except ValueError as exc:
+                raise BuildError("invalid native source lock") from exc
+            layout = load_native_expert_layout()
+            pinned.update(kernel_id=layout.kernel_id, quantization_id=layout.quantization_id,
+                layout_sha256=layout.layout_sha256, target_sm=layout.target_sm, code_arch=layout.code_arch,
+                block_bytes=layout.block_bytes, workspace_bytes_per_token=layout.workspace_bytes_per_token,
+                build_id=hashlib.sha256(_canonical(_build_identity(layout))).hexdigest())
         pinned.update(model_id=composition.source.model_id, source_revision=composition.source.revision,
                       served_model=composition.recipe.served_model,
                       overlay_sha256=None if composition.replacement is None else composition.replacement.file.sha256)
@@ -1236,6 +1321,10 @@ COLSPLIT_PROVENANCE = "colsplit-provenance.json"
 def _build_identity(layout) -> dict:
     """The producer build identity of a package in ``layout`` (EP2 or the
     column split); the release build_id is its canonical SHA-256."""
+    from mirage.adapters.deepseek_v41_composition_profile import NativeExpertLayout
+    if isinstance(layout, NativeExpertLayout):
+        from ..native_package import native_build_identity
+        return native_build_identity(layout)
     from mirage.adapters.deepseek_v41_nvfp4_pack import KERNEL_ID, QUANTIZATION_ID, nvfp4_build_identity
     if getattr(layout, "column_split", False):
         return nvfp4_build_identity(layout)
@@ -1303,12 +1392,22 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
     _strict(inventory, {"schema_version", "files"}, "package inventory body")
     if inventory["schema_version"] != 1:
         raise BuildError("package inventory schema differs")
+    native = composition is not None and composition.recipe.architecture_profile == NATIVE_1017_PROFILE
+    native_pins = ()
+    if native:
+        from .prepare import _check_native_stage_namespace
+        _check_native_stage_namespace(root.parent)
+        native_pins = _native_package_pins(root.parent, composition)
     tree_id = verify_tree(root, inventory["files"])
     if item["package_sha256"] != _sha(root / "model.index.json"):
         raise BuildError("package SHA differs from native model.index.json bytes")
     try:
         verified = verify_model_package(root, payload_hashes=False)
-        layout = load_nvfp4_kernel_layout(root.parent / "kernel-layout.json")
+        if native:
+            from mirage.adapters.deepseek_v41_composition_profile import load_native_expert_layout
+            layout = load_native_expert_layout(root.parent / "kernel-layout.json")
+        else:
+            layout = load_nvfp4_kernel_layout(root.parent / "kernel-layout.json")
     except (MirageError, OSError, ValueError) as exc:
         raise BuildError("native portable package/schema verification failed") from exc
     _join_native_package_inventory(root, inventory["files"])
@@ -1322,8 +1421,14 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
         from mirage.model_composition import source_receipt, source_receipt_bytes
         from .prepare import validate_nvfp4_profile
         try:
-            receipt = verify_nvfp4_composition_receipt(stage, rank=rank, composition=composition)
-            validate_nvfp4_profile(stage, _json(stage / "nvfp4-profile.json"), layout=layout, composition=composition)
+            if native:
+                from mirage.adapters.deepseek_v41_native_overlay import verify_composition_receipt
+                from .prepare import validate_composition_profile
+                receipt = verify_composition_receipt(stage, rank=rank, composition=composition)
+                validate_composition_profile(stage, _json(stage / "runtime-profile.json"), composition=composition)
+            else:
+                receipt = verify_nvfp4_composition_receipt(stage, rank=rank, composition=composition)
+                validate_nvfp4_profile(stage, _json(stage / "nvfp4-profile.json"), layout=layout, composition=composition)
         except (MirageError, OSError, ValueError) as exc:
             raise BuildError("composition package admission failed") from exc
         expected_build = hashlib.sha256(_canonical(_build_identity(layout))).hexdigest()
@@ -1345,13 +1450,25 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
         # Destination binding/profile/receipt bytes change on independent copy;
         # portable release metadata is the immutable source and replacement authority.
         names = ["package-identity.json", "kernel-layout.json", "composition-lock.json", "source-lock.json",
-                 "config.json", "hf_quant_config.json", "model.safetensors.index.json"]
+                 "config.json", "model.safetensors.index.json"]
+        if native:
+            names += ["source-verification.json", "literal-provenance.json", "byte-audit.json",
+                      "stage-provenance.json", "literal-inputs/rope-generation-receipt.json",
+                      "literal-inputs/engram-hash-receipt.json"]
+        else:
+            names += ["hf_quant_config.json"]
         if composition.replacement is not None:
             names += ["overlay-manifest.json", "overlay-provenance.json", "overlay-verification.json"]
         result = {"rank":rank,"build_id":expected_build,"package_sha256":item["package_sha256"],
                   "inventory":inventory_pin,"tree_id":tree_id,
                   "metadata":{name:_artifact(stage/name,stage) for name in names}}
-        return result, {"model_identity":identity,"plan":plan,
+        if native:
+            from mirage.adapters.deepseek_v41_native_overlay import _check_pins
+            _check_pins(native_pins)
+            _check_native_stage_namespace(stage)
+        return result, {**({"architecture_profile":NATIVE_1017_PROFILE,
+                           "attention_profile":"flash_1017_v1"} if native else {}),
+                       "model_identity":identity,"plan":plan,
                        "overlay_id":None if receipt["replacement"] is None else receipt["replacement"]["manifest_sha256"],
                        "source_revision":composition.source.revision,"layout_sha256":layout.layout_sha256,
                        "composition_sha256":composition.composition_sha256,
@@ -1430,7 +1547,9 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
 
 def _complementary_packages(facts: list[dict]) -> None:
     first, second = facts
-    if (first.get("composition_sha256") != second.get("composition_sha256") or
+    if (first.get("architecture_profile") != second.get("architecture_profile") or
+            first.get("attention_profile") != second.get("attention_profile") or
+            first.get("composition_sha256") != second.get("composition_sha256") or
             first.get("source_lock_sha256") != second.get("source_lock_sha256") or
             first["overlay_id"] != second["overlay_id"] or
             first["source_revision"] != second["source_revision"] or
@@ -1447,6 +1566,8 @@ def _complementary_packages(facts: list[dict]) -> None:
              for rows in domains]
     if split[0] != split[1]:
         raise BuildError("paired routed expert topologies differ")
+    if split[0] and first.get("architecture_profile") == NATIVE_1017_PROFILE:
+        raise BuildError("native composition requires complementary EP2 ownership")
     if split[0]:
         # TP2 column split: both ranks hold the column half of every Expert.
         for a, b in zip(*domains):
@@ -1468,22 +1589,26 @@ def _complementary_packages(facts: list[dict]) -> None:
 
 
 def _pair(config: dict, output: Path) -> dict:
-    _strict(config, {"schema_version", "mode", "hosts", "packages", "common", "comparison", "target_inputs"}, "pair config")
-    if type(config["schema_version"]) is not int or config["schema_version"] not in (1, 2) or config["mode"] != "pair":
+    profile_id = config.get("architecture_profile")
+    native = _native_profile(profile_id)
+    _strict(config, {"schema_version", "mode", "hosts", "packages", "common", "comparison", "target_inputs"} |
+            ({"architecture_profile"} if native else set()), "pair config")
+    if type(config["schema_version"]) is not int or config["schema_version"] not in ((3,) if native else (1, 2)) or config["mode"] != "pair":
         raise BuildError("pair schema/mode differs")
     if not isinstance(config["hosts"], list) or len(config["hosts"]) != 2:
         raise BuildError("pair requires exactly two ranks")
-    hosts, receipts = zip(*[_pair_host(row) for row in config["hosts"]])
+    native_pins = tuple(pin for row in config["hosts"] for pin in _native_host_pins(row)) if native else ()
+    hosts, receipts = zip(*[_pair_host(row, **({"profile_id":profile_id} if native else {})) for row in config["hosts"]])
     if [h["rank"] for h in hosts] != [0, 1] or hosts[0]["host_id"] == hosts[1]["host_id"]:
         raise BuildError("ordered pair ranks/hosts differ")
     a, b = (r[0]["identity"]["inputs"] for r in receipts)
     if a["source"] != b["source"] or a["authority_index_sha256"] != b["authority_index_sha256"] or a["dependencies"] != b["dependencies"]:
         raise BuildError("pair common source/dependencies differ")
-    _strict(config["common"], {"source", "layout", "overlay", "tokenizer"} | ({"composition"} if config["schema_version"] == 2 else set()), "common")
+    _strict(config["common"], {"source", "layout", "overlay", "tokenizer"} | ({"composition"} if config["schema_version"] in (2, 3) else set()), "common")
     common = {}
     common_paths = {}
     for key, value in config["common"].items():
-        if config["schema_version"] == 2 and key == "overlay" and value is None:
+        if config["schema_version"] in (2, 3) and key == "overlay" and value is None:
             common[key] = None
             continue
         path, pin = _descriptor(value, key)
@@ -1492,7 +1617,7 @@ def _pair(config: dict, output: Path) -> dict:
     if not isinstance(config["packages"], list) or len(config["packages"]) != 2:
         raise BuildError("package mapping requires ranks 0 and 1")
     composition = None
-    if config["schema_version"] == 2:
+    if config["schema_version"] in (2, 3):
         from mirage.model_composition import load_composition_lock
         from .prepare import verify_nvfp4_composition_publication
         try:
@@ -1500,7 +1625,15 @@ def _pair(config: dict, output: Path) -> dict:
             roots = [Path(item["root"]).resolve().parent for item in config["packages"]]
             if roots != [roots[0].parent / f"rank{rank}" for rank in (0, 1)]:
                 raise BuildError("composition packages require one paired publication")
-            verify_nvfp4_composition_publication(roots[0].parent, composition=composition)
+            if native:
+                from .prepare import verify_composition_publication
+                if composition.recipe.architecture_profile != profile_id:
+                    raise BuildError("pair composition architecture profile differs")
+                native_pins += tuple(pin for root in roots for pin in _native_package_pins(root, composition))
+                native_pins += _native_file_pins([*common_paths.values(), roots[0].parent/"publication.json"])
+                verify_composition_publication(roots[0].parent, composition=composition)
+            else:
+                verify_nvfp4_composition_publication(roots[0].parent, composition=composition)
         except (OSError, ValueError) as exc:
             raise BuildError("composition publication admission failed") from exc
     package_rows = [_package_mapping(item, rank, common, common_paths["source"],
@@ -1513,13 +1646,17 @@ def _pair(config: dict, output: Path) -> dict:
     _strict(config["comparison"], {"status", "evidence"}, "comparison")
     if config["comparison"]["status"] not in ("pending", "reviewed"):
         raise BuildError("comparison status differs")
-    _, comparison_pin = _descriptor(config["comparison"]["evidence"], "comparison evidence")
+    comparison_path, comparison_pin = _descriptor(config["comparison"]["evidence"], "comparison evidence")
+    if native:
+        native_pins += _native_file_pins([comparison_path])
     identity = {"hosts": list(hosts), "packages": packages, "common": common,
                 "comparison": {"status": config["comparison"]["status"], "evidence": comparison_pin}}
     if composition is not None:
         identity["composition"] = composition.to_dict()
-    release_id = canonical_digest(identity, "mirage.v41.nvfp4.ordered-pair-release.v1")
-    release = {"schema_version": 1, "kind": "mirage.v41.nvfp4.pair-release", "state": "candidate",
+    if native:
+        identity["architecture_profile"] = profile_id
+    release_id = canonical_digest(identity, _domain("ordered-pair-release.v1", profile_id))
+    release = {"schema_version": 1, "kind": _domain("pair-release", profile_id), "state": "candidate",
                "build_id": release_id, "identity": identity,
                "execution_receipt_sha256": [r[1]["sha256"] for r in receipts],
                "qualification": "GPU/component and full-model evidence pending for these exact artifacts"}
@@ -1535,11 +1672,15 @@ def _pair(config: dict, output: Path) -> dict:
     if target_inputs is not None:
         _strict(target_inputs, {"target", "model_indices", "activations"}, "target inputs")
         target_path, _ = _descriptor(target_inputs["target"], "target base")
+        if native:
+            native_pins += _native_file_pins([target_path])
         if any(len(target_inputs[k]) != 2 for k in ("model_indices", "activations")):
             raise BuildError("both final native target input ranks required")
         for key in ("model_indices", "activations"):
             for desc in target_inputs[key]:
-                _descriptor(desc, key)
+                path, _ = _descriptor(desc, key)
+                if native:
+                    native_pins += _native_file_pins([path])
         if [x["sha256"] for x in target_inputs["model_indices"]] != [x["package_sha256"] for x in packages]:
             raise BuildError("target native model-index file hashes differ")
         target = derive_target(_json(target_path), release_id, composition=composition)
@@ -1564,18 +1705,35 @@ def _pair(config: dict, output: Path) -> dict:
         _write_json(pending / "target-contract.json", {"schema_version": 2,
             "release_build_id": release_id, "package_build_id": packages[0]["build_id"],
             "requires": ["two finalized model.index.json file-byte hashes", "two finalized activation file-byte hashes"]})
+    if native:
+        from mirage.adapters.deepseek_v41_native_overlay import _check_pins
+        from .prepare import _check_native_stage_namespace
+        _check_pins(native_pins)
+        for root in roots:
+            _check_native_stage_namespace(root)
     _publish_pending(pending, output)
     return release
 
 
 def build_nvfp4_release(config: dict, output: Path) -> dict:
     """Build a local candidate, or seal an ordered pair identity from verified bytes."""
+    if isinstance(config, dict) and "architecture_profile" in config:
+        raise BuildError("NVFP4 wrapper requires legacy build configuration")
     if not isinstance(config, dict) or config.get("mode") not in ("local", "pair"):
         raise BuildError("mode must be local or pair")
     output = Path(output).expanduser().absolute()
     if config["mode"] == "local":
         return _local(config, output)
     return _pair(config, output)
+
+
+def build_composition_release(config: dict, output: Path) -> dict:
+    """Build or admit the explicit native architecture profile, without GPU execution."""
+    if (not isinstance(config, dict) or config.get("architecture_profile") != NATIVE_1017_PROFILE or
+            config.get("mode") not in ("local", "pair")):
+        raise BuildError("native build requires explicit architecture profile and mode")
+    output = Path(output).expanduser().absolute()
+    return _local(config, output) if config["mode"] == "local" else _pair(config, output)
 
 
 def main() -> None:

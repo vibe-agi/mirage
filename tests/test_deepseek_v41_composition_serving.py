@@ -208,3 +208,26 @@ def test_composition_release_rejects_resealed_false_source_receipt(published):
     overlay.write_nvfp4_composition_receipt(stage,rank=0,composition=lock)
     with pytest.raises(build.BuildError,match='composition package/common'):
         build._package_mapping(items[0],0,common,source_path,composition=lock)
+
+
+def test_complementary_packages_require_equal_selected_architecture_and_attention():
+    """The shared pair seam must not join facts from two model profiles."""
+    import copy
+    first={'model_identity':{'model_id':'selected','revision':'revision'},
+        'plan':{'routed_domains':[{'expert_id_start':0,'expert_count':4,
+            'owned_expert_start':0,'owned_expert_count':2}]},
+        'overlay_id':None,'source_revision':'revision','layout_sha256':'a'*64,
+        'composition_sha256':'b'*64,'source_lock_sha256':'c'*64,
+        'architecture_profile':'deepseek-v41-flash-1017-mxfp4-sm121a-v1','attention_profile':'flash_1017_v1'}
+    second=copy.deepcopy(first)
+    second['plan']['routed_domains'][0]['owned_expert_start']=2
+    build._complementary_packages([first,second])
+    for key in ('architecture_profile','attention_profile','source_lock_sha256'):
+        changed=copy.deepcopy(second);changed[key]='different'
+        with pytest.raises(build.BuildError):build._complementary_packages([first,changed])
+    # The legacy column-split shortcut must not admit a native selected profile.
+    for row in (first,second):
+        row['plan']['routed_domains'][0].update(expert_kernel_id=build.COLSPLIT_TARGET['kernel_id'],
+            owned_expert_start=0,owned_expert_count=4)
+    with pytest.raises(build.BuildError,match='complementary EP2'):
+        build._complementary_packages([first,second])

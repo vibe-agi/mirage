@@ -2270,3 +2270,11 @@ def test_composition_deployment_probes_select_api_name(tmp_path,monkeypatch):
         return Response()
     monkeypatch.setattr(deploy.urllib.request,'urlopen',request)
     deploy._http_local({'host':host,'manifest':manifest},request=True)
+
+
+def test_native_release_dispatch_preserves_legacy_cpu_command_bytes():
+    # Pinned from the pre-native-promotion command vectors and ELF program.
+    commands=[build._native_commands(),build._cargo_commands()]
+    assert hashlib.sha256(build._canonical(commands)).hexdigest() == '11b473b3891c97e3afff202d4f6e759872617322f6a7693c320f450d2c1fbe8f'
+    assert hashlib.sha256(build._canonical(build._ELF_INVENTORY)).hexdigest() == '94af94128d14ad9044e45f8f5ac0e463e25f6d7a708064945d02bc949800eb3f'
+    assert build._elf_inventory() == build._ELF_INVENTORY
