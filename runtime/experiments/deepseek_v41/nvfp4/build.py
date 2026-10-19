@@ -1112,15 +1112,17 @@ def _native_file_pins(paths):
 def _native_host_pins(row):
     _strict(row, {"host_id", "rank", "local_receipt", "artifact_bundle"}, "pair host")
     _strict(row["artifact_bundle"], {"root", "inventory"}, "artifact bundle")
-    receipt, _ = _descriptor(row["local_receipt"], "local receipt")
+    initial_pins = _native_file_pins([Path(row["local_receipt"]["path"]).expanduser(),
+        Path(row["artifact_bundle"]["inventory"]["path"]).expanduser()])
+    _descriptor(row["local_receipt"], "local receipt")
     inventory, _ = _descriptor(row["artifact_bundle"]["inventory"], "bundle inventory")
     root = Path(row["artifact_bundle"]["root"]).expanduser().resolve(strict=True)
     manifest = _json(inventory)
     _strict(manifest, {"schema_version", "files"}, "bundle inventory body")
     if not isinstance(manifest["files"], list):
         raise BuildError("artifact inventory missing")
-    return _native_file_pins([receipt, inventory, *(root / _safe_rel(item["path"])
-                                                   for item in manifest["files"])])
+    return initial_pins + _native_file_pins(root / _safe_rel(item["path"])
+                                             for item in manifest["files"])
 
 
 def _native_package_pins(stage, composition):
@@ -1387,17 +1389,18 @@ def _package_mapping(item: dict, rank: int, common: dict, source_path: Path, *, 
     root = Path(item["root"]).expanduser().resolve(strict=True)
     if root.name != "model":
         raise BuildError("package root must be the native model directory")
-    inventory_path, inventory_pin = _descriptor(item["inventory"], "package inventory")
-    inventory = _json(inventory_path)
-    _strict(inventory, {"schema_version", "files"}, "package inventory body")
-    if inventory["schema_version"] != 1:
-        raise BuildError("package inventory schema differs")
     native = composition is not None and composition.recipe.architecture_profile == NATIVE_1017_PROFILE
     native_pins = ()
     if native:
         from .prepare import _check_native_stage_namespace
         _check_native_stage_namespace(root.parent)
         native_pins = _native_package_pins(root.parent, composition)
+        native_pins += _native_file_pins([Path(item["inventory"]["path"]).expanduser(), source_path])
+    inventory_path, inventory_pin = _descriptor(item["inventory"], "package inventory")
+    inventory = _json(inventory_path)
+    _strict(inventory, {"schema_version", "files"}, "package inventory body")
+    if inventory["schema_version"] != 1:
+        raise BuildError("package inventory schema differs")
     tree_id = verify_tree(root, inventory["files"])
     if item["package_sha256"] != _sha(root / "model.index.json"):
         raise BuildError("package SHA differs from native model.index.json bytes")
@@ -1607,6 +1610,9 @@ def _pair(config: dict, output: Path) -> dict:
     _strict(config["common"], {"source", "layout", "overlay", "tokenizer"} | ({"composition"} if config["schema_version"] in (2, 3) else set()), "common")
     common = {}
     common_paths = {}
+    if native:
+        native_pins += _native_file_pins(Path(value["path"]).expanduser()
+                                        for value in config["common"].values() if value is not None)
     for key, value in config["common"].items():
         if config["schema_version"] in (2, 3) and key == "overlay" and value is None:
             common[key] = None
@@ -1630,6 +1636,8 @@ def _pair(config: dict, output: Path) -> dict:
                 if composition.recipe.architecture_profile != profile_id:
                     raise BuildError("pair composition architecture profile differs")
                 native_pins += tuple(pin for root in roots for pin in _native_package_pins(root, composition))
+                native_pins += _native_file_pins([Path(item["inventory"]["path"]).expanduser()
+                                                  for item in config["packages"]])
                 native_pins += _native_file_pins([*common_paths.values(), roots[0].parent/"publication.json"])
                 verify_composition_publication(roots[0].parent, composition=composition)
             else:

@@ -236,6 +236,7 @@ def _fast_package(stage, rank, package, common, source, expected):
     if native:
         prepare._check_native_stage_namespace(stage)
         native_pins = build._native_package_pins(stage, composition)
+        native_pins += build._native_file_pins([Path(package['inventory']['path']).expanduser(), source])
     inventory_path = verify(package['inventory'])
     require({k:v for k,v in package['inventory'].items() if k != 'path'} == expected['inventory'],
             'release package inventory pin differs')
@@ -306,6 +307,9 @@ def _rank_acceptance(stage, config, expected):
         from mirage.adapters.deepseek_v41_native_overlay import _check_pins
         prepare._check_native_stage_namespace(stage)
         native_pins = build._native_package_pins(stage, composition)
+        native_pins += build._native_file_pins([
+            Path(config['source_verification']['path']).expanduser(),
+            Path(config['package']['inventory']['path']).expanduser()])
         _native_destination_policy(config)
         profile = guard.get(stage/'runtime-profile.json')
         prepare.validate_composition_profile(stage,profile,composition=composition)
@@ -361,13 +365,14 @@ def finalize_rank(config: dict) -> dict:
         _native_destination_policy(config)
         prepare._check_native_stage_namespace(source)
         native_pins = build._native_package_pins(source, composition)
+        native_pins += build._native_file_pins([
+            Path(config['source_verification']['path']).expanduser(),
+            Path(config['package']['inventory']['path']).expanduser()])
     def check_source():
         if native:
             _check_pins(native_pins)
             prepare._check_native_stage_namespace(source)
     source_receipt = verify(config['source_verification'])
-    if native:
-        native_pins += build._native_file_pins([source_receipt])
     expected = config['expected_package']
     if config.get('reuse_same_path'):
         # Initial acceptance alone performs a complete portable byte audit.

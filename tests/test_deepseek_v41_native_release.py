@@ -371,19 +371,33 @@ def test_native_pair_release_uses_native_domain_and_final_activation_file_hashes
     config['target_inputs']=None
     real_write=build._write_json
     original_receipt=(output/'rank0/composition-receipt.json').read_bytes()
-    for mutation in ('namespace','runtime-artifact','receipt'):
+    inventory_bytes={rank:Path(items[rank]['inventory']['path']).read_bytes() for rank in (0,1)}
+    for mutation in ('namespace','runtime-artifact','receipt','inventory0','inventory1'):
         def insert_after_admission(path,value):
             real_write(path,value)
             if path.name=='target-contract.json':
                 if mutation=='namespace':(output/'rank0/headers').symlink_to('forbidden-after-admission')
                 elif mutation=='runtime-artifact':(Path(hosts[0]['artifact_bundle']['root'])/'native/bin'/EXTRA[0]).touch()
-                else:(output/'rank0/composition-receipt.json').write_bytes(original_receipt+b'\n')
+                elif mutation=='receipt':(output/'rank0/composition-receipt.json').write_bytes(original_receipt+b'\n')
+                else:
+                    rank=int(mutation[-1])
+                    Path(items[rank]['inventory']['path']).write_bytes(inventory_bytes[rank]+b'\n')
         monkeypatch.setattr(build,'_write_json',insert_after_admission)
         result_path=tmp_path/('changed-after-admission-'+mutation)
         with pytest.raises(ValueError):build.build_composition_release(config,result_path)
         assert not result_path.exists()
         if mutation=='namespace':(output/'rank0/headers').unlink()
         (output/'rank0/composition-receipt.json').write_bytes(original_receipt)
+        for rank in (0,1):Path(items[rank]['inventory']['path']).write_bytes(inventory_bytes[rank])
+    monkeypatch.setattr(build,'_write_json',real_write)
+    real_verify=build.verify_file
+    def change_common_source_during_verification(path,identity):
+        result=real_verify(path,identity)
+        if path==source:source.touch()
+        return result
+    monkeypatch.setattr(build,'verify_file',change_common_source_during_verification)
+    with pytest.raises(ValueError):
+        build.build_composition_release(config,tmp_path/'changed-common-source-during-verification')
 
 
 def test_native_destination_works_after_original_source_paths_disappear(native_published,tmp_path,monkeypatch):
@@ -449,3 +463,91 @@ def test_native_same_path_requires_the_original_pinned_package_inventory(native_
     # inventory or binding to authorize changed model bytes at the same path.
     with pytest.raises(ValueError):deploy.finalize_rank(config)
     with pytest.raises(ValueError):deploy.observe_rank(Path(config['stage']),config,acceptance)
+
+
+@pytest.mark.parametrize('external',('source','inventory'))
+def test_native_package_mapping_retains_external_files_through_final_boundary(native_published,monkeypatch,external):
+    output,lock,items,common,source=native_published
+    changed=source if external=='source' else Path(items[0]['inventory']['path'])
+    real=build._artifact
+    def change_after_admission(path,root):
+        result=real(path,root)
+        if path==output/'rank0/literal-inputs/engram-hash-receipt.json':
+            changed.write_bytes(changed.read_bytes()+b'\n')
+        return result
+    monkeypatch.setattr(build,'_artifact',change_after_admission)
+    with pytest.raises(ValueError):build._package_mapping(items[0],0,common,source,composition=lock)
+
+
+@pytest.mark.parametrize('external',('source','inventory'))
+def test_native_observe_rank_retains_external_files_after_descriptor_verification(native_published,tmp_path,monkeypatch,external):
+    from mirage import rule_h
+    config=destination_config(native_published,tmp_path)
+    root=Path(config['source_stage'])
+    changed=Path(config['source_verification']['path'] if external=='source' else config['package']['inventory']['path'])
+    monkeypatch.setattr(rule_h,'read_mem_total',lambda:config['mem_total_bytes'])
+    acceptance=deploy._rank_acceptance(root,config,config['expected_package'])
+    real=deploy.descriptor
+    encounters=[]
+    def change_after_external_verification(path):
+        result=real(path)
+        if Path(path)==root/'composition-receipt.json':
+            encounters.append(path)
+            if len(encounters)==2:
+                changed.write_bytes(changed.read_bytes()+b'\n')
+        return result
+    monkeypatch.setattr(deploy,'descriptor',change_after_external_verification)
+    with pytest.raises(ValueError):deploy.observe_rank(root,config,acceptance)
+
+
+@pytest.mark.parametrize('external',('source','inventory'))
+def test_native_package_mapping_pins_external_files_before_consumption(native_published,monkeypatch,external):
+    _,lock,items,common,source=native_published
+    changed=source if external=='source' else Path(items[0]['inventory']['path'])
+    if external=='inventory':
+        real=build.verify_file
+        def change_after_verification(path,identity):
+            result=real(path,identity)
+            if path==changed:changed.touch()
+            return result
+        monkeypatch.setattr(build,'verify_file',change_after_verification)
+    else:
+        real=build._json
+        def change_after_read(path):
+            result=real(path)
+            if path==changed:changed.touch()
+            return result
+        monkeypatch.setattr(build,'_json',change_after_read)
+    with pytest.raises(ValueError):build._package_mapping(items[0],0,common,source,composition=lock)
+
+
+@pytest.mark.parametrize('external',('source','inventory'))
+def test_native_rank_acceptance_pins_external_files_before_verification(native_published,tmp_path,monkeypatch,external):
+    from mirage import rule_h
+    config=destination_config(native_published,tmp_path)
+    changed=config['source_verification'] if external=='source' else config['package']['inventory']
+    monkeypatch.setattr(rule_h,'read_mem_total',lambda:config['mem_total_bytes'])
+    real=deploy.verify
+    def change_after_verification(desc):
+        result=real(desc)
+        if desc==changed:Path(desc['path']).touch()
+        return result
+    monkeypatch.setattr(deploy,'verify',change_after_verification)
+    with pytest.raises(ValueError):
+        deploy._rank_acceptance(Path(config['source_stage']),config,config['expected_package'])
+
+
+@pytest.mark.parametrize('external',('receipt','inventory'))
+def test_native_host_admission_pins_descriptors_before_first_verification(tmp_path,monkeypatch,external):
+    host=native_local_fixture(tmp_path,0)
+    changed=Path(host['local_receipt']['path'] if external=='receipt' else host['artifact_bundle']['inventory']['path'])
+    real=build.verify_file
+    encounters=[]
+    def change_only_first_verification(path,identity):
+        result=real(path,identity)
+        if path==changed:
+            encounters.append(path)
+            if len(encounters)==1:changed.touch()
+        return result
+    monkeypatch.setattr(build,'verify_file',change_only_first_verification)
+    with pytest.raises(ValueError):build._pair_host(host,profile_id=NATIVE_1017_PROFILE)
