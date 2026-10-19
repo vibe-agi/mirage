@@ -141,7 +141,7 @@ def derive_native_profile(*, plan, rank, model_index_sha256, plan_sha256,
                 d['owned_expert_count'] != 192 or d['expert_kernel_id'] != layout.kernel_id or
                 d['quantization_id'] != layout.quantization_id for d in domains)):
         raise MirageError('native profile expert ownership geometry differs')
-    if (activation.get('target') != plan['identity'] or
+    if (_digest(activation.get('target')) != _digest(plan['identity']) or
             activation.get('model_index_sha256') != model_index_sha256 or
             len(activation.get('expert_pools', [])) != 1):
         raise MirageError('native activation target/package joins differ')

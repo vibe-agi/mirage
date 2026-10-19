@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import tempfile
 
 from mirage.adapters import deepseek_v41_nvfp4 as nv
 from mirage.adapters.deepseek_v41_nvfp4_colsplit import KERNEL_ID as COLSPLIT_KERNEL_ID
@@ -861,6 +862,75 @@ def bind_nvfp4_stage(stage: Path, *, rank: int, resident_states: int, mem_total_
         lock.unlink(missing_ok=True)
 
 
+def _unlink_native_owned(path, descriptor):
+    """Only unlink a path still naming the inode held open by this transaction."""
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return False
+    owned = os.fstat(descriptor)
+    if (current.st_dev, current.st_ino) != (owned.st_dev, owned.st_ino):
+        return False
+    path.unlink()
+    return True
+
+
+class _NativeBindOutputs:
+    """Exclusive native metadata writes with retained inode ownership for rollback."""
+    def __init__(self, root):
+        self.root = root
+        self.descriptors = {}
+        self.identities = {}
+        self.hashes = {}
+
+    def create(self, name, value):
+        payload = _encoded(value)
+        descriptor = os.open(self.root/name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        self.descriptors[name] = descriptor
+        with os.fdopen(os.dup(descriptor), 'wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        self.identities[name] = LocalFileIdentity.from_stat(os.fstat(descriptor))
+        self.hashes[name] = hashlib.sha256(payload).hexdigest()
+
+    def check(self):
+        _check_files(self.root, self.identities)
+        _require(all(_sha(self.root/name) == digest for name, digest in self.hashes.items()),
+            'native binding output bytes changed')
+        _check_files(self.root, self.identities)
+
+    def publish_completion(self):
+        temporary, final = '.publication.json.tmp', 'publication.json'
+        self.check()
+        before = self.identities[temporary]
+        os.link(self.root/temporary, self.root/final)
+        self.descriptors[final] = os.dup(self.descriptors[temporary])
+        self.hashes[final] = self.hashes[temporary]
+        _require(_unlink_native_owned(self.root/temporary, self.descriptors[temporary]),
+            'native completion temporary inode changed')
+        os.close(self.descriptors.pop(temporary))
+        del self.identities[temporary]
+        del self.hashes[temporary]
+        after = LocalFileIdentity.from_stat(os.fstat(self.descriptors[final]))
+        # Link/unlink changes ctime, but cannot change the original bytes,
+        # size, mtime or held inode. Capture the final identity before fsync.
+        _require((before.device, before.inode, before.size, before.mtime_ns) ==
+            (after.device, after.inode, after.size, after.mtime_ns),
+            'native completion inode/bytes changed during publication')
+        self.identities[final] = after
+        self.check()
+
+    def rollback(self):
+        for name, descriptor in self.descriptors.items():
+            _unlink_native_owned(self.root/name, descriptor)
+
+    def close(self):
+        for descriptor in self.descriptors.values():
+            os.close(descriptor)
+
+
 def _bind_composition_stage(stage, *, composition, rank, resident_states, mem_total_bytes,
         additional_host_reserve_bytes, scheduling):
     _rank(rank)
@@ -907,29 +977,31 @@ def _bind_composition_stage(stage, *, composition, rank, resident_states, mem_to
         path = Path(row['source']).expanduser().absolute()
         if path.exists() or path.is_symlink():
             source_pins.append((path, _identity(path)))
-    generated_identities = None
+    outputs = _NativeBindOutputs(stage)
     def check_boundary():
         _check_files(stage, identities)
-        if generated_identities is not None:
-            _check_files(stage, generated_identities)
+        outputs.check()
         _check_native_stage_namespace(stage)
         for path, identity in source_pins:
             _require(_identity(path) == identity, 'native mounted source changed during binding')
             _check_native_exclusions(path.parent)
     check_boundary()
-    completion_created = False
     try:
-        binding = bind_model_package(model, stage/'binding.json', expected_model_index_sha256=root_sha)
+        # The generic binding writer replaces its receipt path. Confine that
+        # behavior to a private directory, then exclusively create the public file.
+        with tempfile.TemporaryDirectory(prefix='.native-bind.', dir=stage) as directory:
+            binding = bind_model_package(model, Path(directory)/'binding.json',
+                expected_model_index_sha256=root_sha)
+        outputs.create('binding.json', binding.to_dict())
         validate_model_binding(model, binding, expected_model_index_sha256=root_sha)
-        _put(stage/'activation.json', derived['activation'])
-        _put(stage/'memory-budget.json', derived['memory_budget'])
+        outputs.create('activation.json', derived['activation'])
+        outputs.create('memory-budget.json', derived['memory_budget'])
         profile = prepare_composition_profile(stage, composition=composition, rank=rank,
             resident_states=resident_states, mem_total_bytes=mem_total_bytes,
             additional_host_reserve_bytes=additional_host_reserve_bytes, scheduling=scheduling)
-        _put(stage/'runtime-profile.json', profile)
+        outputs.create('runtime-profile.json', profile)
         validate_composition_profile(stage, profile, composition=composition)
         validate_model_activation(parse_model_activation_manifest(profile['activation'], base=stage))
-        generated_identities = _observe(stage, generated)
         check_boundary()
         validate_model_binding(model, binding, expected_model_index_sha256=root_sha)
         completion = {'schema_version': 1, 'kind': 'deepseek-v41-native-stage-completion',
@@ -945,21 +1017,20 @@ def _bind_composition_stage(stage, *, composition, rank, resident_states, mem_to
         for name in generated:
             with (stage/name).open('rb') as stream: os.fsync(stream.fileno())
         _fsync_directory(stage)
-        temporary = stage/'.publication.json.tmp'
-        _put(temporary, completion)
-        with temporary.open('rb') as stream: os.fsync(stream.fileno())
+        outputs.create('.publication.json.tmp', completion)
         check_boundary()
         validate_model_binding(model, binding, expected_model_index_sha256=root_sha)
-        os.link(temporary, stage/'publication.json')
-        completion_created = True
-        temporary.unlink()
+        outputs.publish_completion()
         _fsync_directory(stage)
         check_boundary()
+        validate_model_binding(model, binding, expected_model_index_sha256=root_sha)
+        outputs.check()
         return completion
     except BaseException:
-        for name in (*generated, '.publication.json.tmp', *(('publication.json',) if completion_created else ())):
-            (stage/name).unlink(missing_ok=True)
+        outputs.rollback()
         raise
+    finally:
+        outputs.close()
 
 
 def bind_composition_stage(stage, *, composition, rank, resident_states,
@@ -972,12 +1043,14 @@ def bind_composition_stage(stage, *, composition, rank, resident_states,
     except FileExistsError as exc:
         raise MirageError('stage bind is already in progress (exclusive .bind.lock)') from exc
     try:
-        os.close(descriptor)
         return _bind_composition_stage(stage, composition=composition, rank=rank,
             resident_states=resident_states, mem_total_bytes=mem_total_bytes,
             additional_host_reserve_bytes=additional_host_reserve_bytes, scheduling=scheduling)
     finally:
-        lock.unlink(missing_ok=True)
+        try:
+            _unlink_native_owned(lock, descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def _check_pair_facts(rank0: Path, rank1: Path) -> dict:

@@ -312,7 +312,8 @@ def native_retained_metadata(native_metadata, native_plans, literal_files, tmp_p
         receipt_sha256=literal_files.receipt_sha)
     for name, raw in receipts.items():
         (target/name).parent.mkdir(exist_ok=True); (target/name).write_bytes(raw)
-    views = [dict(view_id=name, sha256=sha) for name, sha in literal['literal_sha256'].items()]
+    views = [dict(view_id=name, sha256=sha, length=len(literals[name]))
+        for name, sha in literal['literal_sha256'].items()]
     views += [dict(view_id=f'private-unused-{n}') for n in range(1219-len(views))]
     resident = dict(compiler_id='mirage.deepseek_v41.rank_resident.v1', views=views, pack_bytes=6473715712)
     source = dict(schema_version=1, kind='deepseek-v41-native-source-verification',
@@ -453,3 +454,110 @@ def test_bind_native_materialized_payloads_do_not_require_original_mount_paths(b
     provenance['stage_files']['mounts.json'] = stage._sha(target/'mounts.json')
     stage._put(target/'stage-provenance.json', provenance)
     assert bind_native(target, c)['model_executed'] is False
+
+
+@pytest.mark.parametrize('name', ('resident.rope.compressed', *stage.HASH_LITERALS))
+@pytest.mark.parametrize('fault', ('sha256', 'length'))
+def test_retained_literals_join_original_receipts_even_if_maps_change(native_retained_metadata, name, fault):
+    target, composition, documents = native_retained_metadata
+    view = next(v for v in documents['model/resident/index.json']['views'] if v['view_id'] == name)
+    if fault == 'sha256':
+        view['sha256'] = 'f'*64
+        documents['literal-provenance.json']['literal_sha256'][name] = 'f'*64
+    else:
+        view['length'] += 1
+    with pytest.raises(MirageError, match='literal'):
+        prepare._native_package_provenance(target, 0, documents, composition=composition)
+
+
+def test_native_resigned_activation_target_cannot_change_integer_to_bool(native_plans):
+    from mirage.adapters.deepseek_v41_native_promotion import derive_native_profile, validate_native_profile_document
+    inputs = facts(native_plans[0], 0)
+    inputs['activation'] = copy.deepcopy(inputs['activation'])
+    assert inputs['activation']['target']['kernel_plugin_abi'] == 1
+    inputs['activation']['target']['kernel_plugin_abi'] = True
+    with pytest.raises(MirageError, match='target'):
+        validate_native_profile_document(derive_native_profile(**inputs))
+
+
+@pytest.mark.parametrize('name', ('binding.json', 'activation.json', 'memory-budget.json',
+    'runtime-profile.json', '.publication.json.tmp'))
+@pytest.mark.parametrize('fail_in_callback', (False, True))
+def test_bind_preserves_foreign_generated_file_introduced_mid_bind(bindable_native, monkeypatch, name, fail_in_callback):
+    target, c = bindable_native
+    original = stage.bind_model_package
+    observed = {}
+    def bind(*args, **kwargs):
+        result = original(*args, **kwargs)
+        (target/name).write_bytes(b'foreign generated file')
+        observed['identity'] = stage._identity(target/name)
+        if fail_in_callback: raise MirageError('injected after foreign creation')
+        return result
+    monkeypatch.setattr(stage, 'bind_model_package', bind)
+    with pytest.raises((MirageError, FileExistsError)):
+        bind_native(target, c)
+    assert (target/name).read_bytes() == b'foreign generated file'
+    assert stage._identity(target/name) == observed['identity']
+    assert not (target/'publication.json').exists()
+
+
+@pytest.mark.parametrize('payload', ('resident', 'expert', 'engram'))
+def test_bind_rechecks_actual_payloads_after_final_fsync(bindable_native, monkeypatch, payload):
+    target, c = bindable_native
+    mounts = stage._json(target/'mounts.json', 'mounts')['mounts']
+    path = (target/'model/resident/resident.pack' if payload == 'resident' else
+        target/mounts[0 if payload == 'expert' else 1]['target'])
+    original = stage._fsync_directory
+    def fsync(directory):
+        original(directory)
+        if directory == target and (target/'publication.json').exists():
+            data = path.read_bytes(); path.write_bytes(bytes([data[0]^1])+data[1:])
+    monkeypatch.setattr(stage, '_fsync_directory', fsync)
+    with pytest.raises(MirageError, match='stale local file identity'):
+        bind_native(target, c)
+    assert not (target/'publication.json').exists()
+    assert not (target/'binding.json').exists()
+
+
+@pytest.mark.parametrize('fault', ('inplace', 'replacement', 'same_bytes_replacement'))
+def test_bind_checks_completion_identity_and_preserves_foreign_marker(bindable_native, monkeypatch, fault):
+    target, c = bindable_native
+    original = stage._fsync_directory
+    marker = target/'publication.json'
+    foreign = {}
+    def fsync(directory):
+        original(directory)
+        if directory == target and marker.exists():
+            raw = marker.read_bytes()
+            if fault != 'inplace': marker.unlink()
+            marker.write_bytes(raw if fault == 'same_bytes_replacement' else b'foreign completion')
+            foreign['identity'] = stage._identity(marker)
+            foreign['bytes'] = marker.read_bytes()
+    monkeypatch.setattr(stage, '_fsync_directory', fsync)
+    with pytest.raises(MirageError, match='changed'):
+        bind_native(target, c)
+    if fault == 'inplace':
+        assert not marker.exists()
+    else:
+        assert stage._identity(marker) == foreign['identity']
+        assert marker.read_bytes() == foreign['bytes']
+    assert not (target/'binding.json').exists()
+
+
+@pytest.mark.parametrize('name', ('binding.json', 'runtime-profile.json'))
+def test_bind_rollback_preserves_replaced_generated_inode(bindable_native, monkeypatch, name):
+    target, c = bindable_native
+    original = stage._fsync_directory
+    path = target/name
+    foreign = {}
+    def fsync(directory):
+        original(directory)
+        if directory == target and path.exists():
+            path.unlink(); path.write_bytes(b'foreign replacement')
+            foreign['identity'] = stage._identity(path)
+    monkeypatch.setattr(stage, '_fsync_directory', fsync)
+    with pytest.raises(MirageError, match='changed'):
+        bind_native(target, c)
+    assert path.read_bytes() == b'foreign replacement'
+    assert stage._identity(path) == foreign['identity']
+    assert not (target/'publication.json').exists()

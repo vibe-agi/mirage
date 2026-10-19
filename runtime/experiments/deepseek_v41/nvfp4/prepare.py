@@ -343,6 +343,8 @@ def _check_native_stage_namespace(stage):
 def _native_package_provenance(stage, rank, documents, *, composition):
     try:
         return _native_package_provenance_checked(stage, rank, documents, composition=composition)
+    except MirageError:
+        raise
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         raise MirageError('native retained package provenance is malformed') from exc
 
@@ -480,6 +482,15 @@ def _native_package_provenance_checked(stage, rank, documents, *, composition):
     _pin(stage/'literal-inputs/engram-hash-receipt.json', HASH_RECEIPT_SHA)
     _require(set(literal['literal_sha256']) == set(HASH_LITERALS) | {'resident.rope.compressed'} and all(name in views and views[name]['sha256'] == digest
         for name, digest in literal['literal_sha256'].items()), 'native resident literal bindings differ')
+    rope_view = views['resident.rope.compressed']
+    _require(rope_view['sha256'] == _ROPE_SHA256 and rope_view['length'] == _ROPE_BYTES,
+        'native resident RoPE literal differs from authenticated identity')
+    for view_id, filename in HASH_LITERALS.items():
+        artifact = hash_receipt.get('artifacts', {}).get(filename.rsplit('.', 1)[0], {})
+        view = views[view_id]
+        _require(artifact.get('artifact') == filename and
+            artifact.get('bytes') == view['length'] and artifact.get('sha256') == view['sha256'],
+            'native resident Engram literal differs from authenticated receipt: ' + filename)
     transform = provenance['transform_contract']
     _require(all(transform.get(k) == v for k, v in literal.items()) and
         transform.get('plan_sha256') == producer['plan_sha256'] and
