@@ -1064,10 +1064,23 @@ def inspect_composition_overlay(base_stage, patch, manifest, tp_rank, *, composi
     return result
 
 
+def _native_receipt_input_pins(stage, composition):
+    """Retain consumed files across public receipt admission without rehashing packs."""
+    from mirage.adapters.deepseek_v41_native_promotion import native_composition_files
+    stage = Path(stage)
+    paths = {stage/name for name in native_composition_files(patched=composition.replacement is not None)}
+    paths.add(stage/'composition-lock.json')
+    paths.update(path for path in (stage/'model').rglob('*') if path.is_file())
+    return tuple(_InputPin(path.absolute(), LocalFileIdentity.from_stat(path.stat()), '')
+        for path in sorted(paths))
+
+
 def write_composition_receipt(stage, *, rank, composition):
     _require(composition.recipe.architecture_profile == NATIVE_1017_PROFILE, 'native composition required')
+    pins = _native_receipt_input_pins(stage, composition)
     facts = _composition_receipt_facts(stage, rank, composition)
     _put(Path(stage)/'composition-receipt.json', facts)
+    _check_pins(pins)
     _check_composition_namespace(stage, composition)
     return facts
 
@@ -1078,7 +1091,8 @@ def verify_composition_receipt(stage, *, rank, composition=None):
     if composition is None:
         composition = load_composition_lock(stage/'composition-lock.json')
     _require(composition.recipe.architecture_profile == NATIVE_1017_PROFILE, 'native composition required')
-    pins = tuple(_pin(stage/name) for name in ('composition-receipt.json', 'composition-lock.json'))
+    pins = (_native_receipt_input_pins(stage, composition) +
+        tuple(_pin(stage/name) for name in ('composition-receipt.json', 'composition-lock.json')))
     expected = _composition_receipt_facts(stage, rank, composition)
     _require(_canonical_sha256(_json(stage/'composition-receipt.json')) == _canonical_sha256(expected), 'composition receipt differs')
     _check_pins(pins)

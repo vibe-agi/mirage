@@ -985,3 +985,54 @@ def test_native_pair_verification_retains_first_rank_identities(native_compositi
         return result
     monkeypatch.setattr(prepare,'validate_composition_profile',mutate)
     with pytest.raises(MirageError): prepare.verify_composition_publication(output,composition=c.base)
+
+
+@pytest.mark.parametrize('operation',('write','verify'))
+@pytest.mark.parametrize('relative_path',('model/plan.json','model/resident/index.json','model/resident/resident.pack'))
+def test_native_rank_receipt_retains_consumed_package_inputs(native_composition_pair,tmp_path,monkeypatch,operation,relative_path):
+    from mirage.adapters import deepseek_v41_native_overlay as overlay
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    c=native_composition_pair; output=tmp_path/'rank-receipt-mutation'
+    prepare.publish_composition_profiles(c.pair,None,composition=c.base,output=output,
+        resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),additional_host_reserve_bytes=RESERVE,
+        scheduling=native_scheduling(prefill_overlap=True))
+    root=output/'rank0'
+    if operation=='write': (root/'composition-receipt.json').unlink()
+    original=prepare.validate_composition_profile
+    def mutate(stage,profile,**kwargs):
+        result=original(stage,profile,**kwargs)
+        (root/relative_path).write_bytes(b'{}\n')
+        return result
+    monkeypatch.setattr(prepare,'validate_composition_profile',mutate)
+    action=overlay.write_composition_receipt if operation=='write' else overlay.verify_composition_receipt
+    with pytest.raises(MirageError,match='input identity changed'):
+        action(root,rank=0,composition=c.base)
+
+
+@pytest.mark.parametrize('operation',('write','verify'))
+def test_native_rank_receipt_retains_inputs_through_public_final_boundary(native_composition_pair,tmp_path,monkeypatch,operation):
+    from mirage.adapters import deepseek_v41_native_overlay as overlay
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    c=native_composition_pair; output=tmp_path/'rank-receipt-final-mutation'
+    prepare.publish_composition_profiles(c.pair,None,composition=c.base,output=output,
+        resident_states=4,rank_mem_total_bytes=dict(enumerate(MEMORY)),additional_host_reserve_bytes=RESERVE,
+        scheduling=native_scheduling(prefill_overlap=True))
+    root=output/'rank0'; receipt=root/'composition-receipt.json'
+    if operation=='write':
+        receipt.unlink()
+        original=overlay._put
+        def mutate(path,value):
+            result=original(path,value)
+            if path==receipt: (root/'model/plan.json').write_bytes(b'{}\n')
+            return result
+        monkeypatch.setattr(overlay,'_put',mutate)
+    else:
+        original=overlay._json
+        def mutate(path):
+            result=original(path)
+            if path==receipt: (root/'model/plan.json').write_bytes(b'{}\n')
+            return result
+        monkeypatch.setattr(overlay,'_json',mutate)
+    action=overlay.write_composition_receipt if operation=='write' else overlay.verify_composition_receipt
+    with pytest.raises(MirageError,match='input identity changed'):
+        action(root,rank=0,composition=c.base)
