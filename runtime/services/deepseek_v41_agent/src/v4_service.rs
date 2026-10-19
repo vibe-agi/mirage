@@ -1528,7 +1528,8 @@ fn model_object(service: &V4Service, id: &str) -> Value {
         "context_window": service.inner.engine.capacity(),
         "backend_model": service.inner.engine.backend_info().model,
     });
-    if let Some(provenance) = &service.inner.engine.backend_info().provenance {
+    if let Some(provenance) = service.inner.engine.backend_info().provenance.as_ref().filter(|p|
+        p.architecture_profile.as_deref() == Some("deepseek-v41-flash-1017-mxfp4-sm121a-v1")) {
         object["provenance"] = json!(provenance);
     }
     object
@@ -1864,6 +1865,46 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    async fn native_target_legacy_provenance_preserves_model_display_bytes() {
+        use crate::engine::{BackendInfo, BackendRequest, BackendRun, SessionBackend, nvfp4_test_support};
+        use crate::model_card::DEEPSEEK_V41_NVFP4;
+        struct ReadyOnly(BackendInfo);
+        impl SessionBackend for ReadyOnly {
+            fn info(&self) -> &BackendInfo { &self.0 }
+            fn start(&self, _:BackendRequest) -> Result<BackendRun,String> { Err("CPU model-display fixture".into()) }
+        }
+        for card in [&DEEPSEEK_V41_NVFP4, &DEEPSEEK_V41_FLASH] {
+            for value in [nvfp4_test_support::schema1(), nvfp4_test_support::schema2(), nvfp4_test_support::schema3()] {
+                let target:crate::engine::TargetProvenance=serde_json::from_value(value).unwrap();
+                let mut config=ServiceConfig::for_card(card);
+                if card.requires_nvfp4 { config.select_nvfp4_target(&target).unwrap(); }
+                else { assert!(config.accept_any_model, "old native card has no target selected"); }
+                let id=config.served_model.clone();
+                let model=if card.requires_nvfp4 && target.schema_version==3 { target.model_id.clone() }
+                    else { card.backend_model.into() };
+                let engine=Engine::new(Arc::new(ReadyOnly(BackendInfo { model:model.clone(),vocab_size:512,
+                    slots:vec![65536],rollback:crate::engine::Rollback::Exact,prefill_chunk:1,
+                    sampling:false,rollback_points:false,fork:false,provenance:Some(target.clone()),
+                })),EngineConfig::default());
+                let service=V4Service::new(card,engine,Arc::new(byte_level_tokenizer()),config).unwrap();
+                let expected=json!({"id":id,"object":"model","type":"model","created":card.created.0,
+                    "created_at":card.created.1,"owned_by":"mirage","display_name":card.display_name,
+                    "context_window":65536,"backend_model":model});
+                let list=json!({"object":"list","data":[expected.clone()],"has_more":false,"first_id":id,"last_id":id});
+                let app=router(service);
+                for (path,body) in [("/v1/models".to_string(),list),
+                    (format!("/v1/models/{}",id.replace('/',"%2F")),expected)] {
+                    let response=app.clone().oneshot(Request::get(&path).body(Body::empty()).unwrap()).await.unwrap();
+                    assert_eq!(response.status(),StatusCode::OK);
+                    let bytes=axum::body::to_bytes(response.into_body(),1<<20).await.unwrap();
+                    assert_eq!(std::str::from_utf8(&bytes).unwrap(),body.to_string(),
+                        "legacy model bytes changed: {} schema{} {path}",card.frontend,target.schema_version);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn native_target_health_and_model_display_keep_alias_and_actual_identity() {
         use crate::engine::{BackendInfo, BackendRequest, BackendRun, SessionBackend, native_target_tests::native};
         struct ReadyOnly(BackendInfo);
@@ -1885,12 +1926,12 @@ mod admission_tests {
         assert_eq!(config.default_effort,DEEPSEEK_V41_FLASH.default_effort);
         let service=V4Service::new(&DEEPSEEK_V41_FLASH,engine,Arc::new(byte_level_tokenizer()),config).unwrap();
         let app=router(service);
-        for path in ["/healthz","/v1/models"] {
+        for path in ["/healthz","/v1/models","/v1/models/deepseek-v4.1-flash"] {
             let response=app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(),StatusCode::OK);
             let bytes=axum::body::to_bytes(response.into_body(),1<<20).await.unwrap();
             let body:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
-            let obj=if path=="/healthz" { &body } else { &body["data"][0] };
+            let obj=if path=="/v1/models" { &body["data"][0] } else { &body };
             assert_eq!(obj["backend_model"],target.model_id);
             assert_eq!(obj["provenance"],serde_json::to_value(&target).unwrap());
             assert_eq!(obj[if path=="/healthz" {"model"} else {"id"}],"deepseek-v4.1-flash");
