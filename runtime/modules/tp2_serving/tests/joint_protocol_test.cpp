@@ -78,6 +78,9 @@ struct States {
   bool lost(std::size_t) const {return false;} std::uint64_t best(std::size_t,std::uint64_t) const {return 0;}
   void restore(std::uint64_t p) {snapshots[selected].position=p;}
   void fork(std::size_t t,std::size_t,std::uint64_t p) {reset(t,false);snapshots[t].position=p;}
+  // This fixture records checkpoint events in an append-only vector, with
+  // no per-slot eviction policy or smaller configured capture budget.
+  std::size_t checkpoint_limit(std::size_t) const { return checkpoints.max_size(); }
   std::optional<Kind> wanted(std::uint64_t) const {return wishes[selected]?std::optional(wish_kinds[selected]):std::nullopt;}
   std::uint64_t next_boundary(std::uint64_t,std::uint64_t to) const {return to;}
   void hint(std::size_t slot,std::uint64_t,Kind kind) {wishes[slot]=true;wish_kinds[slot]=kind;}
