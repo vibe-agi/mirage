@@ -233,7 +233,7 @@ expect_rejection([&] { tx.end_prefill(key); });
 
 ## Task 6: Stage-aware prefill planner and state binding
 
-**Files:** modify `serve/prefill_plan.{hpp,cpp}`, `prefill_driver.{hpp,cpp}`, `prefill_state_binding.hpp`, `prefill_checkpoints.hpp`; extend existing prefill/state tests; add `serve/tests/pipeline_prefill_test.cpp`.
+**Files:** modify `serve/prefill_plan.{hpp,cpp}`, `prefill_driver.{hpp,cpp}`, `prefill_state_binding.hpp`, `prefill_checkpoints.hpp`; extend existing prefill/state tests and the joint-driver fake ports; add `serve/tests/pipeline_prefill_test.cpp` and its owning CMake target. In `prefill_bindings.cpp`, add only explicit rejection overrides for the new boundary methods on the existing full-model adapter; stage-aware adapter construction remains Task 7.
 
 **Consumes:** Task 2 `StageSpec`; existing `ModelPort`, `SessionCheckpoints` and `layout_v41`.
 
@@ -253,7 +253,7 @@ last.boundary_role = BoundaryRole::consumer;
 - [ ] Run the new fixture before adding these fields; record failure.
 - [ ] Add an explicit consumer execution path from admitted absolute position/row count/checkpoints. It must accept no fabricated token span and preserve existing full-model/producer token-count validation.
 - [ ] Extend the planner to emit `boundary_import`/`boundary_export` at chunk edges, omit embedding on consumer, iterate only selected layers, and stop prefetch/lookahead at `layer_end`. Preserve global CED cone calculations against layer 39.
-- [ ] Assert consumer traces omit request-start `engram_prefetch` too. Stage-specific construction must omit the old rank-0 Engram service on stage 1.
+- [ ] Assert consumer traces omit request-start `engram_prefetch` too. Carry the stage-1 construction constraint into Task 7: it must omit the old rank-0 Engram service.
 - [ ] Add model-port operations with explicit row ranges:
 
 ```cpp
