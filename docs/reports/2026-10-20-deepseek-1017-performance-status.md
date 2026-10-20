@@ -81,6 +81,13 @@ matched. The unchanged head model files retain their original inode, size and
 mtime; ctime changed, and hard-linked files have link count two instead of one.
 Equivalent historical worker continuity has not yet been established.
 
+A subsequent read-only public `_rank_acceptance` check rejected the head's
+current stage in 1.77 seconds: its startup profile no longer matches the
+admitted stage facts. The profile incorporates the binding hash. Replacing
+only the approval label would therefore be insufficient, independently of the
+missing continuity evidence. This check read metadata and did not restart or
+modify the available service.
+
 Original approvals and the discrepant current files were preserved. Existing
 binding metadata and successful answer tests are not a new payload hash audit.
 A separate, explicitly documented adoption needs adequate continuity evidence
@@ -103,3 +110,24 @@ Local task evidence is retained under `reports/v41-1017-performance-20261020/`:
 Some helper artifact names contain the candidate tag even though their later
 availability canaries used the retained runtime; the actual served provenance,
 not the filename, determines the runtime under test.
+
+## Next offline candidate
+
+Commit `a15af5fb4c6e16577f1012130e50298d84341851` changes zero-wait
+`lookahead_ids` polling to try the registry and submission mutexes once and
+return unavailable if busy. Positive-wait calls keep their existing blocking
+behavior. Successful lookup, stamp validation, CUDA event check and output copy
+are unchanged. This affects optional prefetch timing, not model arithmetic or
+real expert routing.
+
+The existing CUDA test now also checks zero-wait results against ordinary Router
+reference IDs and verifies that unavailable queries preserve output sentinels.
+The successful zero-wait query follows the existing positive-wait completion
+query because lookahead executes on a separate side stream. Independent scoped
+review passed for specification compliance and code quality.
+
+This candidate has **not** been CUDA-compiled, hardware-tested, timed or deployed.
+The local machine has no CUDA compiler/GPU. The added test does not force actual
+mutex contention. Fewer successful speculative polls could offset reduced
+waiting, so no speed improvement is claimed. A user-approved isolated CUDA and
+A/B experiment is the next step; the available service remains unchanged.
