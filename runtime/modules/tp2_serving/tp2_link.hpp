@@ -87,7 +87,11 @@ inline constexpr std::uint32_t session_reset = 1, session_run = 2, session_trunc
                                session_bank_command = 8192, session_bank_hello = 16384,
                                session_bank_hello_reply = 32768,
                                session_joint_run = 65536, session_joint_reply = 131072,
-                               session_joint_ready = 262144;
+                               session_joint_ready = 262144,
+                               session_command_complete = 524288;
+// v1, command sequence/opcode, active slot, 4 x (generation, position,
+// capacity), final drawn token. Existing reply layouts are unchanged.
+inline constexpr std::size_t session_command_complete_words = 17;
 // Authenticated domain: forward frames retain their word count; replies use
 // a distinct direction bit plus the exact word count.
 inline constexpr std::uint32_t session_reply_domain = 1U << 31;
@@ -126,6 +130,9 @@ class ControlLink {
   virtual void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                      std::span<const std::int64_t> values) = 0;
   virtual Command receive_reply() = 0;
+  // Legacy adapters may leave this empty. Completion-enabled owners must
+  // provide fail-stop through command_abort as well as transport shutdown.
+  virtual void abort() noexcept {}
 };
 
 // Multi-frame commands of any length (rank 0) and their reassembly (rank 1;
@@ -148,6 +155,7 @@ class SessionLink final : public ControlLink {
   void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
              std::span<const std::int64_t> values) override;
   Command receive_reply() override;
+  void abort() noexcept override;
 
  private:
   // Host tests borrow an already connected TCP fd; the fixture owns its lifetime.
@@ -183,6 +191,7 @@ class LoopbackLink final {
     void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                std::span<const std::int64_t> values) override;
     Command receive_reply() override;
+    void abort() noexcept override { owner_.abort(); }
 
    private:
     LoopbackLink& owner_;

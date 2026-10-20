@@ -111,6 +111,11 @@ Command SessionLink::receive() {
                                     buffer.begin() + static_cast<std::ptrdiff_t>(count))};
 }
 
+void SessionLink::abort() noexcept {
+  cancelled_.store(true, std::memory_order_release);
+  if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+}
+
 void SessionLink::reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                         std::span<const std::int64_t> values) {
   require(rank_ == 1 && values.size() <= session_max_values, "TP2 session reply differs");
@@ -139,7 +144,9 @@ Command SessionLink::receive_reply() {
   const bool ready = frame.header.owner == session_joint_ready && count == 4;
   const bool completion = frame.header.owner == session_joint_reply && count >= 12 && count <= 36 &&
       buffer[2] >= 2 && buffer[2] <= 8 && count == 4 + 4 * static_cast<std::size_t>(buffer[2]);
-  require(health || hello || ready || completion, "TP2 session reply opcode or shape differs");
+  const bool command_complete = frame.header.owner == session_command_complete &&
+      count == session_command_complete_words && buffer[0] == 1;
+  require(health || hello || ready || completion || command_complete, "TP2 session reply opcode or shape differs");
   auto expected = header(reply_sequence_++, frame.header.owner, 0, frame.header.position, count);
   expected.domain |= session_reply_domain;
   require(frame.header == expected, "TP2 session reply identity differs");

@@ -6,6 +6,8 @@
 #include "../../../modules/model_runtime/model_runtime.hpp"
 #include "../../../modules/tp2_serving/resident_protocol.hpp"
 
+namespace mirage::tp2_serving { struct ReplicaHooks; }
+
 namespace mirage::experiments::deepseek_v41::serve {
 namespace pipeline_model = model_runtime_candidate;
 // Keep this host interface independent of the concrete native stage class.
@@ -117,6 +119,8 @@ class PipelineBridge final {
   tp2_serving::ReplicaStateSnapshot snapshot(std::size_t) const;
   tp2_serving::MemoryGuard::Snapshot remote_health();
   void abort() noexcept;
+  std::uint64_t position() const {return snapshot(stage_.active()).position;}
+  bool poisoned() const noexcept {return failed_.load();}
  private:
   PipelineKey next_key();
   void complete(const PipelineCompletion&,PipelineKey,std::uint64_t);
@@ -128,6 +132,10 @@ class PipelineBridge final {
   bool drawable_{};
   std::atomic_bool busy_{},failed_{};
 };
+tp2_serving::ReplicaHooks pipeline_hooks(PipelineBridge&);
+tp2_serving::MemoryGuard::Snapshot merge_memory(tp2_serving::MemoryGuard::Snapshot,
+                                              tp2_serving::MemoryGuard::Snapshot);
+
 struct PipelineConsumerHooks {
   // Required stage-local TP command agreement; invoked before any execution.
   std::function<void(const Message&)> agree;

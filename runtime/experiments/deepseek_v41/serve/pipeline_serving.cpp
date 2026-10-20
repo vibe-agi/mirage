@@ -1,6 +1,8 @@
 #include "pipeline_serving.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
+#include "../../../modules/tp2_serving/session_replica.hpp"
 
 namespace mirage::experiments::deepseek_v41::serve {
 namespace {
@@ -69,6 +71,41 @@ tp2_serving::MemoryGuard::Snapshot PipelineBridge::remote_health(){
   catch(...) {abort();throw;}
 }
 void PipelineBridge::abort() noexcept {failed_=true;link_.abort();stage_.abort();}
+tp2_serving::MemoryGuard::Snapshot merge_memory(tp2_serving::MemoryGuard::Snapshot a,
+                                               tp2_serving::MemoryGuard::Snapshot b) {
+  return {std::min(a.available,b.available),a.refuse || b.refuse,a.cancel || b.cancel};
+}
+tp2_serving::ReplicaHooks pipeline_hooks(PipelineBridge& bridge) {
+  tp2_serving::ReplicaHooks hooks;
+  hooks.label="V4.1 pipeline";
+  hooks.require_command_completion=true;
+  hooks.command_abort=[&bridge]{bridge.abort();};
+  hooks.state_snapshot=[&bridge](auto slot){return bridge.snapshot(slot);};
+  hooks.position=[&bridge]{return bridge.position();};
+  hooks.poisoned=[&bridge]{return bridge.poisoned();};
+  hooks.step=[&bridge](auto token,bool want){return bridge.step(token,want);};
+  hooks.draw=[&bridge](const auto& words,auto position){return bridge.draw(words,position);};
+  // Same three-word bit representation as v4_sampler::encode_sampling;
+  // the CPU controller deliberately does not include the CUDA sampler class.
+  hooks.encode=[](const model_service::SamplingParams& p)->std::optional<tp2_serving::SamplingWords> {
+    if(p.greedy()) return std::nullopt;
+    const auto t=std::bit_cast<std::uint32_t>(p.temperature), top=std::bit_cast<std::uint32_t>(p.top_p);
+    return tp2_serving::SamplingWords{static_cast<std::int64_t>((std::uint64_t(top)<<32)|t),
+                                    static_cast<std::int64_t>(p.top_k),static_cast<std::int64_t>(p.seed)};
+  };
+  hooks.max_run_tokens=pipeline_chunk_rows;
+  hooks.prefill=[&bridge](std::span<const std::int64_t> tokens,
+                         std::span<const std::pair<std::uint64_t,std::int64_t>> checkpoints) {
+    check(checkpoints.size()<=32,"pipeline checkpoint count differs");
+    std::array<CheckpointTarget,32> targets{};
+    for(std::size_t i=0;i<checkpoints.size();++i) {
+      check(checkpoints[i].second>=0 && checkpoints[i].second<=2,"pipeline checkpoint kind differs");
+      targets[i]={checkpoints[i].first,static_cast<std::uint8_t>(checkpoints[i].second)};
+    }
+    bridge.prefill(tokens,std::span(targets).first(checkpoints.size()));
+  };
+  return hooks;
+}
 PipelineWorker::PipelineWorker(PipelineStageExecution& stage,PipelineWorkerChannel& channel,PipelineConsumerHooks hooks)
  :stage_(stage),channel_(channel),hooks_(std::move(hooks)) {
   validate_stage_spec(stage.spec());check(stage.spec().stage==1 && hooks_.agree && hooks_.completion && hooks_.mutate && hooks_.health,"consumer execution inputs missing");seed();

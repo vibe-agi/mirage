@@ -325,12 +325,17 @@ void tcp_joint_reply(std::uint32_t opcode, std::size_t n, const std::string& fau
     bank.version = 2; bank.features = 8; bank.max_joint_rows = 8; bank.max_run_tokens = 1;
     for (std::size_t i = 0; i < n; ++i) bank.states.push_back({{i+1,0,100},-1});
     words = tp2::resident_protocol::hello(bank);
+  } else if (opcode == tp2::session_command_complete) {
+    words = {1,7,tp2::session_run,2};
+    for (std::size_t i=0;i<4;++i) words.insert(words.end(),{static_cast<std::int64_t>(i+1),9,1048576});
+    words.push_back(42);
   } else {
     words = {2,1,static_cast<std::int64_t>(n),0};
     if (opcode == tp2::session_joint_reply)
       for (std::size_t i = 0; i < n; ++i)
         words.insert(words.end(), {static_cast<std::int64_t>(i),static_cast<std::int64_t>(i+1),1,9});
   }
+  if (fault == "version") words[0] = 2;
   if (fault == "long") words.push_back(0);
   if (fault == "short") words.pop_back();
   if (fault == "count") words[2] = 9;
@@ -404,6 +409,9 @@ int main() {
   for (std::size_t n=2;n<=8;++n) tcp_joint_reply(tp2::session_joint_reply,n);
   for (const auto* fault : {"long","short","direction","opcode","flags","domain_count","count"})
     tcp_joint_reply(tp2::session_joint_reply,8,fault);
+  tcp_joint_reply(tp2::session_command_complete,4);
+  for (const auto* fault : {"long","short","direction","opcode","flags","domain_count","version"})
+    tcp_joint_reply(tp2::session_command_complete,4,fault);
   tcp_roundtrip();
   for(std::size_t count=1;count<=8;++count) tcp_bank_roundtrip(count);
   tcp_malformed_hello();

@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <exception>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -50,6 +51,12 @@ enum class SessionStdioMode { serial_v2, cursor_v3, cursor_v4 };
 inline constexpr std::int64_t checkpoint_turn = 1, checkpoint_shared_prefix = 2;
 
 struct ReplicaHooks final {
+  // Pipeline opt-in: one reply after the follower's complete local + remote
+  // work, owned exclusively by complete_bank(). Requires resident four-bank
+  // snapshots and a fail-stop callback; legacy protocols remain unchanged.
+  bool require_command_completion{false};
+  std::function<void()> command_abort;
+  std::function<MemoryGuard::Snapshot()> memory_snapshot;
   std::function<model_service::JointDecodeResult(std::span<const ReplicaJointRow>)> joint_step;
   std::function<void()> joint_abort;
   std::size_t max_joint_rows{0};
@@ -120,6 +127,10 @@ class SessionReplica final {
                 (hooks_.max_run_tokens == 1 || static_cast<bool>(hooks_.chunk) ||
                  static_cast<bool>(hooks_.prefill)),
             "session replica hooks differ");
+    if (hooks_.require_command_completion)
+      require(hooks_.state_snapshot && hooks_.command_abort && states_.slot_count() == 4 &&
+                  !hooks_.max_joint_rows && !hooks_.verify && !hooks_.commit,
+              "command completion requires four resident banks and scalar execution");
     if (hooks_.max_joint_rows || hooks_.joint_step || hooks_.joint_abort)
       require(hooks_.state_snapshot && hooks_.joint_step && hooks_.joint_abort &&
                   hooks_.max_joint_rows >= 2 && hooks_.max_joint_rows <= 8,
@@ -237,6 +248,7 @@ class SessionReplica final {
 
   // ---- rank 0 -------------------------------------------------------------
   void negotiate() {
+    CompletionScope completion_scope(*this);
     if (!hooks_.state_snapshot) return;
     require(!bank_, "resident bank already negotiated");
     auto bank = initial_bank();
@@ -251,6 +263,7 @@ class SessionReplica final {
   }
 
   void select(std::size_t slot) {
+    CompletionScope completion_scope(*this);
     resolve();
     if (slot == states_.active()) { complete_bank(); return; }
     send(session_select, 0, {static_cast<std::int64_t>(slot)});
@@ -262,6 +275,7 @@ class SessionReplica final {
   // `zero_all`: zero every buffer (as after a failed step) even when the
   // session is healthy.
   void reset(std::size_t slot, bool zero_all = false) {
+    CompletionScope completion_scope(*this);
     resolve();
     const bool full = zero_all || hooks_.poisoned();
     send(session_reset, full ? session_full_reset : 0U, {static_cast<std::int64_t>(slot)});
@@ -274,6 +288,7 @@ class SessionReplica final {
   // below `position` (none, or a lost source: the target is emptied). Returns
   // that position; the engine replays the source's history above it.
   std::uint64_t fork(std::size_t target, std::size_t source, std::uint64_t position) {
+    CompletionScope completion_scope(*this);
     resolve();
     const auto from = states_.lost(source) ? 0 : states_.best(source, position);
     send(session_fork, 0,
@@ -287,6 +302,7 @@ class SessionReplica final {
   // Restore the slot's best checkpoint at or below `position` (the engine
   // replays the rest). Returns the restored position (0: the slot was emptied).
   std::uint64_t truncate(std::size_t slot, std::uint64_t position) {
+    CompletionScope completion_scope(*this);
     resolve();
     select(slot);
     require(position < this->position(), "rollback target differs");
@@ -303,6 +319,7 @@ class SessionReplica final {
   // then the last token as an ordinary step when a token is wanted.
   std::int64_t run(std::size_t slot, std::span<const std::int64_t> tokens, bool want_token,
                    const std::optional<SamplingWords>& sampling) {
+    CompletionScope completion_scope(*this);
     resolve();
     select(slot);
     require(!tokens.empty() && tokens.size() <= max_run_tokens() &&
@@ -333,6 +350,7 @@ class SessionReplica final {
   // A synchronous observation at the current (possibly provisional) position.
   // Never resolve a pending verify or change steps, tokens, or close proof here.
   [[nodiscard]] std::optional<MemoryGuard::Snapshot> peer_memory() {
+    CompletionScope completion_scope(*this);
     require_negotiated();
     complete_bank();
     if (!link_) return std::nullopt;
@@ -349,7 +367,14 @@ class SessionReplica final {
                                  reply.values[1] != 0, reply.values[2] != 0};
   }
 
+  std::optional<MemoryGuard::Snapshot> local_memory() {
+    CompletionScope completion_scope(*this);
+    if (hooks_.memory_snapshot) return hooks_.memory_snapshot();
+    return std::nullopt;
+  }
+
   void close() {
+    CompletionScope completion_scope(*this);
     resolve();
     send(session_close, 0, {});
     complete_bank();
@@ -365,6 +390,7 @@ class SessionReplica final {
   // committed (with the unused rows dropped) by the first other call.
   std::int64_t verify(std::size_t slot, std::span<const std::int64_t> inputs,
                       const std::optional<SamplingWords>& sampling) {
+    CompletionScope completion_scope(*this);
     select(slot);
     require(can_speculate() && inputs.size() >= 2 && position() + 1 <= states_.capacity(slot),
             "speculative verify differs");
@@ -450,6 +476,8 @@ class SessionReplica final {
   // ---- rank 1: replay rank 0's commands until close; returns the step count
   // (the close proof both ranks must agree on). -------------------------------
   std::uint64_t follow(ControlLink& link, const MemoryGuard* guard = nullptr) {
+    CompletionScope completion_scope(*this);
+    follower_link_ = &link;
     try {
     if (hooks_.state_snapshot) {
       require(!bank_, "resident bank already negotiated");
@@ -496,6 +524,7 @@ class SessionReplica final {
           joint_inflight_ = false;
           continue;
         }
+        remember_command(command.opcode, bank_->sequence);
         bank_ = resident_protocol::transition(*bank_, command).post;
       }
       const auto& values = command.values;
@@ -518,8 +547,8 @@ class SessionReplica final {
       require(position() == command.position, "TP2 ranks disagree on the session position");
       if (command.opcode == session_health) {
         require(values.empty() && command.flags == 0, "session health request differs");
-        require(guard != nullptr, "session health requires a Worker memory guard");
-        const auto memory = guard->sample();
+        require(guard != nullptr || hooks_.memory_snapshot, "session health requires a Worker memory guard");
+        const auto memory = hooks_.memory_snapshot ? hooks_.memory_snapshot() : guard->sample();
         require(memory.available <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
                 "session health available bytes exceed the wire range");
         const std::array<std::int64_t, 3> reply{static_cast<std::int64_t>(memory.available),
@@ -665,6 +694,41 @@ class SessionReplica final {
   }
 
  private:
+  void fail_command() noexcept {
+    if (!hooks_.require_command_completion || command_failed_) return;
+    command_failed_ = true;
+    if (link_) link_->abort();
+    if (follower_link_) follower_link_->abort();
+    try { hooks_.command_abort(); } catch (...) {}
+  }
+  struct CompletionScope {
+    SessionReplica& owner;
+    int exceptions{std::uncaught_exceptions()};
+    explicit CompletionScope(SessionReplica& replica) : owner(replica) {}
+    ~CompletionScope() { if (std::uncaught_exceptions() > exceptions) owner.fail_command(); }
+  };
+  // Health and negotiation own their replies; passive bank checks never read.
+  void remember_command(std::uint32_t opcode, std::uint64_t sequence) {
+    if (!hooks_.require_command_completion || opcode == session_health) return;
+    require(!command_pending_, "command completion already outstanding");
+    command_pending_ = std::pair{sequence, opcode};
+  }
+  std::array<std::int64_t, session_command_complete_words> command_completion() const {
+    require(bank_ && bank_->states.size() == 4 && command_pending_, "command completion inventory missing");
+    std::array<std::int64_t, session_command_complete_words> result{};
+    result[0] = 1;
+    result[1] = static_cast<std::int64_t>(command_pending_->first);
+    result[2] = command_pending_->second;
+    result[3] = static_cast<std::int64_t>(states_.active());
+    for (std::size_t i = 0; i < 4; ++i) {
+      const auto s = hooks_.state_snapshot(i);
+      result[4 + 3*i] = static_cast<std::int64_t>(s.generation);
+      result[5 + 3*i] = static_cast<std::int64_t>(s.position);
+      result[6 + 3*i] = static_cast<std::int64_t>(s.max_positions);
+    }
+    result.back() = last_token_;
+    return result;
+  }
   // Share acceptance and feedback code so the follower cannot silently learn
   // a different policy. The model hook has already agreed on usable rows and
   // drawn tokens; no rank-local cache/timing or caller stop input is used here.
@@ -684,6 +748,7 @@ class SessionReplica final {
   }
 
   void require_negotiated() const {
+    require(!command_failed_, "command lane failed");
     require(!joint_failed_ && !joint_inflight_, "joint lane failed or in flight");
     require(!hooks_.state_snapshot || bank_.has_value(), "resident bank requires negotiation");
   }
@@ -732,6 +797,20 @@ class SessionReplica final {
     if (!bank_) return;
     validate_inventory();
     bank_->states[bank_->active].last_drawn_token = last_token_;
+    if (command_pending_) {
+      const auto values = command_completion();
+      if (follower_link_) {
+        follower_link_->reply(session_command_complete, 0, position(), values);
+      } else {
+        require(link_ != nullptr, "command completion link missing");
+        const auto reply = link_->receive_reply();
+        require(reply.opcode == session_command_complete && reply.flags == 0 &&
+                    reply.position == position() &&
+                    reply.values == std::vector<std::int64_t>(values.begin(), values.end()),
+                "command completion differs");
+      }
+      command_pending_.reset();
+    }
   }
 
   std::array<ReplicaJointRow, model_service::max_joint_rows>
@@ -780,7 +859,10 @@ class SessionReplica final {
       const auto envelope = resident_protocol::encode(*bank_, inner);
       validate_checkpoint(inner);
       const auto post = resident_protocol::transition(*bank_, inner).post;
-      if (link_) send_long(*link_, envelope.opcode, envelope.flags, envelope.position, envelope.values);
+      if (link_) {
+        send_long(*link_, envelope.opcode, envelope.flags, envelope.position, envelope.values);
+        remember_command(opcode, bank_->sequence);
+      }
       bank_ = post;
     } else if (link_) {
       send_long(*link_, opcode, flags, at, values);
@@ -864,6 +946,7 @@ class SessionReplica final {
   // parameters (the last row of a chunked prefill arrives here too).
   std::int64_t step(std::int64_t token, bool want_token,
                     const std::optional<SamplingWords>& sampling) {
+    CompletionScope completion_scope(*this);
     const bool sample = want_token && sampling.has_value();
     if (link_ || bank_) {
       std::array<std::int64_t, 5> values{token};
@@ -894,6 +977,9 @@ class SessionReplica final {
   ReplicaHooks hooks_;
   std::optional<resident_protocol::Bank> bank_;
   bool joint_failed_{}, joint_inflight_{};
+  bool command_failed_{};
+  ControlLink* follower_link_{}; // borrowed for follow() and fail-stop
+  std::optional<std::pair<std::uint64_t, std::uint32_t>> command_pending_;
   // Last token returned by a step that wanted one (greedy or sampled).
   std::int64_t last_token_{-1};
   std::uint64_t steps_{};
@@ -937,6 +1023,8 @@ class ReplicaJointExecutor final : public model_service::JointExecutor {
   std::size_t max_rows() const noexcept override { return replica_.max_joint_rows(); }
   void validate(std::span<const model_service::JointDecodeRow> rows) override {
     replica_.validate_joint(rows);
+    if (const auto local = replica_.local_memory(); local && local->refuse)
+      throw model_service::RequestRejected("Memory Rule H4: pipeline refuses new work");
     if (guard_) {
       guard_->admit();
       std::optional<MemoryGuard::Snapshot> peer;
@@ -1052,6 +1140,8 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   // Memory Rule H4 refuses new work here.
   void set_sampling(const model_service::SamplingParams& sampling) override {
     // Reject before resolving an old verify, changing sampling, or touching a slot.
+    if (const auto local = replica_.local_memory(); local && local->refuse)
+      throw model_service::RequestRejected("Memory Rule H4: pipeline refuses new work");
     if (guard_) {
       guard_->admit();
       if (const auto peer = replica_.peer_memory(); peer && peer->refuse)
@@ -1066,8 +1156,10 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   void observe_memory() {
     // Query only after the entire run completed on both ranks. A pending
     // verify remains provisional; the engine stops at its normal boundary.
-    if (guard_)
+    if (guard_) {
+      if (const auto local = replica_.local_memory()) guard_->observe_peer(*local);
       if (const auto peer = replica_.peer_memory()) guard_->observe_peer(*peer);
+    }
   }
 
   Replica& replica_;

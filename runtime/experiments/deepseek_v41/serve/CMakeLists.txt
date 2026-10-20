@@ -166,3 +166,16 @@ target_link_libraries(mirage_deepseek_v41_pipeline_execution_test PRIVATE mirage
 target_compile_options(mirage_deepseek_v41_pipeline_execution_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_deepseek_v41_pipeline_execution_test COMMAND mirage_deepseek_v41_pipeline_execution_test)
 set_tests_properties(mirage_deepseek_v41_pipeline_execution_test PROPERTIES TIMEOUT 30)
+
+add_executable(mirage_deepseek_v41_pipeline_states_test tests/pipeline_states_test.cpp)
+target_link_libraries(mirage_deepseek_v41_pipeline_states_test PRIVATE mirage_deepseek_v41_pipeline_serving)
+target_compile_options(mirage_deepseek_v41_pipeline_states_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_pipeline_states_test COMMAND mirage_deepseek_v41_pipeline_states_test)
+set_tests_properties(mirage_deepseek_v41_pipeline_states_test PROPERTIES TIMEOUT 30)
+
+# TP2's socket-close probe is Linux-only. The real four-worker replica/ACK
+# fixtures run there; the concrete mirrored-bank policy fixture also runs on Mac.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_libraries(mirage_deepseek_v41_pipeline_states_test PRIVATE mirage_tp2_serving)
+  target_compile_definitions(mirage_deepseek_v41_pipeline_states_test PRIVATE MIRAGE_PIPELINE_REPLICA_TEST=1)
+endif()
