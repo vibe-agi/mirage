@@ -194,6 +194,32 @@ def deepseek_v41_graph_sha256(plan: Mapping[str, object], *, config_canonical_sh
         graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
+def deepseek_v41_buffer_liveness(
+    buffers: list[dict[str, object]], nodes: list[dict[str, object]],
+    output_ids: list[str],
+) -> list[dict[str, object]]:
+    """Return descriptors with exact execution-ordinal lifetimes, without mutation.
+
+    Callers supply a closed graph and its actual public outputs. The generic
+    Model Plan validator remains the independent authority for that closure.
+    """
+    producers: dict[str, int] = {}
+    uses = {item["buffer_id"]: [] for item in buffers}
+    for ordinal, item in enumerate(nodes):
+        for output in item["outputs"]:
+            producers[output] = ordinal
+        for value in item["inputs"] + item["mutable_state"]:
+            uses[value].append(ordinal)
+    for output in output_ids:
+        uses[output].append(len(nodes))
+    result = []
+    for item in buffers:
+        identifier = item["buffer_id"]
+        start = 0 if item["storage"] in {"input", "session-state"} else producers[identifier]
+        result.append(dict(item, live_from=start, live_through=max(uses[identifier] + [start])))
+    return result
+
+
 def deepseek_v41_colsplit_rank_plan(plan: Mapping[str, object], *, tp_rank: int,
                                     config_canonical_sha256: str) -> dict[str, object]:
     """The colsplit2 rank Plan of an audited EP2 NVFP4 rank Plan.
@@ -631,19 +657,7 @@ def compile_deepseek_v41_rank_plan(
     if missing or extra:
         raise MirageError(f"DeepSeek workspace map differs; missing={sorted(missing)}, extra={sorted(extra)}")
 
-    producers: dict[str, int] = {}
-    uses = {item["buffer_id"]: [] for item in buffers}
-    for ordinal, item in enumerate(nodes):
-        for output in item["outputs"]:
-            producers[output] = ordinal
-        for value in item["inputs"] + item["mutable_state"]:
-            uses[value].append(ordinal)
-    for output in (final, logits, greedy):
-        uses[output].append(len(nodes))
-    for item in buffers:
-        identifier = item["buffer_id"]
-        item["live_from"] = 0 if item["storage"] in {"input", "session-state"} else producers[identifier]
-        item["live_through"] = max(uses[identifier] + [item["live_from"]])
+    buffers = deepseek_v41_buffer_liveness(buffers, nodes, [final, logits, greedy])
 
     graph = {
         "config_canonical_sha256": contract.config_canonical_sha256,

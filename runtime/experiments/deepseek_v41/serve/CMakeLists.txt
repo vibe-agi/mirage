@@ -6,6 +6,12 @@
 # V6 FFN, V7 Expert store, V9 Engram rows, the M8 checkpoint store).
 find_package(Threads REQUIRED)
 
+add_executable(mirage_deepseek_v41_pipeline_stage_test tests/pipeline_stage_test.cpp)
+target_compile_features(mirage_deepseek_v41_pipeline_stage_test PRIVATE cxx_std_20)
+target_compile_options(mirage_deepseek_v41_pipeline_stage_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_pipeline_stage_test COMMAND mirage_deepseek_v41_pipeline_stage_test)
+set_tests_properties(mirage_deepseek_v41_pipeline_stage_test PROPERTIES TIMEOUT 30)
+
 add_executable(mirage_deepseek_v41_speculation_policy_test tests/speculation_policy_test.cpp)
 target_link_libraries(mirage_deepseek_v41_speculation_policy_test PRIVATE mirage_tp2_serving)
 target_compile_options(mirage_deepseek_v41_speculation_policy_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
