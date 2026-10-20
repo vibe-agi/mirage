@@ -520,7 +520,7 @@ std::unique_ptr<ModelRuntime> activate(
           "Model Expert totals differ");
   PlanSpec plan;
   try {
-    plan = project_model_plan_v1(plan_json, resident, pool_keys, static_cast<std::size_t>(sessions), positions);
+    plan = project_model_plan(plan_json, resident, pool_keys, static_cast<std::size_t>(sessions), positions);
   } catch (const std::invalid_argument& error) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan, error.what());
   } catch (const std::out_of_range& error) {

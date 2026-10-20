@@ -1,4 +1,4 @@
-"""Strict portable v1 contracts for a complete Mirage Target package.
+"""Strict portable contracts for a complete Mirage Target package.
 
 This module is deliberately model-independent.  Model Adapters emit these
 documents; Runtime activation consumes only their validated graph, logical
@@ -420,6 +420,30 @@ def _detect_dependency_cycle(nodes: dict[str, dict[str, object]]) -> None:
         raise MirageError("Model Package execution plan contains a dependency cycle")
 
 
+def _parse_plan_outputs(value: object, schema: int) -> list[str]:
+    if schema == 1:
+        raw = _object(
+            value,
+            "plan.outputs",
+            frozenset(("final_hidden_buffer", "logits_buffer", "greedy_token_buffer")),
+        )
+        output_ids = [_string(raw[field], f"plan.outputs.{field}") for field in raw]
+    else:
+        output_ids = []
+        names: set[str] = set()
+        for index, value in enumerate(_array(value, "plan.outputs")):
+            location = f"plan.outputs[{index}]"
+            row = _object(value, location, frozenset(("name", "buffer_id")))
+            name = _string(row["name"], f"{location}.name")
+            if name in names:
+                raise MirageError("Model Package plan outputs contain duplicate names")
+            names.add(name)
+            output_ids.append(_string(row["buffer_id"], f"{location}.buffer_id"))
+    if len(set(output_ids)) != len(output_ids):
+        raise MirageError("Model Package plan outputs contain duplicate buffers")
+    return output_ids
+
+
 def _validate_model_plan_internal(
     value: object,
 ) -> tuple[ModelPlanValidation, dict[str, Any]]:
@@ -441,7 +465,7 @@ def _validate_model_plan_internal(
         ),
     )
     schema = _u64(root["schema_version"], "plan.schema_version", positive=True)
-    if schema != 1 or root["plan_kind"] != MODEL_PLAN_KIND_V1:
+    if schema not in (1, 2) or root["plan_kind"] != MODEL_PLAN_KIND_V1:
         raise MirageError("unsupported Model Execution Plan schema/kind")
     identity = _parse_identity(root["identity"], "plan.identity")
     limits = _object(
@@ -698,16 +722,7 @@ def _validate_model_plan_internal(
                 )
             referenced_operands.add(str(view_id))
 
-    raw_outputs = _object(
-        root["outputs"],
-        "plan.outputs",
-        frozenset(("final_hidden_buffer", "logits_buffer", "greedy_token_buffer")),
-    )
-    output_ids = [
-        _string(raw_outputs[field], f"plan.outputs.{field}") for field in raw_outputs
-    ]
-    if len(set(output_ids)) != len(output_ids):
-        raise MirageError("Model Package plan outputs contain duplicate buffers")
+    output_ids = _parse_plan_outputs(root["outputs"], schema)
     for buffer_id in output_ids:
         if buffer_id not in buffers or buffers[buffer_id]["storage"] != "output":
             raise MirageError(f"Model Package output buffer is invalid: {buffer_id}")
@@ -956,7 +971,7 @@ def _validate_model_plan_internal(
 
 
 def validate_model_plan(value: object) -> ModelPlanValidation:
-    """Validate a complete model-independent execution plan v1."""
+    """Validate a complete model-independent execution plan (schema 1 or 2)."""
     return _validate_model_plan_internal(value)[0]
 
 

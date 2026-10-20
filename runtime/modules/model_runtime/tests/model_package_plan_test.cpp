@@ -107,6 +107,113 @@ Fixture dense_fixture() {
   return {std::move(plan), std::move(resident)};
 }
 
+Fixture named_output_fixture() {
+  auto fixture = dense_fixture();
+  fixture.plan["schema_version"] = 2;
+  fixture.plan["outputs"] = {
+      {{"name", "zeta"}, {"buffer_id", "greedy"}},
+      {{"name", "middle"}, {"buffer_id", "final"}},
+      {{"name", "alpha"}, {"buffer_id", "logits"}}};
+  return fixture;
+}
+
+candidate::PlanSpec project_plan(const Fixture& fixture) {
+  return candidate::project_model_plan(
+      fixture.plan, fixture.resident, {}, 2, 128);
+}
+
+void test_named_outputs_preserve_list_order_and_graph() {
+  const auto fixture = named_output_fixture();
+  const auto result = project_plan(fixture);
+  require(result.output_buffers == std::vector<std::size_t>({5, 3, 4}),
+          "named outputs were sorted or mapped to fixed roles");
+  require(result.buffers.size() == 6 && result.nodes.size() == 2 &&
+              result.nodes[1].outputs == std::vector<std::size_t>({3, 4, 5}) &&
+              result.resident_operands[0].offset == 64,
+          "named outputs changed graph or Resident projection");
+}
+
+void test_named_outputs_accept_a_single_produced_output() {
+  auto fixture = named_output_fixture();
+  fixture.plan["outputs"] = {{{"name", "result"}, {"buffer_id", "final"}}};
+  auto& buffers = fixture.plan["buffers"];
+  buffers.erase(buffers.begin() + 4, buffers.end());
+  fixture.plan["nodes"][1]["outputs"] = {"final"};
+  const auto result = project_plan(fixture);
+  require(result.output_buffers == std::vector<std::size_t>{3} &&
+              result.buffers.size() == 4,
+          "named outputs require extra public output buffers");
+}
+
+void test_schema_dispatch_preserves_v1_outputs() {
+  const auto result = project_plan(dense_fixture());
+  require(result.output_buffers == std::vector<std::size_t>({3, 4, 5}),
+          "schema dispatch changed v1 output order");
+}
+
+template <class Mutation>
+void reject_named(Mutation mutation, const char* message) {
+  auto fixture = named_output_fixture();
+  mutation(fixture);
+  try {
+    static_cast<void>(project_plan(fixture));
+  } catch (const std::exception&) {
+    return;
+  }
+  throw std::runtime_error(message);
+}
+
+void test_named_output_validation() {
+  reject_named([](Fixture& f) { f.plan["outputs"][1]["name"] = "zeta"; },
+               "duplicate public output name accepted");
+  reject_named([](Fixture& f) { f.plan["outputs"][1]["buffer_id"] = "greedy"; },
+               "duplicate public output buffer accepted");
+  reject_named([](Fixture& f) { f.plan["outputs"] = Json::array(); },
+               "empty public outputs accepted");
+  reject_named([](Fixture& f) { f.plan["outputs"] = dense_fixture().plan["outputs"]; },
+               "v1 output object accepted as schema 2");
+  reject_named([](Fixture& f) { f.plan["outputs"][0]["extra"] = 1; },
+               "unknown named output field discarded");
+  for (const auto* field : {"name", "buffer_id"}) {
+    reject_named([&](Fixture& f) { f.plan["outputs"][0].erase(field); },
+                 "missing named output field accepted");
+    for (const auto& value : {Json(""), Json(std::string("bad\0id", 6)),
+                             Json(nullptr), Json(1), Json(true), Json::array()}) {
+      reject_named([&](Fixture& f) { f.plan["outputs"][0][field] = value; },
+                   "invalid named output identifier accepted");
+    }
+  }
+  for (const auto& row : {Json("greedy"), Json::array({"result", "greedy"})}) {
+    reject_named([&](Fixture& f) { f.plan["outputs"][0] = row; },
+                 "non-object named output row accepted");
+  }
+  for (const auto* id : {"tokens", "hidden", "cache", "missing"}) {
+    reject_named([&](Fixture& f) { f.plan["outputs"][0]["buffer_id"] = id; },
+                 "non-output or unknown public buffer accepted");
+  }
+  reject_named([](Fixture& f) { f.plan["nodes"][1]["outputs"] = {"final", "logits"}; },
+               "public output without a producer accepted");
+  reject_named([](Fixture& f) { f.plan["outputs"].erase(0); },
+               "unexported output storage accepted");
+  for (const auto& schema : {Json(true), Json(1.0), Json(2.0), Json(0), Json(-1), Json(3)}) {
+    reject_named([&](Fixture& f) { f.plan["schema_version"] = schema; },
+                 "invalid or unsupported schema accepted");
+  }
+  reject_named([](Fixture& f) { f.plan["schema_version"] = 1; },
+               "named output list accepted as schema 1");
+}
+
+void test_v1_wrapper_rejects_schema_2() {
+  const auto fixture = named_output_fixture();
+  try {
+    static_cast<void>(candidate::project_model_plan_v1(
+        fixture.plan, fixture.resident, {}, 2, 128));
+  } catch (const std::exception&) {
+    return;
+  }
+  throw std::runtime_error("v1 wrapper accepted schema 2");
+}
+
 void test_dense_projection_preserves_order_state_and_physical_offsets() {
   const auto fixture = dense_fixture();
   const auto result = candidate::project_model_plan_v1(
@@ -415,6 +522,11 @@ void test_portable_plan_dataflow_and_exact_liveness_are_not_weakened() {
 
 int main() {
   try {
+    test_named_outputs_preserve_list_order_and_graph();
+    test_named_outputs_accept_a_single_produced_output();
+    test_named_output_validation();
+    test_schema_dispatch_preserves_v1_outputs();
+    test_v1_wrapper_rejects_schema_2();
     test_dense_projection_preserves_order_state_and_physical_offsets();
     test_routed_projection_uses_caller_pool_order_and_preserves_references();
     test_projection_does_not_discard_unvalidated_identity_abi_or_limits();

@@ -192,6 +192,31 @@ std::vector<std::size_t> resolve(const Json& ids, const Ordinals& mapping) {
   return result;
 }
 
+std::vector<std::size_t> parse_outputs(const Json& outputs,
+                                     const std::uint64_t schema,
+                                     const Ordinals& buffer_ids) {
+  std::vector<std::size_t> result;
+  if (schema == 1) {
+    fields(outputs, {"final_hidden_buffer", "logits_buffer", "greedy_token_buffer"});
+    for (const auto* field : {"final_hidden_buffer", "logits_buffer", "greedy_token_buffer"}) {
+      result.push_back(buffer_ids.at(outputs.at(field)));
+    }
+  } else {
+    require(outputs.is_array() && !outputs.empty(),
+            "Model Package outputs are not a non-empty array");
+    std::set<std::string> names;
+    for (const auto& row : outputs) {
+      fields(row, {"name", "buffer_id"});
+      require(names.insert(identifier(row.at("name"))).second,
+              "Model Package repeats a public output name");
+      result.push_back(buffer_ids.at(identifier(row.at("buffer_id"))));
+    }
+  }
+  require(std::set(result.begin(), result.end()).size() == result.size(),
+          "Model Package repeats a public output");
+  return result;
+}
+
 // Portable admission only: no Plugin resolution, native resource allocation or
 // execution. The typed Runtime also admits the Plan against its actual stores.
 void validate_graph(const PlanSpec& plan) {
@@ -312,13 +337,14 @@ void validate_graph(const PlanSpec& plan) {
 }
 }  // namespace
 
-PlanSpec project_model_plan_v1(const Json& input, const Json& resident,
-                              const std::span<const ExpertPoolKey> pools,
-                              const std::size_t max_sessions,
-                              const std::uint64_t max_positions) {
+PlanSpec project_model_plan(const Json& input, const Json& resident,
+                           const std::span<const ExpertPoolKey> pools,
+                           const std::size_t max_sessions,
+                           const std::uint64_t max_positions) {
   fields(input, {"schema_version", "plan_kind", "identity", "limits", "buffers",
                  "resident_operands", "nodes", "routed_domains", "outputs"});
-  require(unsigned_integer(input.at("schema_version")) == 1 &&
+  const auto schema = unsigned_integer(input.at("schema_version"));
+  require((schema == 1 || schema == 2) &&
               identifier(input.at("plan_kind")) == "mirage-model-execution-plan",
           "Model Execution Plan schema/kind is unsupported");
   fields(resident, {"schema_version", "package_kind", "compiler_id", "identity",
@@ -482,14 +508,17 @@ PlanSpec project_model_plan_v1(const Json& input, const Json& resident,
   }
   require(std::find(pool_used.begin(), pool_used.end(), false) == pool_used.end(),
           "Model Package has an unused Expert pool");
-  const auto& outputs = input.at("outputs");
-  fields(outputs, {"final_hidden_buffer", "logits_buffer", "greedy_token_buffer"});
-  for (const auto* field : {"final_hidden_buffer", "logits_buffer", "greedy_token_buffer"}) {
-    result.output_buffers.push_back(buffer_ids.at(outputs.at(field)));
-  }
-  require(std::set(result.output_buffers.begin(), result.output_buffers.end()).size() ==
-              result.output_buffers.size(), "Model Package repeats a public output");
+  result.output_buffers = parse_outputs(input.at("outputs"), schema, buffer_ids);
   validate_graph(result);
   return result;
+}
+
+PlanSpec project_model_plan_v1(const Json& input, const Json& resident,
+                              const std::span<const ExpertPoolKey> pools,
+                              const std::size_t max_sessions,
+                              const std::uint64_t max_positions) {
+  require(unsigned_integer(input.at("schema_version")) == 1,
+          "Model Execution Plan schema/kind is unsupported");
+  return project_model_plan(input, resident, pools, max_sessions, max_positions);
 }
 }  // namespace mirage::model_runtime_candidate

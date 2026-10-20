@@ -20,6 +20,12 @@ using ExpertPoolKey = std::pair<std::string, std::string>;
 // closure, preserving declared order and the index's physical offsets. The
 // resulting Plan still passes ModelRuntime's graph/Plugin admission before any
 // session can run. Pool order is the order of the caller's ExpertStore vector.
+[[nodiscard]] PlanSpec project_model_plan(
+    const nlohmann::json& plan, const nlohmann::json& resident_index,
+    std::span<const ExpertPoolKey> pools, std::size_t max_sessions,
+    std::uint64_t max_positions);
+
+// Compatibility entry point for callers that require schema 1 exclusively.
 [[nodiscard]] PlanSpec project_model_plan_v1(
     const nlohmann::json& plan, const nlohmann::json& resident_index,
     std::span<const ExpertPoolKey> pools, std::size_t max_sessions,
