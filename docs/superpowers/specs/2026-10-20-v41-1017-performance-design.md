@@ -2,6 +2,13 @@
 
 User approval: after reviewing the measured ~18 tok/s service and the defects in `8edf0bd`, the user requested that we proceed with optimization. This authorizes the implementation, measurements and necessary controlled deployment. Preserve a working service while preparing changes; retain rollback before switching.
 
+**Authorization update, 2026-10-20:** the user is now using the restored service
+and requests approval before the next deployment. This supersedes the earlier
+permission for automatic deployment: continue code work and offline validation,
+but ask before deployment, restart, live configuration changes, or disruptive
+experiments. Apply the incremental-validation agreement in `AGENTS.md`; unchanged
+model bytes must not be rehashed merely because runtime code was rebuilt.
+
 ## Selected approach
 
 Keep official1017 + the selected1017 drowzeys overlay, original MXFP4/FP8 arithmetic, attention Q/DQ, default thinking, four1M histories and exact rollback. The fast service already uses the95ed native binaries with explicit runtime settings. Remove the unqualified replicated-expert/implicit-placement experiment introduced by8edf; it is not needed to reproduce the speed gain. Do not translate1017 to oldNVFP4 or disable source/target validation.
