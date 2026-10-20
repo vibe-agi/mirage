@@ -88,6 +88,9 @@ int main() {
         digits.find(golden[i * 2]) * 16 + digits.find(golden[i * 2 + 1]);
     check(buffer[i] == std::byte(value));
   }
+  const auto boundary_command = worker_command_descriptor(m);
+  check(std::equal(boundary_command.begin(), boundary_command.begin() + 96,
+                   buffer.begin()));
   auto v = decode_message(std::span<const std::byte>(buffer).first(n));
   check(v.descriptor.key == k &&
         std::equal(v.hidden.begin(), v.hidden.end(), hidden.begin()) &&
@@ -144,6 +147,9 @@ int main() {
   rejects([&] { encode_message(buffer, count); });
   auto count_n = encode_message(buffer, a);
   check(count_n == 128);
+  const auto prefill_command = worker_command_descriptor(a);
+  check(std::equal(prefill_command.begin(), prefill_command.begin() + 96,
+                   buffer.begin()));
   auto count_view =
       decode_message(std::span<const std::byte>(buffer).first(count_n));
   check(count_view.checkpoint(1).position == 385 &&

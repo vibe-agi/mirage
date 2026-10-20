@@ -60,6 +60,23 @@ void valid_mutation(const PipelineMutation& m) {
     need(m.checkpoint_kind == 0 && m.source_slot != m.key.slot);
   if (m.operation != Operation::reset) need(!m.full_reset);
 }
+// Both authenticated bodies and TP agreement use this frozen representation.
+void write_descriptor(std::span<std::byte, pipeline_descriptor_size> b,
+                      const Descriptor& d) {
+  std::fill(b.begin(), b.end(), std::byte{});
+  put(b, 0, 1, 4);
+  put(b, 4, static_cast<unsigned>(d.operation), 4);
+  put(b, 8, d.key.tp_rank, 4);
+  put(b, 12, d.key.slot, 4);
+  put(b, 16, d.key.transaction, 8);
+  put(b, 24, d.key.generation, 8);
+  put(b, 32, d.key.position, 8);
+  put(b, 40, d.total_rows, 4);
+  put(b, 44, d.row_offset, 4);
+  put(b, 48, d.rows, 4);
+  put(b, 52, d.checkpoint_count, 4);
+  std::copy(d.contract.begin(), d.contract.end(), b.begin() + 56);
+}
 std::size_t extent(const Descriptor& d, bool reply) {
   if (reply) {
     if (d.operation == Operation::health) return 112;
@@ -96,19 +113,7 @@ std::size_t encode_message(std::span<std::byte> out, const Message& m) {
   const auto n = extent(d, m.reply);
   need(out.size() >= n && n <= pipeline_body_capacity);
   auto b = out.first(n);
-  std::fill(b.begin(), b.begin() + 96, std::byte{});
-  put(b, 0, 1, 4);
-  put(b, 4, static_cast<unsigned>(d.operation), 4);
-  put(b, 8, d.key.tp_rank, 4);
-  put(b, 12, d.key.slot, 4);
-  put(b, 16, d.key.transaction, 8);
-  put(b, 24, d.key.generation, 8);
-  put(b, 32, d.key.position, 8);
-  put(b, 40, d.total_rows, 4);
-  put(b, 44, d.row_offset, 4);
-  put(b, 48, d.rows, 4);
-  put(b, 52, d.checkpoint_count, 4);
-  std::copy(d.contract.begin(), d.contract.end(), b.begin() + 56);
+  write_descriptor(b.first<pipeline_descriptor_size>(), d);
   if (m.reply) {
     if (d.operation == Operation::health) {
       put(b, 96, m.available, 8);
@@ -236,19 +241,7 @@ WorkerCommandDescriptor worker_command_descriptor(const Message& m) {
   const auto& d = m.descriptor;
   valid(d);
   WorkerCommandDescriptor result{};
-  auto b = std::span<std::byte>(result);
-  put(b, 0, 1, 4);
-  put(b, 4, static_cast<unsigned>(d.operation), 4);
-  put(b, 8, d.key.tp_rank, 4);
-  put(b, 12, d.key.slot, 4);
-  put(b, 16, d.key.transaction, 8);
-  put(b, 24, d.key.generation, 8);
-  put(b, 32, d.key.position, 8);
-  put(b, 40, d.total_rows, 4);
-  put(b, 44, d.row_offset, 4);
-  put(b, 48, d.rows, 4);
-  put(b, 52, d.checkpoint_count, 4);
-  std::copy(d.contract.begin(), d.contract.end(), b.begin() + 56);
+  write_descriptor(std::span(result).first<pipeline_descriptor_size>(), d);
   mirage::detail::Sha256 hash;
   constexpr char domain[] = "mirage.v41.pipeline-worker-control.v1";
   hash.update(reinterpret_cast<const std::byte*>(domain), sizeof(domain) - 1);
