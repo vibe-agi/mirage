@@ -865,13 +865,44 @@ def _bind_verified_subset(stage, output, payload_pins, identities, retained):
             current_parent()
             _require(owned_name(temp_name, info), 'binding temporary record replaced')
             _write(fd, payload); os.fchmod(fd, 0o444); os.fsync(fd)
+            written = os.fstat(fd)
+            _require(written.st_nlink == 1 and stat.S_IMODE(written.st_mode) == 0o444,
+                     'binding receipt initial mode/link count differs')
+            def record_unchanged(name, expected, *, link_delta=0):
+                before = os.fstat(fd)
+                # Only our link/unlink operations may change ctime and nlink.
+                _require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_mode) ==
+                         (expected.st_dev, expected.st_ino, len(payload), expected.st_mtime_ns, expected.st_mode) and
+                         before.st_nlink == expected.st_nlink + link_delta and
+                         (link_delta != 0 or before.st_ctime_ns == expected.st_ctime_ns),
+                         'binding receipt content identity changed')
+                cursor = 0
+                while cursor < len(payload):
+                    value = os.pread(fd, min(_COPY_BYTES, len(payload) - cursor), cursor)
+                    _require(bool(value) and value == payload[cursor:cursor + len(value)],
+                             'binding receipt bytes changed')
+                    cursor += len(value)
+                identity = LocalFileIdentity.from_stat(before)
+                after, pathname = os.fstat(fd), os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                _require(all(LocalFileIdentity.from_stat(info) == identity and info.st_mode == before.st_mode and
+                             info.st_nlink == before.st_nlink for info in (after, pathname)),
+                         'binding receipt changed during read')
+                return before
+            record_unchanged(temp_name, written)
             unchanged(); current_parent()
             _require(owned_name(temp_name, info), 'binding temporary record replaced')
             # Pin both publication directories to the descriptor retained above.
             os.link(temp_name, output.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
             _require(owned_name(output.name, info), 'binding published record replaced')
+            published = record_unchanged(output.name, written, link_delta=1)
             unchanged(); current_parent()
             os.fsync(parent_fd)
+            record_unchanged(output.name, published)
+            _require(owned_name(temp_name, info), 'binding temporary record replaced')
+            os.unlink(temp_name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            unchanged(); current_parent()
+            record_unchanged(output.name, published, link_delta=-1)
         except BaseException:
             if fd >= 0 and owned_name(output.name, os.fstat(fd)):
                 os.unlink(output.name, dir_fd=parent_fd)

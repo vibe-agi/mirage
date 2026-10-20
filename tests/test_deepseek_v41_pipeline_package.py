@@ -493,7 +493,7 @@ def test_failed_owned_nested_build_removes_its_recorded_descendants(tmp_path):
         package._publish_subset(tmp_path / 'subset', fail)
     assert not list(tmp_path.iterdir())
 
-@pytest.mark.parametrize('fault', ['none', 'replace', 'modify', 'collision', 'during_binding_write', 'after_binding_link'])
+@pytest.mark.parametrize('fault', ['none', 'replace', 'modify', 'collision', 'during_binding_write', 'after_binding_link', 'during_receipt_write', 'published_receipt_mutation', 'published_receipt_same_size', 'published_receipt_timestamp'])
 def test_same_pass_local_binding_has_no_extra_payload_reads(tmp_path, monkeypatch, fault):
     """Generic tiny package, never a native payload acceptance."""
     from test_model_package import _build_package
@@ -531,6 +531,32 @@ def test_same_pass_local_binding_has_no_extra_payload_reads(tmp_path, monkeypatc
                 original_link(src, dst, **kw)
                 selected.write_bytes(bytes(16))
             monkeypatch.setattr(os, 'link', change_after_link)
+        if fault == 'during_receipt_write':
+            original_write = package._write
+            def corrupt_receipt_write(fd, payload):
+                original_write(fd, payload)
+                os.pwrite(fd, b'X' * len(payload), 0)  # Same inode and size.
+            monkeypatch.setattr(package, '_write', corrupt_receipt_write)
+        if fault == 'published_receipt_mutation':
+            original_link = os.link
+            def corrupt_published_receipt(src, dst, **kw):
+                original_link(src, dst, **kw)
+                output.chmod(0o644)
+                output.write_bytes(b'corrupted local binding')
+            monkeypatch.setattr(os, 'link', corrupt_published_receipt)
+        if fault in ('published_receipt_same_size', 'published_receipt_timestamp'):
+            original_link = os.link
+            def change_published_receipt_metadata(src, dst, **kw):
+                original_link(src, dst, **kw)
+                before = output.stat()
+                if fault == 'published_receipt_same_size':
+                    output.chmod(0o644)
+                    output.write_bytes(b'X' * before.st_size)
+                    output.chmod(0o444)
+                    os.utime(output, ns=(before.st_atime_ns, before.st_mtime_ns))
+                else:
+                    os.utime(output, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+            monkeypatch.setattr(os, 'link', change_published_receipt_metadata)
         original = os.pread
         payload_inodes = {os.fstat(fd).st_ino for fd in retained.values()}
         def no_payload(fd, *args):
