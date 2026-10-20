@@ -132,3 +132,21 @@ target_compile_definitions(mirage_deepseek_v41_pipeline_target_test PRIVATE
   MIRAGE_PIPELINE_TEST_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../../../.."
   MIRAGE_PIPELINE_TEST_PYTHON="${Python3_EXECUTABLE}")
 target_include_directories(mirage_deepseek_v41_pipeline_target_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
+
+# Bounded model-private pipeline wire protocol; the same CPU codec backs TCP
+# and the optional native RDMA peer. Caller staging is allocated before ready.
+add_library(mirage_deepseek_v41_pipeline_protocol STATIC pipeline_protocol.cpp pipeline_link.cpp)
+target_compile_features(mirage_deepseek_v41_pipeline_protocol PUBLIC cxx_std_20)
+target_include_directories(mirage_deepseek_v41_pipeline_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include)
+target_link_libraries(mirage_deepseek_v41_pipeline_protocol PUBLIC mirage_expert_transport mirage_session_backend_service mirage_sha256)
+target_compile_options(mirage_deepseek_v41_pipeline_protocol PRIVATE -Wall -Wextra -Wpedantic -Werror)
+foreach(kind IN ITEMS protocol link)
+  add_executable(mirage_deepseek_v41_pipeline_${kind}_test tests/pipeline_${kind}_test.cpp)
+  target_link_libraries(mirage_deepseek_v41_pipeline_${kind}_test PRIVATE mirage_deepseek_v41_pipeline_protocol Threads::Threads)
+  target_compile_options(mirage_deepseek_v41_pipeline_${kind}_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_compile_options(mirage_deepseek_v41_pipeline_${kind}_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>)
+  add_test(NAME mirage_deepseek_v41_pipeline_${kind}_test COMMAND mirage_deepseek_v41_pipeline_${kind}_test)
+  set_tests_properties(mirage_deepseek_v41_pipeline_${kind}_test PROPERTIES TIMEOUT 30)
+endforeach()
