@@ -197,12 +197,6 @@ add_test(
   COMMAND mirage_package_runtime_adapter_test
 )
 
-add_executable(mirage_decode_schedule_test tests/decode_schedule_test.cpp)
-target_include_directories(mirage_decode_schedule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_features(mirage_decode_schedule_test PRIVATE cxx_std_20)
-target_compile_options(mirage_decode_schedule_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-add_test(NAME mirage_decode_schedule_test COMMAND mirage_decode_schedule_test)
-
 # Host-only private observation contract; fake PackageRuntime supplies the real
 # ABI, while this separately compiled adapter enables the acceptance-only hook.
 add_executable(mirage_package_runtime_observation_test

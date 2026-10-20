@@ -17,6 +17,21 @@ using J = nlohmann::json;
 namespace fs = std::filesystem;
 using mirage::experiments::deepseek_v41::serve::read_target_manifest;
 void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
+void full_replica_without_receipts(const fs::path& dir) {
+  using namespace mirage::experiments::deepseek_v41::serve;
+  const auto stage=dir/"unverified-full-replica";
+  fs::create_directories(stage/"model");
+  J plan{{"routed_domains",J::array()}};
+  for (int layer=0;layer<40;++layer)
+    plan["routed_domains"].push_back(J{{"expert_count",384},{"owned_expert_count",384},{"owned_expert_start",0}});
+  { std::ofstream out(stage/"model/plan.json"); out << plan.dump(); }
+  const auto target=read_target_manifest(MIRAGE_NATIVE_TARGET_FIXTURE_PATH);
+  bool reached=false, refused=false;
+  try { admit_rank_execution(stage/"activation.json",target,0,"mxfp4",[&](auto){reached=true;}); }
+  catch (const std::exception&) { refused=true; }
+  check(refused && !reached,"receipt-free full replica reached plugin creation");
+  std::cout << "receipt-free full replica rejection PASS\n";
+}
 // Host-only startup joins. Payload/binding execution stays in model activation;
 // these files exercise the production composition metadata admission seam.
 void composition_package_cases(const fs::path& dir, const J& schema2, bool native = false,
@@ -392,6 +407,25 @@ void composition_package_cases(const fs::path& dir, const J& schema2, bool nativ
       reached=true; check(profile==(native ? V41AttentionProfile::flash_1017_v1 : V41AttentionProfile::september_v1),"admission selected wrong attention");
     });
     check(reached,"admission never reached plugin creation");
+    if (native) {
+      // Keep the authenticated target and receipts unchanged while the plan
+      // claims full ownership. Self-declared replication cannot bypass their pins.
+      const auto plan_path=stage/"model/plan.json";
+      std::string original; { std::ifstream in(plan_path); original.assign(std::istreambuf_iterator<char>(in),{}); }
+      auto replicated=J::parse(original);
+      for (auto& domain : replicated["routed_domains"]) {
+        domain["owned_expert_start"]=0; domain["owned_expert_count"]=384;
+      }
+      write(plan_path,replicated);
+      reached=false; bool refused=false;
+      try { admit_rank_execution(stage/"activation.json",admitted,0,"mxfp4",[&](auto){reached=true;}); }
+      catch (const std::exception&) { refused=true; }
+      check(refused && !reached,"replicated plan with stale target hashes reached plugin creation");
+      { std::ofstream out(plan_path); out << original; }
+      if (review_mutation && std::string(review_mutation)=="--review-replicated-plan") {
+        std::cout << "replicated plan with stale target hashes rejection PASS\n"; return;
+      }
+    }
     if (native && !patched) {
       const auto mutation_case=[&](const char* mode) {
         // The expert-index FD is a controlled phase barrier: config/source and
@@ -511,6 +545,9 @@ int main(int argc, char** argv) {
   std::size_t cases = 0;
   try {
     if (argc==2) {
+      if (std::string(argv[1])=="--review-missing-activation") {
+        full_replica_without_receipts(dir); fs::remove_all(dir); return 0;
+      }
       std::ifstream in(MIRAGE_NATIVE_TARGET_FIXTURE_PATH); const J native=J::parse(in);
       const std::string mode=argv[1];
       if (mode=="--review-resident") composition_package_cases(dir,native,true,1,1);
@@ -655,6 +692,7 @@ int main(int argc, char** argv) {
     for (const auto* field : {"architecture_profile","model_id","source_revision","kernel_id","layout_sha256","quantization_id","build_id"}) {
       auto changed=native_json; changed[field]="unsupported"; accepts(changed.dump(),false);
     }
+    full_replica_without_receipts(dir);
     composition_package_cases(dir,native_json,true);
     composition_package_cases(dir,native_json,true,1,1);
     composition_package_cases(dir,native_json,true,6473715712ULL,1);

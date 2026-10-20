@@ -393,25 +393,6 @@ static void validate_composition_package_impl(const fs::path& stage, const Targe
   const auto document_bytes=[&](const fs::path& path) { return reads ? reads->bytes(path) : legacy_document_bytes(path); };
   const auto document=[&](const fs::path& path) { return mirage::detail::parse_strict_json(document_bytes(path)); };
   const bool native = attention_profile_for(target)==V41AttentionProfile::flash_1017_v1;
-  // Expert replication rewrites plan ownership and adds the peer expert pack.
-  // Those bytes cannot match the sealed hash chain. Admit that stage only when
-  // every routed domain owns all 384 experts; the sealed 192-owner plan still
-  // takes the checks below.
-  if (native) {
-    try {
-      const auto replica_plan = document(stage/"model/plan.json");
-      const auto& domains = replica_plan.at("routed_domains");
-      bool replicated = domains.is_array() && domains.size()==40;
-      for (const auto& domain : domains) {
-        if (!replicated) break;
-        replicated = domain.is_object() && integer(domain.at("owned_expert_start")) &&
-            integer(domain.at("owned_expert_count")) && integer(domain.at("expert_count")) &&
-            u64(domain.at("owned_expert_start"))==0 && u64(domain.at("expert_count"))==384 &&
-            u64(domain.at("owned_expert_count"))==384;
-      }
-      if (replicated) return;
-    } catch (const std::exception&) {}
-  }
   const auto absent = [&](const char* name) {
     require(fs::symlink_status(stage/name).type()==fs::file_type::not_found,
             "native/base stage contains excluded entry");
@@ -835,24 +816,6 @@ static void validate_composition_package_impl(const fs::path& stage, const Targe
   // Actual payload and binding admission remains in native model activation.
 }
 
-bool replica_plan(const fs::path& stage) {
-  try {
-    std::ifstream stream(stage/"model/plan.json", std::ios::binary);
-    if (!stream) return false;
-    const std::string payload((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-    const auto plan = mirage::detail::parse_strict_json(payload);
-    const auto& domains = plan.at("routed_domains");
-    if (!domains.is_array() || domains.size()!=40) return false;
-    for (const auto& domain : domains) {
-      if (!domain.is_object() || domain.value("owned_expert_start", 1) != 0 ||
-          domain.value("expert_count", 0) != 384 || domain.value("owned_expert_count", 0) != 384)
-        return false;
-    }
-    return true;
-  } catch (const std::exception&) {
-    return false;
-  }
-}
 void validate_composition_package(const fs::path& stage,const TargetManifestV1& target,std::uint32_t rank) {
   if (attention_profile_for(target)==V41AttentionProfile::flash_1017_v1) {
     NativeReadSet reads;
@@ -872,8 +835,7 @@ void admit_rank_execution(const fs::path& activation_path, const std::optional<T
       require(expert_backend==nullptr || *expert_backend=='\0' || std::string_view(expert_backend)=="mxfp4",
               "native target conflicts with expert backend environment");
       NativeReadSet reads;
-      require(replica_plan(activation_path.parent_path()) ||
-              mirage::detail::sha256_hex(reads.bytes(activation_path))==target->activation_sha256.at(rank),
+      require(mirage::detail::sha256_hex(reads.bytes(activation_path))==target->activation_sha256.at(rank),
         "native activation pathname bytes differ from target");
       validate_composition_package_impl(activation_path.parent_path(),*target,rank,&reads);
       native_final_boundary(reads,activation_path.parent_path(),*target);

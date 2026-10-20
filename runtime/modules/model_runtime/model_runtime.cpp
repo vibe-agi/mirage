@@ -1558,25 +1558,6 @@ StateBankMemory ModelRuntime::state_bank_memory() const noexcept {
   return state_->bank_memory;
 }
 
-std::size_t ModelRuntime::enable_independent_side_forks() {
-  std::vector<std::string> kernel_ids;
-  {
-    auto& state = *state_;
-    std::lock_guard lock(state.slots_mutex);
-    const auto& plan = state.model.plan;
-    for (std::size_t routed = 0; routed + 1 < plan.nodes.size(); ++routed) {
-      if (state.nodes[routed].kind != NodeKind::routed_expert ||
-          state.nodes[routed + 1].kind != NodeKind::resident)
-        continue;
-      const auto& id = plan.nodes[routed + 1].kernel_id;
-      if (std::find(kernel_ids.begin(), kernel_ids.end(), id) == kernel_ids.end())
-        kernel_ids.push_back(id);
-    }
-  }
-  if (kernel_ids.empty()) return 0;
-  return enable_side_forks(kernel_ids);
-}
-
 std::size_t ModelRuntime::enable_side_forks(const std::span<const std::string> kernel_ids) {
   auto& state = *state_;
   std::lock_guard lock(state.slots_mutex);
