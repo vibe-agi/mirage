@@ -342,7 +342,8 @@ def verify_devices(devices):
 
 
 def check_container(row, intent):
-    verify_devices(intent.get('host_devices',[]))
+    # Ownership must remain provable after a hardware fault so cleanup can
+    # remove the exact owned CID. Runtime health is checked by its callers.
     if not row or not re.fullmatch('[a-f0-9]{64}', row.get('id', '')):
         raise GuardError('full container identity missing')
     if (boot() != intent['boot_id'] or row['image'] != intent['image'] or
@@ -612,6 +613,7 @@ def runner(state):
             if qualification_stop_reason(sample,None) is None: previous = sample
             if frontend is not None and frontend.poll() is not None:
                 raise GuardError('frontend exited')
+            verify_devices(intent.get('host_devices',[]))
             row = owned_container(state, intent, deadline=boottime()+5)
             if not row:
                 raise GuardError('container disappeared')
@@ -817,6 +819,7 @@ def observe_status(state):
         return finish()
     row = inspect_container(output['container']['cid'],deadline=boottime()+3)
     check_container(row,intent)
+    verify_devices(intent.get('host_devices',[]))
     original = output.get('container-process')
     if not row['running'] or not original or process_identity(row['pid']) != original:
         return finish()

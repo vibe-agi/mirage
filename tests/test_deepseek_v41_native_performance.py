@@ -257,7 +257,8 @@ def test_initialize_rdma_closure_is_readonly_verified_and_device_pinned(tmp_path
     with pytest.raises(guard.GuardError): guard.check_container(row, intent)
     row['ulimits'] = copy.deepcopy(intent['container_security']['ulimits'])
     observed[host['rdma']['devices'][0]['path']].st_mode = stat.S_IFREG | 0o660
-    with pytest.raises(guard.GuardError): guard.check_container(row, intent)
+    guard.check_container(row, intent)
+    with pytest.raises(guard.GuardError): guard.verify_devices(intent['host_devices'])
     observed[host['rdma']['devices'][0]['path']].st_mode = stat.S_IFCHR | 0o660
     destination = host['rdma']['files'][0]['runtime_path']
     assigned['runtime_libraries']['libraries'][destination] = dict(bytes=1, sha256='e'*64)
@@ -293,3 +294,59 @@ def test_installed_guard_loads_and_checks_devices_without_repository_imports(tmp
     result = subprocess.run([sys.executable, '-I', str(owner), '--help'],
                             cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0 and 'entry' in result.stdout
+
+
+def _rdma_owned_container(tmp_path, monkeypatch, fault):
+    from test_deepseek_v41_nvfp4_deploy import _owned_container_fixture
+    intent, row = _owned_container_fixture(tmp_path, monkeypatch)
+    device = dict(path='/dev/infiniband/uverbs0', major=12, minor=192)
+    intent['host_devices'] = [device]
+    security = dict(device_nodes=[dict(PathOnHost=device['path'], PathInContainer=device['path'],
+                                      CgroupPermissions='rw')],
+                    ulimits=[dict(Name='memlock', Soft=-1, Hard=-1)])
+    intent['container_security'] = security
+    row.update(copy.deepcopy(security))
+    source = tmp_path/'pinned-library'
+    source.write_bytes(b'rdma library')
+    intent['mounts'] = [dict(source=str(source), target='/usr/lib/aarch64-linux-gnu/libibverbs.so.1', readonly=True)]
+    row['mounts'] = [dict(Source=str(source), Destination=intent['mounts'][0]['target'], RW=False)]
+    guard.put(tmp_path/'intent.json', intent)
+    monkeypatch.setattr(guard, 'boottime', lambda: 100.0)
+    original = Path.lstat
+    def device_stat(path):
+        if str(path) != device['path']: return original(path)
+        if fault == 'missing': raise FileNotFoundError(device['path'])
+        return SimpleNamespace(st_mode=(stat.S_IFREG if fault == 'type' else stat.S_IFCHR) | 0o660,
+            st_rdev=os.makedev(13 if fault == 'major' else 12, 193 if fault == 'minor' else 192))
+    monkeypatch.setattr(Path, 'lstat', device_stat)
+    return intent, row
+
+
+@pytest.mark.parametrize('fault', ['missing','type','major','minor'])
+@pytest.mark.parametrize('foreign_cid', [False,True])
+def test_cleanup_can_remove_exact_owned_container_after_rdma_device_drift(tmp_path, monkeypatch, fault, foreign_cid):
+    _, row = _rdma_owned_container(tmp_path, monkeypatch, fault)
+    if foreign_cid: row['id'] = 'd'*64
+    reads = iter((row, None))
+    monkeypatch.setattr(guard, 'inspect_container', lambda *a, **kw: next(reads))
+    removed = []
+    monkeypatch.setattr(guard, 'run', lambda argv, **kw:
+                        removed.append(argv) or subprocess.CompletedProcess(argv, 0))
+    result = guard.cleanup(tmp_path, 'RDMA device drift')
+    if foreign_cid:
+        assert not result['confirmed_stopped'] and result['errors']
+        assert removed == []
+    else:
+        assert result['confirmed_stopped'] and result['errors'] == []
+        assert removed == [['docker','rm','--force','c'*64]]
+
+
+@pytest.mark.parametrize('fault', ['missing','type','major','minor'])
+def test_runtime_status_rejects_rdma_device_drift(tmp_path, monkeypatch, fault):
+    intent, row = _rdma_owned_container(tmp_path, monkeypatch, fault)
+    guard.put(tmp_path/'target.json', dict(target='test'))
+    intent['target_file_sha256'] = guard.sha(tmp_path/'target.json')
+    guard.put(tmp_path/'intent.json', intent)
+    guard.put(tmp_path/'lease.json', dict(boot_id='boot-a', received_at=100))
+    monkeypatch.setattr(guard, 'inspect_container', lambda *a, **kw: row)
+    with pytest.raises((OSError, guard.GuardError)): guard.observe_status(tmp_path)
