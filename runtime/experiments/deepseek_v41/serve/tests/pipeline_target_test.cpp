@@ -1,5 +1,6 @@
 #include "pipeline_target.hpp"
 #include "sha256.hpp"
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -62,8 +63,12 @@ int main(int argc,char** argv) {
     struct Cleanup { fs::path p; ~Cleanup(){fs::remove_all(p);} } cleanup{dir};
     const auto child=::fork(); check(child>=0,"fixture fork failed");
     if (child==0) {
-      ::setenv("PYTHONPATH",MIRAGE_PIPELINE_TEST_ROOT "/src:" MIRAGE_PIPELINE_TEST_ROOT,1);
-      ::execl("/usr/bin/python3","/usr/bin/python3",MIRAGE_PIPELINE_TEST_ROOT "/tests/test_deepseek_v41_pipeline_profile.py","--write-cpp-profiles",dir.c_str(),nullptr);
+      std::string import_path=MIRAGE_PIPELINE_TEST_ROOT "/src:" MIRAGE_PIPELINE_TEST_ROOT;
+      if (const auto* inherited=std::getenv("PYTHONPATH"); inherited && *inherited) {
+        import_path+=':'; import_path+=inherited;
+      }
+      if (::setenv("PYTHONPATH",import_path.c_str(),1)!=0) ::_exit(126);
+      ::execl(MIRAGE_PIPELINE_TEST_PYTHON,MIRAGE_PIPELINE_TEST_PYTHON,MIRAGE_PIPELINE_TEST_ROOT "/tests/test_deepseek_v41_pipeline_profile.py","--write-cpp-profiles",dir.c_str(),nullptr);
       ::_exit(127);
     }
     int status=0; check(::waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0,"metadata-only fixture generation failed");

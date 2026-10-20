@@ -122,11 +122,13 @@ set_tests_properties(mirage_deepseek_v41_target_manifest_test PROPERTIES TIMEOUT
 target_compile_definitions(mirage_cursor_backend_harness PRIVATE MIRAGE_CURSOR_TARGET_FIXTURE=1)
 target_link_libraries(mirage_cursor_backend_harness PRIVATE mirage_deepseek_v41_target_manifest)
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_executable(mirage_deepseek_v41_pipeline_target_test tests/pipeline_target_test.cpp)
 target_link_libraries(mirage_deepseek_v41_pipeline_target_test PRIVATE mirage_deepseek_v41_target_manifest)
 target_compile_options(mirage_deepseek_v41_pipeline_target_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_deepseek_v41_pipeline_target_test COMMAND mirage_deepseek_v41_pipeline_target_test)
 set_tests_properties(mirage_deepseek_v41_pipeline_target_test PROPERTIES TIMEOUT 180)
 target_compile_definitions(mirage_deepseek_v41_pipeline_target_test PRIVATE
-  MIRAGE_PIPELINE_TEST_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../../../..")
+  MIRAGE_PIPELINE_TEST_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../../../.."
+  MIRAGE_PIPELINE_TEST_PYTHON="${Python3_EXECUTABLE}")
 target_include_directories(mirage_deepseek_v41_pipeline_target_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
