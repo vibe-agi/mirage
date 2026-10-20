@@ -68,6 +68,7 @@ Derivation consumes an already validated full TP2 plan of the same logical TP ra
 
 - Stage 0 retains embedding, Engram hash, layers 0–19 and their operand/state closure. It has one token input and no final norm/head/greedy nodes.
 - Stage 1 retains layers 20–39 and final norm/head/greedy. Its inputs are the existing `activation.layer.19.output` and `activation.layer.19.ffn_pre` IDs, now caller-initialized input storage.
+- Generic input ordinals follow the retained buffer table: stage 1 input 0 is `activation.layer.19.ffn_pre` and input 1 is `activation.layer.19.output`. This differs from stage 0's explicit output order below; the boundary wire format does not redefine input ordinals.
 - Stage 0 exposes those same two buffers as output storage. Their descriptors are BF16 `[1,4,5120]` and FP32 `[1,4]`.
 - Remove only the known cross-boundary dependency from stage 1's first retained node. Reject any other missing producer, cross-stage mutable-state dependency or resident operand.
 - Retain global layer IDs. Prune unreferenced buffers/views; recompute dependency ordinals and exact liveness with a shared pure helper. Keep each retained node's kernel, operands, arithmetic and workspace contract.
