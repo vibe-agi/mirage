@@ -86,11 +86,13 @@ struct FakeStage final:PipelineStageExecution {
       add("hidden",mr::BufferStorage::output,mirage::ScalarType::bf16,{1,4,5120},40960);
       add("pre",mr::BufferStorage::output,mirage::ScalarType::fp32,{1,4},16);inputs={0};p.output_buffers={1,2};
     }else{
-      add("hidden",mr::BufferStorage::input,mirage::ScalarType::bf16,{1,4,5120},40960);
+      // Match the native derived buffer table, independently checked by the
+      // projected-plan regression in pipeline_target_test: pre precedes hidden.
       add("pre",mr::BufferStorage::input,mirage::ScalarType::fp32,{1,4},16);
+      add("hidden",mr::BufferStorage::input,mirage::ScalarType::bf16,{1,4,5120},40960);
       add("final",mr::BufferStorage::output,mirage::ScalarType::bf16,{1,5120},10240);
       add("logits",mr::BufferStorage::output,mirage::ScalarType::fp32,{1,129280},517120);
-      add("greedy",mr::BufferStorage::output,mirage::ScalarType::int64,{1},8);inputs={0,1};p.output_buffers={2,3,4};
+      add("greedy",mr::BufferStorage::output,mirage::ScalarType::int64,{1},8);inputs={1,0};p.output_buffers={2,3,4};
     }
     p.nodes.push_back({"stage",mr::NodeKind::resident,"stage","pipeline.fake",{},inputs,p.output_buffers,{}, {},0,16});
     const char* kernels[]={"pipeline.fake"};

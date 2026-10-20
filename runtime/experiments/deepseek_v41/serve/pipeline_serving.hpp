@@ -1,6 +1,7 @@
 #pragma once
 #include "pipeline_link.hpp"
 #include "pipeline_stage.hpp"
+#include <sstream>
 #include "prefill_bindings.hpp"
 #include "../../../modules/model_runtime/model_runtime.hpp"
 #include "../../../modules/tp2_serving/resident_protocol.hpp"
@@ -17,21 +18,53 @@ struct PipelineCopies {
   std::function<void(std::span<std::byte>,const void*)> download;
   std::function<void()> synchronize;
 };
+// Generic input ordinals follow buffer-table order. Native layer19.ffn_pre
+// precedes layer19.output; node input order does not define session ordinals.
+// Outputs instead follow the schema2 explicitly ordered named output list.
+inline constexpr std::size_t pipeline_consumer_pre_mix_input=0;
+inline constexpr std::size_t pipeline_consumer_hidden_input=1;
 inline void validate_pipeline_ports(StageSpec spec,const pipeline_model::ModelSession& session) {
   validate_stage_spec(spec);
-  const auto tensor=[](pipeline_model::BufferView b,ScalarType dtype,std::initializer_list<std::int64_t> shape,std::size_t bytes) {
-    if(!b.device || b.dtype!=dtype || b.rank!=shape.size() || b.bytes!=bytes) throw std::runtime_error("pipeline port descriptor differs");
-    std::size_t i=0;for(auto n:shape) if(b.shape[i++]!=n) throw std::runtime_error("pipeline port shape differs");
+  const auto tensor=[spec](std::string_view port,pipeline_model::BufferView b,ScalarType dtype,
+      std::initializer_list<std::int64_t> shape,std::size_t bytes) {
+    bool matches=b.device && b.dtype==dtype && b.rank==shape.size() && b.bytes==bytes;
+    std::size_t i=0;for(auto n:shape) if(b.shape[i++]!=n) matches=false;
+    if(matches) return;
+    const auto type=[](ScalarType t) {
+      switch(t) {
+        case ScalarType::bf16:return std::string("bf16");
+        case ScalarType::fp16:return std::string("fp16");
+        case ScalarType::fp32:return std::string("fp32");
+        case ScalarType::int64:return std::string("int64");
+        default:return "scalar("+std::to_string(static_cast<unsigned>(t))+")";
+      }
+    };
+    std::ostringstream message;
+    message<<"pipeline stage="<<spec.stage<<" tp_rank="<<spec.tp_rank<<' '<<port
+           <<" descriptor differs: expected device=non-null dtype="<<type(dtype)
+           <<" rank="<<shape.size()<<" shape=[";
+    i=0;for(auto n:shape){if(i++)message<<',';message<<n;}
+    message<<"] bytes="<<bytes<<"; observed device="<<(b.device?"non-null":"null")
+           <<" dtype="<<type(b.dtype)<<" rank="<<b.rank<<" shape=[";
+    for(i=0;i<std::min<std::uint32_t>(b.rank,4);++i){if(i)message<<',';message<<b.shape[i];}
+    message<<"] bytes="<<b.bytes;
+    throw std::runtime_error(message.str());
   };
-  if(session.input_count()!=(spec.stage==0?1U:2U) || session.output_count()!=(spec.stage==0?2U:3U))
-    throw std::runtime_error("pipeline port arity differs");
-  if(spec.stage==0) tensor(session.input(0),ScalarType::int64,{1},8);
-  tensor(spec.stage==0?session.output(0):session.input(0),ScalarType::bf16,{1,4,5120},40960);
-  tensor(spec.stage==0?session.output(1):session.input(1),ScalarType::fp32,{1,4},16);
-  if(spec.stage==1) {
-    tensor(session.output(0),ScalarType::bf16,{1,5120},10240);
-    tensor(session.output(1),ScalarType::fp32,{1,129280},517120);
-    tensor(session.output(2),ScalarType::int64,{1},8);
+  const auto expected_inputs=spec.stage==0?1U:2U,expected_outputs=spec.stage==0?2U:3U;
+  if(session.input_count()!=expected_inputs || session.output_count()!=expected_outputs)
+    throw std::runtime_error("pipeline stage="+std::to_string(spec.stage)+" port arity differs: expected inputs="+
+      std::to_string(expected_inputs)+" outputs="+std::to_string(expected_outputs)+"; observed inputs="+
+      std::to_string(session.input_count())+" outputs="+std::to_string(session.output_count()));
+  if(spec.stage==0) {
+    tensor("input[0] token (input.token_id)",session.input(0),ScalarType::int64,{1},8);
+    tensor("output[0] hidden (activation.layer.19.output)",session.output(0),ScalarType::bf16,{1,4,5120},40960);
+    tensor("output[1] pre_mix (activation.layer.19.ffn_pre)",session.output(1),ScalarType::fp32,{1,4},16);
+  } else {
+    tensor("input[0] pre_mix (activation.layer.19.ffn_pre)",session.input(pipeline_consumer_pre_mix_input),ScalarType::fp32,{1,4},16);
+    tensor("input[1] hidden (activation.layer.19.output)",session.input(pipeline_consumer_hidden_input),ScalarType::bf16,{1,4,5120},40960);
+    tensor("output[0] final_hidden (output.final_hidden)",session.output(0),ScalarType::bf16,{1,5120},10240);
+    tensor("output[1] logits (output.logits)",session.output(1),ScalarType::fp32,{1,129280},517120);
+    tensor("output[2] greedy_token (output.greedy_token)",session.output(2),ScalarType::int64,{1},8);
   }
 }
 inline void pipeline_producer_step(pipeline_model::ModelSession& session,std::int64_t token,const PipelineCopies& io,
@@ -44,7 +77,8 @@ inline void pipeline_producer_step(pipeline_model::ModelSession& session,std::in
 inline std::int64_t pipeline_consumer_step(pipeline_model::ModelSession& session,const PipelineCopies& io,
     std::span<const std::byte> hidden,std::span<const std::byte> pre_mix) {
   if(hidden.size()!=40960 || pre_mix.size()!=16) throw std::invalid_argument("consumer boundary differs");
-  io.upload(session.input(0).device,hidden);io.upload(session.input(1).device,pre_mix);io.synchronize();
+  io.upload(session.input(pipeline_consumer_hidden_input).device,hidden);
+  io.upload(session.input(pipeline_consumer_pre_mix_input).device,pre_mix);io.synchronize();
   session.run(1);
   std::int64_t token{};io.download(std::as_writable_bytes(std::span(&token,1)),session.output(2).device);io.synchronize();
   if(token<0 || token>=129280) throw std::runtime_error("consumer greedy output differs");

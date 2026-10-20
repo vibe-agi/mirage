@@ -1,5 +1,7 @@
 #include "pipeline_target.hpp"
 #include "pipeline_session.hpp"
+#include "model_package_plan.hpp"
+#include <cstring>
 #include "sha256.hpp"
 #include <cstdlib>
 #include <filesystem>
@@ -24,6 +26,90 @@ void write(const fs::path& p,const J& v) { std::ofstream(p)<<v.dump(); }
 J write_pin(const fs::path& p,const J& v) {
   const auto bytes=v.dump(); std::ofstream(p)<<bytes;
   return J{{"bytes",bytes.size()},{"sha256",mirage::detail::sha256_hex(bytes)}};
+}
+// Project the actual Python-derived native stage plan, then instantiate only
+// its unmodified public BufferSpecs on a host platform. No Resident/payload
+// allocation or numerical/payload acceptance is conferred by this fixture.
+namespace model=mirage::model_runtime_candidate;
+struct PortPlatform final:model::ExecutionPlatform {
+  model::MemoryRegion allocate(model::MemoryKind kind,std::size_t bytes,std::size_t alignment) override {
+    void* p{};check(posix_memalign(&p,std::max(alignment,sizeof(void*)),bytes)==0,"port allocation failed");
+    return {p,kind==model::MemoryKind::host_mapped?p:nullptr,bytes,alignment,reinterpret_cast<std::uintptr_t>(p)};
+  }
+  void release(model::MemoryRegion r) noexcept override {std::free(r.device);}
+  model::StreamHandle create_stream() override {return 1;}
+  void destroy_stream(model::StreamHandle) noexcept override {}
+  model::EventHandle create_event() override {return 1;}
+  void destroy_event(model::EventHandle) noexcept override {}
+  void zero(void* p,std::size_t n,model::StreamHandle) override {std::memset(p,0,n);}
+  void record(model::EventHandle,model::StreamHandle) override {}
+  model::WaitResult wait(model::EventHandle,const std::atomic_bool&) override {return model::WaitResult::complete;}
+  void quiesce(model::StreamHandle) noexcept override {}
+};
+void projected_ports(const J& profile) {
+  const auto& native=profile.at("derivation_inputs").at("plan");
+  J views=J::array();std::uint64_t size=0,data=0;
+  for(auto v:native.at("resident_operands")) {
+    const auto bytes=v.at("bytes").get<std::uint64_t>();v.erase("bytes");
+    v.update(J{{"offset",size},{"length",bytes},{"alignment",256},{"sha256",std::string(64,'a')},
+      {"sources",J::array()},{"source_set_sha256",std::string(64,'b')}});
+    views.push_back(v);size=(size+bytes+255)/256*256;data+=bytes;
+  }
+  const J resident{{"schema_version",1},{"package_kind","mirage-resident-execution-package"},
+    {"compiler_id","metadata-only-port-fixture"},{"identity",native.at("identity")},
+    {"plan_sha256",std::string(64,'c')},{"build_contract_sha256",std::string(64,'d')},
+    {"pack_relative_path","resident.pack"},{"pack_sha256",std::string(64,'e')},
+    {"alignment",256},{"data_bytes",data},{"padding_bytes",size-data},{"pack_bytes",size},{"views",views}};
+  const auto& domain=native.at("routed_domains").at(0);
+  const std::array<model::ExpertPoolKey,1> pools{{{domain.at("expert_kernel_id"),domain.at("quantization_id")}}};
+  const auto projected=model::project_model_plan(native,resident,pools,1,1048576);
+  model::PlanSpec ports;ports.target_sm=projected.target_sm;ports.max_sessions=1;ports.max_positions=1048576;
+  std::vector<std::size_t> inputs;std::map<std::size_t,std::size_t> ordinal;
+  for(std::size_t i=0;i<projected.buffers.size();++i) {
+    auto b=projected.buffers[i];
+    if(b.storage!=model::BufferStorage::input && b.storage!=model::BufferStorage::output) continue;
+    const auto index=ports.buffers.size();ordinal[i]=index;
+    // The fake graph has one node; only liveness changes, never port geometry,
+    // buffer-table ordering or the projected explicit output ordering.
+    b.live_from=0;b.live_through=b.storage==model::BufferStorage::output?1:0;
+    if(b.storage==model::BufferStorage::input) inputs.push_back(index);
+    ports.buffers.push_back(std::move(b));
+  }
+  for(const auto output:projected.output_buffers) ports.output_buffers.push_back(ordinal.at(output));
+  const auto& row=profile.at("stage_spec");
+  const StageSpec spec{row.at("stage"),row.at("tp_rank"),row.at("layer_begin"),row.at("layer_end")};
+  if(spec.stage==1) check(ports.buffers.at(inputs.at(0)).buffer_id=="activation.layer.19.ffn_pre" &&
+    ports.buffers.at(inputs.at(1)).buffer_id=="activation.layer.19.output","native consumer input table order changed");
+  ports.nodes.push_back({"ports",model::NodeKind::resident,"ports","pipeline.ports.fixture",{},inputs,ports.output_buffers,{}, {},0,16});
+  mirage::KernelRegistry registry;const char* kernels[]={"pipeline.ports.fixture"};
+  registry.register_resident_plugin({mirage::kernel_plugin_abi_v1,"pipeline.ports.fixture",kernels,1,
+    [](const mirage::ResidentNodeDescriptorV1*,const char**){return true;},
+    [](const void*,const mirage::ResidentNodeDescriptorV1* const*,std::size_t,const char**)->void*{return new int;},
+    [](void* p){delete static_cast<int*>(p);},
+    [](void*,const mirage::ResidentLaunchV1*)->std::int32_t{return 0;}});
+  const auto run=[&](model::PlanSpec plan) {
+    auto runtime=model::ModelRuntime::activate({std::move(plan),{}},registry,std::make_shared<PortPlatform>(),{});
+    auto session=runtime->open_session();validate_pipeline_ports(spec,session);
+  };
+  run(ports);
+  if(spec.stage==1) {
+    const auto rejection=[&](model::PlanSpec plan,std::initializer_list<std::string_view> fields) {
+      std::string message;
+      try {run(std::move(plan));} catch(const std::exception& e) {message=e.what();}
+      for(auto field:fields) check(message.find(field)!=std::string::npos,"port diagnostic omits observed/expected geometry");
+    };
+    auto wrong=ports;std::swap(wrong.buffers[inputs[0]],wrong.buffers[inputs[1]]);
+    rejection(std::move(wrong),{"stage=1","input[0] pre_mix (activation.layer.19.ffn_pre)",
+      "expected device=non-null dtype=fp32 rank=2 shape=[1,4] bytes=16",
+      "observed device=non-null dtype=bf16 rank=3 shape=[1,4,5120] bytes=40960"});
+    wrong=ports;wrong.buffers[inputs[1]].dtype=mirage::ScalarType::fp16;
+    rejection(std::move(wrong),{"input[1] hidden (activation.layer.19.output)","expected device=non-null dtype=bf16","observed device=non-null dtype=fp16"});
+    wrong=ports;auto& pre=wrong.buffers[inputs[0]];
+    pre.rank=3;pre.shape={1,2,2,0};pre.element_strides={4,2,1,0};
+    rejection(std::move(wrong),{"input[0] pre_mix","rank=2 shape=[1,4] bytes=16","rank=3 shape=[1,2,2] bytes=16"});
+    wrong=ports;wrong.buffers[inputs[0]].bytes=32;
+    rejection(std::move(wrong),{"input[0] pre_mix","bytes=16; observed","bytes=32"});
+  }
 }
 J target_fixture(const J& profile) {
   J t{{"schema_version",1},{"kind","mirage.v41.pipeline-target"},
@@ -90,7 +176,10 @@ int main(int argc,char** argv) {
       ::_exit(127);
     }
     int status=0; check(::waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0,"metadata-only fixture generation failed");
-    for (unsigned r=0;r<4;++r) validate_pipeline_profile(load(dir/("profile-"+std::to_string(r)+".json")));
+    for (unsigned r=0;r<4;++r) {
+      auto profile=load(dir/("profile-"+std::to_string(r)+".json"));
+      validate_pipeline_profile(profile);projected_ports(profile);
+    }
     auto p=load(dir/"minimum.json"); validate_pipeline_profile(p); check(p.at("slot_count")==192,"minimum cache differs");
     p["mem_total_bytes"]=p.at("mem_total_bytes").get<std::uint64_t>()-1; resign(p); rejects([&]{validate_pipeline_profile(p);});
     p=load(dir/"full.json"); validate_pipeline_profile(p); check(p.at("slot_count")==3840 && p.at("full_expert_residency")==true,"full cache missing stream ring");
