@@ -134,6 +134,16 @@ class ModelPort {
   virtual ~ModelPort() = default;
   virtual void engram_prefetch(std::uint64_t position, std::span<const std::int64_t> tokens) = 0;
   virtual void begin_chunk(RowInterval rows) = 0;
+  // Consumer preparation only: establish chunk coordinates without embedding
+  // or clearing imported rows afterward. Read/write rows must lie within that
+  // chunk (absolute positions); hidden is exactly rows*40960 BF16 bytes and
+  // pre_mix is exactly rows*16 FP32 bytes, unchanged native representation.
+  // Copies must finish before returning.
+  virtual void begin_boundary_chunk(RowInterval rows) = 0;
+  virtual void read_boundary_rows(RowInterval rows, std::span<std::byte> hidden,
+                                  std::span<std::byte> pre_mix) = 0;
+  virtual void write_boundary_rows(RowInterval rows, std::span<const std::byte> hidden,
+                                   std::span<const std::byte> pre_mix) = 0;
   virtual void embed(RowInterval rows, std::span<const std::int64_t> tokens, CollectivePort& collective) = 0;
   virtual void engram(std::uint32_t layer, RowInterval rows, CollectivePort& collective) = 0;
   virtual void attention(std::uint32_t layer, const AttentionSpan& span, CollectivePort& collective) = 0;
@@ -437,6 +447,16 @@ class PrefillDriver final {
   // Plan and execute one request on this rank; both ranks call it with equal
   // arguments (the replica sends them over the control link).
   PrefillResult run(const PrefillRequest& request, std::span<const std::int64_t> tokens);
+  // Token-free consumer entry; positions/checkpoints are admitted by the caller.
+  PrefillResult run_consumer(std::uint64_t position, std::uint64_t rows,
+                            std::span<const CheckpointTarget> checkpoints);
+  // Synchronous borrowed callbacks. Import runs after begin_boundary_chunk;
+  // export runs after the last FFN and device sync. Each must complete all
+  // copies before returning; borrowed rows/port may not escape the call.
+  // The bridge owns bounded staging and uses read/write_boundary_rows.
+  using BoundaryTransfer = std::function<void(RowInterval, ModelPort&)>;
+  void set_boundary_import(BoundaryTransfer transfer) { boundary_import_ = std::move(transfer); }
+  void set_boundary_export(BoundaryTransfer transfer) { boundary_export_ = std::move(transfer); }
   // Execute a plan built by plan_prefill for `tokens` (its caps must fit this
   // driver's configuration).
   PrefillResult execute(const PrefillPlan& plan, std::span<const std::int64_t> tokens);
@@ -508,6 +528,7 @@ class PrefillDriver final {
   std::uint32_t first_owned_{}, owned_{};
   std::vector<std::uint32_t> owned_ids_, counts_, touched_, pending_;
   std::vector<std::uint32_t> live_layers_;  // prefetched or acquired, not yet released
+  BoundaryTransfer boundary_import_, boundary_export_;
   RouteObserver route_observer_;
   bool validate_{};
   PrefillTrace* trace_{};

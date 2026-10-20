@@ -16,6 +16,20 @@ void require(bool ok, const char* what) {
 
 void check_config(const PrefillConfig& config) {
   require(config.layers >= 1 && config.first_decoder_layer <= config.layers, "layer counts differ");
+  require(config.layer_begin < config.execution_layer_end() && config.execution_layer_end() <= config.layers,
+          "execution layer range differs");
+  switch (config.boundary_role) {
+    case BoundaryRole::full_model:
+      require(config.layer_begin == 0 && config.execution_layer_end() == config.layers, "full-model range differs");
+      break;
+    case BoundaryRole::producer:
+      require(config.layers == 40 && config.first_decoder_layer == 20 && config.world == 2 && config.layer_begin == 0 && config.execution_layer_end() == 20,
+              "producer range differs"); break;
+    case BoundaryRole::consumer:
+      require(config.layers == 40 && config.first_decoder_layer == 20 && config.world == 2 && config.layer_begin == 20 && config.execution_layer_end() == 40,
+              "consumer range differs"); break;
+    default: require(false, "boundary role differs");
+  }
   require(config.window >= 1, "window must be >= 1");
   require(config.super_chunk_rows >= 1 && config.sub_chunk_rows >= 1, "chunk sizes must be >= 1");
   require(config.world >= 1 && config.experts >= config.world && config.experts % config.world == 0,
@@ -29,7 +43,8 @@ void check_config(const PrefillConfig& config) {
 }
 
 bool is_engram_layer(const PrefillConfig& config, std::uint32_t layer) {
-  return std::find(config.engram_layers.begin(), config.engram_layers.end(), layer) !=
+  return config.boundary_role != BoundaryRole::consumer &&
+         std::find(config.engram_layers.begin(), config.engram_layers.end(), layer) !=
          config.engram_layers.end();
 }
 
@@ -78,8 +93,9 @@ class Builder final {
     // Request start, in NVMe order: layer 0's cold Experts, then the Engram rows
     // of every token (V9 issues table 0 before table 1), then layer 1's Experts
     // (announced while layer 0 computes).
-    prefetch_if_needed(0, 0);
-    push({StepKind::engram_prefetch, 0, 0, begin, begin, begin, plan_.position + plan_.tokens});
+    prefetch_if_needed(0, config_.layer_begin);
+    if (config_.boundary_role != BoundaryRole::consumer)
+      push({StepKind::engram_prefetch, 0, 0, begin, begin, begin, plan_.position + plan_.tokens});
     for (std::uint64_t chunk = 0; chunk < chunks_; ++chunk) emit_chunk(chunk);
     if (plan_.decode_last) push({StepKind::decode, 0, 0, end, end, end, end + 1});
   }
@@ -139,16 +155,19 @@ class Builder final {
     ++plan_.stats.super_chunks;
     plan_.stats.max_chunk_rows = std::max(plan_.stats.max_chunk_rows, rows.size());
     push({StepKind::chunk, 0, 0, rows.begin, rows.begin, rows.begin, rows.end});
-    push({StepKind::embed, 0, 0, rows.begin, rows.begin, rows.begin, rows.end});
-    for (std::uint32_t layer = 0; layer < config_.layers; ++layer) {
+    push({config_.boundary_role == BoundaryRole::consumer ? StepKind::boundary_import : StepKind::embed,
+          0, 0, rows.begin, rows.begin, rows.begin, rows.end});
+    for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer) {
       // While this layer computes, the next pass (possibly the next chunk's
       // layer 0) streams its owned Experts in.
-      if (layer + 1 < config_.layers)
+      if (layer + 1 < config_.execution_layer_end())
         prefetch_if_needed(chunk, layer + 1);
       else
-        prefetch_if_needed(chunk + 1, 0);
+        prefetch_if_needed(chunk + 1, config_.layer_begin);
       emit_layer(rows, layer);
     }
+    if (config_.boundary_role == BoundaryRole::producer)
+      push({StepKind::boundary_export, 0, 0, rows.begin, rows.begin, rows.begin, rows.end});
   }
 
   void emit_layer(RowInterval rows, std::uint32_t layer) {
@@ -165,9 +184,9 @@ class Builder final {
       }
       const auto* checkpoint = checkpoint_at(s1);
       if (checkpoint == nullptr) return;
-      if (layer == 0) push({StepKind::open, checkpoint->kind, 0, s1, s1, s1, s1});
+      if (layer == config_.layer_begin) push({StepKind::open, checkpoint->kind, 0, s1, s1, s1, s1});
       push({StepKind::capture, 0, static_cast<std::uint16_t>(layer), s1, s1, s1, s1});
-      if (layer + 1 == config_.layers) {
+      if (layer + 1 == config_.execution_layer_end()) {
         push({StepKind::close, 0, 0, s1, s1, s1, s1});
         ++plan_.stats.checkpoints;
       }
@@ -291,6 +310,8 @@ std::size_t PrefillPlan::bytes() const noexcept {
 
 void plan_prefill(const PrefillConfig& config, const PrefillRequest& request, PrefillPlan& plan) {
   check_config(config);
+  require(config.boundary_role == BoundaryRole::full_model || !request.decode_last,
+          "pipeline prefill cannot scalar-decode the last token");
   require(request.tokens >= 1, "a request has at least one token");
   require(request.position <= config.max_positions && request.tokens <= config.max_positions - request.position,
           "request exceeds the session capacity");
@@ -331,7 +352,8 @@ std::size_t max_plan_steps(const PrefillConfig& config, std::uint64_t max_tokens
                                                    rows_per_span - 1) / rows_per_span + 1) +
                                         checkpoints + 1);
   const std::uint64_t engram_spans = config.engram_layers.size() * (spans / std::max<std::uint64_t>(layers, 1) + 1);
-  const std::uint64_t per_chunk = 2 + 2 * layers;  // chunk, embed; per layer a prefetch and an FFN
+  const std::uint64_t per_chunk = 2 + 2 * layers +
+      (config.boundary_role == BoundaryRole::producer ? 1 : 0);  // chunk, embed/import, optional export
   return static_cast<std::size_t>(3 + chunks * per_chunk + spans + engram_spans + checkpoints * (layers + 2));
 }
 
@@ -361,6 +383,8 @@ std::string validate(const PrefillPlan& plan) {
   } catch (const std::exception& failure) {
     return failure.what();
   }
+  if (config.boundary_role != BoundaryRole::full_model && plan.decode_last)
+    return "pipeline prefill cannot scalar-decode the last token";
   const auto P = plan.position, E = plan.end;
   const std::uint32_t L = config.layers;
   if (plan.tokens == 0 || E != P + plan.tokens - (plan.decode_last ? 1 : 0)) return "P, N and E differ";
@@ -409,14 +433,16 @@ std::string validate(const PrefillPlan& plan) {
   std::vector<std::uint64_t> open;
   PlanStats stats{};
   while (index < last && steps[index].kind == StepKind::expert_prefetch) {
-    if (steps[index].layer != 0) fail("the request-start prefetch must be layer 0's");
-    announced.push_back({0, 0});
+    if (steps[index].layer != config.layer_begin) fail("the request-start prefetch must name the first selected layer");
+    announced.push_back({0, config.layer_begin});
     ++index;
   }
-  if (index >= last || steps[index].kind != StepKind::engram_prefetch || steps[index].begin != P ||
-      steps[index].end != P + plan.tokens)
-    return "the plan must request every token's Engram rows at request start";
-  ++index;
+  if (config.boundary_role != BoundaryRole::consumer) {
+    if (index >= last || steps[index].kind != StepKind::engram_prefetch || steps[index].begin != P ||
+        steps[index].end != P + plan.tokens)
+      return "the plan must request every token's Engram rows at request start";
+    ++index;
+  }
   while (index < last && error.empty()) {
     const auto& head = steps[index];
     if (head.kind != StepKind::chunk) {
@@ -431,18 +457,20 @@ std::string validate(const PrefillPlan& plan) {
     ++stats.super_chunks;
     stats.max_chunk_rows = std::max(stats.max_chunk_rows, rows.size());
     ++index;
-    if (index >= last || steps[index].kind != StepKind::embed || steps[index].begin != rows.begin ||
+    const auto chunk_input = config.boundary_role == BoundaryRole::consumer ?
+        StepKind::boundary_import : StepKind::embed;
+    if (index >= last || steps[index].kind != chunk_input || steps[index].begin != rows.begin ||
         steps[index].end != rows.end)
-      fail("the embedding must follow the super-chunk");
+      fail("the chunk input must follow the super-chunk");
     ++index;
-    for (std::uint32_t layer = 0; layer < L && error.empty(); ++layer) {
+    for (std::uint32_t layer = config.layer_begin; layer < config.execution_layer_end() && error.empty(); ++layer) {
       // At most one announcement per layer, naming the next pass. Layers
       // without work emit no steps, so an announcement naming a later pass
       // belongs to a later layer of this chunk (a misplaced one is left over
       // and fails as an unexpected step).
-      const auto next_layer = layer + 1 < L ? layer + 1 : 0;
+      const auto next_layer = layer + 1 < config.execution_layer_end() ? layer + 1 : config.layer_begin;
       if (index < last && steps[index].kind == StepKind::expert_prefetch && steps[index].layer == next_layer) {
-        announced.push_back({layer + 1 < L ? chunk : chunk + 1, next_layer});
+        announced.push_back({layer + 1 < config.execution_layer_end() ? chunk : chunk + 1, next_layer});
         ++index;
       }
       const bool engram_layer = is_engram_layer(config, layer);
@@ -482,7 +510,7 @@ std::string validate(const PrefillPlan& plan) {
           ++index;
         } else if (step.kind == StepKind::open) {
           const auto* checkpoint = checkpoint_at(step.begin);
-          if (layer != 0 || checkpoint == nullptr || checkpoint->kind != step.aux || step.begin != previous_end ||
+          if (layer != config.layer_begin || checkpoint == nullptr || checkpoint->kind != step.aux || step.begin != previous_end ||
               steps[index - 1].kind != StepKind::attention ||
               std::find(open.begin(), open.end(), step.begin) != open.end())
             fail("checkpoint open differs at " + std::to_string(step.begin));
@@ -499,7 +527,7 @@ std::string validate(const PrefillPlan& plan) {
             fail("capture differs at layer " + std::to_string(layer) + " position " + std::to_string(step.begin));
           ++index;
         } else if (step.kind == StepKind::close) {
-          if (layer + 1 != L || steps[index - 1].kind != StepKind::capture || steps[index - 1].begin != step.begin ||
+          if (layer + 1 != config.execution_layer_end() || steps[index - 1].kind != StepKind::capture || steps[index - 1].begin != step.begin ||
               std::find(open.begin(), open.end(), step.begin) == open.end())
             fail("checkpoint close differs");
           std::erase(open, step.begin);
@@ -569,6 +597,12 @@ std::string validate(const PrefillPlan& plan) {
           fail("checkpoint " + std::to_string(checkpoint.position) + " not captured at layer " +
                std::to_string(layer));
       }
+    }
+    if (config.boundary_role == BoundaryRole::producer) {
+      if (index >= last || steps[index].kind != StepKind::boundary_export ||
+          steps[index].begin != rows.begin || steps[index].end != rows.end)
+        fail("boundary export must follow the stage's last FFN");
+      else ++index;
     }
     ++chunk;
   }

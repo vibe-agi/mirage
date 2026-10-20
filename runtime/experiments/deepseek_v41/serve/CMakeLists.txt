@@ -150,3 +150,8 @@ foreach(kind IN ITEMS protocol link)
   add_test(NAME mirage_deepseek_v41_pipeline_${kind}_test COMMAND mirage_deepseek_v41_pipeline_${kind}_test)
   set_tests_properties(mirage_deepseek_v41_pipeline_${kind}_test PROPERTIES TIMEOUT 30)
 endforeach()
+
+add_executable(mirage_deepseek_v41_pipeline_prefill_test tests/pipeline_prefill_test.cpp)
+target_link_libraries(mirage_deepseek_v41_pipeline_prefill_test PRIVATE mirage_deepseek_v41_prefill_driver)
+target_compile_options(mirage_deepseek_v41_pipeline_prefill_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_pipeline_prefill_test COMMAND mirage_deepseek_v41_pipeline_prefill_test)

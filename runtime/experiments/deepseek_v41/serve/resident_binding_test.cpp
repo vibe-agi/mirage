@@ -67,8 +67,14 @@ struct HostPlatform final : mr::ExecutionPlatform {
   void quiesce(mr::StreamHandle) noexcept override { ++operations; }
 };
 void native_port() {
+  for(const int stage : {-1,0,1}) {
   for(std::size_t count : {1U,2U,3U,4U,5U,6U,7U,8U}) {
+    if(stage>=0 && count!=4) continue;
     Layout shape;
+    if(stage>=0) std::erase_if(shape.views,[&](const auto& v) {
+      const auto name=mirage::experiments::deepseek_v41_state::parse_state_name(v.id);
+      return name.layer<0 ? stage!=0 : name.layer<20*stage || name.layer>=20*(stage+1);
+    });
     mr::PlanSpec plan; plan.target_sm="sm_test"; plan.max_sessions=1; plan.max_positions=4096;
     std::vector<std::size_t> mutable_ids;
     std::vector<std::string> scratch;
@@ -105,7 +111,16 @@ void native_port() {
     auto session=runtime->open_session();
     serve::ResidentSessionPort port(session);
     std::vector<serve::PrefillStateBinding> records;
-    for(std::size_t slot=0;slot<count;++slot) records.push_back(serve::make_prefill_state_binding(port.states(slot),4096));
+    for(std::size_t slot=0;slot<count;++slot) {
+      const auto views=port.states(slot);
+      records.push_back(stage<0 ? serve::make_prefill_state_binding(views,4096) :
+          serve::make_prefill_state_binding(views,4096,serve::StageSpec{
+              static_cast<std::uint32_t>(stage),0,static_cast<std::uint32_t>(20*stage),
+              static_cast<std::uint32_t>(20*(stage+1))}));
+    }
+    const auto first_state=[&](const serve::PrefillStateBinding& b) {
+      return b.token_cache ? b.token_cache : static_cast<std::int64_t*>(b.layers[20].window);
+    };
     serve::PrefillStateBinding published=records[0];
     bool external_busy=false,external_failed=false;
     port.set_binder([&](std::size_t slot,std::uint64_t generation) {
@@ -132,9 +147,9 @@ void native_port() {
       states.select(slot);
       check(heap_calls==heap_before && state_operations==state_before);
       check(session.output(0).device==output_pointer && *static_cast<std::int32_t*>(scratch_pointer)==123);
-      check(platform->operations==before && port.active()==slot && published.token_cache==records[slot].token_cache);
+      check(platform->operations==before && port.active()==slot && first_state(published)==first_state(records[slot]));
       check(port.states(slot).back().device==scratch_pointer);
-      session.run(1); check(port.snapshot(slot).position==1 && published.token_cache[0]==1);
+      session.run(1); check(port.snapshot(slot).position==1 && first_state(published)[0]==1);
     }
     if(count>=3) {
       const auto incoming=states.active();
@@ -147,7 +162,7 @@ void native_port() {
       serve::finalize_joint_positions(external_busy,external_failed,true,states,session,rows);
       check(!external_busy&&!external_failed&&states.active()==incoming);
       check(port.snapshot(0).position==2&&port.snapshot(1).position==2);
-      for(std::size_t slot=2;slot<count;++slot) check(port.snapshot(slot).position==1&&records[slot].token_cache[0]==1);
+      for(std::size_t slot=2;slot<count;++slot) check(port.snapshot(slot).position==1&&first_state(records[slot])[0]==1);
       check(platform_before==platform->operations&&state_before==state_operations);
       // Exception diagnostics may allocate, successful finalization itself may not.
       const auto final_heap=heap_calls;
@@ -168,6 +183,7 @@ void native_port() {
     session.bind_state(session.conversation_state(0).handle);
     check(port.active()==0);
     rejects([&]{states.select(count>1?1:count);});
+  }
   }
 }
 void canonical_environment_counts() {

@@ -284,6 +284,15 @@ class Views final {
 // ---- the ModelPort of one rank -------------------------------------------------
 class V41Model final : public JointModelPort {
  public:
+  void begin_boundary_chunk(RowInterval) override {
+    throw std::runtime_error("full-model boundary chunks unsupported");
+  }
+  void read_boundary_rows(RowInterval, std::span<std::byte>, std::span<std::byte>) override {
+    throw std::runtime_error("full-model boundary export unsupported");
+  }
+  void write_boundary_rows(RowInterval, std::span<const std::byte>, std::span<const std::byte>) override {
+    throw std::runtime_error("full-model boundary import unsupported");
+  }
   V41Model(const PrefillGateInputs& inputs, model::ModelSession& session, const PrefillConfig& config,
            const WorkspaceModel& workspace_model, CUstream stream)
       : session_(session),

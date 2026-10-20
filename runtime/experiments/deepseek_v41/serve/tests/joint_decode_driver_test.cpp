@@ -28,6 +28,16 @@ struct Collective final:sv::CollectivePort {
   void abort() noexcept override {aborted=true;++aborts;if(events)events->push_back("abort");}
 };
 struct Model final:sv::JointModelPort {
+ public:
+  void begin_boundary_chunk(sv::RowInterval) override {
+    throw std::runtime_error("boundary chunks unsupported");
+  }
+  void read_boundary_rows(sv::RowInterval, std::span<std::byte>, std::span<std::byte>) override {
+    throw std::runtime_error("boundary export unsupported");
+  }
+  void write_boundary_rows(sv::RowInterval, std::span<const std::byte>, std::span<const std::byte>) override {
+    throw std::runtime_error("boundary import unsupported");
+  }
   std::vector<std::string> events;
   std::array<std::array<int,2>,8> staged{};
   std::array<int,2> mutable_sequence{};
@@ -320,6 +330,16 @@ void canonical_sampling_and_native_flag() {
 // the same union of both halves.
 void colsplit_both_ranks_acquire_the_whole_union() {
   struct SplitModel final:sv::JointModelPort {
+ public:
+  void begin_boundary_chunk(sv::RowInterval) override {
+    throw std::runtime_error("boundary chunks unsupported");
+  }
+  void read_boundary_rows(sv::RowInterval, std::span<std::byte>, std::span<std::byte>) override {
+    throw std::runtime_error("boundary export unsupported");
+  }
+  void write_boundary_rows(sv::RowInterval, std::span<const std::byte>, std::span<const std::byte>) override {
+    throw std::runtime_error("boundary import unsupported");
+  }
     std::size_t width{}; std::vector<std::size_t> count_sizes; std::vector<std::vector<std::uint32_t>> submitted;
     std::array<float,16> logits{};
     static std::int32_t route(std::size_t row,int k) {

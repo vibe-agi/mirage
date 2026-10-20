@@ -1,6 +1,7 @@
 // Validated at startup; publication changes only this fixed pointer record.
 #pragma once
 #include "v41_session_state.hpp"
+#include "pipeline_stage.hpp"
 #include <array>
 #include <climits>
 
@@ -18,9 +19,13 @@ struct PrefillStateBinding final {
   std::int64_t* token_cache{};
   std::uint64_t max_positions{};
 };
-inline PrefillStateBinding make_prefill_state_binding(
-    std::span<const deepseek_v4_state::StateView> views, std::uint64_t max_positions) {
+// Inventory validation is shared by full-model and admitted subset entry points.
+inline PrefillStateBinding make_prefill_state_binding_range(
+    std::span<const deepseek_v4_state::StateView> views, std::uint64_t max_positions,
+    int layer_begin, int layer_end) {
   using deepseek_v4_state::ensure;
+  ensure((layer_begin==0 && (layer_end==20 || layer_end==40)) ||
+         (layer_begin==20 && layer_end==40),"V4.1 prefill stage range invalid");
   ensure(max_positions>=2 && max_positions<=INT_MAX && max_positions%2==0,
          "V4.1 prefill capacity invalid");
   // Validate every view, including scratch, before publishing any address.
@@ -46,10 +51,12 @@ inline PrefillStateBinding make_prefill_state_binding(
   };
   PrefillStateBinding result{};
   result.max_positions=max_positions;
-  result.token_cache=static_cast<std::int64_t*>(get("state.engram.token_cache",max_positions,8));
-  ensure(reinterpret_cast<std::uintptr_t>(result.token_cache)%alignof(std::int64_t)==0,
-         "V4.1 token cache alignment invalid");
-  for(int l=0;l<40;++l) {
+  if(layer_begin==0) {
+    result.token_cache=static_cast<std::int64_t*>(get("state.engram.token_cache",max_positions,8));
+    ensure(reinterpret_cast<std::uintptr_t>(result.token_cache)%alignof(std::int64_t)==0,
+           "V4.1 token cache alignment invalid");
+  }
+  for(int l=layer_begin;l<layer_end;++l) {
     auto& a=result.layers[l];
     const auto prefix="state.layer."+std::to_string(l)+".";
     a.window=get(prefix+"window_kv",128,1024);
@@ -68,6 +75,7 @@ inline PrefillStateBinding make_prefill_state_binding(
   }
   std::size_t scratch_rows=0;
   for(int l : {2,8,14,20,24,28,32,36}) {
+    if(l<layer_begin || l>=layer_end) continue;
     const auto id="state.layer."+std::to_string(l)+".index_topk";
     bool found=false;
     for(const auto& v:views) if(v.id==id) {
@@ -78,8 +86,9 @@ inline PrefillStateBinding make_prefill_state_binding(
     }
     ensure(found,"V4.1 top-k scratch missing");
   }
-  bool candidates=false;
+  bool candidates=layer_end<=20;
   for(const auto& v:views) if(v.id=="state.layer.20.candidates") {
+    ensure(layer_end>20,"V4.1 foreign candidates scratch");
     ensure(v.rows==scratch_rows && v.bytes/v.rows==2049*4 &&
            reinterpret_cast<std::uintptr_t>(v.device)%alignof(std::int32_t)==0,
            "V4.1 candidates scratch shape differs");
@@ -87,7 +96,19 @@ inline PrefillStateBinding make_prefill_state_binding(
   }
   ensure(candidates,"V4.1 candidates scratch missing");
   // No extra persistent buffers or misplaced tails/sources are accepted.
-  ensure(views.size()==64,"V4.1 prefill state inventory differs");
+  // All required IDs above are unique. Their exact count excludes every
+  // foreign layer/source/tail/scratch and the consumer's absent token cache.
+  const std::size_t expected=layer_begin==0 ? (layer_end==40 ? 64 : 36) : 28;
+  ensure(views.size()==expected,"V4.1 prefill state inventory differs");
   return result;
+}
+inline PrefillStateBinding make_prefill_state_binding(
+    std::span<const deepseek_v4_state::StateView> views, std::uint64_t max_positions) {
+  return make_prefill_state_binding_range(views,max_positions,0,40);
+}
+inline PrefillStateBinding make_prefill_state_binding(
+    std::span<const deepseek_v4_state::StateView> views, std::uint64_t max_positions, StageSpec stage) {
+  validate_stage_spec(stage);
+  return make_prefill_state_binding_range(views,max_positions,stage.layer_begin,stage.layer_end);
 }
 } // namespace mirage::experiments::deepseek_v41::serve

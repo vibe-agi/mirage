@@ -88,20 +88,36 @@ PrefillDriver::PrefillDriver(PrefillConfig config, ModelPort& model, ExpertStore
 }
 
 PrefillResult PrefillDriver::run(const PrefillRequest& request, std::span<const std::int64_t> tokens) {
+  check(config_.boundary_role != BoundaryRole::consumer, "consumer requires token-free execution");
   check(!span_verify_, "a verify span was not rolled back (rollback_span is mandatory)");
   plan_prefill(config_, request, plan_);
   return execute(plan_, tokens);
 }
 
+PrefillResult PrefillDriver::run_consumer(std::uint64_t position, std::uint64_t rows,
+                                          std::span<const CheckpointTarget> checkpoints) {
+  check(config_.boundary_role == BoundaryRole::consumer, "token-free execution requires consumer role");
+  check(!span_verify_, "a verify span was not rolled back");
+  plan_prefill(config_, {position, rows, false, checkpoints}, plan_);
+  return execute(plan_, {});
+}
+
 PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const std::int64_t> tokens) {
   check(binding_ready(), "prefill transaction is incomplete or failed");
   const auto& shape = plan.config;
-  check(shape.layers == config_.layers && shape.super_chunk_rows <= config_.super_chunk_rows &&
+  check(shape.layers == config_.layers && shape.layer_begin == config_.layer_begin &&
+            shape.execution_layer_end() == config_.execution_layer_end() &&
+            shape.boundary_role == config_.boundary_role && shape.super_chunk_rows <= config_.super_chunk_rows &&
             shape.sub_chunk_rows <= config_.sub_chunk_rows && shape.experts == config_.experts &&
             shape.world == config_.world && shape.max_positions <= config_.max_positions &&
             shape.max_ffn_intervals <= config_.max_ffn_intervals,
         "the plan exceeds the driver's configuration");
-  check(tokens.size() == plan.tokens, "tokens differ from the plan");
+  const bool consumer = shape.boundary_role == BoundaryRole::consumer;
+  check(consumer ? tokens.empty() && !plan.decode_last : tokens.size() == plan.tokens,
+        "tokens differ from the plan");
+  check(!consumer || bool(boundary_import_), "consumer boundary import callback missing");
+  check(shape.boundary_role != BoundaryRole::producer || bool(boundary_export_),
+        "producer boundary export callback missing");
   check(model_.position() == plan.position, "the session position differs from the plan");
   if (validate_) {
     const auto error = validate(plan);
@@ -133,8 +149,16 @@ PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const st
           if (trace_) book(request_row, TracePhase::other, start);
           break;
         case StepKind::chunk:
-          model_.begin_chunk(step.rows());
+          if (!consumer) model_.begin_chunk(step.rows());
           if (trace_) book(request_row, TracePhase::other, start);
+          break;
+        case StepKind::boundary_import:
+          model_.begin_boundary_chunk(step.rows());
+          boundary_import_(step.rows(), model_);
+          break;
+        case StepKind::boundary_export:
+          model_.synchronize();
+          boundary_export_(step.rows(), model_);
           break;
         case StepKind::embed:
           model_.embed(step.rows(), tokens.subspan(step.begin - plan.position, step.end - step.begin), collective_);
@@ -166,6 +190,8 @@ PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const st
           run_ffn(plan, step, result);
           break;
         case StepKind::decode:
+          check(shape.boundary_role == BoundaryRole::full_model && !tokens.empty(),
+                "pipeline stages cannot scalar-decode");
           model_.set_position(plan.end);
           positioned = true;
           result.logits = model_.decode(tokens.back(), collective_);
@@ -280,7 +306,7 @@ void PrefillDriver::run_arrivals(std::uint32_t layer, PrefillResult& result) {
 // already reads its whole set ahead. (Traced as part of the layer's route.)
 void PrefillDriver::speculate_next(const PrefillPlan& plan, const Step& step, PrefillResult& result) {
   const auto next_layer = static_cast<std::uint32_t>(step.layer) + 1;
-  if (next_layer >= config_.layers) return;
+  if (next_layer >= plan.config.execution_layer_end()) return;
   const Step* next = nullptr;
   for (auto it = plan.steps.begin() + (&step - plan.steps.data()) + 1; it != plan.steps.end(); ++it) {
     if (it->kind == StepKind::chunk) break;  // the next layer's FFN is in this super-chunk or not at all
@@ -304,6 +330,7 @@ void PrefillDriver::speculate_next(const PrefillPlan& plan, const Step& step, Pr
 // ---- small-span mode ---------------------------------------------------------
 
 SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const std::int64_t> tokens) {
+  check(config_.boundary_role == BoundaryRole::full_model, "pipeline stages do not support small-span execution");
   check(binding_ready(), "span transaction is incomplete or failed");
   const std::size_t w = request.rows;
   check(w >= 1 && w <= max_span_rows && tokens.size() == w, "span rows differ");

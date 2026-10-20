@@ -485,6 +485,15 @@ class ToyCheckpoints final : public sv::CheckpointPort {
 
 class ToyModel final : public sv::ModelPort {
  public:
+  void begin_boundary_chunk(sv::RowInterval) override {
+    throw std::runtime_error("boundary chunks unsupported");
+  }
+  void read_boundary_rows(sv::RowInterval, std::span<std::byte>, std::span<std::byte>) override {
+    throw std::runtime_error("boundary export unsupported");
+  }
+  void write_boundary_rows(sv::RowInterval, std::span<const std::byte>, std::span<const std::byte>) override {
+    throw std::runtime_error("boundary import unsupported");
+  }
   ToyModel(const Shape& shape, std::uint32_t rank, std::uint64_t chunk_rows)
       : shape_(shape), rank_(rank), state(make_state(shape)), rows_(chunk_rows), store(shape, rank, pending_),
         checkpoints(shape, state), logits_(shape.vocab) {}
@@ -1992,6 +2001,16 @@ void test_colsplit_ownership() {
     std::copy(ids, ids + 6, out);
   };
   struct Model final : sv::ModelPort {
+ public:
+  void begin_boundary_chunk(sv::RowInterval) override {
+    throw std::runtime_error("boundary chunks unsupported");
+  }
+  void read_boundary_rows(sv::RowInterval, std::span<std::byte>, std::span<std::byte>) override {
+    throw std::runtime_error("boundary export unsupported");
+  }
+  void write_boundary_rows(sv::RowInterval, std::span<const std::byte>, std::span<const std::byte>) override {
+    throw std::runtime_error("boundary import unsupported");
+  }
     void (*router)(std::uint64_t, std::int32_t*){};
     std::uint64_t at{};
     std::vector<std::size_t> count_sizes;

@@ -56,8 +56,17 @@
 
 namespace mirage::experiments::deepseek_v41::serve {
 
+enum class BoundaryRole : std::uint8_t { full_model, producer, consumer };
+
 struct PrefillConfig final {
   std::uint32_t layers{40};
+  std::uint32_t layer_begin{0}, layer_end{40};
+  BoundaryRole boundary_role{BoundaryRole::full_model};
+  // Preserve generic full-model fixtures that set only layers (the original
+  // API). Pipeline roles always use the literal global execution range.
+  [[nodiscard]] std::uint32_t execution_layer_end() const noexcept {
+    return boundary_role == BoundaryRole::full_model && layer_end == 40 ? layers : layer_end;
+  }
   // CED applies to [first_decoder_layer, layers); the first decoder layer is the
   // KV/index source whose projections cover every row.
   std::uint32_t first_decoder_layer{20};
@@ -128,6 +137,8 @@ enum class StepKind : std::uint8_t {
   engram_prefetch,  // [begin, end): Engram rows of every token, incl. the decode token
   expert_prefetch,  // layer: its whole owned Expert set
   chunk,            // a super-chunk [begin, end) starts
+  boundary_import,  // prepare chunk arrays and import [begin, end) before computation
+  boundary_export,  // export [begin, end) after the last stage FFN
   embed,            // [begin, end)
   engram,           // layer (1, 14), [begin, end): right before the span of those rows
   attention,        // layer, span (begin, window, full, end)
