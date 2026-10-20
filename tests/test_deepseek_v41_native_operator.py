@@ -90,6 +90,16 @@ def test_generator_import_is_side_effect_free(monkeypatch):
     assert callable(module.write_native_operator)
 
 
+def test_runtime_source_validation_includes_performance_authority(tmp_path, monkeypatch):
+    from runtime.experiments.deepseek_v41.nvfp4.ops import native_operator as op
+    from runtime.experiments.deepseek_v41.nvfp4 import native_performance
+    config = dict(source_root=str(Path(op.__file__).resolve().parents[5]))
+    op.validate_runtime_source(config)
+    monkeypatch.setattr(native_performance, '__file__', str(tmp_path/'foreign'/'runtime'/'experiments'/
+                        'deepseek_v41'/'nvfp4'/'native_performance.py'))
+    with pytest.raises(deploy.DeployError, match='runtime source differs'): op.validate_runtime_source(config)
+
+
 def test_generator_pins_raw_config_and_keeps_filename_mapping(operator_case):
     from runtime.experiments.deepseek_v41.nvfp4.ops.make_native_operator import write_native_operator
     c = operator_case
@@ -240,6 +250,32 @@ def install_current(c):
     return m,state,current
 
 
+@pytest.mark.parametrize('fault', ['same','performance','rdma-pin','device','hca','library-path'])
+def test_current_generation_requires_exact_runtime_and_transport_policy(operator_case, monkeypatch, fault):
+    from test_deepseek_v41_native_performance import PERFORMANCE, admit_rdma
+    c = operator_case
+    c.draft['performance'] = dict(PERFORMANCE)
+    admit_rdma(c.draft, c.base)
+    c.draft.pop('generation_sha256', None)
+    c.config['recipe'] = pin(c.base/'recipe.json', c.draft)
+    c.config['policy_sha256'] = c.op.policy_sha256(c.draft)
+    m, state, current = install_current(c)
+    assert c.op.current_manifest(c.config, current) == m
+    argv, env, frontend = deploy.runtime_commands(m, m['hosts'][0], state)
+    restored = json.loads(json.dumps(m))
+    assert deploy.runtime_commands(restored, restored['hosts'][0], state) == (argv, env, frontend)
+    if fault == 'same': return
+    if fault == 'performance': m['performance']['lookahead_k'] = 4
+    if fault == 'rdma-pin': m['hosts'][0]['rdma']['files'][0]['host_file']['sha256'] = 'f'*64
+    if fault == 'device': m['hosts'][1]['rdma']['devices'][0]['minor'] += 1
+    if fault == 'hca': m['hosts'][0]['rdma']['hca'] = 'mlx5_1'
+    if fault == 'library-path': m['hosts'][0]['rdma']['files'][0]['host_file']['path'] += '-substitute'
+    m.pop('generation_sha256'); m['generation_sha256'] = deploy.digest(m)
+    guard.put(state/'manifest.json', m)
+    with pytest.raises(deploy.DeployError, match='current generation differs'):
+        c.op.current_manifest(c.config, current)
+
+
 @pytest.mark.parametrize('fault',['none','null','extra','script','config','profile','revision','source','release','alias','policy'])
 def test_native_supervisor_config_admits_closed_pins(operator_case,monkeypatch,fault):
     c=operator_case;s,selected=install_case(c,monkeypatch)
@@ -329,11 +365,20 @@ _REAL_START = supervisor_module.start
 
 
 @pytest.mark.parametrize('failed_recovery',[False,True])
-def test_valid_start_then_supervisor_recovery_preserves_native_identity(rig,operator_case,monkeypatch,capsys,failed_recovery):
+@pytest.mark.parametrize('runtime_policy',['legacy','explicit'])
+def test_valid_start_then_supervisor_recovery_preserves_native_identity(rig,operator_case,monkeypatch,capsys,failed_recovery,runtime_policy):
     import contextlib
     import io
     import os
-    c=operator_case;s,selected=install_case(c,monkeypatch)
+    c=operator_case
+    if runtime_policy == 'explicit':
+        from test_deepseek_v41_native_performance import PERFORMANCE, admit_rdma
+        c.draft['performance'] = dict(PERFORMANCE, prefill_mode='adaptive', quantum=32768,
+                                    duty_percent=100, contended_quantum=8192)
+        admit_rdma(c.draft, c.base); c.draft.pop('generation_sha256', None)
+        c.config['recipe'] = pin(c.base/'recipe.json', c.draft)
+        c.config['policy_sha256'] = c.op.policy_sha256(c.draft)
+    s,selected=install_case(c,monkeypatch)
     monkeypatch.setattr(s,'config',_REAL_CONFIG)
     monkeypatch.setattr(s,'native_gpus_idle',Mock(return_value=True))
     observed=[]
@@ -410,6 +455,14 @@ def test_valid_start_then_supervisor_recovery_preserves_native_identity(rig,oper
         assert m['resident_states']==m['active_limit']==4
         assert all(h['finalization']['additional_host_reserve_bytes']==8*1024**3 for h in m['hosts'])
         assert m['hosts'][0]['source_root']==c.config['source_root']
+        assert c.op.policy_sha256(m) == c.config['policy_sha256']
+        if runtime_policy == 'explicit':
+            assert m['performance'] == c.draft['performance']
+            assert [h['rdma'] for h in m['hosts']] == [h['rdma'] for h in c.draft['hosts']]
+            _, env, frontend = deploy.runtime_commands(m, m['hosts'][0], Path('/owned'))
+            assert env['MIRAGE_V41_RESIDENT_DEVICE_COPY'] == env['MIRAGE_V41_SHARED_SPLIT'] == env['MIRAGE_V41_LOOKAHEAD'] == '1'
+            assert frontend['MIRAGE_CURSOR_QUANTUM'] == '32768'
+            assert frontend['MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM'] == '8192'
     assert s.config()==selected
     assert guard.get(c.config['rollback_config']['path'])=={'operator':'old.py'}
     assert (c.base/'first-model-smoke-current.json').is_file()

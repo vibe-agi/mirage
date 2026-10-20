@@ -10,7 +10,7 @@ import signal
 
 from mirage.adapters import deepseek_v41_composition_profile as profile
 from mirage.adapters.deepseek_v41_composition_profile import NATIVE_1017_PROFILE
-from .. import build, deploy, guard, native_lifecycle
+from .. import build, deploy, guard, native_lifecycle, native_performance
 from ..supervisor import operator_source_root
 
 KIND = 'mirage.v41.native.operator'
@@ -23,14 +23,20 @@ POLICY_DOMAIN = 'mirage.v41.native.operator-policy.v1'
 
 
 def policy_sha256(manifest):
-    """Pin scheduling; native admission separately enforces allocation and reserve."""
-    return build.canonical_digest(manifest['scheduling'], POLICY_DOMAIN)
+    """Retain legacy identity; bind each explicit runtime/transport selection."""
+    if 'performance' not in manifest and not any('rdma' in h for h in manifest['hosts']):
+        return build.canonical_digest(manifest['scheduling'], POLICY_DOMAIN)
+    policy = {'scheduling':manifest['scheduling'], 'hosts':[
+        {'rank':h['rank'],'network_env':h['network_env'], **({'rdma':h['rdma']} if 'rdma' in h else {})}
+        for h in manifest['hosts']]}
+    if 'performance' in manifest: policy['performance'] = manifest['performance']
+    return build.canonical_digest(policy, POLICY_DOMAIN)
 
 
 def runtime_source_roots():
     """All imported deployment authorities must originate in the pinned export."""
     return {Path(__file__).resolve().parents[5],
-            *(Path(module.__file__).resolve().parents[4] for module in (build,deploy,guard,native_lifecycle)),
+            *(Path(module.__file__).resolve().parents[4] for module in (build,deploy,guard,native_lifecycle,native_performance)),
             Path(profile.__file__).resolve().parents[3]}
 
 

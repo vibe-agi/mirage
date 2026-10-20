@@ -67,11 +67,9 @@ def test_native_socket_default_stays_admitted(tmp_path, monkeypatch):
 
 
 def test_native_sealed_rdma_profile_is_admitted_without_diagnostic(tmp_path, monkeypatch):
+    from test_deepseek_v41_native_performance import admit_rdma
     m, _ = native_manifest(tmp_path, monkeypatch)
-    rdma = {'NCCL_IB_DISABLE':'0','NCCL_PROTO':'^LL128','NCCL_RUNTIME_CONNECT':'0','NCCL_MAX_NCHANNELS':'2'}
-    for host in m['hosts']:
-        host['network_env'] = dict(rdma)
-    _reseal(m)
+    admit_rdma(m, tmp_path)
     deploy._shape(m)
     _, env, _ = deploy.runtime_commands(m, m['hosts'][1], Path('/owned'))
     assert env['MIRAGE_V41_EXPERT_BACKEND'] == 'mxfp4'

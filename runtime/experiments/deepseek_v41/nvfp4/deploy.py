@@ -24,7 +24,7 @@ import threading
 import time
 import urllib.request
 
-from . import build, guard, prepare
+from . import build, guard, prepare, native_performance
 from mirage.adapters.deepseek_v41_composition_profile import NATIVE_1017_PROFILE
 
 DOMAIN = 'mirage.v41.nvfp4.generation.v1'
@@ -150,6 +150,8 @@ def _native_generation_policy(manifest):
     from mirage.errors import MirageError
     try:
         validate_native_scheduling(manifest.get('scheduling'))
+        if 'performance' in manifest:
+            native_performance.validate_policy(manifest['performance'])
     except MirageError as exc:
         raise DeployError(str(exc)) from exc
     require(type(manifest.get('resident_states')) is int and manifest['resident_states'] == 4 and
@@ -169,6 +171,14 @@ def _native_generation_policy(manifest):
                  'NCCL_MAX_NCHANNELS','LD_LIBRARY_PATH'}, 'native runtime environment conflict')
         require(_nccl_transport(host['network_env']) in ('socket','rdma'),
                 'native NCCL transport must be the socket default or the sealed rdma profile')
+        rdma = _nccl_transport(host['network_env']) == 'rdma'
+        require(('rdma' in host) == rdma, 'native RDMA requires the physical transport closure')
+        if rdma:
+            try:
+                native_performance.validate_rdma(host['rdma'], reserved_paths=_runtime_mount_paths(host))
+            except MirageError as exc:
+                raise DeployError(str(exc)) from exc
+            require('LD_LIBRARY_PATH' not in host['network_env'], 'native RDMA loader paths must come from the pinned closure')
         if 'acceptance' in host:
             require(host['acceptance'].get('kind') == 'mirage.v41.native.destination-acceptance',
                     'native destination acceptance kind differs')
@@ -184,6 +194,13 @@ def _native_generation_policy(manifest):
     require(_declared_nccl(manifest['hosts'][0]['network_env']) ==
             _declared_nccl(manifest['hosts'][1]['network_env']),
             'native ranks must declare the same NCCL transport')
+
+
+def _runtime_mount_paths(host):
+    paths = [host[k] for k in ('stage','artifact_root','state_root','peer_key_file')]
+    if 'runtime_driver' in host: paths.append(host['runtime_driver']['path'])
+    paths.extend(row['runtime_path'] for row in host.get('runtime_driver_libraries',[]))
+    return paths
 
 
 def _validate_native_job_intervals(jobs):
@@ -685,6 +702,11 @@ def runtime_commands(manifest, host, state):
         'MIRAGE_CURSOR_CANCEL_S':str(int(manifest['bounds']['request_seconds'])+1)}
     if manifest.get('purpose') == 'diagnostic' and 'contended_quantum' in manifest['scheduling']:
         frontend['MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM'] = str(manifest['scheduling']['contended_quantum'])
+    if native and 'performance' in manifest:
+        native_env, frontend_env = native_performance.environment(manifest['performance'])
+        env.update(native_env); frontend.update(frontend_env)
+    if native and 'rdma' in host:
+        env.update(NCCL_IB_HCA=host['rdma']['hca'], NCCL_IB_GID_INDEX=str(host['rdma']['gid_index']))
     return argv,env,frontend
 
 
@@ -692,7 +714,8 @@ def _shape(manifest):
     expected = {'schema_version','kind','generation_id','connection_id','release','hosts','target',
                 'resident_states','active_limit','positions','physical_lanes','scheduling','tp_port',
                 'bounds','request','purpose','qualification','component_evidence','generation_sha256'}
-    require(set(manifest) in (expected, expected | {'session_policy'}) and manifest['schema_version'] == 1 and
+    optional = {'session_policy'} | ({'performance'} if _native_generation(manifest) else set())
+    require(expected <= set(manifest) <= expected | optional and manifest['schema_version'] == 1 and
             manifest['kind'] == (NATIVE_DOMAIN if _native_generation(manifest) else DOMAIN), 'final generation shape differs; draft is not launchable')
     body = dict(manifest); actual = body.pop('generation_sha256')
     require(digest(body) == actual, 'generation immutable digest differs')
@@ -754,6 +777,7 @@ def _shape(manifest):
             'driver','driver_version','container_runtime','container_runtime_version','runtime_driver',
             'runtime_driver_libraries','local_address','peer_address','links','network_env','tokenizer',
             'peer_key_file','server_addr','api_token_file','acceptance','boot_id','guard_program','guard_sha256','seccomp_policy'}
+        if _native_generation(manifest): allowed_host.add('rdma')
         require(set(host) <= allowed_host, 'undeclared host configuration/secret material rejected')
         policy = host['seccomp_policy']; data = _seccomp_bytes()
         require(set(policy) == {'path','bytes','sha256'} and policy['bytes'] == len(data) and
@@ -1416,6 +1440,9 @@ def _frontend_runtime(host, assigned, *, install=False, check=False):
 def _observe_local(payload):
     from mirage.rule_h import read_mem_total
     host,manifest,release = (payload[k] for k in ('host','manifest','release'))
+    if 'rdma' in host:
+        _native_generation_policy(manifest)
+        native_performance.verify_rdma(host['rdma'])
     require(not (Path(host['state_root'])/manifest['generation_id']).exists(),
             'generation attempt already used; prepare a new generation')
     assigned = release['identity']['hosts'][host['rank']]
@@ -1493,6 +1520,7 @@ def _initialize_local(payload):
     state = Path(host['state_root'])/manifest['generation_id']
     require(guard.sha(guard.regular(host['guard_program'])) == host['guard_sha256'], 'standalone owner bytes differ')
     argv,env,frontend = runtime_commands(manifest,host,state)
+    if 'rdma' in host: native_performance.verify_rdma(host['rdma'])
     policy = _seccomp_policy(host)
     security_options = ['no-new-privileges','seccomp='+Path(policy['path']).read_text().strip()]
     release = payload['release']
@@ -1525,6 +1553,13 @@ def _initialize_local(payload):
               dict(source=host['artifact_root'],target=host['artifact_root'],readonly=True),
               dict(source=host['state_root'],target=host['state_root'],readonly=True),
               dict(source=host['peer_key_file'],target=host['peer_key_file'],readonly=True)]
+    if 'rdma' in host:
+        require(not {row['runtime_path'] for row in host['rdma']['files']} & {row['path'] for row in files},
+                'native RDMA runtime file collision')
+        for row in host['rdma']['files']:
+            pin = row['host_file']
+            mounts.append(dict(source=pin['path'],target=row['runtime_path'],readonly=True))
+            files.append(dict(pin,path=row['runtime_path']))
     require(len({row['target'] for row in mounts}) == len(mounts), 'runtime mounts overlap')
     generation = manifest['generation_id']
     name = 'mirage-nvfp4-'+generation+'-r'+str(host['rank'])
@@ -1548,6 +1583,15 @@ def _initialize_local(payload):
               '--read-only','--user',str(os.getuid())+':'+str(os.getgid()),'--cap-drop','ALL',
               '--security-opt','no-new-privileges','--security-opt','seccomp='+policy['path'],'--restart','no','--log-driver','none',
               '--ipc','private','--shm-size',SHM_SIZE,'--interactive','--entrypoint',intent['entrypoint']]
+    if 'rdma' in host:
+        intent['host_devices'] = copy.deepcopy(host['rdma']['devices'])
+        intent['container_security'].update(
+            device_nodes=[{'PathOnHost':d['path'],'PathInContainer':d['path'],'CgroupPermissions':'rw'}
+                          for d in host['rdma']['devices']],
+            ulimits=[{'Name':'memlock','Hard':-1,'Soft':-1}])
+        create += ['--ulimit','memlock=-1:-1']
+        for device in host['rdma']['devices']:
+            create += ['--device',device['path']+':'+device['path']+':rw']
     for key,value in intent['labels'].items(): create += ['--label',key+'='+value]
     for row in mounts:
         require(',' not in row['source'] and ',' not in row['target'], 'Docker mount path contains comma')
@@ -1585,6 +1629,9 @@ def _draft_shape(draft):
             [h.get('rank') for h in draft['hosts']] == [0,1] and
             draft['hosts'][0]['host_id'] != draft['hosts'][1]['host_id'], 'draft host/rank mapping differs')
     if _native_generation(draft): _native_generation_policy(draft)
+    else:
+        require('performance' not in draft and all('rdma' not in h for h in draft['hosts']),
+                'performance and physical RDMA policy are native-only')
     n,active = draft.get('resident_states'),draft.get('active_limit')
     require(type(n) is int and 1 <= n <= 8 and type(active) is int and 1 <= active <= n,
             'draft allocation range differs')
@@ -1764,19 +1811,21 @@ def _check_health(health, manifest):
                     ('slot_count','active_limit','capacity','quantum','prefill_duty_percent')),
                 'native health allocation/scheduling types differ')
     diagnostic = manifest.get('purpose') == 'diagnostic'
-    quantum = manifest['scheduling']['quantum'] if diagnostic or _native_generation(manifest) else 4096
+    scheduling = manifest.get('performance',manifest['scheduling']) if _native_generation(manifest) else manifest['scheduling']
+    if 'performance' in manifest: native_performance.validate_policy(scheduling)
+    quantum = scheduling['quantum'] if diagnostic or _native_generation(manifest) else 4096
     require(resident.get('slot_count') == manifest['resident_states'] and
             resident.get('active_limit') == manifest['active_limit'] and
             resident.get('capacity') == 1_048_576 and resident.get('quantum') == quantum and
             (not diagnostic or type(resident.get('quantum')) is int) and
-            resident.get('prefill_duty_percent') == manifest['scheduling']['duty_percent'] and
-            resident.get('prefill_scheduling') == manifest['scheduling']['prefill_mode'],
+            resident.get('prefill_duty_percent') == scheduling['duty_percent'] and
+            resident.get('prefill_scheduling') == scheduling['prefill_mode'],
             'health allocation/scheduling differs')
-    if diagnostic and 'contended_quantum' in manifest['scheduling']:
+    if (diagnostic or 'performance' in manifest) and scheduling.get('contended_quantum') is not None:
         adaptive = resident.get('adaptive_prefill')
         require(type(adaptive) is dict and
                 type(adaptive.get('fixed_contended_tokens')) is int and
-                adaptive['fixed_contended_tokens'] == manifest['scheduling']['contended_quantum'],
+                adaptive['fixed_contended_tokens'] == scheduling['contended_quantum'],
                 'health contended quantum differs')
     if manifest.get('purpose') == 'diagnostic' and manifest['scheduling']['joint_decode'] != 0:
         joint = resident.get('joint')
@@ -1915,6 +1964,7 @@ def main():
         payload = json.load(sys.stdin)
         if args.operation == 'prepare':
             host = payload.pop('host')
+            if 'rdma' in host: native_performance.verify_rdma(host['rdma'])
             acceptance = finalize_rank(payload)
             acceptance.pop('reuse_same_path',None)
             owner = _install_guard(host)

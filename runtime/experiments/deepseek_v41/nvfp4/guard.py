@@ -331,7 +331,18 @@ def inspect_container(identifier, *, deadline):
     return json.loads(result.stdout)
 
 
+def verify_devices(devices):
+    """Check the admitted character devices on host and inside the container."""
+    for device in devices:
+        path = Path(device['path'])
+        info = path.lstat()
+        if (any(p.is_symlink() for p in path.parents) or not stat.S_ISCHR(info.st_mode) or
+                os.major(info.st_rdev) != device['major'] or os.minor(info.st_rdev) != device['minor']):
+            raise GuardError('runtime character device identity differs')
+
+
 def check_container(row, intent):
+    verify_devices(intent.get('host_devices',[]))
     if not row or not re.fullmatch('[a-f0-9]{64}', row.get('id', '')):
         raise GuardError('full container identity missing')
     if (boot() != intent['boot_id'] or row['image'] != intent['image'] or
@@ -523,6 +534,7 @@ def entry(state):
     state = protect_directory(state)
     intent = get(state/'intent.json')
     authority(state)
+    verify_devices(intent.get('host_devices',[]))
     for item in intent['verify_files']:
         path = regular(item['path'])
         if path.stat().st_size != item['bytes'] or sha(path) != item['sha256']:
@@ -571,6 +583,7 @@ def runner(state):
         with locked(state, deadline=boottime()+5):
             authority(state,lock_held=True)
             put(state/'create-intent.json', {'process': process_identity(os.getpid()), 'at':boottime()})
+        verify_devices(intent.get('host_devices',[]))
         created = run(intent['create_argv'], seconds=15)
         if created.returncode:
             raise GuardError('container create failed or uncertain')
