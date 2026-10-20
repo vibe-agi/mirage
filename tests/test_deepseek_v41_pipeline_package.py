@@ -267,7 +267,7 @@ def test_failed_subset_build_removes_only_owned_temporary_directory(tmp_path):
     unrelated = tmp_path / '.subset.other-owner'
     unrelated.mkdir(); (unrelated / 'keep').write_bytes(b'foreign')
     def fail(candidate):
-        (candidate / 'partial').write_bytes(b'partial')
+        package._put(candidate / 'partial', b'partial')
         raise MirageError('injected copy failure')
     with pytest.raises(MirageError, match='injected copy failure'):
         package._publish_subset(output, fail)
@@ -305,13 +305,13 @@ def test_linux_atomic_subset_publication_and_racing_collision(tmp_path):
         pytest.skip('real renameat2 no-replace publication requires Linux verification')
     output = tmp_path / 'subset'
     def build(candidate):
-        (candidate / 'owned').write_bytes(b'new')
+        package._put(candidate / 'owned', b'new')
         return {'tiny': True}
     assert package._publish_subset(output, build) == {'tiny': True}
     assert (output / 'owned').read_bytes() == b'new'
     output2 = tmp_path / 'subset2'
     def race(candidate):
-        (candidate / 'owned').write_bytes(b'new')
+        package._put(candidate / 'owned', b'new')
         output2.mkdir(); (output2 / 'foreign').write_bytes(b'keep')
     with pytest.raises(MirageError, match='appeared'):
         package._publish_subset(output2, race)
@@ -375,7 +375,7 @@ def test_copy_layout_checks_source_path_identity_between_extents(tmp_path, monke
 def test_platform_without_renameat2_fails_and_cleans_candidate(tmp_path, monkeypatch):
     monkeypatch.setattr(package.ctypes, 'CDLL', lambda *a, **k: object())
     with pytest.raises(MirageError, match='requires Linux renameat2'):
-        package._publish_subset(tmp_path / 'subset', lambda p: (p / 'data').write_bytes(b'tiny'))
+        package._publish_subset(tmp_path / 'subset', lambda p: package._put(p / 'data', b'tiny'))
     assert not list(tmp_path.iterdir())
 
 
@@ -427,3 +427,68 @@ def test_selection_retains_authenticated_parent_physical_coordinates(native_inve
     extents = [e for e in selected['extents'] if e['kind'] == 'expert']
     assert [(e['parent_offset'], e['destination_offset']) for e in extents[:2]] == [
         (18_800_640, 0), (0, 18_800_640)]
+
+
+@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('fault', ['replacement', 'insertion', 'directory_replacement'])
+def test_failed_publication_preserves_foreign_descendants(tmp_path, nested, fault):
+    output = tmp_path / 'subset'
+    foreign = tmp_path / 'foreign-file'
+    foreign.write_bytes(b'foreign bytes')
+    candidates = []
+    def fail(candidate):
+        candidates.append(candidate)
+        directory = candidate / 'nested' if nested else candidate
+        package._put(directory / 'owned.bin', b'owned bytes')
+        package._put(directory / 'other-owned.bin', b'partial owned bytes')
+        if fault == 'replacement':
+            foreign.replace(directory / 'owned.bin')
+        elif fault == 'insertion':
+            foreign.replace(directory / 'inserted.bin')
+        else:
+            owned_directory = directory / 'subtree'
+            package._put(owned_directory / 'owned.bin', b'owned nested bytes')
+            owned_directory.rename(tmp_path / 'moved-owned-subtree')
+            owned_directory.mkdir()
+            foreign.replace(owned_directory / 'foreign.bin')
+        raise MirageError('injected failure after foreign substitution')
+    with pytest.raises(MirageError, match='injected failure'):
+        package._publish_subset(output, fail)
+    candidate = candidates[0]
+    directory = candidate / 'nested' if nested else candidate
+    surviving = (directory / 'owned.bin' if fault == 'replacement' else
+                 directory / 'inserted.bin' if fault == 'insertion' else
+                 directory / 'subtree' / 'foreign.bin')
+    assert surviving.read_bytes() == b'foreign bytes'
+    assert not (directory / 'other-owned.bin').exists()
+    assert not output.exists()
+
+
+def test_failure_during_extent_copy_preserves_foreign_destination_replacement(tmp_path, monkeypatch):
+    parent = tmp_path / 'parent'
+    parent.mkdir(); (parent / 'source.bin').write_bytes(b'--abc--')
+    foreign = tmp_path / 'foreign-file'
+    foreign.write_bytes(b'foreign pack')
+    candidates = []
+    def build(candidate):
+        candidates.append(candidate)
+        package._put(candidate / 'owned-metadata', b'owned')
+        def interrupted_copy(source_fd, destination_fd, **kwargs):
+            os.write(destination_fd, b'partial')
+            foreign.replace(candidate / 'selected.pack')
+            raise MirageError('injected failure during extent copy')
+        monkeypatch.setattr(package, 'copy_verified_extent', interrupted_copy)
+        package._copy_layout(parent, candidate, _tiny_layout())
+    with pytest.raises(MirageError, match='failure during extent copy'):
+        package._publish_subset(tmp_path / 'subset', build)
+    assert (candidates[0] / 'selected.pack').read_bytes() == b'foreign pack'
+    assert not (candidates[0] / 'owned-metadata').exists()
+
+
+def test_failed_owned_nested_build_removes_its_recorded_descendants(tmp_path):
+    def fail(candidate):
+        package._put(candidate / 'deep' / 'nested' / 'owned.bin', b'owned bytes')
+        raise MirageError('injected nested build failure')
+    with pytest.raises(MirageError, match='nested build failure'):
+        package._publish_subset(tmp_path / 'subset', fail)
+    assert not list(tmp_path.iterdir())

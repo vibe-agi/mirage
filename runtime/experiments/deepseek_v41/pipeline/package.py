@@ -15,8 +15,8 @@ import json
 import os
 import re
 import stat
-import shutil
 import tempfile
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
 
@@ -33,6 +33,7 @@ from mirage.adapters.deepseek_v41_composition_profile import (
 RECEIPT_KIND = 'mirage.v41.pipeline-subset-receipt'
 _COPY_BYTES = 1024 * 1024
 _COMPILER = 'mirage.deepseek_v41.pipeline_subset.v1'
+_OWNED_ARTIFACTS = ContextVar('pipeline_subset_owned_artifacts', default=None)
 
 
 def _require(condition, message):
@@ -70,11 +71,84 @@ def _identity(fd):
     return LocalFileIdentity.from_stat(info)
 
 
+class _OwnedArtifacts:
+    """Retain created inodes; unknown/replaced descendants never become owned."""
+    def __init__(self, root, root_fd):
+        self.root = root
+        self.descriptors = {}
+        self.record(root, root_fd)
+
+    def record(self, path, fd):
+        path = Path(path)
+        if path == self.root or self.root in path.parents:
+            previous = self.descriptors.get(path)
+            self.descriptors[path] = os.dup(fd)
+            if previous is not None:
+                os.close(previous)
+
+    def _matches(self, path, info):
+        fd = self.descriptors.get(path)
+        if fd is None:
+            return False
+        owned = os.fstat(fd)
+        return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)) == (
+            owned.st_dev, owned.st_ino, stat.S_IFMT(owned.st_mode))
+
+    def cleanup(self, parent_fd):
+        # Remove only explicitly recorded entries, deepest first. Retained FDs
+        # prevent inode reuse, and parent FDs avoid following replaced paths.
+        for path in sorted(self.descriptors, key=lambda p: len(p.parts), reverse=True):
+            ancestors = [p for p in path.parents if p == self.root or self.root in p.parents]
+            try:
+                if any(not self._matches(p, p.lstat()) for p in ancestors):
+                    continue
+                directory_fd = parent_fd if path == self.root else self.descriptors.get(path.parent)
+                if directory_fd is None:
+                    continue
+                info = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+                if not self._matches(path, info):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    os.rmdir(path.name, dir_fd=directory_fd)
+                else:
+                    os.unlink(path.name, dir_fd=directory_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+                # Foreign children keep their containing directories alive.
+
+    def close(self):
+        for fd in self.descriptors.values():
+            os.close(fd)
+
+
+def _mkdir_owned(path):
+    path = Path(path)
+    if path.is_dir() and not path.is_symlink():
+        return
+    _mkdir_owned(path.parent)
+    try:
+        path.mkdir()
+    except FileExistsError:
+        _require(path.is_dir() and not path.is_symlink(), 'unsafe destination directory')
+        return  # An existing directory is never claimed as ours.
+    owner = _OWNED_ARTIFACTS.get()
+    if owner is not None:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            owner.record(path, fd)
+        finally:
+            os.close(fd)
+
+
 def _open(path, flags=os.O_RDONLY):
     _require(not any(p.is_symlink() for p in (path, *path.parents)), 'symlink path forbidden')
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         _identity(fd)
+        owner = _OWNED_ARTIFACTS.get()
+        if owner is not None and flags & os.O_CREAT and flags & os.O_EXCL:
+            owner.record(path, fd)
         return fd
     except BaseException:
         os.close(fd)
@@ -437,7 +511,7 @@ def _copy_layout(parent, candidate, layout, *, identities=None):
     try:
         for name, extents in groups.items():
             target = _path(candidate, name)
-            target.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_owned(target.parent)
             destination_fd = _open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             try:
                 end = max(e['destination_offset'] + e['length'] for e in extents)
@@ -471,7 +545,7 @@ def _copy_layout(parent, candidate, layout, *, identities=None):
 
 
 def _put(path, payload):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_owned(path.parent)
     fd = _open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     try:
         _write(fd, payload)
@@ -519,7 +593,7 @@ def _preserve_evidence(parent, acceptance, candidate, history):
             continue
         source = acceptance if name == 'acceptance.json' else _path(parent, name)
         source_fd = _open(source)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_owned(target.parent)
         target_fd = None
         try:
             target_fd = _open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
@@ -598,6 +672,8 @@ def _publish_subset(output, build):
     candidate = Path(tempfile.mkdtemp(prefix=f'.{output.name}.', dir=output.parent))
     candidate_fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     owned = os.fstat(candidate_fd)
+    artifacts = _OwnedArtifacts(candidate, candidate_fd)
+    ownership_token = _OWNED_ARTIFACTS.set(artifacts)
     def same_inode(path, identity):
         try:
             info = path.lstat()
@@ -647,9 +723,11 @@ def _publish_subset(output, build):
         # A swapped name belongs to somebody else. Do not remove it, even when
         # our moved temporary directory consequently needs operator cleanup.
         if same_inode(output.parent, parent_identity) and same_inode(candidate, owned):
-            shutil.rmtree(candidate)
+            artifacts.cleanup(parent_fd)
         raise
     finally:
+        _OWNED_ARTIFACTS.reset(ownership_token)
+        artifacts.close()
         os.close(candidate_fd)
         os.close(parent_fd)
 
