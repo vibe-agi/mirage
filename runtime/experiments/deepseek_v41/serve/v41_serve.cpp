@@ -64,6 +64,7 @@
 #include "loopback_collective.hpp"
 #include "memory_guard.hpp"
 #include "prefill_bindings.hpp"
+#include "pipeline_session.hpp"
 #include "prefill_backend_selection.hpp"
 #include "speculation_policy.hpp"
 #include "resident_session.hpp"
@@ -646,9 +647,14 @@ class OwnerStore final : public model::ExpertStorePort {
   OwnerStore(std::unique_ptr<mirage::PackageRuntime> pool, const model::PlanSpec& plan,
              std::shared_ptr<const native::ActivationInput> activation)
       : pool_(pool.get()), local_(std::move(pool), plan.max_sessions),
-        activation_(std::move(activation)), lookahead_(lookahead_config()),
+        activation_(std::move(activation)), lookahead_(activation_->lookahead_enabled.has_value()?LookaheadConfig{}:lookahead_config()),
         rank_(activation_->tensor_parallel_rank),
         begin_(rank_ * native::ep2_experts_per_rank) {
+    if(activation_->lookahead_enabled) lookahead_.on=*activation_->lookahead_enabled;
+    for(const auto& domain:plan.routed_domains) {
+      require(domain.layer_id<selected_domains_.size(),"routed global layer exceeds model");
+      selected_domains_[domain.layer_id]=true;
+    }
     const auto contract = local_.contract();
     nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
     colsplit_ = contract.kernel_id == native::colsplit::kernel_id;
@@ -1004,10 +1010,11 @@ class OwnerStore final : public model::ExpertStorePort {
   void speculate(const SpecRequest& request, Abandon abandon) {
     constexpr std::uint32_t layers = 40;
     const auto layer = request.layer;
-    if (layer + 1 >= layers) return;  // the last layer has nothing ahead
+    if (layer + 1 >= layers || !selected_domains_[layer] || !selected_domains_[layer+1]) return;  // the last layer has nothing ahead
     std::array<std::int32_t, 12> ids{};
     spec_keys_.clear();
     const auto add = [this](std::uint32_t target, std::span<const std::int32_t> experts) {
+      if(target>=selected_domains_.size() || !selected_domains_[target]) return;
       for (const auto expert : experts.first(lookahead_.k)) {
         if (expert < 0 || !owns(static_cast<std::uint32_t>(expert))) continue;
         spec_keys_.push_back({target, static_cast<std::uint32_t>(expert)});
@@ -1031,7 +1038,7 @@ class OwnerStore final : public model::ExpertStorePort {
       add(layer + 2, std::span<const std::int32_t>(ids.data() + 6, 6));
     } else {
       ++lookahead_late_;  // not ready in time (or the first token)
-      if (layer == 0 || !native::lookahead_ids(activation_.get(), request.session,
+      if (layer == 0 || !selected_domains_[layer-1] || !native::lookahead_ids(activation_.get(), request.session,
                                                request.position, layer - 1, ids.data(), 0)) {
         return;
       }
@@ -1044,6 +1051,7 @@ class OwnerStore final : public model::ExpertStorePort {
   model::PackageRuntimeExpertStore local_;
   std::shared_ptr<const native::ActivationInput> activation_;
   LookaheadConfig lookahead_;
+  std::array<bool,40> selected_domains_{};
   std::vector<mirage::ExpertKey> spec_keys_;  // the speculating thread's only
   std::atomic<std::uint64_t> lookahead_ready_{}, lookahead_late_{}, lookahead_skipped_{};
   std::mutex spec_mutex_;
@@ -1087,6 +1095,7 @@ struct Rank final {
   std::atomic<mirage::PackageRuntime*> pressure_pool{nullptr};
   // Declared before the store and runtime, which write into it.
   std::unique_ptr<RouteLog> route_log;
+  std::optional<prefill::AdmittedPipelineRank> pipeline_admission;
   std::shared_ptr<OwnerStore> store;
   std::unique_ptr<model::ModelRuntime> runtime;
   std::optional<TargetManifestV1> target_manifest;
@@ -1100,20 +1109,23 @@ struct Rank final {
   ~Rank() { shutdown(); }
 };
 
-std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest,
+std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& manifest,
                                     std::shared_ptr<Context> context,
-                                    const Collectives& collectives, bool serving = false,
-                                    const std::optional<TargetManifestV1>* bootstrap_target = nullptr) {
+                                    const Collectives& collectives, bool serving,
+                                    const std::optional<TargetManifestV1>* bootstrap_target,
+                                    const prefill::AdmittedPipelineRank* pipeline) {
   std::optional<TargetManifestV1> target_manifest;
   if (bootstrap_target != nullptr) target_manifest=*bootstrap_target;
-  else if (const char* target = std::getenv("MIRAGE_TARGET_MANIFEST"); target != nullptr && *target != '\0')
+  else if (const char* target = pipeline?nullptr:std::getenv("MIRAGE_TARGET_MANIFEST"); target != nullptr && *target != '\0')
     target_manifest = read_target_manifest(target);
-  if (!target_manifest && prefill::expert_backend_from_environment(std::getenv("MIRAGE_V41_EXPERT_BACKEND")) ==
+  if (!pipeline && !target_manifest && prefill::expert_backend_from_environment(std::getenv("MIRAGE_V41_EXPERT_BACKEND")) ==
            mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1)
     throw std::runtime_error("NVFP4 requires a validated MIRAGE_TARGET_MANIFEST");
-  const auto bank_config = serving ? prefill::resident_config(manifest) : model::ConversationStateConfig{};
+  const auto bank_config = pipeline ? prefill::pipeline_bank_config(*pipeline) :
+      serving ? prefill::resident_config(manifest) : model::ConversationStateConfig{};
   auto result = std::make_unique<Rank>();
   result->rank = rank;
+  if(pipeline) result->pipeline_admission=*pipeline;
   result->target_manifest = target_manifest;
   result->context = context;
   result->platform =
@@ -1129,7 +1141,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   activation.side_gather_fp32 = collectives.side_gather_fp32;
   activation.tensor_parallel_rank = rank;
   activation.tensor_parallel_world = collectives.world;
-  if (rank == 0) result->route_log = RouteLog::from_env();
+  if (!pipeline && rank == 0) result->route_log = RouteLog::from_env();
   const auto facts = package_facts(manifest);
   if (target_manifest) {
     const auto& target = *target_manifest;
@@ -1143,14 +1155,19 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
                 facts.activation_sha256 == target.activation_sha256.at(rank),
             "package or activation provenance differs from TargetManifestV1");
   }
-  prefill::admit_rank_execution(manifest,target_manifest,rank,
-      std::getenv("MIRAGE_V41_EXPERT_BACKEND"),[&](prefill::V41AttentionProfile attention) {
+  const auto register_plugins=[&](prefill::V41AttentionProfile attention) {
     activation.attention_profile=attention;
     result->registry.register_resident_plugin(native::resident_plugin(), result->activation);
     result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
     result->registry.register_routed_expert_plugin(native::nvfp4_routed_plugin(), result->activation);
     result->registry.register_routed_expert_plugin(native::nvfp4_colsplit_routed_plugin(), result->activation);
-  });
+  };
+  if(pipeline) {
+    pipeline->verify_unchanged();
+    activation.lookahead_enabled=pipeline->activation().profile.at("scheduling").at("lookahead").get<bool>();
+    register_plugins(pipeline->attention_profile);
+  } else prefill::admit_rank_execution(manifest,target_manifest,rank,
+      std::getenv("MIRAGE_V41_EXPERT_BACKEND"),register_plugins);
   auto* raw = result.get();
   const model::ExpertStoreFactory factory{
       OwnerStore::additional_allocation_reserve,
@@ -1167,15 +1184,16 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   // Activation ceiling; a Package that binds the row stores on rank 1 too (a
   // central Package run rank-locally) leaves them unused there.
   std::optional<EngramHashHost> hash;
-  if (rank == 0 && facts.artifacts) hash = engram_hash_host(manifest);
+  const bool engram_owner=rank==0 && (!pipeline || pipeline->spec.stage==0);
+  if (engram_owner && facts.artifacts) hash = engram_hash_host(manifest);
   const model::ModelArtifactFactory artifact_factory{
-      rank == 0 ? engram_row_cache_bytes : 0,
+      engram_owner ? engram_row_cache_bytes : 0,
       [raw, &hash](std::span<const model::BoundModelArtifact> artifacts) {
-        if (raw->rank != 0) return;
-        const auto expected_model = raw->target_manifest ? std::string_view(raw->target_manifest->model_id) : std::string_view(model_id);
-        const auto expected_revision = raw->target_manifest ? std::string_view(raw->target_manifest->source_revision) : std::string_view("dba1be0a40aa45a94ad051997016db3960a90277");
+        if (raw->rank != 0 || (raw->pipeline_admission && raw->pipeline_admission->spec.stage!=0)) return;
+        const auto expected_model = raw->pipeline_admission ? std::string_view(raw->pipeline_admission->activation().source_model_id) : raw->target_manifest ? std::string_view(raw->target_manifest->model_id) : std::string_view(model_id);
+        const auto expected_revision = raw->pipeline_admission ? std::string_view(raw->pipeline_admission->activation().source_revision) : raw->target_manifest ? std::string_view(raw->target_manifest->source_revision) : std::string_view("dba1be0a40aa45a94ad051997016db3960a90277");
         // TargetManifestV1 validates the immutable NVFP4 source identity above.
-        const std::string expected_source_layout = raw->target_manifest && raw->target_manifest->schema_version == 3
+        const std::string expected_source_layout = raw->pipeline_admission ? raw->pipeline_admission->activation().source_layout_sha256 : raw->target_manifest && raw->target_manifest->schema_version == 3
             ? *raw->target_manifest->source_layout_sha256 : raw->target_manifest
             ? "9012923e7790b530f55b80917f76652aca9c43e5eb23fa9c5a593830cb4870c5"
             : "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b";
@@ -1188,7 +1206,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   // resident_device_image term.
   const std::size_t device_budget =
       (facts.resident_bytes + (2ULL << 20) + (1ULL << 20) - 1) & ~((1ULL << 20) - 1);
-  const bool device_resident = std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY") != nullptr;
+  const bool device_resident = pipeline || std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY") != nullptr;
   model::ResidentImageFactory resident_factory;
   if (device_resident) {
     resident_factory.additional_allocation_bytes = device_budget;
@@ -1226,6 +1244,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
       manifest, result->registry, result->platform, &factory,
       device_resident ? &resident_factory : nullptr,
       facts.artifacts ? &artifact_factory : nullptr, bank_config);
+  if(pipeline) pipeline->verify_unchanged();
   require(result->pool != nullptr && result->store != nullptr,
           "V4.1 routed Expert pool was not activated");
   // Each layer's shared expert (replicated, no collectives, independent of the
@@ -1233,7 +1252,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   // routed dispatch and its FP32 all-reduce. MIRAGE_V41_SIDE_FORKS=0 keeps the
   // Plan's serial order (same bits either way).
   if (const char* forks = std::getenv("MIRAGE_V41_SIDE_FORKS");
-      forks == nullptr || std::string_view(forks) != "0") {
+      pipeline || forks == nullptr || std::string_view(forks) != "0") {
     const std::array<std::string, 1> side_kernels{"deepseek_v41.fp8_shared_expert.v1"};
     const auto forked = result->runtime->enable_side_forks(side_kernels);
     std::cerr << "V4.1 rank " << rank << " side forks: " << forked
@@ -1298,6 +1317,12 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
             << (device_resident ? " (device)" : " (mapped)")
             << " mem_available_gib=" << tp2::mem_available_bytes() / double(1ULL << 30) << std::endl;
   return result;
+}
+
+std::unique_ptr<Rank> activate_rank(std::uint32_t rank,const fs::path& manifest,
+    std::shared_ptr<Context> context,const Collectives& hooks,bool serving=false,
+    const std::optional<TargetManifestV1>* target=nullptr) {
+  return activate_resources(rank,manifest,std::move(context),hooks,serving,target,nullptr);
 }
 
 // ---- one step / generation ----------------------------------------------------
@@ -2456,6 +2481,24 @@ int run_loopback(const Arguments& args) {
 
 }  // namespace
 
+namespace mirage::experiments::deepseek_v41::serve {
+PipelineRankResources activate_pipeline_rank(const AdmittedPipelineRank& admitted,const CollectiveHooks& hooks) {
+  admitted.verify_unchanged();
+  require(hooks.world==2 && hooks.all_reduce_bf16 && hooks.all_reduce_fp32 && hooks.all_gather_fp32 && hooks.abort,
+          "pipeline activation requires live TP2 hooks");
+  const auto& projection=admitted.activation();
+  auto context=std::make_shared<Context>();
+  const Collectives collective{hooks.opaque,hooks.all_reduce_bf16,hooks.all_reduce_fp32,hooks.all_gather_fp32,
+                              hooks.side_gather_fp32,hooks.world};
+  std::shared_ptr<Rank> owner=activate_resources(admitted.spec.tp_rank,projection.activation_manifest,
+      context,collective,true,nullptr,&admitted);
+  admitted.verify_unchanged();
+  return {{admitted.spec.stage,admitted.spec.tp_rank,admitted.spec.layer_begin,admitted.spec.layer_end},
+      *owner->runtime,*owner->pool,*owner->activation,projection.activation_manifest,hooks,owner,admitted};
+}
+}
+
+#ifndef MIRAGE_V41_PIPELINE_LIBRARY
 int main(int argc, char** argv) try {
   const auto args = parse(argc, argv);
   return args.cluster ? run_cluster(args) : run_loopback(args);
@@ -2463,3 +2506,5 @@ int main(int argc, char** argv) try {
   std::cerr << "V4.1 TP2 serve failed: " << error.what() << '\n';
   return 1;
 }
+
+#endif

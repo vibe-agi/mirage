@@ -1105,7 +1105,7 @@ struct Lookahead final {
   bool owned{};               // owned-half scoring (TP2 rank `rank`)
   std::uint32_t depth_mask{3};  // bit d-1: score depth d
   std::uint32_t rank{};
-  std::array<bool, lookahead_layers> masked_ready{};
+  std::array<bool, lookahead_layers> present{}, masked_ready{};
   std::array<CUevent, lookahead_layers> router_done{};
   std::array<CUevent, lookahead_layers> done{};
   CUdeviceptr scratch{};  // inputs [40][5120] BF16, [40][2] depth blocks, BLAS workspace, masked biases [40][384]
@@ -1342,6 +1342,7 @@ void* create_resident(const void* opaque,
   bool need_attention{}, need_sparse_attention{}, need_full_attention{};
   bool need_reindex{}, need_index_score{};
   bool need_ffn_prepare{}, need_router{}, need_shared{};
+  std::array<bool, lookahead_layers> present_routers{};
   bool need_combine{}, need_ffn_finish{}, need_final_norm{}, need_lm_head{}, need_greedy{};
   std::size_t token_capacity{};
   std::array<bool, 2> needed_engram_tables{};
@@ -1410,6 +1411,13 @@ void* create_resident(const void* opaque,
                               !same(kernel, tp2_window_attention_id));
     need_ffn_prepare |= op == ResidentOperation::ffn_prepare;
     need_router |= op == ResidentOperation::router;
+    if(op==ResidentOperation::router) {
+      const int layer=ffn_layer(*nodes[index],".router");
+      // Legacy diagnostic nodes need not carry global operation IDs. Such
+      // nodes cannot originate or receive a lookahead prediction.
+      if(layer>=0 && static_cast<std::size_t>(layer)<lookahead_layers)
+        present_routers[static_cast<std::size_t>(layer)]=true;
+    }
     need_shared |= op == ResidentOperation::shared;
     need_combine |= op == ResidentOperation::combine;
     need_ffn_finish |= op == ResidentOperation::ffn_finish;
@@ -1641,8 +1649,9 @@ void* create_resident(const void* opaque,
       return reject(reason, "DeepSeek Engram hash preload failed"), nullptr;
     }
     instance->activation_key = opaque;
-    if (need_router && lookahead_requested()) {
+    if (need_router && activation->use_lookahead(lookahead_requested())) {
       instance->lookahead = std::make_unique<Lookahead>();
+      instance->lookahead->present=present_routers;
       instance->lookahead->owned = tp2 && lookahead_owned_requested();
       instance->lookahead->depth_mask = lookahead_depth_mask();
       if (instance->lookahead->depth_mask == 0) {
@@ -1684,6 +1693,7 @@ void launch_lookahead(ResidentInstance& instance, const ResidentLaunchV1& reques
                       const int layer, CUstream stream) noexcept {
   auto& look = *instance.lookahead;
   const auto index = static_cast<std::size_t>(layer);
+  if(index>=lookahead_layers || !look.present[index]) return;
   look.weight[index] = reinterpret_cast<std::uintptr_t>(request.resident_operands[0]);
   look.bias[index] = reinterpret_cast<std::uintptr_t>(request.resident_operands[1]);
   auto& stamp = look.stamps[index];
@@ -1720,7 +1730,7 @@ void launch_lookahead(ResidentInstance& instance, const ResidentLaunchV1& reques
   for (std::size_t depth = 0; configured && depth < lookahead_depths; ++depth) {
     const auto target = index + depth + 1;
     if ((look.depth_mask & (1U << depth)) == 0) continue;
-    if (target >= lookahead_layers || look.weight[target] == 0) continue;
+    if (target >= lookahead_layers || !look.present[target] || look.weight[target] == 0) continue;
     if (look.owned && !look.masked_ready[target]) continue;
     const float alpha = 1.0F, beta = 0.0F;
     CUdeviceptr logits = look.depth(index, depth);
@@ -5126,6 +5136,7 @@ bool lookahead_ids(const ActivationInput* activation, const std::uint64_t sessio
   // only after dispatch (the only caller) has stopped, at runtime shutdown.
   if (instance == nullptr || !instance->lookahead) return false;
   const auto& look = *instance->lookahead;
+  if(!look.present[layer]) return false;
   Lookahead::Stamp stamp;
   {
     std::unique_lock lock(instance->submission, std::defer_lock);

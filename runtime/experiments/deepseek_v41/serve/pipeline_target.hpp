@@ -22,6 +22,13 @@ struct PipelineTarget final {
   std::string sha256;
   std::shared_ptr<PipelineAdmissionFiles> retained_files;
 };
+// Read-only admitted metadata; never supplied independently by activation callers.
+struct PipelineActivationProjection final {
+  std::filesystem::path activation_manifest;
+  std::string source_model_id, source_revision, source_layout_sha256;
+  nlohmann::json profile;
+  std::uint64_t budget_term(std::string_view name) const;
+};
 struct AdmittedPipelineRank final {
   PipelineStageSpec spec;
   std::uint32_t global_rank{};
@@ -33,6 +40,7 @@ struct AdmittedPipelineRank final {
   // Call immediately before resource/plugin activation. The returned object
   // owns all verified metadata and payload descriptors until activation ends.
   void verify_unchanged() const;
+  const PipelineActivationProjection& activation() const;
 };
 PipelineTarget read_pipeline_target(const std::filesystem::path& path);
 AdmittedPipelineRank admit_pipeline_rank(const PipelineTarget&, std::uint32_t global_rank,

@@ -196,6 +196,29 @@ if(MIRAGE_V4_NCCL_ROOT)
   target_compile_options(mirage_deepseek_v41_serve PRIVATE -Wall -Wextra -Wpedantic -Werror)
   # V8's layer-major prefill bindings (serve/prefill_bindings.cmake).
   include(../serve/prefill_bindings.cmake)
+  # One activation-provider TU per executable. Only this variant excludes main.
+  add_library(mirage_deepseek_v41_pipeline_activation_provider OBJECT ../serve/v41_serve.cpp)
+  target_compile_definitions(mirage_deepseek_v41_pipeline_activation_provider PRIVATE MIRAGE_V41_PIPELINE_LIBRARY=1)
+  target_compile_features(mirage_deepseek_v41_pipeline_activation_provider PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_pipeline_activation_provider PRIVATE
+    ../../../modules/model_runtime ../../../modules/model_runtime/cuda ../../../src ../../deepseek_v4)
+  target_include_directories(mirage_deepseek_v41_pipeline_activation_provider SYSTEM PRIVATE "${MIRAGE_V4_NCCL_ROOT}/include")
+  get_target_property(v41_serve_dependencies mirage_deepseek_v41_serve LINK_LIBRARIES)
+  target_link_libraries(mirage_deepseek_v41_pipeline_activation_provider PUBLIC ${v41_serve_dependencies})
+  target_compile_options(mirage_deepseek_v41_pipeline_activation_provider PRIVATE -Wall -Wextra -Wpedantic -Werror
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wno-unused-function>)
+  add_library(mirage_deepseek_v41_pipeline_activation STATIC ../serve/joint_decode_gate.cpp)
+  target_link_libraries(mirage_deepseek_v41_pipeline_activation PUBLIC mirage_deepseek_v41_pipeline_activation_provider)
+  target_compile_options(mirage_deepseek_v41_pipeline_activation PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_library(mirage_deepseek_v41_pipeline_session STATIC ../serve/pipeline_session.cpp)
+  target_include_directories(mirage_deepseek_v41_pipeline_session PRIVATE ../../deepseek_v4)
+  target_link_libraries(mirage_deepseek_v41_pipeline_session PUBLIC mirage_deepseek_v41_pipeline_serving
+    mirage_deepseek_v41_pipeline_activation mirage_deepseek_v41_prefill_bindings CUDA::cuda_driver)
+  target_compile_options(mirage_deepseek_v41_pipeline_session PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_executable(mirage_deepseek_v41_pipeline_gate ../serve/pipeline_gate.cpp)
+  target_link_libraries(mirage_deepseek_v41_pipeline_gate PRIVATE mirage_deepseek_v41_pipeline_session)
+  target_compile_options(mirage_deepseek_v41_pipeline_gate PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
   add_executable(mirage_deepseek_v41_joint_head_guard_test
     ../serve/tests/joint_head_guard_test.cu ../serve/prefill_bindings_kernels.cu)
   target_link_libraries(mirage_deepseek_v41_joint_head_guard_test PRIVATE CUDA::cudart)

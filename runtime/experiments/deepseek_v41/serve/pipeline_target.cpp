@@ -64,6 +64,8 @@ struct PipelineAdmissionFiles final {
   std::uint64_t size(const fs::path& path) { return static_cast<std::uint64_t>(observe(path).identity.st_size); }
   std::shared_ptr<PipelineAdmissionFiles> parent;
   std::optional<Json> target_snapshot;
+  std::optional<PipelineActivationProjection> activation_snapshot;
+  std::optional<AdmittedPipelineRank> rank_snapshot;
   void verify() const { if (parent) parent->verify(); for (const auto& [path,entry]:entries_) { static_cast<void>(path); verify_entry(*entry); } }
  public:
   struct Entry final {
@@ -656,8 +658,30 @@ AdmittedPipelineRank admit_pipeline_rank(const PipelineTarget& target,std::uint3
   binding(*files,stage,binding_path,row,receipt,model);
   files->verify();
   const auto attention=attention_profile_for_architecture(t.at("architecture_profile").get<std::string>());
-  return {s,global,attention,u64(profile.at("slot_count")),192,profile.at("full_expert_residency"),target.sha256,
-    row.at("package").at("sha256"),row.at("activation").at("sha256"),row.at("profile").at("sha256"),row.at("subset").at("sha256"),std::move(files)};
+  files->activation_snapshot=PipelineActivationProjection{fs::absolute(activation_path).lexically_normal(),
+    t.at("model_id"),t.at("source_revision"),t.at("source_layout_sha256"),profile};
+  AdmittedPipelineRank result{s,global,attention,u64(profile.at("slot_count")),192,profile.at("full_expert_residency"),target.sha256,
+    row.at("package").at("sha256"),row.at("activation").at("sha256"),row.at("profile").at("sha256"),row.at("subset").at("sha256"),files};
+  files->rank_snapshot=result;
+  files->rank_snapshot->retained_files.reset(); // snapshot must not own itself
+  return result;
 }
-void AdmittedPipelineRank::verify_unchanged() const { require(retained_files!=nullptr,"pipeline admission has no retained identities"); retained_files->verify(); }
+void AdmittedPipelineRank::verify_unchanged() const {
+  require(retained_files && retained_files->rank_snapshot && retained_files->activation_snapshot,
+          "pipeline admission has no retained activation snapshot");
+  retained_files->verify();
+  const auto& r=*retained_files->rank_snapshot;
+  require(spec_json(spec)==spec_json(r.spec) && global_rank==r.global_rank && attention_profile==r.attention_profile &&
+    cache_slots==r.cache_slots && stream_slots==r.stream_slots && full_expert_residency==r.full_expert_residency &&
+    target_sha256==r.target_sha256 && package_sha256==r.package_sha256 && activation_sha256==r.activation_sha256 &&
+    profile_sha256==r.profile_sha256 && subset_sha256==r.subset_sha256,"pipeline admitted rank was modified");
+}
+const PipelineActivationProjection& AdmittedPipelineRank::activation() const {
+  verify_unchanged(); return *retained_files->activation_snapshot;
+}
+std::uint64_t PipelineActivationProjection::budget_term(std::string_view name) const {
+  for (const auto& term:profile.at("memory_budget").at("terms"))
+    if (term.at("name")==name) return u64(term.at("bytes"));
+  throw std::runtime_error("pipeline admitted budget term missing");
+}
 }

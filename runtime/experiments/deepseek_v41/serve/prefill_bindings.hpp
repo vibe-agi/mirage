@@ -22,6 +22,7 @@
 
 #include "prefill_driver.hpp"
 #include "joint_decode_driver.hpp"
+#include "pipeline_target.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -78,7 +79,9 @@ struct PrefillGateInputs final {
   // Rank 0: its engram_rows (the Engram row service the decode path uses too).
   const backends::deepseek_v41_ffn::ActivationInput* activation{};
   CollectiveHooks collectives;
-  std::filesystem::path activation_manifest;  // its directory holds memory-budget.json (V2)
+  std::filesystem::path activation_manifest; // legacy directory holds memory-budget.json
+  // Borrowed only during construction; authorizes stage, backend and policy.
+  const AdmittedPipelineRank* pipeline{};
 };
 
 // Serving (v41_serve --serve-session): this rank's layer-major prefill over an
@@ -99,6 +102,10 @@ class PrefillSession final {
   // and the M8 store holds `checkpoints` (strictly increasing, in (P, P + N]).
   // Orders itself after the decode work already issued (context-wide).
   PrefillResult run(std::span<const std::int64_t> tokens, std::span<const CheckpointTarget> checkpoints);
+  PrefillResult run_consumer(std::uint64_t position, std::uint64_t rows,
+                            std::span<const CheckpointTarget> checkpoints);
+  void set_boundary_import(PrefillDriver::BoundaryTransfer);
+  void set_boundary_export(PrefillDriver::BoundaryTransfer);
   // Largest token count of one run(): the super-chunk rows S.
   [[nodiscard]] std::uint64_t max_tokens() const noexcept;
   // Exact decoder-cone skipping (CED): on unless MIRAGE_V41_CED=0.

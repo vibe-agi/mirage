@@ -284,14 +284,27 @@ class Views final {
 // ---- the ModelPort of one rank -------------------------------------------------
 class V41Model final : public JointModelPort {
  public:
-  void begin_boundary_chunk(RowInterval) override {
-    throw std::runtime_error("full-model boundary chunks unsupported");
+  void begin_boundary_chunk(RowInterval rows) override {
+    check(config_.boundary_role==BoundaryRole::consumer, "boundary import role differs");
+    begin_chunk(rows);
   }
-  void read_boundary_rows(RowInterval, std::span<std::byte>, std::span<std::byte>) override {
-    throw std::runtime_error("full-model boundary export unsupported");
+  void read_boundary_rows(RowInterval rows, std::span<std::byte> hc, std::span<std::byte> pre) override {
+    check(config_.boundary_role==BoundaryRole::producer, "boundary export role differs");
+    boundary_range(rows,hc.size(),pre.size());
+    cu(cuStreamSynchronize(stream_), "boundary export dependency failed");
+    cu(cuMemcpyDtoH(hc.data(),reinterpret_cast<CUdeviceptr>(array(layout_.hc,rows.begin-chunk_.begin)),hc.size()),"boundary hidden export failed");
+    cu(cuMemcpyDtoH(pre.data(),reinterpret_cast<CUdeviceptr>(array(layout_.pre,rows.begin-chunk_.begin)),pre.size()),"boundary pre-mix export failed");
   }
-  void write_boundary_rows(RowInterval, std::span<const std::byte>, std::span<const std::byte>) override {
-    throw std::runtime_error("full-model boundary import unsupported");
+  void write_boundary_rows(RowInterval rows, std::span<const std::byte> hc, std::span<const std::byte> pre) override {
+    check(config_.boundary_role==BoundaryRole::consumer, "boundary import role differs");
+    boundary_range(rows,hc.size(),pre.size());
+    cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(array(layout_.hc,rows.begin-chunk_.begin)),hc.data(),hc.size(),stream_),"boundary hidden import failed");
+    cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(array(layout_.pre,rows.begin-chunk_.begin)),pre.data(),pre.size(),stream_),"boundary pre-mix import failed");
+    cu(cuStreamSynchronize(stream_), "boundary import completion failed");
+  }
+  void boundary_range(RowInterval rows,std::size_t hc,std::size_t pre) const {
+    check(rows.begin>=chunk_.begin && rows.end<=chunk_.end && rows.end>rows.begin && rows.size()<=256 &&
+          hc==rows.size()*40960 && pre==rows.size()*16,"boundary row range/bytes differ");
   }
   V41Model(const PrefillGateInputs& inputs, model::ModelSession& session, const PrefillConfig& config,
            const WorkspaceModel& workspace_model, CUstream stream)
@@ -307,6 +320,7 @@ class V41Model final : public JointModelPort {
     check(inputs.activation != nullptr && native::valid_attention_profile(inputs.activation->attention_profile),
           "prefill attention profile differs");
     bind_layers(views, inputs.activation->attention_profile);
+    if(config_.boundary_role!=BoundaryRole::consumer) {
     embed_table_ = views.resident("resident.embed.weight.rank" + std::to_string(rank_), vocab_half * hidden * 2);
     token_map_.resize(vocab);
     const auto map_view = views.resident_view("resident.engram.token_map");
@@ -317,11 +331,12 @@ class V41Model final : public JointModelPort {
       check(cache->bytes >= config_.max_positions * sizeof(std::int64_t), "state.engram.token_cache differs");
       token_cache_ = static_cast<std::int64_t*>(cache->device);
     }
+    }
     allocate();
     create_modules(inputs);
     // V3's span head (§8.1 (B)/(C)): final rows, the w-row LM head over this
     // rank's BF16 vocab half, one all-gather with the ranks' valid rows.
-    span_head_ = std::make_unique<SpanHeadStage>(
+    if(config_.boundary_role!=BoundaryRole::producer) span_head_ = std::make_unique<SpanHeadStage>(
         attention_module_, views.resident("resident.norm.weight", hidden * 2),
         views.resident("resident.head.weight.rank" + std::to_string(rank_), vocab_half * hidden * 2), rank_,
         stream_);
@@ -741,7 +756,7 @@ class V41Model final : public JointModelPort {
   void bind_layers(const Views& views, native::V41AttentionProfile attention_profile) {
     const auto rope = views.resident_view("resident.rope.compressed");
     check(rope.bytes >= config_.max_positions * 32 * 2 * sizeof(float), "resident.rope.compressed is too short");
-    for (std::uint32_t layer = 0; layer < layer_count; ++layer) {
+    for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer) {
       auto& a = attention_[layer];
       a = MirageV41PrefillAttentionV1{};
       a.attention_profile = attention_profile;
@@ -820,7 +835,7 @@ class V41Model final : public JointModelPort {
       f.shared_w2 = views.layer(layer, "ffn.shared_experts.w2.weight", hidden * 2304);
       f.shared_w2_scale = views.layer(layer, "ffn.shared_experts.w2.scale", 160 * 72);
     }
-    for (std::size_t table = 0; table < 2; ++table) {
+    for (std::size_t table = 0; config_.boundary_role!=BoundaryRole::consumer && table < 2; ++table) {
       const std::uint32_t layer = table == 0 ? 1 : 14;
       auto& e = engram_[table];
       e = MirageV41PrefillEngramV1{};
@@ -840,6 +855,7 @@ class V41Model final : public JointModelPort {
     cu(cuMemAlloc(&base, layout_.bytes), "prefill workspace allocation failed");
     workspace_ = base;
     cu(cuMemsetD8(base, 0, layout_.bytes), "prefill workspace initialization failed");
+    if(config_.boundary_role!=BoundaryRole::consumer) {
     const auto rows = config_.super_chunk_rows;
     cu(cuMemAlloc(&tokens_device_, rows * sizeof(std::int64_t)), "token buffer allocation failed");
     void* host{};
@@ -858,11 +874,13 @@ class V41Model final : public JointModelPort {
     engram_workspace_bytes_ = mirage_v41_prefill_engram_workspace(static_cast<int>(span));
     check(engram_workspace_bytes_ != 0 && engram_workspace_at_ + engram_workspace_bytes_ <= layout_.phase_bytes,
           "Engram buffers exceed the phase region");
+    }
+    if(config_.boundary_role!=BoundaryRole::full_model) return;
     // Verify spans: V5's journals of <= max_span_rows rows (one per layer) and
     // the token-cache entries of the span (outside the Rule-H prefill term:
     // ~KB per layer).
     std::uint64_t journal_total = 0;
-    for (std::uint32_t layer = 0; layer < layer_count; ++layer) {
+    for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer) {
       journal_bytes_[layer] = mirage_v41_prefill_journal_bytes(static_cast<int>(layer), static_cast<int>(max_span_rows));
       check(journal_bytes_[layer] != 0, "V5 journal size differs");
       journal_at_[layer] = journal_total;
@@ -877,7 +895,7 @@ class V41Model final : public JointModelPort {
     const char* reason = nullptr;
     attention_module_ = mirage_v41_prefill_create(&reason);
     check(attention_module_ != nullptr, std::string("V5 create failed: ") + (reason ? reason : "?"));
-    for (std::uint32_t layer = 0; layer < layer_count; ++layer)
+    for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer)
       check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer), static_cast<int>(config_.sub_chunk_rows)) <=
                 layout_.phase_bytes,
             "V5 span workspace exceeds the phase region at layer " + std::to_string(layer));
@@ -905,6 +923,7 @@ class V41Model final : public JointModelPort {
     check(mirage_v41_prefill_ffn_owned(ffn_) == static_cast<int>(local_experts_),
           "V6 local Experts differ from the prefill configuration");
     for (auto& event : fences_) cu(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "fence event creation failed");
+    if(config_.boundary_role==BoundaryRole::consumer) return;
     cu(cuEventCreate(&engram_staged_, CU_EVENT_DISABLE_TIMING), "Engram staging event creation failed");
     engram_module_ = mirage_v41_prefill_engram_create(&reason);
     check(engram_module_ != nullptr, std::string("V9 Engram create failed: ") + (reason ? reason : "?"));
@@ -1439,6 +1458,18 @@ PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSessio
   PrefillConfig config;
   config.world = inputs.collectives.world ? inputs.collectives.world : 2U;
   config.max_positions = session.snapshot().max_positions;
+  if(inputs.pipeline) {
+    const auto& admitted=*inputs.pipeline;
+    const auto& projection=admitted.activation();
+    check(inputs.rank==admitted.spec.tp_rank && config.world==2,"prefill admitted rank differs");
+    config.layer_begin=admitted.spec.layer_begin; config.layer_end=admitted.spec.layer_end;
+    config.boundary_role=admitted.spec.stage==0?BoundaryRole::producer:BoundaryRole::consumer;
+    config.ced=true;
+    config.expert_backend=native::V41ExpertBackend::mxfp4_v1;
+    config.colsplit=false;
+    check_workspace(config,workspace_model,projection.budget_term("prefill_workspace"));
+    return config;
+  }
   const char* ced_env = std::getenv("MIRAGE_V41_CED");
   const std::string_view ced = ced_env ? ced_env : "";
   check(ced.empty() || ced == "0" || ced == "1", "MIRAGE_V41_CED must be 0 or 1");
@@ -1458,11 +1489,13 @@ constexpr std::size_t max_run_checkpoints = 32;
 
 struct PrefillSession::Impl final {
   Impl(const PrefillGateInputs& inputs, model::ModelSession& session, v4st::SessionStates& states)
-      : config(serving_config(inputs, session, workspace_model)),
+      : workspace_model(inputs.pipeline?native::V41ExpertBackend::mxfp4_v1:selected_expert_backend()),
+        config(serving_config(inputs, session, workspace_model)),
         collective(inputs.collectives, inputs.rank, stream.get()),
         port(inputs, session, config, workspace_model, stream.get()),
         store(*checked_pool(inputs), MIRAGE_V41_PREFILL_EXPERTS, span_sets(*checked_pool(inputs))),
-        checkpoints(states, config.layers),
+        present_layers(selected_layers(config)),
+        checkpoints(states, config.layers,present_layers),
         driver(config, port, store, collective, checkpoints, config.super_chunk_rows, max_run_checkpoints),
         joint_driver(config, port, store, collective),
         rank(inputs.rank), session(session), states(states) {
@@ -1477,22 +1510,24 @@ struct PrefillSession::Impl final {
         check(view.rank>=1 && view.shape[0]>0,"resident prefill state rank invalid");
         views.push_back({session.state_id(i),view.device,view.bytes,static_cast<std::size_t>(view.shape[0])});
       }
-      bindings.push_back(make_prefill_state_binding(views,session.snapshot().max_positions));
+      if(inputs.pipeline) bindings.push_back(make_prefill_state_binding(views,session.snapshot().max_positions,
+        StageSpec{inputs.pipeline->spec.stage,inputs.rank,config.layer_begin,config.layer_end}));
+      else bindings.push_back(make_prefill_state_binding(views,session.snapshot().max_positions));
     }
     if(!bindings.empty()) {
       session.bind_state(session.conversation_state(0).handle);
       port.publish_state(bindings[0]);
     }
-    port.cache_joint_bindings(bindings);
+    if(!inputs.pipeline) port.cache_joint_bindings(bindings);
     // Lever 1 (MIRAGE_V41_PREFILL_OVERLAP=1): Experts in arrival order; off by
     // default until measured (same bits either way).
-    driver.set_overlap(environment_switch("MIRAGE_V41_PREFILL_OVERLAP"));
+    driver.set_overlap(inputs.pipeline?inputs.pipeline->activation().profile.at("scheduling").at("prefill_overlap").get<bool>():environment_switch("MIRAGE_V41_PREFILL_OVERLAP"));
     // Step 2 (MIRAGE_V41_PREFILL_LOOKAHEAD=1): speculative reads of the next
     // on-demand layer's predicted Experts; off by default until measured.
-    driver.set_lookahead(environment_switch("MIRAGE_V41_PREFILL_LOOKAHEAD"));
+    driver.set_lookahead(inputs.pipeline?false:environment_switch("MIRAGE_V41_PREFILL_LOOKAHEAD"));
     // Verify spans' Expert misses (MIRAGE_V41_SPEC_FAULT=row0|all, default row0;
     // MIRAGE_V41_SPEC_FAULT_MAX=N caps the misses of rows >= 1 per verify span).
-    apply_spec_fault_environment(driver);
+    if(!inputs.pipeline) apply_spec_fault_environment(driver);
     // M2 phase timing (MIRAGE_V41_PREFILL_TRACE=1): serializes every phase,
     // for measurement windows only; one report per run on stderr.
     if (environment_switch("MIRAGE_V41_PREFILL_TRACE")) {
@@ -1501,6 +1536,11 @@ struct PrefillSession::Impl final {
     }
   }
 
+  static std::vector<std::uint32_t> selected_layers(const PrefillConfig& c) {
+    std::vector<std::uint32_t> layers;
+    for(auto layer=c.layer_begin;layer<c.execution_layer_end();++layer) layers.push_back(layer);
+    return layers;
+  }
   static PackageRuntime* checked_pool(const PrefillGateInputs& inputs) {
     const auto world = inputs.collectives.world ? inputs.collectives.world : 2U;
     check(inputs.runtime != nullptr && inputs.pool != nullptr && inputs.rank < world,
@@ -1509,11 +1549,12 @@ struct PrefillSession::Impl final {
   }
 
   OwnedStream stream;
-  const WorkspaceModel workspace_model{selected_expert_backend()};
+  const WorkspaceModel workspace_model;
   PrefillConfig config;
   HookCollective collective;
   V41Model port;
   PackageStore<mirage::PackageRuntime, mirage::ExpertKey, mirage::ExpertAdmission> store;
+  std::vector<std::uint32_t> present_layers;
   SessionCheckpoints checkpoints;
   PrefillDriver driver;
   JointDecodeDriver joint_driver;
@@ -1550,6 +1591,20 @@ PrefillResult PrefillSession::run(std::span<const std::int64_t> tokens,
   }
 }
 
+void PrefillSession::set_boundary_import(PrefillDriver::BoundaryTransfer f) { impl_->driver.set_boundary_import(std::move(f)); }
+void PrefillSession::set_boundary_export(PrefillDriver::BoundaryTransfer f) { impl_->driver.set_boundary_export(std::move(f)); }
+PrefillResult PrefillSession::run_consumer(std::uint64_t position,std::uint64_t rows,
+    std::span<const CheckpointTarget> checkpoints) {
+  check(binding_ready() && position==impl_->port.position() && rows>0 && rows<=max_tokens(),"consumer prefill state differs");
+  impl_->external_busy=true;
+  try {
+    cu(cuCtxSynchronize(),"previous consumer work failed");
+    auto result=impl_->driver.run_consumer(position,rows,checkpoints);
+    impl_->external_busy=false;
+    return result;
+  } catch(...) { impl_->external_failed=true; throw; }
+}
+
 std::uint64_t PrefillSession::max_tokens() const noexcept { return impl_->config.super_chunk_rows; }
 
 bool PrefillSession::ced() const noexcept { return impl_->config.ced; }
@@ -1566,6 +1621,7 @@ void PrefillSession::set_spec_fault_all(bool all) noexcept {
 }
 
 SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verify) {
+  check(impl_->config.boundary_role==BoundaryRole::full_model,"pipeline span/speculation is not admitted");
   check(!tokens.empty() && tokens.size() <= max_span_rows, "span size differs");
   check(binding_ready(), "prefill binding is not ready");
   impl_->external_busy = true;
@@ -1582,6 +1638,7 @@ SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verif
 }
 
 SpanHead PrefillSession::joint(std::span<const JointModelRow> rows) {
+  check(impl_->config.boundary_role==BoundaryRole::full_model,"pipeline joint decode is not admitted");
   check(binding_ready(), "joint binding is not ready");
   check(!rows.empty() && rows.size()<=max_span_rows,"joint extent invalid");
   for(std::size_t i=0;i<rows.size();++i) {

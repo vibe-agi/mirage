@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 
 #include "mirage/kernel_plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
@@ -131,6 +132,11 @@ struct ActivationInput final {
   // gate/up and down and gathers the rest (same bits as the replicated one).
   bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t,
                            void*) noexcept{};
+  // Host policy only; unset keeps the legacy environment selection.
+  std::optional<bool> lookahead_enabled;
+  bool use_lookahead(bool legacy_environment) const noexcept {
+    return lookahead_enabled.value_or(legacy_environment);
+  }
   V41AttentionProfile attention_profile{V41AttentionProfile::september_v1};
 };
 

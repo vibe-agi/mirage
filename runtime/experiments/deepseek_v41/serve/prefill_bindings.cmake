@@ -23,6 +23,7 @@ target_compile_features(mirage_deepseek_v41_prefill_bindings PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_prefill_bindings PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(mirage_deepseek_v41_prefill_bindings
   PUBLIC mirage_deepseek_v41_prefill_driver
+  PRIVATE mirage_deepseek_v41_target_manifest
   PRIVATE mirage_deepseek_v41_prefill_attention mirage_deepseek_v41_prefill_ffn
           mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_engram_rows
           mirage_deepseek_v41_long_context mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate

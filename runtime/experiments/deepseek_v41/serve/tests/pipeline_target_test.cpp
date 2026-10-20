@@ -1,4 +1,5 @@
 #include "pipeline_target.hpp"
+#include "pipeline_session.hpp"
 #include "sha256.hpp"
 #include <cstdlib>
 #include <filesystem>
@@ -56,9 +57,26 @@ int main(int argc,char** argv) {
     // Optional real-artifact gate for independently built/verified new subsets.
     if (argc==5 && std::string(argv[1])=="--admit") {
       auto admitted=admit_pipeline_rank(read_pipeline_target(argv[2]),std::stoul(argv[3]),argv[4]);
-      admitted.verify_unchanged(); check(admitted.spec.tp_rank<2 && admitted.spec.layer_end-admitted.spec.layer_begin==20,"admitted stage differs");
+      admitted.verify_unchanged();
+      const auto& projection=admitted.activation();
+      check(projection.activation_manifest==fs::absolute(argv[4]).lexically_normal(),"activation path not retained");
+      check(projection.profile.at("stage_spec").at("stage")==admitted.spec.stage,"profile not retained");
+      const auto banks=pipeline_bank_config(admitted);
+      check(banks.count==4 && banks.max_reserved_bytes==projection.budget_term("runtime_state_bank"),"admitted bank budget differs");
+      check(banks.lane_state_buffers.size()==(admitted.spec.stage==0?3U:6U),"stage lane inventory differs");
+      for(const auto& id:banks.lane_state_buffers) {
+        const auto layer=std::stoul(id.substr(std::string("state.layer.").size()));
+        check(layer>=admitted.spec.layer_begin && layer<admitted.spec.layer_end,"foreign lane state admitted");
+      }
+      auto changed=admitted; changed.spec.stage^=1;
+      rejects([&]{static_cast<void>(changed.activation());});
+      changed=admitted; changed.attention_profile=V41AttentionProfile::september_v1;
+      rejects([&]{changed.verify_unchanged();});
+      check(admitted.spec.tp_rank<2 && admitted.spec.layer_end-admitted.spec.layer_begin==20,"admitted stage differs");
       std::cout<<"admitted "<<admitted.global_rank<<" cache="<<admitted.cache_slots<<"\n"; return 0;
     }
+    AdmittedPipelineRank forged;
+    rejects([&]{static_cast<void>(forged.activation());});
     const auto dir=fs::canonical(fs::temp_directory_path())/("mirage-pipeline-target-"+std::to_string(::getpid())); fs::create_directory(dir);
     struct Cleanup { fs::path p; ~Cleanup(){fs::remove_all(p);} } cleanup{dir};
     const auto child=::fork(); check(child>=0,"fixture fork failed");
