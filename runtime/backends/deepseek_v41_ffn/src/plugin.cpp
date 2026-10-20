@@ -5112,7 +5112,12 @@ bool lookahead_ids(const ActivationInput* activation, const std::uint64_t sessio
   ResidentInstance* instance = nullptr;
   {
     auto& registry = lookahead_registry();
-    const std::lock_guard lock(registry.mutex);
+    std::unique_lock lock(registry.mutex, std::defer_lock);
+    if (wait_us == 0) {
+      if (!lock.try_lock()) return false;
+    } else {
+      lock.lock();
+    }
     for (const auto& entry : registry.entries) {
       if (entry.first == activation) instance = entry.second;
     }
@@ -5123,7 +5128,12 @@ bool lookahead_ids(const ActivationInput* activation, const std::uint64_t sessio
   const auto& look = *instance->lookahead;
   Lookahead::Stamp stamp;
   {
-    const std::lock_guard lock(instance->submission);
+    std::unique_lock lock(instance->submission, std::defer_lock);
+    if (wait_us == 0) {
+      if (!lock.try_lock()) return false;
+    } else {
+      lock.lock();
+    }
     stamp = look.stamps[layer];
   }
   if (!stamp.valid || stamp.session != session_id || stamp.position != position) return false;

@@ -169,6 +169,12 @@ int main() {
     Buffer workspace(kWorkspace), ids_off(kTopK * 4), weights_off(kTopK * 4), ids_on(kTopK * 4),
         weights_on(kTopK * 4), ids_reference(kTopK * 4), weights_reference(kTopK * 4);
     Instance off(nodes, false), on(nodes, true);
+    std::array<std::int32_t, 12> sentinel{};
+    sentinel.fill(-12345);
+    auto prelaunch = sentinel;
+    require(!native::lookahead_ids(&on.activation, kSession, 100, 0, prelaunch.data(), 0),
+            "a zero-wait lookahead was reported before any launch");
+    require(prelaunch == sentinel, "a pre-launch zero-wait query changed the output");
     std::size_t compared = 0, lookahead_checked = 0, unavailable = 0;
     for (int step = 0; step < kSteps; ++step) {
       for (int layer = 0; layer < kLayers; ++layer) {
@@ -193,12 +199,23 @@ int main() {
         require(!native::lookahead_ids(&on.activation, kSession, position + 1, layer, look.data(), 1000) &&
                     !native::lookahead_ids(&on.activation, kSession + 1, position, layer, look.data(), 1000),
                 "a lookahead was reported for another launch");
+        auto zero_look = sentinel;
+        require(!native::lookahead_ids(&on.activation, kSession, position + 1, layer, zero_look.data(), 0),
+                "a zero-wait lookahead was reported for another position");
+        require(zero_look == sentinel, "a wrong-position zero-wait query changed the output");
+        require(!native::lookahead_ids(&on.activation, kSession + 1, position, layer, zero_look.data(), 0),
+                "a zero-wait lookahead was reported for another session");
+        require(zero_look == sentinel, "a wrong-session zero-wait query changed the output");
         const bool ready = native::lookahead_ids(&on.activation, kSession, position, layer, look.data(), 100000);
+        // The positive wait confirms completion on the separate lookahead stream.
+        const bool zero_ready = native::lookahead_ids(&on.activation, kSession, position, layer, zero_look.data(), 0);
+        require(zero_ready == ready, "zero-wait availability differs after waiting for lookahead completion");
         // Step 0: L+1 and L+2 have not launched yet, so no target weights are
         // known; the last layer never has a target.
         if (step == 0 || layer == kLayers - 1) {
           require(!ready, step == 0 ? "a lookahead was reported before its target layers' first launch"
                                     : "the last layer reported a lookahead");
+          require(zero_look == sentinel, "an unavailable zero-wait query changed the output");
           ++unavailable;
           continue;
         }
@@ -208,6 +225,7 @@ int main() {
           if (target >= kLayers) {
             for (int slot = 0; slot < kTopK; ++slot) {
               require(look[depth * kTopK + slot] == -1, "a target past the last layer has ids");
+              require(zero_look[depth * kTopK + slot] == -1, "a zero-wait target past the last layer has ids");
             }
             continue;
           }
@@ -219,6 +237,9 @@ int main() {
           check(cudaMemcpy(expected.data(), ids_reference.data, sizeof(expected), cudaMemcpyDeviceToHost), "ref");
           require(std::memcmp(expected.data(), look.data() + depth * kTopK, sizeof(expected)) == 0,
                   "lookahead ids differ at layer " + std::to_string(layer) + " depth " + std::to_string(depth + 1));
+          require(std::memcmp(expected.data(), zero_look.data() + depth * kTopK, sizeof(expected)) == 0,
+                  "zero-wait lookahead ids differ at layer " + std::to_string(layer) + " depth " +
+                      std::to_string(depth + 1));
           ++lookahead_checked;
         }
       }
