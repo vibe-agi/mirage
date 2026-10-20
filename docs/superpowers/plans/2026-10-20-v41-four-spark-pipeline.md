@@ -176,13 +176,15 @@ def test_subset_copies_only_selected_parent_bytes(tmp_path):
 
 ## Task 4: Stage budget and C++ admission
 
-**Files:** create `deepseek_v41_pipeline_profile.py`, `serve/pipeline_target.{hpp,cpp}`, `tests/test_deepseek_v41_pipeline_profile.py`, `serve/tests/pipeline_target_test.cpp`; update owning CMake files and narrow shared budget helpers.
+**Files:** create `deepseek_v41_pipeline_profile.py`, `serve/pipeline_target.{hpp,cpp}`, `tests/test_deepseek_v41_pipeline_profile.py`, `serve/tests/pipeline_target_test.cpp`; update owning CMake files and narrow shared budget/attention-selection helpers. Add the same-pass local-binding handoff to `pipeline/package.py` and its covering tests.
 
 **Consumes:** Tasks 2–3; existing Rule H derivation, composition/source validation and native attention selector.
 
 **Produces:** pure profile functions from the spec; C++ `PipelineTarget`, `AdmittedPipelineRank`, `read_pipeline_target(path)` and `admit_pipeline_rank(target, global_rank, activation_path) -> AdmittedPipelineRank`. A successful result owns retained identities/FD checks needed through activation.
 
 - [ ] Build arithmetic fixtures from Task 2 stage plans. Derive resident bytes from selected views/pack extents; use actual stage-state descriptors. Assert four 1M banks, 20 domains, 3,840 blocks, 192 stream slots and both 8-GiB reserves.
+- [ ] Add optional external `binding_output` to materialization/transfer verification without changing the portable receipt. Build the existing local-binding schema from the same payload verification pass and complete metadata closure; retain verified FD identities through publication. Cover no additional payload reads, legitimate publication identity continuity, and intervening replacement/modification rejection with tiny generic packages. Do not fabricate native payload acceptance.
+- [ ] Pin that local binding in the target/activation and consume it in C++ admission. Physical `maximum_slots` may include 3,840 cache slots plus 192 stream slots; logical expert count remains 3,840. Reuse source-architecture attention selection after strict target validation without constructing a fake pair-shaped manifest.
 - [ ] Add mutation tests that recompute document digests after changing stage, TP rank, parent composition, patch subset, resident bytes, bank capacity, transport reserve or one expert coordinate; admission must still reject.
 - [ ] Run the Python suite and new `mirage_deepseek_v41_pipeline_target_test` before implementation; expected failures are missing profile/admission APIs.
 - [ ] Implement the new profile kind and independent C++ ledger. Reuse block geometry and existing 1017 arithmetic selector. Validate actual retained subset/parent joins and current file identities before plugin registration.
@@ -249,7 +251,9 @@ last.boundary_role = BoundaryRole::consumer;
 ```
 
 - [ ] Run the new fixture before adding these fields; record failure.
+- [ ] Add an explicit consumer execution path from admitted absolute position/row count/checkpoints. It must accept no fabricated token span and preserve existing full-model/producer token-count validation.
 - [ ] Extend the planner to emit `boundary_import`/`boundary_export` at chunk edges, omit embedding on consumer, iterate only selected layers, and stop prefetch/lookahead at `layer_end`. Preserve global CED cone calculations against layer 39.
+- [ ] Assert consumer traces omit request-start `engram_prefetch` too. Stage-specific construction must omit the old rank-0 Engram service on stage 1.
 - [ ] Add model-port operations with explicit row ranges:
 
 ```cpp

@@ -100,8 +100,10 @@ Create `runtime/experiments/deepseek_v41/pipeline/package.py`:
 def plan_stage_subset(parent: Path, *, spec: StageSpec,
                       acceptance: Path) -> dict: ...
 def materialize_stage_subset(parent: Path, *, spec: StageSpec,
-                             acceptance: Path, output: Path) -> dict: ...
-def verify_stage_subset(stage: Path, *, acceptance: Path) -> dict: ...
+                             acceptance: Path, output: Path,
+                             binding_output: Path | None = None) -> dict: ...
+def verify_stage_subset(stage: Path, *, acceptance: Path,
+                        binding_output: Path | None = None) -> dict: ...
 ```
 
 The parent supplies previously accepted **already patched** native TP2 payload/package evidence; its current runtime binding need not be represented as valid if it has drifted. Preserve its authenticated source lock, selected composition, full overlay manifest, parent root/plan/receipt pins and existing byte-validation evidence as explicitly historical parent evidence. Copy only the selected resident views and 3,840 whole expert blocks into new immutable packs. Keep original global expert IDs, source view hashes and parent extent coordinates. Rank-0 Engram artifacts are present only on stage-0 TP0. Shared RoPE literals may be copied unchanged where referenced.
@@ -111,6 +113,19 @@ The new `subset-receipt.json` kind is `mirage.v41.pipeline-subset-receipt`, sche
 Patch layers 10–19 reside in stage 0; layers 20–35 in stage 1. Their existing TP2 column-half bytes and scales are copied unchanged. The complete selected patch remains the model's composition; a stage only contains its affected subset. Do not reapply or rewrite the patch, silently create a base-only stage, or invent new patch provenance.
 
 Read each selected parent extent once during construction, compare its inherited hash while copying, then verify each newly materialized destination's bytes once. Destination transfer verification is also required once per new destination. Reuse these receipts and unchanged-file evidence for later runtime builds/releases. Do not reread/hash complete old parent packs to republish the runtime. If original acceptance lacks continuity for a selected extent, its construction-time comparison to the inherited authenticated expected hash supplies current evidence for that selected extent; it does not certify unrelated parent bytes. Treat a subset derived from a parent with the known binding/profile discrepancy as a new subset adoption, not a valid current parent runtime approval. If authenticated expected extent/metadata authority is unavailable, publication fails; a runtime change cannot repair missing model authority.
+
+When `binding_output` is supplied, produce the existing machine-local
+`ModelLocalBindingReceipt` outside the immutable portable package. Its payload
+identities must come from that same successful byte-verification pass, with
+retained FD/identity continuity through publication and binding. Join the complete
+generic package-file closure and verify its small metadata contracts. A fresh
+stat after losing verification continuity is insufficient to mark content
+verified. Do not call a second full-payload verifier or introduce an unchecked
+generic `already_verified` switch. A transfer needs its own local binding from
+its one-time destination verification. Binding publication failures must not
+produce an accepted local deployment record or overwrite an unrelated record.
+The activation and target pin the actual binding; later startup retains/checks
+those identities without rereading unchanged payloads.
 
 ## Stage profile and memory
 
@@ -129,6 +144,12 @@ Use kind `deepseek-v41-native-pipeline-stage-profile`, schema 1, with the existi
 Retain four positions of 1,048,576, the existing 8-GiB OS floor and 8-GiB additional host reserve. Sum the actual resident-device-copy, stage prefill arrays/scratch, bank payloads, checkpoint bytes, local NCCL buffers, pipeline staging and registered transport buffers. Stage 0 and stage 1 have different histories and nonmodel allocations; they need separate budgets. Keep the existing declared per-node scratch contracts. C++ admission independently recomputes the same ledger.
 
 For complete expert residency, require an admitted cache of 3,840 blocks plus the declared stream ring and reserves on every host. If that does not fit, retain the correct bounded cache and measure misses; do not shrink context or reserves to advertise residency.
+
+The physical slot cap therefore permits `3,840 + 192` cache/stream slots while
+the logical expert count remains 3,840. Do not change the logical inventory to
+make an old physical-slot cap pass. Disk-backed Engram artifact lengths are
+distinct from their actual bounded lookup/cache allocations; account for the
+latter using the existing runtime policy.
 
 ## Pipeline transport and transaction protocol
 
@@ -194,6 +215,13 @@ A full 32,768-row boundary is 1,342,701,568 bytes per lane but is never allocate
 
 Extend `PrefillConfig` with explicit execution range and boundary role while retaining `layers=40`, `first_decoder_layer=20` and global IDs. Normal full-model execution remains `[0,40)`. Add `begin_boundary_chunk`, `read_boundary_rows` and `write_boundary_rows` to the stage binding API; do not make a fake embedding for stage 1. The planner emits embedding only for stage 0/full-model, iterates only admitted stage layers and invokes boundary export/import at chunk edges. Stop stage-0 lookahead at layer 19.
 
+The consumer also needs an execution entry driven by the admitted absolute
+position, row count and checkpoint list. It receives no prompt-token span.
+Preserve the full-model/producer token-count checks, but do not fabricate tokens
+or add a token-history wire payload solely to satisfy the old driver signature.
+Suppress request-start Engram prefetch as well as layer Engram/embedding work,
+and do not construct the old rank-0 Engram service on the stage-1 consumer.
+
 `make_prefill_state_binding(..., StageSpec)` validates exactly the stage's state inventory. `layout_v41` already classifies individual views; reuse it. Keep checkpoint indexing by global layer number, capture only present layers, and verify that every checkpoint-held region is captured before close. Preserve native resident bind-without-copy behavior. [Current whole-model binding](../../../runtime/experiments/deepseek_v41/serve/prefill_state_binding.hpp#L49), [checkpoint adapter](../../../runtime/experiments/deepseek_v41/serve/prefill_checkpoints.hpp#L19).
 
 ## Four logical banks and completion
@@ -212,7 +240,7 @@ Health admission aggregates all four hosts: minimum available memory, OR of refu
 
 Use new pipeline target/release kinds, not four entries passed to pair-only schemas:
 
-- Target: schema 1, kind `mirage.v41.pipeline-target`; selected source/composition/layout and execution profile; ordered four-rank package/activation/profile/subset pins; topology and performance/transport policy digests.
+- Target: schema 1, kind `mirage.v41.pipeline-target`; selected source/composition/layout and execution profile; ordered four-rank package/activation/profile/subset/local-binding pins; topology and performance/transport policy digests.
 - Release: schema 1, kind `mirage.v41.native.pipeline-release`; four actual local runtime build receipts and stage-package identities; immutable ordered topology; target digest. A release without completed GPU evidence remains a candidate.
 - Generation: schema 1, kind `mirage.v41.native.pipeline-generation`; four host launch/ownership records, two TP links, two pipeline links, fresh generation/connection nonces and one frontend endpoint.
 
