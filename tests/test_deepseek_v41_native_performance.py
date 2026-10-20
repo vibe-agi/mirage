@@ -350,3 +350,43 @@ def test_runtime_status_rejects_rdma_device_drift(tmp_path, monkeypatch, fault):
     guard.put(tmp_path/'lease.json', dict(boot_id='boot-a', received_at=100))
     monkeypatch.setattr(guard, 'inspect_container', lambda *a, **kw: row)
     with pytest.raises((OSError, guard.GuardError)): guard.observe_status(tmp_path)
+
+
+def _runner_before_create(tmp_path, monkeypatch, fault):
+    from test_deepseek_v41_nvfp4_deploy import _guard_sample
+    intent, _ = _rdma_owned_container(tmp_path, monkeypatch, fault)
+    for name in ('container.json','create-intent.json','create-terminal.json'):
+        (tmp_path/name).unlink()
+    intent['create_argv'] = ['docker','create','CPU-fake-image']
+    guard.put(tmp_path/'intent.json', intent)
+    guard.put(tmp_path/'lease.json', dict(boot_id='boot-a', received_at=100))
+    guard.put(tmp_path/'launch.json', dict(launched=True))
+    monkeypatch.setattr(guard, 'process_identity', lambda pid: dict(pid=pid, boot_id='boot-a'))
+    monkeypatch.setattr(guard, 'telemetry', lambda intent: _guard_sample(now=100, observed_at=100))
+    monkeypatch.setattr(guard, 'inspect_container', lambda *a, **kw: None)
+    docker_calls = []
+    monkeypatch.setattr(guard, 'run', lambda argv, **kw:
+                        docker_calls.append(argv) or subprocess.CompletedProcess(argv, 1))
+    return docker_calls
+
+
+@pytest.mark.parametrize('fault', ['missing','type','major','minor'])
+def test_runner_precreate_device_fault_closes_without_uncertain_submission(tmp_path, monkeypatch, fault):
+    docker_calls = _runner_before_create(tmp_path, monkeypatch, fault)
+    with pytest.raises((OSError, guard.GuardError)): guard.runner(tmp_path)
+    assert docker_calls == []
+    assert not (tmp_path/'create-intent.json').exists()
+    stopped = guard.get(tmp_path/'stop.json')
+    assert stopped['confirmed_stopped'] and not stopped['pending_launch']
+    assert guard.cleanup(tmp_path, 'repeat cleanup') == stopped
+
+
+def test_runner_uncertain_docker_submit_still_requires_positive_closure(tmp_path, monkeypatch):
+    docker_calls = _runner_before_create(tmp_path, monkeypatch, 'healthy')
+    with pytest.raises(guard.GuardError, match='create failed or uncertain'): guard.runner(tmp_path)
+    assert docker_calls == [['docker','create','CPU-fake-image']]
+    assert (tmp_path/'create-intent.json').exists() and not (tmp_path/'create-terminal.json').exists()
+    stopped = guard.get(tmp_path/'stop.json')
+    assert not stopped['confirmed_stopped'] and stopped['pending_launch']
+    repeated = guard.cleanup(tmp_path, 'repeat cleanup')
+    assert not repeated['confirmed_stopped'] and repeated['pending_launch']

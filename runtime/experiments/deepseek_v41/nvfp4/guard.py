@@ -583,8 +583,8 @@ def runner(state):
         put(state/'telemetry.json',baseline)
         with locked(state, deadline=boottime()+5):
             authority(state,lock_held=True)
+            verify_devices(intent.get('host_devices',[]))
             put(state/'create-intent.json', {'process': process_identity(os.getpid()), 'at':boottime()})
-        verify_devices(intent.get('host_devices',[]))
         created = run(intent['create_argv'], seconds=15)
         if created.returncode:
             raise GuardError('container create failed or uncertain')
