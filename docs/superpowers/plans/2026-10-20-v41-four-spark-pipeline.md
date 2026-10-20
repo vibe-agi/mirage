@@ -272,7 +272,7 @@ Full-model adapters reject boundary operations; pipeline adapters implement them
 
 ## Task 7: Native stage executor and boundary copies
 
-**Files:** create `serve/pipeline_session.{hpp,cpp}`, `pipeline_serving.{hpp,cpp}`; update `prefill_bindings.{hpp,cpp}`, narrow activation glue in `v41_serve.cpp`, and stage-bounded lookahead in `runtime/backends/deepseek_v41_ffn/src/plugin.cpp`; add CUDA pipeline gate target.
+**Files:** create `serve/pipeline_session.{hpp,cpp}`, `pipeline_serving.{hpp,cpp}`; update `prefill_bindings.{hpp,cpp}`, narrow activation glue in `v41_serve.cpp`, and stage-bounded lookahead in `runtime/backends/deepseek_v41_ffn/src/plugin.cpp`; add CUDA pipeline gate target. Extend `pipeline_target.{hpp,cpp}` and its covering tests only for the retained, admitted activation/source/profile projection described below.
 
 **Consumes:** Tasks 1–6; existing native plugins, `ModelSession`, `TokenSampler`, `OwnerStore` and `PrefillSession`.
 
@@ -291,6 +291,23 @@ struct PipelineRankResources {
 PipelineRankResources activate_pipeline_rank(
     const AdmittedPipelineRank&, const CollectiveHooks&);
 ```
+
+The two-argument activation entry obtains its canonical activation path, original
+source identity and validated stage profile through a read-only projection backed
+by the admitted rank's retained snapshot. These inputs must originate in
+`admit_pipeline_rank`; a second unrelated caller path or mutable unverified facts
+must not redirect activation. Preserve retained checks before registration and
+after the ordinary loader, and retain that owner through runtime teardown. The
+original source layout is the source-lock audit layout, distinct from the
+composed native plan layout.
+
+Build the stage's `ConversationStateConfig` from its admitted profile: four banks,
+the actual `runtime_state_bank` budget, and only selected lane-state IDs. Stage 0
+uses top-k sources 2/8/14; stage 1 uses 20/24/28/32/36 plus candidate20. Do not call
+the old full-model `resident_config` unchanged, fabricate a sibling budget file,
+or relax the generic runtime's missing-state rejection. Apply the admitted
+scheduling policy explicitly; environment defaults must not enable unadmitted
+lookahead or adaptive prefill.
 
 `PipelineStageSession` owns one ordinary ModelSession, local SessionStates, prefill binding and stage-1 sampler. `PipelineBridge` exposes:
 

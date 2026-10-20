@@ -224,6 +224,20 @@ and do not construct the old rank-0 Engram service on the stage-1 consumer.
 
 `make_prefill_state_binding(..., StageSpec)` validates exactly the stage's state inventory. `layout_v41` already classifies individual views; reuse it. Keep checkpoint indexing by global layer number, capture only present layers, and verify that every checkpoint-held region is captured before close. Preserve native resident bind-without-copy behavior. [Current whole-model binding](../../../runtime/experiments/deepseek_v41/serve/prefill_state_binding.hpp#L49), [checkpoint adapter](../../../runtime/experiments/deepseek_v41/serve/prefill_checkpoints.hpp#L19).
 
+Stage activation consumes a read-only admitted projection containing its validated
+activation path, original source identity and stage profile, backed by retained
+admission snapshots. Keep the admission owner and the ordinary loader's bound
+file owners through activation and runtime teardown; check retained identities
+before registration and after loading. The original audited source layout and
+the composed native plan layout remain distinct.
+
+The four-bank runtime configuration uses the stage profile's actual
+`runtime_state_bank` budget and only present lane scratch: top-k layers 2/8/14 in
+stage 0, and top-k layers 20/24/28/32/36 plus candidate20 in stage 1. The generic
+runtime must continue rejecting absent state IDs. Pipeline activation follows
+its admitted scheduling policy rather than inheriting incompatible environment
+defaults.
+
 ## Four logical banks and completion
 
 Create `PipelineStates`, a decorator over local `v4st::SessionStates`, with the same method signatures used by `SessionReplica` and its service adapter. It forwards queries/hints to the local store and mirrors `select/reset/fork/restore/checkpoint` to the lane's stage-1 store. A mirrored mutator first validates/applies remotely, applies locally, then compares the resulting inventory; any intervening failure poisons the pipeline. Prefill's internal open/capture/close stays local to each stage and uses the identical transmitted checkpoint list.
