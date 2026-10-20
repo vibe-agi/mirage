@@ -123,7 +123,11 @@ void bank_operations() {
   Lane c(0); c.producer.select(0); c.advance(4); c.producer.checkpoint(st::CheckpointKind::periodic);
   c.peer.corrupt=true; rejects([&]{c.producer.reset(0,false);});
   check(c.local.failed && c.remote.failed);
-
+  Lane d(0); d.advance(4);
+  d.ls.checkpoint(st::CheckpointKind::periodic);d.rs.checkpoint(st::CheckpointKind::shared_prefix);
+  check(d.local.actual(0)==d.remote.actual(0));
+  check(d.producer.digest()!=d.consumer.digest()); // kind is logical state
+  rejects([&]{d.producer.select(0);});
 }
 
 #ifdef MIRAGE_PIPELINE_REPLICA_TEST
@@ -175,7 +179,9 @@ void four_worker_barrier(ReplyFault::Mode mode, bool remote_failure=false, bool 
   Replica leader(a.producer,&link.end(0),lane_hooks(a)),follower(b.producer,nullptr,lane_hooks(b));
   std::exception_ptr follower_error;
   std::thread worker([&]{try {follower.follow(reply);} catch(...) {follower_error=std::current_exception();}});
-  bool failed=false;std::size_t published=0;
+  bool failed=false,unexpected_success=false;std::size_t published=0,progress=0;
+  tp::ReplicaSlotModel<PipelineStates> model(leader,0);
+  mirage::model_service::SessionEngine engine({&model},100000);
   leader.on_token_step=[&]{++published;};
   try {
     leader.negotiate();leader.select(0); // passive: no completion to read
@@ -183,7 +189,16 @@ void four_worker_barrier(ReplyFault::Mode mode, bool remote_failure=false, bool 
     a.peer.fail_compute=remote_failure;
     if(draw_disagreement) b.peer.drawn=43;
     const std::int64_t token=7;
-    leader.run(0,std::span(&token,1),true,tp::SamplingWords{1,2,3});
+    if(remote_failure) {
+      mirage::model_service::GenerateCommand command{"fail",0,0,mirage::model_service::history_digest_seed,
+          {7,8,9},{99999},3};
+      mirage::model_service::GenerateObserver observer;
+      observer.progress=[&](auto){++progress;};observer.prefilled=[&](auto,auto){++progress;};
+      observer.token=[&](auto){++published;return true;};
+      std::atomic_bool cancel{false};
+      engine.generate(command,observer,cancel);
+      unexpected_success=true;
+    } else leader.run(0,std::span(&token,1),true,tp::SamplingWords{1,2,3});
     if(mode==ReplyFault::duplicate) leader.reset(0,false);
     leader.close();
   } catch(...) {failed=true;link.abort();}
@@ -192,7 +207,8 @@ void four_worker_barrier(ReplyFault::Mode mode, bool remote_failure=false, bool 
     check(!failed && !follower_error && published==1 && reply.completions==2);
     const auto d=a.producer.digest();check(d==b.producer.digest() && d==a.consumer.digest() && d==b.consumer.digest());
   } else {
-    check(failed);
+    check(failed && !unexpected_success);
+    if(remote_failure) check(progress==0 && engine.history(0).empty() && a.local.position()==1 && a.remote.position()==1);
     check(published==((mode==ReplyFault::duplicate || mode==ReplyFault::close_missing)?1U:0U));
     check(a.local.failed && a.remote.failed);
     check(b.local.failed && b.remote.failed);

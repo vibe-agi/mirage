@@ -436,6 +436,7 @@ class SessionReplica final {
   }
   // Commit the last verify's served rows (rank 1 replays it); a no-op without one.
   void resolve() {
+    CompletionScope completion_scope(*this);
     require_negotiated();
     if (!pending_) return;
     const auto kept = pending_->served;
@@ -465,6 +466,7 @@ class SessionReplica final {
   // Resident extensions must preserve state; errors propagate to pair abort.
   void run_model(std::uint32_t flags, std::span<const std::int64_t> values,
                  const std::function<void()>& local) {
+    CompletionScope completion_scope(*this);
     require(static_cast<bool>(local), "model extension callback missing");
     resolve();
     transmit(session_model, flags, position(), values);

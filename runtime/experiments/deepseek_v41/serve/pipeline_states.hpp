@@ -58,6 +58,7 @@ class PipelineStates final {
     try {
       available(); require(link_!=nullptr && c.key.tp_rank==rank_ && c.key.transaction==sequence_ &&
         c.key.slot==active() && c.final_position==snapshot(active()).position &&
+        c.key==link_->last_completion().key && c.token==link_->last_completion().token &&
         c.bank_digest==link_->last_completion().bank_digest && c.bank_digest==digest(),
         "pipeline completed inventory differs");
     } catch(...) {abort();throw;}

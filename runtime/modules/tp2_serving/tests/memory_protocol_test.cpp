@@ -198,6 +198,8 @@ struct BankStates {
   std::uint64_t capacity(std::size_t) const { return 100; }
   bool lost(std::size_t) const { return false; }
   std::uint64_t best(std::size_t, std::uint64_t) const { return 0; }
+  // This scalar fixture has no checkpoint storage and never requests one.
+  std::size_t checkpoint_limit(std::size_t) const { return 0; }
   std::optional<Kind> wanted(std::uint64_t) const { return std::nullopt; }
   std::uint64_t next_boundary(std::uint64_t, std::uint64_t to) const { return to; }
   void checkpoint(Kind) {}
