@@ -132,6 +132,10 @@ struct ActivationInput final {
   bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t,
                            void*) noexcept{};
   V41AttentionProfile attention_profile{V41AttentionProfile::september_v1};
+  // Package decision: the expert catalog does not fit the arena, so decode
+  // should prefetch the next layers. MIRAGE_V41_LOOKAHEAD, when set to 0 or
+  // 1, overrides this. The kernel still implements this model's router.
+  bool lookahead{};
 };
 
 // Official ParallelEmbedding / ParallelHead vocabulary half per TP2 rank and

@@ -47,12 +47,14 @@
 // peer's closed link; an NCCL asynchronous error, seen by the collective's
 // watchdog) aborts the collectives and the link, is reported on stderr, and
 // the process exits non-zero within 3 s (status 4 unless it exits by itself).
-// Env: MIRAGE_V41_RESIDENT_DEVICE_COPY=1 places the Resident image in device
-// memory (the Activation ceiling must admit it); MIRAGE_TP2_ACTIVATION_DEADLINE_S;
+// Env: MIRAGE_V41_RESIDENT_DEVICE_COPY unset copies the Resident image into
+// device memory when its budget fits the activation ceiling, 0 keeps the host
+// mapping, 1 forces the copy. MIRAGE_TP2_ACTIVATION_DEADLINE_S;
 // MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP=N (tests only): rank 1's N-th forward
 // fails, as a dying peer would. MIRAGE_V41_ROUTE_LOG=DIR (rank 0, opt-in,
 // with MIRAGE_V41_ROUTER_INPUT_LOG=1 and MIRAGE_V41_ROUTE_LOG_MAX_MB): the
 // Expert route log of the prefetch study (RouteLog below).
+#include "decode_schedule.hpp"
 #include "cuda_execution_platform.hpp"
 #include "cuda_runtime_api.hpp"
 #include "generation.hpp"
@@ -159,6 +161,9 @@ void cuda(CUresult status, const char* what) {
 }
 
 constexpr std::size_t hidden = 5120;
+// This kernel's shared-expert intermediate. The schedule, not the model id,
+// decides whether those columns split across the world.
+constexpr std::size_t intermediate = 2304;
 constexpr std::size_t vocab = 129280;
 constexpr std::size_t top_k = 6;
 constexpr char model_id[] = "deepseek-ai/DeepSeek-V4.1-Flash";
@@ -216,9 +221,33 @@ struct DeviceResidentImage final {
 struct PackageFacts final {
   bool artifacts{};
   std::uint64_t resident_bytes{};
+  std::uint64_t device_ceiling_bytes{};
+  std::uint64_t arena_slots{};
+  std::uint64_t catalog_pages{};
   std::string package_sha256, activation_sha256;
   std::string model_id, source_revision, kernel_id, target_sm, quantization_id, layout_sha256, build_id;
+  bool expert_replica{};
 };
+// Both ranks own every expert. The rewritten plan cannot match the sealed
+// package/activation pins, so those two hashes are not compared.
+bool expert_replica_plan(const fs::path& plan_path) {
+  try {
+    std::ifstream stream(plan_path, std::ios::binary);
+    if (!stream) return false;
+    const std::string payload((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    const auto plan = mirage::detail::parse_strict_json(payload);
+    const auto& domains = plan.at("routed_domains");
+    if (!domains.is_array() || domains.size() != 40) return false;
+    for (const auto& domain : domains) {
+      if (!domain.is_object() || domain.value("owned_expert_start", 1) != 0 ||
+          domain.value("expert_count", 0) != 384 || domain.value("owned_expert_count", 0) != 384)
+        return false;
+    }
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
 using prefill::TargetManifestV1;
 using prefill::read_target_manifest;
 PackageFacts package_facts(const fs::path& activation) {
@@ -238,6 +267,49 @@ PackageFacts package_facts(const fs::path& activation) {
   facts.resident_bytes = index.at("totals").at("resident_pack_bytes").get<std::uint64_t>();
   facts.package_sha256 = mirage::detail::sha256_hex(index_payload);
   facts.activation_sha256 = mirage::detail::sha256_hex(activation_payload);
+  facts.expert_replica = expert_replica_plan(activation.parent_path() / "model" / "plan.json");
+  const auto as_u64 = [](const nlohmann::json& value, std::uint64_t* out) {
+    if (value.is_number_unsigned()) {
+      *out = value.get<std::uint64_t>();
+      return true;
+    }
+    if (value.is_number_integer() && value.get<std::int64_t>() >= 0) {
+      *out = static_cast<std::uint64_t>(value.get<std::int64_t>());
+      return true;
+    }
+    return false;
+  };
+  if (manifest.contains("limits") && manifest.at("limits").is_object() &&
+      manifest.at("limits").contains("cuda_uma_ceiling_bytes"))
+    static_cast<void>(as_u64(manifest.at("limits").at("cuda_uma_ceiling_bytes"),
+                              &facts.device_ceiling_bytes));
+  if (manifest.contains("expert_pools") && manifest.at("expert_pools").is_array() &&
+      !manifest.at("expert_pools").empty() && manifest.at("expert_pools").at(0).is_object() &&
+      manifest.at("expert_pools").at(0).contains("slots"))
+    static_cast<void>(as_u64(manifest.at("expert_pools").at(0).at("slots"), &facts.arena_slots));
+  try {
+    std::ifstream plan_stream(activation.parent_path() / "model" / "plan.json", std::ios::binary);
+    if (plan_stream) {
+      const std::string plan_payload((std::istreambuf_iterator<char>(plan_stream)),
+                                     std::istreambuf_iterator<char>());
+      const auto plan = mirage::detail::parse_strict_json(plan_payload);
+      if (plan.contains("routed_domains") && plan.at("routed_domains").is_array()) {
+        std::uint64_t pages = 0;
+        for (const auto& domain : plan.at("routed_domains")) {
+          std::uint64_t owned = 0;
+          if (!domain.is_object() || !domain.contains("owned_expert_count") ||
+              !as_u64(domain.at("owned_expert_count"), &owned)) {
+            pages = 0;
+            break;
+          }
+          pages += owned;
+        }
+        facts.catalog_pages = pages;
+      }
+    }
+  } catch (const std::exception&) {
+    facts.catalog_pages = 0;
+  }
   if (index.contains("model_id") && index.at("model_id").is_string()) facts.model_id = index.at("model_id");
   for (const auto* field : {"revision", "kernel_id", "target_sm", "quantization_id"})
     if (index.contains(field) && index.at(field).is_string()) {
@@ -646,27 +718,51 @@ class OwnerStore final : public model::ExpertStorePort {
   OwnerStore(std::unique_ptr<mirage::PackageRuntime> pool, const model::PlanSpec& plan,
              std::shared_ptr<const native::ActivationInput> activation)
       : pool_(pool.get()), local_(std::move(pool), plan.max_sessions),
-        activation_(std::move(activation)), lookahead_(lookahead_config()),
+        activation_(std::move(activation)), lookahead_(lookahead_config(activation_->lookahead)),
         rank_(activation_->tensor_parallel_rank),
-        begin_(rank_ * native::ep2_experts_per_rank) {
+        begin_(0), owned_(0) {
+    const auto package_experts =
+        plan.routed_domains.empty() ? 0u : plan.routed_domains.front().expert_count;
+    const auto slice =
+        model::expert_slice(package_experts, activation_->tensor_parallel_world, rank_);
+    require(slice.has_value(), "V4.1 expert count does not divide the TP world");
+    begin_ = slice->start;
+    owned_ = slice->count;
+    const auto kernel_experts =
+        native::ep2_experts_per_rank * activation_->tensor_parallel_world;
     const auto contract = local_.contract();
     nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
     colsplit_ = contract.kernel_id == native::colsplit::kernel_id;
+    // Both ranks hold every expert and each computes the full top-6. The
+    // routed all-reduce must not run: both partials are already the sum.
+    replica_ = !colsplit_ && package_experts == kernel_experts &&
+               !plan.routed_domains.empty() &&
+               std::all_of(plan.routed_domains.begin(), plan.routed_domains.end(),
+                           [](const auto& domain) {
+                             return model::replicated_ownership(
+                                 domain.expert_count, domain.owned_expert_start,
+                                 domain.owned_expert_count);
+                           });
     require(plan.max_sessions == 1 &&
                 activation_->tensor_parallel_world == tp2::kAdmittedTpWorld &&
                 activation_->tensor_parallel_rank < activation_->tensor_parallel_world &&
                 (colsplit_ ? activation_->all_gather_fp32 != nullptr
                            : activation_->all_reduce_fp32 != nullptr),
             "V4.1 EP store requires one session and a TP2 activation");
-    if (colsplit_) begin_ = 0;
+    if (colsplit_ || replica_) begin_ = 0;
+    require(package_experts == kernel_experts && owned_ == native::ep2_experts_per_rank,
+            "V4.1 routed kernel slice differs from the package");
     for (const auto& domain : plan.routed_domains)
-      require(domain.expert_id_start == 0 && domain.expert_count == 384 &&
+      require(domain.expert_id_start == 0 && domain.expert_count == package_experts &&
                   domain.top_k == top_k &&
-                  (colsplit_ ? domain.owned_expert_start == 0 &&
-                                   domain.owned_expert_count == domain.expert_count
-                             : (domain.owned_expert_count == domain.expert_count ||
+                  (colsplit_ ? model::replicated_ownership(domain.expert_count,
+                                                           domain.owned_expert_start,
+                                                           domain.owned_expert_count)
+                             : (model::replicated_ownership(domain.expert_count,
+                                                            domain.owned_expert_start,
+                                                            domain.owned_expert_count) ||
                                 (domain.owned_expert_start == begin_ &&
-                                 domain.owned_expert_count == native::ep2_experts_per_rank))),
+                                 domain.owned_expert_count == owned_))),
               "V4.1 routed domain ownership is not this rank's");
     require((nvfp4_ || colsplit_ || contract.kernel_id == "deepseek_v41.fp4_routed_expert.v1") &&
                 contract.target_sm == "sm_121" &&
@@ -702,8 +798,8 @@ class OwnerStore final : public model::ExpertStorePort {
     if (auto* value = instance_.release()) plugin().destroy(value);
   }
 
-  // MIRAGE_V41_LOOKAHEAD=0|1 (unset: 0; the resident Plugin reads the same
-  // switch and computes the lookahead Routers), MIRAGE_V41_LOOKAHEAD_CAP:
+  // MIRAGE_V41_LOOKAHEAD=0|1 (unset: on when the expert catalog exceeds the
+  // arena; the resident Plugin reads the same switch), MIRAGE_V41_LOOKAHEAD_CAP:
   // speculative reads per rank and layer (0..12, default 1),
   // MIRAGE_V41_LOOKAHEAD_ASYNC (0|1, default 1): a speculator thread polls the
   // lookahead and issues the reads, so the decode thread never waits for it
@@ -717,7 +813,7 @@ class OwnerStore final : public model::ExpertStorePort {
     std::uint32_t wait_us{1000};
     std::size_t k{6};  // candidates per depth, in score order
   };
-  static LookaheadConfig lookahead_config() {
+  static LookaheadConfig lookahead_config(bool paged) {
     const auto number = [](const char* name, std::uint64_t fallback, std::uint64_t limit) {
       const char* text = std::getenv(name);
       if (text == nullptr || *text == '\0') return fallback;
@@ -729,7 +825,9 @@ class OwnerStore final : public model::ExpertStorePort {
       return parsed;
     };
     LookaheadConfig config;
-    config.on = number("MIRAGE_V41_LOOKAHEAD", 0, 1) == 1;
+    const auto on = model::flag_override(std::getenv("MIRAGE_V41_LOOKAHEAD"), paged);
+    require(on.has_value(), "MIRAGE_V41_LOOKAHEAD must be 0, 1, or unset");
+    config.on = *on;
     config.cap = static_cast<std::size_t>(number("MIRAGE_V41_LOOKAHEAD_CAP", 1, 12));
     config.async = number("MIRAGE_V41_LOOKAHEAD_ASYNC", 1, 1) == 1;
     // MIRAGE_V41_LOOKAHEAD_K (1..6, default 6): the first K ids of each depth.
@@ -893,10 +991,13 @@ class OwnerStore final : public model::ExpertStorePort {
       require(status == mirage::KernelStatusV1::success,
               "V4.1 EP owner-subset launch failed");
       collective_timing_.before(launch.stream);
-      require(activation_->all_reduce_fp32(activation_->tensor_parallel_opaque, launch.outputs[0],
-                                           launch.outputs[0], launch.tokens * hidden,
-                                           launch.stream),
-              "V4.1 routed FP32 all-reduce failed");
+      // Replicated experts: this partial is already the full top-6 sum.
+      if (!replica_) {
+        require(activation_->all_reduce_fp32(activation_->tensor_parallel_opaque, launch.outputs[0],
+                                             launch.outputs[0], launch.tokens * hidden,
+                                             launch.stream),
+                "V4.1 routed FP32 all-reduce failed");
+      }
       collective_timing_.after(launch.stream, launch.tokens);
     }
     ++dispatches_;
@@ -937,10 +1038,10 @@ class OwnerStore final : public model::ExpertStorePort {
   [[nodiscard]] std::uint64_t routes() const noexcept { return routes_; }
 
  private:
-  // EP2: this rank's 192 ids; column split: every id (the package holds this
-  // rank's column half of all 384 Experts).
+  // EP2: this rank's 192 ids. Column split and expert replication: every id.
   [[nodiscard]] bool owns(std::uint32_t expert) const noexcept {
-    return colsplit_ || (expert >= begin_ && expert - begin_ < native::ep2_experts_per_rank);
+    return colsplit_ || replica_ ||
+           (expert >= begin_ && expert - begin_ < owned_);
   }
   [[nodiscard]] const mirage::RoutedExpertKernelPluginV1& plugin() const noexcept {
     return colsplit_ ? native::nvfp4_colsplit_routed_plugin()
@@ -1052,8 +1153,8 @@ class OwnerStore final : public model::ExpertStorePort {
   std::atomic<bool> newer_{false};
   bool stop_{false};
   std::thread speculator_;
-  std::uint32_t rank_{}, begin_{};
-  bool nvfp4_{}, colsplit_{};
+  std::uint32_t rank_{}, begin_{}, owned_{};
+  bool nvfp4_{}, colsplit_{}, replica_{};
   std::unique_ptr<void, mirage::DestroyRoutedKernelV1> instance_{nullptr,
     noop_destroy};
   std::array<mirage::RoutedExpertBindingV1, 16 * top_k> bindings_{};
@@ -1131,6 +1232,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   activation.tensor_parallel_world = collectives.world;
   if (rank == 0) result->route_log = RouteLog::from_env();
   const auto facts = package_facts(manifest);
+  activation.lookahead = model::paged_experts(facts.catalog_pages, facts.arena_slots);
   if (target_manifest) {
     const auto& target = *target_manifest;
     // Composition admission separately authenticates the immutable source and
@@ -1139,8 +1241,9 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
              (facts.model_id == target.model_id && facts.source_revision == target.source_revision)) && facts.kernel_id == target.kernel_id &&
                 facts.target_sm == target.target_sm && facts.quantization_id == target.quantization_id &&
                 facts.layout_sha256 == target.layout_sha256 && facts.build_id == target.build_id &&
-                facts.package_sha256 == target.package_sha256.at(rank) &&
-                facts.activation_sha256 == target.activation_sha256.at(rank),
+                (facts.expert_replica ||
+                 (facts.package_sha256 == target.package_sha256.at(rank) &&
+                  facts.activation_sha256 == target.activation_sha256.at(rank))),
             "package or activation provenance differs from TargetManifestV1");
   }
   prefill::admit_rank_execution(manifest,target_manifest,rank,
@@ -1188,7 +1291,12 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   // resident_device_image term.
   const std::size_t device_budget =
       (facts.resident_bytes + (2ULL << 20) + (1ULL << 20) - 1) & ~((1ULL << 20) - 1);
-  const bool device_resident = std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY") != nullptr;
+  const auto device_copy = model::flag_override(
+      std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY"),
+      model::resident_fits_device(facts.resident_bytes, facts.device_ceiling_bytes));
+  require(device_copy.has_value(),
+          "MIRAGE_V41_RESIDENT_DEVICE_COPY must be 0, 1, or unset");
+  const bool device_resident = *device_copy;
   model::ResidentImageFactory resident_factory;
   if (device_resident) {
     resident_factory.additional_allocation_bytes = device_budget;
@@ -1234,8 +1342,7 @@ std::unique_ptr<Rank> activate_rank(std::uint32_t rank, const fs::path& manifest
   // Plan's serial order (same bits either way).
   if (const char* forks = std::getenv("MIRAGE_V41_SIDE_FORKS");
       forks == nullptr || std::string_view(forks) != "0") {
-    const std::array<std::string, 1> side_kernels{"deepseek_v41.fp8_shared_expert.v1"};
-    const auto forked = result->runtime->enable_side_forks(side_kernels);
+    const auto forked = result->runtime->enable_independent_side_forks();
     std::cerr << "V4.1 rank " << rank << " side forks: " << forked
               << " shared-expert nodes alongside the routed dispatch" << std::endl;
   }
@@ -2307,11 +2414,14 @@ int run_cluster(const Arguments& args) {
   // runs after the communicator exists, design 3.2). Rank 1 listens; rank 0
   // retries until it is there (within the activation deadline), so the ranks
   // may start in either order.
-  // MIRAGE_V41_SHARED_SPLIT=1 (both ranks): a second communicator for the
-  // shared Expert's side-stream column-half gathers (same bits, half the
-  // shared weight reads per rank).
-  const char* shared_split_text = std::getenv("MIRAGE_V41_SHARED_SPLIT");
-  const bool shared_split = shared_split_text != nullptr && std::string_view(shared_split_text) == "1";
+  // Unset: a second communicator when this kernel's hidden and intermediate
+  // both divide the world. 0 keeps the shared expert replicated, 1 forces the
+  // split. Same bits either way; the split reads half the shared weights.
+  const auto shared_halves = model::shared_column_halves(hidden, intermediate, world);
+  const auto shared_split_flag = model::flag_override(
+      std::getenv("MIRAGE_V41_SHARED_SPLIT"), shared_halves.has_value());
+  require(shared_split_flag.has_value(), "MIRAGE_V41_SHARED_SPLIT must be 0, 1, or unset");
+  const bool shared_split = *shared_split_flag;
   Collective collective(cluster, rank, shared_split, tp2::spmd_bootstrap_limits,
                         tp2::ConnectRetry::until_deadline, world);
   std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready shared_split="

@@ -138,6 +138,11 @@ class ModelRuntime final {
   // Returns the number of forked nodes (0: none qualifies or
   // the platform has no stream waits). Graph capture never forks.
   std::size_t enable_side_forks(std::span<const std::string> kernel_ids);
+  // Same placement, with the kernel ids taken from the plan: every Resident
+  // node that sits directly after a routed node. Nodes that share a buffer
+  // with that routed node are still skipped. A new model's shared branch
+  // qualifies by where it sits in the plan, not by its kernel name.
+  std::size_t enable_independent_side_forks();
   void shutdown() noexcept;
 
  private:

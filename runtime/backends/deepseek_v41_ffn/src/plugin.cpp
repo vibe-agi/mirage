@@ -1070,9 +1070,11 @@ constexpr std::size_t lookahead_layers = 40;
 constexpr std::size_t lookahead_depths = 2;
 constexpr std::size_t lookahead_depth_floats = 3 * experts + 8;  // logits, scores, selection, weights
 
-bool lookahead_requested() noexcept {
+// Unset follows ActivationInput::lookahead (the package). "0" and "1" force it.
+bool lookahead_requested(const ActivationInput* activation) noexcept {
   const char* value = std::getenv("MIRAGE_V41_LOOKAHEAD");
-  return value != nullptr && std::strcmp(value, "1") == 0;
+  if (value == nullptr || *value == '\0') return activation != nullptr && activation->lookahead;
+  return std::strcmp(value, "1") == 0;
 }
 
 // MIRAGE_V41_LOOKAHEAD_OWNED=1 (TP2 only): each rank scores only its own 192
@@ -1641,7 +1643,12 @@ void* create_resident(const void* opaque,
       return reject(reason, "DeepSeek Engram hash preload failed"), nullptr;
     }
     instance->activation_key = opaque;
-    if (need_router && lookahead_requested()) {
+    const char* lookahead_env = std::getenv("MIRAGE_V41_LOOKAHEAD");
+    if (lookahead_env != nullptr && *lookahead_env != '\0' &&
+        std::strcmp(lookahead_env, "0") != 0 && std::strcmp(lookahead_env, "1") != 0) {
+      return reject(reason, "MIRAGE_V41_LOOKAHEAD must be 0, 1, or unset"), nullptr;
+    }
+    if (need_router && lookahead_requested(activation)) {
       instance->lookahead = std::make_unique<Lookahead>();
       instance->lookahead->owned = tp2 && lookahead_owned_requested();
       instance->lookahead->depth_mask = lookahead_depth_mask();
@@ -4855,8 +4862,6 @@ KernelStatusV1 launch_owner_subset(
     }
   }
 
-  const auto owner_begin = request.owner * 192U;
-  const auto owner_end = owner_begin + 192U;
   for (std::size_t index = 0; index < request.route_count; ++index) {
     const auto ordinal = request.ordinals[index];
     const auto& binding = request.routes[index];
@@ -4864,7 +4869,7 @@ KernelStatusV1 launch_owner_subset(
         (index != 0 && ordinal <= request.ordinals[index - 1]) ||
         request.expected_expert_ids[index] != binding.expert_id ||
         binding.layer_id != request.domain->layer_id ||
-        binding.expert_id < owner_begin || binding.expert_id >= owner_end ||
+        binding.expert_id >= experts ||
         binding.expected_generation == 0 || binding.device_block == nullptr ||
         binding.block_bytes != block_bytes ||
         !valid_device_range(binding.device_block, binding.block_bytes, 4096)) {
