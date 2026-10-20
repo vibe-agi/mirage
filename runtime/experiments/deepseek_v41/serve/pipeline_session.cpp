@@ -86,6 +86,20 @@ std::int64_t PipelineStageSession::draw(const tp2_serving::SamplingWords& words,
   try{return impl_->sampler->draw(impl_->session.output(1),deepseek_v4::decode_sampling(words.data()),position);}catch(...){abort();throw;}
 }
 PrefillSession& PipelineStageSession::prefill(){return impl_->prefill;}
+PrefillResult PipelineStageSession::run_prefill(std::span<const std::int64_t> tokens,
+    std::span<const CheckpointTarget> checkpoints) {
+  return prefill().run(tokens,checkpoints);
+}
+PrefillResult PipelineStageSession::run_consumer(std::uint64_t position,std::uint64_t rows,
+    std::span<const CheckpointTarget> checkpoints) {
+  return prefill().run_consumer(position,rows,checkpoints);
+}
+void PipelineStageSession::boundary_import(PrefillDriver::BoundaryTransfer transfer) {
+  prefill().set_boundary_import(std::move(transfer));
+}
+void PipelineStageSession::boundary_export(PrefillDriver::BoundaryTransfer transfer) {
+  prefill().set_boundary_export(std::move(transfer));
+}
 deepseek_v4_state::SessionStates& PipelineStageSession::states(){return impl_->states;}
 tp2_serving::ReplicaStateSnapshot PipelineStageSession::snapshot(std::size_t slot) const {
   check(!impl_->failed,"pipeline stage failed");const auto s=impl_->port.snapshot(slot);return {s.generation,s.position,s.max_positions};

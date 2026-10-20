@@ -851,6 +851,7 @@ class V41Model final : public JointModelPort {
 
   // Everything request paths use, sized for the configuration's caps.
   void allocate() {
+    const auto align = [](std::uint64_t value) { return (value + 255) / 256 * 256; };
     CUdeviceptr base{};
     cu(cuMemAlloc(&base, layout_.bytes), "prefill workspace allocation failed");
     workspace_ = base;
@@ -867,7 +868,6 @@ class V41Model final : public JointModelPort {
     // Engram per span in the phase region (dead once the span's attention
     // starts): BF16 table rows, raw device staging, then V9's gate workspace.
     const auto span = config_.sub_chunk_rows;
-    const auto align = [](std::uint64_t value) { return (value + 255) / 256 * 256; };
     engram_rows_at_ = 0;
     engram_staging_at_ = align(span * engram_elements * 2);
     engram_workspace_at_ = align(engram_staging_at_ + span * engram_raw_bytes);

@@ -8,6 +8,10 @@
 #include <iostream>
 #include <mutex>
 
+namespace mirage::experiments::deepseek_v41::serve { class PipelineStageSession; }
+template<class T> concept CompleteType = requires { sizeof(T); };
+static_assert(!CompleteType<mirage::experiments::deepseek_v41::serve::PipelineStageSession>,
+              "CPU pipeline controller must not expose the concrete CUDA stage");
 using namespace mirage::experiments::deepseek_v41::serve;
 namespace mr=mirage::model_runtime_candidate;
 void check(bool ok){if(!ok)throw std::runtime_error("pipeline execution assertion");}
