@@ -272,7 +272,7 @@ Full-model adapters reject boundary operations; pipeline adapters implement them
 
 ## Task 7: Native stage executor and boundary copies
 
-**Files:** create `serve/pipeline_session.{hpp,cpp}`, `pipeline_serving.{hpp,cpp}`; update `prefill_bindings.{hpp,cpp}`, narrow activation glue in `v41_serve.cpp`, and stage-bounded lookahead in `runtime/backends/deepseek_v41_ffn/src/plugin.cpp`; add CUDA pipeline gate target. Extend `pipeline_target.{hpp,cpp}` and its covering tests only for the retained, admitted activation/source/profile projection described below.
+**Files:** create `serve/pipeline_session.{hpp,cpp}`, `pipeline_serving.{hpp,cpp}`, and `serve/pipeline_gate.cpp` with the initial stage-ports mode; update `prefill_bindings.{hpp,cpp}`, narrow activation glue in `v41_serve.cpp`, and stage-bounded lookahead in `runtime/backends/deepseek_v41_ffn/src/plugin.cpp`; add CUDA pipeline gate and focused CPU execution test targets. Extend `pipeline_target.{hpp,cpp}` and its covering tests only for the retained, admitted activation/source/profile projection described below.
 
 **Consumes:** Tasks 1–6; existing native plugins, `ModelSession`, `TokenSampler`, `OwnerStore` and `PrefillSession`.
 
@@ -422,7 +422,7 @@ The first function lives in `pipeline/build.py`; the remaining functions live in
 
 ## Task 11: Numerical and memory qualification before four-host serving
 
-**Files:** create `serve/pipeline_gate.cpp`, `runtime/experiments/deepseek_v41/pipeline/compare_gate.py`, `tests/test_deepseek_v41_pipeline_compare.py`; extend build manifests to include the real gate binary.
+**Files:** extend Task 7's `serve/pipeline_gate.cpp` with numerical capture cases; create `runtime/experiments/deepseek_v41/pipeline/compare_gate.py` and `tests/test_deepseek_v41_pipeline_compare.py`; extend build manifests to include the real gate binary.
 
 **Consumes:** Tasks 1–10 candidates; retained full TP2 baseline and new subset receipts. Controller supplies host paths/config through runtime configuration, not tracked constants.
 
