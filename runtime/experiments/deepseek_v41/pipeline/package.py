@@ -22,7 +22,8 @@ from pathlib import Path
 
 from mirage.errors import MirageError
 from mirage.io_reader import LocalFileIdentity
-from mirage.model_package import verify_model_package
+from mirage.model_package import describe_model_package_files, verify_model_package
+from mirage.model_binding import ModelBindingFile, ModelLocalBindingReceipt, MODEL_BINDING_KIND_V1
 from mirage.adapters.deepseek_v41_pipeline import (
     PIPELINE_EXECUTION_PROFILE, StageSpec, derive_stage_plan,
 )
@@ -460,7 +461,7 @@ def _extent_groups(layout):
     return groups
 
 
-def _verify_destinations(stage, layout, *, identities=None):
+def _verify_destinations(stage, layout, *, identities=None, retained_fds=None):
     """One destination pass computes full new pack and inherited extent hashes."""
     pins = {}
     for name, extents in _extent_groups(layout).items():
@@ -500,12 +501,15 @@ def _verify_destinations(stage, layout, *, identities=None):
             pins[name] = {'bytes': size, 'sha256': full.hexdigest()}
             if identities is not None:
                 identities[name] = before
+            if retained_fds is not None:
+                _require(name not in retained_fds, 'duplicate retained payload')
+                retained_fds[name] = os.dup(fd)
         finally:
             os.close(fd)
     return pins
 
 
-def _copy_layout(parent, candidate, layout, *, identities=None):
+def _copy_layout(parent, candidate, layout, *, identities=None, retained_fds=None):
     groups = _extent_groups(layout)
     source_fds = {}
     try:
@@ -541,7 +545,7 @@ def _copy_layout(parent, candidate, layout, *, identities=None):
     finally:
         for fd, _ in source_fds.values():
             os.close(fd)
-    return _verify_destinations(candidate, layout, identities=identities)
+    return _verify_destinations(candidate, layout, identities=identities, retained_fds=retained_fds)
 
 
 def _put(path, payload):
@@ -733,17 +737,21 @@ def _publish_subset(output, build):
 
 
 def materialize_stage_subset(parent: Path, *, spec: StageSpec,
-                             acceptance: Path, output: Path) -> dict:
+                             acceptance: Path, output: Path, binding_output: Path | None = None) -> dict:
     """Construct in an owned directory, verify once, publish without overwrite."""
     parent, acceptance, output = (_ordinary_absolute(parent), _ordinary_absolute(acceptance),
                                   _ordinary_absolute(output))
     _require(not (output == parent or parent in output.parents or output in parent.parents),
              'output overlaps the historical parent')
     layout = plan_stage_subset(parent, spec=spec, acceptance=acceptance)
+    retained, payload_identities, payload_pins = {}, {}, {}
+    if binding_output is not None:
+        bound_path = _binding_output_path(output, binding_output)
+        _require(bound_path != parent and parent not in bound_path.parents, 'local binding overlaps historical parent')
     def build(candidate):
         _preserve_evidence(parent, acceptance, candidate, layout['historical_parent'])
-        payload_identities = {}
-        payload_pins = _copy_layout(parent, candidate, layout, identities=payload_identities)
+        payload_pins.update(_copy_layout(parent, candidate, layout, identities=payload_identities,
+            retained_fds=retained if binding_output is not None else None))
         documents = _final_documents(layout, payload_pins)
         document_pins = {name: _put(_path(candidate, name), _bytes(value))
                          for name, value in documents.items()}
@@ -757,13 +765,125 @@ def materialize_stage_subset(parent: Path, *, spec: StageSpec,
             _require(LocalFileIdentity.from_stat(_path(candidate, name).stat()) == identity,
                      'verified destination changed before publication')
         return receipt
-    return _publish_subset(output, build)
+    try:
+        receipt = _publish_subset(output, build)
+        if binding_output is not None:
+            _bind_verified_subset(output, binding_output, payload_pins, payload_identities, retained)
+        return receipt
+    finally:
+        for fd in retained.values():
+            os.close(fd)
 
 
-def verify_stage_subset(stage: Path, *, acceptance: Path) -> dict:
+def verify_stage_subset(stage: Path, *, acceptance: Path, binding_output: Path | None = None) -> dict:
     """Verify a new destination/transfer once against its inherited authority."""
     stage, acceptance = _ordinary_absolute(stage), _ordinary_absolute(acceptance)
     receipt, layout = _verify_metadata(stage, acceptance=acceptance)
-    _require(_verify_destinations(stage, layout) == receipt['destination']['payloads'],
-             'destination payload pins differ')
-    return receipt
+    retained, identities = {}, {}
+    if binding_output is not None:
+        _binding_output_path(stage, binding_output)
+    try:
+        pins = _verify_destinations(stage, layout, identities=identities,
+            retained_fds=retained if binding_output is not None else None)
+        _require(pins == receipt['destination']['payloads'], 'destination payload pins differ')
+        if binding_output is not None:
+            _bind_verified_subset(stage, binding_output, pins, identities, retained)
+        return receipt
+    finally:
+        for fd in retained.values():
+            os.close(fd)
+
+
+def _binding_output_path(stage, output):
+    stage, output = _ordinary_absolute(stage), _ordinary_absolute(output)
+    _require(output != stage and stage not in output.parents, 'local binding must be outside portable subset')
+    _require(not output.exists(), 'refuses existing local binding output')
+    _require(output.parent.is_dir(), 'local binding output parent must exist')
+    return output
+
+
+def _bind_verified_subset(stage, output, payload_pins, identities, retained):
+    """Private same-pass handoff, never an unchecked payload-verification flag."""
+    output = _binding_output_path(stage, output)
+    contracts = describe_model_package_files(stage / 'model')
+    handles, files, consumed = [], [], set()
+    try:
+        for contract in contracts:
+            name = 'model/' + contract.relative_path
+            path = _path(stage, name)
+            if name in payload_pins:
+                _require(name in retained and name in identities and payload_pins[name] ==
+                    {'bytes': contract.bytes, 'sha256': contract.sha256}, 'verified payload contract differs')
+                fd, identity = retained[name], identities[name]
+                consumed.add(name)
+            else:
+                _require(contract.role in ('model-index', 'plan', 'resident-index', 'expert-index'),
+                         'unverified nonmetadata package file')
+                fd = _open(path)
+                handles.append(fd)
+                identity = _identity(fd)
+                digest, cursor = hashlib.sha256(), 0
+                while cursor < identity.size:
+                    value = os.pread(fd, min(_COPY_BYTES, identity.size - cursor), cursor)
+                    _require(bool(value), 'binding metadata truncated')
+                    digest.update(value); cursor += len(value)
+                _require(identity.size == contract.bytes and digest.hexdigest() == contract.sha256,
+                         'binding metadata contract differs')
+            _require(_identity(fd) == identity and LocalFileIdentity.from_stat(path.stat()) == identity,
+                     'verified destination changed before local binding')
+            files.append(ModelBindingFile(contract.file_id, contract.role, contract.relative_path,
+                contract.sha256, contract.bytes, identity))
+        _require(consumed == set(payload_pins) == set(identities) == set(retained),
+                 'verified payload/binding closure differs')
+        receipt = ModelLocalBindingReceipt(1, MODEL_BINDING_KIND_V1, contracts[0].sha256, True, tuple(files))
+        def unchanged():
+            for name, fd in retained.items():
+                _require(_identity(fd) == identities[name], 'verified payload descriptor changed before local binding')
+            for item in files:
+                _require(LocalFileIdentity.from_stat(_path(stage / 'model', item.relative_path).stat()) == item.file,
+                         'verified destination changed before local binding publication')
+        unchanged()
+        payload = _bytes(receipt.to_dict())
+        parent_fd = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent_info = os.fstat(parent_fd)
+        def current_parent():
+            info = output.parent.lstat()
+            _require(stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) ==
+                (parent_info.st_dev, parent_info.st_ino), 'binding publication parent changed')
+        def owned_name(name, identity):
+            try:
+                info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                return stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == (identity.st_dev, identity.st_ino)
+            except FileNotFoundError:
+                return False
+        fd, temporary = -1, None
+        try:
+            current_parent()
+            fd, temporary = tempfile.mkstemp(prefix='.' + output.name + '.', dir=output.parent)
+            temp_name = Path(temporary).name
+            info = os.fstat(fd)
+            current_parent()
+            _require(owned_name(temp_name, info), 'binding temporary record replaced')
+            _write(fd, payload); os.fchmod(fd, 0o444); os.fsync(fd)
+            unchanged(); current_parent()
+            _require(owned_name(temp_name, info), 'binding temporary record replaced')
+            # Pin both publication directories to the descriptor retained above.
+            os.link(temp_name, output.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+            _require(owned_name(output.name, info), 'binding published record replaced')
+            unchanged(); current_parent()
+            os.fsync(parent_fd)
+        except BaseException:
+            if fd >= 0 and owned_name(output.name, os.fstat(fd)):
+                os.unlink(output.name, dir_fd=parent_fd)
+            raise
+        finally:
+            if fd >= 0:
+                info = os.fstat(fd)
+                if owned_name(Path(temporary).name, info):
+                    os.unlink(Path(temporary).name, dir_fd=parent_fd)
+                os.close(fd)
+            os.close(parent_fd)
+        return receipt
+    finally:
+        for fd in handles:
+            os.close(fd)

@@ -492,3 +492,137 @@ def test_failed_owned_nested_build_removes_its_recorded_descendants(tmp_path):
     with pytest.raises(MirageError, match='nested build failure'):
         package._publish_subset(tmp_path / 'subset', fail)
     assert not list(tmp_path.iterdir())
+
+@pytest.mark.parametrize('fault', ['none', 'replace', 'modify', 'collision', 'during_binding_write', 'after_binding_link'])
+def test_same_pass_local_binding_has_no_extra_payload_reads(tmp_path, monkeypatch, fault):
+    """Generic tiny package, never a native payload acceptance."""
+    from test_model_package import _build_package
+    from mirage.model_package import describe_model_package_files
+    from mirage.model_binding import load_model_binding_receipt, validate_model_binding
+    root = tmp_path / 'stage'
+    _build_package(root / 'model')
+    contracts = describe_model_package_files(root / 'model')
+    layout = {'extents': [], 'pack_bytes': {}}
+    for contract in contracts:
+        if contract.role not in ('resident-pack', 'expert-pack'): continue
+        name = 'model/' + contract.relative_path
+        layout['pack_bytes'][name] = contract.bytes
+        layout['extents'].append(dict(kind='resident', view_id=contract.file_id,
+            parent_path=name, parent_offset=0, destination_path=name, destination_offset=0,
+            length=contract.bytes, sha256=contract.sha256))
+    identities, retained = {}, {}
+    try:
+        pins = package._verify_destinations(root, layout, identities=identities, retained_fds=retained)
+        selected = root / 'model/resident/resident.pack'
+        if fault == 'replace':
+            selected.unlink(); selected.write_bytes(bytes(16))
+        elif fault == 'modify': selected.write_bytes(bytes(16))
+        output = tmp_path / 'binding.json'
+        if fault == 'collision': output.write_bytes(b'foreign')
+        if fault == 'during_binding_write':
+            original_write = package._write
+            def change_during_write(fd, payload):
+                original_write(fd, payload)
+                selected.write_bytes(bytes(16))
+            monkeypatch.setattr(package, '_write', change_during_write)
+        if fault == 'after_binding_link':
+            original_link = os.link
+            def change_after_link(src, dst, **kw):
+                original_link(src, dst, **kw)
+                selected.write_bytes(bytes(16))
+            monkeypatch.setattr(os, 'link', change_after_link)
+        original = os.pread
+        payload_inodes = {os.fstat(fd).st_ino for fd in retained.values()}
+        def no_payload(fd, *args):
+            assert os.fstat(fd).st_ino not in payload_inodes, 'binding reread a verified payload'
+            return original(fd, *args)
+        monkeypatch.setattr(os, 'pread', no_payload)
+        if fault == 'none':
+            package._bind_verified_subset(root, output, pins, identities, retained)
+            binding = load_model_binding_receipt(output)
+            assert binding.content_verified is True
+            validate_model_binding(root / 'model', binding, expected_model_index_sha256=contracts[0].sha256)
+        else:
+            with pytest.raises((MirageError, FileExistsError)):
+                package._bind_verified_subset(root, output, pins, identities, retained)
+            if fault == 'collision': assert output.read_bytes() == b'foreign'
+            else: assert not output.exists()
+    finally:
+        for fd in retained.values(): os.close(fd)
+
+@pytest.mark.parametrize('fault', ['none', 'after_verification', 'binding_publication'])
+def test_linux_generic_publication_then_same_pass_binding(tmp_path, monkeypatch, fault):
+    """Exercise real publication ordering with generic bytes and no native approval."""
+    import ctypes
+    if getattr(ctypes.CDLL(None), 'renameat2', None) is None:
+        pytest.skip('Linux renameat2 publication gate')
+    from test_model_package import _build_package
+    from mirage.model_package import describe_model_package_files
+    from mirage.model_binding import load_model_binding_receipt, validate_model_binding
+    output, binding = tmp_path/'stage', tmp_path/'binding.json'
+    retained, identities, pins = {}, {}, {}
+    def build(candidate):
+        _build_package(candidate/'model')
+        contracts = describe_model_package_files(candidate/'model')
+        layout = {'pack_bytes': {}, 'extents': []}
+        for contract in contracts:
+            if contract.role not in ('resident-pack', 'expert-pack'): continue
+            name = 'model/'+contract.relative_path
+            # Match the real materializer: chmod/fsync precede byte verification.
+            os.chmod(candidate/name, 0o444)
+            layout['pack_bytes'][name] = contract.bytes
+            layout['extents'].append(dict(kind='resident', view_id=contract.file_id,
+                parent_path=name, parent_offset=0, destination_path=name, destination_offset=0,
+                length=contract.bytes, sha256=contract.sha256))
+        pins.update(package._verify_destinations(candidate, layout, identities=identities, retained_fds=retained))
+        return contracts[0].sha256
+    try:
+        root_sha = package._publish_subset(output, build)
+        if fault == 'after_verification':
+            path = output/'model/resident/resident.pack'
+            os.chmod(path, 0o644); path.write_bytes(bytes(16))
+        if fault == 'binding_publication':
+            original = os.link
+            def collision(src, dst, **kw):
+                binding.write_bytes(b'foreign')
+                return original(src, dst, **kw)
+            monkeypatch.setattr(os, 'link', collision)
+        if fault == 'none':
+            package._bind_verified_subset(output, binding, pins, identities, retained)
+            validate_model_binding(output/'model', load_model_binding_receipt(binding), expected_model_index_sha256=root_sha)
+        else:
+            with pytest.raises((MirageError, FileExistsError)):
+                package._bind_verified_subset(output, binding, pins, identities, retained)
+            if fault == 'binding_publication': assert binding.read_bytes() == b'foreign'
+            else: assert not binding.exists()
+        assert output.is_dir()  # Published immutable package survives binding failure.
+    finally:
+        for fd in retained.values(): os.close(fd)
+
+def test_binding_publication_preserves_replaced_temporary_record(tmp_path, monkeypatch):
+    from test_model_package import _build_package
+    from mirage.model_package import describe_model_package_files
+    root = tmp_path/'stage'; _build_package(root/'model')
+    layout = {'pack_bytes': {}, 'extents': []}
+    for c in describe_model_package_files(root/'model'):
+        if c.role not in ('resident-pack','expert-pack'): continue
+        name='model/'+c.relative_path; layout['pack_bytes'][name]=c.bytes
+        layout['extents'].append(dict(kind='resident',view_id=c.file_id,parent_path=name,
+            parent_offset=0,destination_path=name,destination_offset=0,length=c.bytes,sha256=c.sha256))
+    identities, retained = {}, {}
+    pins=package._verify_destinations(root,layout,identities=identities,retained_fds=retained)
+    original=package.tempfile.mkstemp
+    replaced=[]
+    def replace_temporary(*args, **kwargs):
+        fd,name=original(*args,**kwargs)
+        path=Path(name); path.rename(tmp_path/'moved-owned-binding')
+        path.write_bytes(b'foreign binding temporary'); replaced.append(path)
+        return fd,name
+    monkeypatch.setattr(package.tempfile,'mkstemp',replace_temporary)
+    try:
+        with pytest.raises(MirageError):
+            package._bind_verified_subset(root,tmp_path/'binding.json',pins,identities,retained)
+        assert replaced[0].read_bytes()==b'foreign binding temporary'
+        assert not (tmp_path/'binding.json').exists()
+    finally:
+        for fd in retained.values(): os.close(fd)

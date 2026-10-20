@@ -136,8 +136,13 @@ nlohmann::json target_json(const TargetManifestV1& t) {
 }
 V41AttentionProfile attention_profile_for(const TargetManifestV1& target) {
   const auto validated=target_from_json(target_json(target));
-  return validated.architecture_profile == native_profile ? V41AttentionProfile::flash_1017_v1
-                                                        : V41AttentionProfile::september_v1;
+  // Legacy schema1/2 have no architecture field and retain September arithmetic.
+  return attention_profile_for_architecture(validated.architecture_profile.value_or("deepseek-v41-flash-nvfp4-sm121a-v1"));
+}
+V41AttentionProfile attention_profile_for_architecture(std::string_view architecture) {
+  if (architecture==native_profile) return V41AttentionProfile::flash_1017_v1;
+  require(architecture=="deepseek-v41-flash-nvfp4-sm121a-v1", "unsupported attention source architecture");
+  return V41AttentionProfile::september_v1;
 }
 std::array<std::byte,32> native_target_connection(const std::array<std::byte,32>& nonce,
                                                 const TargetManifestV1& target) {

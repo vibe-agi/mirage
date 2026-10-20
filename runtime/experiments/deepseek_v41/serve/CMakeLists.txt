@@ -100,7 +100,7 @@ target_compile_options(mirage_deepseek_v41_joint_gate_compare_test PRIVATE -Wall
 add_test(NAME mirage_deepseek_v41_joint_gate_compare_test COMMAND mirage_deepseek_v41_joint_gate_compare_test)
 
 # Shared production target reader; host-only schema tests and CPU child fixtures.
-add_library(mirage_deepseek_v41_target_manifest STATIC target_manifest.cpp)
+add_library(mirage_deepseek_v41_target_manifest STATIC target_manifest.cpp pipeline_target.cpp)
 target_compile_features(mirage_deepseek_v41_target_manifest PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_target_manifest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include
@@ -121,3 +121,12 @@ set_tests_properties(mirage_deepseek_v41_target_manifest_test PROPERTIES TIMEOUT
 # has no V4.1 reader/header dependency.
 target_compile_definitions(mirage_cursor_backend_harness PRIVATE MIRAGE_CURSOR_TARGET_FIXTURE=1)
 target_link_libraries(mirage_cursor_backend_harness PRIVATE mirage_deepseek_v41_target_manifest)
+
+add_executable(mirage_deepseek_v41_pipeline_target_test tests/pipeline_target_test.cpp)
+target_link_libraries(mirage_deepseek_v41_pipeline_target_test PRIVATE mirage_deepseek_v41_target_manifest)
+target_compile_options(mirage_deepseek_v41_pipeline_target_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_pipeline_target_test COMMAND mirage_deepseek_v41_pipeline_target_test)
+set_tests_properties(mirage_deepseek_v41_pipeline_target_test PROPERTIES TIMEOUT 180)
+target_compile_definitions(mirage_deepseek_v41_pipeline_target_test PRIVATE
+  MIRAGE_PIPELINE_TEST_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../../../..")
+target_include_directories(mirage_deepseek_v41_pipeline_target_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)

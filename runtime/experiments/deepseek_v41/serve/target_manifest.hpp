@@ -8,6 +8,7 @@
 #include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace mirage::experiments::deepseek_v41::serve {
 // Historical type name retained; read_target_manifest admits exact schemas1/2/3.
@@ -26,6 +27,8 @@ void validate_composition_package(const std::filesystem::path& stage,
                                   const TargetManifestV1& target, std::uint32_t rank);
 using V41AttentionProfile = mirage::backends::deepseek_v41_ffn::V41AttentionProfile;
 V41AttentionProfile attention_profile_for(const TargetManifestV1& target);
+// Call only after the owning target schema has admitted its architecture.
+V41AttentionProfile attention_profile_for_architecture(std::string_view architecture);
 std::array<std::byte,32> native_target_connection(
     const std::array<std::byte,32>& nonce, const TargetManifestV1& target);
 // CUDA-independent admission boundary; the callback creates/registers plugins
