@@ -75,6 +75,18 @@ RUNTIME_WARMUP_NOTE = "V3 window3 (v3f, NCCL_MAX_NCHANNELS=16): warm-up start to
 EXPERT_STORE_SCRATCH_BYTES = 64 * MIB
 EXTERNAL_BASELINE_BYTES = (3 * GB, 2 * GB)  # Head (rank 0, Rust service), Worker
 MINIMUM_CACHE_SLOTS = 192  # one layer's owned Experts
+# TP4 (four hosts, docs/plans/deepseek-v41-tp4-dspark.md §2/§4): rank 0 runs the
+# frontend and the Engram row service and broadcasts rows; ranks 1-3 hold none.
+# Warm-up is the TP2 measurement, declared per rank until measured at TP4 (M7).
+TP4_ENGRAM_ROW_CACHE_BYTES = (ENGRAM_ROW_CACHE_BYTES[0], 0, 0, 0)
+TP4_EXTERNAL_BASELINE_BYTES = (3 * GB, 2 * GB, 2 * GB, 2 * GB)
+TP4_RUNTIME_WARMUP_BYTES = (RUNTIME_WARMUP_BYTES[0],) * 4
+TP4_LAYER_BLOCKS = 384  # colsplit4: every rank holds its rows of all 384 experts
+
+
+def _plan_world(plan: dict[str, object]) -> int:
+    variant = str(plan.get("identity", {}).get("graph_variant", ""))
+    return 4 if "-text-decode-tp4-rank" in variant else 2
 
 
 def _parked_prefix(plan: dict[str, object], positions: int) -> dict[str, int]:
@@ -234,23 +246,33 @@ def deepseek_v41_memory_budget(
     resident_states: int = 0,
     prefill_workspace: dict[str, int] | None = None,
     layer_blocks: int = STREAMING_RING_SLOTS,
+    dspark_reserve_bytes: int = 0,
 ) -> dict[str, object]:
     """Rule H document for one rank Package (bound to its root and Plan).
 
     ``layer_blocks`` is the rank's expert blocks per layer: both the stream
     ring and the minimum cache hold one whole layer (EP2: 192 owned experts;
-    TP2 column split: the halves of all 384).
+    TP2 column split: the halves of all 384; TP4 colsplit4: 384).
+    ``dspark_reserve_bytes`` reserves the DSpark drafter (T-B) package; the
+    term is always present at TP4 (0 by default) and at TP2 only when set.
     """
-    if type(layer_blocks) is not int or layer_blocks not in (STREAMING_RING_SLOTS, 2 * STREAMING_RING_SLOTS):
+    world = _plan_world(plan)
+    if type(layer_blocks) is not int or layer_blocks not in (
+            (STREAMING_RING_SLOTS, 2 * STREAMING_RING_SLOTS) if world == 2 else (TP4_LAYER_BLOCKS,)):
         raise MirageError("DeepSeek Rule H layer blocks must be 192 (EP2) or 384 (column split)")
+    if type(dspark_reserve_bytes) is not int or not 0 <= dspark_reserve_bytes < 1 << 63:
+        raise MirageError("DeepSeek Rule H DSpark reserve must be a non-negative integer")
     validation = validate_model_plan(plan)
     if (
         type(tp_rank) is not int
-        or tp_rank not in (0, 1)
+        or tp_rank not in range(world)
         or validation.max_sessions != 1
         or not validation.identity.graph_variant.endswith(f"-rank{tp_rank}")
     ):
         raise MirageError("DeepSeek Rule H budget requires a one-session rank Plan")
+    engram_bytes = (ENGRAM_ROW_CACHE_BYTES if world == 2 else TP4_ENGRAM_ROW_CACHE_BYTES)[tp_rank]
+    warmup_bytes = (RUNTIME_WARMUP_BYTES if world == 2 else TP4_RUNTIME_WARMUP_BYTES)[tp_rank]
+    external = (EXTERNAL_BASELINE_BYTES if world == 2 else TP4_EXTERNAL_BASELINE_BYTES)[tp_rank]
     if (
         type(side_slots) is not int
         or not 0 <= side_slots <= MAX_SIDE_SLOTS
@@ -397,14 +419,15 @@ def deepseek_v41_memory_budget(
         ),
         budget_term(
             "engram_row_cache",
-            ENGRAM_ROW_CACHE_BYTES[tp_rank],
+            engram_bytes,
             source="declared",
             loader_ledger=True,
             note=(
                 "EngramRowService upper bound, both tables (V9), declared as "
                 "ModelArtifactFactory.additional_allocation_bytes"
                 if tp_rank == 0
-                else "no Engram row service on rank 1 (P1)"
+                else ("no Engram row service on rank 1 (P1)" if world == 2 else
+                      f"no Engram row service on rank {tp_rank} (TP4: rank 0 broadcasts rows)")
             ),
         ),
         budget_term(
@@ -423,12 +446,17 @@ def deepseek_v41_memory_budget(
         ),
         budget_term(
             "runtime_warmup",
-            RUNTIME_WARMUP_BYTES[tp_rank],
+            warmup_bytes,
             source="measured",
             loader_ledger=False,
-            note=RUNTIME_WARMUP_NOTE,
+            note=RUNTIME_WARMUP_NOTE if world == 2 else
+            RUNTIME_WARMUP_NOTE + "; TP4: the TP2 value, declared until measured with 4 ranks",
         ),
     ]
+    if world == 4 or dspark_reserve_bytes:
+        terms.append(budget_term(
+            "dspark_drafter_reserve", dspark_reserve_bytes, source="declared", loader_ledger=False,
+            note="DSpark drafter package (T-B): 384 colsplit4 blocks + dense; 0 until M8 sizes it"))
     budget = {
         "schema_version": 1,
         "kind": MEMORY_BUDGET_KIND_V1,
@@ -439,7 +467,7 @@ def deepseek_v41_memory_budget(
         "minimum_slots": layer_blocks,
         "maximum_slots": expert_block_count,
         "stream_slots": layer_blocks,
-        "external_baseline_bytes": EXTERNAL_BASELINE_BYTES[tp_rank],
+        "external_baseline_bytes": external,
         "os_floor_bytes": OS_FLOOR_BYTES,
         "terms": terms,
     }
