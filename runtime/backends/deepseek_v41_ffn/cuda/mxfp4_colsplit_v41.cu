@@ -22,6 +22,9 @@
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(const void* a, const void* b, void* c,
                                                        const void* scales_a, const void* scales_b,
                                                        int n, int k, cudaStream_t stream);
@@ -439,6 +442,177 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_COMBINE_THREADS) down_fold_rout
   }
 }
 
+
+// warp_columns (fp4_gemv_m1.cu) with `Ahead` steps of weights in flight per
+// lane instead of two: the same loads, smem slots, conversions and the same
+// kb-ordered FMA chain per column (bit-identical results), only issued
+// earlier. steps % Ahead == 0 keeps the slot parity (step & 1) exact.
+template <int K, int Ahead>
+__device__ __forceinline__ void warp_columns_ring(const WarpTask& task, const std::uint8_t* activation,
+                                                  std::uint8_t* smem, int lane, float& acc0, float& acc1) {
+  constexpr int steps = K / (32 * kKbPerStep);
+  constexpr int row_bytes = K / 2, scale_row = K / 32;
+  static_assert(K % (32 * kKbPerStep) == 0 && steps >= Ahead && Ahead >= 2 && steps % Ahead == 0);
+  float* scratch = reinterpret_cast<float*>(smem + 2 * kSlotBytes);
+  const int group = lane >> 2, quad = lane & 3;
+  const int chunk = lane & 7, copy_row = lane >> 3;
+  const int b_dst = copy_row * kRowStride + chunk * 16;
+  const std::uint8_t* b_src = task.b + copy_row * row_bytes + chunk * 16;
+  const std::uint8_t* s_src = task.sb + copy_row * scale_row + chunk;
+  struct Step {
+    uint4 low, high;
+    unsigned scale_low, scale_high;
+  };
+  auto load = [&](int step) {
+    Step value;
+    value.low = load_stream(b_src + step * 128);
+    value.high = load_stream(b_src + 4 * row_bytes + step * 128);
+    value.scale_low = __ldg(s_src + step * 8);
+    value.scale_high = __ldg(s_src + 4 * scale_row + step * 8);
+    return value;
+  };
+  const int scale_low = (copy_row >> 1) * 16 + chunk * 2 + (copy_row & 1);
+  const int scale_high = ((copy_row + 4) >> 1) * 16 + chunk * 2 + (copy_row & 1);
+  const int b_read = group * kRowStride + 4 * (quad >> 1);
+  const unsigned halves = (quad & 1) ? 0x7632U : 0x5410U;
+  const bool token_lane = lane < 4;
+  const auto* act_words = reinterpret_cast<const uint4*>(activation + quad * act_quad_stride<K>);
+  const auto* act_scales = reinterpret_cast<const float4*>(activation + 4 * act_quad_stride<K>);
+  Step ring[Ahead];
+#pragma unroll
+  for (int i = 0; i < Ahead; ++i) ring[i] = load(i);
+  acc0 = 0.0F;
+  acc1 = 0.0F;
+  for (int base = 0; base < steps; base += Ahead) {
+#pragma unroll
+    for (int i = 0; i < Ahead; ++i) {
+      const int step = base + i;
+      __syncwarp();  // every lane is done with slot step%2 (step - 2) and scratch
+      std::uint8_t* slot = smem + (step & 1) * kSlotBytes;
+      *reinterpret_cast<uint4*>(slot + b_dst) = ring[i].low;
+      *reinterpret_cast<uint4*>(slot + b_dst + 4 * kRowStride) = ring[i].high;
+      scratch[scale_low] = e8m0(ring[i].scale_low);
+      scratch[scale_high] = e8m0(ring[i].scale_high);
+      if (step + Ahead < steps) ring[i] = load(step + Ahead);
+      __syncwarp();  // the step's weights and converted scales are visible
+      float4 sb[4], sa[2];
+      uint4 frag[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        sb[j] = reinterpret_cast<const float4*>(scratch)[quad * 4 + j];
+        frag[j] = token_lane ? act_words[step * 4 + j] : make_uint4(0U, 0U, 0U, 0U);
+      }
+      sa[0] = act_scales[step * 2];
+      sa[1] = act_scales[step * 2 + 1];
+      const float scale_a[8]{sa[0].x, sa[0].y, sa[0].z, sa[0].w, sa[1].x, sa[1].y, sa[1].z, sa[1].w};
+      const float scale_b0[8]{sb[0].x, sb[0].z, sb[1].x, sb[1].z, sb[2].x, sb[2].z, sb[3].x, sb[3].z};
+      const float scale_b1[8]{sb[0].y, sb[0].w, sb[1].y, sb[1].w, sb[2].y, sb[2].w, sb[3].y, sb[3].w};
+      const unsigned frag_a0[8]{frag[0].x, frag[0].z, frag[1].x, frag[1].z, frag[2].x, frag[2].z, frag[3].x, frag[3].z};
+      const unsigned frag_a2[8]{frag[0].y, frag[0].w, frag[1].y, frag[1].w, frag[2].y, frag[2].w, frag[3].y, frag[3].w};
+#pragma unroll
+      for (int kb = 0; kb < kKbPerStep; ++kb) {
+        const unsigned first = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16);
+        const unsigned second = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16 + 8);
+        unsigned b0, b1;
+        fp4x8_to_e4m3(__byte_perm(first, second, halves), b0, b1);
+        float d0, d1;
+        mma_row0(d0, d1, frag_a0[kb], frag_a2[kb], b0, b1);
+        acc0 = __fmaf_rn(__fmul_rn(d0, scale_a[kb]), scale_b0[kb], acc0);
+        acc1 = __fmaf_rn(__fmul_rn(d1, scale_a[kb]), scale_b1[kb], acc1);
+      }
+    }
+  }
+}
+
+template <int Ahead>
+__global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) routed_up_gemv_ring(RoutedUpArgs p, int n) {
+  constexpr int K = 5120;
+  __shared__ __align__(16) std::uint8_t activation[act_smem_bytes<K>];
+  __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
+  if (p.route->valid == 0U) return;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int groups = n / 8;
+  const int matrix = static_cast<int>(blockIdx.x) * kGemvWarps / groups;
+  if (matrix >= 12) return;
+  stage_activation<K>(p.a, p.sa, activation, static_cast<int>(threadIdx.x), MIRAGE_V41_FP4_GEMV_THREADS);
+  __syncthreads();
+  const int column0 = ((static_cast<int>(blockIdx.x) * kGemvWarps + warp) % groups) * 8;
+  const int r = matrix >> 1, half = matrix & 1;
+  const std::uint8_t* block = p.route->blocks[r];
+  const WarpTask task{block + (half ? p.w3 : p.w1) + static_cast<std::size_t>(column0) * (K / 2),
+                      block + (half ? p.w3_scale : p.w1_scale) + static_cast<std::size_t>(column0) * (K / 32)};
+  float acc0, acc1;
+  warp_columns_ring<K, Ahead>(task, activation, smem[warp], lane, acc0, acc1);
+  if (lane < 4)
+    reinterpret_cast<__nv_bfloat162*>((half ? p.up : p.gate) + r * kStride + column0)[lane] =
+        __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
+}
+
+template <int Ahead>
+__global__ void __launch_bounds__(MIRAGE_V41_FP4_COMBINE_THREADS) down_fold_routed_ring(RoutedDownArgs p) {
+  constexpr int K = 2304;
+  __shared__ __align__(16) std::uint8_t activation[6][act_smem_bytes<K>];
+  __shared__ __align__(16) std::uint8_t smem[6][kWarpSmem];
+  __shared__ __nv_bfloat16 result[6][8];
+  if (p.route->valid == 0U) return;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int column0 = static_cast<int>(blockIdx.x) * 8;
+  for (int route = 0; route < 6; ++route)
+    stage_activation<K>(p.a + route * 2304, p.sa + route * 72, activation[route], static_cast<int>(threadIdx.x),
+                        MIRAGE_V41_FP4_COMBINE_THREADS);
+  __syncthreads();
+  if (warp < 6) {
+    const std::uint8_t* block = p.route->blocks[warp];
+    const WarpTask task{block + p.w2 + static_cast<std::size_t>(column0) * (K / 2),
+                        block + p.w2_scale + static_cast<std::size_t>(column0) * (K / 32)};
+    float acc0, acc1;
+    warp_columns_ring<K, Ahead>(task, activation[warp], smem[warp], lane, acc0, acc1);
+    if (lane < 4)
+      reinterpret_cast<__nv_bfloat162*>(result[warp])[lane] =
+          __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
+  }
+  __syncthreads();
+  if (threadIdx.x < 8) {
+    const int column = static_cast<int>(threadIdx.x);
+    float y = 0.0F;
+    bool bad = false;
+    unsigned begin = 0;
+    for (unsigned g = 0; g < 4; ++g) {
+      float sum = 0.0F;
+      for (unsigned route = begin; route < p.route->group_end[g]; ++route)
+        sum = __fadd_rn(sum, __bfloat162float(result[route][column]));
+      begin = p.route->group_end[g];
+      bad = bad || !isfinite(sum);
+      y = g == 0 ? sum : __fadd_rn(y, sum);
+    }
+    if (bad) atomicOr(p.status, status_nonfinite);
+    p.out[column0 + column] = y;
+  }
+}
+
+// MIRAGE_V41_ROUTED_PREFETCH="<up>,<down>": steps of weights in flight per lane
+// in the routed GEMVs (up: 2 = fp4_gemv_m1.cu's schedule, 4, 5, 10; down: 2 =
+// the original, 3, 9). Read once; the default is the original schedule.
+struct RoutedPrefetch {
+  int up{2}, down{2};
+};
+RoutedPrefetch routed_prefetch() noexcept {
+  static const RoutedPrefetch value = [] {
+    RoutedPrefetch result;
+    if (const char* text = std::getenv("MIRAGE_V41_ROUTED_PREFETCH")) {
+      int up = 0, down = 0;
+      if (std::sscanf(text, "%d,%d", &up, &down) == 2) {
+        if (up == 4 || up == 5 || up == 10) result.up = up;
+        if (down == 3 || down == 9) result.down = down;
+      }
+    }
+    return result;
+  }();
+  return value;
+}
+
 }  // namespace
 
 cudaError_t prepare_route(const std::int32_t* route_ids, const void* const* blocks, unsigned rank,
@@ -467,7 +641,13 @@ cudaError_t up_routed(const __nv_bfloat16* hidden, const float* route_weights, u
   const RoutedUpArgs args{base + kX, base + kXs, route, reinterpret_cast<std::uint16_t*>(base + kGate),
                           reinterpret_cast<std::uint16_t*>(base + kUp), view_offset(0, rank), view_offset(1, rank),
                           view_offset(4, rank), view_offset(5, rank)};
-  routed_up_gemv<<<static_cast<unsigned>(12 * (width / 32)), MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width);
+  const auto grid = static_cast<unsigned>(12 * (width / 32));
+  switch (routed_prefetch().up) {
+    case 4: routed_up_gemv_ring<4><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    case 5: routed_up_gemv_ring<5><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    case 10: routed_up_gemv_ring<10><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    default: routed_up_gemv<<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+  }
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(1)) return cudaErrorUnknown;
   route_swiglu_routed<<<dim3(static_cast<unsigned>((width + 255) / 256), 6), 256, 0, stream>>>(
@@ -496,7 +676,11 @@ cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_
   if (!phase(0)) return cudaErrorUnknown;
   const RoutedDownArgs args{base + kH, base + kHs, route_at(token_workspace), view_offset(2, rank),
                             view_offset(3, rank), routed, status_word};
-  down_fold_routed<<<static_cast<unsigned>(down_rows / 8), MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args);
+  switch (routed_prefetch().down) {
+    case 3: down_fold_routed_ring<3><<<static_cast<unsigned>(down_rows / 8), MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
+    case 9: down_fold_routed_ring<9><<<static_cast<unsigned>(down_rows / 8), MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
+    default: down_fold_routed<<<static_cast<unsigned>(down_rows / 8), MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
+  }
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(1)) return cudaErrorUnknown;
   if (shared == nullptr) return status;

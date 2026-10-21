@@ -52,8 +52,11 @@ int main(int argc, char** argv) {
   const int iterations = argc > 2 ? std::atoi(argv[2]) : 200;
   std::mt19937_64 rng(1017);
   constexpr std::size_t kExperts = 384, kTopK = 6;
-  // Six distinct blocks (scales in a sane UE8M0 range so the sums stay finite).
-  std::array<void*, kTopK> blocks{};
+  // 64 distinct blocks (320 MB, well past L2) in a 384-entry table; every
+  // iteration routes to a different sextet (scales in a sane UE8M0 range so
+  // the sums stay finite), so the weights stream from DRAM as in serving.
+  constexpr std::size_t kBlocks = 64, kSets = kExperts / kTopK;
+  std::vector<void*> blocks(kBlocks);
   for (auto& block : blocks) {
     block = device_random(mx::slot_bytes, rng);
     for (std::size_t view = 1; view < 6; view += 2) {
@@ -64,14 +67,19 @@ int main(int argc, char** argv) {
     }
   }
   std::vector<const void*> table(kExperts);
-  for (std::size_t expert = 0; expert < kExperts; ++expert) table[expert] = blocks[expert % kTopK];
+  for (std::size_t expert = 0; expert < kExperts; ++expert) table[expert] = blocks[expert % kBlocks];
   const void** device_table{};
   CHECK(cudaMalloc(&device_table, kExperts * sizeof(void*)));
   CHECK(cudaMemcpy(device_table, table.data(), kExperts * sizeof(void*), cudaMemcpyHostToDevice));
-  const std::array<std::int32_t, kTopK> ids{5, 100, 200, 300, 350, 383};
+  std::vector<std::int32_t> ids(kSets * kTopK);
+  for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<std::int32_t>((i * 7) % kExperts);
+  for (std::size_t set = 0; set < kSets; ++set)  // keep every sextet's ids distinct
+    for (std::size_t a = 0; a < kTopK; ++a)
+      for (std::size_t b = 0; b < a; ++b)
+        if (ids[set * kTopK + a] == ids[set * kTopK + b]) ids[set * kTopK + a] = static_cast<std::int32_t>((ids[set * kTopK + a] + 1) % kExperts);
   std::int32_t* route_ids{};
-  CHECK(cudaMalloc(&route_ids, sizeof(ids)));
-  CHECK(cudaMemcpy(route_ids, ids.data(), sizeof(ids), cudaMemcpyHostToDevice));
+  CHECK(cudaMalloc(&route_ids, ids.size() * sizeof(std::int32_t)));
+  CHECK(cudaMemcpy(route_ids, ids.data(), ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
   std::array<float, kTopK> weights_host{0.3F, 0.2F, 0.15F, 0.15F, 0.1F, 0.1F};
   float* route_weights{};
   CHECK(cudaMalloc(&route_weights, sizeof(weights_host)));
@@ -82,11 +90,16 @@ int main(int argc, char** argv) {
   CHECK(cudaMalloc(&hidden, 5120 * 2));
   CHECK(cudaMemcpy(hidden, hidden_host.data(), 5120 * 2, cudaMemcpyHostToDevice));
   // The shared Expert's six operands (FP8 weights, UE8M0 scales).
+  // Eight shared-Expert operand sets (8 x 24 MB), rotated per iteration.
   const std::array<std::size_t, 6> operand_bytes{2304UL * 5120, 72UL * 160, 5120UL * 2304, 160UL * 72, 2304UL * 5120,
                                                  72UL * 160};
-  std::array<void*, 6> operands{};
-  for (std::size_t i = 0; i < 6; ++i) operands[i] = device_random(operand_bytes[i], rng, i % 2 == 1);
-  const k::SharedWeights shared{operands[0], operands[1], operands[2], operands[3], operands[4], operands[5]};
+  constexpr std::size_t kShared = 8;
+  std::vector<k::SharedWeights> shared_sets(kShared);
+  for (auto& set : shared_sets) {
+    std::array<void*, 6> operands{};
+    for (std::size_t i = 0; i < 6; ++i) operands[i] = device_random(operand_bytes[i], rng, i % 2 == 1);
+    set = k::SharedWeights{operands[0], operands[1], operands[2], operands[3], operands[4], operands[5]};
+  }
   void* workspace{};
   CHECK(cudaMalloc(&workspace, 91'392));
   unsigned* status{};
@@ -107,8 +120,11 @@ int main(int argc, char** argv) {
   std::array<std::vector<float>, 9> samples{};
   float* target = k::pack(workspace) + rank * k::output_words(true);
   for (int iteration = -20; iteration < iterations; ++iteration) {
+    const auto set = static_cast<std::size_t>(iteration + 20);
+    const k::SharedWeights& shared = shared_sets[set % kShared];
+    const std::int32_t* step_ids = route_ids + (set % kSets) * kTopK;
     CHECK(cudaEventRecord(events[0], stream));
-    CHECK(k::prepare_route(route_ids, device_table, rank, workspace, status, stream));
+    CHECK(k::prepare_route(step_ids, device_table, rank, workspace, status, stream));
     CHECK(cudaEventRecord(events[1], stream));
     CHECK(k::up_routed(hidden, route_weights, rank, &shared, workspace, stream, events.data() + 2));
     CHECK(cudaEventRecord(events[5], stream));
@@ -129,7 +145,8 @@ int main(int argc, char** argv) {
   const double up_bytes = 2.0 * kTopK * (mx::view_bytes(0, rank) + mx::view_bytes(1, rank)) / 2.0 * 2.0;
   const double down_bytes = static_cast<double>(kTopK) * (mx::view_bytes(2, rank) + mx::view_bytes(3, rank));
   double total = 0;
-  std::printf("rank %u, %d iterations, status=%u\n", rank, iterations, observed);
+  std::printf("rank %u, %d iterations, status=%u, MIRAGE_V41_ROUTED_PREFETCH=%s\n", rank, iterations, observed,
+              std::getenv("MIRAGE_V41_ROUTED_PREFETCH") ? std::getenv("MIRAGE_V41_ROUTED_PREFETCH") : "(default 2,2)");
   for (std::size_t phase = 0; phase < 9; ++phase) {
     const auto us = median(samples[phase]);
     total += us;
