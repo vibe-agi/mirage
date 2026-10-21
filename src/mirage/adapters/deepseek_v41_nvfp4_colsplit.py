@@ -518,7 +518,96 @@ def derive_block(record: Mapping[str, object], full_block, rank: int) -> tuple[b
     return derive_blocks(record, full_block, (rank,))[rank]
 
 
-def _block_record(layer: int, expert: int, rank: int, position: int, data: bytes, views: list[dict]) -> dict:
+FULL_MXFP4_ROLES = tuple(view.role for view in COLSPLIT4.views)
+
+
+def derive_colsplit4_blocks(record: Mapping[str, object], full_block, ranks) -> dict[int, tuple[bytes, list[dict]]]:
+    """Every requested rank's colsplit4 block bytes and tensor records for one
+    full 1017 (MXFP4) EP2 block whose stored hash the caller checks. Each
+    full tensor must be a verbatim checkpoint copy (weights and row-major
+    UE8M0 scales); a rank's tensor is the contiguous row range of it, so its
+    source is the same checkpoint tensor at offset + first_row * row_bytes."""
+    ranks = tuple(ranks)
+    _require4(bool(ranks) and all(rank in range(4) for rank in ranks), "rank must be 0..3")
+    views = {view.get("role"): view for view in record.get("tensors", [])}
+    _require4(set(views) == set(FULL_MXFP4_ROLES) and len(record["tensors"]) == len(FULL_MXFP4_ROLES),
+              "EP2 block operand roles differ")
+    full = memoryview(bytes(full_block))
+    _require4(len(full) >= COLSPLIT4.full_block_bytes, "EP2 block is truncated")
+    blocks = {rank: bytearray(COLSPLIT4.slot_bytes) for rank in ranks}
+    records: dict[int, list[dict]] = {rank: [] for rank in ranks}
+    for spec in COLSPLIT4.views:
+        view = views[spec.role]
+        name = spec.role.split("_", 1)[0]
+        rows_full = _FULL_ROWS_C4[name]
+        length = rows_full * spec.row_bytes
+        shape = [rows_full, spec.k // 32] if spec.scale else [rows_full, spec.k]
+        _require4(view.get("block_offset") == spec.full_offset and view.get("length") == length and
+                  view.get("dtype") == spec.dtype and view.get("shape") == shape and
+                  view.get("element_strides") == [shape[1], 1],
+                  f"EP2 operand {spec.role} differs from the registered native layout")
+        payload = full[spec.full_offset:spec.full_offset + length]
+        _require4(_sha(payload) == view.get("sha256"), f"EP2 operand {spec.role} bytes differ from their hash")
+        sources = view.get("sources")
+        _require4(isinstance(sources, list) and len(sources) == 1 and isinstance(sources[0], dict) and
+                  sources[0].get("length") == length and sources[0].get("sha256") == view["sha256"],
+                  f"EP2 operand {spec.role} is not a verbatim checkpoint copy")
+        for rank in ranks:
+            begin, count = COLSPLIT4.rows(name, rank)
+            part = bytes(payload[begin * spec.row_bytes:(begin + count) * spec.row_bytes])
+            blocks[rank][spec.offset:spec.offset + len(part)] = part
+            part_shape = [count, shape[1]]
+            records[rank].append({
+                "role": spec.role, "block_offset": spec.offset, "length": len(part),
+                "dtype": spec.dtype, "shape": part_shape, "element_strides": [shape[1], 1],
+                "sha256": _sha(part),
+                "sources": [dict(sources[0], offset=int(sources[0]["offset"]) + begin * spec.row_bytes,
+                                 length=len(part), sha256=_sha(part))]})
+    return {rank: (bytes(blocks[rank]), records[rank]) for rank in ranks}
+
+
+@dataclass(frozen=True)
+class _Geometry:
+    """What the shared package derivation needs from one column split."""
+    name: str
+    ranks: tuple[int, ...]
+    kernel_id: str
+    compiler_id: str
+    full_kernel_id: str
+    full_slot_bytes: int
+    slot_bytes: int
+    useful: Callable[[int], int]
+    derive: Callable
+    cut: Callable
+
+
+COLSPLIT2_GEOMETRY = _Geometry(
+    "colsplit2", (0, 1), KERNEL_ID, "mirage.deepseek_v41.nvfp4.colsplit2.v1",
+    "deepseek_v41.nvfp4_routed_expert.v1", FULL_SLOT_BYTES, SLOT_BYTES,
+    lambda rank: PAYLOAD_BYTES, lambda record, block, ranks: derive_blocks(record, block, ranks),
+    lambda block, rank: colsplit_block(block, rank))
+COLSPLIT4_GEOMETRY = _Geometry(
+    "colsplit4", (0, 1, 2, 3), COLSPLIT4.kernel_id, COLSPLIT4.compiler_id,
+    COLSPLIT4.full_kernel_id, COLSPLIT4.full_block_bytes, COLSPLIT4.slot_bytes,
+    COLSPLIT4.useful_bytes, derive_colsplit4_blocks, COLSPLIT4.block)
+
+
+def colsplit4_kernel_layout() -> dict[str, object]:
+    """The colsplit4 kernel-layout document (layout_sha256 over the rest)."""
+    value = COLSPLIT4.to_dict()
+    value["layout_sha256"] = _sha(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                             allow_nan=False).encode())
+    return value
+
+
+def _block_record(layer: int, expert: int, rank: int, position: int, data: bytes, views: list[dict],
+                  geometry: _Geometry | None = None) -> dict:
+    if geometry is not None and geometry.name != "colsplit2":
+        slot, useful = geometry.slot_bytes, geometry.useful(rank)
+        return {"layer_id": layer, "expert_id": expert, "owner": f"rank{rank}",
+                "pack_offset": position * slot, "useful_bytes": useful,
+                "stored_bytes": slot, "padding_bytes": slot - useful,
+                "sha256": _sha(data), "tensors": views}
     return {"layer_id": layer, "expert_id": expert, "owner": f"rank{rank}",
             "pack_offset": position * SLOT_BYTES, "useful_bytes": PAYLOAD_BYTES,
             "stored_bytes": SLOT_BYTES, "padding_bytes": SLOT_BYTES - PAYLOAD_BYTES,
@@ -633,16 +722,18 @@ def _write_json_atomic(path: Path, value: object) -> None:
     temporary.replace(path)
 
 
-def _ep2_universe(sources: Mapping[int, tuple[dict, Path]]) -> tuple[list, int]:
+def _ep2_universe(sources: Mapping[int, tuple[dict, Path]],
+                  geometry: _Geometry = COLSPLIT2_GEOMETRY) -> tuple[list, int]:
     """Validated (layer, Expert) order and the EP2 split point."""
+    full_kernel, full_slot = geometry.full_kernel_id, geometry.full_slot_bytes
     _require(set(sources) == {0, 1}, "requires the EP2 packages of both ranks")
     indexes = {rank: sources[rank][0] for rank in (0, 1)}
     shared = ("model_id", "revision", "source_layout_sha256", "source_manifest_sha256",
               "config_sha256", "target_sm", "kernel_plugin_abi", "quantization_id",
               "workspace", "alignment", "pack_gap_bytes", "scope", "package_kind")
     for rank, index in indexes.items():
-        _require(index.get("owner") == f"rank{rank}" and index.get("kernel_id") == FULL_KERNEL_ID and
-                 index.get("arena_slot_bytes") == FULL_SLOT_BYTES and index.get("alignment") == ALIGNMENT and
+        _require(index.get("owner") == f"rank{rank}" and index.get("kernel_id") == full_kernel and
+                 index.get("arena_slot_bytes") == full_slot and index.get("alignment") == ALIGNMENT and
                  index.get("pack_gap_bytes") == 0, f"rank {rank} EP2 package geometry differs")
     _require(all(indexes[0].get(key) == indexes[1].get(key) for key in shared) and
              indexes[0].get("quantization") == indexes[1].get("quantization"),
@@ -654,8 +745,8 @@ def _ep2_universe(sources: Mapping[int, tuple[dict, Path]]) -> tuple[list, int]:
         for position, block in enumerate(index.get("blocks", [])):
             key = (block["layer_id"], block["expert_id"])
             _require(previous is None or key > previous, f"rank {rank} EP2 blocks are not in (layer, Expert) order")
-            _require(block.get("owner") == f"rank{rank}" and block.get("pack_offset") == position * FULL_SLOT_BYTES and
-                     block.get("stored_bytes") == FULL_SLOT_BYTES, f"rank {rank} EP2 block {key} placement differs")
+            _require(block.get("owner") == f"rank{rank}" and block.get("pack_offset") == position * full_slot and
+                     block.get("stored_bytes") == full_slot, f"rank {rank} EP2 block {key} placement differs")
             previous = key
             owned[key] = (rank, block)
             by_layer[key[0]][rank].add(key[1])
@@ -672,35 +763,41 @@ def _ep2_universe(sources: Mapping[int, tuple[dict, Path]]) -> tuple[list, int]:
 
 
 def colsplit_index(ep2_index: Mapping[str, object], rank: int, *, layout_sha256: str,
-                   blocks: list[dict], pack_bytes: int, pack_sha256: str) -> dict[str, object]:
+                   blocks: list[dict], pack_bytes: int, pack_sha256: str,
+                   geometry: _Geometry = COLSPLIT2_GEOMETRY) -> dict[str, object]:
     """Rank r's colsplit2 package index over ``blocks`` (EP2 rank r's
     identity fields; the colsplit2 compiler, kernel, slot and layout)."""
     quantization = dict(ep2_index["quantization"], layout_sha256=layout_sha256)
     return {
         "schema_version": 1, "package_kind": ep2_index["package_kind"], "scope": ep2_index["scope"],
-        "compiler_id": COMPILER_ID, "model_id": ep2_index["model_id"], "revision": ep2_index["revision"],
+        "compiler_id": geometry.compiler_id, "model_id": ep2_index["model_id"],
+        "revision": ep2_index["revision"],
         "source_layout_sha256": ep2_index["source_layout_sha256"],
         "source_manifest_sha256": ep2_index["source_manifest_sha256"],
         "config_sha256": ep2_index["config_sha256"], "owner": f"rank{rank}",
-        "target_sm": ep2_index["target_sm"], "kernel_id": KERNEL_ID, "kernel_plugin_abi": 1,
+        "target_sm": ep2_index["target_sm"], "kernel_id": geometry.kernel_id, "kernel_plugin_abi": 1,
         "quantization_id": ep2_index["quantization_id"], "quantization": quantization,
         "workspace": dict(ep2_index["workspace"]), "alignment": ALIGNMENT, "pack_gap_bytes": 0,
-        "arena_slot_bytes": SLOT_BYTES, "data_bytes": len(blocks) * PAYLOAD_BYTES,
-        "padding_bytes": len(blocks) * (SLOT_BYTES - PAYLOAD_BYTES), "pack_bytes": pack_bytes,
+        "arena_slot_bytes": geometry.slot_bytes, "data_bytes": len(blocks) * geometry.useful(rank),
+        "padding_bytes": len(blocks) * (geometry.slot_bytes - geometry.useful(rank)),
+        "pack_bytes": pack_bytes,
         "pack_sha256": pack_sha256, "blocks": blocks,
     }
 
 
-def _fingerprint(sources, layout_sha256, ranks) -> str:
-    return _sha(json.dumps({"sources": {str(rank): sources[rank][0]["pack_sha256"] for rank in (0, 1)},
-                            "layout_sha256": layout_sha256, "ranks": sorted(ranks)},
-                           sort_keys=True).encode())
+def _fingerprint(sources, layout_sha256, ranks, geometry: _Geometry = COLSPLIT2_GEOMETRY) -> str:
+    value = {"sources": {str(rank): sources[rank][0]["pack_sha256"] for rank in (0, 1)},
+             "layout_sha256": layout_sha256, "ranks": sorted(ranks)}
+    if geometry.name != "colsplit2":
+        value["geometry"] = geometry.name
+    return _sha(json.dumps(value, sort_keys=True).encode())
 
 
 def derive_colsplit_packages(sources: Mapping[int, tuple[dict, Path]], outputs: Mapping[int, Path], *,
                              layout_sha256: str, workers: int = 8, direct_io: bool = True,
                              checkpoint_blocks: int = 384,
-                             progress: Callable[[dict], None] | None = None) -> dict[int, dict]:
+                             progress: Callable[[dict], None] | None = None,
+                             geometry: _Geometry = COLSPLIT2_GEOMETRY) -> dict[int, dict]:
     """Write the colsplit2 package of every rank in ``outputs`` (directories
     receiving experts.pack and index.json) in one ordered pass over both
     verified EP2 packages ``sources`` ({rank: (index value, pack path)}).
@@ -710,12 +807,14 @@ def derive_colsplit_packages(sources: Mapping[int, tuple[dict, Path]], outputs: 
     A run interrupted after a checkpoint resumes there (the durable prefix is
     rehashed); returns {rank: index value}.
     """
-    _require(outputs and set(outputs) <= {0, 1}, "output ranks must be 0 and/or 1")
+    _require(outputs and set(outputs) <= set(geometry.ranks),
+             f"output ranks must be a subset of {list(geometry.ranks)}")
+    SLOT_BYTES, FULL_SLOT_BYTES = geometry.slot_bytes, geometry.full_slot_bytes  # noqa: N806
     _require(type(workers) is int and 1 <= workers <= 64 and type(checkpoint_blocks) is int and
              checkpoint_blocks >= 1, "workers/checkpoint bounds are invalid")
-    order, _ = _ep2_universe(sources)
+    order, _ = _ep2_universe(sources, geometry)
     ranks = sorted(outputs)
-    fingerprint = _fingerprint(sources, layout_sha256, ranks)
+    fingerprint = _fingerprint(sources, layout_sha256, ranks, geometry)
     roots = {rank: Path(outputs[rank]).expanduser().resolve() for rank in ranks}
     for root in roots.values():
         root.mkdir(parents=True, exist_ok=True)
@@ -769,10 +868,10 @@ def derive_colsplit_packages(sources: Mapping[int, tuple[dict, Path]], outputs: 
             payload = readers[owner].read(block["pack_offset"], FULL_SLOT_BYTES)
             try:
                 _require(_sha(payload) == block["sha256"], f"EP2 block ({layer}, {expert}) differs from its hash")
-                derived = derive_blocks(block, payload, ranks)
+                derived = geometry.derive(block, payload, ranks)
             finally:
                 payload.close()
-            return {rank: (data, _block_record(layer, expert, rank, position, data, views))
+            return {rank: (data, _block_record(layer, expert, rank, position, data, views, geometry))
                     for rank, (data, views) in derived.items()}
 
         journal_streams = {rank: journals[rank].open("ab") for rank in ranks}
@@ -810,9 +909,9 @@ def derive_colsplit_packages(sources: Mapping[int, tuple[dict, Path]], outputs: 
     for rank in ranks:
         pack_bytes = len(order) * SLOT_BYTES
         _require(packs[rank].stat().st_size == pack_bytes, f"rank {rank} pack size differs")
-        value = colsplit_index(sources[rank][0], rank, layout_sha256=layout_sha256,
+        value = colsplit_index(sources[rank if geometry.name == "colsplit2" else 0][0], rank, layout_sha256=layout_sha256,
                                blocks=records[rank], pack_bytes=pack_bytes,
-                               pack_sha256=digests[rank].hexdigest())
+                               pack_sha256=digests[rank].hexdigest(), geometry=geometry)
         packs[rank].replace(roots[rank] / "experts.pack")
         _write_json_atomic(roots[rank] / "index.json", value)
         for path in (journals[rank], progress_paths[rank]):
@@ -822,13 +921,16 @@ def derive_colsplit_packages(sources: Mapping[int, tuple[dict, Path]], outputs: 
 
 
 def verify_colsplit_package(root: Path, rank: int, sources: Mapping[int, tuple[dict, Path]], *,
-                            layout_sha256: str, workers: int = 8, direct_io: bool = True) -> dict[str, object]:
+                            layout_sha256: str, workers: int = 8, direct_io: bool = True,
+                            geometry: _Geometry = COLSPLIT2_GEOMETRY) -> dict[str, object]:
     """Independent re-read: every colsplit2 block of ``root`` must equal
     colsplit_block() of its EP2 source block, with the derived records, block
     and pack hashes; the index must be exactly colsplit_index()."""
     root = Path(root).expanduser().resolve()
     value = json.loads((root / "index.json").read_bytes())
-    order, _ = _ep2_universe(sources)
+    _require(rank in geometry.ranks, "rank differs from the column split")
+    SLOT_BYTES, FULL_SLOT_BYTES = geometry.slot_bytes, geometry.full_slot_bytes  # noqa: N806
+    order, _ = _ep2_universe(sources, geometry)
     _require(len(value.get("blocks", [])) == len(order), "block count differs from the EP2 universe")
     _require((root / "experts.pack").stat().st_size == len(order) * SLOT_BYTES, "pack size differs")
     reader = _Pread(root / "experts.pack", direct_io)
@@ -842,13 +944,13 @@ def verify_colsplit_package(root: Path, rank: int, sources: Mapping[int, tuple[d
             stored = reader.read(position * SLOT_BYTES, SLOT_BYTES)
             try:
                 _require(_sha(source) == block["sha256"], f"EP2 block ({layer}, {expert}) differs from its hash")
-                expected, views = derive_block(block, source, rank)
-                _require(stored[:] == expected and expected == colsplit_block(source[:], rank),
+                expected, views = geometry.derive(block, source, (rank,))[rank]
+                _require(stored[:] == expected and expected == geometry.cut(source[:], rank),
                          f"block ({layer}, {expert}) is not the cut of its EP2 block")
             finally:
                 source.close()
                 stored.close()
-            return expected, _block_record(layer, expert, rank, position, expected, views)
+            return expected, _block_record(layer, expert, rank, position, expected, views, geometry)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for position, (expected, record) in enumerate(
@@ -860,8 +962,9 @@ def verify_colsplit_package(root: Path, rank: int, sources: Mapping[int, tuple[d
         reader.close()
         for item in ep2.values():
             item.close()
-    expected_value = colsplit_index(sources[rank][0], rank, layout_sha256=layout_sha256, blocks=blocks,
-                                    pack_bytes=len(order) * SLOT_BYTES, pack_sha256=digest.hexdigest())
+    expected_value = colsplit_index(sources[rank if geometry.name == "colsplit2" else 0][0], rank, layout_sha256=layout_sha256, blocks=blocks,
+                                    pack_bytes=len(order) * SLOT_BYTES, pack_sha256=digest.hexdigest(),
+                                    geometry=geometry)
     _require(value == expected_value, "index differs from the derivation")
     return {"rank": rank, "blocks": len(blocks), "pack_sha256": digest.hexdigest(),
             "index_sha256": _sha((root / "index.json").read_bytes()), "verified": True}
