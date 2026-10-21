@@ -327,15 +327,22 @@ namespace {
 // of this rank's blocks in expert id order; a launch then runs the token with
 // the route resolved on the device (mxfp4_colsplit_v41.cuh, device-routed
 // decode), the same kernels' arithmetic in the same order, no host route read.
-// MIRAGE_V41_WINDOW_GRAPH (unset or 1): a Window's launch sequence (12 kernels,
-// 2 all-gathers) is captured once into a CUDA graph and replayed with one
-// cudaGraphLaunch per layer; 0: direct launches.
-bool window_graphs_enabled() noexcept {
-  static const bool on = [] {
+// MIRAGE_V41_WINDOW_GRAPH: how a Window's launch sequence (12 kernels, 2
+// all-gathers) is enqueued. "kernels" (the default): the three kernel runs
+// (prepare+up, down, unpack) are captured once each into CUDA graphs and
+// replayed, the two gathers stay direct NCCL enqueues (3 graph launches + 2
+// collectives per layer instead of 12 + 2); "all": one graph including the
+// gathers (exp9: NCCL inside a replayed graph ran at half speed here); "0":
+// direct launches.
+enum class WindowGraphs { off, kernels, all };
+WindowGraphs window_graphs() noexcept {
+  static const WindowGraphs mode = [] {
     const char* value = std::getenv("MIRAGE_V41_WINDOW_GRAPH");
-    return value == nullptr || std::string_view(value) != "0";
+    if (value == nullptr || std::string_view(value) == "kernels") return WindowGraphs::kernels;
+    if (std::string_view(value) == "all" || std::string_view(value) == "1") return WindowGraphs::all;
+    return WindowGraphs::off;
   }();
-  return on;
+  return mode;
 }
 
 struct Window final {
@@ -357,11 +364,14 @@ struct Window final {
       return std::memcmp(this, &other, sizeof(GraphKey)) == 0;
     }
   };
-  cudaGraphExec_t graph{};
+  cudaGraphExec_t graph{};      // "all": the whole sequence
+  cudaGraphExec_t runs[3]{};    // "kernels": prepare+up, down, unpack
   GraphKey key{};
   bool graph_refused{};  // a capture failed once: direct launches from then on
   ~Window() {
     if (graph != nullptr) static_cast<void>(cudaGraphExecDestroy(graph));
+    for (auto run : runs)
+      if (run != nullptr) static_cast<void>(cudaGraphExecDestroy(run));
     if (table != nullptr) static_cast<void>(cudaFree(table));
     for (auto event : events)
       if (event != nullptr) static_cast<void>(cudaEventDestroy(event));
@@ -451,37 +461,87 @@ void window_destroy(void* opaque) noexcept { delete static_cast<Window*>(opaque)
 // gather, down, output gather, unpack; the shared Expert fused as in launch().
 // Invalid routes and nonfinite sums reach the caller's status word, never the
 // host here. Capture-safe (no host synchronization) unless `traced`.
-std::int32_t window_enqueue(Window& window, Instance& instance, const ResidentLaunchV1& launch, unsigned* status,
-                            cudaStream_t stream, bool traced) noexcept {
-  constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+// The three kernel runs of the sequence (no collectives, capture-safe).
+bool window_run(std::size_t run, Window& window, Instance& instance, const ResidentLaunchV1& launch,
+                unsigned* status, cudaStream_t stream) noexcept {
   const kernels::SharedWeights weights{launch.resident_operands[0], launch.resident_operands[1],
                                        launch.resident_operands[2], launch.resident_operands[3],
                                        launch.resident_operands[4], launch.resident_operands[5]};
   void* workspace = launch.workspace;
+  switch (run) {
+    case 0:
+      return kernels::prepare_route(static_cast<const std::int32_t*>(launch.inputs[1]), window.table, instance.rank,
+                                    workspace, status, stream) == cudaSuccess &&
+             kernels::up_routed(static_cast<const __nv_bfloat16*>(launch.inputs[0]),
+                                static_cast<const float*>(launch.inputs[2]), instance.rank, &weights, workspace,
+                                stream) == cudaSuccess;
+    case 1:
+      return kernels::down_routed(instance.rank, &weights, workspace,
+                                  kernels::pack(workspace) + instance.rank * kernels::output_words(true), status,
+                                  stream) == cudaSuccess;
+    default:
+      return kernels::unpack(kernels::pack(workspace), static_cast<float*>(launch.outputs[0]),
+                             static_cast<__nv_bfloat16*>(launch.outputs[1]), stream) == cudaSuccess;
+  }
+}
+bool window_gather(std::size_t which, Instance& instance, const ResidentLaunchV1& launch) noexcept {
+  void* workspace = launch.workspace;
+  std::array<void*, 1> buffers{which == 0 ? static_cast<void*>(kernels::staging(workspace))
+                                          : static_cast<void*>(kernels::pack(workspace))};
+  std::array<std::size_t, 1> words{which == 0 ? kernels::staging_words(true) : kernels::output_words(true)};
+  return gather(instance, buffers.data(), words.data(), 1, launch.stream);
+}
+// A kernel run through its captured graph (captured on first use).
+bool window_run_graph(std::size_t run, Window& window, Instance& instance, const ResidentLaunchV1& launch,
+                      unsigned* status, cudaStream_t stream) noexcept {
+  if (window.runs[run] == nullptr) {
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+    const bool enqueued = window_run(run, window, instance, launch, status, stream);
+    cudaGraph_t captured{};
+    const auto ended = cudaStreamEndCapture(stream, &captured);
+    const bool ok = enqueued && ended == cudaSuccess && cudaGraphInstantiate(&window.runs[run], captured, 0) == cudaSuccess;
+    if (captured != nullptr) static_cast<void>(cudaGraphDestroy(captured));
+    if (!ok) {
+      if (window.runs[run] != nullptr) static_cast<void>(cudaGraphExecDestroy(window.runs[run]));
+      window.runs[run] = nullptr;
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+  }
+  return cudaGraphLaunch(window.runs[run], stream) == cudaSuccess;
+}
+
+std::int32_t window_enqueue(Window& window, Instance& instance, const ResidentLaunchV1& launch, unsigned* status,
+                            cudaStream_t stream, bool traced) noexcept {
+  constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
   const auto mark = [&](std::size_t k) { return !traced || window.mark(k, stream); };
   if (!mark(0)) return failure;
-  if (kernels::prepare_route(static_cast<const std::int32_t*>(launch.inputs[1]), window.table, instance.rank,
-                             workspace, status, stream) != cudaSuccess ||
-      kernels::up_routed(static_cast<const __nv_bfloat16*>(launch.inputs[0]),
-                         static_cast<const float*>(launch.inputs[2]), instance.rank, &weights, workspace,
-                         stream) != cudaSuccess)
-    return failure;
+  if (!window_run(0, window, instance, launch, status, stream)) return failure;
   if (!mark(1)) return failure;
-  std::array<void*, 1> buffers{kernels::staging(workspace)};
-  std::array<std::size_t, 1> words{kernels::staging_words(true)};
-  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  if (!window_gather(0, instance, launch)) return failure;
   if (!mark(2)) return failure;
-  float* target = kernels::pack(workspace) + instance.rank * kernels::output_words(true);
-  if (kernels::down_routed(instance.rank, &weights, workspace, target, status, stream) != cudaSuccess) return failure;
+  if (!window_run(1, window, instance, launch, status, stream)) return failure;
   if (!mark(3)) return failure;
-  buffers[0] = kernels::pack(workspace);
-  words[0] = kernels::output_words(true);
-  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  if (!window_gather(1, instance, launch)) return failure;
   if (!mark(4)) return failure;
-  if (kernels::unpack(kernels::pack(workspace), static_cast<float*>(launch.outputs[0]),
-                      static_cast<__nv_bfloat16*>(launch.outputs[1]), stream) != cudaSuccess)
-    return failure;
+  if (!window_run(2, window, instance, launch, status, stream)) return failure;
   if (!mark(5)) return failure;
+  return static_cast<std::int32_t>(KernelStatusV1::success);
+}
+// "kernels": the three runs as graphs, the gathers direct. A refused capture
+// (nothing enqueued) completes the run directly and disables graphs.
+std::int32_t window_enqueue_kernel_graphs(Window& window, Instance& instance, const ResidentLaunchV1& launch,
+                                          unsigned* status, cudaStream_t stream) noexcept {
+  constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+  for (std::size_t run = 0; run < 3; ++run) {
+    if (!window.graph_refused && !window_run_graph(run, window, instance, launch, status, stream)) {
+      window.graph_refused = true;
+      std::fprintf(stderr, "V4.1 rank %u layer %u: Window kernel-graph capture refused; direct launches\n",
+                   instance.rank, window.layer);
+    }
+    if (window.graph_refused && !window_run(run, window, instance, launch, status, stream)) return failure;
+    if (run < 2 && !window_gather(run, instance, launch)) return failure;
+  }
   return static_cast<std::int32_t>(KernelStatusV1::success);
 }
 
@@ -513,7 +573,8 @@ std::int32_t window_launch(void* opaque, const ResidentRoutedLaunchV1* request) 
   const auto stream = static_cast<cudaStream_t>(launch.stream);
   auto* status = static_cast<unsigned*>(request->device_status);
   const bool traced = instance.timing.enabled();
-  if (!traced && window_graphs_enabled() && !window->graph_refused) {
+  const auto mode = traced ? WindowGraphs::off : window_graphs();
+  if (mode != WindowGraphs::off) {
     Window::GraphKey key{};
     for (std::size_t i = 0; i < 3; ++i) key.inputs[i] = launch.inputs[i];
     for (std::size_t i = 0; i < 2; ++i) key.outputs[i] = launch.outputs[i];
@@ -521,13 +582,23 @@ std::int32_t window_launch(void* opaque, const ResidentRoutedLaunchV1* request) 
     key.workspace = launch.workspace;
     key.status = request->device_status;
     key.stream = stream;
-    if (window->graph != nullptr && key == window->key)
+    if (!(key == window->key)) {  // other arguments: the captured runs no longer apply
+      for (auto& run : window->runs) {
+        if (run != nullptr) static_cast<void>(cudaGraphExecDestroy(run));
+        run = nullptr;
+      }
+      if (window->graph != nullptr) {
+        static_cast<void>(cudaGraphExecDestroy(window->graph));
+        window->graph = nullptr;
+      }
+      window->key = key;
+    }
+    if (mode == WindowGraphs::kernels) return window_enqueue_kernel_graphs(*window, instance, launch, status, stream);
+  }
+  if (mode == WindowGraphs::all && !window->graph_refused) {
+    if (window->graph != nullptr)  // captured for exactly these arguments (see the key above)
       return cudaGraphLaunch(window->graph, stream) == cudaSuccess ? static_cast<std::int32_t>(KernelStatusV1::success)
                                                                    : failure;
-    if (window->graph != nullptr) {
-      static_cast<void>(cudaGraphExecDestroy(window->graph));
-      window->graph = nullptr;
-    }
     // Capture (nothing runs), instantiate, then launch the graph for this step.
     if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
       const auto enqueued = window_enqueue(*window, instance, launch, status, stream, false);
@@ -536,7 +607,6 @@ std::int32_t window_launch(void* opaque, const ResidentRoutedLaunchV1* request) 
       if (enqueued == static_cast<std::int32_t>(KernelStatusV1::success) && ended == cudaSuccess &&
           cudaGraphInstantiate(&window->graph, captured, 0) == cudaSuccess) {
         static_cast<void>(cudaGraphDestroy(captured));
-        window->key = key;
         return cudaGraphLaunch(window->graph, stream) == cudaSuccess ? static_cast<std::int32_t>(KernelStatusV1::success)
                                                                      : failure;
       }
