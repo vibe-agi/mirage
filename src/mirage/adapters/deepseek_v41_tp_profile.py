@@ -36,9 +36,11 @@ EXPERT_BLOCKS = 40 * colsplit.EXPERTS
 STREAM_SLOTS = TP4_LAYER_BLOCKS  # one-layer ring: keeps the write-combined Arena
 MINIMUM_SLOTS = TP4_LAYER_BLOCKS  # Rule H floor: one layer
 RESIDENT_STATES = 4  # four resident 1M banks (the cursor frontend's histories)
-# /proc/meminfo MemTotal per host (2026-10-21).
-TP4_HOST_MEM_TOTAL_BYTES = {"spark-2a59": 127_598_772 * 1024, "spark-33bb": 127_598_768 * 1024,
-                            "spark-bc70": 127_598_772 * 1024, "spark-c4e4": 127_598_768 * 1024}
+# Pinned MemTotal for every rank: below any value the four hosts have reported
+# (127,598,768-127,598,772 kB; a host's MemTotal moves by a few KB between boots,
+# and admission requires host MemTotal >= the profile's). Costs ~96 MB of Rule H
+# headroom per rank and never fails a boot over the wobble.
+TP4_MEM_TOTAL_BYTES = 130_560_000_000
 # Rule H: MemAvailable >= 16 GiB = the 8 GiB OS floor + this reserve, added to
 # the external baseline exactly as the native and pipeline profiles do.
 ADDITIONAL_HOST_RESERVE_BYTES = 8 * 1024**3
@@ -59,12 +61,11 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
                             dspark_reserve_bytes: int = 0, resident_device_copy: bool = True) -> dict:
     """One rank's ledger and activation; deterministic in its inputs.
 
-    ``mem_total_bytes`` defaults to the rank's host MemTotal
-    (TP4_HOST_MEM_TOTAL_BYTES); the serve requires its host to have at least it.
+    ``mem_total_bytes`` defaults to TP4_MEM_TOTAL_BYTES, a pin below every host's
+    MemTotal; the serve requires its host to have at least it.
     """
     if mem_total_bytes is None:
-        _require(type(tp_rank) is int and 0 <= tp_rank < 4, "rank must be 0..3")
-        mem_total_bytes = TP4_HOST_MEM_TOTAL_BYTES[TP4_HOSTS[tp_rank]]
+        mem_total_bytes = TP4_MEM_TOTAL_BYTES
     admitted = validate_model_plan(plan)
     _require(type(tp_rank) is int and 0 <= tp_rank < 4 and plan["identity"]["graph_variant"] ==
              deepseek_v41_rank_graph_variant(tp_rank, attention_profile="flash_1017_v1", tp_world=4),
