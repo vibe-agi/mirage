@@ -302,11 +302,12 @@ def _hash_descriptor(descriptor: int, size: int) -> str:
 
 def bind_with_inheritance(package: Path, receipt_path: Path, root_sha: str,
                           prior: list[tuple[str, int, LocalFileIdentity]], *,
-                          hash_large: frozenset[str] = frozenset(("resident-pack",))
+                          hash_large: frozenset[str] | None = frozenset(("resident-pack",))
                           ) -> ModelLocalBindingReceipt:
     """Bind every Package file; large payloads must be a previously verified inode.
 
-    Small files and the listed roles are hashed now; any other large payload
+    Small files and the listed roles (every role when ``hash_large`` is None)
+    are hashed now; any other large payload
     (an Expert pack or Engram shard) must have exactly the identity, SHA-256
     and size of a content-verified prior binding, else binding fails closed.
     """
@@ -322,7 +323,7 @@ def bind_with_inheritance(package: Path, receipt_path: Path, root_sha: str,
             require(stat.S_ISREG(observed.st_mode) and observed.st_size == contract.bytes,
                     "Package file is absent, unmounted or resized: " + contract.relative_path)
             identity = LocalFileIdentity.from_stat(observed)
-            if contract.bytes <= SMALL_FILE_BYTES or contract.role in hash_large:
+            if contract.bytes <= SMALL_FILE_BYTES or hash_large is None or contract.role in hash_large:
                 require(_hash_descriptor(descriptor, contract.bytes) == contract.sha256,
                         "Package file content differs: " + contract.relative_path)
             else:
@@ -943,8 +944,9 @@ def _bind_tp4_stage(stage: Path, args) -> dict:
             "mounts.json belongs to another Package root")
     prior = _prior_records([path.resolve() for path in args.prior_binding])
     if not (stage / "binding.json").exists():
-        hashed = frozenset(("resident-pack",) + (
-            ("expert-pack", "random-access-store") if args.hash_large_payloads else ()))
+        # A new TP4 stage has no prior binding: every file is hashed now unless
+        # a prior binding vouches for the large payloads.
+        hashed = (None if args.hash_large_payloads or not prior else frozenset(("resident-pack",)))
         bind_with_inheritance(package, stage / "binding.json", root_sha, prior, hash_large=hashed)
     written = write_tp4_activation(stage)
     return {"phase": "tp4-bind", "tp_rank": args.rank, "model_index_sha256": root_sha,
