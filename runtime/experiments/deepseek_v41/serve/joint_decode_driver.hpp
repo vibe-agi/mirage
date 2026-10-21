@@ -72,7 +72,7 @@ class JointDecodeDriver final {
   JointModelPort& model_;
   ExpertStorePort& store_;
   CollectivePort& collective_;
-  std::array<std::uint32_t, 384> counts_{};  // the local Experts' (EP2: 192; column split: 384)
+  std::array<std::uint32_t, 384> counts_{};  // the local Experts' (EP2: 192, EP4: 96; column split: 384)
   std::array<std::int32_t, max_span_rows * 6> ids_{};
   std::array<std::uint32_t, max_span_rows * 6> keys_{};
   std::array<const void*, max_span_rows * 6> blocks_{};

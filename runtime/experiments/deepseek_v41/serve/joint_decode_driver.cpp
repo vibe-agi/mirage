@@ -7,10 +7,11 @@ void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(re
 }
 JointDecodeDriver::JointDecodeDriver(const PrefillConfig& c, JointModelPort& m,
     ExpertStorePort& s, CollectivePort& p):config_(c),model_(m),store_(s),collective_(p) {
-  // Pair layout (span head staging) until R2; world comes from PrefillConfig /
-  // CollectivePort (MIRAGE_V41_TP_WORLD), not a silent literal.
-  require(c.layers == 40 && c.experts == 384 && c.world == p.world() && p.world() == 2 &&
-              p.rank() < p.world() && c.super_chunk_rows >= max_span_rows &&
+  // TP world N from PrefillConfig and the CollectivePort (they must agree):
+  // EP owners of experts / N, or every Expert with the column split; the span
+  // head's staging is [N][rows][vocab / N + 1] (span_head_layout.hpp).
+  require(c.layers == 40 && c.experts == 384 && c.world == p.world() && p.world() >= 1 &&
+              c.experts % c.world == 0 && p.rank() < p.world() && c.super_chunk_rows >= max_span_rows &&
               c.sub_chunk_rows >= max_span_rows && s.max_sets() > 0 &&
               c.local_experts() <= counts_.size(),
           "joint driver configuration differs");
@@ -43,8 +44,9 @@ SpanHead JointDecodeDriver::run(std::span<const JointModelRow> rows) {
       for (std::size_t i=0;i<rows.size();++i) {
         model_.joint_attention(layer,i,rows[i],collective_); ++stats_.attention_calls;
       }
-      // Local Experts: the EP2 owner's 192, or all 384 with the column split
-      // (each rank computes its column half of every routed Expert).
+      // Local Experts: the EP owner's experts / world (EP2: 192, EP4: 96), or
+      // all 384 with the column split (each rank computes its column slice of
+      // every routed Expert).
       const auto owned=config_.local_experts();
       const auto first=config_.first_local_expert(collective_.rank());
       model_.route_span(layer,compact,{counts_.data(),owned},{ids_.data(),rows.size()*6});

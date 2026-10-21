@@ -68,8 +68,9 @@ PrefillDriver::PrefillDriver(PrefillConfig config, ModelPort& model, ExpertStore
       checkpoints_(checkpoints) {
   check(collective_.world() == config_.world && collective_.rank() < config_.world,
         "the collective's ranks differ from the Expert owners");
-  // EP2: the rank's own 192 Experts; column split: all of them (each rank
-  // computes its column half of every Expert, so both prefetch the full set).
+  // EP: the rank's own experts / world (EP2: 192, EP4: 96); column split: all
+  // of them (each rank computes its column slice of every Expert, so every
+  // rank prefetches the full set).
   owned_ = config_.local_experts();
   first_owned_ = config_.first_local_expert(collective_.rank());
   owned_ids_.resize(owned_);
@@ -82,7 +83,8 @@ PrefillDriver::PrefillDriver(PrefillConfig config, ModelPort& model, ExpertStore
   span_ids_.reserve(max_span_rows * 6);
   span_keys_.reserve(owned_);
   span_blocks_.reserve(owned_);
-  live_sets_.reserve(8);
+  // Rule H: at most one set per layer and never more than the store allows.
+  live_sets_.reserve(std::min<std::size_t>(store_.max_sets(), config_.layers));
   live_layers_.reserve(4);
   reserve_plan(config_, max_tokens, max_checkpoints, plan_);
 }

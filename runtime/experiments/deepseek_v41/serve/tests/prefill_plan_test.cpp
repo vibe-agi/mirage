@@ -257,6 +257,45 @@ void test_policy_and_order() {
   expect(plan.stats.super_chunks == 3 && plan.stats.max_chunk_rows == 32768, "super-chunks");
 }
 
+// Contract R at TP-N: the plan is a pure function of the request and is the
+// same at world 2 and world 4 (every rank of either layout issues the same
+// steps; only the Expert ownership in the driver depends on the world). A
+// world that does not divide the Experts is refused.
+void test_world_independent_plan() {
+  const auto same = [](const sv::PrefillPlan& a, const sv::PrefillPlan& b) {
+    if (a.steps.size() != b.steps.size() || a.intervals.size() != b.intervals.size()) return false;
+    for (std::size_t i = 0; i < a.steps.size(); ++i) {
+      const auto& x = a.steps[i];
+      const auto& y = b.steps[i];
+      if (x.kind != y.kind || x.aux != y.aux || x.layer != y.layer || x.begin != y.begin || x.window != y.window ||
+          x.full != y.full || x.end != y.end)
+        return false;
+    }
+    for (std::size_t i = 0; i < a.intervals.size(); ++i)
+      if (a.intervals[i].begin != b.intervals[i].begin || a.intervals[i].end != b.intervals[i].end) return false;
+    return true;
+  };
+  for (const bool ced : {false, true})
+    for (const std::uint64_t tokens : {300ULL, 3'000ULL, 20'000ULL}) {
+      sv::PrefillConfig two;
+      two.ced = ced;
+      auto four = two;
+      four.world = 4;
+      const std::vector<sv::CheckpointTarget> checkpoints{{tokens / 2, 0}, {tokens - 1, 1}};
+      expect(same(make(two, 0, tokens, true, checkpoints), make(four, 0, tokens, true, checkpoints)),
+             "world 4 plan differs from world 2 (N=" + std::to_string(tokens) + " ced=" + std::to_string(ced) + ")");
+    }
+  sv::PrefillConfig odd;
+  odd.world = 5;
+  bool refused = false;
+  try {
+    static_cast<void>(make(odd, 0, 300, true, {}));
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  expect(refused, "a world that does not divide the Experts is refused");
+}
+
 void test_errors() {
   sv::PrefillConfig config;
   const auto request = [&](std::uint64_t P, std::uint64_t N, std::vector<sv::CheckpointTarget> checkpoints) {
@@ -400,6 +439,7 @@ int main() {
     test_unions_and_splits();
     test_random(3000);
     test_policy_and_order();
+    test_world_independent_plan();
     test_errors();
     test_validate_rejects();
     test_rule_h();

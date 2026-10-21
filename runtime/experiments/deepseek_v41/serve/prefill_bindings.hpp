@@ -1,13 +1,15 @@
 // Binding of the V4.1 layer-major prefill driver (prefill_driver.hpp) to the
-// real modules of one TP2/EP2 rank, and the `--prefill-gate` entry of
-// v41_serve (S3). The ports are bound to:
-//   CollectivePort   the harness's TP2 collective C hooks (tp2_serving
-//                    SpmdCollective or LoopbackCollective statics), large
-//                    reductions split to the hooks' capacity (loopback);
+// real modules of one TP rank (world N = CollectiveHooks::world: TP2 or TP4;
+// EP owners or the column split), and the `--prefill-gate` entry of v41_serve
+// (S3). The ports are bound to:
+//   CollectivePort   the harness's collective C hooks (tp2_serving
+//                    SpmdCollective or LoopbackCollective statics; rank-ordered
+//                    reductions and gathers), large reductions split to the
+//                    hooks' capacity (loopback);
 //   ModelPort        V5 mirage_v41_prefill_attention (M-row attention side),
 //                    V6 mirage_v41_prefill_ffn_* (Router, W4A8 Experts, shared,
 //                    finish), V9 EngramRowService + mirage_v41_prefill_engram_*
-//                    (rows of layers 1/14, rank 0 reads, rank 1 adds +0),
+//                    (rows of layers 1/14, rank 0 reads, the others add +0),
 //                    V4's Indexer functions (MirageV41IndexerOps), the
 //                    embedding (prefill_bindings_kernels.cu) and the decode
 //                    step of the rank-local Plan (ModelSession::run(1));
@@ -96,7 +98,7 @@ struct PrefillGateInputs final {
 // Serving (v41_serve --serve-session): this rank's layer-major prefill over an
 // open session and its M8 store (the V4.1 layout), allocated once here (Rule
 // H2; the workspace is checked against the Package's "prefill_workspace"
-// term). Both ranks construct it identically and call run() with equal
+// term). Every rank constructs it identically and calls run() with equal
 // arguments (the session replica's session_prefill command).
 class PrefillSession final {
  public:
@@ -127,8 +129,8 @@ class PrefillSession final {
   void set_spec_fault_all(bool all) noexcept;
   // One small span (V8 run_span, design §8.1 (A)) of 1 .. max_span_rows tokens at
   // the session position, after the decode work already issued: logits for every
-  // row (row j drawn at position p0 + j + 1), usable_rows = rows both ranks
-  // computed exactly. A verify span (rows >= 1 speculative) must be followed by
+  // row (row j drawn at position p0 + j + 1), usable_rows = rows every rank
+  // computed exactly (min over the world ranks' valid rows). A verify span (rows >= 1 speculative) must be followed by
   // commit(accepted) (1 <= accepted <= usable_rows) before anything else.
   SpanResult span(std::span<const std::int64_t> tokens, bool verify);
   void commit(std::size_t accepted);

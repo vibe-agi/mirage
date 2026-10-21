@@ -7,8 +7,10 @@
 //
 // Port contracts (what V3/V5/V6/V7/V9/M8 implement for V4.1):
 //
-// CollectivePort (V3 runtime/modules/tp2_serving; BoundCollective below): TP2
-//   collectives in stream order. Both ranks issue the same sequence (the plan is
+// CollectivePort (V3 runtime/modules/tp2_serving; BoundCollective below): TP-N
+//   collectives in stream order (world 2 or 4; reductions are the rank-ordered
+//   fold, R4 at world 4; gathers are rank-ordered). Every rank issues the same
+//   sequence (the plan is
 //   identical and the routes are replicated); nothing the driver decides locally
 //   (prefetch or on demand, hits, misses) adds or removes a collective. abort()
 //   releases a peer blocked in a collective after a local failure.
@@ -27,7 +29,7 @@
 //     decode steps find their look-back there and the state equals the stepwise
 //     state byte for byte. engram(layer, rows) at layers 1 and 14 right
 //     before the span of those rows (<= M rows): V9 fill() + the gate kernel.
-//   - embed(rows, tokens, collective): vocab-half embedding, BF16 all-reduce,
+//   - embed(rows, tokens, collective): vocab-slice embedding, BF16 all-reduce,
 //     the 4 HC copies and the identity pre-mix into ChunkLayout rows.
 //   - attention(layer, span, collective): one M-row call (V5's C ABI with p0 =
 //     begin, rows = end - begin, project_rows = window - begin, window_end =
@@ -37,8 +39,9 @@
 //     sparse attention, WO, the FFN-side HC: ffn_input, residual in hc, post,
 //     comb, next pre). WO-B FP32 all-reduces and, at the index sources, one
 //     int32 top-k list all-gather per span go through `collective` (S5 query
-//     split: rank (p / 2048) % 2 scores full row p with all 32 index heads;
-//     no score crosses the link). Per-row results reused by later layers
+//     split: rank (p / 2048) % world scores full row p with all 32 index
+//     heads; the lists are all-gathered in rank order; no score crosses the
+//     link). Per-row results reused by later layers
 //     (top-512 lists, candidates) live in the ChunkLayout arrays; nothing in
 //     the span scratch (the phase region) survives to the next span.
 //   - route(layer, rows, counts): V6 Router twin over the layer's FFN rows (<=
@@ -61,7 +64,7 @@
 //     keeps the last token in its own step with sampling).
 //
 // ExpertStorePort (V7 Expert store v2; PackageStore below): prefill admission is
-//   the streaming ring (it must hold one layer's owned set: >= 192 slots; 384
+//   the streaming ring (it must hold one layer's owned set: >= experts / world slots; 384
 //   column-split blocks with PrefillConfig::colsplit).
 //   prefetch(layer, experts) is non-blocking; acquire(layer, expert) blocks for
 //   that block only, pins it and returns its device-visible address;

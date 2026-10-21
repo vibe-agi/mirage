@@ -1,8 +1,10 @@
 // M-row embedding of the V4.1 layer-major prefill (prefill_bindings.cpp): the
 // decode's rank-local embedding node (deepseek_v41_tp2_embedding + its BF16
-// all-reduce) for many rows. Pure data movement: this rank's vocab-half row or
-// +0, the caller's BF16 all-reduce (value + 0, exactly as the decode), then the
-// four identical HC copies and the identity pre-mix {1, 0, 0, 0}.
+// all-reduce) for many rows. Pure data movement: this rank's vocab-slice row
+// ([vocab_begin, vocab_begin + vocab_rows) = [r * vocab / world, +vocab / world))
+// or +0, the caller's rank-ordered BF16 all-reduce (one non-zero term, exactly as
+// the decode), then the four identical HC copies and the identity pre-mix
+// {1, 0, 0, 0}.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -62,7 +64,8 @@ __global__ void finite_head_rows(const float* logits, int rows, int columns, int
     if(row<rows && !isfinite(logits[static_cast<long long>(row)*stride+column])) atomicExch(valid_rows,0U);
 }
 }
-// Joint-only validation; valid_rows is the existing metadata word in gather staging.
+// Joint-only validation over this rank's vocab slice (columns = vocab / world);
+// valid_rows is the rank's metadata word in the span head's gather staging.
 extern "C" cudaError_t mirage_v41_bindings_finite_head(const float* logits,int rows,int columns,int stride,
                                                         unsigned* valid_rows,cudaStream_t stream) {
   if(!logits || !valid_rows || rows<1 || rows>8 || columns<1 || stride<columns) return cudaErrorInvalidValue;

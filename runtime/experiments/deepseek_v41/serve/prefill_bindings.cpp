@@ -66,7 +66,6 @@ namespace v4st = mirage::experiments::deepseek_v4_state;
 constexpr std::uint32_t layer_count = 40;
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t vocab = 129280;
-constexpr std::uint64_t vocab_half = 64640;
 constexpr std::size_t engram_elements = 24 * 256;      // BF16 row elements per token (6144)
 constexpr std::size_t engram_raw_bytes = 24 * (256 + 8);  // e4m3 weight + ue8m0 scale per token
 constexpr int wave_pairs = 16384;                      // V6 max_wave_pairs (V6 default)
@@ -100,7 +99,41 @@ std::uint32_t kv_source_of(std::uint32_t layer) {
   return source;
 }
 
-// ---- TP2 collective over the harness's C hooks ------------------------------
+// This rank's slice of the attention side at TP world N (the official
+// world_size = N): 64 / N query heads of 512 (wq_b rows, attn_sink), 8 / N wo_a
+// groups of 1,024 rows, wo_b K columns [8,192 / N r, +8,192 / N). World 2: 32
+// heads, 4 groups, K 4,096 (the TP2 Resident shapes).
+struct AttentionSlice final {
+  explicit AttentionSlice(std::uint32_t world) : heads(64 / world), groups(8 / world), k(8192 / world) {
+    check(world >= 1 && 64 % world == 0 && 8 % world == 0, "attention slices need a world dividing 8");
+  }
+  std::size_t heads, groups, k;
+  [[nodiscard]] std::size_t wq_b_bytes() const { return heads * 512 * 1280; }       // fp8 [heads * 512][1280]
+  [[nodiscard]] std::size_t wq_b_scale_bytes() const { return heads * 16 * 40; }    // ue8m0 [heads * 512 / 32][40]
+  [[nodiscard]] std::size_t sink_bytes() const { return heads * 4; }                // fp32 [heads]
+  [[nodiscard]] std::size_t wo_a_bytes() const { return groups * 1024 * 4096; }     // e4m3 [groups * 1024][4096]
+  [[nodiscard]] std::size_t wo_a_scale_bytes() const { return groups * 32 * 128; }  // ue8m0 [groups * 32][128]
+  [[nodiscard]] std::size_t wo_b_bytes() const { return hidden * k; }               // fp8 [5120][k]
+  [[nodiscard]] std::size_t wo_b_scale_bytes() const { return 160 * (k / 32); }     // ue8m0 [160][k / 32]
+};
+
+// Integration seam with the TP-N entries of modules M3 (V5 attention) and M4
+// (V6 column split): their C structs gain an `int world` (TP world size, 1, 2
+// or 4). Until that field exists in the entry this branch builds against, only
+// world 2 (today's arithmetic: owner(p) = (p / 2048) % 2, colsplit2) is
+// admitted. Remove the requires-branch once M3/M4 land.
+template <typename Entry>
+void set_entry_world(Entry& entry, std::uint32_t world, const char* name) {
+  if constexpr (requires { entry.world; })
+    entry.world = static_cast<int>(world);
+  else
+    check(world == 2, std::string(name) + " has no TP world field; world " + std::to_string(world) +
+                          " needs the M3/M4 entry");
+}
+
+// ---- TP-N collective over the harness's C hooks -----------------------------
+// all_reduce_* are the hooks' rank-ordered reductions (world 2: x0 + x1; world
+// 4: R4, ((x0 + x1) + x2) + x3); all_gather is rank-ordered and in place.
 class HookCollective final : public CollectivePort {
  public:
   HookCollective(const CollectiveHooks& hooks, std::uint32_t rank, CUstream stream)
@@ -125,9 +158,9 @@ class HookCollective final : public CollectivePort {
     const CUstream s = stream != nullptr ? static_cast<CUstream>(stream) : stream_;
     reduce(hooks_.all_reduce_bf16, data, count, 2, "BF16 all-reduce", s);
   }
-  // In place: this rank's part at data + rank * bytes; afterwards both parts
-  // on both ranks. The FP32 hook only copies words, so any 4-byte data (the
-  // S5 int32 top-k lists) arrives byte for byte.
+  // In place: this rank's part at data + rank * bytes; afterwards all world
+  // parts on every rank, in rank order. The FP32 hook only copies words, so any
+  // 4-byte data (the S5 int32 top-k lists) arrives byte for byte.
   void all_gather(void* data, std::size_t bytes) override { all_gather_on(data, bytes, stream_); }
   void all_gather_on_stream(void* data, std::size_t bytes, void* stream) override {
     all_gather_on(data, bytes, stream != nullptr ? static_cast<CUstream>(stream) : stream_);
@@ -197,7 +230,8 @@ bool attention_reduce(void* opaque, void* data, std::size_t count, int dtype, cu
   }
 }
 // S5 query split: in place, rank r's part at data + r * part_bytes (its owned
-// rows' int32 top-k lists); afterwards both parts on both ranks, byte-exact.
+// rows' int32 top-k lists; owner(p) = (p / 2048) % world); afterwards all world
+// parts on every rank in rank order, byte-exact.
 bool attention_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream_t stream) {
   try {
     static_cast<CollectivePort*>(opaque)->all_gather_on_stream(data, part_bytes, stream);
@@ -206,7 +240,7 @@ bool attention_gather(void* opaque, void* data, std::size_t part_bytes, cudaStre
     return false;
   }
 }
-// V6 column split: each wave's SwiGLU halves and the layer's output halves, in
+// V6 column split: each wave's SwiGLU slices and the layer's output slices, in
 // place (this rank's `words` FP32 words at data + rank * words). Honors
 // `stream` so the FFN can pipeline AG on its side stream (contract in
 // prefill_ffn_v41.cuh); both ranks still issue the same gathers in order.
@@ -228,15 +262,27 @@ int ffn_side_gather(void* opaque, void* const* rows, const size_t* words, size_t
   }
 }
 
-// colsplit2 Expert packages (every rank holds the column half of every
-// Expert) run the V6 column split; the package decides, the same on both ranks.
-bool colsplit_pool(const PrefillGateInputs& inputs, const WorkspaceModel& model) {
+// The colsplit4 package's kernel id (plan deepseek-v41-tp4-dspark.md §3.1; M4
+// owns its layout constants, including the slot bytes checked by V6's create).
+constexpr char colsplit4_kernel_id[] = "deepseek_v41.nvfp4_routed_expert.colsplit4.v1";
+
+// Column-split Expert packages (every rank holds its column slice of every
+// Expert: colsplit2 at world 2, colsplit4 at world 4) run the V6 column split;
+// the package decides, the same on every rank.
+bool colsplit_pool(const PrefillGateInputs& inputs, const WorkspaceModel& model, std::uint32_t world) {
   check(inputs.pool != nullptr, "prefill needs the rank's Expert pool");
   const auto contract = inputs.pool->contract();
   namespace cs = native::colsplit;
-  if (contract.kernel_id != cs::kernel_id) return false;
-  check(contract.block_bytes == cs::slot_bytes && model.expert_backend == native::V41ExpertBackend::nvfp4_v1,
-        "colsplit2 Experts need colsplit2 blocks and the NVFP4 backend");
+  if (world == 2) {
+    if (contract.kernel_id != cs::kernel_id) return false;
+    check(contract.block_bytes == cs::slot_bytes && model.expert_backend == native::V41ExpertBackend::nvfp4_v1,
+          "colsplit2 Experts need colsplit2 blocks and the NVFP4 backend");
+    return true;
+  }
+  check(contract.kernel_id != cs::kernel_id, "colsplit2 Experts need world 2");
+  if (contract.kernel_id != colsplit4_kernel_id) return false;
+  check(world == 4 && model.expert_backend == native::V41ExpertBackend::nvfp4_v1,
+        "colsplit4 Experts need world 4 and the NVFP4 backend");
   return true;
 }
 
@@ -261,7 +307,7 @@ class Views final {
   [[nodiscard]] const void* layer(std::uint32_t index, const std::string& name, std::size_t bytes) const {
     return resident("resident.layers." + std::to_string(index) + "." + name, bytes);
   }
-  // This rank's half ("resident.layers.<index>.<name>.rank<r>").
+  // This rank's slice ("resident.layers.<index>.<name>.rank<r>").
   [[nodiscard]] const void* local(std::uint32_t index, const std::string& name, std::size_t bytes) const {
     return layer(index, name + ".rank" + std::to_string(rank_), bytes);
   }
@@ -310,18 +356,20 @@ class V41Model final : public JointModelPort {
            const WorkspaceModel& workspace_model, CUstream stream)
       : session_(session),
         rank_(inputs.rank),
+        world_(config.world),
         stream_(stream),
         config_(config),
         layout_(chunk_layout(config, workspace_model)) {
     check(config_.layers == layer_count && config_.super_chunk_rows <= MIRAGE_V41_PREFILL_MAX_ROWS &&
-              config_.sub_chunk_rows <= config_.super_chunk_rows,
+              config_.sub_chunk_rows <= config_.super_chunk_rows && world_ >= 1 && vocab % world_ == 0 &&
+              rank_ < world_,
           "prefill configuration differs from V4.1's");
     const Views views(*inputs.runtime, session_, rank_);
     check(inputs.activation != nullptr && native::valid_attention_profile(inputs.activation->attention_profile),
           "prefill attention profile differs");
     bind_layers(views, inputs.activation->attention_profile);
     if(config_.boundary_role!=BoundaryRole::consumer) {
-    embed_table_ = views.resident("resident.embed.weight.rank" + std::to_string(rank_), vocab_half * hidden * 2);
+    embed_table_ = views.resident("resident.embed.weight.rank" + std::to_string(rank_), local_vocab() * hidden * 2);
     token_map_.resize(vocab);
     const auto map_view = views.resident_view("resident.engram.token_map");
     check(map_view.bytes == vocab * sizeof(std::int32_t), "resident.engram.token_map differs");
@@ -335,11 +383,11 @@ class V41Model final : public JointModelPort {
     allocate();
     create_modules(inputs);
     // V3's span head (§8.1 (B)/(C)): final rows, the w-row LM head over this
-    // rank's BF16 vocab half, one all-gather with the ranks' valid rows.
+    // rank's BF16 vocab slice, one all-gather with the ranks' valid rows.
     if(config_.boundary_role!=BoundaryRole::producer) span_head_ = std::make_unique<SpanHeadStage>(
         attention_module_, views.resident("resident.norm.weight", hidden * 2),
-        views.resident("resident.head.weight.rank" + std::to_string(rank_), vocab_half * hidden * 2), rank_,
-        stream_);
+        views.resident("resident.head.weight.rank" + std::to_string(rank_), local_vocab() * hidden * 2), rank_,
+        world_, stream_);
   }
 
   void publish_state(const PrefillStateBinding& record) noexcept {
@@ -371,7 +419,9 @@ class V41Model final : public JointModelPort {
               << " engram_joint_required_bytes=" << 2*max_span_rows*6336
               << " lookback_stack_bytes=" << 3*sizeof(std::int64_t)
               << " prefill_workspace=" << layout_.bytes
-              << " head_gpu_bytes=8355904 head_pinned_bytes=8 gpu_allocation_delta=0 pinned_allocation_delta=0"
+              << " head_gpu_bytes=" << SpanHeadLayout(world_).device_bytes()
+              << " head_pinned_bytes=" << SpanHeadLayout(world_).pinned_bytes()
+              << " gpu_allocation_delta=0 pinned_allocation_delta=0"
               << std::endl;
   }
   void joint_prepare(std::span<const JointModelRow> rows) override {
@@ -477,7 +527,7 @@ class V41Model final : public JointModelPort {
       cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(token_cache_ + position), pinned_cache_,
                            tokens.size() * sizeof(std::int64_t), stream_),
          "token-cache upload failed");
-    if (service_ == nullptr) return;  // rank 1 adds +0 to the rows
+    if (service_ == nullptr) return;  // ranks other than 0 add +0 to the rows
     std::string reason;
     const std::span<const std::int32_t> ids(tokens32_.data(), tokens.size());
     const bool ok = token_cache_ != nullptr
@@ -495,8 +545,9 @@ class V41Model final : public JointModelPort {
     check(!journaling_ || (rows.begin == verify_position_ && rows.size() == verify_rows_), "verify span rows differ");
   }
 
-  // The decode's embedding node for many rows: this rank's vocab-half row or
-  // +0, the BF16 all-reduce, four identical HC copies and pre {1, 0, 0, 0}.
+  // The decode's embedding node for many rows: this rank's vocab-slice row or
+  // +0, the BF16 all-reduce (one non-zero term), four identical HC copies and
+  // pre {1, 0, 0, 0}.
   void embed(RowInterval rows, std::span<const std::int64_t> tokens, CollectivePort& collective) override {
     const auto count = rows.size();
     check(rows.begin == chunk_.begin && rows.end == chunk_.end && tokens.size() == count, "embedding rows differ");
@@ -505,8 +556,8 @@ class V41Model final : public JointModelPort {
        "token upload failed");
     auto* scratch = array(layout_.ffn_input, 0);  // free until layer 0's attention writes it
     rt(mirage_v41_bindings_embed_rows(reinterpret_cast<const long long*>(tokens_device_), static_cast<int>(count),
-                                      embed_table_, static_cast<long long>(rank_ * vocab_half),
-                                      static_cast<long long>(vocab_half), scratch, stream_),
+                                      embed_table_, static_cast<long long>(rank_ * local_vocab()),
+                                      static_cast<long long>(local_vocab()), scratch, stream_),
        "embedding launch failed");
     collective.all_reduce_bf16(scratch, count * hidden);
     rt(mirage_v41_bindings_expand_rows(scratch, static_cast<int>(count), array(layout_.hc, 0),
@@ -671,7 +722,7 @@ class V41Model final : public JointModelPort {
   }
 
   // V3 (§8.1 (B)/(C)): final_rows + the w-row LM head + the one all-gather with
-  // the ranks' valid rows. Until V3's span-head stage is linked, spans fail
+  // the world ranks' valid rows. Until V3's span-head stage is linked, spans fail
   // closed here (after their layers; the driver unwinds the sets).
   SpanHead span_head(RowInterval rows, std::size_t valid_rows, CollectivePort& collective) override {
     check(span_head_ != nullptr && rows.begin >= chunk_.begin && rows.end <= chunk_.end && rows.end > rows.begin,
@@ -710,7 +761,7 @@ class V41Model final : public JointModelPort {
     float* y{};
     std::size_t count{};
     rt(mirage_v41_prefill_ffn_partial(ffn_, &y, &count, stream_), "V6 partial failed");
-    // EP2: the two owners' partials; the column split gathered y in partial().
+    // EP: the owners' partials (rank-ordered sum); the column split gathered y in partial().
     if (!config_.colsplit) collective.all_reduce_fp32(y, count);
     const MirageV41PrefillHc hc{array(layout_.hc, 0), static_cast<const float*>(array(layout_.ffn_post, 0)),
                                 static_cast<const float*>(array(layout_.ffn_comb, 0)), array(layout_.hc, 0)};
@@ -746,6 +797,7 @@ class V41Model final : public JointModelPort {
   }
 
  private:
+  [[nodiscard]] std::size_t local_vocab() const noexcept { return vocab / world_; }
   [[nodiscard]] void* array_base(std::uint64_t offset) const {
     return reinterpret_cast<std::byte*>(workspace_) + offset;
   }
@@ -754,6 +806,7 @@ class V41Model final : public JointModelPort {
   }
 
   void bind_layers(const Views& views, native::V41AttentionProfile attention_profile) {
+    const AttentionSlice slice(world_);
     const auto rope = views.resident_view("resident.rope.compressed");
     check(rope.bytes >= config_.max_positions * 32 * 2 * sizeof(float), "resident.rope.compressed is too short");
     for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer) {
@@ -761,7 +814,8 @@ class V41Model final : public JointModelPort {
       a = MirageV41PrefillAttentionV1{};
       a.attention_profile = attention_profile;
       a.layer = static_cast<int>(layer);
-      a.rank = static_cast<int>(rank_);  // S5: scores the full rows p with (p / 2048) % 2 == rank
+      a.rank = static_cast<int>(rank_);  // S5: scores the full rows p with (p / 2048) % world == rank
+      set_entry_world(a, world_, "MirageV41PrefillAttentionV1");
       a.hc_attn_fn = static_cast<const float*>(views.layer(layer, "hc_attn_fn", 24 * 20480 * 4));
       a.hc_attn_scale = static_cast<const float*>(views.layer(layer, "hc_attn_scale", 3 * 4));
       a.hc_attn_base = static_cast<const float*>(views.layer(layer, "hc_attn_base", 24 * 4));
@@ -785,13 +839,13 @@ class V41Model final : public JointModelPort {
       a.hc_ffn_scale = static_cast<const float*>(views.layer(layer, "hc_ffn_scale", 3 * 4));
       a.hc_ffn_base = static_cast<const float*>(views.layer(layer, "hc_ffn_base", 24 * 4));
       a.ffn_norm = views.layer(layer, "ffn_norm.weight", hidden * 2);
-      a.wq_b = views.local(layer, "attn.wq_b.weight", 16384 * 1280);
-      a.wq_b_scale = views.local(layer, "attn.wq_b.scale", 512 * 40);
-      a.attn_sink = static_cast<const float*>(views.local(layer, "attn.attn_sink", 32 * 4));
-      a.wo_a = views.local(layer, "attn.wo_a.weight", 4096ULL * 4096);  // E4M3 (S5 storage)
-      a.wo_a_scale = views.local(layer, "attn.wo_a.scale", 128 * 128);
-      a.wo_b = views.local(layer, "attn.wo_b.weight", hidden * 4096);
-      a.wo_b_scale = views.local(layer, "attn.wo_b.scale", 160 * 128);
+      a.wq_b = views.local(layer, "attn.wq_b.weight", slice.wq_b_bytes());
+      a.wq_b_scale = views.local(layer, "attn.wq_b.scale", slice.wq_b_scale_bytes());
+      a.attn_sink = static_cast<const float*>(views.local(layer, "attn.attn_sink", slice.sink_bytes()));
+      a.wo_a = views.local(layer, "attn.wo_a.weight", slice.wo_a_bytes());  // E4M3 (S5 storage)
+      a.wo_a_scale = views.local(layer, "attn.wo_a.scale", slice.wo_a_scale_bytes());
+      a.wo_b = views.local(layer, "attn.wo_b.weight", slice.wo_b_bytes());
+      a.wo_b_scale = views.local(layer, "attn.wo_b.scale", slice.wo_b_scale_bytes());
       if (index_source(layer)) {
         // S5 (Plan v2d): every rank holds the whole Indexer query projection,
         // all 32 index heads in the official order, so either rank scores a
@@ -903,13 +957,15 @@ class V41Model final : public JointModelPort {
         config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs);
     check(ffn_bytes != 0 && ffn_bytes <= layout_.phase_bytes, "V6 FFN workspace exceeds the phase region");
     if (config_.colsplit) {
-      // The FFN's own TP2 gathers, bound to the prefill stream as the driver's.
+      // The FFN's own TP-N gathers, bound to the prefill stream as the driver's.
       check(config_.expert_backend == native::V41ExpertBackend::nvfp4_v1, "the column split needs NVFP4");
       ffn_collective_ = std::make_unique<HookCollective>(inputs.collectives, rank_, stream_);
-      const MirageV41PrefillColsplit split{static_cast<int>(rank_),
-                                           static_cast<CollectivePort*>(ffn_collective_.get()), ffn_gather,
-                                           inputs.collectives.side_gather_fp32 != nullptr ? ffn_side_gather
-                                                                                         : nullptr};
+      MirageV41PrefillColsplit split{};
+      split.rank = static_cast<int>(rank_);
+      split.opaque = static_cast<CollectivePort*>(ffn_collective_.get());
+      split.all_gather = ffn_gather;
+      split.side_gather = inputs.collectives.side_gather_fp32 != nullptr ? ffn_side_gather : nullptr;
+      set_entry_world(split, world_, "MirageV41PrefillColsplit");
       rt(mirage_v41_prefill_ffn_create_colsplit(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, &split,
                                                 array_base(layout_.phase), layout_.phase_bytes, &ffn_),
          "V6 create failed");
@@ -943,6 +999,7 @@ class V41Model final : public JointModelPort {
   model::ModelSession& session_;
   std::span<const PrefillStateBinding> joint_bindings_;
   std::uint32_t rank_;
+  std::uint32_t world_;  // TP world (PrefillConfig::world = the collective hooks' world)
   CUstream stream_;
   PrefillConfig config_;
   ChunkLayout layout_;
@@ -963,7 +1020,7 @@ class V41Model final : public JointModelPort {
   std::unique_ptr<SpanHeadStage> span_head_;
   MirageV41PrefillFfn* ffn_{};
   std::unique_ptr<HookCollective> ffn_collective_;  // column split: the FFN's gathers
-  std::size_t local_experts_{};                     // counts arrays: 192 (EP2) or 384
+  std::size_t local_experts_{};                     // counts arrays: experts / world (EP) or 384
   MirageV41PrefillEngram* engram_module_{};
   std::shared_ptr<native::EngramRowService> service_;
   std::uint64_t engram_rows_at_{}, engram_staging_at_{}, engram_workspace_at_{}, engram_workspace_bytes_{};
@@ -1348,8 +1405,8 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   config.max_positions = session.snapshot().max_positions;
   apply_prefetch_environment(config);  // the same Expert policy as serving
   const WorkspaceModel workspace_model(selected_expert_backend());
-  // A colsplit2 pool runs the V6 column split (NVFP4), as in serving.
-  config.colsplit = colsplit_pool(inputs, workspace_model);
+  // A column-split pool runs the V6 column split (NVFP4), as in serving.
+  config.colsplit = colsplit_pool(inputs, workspace_model, config.world);
   config.expert_backend = workspace_model.expert_backend;  // as serving (NVFP4 for an NVFP4 pool)
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
 
@@ -1475,7 +1532,7 @@ PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSessio
   check(ced.empty() || ced == "0" || ced == "1", "MIRAGE_V41_CED must be 0 or 1");
   config.ced = ced != "0";
   config.expert_backend = workspace_model.expert_backend;
-  config.colsplit = colsplit_pool(inputs, workspace_model);
+  config.colsplit = colsplit_pool(inputs, workspace_model, config.world);
   apply_prefetch_environment(config);
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
   return config;
