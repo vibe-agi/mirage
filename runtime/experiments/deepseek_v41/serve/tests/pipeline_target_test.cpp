@@ -183,6 +183,13 @@ int main(int argc,char** argv) {
     auto p=load(dir/"minimum.json"); validate_pipeline_profile(p); check(p.at("slot_count")==192,"minimum cache differs");
     p["mem_total_bytes"]=p.at("mem_total_bytes").get<std::uint64_t>()-1; resign(p); rejects([&]{validate_pipeline_profile(p);});
     p=load(dir/"full.json"); validate_pipeline_profile(p); check(p.at("slot_count")==3840 && p.at("full_expert_residency")==true,"full cache missing stream ring");
+    const auto prewarm=[](const J& v){return v.at("activation").at("expert_pools").at(0).at("prewarm_blocks").get<std::uint64_t>();};
+    check(prewarm(p)==0,"on-demand profile preloads");
+    p=load(dir/"adaptive-full.json"); validate_pipeline_profile(p); check(prewarm(p)==3840 && p.at("slot_count")==3840,"adaptive full residency not preloaded");
+    auto forged_profile=p; forged_profile.erase("expert_prewarm"); resign(forged_profile); rejects([&]{validate_pipeline_profile(forged_profile);});
+    forged_profile=p; forged_profile["expert_prewarm"]="always"; resign(forged_profile); rejects([&]{validate_pipeline_profile(forged_profile);});
+    p=load(dir/"adaptive-partial.json"); validate_pipeline_profile(p); check(prewarm(p)==0 && p.at("slot_count")==3839,"adaptive partial cache preloads");
+    forged_profile=p; forged_profile["activation"]["expert_pools"][0]["prewarm_blocks"]=3839; forged_profile["activation_sha256"]=hash(forged_profile.at("activation")); resign(forged_profile); rejects([&]{validate_pipeline_profile(forged_profile);});
     const auto original=load(dir/"profile-0.json");
     for(const auto& [quantum,duty]:{std::pair{16384,75},std::pair{32768,100}}) {
       auto candidate=original;candidate["scheduling"]["quantum"]=quantum;candidate["scheduling"]["duty_percent"]=duty;

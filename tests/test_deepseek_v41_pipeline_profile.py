@@ -95,6 +95,36 @@ def test_stage_memory_boundary_and_full_residency_include_stream_ring(native_pla
     assert args['plan'] == original['plan']
 
 
+def test_adaptive_prewarm_preloads_only_full_residency(native_plans):
+    from mirage.adapters.deepseek_v41_pipeline_profile import (
+        EXPERT_PREWARM_ADAPTIVE_FULL, derive_pipeline_stage_profile, validate_pipeline_stage_profile)
+    args = inputs(native_plans[1], 1, 1)
+    legacy = derive_pipeline_stage_profile(**args)
+    assert 'expert_prewarm' not in legacy and legacy['activation']['expert_pools'][0]['prewarm_blocks'] == 0
+    b = legacy['memory_budget']
+    full = (8589934592+b['external_baseline_bytes']+sum(t['bytes'] for t in b['terms'] if t['steady_state'])+
+            (3840+192)*18800640)
+    for mem, blocks in ((full, 3840), (full-1, 0)):
+        args['mem_total_bytes'] = mem
+        p = derive_pipeline_stage_profile(**args, expert_prewarm=EXPERT_PREWARM_ADAPTIVE_FULL)
+        assert p['expert_prewarm'] == EXPERT_PREWARM_ADAPTIVE_FULL
+        assert p['full_expert_residency'] is (blocks == 3840)
+        assert p['activation']['expert_pools'][0]['prewarm_blocks'] == blocks
+        assert validate_pipeline_stage_profile(p) == p
+        same_memory = derive_pipeline_stage_profile(**args)
+        assert p['rule_h'] == same_memory['rule_h'] and p['slot_count'] == same_memory['slot_count']
+    with pytest.raises(MirageError, match='prewarm policy'):
+        derive_pipeline_stage_profile(**args, expert_prewarm='always')
+    forged = copy.deepcopy(p); forged.pop('expert_prewarm')
+    with pytest.raises(MirageError):
+        validate_pipeline_stage_profile(forged)
+    args['mem_total_bytes'] = full
+    forged = derive_pipeline_stage_profile(**args)
+    forged['activation']['expert_pools'][0]['prewarm_blocks'] = 3840
+    with pytest.raises(MirageError):
+        validate_pipeline_stage_profile(forged)
+
+
 @pytest.mark.parametrize('fault', ['stage','rank','resident','bank','transport','expert','composition','patch'])
 def test_resigned_inconsistent_metadata_rejected(native_plans, fault):
     from mirage.adapters.deepseek_v41_pipeline_profile import derive_pipeline_stage_profile, validate_pipeline_stage_profile
@@ -137,6 +167,12 @@ if __name__ == '__main__':
                 (directory / 'minimum.json').write_text(json.dumps(derive_pipeline_stage_profile(**args)))
                 args['mem_total_bytes'] += (3840-192)*18800640
                 (directory / 'full.json').write_text(json.dumps(derive_pipeline_stage_profile(**args)))
+                adaptive = 'adaptive-full-v1'
+                (directory / 'adaptive-full.json').write_text(json.dumps(
+                    derive_pipeline_stage_profile(**args, expert_prewarm=adaptive)))
+                args['mem_total_bytes'] -= 1
+                (directory / 'adaptive-partial.json').write_text(json.dumps(
+                    derive_pipeline_stage_profile(**args, expert_prewarm=adaptive)))
 
 @pytest.mark.parametrize('field,value', [('compute_dtype','fp32'), ('checkpoint_storage_dtype','fp32'),
     ('accumulation_dtype','bf16'), ('router_scoring_dtype','bf16'), ('target_sm','sm_120'),

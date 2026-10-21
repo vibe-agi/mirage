@@ -204,7 +204,12 @@ void subset_geometry(const Json& plan,const Json& receipt,PipelineStageSpec s,st
 }
 }
 void validate_pipeline_profile(const Json& p) {
-  fields(p,{"schema_version","kind","architecture_profile","execution_profile","attention_profile","stage_spec","global_rank",
+  // Optional "expert_prewarm":"adaptive-full-v1" preloads every owned Block
+  // when Rule H gives all 3840 cache slots; absent keeps on-demand (prewarm 0).
+  const bool adaptive_prewarm=p.contains("expert_prewarm");
+  require(!adaptive_prewarm || p.at("expert_prewarm")=="adaptive-full-v1","pipeline expert prewarm policy differs");
+  auto closed=p; closed.erase("expert_prewarm");
+  fields(closed,{"schema_version","kind","architecture_profile","execution_profile","attention_profile","stage_spec","global_rank",
     "composition_sha256","source_lock_sha256","overlay_manifest_sha256","kernel_layout_sha256","resident_states","positions",
     "active_compute_lanes","mem_total_bytes","additional_host_reserve_bytes","expert_block_count","slot_bytes","slot_count","stream_slots",
     "full_expert_residency","memory_budget","rule_h","memory_budget_sha256","activation","activation_sha256","deployment","scheduling","derivation_inputs","profile_sha256"});
@@ -319,7 +324,7 @@ void validate_pipeline_profile(const Json& p) {
     {"model_package_dir",act.at("model_package_dir")},{"binding_receipt",act.at("binding_receipt")},
     {"model_index_sha256",budget.at("model_index_sha256")},{"limits",Json{{"sessions",1},{"positions",1048576},{"cuda_uma_ceiling_bytes",available-outside}}},
     {"expert_pools",Json::array({Json{{"pool_id","text-routed"},{"kernel_id","deepseek_v41.fp4_routed_expert.v1"},
-      {"quantization_id","fp4-e2m1-ue8m0-group32-v1"},{"slots",slots},{"stream_slots",192},{"demand_slots",1},{"prewarm_blocks",0}}})},
+      {"quantization_id","fp4-e2m1-ue8m0-group32-v1"},{"slots",slots},{"stream_slots",192},{"demand_slots",1},{"prewarm_blocks",adaptive_prewarm && slots==3840 ? 3840 : 0}}})},
     {"io",Json{{"mode","io-uring-direct"},{"queue_depth",slots+192},{"register_files",true},{"register_buffers","disabled"}}},
     {"integrity",Json{{"activation","verified-model-binding"},{"fault","retained-fd"}}}},"pipeline activation ledger differs");
   require(p.at("memory_budget_sha256")==digest(budget) && p.at("activation_sha256")==digest(act),"pipeline ledger digest differs");

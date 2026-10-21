@@ -1303,6 +1303,25 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
             "MIRAGE_V41_SPEC_CHUNKS must be an integer in [1, 16]");
   }
   result->pool->set_speculation_chunks(static_cast<std::size_t>(spec_chunks));
+  // A planned prewarm (adaptive full residency) completes before readiness.
+  // wait_prewarm() also returns when the cache fills early, so the snapshot
+  // must show every planned Block read and ready, with no failed read.
+  if (const auto planned = result->pool->snapshot().prewarm_planned; planned != 0) {
+    const auto prewarm_started = Clock::now();
+    result->pool->wait_prewarm();
+    const auto done = result->pool->snapshot();
+    const double seconds = std::chrono::duration<double>(Clock::now() - prewarm_started).count();
+    const double gib = static_cast<double>(done.counters.prewarm_bytes) / double(1ULL << 30);
+    require(done.prewarm_done && done.activation_prewarm_reads == planned &&
+                done.counters.prewarm_reads == planned && done.ready_pages >= planned &&
+                done.loading_pages == 0 && done.read_failures == 0,
+            "V4.1 Expert prewarm incomplete: read " + std::to_string(done.activation_prewarm_reads) +
+                "/" + std::to_string(planned) + " ready=" + std::to_string(done.ready_pages) +
+                " failures=" + std::to_string(done.read_failures));
+    std::cerr << "V4.1 rank " << rank << " Expert prewarm complete: " << planned << "/" << planned
+              << " Blocks ready, " << gib << " GiB in " << seconds << " s ("
+              << (seconds > 0 ? gib / seconds : 0.0) << " GiB/s)" << std::endl;
+  }
   const auto snapshot = result->pool->snapshot();
   std::cerr << "V4.1 rank " << rank << " activated in "
             << std::chrono::duration<double>(Clock::now() - started).count()

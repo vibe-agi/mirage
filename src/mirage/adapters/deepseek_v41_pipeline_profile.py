@@ -26,6 +26,10 @@ PIPELINE_DESCRIPTOR_BYTES = 96
 EXPERT_TRANSPORT_HEADER_BYTES = 168
 BOUNDARY_STAGING_BYTES = ((BOUNDARY_ROW_BYTES * BOUNDARY_MAX_ROWS +
     PIPELINE_DESCRIPTOR_BYTES + EXPERT_TRANSPORT_HEADER_BYTES + 255) // 256 * 256)
+# Optional profile field: preload every owned Expert Block when Rule H gives
+# the cache all 3840 slots (the Arena is already pinned, so it costs no memory);
+# otherwise keep bounded on-demand caching. Absent: on-demand (prewarm 0).
+EXPERT_PREWARM_ADAPTIVE_FULL = 'adaptive-full-v1'
 
 
 def _require(ok, reason):
@@ -155,9 +159,11 @@ def _subset(plan, spec, receipt, resident_pack_bytes):
 
 def derive_pipeline_stage_profile(*, plan: dict, spec: StageSpec, subset_receipt: dict,
         resident_pack_bytes: int, activation: dict, deployment: dict,
-        mem_total_bytes: int, transport_bytes: int, scheduling: dict) -> dict:
+        mem_total_bytes: int, transport_bytes: int, scheduling: dict,
+        expert_prewarm: str | None = None) -> dict:
     """Reconstruct stage geometry and allocation ledger without touching files."""
     try:
+        _require(expert_prewarm in (None, EXPERT_PREWARM_ADAPTIVE_FULL), 'pipeline expert prewarm policy differs')
         _validate_stage_spec(spec)
         admitted = validate_model_plan(plan)
         _require(all(plan['identity'].get(k) == v for k, v in {
@@ -202,6 +208,9 @@ def derive_pipeline_stage_profile(*, plan: dict, spec: StageSpec, subset_receipt
             allocations['registered_bytes'], source='declared', loader_ledger=False)]
         rule = derive_rule_h(budget, mem_total_bytes=mem_total_bytes)
         act = copy.deepcopy(activation)
+        full = rule['expert_slots'] == 3840
+        if expert_prewarm is not None:
+            act['expert_pools'][0]['prewarm_blocks'] = 0  # derived below
         act['expert_pools'][0].update(slots=rule['expert_slots'], stream_slots=192)
         act['io']['queue_depth'] = rule['expert_slots']+192
         act['limits'].update(positions=POSITIONS, sessions=1, cuda_uma_ceiling_bytes=rule['cuda_uma_ceiling_bytes'])
@@ -210,6 +219,8 @@ def derive_pipeline_stage_profile(*, plan: dict, spec: StageSpec, subset_receipt
         neutral = copy.deepcopy(act)
         neutral.update(model_package_dir='model', binding_receipt='binding.json')
         _validate_activation(neutral, _NATIVE_GEOMETRY)
+        if expert_prewarm is not None and full:
+            act['expert_pools'][0]['prewarm_blocks'] = 3840
         result = dict(schema_version=1, kind=PROFILE_KIND, architecture_profile=NATIVE_1017_PROFILE,
             execution_profile=PIPELINE_EXECUTION_PROFILE, attention_profile='flash_1017_v1',
             stage_spec=asdict(spec), global_rank=2*spec.stage+spec.tp_rank,
@@ -218,11 +229,13 @@ def derive_pipeline_stage_profile(*, plan: dict, spec: StageSpec, subset_receipt
             resident_states=4, positions=[POSITIONS]*4, active_compute_lanes=1,
             mem_total_bytes=mem_total_bytes, additional_host_reserve_bytes=ADDITIONAL_HOST_RESERVE_BYTES,
             expert_block_count=3840, slot_bytes=_NATIVE_GEOMETRY.block_bytes, slot_count=rule['expert_slots'],
-            stream_slots=192, full_expert_residency=rule['expert_slots'] == 3840,
+            stream_slots=192, full_expert_residency=full,
             memory_budget=budget, rule_h=rule, memory_budget_sha256=_digest(budget), activation=act,
             activation_sha256=_digest(act), deployment=copy.deepcopy(deployment), scheduling=scheduling,
             derivation_inputs=dict(plan=copy.deepcopy(plan), subset_receipt=copy.deepcopy(subset_receipt),
                 resident_pack_bytes=resident_pack_bytes, transport_bytes=transport_bytes))
+        if expert_prewarm is not None:
+            result['expert_prewarm'] = expert_prewarm
         result['profile_sha256'] = _digest(result)
         return result
     except MirageError:
@@ -239,7 +252,7 @@ def validate_pipeline_stage_profile(profile: dict) -> dict:
                  'pipeline derivation input fields differ')
         expected = derive_pipeline_stage_profile(**facts, spec=StageSpec(**profile['stage_spec']),
             activation=profile['activation'], deployment=profile['deployment'], mem_total_bytes=profile['mem_total_bytes'],
-            scheduling=profile['scheduling'])
+            scheduling=profile['scheduling'], expert_prewarm=profile.get('expert_prewarm'))
         _require(_digest(profile) == _digest(expected), 'pipeline profile differs from complete derivation')
     except MirageError:
         raise
