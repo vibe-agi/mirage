@@ -1,5 +1,10 @@
 #include "cursor_backend_service.hpp"
 
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+
 #include <algorithm>
 #include <array>
 #include <istream>
@@ -91,6 +96,48 @@ void write_encoded(std::ostream& output, std::string_view bytes) {
   if (!output.good()) throw std::runtime_error("cursor output failed");
 }
 void write(std::ostream& output, const Json& event) { write_encoded(output, encode(event)); }
+
+// Opt-in wall split of one advance (profiling; /dev/shm/mirage-step-trace,
+// checked every 256 commands): line read -> engine.advance -> events written
+// -> the next line read (the frontend's turnaround). Reported every 256.
+struct CursorTrace final {
+  using Clock = std::chrono::steady_clock;
+  bool on{};
+  std::uint64_t checks{}, commands{};
+  double parse_ms{}, advance_ms{}, write_ms{}, turnaround_ms{};
+  Clock::time_point last_written{};
+  bool enabled() {
+    if (checks++ % 256 == 0) {
+      const bool now = ::access("/dev/shm/mirage-step-trace", F_OK) == 0;
+      if (now != on) *this = CursorTrace{};
+      on = now;
+    }
+    return on;
+  }
+  static double ms(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  }
+  void record(Clock::time_point read, Clock::time_point advance_begin, Clock::time_point advance_end,
+              Clock::time_point written) {
+    if (commands != 0 && ms(last_written, read) < 10.0) turnaround_ms += ms(last_written, read);
+    parse_ms += ms(read, advance_begin);
+    advance_ms += ms(advance_begin, advance_end);
+    write_ms += ms(advance_end, written);
+    last_written = written;
+    if (++commands % 256 == 0) {
+      const auto n = static_cast<double>(commands);
+      std::fprintf(stderr,
+                   "[cursor-trace] commands=%llu parse_ms=%.3f advance_ms=%.3f write_ms=%.3f turnaround_ms=%.3f "
+                   "(per command, cumulative mean; turnaround over gaps < 10 ms)\n",
+                   static_cast<unsigned long long>(commands), parse_ms / n, advance_ms / n, write_ms / n,
+                   turnaround_ms / n);
+    }
+  }
+};
+CursorTrace& cursor_trace() {
+  static CursorTrace trace;
+  return trace;
+}
 Json authority_json(const std::optional<JointCursorAuthority>& a) {
   if (!a) return nullptr;
   return {{"revision", a->revision}, {"generation", a->generation},
@@ -218,6 +265,7 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
   };
   try {
     while (auto line = frame.read(input)) {
+      const auto trace_line_read = cursor_trace().on ? CursorTrace::Clock::now() : CursorTrace::Clock::time_point{};
       const auto document = detail::parse_strict_json(*line);
       protocol(document.is_object() && unsigned_field(document, "schema_version") == schema &&
                    document.contains("op") && document.at("op").is_string(),
@@ -445,6 +493,8 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
         if (info.request_begin) info.request_begin(id);
       };
       bool terminal = false;
+      const bool traced = cursor_trace().enabled();
+      const auto trace_advance_begin = traced ? CursorTrace::Clock::now() : CursorTrace::Clock::time_point{};
       {
         Watch watch(info);
         watch.begin();
@@ -484,9 +534,11 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
         }
         watch.clear();
       }
+      const auto trace_advance_end = traced ? CursorTrace::Clock::now() : CursorTrace::Clock::time_point{};
       std::vector<std::string> encoded;
       for (std::size_t i = 0; i < used; ++i) encoded.push_back(encode(batch[i]));
       for (const auto& payload : encoded) write_encoded(output, payload);
+      if (traced) cursor_trace().record(trace_line_read, trace_advance_begin, trace_advance_end, CursorTrace::Clock::now());
       if (terminal) live.erase(found);
     }
     cleanup();

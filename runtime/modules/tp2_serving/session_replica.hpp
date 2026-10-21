@@ -37,6 +37,9 @@
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <unistd.h>
+#include <chrono>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <span>
@@ -991,6 +994,8 @@ class SessionReplica final {
                     const std::optional<SamplingWords>& sampling) {
     CompletionScope completion_scope(*this);
     const bool sample = want_token && sampling.has_value();
+    const bool traced = step_trace_.enabled();
+    const auto trace_begin = traced ? ReplicaStepTrace::Clock::now() : ReplicaStepTrace::Clock::time_point{};
     if (link_ || bank_) {
       std::array<std::int64_t, 5> values{token};
       std::size_t count = 1;
@@ -1006,14 +1011,49 @@ class SessionReplica final {
                   position(), std::span<const std::int64_t>(values.data(), count));
     }
     last_token_ = -1;
+    const auto trace_sent = traced ? ReplicaStepTrace::Clock::now() : trace_begin;
     auto result = hooks_.step(token, want_token);
+    const auto trace_stepped = traced ? ReplicaStepTrace::Clock::now() : trace_begin;
     if (sample) result = hooks_.draw(*sampling, position());
     if (want_token) last_token_ = result;
     complete_bank();
     if (want_token && on_token_step) on_token_step();
     ++steps_;
+    if (traced) step_trace_.record(trace_begin, trace_sent, trace_stepped, ReplicaStepTrace::Clock::now());
     return result;
   }
+
+  // Opt-in wall split of step() (profiling; /dev/shm/mirage-step-trace, checked
+  // every 256 steps): transmit to the followers, the model step, the draw +
+  // completion + token hook. Reported every 256 steps.
+  struct ReplicaStepTrace final {
+    using Clock = std::chrono::steady_clock;
+    bool on{};
+    std::uint64_t checks{}, steps{};
+    double transmit_ms{}, step_ms{}, after_ms{};
+    bool enabled() {
+      if (checks++ % 256 == 0) {
+        const bool now = ::access("/dev/shm/mirage-step-trace", F_OK) == 0;
+        if (now != on) *this = ReplicaStepTrace{};
+        on = now;
+      }
+      return on;
+    }
+    static double ms(Clock::time_point a, Clock::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    }
+    void record(Clock::time_point begin, Clock::time_point sent, Clock::time_point stepped, Clock::time_point end) {
+      transmit_ms += ms(begin, sent);
+      step_ms += ms(sent, stepped);
+      after_ms += ms(stepped, end);
+      if (++steps % 256 == 0) {
+        const auto n = static_cast<double>(steps);
+        std::fprintf(stderr, "[replica-trace] steps=%llu transmit_ms=%.3f step_ms=%.3f after_ms=%.3f (per step, cumulative mean)\n",
+                     static_cast<unsigned long long>(steps), transmit_ms / n, step_ms / n, after_ms / n);
+      }
+    }
+  };
+  ReplicaStepTrace step_trace_;
 
   States& states_;
   ControlLink* link_;
