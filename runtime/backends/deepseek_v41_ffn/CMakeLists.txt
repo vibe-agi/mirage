@@ -834,3 +834,11 @@ if(TARGET mirage_deepseek_v41_prefill_attention_test)
     COMMAND mirage_deepseek_v41_prefill_attention_test --joint-components)
   set_tests_properties(mirage_deepseek_v41_joint_attention_components PROPERTIES LABELS "cuda;sm121" TIMEOUT 900)
 endif()
+
+# Probe (GB10, not a CTest): the cuBLAS accumulation order of the FP32 LM head at the TP4
+# quarter (32,320 rows) vs the TP2 half; see tests/v41_lm_head_order_probe.cu.
+add_executable(mirage_deepseek_v41_lm_head_order_probe tests/v41_lm_head_order_probe.cu)
+target_compile_features(mirage_deepseek_v41_lm_head_order_probe PRIVATE cxx_std_20)
+target_link_libraries(mirage_deepseek_v41_lm_head_order_probe PRIVATE CUDA::cudart CUDA::cublas)
+target_compile_options(mirage_deepseek_v41_lm_head_order_probe PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract=off>")
