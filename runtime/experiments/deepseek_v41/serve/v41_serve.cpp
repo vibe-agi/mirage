@@ -2477,7 +2477,9 @@ int run_pipeline_transport(const Arguments& args,const prefill::PipelineTarget& 
   auto context=std::make_shared<Context>();
   tp2::FailStop fail_stop("V4.1 pipeline rank "+std::to_string(global),std::cerr);
   using Collective=tp2::SpmdCollective<Peer>;
-  Collective collective(tp_endpoint,rank,false,tp2::spmd_bootstrap_limits,tp2::ConnectRetry::until_deadline,2);
+  const char* shared_split_text=std::getenv("MIRAGE_V41_SHARED_SPLIT");
+  const bool shared_split=shared_split_text!=nullptr && std::string_view(shared_split_text)=="1";
+  Collective collective(tp_endpoint,rank,shared_split,tp2::spmd_bootstrap_limits,tp2::ConnectRetry::until_deadline,2);
   collective.watch([&](const std::string& why){fail_stop.fail(why);});
   auto control_endpoint=tp_endpoint;
   control_endpoint.connection=pipeline_connection_id(args,target,"tp-control",global,global^1U);
@@ -2528,7 +2530,7 @@ int run_pipeline_transport(const Arguments& args,const prefill::PipelineTarget& 
       }
     });
     const prefill::CollectiveHooks hooks{&collective,&Collective::reduce_bf16,&Collective::reduce_fp32,&Collective::gather_fp32,
-      nullptr,[&]{fail("pipeline native execution failed");},0,2};
+      shared_split ? &Collective::side_gather_fp32 : nullptr,[&]{fail("pipeline native execution failed");},0,2};
     auto resources=prefill::activate_pipeline_rank(admitted,hooks);
     prefill::PipelineStageSession session(resources);
     prefill::PipelineBoundaryBuffer body(resources);
