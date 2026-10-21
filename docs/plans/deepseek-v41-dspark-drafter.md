@@ -1,0 +1,268 @@
+# DeepSeek-V4.1-Flash-1017: the DSpark drafter and DSpark verify on TP4 (design, M8, 2026-10-21)
+
+Status: design, inventory, layout and a CPU-checked reference. Nothing native is built or measured.
+Parent plan: `docs/plans/deepseek-v41-tp4-dspark.md` (§3 TP4 layout, §3.1 colsplit4, §6 DSpark).
+Speculation contract: `docs/plans/deepseek-v41-speculative-decode.md` (§1 contract, §4 journal, §6 gates,
+§8.1 interfaces). Source of the semantics: the official 1017 `inference/model.py` (sha256 `e5decd76…`),
+`DSparkBlock`, `DSparkAttention`, `DSparkMarkovHead`, `DSparkConfidenceHead`, `Transformer.forward`
+(`main_hidden`) and `Transformer.forward_spec`.
+
+Code:
+- `src/mirage/adapters/deepseek_v41_dspark.py`: inventory, TP-N shards, per-rank bytes, per-step cost
+  model (`python -m mirage.adapters.deepseek_v41_dspark <checkpoint> [--headers]`).
+- `runtime/experiments/deepseek_v41/official_reference/dspark_reference.py`: the reference drafter,
+  the recorder and the agreement gate.
+
+## 1. What the drafter computes
+
+Notation: B = 5 (`dspark_block_size`), W = 128 (`window_size`), d = 5,120, V = 129,280.
+
+**Input from the target.** For every target row at position q (prefill, one-row decode or verify row):
+`main_hidden[q] = cat(mean_hc(h_37), mean_hc(h_38), mean_hc(h_39))`, [3 d] BF16, where `h_L` is the
+hc stream ([4, d] BF16) at the *attention input* of layer L (after the previous layer, before layer L's
+`hc_mixes`); `mean_hc` is `h.mean(dim=2)` in BF16. In TP4 the hc stream is replicated, so every rank has
+these rows locally; no transfer.
+
+**Drafter state per slot.** Per drafter layer s ∈ {0, 1, 2} (layer ids 40–42): a ring `kv_s` of W rows of
+[512] holding `main_kv` (BF16 values after the FP8 act_quant round trip), plus the position held by each
+ring slot. Nothing else: the block rows' own KV is never cached.
+
+**Window update (`append_main`) for positions q ∈ [start, start + n).**
+```
+main_x[q]   = main_norm(main_proj(main_hidden[q]))              # stage 0 weights, FP8 GEMM
+main_kv_s[q] = act_quant(rope(kv_norm_s(wkv_s(main_x[q])), q))  # per drafter layer s
+kv_s[q mod W] = main_kv_s[q]
+```
+`main_x` is used only here: the drafter sees the target only through this window. Only the last
+min(n, W) rows of an append can ever be read, so only they are computed (prefill: ≤ 128 rows).
+
+**Draft step (`draft(t)`) at anchor P (the last appended position).**
+1. Block ids `[t, noise, noise, noise, noise]` (noise = 128,799) at positions P+1 .. P+5; x = the target's
+   embedding of the ids, expanded to 4 hc copies; identity pre-mix.
+2. Three `DSparkBlock`s: mHC (`hc_mixes`/`hc_pre`/`hc_post`), attention, MoE.
+   Attention per block row: q from `wq_a → q_norm → wq_b` (64 heads × 512, RoPE at the row's position),
+   keys/values = the valid window entries (positions max(0, P−127) .. P) plus the five block rows'
+   `act_quant(rope(kv_norm(wkv(x))))`. **Non-causal inside the block:** every row sees all five rows.
+   Then the inverse RoPE, `wo_a` (8 groups), `wo_b`.
+   MoE: `Gate` over 128 experts (`sqrtsoftplus`, selection bias, top-3, normalized, ×1.5; `bias_vl` is
+   never used: drafts are text), the routed FP4 experts plus the FP8 shared expert, SwiGLU limit 10.
+3. Head: `hc_pre` with the last pre-mix, `mtp.2.norm`, the **target's** `head` (FP32 math) over the five
+   rows → logits [5, V].
+4. Five **sequential** Markov steps, i = 0..4: `bias_i = markov.head(markov.embed(tok_i))` (rank 256,
+   FP32 logits over V), `logits_i += bias_i`, `tok_{i+1} = sample(logits_i)`, with tok_0 = t. Draft
+   d_{i+1} = tok_{i+1} is the guess for position P+2+i.
+5. Confidence: `c_i = proj_fp32(cat(x_i, markov.embed(tok_i)))` per row (x before the norm), a logit.
+
+Official decode (`forward_spec(t, main_hidden[P], P)`) is exactly "append row P, then draft(t)". The
+official prefill (`start_pos = 0`) is "append rows 0 .. n−1" and returns nothing.
+
+## 2. The multi-token update rule
+
+The official decode handles one position per call. After a verify at p0 with w = 1 + k rows keeps
+e rows (1 ≤ e ≤ w; Mirage's `commit(kept)`), the rule is:
+
+1. **Window:** `append_main(main_hidden[p0 .. p0+e−1], p0)`: each committed position q writes
+   `kv_s[q mod W]` from **its own** row's `main_hidden[q]`, with RoPE at q. Rows e .. w−1 are never
+   written (their main_hidden belongs to rejected inputs).
+2. **Anchor:** P = p0 + e − 1.
+3. **Next block:** ids `[t_{e−1}, noise × 4]` at positions P+1 .. P+5 = p0+e .. p0+e+4, where t_{e−1} is
+   the token the target drew at the last kept row (the next input). Drafts d'_1..d'_5 are guesses for
+   positions p0+e+1 .. p0+e+5.
+4. **Next verify:** w' = 1 + k' rows at positions p0+e .. p0+e+k' with inputs `[t_{e−1}, d'_1 .. d'_k']`.
+
+A one-row decode step is the case e = 1 (one row appended). Prefill is the same rule with start = 0
+(or start = the turn's first position for a continuation turn).
+
+**Why this equals sequential DSpark.** The window after the update depends only on the committed
+(position, main_hidden) pairs, which are the ones sequential decoding produces (verify rows are
+row-identical to one-row decode). The block attends to the window and to its own rows only; no state
+of an intermediate block survives. So e single-step official calls and one e-row update leave the same
+window and produce the same last draft. `test_multi_row_update_equals_single_row_updates` checks this
+bit for bit for e = 1..6 (CPU-override), and `test_matches_official_forward_spec` checks the single step
+against the unmodified official `forward_spec`, including ring wrap (prefill 13 > W = 8 in the tiny model).
+
+**Truncation and gaps.** `truncate(L)` (session truncate, a rollback below the committed position,
+prefix reuse) keeps the ring entries of positions < L that are still in the ring and marks the rest
+invalid; invalid slots enter the attention index list as −1 (the official `sparse_attn` skips them).
+Drafts are then worse until 128 new positions are appended; outputs are unaffected.
+
+## 3. TP4 layout (rank r ∈ 0..3)
+
+Inventory (index sha256 `74b0686a…`): **2,401 `mtp.*` tensors, 7,932,874,632 B**, in shards 44–46 of 48:
+
+| Component | Bytes | Tensors per stage |
+| --- | ---: | --- |
+| Routed experts (3 × 128, MXFP4 I8 + UE8M0/32) | 7,219,445,760 | w1/w3 [2,304, 2,560] + [2,304, 160], w2 [5,120, 1,152] + [5,120, 72] |
+| Attention (FP8 + UE8M0 32×32) | 380,229,120 | sink, wq_a, q_norm, wq_b, wkv, kv_norm, wo_a, wo_b |
+| Markov head (stage 2) | 132,382,720 | embed, head [129,280, 256] BF16 |
+| Shared expert (FP8) | 106,272,000 | w1/w2/w3 |
+| main_proj + main_norm (stage 0) | 78,730,240 | main_proj [5,120, 15,360] FP8 |
+| mHC | 11,797,128 | hc_{attn,ffn}_{fn [24, 20,480], base, scale} F32 |
+| Router | 3,935,232 | gate.weight [128, 5,120] BF16, bias, bias_vl (unused) |
+| Norms, confidence | 82,432 | attn/ffn norms, stage-2 norm; confidence proj [1, 5,376] BF16 |
+
+Shared with the target (no drafter bytes): `embed.weight` and `head.weight` (1,323,827,200 B each,
+the target's vocab quarters). The three `gate.bias_vl` tensors are inventoried and never read.
+
+| Tensor | Placement | Rank r holds | Why |
+| --- | --- | --- | --- |
+| attn_sink, wq_b | heads | 16 heads (wq_b rows [8,192 r, +8,192)) | official ColumnParallel, as target |
+| wo_a | groups | 2 groups (rows [2,048 r, +2,048)) | as target |
+| wo_b | K | columns [2,048 r, +2,048); R4 FP32 | as target |
+| wq_a, q_norm, wkv, kv_norm, norms, mHC, router | replicated | all | as target; inputs replicated |
+| routed experts | colsplit4 | W1/W3 rows 5/5/4/4 tiles ([0,640) [640,1280) [1280,1792) [1792,2304)), W2 rows [1,280 r, +1,280) | target §3.1 over 128 experts |
+| shared expert | four ways | W1/W3 576 rows, W2 1,280 rows (32-row blocks) | target SHARED_SPLIT, fused into the gathers |
+| main_proj | output rows | [1,280 r, +1,280) + one BF16 all-gather of [e, 5,120] | 19.7 MB instead of 78.6 MB read per step; each output keeps its full-K dot product |
+| main_norm | replicated | all | needs the whole row (after the gather) |
+| markov.embed | **replicated** (66 MB) | all | 5 single-row reads per step; a vocab split would add a collective inside each of the 5 sequential steps |
+| markov.head | vocab quarter | rows [32,320 r, +32,320) | 16.5 MB instead of 66 MB per sequential step; the step's exchange is the argmax gather it needs anyway |
+| confidence proj | replicated | all | 10.7 KB; inputs replicated |
+| embed / head | target shards | vocab quarters | official sharing |
+
+**Resident bytes per rank (source MXFP4 expert format):** ranks 0/1 **2,199,094,920 B**, ranks 2/3
+**1,931,708,040 B** (experts 1,938.6 / 1,671.2 MB; attention 115.7 MB; Markov 82.7 MB; shared 26.6 MB;
+main_proj 19.7 MB; mHC 11.8 MB; router 3.9 MB). One routed expert per rank: 5,048,320 B (ranks 0/1),
+4,352,000 B (ranks 2/3), full 18,800,640 B. If M2 stores drafter experts in the NVFP4 colsplit layout
+(16-element E4M3 scales + 2 scalars per projection), add ~6% (full block 19,910,656 B).
+
+## 4. Per-step cost on TP4
+
+`draft_step_cost()` in the adapter; rank 0, greedy, worst-case expert union U = 15 per stage (5 rows ×
+top-3, all distinct):
+
+| Read per rank per draft step | MB |
+| --- | ---: |
+| Target LM head quarter, 5 rows, one pass | 331.0 |
+| Routed experts, 3 stages × U × 5.05 MB | 227.2 (U = 9: 136.3) |
+| Attention (3 stages) | 115.7 |
+| Markov head quarter × 5 sequential steps (+ 5 embed rows) | 82.7 |
+| Shared expert quarters | 26.6 |
+| main_proj rows | 19.7 |
+| mHC, router, norms, confidence, embed row | 15.8 |
+| **Total** | **818.7** (U = 9: 727.8) |
+
+At the measured 230–250 GB/s: ≈ 3.0–3.6 ms of reads. Ranks 2/3 read 787 MB (U = 15).
+
+**Collectives per draft step: 16** (latencies from plan §1):
+
+| Collective | Bytes per rank | Calls | ≈ µs |
+| --- | ---: | ---: | ---: |
+| embedding row of t (R4 BF16, one non-zero) | 10,240 | 1 | 28 |
+| main_proj rows → main_norm (all-gather) | 2,560 × e | 1 | 23 |
+| wo_b partials (R4 FP32: all-gather + ordered fold) | 102,400 | 3 | 3 × 55 |
+| colsplit SwiGLU activations + shared (BF16, padded to 640 + 576) | 12,160 | 3 | 3 × 27 |
+| colsplit output columns + shared | 25,600 | 3 | 3 × 31 |
+| Markov step: (max value, index) all-gather | 8 | 5 (sequential) | 5 × 22 |
+| **Total** | | **16** | **≈ 500** |
+
+The five Markov steps are a serial chain: each is a 16.5 MB GEMV over the rank's vocab quarter, a local
+argmax and an 8-byte all-gather (≈ 70 + 22 µs), ≈ 0.45 ms in all. Coupled sampling (§5.4) replaces the
+8-byte gathers by FP32 logits gathers of 129,280 B per rank (≈ 60 µs each).
+
+**Estimate:** ≈ 4–5 ms per draft step including ~0.5 ms collectives and launch overhead (CUDA graph per
+(e, k) shape), against T-A's ≤ 34 ms one-row target step. Levers, in order: a drafter-only FP8 twin of the
+LM head quarter (331 → 166 MB; drafts are not bit-gated, the reference stacks measured 1.4 → 0.7 ms);
+fusing the embed-row R4 into the main_proj gather; capping U by skipping rows past the confidence cap.
+
+## 5. Verify integration
+
+### 5.1 Step sequence (one slot, both ranks in lockstep)
+
+```
+commit(e) of the previous verify (or a one-row step: e = 1)
+  → drafter.append_main(main_hidden rows 0..e−1 of that forward, p0)       # window update
+  → drafter.draft(t_{e−1})                                                # 5 drafts + 5 confidences
+  → k = confidence_k(c, 0.1, k_max = min(5, rows the replica allows − 1))
+  → k = 0: one-row decode of t_{e−1}; k ≥ 1: verify [t_{e−1}, d_1..d_k] at p0' = p0 + e (w = 1 + k ≤ 6)
+  → accept by position-keyed draws, commit, repeat
+```
+- The target forward (verify span or one-row decode) must **export main_hidden for every row** it runs:
+  w × 15,360 BF16 (≤ 184 KB) kept on device until the commit. Prefill spans export their last ≤ 128 rows.
+- The drafter runs on all four ranks (it is TP4-sharded). Its inputs (committed rows, t_{e−1}) and its
+  arithmetic are rank-identical (R4 everywhere), so all ranks get the same drafts and the same k. Rank 0
+  still sends the drafts in VERIFY; followers check them against their own (a mismatch is a fault).
+- Lockstep: followers must know when to run the drafter. Proposal: a `session_draft` flag on the step,
+  VERIFY and COMMIT frames ("run the draft step after this state update"), set by rank 0 when DSpark is
+  on for the slot and the request continues. No new frame.
+
+### 5.2 Accept rule and output invariance
+
+Unchanged from the speculation contract: row j at p0 + j holds input d_j; t_j is drawn by the M7 sampler
+(Philox4x32-10, key = seed, counter = absolute position) from row j's logits; accept while
+t_j = d_{j+1} (`accepted_rows`), stop on the first mismatch, invalid row, stop token or budget. Emitted
+tokens are t_0 .. t_{e−1}, exactly the sequential ones. The drafter only chooses d_j, so its arithmetic is
+free; **verify rows must stay row-identical to one-row decode** (spec doc §1).
+
+### 5.3 Rollback and journals
+
+- **Target:** the existing per-forward journal (ring slots and compressor tails of rows ≥ e, Engram
+  token-cache entries) and `rollback_span(e)`, unchanged.
+- **Drafter: no journal.** It is written only at commit, with committed rows; rejected rows never touch
+  it. Its state per slot is 3 × 128 × 512 BF16 = **393,216 B** (or 202,752 B as FP8 + UE8M0 scales:
+  the values are already FP8 round-tripped) plus the slot→position map.
+- **Session operations:** truncate → `truncate(L)` (§2); fork → copy the 393 KB; slot switch → nothing
+  (state is per slot); checkpoint/prefix restore → store the drafter state with each session checkpoint
+  (393 KB) or restore it as all-invalid (drafts degrade for ≤ 128 tokens, outputs unchanged).
+
+### 5.4 Choosing k and the fallback
+
+- k = the largest k ≤ 5 with `∏_{i<k} sigmoid(c_i) ≥ 0.1` (the reference stacks' `conf:0.1` running
+  survival cap); c_i belongs to draft d_{i+1}. Then the replica's caps: `max_verify_rows` (6), slot
+  capacity, next checkpoint boundary.
+- k = 0 → the normal one-row decode (no verify), which still appends its row to the drafter.
+- The C′ controller (`adaptive_spec.hpp`) keeps its fault-gate role; its EMA k is replaced by the
+  confidence cap (its `observe(accepted, drafted, draft_hit)` stays for reporting).
+- Sampled requests: start with greedy drafts (correct, lower acceptance). Optional later: **coupled
+  drafts**, i.e. the M7 sampler applied to the drafter's logits with the request's sampling words at the
+  draft's own position, so the drafter's and target's draws share the same Philox uniform.
+
+### 5.5 Feature bits and frames
+
+- Resident bank hello: `speculate` (16) already gates VERIFY/COMMIT. Add **`dspark` (32)**: the rank
+  holds the drafter package and runs draft steps on `session_draft`. Both must be advertised by all
+  four ranks; otherwise DSpark is off for the session (fail closed, no mixed sessions).
+- VERIFY values: `[w, d_0 .. d_{w−1}, (last drawn), (sampling)]` as today; COMMIT `[e, t_0 .. t_{e−1}]`.
+
+## 6. Gates
+
+1. **Drafter agreement (this module's gate):** the native TP4 drafter against
+   `dspark_reference.py record` on the same recorded trace (tokens + main_hidden from the target), greedy:
+   **≥ 99% equal draft tokens** over all anchors and all five rows (`dspark_reference.py compare`); report
+   row-0 agreement and the confidence max-abs difference too. Drafts are not bit-gated.
+2. **Speculation on/off token identity:** spec doc §6 gates 1–5 with DSpark drafts (greedy and seeded
+   t = 1, p = 0.95; gen16, W2, 2K and 16K continuations), plus the oracle and corrupted-oracle drafts and
+   forced rejection at every row index (rollback gate, drafter state compared too after truncate).
+3. **Reporting:** tokens per verify, k distribution, first-draft hit rate, fraction of one-row
+   fallbacks, draft-step ms, verify ms and tok/s (code and prose prompts; the reference stacks report
+   ~2.0–2.3 tokens/step prose, ~3.7–3.9 code at k = 5 with the 0.1 cap). `dspark_reference.summarize`
+   gives the offline numbers from a trace.
+
+## 7. Running the reference
+
+CPU (tests, CPU-override):
+```
+DEEPSEEK_V41_OFFICIAL=<dir with the 1017 inference/> PYTHONPATH=src:<torch deps> \
+  python3 -m pytest -q runtime/experiments/deepseek_v41/official_reference/test_dspark_reference.py \
+  tests/test_deepseek_v41_dspark.py
+```
+GPU (main session, one GB10, official TileLang kernels, source-verified 1017; ≈ 12 GB: drafter 7.9 GB,
+embed 1.3 GB, FP32 head 2.6 GB; reads only the `mtp.*`, `embed.weight` and `head.weight` payloads):
+```
+cd runtime/experiments/deepseek_v41/official_reference
+python3 dspark_reference.py record --official <dir with inference/ of 1017> \
+  --checkpoint <1017 checkpoint dir> --trace trace.pt --output drafts.pt --device cuda
+python3 dspark_reference.py compare drafts.pt native_drafts.pt
+```
+`trace.pt` = `{"tokens": int64 [N+1], "main_hidden": bf16 [N, 15,360], "prefill": L}`.
+
+## 8. Open questions
+
+- **M1:** a trace producer: tokens and per-row `main_hidden` from the world-4 reference (the official
+  `Transformer.forward` already returns it) for a code prompt and a prose prompt.
+- **M2:** drafter package scope `dspark`: expert format (source MXFP4 vs NVFP4 colsplit4 blocks), the
+  main_proj row split, the Markov head vocab split, the replicated Markov embedding; whether `wo_a` is kept
+  FP8 or folded BF16 (+8.4 MB per rank).
+- **M6/M9:** main_hidden export from verify, decode and prefill rows (last 128); the `session_draft`
+  flag and the `dspark` feature bit; drafter state in session checkpoints.
+- **M9 / upstream:** the official confidence head returns a logit; the cap above assumes the reference
+  stacks apply a sigmoid before `conf:0.1`. Confirm against SGLang's DSpark scheduler before tuning.
