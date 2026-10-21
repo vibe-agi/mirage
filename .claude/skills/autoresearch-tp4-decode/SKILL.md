@@ -18,7 +18,7 @@ Loop (one experiment = one branch commit on `tp4/integration`, one mutation):
      (service keeps running; ring collectives re-measure with the next step);
    - serve/collective/kernel code: sync the tree to spark-bc70 (patch over the ring), build with
      `/home/null/tp4-agents/main/build.sh mirage_deepseek_v41_serve <tests>`, run the kernel gates with
-     `gpu_gate.sh`, then `runtime/experiments/deepseek_v41/tp4/autoresearch/redeploy.sh` (new serve → release
+     `redeploy.sh gates` (and `redeploy.sh tests` for serve/protocol changes), then `runtime/experiments/deepseek_v41/tp4/autoresearch/redeploy.sh` (new serve → release
      dir on every host → new target → recreate containers → restart; ~3 min downtime).
 5. **Measure**: `runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --label <exp>` (3 runs
    × 3 prompts, median; guards: output identity, tool call, needle, Rule H floor). Appends `autoresearch/results.tsv`.
