@@ -97,7 +97,7 @@ struct RdmaPeer::Impl {
   ibv_mr* tx_mr{};
   ibv_mr* rx_mr{};
   std::array<char, 64> device{};
-  std::uint8_t port{};
+  std::uint8_t port{}, gid{};
   std::uint64_t next_wr{1}, tx_wr{}, rx_wr{};
   std::size_t received_bytes{};
   bool tx_pending{}, rx_pending{}, rx_ready{}, connection_started{}, closed{};
@@ -323,6 +323,11 @@ struct RdmaPeer::Impl {
             "RDMA connection request failed; no reconnect");
     connection_started = true;
     expect_event(RDMA_CM_EVENT_ESTABLISHED, deadline, cancelled);
+    ibv_qp_attr actual{};ibv_qp_init_attr initial{};
+    require(ibv_query_qp(id->qp,&actual,IBV_QP_AV|IBV_QP_PORT,&initial)==0 &&
+                actual.ah_attr.is_global && actual.port_num==port && port!=0,
+            "RDMA established QP global address vector/port query failed");
+    gid=actual.ah_attr.grh.sgid_index;
     check_endpoint(server, local_ip, peer_ip, service_port);
     if (listener) {
       require(rdma_destroy_id(listener) == 0, "RDMA listener retirement failed");
@@ -470,6 +475,7 @@ ReceivedFrame RdmaPeer::receive(const Digest& key, std::span<std::byte> payload,
 void RdmaPeer::close() noexcept { impl_->close(); }
 const char* RdmaPeer::device_name() const noexcept { return impl_->device.data(); }
 std::uint8_t RdmaPeer::port_number() const noexcept { return impl_->port; }
+std::uint8_t RdmaPeer::gid_index() const noexcept { return impl_->gid; }
 std::size_t RdmaPeer::registered_bytes() const noexcept {
   return (impl_->tx_mr ? impl_->capacity : 0) + (impl_->rx_mr ? impl_->capacity : 0);
 }

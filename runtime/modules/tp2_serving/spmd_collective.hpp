@@ -216,6 +216,14 @@ class SpmdCollective final {
     if constexpr(requires { peer_->device_name(); }) return peer_->device_name();
     else return "";
   }
+  [[nodiscard]] std::uint8_t port_number() const noexcept {
+    if constexpr(requires { peer_->port_number(); }) return peer_->port_number();
+    else return 0;
+  }
+  [[nodiscard]] std::uint8_t gid_index() const noexcept {
+    if constexpr(requires { peer_->gid_index(); }) return peer_->gid_index();
+    else return 0;
+  }
   [[nodiscard]] bool side() const noexcept { return side_comm_ != nullptr && !aborted_.load(); }
   [[nodiscard]] std::uint32_t rank() const noexcept { return rank_; }
   [[nodiscard]] std::uint32_t world() const noexcept { return world_; }

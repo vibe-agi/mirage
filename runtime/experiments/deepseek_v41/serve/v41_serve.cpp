@@ -2494,7 +2494,9 @@ int run_pipeline_transport(const Arguments& args,const prefill::PipelineTarget& 
 #ifdef MIRAGE_V41_PIPELINE_RDMA
       rdma=tp2::detail::connect_peer<wire::RdmaPeer>(stage_id==1,pipe_endpoint,tp2::activation_deadline(),cancelled,
         prefill::pipeline_frame_limits,tp2::ConnectRetry::until_deadline);
-      require(declared.at("hca")==rdma->device_name(),"pipeline RDMA actual device differs");
+      require(declared.at("hca")==rdma->device_name() && declared.at("gid_index")==rdma->gid_index() && rdma->port_number()!=0,
+        "pipeline RDMA actual QP device/GID/port differs");
+      std::cerr << "pipeline RDMA device=" << rdma->device_name() << " port=" << unsigned(rdma->port_number()) << " gid_index=" << unsigned(rdma->gid_index()) << std::endl;
       peer=std::make_unique<prefill::RegisteredPipelinePeer<wire::RdmaPeer>>(*rdma);
 #else
       throw std::runtime_error("pipeline RDMA transport requires MIRAGE_BUILD_RDMA_PEER");
@@ -2504,7 +2506,9 @@ int run_pipeline_transport(const Arguments& args,const prefill::PipelineTarget& 
       "pipeline actual transport registered allocation differs");
     if constexpr(requires { collective.device_name(); }) {
       if(transport.at("transport_links").at("tp").at("transport")=="rdma")
-        require(transport.at("transport_links").at("tp").at("hca")==collective.device_name(),"pipeline TP actual RDMA device differs");
+        require(transport.at("transport_links").at("tp").at("hca")==collective.device_name() &&
+          transport.at("transport_links").at("tp").at("gid_index")==collective.gid_index() && collective.port_number()!=0,
+          "pipeline TP actual RDMA QP device/GID/port differs");
     }
     peer_watch=std::jthread([&](std::stop_token stop){
       while(!stop.stop_requested()) {

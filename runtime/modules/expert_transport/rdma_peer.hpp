@@ -38,6 +38,8 @@ class RdmaPeer final {
   void close() noexcept;
   [[nodiscard]] const char* device_name() const noexcept;
   [[nodiscard]] std::uint8_t port_number() const noexcept;
+  // Cached from the established QP address vector, never inferred from env.
+  [[nodiscard]] std::uint8_t gid_index() const noexcept;
   [[nodiscard]] std::size_t registered_bytes() const noexcept;
  private:
   struct Impl;
