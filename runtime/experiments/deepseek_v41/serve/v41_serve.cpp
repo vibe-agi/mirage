@@ -93,6 +93,8 @@
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
+#include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit4_plugin.hpp"
 #include "../dual_node/expert_binding.hpp"
 
 #include <cuda.h>
@@ -653,11 +655,29 @@ struct Tp4ExpertKernel final {
   mirage::KernelStatusV1 (*launch)(void* instance, const native::RoutedColsplitLaunch&) noexcept;
   bool (*nonfinite)(void* instance) noexcept;
 };
-constexpr std::array<Tp4ExpertKernel, 1> tp4_expert_kernels{{
+// The served row is the MXFP4 colsplit4 kernel (mxfp4_colsplit4_plugin.hpp:
+// M2's TP4 node, routed FP32 + shared BF16 outputs, the shared Expert's six
+// FP8 views as resident operands, 91,392 B of workspace per token; its sticky
+// flag reports a nonfinite group sum of this rank's columns, which
+// complete_step rejects). The NVFP4 colsplit4 row stays for its gates;
+// admission accepts only tp4::expert_format.
+constexpr std::array<Tp4ExpertKernel, 2> tp4_expert_kernels{{
+    {native::mxfp4_colsplit4::kernel_id, &native::mxfp4_colsplit4_routed_plugin,
+     &native::mxfp4_colsplit4_package_descriptor, &native::launch_mxfp4_colsplit4,
+     &native::mxfp4_colsplit4_nonfinite},
     {native::colsplit4::kernel_id, &native::nvfp4_colsplit4_routed_plugin,
      &native::nvfp4_colsplit4_package_descriptor, &native::launch_nvfp4_colsplit,
      &native::nvfp4_owner_nonfinite},
 }};
+static_assert(native::mxfp4_colsplit4::kernel_id == tp4::expert_format.kernel_id &&
+              native::mxfp4_colsplit4::layout_id == tp4::expert_format.layout_id &&
+              native::mxfp4_colsplit4::quantization_id == tp4::expert_format.quantization_id &&
+              native::mxfp4_colsplit4::slot_bytes == tp4::expert_format.slot_bytes &&
+              native::mxfp4_colsplit4::payload_bytes(0) == tp4::expert_format.useful_bytes[0] &&
+              native::mxfp4_colsplit4::payload_bytes(1) == tp4::expert_format.useful_bytes[1] &&
+              native::mxfp4_colsplit4::payload_bytes(2) == tp4::expert_format.useful_bytes[2] &&
+              native::mxfp4_colsplit4::payload_bytes(3) == tp4::expert_format.useful_bytes[3],
+              "the served TP4 Expert format is M4's MXFP4 colsplit4 layout");
 const Tp4ExpertKernel* tp4_expert_kernel(std::string_view kernel_id) noexcept {
   for (const auto& kernel : tp4_expert_kernels)
     if (kernel.kernel_id == kernel_id) return &kernel;
@@ -710,7 +730,9 @@ class OwnerStore final : public model::ExpertStorePort {
                   contract.kernel_id == tp4::expert_format.kernel_id &&
                   contract.quantization_id == tp4::expert_format.quantization_id &&
                   contract.block_bytes == tp4::expert_format.slot_bytes && contract.target_sm == "sm_121" &&
-                  contract.block_alignment == 4096 && contract.supports_routed_launch,
+                  contract.block_alignment == 4096 && contract.supports_routed_launch &&
+                  contract.workspace_bytes_per_token ==
+                      tp4_kernel_->package(rank_, contract.workspace_max_tokens).workspace_bytes_per_token,
               "V4.1 TP4 store requires one session, a world-4 activation and the colsplit4 contract");
     }
     nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
