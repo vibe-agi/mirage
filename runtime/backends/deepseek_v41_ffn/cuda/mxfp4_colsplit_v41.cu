@@ -451,7 +451,9 @@ cudaError_t prepare_route(const std::int32_t* route_ids, const void* const* bloc
 }
 
 cudaError_t up_routed(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank,
-                      const SharedWeights* shared, void* token_workspace, cudaStream_t stream) noexcept {
+                      const SharedWeights* shared, void* token_workspace, cudaStream_t stream,
+                      cudaEvent_t* phases) noexcept {
+  const auto phase = [&](int k) { return phases == nullptr || cudaEventRecord(phases[k], stream) == cudaSuccess; };
   if (hidden == nullptr || route_weights == nullptr || rank >= 4 || token_workspace == nullptr ||
       reinterpret_cast<std::uintptr_t>(token_workspace) % 256 != 0)
     return cudaErrorInvalidValue;
@@ -461,20 +463,25 @@ cudaError_t up_routed(const __nv_bfloat16* hidden, const float* route_weights, u
   const auto width = static_cast<int>(n::up_rows(4, rank));
   cudaError_t status = mirage_v41_act_quant(hidden, base + kX, base + kXs, 1, 5120, stream);
   if (status != cudaSuccess) return status;
+  if (!phase(0)) return cudaErrorUnknown;
   const RoutedUpArgs args{base + kX, base + kXs, route, reinterpret_cast<std::uint16_t*>(base + kGate),
                           reinterpret_cast<std::uint16_t*>(base + kUp), view_offset(0, rank), view_offset(1, rank),
                           view_offset(4, rank), view_offset(5, rank)};
   routed_up_gemv<<<static_cast<unsigned>(12 * (width / 32)), MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(1)) return cudaErrorUnknown;
   route_swiglu_routed<<<dim3(static_cast<unsigned>((width + 255) / 256), 6), 256, 0, stream>>>(
       route, rank, route_weights, reinterpret_cast<const __nv_bfloat16*>(base + kGate),
       reinterpret_cast<const __nv_bfloat16*>(base + kUp), reinterpret_cast<__nv_bfloat16*>(base + kStaging), rows);
-  if ((status = cudaGetLastError()) != cudaSuccess || shared == nullptr) return status;
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(2)) return cudaErrorUnknown;
+  if (shared == nullptr) return status;
   return shared_up(rank, *shared, base, stream);
 }
 
 cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_workspace, float* routed,
-                        unsigned* status_word, cudaStream_t stream) noexcept {
+                        unsigned* status_word, cudaStream_t stream, cudaEvent_t* phases) noexcept {
+  const auto phase = [&](int k) { return phases == nullptr || cudaEventRecord(phases[k], stream) == cudaSuccess; };
   if (routed == nullptr || rank >= 4 || token_workspace == nullptr || status_word == nullptr ||
       reinterpret_cast<std::uintptr_t>(token_workspace) % 256 != 0)
     return cudaErrorInvalidValue;
@@ -486,10 +493,13 @@ cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_
   if (status == cudaSuccess)
     status = mirage_v41_act_quant(base + kRows, base + kH, base + kHs, static_cast<int>(rows), 2304, stream);
   if (status != cudaSuccess) return status;
+  if (!phase(0)) return cudaErrorUnknown;
   const RoutedDownArgs args{base + kH, base + kHs, route_at(token_workspace), view_offset(2, rank),
                             view_offset(3, rank), routed, status_word};
   down_fold_routed<<<static_cast<unsigned>(down_rows / 8), MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args);
-  if ((status = cudaGetLastError()) != cudaSuccess || shared == nullptr) return status;
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(1)) return cudaErrorUnknown;
+  if (shared == nullptr) return status;
   return shared_down(rank, *shared, base, token_workspace, stream);
 }
 

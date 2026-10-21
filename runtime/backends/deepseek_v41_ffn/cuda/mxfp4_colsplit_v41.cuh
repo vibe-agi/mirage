@@ -83,9 +83,13 @@ inline constexpr std::size_t route_offset = token_workspace_bytes;  // 256 B reg
 inline constexpr unsigned status_invalid_route = 1U, status_nonfinite = 2U;
 cudaError_t prepare_route(const std::int32_t* route_ids, const void* const* blocks, unsigned rank,
                           void* token_workspace, unsigned* status, cudaStream_t stream) noexcept;
+// `phases` (profiling, may be null): events recorded after act_quant, after
+// the routed GEMVs and after the SwiGLU (up), after rebuild+quant and after
+// the down fold (down).
 cudaError_t up_routed(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank,
-                      const SharedWeights* shared, void* token_workspace, cudaStream_t stream) noexcept;
+                      const SharedWeights* shared, void* token_workspace, cudaStream_t stream,
+                      cudaEvent_t* phases = nullptr) noexcept;
 cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_workspace, float* routed,
-                        unsigned* status, cudaStream_t stream) noexcept;
+                        unsigned* status, cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
 
 }  // namespace mirage::backends::deepseek_v41_ffn::mxfp4_colsplit4

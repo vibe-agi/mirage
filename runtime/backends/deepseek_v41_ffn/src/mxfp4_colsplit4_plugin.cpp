@@ -43,7 +43,11 @@ bool reject(const char** reason, const char* message) noexcept {
 struct WindowTiming final {
   bool on{};
   std::uint64_t checks{}, samples{};
-  double ms[5]{};  // prepare+up, activation gather, down, output gather, unpack
+  // Phases (events 0..5 and the sub-phase events 6..11): prepare_route,
+  // act_quant, routed up GEMVs, SwiGLU, shared up, activation gather,
+  // rebuild+quant, down fold, shared down, output gather, unpack.
+  static constexpr std::size_t phases = 11;
+  double ms[phases]{};
   bool enabled() {
     if (checks++ % 256 == 0) {
       const bool now = ::access("/dev/shm/mirage-window-trace", F_OK) == 0;
@@ -328,17 +332,17 @@ namespace {
 // the route resolved on the device (mxfp4_colsplit_v41.cuh, device-routed
 // decode), the same kernels' arithmetic in the same order, no host route read.
 // MIRAGE_V41_WINDOW_GRAPH: how a Window's launch sequence (12 kernels, 2
-// all-gathers) is enqueued. "kernels" (the default): the three kernel runs
-// (prepare+up, down, unpack) are captured once each into CUDA graphs and
-// replayed, the two gathers stay direct NCCL enqueues (3 graph launches + 2
-// collectives per layer instead of 12 + 2); "all": one graph including the
-// gathers (exp9: NCCL inside a replayed graph ran at half speed here); "0":
-// direct launches.
+// all-gathers) is enqueued. Unset or "0" (the default): direct launches.
+// "kernels": the three kernel runs (prepare+up, down, unpack) are captured
+// once each into CUDA graphs and replayed, the two gathers stay direct NCCL
+// enqueues (exp10: no measurable change); "all": one graph including the
+// gathers (exp9: NCCL inside a replayed graph ran at half speed here).
 enum class WindowGraphs { off, kernels, all };
 WindowGraphs window_graphs() noexcept {
   static const WindowGraphs mode = [] {
     const char* value = std::getenv("MIRAGE_V41_WINDOW_GRAPH");
-    if (value == nullptr || std::string_view(value) == "kernels") return WindowGraphs::kernels;
+    if (value == nullptr) return WindowGraphs::off;
+    if (std::string_view(value) == "kernels") return WindowGraphs::kernels;
     if (std::string_view(value) == "all" || std::string_view(value) == "1") return WindowGraphs::all;
     return WindowGraphs::off;
   }();
@@ -349,8 +353,8 @@ struct Window final {
   Instance* instance{};
   std::uint32_t layer{};
   const void** table{};  // device [384]
-  cudaEvent_t events[6]{};  // WindowTiming phase boundaries (created on first use)
-  bool pending{};           // events of the previous launch not yet read
+  cudaEvent_t events[12]{};  // WindowTiming boundaries: 0..5 the runs, 6..11 inside up/down (first use)
+  bool pending{};            // events of the previous launch not yet read
   // The captured launch: valid for exactly these argument pointers and stream
   // (one session slot, one stream in serving; a change re-captures).
   struct GraphKey final {
@@ -384,18 +388,22 @@ struct Window final {
           if (cudaEventCreateWithFlags(&event, cudaEventDefault) != cudaSuccess) return false;
       if (pending && cudaEventQuery(events[5]) == cudaSuccess) {
         auto& timing = instance->timing;
-        for (std::size_t phase = 0; phase < 5; ++phase) {
+        // Stream order of the recorded events: 0, 6, 7, 8, 9, 1, 2, 10, 11, 3, 4, 5.
+        constexpr std::size_t order[12]{0, 6, 7, 8, 9, 1, 2, 10, 11, 3, 4, 5};
+        for (std::size_t phase = 0; phase < WindowTiming::phases; ++phase) {
           float elapsed{};
-          if (cudaEventElapsedTime(&elapsed, events[phase], events[phase + 1]) == cudaSuccess)
+          if (cudaEventElapsedTime(&elapsed, events[order[phase]], events[order[phase + 1]]) == cudaSuccess)
             timing.ms[phase] += elapsed;
         }
         if (++timing.samples % (256 * kLayers) == 0) {
           const auto n = static_cast<double>(timing.samples);
           std::fprintf(stderr,
-                       "[v41-window-trace] launches=%llu prepare_up_ms=%.4f gather1_ms=%.4f down_ms=%.4f "
-                       "gather2_ms=%.4f unpack_ms=%.4f (per layer, cumulative mean)\n",
+                       "[v41-window-trace] launches=%llu prepare_route=%.4f act_quant=%.4f up_gemv=%.4f "
+                       "swiglu=%.4f shared_up=%.4f gather1=%.4f rebuild_quant=%.4f down_fold=%.4f "
+                       "shared_down=%.4f gather2=%.4f unpack=%.4f (ms per layer, cumulative mean)\n",
                        static_cast<unsigned long long>(timing.samples), timing.ms[0] / n, timing.ms[1] / n,
-                       timing.ms[2] / n, timing.ms[3] / n, timing.ms[4] / n);
+                       timing.ms[2] / n, timing.ms[3] / n, timing.ms[4] / n, timing.ms[5] / n, timing.ms[6] / n,
+                       timing.ms[7] / n, timing.ms[8] / n, timing.ms[9] / n, timing.ms[10] / n);
         }
       }
       pending = false;
@@ -463,7 +471,7 @@ void window_destroy(void* opaque) noexcept { delete static_cast<Window*>(opaque)
 // host here. Capture-safe (no host synchronization) unless `traced`.
 // The three kernel runs of the sequence (no collectives, capture-safe).
 bool window_run(std::size_t run, Window& window, Instance& instance, const ResidentLaunchV1& launch,
-                unsigned* status, cudaStream_t stream) noexcept {
+                unsigned* status, cudaStream_t stream, bool traced = false) noexcept {
   const kernels::SharedWeights weights{launch.resident_operands[0], launch.resident_operands[1],
                                        launch.resident_operands[2], launch.resident_operands[3],
                                        launch.resident_operands[4], launch.resident_operands[5]};
@@ -472,13 +480,14 @@ bool window_run(std::size_t run, Window& window, Instance& instance, const Resid
     case 0:
       return kernels::prepare_route(static_cast<const std::int32_t*>(launch.inputs[1]), window.table, instance.rank,
                                     workspace, status, stream) == cudaSuccess &&
+             (!traced || window.mark(6, stream)) &&
              kernels::up_routed(static_cast<const __nv_bfloat16*>(launch.inputs[0]),
                                 static_cast<const float*>(launch.inputs[2]), instance.rank, &weights, workspace,
-                                stream) == cudaSuccess;
+                                stream, traced ? window.events + 7 : nullptr) == cudaSuccess;
     case 1:
       return kernels::down_routed(instance.rank, &weights, workspace,
                                   kernels::pack(workspace) + instance.rank * kernels::output_words(true), status,
-                                  stream) == cudaSuccess;
+                                  stream, traced ? window.events + 10 : nullptr) == cudaSuccess;
     default:
       return kernels::unpack(kernels::pack(workspace), static_cast<float*>(launch.outputs[0]),
                              static_cast<__nv_bfloat16*>(launch.outputs[1]), stream) == cudaSuccess;
@@ -516,11 +525,11 @@ std::int32_t window_enqueue(Window& window, Instance& instance, const ResidentLa
   constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
   const auto mark = [&](std::size_t k) { return !traced || window.mark(k, stream); };
   if (!mark(0)) return failure;
-  if (!window_run(0, window, instance, launch, status, stream)) return failure;
+  if (!window_run(0, window, instance, launch, status, stream, traced)) return failure;
   if (!mark(1)) return failure;
   if (!window_gather(0, instance, launch)) return failure;
   if (!mark(2)) return failure;
-  if (!window_run(1, window, instance, launch, status, stream)) return failure;
+  if (!window_run(1, window, instance, launch, status, stream, traced)) return failure;
   if (!mark(3)) return failure;
   if (!window_gather(1, instance, launch)) return failure;
   if (!mark(4)) return failure;
