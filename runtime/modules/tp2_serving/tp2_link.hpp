@@ -18,6 +18,7 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace mirage::tp2_serving {
@@ -134,6 +135,22 @@ class ControlLink {
   virtual void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                      std::span<const std::int64_t> values) = 0;
   virtual Command receive_reply() = 0;
+  // Active protocol work must retain its caller's absolute deadline. Legacy
+  // adapters remain source compatible but cannot silently erase that bound.
+  virtual void send_until(std::uint32_t,std::uint32_t,std::uint64_t,
+                          std::span<const std::int64_t>,wire::Deadline) {
+    throw std::logic_error("control link has no bounded send");
+  }
+  virtual Command receive_until(wire::Deadline) {
+    throw std::logic_error("control link has no bounded receive");
+  }
+  virtual void reply_until(std::uint32_t,std::uint32_t,std::uint64_t,
+                           std::span<const std::int64_t>,wire::Deadline) {
+    throw std::logic_error("control link has no bounded reply");
+  }
+  virtual Command receive_reply_until(wire::Deadline) {
+    throw std::logic_error("control link has no bounded reply receive");
+  }
   // Legacy adapters may leave this empty. Completion-enabled owners must
   // provide fail-stop through command_abort as well as transport shutdown.
   virtual void abort() noexcept {}
@@ -154,6 +171,10 @@ class SessionLink final : public ControlLink {
  public:
   SessionLink(const EndpointConfig& config, std::uint32_t rank);
   [[nodiscard]] bool peer_closed() const noexcept;
+  void send_until(std::uint32_t,std::uint32_t,std::uint64_t,std::span<const std::int64_t>,wire::Deadline) override;
+  Command receive_until(wire::Deadline) override;
+  void reply_until(std::uint32_t,std::uint32_t,std::uint64_t,std::span<const std::int64_t>,wire::Deadline) override;
+  Command receive_reply_until(wire::Deadline) override;
   void send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
             std::span<const std::int64_t> values) override;
   Command receive() override;

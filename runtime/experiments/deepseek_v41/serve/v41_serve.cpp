@@ -2520,7 +2520,7 @@ int run_pipeline_transport(const Arguments& args,const prefill::PipelineTarget& 
     }
     peer_watch=std::jthread([&](std::stop_token stop){
       while(!stop.stop_requested()) {
-        if(!closing.load() && (control.peer_closed() || (socket && tp2::peer_closed(socket->fd())))) {
+        if(prefill::pipeline_peer_failed(stop,closing,[&]{return control.peer_closed() || (socket && tp2::peer_closed(socket->fd()));})) {
           fail_stop.fail("pipeline peer closed while native rank was idle/executing");
           cancelled=true;control.abort();return;
         }
@@ -2542,7 +2542,7 @@ int run_pipeline_transport(const Arguments& args,const prefill::PipelineTarget& 
       prefill::PipelineWorkerChannel channel(*peer,body.body(),connection,cancelled);
       prefill::PipelineStates states(session.states(),[&](std::size_t slot){return session.snapshot(slot);},[&]{session.abort();},rank);
       prefill::PipelineAgreement agreement(control,rank);
-      prefill::PipelineWorker worker(session,channel,{[&](const auto& m){agreement(m);if(m.descriptor.operation==prefill::Operation::close)closing=true;},
+      prefill::PipelineWorker worker(session,channel,{[&](const auto& m){agreement(m,channel.active_deadline());if(m.descriptor.operation==prefill::Operation::close)closing=true;},
         [&](auto key,auto token){return states.completion(key,token);},[&](const auto& m){states.apply(m);},[&]{return guard.sample();}});
       while(worker.serve_one()) {}
       stop_watch();

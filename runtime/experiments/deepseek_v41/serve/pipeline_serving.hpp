@@ -149,7 +149,7 @@ pipeline_wire::Digest pipeline_connection_identity(std::string_view target,std::
 class PipelineAgreement final {
  public:
   PipelineAgreement(tp2_serving::ControlLink& link, std::uint32_t rank):link_(link),rank_(rank) {}
-  void operator()(const Message&);
+  void operator()(const Message&,pipeline_wire::Deadline);
  private:
   tp2_serving::ControlLink& link_;
   std::uint32_t rank_;

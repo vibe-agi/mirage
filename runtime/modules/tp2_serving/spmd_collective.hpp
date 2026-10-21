@@ -166,6 +166,8 @@ class SpmdCollective final {
 
   ~SpmdCollective() {
     stop_watch();
+    // Destruction, like transport use and ledger reads, belongs to the owner.
+    if(std::this_thread::get_id()!=owner_thread_) std::terminate();
     peer_->close();
     if (aborted_.load()) return;
     if (side_comm_ && ncclCommDestroy(side_comm_) != ncclSuccess) std::terminate();
@@ -180,6 +182,9 @@ class SpmdCollective final {
   void abort() noexcept {
     stop_watch();
     abort_communicators();
+    // An external abort only signals cancellation/NCCL; the owner retires
+    // transport on its next abort/destruction, never concurrently with I/O.
+    if(std::this_thread::get_id()==owner_thread_) peer_->close();
   }
 
   // Fail-stop watchdog until finish(), abort() or destruction: every `period`
@@ -208,6 +213,7 @@ class SpmdCollective final {
     });
   }
 
+  // Owner-thread metadata observation; watchdog/external abort cannot retire peer.
   [[nodiscard]] std::size_t registered_bytes() const noexcept {
     if constexpr(requires { peer_->registered_bytes(); }) return peer_->registered_bytes();
     else return 0;
@@ -321,11 +327,13 @@ class SpmdCollective final {
   [[nodiscard]] bool usable() const noexcept { return comm_ != nullptr && !aborted_.load(); }
 
   // First caller only (watchdog thread, a failing rank thread, a hook owner).
+  // This path must not touch peer storage: the owner may be observing its
+  // allocation ledger or using a transport that prohibits concurrent close.
   void abort_communicators() noexcept {
+    cancelled_.store(true,std::memory_order_release);
     if (aborted_.exchange(true)) return;
     if (side_comm_) static_cast<void>(ncclCommAbort(side_comm_));
     if (comm_) static_cast<void>(ncclCommAbort(comm_));
-    peer_->close();
   }
 
   void stop_watch() noexcept {
@@ -356,6 +364,7 @@ class SpmdCollective final {
     return {};
   }
 
+  const std::thread::id owner_thread_{std::this_thread::get_id()};
   EndpointConfig config_;
   std::uint32_t rank_{};
   std::uint32_t world_{2};

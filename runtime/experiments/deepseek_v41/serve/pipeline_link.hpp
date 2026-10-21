@@ -3,8 +3,19 @@
 #include "../../../modules/tp2_serving/memory_guard.hpp"
 #include "../../../modules/tp2_serving/resident_joint_protocol.hpp"
 #include "pipeline_protocol.hpp"
+#include <stop_token>
 
 namespace mirage::experiments::deepseek_v41::serve {
+// The native watcher's decision is shared with its deterministic shutdown
+// interleaving fixture; the probe observes liveness but never retires peers.
+template<class Probe>
+bool pipeline_peer_failed(std::stop_token stop,const std::atomic_bool& closing,Probe&& probe) {
+  if(stop.stop_requested() || closing.load(std::memory_order_acquire)) return false;
+  const bool closed=probe();
+  // CLOSE publishes closing before responding. A probe that overlaps that
+  // exchange must observe shutdown again before committing irreversible failure.
+  return closed && !stop.stop_requested() && !closing.load(std::memory_order_acquire);
+}
 class PipelinePeer {
  public:
   virtual ~PipelinePeer() = default;
@@ -92,6 +103,10 @@ class PipelineWorkerChannel final {
   PipelineWorkerChannel(const PipelineWorkerChannel&) = delete;
   PipelineWorkerChannel& operator=(const PipelineWorkerChannel&) = delete;
   Message receive(bool idle = false);
+  pipeline_wire::Deadline active_deadline() const {
+    if(!pending_ || failed_ || closed_) throw std::logic_error("pipeline has no active request deadline");
+    return deadline_;
+  }
   void respond(Message);
   void abort() noexcept;
   std::size_t registered_bytes() const noexcept {

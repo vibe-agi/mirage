@@ -325,6 +325,9 @@ void worker_case(int fault) {
       } else {
         count_allocations = true;
         auto message = channel.receive(true);
+        const auto active_deadline=channel.active_deadline();
+        check(active_deadline<=std::chrono::steady_clock::now()+cfg.operation_timeout &&
+              channel.active_deadline()==active_deadline);
         check(message.descriptor.operation == Operation::health);
         check(worker_command_descriptor(message).size() == 128);
         message.reply = true;
@@ -332,6 +335,7 @@ void worker_case(int fault) {
         channel.respond(message);
         count_allocations = false;
         check(allocations == 0);
+        rejects([&]{static_cast<void>(channel.active_deadline());});
       }
     } catch (...) {
       failure = std::current_exception();

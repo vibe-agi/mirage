@@ -146,18 +146,49 @@ struct FakeStage final:PipelineStageExecution {
 struct AgreementLink final:mirage::tp2_serving::ControlLink {
   using Command=mirage::tp2_serving::Command;
   std::mutex mutex;std::condition_variable cv;std::optional<Command> request,response;bool aborted{};
-  void send(std::uint32_t op,std::uint32_t flags,std::uint64_t position,std::span<const std::int64_t> words)override {
+  void send_until(std::uint32_t op,std::uint32_t flags,std::uint64_t position,std::span<const std::int64_t> words,pipeline_wire::Deadline deadline)override {
+    check(std::chrono::steady_clock::now()<deadline);
     {std::lock_guard lock(mutex);request=Command{op,flags,position,{words.begin(),words.end()}};}cv.notify_all();
   }
-  Command receive()override {std::unique_lock lock(mutex);check(cv.wait_for(lock,std::chrono::seconds(2),[&]{return request.has_value()||aborted;}));
+  Command receive_until(pipeline_wire::Deadline deadline)override {std::unique_lock lock(mutex);check(cv.wait_until(lock,deadline,[&]{return request.has_value()||aborted;}));
     check(!aborted);auto value=std::move(*request);request.reset();return value;}
-  void reply(std::uint32_t op,std::uint32_t flags,std::uint64_t position,std::span<const std::int64_t> words)override {
+  void reply_until(std::uint32_t op,std::uint32_t flags,std::uint64_t position,std::span<const std::int64_t> words,pipeline_wire::Deadline deadline)override {
+    check(std::chrono::steady_clock::now()<deadline);
     {std::lock_guard lock(mutex);response=Command{op,flags,position,{words.begin(),words.end()}};}cv.notify_all();
   }
-  Command receive_reply()override {std::unique_lock lock(mutex);check(cv.wait_for(lock,std::chrono::seconds(2),[&]{return response.has_value()||aborted;}));
+  Command receive_reply_until(pipeline_wire::Deadline deadline)override {std::unique_lock lock(mutex);check(cv.wait_until(lock,deadline,[&]{return response.has_value()||aborted;}));
     check(!aborted);auto value=std::move(*response);response.reset();return value;}
+  void send(std::uint32_t,std::uint32_t,std::uint64_t,std::span<const std::int64_t>)override {throw std::runtime_error("unbounded agreement send");}
+  Command receive()override {throw std::runtime_error("unbounded agreement receive");}
+  void reply(std::uint32_t,std::uint32_t,std::uint64_t,std::span<const std::int64_t>)override {throw std::runtime_error("unbounded agreement reply");}
+  Command receive_reply()override {throw std::runtime_error("unbounded agreement reply receive");}
   void abort()noexcept override {{std::lock_guard lock(mutex);aborted=true;}cv.notify_all();}
 };
+void graceful_watch_interleaving() {
+  int fd[2];check(::socketpair(AF_UNIX,SOCK_STREAM,0,fd)==0);
+  SocketPipelinePeer producer(fd[0]),consumer(fd[1]);
+  std::vector<std::byte> tx(pipeline_body_capacity),rx(pipeline_body_capacity);
+  PipelineConnection config;config.authentication_key.fill(std::byte{1});config.target.fill(std::byte{2});
+  config.connection_nonce.fill(std::byte{3});config.contract.fill(std::byte{4});
+  std::atomic_bool closing{},cancelled{},failed{};
+  PipelineLink link(producer,tx,config,cancelled);PipelineWorkerChannel channel(consumer,rx,config,cancelled);
+  std::promise<void> observing,retired;auto peer_retired=retired.get_future();
+  std::stop_source stop;
+  auto watcher=std::async(std::launch::async,[&]{
+    if(pipeline_peer_failed(stop.get_token(),closing,[&]{
+      observing.set_value();peer_retired.wait();char byte{};
+      return ::recv(fd[1],&byte,1,MSG_PEEK|MSG_DONTWAIT)==0;
+    })) {failed=true;cancelled=true;}
+  });
+  observing.get_future().wait();
+  auto worker=std::async(std::launch::async,[&]{
+    auto request=channel.receive(true);check(request.descriptor.operation==Operation::close);
+    // Production publishes closing after CLOSE agreement and before its reply.
+    closing.store(true,std::memory_order_release);request.reply=true;channel.respond(request);
+  });
+  link.shutdown();worker.get();producer.close();retired.set_value();watcher.get();
+  check(!failed && !cancelled);::close(fd[0]);::close(fd[1]);
+}
 void launch_cases() {
   const std::string release(64,'a'),nonce(64,'b'),target(64,'c');
   std::vector<std::string_view> args{"activation.json","--serve-session","--pipeline-target","pipeline.json","--global-rank","2",
@@ -178,9 +209,10 @@ void launch_cases() {
 }
 void agreement_cases() {
   AgreementLink transport;PipelineAgreement d(transport,0),c(transport,1);
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
   Message left;left.descriptor.key={1,1,0,0,0};left.descriptor.contract.fill(std::byte{1});
   // A queries D before asking B to query C: this must complete unilaterally.
-  left.descriptor.operation=Operation::health;d(left);check(!transport.request && !transport.response);
+  left.descriptor.operation=Operation::health;d(left,deadline);check(!transport.request && !transport.response);
   for(const auto op:{Operation::select,Operation::decode,Operation::draw,Operation::prefill_begin,
       Operation::boundary,Operation::prefill_end,Operation::close}) {
     left.descriptor.operation=op;
@@ -188,16 +220,16 @@ void agreement_cases() {
     left.descriptor.rows=tensor?1:0;
     left.descriptor.total_rows=(tensor || op==Operation::prefill_begin || op==Operation::prefill_end)?1:0;
     auto right=left;right.descriptor.key.tp_rank=1;
-    auto first=std::async(std::launch::async,[&]{d(left);});
+    auto first=std::async(std::launch::async,[&]{d(left,deadline);});
     check(first.wait_for(std::chrono::milliseconds(10))==std::future_status::timeout);
-    c(right);first.get();
+    c(right,deadline);first.get();
   }
   left.descriptor.operation=Operation::select;auto wrong=left;wrong.descriptor.key.tp_rank=1;wrong.descriptor.key.generation++;
-  auto first=std::async(std::launch::async,[&]{rejects([&]{d(left);});});
-  rejects([&]{c(wrong);});first.get();check(transport.aborted);
+  auto first=std::async(std::launch::async,[&]{rejects([&]{d(left,deadline);});});
+  rejects([&]{c(wrong,deadline);});first.get();check(transport.aborted);
 }
 int main()try {
-  launch_cases();agreement_cases();
+  graceful_watch_interleaving();launch_cases();agreement_cases();
   mirage::backends::deepseek_v41_ffn::ActivationInput activation;
   check(activation.use_lookahead(true));check(!activation.use_lookahead(false));
   activation.lookahead_enabled=false;check(!activation.use_lookahead(true));

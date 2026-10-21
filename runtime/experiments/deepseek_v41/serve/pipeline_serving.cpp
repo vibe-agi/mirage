@@ -140,7 +140,7 @@ pipeline_wire::Digest pipeline_connection_identity(std::string_view target,std::
     {"target_sha256",target},{"release_build_id",release},{"role",role},{"endpoints",{std::min(global,peer),std::max(global,peer)}}};
   return pipeline_wire::parse_digest(mirage::detail::sha256_hex(identity.dump()));
 }
-void PipelineAgreement::operator()(const Message& message) {
+void PipelineAgreement::operator()(const Message& message,pipeline_wire::Deadline deadline) {
   check(rank_<2 && message.descriptor.key.tp_rank==rank_,"pipeline TP agreement rank differs");
   if (message.descriptor.operation==Operation::health) return;
   const auto descriptor=worker_command_descriptor(message);
@@ -149,6 +149,7 @@ void PipelineAgreement::operator()(const Message& message) {
   std::memcpy(words.data()+1,descriptor.data(),descriptor.size());
   const auto sequence=++sequence_;
   try {
+    check(std::chrono::steady_clock::now()<deadline,"pipeline TP agreement deadline expired");
     const auto validate=[&](const tp2_serving::Command& peer,std::uint32_t opcode) {
       check(peer.opcode==opcode && peer.flags==0 && peer.position==sequence &&
         peer.values.size()==words.size() && peer.values[0]==1,"pipeline TP agreement reply differs");
@@ -157,11 +158,11 @@ void PipelineAgreement::operator()(const Message& message) {
       check(worker_commands_agree(descriptor,remote),"pipeline TP worker commands disagree");
     };
     if(rank_==0) {
-      link_.send(tp2_serving::session_pipeline_agree,0,sequence,words);
-      validate(link_.receive_reply(),tp2_serving::session_pipeline_agreed);
+      link_.send_until(tp2_serving::session_pipeline_agree,0,sequence,words,deadline);
+      validate(link_.receive_reply_until(deadline),tp2_serving::session_pipeline_agreed);
     } else {
-      validate(link_.receive(),tp2_serving::session_pipeline_agree);
-      link_.reply(tp2_serving::session_pipeline_agreed,0,sequence,words);
+      validate(link_.receive_until(deadline),tp2_serving::session_pipeline_agree);
+      link_.reply_until(tp2_serving::session_pipeline_agreed,0,sequence,words,deadline);
     }
   } catch(...) { link_.abort(); throw; }
 }

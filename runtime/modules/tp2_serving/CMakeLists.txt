@@ -40,7 +40,7 @@ set_tests_properties(mirage_tp2_lookup_memory_test PROPERTIES TIMEOUT 120)
 
 # Actual authenticated TCP health replies and fail-closed protocol faults.
 add_executable(mirage_tp2_memory_protocol_test tests/memory_protocol_test.cpp)
-target_link_libraries(mirage_tp2_memory_protocol_test PRIVATE mirage_tp2_serving)
+target_link_libraries(mirage_tp2_memory_protocol_test PRIVATE mirage_tp2_serving mirage_deepseek_v41_pipeline_serving)
 target_compile_options(mirage_tp2_memory_protocol_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
 add_test(NAME mirage_tp2_memory_protocol_test COMMAND mirage_tp2_memory_protocol_test)
 set_tests_properties(mirage_tp2_memory_protocol_test PROPERTIES TIMEOUT 30)
@@ -50,3 +50,15 @@ target_link_libraries(mirage_tp2_joint_protocol_test PRIVATE mirage_tp2_serving)
 target_compile_options(mirage_tp2_joint_protocol_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
 add_test(NAME mirage_tp2_joint_protocol_test COMMAND mirage_tp2_joint_protocol_test)
 set_tests_properties(mirage_tp2_joint_protocol_test PROPERTIES TIMEOUT 30)
+
+# Exercise the actual native collective lifecycle with an instrumented peer
+# and CPU NCCL C interface. Uses real TP2 deadline helpers; Linux owns the
+# socket-close implementation, so no POLLRDHUP compatibility shim is needed.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(mirage_tp2_spmd_lifecycle_test tests/spmd_lifecycle_test.cpp)
+  target_include_directories(mirage_tp2_spmd_lifecycle_test BEFORE PRIVATE tests/fake_nccl)
+  target_link_libraries(mirage_tp2_spmd_lifecycle_test PRIVATE mirage_tp2_serving)
+  target_compile_options(mirage_tp2_spmd_lifecycle_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME mirage_tp2_spmd_lifecycle_test COMMAND mirage_tp2_spmd_lifecycle_test)
+  set_tests_properties(mirage_tp2_spmd_lifecycle_test PROPERTIES TIMEOUT 10)
+endif()

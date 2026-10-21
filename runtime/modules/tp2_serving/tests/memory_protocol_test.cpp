@@ -1,5 +1,6 @@
 // Real authenticated TCP frames: only the peer's policy/model are substituted.
 #include "session_replica.hpp"
+#include "pipeline_serving.hpp"
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -369,6 +370,48 @@ void tcp_joint_reply(std::uint32_t opcode, std::size_t n, const std::string& fau
   assert(rejected == !fault.empty() && Clock::now()-start < 5s);
 }
 
+// Real SessionLink framing under the already-running pipeline operation's
+// absolute deadline. A delayed cleanup makes a regression bounded for the test
+// without substituting an adapter timeout for production agreement behavior.
+void pipeline_agreement_deadline(std::uint32_t rank,bool partial) {
+  namespace pipeline=mirage::experiments::deepseek_v41::serve;
+  TcpPair pair;const auto endpoint=config(pair.listener.port);
+  const int local=rank==0?pair.client:pair.server,remote=rank==0?pair.server:pair.client;
+  auto link=tp2::SessionLinkTestAccess::attach(endpoint,rank,local);
+  pipeline::PipelineAgreement agree(*link,rank);
+  pipeline::Message message;message.descriptor.operation=pipeline::Operation::select;
+  message.descriptor.key={1,1,0,0,rank};message.mutation.operation=pipeline::Operation::select;
+  if(partial) {const char byte='x';assert(::send(remote,&byte,1,0)==1);}
+  const auto deadline=Clock::now()+150ms;
+  std::this_thread::sleep_for(100ms); // Receiving the pipeline frame consumed this part.
+  std::mutex mutex;std::condition_variable changed;bool done=false,cleanup=false;
+  std::thread fallback([&]{std::unique_lock lock(mutex);if(!changed.wait_for(lock,1s,[&]{return done;})) {
+    cleanup=true;link->abort();
+  }});
+  const auto start=Clock::now();bool rejected=false;
+  try {agree(message,deadline);} catch(const std::exception&) {rejected=true;}
+  const auto elapsed=Clock::now()-start;
+  {std::lock_guard lock(mutex);done=true;}changed.notify_all();fallback.join();
+  assert(rejected && !cleanup && elapsed>=30ms && elapsed<300ms);
+  assert(tp2::peer_closed(remote)); // Agreement failure poisons the real socket.
+}
+void pipeline_agreement_success_and_legacy_idle() {
+  namespace pipeline=mirage::experiments::deepseek_v41::serve;
+  TcpPair pair;const auto endpoint=config(pair.listener.port);
+  auto head=tp2::SessionLinkTestAccess::attach(endpoint,0,pair.client);
+  auto tail=tp2::SessionLinkTestAccess::attach(endpoint,1,pair.server);
+  // The legacy idle command reader keeps its existing semantics.
+  std::thread idle([&]{const auto command=tail->receive();assert(command.opcode==tp2::session_select);});
+  std::this_thread::sleep_for(200ms);head->send(tp2::session_select,0,0,{});idle.join();
+  pipeline::PipelineAgreement a(*head,0),b(*tail,1);
+  pipeline::Message left;left.descriptor.operation=pipeline::Operation::select;left.descriptor.key={1,1,0,0,0};
+  left.mutation.operation=pipeline::Operation::select;
+  auto right=left;right.descriptor.key.tp_rank=1;
+  const auto deadline=Clock::now()+1s;std::exception_ptr error;
+  std::thread worker([&]{try{b(right,deadline);}catch(...){error=std::current_exception();}});
+  a(left,deadline);worker.join();if(error)std::rethrow_exception(error);
+}
+
 void production_endpoint_rejection() {
   std::atomic_bool cancelled{false};
   bool rejected = false;
@@ -402,6 +445,8 @@ void loopback_abort() {
 } // namespace
 
 int main() {
+  for(std::uint32_t rank:{0U,1U}) for(bool partial:{false,true}) pipeline_agreement_deadline(rank,partial);
+  pipeline_agreement_success_and_legacy_idle();
   ::alarm(25); // A protocol regression must fail in finite time, including deadlocks.
   production_endpoint_rejection();
   tcp_joint_reply(tp2::session_bank_hello_reply,8); // exact maximum: 37 words
