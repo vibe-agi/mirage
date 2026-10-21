@@ -18,6 +18,8 @@
 // model-independent algorithm and transport; targets implement SlotModel.
 
 #include "joint_decode.hpp"
+#include <nlohmann/json_fwd.hpp>
+#include <variant>
 
 #include <atomic>
 #include <array>
@@ -298,7 +300,7 @@ struct SessionBackendInfo final {
   bool fatal_model_errors{false};
   // Optional immutable target identity.  Native target backends populate this
   // for the readiness contract; legacy backends leave it empty.
-  struct Provenance final {
+  struct PairProvenance final {
     std::uint32_t schema_version{};
     std::string kind, model_id, source_revision, kernel_id, target_sm, code_arch;
     std::string overlay_sha256, quantization_id, build_id, layout_sha256, served_model;
@@ -308,8 +310,31 @@ struct SessionBackendInfo final {
     std::optional<std::string> architecture_profile{}, composition_sha256{}, source_layout_sha256{};
     void validate_release_identity() const;
   };
+  struct PipelineRankProvenance final {
+    std::uint32_t global_rank{}, stage{}, tp_rank{}, layer_begin{}, layer_end{};
+    std::string node, composition_sha256, package_sha256, activation_sha256, profile_sha256, subset_sha256;
+  };
+  struct PipelinePerformancePolicy final {
+    std::uint32_t joint_decode{}, quantum{}, duty_percent{};
+    bool speculation{}, lookahead{}, prefill_overlap{}, paired_gathered_quant{};
+    std::string prefill_mode;
+  };
+  struct PipelineProvenance final {
+    std::uint32_t schema_version{};
+    std::string kind, architecture_profile, execution_profile, model_id, source_revision, served_model;
+    std::string composition_sha256, source_lock_sha256, source_layout_sha256, overlay_manifest_sha256,
+        kernel_layout_sha256, target_sha256, release_build_id, topology_sha256, performance_sha256, transport_sha256;
+    PipelinePerformancePolicy performance_policy;
+    std::array<PipelineRankProvenance,4> ranks;
+  };
+  using Provenance = std::variant<PairProvenance,PipelineProvenance>;
   std::optional<Provenance> provenance{};
 };
+
+// One typed serializer for both readiness protocols. The pipeline reader is a
+// strict projection reader; admission of the actual retained target stays native.
+nlohmann::json provenance_json(const SessionBackendInfo::Provenance&);
+SessionBackendInfo::PipelineProvenance pipeline_provenance_from_json(const nlohmann::json&);
 
 // Serve protocol v2 on `input`/`output`. Requests run strictly in order on
 // the calling thread (which must own the model's device context). A reader

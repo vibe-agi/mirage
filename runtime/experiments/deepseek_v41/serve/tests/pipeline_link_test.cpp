@@ -70,6 +70,7 @@ PipelineConnection config() {
 const PipelineKey key{1, 7, 128, 2, 0};
 class Fake final : public PipelinePeer {
  public:
+  pipeline_wire::IoStatus wait_receive(const std::atomic_bool& cancelled) noexcept override { return cancelled ? pipeline_wire::IoStatus::cancelled : pipeline_wire::IoStatus::success; }
   int fault{};
   bool closed{};
   std::size_t sends{};
@@ -309,6 +310,7 @@ void worker_case(int fault) {
   check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
   check(w::prepare_socket(fds[0]));
   auto cfg = config();
+  cfg.operation_timeout=std::chrono::milliseconds(50);
   std::atomic_bool cancelled = false;
   std::vector<std::byte> client(pipeline_body_capacity),
       server(pipeline_body_capacity);
@@ -322,7 +324,7 @@ void worker_case(int fault) {
         rejects([&] { channel.receive(); });
       } else {
         count_allocations = true;
-        auto message = channel.receive();
+        auto message = channel.receive(true);
         check(message.descriptor.operation == Operation::health);
         check(worker_command_descriptor(message).size() == 128);
         message.reply = true;
@@ -335,6 +337,7 @@ void worker_case(int fault) {
       failure = std::current_exception();
     }
   });
+  if(!fault) std::this_thread::sleep_for(std::chrono::milliseconds(120));
   Message message;
   message.descriptor.operation = Operation::health;
   message.descriptor.contract = cfg.contract;
@@ -370,6 +373,19 @@ void worker_case(int fault) {
   ::close(fds[1]);
   if (failure) std::rethrow_exception(failure);
 }
+void idle_partial_frame_timeout() {
+  int fds[2];check(::socketpair(AF_UNIX,SOCK_STREAM,0,fds)==0);
+  std::atomic_bool cancelled{};std::vector<std::byte> body(pipeline_body_capacity);
+  auto cfg=config();cfg.operation_timeout=std::chrono::milliseconds(50);
+  SocketPipelinePeer peer(fds[0]);PipelineWorkerChannel channel(peer,body,cfg,cancelled);
+  std::thread partial([&]{std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const char byte='x';check(::send(fds[1],&byte,1,0)==1);});
+  const auto start=std::chrono::steady_clock::now();
+  rejects([&]{channel.receive(true);});
+  const auto elapsed=std::chrono::steady_clock::now()-start;
+  check(elapsed>=std::chrono::milliseconds(150) && elapsed<std::chrono::seconds(1));
+  partial.join();::close(fds[0]);::close(fds[1]);
+}
 void shutdown_timeout() {
   int fds[2];
   check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
@@ -390,6 +406,7 @@ int main() {
   socket_case(1);
   socket_case(2);
   for (int i = 0; i <= 5; ++i) worker_case(i);
+  idle_partial_frame_timeout();
   shutdown_timeout();
   std::cout << "pipeline link: PASS (bounded, zero frame allocations, "
                "authenticated fragmented sockets, fail-stop)\n";

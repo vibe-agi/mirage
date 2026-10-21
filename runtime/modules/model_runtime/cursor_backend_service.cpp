@@ -190,27 +190,7 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
                           {"command_bytes", command_bytes},
                           {"event_bytes", event_bytes},
                           {"event_count", event_count}};
-  if (info.provenance) {
-    const auto& p = *info.provenance;
-    p.validate_release_identity();
-    capabilities["provenance"] = Json{{"schema_version", p.schema_version}, {"kind", p.kind},
-                                       {"model_id", p.model_id}, {"source_revision", p.source_revision},
-                                       {"kernel_id", p.kernel_id}, {"target_sm", p.target_sm},
-                                       {"code_arch", p.code_arch}, {"overlay_sha256", p.overlay_sha256},
-                                       {"quantization_id", p.quantization_id},
-                                       {"package_sha256", p.package_sha256}, {"build_id", p.build_id},
-                                       {"activation_sha256", p.activation_sha256},
-                                       {"block_bytes", p.block_bytes},
-                                       {"workspace_bytes_per_token", p.workspace_bytes_per_token},
-                                       {"layout_sha256", p.layout_sha256}, {"served_model", p.served_model}};
-    if (p.release_build_id) capabilities["provenance"]["release_build_id"] = *p.release_build_id;
-    if (p.schema_version == 3) {
-      capabilities["provenance"]["architecture_profile"] = *p.architecture_profile;
-      capabilities["provenance"]["composition_sha256"] = *p.composition_sha256;
-      capabilities["provenance"]["source_layout_sha256"] = *p.source_layout_sha256;
-      if (p.overlay_sha256.empty()) capabilities["provenance"]["overlay_sha256"] = nullptr;
-    }
-  }
+  if (info.provenance) capabilities["provenance"] = provenance_json(*info.provenance);
   if (executor) {
     capabilities["joint_max_rows"] = executor->max_rows();
     capabilities["joint_inputs_per_row"] = 1;

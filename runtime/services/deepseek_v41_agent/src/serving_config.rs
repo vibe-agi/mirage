@@ -133,6 +133,13 @@ impl CursorModeConfig {
     /// Enforce explicit mode and actual per-slot production capacity. Readiness
     /// does not demonstrate a filled million-token history or performance.
     pub fn validate_backend(&self, backend: &dyn SessionBackend) -> Result<(), String> {
+        if let Some(crate::engine::TargetProvenance::Pipeline(p)) = &backend.info().provenance {
+            p.validate()?;
+            let Self::Resident { resident, .. } = self else {
+                return Err("pipeline readiness requires resident cursor mode".into());
+            };
+            validate_pipeline_policy(resident, &p.performance_policy, &backend.info().slots)?;
+        }
         match self {
             Self::Serial if backend.cursor_backend().is_some() => {
                 Err("serial mode refuses a cursor backend; set MIRAGE_CURSOR_BACKEND=1".into())
@@ -163,6 +170,16 @@ impl CursorModeConfig {
             }
         }
     }
+}
+
+fn validate_pipeline_policy(resident: &ResidentConfig, policy: &crate::engine::PipelinePerformancePolicy,
+    slots: &[usize]) -> Result<(), String> {
+    if resident.quantum != policy.quantum || resident.prefill_duty_percent != policy.duty_percent ||
+        resident.prefill_scheduling != PrefillScheduling::Fixed || resident.prefill_contended_quantum.is_some() ||
+        resident.joint_rows != 0 || slots != [RESIDENT_TARGET_POSITIONS; 4] {
+        return Err("frontend settings conflict with admitted pipeline fixed16384/duty75/four1M policy".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -244,6 +261,30 @@ mod joint_tests {
                 .is_err(),
                 "accepted {value:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod pipeline_policy_tests {
+    use super::*;
+    #[test]
+    fn pipeline_provenance_policy_rejects_defaults_and_preserves_four_request_slots() {
+        let p: crate::engine::TargetProvenance = serde_json::from_value(crate::engine::pipeline_provenance_tests::fixture()).unwrap();
+        let crate::engine::TargetProvenance::Pipeline(p) = p else { panic!("pipeline"); };
+        for (quantum, duty, scheduling, accepted) in [(None,None,"fixed",false),
+            (Some("16384"),Some("75"),"fixed",true),(Some("32768"),Some("75"),"fixed",false),
+            (Some("16384"),Some("100"),"fixed",false),(Some("16384"),Some("75"),"adaptive",false)] {
+            let mode = CursorModeConfig::parse(|key| match key {
+                "MIRAGE_CURSOR_BACKEND" => Some("1".into()),
+                "MIRAGE_CURSOR_QUANTUM" => quantum.map(str::to_string),
+                "MIRAGE_CURSOR_PREFILL_DUTY_PERCENT" => duty.map(str::to_string),
+                "MIRAGE_CURSOR_PREFILL_SCHEDULING" => Some(scheduling.into()),
+                _ => None,
+            }).unwrap();
+            let CursorModeConfig::Resident {resident,..} = mode else {panic!("resident");};
+            assert_eq!(validate_pipeline_policy(&resident,&p.performance_policy,&[RESIDENT_TARGET_POSITIONS;4]).is_ok(),accepted);
+            assert_eq!(resident.resolve_active_limit(4).unwrap(),4);
         }
     }
 }

@@ -13,6 +13,7 @@ inline constexpr std::uint32_t pipeline_frame_rows = 256,
                                pipeline_chunk_rows = 32768;
 inline constexpr std::uint64_t pipeline_history_positions = 1048576;
 inline constexpr std::size_t pipeline_body_capacity = 96 + 256 * 40976;
+inline constexpr pipeline_wire::FrameLimits pipeline_frame_limits{pipeline_body_capacity,0,pipeline_frame_rows};
 struct PipelineKey {
   std::uint64_t transaction{}, generation{}, position{};
   std::uint32_t slot{}, tp_rank{};

@@ -6,7 +6,7 @@
 #include "../../../modules/model_runtime/model_runtime.hpp"
 #include "../../../modules/tp2_serving/resident_protocol.hpp"
 
-namespace mirage::tp2_serving { struct ReplicaHooks; }
+namespace mirage::tp2_serving { struct ReplicaHooks; class ControlLink; }
 
 namespace mirage::experiments::deepseek_v41::serve {
 namespace pipeline_model = model_runtime_candidate;
@@ -136,6 +136,25 @@ tp2_serving::ReplicaHooks pipeline_hooks(PipelineBridge&);
 tp2_serving::MemoryGuard::Snapshot merge_memory(tp2_serving::MemoryGuard::Snapshot,
                                               tp2_serving::MemoryGuard::Snapshot);
 
+struct PipelineLaunch final {
+  std::filesystem::path activation, target, key_file;
+  std::uint32_t global_rank{};
+  std::string release_build_id, operator_nonce;
+};
+std::optional<PipelineLaunch> pipeline_launch(std::span<const std::string_view>);
+pipeline_wire::Digest pipeline_connection_identity(std::string_view target,std::string_view release,
+    std::string_view nonce,std::string_view role,std::uint32_t global,std::uint32_t peer);
+// Stage1 only: HEALTH is authenticated lane-local observation; mutations,
+// compute and CLOSE compare complementary TP descriptors before work.
+class PipelineAgreement final {
+ public:
+  PipelineAgreement(tp2_serving::ControlLink& link, std::uint32_t rank):link_(link),rank_(rank) {}
+  void operator()(const Message&);
+ private:
+  tp2_serving::ControlLink& link_;
+  std::uint32_t rank_;
+  std::uint64_t sequence_{};
+};
 struct PipelineConsumerHooks {
   // Required stage-local TP command agreement; invoked before any execution.
   std::function<void(const Message&)> agree;

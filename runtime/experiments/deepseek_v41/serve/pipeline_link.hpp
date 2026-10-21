@@ -16,6 +16,8 @@ class PipelinePeer {
   virtual pipeline_wire::ReceivedFrame receive(
       const pipeline_wire::Digest&, std::span<std::byte>,
       pipeline_wire::Deadline, const std::atomic_bool&) noexcept = 0;
+  // Owner-thread idle wait. No frame parsing, allocation or authentication here.
+  virtual pipeline_wire::IoStatus wait_receive(const std::atomic_bool&) noexcept = 0;
   virtual void close() noexcept = 0;
   // Actual separate transport-owned TX+RX allocations; never registration of
   // the caller body span a second time. TCP reports zero.
@@ -36,6 +38,7 @@ class SocketPipelinePeer final : public PipelinePeer {
   pipeline_wire::ReceivedFrame receive(
       const pipeline_wire::Digest&, std::span<std::byte>,
       pipeline_wire::Deadline, const std::atomic_bool&) noexcept override;
+  pipeline_wire::IoStatus wait_receive(const std::atomic_bool&) noexcept override;
   void close() noexcept override;
   std::size_t registered_bytes() const noexcept override { return 0; }
 
@@ -61,6 +64,7 @@ class RegisteredPipelinePeer final : public PipelinePeer {
       pipeline_wire::Deadline d, const std::atomic_bool& c) noexcept override {
     return peer_.receive(k, b, d, c);
   }
+  pipeline_wire::IoStatus wait_receive(const std::atomic_bool& c) noexcept override { return peer_.wait_receive(c); }
   void close() noexcept override { peer_.close(); }
   std::size_t registered_bytes() const noexcept override {
     return peer_.registered_bytes();
@@ -87,7 +91,7 @@ class PipelineWorkerChannel final {
   ~PipelineWorkerChannel();
   PipelineWorkerChannel(const PipelineWorkerChannel&) = delete;
   PipelineWorkerChannel& operator=(const PipelineWorkerChannel&) = delete;
-  Message receive();
+  Message receive(bool idle = false);
   void respond(Message);
   void abort() noexcept;
   std::size_t registered_bytes() const noexcept {

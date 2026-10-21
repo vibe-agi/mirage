@@ -388,25 +388,33 @@ async fn http_sse_late_admission_explains_missing_native_overlap() {
 }
 
 #[tokio::test]
-async fn public_events_once() {
+async fn public_events_once() { public_events_case(false).await; }
+
+#[tokio::test]
+async fn pipeline_provenance_four_slots_cache_and_tool_continuation() { public_events_case(true).await; }
+
+async fn public_events_case(pipeline: bool) {
     // Controlled text lets the existing DSML parser exercise tool flow.
     let tool = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
-    let backend = TextBackend::new(
-        65536,
-        vec![
-            ids(&format!("{tool}{}", mirage_model_server::dsv41::EOS)),
-            ids(&format!("Sunny.{}", mirage_model_server::dsv41::EOS)),
-        ],
-        Duration::ZERO,
-    );
-    let engine = resident(
-        backend.clone(),
-        4,
-        ResidentConfig {
-            quantum: 1,
-            ..ResidentConfig::default()
-        },
-    );
+    let replies = vec![ids(&format!("{tool}{}", mirage_model_server::dsv41::EOS)),
+        ids(&format!("Sunny.{}", mirage_model_server::dsv41::EOS))];
+    let backend = if pipeline { TextBackend::pipeline(replies) }
+        else { TextBackend::new(65536, replies, Duration::ZERO) };
+    let policy = if pipeline {
+        use mirage_model_server::serving_config::CursorModeConfig;
+        let mode = CursorModeConfig::parse(|key| match key {
+            "MIRAGE_CURSOR_BACKEND" => Some("1".into()),
+            "MIRAGE_CURSOR_QUANTUM" => Some("16384".into()),
+            "MIRAGE_CURSOR_PREFILL_DUTY_PERCENT" => Some("75".into()),
+            _ => None,
+        }).unwrap();
+        mode.validate_backend(backend.as_ref()).unwrap();
+        let CursorModeConfig::Resident { resident, .. } = mode else {panic!("resident");};
+        assert_eq!(mirage_model_server::engine::SessionBackend::info(backend.as_ref()).slots, vec![1_048_576;4]);
+        assert_eq!(resident.max_active,None);
+        resident
+    } else { ResidentConfig {quantum:1,..ResidentConfig::default()} };
+    let engine = resident(backend.clone(), 4, policy);
     let logs = Arc::new(Mutex::new(vec![]));
     let app = router(service(
         engine.clone(),
@@ -417,7 +425,7 @@ async fn public_events_once() {
     ));
     let mut value = message("Weather?", Some(512), true);
     value["tools"] = json!([{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]);
-    let reply = response(&app, "/v1/messages", value.clone(), &[]).await;
+    let reply = response(&app, "/v1/messages", value.clone(), &[("x-claude-code-session-id","pipeline-tool-continuation")]).await;
     assert_eq!(reply.status(), StatusCode::OK);
     let stream = body(reply).await;
     let first = events(&stream);
@@ -462,12 +470,17 @@ async fn public_events_once() {
         "yield boundaries do not duplicate usage"
     );
     value["messages"] = json!([{"role":"user","content":"Weather?"},{"role":"assistant","content":[{"type":"tool_use","id":call["id"],"name":"get_weather","input":{"city":"Paris"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":call["id"],"content":"sun"}]}]);
-    let second = body(response(&app, "/v1/messages", value, &[]).await).await;
+    let second = body(response(&app, "/v1/messages", value, &[("x-claude-code-session-id","pipeline-tool-continuation")]).await).await;
     let answer: String = events(&second)
         .iter()
         .filter_map(|e| e["delta"]["text"].as_str())
         .collect();
     assert_eq!(answer, "Sunny.");
+    if pipeline {
+        let requests = backend.requests.lock().unwrap();
+        assert_eq!(requests.len(),2);
+        assert!(requests[1].keep>0,"tool continuation must reuse the cached prefix");
+    }
     assert_eq!(second.matches("event: message_stop").count(), 1);
     assert_eq!(
         logs.lock().unwrap().len(),

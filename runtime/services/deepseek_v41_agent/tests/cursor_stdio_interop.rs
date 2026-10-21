@@ -947,6 +947,7 @@ async fn nvfp4_schema2_child_provenance() {
         let child = cpp_with_target_schema(schema).await;
         let p = child.info().provenance.clone().unwrap();
         let value = serde_json::to_value(&p).unwrap();
+        let mirage_model_server::engine::TargetProvenance::Pair(p) = p else { panic!("pair"); };
         assert_eq!(p.schema_version, schema);
         assert_eq!(p.build_id, "c".repeat(64));
         assert_eq!(value.as_object().unwrap().len(), if schema == 1 { 16 } else { 17 });

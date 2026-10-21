@@ -355,7 +355,7 @@ struct RdmaPeer::Impl {
     }
     return IoStatus::success;
   }
-  IoStatus wait(bool sending, Deadline deadline, const std::atomic_bool& cancelled) noexcept {
+  IoStatus wait(bool sending, Deadline deadline, const std::atomic_bool& cancelled, bool idle = false) noexcept {
     for (;;) {
       auto status = interrupted(deadline, cancelled);
       if (status != IoStatus::success) return status;
@@ -366,7 +366,7 @@ struct RdmaPeer::Impl {
       // when a disconnect arrives immediately after it. Authenticate it first.
       if (sending ? !tx_pending : rx_ready) return interrupted(deadline, cancelled);
       pollfd event{channel->fd, POLLIN, 0};
-      const auto pending = ::poll(&event, 1, 0);
+      const auto pending = ::poll(&event, 1, idle ? 1 : 0);
       if (pending < 0 && errno != EINTR) return IoStatus::io_failure;
       if (pending > 0) {
         // Close the CQ-poll/CM-readiness race: the final RECV may have become
@@ -457,6 +457,11 @@ RdmaPeer::~RdmaPeer() = default;
 IoStatus RdmaPeer::send(const Digest& key, const FrameHeader& header, std::span<const std::byte> payload,
                         Deadline deadline, const std::atomic_bool& cancelled) noexcept {
   return impl_->send(key, header, payload, deadline, cancelled);
+}
+IoStatus RdmaPeer::wait_receive(const std::atomic_bool& cancelled) noexcept {
+  if(impl_->closed) return IoStatus::closed;
+  const auto status=impl_->wait(false,Deadline::max(),cancelled,true);
+  return status==IoStatus::success ? status : impl_->fail(status);
 }
 ReceivedFrame RdmaPeer::receive(const Digest& key, std::span<std::byte> payload,
                                Deadline deadline, const std::atomic_bool& cancelled) noexcept {

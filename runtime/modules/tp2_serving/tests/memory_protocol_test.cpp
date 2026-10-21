@@ -327,6 +327,8 @@ void tcp_joint_reply(std::uint32_t opcode, std::size_t n, const std::string& fau
     bank.version = 2; bank.features = 8; bank.max_joint_rows = 8; bank.max_run_tokens = 1;
     for (std::size_t i = 0; i < n; ++i) bank.states.push_back({{i+1,0,100},-1});
     words = tp2::resident_protocol::hello(bank);
+  } else if (opcode == tp2::session_pipeline_agreed) {
+    words.resize(tp2::session_pipeline_agreement_words); words[0]=1;
   } else if (opcode == tp2::session_command_complete) {
     words = {1,7,tp2::session_run,2};
     for (std::size_t i=0;i<4;++i) words.insert(words.end(),{static_cast<std::int64_t>(i+1),9,1048576});
@@ -411,6 +413,9 @@ int main() {
   for (std::size_t n=2;n<=8;++n) tcp_joint_reply(tp2::session_joint_reply,n);
   for (const auto* fault : {"long","short","direction","opcode","flags","domain_count","count"})
     tcp_joint_reply(tp2::session_joint_reply,8,fault);
+  tcp_joint_reply(tp2::session_pipeline_agreed,4);
+  for (const auto* fault : {"version","long","short","direction","opcode","flags","domain_count"})
+    tcp_joint_reply(tp2::session_pipeline_agreed,4,fault);
   tcp_joint_reply(tp2::session_command_complete,4);
   for (const auto* fault : {"long","short","direction","opcode","flags","domain_count","version"})
     tcp_joint_reply(tp2::session_command_complete,4,fault);

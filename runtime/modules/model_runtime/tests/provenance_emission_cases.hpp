@@ -3,6 +3,8 @@
 // Shared schema/release fixtures for the two actual readiness serializers only.
 #include "session_backend_service.hpp"
 #include <iostream>
+#include <fstream>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
@@ -14,7 +16,7 @@ inline void check(bool ok, const char* why) {
 template <typename Emit, typename ReadProvenance>
 void provenance_emission_cases(Emit emit, ReadProvenance read_provenance) {
   SessionBackendInfo info{"cpu", 1024, {16}, true, 1};
-  SessionBackendInfo::Provenance p{};
+  SessionBackendInfo::PairProvenance p{};
   p.kind = "mirage.v41.target";
   p.model_id = "nvidia/DeepSeek-V4.1-Flash-NVFP4";
   p.source_revision = "3431dde3247c13b5957f682b1e3c6fcae2566079";
@@ -98,6 +100,31 @@ void provenance_emission_cases(Emit emit, ReadProvenance read_provenance) {
       info.provenance=bad; std::istringstream empty; std::ostringstream rejected;
       bool refused=false; try { emit(info,empty,rejected); } catch(const std::exception&) { refused=true; }
       check(refused && rejected.str().empty(), "mixed native readiness published");
+    }
+  }
+
+  {
+    auto pipeline = pipeline_provenance_from_json(nlohmann::json::parse(
+        std::ifstream(std::filesystem::path(__FILE__).parent_path() / "../../../../tests/fixtures/v41_pipeline_provenance.json")));
+    info.provenance = pipeline;
+    std::istringstream input; std::ostringstream output; emit(info,input,output);
+    const auto wire = read_provenance(output.str());
+    check(wire == provenance_json(SessionBackendInfo::Provenance{pipeline}), "pipeline round trip differs");
+    for (const auto count : {2U,3U,5U}) {
+      auto bad = wire; auto rows = bad["ranks"];
+      bad["ranks"] = nlohmann::json::array();
+      for (unsigned i=0;i<count;++i) bad["ranks"].push_back(rows[i%4]);
+      bool refused=false; try { static_cast<void>(pipeline_provenance_from_json(bad)); } catch(const std::exception&) { refused=true; }
+      check(refused,"pipeline rank count accepted");
+    }
+    for (const auto* field : {"order","duplicate","composition","profile"}) {
+      auto bad = wire;
+      if (std::string(field)=="order") std::swap(bad["ranks"][2],bad["ranks"][3]);
+      if (std::string(field)=="duplicate") bad["ranks"][3]=bad["ranks"][2];
+      if (std::string(field)=="composition") bad["ranks"][3]["composition_sha256"]=std::string(64,'0');
+      if (std::string(field)=="profile") bad["execution_profile"]="spmd-tp4";
+      bool refused=false; try { static_cast<void>(pipeline_provenance_from_json(bad)); } catch(const std::exception&) { refused=true; }
+      check(refused,"pipeline mixed identity accepted");
     }
   }
 

@@ -210,9 +210,9 @@ impl ServiceConfig {
 
     pub fn select_target(&mut self, target: &crate::engine::TargetProvenance) -> Result<(), String> {
         target.validate_target()?;
-        if target.schema_version == 3 {
-            self.served_model = target.served_model.clone();
-            self.aliases = vec![target.served_model.clone()];
+        if target.is_selected() {
+            self.served_model = target.served_model().to_string();
+            self.aliases = vec![target.served_model().to_string()];
             self.accept_any_model = false;
         }
         Ok(())
@@ -1529,7 +1529,7 @@ fn model_object(service: &V4Service, id: &str) -> Value {
         "backend_model": service.inner.engine.backend_info().model,
     });
     if let Some(provenance) = service.inner.engine.backend_info().provenance.as_ref().filter(|p|
-        p.architecture_profile.as_deref() == Some("deepseek-v41-flash-1017-mxfp4-sm121a-v1")) {
+        p.architecture_profile() == Some("deepseek-v41-flash-1017-mxfp4-sm121a-v1")) {
         object["provenance"] = json!(provenance);
     }
     object
@@ -1880,7 +1880,7 @@ mod admission_tests {
                 if card.requires_nvfp4 { config.select_nvfp4_target(&target).unwrap(); }
                 else { assert!(config.accept_any_model, "old native card has no target selected"); }
                 let id=config.served_model.clone();
-                let model=if card.requires_nvfp4 && target.schema_version==3 { target.model_id.clone() }
+                let model=if card.requires_nvfp4 && target.is_selected() { target.model_id().to_string() }
                     else { card.backend_model.into() };
                 let engine=Engine::new(Arc::new(ReadyOnly(BackendInfo { model:model.clone(),vocab_size:512,
                     slots:vec![65536],rollback:crate::engine::Rollback::Exact,prefill_chunk:1,
@@ -1898,7 +1898,7 @@ mod admission_tests {
                     assert_eq!(response.status(),StatusCode::OK);
                     let bytes=axum::body::to_bytes(response.into_body(),1<<20).await.unwrap();
                     assert_eq!(std::str::from_utf8(&bytes).unwrap(),body.to_string(),
-                        "legacy model bytes changed: {} schema{} {path}",card.frontend,target.schema_version);
+                        "legacy model bytes changed: {} schema{} {path}",card.frontend,serde_json::to_value(&target).unwrap()["schema_version"]);
                 }
             }
         }
@@ -1912,9 +1912,9 @@ mod admission_tests {
             fn info(&self) -> &BackendInfo { &self.0 }
             fn start(&self, _:BackendRequest) -> Result<BackendRun,String> { Err("CPU metadata only".into()) }
         }
-        let mut target=native(); target.overlay_sha256=Some("d".repeat(64));
+        let mut target=native(); if let crate::engine::TargetProvenance::Pair(p) = &mut target { p.overlay_sha256=Some("d".repeat(64)); }
         target.validate_target().unwrap();
-        let info=BackendInfo { model:target.model_id.clone(),vocab_size:512,slots:vec![65536],
+        let info=BackendInfo { model:target.model_id().to_string(),vocab_size:512,slots:vec![65536],
             rollback:crate::engine::Rollback::Exact,prefill_chunk:1,sampling:false,rollback_points:false,fork:false,
             provenance:Some(target.clone()) };
         let engine=Engine::new(Arc::new(ReadyOnly(info)),EngineConfig::default());
@@ -1932,7 +1932,7 @@ mod admission_tests {
             let bytes=axum::body::to_bytes(response.into_body(),1<<20).await.unwrap();
             let body:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
             let obj=if path=="/v1/models" { &body["data"][0] } else { &body };
-            assert_eq!(obj["backend_model"],target.model_id);
+            assert_eq!(obj["backend_model"],target.model_id());
             assert_eq!(obj["provenance"],serde_json::to_value(&target).unwrap());
             assert_eq!(obj[if path=="/healthz" {"model"} else {"id"}],"deepseek-v4.1-flash");
         }

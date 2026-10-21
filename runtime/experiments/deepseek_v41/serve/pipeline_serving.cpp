@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
+#include "../../../src/sha256.hpp"
 #include "../../../modules/tp2_serving/session_replica.hpp"
 
 namespace mirage::experiments::deepseek_v41::serve {
@@ -106,6 +108,63 @@ tp2_serving::ReplicaHooks pipeline_hooks(PipelineBridge& bridge) {
   };
   return hooks;
 }
+std::optional<PipelineLaunch> pipeline_launch(std::span<const std::string_view> input) {
+  std::vector<std::string_view> args(input.begin(),input.end());
+  PipelineLaunch result;bool target=false,rank=false,release=false,auth=false;
+  for(std::size_t i=0;i<args.size();) {
+    const auto key=args[i];
+    if(key=="--pipeline-target" || key=="--global-rank" || key=="--pipeline-release-build-id" || key=="--pipeline-auth") {
+      const std::size_t count=key=="--pipeline-auth"?3:2;check(i+count<=args.size(),"pipeline option needs values");
+      const auto value=args[i+1];
+      if(key=="--pipeline-target") {check(!target && !value.empty(),"pipeline target differs");target=true;result.target=std::string(value);}
+      else if(key=="--global-rank") {check(!rank && value.size()==1 && value[0]>='0' && value[0]<='3',"pipeline global rank must be 0..3");rank=true;result.global_rank=value[0]-'0';}
+      else if(key=="--pipeline-release-build-id") {check(!release,"duplicate pipeline release");release=true;result.release_build_id=value;}
+      else {check(!auth && !value.empty(),"pipeline auth key file differs");auth=true;result.key_file=std::string(value);result.operator_nonce=args[i+2];}
+      args.erase(args.begin()+static_cast<std::ptrdiff_t>(i),args.begin()+static_cast<std::ptrdiff_t>(i+count));
+    } else ++i;
+  }
+  if(!target && !rank && !release && !auth) return std::nullopt;
+  check(target && rank && release && auth && args.size()==2 && !args[0].empty() && args[1]=="--serve-session",
+    "pipeline requires ACTIVATION --serve-session --pipeline-target PATH --global-rank 0..3 --pipeline-release-build-id SHA256 --pipeline-auth KEY_FILE NONCE_HEX");
+  static_cast<void>(pipeline_wire::parse_digest(result.release_build_id));
+  static_cast<void>(pipeline_wire::parse_digest(result.operator_nonce));
+  result.activation=std::string(args[0]);return result;
+}
+pipeline_wire::Digest pipeline_connection_identity(std::string_view target,std::string_view release,
+    std::string_view nonce,std::string_view role,std::uint32_t global,std::uint32_t peer) {
+  static_cast<void>(pipeline_wire::parse_digest(target));static_cast<void>(pipeline_wire::parse_digest(release));
+  static_cast<void>(pipeline_wire::parse_digest(nonce));
+  check(global<4 && peer<4 && ((role=="pipeline" && peer==(global^2U)) ||
+      ((role=="tp" || role=="tp-control") && peer==(global^1U))),"pipeline connection endpoints/role differ");
+  const nlohmann::json identity={{"domain","mirage.v41.pipeline-connection.v1"},{"nonce",nonce},
+    {"target_sha256",target},{"release_build_id",release},{"role",role},{"endpoints",{std::min(global,peer),std::max(global,peer)}}};
+  return pipeline_wire::parse_digest(mirage::detail::sha256_hex(identity.dump()));
+}
+void PipelineAgreement::operator()(const Message& message) {
+  check(rank_<2 && message.descriptor.key.tp_rank==rank_,"pipeline TP agreement rank differs");
+  if (message.descriptor.operation==Operation::health) return;
+  const auto descriptor=worker_command_descriptor(message);
+  std::array<std::int64_t,tp2_serving::session_pipeline_agreement_words> words{};
+  words[0]=1;
+  std::memcpy(words.data()+1,descriptor.data(),descriptor.size());
+  const auto sequence=++sequence_;
+  try {
+    const auto validate=[&](const tp2_serving::Command& peer,std::uint32_t opcode) {
+      check(peer.opcode==opcode && peer.flags==0 && peer.position==sequence &&
+        peer.values.size()==words.size() && peer.values[0]==1,"pipeline TP agreement reply differs");
+      WorkerCommandDescriptor remote;
+      std::memcpy(remote.data(),peer.values.data()+1,remote.size());
+      check(worker_commands_agree(descriptor,remote),"pipeline TP worker commands disagree");
+    };
+    if(rank_==0) {
+      link_.send(tp2_serving::session_pipeline_agree,0,sequence,words);
+      validate(link_.receive_reply(),tp2_serving::session_pipeline_agreed);
+    } else {
+      validate(link_.receive(),tp2_serving::session_pipeline_agree);
+      link_.reply(tp2_serving::session_pipeline_agreed,0,sequence,words);
+    }
+  } catch(...) { link_.abort(); throw; }
+}
 PipelineWorker::PipelineWorker(PipelineStageExecution& stage,PipelineWorkerChannel& channel,PipelineConsumerHooks hooks)
  :stage_(stage),channel_(channel),hooks_(std::move(hooks)) {
   validate_stage_spec(stage.spec());check(stage.spec().stage==1 && hooks_.agree && hooks_.completion && hooks_.mutate && hooks_.health,"consumer execution inputs missing");seed();
@@ -121,7 +180,7 @@ PipelineCompletion PipelineWorker::complete(PipelineKey k,std::int64_t token,std
 bool PipelineWorker::serve_one() {
   try {
     check(!failed_,"pipeline worker failed");
-    auto m=channel_.receive();hooks_.agree(m);
+    auto m=channel_.receive(true);hooks_.agree(m);
     const auto key=m.descriptor.key;auto response=reply(m);
     const auto op=m.descriptor.operation;
     if(op==Operation::prefill_begin) {

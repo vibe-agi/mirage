@@ -45,6 +45,7 @@ st::Config config() {
 st::DeviceOps ops() { return {[](auto n){return std::calloc(1,n);},[](auto p){std::free(p);},
   [](auto a,auto b,auto n){std::memcpy(a,b,n);},[](auto p,auto n){std::memset(p,0,n);},[] {}}; }
 struct Remote final : PipelinePeer {
+  pipeline_wire::IoStatus wait_receive(const std::atomic_bool& cancelled) noexcept override { return cancelled ? pipeline_wire::IoStatus::cancelled : pipeline_wire::IoStatus::success; }
   PipelineStates* states{};
   Message request;
   pipeline_wire::FrameHeader header;

@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
         info.model_id = p.model_id;
         info.vocab_size = 129280;
       }
-      info.provenance = s::SessionBackendInfo::Provenance{
+      info.provenance = s::SessionBackendInfo::PairProvenance{
           p.schema_version, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id,
           p.target_sm, p.code_arch, p.overlay_sha256, p.quantization_id, p.build_id,
           p.layout_sha256, p.served_model, p.package_sha256, p.activation_sha256,

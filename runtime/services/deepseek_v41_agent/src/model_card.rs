@@ -174,11 +174,11 @@ fn dsv41_budget(effort: Effort) -> dsv41::Effort {
 impl ModelCard {
     /// Admit only the registered encoder/tokenizer/backend for this profile.
     pub fn validate_target(&self, target: &TargetProvenance) -> Result<(), String> {
-        if target.schema_version < 3 {
+        if !target.is_selected() {
             return if self.requires_nvfp4 { Ok(()) } else { Err("legacy target requires NVFP4 card".into()) };
         }
         target.validate_target()?;
-        let registered = match target.architecture_profile.as_deref() {
+        let registered = match target.architecture_profile() {
             Some("deepseek-v41-flash-nvfp4-sm121a-v1") => &DEEPSEEK_V41_NVFP4,
             Some("deepseek-v41-flash-1017-mxfp4-sm121a-v1") => &DEEPSEEK_V41_FLASH,
             _ => return Err("target profile has no compatible model card".into()),
@@ -193,8 +193,8 @@ impl ModelCard {
 
     pub fn validate_backend(&self, info: &BackendInfo, expected: Option<&TargetProvenance>) -> Result<(), String> {
         if let Some(target) = expected { self.validate_target(target)?; }
-        let backend_model = expected.filter(|p| p.schema_version == 3)
-            .map_or(self.backend_model, |p| p.model_id.as_str());
+        let backend_model = expected.filter(|p| p.is_selected())
+            .map_or(self.backend_model, |p| p.model_id());
         if info.model != backend_model || info.vocab_size != self.vocab_size {
             return Err(format!("backend identity differs for {}", self.frontend));
         }
@@ -349,7 +349,7 @@ mod tests {
     fn native_target_card_requires_exact_ready_provenance_and_registered_profile() {
         use crate::engine::{native_target_tests::native, Rollback};
         let expected=native();
-        let mut ready=BackendInfo { model:expected.model_id.clone(),vocab_size:DEEPSEEK_V41_FLASH.vocab_size,
+        let mut ready=BackendInfo { model:expected.model_id().to_string(),vocab_size:DEEPSEEK_V41_FLASH.vocab_size,
             slots:vec![1024],rollback:Rollback::Exact,prefill_chunk:1,sampling:false,rollback_points:false,fork:false,
             provenance:Some(expected.clone()) };
         assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,Some(&expected)).is_ok());
@@ -360,7 +360,7 @@ mod tests {
         assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,Some(&expected)).is_err());
         ready.provenance=Some(expected.clone());
         for field in ["overlay", "revision", "composition", "release"] {
-            let actual=ready.provenance.as_mut().unwrap();
+            let TargetProvenance::Pair(actual)=ready.provenance.as_mut().unwrap() else { panic!("pair"); };
             match field {
                 "overlay" => actual.overlay_sha256=Some("d".repeat(64)),
                 "revision" => actual.source_revision="dba1be0a40aa45a94ad051997016db3960a90277".into(),
@@ -375,7 +375,7 @@ mod tests {
         ready.provenance=None;
         assert!(DEEPSEEK_V41_FLASH.validate_backend(&ready,None).is_ok(),"old no-target behavior");
         let mut wrong_card=ModelCard { tokenizer_sha256:"wrong",..DEEPSEEK_V41_FLASH };
-        ready.model=expected.model_id.clone(); ready.provenance=Some(expected.clone());
+        ready.model=expected.model_id().to_string(); ready.provenance=Some(expected.clone());
         assert!(wrong_card.validate_backend(&ready,Some(&expected)).is_err());
         wrong_card.tokenizer_sha256=DEEPSEEK_V41_FLASH.tokenizer_sha256; wrong_card.encoder=Encoder::Dsv4;
         assert!(wrong_card.validate_backend(&ready,Some(&expected)).is_err());
@@ -422,11 +422,11 @@ mod tests {
     #[test]
     fn composition_card_matches_base_identity_and_full_ready() {
         let expected: TargetProvenance = serde_json::from_value(crate::engine::nvfp4_test_support::schema3()).unwrap();
-        let mut ready = BackendInfo { model: expected.model_id.clone(), vocab_size: DEEPSEEK_V41_NVFP4.vocab_size,
+        let mut ready = BackendInfo { model: expected.model_id().to_string(), vocab_size: DEEPSEEK_V41_NVFP4.vocab_size,
             slots: vec![1_048_576], rollback: crate::engine::Rollback::Exact, prefill_chunk: 1,
             sampling: false, rollback_points: false, fork: false, provenance: Some(expected.clone()) };
         assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_ok());
-        ready.provenance.as_mut().unwrap().composition_sha256 = Some("f".repeat(64));
+        if let Some(TargetProvenance::Pair(p)) = ready.provenance.as_mut() { p.composition_sha256 = Some("f".repeat(64)); }
         assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_err());
         ready.provenance = Some(expected.clone()); ready.model = DEEPSEEK_V41_NVFP4.backend_model.into();
         assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_err());
@@ -438,7 +438,7 @@ mod tests {
         assert_eq!(DEEPSEEK_V41_NVFP4.served_model, "deepseek-v4.1-flash");
         assert_eq!(DEEPSEEK_V41_NVFP4.context_window, 1_048_576);
         assert!(by_frontend("deepseek-v4.1-nvfp4").is_some());
-        let expected = TargetProvenance {
+        let expected = TargetProvenance::Pair(crate::engine::PairTargetProvenance {
             release_build_id: None,
             schema_version: 1, kind: "mirage.v41.target".into(),
             model_id: DEEPSEEK_V41_NVFP4.backend_model.into(),
@@ -447,7 +447,7 @@ mod tests {
             kernel_id: "deepseek_v41.nvfp4_routed_expert.v1".into(), target_sm: "sm_121".into(), code_arch: "sm_121a".into(),
             quantization_id: "nvfp4-e2m1-e4m3-group16-w4a4-v1".into(),
             package_sha256: ["rank0".into(), "rank1".into()], build_id: "build".into(), activation_sha256: ["a0".into(), "a1".into()], block_bytes: 19_910_656, workspace_bytes_per_token: 11_149_568, layout_sha256: "layout".into(), served_model: "deepseek-v4.1-flash".into(),
-        };
+        });
         let missing = BackendInfo {
             model: DEEPSEEK_V41_NVFP4.backend_model.into(), vocab_size: DEEPSEEK_V41_NVFP4.vocab_size,
             slots: vec![1_048_576], rollback: Rollback::Exact, prefill_chunk: 1,
@@ -458,11 +458,10 @@ mod tests {
         ready.provenance = Some(expected.clone());
         assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&expected)).is_ok());
         let mut release = expected.clone();
-        release.schema_version = 2;
-        release.release_build_id = Some("a".repeat(64));
+        if let TargetProvenance::Pair(p) = &mut release { p.schema_version = 2; p.release_build_id = Some("a".repeat(64)); }
         ready.provenance = Some(release.clone());
         assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&release)).is_ok());
-        ready.provenance.as_mut().unwrap().release_build_id = Some("b".repeat(64));
+        if let Some(TargetProvenance::Pair(p)) = ready.provenance.as_mut() { p.release_build_id = Some("b".repeat(64)); }
         assert!(DEEPSEEK_V41_NVFP4.validate_backend(&ready, Some(&release)).is_err());
     }
 }

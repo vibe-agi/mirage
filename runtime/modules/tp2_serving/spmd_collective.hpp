@@ -208,6 +208,14 @@ class SpmdCollective final {
     });
   }
 
+  [[nodiscard]] std::size_t registered_bytes() const noexcept {
+    if constexpr(requires { peer_->registered_bytes(); }) return peer_->registered_bytes();
+    else return 0;
+  }
+  [[nodiscard]] const char* device_name() const noexcept {
+    if constexpr(requires { peer_->device_name(); }) return peer_->device_name();
+    else return "";
+  }
   [[nodiscard]] bool side() const noexcept { return side_comm_ != nullptr && !aborted_.load(); }
   [[nodiscard]] std::uint32_t rank() const noexcept { return rank_; }
   [[nodiscard]] std::uint32_t world() const noexcept { return world_; }

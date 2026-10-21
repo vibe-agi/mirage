@@ -65,6 +65,10 @@
 #include "memory_guard.hpp"
 #include "prefill_bindings.hpp"
 #include "pipeline_session.hpp"
+#include "pipeline_states.hpp"
+#ifdef MIRAGE_V41_PIPELINE_RDMA
+#include "rdma_peer.hpp"
+#endif
 #include "prefill_backend_selection.hpp"
 #include "speculation_policy.hpp"
 #include "resident_session.hpp"
@@ -2113,7 +2117,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     if (rank.target_manifest) {
       const auto& p = *rank.target_manifest;
       ready_model = p.model_id;
-      provenance = service::SessionBackendInfo::Provenance{
+      provenance = service::SessionBackendInfo::PairProvenance{
           p.schema_version, "mirage.v41.target", p.model_id, p.source_revision, p.kernel_id, p.target_sm,
           p.code_arch, p.overlay_sha256, p.quantization_id, p.build_id, p.layout_sha256,
           p.served_model, p.package_sha256, p.activation_sha256, p.block_bytes,
@@ -2176,6 +2180,10 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
 // ---- arguments ----------------------------------------------------------------
 struct Arguments final {
   fs::path activation;
+  std::optional<fs::path> pipeline_target;
+  std::optional<std::uint32_t> global_rank;
+  std::string pipeline_release, pipeline_nonce;
+  fs::path pipeline_key;
   bool serve{};
   bool prefill_gate{};
   bool joint_gate{};
@@ -2200,6 +2208,11 @@ Arguments parse(int argc, char** argv) {
   // Every view spans a whole argv string, so data() is NUL-terminated.
   std::vector<std::string_view> args(argv + 1, argv + argc);
   Arguments result;
+  if(const auto pipeline=prefill::pipeline_launch(args)) {
+    result.activation=pipeline->activation;result.pipeline_target=pipeline->target;result.global_rank=pipeline->global_rank;
+    result.pipeline_release=pipeline->release_build_id;result.pipeline_nonce=pipeline->operator_nonce;
+    result.pipeline_key=pipeline->key_file;result.serve=true;return result;
+  }
   for (std::size_t index = 0; index < args.size();) {
     if (args[index] == "--cluster") {
       require(index + 6 < args.size() && !result.cluster, "--cluster needs 6 values");
@@ -2397,6 +2410,172 @@ int run_cluster(const Arguments& args) {
   return (args.prefill_gate || args.joint_gate) && proof != 0 ? 1 : 0;
 }
 
+// Pipeline connections bind public operator freshness, retained target, actual
+// release handoff, role and ordered physical endpoints. No secret enters logs.
+wire::Digest pipeline_connection_id(const Arguments& args,const prefill::PipelineTarget& target,
+    std::string_view role,std::uint32_t a,std::uint32_t b) {
+  return prefill::pipeline_connection_identity(target.sha256,args.pipeline_release,args.pipeline_nonce,role,a,b);
+}
+service::SessionBackendInfo::PipelineProvenance pipeline_provenance(
+    const prefill::PipelineTarget& target,const std::string& release) {
+  const auto& t=target.document;
+  nlohmann::json p;
+  for(const auto* key:{"schema_version","kind","architecture_profile","execution_profile","model_id","source_revision",
+      "served_model","composition_sha256","source_lock_sha256","source_layout_sha256","overlay_manifest_sha256",
+      "kernel_layout_sha256","target_sha256","topology_sha256","performance_sha256","transport_sha256","performance_policy"}) p[key]=t.at(key);
+  p["release_build_id"]=release;p["ranks"]=nlohmann::json::array();
+  constexpr std::array<const char*,4> nodes{"A","B","D","C"};
+  for(std::size_t i=0;i<4;++i) {
+    const auto& rank=t.at("ranks").at(i);auto row=rank.at("stage_spec");
+    row["global_rank"]=i;row["node"]=nodes[i];row["composition_sha256"]=t.at("composition_sha256");
+    for(const auto* name:{"package","activation","profile","subset"}) row[std::string(name)+"_sha256"]=rank.at(name).at("sha256");
+    p["ranks"].push_back(std::move(row));
+  }
+  return service::pipeline_provenance_from_json(p);
+}
+void pipeline_environment(const Arguments& args,const prefill::PipelineTarget& target) {
+  require(configured_world()==2,"pipeline requires TP world2");
+  const auto equal=[](const char* key,const std::string& value) {
+    if(const auto* actual=std::getenv(key)) require(actual==value,std::string(key)+" contradicts pipeline target");
+  };
+  equal("MIRAGE_V41_TP_RANK",std::to_string(*args.global_rank%2));
+  equal("MIRAGE_SESSION_RESIDENT_STATES","4");equal("MIRAGE_V41_RESIDENT_STATES","4");
+  equal("MIRAGE_V41_CURSOR_STDIO","1");equal("MIRAGE_V4_SAMPLER_EAGER","1");
+  equal("MIRAGE_V41_LOOKAHEAD","0");equal("MIRAGE_V41_CED","1");equal("MIRAGE_V41_PREFILL_LOOKAHEAD","0");
+  equal("MIRAGE_V41_PREFILL_OVERLAP",target.document.at("performance_policy").at("prefill_overlap").get<bool>()?"1":"0");
+  equal("MIRAGE_V41_JOINT_ROWS","0");equal("MIRAGE_CURSOR_JOINT_ROWS","0");
+  require(!prefill::speculation_from_environment().enabled,"pipeline speculation is not admitted");
+  if(const auto* legacy=std::getenv("MIRAGE_TARGET_MANIFEST")) require(!*legacy,"pipeline refuses legacy MIRAGE_TARGET_MANIFEST");
+  require(setenv("MIRAGE_V4_SAMPLER_EAGER","1",1)==0,"cannot select eager pipeline sampler");
+  const auto& tp=target.document.at("transport_policy").at(*args.global_rank).at("transport_links").at("tp");
+  const auto setting=[&](const char* key,const std::string& value){equal(key,value);require(setenv(key,value.c_str(),1)==0,"cannot set pipeline NCCL policy");};
+  setting("NCCL_PROTO","Simple");setting("NCCL_RUNTIME_CONNECT","0");setting("NCCL_MAX_NCHANNELS","16");
+  if(tp.at("transport")=="rdma") {
+    setting("NCCL_IB_DISABLE","0");setting("NCCL_IB_HCA","="+tp.at("hca").get<std::string>());
+    setting("NCCL_IB_GID_INDEX",std::to_string(tp.at("gid_index").get<unsigned>()));
+  } else setting("NCCL_IB_DISABLE","1");
+}
+template<class Peer>
+int run_pipeline_transport(const Arguments& args,const prefill::PipelineTarget& target,
+    const prefill::AdmittedPipelineRank& admitted,const service::SessionBackendInfo::PipelineProvenance& provenance) {
+  const auto global=*args.global_rank,rank=global%2,stage_id=global/2;
+  const auto& transport=target.document.at("transport_policy").at(global);
+  const auto endpoint=[&](const char* role,std::uint32_t peer) {
+    const auto& row=transport.at("transport_links").at(role);
+    return tp2::EndpointConfig{{row.at("local_address").get<std::string>(),row.at("peer_address").get<std::string>(),row.at("port").get<std::uint16_t>()},
+      wire::private_key(args.pipeline_key),wire::parse_digest(target.sha256),pipeline_connection_id(args,target,role,global,peer)};
+  };
+  auto tp_endpoint=endpoint("tp",global^1U);auto pipe_endpoint=endpoint("pipeline",global^2U);
+  auto context=std::make_shared<Context>();
+  tp2::FailStop fail_stop("V4.1 pipeline rank "+std::to_string(global),std::cerr);
+  using Collective=tp2::SpmdCollective<Peer>;
+  Collective collective(tp_endpoint,rank,false,tp2::spmd_bootstrap_limits,tp2::ConnectRetry::until_deadline,2);
+  collective.watch([&](const std::string& why){fail_stop.fail(why);});
+  auto control_endpoint=tp_endpoint;
+  control_endpoint.connection=pipeline_connection_id(args,target,"tp-control",global,global^1U);
+  tp2::SessionLink control(control_endpoint,rank);
+  std::atomic_bool cancelled{};
+  std::unique_ptr<wire::PeerConnection> socket;
+#ifdef MIRAGE_V41_PIPELINE_RDMA
+  std::unique_ptr<wire::RdmaPeer> rdma;
+#endif
+  std::unique_ptr<prefill::PipelinePeer> peer;
+  std::jthread peer_watch;
+  std::atomic_bool closing{};
+  const auto stop_watch=[&]{if(peer_watch.joinable()){peer_watch.request_stop();peer_watch.join();}};
+  const auto fail=[&](const std::string& why) {fail_stop.fail(why);cancelled=true;control.abort();stop_watch();collective.abort();};
+  try {
+    const auto& declared=transport.at("transport_links").at("pipeline");
+    if(declared.at("transport")=="tcp") {
+      socket=tp2::detail::connect_peer<wire::PeerConnection>(stage_id==1,pipe_endpoint,tp2::activation_deadline(),cancelled,
+        prefill::pipeline_frame_limits,tp2::ConnectRetry::until_deadline);
+      peer=std::make_unique<prefill::SocketPipelinePeer>(*socket);
+    } else {
+#ifdef MIRAGE_V41_PIPELINE_RDMA
+      rdma=tp2::detail::connect_peer<wire::RdmaPeer>(stage_id==1,pipe_endpoint,tp2::activation_deadline(),cancelled,
+        prefill::pipeline_frame_limits,tp2::ConnectRetry::until_deadline);
+      require(declared.at("hca")==rdma->device_name(),"pipeline RDMA actual device differs");
+      peer=std::make_unique<prefill::RegisteredPipelinePeer<wire::RdmaPeer>>(*rdma);
+#else
+      throw std::runtime_error("pipeline RDMA transport requires MIRAGE_BUILD_RDMA_PEER");
+#endif
+    }
+    require(collective.registered_bytes()+peer->registered_bytes()==transport.at("transport_allocations").at("registered_bytes").get<std::uint64_t>(),
+      "pipeline actual transport registered allocation differs");
+    if constexpr(requires { collective.device_name(); }) {
+      if(transport.at("transport_links").at("tp").at("transport")=="rdma")
+        require(transport.at("transport_links").at("tp").at("hca")==collective.device_name(),"pipeline TP actual RDMA device differs");
+    }
+    peer_watch=std::jthread([&](std::stop_token stop){
+      while(!stop.stop_requested()) {
+        if(!closing.load() && (control.peer_closed() || (socket && tp2::peer_closed(socket->fd())))) {
+          fail_stop.fail("pipeline peer closed while native rank was idle/executing");
+          cancelled=true;control.abort();return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    });
+    const prefill::CollectiveHooks hooks{&collective,&Collective::reduce_bf16,&Collective::reduce_fp32,&Collective::gather_fp32,
+      nullptr,[&]{fail("pipeline native execution failed");},0,2};
+    auto resources=prefill::activate_pipeline_rank(admitted,hooks);
+    prefill::PipelineStageSession session(resources);
+    prefill::PipelineBoundaryBuffer body(resources);
+    const prefill::PipelineConnection connection{pipe_endpoint.key,pipe_endpoint.deployment,pipe_endpoint.connection,
+      wire::parse_digest(target.document.at("topology_sha256").get<std::string>()),rank};
+    const auto limits=tp2::MemoryGuard::limits_from_environment();
+    require(limits.refuse>=(8ULL<<30) && limits.cancel>=(6ULL<<30) && limits.abort>=(4ULL<<30),"pipeline memory floor reduced");
+    tp2::MemoryGuard guard(limits,"V4.1 pipeline rank "+std::to_string(global),std::cerr);
+    std::uint64_t proof{};
+    if(stage_id==1) {
+      prefill::PipelineWorkerChannel channel(*peer,body.body(),connection,cancelled);
+      prefill::PipelineStates states(session.states(),[&](std::size_t slot){return session.snapshot(slot);},[&]{session.abort();},rank);
+      prefill::PipelineAgreement agreement(control,rank);
+      prefill::PipelineWorker worker(session,channel,{[&](const auto& m){agreement(m);if(m.descriptor.operation==prefill::Operation::close)closing=true;},
+        [&](auto key,auto token){return states.completion(key,token);},[&](const auto& m){states.apply(m);},[&]{return guard.sample();}});
+      while(worker.serve_one()) {}
+      stop_watch();
+    } else {
+      prefill::PipelineLink link(*peer,body.body(),connection,cancelled);
+      prefill::PipelineStates states(session.states(),[&](std::size_t slot){return session.snapshot(slot);},[&]{session.abort();},rank,&link);
+      prefill::PipelineBridge bridge(session,link,body.body(),states.producer_hooks());
+      auto replica_hooks=prefill::pipeline_hooks(bridge);
+      replica_hooks.memory_snapshot=[&]{return prefill::merge_memory(guard.sample(),bridge.remote_health());};
+      const auto native_abort=replica_hooks.command_abort;
+      replica_hooks.command_abort=[&]{native_abort();fail("pipeline replica failed");};
+      tp2::SessionReplica<prefill::PipelineStates> replica(states,rank==0?&control:nullptr,std::move(replica_hooks));
+      // Both producer lanes issue the same real inventory mutation before the
+      // stage0 hello. Consumers agree first, then return actual bank digests.
+      states.select(states.active());
+      if(rank==1) proof=replica.follow(control,&guard);
+      else {
+        replica.negotiate();
+        const auto local=replica.local_memory(),remote=replica.peer_memory();
+        require(local && remote && !local->refuse && !remote->refuse,"pipeline four-rank memory admission refused");
+        proof=tp2::serve_leader(replica,provenance.model_id,vocab,{},std::cin,std::cout,std::cerr,&guard,{},{},{},
+          tp2::SessionStdioMode::cursor_v3,service::SessionBackendInfo::Provenance{provenance});
+        replica.close();
+      }
+      closing=true;stop_watch();
+      link.shutdown();
+    }
+    collective.finish(proof);
+    return 0;
+  } catch(...) {fail(describe(std::current_exception()));throw;}
+}
+int run_pipeline(const Arguments& args) {
+  const auto target=prefill::read_pipeline_target(*args.pipeline_target);
+  const auto provenance=pipeline_provenance(target,args.pipeline_release);
+  pipeline_environment(args,target);
+  const auto admitted=prefill::admit_pipeline_rank(target,*args.global_rank,args.activation);
+  const auto& transport=target.document.at("transport_policy").at(*args.global_rank).at("transport_links");
+  if(transport.at("tp").at("transport")=="tcp") return run_pipeline_transport<wire::PeerConnection>(args,target,admitted,provenance);
+#ifdef MIRAGE_V41_PIPELINE_RDMA
+  return run_pipeline_transport<wire::RdmaPeer>(args,target,admitted,provenance);
+#else
+  throw std::runtime_error("pipeline RDMA transport requires MIRAGE_BUILD_RDMA_PEER");
+#endif
+}
+
 int run_loopback(const Arguments& args) {
   // Both ranks share one CUDA context here: a sampler graph capture on one rank
   // thread must not meet the other's context-wide synchronization, so the
@@ -2501,7 +2680,7 @@ PipelineRankResources activate_pipeline_rank(const AdmittedPipelineRank& admitte
 #ifndef MIRAGE_V41_PIPELINE_LIBRARY
 int main(int argc, char** argv) try {
   const auto args = parse(argc, argv);
-  return args.cluster ? run_cluster(args) : run_loopback(args);
+  return args.pipeline_target ? run_pipeline(args) : args.cluster ? run_cluster(args) : run_loopback(args);
 } catch (const std::exception& error) {
   std::cerr << "V4.1 TP2 serve failed: " << error.what() << '\n';
   return 1;

@@ -93,12 +93,14 @@ fn read_target_manifest(path: &str) -> Result<TargetProvenance, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read target manifest: {e}"))?;
     let value = parse_unique_json(&bytes)?;
     let object = value.as_object().ok_or("target manifest must be an object")?;
-    let exact = match object.get("schema_version").and_then(Value::as_u64) {
+    let exact = if object.get("kind").and_then(Value::as_str) == Some("mirage.v41.pipeline-target") {
+        object.len() == 19
+    } else { match object.get("schema_version").and_then(Value::as_u64) {
         Some(1) => object.len() == 16 && !object.contains_key("release_build_id"),
         Some(2) => object.len() == 17 && object.contains_key("release_build_id"),
         Some(3) => object.len() == 20,
         _ => false,
-    };
+    }};
     if !exact { return Err("target manifest field set differs".into()); }
     let p: TargetProvenance = serde_json::from_value(value).map_err(|e| format!("invalid target manifest: {e}"))?;
     p.validate_target()?;
@@ -167,12 +169,12 @@ async fn serve(
         },
     };
     let mut config = v4_service::ServiceConfig::from_env(card)?;
-    if let Some(target) = expected.as_ref().filter(|p| p.schema_version == 3) {
-        if std::env::var("MIRAGE_SERVED_MODEL").is_ok_and(|s| !s.is_empty() && s != target.served_model) {
+    if let Some(target) = expected.as_ref().filter(|p| p.is_selected()) {
+        if std::env::var("MIRAGE_SERVED_MODEL").is_ok_and(|s| !s.is_empty() && s != target.served_model()) {
             return Err("MIRAGE_SERVED_MODEL differs from admitted target".into());
         }
         config.select_target(target)?;
-        if std::env::var("MIRAGE_MODEL_ALIASES").is_ok_and(|s| s.split(',').map(str::trim).any(|a| !a.is_empty() && a != target.served_model)) {
+        if std::env::var("MIRAGE_MODEL_ALIASES").is_ok_and(|s| s.split(',').map(str::trim).any(|a| !a.is_empty() && a != target.served_model())) {
             return Err("MIRAGE_MODEL_ALIASES differs from admitted target".into());
         }
     }
@@ -548,6 +550,17 @@ mod target_manifest_tests {
         std::fs::remove_file(path).unwrap(); result
     }
     #[test]
+    fn pipeline_provenance_expected_projection_reader_is_strict() {
+        let text=include_str!("../../../../tests/fixtures/v41_pipeline_provenance.json");
+        let path=std::env::temp_dir().join(format!("mirage-pipeline-projection-{}.json",std::process::id()));
+        for (index,value) in [text.to_string(),format!("{{\"kind\":\"mirage.v41.pipeline-target\",{}",&text.trim()[1..]),
+            text.replace("\"quantum\": 16384","\"quantum\": 32768"),text.replace("\"release_build_id\"", "\"unknown_release\"")].iter().enumerate() {
+            std::fs::write(&path,value).unwrap();
+            assert_eq!(read_target_manifest(path.to_str().unwrap()).is_ok(),index==0);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn target_manifest_schema_native_target_neutral_reader_is_strict() {
         let text=include_str!("../../../../tests/fixtures/v41_native_target_schema3.json");
         // The old reader remains format-specific.
@@ -571,8 +584,9 @@ mod target_manifest_tests {
     fn target_manifest_schema_valid_compatibility() {
         for schema in [1, 2, 3] {
             let value = fixture(schema); let p = read(&value.to_string()).unwrap();
-            assert_eq!(p.schema_version, schema);
-            assert_eq!(p.build_id, "c".repeat(64));
+            let TargetProvenance::Pair(pair) = &p else { panic!("pair"); };
+            assert_eq!(pair.schema_version, schema);
+            assert_eq!(pair.build_id, "c".repeat(64));
             assert_eq!(serde_json::to_value(p).unwrap(), value);
         }
     }

@@ -105,8 +105,8 @@ pub struct BackendInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "TargetProvenanceWire")]
-pub struct TargetProvenance {
+#[serde(try_from = "PairTargetProvenanceWire")]
+pub struct PairTargetProvenance {
     pub schema_version: u32,
     pub kind: String,
     pub model_id: String,
@@ -137,7 +137,7 @@ pub struct TargetProvenance {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TargetProvenanceWire {
+struct PairTargetProvenanceWire {
     pub schema_version: u32,
     pub kind: String,
     pub model_id: String,
@@ -174,9 +174,9 @@ fn deserialize_release_build_id<'de, D: serde::Deserializer<'de>>(d: D) -> Resul
     String::deserialize(d).map(Some)
 }
 
-impl TryFrom<TargetProvenanceWire> for TargetProvenance {
+impl TryFrom<PairTargetProvenanceWire> for PairTargetProvenance {
     type Error = String;
-    fn try_from(w: TargetProvenanceWire) -> Result<Self, Self::Error> {
+    fn try_from(w: PairTargetProvenanceWire) -> Result<Self, Self::Error> {
         match (w.schema_version, w.release_build_id.as_deref()) {
             (1, None) => {},
             (2 | 3, Some(id)) if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {},
@@ -213,7 +213,7 @@ impl TryFrom<TargetProvenanceWire> for TargetProvenance {
     }
 }
 
-impl TargetProvenance {
+impl PairTargetProvenance {
     /// Closed target compatibility shared with native readiness admission.
     pub fn validate_target(&self) -> Result<(), String> {
         if self.architecture_profile.as_deref() != Some("deepseek-v41-flash-1017-mxfp4-sm121a-v1") {
@@ -274,6 +274,126 @@ impl TargetProvenance {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, try_from = "TargetProvenanceWire")]
+pub enum TargetProvenance {
+    Pair(PairTargetProvenance),
+    Pipeline(PipelineTargetProvenance),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TargetProvenanceWire {
+    Pair(PairTargetProvenance),
+    Pipeline(PipelineTargetProvenance),
+}
+impl TryFrom<TargetProvenanceWire> for TargetProvenance {
+    type Error = String;
+    fn try_from(value: TargetProvenanceWire) -> Result<Self, String> {
+        match value {
+            TargetProvenanceWire::Pair(p) => Ok(Self::Pair(p)),
+            TargetProvenanceWire::Pipeline(p) => { p.validate()?; Ok(Self::Pipeline(p)) }
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineRankProvenance {
+    pub global_rank: u32,
+    pub node: String,
+    pub stage: u32,
+    pub tp_rank: u32,
+    pub layer_begin: u32,
+    pub layer_end: u32,
+    pub composition_sha256: String,
+    pub package_sha256: String,
+    pub activation_sha256: String,
+    pub profile_sha256: String,
+    pub subset_sha256: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelinePerformancePolicy {
+    pub joint_decode: u32,
+    pub speculation: bool,
+    pub lookahead: bool,
+    pub prefill_overlap: bool,
+    pub prefill_mode: String,
+    pub quantum: usize,
+    pub duty_percent: usize,
+    pub paired_gathered_quant: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineTargetProvenance {
+    pub schema_version: u32,
+    pub kind: String,
+    pub architecture_profile: String,
+    pub execution_profile: String,
+    pub model_id: String,
+    pub source_revision: String,
+    pub served_model: String,
+    pub composition_sha256: String,
+    pub source_lock_sha256: String,
+    pub source_layout_sha256: String,
+    pub overlay_manifest_sha256: String,
+    pub kernel_layout_sha256: String,
+    pub target_sha256: String,
+    pub release_build_id: String,
+    pub topology_sha256: String,
+    pub performance_sha256: String,
+    pub transport_sha256: String,
+    pub performance_policy: PipelinePerformancePolicy,
+    pub ranks: [PipelineRankProvenance; 4],
+}
+impl PipelineTargetProvenance {
+    pub fn validate(&self) -> Result<(), String> {
+        let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let policy = &self.performance_policy;
+        if self.schema_version != 1 || self.kind != "mirage.v41.pipeline-target" ||
+            self.architecture_profile != "deepseek-v41-flash-1017-mxfp4-sm121a-v1" ||
+            self.execution_profile != "deepseek-v41-flash-1017-tp2pp2-v1" ||
+            self.model_id != "deepseek-ai/DeepSeek-V4.1-Flash-1017" ||
+            self.source_revision != "1bae0e1088993b9b82de08f59de5be5a34e42170" ||
+            self.kernel_layout_sha256 != "adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad" ||
+            self.served_model.is_empty() || self.served_model.len() > 256 ||
+            !self.served_model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)) ||
+            self.served_model.split('/').any(|p| matches!(p, "" | "." | "..")) ||
+            [&self.composition_sha256, &self.source_lock_sha256, &self.source_layout_sha256,
+             &self.overlay_manifest_sha256, &self.target_sha256, &self.release_build_id,
+             &self.topology_sha256, &self.performance_sha256, &self.transport_sha256].iter().any(|s| !hex(s)) ||
+            policy.joint_decode != 0 || policy.speculation || policy.lookahead || policy.paired_gathered_quant ||
+            policy.prefill_mode != "fixed" || policy.quantum != 16384 || policy.duty_percent != 75 {
+            return Err("pipeline provenance identity/performance policy differs".into());
+        }
+        for (index, rank) in self.ranks.iter().enumerate() {
+            if rank.global_rank as usize != index || rank.node != ["A", "B", "D", "C"][index] ||
+                rank.stage as usize != index / 2 || rank.tp_rank as usize != index % 2 ||
+                rank.layer_begin as usize != index / 2 * 20 || rank.layer_end as usize != (index / 2 + 1) * 20 ||
+                rank.composition_sha256 != self.composition_sha256 ||
+                [&rank.package_sha256, &rank.activation_sha256, &rank.profile_sha256, &rank.subset_sha256]
+                    .iter().any(|s| !hex(s)) || self.ranks[..index].iter().any(|prior|
+                    prior.package_sha256 == rank.package_sha256 || prior.activation_sha256 == rank.activation_sha256 ||
+                    prior.profile_sha256 == rank.profile_sha256 || prior.subset_sha256 == rank.subset_sha256) {
+                return Err("pipeline provenance ordered rank/composition differs".into());
+            }
+        }
+        Ok(())
+    }
+}
+impl TargetProvenance {
+    pub fn validate_target(&self) -> Result<(), String> { match self {
+        Self::Pair(p) => p.validate_target(), Self::Pipeline(p) => p.validate(),
+    }}
+    pub fn validate_nvfp4(&self) -> Result<(), String> { match self {
+        Self::Pair(p) => p.validate_nvfp4(), Self::Pipeline(_) => Err("pipeline target is native MXFP4".into()),
+    }}
+    pub fn is_selected(&self) -> bool { match self { Self::Pair(p) => p.schema_version == 3, Self::Pipeline(_) => true } }
+    pub fn model_id(&self) -> &str { match self { Self::Pair(p) => &p.model_id, Self::Pipeline(p) => &p.model_id } }
+    pub fn served_model(&self) -> &str { match self { Self::Pair(p) => &p.served_model, Self::Pipeline(p) => &p.served_model } }
+    pub fn architecture_profile(&self) -> Option<&str> { match self { Self::Pair(p) => p.architecture_profile.as_deref(), Self::Pipeline(p) => Some(&p.architecture_profile) } }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2080,7 +2200,7 @@ pub(crate) mod native_target_tests {
         use serde_json::json;
         let expected=native();
         let mut frame=json!({"schema_version":3,"event":"backend_ready","capabilities":{
-            "model":expected.model_id,"vocab_size":129280,"slots":[{"max_positions":64},{"max_positions":64}],
+            "model":expected.model_id(),"vocab_size":129280,"slots":[{"max_positions":64},{"max_positions":64}],
             "rollback":"exact","prefill_chunk":4,"sampling":true,"rollback_points":true,"fork":true,
             "cursor_protocol":1,"max_active":2,"max_advance_tokens":32768,"command_bytes":16777216,
             "event_bytes":65536,"event_count":8,"provenance":expected}});
@@ -2126,5 +2246,35 @@ pub(crate) mod native_target_tests {
         let mut extra=original; extra["extra"]=json!(true);
         assert!(serde_json::from_value::<super::TargetProvenance>(extra).is_err());
         assert!(serde_json::from_str::<super::TargetProvenance>(&format!("{{\"overlay_sha256\":null,{}", &NATIVE_SCHEMA3.trim()[1..])).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod pipeline_provenance_tests {
+    pub fn fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../../tests/fixtures/v41_pipeline_provenance.json")).unwrap()
+    }
+    #[test]
+    fn pipeline_provenance_round_trip_and_strict_four_rank_identity() {
+        let value = fixture();
+        let p: super::TargetProvenance = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(p).unwrap(), value);
+        for count in [2, 3, 5] {
+            let mut bad = fixture();
+            let rows = bad["ranks"].as_array_mut().unwrap();
+            rows.resize(count, rows[0].clone());
+            assert!(serde_json::from_value::<super::TargetProvenance>(bad).is_err());
+        }
+        for field in ["order", "duplicate", "composition", "profile", "policy"] {
+            let mut bad = fixture();
+            match field {
+                "order" => bad["ranks"].as_array_mut().unwrap().swap(2, 3),
+                "duplicate" => bad["ranks"][3] = bad["ranks"][2].clone(),
+                "composition" => bad["ranks"][3]["composition_sha256"] = "0".repeat(64).into(),
+                "profile" => bad["execution_profile"] = "spmd-tp4".into(),
+                _ => bad["performance_policy"]["quantum"] = 32768.into(),
+            }
+            assert!(serde_json::from_value::<super::TargetProvenance>(bad).is_err(), "{field}");
+        }
     }
 }

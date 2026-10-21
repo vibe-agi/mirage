@@ -111,6 +111,8 @@ Command SessionLink::receive() {
                                     buffer.begin() + static_cast<std::ptrdiff_t>(count))};
 }
 
+bool SessionLink::peer_closed() const noexcept { return tp2_serving::peer_closed(fd_); }
+
 void SessionLink::abort() noexcept {
   cancelled_.store(true, std::memory_order_release);
   if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
@@ -146,7 +148,9 @@ Command SessionLink::receive_reply() {
       buffer[2] >= 2 && buffer[2] <= 8 && count == 4 + 4 * static_cast<std::size_t>(buffer[2]);
   const bool command_complete = frame.header.owner == session_command_complete &&
       count == session_command_complete_words && buffer[0] == 1;
-  require(health || hello || ready || completion || command_complete, "TP2 session reply opcode or shape differs");
+  const bool pipeline_agreed = frame.header.owner == session_pipeline_agreed &&
+      count == session_pipeline_agreement_words && buffer[0] == 1;
+  require(health || hello || ready || completion || command_complete || pipeline_agreed, "TP2 session reply opcode or shape differs");
   auto expected = header(reply_sequence_++, frame.header.owner, 0, frame.header.position, count);
   expected.domain |= session_reply_domain;
   require(frame.header == expected, "TP2 session reply identity differs");

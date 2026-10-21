@@ -4,12 +4,14 @@
 
 #include <algorithm>
 #include <limits>
+#include <poll.h>
+#include <cerrno>
 #include <stdexcept>
 
 namespace mirage::experiments::deepseek_v41::serve {
 namespace w = pipeline_wire;
 namespace {
-constexpr w::FrameLimits limits{pipeline_body_capacity, 0, pipeline_frame_rows};
+constexpr auto limits=pipeline_frame_limits;
 bool nonzero(const w::Digest& d) {
   return std::any_of(d.begin(), d.end(),
                      [](auto b) { return b != std::byte{}; });
@@ -62,10 +64,21 @@ void PipelineWorkerChannel::require(bool v) {
     throw std::runtime_error("pipeline worker channel failed");
   }
 }
-Message PipelineWorkerChannel::receive() {
+w::IoStatus SocketPipelinePeer::wait_receive(const std::atomic_bool& cancelled) noexcept {
+  while(!cancelled.load(std::memory_order_acquire)) {
+    pollfd descriptor{fd_,POLLIN,0};
+    const auto result=::poll(&descriptor,1,100);
+    if(result<0) {if(errno==EINTR) continue;return w::IoStatus::io_failure;}
+    // Readable + HUP may still contain the final authenticated frame.
+    if(result>0) return descriptor.revents&POLLIN ? w::IoStatus::success : w::IoStatus::closed;
+  }
+  return w::IoStatus::cancelled;
+}
+Message PipelineWorkerChannel::receive(bool idle) {
   try {
     require(!failed_ && !closed_ && !pending_ && !cancelled_.load() &&
             sequence_ != std::numeric_limits<std::uint64_t>::max());
+    if(idle) require(peer_.wait_receive(cancelled_)==w::IoStatus::success);
     deadline_ = std::chrono::steady_clock::now() + config_.operation_timeout;
     const auto frame =
         peer_.receive(config_.authentication_key, body_, deadline_, cancelled_);

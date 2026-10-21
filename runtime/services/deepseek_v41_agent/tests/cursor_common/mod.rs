@@ -152,6 +152,17 @@ impl TextBackend {
             requests: Mutex::new(vec![]),
         })
     }
+    pub fn pipeline(replies: Vec<Vec<u32>>) -> Arc<Self> {
+        let mut backend = Self::new(1_048_576, replies, Duration::ZERO);
+        let b = Arc::get_mut(&mut backend).unwrap();
+        b.capabilities.info.slots = vec![1_048_576; 4];
+        b.capabilities.max_active = 4;
+        b.capabilities.info.provenance = Some(serde_json::from_str(include_str!("../../../../../tests/fixtures/v41_pipeline_provenance.json")).unwrap());
+        b.capabilities.info.model = "deepseek-ai/DeepSeek-V4.1-Flash-1017".into();
+        b.capabilities.info.vocab_size = 129280;
+        b.state.get_mut().unwrap().histories = vec![vec![]; 4];
+        backend
+    }
     fn batch(&self, command: CursorCommand) -> CursorBatch {
         let id = command.request_id().to_string();
         self.commands.lock().unwrap().push(format!(

@@ -30,6 +30,9 @@ class RdmaPeer final {
   // Failure makes all output untrusted; no successful frame/header is published.
   [[nodiscard]] ReceivedFrame receive(const Digest&, std::span<std::byte>,
       Deadline, const std::atomic_bool&) noexcept;
+  // Owner-thread quiet idle wait; receive() still authenticates under its
+  // finite operation deadline. Uses the same posted RX/MR and no extra buffer.
+  [[nodiscard]] IoStatus wait_receive(const std::atomic_bool&) noexcept;
   // Synchronous NIC retirement BEFORE deregistration/free; idempotent. Fatal
   // cleanup failure must not free a buffer still accessible to hardware.
   void close() noexcept;

@@ -1,4 +1,5 @@
 #include "pipeline_serving.hpp"
+#include "../../../../modules/tp2_serving/tp2_link.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
 #include <sys/socket.h>
 #include <unistd.h>
@@ -7,6 +8,7 @@
 #include <future>
 #include <iostream>
 #include <mutex>
+#include <source_location>
 
 namespace mirage::experiments::deepseek_v41::serve { class PipelineStageSession; }
 template<class T> concept CompleteType = requires { sizeof(T); };
@@ -14,7 +16,7 @@ static_assert(!CompleteType<mirage::experiments::deepseek_v41::serve::PipelineSt
               "CPU pipeline controller must not expose the concrete CUDA stage");
 using namespace mirage::experiments::deepseek_v41::serve;
 namespace mr=mirage::model_runtime_candidate;
-void check(bool ok){if(!ok)throw std::runtime_error("pipeline execution assertion");}
+void check(bool ok,std::source_location at=std::source_location::current()){if(!ok)throw std::runtime_error("pipeline execution assertion line "+std::to_string(at.line()));}
 template<class F>void rejects(F f){bool caught=false;try{f();}catch(const std::exception&){caught=true;}check(caught);}
 struct HostPlatform final:mr::ExecutionPlatform {
   mr::MemoryRegion allocate(mr::MemoryKind kind,std::size_t bytes,std::size_t alignment) override {
@@ -139,7 +141,63 @@ struct FakeStage final:PipelineStageExecution {
   std::size_t active()const override{return 0;}
   void abort()noexcept override{failed=true;}
 };
+// Bounded paired transport fixture uses the actual agreement helper on both
+// lanes. Neither lane may begin native work until complementary control agrees.
+struct AgreementLink final:mirage::tp2_serving::ControlLink {
+  using Command=mirage::tp2_serving::Command;
+  std::mutex mutex;std::condition_variable cv;std::optional<Command> request,response;bool aborted{};
+  void send(std::uint32_t op,std::uint32_t flags,std::uint64_t position,std::span<const std::int64_t> words)override {
+    {std::lock_guard lock(mutex);request=Command{op,flags,position,{words.begin(),words.end()}};}cv.notify_all();
+  }
+  Command receive()override {std::unique_lock lock(mutex);check(cv.wait_for(lock,std::chrono::seconds(2),[&]{return request.has_value()||aborted;}));
+    check(!aborted);auto value=std::move(*request);request.reset();return value;}
+  void reply(std::uint32_t op,std::uint32_t flags,std::uint64_t position,std::span<const std::int64_t> words)override {
+    {std::lock_guard lock(mutex);response=Command{op,flags,position,{words.begin(),words.end()}};}cv.notify_all();
+  }
+  Command receive_reply()override {std::unique_lock lock(mutex);check(cv.wait_for(lock,std::chrono::seconds(2),[&]{return response.has_value()||aborted;}));
+    check(!aborted);auto value=std::move(*response);response.reset();return value;}
+  void abort()noexcept override {{std::lock_guard lock(mutex);aborted=true;}cv.notify_all();}
+};
+void launch_cases() {
+  const std::string release(64,'a'),nonce(64,'b'),target(64,'c');
+  std::vector<std::string_view> args{"activation.json","--serve-session","--pipeline-target","pipeline.json","--global-rank","2",
+    "--pipeline-release-build-id",release,"--pipeline-auth","private.key",nonce};
+  const auto launch=pipeline_launch(args);check(launch && launch->global_rank==2 && launch->key_file=="private.key");
+  for(const auto bad:{"4","-1","02"}) {auto invalid=args;invalid[5]=bad;rejects([&]{pipeline_launch(invalid);});}
+  auto invalid=args;invalid.push_back("--cluster");rejects([&]{pipeline_launch(invalid);});
+  invalid=args;invalid.pop_back();rejects([&]{pipeline_launch(invalid);});
+  invalid=args;invalid[7]="missing-release";rejects([&]{pipeline_launch(invalid);});
+  check(!pipeline_launch(std::array<std::string_view,2>{"activation.json","--serve-session"}));
+  const auto ad=pipeline_connection_identity(target,release,nonce,"pipeline",0,2);
+  check(ad==pipeline_connection_identity(target,release,nonce,"pipeline",2,0));
+  check(ad!=pipeline_connection_identity(target,release,nonce,"pipeline",1,3));
+  check(ad!=pipeline_connection_identity(target,release,nonce,"tp",0,1));
+  check(ad!=pipeline_connection_identity(target,nonce,nonce,"pipeline",0,2));
+  check(ad!=pipeline_connection_identity(target,release,release,"pipeline",0,2));
+  check(pipeline_connection_identity(target,release,nonce,"tp",0,1)!=pipeline_connection_identity(target,release,nonce,"tp-control",0,1));
+}
+void agreement_cases() {
+  AgreementLink transport;PipelineAgreement d(transport,0),c(transport,1);
+  Message left;left.descriptor.key={1,1,0,0,0};left.descriptor.contract.fill(std::byte{1});
+  // A queries D before asking B to query C: this must complete unilaterally.
+  left.descriptor.operation=Operation::health;d(left);check(!transport.request && !transport.response);
+  for(const auto op:{Operation::select,Operation::decode,Operation::draw,Operation::prefill_begin,
+      Operation::boundary,Operation::prefill_end,Operation::close}) {
+    left.descriptor.operation=op;
+    const bool tensor=op==Operation::decode || op==Operation::boundary;
+    left.descriptor.rows=tensor?1:0;
+    left.descriptor.total_rows=(tensor || op==Operation::prefill_begin || op==Operation::prefill_end)?1:0;
+    auto right=left;right.descriptor.key.tp_rank=1;
+    auto first=std::async(std::launch::async,[&]{d(left);});
+    check(first.wait_for(std::chrono::milliseconds(10))==std::future_status::timeout);
+    c(right);first.get();
+  }
+  left.descriptor.operation=Operation::select;auto wrong=left;wrong.descriptor.key.tp_rank=1;wrong.descriptor.key.generation++;
+  auto first=std::async(std::launch::async,[&]{rejects([&]{d(left);});});
+  rejects([&]{c(wrong);});first.get();check(transport.aborted);
+}
 int main()try {
+  launch_cases();agreement_cases();
   mirage::backends::deepseek_v41_ffn::ActivationInput activation;
   check(activation.use_lookahead(true));check(!activation.use_lookahead(false));
   activation.lookahead_enabled=false;check(!activation.use_lookahead(true));

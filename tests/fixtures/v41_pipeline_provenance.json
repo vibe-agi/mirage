@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "kind": "mirage.v41.pipeline-target",
+  "architecture_profile": "deepseek-v41-flash-1017-mxfp4-sm121a-v1",
+  "execution_profile": "deepseek-v41-flash-1017-tp2pp2-v1",
+  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "source_revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+  "served_model": "deepseek-v4.1-flash",
+  "composition_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "source_lock_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "source_layout_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "overlay_manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "kernel_layout_sha256": "adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad",
+  "target_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "release_build_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "topology_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "performance_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+  "transport_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+  "performance_policy": {
+    "joint_decode": 0,
+    "speculation": false,
+    "lookahead": false,
+    "prefill_overlap": true,
+    "prefill_mode": "fixed",
+    "quantum": 16384,
+    "duty_percent": 75,
+    "paired_gathered_quant": false
+  },
+  "ranks": [
+    {
+      "global_rank": 0,
+      "node": "A",
+      "stage": 0,
+      "tp_rank": 0,
+      "layer_begin": 0,
+      "layer_end": 20,
+      "composition_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "package_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "activation_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "profile_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "subset_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    {
+      "global_rank": 1,
+      "node": "B",
+      "stage": 0,
+      "tp_rank": 1,
+      "layer_begin": 0,
+      "layer_end": 20,
+      "composition_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "package_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "activation_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "profile_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "subset_sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+    },
+    {
+      "global_rank": 2,
+      "node": "D",
+      "stage": 1,
+      "tp_rank": 0,
+      "layer_begin": 20,
+      "layer_end": 40,
+      "composition_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "package_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "activation_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "profile_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "subset_sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+    },
+    {
+      "global_rank": 3,
+      "node": "C",
+      "stage": 1,
+      "tp_rank": 1,
+      "layer_begin": 20,
+      "layer_end": 40,
+      "composition_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "package_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "activation_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "profile_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "subset_sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+    }
+  ]
+}

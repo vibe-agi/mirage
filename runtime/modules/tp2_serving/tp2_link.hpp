@@ -88,7 +88,11 @@ inline constexpr std::uint32_t session_reset = 1, session_run = 2, session_trunc
                                session_bank_hello_reply = 32768,
                                session_joint_run = 65536, session_joint_reply = 131072,
                                session_joint_ready = 262144,
-                               session_command_complete = 524288;
+                               session_command_complete = 524288,
+                               session_pipeline_agree = 1048576, session_pipeline_agreed = 2097152;
+// Model-private 128-byte descriptor preceded by version1. Header position is
+// the agreement sequence; this is independent of generic command completion.
+inline constexpr std::size_t session_pipeline_agreement_words = 17;
 // v1, command sequence/opcode, active slot, 4 x (generation, position,
 // capacity), final drawn token. Existing reply layouts are unchanged.
 inline constexpr std::size_t session_command_complete_words = 17;
@@ -149,6 +153,7 @@ void send_long(ControlLink& link, std::uint32_t opcode, std::uint32_t flags,
 class SessionLink final : public ControlLink {
  public:
   SessionLink(const EndpointConfig& config, std::uint32_t rank);
+  [[nodiscard]] bool peer_closed() const noexcept;
   void send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
             std::span<const std::int64_t> values) override;
   Command receive() override;

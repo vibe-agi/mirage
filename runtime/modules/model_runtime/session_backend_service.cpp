@@ -652,7 +652,7 @@ void read_requests(const std::shared_ptr<Shared>& shared, std::istream& input) {
 }
 }  // namespace
 
-void SessionBackendInfo::Provenance::validate_release_identity() const {
+void SessionBackendInfo::PairProvenance::validate_release_identity() const {
   const bool digest = release_build_id && release_build_id->size() == 64 &&
       std::all_of(release_build_id->begin(), release_build_id->end(), [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
@@ -703,6 +703,156 @@ void SessionBackendInfo::Provenance::validate_release_identity() const {
     throw std::runtime_error("target provenance schema/release identity differs");
 }
 
+SessionBackendInfo::PipelineProvenance pipeline_provenance_from_json(const nlohmann::json& j) {
+  const auto require = [](bool ok) { if (!ok) throw std::runtime_error("pipeline provenance identity differs"); };
+  const auto hex = [](const std::string& s) { return s.size()==64 && std::all_of(s.begin(),s.end(),[](char c) {
+    return (c>='0' && c<='9') || (c>='a' && c<='f'); }); };
+  const auto integer=[&](const Json& value) {
+    require(value.is_number_unsigned() || (value.is_number_integer() && value.get<std::int64_t>()>=0));
+    const auto n=value.get<std::uint64_t>();require(n<=UINT32_MAX);return static_cast<std::uint32_t>(n);
+  };
+  require(j.is_object() && j.size()==19);
+  SessionBackendInfo::PipelineProvenance p;
+  p.schema_version = integer(j.at("schema_version"));
+  p.kind = j.at("kind").get<decltype(p.kind)>();
+  p.architecture_profile = j.at("architecture_profile").get<decltype(p.architecture_profile)>();
+  p.execution_profile = j.at("execution_profile").get<decltype(p.execution_profile)>();
+  p.model_id = j.at("model_id").get<decltype(p.model_id)>();
+  p.source_revision = j.at("source_revision").get<decltype(p.source_revision)>();
+  p.served_model = j.at("served_model").get<decltype(p.served_model)>();
+  p.composition_sha256 = j.at("composition_sha256").get<decltype(p.composition_sha256)>();
+  p.source_lock_sha256 = j.at("source_lock_sha256").get<decltype(p.source_lock_sha256)>();
+  p.source_layout_sha256 = j.at("source_layout_sha256").get<decltype(p.source_layout_sha256)>();
+  p.overlay_manifest_sha256 = j.at("overlay_manifest_sha256").get<decltype(p.overlay_manifest_sha256)>();
+  p.kernel_layout_sha256 = j.at("kernel_layout_sha256").get<decltype(p.kernel_layout_sha256)>();
+  p.target_sha256 = j.at("target_sha256").get<decltype(p.target_sha256)>();
+  p.release_build_id = j.at("release_build_id").get<decltype(p.release_build_id)>();
+  p.topology_sha256 = j.at("topology_sha256").get<decltype(p.topology_sha256)>();
+  p.performance_sha256 = j.at("performance_sha256").get<decltype(p.performance_sha256)>();
+  p.transport_sha256 = j.at("transport_sha256").get<decltype(p.transport_sha256)>();
+  const auto& policy=j.at("performance_policy"); require(policy.is_object() && policy.size()==8);
+  p.performance_policy.joint_decode = integer(policy.at("joint_decode"));
+  p.performance_policy.speculation = policy.at("speculation").get<decltype(p.performance_policy.speculation)>();
+  p.performance_policy.lookahead = policy.at("lookahead").get<decltype(p.performance_policy.lookahead)>();
+  p.performance_policy.prefill_overlap = policy.at("prefill_overlap").get<decltype(p.performance_policy.prefill_overlap)>();
+  p.performance_policy.prefill_mode = policy.at("prefill_mode").get<decltype(p.performance_policy.prefill_mode)>();
+  p.performance_policy.quantum = integer(policy.at("quantum"));
+  p.performance_policy.duty_percent = integer(policy.at("duty_percent"));
+  p.performance_policy.paired_gathered_quant = policy.at("paired_gathered_quant").get<decltype(p.performance_policy.paired_gathered_quant)>();
+  require(p.schema_version==1 && p.kind=="mirage.v41.pipeline-target" &&
+    p.architecture_profile=="deepseek-v41-flash-1017-mxfp4-sm121a-v1" &&
+    p.execution_profile=="deepseek-v41-flash-1017-tp2pp2-v1" &&
+    p.model_id=="deepseek-ai/DeepSeek-V4.1-Flash-1017" &&
+    p.source_revision=="1bae0e1088993b9b82de08f59de5be5a34e42170" &&
+    p.kernel_layout_sha256=="adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad" &&
+    !p.served_model.empty() && p.served_model.size()<=256 &&
+    std::regex_match(p.served_model,std::regex("[A-Za-z0-9][A-Za-z0-9._/-]*")));
+  std::istringstream parts(p.served_model); std::string part;
+  while (std::getline(parts,part,'/')) require(!part.empty() && part!="." && part!="..");
+  require(p.served_model.back()!='/');
+  for (const auto* digest : {&p.composition_sha256,&p.source_lock_sha256,&p.source_layout_sha256,
+      &p.overlay_manifest_sha256,&p.target_sha256,&p.release_build_id,&p.topology_sha256,
+      &p.performance_sha256,&p.transport_sha256}) require(hex(*digest));
+  const auto& policy_value=p.performance_policy;
+  require(policy_value.joint_decode==0 && !policy_value.speculation && !policy_value.lookahead &&
+      !policy_value.paired_gathered_quant && policy_value.prefill_mode=="fixed" &&
+      policy_value.quantum==16384 && policy_value.duty_percent==75);
+  require(j.at("ranks").is_array() && j.at("ranks").size()==4);
+  constexpr std::array<const char*,4> nodes{"A","B","D","C"};
+  for (std::size_t index=0;index<4;++index) {
+    const auto& row=j.at("ranks").at(index); require(row.is_object() && row.size()==11);
+    auto& rank=p.ranks[index];
+    rank.global_rank = integer(row.at("global_rank"));
+    rank.node = row.at("node").get<decltype(rank.node)>();
+    rank.stage = integer(row.at("stage"));
+    rank.tp_rank = integer(row.at("tp_rank"));
+    rank.layer_begin = integer(row.at("layer_begin"));
+    rank.layer_end = integer(row.at("layer_end"));
+    rank.composition_sha256 = row.at("composition_sha256").get<decltype(rank.composition_sha256)>();
+    rank.package_sha256 = row.at("package_sha256").get<decltype(rank.package_sha256)>();
+    rank.activation_sha256 = row.at("activation_sha256").get<decltype(rank.activation_sha256)>();
+    rank.profile_sha256 = row.at("profile_sha256").get<decltype(rank.profile_sha256)>();
+    rank.subset_sha256 = row.at("subset_sha256").get<decltype(rank.subset_sha256)>();
+    require(rank.global_rank==index && rank.node==nodes[index] && rank.stage==index/2 && rank.tp_rank==index%2 &&
+      rank.layer_begin==(index/2)*20 && rank.layer_end==(index/2+1)*20 && rank.composition_sha256==p.composition_sha256);
+    for (const auto* digest : {&rank.package_sha256,&rank.activation_sha256,&rank.profile_sha256,&rank.subset_sha256}) require(hex(*digest));
+    for (std::size_t prior=0;prior<index;++prior) require(
+      p.ranks[prior].package_sha256!=rank.package_sha256 && p.ranks[prior].activation_sha256!=rank.activation_sha256 &&
+      p.ranks[prior].profile_sha256!=rank.profile_sha256 && p.ranks[prior].subset_sha256!=rank.subset_sha256);
+  }
+  return p;
+}
+
+nlohmann::json provenance_json(const SessionBackendInfo::Provenance& value) {
+  if (const auto* pair = std::get_if<SessionBackendInfo::PairProvenance>(&value)) {
+    const auto& p = *pair;
+    p.validate_release_identity();
+    Json result = Json{{"schema_version", p.schema_version}, {"kind", p.kind},
+                                {"model_id", p.model_id}, {"source_revision", p.source_revision},
+                                {"kernel_id", p.kernel_id}, {"target_sm", p.target_sm},
+                                {"code_arch", p.code_arch}, {"overlay_sha256", p.overlay_sha256},
+                                {"quantization_id", p.quantization_id},
+                                {"package_sha256", p.package_sha256}, {"build_id", p.build_id},
+                                {"activation_sha256", p.activation_sha256},
+                                {"block_bytes", p.block_bytes},
+                                {"workspace_bytes_per_token", p.workspace_bytes_per_token},
+                                {"layout_sha256", p.layout_sha256}, {"served_model", p.served_model}};
+    if (p.release_build_id) result["release_build_id"] = *p.release_build_id;
+    if (p.schema_version == 3) {
+      result["architecture_profile"] = *p.architecture_profile;
+      result["composition_sha256"] = *p.composition_sha256;
+      result["source_layout_sha256"] = *p.source_layout_sha256;
+      if (p.overlay_sha256.empty()) result["overlay_sha256"] = nullptr;
+    }
+    return result;
+  }
+  const auto& p = std::get<SessionBackendInfo::PipelineProvenance>(value);
+  Json result;
+  result["schema_version"] = p.schema_version;
+  result["kind"] = p.kind;
+  result["architecture_profile"] = p.architecture_profile;
+  result["execution_profile"] = p.execution_profile;
+  result["model_id"] = p.model_id;
+  result["source_revision"] = p.source_revision;
+  result["served_model"] = p.served_model;
+  result["composition_sha256"] = p.composition_sha256;
+  result["source_lock_sha256"] = p.source_lock_sha256;
+  result["source_layout_sha256"] = p.source_layout_sha256;
+  result["overlay_manifest_sha256"] = p.overlay_manifest_sha256;
+  result["kernel_layout_sha256"] = p.kernel_layout_sha256;
+  result["target_sha256"] = p.target_sha256;
+  result["release_build_id"] = p.release_build_id;
+  result["topology_sha256"] = p.topology_sha256;
+  result["performance_sha256"] = p.performance_sha256;
+  result["transport_sha256"] = p.transport_sha256;
+  result["performance_policy"]["joint_decode"] = p.performance_policy.joint_decode;
+  result["performance_policy"]["speculation"] = p.performance_policy.speculation;
+  result["performance_policy"]["lookahead"] = p.performance_policy.lookahead;
+  result["performance_policy"]["prefill_overlap"] = p.performance_policy.prefill_overlap;
+  result["performance_policy"]["prefill_mode"] = p.performance_policy.prefill_mode;
+  result["performance_policy"]["quantum"] = p.performance_policy.quantum;
+  result["performance_policy"]["duty_percent"] = p.performance_policy.duty_percent;
+  result["performance_policy"]["paired_gathered_quant"] = p.performance_policy.paired_gathered_quant;
+  result["ranks"] = Json::array();
+  for (const auto& rank : p.ranks) {
+    Json row;
+    row["global_rank"] = rank.global_rank;
+    row["node"] = rank.node;
+    row["stage"] = rank.stage;
+    row["tp_rank"] = rank.tp_rank;
+    row["layer_begin"] = rank.layer_begin;
+    row["layer_end"] = rank.layer_end;
+    row["composition_sha256"] = rank.composition_sha256;
+    row["package_sha256"] = rank.package_sha256;
+    row["activation_sha256"] = rank.activation_sha256;
+    row["profile_sha256"] = rank.profile_sha256;
+    row["subset_sha256"] = rank.subset_sha256;
+    result["ranks"].push_back(std::move(row));
+  }
+  static_cast<void>(pipeline_provenance_from_json(result));
+  return result;
+}
+
 void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
                          std::istream& input, std::ostream& output) {
   if (info.model_id.empty() || info.model_id.size() > 256 || info.vocab_size == 0 ||
@@ -729,27 +879,7 @@ void serve_session_stdio(SessionEngine& engine, const SessionBackendInfo& info,
                     {"rollback_points", true},
                     // generate.fork_from starts a slot from another slot's state.
                     {"fork", engine.supports_fork()}};
-  if (info.provenance) {
-    const auto& p = *info.provenance;
-    p.validate_release_identity();
-    ready["provenance"] = Json{{"schema_version", p.schema_version}, {"kind", p.kind},
-                                {"model_id", p.model_id}, {"source_revision", p.source_revision},
-                                {"kernel_id", p.kernel_id}, {"target_sm", p.target_sm},
-                                {"code_arch", p.code_arch}, {"overlay_sha256", p.overlay_sha256},
-                                {"quantization_id", p.quantization_id},
-                                {"package_sha256", p.package_sha256}, {"build_id", p.build_id},
-                                {"activation_sha256", p.activation_sha256},
-                                {"block_bytes", p.block_bytes},
-                                {"workspace_bytes_per_token", p.workspace_bytes_per_token},
-                                {"layout_sha256", p.layout_sha256}, {"served_model", p.served_model}};
-    if (p.release_build_id) ready["provenance"]["release_build_id"] = *p.release_build_id;
-    if (p.schema_version == 3) {
-      ready["provenance"]["architecture_profile"] = *p.architecture_profile;
-      ready["provenance"]["composition_sha256"] = *p.composition_sha256;
-      ready["provenance"]["source_layout_sha256"] = *p.source_layout_sha256;
-      if (p.overlay_sha256.empty()) ready["provenance"]["overlay_sha256"] = nullptr;
-    }
-  }
+  if (info.provenance) ready["provenance"] = provenance_json(*info.provenance);
   write(ready);
 
   auto shared = std::make_shared<Shared>();
