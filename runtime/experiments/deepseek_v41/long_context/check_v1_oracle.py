@@ -15,6 +15,14 @@ Indexer and of sparse_attn. This script feeds those inputs to the Mirage kernels
 The runs must use the pinned library (`*-ridx`, contract R-idx) and the owner index-key policy
 (R-own); `*-einsum` runs are reported only (the official einsum differs from R-idx at some c).
 
+World N (receipt ``world``, absent = 2; M1's world-N reference, tpn.py): every per-rank role is
+read for ranks 0 .. N - 1 (``rank{r}_*``), a rank holds 32 / N index heads and 64 / N attention
+heads (sinks [64 r / N, 64 (r + 1) / N)), the partials come from
+mirage_v41_indexer_partial_scores_heads(32 / N, ...), the all-reduced scores from
+mirage_v41_indexer_scores[_candidates] (N = 2) or mirage_v41_indexer_scores[_candidates]_world
+(N = 4: the R4 fold of the four 8-head partials) and the attention from
+mirage_v41_sparse_attention_split_heads(64 / N, ...). This is the TP4 attention-side part of G1.
+
 usage: python3 check_v1_oracle.py --library LIB --checkpoint-index INDEX_JSON --shards DIR RUN...
 """
 
@@ -215,6 +223,19 @@ class Lib:
                 u64,
                 vp,
             ],
+            # World N entries (TP4): leading head count / world.
+            "mirage_v41_indexer_partial_scores_heads": [
+                i32, vp, vp, i32, vp, i32, i32, vp, i64, i32, i32, vp, i32, vp,
+            ],
+            "mirage_v41_indexer_scores_world": [
+                i32, vp, vp, i32, vp, i32, i32, vp, i64, i32, i32, vp, i32, vp,
+            ],
+            "mirage_v41_indexer_scores_candidates_world": [
+                i32, vp, vp, i32, vp, i32, i32, vp, i64, vp, i32, vp, i32, vp, i32, vp,
+            ],
+            "mirage_v41_sparse_attention_split_heads": [
+                i32, vp, vp, i32, vp, i32, vp, vp, vp, i32, i32, vp, u64, vp,
+            ],
         }
         for name, args in sig.items():
             fn = getattr(self.lib, name)
@@ -258,9 +279,19 @@ def read_sinks(index_json: str, shards: str, layer: int) -> np.ndarray:
         return np.frombuffer(f.read(end - start), dtype=np.float32).copy()
 
 
+def pointers(tensors) -> ctypes.c_void_p:
+    """A device-pointer array (host memory) as the `const void* const*` argument."""
+    array = (ctypes.c_void_p * len(tensors))(*[t.data_ptr() for t in tensors])
+    return ctypes.cast(array, ctypes.c_void_p)  # keeps `array` alive (ctypes _objects)
+
+
 def check_run(lib: Lib, run: Path, sinks_of) -> tuple[int, int, list[str]]:
     r = Run(run)
     gated = "ridx" in run.name and r.receipt.get("index_k_policy") == "owner"
+    world = int(r.receipt.get("world", 2))
+    if world not in (2, 4):
+        raise SystemExit(f"{run}: world {world} is not 2 or 4")
+    index_heads, heads = 32 // world, 64 // world
     checks, failures, notes = 0, 0, []
 
     def expect(ok: bool, what: str) -> None:
@@ -282,21 +313,22 @@ def check_run(lib: Lib, run: Path, sinks_of) -> tuple[int, int, list[str]]:
         history = r.injected(owner, "attn.indexer.k_cache", 128)
         emitted = r.role(owner, "index_k")
         keys = dev(np.concatenate([history, *emitted]) if emitted else history)
-        q = [r.role(layer, f"rank{k}_index_q") for k in range(2)]
-        w = [r.role(layer, f"rank{k}_index_weights") for k in range(2)]
-        partial = [r.role(layer, f"rank{k}_index_score_partial") for k in range(2)]
+        q = [r.role(layer, f"rank{k}_index_q") for k in range(world)]
+        w = [r.role(layer, f"rank{k}_index_weights") for k in range(world)]
+        partial = [r.role(layer, f"rank{k}_index_score_partial") for k in range(world)]
         score_ref = r.role(layer, "index_score")
         indices = r.role(layer, "indices")
         rows = r.role(layer, "index_rows")
         topk_of[layer], blocks_of[layer] = [], []
         for i, p in enumerate(positions[layer]):
             p, c = int(p), int(rows[i])
-            qd = [dev(q[k][i]) for k in range(2)]
-            wd = [dev(w[k][i]) for k in range(2)]
-            for k in range(2):
+            qd = [dev(q[k][i]) for k in range(world)]
+            wd = [dev(w[k][i]) for k in range(world)]
+            for k in range(world):
                 out = torch.empty(c, dtype=torch.int16, device=DEV)
                 lib(
-                    "indexer_partial_scores",
+                    "indexer_partial_scores_heads",
+                    index_heads,
                     ptr(qd[k]),
                     ptr(wd[k]),
                     1,
@@ -318,24 +350,28 @@ def check_run(lib: Lib, run: Path, sinks_of) -> tuple[int, int, list[str]]:
                     f"L{layer} p={p} rank{k} partial",
                 )
             fused = torch.empty(c, dtype=torch.int16, device=DEV)
-            lib(
-                "indexer_scores",
-                ptr(qd[0]),
-                ptr(wd[0]),
-                ptr(qd[1]),
-                ptr(wd[1]),
-                1,
-                ptr(keys),
-                c,
-                ratio,
-                None,
-                p,
-                0,
-                c,
-                ptr(fused),
-                0,
-                None,
-            )
+            if world == 2:
+                lib(
+                    "indexer_scores",
+                    ptr(qd[0]),
+                    ptr(wd[0]),
+                    ptr(qd[1]),
+                    ptr(wd[1]),
+                    1,
+                    ptr(keys),
+                    c,
+                    ratio,
+                    None,
+                    p,
+                    0,
+                    c,
+                    ptr(fused),
+                    0,
+                    None,
+                )
+            else:
+                lib("indexer_scores_world", world, pointers(qd), pointers(wd), 1, ptr(keys), c,
+                    ratio, None, p, 0, c, ptr(fused), 0, None)
             if score_ref is not None and len(score_ref[i]):
                 expect(
                     np.array_equal(fused.cpu().numpy().view(np.uint16), score_ref[i]),
@@ -398,26 +434,31 @@ def check_run(lib: Lib, run: Path, sinks_of) -> tuple[int, int, list[str]]:
             elif layer > 20:
                 blocks, nblocks = blocks_of[20][i]
                 compact = torch.empty(2048 * 8, dtype=torch.int16, device=DEV)
-                lib(
-                    "indexer_scores_candidates",
-                    ptr(qd[0]),
-                    ptr(wd[0]),
-                    ptr(qd[1]),
-                    ptr(wd[1]),
-                    1,
-                    ptr(keys),
-                    c,
-                    1,
-                    None,
-                    p,
-                    ptr(blocks),
-                    2048,
-                    ptr(nblocks),
-                    2048,
-                    ptr(compact),
-                    2048 * 8,
-                    None,
-                )
+                if world == 2:
+                    lib(
+                        "indexer_scores_candidates",
+                        ptr(qd[0]),
+                        ptr(wd[0]),
+                        ptr(qd[1]),
+                        ptr(wd[1]),
+                        1,
+                        ptr(keys),
+                        c,
+                        1,
+                        None,
+                        p,
+                        ptr(blocks),
+                        2048,
+                        ptr(nblocks),
+                        2048,
+                        ptr(compact),
+                        2048 * 8,
+                        None,
+                    )
+                else:
+                    lib("indexer_scores_candidates_world", world, pointers(qd), pointers(wd), 1,
+                        ptr(keys), c, 1, None, p, ptr(blocks), 2048, ptr(nblocks), 2048,
+                        ptr(compact), 2048 * 8, None)
                 lib(
                     "index_topk",
                     ptr(compact),
@@ -476,8 +517,8 @@ def check_run(lib: Lib, run: Path, sinks_of) -> tuple[int, int, list[str]]:
         ratio = ratio_of(layer)
         if ratio and index_source(layer) not in topk_of:
             continue
-        q = [r.role(layer, f"rank{k}_q") for k in range(2)]
-        out_ref = [r.role(layer, f"rank{k}_sparse_out") for k in range(2)]
+        q = [r.role(layer, f"rank{k}_q") for k in range(world)]
+        out_ref = [r.role(layer, f"rank{k}_sparse_out") for k in range(world)]
         attended = r.role(layer, "attended_kv")
         if q[0] is None or out_ref[0] is None or attended is None:
             continue
@@ -501,16 +542,20 @@ def check_run(lib: Lib, run: Path, sinks_of) -> tuple[int, int, list[str]]:
         def attend(kv, lst, k, i, sinks=sinks, q=q, scratch=scratch):
             kvd = dev(kv)
             ld = torch.from_numpy(np.ascontiguousarray(lst, dtype=np.int32)).to(DEV)
-            sink = torch.from_numpy(sinks[32 * k : 32 * k + 32]).to(DEV)
-            out = torch.empty(32 * 512, dtype=torch.int16, device=DEV)
+            sink = torch.from_numpy(sinks[heads * k : heads * k + heads]).to(DEV)
+            out = torch.empty(heads * 512, dtype=torch.int16, device=DEV)
+            # One KV base: every row is a "window" row (split = n, no compressed base).
             lib(
-                "sparse_attention",
+                "sparse_attention_split_heads",
+                heads,
                 ptr(sink),
                 ptr(kvd),
+                kvd.shape[0],
+                None,
+                0,
                 ptr(out),
                 ptr(dev(q[k][i])),
                 ptr(ld),
-                kvd.shape[0],
                 len(lst),
                 1,
                 ptr(scratch),
@@ -566,7 +611,7 @@ def check_run(lib: Lib, run: Path, sinks_of) -> tuple[int, int, list[str]]:
             valid = mine >= 0
             official_rows = np.full(len(mine), -1, np.int32)
             official_rows[valid] = np.arange(int(valid.sum()), dtype=np.int32)
-            for k in range(2):  # (1)
+            for k in range(world):  # (1)
                 expect(
                     np.array_equal(
                         attend(attended[i], official_rows, k, i),
@@ -583,7 +628,7 @@ def check_run(lib: Lib, run: Path, sinks_of) -> tuple[int, int, list[str]]:
             expect(bool(np.all(same | stale)), f"L{layer} p={p} gathered rows")
             stale_rows[0] += int((~same & stale).sum())
             if bool(np.all(same)):  # (3): every gathered row is the reference's
-                for k in range(2):
+                for k in range(world):
                     expect(
                         np.array_equal(
                             attend(state, mine, k, i), out_ref[k][i].reshape(-1)
