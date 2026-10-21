@@ -530,6 +530,27 @@ def finalize_config(release: Path, pair: Path, *, transfer_stage: Path, worker_s
     return config
 
 
+def tp4_official_experts(source: Path, manifest_path: Path):
+    """The official expert tensor grid, package identity and manifest (headers only)."""
+    from mirage.adapters import deepseek_v41_tp4_experts as tx
+    from runtime.experiments.deepseek_v41.full_target_build.plan_build import load_tp4_source
+    inspection, contract = load_tp4_source(source)
+    manifest = _json(manifest_path)
+    identity = {'model_id': inspection.model_id, 'revision': inspection.revision,
+                'source_layout_sha256': inspection.layout_sha256,
+                'source_manifest_sha256': _sha(manifest_path),
+                'config_sha256': contract.config_canonical_sha256}
+    grid = tx.expert_tensor_grid(contract.expert.source_tensors)
+    _require(list(grid) == [(layer, expert) for layer in range(40) for expert in range(384)],
+             'official expert grid differs from 40 x 384')
+    return grid, identity, manifest
+
+
+def tp4_expert_workspace() -> int:
+    from mirage.adapters.deepseek_v41_plan import deepseek_v41_workspace_bytes
+    return deepseek_v41_workspace_bytes(tp_world=4)[cs.TP4_EXPERTS.kernel_id]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -573,9 +594,83 @@ def main() -> None:
     final.add_argument('--output', type=Path, required=True)
     run = commands.add_parser('finalize')
     run.add_argument('--config', type=Path, required=True)
+    # TP4 colsplit4 (docs/plans/deepseek-v41-tp4-dspark.md §3.1), derived only from the
+    # hash-verified official checkpoint safetensors (no earlier derived pack is read).
+    shards = commands.add_parser('verify-official-shards')
+    shards.add_argument('--source', type=Path, required=True, help='the official 1017 checkpoint copy')
+    shards.add_argument('--manifest', type=Path, required=True, help='official-1017-manifest.json')
+    shards.add_argument('--output', type=Path, required=True, help='shard verification receipt (JSON)')
+    shards.add_argument('--workers', type=int, default=4)
+    shards.add_argument('--all-shards', action='store_true',
+                        help='hash every model shard, not only those holding expert tensors')
+    c4 = commands.add_parser('derive-colsplit4')
+    c4.add_argument('--source', type=Path, required=True)
+    c4.add_argument('--manifest', type=Path, required=True)
+    c4.add_argument('--shard-receipt', type=Path, required=True)
+    c4.add_argument('--rank', type=int, action='append', choices=(0, 1, 2, 3), required=True)
+    c4.add_argument('--output-root', type=Path, required=True, help='writes <root>/rank<r>/')
+    c4.add_argument('--workers', type=int, default=8)
+    c4.add_argument('--buffered-io', action='store_true')
+    c4.add_argument('--reserve-gib', type=int, default=64, help='free disk to keep beyond the outputs')
+    v4 = commands.add_parser('verify-colsplit4')
+    v4.add_argument('--source', type=Path, required=True)
+    v4.add_argument('--manifest', type=Path, required=True)
+    v4.add_argument('--shard-receipt', type=Path, required=True)
+    v4.add_argument('--rank', type=int, choices=(0, 1, 2, 3), required=True)
+    v4.add_argument('--package', type=Path, required=True, help='the derived rank dir')
+    v4.add_argument('--workers', type=int, default=8)
+    l4 = commands.add_parser('layout-colsplit4')
+    l4.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     try:
-        if args.command == 'derive-pair':
+        if args.command in ('verify-official-shards', 'derive-colsplit4', 'verify-colsplit4'):
+            grid, identity, manifest = tp4_official_experts(args.source, args.manifest)
+        if args.command == 'layout-colsplit4':
+            result = {'layout_sha256': cs.colsplit4_mxfp4_kernel_layout()['layout_sha256'],
+                      'file_sha256': _put(args.output, cs.colsplit4_mxfp4_kernel_layout())}
+        elif args.command == 'verify-official-shards':
+            from mirage.adapters import deepseek_v41_tp4_experts as tx
+            paths = (sorted(p for p in manifest if p.endswith('.safetensors')) if args.all_shards
+                     else sorted(tx._shards(grid)))
+            started = time.time()
+            receipt = tx.verify_official_shards(
+                args.source, manifest, paths, model_id=identity['model_id'], revision=identity['revision'],
+                workers=args.workers, progress=lambda state: print(json.dumps(state), file=sys.stderr, flush=True))
+            receipt['manifest_file_sha256'] = identity['source_manifest_sha256']
+            result = {'seconds': round(time.time() - started, 1), 'shards': len(paths),
+                      'bytes': sum(row['bytes'] for row in receipt['files'].values()),
+                      'receipt_sha256': _put(args.output, receipt)}
+        elif args.command == 'derive-colsplit4':
+            from mirage.adapters import deepseek_v41_tp4_experts as tx
+            receipt = _json(args.shard_receipt)
+            _require(receipt.get('manifest_file_sha256') == identity['source_manifest_sha256'],
+                     'shard receipt belongs to another manifest')
+            ranks = sorted(set(args.rank))
+            need = len(ranks) * len(grid) * tx.LAYOUT.slot_bytes + args.reserve_gib * 1024**3
+            args.output_root.mkdir(parents=True, exist_ok=True)
+            _require(shutil.disk_usage(args.output_root).free >= need,
+                     f'needs {need} free bytes at {args.output_root}')
+            started = time.time()
+            indexes = tx.derive_tp4_expert_packages(
+                args.source, grid, {rank: args.output_root / f'rank{rank}' for rank in ranks},
+                shard_receipt=receipt, identity=identity, workspace_bytes=tp4_expert_workspace(),
+                workers=args.workers, direct_io=not args.buffered_io,
+                progress=lambda state: print(json.dumps(state), file=sys.stderr, flush=True))
+            result = {'seconds': round(time.time() - started, 1),
+                      'layout_sha256': cs.colsplit4_mxfp4_kernel_layout()['layout_sha256'],
+                      'ranks': {str(rank): {'pack_bytes': value['pack_bytes'], 'pack_sha256': value['pack_sha256'],
+                                            'index_sha256': _sha(args.output_root / f'rank{rank}' / 'index.json')}
+                                for rank, value in indexes.items()}}
+        elif args.command == 'verify-colsplit4':
+            from mirage.adapters import deepseek_v41_tp4_experts as tx
+            receipt = _json(args.shard_receipt)
+            _require(receipt.get('manifest_file_sha256') == identity['source_manifest_sha256'],
+                     'shard receipt belongs to another manifest')
+            result = tx.verify_tp4_expert_package(args.package, args.rank, args.source, grid,
+                                                  shard_receipt=receipt, identity=identity,
+                                                  workspace_bytes=tp4_expert_workspace(),
+                                                  workers=args.workers)
+        elif args.command == 'derive-pair':
             result = derive_colsplit_pair(
                 args.rank0, args.rank1, args.output, source_verification=args.source_verification,
                 mem_total_bytes={0: args.rank0_mem_total_bytes, 1: args.rank1_mem_total_bytes},

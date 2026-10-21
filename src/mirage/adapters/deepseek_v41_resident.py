@@ -11,7 +11,7 @@ from ..errors import MirageError
 from ..model_package import validate_model_plan
 from ..resident_build import CompiledResidentView, ResidentBuildRecipe
 from .deepseek_v41 import DeepseekV41Contract
-from .deepseek_v41_plan import DEEPSEEK_V41_TP_WORLD, deepseek_v41_rank_graph_variant
+from .deepseek_v41_plan import deepseek_v41_rank_graph_variant
 
 
 _SOURCE_DTYPES = {
@@ -27,8 +27,9 @@ _LITERALS = frozenset({
     "resident.engram.multipliers",
     "resident.rope.compressed",
 })
-# Rank-local views keep the checkpoint's dtype: a contiguous row or column half.
-_RANK_TRANSFORM = re.compile(r"tp2-rank(?P<rank>[01])-(?P<axis>rows|columns)")
+# Rank-local views keep the checkpoint's dtype: a contiguous row or column
+# part of the official world-N split (TP2 halves, TP4 quarters).
+_RANK_TRANSFORM = re.compile(r"tp(?P<world>[24])-rank(?P<rank>[0-3])-(?P<axis>rows|columns)")
 
 
 def _require(value: bool, reason: str) -> None:
@@ -50,20 +51,20 @@ def widen_bf16_to_fp32(payload: bytes) -> bytes:
     return bytes(result)
 
 
-def _rank_rows(payload: bytes, rank: int) -> bytes:
-    _require(len(payload) % DEEPSEEK_V41_TP_WORLD == 0,
+def _rank_rows(payload: bytes, rank: int, world: int = 2) -> bytes:
+    _require(len(payload) % world == 0,
              "DeepSeek row-sharded Resident bytes differ")
-    half = len(payload) // DEEPSEEK_V41_TP_WORLD
+    half = len(payload) // world
     return bytes(memoryview(payload)[rank * half:(rank + 1) * half])
 
 
-def _rank_columns(payload: bytes, shape: tuple[int, ...], rank: int) -> bytes:
-    _require(len(shape) == 2 and shape[1] % DEEPSEEK_V41_TP_WORLD == 0,
+def _rank_columns(payload: bytes, shape: tuple[int, ...], rank: int, world: int = 2) -> bytes:
+    _require(len(shape) == 2 and shape[1] % world == 0,
              "DeepSeek column-sharded Resident recipe differs")
     rows, columns = shape
     width, remainder = divmod(len(payload), rows * columns)
     _require(remainder == 0 and width > 0, "DeepSeek column-sharded element width differs")
-    stride, half = columns * width, columns * width // DEEPSEEK_V41_TP_WORLD
+    stride, half = columns * width, columns * width // world
     source = memoryview(payload)
     return b"".join(source[row * stride + rank * half:row * stride + (rank + 1) * half]
                     for row in range(rows))
@@ -138,11 +139,16 @@ def compile_deepseek_v41_rank_resident_recipes(
 ) -> tuple[ResidentBuildRecipe, ...]:
     """Close one rank-local Plan with one source-backed or generated recipe per view."""
     validation = validate_model_plan(plan)
+    _require(type(tp_rank) is int and 0 <= tp_rank < 4, "DeepSeek rank Resident Plan identity differs")
+    variants = {deepseek_v41_rank_graph_variant(tp_rank, attention_profile="flash_1017_v1",
+                                                tp_world=4): 4}
+    if tp_rank < 2:
+        variants.update({deepseek_v41_rank_graph_variant(tp_rank, tp_world=2): 2,
+                         deepseek_v41_rank_graph_variant(
+                             tp_rank, attention_profile="flash_1017_v1", tp_world=2): 2})
+    world = variants.get(validation.identity.graph_variant)
     _require(validation.identity.source_layout_sha256 == contract.source_layout_sha256 and
-             validation.identity.graph_variant in {
-                 deepseek_v41_rank_graph_variant(tp_rank),
-                 deepseek_v41_rank_graph_variant(tp_rank, attention_profile="flash_1017_v1")},
-             "DeepSeek rank Resident Plan identity differs")
+             world is not None, "DeepSeek rank Resident Plan identity differs")
     remaining = {
         source.tensor.name: source.tensor for source in contract.source_tensors
         if source.scope == "text" and not source.role.startswith("expert.") and
@@ -152,7 +158,7 @@ def compile_deepseek_v41_rank_resident_recipes(
     _require(isinstance(operands, list) and len(operands) == validation.resident_operand_count,
              "DeepSeek Resident Plan operand closure differs")
     suffix = f".rank{tp_rank}"
-    other = f".rank{1 - tp_rank}"
+    other = tuple(f".rank{rank}" for rank in range(world) if rank != tp_rank)
 
     def pop(name: str) -> object:
         try:
@@ -181,13 +187,13 @@ def compile_deepseek_v41_rank_resident_recipes(
             axes = [axis for axis, (before, after) in enumerate(
                     zip(source.shape, destination)) if before != after]
             _require(len(axes) == 1 and axes[0] in (0, 1) and
-                     source.shape[axes[0]] == destination[axes[0]] * DEEPSEEK_V41_TP_WORLD,
+                     source.shape[axes[0]] == destination[axes[0]] * world,
                      f"DeepSeek TP2 split axis differs: {source_name}")
             axis = "rows" if axes[0] == 0 else "columns"
             _require(source_dtype == target_dtype,
                      f"DeepSeek rank view must keep the checkpoint dtype: {source_name}")
             recipes.append(ResidentBuildRecipe(
-                view_id, f"tp2-rank{tp_rank}-{axis}", (view_id,), (source,)))
+                view_id, f"tp{world}-rank{tp_rank}-{axis}", (view_id,), (source,)))
             continue
         source_name = view_id.removeprefix("resident.")
         source = pop(source_name)
@@ -236,18 +242,18 @@ class DeepseekV41ResidentCompiler:
             return (CompiledResidentView(recipe.view_ids[0], sources[0].payload),)
         rank_transform = _RANK_TRANSFORM.fullmatch(recipe.transform_id)
         if rank_transform is not None:
-            # Rank-local Build: one view, this rank's official TP2 shard only.
-            _require(len(recipe.view_ids) == 1 and
-                     recipe.view_ids[0].endswith(f".rank{rank_transform.group('rank')}"),
+            # Rank-local Build: one view, this rank's official TP-N shard only.
+            world, rank = int(rank_transform.group("world")), int(rank_transform.group("rank"))
+            _require(rank < world and len(recipe.view_ids) == 1 and
+                     recipe.view_ids[0].endswith(f".rank{rank}"),
                      "DeepSeek rank-local Resident recipe differs")
             _require(len(sources) == 1, "DeepSeek rank-local source closure differs")
-            rank = int(rank_transform.group("rank"))
             if rank_transform.group("axis") == "rows":
-                _require(recipe.sources[0].shape[0] % DEEPSEEK_V41_TP_WORLD == 0,
+                _require(recipe.sources[0].shape[0] % world == 0,
                          "DeepSeek row-sharded Resident recipe differs")
-                payload = _rank_rows(sources[0].payload, rank)
+                payload = _rank_rows(sources[0].payload, rank, world)
             else:
-                payload = _rank_columns(sources[0].payload, recipe.sources[0].shape, rank)
+                payload = _rank_columns(sources[0].payload, recipe.sources[0].shape, rank, world)
             return (CompiledResidentView(recipe.view_ids[0], payload),)
         if recipe.transform_id == "split-axis-0":
             _require(len(recipe.view_ids) == 2 and len(sources) == 1 and
