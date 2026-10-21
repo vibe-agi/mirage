@@ -540,6 +540,11 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
       for (const auto& payload : encoded) write_encoded(output, payload);
       if (traced) cursor_trace().record(trace_line_read, trace_advance_begin, trace_advance_end, CursorTrace::Clock::now());
       if (terminal) live.erase(found);
+      // The yield is on the wire: run the emitted token's step now so the
+      // peer's turnaround overlaps the model (the next advance then only
+      // emits). Scalar decode only; the joint executor keeps its own order.
+      else if (info.run_ahead_decode && operation == "advance" && executor == nullptr)
+        static_cast<void>(engine.run_ahead(state.cursor));
     }
     cleanup();
   } catch (...) {

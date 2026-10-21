@@ -1953,6 +1953,12 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   // exp8: the post-step health round trip of the session star every 16th
   // decode token instead of every token (~0.5 ms/token on rank 0's path).
   hooks.health_observe_every = 16;
+  // exp15: the frontend's ~1.5 ms turnaround per token overlaps the next
+  // step (SessionEngine::run_ahead). MIRAGE_V41_RUN_AHEAD=0 disables.
+  hooks.run_ahead_decode = [] {
+    const char* value = std::getenv("MIRAGE_V41_RUN_AHEAD");
+    return value == nullptr || std::string_view(value) != "0";
+  }();
   hooks.position = [&session] { return session.snapshot().position; };
   hooks.poisoned = [&session, &prefill] { return session.snapshot().poisoned || prefill.joint_failed(); };
   const std::uint64_t fail_at = rank != 0 ? test_fail_step() : 0;

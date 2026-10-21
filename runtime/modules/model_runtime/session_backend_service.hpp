@@ -213,6 +213,14 @@ class SessionEngine final {
   // Marks an active cursor; unknown/retired IDs are harmless. The next advance
   // returns cancelled without new model work and releases its leases.
   void cancel(RequestCursorId id);
+  // After a yielded decode step (the caller has written its events): run the
+  // emitted pending feed now, so the next advance answers from the sampled
+  // token while the caller's peer turns around. Only the steady decode state
+  // qualifies (prepared, replay and prompt consumed, a pending feed, this
+  // cursor's sampling admitted, no cancel, no recovery pending, no joint
+  // executor); otherwise nothing runs. Returns whether a step ran. A model
+  // failure retires the cursor and marks the slot for recovery, as in advance.
+  bool run_ahead(RequestCursorId id);
   [[nodiscard]] std::optional<JointCursorAuthority> joint_authority(RequestCursorId id) const;
   JointAdvanceResult advance_joint(std::span<const JointCursorRef> refs, JointExecutor& executor,
                                   std::span<const GenerateObserver> observers,
@@ -284,6 +292,9 @@ struct SessionBackendInfo final {
   // bounded replay below it), "recompute" when rollback resets and replays.
   bool exact_rollback{};
   std::size_t prefill_chunk{1};
+  // The cursor service runs a yielded decode cursor one step ahead
+  // (SessionEngine::run_ahead) before reading the next command.
+  bool run_ahead_decode{};
   // Optional: called with the running request's cancel flag right before the
   // engine starts it and with nullptr once it finished, so a backend guard can
   // cancel it (e.g. Memory Rule H4); the request then ends as "cancelled".

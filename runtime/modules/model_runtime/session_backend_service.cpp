@@ -428,6 +428,32 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
   }
 }
 
+bool SessionEngine::run_ahead(RequestCursorId id) {
+  const auto found = cursors_.find(id);
+  if (found == cursors_.end()) return false;
+  auto& cursor = found->second;
+  const auto slot = cursor.command.slot;
+  auto& model = *slots_[slot];
+  if (cursor.cancelled || !cursor.admitted || !cursor.prepared || !cursor.hints_marked || !cursor.prefilled ||
+      cursor.sampled || !cursor.pending_feed || cursor.source_leased ||
+      cursor.replay_offset != cursor.replay.size() || cursor.append_offset != cursor.command.append.size() ||
+      needs_recovery_[slot] || model.state_lost() || model.joint_executor() != nullptr ||
+      sampling_cursor_ != id)
+    return false;
+  const auto feed = *cursor.pending_feed;
+  try {
+    cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
+    commit_inputs(cursor, std::span<const std::int64_t>(&feed, 1));
+    cursor.pending_feed.reset();
+  } catch (...) {
+    needs_recovery_[slot] = true;
+    sampling_cursor_ = 0;
+    retire(id);
+    throw;
+  }
+  return true;
+}
+
 std::optional<JointCursorAuthority> SessionEngine::joint_authority(RequestCursorId id) const {
   const auto found = cursors_.find(id);
   if (found == cursors_.end()) return std::nullopt;

@@ -69,6 +69,9 @@ struct ReplicaHooks final {
   // 200 ms sampling covers each host). Per token the round trip sits on rank
   // 0's critical path.
   std::uint32_t health_observe_every{1};
+  // The cursor service runs a yielded decode cursor one step ahead while the
+  // frontend turns around (SessionBackendInfo::run_ahead_decode).
+  bool run_ahead_decode{false};
   std::function<MemoryGuard::Snapshot()> memory_snapshot;
   std::function<model_service::JointDecodeResult(std::span<const ReplicaJointRow>)> joint_step;
   std::function<void()> joint_abort;
@@ -1331,6 +1334,7 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
   info.provenance = std::move(provenance);
   if (guard) info.watch_request = [guard](std::atomic_bool* cancel) { guard->watch(cancel); };
   info.fatal_model_errors = bool(replica.hooks().state_snapshot);
+  info.run_ahead_decode = replica.hooks().run_ahead_decode;
   info.request_begin = std::move(request_begin);
   info.request_stats = std::move(request_stats);
   // The loop's flags die with it (also on an exception): the guard lets go first.
