@@ -2457,7 +2457,7 @@ void pipeline_environment(const Arguments& args,const prefill::PipelineTarget& t
   require(setenv("MIRAGE_V4_SAMPLER_EAGER","1",1)==0,"cannot select eager pipeline sampler");
   const auto& tp=target.document.at("transport_policy").at(*args.global_rank).at("transport_links").at("tp");
   const auto setting=[&](const char* key,const std::string& value){equal(key,value);require(setenv(key,value.c_str(),1)==0,"cannot set pipeline NCCL policy");};
-  setting("NCCL_PROTO","Simple");setting("NCCL_RUNTIME_CONNECT","0");setting("NCCL_MAX_NCHANNELS","16");
+  setting("NCCL_PROTO","^LL128");setting("NCCL_RUNTIME_CONNECT","0");setting("NCCL_MAX_NCHANNELS","2");
   if(tp.at("transport")=="rdma") {
     setting("NCCL_IB_DISABLE","0");setting("NCCL_IB_HCA","="+tp.at("hca").get<std::string>());
     setting("NCCL_IB_GID_INDEX",std::to_string(tp.at("gid_index").get<unsigned>()));
