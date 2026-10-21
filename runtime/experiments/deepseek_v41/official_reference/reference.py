@@ -1,9 +1,10 @@
-"""Official DeepSeek-V4.1-Flash stepwise TP2 reference on one GPU (Mirage contract R).
+"""Official DeepSeek-V4.1-Flash stepwise TP-N reference on one GPU (Mirage contract R).
 
 Runs the pinned official ``inference/model.py`` (see official_source.py) exactly as the
-official ``world_size = 2`` deployment computes it -- both ranks' arithmetic on one GPU
-(tp2.py: EP2 owners 0-191 / 192-383, column/row splits, BF16 and FP32 all-reduces with
-their value+0 normalisation, FP32 all-gather of the LM head) -- for a token schedule:
+official ``world_size = N`` deployment computes it (``--world``, N = 2 by default, or 4) --
+every rank's arithmetic on one GPU (tpn.py: EP owners [384/N r, +384/N), column/row splits
+and per-rank attn_sink as convert.py shards them, BF16 and FP32 all-reduces with their
+value+0 normalisation, FP32 all-gather of the LM head) -- for a token schedule:
 
   stepwise      prompt token p is one official decode call (start_pos = p, one token);
                 this is contract R's reference (default).
@@ -19,11 +20,23 @@ source explicitly (source verification does not authenticate checkpoint payloads
       --source-revision 1bae0e1088993b9b82de08f59de5be5a34e42170 \\
       --tokens 0,1 --decode 0
 
+Every SUM all-reduce is R4, the rank-ordered left fold fl(fl(fl(x0 + x1) + x2) + x3) in the
+tensor's dtype (BF16: rounded after every add); at N = 2 it is x0 + x1, the TP2 arithmetic of
+every frozen Oracle.  World 4 is the TP4 rebuild's definition (plan
+docs/plans/deepseek-v41-tp4-dspark.md sections 1 and 3): 16 attention heads, 8 index heads,
+2 wo_a groups, a wo_b K quarter, vocab quarters and experts [96 r, 96 r + 96) per rank; the
+index score is each rank's official 8-head sum (indexer_order.py), then R4 in BF16; the
+routed MoE output is R4 of the ranks' ascending-expert FP32 partials, which are colsplit4's
+group sums (tpn.expert_group_sums), then + shared.
+
 Execution is layer-major with exact token-major semantics (engine.py).  Contract R-own
 (default ``--index-k-policy owner``): every index-key owner (layers 2/8/14/20) scores against
 its OWN index keys, as the official start_pos == 0 prefill does.  ``--index-k-policy
 official`` reproduces model.py's stepwise-decode read of the last *published* cache (layer
-20's at even positions of ratio-2 owners) for diagnostics only.
+20's at even positions of ratio-2 owners) for diagnostics only.  That stale read exists in
+the September source only: the 1017 ``Indexer.forward`` publishes every owner's own keys on
+every call, so with 1017 the official decode IS R-own and both policies give the same bits
+(the pass split of ``official`` remains, harmlessly).
 
 Layer subsets (``--layers A-B``, A = 0 or a KV source 2/8/14/20) start from the token
 embeddings or from ``--input-hidden``/``--input-pre-mix`` rows; with ``--start-position P``
@@ -33,8 +46,8 @@ long-position (up to 1M) layer references cost seconds.
 Contract R-idx (``--indexer-score-lib``): the Indexer score einsum "bshd,btd->bsht" -- the
 only decode-path cuBLAS call whose shape grows with the context -- is replaced by one
 pinned kernel (C ABI below; a .py file with ``score(q, kv)`` is accepted for CPU tests).
-It is called per rank with that rank's 16 index heads; relu, the weights, the head sum,
-the BF16 all-reduce, masks, candidates and top-k stay official.
+It is called per rank with that rank's 32/N index heads (16 at TP2, 8 at TP4); relu, the
+weights, the head sum, the BF16 all-reduce, masks, candidates and top-k stay official.
 
     const char* mirage_v41_indexer_contract(void);
     int mirage_v41_indexer_score(const void* q,   // bf16 [queries][heads][128], contiguous
@@ -61,7 +74,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import tp2  # noqa: E402
+import tpn  # noqa: E402
 from engine import Layout, Runner, Step, plan_passes  # noqa: E402
 from official_source import (  # noqa: E402
     Checkpoint,
@@ -78,7 +91,7 @@ from official_source import (  # noqa: E402
 )
 from tables import demand_row_classes  # noqa: E402
 
-KIND = "deepseek-v41-official-stepwise-tp2-reference"
+KIND = "deepseek-v41-official-stepwise-tp-reference"
 ATTENTION_KV_LIMIT = 4096  # record the whole sparse_attn KV only below this many rows
 SYNTHETIC_CHUNK = 65536  # rows generated per call when injecting synthetic history
 
@@ -359,7 +372,7 @@ class StepRecorder:
 
     def __call__(self, layer: int, step: Step, x_in: torch.Tensor, captures) -> None:
         w, lay, runner = self.writer, self.layout, self.runner
-        cap0, cap1 = captures
+        cap0 = captures[0]
         v = cap0.values
         rows = step.rows
         require(
@@ -522,7 +535,7 @@ def build_steps(mode: str, start: int, count: int, first_index: int = 0) -> list
 def synthetic_states(
     runner: Runner, layers: list[int], start: int, seed: int, tie_fraction: float
 ) -> dict:
-    """Deterministic plausible state for positions [0, start) of each layer (both ranks).
+    """Deterministic plausible state for positions [0, start) of each layer (all ranks).
 
     Window slots, compressed rows and index keys pass through the official fake quantizers
     (FP8 1x32 over the whole window row; FP4 E2M1/16 + E4M3 compressed rows; FP4/32 + E8M0
@@ -583,7 +596,7 @@ def synthetic_states(
     for layer in layers:
         gen = generator(layer)
         ratio = lay.ratios[layer]
-        states = [runner.states[layer][rank] for rank in (0, 1)]
+        states = [runner.states[layer][rank] for rank in range(runner.size)]
         window = randn(gen, (1, m.window_size, m.head_dim), 0.5)
         official.act_quant(
             window,
@@ -640,7 +653,7 @@ def synthetic_states(
             device=device,
         )
         keys_into([full], generator(publisher), rows)
-        runner.published = [full, full]  # read-only: both ranks may share it
+        runner.published = [full] * runner.size  # read-only: the ranks may share it
         runner.published_rows = rows
         injected["published_index_k"] = full[:, :rows]
     return injected
@@ -662,7 +675,7 @@ def load_state(runner: Runner, layers: list[int], source: Path) -> dict:
                 else value.view(target.shape)
             )
             require(value.size(1) <= target.size(1), f"state {layer}/{name} too long")
-            for rank in (0, 1):
+            for rank in range(runner.size):
                 runner.states[layer][rank][name][:, : value.size(1)] = value.to(
                     runner.device
                 )
@@ -675,7 +688,7 @@ def load_state(runner: Runner, layers: list[int], source: Path) -> dict:
             bytearray(published.read_bytes()), dtype=torch.bfloat16
         )
         value = value.view(meta["shape"]).to(runner.device)
-        runner.published = [value, value.clone()]
+        runner.published = [value] + [value.clone() for _ in range(runner.size - 1)]
         runner.published_rows = meta["rows"]
     return injected
 
@@ -716,7 +729,7 @@ def run(args) -> None:
         source_revision=getattr(args, "source_revision", REVISION),
     )
     install_gb10_sparse_attention(official, torch)
-    set_globals(official, torch, world=2, rank=0)
+    set_globals(official, torch, world=args.world, rank=0)
     indexer_score = None
     if args.indexer_score_lib:
         indexer_score = IndexerScore(Path(args.indexer_score_lib))  # contract R-idx
@@ -756,8 +769,8 @@ def run(args) -> None:
         import aligned_c16
 
         provenance["aligned_c16_adapter"] = aligned_c16.install(official)
-    world = tp2.RankWorld(torch, device)
-    tp2.install(official, world)
+    world = tpn.RankWorld(torch, device, size=args.world)
+    tpn.install(official, world)
     engram_layers = [x for x in margs.engram_layer_ids if x in layers]
     engram_layout = official.EngramLayout.from_args(margs)
     runner = Runner(
@@ -1008,8 +1021,8 @@ def prepare_inputs(
 def build_embeddings(runner, embedding_cls, ckpt, margs):
     official = runner.official
     embeds = []
-    for rank in (0, 1):
-        official.world_size, official.rank = 2, rank
+    for rank in range(runner.size):
+        official.world_size, official.rank = runner.size, rank
         module = embedding_cls(margs.vocab_size, margs.dim)
         module.bind(ckpt, "embed.weight")
         embeds.append(module)
@@ -1023,26 +1036,26 @@ def embed_step(runner, embeds, ids, margs):
         h = embeds[rank](ids.clone())
         return h.unsqueeze(2).repeat(1, 1, margs.hc_mult, 1)
 
-    h0, h1 = runner.world.run(lambda: task(0), lambda: task(1))
+    hs = runner.world.run(*[lambda r=r: task(r) for r in range(runner.size)])
     require(
-        torch.equal(h0.view(torch.uint8), h1.view(torch.uint8)),
-        "TP2 embedding diverged",
+        all(torch.equal(hs[0].view(torch.uint8), h.view(torch.uint8)) for h in hs[1:]),
+        f"TP{runner.size} embedding diverged",
     )
-    return h0
+    return hs[0]
 
 
 def build_head(runner, ckpt, margs):
     official, device = runner.official, runner.device
     norms, heads = [], []
-    for rank in (0, 1):
-        official.world_size, official.rank = 2, rank
+    for rank in range(runner.size):
+        official.world_size, official.rank = runner.size, rank
         with torch.device(device):
             norm = official.RMSNorm(margs.dim, margs.norm_eps)
             head = official.ParallelHead(
                 margs.vocab_size, margs.dim, margs.norm_eps, margs.hc_eps
             )
         norm.weight.data.copy_(ckpt.tensor("norm.weight").to(device))
-        part = margs.vocab_size // 2
+        part = margs.vocab_size // runner.size
         rows = ckpt.tensor("head.weight")[rank * part : (rank + 1) * part]
         head.weight.data.copy_(rows.to(device=device, dtype=torch.float32))
         norms.append(norm)
@@ -1243,8 +1256,13 @@ def write_outputs(
         "schema_version": 1,
         "kind": KIND,
         "contract": "official",
-        "engine": "tp2-emulated-single-gpu-layer-major",
-        "world": 2,
+        "engine": f"tp{runner.size}-emulated-single-gpu-layer-major",
+        "world": runner.size,
+        "ranks": list(range(runner.size)),
+        "all_reduce": "R4: rank-ordered left fold in the tensor dtype (BF16 rounded "
+        "after every add); all_gather in rank order",
+        "rank_roles": "rank{r}_<scope>_partial: rank r's operand of the all-reduce in "
+        "scope wo_b / moe / index_score / engram_rows (--detail)",
         "model": "deepseek-ai/DeepSeek-V4.1-Flash",
         "index_sha256": file_sha256(runner.ckpt.index_path),
         **provenance,
@@ -1430,6 +1448,13 @@ def main() -> None:
         "--cone",
         help="CED harness: comma list of target positions; decoder "
         "layers run only their cone rows (cone.py)",
+    )
+    parser.add_argument(
+        "--world",
+        type=int,
+        choices=(2, 4),  # tpn.WORLD_SIZES
+        default=2,
+        help="official world_size emulated on the device (2 = TP2, 4 = TP4)",
     )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--kernel-override", type=Path, help="CPU unit tests only")

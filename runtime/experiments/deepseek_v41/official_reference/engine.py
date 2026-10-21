@@ -11,7 +11,8 @@ V4.1 layers talk to each other through ``model.shared_attn`` (a module global):
 * ``candidates``   written by the candidate source (20) at every step; read by 24..36.
 * ``index_k``      written by an index-key owner (2, 8, 14, 20) ONLY when its compressor
   emitted a latent at this step, but read by every index source.  Ratio-2 owners emit
-  nothing at even decode positions, so in model.py's stepwise decode they read the
+  nothing at even decode positions, so in the September model.py's stepwise decode (the
+  1017 source publishes every owner's own keys on every call) they read the
   previous publisher there: layer 20's key cache as of the previous step
   (``index_k_policy="official"``, diagnostics).  Mirage's contract R-own -- the default,
   ``index_k_policy="owner"`` -- makes every owner read its own cache, which is what the
@@ -194,16 +195,22 @@ def fold_wo_a(
 def rank_shard(
     value: torch.Tensor, target_shape, rank: int, world: int = 2
 ) -> torch.Tensor:
-    """convert.py's TP split: narrow the one axis where checkpoint and rank shapes differ."""
+    """convert.py's TP split: narrow the one axis where checkpoint and rank shapes differ.
+
+    Rank r of world N takes [size r, size (r + 1)) of that axis (embed, head, wq_b,
+    indexer wq_b / weights_proj, wo_a, attn_sink: dim 0; wo_b: dim 1).  Engram tables are
+    not sharded here (tables.py reads their rows on demand)."""
     if tuple(value.shape) == tuple(target_shape):
         return value
     axes = [a for a in range(value.dim()) if value.shape[a] != target_shape[a]]
     require(
         len(axes) == 1,
-        f"TP2 tensor rank differs: {tuple(value.shape)} vs {tuple(target_shape)}",
+        f"TP{world} shard shape differs: {tuple(value.shape)} vs {tuple(target_shape)}",
     )
     axis = axes[0]
-    require(value.shape[axis] == target_shape[axis] * world, "TP2 split is not even")
+    require(
+        value.shape[axis] == target_shape[axis] * world, f"TP{world} split is not even"
+    )
     size = target_shape[axis]
     return value.narrow(axis, rank * size, size).contiguous()
 
@@ -229,7 +236,9 @@ class StepCapture:
 
 
 class Runner:
-    """Both TP2 ranks of the official model on one device, layer by layer."""
+    """All ranks of the official model at world N (``world.size``) on one device, layer by
+    layer.  Every rank has its own modules (official shard shapes at world_size N), its
+    own replicated state and its own capture; hidden outputs must agree bit for bit."""
 
     def __init__(
         self,
@@ -248,20 +257,21 @@ class Runner:
     ):
         self.official, self.kernel, self.ckpt = official, kernel, ckpt
         self.margs, self.device, self.world = margs, device, world
+        self.size = world.size
         self.layout = Layout(margs)
         self.layers, self.steps, self.policy = layers, steps, policy
         self.engram_layout = engram_layout
         self.detail = detail
         self.states: dict[int, list[dict]] = {}
-        self.published: list = [None, None]  # injected layer-20-like key cache per rank
+        self.published: list = [None] * self.size  # injected layer-20-like key cache
         self.published_rows = 0
         self.final_rows: dict[int, int] = {}  # owner -> key rows final before this pass
         self.unscored: set = (
             set()
         )  # (layer, step) whose stale-read scores used placeholders
         self.records: dict = {}
-        self.blocks: list = [None, None]
-        self.captures: list = [None, None]
+        self.blocks: list = [None] * self.size
+        self.captures: list = [None] * self.size
         self.expert_loads = 0
         self.expert_bytes = 0
         world.observer = self.observe_reduction
@@ -302,15 +312,14 @@ class Runner:
         for layer in self.layers:
             if layer not in self.states:
                 self.states[layer] = [
-                    self.initial_states(layer),
-                    self.initial_states(layer),
+                    self.initial_states(layer) for _ in range(self.size)
                 ]
 
     # ------------------------------------------------------------ construction
     def construct(self, layer: int, rank: int):
         """model.Block for one rank (rank shard shapes), routed Experts on meta."""
         official, margs = self.official, self.margs
-        official.world_size, official.rank = 2, rank
+        official.world_size, official.rank = self.size, rank
         original_expert = official.Expert
 
         class MetaRoutedExpert(original_expert):
@@ -334,9 +343,9 @@ class Runner:
         finally:
             official.Expert = original_expert
 
-    def build_pair(self, layer: int) -> list:
-        """Both ranks' blocks; every checkpoint tensor is read once and sharded per rank."""
-        blocks = [self.construct(layer, 0), self.construct(layer, 1)]
+    def build_ranks(self, layer: int) -> list:
+        """Every rank's block; each checkpoint tensor is read once and sharded per rank."""
+        blocks = [self.construct(layer, rank) for rank in range(self.size)]
         prefix = f"layers.{layer}."
         params = [dict(block.named_parameters()) for block in blocks]
         for name in params[0]:
@@ -349,9 +358,9 @@ class Runner:
                 )
             else:
                 value = self.ckpt.tensor(key)
-            for rank in (0, 1):
+            for rank in range(self.size):
                 param = params[rank][name]
-                shard = rank_shard(value, tuple(param.shape), rank)
+                shard = rank_shard(value, tuple(param.shape), rank, self.size)
                 if param.dtype == torch.float4_e2m1fn_x2 and shard.dtype == torch.int8:
                     shard = shard.view(torch.float4_e2m1fn_x2)
                 with torch.no_grad():
@@ -427,7 +436,7 @@ class Runner:
     # --------------------------------------------------------------- capture
     def _capture(self):
         rank = self.world.current_rank()
-        return self.captures[rank] if rank in (0, 1) else None
+        return self.captures[rank] if 0 <= rank < self.size else None
 
     def _install_sparse_capture(self) -> None:
         official = self.official
@@ -479,7 +488,7 @@ class Runner:
         if block.engram is not None:
             block.engram.wkv.register_forward_hook(store("engram_kv"))
         if block.attn.indexer is not None and self.detail:
-            # raw weights_proj output (before the 2**-6 scale), this rank's 16 index heads
+            # raw weights_proj output (before the 2**-6 scale), this rank's 32/N heads
             block.attn.indexer.weights_proj.register_forward_hook(
                 store("index_weights")
             )
@@ -522,10 +531,10 @@ class Runner:
             module.register_forward_hook(leave)
 
     def observe_reduction(self, kind: str, slots: list, result) -> None:
-        """RankWorld observer (called before the result is written back)."""
+        """RankWorld observer (called before the R4 result is written back)."""
         if kind != "all_reduce":
             return
-        for rank in (0, 1):
+        for rank in range(self.size):
             capture = self.captures[rank]
             if capture is None or not capture.scope:
                 continue
@@ -668,52 +677,56 @@ class Runner:
         on_step,
         project: frozenset = frozenset(),
     ) -> None:
-        """Run ``layer`` for ``steps`` on both ranks.
+        """Run ``layer`` for ``steps`` on every rank.
 
         ``inputs[step.index] = (h, pre_mix)`` is replaced by the layer's output;
-        ``on_step(layer, step, x_in, (capture0, capture1))`` sees every full call.  Steps
-        whose index is in ``project`` only write the layer's state (projection_task).
+        ``on_step(layer, step, x_in, captures)`` (one capture per rank) sees every full
+        call.  Steps whose index is in ``project`` only write the layer's state
+        (projection_task).
         """
-        self.blocks = self.build_pair(layer)
+        self.blocks = self.build_ranks(layer)
         lay = self.layout
+        ranks = range(self.size)
         try:
             for step in steps:
                 h, pre_mix = inputs[step.index]
                 if step.index in project:
                     self.world.run(
-                        lambda s=step, h=h, p=pre_mix: self.projection_task(
-                            0, layer, s, h, p
-                        ),
-                        lambda s=step, h=h, p=pre_mix: self.projection_task(
-                            1, layer, s, h, p
-                        ),
+                        *[
+                            lambda r=r, s=step, h=h, p=pre_mix: self.projection_task(
+                                r, layer, s, h, p
+                            )
+                            for r in ranks
+                        ]
                     )
                     continue
                 step_hashes = hashes.get(step.index)
                 results = self.world.run(
-                    lambda s=step, h=h, p=pre_mix, x=step_hashes: self.step_task(
-                        0, layer, s, h, p, x
-                    ),
-                    lambda s=step, h=h, p=pre_mix, x=step_hashes: self.step_task(
-                        1, layer, s, h, p, x
-                    ),
+                    *[
+                        lambda r=r, s=step, h=h, p=pre_mix, x=step_hashes: self.step_task(
+                            r, layer, s, h, p, x
+                        )
+                        for r in ranks
+                    ]
                 )
-                (x0, out0, pre0, pub0, cap0), (x1, out1, pre1, pub1, cap1) = results
-                for name, a, b in (
-                    ("input", x0, x1),
-                    ("hidden", out0, out1),
-                    ("pre_mix", pre0, pre1),
-                ):
-                    require(
-                        bits_equal(a, b),
-                        f"TP2 ranks diverged: layer {layer} position {step.start} {name}",
-                    )
+                x0, out0, pre0, _, _ = results[0]
+                for rank, (x, out, pre, _, _) in enumerate(results[1:], 1):
+                    for name, a, b in (
+                        ("input", x0, x),
+                        ("hidden", out0, out),
+                        ("pre_mix", pre0, pre),
+                    ):
+                        require(
+                            bits_equal(a, b),
+                            f"TP{self.size} rank {rank} diverged from rank 0: layer "
+                            f"{layer} position {step.start} {name}",
+                        )
                 if layer in lay.index_sources or layer == lay.candidate_source:
-                    self.records[(layer, step.index)] = [pub0, pub1]
+                    self.records[(layer, step.index)] = [r[3] for r in results]
                 inputs[step.index] = (out0, pre0)
-                on_step(layer, step, x0, (cap0, cap1))
+                on_step(layer, step, x0, tuple(r[4] for r in results))
         finally:
-            self.blocks = [None, None]
+            self.blocks = [None] * self.size
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
 
@@ -732,7 +745,7 @@ class Runner:
 
     # ------------------------------------------------------------------- head
     def head(self, norms: list, heads: list, h, pre_mix, *, full_logits: bool = False):
-        """Official Transformer.forward tail on both ranks: hc_pre, norm, ParallelHead."""
+        """Official Transformer.forward tail on every rank: hc_pre, norm, ParallelHead."""
         official = self.official
 
         def task(rank):
@@ -741,7 +754,11 @@ class Runner:
             logits = heads[rank](normed, full_logits=full_logits)
             return x, normed, logits
 
-        (x0, n0, l0), (x1, n1, l1) = self.world.run(lambda: task(0), lambda: task(1))
-        for name, a, b in (("collapsed", x0, x1), ("norm", n0, n1), ("logits", l0, l1)):
-            require(bits_equal(a, b), f"TP2 ranks diverged in the head: {name}")
-        return x0, n0, l0
+        results = self.world.run(*[lambda r=r: task(r) for r in range(self.size)])
+        for rank, values in enumerate(results[1:], 1):
+            for name, a, b in zip(("collapsed", "norm", "logits"), results[0], values):
+                require(
+                    bits_equal(a, b),
+                    f"TP{self.size} rank {rank} diverged in the head: {name}",
+                )
+        return results[0]

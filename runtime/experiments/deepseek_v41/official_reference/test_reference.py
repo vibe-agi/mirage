@@ -6,11 +6,19 @@ unmodified official ``Transformer`` token-major under ``torchrun`` with two gloo
 (real collectives, convert.py-style shards) and requires the single-process TP2
 emulation (threads, layer-major passes, replayed ``shared_attn``) to produce the same
 logits, greedy tokens and per-layer state bit for bit -- with ``index_topk`` small enough
-that the official stale ``index_k`` read at even positions changes the selection.
+that the September source's stale ``index_k`` read at even positions changes the selection
+(the 1017 source has no stale read: ``stale_index_k_source``).
+
+World 4 (TP4): the same official ``Transformer`` under ``torchrun`` with four gloo ranks,
+every SUM all-reduce realized as a real all-gather plus the rank-ordered fold (R4, the
+TP4 plan's defined reduction), against the emulation's ``--world 4``; and the official MoE
+at world 4 against colsplit4's group sums.  The TP4 fixture has 32 index heads (8 per rank).
 
 Needs the pinned official source: set DEEPSEEK_V41_OFFICIAL to a directory with
 inference/{model,engram}.py (tests that need it skip otherwise).  Run inside the
-mirage-build-env image: python3 test_reference.py
+mirage-build-env image: python3 test_reference.py.  Without ``transformers`` (the CPU
+dependency set) a fixture stand-in for ``AutoTokenizer`` over ``tokenizers`` is used.
+These are CPU-override runs (STUB_KERNEL): no official TileLang kernel executes.
 """
 
 from __future__ import annotations
@@ -198,6 +206,43 @@ TINY_CONFIG = {
     "image_token_id": 500,
 }
 
+TP4_CONFIG = dict(TINY_CONFIG, index_n_heads=32)
+
+TRANSFORMERS_STANDIN = r'''
+"""Fixture stand-in for transformers.AutoTokenizer (CPU tests without transformers): the
+WordLevel test tokenizer through ``tokenizers``, exposing what engram.py reads."""
+from pathlib import Path
+
+
+class _FastTokenizer:
+    def __init__(self, root):
+        from tokenizers import Tokenizer
+
+        self.backend_tokenizer = Tokenizer.from_file(str(Path(root) / "tokenizer.json"))
+
+    def __len__(self):
+        return self.backend_tokenizer.get_vocab_size(with_added_tokens=True)
+
+
+class AutoTokenizer:
+    @staticmethod
+    def from_pretrained(root, local_files_only=True, **_kwargs):
+        return _FastTokenizer(root)
+'''
+
+
+def fixture_modules(directory: Path) -> list[str]:
+    """Import paths for test-only stand-ins of packages the CPU environment lacks."""
+    import importlib.util
+
+    if importlib.util.find_spec("transformers") is not None:
+        return []
+    package = directory / "fixture_modules" / "transformers"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text(TRANSFORMERS_STANDIN)
+    return [str(package.parent)]
+
+
 SYNTHETIC_REFERENCE_BOOTSTRAP = r'''
 """Run the real CLI with an explicitly unverified September CPU fixture loader."""
 import runpy, sys
@@ -230,8 +275,11 @@ runpy.run_path(str(script), run_name="__main__")
 '''
 
 
-OFFICIAL_TP2_LOOP = r'''
-"""Unmodified official Transformer under torchrun (gloo), convert.py-style shards."""
+OFFICIAL_TP_LOOP = r'''
+"""Unmodified official Transformer under torchrun (gloo), convert.py-style shards.
+
+World 2: gloo's own SUM all-reduce (a + b).  World 4: every SUM all-reduce is a real gloo
+all-gather followed by the rank-ordered fold (R4), the TP4 plan's defined reduction."""
 import json, sys
 from pathlib import Path
 import torch
@@ -244,8 +292,29 @@ from transformers import AutoTokenizer
 root, output, stub = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
 tokens, decode, prefill = json.loads(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
 dist.init_process_group("gloo")
-rank = dist.get_rank()
+rank, world = dist.get_rank(), dist.get_world_size()
 official, _, _ = load_official(root, kernel_override=stub, verify=False)
+
+
+class GatherFoldDist:
+    """torch.distributed with SUM all-reduce = all_gather + rank-ordered fold."""
+
+    def __getattr__(self, name):
+        return getattr(dist, name)
+
+    def all_reduce(self, tensor, op=None, group=None, async_op=False):
+        parts = [torch.empty_like(tensor) for _ in range(world)]
+        dist.all_gather(parts, tensor.contiguous())
+        result = parts[0].float()
+        for part in parts[1:]:  # written out here, independent of tpn.reduce_ordered
+            result = result + part.float()
+            if tensor.dtype == torch.bfloat16:
+                result = result.bfloat16().float()
+        tensor.copy_(result.to(tensor.dtype))
+
+
+if world > 2:
+    official.dist = GatherFoldDist()
 torch.set_default_dtype(torch.bfloat16)
 config = json.loads((root / "inference" / "config.json").read_text())
 args = official.ModelArgs(**{**config, "max_batch_size": 1, "max_seq_len": 64, "temperature": 0.0})
@@ -259,7 +328,7 @@ with torch.no_grad():
             value = engine.fold_wo_a(ckpt.tensor(name), ckpt.tensor(name.replace("weight", "scale")))
         else:
             value = ckpt.tensor(name)
-        value = engine.rank_shard(value, tuple(param.shape), rank)
+        value = engine.rank_shard(value, tuple(param.shape), rank, world)
         if param.dtype == torch.float4_e2m1fn_x2:
             value = value.view(torch.float4_e2m1fn_x2)
         param.data.copy_(value.to(param.dtype))
@@ -295,6 +364,27 @@ def official_root() -> Path | None:
     if value and (Path(value) / "inference" / "model.py").exists():
         return Path(value)
     return None
+
+
+def stale_index_k_source() -> bool | None:
+    """Whether the supplied pinned model.py has the stale ``index_k`` decode read.
+
+    September (dba1be0a): an owner publishes ``shared_attn.index_k`` only when its
+    compressor emitted a latent, so ratio-2 owners at even decode positions read the last
+    published cache.  1017 (1bae0e10): every owner publishes its own cache on every call,
+    so the official decode reads its own keys (Mirage's R-own) and ``--index-k-policy
+    official`` cannot differ from ``owner``.  None: an unpinned model.py."""
+    import hashlib
+
+    from official_source import _SOURCE_SPECS, SOURCE_REVISIONS
+
+    digest = hashlib.sha256(
+        (official_root() / "inference" / "model.py").read_bytes()
+    ).hexdigest()
+    return {
+        _SOURCE_SPECS[SOURCE_REVISIONS[0]].model_sha256: True,
+        _SOURCE_SPECS[SOURCE_REVISIONS[1]].model_sha256: False,
+    }.get(digest)
 
 
 def make_tokenizer(directory: Path) -> None:
@@ -359,17 +449,23 @@ def checkpoint_tensor(name: str, param, generator) -> dict:
     return {name: randn(*shape, scale=scale).bfloat16()}
 
 
-def make_tiny_root(directory: Path, source: Path, stub_kernel: Path) -> Path:
+def make_tiny_root(
+    directory: Path,
+    source: Path,
+    stub_kernel: Path,
+    config: dict = TINY_CONFIG,
+    name: str = "tiny-v41",
+) -> Path:
     from official_source import load_official, set_globals
 
-    root = directory / "tiny-v41"
+    root = directory / name
     (root / "inference").mkdir(parents=True)
-    for name in ("model.py", "engram.py"):
-        shutil.copy(source / "inference" / name, root / "inference" / name)
+    for file in ("model.py", "engram.py"):
+        shutil.copy(source / "inference" / file, root / "inference" / file)
     (root / "inference" / "kernel.py").write_text(
         "raise ImportError('use --kernel-override')\n"
     )
-    (root / "inference" / "config.json").write_text(json.dumps(TINY_CONFIG))
+    (root / "inference" / "config.json").write_text(json.dumps(config))
     make_tokenizer(root)
     official, _, _ = load_official(root, kernel_override=stub_kernel, verify=False)
     from transformers import AutoTokenizer
@@ -377,7 +473,7 @@ def make_tiny_root(directory: Path, source: Path, stub_kernel: Path) -> Path:
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
     engram = sys.modules["engram"]
     _, compressed = engram.build_compressed_token_map(tokenizer)
-    config = dict(TINY_CONFIG, engram_compressed_vocab_size=compressed)
+    config = dict(config, engram_compressed_vocab_size=compressed)
     (root / "inference" / "config.json").write_text(json.dumps(config))
     set_globals(official, torch, world=1, rank=0)
     torch.set_default_dtype(torch.bfloat16)
@@ -568,7 +664,12 @@ class OfficialOrchestrationTests(unittest.TestCase):
         cls.directory = Path(tempfile.mkdtemp(prefix="v41-reference-test-"))
         cls.stub = cls.directory / "stub_kernel.py"
         cls.stub.write_text(STUB_KERNEL)
+        cls.extra_paths = fixture_modules(cls.directory)
+        sys.path[1:1] = cls.extra_paths
         cls.root = make_tiny_root(cls.directory, official_root(), cls.stub)
+        cls.root4 = make_tiny_root(
+            cls.directory, official_root(), cls.stub, TP4_CONFIG, "tiny-v41-tp4"
+        )
         cls.tokens = [
             5,
             17,
@@ -602,11 +703,12 @@ class OfficialOrchestrationTests(unittest.TestCase):
 
     def env(self):
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join([str(HERE)] + sys.path[1:])
+        env["PYTHONPATH"] = os.pathsep.join([str(HERE)] + self.extra_paths + sys.path[1:])
         env["OMP_NUM_THREADS"] = "1"
         return env
 
-    def run_tool(self, name: str, *extra: str) -> Path:
+    def run_tool(self, name: str, *extra: str, root: Path | None = None) -> Path:
+        root = root or self.root
         output = self.directory / name
         command = [
             sys.executable,
@@ -614,7 +716,7 @@ class OfficialOrchestrationTests(unittest.TestCase):
             SYNTHETIC_REFERENCE_BOOTSTRAP,
             str(HERE),
             str(self.stub),
-            str(self.root),
+            str(root),
             str(output),
             "--device",
             "cpu",
@@ -630,23 +732,30 @@ class OfficialOrchestrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-6000:])
         return output
 
-    def official_tp2(
-        self, name: str, tokens: list, decode: int, prefill: int = 0
+    def official_tp(
+        self,
+        name: str,
+        tokens: list,
+        decode: int,
+        prefill: int = 0,
+        *,
+        world: int = 2,
+        root: Path | None = None,
     ) -> dict:
-        script = self.directory / "official_tp2_loop.py"
-        script.write_text(OFFICIAL_TP2_LOOP)
+        script = self.directory / "official_tp_loop.py"
+        script.write_text(OFFICIAL_TP_LOOP)
         output = self.directory / f"{name}.pt"
         command = [
             sys.executable,
             "-m",
             "torch.distributed.run",
             "--nproc-per-node",
-            "2",
+            str(world),
             "--master-port",
-            str(29600 + len(name)),
+            str(29600 + 7 * world + len(name)),
             str(script),
             str(HERE),
-            str(self.root),
+            str(root or self.root),
             str(output),
             str(self.stub),
             json.dumps(tokens),
@@ -681,7 +790,7 @@ class OfficialOrchestrationTests(unittest.TestCase):
             "--index-k-policy",
             "official",
         )
-        official = self.official_tp2("official", self.tokens, 3)
+        official = self.official_tp("official", self.tokens, 3)
         receipt = json.loads((output / "receipt.json").read_text())
         self.assertGreater(len(receipt["passes"]), 1)
         self.assertEqual(receipt["generated"], official["generated"])
@@ -727,7 +836,7 @@ class OfficialOrchestrationTests(unittest.TestCase):
             "--index-k-policy",
             "official",
         )
-        official = self.official_tp2("official-c16", tokens, 2, prefill=16)
+        official = self.official_tp("official-c16", tokens, 2, prefill=16)
         receipt = json.loads((output / "receipt.json").read_text())
         self.assertEqual(receipt["generated"], official["generated"])
         for step in range(3):
@@ -744,6 +853,181 @@ class OfficialOrchestrationTests(unittest.TestCase):
             self.assertEqual(
                 data, value.contiguous().view(torch.uint8).numpy().tobytes(), key
             )
+
+    def test_emulated_tp4_equals_official_gloo_tp4(self):
+        """--world 4 (threads, layer-major, R4) == the official Transformer on four gloo
+        ranks whose SUM all-reduces are all-gather + rank-ordered fold."""
+        tokens = ",".join(map(str, self.tokens))
+        output = self.run_tool(
+            "tp4",
+            "--world",
+            "4",
+            "--tokens",
+            tokens,
+            "--decode",
+            "3",
+            "--max-seq-len",
+            "64",
+            "--all-logits",
+            "--dump-state",
+            root=self.root4,
+        )
+        official = self.official_tp("official4", self.tokens, 3, world=4, root=self.root4)
+        receipt = json.loads((output / "receipt.json").read_text())
+        self.assertEqual((receipt["world"], receipt["ranks"]), (4, [0, 1, 2, 3]))
+        self.assertEqual(receipt["engine"], "tp4-emulated-single-gpu-layer-major")
+        self.assertEqual(receipt["generated"], official["generated"])
+        forced = receipt["steps"][0]["teacher_forced"]
+        self.assertEqual([row["argmax"] for row in forced], official["argmax"][:-1])
+        count = len(self.tokens)
+        for p in range(count - 1):
+            self.assertTrue(
+                torch.equal(self.logits(output, f"prompt-{p:07d}"), official["logits"][p]),
+                p,
+            )
+        for step in range(4):
+            self.assertTrue(
+                torch.equal(
+                    self.logits(output, f"step-{step:05d}"),
+                    official["logits"][count - 1 + step],
+                ),
+                step,
+            )
+        for key, value in official["states"].items():
+            layer, name = key.split("/")
+            data = (output / "state" / layer / f"{name}.bin").read_bytes()
+            self.assertEqual(
+                data, value.contiguous().view(torch.uint8).numpy().tobytes(), key
+            )
+        # the world is not cosmetic: the same checkpoint at world 2 rounds differently
+        two = self.run_tool(
+            "tp4-root-world2",
+            "--tokens",
+            tokens,
+            "--max-seq-len",
+            "64",
+            "--all-logits",
+            root=self.root4,
+        )
+        differing = [
+            p
+            for p in range(count - 1)
+            if not torch.equal(
+                self.logits(output, f"prompt-{p:07d}"), self.logits(two, f"prompt-{p:07d}")
+            )
+        ]
+        self.assertTrue(differing)
+        compare = subprocess.run(
+            [sys.executable, str(HERE / "compare_traces.py"), str(output), str(two)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(compare.returncode, 1, compare.stdout + compare.stderr)
+        self.assertIn('"world": [4, 2]', compare.stdout)
+
+    def test_tp4_detail_roles_per_rank(self):
+        """--detail at world 4: four ranks' partials, 8 index heads per rank."""
+        output = self.run_tool(
+            "tp4-detail",
+            "--world",
+            "4",
+            "--tokens",
+            ",".join(map(str, self.tokens[:8])),
+            "--max-seq-len",
+            "64",
+            "--detail",
+            "--record-scores",
+            root=self.root4,
+        )
+        roles = json.loads((output / "receipt.json").read_text())["roles"]
+        for rank in range(4):
+            for role in ("moe_partial", "wo_b_partial", "index_score_partial", "sparse_out"):
+                self.assertIn(f"L02/rank{rank}_{role}.bin", roles)
+        self.assertNotIn("L02/rank4_moe_partial.bin", roles)
+        self.assertEqual(roles["L02/rank3_index_weights.bin"]["shape"][1:], [8])
+        # the recorded score is R4 (BF16) of the four per-rank partial head sums
+        directory = output / "layers" / "L02"
+        partial = [
+            np.frombuffer((directory / f"rank{r}_index_score_partial.bin").read_bytes(), np.uint16)
+            for r in range(4)
+        ]
+        scores = np.frombuffer((directory / "index_score.bin").read_bytes(), np.uint16)
+        widths = [len(x) for x in partial]
+        self.assertEqual(len(set(widths)), 1)
+        as_f32 = [(x.astype(np.uint32) << 16).view(np.float32) for x in partial]
+        folded = indexer_order.bf16_r4(as_f32)
+        self.assertEqual(
+            (folded.view(np.uint32) >> 16).astype(np.uint16).tobytes(), scores.tobytes()
+        )
+
+    def test_tp4_moe_is_r4_of_colsplit4_group_sums(self):
+        """Official MoE at world 4: each rank's FP32 partial is its group sum G_g (ascending
+        expert id from +0), the routed output is ((G0 + G1) + G2) + G3, then + shared."""
+        import tpn
+        from official_source import Checkpoint, load_official, set_globals
+
+        official, _, _ = load_official(self.root4, kernel_override=self.stub, verify=False)
+        set_globals(official, torch, world=4, rank=0)
+        torch.set_default_dtype(torch.bfloat16)
+        config = json.loads((self.root4 / "inference" / "config.json").read_text())
+        margs = official.ModelArgs(**{**config, "max_batch_size": 1, "max_seq_len": 64})
+        world = tpn.RankWorld(torch, torch.device("cpu"), size=4)
+        self.addCleanup(world.close)
+        tpn.install(official, world)
+        captured = []
+        world.observer = lambda kind, parts, result: captured.append(
+            [part.clone() for part in parts]
+        )
+        ckpt = Checkpoint(self.root4)
+        layer, experts = 3, margs.n_routed_experts
+        moes = []
+        with torch.no_grad():
+            for rank in range(4):
+                official.world_size, official.rank = 4, rank
+                moe = official.MoE(layer, margs)
+                for name, param in moe.named_parameters():
+                    value = rank_shard(
+                        ckpt.tensor(f"layers.{layer}.ffn.{name}"), tuple(param.shape), rank, 4
+                    )
+                    if param.dtype == torch.float4_e2m1fn_x2:
+                        value = value.view(torch.float4_e2m1fn_x2)
+                    param.data.copy_(value.to(param.dtype))
+                moes.append(moe)
+        self.assertEqual(
+            [[i for i, e in enumerate(m.experts) if e is not None] for m in moes],
+            [[0, 1], [2, 3], [4, 5], [6, 7]],
+        )
+        gen = torch.Generator().manual_seed(11)
+        spread = 0
+        for trial in range(12):
+            x = torch.randn((1, 1, margs.dim), generator=gen).bfloat16()
+            captured.clear()
+            outs = world.run(*[lambda r=r: moes[r](x.clone()) for r in range(4)])
+            self.assertEqual(len(captured), 1)
+            with torch.no_grad():
+                rows = x.view(-1, margs.dim)
+                weights, indices = moes[0].gate(rows, None)
+                ids = indices[0].tolist()
+                values = []
+                for k, expert in enumerate(ids):
+                    owner = moes[tpn.expert_owner(expert, experts, 4)]
+                    idx, top = torch.tensor([0]), torch.tensor([k])
+                    values.append(owner.experts[expert](rows[idx], weights[idx, top, None]))
+                groups = tpn.expert_group_sums(torch, ids, values, n_experts=experts, world=4)
+                expected = (tpn.reduce_ordered(torch, groups) + moes[0].shared_experts(rows))
+                expected = expected.type_as(x).view(x.shape)
+            spread += len({tpn.expert_owner(e, experts, 4) for e in ids}) > 1
+            for rank in range(4):
+                self.assertTrue(
+                    torch.equal(
+                        captured[0][rank].view(torch.uint8), groups[rank].view(torch.uint8)
+                    ),
+                    (trial, rank),
+                )
+            for out in outs:
+                self.assertTrue(torch.equal(out.view(torch.uint8), expected.view(torch.uint8)))
+        self.assertGreater(spread, 0)
 
     def test_cone_run_equals_full_run(self):
         """Decoder layers restricted to their cones (layer 5 = the last KV source here)."""
@@ -785,7 +1069,11 @@ class OfficialOrchestrationTests(unittest.TestCase):
 
         start_pos == 0 prefill: every owner publishes its own keys before reading them.
         Stepwise decode at an even position: a ratio-2 owner emits no latent and reads the
-        last published cache (layer 5's, the ratio-1 owner, standing in for layer 20)."""
+        last published cache (layer 5's, the ratio-1 owner, standing in for layer 20) in
+        the September source, its own keys in 1017 (stale_index_k_source)."""
+        stale = stale_index_k_source()
+        if stale is None:
+            self.skipTest("model.py is not one of the pinned official sources")
         from transformers import AutoTokenizer
 
         from official_source import Checkpoint, load_official, set_globals
@@ -856,11 +1144,15 @@ class OfficialOrchestrationTests(unittest.TestCase):
             [r[3] for r in decode if r[1] % 2 == 1], [2] * 4
         )  # latent: own keys
         self.assertEqual(
-            [r[3] for r in decode if r[1] % 2 == 0], [5] * 4
-        )  # no latent: stale
+            [r[3] for r in decode if r[1] % 2 == 0], [5 if stale else 2] * 4
+        )  # no latent: stale (September) or own keys (1017)
 
     def test_owner_policy_differs(self):
-        """The stale index_k read changes the selection once compress_len > index_topk."""
+        """The stale index_k read changes the selection once compress_len > index_topk
+        (September source); with 1017 the two policies agree on every row."""
+        stale = stale_index_k_source()
+        if stale is None:
+            self.skipTest("model.py is not one of the pinned official sources")
         tokens = ",".join(map(str, self.tokens))
         official = self.run_tool(
             "policy-official",
@@ -908,7 +1200,7 @@ class OfficialOrchestrationTests(unittest.TestCase):
         self.assertTrue(
             all(rows[:6])
         )  # compress_len <= index_topk: selection-independent
-        self.assertFalse(all(rows))
+        self.assertEqual(all(rows), not stale)
 
     def test_segmented_run_equals_single_run(self):
         tokens = ",".join(map(str, self.tokens[:12]))

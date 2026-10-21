@@ -2,8 +2,13 @@
 
 Uses: run-to-run determinism, R-idx vs official einsum, index-k policies, segment
 chaining, or a Mirage dump written in the same layout (layers/Lxx/<role>.sha256 per-row
-SHA-256, layers/Lxx/<role>.bin rows, final/*.logits.bin).  Exit status 0 only when every
-common role, logits file and greedy id match.
+SHA-256, layers/Lxx/<role>.bin rows, final/*.logits.bin).  Exit status 0 only when both
+traces declare the same tensor-parallel world (receipt ``world``; absent = 2, the TP2
+traces written before world N) and every common role, logits file and greedy id match.
+
+Per-rank roles are named ``rank{r}_<role>`` (``ranks`` in the receipt lists the ranks a
+trace holds: all N for the emulated reference, possibly one for a native rank's dump);
+only roles present in both traces are compared, and ``roles_only_in_a/b`` list the rest.
 """
 
 from __future__ import annotations
@@ -31,11 +36,21 @@ def compare_digests(a: bytes, b: bytes) -> dict:
     }
 
 
+def world(receipt: dict) -> int:
+    return int(receipt.get("world", 2))
+
+
 def compare(a_root: Path, b_root: Path) -> dict:
     ra, rb = load(a_root), load(b_root)
+    keys = ("prompt_mode", "index_k_policy", "indexer_score", "ranks")
+    roles_a, roles_b = set(ra.get("roles", {})), set(rb.get("roles", {}))
     report = {
-        "a": {k: ra.get(k) for k in ("prompt_mode", "index_k_policy", "indexer_score")},
-        "b": {k: rb.get(k) for k in ("prompt_mode", "index_k_policy", "indexer_score")},
+        "a": {k: ra.get(k) for k in keys},
+        "b": {k: rb.get(k) for k in keys},
+        "world": [world(ra), world(rb)],
+        "same_world": world(ra) == world(rb),
+        "roles_only_in_a": sorted(roles_a - roles_b),
+        "roles_only_in_b": sorted(roles_b - roles_a),
         "same_tokens": ra.get("tokens_sha256") == rb.get("tokens_sha256"),
         "same_rows": ra.get("row_positions") == rb.get("row_positions"),
         "generated": [ra.get("generated"), rb.get("generated")],
@@ -43,7 +58,11 @@ def compare(a_root: Path, b_root: Path) -> dict:
         "logits": {},
     }
     base = ra.get("row_positions", [0, 0])[0]
-    ok = report["same_tokens"] and report["generated"][0] == report["generated"][1]
+    ok = (
+        report["same_world"]
+        and report["same_tokens"]
+        and report["generated"][0] == report["generated"][1]
+    )
     for key, meta in sorted(ra.get("roles", {}).items()):
         if meta["kind"] != "row_sha256" or key not in rb.get("roles", {}):
             continue
@@ -94,6 +113,7 @@ def main() -> None:
         args.json.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
     summary = {
         "all_equal": report["all_equal"],
+        "world": report["world"],
         "generated": report["generated"],
         "mismatching_roles_by_layer": dict(
             list(report["mismatching_roles_by_layer"].items())[:8]

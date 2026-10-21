@@ -16,6 +16,7 @@ and its aligned-C16 wrappers in reports/deepseek-v41-flash-admission-20260919):
                 position-N/ directories: layer inputs/outputs, routes, attention KV, Engram
                 KV/hashes, final hidden, logits of every row).
                 reference.py ... --prompt-mode aligned-c16 --all-logits --dump-layers all
+Every frozen Oracle is TP2: the output must be a ``--world 2`` run (receipt ``world``).
 Exit status 0 only if every frozen artifact is reproduced.
 """
 
@@ -50,6 +51,14 @@ class Report:
         )
 
 
+def tp2_report(outputs: list[Path]) -> Report:
+    """A report whose first check is that every output was computed at world 2."""
+    report = Report()
+    worlds = [json.loads(read(o / "receipt.json")).get("world") for o in outputs]
+    report.check("world", all(w == 2 for w in worlds), worlds=worlds)
+    return report
+
+
 def route_rows(output: Path, layer: int) -> np.ndarray:
     data = read(output / "layers" / f"L{layer:02d}" / "route_ids.bin")
     return np.frombuffer(data, np.int32).reshape(-1, 6)
@@ -72,7 +81,7 @@ def logits_detail(a: bytes, b: bytes) -> dict:
 
 
 def position0(frozen: Path, output: Path) -> Report:
-    report = Report()
+    report = tp2_report([output])
     receipt = json.loads(read(frozen / "receipt.json"))
     mine = json.loads(read(output / "receipt.json"))
     for name, role in (
@@ -104,7 +113,7 @@ def position0(frozen: Path, output: Path) -> Report:
 
 
 def generation16(frozen: Path, output: Path) -> Report:
-    report = Report()
+    report = tp2_report([output])
     receipt = json.loads(read(frozen / "receipt.json"))
     mine = json.loads(read(output / "receipt.json"))
     tokens = receipt["token_ids"]
@@ -175,7 +184,7 @@ def ragged(output: Path, layer: int, role: str, dtype) -> list:
 def p513(frozen: Path, outputs: list[Path]) -> Report:
     """Frozen per-chunk directories vs the reference's per-layer rows (one run, or chained
     layer segments: each layer is read from the output that ran it)."""
-    report = Report()
+    report = tp2_report(outputs)
     receipt = json.loads(read(frozen / "receipt.json"))
     report.check(
         "token_ids",

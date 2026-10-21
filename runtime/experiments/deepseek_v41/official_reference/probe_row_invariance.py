@@ -3,7 +3,8 @@
 Groups (random data only, no checkpoint; run in the reference image on one GB10):
 
   rules     the executable models of indexer_order.py against torch 2.13 on the GPU:
-            Indexer head-sum tree over 16 local heads for every c, the BF16 all-reduce,
+            Indexer head-sum tree over 16 (TP2) and 8 (TP4) local heads for every c, the
+            BF16 all-reduce and its four-rank fold R4,
             topk(k = min(512, c), sorted=False) selection sets under heavy ties,
             select_candidate_blocks (top-2048 of 8-position block maxima), the router's
             topk(6) order under ties, and where the official BF16 score einsum changes
@@ -157,26 +158,32 @@ T_SWEEP = list(range(1, 300)) + [
 TREES = ("lanes", "ilp4", "ysplit2", "ysplit4", "ysplit8", "ysplit16")
 
 
-def head_sum_rule(gen, heads: int = 16) -> dict:
+def trees(heads: int) -> tuple:
+    """Candidate trees defined for ``heads`` (a y-split needs at least one head per warp)."""
+    return tuple(o for o in TREES if not o.startswith("ysplit") or int(o[6:]) <= heads)
+
+
+def head_sum_rule(gen, heads: int = 16, trap: float = 2.0**16) -> dict:
     """GPU (relu(einsum) * w).sum(dim=2) of decode-shaped [1, 1, heads, t] scores vs the
     tree model, over many independent draws per t.
 
-    Heads 0 and heads-1 get the same query and weights +2^16 / -2^16: their products
-    cancel exactly, so which small products survive next to them shows the tree.  A t is
-    *resolved* when every candidate tree other than the model's gave a different result
-    on at least one draw."""
+    Heads 0 and heads-1 get the same query and weights +trap / -trap: their products
+    cancel exactly, so which small products survive next to them shows the tree (8 heads
+    use trap 2^8: at 2^16 the few small products are absorbed whole and c = 1 stays
+    unresolved).  A t is *resolved* when every candidate tree other than the model's gave
+    a different result on at least one draw."""
     kv = bf16_rows(gen, (1, max(T_SWEEP), 128), 2.0)
     mismatched, unresolved, orders = [], [], {}
     for t in T_SWEEP:
-        trials = 64 if t <= 4096 else 4 if t <= 131072 else 1
+        trials = 256 if t == 1 else 64 if t <= 4096 else 4 if t <= 131072 else 1
         order = indexer_order.index_head_sum_order(t, heads)
-        survivors = set(TREES)
+        survivors = set(trees(heads))
         for _ in range(trials):
             q = bf16_rows(gen, (1, 1, heads, 128))
             q[:, :, heads - 1] = q[:, :, 0]
             weights = bf16_rows(gen, (1, 1, heads)) * 2.0**-6
-            weights[..., 0] = 2.0**16
-            weights[..., heads - 1] = -(2.0**16)
+            weights[..., 0] = trap
+            weights[..., heads - 1] = -trap
             product = torch.einsum(
                 "bshd,btd->bsht", q, kv[:, :t]
             ).relu_() * weights.unsqueeze(-1)
@@ -212,13 +219,13 @@ def weight_scale_rule(gen) -> dict:
     return {"exact_power_of_two_scaling": bits_equal(official, exact)}
 
 
-def head_sum_trees_distinct(gen, heads: int = 16) -> dict:
+def head_sum_trees_distinct(gen, heads: int = 16, trap: float = 2.0**16) -> dict:
     """Which candidate trees the GPU result equals for a few t (sanity of the probe)."""
     q = bf16_rows(gen, (1, 1, heads, 128))
     q[:, :, heads - 1] = q[:, :, 0]
     weights = bf16_rows(gen, (1, 1, heads)) * 2.0**-6
-    weights[..., 0] = 2.0**16
-    weights[..., heads - 1] = -(2.0**16)
+    weights[..., 0] = trap
+    weights[..., heads - 1] = -trap
     kv = bf16_rows(gen, (1, 70000, 128), 2.0)
     out = {}
     for t in (1, 2, 3, 4, 16, 17, 128, 513, 1000, 2048, 65536):
@@ -229,7 +236,7 @@ def head_sum_trees_distinct(gen, heads: int = 16) -> dict:
         values = product[0, 0].float().cpu().numpy()
         matches = [
             o
-            for o in ("lanes", "ilp4", "ysplit2", "ysplit4", "ysplit8", "ysplit16")
+            for o in trees(heads)
             if indexer_order.index_head_sum(values, o).tobytes() == official.tobytes()
         ]
         out[str(t)] = matches
@@ -249,6 +256,29 @@ def all_reduce_rule(gen) -> dict:
     return {
         "matches_torch_bf16_add": torch_sum.tobytes() == model.tobytes(),
         "neg_zero_pairs_give": float(torch_sum[1000]),
+    }
+
+
+def r4_rule(gen) -> dict:
+    """R4 (four ranks): torch's sequential adds on the GPU == indexer_order.bf16_r4 (BF16)
+    and == the numpy float32 left fold (FP32)."""
+    parts = [bf16_rows(gen, (1 << 20,), 4.0) for _ in range(4)]
+    parts[1][:1000] = -parts[0][:1000]
+    for part in parts:
+        part[1000:1010] = -0.0
+    acc = parts[0]
+    for part in parts[1:]:
+        acc = (acc.float() + part.float()).bfloat16()
+    host = [part.float().cpu().numpy() for part in parts]
+    bf16_ok = acc.float().cpu().numpy().tobytes() == indexer_order.bf16_r4(host).tobytes()
+    wide = [part.float() * 1.001 for part in parts]
+    fold = ((wide[0] + wide[1]) + wide[2]) + wide[3]
+    w = [x.cpu().numpy() for x in wide]
+    fp32_ok = fold.cpu().numpy().tobytes() == (((w[0] + w[1]) + w[2]) + w[3]).tobytes()
+    return {
+        "bf16_matches_model": bf16_ok,
+        "fp32_matches_numpy_fold": fp32_ok,
+        "neg_zero_columns_give": float(acc[1000]),
     }
 
 
@@ -424,13 +454,17 @@ def rules_tests(rec: Recorder, official, seed: int) -> None:
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     rec.run("head_sum_rule_h16", lambda: head_sum_rule(gen, 16))
     rec.run("head_sum_trees_h16", lambda: head_sum_trees_distinct(gen, 16))
+    rec.run("head_sum_rule_h8", lambda: head_sum_rule(gen, 8, 2.0**8))
+    rec.run("head_sum_trees_h8", lambda: head_sum_trees_distinct(gen, 8, 2.0**8))
     rec.run("index_weight_scale_rule", lambda: weight_scale_rule(gen))
     rec.run("bf16_all_reduce_rule", lambda: all_reduce_rule(gen))
+    rec.run("r4_rule", lambda: r4_rule(gen))
     rec.run("topk_selection_rule", lambda: topk_selection_rule(gen))
     rec.run("topk_sorted_order_rule", lambda: topk_sorted_order_rule(gen))
     rec.run("router_rule", lambda: router_rule(official, gen))
     rec.run("candidate_rule", lambda: candidate_rule(official, gen))
     rec.run("index_einsum_column_sweep_h16", lambda: einsum_column_sweep(gen, 16))
+    rec.run("index_einsum_column_sweep_h8", lambda: einsum_column_sweep(gen, 8))
 
 
 # ------------------------------------------------------------ row invariance
