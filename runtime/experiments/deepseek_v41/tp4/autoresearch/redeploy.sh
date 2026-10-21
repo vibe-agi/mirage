@@ -87,6 +87,25 @@ EOF
   return $rc
 }
 
+# CPU-only engine / cursor / replica tests of the integration build (serve or
+# protocol mutations): on spark-bc70 via cpu_test.sh (build tree mounted at its
+# configured path, source tree for fixtures). Exit 1 on any failure.
+tests() {
+  local rc=0 line out
+  while read -r line; do
+    [ -n "$line" ] || continue
+    out=$(ssh -n -o BatchMode=yes $BC "/home/null/tp4-agents/main/cpu_test.sh $line" 2>&1 | tail -1)
+    echo "$out"
+    echo "$out" | grep -q " rc=0 " || rc=1
+  done <<EOF
+session_backend modules/model_runtime/mirage_session_backend_service_test
+cursor_backend modules/model_runtime/mirage_cursor_backend_service_test
+tp2_serving modules/tp2_serving/mirage_tp2_serving_test
+tp2_memory_protocol modules/tp2_serving/mirage_tp2_memory_protocol_test
+EOF
+  return $rc
+}
+
 # Before a stage/release mutation: per host the rank's activation.json and
 # tp4-profile.json, the release serve and target.json, under
 # /home/null/mirage-tp4/snapshots/<name>/ (never overwritten).
@@ -99,6 +118,6 @@ snapshot() {
 
 case "${1:-all}" in
   build) build ;; release) release ;; all) build; release ;;
-  gates) gates ;; snapshot) snapshot "${2:?snapshot name}" ;;
-  *) echo "usage: redeploy.sh build|release|all|gates|snapshot NAME" >&2; exit 2 ;;
+  gates) gates ;; tests) tests ;; snapshot) snapshot "${2:?snapshot name}" ;;
+  *) echo "usage: redeploy.sh build|release|all|gates|tests|snapshot NAME" >&2; exit 2 ;;
 esac
