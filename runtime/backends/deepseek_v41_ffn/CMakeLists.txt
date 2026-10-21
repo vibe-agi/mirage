@@ -858,6 +858,13 @@ target_include_directories(mirage_deepseek_v41_nvfp4_colsplit_layout_test PRIVAT
 target_compile_options(mirage_deepseek_v41_nvfp4_colsplit_layout_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_deepseek_v41_nvfp4_colsplit_layout_test COMMAND mirage_deepseek_v41_nvfp4_colsplit_layout_test)
 set_tests_properties(mirage_deepseek_v41_nvfp4_colsplit_layout_test PROPERTIES LABELS "contract" TIMEOUT 60)
+# The served TP4 layout: MXFP4 colsplit4 (include/.../mxfp4_colsplit.hpp).
+add_executable(mirage_deepseek_v41_mxfp4_colsplit_layout_test tests/v41_mxfp4_colsplit_layout_test.cpp)
+target_compile_features(mirage_deepseek_v41_mxfp4_colsplit_layout_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_mxfp4_colsplit_layout_test PRIVATE include)
+target_compile_options(mirage_deepseek_v41_mxfp4_colsplit_layout_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_mxfp4_colsplit_layout_test COMMAND mirage_deepseek_v41_mxfp4_colsplit_layout_test)
+set_tests_properties(mirage_deepseek_v41_mxfp4_colsplit_layout_test PROPERTIES LABELS "contract" TIMEOUT 60)
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/LICENSES")
 foreach(license DeepSeek-MIT.txt TileLang-MIT.txt CUTLASS-BSD-3-Clause.txt Header-notices.txt Apache-2.0.txt)
