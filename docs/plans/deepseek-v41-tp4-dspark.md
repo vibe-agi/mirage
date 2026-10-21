@@ -27,7 +27,7 @@ Contracts that stay:
 - **Speculation never changes an output byte** (`docs/plans/deepseek-v41-speculative-decode.md` §1). The drafter's
   own arithmetic is free; only verify rows must equal one-row decode rows.
 - **TP4 arithmetic is defined, not emergent**: the official `inference/model.py` at `world_size=4`, every reduction
-  in the rank-ordered fold R4 (§1), plus Mirage's declared substitutions (R-idx, R-own, design §3.7).
+  in the rank-ordered fold R4 (§1), plus Mirage's declared R-idx substitution (design §3.7). R-own is no longer a substitution: the 1017 `Indexer.forward` publishes each owner's own index keys, so official 1017 decode already reads its own keys (M1 finding).
 - **Contract R**: a prefill row equals the C1 decode step at that position.
 - **Rule H**: MemAvailable ≥ 16 GiB per host; no allocation after activation.
 - Two-host TP2 remains buildable as world 2; its frozen digests are the regression gate for every generalized op.
