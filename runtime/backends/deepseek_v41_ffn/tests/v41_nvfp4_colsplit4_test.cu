@@ -632,9 +632,12 @@ bool loopback_gather(void* opaque, const void* input, void* output, std::size_t 
   for (std::uint32_t other = 0; other < kWorld; ++other)
     if (other != peer->rank)
       copied = copied && loop.counts[other] == count &&
-               cudaMemcpy(static_cast<float*>(output) + other * count,
-                          static_cast<const float*>(loop.outputs[other]) + other * count, count * sizeof(float),
-                          cudaMemcpyDeviceToDevice) == cudaSuccess;
+               cudaMemcpyAsync(static_cast<float*>(output) + other * count,
+                               static_cast<const float*>(loop.outputs[other]) + other * count, count * sizeof(float),
+                               cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)) == cudaSuccess;
+  // A device-to-device cudaMemcpy may return before the copy completes: finish
+  // it before the peers may reuse their buffers.
+  copied = cudaStreamSynchronize(static_cast<cudaStream_t>(stream)) == cudaSuccess && copied;
   return loop.meet() && copied;
 }
 bool loopback_side_gather(void* opaque, void* const* outputs, const std::size_t* counts, std::size_t n,

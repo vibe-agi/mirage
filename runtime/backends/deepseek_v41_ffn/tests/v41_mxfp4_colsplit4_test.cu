@@ -402,11 +402,16 @@ struct Exchange {
       sources[r] = this->data[r];
     }
     lock.unlock();
+    // On this rank's stream, then synchronized: a device-to-device cudaMemcpy
+    // may return before the copy completes, and neither this rank's next
+    // kernels (non-blocking stream) nor the peers' next writes to their source
+    // buffers (released by the second meet) may overlap it.
     for (int other = 0; other < kWorld && ok; ++other)
       if (other != rank)
-        ok = cudaMemcpy(static_cast<unsigned char*>(data) + static_cast<std::size_t>(other) * count * 4,
-                        static_cast<const unsigned char*>(sources[other]) + static_cast<std::size_t>(other) * count * 4,
-                        count * 4, cudaMemcpyDeviceToDevice) == cudaSuccess;
+        ok = cudaMemcpyAsync(static_cast<unsigned char*>(data) + static_cast<std::size_t>(other) * count * 4,
+                             static_cast<const unsigned char*>(sources[other]) + static_cast<std::size_t>(other) * count * 4,
+                             count * 4, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    ok = cudaStreamSynchronize(stream) == cudaSuccess && ok;
     lock.lock();
     return meet(lock) && ok;
   }
