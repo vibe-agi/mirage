@@ -121,12 +121,10 @@ _TP4_ENGRAM_KERNEL = "deepseek_v41.engram_streamed.tp4_local.v1"
 _TP4_LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp4_local.v2"
 _TP4_EXPERT_KERNEL = colsplit.TP4_EXPERTS.kernel_id
 _TP4_EXPERT_QUANTIZATION = colsplit.TP4_EXPERTS.quantization_id
-# Declared for the native modules to confirm (M3/M4): TP4 attention keeps the
-# TP2 8 MiB (fewer local heads need no more); the colsplit4 node with the
-# folded shared expert declares the TP2 routed slice plus the TP2 shared
-# workspace (52,480 + 32,000 B); gathered activations and outputs live in the
-# collective buffers, not in node workspace.
-_TP4_EXPERT_WORKSPACE_BYTES = 52_480 + 32_000
+# TP4 attention keeps the TP2 8 MiB (fewer local heads need no more). The
+# colsplit4 node with the folded shared expert declares module M4's
+# mxfp4_colsplit4_workspace_bytes_per_token (mxfp4_colsplit4_plugin.hpp).
+_TP4_EXPERT_WORKSPACE_BYTES = 91_392
 # Resident sources that never enter a rank Package: routed Experts live in the
 # Expert pools, Engram tables are random-access artifacts, bias_vl is vision.
 _NON_RESIDENT_ROLES = frozenset(("engram.embed.weight", "engram.embed.scale", "router.bias_vl"))
@@ -230,13 +228,15 @@ def _tp4_provider_contract(rank: int) -> dict[str, object]:
                                              colsplit.shared_down_rows(4)]},
         "reduction": "r4-rank-ordered-fold-v1",
         "collectives": {
-            "embedding": "bf16-r4-all-reduce", "engram_rows": "bf16-rank0-broadcast-plus-zero",
+            # Engram: rank 0 reads the rows, ranks 1-3 contribute +0, BF16 R4
+            # all-reduce (value + 0 normalizes -0 to +0, as at TP2).
+            "embedding": "bf16-r4-all-reduce", "engram_rows": "bf16-r4-all-reduce",
             "index_score": "bf16-r4-all-reduce", "wo_b": "fp32-r4-all-reduce",
             "routed_experts": "fp32-all-gather-columns",
             "routed_activation": "bf16-all-gather-columns",
             "shared_expert": "fused-into-routed-gathers", "lm_head": "fp32-all-gather"},
         "engram_row_store": ("verified-random-access-artifact-v1" if rank == 0
-                             else "rank0-broadcast-v1"),
+                             else "peer-contributes-zero-v1"),
         "attention_profile": "flash_1017_v1",
     }
 

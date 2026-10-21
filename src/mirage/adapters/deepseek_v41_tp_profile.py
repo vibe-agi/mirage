@@ -4,12 +4,16 @@ docs/plans/deepseek-v41-tp4-dspark.md §2 and §4. Not a pipeline: every rank ru
 all 40 layers on its world-4 shard, so this is separate from
 ``deepseek_v41_pipeline_profile`` (which stays the TP2xPP2 ledger).
 
-Per rank: the Rule H budget of the TP4 rank Plan (1M main slot + 3 x 131,072
-side slots, DSpark reserve, colsplit4 slots), the H1 derivation, and the
-activation with every one of the 15,360 colsplit4 blocks resident and prewarmed
-(the adaptive-full rule of ``4b70b98``: the Arena is pinned anyway). A rank
-whose budget cannot hold all 15,360 blocks fails closed: TP4 has no Expert
-paging. No file is read and no payload identity is admitted here.
+Per rank, exactly what the native TP group admission reads
+(runtime/experiments/deepseek_v41/serve/tp_group_target.cpp): the Rule H
+budget of the TP4 rank Plan (four resident 1,048,576-position banks, no side
+slots, DSpark reserve, colsplit4 slots), the H1 derivation on that host's
+MemTotal, and the activation with every one of the 15,360 colsplit4 blocks
+resident and prewarmed, plus the one-layer stream ring (384 slots): the native
+store write-combines the Arena only for a streaming pool (package_runtime.cpp
+write_combined_arena), and the WC Arena is what reads at device speed on GB10,
+so the ring stays even though prewarm makes every block resident. A rank whose budget cannot hold all blocks fails closed:
+TP4 has no Expert paging. No file is read and no payload identity is admitted.
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ from ..errors import MirageError
 from ..model_package import validate_model_plan
 from ..rule_h import derive_rule_h
 from . import deepseek_v41_nvfp4_colsplit as colsplit
-from .deepseek_v41_budget import SIDE_POSITIONS, SIDE_SLOTS, TP4_LAYER_BLOCKS, deepseek_v41_memory_budget
+from .deepseek_v41_budget import SIDE_POSITIONS, TP4_LAYER_BLOCKS, deepseek_v41_memory_budget
 from .deepseek_v41_plan import deepseek_v41_rank_graph_variant
 
 PROFILE_KIND = "deepseek-v41-tp4-rank-profile"
@@ -29,7 +33,12 @@ GROUP_KIND = "deepseek-v41-tp4-group-profile"
 TP4_HOSTS = ("spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4")  # ring order, rank 0..3
 POSITIONS = 1_048_576
 EXPERT_BLOCKS = 40 * colsplit.EXPERTS
-STREAM_SLOTS = TP4_LAYER_BLOCKS
+STREAM_SLOTS = TP4_LAYER_BLOCKS  # one-layer ring: keeps the write-combined Arena
+MINIMUM_SLOTS = TP4_LAYER_BLOCKS  # Rule H floor: one layer
+RESIDENT_STATES = 4  # four resident 1M banks (the cursor frontend's histories)
+# /proc/meminfo MemTotal per host (2026-10-21).
+TP4_HOST_MEM_TOTAL_BYTES = {"spark-2a59": 127_598_772 * 1024, "spark-33bb": 127_598_768 * 1024,
+                            "spark-bc70": 127_598_772 * 1024, "spark-c4e4": 127_598_768 * 1024}
 # Rule H: MemAvailable >= 16 GiB = the 8 GiB OS floor + this reserve, added to
 # the external baseline exactly as the native and pipeline profiles do.
 ADDITIONAL_HOST_RESERVE_BYTES = 8 * 1024**3
@@ -46,11 +55,16 @@ def _digest(value) -> str:
 
 
 def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str, plan_sha256: str,
-                            resident_pack_bytes: int, mem_total_bytes: int,
-                            dspark_reserve_bytes: int = 0, side_slots: int = SIDE_SLOTS,
-                            side_positions: int = SIDE_POSITIONS,
-                            resident_device_copy: bool = True) -> dict:
-    """One rank's ledger and activation; deterministic in its inputs."""
+                            resident_pack_bytes: int, mem_total_bytes: int | None = None,
+                            dspark_reserve_bytes: int = 0, resident_device_copy: bool = True) -> dict:
+    """One rank's ledger and activation; deterministic in its inputs.
+
+    ``mem_total_bytes`` defaults to the rank's host MemTotal
+    (TP4_HOST_MEM_TOTAL_BYTES); the serve requires its host to have at least it.
+    """
+    if mem_total_bytes is None:
+        _require(type(tp_rank) is int and 0 <= tp_rank < 4, "rank must be 0..3")
+        mem_total_bytes = TP4_HOST_MEM_TOTAL_BYTES[TP4_HOSTS[tp_rank]]
     admitted = validate_model_plan(plan)
     _require(type(tp_rank) is int and 0 <= tp_rank < 4 and plan["identity"]["graph_variant"] ==
              deepseek_v41_rank_graph_variant(tp_rank, attention_profile="flash_1017_v1", tp_world=4),
@@ -66,8 +80,10 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         plan, tp_rank=tp_rank, model_index_sha256=model_index_sha256, plan_sha256=plan_sha256,
         resident_pack_bytes=resident_pack_bytes, expert_block_count=EXPERT_BLOCKS,
         slot_bytes=colsplit.TP4_EXPERTS.slot_bytes, resident_device_copy=resident_device_copy,
-        side_slots=side_slots, side_positions=side_positions, layer_blocks=TP4_LAYER_BLOCKS,
+        side_slots=0, side_positions=SIDE_POSITIONS, resident_states=RESIDENT_STATES,
+        layer_blocks=TP4_LAYER_BLOCKS, stream_slots=STREAM_SLOTS,
         dspark_reserve_bytes=dspark_reserve_bytes)
+    _require(budget["minimum_slots"] == MINIMUM_SLOTS, "Rule H floor differs from one layer")
     # Physical Arena slots: the whole cache plus the one-layer stream ring.
     budget["maximum_slots"] = EXPERT_BLOCKS + STREAM_SLOTS
     budget["external_baseline_bytes"] += ADDITIONAL_HOST_RESERVE_BYTES
@@ -95,8 +111,8 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         "external_baseline_bytes": rule["external_baseline_bytes"] - ADDITIONAL_HOST_RESERVE_BYTES,
         "additional_host_reserve_bytes": ADDITIONAL_HOST_RESERVE_BYTES,
         "resident_bytes": terms.get("resident_device_image", terms.get("resident_mapped", 0)),
-        "session_state_bytes": (terms.get("plan_buffers_main_slot", 0) + terms["aux_slot_state"] +
-                                terms["checkpoints"] + terms["swap_scratch"]),
+        "session_state_bytes": (terms["runtime_state_bank"] + terms["runtime_state_bank_alignment"] +
+                                terms["aux_slot_state"] + terms["checkpoints"] + terms["swap_scratch"]),
         "expert_arena_bytes": (EXPERT_BLOCKS + STREAM_SLOTS) * colsplit.TP4_EXPERTS.slot_bytes,
         "dspark_reserve_bytes": dspark_reserve_bytes,
         "fixed_steady_state_bytes": rule["fixed_steady_state_bytes"],
@@ -106,7 +122,7 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         "schema_version": 1, "kind": PROFILE_KIND, "tp_world": 4, "tp_rank": tp_rank,
         "host": TP4_HOSTS[tp_rank], "attention_profile": "flash_1017_v1",
         "kernel_layout_sha256": colsplit.colsplit4_mxfp4_kernel_layout()["layout_sha256"],
-        "positions": POSITIONS, "side_slots": side_slots, "side_positions": side_positions,
+        "positions": POSITIONS, "resident_states": RESIDENT_STATES, "side_slots": 0,
         "expert_block_count": EXPERT_BLOCKS, "slot_bytes": colsplit.TP4_EXPERTS.slot_bytes,
         "slot_count": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS, "full_expert_residency": True,
         "memory_budget": budget, "memory_budget_sha256": _digest(budget), "rule_h": rule,
@@ -115,7 +131,6 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
             "plan": copy.deepcopy(plan), "model_index_sha256": model_index_sha256,
             "plan_sha256": plan_sha256, "resident_pack_bytes": resident_pack_bytes,
             "mem_total_bytes": mem_total_bytes, "dspark_reserve_bytes": dspark_reserve_bytes,
-            "side_slots": side_slots, "side_positions": side_positions,
             "resident_device_copy": resident_device_copy},
     }
     result["profile_sha256"] = _digest(result)

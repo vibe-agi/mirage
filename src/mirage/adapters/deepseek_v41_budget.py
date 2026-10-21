@@ -247,6 +247,7 @@ def deepseek_v41_memory_budget(
     prefill_workspace: dict[str, int] | None = None,
     layer_blocks: int = STREAMING_RING_SLOTS,
     dspark_reserve_bytes: int = 0,
+    stream_slots: int | None = None,
 ) -> dict[str, object]:
     """Rule H document for one rank Package (bound to its root and Plan).
 
@@ -255,11 +256,19 @@ def deepseek_v41_memory_budget(
     TP2 column split: the halves of all 384; TP4 colsplit4: 384).
     ``dspark_reserve_bytes`` reserves the DSpark drafter (T-B) package; the
     term is always present at TP4 (0 by default) and at TP2 only when set.
+    ``stream_slots`` (TP4 only) is the prefill streaming ring: one layer (384)
+    or 0 when the store holds every block (no ring is allocated); the minimum
+    cache stays one layer either way.
     """
     world = _plan_world(plan)
     if type(layer_blocks) is not int or layer_blocks not in (
             (STREAMING_RING_SLOTS, 2 * STREAMING_RING_SLOTS) if world == 2 else (TP4_LAYER_BLOCKS,)):
         raise MirageError("DeepSeek Rule H layer blocks must be 192 (EP2) or 384 (column split)")
+    if stream_slots is None:
+        stream_slots = layer_blocks
+    if type(stream_slots) is not int or stream_slots not in (
+            (layer_blocks,) if world == 2 else (0, TP4_LAYER_BLOCKS)):
+        raise MirageError("DeepSeek Rule H stream slots must be one layer (TP4: or 0 when fully resident)")
     if type(dspark_reserve_bytes) is not int or not 0 <= dspark_reserve_bytes < 1 << 63:
         raise MirageError("DeepSeek Rule H DSpark reserve must be a non-negative integer")
     validation = validate_model_plan(plan)
@@ -466,7 +475,7 @@ def deepseek_v41_memory_budget(
         "slot_bytes": slot_bytes,
         "minimum_slots": layer_blocks,
         "maximum_slots": expert_block_count,
-        "stream_slots": layer_blocks,
+        "stream_slots": stream_slots,
         "external_baseline_bytes": external,
         "os_floor_bytes": OS_FLOOR_BYTES,
         "terms": terms,
