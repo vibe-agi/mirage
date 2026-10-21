@@ -811,6 +811,16 @@ target_compile_options(mirage_deepseek_v41_prefill_colsplit_waves_test PRIVATE -
 add_test(NAME mirage_deepseek_v41_prefill_colsplit_waves_test COMMAND mirage_deepseek_v41_prefill_colsplit_waves_test)
 set_tests_properties(mirage_deepseek_v41_prefill_colsplit_waves_test PROPERTIES LABELS "contract" TIMEOUT 60)
 
+# CPU gate of the colsplit2 / colsplit4 layouts (include/.../nvfp4_colsplit.hpp):
+# plan numbers, piece copies of whole tiles, world 2 == colsplit2, and the
+# routed group sums against an EP-N owner model.
+add_executable(mirage_deepseek_v41_nvfp4_colsplit_layout_test tests/v41_nvfp4_colsplit_layout_test.cpp)
+target_compile_features(mirage_deepseek_v41_nvfp4_colsplit_layout_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_nvfp4_colsplit_layout_test PRIVATE include)
+target_compile_options(mirage_deepseek_v41_nvfp4_colsplit_layout_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_nvfp4_colsplit_layout_test COMMAND mirage_deepseek_v41_nvfp4_colsplit_layout_test)
+set_tests_properties(mirage_deepseek_v41_nvfp4_colsplit_layout_test PROPERTIES LABELS "contract" TIMEOUT 60)
+
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/LICENSES")
 foreach(license DeepSeek-MIT.txt TileLang-MIT.txt CUTLASS-BSD-3-Clause.txt Header-notices.txt Apache-2.0.txt)
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/aot/licenses/${license}"
