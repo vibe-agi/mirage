@@ -850,6 +850,24 @@ target_compile_options(mirage_deepseek_v41_prefill_colsplit_waves_test PRIVATE -
 add_test(NAME mirage_deepseek_v41_prefill_colsplit_waves_test COMMAND mirage_deepseek_v41_prefill_colsplit_waves_test)
 set_tests_properties(mirage_deepseek_v41_prefill_colsplit_waves_test PROPERTIES LABELS "contract" TIMEOUT 60)
 
+# The served TP4 FFN: MXFP4 colsplit4 + fused shared Expert, decode and
+# prefill, four ranks in lockstep against the admitted EP2 MXFP4 cubins over
+# the full blocks (--checkpoint DIR: official 1017 tensors).
+add_executable(mirage_deepseek_v41_mxfp4_colsplit4_test tests/v41_mxfp4_colsplit4_test.cu)
+add_dependencies(mirage_deepseek_v41_mxfp4_colsplit4_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_mxfp4_colsplit4_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_mxfp4_colsplit4_test PRIVATE include cuda)
+target_link_libraries(mirage_deepseek_v41_mxfp4_colsplit4_test PRIVATE
+  mirage_deepseek_v41_prefill_ffn mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_compile_options(mirage_deepseek_v41_mxfp4_colsplit4_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_mxfp4_colsplit4_test_decode
+  COMMAND mirage_deepseek_v41_mxfp4_colsplit4_test --decode)
+add_test(NAME mirage_deepseek_v41_mxfp4_colsplit4_test_prefill
+  COMMAND mirage_deepseek_v41_mxfp4_colsplit4_test --prefill)
+set_tests_properties(mirage_deepseek_v41_mxfp4_colsplit4_test_decode
+  mirage_deepseek_v41_mxfp4_colsplit4_test_prefill PROPERTIES LABELS "cuda;sm121" TIMEOUT 3600)
+
 # CPU gate of the colsplit2 / colsplit4 layouts (include/.../nvfp4_colsplit.hpp):
 # plan numbers, piece copies of whole tiles, world 2 == colsplit2, and the
 # routed group sums against an EP-N owner model.
