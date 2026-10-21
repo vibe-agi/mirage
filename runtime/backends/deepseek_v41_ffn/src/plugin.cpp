@@ -1552,6 +1552,10 @@ void* create_resident(const void* opaque,
          mirage_v41_sparse_attention_prepare() != cudaSuccess)) {
       return reject(reason, "DeepSeek TP local-half kernels preload failed"), nullptr;
     }
+    if (world == 4 && need_attention && instance->aot_fp8_gemm) {
+      return reject(reason, "DeepSeek TP4 wo_b (K 2048) has no admitted cubin: "
+                            "unset MIRAGE_V41_AOT_FP8_GEMM"), nullptr;
+    }
     if (local && need_attention) {
       if (max_positions == 0 ||
           max_positions > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
