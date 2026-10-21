@@ -264,7 +264,7 @@ int ffn_side_gather(void* opaque, void* const* rows, const size_t* words, size_t
 
 // The colsplit4 package's kernel id (plan deepseek-v41-tp4-dspark.md §3.1; M4
 // owns its layout constants, including the slot bytes checked by V6's create).
-constexpr char colsplit4_kernel_id[] = "deepseek_v41.nvfp4_routed_expert.colsplit4.v1";
+constexpr const char* colsplit4_kernel_id = native::colsplit4::kernel_id;
 
 // Column-split Expert packages (every rank holds its column slice of every
 // Expert: colsplit2 at world 2, colsplit4 at world 4) run the V6 column split;
@@ -953,8 +953,12 @@ class V41Model final : public JointModelPort {
       check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer), static_cast<int>(config_.sub_chunk_rows)) <=
                 layout_.phase_bytes,
             "V5 span workspace exceeds the phase region at layer " + std::to_string(layer));
-    const auto ffn_bytes = mirage_v41_prefill_ffn_workspace_bytes_for(
-        config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs);
+    const auto ffn_bytes =
+        config_.colsplit
+            ? mirage_v41_prefill_ffn_workspace_bytes_colsplit(static_cast<int>(world_),
+                                                              static_cast<int>(config_.super_chunk_rows), wave_pairs)
+            : mirage_v41_prefill_ffn_workspace_bytes_for(config_.expert_backend,
+                                                         static_cast<int>(config_.super_chunk_rows), wave_pairs);
     check(ffn_bytes != 0 && ffn_bytes <= layout_.phase_bytes, "V6 FFN workspace exceeds the phase region");
     if (config_.colsplit) {
       // The FFN's own TP-N gathers, bound to the prefill stream as the driver's.
@@ -965,7 +969,8 @@ class V41Model final : public JointModelPort {
       split.opaque = static_cast<CollectivePort*>(ffn_collective_.get());
       split.all_gather = ffn_gather;
       split.side_gather = inputs.collectives.side_gather_fp32 != nullptr ? ffn_side_gather : nullptr;
-      set_entry_world(split, world_, "MirageV41PrefillColsplit");
+      split.world = static_cast<int>(world_);
+      split.block_bytes = native::colsplit_n::slot_bytes(world_);
       rt(mirage_v41_prefill_ffn_create_colsplit(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, &split,
                                                 array_base(layout_.phase), layout_.phase_bytes, &ffn_),
          "V6 create failed");
