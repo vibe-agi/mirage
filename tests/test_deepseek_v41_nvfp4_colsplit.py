@@ -85,72 +85,114 @@ def test_colsplit_block_is_a_literal_cut_of_the_full_block():
 
 
 # ---- colsplit4 (TP4, docs/plans/deepseek-v41-tp4-dspark.md §3.1) ------------
-# Module M4's `namespace colsplit4` (identity + plan numbers of colsplit_n at
-# world 4), mirrored by deepseek_v41_nvfp4_colsplit.COLSPLIT4 / colsplit_n.
+# The selected TP4 layout is the official MXFP4 cut (c.TP4_EXPERTS, module M2),
+# defined natively by module M4 in mxfp4_colsplit.hpp, namespace
+# mxfp4_colsplit4: ids and scalars as constants, per-rank offsets as constexpr
+# functions pinned by static_asserts. Both sides are checked here.
 
-C4 = c.COLSPLIT4
-HEADER_C4 = {
-    "ranks": 4, "group_experts": 96, "up_rows_max": 640, "down_rows": 1280,
-    "up_span_wide": 1_843_208, "up_span_narrow": 1_474_568, "down_span": 1_658_888,
-    "payload_wide": 5_345_304, "payload_narrow": 4_608_024, "slot_bytes": 5_349_376,
-    "alignment": 4096,
-}
-# M4's section verbatim (tp4/m4-ffn 7a5ec27), the parser's reference input.
-REFERENCE_C4_SECTION = """
-namespace mirage::backends::deepseek_v41_ffn::colsplit4 {
+T4 = c.TP4_EXPERTS
+C4 = c.COLSPLIT4  # the earlier NVFP4 mirror (geometry only)
+MX_HEADER = HEADER.with_name("mxfp4_colsplit.hpp")
+MX_STRINGS = {"kernel_id": T4.kernel_id, "layout_id": T4.layout_id,
+              "quantization_id": T4.quantization_id, "full_kernel_id": T4.full_kernel_id}
+MX_SCALARS = {"ranks": 4, "group_experts": 96, "hidden": 5120, "intermediate": 2304,
+              "full_block_bytes": 18_800_640, "alignment": 4096, "slot_bytes": 5_050_368,
+              "down_rows": 1280}
 
-// (`const char`: tests/test_deepseek_v41_nvfp4_colsplit.py reads the colsplit2
-// `inline constexpr char` ids from this whole header.)
-inline constexpr const char kernel_id[] = "deepseek_v41.nvfp4_routed_expert.colsplit4.v1";
-inline constexpr const char layout_id[] = "mirage.nvfp4.cutlass.sm121.colsplit4.v1";
+
+def _span(rank, projection):
+    return sum(T4.rows(projection, rank)[1] * view.row_bytes for view in T4.views
+               if view.role.startswith(projection))
+
+
+def _python_function(name, args):
+    if name == "view_offset":
+        return T4.view_offset(*args)
+    if name == "full_offset":
+        return sum(view.row_bytes * (5120 if view.role.startswith("w2") else 2304)
+                   for view in T4.views[:args[0]])
+    if name == "payload_bytes":
+        return T4.useful_bytes(*args)
+    raise AssertionError(name)
+
+
+def _check_mxfp4_section(text):
+    section = _namespace(text, "mxfp4_colsplit4")
+    if section is None:
+        pytest.skip("mxfp4_colsplit.hpp (namespace mxfp4_colsplit4, module M4) is not in this tree; "
+                    f"expected kernel id {T4.kernel_id}")
+    strings = dict(re.findall(_STRINGS, section))
+    scalars = _numbers(section, _SCALARS)
+    assert {k: strings.get(k) for k in MX_STRINGS} == MX_STRINGS
+    assert {k: scalars.get(k) for k in MX_SCALARS} == MX_SCALARS
+    asserted = re.findall(r"(view_offset|full_offset|payload_bytes)\(([0-9, ]+)\) == ([0-9']+)", section)
+    assert len(asserted) >= 8, "mxfp4_colsplit4 has too few pinned offsets"
+    for name, args, value in asserted:
+        numbers = tuple(int(item) for item in args.split(","))
+        assert _python_function(name, numbers) == int(value.replace("'", "")), (name, numbers)
+
+
+REFERENCE_MX_SECTION = """
+namespace mirage::backends::deepseek_v41_ffn::mxfp4_colsplit4 {
+inline constexpr const char kernel_id[] = "deepseek_v41.fp4_routed_expert.colsplit4.v1";
+inline constexpr const char layout_id[] = "mirage.mxfp4.sm121.colsplit4.v1";
+inline constexpr const char quantization_id[] = "fp4-e2m1-ue8m0-group32-v1";
+inline constexpr const char full_kernel_id[] = "deepseek_v41.fp4_routed_expert.v1";
 inline constexpr std::uint32_t ranks = 4;
 inline constexpr std::uint32_t group_experts = 96;
-// W1/W3 rows per rank 640/640/512/512 from 0/640/1280/1792; W2 1280 from 1280 r.
-inline constexpr std::size_t up_rows_max = 640;
-inline constexpr std::size_t down_rows = 1280;
-// Projection spans: W1/W3 1,843,208 (ranks 0/1) or 1,474,568 (ranks 2/3), W2 1,658,888.
-inline constexpr std::size_t up_span_wide = 1'843'208;
-inline constexpr std::size_t up_span_narrow = 1'474'568;
-inline constexpr std::size_t down_span = 1'658'888;
-// Payload 5,345,304 (ranks 0/1) or 4,608,024 (ranks 2/3); uniform slot 1306 * 4096.
-inline constexpr std::size_t payload_wide = 5'345'304;
-inline constexpr std::size_t payload_narrow = 4'608'024;
-inline constexpr std::size_t slot_bytes = 5'349'376;
+inline constexpr std::size_t hidden = 5120;
+inline constexpr std::size_t intermediate = 2304;
+inline constexpr std::size_t full_block_bytes = 18'800'640;
 inline constexpr std::size_t alignment = 4096;
-
-}  // namespace mirage::backends::deepseek_v41_ffn::colsplit4
+inline constexpr std::size_t slot_bytes = 5'050'368;  // 1233 * 4096; payload 5,048,320 (ranks 0/1)
+inline constexpr std::size_t down_rows = 1280;
+static_assert(full_offset(1) == 5'898'240 && full_offset(2) == 6'266'880 && full_offset(3) == 12'165'120 &&
+              full_offset(4) == 12'533'760 && full_offset(5) == 18'432'000 && full_offset(6) == full_block_bytes);
+static_assert(view_offset(5, 0) == 4'945'920 && view_offset(5, 2) == 4'270'080 &&
+              payload_bytes(0) == 5'048'320 && payload_bytes(2) == 4'352'000);
+}  // namespace mirage::backends::deepseek_v41_ffn::mxfp4_colsplit4
 """
 
 
-def _check_colsplit4_section(text):
-    section = _namespace(text, "colsplit4")
-    if section is None:
-        pytest.skip("nvfp4_colsplit.hpp has no colsplit4 section yet (module M4, branch tp4/m4-ffn); "
-                    f"expected namespace {_NS}colsplit4 with kernel id {C4.kernel_id}")
-    strings = dict(re.findall(_STRINGS, section))
-    scalars = _numbers(section, _SCALARS)
-    assert (strings.get("kernel_id"), strings.get("layout_id")) == (C4.kernel_id, C4.layout_id)
-    missing = sorted(set(HEADER_C4) - set(scalars))
-    assert not missing, f"colsplit4 header lacks constants: {missing}"
-    assert {k: scalars[k] for k in HEADER_C4} == HEADER_C4
+def test_tp4_mxfp4_python_mirror_matches_cpp_header():
+    if not MX_HEADER.exists():
+        pytest.skip(f"{MX_HEADER.name} (module M4, branch tp4/m4-ffn) is not in this tree yet")
+    _check_mxfp4_section(MX_HEADER.read_text())
 
 
-def test_colsplit4_python_mirror_matches_cpp_header():
-    _check_colsplit4_section(HEADER.read_text())
-
-
-def test_colsplit4_header_parser_accepts_m4s_section_and_rejects_drift():
-    header = HEADER.read_text()
-    if _namespace(header, "colsplit4") is None:
-        header += REFERENCE_C4_SECTION
-    _check_colsplit4_section(header)
-    _header_constants(header)  # colsplit2 parsing is scoped and unaffected by colsplit4
+def test_mxfp4_header_parser_accepts_the_reference_section_and_rejects_drift():
+    text = MX_HEADER.read_text() if MX_HEADER.exists() else REFERENCE_MX_SECTION
+    _check_mxfp4_section(text)
     with pytest.raises(AssertionError):
-        _check_colsplit4_section(header.replace("5'349'376", "5'050'368"))
+        _check_mxfp4_section(text.replace("5'050'368", "5'349'376"))
+    with pytest.raises(AssertionError):
+        _check_mxfp4_section(text.replace("view_offset(5, 2) == 4'270'080", "view_offset(5, 2) == 4'945'920"))
 
 
-def test_colsplit4_python_constants_match_colsplit_n():
-    assert {name: getattr(C4, name) for name in HEADER_C4} == HEADER_C4
+def test_tp4_layout_numbers_match_the_header_names():
+    assert (T4.kernel_id, T4.layout_id, T4.quantization_id) == (
+        "deepseek_v41.fp4_routed_expert.colsplit4.v1", "mirage.mxfp4.sm121.colsplit4.v1",
+        "fp4-e2m1-ue8m0-group32-v1")
+    assert {"ranks": T4.ranks, "group_experts": T4.group_experts,
+            "up_rows_max": T4.rows("w1", 0)[1], "down_rows": T4.down_rows,
+            "up_span_wide": _span(0, "w1"), "up_span_narrow": _span(2, "w3"),
+            "down_span": _span(3, "w2"), "payload_wide": T4.useful_bytes(1),
+            "payload_narrow": T4.useful_bytes(2), "slot_bytes": T4.slot_bytes,
+            "alignment": T4.alignment} == {
+        "ranks": 4, "group_experts": 96, "up_rows_max": 640, "down_rows": 1280,
+        "up_span_wide": 1_740_800, "up_span_narrow": 1_392_640, "down_span": 1_566_720,
+        "payload_wide": 5_048_320, "payload_narrow": 4_352_000, "slot_bytes": 5_050_368,
+        "alignment": 4096}
+    # Per-rank view offsets (w1, w1 scale, w2, w2 scale, w3, w3 scale).
+    assert [T4.view_offset(i, 0) for i in range(6)] == [0, 1_638_400, 1_740_800, 3_215_360,
+                                                       3_307_520, 4_945_920]
+    assert [T4.view_offset(i, 2) for i in range(6)] == [0, 1_310_720, 1_392_640, 2_867_200,
+                                                       2_959_360, 4_270_080]
+
+
+def test_nvfp4_colsplit_n_mirror_constants():
+    assert (C4.up_span_wide, C4.up_span_narrow, C4.down_span, C4.slot_bytes) == (
+        1_843_208, 1_474_568, 1_658_888, 5_349_376)
     assert (C4.kernel_id, C4.layout_id, C4.compiler_id, C4.full_kernel_id) == (
         "deepseek_v41.nvfp4_routed_expert.colsplit4.v1", "mirage.nvfp4.cutlass.sm121.colsplit4.v1",
         "mirage.deepseek_v41.nvfp4.colsplit4.v1", "deepseek_v41.nvfp4_routed_expert.v1")
