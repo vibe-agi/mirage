@@ -8,9 +8,16 @@ emulation (threads, layer-major passes, replayed ``shared_attn``) to produce the
 logits, greedy tokens and per-layer state bit for bit -- with ``index_topk`` small enough
 that the official stale ``index_k`` read at even positions changes the selection.
 
+World 4 (TP4): the same official ``Transformer`` under ``torchrun`` with four gloo ranks,
+every SUM all-reduce realized as a real all-gather plus the rank-ordered fold (R4, the
+TP4 plan's defined reduction), against the emulation's ``--world 4``; and the official MoE
+at world 4 against colsplit4's group sums.  The TP4 fixture has 32 index heads (8 per rank).
+
 Needs the pinned official source: set DEEPSEEK_V41_OFFICIAL to a directory with
 inference/{model,engram}.py (tests that need it skip otherwise).  Run inside the
-mirage-build-env image: python3 test_reference.py
+mirage-build-env image: python3 test_reference.py.  Without ``transformers`` (the CPU
+dependency set) a fixture stand-in for ``AutoTokenizer`` over ``tokenizers`` is used.
+These are CPU-override runs (STUB_KERNEL): no official TileLang kernel executes.
 """
 
 from __future__ import annotations
@@ -198,6 +205,43 @@ TINY_CONFIG = {
     "image_token_id": 500,
 }
 
+TP4_CONFIG = dict(TINY_CONFIG, index_n_heads=32)
+
+TRANSFORMERS_STANDIN = r'''
+"""Fixture stand-in for transformers.AutoTokenizer (CPU tests without transformers): the
+WordLevel test tokenizer through ``tokenizers``, exposing what engram.py reads."""
+from pathlib import Path
+
+
+class _FastTokenizer:
+    def __init__(self, root):
+        from tokenizers import Tokenizer
+
+        self.backend_tokenizer = Tokenizer.from_file(str(Path(root) / "tokenizer.json"))
+
+    def __len__(self):
+        return self.backend_tokenizer.get_vocab_size(with_added_tokens=True)
+
+
+class AutoTokenizer:
+    @staticmethod
+    def from_pretrained(root, local_files_only=True, **_kwargs):
+        return _FastTokenizer(root)
+'''
+
+
+def fixture_modules(directory: Path) -> list[str]:
+    """Import paths for test-only stand-ins of packages the CPU environment lacks."""
+    import importlib.util
+
+    if importlib.util.find_spec("transformers") is not None:
+        return []
+    package = directory / "fixture_modules" / "transformers"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text(TRANSFORMERS_STANDIN)
+    return [str(package.parent)]
+
+
 SYNTHETIC_REFERENCE_BOOTSTRAP = r'''
 """Run the real CLI with an explicitly unverified September CPU fixture loader."""
 import runpy, sys
@@ -230,22 +274,42 @@ runpy.run_path(str(script), run_name="__main__")
 '''
 
 
-OFFICIAL_TP2_LOOP = r'''
-"""Unmodified official Transformer under torchrun (gloo), convert.py-style shards."""
+OFFICIAL_TP_LOOP = r'''
+"""Unmodified official Transformer under torchrun (gloo), convert.py-style shards.
+
+World 2: gloo's own SUM all-reduce (a + b).  World 4: every SUM all-reduce is a real gloo
+all-gather followed by the rank-ordered fold (R4), the TP4 plan's defined reduction."""
 import json, sys
 from pathlib import Path
 import torch
 import torch.distributed as dist
 sys.path.insert(0, sys.argv[1])
 import engine
+import tpn
 from official_source import Checkpoint, load_official
 from transformers import AutoTokenizer
 
 root, output, stub = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
 tokens, decode, prefill = json.loads(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
 dist.init_process_group("gloo")
-rank = dist.get_rank()
+rank, world = dist.get_rank(), dist.get_world_size()
 official, _, _ = load_official(root, kernel_override=stub, verify=False)
+
+
+class GatherFoldDist:
+    """torch.distributed with SUM all-reduce = all_gather + rank-ordered fold."""
+
+    def __getattr__(self, name):
+        return getattr(dist, name)
+
+    def all_reduce(self, tensor, op=None, group=None, async_op=False):
+        parts = [torch.empty_like(tensor) for _ in range(world)]
+        dist.all_gather(parts, tensor.contiguous())
+        tensor.copy_(tpn.reduce_ordered(torch, parts))
+
+
+if world > 2:
+    official.dist = GatherFoldDist()
 torch.set_default_dtype(torch.bfloat16)
 config = json.loads((root / "inference" / "config.json").read_text())
 args = official.ModelArgs(**{**config, "max_batch_size": 1, "max_seq_len": 64, "temperature": 0.0})
@@ -259,7 +323,7 @@ with torch.no_grad():
             value = engine.fold_wo_a(ckpt.tensor(name), ckpt.tensor(name.replace("weight", "scale")))
         else:
             value = ckpt.tensor(name)
-        value = engine.rank_shard(value, tuple(param.shape), rank)
+        value = engine.rank_shard(value, tuple(param.shape), rank, world)
         if param.dtype == torch.float4_e2m1fn_x2:
             value = value.view(torch.float4_e2m1fn_x2)
         param.data.copy_(value.to(param.dtype))
@@ -359,17 +423,23 @@ def checkpoint_tensor(name: str, param, generator) -> dict:
     return {name: randn(*shape, scale=scale).bfloat16()}
 
 
-def make_tiny_root(directory: Path, source: Path, stub_kernel: Path) -> Path:
+def make_tiny_root(
+    directory: Path,
+    source: Path,
+    stub_kernel: Path,
+    config: dict = TINY_CONFIG,
+    name: str = "tiny-v41",
+) -> Path:
     from official_source import load_official, set_globals
 
-    root = directory / "tiny-v41"
+    root = directory / name
     (root / "inference").mkdir(parents=True)
-    for name in ("model.py", "engram.py"):
-        shutil.copy(source / "inference" / name, root / "inference" / name)
+    for file in ("model.py", "engram.py"):
+        shutil.copy(source / "inference" / file, root / "inference" / file)
     (root / "inference" / "kernel.py").write_text(
         "raise ImportError('use --kernel-override')\n"
     )
-    (root / "inference" / "config.json").write_text(json.dumps(TINY_CONFIG))
+    (root / "inference" / "config.json").write_text(json.dumps(config))
     make_tokenizer(root)
     official, _, _ = load_official(root, kernel_override=stub_kernel, verify=False)
     from transformers import AutoTokenizer
@@ -377,7 +447,7 @@ def make_tiny_root(directory: Path, source: Path, stub_kernel: Path) -> Path:
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
     engram = sys.modules["engram"]
     _, compressed = engram.build_compressed_token_map(tokenizer)
-    config = dict(TINY_CONFIG, engram_compressed_vocab_size=compressed)
+    config = dict(config, engram_compressed_vocab_size=compressed)
     (root / "inference" / "config.json").write_text(json.dumps(config))
     set_globals(official, torch, world=1, rank=0)
     torch.set_default_dtype(torch.bfloat16)
@@ -568,7 +638,12 @@ class OfficialOrchestrationTests(unittest.TestCase):
         cls.directory = Path(tempfile.mkdtemp(prefix="v41-reference-test-"))
         cls.stub = cls.directory / "stub_kernel.py"
         cls.stub.write_text(STUB_KERNEL)
+        cls.extra_paths = fixture_modules(cls.directory)
+        sys.path[1:1] = cls.extra_paths
         cls.root = make_tiny_root(cls.directory, official_root(), cls.stub)
+        cls.root4 = make_tiny_root(
+            cls.directory, official_root(), cls.stub, TP4_CONFIG, "tiny-v41-tp4"
+        )
         cls.tokens = [
             5,
             17,
@@ -602,11 +677,12 @@ class OfficialOrchestrationTests(unittest.TestCase):
 
     def env(self):
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join([str(HERE)] + sys.path[1:])
+        env["PYTHONPATH"] = os.pathsep.join([str(HERE)] + self.extra_paths + sys.path[1:])
         env["OMP_NUM_THREADS"] = "1"
         return env
 
-    def run_tool(self, name: str, *extra: str) -> Path:
+    def run_tool(self, name: str, *extra: str, root: Path | None = None) -> Path:
+        root = root or self.root
         output = self.directory / name
         command = [
             sys.executable,
@@ -614,7 +690,7 @@ class OfficialOrchestrationTests(unittest.TestCase):
             SYNTHETIC_REFERENCE_BOOTSTRAP,
             str(HERE),
             str(self.stub),
-            str(self.root),
+            str(root),
             str(output),
             "--device",
             "cpu",
@@ -630,23 +706,30 @@ class OfficialOrchestrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-6000:])
         return output
 
-    def official_tp2(
-        self, name: str, tokens: list, decode: int, prefill: int = 0
+    def official_tp(
+        self,
+        name: str,
+        tokens: list,
+        decode: int,
+        prefill: int = 0,
+        *,
+        world: int = 2,
+        root: Path | None = None,
     ) -> dict:
-        script = self.directory / "official_tp2_loop.py"
-        script.write_text(OFFICIAL_TP2_LOOP)
+        script = self.directory / "official_tp_loop.py"
+        script.write_text(OFFICIAL_TP_LOOP)
         output = self.directory / f"{name}.pt"
         command = [
             sys.executable,
             "-m",
             "torch.distributed.run",
             "--nproc-per-node",
-            "2",
+            str(world),
             "--master-port",
-            str(29600 + len(name)),
+            str(29600 + 7 * world + len(name)),
             str(script),
             str(HERE),
-            str(self.root),
+            str(root or self.root),
             str(output),
             str(self.stub),
             json.dumps(tokens),
@@ -681,7 +764,7 @@ class OfficialOrchestrationTests(unittest.TestCase):
             "--index-k-policy",
             "official",
         )
-        official = self.official_tp2("official", self.tokens, 3)
+        official = self.official_tp("official", self.tokens, 3)
         receipt = json.loads((output / "receipt.json").read_text())
         self.assertGreater(len(receipt["passes"]), 1)
         self.assertEqual(receipt["generated"], official["generated"])
@@ -727,7 +810,7 @@ class OfficialOrchestrationTests(unittest.TestCase):
             "--index-k-policy",
             "official",
         )
-        official = self.official_tp2("official-c16", tokens, 2, prefill=16)
+        official = self.official_tp("official-c16", tokens, 2, prefill=16)
         receipt = json.loads((output / "receipt.json").read_text())
         self.assertEqual(receipt["generated"], official["generated"])
         for step in range(3):

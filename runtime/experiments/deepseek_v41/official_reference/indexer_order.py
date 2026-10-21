@@ -4,12 +4,28 @@ Mirage must reproduce these library behaviours bit for bit (contract R); each mo
 validated against the GPU by ``probe_rules.py`` (results in the V1 report).  For one
 decode query at position p of a layer with compress ratio r (c = (p + 1) // r rows):
 
-A. Indexer score, per TP2 rank (16 local heads):
+A. Indexer score, per rank of world N (32 / N local heads: 16 at TP2, 8 at TP4):
    ``s_h[t] = bf16(einsum)``  (R-idx: the pinned kernel), ``x_h[t] = bf16(relu(s_h[t]) *
    w_h)`` with ``w_h = bf16(weights_proj(x)[h] * 2**-6)``, then ``score_r[t] = bf16(sum_h
    x_h[t])`` in torch's reduction order for (c, heads): ``index_head_sum_order`` /
-   ``index_head_sum``.  The ranks' scores are then all-reduced in BF16:
-   ``score[t] = bf16(score_0[t] + score_1[t])`` (``bf16_all_reduce``).
+   ``index_head_sum``.  The ranks' scores are then all-reduced in BF16 by R4, the
+   rank-ordered fold rounded after every add: ``bf16_r4`` (= ``bf16_all_reduce``, one
+   rounding of the exact sum, at N = 2); ``index_score`` is the whole of A.
+
+   The head-sum trees (Reduce.cuh of a contiguous [1, 1, H, c] BF16 tensor, sum(dim=2)):
+     c = 1, "lanes" (block.x over the heads, warp shuffles with decreasing offsets):
+       H = 16: s_h = 0 + x_h; s_h += s_{h+8}; s_h += s_{h+4}; s_h += s_{h+2}; s_0 + s_1
+       H = 8:  s_h = 0 + x_h; s_h += s_{h+4}; s_h += s_{h+2}; s_0 + s_1
+     c >= 2, "ilp4" (one thread per output column, vt0 = 4 interleaved accumulators):
+       H = 16: acc_i = (((0 + x_i) + x_{i+4}) + x_{i+8}) + x_{i+12}
+       H = 8:  acc_i = (0 + x_i) + x_{i+4}
+       then ((acc_0 + acc_1) + acc_2) + acc_3, one RN to BF16.
+   H = 16 was probed on GB10 (torch 2.13).  H = 8 is derived from the same source: with
+   values_per_thread = H = 8 < min(16 block.y, 256) the warp split never happens, so the
+   same two configurations apply for every c (``index_head_sum_order(c, 8)``).  The
+   derivation is checked on CPU by an executable port of Reduce.cuh
+   (tests/test_deepseek_v41_reference_tpn.py, which reproduces the probed 16-head rules)
+   and on GB10 by ``probe_row_invariance.py --groups rules`` (``head_sum_rule_h8``).
 B. Candidate source (layer 20): ``candidate_mask`` = select_candidate_blocks for one query:
    block maxima over 8 positions (-inf padded), the block holding position c - 1 pinned
    to +inf, ``topk(min(2048, blocks))`` (only the SET matters; ties at the boundary follow
@@ -119,6 +135,20 @@ def relu_weight_products(scores: np.ndarray, weights: np.ndarray) -> np.ndarray:
 def bf16_all_reduce(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Two-rank BF16 SUM all-reduce (NCCL __hadd == RN of the exact sum)."""
     return bf16_round(a.astype(np.float32) + b.astype(np.float32))
+
+
+def bf16_r4(parts: list) -> np.ndarray:
+    """R4 in BF16: rank-ordered left fold, each add in FP32 then RN to BF16 (N >= 2)."""
+    result = bf16_all_reduce(parts[0], parts[1])
+    for part in parts[2:]:
+        result = bf16_all_reduce(result, part)
+    return result
+
+
+def index_score(products_by_rank: list) -> np.ndarray:
+    """A. for one decode query at world N: products_by_rank[r] is rank r's FP32 [32/N, c]
+    of BF16 products relu(s) * w; per-rank head sum in torch's order, then R4 BF16."""
+    return bf16_r4([index_head_sum(products) for products in products_by_rank])
 
 
 def radix_key(value: float) -> int:
