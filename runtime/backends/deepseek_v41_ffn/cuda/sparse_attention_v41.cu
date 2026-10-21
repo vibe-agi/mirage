@@ -1,8 +1,9 @@
 // Multi-CTA twin of the admitted DeepSeek-V4.1 CSA2 sparse_attn cubin; the
 // arithmetic contract is in include/mirage/backends/deepseek_v41_ffn/
 // sparse_attention_v41.h. Only the schedule differs from the cubin:
-//   kernel 1  one CTA per (64-entry block, query): the 32-head x 64-key score
-//             chains of the block (both 16-head groups), scaled, to scratch
+//   kernel 1  one CTA per (64-entry block, query): the heads x 64-key score
+//             chains of the block (every 16-head group of the rank: 2 at
+//             world 2, 1 at world 4), scaled, to scratch
 //   kernel 2  one CTA per (64-column slice, 16-head group, query): the block
 //             maxima, their prefix (the cubin's running max: FMNMX is exact
 //             and order-free), scale / p / P / the 64-value sum tree of every
@@ -22,7 +23,7 @@ namespace {
 
 using namespace mirage_v41_lc;
 
-constexpr int kHeads = 32;       // one TP2 rank
+constexpr int kMaxHeads = 32;    // one TP2 rank (world 4: 16, one group)
 constexpr int kGroupHeads = 16;  // one cubin launch
 constexpr int kDim = 512;
 constexpr int kRowBytes = kDim * 2;
@@ -98,19 +99,23 @@ struct KvRows {
 };
 
 // ------------------------------------------------------------- kernel 1
+// Groups 16-head groups per query (the rank's heads = 16 Groups).
+template <int Groups>
 struct ScoreSmem {
-  unsigned char q[kHeads * kRowBytes];  // chunk c of head h at c ^ (h & 7)
+  unsigned char q[Groups * kGroupHeads * kRowBytes];  // chunk c of head h at c ^ (h & 7)
   unsigned char k[kBlock * kRowBytes];  // chunk c of key r at c ^ (r & 7)
   int idx[kBlock];
 };
 
 // grid (blocks, queries). S[s][h][64 t + j] = scaled score of entry 64 t + j.
+template <int Groups>
 __global__ void __launch_bounds__(kThreads, 1) twin_scores_kernel(
     KvRows kv, const __nv_bfloat16* __restrict__ q, const int* __restrict__ list, int n, int topk,
     float* __restrict__ scores, int s_stride) {
   MIRAGE_V41_PDL_ENTRY();
+  constexpr int kHeads = Groups * kGroupHeads;
   extern __shared__ __align__(128) unsigned char smem_raw[];
-  ScoreSmem& sm = *reinterpret_cast<ScoreSmem*>(smem_raw);
+  ScoreSmem<Groups>& sm = *reinterpret_cast<ScoreSmem<Groups>*>(smem_raw);
   const int t = static_cast<int>(blockIdx.x), s = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
   if (tid < kBlock) {
@@ -135,13 +140,20 @@ __global__ void __launch_bounds__(kThreads, 1) twin_scores_kernel(
   cp_commit();
   cp_wait<0>();
   __syncthreads();
-  // Warp w: entries 8 w .. 8 w + 7 of the block, both 16-head tiles; the 32
+  // Warp w: entries 8 w .. 8 w + 7 of the block, every 16-head tile; the 32
   // k-steps in dimension order from the seed.
   const int g = lane >> 2, t4 = lane & 3;
   const int key0 = 8 * warp + 2 * t4;
   const float seed0 = sm.idx[key0] != -1 ? 0.0F : neg_inf();
   const float seed1 = sm.idx[key0 + 1] != -1 ? 0.0F : neg_inf();
-  float d[2][4] = {{seed0, seed1, seed0, seed1}, {seed0, seed1, seed0, seed1}};
+  float d[Groups][4];
+#pragma unroll
+  for (int mt = 0; mt < Groups; ++mt) {
+    d[mt][0] = seed0;
+    d[mt][1] = seed1;
+    d[mt][2] = seed0;
+    d[mt][3] = seed1;
+  }
   const int kr = lane & 7;
   const unsigned k_rows = k_s + (8 * warp + kr) * kRowBytes;
 #pragma unroll 4
@@ -153,7 +165,7 @@ __global__ void __launch_bounds__(kThreads, 1) twin_scores_kernel(
     for (int step = 0; step < 2; ++step) {
       const int ks = 2 * kp + step;
 #pragma unroll
-      for (int mt = 0; mt < 2; ++mt) {
+      for (int mt = 0; mt < Groups; ++mt) {
         unsigned a[4];
         const int qr = 16 * mt + (lane & 15);
         const int qch = 2 * ks + (lane >> 4);
@@ -165,7 +177,7 @@ __global__ void __launch_bounds__(kThreads, 1) twin_scores_kernel(
   const float scale = __int_as_float(0x3d3504f3);  // 512^-0.5 as the cubin's FMUL
   float* out = scores + static_cast<std::size_t>(s) * kHeads * s_stride + t * kBlock + key0;
 #pragma unroll
-  for (int mt = 0; mt < 2; ++mt)
+  for (int mt = 0; mt < Groups; ++mt)
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int h = 16 * mt + g + (i >= 2 ? 8 : 0);
@@ -185,11 +197,13 @@ struct PvSmem {
   unsigned char v[kStages][kBlock * kSlice * 2];  // [key][64 columns], chunk c at c ^ (key & 7)
 };
 
-// grid (slices, 2 head groups, queries).
+// grid (slices, Groups head groups, queries).
+template <int Groups>
 __global__ void __launch_bounds__(kThreads, 1) twin_pv_kernel(
     const float* __restrict__ sink, KvRows kv, const int* __restrict__ list, int n, int topk,
     const float* __restrict__ scores, int s_stride, __nv_bfloat16* __restrict__ out) {
   MIRAGE_V41_PDL_ENTRY();
+  constexpr int kHeads = Groups * kGroupHeads;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   PvSmem& sm = *reinterpret_cast<PvSmem*>(smem_raw);
   const int slice = static_cast<int>(blockIdx.x), group = static_cast<int>(blockIdx.y);
@@ -302,15 +316,22 @@ __global__ void __launch_bounds__(kThreads, 1) twin_pv_kernel(
                                         (static_cast<unsigned>(bf16_rn(f_div(acc[3], l_hi))) << 16);
 }
 
+template <int Groups>
+cudaError_t prepare_groups() {
+  cudaError_t status = cudaFuncSetAttribute(twin_scores_kernel<Groups>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(sizeof(ScoreSmem<Groups>)));
+  if (status == cudaSuccess)
+    status = cudaFuncSetAttribute(twin_pv_kernel<Groups>,
+                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  static_cast<int>(sizeof(PvSmem)));
+  return status;
+}
 std::atomic<bool> prepared{false};
 cudaError_t prepare() {
   if (prepared.load(std::memory_order_acquire)) return cudaSuccess;
-  cudaError_t status = cudaFuncSetAttribute(twin_scores_kernel,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(sizeof(ScoreSmem)));
-  if (status == cudaSuccess)
-    status = cudaFuncSetAttribute(twin_pv_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                  static_cast<int>(sizeof(PvSmem)));
+  cudaError_t status = prepare_groups<2>();
+  if (status == cudaSuccess) status = prepare_groups<1>();
   if (status == cudaSuccess) prepared.store(true, std::memory_order_release);
   return status;
 }
@@ -320,11 +341,12 @@ cudaError_t prepare() {
 extern "C" unsigned long long mirage_v41_sparse_attention_scratch_bytes(int queries, int topk) {
   if (queries <= 0 || topk < 0) return 0;
   const unsigned long long entries = static_cast<unsigned long long>((topk + kBlock - 1) / kBlock) * kBlock;
-  return static_cast<unsigned long long>(queries) * kHeads * entries * sizeof(float);
+  return static_cast<unsigned long long>(queries) * kMaxHeads * entries * sizeof(float);
 }
 
 namespace {
 
+template <int Groups>
 cudaError_t launch_twin(const void* sink, KvRows kv, void* out, const void* q, const void* list,
                         int n, int topk, int queries, void* scratch,
                         unsigned long long scratch_bytes, cudaStream_t stream) {
@@ -342,13 +364,14 @@ cudaError_t launch_twin(const void* sink, KvRows kv, void* out, const void* q, c
   // Programmatic dependent launches (both kernels wait at entry, pdl_v41.cuh).
   if (blocks > 0) {
     const cudaError_t launched = mirage_v41_pdl_launch(
-        twin_scores_kernel, dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(queries)),
-        dim3(kThreads), sizeof(ScoreSmem), stream, kv, static_cast<const __nv_bfloat16*>(q),
+        twin_scores_kernel<Groups>,
+        dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(queries)), dim3(kThreads),
+        sizeof(ScoreSmem<Groups>), stream, kv, static_cast<const __nv_bfloat16*>(q),
         static_cast<const int*>(list), n, topk, static_cast<float*>(scratch), s_stride);
     if (launched != cudaSuccess) return launched;
   }
   const cudaError_t launched = mirage_v41_pdl_launch(
-      twin_pv_kernel, dim3(kSlices, kHeads / kGroupHeads, static_cast<unsigned>(queries)),
+      twin_pv_kernel<Groups>, dim3(kSlices, Groups, static_cast<unsigned>(queries)),
       dim3(kThreads), sizeof(PvSmem), stream, static_cast<const float*>(sink), kv,
       static_cast<const int*>(list), n, topk, static_cast<const float*>(scratch), s_stride,
       static_cast<__nv_bfloat16*>(out));
@@ -367,20 +390,31 @@ extern "C" cudaError_t mirage_v41_sparse_attention(const void* sink, const void*
                                                    cudaStream_t stream) {
   if (!kv && queries > 0) return cudaErrorInvalidValue;
   const auto* base = static_cast<const unsigned char*>(kv);
-  return launch_twin(sink, KvRows{base, base, n}, out, q, list, n, topk, queries, scratch,
-                     scratch_bytes, stream);
+  return launch_twin<2>(sink, KvRows{base, base, n}, out, q, list, n, topk, queries, scratch,
+                        scratch_bytes, stream);
 }
 
 extern "C" cudaError_t mirage_v41_sparse_attention_split(
     const void* sink, const void* window_kv, int split, const void* compressed_kv,
     int compressed_rows, void* out, const void* q, const void* list, int topk, int queries,
     void* scratch, unsigned long long scratch_bytes, cudaStream_t stream) {
-  if (split < 0 || compressed_rows < 0 ||
+  return mirage_v41_sparse_attention_split_heads(32, sink, window_kv, split, compressed_kv,
+                                                 compressed_rows, out, q, list, topk, queries,
+                                                 scratch, scratch_bytes, stream);
+}
+
+extern "C" cudaError_t mirage_v41_sparse_attention_split_heads(
+    int heads, const void* sink, const void* window_kv, int split, const void* compressed_kv,
+    int compressed_rows, void* out, const void* q, const void* list, int topk, int queries,
+    void* scratch, unsigned long long scratch_bytes, cudaStream_t stream) {
+  if ((heads != 32 && heads != 16) || split < 0 || compressed_rows < 0 ||
       static_cast<long long>(split) + compressed_rows > 2147483647LL ||
       (queries > 0 && ((split > 0 && !window_kv) || (compressed_rows > 0 && !compressed_kv))))
     return cudaErrorInvalidValue;
   const KvRows kv{static_cast<const unsigned char*>(window_kv),
                   static_cast<const unsigned char*>(compressed_kv), split};
-  return launch_twin(sink, kv, out, q, list, split + compressed_rows, topk, queries, scratch,
-                     scratch_bytes, stream);
+  return heads == 32 ? launch_twin<2>(sink, kv, out, q, list, split + compressed_rows, topk,
+                                      queries, scratch, scratch_bytes, stream)
+                     : launch_twin<1>(sink, kv, out, q, list, split + compressed_rows, topk,
+                                      queries, scratch, scratch_bytes, stream);
 }

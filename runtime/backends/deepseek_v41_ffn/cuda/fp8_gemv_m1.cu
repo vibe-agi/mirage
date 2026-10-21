@@ -278,6 +278,15 @@ extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(
     return x::launch<1280, 1, 4, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
   if (k == 1280 && n == 2048)  // index_q
     return x::launch<1280, 1, 4, 128, 256>(a, b, c, scales_a, scales_b, n, stream);
+  // TP4 attention (one rank of world 4): q_b's 16 heads, index_q's 8 index heads
+  // (N only: the same per-column chain over the same K) and wo_b's K quarter
+  // (the cubin chain over 64 K blocks instead of 128).
+  if (k == 1280 && n == 8192)  // q_b, TP4
+    return x::launch<1280, 1, 4, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
+  if (k == 1280 && n == 1024)  // index_q, TP4
+    return x::launch<1280, 1, 4, 128, 256>(a, b, c, scales_a, scales_b, n, stream);
+  if (k == 2048 && n == 5120)  // wo_b, TP4
+    return x::launch<2048, 4, 3, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
   if (k == 6144 && n == 25600)  // engram_wkv
     return x::launch<6144, 4, 3, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
   return cudaErrorInvalidValue;

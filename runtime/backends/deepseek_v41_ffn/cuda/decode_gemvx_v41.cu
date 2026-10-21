@@ -41,8 +41,15 @@ extern "C" cudaError_t mirage_v41_lm_head_bf16(const void* x_bf16, const void* w
 
 extern "C" cudaError_t mirage_v41_wo_a_fp8(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
                                            void* y_bf16, cudaStream_t stream) {
-  constexpr int groups = 4, rows = 1024, k = 4096;
-  if (x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || y_bf16 == nullptr)
+  return mirage_v41_wo_a_fp8_groups(x_bf16, w_fp8, scale_e8m0, y_bf16, 4, stream);
+}
+
+extern "C" cudaError_t mirage_v41_wo_a_fp8_groups(const void* x_bf16, const void* w_fp8,
+                                                  const void* scale_e8m0, void* y_bf16, int groups,
+                                                  cudaStream_t stream) {
+  constexpr int rows = 1024, k = 4096;
+  if (x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || y_bf16 == nullptr ||
+      (groups != 4 && groups != 2))
     return cudaErrorInvalidValue;
   return g::launch_staged<32, true, wo_a_kc, wo_a_stages, true>(
       mirage_v41_gemvx_state::wo_a_configured, dim3(rows / 32, groups, 1), stream, mirage_v41_pdl_enabled(), static_cast<const __nv_bfloat16*>(x_bf16),
@@ -56,10 +63,16 @@ int wo_a_rows_configured[9] = {};
 
 extern "C" cudaError_t mirage_v41_wo_a_fp8_rows(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
                                                 void* y_bf16, int tokens, cudaStream_t stream) {
-  constexpr int groups = 4, rows = 1024, k = 4096;
-  if (tokens == 1) return mirage_v41_wo_a_fp8(x_bf16, w_fp8, scale_e8m0, y_bf16, stream);
+  return mirage_v41_wo_a_fp8_rows_groups(x_bf16, w_fp8, scale_e8m0, y_bf16, tokens, 4, stream);
+}
+
+extern "C" cudaError_t mirage_v41_wo_a_fp8_rows_groups(const void* x_bf16, const void* w_fp8,
+                                                       const void* scale_e8m0, void* y_bf16, int tokens,
+                                                       int groups, cudaStream_t stream) {
+  constexpr int rows = 1024, k = 4096;
+  if (tokens == 1) return mirage_v41_wo_a_fp8_groups(x_bf16, w_fp8, scale_e8m0, y_bf16, groups, stream);
   if (x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || y_bf16 == nullptr || tokens < 2 ||
-      tokens > 8)
+      tokens > 8 || (groups != 4 && groups != 2))
     return cudaErrorInvalidValue;
   const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
   auto* y = static_cast<__nv_bfloat16*>(y_bf16);

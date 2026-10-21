@@ -26,7 +26,8 @@
  * [32], kv bf16 rows (row idx at kv + idx * 512), list int32 [queries][topk]
  * (the cubin's topk_idxs), out bf16 [queries][32][512] = exactly the two
  * 16-head cubin launches. topk <= MIRAGE_V41_SPARSE_MAX_TOPK. scratch:
- * mirage_v41_sparse_attention_scratch_bytes(queries, topk) bytes (fp32 scores),
+ * mirage_v41_sparse_attention_scratch_bytes(queries, topk) bytes (fp32 scores of
+ * 32 heads; enough for every head count),
  * 256-byte aligned. Asynchronous on `stream`, capture-safe, allocation-free.
  */
 #ifndef MIRAGE_BACKENDS_DEEPSEEK_V41_FFN_SPARSE_ATTENTION_V41_H_
@@ -60,6 +61,19 @@ cudaError_t mirage_v41_sparse_attention_split(const void* sink, const void* wind
                                               int topk, int queries, void* scratch,
                                               unsigned long long scratch_bytes,
                                               cudaStream_t stream);
+
+/* The same for one rank of `heads` attention heads: 32 (world 2, two 16-head
+ * cubin launches, the entry above) or 16 (world 4, one launch: q / out
+ * [queries][16][512], sink [16]). Each 16-head group is computed exactly as
+ * before; only the number of groups changes. */
+cudaError_t mirage_v41_sparse_attention_split_heads(int heads, const void* sink,
+                                                    const void* window_kv, int split,
+                                                    const void* compressed_kv,
+                                                    int compressed_rows, void* out, const void* q,
+                                                    const void* list, int topk, int queries,
+                                                    void* scratch,
+                                                    unsigned long long scratch_bytes,
+                                                    cudaStream_t stream);
 
 /* Sets the twin kernels' shared-memory attributes (the entries also do it on
  * first use); call once at activation, outside any stream capture. */

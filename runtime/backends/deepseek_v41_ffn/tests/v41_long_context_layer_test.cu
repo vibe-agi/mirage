@@ -567,6 +567,7 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
   std::printf("decode helper: workspace %llu B per call (N = %lld)\n", ws_bytes, n_max);
   {  // argument checks
     MirageV41DecodeLayer bad{};
+    bad.world = 2;
     bad.layer = 2;
     bad.position = 5;
     bad.max_positions = n_max;
@@ -610,6 +611,7 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
       long long count[2] = {-1, -1};
       for (int r = 0; r < 2; ++r) {
         MirageV41DecodeLayer& a = args[r];
+        a.world = 2;
         a.layer = layer;
         a.position = p;
         a.max_positions = n_max;

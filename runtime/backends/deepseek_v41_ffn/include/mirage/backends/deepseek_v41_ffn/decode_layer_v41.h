@@ -1,10 +1,10 @@
-/* DeepSeek-V4.1 decode step of one attention layer on one TP2 rank, over the
+/* DeepSeek-V4.1 decode step of one attention layer on one TP rank (world 2 or 4), over the
  * rank-local Plan's session state (every array in its own buffer, see
  * src/mirage/adapters/deepseek_v41_plan.py): the integration surface of the
  * long-context kernels for the TP2 decode runtime. Per layer and step:
  *
  *   mirage_v41_decode_layer_scores(&layer, &buffer, &count, stream);
- *   if (count > 0) all_reduce_bf16(buffer, buffer, count, stream);  // NCCL, in place
+ *   if (count > 0) all_reduce_bf16(buffer, buffer, count, stream);  // NCCL / R4, in place
  *   mirage_v41_decode_layer_attend(&layer, stream);
  *
  * after the caller has written this step's window KV slot (p % 128) and, on a
@@ -15,7 +15,7 @@
  * Official decode semantics (docs/plans/deepseek-v41-long-context.md, section
  * 1), with c = min((p + 1) / ratio, rows) visible compressed rows:
  *   index sources (2, 8, 14, 20, 24, 28, 32, 36) with c > 512: this rank's
- *     partial Indexer scores (R-idx, 16 heads; layers 24/28/32/36 over layer
+ *     partial Indexer scores (R-idx, 32 / world heads; layers 24/28/32/36 over layer
  *     20's candidate blocks of the same step), the BF16 all-reduce (caller),
  *     [layer 20: the candidate blocks into `candidates`], then the top-512
  *     positions into `topk` (ascending);
@@ -46,19 +46,21 @@ extern "C" {
 #define MIRAGE_V41_CANDIDATE_STATE_BYTES 8196
 
 typedef struct MirageV41DecodeLayer {
+  int world;                  /* tensor-parallel world: 2 (16 index heads, 32 attention heads
+                                 per rank) or 4 (8 index heads, 16 attention heads) */
   int layer;                  /* 0 .. 39 */
   long long position;         /* p, < max_positions */
   long long max_positions;    /* the Plan's N: compressed_kv / index_k hold N / ratio rows */
   const void* window_kv;      /* bf16 [128][512]: this layer's ring, slot p % 128 = step p */
   const void* compressed_kv;  /* bf16 [N / ratio][512]: the kv source's compressed KV */
   const void* index_k;        /* bf16 [N / ratio][128]: the kv source's index keys (index sources) */
-  const void* index_q;        /* bf16 [16][128]: this rank's index heads (index sources) */
-  const void* index_weights;  /* bf16 [16]: raw weights_proj output (2^-6 is applied inside) */
+  const void* index_q;        /* bf16 [32 / world][128]: this rank's index heads (index sources) */
+  const void* index_weights;  /* bf16 [32 / world]: raw weights_proj output (2^-6 is applied inside) */
   void* topk;                 /* int32 [512]: the index source's index_topk state */
   void* candidates;           /* layer 20's candidate state (layers 20, 24, 28, 32, 36) */
-  const void* q;              /* bf16 [32][512]: this rank's attention heads after RoPE */
-  const void* sink;           /* fp32 [32]: this rank's attn_sink */
-  void* out;                  /* bf16 [32][512]: the attention output (before inverse RoPE) */
+  const void* q;              /* bf16 [64 / world][512]: this rank's attention heads after RoPE */
+  const void* sink;           /* fp32 [64 / world]: this rank's attn_sink */
+  void* out;                  /* bf16 [64 / world][512]: the attention output (before inverse RoPE) */
   void* workspace;            /* 256-byte aligned, >= mirage_v41_decode_layer_workspace_bytes(N) */
   unsigned long long workspace_bytes;
 } MirageV41DecodeLayer;
@@ -68,7 +70,7 @@ typedef struct MirageV41DecodeLayer {
 unsigned long long mirage_v41_decode_layer_workspace_bytes(long long max_positions);
 
 /* Phase 1: *buffer / *count = the BF16 vector to all-reduce in place across
- * the two ranks (count 0: nothing to reduce this step). */
+ * the world's ranks (count 0: nothing to reduce this step). */
 cudaError_t mirage_v41_decode_layer_scores(const MirageV41DecodeLayer* layer, void** buffer,
                                            long long* count, cudaStream_t stream);
 

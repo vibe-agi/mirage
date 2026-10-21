@@ -11,7 +11,7 @@
 
 namespace mirage_v41_lc {
 
-constexpr int kIndexHeads = 16;    // Indexer heads of one TP2 rank (32 / 2)
+constexpr int kIndexHeadsTotal = 32;  // index_n_heads; one rank holds 32 / world of them
 constexpr int kIndexDim = 128;     // index_head_dim
 constexpr int kIndexRowBytes = kIndexDim * 2;
 constexpr int kIndexTopK = 512;    // index_topk

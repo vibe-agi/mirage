@@ -38,6 +38,16 @@ cudaError_t mirage_v41_wo_a_fp8(const void* x_bf16, const void* w_fp8, const voi
 cudaError_t mirage_v41_wo_a_fp8_rows(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
                                      void* y_bf16, int tokens, cudaStream_t stream);
 
+// The same for one rank's `groups` local o-groups: 4 (TP2, the entries above) or 2 (TP4: x BF16
+// [2][4096] / chunk-major [1][tokens][8192], W E4M3 [2048][4096], S UE8M0 [64][128], y BF16
+// [tokens][2048]). Per (group, row) the same gemvx Tx 32 chain; whether cuBLAS's batch-2 call
+// (the official world-4 einsum) also runs it is gated by tests/v41_gemvx_storage_twins_test.cu.
+cudaError_t mirage_v41_wo_a_fp8_groups(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
+                                       void* y_bf16, int groups, cudaStream_t stream);
+cudaError_t mirage_v41_wo_a_fp8_rows_groups(const void* x_bf16, const void* w_fp8,
+                                            const void* scale_e8m0, void* y_bf16, int tokens,
+                                            int groups, cudaStream_t stream);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

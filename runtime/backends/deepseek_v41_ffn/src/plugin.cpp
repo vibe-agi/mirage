@@ -4,6 +4,7 @@
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/sparse_attention_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/tp_world_v41.h"
 
 #include "deepseek_v41_ffn_fp4_gemv.hpp"
 #include "fp4_gemv_m1.cuh"
@@ -179,6 +180,21 @@ constexpr char tp2_reuse_attention_id[] =
     "deepseek_v41.attention.reuse.tp2_local_h16x2.v2";
 constexpr char tp2_reindex_attention_id[] =
     "deepseek_v41.attention.reindex.tp2_local_h16x2_index32.v2";
+// Rank-local TP4 (docs/plans/deepseek-v41-tp4-dspark.md section 3): the same
+// operations on one rank's quarter shards (16 heads = one h16 group, 2 o-groups,
+// wo_b K = 2,048, 8 local index heads, vocab quarters); the index sources keep
+// the whole Indexer projections (S5).
+constexpr char tp4_embedding_id[] = "deepseek_v41.embedding.tp4_local.v1";
+constexpr char tp4_engram_id[] = "deepseek_v41.engram_streamed.tp4_local.v1";
+constexpr char tp4_lm_head_id[] = "deepseek_v41.lm_head.tp4_local.v2";
+constexpr char tp4_window_attention_id[] =
+    "deepseek_v41.attention.window.tp4_local_h16x1.v2";
+constexpr char tp4_full_attention_id[] =
+    "deepseek_v41.attention.full.tp4_local_h16x1_index32.v2";
+constexpr char tp4_reuse_attention_id[] =
+    "deepseek_v41.attention.reuse.tp4_local_h16x1.v2";
+constexpr char tp4_reindex_attention_id[] =
+    "deepseek_v41.attention.reindex.tp4_local_h16x1_index32.v2";
 constexpr char ffn_prepare_id[] = "deepseek_v41.ffn_prepare.v1";
 constexpr char ffn_finish_id[] = "deepseek_v41.ffn_finish.v1";
 constexpr char final_norm_id[] = "deepseek_v41.final_norm.v1";
@@ -194,7 +210,7 @@ constexpr std::size_t shared_workspace = 32'000;
 constexpr std::size_t small_attention_workspace = 5U * 1024U * 1024U;
 // Rank-local attention (Plan v2b): the C1 buffers plus V4's decode-layer
 // helper workspace (decode_layer_v41.h, sized for 2^20 positions).
-constexpr std::size_t tp2_attention_workspace = 8U * 1024U * 1024U;
+constexpr std::size_t local_attention_workspace = 8U * 1024U * 1024U;
 constexpr std::size_t attention_trace_topk = 640;
 constexpr std::size_t engram_workspace = 128U * 1024U;
 constexpr std::size_t small_engram_hash_workspace = 1024;
@@ -317,16 +333,43 @@ bool generic_attention(const char* kernel) noexcept {
          same(kernel, generic_reuse_attention_id) ||
          same(kernel, generic_reindex_attention_id);
 }
-bool tp2_attention(const char* kernel) noexcept {
-  return same(kernel, tp2_window_attention_id) ||
-         same(kernel, tp2_full_attention_id) ||
-         same(kernel, tp2_reuse_attention_id) ||
-         same(kernel, tp2_reindex_attention_id);
+// Rank-local kernels: which operation and for which tensor-parallel world.
+enum class LocalKind : unsigned { none, embedding, engram, lm_head, window, full, reuse, reindex };
+struct LocalKernel final {
+  LocalKind kind{LocalKind::none};
+  std::uint32_t world{};
+};
+LocalKernel local_kernel(const char* kernel) noexcept {
+  struct Entry {
+    const char* id;
+    LocalKernel value;
+  };
+  static constexpr Entry entries[]{
+      {tp2_embedding_id, {LocalKind::embedding, 2}},
+      {tp2_engram_id, {LocalKind::engram, 2}},
+      {tp2_lm_head_id, {LocalKind::lm_head, 2}},
+      {tp2_window_attention_id, {LocalKind::window, 2}},
+      {tp2_full_attention_id, {LocalKind::full, 2}},
+      {tp2_reuse_attention_id, {LocalKind::reuse, 2}},
+      {tp2_reindex_attention_id, {LocalKind::reindex, 2}},
+      {tp4_embedding_id, {LocalKind::embedding, 4}},
+      {tp4_engram_id, {LocalKind::engram, 4}},
+      {tp4_lm_head_id, {LocalKind::lm_head, 4}},
+      {tp4_window_attention_id, {LocalKind::window, 4}},
+      {tp4_full_attention_id, {LocalKind::full, 4}},
+      {tp4_reuse_attention_id, {LocalKind::reuse, 4}},
+      {tp4_reindex_attention_id, {LocalKind::reindex, 4}}};
+  for (const auto& entry : entries)
+    if (same(kernel, entry.id)) return entry.value;
+  return {};
 }
-bool tp2_local(const char* kernel) noexcept {
-  return tp2_attention(kernel) || same(kernel, tp2_embedding_id) ||
-         same(kernel, tp2_engram_id) || same(kernel, tp2_lm_head_id);
+LocalKind local_kind(const char* kernel) noexcept { return local_kernel(kernel).kind; }
+bool local_attention(const char* kernel) noexcept {
+  const auto kind = local_kind(kernel);
+  return kind == LocalKind::window || kind == LocalKind::full || kind == LocalKind::reuse ||
+         kind == LocalKind::reindex;
 }
+bool tp_local(const char* kernel) noexcept { return local_kind(kernel) != LocalKind::none; }
 bool ends_with(const char* text, std::string_view suffix) noexcept {
   return text != nullptr && std::string_view(text).ends_with(suffix);
 }
@@ -396,17 +439,18 @@ enum class ResidentOperation : unsigned {
   unsupported
 };
 ResidentOperation operation(const ResidentNodeDescriptorV1& node) noexcept {
-  if (same(node.kernel_id, embedding_id) || same(node.kernel_id, tp2_embedding_id))
+  const auto local = local_kind(node.kernel_id);
+  if (same(node.kernel_id, embedding_id) || local == LocalKind::embedding)
     return ResidentOperation::embedding;
   if (same(node.kernel_id, engram_id)) return ResidentOperation::engram;
-  if (same(node.kernel_id, streamed_engram_id) || same(node.kernel_id, tp2_engram_id))
+  if (same(node.kernel_id, streamed_engram_id) || local == LocalKind::engram)
     return ResidentOperation::streamed_engram;
   if (same(node.kernel_id, engram_hash_id)) return ResidentOperation::engram_hash;
   if (same(node.kernel_id, attention_id) ||
       same(node.kernel_id, full_attention_id) ||
       same(node.kernel_id, reuse_attention_id) ||
       same(node.kernel_id, reindex_attention_id) ||
-      generic_attention(node.kernel_id) || tp2_attention(node.kernel_id))
+      generic_attention(node.kernel_id) || local_attention(node.kernel_id))
     return ResidentOperation::attention;
   if (same(node.kernel_id, ffn_prepare_id)) return ResidentOperation::ffn_prepare;
   if (same(node.kernel_id, router_id)) return ResidentOperation::router;
@@ -414,7 +458,7 @@ ResidentOperation operation(const ResidentNodeDescriptorV1& node) noexcept {
   if (same(node.kernel_id, combine_id)) return ResidentOperation::combine;
   if (same(node.kernel_id, ffn_finish_id)) return ResidentOperation::ffn_finish;
   if (same(node.kernel_id, final_norm_id)) return ResidentOperation::final_norm;
-  if (same(node.kernel_id, lm_head_id) || same(node.kernel_id, tp2_lm_head_id))
+  if (same(node.kernel_id, lm_head_id) || local == LocalKind::lm_head)
     return ResidentOperation::lm_head;
   if (same(node.kernel_id, greedy_id)) return ResidentOperation::greedy;
   return ResidentOperation::unsupported;
@@ -463,27 +507,47 @@ AttentionOperands attention_operands(bool full, bool ratio1_full, bool reindex) 
   return x;
 }
 
+// One TP rank's shard geometry of the attention side (official world_size =
+// world): 64 / world heads of 512 (wq_b rows, attn_sink), 8 / world o-groups of
+// 1,024 (wo_a rows, wo_b's K slice), 32 / world index heads (the decode's share
+// of the whole Indexer projections), 129,280 / world vocabulary rows.
+struct TpShard final {
+  std::uint32_t world{};
+  std::int64_t heads{}, groups{}, index_heads{};
+  [[nodiscard]] std::int64_t q_rows() const noexcept { return heads * 512; }
+  [[nodiscard]] std::int64_t o_rows() const noexcept { return groups * 1024; }
+};
+constexpr TpShard tp_shard(std::uint32_t world) noexcept {
+  return {world, 64 / world, 8 / world, 32 / world};
+}
+
 // One rank's operands of a rank-local attention node (rope table rows
 // `rope_positions`); operands 0-6 are checked with the central ones.
-bool tp2_attention_operands(const ResidentOperandDescriptorV1* value, bool full,
-                            bool ratio1_full, bool reuse, bool reindex,
-                            std::int64_t rope_positions) noexcept {
+bool local_attention_operands(const ResidentOperandDescriptorV1* value, bool full,
+                              bool ratio1_full, bool reuse, bool reindex,
+                              std::int64_t rope_positions, const TpShard& shard) noexcept {
   const auto at = attention_operands(full, ratio1_full, reindex);
   const auto rope = [&](std::size_t index) {
     return tensor3(value[index], ScalarType::fp32,
                    static_cast<std::size_t>(rope_positions) * 32 * 2 * 4,
                    rope_positions, 32, 2);
   };
-  bool ok = matrix(value[at.wq_b], ScalarType::fp8_e4m3, 16384 * 1280, 16384, 1280) &&
-            matrix(value[at.wq_b_scale], ScalarType::uint8, 512 * 40, 512, 40) &&
+  const std::int64_t q_rows = shard.q_rows(), o_rows = shard.o_rows();
+  const auto sz = [](std::int64_t value) { return static_cast<std::size_t>(value); };
+  bool ok = matrix(value[at.wq_b], ScalarType::fp8_e4m3, sz(q_rows * 1280), q_rows, 1280) &&
+            matrix(value[at.wq_b_scale], ScalarType::uint8, sz(q_rows / 32 * 40), q_rows / 32,
+                   40) &&
             matrix(value[at.wkv], ScalarType::fp8_e4m3, 512 * hidden, 512, hidden) &&
             matrix(value[at.wkv_scale], ScalarType::uint8, 16 * 160, 16, 160) &&
             vector(value[at.kv_norm], ScalarType::bf16, 512 * 2, 512) &&
-            vector(value[at.sink], ScalarType::fp32, 32 * 4, 32) &&
-            matrix(value[at.wo_a], ScalarType::fp8_e4m3, 4096 * 4096, 4096, 4096) &&
-            matrix(value[at.wo_a_scale], ScalarType::uint8, 128 * 128, 128, 128) &&
-            matrix(value[at.wo_b], ScalarType::fp8_e4m3, hidden * 4096, hidden, 4096) &&
-            matrix(value[at.wo_b_scale], ScalarType::uint8, 160 * 128, 160, 128);
+            vector(value[at.sink], ScalarType::fp32, sz(shard.heads * 4), shard.heads) &&
+            matrix(value[at.wo_a], ScalarType::fp8_e4m3, sz(o_rows * 4096), o_rows, 4096) &&
+            matrix(value[at.wo_a_scale], ScalarType::uint8, sz(o_rows / 32 * 128), o_rows / 32,
+                   128) &&
+            matrix(value[at.wo_b], ScalarType::fp8_e4m3, sz(hidden * o_rows),
+                   static_cast<std::int64_t>(hidden), o_rows) &&
+            matrix(value[at.wo_b_scale], ScalarType::uint8, sz(160 * o_rows / 32), 160,
+                   o_rows / 32);
   if (full) {
     ok = ok && vector(value[at.compressor_norm], ScalarType::bf16, 512 * 2, 512) &&
          (ratio1_full
@@ -496,7 +560,7 @@ bool tp2_attention_operands(const ResidentOperandDescriptorV1* value, bool full,
          matrix(value[at.indexer_wk], ScalarType::bf16, 128 * 512 * 2, 128, 512) &&
          vector(value[at.indexer_k_norm], ScalarType::bf16, 128 * 2, 128);
   }
-  if (full || reindex) {  // S5: both ranks' index heads (the decode reads its half)
+  if (full || reindex) {  // S5: every rank's index heads (the decode reads its share)
     ok = ok && matrix(value[at.index_wq_b], ScalarType::fp8_e4m3, 4096 * 1280, 4096, 1280) &&
          matrix(value[at.index_wq_b_scale], ScalarType::uint8, 128 * 40, 128, 40) &&
          matrix(value[at.weights_proj], ScalarType::bf16, 32 * hidden * 2, 32, hidden);
@@ -505,16 +569,29 @@ bool tp2_attention_operands(const ResidentOperandDescriptorV1* value, bool full,
   return ok;
 }
 
+// The rank r of a view ID ending in ".rank<r>" (r one decimal digit), or -1.
+int view_rank(const char* view) noexcept {
+  if (view == nullptr) return -1;
+  const std::string_view value(view);
+  constexpr std::string_view marker = ".rank";
+  if (value.size() < marker.size() + 1) return -1;
+  const char digit = value.back();
+  if (digit < '0' || digit > '9' ||
+      value.substr(value.size() - marker.size() - 1, marker.size()) != marker)
+    return -1;
+  return digit - '0';
+}
+
 // Split views of a rank-local node end in ".rank<r>"; replicated ones carry
-// no rank suffix. `expected`: the node kind's number of split views.
+// no rank suffix. `expected`: the node kind's number of split views; every
+// one must be this rank's.
 bool rank_views(const ResidentNodeDescriptorV1& node, std::uint32_t rank,
                 std::size_t expected) noexcept {
-  const std::string_view suffix = rank == 0 ? ".rank0" : ".rank1";
   std::size_t split = 0;
   for (std::size_t index = 0; index < node.resident_operand_count; ++index) {
-    const char* view = node.resident_operands[index].view_id;
-    if (!ends_with(view, ".rank0") && !ends_with(view, ".rank1")) continue;
-    if (!ends_with(view, suffix)) return false;
+    const int view = view_rank(node.resident_operands[index].view_id);
+    if (view < 0) continue;
+    if (static_cast<std::uint32_t>(view) != rank) return false;
     ++split;
   }
   return split == expected;
@@ -535,13 +612,15 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
   if (!supported_capacity(capacity)) {
     return reject(reason, "DeepSeek resident token capacity differs");
   }
-  const bool local = tp2_local(node->kernel_id);
+  const LocalKernel local_id = local_kernel(node->kernel_id);
+  const bool local = local_id.kind != LocalKind::none;
+  const TpShard shard = tp_shard(local ? local_id.world : 2);
   if (local && capacity != 1) {
-    return reject(reason, "DeepSeek rank-local TP2 kernels admit only C1");
+    return reject(reason, "DeepSeek rank-local TP kernels admit only C1");
   }
-  // ParallelEmbedding / ParallelHead: a rank-local Plan holds one vocab half.
+  // ParallelEmbedding / ParallelHead: a rank-local Plan holds one vocab part.
   const std::int64_t vocab_rows =
-      local ? static_cast<std::int64_t>(tp2_vocab_half) : 129280;
+      local ? static_cast<std::int64_t>(tp_vocab_part(local_id.world)) : 129280;
   if (op == ResidentOperation::embedding) {
     if (node->workspace_bytes != 0 || node->input_count != 1 ||
         node->output_count != 2 || node->mutable_state_count != 0 ||
@@ -638,11 +717,11 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
   } else if (op == ResidentOperation::attention) {
     // A rank-local kernel is its generic (window) kernel on one rank's halves.
     const bool generic_full = same(node->kernel_id, generic_full_attention_id) ||
-                              same(node->kernel_id, tp2_full_attention_id);
+                              local_id.kind == LocalKind::full;
     const bool generic_reuse = same(node->kernel_id, generic_reuse_attention_id) ||
-                               same(node->kernel_id, tp2_reuse_attention_id);
+                               local_id.kind == LocalKind::reuse;
     const bool generic_reindex = same(node->kernel_id, generic_reindex_attention_id) ||
-                                 same(node->kernel_id, tp2_reindex_attention_id);
+                                 local_id.kind == LocalKind::reindex;
     const bool generic = generic_full || generic_reuse || generic_reindex;
     const bool full = generic_full || same(node->kernel_id, full_attention_id);
     const bool reuse = generic_reuse || same(node->kernel_id, reuse_attention_id);
@@ -666,7 +745,7 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
     const std::size_t operand_count =
         local ? (full ? (ratio1_full ? 25U : 26U) : reuse ? 18U : reindex ? 21U : 17U)
               : full ? (ratio1_full ? 33U : 34U) : reuse ? 23U : reindex ? 29U : 22U;
-    if (node->workspace_bytes != (local ? tp2_attention_workspace
+    if (node->workspace_bytes != (local ? local_attention_workspace
                                         : attention_workspace_for(capacity, node->kernel_id)) ||
         node->input_count != 2 ||
         node->output_count != 2 || !expected_generic_layer || layer < 0 ||
@@ -749,8 +828,8 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
           !matrix(value[4], ScalarType::fp8_e4m3, 1280 * hidden, 1280, hidden) ||
           !matrix(value[5], ScalarType::uint8, 40 * 160, 40, 160) ||
           !vector(value[6], ScalarType::bf16, 1280 * 2, 1280) ||
-          !tp2_attention_operands(value, full, ratio1_full, reuse, reindex,
-                                  rope_positions)) {
+          !local_attention_operands(value, full, ratio1_full, reuse, reindex,
+                                    rope_positions, shard)) {
         return reject(reason, node->operation_id);
       }
     } else {
@@ -1188,10 +1267,12 @@ struct ResidentInstance final {
   std::size_t token_capacity{};
   std::array<CUmodule, 24> modules{};
   CUfunction embedding{}, greedy{}, router{}, swiglu{}, combine{}, quant_hidden{}, quant_swiglu{};
-  // Rank-local TP2 halves (cuda/tp2_local.cu); rank: activation's TP rank;
-  // the Plan's positions and V4's decode-layer workspace (rank-local attention).
+  // Rank-local TP shards (cuda/tp2_local.cu holds the world-generic embedding
+  // part); local: world 2 or 4; rank: activation's TP rank; the Plan's
+  // positions and V4's decode-layer workspace (rank-local attention).
   CUfunction tp2_embedding{};
-  bool tp2{};
+  bool local{};
+  std::uint32_t world{};
   std::uint32_t rank{};
   std::uint64_t max_positions{};
   unsigned long long decode_workspace_bytes{};
@@ -1227,8 +1308,10 @@ struct ResidentInstance final {
   std::mutex submission;
   ResidentInstance(const ActivationInput& value, const std::size_t capacity)
       : activation(value), token_capacity(capacity),
-        tp2(value.tensor_parallel_world == 2), rank(value.tensor_parallel_rank) {
-    shared_split = tp2 && value.side_gather_fp32 != nullptr && !aot_fp8_gemm &&
+        local(value.tensor_parallel_world == 2 || value.tensor_parallel_world == 4),
+        world(value.tensor_parallel_world), rank(value.tensor_parallel_rank) {
+    // FFN (module M4): the shared-Expert column split is the TP2 pair cut.
+    shared_split = world == 2 && value.side_gather_fp32 != nullptr && !aot_fp8_gemm &&
                    decode_twins_enabled();
   }
   ~ResidentInstance() noexcept {
@@ -1325,15 +1408,15 @@ void* create_resident(const void* opaque,
     reject(reason, "DeepSeek layer0 activation requires owned current sm_121 context");
     return nullptr;
   }
-  // Rank-local TP2: both halves run their own process; every collective is a
-  // hook; one token per launch; no central diagnostic traces.
+  // Rank-local TP (world 2 or 4): every rank runs its own process; every
+  // collective is a hook; one token per launch; no central diagnostic traces.
   const auto world = activation->tensor_parallel_world;
-  const bool tp2 = world == 2;
-  if ((world != 1 && !tp2) ||
-      (tp2 && (activation->tensor_parallel_rank >= world ||
-               activation->all_reduce_bf16 == nullptr ||
-               activation->all_reduce_fp32 == nullptr ||
-               activation->all_gather_fp32 == nullptr || traced(*activation)))) {
+  const bool local = world == 2 || world == 4;
+  if ((world != 1 && !local) ||
+      (local && (activation->tensor_parallel_rank >= world ||
+                 activation->all_reduce_bf16 == nullptr ||
+                 activation->all_reduce_fp32 == nullptr ||
+                 activation->all_gather_fp32 == nullptr || traced(*activation)))) {
     reject(reason, "DeepSeek TP activation differs (world, rank, collectives or traces)");
     return nullptr;
   }
@@ -1355,28 +1438,30 @@ void* create_resident(const void* opaque,
     token_capacity = capacity;
     const auto op = operation(*nodes[index]);
     const char* kernel = nodes[index]->kernel_id;
-    if (tp2_local(kernel)) {
+    const LocalKernel local_id = local_kernel(kernel);
+    if (local_id.kind != LocalKind::none) {
       // Attention: wq_b (+ scale), sink, wo_a (+ scale), wo_b (+ scale); the
       // index sources' Indexer projections are whole (S5), not split.
-      const std::size_t split = tp2_attention(kernel) ? 7U
-                                : same(kernel, tp2_engram_id) ? 0U
-                                                              : 1U;
-      if (!tp2 || !rank_views(*nodes[index], activation->tensor_parallel_rank, split)) {
-        reject(reason, "DeepSeek rank-local node needs this rank's TP2 activation and views");
+      const std::size_t split = local_attention(kernel) ? 7U
+                                : local_id.kind == LocalKind::engram ? 0U
+                                                                     : 1U;
+      if (!local || local_id.world != world ||
+          !rank_views(*nodes[index], activation->tensor_parallel_rank, split)) {
+        reject(reason, "DeepSeek rank-local node needs this rank's TP activation and views");
         return nullptr;
       }
     }
-    // TP2 executes the rank-local Plan: every split operation is its
-    // tp2_local kernel (this rank's halves).
-    if (tp2 && !tp2_local(kernel) &&
+    // TP execution runs the rank-local Plan: every split operation is its
+    // tp<world>_local kernel (this rank's shards).
+    if (local && local_id.kind == LocalKind::none &&
         (op == ResidentOperation::embedding || op == ResidentOperation::engram ||
          op == ResidentOperation::streamed_engram || op == ResidentOperation::attention ||
          op == ResidentOperation::lm_head)) {
-      reject(reason, "DeepSeek TP2 execution requires the rank-local Plan");
+      reject(reason, "DeepSeek TP execution requires the rank-local Plan");
       return nullptr;
     }
     // The Plan's positions: a sparse layer's compressed rows times its ratio.
-    if (tp2 && tp2_attention(kernel) && !same(kernel, tp2_window_attention_id)) {
+    if (local && local_attention(kernel) && local_id.kind != LocalKind::window) {
       const auto rows = static_cast<std::uint64_t>(nodes[index]->mutable_state[1].shape[0]);
       const auto positions = rows * (attention_layer(*nodes[index]) >= 20 ? 1U : 2U);
       if (max_positions != 0 && positions != max_positions) {
@@ -1396,19 +1481,18 @@ void* create_resident(const void* opaque,
     }
     need_attention |= op == ResidentOperation::attention;
     const bool full_kind = same(kernel, generic_full_attention_id) ||
-                           same(kernel, tp2_full_attention_id);
+                           local_id.kind == LocalKind::full;
     need_full_attention |= same(kernel, full_attention_id) || full_kind;
     need_reindex |= same(kernel, reindex_attention_id) ||
                     same(kernel, generic_reindex_attention_id) ||
-                    same(kernel, tp2_reindex_attention_id);
+                    local_id.kind == LocalKind::reindex;
     need_index_score |= need_reindex ||
         (full_kind && attention_layer(*nodes[index]) >= 20);
     need_sparse_attention |= same(kernel, full_attention_id) ||
                              same(kernel, reuse_attention_id) ||
                              same(kernel, reindex_attention_id) ||
                              generic_attention(kernel) ||
-                             (tp2_attention(kernel) &&
-                              !same(kernel, tp2_window_attention_id));
+                             (local_attention(kernel) && local_id.kind != LocalKind::window);
     need_ffn_prepare |= op == ResidentOperation::ffn_prepare;
     need_router |= op == ResidentOperation::router;
     if(op==ResidentOperation::router) {
@@ -1425,9 +1509,14 @@ void* create_resident(const void* opaque,
     need_lm_head |= op == ResidentOperation::lm_head;
     need_greedy |= op == ResidentOperation::greedy;
   }
-  // TP2: rank 0 reads every Engram row (both tables stay on its host, P1) and
-  // the BF16 all-reduce hands them to rank 1, which binds no row store.
-  const bool reads_engram = !tp2 || activation->tensor_parallel_rank == 0;
+  // TP: rank 0 reads every Engram row (both tables stay on its host, P1); at
+  // world 2 the BF16 all-reduce hands them to rank 1, at world 4 a broadcast
+  // to ranks 1-3 (after the +0 rule); those ranks bind no row store.
+  const bool reads_engram = !local || activation->tensor_parallel_rank == 0;
+  if (world == 4 && need_streamed_engram && activation->broadcast == nullptr) {
+    reject(reason, "DeepSeek TP4 Engram requires the broadcast collective");
+    return nullptr;
+  }
   for (std::size_t index = 0; index < needed_engram_tables.size(); ++index) {
     if (!needed_engram_tables[index] || !reads_engram) continue;
     const auto& table = activation->engram_tables[index];
@@ -1440,9 +1529,9 @@ void* create_resident(const void* opaque,
       return nullptr;
     }
   }
-  if (tp2 && activation->tensor_parallel_rank == 0 &&
+  if (local && activation->tensor_parallel_rank == 0 &&
       (need_streamed_engram || need_engram_hash) && !activation->engram_rows) {
-    reject(reason, "DeepSeek TP2 rank 0 requires the Engram row service");
+    reject(reason, "DeepSeek TP rank 0 requires the Engram row service");
     return nullptr;
   }
   try {
@@ -1459,16 +1548,16 @@ void* create_resident(const void* opaque,
                        (engram_weight_bytes + engram_scale_bytes)) != CUDA_SUCCESS) {
       return reject(reason, "DeepSeek Engram device staging allocation failed"), nullptr;
     }
-    if (tp2 &&
+    if (local &&
         (cuModuleLoadData(&instance->modules[23], e::tp2_local_cubin) != CUDA_SUCCESS ||
          instance->modules[23] == nullptr ||
          cuModuleGetFunction(&instance->tp2_embedding, instance->modules[23],
                              "deepseek_v41_tp2_embedding") != CUDA_SUCCESS ||
          cuFuncLoad(instance->tp2_embedding) != CUDA_SUCCESS ||
          mirage_v41_sparse_attention_prepare() != cudaSuccess)) {
-      return reject(reason, "DeepSeek TP2 local-half kernels preload failed"), nullptr;
+      return reject(reason, "DeepSeek TP local-half kernels preload failed"), nullptr;
     }
-    if (tp2 && need_attention) {
+    if (local && need_attention) {
       if (max_positions == 0 ||
           max_positions > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
         return reject(reason, "DeepSeek rank-local Plan has no sparse attention layer"), nullptr;
@@ -1652,7 +1741,8 @@ void* create_resident(const void* opaque,
     if (need_router && activation->use_lookahead(lookahead_requested())) {
       instance->lookahead = std::make_unique<Lookahead>();
       instance->lookahead->present=present_routers;
-      instance->lookahead->owned = tp2 && lookahead_owned_requested();
+      // EP2 owned halves (TP2 only; FFN, module M4).
+      instance->lookahead->owned = world == 2 && lookahead_owned_requested();
       instance->lookahead->depth_mask = lookahead_depth_mask();
       if (instance->lookahead->depth_mask == 0) {
         return reject(reason, "MIRAGE_V41_LOOKAHEAD_DEPTHS must be 12, 1 or 2"), nullptr;
@@ -1671,7 +1761,7 @@ void* create_resident(const void* opaque,
       *vacant = {opaque, instance.get()};
     }
     // Programmatic dependent launches for the glue, parallel Router and
-    // rank-local TP2 kernels (PdlModules; absent modules are null).
+    // rank-local TP kernels (PdlModules; absent modules are null).
     pdl_modules().add(instance->modules[0]);
     pdl_modules().add(instance->modules[22]);
     pdl_modules().add(instance->modules[23]);
@@ -2128,23 +2218,34 @@ bool launch_engram_math(ResidentInstance& instance, CUdeviceptr input,
   CUdeviceptr gates = cursor.take(tokens * 4 * sizeof(float));
   if (embed == 0 || input_fp8 == 0 || input_scale == 0 || kv == 0 ||
       gates == 0) return false;
-  // TP2 (official ParallelEngramEmbedding): rank 0 holds every row (P1),
-  // rank 1 contributes the masked +0 rows, and the BF16 all-reduce returns
-  // value + 0 (-0 -> +0) on both ranks before the replicated gate math.
+  // TP (official ParallelEngramEmbedding): rank 0 holds every row (P1), every
+  // other rank's share is the masked +0, and the BF16 all-reduce returns
+  // value + 0 (-0 -> +0) on every rank before the replicated gate math. World 2
+  // runs that all-reduce (rank 1 contributes +0); world 4 applies the +0 rule on
+  // rank 0 (the R4 fold of value and zeros: one add of +0, the others exact) and
+  // broadcasts the rows.
   std::array<void*, 3> dequant_arguments{&row_weight, &row_scale, &embed};
-  if (instance.tp2 && instance.rank != 0) {
-    if (cuMemsetD16Async(embed, 0, static_cast<std::size_t>(tokens) * 6144, stream) !=
-        CUDA_SUCCESS) return false;
+  const auto& activation = instance.activation;
+  const auto elements = static_cast<std::size_t>(tokens) * 6144;
+  if (instance.local && instance.rank != 0) {
+    if (instance.world == 2 && cuMemsetD16Async(embed, 0, elements, stream) != CUDA_SUCCESS)
+      return false;
   } else if (launch_kernel(instance.engram_dequant, 24, tokens, 1, 256, 1, 1, 0,
                             stream, dequant_arguments.data(), nullptr) != CUDA_SUCCESS) {
     return false;
   }
-  if (instance.tp2 &&
-      !instance.activation.all_reduce_bf16(instance.activation.tensor_parallel_opaque,
-                                           reinterpret_cast<const void*>(embed),
-                                           reinterpret_cast<void*>(embed),
-                                           static_cast<std::size_t>(tokens) * 6144,
-                                           stream)) {
+  if (instance.local && instance.world == 2 &&
+      !activation.all_reduce_bf16(activation.tensor_parallel_opaque,
+                                  reinterpret_cast<const void*>(embed),
+                                  reinterpret_cast<void*>(embed), elements, stream)) {
+    return false;
+  }
+  if (instance.local && instance.world == 4 &&
+      ((instance.rank == 0 &&
+        mirage_v41_bf16_plus_zero(reinterpret_cast<void*>(embed), static_cast<long long>(elements),
+                                  reinterpret_cast<cudaStream_t>(stream)) != cudaSuccess) ||
+       !activation.broadcast(activation.tensor_parallel_opaque, reinterpret_cast<void*>(embed),
+                             elements * sizeof(std::uint16_t), 0, stream))) {
     return false;
   }
   if (!launch_quant(instance.engram_quant, embed, input_fp8, input_scale, 192,
@@ -2244,9 +2345,10 @@ bool fill_engram_rows(ResidentInstance& instance, const ResidentLaunchV1& reques
          cuStreamSynchronize(stream) == CUDA_SUCCESS;
 }
 
-// ParallelEmbedding: this rank's vocab rows (other tokens +0), then the BF16
-// all-reduce of the four HC copies (value + 0, as the official sum).
-std::int32_t launch_embedding_tp2(ResidentInstance& instance,
+// ParallelEmbedding: this rank's vocab rows [part * rank, part * (rank + 1))
+// (other tokens +0), then the BF16 all-reduce of the four HC copies (value + 0
+// + ..., as the official sum; at world 4 the R4 fold, exact with one non-zero).
+std::int32_t launch_embedding_local(ResidentInstance& instance,
                                   const ResidentLaunchV1& request,
                                   CUstream stream) noexcept {
   const std::lock_guard lock(instance.submission);
@@ -2256,8 +2358,9 @@ std::int32_t launch_embedding_tp2(ResidentInstance& instance,
       cuStreamSynchronize(stream) != CUDA_SUCCESS || token < 0 || token >= 129280) {
     return tp2_invalid;
   }
-  long long begin = static_cast<long long>(instance.rank * tp2_vocab_half);
-  long long count = static_cast<long long>(tp2_vocab_half);
+  const auto part = tp_vocab_part(instance.world);
+  long long begin = static_cast<long long>(instance.rank * part);
+  long long count = static_cast<long long>(part);
   CUdeviceptr weight = reinterpret_cast<CUdeviceptr>(request.resident_operands[0]);
   CUdeviceptr hidden_output = reinterpret_cast<CUdeviceptr>(request.outputs[0]);
   CUdeviceptr pre_output = reinterpret_cast<CUdeviceptr>(request.outputs[1]);
@@ -2274,46 +2377,56 @@ std::int32_t launch_embedding_tp2(ResidentInstance& instance,
              : tp2_failure;
 }
 
-// ParallelHead: FP32 logits of this rank's vocab half written in place at
-// rank * 64640 of the [1, 129280] output, then the FP32 all-gather. Each row
-// equals the central LM head's cuBLAS call (cublasGemmEx(T, N, rows, 1, 5120,
-// FP32 W, FP32 x, COMPUTE_32F_PEDANTIC); rows are independent): the gemvx twin
-// on the checkpoint's BF16 rows (their FP32 widening) and the BF16 final norm.
-std::int32_t launch_lm_head_tp2(ResidentInstance& instance, const ResidentLaunchV1& request,
+// ParallelHead: FP32 logits of this rank's vocab part written in place at
+// rank * part of the [1, 129280] output (part = 64,640 / 32,320 at world 2 /
+// 4), then the FP32 all-gather. Each row equals the rank's ParallelHead
+// cuBLAS call (cublasGemmEx(T, N, part, 1, 5120, FP32 W, FP32 x,
+// COMPUTE_32F_PEDANTIC); rows are independent): the gemvx twin on the
+// checkpoint's BF16 rows (their FP32 widening) and the BF16 final norm (at
+// part 32,320 the gemvx order is gated by v41_gemvx_storage_twins_test).
+std::int32_t launch_lm_head_local(ResidentInstance& instance, const ResidentLaunchV1& request,
                                 CUstream stream) noexcept {
   const std::lock_guard lock(instance.submission);
-  const std::size_t begin = instance.rank * tp2_vocab_half;
+  const auto part = tp_vocab_part(instance.world);
+  const std::size_t begin = instance.rank * part;
   auto* logits = static_cast<float*>(request.outputs[0]);
   const bool launched =
       mirage_v41_lm_head_bf16(request.inputs[0], request.resident_operands[0], logits + begin,
-                              static_cast<int>(tp2_vocab_half), static_cast<int>(hidden),
+                              static_cast<int>(part), static_cast<int>(hidden),
                               reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess;
   const auto& activation = instance.activation;
   return launched &&
                  activation.all_gather_fp32(activation.tensor_parallel_opaque,
-                                            logits + begin, logits, tp2_vocab_half, stream)
+                                            logits + begin, logits, part, stream)
              ? tp2_success
              : tp2_failure;
 }
 
 // One rank's attention: replicated mHC, projections, KV, compressor rows and
-// index keys as the central C1 path; this rank's 32 heads, 4 wo_a groups and
-// wo_b rows. The Indexer, top-k, attention list and sparse attention of every
-// position are V4's decode-layer helper (decode_layer_v41.h) around the
-// official BF16 all-reduce of this rank's Indexer partial scores; then the
-// BF16 all-reduce of the wo_b partials.
-std::int32_t launch_attention_tp2(ResidentInstance& instance,
+// index keys as the central C1 path; this rank's 64 / world heads (32 / 16),
+// 8 / world wo_a groups (4 / 2) and wo_b K slice (4,096 / 2,048). The Indexer,
+// top-k, attention list and sparse attention of every position are V4's
+// decode-layer helper (decode_layer_v41.h) around the official BF16 all-reduce
+// of this rank's Indexer partial scores (32 / world index heads); then the
+// all-reduce of the wo_b partials (world 2: BF16, the exact two-rank sum;
+// world 4: FP32 R4, then BF16, as RowParallelLinear).
+std::int32_t launch_attention_local(ResidentInstance& instance,
                                   const ResidentLaunchV1& request,
                                   CUstream stream) noexcept {
   const auto* descriptor = request.descriptor;
   const char* kernel = descriptor->kernel_id;
-  const bool full = same(kernel, tp2_full_attention_id);
-  const bool reuse = same(kernel, tp2_reuse_attention_id);
-  const bool reindex = same(kernel, tp2_reindex_attention_id);
+  const LocalKernel local_id = local_kernel(kernel);
+  if (local_id.world != instance.world) return tp2_invalid;
+  const TpShard shard = tp_shard(instance.world);
+  const int heads = static_cast<int>(shard.heads);
+  const int index_heads = static_cast<int>(shard.index_heads);
+  const bool full = local_id.kind == LocalKind::full;
+  const bool reuse = local_id.kind == LocalKind::reuse;
+  const bool reindex = local_id.kind == LocalKind::reindex;
   const bool sparse = full || reuse || reindex;
   // Index sources (layers 2/8/14/20 and 24/28/32/36).
   const bool index_source = full || reindex;
-  if (!sparse && !same(kernel, tp2_window_attention_id)) return tp2_invalid;
+  if (!sparse && local_id.kind != LocalKind::window) return tp2_invalid;
   const int layer = attention_layer(*descriptor);
   const bool ratio1 = sparse && layer >= 20;
   const bool ratio1_full = full && ratio1;
@@ -2360,6 +2473,8 @@ std::int32_t launch_attention_tp2(ResidentInstance& instance,
   const CUdeviceptr o_fp8 = cursor.take(4096);
   const CUdeviceptr o_scale = cursor.take(128);
   const CUdeviceptr partial = cursor.take(hidden * 2);
+  // World 4: the widened wo_b partial for the FP32 all-reduce.
+  const CUdeviceptr partial32 = instance.world == 4 ? cursor.take(hidden * 4) : 0;
   const CUdeviceptr kv_scale = cursor.take(16);
   const CUdeviceptr compressor_input = full ? cursor.take(hidden * 4) : 0;
   const CUdeviceptr compressed_scale = full ? cursor.take(32) : 0;
@@ -2372,6 +2487,7 @@ std::int32_t launch_attention_tp2(ResidentInstance& instance,
             attention_norm != 0 && input_fp8 != 0 && input_scale != 0 && q_a != 0 &&
             q_norm != 0 && q_fp8 != 0 && q_scale != 0 && q != 0 && attended != 0 &&
             o_lora != 0 && o_fp8 != 0 && o_scale != 0 && partial != 0 && kv_scale != 0 &&
+            (instance.world != 4 || partial32 != 0) &&
             (!full || (compressor_input != 0 && compressed_scale != 0 && index_scale != 0)) &&
             (!scoring || (index_query != 0 && index_query_scale != 0 && index_weights != 0)) &&
             decode_workspace != 0;
@@ -2393,31 +2509,35 @@ std::int32_t launch_attention_tp2(ResidentInstance& instance,
        launch_rmsnorm(instance, q_a, operand(6), q_norm, 1280, stream) &&
        launch_act_quant(instance.quant_q_lora, q_norm, q_fp8, q_scale, 40, stream) &&
        launch_fp8_gemm(instance, instance.q_b, q_fp8, operand(at.wq_b), q, q_scale,
-                       operand(at.wq_b_scale), 128, 1280, stream) &&
+                       operand(at.wq_b_scale), static_cast<unsigned>(heads * 4), 1280, stream) &&
        launch_fp8_gemm(instance, instance.kv, input_fp8, operand(at.wkv), kv_slot,
                        input_scale, operand(at.wkv_scale), 4, hidden, stream) &&
        launch_rmsnorm(instance, kv_slot, operand(at.kv_norm), kv_slot, 512, stream) &&
-       (sparse ? launch_rope(instance.rope, q, operand(at.rope), pos, 32, false, stream)
-               : launch_base_rope(instance.base_rope, q, pos, 32, false, stream)) &&
+       (sparse ? launch_rope(instance.rope, q, operand(at.rope), pos, heads, false, stream)
+               : launch_base_rope(instance.base_rope, q, pos, heads, false, stream)) &&
        (sparse ? launch_rope(instance.rope, kv_slot, operand(at.rope), pos, 1, false, stream)
                : launch_base_rope(instance.base_rope, kv_slot, pos, 1, false, stream)) &&
        launch_act_quant(instance.quant_kv_inplace, kv_slot, kv_slot, kv_scale, 16, stream);
-  // A scoring index source: this rank's 16 index heads (after the index RoPE
-  // and the FP4 simulation) and the raw weights_proj output (2^-6 is applied
-  // by the helper). The Plan holds both ranks' heads (S5): rank r's half is
-  // the contiguous slice of wq_b rows [2048r, 2048r + 2048), scale rows
-  // [64r, 64r + 64) and weights_proj rows [16r, 16r + 16).
+  // A scoring index source: this rank's 32 / world index heads (after the
+  // index RoPE and the FP4 simulation) and the raw weights_proj output (2^-6 is
+  // applied by the helper). The Plan holds every rank's heads (S5): rank r's
+  // share (H = 32 / world heads) is the contiguous slice of wq_b rows
+  // [128 H r, 128 H (r + 1)), scale rows [4 H r, 4 H (r + 1)) and weights_proj
+  // rows [H r, H (r + 1)).
   if (ok && scoring) {
-    const CUdeviceptr half = instance.rank;
+    const CUdeviceptr share = instance.rank;
+    const auto h = static_cast<CUdeviceptr>(index_heads);
     ok = launch_fp8_gemm(instance, instance.index_q, q_fp8,
-                         operand(at.index_wq_b) + half * 2048 * 1280, index_query, q_scale,
-                         operand(at.index_wq_b_scale) + half * 64 * 40, 16, 1280, stream) &&
-         launch_index_rope(instance.index_rope, index_query, operand(at.rope), pos, 16, stream) &&
+                         operand(at.index_wq_b) + share * h * 128 * 1280, index_query, q_scale,
+                         operand(at.index_wq_b_scale) + share * h * 4 * 40,
+                         static_cast<unsigned>(index_heads), 1280, stream) &&
+         launch_index_rope(instance.index_rope, index_query, operand(at.rope), pos, index_heads,
+                           stream) &&
          launch_quant(instance.quant_index_k_inplace, index_query, index_query,
-                      index_query_scale, 4, stream, 16) &&
+                      index_query_scale, 4, stream, index_heads) &&
          launch_bf16_gemv(instance, attention_norm,
-                          operand(at.weights_proj) + half * 16 * hidden * 2, index_weights, 16,
-                          hidden);
+                          operand(at.weights_proj) + share * h * hidden * 2, index_weights,
+                          index_heads, hidden);
   }
   // kv sources: the compressed KV row and index-K row of a completed group
   // (ratio 1: every position; ratio 2: odd positions, from the tails).
@@ -2491,6 +2611,7 @@ std::int32_t launch_attention_tp2(ResidentInstance& instance,
   // candidates (layer 20), top-k, the attention list and the CSA2 twin.
   if (ok) {
     MirageV41DecodeLayer step{};
+    step.world = static_cast<int>(instance.world);
     step.layer = layer;
     step.position = static_cast<long long>(position);
     step.max_positions = static_cast<long long>(instance.max_positions);
@@ -2519,24 +2640,40 @@ std::int32_t launch_attention_tp2(ResidentInstance& instance,
                                      static_cast<std::size_t>(count), stream)) &&
          mirage_v41_decode_layer_attend(&step, cuda_stream) == cudaSuccess;
   }
+  const auto o_rows = static_cast<std::size_t>(shard.o_rows());  // wo_b's K slice
+  const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
   ok = ok &&
-       (sparse ? launch_rope(instance.rope, attended, operand(at.rope), pos, 32, true, stream)
-               : launch_base_rope(instance.base_rope, attended, pos, 32, true, stream)) &&
-       // o_fp8 reserves 4096 bytes; these 512 temporary scales expire at WO-A.
-       mirage_v41_attention_input_quant(reinterpret_cast<void*>(attended),
-           reinterpret_cast<void*>(o_fp8), 1, static_cast<std::uint32_t>(activation.attention_profile),
-           reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess &&
-       mirage_v41_wo_a_fp8(reinterpret_cast<const void*>(attended),
-                           reinterpret_cast<const void*>(operand(at.wo_a)),
-                           reinterpret_cast<const void*>(operand(at.wo_a_scale)),
-                           reinterpret_cast<void*>(o_lora),
-                           reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess &&
-       launch_act_quant(instance.quant_o_lora, o_lora, o_fp8, o_scale, 128, stream) &&
-       launch_fp8_gemm(instance, instance.wo_b, o_fp8, operand(at.wo_b), partial, o_scale,
-                       operand(at.wo_b_scale), 40, 4096, stream);
-  // wo_b is row-split: the official FP32 all-reduce of the two BF16 partials,
-  // then BF16. Two ranks make that one rounding of the exact sum (24 >= 2 * 8
-  // + 2 bits), i.e. exactly NCCL's BF16 sum and the central sum_bf16_pair.
+       (sparse ? launch_rope(instance.rope, attended, operand(at.rope), pos, heads, true, stream)
+               : launch_base_rope(instance.base_rope, attended, pos, heads, true, stream)) &&
+       // o_fp8 reserves 4096 bytes; these heads * 16 temporary scales expire at WO-A.
+       mirage_v41_attention_input_quant_heads(reinterpret_cast<void*>(attended),
+           reinterpret_cast<void*>(o_fp8), 1, heads,
+           static_cast<std::uint32_t>(activation.attention_profile), cuda_stream) == cudaSuccess &&
+       mirage_v41_wo_a_fp8_groups(reinterpret_cast<const void*>(attended),
+                                  reinterpret_cast<const void*>(operand(at.wo_a)),
+                                  reinterpret_cast<const void*>(operand(at.wo_a_scale)),
+                                  reinterpret_cast<void*>(o_lora), static_cast<int>(shard.groups),
+                                  cuda_stream) == cudaSuccess &&
+       launch_act_quant(instance.quant_o_lora, o_lora, o_fp8, o_scale,
+                        static_cast<unsigned>(o_rows / 32), stream) &&
+       // The admitted wo_b cubin bakes K = 4,096: world 4 (K = 2,048) runs the
+       // M = 1 twin only (no cubin of that shape is admitted; aot/tp4_shapes.md).
+       (instance.world == 2
+            ? launch_fp8_gemm(instance, instance.wo_b, o_fp8, operand(at.wo_b), partial, o_scale,
+                              operand(at.wo_b_scale), 40, o_rows, stream)
+            : !instance.aot_fp8_gemm &&
+                  mirage_deepseek_v41_fp8_gemv_m1(
+                      reinterpret_cast<const void*>(o_fp8),
+                      reinterpret_cast<const void*>(operand(at.wo_b)),
+                      reinterpret_cast<void*>(partial), reinterpret_cast<const void*>(o_scale),
+                      reinterpret_cast<const void*>(operand(at.wo_b_scale)),
+                      static_cast<int>(hidden), static_cast<int>(o_rows), cuda_stream) ==
+                      cudaSuccess);
+  // wo_b is row-split: the official FP32 all-reduce of the BF16 partials, then
+  // BF16. Two ranks make that one rounding of the exact sum (24 >= 2 * 8 + 2
+  // bits), i.e. exactly NCCL's BF16 sum and the central sum_bf16_pair; four
+  // ranks do not (three FP32 roundings), so world 4 widens, runs the FP32 R4
+  // all-reduce and narrows.
   CUdeviceptr attention_output = attention_input;
   // MIRAGE_V41_COLLECTIVE_TIMING=1: GPU time of the one-token wo_b all-reduce,
   // including any wait for the peer, read at the next call (the runtime has
@@ -2567,10 +2704,21 @@ std::int32_t launch_attention_tp2(ResidentInstance& instance,
     wob.pending = false;
     static_cast<void>(cuEventRecord(wob.begin, reinterpret_cast<CUstream>(stream)));
   }
-  ok = ok && activation.all_reduce_bf16(activation.tensor_parallel_opaque,
-                                        reinterpret_cast<const void*>(partial),
-                                        reinterpret_cast<void*>(attention_output), hidden,
-                                        stream);
+  if (instance.world == 2) {
+    ok = ok && activation.all_reduce_bf16(activation.tensor_parallel_opaque,
+                                          reinterpret_cast<const void*>(partial),
+                                          reinterpret_cast<void*>(attention_output), hidden,
+                                          stream);
+  } else {
+    auto* partial_fp32 = reinterpret_cast<float*>(partial32);
+    ok = ok &&
+         mirage_v41_bf16_widen(reinterpret_cast<const void*>(partial), partial_fp32,
+                               static_cast<long long>(hidden), cuda_stream) == cudaSuccess &&
+         activation.all_reduce_fp32(activation.tensor_parallel_opaque, partial_fp32, partial_fp32,
+                                    hidden, stream) &&
+         mirage_v41_fp32_narrow(partial_fp32, reinterpret_cast<void*>(attention_output),
+                                static_cast<long long>(hidden), cuda_stream) == cudaSuccess;
+  }
   if (wob_timed)
     wob.pending = cuEventRecord(wob.end, reinterpret_cast<CUstream>(stream)) == CUDA_SUCCESS;
   if (ok) {
@@ -2604,16 +2752,16 @@ std::int32_t launch_resident(void* opaque,
   const auto stream = static_cast<CUstream>(request->stream);
   const auto op = operation(*request->descriptor);
   const int tokens = static_cast<int>(request->tokens);
-  if (instance->tp2) {
+  if (instance->local) {
     // Rank-local execution: one token per launch; the ops without a split
     // (Engram hash, FFN, final norm, greedy) run replicated below.
     if (tokens != 1) return invalid;
     if (op == ResidentOperation::embedding)
-      return launch_embedding_tp2(*instance, *request, stream);
+      return launch_embedding_local(*instance, *request, stream);
     if (op == ResidentOperation::attention)
-      return launch_attention_tp2(*instance, *request, stream);
+      return launch_attention_local(*instance, *request, stream);
     if (op == ResidentOperation::lm_head)
-      return launch_lm_head_tp2(*instance, *request, stream);
+      return launch_lm_head_local(*instance, *request, stream);
   }
   if (op == ResidentOperation::embedding) {
     const std::lock_guard lock(instance->submission);
@@ -2687,9 +2835,9 @@ std::int32_t launch_resident(void* opaque,
                        stream, update_arguments.data(), nullptr) != CUDA_SUCCESS) {
       return failure;
     }
-    if (instance->tp2) {
-      // No GPU hash in TP2: rank 0's Engram row service hashes on the CPU and
-      // starts this step's row reads now (they overlap layer 0); both ranks
+    if (instance->local) {
+      // No GPU hash in TP: rank 0's Engram row service hashes on the CPU and
+      // starts this step's row reads now (they overlap layer 0); every rank
       // keep state.engram.token_cache (above), the look-back store.
       return instance->rank != 0 ||
                      submit_engram_rows(*instance, request->position,
@@ -2728,8 +2876,9 @@ std::int32_t launch_resident(void* opaque,
     const auto operand_at = [&](std::size_t index) {
       return reinterpret_cast<CUdeviceptr>(request->resident_operands[index]);
     };
-    if (instance->tp2 && instance->rank != 0) {
-      // No row store on this rank: its +0 share enters the all-reduce.
+    if (instance->local && instance->rank != 0) {
+      // No row store on this rank: its +0 share enters the all-reduce (world
+      // 2) or it receives rank 0's rows (world 4).
       const std::lock_guard lock(instance->submission);
       return launch_engram_math(
                  *instance, reinterpret_cast<CUdeviceptr>(request->inputs[0]),
@@ -2739,7 +2888,7 @@ std::int32_t launch_resident(void* opaque,
                  ? static_cast<std::int32_t>(KernelStatusV1::success)
                  : failure;
     }
-    if (instance->tp2) {
+    if (instance->local) {
       const std::lock_guard lock(instance->submission);
       return fill_engram_rows(*instance, *request, table_index, stream)
                  ? static_cast<std::int32_t>(KernelStatusV1::success)
@@ -5084,7 +5233,11 @@ const ResidentKernelPluginV1& resident_plugin() noexcept {
                                      tp2_window_attention_id,
                                      tp2_full_attention_id,
                                      tp2_reuse_attention_id,
-                                     tp2_reindex_attention_id, tp2_lm_head_id};
+                                     tp2_reindex_attention_id, tp2_lm_head_id,
+                                     tp4_embedding_id, tp4_engram_id,
+                                     tp4_window_attention_id, tp4_full_attention_id,
+                                     tp4_reuse_attention_id, tp4_reindex_attention_id,
+                                     tp4_lm_head_id};
   static const ResidentKernelPluginV1 plugin{
       kernel_plugin_abi_v1, "mirage.deepseek_v41.layer0_ffn.resident.v1",
       ids, std::size(ids), &validate_resident, &create_resident,
