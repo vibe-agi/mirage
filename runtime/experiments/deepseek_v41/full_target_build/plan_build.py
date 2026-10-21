@@ -229,7 +229,7 @@ def make_tp4_plan(inspection, contract, *, manifest: dict | None = None) -> dict
     from mirage.adapters.deepseek_v41_tp_profile import TP4_HOSTS
     _require(inspection.model_id == NATIVE_MODEL_ID and inspection.revision == NATIVE_REVISION,
              "TP4 requires the official 1017 checkpoint")
-    c4 = colsplit.COLSPLIT4
+    c4 = colsplit.TP4_EXPERTS
     by_shard: dict[str, int] = defaultdict(int)
     engram: dict[int, dict[str, object]] = {}
     for source in contract.source_tensors:
@@ -279,26 +279,15 @@ def make_tp4_plan(inspection, contract, *, manifest: dict | None = None) -> dict
             "expert_pool": {
                 "owner": f"rank{rank}", "kernel_id": c4.kernel_id, "layout_id": c4.layout_id,
                 "quantization_id": c4.quantization_id,
-                "layout_sha256": colsplit.colsplit4_kernel_layout()["layout_sha256"],
+                "layout_sha256": colsplit.colsplit4_mxfp4_kernel_layout()["layout_sha256"],
                 "w1_w3_rows": list(c4.rows("w1", rank)), "w2_rows": list(c4.rows("w2", rank)),
                 "blocks": 40 * c4.experts, "slot_bytes": c4.slot_bytes,
                 "useful_bytes_per_block": c4.useful_bytes(rank),
                 "pack_bytes": 40 * c4.experts * c4.slot_bytes,
                 "data_bytes": 40 * c4.experts * c4.useful_bytes(rank),
-                "source": f"piece copies of full EP2 blocks of {c4.full_kernel_id} "
-                          f"({c4.full_block_bytes} B, both owner packs); no such 1017 blocks "
-                          "exist yet (the official 1017 packs are MXFP4)",
-                # Not admitted by tp4-assemble until the integrator selects it:
-                # the same row ranges cut from the official MXFP4 EP2 packs.
-                "mxfp4_proposal": {
-                    "kernel_id": colsplit.COLSPLIT4_MXFP4.kernel_id,
-                    "layout_id": colsplit.COLSPLIT4_MXFP4.layout_id,
-                    "layout_sha256": colsplit.colsplit4_mxfp4_kernel_layout()["layout_sha256"],
-                    "slot_bytes": colsplit.COLSPLIT4_MXFP4.slot_bytes,
-                    "pack_bytes": 40 * c4.experts * colsplit.COLSPLIT4_MXFP4.slot_bytes,
-                    "data_bytes": 40 * c4.experts * colsplit.COLSPLIT4_MXFP4.useful_bytes(rank),
-                    "source": "official 1017 EP2 packs (deepseek_v41.fp4_routed_expert.v1, "
-                              "18,800,640 B blocks)"},
+                "source": "row ranges of the official checkpoint's expert tensors "
+                          "(layers.L.ffn.experts.E.w{1,2,3}.{weight,scale}), read from the "
+                          "hash-verified safetensors shards",
             },
             "engram_tables": ([shard_row(item["shard"]) | {"layer_id": layer,
                                                            "table_bytes": item["bytes"]}

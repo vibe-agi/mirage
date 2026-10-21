@@ -116,15 +116,17 @@ def _check() -> None:
 _check()
 
 
-# ---- colsplit4 over the official 1017 MXFP4 block (PROPOSAL, not used by Plans) ----
+# ---- colsplit4 over the official 1017 MXFP4 tensors (the TP4 layout) ----------
 #
-# The TP4 interface (COLSPLIT4 below, mirrored from module M4's header) is
-# NVFP4. The only full-layout 1017 expert blocks that exist are the official
-# MXFP4 ones (profiles/deepseek_v41_mxfp4_layout.json: kernel
-# deepseek_v41.fp4_routed_expert.v1, fp4-e2m1-ue8m0-group32-v1, 18,800,640 B;
-# weights [N, K/2] then row-major UE8M0 scales [N, K/32], no scalars). This
-# variant cuts those blocks with the same row ranges and needs no
-# requantization; it has its own proposed ids and is selected by nothing yet.
+# Selected for TP4 (integrator decision, 2026-10-21; module M4 implements the
+# kernel): the routed experts keep the official MXFP4 format (W4A8 arithmetic,
+# fp4-e2m1-ue8m0-group32-v1) of the checkpoint's own tensors: per projection the
+# packed E2M1 weight [N, K/2] then the row-major UE8M0 scale [N, K/32], no
+# scalars, in the registered native order (profiles/deepseek_v41_mxfp4_layout.json,
+# full block 18,800,640 B). Every rank's tensors are row ranges of the official
+# safetensors tensors; no requantization. ``TP4_EXPERTS`` names this layout.
+# (``COLSPLIT4`` further below is the earlier NVFP4 mirror of M4's header; it is
+# kept as geometry only and selected by nothing.)
 #
 # Rank r holds W1/W3 output rows UP_ROW_RANGES[r] (whole 128-row tiles 5/5/4/4)
 # and W2 output rows [1280 r, +1280) (10 tiles) of every expert. Pieces are
@@ -283,6 +285,7 @@ def _require4(condition: bool, message: str) -> None:
 
 
 COLSPLIT4_MXFP4 = _colsplit4_mxfp4()
+TP4_EXPERTS = COLSPLIT4_MXFP4  # the routed-expert layout of the TP4 Plans
 
 
 def _check4_mxfp4() -> None:

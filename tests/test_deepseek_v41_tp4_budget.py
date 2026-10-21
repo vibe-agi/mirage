@@ -16,7 +16,7 @@ from mirage.errors import MirageError
 from mirage.model_activation import MODEL_PAGE_TABLE_ENTRY_BYTES_V1
 from mirage.rule_h import derive_rule_h
 
-C4 = colsplit.COLSPLIT4
+C4 = colsplit.TP4_EXPERTS
 
 
 def _budget(plan, rank, **extra):

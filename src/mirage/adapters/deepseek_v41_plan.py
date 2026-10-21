@@ -108,8 +108,8 @@ _SHARED_KERNEL = "deepseek_v41.fp8_shared_expert.v1"
 # heads, one CSA2 launch). The shared expert is folded into the routed-expert
 # node (module M4): decode computes its rows beside the routed experts and
 # shares their two gathers; prefill uses it replicated, so the package keeps
-# it whole. Routed experts are colsplit4 (module M4's NVFP4 interface, see
-# deepseek_v41_nvfp4_colsplit).
+# it whole. Routed experts are colsplit4 in the official MXFP4 format
+# (deepseek_v41_nvfp4_colsplit.TP4_EXPERTS).
 _TP4_ATTENTION_KERNEL = {
     kind: (f"deepseek_v41.attention.{kind}.tp4_local_h16x1_index32.v2"
            if kind in _INDEX_REPLICATED_KINDS else
@@ -119,8 +119,8 @@ _TP4_ATTENTION_KERNEL = {
 _TP4_EMBEDDING_KERNEL = "deepseek_v41.embedding.tp4_local.v1"
 _TP4_ENGRAM_KERNEL = "deepseek_v41.engram_streamed.tp4_local.v1"
 _TP4_LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp4_local.v2"
-_TP4_EXPERT_KERNEL = colsplit.COLSPLIT4.kernel_id
-_TP4_EXPERT_QUANTIZATION = colsplit.COLSPLIT4.quantization_id
+_TP4_EXPERT_KERNEL = colsplit.TP4_EXPERTS.kernel_id
+_TP4_EXPERT_QUANTIZATION = colsplit.TP4_EXPERTS.quantization_id
 # Declared for the native modules to confirm (M3/M4): TP4 attention keeps the
 # TP2 8 MiB (fewer local heads need no more); the colsplit4 node with the
 # folded shared expert declares the TP2 routed slice plus the TP2 shared
@@ -212,7 +212,7 @@ def _tp4_provider_contract(rank: int) -> dict[str, object]:
     over experts [96 g, +96), folded locally in rank order) and R4, the
     rank-ordered fold ``((x0 + x1) + x2) + x3`` of every reduction.
     """
-    begin, count = colsplit.COLSPLIT4.rows("w1", rank)
+    begin, count = colsplit.TP4_EXPERTS.rows("w1", rank)
     return {
         "execution_topology": "spmd-tp4-colsplit4-v1", "tp_world_size": 4, "tp_rank": rank,
         "local_heads": 16, "csa2_head_chunk": 16, "csa2_launches_per_rank": 1,
@@ -220,8 +220,8 @@ def _tp4_provider_contract(rank: int) -> dict[str, object]:
         "vocab_shard": [32320 * rank, 32320], "expert_owner_range": [0, colsplit.EXPERTS],
         "expert_column_split": {"transform": "tp4-colsplit4-v1", "rank": rank,
                                 "w1_w3_rows": [begin, count],
-                                "w2_rows": list(colsplit.COLSPLIT4.rows("w2", rank)),
-                                "group_experts": colsplit.COLSPLIT4.group_experts, "groups": 4},
+                                "w2_rows": list(colsplit.TP4_EXPERTS.rows("w2", rank)),
+                                "group_experts": colsplit.TP4_EXPERTS.group_experts, "groups": 4},
         "shared_expert": {"storage": "replicated", "prefill": "replicated",
                           "decode": "column-split-in-routed-node",
                           "decode_w1_w3_rows": [colsplit.shared_up_rows(4) * rank,

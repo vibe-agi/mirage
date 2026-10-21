@@ -36,13 +36,13 @@ def test_group_profiles_hold_every_expert_block_on_every_rank(plans):  # noqa: F
         assert profile["full_expert_residency"] is True
         pool = profile["activation"]["expert_pools"][0]
         assert (pool["kernel_id"], pool["quantization_id"], pool["slots"], pool["stream_slots"],
-                pool["prewarm_blocks"]) == (colsplit.COLSPLIT4.kernel_id,
-                                            colsplit.COLSPLIT4.quantization_id, 15360, 384, 15360)
+                pool["prewarm_blocks"]) == (colsplit.TP4_EXPERTS.kernel_id,
+                                            colsplit.TP4_EXPERTS.quantization_id, 15360, 384, 15360)
         assert profile["activation"]["io"]["queue_depth"] == 15360 + 384
         assert profile["activation"]["limits"]["positions"] == 1_048_576
         assert profile["side_slots"] == 3 and profile["side_positions"] == 131_072
         totals = profile["totals"]
-        assert totals["expert_arena_bytes"] == (15360 + 384) * colsplit.COLSPLIT4.slot_bytes
+        assert totals["expert_arena_bytes"] == (15360 + 384) * colsplit.TP4_EXPERTS.slot_bytes
         assert totals["headroom_bytes"] > 0
         assert totals["mem_available_floor_bytes"] == 16 * 1024**3
         assert validate_tp4_rank_profile(profile) == profile

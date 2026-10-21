@@ -62,7 +62,7 @@ TP4_KERNELS = {
     "embedding": "deepseek_v41.embedding.tp4_local.v1",
     "engram": "deepseek_v41.engram_streamed.tp4_local.v1",
     "lm_head": "deepseek_v41.lm_head.tp4_local.v2",
-    "experts": "deepseek_v41.nvfp4_routed_expert.colsplit4.v1",
+    "experts": "deepseek_v41.fp4_routed_expert.colsplit4.v1",
 }
 UP_ROWS = ((0, 640), (640, 640), (1280, 512), (1792, 512))
 
@@ -220,8 +220,8 @@ def test_tp4_kernels_ownership_identity_and_workspace(native, plans, rank):
     for domain in plan["routed_domains"]:
         assert (domain["expert_id_start"], domain["expert_count"], domain["owned_expert_start"],
                 domain["owned_expert_count"], domain["expert_kernel_id"],
-                domain["quantization_id"]) == (0, 384, 0, 384, colsplit.COLSPLIT4.kernel_id,
-                                               "nvfp4-e2m1-e4m3-group16-w4a4-v1")
+                domain["quantization_id"]) == (0, 384, 0, 384, colsplit.TP4_EXPERTS.kernel_id,
+                                               "fp4-e2m1-ue8m0-group32-v1")
     workspace = deepseek_v41_workspace_bytes(tp_world=4)
     for node in plan["nodes"]:
         assert node["workspace_bytes"] == workspace[node["kernel_id"]]

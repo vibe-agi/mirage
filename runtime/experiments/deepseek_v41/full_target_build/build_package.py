@@ -737,7 +737,7 @@ def run_tp4(args):
         pool = frozen["expert_pool"]
         index_raw = read(args.expert_index)
         index = json.loads(index_raw)
-        require(index.get("owner") == owner and index.get("kernel_id") == colsplit.COLSPLIT4.kernel_id and
+        require(index.get("owner") == owner and index.get("kernel_id") == colsplit.TP4_EXPERTS.kernel_id and
                 index.get("arena_slot_bytes") == pool["slot_bytes"] and
                 index.get("pack_bytes") == pool["pack_bytes"] and
                 index.get("data_bytes") == pool["data_bytes"] and

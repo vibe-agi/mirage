@@ -60,12 +60,12 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
     domains = plan["routed_domains"]
     _require(len(domains) == 40 and all(
         (d["owned_expert_start"], d["owned_expert_count"], d["expert_kernel_id"]) ==
-        (0, colsplit.EXPERTS, colsplit.COLSPLIT4.kernel_id) for d in domains),
+        (0, colsplit.EXPERTS, colsplit.TP4_EXPERTS.kernel_id) for d in domains),
         "TP4 routed domains must own all 384 colsplit4 experts")
     budget = deepseek_v41_memory_budget(
         plan, tp_rank=tp_rank, model_index_sha256=model_index_sha256, plan_sha256=plan_sha256,
         resident_pack_bytes=resident_pack_bytes, expert_block_count=EXPERT_BLOCKS,
-        slot_bytes=colsplit.COLSPLIT4.slot_bytes, resident_device_copy=resident_device_copy,
+        slot_bytes=colsplit.TP4_EXPERTS.slot_bytes, resident_device_copy=resident_device_copy,
         side_slots=side_slots, side_positions=side_positions, layer_blocks=TP4_LAYER_BLOCKS,
         dspark_reserve_bytes=dspark_reserve_bytes)
     # Physical Arena slots: the whole cache plus the one-layer stream ring.
@@ -81,8 +81,8 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         "model_index_sha256": model_index_sha256,
         "limits": {"sessions": 1, "positions": POSITIONS,
                    "cuda_uma_ceiling_bytes": rule["cuda_uma_ceiling_bytes"]},
-        "expert_pools": [{"pool_id": "text-routed", "kernel_id": colsplit.COLSPLIT4.kernel_id,
-                          "quantization_id": colsplit.COLSPLIT4.quantization_id,
+        "expert_pools": [{"pool_id": "text-routed", "kernel_id": colsplit.TP4_EXPERTS.kernel_id,
+                          "quantization_id": colsplit.TP4_EXPERTS.quantization_id,
                           "slots": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS, "demand_slots": 1,
                           "prewarm_blocks": EXPERT_BLOCKS}],
         "io": {"mode": "io-uring-direct", "queue_depth": EXPERT_BLOCKS + STREAM_SLOTS,
@@ -97,7 +97,7 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         "resident_bytes": terms.get("resident_device_image", terms.get("resident_mapped", 0)),
         "session_state_bytes": (terms.get("plan_buffers_main_slot", 0) + terms["aux_slot_state"] +
                                 terms["checkpoints"] + terms["swap_scratch"]),
-        "expert_arena_bytes": (EXPERT_BLOCKS + STREAM_SLOTS) * colsplit.COLSPLIT4.slot_bytes,
+        "expert_arena_bytes": (EXPERT_BLOCKS + STREAM_SLOTS) * colsplit.TP4_EXPERTS.slot_bytes,
         "dspark_reserve_bytes": dspark_reserve_bytes,
         "fixed_steady_state_bytes": rule["fixed_steady_state_bytes"],
         "headroom_bytes": rule["headroom_bytes"],
@@ -105,9 +105,9 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
     result = {
         "schema_version": 1, "kind": PROFILE_KIND, "tp_world": 4, "tp_rank": tp_rank,
         "host": TP4_HOSTS[tp_rank], "attention_profile": "flash_1017_v1",
-        "kernel_layout_sha256": colsplit.colsplit4_kernel_layout()["layout_sha256"],
+        "kernel_layout_sha256": colsplit.colsplit4_mxfp4_kernel_layout()["layout_sha256"],
         "positions": POSITIONS, "side_slots": side_slots, "side_positions": side_positions,
-        "expert_block_count": EXPERT_BLOCKS, "slot_bytes": colsplit.COLSPLIT4.slot_bytes,
+        "expert_block_count": EXPERT_BLOCKS, "slot_bytes": colsplit.TP4_EXPERTS.slot_bytes,
         "slot_count": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS, "full_expert_residency": True,
         "memory_budget": budget, "memory_budget_sha256": _digest(budget), "rule_h": rule,
         "activation": activation, "activation_sha256": _digest(activation), "totals": totals,
