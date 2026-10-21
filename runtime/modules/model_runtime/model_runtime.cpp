@@ -475,9 +475,19 @@ struct detail::ModelRuntimeState {
       // Include any intervening Resident nodes before touching mapped memory.
       const auto& domain = state->model.plan.routed_domains[node.domain];
       auto& store = *state->stores[domain.expert_pool];
+      const auto window_begin = mark();
       if (store.try_dispatch_resident(slot_index, launch, node.routed_domain, slot.cancelled)) {
         // A prepared Window already owns all possible Blocks and validates
         // the actual device routes. Do not read/snapshot unfinished Router IDs.
+        if (timed) timing.dispatch_ns += StepTiming::since(window_begin);
+        if (timed && timing.level == 2) {  // the Window's enqueue + its drain, charged to the layer
+          const auto node_begin = StepTiming::Clock::now();
+          state->complete(slot);
+          auto& entry = timing.nodes["routed-window/" + source.operation_id.substr(0, source.operation_id.find('.', 6))];
+          entry.first += StepTiming::since(window_begin);
+          ++entry.second;
+          timing.drain_ns += StepTiming::since(node_begin);
+        }
         pending_resident = true;
         continue;
       }

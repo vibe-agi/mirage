@@ -1654,24 +1654,76 @@ bool read_i64(void*, const void* source, std::int64_t* value) noexcept {
 // blocking) session stream already read the token port.
 bool synchronize_inputs(void*) noexcept { return cuCtxSynchronize() == CUDA_SUCCESS; }
 
+// Opt-in wall split of the scalar step (profiling): while
+// /dev/shm/mirage-step-trace exists (checked every 256 steps) the phases of
+// session_step and the gap between consecutive steps (everything else: the
+// cursor protocol, the replica's transmit, the engine) are accumulated and
+// reported to stderr every 256 steps. Off: one access() per 256 steps.
+struct StepTrace final {
+  using Clock = std::chrono::steady_clock;
+  bool on{};
+  std::uint64_t checks{}, steps{};
+  double gap_ms{}, sync_prev_ms{}, upload_ms{}, run_ms{}, sync_after_ms{}, read_ms{};
+  Clock::time_point last_exit{};
+  static double ms(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  }
+  bool enabled() {
+    if (checks++ % 256 == 0) {
+      const bool now = ::access("/dev/shm/mirage-step-trace", F_OK) == 0;
+      if (now != on) *this = StepTrace{};  // restart the accumulation on toggle
+      on = now;
+    }
+    return on;
+  }
+  void report() {
+    const auto n = static_cast<double>(steps);
+    std::fprintf(stderr,
+                 "[v41-step-trace] steps=%llu gap_ms=%.3f sync_prev_ms=%.3f upload_ms=%.3f run_ms=%.3f "
+                 "sync_after_ms=%.3f read_ms=%.3f (per step, cumulative mean)\n",
+                 static_cast<unsigned long long>(steps), gap_ms / n, sync_prev_ms / n, upload_ms / n, run_ms / n,
+                 sync_after_ms / n, read_ms / n);
+  }
+};
+
 // One scalar forward on either rank (the replica's step hook).
 std::int64_t session_step(model::ModelSession& session, std::int64_t token, bool want_token) {
+  static thread_local StepTrace trace;
+  const bool traced = trace.enabled();
+  const auto t0 = traced ? StepTrace::Clock::now() : StepTrace::Clock::time_point{};
   const auto port = session.input(0);
   require(port.device && port.bytes >= sizeof(token), "V4.1 session token port differs");
   cuda(cuCtxSynchronize(), "session previous step failed");
+  const auto t1 = traced ? StepTrace::Clock::now() : t0;
   cuda(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(port.device), &token, sizeof(token)),
        "session token upload failed");
   cuda(cuCtxSynchronize(), "session token upload failed");
+  const auto t2 = traced ? StepTrace::Clock::now() : t0;
   session.run(1);
-  if (!want_token) return -1;
-  cuda(cuCtxSynchronize(), "session step failed");
-  const auto result = session.output(2);
-  std::int64_t greedy{};
-  require(result.device && result.bytes >= sizeof(greedy) &&
-              result.dtype == mirage::ScalarType::int64,
-          "V4.1 session greedy port differs");
-  cuda(cuMemcpyDtoH(&greedy, reinterpret_cast<CUdeviceptr>(result.device), sizeof(greedy)),
-       "session greedy download failed");
+  const auto t3 = traced ? StepTrace::Clock::now() : t0;
+  std::int64_t greedy{-1};
+  auto t4 = t3;
+  if (want_token) {
+    cuda(cuCtxSynchronize(), "session step failed");
+    t4 = traced ? StepTrace::Clock::now() : t0;
+    const auto result = session.output(2);
+    require(result.device && result.bytes >= sizeof(greedy) &&
+                result.dtype == mirage::ScalarType::int64,
+            "V4.1 session greedy port differs");
+    cuda(cuMemcpyDtoH(&greedy, reinterpret_cast<CUdeviceptr>(result.device), sizeof(greedy)),
+         "session greedy download failed");
+  }
+  if (traced) {
+    const auto t5 = StepTrace::Clock::now();
+    if (trace.steps != 0) trace.gap_ms += StepTrace::ms(trace.last_exit, t0);
+    trace.sync_prev_ms += StepTrace::ms(t0, t1);
+    trace.upload_ms += StepTrace::ms(t1, t2);
+    trace.run_ms += StepTrace::ms(t2, t3);
+    trace.sync_after_ms += StepTrace::ms(t3, t4);
+    trace.read_ms += StepTrace::ms(t4, t5);
+    trace.last_exit = t5;
+    if (++trace.steps % 256 == 0) trace.report();
+  }
   return greedy;
 }
 

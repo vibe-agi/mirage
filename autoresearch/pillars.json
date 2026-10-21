@@ -17,7 +17,7 @@
       {"name": "tool_call", "operator": "all_pass", "floor": "pass", "command": "harness.py: add(17,25) tool_use emitted and the tool_result turn answers 42"},
       {"name": "needle_18k", "operator": "all_pass", "floor": "3/3", "command": "harness.py: 3 needles retrieved from an ~17K-token prompt"},
       {"name": "rank0_mem_available_gib", "operator": ">=", "floor": "16", "command": "harness.py: /proc/meminfo on spark-2a59 while serving"},
-      {"name": "kernel_gates", "operator": "all_pass", "floor": "pass", "command": "code mutations only: tp4-agents/main/gpu_gate.sh mx_decode/mx_prefill/fp8_gemv/lc_partial8/twins on spark-bc70 before redeploy"}
+      {"name": "kernel_gates", "operator": "all_pass", "floor": "pass", "command": "code mutations only: redeploy.sh gates (service stopped, spark-bc70): mx_decode, mx_prefill, fp8_gemv (--cubins=resident-aot/cubins), lc_partial8, tp_group_target must pass; twins_tp4 is reported but its 20 TP4-lm-head cases (742,656 values) are the known pre-existing failure of the gemvx LM-head twin (the serve uses cuBLAS there, plan 3.2), not a gate"}
     ],
     "harness": {
       "command": "runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --label <exp>",

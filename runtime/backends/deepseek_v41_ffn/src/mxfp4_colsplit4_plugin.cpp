@@ -4,8 +4,11 @@
 
 #include <cuda_runtime.h>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -31,6 +34,27 @@ bool reject(const char** reason, const char* message) noexcept {
   return false;
 }
 
+// Opt-in GPU split of the device-routed layer (profiling): while
+// /dev/shm/mirage-window-trace exists (checked every 256 launches) each Window
+// records events at its five phase boundaries and, one step later, adds the
+// elapsed times to the instance's sums, reported every 256 steps x 40 layers.
+struct WindowTiming final {
+  bool on{};
+  std::uint64_t checks{}, samples{};
+  double ms[5]{};  // prepare+up, activation gather, down, output gather, unpack
+  bool enabled() {
+    if (checks++ % 256 == 0) {
+      const bool now = ::access("/dev/shm/mirage-window-trace", F_OK) == 0;
+      if (now != on) {
+        samples = 0;
+        for (auto& value : ms) value = 0.0;
+      }
+      on = now;
+    }
+    return on;
+  }
+};
+
 struct Instance final {
   std::size_t capacity{};
   std::uint32_t rank{};
@@ -38,6 +62,7 @@ struct Instance final {
   bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept {};
   bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t, void*) noexcept {};
   int* nonfinite{};
+  WindowTiming timing{};
   ~Instance() {
     if (nonfinite != nullptr) static_cast<void>(cudaFree(nonfinite));
   }
@@ -304,8 +329,40 @@ struct Window final {
   Instance* instance{};
   std::uint32_t layer{};
   const void** table{};  // device [384]
+  cudaEvent_t events[6]{};  // WindowTiming phase boundaries (created on first use)
+  bool pending{};           // events of the previous launch not yet read
   ~Window() {
     if (table != nullptr) static_cast<void>(cudaFree(table));
+    for (auto event : events)
+      if (event != nullptr) static_cast<void>(cudaEventDestroy(event));
+  }
+  // The previous launch's split, then this launch's event k on `stream`.
+  bool mark(std::size_t k, cudaStream_t stream) noexcept {
+    if (k == 0) {
+      if (events[0] == nullptr)
+        for (auto& event : events)
+          if (cudaEventCreateWithFlags(&event, cudaEventDefault) != cudaSuccess) return false;
+      if (pending && cudaEventQuery(events[5]) == cudaSuccess) {
+        auto& timing = instance->timing;
+        for (std::size_t phase = 0; phase < 5; ++phase) {
+          float elapsed{};
+          if (cudaEventElapsedTime(&elapsed, events[phase], events[phase + 1]) == cudaSuccess)
+            timing.ms[phase] += elapsed;
+        }
+        if (++timing.samples % (256 * kLayers) == 0) {
+          const auto n = static_cast<double>(timing.samples);
+          std::fprintf(stderr,
+                       "[v41-window-trace] launches=%llu prepare_up_ms=%.4f gather1_ms=%.4f down_ms=%.4f "
+                       "gather2_ms=%.4f unpack_ms=%.4f (per layer, cumulative mean)\n",
+                       static_cast<unsigned long long>(timing.samples), timing.ms[0] / n, timing.ms[1] / n,
+                       timing.ms[2] / n, timing.ms[3] / n, timing.ms[4] / n);
+        }
+      }
+      pending = false;
+    }
+    if (cudaEventRecord(events[k], stream) != cudaSuccess) return false;
+    if (k == 5) pending = true;
+    return true;
   }
 };
 constexpr std::size_t kWindowTableBytes = kExperts * sizeof(void*);
@@ -392,23 +449,31 @@ std::int32_t window_launch(void* opaque, const ResidentRoutedLaunchV1* request) 
   const auto stream = static_cast<cudaStream_t>(launch.stream);
   auto* status = static_cast<unsigned*>(request->device_status);
   void* workspace = launch.workspace;
+  const bool traced = instance.timing.enabled();
+  const auto mark = [&](std::size_t k) { return !traced || window->mark(k, stream); };
+  if (!mark(0)) return failure;
   if (kernels::prepare_route(static_cast<const std::int32_t*>(launch.inputs[1]), window->table, instance.rank,
                              workspace, status, stream) != cudaSuccess ||
       kernels::up_routed(static_cast<const __nv_bfloat16*>(launch.inputs[0]),
                          static_cast<const float*>(launch.inputs[2]), instance.rank, &weights, workspace,
                          stream) != cudaSuccess)
     return failure;
+  if (!mark(1)) return failure;
   std::array<void*, 1> buffers{kernels::staging(workspace)};
   std::array<std::size_t, 1> words{kernels::staging_words(true)};
   if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  if (!mark(2)) return failure;
   float* target = kernels::pack(workspace) + instance.rank * kernels::output_words(true);
   if (kernels::down_routed(instance.rank, &weights, workspace, target, status, stream) != cudaSuccess) return failure;
+  if (!mark(3)) return failure;
   buffers[0] = kernels::pack(workspace);
   words[0] = kernels::output_words(true);
   if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  if (!mark(4)) return failure;
   if (kernels::unpack(kernels::pack(workspace), static_cast<float*>(launch.outputs[0]),
                       static_cast<__nv_bfloat16*>(launch.outputs[1]), stream) != cudaSuccess)
     return failure;
+  if (!mark(5)) return failure;
   return static_cast<std::int32_t>(KernelStatusV1::success);
 }
 }  // namespace
