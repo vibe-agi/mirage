@@ -101,7 +101,7 @@ whole 128-row tiles. 2,304 / 4 = 576 is 4.5 tiles, so W1/W3 split by tiles **5/5
 rows [0, 640), [640, 1,280), [1,280, 1,792), [1,792, 2,304). W2 output rows are [1,280 r, +1,280) (10 tiles).
 
 - Each rank computes all six routed experts for its rows: perfect balance except the 5-vs-4-tile skew (the
-  slowest rank reads 4.75 MB per expert against a 4.42 MB mean, +7.5%; EP4 whole-expert ownership would wait on
+  slowest rank reads 5.35 MB (5.10 MiB) per expert against a 4.98 MB mean, +7%; EP4 whole-expert ownership would wait on
   E[max] ≈ 2.6 experts against a mean of 1.5).
 - The BF16 SwiGLU activations are all-gathered (padded to 640 rows) **before** W2 quantization, so every rank
   quantizes the full 2,304-element row exactly as today.
@@ -117,7 +117,7 @@ rows [0, 640), [640, 1,280), [1,280, 1,792), [1,792, 2,304). W2 output rows are 
 | --- | ---: |
 | MemTotal | 130.66 |
 | OS floor (16 GiB) + external baseline | 17.18 + ≤ 3 |
-| Routed experts, all 15,360 blocks resident (≤ 4.75 MB each + alignment) | ≤ 76.5 (ranks 0/1), ≤ 66.5 (2/3) |
+| Routed experts, all 15,360 blocks resident (≤ 5.35 MB each + alignment) | ≤ 82.2 (ranks 0/1), ≤ 71 (2/3) |
 | Resident dense + attention + LM head quarter + embed quarter | ≈ 4.5 |
 | DSpark drafter (T-B): 384 colsplit4 blocks + dense | ≈ 2.3 |
 | Session state: 1M main + 3 × 128K side slots + checkpoints | ≈ 5.5 |
