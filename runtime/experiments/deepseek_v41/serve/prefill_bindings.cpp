@@ -12,6 +12,7 @@
 #include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
 #include "mirage/backends/deepseek_v41_ffn/indexer_score_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/long_context_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/prefill_engram_v41.h"
@@ -248,10 +249,6 @@ int ffn_side_gather(void* opaque, void* const* rows, const size_t* words, size_t
   }
 }
 
-// The colsplit4 package's kernel id (plan deepseek-v41-tp4-dspark.md §3.1; M4
-// owns its layout constants, including the slot bytes checked by V6's create).
-constexpr const char* colsplit4_kernel_id = native::colsplit4::kernel_id;
-
 // Column-split Expert packages (every rank holds its column slice of every
 // Expert: colsplit2 at world 2, colsplit4 at world 4) run the V6 column split;
 // the package decides, the same on every rank.
@@ -259,6 +256,7 @@ bool colsplit_pool(const PrefillGateInputs& inputs, const WorkspaceModel& model,
   check(inputs.pool != nullptr, "prefill needs the rank's Expert pool");
   const auto contract = inputs.pool->contract();
   namespace cs = native::colsplit;
+  namespace mx = native::mxfp4_colsplit4;
   if (world == 2) {
     if (contract.kernel_id != cs::kernel_id) return false;
     check(contract.block_bytes == cs::slot_bytes && model.expert_backend == native::V41ExpertBackend::nvfp4_v1,
@@ -266,10 +264,18 @@ bool colsplit_pool(const PrefillGateInputs& inputs, const WorkspaceModel& model,
     return true;
   }
   check(contract.kernel_id != cs::kernel_id, "colsplit2 Experts need world 2");
-  if (contract.kernel_id != colsplit4_kernel_id) return false;
-  check(world == 4 && model.expert_backend == native::V41ExpertBackend::nvfp4_v1,
-        "colsplit4 Experts need world 4 and the NVFP4 backend");
+  // World 4 serves the official MXFP4 Experts in the colsplit4 cut.
+  check(world == 4 && contract.kernel_id == mx::kernel_id && contract.block_bytes == mx::slot_bytes &&
+            model.expert_backend == native::V41ExpertBackend::mxfp4_v1,
+        "world 4 needs MXFP4 colsplit4 Experts (" + std::string(mx::kernel_id) + ", " +
+            std::to_string(mx::slot_bytes) + " B blocks)");
   return true;
+}
+
+// The Expert block of the column split at `world` (world 2: colsplit2 NVFP4;
+// world 4: the served MXFP4 colsplit4).
+std::size_t colsplit_block_bytes(std::uint32_t world) {
+  return world == 2 ? native::colsplit::slot_bytes : native::mxfp4_colsplit4::slot_bytes;
 }
 
 // ---- Resident views and session state by id ----------------------------------
@@ -942,14 +948,16 @@ class V41Model final : public JointModelPort {
             "V5 span workspace exceeds the phase region at layer " + std::to_string(layer));
     const auto ffn_bytes =
         config_.colsplit
-            ? mirage_v41_prefill_ffn_workspace_bytes_colsplit(static_cast<int>(world_),
+            ? mirage_v41_prefill_ffn_workspace_bytes_colsplit(static_cast<int>(world_), colsplit_block_bytes(world_),
                                                               static_cast<int>(config_.super_chunk_rows), wave_pairs)
             : mirage_v41_prefill_ffn_workspace_bytes_for(config_.expert_backend,
                                                          static_cast<int>(config_.super_chunk_rows), wave_pairs);
     check(ffn_bytes != 0 && ffn_bytes <= layout_.phase_bytes, "V6 FFN workspace exceeds the phase region");
     if (config_.colsplit) {
       // The FFN's own TP-N gathers, bound to the prefill stream as the driver's.
-      check(config_.expert_backend == native::V41ExpertBackend::nvfp4_v1, "the column split needs NVFP4");
+      check(config_.expert_backend == (world_ == 2 ? native::V41ExpertBackend::nvfp4_v1
+                                                   : native::V41ExpertBackend::mxfp4_v1),
+            "the column split's Expert backend differs from its world");
       ffn_collective_ = std::make_unique<HookCollective>(inputs.collectives, rank_, stream_);
       MirageV41PrefillColsplit split{};
       split.rank = static_cast<int>(rank_);
@@ -957,7 +965,7 @@ class V41Model final : public JointModelPort {
       split.all_gather = ffn_gather;
       split.side_gather = inputs.collectives.side_gather_fp32 != nullptr ? ffn_side_gather : nullptr;
       split.world = static_cast<int>(world_);
-      split.block_bytes = native::colsplit_n::slot_bytes(world_);
+      split.block_bytes = colsplit_block_bytes(world_);
       rt(mirage_v41_prefill_ffn_create_colsplit(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, &split,
                                                 array_base(layout_.phase), layout_.phase_bytes, &ffn_),
          "V6 create failed");
