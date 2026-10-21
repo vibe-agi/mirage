@@ -116,16 +116,15 @@ def _check() -> None:
 _check()
 
 
-# ---- colsplit4: the TP4 column split of the 1017 full expert block ------------
+# ---- colsplit4 over the official 1017 MXFP4 block (PROPOSAL, not used by Plans) ----
 #
-# docs/plans/deepseek-v41-tp4-dspark.md §3.1. RANKS in {2, 4}: the module-level
-# constants above are colsplit2 (TP2, NVFP4 W4A4 source, unchanged); COLSPLIT4
-# below is the TP4 layout. Its source is the only full-layout FP4 block of the
-# official 1017 checkpoint that exists: the registered native layout
-# (profiles/deepseek_v41_mxfp4_layout.json, kernel deepseek_v41.fp4_routed_expert.v1,
-# fp4-e2m1-ue8m0-group32-v1, 18,800,640 B; weights [N, K/2] then row-major UE8M0
-# scales [N, K/32] per projection, no per-projection scalars). No NVFP4
-# (group-16 E4M3) 1017 blocks exist; producing them would requantize.
+# The TP4 interface (COLSPLIT4 below, mirrored from module M4's header) is
+# NVFP4. The only full-layout 1017 expert blocks that exist are the official
+# MXFP4 ones (profiles/deepseek_v41_mxfp4_layout.json: kernel
+# deepseek_v41.fp4_routed_expert.v1, fp4-e2m1-ue8m0-group32-v1, 18,800,640 B;
+# weights [N, K/2] then row-major UE8M0 scales [N, K/32], no scalars). This
+# variant cuts those blocks with the same row ranges and needs no
+# requantization; it has its own proposed ids and is selected by nothing yet.
 #
 # Rank r holds W1/W3 output rows UP_ROW_RANGES[r] (whole 128-row tiles 5/5/4/4)
 # and W2 output rows [1280 r, +1280) (10 tiles) of every expert. Pieces are
@@ -232,7 +231,7 @@ def _rank4(rank) -> None:
         raise ValueError("colsplit4 rank must be 0, 1, 2 or 3")
 
 
-def _colsplit4() -> ColumnSplit4Layout:
+def _colsplit4_mxfp4() -> ColumnSplit4Layout:
     tiles = (5, 5, 4, 4)
     begins = [0]
     for count in tiles[:-1]:
@@ -254,9 +253,9 @@ def _colsplit4() -> ColumnSplit4Layout:
     payload = offset
     slot = (payload + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
     return ColumnSplit4Layout(
-        kernel_id="deepseek_v41.nvfp4_routed_expert.colsplit4.v1",
-        layout_id="mirage.nvfp4.cutlass.sm121.colsplit4.v1",
-        compiler_id="mirage.deepseek_v41.colsplit4.v1",
+        kernel_id="deepseek_v41.fp4_routed_expert.colsplit4.v1",
+        layout_id="mirage.mxfp4.sm121.colsplit4.v1",
+        compiler_id="mirage.deepseek_v41.mxfp4.colsplit4.v1",
         full_kernel_id="deepseek_v41.fp4_routed_expert.v1",
         quantization_id="fp4-e2m1-ue8m0-group32-v1",
         full_layout_sha256="adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad",
@@ -276,11 +275,11 @@ def _require4(condition: bool, message: str) -> None:
         raise MirageError("colsplit4 " + message)
 
 
-COLSPLIT4 = _colsplit4()
+COLSPLIT4_MXFP4 = _colsplit4_mxfp4()
 
 
-def _check4() -> None:
-    c = COLSPLIT4
+def _check4_mxfp4() -> None:
+    c = COLSPLIT4_MXFP4
     assert [count for _, count in c.up_row_ranges] == [640, 640, 512, 512]
     assert c.up_row_ranges[-1][0] + c.up_row_ranges[-1][1] == INTERMEDIATE
     assert all(count % 128 == 0 and begin % 128 == 0 for begin, count in c.up_row_ranges)
@@ -299,7 +298,7 @@ def _check4() -> None:
     assert all(v.offset % 256 == 0 and v.full_offset % 256 == 0 for v in c.views)
 
 
-_check4()
+_check4_mxfp4()
 
 
 # ---- Expert package derivation (EP2 packages -> colsplit2 packages) ----------
@@ -518,10 +517,318 @@ def derive_block(record: Mapping[str, object], full_block, rank: int) -> tuple[b
     return derive_blocks(record, full_block, (rank,))[rank]
 
 
-FULL_MXFP4_ROLES = tuple(view.role for view in COLSPLIT4.views)
+# ---- colsplit_n / colsplit4: the world-generic NVFP4 column split ---------------
+#
+# The Python mirror of `colsplit_n` and `colsplit4` in nvfp4_colsplit.hpp
+# (module M4; tests/test_deepseek_v41_nvfp4_colsplit.py pins both sides).
+# RANKS in {2, 4}. Rank r's block is the full NVFP4 layout's format with N =
+# its rows: W1/W3 rows in whole 128-row tiles (world 2: 9/9; world 4: 5/5/4/4,
+# rows [0, 640), [640, 1280), [1280, 1792), [1792, 2304)), W2 rows
+# [5120 r / RANKS, +5120 / RANKS); per projection weight [N, K/2], the block
+# scale (N / 128 tiles of (K/64) * 512 B, the full swizzle's contiguous tile
+# range) and the 8 bytes of weight_scale_2 + input_scale; projections w1, w2,
+# w3 back to back (rank-dependent offsets). The slot is uniform: the largest
+# rank payload rounded up to 4 KiB. Routed group g sums experts
+# [g * 384 / RANKS, +384 / RANKS); output fl(..fl(G_0 + G_1) .. + G_{RANKS-1}).
+# At world 2 this is colsplit2 byte for byte (_check_n below).
+
+TILE_ROWS = 128
 
 
-def derive_colsplit4_blocks(record: Mapping[str, object], full_block, ranks) -> dict[int, tuple[bytes, list[dict]]]:
+def valid_world(ranks: int) -> bool:
+    return ranks in (2, 4)
+
+
+def _world_rank(ranks: int, r: int) -> None:
+    if not valid_world(ranks) or type(r) is not int or not 0 <= r < ranks:
+        raise ValueError("colsplit_n requires ranks 2 or 4 and 0 <= r < ranks")
+
+
+def up_tile_begin(ranks: int, r: int) -> int:
+    _world_rank(ranks, r)
+    return 9 * r if ranks == 2 else 5 * r if r < 2 else 10 + 4 * (r - 2)
+
+
+def up_tiles(ranks: int, r: int) -> int:
+    _world_rank(ranks, r)
+    return 9 if ranks == 2 else 5 if r < 2 else 4
+
+
+def up_begin(ranks: int, r: int) -> int:
+    return up_tile_begin(ranks, r) * TILE_ROWS
+
+
+def up_rows(ranks: int, r: int) -> int:
+    return up_tiles(ranks, r) * TILE_ROWS
+
+
+def up_stride(ranks: int) -> int:
+    return up_rows(ranks, 0)
+
+
+def down_rows(ranks: int) -> int:
+    _world_rank(ranks, 0)
+    return HIDDEN // ranks
+
+
+def down_begin(ranks: int, r: int) -> int:
+    _world_rank(ranks, r)
+    return down_rows(ranks) * r
+
+
+def group_experts(ranks: int) -> int:
+    _world_rank(ranks, 0)
+    return EXPERTS // ranks
+
+
+def projection_rows_n(projection: int, ranks: int, r: int) -> int:
+    return down_rows(ranks) if projection == 1 else up_rows(ranks, r)
+
+
+def first_row(projection: int, ranks: int, r: int) -> int:
+    return down_begin(ranks, r) if projection == 1 else up_begin(ranks, r)
+
+
+def weight_bytes_n(projection: int, ranks: int, r: int) -> int:
+    return projection_rows_n(projection, ranks, r) * projection_k(projection) // 2
+
+
+def scale_bytes_n(projection: int, ranks: int, r: int) -> int:
+    return projection_rows_n(projection, ranks, r) // TILE_ROWS * (projection_k(projection) // 64) * 512
+
+
+def projection_span_n(projection: int, ranks: int, r: int) -> int:
+    return weight_bytes_n(projection, ranks, r) + scale_bytes_n(projection, ranks, r) + 8
+
+
+def projection_offset_n(projection: int, ranks: int, r: int) -> int:
+    return sum(projection_span_n(p, ranks, r) for p in range(projection))
+
+
+def scale_offset_n(projection: int, ranks: int, r: int) -> int:
+    return projection_offset_n(projection, ranks, r) + weight_bytes_n(projection, ranks, r)
+
+
+def weight_scale_2_offset_n(projection: int, ranks: int, r: int) -> int:
+    return scale_offset_n(projection, ranks, r) + scale_bytes_n(projection, ranks, r)
+
+
+def input_scale_offset_n(projection: int, ranks: int, r: int) -> int:
+    return weight_scale_2_offset_n(projection, ranks, r) + 4
+
+
+def payload_bytes_n(ranks: int, r: int) -> int:
+    return projection_offset_n(3, ranks, r)
+
+
+def slot_bytes_n(ranks: int) -> int:
+    largest = max(payload_bytes_n(ranks, r) for r in range(ranks))
+    return (largest + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+
+
+def weight_piece_n(projection: int, ranks: int, r: int) -> Piece:
+    return Piece(projection * FULL_PROJECTION_SPAN + first_row(projection, ranks, r) * projection_k(projection) // 2,
+                 projection_offset_n(projection, ranks, r), weight_bytes_n(projection, ranks, r))
+
+
+def scale_piece_n(projection: int, ranks: int, r: int) -> Piece:
+    return Piece(projection * FULL_PROJECTION_SPAN + FULL_SCALE_OFFSET +
+                 first_row(projection, ranks, r) // TILE_ROWS * (projection_k(projection) // 64) * 512,
+                 scale_offset_n(projection, ranks, r), scale_bytes_n(projection, ranks, r))
+
+
+def scalars_piece_n(projection: int, ranks: int, r: int) -> Piece:
+    return Piece(projection * FULL_PROJECTION_SPAN + FULL_SCALARS_OFFSET,
+                 weight_scale_2_offset_n(projection, ranks, r), 8)
+
+
+def pieces_n(ranks: int, r: int) -> tuple[Piece, ...]:
+    return tuple(piece for p in range(3) for piece in (
+        weight_piece_n(p, ranks, r), scale_piece_n(p, ranks, r), scalars_piece_n(p, ranks, r)))
+
+
+def cut(full_block, ranks: int, r: int) -> bytes:
+    """Rank r's block cut from one full block: nine pieces, zero padding to the slot."""
+    if len(full_block) < FULL_PROJECTION_SPAN * 3:
+        raise ValueError("full NVFP4 block is truncated")
+    out = bytearray(slot_bytes_n(ranks))
+    for piece in pieces_n(ranks, r):
+        out[piece.destination:piece.destination + piece.bytes] = full_block[piece.source:piece.source + piece.bytes]
+    return bytes(out)
+
+
+def shared_up_rows(ranks: int) -> int:
+    return INTERMEDIATE // ranks
+
+
+def shared_down_rows(ranks: int) -> int:
+    return HIDDEN // ranks
+
+
+def _check_n() -> None:
+    # World 2 is colsplit2, byte for byte.
+    assert up_rows(2, 0) == up_rows(2, 1) == UP_ROWS and down_rows(2) == DOWN_ROWS
+    assert group_experts(2) == SPLIT_EXPERT
+    assert all(pieces_n(2, r) == pieces(r) for r in (0, 1))
+    assert payload_bytes_n(2, 1) == PAYLOAD_BYTES and slot_bytes_n(2) == SLOT_BYTES
+    assert projection_offset_n(1, 2, 1) == projection_offset(1) and projection_offset_n(2, 2, 0) == projection_offset(2)
+    # World 4: module M4's colsplit4 numbers.
+    assert [up_begin(4, r) for r in range(4)] == [0, 640, 1280, 1792]
+    assert [up_rows(4, r) for r in range(4)] == [640, 640, 512, 512] and down_rows(4) == 1280
+    assert (projection_span_n(0, 4, 0), projection_span_n(2, 4, 3), projection_span_n(1, 4, 2)) == \
+        (1_843_208, 1_474_568, 1_658_888)
+    assert [payload_bytes_n(4, r) for r in range(4)] == [5_345_304, 5_345_304, 4_608_024, 4_608_024]
+    assert slot_bytes_n(4) == 5_349_376 == 1306 * 4096
+    assert [projection_offset_n(1, 4, r) for r in (0, 2)] == [1_843_208, 1_474_568]
+    assert [projection_offset_n(2, 4, r) for r in (0, 2)] == [3_502_096, 3_133_456]
+    # Every view keeps its full-layout alignment mod 16 (W1/W3 0, W2 8).
+    assert projection_offset_n(1, 4, 0) % 16 == 8 == projection_offset_n(1, 4, 2) % 16
+    assert projection_offset_n(2, 4, 0) % 16 == 0 == projection_offset_n(2, 4, 2) % 16
+    assert scale_offset_n(1, 4, 0) % 16 == 8 and scale_offset_n(0, 4, 2) % 16 == 0
+    assert shared_up_rows(4) % 32 == 0 and shared_down_rows(4) % 32 == 0
+
+
+_check_n()
+
+
+@dataclass(frozen=True)
+class ColumnSplit4:
+    """colsplit4 (TP4): module M4's ids and numbers; geometry from colsplit_n."""
+    kernel_id: str = "deepseek_v41.nvfp4_routed_expert.colsplit4.v1"
+    layout_id: str = "mirage.nvfp4.cutlass.sm121.colsplit4.v1"
+    compiler_id: str = "mirage.deepseek_v41.nvfp4.colsplit4.v1"
+    full_kernel_id: str = FULL_KERNEL_ID
+    quantization_id: str = "nvfp4-e2m1-e4m3-group16-w4a4-v1"
+    ranks: int = 4
+    experts: int = EXPERTS
+    group_experts: int = 96
+    up_rows_max: int = 640
+    down_rows: int = 1280
+    up_span_wide: int = 1_843_208
+    up_span_narrow: int = 1_474_568
+    down_span: int = 1_658_888
+    payload_wide: int = 5_345_304
+    payload_narrow: int = 4_608_024
+    slot_bytes: int = 5_349_376
+    alignment: int = ALIGNMENT
+    full_block_bytes: int = FULL_SLOT_BYTES
+
+    def rows(self, projection: str, rank: int) -> tuple[int, int]:
+        index = PROJECTIONS.index(projection)
+        return first_row(index, 4, rank), projection_rows_n(index, 4, rank)
+
+    def pieces(self, rank: int) -> tuple[Piece, ...]:
+        return pieces_n(4, rank)
+
+    def useful_bytes(self, rank: int) -> int:
+        return payload_bytes_n(4, rank)
+
+    def block(self, full_block, rank: int) -> bytes:
+        return cut(full_block, 4, rank)
+
+    def views(self, rank: int) -> dict[str, tuple[int, int, str, list[int]]]:
+        """role -> (block_offset, length, dtype, shape) of rank r (rank-dependent descriptor)."""
+        result = {}
+        for index, name in enumerate(PROJECTIONS):
+            rows = projection_rows_n(index, 4, rank)
+            result[f"{name}_weight_fp4"] = (projection_offset_n(index, 4, rank), weight_bytes_n(index, 4, rank),
+                                            "NVFP4_PACKED", _weight_shape(name, rows))
+            result[f"{name}_scale_e4m3"] = (scale_offset_n(index, 4, rank), scale_bytes_n(index, 4, rank), "U8",
+                                            [rows, _K[name] // 16])
+            result[f"{name}_weight_scale_2"] = (weight_scale_2_offset_n(index, 4, rank), 4, "F32", [1])
+            result[f"{name}_input_scale"] = (input_scale_offset_n(index, 4, rank), 4, "F32", [1])
+        return result
+
+    def to_dict(self) -> dict[str, object]:
+        return {"schema_version": 1, "kind": "deepseek-v41-nvfp4-colsplit4-kernel-layout",
+                "kernel_id": self.kernel_id, "layout_id": self.layout_id,
+                "full_kernel_id": self.full_kernel_id, "quantization_id": self.quantization_id,
+                "ranks": self.ranks, "experts": self.experts, "group_experts": self.group_experts,
+                "hidden": HIDDEN, "intermediate": INTERMEDIATE, "tile_rows": TILE_ROWS,
+                "up_rows": [[up_begin(4, r), up_rows(4, r)] for r in range(4)],
+                "down_rows": self.down_rows, "full_slot_bytes": self.full_block_bytes,
+                "slot_bytes": self.slot_bytes, "alignment": self.alignment,
+                "rank_views": [{role: list(item[:3]) + [item[3]] for role, item in self.views(r).items()}
+                               for r in range(4)],
+                "rank_payload_bytes": [self.useful_bytes(r) for r in range(4)]}
+
+
+COLSPLIT4 = ColumnSplit4()
+assert COLSPLIT4.slot_bytes == slot_bytes_n(4) and COLSPLIT4.group_experts == group_experts(4)
+assert (COLSPLIT4.payload_wide, COLSPLIT4.payload_narrow) == (payload_bytes_n(4, 0), payload_bytes_n(4, 2))
+
+
+def derive_blocks_n(record: Mapping[str, object], full_block, ranks, world: int) -> dict[int, tuple[bytes, list[dict]]]:
+    """derive_blocks for a world-``world`` column split (the same checks; rank
+    tensors are the contiguous row ranges / whole scale tiles of colsplit_n)."""
+    ranks = tuple(ranks)
+    _require(valid_world(world) and bool(ranks) and all(rank in range(world) for rank in ranks),
+             f"rank must be in [0, {world})")
+    views = {view.get("role"): view for view in record.get("tensors", [])}
+    _require(set(views) == set(ROLES) and len(record["tensors"]) == len(ROLES),
+             "EP2 block operand roles differ")
+    full = memoryview(bytes(full_block))
+    _require(len(full) >= 3 * FULL_PROJECTION_SPAN, "EP2 block is truncated")
+    slot = slot_bytes_n(world)
+    blocks = {rank: bytearray(slot) for rank in ranks}
+    records: dict[int, list[dict]] = {rank: [] for rank in ranks}
+    for index, name in enumerate(PROJECTIONS):
+        k = _K[name]
+        for suffix in _SUFFIXES:
+            role = f"{name}_{suffix}"
+            view = views[role]
+            offset, length, dtype, shape = FULL_VIEWS[role]
+            _require(view.get("block_offset") == offset and view.get("length") == length and
+                     view.get("dtype") == dtype and view.get("shape") == shape and
+                     view.get("element_strides") == _strides(shape),
+                     f"EP2 operand {role} differs from the full NVFP4 layout")
+            source = _single_source(view, role)
+            payload = full[offset:offset + length]
+            _require(_sha(payload) == view.get("sha256"), f"EP2 operand {role} bytes differ from their hash")
+            logical = None
+            if suffix == "weight_fp4":
+                _require(source.get("length") == length and source.get("sha256") == view["sha256"],
+                         f"EP2 weight {role} is not a verbatim source copy")
+            elif suffix == "scale_e4m3":
+                logical = scale_logical(payload, _FULL_ROWS[name], k)
+                _require(source.get("length") == len(logical) and source.get("sha256") == _sha(logical),
+                         f"EP2 scale {role} does not invert to its logical source")
+            else:
+                _require(source.get("length") == 4 and source.get("sha256") == view["sha256"],
+                         f"EP2 scalar {role} is not a verbatim source copy")
+            for rank in ranks:
+                begin, rows = first_row(index, world, rank), projection_rows_n(index, world, rank)
+                if suffix == "weight_fp4":
+                    start, size = begin * k // 2, rows * k // 2
+                    part = bytes(payload[start:start + size])
+                    part_source = dict(source, offset=int(source["offset"]) + start, length=size, sha256=_sha(part))
+                    destination, part_shape = projection_offset_n(index, world, rank), _weight_shape(name, rows)
+                elif suffix == "scale_e4m3":
+                    tile = (k // 64) * 512
+                    part = bytes(payload[begin // TILE_ROWS * tile:(begin + rows) // TILE_ROWS * tile])
+                    size = rows * (k // 16)
+                    logical_part = logical[begin * (k // 16):begin * (k // 16) + size]
+                    _require(scale_physical(logical_part, rows, k) == part,
+                             f"EP2 scale {role} part is not whole 128-row tiles")
+                    part_source = dict(source, offset=int(source["offset"]) + begin * (k // 16), length=size,
+                                       sha256=_sha(logical_part))
+                    destination, part_shape = scale_offset_n(index, world, rank), [rows, k // 16]
+                else:
+                    part, part_source, part_shape = bytes(payload), dict(source), [1]
+                    destination = (weight_scale_2_offset_n(index, world, rank) if suffix == "weight_scale_2"
+                                   else input_scale_offset_n(index, world, rank))
+                blocks[rank][destination:destination + len(part)] = part
+                records[rank].append({"role": role, "block_offset": destination, "length": len(part),
+                                      "dtype": dtype, "shape": list(part_shape),
+                                      "element_strides": _strides(part_shape), "sha256": _sha(part),
+                                      "sources": [part_source]})
+    return {rank: (bytes(blocks[rank]), records[rank]) for rank in ranks}
+
+
+FULL_MXFP4_ROLES = tuple(view.role for view in COLSPLIT4_MXFP4.views)
+
+
+def derive_colsplit4_mxfp4_blocks(record: Mapping[str, object], full_block, ranks) -> dict[int, tuple[bytes, list[dict]]]:
     """Every requested rank's colsplit4 block bytes and tensor records for one
     full 1017 (MXFP4) EP2 block whose stored hash the caller checks. Each
     full tensor must be a verbatim checkpoint copy (weights and row-major
@@ -533,10 +840,10 @@ def derive_colsplit4_blocks(record: Mapping[str, object], full_block, ranks) -> 
     _require4(set(views) == set(FULL_MXFP4_ROLES) and len(record["tensors"]) == len(FULL_MXFP4_ROLES),
               "EP2 block operand roles differ")
     full = memoryview(bytes(full_block))
-    _require4(len(full) >= COLSPLIT4.full_block_bytes, "EP2 block is truncated")
-    blocks = {rank: bytearray(COLSPLIT4.slot_bytes) for rank in ranks}
+    _require4(len(full) >= COLSPLIT4_MXFP4.full_block_bytes, "EP2 block is truncated")
+    blocks = {rank: bytearray(COLSPLIT4_MXFP4.slot_bytes) for rank in ranks}
     records: dict[int, list[dict]] = {rank: [] for rank in ranks}
-    for spec in COLSPLIT4.views:
+    for spec in COLSPLIT4_MXFP4.views:
         view = views[spec.role]
         name = spec.role.split("_", 1)[0]
         rows_full = _FULL_ROWS_C4[name]
@@ -553,7 +860,7 @@ def derive_colsplit4_blocks(record: Mapping[str, object], full_block, ranks) -> 
                   sources[0].get("length") == length and sources[0].get("sha256") == view["sha256"],
                   f"EP2 operand {spec.role} is not a verbatim checkpoint copy")
         for rank in ranks:
-            begin, count = COLSPLIT4.rows(name, rank)
+            begin, count = COLSPLIT4_MXFP4.rows(name, rank)
             part = bytes(payload[begin * spec.row_bytes:(begin + count) * spec.row_bytes])
             blocks[rank][spec.offset:spec.offset + len(part)] = part
             part_shape = [count, shape[1]]
@@ -586,18 +893,31 @@ COLSPLIT2_GEOMETRY = _Geometry(
     "deepseek_v41.nvfp4_routed_expert.v1", FULL_SLOT_BYTES, SLOT_BYTES,
     lambda rank: PAYLOAD_BYTES, lambda record, block, ranks: derive_blocks(record, block, ranks),
     lambda block, rank: colsplit_block(block, rank))
+COLSPLIT4_MXFP4_GEOMETRY = _Geometry(
+    "colsplit4-mxfp4", (0, 1, 2, 3), COLSPLIT4_MXFP4.kernel_id, COLSPLIT4_MXFP4.compiler_id,
+    COLSPLIT4_MXFP4.full_kernel_id, COLSPLIT4_MXFP4.full_block_bytes, COLSPLIT4_MXFP4.slot_bytes,
+    COLSPLIT4_MXFP4.useful_bytes, derive_colsplit4_mxfp4_blocks, COLSPLIT4_MXFP4.block)
 COLSPLIT4_GEOMETRY = _Geometry(
     "colsplit4", (0, 1, 2, 3), COLSPLIT4.kernel_id, COLSPLIT4.compiler_id,
     COLSPLIT4.full_kernel_id, COLSPLIT4.full_block_bytes, COLSPLIT4.slot_bytes,
-    COLSPLIT4.useful_bytes, derive_colsplit4_blocks, COLSPLIT4.block)
+    COLSPLIT4.useful_bytes, lambda record, block, ranks: derive_blocks_n(record, block, ranks, 4),
+    COLSPLIT4.block)
 
 
-def colsplit4_kernel_layout() -> dict[str, object]:
-    """The colsplit4 kernel-layout document (layout_sha256 over the rest)."""
-    value = COLSPLIT4.to_dict()
+def _layout_document(value: dict) -> dict[str, object]:
     value["layout_sha256"] = _sha(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                              allow_nan=False).encode())
     return value
+
+
+def colsplit4_kernel_layout() -> dict[str, object]:
+    """The (NVFP4) colsplit4 kernel-layout document (layout_sha256 over the rest)."""
+    return _layout_document(COLSPLIT4.to_dict())
+
+
+def colsplit4_mxfp4_kernel_layout() -> dict[str, object]:
+    """The MXFP4 colsplit4 proposal's layout document."""
+    return _layout_document(COLSPLIT4_MXFP4.to_dict())
 
 
 def _block_record(layer: int, expert: int, rank: int, position: int, data: bytes, views: list[dict],

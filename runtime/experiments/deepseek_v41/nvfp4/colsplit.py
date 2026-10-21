@@ -573,9 +573,67 @@ def main() -> None:
     final.add_argument('--output', type=Path, required=True)
     run = commands.add_parser('finalize')
     run.add_argument('--config', type=Path, required=True)
+    # TP4 colsplit4 (docs/plans/deepseek-v41-tp4-dspark.md §3.1): the four rank
+    # Expert packages cut from both full 1017 EP2 packs in one verified pass.
+    c4 = commands.add_parser('derive-colsplit4')
+    c4.add_argument('--ep2-rank0', type=Path, required=True, help='EP2 rank-0 dir (index.json, experts.pack)')
+    c4.add_argument('--ep2-rank1', type=Path, required=True, help='EP2 rank-1 dir (index.json, experts.pack)')
+    c4.add_argument('--rank', type=int, action='append', choices=(0, 1, 2, 3), required=True)
+    c4.add_argument('--output-root', type=Path, required=True, help='writes <root>/rank<r>/')
+    c4.add_argument('--workers', type=int, default=8)
+    c4.add_argument('--buffered-io', action='store_true')
+    c4.add_argument('--reserve-gib', type=int, default=64, help='free disk to keep beyond the outputs')
+    c4.add_argument('--format', choices=('nvfp4', 'mxfp4'), default='nvfp4',
+                    help='nvfp4: the colsplit4 interface (full NVFP4 EP2 packs); '
+                         'mxfp4: the proposal over the official 1017 MXFP4 packs')
+    v4 = commands.add_parser('verify-colsplit4')
+    v4.add_argument('--ep2-rank0', type=Path, required=True)
+    v4.add_argument('--ep2-rank1', type=Path, required=True)
+    v4.add_argument('--rank', type=int, choices=(0, 1, 2, 3), required=True)
+    v4.add_argument('--package', type=Path, required=True, help='the derived rank dir')
+    v4.add_argument('--workers', type=int, default=8)
+    v4.add_argument('--format', choices=('nvfp4', 'mxfp4'), default='nvfp4')
+    l4 = commands.add_parser('layout-colsplit4')
+    l4.add_argument('--output', type=Path, required=True)
+    l4.add_argument('--format', choices=('nvfp4', 'mxfp4'), default='nvfp4')
     args = parser.parse_args()
     try:
-        if args.command == 'derive-pair':
+        if args.command in ('derive-colsplit4', 'verify-colsplit4', 'layout-colsplit4'):
+            geometry, layout_document = ((cs.COLSPLIT4_GEOMETRY, cs.colsplit4_kernel_layout)
+                                         if args.format == 'nvfp4' else
+                                         (cs.COLSPLIT4_MXFP4_GEOMETRY, cs.colsplit4_mxfp4_kernel_layout))
+        if args.command in ('derive-colsplit4', 'verify-colsplit4'):
+            sources = {}
+            for rank, directory in ((0, args.ep2_rank0), (1, args.ep2_rank1)):
+                index = _json(directory / 'index.json')
+                pack = directory / 'experts.pack'
+                _require(pack.stat().st_size == index.get('pack_bytes'), f'EP2 rank {rank} pack size differs')
+                sources[rank] = (index, pack)
+            layout_sha = layout_document()['layout_sha256']
+        if args.command == 'layout-colsplit4':
+            result = {'layout_sha256': layout_document()['layout_sha256'],
+                      'file_sha256': _put(args.output, layout_document())}
+        elif args.command == 'derive-colsplit4':
+            ranks = sorted(set(args.rank))
+            blocks = sum(len(index.get('blocks', [])) for index, _ in sources.values())
+            need = len(ranks) * blocks * geometry.slot_bytes + args.reserve_gib * 1024**3
+            args.output_root.mkdir(parents=True, exist_ok=True)
+            _require(shutil.disk_usage(args.output_root).free >= need,
+                     f'needs {need} free bytes at {args.output_root}')
+            started = time.time()
+            indexes = cs.derive_colsplit_packages(
+                sources, {rank: args.output_root / f'rank{rank}' for rank in ranks},
+                layout_sha256=layout_sha, workers=args.workers, direct_io=not args.buffered_io,
+                geometry=geometry,
+                progress=lambda state: print(json.dumps(state), file=sys.stderr, flush=True))
+            result = {'seconds': round(time.time() - started, 1), 'layout_sha256': layout_sha,
+                      'ranks': {str(rank): {'pack_bytes': value['pack_bytes'], 'pack_sha256': value['pack_sha256'],
+                                            'index_sha256': _sha(args.output_root / f'rank{rank}' / 'index.json')}
+                                for rank, value in indexes.items()}}
+        elif args.command == 'verify-colsplit4':
+            result = cs.verify_colsplit_package(args.package, args.rank, sources, layout_sha256=layout_sha,
+                                                workers=args.workers, geometry=geometry)
+        elif args.command == 'derive-pair':
             result = derive_colsplit_pair(
                 args.rank0, args.rank1, args.output, source_verification=args.source_verification,
                 mem_total_bytes={0: args.rank0_mem_total_bytes, 1: args.rank1_mem_total_bytes},
