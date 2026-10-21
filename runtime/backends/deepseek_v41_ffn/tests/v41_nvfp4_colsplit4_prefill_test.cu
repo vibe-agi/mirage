@@ -1,5 +1,5 @@
 // Zero-tolerance gate of the TP4 column-split V6 FFN (contract R at world 4):
-// four colsplit4 ranks (mirage_v41_prefill_ffn_create_colsplit_world, world 4) run in
+// four colsplit4 ranks (mirage_v41_prefill_ffn_create_colsplit, world 4) run in
 // lockstep on four host threads whose all-gathers meet in a loopback
 // exchange. Every row of the gathered y (rank-major [4][rows][1280]) must equal
 // the C1 decode step of that row: the official EP4 owners over the FULL NVFP4
@@ -364,10 +364,10 @@ struct Run {
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     const auto bytes = mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, config.rows, config.ring);
     Device workspace(bytes), branch(static_cast<std::size_t>(config.rows) * kHidden * 2);
-    const MirageV41PrefillColsplit split{rank, peer, loopback_gather, nullptr};
+    const MirageV41PrefillColsplit split{rank, peer, loopback_gather, nullptr, kWorld, c4::slot_bytes};
     MirageV41PrefillFfn* ffn{};
-    check(mirage_v41_prefill_ffn_create_colsplit_world(kWorld, config.rows, config.ring, config.wave_target, &split,
-                                                       workspace.data, bytes, &ffn),
+    check(mirage_v41_prefill_ffn_create_colsplit(config.rows, config.ring, config.wave_target, &split,
+                                                 workspace.data, bytes, &ffn),
           "create colsplit4");
     const MirageV41RowInterval interval{0, config.rows};
     std::vector<std::uint32_t> counts(MIRAGE_V41_PREFILL_MAX_OWNED);
@@ -535,6 +535,24 @@ int main() {
   expect(mirage_v41_prefill_ffn_workspace_bytes_colsplit(4, 4096, 16384) >
              mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend::nvfp4_v1, 4096, 16384),
          "world-4 workspace holds the wider SwiGLU parts");
+  {
+    // create() refuses a world, rank or block size that is not colsplit4's.
+    Device workspace(mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, 16, 1024));
+    Exchange exchange;
+    Peer peer{&exchange, 0};
+    for (const int change : {0, 1, 2, 3}) {
+      MirageV41PrefillColsplit split{0, &peer, loopback_gather, nullptr, kWorld, c4::slot_bytes};
+      if (change == 0) split.world = 3;
+      if (change == 1) split.rank = kWorld;
+      if (change == 2) split.block_bytes = cs::slot_bytes;
+      if (change == 3) split.world = 0;
+      MirageV41PrefillFfn* ffn{};
+      expect(mirage_v41_prefill_ffn_create_colsplit(16, 1024, 0, &split, workspace.data,
+                                                    mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, 16, 1024),
+                                                    &ffn) == cudaErrorInvalidValue && ffn == nullptr,
+             "create refuses a bad split " + std::to_string(change));
+    }
+  }
   Blocks blocks;
   make_blocks(blocks);
   const Shared shared;

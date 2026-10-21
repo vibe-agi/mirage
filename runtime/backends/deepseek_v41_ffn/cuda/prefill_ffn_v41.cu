@@ -2681,15 +2681,14 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create(int max_rows, int max_wave_
 // layout's: gate | up halves in nv_gate, the rank-major SwiGLU halves in
 // nv_hidden, the gathered full rows in nv_up, half rows in the pair ring and
 // y_A / y_B (then the gathered y) in y.
-extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit_world(int world, int max_rows, int max_wave_pairs,
-                                                                    int wave_target_pairs,
-                                                                    const MirageV41PrefillColsplit* split,
-                                                                    void* workspace, size_t workspace_bytes,
-                                                                    MirageV41PrefillFfn** out) {
+extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int max_wave_pairs,
+                                                              int wave_target_pairs,
+                                                              const MirageV41PrefillColsplit* split,
+                                                              void* workspace, size_t workspace_bytes,
+                                                              MirageV41PrefillFfn** out) {
   if (out == nullptr) return cudaErrorInvalidValue;
   *out = nullptr;
 #ifndef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
-  (void)world;
   (void)max_rows;
   (void)max_wave_pairs;
   (void)wave_target_pairs;
@@ -2698,8 +2697,10 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit_world(int world, i
   (void)workspace_bytes;
   return cudaErrorNotSupported;
 #else
+  const int world = split == nullptr ? 0 : split->world;
   if (split == nullptr || (world != 2 && world != 4) || split->rank < 0 || split->rank >= world ||
       split->all_gather == nullptr ||
+      split->block_bytes != mirage::backends::deepseek_v41_ffn::colsplit_n::slot_bytes(static_cast<std::uint32_t>(world)) ||
       workspace_bytes < mirage_v41_prefill_ffn_workspace_bytes_colsplit(world, max_rows, max_wave_pairs))
     return cudaErrorInvalidValue;
   MirageV41PrefillFfn* f{};
@@ -2729,15 +2730,6 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit_world(int world, i
   *out = f;
   return cudaSuccess;
 #endif
-}
-
-extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int max_wave_pairs,
-                                                              int wave_target_pairs,
-                                                              const MirageV41PrefillColsplit* split,
-                                                              void* workspace, size_t workspace_bytes,
-                                                              MirageV41PrefillFfn** out) {
-  return mirage_v41_prefill_ffn_create_colsplit_world(2, max_rows, max_wave_pairs, wave_target_pairs, split,
-                                                      workspace, workspace_bytes, out);
 }
 
 extern "C" int mirage_v41_prefill_ffn_owned(const MirageV41PrefillFfn* ffn) {
