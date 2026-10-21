@@ -122,7 +122,7 @@ rows [0, 640), [640, 1,280), [1,280, 1,792), [1,792, 2,304). W2 output rows are 
 | DSpark drafter (T-B): 384 colsplit4 blocks + dense | ≈ 2.3 |
 | Session state: 1M main + 3 × 128K side slots + checkpoints | ≈ 5.5 |
 | CUDA, NCCL (1 MiB buffers, 4 channels), workspaces, staging | ≈ 4 |
-| **Remainder on rank 0 (also runs the frontend)** | **≈ 17** |
+| **Remainder on rank 0 (also runs the frontend)** | **≈ 11** |
 
 Everything is resident: no Expert paging, prewarm loads all blocks at start (the adaptive-full rule from
 `4b70b98` applies unchanged).
