@@ -405,6 +405,16 @@ class CliSelectionTests(unittest.TestCase):
                     env["parse_cli"]()
                 self.assertEqual(error.exception.code, 2)
 
+    def test_reference_cli_world_defaults_to_two_and_admits_four(self):
+        env, _ = self.harness("reference.py")
+        for argv, world in ((["model-root", "output"], 2), (["m", "o", "--world", "4"], 4)):
+            with mock.patch.object(sys, "argv", ["reference.py", *argv]):
+                self.assertEqual(env["parse_cli"]().world, world)
+        argv = ["reference.py", "m", "o", "--world", "3"]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                env["parse_cli"]()
+
     def test_legacy_namespace_callers_retain_september_default(self):
         for filename in ("reference.py", "probe_row_invariance.py"):
             with self.subTest(filename=filename):

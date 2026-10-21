@@ -1449,7 +1449,7 @@ def main() -> None:
     parser.add_argument(
         "--world",
         type=int,
-        choices=tpn.WORLD_SIZES,
+        choices=(2, 4),  # tpn.WORLD_SIZES
         default=2,
         help="official world_size emulated on the device (2 = TP2, 4 = TP4)",
     )

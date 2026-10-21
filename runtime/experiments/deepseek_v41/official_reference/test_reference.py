@@ -285,7 +285,6 @@ import torch
 import torch.distributed as dist
 sys.path.insert(0, sys.argv[1])
 import engine
-import tpn
 from official_source import Checkpoint, load_official
 from transformers import AutoTokenizer
 
@@ -305,7 +304,12 @@ class GatherFoldDist:
     def all_reduce(self, tensor, op=None, group=None, async_op=False):
         parts = [torch.empty_like(tensor) for _ in range(world)]
         dist.all_gather(parts, tensor.contiguous())
-        tensor.copy_(tpn.reduce_ordered(torch, parts))
+        result = parts[0].float()
+        for part in parts[1:]:  # written out here, independent of tpn.reduce_ordered
+            result = result + part.float()
+            if tensor.dtype == torch.bfloat16:
+                result = result.bfloat16().float()
+        tensor.copy_(result.to(tensor.dtype))
 
 
 if world > 2:
@@ -359,6 +363,27 @@ def official_root() -> Path | None:
     if value and (Path(value) / "inference" / "model.py").exists():
         return Path(value)
     return None
+
+
+def stale_index_k_source() -> bool | None:
+    """Whether the supplied pinned model.py has the stale ``index_k`` decode read.
+
+    September (dba1be0a): an owner publishes ``shared_attn.index_k`` only when its
+    compressor emitted a latent, so ratio-2 owners at even decode positions read the last
+    published cache.  1017 (1bae0e10): every owner publishes its own cache on every call,
+    so the official decode reads its own keys (Mirage's R-own) and ``--index-k-policy
+    official`` cannot differ from ``owner``.  None: an unpinned model.py."""
+    import hashlib
+
+    from official_source import _SOURCE_SPECS, SOURCE_REVISIONS
+
+    digest = hashlib.sha256(
+        (official_root() / "inference" / "model.py").read_bytes()
+    ).hexdigest()
+    return {
+        _SOURCE_SPECS[SOURCE_REVISIONS[0]].model_sha256: True,
+        _SOURCE_SPECS[SOURCE_REVISIONS[1]].model_sha256: False,
+    }.get(digest)
 
 
 def make_tokenizer(directory: Path) -> None:
@@ -828,6 +853,181 @@ class OfficialOrchestrationTests(unittest.TestCase):
                 data, value.contiguous().view(torch.uint8).numpy().tobytes(), key
             )
 
+    def test_emulated_tp4_equals_official_gloo_tp4(self):
+        """--world 4 (threads, layer-major, R4) == the official Transformer on four gloo
+        ranks whose SUM all-reduces are all-gather + rank-ordered fold."""
+        tokens = ",".join(map(str, self.tokens))
+        output = self.run_tool(
+            "tp4",
+            "--world",
+            "4",
+            "--tokens",
+            tokens,
+            "--decode",
+            "3",
+            "--max-seq-len",
+            "64",
+            "--all-logits",
+            "--dump-state",
+            root=self.root4,
+        )
+        official = self.official_tp("official4", self.tokens, 3, world=4, root=self.root4)
+        receipt = json.loads((output / "receipt.json").read_text())
+        self.assertEqual((receipt["world"], receipt["ranks"]), (4, [0, 1, 2, 3]))
+        self.assertEqual(receipt["engine"], "tp4-emulated-single-gpu-layer-major")
+        self.assertEqual(receipt["generated"], official["generated"])
+        forced = receipt["steps"][0]["teacher_forced"]
+        self.assertEqual([row["argmax"] for row in forced], official["argmax"][:-1])
+        count = len(self.tokens)
+        for p in range(count - 1):
+            self.assertTrue(
+                torch.equal(self.logits(output, f"prompt-{p:07d}"), official["logits"][p]),
+                p,
+            )
+        for step in range(4):
+            self.assertTrue(
+                torch.equal(
+                    self.logits(output, f"step-{step:05d}"),
+                    official["logits"][count - 1 + step],
+                ),
+                step,
+            )
+        for key, value in official["states"].items():
+            layer, name = key.split("/")
+            data = (output / "state" / layer / f"{name}.bin").read_bytes()
+            self.assertEqual(
+                data, value.contiguous().view(torch.uint8).numpy().tobytes(), key
+            )
+        # the world is not cosmetic: the same checkpoint at world 2 rounds differently
+        two = self.run_tool(
+            "tp4-root-world2",
+            "--tokens",
+            tokens,
+            "--max-seq-len",
+            "64",
+            "--all-logits",
+            root=self.root4,
+        )
+        differing = [
+            p
+            for p in range(count - 1)
+            if not torch.equal(
+                self.logits(output, f"prompt-{p:07d}"), self.logits(two, f"prompt-{p:07d}")
+            )
+        ]
+        self.assertTrue(differing)
+        compare = subprocess.run(
+            [sys.executable, str(HERE / "compare_traces.py"), str(output), str(two)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(compare.returncode, 1, compare.stdout + compare.stderr)
+        self.assertIn('"world": [4, 2]', compare.stdout)
+
+    def test_tp4_detail_roles_per_rank(self):
+        """--detail at world 4: four ranks' partials, 8 index heads per rank."""
+        output = self.run_tool(
+            "tp4-detail",
+            "--world",
+            "4",
+            "--tokens",
+            ",".join(map(str, self.tokens[:8])),
+            "--max-seq-len",
+            "64",
+            "--detail",
+            "--record-scores",
+            root=self.root4,
+        )
+        roles = json.loads((output / "receipt.json").read_text())["roles"]
+        for rank in range(4):
+            for role in ("moe_partial", "wo_b_partial", "index_score_partial", "sparse_out"):
+                self.assertIn(f"L02/rank{rank}_{role}.bin", roles)
+        self.assertNotIn("L02/rank4_moe_partial.bin", roles)
+        self.assertEqual(roles["L02/rank3_index_weights.bin"]["shape"][1:], [8])
+        # the recorded score is R4 (BF16) of the four per-rank partial head sums
+        directory = output / "layers" / "L02"
+        partial = [
+            np.frombuffer((directory / f"rank{r}_index_score_partial.bin").read_bytes(), np.uint16)
+            for r in range(4)
+        ]
+        scores = np.frombuffer((directory / "index_score.bin").read_bytes(), np.uint16)
+        widths = [len(x) for x in partial]
+        self.assertEqual(len(set(widths)), 1)
+        as_f32 = [(x.astype(np.uint32) << 16).view(np.float32) for x in partial]
+        folded = indexer_order.bf16_r4(as_f32)
+        self.assertEqual(
+            (folded.view(np.uint32) >> 16).astype(np.uint16).tobytes(), scores.tobytes()
+        )
+
+    def test_tp4_moe_is_r4_of_colsplit4_group_sums(self):
+        """Official MoE at world 4: each rank's FP32 partial is its group sum G_g (ascending
+        expert id from +0), the routed output is ((G0 + G1) + G2) + G3, then + shared."""
+        import tpn
+        from official_source import Checkpoint, load_official, set_globals
+
+        official, _, _ = load_official(self.root4, kernel_override=self.stub, verify=False)
+        set_globals(official, torch, world=4, rank=0)
+        torch.set_default_dtype(torch.bfloat16)
+        config = json.loads((self.root4 / "inference" / "config.json").read_text())
+        margs = official.ModelArgs(**{**config, "max_batch_size": 1, "max_seq_len": 64})
+        world = tpn.RankWorld(torch, torch.device("cpu"), size=4)
+        self.addCleanup(world.close)
+        tpn.install(official, world)
+        captured = []
+        world.observer = lambda kind, parts, result: captured.append(
+            [part.clone() for part in parts]
+        )
+        ckpt = Checkpoint(self.root4)
+        layer, experts = 3, margs.n_routed_experts
+        moes = []
+        with torch.no_grad():
+            for rank in range(4):
+                official.world_size, official.rank = 4, rank
+                moe = official.MoE(layer, margs)
+                for name, param in moe.named_parameters():
+                    value = rank_shard(
+                        ckpt.tensor(f"layers.{layer}.ffn.{name}"), tuple(param.shape), rank, 4
+                    )
+                    if param.dtype == torch.float4_e2m1fn_x2:
+                        value = value.view(torch.float4_e2m1fn_x2)
+                    param.data.copy_(value.to(param.dtype))
+                moes.append(moe)
+        self.assertEqual(
+            [[i for i, e in enumerate(m.experts) if e is not None] for m in moes],
+            [[0, 1], [2, 3], [4, 5], [6, 7]],
+        )
+        gen = torch.Generator().manual_seed(11)
+        spread = 0
+        for trial in range(12):
+            x = torch.randn((1, 1, margs.dim), generator=gen).bfloat16()
+            captured.clear()
+            outs = world.run(*[lambda r=r: moes[r](x.clone()) for r in range(4)])
+            self.assertEqual(len(captured), 1)
+            with torch.no_grad():
+                rows = x.view(-1, margs.dim)
+                weights, indices = moes[0].gate(rows, None)
+                ids = indices[0].tolist()
+                values = []
+                for k, expert in enumerate(ids):
+                    owner = moes[tpn.expert_owner(expert, experts, 4)]
+                    idx, top = torch.tensor([0]), torch.tensor([k])
+                    values.append(owner.experts[expert](rows[idx], weights[idx, top, None]))
+                groups = tpn.expert_group_sums(torch, ids, values, n_experts=experts, world=4)
+                expected = (tpn.reduce_ordered(torch, groups) + moes[0].shared_experts(rows))
+                expected = expected.type_as(x).view(x.shape)
+            spread += len({tpn.expert_owner(e, experts, 4) for e in ids}) > 1
+            for rank in range(4):
+                self.assertTrue(
+                    torch.equal(
+                        captured[0][rank].view(torch.uint8), groups[rank].view(torch.uint8)
+                    ),
+                    (trial, rank),
+                )
+            for out in outs:
+                self.assertTrue(torch.equal(out.view(torch.uint8), expected.view(torch.uint8)))
+        self.assertGreater(spread, 0)
+
     def test_cone_run_equals_full_run(self):
         """Decoder layers restricted to their cones (layer 5 = the last KV source here)."""
         import cone
@@ -868,7 +1068,11 @@ class OfficialOrchestrationTests(unittest.TestCase):
 
         start_pos == 0 prefill: every owner publishes its own keys before reading them.
         Stepwise decode at an even position: a ratio-2 owner emits no latent and reads the
-        last published cache (layer 5's, the ratio-1 owner, standing in for layer 20)."""
+        last published cache (layer 5's, the ratio-1 owner, standing in for layer 20) in
+        the September source, its own keys in 1017 (stale_index_k_source)."""
+        stale = stale_index_k_source()
+        if stale is None:
+            self.skipTest("model.py is not one of the pinned official sources")
         from transformers import AutoTokenizer
 
         from official_source import Checkpoint, load_official, set_globals
@@ -939,11 +1143,15 @@ class OfficialOrchestrationTests(unittest.TestCase):
             [r[3] for r in decode if r[1] % 2 == 1], [2] * 4
         )  # latent: own keys
         self.assertEqual(
-            [r[3] for r in decode if r[1] % 2 == 0], [5] * 4
-        )  # no latent: stale
+            [r[3] for r in decode if r[1] % 2 == 0], [5 if stale else 2] * 4
+        )  # no latent: stale (September) or own keys (1017)
 
     def test_owner_policy_differs(self):
-        """The stale index_k read changes the selection once compress_len > index_topk."""
+        """The stale index_k read changes the selection once compress_len > index_topk
+        (September source); with 1017 the two policies agree on every row."""
+        stale = stale_index_k_source()
+        if stale is None:
+            self.skipTest("model.py is not one of the pinned official sources")
         tokens = ",".join(map(str, self.tokens))
         official = self.run_tool(
             "policy-official",
@@ -991,7 +1199,7 @@ class OfficialOrchestrationTests(unittest.TestCase):
         self.assertTrue(
             all(rows[:6])
         )  # compress_len <= index_topk: selection-independent
-        self.assertFalse(all(rows))
+        self.assertEqual(all(rows), not stale)
 
     def test_segmented_run_equals_single_run(self):
         tokens = ",".join(map(str, self.tokens[:12]))
