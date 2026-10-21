@@ -11,9 +11,8 @@ the Plan compiler, using the official ``inference/convert.py`` ``mapping``
 * S5 ``index32``: Indexer ``wq_b`` (+ scale) and ``weights_proj`` whole on every
   rank (convert.py splits them; the other three quarters are reported as
   ``index_replication_bytes``);
-* shared expert W1/W2/W3 (+ scales) column split on dim 0 (officially
-  replicated; reported as ``shared_split_bytes`` saved against the official
-  replicated shard);
+* the shared expert stays replicated, as officially (prefill uses it whole;
+  decode computes its rows inside the routed-expert node);
 * compressor ``wkv``/``wgate`` widened to FP32 at ratio 2; checkpoint dtypes kept.
 
 Excluded: routed experts (colsplit4 pools), Engram tables, ``gate.bias_vl``,
@@ -36,7 +35,6 @@ CONVERT_MAPPING = {"embed": 0, "wq_b": 0, "wo_a": 0, "wo_b": 1, "head": 0,
                    "attn_sink": 0, "weights_proj": 0}
 _LAYER = r"layers\.(?P<layer>\d+)\."
 _INDEX = re.compile(_LAYER + r"attn\.indexer\.(?:wq_b\.(?:weight|scale)|weights_proj\.weight)")
-_SHARED = re.compile(_LAYER + r"ffn\.shared_experts\.w[123]\.(?:weight|scale)")
 _COMPRESSOR = re.compile(_LAYER + r"attn\.compressor\.(?:wkv|wgate)\.weight")
 _EXCLUDED = re.compile(
     r"(?:mtp|vision|aligner)\..*|image_(?:start|end|newline)|" + _LAYER +
@@ -62,7 +60,7 @@ def convert_split_dim(name: str) -> int | None:
 
 def official_tp4_rank_shard(headers: Iterable[tuple[str, str, tuple[int, ...]]], *,
                             tp_rank: int, compress_ratios: tuple[int, ...]):
-    """``{view_id: (dtype, shape, kind)}``; kind in official/index/shared/replicated."""
+    """``{view_id: (dtype, shape, kind)}``; kind in official/index/replicated."""
     _require(type(tp_rank) is int and 0 <= tp_rank < WORLD, "rank must be 0..3")
     expected: dict[str, tuple[str, tuple[int, ...], str]] = {}
     for name, dtype, shape in headers:
@@ -76,9 +74,6 @@ def official_tp4_rank_shard(headers: Iterable[tuple[str, str, tuple[int, ...]]],
         if _INDEX.fullmatch(name):
             _require(dim == 0 and shape[0] % WORLD == 0, f"index split differs: {name}")
             dim, kind = None, "index"
-        elif _SHARED.fullmatch(name):
-            _require(dim is None, f"shared expert is officially split: {name}")
-            dim, kind = 0, "shared"
         compressor = _COMPRESSOR.fullmatch(name)
         if compressor and compress_ratios[int(compressor.group("layer"))] > 1:
             _require(stored == "bf16", f"compressor checkpoint dtype differs: {name}")
@@ -112,7 +107,7 @@ def audit_tp4_rank_resident(headers: Iterable[tuple[str, str, tuple[int, ...]]],
              ", ".join(sorted(generated - GENERATED_VIEWS)[:4]))
     missing = set(expected) - set(observed)
     _require(not missing, "Package misses TP4 rank tensors: " + ", ".join(sorted(missing)[:4]))
-    totals = {"official": 0, "index": 0, "shared": 0, "replicated": 0}
+    totals = {"official": 0, "index": 0, "replicated": 0}
     for view_id, (dtype, shape, kind) in expected.items():
         size = math.prod(shape) * _WIDTH[dtype]
         _require(observed[view_id] == (dtype, shape, size),
@@ -125,14 +120,12 @@ def audit_tp4_rank_resident(headers: Iterable[tuple[str, str, tuple[int, ...]]],
         "views": len(observed), "official_split_views": sum(
             1 for _, _, kind in expected.values() if kind == "official"),
         # convert.py mp=4 rank shard in checkpoint dtypes (index projections at
-        # their official quarter, shared expert replicated as officially).
+        # their official quarter).
         "official_rank_shard_bytes": (totals["official"] + totals["index"] - index_replication +
-                                      totals["replicated"] + WORLD * totals["shared"]),
+                                      totals["replicated"]),
         "official_split_bytes": totals["official"],
         "index_replication_bytes": index_replication,
         "index_whole_bytes": totals["index"],
-        "shared_split_bytes": totals["shared"],
-        "shared_split_saving_bytes": (WORLD - 1) * totals["shared"],
         "replicated_bytes": totals["replicated"],
         "generated_literal_views": sorted(generated),
         "generated_literal_bytes": literal,

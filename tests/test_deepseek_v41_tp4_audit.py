@@ -16,10 +16,9 @@ EXPECTED = {
     # wo_a 8,396,800 + wo_b 10,496,000)
     "official_split_bytes": 1_837_468_160,
     "index_whole_bytes": 44_605_440, "index_replication_bytes": 33_454_080,
-    # 40 x 3 x (576 x 5120 + 18 x 160) (W2: 1280 x 2304 + 40 x 72, same size)
-    "shared_split_bytes": 354_240_000, "shared_split_saving_bytes": 1_062_720_000,
-    "replicated_bytes": 1_066_706_368, "generated_literal_bytes": 268_953_408,
-    "package_resident_bytes": 3_571_973_376,
+    # + the whole shared expert, 40 x 3 x (2304 x 5120 + 72 x 160) = 1,416,960,000
+    "replicated_bytes": 1_066_706_368 + 1_416_960_000, "generated_literal_bytes": 268_953_408,
+    "package_resident_bytes": 4_634_693_376,
     "official_rank_shard_bytes": 4_332_285_888,
 }
 

@@ -285,8 +285,9 @@ def make_tp4_plan(inspection, contract, *, manifest: dict | None = None) -> dict
                 "useful_bytes_per_block": c4.useful_bytes(rank),
                 "pack_bytes": 40 * c4.experts * c4.slot_bytes,
                 "data_bytes": 40 * c4.experts * c4.useful_bytes(rank),
-                "source": "piece copies of the full 1017 EP2 blocks "
-                          "(deepseek_v41.fp4_routed_expert.v1, both owner packs)",
+                "source": f"piece copies of full EP2 blocks of {c4.full_kernel_id} "
+                          f"({c4.full_block_bytes} B, both owner packs); no such 1017 blocks "
+                          "exist yet (the official 1017 packs are MXFP4)",
             },
             "engram_tables": ([shard_row(item["shard"]) | {"layer_id": layer,
                                                            "table_bytes": item["bytes"]}

@@ -105,8 +105,11 @@ _ENGRAM_KERNEL = "deepseek_v41.engram_streamed.tp2_local.v1"
 _LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp2_local.v2"
 _SHARED_KERNEL = "deepseek_v41.fp8_shared_expert.v1"
 # TP4 (world 4): today's TP2 ids with tp2 -> tp4 and h16x2 -> h16x1 (16 local
-# heads, one CSA2 launch). The shared expert is column split four ways, so its
-# node takes rank views and has its own id; routed experts are colsplit4.
+# heads, one CSA2 launch). The shared expert is folded into the routed-expert
+# node (module M4): decode computes its rows beside the routed experts and
+# shares their two gathers; prefill uses it replicated, so the package keeps
+# it whole. Routed experts are colsplit4 (module M4's NVFP4 interface, see
+# deepseek_v41_nvfp4_colsplit).
 _TP4_ATTENTION_KERNEL = {
     kind: (f"deepseek_v41.attention.{kind}.tp4_local_h16x1_index32.v2"
            if kind in _INDEX_REPLICATED_KINDS else
@@ -116,16 +119,14 @@ _TP4_ATTENTION_KERNEL = {
 _TP4_EMBEDDING_KERNEL = "deepseek_v41.embedding.tp4_local.v1"
 _TP4_ENGRAM_KERNEL = "deepseek_v41.engram_streamed.tp4_local.v1"
 _TP4_LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp4_local.v2"
-_TP4_SHARED_KERNEL = "deepseek_v41.fp8_shared_expert.tp4_local.v1"
 _TP4_EXPERT_KERNEL = colsplit.COLSPLIT4.kernel_id
 _TP4_EXPERT_QUANTIZATION = colsplit.COLSPLIT4.quantization_id
 # Declared for the native modules to confirm (M3/M4): TP4 attention keeps the
-# TP2 8 MiB (fewer local heads need no more); the colsplit4 node keeps the
-# MXFP4 decode slice (52,480 B: the full-row FP8 activation and scales have the
-# same size; gathered activations live in collective buffers); shared keeps
-# 32,000 B.
-_TP4_EXPERT_WORKSPACE_BYTES = 52_480
-_TP4_SHARED_WORKSPACE_BYTES = 32_000
+# TP2 8 MiB (fewer local heads need no more); the colsplit4 node with the
+# folded shared expert declares the TP2 routed slice plus the TP2 shared
+# workspace (52,480 + 32,000 B); gathered activations and outputs live in the
+# collective buffers, not in node workspace.
+_TP4_EXPERT_WORKSPACE_BYTES = 52_480 + 32_000
 # Resident sources that never enter a rank Package: routed Experts live in the
 # Expert pools, Engram tables are random-access artifacts, bias_vl is vision.
 _NON_RESIDENT_ROLES = frozenset(("engram.embed.weight", "engram.embed.scale", "router.bias_vl"))
@@ -151,7 +152,6 @@ def deepseek_v41_workspace_bytes(*, tp_world: int | None = None) -> dict[str, in
             "deepseek_v41.ffn_prepare.v1": 5 * 1024**2,
             "deepseek_v41.router_sqrtsoftplus_top6.v1": 4 * 1024**2 + 4_608,
             _TP4_EXPERT_KERNEL: _TP4_EXPERT_WORKSPACE_BYTES,
-            _TP4_SHARED_KERNEL: _TP4_SHARED_WORKSPACE_BYTES,
             "deepseek_v41.ffn_finish.v1": 0,
             "deepseek_v41.final_norm.v1": 0,
             _TP4_LM_HEAD_KERNEL: 0,
@@ -222,7 +222,10 @@ def _tp4_provider_contract(rank: int) -> dict[str, object]:
                                 "w1_w3_rows": [begin, count],
                                 "w2_rows": list(colsplit.COLSPLIT4.rows("w2", rank)),
                                 "group_experts": colsplit.COLSPLIT4.group_experts, "groups": 4},
-        "shared_column_split": {"w1_w3_rows": [576 * rank, 576], "w2_rows": [1280 * rank, 1280]},
+        "shared_expert": {"storage": "replicated", "prefill": "replicated",
+                          "decode": "column-split-in-routed-node",
+                          "decode_w1_w3_rows": [576 * rank, 576],
+                          "decode_w2_rows": [1280 * rank, 1280]},
         "reduction": "r4-rank-ordered-fold-v1",
         "collectives": {
             "embedding": "bf16-r4-all-reduce", "engram_rows": "bf16-rank0-broadcast-plus-zero",
@@ -463,8 +466,7 @@ def compile_deepseek_v41_rank_plan(
             raise MirageError("DeepSeek TP4 colsplit4 requires the 1017 MXFP4 experts")
         expert_kernel, expert_quantization = _TP4_EXPERT_KERNEL, _TP4_EXPERT_QUANTIZATION
         kernels = {"attention": _TP4_ATTENTION_KERNEL, "embedding": _TP4_EMBEDDING_KERNEL,
-                   "engram": _TP4_ENGRAM_KERNEL, "lm_head": _TP4_LM_HEAD_KERNEL,
-                   "shared": _TP4_SHARED_KERNEL}
+                   "engram": _TP4_ENGRAM_KERNEL, "lm_head": _TP4_LM_HEAD_KERNEL, "shared": None}
     token_capacity = 1
     experts = contract.expert.num_experts
     # TP2: EP2 halves; TP4: colsplit4 (every rank owns its rows of all experts).
@@ -733,23 +735,32 @@ def compile_deepseek_v41_rank_plan(
         # Owned Experts accumulate an FP32 partial in ascending ID; the FP32
         # all-reduce of both partials precedes the BF16 shared add and cast.
         routed = buffer(f"activation.{prefix}.routed", "fp32", (token_capacity, 5120))
-        expert = node(f"{prefix}.experts", expert_kernel,
-                      [ffn_input, route_ids, route_weights], [routed], kind="routed-expert")
-        shared = buffer(f"activation.{prefix}.shared", "bf16", (token_capacity, 5120))
-        # TP2: replicated. TP4: exact column split (W1/W3 output rows
-        # [576 r, +576), W2 output rows [1280 r, +1280), 32x32 scales with them).
-        shared_view = identity if world == 2 else (lambda layer, role: local(layer, role, 0))
-        node(f"{prefix}.shared", kernels["shared"], [ffn_input], [shared],
-             operands=[shared_view(layer, role) for role in (
-                 "shared.w1.weight", "shared.w1.scale", "shared.w2.weight",
-                 "shared.w2.scale", "shared.w3.weight", "shared.w3.scale")])
-        # Routed and shared Experts consume the same prepared activation and
-        # join only in ffn_finish, so preserve that fork in the Plan.
-        nodes[-1]["dependencies"] = [f"{prefix}.ffn_prepare"]
+        shared_roles = ("shared.w1.weight", "shared.w1.scale", "shared.w2.weight",
+                        "shared.w2.scale", "shared.w3.weight", "shared.w3.scale")
+        if world == 2:
+            expert = node(f"{prefix}.experts", expert_kernel,
+                          [ffn_input, route_ids, route_weights], [routed], kind="routed-expert")
+            shared = buffer(f"activation.{prefix}.shared", "bf16", (token_capacity, 5120))
+            node(f"{prefix}.shared", kernels["shared"], [ffn_input], [shared],
+                 operands=[identity(layer, role) for role in shared_roles])
+            # Routed and shared Experts consume the same prepared activation and
+            # join only in ffn_finish, so preserve that fork in the Plan.
+            nodes[-1]["dependencies"] = [f"{prefix}.ffn_prepare"]
+            finish_dependencies = [expert, f"{prefix}.shared"]
+        else:
+            # TP4: the whole shared expert (prefill replicates it) is an operand
+            # of the routed node, which writes both outputs; decode computes
+            # this rank's shared rows and fuses them into the routed gathers.
+            shared = buffer(f"activation.{prefix}.shared", "bf16", (token_capacity, 5120))
+            expert = node(f"{prefix}.experts", expert_kernel,
+                          [ffn_input, route_ids, route_weights], [routed, shared],
+                          operands=[identity(layer, role) for role in shared_roles],
+                          kind="routed-expert")
+            finish_dependencies = [expert]
         next_hidden = buffer(f"activation.{prefix}.output", "bf16", (token_capacity, 4, 5120))
         node(f"{prefix}.ffn_finish", "deepseek_v41.ffn_finish.v1",
              [attention_hidden, routed, shared, ffn_post, ffn_comb], [next_hidden])
-        nodes[-1]["dependencies"] = [expert, f"{prefix}.shared"]
+        nodes[-1]["dependencies"] = finish_dependencies
         domains.append({"domain_id": f"{prefix}.routed", "layer_id": layer,
                         "router_node_id": router, "expert_node_id": expert,
                         "route_ids_buffer": route_ids, "route_weights_buffer": route_weights,

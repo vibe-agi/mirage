@@ -33,8 +33,8 @@ def test_tp4_recipes_close_the_plan_with_quarter_transforms(native, plans, rank)
     assert all(".wo_b." in v for v in transforms[f"tp4-rank{rank}-columns"])
     assert len(transforms[f"tp4-rank{rank}-columns"]) == 80
     rows = transforms[f"tp4-rank{rank}-rows"]
-    # embed, head + per layer: wq_b (2), attn_sink, wo_a (2), shared (6)
-    assert len(rows) == 2 + 40 * 11
+    # embed, head + per layer: wq_b (2), attn_sink, wo_a (2); the shared expert stays whole
+    assert len(rows) == 2 + 40 * 5
     assert all(v.endswith(f".rank{rank}") for v in rows + transforms[f"tp4-rank{rank}-columns"])
 
 

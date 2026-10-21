@@ -7,9 +7,9 @@ applied at ``mp=4`` to the 1017 tensor inventory (whose names equal the official
 
 * S5 ``index32``: the Indexer ``wq_b`` (+ scale) and ``weights_proj`` of the 8
   index sources stay whole on every rank (decode reads heads [8 r, +8));
-* the shared expert is column split four ways (an exact Mirage substitution;
-  the official model replicates it): W1/W3 rows [576 r, +576), W2 rows
-  [1280 r, +1280), FP8 32x32 block scales split with their rows;
+* the shared expert stays whole on every rank, as officially (prefill uses
+  it replicated); decode computes rows W1/W3 [576 r, +576), W2 [1280 r, +1280)
+  in place inside the routed-expert node it is folded into (module M4);
 * the ratio-2 compressor ``wkv``/``wgate`` are widened to FP32 (as at TP2);
 * every view keeps the checkpoint dtype (FP8 ``wo_a``, BF16 head).
 """
@@ -62,7 +62,6 @@ TP4_KERNELS = {
     "embedding": "deepseek_v41.embedding.tp4_local.v1",
     "engram": "deepseek_v41.engram_streamed.tp4_local.v1",
     "lm_head": "deepseek_v41.lm_head.tp4_local.v2",
-    "shared": "deepseek_v41.fp8_shared_expert.tp4_local.v1",
     "experts": "deepseek_v41.nvfp4_routed_expert.colsplit4.v1",
 }
 UP_ROWS = ((0, 640), (640, 640), (1280, 512), (1792, 512))
@@ -109,8 +108,6 @@ def official_tp4_shard(inspection, compress_ratios, rank, world=4):
         dim = CONVERT_MAPPING.get(_convert_key(name))
         if ".attn.indexer." in name:
             dim = None  # S5 index32: whole on every rank
-        if ".ffn.shared_experts." in name:
-            dim = 0  # Mirage shared-expert column split (exact)
         if ".attn.compressor.w" in name and compress_ratios[int(name.split(".")[1])] > 1:
             dtype = "fp32"
         if dim is None:
@@ -159,7 +156,7 @@ def test_tp4_views_are_the_official_world4_shards(native, plans, rank):
     inspection, contract = native
     plan = plans[rank]
     validation = validate_model_plan(plan)
-    assert (validation.node_count, validation.routed_domain_count) == (247, 40)
+    assert (validation.node_count, validation.routed_domain_count) == (207, 40)
     observed = {v["view_id"]: (v["dtype"], tuple(v["shape"])) for v in plan["resident_operands"]
                 if v["view_id"] not in {"resident.engram.token_map", "resident.engram.primes",
                                         "resident.engram.offsets", "resident.engram.multipliers",
@@ -176,9 +173,8 @@ def test_tp4_views_are_the_official_world4_shards(native, plans, rank):
         f"{a}.wo_a.weight.rank{rank}", f"{a}.wo_a.scale.rank{rank}",
         f"{a}.wo_b.weight.rank{rank}", f"{a}.wo_b.scale.rank{rank}",
         f"{a}.attn_sink.rank{rank}",
-        f"{shared}.w1.weight.rank{rank}", f"{shared}.w1.scale.rank{rank}",
-        f"{shared}.w3.weight.rank{rank}", f"{shared}.w3.scale.rank{rank}",
-        f"{shared}.w2.weight.rank{rank}", f"{shared}.w2.scale.rank{rank}",
+        f"{shared}.w1.weight", f"{shared}.w1.scale", f"{shared}.w3.weight",
+        f"{shared}.w3.scale", f"{shared}.w2.weight", f"{shared}.w2.scale",
         f"{a}.indexer.wq_b.weight", f"{a}.indexer.wq_b.scale",
         f"{a}.indexer.weights_proj.weight")} == {
         f"resident.embed.weight.rank{rank}": [32320, 5120],
@@ -187,9 +183,9 @@ def test_tp4_views_are_the_official_world4_shards(native, plans, rank):
         f"{a}.wo_a.weight.rank{rank}": [2048, 4096], f"{a}.wo_a.scale.rank{rank}": [64, 128],
         f"{a}.wo_b.weight.rank{rank}": [5120, 2048], f"{a}.wo_b.scale.rank{rank}": [160, 64],
         f"{a}.attn_sink.rank{rank}": [16],
-        f"{shared}.w1.weight.rank{rank}": [576, 5120], f"{shared}.w1.scale.rank{rank}": [18, 160],
-        f"{shared}.w3.weight.rank{rank}": [576, 5120], f"{shared}.w3.scale.rank{rank}": [18, 160],
-        f"{shared}.w2.weight.rank{rank}": [1280, 2304], f"{shared}.w2.scale.rank{rank}": [40, 72],
+        f"{shared}.w1.weight": [2304, 5120], f"{shared}.w1.scale": [72, 160],
+        f"{shared}.w3.weight": [2304, 5120], f"{shared}.w3.scale": [72, 160],
+        f"{shared}.w2.weight": [5120, 2304], f"{shared}.w2.scale": [160, 72],
         f"{a}.indexer.wq_b.weight": [4096, 1280], f"{a}.indexer.wq_b.scale": [128, 40],
         f"{a}.indexer.weights_proj.weight": [32, 5120]}
     assert (views[f"resident.embed.weight.rank{rank}"]["dtype"],
@@ -207,7 +203,14 @@ def test_tp4_kernels_ownership_identity_and_workspace(native, plans, rank):
              21: "reuse", 24: "reindex", 39: "reuse"}
     for layer, kind in kinds.items():
         assert nodes[f"layer.{layer}.attention"]["kernel_id"] == TP4_KERNELS[kind]
-        assert nodes[f"layer.{layer}.shared"]["kernel_id"] == TP4_KERNELS["shared"]
+        assert f"layer.{layer}.shared" not in nodes
+        experts = nodes[f"layer.{layer}.experts"]
+        assert experts["resident_views"] == [
+            f"resident.layers.{layer}.ffn.shared_experts.{name}" for name in (
+                "w1.weight", "w1.scale", "w2.weight", "w2.scale", "w3.weight", "w3.scale")]
+        assert experts["outputs"] == [f"activation.layer.{layer}.routed",
+                                      f"activation.layer.{layer}.shared"]
+        assert nodes[f"layer.{layer}.ffn_finish"]["dependencies"] == [f"layer.{layer}.experts"]
         assert nodes[f"layer.{layer}.experts"]["kernel_id"] == TP4_KERNELS["experts"]
     assert nodes["embedding"]["kernel_id"] == TP4_KERNELS["embedding"]
     assert nodes["layer.1.engram"]["kernel_id"] == TP4_KERNELS["engram"]
@@ -218,12 +221,12 @@ def test_tp4_kernels_ownership_identity_and_workspace(native, plans, rank):
         assert (domain["expert_id_start"], domain["expert_count"], domain["owned_expert_start"],
                 domain["owned_expert_count"], domain["expert_kernel_id"],
                 domain["quantization_id"]) == (0, 384, 0, 384, colsplit.COLSPLIT4.kernel_id,
-                                               "fp4-e2m1-ue8m0-group32-v1")
+                                               "nvfp4-e2m1-e4m3-group16-w4a4-v1")
     workspace = deepseek_v41_workspace_bytes(tp_world=4)
     for node in plan["nodes"]:
         assert node["workspace_bytes"] == workspace[node["kernel_id"]]
-    assert workspace[TP4_KERNELS["experts"]] == 52_480
-    assert workspace[TP4_KERNELS["shared"]] == 32_000
+    assert workspace[TP4_KERNELS["experts"]] == 52_480 + 32_000  # routed + folded shared
+    assert not any("shared_expert" in kernel for kernel in workspace)
     assert all(workspace[TP4_KERNELS[k]] == 8 * 1024**2
                for k in ("window", "full", "reindex", "reuse"))
     identity = plan["identity"]
@@ -242,7 +245,10 @@ def test_tp4_kernels_ownership_identity_and_workspace(native, plans, rank):
         "expert_column_split": {"transform": "tp4-colsplit4-v1", "rank": rank,
                                 "w1_w3_rows": [begin, count], "w2_rows": [1280 * rank, 1280],
                                 "group_experts": 96, "groups": 4},
-        "shared_column_split": {"w1_w3_rows": [576 * rank, 576], "w2_rows": [1280 * rank, 1280]},
+        "shared_expert": {"storage": "replicated", "prefill": "replicated",
+                          "decode": "column-split-in-routed-node",
+                          "decode_w1_w3_rows": [576 * rank, 576],
+                          "decode_w2_rows": [1280 * rank, 1280]},
         "reduction": "r4-rank-ordered-fold-v1",
         "collectives": {
             "embedding": "bf16-r4-all-reduce", "engram_rows": "bf16-rank0-broadcast-plus-zero",
@@ -303,5 +309,5 @@ def test_tp4_requires_the_1017_profile_and_mxfp4_experts(native):
 
 # Per rank at 1,048,576 positions (literal views: Engram hash tables + the
 # 268 MB compressed RoPE table, identical on every rank).
-TP4_RESIDENT_OPERAND_BYTES = 3_571_973_376
+TP4_RESIDENT_OPERAND_BYTES = 3_571_973_376 + 1_062_720_000  # + the other 3/4 of the shared expert
 TP4_LITERAL_BYTES = 268_953_408
