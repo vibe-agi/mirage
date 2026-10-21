@@ -800,6 +800,44 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
   set_tests_properties(mirage_deepseek_v41_nvfp4_colsplit_prefill_test
     mirage_deepseek_v41_nvfp4_colsplit_prefill_test_stage_w2 PROPERTIES
     LABELS "cuda;sm121;nvfp4" TIMEOUT 900)
+
+  # TP4 column split (colsplit4, plan 3.1): decode M = 1, spans M = 2..8 and
+  # the four-thread plugin entry (routed, and with the shared Expert fused)
+  # against the official EP4 arithmetic over the full blocks, byte for byte.
+  add_executable(mirage_deepseek_v41_nvfp4_colsplit4_test tests/v41_nvfp4_colsplit4_test.cu)
+  target_compile_features(mirage_deepseek_v41_nvfp4_colsplit4_test PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_nvfp4_colsplit4_test PRIVATE
+    include cuda "${MIRAGE_CUTLASS_SOURCE_DIR}/include")
+  target_compile_definitions(mirage_deepseek_v41_nvfp4_colsplit4_test PRIVATE
+    MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+  target_link_libraries(mirage_deepseek_v41_nvfp4_colsplit4_test PRIVATE
+    mirage_deepseek_v41_prefill_ffn mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver Threads::Threads)
+  target_compile_options(mirage_deepseek_v41_nvfp4_colsplit4_test PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+  add_test(NAME mirage_deepseek_v41_nvfp4_colsplit4_test COMMAND mirage_deepseek_v41_nvfp4_colsplit4_test)
+  set_tests_properties(mirage_deepseek_v41_nvfp4_colsplit4_test PROPERTIES
+    LABELS "cuda;sm121;nvfp4" TIMEOUT 1800)
+
+  # TP4 column-split V6 prefill FFN: four ranks in lockstep, every row equal to
+  # the C1 decode step of that row (contract R; EP4 owner entry over the full
+  # blocks) and to finish().
+  add_executable(mirage_deepseek_v41_nvfp4_colsplit4_prefill_test tests/v41_nvfp4_colsplit4_prefill_test.cu)
+  target_compile_features(mirage_deepseek_v41_nvfp4_colsplit4_prefill_test PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_nvfp4_colsplit4_prefill_test PRIVATE include cuda)
+  target_compile_definitions(mirage_deepseek_v41_nvfp4_colsplit4_prefill_test PRIVATE
+    MIRAGE_BUILD_DEEPSEEK_V41_NVFP4)
+  target_link_libraries(mirage_deepseek_v41_nvfp4_colsplit4_prefill_test PRIVATE
+    mirage_deepseek_v41_prefill_ffn mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver Threads::Threads)
+  target_compile_options(mirage_deepseek_v41_nvfp4_colsplit4_prefill_test PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+  add_test(NAME mirage_deepseek_v41_nvfp4_colsplit4_prefill_test
+    COMMAND mirage_deepseek_v41_nvfp4_colsplit4_prefill_test)
+  add_test(NAME mirage_deepseek_v41_nvfp4_colsplit4_prefill_test_stage_w2
+    COMMAND ${CMAKE_COMMAND} -E env MIRAGE_V41_NVFP4_STAGE_W2=1
+      $<TARGET_FILE:mirage_deepseek_v41_nvfp4_colsplit4_prefill_test>)
+  set_tests_properties(mirage_deepseek_v41_nvfp4_colsplit4_prefill_test
+    mirage_deepseek_v41_nvfp4_colsplit4_prefill_test_stage_w2 PROPERTIES
+    LABELS "cuda;sm121;nvfp4" TIMEOUT 1800)
 endif()
 
 # CPU gate of the column split's deterministic V6 waves (identical on both

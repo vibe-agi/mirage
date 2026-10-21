@@ -164,12 +164,17 @@ typedef struct MirageV41PrefillColsplit {
   // rows[i] holds words[i] FP32 words at data + rank * words (same layout).
   int (*side_gather)(void* opaque, void* const* rows, const size_t* words, size_t count,
                      cudaStream_t stream);
-  // 2 (colsplit2) or 4 (colsplit4); 0 is read as 2 until every caller sets it.
-  int world;
 } MirageV41PrefillColsplit;
 // Workspace of a colsplit context of `world` ranks (world 2: the nvfp4_v1
 // bytes; world 4 holds wider rank-major SwiGLU parts).
 size_t mirage_v41_prefill_ffn_workspace_bytes_colsplit(int world, int max_rows, int max_wave_pairs);
+// A colsplit context of `world` (2: colsplit2, 4: colsplit4) ranks;
+// create_colsplit is world 2.
+cudaError_t mirage_v41_prefill_ffn_create_colsplit_world(int world, int max_rows, int max_wave_pairs,
+                                                         int wave_target_pairs,
+                                                         const MirageV41PrefillColsplit* split,
+                                                         void* workspace, size_t workspace_bytes,
+                                                         MirageV41PrefillFfn** out);
 cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int max_wave_pairs,
                                                    int wave_target_pairs,
                                                    const MirageV41PrefillColsplit* split,
