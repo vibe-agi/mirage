@@ -69,26 +69,32 @@ void configuration() {
   auto get = [&](const char* name) -> const char* {
     const auto it = env.find(name); return it == env.end() ? nullptr : it->second.c_str();
   };
-  check(!rm::ResidentMetricsConfig::from_environment(false, 0, get).enabled(), "default enabled");
+  check(!rm::ResidentMetricsConfig::from_environment(false, 0, 2, get).enabled(), "default enabled");
   env["MIRAGE_V41_RESIDENT_METRICS_DIR"] = "/tmp";
-  auto c = rm::ResidentMetricsConfig::from_environment(true, 1, get);
+  auto c = rm::ResidentMetricsConfig::from_environment(true, 1, 2, get);
   check(c.enabled() && c.rank == 1 && c.interval_ms == 1000 && c.max_bytes == 16777216,
         "enabled defaults differ");
-  rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(false, 0, get)); });
+  rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(false, 0, 2, get)); });
   for (const char* value : {"", "999", "60001", "-1", "1000x", "184467440737095516160"}) {
     env["MIRAGE_V41_RESIDENT_METRICS_INTERVAL_MS"] = value;
-    rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 0, get)); });
+    rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 0, 2, get)); });
   }
   env["MIRAGE_V41_RESIDENT_METRICS_INTERVAL_MS"] = "60000";
   for (const char* value : {"0", "257", "-1", "2x"}) {
     env["MIRAGE_V41_RESIDENT_METRICS_MAX_MB"] = value;
-    rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 0, get)); });
+    rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 0, 2, get)); });
   }
   env["MIRAGE_V41_RESIDENT_METRICS_MAX_MB"] = "256";
-  c = rm::ResidentMetricsConfig::from_environment(true, 0, get);
+  c = rm::ResidentMetricsConfig::from_environment(true, 0, 2, get);
   check(c.interval_ms == 60000 && c.max_bytes == 268435456, "upper bounds differ");
+  env["MIRAGE_V41_RESIDENT_METRICS_DIR"] = "/tmp";
+  c = rm::ResidentMetricsConfig::from_environment(true, 3, 4, get);
+  check(c.rank == 3 && c.world == 4, "TP4 follower configuration differs");
+  rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 4, 4, get)); });
+  rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 2, 2, get)); });
+  rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 0, 3, get)); });
   env["MIRAGE_V41_RESIDENT_METRICS_DIR"] = "";
-  rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 0, get)); });
+  rejects([&] { static_cast<void>(rm::ResidentMetricsConfig::from_environment(true, 0, 2, get)); });
 }
 // A disabled sampler must never touch its clock/provider/writer or the model's return/error.
 void disabled() {
@@ -156,6 +162,10 @@ void files() {
   invalid = c; invalid.max_bytes = 0;
   rejects([&] { rm::ResidentMetrics m(invalid, [&] { return f.snapshot(); }, f.seams()); });
   invalid = c; invalid.rank = 2;
+  rejects([&] { rm::ResidentMetrics m(invalid, [&] { return f.snapshot(); }, f.seams()); });
+  invalid = c; invalid.world = 4; invalid.rank = 4;
+  rejects([&] { rm::ResidentMetrics m(invalid, [&] { return f.snapshot(); }, f.seams()); });
+  invalid = c; invalid.world = 3; invalid.rank = 0;
   rejects([&] { rm::ResidentMetrics m(invalid, [&] { return f.snapshot(); }, f.seams()); });
   {
     std::ofstream existing(f.file()); existing << "owned\n";
@@ -293,6 +303,21 @@ void two_ranks() {
         r1.back()["engram"]["available"] == false && r1.back()["engram"]["counters"].is_null(),
         "rank file or snapshot lost");
 }
+// A TP4 group: every rank 0..3 owns its own file; followers report no Engram rows.
+void four_ranks() {
+  Fixture f;
+  std::vector<std::unique_ptr<rm::ResidentMetrics>> metrics;
+  for (std::uint32_t rank = 0; rank < 4; ++rank) {
+    auto config = f.config(); config.rank = rank; config.world = 4;
+    metrics.push_back(std::make_unique<rm::ResidentMetrics>(config, [&] { return f.snapshot(); }, f.seams()));
+  }
+  for (auto& m : metrics) m->close();
+  for (std::uint32_t rank = 0; rank < 4; ++rank) {
+    const auto rows = lines(f.temp.path / ("rank-" + std::to_string(rank) + ".metrics.jsonl"));
+    check(rows.size() == 2 && rows.back()["rank"] == rank && rows.back()["clean_close"] == true,
+          "TP4 rank metrics file differs");
+  }
+}
 // Clock/notice exceptions are diagnostic failures; the model still executes exactly once.
 void clock_failure() {
   Fixture f;
@@ -351,7 +376,7 @@ int main() {
       {"joint_metrics",joint_metrics}, {"configuration", configuration}, {"disabled", disabled}, {"cumulative_intervals", cumulative_intervals},
       {"files", files}, {"capped", capped}, {"provider_failure", provider_failure},
       {"write_failure", write_failure}, {"errors_and_lifetime", errors_and_lifetime}, {"clock_edges", clock_edges},
-      {"two_ranks", two_ranks}, {"clock_failure", clock_failure},
+      {"two_ranks", two_ranks}, {"four_ranks", four_ranks}, {"clock_failure", clock_failure},
       {"initial_failure_and_descriptor", initial_failure_and_descriptor}}) {
     try { test(); std::cout << "PASS " << name << '\n'; }
     catch (const std::exception& error) { ++failures; std::cerr << "FAIL " << name << ": " << error.what() << '\n'; }

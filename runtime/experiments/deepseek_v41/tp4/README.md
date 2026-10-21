@@ -1,0 +1,99 @@
+# TP4 group launch (four Sparks, one tensor-parallel group)
+
+One `mirage_deepseek_v41_serve` per host at `MIRAGE_V41_TP_WORLD=4`
+(docs/plans/deepseek-v41-tp4-dspark.md): rank 0 on spark-2a59 serves the
+existing frontend over stdio, ranks 1-3 follow rank 0's commands over the
+session star. Nothing here is started automatically; the main session runs the
+commands below after the user approves the deployment.
+
+| Rank | Host | Session-star link (rank 0 side, follower side) |
+| --- | --- | --- |
+| 0 | spark-2a59 | leader: connects to every follower |
+| 1 | spark-33bb | 10.10.12.11 -> 10.10.12.21 (direct cable) |
+| 2 | spark-bc70 | 10.10.12.11 -> 10.10.23.31 (no cable: forwarded by spark-33bb) |
+| 3 | spark-c4e4 | 10.10.14.11 -> 10.10.14.41 (direct cable) |
+
+Port 19610 carries the bootstrap of the NCCL identities, 19611 the session
+link; followers listen. NCCL itself bootstraps over `wlP9s9` and moves data on
+the ring with the patched 2.30.7 (`tp4-ring.env`).
+
+## Files
+
+- `tp4.sh CONF COMMAND` - preflight, prepare, create, cutover, start, status, stop, rollback, remove
+  (`DRY_RUN=1` prints every state-changing host command; `tp4_dry_run_test.sh` checks it host-free).
+- `tp4.conf.example` - the operator configuration (copy and fill the `FILL` paths).
+- `tp4-ring.env` - NCCL ring environment, copied into the release by `prepare`.
+- `tp4_target.py` - writes the `mirage.v41.tp-group-target` from the four rank stages and the serve binary.
+
+## What the serve checks at world 4 (before NCCL, at activation, at readiness)
+
+- The target (`serve/tp_group_target.hpp`): official 1017 checkpoint, MXFP4
+  colsplit4 Experts (`deepseek_v41.fp4_routed_expert.colsplit4.v1`,
+  `mirage.mxfp4.sm121.colsplit4.v1`, 5,050,368 B slots), one package,
+  activation and profile digest per rank, `release_build_id` = SHA-256 of the
+  running serve executable.
+- The rank stage: TP4 graph `...-tp4-rank{r}` with the tp4 rank-local kernels,
+  40 colsplit4 domains, the rank's 15,360-block Expert index, Engram row
+  stores on rank 0 only, four resident 1M banks, and the rank's Rule H
+  recomputed in C++ (every block resident, 8 GiB OS floor + 8 GiB reserve).
+- NCCL: exactly one `libnccl.so.2.30.7` mapped, version 23007, and the ring
+  settings of `tp4-ring.env`.
+- Rule H: CUDA context + NCCL connections + R4 staging (4 x 8 MiB) measured
+  against the budget's `cuda_context_collectives` term; all 15,360 blocks
+  prewarmed with the ready/read-failure counters checked; MemAvailable >= 16
+  GiB on every rank after activation, and on rank 0 plus every follower
+  (combined health) after the warm-up.
+
+## Host prerequisites (operator, root; not done by tp4.sh)
+
+1. Patched NCCL on every host: `/home/null/tp4-ring/bin/lib/libnccl.so.2.30.7`
+   (sha256 `4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e`,
+   `libnccl.so.2` -> it). Present on all four hosts as of 2026-10-21.
+2. `/dev/infiniband/uverbs0..3` and `rdma_cm` on every host (present); the
+   containers get all five (today's get uverbs0/1 only).
+3. Rank 2 reachability through spark-33bb (non-persistent; repeat after a reboot):
+
+   ```sh
+   # spark-2a59 (rank 0)
+   ip route add 10.10.23.0/24 via 10.10.12.21 dev enp1s0f0np0
+   # spark-bc70 (rank 2)
+   ip route add 10.10.12.0/24 via 10.10.23.21 dev enp1s0f1np1
+   # spark-33bb (forwarder): Docker sets ip_forward=1 and FORWARD policy DROP
+   sysctl -w net.ipv4.ip_forward=1
+   iptables -I FORWARD 1 -i enp1s0f0np0 -o enp1s0f1np1 -s 10.10.12.0/24 -d 10.10.23.0/24 -j ACCEPT
+   iptables -I FORWARD 1 -i enp1s0f1np1 -o enp1s0f0np0 -s 10.10.23.0/24 -d 10.10.12.0/24 -j ACCEPT
+   ```
+
+   Without sudo, a privileged host-network container can install the same
+   rules (`docker run --rm --privileged --network host --user 0:0 --entrypoint /bin/sh IMAGE -c '...'`).
+   `tp4.sh preflight` pings both directions and prints `ip route get`.
+4. Rank stages built by M2's `tp4-*` phases from the hash-verified official
+   checkpoint on each rank's host, rank 0's Engram table shards on spark-2a59,
+   and the tokenizer (`c90dfa01...`) of the official checkpoint on spark-2a59.
+
+## Commands
+
+```sh
+T=runtime/experiments/deepseek_v41/tp4
+CONF=/path/to/tp4.conf              # filled copy of tp4.conf.example
+# Release on every host at RELEASE_DIR: serve, target.json, peer.key (600), seccomp.json
+# (+ mirage-model-server on spark-2a59). The target, from the four stages:
+python3 $T/tp4_target.py --stage S0 --stage S1 --stage S2 --stage S3 --serve RELEASE_DIR/serve --output RELEASE_DIR/target.json
+$T/tp4.sh $CONF preflight            # read-only; prints each rank's Rule H and live MemAvailable
+DRY_RUN=1 $T/tp4.sh $CONF prepare    # review, then without DRY_RUN
+DRY_RUN=1 $T/tp4.sh $CONF create     # review the four docker create lines, then without DRY_RUN
+$T/tp4.sh $CONF cutover              # stops today's unit and containers (kept)
+$T/tp4.sh $CONF start                # dropcache x4, start r3, r2, r1, then the frontend unit (rank 0)
+$T/tp4.sh $CONF status               # unit, containers, mapped libnccl, MemAvailable, /healthz
+$T/tp4.sh $CONF stop                 # TP4 only
+$T/tp4.sh $CONF rollback             # stop TP4; start today's r3, r2, r1 and its frontend unit
+$T/tp4.sh $CONF remove               # docker rm of this generation's stopped containers (a deletion)
+```
+
+Expected downtime: from `cutover` to TP4 readiness (four full Expert prewarms
+in parallel, ~78 GB per rank, plus activation); a rollback restores today's
+service in its usual start time.
+
+Known gap: the frontend has no TP-group provenance variant yet, so the TP4
+frontend runs without `MIRAGE_TARGET_MANIFEST`; the target is admitted
+natively on every rank (and the serve logs its digest at readiness).

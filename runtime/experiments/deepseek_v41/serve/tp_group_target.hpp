@@ -1,0 +1,79 @@
+// One tensor-parallel group of the official 1017 checkpoint at world 4
+// (docs/plans/deepseek-v41-tp4-dspark.md): the closed target every rank of
+// the group admits before NCCL and again at plugin registration, and the
+// independent C++ Rule H ledger of each rank's package.
+//
+// The world-2 pair keeps target_manifest.hpp (schemas 1/2/3) unchanged; the
+// TP2xPP2 pipeline keeps pipeline_target.hpp.
+//
+// Target document (kind "mirage.v41.tp-group-target", schema 1, exactly these
+// 20 fields): schema_version, kind, tp_world (4), architecture_profile,
+// model_id, source_revision, source_layout_sha256, served_model,
+// build_plan_sha256 (the frozen TP4 Build plan), kernel_id, layout_id,
+// layout_sha256, quantization_id, target_sm, code_arch, block_bytes,
+// package_sha256[tp_world] (model/model.index.json bytes),
+// activation_sha256[tp_world] (activation.json bytes),
+// profile_sha256[tp_world] (tp4-profile.json self digest), release_build_id.
+#pragma once
+
+#include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace mirage::experiments::deepseek_v41::serve {
+
+struct TpGroupTarget final {
+  std::uint32_t tp_world{};
+  std::string architecture_profile, model_id, source_revision, source_layout_sha256, served_model;
+  std::string build_plan_sha256, kernel_id, layout_id, layout_sha256, quantization_id;
+  std::string target_sm, code_arch, release_build_id;
+  std::uint64_t block_bytes{};
+  std::vector<std::string> package_sha256, activation_sha256, profile_sha256;
+  std::string sha256;  // canonical (sorted, compact) digest of the document
+};
+
+inline constexpr char tp_group_target_kind[] = "mirage.v41.tp-group-target";
+
+// True when the JSON document at `path` declares the TP group target kind
+// (the caller then reads it with read_tp_group_target; anything else stays
+// with read_target_manifest).
+[[nodiscard]] bool is_tp_group_target(const std::filesystem::path& path);
+[[nodiscard]] TpGroupTarget read_tp_group_target(const std::filesystem::path& path);
+
+// Every session link of the group derives from this base identity
+// (tp2_serving::star_links): SHA-256("mirage.v41.tp-group-connection.v1\0" ||
+// nonce || target digest).
+[[nodiscard]] std::array<std::byte, 32> tp_group_connection(const std::array<std::byte, 32>& nonce,
+                                                            const TpGroupTarget& target);
+
+// One rank's Rule H (rule_h.derive_rule_h, recomputed here and required to
+// equal the profile's): every one of the 15,360 colsplit4 blocks is resident.
+struct TpGroupRankBudget final {
+  std::uint32_t rank{};
+  std::uint64_t mem_total_bytes{}, os_floor_bytes{}, external_baseline_bytes{}, available_bytes{};
+  std::uint64_t fixed_steady_state_bytes{}, outside_loader_bytes{}, expert_slots{}, stream_slots{};
+  std::uint64_t slot_bytes{}, expert_arena_bytes{}, headroom_bytes{}, cuda_uma_ceiling_bytes{};
+  std::uint64_t collectives_bytes{};         // the declared cuda_context_collectives term
+  std::uint64_t mem_available_floor_bytes{}; // 16 GiB: OS floor + additional host reserve
+};
+
+// Admits rank `rank`'s stage (activation.json's directory) against the
+// target, the host's MemTotal (at least the profile's) and the rank's
+// independent Rule H, then calls `create_plugins` with every consumed
+// document's descriptor retained (a replaced or rewritten file rejects).
+// Pass an empty callback for the pre-collective check.
+TpGroupRankBudget admit_tp_group_rank(const std::filesystem::path& activation, const TpGroupTarget& target,
+                                      std::uint32_t rank, std::uint64_t host_mem_total_bytes,
+                                      const std::function<void(mirage::backends::deepseek_v41_ffn::V41AttentionProfile)>&
+                                          create_plugins = {});
+
+// /proc/meminfo MemTotal in bytes.
+[[nodiscard]] std::uint64_t host_mem_total_bytes();
+
+}  // namespace mirage::experiments::deepseek_v41::serve

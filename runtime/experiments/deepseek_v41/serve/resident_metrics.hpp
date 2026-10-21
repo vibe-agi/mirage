@@ -30,13 +30,16 @@ struct ResidentMetricsConfig final {
   std::uint64_t interval_ms = 1000;
   std::uint64_t max_bytes = 16 * 1024 * 1024;
   std::uint32_t rank = 0;
+  std::uint32_t world = 2;  // the tensor-parallel world: 2 (pair) or 4 (TP4 group)
 
   [[nodiscard]] bool enabled() const noexcept { return !directory.empty(); }
+  [[nodiscard]] bool valid_rank() const noexcept { return (world == 2 || world == 4) && rank < world; }
   static ResidentMetricsConfig from_environment(
-      bool resident_serving, std::uint32_t rank,
+      bool resident_serving, std::uint32_t rank, std::uint32_t world,
       const std::function<const char*(const char*)>& get = std::getenv) {
     ResidentMetricsConfig result;
     result.rank = rank;
+    result.world = world;
     const char* dir = get("MIRAGE_V41_RESIDENT_METRICS_DIR");
     if (!dir) return result;
     if (!*dir || !resident_serving)
@@ -56,6 +59,7 @@ struct ResidentMetricsConfig final {
     };
     result.interval_ms = number("MIRAGE_V41_RESIDENT_METRICS_INTERVAL_MS", 1000, 1000, 60000);
     result.max_bytes = number("MIRAGE_V41_RESIDENT_METRICS_MAX_MB", 16, 1, 256) * 1024 * 1024;
+    if (!result.valid_rank()) throw std::runtime_error("resident metrics rank is outside the TP world");
     return result;
   }
 };
@@ -91,11 +95,11 @@ class ResidentMetrics final {
   ResidentMetrics(ResidentMetricsConfig config, Provider provider, ResidentMetricsSeams seams = {})
       : config_(std::move(config)), provider_(std::move(provider)), seams_(std::move(seams)) {
     if (!config_.enabled()) return;
-    // Rank bound matches admitted TP world (2) until multi-Spark R1/R2.
+    // One file per rank of the admitted TP world (2 or 4).
     if (config_.interval_ms < 1000 || config_.interval_ms > 60000 ||
         config_.max_bytes < 1024 * 1024 || config_.max_bytes > 256 * 1024 * 1024 ||
-        config_.rank >= 2)
-      throw std::runtime_error("invalid resident metrics configuration (tp2 rank)");
+        !config_.valid_rank())
+      throw std::runtime_error("invalid resident metrics configuration (rank outside the TP world)");
     const std::string name = "rank-" + std::to_string(config_.rank) + ".metrics.jsonl";
     const int directory = ::open(config_.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) throw std::runtime_error("cannot open resident metrics directory");

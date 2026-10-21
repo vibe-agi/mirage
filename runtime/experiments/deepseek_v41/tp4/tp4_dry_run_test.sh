@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Host-free check of tp4.sh: a fake ssh answers the read-only queries; every
+# state-changing command must only be printed (DRY_RUN=1). Asserts the
+# session-star arguments, the four uverbs devices, the NCCL mount and env
+# file, start order 3, 2, 1 then the frontend, and that stop/rollback never
+# name today's containers in anything but stop/start.
+set -euo pipefail
+[ "${TP4_TEST_TRACE:-0}" = 1 ] && set -x
+HERE=$(cd "$(dirname "$0")" && pwd)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/ssh" <<'SH'
+#!/usr/bin/env bash
+while [ "${1:-}" = -o ]; do shift 2; done
+host=${1#null@}; shift
+command="$*"
+echo "$host $command" >> "$FAKE_SSH_LOG"
+case "$command" in
+  *operator-nonce*) echo 1111111111111111111111111111111111111111111111111111111111111111 ;;
+  *"/deployment"*) echo 2222222222222222222222222222222222222222222222222222222222222222 ;;
+  *mounts.json*) echo "type=bind,src=/packs/$host/experts.pack,dst=/stages/$host/model/experts/rank/experts.pack,readonly" ;;
+  *sha256sum*) echo "3333333333333333333333333333333333333333333333333333333333333333  target.json" ;;
+  "docker ps"*) ;;
+  *is-active*) exit 3 ;;
+  *"docker inspect"*) echo false ;;
+  *) echo "unexpected query: $command" >&2; exit 9 ;;
+esac
+SH
+chmod +x "$WORK/bin/ssh"
+sed -e 's|FILL/rank\([0-3]\)|/stages/rank\1|g' -e 's|FILL|/fill|g' "$HERE/tp4.conf.example" > "$WORK/tp4.conf"
+export FAKE_SSH_LOG="$WORK/ssh.log" PATH="$WORK/bin:$PATH" DRY_RUN=1
+fail() { echo "FAIL $*" >&2; exit 1; }
+
+"$HERE/tp4.sh" "$WORK/tp4.conf" create > "$WORK/create.out"
+grep -q -- '--name=mirage-tp4-20261022-v1-r0' "$WORK/create.out" || fail "rank 0 container"
+r0=$(grep -- '-r0 ' "$WORK/create.out" | head -1)
+for want in '--interactive' '--cluster 10.10.12.11,10.10.12.11,10.10.14.11 10.10.12.21,10.10.23.31,10.10.14.41 19610,19610,19610' \
+            '--device=/dev/infiniband/uverbs3' '--device=/dev/infiniband/rdma_cm' 'dst=/opt/tp4-nccl/lib,readonly' \
+            '--env-file=/home/null/mirage-tp4/tp4-20261022-v1/tp4-ring.env' 'MIRAGE_V41_TP_WORLD=4' 'MIRAGE_V41_TP_RANK=0' \
+            '--security-opt=no-new-privileges' 'memlock=-1:-1' '/stages/rank0/activation.json --serve-session' \
+            '2222222222222222222222222222222222222222222222222222222222222222 1111111111111111111111111111111111111111111111111111111111111111'; do
+  grep -q -F -- "$want" <<<"$r0" || fail "rank 0 argv lacks: $want in: $r0"
+done
+r2=$(grep -- '-r2 ' "$WORK/create.out" | head -1)
+grep -q -F -- '--cluster 10.10.23.31 10.10.12.11 19610' <<<"$r2" || fail "rank 2 link"
+grep -q -F -- '--interactive' <<<"$r2" && fail "follower with stdin"
+[ "$(grep -c 'docker create' "$WORK/create.out")" = 4 ] || fail "four creates"
+
+"$HERE/tp4.sh" "$WORK/tp4.conf" start > "$WORK/start.out"
+order=$(grep -o -E 'docker start mirage-tp4-20261022-v1-r[0-3]|systemd-run' "$WORK/start.out" | tr '\n' ' ')
+[ "$order" = "docker start mirage-tp4-20261022-v1-r3 docker start mirage-tp4-20261022-v1-r2 docker start mirage-tp4-20261022-v1-r1 systemd-run " ] ||
+  fail "start order: $order"
+[ "$(grep -c 'drop_caches' "$WORK/start.out")" = 4 ] || fail "dropcache on four hosts"
+
+"$HERE/tp4.sh" "$WORK/tp4.conf" rollback > "$WORK/rollback.out"
+grep -E 'adaptive32k' "$WORK/rollback.out" | grep -v -E 'docker start mirage-adaptive32k-r[123]|systemd-run|reset-failed' &&
+  fail "rollback touches today's service beyond start"
+order=$(grep -o -E 'docker start mirage-adaptive32k-r[0-3]' "$WORK/rollback.out" | tr '\n' ' ')
+[ "$order" = "docker start mirage-adaptive32k-r3 docker start mirage-adaptive32k-r2 docker start mirage-adaptive32k-r1 " ] ||
+  fail "rollback order: $order"
+"$HERE/tp4.sh" "$WORK/tp4.conf" stop > "$WORK/stop.out"
+grep -q adaptive32k "$WORK/stop.out" && fail "stop names today's service"
+grep -q -E 'docker (rm|create|stop)' "$WORK/ssh.log" && fail "a state change ran under DRY_RUN"
+echo "tp4.sh dry run PASS"

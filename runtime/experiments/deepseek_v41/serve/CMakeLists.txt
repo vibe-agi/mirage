@@ -110,7 +110,7 @@ target_compile_options(mirage_deepseek_v41_joint_gate_compare_test PRIVATE -Wall
 add_test(NAME mirage_deepseek_v41_joint_gate_compare_test COMMAND mirage_deepseek_v41_joint_gate_compare_test)
 
 # Shared production target reader; host-only schema tests and CPU child fixtures.
-add_library(mirage_deepseek_v41_target_manifest STATIC target_manifest.cpp pipeline_target.cpp)
+add_library(mirage_deepseek_v41_target_manifest STATIC target_manifest.cpp pipeline_target.cpp tp_group_target.cpp)
 target_compile_features(mirage_deepseek_v41_target_manifest PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_target_manifest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../backends/deepseek_v41_ffn/include
@@ -127,6 +127,13 @@ target_compile_definitions(mirage_deepseek_v41_target_manifest_test PRIVATE
 target_include_directories(mirage_deepseek_v41_target_manifest_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
 add_test(NAME mirage_deepseek_v41_target_manifest_test COMMAND mirage_deepseek_v41_target_manifest_test)
 set_tests_properties(mirage_deepseek_v41_target_manifest_test PROPERTIES TIMEOUT 180)
+# TP4 group target and per-rank admission (tp_group_target.hpp).
+add_executable(mirage_deepseek_v41_tp_group_target_test tests/tp_group_target_test.cpp)
+target_link_libraries(mirage_deepseek_v41_tp_group_target_test PRIVATE mirage_deepseek_v41_target_manifest mirage_sha256)
+target_compile_options(mirage_deepseek_v41_tp_group_target_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(mirage_deepseek_v41_tp_group_target_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
+add_test(NAME mirage_deepseek_v41_tp_group_target_test COMMAND mirage_deepseek_v41_tp_group_target_test)
+set_tests_properties(mirage_deepseek_v41_tp_group_target_test PROPERTIES TIMEOUT 300)
 # Opt in only this integrated test child; standalone generic arithmetic mode
 # has no V4.1 reader/header dependency.
 target_compile_definitions(mirage_cursor_backend_harness PRIVATE MIRAGE_CURSOR_TARGET_FIXTURE=1)
