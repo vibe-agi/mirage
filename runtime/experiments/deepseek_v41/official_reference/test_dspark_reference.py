@@ -283,3 +283,31 @@ def test_confidence_cap():
     assert dr.confidence_k(conf) == 3          # 0.5, 0.25, 0.125, 0.0625
     assert dr.confidence_k(torch.tensor([logit(0.05)] * 5)) == 0  # one-row decode
     assert dr.confidence_k(conf, k_max=2) == 2
+
+
+def test_cli_record_and_compare_roundtrip(tiny, tmp_path):
+    """The GPU command's code path on CPU (CPU-override): checkpoint -> trace -> drafts."""
+    from safetensors.torch import save_file
+    from test_reference import checkpoint_tensor
+
+    official, _, modules, hidden, tokens = tiny
+    root = Path(official.__file__).resolve().parents[1]
+    generator = torch.Generator().manual_seed(7)
+    tensors = {}
+    for name, param in modules.own_parameters():
+        tensors.update(checkpoint_tensor(name, param, generator))
+    save_file({k: v.contiguous() for k, v in tensors.items()}, str(tmp_path / "m.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "m.safetensors" for k in tensors}}))
+    torch.save({"tokens": torch.tensor(tokens[:31]), "main_hidden": hidden[:30], "prefill": 20},
+               tmp_path / "trace.pt")
+    common = ["--official", str(root), "--checkpoint", str(tmp_path), "--trace",
+              str(tmp_path / "trace.pt"), "--device", "cpu",
+              "--kernel-override", str(root.parent / "kernel_stub.py")]
+    assert dr.main(["record", *common, "--output", str(tmp_path / "a.pt")]) == 0
+    out = torch.load(tmp_path / "a.pt")  # weights_only: plain tensors and JSON values
+    assert out["drafts"].shape == (11, 5) and out["anchors"].tolist() == list(range(19, 30))
+    assert out["provenance"]["label"] == "CPU-override"
+    assert out["provenance"]["source_verified"] is False
+    assert out["provenance"]["tensors_loaded"] == len(tensors)
+    assert dr.main(["compare", str(tmp_path / "a.pt"), str(tmp_path / "a.pt")]) == 0

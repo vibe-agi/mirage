@@ -397,12 +397,12 @@ def _cli_record(ns) -> int:
     steps = record(reference, main_hidden, tokens, prefill, ns.limit)
     result = pack(steps, full_logits=ns.full_logits)
     result["summary"] = summarize(steps, tokens)
-    result["provenance"] = {
+    result["provenance"] = json.loads(json.dumps({
         **provenance,
         "label": "CPU-override" if ns.kernel_override else "official-kernels",
         "device": ns.device, "tensors_loaded": loaded, "bytes_read": checkpoint.bytes_read,
         "trace": str(ns.trace), "prefill": prefill, "environment": environment(torch),
-    }
+    }, default=str))  # plain JSON values: the file loads with torch.load(weights_only=True)
     torch.save(result, ns.output)
     print(json.dumps(result["summary"], indent=2))
     return 0
