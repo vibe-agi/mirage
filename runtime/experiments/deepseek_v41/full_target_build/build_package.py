@@ -584,50 +584,126 @@ TP4_LITERAL_VIEWS = ("resident.engram.token_map", "resident.engram.primes",
                      "resident.rope.compressed")
 
 
-def inherit_literal_views(plan: dict, resident_dir: Path) -> tuple[dict[str, bytes], dict]:
-    """Literal view bytes of an accepted resident package (index.json + pack).
-
-    Every literal view of ``plan`` must exist there with the same dtype, shape
-    and length; its bytes must hash to the recorded view SHA-256.
-    """
-    index_raw = read(resident_dir / "index.json")
-    index = json.loads(index_raw)
-    views = {item["view_id"]: item for item in index.get("views", [])}
-    wanted = {item["view_id"]: item for item in plan["resident_operands"]
-              if item["view_id"] in TP4_LITERAL_VIEWS}
-    require(set(wanted) == set(TP4_LITERAL_VIEWS), "TP4 Plan literal views differ")
-    pack = resident_dir / index.get("pack_relative_path", "resident.pack")
-    literals, pins = {}, {}
-    with open(pack, "rb") as stream:
-        for view_id, operand in wanted.items():
-            source = views.get(view_id)
-            require(source is not None and source.get("dtype") == operand["dtype"] and
-                    list(source.get("shape", [])) == operand["shape"] and
-                    source.get("length") == operand["bytes"],
-                    "inherited literal view differs from the TP4 Plan: " + view_id)
-            stream.seek(int(source["offset"]))
-            payload = stream.read(operand["bytes"])
-            require(len(payload) == operand["bytes"] and digest(payload) == source["sha256"],
-                    "inherited literal bytes differ from their index: " + view_id)
-            literals[view_id] = payload
-            pins[view_id] = source["sha256"]
-    return literals, {"resident_index_sha256": digest(index_raw), "views": pins}
+# The five literal views, generated from their documented official sources:
+#   Engram hash tables: the checkpoint's own inference/engram.py (EngramLayout,
+#     NgramHashState with the checkpoint tokenizer) over inference/config.json;
+#   compressed RoPE: compile_deepseek_v41_rope_literal (the YaRN table of the
+#     official precompute_freqs_cis) over the checkpoint config, 1,048,576 rows.
+# Pins: tests/fixtures/deepseek_v41_engram_hash/receipt.json (same engram.py
+# 11f35ecb... and tokenizer c90dfa01... as 1017) and the accepted CUDA RoPE
+# literal 05106ae8...; a generated file that differs fails closed.
+TP4_LITERAL_KIND = "deepseek-v41-tp4-literals"
+TP4_ENGRAM_SOURCE_SHA256 = "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"
+TP4_TOKENIZER_SHA256 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+TP4_LITERAL_FILES = {  # view id: (file, bytes, sha256)
+    "resident.engram.token_map": ("token_map.i32", 517_120, None),
+    "resident.engram.primes": ("primes.i64", 384, None),
+    "resident.engram.offsets": ("offsets.i64", 384, None),
+    "resident.engram.multipliers": ("multipliers.i64", 64, None),
+    "resident.rope.compressed": ("rope_compressed_p1048576.f32", 268_435_456,
+                                 "05106ae8c428f59e11ea3e53aeda4e5fa8e31b554d2b30c652e0f03e074cd1e8"),
+}
+_ENGRAM_FIXTURE = REPO / "tests/fixtures/deepseek_v41_engram_hash/receipt.json"
 
 
-def verify_source_shards(source: Path, rows: list[dict]) -> int:
-    """Rehash the resident source shards against the official manifest pins."""
-    total = 0
-    for row in rows:
-        require(isinstance(row.get("sha256"), str), "build plan has no manifest pin: " + row["path"])
-        path = source / row["path"]
-        require(path.stat().st_size == row["bytes"], "source shard size differs: " + row["path"])
-        result = hashlib.sha256()
-        with open(path, "rb") as stream:
-            for chunk in iter(lambda: stream.read(16 * 1024**2), b""):
-                result.update(chunk)
-        require(result.hexdigest() == row["sha256"], "source shard differs from manifest: " + row["path"])
-        total += row["bytes"]
-    return total
+def tp4_literal_pins() -> dict[str, tuple[str, int, str]]:
+    """{view id: (file, bytes, sha256)}; Engram pins from the repository receipt."""
+    receipt = json.loads(_ENGRAM_FIXTURE.read_bytes())
+    require(digest(_ENGRAM_FIXTURE.read_bytes()) == HASH_RECEIPT_SHA and
+            receipt.get("engram_source_sha256") == TP4_ENGRAM_SOURCE_SHA256 and
+            receipt.get("tokenizer_json_sha256") == TP4_TOKENIZER_SHA256,
+            "Engram literal pin receipt differs")
+    artifacts = {row["artifact"]: row for row in receipt["artifacts"].values()}
+    pins = {}
+    for view_id, (name, size, sha) in TP4_LITERAL_FILES.items():
+        if sha is None:
+            require(name in artifacts and artifacts[name]["bytes"] == size,
+                    "Engram literal pin differs: " + name)
+            sha = artifacts[name]["sha256"]
+        pins[view_id] = (name, size, sha)
+    return pins
+
+
+def official_engram_tables(engram_module, cfg: dict, token_map=None) -> dict[str, bytes]:
+    """primes/offsets/multipliers (and token_map when given) via official engram.py."""
+    import numpy as np
+    from types import SimpleNamespace
+    args = SimpleNamespace(**{key: cfg[key] for key in (
+        "engram_layer_ids", "engram_vocab_size", "engram_num_embeddings", "engram_max_ngram_size",
+        "engram_pad_id", "engram_compressed_vocab_size", "engram_n_heads", "engram_head_dim")},
+        max_batch_size=1, max_seq_len=1)
+    layout = engram_module.EngramLayout.from_args(args)
+    flat = [[p for per_ngram in layer for p in per_ngram] for layer in layout.primes]
+    offsets = np.array([np.cumsum([0, *sizes[:-1]]) for sizes in flat], dtype=np.int64)
+    multipliers = engram_module.compute_hash_multipliers(
+        layout.layer_ids, layout.max_ngram_size, args.engram_compressed_vocab_size)
+    tables = {"resident.engram.primes": np.array(layout.primes, dtype=np.int64).tobytes(),
+              "resident.engram.offsets": offsets.tobytes(),
+              "resident.engram.multipliers": multipliers.numpy().astype(np.int64).tobytes()}
+    if token_map is not None:
+        tables["resident.engram.token_map"] = np.array(token_map, dtype=np.int32).tobytes()
+    return tables
+
+
+def generate_tp4_literals(source: Path, output: Path, *, rope_device: str = "cuda") -> dict:
+    """Write the five literal files + receipt from the official checkpoint sources."""
+    import importlib.util
+    from runtime.experiments.deepseek_v41.full_target_build.plan_build import load_tp4_source
+    source = Path(source).resolve()
+    engram_path, tokenizer_path = source / "inference/engram.py", source / "tokenizer.json"
+    require(digest(read(engram_path)) == TP4_ENGRAM_SOURCE_SHA256, "official engram.py differs")
+    require(digest(read(tokenizer_path)) == TP4_TOKENIZER_SHA256, "official tokenizer differs")
+    cfg = json.loads(read(source / "inference/config.json"))
+    spec = importlib.util.spec_from_file_location("official_engram_1017", engram_path)
+    engram_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(engram_module)
+    from transformers import AutoTokenizer  # as the official reference loads it
+    tokenizer = AutoTokenizer.from_pretrained(source, local_files_only=True)
+    token_map, vocab_size = engram_module.build_compressed_token_map(tokenizer)
+    require(vocab_size == cfg["engram_compressed_vocab_size"], "compressed Engram vocab differs")
+    tables = official_engram_tables(engram_module, cfg, token_map)
+    _inspection, contract = load_tp4_source(source)
+    tables["resident.rope.compressed"] = compile_deepseek_v41_rope_literal(
+        contract, ROPE_POSITIONS, device=rope_device)
+    pins = tp4_literal_pins()
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    files = {}
+    for view_id, (name, size, sha) in pins.items():
+        payload = tables[view_id]
+        require(len(payload) == size and digest(payload) == sha,
+                f"generated literal differs from its pin: {view_id}")
+        _write_new(output / name, payload)
+        files[view_id] = {"file": name, "bytes": size, "sha256": sha}
+    receipt = {"schema_version": 1, "kind": TP4_LITERAL_KIND, "source": str(source),
+               "engram_source_sha256": TP4_ENGRAM_SOURCE_SHA256,
+               "tokenizer_json_sha256": TP4_TOKENIZER_SHA256,
+               "inference_config_sha256": digest(read(source / "inference/config.json")),
+               "rope_device": rope_device, "rope_positions": ROPE_POSITIONS, "files": files}
+    put(output / "literals.json", receipt)
+    return receipt
+
+
+def load_tp4_literals(directory: Path, plan: dict) -> tuple[dict[str, bytes], dict]:
+    """Literal view bytes of a tp4-literals directory, checked against pins and the Plan."""
+    directory = Path(directory)
+    raw = read(directory / "literals.json")
+    receipt = json.loads(raw)
+    require(receipt.get("kind") == TP4_LITERAL_KIND, "TP4 literal receipt kind differs")
+    pins = tp4_literal_pins()
+    operands = {item["view_id"]: item for item in plan["resident_operands"]
+                if item["view_id"] in TP4_LITERAL_VIEWS}
+    require(set(operands) == set(TP4_LITERAL_VIEWS) == set(receipt.get("files", {})),
+            "TP4 Plan literal views differ")
+    literals = {}
+    for view_id, (name, size, sha) in pins.items():
+        require(receipt["files"][view_id] == {"file": name, "bytes": size, "sha256": sha} and
+                operands[view_id]["bytes"] == size, "literal pin differs: " + view_id)
+        payload = read(directory / name, limit=size)
+        require(len(payload) == size and digest(payload) == sha, "literal bytes differ: " + view_id)
+        literals[view_id] = payload
+    return literals, {"literals_receipt_sha256": digest(raw),
+                      "views": {view_id: pin[2] for view_id, pin in pins.items()}}
 
 
 def _tp4_definition(source: Path, build_plan_path: Path, rank: int):
@@ -704,10 +780,16 @@ def run_tp4(args):
             read(package / "plan.json") == encoded(plan), "TP4 prepare admission is missing or differs")
     headers = [(item.name, item.dtype, item.shape) for item in inspection.tensor_records]
     if args.phase == "tp4-resident":
-        require(args.literal_resident is not None, "--literal-resident is required")
-        verified = (verify_source_shards(source, build_plan["sources"]["resident_shards"])
-                    if args.verify_shards else 0)
-        literals, literal_pins = inherit_literal_views(plan, args.literal_resident.resolve())
+        require(args.literals is not None and args.shard_receipt is not None,
+                "--literals and --shard-receipt are required")
+        from mirage.adapters.deepseek_v41_tp4_experts import check_shard_receipt
+        shard_receipt = json.loads(read(args.shard_receipt))
+        resident_shards = [row["path"] for row in build_plan["sources"]["resident_shards"]]
+        check_shard_receipt(source, shard_receipt, resident_shards)
+        require(all(shard_receipt["files"][row["path"]]["sha256"] == row["sha256"]
+                    for row in build_plan["sources"]["resident_shards"]),
+                "shard receipt and Build plan manifest pins differ")
+        literals, literal_pins = load_tp4_literals(args.literals, plan)
         result = compile_resident_package(
             package / "plan.json", inspection, source, package / "resident",
             contract=ResidentBuildContract(
@@ -716,7 +798,8 @@ def run_tp4(args):
                 transform_contract={"source_layout_sha256": inspection.layout_sha256,
                                     "transform": f"official-tp4-rank{rank}-shard-v1",
                                     "build_plan_sha256": digest(raw_build_plan),
-                                    "inherited_literals": literal_pins}),
+                                    "shard_receipt_sha256": digest(read(args.shard_receipt)),
+                                    "literals": literal_pins}),
             recipes=recipes,
             compile_recipe=DeepseekV41ResidentCompiler({item.recipe_id: item for item in recipes},
                                                        literals),
@@ -726,10 +809,10 @@ def run_tp4(args):
         require(len(result["views"]) == frozen["resident_views"] and
                 result["data_bytes"] == frozen["resident_bytes_before_alignment"] and
                 audit == frozen["byte_audit"], "TP4 rank Resident Package closure differs")
+        check_shard_receipt(source, shard_receipt, resident_shards)
         put(stage / "byte-audit.json", audit)
         return {"phase": "tp4-resident", "views": len(result["views"]),
-                "data_bytes": result["data_bytes"], "pack_bytes": result["pack_bytes"],
-                "verified_source_shard_bytes": verified}
+                "data_bytes": result["data_bytes"], "pack_bytes": result["pack_bytes"]}
     if args.phase == "tp4-assemble":
         require(args.expert_index is not None and args.expert_pack is not None and
                 args.mem_total is not None, "--expert-index, --expert-pack and --mem-total are required")
@@ -756,6 +839,12 @@ def run_tp4(args):
                    "bytes": index["pack_bytes"], "sha256": index["pack_sha256"]}]
         artifacts = []
         if rank == 0:
+            require(args.shard_receipt is not None, "--shard-receipt is required for rank 0 Engram tables")
+            from mirage.adapters.deepseek_v41_tp4_experts import check_shard_receipt
+            shard_receipt = json.loads(read(args.shard_receipt))
+            check_shard_receipt(source, shard_receipt, [t["path"] for t in frozen["engram_tables"]])
+            require(all(shard_receipt["files"][t["path"]]["sha256"] == t["sha256"]
+                        for t in frozen["engram_tables"]), "Engram shard pins differ")
             host_dir = args.engram_host_dir or source
             for layer, descriptor in _tp4_engram_descriptors(contract, inspection).items():
                 table = next(t for t in frozen["engram_tables"] if t["layer_id"] == layer)
@@ -826,12 +915,14 @@ def main() -> None:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--phase", required=True,
-                        choices=("rope", "prepare", "resident", "assemble", "bind",
-                                 "tp4-prepare", "tp4-resident", "tp4-assemble", "tp4-bind"))
-    parser.add_argument("--literal-resident", type=Path,
-                        help="TP4: an accepted 1017 resident package dir (literal views)")
-    parser.add_argument("--verify-shards", action="store_true",
-                        help="TP4: rehash the resident source shards against the manifest pins")
+                        choices=("rope", "prepare", "resident", "assemble", "bind", "tp4-prepare",
+                                 "tp4-literals", "tp4-resident", "tp4-assemble", "tp4-bind"))
+    parser.add_argument("--literals", type=Path,
+                        help="TP4: tp4-literals output directory (written by tp4-literals)")
+    parser.add_argument("--rope-device", default="cuda",
+                        help="TP4 tp4-literals: torch device for the RoPE table (pinned result)")
+    parser.add_argument("--shard-receipt", type=Path,
+                        help="TP4: colsplit verify-official-shards receipt (--all-shards)")
     parser.add_argument("--dspark-reserve", type=int, default=0,
                         help="TP4: DSpark drafter reserve in bytes (Rule H term)")
     parser.add_argument("--build-plan", type=Path)
@@ -855,9 +946,14 @@ def main() -> None:
     parser.add_argument("--no-device-copy", action="store_true",
                         help="budget a mapped Resident instead of a device copy")
     args = parser.parse_args()
-    if args.phase != "rope":
+    if args.phase not in ("rope", "tp4-literals"):
         require(args.build_plan is not None and args.rank is not None and
                 args.output is not None, "--build-plan, --rank and --output are required")
+    if args.phase == "tp4-literals":
+        require(args.source is not None and args.literals is not None, "--source and --literals are required")
+        print(json.dumps(generate_tp4_literals(args.source, args.literals, rope_device=args.rope_device),
+                         sort_keys=True))
+        return
     if args.phase.startswith("tp4-"):
         print(json.dumps(run_tp4(args), sort_keys=True))
         return

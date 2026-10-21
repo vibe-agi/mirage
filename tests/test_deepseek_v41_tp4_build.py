@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import json
+import os
+
+from pathlib import Path
 
 import pytest
 
 from test_deepseek_v41_tp4_plan import native  # noqa: F401  (fixture)
 
 from runtime.experiments.deepseek_v41.full_target_build.build_package import (
+    TP4_ENGRAM_SOURCE_SHA256,
     TP4_LITERAL_VIEWS,
     _tp4_engram_descriptors,
-    inherit_literal_views,
-    verify_source_shards,
+    load_tp4_literals,
+    official_engram_tables,
+    tp4_literal_pins,
 )
 from runtime.experiments.deepseek_v41.full_target_build.plan_build import (
     TP4_KIND,
@@ -53,47 +57,57 @@ def test_tp4_build_plan_ranks_pools_and_sources(native):  # noqa: F811
     assert json.dumps(again, sort_keys=True) == json.dumps(plan, sort_keys=True)
 
 
-def _literal_package(directory, plan, *, corrupt=None):
+OFFICIAL = Path("/tmp/claude-1000/-workspace-github-vibe-agi-mirage/"
+                "1ada8361-3b50-4624-a1d5-9695a3368302/scratchpad/official1017")
+
+
+def _literal_dir(directory, *, corrupt=None):
+    """A literals directory whose files match the pins only in size (fake bytes)."""
     directory.mkdir()
-    views, pack, offset = [], bytearray(), 0
-    for operand in plan["resident_operands"]:
-        if operand["view_id"] not in TP4_LITERAL_VIEWS:
-            continue
-        payload = os.urandom(operand["bytes"])
-        views.append({"view_id": operand["view_id"], "dtype": operand["dtype"],
-                      "shape": operand["shape"], "offset": offset, "length": len(payload),
-                      "sha256": hashlib.sha256(payload).hexdigest()})
-        pack += payload + bytes(-len(payload) % 4096)
-        offset = len(pack)
-    if corrupt is not None:
-        pack[corrupt] ^= 1
-    (directory / "resident.pack").write_bytes(bytes(pack))
-    (directory / "index.json").write_text(json.dumps({"pack_relative_path": "resident.pack",
-                                                      "views": views}))
-    return views
+    files = {}
+    for view_id, (name, size, sha) in tp4_literal_pins().items():
+        payload = os.urandom(size)
+        (directory / name).write_bytes(payload)
+        files[view_id] = {"file": name, "bytes": size, "sha256": hashlib.sha256(payload).hexdigest()}
+    (directory / "literals.json").write_text(json.dumps({"kind": "deepseek-v41-tp4-literals", "files": files}))
+    return files
 
 
-def test_literal_views_are_inherited_verbatim(native, tmp_path):  # noqa: F811
+def test_literal_pins_come_from_the_repository_receipt():
+    pins = tp4_literal_pins()
+    assert sorted(pins) == sorted(TP4_LITERAL_VIEWS)
+    assert pins["resident.engram.token_map"][1:] == (517_120, (
+        "c60a86322ec1" + pins["resident.engram.token_map"][2][12:]))
+    assert pins["resident.rope.compressed"][2].startswith("05106ae8")
+    assert all(sha is not None and len(sha) == 64 for _, _, sha in pins.values())
+
+
+def test_literal_loader_rejects_bytes_that_differ_from_the_pins(native, tmp_path):  # noqa: F811
     inspection, contract = native
     plan = compile_tp4_rank_plans(contract, model_id=inspection.model_id,
-                                  revision=inspection.revision)[2]
-    views = _literal_package(tmp_path / "ok", plan)
-    literals, pins = inherit_literal_views(plan, tmp_path / "ok")
-    assert sorted(literals) == sorted(TP4_LITERAL_VIEWS)
-    assert pins["views"] == {v["view_id"]: v["sha256"] for v in views}
-    _literal_package(tmp_path / "bad", plan, corrupt=5)
+                                  revision=inspection.revision)[1]
+    _literal_dir(tmp_path / "fake")
     with pytest.raises(ValueError):
-        inherit_literal_views(plan, tmp_path / "bad")
+        load_tp4_literals(tmp_path / "fake", plan)
 
 
-def test_source_shard_verification_uses_manifest_pins(tmp_path):
-    (tmp_path / "a.safetensors").write_bytes(b"abc")
-    row = {"path": "a.safetensors", "bytes": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}
-    assert verify_source_shards(tmp_path, [row]) == 3
-    with pytest.raises(ValueError):
-        verify_source_shards(tmp_path, [dict(row, sha256="0" * 64)])
-    with pytest.raises(ValueError):
-        verify_source_shards(tmp_path, [{"path": "a.safetensors", "bytes": 3}])
+@pytest.mark.skipif(not (OFFICIAL / "inference/engram.py").exists(),
+                    reason="official 1017 inference/engram.py copy not present")
+def test_official_engram_py_reproduces_the_pinned_hash_tables():
+    import importlib.util
+    pytest.importorskip("torch")
+    pytest.importorskip("sympy")
+    path = OFFICIAL / "inference/engram.py"
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == TP4_ENGRAM_SOURCE_SHA256
+    spec = importlib.util.spec_from_file_location("official_engram_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cfg = json.loads((OFFICIAL / "inference/config.json").read_bytes())
+    tables = official_engram_tables(module, cfg)
+    pins = tp4_literal_pins()
+    for view_id, payload in tables.items():
+        name, size, sha = pins[view_id]
+        assert (len(payload), hashlib.sha256(payload).hexdigest()) == (size, sha), view_id
 
 
 def test_tp4_engram_descriptors_name_the_official_tables(native):  # noqa: F811
