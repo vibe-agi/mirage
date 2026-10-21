@@ -756,7 +756,8 @@ SessionBackendInfo::PipelineProvenance pipeline_provenance_from_json(const nlohm
   const auto& policy_value=p.performance_policy;
   require(policy_value.joint_decode==0 && !policy_value.speculation && !policy_value.lookahead &&
       !policy_value.paired_gathered_quant && policy_value.prefill_mode=="fixed" &&
-      policy_value.quantum==16384 && policy_value.duty_percent==75);
+      ((policy_value.quantum==16384 && policy_value.duty_percent==75) ||
+       (policy_value.quantum==32768 && policy_value.duty_percent==100)));
   require(j.at("ranks").is_array() && j.at("ranks").size()==4);
   constexpr std::array<const char*,4> nodes{"A","B","D","C"};
   for (std::size_t index=0;index<4;++index) {

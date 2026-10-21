@@ -164,3 +164,38 @@ def test_registered_transport_is_separate_from_bounded_staging(native_plans):
     args['transport_bytes'] -= 8192
     with pytest.raises(MirageError, match='registered transport buffers'):
         derive_pipeline_stage_profile(**args)
+
+
+@pytest.mark.parametrize('quantum,duty', [(16384, 75), (32768, 100)])
+def test_pipeline_fixed_prefill_candidates_keep_budget(native_plans, quantum, duty):
+    from mirage.adapters.deepseek_v41_pipeline_profile import derive_pipeline_stage_profile, validate_pipeline_stage_profile
+    from mirage.adapters.deepseek_v41_native_promotion import validate_native_scheduling
+    args = inputs(native_plans[0], 0, 0)
+    old = derive_pipeline_stage_profile(**args)
+    args['scheduling'].update(quantum=quantum, duty_percent=duty)
+    candidate = derive_pipeline_stage_profile(**args)
+    assert validate_pipeline_stage_profile(candidate) == candidate
+    assert candidate['scheduling'] == args['scheduling']
+    assert candidate['memory_budget'] == old['memory_budget']
+    assert candidate['activation'] == old['activation']
+    assert candidate['positions'] == old['positions'] == [1048576] * 4
+    assert (candidate['profile_sha256'] != old['profile_sha256']) == (quantum == 32768)
+    if quantum == 32768:
+        with pytest.raises(MirageError, match='candidate policy'):
+            validate_native_scheduling(candidate['scheduling'])
+    else:
+        assert validate_native_scheduling(candidate['scheduling']) == candidate['scheduling']
+
+
+@pytest.mark.parametrize('quantum,duty,mode', [
+    (32768, 75, 'fixed'), (16384, 100, 'fixed'), (65536, 100, 'fixed'),
+    (256, 75, 'fixed'), (32768, 0, 'fixed'), (32768, 101, 'fixed'),
+    (32768, 100, 'adaptive'), (32768.0, 100, 'fixed'), (32768, True, 'fixed'),
+])
+def test_pipeline_fixed_prefill_candidates_reject_other_policies(quantum, duty, mode):
+    from mirage.adapters.deepseek_v41_native_promotion import native_scheduling
+    from mirage.adapters.deepseek_v41_pipeline_profile import validate_pipeline_scheduling
+    value = native_scheduling(prefill_overlap=True)
+    value.update(quantum=quantum, duty_percent=duty, prefill_mode=mode)
+    with pytest.raises(MirageError):
+        validate_pipeline_scheduling(value)

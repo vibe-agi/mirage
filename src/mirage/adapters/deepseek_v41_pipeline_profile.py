@@ -12,7 +12,7 @@ from .deepseek_v41_budget import deepseek_v41_memory_budget, deepseek_v41_prefil
 from .deepseek_v41_composition_profile import NATIVE_1017_PROFILE, NATIVE_CONFIG_SHA256, NATIVE_LAYOUT_SHA256
 from .deepseek_v41_native_promotion import (
     ADDITIONAL_HOST_RESERVE_BYTES, POSITIONS, _NATIVE_GEOMETRY, _digest,
-    _validate_activation, validate_native_scheduling,
+    _validate_activation, native_scheduling,
 )
 from .deepseek_v41_pipeline import (
     StageSpec, PIPELINE_EXECUTION_PROFILE, _validate_stage_spec, stage_provider_contract,
@@ -42,6 +42,20 @@ def _sha(value):
     _require(type(value) is str and re.fullmatch('[0-9a-f]{64}', value) is not None,
              'pipeline SHA256 required')
     return value
+
+
+def validate_pipeline_scheduling(value: dict) -> dict:
+    """Closed pipeline candidates; legacy pair scheduling remains unchanged."""
+    _require(type(value) is dict, 'pipeline scheduling must be an object')
+    quantum, duty = value.get('quantum'), value.get('duty_percent')
+    _require(type(quantum) is int and type(duty) is int and
+             (quantum, duty) in ((16384, 75), (32768, 100)),
+             'pipeline scheduling differs from fixed candidate policies')
+    expected = native_scheduling(prefill_overlap=value.get('prefill_overlap'))
+    expected.update(quantum=quantum, duty_percent=duty)
+    _require(set(value) == set(expected) and all(type(value[k]) is type(v) and value[k] == v
+             for k, v in expected.items()), 'pipeline scheduling differs from fixed candidate policies')
+    return dict(value)
 
 
 def _transport(deployment, transport_bytes):
@@ -167,7 +181,7 @@ def derive_pipeline_stage_profile(*, plan: dict, spec: StageSpec, subset_receipt
             n['workspace_bytes'] == 52480 for n in routed), 'pipeline routed node arithmetic differs')
         history, destination = _subset(plan, spec, subset_receipt, resident_pack_bytes)
         allocations = _transport(deployment, transport_bytes)
-        scheduling = validate_native_scheduling(scheduling)
+        scheduling = validate_pipeline_scheduling(scheduling)
         _require(activation.get('target') == plan['identity'] and
             activation.get('model_index_sha256') == destination['documents']['model/model.index.json']['sha256'],
             'pipeline activation package/identity differs')

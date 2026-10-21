@@ -365,7 +365,7 @@ impl PipelineTargetProvenance {
              &self.overlay_manifest_sha256, &self.target_sha256, &self.release_build_id,
              &self.topology_sha256, &self.performance_sha256, &self.transport_sha256].iter().any(|s| !hex(s)) ||
             policy.joint_decode != 0 || policy.speculation || policy.lookahead || policy.paired_gathered_quant ||
-            policy.prefill_mode != "fixed" || policy.quantum != 16384 || policy.duty_percent != 75 {
+            policy.prefill_mode != "fixed" || !matches!((policy.quantum, policy.duty_percent), (16384,75) | (32768,100)) {
             return Err("pipeline provenance identity/performance policy differs".into());
         }
         for (index, rank) in self.ranks.iter().enumerate() {
@@ -2253,6 +2253,21 @@ pub(crate) mod native_target_tests {
 pub(crate) mod pipeline_provenance_tests {
     pub fn fixture() -> serde_json::Value {
         serde_json::from_str(include_str!("../../../../tests/fixtures/v41_pipeline_provenance.json")).unwrap()
+    }
+    #[test]
+    fn pipeline_provenance_fixed_prefill_candidates() {
+        for (quantum,duty) in [(16384,75),(32768,100)] {
+            let mut value=fixture();
+            value["performance_policy"]["quantum"]=quantum.into();
+            value["performance_policy"]["duty_percent"]=duty.into();
+            let parsed: super::TargetProvenance=serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(),value);
+        }
+        for (quantum,duty) in [(32768,75),(16384,100),(256,75),(65536,100),(32768,0),(32768,101)] {
+            let mut value=fixture();value["performance_policy"]["quantum"]=quantum.into();
+            value["performance_policy"]["duty_percent"]=duty.into();
+            assert!(serde_json::from_value::<super::TargetProvenance>(value).is_err());
+        }
     }
     #[test]
     fn pipeline_provenance_round_trip_and_strict_four_rank_identity() {

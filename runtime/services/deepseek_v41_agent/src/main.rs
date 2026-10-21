@@ -558,6 +558,11 @@ mod target_manifest_tests {
             std::fs::write(&path,value).unwrap();
             assert_eq!(read_target_manifest(path.to_str().unwrap()).is_ok(),index==0);
         }
+        let selected=text.replace("\"quantum\": 16384","\"quantum\": 32768")
+            .replace("\"duty_percent\": 75","\"duty_percent\": 100");
+        std::fs::write(&path,selected).unwrap();
+        assert!(matches!(read_target_manifest(path.to_str().unwrap()).unwrap(),TargetProvenance::Pipeline(p)
+            if p.performance_policy.quantum==32768 && p.performance_policy.duty_percent==100));
         std::fs::remove_file(path).unwrap();
     }
     #[test]

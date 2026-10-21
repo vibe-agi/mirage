@@ -34,6 +34,14 @@ std::uint64_t add(std::uint64_t a,std::uint64_t b) { require(a<=UINT64_MAX-b,"pi
 std::uint64_t mul(std::uint64_t a,std::uint64_t b) { require(!b || a<=UINT64_MAX/b,"pipeline overflow"); return a*b; }
 bool sha(const Json& v) { return v.is_string() && std::regex_match(v.get<std::string>(),std::regex("[0-9a-f]{64}")); }
 void same(const Json& a,const Json& b,const char* why) { require(digest(a)==digest(b),why); }
+void pipeline_scheduling(const Json& value) {
+  const auto quantum=u64(value.at("quantum")), duty=u64(value.at("duty_percent"));
+  require((quantum==16384 && duty==75) || (quantum==32768 && duty==100),"pipeline fixed scheduling candidate differs");
+  require(value.at("prefill_overlap").is_boolean(),"pipeline overlap differs");
+  same(value,Json{{"joint_decode",0},{"speculation",false},{"lookahead",false},
+    {"prefill_overlap",value.at("prefill_overlap")},{"prefill_mode","fixed"},{"quantum",quantum},
+    {"duty_percent",duty},{"paired_gathered_quant",false}},"pipeline scheduling differs");
+}
 PipelineStageSpec spec_for(std::uint32_t r) { require(r<4,"pipeline global rank differs"); return {r/2,r%2,20*(r/2),20*(r/2+1)}; }
 Json spec_json(PipelineStageSpec s) { return Json{{"stage",s.stage},{"tp_rank",s.tp_rank},{"layer_begin",s.layer_begin},{"layer_end",s.layer_end}}; }
 fs::path relative(const fs::path& root,const std::string& name) {
@@ -221,9 +229,7 @@ void validate_pipeline_profile(const Json& p) {
     u64(plan.at("limits").at("max_sessions"))==1 && plan.at("identity").at("graph_variant")==
       "deepseek-v41-flash-1017-text-decode-tp2-pp2-stage"+std::to_string(s.stage)+"-rank"+std::to_string(s.tp_rank) &&
     plan.at("identity").at("graph_sha256")==graph_digest(plan,s),"pipeline graph/lane differs");
-  const auto& scheduling=p.at("scheduling"); require(scheduling.at("prefill_overlap").is_boolean(),"pipeline overlap differs");
-  same(scheduling,Json{{"joint_decode",0},{"speculation",false},{"lookahead",false},{"prefill_overlap",scheduling.at("prefill_overlap")},
-    {"prefill_mode","fixed"},{"quantum",16384},{"duty_percent",75},{"paired_gathered_quant",false}},"pipeline scheduling differs");
+  pipeline_scheduling(p.at("scheduling"));
   std::uint64_t payload=0,ba=1,workspace=0,wa=1,checkpoint=0,routed=0;
   for (const auto& b:plan.at("buffers")) {
     const auto bytes=u64(b.at("bytes")), alignment=u64(b.at("alignment"));
@@ -358,11 +364,7 @@ void target_shape(const Json& t) {
     require(a.at("local_address")==b.at("peer_address") && a.at("peer_address")==b.at("local_address") &&
       a.at("port")==b.at("port") && a.at("transport")==b.at("transport"),"pipeline reciprocal transport link differs");
   }
-  const auto& scheduling=t.at("performance_policy");
-  require(scheduling.at("prefill_overlap").is_boolean(),"pipeline target overlap differs");
-  same(scheduling,Json{{"joint_decode",0},{"speculation",false},{"lookahead",false},
-    {"prefill_overlap",scheduling.at("prefill_overlap")},{"prefill_mode","fixed"},{"quantum",16384},
-    {"duty_percent",75},{"paired_gathered_quant",false}},"pipeline target performance policy differs");
+  pipeline_scheduling(t.at("performance_policy"));
   for (auto k:{"topology","performance","transport"}) {
     const auto object=std::string(k)=="topology" ? "topology" : std::string(k)+"_policy";
     require(t.at(std::string(k)+"_sha256")==digest(t.at(object)),"pipeline target policy digest differs");

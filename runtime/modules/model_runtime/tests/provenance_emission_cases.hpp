@@ -110,6 +110,17 @@ void provenance_emission_cases(Emit emit, ReadProvenance read_provenance) {
     std::istringstream input; std::ostringstream output; emit(info,input,output);
     const auto wire = read_provenance(output.str());
     check(wire == provenance_json(SessionBackendInfo::Provenance{pipeline}), "pipeline round trip differs");
+    for(const auto& [quantum,duty]:{std::pair{16384,75},std::pair{32768,100}}) {
+      auto selected=wire;selected["performance_policy"]["quantum"]=quantum;selected["performance_policy"]["duty_percent"]=duty;
+      info.provenance=pipeline_provenance_from_json(selected);
+      std::istringstream request;std::ostringstream emitted;emit(info,request,emitted);
+      check(read_provenance(emitted.str())==selected,"pipeline selected prefill policy changed in readiness");
+    }
+    for(const auto& [quantum,duty]:{std::pair{32768,75},std::pair{16384,100},std::pair{65536,100},std::pair{32768,0}}) {
+      auto bad=wire;bad["performance_policy"]["quantum"]=quantum;bad["performance_policy"]["duty_percent"]=duty;
+      bool refused=false;try {static_cast<void>(pipeline_provenance_from_json(bad));}catch(const std::exception&){refused=true;}
+      check(refused,"pipeline invalid prefill policy published");
+    }
     for (const auto count : {2U,3U,5U}) {
       auto bad = wire; auto rows = bad["ranks"];
       bad["ranks"] = nlohmann::json::array();

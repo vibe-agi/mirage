@@ -184,6 +184,24 @@ int main(int argc,char** argv) {
     p["mem_total_bytes"]=p.at("mem_total_bytes").get<std::uint64_t>()-1; resign(p); rejects([&]{validate_pipeline_profile(p);});
     p=load(dir/"full.json"); validate_pipeline_profile(p); check(p.at("slot_count")==3840 && p.at("full_expert_residency")==true,"full cache missing stream ring");
     const auto original=load(dir/"profile-0.json");
+    for(const auto& [quantum,duty]:{std::pair{16384,75},std::pair{32768,100}}) {
+      auto candidate=original;candidate["scheduling"]["quantum"]=quantum;candidate["scheduling"]["duty_percent"]=duty;
+      resign(candidate);validate_pipeline_profile(candidate);
+      check(candidate.at("memory_budget")==original.at("memory_budget"),"prefill candidate changed memory budget");
+      auto target_candidate=target_fixture(candidate);write(dir/"policy-target.json",target_candidate);
+      const auto selected=read_pipeline_target(dir/"policy-target.json");
+      check(selected.document.at("performance_policy")==candidate.at("scheduling"),"target did not retain selected prefill policy");
+    }
+    for(const auto& [quantum,duty]:{std::pair{32768,75},std::pair{16384,100},std::pair{65536,100},std::pair{32768,0}}) {
+      auto candidate=original;candidate["scheduling"]["quantum"]=quantum;candidate["scheduling"]["duty_percent"]=duty;
+      resign(candidate);rejects([&]{validate_pipeline_profile(candidate);});
+      write(dir/"policy-target.json",target_fixture(candidate));
+      rejects([&]{static_cast<void>(read_pipeline_target(dir/"policy-target.json"));});
+    }
+    auto adaptive=original;adaptive["scheduling"]["prefill_mode"]="adaptive";resign(adaptive);
+    rejects([&]{validate_pipeline_profile(adaptive);});
+    write(dir/"policy-target.json",target_fixture(adaptive));
+    rejects([&]{static_cast<void>(read_pipeline_target(dir/"policy-target.json"));});
     const auto incomplete=dir/"incomplete-subset"; fs::create_directories(incomplete/"model");
     const auto runtime=dir/"runtime"; fs::create_directory(runtime);
     const char* reasons[]={"pipeline stage differs","pipeline stage differs","pipeline pack geometry differs",
