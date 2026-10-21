@@ -852,6 +852,9 @@ def run_tp4(args):
     require(stage.parent.is_dir() and ".." not in stage.parts and
             all(not item.is_symlink() for item in (stage, *stage.parents)),
             "stage must be an explicit ordinary directory")
+    if args.phase == "tp4-bind":
+        # Needs only the assembled stage (rank hosts need not hold the checkpoint).
+        return _bind_tp4_stage(stage, args)
     require(args.source is not None, "--source (the official 1017 copy) is required")
     rank, source = args.rank, args.source.resolve()
     raw_build_plan, build_plan, inspection, contract, plan, recipes = _tp4_definition(
@@ -924,7 +927,16 @@ def run_tp4(args):
             expert_pack=args.expert_pack, engram=engram, engram_host_dir=args.engram_host_dir or source,
             mem_total_bytes=args.mem_total, dspark_reserve_bytes=args.dspark_reserve,
             resident_device_copy=not args.no_device_copy)
-    require(args.phase == "tp4-bind", "unknown TP4 phase")
+    require(False, "unknown TP4 phase")
+
+
+def _bind_tp4_stage(stage: Path, args) -> dict:
+    """tp4-bind: binding.json and activation.json of an assembled stage, inside
+    a container with mounts.json applied (the payloads at their targets)."""
+    package = stage / "model"
+    control = json.loads(read(stage / "control.json"))
+    require(control.get("kind") == "deepseek-v41-tp4-rank-build-control" and control.get("tp_rank") == args.rank,
+            "the stage belongs to another TP4 rank")
     root_sha = digest(read(package / "model.index.json"))
     mounts = json.loads(read(stage / "mounts.json"))
     require(mounts.get("kind") == MOUNTS_KIND and mounts.get("model_index_sha256") == root_sha,
@@ -935,7 +947,7 @@ def run_tp4(args):
             ("expert-pack", "random-access-store") if args.hash_large_payloads else ()))
         bind_with_inheritance(package, stage / "binding.json", root_sha, prior, hash_large=hashed)
     written = write_tp4_activation(stage)
-    return {"phase": "tp4-bind", "tp_rank": rank, "model_index_sha256": root_sha,
+    return {"phase": "tp4-bind", "tp_rank": args.rank, "model_index_sha256": root_sha,
             "activation_sha256": written["activation_sha256"],
             "model_executed": False, "numeric_comparison_passed": False}
 
