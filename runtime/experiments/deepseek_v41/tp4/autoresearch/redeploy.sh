@@ -73,7 +73,7 @@ gates() {
   local G=/home/null/tp4-agents/main/gpu_gate.sh B=backends/deepseek_v41_ffn S=experiments/deepseek_v41/serve rc=0 line
   while read -r line; do
     [ -n "$line" ] || continue
-    local out; out=$(ssh -o BatchMode=yes $BC "$G $line" 2>&1 | tail -1)
+    local out; out=$(ssh -n -o BatchMode=yes $BC "$G $line" 2>&1 | tail -1)
     echo "$out"
     echo "$out" | grep -q " rc=0 " || rc=1
   done <<EOF
