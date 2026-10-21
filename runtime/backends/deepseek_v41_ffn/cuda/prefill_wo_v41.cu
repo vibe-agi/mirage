@@ -6,16 +6,20 @@
 //             tile dequantizes the E4M3 blocks while staging (gemvx_fp8), so
 //             wo_a is read once as E4M3 and never widened in memory
 //   o_lora  = cublasGemmStridedBatchedEx(T, N, 1024, 1, 4096, wo_a[g], o[g]) per
-//             local group g (bf16 out, COMPUTE_32F): the decode's batch-4 call
+//             local group g (G = 4 at world 2, 2 at world 4; bf16 out,
+//             COMPUTE_32F): the decode's batch-G call
 //             runs gemvx Tx 32, which the twin matches bit for bit; a batch-1
 //             call of the same shape takes another order and does not, so the
 //             decode must keep the grouped call
-//   o_fp8   = quant_o_lora cubin (act_quant 1 x 32, UE8M0)
-//   partial = wo_b cubin (fp8_gemm_kernel__kernel, K = 4096 = this rank's slice)
-//   out     = reduced bf16 [rows][5120]. Default: in-place BF16 all-reduce on
-//             partial then D2D copy to out (C1 / sum_bf16_pair / NCCL BF16 sum;
-//             two ranks make that one rounding of the exact sum). Opt out to the
-//             official widen→FP32 AR→narrow path: MIRAGE_V41_PREFILL_WO_B_FP32=1.
+//   o_fp8   = quant_o_lora cubin (act_quant 1 x 32, UE8M0; world 4: its
+//             source twin at 2,048 columns, the cubin bakes the 4,096-column row)
+//   partial = wo_b cubin chain (fp8_gemm twin, K = 1024 G = this rank's slice)
+//   out     = reduced bf16 [rows][5120]. World 2 default: in-place BF16
+//             all-reduce on partial then D2D copy to out (C1 / sum_bf16_pair /
+//             NCCL BF16 sum; two ranks make that one rounding of the exact sum).
+//             Opt out to the official widen→FP32 AR→narrow path:
+//             MIRAGE_V41_PREFILL_WO_B_FP32=1. World 4 always takes the FP32 path
+//             (the R4 FP32 fold of four partials is not their BF16 fold).
 #include "prefill_common_v41.cuh"
 #include "prefill_internal_v41.hpp"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
@@ -27,6 +31,11 @@ extern "C" cudaError_t mirage_v41_wo_a_fp8(const void* x_bf16, const void* w_fp8
                                            void* y_bf16, cudaStream_t stream);
 extern "C" cudaError_t mirage_v41_wo_a_fp8_rows(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
                                                 void* y_bf16, int tokens, cudaStream_t stream);
+extern "C" cudaError_t mirage_v41_wo_a_fp8_groups(const void* x_bf16, const void* w_fp8, const void* scale_e8m0,
+                                                  void* y_bf16, int groups, cudaStream_t stream);
+extern "C" cudaError_t mirage_v41_wo_a_fp8_rows_groups(const void* x_bf16, const void* w_fp8,
+                                                       const void* scale_e8m0, void* y_bf16, int tokens, int groups,
+                                                       cudaStream_t stream);
 
 namespace mirage_v41_prefill {
 namespace {
@@ -61,9 +70,11 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
   if (a.rows <= 0) return cudaSuccess;
   // o is mutable workspace (the expired Q allocation). Both chunk boundaries
   // and each physical row preserve group-32 boundaries. Temporary scales need
-  // rows*512 bytes of o_fp8's rows*4096; act_o_lora overwrites them after WO-A.
-  cudaError_t status = mirage_v41_attention_input_quant(
-      a.o, a.o_fp8, a.rows, static_cast<std::uint32_t>(a.attention_profile), stream);
+  // rows*512 bytes of o_fp8's rows*4096 (world 4: rows*256 of rows*2048);
+  // act_o_lora overwrites them after WO-A. The heads: 512 G / 2 * 16 / 512 = 8 G.
+  if (a.groups != 4 && a.groups != 2) return cudaErrorInvalidValue;
+  cudaError_t status = mirage_v41_attention_input_quant_heads(
+      a.o, a.o_fp8, a.rows, a.groups * 8, static_cast<std::uint32_t>(a.attention_profile), stream);
   if (status != cudaSuccess) return status;
   const auto* o = static_cast<const __nv_bfloat16*>(a.o);
   const auto* wo_a = static_cast<const std::uint8_t*>(a.wo_a);
@@ -72,12 +83,13 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
   // Small M: staged FP8 twin (shared weight load across tokens) instead of four
   // TMA gemvx_fp8 tiles. rows==1: mirage_v41_wo_a_fp8; rows 2..8: *_rows on the
   // chunk-major o store (no pack). Opt out: MIRAGE_V41_PREFILL_WO_A_FP8=0.
+  const int o_rows = a.groups * 1024;  // o_lora width = wo_b's K slice
   bool wo_a_done = false;
   if (a.rows >= 1 && a.rows <= 8) {
     const char* disable = std::getenv("MIRAGE_V41_PREFILL_WO_A_FP8");
     if (disable == nullptr || disable[0] != '0') {
-      status = a.rows == 1 ? mirage_v41_wo_a_fp8(o, wo_a, wo_a_scale, o_lora, stream)
-                           : mirage_v41_wo_a_fp8_rows(o, wo_a, wo_a_scale, o_lora, a.rows, stream);
+      status = a.rows == 1 ? mirage_v41_wo_a_fp8_groups(o, wo_a, wo_a_scale, o_lora, a.groups, stream)
+                           : mirage_v41_wo_a_fp8_rows_groups(o, wo_a, wo_a_scale, o_lora, a.rows, a.groups, stream);
       if (status == cudaSuccess)
         wo_a_done = true;
       else if (status != cudaErrorInvalidValue)
@@ -85,21 +97,25 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
     }
   }
   if (!wo_a_done) {
-    for (int g = 0; g < 4; ++g) {  // group g: W rows 1024 g .. (scale rows 32 g ..)
+    for (int g = 0; g < a.groups; ++g) {  // group g: W rows 1024 g .. (scale rows 32 g ..)
       const __nv_bfloat16* x = o + (static_cast<std::size_t>(g / 2) * a.rows * 8192) + (g % 2) * 4096;
       status = gemvx_fp8(x, 8192, wo_a + static_cast<std::size_t>(g) * 1024 * 4096,
-                         wo_a_scale + static_cast<std::size_t>(g) * 32 * 128, 128, o_lora + g * 1024, 4096, a.rows,
-                         1024, 4096, stream);
+                         wo_a_scale + static_cast<std::size_t>(g) * 32 * 128, 128, o_lora + g * 1024, o_rows,
+                         a.rows, 1024, 4096, stream);
       if (status != cudaSuccess) return status;
     }
   }
-  if ((status = act_quant(k.act_o_lora, a.o_lora, a.o_fp8, a.o_scale, 128, a.rows, stream)) != cudaSuccess ||
-      (status = fp8_gemm_rows(a.o_fp8, a.o_scale, a.wo_b, a.wo_b_scale, a.partial, 5120, 5120, 0, a.rows, 5120, 4096,
+  status = a.groups == 4
+               ? act_quant(k.act_o_lora, a.o_lora, a.o_fp8, a.o_scale, 128, a.rows, stream)
+               : mirage_v41_act_quant(a.o_lora, a.o_fp8, a.o_scale, a.rows, o_rows, stream);
+  if (status != cudaSuccess ||
+      (status = fp8_gemm_rows(a.o_fp8, a.o_scale, a.wo_b, a.wo_b_scale, a.partial, 5120, 5120, 0, a.rows, 5120, o_rows,
                               a.gemm_scratch, stream)) != cudaSuccess)
     return status;
   const long long count = static_cast<long long>(a.rows) * 5120;
   const char* force_fp32 = std::getenv("MIRAGE_V41_PREFILL_WO_B_FP32");
-  const bool use_fp32 = force_fp32 != nullptr && force_fp32[0] == '1' && force_fp32[1] == '\0';
+  const bool use_fp32 =
+      a.groups != 4 || (force_fp32 != nullptr && force_fp32[0] == '1' && force_fp32[1] == '\0');
   if (!use_fp32) {
     // dtype 0 = BF16 (attention_reduce → all_reduce_bf16); in place on partial.
     if (a.all_reduce != nullptr &&

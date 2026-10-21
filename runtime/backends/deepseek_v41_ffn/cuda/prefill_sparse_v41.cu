@@ -118,7 +118,7 @@ __device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
          (static_cast<unsigned>(__bfloat16_as_ushort(__float2bfloat16_rn(hi))) << 16);
 }
 
-// grid (queries, 2 chunks); per CTA the cubin's (bx = query, by = chunk) with
+// grid (queries, chunks: 2 at world 2, 1 at world 4); per CTA the cubin's (bx = query, by = chunk) with
 // m = queries, and the kv row of entry idx from the two bases.
 __global__ void __launch_bounds__(256, 1)
     sparse_rows(const float* __restrict__ attn_sink, const __nv_bfloat16* __restrict__ window_kv, int window_rows,
@@ -337,12 +337,13 @@ cudaError_t sparse_attention(const MirageV41Prefill&, const SparseArgs& a, cudaS
   if (configured != cudaSuccess) return configured;
   const int window_rows = 128 + (a.p0 + a.rows - a.window_position0);
   const long long n = static_cast<long long>(window_rows) + (a.ratio == 0 ? 0 : a.capacity);
-  if (n >= (1LL << 31) - 1 || a.rows > 65535 * 64) return cudaErrorInvalidValue;
+  if (n >= (1LL << 31) - 1 || a.rows > 65535 * 64 || (a.chunks != 1 && a.chunks != 2))
+    return cudaErrorInvalidValue;
   int* lengths = reinterpret_cast<int*>(reinterpret_cast<unsigned char*>(a.indices) +
                                         static_cast<std::size_t>(a.rows) * kWidth * sizeof(int));
   build_lists<<<static_cast<unsigned>(a.rows), 256, 0, stream>>>(a.indices, lengths, a.p0, a.ratio,
                                                                    a.window_position0, window_rows, a.lists);
-  sparse_rows<<<dim3(static_cast<unsigned>(a.rows), 2), 256, kSmem, stream>>>(
+  sparse_rows<<<dim3(static_cast<unsigned>(a.rows), static_cast<unsigned>(a.chunks)), 256, kSmem, stream>>>(
       a.sink, static_cast<const __nv_bfloat16*>(a.window), window_rows,
       static_cast<const __nv_bfloat16*>(a.kv_cache), static_cast<int>(n), static_cast<__nv_bfloat16*>(a.out),
       static_cast<const __nv_bfloat16*>(a.q), a.indices, kWidth, lengths, a.rows);

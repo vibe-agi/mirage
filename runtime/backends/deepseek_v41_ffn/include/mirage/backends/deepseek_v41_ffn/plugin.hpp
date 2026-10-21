@@ -119,10 +119,6 @@ struct ActivationInput final {
   // all_gather_fp32(opaque, input, output, count, stream): output receives
   // world*count floats, rank r's `count` at r*count; in place when
   // input == output + rank*count.
-  // broadcast(opaque, data, bytes, root, stream): in place, byte exact, the
-  // root's `bytes` at `data` on every rank (world 4 only: the Engram rows from
-  // rank 0; world 2 keeps its BF16 all-reduce of value + 0). Module M5 provides
-  // it as CollectiveHooks::broadcast.
   void* tensor_parallel_opaque{};
   bool (*all_reduce_bf16)(void*, const void*, void*, std::size_t,
                           void*) noexcept{};
@@ -130,7 +126,6 @@ struct ActivationInput final {
                           void*) noexcept{};
   bool (*all_gather_fp32)(void*, const void*, void*, std::size_t,
                           void*) noexcept{};
-  bool (*broadcast)(void*, void*, std::size_t, std::uint32_t, void*) noexcept{};
   std::uint32_t tensor_parallel_rank{};
   std::uint32_t tensor_parallel_world{1};
   // Optional (MIRAGE_V41_SHARED_SPLIT=1): in-place all-gathers on a side

@@ -1267,13 +1267,15 @@ struct ResidentInstance final {
   std::size_t token_capacity{};
   std::array<CUmodule, 24> modules{};
   CUfunction embedding{}, greedy{}, router{}, swiglu{}, combine{}, quant_hidden{}, quant_swiglu{};
-  // Rank-local TP shards (cuda/tp2_local.cu holds the world-generic embedding
-  // part); local: world 2 or 4; rank: activation's TP rank; the Plan's
-  // positions and V4's decode-layer workspace (rank-local attention).
+  // Rank-local TP2 halves (cuda/tp2_local.cu); rank: activation's TP rank;
+  // the Plan's positions and V4's decode-layer workspace (rank-local attention).
   CUfunction tp2_embedding{};
-  bool local{};
-  std::uint32_t world{};
+  bool tp2{};
   std::uint32_t rank{};
+  // Rank-local TP at world 2 or 4 (the attention side, embedding, Engram and LM
+  // head; tp2 above is the FFN's pair cut): from the activation.
+  bool local{activation.tensor_parallel_world == 2 || activation.tensor_parallel_world == 4};
+  std::uint32_t world{activation.tensor_parallel_world};
   std::uint64_t max_positions{};
   unsigned long long decode_workspace_bytes{};
   CUfunction engram_dequant{}, engram_quant{}, engram_wkv{}, engram_gate{};
@@ -1308,10 +1310,8 @@ struct ResidentInstance final {
   std::mutex submission;
   ResidentInstance(const ActivationInput& value, const std::size_t capacity)
       : activation(value), token_capacity(capacity),
-        local(value.tensor_parallel_world == 2 || value.tensor_parallel_world == 4),
-        world(value.tensor_parallel_world), rank(value.tensor_parallel_rank) {
-    // FFN (module M4): the shared-Expert column split is the TP2 pair cut.
-    shared_split = world == 2 && value.side_gather_fp32 != nullptr && !aot_fp8_gemm &&
+        tp2(value.tensor_parallel_world == 2), rank(value.tensor_parallel_rank) {
+    shared_split = tp2 && value.side_gather_fp32 != nullptr && !aot_fp8_gemm &&
                    decode_twins_enabled();
   }
   ~ResidentInstance() noexcept {
@@ -1509,14 +1509,9 @@ void* create_resident(const void* opaque,
     need_lm_head |= op == ResidentOperation::lm_head;
     need_greedy |= op == ResidentOperation::greedy;
   }
-  // TP: rank 0 reads every Engram row (both tables stay on its host, P1); at
-  // world 2 the BF16 all-reduce hands them to rank 1, at world 4 a broadcast
-  // to ranks 1-3 (after the +0 rule); those ranks bind no row store.
+  // TP: rank 0 reads every Engram row (both tables stay on its host, P1) and
+  // the BF16 all-reduce hands them to the other ranks, which bind no row store.
   const bool reads_engram = !local || activation->tensor_parallel_rank == 0;
-  if (world == 4 && need_streamed_engram && activation->broadcast == nullptr) {
-    reject(reason, "DeepSeek TP4 Engram requires the broadcast collective");
-    return nullptr;
-  }
   for (std::size_t index = 0; index < needed_engram_tables.size(); ++index) {
     if (!needed_engram_tables[index] || !reads_engram) continue;
     const auto& table = activation->engram_tables[index];
@@ -2219,33 +2214,23 @@ bool launch_engram_math(ResidentInstance& instance, CUdeviceptr input,
   if (embed == 0 || input_fp8 == 0 || input_scale == 0 || kv == 0 ||
       gates == 0) return false;
   // TP (official ParallelEngramEmbedding): rank 0 holds every row (P1), every
-  // other rank's share is the masked +0, and the BF16 all-reduce returns
-  // value + 0 (-0 -> +0) on every rank before the replicated gate math. World 2
-  // runs that all-reduce (rank 1 contributes +0); world 4 applies the +0 rule on
-  // rank 0 (the R4 fold of value and zeros: one add of +0, the others exact) and
-  // broadcasts the rows.
+  // other rank contributes the masked +0 rows, and the BF16 all-reduce (world 2:
+  // a + b; world 4: the R4 fold, exact with one non-zero) returns value + 0
+  // (-0 -> +0) on every rank before the replicated gate math.
   std::array<void*, 3> dequant_arguments{&row_weight, &row_scale, &embed};
-  const auto& activation = instance.activation;
-  const auto elements = static_cast<std::size_t>(tokens) * 6144;
   if (instance.local && instance.rank != 0) {
-    if (instance.world == 2 && cuMemsetD16Async(embed, 0, elements, stream) != CUDA_SUCCESS)
-      return false;
+    if (cuMemsetD16Async(embed, 0, static_cast<std::size_t>(tokens) * 6144, stream) !=
+        CUDA_SUCCESS) return false;
   } else if (launch_kernel(instance.engram_dequant, 24, tokens, 1, 256, 1, 1, 0,
                             stream, dequant_arguments.data(), nullptr) != CUDA_SUCCESS) {
     return false;
   }
-  if (instance.local && instance.world == 2 &&
-      !activation.all_reduce_bf16(activation.tensor_parallel_opaque,
-                                  reinterpret_cast<const void*>(embed),
-                                  reinterpret_cast<void*>(embed), elements, stream)) {
-    return false;
-  }
-  if (instance.local && instance.world == 4 &&
-      ((instance.rank == 0 &&
-        mirage_v41_bf16_plus_zero(reinterpret_cast<void*>(embed), static_cast<long long>(elements),
-                                  reinterpret_cast<cudaStream_t>(stream)) != cudaSuccess) ||
-       !activation.broadcast(activation.tensor_parallel_opaque, reinterpret_cast<void*>(embed),
-                             elements * sizeof(std::uint16_t), 0, stream))) {
+  if (instance.local &&
+      !instance.activation.all_reduce_bf16(instance.activation.tensor_parallel_opaque,
+                                           reinterpret_cast<const void*>(embed),
+                                           reinterpret_cast<void*>(embed),
+                                           static_cast<std::size_t>(tokens) * 6144,
+                                           stream)) {
     return false;
   }
   if (!launch_quant(instance.engram_quant, embed, input_fp8, input_scale, 192,
@@ -2877,8 +2862,7 @@ std::int32_t launch_resident(void* opaque,
       return reinterpret_cast<CUdeviceptr>(request->resident_operands[index]);
     };
     if (instance->local && instance->rank != 0) {
-      // No row store on this rank: its +0 share enters the all-reduce (world
-      // 2) or it receives rank 0's rows (world 4).
+      // No row store on this rank: its +0 share enters the all-reduce.
       const std::lock_guard lock(instance->submission);
       return launch_engram_math(
                  *instance, reinterpret_cast<CUdeviceptr>(request->inputs[0]),

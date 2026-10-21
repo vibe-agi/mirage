@@ -954,6 +954,7 @@ MirageV41PrefillAttentionV1 attention_args(const LayerWeights& w, int rank, Chai
   MirageV41PrefillAttentionV1 a{};
   a.layer = w.layer;
   a.rank = rank;
+  a.world = 2;
   a.position = p0;
   a.rows = count;
   a.hc = rows.hc.as<unsigned char>() + static_cast<std::size_t>(row0) * 40960;
@@ -1051,7 +1052,7 @@ void attention_profile_wo_gates(Gates& g, const MirageV41Prefill* k, Decode& d, 
         CK(cudaMemcpyAsync(actual.p, input.p, input.bytes, cudaMemcpyDeviceToDevice, s));
         CK(cudaMemsetAsync(fp8.p, 0xa5, fp8.bytes, s));
         pf::WoArgs a{};
-        a.rows = rows; a.o = actual.p; a.wo_a = w8.p; a.wo_a_scale = ws.p;
+        a.rows = rows; a.groups = 4; a.o = actual.p; a.wo_a = w8.p; a.wo_a_scale = ws.p;
         a.wo_b = wb.p; a.wo_b_scale = wbs.p; a.o_lora = lora.p; a.o_fp8 = fp8.p;
         a.o_scale = scale.p; a.partial = partial.p; a.partial32 = partial32.as<float>();
         a.gemm_scratch = gemm.p; a.out = alias_partial ? partial.p : out.p;
@@ -1076,7 +1077,7 @@ void attention_profile_wo_gates(Gates& g, const MirageV41Prefill* k, Decode& d, 
     }
   }
   MirageV41PrefillAttentionV1 invalid{};
-  invalid.layer = 0; invalid.rows = 1; invalid.hc = actual.p;
+  invalid.layer = 0; invalid.world = 2; invalid.rows = 1; invalid.hc = actual.p;
   invalid.pre = partial32.as<float>(); invalid.workspace = actual.p;
   invalid.workspace_bytes = input.bytes;
   invalid.ffn_input = out.p; invalid.ffn_post = partial32.as<float>(); invalid.ffn_comb = partial32.as<float>();
@@ -1355,6 +1356,7 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
       sa.kv_cache = ratio == 0 ? nullptr : kv.p;
       sa.capacity = ratio == 0 ? 0 : capacity;
       sa.lists = ratio == 0 ? nullptr : lists.as<int>();
+      sa.chunks = 2;
       sa.q = q.p;
       sa.sink = sink.as<float>();
       sa.out = out.p;

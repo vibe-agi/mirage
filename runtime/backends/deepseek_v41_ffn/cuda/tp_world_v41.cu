@@ -17,17 +17,6 @@ __device__ __forceinline__ unsigned short bf16_rn(float x) {
   asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(x));
   return r;
 }
-__device__ __forceinline__ float add_rn(float a, float b) {
-  float r;
-  asm("add.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-  return r;
-}
-
-__global__ void plus_zero_kernel(unsigned short* __restrict__ x, long long count) {
-  for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-       i += static_cast<long long>(gridDim.x) * blockDim.x)
-    x[i] = bf16_rn(add_rn(bf16_value(x[i]), 0.0F));
-}
 __global__ void widen_kernel(const unsigned short* __restrict__ in, float* __restrict__ out,
                              long long count) {
   for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
@@ -47,14 +36,6 @@ unsigned grid_of(long long count) {
 }
 
 }  // namespace
-
-extern "C" cudaError_t mirage_v41_bf16_plus_zero(void* x, long long count, cudaStream_t stream) {
-  if (count < 0) return cudaErrorInvalidValue;
-  if (count == 0) return cudaSuccess;
-  if (x == nullptr) return cudaErrorInvalidValue;
-  plus_zero_kernel<<<grid_of(count), 256, 0, stream>>>(static_cast<unsigned short*>(x), count);
-  return cudaGetLastError();
-}
 
 extern "C" cudaError_t mirage_v41_bf16_widen(const void* in, float* out, long long count,
                                              cudaStream_t stream) {
