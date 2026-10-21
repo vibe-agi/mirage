@@ -2491,7 +2491,7 @@ std::uint64_t fnv1a(std::span<const std::int64_t> values) {
 // connection made at communicator init).
 void require_tp4_nccl() {
   struct Setting final { const char* name; const char* value; };
-  constexpr Setting settings[]{{"NCCL_SWITCHLESS_RING_ONLY", "1"}, {"NCCL_ALGO", "Ring"}, {"NCCL_PROTO", "LL"},
+  constexpr Setting settings[]{{"NCCL_SWITCHLESS_RING_ONLY", "1"}, {"NCCL_ALGO", "Ring"}, {"NCCL_PROTO", "^LL128"},
                                {"NCCL_MIN_NCHANNELS", "2"},        {"NCCL_MAX_NCHANNELS", "2"},
                                {"NCCL_BUFFSIZE", "1048576"},       {"NCCL_RUNTIME_CONNECT", "0"},
                                {"NCCL_NET_PLUGIN", "none"},        {"NCCL_IB_SUBNET_AWARE_ROUTING", "1"}};
