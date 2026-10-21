@@ -191,14 +191,146 @@ def make_plan(evidence: Path, *, max_positions: int = 131_072) -> dict[str, obje
     }
 
 
+# ---- TP4: four ranks of the official 1017 checkpoint (docs/plans/deepseek-v41-tp4-dspark.md) ----
+
+TP4_KIND = "deepseek-v41-tp4-rank-package-build-plan"
+TP4_POSITIONS = 1_048_576
+TP4_TOKENIZER_SHA = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+
+
+def compile_tp4_rank_plans(contract, *, model_id: str, revision: str) -> tuple[dict, ...]:
+    return tuple(compile_deepseek_v41_rank_plan(
+        contract, tp_rank=rank, model_id=model_id, revision=revision,
+        tokenizer_sha256=TP4_TOKENIZER_SHA, max_positions=TP4_POSITIONS,
+        attention_profile="flash_1017_v1", tp_world=4) for rank in range(4))
+
+
+def load_tp4_source(source: Path):
+    """Header-only scan of the verified official 1017 copy (no payload reads)."""
+    from mirage.adapters.deepseek_v41_composition_profile import (
+        NATIVE_MODEL_ID, NATIVE_REVISION, validate_native_profile)
+    from mirage.adapters.deepseek_v41_source_metadata import scan_source_metadata
+    inspection, _audit, config = scan_source_metadata(
+        Path(source), model_id=NATIVE_MODEL_ID, revision=NATIVE_REVISION, native=True)
+    validate_native_profile(config)
+    return inspection, inspect_deepseek_v41(config, inspection)
+
+
+def make_tp4_plan(inspection, contract, *, manifest: dict | None = None) -> dict[str, object]:
+    """The deterministic, read-only TP4 Build plan of the four rank Packages.
+
+    ``manifest`` is the official copy's ``official-1017-manifest.json``
+    ({path: {oid, sha256, size}}); when given, every resident and Engram shard
+    must appear in it with the inventory's size.
+    """
+    from mirage.adapters import deepseek_v41_nvfp4_colsplit as colsplit
+    from mirage.adapters.deepseek_v41_composition_profile import NATIVE_MODEL_ID, NATIVE_REVISION
+    from mirage.adapters.deepseek_v41_tp4_audit import audit_tp4_rank_resident
+    from mirage.adapters.deepseek_v41_tp_profile import TP4_HOSTS
+    _require(inspection.model_id == NATIVE_MODEL_ID and inspection.revision == NATIVE_REVISION,
+             "TP4 requires the official 1017 checkpoint")
+    c4 = colsplit.COLSPLIT4
+    by_shard: dict[str, int] = defaultdict(int)
+    engram: dict[int, dict[str, object]] = {}
+    for source in contract.source_tensors:
+        if source.scope != "text" or source.role.startswith("expert.") or \
+                source.role == "router.bias_vl":
+            continue
+        if source.role in {"engram.embed.weight", "engram.embed.scale"}:
+            item = engram.setdefault(source.layer_id, {"layer_id": source.layer_id,
+                                                       "shard": source.tensor.shard, "bytes": 0})
+            _require(item["shard"] == source.tensor.shard, "an Engram table spans shards")
+            item["bytes"] += source.tensor.storage_bytes
+            continue
+        by_shard[source.tensor.shard] += source.tensor.storage_bytes
+    shard_bytes = inspection.shard_file_bytes
+
+    def shard_row(path: str) -> dict[str, object]:
+        row = {"path": path, "bytes": shard_bytes[path]}
+        if manifest is not None:
+            entry = manifest.get(path)
+            _require(isinstance(entry, dict) and entry.get("size") == shard_bytes[path] and
+                     isinstance(entry.get("sha256"), str), f"manifest lacks shard {path}")
+            row["sha256"] = entry["sha256"]
+        return row
+
+    headers = [(item.name, item.dtype, item.shape) for item in inspection.tensor_records]
+    ranks = []
+    for rank, plan in enumerate(compile_tp4_rank_plans(contract, model_id=inspection.model_id,
+                                                       revision=inspection.revision)):
+        validation = validate_model_plan(plan)
+        audit = audit_tp4_rank_resident(headers, plan["resident_operands"], tp_rank=rank,
+                                        compress_ratios=contract.compress_ratios)
+        _require(audit["package_resident_bytes"] == validation.resident_operand_bytes,
+                 "TP4 rank byte audit and Plan disagree")
+        resident_pack = sum((v["bytes"] + 4095) // 4096 * 4096 for v in plan["resident_operands"])
+        ranks.append({
+            "tp_rank": rank, "host": TP4_HOSTS[rank],
+            "graph_variant": plan["identity"]["graph_variant"],
+            "graph_sha256": plan["identity"]["graph_sha256"],
+            "plan_sha256": hashlib.sha256(encoded(plan)).hexdigest(),
+            "resident_views": validation.resident_operand_count,
+            "resident_bytes_before_alignment": validation.resident_operand_bytes,
+            "resident_pack_bytes": resident_pack,
+            "session_state_bytes": validation.session_state_bytes,
+            "logical_buffer_bytes": validation.logical_buffer_bytes,
+            "maximum_workspace_bytes": validation.maximum_workspace_bytes,
+            "byte_audit": audit,
+            "expert_pool": {
+                "owner": f"rank{rank}", "kernel_id": c4.kernel_id, "layout_id": c4.layout_id,
+                "quantization_id": c4.quantization_id,
+                "layout_sha256": colsplit.colsplit4_kernel_layout()["layout_sha256"],
+                "w1_w3_rows": list(c4.rows("w1", rank)), "w2_rows": list(c4.rows("w2", rank)),
+                "blocks": 40 * c4.experts, "slot_bytes": c4.slot_bytes,
+                "useful_bytes_per_block": c4.useful_bytes(rank),
+                "pack_bytes": 40 * c4.experts * c4.slot_bytes,
+                "data_bytes": 40 * c4.experts * c4.useful_bytes(rank),
+                "source": "piece copies of the full 1017 EP2 blocks "
+                          "(deepseek_v41.fp4_routed_expert.v1, both owner packs)",
+            },
+            "engram_tables": ([shard_row(item["shard"]) | {"layer_id": layer,
+                                                           "table_bytes": item["bytes"]}
+                               for layer, item in sorted(engram.items())] if rank == 0 else []),
+        })
+    return {
+        "schema_version": 1, "kind": TP4_KIND,
+        "identity": {"model_id": inspection.model_id, "revision": inspection.revision,
+                     "source_layout_sha256": inspection.layout_sha256,
+                     "config_canonical_sha256": contract.config_canonical_sha256},
+        "target": {"sm": "sm_121", "tp_world_size": 4, "execution_topology": "spmd-tp4-colsplit4-v1",
+                   "max_positions": TP4_POSITIONS, "token_capacity": 1,
+                   "hosts": list(TP4_HOSTS)},
+        "ranks": ranks,
+        "sources": {"resident_shards": [shard_row(path) for path in sorted(by_shard)],
+                    "resident_source_bytes": sum(by_shard.values())},
+        "strategy": {
+            "resident": "each rank's official world-4 shard (+ S5 index32 and the exact shared "
+                        "column split) from the verified official source shards",
+            "experts": "colsplit4 packs cut from both full EP2 1017 packs in one verified pass",
+            "engram": "rank 0 binds both existing table shards; ranks 1-3 have none",
+            "literals": "inherited verbatim from an accepted 1017 resident package",
+        },
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-positions", type=int, default=131_072,
                         choices=DEEPSEEK_V41_POSITION_CAPACITIES)
+    parser.add_argument("--tp-world", type=int, choices=(2, 4), default=2)
+    parser.add_argument("--source", type=Path, help="TP4: the verified official 1017 copy")
+    parser.add_argument("--manifest", type=Path, help="TP4: official-1017-manifest.json")
     args = parser.parse_args()
-    plan = make_plan(args.evidence, max_positions=args.max_positions)
+    if args.tp_world == 4:
+        _require(args.source is not None, "--source is required with --tp-world 4")
+        inspection, contract = load_tp4_source(args.source)
+        manifest = json.loads(args.manifest.read_bytes()) if args.manifest else None
+        plan = make_tp4_plan(inspection, contract, manifest=manifest)
+    else:
+        _require(args.evidence is not None, "--evidence is required")
+        plan = make_plan(args.evidence, max_positions=args.max_positions)
     payload = (json.dumps(plan, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
     if args.output.exists():
         _require(args.output.read_bytes() == payload,
@@ -208,7 +340,7 @@ def main() -> None:
         _write_json_atomic(args.output, plan)
     print(json.dumps({"output": str(args.output),
                       "sha256": hashlib.sha256(payload).hexdigest(),
-                      "max_positions": args.max_positions,
+                      "max_positions": plan["target"]["max_positions"],
                       "rank_resident_bytes": [item["resident_bytes_before_alignment"]
                                               for item in plan["ranks"]]},
                      sort_keys=True))
