@@ -371,7 +371,7 @@ tp2::SessionReplica<PipelineStates> replica(states, pair_link, std::move(hooks))
 
 ## Task 9: Four-rank provenance and one frontend backend
 
-**Files:** modify `model_runtime/session_backend_service.{hpp,cpp}`, `runtime/services/deepseek_v41_agent/src/{engine,session_backend,model_card}.rs`; integrate `pipeline_serving.cpp`; add C++/Rust provenance fixtures.
+**Files:** modify `model_runtime/session_backend_service.{hpp,cpp}`, `model_runtime/cursor_backend_service.cpp`, `runtime/services/deepseek_v41_agent/src/{engine,session_backend,model_card,main,serving_config}.rs`; integrate `pipeline_serving.cpp` and the native CLI in `v41_serve.cpp`; add C++/Rust provenance and frontend-policy fixtures. Narrow call-site updates required by the typed provenance variant belong to this task.
 
 **Consumes:** Task 4 pipeline target; Task 8 four-bank backend.
 
@@ -391,6 +391,8 @@ enum TargetProvenance {
 `PairTargetProvenance` retains the existing fields/validation. `PipelineTargetProvenance` has the new strict kind/schema, selected composition/source/layout/execution profile, four ordered rank records and topology/release digest; custom serialization preserves old JSON exactly and emits the new kind for the new variant. Mirror this distinction in C++ backend readiness.
 - [ ] Wire `--pipeline-target <path> --global-rank <0..3>` in the existing native entry. Stage0 TP0 owns stdio/API; other ranks run authenticated workers. Reject pipeline environment/config disagreement and any joint/speculation enablement.
 - [ ] Reuse the existing frontend/backend protocol and scheduler. `pipeline_serving.cpp` routes step/draw/prefill/state requests to the single pipeline backend; it does not instantiate a second frontend service.
+- [ ] Carry the admitted performance policy with the pipeline readiness identity and enforce it before creating the resident engine. The initial policy is fixed prefill, quantum 16,384, duty 75%, one active compute lane, four 1,048,576-position histories, and no joint/speculative decoding. `CursorModeConfig::validate_backend` already runs before engine creation; compare the actual parsed frontend settings there, rejecting conflicting defaults/environment rather than silently running a different policy. Preserve legacy pair behavior and the existing request `max_active` semantics: one serialized compute lane does not reduce the four negotiated resident slots to one request slot. Native overlap/lookahead policy remains enforced by Task 7; do not add a second native scheduler.
+- [ ] Share typed provenance serialization between session and cursor readiness so both protocols report the same four-rank identity. Keep the retained pipeline target digest distinct from the runtime release identity supplied by Task 10's actual release; do not fabricate a release hash or introduce a cyclic digest into Task 4's closed target.
 - [ ] Run focused Rust tests with `cargo test --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml provenance` and C++ session/cursor backend service tests. Add a CPU fake backend API test for cache continuation and tool-message continuation with four logical slots.
 
 ## Task 10: Receipt-bound build, release and guarded four-host operator
