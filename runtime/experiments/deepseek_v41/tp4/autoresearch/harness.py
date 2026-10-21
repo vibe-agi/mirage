@@ -43,6 +43,7 @@ def main():
         guards["output_identity"] = all(s == [ref[n]] for n, s in shas.items())
     guards["tool_call"] = r["tool"]["pass"]
     guards["needle_18k"] = r["needle"]["pass"]
+    guards["cancel_continue"] = r.get("cancel_continue", {}).get("pass", False)
     guards["rank0_mem_available_gib"] = r["mem_available_gib_rank0"] >= FLOOR_GIB
     ok = all(guards.values())
     row = [datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), a.label, str(metric),

@@ -82,6 +82,36 @@ def needle_check(target_tokens=18000):
     return {"found": found, "of": 3, "ttft_s": r["ttft_s"], "pass": found == 3}
 
 
+def cancel_continue_check():
+    """Abort a stream after a few tokens, then continue the same session (the
+    frontend's keep/digest path): the backend must stay healthy and accept."""
+    sess = str(uuid.uuid4())
+    u1 = "List twelve European capitals, one per line, then explain why Rome is special."
+    c = http.client.HTTPConnection(HOST, PORT, timeout=120)
+    c.request("POST", "/v1/messages", json.dumps(dict(model="deepseek-v4.1-flash", max_tokens=200, temperature=0, stream=True,
+                                                     messages=[dict(role="user", content=u1)])), {**HDR, "X-Session-Id": sess})
+    r = c.getresponse(); text = ""; deltas = 0
+    while deltas < 6:
+        line = r.readline()
+        if not line: break
+        if line.startswith(b"data:"):
+            try: ev = json.loads(line[5:])
+            except Exception: continue
+            if ev.get("type") == "content_block_delta":
+                deltas += 1; text += ev["delta"].get("text", "")
+    c.close()  # abort mid-stream
+    time.sleep(1.0)
+    c = http.client.HTTPConnection(HOST, PORT, timeout=300)
+    c.request("POST", "/v1/messages", json.dumps(dict(model="deepseek-v4.1-flash", max_tokens=32, temperature=0,
+                                                     messages=[dict(role="user", content=u1), dict(role="assistant", content=text or "Paris"),
+                                                               dict(role="user", content="Continue the list.")])), {**HDR, "X-Session-Id": sess})
+    r = c.getresponse(); r.read()
+    try:
+        h = http.client.HTTPConnection(HOST, PORT, timeout=30); h.request("GET", "/healthz"); health = json.loads(h.getresponse().read())["status"]
+    except Exception: health = "unknown"
+    return {"aborted_after": deltas, "status": r.status, "health": health, "pass": r.status == 200 and health == "ok"}
+
+
 def main():
     runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
     results = {"prompts": {}, "mem_available_gib_rank0": None}
@@ -94,6 +124,7 @@ def main():
         results["prompts"][name] = rows
     results["tool"] = tool_check()
     results["needle"] = needle_check()
+    results["cancel_continue"] = cancel_continue_check()
     mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
     results["mem_available_gib_rank0"] = round(mem["MemAvailable"] / 1048576, 2)
     print(json.dumps(results))
