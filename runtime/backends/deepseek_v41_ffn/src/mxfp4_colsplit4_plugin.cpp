@@ -1,0 +1,327 @@
+#include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit4_plugin.hpp"
+#include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
+#include "mxfp4_colsplit_v41.cuh"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <new>
+#include <string_view>
+
+namespace mirage::backends::deepseek_v41_ffn {
+namespace {
+
+namespace mx = mxfp4_colsplit4;
+namespace kernels = mxfp4_colsplit4;
+constexpr char kPluginId[] = "mirage.deepseek_v41.mxfp4.colsplit4.v1";
+constexpr char kTargetSm[] = "sm_121";
+constexpr std::size_t kTopK = 6, kHidden = 5120, kExperts = 384, kLayers = 40, kMaxTokens = 16;
+constexpr std::size_t kTokenWorkspace = mxfp4_colsplit4_workspace_bytes_per_token;
+static_assert(kTokenWorkspace >= kernels::token_workspace_bytes + 256 && kTokenWorkspace % 256 == 0);
+
+constexpr bool supported_capacity(std::size_t capacity) noexcept {
+  return capacity == 1 || capacity == 2 || capacity == 16;
+}
+bool reject(const char** reason, const char* message) noexcept {
+  if (reason != nullptr) *reason = message;
+  return false;
+}
+
+struct Instance final {
+  std::size_t capacity{};
+  std::uint32_t rank{};
+  void* collective{};
+  bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept {};
+  bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t, void*) noexcept {};
+  int* nonfinite{};
+  ~Instance() {
+    if (nonfinite != nullptr) static_cast<void>(cudaFree(nonfinite));
+  }
+};
+
+// View v of rank r: the full descriptor's role, dtype and shape convention
+// (weights [N, K] with K in elements, scales [N, K / 32]) with N = the rank's rows.
+TensorViewDescriptor view(std::size_t v, std::uint32_t r) noexcept {
+  static constexpr const char* roles[] = {"w1_weight_fp4", "w1_scale_e8m0", "w2_weight_fp4",
+                                          "w2_scale_e8m0", "w3_weight_fp4", "w3_scale_e8m0"};
+  const bool scale = mx::view_scale(v);
+  const auto rows = static_cast<std::int64_t>(mx::row_count(v / 2, r));
+  const auto columns = static_cast<std::int64_t>(scale ? mx::view_k(v) / 32 : mx::view_k(v));
+  return {roles[v], mx::view_offset(v, r), mx::view_bytes(v, r),
+          scale ? ScalarType::uint8 : ScalarType::nvfp4_packed, 2U, {rows, columns, 0, 0}, {columns, 1, 0, 0}};
+}
+
+bool same_view(const TensorViewDescriptor& actual, const TensorViewDescriptor& expected) noexcept {
+  return actual.role != nullptr && std::string_view(actual.role) == expected.role &&
+         actual.offset == expected.offset && actual.bytes == expected.bytes && actual.dtype == expected.dtype &&
+         actual.rank == expected.rank && actual.shape[0] == expected.shape[0] &&
+         actual.shape[1] == expected.shape[1] && actual.shape[2] == 0 && actual.shape[3] == 0 &&
+         actual.element_strides[0] == expected.element_strides[0] && actual.element_strides[1] == 1 &&
+         actual.element_strides[2] == 0 && actual.element_strides[3] == 0;
+}
+
+bool validate_package_for(const PackageKernelDescriptor* package, std::uint32_t rank,
+                          const char** reason) noexcept {
+  if (reason != nullptr) *reason = nullptr;
+  if (package == nullptr) return reject(reason, "MXFP4 colsplit4 package is absent");
+  if (package->kernel_id == nullptr || std::string_view(package->kernel_id) != mx::kernel_id ||
+      package->target_sm == nullptr || std::string_view(package->target_sm) != kTargetSm ||
+      package->quantization_id == nullptr || std::string_view(package->quantization_id) != mx::quantization_id)
+    return reject(reason, "MXFP4 colsplit4 package identity differs");
+  if (package->slot_bytes != mx::slot_bytes || package->block_alignment != mx::alignment ||
+      package->workspace_bytes_per_token != kTokenWorkspace || !supported_capacity(package->workspace_max_tokens))
+    return reject(reason, "MXFP4 colsplit4 package geometry differs");
+  if (package->views == nullptr || package->view_count != 6)
+    return reject(reason, "MXFP4 colsplit4 package must expose its six tensors");
+  for (std::size_t v = 0; v < 6; ++v)
+    if (!same_view(package->views[v], view(v, rank)))
+      return reject(reason, "MXFP4 colsplit4 operand descriptor differs");
+  return true;
+}
+bool validate_package(const PackageKernelDescriptor* package, const char** reason) noexcept {
+  return validate_package_for(package, 0, reason) || validate_package_for(package, 2, reason);
+}
+
+bool matrix(const RuntimeTensorDescriptorV1& t, ScalarType dtype, std::size_t rows, std::size_t columns,
+            std::size_t element) noexcept {
+  return t.buffer_id != nullptr && t.dtype == dtype && t.rank == 2 &&
+         t.shape[0] == static_cast<std::int64_t>(rows) && t.shape[1] == static_cast<std::int64_t>(columns) &&
+         t.shape[2] == 0 && t.shape[3] == 0 && t.element_strides[0] == static_cast<std::int64_t>(columns) &&
+         t.element_strides[1] == 1 && t.bytes == rows * columns * element;
+}
+template <class T>
+bool operand(const T& t, ScalarType dtype, std::int64_t rows, std::int64_t columns) noexcept {
+  return t.dtype == dtype && t.rank == 2 && t.shape[0] == rows && t.shape[1] == columns && t.shape[2] == 0 &&
+         t.shape[3] == 0 && t.element_strides[0] == columns && t.element_strides[1] == 1 &&
+         t.bytes == static_cast<std::size_t>(rows * columns);
+}
+
+bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node, const RoutedDomainDescriptorV1* domain,
+                   const char** reason) noexcept {
+  if (reason != nullptr) *reason = nullptr;
+  const auto* instance = static_cast<const Instance*>(opaque);
+  if (instance == nullptr) return reject(reason, "MXFP4 colsplit4 instance is absent");
+  if (node == nullptr || domain == nullptr || node->kernel_id == nullptr ||
+      std::string_view(node->kernel_id) != mx::kernel_id || node->target_sm == nullptr ||
+      std::string_view(node->target_sm) != kTargetSm || node->input_count != 3 || node->inputs == nullptr ||
+      node->output_count != 2 || node->outputs == nullptr || node->mutable_state_count != 0 ||
+      node->resident_operand_count != 6 || node->resident_operands == nullptr || node->workspace_alignment != 256 ||
+      domain->layer_id >= kLayers || domain->expert_id_start != 0 || domain->expert_count != kExperts ||
+      domain->top_k != kTopK || node->inputs[0].rank != 2 || node->inputs[0].shape[0] <= 0)
+    return reject(reason, "MXFP4 colsplit4 node/domain differs");
+  const auto capacity = static_cast<std::size_t>(node->inputs[0].shape[0]);
+  if (!supported_capacity(capacity) || capacity > instance->capacity ||
+      node->workspace_bytes != capacity * kTokenWorkspace)
+    return reject(reason, "MXFP4 colsplit4 capacity or workspace differs");
+  if (!matrix(node->inputs[0], ScalarType::bf16, capacity, kHidden, 2) ||
+      !matrix(node->inputs[1], ScalarType::int32, capacity, kTopK, 4) ||
+      !matrix(node->inputs[2], ScalarType::fp32, capacity, kTopK, 4) ||
+      !matrix(node->outputs[0], ScalarType::fp32, capacity, kHidden, 4) ||
+      !matrix(node->outputs[1], ScalarType::bf16, capacity, kHidden, 2))
+    return reject(reason, "MXFP4 colsplit4 node ports differ");
+  constexpr std::array<std::int64_t, 6> rows{2304, 72, 5120, 160, 2304, 72}, columns{5120, 160, 2304, 72, 5120, 160};
+  for (std::size_t i = 0; i < 6; ++i)
+    if (!operand(node->resident_operands[i], i % 2 == 0 ? ScalarType::fp8_e4m3 : ScalarType::uint8, rows[i],
+                 columns[i]))
+      return reject(reason, "MXFP4 colsplit4 shared operand differs");
+  return true;
+}
+
+void* create(const void* activation, const PackageKernelDescriptor* package, const char** reason) noexcept {
+  const auto* input = static_cast<const ActivationInput*>(activation);
+  if (input == nullptr || input->tensor_parallel_world != 4 || input->tensor_parallel_rank >= 4 ||
+      input->all_gather_fp32 == nullptr) {
+    static_cast<void>(reject(reason, "MXFP4 colsplit4 requires tensor_parallel_world=4 with all_gather_fp32"));
+    return nullptr;
+  }
+  if (!validate_package_for(package, input->tensor_parallel_rank, reason)) return nullptr;
+  auto* instance = new (std::nothrow) Instance{};
+  if (instance == nullptr) {
+    static_cast<void>(reject(reason, "MXFP4 colsplit4 allocation failed"));
+    return nullptr;
+  }
+  instance->capacity = package->workspace_max_tokens;
+  instance->rank = input->tensor_parallel_rank;
+  instance->collective = input->tensor_parallel_opaque;
+  instance->all_gather_fp32 = input->all_gather_fp32;
+  instance->side_gather_fp32 = input->side_gather_fp32;
+  return instance;
+}
+
+void destroy(void* opaque) noexcept { delete static_cast<Instance*>(opaque); }
+
+// The in-place gathers of `n` buffers (one group through side_gather).
+bool gather(Instance& instance, void* const* buffers, const std::size_t* words, std::size_t n, void* stream) noexcept {
+  if (instance.side_gather_fp32 != nullptr && n > 1)
+    return instance.side_gather_fp32(instance.collective, buffers, words, n, stream);
+  for (std::size_t i = 0; i < n; ++i) {
+    auto* buffer = static_cast<float*>(buffers[i]);
+    if (!instance.all_gather_fp32(instance.collective, buffer + instance.rank * words[i], buffer, words[i], stream))
+      return false;
+  }
+  return true;
+}
+
+std::int32_t launch(void* opaque, const RoutedExpertLaunchV1* request) noexcept;
+
+}  // namespace
+
+KernelStatusV1 launch_mxfp4_colsplit4(void* opaque, const RoutedColsplitLaunch& request) noexcept {
+  constexpr auto invalid = KernelStatusV1::invalid_launch;
+  constexpr auto failure = KernelStatusV1::launch_failure;
+  auto* instance = static_cast<Instance*>(opaque);
+  const auto* domain = request.domain;
+  const auto* shared = request.shared;
+  if (instance == nullptr || request.descriptor == nullptr || domain == nullptr || request.routes == nullptr ||
+      request.ordinals == nullptr || request.hidden == nullptr || request.route_weights == nullptr ||
+      request.partial == nullptr || request.workspace == nullptr || request.stream == nullptr ||
+      request.tokens == 0 || request.tokens > kMaxTokens || request.tokens > instance->capacity ||
+      request.route_count != request.tokens * kTopK || request.workspace_bytes != request.descriptor->workspace_bytes ||
+      request.workspace_bytes < request.tokens * kTokenWorkspace ||
+      reinterpret_cast<std::uintptr_t>(request.workspace) % 256 != 0 ||
+      !validate_node(opaque, request.descriptor, domain, nullptr))
+    return invalid;
+  if (shared != nullptr && (shared->w1 == nullptr || shared->w1_scale == nullptr || shared->w2 == nullptr ||
+                            shared->w2_scale == nullptr || shared->w3 == nullptr || shared->w3_scale == nullptr ||
+                            shared->output == nullptr))
+    return invalid;
+  // Each ordinal of the [tokens, 6] route matrix exactly once, validated
+  // before anything is enqueued (or gathered).
+  std::array<std::size_t, kTopK * kMaxTokens> route_of{};
+  std::array<bool, kTopK * kMaxTokens> seen{};
+  for (std::size_t i = 0; i < request.route_count; ++i) {
+    const auto& binding = request.routes[i];
+    const auto ordinal = request.ordinals[i];
+    if (binding.layer_id != domain->layer_id || binding.expert_id >= kExperts || binding.expected_generation == 0 ||
+        binding.device_block == nullptr || binding.block_bytes != mx::slot_bytes ||
+        binding.page_index == std::numeric_limits<std::size_t>::max() ||
+        reinterpret_cast<std::uintptr_t>(binding.device_block) % mx::alignment != 0 ||
+        ordinal >= request.route_count || seen[ordinal])
+      return invalid;
+    seen[ordinal] = true;
+    route_of[ordinal] = i;
+  }
+  for (std::size_t token = 0; token < request.tokens; ++token)
+    for (std::size_t a = 0; a < kTopK; ++a)
+      for (std::size_t b = 0; b < a; ++b)
+        if (request.routes[route_of[token * kTopK + a]].expert_id ==
+            request.routes[route_of[token * kTopK + b]].expert_id)
+          return invalid;
+  if (instance->nonfinite == nullptr &&
+      (cudaMalloc(&instance->nonfinite, sizeof(int)) != cudaSuccess ||
+       cudaMemset(instance->nonfinite, 0, sizeof(int)) != cudaSuccess))
+    return failure;
+  const auto stream = static_cast<cudaStream_t>(request.stream);
+  const kernels::SharedWeights weights =
+      shared != nullptr
+          ? kernels::SharedWeights{shared->w1, shared->w1_scale, shared->w2, shared->w2_scale, shared->w3, shared->w3_scale}
+          : kernels::SharedWeights{};
+  const kernels::SharedWeights* fused = shared != nullptr ? &weights : nullptr;
+  std::array<kernels::Token, kMaxTokens> tokens{};
+  std::array<void*, kMaxTokens> buffers{};
+  std::array<std::size_t, kMaxTokens> words{};
+  auto* workspace = static_cast<std::uint8_t*>(request.workspace);
+  for (std::size_t t = 0; t < request.tokens; ++t) {
+    std::array<std::size_t, kTopK> order{};
+    for (std::size_t slot = 0; slot < kTopK; ++slot) order[slot] = route_of[t * kTopK + slot];
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      const auto& left = request.routes[a];
+      const auto& right = request.routes[b];
+      return left.expert_id != right.expert_id ? left.expert_id < right.expert_id
+                                               : request.ordinals[a] < request.ordinals[b];
+    });
+    auto& token = tokens[t];
+    token.count = kTopK;
+    token.rank = instance->rank;
+    std::array<unsigned, kTopK> sorted{};
+    for (std::size_t i = 0; i < kTopK; ++i) {
+      token.blocks[i] = request.routes[order[i]].device_block;
+      token.ordinals[i] = static_cast<unsigned>(request.ordinals[order[i]] % kTopK);
+      sorted[i] = request.routes[order[i]].expert_id;
+    }
+    colsplit_n::route_group_ends(sorted.data(), kTopK, 4, token.group_end);
+    void* slice = workspace + t * kTokenWorkspace;
+    if (kernels::up(static_cast<const __nv_bfloat16*>(request.hidden) + t * kHidden,
+                    static_cast<const float*>(request.route_weights) + t * kTopK, token, fused, slice,
+                    stream) != cudaSuccess)
+      return failure;
+    buffers[t] = kernels::staging(slice);
+    words[t] = kernels::staging_words(fused != nullptr);
+  }
+  if (!gather(*instance, buffers.data(), words.data(), request.tokens, request.stream)) return failure;
+  for (std::size_t t = 0; t < request.tokens; ++t) {
+    void* slice = workspace + t * kTokenWorkspace;
+    float* row = static_cast<float*>(request.partial) + t * kHidden;
+    float* target = fused != nullptr ? kernels::pack(slice) + instance->rank * kernels::output_words(true)
+                                     : row + instance->rank * mx::down_rows;
+    if (kernels::down(tokens[t], fused, slice, target, instance->nonfinite, stream) != cudaSuccess) return failure;
+    buffers[t] = fused != nullptr ? static_cast<void*>(kernels::pack(slice)) : static_cast<void*>(row);
+    words[t] = kernels::output_words(fused != nullptr);
+  }
+  if (!gather(*instance, buffers.data(), words.data(), request.tokens, request.stream)) return failure;
+  if (fused != nullptr)
+    for (std::size_t t = 0; t < request.tokens; ++t)
+      if (kernels::unpack(kernels::pack(workspace + t * kTokenWorkspace), static_cast<float*>(request.partial) + t * kHidden,
+                          static_cast<__nv_bfloat16*>(shared->output) + t * kHidden, stream) != cudaSuccess)
+        return failure;
+  return KernelStatusV1::success;
+}
+
+namespace {
+// The generic routed entry: routes in [tokens, 6] ordinal order, the shared
+// Expert from the node's resident operands into outputs[1].
+std::int32_t launch(void* opaque, const RoutedExpertLaunchV1* request) noexcept {
+  if (request == nullptr || request->inputs == nullptr || request->outputs == nullptr ||
+      request->resident_operands == nullptr || request->tokens == 0 || request->tokens > kMaxTokens ||
+      request->route_count != request->tokens * kTopK)
+    return static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
+  std::array<std::uint32_t, kTopK * kMaxTokens> ordinals{};
+  for (std::size_t i = 0; i < request->route_count; ++i) ordinals[i] = static_cast<std::uint32_t>(i);
+  const RoutedColsplitShared shared{request->resident_operands[0], request->resident_operands[1],
+                                    request->resident_operands[2], request->resident_operands[3],
+                                    request->resident_operands[4], request->resident_operands[5],
+                                    request->outputs[1]};
+  RoutedColsplitLaunch split{request->descriptor, request->domain, request->routes, ordinals.data(),
+                             request->route_count, request->tokens, request->inputs[0], request->inputs[2],
+                             request->outputs[0], request->workspace, request->workspace_bytes, request->stream};
+  split.shared = &shared;
+  return static_cast<std::int32_t>(launch_mxfp4_colsplit4(opaque, split));
+}
+}  // namespace
+
+bool mxfp4_colsplit4_nonfinite(void* opaque) noexcept {
+  auto* instance = static_cast<Instance*>(opaque);
+  if (instance == nullptr || instance->nonfinite == nullptr) return false;
+  int value = 0;
+  if (cudaMemcpy(&value, instance->nonfinite, sizeof(value), cudaMemcpyDeviceToHost) != cudaSuccess) return true;
+  if (value != 0 && cudaMemset(instance->nonfinite, 0, sizeof(int)) != cudaSuccess) return true;
+  return value != 0;
+}
+
+PackageKernelDescriptor mxfp4_colsplit4_package_descriptor(std::uint32_t rank,
+                                                           std::size_t workspace_max_tokens) noexcept {
+  static const std::array<std::array<TensorViewDescriptor, 6>, 2> views = [] {
+    std::array<std::array<TensorViewDescriptor, 6>, 2> result{};
+    for (std::size_t v = 0; v < 6; ++v) {
+      result[0][v] = view(v, 0);
+      result[1][v] = view(v, 2);
+    }
+    return result;
+  }();
+  const auto& table = views[rank >= 2 ? 1 : 0];
+  return {mx::kernel_id, kTargetSm, mx::quantization_id, mx::slot_bytes, kTokenWorkspace,
+          table.data(), table.size(), mx::alignment, workspace_max_tokens};
+}
+
+const RoutedExpertKernelPluginV1& mxfp4_colsplit4_routed_plugin() noexcept {
+  static constexpr const char* ids[]{mx::kernel_id};
+  static const RoutedExpertKernelPluginV1 plugin{kernel_plugin_abi_v1, kPluginId, ids, 1, &validate_package,
+                                                 &create, &destroy, &validate_node, &launch, {}};
+  return plugin;
+}
+
+}  // namespace mirage::backends::deepseek_v41_ffn

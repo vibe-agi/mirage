@@ -168,12 +168,17 @@ typedef struct MirageV41PrefillColsplit {
   size_t block_bytes;  // the Expert pool's slot: colsplit_n::slot_bytes(world)
                        // (colsplit::slot_bytes / colsplit4::slot_bytes)
 } MirageV41PrefillColsplit;
-// Workspace of a colsplit context of `world` ranks (world 2: the nvfp4_v1
-// bytes; world 4 holds wider rank-major SwiGLU parts).
-size_t mirage_v41_prefill_ffn_workspace_bytes_colsplit(int world, int max_rows, int max_wave_pairs);
-// The context of split->world ranks (2 or 4); cudaErrorInvalidValue unless
-// rank < world, block_bytes is that world's slot and workspace_bytes covers
-// mirage_v41_prefill_ffn_workspace_bytes_colsplit(world, ...).
+// Workspace of a colsplit context: world and block_bytes select the Expert
+// package (world 2 + colsplit::slot_bytes: colsplit2 NVFP4, the nvfp4_v1
+// bytes; world 4 + mxfp4_colsplit4::slot_bytes: colsplit4 MXFP4, the served
+// TP4 experts; world 4 + colsplit4::slot_bytes: colsplit4 NVFP4). 0 otherwise.
+size_t mirage_v41_prefill_ffn_workspace_bytes_colsplit(int world, size_t block_bytes, int max_rows,
+                                                       int max_wave_pairs);
+// The context of split->world ranks (2 or 4) over the package block_bytes
+// selects (see above; the MXFP4 colsplit4 context needs no NVFP4 build);
+// cudaErrorInvalidValue unless rank < world, (world, block_bytes) is one of
+// those packages and workspace_bytes covers
+// mirage_v41_prefill_ffn_workspace_bytes_colsplit(world, block_bytes, ...).
 cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int max_wave_pairs,
                                                    int wave_target_pairs,
                                                    const MirageV41PrefillColsplit* split,

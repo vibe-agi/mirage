@@ -362,7 +362,7 @@ struct Run {
   void operator()() {
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
-    const auto bytes = mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, config.rows, config.ring);
+    const auto bytes = mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, c4::slot_bytes, config.rows, config.ring);
     Device workspace(bytes), branch(static_cast<std::size_t>(config.rows) * kHidden * 2);
     const MirageV41PrefillColsplit split{rank, peer, loopback_gather, nullptr, kWorld, c4::slot_bytes};
     MirageV41PrefillFfn* ffn{};
@@ -529,15 +529,15 @@ void bad_case(const Blocks& blocks, const Shared& shared, const Config& config, 
 int main() {
   check(cudaSetDevice(0), "device");
   const char* stage = std::getenv("MIRAGE_V41_NVFP4_STAGE_W2");
-  expect(mirage_v41_prefill_ffn_workspace_bytes_colsplit(2, 4096, 16384) ==
+  expect(mirage_v41_prefill_ffn_workspace_bytes_colsplit(2, cs::slot_bytes, 4096, 16384) ==
              mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend::nvfp4_v1, 4096, 16384),
          "world-2 workspace unchanged");
-  expect(mirage_v41_prefill_ffn_workspace_bytes_colsplit(4, 4096, 16384) >
+  expect(mirage_v41_prefill_ffn_workspace_bytes_colsplit(4, c4::slot_bytes, 4096, 16384) >
              mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend::nvfp4_v1, 4096, 16384),
          "world-4 workspace holds the wider SwiGLU parts");
   {
     // create() refuses a world, rank or block size that is not colsplit4's.
-    Device workspace(mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, 16, 1024));
+    Device workspace(mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, c4::slot_bytes, 16, 1024));
     Exchange exchange;
     Peer peer{&exchange, 0};
     for (const int change : {0, 1, 2, 3}) {
@@ -548,7 +548,7 @@ int main() {
       if (change == 3) split.world = 0;
       MirageV41PrefillFfn* ffn{};
       expect(mirage_v41_prefill_ffn_create_colsplit(16, 1024, 0, &split, workspace.data,
-                                                    mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, 16, 1024),
+                                                    mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, c4::slot_bytes, 16, 1024),
                                                     &ffn) == cudaErrorInvalidValue && ffn == nullptr,
              "create refuses a bad split " + std::to_string(change));
     }

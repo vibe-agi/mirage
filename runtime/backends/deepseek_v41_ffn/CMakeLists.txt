@@ -365,7 +365,8 @@ set(v41_long_context_sources
   cuda/sparse_attention_v41.cu cuda/decode_layer_v41.cu)
 add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
   cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu ${v41_long_context_sources}
-  ${generated_headers} src/nvfp4_plugin.cpp)
+  ${generated_headers} src/nvfp4_plugin.cpp
+  cuda/mxfp4_colsplit_v41.cu src/mxfp4_colsplit4_plugin.cpp)
 if(MIRAGE_V41_AOT_MODE STREQUAL "source")
   add_dependencies(mirage_deepseek_v41_ffn_plugin mirage_deepseek_v41_aot_verify)
   target_compile_definitions(mirage_deepseek_v41_ffn_plugin PRIVATE MIRAGE_V41_AOT_SOURCE_MODE=1)
