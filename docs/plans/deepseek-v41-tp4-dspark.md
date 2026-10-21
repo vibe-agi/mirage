@@ -108,24 +108,41 @@ rows [0, 640), [640, 1,280), [1,280, 1,792), [1,792, 2,304). W2 output rows are 
 - Per output column a rank keeps four group sums G_g, the official EP4 partials: sequential `__fadd_rn` over
   routes with expert in [96 g, 96 g + 96), ascending (expert id, ordinal). The routed output is R4(G_0..G_3),
   computed locally (no collective); the columns are then all-gathered.
-- Blocks are cut from the full NVFP4 1017 expert blocks by piece copies (no requantization), as colsplit2 was.
-- Kernel id `deepseek_v41.nvfp4_routed_expert.colsplit4.v1`, layout `mirage.nvfp4.cutlass.sm121.colsplit4.v1`.
+- **Served format (decision 2026-10-21): the official MXFP4 experts** (`fp4-e2m1-ue8m0-group32-v1`, official
+  W4A8 arithmetic), cut by piece copies from the official checkpoint tensors (no requantization, no NVFP4
+  conversion: no NVFP4 1017 blocks exist and converting would change numerics). Kernel id
+  `deepseek_v41.fp4_routed_expert.colsplit4.v1`, layout `mirage.mxfp4.sm121.colsplit4.v1`, uniform slot
+  5,050,368 B (payload 5,048,320 B on ranks 0/1, 4,352,000 B on ranks 2/3). The NVFP4 colsplit4 code exists but
+  is not served.
+
+### 3.2 The world-4 LM head (decision 2026-10-21)
+
+No gemvx twin reproduces cuBLAS at the 32,320-row quarter: torch's `F.linear` on GB10 runs cuBLAS gemv algo 13
+option 75, which cuBLAS selects only with a ≥ 32 MiB workspace (a 4 MiB workspace selects option 11), and no
+candidate chain/slice order matched option 75 (probe `v41_lm_head_order_probe`, plus an extended per-lane search).
+So the world-4 plan holds the official ParallelHead's FP32 quarter (BF16 rows widened exactly, +331 MB per rank),
+and the decode node and the span head call `cublasGemmEx(T, N, 32320, 1, 5120, FP32, pedantic)` with a 32 MiB
+workspace, one row at a time (verify rows equal one-row decode by construction). Cost: one FP32 quarter read per
+row (~2.7 ms at 250 GB/s instead of ~1.3 ms for BF16), which matters for DSpark verify spans; deriving option 75's
+order and replacing the call by a w-row twin is the follow-up before T-B.
 
 ## 4. Memory per rank (Rule H)
 
+Computed by the TP4 profile (`deepseek_v41_tp_profile.py`) and recomputed by the serve's admission:
+
 | Term | GB |
 | --- | ---: |
-| MemTotal | 130.66 |
-| OS floor (16 GiB) + external baseline | 17.18 + ≤ 3 |
-| Routed experts, all 15,360 blocks resident (≤ 5.35 MB each + alignment) | ≤ 82.2 (ranks 0/1), ≤ 71 (2/3) |
-| Resident dense + attention + LM head quarter + embed quarter | ≈ 4.5 |
-| DSpark drafter (T-B): 384 colsplit4 blocks + dense | ≈ 2.3 |
-| Session state: 1M main + 3 × 128K side slots + checkpoints | ≈ 5.5 |
-| CUDA, NCCL (1 MiB buffers, 4 channels), workspaces, staging | ≈ 4 |
-| **Remainder on rank 0 (also runs the frontend)** | **≈ 11** |
+| MemTotal (per host, 127.6 GiB) | 130.66 |
+| MemAvailable floor (8 GiB OS + 8 GiB reserve) + external baseline (rank 0: 3, ranks 1–3: 2) | 17.18 + 3 / 2 |
+| Routed experts: 15,360 resident blocks + a 384-slot stream ring (kept: the native store write-combines the Arena only for a streaming pool) | 79.51 |
+| Resident image (dense, attention, FP32 LM head quarter, embed quarter, literals) | ≈ 4.97 |
+| Four resident 1M state banks | ≈ 13.5 |
+| CUDA, NCCL, R4 staging (4 × 8 MiB), workspaces | ≈ 2–4 |
+| **Headroom above the floor** | **≈ 3.5 (rank 0), ≈ 5.6 (ranks 1–3)** |
 
-Everything is resident: no Expert paging, prewarm loads all blocks at start (the adaptive-full rule from
-`4b70b98` applies unchanged).
+Everything is resident: no Expert paging, prewarm loads all blocks at start. The DSpark drafter (≈ 2.3 GB per
+rank) does not fit rank 0 as configured; T-B needs a smaller state bank (fewer or shorter resident banks) or a
+smaller drafter share on rank 0.
 
 ## 5. References and gates
 
