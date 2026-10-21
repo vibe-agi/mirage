@@ -97,3 +97,25 @@ service in its usual start time.
 Known gap: the frontend has no TP-group provenance variant yet, so the TP4
 frontend runs without `MIRAGE_TARGET_MANIFEST`; the target is admitted
 natively on every rank (and the serve logs its digest at readiness).
+
+## Persistence (installed 2026-10-22)
+
+The deployment survives a power cycle without operator steps:
+
+- **Routes** for the rank-2 session-star link live in NetworkManager (`nmcli con modify ... +ipv4.routes`):
+  `roce-primary` on spark-2a59 (`10.10.23.0/24 via 10.10.12.21`) and `mirage-ring-20261020-enp1s0f1np1` on
+  spark-bc70 (`10.10.12.0/24 via 10.10.23.21`).
+- **Forwarding** on spark-33bb: `/etc/systemd/system/mirage-ring-forward.service` (runs after Docker, puts two
+  ACCEPT rules in Docker's `DOCKER-USER` chain, which Docker never flushes).
+- **Service**: follower containers r1–r3 have `--restart unless-stopped`; rank 0 + frontend is the enabled user
+  unit `mirage-tp4-20261022-v1.service` on spark-2a59 (`~/tp4-persist/tp4-autostart.sh`: waits for the ring
+  links and the rank-2 route, drops the page cache, runs `frontend.py`; `Restart=on-failure`). Lingering is on.
+  Because that unit file exists, `tp4.sh start` (which uses `systemd-run` under the same name) is replaced by
+  `docker start` of r3, r2, r1 and `systemctl --user start mirage-tp4-20261022-v1.service`; `stop`, `status`
+  and `rollback` work unchanged.
+- **MemTotal**: profiles pin `TP4_MEM_TOTAL_BYTES` (130,560,000,000), below every host's reading; a host's
+  MemTotal moves by a few KB across boots and admission requires host >= profile.
+- **Cabling**: the ring is port0↔port0 / port1↔port1 alternating (2a59p0–33bb p0, 33bb p1–bc70 p1,
+  bc70 p0–c4e4 p0, c4e4 p1–2a59 p1). After any cable work, measure `ib_write_bw` in both directions on every
+  link: a node whose cables were re-seated live can come back with a ~13 Gb/s outbound limit, cleared by
+  rebooting that node with the cables attached.
