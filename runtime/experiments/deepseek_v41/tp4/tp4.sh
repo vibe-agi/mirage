@@ -25,6 +25,7 @@ CONF=$1
 COMMAND=$2
 # shellcheck source=/dev/null
 source "$CONF"
+EXTRA_RANK_ENV=("${EXTRA_RANK_ENV[@]:-}")  # optional per-rank env (autoresearch: e.g. MIRAGE_RUNTIME_STEP_TIMING=2)
 for name in GENERATION RELEASE_DIR IMAGE NCCL_LIB_DIR NCCL_LIB_SHA256 PORT SERVER_ADDR UNIT \
             FRONTEND_RUNTIME_DIR TOKENIZER API_KEY_FILE CURRENT_UNIT CURRENT_FRONTEND; do
   [ -n "${!name:-}" ] || { echo "tp4: $name is not set in $CONF" >&2; exit 2; }
@@ -238,8 +239,9 @@ for m in json.load(open(os.path.join(stage, "mounts.json")))["mounts"]:
              MIRAGE_SESSION_AUX_POSITIONS=0 MIRAGE_V41_CURSOR_STDIO=1 MIRAGE_V4_SAMPLER_EAGER=1 \
              MIRAGE_V41_LOOKAHEAD=0 MIRAGE_V41_PREFILL_LOOKAHEAD=0 MIRAGE_V41_CED=1 MIRAGE_V41_PREFILL_OVERLAP=1 \
              MIRAGE_V41_JOINT_ROWS=0 MIRAGE_V41_SPECULATE=0 MIRAGE_V41_NVFP4_PAIRED_GATHERED_QUANT=0 \
-             MIRAGE_V41_EXPERT_BACKEND=mxfp4 MIRAGE_V41_SHARED_SPLIT=0 MIRAGE_TP2_ACTIVATION_DEADLINE_S=1800; do
-    argv+=(--env "$env")
+             MIRAGE_V41_EXPERT_BACKEND=mxfp4 MIRAGE_V41_SHARED_SPLIT=0 MIRAGE_TP2_ACTIVATION_DEADLINE_S=1800 \
+             "${EXTRA_RANK_ENV[@]}"; do
+    [ -n "$env" ] && argv+=(--env "$env")
   done
   argv+=("--entrypoint=$RELEASE_DIR/serve" "$IMAGE" "$stage/activation.json" --serve-session
          --cluster "$locals" "$peers" "$ports" "$RELEASE_DIR/peer.key" "$deployment" "$nonce")

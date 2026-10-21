@@ -47,3 +47,6 @@ CURRENT_UNIT=mirage-adaptive32k-20261021.service
 CURRENT_FRONTEND=/home/null/mirage-four-spark-20261021/adaptive32k-20261021-v1/frontend.py
 CURRENT_CONTAINERS=(spark-2a59:mirage-adaptive32k-r0 spark-33bb:mirage-adaptive32k-r1
                     spark-c4e4:mirage-adaptive32k-r2 spark-bc70:mirage-adaptive32k-r3)
+
+# autoresearch: extra env for every rank container (empty = none)
+EXTRA_RANK_ENV=()
