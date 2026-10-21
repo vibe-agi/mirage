@@ -1,8 +1,9 @@
-"""colsplit4 Expert packages derived from (tiny) verified EP2 packages.
+"""colsplit4 geometry exercised through the EP2-pack derivation library (CPU).
 
-NVFP4 (the colsplit4 interface): the colsplit2 test's EP2 fixture with real
-block geometry and valid scale swizzles. MXFP4 (the proposal over the official
-1017 blocks): synthetic packs in the registered native layout.
+Library-level only: TP4 production packages come from the official safetensors
+(tests/test_deepseek_v41_tp4_experts.py); no CLI derives them from EP2 packs.
+NVFP4: the earlier mirror of M4's header, over the colsplit2 EP2 fixture.
+MXFP4: the selected TP4 layout, over synthetic packs in the native layout.
 """
 
 from __future__ import annotations
@@ -10,8 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -29,14 +28,6 @@ REPO = Path(__file__).resolve().parents[1]
 
 def _sha(data) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _cli(*arguments):
-    env = dict(os.environ, PYTHONPATH=f"{REPO / 'src'}:{REPO}")
-    out = subprocess.run([sys.executable, "-m", "runtime.experiments.deepseek_v41.nvfp4.colsplit",
-                          *arguments], cwd=REPO, env=env, capture_output=True, text=True)
-    assert out.returncode == 0, out.stderr
-    return json.loads(out.stdout)
 
 
 # ---- NVFP4 colsplit4 ----------------------------------------------------------
@@ -97,16 +88,6 @@ def test_nvfp4_rank_packages_are_literal_cuts_with_rank_descriptors(nvfp4):
                 assert sum(p["length"] for p in parts) == source[role]["length"]
             else:
                 assert all(p == source[role] for p in parts)
-
-
-def test_nvfp4_cli_derives_and_verifies_one_rank(nvfp4, tmp_path):
-    root, sources, outputs, results, _ = nvfp4
-    ep2 = ["--ep2-rank0", str(root / "ep2-rank0"), "--ep2-rank1", str(root / "ep2-rank1")]
-    summary = _cli("derive-colsplit4", *ep2, "--rank", "2", "--output-root", str(tmp_path / "cli"),
-                   "--buffered-io", "--reserve-gib", "0", "--workers", "2")
-    assert summary["ranks"]["2"]["pack_sha256"] == results[2]["pack_sha256"]
-    assert _cli("verify-colsplit4", *ep2, "--rank", "2", "--package", str(tmp_path / "cli/rank2"),
-                "--workers", "2")["verified"] is True
 
 
 # ---- MXFP4 proposal over the official 1017 blocks -------------------------------
@@ -199,10 +180,6 @@ def test_mxfp4_proposal_packages_are_literal_cuts(mxfp4, tmp_path):
             assert (w1["shape"], w1["sources"][0]["offset"]) == ([count, 5120], 1000 + begin * 2560)
         assert c.verify_colsplit_package(outputs[rank], rank, sources, layout_sha256=layout_sha, workers=2,
                                          direct_io=False, geometry=c.COLSPLIT4_MXFP4_GEOMETRY)["verified"]
-    summary = _cli("derive-colsplit4", "--format", "mxfp4", "--ep2-rank0", str(root / "ep2-rank0"),
-                   "--ep2-rank1", str(root / "ep2-rank1"), "--rank", "3", "--output-root",
-                   str(tmp_path / "cli"), "--buffered-io", "--reserve-gib", "0", "--workers", "2")
-    assert summary["ranks"]["3"]["pack_sha256"] == results[3]["pack_sha256"]
     index, pack = sources[1]
     broken = tmp_path / "broken.pack"
     data = bytearray(pack.read_bytes())

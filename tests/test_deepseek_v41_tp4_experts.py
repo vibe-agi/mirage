@@ -161,3 +161,31 @@ def test_grid_rejects_wrong_shapes(checkpoint):
                                               "routed_expert", ExpertKey(0, 0)))
     with pytest.raises(MirageError):
         tx.expert_tensor_grid([bad])
+
+
+def test_cli_verifies_shards_then_derives_and_verifies_from_the_checkpoint(checkpoint, tmp_path, monkeypatch,
+                                                                         capsys):
+    import sys
+    from runtime.experiments.deepseek_v41.nvfp4 import colsplit as cli
+    root, grid, manifest, _, fulls = checkpoint
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    identity = dict(IDENTITY, source_manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest())
+    monkeypatch.setattr(cli, "tp4_official_experts", lambda source, path: (grid, identity, manifest))
+
+    def run(*arguments):
+        monkeypatch.setattr(sys, "argv", ["colsplit", *arguments])
+        cli.main()
+        return json.loads(capsys.readouterr().out)
+
+    common = ["--source", str(root), "--manifest", str(manifest_path)]
+    receipt = tmp_path / "shards.json"
+    assert run("verify-official-shards", *common, "--output", str(receipt))["shards"] == 2
+    summary = run("derive-colsplit4", *common, "--shard-receipt", str(receipt), "--rank", "1",
+                  "--rank", "3", "--output-root", str(tmp_path / "out"), "--buffered-io",
+                  "--reserve-gib", "0", "--workers", "2")
+    assert sorted(summary["ranks"]) == ["1", "3"]
+    pack = (tmp_path / "out/rank3/experts.pack").read_bytes()
+    assert pack[:LAYOUT.slot_bytes] == LAYOUT.block(fulls[(0, 0)], 3)
+    assert run("verify-colsplit4", *common, "--shard-receipt", str(receipt), "--rank", "3",
+               "--package", str(tmp_path / "out/rank3"), "--workers", "2")["verified"] is True
