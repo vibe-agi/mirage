@@ -31,7 +31,8 @@ build() {
 }
 
 release() {
-  local serve=/home/null/tp4-agents/main/out/native/experiments/deepseek_v41/serve/mirage_deepseek_v41_serve
+  local serve; serve=$(ssh -o BatchMode=yes $BC "find /home/null/tp4-agents/main/out/native -type f -name mirage_deepseek_v41_serve | head -1")
+  [ -n "$serve" ] || { echo "serve binary not found in the bc70 build tree" >&2; exit 1; }
   local sha; sha=$(ssh -o BatchMode=yes $BC "sha256sum $serve | cut -d' ' -f1")
   echo "serve $sha" >&2
   # 1. serve binary to every host (12 MB; bc70 -> ring -> peers, 2a59 via c4e4)
