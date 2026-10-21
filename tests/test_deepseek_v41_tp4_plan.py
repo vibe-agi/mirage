@@ -225,7 +225,7 @@ def test_tp4_kernels_ownership_identity_and_workspace(native, plans, rank):
     workspace = deepseek_v41_workspace_bytes(tp_world=4)
     for node in plan["nodes"]:
         assert node["workspace_bytes"] == workspace[node["kernel_id"]]
-    assert workspace[TP4_KERNELS["experts"]] == 52_480 + 32_000  # routed + folded shared
+    assert workspace[TP4_KERNELS["experts"]] == 91_392  # M4: routed + folded shared, per token
     assert not any("shared_expert" in kernel for kernel in workspace)
     assert all(workspace[TP4_KERNELS[k]] == 8 * 1024**2
                for k in ("window", "full", "reindex", "reuse"))
@@ -251,13 +251,13 @@ def test_tp4_kernels_ownership_identity_and_workspace(native, plans, rank):
                           "decode_w2_rows": [1280 * rank, 1280]},
         "reduction": "r4-rank-ordered-fold-v1",
         "collectives": {
-            "embedding": "bf16-r4-all-reduce", "engram_rows": "bf16-rank0-broadcast-plus-zero",
+            "embedding": "bf16-r4-all-reduce", "engram_rows": "bf16-r4-all-reduce",
             "index_score": "bf16-r4-all-reduce", "wo_b": "fp32-r4-all-reduce",
             "routed_experts": "fp32-all-gather-columns",
             "routed_activation": "bf16-all-gather-columns",
             "shared_expert": "fused-into-routed-gathers", "lm_head": "fp32-all-gather"},
         "engram_row_store": ("verified-random-access-artifact-v1" if rank == 0
-                             else "rank0-broadcast-v1"),
+                             else "peer-contributes-zero-v1"),
         "attention_profile": "flash_1017_v1",
     }
 

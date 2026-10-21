@@ -40,7 +40,8 @@ def test_group_profiles_hold_every_expert_block_on_every_rank(plans):  # noqa: F
                                             colsplit.TP4_EXPERTS.quantization_id, 15360, 384, 15360)
         assert profile["activation"]["io"]["queue_depth"] == 15360 + 384
         assert profile["activation"]["limits"]["positions"] == 1_048_576
-        assert profile["side_slots"] == 3 and profile["side_positions"] == 131_072
+        assert profile["side_slots"] == 0 and profile["resident_states"] == 4
+        assert {t["name"]: t["bytes"] for t in profile["memory_budget"]["terms"]}["runtime_state_bank"] > 0
         totals = profile["totals"]
         assert totals["expert_arena_bytes"] == (15360 + 384) * colsplit.TP4_EXPERTS.slot_bytes
         assert totals["headroom_bytes"] > 0
