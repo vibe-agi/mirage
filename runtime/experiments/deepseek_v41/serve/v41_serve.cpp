@@ -64,6 +64,8 @@
 #include "package_runtime_adapter.hpp"
 #include "strict_json.hpp"
 #include "target_manifest.hpp"
+#include "tp_group_target.hpp"
+#include "tp4_expert_format.hpp"
 #include "fail_stop.hpp"
 #include "loopback_collective.hpp"
 #include "memory_guard.hpp"
@@ -95,6 +97,7 @@
 
 #include <cuda.h>
 #include <fcntl.h>
+#include <link.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -635,6 +638,38 @@ constexpr mirage::TensorViewDescriptor expert_views[]{
      {160, 1, 0, 0}},
 };
 
+// ---- TP4 routed Experts (colsplit4) -----------------------------------------
+namespace tp4 = prefill::tp4;
+// The world-4 routed-Expert kernels this build links (module M4), by kernel
+// id. Admission accepts only tp4::expert_format (the MXFP4 colsplit4 cut of
+// the official blocks); until M4 registers that kernel here, a TP4 start
+// fails before NCCL with "not linked". Each launch computes this rank's rows
+// of every route and all-gathers the 1,280-column parts itself, with the
+// shared Expert's rows fused into the same two gathers.
+struct Tp4ExpertKernel final {
+  std::string_view kernel_id;
+  const mirage::RoutedExpertKernelPluginV1& (*plugin)() noexcept;
+  mirage::PackageKernelDescriptor (*package)(std::uint32_t rank, std::size_t workspace_max_tokens) noexcept;
+  mirage::KernelStatusV1 (*launch)(void* instance, const native::RoutedColsplitLaunch&) noexcept;
+  bool (*nonfinite)(void* instance) noexcept;
+};
+constexpr std::array<Tp4ExpertKernel, 1> tp4_expert_kernels{{
+    {native::colsplit4::kernel_id, &native::nvfp4_colsplit4_routed_plugin,
+     &native::nvfp4_colsplit4_package_descriptor, &native::launch_nvfp4_colsplit,
+     &native::nvfp4_owner_nonfinite},
+}};
+const Tp4ExpertKernel* tp4_expert_kernel(std::string_view kernel_id) noexcept {
+  for (const auto& kernel : tp4_expert_kernels)
+    if (kernel.kernel_id == kernel_id) return &kernel;
+  return nullptr;
+}
+const Tp4ExpertKernel& require_tp4_expert_kernel(std::string_view kernel_id) {
+  const auto* kernel = tp4_expert_kernel(kernel_id);
+  require(kernel != nullptr, "V4.1 TP4 routed Expert kernel " + std::string(kernel_id) +
+                                 " is not linked in this build (module M4)");
+  return *kernel;
+}
+
 // This rank's routed Experts, in one of two modes chosen by the pool's kernel:
 // - EP2 (deepseek_v41.nvfp4_routed_expert.v1 / fp4): of every Router top-6 it
 //   acquires and runs only the ids it owns ([192 rank, 192 rank + 192),
@@ -647,6 +682,10 @@ constexpr mirage::TensorViewDescriptor expert_views[]{
 //   __fadd_rn(A, B) (A over ids < 192 and B over the rest, each in that same
 //   order: exactly today's y0 + y1); an in-place FP32 all-gather of the two
 //   halves replaces the all-reduce.
+// - TP4 (world 4, colsplit4): this rank's rows of all 384 Experts; the
+//   Tp4ExpertKernel launch completes every token's partial row (four group
+//   sums folded in rank order, then the column all-gather), with the shared
+//   Expert's rows fused in (its six operands are the routed node's).
 class OwnerStore final : public model::ExpertStorePort {
  public:
   // Host scratch of the store (the Rule-H budget's expert_store_scratch term).
@@ -664,32 +703,43 @@ class OwnerStore final : public model::ExpertStorePort {
       selected_domains_[domain.layer_id]=true;
     }
     const auto contract = local_.contract();
+    if (activation_->tensor_parallel_world == tp4::world) {
+      tp4_kernel_ = &require_tp4_expert_kernel(contract.kernel_id);
+      require(plan.max_sessions == 1 && activation_->tensor_parallel_rank < tp4::world &&
+                  activation_->all_gather_fp32 != nullptr &&
+                  contract.kernel_id == tp4::expert_format.kernel_id &&
+                  contract.quantization_id == tp4::expert_format.quantization_id &&
+                  contract.block_bytes == tp4::expert_format.slot_bytes && contract.target_sm == "sm_121" &&
+                  contract.block_alignment == 4096 && contract.supports_routed_launch,
+              "V4.1 TP4 store requires one session, a world-4 activation and the colsplit4 contract");
+    }
     nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
     colsplit_ = contract.kernel_id == native::colsplit::kernel_id;
-    require(plan.max_sessions == 1 &&
-                activation_->tensor_parallel_world == tp2::kPairTpWorld &&
-                activation_->tensor_parallel_rank < activation_->tensor_parallel_world &&
-                (colsplit_ ? activation_->all_gather_fp32 != nullptr
-                           : activation_->all_reduce_fp32 != nullptr),
+    require(tp4_kernel_ != nullptr ||
+                (plan.max_sessions == 1 &&
+                 activation_->tensor_parallel_world == tp2::kPairTpWorld &&
+                 activation_->tensor_parallel_rank < activation_->tensor_parallel_world &&
+                 (colsplit_ ? activation_->all_gather_fp32 != nullptr
+                            : activation_->all_reduce_fp32 != nullptr)),
             "V4.1 EP store requires one session and a TP2 activation");
-    if (colsplit_) begin_ = 0;
+    if (colsplit_ || tp4_kernel_) begin_ = 0;
     for (const auto& domain : plan.routed_domains)
       require(domain.expert_id_start == 0 && domain.expert_count == 384 &&
                   domain.top_k == top_k &&
-                  (colsplit_ ? domain.owned_expert_start == 0 &&
+                  (colsplit_ || tp4_kernel_ ? domain.owned_expert_start == 0 &&
                                    domain.owned_expert_count == domain.expert_count
                              : (domain.owned_expert_count == domain.expert_count ||
                                 (domain.owned_expert_start == begin_ &&
                                  domain.owned_expert_count == native::ep2_experts_per_rank))),
               "V4.1 routed domain ownership is not this rank's");
-    require((nvfp4_ || colsplit_ || contract.kernel_id == "deepseek_v41.fp4_routed_expert.v1") &&
+    require(tp4_kernel_ || ((nvfp4_ || colsplit_ || contract.kernel_id == "deepseek_v41.fp4_routed_expert.v1") &&
                 contract.target_sm == "sm_121" &&
                 (colsplit_ ? contract.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" &&
                                  contract.block_bytes == native::colsplit::slot_bytes &&
                                  contract.workspace_bytes_per_token == 11'149'568
                  : nvfp4_ ? contract.quantization_id == "nvfp4-e2m1-e4m3-group16-w4a4-v1" && contract.block_bytes == 19'910'656 && contract.workspace_bytes_per_token == 11'149'568
                           : contract.quantization_id == "fp4-e2m1-ue8m0-group32-v1" && contract.block_bytes == 18'800'640 && contract.workspace_bytes_per_token == 52'480) &&
-                contract.block_alignment == 4096 && contract.supports_routed_launch,
+                contract.block_alignment == 4096 && contract.supports_routed_launch),
             "V4.1 routed Expert contract differs");
     const std::string kernel(contract.kernel_id), sm(contract.target_sm),
         quantization(contract.quantization_id);
@@ -700,11 +750,13 @@ class OwnerStore final : public model::ExpertStorePort {
     auto package = legacy_package;
     if (nvfp4_) package = mirage::experiments::deepseek_v41::dual_node::nvfp4_package_descriptor({contract.block_bytes, contract.workspace_bytes_per_token, contract.block_alignment, contract.workspace_max_tokens, {0,6'635'528,13'271'056}, {5'898'240,5'898'240,5'898'240}, {737'280,737'280,737'280}});
     if (colsplit_) package = native::nvfp4_colsplit_package_descriptor(contract.workspace_max_tokens);
+    if (tp4_kernel_) package = tp4_kernel_->package(rank_, contract.workspace_max_tokens);
     const char* reason{};
     instance_.reset(plugin().create(activation_.get(), &package, &reason));
     require(instance_ != nullptr,
             reason == nullptr ? "V4.1 EP Plugin activation failed" : reason);
     if (colsplit_) collective_timing_.label = "routed_fp32_allgather";
+    if (tp4_kernel_) collective_timing_.label = "routed_colsplit4_launch_and_gathers";
     keys_.reserve(bindings_.size());
     spec_keys_.reserve(12);
     if (lookahead_.on && lookahead_.cap != 0 && lookahead_.async) {
@@ -860,7 +912,24 @@ class OwnerStore final : public model::ExpertStorePort {
         ++count;
       }
     }
-    if (colsplit_) {
+    if (tp4_kernel_) {
+      // Every route is bound; the launch gathers its own outputs (stream order).
+      require(count == request.route_ids.size() && launch.descriptor->resident_operand_count == 6 &&
+                  launch.descriptor->output_count == 2 && launch.resident_operands != nullptr,
+              "V4.1 TP4 routed node differs (6 shared operands, routed and shared outputs)");
+      const native::RoutedColsplitShared shared{
+          launch.resident_operands[0], launch.resident_operands[1], launch.resident_operands[2],
+          launch.resident_operands[3], launch.resident_operands[4], launch.resident_operands[5],
+          launch.outputs[1]};
+      const native::RoutedColsplitLaunch split{
+          launch.descriptor, request.domain,   bindings_.data(), ordinals_.data(),
+          count,             launch.tokens,    launch.inputs[0], launch.inputs[2],
+          launch.outputs[0], launch.workspace, request.workspace_bytes, launch.stream, &shared};
+      collective_timing_.before(launch.stream);
+      require(tp4_kernel_->launch(instance_.get(), split) == mirage::KernelStatusV1::success,
+              "V4.1 TP4 colsplit4 launch failed");
+      collective_timing_.after(launch.stream, launch.tokens);
+    } else if (colsplit_) {
       // owns() admits every id: every route is bound, in route order.
       require(count == request.route_ids.size(), "V4.1 column-split route binding differs");
       const native::RoutedColsplitLaunch split{
@@ -943,6 +1012,8 @@ class OwnerStore final : public model::ExpertStorePort {
     // ranks together check exactly what both EP2 owners checked.
     require(!(nvfp4_ || colsplit_) || !native::nvfp4_owner_nonfinite(instance_.get()),
             "V4.1 NVFP4 owner produced a nonfinite routed partial");
+    require(!tp4_kernel_ || !tp4_kernel_->nonfinite(instance_.get()),
+            "V4.1 TP4 colsplit4 launch produced a nonfinite routed partial");
   }
   // Rank 0's opt-in route log (outlives the runtime; null when off).
   void set_route_log(RouteLog* log) noexcept { log_ = log; }
@@ -954,10 +1025,11 @@ class OwnerStore final : public model::ExpertStorePort {
   // EP2: this rank's 192 ids; column split: every id (the package holds this
   // rank's column half of all 384 Experts).
   [[nodiscard]] bool owns(std::uint32_t expert) const noexcept {
-    return colsplit_ || (expert >= begin_ && expert - begin_ < native::ep2_experts_per_rank);
+    return colsplit_ || tp4_kernel_ || (expert >= begin_ && expert - begin_ < native::ep2_experts_per_rank);
   }
   [[nodiscard]] const mirage::RoutedExpertKernelPluginV1& plugin() const noexcept {
-    return colsplit_ ? native::nvfp4_colsplit_routed_plugin()
+    return tp4_kernel_ ? tp4_kernel_->plugin()
+           : colsplit_ ? native::nvfp4_colsplit_routed_plugin()
            : nvfp4_  ? native::nvfp4_routed_plugin()
                      : native::routed_plugin();
   }
@@ -1070,6 +1142,7 @@ class OwnerStore final : public model::ExpertStorePort {
   std::thread speculator_;
   std::uint32_t rank_{}, begin_{};
   bool nvfp4_{}, colsplit_{};
+  const Tp4ExpertKernel* tp4_kernel_{};  // world 4 only
   std::unique_ptr<void, mirage::DestroyRoutedKernelV1> instance_{nullptr,
     noop_destroy};
   std::array<mirage::RoutedExpertBindingV1, 16 * top_k> bindings_{};
@@ -1109,6 +1182,8 @@ struct Rank final {
   std::shared_ptr<OwnerStore> store;
   std::unique_ptr<model::ModelRuntime> runtime;
   std::optional<TargetManifestV1> target_manifest;
+  // World 4: the admitted TP group target (target_manifest stays empty).
+  std::optional<prefill::TpGroupTarget> group_target;
 
   // Releases the runtime (and its pool) after the Engram row service lost its
   // pressure target.
@@ -1123,7 +1198,12 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
                                     std::shared_ptr<Context> context,
                                     const Collectives& collectives, bool serving,
                                     const std::optional<TargetManifestV1>* bootstrap_target,
-                                    const prefill::AdmittedPipelineRank* pipeline) {
+                                    const prefill::AdmittedPipelineRank* pipeline,
+                                    const prefill::TpGroupTarget* group = nullptr) {
+  // World 4 serves only an admitted TP group target; world 2 never does.
+  require((collectives.world == tp4::world) == (group != nullptr) && !(group && pipeline),
+          "V4.1 world " + std::to_string(collectives.world) +
+              (group ? " cannot serve a TP group target" : " requires a TP group target (MIRAGE_TARGET_MANIFEST)"));
   std::optional<TargetManifestV1> target_manifest;
   if (bootstrap_target != nullptr) target_manifest=*bootstrap_target;
   else if (const char* target = pipeline?nullptr:std::getenv("MIRAGE_TARGET_MANIFEST"); target != nullptr && *target != '\0')
@@ -1137,6 +1217,7 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   result->rank = rank;
   if(pipeline) result->pipeline_admission=*pipeline;
   result->target_manifest = target_manifest;
+  if (group) result->group_target = *group;
   result->context = context;
   result->platform =
       std::make_shared<gpu::CudaExecutionPlatform>(gpu::make_cuda_runtime_api());
@@ -1168,6 +1249,11 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   const auto register_plugins=[&](prefill::V41AttentionProfile attention) {
     activation.attention_profile=attention;
     result->registry.register_resident_plugin(native::resident_plugin(), result->activation);
+    if (group) {  // the colsplit4 kernel only: no EP2/colsplit2 fallback at world 4
+      result->registry.register_routed_expert_plugin(require_tp4_expert_kernel(group->kernel_id).plugin(),
+                                                     result->activation);
+      return;
+    }
     result->registry.register_routed_expert_plugin(native::routed_plugin(), result->activation);
     result->registry.register_routed_expert_plugin(native::nvfp4_routed_plugin(), result->activation);
     result->registry.register_routed_expert_plugin(native::nvfp4_colsplit_routed_plugin(), result->activation);
@@ -1176,6 +1262,11 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
     pipeline->verify_unchanged();
     activation.lookahead_enabled=pipeline->activation().profile.at("scheduling").at("lookahead").get<bool>();
     register_plugins(pipeline->attention_profile);
+  } else if (group) {
+    // Every rank holds rows of all 384 Experts: no lookahead reads.
+    activation.lookahead_enabled = false;
+    static_cast<void>(prefill::admit_tp_group_rank(manifest, *group, rank, prefill::host_mem_total_bytes(),
+                                                   register_plugins));
   } else prefill::admit_rank_execution(manifest,target_manifest,rank,
       std::getenv("MIRAGE_V41_EXPERT_BACKEND"),register_plugins);
   auto* raw = result.get();
@@ -1200,10 +1291,11 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
       engram_owner ? engram_row_cache_bytes : 0,
       [raw, &hash](std::span<const model::BoundModelArtifact> artifacts) {
         if (raw->rank != 0 || (raw->pipeline_admission && raw->pipeline_admission->spec.stage!=0)) return;
-        const auto expected_model = raw->pipeline_admission ? std::string_view(raw->pipeline_admission->activation().source_model_id) : raw->target_manifest ? std::string_view(raw->target_manifest->model_id) : std::string_view(model_id);
-        const auto expected_revision = raw->pipeline_admission ? std::string_view(raw->pipeline_admission->activation().source_revision) : raw->target_manifest ? std::string_view(raw->target_manifest->source_revision) : std::string_view("dba1be0a40aa45a94ad051997016db3960a90277");
+        const auto& group_target = raw->group_target;
+        const auto expected_model = group_target ? std::string_view(group_target->model_id) : raw->pipeline_admission ? std::string_view(raw->pipeline_admission->activation().source_model_id) : raw->target_manifest ? std::string_view(raw->target_manifest->model_id) : std::string_view(model_id);
+        const auto expected_revision = group_target ? std::string_view(group_target->source_revision) : raw->pipeline_admission ? std::string_view(raw->pipeline_admission->activation().source_revision) : raw->target_manifest ? std::string_view(raw->target_manifest->source_revision) : std::string_view("dba1be0a40aa45a94ad051997016db3960a90277");
         // TargetManifestV1 validates the immutable NVFP4 source identity above.
-        const std::string expected_source_layout = raw->pipeline_admission ? raw->pipeline_admission->activation().source_layout_sha256 : raw->target_manifest && raw->target_manifest->schema_version == 3
+        const std::string expected_source_layout = group_target ? group_target->source_layout_sha256 : raw->pipeline_admission ? raw->pipeline_admission->activation().source_layout_sha256 : raw->target_manifest && raw->target_manifest->schema_version == 3
             ? *raw->target_manifest->source_layout_sha256 : raw->target_manifest
             ? "9012923e7790b530f55b80917f76652aca9c43e5eb23fa9c5a593830cb4870c5"
             : "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b";
@@ -1216,7 +1308,8 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // resident_device_image term.
   const std::size_t device_budget =
       (facts.resident_bytes + (2ULL << 20) + (1ULL << 20) - 1) & ~((1ULL << 20) - 1);
-  const bool device_resident = pipeline || std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY") != nullptr;
+  // The TP4 profile budgets the device image (resident_device_image).
+  const bool device_resident = pipeline || group || std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY") != nullptr;
   model::ResidentImageFactory resident_factory;
   if (device_resident) {
     resident_factory.additional_allocation_bytes = device_budget;
@@ -1311,7 +1404,12 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   result->pool->set_speculation_chunks(static_cast<std::size_t>(spec_chunks));
   // A planned prewarm (adaptive full residency) completes before readiness.
   // wait_prewarm() also returns when the cache fills early, so the snapshot
-  // must show every planned Block read and ready, with no failed read.
+  // must show every planned Block read and ready, with no failed read. TP4
+  // has no Expert paging: all 15,360 colsplit4 blocks are planned.
+  if (group)
+    require(result->pool->snapshot().prewarm_planned == tp4::expert_blocks,
+            "V4.1 TP4 requires a full Expert prewarm (" + std::to_string(tp4::expert_blocks) + " blocks), planned " +
+                std::to_string(result->pool->snapshot().prewarm_planned));
   if (const auto planned = result->pool->snapshot().prewarm_planned; planned != 0) {
     const auto prewarm_started = Clock::now();
     result->pool->wait_prewarm();
@@ -1329,6 +1427,16 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
               << (seconds > 0 ? gib / seconds : 0.0) << " GiB/s)" << std::endl;
   }
   const auto snapshot = result->pool->snapshot();
+  if (group) {
+    // Rule H at activation: nothing is allocated after this point.
+    const auto available = tp2::mem_available_bytes();
+    std::cerr << "V4.1 TP4 rank " << rank << " Rule H after activation: mem_available_gib="
+              << available / double(tp4::gib) << " floor_gib=" << tp4::mem_available_floor_bytes / double(tp4::gib)
+              << " ready_pages=" << snapshot.ready_pages << std::endl;
+    require(available >= tp4::mem_available_floor_bytes,
+            "Rule H: rank " + std::to_string(rank) + " MemAvailable " + std::to_string(available) +
+                " B after activation is below the 16 GiB floor");
+  }
   std::cerr << "V4.1 rank " << rank << " activated in "
             << std::chrono::duration<double>(Clock::now() - started).count()
             << " s: expert_pages=" << snapshot.expert_pages
@@ -1350,8 +1458,8 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
 
 std::unique_ptr<Rank> activate_rank(std::uint32_t rank,const fs::path& manifest,
     std::shared_ptr<Context> context,const Collectives& hooks,bool serving=false,
-    const std::optional<TargetManifestV1>* target=nullptr) {
-  return activate_resources(rank,manifest,std::move(context),hooks,serving,target,nullptr);
+    const std::optional<TargetManifestV1>* target=nullptr,const prefill::TpGroupTarget* group=nullptr) {
+  return activate_resources(rank,manifest,std::move(context),hooks,serving,target,nullptr,group);
 }
 
 // ---- one step / generation ----------------------------------------------------
@@ -1967,7 +2075,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   // the provider. Clean close is explicit after the replica has finished.
   std::unique_ptr<prefill::ResidentMetrics> metrics;
   const auto metrics_config = prefill::ResidentMetricsConfig::from_environment(
-      resident && !resident_gate, rank.rank);
+      resident && !resident_gate, rank.rank, rank.activation->tensor_parallel_world);
   if (metrics_config.enabled()) {
     metrics = std::make_unique<prefill::ResidentMetrics>(metrics_config, [&rank, &prefill] {
       require(rank.pool != nullptr, "resident metrics Expert store unavailable");
@@ -2091,20 +2199,33 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       if (metrics) metrics->close();
       if (resident_gate) {
         const auto memory = rank.runtime->state_bank_memory();
-        std::cerr << "v41_resident_gate_memory rank=1 diagnostics=aggregate bank_bytes=" << memory.total_bytes
+        std::cerr << "v41_resident_gate_memory rank=" << rank.rank << " diagnostics=aggregate bank_bytes=" << memory.total_bytes
                   << " checkpoint_bytes=" << states.reserved_bytes() << " binds=" << binds
                   << " bind_history_copy_bytes=" << bind_copy_bytes << std::endl;
         for (std::size_t slot=0; slot<resident_port->count(); ++slot) {
           const auto snapshot = resident_port->snapshot(slot);
-          std::cerr << "v41_resident_gate_snapshot rank=1 slot=" << slot << " generation=" << snapshot.generation
+          std::cerr << "v41_resident_gate_snapshot rank=" << rank.rank << " slot=" << slot << " generation=" << snapshot.generation
                     << " position=" << snapshot.position << " capacity=" << snapshot.max_positions << std::endl;
         }
-        std::cerr << "v41_resident_gate_close rank=1 proof=" << proof << std::endl;
+        std::cerr << "v41_resident_gate_close rank=" << rank.rank << " proof=" << proof << std::endl;
       }
       return proof;
     }
     replica.negotiate();
     warm_up_session(replica);
+    if (rank.group_target) {
+      // Rule H at readiness: every host of the group keeps 16 GiB available
+      // after activation and the warm-up's lazy allocations.
+      const auto local = tp2::mem_available_bytes();
+      const auto followers = replica.peer_memory();
+      require(followers.has_value(), "V4.1 TP4 combined follower health unavailable");
+      std::cerr << "V4.1 TP4 Rule H after warm-up: rank0_mem_available_gib=" << local / double(tp4::gib)
+                << " min_follower_mem_available_gib=" << followers->available / double(tp4::gib)
+                << " follower_refuse=" << followers->refuse << std::endl;
+      require(local >= tp4::mem_available_floor_bytes && followers->available >= tp4::mem_available_floor_bytes &&
+                  !followers->refuse,
+              "Rule H: a TP4 host is below 16 GiB MemAvailable after warm-up");
+    }
     if(joint_limit) {
       for(const auto width:std::array<std::size_t,2>{2,joint_limit}) {
         std::array<service::JointDecodeRow,prefill::max_span_rows> rows{};
@@ -2122,6 +2243,10 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     if (resident_gate) {
       require(resident && resident_port->count()>=2, "resident gate requires at least two states");
       prefill::run_resident_gate(replica, vocab, guard, std::cerr);
+      if (const auto followers = replica.peer_memory())
+        std::cerr << "v41_resident_gate_health followers=" << (link ? link->followers() : 0)
+                  << " min_follower_mem_available=" << followers->available << " refuse=" << followers->refuse
+                  << " cancel=" << followers->cancel << std::endl;
       const auto memory = rank.runtime->state_bank_memory();
       std::cerr << "v41_resident_gate_memory rank=0 diagnostics=aggregate bank_bytes=" << memory.total_bytes
                 << " checkpoint_bytes=" << states.reserved_bytes()
@@ -2142,6 +2267,10 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       begin_stats = [&](std::string_view) { stats->begin(replica); };
       end_stats = [&](std::string_view id) { return stats->end(replica, id); };
     } else std::cerr << "V4.1 resident diagnostics=aggregate request_stats=off" << std::endl;
+    if (rank.group_target)
+      std::cerr << "V4.1 TP4 readiness: target " << rank.group_target->sha256
+                << " admitted natively on every rank; no frontend provenance variant exists for a TP group yet"
+                << std::endl;
     std::optional<service::SessionBackendInfo::Provenance> provenance;
     std::string ready_model = model_id;
     if (rank.target_manifest) {
@@ -2272,7 +2401,7 @@ Arguments parse(int argc, char** argv) {
   // Reject an explicit metrics opt-in for generate/legacy/gate modes before
   // activation. File creation and initial snapshots remain session-owned.
   static_cast<void>(prefill::ResidentMetricsConfig::from_environment(
-      args[1] == "--serve-session" && prefill::resident_state_count() != 0, 0));
+      args[1] == "--serve-session" && prefill::resident_state_count() != 0, 0, tp2::kPairTpWorld));
   const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
   if (cursor_env && std::string_view(cursor_env) == "1")
     require(args[1] == "--serve-session" && prefill::resident_state_count() != 0 &&
@@ -2334,12 +2463,109 @@ std::uint64_t fnv1a(std::span<const std::int64_t> values) {
   return hash;
 }
 
+// World 4 runs the patched NCCL 2.30.7 ring build (docs/plans/deepseek-v41-
+// tp4-dspark.md §1), loaded exactly once, with the ring settings the Rule H
+// collectives term was sized for (4 channels, 1 MiB buffers, every
+// connection made at communicator init).
+void require_tp4_nccl() {
+  struct Setting final { const char* name; const char* value; };
+  constexpr Setting settings[]{{"NCCL_SWITCHLESS_RING_ONLY", "1"}, {"NCCL_ALGO", "Ring"}, {"NCCL_PROTO", "^LL128"},
+                               {"NCCL_MIN_NCHANNELS", "4"},        {"NCCL_MAX_NCHANNELS", "4"},
+                               {"NCCL_BUFFSIZE", "1048576"},       {"NCCL_RUNTIME_CONNECT", "0"},
+                               {"NCCL_NET_PLUGIN", "none"},        {"NCCL_IB_SUBNET_AWARE_ROUTING", "1"}};
+  for (const auto& setting : settings) {
+    const char* actual = std::getenv(setting.name);
+    require(actual != nullptr && std::string_view(actual) == setting.value,
+            std::string("V4.1 TP4 requires ") + setting.name + "=" + setting.value + " (tp4/tp4-ring.env)");
+  }
+  int version{};
+  require(ncclGetVersion(&version) == ncclSuccess && version == 23007,
+          "V4.1 TP4 requires NCCL 2.30.7 (the patched ring build), loaded " + std::to_string(version));
+  std::vector<std::string> loaded;
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, std::size_t, void* data) {
+        const std::string_view name = info->dlpi_name != nullptr ? info->dlpi_name : "";
+        if (name.find("libnccl") != std::string_view::npos)
+          static_cast<std::vector<std::string>*>(data)->emplace_back(name);
+        return 0;
+      },
+      &loaded);
+  require(loaded.size() == 1, "V4.1 TP4 requires exactly one loaded NCCL library, found " +
+                                  std::to_string(loaded.size()));
+  std::error_code error;
+  const auto resolved = fs::canonical(loaded.front(), error);
+  require(!error && resolved.filename() == "libnccl.so.2.30.7",
+          "V4.1 TP4 NCCL library is not libnccl.so.2.30.7: " + loaded.front());
+  std::cerr << "V4.1 TP4 NCCL " << version << " " << resolved.string() << " NCCL_IB_HCA="
+            << (std::getenv("NCCL_IB_HCA") ? std::getenv("NCCL_IB_HCA") : "(unset)") << " NCCL_SOCKET_IFNAME="
+            << (std::getenv("NCCL_SOCKET_IFNAME") ? std::getenv("NCCL_SOCKET_IFNAME") : "(unset)") << std::endl;
+}
+
+std::string hex_digest(std::span<const std::byte> bytes) {
+  std::string out;
+  constexpr char digits[] = "0123456789abcdef";
+  for (const auto byte : bytes) {
+    const auto v = std::to_integer<unsigned>(byte);
+    out += digits[v >> 4];
+    out += digits[v & 15];
+  }
+  return out;
+}
+
+// SHA-256 of the running executable: a TP group target's release_build_id
+// names the serve bytes every rank must execute.
+std::string executable_sha256() {
+  std::ifstream input("/proc/self/exe", std::ios::binary);
+  require(static_cast<bool>(input), "cannot read /proc/self/exe");
+  mirage::detail::Sha256 hash;
+  std::vector<char> buffer(std::size_t{1} << 20);
+  while (input) {
+    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    if (const auto count = input.gcount(); count > 0)
+      hash.update(reinterpret_cast<const std::byte*>(buffer.data()), static_cast<std::size_t>(count));
+  }
+  const auto digest = hash.finish();
+  return hex_digest(digest);
+}
+
 int run_cluster(const Arguments& args) {
   const auto world = configured_world();
   const auto rank = configured_rank(world);
   auto endpoints=args.cluster;
   std::optional<TargetManifestV1> bootstrap_target;
-  if (const char* path=std::getenv("MIRAGE_TARGET_MANIFEST"); path!=nullptr && *path!='\0') {
+  std::optional<prefill::TpGroupTarget> group_target;
+  std::optional<prefill::TpGroupRankBudget> group_budget;
+  const char* target_path = std::getenv("MIRAGE_TARGET_MANIFEST");
+  if (world == tp4::world) {
+    // The whole rank stage is admitted before NCCL: a wrong package, profile,
+    // budget or kernel fails here, not after the group has formed.
+    require(target_path != nullptr && *target_path != '\0' && prefill::is_tp_group_target(target_path),
+            "V4.1 world 4 requires MIRAGE_TARGET_MANIFEST naming a TP group target");
+    group_target = prefill::read_tp_group_target(target_path);
+    require(group_target->tp_world == world, "V4.1 TP group target world differs from MIRAGE_V41_TP_WORLD");
+    require(executable_sha256() == group_target->release_build_id,
+            "V4.1 TP4 serve executable differs from the target's release_build_id");
+    static_cast<void>(require_tp4_expert_kernel(group_target->kernel_id));
+    group_budget = prefill::admit_tp_group_rank(args.activation, *group_target, rank, prefill::host_mem_total_bytes());
+    const auto& b = *group_budget;
+    std::cerr << "V4.1 TP4 rank " << rank << " Rule H: mem_total=" << b.mem_total_bytes
+              << " floor=" << b.os_floor_bytes << " external=" << b.external_baseline_bytes
+              << " available=" << b.available_bytes << " fixed_steady=" << b.fixed_steady_state_bytes
+              << " expert_slots=" << b.expert_slots << "+" << b.stream_slots << " arena=" << b.expert_arena_bytes
+              << " headroom=" << b.headroom_bytes << " ceiling=" << b.cuda_uma_ceiling_bytes
+              << " collectives=" << b.collectives_bytes << " (R4 staging " << tp4::r4_staging_bytes << ")"
+              << std::endl;
+    require_tp4_nccl();
+    require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == 4,
+            "V4.1 TP4 serves four resident banks (MIRAGE_SESSION_RESIDENT_STATES=4, side slots 0)");
+    for (auto& endpoint : endpoints) {
+      const auto nonce = endpoint.connection;
+      endpoint.connection = prefill::tp_group_connection(nonce, *group_target);
+      std::cerr << "V4.1 TP4 operator_connection=" << hex_digest(nonce)
+                << " wire_connection=" << hex_digest(endpoint.connection) << std::endl;
+    }
+  } else if (target_path!=nullptr && *target_path!='\0') {
+    const char* path = target_path;
     bootstrap_target=read_target_manifest(path);
     const auto& target=*bootstrap_target;
     if (prefill::attention_profile_for(target)==prefill::V41AttentionProfile::flash_1017_v1) {
@@ -2372,6 +2598,7 @@ int run_cluster(const Arguments& args) {
             << " NCCL_RUNTIME_CONNECT=" << std::getenv("NCCL_RUNTIME_CONNECT")
             << " NCCL_MAX_NCHANNELS=" << std::getenv("NCCL_MAX_NCHANNELS")
             << " activation_deadline_s=" << tp2::activation_timeout().count() << std::endl;
+  const auto before_collectives = tp2::mem_available_bytes();
   auto context = std::make_shared<Context>();
   using Collective = tp2::SpmdCollective<wire::PeerConnection>;
   std::cerr << (rank != 0 ? "V4.1 TP rank " + std::to_string(rank) + " waiting for rank 0"
@@ -2391,6 +2618,21 @@ int run_cluster(const Arguments& args) {
   // before activation measures MemAvailable (Rule H).
   Collective collective(links, rank, world, shared_split, &tp2::cuda_reduction_device(),
                         tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline);
+  if (group_budget) {
+    // Rule H: the CUDA context, every NCCL connection (NCCL_RUNTIME_CONNECT=0)
+    // and the R4 staging are now allocated; together they must fit the
+    // declared cuda_context_collectives term.
+    static_assert(tp4::r4_chunk_bytes == tp2::spmd_reduce_chunk_bytes);
+    const auto after = tp2::mem_available_bytes();
+    const auto used = before_collectives > after ? before_collectives - after : 0;
+    std::cerr << "V4.1 TP4 rank " << rank << " Rule H collectives: measured=" << used
+              << " staging=" << collective.staging_bytes() << " declared=" << group_budget->collectives_bytes
+              << " mem_available_gib=" << after / double(tp4::gib) << std::endl;
+    require(collective.staging_bytes() == tp4::r4_staging_bytes && used <= group_budget->collectives_bytes,
+            "Rule H: CUDA context + NCCL + R4 staging (" + std::to_string(used) +
+                " B) exceed the declared cuda_context_collectives term (" +
+                std::to_string(group_budget->collectives_bytes) + " B)");
+  }
   std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready shared_split="
             << shared_split << " world=" << collective.world() << std::endl;
   // Until finish(): the peer's death (also during activation) or an NCCL
@@ -2405,7 +2647,7 @@ int run_cluster(const Arguments& args) {
                           shared_split ? &Collective::side_gather_fp32 : nullptr,
                           collective.world(), &Collective::broadcast};
   auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate || args.joint_gate,
-                               &bootstrap_target);
+                               &bootstrap_target, group_target ? &*group_target : nullptr);
   const auto inputs =
       binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
   std::uint64_t proof{};
