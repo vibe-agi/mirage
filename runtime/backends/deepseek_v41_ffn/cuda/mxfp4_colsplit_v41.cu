@@ -309,34 +309,46 @@ __device__ __forceinline__ bool resolve_route(const std::int32_t* ids_in, const 
   for (int i = 0; i < 6; ++i) {
     ids[i] = ids_in[i];
     ok = ok && ids[i] >= 0 && ids[i] < 384;
+  }
+  // Rank by counting (ids are unique within a valid token, so the ranks are
+  // a permutation): the same ascending-id order as the host path's sort, with
+  // every index a compile-time constant (registers, no local memory).
+  int rank_of[6];
 #pragma unroll
-    for (int j = 0; j < i; ++j) ok = ok && ids[j] != ids[i];
+  for (int i = 0; i < 6; ++i) {
+    int rank = 0;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+      rank += (ids[j] < ids[i]) ? 1 : 0;
+      ok = ok && (i == j || ids[j] != ids[i]);
+    }
+    rank_of[i] = rank;
   }
   if (!ok) {
     if (threadIdx.x == 0) atomicOr(status, status_invalid_route);
     return false;
   }
-  // Ascending expert id (unique, so the ordinal tie-break never applies);
-  // the host path's std::sort of the same keys yields the same order.
-  unsigned order[6] = {0, 1, 2, 3, 4, 5};
 #pragma unroll
-  for (int i = 1; i < 6; ++i) {
-    const unsigned key = order[i];
-    int j = i - 1;
-    while (j >= 0 && ids[order[j]] > ids[key]) {
-      order[j + 1] = order[j];
-      --j;
+  for (int k = 0; k < 6; ++k) {
+    int id = 0;
+    unsigned ordinal = 0;
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+      id = rank_of[i] == k ? ids[i] : id;
+      ordinal = rank_of[i] == k ? static_cast<unsigned>(i) : ordinal;
     }
-    order[j + 1] = key;
+    route.blocks[k] = static_cast<const std::uint8_t*>(table[id]);
+    route.ordinals[k] = ordinal;
   }
-  std::uint32_t sorted[6];
+  // group_end[g] = the routes with expert id below (g + 1) * 96
+  // (colsplit_n::route_group_ends on the sorted ids).
 #pragma unroll
-  for (int i = 0; i < 6; ++i) {
-    route.blocks[i] = static_cast<const std::uint8_t*>(table[ids[order[i]]]);
-    route.ordinals[i] = order[i];
-    sorted[i] = static_cast<std::uint32_t>(ids[order[i]]);
+  for (int g = 0; g < 4; ++g) {
+    unsigned end = 0;
+#pragma unroll
+    for (int i = 0; i < 6; ++i) end += ids[i] < (g + 1) * 96 ? 1U : 0U;
+    route.group_end[g] = end;
   }
-  n::route_group_ends(sorted, 6U, 4U, route.group_end);
   return true;
 }
 
