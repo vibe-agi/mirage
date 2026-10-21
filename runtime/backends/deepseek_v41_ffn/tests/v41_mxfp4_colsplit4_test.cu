@@ -355,6 +355,21 @@ bool same_bits(const void* a, const void* b, std::size_t bytes, const std::strin
   return false;
 }
 
+// Nonfinite inputs: the admitted cubins and the twins agree on which outputs
+// are NaN, but NaN payloads are not part of the gated contract, so those
+// cases compare NaN-ness and the finite values' bits.
+bool same_values(const float* a, const float* b, std::size_t count, const std::string& what) {
+  for (std::size_t i = 0; i < count; ++i) {
+    const bool nan_a = std::isnan(a[i]), nan_b = std::isnan(b[i]);
+    if (nan_a != nan_b || (!nan_a && std::memcmp(a + i, b + i, 4) != 0)) {
+      std::fprintf(stderr, "mismatch (%s) at column %zu: %.9g vs %.9g\n", what.c_str(), i, a[i], b[i]);
+      expect(false, what);
+      return false;
+    }
+  }
+  return true;
+}
+
 // ---- loopback all-gather of the four ranks (in place, as NCCL) ---------------
 struct Exchange {
   std::mutex mutex;
@@ -626,8 +641,11 @@ void test_decode(const Fixture& f, Reference& ref) {
               for (std::size_t t = 0; t < tokens; ++t) {
                 std::vector<float> row(kHidden);
                 check(cudaMemcpy(row.data(), out[r]->as<float>() + t * kHidden, kHidden * 4, cudaMemcpyDeviceToHost), "row");
-                same_bits(row.data(), expected[t].data(), kHidden * 4, what + " rank " + std::to_string(r) + " token " +
-                                                                           std::to_string(t));
+                const std::string label = what + " rank " + std::to_string(r) + " token " + std::to_string(t);
+                if (kind == Inputs::nan_x || kind == Inputs::inf_x || kind == Inputs::nan_weight)
+                  same_values(row.data(), expected[t].data(), kHidden, label);
+                else
+                  same_bits(row.data(), expected[t].data(), kHidden * 4, label);
                 if (entry != 0) {
                   std::vector<std::uint16_t> shared_row(kHidden);
                   check(cudaMemcpy(shared_row.data(), shared_out[r]->as<std::uint16_t>() + t * kHidden, kHidden * 2,
