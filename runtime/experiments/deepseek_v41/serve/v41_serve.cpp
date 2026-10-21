@@ -173,6 +173,13 @@ void cuda(CUresult status, const char* what) {
   throw std::runtime_error(std::string("V4.1 ") + what + " (" + (name ? name : "CUDA error") + ")");
 }
 
+// MIRAGE_V41_TP4_WINDOWS (unset or 1: the decode dispatches every routed
+// layer through its prepared device-routed Window; 0: the host route path).
+bool tp4_windows_enabled() {
+  const char* value = std::getenv("MIRAGE_V41_TP4_WINDOWS");
+  return value == nullptr || std::string_view(value) != "0";
+}
+
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t vocab = 129280;
 constexpr std::size_t top_k = 6;
@@ -1857,13 +1864,6 @@ v4st::Config state_config() {
 }
 
 // MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP=N (tests only; unset or 0: off).
-// MIRAGE_V41_TP4_WINDOWS (unset or 1: the decode dispatches every routed
-// layer through its prepared device-routed Window; 0: the host route path).
-bool tp4_windows_enabled() {
-  const char* value = std::getenv("MIRAGE_V41_TP4_WINDOWS");
-  return value == nullptr || std::string_view(value) != "0";
-}
-
 std::uint64_t test_fail_step() {
   const char* text = std::getenv("MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP");
   if (!text || !*text) return 0;

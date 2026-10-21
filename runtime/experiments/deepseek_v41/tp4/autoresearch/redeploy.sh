@@ -67,7 +67,38 @@ release() {
   echo "not ready in 20 min" >&2; return 1
 }
 
+# The pillar's kernel gates (code mutations): on spark-bc70 with the service
+# stopped (gpu_gate.sh skips below 22 GiB MemAvailable). Exit 1 on any failure.
+gates() {
+  local G=/home/null/tp4-agents/main/gpu_gate.sh B=backends/deepseek_v41_ffn S=experiments/deepseek_v41/serve rc=0 line
+  while read -r line; do
+    [ -n "$line" ] || continue
+    local out; out=$(ssh -o BatchMode=yes $BC "$G $line" 2>&1 | tail -1)
+    echo "$out"
+    echo "$out" | grep -q " rc=0 " || rc=1
+  done <<EOF
+mx_decode $B/mirage_deepseek_v41_mxfp4_colsplit4_test --decode
+mx_prefill $B/mirage_deepseek_v41_mxfp4_colsplit4_test --prefill
+fp8_gemv $B/mirage_deepseek_v41_fp8_gemv_test --cubins=$B/resident-aot/cubins
+lc_partial8 $B/mirage_deepseek_v41_long_context_test --only=partial8
+twins_tp4 $B/mirage_deepseek_v41_gemvx_storage_twins_test --only-tp4
+tp_group_target $S/mirage_deepseek_v41_tp_group_target_test
+EOF
+  return $rc
+}
+
+# Before a stage/release mutation: per host the rank's activation.json and
+# tp4-profile.json, the release serve and target.json, under
+# /home/null/mirage-tp4/snapshots/<name>/ (never overwritten).
+snapshot() {
+  local name=$1
+  for spec in "spark-2a59 0" "spark-33bb 1" "spark-bc70 2" "spark-c4e4 3"; do set -- $spec
+    ssh -o BatchMode=yes null@$1 "set -e; D=/home/null/mirage-tp4/snapshots/$name; [ ! -e \$D ] || { echo \"$1: \$D exists\" >&2; exit 1; }; mkdir -p \$D; cp -p /home/null/tp4-deploy/rank$2/activation.json /home/null/tp4-deploy/rank$2/tp4-profile.json $REL/serve $REL/target.json \$D/ && ls \$D | tr '\n' ' ' && echo"
+  done
+}
+
 case "${1:-all}" in
   build) build ;; release) release ;; all) build; release ;;
-  *) echo "usage: redeploy.sh build|release|all" >&2; exit 2 ;;
+  gates) gates ;; snapshot) snapshot "${2:?snapshot name}" ;;
+  *) echo "usage: redeploy.sh build|release|all|gates|snapshot NAME" >&2; exit 2 ;;
 esac
