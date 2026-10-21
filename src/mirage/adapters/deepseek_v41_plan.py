@@ -40,31 +40,41 @@ from . import deepseek_v41_nvfp4_colsplit as colsplit
 from .deepseek_v41 import DeepseekV41Contract, DeepseekV41SourceTensor
 from .deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
 
-# Tensor-parallel world: DEEPSEEK_V41_TP_WORLD or MIRAGE_V41_TP_WORLD (even, [2,64]).
-# Plan/colsplit layouts admit 2 until multi-Spark R2; larger values fail closed.
-def _configured_tp_world() -> int:
-    text = os.environ.get("DEEPSEEK_V41_TP_WORLD") or os.environ.get("MIRAGE_V41_TP_WORLD") or "2"
+# Tensor-parallel world: DEEPSEEK_V41_TP_WORLD or MIRAGE_V41_TP_WORLD.
+# Admitted: 2 (two-host TP2, frozen digests) and 4 (four-Spark TP4,
+# docs/plans/deepseek-v41-tp4-dspark.md §3); other values fail closed.
+DEEPSEEK_V41_TP_WORLDS = (2, 4)
+
+
+def configured_deepseek_v41_tp_world(environ=None) -> int:
+    """The configured world; the Plan variable wins over the serve variable."""
+    environ = os.environ if environ is None else environ
+    text = environ.get("DEEPSEEK_V41_TP_WORLD") or environ.get("MIRAGE_V41_TP_WORLD") or "2"
     try:
         value = int(text, 10)
     except ValueError as exc:
         raise MirageError(
-            "DEEPSEEK_V41_TP_WORLD/MIRAGE_V41_TP_WORLD must be an even integer in [2, 64] "
+            "DEEPSEEK_V41_TP_WORLD/MIRAGE_V41_TP_WORLD must be 2 or 4 "
             f"(unset defaults to 2); got {text!r}"
         ) from exc
-    if value < 2 or value > 64 or value % 2 != 0:
+    if value not in DEEPSEEK_V41_TP_WORLDS:
         raise MirageError(
-            "DEEPSEEK_V41_TP_WORLD/MIRAGE_V41_TP_WORLD must be an even integer in [2, 64] "
+            "DEEPSEEK_V41_TP_WORLD/MIRAGE_V41_TP_WORLD must be 2 or 4 "
             f"(unset defaults to 2); got {value}"
-        )
-    if value != 2:
-        raise MirageError(
-            f"DEEPSEEK_V41_TP_WORLD={value} needs multi-Spark R2 (column-split-N / EP factoring); "
-            "admitted now: 2"
         )
     return value
 
 
-DEEPSEEK_V41_TP_WORLD = _configured_tp_world()
+DEEPSEEK_V41_TP_WORLD = configured_deepseek_v41_tp_world()
+
+
+def _world(tp_world: object = None) -> int:
+    """An explicit world (2 or 4), or the configured default."""
+    if tp_world is None:
+        return DEEPSEEK_V41_TP_WORLD
+    if type(tp_world) is not int or tp_world not in DEEPSEEK_V41_TP_WORLDS:
+        raise MirageError("DeepSeek tensor-parallel world must be 2 or 4")
+    return tp_world
 # Admitted serving capacities (design §3.6 / §4.4 U4); every RoPE table is a
 # prefix of the proven 1,048,576-row literal.
 DEEPSEEK_V41_POSITION_CAPACITIES = (65_536, 131_072, 524_288, 1_048_576)
@@ -93,12 +103,35 @@ _ATTENTION_KERNEL = {
 _EMBEDDING_KERNEL = "deepseek_v41.embedding.tp2_local.v1"
 _ENGRAM_KERNEL = "deepseek_v41.engram_streamed.tp2_local.v1"
 _LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp2_local.v2"
+_SHARED_KERNEL = "deepseek_v41.fp8_shared_expert.v1"
+# TP4 (world 4): today's TP2 ids with tp2 -> tp4 and h16x2 -> h16x1 (16 local
+# heads, one CSA2 launch). The shared expert is column split four ways, so its
+# node takes rank views and has its own id; routed experts are colsplit4.
+_TP4_ATTENTION_KERNEL = {
+    kind: (f"deepseek_v41.attention.{kind}.tp4_local_h16x1_index32.v2"
+           if kind in _INDEX_REPLICATED_KINDS else
+           f"deepseek_v41.attention.{kind}.tp4_local_h16x1.v2")
+    for kind in ("window", "full", "reindex", "reuse")
+}
+_TP4_EMBEDDING_KERNEL = "deepseek_v41.embedding.tp4_local.v1"
+_TP4_ENGRAM_KERNEL = "deepseek_v41.engram_streamed.tp4_local.v1"
+_TP4_LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp4_local.v2"
+_TP4_SHARED_KERNEL = "deepseek_v41.fp8_shared_expert.tp4_local.v1"
+_TP4_EXPERT_KERNEL = colsplit.COLSPLIT4.kernel_id
+_TP4_EXPERT_QUANTIZATION = colsplit.COLSPLIT4.quantization_id
+# Declared for the native modules to confirm (M3/M4): TP4 attention keeps the
+# TP2 8 MiB (fewer local heads need no more); the colsplit4 node keeps the
+# MXFP4 decode slice (52,480 B: the full-row FP8 activation and scales have the
+# same size; gathered activations live in collective buffers); shared keeps
+# 32,000 B.
+_TP4_EXPERT_WORKSPACE_BYTES = 52_480
+_TP4_SHARED_WORKSPACE_BYTES = 32_000
 # Resident sources that never enter a rank Package: routed Experts live in the
 # Expert pools, Engram tables are random-access artifacts, bias_vl is vision.
 _NON_RESIDENT_ROLES = frozenset(("engram.embed.weight", "engram.embed.scale", "router.bias_vl"))
 
 
-def deepseek_v41_workspace_bytes() -> dict[str, int]:
+def deepseek_v41_workspace_bytes(*, tp_world: int | None = None) -> dict[str, int]:
     """Exact per-session C1 workspace of every node kernel (Memory Rule H1/H3).
 
     These are the selected sm_121 rank-local Plugin's declared, context-length
@@ -109,6 +142,21 @@ def deepseek_v41_workspace_bytes() -> dict[str, int]:
     # largest admitted capacity (mirage_v41_decode_layer_workspace_bytes(2^20)
     # = 3,486,464 B), so the value does not grow with context (H3).
     attention = 8 * 1024**2
+    if _world(tp_world) == 4:
+        return {
+            "deepseek_v41.ngram_hash.v1": 1024,
+            _TP4_EMBEDDING_KERNEL: 0,
+            _TP4_ENGRAM_KERNEL: 128 * 1024,
+            **{kernel: attention for kernel in _TP4_ATTENTION_KERNEL.values()},
+            "deepseek_v41.ffn_prepare.v1": 5 * 1024**2,
+            "deepseek_v41.router_sqrtsoftplus_top6.v1": 4 * 1024**2 + 4_608,
+            _TP4_EXPERT_KERNEL: _TP4_EXPERT_WORKSPACE_BYTES,
+            _TP4_SHARED_KERNEL: _TP4_SHARED_WORKSPACE_BYTES,
+            "deepseek_v41.ffn_finish.v1": 0,
+            "deepseek_v41.final_norm.v1": 0,
+            _TP4_LM_HEAD_KERNEL: 0,
+            "deepseek_v41.greedy_argmax.v1": 0,
+        }
     return {
         "deepseek_v41.ngram_hash.v1": 1024,
         _EMBEDDING_KERNEL: 0,
@@ -132,9 +180,21 @@ def _check_attention_profile(attention_profile: str, *, column_split: bool = Fal
         raise MirageError("1017 native attention requires EP2")
 
 
+def _check_tp4(attention_profile: str, column_split: bool) -> None:
+    # TP4 is defined for the official 1017 checkpoint only; its routed experts
+    # are always colsplit4 (no EP4 or colsplit2 variant).
+    if attention_profile != "flash_1017_v1" or column_split:
+        raise MirageError("DeepSeek TP4 requires the 1017 attention profile (colsplit4 experts)")
+
+
 def deepseek_v41_rank_graph_variant(tp_rank: int, *, column_split: bool = False,
-                                    attention_profile: str = "september_v1") -> str:
-    _rank(tp_rank)
+                                    attention_profile: str = "september_v1",
+                                    tp_world: int | None = None) -> str:
+    if _world(tp_world) == 4:
+        _rank(tp_rank, 4)
+        _check_tp4(attention_profile, column_split)
+        return f"deepseek-v41-flash-1017-text-decode-tp4-rank{tp_rank}"
+    _rank(tp_rank, 2)
     _check_attention_profile(attention_profile, column_split=column_split)
     if attention_profile == "flash_1017_v1":
         return f"deepseek-v41-flash-1017-text-decode-tp2-rank{tp_rank}"
@@ -143,20 +203,59 @@ def deepseek_v41_rank_graph_variant(tp_rank: int, *, column_split: bool = False,
     return f"deepseek-v41-flash-text-decode-tp2-rank{tp_rank}"
 
 
+def _tp4_provider_contract(rank: int) -> dict[str, object]:
+    """The TP4 provider contract (docs/plans/deepseek-v41-tp4-dspark.md §1, §3).
+
+    Official ``world_size=4`` shards plus the declared substitutions: S5
+    ``index32`` (whole Indexer projections; decode uses heads [8 r, +8)), the
+    exact shared-expert column split, colsplit4 routed experts (four group sums
+    over experts [96 g, +96), folded locally in rank order) and R4, the
+    rank-ordered fold ``((x0 + x1) + x2) + x3`` of every reduction.
+    """
+    begin, count = colsplit.COLSPLIT4.rows("w1", rank)
+    return {
+        "execution_topology": "spmd-tp4-colsplit4-v1", "tp_world_size": 4, "tp_rank": rank,
+        "local_heads": 16, "csa2_head_chunk": 16, "csa2_launches_per_rank": 1,
+        "local_index_heads": 8, "index_decode_heads": [8 * rank, 8], "local_o_groups": 2,
+        "vocab_shard": [32320 * rank, 32320], "expert_owner_range": [0, colsplit.EXPERTS],
+        "expert_column_split": {"transform": "tp4-colsplit4-v1", "rank": rank,
+                                "w1_w3_rows": [begin, count],
+                                "w2_rows": list(colsplit.COLSPLIT4.rows("w2", rank)),
+                                "group_experts": colsplit.COLSPLIT4.group_experts, "groups": 4},
+        "shared_column_split": {"w1_w3_rows": [576 * rank, 576], "w2_rows": [1280 * rank, 1280]},
+        "reduction": "r4-rank-ordered-fold-v1",
+        "collectives": {
+            "embedding": "bf16-r4-all-reduce", "engram_rows": "bf16-rank0-broadcast-plus-zero",
+            "index_score": "bf16-r4-all-reduce", "wo_b": "fp32-r4-all-reduce",
+            "routed_experts": "fp32-all-gather-columns",
+            "routed_activation": "bf16-all-gather-columns",
+            "shared_expert": "fused-into-routed-gathers", "lm_head": "fp32-all-gather"},
+        "engram_row_store": ("verified-random-access-artifact-v1" if rank == 0
+                             else "rank0-broadcast-v1"),
+        "attention_profile": "flash_1017_v1",
+    }
+
+
 def deepseek_v41_provider_contract(tp_rank: int, *, column_split: bool = False,
-                                   attention_profile: str = "september_v1") -> dict[str, object]:
+                                   attention_profile: str = "september_v1",
+                                   tp_world: int | None = None) -> dict[str, object]:
     """The official TP2 provider contract hashed into a rank Plan's graph_sha256.
 
     These are the values compile_deepseek_v41_rank_plan derives for the one
     admitted contract (_check_official_contract). ``column_split`` selects the
     colsplit2 routed-Expert topology: every rank holds the column half of all
     384 Experts (W1/W3 rows [1152 r, +1152), W2 rows [2560 r, +2560)) and the
-    routed output halves are all-gathered instead of all-reduced.
+    routed output halves are all-gathered instead of all-reduced. World 4
+    returns the TP4 contract (1017 only).
     """
-    rank = _rank(tp_rank)
+    if _world(tp_world) == 4:
+        rank = _rank(tp_rank, 4)
+        _check_tp4(attention_profile, column_split)
+        return _tp4_provider_contract(rank)
+    rank = _rank(tp_rank, 2)
     _check_attention_profile(attention_profile, column_split=column_split)
     contract: dict[str, object] = {
-        "execution_topology": "spmd-tp2-ep2-v1", "tp_world_size": DEEPSEEK_V41_TP_WORLD,
+        "execution_topology": "spmd-tp2-ep2-v1", "tp_world_size": 2,
         "tp_rank": rank, "local_heads": 32, "csa2_head_chunk": 16,
         "csa2_launches_per_rank": 2, "local_index_heads": 16, "local_o_groups": 4,
         "vocab_shard": [rank * 64640, 64640], "expert_owner_range": [rank * 192, 192],
@@ -235,10 +334,10 @@ def deepseek_v41_colsplit_rank_plan(plan: Mapping[str, object], *, tp_rank: int,
     validate_model_plan(plan)
     identity = plan.get("identity")
     if (not isinstance(identity, Mapping) or
-            identity.get("graph_variant") != deepseek_v41_rank_graph_variant(rank) or
+            identity.get("graph_variant") != deepseek_v41_rank_graph_variant(rank, tp_world=2) or
             identity.get("graph_sha256") != deepseek_v41_graph_sha256(
                 plan, config_canonical_sha256=config_canonical_sha256,
-                provider_contract=deepseek_v41_provider_contract(rank))):
+                provider_contract=deepseek_v41_provider_contract(rank, tp_world=2))):
         raise MirageError("colsplit2 Plan requires the audited EP2 rank Plan of this rank")
     routed = [node for node in plan["nodes"] if node.get("node_kind") == "routed-expert"]
     domains = plan["routed_domains"]
@@ -250,7 +349,7 @@ def deepseek_v41_colsplit_rank_plan(plan: Mapping[str, object], *, tp_rank: int,
         if (domain.get("expert_kernel_id") != _NVFP4_EXPERT_KERNEL or
                 domain.get("quantization_id") != _NVFP4_EXPERT_QUANTIZATION or
                 domain.get("expert_id_start") != 0 or type(owned) is not int or
-                owned * DEEPSEEK_V41_TP_WORLD != domain.get("expert_count") or
+                owned * 2 != domain.get("expert_count") or
                 domain.get("owned_expert_start") != rank * owned):
             raise MirageError("colsplit2 Plan requires complementary EP2 ownership")
     result = copy.deepcopy(dict(plan))
@@ -262,17 +361,18 @@ def deepseek_v41_colsplit_rank_plan(plan: Mapping[str, object], *, tp_rank: int,
                       owned_expert_count=domain["expert_count"],
                       expert_kernel_id=colsplit.KERNEL_ID)
     result["identity"] = dict(identity, graph_variant=deepseek_v41_rank_graph_variant(
-        rank, column_split=True))
+        rank, column_split=True, tp_world=2))
     result["identity"]["graph_sha256"] = deepseek_v41_graph_sha256(
         result, config_canonical_sha256=config_canonical_sha256,
-        provider_contract=deepseek_v41_provider_contract(rank, column_split=True))
+        provider_contract=deepseek_v41_provider_contract(rank, column_split=True, tp_world=2))
     validate_model_plan(result)
     return result
 
 
-def _rank(tp_rank: object) -> int:
-    if type(tp_rank) is not int or not 0 <= tp_rank < DEEPSEEK_V41_TP_WORLD:
-        raise MirageError("DeepSeek rank Plan requires tp_rank 0 or 1")
+def _rank(tp_rank: object, world: int = 2) -> int:
+    if type(tp_rank) is not int or not 0 <= tp_rank < world:
+        raise MirageError("DeepSeek rank Plan requires tp_rank 0 or 1" if world == 2 else
+                          f"DeepSeek TP{world} rank Plan requires tp_rank in [0, {world})")
     return tp_rank
 
 
@@ -313,11 +413,21 @@ def compile_deepseek_v41_rank_plan(
     workspace_bytes: Mapping[str, int] | None = None,
     target_sm: str = "sm_121",
     attention_profile: str = "september_v1",
+    tp_world: int | None = None,
 ) -> dict[str, object]:
-    """Compile rank ``tp_rank``'s complete 40-layer C1 text graph."""
+    """Compile rank ``tp_rank``'s complete 40-layer C1 text graph.
+
+    ``tp_world`` 2 is the frozen TP2/EP2 graph. ``tp_world`` 4 (1017 only) is
+    the TP4 graph: official ``world_size=4`` shards, S5 ``index32`` Indexer
+    projections, the shared expert column split four ways and colsplit4 routed
+    experts (every rank owns its rows of all 384 experts).
+    """
     if not isinstance(contract, DeepseekV41Contract):
         raise MirageError("DeepSeek Plan requires its validated source-family contract")
-    rank = _rank(tp_rank)
+    world = _world(tp_world)
+    rank = _rank(tp_rank, world)
+    if world == 4:
+        _check_tp4(attention_profile, False)
     _check_attention_profile(attention_profile)
     if target_sm != "sm_121":
         raise MirageError("DeepSeek rank Plan requires sm_121")
@@ -326,7 +436,7 @@ def compile_deepseek_v41_rank_plan(
             max_positions > contract.max_position_embeddings):
         raise MirageError("DeepSeek Plan position capacity must be 65,536, 131,072, 524,288 or 1,048,576")
     if workspace_bytes is None:
-        workspace_bytes = deepseek_v41_workspace_bytes()
+        workspace_bytes = deepseek_v41_workspace_bytes(tp_world=world)
     if type(workspace_bytes) is not dict:
         raise MirageError("DeepSeek Plan requires an explicit workspace map")
     for kernel, size in workspace_bytes.items():
@@ -346,10 +456,20 @@ def compile_deepseek_v41_rank_plan(
                 workspace_bytes[_NVFP4_EXPERT_KERNEL] != _NVFP4_EXPERT_WORKSPACE_BYTES):
             raise MirageError("DeepSeek native NVFP4 workspace differs from the Task 2 probe")
         workspace_bytes.setdefault(expert_kernel, _NVFP4_EXPERT_WORKSPACE_BYTES)
+    kernels = {"attention": _ATTENTION_KERNEL, "embedding": _EMBEDDING_KERNEL,
+               "engram": _ENGRAM_KERNEL, "lm_head": _LM_HEAD_KERNEL, "shared": _SHARED_KERNEL}
+    if world == 4:
+        if native_nvfp4:
+            raise MirageError("DeepSeek TP4 colsplit4 requires the 1017 MXFP4 experts")
+        expert_kernel, expert_quantization = _TP4_EXPERT_KERNEL, _TP4_EXPERT_QUANTIZATION
+        kernels = {"attention": _TP4_ATTENTION_KERNEL, "embedding": _TP4_EMBEDDING_KERNEL,
+                   "engram": _TP4_ENGRAM_KERNEL, "lm_head": _TP4_LM_HEAD_KERNEL,
+                   "shared": _TP4_SHARED_KERNEL}
     token_capacity = 1
     experts = contract.expert.num_experts
-    owned = experts // DEEPSEEK_V41_TP_WORLD
-    vocab_part = contract.vocab_size // DEEPSEEK_V41_TP_WORLD
+    # TP2: EP2 halves; TP4: colsplit4 (every rank owns its rows of all experts).
+    owned_start, owned = (rank * (experts // 2), experts // 2) if world == 2 else (0, experts)
+    vocab_part = contract.vocab_size // world
 
     buffers: list[dict[str, object]] = []
     views: list[dict[str, object]] = []
@@ -428,9 +548,9 @@ def compile_deepseek_v41_rank_plan(
         """This rank's half along ``axis`` (official Column/Row/vocab split), checkpoint dtype."""
         source = take(layer, role)
         shape = list(source.tensor.shape)
-        if not 0 <= axis < len(shape) or shape[axis] % DEEPSEEK_V41_TP_WORLD:
-            raise MirageError(f"DeepSeek TP2 source shape differs: {source.tensor.name}")
-        shape[axis] //= DEEPSEEK_V41_TP_WORLD
+        if not 0 <= axis < len(shape) or shape[axis] % world:
+            raise MirageError(f"DeepSeek TP{world} source shape differs: {source.tensor.name}")
+        shape[axis] //= world
         return view(f"resident.{source.tensor.name}.rank{rank}", source_dtype(source), shape)
 
     def local_pair(layer: int, weight_role: str, scale_role: str, axis: int) -> list[str]:
@@ -510,7 +630,7 @@ def compile_deepseek_v41_rank_plan(
 
     hidden = buffer("activation.embedding", "bf16", (token_capacity, 4, 5120))
     pre_mix = buffer("activation.pre_mix.initial", "fp32", (token_capacity, 4))
-    node("embedding", _EMBEDDING_KERNEL, [token], [hidden, pre_mix],
+    node("embedding", kernels["embedding"], [token], [hidden, pre_mix],
          operands=[local(None, "embedding.weight", 0)])
 
     window_states = {
@@ -556,7 +676,7 @@ def compile_deepseek_v41_rank_plan(
             hash_input = hash_buffers[contract.engram_layer_ids.index(layer)]
             # Rank 0 reads both tables' rows; rank 1 contributes +0 to the BF16
             # all-reduce, which reproduces the official value + 0 exactly.
-            node(f"{prefix}.engram", _ENGRAM_KERNEL,
+            node(f"{prefix}.engram", kernels["engram"],
                  [hidden, hash_input], [engram_hidden], operands=[
                      identity(layer, role) for role in (
                          "engram.wkv.weight", "engram.wkv.scale",
@@ -593,7 +713,7 @@ def compile_deepseek_v41_rank_plan(
         attention_pre = buffer(f"activation.{prefix}.attention_pre", "fp32",
                                (token_capacity, 4))
         attention_views = attention_operands(layer, attention_kind)
-        node(f"{prefix}.attention", _ATTENTION_KERNEL[attention_kind], [hidden, pre_mix],
+        node(f"{prefix}.attention", kernels["attention"][attention_kind], [hidden, pre_mix],
              [attention_hidden, attention_pre], state=state, operands=attention_views)
 
         ffn_input = buffer(f"activation.{prefix}.ffn_input", "bf16", (token_capacity, 5120))
@@ -616,8 +736,11 @@ def compile_deepseek_v41_rank_plan(
         expert = node(f"{prefix}.experts", expert_kernel,
                       [ffn_input, route_ids, route_weights], [routed], kind="routed-expert")
         shared = buffer(f"activation.{prefix}.shared", "bf16", (token_capacity, 5120))
-        node(f"{prefix}.shared", "deepseek_v41.fp8_shared_expert.v1", [ffn_input], [shared],
-             operands=[identity(layer, role) for role in (
+        # TP2: replicated. TP4: exact column split (W1/W3 output rows
+        # [576 r, +576), W2 output rows [1280 r, +1280), 32x32 scales with them).
+        shared_view = identity if world == 2 else (lambda layer, role: local(layer, role, 0))
+        node(f"{prefix}.shared", kernels["shared"], [ffn_input], [shared],
+             operands=[shared_view(layer, role) for role in (
                  "shared.w1.weight", "shared.w1.scale", "shared.w2.weight",
                  "shared.w2.scale", "shared.w3.weight", "shared.w3.scale")])
         # Routed and shared Experts consume the same prepared activation and
@@ -631,7 +754,7 @@ def compile_deepseek_v41_rank_plan(
                         "router_node_id": router, "expert_node_id": expert,
                         "route_ids_buffer": route_ids, "route_weights_buffer": route_weights,
                         "expert_id_start": 0, "expert_count": experts,
-                        "owned_expert_start": rank * owned, "owned_expert_count": owned,
+                        "owned_expert_start": owned_start, "owned_expert_count": owned,
                         "top_k": contract.expert.top_k,
                         "expert_kernel_id": expert_kernel,
                         "expert_kernel_plugin_abi": 1,
@@ -645,7 +768,7 @@ def compile_deepseek_v41_rank_plan(
     # FP32 logits (exact promotion), writes them at column 64640r and all-gathers
     # the other half in place.
     logits = buffer("output.logits", "fp32", (token_capacity, contract.vocab_size), storage="output")
-    node("lm_head", _LM_HEAD_KERNEL, [final], [logits],
+    node("lm_head", kernels["lm_head"], [final], [logits],
          operands=[local(None, "lm_head.weight", 0)])
     greedy = buffer("output.greedy_token", "int64", (token_capacity,), storage="output")
     node("greedy", "deepseek_v41.greedy_argmax.v1", [logits], [greedy])
@@ -663,13 +786,13 @@ def compile_deepseek_v41_rank_plan(
         "config_canonical_sha256": contract.config_canonical_sha256,
         "provider_contract": {
             "execution_topology": "spmd-tp2-ep2-v1",
-            "tp_world_size": DEEPSEEK_V41_TP_WORLD, "tp_rank": rank,
-            "local_heads": contract.num_attention_heads // DEEPSEEK_V41_TP_WORLD,
+            "tp_world_size": world, "tp_rank": rank,
+            "local_heads": contract.num_attention_heads // world,
             "csa2_head_chunk": 16, "csa2_launches_per_rank": 2,
-            "local_index_heads": contract.index_n_heads // DEEPSEEK_V41_TP_WORLD,
-            "local_o_groups": contract.o_groups // DEEPSEEK_V41_TP_WORLD,
+            "local_index_heads": contract.index_n_heads // world,
+            "local_o_groups": contract.o_groups // world,
             "vocab_shard": [rank * vocab_part, vocab_part],
-            "expert_owner_range": [rank * owned, owned],
+            "expert_owner_range": [owned_start, owned],
             "collectives": {
                 "embedding": "bf16-all-reduce", "engram_rows": "bf16-all-reduce",
                 "index_score": "bf16-all-reduce", "wo_b": "fp32-all-reduce",
@@ -682,6 +805,8 @@ def compile_deepseek_v41_rank_plan(
     }
     if attention_profile == "flash_1017_v1":
         graph["provider_contract"]["attention_profile"] = attention_profile
+    if world == 4:
+        graph["provider_contract"] = _tp4_provider_contract(rank)
     graph_sha = hashlib.sha256(json.dumps(
         graph, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     plan = {
@@ -690,7 +815,7 @@ def compile_deepseek_v41_rank_plan(
                      "source_layout_sha256": contract.source_layout_sha256,
                      "graph_sha256": graph_sha,
                      "graph_variant": deepseek_v41_rank_graph_variant(
-                         rank, attention_profile=attention_profile),
+                         rank, attention_profile=attention_profile, tp_world=world),
                      "target_sm": target_sm, "kernel_plugin_abi": 1,
                      "checkpoint_storage_dtype": "fp8-fp4-mixed",
                      "compute_dtype": "bf16", "accumulation_dtype": "fp32",

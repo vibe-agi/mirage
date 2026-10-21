@@ -116,6 +116,192 @@ def _check() -> None:
 _check()
 
 
+# ---- colsplit4: the TP4 column split of the 1017 full expert block ------------
+#
+# docs/plans/deepseek-v41-tp4-dspark.md §3.1. RANKS in {2, 4}: the module-level
+# constants above are colsplit2 (TP2, NVFP4 W4A4 source, unchanged); COLSPLIT4
+# below is the TP4 layout. Its source is the only full-layout FP4 block of the
+# official 1017 checkpoint that exists: the registered native layout
+# (profiles/deepseek_v41_mxfp4_layout.json, kernel deepseek_v41.fp4_routed_expert.v1,
+# fp4-e2m1-ue8m0-group32-v1, 18,800,640 B; weights [N, K/2] then row-major UE8M0
+# scales [N, K/32] per projection, no per-projection scalars). No NVFP4
+# (group-16 E4M3) 1017 blocks exist; producing them would requantize.
+#
+# Rank r holds W1/W3 output rows UP_ROW_RANGES[r] (whole 128-row tiles 5/5/4/4)
+# and W2 output rows [1280 r, +1280) (10 tiles) of every expert. Pieces are
+# byte-range copies of the full block (row ranges of row-major tensors are
+# contiguous), so every output column keeps its position inside its 128-row
+# tile and its K order. The block geometry is rank independent: each projection
+# region is sized for the largest rank (640 W1/W3 rows); ranks 2/3 leave the
+# last 128 rows of the W1/W3 weight and scale regions zero. The uniform slot is
+# the largest rank payload rounded up to 4 KiB.
+
+@dataclass(frozen=True)
+class ColumnSplitView:
+    role: str
+    offset: int          # in the colsplit block (rank independent)
+    capacity: int        # bytes reserved (largest rank)
+    full_offset: int     # tensor offset in the full block
+    row_bytes: int       # bytes per output row (weight: K/2, scale: K/32)
+    k: int               # logical K
+    dtype: str
+    scale: bool
+
+
+@dataclass(frozen=True)
+class ColumnSplit4Layout:
+    kernel_id: str
+    layout_id: str
+    compiler_id: str
+    full_kernel_id: str
+    quantization_id: str
+    full_layout_sha256: str
+    ranks: int
+    experts: int
+    group_experts: int
+    hidden: int
+    intermediate: int
+    up_row_ranges: tuple[tuple[int, int], ...]
+    down_rows: int
+    tile_rows: int
+    views: tuple[ColumnSplitView, ...]
+    payload_bytes: int
+    alignment: int
+    slot_bytes: int
+    full_block_bytes: int
+
+    def rows(self, projection: str, rank: int) -> tuple[int, int]:
+        """(first output row, row count) of ``projection`` on ``rank``."""
+        _rank4(rank)
+        if projection == "w2":
+            return rank * self.down_rows, self.down_rows
+        _require4(projection in ("w1", "w3"), "unknown projection")
+        return self.up_row_ranges[rank]
+
+    def pieces(self, rank: int) -> tuple[Piece, ...]:
+        """Byte ranges (full block -> colsplit4 block), in destination order."""
+        result = []
+        for view in self.views:
+            begin, count = self.rows(view.role.split("_", 1)[0], rank)
+            result.append(Piece(view.full_offset + begin * view.row_bytes, view.offset,
+                                count * view.row_bytes))
+        return tuple(result)
+
+    def useful_bytes(self, rank: int) -> int:
+        return sum(piece.bytes for piece in self.pieces(rank))
+
+    def block(self, full_block, rank: int) -> bytes:
+        """Rank r's colsplit4 block cut from one full 1017 block."""
+        _require4(len(full_block) >= self.full_block_bytes, "full block is truncated")
+        out = bytearray(self.slot_bytes)
+        for piece in self.pieces(rank):
+            out[piece.destination:piece.destination + piece.bytes] = \
+                full_block[piece.source:piece.source + piece.bytes]
+        return bytes(out)
+
+    def view_records(self, rank: int) -> list[tuple[str, int, int, str, list[int]]]:
+        """(role, block_offset, length, dtype, shape) of rank r's valid tensors."""
+        result = []
+        for view in self.views:
+            begin, count = self.rows(view.role.split("_", 1)[0], rank)
+            shape = [count, view.k // 32] if view.scale else [count, view.k]
+            result.append((view.role, view.offset, count * view.row_bytes, view.dtype, shape))
+        return result
+
+    def to_dict(self) -> dict:
+        return {
+            "schema_version": 1, "kind": "deepseek-v41-colsplit4-kernel-layout",
+            "kernel_id": self.kernel_id, "layout_id": self.layout_id,
+            "full_kernel_id": self.full_kernel_id, "quantization_id": self.quantization_id,
+            "full_layout_sha256": self.full_layout_sha256, "ranks": self.ranks,
+            "experts": self.experts, "group_experts": self.group_experts,
+            "hidden": self.hidden, "intermediate": self.intermediate,
+            "up_row_ranges": [list(item) for item in self.up_row_ranges],
+            "down_rows": self.down_rows, "tile_rows": self.tile_rows,
+            "views": [{"role": v.role, "block_offset": v.offset, "capacity": v.capacity,
+                       "full_offset": v.full_offset, "row_bytes": v.row_bytes, "k": v.k,
+                       "dtype": v.dtype} for v in self.views],
+            "payload_bytes": self.payload_bytes, "alignment": self.alignment,
+            "slot_bytes": self.slot_bytes, "full_block_bytes": self.full_block_bytes,
+            "rank_useful_bytes": [self.useful_bytes(rank) for rank in range(self.ranks)],
+        }
+
+
+def _rank4(rank) -> None:
+    if type(rank) is not int or not 0 <= rank < 4:
+        raise ValueError("colsplit4 rank must be 0, 1, 2 or 3")
+
+
+def _colsplit4() -> ColumnSplit4Layout:
+    tiles = (5, 5, 4, 4)
+    begins = [0]
+    for count in tiles[:-1]:
+        begins.append(begins[-1] + 128 * count)
+    up = tuple((begin, 128 * count) for begin, count in zip(begins, tiles))
+    max_up, down = max(count for _, count in up), HIDDEN // 4
+    # The registered native (MXFP4) full layout: w1, w1 scale, w2, w2 scale, w3, w3 scale.
+    full_offset, offset, views = 0, 0, []
+    for name in PROJECTIONS:
+        k = _K[name]
+        rows_full = _FULL_ROWS_C4[name]
+        rows_cap = down if name == "w2" else max_up
+        for scale, row_bytes, dtype in ((False, k // 2, "NVFP4_PACKED"), (True, k // 32, "U8")):
+            role = f"{name}_scale_e8m0" if scale else f"{name}_weight_fp4"
+            views.append(ColumnSplitView(role, offset, rows_cap * row_bytes, full_offset,
+                                         row_bytes, k, dtype, scale))
+            offset += rows_cap * row_bytes
+            full_offset += rows_full * row_bytes
+    payload = offset
+    slot = (payload + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+    return ColumnSplit4Layout(
+        kernel_id="deepseek_v41.nvfp4_routed_expert.colsplit4.v1",
+        layout_id="mirage.nvfp4.cutlass.sm121.colsplit4.v1",
+        compiler_id="mirage.deepseek_v41.colsplit4.v1",
+        full_kernel_id="deepseek_v41.fp4_routed_expert.v1",
+        quantization_id="fp4-e2m1-ue8m0-group32-v1",
+        full_layout_sha256="adf2142788fc99e43023cc1f76d5ef1f73bce8b39969d61352f59d29297026ad",
+        ranks=4, experts=EXPERTS, group_experts=EXPERTS // 4, hidden=HIDDEN,
+        intermediate=INTERMEDIATE, up_row_ranges=up, down_rows=down, tile_rows=128,
+        views=tuple(views), payload_bytes=payload, alignment=ALIGNMENT, slot_bytes=slot,
+        full_block_bytes=full_offset)
+
+
+_FULL_ROWS_C4 = {"w1": INTERMEDIATE, "w2": HIDDEN, "w3": INTERMEDIATE}
+_K = {"w1": HIDDEN, "w2": INTERMEDIATE, "w3": HIDDEN}
+
+
+def _require4(condition: bool, message: str) -> None:
+    if not condition:
+        from ..errors import MirageError
+        raise MirageError("colsplit4 " + message)
+
+
+COLSPLIT4 = _colsplit4()
+
+
+def _check4() -> None:
+    c = COLSPLIT4
+    assert [count for _, count in c.up_row_ranges] == [640, 640, 512, 512]
+    assert c.up_row_ranges[-1][0] + c.up_row_ranges[-1][1] == INTERMEDIATE
+    assert all(count % 128 == 0 and begin % 128 == 0 for begin, count in c.up_row_ranges)
+    assert c.down_rows == 1280 and c.down_rows % 128 == 0
+    assert c.full_block_bytes == 18_800_640
+    assert [(v.role, v.offset, v.capacity, v.full_offset) for v in c.views] == [
+        ("w1_weight_fp4", 0, 1_638_400, 0),
+        ("w1_scale_e8m0", 1_638_400, 102_400, 5_898_240),
+        ("w2_weight_fp4", 1_740_800, 1_474_560, 6_266_880),
+        ("w2_scale_e8m0", 3_215_360, 92_160, 12_165_120),
+        ("w3_weight_fp4", 3_307_520, 1_638_400, 12_533_760),
+        ("w3_scale_e8m0", 4_945_920, 102_400, 18_432_000)]
+    assert (c.payload_bytes, c.slot_bytes) == (5_048_320, 5_050_368)
+    assert [c.useful_bytes(rank) for rank in range(4)] == [5_048_320, 5_048_320, 4_352_000, 4_352_000]
+    # Every view keeps the full layout's alignment (all 256-byte aligned).
+    assert all(v.offset % 256 == 0 and v.full_offset % 256 == 0 for v in c.views)
+
+
+_check4()
+
+
 # ---- Expert package derivation (EP2 packages -> colsplit2 packages) ----------
 #
 # Each colsplit2 block is a literal cut of the verified EP2 block of the same
