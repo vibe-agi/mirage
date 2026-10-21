@@ -22,6 +22,7 @@
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -172,6 +173,7 @@ bool valid(const Token& token, const void* workspace) {
 }
 
 cudaError_t shared_up(unsigned rank, const SharedWeights& shared, std::uint8_t* base, cudaStream_t stream) noexcept;
+cudaError_t shared_up_gemvs(unsigned rank, const SharedWeights& shared, std::uint8_t* base, cudaStream_t stream) noexcept;
 cudaError_t shared_down(unsigned rank, const SharedWeights& shared, std::uint8_t* base, void* token_workspace,
                         cudaStream_t stream) noexcept;
 
@@ -216,18 +218,23 @@ cudaError_t up(const __nv_bfloat16* hidden, const float* route_weights, const To
 namespace {
 // The shared Expert's W1/W3 quarter of this rank and its SwiGLU staging row
 // (phase 1; identical for the host-routed and device-routed token).
-cudaError_t shared_up(unsigned rank, const SharedWeights& shared, std::uint8_t* base, cudaStream_t stream) noexcept {
+// The shared Expert's W1 / W3 quarter of this rank (two FP8 GEMVs).
+cudaError_t shared_up_gemvs(unsigned rank, const SharedWeights& shared, std::uint8_t* base, cudaStream_t stream) noexcept {
   const std::size_t first = kSharedUp * rank;
   cudaError_t status;
   if ((status = mirage_deepseek_v41_fp8_gemv_m1(base + kX, static_cast<const std::uint8_t*>(shared.w1) + first * 5120,
                                                 base + kSharedGate, base + kXs,
                                                 static_cast<const std::uint8_t*>(shared.w1_scale) + first / 32 * 160,
-                                                static_cast<int>(kSharedUp), 5120, stream)) != cudaSuccess ||
-      (status = mirage_deepseek_v41_fp8_gemv_m1(base + kX, static_cast<const std::uint8_t*>(shared.w3) + first * 5120,
-                                                base + kSharedUpRow, base + kXs,
-                                                static_cast<const std::uint8_t*>(shared.w3_scale) + first / 32 * 160,
                                                 static_cast<int>(kSharedUp), 5120, stream)) != cudaSuccess)
     return status;
+  return mirage_deepseek_v41_fp8_gemv_m1(base + kX, static_cast<const std::uint8_t*>(shared.w3) + first * 5120,
+                                         base + kSharedUpRow, base + kXs,
+                                         static_cast<const std::uint8_t*>(shared.w3_scale) + first / 32 * 160,
+                                         static_cast<int>(kSharedUp), 5120, stream);
+}
+cudaError_t shared_up(unsigned rank, const SharedWeights& shared, std::uint8_t* base, cudaStream_t stream) noexcept {
+  const cudaError_t status = shared_up_gemvs(rank, shared, base, stream);
+  if (status != cudaSuccess) return status;
   shared_swiglu<<<static_cast<unsigned>((kSharedUp + 255) / 256), 256, 0, stream>>>(
       rank, reinterpret_cast<const __nv_bfloat16*>(base + kSharedGate),
       reinterpret_cast<const __nv_bfloat16*>(base + kSharedUpRow), reinterpret_cast<__nv_bfloat16*>(base + kStaging));
@@ -280,50 +287,39 @@ cudaError_t unpack(const float* packed, float* partial, __nv_bfloat16* shared_ou
 }
 
 // ---- Device-routed decode -----------------------------------------------------
-// Token built on the device: the host-routed Token's blocks / ordinals /
-// group_end in (expert id, ordinal) order, plus `valid`. Every kernel of the
-// token returns at once (whole CTA) when the route was rejected.
+// The route built on the device by every CTA that needs it: the host-routed
+// Token's blocks / ordinals / group_end in (expert id, ordinal) order. The six
+// ids are 24 B (L1-broadcast), the sort a handful of instructions; no
+// separate preparation launch. An id outside [0, 384) or repeated within the
+// token sets status bit 1 and the CTA returns before touching any weights
+// (uniform across the CTA: no divergence at its barriers).
 namespace {
 
-struct DeviceRoute {
+struct Route {
   const std::uint8_t* blocks[6];
   unsigned ordinals[6];
   unsigned group_end[4];
-  unsigned valid;
-  unsigned rank;
 };
-static_assert(sizeof(DeviceRoute) <= 256 && route_offset % 256 == 0 && route_offset + 256 <= 91'392);
 
-DeviceRoute* route_at(void* token_workspace) noexcept {
-  return reinterpret_cast<DeviceRoute*>(static_cast<std::uint8_t*>(token_workspace) + route_offset);
-}
-
-// Thread 0: validate the six ids, order them, resolve the blocks from the
-// table of this rank's 384 blocks (expert id order), the four group ends.
-__global__ void prepare_route_kernel(const std::int32_t* route_ids, const void* const* blocks, unsigned rank,
-                                     DeviceRoute* route, unsigned* status) {
-  if (threadIdx.x != 0) return;
+__device__ __forceinline__ bool resolve_route(const std::int32_t* ids_in, const void* const* table, unsigned* status,
+                                              Route& route) {
   int ids[6];
   bool ok = true;
+#pragma unroll
   for (int i = 0; i < 6; ++i) {
-    ids[i] = route_ids[i];
+    ids[i] = ids_in[i];
     ok = ok && ids[i] >= 0 && ids[i] < 384;
+#pragma unroll
     for (int j = 0; j < i; ++j) ok = ok && ids[j] != ids[i];
   }
-  route->rank = rank;
   if (!ok) {
-    for (int i = 0; i < 6; ++i) {
-      route->blocks[i] = nullptr;
-      route->ordinals[i] = 0;
-    }
-    for (int g = 0; g < 4; ++g) route->group_end[g] = 6;
-    route->valid = 0;
-    atomicOr(status, status_invalid_route);
-    return;
+    if (threadIdx.x == 0) atomicOr(status, status_invalid_route);
+    return false;
   }
   // Ascending expert id (unique, so the ordinal tie-break never applies);
   // the host path's std::sort of the same keys yields the same order.
   unsigned order[6] = {0, 1, 2, 3, 4, 5};
+#pragma unroll
   for (int i = 1; i < 6; ++i) {
     const unsigned key = order[i];
     int j = i - 1;
@@ -334,114 +330,15 @@ __global__ void prepare_route_kernel(const std::int32_t* route_ids, const void* 
     order[j + 1] = key;
   }
   std::uint32_t sorted[6];
+#pragma unroll
   for (int i = 0; i < 6; ++i) {
-    route->blocks[i] = static_cast<const std::uint8_t*>(blocks[ids[order[i]]]);
-    route->ordinals[i] = order[i];
+    route.blocks[i] = static_cast<const std::uint8_t*>(table[ids[order[i]]]);
+    route.ordinals[i] = order[i];
     sorted[i] = static_cast<std::uint32_t>(ids[order[i]]);
   }
-  n::route_group_ends(sorted, 6U, 4U, route->group_end);
-  route->valid = 1;
+  n::route_group_ends(sorted, 6U, 4U, route.group_end);
+  return true;
 }
-
-// gemv_batch<5120> (fp4_gemv_m1.cu) with the twelve matrices m = 2 r + half
-// (route r's W1 / W3 quarter) resolved from the DeviceRoute: the same grid,
-// CTA -> (matrix, columns) map, staging and per-column chain.
-struct RoutedUpArgs {
-  const std::uint8_t* a;     // x E4M3 [5120]
-  const std::uint8_t* sa;    // UE8M0 [160]
-  const DeviceRoute* route;
-  std::uint16_t* gate;       // BF16 [6][kStride]
-  std::uint16_t* up;
-  std::size_t w1, w1_scale, w3, w3_scale;  // view offsets of this rank
-};
-__global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) routed_up_gemv(RoutedUpArgs p, int n) {
-  constexpr int K = 5120;
-  __shared__ __align__(16) std::uint8_t activation[act_smem_bytes<K>];
-  __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
-  if (p.route->valid == 0U) return;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int groups = n / 8;
-  const int matrix = static_cast<int>(blockIdx.x) * kGemvWarps / groups;
-  if (matrix >= 12) return;
-  stage_activation<K>(p.a, p.sa, activation, static_cast<int>(threadIdx.x), MIRAGE_V41_FP4_GEMV_THREADS);
-  __syncthreads();
-  const int column0 = ((static_cast<int>(blockIdx.x) * kGemvWarps + warp) % groups) * 8;
-  const int r = matrix >> 1, half = matrix & 1;
-  const std::uint8_t* block = p.route->blocks[r];
-  const WarpTask task{block + (half ? p.w3 : p.w1) + static_cast<std::size_t>(column0) * (K / 2),
-                      block + (half ? p.w3_scale : p.w1_scale) + static_cast<std::size_t>(column0) * (K / 32)};
-  float acc0, acc1;
-  warp_columns<K>(task, activation, smem[warp], lane, acc0, acc1);
-  if (lane < 4)
-    reinterpret_cast<__nv_bfloat162*>((half ? p.up : p.gate) + r * kStride + column0)[lane] =
-        __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
-}
-
-__global__ void route_swiglu_routed(const DeviceRoute* route, unsigned rank, const float* route_weights,
-                                    const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* staging,
-                                    unsigned rows) {
-  if (route->valid == 0U) return;
-  const int r = static_cast<int>(blockIdx.y), i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  const int width = static_cast<int>(n::up_rows(4, rank));
-  if (i >= width) return;
-  const float value = weighted_swiglu(__bfloat162float(gate[r * kStride + i]), __bfloat162float(up[r * kStride + i]),
-                                      route_weights[route->ordinals[r]]);
-  staging[(static_cast<std::size_t>(rank) * rows + r) * kStride + i] = __float2bfloat16_rn(value);
-}
-
-// down_fold with the six W2 quarters and the group ends from the DeviceRoute;
-// a nonfinite group sum sets status bit 2 instead of the instance flag.
-struct RoutedDownArgs {
-  const std::uint8_t* a;    // h E4M3 [7][2304]
-  const std::uint8_t* sa;   // UE8M0 [7][72]
-  const DeviceRoute* route;
-  std::size_t w2, w2_scale;  // view offsets of this rank
-  float* out;
-  unsigned* status;
-};
-__global__ void __launch_bounds__(MIRAGE_V41_FP4_COMBINE_THREADS) down_fold_routed(RoutedDownArgs p) {
-  constexpr int K = 2304;
-  __shared__ __align__(16) std::uint8_t activation[6][act_smem_bytes<K>];
-  __shared__ __align__(16) std::uint8_t smem[6][kWarpSmem];
-  __shared__ __nv_bfloat16 result[6][8];
-  if (p.route->valid == 0U) return;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int column0 = static_cast<int>(blockIdx.x) * 8;
-  for (int route = 0; route < 6; ++route)
-    stage_activation<K>(p.a + route * 2304, p.sa + route * 72, activation[route], static_cast<int>(threadIdx.x),
-                        MIRAGE_V41_FP4_COMBINE_THREADS);
-  __syncthreads();
-  if (warp < 6) {
-    const std::uint8_t* block = p.route->blocks[warp];
-    const WarpTask task{block + p.w2 + static_cast<std::size_t>(column0) * (K / 2),
-                        block + p.w2_scale + static_cast<std::size_t>(column0) * (K / 32)};
-    float acc0, acc1;
-    warp_columns<K>(task, activation[warp], smem[warp], lane, acc0, acc1);
-    if (lane < 4)
-      reinterpret_cast<__nv_bfloat162*>(result[warp])[lane] =
-          __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
-  }
-  __syncthreads();
-  if (threadIdx.x < 8) {
-    const int column = static_cast<int>(threadIdx.x);
-    float y = 0.0F;
-    bool bad = false;
-    unsigned begin = 0;
-    for (unsigned g = 0; g < 4; ++g) {
-      float sum = 0.0F;
-      for (unsigned route = begin; route < p.route->group_end[g]; ++route)
-        sum = __fadd_rn(sum, __bfloat162float(result[route][column]));
-      begin = p.route->group_end[g];
-      bad = bad || !isfinite(sum);
-      y = g == 0 ? sum : __fadd_rn(y, sum);
-    }
-    if (bad) atomicOr(p.status, status_nonfinite);
-    p.out[column0 + column] = y;
-  }
-}
-
 
 // warp_columns (fp4_gemv_m1.cu) with `Ahead` steps of weights in flight per
 // lane instead of two: the same loads, smem slots, conversions and the same
@@ -524,12 +421,35 @@ __device__ __forceinline__ void warp_columns_ring(const WarpTask& task, const st
   }
 }
 
+// The per-column chain of warp_columns, issued `Ahead` steps deep (2 = the
+// twin's own schedule).
+template <int K, int Ahead>
+__device__ __forceinline__ void warp_columns_deep(const WarpTask& task, const std::uint8_t* activation,
+                                                  std::uint8_t* smem, int lane, float& acc0, float& acc1) {
+  if constexpr (Ahead == 2) warp_columns<K>(task, activation, smem, lane, acc0, acc1);
+  else warp_columns_ring<K, Ahead>(task, activation, smem, lane, acc0, acc1);
+}
+
+// gemv_batch<5120> (fp4_gemv_m1.cu) with the twelve matrices m = 2 r + half
+// (route r's W1 / W3 quarter) resolved from the route: the same grid,
+// CTA -> (matrix, columns) map, staging and per-column chain.
+struct RoutedUpArgs {
+  const std::uint8_t* a;     // x E4M3 [5120]
+  const std::uint8_t* sa;    // UE8M0 [160]
+  const std::int32_t* ids;   // the Router's six ids
+  const void* const* table;  // this rank's block of every expert
+  unsigned* status;
+  std::uint16_t* gate;       // BF16 [6][kStride]
+  std::uint16_t* up;
+  std::size_t w1, w1_scale, w3, w3_scale;  // view offsets of this rank
+};
 template <int Ahead>
-__global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) routed_up_gemv_ring(RoutedUpArgs p, int n) {
+__global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) routed_up_gemv(RoutedUpArgs p, int n) {
   constexpr int K = 5120;
   __shared__ __align__(16) std::uint8_t activation[act_smem_bytes<K>];
   __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
-  if (p.route->valid == 0U) return;
+  Route route;
+  if (!resolve_route(p.ids, p.table, p.status, route)) return;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int groups = n / 8;
@@ -539,36 +459,71 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) routed_up_gemv_ri
   __syncthreads();
   const int column0 = ((static_cast<int>(blockIdx.x) * kGemvWarps + warp) % groups) * 8;
   const int r = matrix >> 1, half = matrix & 1;
-  const std::uint8_t* block = p.route->blocks[r];
+  const std::uint8_t* block = route.blocks[r];
   const WarpTask task{block + (half ? p.w3 : p.w1) + static_cast<std::size_t>(column0) * (K / 2),
                       block + (half ? p.w3_scale : p.w1_scale) + static_cast<std::size_t>(column0) * (K / 32)};
   float acc0, acc1;
-  warp_columns_ring<K, Ahead>(task, activation, smem[warp], lane, acc0, acc1);
+  warp_columns_deep<K, Ahead>(task, activation, smem[warp], lane, acc0, acc1);
   if (lane < 4)
     reinterpret_cast<__nv_bfloat162*>((half ? p.up : p.gate) + r * kStride + column0)[lane] =
         __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
 }
 
+// Route z's weighted SwiGLU of this rank's columns into its staging row
+// (blockIdx.y < 6) and, when the shared Expert is fused, its plain SwiGLU row
+// (blockIdx.y == 6): one launch for the seven rows.
+__global__ void swiglu_routed(const std::int32_t* ids, const void* const* table, unsigned* status, unsigned rank,
+                              const float* route_weights, const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                              const __nv_bfloat16* shared_gate, const __nv_bfloat16* shared_up, __nv_bfloat16* staging,
+                              unsigned rows) {
+  const int row = static_cast<int>(blockIdx.y), i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row == 6) {
+    if (i >= static_cast<int>(kSharedUp)) return;
+    staging[(static_cast<std::size_t>(rank) * 7 + 6) * kStride + i] =
+        __float2bfloat16_rn(plain_swiglu(__bfloat162float(shared_gate[i]), __bfloat162float(shared_up[i])));
+    return;
+  }
+  Route route;
+  if (!resolve_route(ids, table, status, route)) return;
+  const int width = static_cast<int>(n::up_rows(4, rank));
+  if (i >= width) return;
+  const float value = weighted_swiglu(__bfloat162float(gate[row * kStride + i]), __bfloat162float(up[row * kStride + i]),
+                                      route_weights[route.ordinals[row]]);
+  staging[(static_cast<std::size_t>(rank) * rows + row) * kStride + i] = __float2bfloat16_rn(value);
+}
+
+// down_fold with the six W2 quarters and the group ends from the route; a
+// nonfinite group sum sets status bit 2 instead of the instance flag.
+struct RoutedDownArgs {
+  const std::uint8_t* a;    // h E4M3 [7][2304]
+  const std::uint8_t* sa;   // UE8M0 [7][72]
+  const std::int32_t* ids;
+  const void* const* table;
+  unsigned* status;
+  std::size_t w2, w2_scale;  // view offsets of this rank
+  float* out;
+};
 template <int Ahead>
-__global__ void __launch_bounds__(MIRAGE_V41_FP4_COMBINE_THREADS) down_fold_routed_ring(RoutedDownArgs p) {
+__global__ void __launch_bounds__(MIRAGE_V41_FP4_COMBINE_THREADS) down_fold_routed(RoutedDownArgs p) {
   constexpr int K = 2304;
   __shared__ __align__(16) std::uint8_t activation[6][act_smem_bytes<K>];
   __shared__ __align__(16) std::uint8_t smem[6][kWarpSmem];
   __shared__ __nv_bfloat16 result[6][8];
-  if (p.route->valid == 0U) return;
+  Route route;
+  if (!resolve_route(p.ids, p.table, p.status, route)) return;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int column0 = static_cast<int>(blockIdx.x) * 8;
-  for (int route = 0; route < 6; ++route)
-    stage_activation<K>(p.a + route * 2304, p.sa + route * 72, activation[route], static_cast<int>(threadIdx.x),
+  for (int r = 0; r < 6; ++r)
+    stage_activation<K>(p.a + r * 2304, p.sa + r * 72, activation[r], static_cast<int>(threadIdx.x),
                         MIRAGE_V41_FP4_COMBINE_THREADS);
   __syncthreads();
   if (warp < 6) {
-    const std::uint8_t* block = p.route->blocks[warp];
+    const std::uint8_t* block = route.blocks[warp];
     const WarpTask task{block + p.w2 + static_cast<std::size_t>(column0) * (K / 2),
                         block + p.w2_scale + static_cast<std::size_t>(column0) * (K / 32)};
     float acc0, acc1;
-    warp_columns_ring<K, Ahead>(task, activation[warp], smem[warp], lane, acc0, acc1);
+    warp_columns_deep<K, Ahead>(task, activation[warp], smem[warp], lane, acc0, acc1);
     if (lane < 4)
       reinterpret_cast<__nv_bfloat162*>(result[warp])[lane] =
           __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
@@ -581,9 +536,8 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_COMBINE_THREADS) down_fold_rout
     unsigned begin = 0;
     for (unsigned g = 0; g < 4; ++g) {
       float sum = 0.0F;
-      for (unsigned route = begin; route < p.route->group_end[g]; ++route)
-        sum = __fadd_rn(sum, __bfloat162float(result[route][column]));
-      begin = p.route->group_end[g];
+      for (unsigned r = begin; r < route.group_end[g]; ++r) sum = __fadd_rn(sum, __bfloat162float(result[r][column]));
+      begin = route.group_end[g];
       bad = bad || !isfinite(sum);
       y = g == 0 ? sum : __fadd_rn(y, sum);
     }
@@ -594,9 +548,9 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_COMBINE_THREADS) down_fold_rout
 
 // MIRAGE_V41_ROUTED_PREFETCH="<up>,<down>": steps of weights in flight per lane
 // in the routed GEMVs (up: 2 = fp4_gemv_m1.cu's schedule, 4, 5, 10; down: 2 =
-// the original, 3, 9). Read once; the default is the original schedule.
+// the original, 3, 9). Read once; the default is 4,3 (exp13 microbench).
 struct RoutedPrefetch {
-  int up{2}, down{2};
+  int up{4}, down{3};
 };
 RoutedPrefetch routed_prefetch() noexcept {
   static const RoutedPrefetch value = [] {
@@ -604,8 +558,8 @@ RoutedPrefetch routed_prefetch() noexcept {
     if (const char* text = std::getenv("MIRAGE_V41_ROUTED_PREFETCH")) {
       int up = 0, down = 0;
       if (std::sscanf(text, "%d,%d", &up, &down) == 2) {
-        if (up == 4 || up == 5 || up == 10) result.up = up;
-        if (down == 3 || down == 9) result.down = down;
+        if (up == 2 || up == 4 || up == 5 || up == 10) result.up = up;
+        if (down == 2 || down == 3 || down == 9) result.down = down;
       }
     }
     return result;
@@ -613,58 +567,53 @@ RoutedPrefetch routed_prefetch() noexcept {
   return value;
 }
 
-}  // namespace
-
-cudaError_t prepare_route(const std::int32_t* route_ids, const void* const* blocks, unsigned rank,
-                          void* token_workspace, unsigned* status, cudaStream_t stream) noexcept {
-  if (route_ids == nullptr || blocks == nullptr || rank >= 4 || token_workspace == nullptr || status == nullptr ||
-      reinterpret_cast<std::uintptr_t>(token_workspace) % 256 != 0)
-    return cudaErrorInvalidValue;
-  prepare_route_kernel<<<1, 32, 0, stream>>>(route_ids, blocks, rank, route_at(token_workspace), status);
-  return cudaGetLastError();
+bool valid_routed(const RoutedIds& route, void* token_workspace) noexcept {
+  return route.ids != nullptr && route.blocks != nullptr && route.status != nullptr && token_workspace != nullptr &&
+         reinterpret_cast<std::uintptr_t>(token_workspace) % 256 == 0;
 }
 
+}  // namespace
+
 cudaError_t up_routed(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank,
-                      const SharedWeights* shared, void* token_workspace, cudaStream_t stream,
-                      cudaEvent_t* phases) noexcept {
+                      const SharedWeights* shared, void* token_workspace, const RoutedIds& route,
+                      cudaStream_t stream, cudaEvent_t* phases) noexcept {
   const auto phase = [&](int k) { return phases == nullptr || cudaEventRecord(phases[k], stream) == cudaSuccess; };
-  if (hidden == nullptr || route_weights == nullptr || rank >= 4 || token_workspace == nullptr ||
-      reinterpret_cast<std::uintptr_t>(token_workspace) % 256 != 0)
+  if (hidden == nullptr || route_weights == nullptr || rank >= 4 || !valid_routed(route, token_workspace))
     return cudaErrorInvalidValue;
   auto* base = static_cast<std::uint8_t*>(token_workspace);
-  const DeviceRoute* route = route_at(token_workspace);
   const unsigned rows = rows_of(shared != nullptr);
   const auto width = static_cast<int>(n::up_rows(4, rank));
   cudaError_t status = mirage_v41_act_quant(hidden, base + kX, base + kXs, 1, 5120, stream);
   if (status != cudaSuccess) return status;
+  // The shared Expert's GEMVs first: the fused SwiGLU below covers its row.
+  if (shared != nullptr && (status = shared_up_gemvs(rank, *shared, base, stream)) != cudaSuccess) return status;
   if (!phase(0)) return cudaErrorUnknown;
-  const RoutedUpArgs args{base + kX, base + kXs, route, reinterpret_cast<std::uint16_t*>(base + kGate),
-                          reinterpret_cast<std::uint16_t*>(base + kUp), view_offset(0, rank), view_offset(1, rank),
-                          view_offset(4, rank), view_offset(5, rank)};
+  const RoutedUpArgs args{base + kX, base + kXs, route.ids, route.blocks, route.status,
+                          reinterpret_cast<std::uint16_t*>(base + kGate), reinterpret_cast<std::uint16_t*>(base + kUp),
+                          view_offset(0, rank), view_offset(1, rank), view_offset(4, rank), view_offset(5, rank)};
   const auto grid = static_cast<unsigned>(12 * (width / 32));
   switch (routed_prefetch().up) {
-    case 4: routed_up_gemv_ring<4><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
-    case 5: routed_up_gemv_ring<5><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
-    case 10: routed_up_gemv_ring<10><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
-    default: routed_up_gemv<<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    case 2: routed_up_gemv<2><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    case 5: routed_up_gemv<5><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    case 10: routed_up_gemv<10><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    default: routed_up_gemv<4><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
   }
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(1)) return cudaErrorUnknown;
-  route_swiglu_routed<<<dim3(static_cast<unsigned>((width + 255) / 256), 6), 256, 0, stream>>>(
-      route, rank, route_weights, reinterpret_cast<const __nv_bfloat16*>(base + kGate),
-      reinterpret_cast<const __nv_bfloat16*>(base + kUp), reinterpret_cast<__nv_bfloat16*>(base + kStaging), rows);
+  const unsigned columns = static_cast<unsigned>((std::max<int>(width, static_cast<int>(kSharedUp)) + 255) / 256);
+  swiglu_routed<<<dim3(columns, rows), 256, 0, stream>>>(
+      route.ids, route.blocks, route.status, rank, route_weights, reinterpret_cast<const __nv_bfloat16*>(base + kGate),
+      reinterpret_cast<const __nv_bfloat16*>(base + kUp), reinterpret_cast<const __nv_bfloat16*>(base + kSharedGate),
+      reinterpret_cast<const __nv_bfloat16*>(base + kSharedUpRow), reinterpret_cast<__nv_bfloat16*>(base + kStaging), rows);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(2)) return cudaErrorUnknown;
-  if (shared == nullptr) return status;
-  return shared_up(rank, *shared, base, stream);
+  return cudaSuccess;
 }
 
 cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_workspace, float* routed,
-                        unsigned* status_word, cudaStream_t stream, cudaEvent_t* phases) noexcept {
+                        const RoutedIds& route, cudaStream_t stream, cudaEvent_t* phases) noexcept {
   const auto phase = [&](int k) { return phases == nullptr || cudaEventRecord(phases[k], stream) == cudaSuccess; };
-  if (routed == nullptr || rank >= 4 || token_workspace == nullptr || status_word == nullptr ||
-      reinterpret_cast<std::uintptr_t>(token_workspace) % 256 != 0)
-    return cudaErrorInvalidValue;
+  if (routed == nullptr || rank >= 4 || !valid_routed(route, token_workspace)) return cudaErrorInvalidValue;
   auto* base = static_cast<std::uint8_t*>(token_workspace);
   const unsigned rows = rows_of(shared != nullptr);
   rebuild_rows<<<dim3(9, rows), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(base + kStaging), rows,
@@ -674,12 +623,13 @@ cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_
     status = mirage_v41_act_quant(base + kRows, base + kH, base + kHs, static_cast<int>(rows), 2304, stream);
   if (status != cudaSuccess) return status;
   if (!phase(0)) return cudaErrorUnknown;
-  const RoutedDownArgs args{base + kH, base + kHs, route_at(token_workspace), view_offset(2, rank),
-                            view_offset(3, rank), routed, status_word};
+  const RoutedDownArgs args{base + kH, base + kHs, route.ids, route.blocks, route.status, view_offset(2, rank),
+                            view_offset(3, rank), routed};
+  constexpr auto grid = static_cast<unsigned>(down_rows / 8);
   switch (routed_prefetch().down) {
-    case 3: down_fold_routed_ring<3><<<static_cast<unsigned>(down_rows / 8), MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
-    case 9: down_fold_routed_ring<9><<<static_cast<unsigned>(down_rows / 8), MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
-    default: down_fold_routed<<<static_cast<unsigned>(down_rows / 8), MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
+    case 2: down_fold_routed<2><<<grid, MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
+    case 9: down_fold_routed<9><<<grid, MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
+    default: down_fold_routed<3><<<grid, MIRAGE_V41_FP4_COMBINE_THREADS, 0, stream>>>(args); break;
   }
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(1)) return cudaErrorUnknown;

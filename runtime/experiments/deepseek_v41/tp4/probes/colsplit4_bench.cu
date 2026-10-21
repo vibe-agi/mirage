@@ -1,5 +1,5 @@
 // Microbenchmark of the device-routed colsplit4 decode layer (one rank, one
-// token, random blocks): the GPU time of prepare_route, act_quant, the routed
+// token, random blocks): the GPU time of act_quant + the shared GEMVs, the routed
 // up GEMVs, the SwiGLU, the shared up, rebuild+quant, the down fold, the
 // shared down and unpack, with the effective weight bandwidth of the GEMVs.
 // No collectives (the gathers are skipped: the staging/pack hold this rank's
@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
   for (auto& event : events) CHECK(cudaEventCreate(&event));
   // Event order: 0 start, 1 prepare_route, 2 act_quant, 3 up gemv, 4 swiglu, 5 shared_up,
   //              6 rebuild+quant, 7 down fold, 8 shared down, 9 unpack.
-  const char* names[9]{"prepare_route", "act_quant", "up_gemv", "swiglu", "shared_up", "rebuild_quant",
+  const char* names[9]{"(pre)", "quant+shared_gemvs", "up_gemv", "swiglu_fused", "(post)", "rebuild_quant",
                        "down_fold", "shared_down", "unpack"};
   std::array<std::vector<float>, 9> samples{};
   float* target = k::pack(workspace) + rank * k::output_words(true);
@@ -123,12 +123,12 @@ int main(int argc, char** argv) {
     const auto set = static_cast<std::size_t>(iteration + 20);
     const k::SharedWeights& shared = shared_sets[set % kShared];
     const std::int32_t* step_ids = route_ids + (set % kSets) * kTopK;
+    const k::RoutedIds route{step_ids, device_table, status};
     CHECK(cudaEventRecord(events[0], stream));
-    CHECK(k::prepare_route(step_ids, device_table, rank, workspace, status, stream));
     CHECK(cudaEventRecord(events[1], stream));
-    CHECK(k::up_routed(hidden, route_weights, rank, &shared, workspace, stream, events.data() + 2));
+    CHECK(k::up_routed(hidden, route_weights, rank, &shared, workspace, route, stream, events.data() + 2));
     CHECK(cudaEventRecord(events[5], stream));
-    CHECK(k::down_routed(rank, &shared, workspace, target, status, stream, events.data() + 6));
+    CHECK(k::down_routed(rank, &shared, workspace, target, route, stream, events.data() + 6));
     CHECK(cudaEventRecord(events[8], stream));
     CHECK(k::unpack(k::pack(workspace), partial, shared_output, stream));
     CHECK(cudaEventRecord(events[9], stream));
@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
     std::printf("  %-14s %8.1f us", names[phase], us);
     if (phase == 2) std::printf("  (%.1f MB, %.0f GB/s)", up_bytes / 1e6, up_bytes / us / 1e3);
     if (phase == 6) std::printf("  (%.1f MB, %.0f GB/s)", down_bytes / 1e6, down_bytes / us / 1e3);
-    if (phase == 4) std::printf("  (%.1f MB)", 2.0 * 576 * 5120 / 1e6);
+    if (phase == 1) std::printf("  (+%.1f MB shared)", 2.0 * 576 * 5120 / 1e6);
     if (phase == 7) std::printf("  (%.1f MB)", 1280.0 * 2304 / 1e6);
     std::printf("\n");
   }

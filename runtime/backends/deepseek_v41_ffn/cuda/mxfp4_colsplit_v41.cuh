@@ -71,25 +71,25 @@ cudaError_t unpack(const float* pack, float* partial, __nv_bfloat16* shared_outp
                    cudaStream_t stream) noexcept;
 
 // ---- Device-routed decode (prepared Window) ----------------------------------
-// The same arithmetic with the Token built on the device from the Router's
-// route_ids (INT32 [6]) and a table of this rank's 384 colsplit4 blocks in
-// expert id order, so no host reads the route: prepare_route writes a
-// DeviceRoute into the 256 B past token_workspace_bytes (the Plugin's
-// workspace per token holds it), up_routed / down_routed read it. Status bits
-// (device uint32, zero at step start, only ever OR-ed): 1 = a route id
-// outside [0, 384) or repeated within the token (the kernels then touch no
-// weights), 2 = a nonfinite group sum (down's `nonfinite`).
-inline constexpr std::size_t route_offset = token_workspace_bytes;  // 256 B region
+// The same arithmetic with the route resolved on the device: every kernel that
+// needs it reads the Router's six ids (INT32) and this rank's table of 384
+// blocks (expert id order), orders them as the host path does and sets status
+// bit 1 for an id outside [0, 384) or repeated within the token (no weights
+// are touched then); the down fold sets bit 2 for a nonfinite group sum.
+// Status is a device uint32, zero at step start, only ever OR-ed.
 inline constexpr unsigned status_invalid_route = 1U, status_nonfinite = 2U;
-cudaError_t prepare_route(const std::int32_t* route_ids, const void* const* blocks, unsigned rank,
-                          void* token_workspace, unsigned* status, cudaStream_t stream) noexcept;
-// `phases` (profiling, may be null): events recorded after act_quant, after
-// the routed GEMVs and after the SwiGLU (up), after rebuild+quant and after
-// the down fold (down).
+struct RoutedIds {
+  const std::int32_t* ids;    // device [6]
+  const void* const* blocks;  // device [384]
+  unsigned* status;           // device
+};
+// `phases` (profiling, may be null): up records after act_quant + the shared
+// GEMVs, after the routed GEMVs and after the fused SwiGLU; down after
+// rebuild+quant and after the down fold.
 cudaError_t up_routed(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank,
-                      const SharedWeights* shared, void* token_workspace, cudaStream_t stream,
-                      cudaEvent_t* phases = nullptr) noexcept;
+                      const SharedWeights* shared, void* token_workspace, const RoutedIds& route,
+                      cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
 cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_workspace, float* routed,
-                        unsigned* status, cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
+                        const RoutedIds& route, cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
 
 }  // namespace mirage::backends::deepseek_v41_ffn::mxfp4_colsplit4
