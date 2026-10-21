@@ -98,39 +98,46 @@ inline void r4_fold_bf16(const std::uint16_t* staging, std::uint16_t* output, st
     output[index] = r4_element_bf16(staging + index, count, world);
 }
 
-// The device side of SpmdCollective's world > 2 reductions: staging memory
-// (allocated once at construction, i.e. activation, Rule H) and the ordered
-// fold enqueued on the caller's stream after the all-gather into staging.
-// Function pointers so the header-only collective needs no CUDA headers.
+// The device side of SpmdCollective's world > 2 reductions. One staging
+// buffer per communicator, created once at construction (activation; Rule H:
+// nothing is allocated afterwards). Calls may come on different streams, so
+// acquire() orders the caller's stream after the previous fold that read the
+// staging; the fold then records that point again. Function pointers keep the
+// header-only collective free of CUDA headers.
 struct ReductionDevice final {
-  // Device memory of `bytes` (nullptr on failure); the owning context must be current.
-  void* (*allocate)(std::size_t bytes) noexcept{};
-  void (*release)(void* memory) noexcept{};
-  // output[i] = R4(staging[r * count + i], r = 0 .. world - 1), on `stream`.
-  bool (*fold_fp32)(const void* staging, void* output, std::size_t count, std::uint32_t world,
+  // An opaque staging of `bytes` device bytes (nullptr on failure); the
+  // owning context must be current.
+  void* (*create)(std::size_t bytes) noexcept{};
+  void (*destroy)(void* staging) noexcept{};
+  // The staging memory, after `stream` waits for the last fold (nullptr on failure).
+  void* (*acquire)(void* staging, void* stream) noexcept{};
+  // output[i] = R4(memory[r * count + i], r = 0 .. world - 1), on `stream`;
+  // afterwards the staging may be reused once `stream` passed this point.
+  bool (*fold_fp32)(void* staging, void* output, std::size_t count, std::uint32_t world,
                     void* stream) noexcept{};
-  bool (*fold_bf16)(const void* staging, void* output, std::size_t count, std::uint32_t world,
+  bool (*fold_bf16)(void* staging, void* output, std::size_t count, std::uint32_t world,
                     void* stream) noexcept{};
   [[nodiscard]] bool complete() const noexcept {
-    return allocate && release && fold_fp32 && fold_bf16;
+    return create && destroy && acquire && fold_fp32 && fold_bf16;
   }
 };
 
-// The CUDA implementation (r4_fold.cu, library mirage_tp2_r4_cuda): cudaMalloc
-// staging and the fold kernels. Defined only in CUDA builds.
+// The CUDA implementation (r4_fold.cu, library mirage_tp2_r4_cuda):
+// cudaMalloc staging, an ordering event and the fold kernels.
 [[nodiscard]] const ReductionDevice& cuda_reduction_device() noexcept;
 
-// Host memory and the host fold; `stream` is ignored and the fold is
-// synchronous. For host tests and emulation with host-addressable buffers.
+// Host memory and the synchronous host fold (`stream` is ignored): host
+// tests and emulation with host-addressable buffers.
 [[nodiscard]] inline const ReductionDevice& host_reduction_device() noexcept {
   static const ReductionDevice device{
       [](std::size_t bytes) noexcept -> void* { return ::operator new(bytes, std::nothrow); },
-      [](void* memory) noexcept { ::operator delete(memory); },
-      [](const void* staging, void* output, std::size_t count, std::uint32_t world, void*) noexcept {
+      [](void* staging) noexcept { ::operator delete(staging); },
+      [](void* staging, void*) noexcept { return staging; },
+      [](void* staging, void* output, std::size_t count, std::uint32_t world, void*) noexcept {
         r4_fold_fp32(static_cast<const float*>(staging), static_cast<float*>(output), count, world);
         return true;
       },
-      [](const void* staging, void* output, std::size_t count, std::uint32_t world, void*) noexcept {
+      [](void* staging, void* output, std::size_t count, std::uint32_t world, void*) noexcept {
         r4_fold_bf16(static_cast<const std::uint16_t*>(staging), static_cast<std::uint16_t*>(output),
                      count, world);
         return true;

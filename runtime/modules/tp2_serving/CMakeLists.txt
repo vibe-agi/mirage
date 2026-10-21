@@ -11,6 +11,9 @@ target_compile_features(mirage_tp2_serving PUBLIC cxx_std_20)
 target_include_directories(mirage_tp2_serving PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mirage_tp2_serving PUBLIC
   mirage_expert_transport mirage_session_backend_service Threads::Threads)
+# star_connection (tp2_link.cpp) derives per-link identities with SHA-256.
+target_include_directories(mirage_tp2_serving PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+target_link_libraries(mirage_tp2_serving PRIVATE mirage_sha256)
 target_compile_options(mirage_tp2_serving PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 # The R4 fold kernels and staging allocation of SpmdCollective at world > 2

@@ -1,8 +1,10 @@
-// Two-rank (TP2) serving seams shared by the DeepSeek-V4-0731 harness and the
+// Tensor-parallel serving seams shared by the DeepSeek-V4-0731 harness and the
 // DeepSeek-V4.1 server (design deepseek-v41-agent-design.md 1.4 / 3.1).
-// Model-agnostic: endpoints, deadlines, and the rank-0 -> rank-1 session
-// control link. The NCCL collective is spmd_collective.hpp; the session
-// replay loop is session_replica.hpp.
+// Model-agnostic: endpoints, deadlines, and the session control plane: rank 0
+// (the leader) sends every command to each follower (ranks 1 .. world-1) over
+// one link per follower (a star; world 2 is the historical 0 -> 1 pair). The
+// NCCL collective is spmd_collective.hpp; the session replay loop is
+// session_replica.hpp.
 #pragma once
 
 #include "peer_connection.hpp"
@@ -25,9 +27,11 @@ namespace mirage::tp2_serving {
 
 namespace wire = expert_transport;
 
-// One rank's view of the pair: private-link endpoint (PORT: the collective
-// bootstrap; PORT + 1: the session control link) and the authenticated
-// frame identity.
+// One link of the star (rank 0 <-> one follower) as this rank sees it:
+// private-link endpoint (PORT: the collective bootstrap; PORT + 1: the
+// session control link) and the authenticated frame identity. The physical
+// path is the operator's: a follower's address may be routed through a
+// neighbour host.
 struct EndpointConfig final {
   wire::PeerEndpoint endpoint;
   wire::Digest key{}, deployment{}, connection{};
@@ -40,7 +44,26 @@ struct EndpointConfig final {
                                              const char* deployment,
                                              const char* connection);
 
-// Absolute deadline for the pair's activation handshake (peer connect, NCCL
+// The star's links as this rank uses them: rank 0 holds one endpoint per
+// follower (index f - 1 for rank f), a follower the one to rank 0. Parses the
+// --cluster LOCAL_IP[,..] PEER_IP[,..] PORT[,..] KEY DEPLOYMENT CONNECTION
+// arguments: the three lists have equal length (one entry: the pair form).
+[[nodiscard]] std::vector<EndpointConfig> cluster_endpoints(const char* locals, const char* peers,
+                                                            const char* encoded_ports, const char* key,
+                                                            const char* deployment,
+                                                            const char* connection);
+// Binds parsed endpoints (after any connection transform of the caller) to
+// world/rank: rank 0 needs world - 1 endpoints, a follower 1. At world 2 the
+// pair keeps its connection identity unchanged; at world > 2 each link's
+// identity is star_connection(base, world, follower), so a frame of one link
+// never authenticates on another.
+[[nodiscard]] std::vector<EndpointConfig> star_links(std::vector<EndpointConfig> endpoints,
+                                                     std::uint32_t world, std::uint32_t rank);
+// SHA-256("mirage.tp.star.v1" || base || world (u32 BE) || follower (u32 BE)).
+[[nodiscard]] wire::Digest star_connection(const wire::Digest& base, std::uint32_t world,
+                                           std::uint32_t follower);
+
+// Absolute deadline for the ranks' activation handshake (peer connect, NCCL
 // identity exchange, readiness): MIRAGE_TP2_ACTIVATION_DEADLINE_S seconds
 // from now (default 300; both ranks may start up to that far apart, e.g. a
 // slow Resident load after large file writes).
@@ -126,12 +149,20 @@ struct Command final {
 class ControlLink {
  public:
   virtual ~ControlLink() = default;
-  // Rank 0 only.
+  // Leader side: the number of followers whose replies arrive on this link
+  // (world - 1); each command reaches all of them. receive_reply_from(f) is
+  // follower f + 1's next reply (f < followers()).
+  [[nodiscard]] virtual std::size_t followers() const noexcept { return 1; }
+  virtual Command receive_reply_from(std::size_t follower) {
+    if (follower != 0) throw std::logic_error("control link has one follower");
+    return receive_reply();
+  }
+  // Rank 0 only: to every follower.
   virtual void send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                     std::span<const std::int64_t> values) = 0;
-  // Rank 1 only: blocks (idle-cheap) until rank 0's next command.
+  // Followers only: blocks (idle-cheap) until rank 0's next command.
   virtual Command receive() = 0;
-  // Rank 1 -> rank 0; health and bank startup share the existing reader.
+  // Follower -> rank 0; health and bank startup share the existing reader.
   virtual void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                      std::span<const std::int64_t> values) = 0;
   virtual Command receive_reply() = 0;
@@ -164,9 +195,10 @@ void send_long(ControlLink& link, std::uint32_t opcode, std::uint32_t flags,
 [[nodiscard]] Command receive_long(ControlLink& link,
                                    std::size_t max_values = std::numeric_limits<std::size_t>::max());
 
-// Authenticated TCP control link on PORT + 1 of the private interconnect.
-// Rank 1 listens; rank 0 retries until rank 1 has finished its own
-// activation and reached accept (up to 30 minutes).
+// Authenticated TCP control link on PORT + 1 of the private interconnect,
+// between rank 0 and one follower. The follower (rank != 0) listens; rank 0
+// retries until the follower has finished its own activation and reached
+// accept (up to 30 minutes).
 class SessionLink final : public ControlLink {
  public:
   SessionLink(const EndpointConfig& config, std::uint32_t rank);
@@ -203,14 +235,46 @@ class SessionLink final : public ControlLink {
   std::vector<std::int64_t> receive_buffer_ = std::vector<std::int64_t>(session_max_values);
 };
 
-// In-process control link between two rank threads of one process (the
-// single-GPU TP2 emulation used while the second host is unavailable). Same
-// command stream and checks as SessionLink, no network.
+// Rank 0's control plane at any world: one SessionLink per follower (index
+// f - 1 for rank f). A command goes to every follower in rank order; replies
+// are read per follower (receive_reply_from). Any failed link aborts all, so
+// one follower's death fails the leader and, through it, every follower.
+class SessionStar final : public ControlLink {
+ public:
+  explicit SessionStar(std::vector<std::unique_ptr<SessionLink>> links);
+  // Connects to every follower endpoint (star_links on rank 0).
+  explicit SessionStar(std::span<const EndpointConfig> followers);
+  [[nodiscard]] std::size_t followers() const noexcept override { return links_.size(); }
+  // True once any follower's link closed (its process ended).
+  [[nodiscard]] bool peer_closed() const noexcept;
+  void send_until(std::uint32_t,std::uint32_t,std::uint64_t,std::span<const std::int64_t>,wire::Deadline) override;
+  void send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
+            std::span<const std::int64_t> values) override;
+  Command receive() override;
+  void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
+             std::span<const std::int64_t> values) override;
+  // The single follower's reply (world 2 only; use receive_reply_from).
+  Command receive_reply() override;
+  Command receive_reply_until(wire::Deadline) override;
+  Command receive_reply_from(std::size_t follower) override;
+  void abort() noexcept override;
+
+ private:
+  std::vector<std::unique_ptr<SessionLink>> links_;
+};
+
+// In-process control plane between the rank threads of one process (the
+// single-GPU emulation, host tests): rank 0's end sends every command to each
+// follower's queue; follower f replies on its own queue. Same command stream
+// and checks as SessionStar, no network.
 class LoopbackLink final {
  public:
+  explicit LoopbackLink(std::uint32_t world = 2);
   class End final : public ControlLink {
    public:
     End(LoopbackLink& owner, std::uint32_t rank) : owner_(owner), rank_(rank) {}
+    [[nodiscard]] std::size_t followers() const noexcept override;
+    Command receive_reply_from(std::size_t follower) override;
     void send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
               std::span<const std::int64_t> values) override;
     Command receive() override;
@@ -224,16 +288,19 @@ class LoopbackLink final {
     std::uint32_t rank_;
   };
 
-  [[nodiscard]] End& end(std::uint32_t rank) { return rank == 0 ? leader_ : follower_; }
-  // Unblocks either direction with a failure.
+  [[nodiscard]] End& end(std::uint32_t rank);
+  [[nodiscard]] std::uint32_t world() const noexcept { return world_; }
+  // Unblocks every direction with a failure.
   void abort() noexcept;
 
  private:
+  std::uint32_t world_;
   std::mutex mutex_;
   std::condition_variable ready_;
-  std::deque<Command> queue_, replies_;
+  // Per follower f (rank f + 1): rank 0's commands and f's replies.
+  std::vector<std::deque<Command>> queues_, replies_;
   bool aborted_{};
-  End leader_{*this, 0}, follower_{*this, 1};
+  std::deque<End> ends_;
 };
 
 }  // namespace mirage::tp2_serving
