@@ -119,6 +119,9 @@ _TP4_ATTENTION_KERNEL = {
 _TP4_EMBEDDING_KERNEL = "deepseek_v41.embedding.tp4_local.v1"
 _TP4_ENGRAM_KERNEL = "deepseek_v41.engram_streamed.tp4_local.v1"
 _TP4_LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp4_local.v2"
+# The world-4 head: torch's cuBLAS workspace (32 MiB selects the kernel torch's
+# F.linear runs on GB10) plus the FP32 widening of one token's input row.
+TP4_LM_HEAD_WORKSPACE_BYTES = 32 * 1024**2 + 5120 * 4
 _TP4_EXPERT_KERNEL = colsplit.TP4_EXPERTS.kernel_id
 _TP4_EXPERT_QUANTIZATION = colsplit.TP4_EXPERTS.quantization_id
 # TP4 attention keeps the TP2 8 MiB (fewer local heads need no more). The
@@ -152,7 +155,7 @@ def deepseek_v41_workspace_bytes(*, tp_world: int | None = None) -> dict[str, in
             _TP4_EXPERT_KERNEL: _TP4_EXPERT_WORKSPACE_BYTES,
             "deepseek_v41.ffn_finish.v1": 0,
             "deepseek_v41.final_norm.v1": 0,
-            _TP4_LM_HEAD_KERNEL: 0,
+            _TP4_LM_HEAD_KERNEL: TP4_LM_HEAD_WORKSPACE_BYTES,
             "deepseek_v41.greedy_argmax.v1": 0,
         }
     return {
@@ -557,6 +560,15 @@ def compile_deepseek_v41_rank_plan(
         shape[axis] //= world
         return view(f"resident.{source.tensor.name}.rank{rank}", source_dtype(source), shape)
 
+    def local_fp32(layer: int | None, role: str, axis: int) -> str:
+        """This rank's part along ``axis``, BF16 rows widened to FP32 (exact)."""
+        source = take(layer, role)
+        shape = list(source.tensor.shape)
+        if source_dtype(source) != "bf16" or not 0 <= axis < len(shape) or shape[axis] % world:
+            raise MirageError(f"DeepSeek TP{world} FP32 source differs: {source.tensor.name}")
+        shape[axis] //= world
+        return view(f"resident.{source.tensor.name}.rank{rank}", "fp32", shape)
+
     def local_pair(layer: int, weight_role: str, scale_role: str, axis: int) -> list[str]:
         return [local(layer, weight_role, axis), local(layer, scale_role, axis)]
 
@@ -781,8 +793,11 @@ def compile_deepseek_v41_rank_plan(
     # FP32 logits (exact promotion), writes them at column 64640r and all-gathers
     # the other half in place.
     logits = buffer("output.logits", "fp32", (token_capacity, contract.vocab_size), storage="output")
+    # World 4: the official ParallelHead's FP32 quarter, so the head is the
+    # official cuBLAS call itself (no gemvx twin reproduces cuBLAS's 32,320-row
+    # order; see the TP4 plan). World 2 keeps the BF16 storage twin.
     node("lm_head", kernels["lm_head"], [final], [logits],
-         operands=[local(None, "lm_head.weight", 0)])
+         operands=[(local_fp32 if world == 4 else local)(None, "lm_head.weight", 0)])
     greedy = buffer("output.greedy_token", "int64", (token_capacity,), storage="output")
     node("greedy", "deepseek_v41.greedy_argmax.v1", [logits], [greedy])
 

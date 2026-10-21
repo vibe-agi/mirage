@@ -224,6 +224,12 @@ constexpr std::size_t mhc_counter_offset = 1792U;
 constexpr std::size_t mhc_scratch_bytes = 2048U;
 static_assert(mhc_partial_bytes <= mhc_counter_offset);
 constexpr std::size_t c16_blas_workspace = 32U * 1024U * 1024U;
+// The world-4 head: torch's cuBLAS workspace (32 MiB: on GB10 cuBLAS then
+// selects the gemv variant torch's F.linear runs, gemv algo 13 option 75; a
+// 4 MiB workspace selects option 11, whose bits differ) plus one token's FP32
+// input row. Must equal the Plan's TP4_LM_HEAD_WORKSPACE_BYTES.
+constexpr std::size_t tp4_lm_head_blas_workspace = 32U * 1024U * 1024U;
+constexpr std::size_t tp4_lm_head_workspace = tp4_lm_head_blas_workspace + 5120U * 4U;
 constexpr std::size_t engram_rows = 24;
 constexpr std::size_t max_tokens = 16;
 constexpr std::size_t prefill16_topk_bytes =
@@ -1023,9 +1029,14 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
     // Central: the ParallelHead's FP32 weights through cuBLAS. Rank-local (S5
     // storage pair): this rank's BF16 checkpoint rows through the gemvx twin,
     // which needs no workspace.
-    const auto weight_type = local ? ScalarType::bf16 : ScalarType::fp32;
-    const std::size_t weight_width = local ? 2U : 4U;
-    if (node->workspace_bytes != (local ? 0U : lm_head_workspace_for(capacity)) ||
+    // World 4: the official ParallelHead's FP32 quarter through the official
+    // cuBLAS call (no gemvx twin reproduces cuBLAS's 32,320-row order).
+    const bool head_fp32 = !local || local_id.world == 4;
+    const auto weight_type = head_fp32 ? ScalarType::fp32 : ScalarType::bf16;
+    const std::size_t weight_width = head_fp32 ? 4U : 2U;
+    const std::size_t head_workspace =
+        !local ? lm_head_workspace_for(capacity) : local_id.world == 4 ? tp4_lm_head_workspace : 0U;
+    if (node->workspace_bytes != head_workspace ||
         node->input_count != 1 ||
         node->output_count != 1 || node->mutable_state_count != 0 ||
         node->resident_operand_count != 1 || node->resident_operands == nullptr ||
@@ -2380,10 +2391,34 @@ std::int32_t launch_lm_head_local(ResidentInstance& instance, const ResidentLaun
   const auto part = tp_vocab_part(instance.world);
   const std::size_t begin = instance.rank * part;
   auto* logits = static_cast<float*>(request.outputs[0]);
-  const bool launched =
-      mirage_v41_lm_head_bf16(request.inputs[0], request.resident_operands[0], logits + begin,
-                              static_cast<int>(part), static_cast<int>(hidden),
-                              reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess;
+  bool launched{};
+  if (instance.world == 4) {
+    // torch's F.linear(x.float(), W) on the FP32 quarter: cublasGemmEx(T, N,
+    // 32320, 1, 5120) with a 32 MiB workspace, one call per row so every row
+    // is the one-row call (row-invariant by construction).
+    const float alpha = 1.0F, beta = 0.0F;
+    auto* workspace = static_cast<std::byte*>(request.workspace);
+    CUdeviceptr input = reinterpret_cast<CUdeviceptr>(request.inputs[0]);
+    CUdeviceptr input_fp32 = reinterpret_cast<CUdeviceptr>(workspace + tp4_lm_head_blas_workspace);
+    int elements = static_cast<int>(hidden);
+    std::array<void*, 3> convert_arguments{&input, &input_fp32, &elements};
+    launched =
+        cublasSetStream(instance.blas, reinterpret_cast<cudaStream_t>(stream)) == CUBLAS_STATUS_SUCCESS &&
+        cublasSetWorkspace(instance.blas, workspace, tp4_lm_head_blas_workspace) == CUBLAS_STATUS_SUCCESS &&
+        launch_kernel(instance.bf16_to_fp32, (elements + 255) / 256, 1, 1, 256, 1, 1, 0, stream,
+                      convert_arguments.data(), nullptr) == CUDA_SUCCESS &&
+        cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(part), 1,
+                     static_cast<int>(hidden), &alpha, request.resident_operands[0], CUDA_R_32F,
+                     static_cast<int>(hidden), reinterpret_cast<void*>(input_fp32), CUDA_R_32F,
+                     static_cast<int>(hidden), &beta, logits + begin, CUDA_R_32F, static_cast<int>(part),
+                     CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+    launched = release_blas(instance) && launched;
+  } else {
+    launched =
+        mirage_v41_lm_head_bf16(request.inputs[0], request.resident_operands[0], logits + begin,
+                                static_cast<int>(part), static_cast<int>(hidden),
+                                reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess;
+  }
   const auto& activation = instance.activation;
   return launched &&
                  activation.all_gather_fp32(activation.tensor_parallel_opaque,

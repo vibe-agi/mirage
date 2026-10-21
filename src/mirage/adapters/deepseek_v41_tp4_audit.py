@@ -78,6 +78,11 @@ def official_tp4_rank_shard(headers: Iterable[tuple[str, str, tuple[int, ...]]],
         if compressor and compress_ratios[int(compressor.group("layer"))] > 1:
             _require(stored == "bf16", f"compressor checkpoint dtype differs: {name}")
             stored = "fp32"
+        if name == "head.weight":
+            # The official ParallelHead parameter is FP32 (BF16 rows widened):
+            # the world-4 head runs that cuBLAS call on it.
+            _require(stored == "bf16", f"LM head checkpoint dtype differs: {name}")
+            stored = "fp32"
         if dim is None:
             view_id, local = f"resident.{name}", tuple(shape)
         else:

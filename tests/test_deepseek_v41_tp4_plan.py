@@ -110,6 +110,8 @@ def official_tp4_shard(inspection, compress_ratios, rank, world=4):
             dim = None  # S5 index32: whole on every rank
         if ".attn.compressor.w" in name and compress_ratios[int(name.split(".")[1])] > 1:
             dtype = "fp32"
+        if name == "head.weight" and world == 4:
+            dtype = "fp32"  # the official ParallelHead's FP32 parameter
         if dim is None:
             expected[f"resident.{name}"] = (dtype, shape)
             continue
@@ -191,7 +193,7 @@ def test_tp4_views_are_the_official_world4_shards(native, plans, rank):
     assert (views[f"resident.embed.weight.rank{rank}"]["dtype"],
             views[f"resident.head.weight.rank{rank}"]["dtype"],
             views[f"{a}.wo_a.weight.rank{rank}"]["dtype"],
-            views[f"{a}.wo_a.scale.rank{rank}"]["dtype"]) == ("bf16", "bf16", "fp8_e4m3", "uint8")
+            views[f"{a}.wo_a.scale.rank{rank}"]["dtype"]) == ("bf16", "fp32", "fp8_e4m3", "uint8")
 
 
 @pytest.mark.parametrize("rank", range(4))
@@ -309,5 +311,6 @@ def test_tp4_requires_the_1017_profile_and_mxfp4_experts(native):
 
 # Per rank at 1,048,576 positions (literal views: Engram hash tables + the
 # 268 MB compressed RoPE table, identical on every rank).
-TP4_RESIDENT_OPERAND_BYTES = 3_571_973_376 + 1_062_720_000  # + the other 3/4 of the shared expert
+TP4_RESIDENT_OPERAND_BYTES = (3_571_973_376 + 1_062_720_000  # + the other 3/4 of the shared expert
+                              + 330_956_800)  # the FP32 LM head quarter (BF16 x 2)
 TP4_LITERAL_BYTES = 268_953_408

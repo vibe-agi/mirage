@@ -10,6 +10,7 @@
 #include <string>
 
 extern "C" cudaError_t mirage_v41_bindings_finite_head(const float*,int,int,int,unsigned*,cudaStream_t);
+extern "C" cudaError_t mirage_v41_bindings_bf16_to_fp32(const void*,float*,long long,cudaStream_t);
 
 namespace mirage::experiments::deepseek_v41::serve {
 
@@ -17,6 +18,13 @@ namespace {
 
 void cu(CUresult status, const char* what) {
   if (status != CUDA_SUCCESS) throw std::runtime_error(std::string("V4.1 span head: ") + what);
+}
+// torch's F.linear on GB10 runs cuBLAS gemv algo 13 option 75 only with a
+// workspace of at least this size (a 4 MiB workspace selects option 11).
+constexpr std::size_t tp4_blas_workspace = 32U * 1024U * 1024U;
+
+void blas(cublasStatus_t status, const char* what) {
+  if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string("V4.1 span head: ") + what);
 }
 void rt(cudaError_t status, const char* what) {
   if (status != cudaSuccess)
@@ -34,6 +42,13 @@ SpanHeadStage::SpanHeadStage(const MirageV41Prefill* prefill, const void* norm_w
     cu(cuMemAlloc(&final_, max_rows * hidden * 2), "final rows allocation failed");
     cu(cuMemAlloc(&staging_, layout_.staging_floats() * sizeof(float)), "gather staging allocation failed");
     cu(cuMemAlloc(&logits_, max_rows * vocab * sizeof(float)), "logits allocation failed");
+    if (layout_.world() == 4) {
+      cu(cuMemAlloc(&final_fp32_, max_rows * hidden * sizeof(float)), "FP32 final rows allocation failed");
+      cu(cuMemAlloc(&blas_workspace_, tp4_blas_workspace), "cuBLAS workspace allocation failed");
+      blas(cublasCreate(&blas_), "cuBLAS handle failed");
+      blas(cublasSetMathMode(blas_, CUBLAS_PEDANTIC_MATH), "cuBLAS math mode failed");
+      blas(cublasSetAtomicsMode(blas_, CUBLAS_ATOMICS_NOT_ALLOWED), "cuBLAS atomics mode failed");
+    }
     void* host{};
     cu(cuMemHostAlloc(&host, layout_.pinned_bytes(), 0), "pinned word allocation failed");
     pinned_ = static_cast<std::uint32_t*>(host);
@@ -47,7 +62,11 @@ SpanHeadStage::~SpanHeadStage() { release(); }
 
 void SpanHeadStage::release() noexcept {
   if (stream_) static_cast<void>(cuStreamSynchronize(stream_));
-  for (auto* pointer : {&final_, &staging_, &logits_})
+  if (blas_) {
+    static_cast<void>(cublasDestroy(blas_));
+    blas_ = nullptr;
+  }
+  for (auto* pointer : {&final_, &staging_, &logits_, &final_fp32_, &blas_workspace_})
     if (*pointer) {
       static_cast<void>(cuMemFree(*pointer));
       *pointer = 0;
@@ -73,10 +92,32 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
      "final rows failed");
   // This rank's vocab slice per row into its own chunk of the staging.
   const CUdeviceptr own = staging_ + layout_.chunk_offset(rank_, rows) * sizeof(float);
-  rt(mirage_v41_lm_head_bf16_rows(reinterpret_cast<const void*>(final_), static_cast<long long>(hidden), head_,
-                                  reinterpret_cast<float*>(own), static_cast<long long>(stride),
-                                  static_cast<int>(local_vocab), w, static_cast<int>(hidden), stream),
-     "LM head rows failed");
+  if (layout_.world() == 4) {
+    // World 4: per row, torch's F.linear(x.float(), W) on the FP32 quarter —
+    // the decode node's call (plugin.cpp launch_lm_head_local), so every
+    // verify row equals the one-row decode logits.
+    rt(mirage_v41_bindings_bf16_to_fp32(reinterpret_cast<const void*>(final_),
+                                        reinterpret_cast<float*>(final_fp32_),
+                                        static_cast<long long>(rows * hidden), stream),
+       "FP32 final rows failed");
+    blas(cublasSetStream(blas_, stream), "cuBLAS stream failed");
+    blas(cublasSetWorkspace(blas_, reinterpret_cast<void*>(blas_workspace_), tp4_blas_workspace),
+         "cuBLAS workspace failed");
+    const float alpha = 1.0F, beta = 0.0F;
+    for (std::size_t row = 0; row < rows; ++row)
+      blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), 1, static_cast<int>(hidden),
+                        &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
+                        reinterpret_cast<const void*>(final_fp32_ + row * hidden * sizeof(float)), CUDA_R_32F,
+                        static_cast<int>(hidden), &beta,
+                        reinterpret_cast<void*>(own + row * stride * sizeof(float)), CUDA_R_32F,
+                        static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
+           "LM head row failed");
+  } else {
+    rt(mirage_v41_lm_head_bf16_rows(reinterpret_cast<const void*>(final_), static_cast<long long>(hidden), head_,
+                                    reinterpret_cast<float*>(own), static_cast<long long>(stride),
+                                    static_cast<int>(local_vocab), w, static_cast<int>(hidden), stream),
+       "LM head rows failed");
+  }
   // The extra word of row 0: this rank's valid rows (integer bits in an FP32 slot; the gather copies bytes).
   const CUdeviceptr own_word = staging_ + layout_.valid_word(rank_, rows) * sizeof(float);
   cu(cuMemsetD32Async(own_word, static_cast<unsigned>(valid_rows), 1, stream_), "valid-rows word failed");

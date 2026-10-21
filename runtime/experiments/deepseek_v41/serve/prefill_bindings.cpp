@@ -378,7 +378,8 @@ class V41Model final : public JointModelPort {
     // rank's BF16 vocab slice, one all-gather with the ranks' valid rows.
     if(config_.boundary_role!=BoundaryRole::producer) span_head_ = std::make_unique<SpanHeadStage>(
         attention_module_, views.resident("resident.norm.weight", hidden * 2),
-        views.resident("resident.head.weight.rank" + std::to_string(rank_), local_vocab() * hidden * 2), rank_,
+        views.resident("resident.head.weight.rank" + std::to_string(rank_),
+                       local_vocab() * hidden * (world_ == 4 ? 4 : 2)), rank_,
         world_, stream_);
   }
 

@@ -14,6 +14,7 @@
 #include "span_head_layout.hpp"
 
 #include <cuda.h>
+#include <cublas_v2.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +30,10 @@ class SpanHeadStage final {
   static constexpr std::size_t vocab = SpanHeadLayout::vocab;
 
   // prefill: V5's module; norm_weight: resident.norm.weight (bf16 [5120]);
-  // head: resident.head.weight.rank<r> (bf16 [vocab / world][5120]). Allocates
+  // head: resident.head.weight.rank<r> (bf16 [vocab / world][5120] at world 2;
+// fp32 [32320][5120] at world 4, the official ParallelHead parameter, used
+// through torch's cuBLAS call one row at a time: 32 MiB cuBLAS workspace and an
+// FP32 copy of the final rows, allocated here as well). Allocates
   // its buffers once for `world` (Rule H2): [8][5120] bf16 + world x [8][vocab /
   // world + 1] + [8][129280] fp32 (SpanHeadLayout::device_bytes(): 8,355,904 B
   // at world 2) and world words of pinned host memory.
@@ -59,6 +63,8 @@ class SpanHeadStage final {
   std::uint32_t rank_;
   SpanHeadLayout layout_;
   CUstream stream_;
+  CUdeviceptr final_fp32_{}, blas_workspace_{};
+  cublasHandle_t blas_{};
   CUdeviceptr final_{}, staging_{}, logits_{};
   std::uint32_t* pinned_{};
 };

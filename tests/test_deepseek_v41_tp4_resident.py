@@ -29,12 +29,15 @@ def test_tp4_recipes_close_the_plan_with_quarter_transforms(native, plans, rank)
     for recipe in recipes:
         transforms.setdefault(recipe.transform_id, []).append(recipe.view_ids[0])
     assert set(transforms) == {"literal", "identity", "bf16-to-fp32",
-                               f"tp4-rank{rank}-rows", f"tp4-rank{rank}-columns"}
+                               f"tp4-rank{rank}-rows", f"tp4-rank{rank}-columns",
+                               f"tp4-rank{rank}-rows-bf16-to-fp32"}
+    assert transforms[f"tp4-rank{rank}-rows-bf16-to-fp32"] == [f"resident.head.weight.rank{rank}"]
     assert all(".wo_b." in v for v in transforms[f"tp4-rank{rank}-columns"])
     assert len(transforms[f"tp4-rank{rank}-columns"]) == 80
     rows = transforms[f"tp4-rank{rank}-rows"]
-    # embed, head + per layer: wq_b (2), attn_sink, wo_a (2); the shared expert stays whole
-    assert len(rows) == 2 + 40 * 5
+    # embed + per layer: wq_b (2), attn_sink, wo_a (2); the shared expert stays whole
+    # (the head quarter is the widening rows transform)
+    assert len(rows) == 1 + 40 * 5
     assert all(v.endswith(f".rank{rank}") for v in rows + transforms[f"tp4-rank{rank}-columns"])
 
 

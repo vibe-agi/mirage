@@ -72,3 +72,16 @@ extern "C" cudaError_t mirage_v41_bindings_finite_head(const float* logits,int r
   finite_head_rows<<<dim3(32,static_cast<unsigned>(rows)),256,0,stream>>>(logits,rows,columns,stride,valid_rows);
   return cudaGetLastError();
 }
+
+// Exact BF16 -> FP32 widening (the span head's world-4 cuBLAS input).
+__global__ void mirage_v41_bindings_bf16_to_fp32_kernel(const unsigned short* in, float* out, long long n) {
+  const long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x;
+  if (i < n) out[i] = __uint_as_float(static_cast<unsigned>(in[i]) << 16);
+}
+extern "C" cudaError_t mirage_v41_bindings_bf16_to_fp32(const void* in, float* out, long long n,
+                                                        cudaStream_t stream) {
+  if (in == nullptr || out == nullptr || n <= 0) return cudaErrorInvalidValue;
+  const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+  mirage_v41_bindings_bf16_to_fp32_kernel<<<blocks, 256, 0, stream>>>(static_cast<const unsigned short*>(in), out, n);
+  return cudaGetLastError();
+}

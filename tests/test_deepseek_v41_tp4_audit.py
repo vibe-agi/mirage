@@ -14,12 +14,12 @@ EXPECTED = {
     "views": 1219, "official_split_views": 282,
     # embed + head quarters 661,913,600 + 40 x (wq_b 10,496,000 + sink 64 +
     # wo_a 8,396,800 + wo_b 10,496,000)
-    "official_split_bytes": 1_837_468_160,
+    "official_split_bytes": 2_168_424_960,  # FP32 LM head quarter
     "index_whole_bytes": 44_605_440, "index_replication_bytes": 33_454_080,
     # + the whole shared expert, 40 x 3 x (2304 x 5120 + 72 x 160) = 1,416,960,000
     "replicated_bytes": 1_066_706_368 + 1_416_960_000, "generated_literal_bytes": 268_953_408,
-    "package_resident_bytes": 4_634_693_376,
-    "official_rank_shard_bytes": 4_332_285_888,
+    "package_resident_bytes": 4_965_650_176,
+    "official_rank_shard_bytes": 4_663_242_688,
 }
 
 

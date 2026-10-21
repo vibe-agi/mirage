@@ -29,7 +29,8 @@ _LITERALS = frozenset({
 })
 # Rank-local views keep the checkpoint's dtype: a contiguous row or column
 # part of the official world-N split (TP2 halves, TP4 quarters).
-_RANK_TRANSFORM = re.compile(r"tp(?P<world>[24])-rank(?P<rank>[0-3])-(?P<axis>rows|columns)")
+_RANK_TRANSFORM = re.compile(
+    r"tp(?P<world>[24])-rank(?P<rank>[0-3])-(?P<axis>rows|columns)(?P<widen>-bf16-to-fp32)?")
 
 
 def _require(value: bool, reason: str) -> None:
@@ -190,10 +191,16 @@ def compile_deepseek_v41_rank_resident_recipes(
                      source.shape[axes[0]] == destination[axes[0]] * world,
                      f"DeepSeek TP2 split axis differs: {source_name}")
             axis = "rows" if axes[0] == 0 else "columns"
-            _require(source_dtype == target_dtype,
+            # A rank view keeps the checkpoint dtype, except the TP4 LM head
+            # quarter: the official ParallelHead's FP32 parameter (BF16 rows
+            # widened exactly), which the world-4 head feeds to cuBLAS as is.
+            widen = (world == 4 and axis == "rows" and source_name == "head.weight" and
+                     (source_dtype, target_dtype) == ("bf16", "fp32"))
+            _require(source_dtype == target_dtype or widen,
                      f"DeepSeek rank view must keep the checkpoint dtype: {source_name}")
             recipes.append(ResidentBuildRecipe(
-                view_id, f"tp{world}-rank{tp_rank}-{axis}", (view_id,), (source,)))
+                view_id, f"tp{world}-rank{tp_rank}-{axis}" + ("-bf16-to-fp32" if widen else ""),
+                (view_id,), (source,)))
             continue
         source_name = view_id.removeprefix("resident.")
         source = pop(source_name)
@@ -254,6 +261,8 @@ class DeepseekV41ResidentCompiler:
                 payload = _rank_rows(sources[0].payload, rank, world)
             else:
                 payload = _rank_columns(sources[0].payload, recipe.sources[0].shape, rank, world)
+            if rank_transform.group("widen"):
+                payload = widen_bf16_to_fp32(payload)
             return (CompiledResidentView(recipe.view_ids[0], payload),)
         if recipe.transform_id == "split-axis-0":
             _require(len(recipe.view_ids) == 2 and len(sources) == 1 and

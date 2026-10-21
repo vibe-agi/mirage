@@ -28,7 +28,7 @@ target_link_libraries(mirage_deepseek_v41_prefill_bindings
           mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_engram_rows
           mirage_deepseek_v41_long_context mirage_deepseek_v41_ffn_plugin mirage_model_runtime_candidate
           mirage_package_runtime mirage_tp2_serving
-          nlohmann_json::nlohmann_json CUDA::cuda_driver CUDA::cudart)
+          nlohmann_json::nlohmann_json CUDA::cuda_driver CUDA::cudart CUDA::cublas)
 target_compile_options(mirage_deepseek_v41_prefill_bindings PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)

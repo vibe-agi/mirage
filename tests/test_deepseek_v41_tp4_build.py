@@ -42,7 +42,7 @@ def test_tp4_build_plan_ranks_pools_and_sources(native):  # noqa: F811
     for rank, item in enumerate(plan["ranks"]):
         assert item["graph_variant"] == f"deepseek-v41-flash-1017-text-decode-tp4-rank{rank}"
         assert (item["resident_views"], item["resident_bytes_before_alignment"],
-                item["resident_pack_bytes"]) == (1219, 4_634_693_376, 4_636_413_952)
+                item["resident_pack_bytes"]) == (1219, 4_965_650_176, 4_967_370_752)
         pool = item["expert_pool"]
         assert (pool["blocks"], pool["slot_bytes"], pool["pack_bytes"], pool["kernel_id"],
                 pool["quantization_id"]) == (15_360, 5_050_368, 77_573_652_480,
