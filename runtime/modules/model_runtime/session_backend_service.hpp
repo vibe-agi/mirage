@@ -215,9 +215,13 @@ class SessionEngine final {
   void cancel(RequestCursorId id);
   // After a yielded decode step (the caller has written its events): run the
   // emitted pending feed now, so the next advance answers from the sampled
-  // token while the caller's peer turns around. Only the steady decode state
-  // qualifies (prepared, replay and prompt consumed, a pending feed, this
-  // cursor's sampling admitted, no cancel, no recovery pending, no joint
+  // token while the caller's peer turns around. The feed is committed only
+  // when that advance consumes it: until then the committed history, position
+  // and digest are the yield's, so a cancel reports exactly that snapshot (the
+  // model has computed one position past it; the next request's truncate
+  // restores the kept prefix as after any cancel). Only the steady decode
+  // state qualifies (prepared, replay and prompt consumed, a pending feed,
+  // this cursor's sampling admitted, no cancel, no recovery pending, no joint
   // executor); otherwise nothing runs. Returns whether a step ran. A model
   // failure retires the cursor and marks the slot for recovery, as in advance.
   bool run_ahead(RequestCursorId id);
@@ -261,6 +265,10 @@ class SessionEngine final {
     // A sampled token has not been emitted; a pending feed has been emitted
     // exactly once but is not yet part of committed history.
     std::optional<std::int64_t> sampled, pending_feed;
+    // run_ahead ran the pending feed's step; the feed stays uncommitted (and
+    // the yielded position/digest unchanged) until the next advance consumes
+    // it, so a cancel in between reports the snapshot the peer holds.
+    bool fed_ahead{};
     bool prepared{}, admitted{}, hints_marked{}, prefilled{}, cancelled{}, source_leased{};
     std::chrono::steady_clock::time_point reported{std::chrono::steady_clock::now()};
   };

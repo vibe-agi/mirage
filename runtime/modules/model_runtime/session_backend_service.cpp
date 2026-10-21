@@ -408,9 +408,11 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       if (budget.yield_before_draw) return yield();
       const auto feed = *cursor.pending_feed;
       if (cancelled()) return finish(SessionStopReason::cancelled);
-      cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
+      if (!cursor.fed_ahead) cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
+      // A run-ahead step commits here, where the yield's snapshot may move.
       commit_inputs(cursor, std::span<const std::int64_t>(&feed, 1));
       cursor.pending_feed.reset();
+      cursor.fed_ahead = false;
       if (cancelled()) return finish(SessionStopReason::cancelled);
     }
     if (auto result = emit_output(id, observer, cancel_flag)) return result;
@@ -435,7 +437,7 @@ bool SessionEngine::run_ahead(RequestCursorId id) {
   const auto slot = cursor.command.slot;
   auto& model = *slots_[slot];
   if (cursor.cancelled || !cursor.admitted || !cursor.prepared || !cursor.hints_marked || !cursor.prefilled ||
-      cursor.sampled || !cursor.pending_feed || cursor.source_leased ||
+      cursor.sampled || !cursor.pending_feed || cursor.fed_ahead || cursor.source_leased ||
       cursor.replay_offset != cursor.replay.size() || cursor.append_offset != cursor.command.append.size() ||
       needs_recovery_[slot] || model.state_lost() || model.joint_executor() != nullptr ||
       sampling_cursor_ != id)
@@ -443,8 +445,7 @@ bool SessionEngine::run_ahead(RequestCursorId id) {
   const auto feed = *cursor.pending_feed;
   try {
     cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
-    commit_inputs(cursor, std::span<const std::int64_t>(&feed, 1));
-    cursor.pending_feed.reset();
+    cursor.fed_ahead = true;  // committed by the advance that consumes it
   } catch (...) {
     needs_recovery_[slot] = true;
     sampling_cursor_ = 0;
