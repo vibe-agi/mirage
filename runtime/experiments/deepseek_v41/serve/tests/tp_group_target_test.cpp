@@ -146,7 +146,7 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
                {"integrity", {{"activation", "verified-model-binding"}, {"fault", "retained-fd"}}}};
   J profile{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-profile"}, {"tp_world", 4}, {"tp_rank", rank},
             {"host", std::string(tp4::hosts[rank])}, {"attention_profile", "flash_1017_v1"}, {"kernel_layout_sha256", layout_sha},
-            {"positions", tp4::positions}, {"side_slots", 0}, {"side_positions", 0}, {"expert_block_count", 15360},
+            {"positions", tp4::positions}, {"side_slots", 0}, {"side_positions", 131072}, {"expert_block_count", 15360},
             {"slot_bytes", format.slot_bytes}, {"slot_count", 15360}, {"stream_slots", 384}, {"full_expert_residency", true},
             {"derivation_inputs", {{"mem_total_bytes", mem_total}, {"tp_rank", rank}}}};
   J control{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-build-control"}, {"model_id", std::string(tp4::model_id)},

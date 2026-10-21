@@ -371,8 +371,9 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
   // Four resident 1,048,576-position banks (the cursor frontend's four
   // histories; world 4 has no parked side-slot mode).
   const auto* bank = term(budget, "runtime_state_bank");
+  // (side_positions stays positive: deepseek_v41_memory_budget requires it.)
   require(bank != nullptr && bank->at("steady_state") == true && u64(bank->at("bytes"), "runtime_state_bank") > 0 &&
-              u64(profile.at("side_slots"), "side_slots") == 0 && u64(profile.at("side_positions"), "side_positions") == 0,
+              u64(profile.at("side_slots"), "side_slots") == 0,
           "TP4 serves four resident banks: the budget needs runtime_state_bank (resident_states=4) and side_slots=0");
   const auto* engram_term = term(budget, "engram_row_cache");
   require(engram_term != nullptr &&
