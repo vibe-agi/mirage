@@ -21,6 +21,9 @@ inline constexpr std::uint32_t layers = 40;
 inline constexpr std::uint32_t experts = 384;
 inline constexpr std::uint64_t expert_blocks = std::uint64_t{layers} * experts;  // 15,360
 inline constexpr std::uint64_t stream_slots = experts;                            // one layer
+// Demand slots: the decode's own plus one per layer for the prepared
+// device-routed Expert Windows (v41_serve.cpp OwnerStore::prepare_windows).
+inline constexpr std::uint64_t demand_slots = 1 + layers;
 inline constexpr std::uint64_t positions = 1'048'576;
 
 // Ring order (cabling A-B-C-D); rank 2 has no cable to rank 0.

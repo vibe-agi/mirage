@@ -16,6 +16,7 @@ from ..errors import MirageError
 WORLD, LAYERS, EXPERTS = 4, 40, 384
 EXPERT_BLOCKS = LAYERS * EXPERTS
 STREAM_SLOTS = EXPERTS  # tp4::stream_slots: one layer (keeps the write-combined Arena)
+DEMAND_SLOTS = 1 + LAYERS  # tp4::demand_slots: the decode's own + one per prepared Expert Window
 MINIMUM_SLOTS = EXPERTS  # one layer (the C++ check compares minimum_slots with stream_slots)
 POSITIONS = 1_048_576
 HOSTS = ("spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4")
@@ -258,7 +259,7 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
     _require(activation["expert_pools"] == [{"pool_id": "text-routed", "kernel_id": target["kernel_id"],
                                              "quantization_id": target["quantization_id"],
                                              "slots": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS,
-                                             "demand_slots": 1, "prewarm_blocks": EXPERT_BLOCKS}],
+                                             "demand_slots": DEMAND_SLOTS, "prewarm_blocks": EXPERT_BLOCKS}],
              "activation Expert pool must hold and prewarm all 15,360 blocks")
     _require(activation["io"] == {"mode": "io-uring-direct", "queue_depth": EXPERT_BLOCKS + STREAM_SLOTS,
                                   "register_files": True, "register_buffers": "disabled"}, "activation I/O differs")

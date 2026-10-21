@@ -277,7 +277,7 @@ void validate_activation(const Json& activation, const Json& plan, const TpGroup
   same(activation.at("expert_pools"),
        Json::array({Json{{"pool_id", "text-routed"}, {"kernel_id", target.kernel_id},
                          {"quantization_id", target.quantization_id}, {"slots", tp4::expert_blocks},
-                         {"stream_slots", tp4::stream_slots}, {"demand_slots", 1},
+                         {"stream_slots", tp4::stream_slots}, {"demand_slots", tp4::demand_slots},
                          {"prewarm_blocks", tp4::expert_blocks}}}),
        "activation Expert pool must hold and prewarm all 15,360 colsplit4 blocks");
   same(activation.at("io"), Json{{"mode", "io-uring-direct"}, {"queue_depth", tp4::expert_blocks + tp4::stream_slots},

@@ -1041,11 +1041,13 @@ class V41Model final : public JointModelPort {
 };
 
 // Lease sets the span mode may hold at once: the Activation's Demand slots
-// minus the decode's own (>= 1; with 1 every acquire first waits for the
-// previous layer's fence, the ring-budget fallback).
-std::size_t span_sets(const mirage::PackageRuntime& pool) {
+// minus those the decode's prepared Windows hold and the decode's own (>= 1;
+// with 1 every acquire first waits for the previous layer's fence, the
+// ring-budget fallback).
+std::size_t span_sets(const mirage::PackageRuntime& pool, std::size_t reserved) {
   const auto slots = pool.snapshot().demand_slots;
-  return slots > 2 ? slots - 1 : 1;
+  const auto free = slots > reserved ? slots - reserved : 1;
+  return free > 2 ? free - 1 : 1;
 }
 
 // ---- M8 store over the session ---------------------------------------------------
@@ -1417,7 +1419,7 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   HookCollective collective(inputs.collectives, inputs.rank, stream);
   V41Model model(inputs, session, config, workspace_model, stream);
   PackageStore<mirage::PackageRuntime, mirage::ExpertKey, mirage::ExpertAdmission> store(
-      *inputs.pool, MIRAGE_V41_PREFILL_EXPERTS, span_sets(*inputs.pool));
+      *inputs.pool, MIRAGE_V41_PREFILL_EXPERTS, span_sets(*inputs.pool, inputs.reserved_demand_slots));
   StatePort state_port(session);
   v4st::Config state_config;
   state_config.aux_positions = 0;
@@ -1554,7 +1556,8 @@ struct PrefillSession::Impl final {
         config(serving_config(inputs, session, workspace_model)),
         collective(inputs.collectives, inputs.rank, stream.get()),
         port(inputs, session, config, workspace_model, stream.get()),
-        store(*checked_pool(inputs), MIRAGE_V41_PREFILL_EXPERTS, span_sets(*checked_pool(inputs))),
+        store(*checked_pool(inputs), MIRAGE_V41_PREFILL_EXPERTS,
+              span_sets(*checked_pool(inputs), inputs.reserved_demand_slots)),
         present_layers(selected_layers(config)),
         checkpoints(states, config.layers,present_layers),
         driver(config, port, store, collective, checkpoints, config.super_chunk_rows, max_run_checkpoints),

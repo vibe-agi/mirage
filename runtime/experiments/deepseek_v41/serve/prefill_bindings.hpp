@@ -93,6 +93,9 @@ struct PrefillGateInputs final {
   std::filesystem::path activation_manifest; // legacy directory holds memory-budget.json
   // Borrowed only during construction; authorizes stage, backend and policy.
   const AdmittedPipelineRank* pipeline{};
+  // Demand slots the decode's prepared Windows hold permanently (TP4): the
+  // span mode's Lease sets come out of the remainder.
+  std::size_t reserved_demand_slots{};
 };
 
 // Serving (v41_serve --serve-session): this rank's layer-major prefill over an

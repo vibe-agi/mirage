@@ -293,6 +293,126 @@ std::int32_t launch(void* opaque, const RoutedExpertLaunchV1* request) noexcept 
 }
 }  // namespace
 
+namespace {
+// ---- Prepared Window: device-routed decode of one domain --------------------------
+// Activation-only preparation (PackageRuntime::prepare_resident_window): the
+// domain's 384 bindings, pinned by the Runtime's Lease, become a device table
+// of this rank's blocks in expert id order; a launch then runs the token with
+// the route resolved on the device (mxfp4_colsplit_v41.cuh, device-routed
+// decode), the same kernels' arithmetic in the same order, no host route read.
+struct Window final {
+  Instance* instance{};
+  std::uint32_t layer{};
+  const void** table{};  // device [384]
+  ~Window() {
+    if (table != nullptr) static_cast<void>(cudaFree(table));
+  }
+};
+constexpr std::size_t kWindowTableBytes = kExperts * sizeof(void*);
+constexpr std::size_t kWindowBound = sizeof(Window) + kWindowTableBytes + 4096;
+
+std::size_t window_allocation_bound(void* opaque, const ResidentNodeDescriptorV1* node,
+                                    const RoutedDomainDescriptorV1* domain) noexcept {
+  if (opaque == nullptr || node == nullptr || domain == nullptr) return 0;
+  return kWindowBound;
+}
+
+void* window_create(void* opaque, const ResidentRoutedWindowV1* request, const char** reason) noexcept {
+  if (reason != nullptr) *reason = nullptr;
+  auto* instance = static_cast<Instance*>(opaque);
+  if (instance == nullptr || request == nullptr || request->node == nullptr || request->domain == nullptr ||
+      request->bindings == nullptr) {
+    static_cast<void>(reject(reason, "MXFP4 colsplit4 Window request is absent"));
+    return nullptr;
+  }
+  if (!validate_node(opaque, request->node, request->domain, reason)) return nullptr;
+  if (request->binding_count != kExperts || request->allocation_limit_bytes < kWindowBound) {
+    static_cast<void>(reject(reason, "MXFP4 colsplit4 Window needs the whole domain within its bound"));
+    return nullptr;
+  }
+  std::array<const void*, kExperts> table{};
+  for (std::size_t expert = 0; expert < kExperts; ++expert) {
+    const auto& binding = request->bindings[expert];
+    if (binding.layer_id != request->domain->layer_id || binding.expert_id != expert ||
+        binding.expected_generation == 0 || binding.device_block == nullptr || binding.block_bytes != mx::slot_bytes ||
+        binding.page_index == std::numeric_limits<std::size_t>::max() ||
+        reinterpret_cast<std::uintptr_t>(binding.device_block) % mx::alignment != 0) {
+      static_cast<void>(reject(reason, "MXFP4 colsplit4 Window binding differs"));
+      return nullptr;
+    }
+    table[expert] = binding.device_block;
+  }
+  auto* window = new (std::nothrow) Window{};
+  if (window == nullptr) {
+    static_cast<void>(reject(reason, "MXFP4 colsplit4 Window allocation failed"));
+    return nullptr;
+  }
+  window->instance = instance;
+  window->layer = request->domain->layer_id;
+  if (cudaMalloc(&window->table, kWindowTableBytes) != cudaSuccess ||
+      cudaMemcpy(window->table, table.data(), kWindowTableBytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    delete window;
+    static_cast<void>(reject(reason, "MXFP4 colsplit4 Window table upload failed"));
+    return nullptr;
+  }
+  return window;
+}
+
+void window_destroy(void* opaque) noexcept { delete static_cast<Window*>(opaque); }
+
+// One decode token (tokens == 1): prepare_route, up, activation gather, down,
+// output gather, unpack; the shared Expert fused as in launch(). Invalid routes
+// and nonfinite sums reach the caller's status word, never the host here.
+std::int32_t window_launch(void* opaque, const ResidentRoutedLaunchV1* request) noexcept {
+  constexpr auto invalid = static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
+  constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+  auto* window = static_cast<Window*>(opaque);
+  if (window == nullptr || window->instance == nullptr || request == nullptr || request->arguments == nullptr ||
+      request->device_status == nullptr)
+    return invalid;
+  const auto& launch = *request->arguments;
+  if (launch.descriptor == nullptr || launch.inputs == nullptr || launch.outputs == nullptr ||
+      launch.resident_operands == nullptr || launch.workspace == nullptr || launch.stream == nullptr ||
+      launch.tokens != 1 || launch.device_position != nullptr ||
+      launch.descriptor->workspace_bytes < kTokenWorkspace ||
+      reinterpret_cast<std::uintptr_t>(launch.workspace) % 256 != 0 ||
+      reinterpret_cast<std::uintptr_t>(request->device_status) % alignof(std::uint32_t) != 0)
+    return invalid;
+  Instance& instance = *window->instance;
+  const RoutedDomainDescriptorV1 domain{window->layer, 0, kExperts, kTopK};
+  if (!validate_node(&instance, launch.descriptor, &domain, nullptr)) return invalid;
+  for (std::size_t i = 0; i < 6; ++i)
+    if (launch.resident_operands[i] == nullptr) return invalid;
+  if (launch.inputs[0] == nullptr || launch.inputs[1] == nullptr || launch.inputs[2] == nullptr ||
+      launch.outputs[0] == nullptr || launch.outputs[1] == nullptr)
+    return invalid;
+  const kernels::SharedWeights weights{launch.resident_operands[0], launch.resident_operands[1],
+                                       launch.resident_operands[2], launch.resident_operands[3],
+                                       launch.resident_operands[4], launch.resident_operands[5]};
+  const auto stream = static_cast<cudaStream_t>(launch.stream);
+  auto* status = static_cast<unsigned*>(request->device_status);
+  void* workspace = launch.workspace;
+  if (kernels::prepare_route(static_cast<const std::int32_t*>(launch.inputs[1]), window->table, instance.rank,
+                             workspace, status, stream) != cudaSuccess ||
+      kernels::up_routed(static_cast<const __nv_bfloat16*>(launch.inputs[0]),
+                         static_cast<const float*>(launch.inputs[2]), instance.rank, &weights, workspace,
+                         stream) != cudaSuccess)
+    return failure;
+  std::array<void*, 1> buffers{kernels::staging(workspace)};
+  std::array<std::size_t, 1> words{kernels::staging_words(true)};
+  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  float* target = kernels::pack(workspace) + instance.rank * kernels::output_words(true);
+  if (kernels::down_routed(instance.rank, &weights, workspace, target, status, stream) != cudaSuccess) return failure;
+  buffers[0] = kernels::pack(workspace);
+  words[0] = kernels::output_words(true);
+  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  if (kernels::unpack(kernels::pack(workspace), static_cast<float*>(launch.outputs[0]),
+                      static_cast<__nv_bfloat16*>(launch.outputs[1]), stream) != cudaSuccess)
+    return failure;
+  return static_cast<std::int32_t>(KernelStatusV1::success);
+}
+}  // namespace
+
 bool mxfp4_colsplit4_nonfinite(void* opaque) noexcept {
   auto* instance = static_cast<Instance*>(opaque);
   if (instance == nullptr || instance->nonfinite == nullptr) return false;
@@ -319,8 +439,9 @@ PackageKernelDescriptor mxfp4_colsplit4_package_descriptor(std::uint32_t rank,
 
 const RoutedExpertKernelPluginV1& mxfp4_colsplit4_routed_plugin() noexcept {
   static constexpr const char* ids[]{mx::kernel_id};
-  static const RoutedExpertKernelPluginV1 plugin{kernel_plugin_abi_v1, kPluginId, ids, 1, &validate_package,
-                                                 &create, &destroy, &validate_node, &launch, {}};
+  static const RoutedExpertKernelPluginV1 plugin{
+      kernel_plugin_abi_v1, kPluginId, ids, 1, &validate_package, &create, &destroy, &validate_node, &launch,
+      {&window_allocation_bound, &window_create, &window_destroy, &window_launch, false}};
   return plugin;
 }
 

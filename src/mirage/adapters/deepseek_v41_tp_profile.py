@@ -34,6 +34,9 @@ TP4_HOSTS = ("spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4")  # ring ord
 POSITIONS = 1_048_576
 EXPERT_BLOCKS = 40 * colsplit.EXPERTS
 STREAM_SLOTS = TP4_LAYER_BLOCKS  # one-layer ring: keeps the write-combined Arena
+# Demand slots: the decode's own plus one per layer held by the serve's prepared
+# device-routed Expert Windows (serve/tp4_expert_format.hpp demand_slots).
+DEMAND_SLOTS = 1 + 40
 MINIMUM_SLOTS = TP4_LAYER_BLOCKS  # Rule H floor: one layer
 RESIDENT_STATES = 4  # four resident 1M banks (the cursor frontend's histories)
 # Pinned MemTotal for every rank: below any value the four hosts have reported
@@ -100,7 +103,7 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
                    "cuda_uma_ceiling_bytes": rule["cuda_uma_ceiling_bytes"]},
         "expert_pools": [{"pool_id": "text-routed", "kernel_id": colsplit.TP4_EXPERTS.kernel_id,
                           "quantization_id": colsplit.TP4_EXPERTS.quantization_id,
-                          "slots": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS, "demand_slots": 1,
+                          "slots": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS, "demand_slots": DEMAND_SLOTS,
                           "prewarm_blocks": EXPERT_BLOCKS}],
         "io": {"mode": "io-uring-direct", "queue_depth": EXPERT_BLOCKS + STREAM_SLOTS,
                "register_files": True, "register_buffers": "disabled"},

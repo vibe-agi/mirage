@@ -141,7 +141,7 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
                {"limits", {{"sessions", 1}, {"positions", tp4::positions}, {"cuda_uma_ceiling_bytes", 0}}},
                {"expert_pools", J::array({{{"pool_id", "text-routed"}, {"kernel_id", std::string(format.kernel_id)},
                                             {"quantization_id", std::string(format.quantization_id)}, {"slots", 15360},
-                                            {"stream_slots", 384}, {"demand_slots", 1}, {"prewarm_blocks", 15360}}})},
+                                            {"stream_slots", 384}, {"demand_slots", 41}, {"prewarm_blocks", 15360}}})},
                {"io", {{"mode", "io-uring-direct"}, {"queue_depth", 15360 + 384}, {"register_files", true}, {"register_buffers", "disabled"}}},
                {"integrity", {{"activation", "verified-model-binding"}, {"fault", "retained-fd"}}}};
   J profile{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-profile"}, {"tp_world", 4}, {"tp_rank", rank},

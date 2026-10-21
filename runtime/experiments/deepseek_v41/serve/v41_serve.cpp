@@ -118,6 +118,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -779,6 +780,49 @@ class OwnerStore final : public model::ExpertStorePort {
             reason == nullptr ? "V4.1 EP Plugin activation failed" : reason);
     if (colsplit_) collective_timing_.label = "routed_fp32_allgather";
     if (tp4_kernel_) collective_timing_.label = "routed_colsplit4_launch_and_gathers";
+    // The routed nodes as the Plugin sees them (owned copies: prepare_windows
+    // hands them to PackageRuntime after the borrowed Plan is gone).
+    for (const auto& domain : plan.routed_domains) {
+      auto node = std::make_unique<OwnedNode>();
+      const auto& source = plan.nodes[domain.expert_node];
+      const auto tensors = [&](const std::vector<std::size_t>& indices,
+                               std::vector<mirage::RuntimeTensorDescriptorV1>& destination) {
+        for (const auto index : indices) {
+          const auto& spec = plan.buffers[index];
+          node->ids.push_back(spec.buffer_id);
+          mirage::RuntimeTensorDescriptorV1 tensor{nullptr, spec.bytes, spec.dtype, spec.rank, {}, {}};
+          std::copy(spec.shape.begin(), spec.shape.end(), tensor.shape);
+          std::copy(spec.element_strides.begin(), spec.element_strides.end(), tensor.element_strides);
+          destination.push_back(tensor);
+        }
+      };
+      tensors(source.inputs, node->inputs);
+      tensors(source.outputs, node->outputs);
+      tensors(source.mutable_state, node->state);
+      for (const auto index : source.resident_operands) {
+        const auto& spec = plan.resident_operands[index];
+        node->ids.push_back(spec.view_id);
+        mirage::ResidentOperandDescriptorV1 operand{nullptr, spec.offset, spec.bytes, spec.dtype, spec.rank, {}, {}};
+        std::copy(spec.shape.begin(), spec.shape.end(), operand.shape);
+        std::copy(spec.element_strides.begin(), spec.element_strides.end(), operand.element_strides);
+        node->operands.push_back(operand);
+      }
+      // The ids vector is complete: its strings no longer move.
+      std::size_t id = 0;
+      for (auto& tensor : node->inputs) tensor.buffer_id = node->ids[id++].c_str();
+      for (auto& tensor : node->outputs) tensor.buffer_id = node->ids[id++].c_str();
+      for (auto& tensor : node->state) tensor.buffer_id = node->ids[id++].c_str();
+      for (auto& operand : node->operands) operand.view_id = node->ids[id++].c_str();
+      node->operation_id = source.operation_id;
+      node->kernel_id = source.kernel_id;
+      node->target_sm = plan.target_sm;
+      node->value = {node->operation_id.c_str(), node->kernel_id.c_str(), node->target_sm.c_str(),
+                     source.workspace_bytes, source.workspace_alignment, node->inputs.data(), node->inputs.size(),
+                     node->outputs.data(), node->outputs.size(), node->state.data(), node->state.size(),
+                     node->operands.data(), node->operands.size()};
+      node->domain = {domain.layer_id, domain.expert_id_start, domain.expert_count, domain.top_k};
+      nodes_.push_back(std::move(node));
+    }
     keys_.reserve(bindings_.size());
     spec_keys_.reserve(12);
     if (lookahead_.on && lookahead_.cap != 0 && lookahead_.async) {
@@ -787,7 +831,70 @@ class OwnerStore final : public model::ExpertStorePort {
   }
   ~OwnerStore() override {
     stop_speculator();
+    // Windows (their Leases and Plugin tables) go before the kernel instance
+    // and the pool they belong to; the stream is drained by then (ModelRuntime).
+    windows_.clear();
+    if (status_ != 0) static_cast<void>(cuMemFree(status_));
     if (auto* value = instance_.release()) plugin().destroy(value);
+  }
+
+  // TP4 decode without host route reads: one prepared device-routed Window
+  // per routed domain (PackageRuntime::prepare_resident_window: the domain's
+  // 384 blocks pinned by a Lease for the store's lifetime, the Plugin's table
+  // of their addresses). After the pool's prewarm, before Rule H is read:
+  // the Leases and tables are the last allocations. A decode step then
+  // enqueues every Expert node in stream order (try_dispatch_resident) and
+  // complete_step reads the step's device status word once.
+  void prepare_windows() {
+    require(tp4_kernel_ != nullptr && windows_.empty(), "V4.1 Windows need the TP4 store, prepared once");
+    require(pool_->snapshot().prewarm_done, "V4.1 Windows need the completed Expert prewarm");
+    cuda(cuMemAlloc(&status_, sizeof(std::uint32_t)), "V4.1 Window status allocation failed");
+    cuda(cuMemsetD8(status_, 0, sizeof(std::uint32_t)), "V4.1 Window status clear failed");
+    windows_.reserve(nodes_.size());
+    for (const auto& node : nodes_) {
+      require(node->domain.layer_id < window_of_layer_.size() &&
+                  window_of_layer_[node->domain.layer_id] == no_window,
+              "V4.1 routed domains are not one per layer");
+      windows_.push_back(pool_->prepare_resident_window(node->value, node->domain, window_budget));
+      require(!windows_.back().empty(), "V4.1 Window preparation returned no Window");
+      window_of_layer_[node->domain.layer_id] = windows_.size() - 1;
+    }
+  }
+  [[nodiscard]] std::size_t window_count() const noexcept { return windows_.size(); }
+  [[nodiscard]] std::uint64_t window_dispatches() const noexcept { return window_dispatches_; }
+
+  void begin_step(std::size_t, model::StreamHandle stream, bool) override {
+    if (log_) log_->begin_step();
+    step_stream_ = stream;
+    status_armed_ = false;
+    host_dispatched_ = false;
+  }
+  // Decode (one token) through the layer's Window; anything else (spans, the
+  // route log, lookahead, a step before the Windows exist) takes the host
+  // route path unchanged.
+  [[nodiscard]] bool try_dispatch_resident(std::size_t, const mirage::ResidentLaunchV1& launch,
+                                           const mirage::RoutedDomainDescriptorV1& domain,
+                                           const std::atomic_bool& cancelled) override {
+    if (windows_.empty() || launch.tokens != 1 || log_ != nullptr || (lookahead_.on && lookahead_.cap != 0) ||
+        domain.layer_id >= window_of_layer_.size() || window_of_layer_[domain.layer_id] == no_window)
+      return false;
+    const auto index = window_of_layer_[domain.layer_id];
+    const auto& expected = nodes_[index]->domain;
+    if (expected.expert_id_start != domain.expert_id_start || expected.expert_count != domain.expert_count ||
+        expected.top_k != domain.top_k)
+      return false;
+    require(reinterpret_cast<model::StreamHandle>(launch.stream) == step_stream_ && step_stream_ != 0,
+            "V4.1 Window dispatch is not on the step's stream");
+    require(!cancelled.load(std::memory_order_acquire), "V4.1 Window dispatch was cancelled");
+    const auto stream = reinterpret_cast<CUstream>(launch.stream);
+    if (!status_armed_) {
+      // Latched before the first enqueue: a failed step keeps its status.
+      status_armed_ = true;
+      cuda(cuMemsetD8Async(status_, 0, sizeof(std::uint32_t), stream), "V4.1 Window status clear failed");
+    }
+    windows_[index].launch(launch, reinterpret_cast<void*>(status_));
+    ++window_dispatches_;
+    return true;
   }
 
   // MIRAGE_V41_LOOKAHEAD=0|1 (unset: 0; the resident Plugin reads the same
@@ -901,6 +1008,7 @@ class OwnerStore final : public model::ExpertStorePort {
   void dispatch_routed(std::size_t slot, const model::RoutedDispatch& request,
                        const std::atomic_bool& cancelled) override {
     const auto& launch = request.launch;
+    host_dispatched_ = true;
     collective_timing_.entered();
     require(request.domain != nullptr && launch.descriptor != nullptr &&
                 launch.inputs != nullptr && launch.outputs != nullptr && launch.tokens != 0 &&
@@ -1023,11 +1131,18 @@ class OwnerStore final : public model::ExpertStorePort {
     stop_speculator();
     local_.shutdown();
   }
-  void begin_step(std::size_t, model::StreamHandle, bool) override {
-    if (log_) log_->begin_step();
-  }
   void complete_step(std::size_t) override {
     if (log_) log_->complete_step();
+    if (status_armed_) {
+      // The Windows' step (stream already complete): invalid device routes
+      // (bit 1) and nonfinite group sums (bit 2) reject it before it commits.
+      std::uint32_t observed{};
+      cuda(cuMemcpyDtoH(&observed, status_, sizeof(observed)), "V4.1 Window status read failed");
+      status_armed_ = false;
+      require((observed & 1U) == 0, "V4.1 device-routed Expert dispatch saw an invalid route");
+      require(observed == 0, "V4.1 device-routed Expert dispatch produced a nonfinite routed partial");
+    }
+    if (!host_dispatched_) return;
     // The owner's sticky nonfinite flag replaces its per-layer synchronization:
     // reject the step before ModelRuntime commits it (runtime_ports contract).
     // Column split: the flag covers A and B of this rank's columns, so the two
@@ -1172,6 +1287,31 @@ class OwnerStore final : public model::ExpertStorePort {
   std::vector<mirage::ExpertKey> keys_;
   std::uint64_t dispatches_{}, routes_{};
   RouteLog* log_{};
+  // Prepared Windows (prepare_windows): the routed nodes' owned descriptors,
+  // one Window per domain, the layer -> Window index map, the step's status.
+  struct OwnedNode final {
+    std::vector<std::string> ids;
+    std::string operation_id, kernel_id, target_sm;
+    std::vector<mirage::RuntimeTensorDescriptorV1> inputs, outputs, state;
+    std::vector<mirage::ResidentOperandDescriptorV1> operands;
+    mirage::ResidentNodeDescriptorV1 value{};
+    mirage::RoutedDomainDescriptorV1 domain{};
+  };
+  static constexpr std::size_t no_window = std::numeric_limits<std::size_t>::max();
+  // Per Window: PackageRuntime's owner + 384 keys/bindings (~22 KB) and the
+  // Plugin's bound (its host owner; the 3 KB address table is device memory).
+  static constexpr std::size_t window_budget = 256U * 1024U;
+  std::vector<std::unique_ptr<OwnedNode>> nodes_;
+  std::vector<mirage::ResidentExpertWindow> windows_;
+  std::array<std::size_t, 40> window_of_layer_ = [] {
+    std::array<std::size_t, 40> table{};
+    table.fill(no_window);
+    return table;
+  }();
+  CUdeviceptr status_{};
+  model::StreamHandle step_stream_{};
+  bool status_armed_{}, host_dispatched_{true};
+  std::uint64_t window_dispatches_{};
 };
 
 // ---- one rank ----------------------------------------------------------------
@@ -1448,6 +1588,16 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
               << " Blocks ready, " << gib << " GiB in " << seconds << " s ("
               << (seconds > 0 ? gib / seconds : 0.0) << " GiB/s)" << std::endl;
   }
+  // TP4 decode: the prepared device-routed Windows (one per layer, their
+  // Leases and address tables are the last allocations before Rule H is
+  // read). MIRAGE_V41_TP4_WINDOWS=0 keeps the host route path (A/B).
+  if (group && tp4_windows_enabled()) {
+    const auto window_started = Clock::now();
+    result->store->prepare_windows();
+    std::cerr << "V4.1 rank " << rank << " prepared " << result->store->window_count()
+              << " device-routed Expert Windows in "
+              << std::chrono::duration<double>(Clock::now() - window_started).count() << " s" << std::endl;
+  }
   const auto snapshot = result->pool->snapshot();
   if (group) {
     // Rule H at activation: nothing is allocated after this point.
@@ -1707,6 +1857,13 @@ v4st::Config state_config() {
 }
 
 // MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP=N (tests only; unset or 0: off).
+// MIRAGE_V41_TP4_WINDOWS (unset or 1: the decode dispatches every routed
+// layer through its prepared device-routed Window; 0: the host route path).
+bool tp4_windows_enabled() {
+  const char* value = std::getenv("MIRAGE_V41_TP4_WINDOWS");
+  return value == nullptr || std::string_view(value) != "0";
+}
+
 std::uint64_t test_fail_step() {
   const char* text = std::getenv("MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP");
   if (!text || !*text) return 0;
@@ -2348,15 +2505,18 @@ std::uint64_t run_prefill_gate(Rank& rank, const prefill::PrefillGateInputs& inp
 prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
                                           std::function<void()> abort, std::size_t max_words,
                                           const fs::path& activation) {
-  return {rank.rank,
-          rank.runtime.get(),
-          rank.pool,
-          rank.activation.get(),
-          {hooks.opaque, hooks.all_reduce_bf16, hooks.all_reduce_fp32, hooks.all_gather_fp32,
-           hooks.side_gather_fp32, std::move(abort), max_words,
-           hooks.world,  // from Spmd/Loopback::world()
-           hooks.broadcast},
-          activation};
+  prefill::PrefillGateInputs inputs{rank.rank,
+                                    rank.runtime.get(),
+                                    rank.pool,
+                                    rank.activation.get(),
+                                    {hooks.opaque, hooks.all_reduce_bf16, hooks.all_reduce_fp32, hooks.all_gather_fp32,
+                                     hooks.side_gather_fp32, std::move(abort), max_words,
+                                     hooks.world,  // from Spmd/Loopback::world()
+                                     hooks.broadcast},
+                                    activation};
+  // The decode Windows hold their Demand slots for the store's lifetime.
+  inputs.reserved_demand_slots = rank.store ? rank.store->window_count() : 0;
+  return inputs;
 }
 
 // ---- arguments ----------------------------------------------------------------
