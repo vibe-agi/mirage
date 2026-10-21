@@ -183,7 +183,8 @@ class SpmdCollective final {
                                     static_cast<int>(rank_)),
                    "initialize TP2 SPMD side NCCL rank");
     if (world_ > 2) {
-      staging_ = device_->create(world_ * spmd_reduce_chunk_bytes);
+      staging_.reset(device_->create(world_ * spmd_reduce_chunk_bytes));
+      staging_.get_deleter().device = device_;
       detail::require(staging_ != nullptr, "TP SPMD R4 staging allocation failed");
     }
     if (rank_ != 0) {
@@ -210,8 +211,9 @@ class SpmdCollective final {
     // Destruction, like transport use and ledger reads, belongs to the owner.
     if(std::this_thread::get_id()!=owner_thread_) std::terminate();
     close_peers();
-    if (aborted_.load()) return;  // the staging may still be read by an aborted kernel
-    if (staging_) device_->destroy(staging_);
+    // The staging (after its last fold) is released by its owner; an aborted
+    // communicator's kernels have exited.
+    if (aborted_.load()) return;
     if (side_comm_ && ncclCommDestroy(side_comm_) != ncclSuccess) std::terminate();
     if (comm_ && ncclCommDestroy(comm_) != ncclSuccess) std::terminate();
   }
@@ -426,11 +428,11 @@ class SpmdCollective final {
     const std::size_t step = spmd_reduce_chunk_bytes / element;
     for (std::size_t offset = 0; offset < count; offset += step) {
       const auto n = std::min(step, count - offset);
-      void* staging = device_->acquire(staging_, stream);
+      void* staging = device_->acquire(staging_.get(), stream);
       if (!staging ||
           ncclAllGather(in + offset * element, staging, n, type, comm_,
                         reinterpret_cast<cudaStream_t>(stream)) != ncclSuccess ||
-          !fold(staging_, out + offset * element, n, world_, stream))
+          !fold(staging_.get(), out + offset * element, n, world_, stream))
         return false;
     }
     return true;
@@ -507,7 +509,11 @@ class SpmdCollective final {
   std::atomic_bool cancelled_{false};
   std::vector<std::unique_ptr<Peer>> peers_;
   ncclComm_t comm_{}, side_comm_{};
-  void* staging_{};
+  struct ReleaseStaging final {
+    const ReductionDevice* device{};
+    void operator()(void* staging) const noexcept { if (device && staging) device->destroy(staging); }
+  };
+  std::unique_ptr<void, ReleaseStaging> staging_;
   bool finished_{};
   std::atomic_bool aborted_{false};
   std::mutex watch_mutex_;

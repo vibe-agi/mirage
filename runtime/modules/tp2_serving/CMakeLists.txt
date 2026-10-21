@@ -84,4 +84,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_options(mirage_tp2_spmd_lifecycle_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME mirage_tp2_spmd_lifecycle_test COMMAND mirage_tp2_spmd_lifecycle_test)
   set_tests_properties(mirage_tp2_spmd_lifecycle_test PROPERTIES TIMEOUT 10)
+
+  # World 4 on one host: SpmdCollective bootstrap/close proofs/fail-stop over
+  # localhost TCP (CPU NCCL interface), loopback R4 collectives, and the
+  # SessionStar control plane with three followers over localhost TCP.
+  add_executable(mirage_tp2_n_rank_test tests/n_rank_test.cpp)
+  target_include_directories(mirage_tp2_n_rank_test BEFORE PRIVATE tests/fake_nccl)
+  target_link_libraries(mirage_tp2_n_rank_test PRIVATE mirage_tp2_serving)
+  target_compile_options(mirage_tp2_n_rank_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  add_test(NAME mirage_tp2_n_rank_test COMMAND mirage_tp2_n_rank_test)
+  set_tests_properties(mirage_tp2_n_rank_test PROPERTIES TIMEOUT 60)
 endif()
