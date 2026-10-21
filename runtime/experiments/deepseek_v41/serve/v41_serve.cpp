@@ -1662,8 +1662,8 @@ bool synchronize_inputs(void*) noexcept { return cuCtxSynchronize() == CUDA_SUCC
 struct StepTrace final {
   using Clock = std::chrono::steady_clock;
   bool on{};
-  std::uint64_t checks{}, steps{};
-  double gap_ms{}, sync_prev_ms{}, upload_ms{}, run_ms{}, sync_after_ms{}, read_ms{};
+  std::uint64_t checks{}, steps{}, decode_gaps{};
+  double gap_ms{}, decode_gap_ms{}, sync_prev_ms{}, upload_ms{}, run_ms{}, sync_after_ms{}, read_ms{};
   Clock::time_point last_exit{};
   static double ms(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
@@ -1679,9 +1679,12 @@ struct StepTrace final {
   void report() {
     const auto n = static_cast<double>(steps);
     std::fprintf(stderr,
-                 "[v41-step-trace] steps=%llu gap_ms=%.3f sync_prev_ms=%.3f upload_ms=%.3f run_ms=%.3f "
-                 "sync_after_ms=%.3f read_ms=%.3f (per step, cumulative mean)\n",
-                 static_cast<unsigned long long>(steps), gap_ms / n, sync_prev_ms / n, upload_ms / n, run_ms / n,
+                 "[v41-step-trace] steps=%llu gap_ms=%.3f decode_gap_ms=%.3f (n=%llu, gaps < 10 ms) "
+                 "sync_prev_ms=%.3f upload_ms=%.3f run_ms=%.3f sync_after_ms=%.3f read_ms=%.3f "
+                 "(per step, cumulative mean)\n",
+                 static_cast<unsigned long long>(steps), gap_ms / n,
+                 decode_gaps ? decode_gap_ms / static_cast<double>(decode_gaps) : 0.0,
+                 static_cast<unsigned long long>(decode_gaps), sync_prev_ms / n, upload_ms / n, run_ms / n,
                  sync_after_ms / n, read_ms / n);
   }
 };
@@ -1715,7 +1718,14 @@ std::int64_t session_step(model::ModelSession& session, std::int64_t token, bool
   }
   if (traced) {
     const auto t5 = StepTrace::Clock::now();
-    if (trace.steps != 0) trace.gap_ms += StepTrace::ms(trace.last_exit, t0);
+    if (trace.steps != 0) {
+      const auto gap = StepTrace::ms(trace.last_exit, t0);
+      trace.gap_ms += gap;
+      if (gap < 10.0) {  // consecutive decode steps (request boundaries excluded)
+        trace.decode_gap_ms += gap;
+        ++trace.decode_gaps;
+      }
+    }
     trace.sync_prev_ms += StepTrace::ms(t0, t1);
     trace.upload_ms += StepTrace::ms(t1, t2);
     trace.run_ms += StepTrace::ms(t2, t3);

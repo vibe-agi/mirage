@@ -195,6 +195,12 @@ if(MIRAGE_V4_NCCL_ROOT)
     CUDA::cuda_driver CUDA::cudart nlohmann_json::nlohmann_json "${v41_nccl_library}")
   # SpmdCollective's R4 fold kernels and staging at world > 2 (tp2_serving).
   target_link_libraries(mirage_deepseek_v41_serve PRIVATE mirage_tp2_r4_cuda)
+  # TP4 autoresearch: GPU-time split of the device-routed colsplit4 layer.
+  add_executable(mirage_deepseek_v41_colsplit4_bench ../tp4/probes/colsplit4_bench.cu)
+  target_compile_features(mirage_deepseek_v41_colsplit4_bench PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_colsplit4_bench PRIVATE
+    ../../../backends/deepseek_v41_ffn/cuda ../../../backends/deepseek_v41_ffn/include ../../../include)
+  target_link_libraries(mirage_deepseek_v41_colsplit4_bench PRIVATE mirage_deepseek_v41_ffn_plugin CUDA::cudart)
   target_compile_options(mirage_deepseek_v41_serve PRIVATE -Wall -Wextra -Wpedantic -Werror)
   # V8's layer-major prefill bindings (serve/prefill_bindings.cmake).
   include(../serve/prefill_bindings.cmake)
