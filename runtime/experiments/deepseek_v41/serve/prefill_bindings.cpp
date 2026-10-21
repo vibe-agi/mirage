@@ -117,20 +117,6 @@ struct AttentionSlice final {
   [[nodiscard]] std::size_t wo_b_scale_bytes() const { return 160 * (k / 32); }     // ue8m0 [160][k / 32]
 };
 
-// Integration seam with the TP-N entries of modules M3 (V5 attention) and M4
-// (V6 column split): their C structs gain an `int world` (TP world size, 1, 2
-// or 4). Until that field exists in the entry this branch builds against, only
-// world 2 (today's arithmetic: owner(p) = (p / 2048) % 2, colsplit2) is
-// admitted. Remove the requires-branch once M3/M4 land.
-template <typename Entry>
-void set_entry_world(Entry& entry, std::uint32_t world, const char* name) {
-  if constexpr (requires { entry.world; })
-    entry.world = static_cast<int>(world);
-  else
-    check(world == 2, std::string(name) + " has no TP world field; world " + std::to_string(world) +
-                          " needs the M3/M4 entry");
-}
-
 // ---- TP-N collective over the harness's C hooks -----------------------------
 // all_reduce_* are the hooks' rank-ordered reductions (world 2: x0 + x1; world
 // 4: R4, ((x0 + x1) + x2) + x3); all_gather is rank-ordered and in place.
@@ -644,6 +630,7 @@ class V41Model final : public JointModelPort {
     args.all_gather = attention_gather;  // S5: the owned rows' top-k lists
     args.collective = &collective;
     args.indexer = &indexer_;
+    args.indexer_world = world_ == 2 ? nullptr : &indexer_world_;
     return args;
   }
 
@@ -815,7 +802,7 @@ class V41Model final : public JointModelPort {
       a.attention_profile = attention_profile;
       a.layer = static_cast<int>(layer);
       a.rank = static_cast<int>(rank_);  // S5: scores the full rows p with (p / 2048) % world == rank
-      set_entry_world(a, world_, "MirageV41PrefillAttentionV1");
+      a.world = static_cast<int>(world_);
       a.hc_attn_fn = static_cast<const float*>(views.layer(layer, "hc_attn_fn", 24 * 20480 * 4));
       a.hc_attn_scale = static_cast<const float*>(views.layer(layer, "hc_attn_scale", 3 * 4));
       a.hc_attn_base = static_cast<const float*>(views.layer(layer, "hc_attn_base", 24 * 4));
@@ -1021,6 +1008,9 @@ class V41Model final : public JointModelPort {
   std::array<MirageV41PrefillEngramV1, 2> engram_{};
   std::array<MirageV41RowInterval, MIRAGE_V41_PREFILL_MAX_INTERVALS> intervals_{};
   MirageV41IndexerOps indexer_{};
+  // World 4: the fused four-rank scorers (8 index heads per rank).
+  MirageV41IndexerWorldOps indexer_world_{mirage_v41_indexer_scores_world,
+                                          mirage_v41_indexer_scores_candidates_world};
   MirageV41Prefill* attention_module_{};
   std::unique_ptr<SpanHeadStage> span_head_;
   MirageV41PrefillFfn* ffn_{};
