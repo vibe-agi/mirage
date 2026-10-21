@@ -333,6 +333,79 @@ void fill_scale(const Buffer& buffer, std::size_t count, std::uint64_t seed, int
   check(cudaGetLastError(), "fill_scales");
 }
 
+// TP4 shapes (one rank of world 4), on the case's data after the TP2 check:
+//   q_b / index_q: N only. The twin at N / 2 (8,192 / 1,024 columns) over each
+//     half of B equals the cubin's columns of that half (a column's chain does
+//     not depend on N).
+//   wo_b: K = 2,048. No cubin of that K is admitted (aot/tp4_shapes.md), so the
+//     K = 4,096 cubin runs with A and B zero and both scales 1.0 on K blocks
+//     64..127: its extra steps are acc = FFMA(1, FMUL(1, +0), acc) = acc + (+0),
+//     so every column equals the K = 2,048 chain except that a -0 result becomes
+//     +0. The twin at K = 2,048 on the first halves must match bit for bit, -0
+//     versus the cubin's +0 counted separately (allowed).
+void run_tp4(const Shape& shape, CUfunction aot, const Case& item, cudaStream_t stream, Buffer& a,
+             Buffer& b, Buffer& sa, Buffer& sb, Buffer& ref, Buffer& got,
+             const std::vector<std::uint8_t>& expected, Tally& tally) {
+  const std::size_t n = static_cast<std::size_t>(shape.n), k = static_cast<std::size_t>(shape.k);
+  const bool n_only = (shape.n == 16384 || shape.n == 2048) && shape.k == 1280;
+  const bool wo_b = shape.n == 5120 && shape.k == 4096;
+  if (!n_only && !wo_b) return;
+  std::size_t bad = 0, signed_zero = 0;
+  if (n_only) {
+    const std::size_t half = n / 2;
+    check(cudaMemsetAsync(got.data, 0x5a, n * 2, stream), "memset got");
+    for (std::size_t r = 0; r < 2; ++r)
+      check(mirage_deepseek_v41_fp8_gemv_m1(a.data, b.bytes_ptr() + r * half * k,
+                                            got.bytes_ptr() + r * half * 2, sa.data,
+                                            sb.bytes_ptr() + r * (half / 32) * (k / 32),
+                                            static_cast<int>(half), shape.k, stream),
+            "TP4 twin (N / 2)");
+    check(cudaStreamSynchronize(stream), "TP4 N case");
+    std::vector<std::uint8_t> actual(n * 2);
+    check(cudaMemcpy(actual.data(), got.data, n * 2, cudaMemcpyDeviceToHost), "download");
+    for (std::size_t i = 0; i < n * 2; i += 2)
+      bad += std::memcmp(&actual[i], &expected[i], 2) != 0;
+  } else {
+    const std::size_t kh = k / 2, blocks = k / 32, blocks_h = kh / 32;
+    // Mask K blocks 64..127: A and B zero, scales 1.0 (UE8M0 0x7f).
+    check(cudaMemsetAsync(a.bytes_ptr() + kh, 0, kh, stream), "mask A");
+    check(cudaMemset2DAsync(b.bytes_ptr() + kh, k, 0, kh, n, stream), "mask B");
+    check(cudaMemsetAsync(sa.bytes_ptr() + blocks_h, 0x7f, blocks - blocks_h, stream), "mask sa");
+    check(cudaMemset2DAsync(sb.bytes_ptr() + blocks_h, blocks, 0x7f, blocks - blocks_h, n / 32, stream),
+          "mask sb");
+    // The first halves as a K = 2,048 problem.
+    Buffer b2(n * kh), sb2(n / 32 * blocks_h);
+    check(cudaMemcpy2DAsync(b2.data, kh, b.data, k, kh, n, cudaMemcpyDeviceToDevice, stream), "B half");
+    check(cudaMemcpy2DAsync(sb2.data, blocks_h, sb.data, blocks, blocks_h, n / 32, cudaMemcpyDeviceToDevice,
+                            stream),
+          "sb half");
+    launch_aot(aot, shape, a.ptr(), b.ptr(), ref.ptr(), sa.ptr(), sb.ptr(), stream);
+    check(cudaMemsetAsync(got.data, 0x5a, n * 2, stream), "memset got");
+    check(mirage_deepseek_v41_fp8_gemv_m1(a.data, b2.data, got.data, sa.data, sb2.data, shape.n,
+                                          static_cast<int>(kh), stream),
+          "TP4 twin (K 2048)");
+    check(cudaStreamSynchronize(stream), "TP4 K case");
+    std::vector<std::uint16_t> want(n), have(n);
+    check(cudaMemcpy(want.data(), ref.data, n * 2, cudaMemcpyDeviceToHost), "download");
+    check(cudaMemcpy(have.data(), got.data, n * 2, cudaMemcpyDeviceToHost), "download");
+    for (std::size_t i = 0; i < n; ++i) {
+      if (have[i] == want[i]) continue;
+      if (have[i] == 0x8000 && want[i] == 0x0000) ++signed_zero;
+      else ++bad;
+    }
+  }
+  if (bad != 0)
+    std::printf("    TP4 MISMATCH %s [%s]: %zu columns%s\n", shape.name, item.label, bad,
+                wo_b ? " (K 2048 vs masked K 4096 cubin)" : " (N / 2 twin vs cubin)");
+  tally.values += n;
+  tally.mismatched += bad;
+  ++tally.cases;
+  tally.failed_cases += bad != 0;
+  if (signed_zero != 0)
+    std::printf("    TP4 %s [%s]: %zu -0 columns (+0 in the masked cubin, allowed)\n", shape.name,
+                item.label, signed_zero);
+}
+
 void run_case(const Shape& shape, CUfunction aot, const Case& item, std::uint64_t seed,
               cudaStream_t stream, Buffer& a, Buffer& b, Buffer& sa, Buffer& sb, Buffer& ref,
               Buffer& got, Tally& tally) {
@@ -392,6 +465,7 @@ void run_case(const Shape& shape, CUfunction aot, const Case& item, std::uint64_
   tally.guard_violations += guard;
   ++tally.cases;
   tally.failed_cases += (bad != 0 || guard != 0);
+  run_tp4(shape, aot, item, stream, a, b, sa, sb, ref, got, expected, tally);
 }
 
 double median(std::vector<double> values) {

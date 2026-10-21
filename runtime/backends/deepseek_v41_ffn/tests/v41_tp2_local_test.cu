@@ -98,21 +98,28 @@ std::vector<T> download(CUdeviceptr pointer, std::size_t count) {
   return values;
 }
 
-void embedding_gate(CUmodule glue, CUmodule local, Rng& rng) {
-  constexpr int vocab = 128, half = 64, width = 4 * 5120;
+// ranks = 2: the TP2 vocabulary halves and the two-rank BF16 sum; ranks = 4:
+// the TP4 quarters (deepseek_v41_tp2_embedding is world-generic: begin, count)
+// and the rank-ordered R4 fold of the four parts (value + 0 + 0 + 0).
+void embedding_gate(CUmodule glue, CUmodule local, Rng& rng, int ranks = 2) {
+  constexpr int vocab = 128, width = 4 * 5120;
+  const int half = vocab / ranks;
   std::vector<std::uint16_t> table(static_cast<std::size_t>(vocab) * 5120);
   for (auto& value : table) value = rng.bf16(0.05);
   std::vector<long long> tokens(vocab);
   for (int index = 0; index < vocab; ++index) tokens[static_cast<std::size_t>(index)] = index;
   const auto weight = upload(table);
   const auto token_ids = upload(tokens);
-  CUdeviceptr central_hidden{}, central_pre{}, hidden0{}, hidden1{}, pre0{}, pre1{};
+  CUdeviceptr central_hidden{}, central_pre{};
+  std::array<CUdeviceptr, 4> hidden_part{}, pre_part{};
   const std::size_t hidden_bytes = static_cast<std::size_t>(vocab) * width * 2;
   const std::size_t pre_bytes = static_cast<std::size_t>(vocab) * 4 * 4;
-  for (auto* pointer : {&central_hidden, &hidden0, &hidden1})
-    check(cuMemAlloc(pointer, hidden_bytes), "cuMemAlloc hidden");
-  for (auto* pointer : {&central_pre, &pre0, &pre1})
-    check(cuMemAlloc(pointer, pre_bytes), "cuMemAlloc pre");
+  check(cuMemAlloc(&central_hidden, hidden_bytes), "cuMemAlloc hidden");
+  check(cuMemAlloc(&central_pre, pre_bytes), "cuMemAlloc pre");
+  for (int r = 0; r < ranks; ++r) {
+    check(cuMemAlloc(&hidden_part[static_cast<std::size_t>(r)], hidden_bytes), "cuMemAlloc hidden");
+    check(cuMemAlloc(&pre_part[static_cast<std::size_t>(r)], pre_bytes), "cuMemAlloc pre");
+  }
   CUdeviceptr token_argument = token_ids, weight_argument = weight;
   std::array<void*, 4> central{&token_argument, &weight_argument, &central_hidden,
                                &central_pre};
@@ -127,30 +134,41 @@ void embedding_gate(CUmodule glue, CUmodule local, Rng& rng) {
                          1, 0, nullptr, arguments.data(), nullptr),
           "tp2_embedding");
   };
-  rank_half(0, hidden0, pre0);
-  rank_half(half, hidden1, pre1);
+  for (int r = 0; r < ranks; ++r)
+    rank_half(static_cast<long long>(r) * half, hidden_part[static_cast<std::size_t>(r)],
+              pre_part[static_cast<std::size_t>(r)]);
   check(cuCtxSynchronize(), "embedding sync");
   const auto expected = download<std::uint16_t>(central_hidden, hidden_bytes / 2);
-  const auto left = download<std::uint16_t>(hidden0, hidden_bytes / 2);
-  const auto right = download<std::uint16_t>(hidden1, hidden_bytes / 2);
+  std::vector<std::vector<std::uint16_t>> parts;
+  for (int r = 0; r < ranks; ++r)
+    parts.push_back(download<std::uint16_t>(hidden_part[static_cast<std::size_t>(r)], hidden_bytes / 2));
   std::size_t mismatches = 0, negative_zero = 0;
   for (std::size_t index = 0; index < expected.size(); ++index) {
     // The official all-reduce returns value + 0: -0 becomes +0.
     const std::uint16_t official = expected[index] == 0x8000U ? 0 : expected[index];
     negative_zero += expected[index] == 0x8000U;
-    mismatches += tp2::bf16_sum(left[index], right[index]) != official;
+    std::uint16_t sum = parts[0][index];  // rank-ordered fold (R4; two ranks: a + b)
+    for (int r = 1; r < ranks; ++r) sum = tp2::bf16_sum(sum, parts[static_cast<std::size_t>(r)][index]);
+    mismatches += sum != official;
   }
   const auto central_pre_values = download<float>(central_pre, pre_bytes / 4);
-  const auto pre_values = download<float>(pre0, pre_bytes / 4);
-  const auto pre_values1 = download<float>(pre1, pre_bytes / 4);
-  expect(mismatches == 0 && negative_zero != 0, "TP2 embedding halves + BF16 sum", mismatches);
-  expect(std::memcmp(central_pre_values.data(), pre_values.data(), pre_bytes) == 0 &&
-             std::memcmp(central_pre_values.data(), pre_values1.data(), pre_bytes) == 0,
-         "TP2 embedding pre-mix");
-  std::printf("embedding: tokens=%d values=%zu negative_zero_rows_normalized=%zu mismatched=%zu\n",
-              vocab, expected.size(), negative_zero, mismatches);
-  for (auto pointer : {weight, token_ids, central_hidden, central_pre, hidden0, hidden1, pre0, pre1})
+  bool pre_equal = true;
+  for (int r = 0; r < ranks; ++r) {
+    const auto values = download<float>(pre_part[static_cast<std::size_t>(r)], pre_bytes / 4);
+    pre_equal = pre_equal && std::memcmp(central_pre_values.data(), values.data(), pre_bytes) == 0;
+  }
+  expect(mismatches == 0 && negative_zero != 0,
+         ranks == 2 ? "TP2 embedding halves + BF16 sum" : "TP4 embedding quarters + R4 BF16 fold",
+         mismatches);
+  expect(pre_equal, ranks == 2 ? "TP2 embedding pre-mix" : "TP4 embedding pre-mix");
+  std::printf("embedding (%d ranks): tokens=%d values=%zu negative_zero_rows_normalized=%zu mismatched=%zu\n",
+              ranks, vocab, expected.size(), negative_zero, mismatches);
+  for (auto pointer : {weight, token_ids, central_hidden, central_pre})
     check(cuMemFree(pointer), "cuMemFree");
+  for (int r = 0; r < ranks; ++r) {
+    check(cuMemFree(hidden_part[static_cast<std::size_t>(r)]), "cuMemFree");
+    check(cuMemFree(pre_part[static_cast<std::size_t>(r)]), "cuMemFree");
+  }
 }
 
 void host_sum_gate(CUmodule glue, Rng& rng) {
@@ -274,6 +292,7 @@ int main() {
   check(cuModuleLoadData(&local, e::tp2_local_cubin), "tp2_local cubin");
   Rng rng{20260930};
   embedding_gate(glue, local, rng);
+  embedding_gate(glue, local, rng, 4);
   host_sum_gate(glue, rng);
   lm_head_gate();
   for (auto module : {glue, local}) check(cuModuleUnload(module), "unload");

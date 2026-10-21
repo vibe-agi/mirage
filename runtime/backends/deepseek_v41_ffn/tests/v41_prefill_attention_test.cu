@@ -38,6 +38,7 @@
 //        [--chain=20,21,24] [--p0=0,1000] [--rows=1,17] [--bench]
 //        [--bench-null-scorer] [--workspace]
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
 #include "mirage/kernel_plugin.hpp"
 #include "prefill_internal_v41.hpp"
@@ -1089,11 +1090,70 @@ void attention_profile_wo_gates(Gates& g, const MirageV41Prefill* k, Decode& d, 
 }
 
 // --------------------------------------------------------------- components
+// TP4 WO-A / WO-B (one rank of world 4: 2 o-groups, wo_b K = 2,048, the FP32
+// all-reduce path): every row of pf::wo == the TP4 decode sequence of that row
+// (src/plugin.cpp launch_attention_local: the 1017 Q/DQ over 16 heads,
+// mirage_v41_wo_a_fp8_groups(2), the act_quant twin at 2,048 columns, the FP8
+// M = 1 twin at K = 2,048; without hooks the FP32 widen / narrow is exact).
+extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(const void*, const void*, void*, const void*,
+                                                       const void*, int, int, cudaStream_t);
+void tp4_wo_gates(Gates& g, const MirageV41Prefill* k, cudaStream_t s) {
+  using mirage::backends::deepseek_v41_ffn::V41AttentionProfile;
+  constexpr int max_rows = 33, o_rows = 2048;
+  Buffer w8(static_cast<std::size_t>(o_rows) * 4096), ws(o_rows / 32 * 128);
+  Buffer wb(5120ULL * o_rows), wbs(160 * (o_rows / 32));
+  Buffer input(max_rows * 8192ULL * 2), reference(input.bytes), actual(input.bytes);
+  Buffer row_scales(512), ref_lora(max_rows * static_cast<std::size_t>(o_rows) * 2);
+  Buffer ref_fp8(max_rows * static_cast<std::size_t>(o_rows)), ref_scale(max_rows * (o_rows / 32));
+  Buffer expected(max_rows * 5120ULL * 2);
+  Buffer lora(ref_lora.bytes), fp8(max_rows * 4096ULL), scale(max_rows * 128ULL), partial(expected.bytes);
+  Buffer partial32(max_rows * 5120ULL * 4), out(expected.bytes);
+  Buffer gemm(pf::fp8_gemm_scratch_bytes(max_rows, 4096));
+  rand_fp8(w8.p, static_cast<std::size_t>(o_rows) * 4096, 911, 2.0F);
+  rand_u8(ws.p, o_rows / 32 * 128, 912, 118, 121);
+  rand_fp8(wb.p, 5120ULL * o_rows, 913, 2.0F);
+  rand_u8(wbs.p, 160 * (o_rows / 32), 914, 118, 121);
+  rand_bf16(input.p, max_rows * 8192ULL, 915, -2.0F, 2.0F);
+  CK(cudaDeviceSynchronize());
+  for (int rows : {1, 2, 4, 8, 16, 33}) {
+    const std::size_t input_bytes = static_cast<std::size_t>(rows) * 8192 * 2;
+    for (auto profile : {V41AttentionProfile::september_v1, V41AttentionProfile::flash_1017_v1}) {
+      CK(cudaMemcpyAsync(reference.p, input.p, input_bytes, cudaMemcpyDeviceToDevice, s));
+      for (int r = 0; r < rows; ++r) {  // the decode, one row at a time
+        auto* x = reference.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 8192;
+        auto* y = ref_lora.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * o_rows;
+        auto* q8 = ref_fp8.as<unsigned char>() + static_cast<std::size_t>(r) * o_rows;
+        auto* sc = ref_scale.as<unsigned char>() + static_cast<std::size_t>(r) * (o_rows / 32);
+        CK(mirage_v41_attention_input_quant_heads(x, row_scales.p, 1, 16, static_cast<std::uint32_t>(profile), s));
+        CK(mirage_v41_wo_a_fp8_groups(x, w8.p, ws.p, y, 2, s));
+        CK(mirage_v41_act_quant(y, q8, sc, 1, o_rows, s));
+        CK(mirage_deepseek_v41_fp8_gemv_m1(q8, wb.p, expected.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * 5120,
+                                           sc, wbs.p, 5120, o_rows, s));
+      }
+      CK(cudaMemcpyAsync(actual.p, input.p, input_bytes, cudaMemcpyDeviceToDevice, s));
+      pf::WoArgs a{};
+      a.rows = rows; a.groups = 2; a.o = actual.p; a.wo_a = w8.p; a.wo_a_scale = ws.p;
+      a.wo_b = wb.p; a.wo_b_scale = wbs.p; a.o_lora = lora.p; a.o_fp8 = fp8.p;
+      a.o_scale = scale.p; a.partial = partial.p; a.partial32 = partial32.as<float>();
+      a.gemm_scratch = gemm.p; a.out = out.p;
+      a.attention_profile = profile;
+      CK(pf::wo(*k, a, s));
+      CK(cudaStreamSynchronize(s));
+      const std::string label = "TP4 wo profile=" + std::to_string(static_cast<std::uint32_t>(profile)) +
+          " rows=" + std::to_string(rows);
+      g.compare(label + " attended (16-head Q/DQ)", actual.p, reference.p, input_bytes);
+      g.compare(label + " WO-A (2 groups)", lora.p, ref_lora.p, static_cast<std::size_t>(rows) * o_rows * 2);
+      g.compare(label + " WO-B (K 2048, FP32 path)", out.p, expected.p, static_cast<std::size_t>(rows) * 5120 * 2);
+    }
+  }
+}
+
 void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick) {
   cudaStream_t s;
   CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   d.set_stream(s);
   attention_profile_wo_gates(g, k, d, s);
+  tp4_wo_gates(g, k, s);
   const std::vector<int> row_counts = joint_components ? std::vector<int>{1,2,3,4,8} : quick ? std::vector<int>{1, 37, 300} : std::vector<int>{1, 37, 300, 4096};
   const int max_rows = row_counts.back();
   // gemvx twins vs cuBLAS n = 1 per row.
@@ -1106,7 +1166,9 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
                           {"gemvx ratio-1 wkv bf16 512x5120 Tx16", 512, 5120, 16, false, true},
                           {"gemvx index wk 128x512 Tx32 V16", 128, 512, 0, false, true},
                           {"gemvx weights_proj 16x5120 Tx32", 16, 5120, 32, false, true},
-                          {"gemvx weights_proj 16x5120 Tx32 (again)", 16, 5120, 32, false, true}};
+                          {"gemvx weights_proj 16x5120 Tx32 (again)", 16, 5120, 32, false, true},
+                          // TP4: one rank's 8 index heads (the decode's cuBLAS m = 8 call)
+                          {"gemvx weights_proj 8x5120 Tx32 (TP4)", 8, 5120, 32, false, true}};
   for (const Shape& sh : shapes) {
     Buffer w(static_cast<std::size_t>(sh.outputs) * sh.k * (sh.w32 ? 4 : 2));
     Buffer x(static_cast<std::size_t>(max_rows) * sh.k * 2), x32(static_cast<std::size_t>(max_rows) * sh.k * 4);

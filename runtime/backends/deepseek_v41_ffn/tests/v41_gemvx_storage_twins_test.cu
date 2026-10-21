@@ -17,6 +17,11 @@
 // each variant's mismatches (only the production Tx 16, V 1 may match).
 // --time: medians of 50 launches of cuBLAS and the twins (wo_a over 16 rotating weight copies, so
 // the 24 MB L2 holds none of them).
+// TP4 (world 4; the official world-4 shapes, whose cuBLAS kernel choice is not implied by the
+// TP2 one): 3. the LM head quarter cublasGemmEx(T, N, 32320, 1, 5120, ...) vs
+// mirage_v41_lm_head_bf16(rows 32320) at every rank offset; 4. wo_a of 2 local groups,
+// cublasGemmStridedBatchedEx(..., batch 2) vs mirage_v41_wo_a_fp8_groups(.., 2), and the
+// 2..8-token form vs the single-token twin. --only-tp4 runs just these.
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 
 #include "decode_gemvx_v41.cuh"
@@ -381,6 +386,109 @@ void woa_cases(cublasHandle_t blas, cudaStream_t s) {
   }
 }
 
+// ---- TP4 shapes -----------------------------------------------------------------------------
+void head_cases_tp4(cublasHandle_t blas, cudaStream_t s) {
+  constexpr int rows = vocab / 4;  // 32,320
+  Device<std::uint16_t> w16(static_cast<std::size_t>(rows) * head_k), x16(head_k);
+  Device<float> w32(static_cast<std::size_t>(rows) * head_k), x32(head_k), y_ref(vocab), y(vocab);
+  Device<unsigned char> workspace(small_blas_workspace);
+  std::vector<std::uint16_t> w(w16.n), x(head_k);
+  std::mt19937_64 rng(0x7e4a11);
+  const char* names[] = {"gaussian", "large x", "log-uniform", "sparse +-0 x", "absorption"};
+  for (int kind = 0; kind < 5; ++kind) {
+    head_data(kind, w, x, rng);
+    w16.put(w, s);
+    x16.put(x, s);
+    widen_kernel<<<static_cast<unsigned>((w16.n + 255) / 256), 256, 0, s>>>(w16.p, w32.p, w16.n);
+    widen_kernel<<<(head_k + 255) / 256, 256, 0, s>>>(x16.p, x32.p, head_k);
+    check(cudaGetLastError(), "widen");
+    const float alpha = 1.0F, beta = 0.0F;
+    check(cublasSetWorkspace(blas, workspace.p, small_blas_workspace - head_k * sizeof(float)), "workspace");
+    check(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, 1, head_k, &alpha, w32.p, CUDA_R_32F, head_k, x32.p,
+                       CUDA_R_32F, head_k, &beta, y_ref.p, CUDA_R_32F, vocab, CUBLAS_COMPUTE_32F_PEDANTIC,
+                       CUBLAS_GEMM_DEFAULT),
+          "TP4 lm head cublasGemmEx");
+    const auto want = y_ref.get(s);
+    for (int rank = 0; rank < 4; ++rank) {
+      check(cudaMemsetAsync(y.p, 0xff, vocab * sizeof(float), s), "memset");
+      check(mirage_v41_lm_head_bf16(x16.p, w16.p, y.p + rank * rows, rows, head_k, s), "TP4 lm head twin");
+      const auto got = y.get(s);
+      std::vector<float> got_part(got.begin() + rank * rows, got.begin() + (rank + 1) * rows);
+      std::vector<float> want_part(want.begin(), want.begin() + rows);
+      compare(std::string("TP4 lm head ") + names[kind] + " rank " + std::to_string(rank), got_part, want_part,
+              rows);
+    }
+  }
+}
+
+void woa_cases_tp4(cublasHandle_t blas, cudaStream_t s) {
+  constexpr int groups = 2, matrix_rows = groups * woa_rows;
+  Device<std::uint8_t> q(static_cast<std::size_t>(matrix_rows) * woa_k), scale(matrix_rows / 32 * woa_scale_cols);
+  Device<std::uint16_t> w(static_cast<std::size_t>(matrix_rows) * woa_k), x(groups * woa_k);
+  Device<std::uint16_t> y_ref(groups * woa_rows), y(groups * woa_rows);
+  Device<unsigned char> workspace(small_blas_workspace);
+  std::mt19937_64 rng(0x30a5e4d);
+  const char* names[] = {"every code, realistic scales", "every code, wide scales", "extreme scales, sparse x",
+                         "absorption"};
+  const float alpha = 1.0F, beta = 0.0F;
+  for (int kind = 0; kind < 4; ++kind) {
+    for (int round = 0; round < 3; ++round) {
+      const auto c = woa_data(kind, rng);  // 4 groups; a TP4 rank holds two of them
+      const int first = round % 2;          // groups {0, 1} or {2, 3} of the generated four
+      std::vector<std::uint8_t> qq(c.q.begin() + static_cast<std::ptrdiff_t>(first) * matrix_rows * woa_k,
+                                   c.q.begin() + static_cast<std::ptrdiff_t>(first + 1) * matrix_rows * woa_k);
+      std::vector<std::uint8_t> ss(c.scale.begin() + static_cast<std::ptrdiff_t>(first) * (matrix_rows / 32) * woa_scale_cols,
+                                   c.scale.begin() + static_cast<std::ptrdiff_t>(first + 1) * (matrix_rows / 32) * woa_scale_cols);
+      std::vector<std::uint16_t> xx(c.x.begin() + static_cast<std::ptrdiff_t>(first) * groups * woa_k,
+                                    c.x.begin() + static_cast<std::ptrdiff_t>(first + 1) * groups * woa_k);
+      const auto folded = woa_fold(c);
+      std::vector<std::uint16_t> ww(folded.begin() + static_cast<std::ptrdiff_t>(first) * matrix_rows * woa_k,
+                                    folded.begin() + static_cast<std::ptrdiff_t>(first + 1) * matrix_rows * woa_k);
+      q.put(qq, s);
+      scale.put(ss, s);
+      x.put(xx, s);
+      w.put(ww, s);
+      check(cublasSetWorkspace(blas, workspace.p, small_blas_workspace), "workspace");
+      check(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, woa_rows, 1, woa_k, &alpha, w.p, CUDA_R_16BF,
+                                       woa_k, static_cast<long long>(woa_rows) * woa_k, x.p, CUDA_R_16BF, woa_k, woa_k,
+                                       &beta, y_ref.p, CUDA_R_16BF, woa_rows, woa_rows, groups, CUBLAS_COMPUTE_32F,
+                                       CUBLAS_GEMM_DEFAULT),
+            "TP4 wo_a cublasGemmStridedBatchedEx (batch 2)");
+      check(cudaMemsetAsync(y.p, 0xff, y.n * sizeof(std::uint16_t), s), "memset");
+      check(mirage_v41_wo_a_fp8_groups(x.p, q.p, scale.p, y.p, groups, s), "TP4 wo_a twin");
+      compare(std::string("TP4 wo_a ") + names[kind] + " #" + std::to_string(round), y.get(s), y_ref.get(s), y.n);
+    }
+  }
+  // 2..8 tokens (chunk-major x [1][T][8192]) == the single-token twin per token.
+  constexpr int max_tokens = 8;
+  Device<std::uint16_t> xs(static_cast<std::size_t>(max_tokens) * groups * woa_k);
+  Device<std::uint16_t> rows_out(static_cast<std::size_t>(max_tokens) * groups * woa_rows), single(groups * woa_rows);
+  std::vector<std::uint16_t> xs_host(xs.n);
+  std::normal_distribution<float> normal(0.0F, 1.0F);
+  for (auto& v : xs_host) v = bf16(normal(rng));
+  xs.put(xs_host, s);
+  for (int tokens = 2; tokens <= max_tokens; ++tokens) {
+    check(cudaMemsetAsync(rows_out.p, 0xff, rows_out.n * 2, s), "memset");
+    check(mirage_v41_wo_a_fp8_rows_groups(xs.p, q.p, scale.p, rows_out.p, tokens, groups, s), "TP4 wo_a rows");
+    const auto got = rows_out.get(s);
+    std::size_t bad = 0;
+    for (int t = 0; t < tokens; ++t) {
+      check(mirage_v41_wo_a_fp8_groups(xs.p + static_cast<std::size_t>(t) * groups * woa_k, q.p, scale.p, single.p,
+                                       groups, s),
+            "TP4 wo_a single");
+      const auto want = single.get(s);
+      for (int i = 0; i < groups * woa_rows; ++i)
+        bad += got[static_cast<std::size_t>(t) * groups * woa_rows + i] != want[i];
+    }
+    compared += static_cast<std::size_t>(tokens) * groups * woa_rows;
+    if (bad != 0) {
+      ++failures;
+      std::printf("FAIL TP4 wo_a rows tokens %d: %zu differ\n", tokens, bad);
+    }
+  }
+  std::printf("ok   TP4 wo_a rows: tokens 2..%d equal the single-token twin (if no FAIL above)\n", max_tokens);
+}
+
 // ---- timing ---------------------------------------------------------------------------------
 // Median over 7 batches of the mean time of `launches` back-to-back launches (queued without host
 // gaps, as in the decode stream).
@@ -519,19 +627,24 @@ void timing(cublasHandle_t blas, cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool probe = false, time = false;
+  bool probe = false, time = false, only_tp4 = false;
   for (int i = 1; i < argc; ++i) {
     probe |= std::strcmp(argv[i], "--probe") == 0;
     time |= std::strcmp(argv[i], "--time") == 0;
+    only_tp4 |= std::strcmp(argv[i], "--only-tp4") == 0;
   }
   try {
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     cublasHandle_t blas = make_handle(stream);
     check(cudaDeviceSynchronize(), "setup");
-    head_cases(blas, stream, probe);
-    head_rows_cases(stream);
-    woa_cases(blas, stream);
+    if (!only_tp4) {
+      head_cases(blas, stream, probe);
+      head_rows_cases(stream);
+      woa_cases(blas, stream);
+    }
+    head_cases_tp4(blas, stream);
+    woa_cases_tp4(blas, stream);
     if (time) timing(blas, stream);
     cublasDestroy(blas);
     cudaStreamDestroy(stream);
