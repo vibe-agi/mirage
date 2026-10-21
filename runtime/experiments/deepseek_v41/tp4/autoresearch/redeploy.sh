@@ -41,7 +41,7 @@ release() {
     ssh -o BatchMode=yes $BC "cat $serve" | ssh -o BatchMode=yes null@$h "cat > $REL/serve.new && chmod 755 $REL/serve.new && sha256sum $REL/serve.new | cut -c1-16"
   done
   # 2. new target from the four stages (activations unchanged) and the new serve
-  ssh -o BatchMode=yes $BC "set -e; R=/home/null/tp4-release; mv \$R/target.json \$R/target.prev.\$(date +%s).json 2>/dev/null || true; cd /home/null/tp4-src; python3 runtime/experiments/deepseek_v41/tp4/tp4_target.py --stage \$R/stages/rank0 --stage \$R/stages/rank1 --stage \$R/stages/rank2 --stage \$R/stages/rank3 --serve $REL/serve.new --output \$R/target.json | tail -1; cat \$R/target.json" > /tmp/ar-target.json
+  ssh -o BatchMode=yes $BC "set -e; R=/home/null/tp4-release; mv \$R/target.json \$R/target.prev.\$(date +%s).json 2>/dev/null || true; cd /home/null/tp4-src; python3 runtime/experiments/deepseek_v41/tp4/tp4_target.py --stage \$R/stages/rank0 --stage \$R/stages/rank1 --stage \$R/stages/rank2 --stage \$R/stages/rank3 --serve $REL/serve.new --output \$R/target.json >&2; cat \$R/target.json" > /tmp/ar-target.json; python3 -c "import json,sys; json.load(open('/tmp/ar-target.json'))" || { echo "bad target" >&2; exit 1; }
   # 3. stop, swap serve + target on every host, env file, recreate, start
   act bash "$TP4/tp4.sh" "$CONF" stop >/dev/null
   for h in spark-2a59 spark-33bb spark-bc70 spark-c4e4; do
