@@ -7,6 +7,8 @@
 // path.
 #pragma once
 
+#include "r4_fold.hpp"
+
 #include <cuda.h>
 
 #include <array>
@@ -20,29 +22,6 @@
 #include <stdexcept>
 
 namespace mirage::tp2_serving {
-
-[[nodiscard]] inline float bf16_to_float(std::uint16_t value) noexcept {
-  const std::uint32_t bits = static_cast<std::uint32_t>(value) << 16;
-  float result;
-  std::memcpy(&result, &bits, sizeof(result));
-  return result;
-}
-
-// Round to nearest even, as __float2bfloat16_rn (canonical 0x7fff for NaN).
-[[nodiscard]] inline std::uint16_t float_to_bf16_rn(float value) noexcept {
-  std::uint32_t bits;
-  std::memcpy(&bits, &value, sizeof(bits));
-  if ((bits & 0x7fffffffU) > 0x7f800000U) return 0x7fffU;
-  bits += 0x7fffU + ((bits >> 16) & 1U);
-  return static_cast<std::uint16_t>(bits >> 16);
-}
-
-// NCCL's two-rank BF16 sum: one rounding of the exact sum. The FP32
-// intermediate is exact enough (24 >= 2 * 8 + 2 bits), so this equals both
-// a native BF16 add and the FP32-then-BF16 path.
-[[nodiscard]] inline std::uint16_t bf16_sum(std::uint16_t left, std::uint16_t right) noexcept {
-  return float_to_bf16_rn(bf16_to_float(left) + bf16_to_float(right));
-}
 
 class LoopbackCollective final {
  public:

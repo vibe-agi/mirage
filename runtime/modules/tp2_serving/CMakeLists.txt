@@ -13,6 +13,18 @@ target_link_libraries(mirage_tp2_serving PUBLIC
   mirage_expert_transport mirage_session_backend_service Threads::Threads)
 target_compile_options(mirage_tp2_serving PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
+# The R4 fold kernels and staging allocation of SpmdCollective at world > 2
+# (r4_fold.hpp / r4_fold.cu). CUDA builds only; NCCL targets link it.
+get_property(mirage_tp2_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+if("CUDA" IN_LIST mirage_tp2_languages)
+  find_package(CUDAToolkit REQUIRED)
+  add_library(mirage_tp2_r4_cuda STATIC r4_fold.cu)
+  target_include_directories(mirage_tp2_r4_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(mirage_tp2_r4_cuda PUBLIC CUDA::cudart)
+  target_compile_options(mirage_tp2_r4_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+endif()
+
 # Host-only: rank 0 and rank 1 replicas over the in-process link with a toy
 # state store and model (commands, checkpoints, rollback, chunks, layer-major
 # prefill payloads, sampling words, multi-frame commands), Memory Rule H4, the
@@ -50,6 +62,14 @@ target_link_libraries(mirage_tp2_joint_protocol_test PRIVATE mirage_tp2_serving)
 target_compile_options(mirage_tp2_joint_protocol_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
 add_test(NAME mirage_tp2_joint_protocol_test COMMAND mirage_tp2_joint_protocol_test)
 set_tests_properties(mirage_tp2_joint_protocol_test PROPERTIES TIMEOUT 30)
+
+# Host-only: the R4 rank-ordered fold (r4_fold.hpp, shared with the CUDA
+# kernel) against an independent reference, world 2..8, special values.
+add_executable(mirage_tp2_r4_fold_test tests/r4_fold_test.cpp)
+target_link_libraries(mirage_tp2_r4_fold_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_r4_fold_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_tp2_r4_fold_test COMMAND mirage_tp2_r4_fold_test)
+set_tests_properties(mirage_tp2_r4_fold_test PROPERTIES TIMEOUT 60)
 
 # Exercise the actual native collective lifecycle with an instrumented peer
 # and CPU NCCL C interface. Uses real TP2 deadline helpers; Linux owns the
