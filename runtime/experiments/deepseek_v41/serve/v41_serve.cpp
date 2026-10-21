@@ -2445,7 +2445,15 @@ void pipeline_environment(const Arguments& args,const prefill::PipelineTarget& t
   equal("MIRAGE_V41_PREFILL_OVERLAP",target.document.at("performance_policy").at("prefill_overlap").get<bool>()?"1":"0");
   equal("MIRAGE_V41_JOINT_ROWS","0");equal("MIRAGE_CURSOR_JOINT_ROWS","0");
   require(!prefill::speculation_from_environment().enabled,"pipeline speculation is not admitted");
-  if(const auto* legacy=std::getenv("MIRAGE_TARGET_MANIFEST")) require(!*legacy,"pipeline refuses legacy MIRAGE_TARGET_MANIFEST");
+  if(const auto* expected_path=std::getenv("MIRAGE_TARGET_MANIFEST");expected_path && *expected_path) {
+    std::ifstream input(expected_path,std::ios::binary);
+    require(bool(input),"cannot read expected pipeline readiness projection");
+    const std::string bytes((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    const auto expected=service::pipeline_provenance_from_json(mirage::detail::parse_strict_json(bytes));
+    require(service::provenance_json(service::SessionBackendInfo::Provenance{expected})==
+      service::provenance_json(service::SessionBackendInfo::Provenance{pipeline_provenance(target,args.pipeline_release)}),
+      "MIRAGE_TARGET_MANIFEST differs from admitted pipeline/release projection");
+  }
   require(setenv("MIRAGE_V4_SAMPLER_EAGER","1",1)==0,"cannot select eager pipeline sampler");
   const auto& tp=target.document.at("transport_policy").at(*args.global_rank).at("transport_links").at("tp");
   const auto setting=[&](const char* key,const std::string& value){equal(key,value);require(setenv(key,value.c_str(),1)==0,"cannot set pipeline NCCL policy");};
