@@ -33,7 +33,10 @@ Execution is layer-major with exact token-major semantics (engine.py).  Contract
 (default ``--index-k-policy owner``): every index-key owner (layers 2/8/14/20) scores against
 its OWN index keys, as the official start_pos == 0 prefill does.  ``--index-k-policy
 official`` reproduces model.py's stepwise-decode read of the last *published* cache (layer
-20's at even positions of ratio-2 owners) for diagnostics only.
+20's at even positions of ratio-2 owners) for diagnostics only.  That stale read exists in
+the September source only: the 1017 ``Indexer.forward`` publishes every owner's own keys on
+every call, so with 1017 the official decode IS R-own and both policies give the same bits
+(the pass split of ``official`` remains, harmlessly).
 
 Layer subsets (``--layers A-B``, A = 0 or a KV source 2/8/14/20) start from the token
 embeddings or from ``--input-hidden``/``--input-pre-mix`` rows; with ``--start-position P``

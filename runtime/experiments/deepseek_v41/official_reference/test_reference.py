@@ -6,7 +6,8 @@ unmodified official ``Transformer`` token-major under ``torchrun`` with two gloo
 (real collectives, convert.py-style shards) and requires the single-process TP2
 emulation (threads, layer-major passes, replayed ``shared_attn``) to produce the same
 logits, greedy tokens and per-layer state bit for bit -- with ``index_topk`` small enough
-that the official stale ``index_k`` read at even positions changes the selection.
+that the September source's stale ``index_k`` read at even positions changes the selection
+(the 1017 source has no stale read: ``stale_index_k_source``).
 
 World 4 (TP4): the same official ``Transformer`` under ``torchrun`` with four gloo ranks,
 every SUM all-reduce realized as a real all-gather plus the rank-ordered fold (R4, the

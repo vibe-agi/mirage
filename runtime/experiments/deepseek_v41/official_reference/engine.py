@@ -11,7 +11,8 @@ V4.1 layers talk to each other through ``model.shared_attn`` (a module global):
 * ``candidates``   written by the candidate source (20) at every step; read by 24..36.
 * ``index_k``      written by an index-key owner (2, 8, 14, 20) ONLY when its compressor
   emitted a latent at this step, but read by every index source.  Ratio-2 owners emit
-  nothing at even decode positions, so in model.py's stepwise decode they read the
+  nothing at even decode positions, so in the September model.py's stepwise decode (the
+  1017 source publishes every owner's own keys on every call) they read the
   previous publisher there: layer 20's key cache as of the previous step
   (``index_k_policy="official"``, diagnostics).  Mirage's contract R-own -- the default,
   ``index_k_policy="owner"`` -- makes every owner read its own cache, which is what the
