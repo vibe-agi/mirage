@@ -570,14 +570,272 @@ def run(args):
     return result
 
 
+# ---- TP4 (world 4, official 1017; docs/plans/deepseek-v41-tp4-dspark.md) -------------------
+#
+#   tp4-prepare   model/plan.json (must equal the frozen TP4 Build plan) + control.json
+#   tp4-resident  CPU: the rank's world-4 Resident pack from the official source shards;
+#                 literal views inherited verbatim from an accepted 1017 resident package
+#   tp4-assemble  colsplit4 Expert index + placeholder, Engram descriptors (rank 0),
+#                 model.index.json, mounts.json, memory-budget.json, tp4-profile.json
+#   tp4-bind      inside a container with mounts.json applied: binding.json, activation.json
+
+TP4_LITERAL_VIEWS = ("resident.engram.token_map", "resident.engram.primes",
+                     "resident.engram.offsets", "resident.engram.multipliers",
+                     "resident.rope.compressed")
+
+
+def inherit_literal_views(plan: dict, resident_dir: Path) -> tuple[dict[str, bytes], dict]:
+    """Literal view bytes of an accepted resident package (index.json + pack).
+
+    Every literal view of ``plan`` must exist there with the same dtype, shape
+    and length; its bytes must hash to the recorded view SHA-256.
+    """
+    index_raw = read(resident_dir / "index.json")
+    index = json.loads(index_raw)
+    views = {item["view_id"]: item for item in index.get("views", [])}
+    wanted = {item["view_id"]: item for item in plan["resident_operands"]
+              if item["view_id"] in TP4_LITERAL_VIEWS}
+    require(set(wanted) == set(TP4_LITERAL_VIEWS), "TP4 Plan literal views differ")
+    pack = resident_dir / index.get("pack_relative_path", "resident.pack")
+    literals, pins = {}, {}
+    with open(pack, "rb") as stream:
+        for view_id, operand in wanted.items():
+            source = views.get(view_id)
+            require(source is not None and source.get("dtype") == operand["dtype"] and
+                    list(source.get("shape", [])) == operand["shape"] and
+                    source.get("length") == operand["bytes"],
+                    "inherited literal view differs from the TP4 Plan: " + view_id)
+            stream.seek(int(source["offset"]))
+            payload = stream.read(operand["bytes"])
+            require(len(payload) == operand["bytes"] and digest(payload) == source["sha256"],
+                    "inherited literal bytes differ from their index: " + view_id)
+            literals[view_id] = payload
+            pins[view_id] = source["sha256"]
+    return literals, {"resident_index_sha256": digest(index_raw), "views": pins}
+
+
+def verify_source_shards(source: Path, rows: list[dict]) -> int:
+    """Rehash the resident source shards against the official manifest pins."""
+    total = 0
+    for row in rows:
+        require(isinstance(row.get("sha256"), str), "build plan has no manifest pin: " + row["path"])
+        path = source / row["path"]
+        require(path.stat().st_size == row["bytes"], "source shard size differs: " + row["path"])
+        result = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(16 * 1024**2), b""):
+                result.update(chunk)
+        require(result.hexdigest() == row["sha256"], "source shard differs from manifest: " + row["path"])
+        total += row["bytes"]
+    return total
+
+
+def _tp4_definition(source: Path, build_plan_path: Path, rank: int):
+    from runtime.experiments.deepseek_v41.full_target_build.plan_build import (
+        TP4_KIND, compile_tp4_rank_plans, load_tp4_source)
+    require(rank in range(4), "TP4 rank must be 0..3")
+    raw = read(build_plan_path)
+    build_plan = json.loads(raw)
+    require(build_plan.get("schema_version") == 1 and build_plan.get("kind") == TP4_KIND,
+            "frozen TP4 Build plan kind differs")
+    inspection, contract = load_tp4_source(source)
+    require(build_plan["identity"]["source_layout_sha256"] == inspection.layout_sha256,
+            "TP4 source layout differs from the Build plan")
+    plan = compile_tp4_rank_plans(contract, model_id=inspection.model_id,
+                                  revision=inspection.revision)[rank]
+    frozen = build_plan["ranks"][rank]
+    require(frozen.get("tp_rank") == rank and frozen.get("plan_sha256") == digest(encoded(plan)),
+            "frozen TP4 Build plan and compiled rank Plan differ")
+    recipes = compile_deepseek_v41_rank_resident_recipes(contract, plan, rank)
+    return raw, build_plan, inspection, contract, plan, recipes
+
+
+def _tp4_engram_descriptors(contract, inspection) -> dict[int, dict]:
+    tables: dict[int, dict] = {}
+    for source in contract.source_tensors:
+        if source.role in {"engram.embed.weight", "engram.embed.scale"}:
+            tables.setdefault(source.layer_id, {})[source.role] = source.tensor
+    require(set(tables) == {1, 14}, "Engram random-access table closure differs")
+    result = {}
+    for table_index, layer in enumerate(sorted(tables)):
+        weight, scale = tables[layer]["engram.embed.weight"], tables[layer]["engram.embed.scale"]
+        require(weight.shard == scale.shard, "an Engram table spans shards")
+        result[layer] = {
+            "schema_version": 1, "kind": "deepseek-v41-engram-shard-store",
+            "model_id": inspection.model_id, "revision": inspection.revision,
+            "source_layout_sha256": inspection.layout_sha256,
+            "table": {"table_index": table_index, "layer_id": layer, "rows": weight.shape[0],
+                      "artifact_id": f"engram.layer{layer}.rows.shard",
+                      "weight": {"offset": weight.offset, "bytes": weight.storage_bytes,
+                                 "row_bytes": weight.shape[1], "dtype": weight.dtype},
+                      "scale": {"offset": scale.offset, "bytes": scale.storage_bytes,
+                                "row_bytes": scale.shape[1], "dtype": scale.dtype}},
+        }
+    return result
+
+
+def run_tp4(args):
+    from mirage.adapters import deepseek_v41_nvfp4_colsplit as colsplit
+    from mirage.adapters.deepseek_v41_tp4_audit import audit_tp4_rank_resident
+    from mirage.adapters.deepseek_v41_tp_profile import derive_tp4_rank_profile
+    stage = args.output.absolute()
+    require(stage.parent.is_dir() and ".." not in stage.parts and
+            all(not item.is_symlink() for item in (stage, *stage.parents)),
+            "stage must be an explicit ordinary directory")
+    require(args.source is not None, "--source (the official 1017 copy) is required")
+    rank, source = args.rank, args.source.resolve()
+    raw_build_plan, build_plan, inspection, contract, plan, recipes = _tp4_definition(
+        source, args.build_plan.resolve(), rank)
+    frozen = build_plan["ranks"][rank]
+    package = stage / "model"
+    control = {"schema_version": 1, "kind": "deepseek-v41-tp4-rank-build-control",
+               "model_id": inspection.model_id, "revision": inspection.revision,
+               "source_layout_sha256": inspection.layout_sha256, "tp_world": 4, "tp_rank": rank,
+               "host": frozen["host"], "build_plan_sha256": digest(raw_build_plan),
+               "model_plan_sha256": frozen["plan_sha256"],
+               "max_positions": plan["limits"]["max_positions"],
+               "resident_views": frozen["resident_views"]}
+    if args.phase == "tp4-prepare":
+        package.mkdir(parents=True, exist_ok=True)
+        put(package / "plan.json", plan)
+        put(stage / "control.json", control)
+        return control
+    require(json.loads(read(stage / "control.json")) == control and
+            read(package / "plan.json") == encoded(plan), "TP4 prepare admission is missing or differs")
+    headers = [(item.name, item.dtype, item.shape) for item in inspection.tensor_records]
+    if args.phase == "tp4-resident":
+        require(args.literal_resident is not None, "--literal-resident is required")
+        verified = (verify_source_shards(source, build_plan["sources"]["resident_shards"])
+                    if args.verify_shards else 0)
+        literals, literal_pins = inherit_literal_views(plan, args.literal_resident.resolve())
+        result = compile_resident_package(
+            package / "plan.json", inspection, source, package / "resident",
+            contract=ResidentBuildContract(
+                compiler_id="mirage.deepseek_v41.rank_resident.v1",
+                config_sha256=contract.config_canonical_sha256,
+                transform_contract={"source_layout_sha256": inspection.layout_sha256,
+                                    "transform": f"official-tp4-rank{rank}-shard-v1",
+                                    "build_plan_sha256": digest(raw_build_plan),
+                                    "inherited_literals": literal_pins}),
+            recipes=recipes,
+            compile_recipe=DeepseekV41ResidentCompiler({item.recipe_id: item for item in recipes},
+                                                       literals),
+            checkpoint_recipes=8)
+        audit = audit_tp4_rank_resident(headers, result["views"], tp_rank=rank,
+                                        compress_ratios=contract.compress_ratios)
+        require(len(result["views"]) == frozen["resident_views"] and
+                result["data_bytes"] == frozen["resident_bytes_before_alignment"] and
+                audit == frozen["byte_audit"], "TP4 rank Resident Package closure differs")
+        put(stage / "byte-audit.json", audit)
+        return {"phase": "tp4-resident", "views": len(result["views"]),
+                "data_bytes": result["data_bytes"], "pack_bytes": result["pack_bytes"],
+                "verified_source_shard_bytes": verified}
+    if args.phase == "tp4-assemble":
+        require(args.expert_index is not None and args.expert_pack is not None and
+                args.mem_total is not None, "--expert-index, --expert-pack and --mem-total are required")
+        owner = f"rank{rank}"
+        pool = frozen["expert_pool"]
+        index_raw = read(args.expert_index)
+        index = json.loads(index_raw)
+        require(index.get("owner") == owner and index.get("kernel_id") == colsplit.COLSPLIT4.kernel_id and
+                index.get("arena_slot_bytes") == pool["slot_bytes"] and
+                index.get("pack_bytes") == pool["pack_bytes"] and
+                index.get("data_bytes") == pool["data_bytes"] and
+                index.get("quantization", {}).get("layout_sha256") == pool["layout_sha256"] and
+                [(b["layer_id"], b["expert_id"]) for b in index.get("blocks", [])] ==
+                [(layer, expert) for layer in range(40) for expert in range(384)],
+                "colsplit4 Expert index differs from the TP4 Build plan")
+        expert_dir = package / "experts" / owner
+        expert_dir.mkdir(parents=True, exist_ok=True)
+        if (expert_dir / "index.json").exists():
+            require(read(expert_dir / "index.json") == index_raw, "a different Expert index exists")
+        else:
+            _write_new(expert_dir / "index.json", index_raw)
+        _placeholder(expert_dir / "experts.pack")
+        mounts = [{"target": f"model/experts/{owner}/experts.pack", "source": str(args.expert_pack),
+                   "bytes": index["pack_bytes"], "sha256": index["pack_sha256"]}]
+        artifacts = []
+        if rank == 0:
+            host_dir = args.engram_host_dir or source
+            for layer, descriptor in _tp4_engram_descriptors(contract, inspection).items():
+                table = next(t for t in frozen["engram_tables"] if t["layer_id"] == layer)
+                descriptor_path = package / "artifacts" / f"engram-layer{layer}.json"
+                descriptor_path.parent.mkdir(parents=True, exist_ok=True)
+                put(descriptor_path, descriptor)
+                payload = read(descriptor_path)
+                _placeholder(package / "artifacts" / table["path"])
+                mounts.append({"target": f"model/artifacts/{table['path']}",
+                               "source": str(host_dir / table["path"]), "bytes": table["bytes"],
+                               "sha256": table.get("sha256")})
+                artifacts += [
+                    {"artifact_id": f"engram.layer{layer}.rows.descriptor", "role": "random-access-index",
+                     "relative_path": f"artifacts/engram-layer{layer}.json",
+                     "sha256": digest(payload), "bytes": len(payload)},
+                    {"artifact_id": f"engram.layer{layer}.rows.shard", "role": "random-access-store",
+                     "relative_path": f"artifacts/{table['path']}", "sha256": table.get("sha256"),
+                     "bytes": table["bytes"]}]
+        resident = json.loads(read(package / "resident/index.json"))
+        root = {"schema_version": 1, "package_kind": "mirage-model-execution-package",
+                "compiler_id": "mirage.deepseek_v41.rank_local_text.v1", "identity": plan["identity"],
+                "plan": {"relative_path": "plan.json", "index_sha256": digest(read(package / "plan.json"))},
+                "resident": {"relative_path": "resident/index.json",
+                             "index_sha256": digest(read(package / "resident/index.json"))},
+                "experts": [{"owner": owner, "relative_path": f"experts/{owner}/index.json",
+                             "index_sha256": digest(index_raw)}],
+                **({"artifacts": artifacts} if artifacts else {}),
+                "totals": {"resident_pack_bytes": resident["pack_bytes"],
+                           "expert_pack_bytes": index["pack_bytes"],
+                           "expert_blocks": len(index["blocks"]), "expert_packages": 1}}
+        put(package / "model.index.json", root)
+        root_sha = digest(read(package / "model.index.json"))
+        verify_model_package(package, payload_hashes=False)
+        put(stage / "mounts.json", {"schema_version": 1, "kind": MOUNTS_KIND,
+                                    "model_index_sha256": root_sha, "mounts": mounts})
+        profile = derive_tp4_rank_profile(
+            plan=plan, tp_rank=rank, model_index_sha256=root_sha, plan_sha256=frozen["plan_sha256"],
+            resident_pack_bytes=resident["pack_bytes"], mem_total_bytes=args.mem_total,
+            dspark_reserve_bytes=args.dspark_reserve, resident_device_copy=not args.no_device_copy)
+        put(stage / "memory-budget.json", profile["memory_budget"])
+        put(stage / "tp4-profile.json", profile)
+        return {"phase": "tp4-assemble", "model_index_sha256": root_sha,
+                "headroom_bytes": profile["totals"]["headroom_bytes"], "mounts": mounts}
+    require(args.phase == "tp4-bind", "unknown TP4 phase")
+    root_sha = digest(read(package / "model.index.json"))
+    mounts = json.loads(read(stage / "mounts.json"))
+    require(mounts.get("kind") == MOUNTS_KIND and mounts.get("model_index_sha256") == root_sha,
+            "mounts.json belongs to another Package root")
+    prior = _prior_records([path.resolve() for path in args.prior_binding])
+    if not (stage / "binding.json").exists():
+        hashed = frozenset(("resident-pack",) + (
+            ("expert-pack", "random-access-store") if args.hash_large_payloads else ()))
+        bind_with_inheritance(package, stage / "binding.json", root_sha, prior, hash_large=hashed)
+    profile = json.loads(read(stage / "tp4-profile.json"))
+    from mirage.adapters.deepseek_v41_tp_profile import validate_tp4_rank_profile
+    validate_tp4_rank_profile(profile)
+    require(profile["activation"]["model_index_sha256"] == root_sha, "TP4 profile belongs to another root")
+    from mirage.model_activation import parse_model_activation_manifest, validate_model_activation
+    validate_model_activation(parse_model_activation_manifest(profile["activation"], base=stage))
+    put(stage / "activation.json", profile["activation"])
+    return {"phase": "tp4-bind", "tp_rank": rank, "model_index_sha256": root_sha,
+            "activation_sha256": digest(read(stage / "activation.json")),
+            "model_executed": False, "numeric_comparison_passed": False}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path)
     parser.add_argument("--phase", required=True,
-                        choices=("rope", "prepare", "resident", "assemble", "bind"))
+                        choices=("rope", "prepare", "resident", "assemble", "bind",
+                                 "tp4-prepare", "tp4-resident", "tp4-assemble", "tp4-bind"))
+    parser.add_argument("--literal-resident", type=Path,
+                        help="TP4: an accepted 1017 resident package dir (literal views)")
+    parser.add_argument("--verify-shards", action="store_true",
+                        help="TP4: rehash the resident source shards against the manifest pins")
+    parser.add_argument("--dspark-reserve", type=int, default=0,
+                        help="TP4: DSpark drafter reserve in bytes (Rule H term)")
     parser.add_argument("--build-plan", type=Path)
-    parser.add_argument("--rank", type=int, choices=(0, 1))
+    parser.add_argument("--rank", type=int, choices=(0, 1, 2, 3), help="TP2: 0/1; TP4: 0..3")
     parser.add_argument("--output", type=Path, help="this rank's new stage directory")
     parser.add_argument("--source", type=Path, help="verified source shards (acquisition.json)")
     parser.add_argument("--rope-literal", type=Path)
@@ -600,6 +858,11 @@ def main() -> None:
     if args.phase != "rope":
         require(args.build_plan is not None and args.rank is not None and
                 args.output is not None, "--build-plan, --rank and --output are required")
+    if args.phase.startswith("tp4-"):
+        print(json.dumps(run_tp4(args), sort_keys=True))
+        return
+    require(args.evidence is not None and (args.phase == "rope" or args.rank in (0, 1)),
+            "TP2 phases need --evidence and rank 0/1")
     print(json.dumps(run(args), sort_keys=True))
 
 
