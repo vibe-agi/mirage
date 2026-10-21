@@ -126,11 +126,14 @@ cudaError_t mirage_v41_prefill_ffn_create_for(V41ExpertBackend backend,
                                               void* workspace, size_t workspace_bytes,
                                               MirageV41PrefillFfn** out);
 
-// Column split (colsplit2 NVFP4 packages, mirage/backends/deepseek_v41_ffn/
-// nvfp4_colsplit.hpp): every rank applies ALL 384 routed Experts, each to its
-// column half `rank` (W1/W3 output rows [1152 rank, +1152), W2 output rows
-// [2560 rank, +2560)), and the layer's output bits equal the EP2 owners'
-// fl(y0 + y1). Differences from the EP2 contract above:
+// Column split (colsplit2 / colsplit4 NVFP4 packages, mirage/backends/
+// deepseek_v41_ffn/nvfp4_colsplit.hpp): every rank applies ALL 384 routed
+// Experts, each to its rows of a `world`-way split (world 2: W1/W3 output rows
+// [1152 rank, +1152), W2 [2560 rank, +2560); world 4: W1/W3 tiles 5/5/4/4, W2
+// [1280 rank, +1280)), and the layer's output bits equal the EP-world owners'
+// fold fl(..fl(y0 + y1) .. + y_{world-1}). Differences from the EP2 contract
+// above (stated for world 2; at world 4 read "parts" for halves and groups
+// G_0..G_3 of 96 Experts for y_A / y_B):
 //   - counts arrays (route / route_poll / predict) hold all 384 Experts and
 //     expert() takes any id with a count > 0 (mirage_v41_prefill_ffn_owned());
 //     blocks are colsplit2 half blocks;
@@ -154,14 +157,19 @@ cudaError_t mirage_v41_prefill_ffn_create_for(V41ExpertBackend backend,
 // stream it is given. workspace_bytes: mirage_v41_prefill_ffn_workspace_bytes_for
 // (nvfp4_v1, ...) (the colsplit layout fits the EP2 NVFP4 one).
 typedef struct MirageV41PrefillColsplit {
-  int rank;  // 0 or 1: this rank's column half
+  int rank;  // this rank of the split (0 .. world - 1)
   void* opaque;
   int (*all_gather)(void* opaque, void* data, size_t words, cudaStream_t stream);
   // Optional: one NCCL group of in-place gathers (nullptr: serial all_gather).
   // rows[i] holds words[i] FP32 words at data + rank * words (same layout).
   int (*side_gather)(void* opaque, void* const* rows, const size_t* words, size_t count,
                      cudaStream_t stream);
+  // 2 (colsplit2) or 4 (colsplit4); 0 is read as 2 until every caller sets it.
+  int world;
 } MirageV41PrefillColsplit;
+// Workspace of a colsplit context of `world` ranks (world 2: the nvfp4_v1
+// bytes; world 4 holds wider rank-major SwiGLU parts).
+size_t mirage_v41_prefill_ffn_workspace_bytes_colsplit(int world, int max_rows, int max_wave_pairs);
 cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int max_wave_pairs,
                                                    int wave_target_pairs,
                                                    const MirageV41PrefillColsplit* split,

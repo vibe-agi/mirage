@@ -268,7 +268,11 @@ extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(
     return x::launch<5120, 1, 3, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
   if (k == 5120 && n == 1152)  // shared_up, one TP2 rank's column half
     return x::launch<5120, 1, 3, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
+  if (k == 5120 && n == 576)  // shared_up, one TP4 rank's column quarter
+    return x::launch<5120, 1, 3, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
   if (k == 2304 && n == 2560)  // shared_down, one TP2 rank's column half
+    return x::launch<2304, 1, 3, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
+  if (k == 2304 && n == 1280)  // shared_down, one TP4 rank's column quarter
     return x::launch<2304, 1, 3, 256, 256>(a, b, c, scales_a, scales_b, n, stream);
   if (k == 2304 && n == 5120)  // shared_down
     return x::launch<2304, 1, 3, 256, 256>(a, b, c, scales_a, scales_b, n, stream);

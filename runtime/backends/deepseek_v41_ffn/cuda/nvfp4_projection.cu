@@ -309,9 +309,10 @@ __device__ __nv_bfloat16 weighted_activation(__nv_bfloat16 gate,__nv_bfloat16 up
 }
 template <bool RowWeighted>
 __global__ void swiglu_kernel(const __nv_bfloat16* gate,const __nv_bfloat16* up,
-                              const float* weight,__nv_bfloat16* output,int count,int columns){
+                              const float* weight,__nv_bfloat16* output,int count,int columns,int output_stride){
  int i=blockIdx.x*blockDim.x+threadIdx.x;
- if(i<count) output[i]=weighted_activation(gate[i],up[i],weight?weight[RowWeighted?i/columns:0]:1.f);
+ if(i<count) output[RowWeighted?(i/columns)*output_stride+i%columns:i]=
+  weighted_activation(gate[i],up[i],weight?weight[RowWeighted?i/columns:0]:1.f);
 }
 __global__ void accumulate_kernel(const __nv_bfloat16* input,float* output,
                                    const float* weight,int rows,int hidden){
@@ -335,15 +336,42 @@ __device__ Nvfp4ProjectionView batch_view(Nvfp4OwnerBatchM1 routes,int route,int
  return {base,base+5'898'240,reinterpret_cast<const float*>(base+6'635'520),
   reinterpret_cast<const float*>(base+6'635'524),projection==1?5120:2304,projection==1?2304:5120};
 }
-// Colsplit2 half block: the full view's format with N halved (nvfp4_colsplit.hpp).
-// Each output column keeps its 128-column tile position, so the batch kernels
-// below run its full-block arithmetic; their outputs are compact half rows.
+// Colsplit block of rank `rank` in a `world`-way split: the full view's format
+// with N = the rank's rows (nvfp4_colsplit.hpp colsplit_n; world 2 is
+// colsplit2). Each output column keeps its 128-column tile position, so the
+// batch kernels below run its full-block arithmetic; their outputs are
+// compact rank rows.
+__host__ __device__ Nvfp4ProjectionView colsplit_block_view(const void* block,unsigned world,unsigned rank,int projection){
+ namespace n=colsplit_n;
+ const auto* base=static_cast<const unsigned char*>(block);
+ const auto p=std::size_t(projection);
+ return {base+n::projection_offset(p,world,rank),base+n::scale_offset(p,world,rank),
+  reinterpret_cast<const float*>(base+n::weight_scale_2_offset(p,world,rank)),
+  reinterpret_cast<const float*>(base+n::input_scale_offset(p,world,rank)),
+  int(n::projection_rows(p,world,rank)),int(n::projection_k(p))};
+}
 __device__ Nvfp4ProjectionView batch_view(Nvfp4ColsplitBatchM1 routes,int route,int projection){
- namespace c=colsplit;
- const auto* base=static_cast<const unsigned char*>(routes.blocks[route])+projection*c::projection_span;
- return {base,base+c::scale_offset,reinterpret_cast<const float*>(base+c::weight_scale_2_offset),
-  reinterpret_cast<const float*>(base+c::input_scale_offset),
-  projection==1?int(c::down_rows):int(c::up_rows),projection==1?int(c::intermediate):int(c::hidden)};
+ return colsplit_block_view(routes.blocks[route],routes.world,routes.rank,projection);
+}
+// The routed fold over this rank's down rows: G_g sequential from +0 over
+// routes [group_end[g-1], group_end[g]) of value(route), y = fl(..fl(G_0+G_1)..+G_{world-1}).
+template<class Value>
+__device__ __forceinline__ float colsplit_fold(const unsigned* group_end,unsigned world,Value value,bool* bad){
+ float y=0.f;unsigned begin=0;
+ for(unsigned g=0;g<world;++g){
+  float sum=0.f;
+  for(unsigned r=begin;r<group_end[g];++r) sum=__fadd_rn(sum,value(r));
+  begin=group_end[g];
+  *bad=*bad||!isfinite(sum);
+  y=g==0?sum:__fadd_rn(y,sum);
+ }
+ return y;
+}
+// Staging column i (< 2304) of route row `row`: rank_of(i)'s part.
+__device__ __forceinline__ size_t colsplit_stage_at(unsigned world,unsigned rows,unsigned row,int i){
+ namespace n=colsplit_n;
+ const unsigned r=n::up_rank_of(world,size_t(i));
+ return (size_t(r)*rows+row)*n::up_stride(world)+(size_t(i)-n::up_begin(world,r));
 }
 template<bool GateUp,class Batch>
 __global__ void batch_quantize(const __nv_bfloat16* hidden,Batch routes,
@@ -395,45 +423,83 @@ __global__ void batch_combine(Nvfp4OwnerBatchM1 routes,const unsigned char* base
   partial[i]=sum;
  }
 }
-// Colsplit2 glue. Gate/up/down hold compact half rows ([route][1152] and
-// [route][2560]); the activation halves travel through the rank-major staging
-// [rank][route][1152] that the caller all-gathers between the phases.
+// Colsplit glue. Gate/up/down hold compact rank rows ([route][up_rows] and
+// [route][down_rows]); the activation parts travel through the rank-major
+// staging [rank][rows][up_stride] that the caller all-gathers between the phases.
 __global__ void colsplit_swiglu(Nvfp4ColsplitBatchM1 routes,const float* weights,const unsigned char* base,
  BatchSpace s,__nv_bfloat16* staging){
- constexpr int n=int(colsplit::up_rows);
+ namespace n=colsplit_n;
+ const int width=int(n::up_rows(routes.world,routes.rank));
  const int route=blockIdx.z,i=blockIdx.x*blockDim.x+threadIdx.x;
- if(i<n){
-  const auto* gate=reinterpret_cast<const __nv_bfloat16*>(base+s.gate)+route*n;
-  const auto* up=reinterpret_cast<const __nv_bfloat16*>(base+s.up)+route*n;
-  staging[(size_t(routes.rank)*routes.count+route)*n+i]=weighted_activation(gate[i],up[i],weights[routes.ordinals[route]]);
+ if(i<width){
+  const auto* gate=reinterpret_cast<const __nv_bfloat16*>(base+s.gate)+route*width;
+  const auto* up=reinterpret_cast<const __nv_bfloat16*>(base+s.up)+route*width;
+  const unsigned rows=routes.count+routes.shared_row;
+  staging[(size_t(routes.rank)*rows+route)*n::up_stride(routes.world)+i]=
+   weighted_activation(gate[i],up[i],weights[routes.ordinals[route]]);
  }
 }
 __global__ void colsplit_permute(Nvfp4ColsplitBatchM1 routes,unsigned char* base,BatchSpace s,
  const __nv_bfloat16* staging){
- constexpr int n=int(colsplit::up_rows),k=int(colsplit::intermediate);
+ constexpr int k=int(colsplit_n::intermediate);
  const int route=blockIdx.z,i=blockIdx.x*blockDim.x+threadIdx.x;
  // One writer per route resets this down projection's scratch before the
  // same-stream quantization. A previous token's NaN must not poison this one;
  // the caller's separate sticky nonfinite flag is preserved.
  if(i==0) reinterpret_cast<int*>(base)[3*route+1]=0;
  if(i<k) reinterpret_cast<__nv_bfloat16*>(base+s.activation)[size_t(route)*k+i]=
-  staging[(size_t(i/n)*routes.count+route)*n+i%n];
+  staging[colsplit_stage_at(routes.world,routes.count+routes.shared_row,unsigned(route),i)];
 }
-// A and B are today's two EP2 owner partials (routes with expert id < 192,
-// then the rest, each in expert order from +0); their sum is today's FP32
-// all-reduce. Each is checked like the owner partial it replaces.
+// G_g are the official EP-world owners' partials (routes with expert id in
+// group g, each in expert order from +0); their fold is the TP reduction
+// (world 2: today's FP32 all-reduce A + B). Each G_g is checked like the
+// owner partial it replaces.
 __global__ void colsplit_combine(Nvfp4ColsplitBatchM1 routes,const unsigned char* base,BatchSpace s,
  float* partial,int* nonfinite){
- constexpr int n=int(colsplit::down_rows);
+ const int n=int(colsplit_n::down_rows(routes.world));
  const int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i<n){
   const auto* down=reinterpret_cast<const __nv_bfloat16*>(base+s.down);
-  float a=0.f,b=0.f;
-  for(unsigned r=0;r<routes.split;++r) a=__fadd_rn(a,__bfloat162float(down[r*n+i]));
-  for(unsigned r=routes.split;r<routes.count;++r) b=__fadd_rn(b,__bfloat162float(down[r*n+i]));
-  if(nonfinite&&(!isfinite(a)||!isfinite(b))) atomicExch(nonfinite,1);
-  partial[routes.rank*n+i]=__fadd_rn(a,b);
+  bool bad=false;
+  const float y=colsplit_fold(routes.group_end,routes.world,
+   [&](unsigned r){return __bfloat162float(down[r*n+i]);},&bad);
+  if(nonfinite&&bad) atomicExch(nonfinite,1);
+  partial[routes.rank*n+i]=y;
  }
+}
+// Fused shared Expert (world 4): the glue SwiGLU (glue.cu deepseek_v41_swiglu,
+// same expressions and no fast math) of this rank's rows into staging row
+// `count`; then the full row rebuilt from every rank's part.
+__device__ __forceinline__ float shared_plain_swiglu(float gate,float up){
+ const float gate_value=fminf(gate,10.0F);
+ const float up_value=fminf(fmaxf(up,-10.0F),10.0F);
+ return (gate_value/(1.0F+expf(-gate_value)))*up_value;
+}
+__global__ void colsplit_shared_swiglu_kernel(const __nv_bfloat16* gate,const __nv_bfloat16* up,
+ Nvfp4ColsplitBatchM1 routes,__nv_bfloat16* staging){
+ namespace n=colsplit_n;
+ const int width=int(n::shared_up_rows(routes.world)),i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i>=width)return;
+ const unsigned rows=routes.count+1;
+ staging[(size_t(routes.rank)*rows+routes.count)*n::up_stride(routes.world)+i]=
+  __float2bfloat16_rn(shared_plain_swiglu(__bfloat162float(gate[i]),__bfloat162float(up[i])));
+}
+__global__ void colsplit_shared_row_kernel(Nvfp4ColsplitBatchM1 routes,const __nv_bfloat16* staging,
+ __nv_bfloat16* row){
+ namespace n=colsplit_n;
+ const int width=int(n::shared_up_rows(routes.world)),i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i>=int(n::intermediate))return;
+ const unsigned rows=routes.count+1,r=unsigned(i/width);
+ row[i]=staging[(size_t(r)*rows+routes.count)*n::up_stride(routes.world)+i%width];
+}
+__global__ void colsplit_unpack_kernel(const float* pack,unsigned world,float* partial,__nv_bfloat16* shared){
+ namespace n=colsplit_n;
+ const int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i>=int(n::hidden))return;
+ const int width=int(n::down_rows(world)),r=i/width,c=i%width;
+ const float* part=pack+size_t(r)*n::output_words(world,shared!=nullptr);
+ partial[i]=part[c];
+ if(shared) shared[i]=reinterpret_cast<const __nv_bfloat16*>(part+width)[c];
 }
 __global__ void add_fp32_kernel(const float* source,float* destination,int count){
  int i=blockIdx.x*blockDim.x+threadIdx.x; if(i<count) destination[i]+=source[i];
@@ -580,14 +646,20 @@ namespace {
 // workspace stay untouched (the plugin's synchronous finite flag), as for
 // nvfp4_owner_batch_m1.
 size_t colsplit_staging_offset(){return batch_space().total;}
+// Rows of one staging slot per rank: six routes, plus the shared row at world 4.
+unsigned colsplit_staging_rows(unsigned world){return world==4?7U:6U;}
 cudaError_t colsplit_admit(const Nvfp4ColsplitBatchM1& routes,const void* workspace,size_t bytes){
- if(!workspace||routes.count<1||routes.count>6||routes.split>routes.count||routes.rank>1||
+ if(!workspace||!colsplit_n::valid_world(routes.world)||routes.count<1||routes.count>6||
+    routes.rank>=routes.world||routes.shared_row>(routes.world==4?1U:0U)||
     reinterpret_cast<uintptr_t>(workspace)%256)return cudaErrorInvalidValue;
+ for(unsigned g=0;g<routes.world;++g)
+  if(routes.group_end[g]>routes.count||(g>0&&routes.group_end[g]<routes.group_end[g-1]))return cudaErrorInvalidValue;
+ if(routes.group_end[routes.world-1]!=routes.count)return cudaErrorInvalidValue;
  for(unsigned r=0;r<routes.count;++r)
-  if(!routes.blocks[r]||reinterpret_cast<uintptr_t>(routes.blocks[r])%colsplit::alignment||routes.ordinals[r]>=6)
+  if(!routes.blocks[r]||reinterpret_cast<uintptr_t>(routes.blocks[r])%colsplit_n::alignment||routes.ordinals[r]>=6)
    return cudaErrorInvalidValue;
  if(nvfp4_scale_bytes(128,5120)!=40'960||nvfp4_scale_bytes(128,2304)!=18'432)return cudaErrorNotSupported;
- const auto total=nvfp4_colsplit_m1_workspace_bytes();
+ const auto total=nvfp4_colsplit_m1_workspace_bytes(routes.world);
  if(colsplit_staging_offset()!=5'563'648||bytes<256||total>bytes-256)return cudaErrorInvalidValue;
  return cudaSuccess;
 }
@@ -599,25 +671,26 @@ cudaError_t colsplit_grouped_configured(){
  return configured;
 }
 }
-std::size_t nvfp4_colsplit_m1_staging_stride(){
- return align256(2*6*colsplit::up_rows*sizeof(__nv_bfloat16));
+std::size_t nvfp4_colsplit_m1_staging_stride(unsigned world){
+ if(!colsplit_n::valid_world(world))return 0;
+ return align256(size_t(world)*colsplit_staging_rows(world)*colsplit_n::up_stride(world)*sizeof(__nv_bfloat16));
 }
-std::size_t nvfp4_colsplit_m1_workspace_bytes(){
- return colsplit_staging_offset()+nvfp4_colsplit_m1_staging_stride();
+std::size_t nvfp4_colsplit_m1_workspace_bytes(unsigned world){
+ return colsplit_staging_offset()+nvfp4_colsplit_m1_staging_stride(world);
 }
-void* nvfp4_colsplit_m1_staging(void* workspace,unsigned count,unsigned token_slot){
- if(!workspace||count<1||count>6||token_slot>=16)return nullptr;
+void* nvfp4_colsplit_m1_staging(void* workspace,unsigned world,unsigned token_slot){
+ if(!workspace||!colsplit_n::valid_world(world)||token_slot>=16)return nullptr;
  return static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+
-        std::size_t{token_slot}*nvfp4_colsplit_m1_staging_stride();
+        std::size_t{token_slot}*nvfp4_colsplit_m1_staging_stride(world);
 }
 cudaError_t nvfp4_colsplit_m1_up(const __nv_bfloat16* hidden,const float* route_weights,
  Nvfp4ColsplitBatchM1 routes,void* workspace,size_t bytes,cudaStream_t stream,void* staging){
  if(!hidden||!route_weights)return cudaErrorInvalidValue;
  if(const auto admitted=colsplit_admit(routes,workspace,bytes);admitted!=cudaSuccess)return admitted;
  auto* stage=static_cast<__nv_bfloat16*>(
-  staging?staging:nvfp4_colsplit_m1_staging(workspace,routes.count,0));
+  staging?staging:nvfp4_colsplit_m1_staging(workspace,routes.world,0));
  if(stage==nullptr)return cudaErrorInvalidValue;
- if(reinterpret_cast<unsigned char*>(stage)+nvfp4_colsplit_m1_staging_stride()>
+ if(reinterpret_cast<unsigned char*>(stage)+nvfp4_colsplit_m1_staging_stride(routes.world)>
     static_cast<unsigned char*>(workspace)+(bytes-256))
   return cudaErrorInvalidValue;
  const auto s=batch_space();
@@ -626,14 +699,15 @@ cudaError_t nvfp4_colsplit_m1_up(const __nv_bfloat16* hidden,const float* route_
  auto result=cudaMemsetAsync(base,0,18*sizeof(int),stream);if(result!=cudaSuccess)return result;
  batch_quantize<true><<<dim3(3,1,2*routes.count),128,0,stream>>>(hidden,routes,base,s,layout(128,5120));
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- const dim3 grid(unsigned(colsplit::up_rows/32),1,2*routes.count);
+ const unsigned width=unsigned(colsplit_n::up_rows(routes.world,routes.rank));
+ const dim3 grid(width/32,1,2*routes.count);
  if(grouped_mma_enabled()){
   if((result=colsplit_grouped_configured())!=cudaSuccess)return result;
   batch_grouped<true><<<grid,128,kGroupedSmem,stream>>>(routes,base,s);
  }else
   batch_mma<true><<<grid,128,0,stream>>>(routes,base,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- colsplit_swiglu<<<dim3(unsigned((colsplit::up_rows+255)/256),1,routes.count),256,0,stream>>>(
+ colsplit_swiglu<<<dim3((width+255)/256,1,routes.count),256,0,stream>>>(
   routes,route_weights,base,s,stage);
  return cudaGetLastError();
 }
@@ -683,14 +757,15 @@ __global__ void __launch_bounds__(128) span_grouped(SpanUp b,unsigned char* base
 }
 __global__ void span_swiglu(SpanUp b,const float* weights,int weight_stride,const unsigned char* base,
  BatchSpace s,__nv_bfloat16* staging0,size_t staging_stride){
- constexpr int n=int(colsplit::up_rows);
+ const auto& t0=b.tok[0];
+ const int n=int(colsplit_n::up_rows(t0.world,t0.rank)),stride=int(colsplit_n::up_stride(t0.world));
  const int z=blockIdx.z,token=z/int(b.count),route=z%int(b.count);
  const int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i>=n)return;
  const auto* gate=reinterpret_cast<const __nv_bfloat16*>(base+s.gate)+(size_t(token)*b.count+route)*n;
  const auto* up=reinterpret_cast<const __nv_bfloat16*>(base+s.up)+(size_t(token)*b.count+route)*n;
  auto* stage=staging0+size_t(token)*staging_stride;
- stage[(size_t(b.tok[token].rank)*b.count+route)*n+i]=
+ stage[(size_t(b.tok[token].rank)*b.count+route)*stride+i]=
   weighted_activation(gate[i],up[i],weights[size_t(token)*weight_stride+b.tok[token].ordinals[route]]);
 }
 }  // namespace
@@ -702,21 +777,23 @@ cudaError_t nvfp4_colsplit_span_up(const __nv_bfloat16* hidden,int hidden_stride
  SpanUp b{};b.rows=unsigned(tokens);b.count=batches[0].count;
  if(b.count<1||b.count>6)return cudaErrorInvalidValue;
  for(int t=0;t<tokens;++t){
-  if(batches[t].count!=b.count||batches[t].rank!=batches[0].rank||batches[t].split>b.count)
+  if(batches[t].count!=b.count||batches[t].rank!=batches[0].rank||batches[t].world!=batches[0].world||
+     batches[t].shared_row!=0)
    return cudaErrorInvalidValue;
   if(const auto admitted=colsplit_admit(batches[t],workspace,bytes);admitted!=cudaSuccess)return admitted;
   if(staging_rows[t]==nullptr)return cudaErrorInvalidValue;
   b.tok[t]=batches[t];
  }
+ const unsigned world=batches[0].world,width=unsigned(colsplit_n::up_rows(world,batches[0].rank));
  // Staging occupies [offset, offset+tokens*stride); MMA follows it.
- const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride();
+ const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride(world);
  const auto s=batch_space_up(tokens);
  auto* mma=static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+staging_bytes;
  if(size_t(mma-static_cast<unsigned char*>(workspace))+s.total+256>bytes)return cudaErrorInvalidValue;
  if(reinterpret_cast<uintptr_t>(mma)%256)return cudaErrorInvalidValue;
  auto* staging0=static_cast<__nv_bfloat16*>(staging_rows[0]);
  const size_t staging_stride=
-  nvfp4_colsplit_m1_staging_stride()/sizeof(__nv_bfloat16);
+  nvfp4_colsplit_m1_staging_stride(world)/sizeof(__nv_bfloat16);
  for(int t=1;t<tokens;++t)
   if(static_cast<__nv_bfloat16*>(staging_rows[t])!=staging0+size_t(t)*staging_stride)
    return cudaErrorInvalidValue;
@@ -729,10 +806,10 @@ cudaError_t nvfp4_colsplit_span_up(const __nv_bfloat16* hidden,int hidden_stride
   return cudaFuncSetAttribute(span_grouped,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
  }();
  if(span_grouped_cfg!=cudaSuccess)return span_grouped_cfg;
- const dim3 ggrid(unsigned(colsplit::up_rows/32),1,unsigned(tokens)*b.count*2);
+ const dim3 ggrid(width/32,1,unsigned(tokens)*b.count*2);
  span_grouped<<<ggrid,128,kGroupedSmem,stream>>>(b,mma,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- span_swiglu<<<dim3(unsigned((colsplit::up_rows+255)/256),1,unsigned(tokens)*b.count),256,0,stream>>>(
+ span_swiglu<<<dim3((width+255)/256,1,unsigned(tokens)*b.count),256,0,stream>>>(
   b,route_weights,weight_stride,mma,s,staging0,staging_stride);
  return cudaGetLastError();
 }
@@ -749,18 +826,15 @@ struct SpanMx {
  unsigned char tok[kMxExperts][kMxPad]{};
  unsigned char route[kMxExperts][kMxPad]{};
  unsigned char ordinal[kMxExperts][kMxPad]{};
- unsigned char split[kMxPad]{};  // per-token EP2 split (down combine)
+ unsigned char group_end[kMxPad][4]{};  // per-token routed group ends (down combine)
  unsigned n{};
  unsigned rank{};
+ unsigned world{};
  unsigned rows{};   // token count (down)
  unsigned count{};  // topk / routes per token
 };
-__device__ Nvfp4ProjectionView mx_view(const void* block,int projection){
- namespace c=colsplit;
- const auto* base=static_cast<const unsigned char*>(block)+projection*c::projection_span;
- return {base,base+c::scale_offset,reinterpret_cast<const float*>(base+c::weight_scale_2_offset),
-  reinterpret_cast<const float*>(base+c::input_scale_offset),
-  projection==1?int(c::down_rows):int(c::up_rows),projection==1?int(c::intermediate):int(c::hidden)};
+__device__ Nvfp4ProjectionView mx_view(const SpanMx& b,const void* block,int projection){
+ return colsplit_block_view(block,b.world,b.rank,projection);
 }
 size_t mx_slot_bytes(){return kMxSlot;}
 size_t mx_workspace_bytes(unsigned n_experts){
@@ -773,7 +847,7 @@ __global__ void span_mx_quantize2(const __nv_bfloat16* hidden,int hidden_stride,
  const int z=blockIdx.z,expert=z/2,projection=z%2==0?0:2;
  if(expert>=int(b.n))return;
  const int m=b.m[expert];
- const auto w=mx_view(b.blocks[expert],projection);
+ const auto w=mx_view(b,b.blocks[expert],projection);
  const int work=blockIdx.x*blockDim.x+threadIdx.x;
  if(work>=m*(w.k/16))return;
  const int row=work/(w.k/16),group=work%(w.k/16);
@@ -800,7 +874,7 @@ __global__ void __launch_bounds__(128) span_mx_grouped(SpanMx b,int* flags,unsig
  const int z=blockIdx.z,expert=z/2,projection=z%2==0?0:2;
  if(expert>=int(b.n))return;
  const int m=b.m[expert];
- const auto w=mx_view(b.blocks[expert],projection);
+ const auto w=mx_view(b,b.blocks[expert],projection);
  auto* slot=slots+size_t(z)*kMxSlot;
  const auto* a=slot;
  const auto* sa=slot+kMxA;
@@ -809,7 +883,7 @@ __global__ void __launch_bounds__(128) span_mx_grouped(SpanMx b,int* flags,unsig
 }
 __global__ void span_mx_swiglu(SpanMx b,const float* weights,int weight_stride,
  unsigned char* slots,__nv_bfloat16* staging0,size_t staging_stride){
- constexpr int n=int(colsplit::up_rows);
+ const int n=int(colsplit_n::up_rows(b.world,b.rank)),stride=int(colsplit_n::up_stride(b.world));
  const int expert=blockIdx.z;
  if(expert>=int(b.n))return;
  const int m=b.m[expert];
@@ -822,7 +896,7 @@ __global__ void span_mx_swiglu(SpanMx b,const float* weights,int weight_stride,
   const int route=b.route[expert][row];
   const float w=weights[size_t(token)*weight_stride+b.ordinal[expert][row]];
   auto* stage=staging0+size_t(token)*staging_stride;
-  stage[(size_t(b.rank)*6+route)*n+i]=weighted_activation(gate[row*n+i],up[row*n+i],w);
+  stage[(size_t(b.rank)*6+route)*stride+i]=weighted_activation(gate[row*n+i],up[row*n+i],w);
  }
 }
 }  // namespace
@@ -835,13 +909,15 @@ cudaError_t nvfp4_colsplit_span_up_mx(const __nv_bfloat16* hidden,int hidden_str
   return cudaErrorInvalidValue;
  SpanMx b{};
  b.rank=batches[0].rank;
+ b.world=batches[0].world;
  // Build unique-expert hit lists (host); no device sync.
  int hit_count[384]{};
  int hit_experts[kMxExperts]{};
  int n_experts=0;
  unsigned char tok[384][kMxPad]{},route[384][kMxPad]{},ordinal[384][kMxPad]{};
  for(int t=0;t<tokens;++t){
-  if(batches[t].count!=unsigned(topk)||batches[t].rank!=b.rank)return cudaErrorInvalidValue;
+  if(batches[t].count!=unsigned(topk)||batches[t].rank!=b.rank||batches[t].world!=b.world||batches[t].shared_row!=0)
+   return cudaErrorInvalidValue;
   if(const auto admitted=colsplit_admit(batches[t],workspace,bytes);admitted!=cudaSuccess)
    return admitted;
   if(staging_rows[t]==nullptr)return cudaErrorInvalidValue;
@@ -875,7 +951,7 @@ cudaError_t nvfp4_colsplit_span_up_mx(const __nv_bfloat16* hidden,int hidden_str
   if(b.blocks[i]==nullptr)return cudaErrorInvalidValue;
  }
  if(mx_slot_bytes()!=kMxSlot||nvfp4_scale_bytes(128,5120)!=kMxS)return cudaErrorNotSupported;
- const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride();
+ const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride(b.world);
  const auto mma_bytes=mx_workspace_bytes(b.n);
  auto* flags=reinterpret_cast<int*>(
   static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+staging_bytes);
@@ -885,7 +961,7 @@ cudaError_t nvfp4_colsplit_span_up_mx(const __nv_bfloat16* hidden,int hidden_str
  if(reinterpret_cast<uintptr_t>(flags)%256)return cudaErrorInvalidValue;
  auto* slots=reinterpret_cast<unsigned char*>(flags)+align256(size_t(b.n)*2*sizeof(int));
  auto* staging0=static_cast<__nv_bfloat16*>(staging_rows[0]);
- const size_t staging_stride=nvfp4_colsplit_m1_staging_stride()/sizeof(__nv_bfloat16);
+ const size_t staging_stride=nvfp4_colsplit_m1_staging_stride(b.world)/sizeof(__nv_bfloat16);
  for(int t=1;t<tokens;++t)
   if(static_cast<__nv_bfloat16*>(staging_rows[t])!=staging0+size_t(t)*staging_stride)
    return cudaErrorInvalidValue;
@@ -899,10 +975,11 @@ cudaError_t nvfp4_colsplit_span_up_mx(const __nv_bfloat16* hidden,int hidden_str
   return cudaFuncSetAttribute(span_mx_grouped,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
  }();
  if(mx_grouped_cfg!=cudaSuccess)return mx_grouped_cfg;
- span_mx_grouped<<<dim3(unsigned(colsplit::up_rows/32),1,unsigned(b.n)*2),128,kGroupedSmem,stream>>>(
+ const unsigned width=unsigned(colsplit_n::up_rows(b.world,b.rank));
+ span_mx_grouped<<<dim3(width/32,1,unsigned(b.n)*2),128,kGroupedSmem,stream>>>(
   b,flags,slots);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- span_mx_swiglu<<<dim3(unsigned((colsplit::up_rows+255)/256),1,unsigned(b.n)),256,0,stream>>>(
+ span_mx_swiglu<<<dim3((width+255)/256,1,unsigned(b.n)),256,0,stream>>>(
   b,route_weights,weight_stride,slots,staging0,staging_stride);
  return cudaGetLastError();
 }
@@ -918,7 +995,7 @@ size_t mx_down_workspace_bytes(unsigned n_experts){
 }
 __global__ void span_mx_permute_down(SpanMx b,const __nv_bfloat16* staging0,size_t staging_stride,
  unsigned char* slots){
- constexpr int n=int(colsplit::up_rows),k=int(colsplit::intermediate);
+ constexpr int k=int(colsplit_n::intermediate);
  const int expert=blockIdx.z;
  if(expert>=int(b.n))return;
  const int m=b.m[expert];
@@ -928,7 +1005,7 @@ __global__ void span_mx_permute_down(SpanMx b,const __nv_bfloat16* staging0,size
  for(int row=0;row<m;++row){
   const int token=b.tok[expert][row],route=b.route[expert][row];
   const auto* stage=staging0+size_t(token)*staging_stride;
-  act[size_t(row)*k+i]=stage[(size_t(i/n)*b.count+route)*n+i%n];
+  act[size_t(row)*k+i]=stage[colsplit_stage_at(b.world,b.count,unsigned(route),i)];
  }
 }
 __global__ void span_mx_quantize_down(SpanMx b,int* flags,unsigned char* slots,
@@ -936,7 +1013,7 @@ __global__ void span_mx_quantize_down(SpanMx b,int* flags,unsigned char* slots,
  const int expert=blockIdx.z;
  if(expert>=int(b.n))return;
  const int m=b.m[expert];
- const auto w=mx_view(b.blocks[expert],1);
+ const auto w=mx_view(b,b.blocks[expert],1);
  const int work=blockIdx.x*blockDim.x+threadIdx.x;
  if(work>=m*(w.k/16))return;
  const int row=work/(w.k/16),group=work%(w.k/16);
@@ -963,7 +1040,7 @@ __global__ void __launch_bounds__(128) span_mx_grouped_down(SpanMx b,int* flags,
  const int expert=blockIdx.z;
  if(expert>=int(b.n))return;
  const int m=b.m[expert];
- const auto w=mx_view(b.blocks[expert],1);
+ const auto w=mx_view(b,b.blocks[expert],1);
  auto* slot=slots+size_t(expert)*kMxDownSlot;
  const auto* a=slot+kMxDownAct;
  const auto* sa=slot+kMxDownAct+kMxDownA;
@@ -972,10 +1049,9 @@ __global__ void __launch_bounds__(128) span_mx_grouped_down(SpanMx b,int* flags,
 }
 __global__ void span_mx_combine_down(SpanMx b,const unsigned char* slots,float* partial0,
  int partial_stride){
- constexpr int n=int(colsplit::down_rows);
+ const int n=int(colsplit_n::down_rows(b.world));
  const int token=blockIdx.y,i=blockIdx.x*blockDim.x+threadIdx.x;
  if(token>=int(b.rows)||i>=n)return;
- float a=0.f,bsum=0.f;
  auto pick=[&](unsigned route)->__nv_bfloat16{
   for(unsigned e=0;e<b.n;++e)
    for(int j=0;j<b.m[e];++j)
@@ -984,9 +1060,11 @@ __global__ void span_mx_combine_down(SpanMx b,const unsigned char* slots,float* 
       [size_t(j)*n+i];
   return __float2bfloat16_rn(nanf(""));
  };
- for(unsigned r=0;r<b.split[token];++r) a=__fadd_rn(a,__bfloat162float(pick(r)));
- for(unsigned r=b.split[token];r<b.count;++r) bsum=__fadd_rn(bsum,__bfloat162float(pick(r)));
- partial0[size_t(token)*partial_stride+size_t(b.rank)*n+i]=__fadd_rn(a,bsum);
+ unsigned ends[4];
+ for(unsigned g=0;g<4;++g) ends[g]=b.group_end[token][g];
+ bool bad=false;
+ partial0[size_t(token)*partial_stride+size_t(b.rank)*n+i]=
+  colsplit_fold(ends,b.world,[&](unsigned r){return __bfloat162float(pick(r));},&bad);
 }
 BatchSpace batch_space_down(int tokens){
  BatchSpace s{};size_t at=0;
@@ -997,18 +1075,18 @@ BatchSpace batch_space_down(int tokens){
  s.down_a=reserve(size_t(t)*6*128*2304/2);
  s.down_s=reserve(size_t(t)*6*nvfp4_scale_bytes(128,2304));
  s.activation=reserve(size_t(t)*6*2304*2);
- s.down=reserve(size_t(t)*6*size_t(colsplit::down_rows)*2);
+ s.down=reserve(size_t(t)*6*size_t(colsplit_n::down_rows(2))*2);  // the widest rank rows (world 2)
  s.total=at;return s;
 }
 __global__ void span_permute(SpanUp b,unsigned char* base,BatchSpace s,
  const __nv_bfloat16* staging0,size_t staging_stride){
- constexpr int n=int(colsplit::up_rows),k=int(colsplit::intermediate);
+ constexpr int k=int(colsplit_n::intermediate);
  const int z=blockIdx.z,token=z/int(b.count),route=z%int(b.count);
  const int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(i>=k)return;
  const auto* stage=staging0+size_t(token)*staging_stride;
  reinterpret_cast<__nv_bfloat16*>(base+s.activation)[(size_t(token)*b.count+route)*k+i]=
-  stage[(size_t(i/n)*b.count+route)*n+i%n];
+  stage[colsplit_stage_at(b.tok[0].world,b.count,unsigned(route),i)];
 }
 __global__ void span_quantize_down(SpanUp b,unsigned char* base,BatchSpace s,
  typename Mainloop::LayoutSFA sf){
@@ -1017,7 +1095,7 @@ __global__ void span_quantize_down(SpanUp b,unsigned char* base,BatchSpace s,
  const int block=blockIdx.x*blockDim.x+threadIdx.x;
  if(block>=w.k/16)return;
  const auto* input=reinterpret_cast<const __nv_bfloat16*>(base+s.activation)+
-                   (size_t(token)*b.count+route)*int(colsplit::intermediate);
+                   (size_t(token)*b.count+route)*int(colsplit_n::intermediate);
  auto* a=base+s.down_a+size_t(z)*128*w.k/2;
  auto* sa=base+s.down_s+size_t(z)*128*w.k/16;
  quantize_group(input,block,w.k,w.input_scale,a,sa,reinterpret_cast<int*>(base)+z,sf,nullptr,1);
@@ -1032,35 +1110,35 @@ __global__ void __launch_bounds__(128) span_grouped_down(SpanUp b,unsigned char*
 }
 __global__ void span_combine(SpanUp b,const unsigned char* base,BatchSpace s,
  float* partial0,int partial_stride){
- constexpr int n=int(colsplit::down_rows);
+ const int n=int(colsplit_n::down_rows(b.tok[0].world));
  const int token=blockIdx.y,i=blockIdx.x*blockDim.x+threadIdx.x;
  if(token>=int(b.rows)||i>=n)return;
  const auto* down=reinterpret_cast<const __nv_bfloat16*>(base+s.down)+size_t(token)*b.count*n;
- float a=0.f,bsum=0.f;
- for(unsigned r=0;r<b.tok[token].split;++r) a=__fadd_rn(a,__bfloat162float(down[r*n+i]));
- for(unsigned r=b.tok[token].split;r<b.count;++r) bsum=__fadd_rn(bsum,__bfloat162float(down[r*n+i]));
- partial0[size_t(token)*partial_stride+size_t(b.tok[token].rank)*n+i]=__fadd_rn(a,bsum);
+ bool bad=false;
+ partial0[size_t(token)*partial_stride+size_t(b.tok[token].rank)*n+i]=colsplit_fold(
+  b.tok[token].group_end,b.tok[token].world,[&](unsigned r){return __bfloat162float(down[r*n+i]);},&bad);
 }
 }  // namespace
 cudaError_t nvfp4_colsplit_span_down_mx(const Nvfp4ColsplitBatchM1* batches,int tokens,float* partial0,
  int partial_stride,const int* expert_ids,int topk,void* workspace,size_t bytes,cudaStream_t stream,
  void* const* staging_rows){
  if(!batches||!partial0||!expert_ids||!workspace||!staging_rows||tokens<1||tokens>8||topk<1||topk>6||
-    partial_stride<int(colsplit::down_rows))
+    !colsplit_n::valid_world(batches[0].world)||partial_stride<int(colsplit_n::down_rows(batches[0].world)))
   return cudaErrorInvalidValue;
  SpanMx b{};
- b.rank=batches[0].rank;b.rows=unsigned(tokens);b.count=unsigned(topk);
+ b.rank=batches[0].rank;b.world=batches[0].world;b.rows=unsigned(tokens);b.count=unsigned(topk);
  int hit_count[384]{};
  int hit_experts[kMxExperts]{};
  int n_experts=0;
  unsigned char tok[384][kMxPad]{},route[384][kMxPad]{},ordinal[384][kMxPad]{};
  for(int t=0;t<tokens;++t){
-  if(batches[t].count!=unsigned(topk)||batches[t].rank!=b.rank||batches[t].split>unsigned(topk))
+  if(batches[t].count!=unsigned(topk)||batches[t].rank!=b.rank||batches[t].world!=b.world||
+     batches[t].shared_row!=0)
    return cudaErrorInvalidValue;
   if(const auto admitted=colsplit_admit(batches[t],workspace,bytes);admitted!=cudaSuccess)
    return admitted;
   if(staging_rows[t]==nullptr)return cudaErrorInvalidValue;
-  b.split[t]=static_cast<unsigned char>(batches[t].split);
+  for(unsigned g=0;g<4;++g) b.group_end[t][g]=static_cast<unsigned char>(batches[t].group_end[g]);
   for(int r=0;r<topk;++r){
    const int e=expert_ids[t*topk+r];
    if(e<0||e>=384)return cudaErrorInvalidValue;
@@ -1091,7 +1169,7 @@ cudaError_t nvfp4_colsplit_span_down_mx(const Nvfp4ColsplitBatchM1* batches,int 
   if(b.blocks[i]==nullptr)return cudaErrorInvalidValue;
  }
  if(nvfp4_scale_bytes(128,2304)!=kMxDownS)return cudaErrorNotSupported;
- const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride();
+ const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride(b.world);
  const auto mma_bytes=mx_down_workspace_bytes(b.n);
  auto* flags=reinterpret_cast<int*>(
   static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+staging_bytes);
@@ -1101,13 +1179,13 @@ cudaError_t nvfp4_colsplit_span_down_mx(const Nvfp4ColsplitBatchM1* batches,int 
  if(reinterpret_cast<uintptr_t>(flags)%256)return cudaErrorInvalidValue;
  auto* slots=reinterpret_cast<unsigned char*>(flags)+align256(size_t(b.n)*sizeof(int));
  auto* staging0=static_cast<__nv_bfloat16*>(staging_rows[0]);
- const size_t staging_stride=nvfp4_colsplit_m1_staging_stride()/sizeof(__nv_bfloat16);
+ const size_t staging_stride=nvfp4_colsplit_m1_staging_stride(b.world)/sizeof(__nv_bfloat16);
  for(int t=1;t<tokens;++t)
   if(static_cast<__nv_bfloat16*>(staging_rows[t])!=staging0+size_t(t)*staging_stride)
    return cudaErrorInvalidValue;
  auto result=cudaMemsetAsync(flags,0,align256(size_t(b.n)*sizeof(int)),stream);
  if(result!=cudaSuccess)return result;
- span_mx_permute_down<<<dim3(unsigned((colsplit::intermediate+255)/256),1,unsigned(b.n)),256,0,stream>>>(
+ span_mx_permute_down<<<dim3(unsigned((colsplit_n::intermediate+255)/256),1,unsigned(b.n)),256,0,stream>>>(
   b,staging0,staging_stride,slots);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
  const int max_m=*std::max_element(b.m,b.m+n_experts);
@@ -1118,39 +1196,43 @@ cudaError_t nvfp4_colsplit_span_down_mx(const Nvfp4ColsplitBatchM1* batches,int 
   return cudaFuncSetAttribute(span_mx_grouped_down,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
  }();
  if(mx_down_cfg!=cudaSuccess)return mx_down_cfg;
- span_mx_grouped_down<<<dim3(unsigned(colsplit::down_rows/32),1,unsigned(b.n)),128,kGroupedSmem,stream>>>(
+ const unsigned down=unsigned(colsplit_n::down_rows(b.world));
+ span_mx_grouped_down<<<dim3(down/32,1,unsigned(b.n)),128,kGroupedSmem,stream>>>(
   b,flags,slots);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- span_mx_combine_down<<<dim3(unsigned((colsplit::down_rows+255)/256),unsigned(tokens)),256,0,stream>>>(
+ span_mx_combine_down<<<dim3((down+255)/256,unsigned(tokens)),256,0,stream>>>(
   b,slots,partial0,partial_stride);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_colsplit_span_down(const Nvfp4ColsplitBatchM1* batches,int tokens,float* partial0,
  int partial_stride,void* workspace,size_t bytes,cudaStream_t stream,void* const* staging_rows){
- if(!batches||!partial0||!workspace||!staging_rows||tokens<1||tokens>8||partial_stride<int(colsplit::down_rows))
+ if(!batches||!partial0||!workspace||!staging_rows||tokens<1||tokens>8||
+    !colsplit_n::valid_world(batches[0].world)||partial_stride<int(colsplit_n::down_rows(batches[0].world)))
   return cudaErrorInvalidValue;
  SpanUp b{};b.rows=unsigned(tokens);b.count=batches[0].count;
  if(b.count<1||b.count>6)return cudaErrorInvalidValue;
  for(int t=0;t<tokens;++t){
-  if(batches[t].count!=b.count||batches[t].rank!=batches[0].rank||batches[t].split>b.count)
+  if(batches[t].count!=b.count||batches[t].rank!=batches[0].rank||batches[t].world!=batches[0].world||
+     batches[t].shared_row!=0)
    return cudaErrorInvalidValue;
   if(const auto admitted=colsplit_admit(batches[t],workspace,bytes);admitted!=cudaSuccess)return admitted;
   if(staging_rows[t]==nullptr)return cudaErrorInvalidValue;
   b.tok[t]=batches[t];
  }
- const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride();
+ const unsigned world=batches[0].world,down=unsigned(colsplit_n::down_rows(world));
+ const auto staging_bytes=size_t(tokens)*nvfp4_colsplit_m1_staging_stride(world);
  const auto s=batch_space_down(tokens);
  auto* mma=static_cast<unsigned char*>(workspace)+colsplit_staging_offset()+staging_bytes;
  if(size_t(mma-static_cast<unsigned char*>(workspace))+s.total+256>bytes)return cudaErrorInvalidValue;
  if(reinterpret_cast<uintptr_t>(mma)%256)return cudaErrorInvalidValue;
  auto* staging0=static_cast<__nv_bfloat16*>(staging_rows[0]);
- const size_t staging_stride=nvfp4_colsplit_m1_staging_stride()/sizeof(__nv_bfloat16);
+ const size_t staging_stride=nvfp4_colsplit_m1_staging_stride(world)/sizeof(__nv_bfloat16);
  for(int t=1;t<tokens;++t)
   if(static_cast<__nv_bfloat16*>(staging_rows[t])!=staging0+size_t(t)*staging_stride)
    return cudaErrorInvalidValue;
  auto result=cudaMemsetAsync(mma,0,size_t(tokens)*b.count*sizeof(int),stream);
  if(result!=cudaSuccess)return result;
- span_permute<<<dim3(unsigned((colsplit::intermediate+255)/256),1,unsigned(tokens)*b.count),256,0,stream>>>(
+ span_permute<<<dim3(unsigned((colsplit_n::intermediate+255)/256),1,unsigned(tokens)*b.count),256,0,stream>>>(
   b,mma,s,staging0,staging_stride);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
  span_quantize_down<<<dim3(2,1,unsigned(tokens)*b.count),128,0,stream>>>(b,mma,s,layout(128,2304));
@@ -1159,10 +1241,10 @@ cudaError_t nvfp4_colsplit_span_down(const Nvfp4ColsplitBatchM1* batches,int tok
   return cudaFuncSetAttribute(span_grouped_down,cudaFuncAttributeMaxDynamicSharedMemorySize,kGroupedSmem);
  }();
  if(span_down_cfg!=cudaSuccess)return span_down_cfg;
- span_grouped_down<<<dim3(unsigned(colsplit::down_rows/32),1,unsigned(tokens)*b.count),128,kGroupedSmem,stream>>>(
+ span_grouped_down<<<dim3(down/32,1,unsigned(tokens)*b.count),128,kGroupedSmem,stream>>>(
   b,mma,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- span_combine<<<dim3(unsigned((colsplit::down_rows+255)/256),unsigned(tokens)),256,0,stream>>>(
+ span_combine<<<dim3((down+255)/256,unsigned(tokens)),256,0,stream>>>(
   b,mma,s,partial0,partial_stride);
  return cudaGetLastError();
 }
@@ -1171,46 +1253,70 @@ cudaError_t nvfp4_colsplit_m1_down(Nvfp4ColsplitBatchM1 routes,float* partial,in
  if(!partial)return cudaErrorInvalidValue;
  if(const auto admitted=colsplit_admit(routes,workspace,bytes);admitted!=cudaSuccess)return admitted;
  const auto* stage=static_cast<const __nv_bfloat16*>(
-  staging?staging:nvfp4_colsplit_m1_staging(workspace,routes.count,0));
+  staging?staging:nvfp4_colsplit_m1_staging(workspace,routes.world,0));
  if(stage==nullptr)return cudaErrorInvalidValue;
  const auto s=batch_space();
  auto* base=static_cast<unsigned char*>(workspace);
- colsplit_permute<<<dim3(unsigned(colsplit::intermediate/256),1,routes.count),256,0,stream>>>(
+ colsplit_permute<<<dim3(unsigned(colsplit_n::intermediate/256),1,routes.count),256,0,stream>>>(
   routes,base,s,stage);
  auto result=cudaGetLastError();if(result!=cudaSuccess)return result;
- // Full 2304-element rows on both ranks: the W2 codes, scales and error flags
+ // Full 2304-element rows on every rank: the W2 codes, scales and error flags
  // are exactly today's.
  batch_quantize<false><<<dim3(2,1,routes.count),128,0,stream>>>(
   static_cast<const __nv_bfloat16*>(nullptr),routes,base,s,layout(128,2304));
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- const dim3 grid(unsigned(colsplit::down_rows/32),1,routes.count);
+ const unsigned down=unsigned(colsplit_n::down_rows(routes.world));
+ const dim3 grid(down/32,1,routes.count);
  if(grouped_mma_enabled()){
   if((result=colsplit_grouped_configured())!=cudaSuccess)return result;
   batch_grouped<false><<<grid,128,kGroupedSmem,stream>>>(routes,base,s);
  }else
   batch_mma<false><<<grid,128,0,stream>>>(routes,base,s);
  result=cudaGetLastError();if(result!=cudaSuccess)return result;
- colsplit_combine<<<unsigned(colsplit::down_rows/256),256,0,stream>>>(routes,base,s,partial,nonfinite);
+ colsplit_combine<<<down/256,256,0,stream>>>(routes,base,s,partial,nonfinite);
+ return cudaGetLastError();
+}
+cudaError_t nvfp4_colsplit_shared_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
+ Nvfp4ColsplitBatchM1 routes,void* staging,cudaStream_t stream){
+ if(!gate||!up||!staging||routes.world!=4||routes.shared_row!=1||routes.rank>=4||routes.count<1||routes.count>6)
+  return cudaErrorInvalidValue;
+ colsplit_shared_swiglu_kernel<<<unsigned((colsplit_n::shared_up_rows(4)+255)/256),256,0,stream>>>(
+  gate,up,routes,static_cast<__nv_bfloat16*>(staging));
+ return cudaGetLastError();
+}
+cudaError_t nvfp4_colsplit_shared_row(Nvfp4ColsplitBatchM1 routes,const void* staging,__nv_bfloat16* row,
+ cudaStream_t stream){
+ if(!staging||!row||routes.world!=4||routes.shared_row!=1||routes.count<1||routes.count>6)
+  return cudaErrorInvalidValue;
+ colsplit_shared_row_kernel<<<unsigned(colsplit_n::intermediate/256),256,0,stream>>>(
+  routes,static_cast<const __nv_bfloat16*>(staging),row);
+ return cudaGetLastError();
+}
+cudaError_t nvfp4_colsplit_unpack_output(const float* pack,unsigned world,float* partial,
+ __nv_bfloat16* shared,cudaStream_t stream){
+ if(!pack||!partial||!colsplit_n::valid_world(world))return cudaErrorInvalidValue;
+ colsplit_unpack_kernel<<<unsigned(colsplit_n::hidden/256),256,0,stream>>>(pack,world,partial,shared);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
                          __nv_bfloat16* output,int count,cudaStream_t stream){
  if(!gate||!up||!output||count<1)return cudaErrorInvalidValue;
- swiglu_kernel<false><<<(count+255)/256,256,0,stream>>>(gate,up,nullptr,output,count,0);
+ swiglu_kernel<false><<<(count+255)/256,256,0,stream>>>(gate,up,nullptr,output,count,0,0);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_weighted_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
  const float* weight,__nv_bfloat16* output,int count,cudaStream_t stream){
  if(!gate||!up||!weight||!output||count<1)return cudaErrorInvalidValue;
- swiglu_kernel<false><<<(count+255)/256,256,0,stream>>>(gate,up,weight,output,count,0);
+ swiglu_kernel<false><<<(count+255)/256,256,0,stream>>>(gate,up,weight,output,count,0,0);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_row_weighted_swiglu(const __nv_bfloat16* gate,const __nv_bfloat16* up,
- const float* route_weights,__nv_bfloat16* output,int rows,int columns,cudaStream_t stream){
- if(!gate||!up||!route_weights||!output||rows<1||rows>512||columns<1||columns>5120)
+ const float* route_weights,__nv_bfloat16* output,int rows,int columns,cudaStream_t stream,int output_stride){
+ if(output_stride==0)output_stride=columns;
+ if(!gate||!up||!route_weights||!output||rows<1||rows>512||columns<1||columns>5120||output_stride<columns)
    return cudaErrorInvalidValue;
  const int count=rows*columns;
- swiglu_kernel<true><<<(count+255)/256,256,0,stream>>>(gate,up,route_weights,output,count,columns);
+ swiglu_kernel<true><<<(count+255)/256,256,0,stream>>>(gate,up,route_weights,output,count,columns,output_stride);
  return cudaGetLastError();
 }
 cudaError_t nvfp4_accumulate(const __nv_bfloat16* input,float* output,

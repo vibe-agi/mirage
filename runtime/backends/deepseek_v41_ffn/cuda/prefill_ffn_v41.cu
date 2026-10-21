@@ -36,14 +36,15 @@
 // cp.async activation ring and cooperatively stream / convert the weight
 // columns (FP4 -> E4M3) into double-buffered shared memory.
 //
-// Column split (mirage_v41_prefill_ffn_create_colsplit, colsplit2 packages):
-// every rank applies all 384 Experts to its column half. A wave's up
-// projections + SwiGLU write this rank's 1152 SwiGLU columns of every pair
-// rank-major, one TP2 all-gather completes the rows, the down projection
-// writes this rank's 2560 output columns into a ring of half rows, and the
-// combine keeps the two EP2 owners' sums apart (y_A: Experts < 192, y_B: the
-// rest, each in ascending id) until partial() adds them: fl(y0 + y1), the EP2
-// all-reduce's result. Waves are deterministic (prefill_colsplit_waves_v41.hpp)
+// Column split (mirage_v41_prefill_ffn_create_colsplit; colsplit2 packages at
+// world 2, colsplit4 at world 4, nvfp4_colsplit.hpp colsplit_n): every rank
+// applies all 384 Experts to its rows. A wave's up projections + SwiGLU write
+// this rank's SwiGLU columns of every pair rank-major, one all-gather
+// completes the rows, the down projection writes this rank's 5120 / world
+// output columns into a ring of part rows, and the combine keeps the EP-world
+// owners' group sums apart (G_g: Experts in [g 384 / world, +384 / world),
+// each in ascending id; world 2: y_A and y_B) until partial() folds them:
+// fl(..fl(G_0 + G_1) .. + G_{world-1}), the official reduction's result. Waves are deterministic (prefill_colsplit_waves_v41.hpp)
 // because each one carries a collective. Small spans (rows <= kSpanRows) use
 // the decode colsplit M1 schedule (nvfp4_colsplit_m1_up/down per token) so
 // verify does not pay large-M grouped_mma over sparse pair waves.
@@ -1341,48 +1342,73 @@ __global__ void __launch_bounds__(320) zero_rows_kernel(const int32_t* __restric
 }
 
 // ---- column split ----------------------------------------------------------
-// The a pairs of a row below split_pair (its Experts < 192) feed y_A, the rest
-// y_B: row_pair lists the row's pairs in ascending Expert id, and pairs are
-// numbered by (Expert, row).
-__device__ __forceinline__ int split_routes(const int32_t* __restrict__ row_pair, int row, int count,
-                                            int split_pair) {
-  int a = 0;
-  for (int j = 0; j < count; ++j) a += row_pair[row * kTopK + j] < split_pair ? 1 : 0;
-  return a;
+// The routed groups of a column split: group g holds the pairs of Experts in
+// [g 384 / world, (g + 1) 384 / world); pairs are numbered by (Expert, row),
+// so group g's pairs are [first[g], first[g + 1]) (first[0] = 0, first[world]
+// = the layer's pairs). Group g's sums of this rank's columns live in y slot
+// (rank + g) % world ([world][rows][part]); slot rank (group 0) ends as the
+// folded result, the other slots receive the peers' parts at the gather.
+struct ColsplitGroups {
+  int first[5];
+  int world, rank, rows, part;  // part: output columns per rank (5120 / world)
+};
+
+__device__ __forceinline__ float* group_slot(float* y, const ColsplitGroups& g, int group) {
+  return y + static_cast<std::size_t>((g.rank + group) % g.world) * g.rows * g.part;
 }
 
-// Rank-major gathered SwiGLU halves -> full rows: row[pair] = half0[pair] ++
-// half1[pair] (2 x 1152 BF16 = 2 x 144 uint4), BF16 bits copied unchanged.
-__global__ void __launch_bounds__(288) colsplit_rows_kernel(const uint4* __restrict__ halves, int pairs,
+// starts[g]: the row's first pair index (in its ascending list) of group g;
+// starts[world] = count.
+__device__ __forceinline__ void row_group_starts(const int32_t* __restrict__ row_pair, int row, int count,
+                                                 const ColsplitGroups& g, int* starts) {
+  for (int k = 0; k < g.world; ++k) {
+    int below = 0;
+    for (int j = 0; j < count; ++j) below += row_pair[row * kTopK + j] < g.first[k] ? 1 : 0;
+    starts[k] = below;
+  }
+  starts[g.world] = count;
+}
+
+// Rank-major gathered SwiGLU parts -> full rows: row[pair][i] is rank
+// up_rank_of(i)'s column i - up_begin of that pair (stride up_stride per part
+// row; 8-column words never straddle a rank's 128-row tiles), BF16 bits
+// copied unchanged.
+__global__ void __launch_bounds__(288) colsplit_rows_kernel(const uint4* __restrict__ parts, int pairs, int world,
                                                             uint4* __restrict__ rows) {
+  namespace n = mirage::backends::deepseek_v41_ffn::colsplit_n;
   const int pair = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
-  const int half = t / 144, word = t % 144;
-  rows[static_cast<std::size_t>(pair) * 288 + t] =
-      halves[(static_cast<std::size_t>(half) * pairs + pair) * 144 + word];
+  const std::size_t i = static_cast<std::size_t>(t) * 8;
+  const auto r = n::up_rank_of(static_cast<std::uint32_t>(world), i);
+  const std::size_t at = (static_cast<std::size_t>(r) * pairs + pair) * n::up_stride(static_cast<std::uint32_t>(world)) +
+                         (i - n::up_begin(static_cast<std::uint32_t>(world), r));
+  rows[static_cast<std::size_t>(pair) * 288 + t] = parts[at / 8];
 }
 
-// The EP2 combine with the two owners' sums kept apart: per row (its first
-// pair in [pair0, pair_end) leads), over this rank's 2560 columns, y_A = (+0 at
-// the row's first Expert < 192, else y_A) + its pair outputs below split_pair,
-// y_B likewise from its first Expert >= 192, each in ascending Expert id: the
-// decode owner subsets' own orders, whatever the waves' slicing.
+// The EP combine with the owners' group sums kept apart: per row (its first
+// pair in [pair0, pair_end) leads), over this rank's part columns, G_g = (+0
+// at the row's first pair of group g, else G_g) + its pair outputs in group g,
+// each in ascending Expert id: the decode owner subsets' own orders, whatever
+// the waves' slicing.
 __global__ void __launch_bounds__(320) colsplit_combine_kernel(const int32_t* __restrict__ pair_row,
                                                                const int32_t* __restrict__ pair_rank,
                                                                const int32_t* __restrict__ row_pair,
                                                                const int32_t* __restrict__ row_count,
                                                                const uint16_t* __restrict__ pair_out, int ring,
-                                                               int pair0, int pair_end, int split_pair,
-                                                               float* __restrict__ y_a, float* __restrict__ y_b) {
+                                                               int pair0, int pair_end, ColsplitGroups groups,
+                                                               float* __restrict__ y) {
   const int p = pair0 + static_cast<int>(blockIdx.x);
   const int row = pair_row[p], rank = pair_rank[p];
   if (rank > 0 && row_pair[row * kTopK + rank - 1] >= pair0) return;
-  const int count = row_count[row];
-  const int a = split_routes(row_pair, row, count, split_pair);
   const int column = 8 * static_cast<int>(threadIdx.x);
-  bool b = rank >= a;
-  float* target = (b ? y_b : y_a) + static_cast<std::size_t>(row) * kHalf + column;
+  if (column >= groups.part) return;
+  const int count = row_count[row];
+  int starts[5];
+  row_group_starts(row_pair, row, count, groups, starts);
+  int group = 0;
+  while (rank >= starts[group + 1]) ++group;
+  float* target = group_slot(y, groups, group) + static_cast<std::size_t>(row) * groups.part + column;
   float acc[8];
-  if (rank == (b ? a : 0)) {
+  if (rank == starts[group]) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = 0.0F;
   } else {
@@ -1398,16 +1424,17 @@ __global__ void __launch_bounds__(320) colsplit_combine_kernel(const int32_t* __
   for (int j = rank; j < count; ++j) {
     const int pair = row_pair[row * kTopK + j];
     if (pair >= pair_end) break;
-    if (!b && j == a) {  // the row's first Expert >= 192: y_A is complete, y_B starts at +0
+    while (j >= starts[group + 1]) {  // group complete: the next one starts at +0
 #pragma unroll
       for (int i = 0; i < 8; i += 4)
         *reinterpret_cast<float4*>(target + i) = make_float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
-      b = true;
-      target = y_b + static_cast<std::size_t>(row) * kHalf + column;
+      ++group;
+      target = group_slot(y, groups, group) + static_cast<std::size_t>(row) * groups.part + column;
 #pragma unroll
       for (int i = 0; i < 8; ++i) acc[i] = 0.0F;
     }
-    const uint4 v = *reinterpret_cast<const uint4*>(pair_out + static_cast<std::size_t>(pair % ring) * kHalf + column);
+    const uint4 v =
+        *reinterpret_cast<const uint4*>(pair_out + static_cast<std::size_t>(pair % ring) * groups.part + column);
     const unsigned words[4]{v.x, v.y, v.z, v.w};
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
@@ -1420,57 +1447,56 @@ __global__ void __launch_bounds__(320) colsplit_combine_kernel(const int32_t* __
     *reinterpret_cast<float4*>(target + i) = make_float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
 }
 
-// A row with no Expert < 192 (>= 192) never writes y_A (y_B): the decode
-// owner's memset (+0) of that subset.
+// A row without a pair in group g never writes G_g: the decode owner's
+// memset (+0) of that subset.
 __global__ void __launch_bounds__(320) colsplit_zero_kernel(const int32_t* __restrict__ row_pair,
-                                                            const int32_t* __restrict__ row_count, int split_pair,
-                                                            float* __restrict__ y_a, float* __restrict__ y_b) {
+                                                            const int32_t* __restrict__ row_count,
+                                                            ColsplitGroups groups, float* __restrict__ y) {
   const int row = static_cast<int>(blockIdx.x);
+  const int column = 8 * static_cast<int>(threadIdx.x);
+  if (column >= groups.part) return;
   const int count = row_count[row];
-  const int a = split_routes(row_pair, row, count, split_pair);
-  const std::size_t at = static_cast<std::size_t>(row) * kHalf + 8 * threadIdx.x;
+  int starts[5];
+  row_group_starts(row_pair, row, count, groups, starts);
   const float4 zero = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
-  if (a == 0) {
-    *reinterpret_cast<float4*>(y_a + at) = zero;
-    *reinterpret_cast<float4*>(y_a + at + 4) = zero;
-  }
-  if (a == count) {
-    *reinterpret_cast<float4*>(y_b + at) = zero;
-    *reinterpret_cast<float4*>(y_b + at + 4) = zero;
+  for (int g = 0; g < groups.world; ++g) {
+    if (starts[g] != starts[g + 1]) continue;
+    float* at = group_slot(y, groups, g) + static_cast<std::size_t>(row) * groups.part + column;
+    *reinterpret_cast<float4*>(at) = zero;
+    *reinterpret_cast<float4*>(at + 4) = zero;
   }
 }
 
-// y_A = fl(y_A + y_B) over this rank's half: the EP2 FP32 all-reduce of the two
-// owners' partials (one round-to-nearest add, commutative).
-__global__ void __launch_bounds__(256) colsplit_sum_kernel(float* __restrict__ y_a, const float* __restrict__ y_b,
-                                                           long long count4) {
+// Slot rank = fl(..fl(G_0 + G_1) .. + G_{world-1}) over this rank's part: the
+// official reduction of the owners' partials (world 2: the EP2 FP32
+// all-reduce y_A + y_B, one round-to-nearest add).
+__global__ void __launch_bounds__(256) colsplit_fold_kernel(float* __restrict__ y, ColsplitGroups groups,
+                                                            long long count) {
   const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= count4) return;
-  float4 a = reinterpret_cast<const float4*>(y_a)[i];
-  const float4 b = reinterpret_cast<const float4*>(y_b)[i];
-  a.x = __fadd_rn(a.x, b.x);
-  a.y = __fadd_rn(a.y, b.y);
-  a.z = __fadd_rn(a.z, b.z);
-  a.w = __fadd_rn(a.w, b.w);
-  reinterpret_cast<float4*>(y_a)[i] = a;
+  if (i >= count) return;
+  float* own = group_slot(y, groups, 0);
+  float sum = own[i];
+  for (int g = 1; g < groups.world; ++g) sum = __fadd_rn(sum, group_slot(y, groups, g)[i]);
+  own[i] = sum;
 }
 
 // branch = bf16(y + shared) (deepseek_v41_combine / ffn_finish); with hc the
 // ffn_finish hc_post of all four copies of the thread's columns (in place ok).
-// half_rows 0: y is [rows][5120]; else the column split's gathered rank-major
-// halves [2][half_rows][2560].
+// part_rows 0: y is [rows][5120]; else the column split's gathered rank-major
+// parts [world][part_rows][part] (part = 5120 / world columns).
 __global__ void __launch_bounds__(256) finish_kernel(const float* __restrict__ y,
                                                      const uint16_t* __restrict__ shared,
                                                      const int32_t* __restrict__ row_ids,
-                                                     MirageV41PrefillHc hc, uint16_t* branch_out, int half_rows) {
+                                                     MirageV41PrefillHc hc, uint16_t* branch_out, int part_rows,
+                                                     int part) {
   const int compact = static_cast<int>(blockIdx.y);
   const int column = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) * 2;
   if (column >= kHidden) return;
   const std::size_t row = static_cast<std::size_t>(row_ids[compact]);
   const float* routed_at =
-      half_rows == 0 ? y + static_cast<std::size_t>(compact) * kHidden + column
-                     : y + static_cast<std::size_t>(column / kHalf) * half_rows * kHalf +
-                           static_cast<std::size_t>(compact) * kHalf + column % kHalf;
+      part_rows == 0 ? y + static_cast<std::size_t>(compact) * kHidden + column
+                     : y + static_cast<std::size_t>(column / part) * part_rows * part +
+                           static_cast<std::size_t>(compact) * part + column % part;
   const float2 routed = *reinterpret_cast<const float2*>(routed_at);
   const unsigned shared_pair =
       *reinterpret_cast<const unsigned*>(shared + static_cast<std::size_t>(compact) * kHidden + column);
@@ -1512,6 +1538,9 @@ __global__ void __launch_bounds__(256) finish_kernel(const float* __restrict__ y
 
 // ------------------------------------------------------------------ host side
 constexpr std::size_t align256(std::size_t value) { return (value + 255) & ~std::size_t{255}; }
+constexpr std::size_t colsplit_n_up_stride(int world) {
+  return mirage::backends::deepseek_v41_ffn::colsplit_n::up_stride(static_cast<std::uint32_t>(world));
+}
 
 struct Layout {
   std::size_t row_ids, route_ids, route_weights, x_fp8, x_scale, counts, offsets, status, row_count,
@@ -1523,7 +1552,7 @@ struct Layout {
 // Per super-chunk row: routes, E4M3 x + FP32 scales, pair bookkeeping (6
 // pairs), shared Expert output (BF16) and y (FP32); per ring pair: h (E4M3 +
 // FP32 scales, launch-local) and the BF16 down output (slot pair % ring). Nothing survives a layer.
-Layout layout(V41ExpertBackend backend, int max_rows, int max_wave_pairs) {
+Layout layout(V41ExpertBackend backend, int max_rows, int max_wave_pairs, int world = 2) {
   const std::size_t rows = static_cast<std::size_t>(max_rows);
   const std::size_t pairs = rows * kTopK;
   const std::size_t wave = static_cast<std::size_t>(max_wave_pairs);
@@ -1562,7 +1591,10 @@ Layout layout(V41ExpertBackend backend, int max_rows, int max_wave_pairs) {
     l.x_bf16 = take(rows * kHidden * 2);
     l.nv_gate = take(wave * kInter * 2);
     l.nv_up = take(wave * kInter * 2);
-    l.nv_hidden = take(wave * kInter * 2);
+    // The rank-major SwiGLU parts of a wave: world x up_stride BF16 per pair
+    // (world 2: 2 x 1152 = 2304; world 4: 4 x 640 = 2560).
+    l.nv_hidden = take(wave * std::max<std::size_t>(kInter, static_cast<std::size_t>(world) *
+                                                             colsplit_n_up_stride(world)) * 2);
     l.nv_scratch = take(std::max(nvfp4_projection_workspace_bytes(512, kInter, kHidden),
                                  nvfp4_projection_workspace_bytes(512, kHidden, kInter)));
 #else
@@ -1687,17 +1719,18 @@ struct MirageV41PrefillFfn {
   int combined{};                               // pairs [0, combined) are in y
   int frontier{};                               // the owned Expert holding pair `combined`
   int waves{};
-  // Column split (mirage_v41_prefill_ffn_create_colsplit): this rank's column
-  // half, the TP2 all-gather between each wave's up and down projections, the
-  // layer's deterministic waves (they replace the EP2 queue above) and the
-  // first pair of an Expert >= 192 (pairs below it feed y_A, the rest y_B).
+  // Column split (mirage_v41_prefill_ffn_create_colsplit): this rank's rows of
+  // a world-way split, the all-gather between each wave's up and down
+  // projections, the layer's deterministic waves (they replace the EP2 queue
+  // above) and the routed groups' first pairs (group g feeds G_g).
   bool colsplit{};
   int split_rank{};
+  int split_world{2};  // 2 (colsplit2) or 4 (colsplit4)
   void* split_opaque{};
   int (*split_gather)(void*, void*, size_t, cudaStream_t){};
   int (*split_side_gather)(void*, void* const*, const size_t*, size_t, cudaStream_t){};
   v41_prefill::ColsplitWaves split_waves{};
-  int split_pair{};
+  int group_first[5]{};  // first pair of routed group g (Experts from g 384 / world); [world] = all pairs
   bool span_m1_y{};  // M1 wrote fl(A+B) into y_A; skip zero/sum in partial()
   // Per-token fences for span M1 AG pipeline (opt-in MIRAGE_V41_PREFILL_SPAN_AG_PIPELINE=1).
   cudaEvent_t span_up_done[v41_prefill::kSpanRows]{};
@@ -2054,28 +2087,53 @@ void reset_layer(MirageV41PrefillFfn* f) {
   f->frontier = 0;
   f->waves = 0;
   f->split_waves.reset(f->offsets, 0, 1);
-  f->split_pair = 0;
+  std::fill(std::begin(f->group_first), std::end(f->group_first), 0);
   f->span_m1_y = false;
 }
 
 // ---- column split (host) -----------------------------------------------------
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
-namespace cs = mirage::backends::deepseek_v41_ffn::colsplit;
-constexpr int kUpHalf = static_cast<int>(cs::up_rows);  // 1152 SwiGLU columns per rank
-static_assert(static_cast<int>(cs::down_rows) == kHalf && kUpHalf * 2 == kInter);
+namespace cn = mirage::backends::deepseek_v41_ffn::colsplit_n;
+static_assert(cn::up_stride(2) * 2 == kInter && cn::down_rows(2) == kHalf);
 
-// One colsplit2 projection half at `base` (a block's projection offset or a
-// staged copy of that span): N halved, the full layout's K.
-Nvfp4ProjectionView colsplit_view(const std::uint8_t* base, int projection) {
-  return {base, base + cs::scale_offset, reinterpret_cast<const float*>(base + cs::weight_scale_2_offset),
-          reinterpret_cast<const float*>(base + cs::input_scale_offset), projection == 1 ? kHalf : kUpHalf,
-          projection == 1 ? kInter : kHidden};
+std::uint32_t world_of(const MirageV41PrefillFfn* f) { return static_cast<std::uint32_t>(f->split_world); }
+std::uint32_t rank_of(const MirageV41PrefillFfn* f) { return static_cast<std::uint32_t>(f->split_rank); }
+// This rank's W1/W3 rows (SwiGLU columns) and W2 rows (output columns).
+int up_width(const MirageV41PrefillFfn* f) { return static_cast<int>(cn::up_rows(world_of(f), rank_of(f))); }
+int up_stride_of(const MirageV41PrefillFfn* f) { return static_cast<int>(cn::up_stride(world_of(f))); }
+int part_of(const MirageV41PrefillFfn* f) { return static_cast<int>(cn::down_rows(world_of(f))); }
+
+// This rank's projection `projection` whose span starts at `base` (a block's
+// projection offset, or a staged copy of that span): N = the rank's rows, the
+// full layout's K (colsplit_n views, offsets relative to the span).
+Nvfp4ProjectionView colsplit_view(const MirageV41PrefillFfn* f, const std::uint8_t* base, int projection) {
+  const auto w = world_of(f), r = rank_of(f);
+  const auto p = static_cast<std::size_t>(projection);
+  const std::size_t span = cn::projection_offset(p, w, r);
+  return {base, base + (cn::scale_offset(p, w, r) - span),
+          reinterpret_cast<const float*>(base + (cn::weight_scale_2_offset(p, w, r) - span)),
+          reinterpret_cast<const float*>(base + (cn::input_scale_offset(p, w, r) - span)),
+          static_cast<int>(cn::projection_rows(p, w, r)), static_cast<int>(cn::projection_k(p))};
+}
+// A block's projection span.
+const std::uint8_t* colsplit_span(const MirageV41PrefillFfn* f, const std::uint8_t* block, int projection) {
+  return block + cn::projection_offset(static_cast<std::size_t>(projection), world_of(f), rank_of(f));
 }
 
-// y_A (this rank's half slot) and y_B (the peer's slot, until the gather).
-float* colsplit_y(MirageV41PrefillFfn* f, bool second) {
-  const int slot = second ? 1 - f->split_rank : f->split_rank;
-  return f->ptr<float>(f->at.y) + static_cast<std::size_t>(slot) * f->rows * kHalf;
+ColsplitGroups colsplit_groups(const MirageV41PrefillFfn* f) {
+  ColsplitGroups g{};
+  for (int k = 0; k <= f->split_world; ++k) g.first[k] = f->group_first[k];
+  g.world = f->split_world;
+  g.rank = f->split_rank;
+  g.rows = f->rows;
+  g.part = part_of(f);
+  return g;
+}
+
+// Group g's sums (slot (rank + g) % world); group 0's slot ends as the fold.
+float* colsplit_y(MirageV41PrefillFfn* f, int group) {
+  const int slot = (f->split_rank + group) % f->split_world;
+  return f->ptr<float>(f->at.y) + static_cast<std::size_t>(slot) * f->rows * part_of(f);
 }
 
 // Adds pairs [combined, last) (all launched) to y_A / y_B: on the side stream
@@ -2091,7 +2149,7 @@ cudaError_t colsplit_combine(MirageV41PrefillFfn* f, int last, cudaStream_t stre
   colsplit_combine_kernel<<<static_cast<unsigned>(last - first), 320, 0, combine_stream>>>(
       f->ptr<int32_t>(f->at.pair_row), f->ptr<int32_t>(f->at.pair_rank), f->ptr<int32_t>(f->at.row_pair),
       f->ptr<int32_t>(f->at.row_count), f->ptr<uint16_t>(f->at.pair_out), f->max_wave_pairs, first, last,
-      f->split_pair, colsplit_y(f, false), colsplit_y(f, true));
+      colsplit_groups(f), f->ptr<float>(f->at.y));
   if ((status = cudaGetLastError()) == cudaSuccess) status = cudaEventRecord(f->combine_done, combine_stream);
   f->combined = last;
   return status;
@@ -2099,27 +2157,29 @@ cudaError_t colsplit_combine(MirageV41PrefillFfn* f, int last, cudaStream_t stre
 
 // One deterministic wave [p0, p1) (prefill_colsplit_waves_v41.hpp), in the EP2
 // wave's piece and 512-row chunking (one Expert per projection call, never
-// across the ring's end). Phase 1, per chunk: W1 / W3 column halves of the
-// gathered BF16 rows (n = 1152, gate | up halves in nv_gate) and the row-
-// weighted SwiGLU of this rank's 1152 columns into the rank-major halves
-// [2][pairs][1152] (nv_hidden). One in-place all-gather of those halves, the
-// full rows [pairs][2304] (nv_up), then phase 2: W2 output half (n = 2560) of
-// the full rows into the ring of half rows (slot = pair % max_wave_pairs);
-// MIRAGE_V41_NVFP4_STAGE_W2 copies the half span to nv_gate (dead in phase 2)
-// for the aligned large-M path. A skipped Expert (block null) writes +0 halves
-// in both phases. Ends with the combine of the wave's pairs.
+// across the ring's end). Phase 1, per chunk: this rank's W1 / W3 rows of the
+// gathered BF16 rows (n = up_width: 1152 at world 2, 640 / 512 at world 4;
+// gate | up in nv_gate) and the row-weighted SwiGLU of those columns into the
+// rank-major parts [world][pairs][up_stride] (nv_hidden). One in-place
+// all-gather of those parts, the full rows [pairs][2304] (nv_up), then phase
+// 2: this rank's W2 rows (n = 5120 / world) of the full rows into the ring of
+// part rows (slot = pair % max_wave_pairs); MIRAGE_V41_NVFP4_STAGE_W2 copies
+// the W2 span to nv_gate (dead in phase 2) for the aligned large-M path. A
+// skipped Expert (block null) writes +0 parts in both phases. Ends with the
+// combine of the wave's pairs.
 cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t stream) {
   const auto& waves = f->split_waves;
   const int p0 = waves.begin(wave), p1 = waves.end(wave), pairs = p1 - p0;
   const int ring = f->max_wave_pairs;
   const auto* x = f->ptr<const __nv_bfloat16>(f->at.x_bf16);
+  const int width = up_width(f), stride = up_stride_of(f), part = part_of(f);
   auto* gate = f->ptr<__nv_bfloat16>(f->at.nv_gate);
-  auto* up = gate + static_cast<std::size_t>(ring) * kUpHalf;
+  auto* up = gate + static_cast<std::size_t>(ring) * width;
   auto* halves = f->ptr<__nv_bfloat16>(f->at.nv_hidden);
-  auto* mine = halves + static_cast<std::size_t>(f->split_rank) * pairs * kUpHalf;
+  auto* mine = halves + static_cast<std::size_t>(f->split_rank) * pairs * stride;
   auto* full = f->ptr<__nv_bfloat16>(f->at.nv_up);
   auto* scratch = f->workspace + f->at.nv_scratch;
-  const auto up_bytes = nvfp4_projection_workspace_bytes(512, kUpHalf, kHidden);
+  const auto up_bytes = nvfp4_projection_workspace_bytes(512, width, kHidden);
   // layout() reserves this final region for the larger full-EP2 projection.
   // Keep the allocation fixed; the paired experiment must fit its actual bound.
   const auto reserved_scratch_bytes = f->at.total - f->at.nv_scratch;
@@ -2127,7 +2187,7 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
     const char* value = std::getenv("MIRAGE_V41_NVFP4_PAIRED_GATHERED_QUANT");
     return value != nullptr && std::strcmp(value, "1") == 0;
   }();
-  const auto down_bytes = nvfp4_projection_workspace_bytes(512, kHalf, kInter);
+  const auto down_bytes = nvfp4_projection_workspace_bytes(512, part, kInter);
   const int first_expert = waves.first_expert(wave), last_expert = waves.last_expert(wave);
   const auto piece = [&](int e, int& begin, int& end) {
     begin = std::max(p0, f->offsets[e]);
@@ -2143,16 +2203,16 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
       const int local = pair - p0;
       cudaError_t status;
       if (block == nullptr) {
-        status = cudaMemsetAsync(mine + static_cast<std::size_t>(local) * kUpHalf, 0,
-                                 static_cast<std::size_t>(rows) * kUpHalf * sizeof(__nv_bfloat16), stream);
+        status = cudaMemsetAsync(mine + static_cast<std::size_t>(local) * stride, 0,
+                                 static_cast<std::size_t>(rows) * stride * sizeof(__nv_bfloat16), stream);
       } else {
         const auto* row = f->ptr<int32_t>(f->at.pair_row) + pair;
-        auto* gate_row = gate + static_cast<std::size_t>(local) * kUpHalf;
-        auto* up_row = up + static_cast<std::size_t>(local) * kUpHalf;
-        const auto w1 = colsplit_view(block + cs::w1_offset, 0);
-        const auto w3 = colsplit_view(block + cs::w3_offset, 2);
+        auto* gate_row = gate + static_cast<std::size_t>(local) * width;
+        auto* up_row = up + static_cast<std::size_t>(local) * width;
+        const auto w1 = colsplit_view(f, colsplit_span(f, block, 0), 0);
+        const auto w3 = colsplit_view(f, colsplit_span(f, block, 2), 2);
         const auto paired_bytes = paired_quantization
-            ? mirage::backends::deepseek_v41_ffn::nvfp4_projection_gathered_pair_workspace_bytes(rows, kUpHalf, kHidden)
+            ? mirage::backends::deepseek_v41_ffn::nvfp4_projection_gathered_pair_workspace_bytes(rows, width, kHidden)
             : 0;
         status = cudaErrorNotSupported;
         if (paired_bytes != 0 && paired_bytes <= reserved_scratch_bytes)
@@ -2168,18 +2228,19 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
         if (status == cudaSuccess)
           status = mirage::backends::deepseek_v41_ffn::nvfp4_row_weighted_swiglu(
               gate_row, up_row, f->ptr<float>(f->at.pair_weight) + pair,
-              mine + static_cast<std::size_t>(local) * kUpHalf, rows, kUpHalf, stream);
+              mine + static_cast<std::size_t>(local) * stride, rows, width, stream, stride);
       }
       if (status != cudaSuccess) return status;
       pair += rows;
     }
   }
-  // Both ranks' SwiGLU halves of every pair: FP32 words, this rank's part at
-  // halves + rank * pairs * 1152 BF16 (mine).
-  if (f->split_gather(f->split_opaque, halves, static_cast<size_t>(pairs) * kUpHalf / 2, stream) == 0)
+  // Every rank's SwiGLU parts of every pair: FP32 words, this rank's part at
+  // halves + rank * pairs * up_stride BF16 (mine).
+  if (f->split_gather(f->split_opaque, halves, static_cast<size_t>(pairs) * stride / 2, stream) == 0)
     return cudaErrorLaunchFailure;
   colsplit_rows_kernel<<<static_cast<unsigned>(pairs), 288, 0, stream>>>(reinterpret_cast<const uint4*>(halves),
-                                                                         pairs, reinterpret_cast<uint4*>(full));
+                                                                         pairs, f->split_world,
+                                                                         reinterpret_cast<uint4*>(full));
   if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
   // The previous wave's side-stream combine still reads its ring slots.
   if (!f->one_stream)
@@ -2192,21 +2253,22 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
     for (int pair = begin; pair < end;) {
       const int rows = std::min({512, end - pair, ring - pair % ring});
       const int local = pair - p0;
-      auto* out = ring_out + static_cast<std::size_t>(pair % ring) * kHalf;
+      auto* out = ring_out + static_cast<std::size_t>(pair % ring) * part;
       cudaError_t status;
       if (block == nullptr) {
-        status = cudaMemsetAsync(out, 0, static_cast<std::size_t>(rows) * kHalf * sizeof(__nv_bfloat16), stream);
+        status = cudaMemsetAsync(out, 0, static_cast<std::size_t>(rows) * part * sizeof(__nv_bfloat16), stream);
       } else {
-        auto down_view = colsplit_view(block + cs::w2_offset, 1);
+        auto down_view = colsplit_view(f, colsplit_span(f, block, 1), 1);
         const bool packed_w2 = reinterpret_cast<std::uintptr_t>(down_view.weight) % 16 != 0 ||
                                reinterpret_cast<std::uintptr_t>(down_view.block_scale) % 16 != 0;
+        const std::size_t w2_span = cn::projection_span(1, world_of(f), rank_of(f));
         status = cudaSuccess;
-        if (f->nv_stage_w2 && rows > 16 && packed_w2 && f->at.nv_up - f->at.nv_gate >= cs::projection_span) {
-          // nv_gate's gate/up halves are dead once the gather ran; the full
+        if (f->nv_stage_w2 && rows > 16 && packed_w2 && f->at.nv_up - f->at.nv_gate >= w2_span) {
+          // nv_gate's gate/up parts are dead once the gather ran; the full
           // rows (nv_up) stay untouched.
           auto* staged = f->workspace + f->at.nv_gate;
-          status = cudaMemcpyAsync(staged, block + cs::w2_offset, cs::projection_span, cudaMemcpyDefault, stream);
-          down_view = colsplit_view(staged, 1);
+          status = cudaMemcpyAsync(staged, colsplit_span(f, block, 1), w2_span, cudaMemcpyDefault, stream);
+          down_view = colsplit_view(f, staged, 1);
           ++f->nv_staged_w2_calls;
         }
         if (status == cudaSuccess)
@@ -2222,15 +2284,15 @@ cudaError_t launch_colsplit_wave(MirageV41PrefillFfn* f, int wave, cudaStream_t 
 }
 
 // Decode-structured small-span path: one token's top-6 through
-// nvfp4_colsplit_m1_up → TP2 AG → nvfp4_colsplit_m1_down (batch_grouped),
-// writing this rank's half into y_A. Same bits as OwnerStore colsplit M1;
-// opt out with MIRAGE_V41_PREFILL_SPAN_M1=0.
-std::size_t colsplit_span_m1_workspace_bytes(int rows) {
+// nvfp4_colsplit_m1_up → AG → nvfp4_colsplit_m1_down (batch_grouped),
+// writing this rank's folded part into slot rank (group 0). Same bits as
+// OwnerStore colsplit M1; opt out with MIRAGE_V41_PREFILL_SPAN_M1=0.
+std::size_t colsplit_span_m1_workspace_bytes(int rows, std::uint32_t world) {
   // Staging for each token, then fused up/down MMA in the same region across
   // phases. Keep the conservative bound for every span implementation.
   const std::size_t staging_bytes =
-      nvfp4_colsplit_m1_workspace_bytes() +
-      (rows > 1 ? static_cast<std::size_t>(rows - 1) * nvfp4_colsplit_m1_staging_stride() : 0);
+      nvfp4_colsplit_m1_workspace_bytes(world) +
+      (rows > 1 ? static_cast<std::size_t>(rows - 1) * nvfp4_colsplit_m1_staging_stride(world) : 0);
   const std::size_t span_mma = rows > 1 ? static_cast<std::size_t>(rows) * 5'563'648 + 256 : 0;
   return staging_bytes + span_mma + 256;
 }
@@ -2245,7 +2307,7 @@ bool colsplit_span_m1_enabled(const MirageV41PrefillFfn* f) {
   if (f->rows >= 2 && f->rows <= 4) return false;
   // Small rings may not fit span scratch in the aliased wave buffers. Use
   // the normal wave path before any span work is queued in that case.
-  if (f->at.nv_scratch - f->at.nv_gate < colsplit_span_m1_workspace_bytes(f->rows)) return false;
+  if (f->at.nv_scratch - f->at.nv_gate < colsplit_span_m1_workspace_bytes(f->rows, world_of(f))) return false;
   const char* env = std::getenv("MIRAGE_V41_PREFILL_SPAN_M1");
   return env == nullptr || std::strcmp(env, "0") != 0;
 }
@@ -2259,9 +2321,9 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
   const auto* host_ids = reinterpret_cast<const int32_t*>(f->host + kHostRoutes);
   void* workspace = f->workspace + f->at.nv_gate;
   const std::size_t workspace_bytes = f->at.nv_scratch - f->at.nv_gate;
-  if (workspace_bytes < colsplit_span_m1_workspace_bytes(rows)) return cudaErrorInvalidValue;
-  // y_A / y_B start at +0 so partial()'s zero/sum kernels stay no-ops on empty
-  // owner subsets; m1_down writes only this rank's half into y_A.
+  if (workspace_bytes < colsplit_span_m1_workspace_bytes(rows, world_of(f))) return cudaErrorInvalidValue;
+  // Every group slot starts at +0; m1_down writes only this rank's folded
+  // part into slot rank (group 0).
   if (cudaError_t status =
           cudaMemsetAsync(f->ptr<float>(f->at.y), 0, static_cast<std::size_t>(rows) * kHidden * sizeof(float), stream);
       status != cudaSuccess)
@@ -2269,7 +2331,8 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
   std::array<Nvfp4ColsplitBatchM1, kSpanRows> batches{};
   std::array<void*, kSpanRows> staging_rows{};
   std::array<std::size_t, kSpanRows> staging_words{};
-  float* y_a = colsplit_y(f, false);
+  float* y_a = colsplit_y(f, 0);
+  const std::size_t part = static_cast<std::size_t>(part_of(f));
   // Opt-in: gather(i) on side overlaps up(i+1). Default off (VBENCH12 regress).
   const char* pipe_env = std::getenv("MIRAGE_V41_PREFILL_SPAN_AG_PIPELINE");
   const bool pipeline = rows > 1 && !f->one_stream && f->side != nullptr &&
@@ -2294,7 +2357,9 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
     });
     auto& batch = batches[row];
     batch.count = static_cast<unsigned>(kTopK);
-    batch.rank = static_cast<unsigned>(f->split_rank);
+    batch.rank = rank_of(f);
+    batch.world = world_of(f);
+    std::array<unsigned, kTopK> sorted{};
     for (int i = 0; i < kTopK; ++i) {
       const int slot = order[i];
       const int expert = host_ids[row * kTopK + slot];
@@ -2302,13 +2367,13 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
         return cudaErrorInvalidValue;
       batch.blocks[i] = f->block[expert];
       batch.ordinals[i] = static_cast<unsigned>(slot);
-      if (expert < static_cast<int>(cs::split_expert)) ++batch.split;
+      sorted[i] = static_cast<unsigned>(expert);
       row_experts[row][i] = expert;
     }
-    auto* staging = nvfp4_colsplit_m1_staging(workspace, batch.count, static_cast<unsigned>(row));
+    mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_set_groups(batch, sorted.data());
+    auto* staging = nvfp4_colsplit_m1_staging(workspace, batch.world, static_cast<unsigned>(row));
     staging_rows[row] = staging;
-    staging_words[row] =
-        static_cast<std::size_t>(batch.count) * static_cast<std::size_t>(kUpHalf) / 2;
+    staging_words[row] = mirage::backends::deepseek_v41_ffn::nvfp4_colsplit_staging_rank_elements(batch) / 2;
     if (staging == nullptr) return cudaErrorInvalidValue;
   }
   if (mx_stats) {
@@ -2320,7 +2385,7 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
         if (grouped[b]) continue;
         if (std::memcmp(batches[a].blocks, batches[b].blocks, sizeof(batches[a].blocks)) == 0 &&
             std::memcmp(batches[a].ordinals, batches[b].ordinals, sizeof(batches[a].ordinals)) == 0 &&
-            batches[a].split == batches[b].split) {
+            std::memcmp(batches[a].group_end, batches[b].group_end, sizeof(batches[a].group_end)) == 0) {
           grouped[b] = true;
           ++size;
         }
@@ -2422,8 +2487,9 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
       return env != nullptr && std::strcmp(env, "1") == 0;
     }();
     if (rows > 1 && fused_ag) {
-      const std::size_t stride = nvfp4_colsplit_m1_staging_stride();
-      const std::size_t half_bytes = stride / 2;
+      // Pack every token's rank part (staging_words FP32 words each) rank-major.
+      const std::size_t stride = nvfp4_colsplit_m1_staging_stride(world_of(f));
+      const std::size_t half_bytes = staging_words[0] * sizeof(float);
       const std::size_t half_bf16 = half_bytes / sizeof(__nv_bfloat16);
       auto* pack = static_cast<unsigned char*>(staging_rows[0]) + static_cast<std::size_t>(rows) * stride;
       if (static_cast<std::size_t>(pack - static_cast<unsigned char*>(workspace)) +
@@ -2441,7 +2507,7 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
       if (f->split_gather(f->split_opaque, pack, static_cast<size_t>(rows) * staging_words[0], stream) == 0)
         return cudaErrorLaunchFailure;
       for (int t = 0; t < rows; ++t) {
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < f->split_world; ++r) {
           auto* dst =
               static_cast<__nv_bfloat16*>(staging_rows[t]) + static_cast<std::size_t>(r) * half_bf16;
           const auto* src = reinterpret_cast<const __nv_bfloat16*>(
@@ -2473,15 +2539,15 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
     return env != nullptr && std::strcmp(env, "1") == 0;
   }();
   if (use_mx && span_down_mx) {
-    float* partial0 = y_a - static_cast<std::size_t>(f->split_rank) * kHalf;
-    if (nvfp4_colsplit_span_down_mx(batches.data(), rows, partial0, kHalf, expert_ids.data(), kTopK,
+    float* partial0 = y_a - static_cast<std::size_t>(f->split_rank) * part;
+    if (nvfp4_colsplit_span_down_mx(batches.data(), rows, partial0, static_cast<int>(part), expert_ids.data(), kTopK,
                                     workspace, workspace_bytes, stream, staging_rows.data()) !=
         cudaSuccess)
       return cudaErrorLaunchFailure;
   } else if (rows > 1 && !use_pipeline && span_down) {
-    // m1_down writes partial[rank * 2560 + i]; aim token 0 at y_A[0], stride kHalf.
-    float* partial0 = y_a - static_cast<std::size_t>(f->split_rank) * kHalf;
-    if (nvfp4_colsplit_span_down(batches.data(), rows, partial0, kHalf, workspace, workspace_bytes,
+    // m1_down writes partial[rank * part + i]; aim token 0 at slot rank's row 0, stride part.
+    float* partial0 = y_a - static_cast<std::size_t>(f->split_rank) * part;
+    if (nvfp4_colsplit_span_down(batches.data(), rows, partial0, static_cast<int>(part), workspace, workspace_bytes,
                                  stream, staging_rows.data()) != cudaSuccess)
       return cudaErrorLaunchFailure;
   } else {
@@ -2490,9 +2556,9 @@ cudaError_t launch_colsplit_span_m1(MirageV41PrefillFfn* f, cudaStream_t stream)
         if (cudaError_t status = cudaStreamWaitEvent(stream, f->span_ag_done[row], 0);
             status != cudaSuccess)
           return status;
-      // m1_down writes partial[rank * 2560 + i]; aim that at y_A[row * 2560 + i].
+      // m1_down writes partial[rank * part + i]; aim that at slot rank's [row * part + i].
       float* partial =
-          y_a + static_cast<std::size_t>(row) * kHalf - static_cast<std::size_t>(f->split_rank) * kHalf;
+          y_a + static_cast<std::size_t>(row) * part - static_cast<std::size_t>(f->split_rank) * part;
       if (nvfp4_colsplit_m1_down(batches[row], partial, nullptr, workspace, workspace_bytes, stream,
                                  staging_rows[row]) != cudaSuccess)
         return cudaErrorLaunchFailure;
@@ -2544,6 +2610,12 @@ extern "C" size_t mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend ba
   if (backend != V41ExpertBackend::mxfp4_v1 && backend != V41ExpertBackend::nvfp4_v1)
     return 0;
   return v41_prefill::layout(backend, max_rows, max_wave_pairs).total;
+}
+
+extern "C" size_t mirage_v41_prefill_ffn_workspace_bytes_colsplit(int world, int max_rows, int max_wave_pairs) {
+  if (world != 2 && world != 4) return 0;
+  if (mirage_v41_prefill_ffn_workspace_bytes_for(V41ExpertBackend::nvfp4_v1, max_rows, max_wave_pairs) == 0) return 0;
+  return v41_prefill::layout(V41ExpertBackend::nvfp4_v1, max_rows, max_wave_pairs, world).total;
 }
 
 extern "C" size_t mirage_v41_prefill_ffn_workspace_bytes(int max_rows, int max_wave_pairs) {
@@ -2625,7 +2697,10 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int 
   (void)workspace_bytes;
   return cudaErrorNotSupported;
 #else
-  if (split == nullptr || (split->rank != 0 && split->rank != 1) || split->all_gather == nullptr)
+  const int world = split == nullptr ? 0 : split->world == 0 ? 2 : split->world;
+  if (split == nullptr || (world != 2 && world != 4) || split->rank < 0 || split->rank >= world ||
+      split->all_gather == nullptr ||
+      workspace_bytes < mirage_v41_prefill_ffn_workspace_bytes_colsplit(world, max_rows, max_wave_pairs))
     return cudaErrorInvalidValue;
   MirageV41PrefillFfn* f{};
   if (cudaError_t status = mirage_v41_prefill_ffn_create_for(V41ExpertBackend::nvfp4_v1, max_rows, max_wave_pairs,
@@ -2635,6 +2710,8 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_create_colsplit(int max_rows, int 
   f->colsplit = true;
   f->first = 0;
   f->owned = v41_prefill::kMaxOwned;
+  f->split_world = world;
+  f->at = v41_prefill::layout(V41ExpertBackend::nvfp4_v1, max_rows, max_wave_pairs, world);
   f->split_rank = split->rank;
   f->split_opaque = split->opaque;
   f->split_gather = split->all_gather;
@@ -2881,10 +2958,13 @@ cudaError_t consume_route(MirageV41PrefillFfn* f, uint32_t* counts, int32_t* ids
   f->layer_target = f->wave_target != 0 ? f->wave_target
                                         : std::min(f->max_wave_pairs, std::max(2048, (sum + 3) / 4));
   if (f->colsplit) {
-    // The layer's waves and the y_A / y_B boundary: functions of the counts
-    // and the shared configuration only, the same on both ranks.
+    // The layer's waves and the routed group boundaries: functions of the
+    // counts and the shared configuration only, the same on every rank.
     f->split_waves.reset(f->offsets, f->owned, ColsplitWaves::wave_pairs(sum, f->max_wave_pairs, f->wave_target));
-    f->split_pair = f->offsets[mirage::backends::deepseek_v41_ffn::colsplit::split_expert];
+    const int group_experts =
+        static_cast<int>(mirage::backends::deepseek_v41_ffn::colsplit_n::group_experts(
+            static_cast<std::uint32_t>(f->split_world)));
+    for (int g = 0; g <= f->split_world; ++g) f->group_first[g] = f->offsets[g * group_experts];
   }
   f->routed = true;
   return cudaSuccess;
@@ -3069,11 +3149,11 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
   if (f->rows > 0) {
     cudaError_t status = cudaSuccess;
 #ifdef MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
-    if (f->colsplit) {  // rows without an Expert < 192 (>= 192): y_A (y_B) = +0
+    if (f->colsplit) {  // rows without a pair in group g: G_g = +0
       if (!f->span_m1_y) {
         colsplit_zero_kernel<<<static_cast<unsigned>(f->rows), 320, 0, stream>>>(
-            f->ptr<int32_t>(f->at.row_pair), f->ptr<int32_t>(f->at.row_count), f->split_pair, colsplit_y(f, false),
-            colsplit_y(f, true));
+            f->ptr<int32_t>(f->at.row_pair), f->ptr<int32_t>(f->at.row_count), colsplit_groups(f),
+            f->ptr<float>(f->at.y));
         status = cudaGetLastError();
       }
     } else
@@ -3118,17 +3198,19 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* f, fl
     if (invalid) return cudaErrorInvalidValue;
   }
   if (f->colsplit && f->rows > 0) {
-    // fl(y_A + y_B) on this half (the EP2 all-reduce's sum), then both halves
-    // on both ranks: rank-major [2][rows][2560], read so by finish().
-    // Span M1 already wrote fl(A+B) into y_A (y_B is +0); zero/sum would
-    // wipe rows whose routes are all Experts >= 192.
+    // The fold of the group sums on this rank's part (the official
+    // reduction), then every part on every rank: rank-major
+    // [world][rows][part], read so by finish(). Span M1 already wrote the fold
+    // into slot rank (the other slots are +0); zero/fold would wipe rows
+    // whose routes all sit in other groups.
     if (!f->span_m1_y) {
-      const long long count4 = static_cast<long long>(f->rows) * kHalf / 4;
-      colsplit_sum_kernel<<<static_cast<unsigned>((count4 + 255) / 256), 256, 0, stream>>>(
-          colsplit_y(f, false), colsplit_y(f, true), count4);
+      const long long count = static_cast<long long>(f->rows) * part_of(f);
+      colsplit_fold_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+          f->ptr<float>(f->at.y), colsplit_groups(f), count);
       if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
     }
-    if (f->split_gather(f->split_opaque, f->ptr<float>(f->at.y), static_cast<size_t>(f->rows) * kHalf, stream) == 0)
+    if (f->split_gather(f->split_opaque, f->ptr<float>(f->at.y),
+                        static_cast<size_t>(f->rows) * static_cast<size_t>(part_of(f)), stream) == 0)
       return cudaErrorLaunchFailure;
   }
 #endif
@@ -3155,7 +3237,7 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_finish(MirageV41PrefillFfn* f, con
     if (hc != nullptr) view = *hc;
     finish_kernel<<<dim3(kHidden / 2 / 256, static_cast<unsigned>(f->rows)), 256, 0, stream>>>(
         f->ptr<float>(f->at.y), f->ptr<uint16_t>(f->at.shared), f->ptr<int32_t>(f->at.row_ids), view,
-        static_cast<uint16_t*>(branch), f->colsplit ? f->rows : 0);
+        static_cast<uint16_t*>(branch), f->colsplit ? f->rows : 0, f->colsplit ? kHidden / f->split_world : 0);
     if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
   }
   reset_layer(f);
