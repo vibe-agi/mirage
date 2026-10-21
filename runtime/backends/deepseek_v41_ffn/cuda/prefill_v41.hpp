@@ -18,14 +18,14 @@
 // Without CED project_rows = window_end = 0 (every row full).
 //
 // Indexer query split (S5, docs/plans/deepseek-v41-long-context.md section 10):
-// the full row at absolute position p is scored by rank owner(p) = (p / 2048) % 2
-// at every index source, every span and with CED or not. The owner computes the
-// index q and weights of all 32 index heads (both ranks' halves, each with that
-// rank's decode arithmetic), the official all-reduced score with V4's fused
-// scorer, layer 20's candidate blocks and the top-512 list; the ranks then
-// all-gather the int32 lists, so every rank holds every full row's list for the
-// sparse attention. Layer 20's candidate rows stay on their owner: the same rank
-// owns the row at 24/28/32/36, which read them. No score crosses the link.
+// the full row at absolute position p is scored by rank owner(p) = (p / 2048) % world
+// at every index source, every span and with CED or not. The owner computes the index q and weights of all 32
+// index heads (every rank's share, each with that rank's decode arithmetic), the
+// official all-reduced score with V4's fused scorer, layer 20's candidate blocks
+// and the top-512 list; the ranks then all-gather the int32 lists, so every rank
+// holds every full row's list for the sparse attention. Layer 20's candidate
+// rows stay on their owner: the same rank owns the row at 24/28/32/36, which
+// read them. No score crosses the link.
 #pragma once
 
 #include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
@@ -42,17 +42,17 @@ typedef struct MirageV41Prefill MirageV41Prefill;
 MirageV41Prefill* mirage_v41_prefill_create(const char** reason);
 void mirage_v41_prefill_destroy(MirageV41Prefill* prefill);
 
-// TP2 collective hooks (both get `collective` as opaque, run on `stream`, return
-// false on failure, and are called by both ranks in the same sequence; both
-// nullptr: world 1, one GPU computes every row).
+// TP collective hooks (both get `collective` as opaque, run on `stream`, return
+// false on failure, and are called by every rank in the same sequence; both
+// nullptr: one GPU computes every row).
 // In-place sum over the ranks of `count` elements (dtype 0 = bf16, 1 = fp32; a
-// 2-rank sum is one IEEE addition, so every rank gets identical bytes): the
-// WO-B partials.
+// 2-rank sum is one IEEE addition; at world 4 the rank-ordered fold R4, so every
+// rank gets identical bytes): the WO-B partials (world 4: always FP32).
 typedef bool (*MirageV41AllReduce)(void* opaque, void* data, std::size_t count, int dtype,
                                    cudaStream_t stream);
 // In-place all-gather, byte exact: on entry rank r's part is at
-// data + r * part_bytes, on exit both parts are on both ranks (part_bytes is a
-// multiple of 4): the Indexer's top-512 lists.
+// data + r * part_bytes, on exit all `world` parts are on every rank (part_bytes
+// is a multiple of 4): the Indexer's top-512 lists.
 typedef bool (*MirageV41AllGather)(void* opaque, void* data, std::size_t part_bytes, cudaStream_t stream);
 
 // ---------------------------------------------------------------- Indexer ops
@@ -63,11 +63,14 @@ typedef bool (*MirageV41AllGather)(void* opaque, void* data, std::size_t part_by
 //   { mirage_v41_indexer_scores, mirage_v41_indexer_scores_candidates,
 //     mirage_v41_candidate_scratch_bytes, mirage_v41_candidate_blocks,
 //     mirage_v41_index_topk_scratch_bytes, mirage_v41_index_topk }.
-// The scorers are V4's fused entries: the official all-reduced score of both
-// ranks' 16 heads in one pass, bit for bit bf16(partial(q0, w0) + partial(q1,
-// w1)), so the decode's BF16 all-reduce of the partials needs no counterpart.
+// The scorers are V4's fused entries: the official all-reduced score of every
+// rank's heads in one pass, bit for bit bf16(partial(q0, w0) + partial(q1,
+// w1)) at world 2 (the R4 fold of four 8-head partials at world 4: scores_world /
+// scores_candidates_world, world 4 only), so the decode's BF16 all-reduce of the
+// partials needs no counterpart.
 // q0/w0 are index heads 0..15 (rank 0's), q1/w1 heads 16..31, each a separate
-// bf16 [queries][16][128] / [queries][16] array; weights are the raw
+// bf16 [queries][16][128] / [queries][16] array (world 4: q[r] / w[r] are heads
+// 8 r .. 8 r + 7, [queries][8][128] / [queries][8]); weights are the raw
 // weights_proj output (the scorer applies the 2^-6 scale). Every function is per
 // query: row s's outputs depend only on row s's inputs and on
 // c_s = min((position + s + 1) / ratio, rows), which is what makes an M-row call
@@ -92,8 +95,22 @@ typedef struct MirageV41IndexerOps {
                             int topk_stride, void* counts, cudaStream_t stream);
 } MirageV41IndexerOps;
 
+// The fused scorers at world 4 (four ranks of 8 index heads; required at world 4,
+// unused at world 2). Serving fills it with
+//   { mirage_v41_indexer_scores_world, mirage_v41_indexer_scores_candidates_world }
+// (indexer_score_v41.h); `world` is passed through (4).
+typedef struct MirageV41IndexerWorldOps {
+  cudaError_t (*scores)(int world, const void* const* q, const void* const* w, int queries, const void* keys,
+                        int rows, int ratio, const void* cursor, long long position, int col_begin, int col_end,
+                        void* out, int out_stride, cudaStream_t stream);
+  cudaError_t (*scores_candidates)(int world, const void* const* q, const void* const* w, int queries,
+                                   const void* keys, int rows, int ratio, const void* cursor, long long position,
+                                   const void* blocks, int block_stride, const void* block_counts, int max_blocks,
+                                   void* out, int out_stride, cudaStream_t stream);
+} MirageV41IndexerWorldOps;
+
 // Test placeholder with the same contracts (for builds without V4's functions;
-// never for serving): logit = one sequential fp32 fma chain over the 128 dims
+// never for serving; world 2 only): logit = one sequential fp32 fma chain over the 128 dims
 // rounded to bf16, partial = bf16(sum over the half's 16 heads ascending of
 // bf16(relu(logit) * bf16(w * 2^-6))), score = bf16(partial0 + partial1); top-k
 // and blocks by (bf16 key desc, index asc), the newest block pinned, -inf
@@ -105,8 +122,10 @@ typedef struct MirageV41PrefillAttentionV1 {
   int layer;         // 0..39: 0-1 window; 2-19 ratio 2 (2, 8, 14 KV + index sources);
                      // 20-39 ratio 1 (20 KV + index + candidate source; 24/28/32/36
                      // index sources scoring inside 20's candidates; others reuse)
-  int rank;          // TP rank 0 or 1 (the Indexer rows it owns: owner(p) == rank);
-                     // world 1 (no hooks): 0, and this GPU scores every row
+  int rank;          // TP rank < world (the Indexer rows it owns: owner(p) == rank);
+                     // no hooks: 0, and this GPU scores every row
+  int world;         // tensor-parallel world of the rank-local shards: 2 or 4 (with or
+                     // without hooks; without hooks one GPU scores every owner's rows)
   int position;      // p0: position of span row 0
   int rows;          // span rows (<= the workspace's max_rows)
   int project_rows;  // see the row classes above (0 unless layer 20)
@@ -149,17 +168,18 @@ typedef struct MirageV41PrefillAttentionV1 {
   const float* hc_ffn_scale;   // fp32 [3]
   const float* hc_ffn_base;    // fp32 [24]
   const void* ffn_norm;        // bf16 [5120]
-  // Rank-local weights (this rank's halves).
-  const void* wq_b;            // fp8 [16384][1280] (32 heads x 512)
-  const void* wq_b_scale;      // ue8m0 [512][40]
-  const float* attn_sink;      // fp32 [32]
-  const void* wo_a;            // fp8 e4m3 [4096][4096] (4 local groups x 1024 rows; S5 storage)
-  const void* wo_a_scale;      // ue8m0 [128][128] (32 x 32 blocks of wo_a)
-  const void* wo_b;            // fp8 [5120][4096] (this rank's K slice)
-  const void* wo_b_scale;      // ue8m0 [160][128]
+  // Rank-local weights (this rank's shards; H = 64 / world heads, G = 8 / world
+  // o-groups: world 2 H = 32, G = 4; world 4 H = 16, G = 2).
+  const void* wq_b;            // fp8 [512 H][1280] (H heads x 512)
+  const void* wq_b_scale;      // ue8m0 [16 H][40]
+  const float* attn_sink;      // fp32 [H]
+  const void* wo_a;            // fp8 e4m3 [1024 G][4096] (G local groups x 1024 rows; S5 storage)
+  const void* wo_a_scale;      // ue8m0 [32 G][128] (32 x 32 blocks of wo_a)
+  const void* wo_b;            // fp8 [5120][1024 G] (this rank's K slice)
+  const void* wo_b_scale;      // ue8m0 [160][32 G]
   // Index sources: the full Indexer projections, replicated (index heads 0..31
-  // in official order, rank 0's 16 first; half h = rows h * 2048 / scale rows
-  // h * 64 / weights_proj rows h * 16).
+  // in official order; rank r's share of I = 32 / world heads = rows r * 128 I /
+  // scale rows r * 4 I / weights_proj rows r * I).
   const void* index_wq_b;      // fp8 [4096][1280]
   const void* index_wq_b_scale;  // ue8m0 [128][40]
   const void* weights_proj;    // bf16 [32][5120] (raw)
@@ -175,7 +195,7 @@ typedef struct MirageV41PrefillAttentionV1 {
   // Per-call scratch: mirage_v41_prefill_attention_workspace(layer, >= rows) bytes.
   void* workspace;
   unsigned long long workspace_bytes;
-  MirageV41AllReduce all_reduce;  // TP2: both hooks; world 1: both nullptr
+  MirageV41AllReduce all_reduce;  // TP: both hooks; one GPU: both nullptr
   MirageV41AllGather all_gather;
   void* collective;
   const MirageV41IndexerOps* indexer;  // required at index sources (2, 8, 14, 20, 24, 28, 32, 36)
@@ -190,14 +210,17 @@ typedef struct MirageV41PrefillAttentionV1 {
   unsigned long long journal_bytes;    // >= mirage_v41_prefill_journal_bytes(layer, rows)
   mirage::backends::deepseek_v41_ffn::V41AttentionProfile attention_profile{
       mirage::backends::deepseek_v41_ffn::V41AttentionProfile::september_v1};
+  // The world-4 fused scorers (required at world 4 index sources with full rows).
+  const MirageV41IndexerWorldOps* indexer_world{};
 } MirageV41PrefillAttentionV1;
 
 // Workspace bytes of one span of <= max_rows rows at `layer` (O(1) in the
 // context: the Indexer score tile is capped at kMirageV41ScoreTileBytes).
-// Collective calls of a span, in order on both ranks: at an index source with
-// full rows, one all_gather of part_bytes = max(n0, n1) * 2048 (n_r = the full
-// rows rank r owns); with full rows, one BF16 all_reduce of (rows - window_end)
-// * 5120 elements (C1 twin; MIRAGE_V41_PREFILL_WO_B_FP32=1 restores FP32 AR).
+// Collective calls of a span, in order on every rank: at an index source with
+// full rows, one all_gather of part_bytes = max_r(n_r) * 2048 (n_r = the full
+// rows rank r owns); with full rows, one all_reduce of (rows - window_end) *
+// 5120 elements: world 2 BF16 (C1 twin; MIRAGE_V41_PREFILL_WO_B_FP32=1 restores
+// FP32 AR), world 4 FP32 (the official RowParallelLinear sum, R4).
 unsigned long long mirage_v41_prefill_attention_workspace(int layer, int max_rows);
 cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill,
                                          const MirageV41PrefillAttentionV1* args,

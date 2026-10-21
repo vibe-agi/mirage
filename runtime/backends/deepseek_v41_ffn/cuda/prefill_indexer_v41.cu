@@ -2,16 +2,18 @@
 // the full rows of a span on one TP rank (query split, S5), and the test
 // placeholder Indexer ops.
 //
-// Rank r scores the rows it owns, owner(p) = (p / 2048) % 2 (one or two runs of
-// consecutive positions per span of <= 4,096 rows). Per owned row the prefill
-// reproduces the decode step (V4's long_context_v41.h) of BOTH ranks:
-//   index q  = FP4(index_rope(fp8_gemm(q_lora_fp8, index_wq_b half h)))  h = 0, 1
-//              (cubin twin at that rank's N = 2048, glue index_rope, admitted
+// Rank r scores the rows it owns, owner(p) = (p / 2048) % world (one or two runs
+// of consecutive positions per span of <= 4,096 rows). Per
+// owned row the prefill reproduces the decode step (V4's long_context_v41.h) of
+// EVERY rank (I = 32 / world index heads per rank):
+//   index q  = FP4(index_rope(fp8_gemm(q_lora_fp8, index_wq_b share h)))  h < world
+//              (cubin twin at that rank's N = 128 I, glue index_rope, admitted
 //              FP4 quant cubin)
-//   weights  = weights_proj half h GEMV (cuBLAS gemvx Tx 32, m = 16, raw bf16)
+//   weights  = weights_proj share h GEMV (cuBLAS gemvx Tx 32, m = I, raw bf16)
 //   scores   = ops.scores (dense) or ops.scores_candidates (layers 24/28/32/36,
 //              inside layer 20's candidate blocks): V4's fused entries, bit for
-//              bit the decode's BF16 all-reduce of the two ranks' partials
+//              bit the decode's BF16 all-reduce of the ranks' partials (world 4:
+//              world_ops, the R4 fold of four 8-head partials)
 //   layer 20 = ops.candidate_blocks; every index source = ops.index_topk
 // then the ranks all-gather the lists (int32 rows; no score crosses the link).
 // The ops are per query, so M rows equal M decode calls with queries = 1. A
@@ -354,22 +356,27 @@ const MirageV41IndexerOps kReferenceOps{op_scores, op_scores_candidates, op_scra
                                         op_candidate_blocks, op_scratch_bytes, op_index_topk};
 
 // ------------------------------------------------------- query split (S5)
+// owner(p) = (p / 2048) % world: a pure function of the absolute position
+// (layer 24 reads the candidates its own rank computed at layer 20).
 constexpr int kOwnerBlock = 2048;
-int owner_of(long long position) { return static_cast<int>((position / kOwnerBlock) % 2); }
+int owner_of(long long position, int world) {
+  return static_cast<int>((position / kOwnerBlock) % world);
+}
 // f(begin, end) for each run [begin, end) of the rows 0 .. rows - 1 (positions
 // p0 + i) that `owner` owns, in row order.
 template <class F>
-void for_each_run(long long p0, int rows, int owner, F&& f) {
+void for_each_run(long long p0, int rows, int owner, int world, F&& f) {
+  constexpr long long block = kOwnerBlock;
   for (int i = 0; i < rows;) {
     const long long position = p0 + i;
-    const int end = static_cast<int>(std::min<long long>(rows, (position / kOwnerBlock + 1) * kOwnerBlock - p0));
-    if (owner_of(position) == owner) f(i, end);
+    const int end = static_cast<int>(std::min<long long>(rows, (position / block + 1) * block - p0));
+    if (owner_of(position, world) == owner) f(i, end);
     i = end;
   }
 }
-int owned_count(long long p0, int rows, int owner) {
+int owned_count(long long p0, int rows, int owner, int world) {
   int n = 0;
-  for_each_run(p0, rows, owner, [&](int begin, int end) { n += end - begin; });
+  for_each_run(p0, rows, owner, world, [&](int begin, int end) { n += end - begin; });
   return n;
 }
 
@@ -377,9 +384,11 @@ int owned_count(long long p0, int rows, int owner) {
 // run: consecutive positions) whose q / weights sit at index k0 of the halves.
 cudaError_t score_run(const IndexerArgs& a, int b, int e, int k0, cudaStream_t stream) {
   const MirageV41IndexerOps& ops = *a.ops;
+  const int heads = 32 / a.world;  // index heads per rank share
   const auto* q = static_cast<const __nv_bfloat16*>(a.index_q);
   const auto* w = static_cast<const __nv_bfloat16*>(a.weights);
-  const std::size_t q_half = static_cast<std::size_t>(a.owned) * 2048, w_half = static_cast<std::size_t>(a.owned) * 16;
+  const std::size_t q_share = static_cast<std::size_t>(a.owned) * heads * 128,
+                    w_share = static_cast<std::size_t>(a.owned) * heads;
   cudaError_t status = cudaSuccess;
   for (int t0 = b; t0 < e;) {
     const long long first = static_cast<long long>(a.p0) + t0;
@@ -394,15 +403,29 @@ cudaError_t score_run(const IndexerArgs& a, int b, int e, int k0, cudaStream_t s
     const int keys = columns(tile);
     const int stride = stride_of(tile);
     const int k = k0 + (t0 - b);
-    const __nv_bfloat16 *q0 = q + static_cast<std::size_t>(k) * 2048, *q1 = q0 + q_half;
-    const __nv_bfloat16 *w0 = w + static_cast<std::size_t>(k) * 16, *w1 = w0 + w_half;
+    const void* qs[4]{};
+    const void* ws[4]{};
+    for (int h = 0; h < a.world; ++h) {
+      qs[h] = q + h * q_share + static_cast<std::size_t>(k) * heads * 128;
+      ws[h] = w + h * w_share + static_cast<std::size_t>(k) * heads;
+    }
     int* blocks = a.candidates != nullptr ? a.candidates + static_cast<std::size_t>(t0) * kBlocks : nullptr;
+    if (a.world == 4 && (a.world_ops == nullptr || a.world_ops->scores == nullptr ||
+                         a.world_ops->scores_candidates == nullptr))
+      return cudaErrorInvalidValue;
     if (a.uses_candidates)
-      status = ops.scores_candidates(q0, w0, q1, w1, tile, a.keys, keys, a.ratio, nullptr, first, blocks, kBlocks,
-                                     a.block_counts + k, kBlocks, a.scores, stride, stream);
+      status = a.world == 2
+                   ? ops.scores_candidates(qs[0], ws[0], qs[1], ws[1], tile, a.keys, keys, a.ratio, nullptr, first,
+                                           blocks, kBlocks, a.block_counts + k, kBlocks, a.scores, stride, stream)
+                   : a.world_ops->scores_candidates(a.world, qs, ws, tile, a.keys, keys, a.ratio, nullptr, first,
+                                                    blocks, kBlocks, a.block_counts + k, kBlocks, a.scores, stride,
+                                                    stream);
     else
-      status = ops.scores(q0, w0, q1, w1, tile, a.keys, keys, a.ratio, nullptr, first, 0, keys, a.scores, stride,
-                          stream);
+      status = a.world == 2
+                   ? ops.scores(qs[0], ws[0], qs[1], ws[1], tile, a.keys, keys, a.ratio, nullptr, first, 0, keys,
+                                a.scores, stride, stream)
+                   : a.world_ops->scores(a.world, qs, ws, tile, a.keys, keys, a.ratio, nullptr, first, 0, keys,
+                                         a.scores, stride, stream);
     if (status != cudaSuccess) return status;
     // The tile's selection, in batches that fit the scratch caps.
     auto batch_fits = [&](int n) {
@@ -436,15 +459,17 @@ cudaError_t score_run(const IndexerArgs& a, int b, int e, int k0, cudaStream_t s
   return status;
 }
 
-// Index q and raw weights of both halves (each with that rank's decode
+// Index q and raw weights of every rank's share (each with that rank's decode
 // arithmetic) for every row `owner` owns, packed in row order, then its scores,
 // [candidates] and lists, run by run.
 cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int owner, cudaStream_t stream) {
+  const int heads = 32 / a.world;  // index heads per rank share
   auto* q = static_cast<__nv_bfloat16*>(a.index_q);
   auto* q_scale_out = static_cast<unsigned char*>(a.index_scale);
   auto* w = static_cast<__nv_bfloat16*>(a.weights);
-  const std::size_t q_half = static_cast<std::size_t>(a.owned) * 2048, s_half = static_cast<std::size_t>(a.owned) * 64,
-                    w_half = static_cast<std::size_t>(a.owned) * 16;
+  const std::size_t q_share = static_cast<std::size_t>(a.owned) * heads * 128,
+                    s_share = static_cast<std::size_t>(a.owned) * heads * 4,
+                    w_share = static_cast<std::size_t>(a.owned) * heads;
   const auto* q_fp8 = static_cast<const unsigned char*>(a.q_fp8);
   const auto* q_scale = static_cast<const unsigned char*>(a.q_scale);
   const auto* x = static_cast<const __nv_bfloat16*>(a.x);
@@ -453,20 +478,22 @@ cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int own
   const auto* proj = static_cast<const __nv_bfloat16*>(a.weights_proj);
   cudaError_t status = cudaSuccess;
   int packed = 0;
-  for_each_run(a.p0, a.rows, owner, [&](int b, int e) {
+  const int n_q = heads * 128;  // index_q GEMM columns of one share
+  for_each_run(a.p0, a.rows, owner, a.world, [&](int b, int e) {
     const int n = e - b;
-    for (int h = 0; h < 2 && status == cudaSuccess; ++h) {
-      __nv_bfloat16* qh = q + h * q_half + static_cast<std::size_t>(packed) * 2048;
-      unsigned char* sh = q_scale_out + h * s_half + static_cast<std::size_t>(packed) * 64;
-      __nv_bfloat16* wh = w + h * w_half + static_cast<std::size_t>(packed) * 16;
+    for (int h = 0; h < a.world && status == cudaSuccess; ++h) {
+      __nv_bfloat16* qh = q + h * q_share + static_cast<std::size_t>(packed) * n_q;
+      unsigned char* sh = q_scale_out + h * s_share + static_cast<std::size_t>(packed) * heads * 4;
+      __nv_bfloat16* wh = w + h * w_share + static_cast<std::size_t>(packed) * heads;
       if ((status = fp8_gemm_rows(q_fp8 + static_cast<std::size_t>(b) * 1280, q_scale + static_cast<std::size_t>(b) * 40,
-                                  wq_b + static_cast<std::size_t>(h) * 2048 * 1280,
-                                  wq_b_scale + static_cast<std::size_t>(h) * 64 * 40, qh, 2048, 2048, 0, n, 2048,
+                                  wq_b + static_cast<std::size_t>(h) * n_q * 1280,
+                                  wq_b_scale + static_cast<std::size_t>(h) * heads * 4 * 40, qh, n_q, n_q, 0, n, n_q,
                                   1280, a.gemm_scratch, stream)) == cudaSuccess &&
-          (status = index_rope_rows(qh, 16, a.rope, a.p0 + b, 1, n, stream)) == cudaSuccess &&
-          (status = act_quant(k.fp4_index, qh, qh, sh, 4, n * 16, stream)) == cudaSuccess)
-        status = gemvx(x + static_cast<std::size_t>(b) * 5120, 5120, proj + static_cast<std::size_t>(h) * 16 * 5120,
-                       false, wh, 16, true, n, 16, 5120, 32, stream);
+          (status = index_rope_rows(qh, heads, a.rope, a.p0 + b, 1, n, stream)) == cudaSuccess &&
+          (status = act_quant(k.fp4_index, qh, qh, sh, 4, n * heads, stream)) == cudaSuccess)
+        status = gemvx(x + static_cast<std::size_t>(b) * 5120, 5120,
+                       proj + static_cast<std::size_t>(h) * heads * 5120, false, wh, heads, true, n, heads, 5120,
+                       32, stream);
     }
     if (status == cudaSuccess && a.uses_candidates)
       status = count_blocks(a.candidates + static_cast<std::size_t>(b) * kBlocks, n, a.block_counts + packed, stream);
@@ -474,7 +501,7 @@ cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int own
   });
   if (status != cudaSuccess) return status;
   packed = 0;
-  for_each_run(a.p0, a.rows, owner, [&](int b, int e) {
+  for_each_run(a.p0, a.rows, owner, a.world, [&](int b, int e) {
     if (status == cudaSuccess) status = score_run(a, b, e, packed, stream);
     packed += e - b;
   });
@@ -482,18 +509,18 @@ cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int own
 }
 
 // Lists all-gather: rank r packs its rows' lists (row order) at staging +
-// r * part, part = max(n0, n1) rows of 2 KB; after the in-place gather the other
-// rank's part is unpacked into its rows. The staging is the score region (the
-// tiles are done; stream order).
+// r * part, part = max_r(n_r) rows of 2 KB; after the in-place gather every
+// other rank's part is unpacked into its rows. The staging is the score region
+// (the tiles are done; stream order).
 cudaError_t gather_lists(const IndexerArgs& a, cudaStream_t stream) {
   constexpr std::size_t kRowBytes = kTopK * sizeof(int);
-  const int other = 1 - a.rank;
-  const std::size_t part =
-      static_cast<std::size_t>(std::max(owned_count(a.p0, a.rows, 0), owned_count(a.p0, a.rows, 1))) * kRowBytes;
+  int most = 0;
+  for (int r = 0; r < a.world; ++r) most = std::max(most, owned_count(a.p0, a.rows, r, a.world));
+  const std::size_t part = static_cast<std::size_t>(most) * kRowBytes;
   auto* staging = static_cast<unsigned char*>(a.scores);
   cudaError_t status = cudaSuccess;
   std::size_t at = 0;
-  for_each_run(a.p0, a.rows, a.rank, [&](int b, int e) {
+  for_each_run(a.p0, a.rows, a.rank, a.world, [&](int b, int e) {
     const std::size_t bytes = static_cast<std::size_t>(e - b) * kRowBytes;
     if (status == cudaSuccess)
       status = cudaMemcpyAsync(staging + a.rank * part + at, a.lists + static_cast<std::size_t>(b) * kTopK, bytes,
@@ -502,14 +529,17 @@ cudaError_t gather_lists(const IndexerArgs& a, cudaStream_t stream) {
   });
   if (status != cudaSuccess) return status;
   if (!a.all_gather(a.collective, staging, part, stream)) return cudaErrorLaunchFailure;
-  at = 0;
-  for_each_run(a.p0, a.rows, other, [&](int b, int e) {
-    const std::size_t bytes = static_cast<std::size_t>(e - b) * kRowBytes;
-    if (status == cudaSuccess)
-      status = cudaMemcpyAsync(a.lists + static_cast<std::size_t>(b) * kTopK, staging + other * part + at, bytes,
-                               cudaMemcpyDeviceToDevice, stream);
-    at += bytes;
-  });
+  for (int other = 0; other < a.world && status == cudaSuccess; ++other) {
+    if (other == a.rank) continue;
+    at = 0;
+    for_each_run(a.p0, a.rows, other, a.world, [&](int b, int e) {
+      const std::size_t bytes = static_cast<std::size_t>(e - b) * kRowBytes;
+      if (status == cudaSuccess)
+        status = cudaMemcpyAsync(a.lists + static_cast<std::size_t>(b) * kTopK, staging + other * part + at, bytes,
+                                 cudaMemcpyDeviceToDevice, stream);
+      at += bytes;
+    });
+  }
   return status;
 }
 
@@ -528,21 +558,25 @@ cudaError_t count_blocks(const int* blocks, int rows, int* counts, cudaStream_t 
   return cudaGetLastError();
 }
 
-int indexer_owned_rows(int rows) {
-  if (rows <= 0) return 0;
-  constexpr int kPeriod = 2 * kOwnerBlock;
-  return rows / kPeriod * kOwnerBlock + std::min(rows % kPeriod, kOwnerBlock);
+int indexer_owned_rows(int rows, int world) {
+  if (rows <= 0 || (world != 2 && world != 4)) return 0;
+  const int period = world * kOwnerBlock;
+  return rows / period * kOwnerBlock + std::min(rows % period, kOwnerBlock);
 }
 
 std::size_t indexer_scores_bytes(int rows) {
-  return std::max<std::size_t>(kMirageV41ScoreTileBytes,
-                               2 * static_cast<std::size_t>(indexer_owned_rows(rows)) * kTopK * sizeof(int));
+  std::size_t staging = 0;
+  for (const int world : {2, 4})
+    staging = std::max(staging, static_cast<std::size_t>(world) * indexer_owned_rows(rows, world) * kTopK * sizeof(int));
+  return std::max<std::size_t>(kMirageV41ScoreTileBytes, staging);
 }
 
 cudaError_t indexer(const MirageV41Prefill& k, const IndexerArgs& a, cudaStream_t stream) {
   if (a.rows <= 0) return cudaSuccess;
-  if (a.all_gather == nullptr) {  // world 1: this GPU scores the rows of both owners
-    for (int owner = 0; owner < 2; ++owner)
+  if ((a.world != 2 && a.world != 4) || a.owned < indexer_owned_rows(a.rows, a.world))
+    return cudaErrorInvalidValue;
+  if (a.all_gather == nullptr) {  // one GPU: it scores the rows of every owner
+    for (int owner = 0; owner < a.world; ++owner)
       if (const cudaError_t status = score_owner(k, a, owner, stream); status != cudaSuccess) return status;
     return cudaSuccess;
   }

@@ -457,7 +457,7 @@ cudaError_t launch_staged_rows(int& configured, int rows, cudaStream_t stream, b
   return cudaLaunchKernelEx(&config, kernel, x, x_ld, w, y, y_ld, k);
 }
 
-// ---- T token rows, FP8 wo_a (chunk-major x [2][T][8192], y [T][4*1024]) --------------------
+// ---- T token rows, FP8 wo_a (chunk-major x [groups / 2][T][8192], y [T][groups * 1024]) ----
 // Per (token, group, output) the arithmetic of gemv_staged<TX, true, ...>; one weight stage
 // serves all T tokens. grid (out_tiles, groups).
 template <int TX, int KC, int STAGES, int T>
@@ -537,7 +537,8 @@ __global__ void __launch_bounds__(256) gemv_staged_fp8_rows(const __nv_bfloat16*
   for (int t = 0; t < T; ++t) {
     halving_tree<TX / 2, P::CPT, P::kLanesPerRow>(acc[t], l);
     if (l == 0)
-      y[static_cast<std::size_t>(t) * 4096 + static_cast<std::size_t>(group) * 1024 + row0 + r] =
+      // y [T][groups * rows]: 4 groups (TP2) or 2 (TP4) of 1,024 rows.
+      y[(static_cast<std::size_t>(t) * gridDim.y + static_cast<std::size_t>(group)) * rows + row0 + r] =
           __float2bfloat16_rn(add_rn(fma_rn(1.0F, acc[t][0], 0.0F), 0.0F));
   }
 }

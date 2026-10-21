@@ -107,14 +107,17 @@ struct ActivationInput final {
   void* layer_hidden_trace{};
   void* layer_pre_mix_trace{};
   std::size_t layer_trace_count{};
-  // Rank-local TP2/EP2 execution (tensor_parallel_world == 2, design D1):
-  // this process is rank `tensor_parallel_rank` of the official world_size=2
-  // layout and runs only its column/row halves; the hooks below are the
-  // official collectives, enqueued on the launch stream (both ranks call them
-  // in the same order). Generic ModelRuntime never interprets them. Rank-local
-  // execution admits one token per launch and no diagnostic traces.
+  // Rank-local TP execution (tensor_parallel_world == 2 or 4, design D1 and
+  // docs/plans/deepseek-v41-tp4-dspark.md section 3): this process is rank
+  // `tensor_parallel_rank` of the official world_size layout and runs only its
+  // column/row shards; the hooks below are the official collectives, enqueued
+  // on the launch stream (every rank calls them in the same order). At world 4
+  // the reductions are R4 (rank-ordered fold, one rounding per add in the
+  // reduced dtype; at world 2 that is today's a + b). Generic ModelRuntime
+  // never interprets them. Rank-local execution admits one token per launch and
+  // no diagnostic traces.
   // all_gather_fp32(opaque, input, output, count, stream): output receives
-  // 2*count floats, rank r's `count` at r*count; in place when
+  // world*count floats, rank r's `count` at r*count; in place when
   // input == output + rank*count.
   void* tensor_parallel_opaque{};
   bool (*all_reduce_bf16)(void*, const void*, void*, std::size_t,
@@ -140,9 +143,14 @@ struct ActivationInput final {
   V41AttentionProfile attention_profile{V41AttentionProfile::september_v1};
 };
 
-// Official ParallelEmbedding / ParallelHead vocabulary half per TP2 rank and
-// the EP2 routed-Expert ownership [192 * rank, 192 * rank + 192).
-inline constexpr std::uint64_t tp2_vocab_half = 64'640;
+// Official ParallelEmbedding / ParallelHead vocabulary part per TP rank
+// (129,280 / world: 64,640 at world 2, 32,320 at world 4) and the EP2
+// routed-Expert ownership [192 * rank, 192 * rank + 192).
+inline constexpr std::uint64_t vocab_size = 129'280;
+[[nodiscard]] constexpr std::uint64_t tp_vocab_part(std::uint32_t world) noexcept {
+  return vocab_size / world;
+}
+inline constexpr std::uint64_t tp2_vocab_half = tp_vocab_part(2);
 inline constexpr std::uint32_t ep2_experts_per_rank = 192;
 
 [[nodiscard]] const ResidentKernelPluginV1& resident_plugin() noexcept;

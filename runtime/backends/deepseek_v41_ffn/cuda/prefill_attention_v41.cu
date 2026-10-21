@@ -231,10 +231,11 @@ Layout layout(int layer, int rows) {
   l.q_a = take(r * 1280 * 2);
   l.q_fp8 = take(r * 1280);
   l.q_scale = take(r * 40);
-  l.q = take(r * 16384 * 2);             // later: chunk-major attention output o
+  l.q = take(r * 16384 * 2);             // later: chunk-major attention output o (sized for 32 heads)
   l.qc = take(r * 16384 * 2);            // later: WO-B partial fp32
-  // Index q / scales / weights of both halves for the rows one rank owns (S5).
-  const auto owned = static_cast<std::size_t>(indexer_owned_rows(rows));
+  // Index q / scales / weights of every share for the rows one rank owns (S5;
+  // the world-2 owned count bounds world 4's, and both shares layouts fit).
+  const auto owned = static_cast<std::size_t>(indexer_owned_rows(rows, 2));
   l.index_q = kind.index_source ? take(2 * owned * 2048 * 2) : at;
   l.index_scale = kind.index_source ? take(2 * owned * 16 * 4) : at;
   l.weights = kind.index_source ? take(2 * owned * 16 * 2) : at;
@@ -486,10 +487,12 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
       (a->project_rows != 0 && a->layer != 20) || a->hc == nullptr || a->pre == nullptr ||
       a->workspace == nullptr)
     return cudaErrorInvalidValue;
-  // TP2: both hooks and rank 0 or 1; world 1: neither hook, rank 0.
-  if ((a->all_reduce == nullptr) != (a->all_gather == nullptr) || a->rank < 0 ||
-      a->rank > (a->all_gather != nullptr ? 1 : 0))
+  // TP: both hooks and rank < world; one GPU: neither hook, rank 0. World 2 or 4
+  // shapes the shards either way (H = 64 / world heads, G = 8 / world o-groups).
+  if ((a->world != 2 && a->world != 4) || (a->all_reduce == nullptr) != (a->all_gather == nullptr) ||
+      a->rank < 0 || a->rank >= (a->all_gather != nullptr ? a->world : 1))
     return cudaErrorInvalidValue;
+  const int heads = 64 / a->world, chunks = heads / 16, groups = 8 / a->world;
   const MirageV41Prefill& k = *prefill;
   const LayerKind kind = layer_kind(a->layer);
   const Layout l = layout(a->layer, a->rows);
@@ -502,6 +505,10 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   if ((kind.candidate_source || kind.uses_candidates) && F > 0 && a->candidates == nullptr)
     return cudaErrorInvalidValue;
   if (F > 0 && (a->ffn_input == nullptr || a->ffn_post == nullptr || a->ffn_comb == nullptr))
+    return cudaErrorInvalidValue;
+  if (kind.index_source && F > 0 && a->world == 4 &&
+      (a->indexer_world == nullptr || a->indexer_world->scores == nullptr ||
+       a->indexer_world->scores_candidates == nullptr))
     return cudaErrorInvalidValue;
   if (kind.index_source && F > 0 &&
       (a->indexer == nullptr || a->indexer->scores == nullptr || a->indexer->index_topk == nullptr ||
@@ -601,11 +608,11 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     V5_TRY(rmsnorm(k, q_a, a->q_norm, q_a, 1280, F, stream));
     V5_TRY(act_quant(k.act_q_lora, q_a, q_fp8, q_scale, 40, F, stream));
     // WQ-B straight into the chunk-major layout of the sparse attention
-    // ([2][F][16 heads][512]), then the query RoPE in place.
+    // ([chunks][F][16 heads][512]), then the query RoPE in place.
     V5_TRY(fp8_gemm_rows(q_fp8, q_scale, a->wq_b, a->wq_b_scale, qc, 8192, 8192, static_cast<long long>(F) * 8192, F,
-                         16384, 1280, gemm_scratch, stream));
-    V5_TRY(rope_rows(qc, 8192, static_cast<long long>(F) * 8192, qc, 8192, static_cast<long long>(F) * 8192, 32, rope,
-                     pf, 1, F, false, stream));
+                         heads * 512, 1280, gemm_scratch, stream));
+    V5_TRY(rope_rows(qc, 8192, static_cast<long long>(F) * 8192, qc, 8192, static_cast<long long>(F) * 8192, heads,
+                     rope, pf, 1, F, false, stream));
   }
   // (7) Indexer (index sources): lists of the full rows (+ layer-20 candidates).
   int* lists = a->lists != nullptr ? a->lists + static_cast<std::size_t>(W) * 512 : nullptr;
@@ -618,7 +625,9 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     ia.uses_candidates = kind.uses_candidates;
     ia.p0 = pf;
     ia.rows = F;
+    ia.world = a->world;
     ia.rank = a->rank;
+    ia.world_ops = a->indexer_world;
     ia.x = x + static_cast<std::size_t>(W) * 5120;
     ia.q_fp8 = q_fp8;
     ia.q_scale = q_scale;
@@ -629,7 +638,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     ia.keys = a->index_cache;
     ia.lists = lists;
     ia.candidates = candidates;
-    ia.owned = indexer_owned_rows(M);
+    ia.owned = indexer_owned_rows(M, 2);  // the layout's share stride (>= this world's count)
     ia.index_q = base + l.index_q;
     ia.index_scale = base + l.index_scale;
     ia.weights = base + l.weights;
@@ -654,16 +663,18 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     s.kv_cache = a->kv_cache;
     s.capacity = a->capacity;
     s.lists = kind.ratio != 0 ? lists : nullptr;
+    s.chunks = chunks;
     s.q = qc;
     s.sink = a->attn_sink;
     s.out = o;
     s.indices = reinterpret_cast<int*>(base + l.indices);
     V5_TRY(sparse_attention(k, s, stream));
     // (9) Inverse RoPE of the output, WO-A, WO-B, FP32 all-reduce, bf16.
-    V5_TRY(rope_rows(o, 8192, static_cast<long long>(F) * 8192, o, 8192, static_cast<long long>(F) * 8192, 32, rope,
-                     pf, 1, F, true, stream));
+    V5_TRY(rope_rows(o, 8192, static_cast<long long>(F) * 8192, o, 8192, static_cast<long long>(F) * 8192, heads,
+                     rope, pf, 1, F, true, stream));
     WoArgs w{};
     w.rows = F;
+    w.groups = groups;
     w.o = o;
     w.wo_a = a->wo_a;
     w.wo_a_scale = a->wo_a_scale;

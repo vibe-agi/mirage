@@ -241,6 +241,43 @@ std::uint16_t cpu_partial(const std::uint16_t* logit /*[16], stride*/, long long
   return bf16_rn(((acc[0] + acc[1]) + acc[2]) + acc[3]);
 }
 std::uint16_t cpu_add(std::uint16_t a, std::uint16_t b) { return bf16_rn(bf(a) + bf(b)); }
+// Partial score of one TP4 row from its 8 BF16 logits (torch's order at 8 heads:
+// c == 1 lane tree 4, 2, 1; c >= 2 acc_i = (0 + x_i) + x_{i+4}, in-order combine).
+std::uint16_t cpu_partial8(const std::uint16_t* logit /*[8], stride*/, long long stride,
+                           const std::uint16_t* weights, int count) {
+  float x[8];
+  for (int h = 0; h < 8; ++h) {
+    const float w = bf(bf16_rn(bf(weights[h]) * 0x1p-6F));
+    x[h] = bf(bf16_rn(torch_relu(bf(logit[h * stride])) * w));
+  }
+  if (count == 1) {
+    float s[8];
+    for (int h = 0; h < 8; ++h) s[h] = 0.0F + x[h];
+    if (negative) {  // the increasing-offset (ROCm) tree
+      for (int offset = 1; offset < 8; offset <<= 1)
+        for (int h = 0; h + offset < 8; h += 2 * offset) s[h] = s[h] + s[h + offset];
+      return bf16_rn(s[0]);
+    }
+    for (int offset = 4; offset > 0; offset >>= 1)
+      for (int h = 0; h < offset; ++h) s[h] = s[h] + s[h + offset];
+    return bf16_rn(s[0]);
+  }
+  float acc[4];
+  for (int i = 0; i < 4; ++i) acc[i] = (0.0F + x[i]) + x[i + 4];
+  if (negative) return bf16_rn(((acc[0] + acc[2]) + acc[1]) + acc[3]);
+  return bf16_rn(((acc[0] + acc[1]) + acc[2]) + acc[3]);
+}
+// The R4 BF16 fold of the ranks' partials: v = bf16(v + p_r) from p_0.
+std::uint16_t cpu_fold(const std::uint16_t* parts, int ranks) {
+  if (negative) {  // reversed rank order
+    std::uint16_t v = parts[ranks - 1];
+    for (int r = ranks - 2; r >= 0; --r) v = bf16_rn(bf(v) + bf(parts[r]));
+    return v;
+  }
+  std::uint16_t v = parts[0];
+  for (int r = 1; r < ranks; ++r) v = bf16_rn(bf(v) + bf(parts[r]));
+  return v;
+}
 
 // torch top-k set: key desc, index asc; returned ascending.
 std::vector<int> cpu_topk(const std::vector<std::uint32_t>& keys, int k) {
@@ -360,13 +397,15 @@ void test_logits() {
 
 struct IndexProblem {
   int rows;  // stored index-K rows
+  int heads = 16;  // index heads per query row (TP2 16, TP4 8)
   std::vector<std::uint16_t> keys, q, w;
   Buffer<std::uint16_t> kd, qd, wd;
-  void make(Rng& r, int n_rows, int queries, bool fp4) {
+  void make(Rng& r, int n_rows, int queries, bool fp4, int heads_per_query = 16) {
     rows = n_rows;
+    heads = heads_per_query;
     keys.assign(static_cast<std::size_t>(rows) * 128, 0);
-    q.assign(static_cast<std::size_t>(queries) * 16 * 128, 0);
-    w.assign(static_cast<std::size_t>(queries) * 16, 0);
+    q.assign(static_cast<std::size_t>(queries) * heads * 128, 0);
+    w.assign(static_cast<std::size_t>(queries) * heads, 0);
     Fp4Vector v;
     for (int t = 0; t < rows; ++t) {
       if (fp4) {
@@ -376,7 +415,7 @@ struct IndexProblem {
         for (int d = 0; d < 128; ++d) keys[static_cast<std::size_t>(t) * 128 + d] = random_bf16(r, 12);
       }
     }
-    for (int i = 0; i < queries * 16; ++i) {
+    for (int i = 0; i < queries * heads; ++i) {
       if (fp4) {
         fp4_vector(r, -2, &v);
         std::memcpy(&q[static_cast<std::size_t>(i) * 128], v.bits, 256);
@@ -396,14 +435,16 @@ struct IndexProblem {
 
 // CPU partial scores of query s over its visible rows, from GPU logits.
 std::vector<std::uint16_t> cpu_partial_row(const IndexProblem& p, int s, int count) {
-  Buffer<std::uint16_t> qs(16 * 128);
-  CUDA_OK(cudaMemcpy(qs.ptr, p.qd.ptr + static_cast<std::size_t>(s) * 16 * 128, 16 * 256,
-                     cudaMemcpyDeviceToDevice));
+  const int h = p.heads;
+  Buffer<std::uint16_t> qs(static_cast<std::size_t>(h) * 128);
+  CUDA_OK(cudaMemcpy(qs.ptr, p.qd.ptr + static_cast<std::size_t>(s) * h * 128,
+                     static_cast<std::size_t>(h) * 256, cudaMemcpyDeviceToDevice));
   std::vector<std::uint16_t> out(count);
   if (count == 0) return out;
-  const auto logits = pinned_logits(p.kd, count, qs, 1, 16);
+  const auto logits = pinned_logits(p.kd, count, qs, 1, h);
   for (int t = 0; t < count; ++t)
-    out[t] = cpu_partial(&logits[t], count, &p.w[static_cast<std::size_t>(s) * 16], count);
+    out[t] = h == 16 ? cpu_partial(&logits[t], count, &p.w[static_cast<std::size_t>(s) * 16], count)
+                     : cpu_partial8(&logits[t], count, &p.w[static_cast<std::size_t>(s) * 8], count);
   return out;
 }
 
@@ -618,6 +659,187 @@ void test_fused() {
   }
 }
 
+// TP4: one rank's 8 index heads (decode, column tiles, batch and candidate
+// kernels) against the CPU model of torch's 8-head order, wide-exponent and FP4
+// data (the 8-head rule is derived, not yet probed against torch; --negative
+// perturbs it), and the four ranks fused == the R4 fold of the four partials.
+void test_partial8() {
+  Rng r(12);
+  const std::vector<long long> positions = quick
+      ? std::vector<long long>{0, 1, 2, 64, 1025, 16391}
+      : std::vector<long long>{0, 1, 2, 3, 62, 63, 64, 65, 127, 128, 511, 512, 513, 1025, 1026,
+                               4095, 16391, 16392, 65539, 131000};
+  for (int variant = 0; variant < 4; ++variant) {
+    const int ratio = 1 + (variant & 1);
+    const bool fp4 = variant < 2;
+    IndexProblem p;
+    p.make(r, static_cast<int>((positions.back() + 1) / ratio), 1, fp4, 8);
+    Buffer<std::uint16_t> out(p.rows + 200);
+    for (long long pos : positions) {
+      const int count = static_cast<int>((pos + 1) / ratio);
+      const auto ref = cpu_partial_row(p, 0, count);
+      CUDA_OK(cudaMemset(out.ptr, 0x55, out.count * 2));
+      const int col_end = count + 100;
+      CUDA_OK(mirage_v41_indexer_partial_scores_heads(8, p.qd.ptr, p.wd.ptr, 1, p.kd.ptr, p.rows,
+                                                      ratio, nullptr, pos, 0, col_end, out.ptr, 0,
+                                                      nullptr));
+      CUDA_OK(cudaDeviceSynchronize());
+      const auto got = out.download(col_end + 50);
+      long long bad = 0;
+      for (int t = 0; t < count; ++t) bad += !same_bits(got[t], ref[t]);
+      for (int t = count; t < col_end; ++t) bad += got[t] != 0xff80;
+      for (int t = col_end; t < col_end + 50; ++t) bad += got[t] != 0x5555;
+      expect(bad == 0, "TP4 decode partial scores (8 heads) == CPU", pos * 10 + ratio);
+    }
+  }
+  for (int ratio : {1, 2}) {  // batch kernel, 11 and 40 consecutive queries
+    for (long long p0 : {0LL, 3LL, 500LL, 2040LL}) {
+      for (int queries : {11, 40}) {
+        IndexProblem p;
+        p.make(r, static_cast<int>((p0 + queries) / ratio) + 3, queries, p0 % 2 == 0, 8);
+        const int b = 1, e = p.rows, stride = e - b + 5;
+        Buffer<std::uint16_t> out(static_cast<std::size_t>(queries) * stride);
+        CUDA_OK(mirage_v41_indexer_partial_scores_heads(8, p.qd.ptr, p.wd.ptr, queries, p.kd.ptr,
+                                                        p.rows, ratio, nullptr, p0, b, e, out.ptr,
+                                                        stride, nullptr));
+        CUDA_OK(cudaDeviceSynchronize());
+        const auto got = out.download(out.count);
+        long long bad = 0;
+        for (int s = 0; s < queries; ++s) {
+          const int count = std::min(static_cast<int>((p0 + s + 1) / ratio), p.rows);
+          const auto ref = cpu_partial_row(p, s, count);
+          for (int t = b; t < e; ++t) {
+            const std::uint16_t v = got[static_cast<std::size_t>(s) * stride + t - b];
+            bad += t < count ? !same_bits(v, ref[t]) : v != 0xff80;
+          }
+        }
+        expect(bad == 0, "TP4 batch partial scores (8 heads) == CPU", p0 * 100 + queries * 2 + ratio);
+      }
+    }
+  }
+  {  // candidate kernel == the dense CPU rows at the candidate positions
+    const long long pos = 40000;
+    const int count = static_cast<int>(pos + 1);
+    IndexProblem p;
+    p.make(r, count, 1, false, 8);
+    const auto ref = cpu_partial_row(p, 0, count);
+    const int nb = (count + 7) / 8;
+    std::vector<int> blocks(2048, 0), counts(1);
+    std::vector<int> pick;
+    for (int j = 0; j < nb && static_cast<int>(pick.size()) < 2047; j += 2) pick.push_back(j);
+    if (pick.back() != nb - 1) pick.push_back(nb - 1);
+    counts[0] = static_cast<int>(pick.size());
+    std::copy(pick.begin(), pick.end(), blocks.begin());
+    Buffer<int> bd(blocks.size()), cd(1);
+    bd.upload(blocks);
+    cd.upload(counts);
+    Buffer<std::uint16_t> out(2048 * 8);
+    CUDA_OK(cudaMemset(out.ptr, 0x33, out.count * 2));
+    CUDA_OK(mirage_v41_indexer_partial_scores_candidates_heads(8, p.qd.ptr, p.wd.ptr, 1, p.kd.ptr,
+                                                               p.rows, 1, nullptr, pos, bd.ptr,
+                                                               2048, cd.ptr, 2048, out.ptr,
+                                                               2048 * 8, nullptr));
+    CUDA_OK(cudaDeviceSynchronize());
+    const auto got = out.download(out.count);
+    long long bad = 0;
+    for (int j = 0; j < counts[0]; ++j)
+      for (int rr = 0; rr < 8; ++rr) {
+        const long long position = static_cast<long long>(blocks[j]) * 8 + rr;
+        const std::uint16_t v = got[static_cast<std::size_t>(j) * 8 + rr];
+        bad += position < count ? !same_bits(v, ref[position]) : v != 0xff80;
+      }
+    for (int e = counts[0] * 8; e < 2048 * 8; ++e) bad += got[e] != 0x3333;
+    expect(bad == 0, "TP4 candidate partial scores (8 heads) == dense CPU", bad);
+  }
+  // Four ranks fused == fold_partials(four 8-head partials) == the CPU R4 fold.
+  for (int variant = 0; variant < 4; ++variant) {
+    const int ratio = 1 + (variant & 1);
+    const bool fp4 = variant < 2;
+    for (int queries : {1, 11, 37}) {
+      const long long p0 = queries == 1 ? 70000 : 3000;
+      IndexProblem p;  // rows 0 .. 4n - 1: rank r's queries at r * n (same keys)
+      p.make(r, static_cast<int>((p0 + queries) / ratio) + 2, 4 * queries, fp4, 8);
+      const void* q[4];
+      const void* w[4];
+      for (int k = 0; k < 4; ++k) {
+        q[k] = p.qd.ptr + static_cast<std::size_t>(k) * queries * 8 * 128;
+        w[k] = p.wd.ptr + static_cast<std::size_t>(k) * queries * 8;
+      }
+      const int b = queries == 1 ? 0 : 1, e = p.rows, stride = e - b + 3;
+      const std::size_t n = static_cast<std::size_t>(queries) * stride;
+      Buffer<std::uint16_t> part0(n), part1(n), part2(n), part3(n), folded(n), fused(n);
+      std::uint16_t* parts[4] = {part0.ptr, part1.ptr, part2.ptr, part3.ptr};
+      CUDA_OK(cudaMemset(folded.ptr, 0x44, n * 2));
+      CUDA_OK(cudaMemset(fused.ptr, 0x44, n * 2));
+      for (int k = 0; k < 4; ++k)
+        CUDA_OK(mirage_v41_indexer_partial_scores_heads(8, q[k], w[k], queries, p.kd.ptr, p.rows,
+                                                        ratio, nullptr, p0, b, e, parts[k], stride,
+                                                        nullptr));
+      for (int s = 0; s < queries; ++s) {
+        const void* rows[4];
+        for (int k = 0; k < 4; ++k) rows[k] = parts[k] + static_cast<std::size_t>(s) * stride;
+        CUDA_OK(mirage_v41_indexer_fold_partials(rows, 4, folded.ptr + static_cast<std::size_t>(s) * stride,
+                                                 e - b, nullptr));
+      }
+      CUDA_OK(mirage_v41_indexer_scores_world(4, q, w, queries, p.kd.ptr, p.rows, ratio, nullptr,
+                                              p0, b, e, fused.ptr, stride, nullptr));
+      CUDA_OK(cudaDeviceSynchronize());
+      const auto f = fused.download(n), fo = folded.download(n);
+      expect(fo == f, "TP4 fused scores == fold of four partials", p0 * 100 + queries * 4 + variant);
+      std::vector<std::vector<std::uint16_t>> host(4, std::vector<std::uint16_t>(n));
+      for (int k = 0; k < 4; ++k)
+        CUDA_OK(cudaMemcpy(host[k].data(), parts[k], n * 2, cudaMemcpyDeviceToHost));
+      long long bad = 0;
+      for (int s = 0; s < queries; ++s)
+        for (int t = 0; t < e - b; ++t) {
+          const std::size_t i = static_cast<std::size_t>(s) * stride + t;
+          const std::uint16_t four[4] = {host[0][i], host[1][i], host[2][i], host[3][i]};
+          bad += !same_bits(fo[i], cpu_fold(four, 4));
+        }
+      expect(bad == 0, "TP4 fold of four partials == CPU R4", bad);
+    }
+  }
+  {  // fused candidates, ratio 1
+    const long long pos = 30000;
+    const int queries = 3;
+    IndexProblem p;
+    p.make(r, static_cast<int>(pos + queries), 4 * queries, false, 8);
+    std::vector<int> blocks(queries * 2048), counts(queries);
+    for (int s = 0; s < queries; ++s) {
+      const int c = static_cast<int>(pos + s + 1), nb = (c + 7) / 8;
+      std::vector<int> pick;
+      for (int j = 0; j < nb && static_cast<int>(pick.size()) < 2047; j += 1 + s) pick.push_back(j);
+      if (pick.back() != nb - 1) pick.push_back(nb - 1);
+      counts[s] = static_cast<int>(pick.size());
+      std::copy(pick.begin(), pick.end(), blocks.begin() + s * 2048);
+    }
+    Buffer<int> bd(blocks.size()), cd(queries);
+    bd.upload(blocks);
+    cd.upload(counts);
+    const std::size_t n = static_cast<std::size_t>(queries) * 2048 * 8;
+    Buffer<std::uint16_t> part0(n), part1(n), part2(n), part3(n), folded(n), fused(n);
+    std::uint16_t* parts[4] = {part0.ptr, part1.ptr, part2.ptr, part3.ptr};
+    const void* q[4];
+    const void* w[4];
+    for (int k = 0; k < 4; ++k) {
+      q[k] = p.qd.ptr + static_cast<std::size_t>(k) * queries * 8 * 128;
+      w[k] = p.wd.ptr + static_cast<std::size_t>(k) * queries * 8;
+      CUDA_OK(cudaMemset(parts[k], 0, n * 2));
+      CUDA_OK(mirage_v41_indexer_partial_scores_candidates_heads(
+          8, q[k], w[k], queries, p.kd.ptr, p.rows, 1, nullptr, pos, bd.ptr, 2048, cd.ptr, 2048,
+          parts[k], 2048 * 8, nullptr));
+    }
+    CUDA_OK(cudaMemset(fused.ptr, 0, n * 2));
+    const void* folded_in[4] = {part0.ptr, part1.ptr, part2.ptr, part3.ptr};
+    CUDA_OK(mirage_v41_indexer_fold_partials(folded_in, 4, folded.ptr, static_cast<long long>(n), nullptr));
+    CUDA_OK(mirage_v41_indexer_scores_candidates_world(4, q, w, queries, p.kd.ptr, p.rows, 1, nullptr,
+                                                       pos, bd.ptr, 2048, cd.ptr, 2048, fused.ptr,
+                                                       2048 * 8, nullptr));
+    CUDA_OK(cudaDeviceSynchronize());
+    expect(folded.download(n) == fused.download(n), "TP4 fused candidate scores == fold of four partials");
+  }
+}
+
 void test_reduce() {
   Rng r(3);
   const int n = 300001;
@@ -638,6 +860,25 @@ void test_reduce() {
   long long bad = 0;
   for (int i = 0; i < n; ++i) bad += !same_bits(got[i], cpu_add(a[i], b[i]));
   expect(bad == 0, "all-reduce emulation", bad);
+  // Four ranks (R4): v = bf16(v + p_r) in rank order.
+  std::vector<std::uint16_t> c4(n), d4(n);
+  for (int i = 0; i < n; ++i) {
+    c4[i] = random_bf16(r, 30);
+    d4[i] = i % 997 == 3 ? static_cast<std::uint16_t>(c4[i] ^ 0x8000) : random_bf16(r, 30);
+  }
+  Buffer<std::uint16_t> cd(n), dd(n);
+  cd.upload(c4);
+  dd.upload(d4);
+  const void* parts[4] = {ad.ptr, bd.ptr, cd.ptr, dd.ptr};
+  CUDA_OK(mirage_v41_indexer_fold_partials(parts, 4, od.ptr, n, nullptr));
+  CUDA_OK(cudaDeviceSynchronize());
+  const auto got4 = od.download(n);
+  bad = 0;
+  for (int i = 0; i < n; ++i) {
+    const std::uint16_t four[4] = {a[i], b[i], c4[i], d4[i]};
+    bad += !same_bits(got4[i], cpu_fold(four, 4));
+  }
+  expect(bad == 0, "R4 all-reduce emulation (four ranks)", bad);
 }
 
 // Score vectors for the selection tests.
@@ -940,6 +1181,7 @@ int main(int argc, char** argv) {
     const char* name;
     void (*run)();
   } tests[] = {{"logits", test_logits}, {"partial", test_partial}, {"fused", test_fused},
+               {"partial8", test_partial8},
                {"reduce", test_reduce},
                {"topk", test_topk},     {"blocks", test_blocks},   {"lists", test_lists},
                {"state", test_state},   {"rope", test_rope}};

@@ -120,35 +120,38 @@ struct IndexerArgs {
   bool candidate_source;      // layer 20
   bool uses_candidates;       // layers 24, 28, 32, 36
   int p0, rows;               // the full rows (queries) at positions p0 .. p0 + rows - 1
-  int rank;                   // scores the rows with owner(p) == rank (world 1: every row)
+  int world;                  // 2 or 4: the owner rule and the index-head shares
+  int rank;                   // scores the rows with owner(p) == rank (no hooks: every row)
+  const MirageV41IndexerWorldOps* world_ops;  // the fused scorers at world 4
   const void* x;              // bf16 [rows][5120] attention-norm rows
   const void* q_fp8;          // e4m3 [rows][1280] quantized q_norm rows
   const void* q_scale;        // ue8m0 [rows][40]
-  const void* index_wq_b;     // fp8 [4096][1280] (both halves; half h = rows h * 2048)
+  const void* index_wq_b;     // fp8 [4096][1280] (every share; share h = rows h * 4096 / world)
   const void* index_wq_b_scale;  // ue8m0 [128][40]
   const void* weights_proj;   // bf16 [32][5120]
   const float* rope;          // YaRN table
   const void* keys;           // bf16 index keys of the KV source
   int* lists;                 // int32 [rows][512] out (-1 padded): every row after the gather
   int* candidates;            // int32 [rows][2048]: out at layer 20, in at 24/28/32/36 (owned rows)
-  int owned;                  // indexer_owned_rows(rows): rows per half of the q / weights scratch
-  void* index_q;              // scratch bf16 [2][owned][16][128]
-  void* index_scale;          // scratch ue8m0 [2][owned][16][4]
-  void* weights;              // scratch bf16 [2][owned][16]
+  int owned;                  // >= indexer_owned_rows(rows, world): rows per share of the scratch
+  void* index_q;              // scratch bf16 [world][owned][32 / world][128]
+  void* index_scale;          // scratch ue8m0 [world][owned][32 / world][4]
+  void* weights;              // scratch bf16 [world][owned][32 / world]
   void* scores;               // scratch: indexer_scores_bytes(rows); after the tiles, the gather staging
   int* counts;                // scratch int32 [owned]
   int* block_counts;          // scratch int32 [owned]
   void* candidate_scratch;    // kMirageV41CandidateScratchBytes (256-aligned)
   void* topk_scratch;         // kMirageV41TopkScratchBytes (256-aligned)
   void* gemm_scratch;         // fp8_gemm_scratch_bytes(owned, 1280)
-  MirageV41AllGather all_gather;  // nullptr: world 1
+  MirageV41AllGather all_gather;  // nullptr: one GPU scores every owner's rows
   void* collective;
 };
 // The most full rows one rank owns among `rows` consecutive positions
-// (owner(p) = (p / 2048) % 2): 2,048 for spans of 4,096 rows.
-int indexer_owned_rows(int rows);
+// (owner(p) = (p / 2048) % world): 2,048 for spans of 4,096 rows; at most the
+// world-2 count.
+int indexer_owned_rows(int rows, int world);
 // The Indexer's score region: the capped score tile, or the lists gather staging
-// [2][owned][512] int32 if that is larger.
+// [world][owned][512] int32 if that is larger (the maximum over worlds 2 and 4).
 std::size_t indexer_scores_bytes(int rows);
 cudaError_t indexer(const MirageV41Prefill& k, const IndexerArgs& a, cudaStream_t stream);
 // rows[r][i] = -1 for counts[r] <= i < width.
@@ -165,9 +168,10 @@ struct SparseArgs {
   const void* kv_cache;  // bf16 [capacity][512] compressed rows (null for window layers)
   int capacity;
   const int* lists;      // int32 [rows][512] compressed keys (null for window layers)
-  const void* q;         // bf16 [2][rows][16][512] chunk-major queries
-  const float* sink;     // fp32 [32]
-  void* out;             // bf16 [2][rows][16][512]
+  int chunks;            // 16-head chunks of the rank: 2 (world 2) or 1 (world 4)
+  const void* q;         // bf16 [chunks][rows][16][512] chunk-major queries
+  const float* sink;     // fp32 [16 chunks]
+  void* out;             // bf16 [chunks][rows][16][512]
   int* indices;          // scratch: sparse_scratch_bytes(rows)
 };
 std::size_t sparse_scratch_bytes(int rows);
@@ -176,18 +180,19 @@ cudaError_t sparse_attention(const MirageV41Prefill& k, const SparseArgs& a, cud
 // ---- WO-A / WO-B (prefill_wo_v41.cu) ----------------------------------------------
 struct WoArgs {
   int rows;
-  void* o;               // writable bf16 [2][rows][16][512], inverse RoPE applied; 1017 Q/DQ in place
-  const void* wo_a;       // fp8 e4m3 [4][1024][4096]
-  const void* wo_a_scale; // ue8m0 [128][128] (32 x 32 blocks)
-  const void* wo_b;       // fp8 [5120][4096]
-  const void* wo_b_scale; // ue8m0 [160][128]
-  void* o_lora;           // scratch bf16 [rows][4096]
-  void* o_fp8;            // scratch e4m3 [rows][4096]
-  void* o_scale;          // scratch ue8m0 [rows][128]
+  int groups;            // local o-groups G: 4 (world 2) or 2 (world 4)
+  void* o;               // writable bf16 [G / 2][rows][16][512], inverse RoPE applied; 1017 Q/DQ in place
+  const void* wo_a;       // fp8 e4m3 [G][1024][4096]
+  const void* wo_a_scale; // ue8m0 [32 G][128] (32 x 32 blocks)
+  const void* wo_b;       // fp8 [5120][1024 G]
+  const void* wo_b_scale; // ue8m0 [160][32 G]
+  void* o_lora;           // scratch bf16 [rows][1024 G]
+  void* o_fp8;            // scratch e4m3 [rows][1024 G]
+  void* o_scale;          // scratch ue8m0 [rows][32 G]
   void* partial;          // scratch bf16 [rows][5120]
   float* partial32;       // scratch fp32 [rows][5120]
   void* gemm_scratch;     // fp8_gemm_scratch_bytes(rows, 4096)
-  void* out;              // bf16 [rows][5120]: reduced sum (default BF16 AR; see wo())
+  void* out;              // bf16 [rows][5120]: reduced sum (world 2 default BF16 AR, world 4 FP32; see wo())
   MirageV41AllReduce all_reduce;
   void* collective;
   mirage::backends::deepseek_v41_ffn::V41AttentionProfile attention_profile{

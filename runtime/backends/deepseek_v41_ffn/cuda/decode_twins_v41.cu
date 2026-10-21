@@ -219,11 +219,19 @@ extern "C" cudaError_t mirage_v41_act_quant_inplace(void* x, void* scale_bytes, 
 extern "C" cudaError_t mirage_v41_attention_input_quant(void* attended, void* temporary_scale_bytes,
                                                         int rows, std::uint32_t profile,
                                                         cudaStream_t stream) {
+  return mirage_v41_attention_input_quant_heads(attended, temporary_scale_bytes, rows, 32, profile,
+                                                stream);
+}
+
+extern "C" cudaError_t mirage_v41_attention_input_quant_heads(void* attended,
+                                                              void* temporary_scale_bytes, int rows,
+                                                              int heads, std::uint32_t profile,
+                                                              cudaStream_t stream) {
   using namespace mirage::backends::deepseek_v41_ffn;
   if (!valid_attention_profile(static_cast<V41AttentionProfile>(profile))) return cudaErrorInvalidValue;
-  if (rows < 1 || rows > 65536) return cudaErrorInvalidValue;
+  if (rows < 1 || rows > 65536 || (heads != 32 && heads != 16)) return cudaErrorInvalidValue;
   if (profile == static_cast<std::uint32_t>(V41AttentionProfile::september_v1)) return cudaSuccess;
-  return mirage_v41_act_quant_inplace(attended, temporary_scale_bytes, rows, 16384, stream);
+  return mirage_v41_act_quant_inplace(attended, temporary_scale_bytes, rows, heads * 512, stream);
 }
 
 extern "C" cudaError_t mirage_v41_mhc_dot(const float* fn, const float* flat, float* partial,

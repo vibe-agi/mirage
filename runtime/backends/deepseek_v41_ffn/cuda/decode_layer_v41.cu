@@ -1,4 +1,4 @@
-// One TP2 rank's decode step of one DeepSeek-V4.1 attention layer over the
+// One TP rank's (world 2 or 4) decode step of one DeepSeek-V4.1 attention layer over the
 // rank-local Plan's session state; C ABI and semantics:
 // include/mirage/backends/deepseek_v41_ffn/decode_layer_v41.h. Composes the
 // gated entry points (scores, candidates, top-k, lists, twin) and adds only
@@ -36,6 +36,8 @@ struct Step {
   int c = 0;          // visible compressed rows
   int k = 0;          // min(512, c)
   int split = 0;      // window rows of the list: 1 at p = 0, else 128
+  int index_heads = 0;      // 32 / world
+  int attention_heads = 0;  // 64 / world
   bool index = false; // this layer selects (an index source)
   bool select = false;  // an index source with c > 512: scores + all-reduce + top-k
   MirageV41DecodeWorkspace ws{};
@@ -43,7 +45,7 @@ struct Step {
 };
 
 cudaError_t plan(const MirageV41DecodeLayer* l, Step* s) {
-  if (!l || !s || l->position < 0 || l->max_positions < 1 ||
+  if (!l || !s || (l->world != 2 && l->world != 4) || l->position < 0 || l->max_positions < 1 ||
       l->max_positions > MIRAGE_V41_MAX_POSITIONS || l->position >= l->max_positions ||
       mirage_v41_layer_kind(l->layer, &s->kind) != 0 ||
       mirage_v41_decode_workspace(static_cast<std::uint64_t>(l->max_positions), &s->ws) != 0 ||
@@ -53,6 +55,8 @@ cudaError_t plan(const MirageV41DecodeLayer* l, Step* s) {
     return cudaErrorInvalidValue;
   const MirageV41LayerKind& kind = s->kind;
   s->base = static_cast<unsigned char*>(l->workspace);
+  s->index_heads = 32 / l->world;
+  s->attention_heads = 64 / l->world;
   s->split = l->position == 0 ? 1 : kWindow;
   if (kind.ratio == 0) return cudaSuccess;
   s->rows = static_cast<int>(l->max_positions / kind.ratio);
@@ -103,8 +107,8 @@ extern "C" cudaError_t mirage_v41_decode_layer_scores(const MirageV41DecodeLayer
     const int* blocks = static_cast<const int*>(l.candidates);
     const int max_blocks = max_candidate_blocks(s.c);
     void* out = ws_ptr(s, s.ws.compact);
-    const cudaError_t launched = mirage_v41_indexer_partial_scores_candidates(
-        l.index_q, l.index_weights, 1, l.index_k, s.rows, s.kind.ratio, nullptr, l.position,
+    const cudaError_t launched = mirage_v41_indexer_partial_scores_candidates_heads(
+        s.index_heads, l.index_q, l.index_weights, 1, l.index_k, s.rows, s.kind.ratio, nullptr, l.position,
         blocks, kTopBlocks, blocks + kTopBlocks, max_blocks, out, kBlockSize * max_blocks, stream);
     if (launched != cudaSuccess) return launched;
     *buffer = out;
@@ -112,8 +116,8 @@ extern "C" cudaError_t mirage_v41_decode_layer_scores(const MirageV41DecodeLayer
     return cudaSuccess;
   }
   void* out = ws_ptr(s, s.ws.scores);
-  const cudaError_t launched = mirage_v41_indexer_partial_scores(
-      l.index_q, l.index_weights, 1, l.index_k, s.rows, s.kind.ratio, nullptr, l.position, 0, s.c,
+  const cudaError_t launched = mirage_v41_indexer_partial_scores_heads(
+      s.index_heads, l.index_q, l.index_weights, 1, l.index_k, s.rows, s.kind.ratio, nullptr, l.position, 0, s.c,
       out, s.c, stream);
   if (launched != cudaSuccess) return launched;
   *buffer = out;
@@ -171,8 +175,8 @@ extern "C" cudaError_t mirage_v41_decode_layer_attend(const MirageV41DecodeLayer
                                        length, 0, stream);
   if (status != cudaSuccess) return status;
   const int topk_length = s.split + (compressed ? s.k : 0);
-  return mirage_v41_sparse_attention_split(
-      l.sink, l.window_kv, s.split, compressed ? l.compressed_kv : nullptr,
+  return mirage_v41_sparse_attention_split_heads(
+      s.attention_heads, l.sink, l.window_kv, s.split, compressed ? l.compressed_kv : nullptr,
       compressed ? s.c : 0, l.out, l.q, list, topk_length, 1, ws_ptr(s, s.ws.attention_scratch),
       s.ws.total - s.ws.attention_scratch, stream);
 }

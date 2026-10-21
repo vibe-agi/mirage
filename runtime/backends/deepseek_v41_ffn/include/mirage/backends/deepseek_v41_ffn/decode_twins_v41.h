@@ -29,6 +29,11 @@ cudaError_t mirage_v41_act_quant_inplace(void* x, void* scale_bytes, int rows, i
 // bytes. Callers reuse o_fp8 [rows][4096], before quant_o_lora overwrites it.
 cudaError_t mirage_v41_attention_input_quant(void* attended, void* temporary_scale_bytes, int rows,
                                              std::uint32_t profile, cudaStream_t stream);
+// The same over rows of `heads` x 512 columns: 32 heads (TP2, the entry above) or 16 (TP4:
+// attended [rows][8192], [rows][256] scale bytes).
+cudaError_t mirage_v41_attention_input_quant_heads(void* attended, void* temporary_scale_bytes,
+                                                   int rows, int heads, std::uint32_t profile,
+                                                   cudaStream_t stream);
 
 // The decode mHC projection at tokens == 1: mixes[24] =
 // cublasGemmEx(T, N, 24, 1, 20480, fn FP32 [24][20480], flat FP32 [20480],

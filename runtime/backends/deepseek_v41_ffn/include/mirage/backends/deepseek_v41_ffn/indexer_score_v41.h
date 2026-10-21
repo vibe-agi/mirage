@@ -1,13 +1,14 @@
 /* Contract "R-idx" for DeepSeek-V4.1-Flash (GB10, sm_121): the pinned Indexer
- * score of one TP2 rank. One implementation (cuda/indexer_score_v41.cu) serves
+ * score of one TP rank (world 2: 16 index heads; world 4: 8). One
+ * implementation (cuda/indexer_score_v41.cu) serves
  * decode, the M-row prefill (every row equals its decode step) and the
  * official-reference hook (ctypes on libmirage_deepseek_v41_long_context.so).
  *
- * Official decode path (inference/model.py, Indexer.forward, 16 local heads):
+ * Official decode path (inference/model.py, Indexer.forward, 32 / world local heads):
  *   weights     = weights_proj(x) * (softmax_scale * n_heads^-0.5)   (= * 2^-6)
  *   index_score = einsum("bshd,btd->bsht", q, index_k[:c])            <- R-idx
  *   index_score = (relu_(index_score) * weights[..., None]).sum(dim=2)
- *   all_reduce(index_score)                                          (BF16, 2 ranks)
+ *   all_reduce(index_score)                                          (BF16, world ranks)
  * with c = (p + 1) // ratio for the query at position p.
  *
  * Pinned logit (replaces the einsum, whose cuBLAS kernel and bits change with
@@ -19,18 +20,40 @@
  * Everything after the logit is the official arithmetic (torch 2.13, GB10):
  *   w'[h]   = bf16(float(w[h]) * 2^-6)
  *   x[h]    = bf16(relu(logit[h]) * w'[h])          (relu keeps NaN)
- *   part[t] = bf16(sum over the rank's 16 heads) in torch's reduction order for
- *             a contiguous [1, 1, 16, c] BF16 tensor summed over dim 2:
+ *   part[t] = bf16(sum over the rank's H heads) in torch's reduction order for
+ *             a contiguous [1, 1, H, c] BF16 tensor summed over dim 2
+ *             (ATen/native/cuda/Reduce.cuh, vt0 = 4, float accumulation):
+ *             H = 16 (world 2):
  *               c == 1: lane tree  s_h = 0 + x_h; s_h += s_{h+8}; += s_{h+4};
  *                       += s_{h+2}; s_0 += s_1
  *               c >= 2: four accumulators acc_i = (((0 + x_i) + x_{i+4}) +
  *                       x_{i+8}) + x_{i+12}; ((acc0 + acc1) + acc2) + acc3
- *   score   = bf16(part_rank0 + part_rank1)         (the BF16 all-reduce; the
- *             exact sum rounded once, what NCCL's bf16 sum returns for 2 ranks)
- * Derivation and GPU probes: docs/plans/deepseek-v41-long-context.md.
+ *             H = 8 (world 4), the same two schedules at 8 inputs per output:
+ *               c == 1: block_x_reduce over 8 lanes (decreasing offsets):
+ *                       s_h = 0 + x_h; s_h += s_{h+4}; += s_{h+2}; s_0 += s_1
+ *               c >= 2: one thread per output, vt0 = 4 accumulators over 8
+ *                       inputs: acc_i = (0 + x_i) + x_{i+4};
+ *                       ((acc0 + acc1) + acc2) + acc3
+ *   score   = the BF16 all-reduce of the world's partials in rank order with
+ *             one rounding after every FP32 add (R4: v = bf16(v + part_r) from
+ *             v = part_0); at world 2 bf16(part_rank0 + part_rank1), the exact
+ *             sum rounded once, what NCCL's bf16 sum returns for 2 ranks
+ * Derivation and GPU probes (16 heads): docs/plans/deepseek-v41-long-context.md.
+ * 8 heads, derived with the same method from torch's reduction (torch 2.14.1
+ * ATen/native/cuda/Reduce.cuh, sum_functor<bf16, float> with vt0 = 4): the
+ * product tensor is contiguous [b, s, H, c]; at c == 1 the reduced dim is the
+ * fastest one, setup_reduction_config gives block_width = last_pow2(8) = 8,
+ * step_input = 8, so each lane holds 0 + x_h (its other three accumulators
+ * stay +0 and combine exactly) and block_x_reduce shuffles with offsets
+ * dim_x / 2 = 4, 2, 1 (the non-ROCm decreasing loop); at c >= 2 block.x runs
+ * over the c outputs, values_per_thread = 8 < min(16 * block_height, 256) so
+ * no warp split, and thread_reduce_impl loads inputs 0..3 then 4..7 into its
+ * four accumulators. The 16-head rules above are the same derivation at 16
+ * inputs and are GPU-probed; the 8-head rules still need the same probe
+ * (official torch functions on tie-targeted inputs, v41_long_context_test).
  *
- * Tensors are device memory. q bf16 [queries][16][128] (after RoPE and FP4
- * simulation), weights bf16 [queries][16] (raw weights_proj output: the 2^-6
+ * Tensors are device memory. q bf16 [queries][H][128] (after RoPE and FP4
+ * simulation), weights bf16 [queries][H] (raw weights_proj output: the 2^-6
  * scale is applied here, inputs are not modified), keys bf16 [rows][128] (the
  * index-K array of the source layer, row g = compressed group g).
  * The position of query s is (cursor ? *(const uint64_t*)cursor : position) + s,
@@ -67,6 +90,14 @@ cudaError_t mirage_v41_indexer_partial_scores(const void* q, const void* weights
                                               const void* cursor, long long position,
                                               int col_begin, int col_end, void* out,
                                               int out_stride, cudaStream_t stream);
+/* The same for a rank of `heads` index heads: 16 (world 2, the entry above) or
+ * 8 (world 4). */
+cudaError_t mirage_v41_indexer_partial_scores_heads(int heads, const void* q, const void* weights,
+                                                    int queries, const void* keys, int rows,
+                                                    int ratio, const void* cursor,
+                                                    long long position, int col_begin,
+                                                    int col_end, void* out, int out_stride,
+                                                    cudaStream_t stream);
 
 /* Rank-local partial scores of the candidate positions only (layers 24, 28,
  * 32 and 36; ratio 1): blocks int32 [queries][block_stride] = the ascending
@@ -79,11 +110,19 @@ cudaError_t mirage_v41_indexer_partial_scores_candidates(
     const void* q, const void* weights, int queries, const void* keys, int rows, int ratio,
     const void* cursor, long long position, const void* blocks, int block_stride,
     const void* block_counts, int max_blocks, void* out, int out_stride, cudaStream_t stream);
+cudaError_t mirage_v41_indexer_partial_scores_candidates_heads(
+    int heads, const void* q, const void* weights, int queries, const void* keys, int rows,
+    int ratio, const void* cursor, long long position, const void* blocks, int block_stride,
+    const void* block_counts, int max_blocks, void* out, int out_stride, cudaStream_t stream);
 
 /* Single-GPU emulation of the BF16 all-reduce of two ranks:
  * out[i] = bf16(float(a[i]) + float(b[i])), i < count (out may alias a or b). */
 cudaError_t mirage_v41_indexer_add_partials(const void* a, const void* b, void* out,
                                             long long count, cudaStream_t stream);
+/* ... of 2 to 4 ranks (R4): v = parts[0][i]; v = bf16(float(v) + float(parts[r][i]))
+ * for r = 1 .. ranks - 1; out may alias parts[0]. */
+cudaError_t mirage_v41_indexer_fold_partials(const void* const* parts, int ranks, void* out,
+                                             long long count, cudaStream_t stream);
 
 /* Both ranks fused: the all-reduced score in one pass over the keys, bit for
  * bit add_partials(partial(q0, w0), partial(q1, w1)) (q0/w0 = rank 0's 16 heads,
@@ -99,6 +138,19 @@ cudaError_t mirage_v41_indexer_scores(const void* q0, const void* w0, const void
                                       cudaStream_t stream);
 cudaError_t mirage_v41_indexer_scores_candidates(
     const void* q0, const void* w0, const void* q1, const void* w1, int queries, const void* keys,
+    int rows, int ratio, const void* cursor, long long position, const void* blocks,
+    int block_stride, const void* block_counts, int max_blocks, void* out, int out_stride,
+    cudaStream_t stream);
+/* Every rank fused at world 2 (the entries above) or 4: q[r] / w[r] are rank r's
+ * 32 / world heads ([queries][32 / world][128] / [queries][32 / world]); bit for
+ * bit fold_partials(partial(q[0], w[0]), ..., partial(q[world - 1], w[world - 1])). */
+cudaError_t mirage_v41_indexer_scores_world(int world, const void* const* q, const void* const* w,
+                                            int queries, const void* keys, int rows, int ratio,
+                                            const void* cursor, long long position,
+                                            int col_begin, int col_end, void* out,
+                                            int out_stride, cudaStream_t stream);
+cudaError_t mirage_v41_indexer_scores_candidates_world(
+    int world, const void* const* q, const void* const* w, int queries, const void* keys,
     int rows, int ratio, const void* cursor, long long position, const void* blocks,
     int block_stride, const void* block_counts, int max_blocks, void* out, int out_stride,
     cudaStream_t stream);

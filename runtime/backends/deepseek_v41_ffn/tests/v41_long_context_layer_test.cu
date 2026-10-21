@@ -33,7 +33,7 @@
 // The index path itself is gated against official torch by
 // runtime/experiments/deepseek_v41/long_context/check_official.py.
 // Usage: v41_long_context_layer_test [--cubin=csa2.cubin]
-//        [--only=order|twin|layers|split|decode|bench|prefill|rows]
+//        [--only=order|twin|layers|split|decode|decode4|bench|prefill|rows]
 //        [--positions=a,b,..]
 #include "mirage/backends/deepseek_v41_ffn/candidates_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_layer_v41.h"
@@ -220,10 +220,11 @@ struct Csa2 {
     CU_OK(cuModuleGetFunction(&fn, module, "sparse_attn_kernel__kernel"));
     CU_OK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 86016));
   }
-  // One rank: 32 heads as two 16-head launches (the admitted TP2 contract).
+  // One rank: 32 heads as two 16-head launches (the admitted TP2 contract), or
+  // `chunks` launches (TP4: 16 heads, one launch).
   void rank(const float* sink, const std::uint16_t* kv, std::uint16_t* out, const std::uint16_t* q,
-            const int* list, int n, int topk, cudaStream_t stream = nullptr) const {
-    for (int chunk = 0; chunk < 2; ++chunk) {
+            const int* list, int n, int topk, cudaStream_t stream = nullptr, int chunks = 2) const {
+    for (int chunk = 0; chunk < chunks; ++chunk) {
       CUdeviceptr s = reinterpret_cast<CUdeviceptr>(sink + 16 * chunk);
       CUdeviceptr k = reinterpret_cast<CUdeviceptr>(kv);
       CUdeviceptr o = reinterpret_cast<CUdeviceptr>(out + 16 * 512 * chunk);
@@ -524,8 +525,12 @@ void test_layers(const Csa2& csa2, const std::vector<long long>& positions) {
 // order 0, 2, 3, 20, 21, 24, 25 (window-only, ratio-2 source + reuse, candidate
 // source + reuse, candidate user + reuse). References: the raw entry points for
 // the scores, the CPU model for top-k and candidates, and the cubin over the
-// official concatenation [window; compressed] with the official list.
-void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
+// official concatenation [window; compressed] with the official list. World 2:
+// two ranks of 16 index heads / 32 attention heads, the two-rank BF16 sum;
+// world 4 (--only=decode4): four ranks of 8 / 16, the R4 fold of the partials
+// (mirage_v41_indexer_fold_partials) and one cubin launch per rank.
+void test_decode(const Csa2& csa2, const std::vector<long long>& positions, int world = 2) {
+  const int index_heads = 32 / world, attention_heads = 64 / world, chunks = attention_heads / 16;
   const long long n_max = 1048576;
   const int rows2 = static_cast<int>(n_max / 2), rows20 = static_cast<int>(n_max);
   Buffer<std::uint16_t> kv20(static_cast<std::size_t>(rows20) * 512);
@@ -540,33 +545,54 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
                                   ring21.ptr, ring24.ptr, ring25.ptr};
   // per rank: index q / weights of the index sources 2, 20, 24; attention q and
   // sinks of every layer; top-k states of 2, 20, 24; layer 20's candidates
-  Rank index_in[2][3];
-  Buffer<std::uint16_t> q_attn(2 * kLayers * 32 * 512);
-  Buffer<float> sinks(2 * kLayers * 32);
-  Buffer<int> topk_state(2 * 3 * 512);
-  Buffer<unsigned char> candidates_a(65536), candidates_b(65536);
-  unsigned char* candidates[2] = {candidates_a.ptr, candidates_b.ptr};
+  Rank index_in[4][3];
+  Buffer<std::uint16_t> q_attn(4 * kLayers * 32 * 512);
+  Buffer<float> sinks(4 * kLayers * 32);
+  Buffer<int> topk_state(4 * 3 * 512);
+  Buffer<unsigned char> candidates_a(65536), candidates_b(65536), candidates_c(65536),
+      candidates_d(65536);
+  unsigned char* candidates[4] = {candidates_a.ptr, candidates_b.ptr, candidates_c.ptr,
+                                  candidates_d.ptr};
   const unsigned long long ws_bytes = mirage_v41_decode_layer_workspace_bytes(n_max);
-  Buffer<unsigned char> ws_a(ws_bytes), ws_b(ws_bytes);
-  unsigned char* ws[2] = {ws_a.ptr, ws_b.ptr};
-  Buffer<std::uint16_t> out(2 * 32 * 512), out_ref(2 * 32 * 512);
-  Buffer<std::uint16_t> part0(n_max), part1(n_max), dense(n_max);
+  Buffer<unsigned char> ws_a(ws_bytes), ws_b(ws_bytes), ws_c(ws_bytes), ws_d(ws_bytes);
+  unsigned char* ws[4] = {ws_a.ptr, ws_b.ptr, ws_c.ptr, ws_d.ptr};
+  Buffer<std::uint16_t> out(4 * 32 * 512), out_ref(4 * 32 * 512);
+  Buffer<std::uint16_t> part0(n_max), part1(n_max), part2(n_max), part3(n_max), dense(n_max);
+  std::uint16_t* parts[4] = {part0.ptr, part1.ptr, part2.ptr, part3.ptr};
   Buffer<std::uint16_t> concat(static_cast<std::size_t>(n_max + 128) * 512);
   Buffer<int> official_list(640);
-  for (int r = 0; r < 2; ++r)
+  for (int r = 0; r < world; ++r)
     for (int l = 0; l < 3; ++l) {
-      fill(index_in[r][l].index_q.ptr, 16 * 128, 9100 + r * 10 + l, 1);
-      fill(index_in[r][l].weights.ptr, 16, 9200 + r * 10 + l, 0, 3);
+      fill(index_in[r][l].index_q.ptr, static_cast<long long>(index_heads) * 128,
+           9100 + r * 10 + l + (world == 4 ? 1000 : 0), 1);
+      fill(index_in[r][l].weights.ptr, index_heads, 9200 + r * 10 + l + (world == 4 ? 1000 : 0), 0,
+           3);
     }
   fill(q_attn.ptr, q_attn.count, 9300, 0, 2);
   {
-    std::vector<float> v(2 * kLayers * 32);
+    std::vector<float> v(4 * kLayers * 32);
     for (std::size_t i = 0; i < v.size(); ++i) v[i] = 0.0625F * static_cast<float>(i % 13) - 0.4F;
     CUDA_OK(cudaMemcpy(sinks.ptr, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
   }
-  std::printf("decode helper: workspace %llu B per call (N = %lld)\n", ws_bytes, n_max);
+  std::printf("decode helper (world %d): workspace %llu B per call (N = %lld)\n", world, ws_bytes,
+              n_max);
   {  // argument checks
     MirageV41DecodeLayer bad{};
+    bad.world = 3;
+    bad.layer = 2;
+    bad.position = 5;
+    bad.max_positions = n_max;
+    bad.window_kv = ring[1];
+    bad.compressed_kv = kv2.ptr;
+    bad.topk = topk_state.ptr;
+    bad.q = q_attn.ptr;
+    bad.sink = sinks.ptr;
+    bad.out = out.ptr;
+    bad.workspace = ws[0];
+    bad.workspace_bytes = ws_bytes;
+    expect(mirage_v41_decode_layer_attend(&bad, nullptr) == cudaErrorInvalidValue,
+           "decode helper rejects world 3");
+    bad.world = world;
     bad.layer = 2;
     bad.position = 5;
     bad.max_positions = n_max;
@@ -605,11 +631,12 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
       const int c = kind.ratio == 0 ? 0 : (ratio2 ? c2 : c20);
       const int source = kind.index_source == 2 ? 0 : kind.index_source == 20 ? 1 : 2;
       const bool index = kind.ratio != 0 && kind.index_source == layer;
-      MirageV41DecodeLayer args[2]{};
-      void* buffer[2] = {nullptr, nullptr};
-      long long count[2] = {-1, -1};
-      for (int r = 0; r < 2; ++r) {
+      MirageV41DecodeLayer args[4]{};
+      void* buffer[4] = {nullptr, nullptr, nullptr, nullptr};
+      long long count[4] = {-1, -1, -1, -1};
+      for (int r = 0; r < world; ++r) {
         MirageV41DecodeLayer& a = args[r];
+        a.world = world;
         a.layer = layer;
         a.position = p;
         a.max_positions = n_max;
@@ -622,7 +649,7 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
         a.candidates = layer >= 20 && index ? candidates[r] : nullptr;
         a.q = q_attn.ptr + (static_cast<std::size_t>(r) * kLayers + i) * 32 * 512;
         a.sink = sinks.ptr + (r * kLayers + i) * 32;
-        a.out = out.ptr + r * 32 * 512;
+        a.out = out.ptr + r * attention_heads * 512;
         a.workspace = ws[r];
         a.workspace_bytes = ws_bytes;
         CUDA_OK(mirage_v41_decode_layer_scores(&a, &buffer[r], &count[r], nullptr));
@@ -630,28 +657,35 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
       const bool select = index && c > 512;
       const long long expected_count =
           !select ? 0 : (kind.uses_candidates ? 8LL * std::min(2048, (c + 7) / 8) : c);
-      expect(count[0] == expected_count && count[1] == expected_count, "decode helper count",
-             p * 100 + layer);
-      if (count[0] > 0) {  // the in-place BF16 all-reduce of the two ranks
-        auto* b0 = static_cast<std::uint16_t*>(buffer[0]);
-        auto* b1 = static_cast<std::uint16_t*>(buffer[1]);
+      for (int r = 0; r < world; ++r)
+        expect(count[r] == expected_count, "decode helper count", p * 100 + layer);
+      if (count[0] > 0) {  // the in-place all-reduce of the ranks (two: a + b; four: R4)
         if (!kind.uses_candidates) {  // rank partials == the raw entry point
-          for (int r = 0; r < 2; ++r)
-            CUDA_OK(mirage_v41_indexer_partial_scores(
-                index_in[r][source].index_q.ptr, index_in[r][source].weights.ptr, 1,
+          for (int r = 0; r < world; ++r)
+            CUDA_OK(mirage_v41_indexer_partial_scores_heads(
+                index_heads, index_in[r][source].index_q.ptr, index_in[r][source].weights.ptr, 1,
                 ratio2 ? ik2.ptr : ik20.ptr, ratio2 ? rows2 : rows20, kind.ratio, nullptr, p, 0,
-                c, r ? part1.ptr : part0.ptr, 0, nullptr));
+                c, parts[r], 0, nullptr));
           CUDA_OK(cudaDeviceSynchronize());
-          std::vector<std::uint16_t> h0(c), h1(c);
-          CUDA_OK(cudaMemcpy(h0.data(), b0, static_cast<std::size_t>(c) * 2, cudaMemcpyDeviceToHost));
-          CUDA_OK(cudaMemcpy(h1.data(), b1, static_cast<std::size_t>(c) * 2, cudaMemcpyDeviceToHost));
-          expect(h0 == part0.download(c) && h1 == part1.download(c),
-                 "decode helper partial scores == raw entry", p * 100 + layer);
+          bool equal = true;
+          for (int r = 0; r < world; ++r) {
+            std::vector<std::uint16_t> h(c);
+            CUDA_OK(cudaMemcpy(h.data(), buffer[r], static_cast<std::size_t>(c) * 2,
+                               cudaMemcpyDeviceToHost));
+            std::vector<std::uint16_t> want(c);
+            CUDA_OK(cudaMemcpy(want.data(), parts[r], static_cast<std::size_t>(c) * 2,
+                               cudaMemcpyDeviceToHost));
+            equal = equal && h == want;
+          }
+          expect(equal, "decode helper partial scores == raw entry", p * 100 + layer);
         }
-        CUDA_OK(mirage_v41_indexer_add_partials(b0, b1, b0, count[0], nullptr));
-        CUDA_OK(cudaMemcpy(b1, b0, static_cast<std::size_t>(count[0]) * 2, cudaMemcpyDeviceToDevice));
+        const void* folded[4] = {buffer[0], buffer[1], buffer[2], buffer[3]};
+        CUDA_OK(mirage_v41_indexer_fold_partials(folded, world, buffer[0], count[0], nullptr));
+        for (int r = 1; r < world; ++r)
+          CUDA_OK(cudaMemcpy(buffer[r], buffer[0], static_cast<std::size_t>(count[0]) * 2,
+                             cudaMemcpyDeviceToDevice));
       }
-      for (int r = 0; r < 2; ++r) CUDA_OK(mirage_v41_decode_layer_attend(&args[r], nullptr));
+      for (int r = 0; r < world; ++r) CUDA_OK(mirage_v41_decode_layer_attend(&args[r], nullptr));
       CUDA_OK(cudaDeviceSynchronize());
       // the index source's positions: CPU model on the all-reduced scores
       if (index) {
@@ -667,7 +701,7 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
           ref = cpu_topk(keys, 512);
           if (kind.candidate_source) {
             blocks20 = cpu_blocks(sc, c);
-            for (int r = 0; r < 2; ++r) {
+            for (int r = 0; r < world; ++r) {
               std::vector<int> st(2049);
               CUDA_OK(cudaMemcpy(st.data(), candidates[r], st.size() * 4, cudaMemcpyDeviceToHost));
               const int nb = st[2048];
@@ -678,11 +712,12 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
           }
         } else {
           // dense layer-24 scores from the raw entries, masked by the CPU blocks
-          for (int r = 0; r < 2; ++r)
-            CUDA_OK(mirage_v41_indexer_partial_scores(
-                index_in[r][source].index_q.ptr, index_in[r][source].weights.ptr, 1, ik20.ptr,
-                rows20, 1, nullptr, p, 0, c, r ? part1.ptr : part0.ptr, 0, nullptr));
-          CUDA_OK(mirage_v41_indexer_add_partials(part0.ptr, part1.ptr, dense.ptr, c, nullptr));
+          for (int r = 0; r < world; ++r)
+            CUDA_OK(mirage_v41_indexer_partial_scores_heads(
+                index_heads, index_in[r][source].index_q.ptr, index_in[r][source].weights.ptr, 1,
+                ik20.ptr, rows20, 1, nullptr, p, 0, c, parts[r], 0, nullptr));
+          const void* folded[4] = {part0.ptr, part1.ptr, part2.ptr, part3.ptr};
+          CUDA_OK(mirage_v41_indexer_fold_partials(folded, world, dense.ptr, c, nullptr));
           const auto s24 = dense.download(c);
           std::vector<std::uint32_t> masked(c, 0x007f);
           for (int b : blocks20)
@@ -699,7 +734,7 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
             }
           expect(bad == 0, "decode helper compact scores == dense", p);
         }
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < world; ++r) {
           const auto st = topk_state.download(ref.size(), (r * 3 + source) * 512);
           expect(st == ref, "decode helper top-k state == CPU", p * 100 + layer * 2 + r);
         }
@@ -719,19 +754,21 @@ void test_decode(const Csa2& csa2, const std::vector<long long>& positions) {
                            cudaMemcpyDeviceToDevice));
       CUDA_OK(cudaMemcpy(official_list.ptr, official.data(), official.size() * 4,
                          cudaMemcpyHostToDevice));
-      for (int r = 0; r < 2; ++r)
-        csa2.rank(sinks.ptr + (r * kLayers + i) * 32, concat.ptr, out_ref.ptr + r * 32 * 512,
+      for (int r = 0; r < world; ++r)
+        csa2.rank(sinks.ptr + (r * kLayers + i) * 32, concat.ptr,
+                  out_ref.ptr + r * attention_heads * 512,
                   q_attn.ptr + (static_cast<std::size_t>(r) * kLayers + i) * 32 * 512,
-                  official_list.ptr, window_rows + c, len);
+                  official_list.ptr, window_rows + c, len, nullptr, chunks);
       CUDA_OK(cudaDeviceSynchronize());
-      const auto a = out.download(out.count), b = out_ref.download(out_ref.count);
+      const std::size_t compared = static_cast<std::size_t>(world) * attention_heads * 512;
+      const auto a = out.download(compared), b = out_ref.download(compared);
       long long bad = 0;
       for (std::size_t e = 0; e < a.size(); ++e) bad += a[e] != b[e];
       expect(bad == 0, "decode helper attention bytes == cubin over the official concatenation",
              p * 100 + layer);
     }
-    std::printf("p=%lld: decode helper layers 0/2/3/20/21/24/25 (c2=%d c20=%d, %zu blocks) ok=%s\n",
-                p, c2, c20, blocks20.size(), failures ? "NO" : "yes");
+    std::printf("p=%lld: decode helper (world %d) layers 0/2/3/20/21/24/25 (c2=%d c20=%d, %zu blocks) ok=%s\n",
+                p, world, c2, c20, blocks20.size(), failures ? "NO" : "yes");
   }
 }
 
@@ -1367,11 +1404,13 @@ int main(int argc, char** argv) {
   if (only.empty() || only == "twin") test_twin(csa2);
   if (only.empty() || only == "layers") test_layers(csa2, positions);
   if (only.empty() || only == "split") test_split();
-  if (only.empty() || only == "decode")
-    test_decode(csa2, custom_positions ? positions
-                                       : std::vector<long long>{0, 1, 2, 126, 127, 128, 511, 512,
-                                                                513, 1023, 1024, 1025, 1026, 16392,
-                                                                65540, 131000, 1048000, 1048575});
+  const std::vector<long long> decode_positions =
+      custom_positions ? positions
+                       : std::vector<long long>{0, 1, 2, 126, 127, 128, 511, 512, 513, 1023, 1024,
+                                                1025, 1026, 16392, 65540, 131000, 1048000, 1048575};
+  if (only.empty() || only == "decode") test_decode(csa2, decode_positions, 2);
+  // TP4 (four ranks of 8 index heads / 16 attention heads, R4 score fold).
+  if (only.empty() || only == "decode4") test_decode(csa2, decode_positions, 4);
   if (only == "bench") bench(csa2);
   if (only == "prefill") bench_prefill();
   if (only == "rows") bench_rows(csa2);
