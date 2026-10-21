@@ -368,6 +368,12 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
   require(collectives != nullptr && collectives->at("steady_state") == true &&
               u64(collectives->at("bytes"), "collectives") >= tp4::r4_staging_bytes,
           "memory budget must declare cuda_context_collectives covering the R4 staging (world x 8 MiB)");
+  // Four resident 1,048,576-position banks (the cursor frontend's four
+  // histories; world 4 has no parked side-slot mode).
+  const auto* bank = term(budget, "runtime_state_bank");
+  require(bank != nullptr && bank->at("steady_state") == true && u64(bank->at("bytes"), "runtime_state_bank") > 0 &&
+              u64(profile.at("side_slots"), "side_slots") == 0 && u64(profile.at("side_positions"), "side_positions") == 0,
+          "TP4 serves four resident banks: the budget needs runtime_state_bank (resident_states=4) and side_slots=0");
   const auto* engram_term = term(budget, "engram_row_cache");
   require(engram_term != nullptr &&
               u64(engram_term->at("bytes"), "engram_row_cache") == (rank == 0 ? tp4::engram_row_cache_bytes : 0),

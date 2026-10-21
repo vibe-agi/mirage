@@ -146,7 +146,7 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
                {"integrity", {{"activation", "verified-model-binding"}, {"fault", "retained-fd"}}}};
   J profile{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-profile"}, {"tp_world", 4}, {"tp_rank", rank},
             {"host", std::string(tp4::hosts[rank])}, {"attention_profile", "flash_1017_v1"}, {"kernel_layout_sha256", layout_sha},
-            {"positions", tp4::positions}, {"side_slots", 3}, {"side_positions", 131072}, {"expert_block_count", 15360},
+            {"positions", tp4::positions}, {"side_slots", 0}, {"side_positions", 0}, {"expert_block_count", 15360},
             {"slot_bytes", format.slot_bytes}, {"slot_count", 15360}, {"stream_slots", 384}, {"full_expert_residency", true},
             {"derivation_inputs", {{"mem_total_bytes", mem_total}, {"tp_rank", rank}}}};
   J control{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-build-control"}, {"model_id", std::string(tp4::model_id)},
@@ -285,6 +285,10 @@ int main() {
     check(rewritten, "control.json replaced during registration");
   }
   // Target schema.
+  // MIRAGE_TP4_FIXTURE_DIR keeps one admitted group (tp4/tp4_target.py
+  // must rebuild the same target.json from its stages).
+  if (const char* keep = std::getenv("MIRAGE_TP4_FIXTURE_DIR"); keep != nullptr && *keep != '\0')
+    static_cast<void>(make_group(keep));
   rejects_target(root, [](J& t) { t["tp_world"] = 2; }, "world 2");
   rejects_target(root, [](J& t) { t["package_sha256"].erase(3); }, "three package digests");
   rejects_target(root, [](J& t) { t["kernel_id"] = "deepseek_v41.nvfp4_routed_expert.colsplit4.v1"; }, "NVFP4 kernel id");
@@ -300,6 +304,10 @@ int main() {
   rejects_rank(root, 0, [](auto, J&, J&, J& b, J&, J&, J&) { b["terms"][7]["bytes"] = tp4::r4_staging_bytes - 1; },
                "collectives term below the R4 staging");
   rejects_rank(root, 1, [](auto, J&, J&, J& b, J&, J&, J&) { b["terms"][6]["bytes"] = 1; }, "Engram cache on a follower");
+  rejects_rank(root, 3, [](auto, J&, J&, J&, J&, J& f, J&) { f["side_slots"] = 3; f["side_positions"] = 131072; },
+               "parked side slots instead of four resident banks");
+  rejects_rank(root, 2, [](auto, J&, J&, J& b, J&, J&, J&) { b["terms"][2]["name"] = "plan_buffers_main_slot"; },
+               "no resident state bank");
   rejects_rank(root, 0, [](auto, J&, J&, J& b, J&, J&, J&) { b["external_baseline_bytes"] = 3'000'000'000ULL; },
                "missing 8 GiB host reserve");
   rejects_rank(root, 2, [](auto, J& p, J&, J&, J&, J&, J&) { p["nodes"][1]["kernel_id"] = "deepseek_v41.attention.window.tp2_local_h16x2.v2"; },
