@@ -11,7 +11,22 @@ target_compile_features(mirage_tp2_serving PUBLIC cxx_std_20)
 target_include_directories(mirage_tp2_serving PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mirage_tp2_serving PUBLIC
   mirage_expert_transport mirage_session_backend_service Threads::Threads)
+# star_connection (tp2_link.cpp) derives per-link identities with SHA-256.
+target_include_directories(mirage_tp2_serving PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+target_link_libraries(mirage_tp2_serving PRIVATE mirage_sha256)
 target_compile_options(mirage_tp2_serving PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+# The R4 fold kernels and staging allocation of SpmdCollective at world > 2
+# (r4_fold.hpp / r4_fold.cu). CUDA builds only; NCCL targets link it.
+get_property(mirage_tp2_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+if("CUDA" IN_LIST mirage_tp2_languages)
+  find_package(CUDAToolkit REQUIRED)
+  add_library(mirage_tp2_r4_cuda STATIC r4_fold.cu)
+  target_include_directories(mirage_tp2_r4_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(mirage_tp2_r4_cuda PUBLIC CUDA::cudart)
+  target_compile_options(mirage_tp2_r4_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+endif()
 
 # Host-only: rank 0 and rank 1 replicas over the in-process link with a toy
 # state store and model (commands, checkpoints, rollback, chunks, layer-major
@@ -51,6 +66,14 @@ target_compile_options(mirage_tp2_joint_protocol_test PRIVATE -Wall -Wextra -Wpe
 add_test(NAME mirage_tp2_joint_protocol_test COMMAND mirage_tp2_joint_protocol_test)
 set_tests_properties(mirage_tp2_joint_protocol_test PROPERTIES TIMEOUT 30)
 
+# Host-only: the R4 rank-ordered fold (r4_fold.hpp, shared with the CUDA
+# kernel) against an independent reference, world 2..8, special values.
+add_executable(mirage_tp2_r4_fold_test tests/r4_fold_test.cpp)
+target_link_libraries(mirage_tp2_r4_fold_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_r4_fold_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_tp2_r4_fold_test COMMAND mirage_tp2_r4_fold_test)
+set_tests_properties(mirage_tp2_r4_fold_test PROPERTIES TIMEOUT 60)
+
 # Exercise the actual native collective lifecycle with an instrumented peer
 # and CPU NCCL C interface. Uses real TP2 deadline helpers; Linux owns the
 # socket-close implementation, so no POLLRDHUP compatibility shim is needed.
@@ -61,4 +84,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_options(mirage_tp2_spmd_lifecycle_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME mirage_tp2_spmd_lifecycle_test COMMAND mirage_tp2_spmd_lifecycle_test)
   set_tests_properties(mirage_tp2_spmd_lifecycle_test PROPERTIES TIMEOUT 10)
+
+  # World 4 on one host: SpmdCollective bootstrap/close proofs/fail-stop over
+  # localhost TCP (CPU NCCL interface), loopback R4 collectives, and the
+  # SessionStar control plane with three followers over localhost TCP.
+  add_executable(mirage_tp2_n_rank_test tests/n_rank_test.cpp)
+  target_include_directories(mirage_tp2_n_rank_test BEFORE PRIVATE tests/fake_nccl)
+  target_link_libraries(mirage_tp2_n_rank_test PRIVATE mirage_tp2_serving)
+  target_compile_options(mirage_tp2_n_rank_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  add_test(NAME mirage_tp2_n_rank_test COMMAND mirage_tp2_n_rank_test)
+  set_tests_properties(mirage_tp2_n_rank_test PROPERTIES TIMEOUT 60)
 endif()

@@ -69,7 +69,16 @@ struct CollectiveHooks final {
   // Tensor-parallel world size. Default 2 (today's TP2 / colsplit2). Callers that
   // build NCCL hooks for N>2 must set this; serve paths that still assume pair
   // geometry keep checking world==2 at their own gates.
+  // At world > 2 all_reduce_bf16/fp32 are R4 (tp2_serving/r4_fold.hpp: the
+  // rank-ordered fold ((x0 + x1) + x2) + x3, BF16 rounded after every add)
+  // and all_gather_fp32's output holds world * count floats in rank order.
   std::uint32_t world{2};
+  // Optional broadcast (nullptr: not provided): every rank's output receives
+  // the root's `bytes` input bytes, bit-preserving (no +0 normalization; the
+  // caller applies the value+0 rule where R4 of one non-zero is meant). In
+  // place when input == output; a non-root input is not read (may be null).
+  // Args: opaque, input, output, bytes, root, stream.
+  bool (*broadcast)(void*, const void*, void*, std::size_t, std::uint32_t, void*) noexcept {};
 };
 
 struct PrefillGateInputs final {

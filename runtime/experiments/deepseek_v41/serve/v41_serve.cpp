@@ -13,9 +13,13 @@
 //   mirage_deepseek_v41_serve ACTIVATION --prefill-gate TOPOLOGY
 //       (V8's layer-major prefill gate, serve/prefill_bindings.hpp)
 // TOPOLOGY:
-//   --cluster LOCAL_IP PEER_IP PORT KEY DEPLOYMENT CONNECTION
+//   --cluster LOCAL_IP[,..] PEER_IP[,..] PORT[,..] KEY DEPLOYMENT CONNECTION
 //       one rank per host (MIRAGE_V41_TP_RANK in [0, world); world from
-//       MIRAGE_V41_TP_WORLD, default 2, even only; >2 needs multi-Spark R1/R2),
+//       MIRAGE_V41_TP_WORLD: 2 (default) or 4). Rank 0 lists one LOCAL_IP /
+//       PEER_IP / PORT per follower in rank order (world - 1 entries), a
+//       follower one entry (its link to rank 0); at world 4 every link's
+//       identity is derived from CONNECTION (tp2_serving::star_links). Rank 0
+//       sends every session command to every follower (SessionStar).
 //       NCCL collectives over the private link (unless set: NCCL_PROTO=Simple,
 //       NCCL_RUNTIME_CONNECT=0, NCCL_MAX_NCHANNELS=16; see run_cluster), PORT =
 //       the NCCL bootstrap, PORT + 1 = the session control link; rank 1 listens
@@ -663,7 +667,7 @@ class OwnerStore final : public model::ExpertStorePort {
     nvfp4_ = contract.kernel_id == "deepseek_v41.nvfp4_routed_expert.v1";
     colsplit_ = contract.kernel_id == native::colsplit::kernel_id;
     require(plan.max_sessions == 1 &&
-                activation_->tensor_parallel_world == tp2::kAdmittedTpWorld &&
+                activation_->tensor_parallel_world == tp2::kPairTpWorld &&
                 activation_->tensor_parallel_rank < activation_->tensor_parallel_world &&
                 (colsplit_ ? activation_->all_gather_fp32 != nullptr
                            : activation_->all_reduce_fp32 != nullptr),
@@ -1083,8 +1087,10 @@ struct Collectives final {
   bool (*all_gather_fp32)(void*, const void*, void*, std::size_t, void*) noexcept{};
   bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t,
                            void*) noexcept{};
-  // Mirrors Spmd/LoopbackCollective::world(); pair-only until multi-Spark R1.
+  // Mirrors Spmd/LoopbackCollective::world() (2 or 4).
   std::uint32_t world{2};
+  // Root-to-all bytes (SpmdCollective::broadcast; nullptr in loopback).
+  bool (*broadcast)(void*, const void*, void*, std::size_t, std::uint32_t, void*) noexcept{};
 };
 
 struct Rank final {
@@ -1597,7 +1603,7 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   hooks.label = "V4.1";
   hooks.position = [&session] { return session.snapshot().position; };
   hooks.poisoned = [&session, &prefill] { return session.snapshot().poisoned || prefill.joint_failed(); };
-  const std::uint64_t fail_at = rank == 1 ? test_fail_step() : 0;
+  const std::uint64_t fail_at = rank != 0 ? test_fail_step() : 0;
   hooks.step = [&session, &fail, fail_at, metrics, forwards = std::make_shared<std::uint64_t>(0)](
                    std::int64_t token, bool want) {
     try {
@@ -1951,7 +1957,12 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   v4s::TokenSampler sampler(nullptr, nullptr, v4s::full_logits_layout);
   std::vector<prefill::CheckpointTarget> targets;
   std::unique_ptr<RequestStats> stats;
-  if (!resident) stats = std::make_unique<RequestStats>(rank);
+  if (!resident) {
+    // RequestStats gathers a pair's counters (its buffers hold two ranks).
+    require(rank.activation->tensor_parallel_world == tp2::kPairTpWorld,
+            "V4.1 legacy (non-resident) serving is pair-only; world > 2 serves resident banks");
+    stats = std::make_unique<RequestStats>(rank);
+  }
   // Session owns diagnostics; neither error unwinding nor Rank teardown calls
   // the provider. Clean close is explicit after the replica has finished.
   std::unique_ptr<prefill::ResidentMetrics> metrics;
@@ -2074,7 +2085,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
             "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving and speculation off");
     require(!speculation.enabled || replica.can_speculate(),
             "MIRAGE_V41_SPECULATE=1 needs the verify path (this build has none)");
-    if (rank.rank == 1) {
+    if (rank.rank != 0) {
       const auto proof = replica.follow(*link, guard);
       log_speculation();
       if (metrics) metrics->close();
@@ -2192,7 +2203,8 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
           rank.activation.get(),
           {hooks.opaque, hooks.all_reduce_bf16, hooks.all_reduce_fp32, hooks.all_gather_fp32,
            hooks.side_gather_fp32, std::move(abort), max_words,
-           hooks.world},  // from Spmd/Loopback::world(); still 2 until R1
+           hooks.world,  // from Spmd/Loopback::world()
+           hooks.broadcast},
           activation};
 }
 
@@ -2210,7 +2222,8 @@ struct Arguments final {
   std::size_t new_tokens{};
   fs::path output;
   std::vector<std::int64_t> prompt;
-  std::optional<tp2::EndpointConfig> cluster;
+  // The --cluster endpoints (base connection identities; run_cluster binds them).
+  std::vector<tp2::EndpointConfig> cluster;
   std::optional<fs::path> loopback;
 };
 
@@ -2234,10 +2247,10 @@ Arguments parse(int argc, char** argv) {
   }
   for (std::size_t index = 0; index < args.size();) {
     if (args[index] == "--cluster") {
-      require(index + 6 < args.size() && !result.cluster, "--cluster needs 6 values");
-      result.cluster = tp2::endpoint_config(args[index + 1].data(), args[index + 2].data(),
-                                            args[index + 3].data(), args[index + 4].data(),
-                                            args[index + 5].data(), args[index + 6].data());
+      require(index + 6 < args.size() && result.cluster.empty(), "--cluster needs 6 values");
+      result.cluster = tp2::cluster_endpoints(args[index + 1].data(), args[index + 2].data(),
+                                              args[index + 3].data(), args[index + 4].data(),
+                                              args[index + 5].data(), args[index + 6].data());
       args.erase(args.begin() + static_cast<std::ptrdiff_t>(index),
                  args.begin() + static_cast<std::ptrdiff_t>(index + 7));
       continue;
@@ -2251,7 +2264,7 @@ Arguments parse(int argc, char** argv) {
     }
     ++index;
   }
-  require(static_cast<bool>(result.cluster) != static_cast<bool>(result.loopback),
+  require(!result.cluster.empty() != static_cast<bool>(result.loopback),
           "exactly one of --cluster and --loopback is required");
   require(args.size() >= 2,
           "usage: ACTIVATION (--generate N OUTPUT_DIR TOKEN... | --serve-session | --prefill-gate)");
@@ -2324,20 +2337,25 @@ std::uint64_t fnv1a(std::span<const std::int64_t> values) {
 int run_cluster(const Arguments& args) {
   const auto world = configured_world();
   const auto rank = configured_rank(world);
-  auto cluster=*args.cluster;
+  auto endpoints=args.cluster;
   std::optional<TargetManifestV1> bootstrap_target;
   if (const char* path=std::getenv("MIRAGE_TARGET_MANIFEST"); path!=nullptr && *path!='\0') {
     bootstrap_target=read_target_manifest(path);
     const auto& target=*bootstrap_target;
     if (prefill::attention_profile_for(target)==prefill::V41AttentionProfile::flash_1017_v1) {
-      const auto nonce=cluster.connection;
-      cluster.connection=prefill::native_target_connection(nonce,target);
-      std::cerr << "V4.1 native operator_connection=";
-      const auto hex=[](const auto& bytes) { std::string out; constexpr char digits[]="0123456789abcdef";
-        for (const auto byte:bytes) { const auto v=std::to_integer<unsigned>(byte); out+=digits[v>>4]; out+=digits[v&15]; } return out; };
-      std::cerr << hex(nonce) << " wire_connection=" << hex(cluster.connection) << std::endl;
+      // The base identity every link derives from (star_links below).
+      for (auto& endpoint:endpoints) {
+        const auto nonce=endpoint.connection;
+        endpoint.connection=prefill::native_target_connection(nonce,target);
+        std::cerr << "V4.1 native operator_connection=";
+        const auto hex=[](const auto& bytes) { std::string out; constexpr char digits[]="0123456789abcdef";
+          for (const auto byte:bytes) { const auto v=std::to_integer<unsigned>(byte); out+=digits[v>>4]; out+=digits[v&15]; } return out; };
+        std::cerr << hex(nonce) << " wire_connection=" << hex(endpoint.connection) << std::endl;
+      }
     }
   }
+  // Rank 0: one link per follower; a follower: its link to rank 0.
+  const auto links=tp2::star_links(std::move(endpoints),world,rank);
   // Official references and the service share one NCCL protocol. Every NCCL
   // connection (with its pinned proxy buffers) is made at communicator init,
   // not at a collective's first use, so it exists before activation measures
@@ -2356,8 +2374,8 @@ int run_cluster(const Arguments& args) {
             << " activation_deadline_s=" << tp2::activation_timeout().count() << std::endl;
   auto context = std::make_shared<Context>();
   using Collective = tp2::SpmdCollective<wire::PeerConnection>;
-  std::cerr << (rank == 1 ? "V4.1 TP2 rank 1 waiting for rank 0"
-                          : "V4.1 TP2 rank 0 connecting to rank 1")
+  std::cerr << (rank != 0 ? "V4.1 TP rank " + std::to_string(rank) + " waiting for rank 0"
+                          : "V4.1 TP rank 0 connecting to " + std::to_string(world - 1) + " follower(s)")
             << std::endl;
   tp2::FailStop fail_stop("V4.1 TP2 rank " + std::to_string(rank), std::cerr);
   // NCCL first: both ranks then activate concurrently (and any later prewarm
@@ -2369,8 +2387,10 @@ int run_cluster(const Arguments& args) {
   // shared weight reads per rank).
   const char* shared_split_text = std::getenv("MIRAGE_V41_SHARED_SPLIT");
   const bool shared_split = shared_split_text != nullptr && std::string_view(shared_split_text) == "1";
-  Collective collective(cluster, rank, shared_split, tp2::spmd_bootstrap_limits,
-                        tp2::ConnectRetry::until_deadline, world);
+  // World 4: R4 staging (world x 8 MiB device memory) is allocated here,
+  // before activation measures MemAvailable (Rule H).
+  Collective collective(links, rank, world, shared_split, &tp2::cuda_reduction_device(),
+                        tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline);
   std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready shared_split="
             << shared_split << " world=" << collective.world() << std::endl;
   // Until finish(): the peer's death (also during activation) or an NCCL
@@ -2383,7 +2403,7 @@ int run_cluster(const Arguments& args) {
   const Collectives hooks{&collective, &Collective::reduce_bf16, &Collective::reduce_fp32,
                           &Collective::gather_fp32,
                           shared_split ? &Collective::side_gather_fp32 : nullptr,
-                          collective.world()};
+                          collective.world(), &Collective::broadcast};
   auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate || args.joint_gate,
                                &bootstrap_target);
   const auto inputs =
@@ -2398,8 +2418,9 @@ int run_cluster(const Arguments& args) {
       // Memory Rule H4 on this host: either host can refuse or cancel; every rank independently aborts.
       tp2::MemoryGuard guard(tp2::MemoryGuard::limits_from_environment(),
                              "V4.1 TP2 rank " + std::to_string(rank), std::cerr);
-      std::unique_ptr<tp2::SessionLink> link =
-          std::make_unique<tp2::SessionLink>(cluster, rank);
+      std::unique_ptr<tp2::ControlLink> link;
+      if (rank == 0) link = std::make_unique<tp2::SessionStar>(links);
+      else link = std::make_unique<tp2::SessionLink>(links[0], rank);
       proof = run_session(*runtime, link.get(), inputs, &guard, fail, args.resident_gate);
     } else {
       const auto result = run_generation(*runtime, args.prompt, args.new_tokens, generate_passes());
@@ -2615,6 +2636,7 @@ int run_loopback(const Arguments& args) {
   // loopback samples eagerly (the same kernels and tokens, no graphs).
   setenv("MIRAGE_V4_SAMPLER_EAGER", "1", 1);
   const auto world = configured_world();
+  require(world == 2, "V4.1 --loopback runs world 2 (one follower Activation); set MIRAGE_V41_TP_WORLD=2");
   auto context = std::make_shared<Context>();
   tp2::LoopbackCollective collective(world);
   std::array<std::unique_ptr<Rank>, 2> ranks;
@@ -2701,7 +2723,7 @@ PipelineRankResources activate_pipeline_rank(const AdmittedPipelineRank& admitte
   const auto& projection=admitted.activation();
   auto context=std::make_shared<Context>();
   const Collectives collective{hooks.opaque,hooks.all_reduce_bf16,hooks.all_reduce_fp32,hooks.all_gather_fp32,
-                              hooks.side_gather_fp32,hooks.world};
+                              hooks.side_gather_fp32,hooks.world,hooks.broadcast};
   std::shared_ptr<Rank> owner=activate_resources(admitted.spec.tp_rank,projection.activation_manifest,
       context,collective,true,nullptr,&admitted);
   admitted.verify_unchanged();
@@ -2713,7 +2735,7 @@ PipelineRankResources activate_pipeline_rank(const AdmittedPipelineRank& admitte
 #ifndef MIRAGE_V41_PIPELINE_LIBRARY
 int main(int argc, char** argv) try {
   const auto args = parse(argc, argv);
-  return args.pipeline_target ? run_pipeline(args) : args.cluster ? run_cluster(args) : run_loopback(args);
+  return args.pipeline_target ? run_pipeline(args) : !args.cluster.empty() ? run_cluster(args) : run_loopback(args);
 } catch (const std::exception& error) {
   std::cerr << "V4.1 TP2 serve failed: " << error.what() << '\n';
   return 1;

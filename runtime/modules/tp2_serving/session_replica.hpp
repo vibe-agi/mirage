@@ -1,14 +1,17 @@
-// Protocol-v2 session serving for a two-rank (TP2) model, shared by the
-// DeepSeek-V4-0731 harness and the DeepSeek-V4.1 server. One persistent
-// ModelSession per rank carries the logical slots of a model-specific state
-// store (`States`, e.g. deepseek_v4_state::SessionStates: slot selection,
-// reset, checkpoints, exact rollback). Rank 0 serves the JSON-lines protocol
-// (SessionEngine in session_backend_service.hpp) and sends every state change
-// to rank 1 over a ControlLink before applying it locally; rank 1 replays the
-// same calls (follow()) so both ranks stay in collective lockstep, and checks
-// that both produced the same token (greedy or sampled) and position. A
-// sampled step carries the sampling parameters (three words), so the follower
-// draws with the same parameters from bit-identical logits.
+// Protocol-v2 session serving for a tensor-parallel model (2 or 4 ranks),
+// shared by the DeepSeek-V4-0731 harness and the DeepSeek-V4.1 server. One
+// persistent ModelSession per rank carries the logical slots of a
+// model-specific state store (`States`, e.g. deepseek_v4_state::SessionStates:
+// slot selection, reset, checkpoints, exact rollback). Rank 0 serves the
+// JSON-lines protocol (SessionEngine in session_backend_service.hpp) and sends
+// every state change to every follower over a ControlLink (SessionStar,
+// LoopbackLink) before applying it locally; each follower replays the same
+// calls (follow()) so all ranks stay in collective lockstep, and checks that
+// it produced the same token (greedy or sampled) and position. Every reply
+// (bank hello, joint READY/completion, command completion) is read from and
+// checked for each follower; health replies combine to the most constrained
+// host. A sampled step carries the sampling parameters (three words), so the
+// followers draw with the same parameters from bit-identical logits.
 //
 // States must provide (see v4_session_state.hpp): fork(t, s, p), slot_count(), capacity(s),
 // active(), select(s), reset(s, full), best(s, p), restore(p),
@@ -119,7 +122,7 @@ class SessionReplica final {
  public:
   using Kind = typename std::decay_t<decltype(std::declval<States&>().wanted(0))>::value_type;
 
-  // `link`: rank 0's link to rank 1 (null on rank 1 and on a single rank).
+  // `link`: rank 0's link to the followers (null on a follower and on a single rank).
   SessionReplica(States& states, ControlLink* link, ReplicaHooks hooks)
       : states_(states), link_(link), hooks_(std::move(hooks)) {
     require(static_cast<bool>(hooks_.position) && static_cast<bool>(hooks_.poisoned) &&
@@ -202,18 +205,23 @@ class SessionReplica final {
       joint_inflight_ = true;
       if (link_) {
         const auto expected = resident_joint_protocol::ready(sequence, input.size(), incoming);
-        const auto reply = link_->receive_reply();
-        require(reply.opcode == session_joint_ready && reply.flags == 0 && reply.position == at &&
-                    reply.values == std::vector<std::int64_t>(expected.begin(), expected.end()),
-                "joint READY differs");
+        for_each_follower([&](std::size_t follower) {
+          const auto reply = link_->receive_reply_from(follower);
+          require(reply.opcode == session_joint_ready && reply.flags == 0 && reply.position == at &&
+                      reply.values == std::vector<std::int64_t>(expected.begin(), expected.end()),
+                  "joint READY of " + follower_name(follower) + " differs");
+        });
       }
       auto result = hooks_.joint_step(input);
       finish_joint(input, result);
       if (link_) {
-        const auto reply = link_->receive_reply();
-        require(reply.opcode == session_joint_reply && reply.flags == 0 && reply.position == at &&
-                    reply.values == resident_joint_protocol::completion(sequence, incoming, result),
-                "joint completion differs");
+        const auto expected = resident_joint_protocol::completion(sequence, incoming, result);
+        for_each_follower([&](std::size_t follower) {
+          const auto reply = link_->receive_reply_from(follower);
+          require(reply.opcode == session_joint_reply && reply.flags == 0 && reply.position == at &&
+                      reply.values == expected,
+                  "joint completion of " + follower_name(follower) + " differs");
+        });
       }
       joint_inflight_ = false;
       if (on_token_step) for (std::size_t i = 0; i < input.size(); ++i) on_token_step();
@@ -255,9 +263,12 @@ class SessionReplica final {
     const auto hello = resident_protocol::hello(bank);
     if (link_) {
       link_->send(session_bank_hello, 0, 0, hello);
-      const auto reply = link_->receive_reply();
-      require(reply.opcode == session_bank_hello_reply && reply.flags == 0 &&
-                  reply.position == 0 && reply.values == hello, "resident hello reply differs");
+      for_each_follower([&](std::size_t follower) {
+        const auto reply = link_->receive_reply_from(follower);
+        require(reply.opcode == session_bank_hello_reply && reply.flags == 0 &&
+                    reply.position == 0 && reply.values == hello,
+                "resident hello reply of " + follower_name(follower) + " differs");
+      });
     }
     bank_ = std::move(bank);
   }
@@ -349,6 +360,8 @@ class SessionReplica final {
 
   // A synchronous observation at the current (possibly provisional) position.
   // Never resolve a pending verify or change steps, tokens, or close proof here.
+  // Every follower answers; the result is the most constrained host: the
+  // smallest available bytes, refuse or cancel when any follower says so.
   [[nodiscard]] std::optional<MemoryGuard::Snapshot> peer_memory() {
     CompletionScope completion_scope(*this);
     require_negotiated();
@@ -357,14 +370,22 @@ class SessionReplica final {
     const auto at = position();
     transmit(session_health, 0, at, {});
     complete_bank();
-    const auto reply = link_->receive_reply();
-    require(reply.opcode == session_health_reply && reply.flags == 0 && reply.position == at &&
-                reply.values.size() == 3 && reply.values[0] >= 0 &&
-                (reply.values[1] == 0 || reply.values[1] == 1) &&
-                (reply.values[2] == 0 || reply.values[2] == 1),
-            "session health reply differs");
-    return MemoryGuard::Snapshot{static_cast<std::uint64_t>(reply.values[0]),
-                                 reply.values[1] != 0, reply.values[2] != 0};
+    std::optional<MemoryGuard::Snapshot> combined;
+    for_each_follower([&](std::size_t follower) {
+      const auto reply = link_->receive_reply_from(follower);
+      require(reply.opcode == session_health_reply && reply.flags == 0 && reply.position == at &&
+                  reply.values.size() == 3 && reply.values[0] >= 0 &&
+                  (reply.values[1] == 0 || reply.values[1] == 1) &&
+                  (reply.values[2] == 0 || reply.values[2] == 1),
+              "session health reply of " + follower_name(follower) + " differs");
+      const MemoryGuard::Snapshot health{static_cast<std::uint64_t>(reply.values[0]),
+                                         reply.values[1] != 0, reply.values[2] != 0};
+      if (!combined) combined = health;
+      else combined = MemoryGuard::Snapshot{std::min(combined->available, health.available),
+                                            combined->refuse || health.refuse,
+                                            combined->cancel || health.cancel};
+    });
+    return combined;
   }
 
   std::optional<MemoryGuard::Snapshot> local_memory() {
@@ -475,8 +496,8 @@ class SessionReplica final {
     complete_bank();
   }
 
-  // ---- rank 1: replay rank 0's commands until close; returns the step count
-  // (the close proof both ranks must agree on). -------------------------------
+  // ---- followers: replay rank 0's commands until close; returns the step
+  // count (the close proof all ranks must agree on). --------------------------
   std::uint64_t follow(ControlLink& link, const MemoryGuard* guard = nullptr) {
     CompletionScope completion_scope(*this);
     follower_link_ = &link;
@@ -749,6 +770,17 @@ class SessionReplica final {
     if (!condition) throw std::runtime_error(hooks_.label + " " + why);
   }
 
+  // Rank 0: each follower's reply in rank order (rank f + 1 for index f).
+  template <class Read> void for_each_follower(Read&& read) const {
+    const auto count = link_->followers();
+    require(count >= 1, "control link has no follower");
+    for (std::size_t follower = 0; follower < count; ++follower) read(follower);
+  }
+  [[nodiscard]] std::string follower_name(std::size_t follower) const {
+    return link_ && link_->followers() == 1 ? std::string("the follower")
+                                            : "rank " + std::to_string(follower + 1);
+  }
+
   void require_negotiated() const {
     require(!command_failed_, "command lane failed");
     require(!joint_failed_ && !joint_inflight_, "joint lane failed or in flight");
@@ -805,11 +837,13 @@ class SessionReplica final {
         follower_link_->reply(session_command_complete, 0, position(), values);
       } else {
         require(link_ != nullptr, "command completion link missing");
-        const auto reply = link_->receive_reply();
-        require(reply.opcode == session_command_complete && reply.flags == 0 &&
-                    reply.position == position() &&
-                    reply.values == std::vector<std::int64_t>(values.begin(), values.end()),
-                "command completion differs");
+        for_each_follower([&](std::size_t follower) {
+          const auto reply = link_->receive_reply_from(follower);
+          require(reply.opcode == session_command_complete && reply.flags == 0 &&
+                      reply.position == position() &&
+                      reply.values == std::vector<std::int64_t>(values.begin(), values.end()),
+                  "command completion of " + follower_name(follower) + " differs");
+        });
       }
       command_pending_.reset();
     }
