@@ -1228,8 +1228,9 @@ struct ResidentInstance final {
   ResidentInstance(const ActivationInput& value, const std::size_t capacity)
       : activation(value), token_capacity(capacity),
         tp2(value.tensor_parallel_world == 2), rank(value.tensor_parallel_rank) {
-    shared_split = tp2 && value.side_gather_fp32 != nullptr && !aot_fp8_gemm &&
-                   decode_twins_enabled();
+    // [M4] world 4 too: the TP4 quarter split (shared op below).
+    shared_split = (tp2 || value.tensor_parallel_world == 4) &&
+                   value.side_gather_fp32 != nullptr && !aot_fp8_gemm && decode_twins_enabled();
   }
   ~ResidentInstance() noexcept {
     const CurrentContext context(activation.expected_context);
@@ -4183,6 +4184,58 @@ std::int32_t launch_resident(void* opaque,
   CUdeviceptr swiglu_scale = cursor.take(tokens * 72);
   CUdeviceptr input = reinterpret_cast<std::uintptr_t>(request->inputs[0]);
   CUdeviceptr output = reinterpret_cast<std::uintptr_t>(request->outputs[0]);
+  if (tokens == 1 && instance->shared_split &&
+      instance->activation.tensor_parallel_world == 4) {
+    // [M4] TP4 column split (plan §3.1): rank r computes gate/up rows
+    // [576 r, +576) and down rows [1280 r, +1280) with the M=1 FP8 twin
+    // (whole 32-row weight blocks: every output column runs the replicated
+    // launch's arithmetic). The BF16 SwiGLU quarters are side-gathered before
+    // the act_quant, so every rank quantizes the full 2304-element row exactly
+    // as the replicated node; then the BF16 output quarters are gathered.
+    // (A colsplit4 routed launch with RoutedColsplitShared computes the same
+    // bits with both gathers fused into the routed ones.)
+    constexpr std::size_t up_part = intermediate / 4, down_part = hidden / 4;
+    const std::size_t r = instance->rank;
+    const auto operand = [&](std::size_t index) {
+      return reinterpret_cast<std::uintptr_t>(request->resident_operands[index]);
+    };
+    const std::size_t up_first = r * up_part, down_first = r * down_part;
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    const auto gemv = [&](CUdeviceptr a, CUdeviceptr weight, CUdeviceptr c, CUdeviceptr sa,
+                          CUdeviceptr sb, std::size_t n, std::size_t k) {
+      return mirage_deepseek_v41_fp8_gemv_m1(
+                 reinterpret_cast<const void*>(a), reinterpret_cast<const void*>(weight),
+                 reinterpret_cast<void*>(c), reinterpret_cast<const void*>(sa),
+                 reinterpret_cast<const void*>(sb), static_cast<int>(n), static_cast<int>(k),
+                 cuda_stream) == cudaSuccess;
+    };
+    if (!launch_act_quant(instance->quant_hidden, input, input_fp8, input_scale, 160,
+                          stream, tokens) ||
+        !gemv(input_fp8, operand(0) + up_first * hidden, gate + up_first * 2, input_scale,
+              operand(1) + (up_first / 32) * (hidden / 32), up_part, hidden) ||
+        !gemv(input_fp8, operand(4) + up_first * hidden, up + up_first * 2, input_scale,
+              operand(5) + (up_first / 32) * (hidden / 32), up_part, hidden))
+      return failure;
+    std::array<void*, 3> swiglu_arguments{&gate, &up, &swiglu};
+    void* const activations[] = {reinterpret_cast<void*>(swiglu)};
+    const std::size_t activation_counts[] = {up_part / 2};
+    if (launch_kernel(instance->swiglu, 9, tokens, 1, 256, 1, 1, 0, stream,
+                      swiglu_arguments.data(), nullptr) != CUDA_SUCCESS ||
+        !instance->activation.side_gather_fp32(instance->activation.tensor_parallel_opaque,
+                                               activations, activation_counts, 1, stream) ||
+        !launch_act_quant(instance->quant_swiglu, swiglu, swiglu_fp8, swiglu_scale, 72, stream,
+                          tokens) ||
+        !gemv(swiglu_fp8, operand(2) + down_first * intermediate, output + down_first * 2,
+              swiglu_scale, operand(3) + (down_first / 32) * (intermediate / 32), down_part,
+              intermediate))
+      return failure;
+    void* const outputs[] = {reinterpret_cast<void*>(output)};
+    const std::size_t output_counts[] = {down_part / 2};
+    return instance->activation.side_gather_fp32(instance->activation.tensor_parallel_opaque,
+                                                 outputs, output_counts, 1, stream)
+               ? 0
+               : failure;
+  }
   if (tokens == 1 && instance->shared_split) {
     // Rank r computes gate/up columns [1152 r, 1152 r + 1152) and down columns
     // [2560 r, 2560 r + 2560): every output column runs the same arithmetic

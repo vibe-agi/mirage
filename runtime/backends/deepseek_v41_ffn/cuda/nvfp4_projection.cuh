@@ -2,6 +2,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 namespace mirage::backends::deepseek_v41_ffn {
 struct Nvfp4ProjectionView {
  const void* weight; const void* block_scale;
@@ -41,8 +42,11 @@ cudaError_t nvfp4_weighted_swiglu(const __nv_bfloat16* gate, const __nv_bfloat16
 // Independent device route_weights[row] for contiguous BF16 [rows][columns].
 // Native batch geometry: 1 <= rows <= 512, 1 <= columns <= 5120. Arithmetic
 // and nonfinite poisoning match the scalar-weight API before W2 quantization.
+// output_stride (0: columns): output row stride in elements (the column
+// split's rank-major parts are wider than a narrow rank's columns).
 cudaError_t nvfp4_row_weighted_swiglu(const __nv_bfloat16* gate, const __nv_bfloat16* up,
- const float* route_weights, __nv_bfloat16* output, int rows, int columns, cudaStream_t stream);
+ const float* route_weights, __nv_bfloat16* output, int rows, int columns, cudaStream_t stream,
+ int output_stride = 0);
 // nullptr weight adds an already weighted BF16 projection without weighting
 // again; NVFP4 routes apply their weight before W2 activation quantization.
 cudaError_t nvfp4_accumulate(const __nv_bfloat16* input, float* output,
@@ -62,65 +66,98 @@ cudaError_t nvfp4_owner_batch_m1(const __nv_bfloat16* hidden, const float* route
  Nvfp4OwnerBatchM1 routes, float* partial, void* workspace, std::size_t bytes,
  cudaStream_t stream);
 
-// Column-split one-token batch over colsplit2 blocks (nvfp4_colsplit.hpp).
-// blocks/ordinals: every route of the token in (expert id, ordinal) order;
-// split: how many of them have expert id < 192 (sum A), the rest form sum B;
-// rank: this rank's column half.
+// ---- Column split (nvfp4_colsplit.hpp: world 2 colsplit2, world 4 colsplit4) ----
+// One token's batch: blocks/ordinals are every route of the token in
+// (expert id, ordinal) order; world/rank select this rank's rows
+// (colsplit_n); group_end[g] (g < world) ends routed group g
+// (colsplit_n::route_group_ends: routes with expert id below
+// (g + 1) * 384 / world), so the routed sum G_g runs over routes
+// [group_end[g - 1], group_end[g]) (world 2: A = group 0, B = group 1).
+// shared_row 1 (world 4 only): the staging also carries the fused shared
+// Expert's SwiGLU part as row `count` of every rank.
 struct Nvfp4ColsplitBatchM1 {
  const void* blocks[6]{};
  unsigned ordinals[6]{};
  unsigned count{};
- unsigned split{};
  unsigned rank{};
+ unsigned world{};
+ unsigned group_end[4]{};
+ unsigned shared_row{};
 };
-// Workspace both phases share (the M1 batch space plus the gather staging),
-// at most the node's per-token workspace.
-std::size_t nvfp4_colsplit_m1_workspace_bytes();
+// Sets group_end from the batch's expert ids in batch (sorted) order.
+inline void nvfp4_colsplit_set_groups(Nvfp4ColsplitBatchM1& batch, const unsigned* sorted_expert_ids) {
+ colsplit_n::route_group_ends(sorted_expert_ids, batch.count, batch.world, batch.group_end);
+}
+// The rank-major SwiGLU staging of one token: [world][rows][up_stride(world)]
+// BF16, rows = count + shared_row; rank r writes its up_rows(world, r) columns
+// of each row (the padding of a narrower rank is never read). In-place
+// all-gather: rank r's part (staging_rank_elements BF16) at
+// staging + r * staging_rank_elements, activation_words FP32 words per rank.
+inline std::size_t nvfp4_colsplit_staging_rank_elements(const Nvfp4ColsplitBatchM1& batch) {
+ return std::size_t{batch.count + batch.shared_row} * colsplit_n::up_stride(batch.world);
+}
+// Workspace both phases share (the M1 batch space plus one staging slot), at
+// most the node's per-token workspace; slots of `world` (2 or 4) tokens.
+std::size_t nvfp4_colsplit_m1_workspace_bytes(unsigned world);
+// One staging slot: room for world x (6 routes + the world-4 shared row) x
+// up_stride BF16. token_slot selects consecutive slots after the MMA scratch.
+std::size_t nvfp4_colsplit_m1_staging_stride(unsigned world);
+void* nvfp4_colsplit_m1_staging(void* workspace, unsigned world, unsigned token_slot = 0);
 // Phase 1: quantize the full hidden row as today, project this rank's W1/W3
-// halves and write each route's weighted SwiGLU half into the staging buffer,
-// rank-major [rank][route][1152] BF16. staging null → default slot 0.
+// rows and write each route's weighted SwiGLU part into the staging (this
+// rank's part). staging null -> default slot 0.
 cudaError_t nvfp4_colsplit_m1_up(const __nv_bfloat16* hidden, const float* route_weights,
  Nvfp4ColsplitBatchM1 routes, void* workspace, std::size_t bytes, cudaStream_t stream,
  void* staging = nullptr);
 // Multi-token phase-1: same per-(token,route) arithmetic as repeated m1_up,
-// one grid over tokens×routes. staging_rows[t] is token t's rank-major slot
-// (from nvfp4_colsplit_m1_staging). 1 <= tokens <= 8; every batch.count equal.
+// one grid over tokens x routes. staging_rows[t] is token t's slot (from
+// nvfp4_colsplit_m1_staging). 1 <= tokens <= 8; every batch.count, world and
+// rank equal; shared_row 0.
 cudaError_t nvfp4_colsplit_span_up(const __nv_bfloat16* hidden, int hidden_stride,
  const float* route_weights, int weight_stride, const Nvfp4ColsplitBatchM1* batches, int tokens,
  void* workspace, std::size_t bytes, cudaStream_t stream, void* const* staging_rows);
 // Expert-grouped multi-token phase-1: unique experts across tokens share one W
 // load (grouped_mma rows=m). expert_ids[t*topk + slot] matches batches[t] slot
-// order. Fixed top6 only: topk and every batch.count must equal 6, matching
-// the rank-major staging stride. No host sync; route_weights stay on device.
-// Opt-in via SPAN_MX.
+// order. Fixed top6 only: topk and every batch.count must equal 6. No host
+// sync; route_weights stay on device. Opt-in via SPAN_MX.
 cudaError_t nvfp4_colsplit_span_up_mx(const __nv_bfloat16* hidden, int hidden_stride,
  const float* route_weights, int weight_stride, const Nvfp4ColsplitBatchM1* batches, int tokens,
  const int* expert_ids, int topk, void* workspace, std::size_t bytes, cudaStream_t stream,
  void* const* staging_rows);
 // Multi-token phase-2: same per-token arithmetic as repeated m1_down.
-// partial0[t * partial_stride + rank * 2560 + i] = fl(A+B) for token t.
+// partial0[t * partial_stride + rank * down_rows(world) + i] = the folded group sums of token t.
 cudaError_t nvfp4_colsplit_span_down(const Nvfp4ColsplitBatchM1* batches, int tokens, float* partial0,
  int partial_stride, void* workspace, std::size_t bytes, cudaStream_t stream,
  void* const* staging_rows);
 // Expert-grouped multi-token phase-2: unique experts share one W2 load
-// (grouped_mma rows=m). Same expert_ids contract as span_up_mx. Combines to
-// partial0 with today's A-then-B __fadd_rn order.
+// (grouped_mma rows=m). Same expert_ids contract as span_up_mx; the same
+// group sums and fold as m1_down.
 cudaError_t nvfp4_colsplit_span_down_mx(const Nvfp4ColsplitBatchM1* batches, int tokens, float* partial0,
  int partial_stride, const int* expert_ids, int topk, void* workspace, std::size_t bytes,
  cudaStream_t stream, void* const* staging_rows);
-// One staging slot: count * 1152 BF16 per rank, rank-major. Stride covers the
-// gathered 2-rank buffer. token_slot selects consecutive slots after the MMA
-// scratch (multi-token grouped gather).
-std::size_t nvfp4_colsplit_m1_staging_stride();
-void* nvfp4_colsplit_m1_staging(void* workspace, unsigned count, unsigned token_slot = 0);
 // Phase 2: rebuild every route's full 2304-element activation row from the
-// gathered halves, quantize it exactly as today (so W2 error flags match on
-// both ranks), project this rank's W2 half and write
-// partial[2560 rank, +2560) = __fadd_rn(A, B), A and B the sequential
-// __fadd_rn sums from +0 over routes [0, split) and [split, count).
-// nonfinite (device int, may be null): set to 1 if A or B is nonfinite in
-// this rank's columns (today's per-rank check of each owner partial).
-// staging null → default slot 0.
+// gathered parts, quantize it exactly as today (so W2 error flags match on
+// every rank), project this rank's W2 rows and write
+// partial[down_rows(world) rank + i] = fl(..fl(G_0 + G_1) .. + G_{world-1}),
+// G_g the sequential __fadd_rn sum from +0 over group g's routes.
+// nonfinite (device int, may be null): set to 1 if any G_g is nonfinite in
+// this rank's columns (today's per-owner check of each partial).
+// staging null -> default slot 0.
 cudaError_t nvfp4_colsplit_m1_down(Nvfp4ColsplitBatchM1 routes, float* partial, int* nonfinite,
  void* workspace, std::size_t bytes, cudaStream_t stream, const void* staging = nullptr);
+
+// ---- Fused shared Expert glue (world 4, decode) -----------------------------
+// The shared Expert's column split rides the routed gathers: its plain glue
+// SwiGLU (deepseek_v41_swiglu, glue.cu) of this rank's rows [576 r, +576)
+// goes into staging row `count`, and after the gather its full 2304-element
+// row is rebuilt for the replicated act_quant. gate/up: BF16 [576].
+cudaError_t nvfp4_colsplit_shared_swiglu(const __nv_bfloat16* gate, const __nv_bfloat16* up,
+ Nvfp4ColsplitBatchM1 routes, void* staging, cudaStream_t stream);
+cudaError_t nvfp4_colsplit_shared_row(Nvfp4ColsplitBatchM1 routes, const void* staging,
+ __nv_bfloat16* row, cudaStream_t stream);
+// The gathered output pack [world][output_words(world, shared)] (FP32 routed
+// columns, then the shared Expert's BF16 columns when shared != null) into
+// partial FP32 [5120] and shared BF16 [5120].
+cudaError_t nvfp4_colsplit_unpack_output(const float* pack, unsigned world, float* partial,
+ __nv_bfloat16* shared, cudaStream_t stream);
 }

@@ -1885,17 +1885,23 @@ void test_colsplit_m1() {
       check(cudaMemset(parts[rank]->data, 0x5a, hidden * 4));
       batch[rank].count = 6;
       batch[rank].rank = rank;
+      batch[rank].world = 2;
+      std::array<unsigned, 6> sorted{};
       for (unsigned i = 0; i < 6; ++i) {
         batch[rank].blocks[i] = half[rank][order[i]]->data;
         batch[rank].ordinals[i] = order[i];
-        batch[rank].split += experts[order[i]] < cs::split_expert ? 1U : 0U;
+        sorted[i] = experts[order[i]];
       }
+      nv::nvfp4_colsplit_set_groups(batch[rank], sorted.data());
+      // World 2: group 0 is today's A (experts < 192), group 1 is B.
+      assert(batch[rank].group_end[0] == unsigned(std::count_if(sorted.begin(), sorted.end(),
+                 [](unsigned e) { return e < cs::split_expert; })) && batch[rank].group_end[1] == 6);
       check(nv::nvfp4_colsplit_m1_up(x.as<__nv_bfloat16>() + token * hidden,
           weights.as<float>() + token * 6, batch[rank], ws[rank]->data, node_ws, stream));
     }
     const std::size_t part_bytes = 6 * cs::up_rows * sizeof(std::uint16_t);
-    auto* s0 = static_cast<unsigned char*>(nv::nvfp4_colsplit_m1_staging(ws0.data, 6));
-    auto* s1 = static_cast<unsigned char*>(nv::nvfp4_colsplit_m1_staging(ws1.data, 6));
+    auto* s0 = static_cast<unsigned char*>(nv::nvfp4_colsplit_m1_staging(ws0.data, 2));
+    auto* s1 = static_cast<unsigned char*>(nv::nvfp4_colsplit_m1_staging(ws1.data, 2));
     assert(s0 != nullptr && s1 != nullptr);
     check(cudaMemcpyAsync(s1, s0, part_bytes, cudaMemcpyDeviceToDevice, stream));
     check(cudaMemcpyAsync(s0 + part_bytes, s1 + part_bytes, part_bytes, cudaMemcpyDeviceToDevice, stream));
@@ -1979,15 +1985,16 @@ void test_colsplit_m1() {
     std::array<void*, 2> seq_staging{}, mx_staging{};
     for (unsigned rank = 0; rank < 2; ++rank) {
       for (int t = 0; t < 2; ++t) {
-        batches[t].count = 6; batches[t].rank = rank; batches[t].split = 3;
+        batches[t].count = 6; batches[t].rank = rank; batches[t].world = 2;
+        batches[t].group_end[0] = 3; batches[t].group_end[1] = 6;
         for (int r = 0; r < 6; ++r) {
           const int ordinal = (r + t) % 6;
           batches[t].blocks[r] = half[rank][ordinal]->data;
           batches[t].ordinals[r] = unsigned(ordinal);
           ids[t * 6 + r] = ordinal;
         }
-        seq_staging[t] = nv::nvfp4_colsplit_m1_staging(sequential.data, 6, unsigned(t));
-        mx_staging[t] = nv::nvfp4_colsplit_m1_staging(mx.data, 6, unsigned(t));
+        seq_staging[t] = nv::nvfp4_colsplit_m1_staging(sequential.data, 2, unsigned(t));
+        mx_staging[t] = nv::nvfp4_colsplit_m1_staging(mx.data, 2, unsigned(t));
       }
       for (int tokens : {1, 2}) {
         check(cudaMemset(sequential.data, 0x5a, span_bytes));
@@ -1997,14 +2004,18 @@ void test_colsplit_m1() {
         check(nv::nvfp4_colsplit_span_up_mx(x.as<__nv_bfloat16>(), int(hidden), weights.as<float>(), 6,
             batches.data(), tokens, ids.data(), 6, mx.data, span_bytes, stream, mx_staging.data()));
         check(cudaStreamSynchronize(stream));
-        const auto staging_bytes = std::size_t(tokens) * nv::nvfp4_colsplit_m1_staging_stride();
+        const auto staging_bytes = std::size_t(tokens) * nv::nvfp4_colsplit_m1_staging_stride(2);
         std::vector<unsigned char> expected(staging_bytes), actual(staging_bytes);
         check(cudaMemcpy(expected.data(), seq_staging[0], staging_bytes, cudaMemcpyDeviceToHost));
         check(cudaMemcpy(actual.data(), mx_staging[0], staging_bytes, cudaMemcpyDeviceToHost));
         assert(actual == expected);
       }
       for (int topk : {0, 1, 2, 3, 4, 5, 7}) {
-        for (auto& batch : batches) { batch.count = unsigned(topk); batch.split = unsigned(std::min(3, topk)); }
+        for (auto& batch : batches) {
+          batch.count = unsigned(topk);
+          batch.group_end[0] = unsigned(std::min(3, topk));
+          batch.group_end[1] = unsigned(topk);
+        }
         check(cudaMemset(mx.data, 0xa5, span_bytes));
         std::vector<unsigned char> before(span_bytes), after(span_bytes);
         check(cudaMemcpy(before.data(), mx.data, span_bytes, cudaMemcpyDeviceToHost));
