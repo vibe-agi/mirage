@@ -374,3 +374,45 @@ prefill widens wo_a to a BF16 scratch with the same fold before its gemvx twin
 cuBLAS calls (Gaussian, log-uniform, sparse +-0, absorption-structured rows,
 every finite E4M3 code, extreme scales); `--probe` shows other gemvx orders'
 mismatches, `--time` the speeds.
+
+2026-10-21 (TP4 module M3, branch tp4/m3-attention): the rank-local attention side,
+embedding, Engram and LM head at `tensor_parallel_world` 2 or 4 (plan
+docs/plans/deepseek-v41-tp4-dspark.md section 3). No new cubin. New kernel ids
+`deepseek_v41.embedding.tp4_local.v1`, `deepseek_v41.engram_streamed.tp4_local.v1`,
+`deepseek_v41.lm_head.tp4_local.v2`, `deepseek_v41.attention.{window,reuse}.tp4_local_h16x1.v2`,
+`deepseek_v41.attention.{full,reindex}.tp4_local_h16x1_index32.v2`; views `.rank<r>`, r < 4.
+A TP4 rank: vocab rows [32,320 r, +32,320) (embedding: masked rows then the BF16 all-reduce;
+LM head: BF16 rows, FP32 logits at 32,320 r, FP32 all-gather), 16 heads (one CSA2 group),
+2 wo_a groups, wo_b K = 2,048 with the FP32 R4 all-reduce of the widened BF16 partial (at
+two ranks the BF16 sum equals it; at four it does not), 8 index heads (decode) of the whole
+Indexer projections (S5), the index score in torch's 8-head order (header
+include/.../indexer_score_v41.h) then the BF16 all-reduce, Engram rows from rank 0 with
++0 from the other ranks through the BF16 all-reduce. World 2 keeps its ids, operand shapes,
+collective calls and arithmetic; its SASS against 27e463e (cuobjdump, parameter offsets
+and encodings normalized): decode/candidate/batch scorers <16, 1>, twin_pv, gemvx LM head /
+wo_a, FP8 M=1 twins, act_quant twins and the mHC twin identical; twin_scores differs by a
+predicate-register swap; the fused <16, 2> scorers and the 2..8-token wo_a twin differ in
+scheduling and addressing only (their gates below cover them). AOT shapes:
+aot/tp4_shapes.md (wo_b K = 2,048 has no admitted cubin; generation step there).
+
+Gates (GPU, main session; B = the build's backends/deepseek_v41_ffn):
+- `$B/mirage_deepseek_v41_long_context_test --only=partial8` (8-head scorer vs the CPU
+  model, four ranks fused == R4 fold), `--only=reduce`, and `--only=partial8 --negative`
+  (must FAIL: a perturbed head-sum order is detected);
+- `$B/mirage_deepseek_v41_long_context_layer_test --only=decode4` (four emulated ranks,
+  decode-layer helper vs the cubin over the official concatenation) and `--only=decode`;
+- `$B/mirage_deepseek_v41_gemvx_storage_twins_test` (TP4: LM head at 32,320 rows vs cuBLAS,
+  wo_a with 2 groups vs cuBLAS batch 2; `--only-tp4` for just these);
+- `$B/mirage_deepseek_v41_fp8_gemv_test --cubins=$B/resident-aot/cubins` (TP4: q_b /
+  index_q at N / 2, wo_b K = 2,048 vs the masked K = 4,096 cubin);
+- `$B/mirage_deepseek_v41_tp2_local_test` (embedding quarters + R4 fold);
+- `$B/mirage_deepseek_v41_prefill_attention_test --quick` (TP4 WO-A/WO-B rows == the TP4
+  decode sequence; weights_proj gemvx at m = 8 vs cuBLAS);
+- official 8-head rule on GB10: M1's `probe_row_invariance.py --groups rules`
+  (head_sum_rule_h8);
+- G1 attention side vs M1: `reference.py MODEL OUT-ridx --world 4 --indexer-score-lib
+  $B/libmirage_deepseek_v41_long_context.so --layers 2-3 (or 20-24) --start-position P
+  --decode 3 --dump-layers all --detail --record-scores`, then
+  `python3 runtime/experiments/deepseek_v41/long_context/check_v1_oracle.py --library
+  $B/libmirage_deepseek_v41_long_context.so --checkpoint-index MODEL/model.safetensors.index.json
+  --shards MODEL OUT-ridx...`.
