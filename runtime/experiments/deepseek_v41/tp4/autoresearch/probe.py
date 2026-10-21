@@ -1,0 +1,103 @@
+#!/usr/bin/python3
+"""Runs ON spark-2a59 against the TP4 frontend. Prints one JSON object:
+per-prompt greedy decode rates and output sha256 (runs x prompts), the tool-call
+round trip, an ~17K-token needle check and rank 0's MemAvailable. The API key is
+read from the release's frontend-config.json and never printed."""
+import hashlib, http.client, json, pathlib, random, sys, time, uuid
+
+RELEASE = pathlib.Path("/home/null/mirage-tp4/tp4-20261022-v1")
+HOST, PORT = "100.64.0.9", 18971
+cfg = json.loads((RELEASE / "frontend-config.json").read_text())
+ref = cfg["environment"]["MIRAGE_API_KEY"]
+KEY = pathlib.Path(ref["from_file"]).read_text().strip() if isinstance(ref, dict) else ref
+HDR = {"content-type": "application/json", "x-api-key": KEY, "anthropic-version": "2023-06-01"}
+PROMPTS = {
+    "bptree": "Explain in at least300 words how a B+ tree supports range queries, including page access, "
+              "linked leaves and database tradeoffs.",
+    "code": "Write a Python function parse_iso_duration(s) that parses ISO-8601 durations like 'P3DT4H5M6S' "
+            "into a datetime.timedelta, with input validation and three unit tests using pytest.",
+    "prose": "Write a short essay on why standardized shipping containers changed world trade more than any "
+             "single invention of the twentieth century.",
+}
+
+
+def stream(body, session=None, timeout=900):
+    h = dict(HDR)
+    if session: h["x-claude-code-session-id"] = session
+    c = http.client.HTTPConnection(HOST, PORT, timeout=timeout)
+    t0 = time.monotonic(); c.request("POST", "/v1/messages", json.dumps(body), h); r = c.getresponse()
+    if r.status != 200: raise RuntimeError(f"HTTP {r.status}: {r.read()[:200]!r}")
+    stamps, text, usage = [], [], {}
+    for raw in r:
+        line = raw.decode().strip()
+        if not line.startswith("data:"): continue
+        ev = json.loads(line[5:])
+        if ev.get("type") == "content_block_delta":
+            d = ev["delta"]; piece = d.get("thinking") or d.get("text") or d.get("partial_json") or ""
+            if piece: stamps.append(time.monotonic()); text.append(piece)
+        elif ev.get("type") == "message_start": usage.update(ev["message"].get("usage", {}))
+        elif ev.get("type") == "message_delta": usage.update(ev.get("usage", {}))
+    out = usage.get("output_tokens", len(stamps))
+    return {"total_s": round(time.monotonic() - t0, 3), "ttft_s": round(stamps[0] - t0, 3) if stamps else None,
+            "output_tokens": out, "decode_tok_s": round((out - 1) / (stamps[-1] - stamps[0]), 2) if len(stamps) > 1 else 0,
+            "sha": hashlib.sha256("".join(text).encode()).hexdigest()[:16], "text": "".join(text)}
+
+
+def call(body):
+    c = http.client.HTTPConnection(HOST, PORT, timeout=900)
+    c.request("POST", "/v1/messages", json.dumps(body), HDR); r = c.getresponse(); d = json.loads(r.read())
+    if r.status != 200: raise RuntimeError(f"HTTP {r.status}: {d}")
+    return d
+
+
+def tool_check():
+    tools = [dict(name="add", description="Add two integers", input_schema=dict(type="object",
+             properties=dict(a=dict(type="integer"), b=dict(type="integer")), required=["a", "b"]))]
+    m = [dict(role="user", content="Use the add tool to compute 17 + 25, then tell me the result.")]
+    d = call(dict(model="deepseek-v4.1-flash", max_tokens=400, temperature=0, messages=m, tools=tools))
+    uses = [b for b in d["content"] if b["type"] == "tool_use"]
+    ok = bool(uses) and uses[0]["name"] == "add" and uses[0]["input"] == {"a": 17, "b": 25}
+    if ok:
+        m += [dict(role="assistant", content=d["content"]),
+              dict(role="user", content=[dict(type="tool_result", tool_use_id=uses[0]["id"], content="42")])]
+        d2 = call(dict(model="deepseek-v4.1-flash", max_tokens=400, temperature=0, messages=m, tools=tools))
+        ok = "42" in "".join(b.get("text", "") for b in d2["content"] if b["type"] == "text")
+    return {"pass": ok}
+
+
+def needle_check(target_tokens=18000):
+    filler = ("The quarterly maintenance log notes routine checks of pumps, valves, sensors and cabling; "
+              "no anomalies were recorded and all readings stayed within the documented tolerances. ")
+    rng = random.Random(20261022); lines = max(8, target_tokens // 33); needles = {}
+    for depth in (0.05, 0.5, 0.9):
+        needles[int(lines * depth)] = (f"code-{rng.randrange(1000, 9999)}",
+                                       f"{rng.choice(['amber', 'cobalt', 'violet', 'ochre', 'teal'])}-{rng.randrange(100, 999)}")
+    body = [f"Reference tag {rng.randrange(10**6):06d}.\n"]
+    for i in range(lines):
+        body.append(f"{needles[i][0]} is {needles[i][1]}.\n" if i in needles else filler + "\n")
+    q = "Answer only with 'key: value' lines for these codes: " + ", ".join(k for k, _ in needles.values())
+    r = stream(dict(model="deepseek-v4.1-flash", max_tokens=200, temperature=0, stream=True,
+                    messages=[dict(role="user", content="".join(body) + "\n" + q)]), session=str(uuid.uuid4()), timeout=3600)
+    found = sum(1 for k, v in needles.values() if v in r["text"])
+    return {"found": found, "of": 3, "ttft_s": r["ttft_s"], "pass": found == 3}
+
+
+def main():
+    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+    results = {"prompts": {}, "mem_available_gib_rank0": None}
+    for name, prompt in PROMPTS.items():
+        session = str(uuid.uuid4()); rows = []
+        for _ in range(runs):
+            r = stream(dict(model="deepseek-v4.1-flash", max_tokens=128, temperature=0, top_p=1, stream=True,
+                            messages=[dict(role="user", content=prompt)]), session=session)
+            rows.append({k: r[k] for k in ("total_s", "ttft_s", "output_tokens", "decode_tok_s", "sha")})
+        results["prompts"][name] = rows
+    results["tool"] = tool_check()
+    results["needle"] = needle_check()
+    mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
+    results["mem_available_gib_rank0"] = round(mem["MemAvailable"] / 1048576, 2)
+    print(json.dumps(results))
+
+
+if __name__ == "__main__":
+    main()

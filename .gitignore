@@ -56,3 +56,8 @@ reports/glm53-753b-prefix3-native/*
 reports/**/deepgemm-cache/
 reports/**/release/
 reports/**/sanitized/
+
+# autoresearch runtime outputs (survive git reset during the loop)
+autoresearch/results.tsv
+autoresearch/knowledge.md
+run.log

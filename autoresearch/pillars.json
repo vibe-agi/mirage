@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "generator_version": "manual-0.5 (autoresearch-creator methodology, rendered by hand)",
+  "domain": "tp4-decode",
+  "created_at": "2026-10-22T02:10:00Z",
+  "last_updated_at": "2026-10-22T02:10:00Z",
+  "project_context": "Mirage serves the official DeepSeek-V4.1-Flash-1017 as one TP4 group on four DGX Sparks (GB10, RoCE ring). Single-stream decode is 25-26 tok/s against a ~20 ms/token bandwidth floor (~50 tok/s); every emitted token must stay bit-identical to the official arithmetic.",
+  "tier": 2,
+  "frozen": {
+    "primary_metric": {
+      "name": "decode_tok_s",
+      "direction": "higher-is-better",
+      "extraction": "runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure -> metric.decode_tok_s (median over 3 prompts x 3 runs of the per-run warm decode rate)"
+    },
+    "guard_metrics": [
+      {"name": "output_identity", "operator": "==", "floor": "reference", "command": "harness.py: sha256 of every prompt's greedy 128-token output equals autoresearch/reference_outputs.json"},
+      {"name": "tool_call", "operator": "all_pass", "floor": "pass", "command": "harness.py: add(17,25) tool_use emitted and the tool_result turn answers 42"},
+      {"name": "needle_18k", "operator": "all_pass", "floor": "3/3", "command": "harness.py: 3 needles retrieved from an ~17K-token prompt"},
+      {"name": "rank0_mem_available_gib", "operator": ">=", "floor": "16", "command": "harness.py: /proc/meminfo on spark-2a59 while serving"},
+      {"name": "kernel_gates", "operator": "all_pass", "floor": "pass", "command": "code mutations only: tp4-agents/main/gpu_gate.sh mx_decode/mx_prefill/fp8_gemv/lc_partial8/twins on spark-bc70 before redeploy"}
+    ],
+    "harness": {
+      "command": "runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --label <exp>",
+      "repetitions": 3
+    },
+    "frozen_files": [
+      {"path": "runtime/experiments/deepseek_v41/official_reference/**", "reason": "the official arithmetic the gates compare against"},
+      {"path": "runtime/backends/deepseek_v41_ffn/tests/**", "reason": "bit-exact kernel gates"},
+      {"path": "autoresearch/reference_outputs.json", "reason": "guard reference (greedy outputs of the baseline)"},
+      {"path": "runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py", "reason": "the harness itself"},
+      {"path": "/home/null/tp4-deploy/** and /home/null/models/** on the hosts", "reason": "packages and the official checkpoint"}
+    ],
+    "protected_patterns": [
+      {"file": "runtime/experiments/deepseek_v41/serve/v41_serve.cpp", "grep_pattern": "nonfinite", "min_count": 1, "protects": "NaN partials fail the step", "risk_if_removed": "silent garbage tokens"},
+      {"file": "runtime/experiments/deepseek_v41/serve/tp_group_target.cpp", "grep_pattern": "release_build_id", "min_count": 1, "protects": "target pins the running binary", "risk_if_removed": "unverified binary serves"},
+      {"file": "runtime/modules/tp2_serving/r4_fold.hpp", "grep_pattern": "__fadd_rn", "min_count": 1, "protects": "rank-ordered exact reduction", "risk_if_removed": "cross-rank sums drift"}
+    ],
+    "prohibited_actions": [
+      "Any change to weights, quantization format, activation precision or the Engram tables (the user requires the full-precision official model)",
+      "Reusing packages or data from the earlier (non-official) deployment",
+      "Lowering the Rule H 16 GiB MemAvailable floor"
+    ],
+    "domain_l2_checks": [
+      {"description": "TP4 serve and changed targets compile with -Werror on spark-bc70", "command": "/home/null/tp4-agents/main/build.sh mirage_deepseek_v41_serve <targets>", "expected": "build-status=0", "failure_condition": "non-zero"},
+      {"description": "colsplit4 decode/prefill bit-exact vs EP4 reference", "command": "gpu_gate.sh mx_decode ...; gpu_gate.sh mx_prefill ...", "expected": "PASS", "failure_condition": "any FAIL"}
+    ]
+  },
+  "mutable": {
+    "budget": {"value": 1800, "unit": "seconds per experiment including rebuild, redeploy (~3 min downtime) and measurement"},
+    "surface_patterns": [
+      {"pattern": "runtime/experiments/deepseek_v41/tp4/host-tuning.sh", "purpose": "host settings the launcher applies (CPU idle/governor, GPU clocks, IRQ affinity)"},
+      {"pattern": "runtime/experiments/deepseek_v41/tp4/tp4-ring.env + serve/v41_serve.cpp require_tp4_nccl", "purpose": "NCCL channel/buffer/protocol settings (checked by the serve, so changed together)"},
+      {"pattern": "runtime/modules/tp2_serving/{spmd_collective.hpp,r4_fold.*}", "purpose": "collective scheduling, staging, fold kernel"},
+      {"pattern": "runtime/backends/deepseek_v41_ffn/src/plugin.cpp, cuda/*.cu (decode path)", "purpose": "decode kernels and launch structure"},
+      {"pattern": "runtime/experiments/deepseek_v41/serve/{v41_serve.cpp,resident_session.hpp,prefill_bindings.cpp}", "purpose": "step orchestration, host syncs"}
+    ],
+    "keep_threshold": {"value": 1.0, "unit": "percent of decode_tok_s, with every guard green"},
+    "mutation_strategy_notes": [
+      "Decode step ~38 ms at 25-26 tok/s; bandwidth floor ~20 ms. Measured losses: NCCL proxy wake-ups (p99 0.5-0.7 ms on ~1% of collectives, ~100 collectives/step), the FP32 cuBLAS LM head (~1.3 ms vs a BF16 twin), host syncs per layer.",
+      "Cheapest mutations first: host tuning (no rebuild), then NCCL settings (rebuild serve only), then kernels (rebuild + GPU gates)."
+    ],
+    "domain_guidance": {
+      "common_directions": ["remove host<->device syncs per layer", "overlap collectives with the next layer's weight reads", "fewer, larger kernels per layer", "pin CPU threads that drive the step and the NCCL proxy"],
+      "pitfalls": ["a faster kernel that changes summation order fails output_identity", "NCCL env changes the serve does not know about are refused at start", "page cache left by builds slows the next start (drop caches)"],
+      "methodology": ["profile before changing (nsys is unavailable in the image; use the serve's per-step timing env and CUDA events)", "one change per experiment", "3 runs, median"]
+    },
+    "meta_review_triggers": {"consecutive_discards": 5, "consecutive_crashes": 3, "periodic_interval": 10, "convergence_threshold_percent": 0.5, "convergence_window": 8}
+  },
+  "meta_review_history": []
+}
