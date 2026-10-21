@@ -16,9 +16,10 @@ struct Collective final:sv::CollectivePort {
   std::uint32_t owner{};std::size_t reductions{},gathers{},aborts{};
   std::vector<std::vector<float>> partials;
   std::vector<std::string>* events{};
-  explicit Collective(std::uint32_t r=0,std::vector<std::string>* e=nullptr):owner(r),events(e){}
+  std::uint32_t size{2};
+  explicit Collective(std::uint32_t r=0,std::vector<std::string>* e=nullptr,std::uint32_t n=2):owner(r),events(e),size(n){}
   std::uint32_t rank() const override {return owner;}
-  std::uint32_t world() const override {return 2;}
+  std::uint32_t world() const override {return size;}
   void all_reduce_fp32(void* data,std::size_t count) override {
     auto* p=static_cast<float*>(data);partials.emplace_back(p,p+count);++reductions;
     for(std::size_t i=0;i<count;++i) p[i]+=1; // explicit peer contribution
@@ -341,6 +342,7 @@ void colsplit_both_ranks_acquire_the_whole_union() {
     throw std::runtime_error("boundary import unsupported");
   }
     std::size_t width{}; std::vector<std::size_t> count_sizes; std::vector<std::vector<std::uint32_t>> submitted;
+    std::uint32_t first{}; // the rank's first local Expert (EP owners; 0 with the column split)
     std::array<float,16> logits{};
     static std::int32_t route(std::size_t row,int k) {
       constexpr std::array<std::int32_t,6> base{3,191,192,250,383,100};
@@ -355,7 +357,9 @@ void colsplit_both_ranks_acquire_the_whole_union() {
       count_sizes.push_back(counts.size());
       std::fill(counts.begin(),counts.end(),0);
       for(std::size_t i=0;i<r.size();++i) for(int k=0;k<6;++k) {
-        ids[i*6+static_cast<std::size_t>(k)]=route(i,k); ++counts[static_cast<std::size_t>(route(i,k))];
+        ids[i*6+static_cast<std::size_t>(k)]=route(i,k);
+        const auto local=static_cast<std::size_t>(route(i,k))-first;
+        if(static_cast<std::uint32_t>(route(i,k))>=first && local<counts.size()) ++counts[local];
       }
     }
     void expert(std::uint32_t,std::uint32_t id,const void* p) override {check(p!=nullptr,"block");submitted.back().push_back(id);}
@@ -405,6 +409,29 @@ void colsplit_both_ranks_acquire_the_whole_union() {
     per_rank.push_back(s.unions.front());
   }
   check(per_rank[0]==per_rank[1],"both ranks acquire the same union");
+  // TP4 (world 4, the config and the collective agree): colsplit4 ranks each
+  // acquire the whole routed union; EP4 owners [96 r, 96 r + 96) only theirs,
+  // ascending. A configuration whose world differs from the collective's is
+  // refused.
+  const std::vector<std::uint32_t> all{3,100,101,102,191,192,250,383};
+  for(const bool split:{true,false}) for(std::uint32_t rank=0;rank<4;++rank) {
+    sv::PrefillConfig c; c.world=4; c.colsplit=split;
+    SplitModel m; m.first=c.first_local_expert(rank); SplitStore s(m); Collective p(rank,nullptr,4);
+    sv::JointDecodeDriver d(c,m,s,p);
+    const auto result=d.run(rows);
+    std::vector<std::uint32_t> expected;
+    for(const auto id:all) if(split || id/96==rank) expected.push_back(id);
+    check(result.usable_rows==rows.size()&&s.unions.size()==40,"world 4 joint layers");
+    check(std::all_of(m.count_sizes.begin(),m.count_sizes.end(),[&](std::size_t n){return n==(split?384U:96U);}),
+          "world 4 joint count arrays");
+    for(std::size_t l=0;l<40;++l)
+      check(s.unions[l]==expected&&m.submitted[l]==expected,"world 4 joint union differs from the rank's routes");
+  }
+  for(const std::uint32_t config_world:{2U,4U}) {
+    sv::PrefillConfig c; c.world=config_world; c.colsplit=true; SplitModel m; SplitStore s(m);
+    Collective p(0,nullptr,config_world==2?4U:2U);
+    rejects([&]{sv::JointDecodeDriver d(c,m,s,p);});
+  }
 }
 void actual_both_table_copy_helper() {
   struct Service {

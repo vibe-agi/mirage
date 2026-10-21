@@ -148,30 +148,41 @@ int run_joint_decode_gate_main(const PrefillGateInputs& inputs,std::ostream& out
       std::osyncstream(out) << line.str();
     }
     // The component test establishes local scanning. This assembled gate uses
-    // the real two-rank gather to prove either rank's invalid flag reaches both
-    // peers. Reuse the now-dead scalar logits buffer; no new device allocation.
+    // the real world-rank gather to prove any rank's invalid flag reaches every
+    // peer: flags at scratch[0, world), the fixture after them. Reuse the
+    // now-dead scalar logits buffer; no new device allocation.
     auto* scratch=static_cast<float*>(session.output(1).device);
+    const int world=static_cast<int>(inputs.collectives.world?inputs.collectives.world:2U);
+    require(world>=1 && static_cast<int>(inputs.rank)<world && session.output(1).bytes>=(world+30)*sizeof(float),
+            "joint guard world differs");
+    float* const fixture=scratch+world;
+    int guard_cases=0;
     // Explicit nonnull legacy handle keeps the fixture, scan and gather on
     // the default stream without creating a stream or changing allocations.
     const cudaStream_t guard_stream=cudaStreamLegacy;
-    for(int invalid_rank:{-1,0,1}) for(float invalid:{std::numeric_limits<float>::quiet_NaN(),
+    for(int invalid_rank=-1;invalid_rank<world;++invalid_rank) for(float invalid:{std::numeric_limits<float>::quiet_NaN(),
         std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity()}) {
       std::array<float,30> values{};
       values.fill(1.F);
       for(int r=0;r<3;++r) for(int c=7;c<10;++c) values[r*10+c]=std::numeric_limits<float>::quiet_NaN();
       if(invalid_rank==static_cast<int>(inputs.rank)) values[27-1]=invalid; // last row, last actual column
-      cu(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(scratch+2),values.data(),sizeof(values)),"joint guard fixture");
+      cu(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(fixture),values.data(),sizeof(values)),"joint guard fixture");
       cu(cuMemsetD32(reinterpret_cast<CUdeviceptr>(scratch+inputs.rank),3,1),"joint guard valid rows");
-      require(mirage_v41_bindings_finite_head(scratch+2,3,7,10,reinterpret_cast<unsigned*>(scratch+inputs.rank),guard_stream)==cudaSuccess,
+      require(mirage_v41_bindings_finite_head(fixture,3,7,10,reinterpret_cast<unsigned*>(scratch+inputs.rank),guard_stream)==cudaSuccess,
               "joint gate finite guard launch");
       require(inputs.collectives.all_gather_fp32(inputs.collectives.opaque,scratch+inputs.rank,scratch,1,guard_stream),
               "joint gate actual finite-flag gather failed");
       cu(cuCtxSynchronize(),"joint guard gather completion");
-      std::array<unsigned,2> flags{};
-      cu(cuMemcpyDtoH(flags.data(),reinterpret_cast<CUdeviceptr>(scratch),sizeof(flags)),"joint guard flags");
-      require(std::min(flags[0],flags[1])==(invalid_rank<0?3U:0U),"joint invalid rank flag did not propagate");
+      std::array<unsigned,8> flags{};
+      require(world<=static_cast<int>(flags.size()),"joint guard world exceeds its flags");
+      cu(cuMemcpyDtoH(flags.data(),reinterpret_cast<CUdeviceptr>(scratch),world*sizeof(unsigned)),"joint guard flags");
+      require(*std::min_element(flags.begin(),flags.begin()+world)==(invalid_rank<0?3U:0U),
+              "joint invalid rank flag did not propagate");
+      ++guard_cases;
     }
-    std::osyncstream(out) << "v41_joint_guard_collective rank=" << inputs.rank << " cases=9 result=PASS allocation_delta=0\n";
+    // cases = 3 * (world + 1): 9 at world 2 (the TP2 line), 15 at world 4.
+    std::osyncstream(out) << "v41_joint_guard_collective rank=" << inputs.rank << " cases=" << guard_cases
+        << " result=PASS allocation_delta=0\n";
     for(std::size_t slot=0;slot<4;++slot) states.reset(slot,true);
     cu(cuCtxSynchronize(),"joint gate final fence");
   } catch (...) {prefill.poison_joint();throw;}

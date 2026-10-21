@@ -49,7 +49,7 @@ target_compile_options(mirage_deepseek_v41_prefill_backend_selection_test PRIVAT
 add_test(NAME mirage_deepseek_v41_prefill_backend_selection_test
   COMMAND mirage_deepseek_v41_prefill_backend_selection_test)
 
-# Driver on a two-rank toy V4.1: layer-major prefill (CED off and on) equals
+# Driver on a TP-N toy V4.1 (world 2; group world4: four ranks): layer-major prefill (CED off and on) equals
 # stepwise decode; SPMD collectives, Expert store discipline, checkpoints,
 # failure path, the gate probe and the M8 store's layer-major API.
 add_executable(mirage_deepseek_v41_prefill_driver_test tests/prefill_driver_test.cpp)
@@ -57,7 +57,7 @@ target_link_libraries(mirage_deepseek_v41_prefill_driver_test PRIVATE mirage_dee
 target_compile_options(mirage_deepseek_v41_prefill_driver_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 # Keep the full exact case inventory, but give each independent group the
 # original deadline. Serial execution avoids competing with other host tests.
-foreach(group IN ITEMS equivalence-plain equivalence-overlap remaining)
+foreach(group IN ITEMS equivalence-plain equivalence-overlap remaining world4)
   add_test(NAME mirage_deepseek_v41_prefill_driver_test_${group}
     COMMAND mirage_deepseek_v41_prefill_driver_test ${group})
   set_tests_properties(mirage_deepseek_v41_prefill_driver_test_${group}
@@ -88,6 +88,14 @@ target_link_libraries(mirage_deepseek_v41_resident_metrics_test PRIVATE nlohmann
 target_compile_options(mirage_deepseek_v41_resident_metrics_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_deepseek_v41_resident_metrics_test COMMAND mirage_deepseek_v41_resident_metrics_test)
 set_tests_properties(mirage_deepseek_v41_resident_metrics_test PROPERTIES TIMEOUT 30)
+
+# Span LM head staging at TP world N ([N][rows][vocab / N + 1], valid words,
+# assembly, usable rows = min over the ranks); host only.
+add_executable(mirage_deepseek_v41_span_head_layout_test tests/span_head_layout_test.cpp)
+target_compile_features(mirage_deepseek_v41_span_head_layout_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_span_head_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(mirage_deepseek_v41_span_head_layout_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_span_head_layout_test COMMAND mirage_deepseek_v41_span_head_layout_test)
 
 add_executable(mirage_deepseek_v41_joint_decode_driver_test tests/joint_decode_driver_test.cpp)
 target_link_libraries(mirage_deepseek_v41_joint_decode_driver_test PRIVATE mirage_deepseek_v41_prefill_driver)

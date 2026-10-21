@@ -43,6 +43,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -181,17 +182,21 @@ std::uint64_t digest(const Snapshot& item) {
   return hash;
 }
 
-// ---- the TP2 rendezvous ------------------------------------------------------
+// ---- the TP-N rendezvous (world 2: TP2; world 4: TP4) -------------------------
 
 class World final {
  public:
-  // kind 0: FP32 sum, 1: BF16 sum, 2: all-gather (count words per rank).
+  explicit World(std::uint32_t ranks = 2) : slots_(ranks) {}
+  [[nodiscard]] std::uint32_t ranks() const { return static_cast<std::uint32_t>(slots_.size()); }
+  // kind 0: FP32 sum, 1: BF16 sum (both the rank-ordered fold
+  // ((x0 + x1) + x2) + x3), 2: all-gather (count words per rank, rank order).
   void exchange(std::uint32_t rank, int kind, std::uint64_t* data, std::size_t count) {
     std::unique_lock lock(mutex_);
     if (aborted_) throw std::runtime_error("toy collective aborted");
     slots_[rank] = {kind, count, data, true};
-    auto& other = slots_[1 - rank];
-    if (!other.present) {
+    const auto arrived = static_cast<std::size_t>(
+        std::count_if(slots_.begin(), slots_.end(), [](const Pending& slot) { return slot.present; }));
+    if (arrived < slots_.size()) {
       const auto generation = generation_;
       if (!changed_.wait_for(lock, std::chrono::seconds(60),
                              [&] { return aborted_ || generation_ != generation; })) {
@@ -202,22 +207,29 @@ class World final {
       if (generation_ == generation) throw std::runtime_error("toy collective aborted");
       return;
     }
-    if (other.kind != kind || other.count != count) {
-      aborted_ = true;
-      mismatch_ = true;
-      changed_.notify_all();
-      throw std::runtime_error("toy collective sequences differ between the ranks");
-    }
-    auto* a = slots_[0].data;
-    auto* b = slots_[1].data;
+    for (const auto& other : slots_)
+      if (other.kind != kind || other.count != count) {
+        aborted_ = true;
+        mismatch_ = true;
+        changed_.notify_all();
+        throw std::runtime_error("toy collective sequences differ between the ranks");
+      }
     if (kind == 2) {
-      std::memcpy(b, a, count * sizeof(std::uint64_t));                  // rank 0's block
-      std::memcpy(a + count, b + count, count * sizeof(std::uint64_t));  // rank 1's block
+      // Rank r's block (at r * count) to every other rank.
+      for (std::size_t source = 0; source < slots_.size(); ++source)
+        for (std::size_t target = 0; target < slots_.size(); ++target)
+          if (target != source)
+            std::memcpy(slots_[target].data + source * count, slots_[source].data + source * count,
+                        count * sizeof(std::uint64_t));
     } else {
-      for (std::size_t i = 0; i < count; ++i) a[i] = b[i] = a[i] + b[i];
+      for (std::size_t i = 0; i < count; ++i) {
+        std::uint64_t sum = slots_[0].data[i];
+        for (std::size_t source = 1; source < slots_.size(); ++source) sum = sum + slots_[source].data[i];
+        for (auto& slot : slots_) slot.data[i] = sum;
+      }
     }
     ++operations_;
-    slots_[0].present = slots_[1].present = false;
+    for (auto& slot : slots_) slot.present = false;
     ++generation_;
     changed_.notify_all();
   }
@@ -229,7 +241,7 @@ class World final {
   void reset() {
     std::lock_guard lock(mutex_);
     aborted_ = mismatch_ = false;
-    slots_[0].present = slots_[1].present = false;
+    for (auto& slot : slots_) slot.present = false;
   }
   [[nodiscard]] bool mismatch() const { return mismatch_; }
   [[nodiscard]] std::uint64_t operations() const { return operations_; }
@@ -243,7 +255,7 @@ class World final {
   };
   std::mutex mutex_;
   std::condition_variable changed_;
-  std::array<Pending, 2> slots_{};
+  std::vector<Pending> slots_;
   std::uint64_t generation_{}, operations_{};
   bool aborted_{}, mismatch_{};
 };
@@ -252,7 +264,7 @@ class ToyCollective final : public sv::CollectivePort {
  public:
   ToyCollective(World& world, std::uint32_t rank) : world_(world), rank_(rank) {}
   [[nodiscard]] std::uint32_t rank() const override { return rank_; }
-  [[nodiscard]] std::uint32_t world() const override { return 2; }
+  [[nodiscard]] std::uint32_t world() const override { return world_.ranks(); }
   // The toy's device values are uint64 words.
   void all_reduce_fp32(void* data, std::size_t count) override {
     world_.exchange(rank_, 0, static_cast<std::uint64_t*>(data), count);
@@ -609,19 +621,19 @@ class ToyModel final : public sv::ModelPort {
   sv::SpanHead span_head(sv::RowInterval rows, std::size_t valid_rows, sv::CollectivePort& collective) override {
     check(rows.begin == chunk_.begin && rows.end == chunk_.end && valid_rows >= 1 && valid_rows <= rows.size(),
           "span head rows");
-    const auto half = shape_.vocab / 2;
+    const auto part = shape_.vocab / shape_.world;
     span_logits_.assign(rows.size() * shape_.vocab, 0);
     for (std::size_t i = 0; i < rows.size(); ++i) {
       const auto final_hidden = H(25, rows_[i].h, rows_[i].pre);
       auto* out = span_logits_.data() + i * shape_.vocab;
-      for (std::uint32_t v = rank_ * half; v < (rank_ + 1) * half; ++v) out[v] = H(24, final_hidden, v) & 0xFFFFFF;
-      collective.all_gather(out, half * sizeof(std::uint64_t));
+      for (std::uint32_t v = rank_ * part; v < (rank_ + 1) * part; ++v) out[v] = H(24, final_hidden, v) & 0xFFFFFF;
+      collective.all_gather(out, part * sizeof(std::uint64_t));
     }
-    std::array<std::uint64_t, 2> words{};
+    std::vector<std::uint64_t> words(shape_.world);
     words[rank_] = valid_rows;
     collective.all_gather(words.data(), sizeof(std::uint64_t));
     return {{span_logits_.data(), span_logits_.size()},
-            static_cast<std::size_t>(std::min(words[0], words[1])),
+            static_cast<std::size_t>(*std::min_element(words.begin(), words.end())),
             shape_.vocab * sizeof(std::uint64_t)};
   }
   bool predict(std::uint32_t layer, std::span<const sv::RowInterval> rows, std::span<std::uint32_t> counts) override {
@@ -706,10 +718,10 @@ class ToyModel final : public sv::ModelPort {
       finish_row(layer, row, y);
     }
     const auto final_hidden = H(25, row.h, row.pre);
-    const auto half = shape_.vocab / 2;
+    const auto part = shape_.vocab / shape_.world;
     std::fill(logits_.begin(), logits_.end(), 0);
-    for (std::uint32_t v = rank_ * half; v < (rank_ + 1) * half; ++v) logits_[v] = H(24, final_hidden, v) & 0xFFFFFF;
-    collective.all_gather(logits_.data(), half * sizeof(std::uint64_t));
+    for (std::uint32_t v = rank_ * part; v < (rank_ + 1) * part; ++v) logits_[v] = H(24, final_hidden, v) & 0xFFFFFF;
+    collective.all_gather(logits_.data(), part * sizeof(std::uint64_t));
     state.position = p + 1;
     return {logits_.data(), logits_.size()};
   }
@@ -734,7 +746,7 @@ class ToyModel final : public sv::ModelPort {
     return rows_[p - chunk_.begin];
   }
   [[nodiscard]] std::uint64_t embed_partial(std::int64_t token) const {
-    return static_cast<std::uint32_t>(token % 2) == rank_ ? H(23, token) : 0;
+    return static_cast<std::uint32_t>(token % shape_.world) == rank_ ? H(23, token) : 0;
   }
   [[nodiscard]] std::uint64_t engram_value(std::uint32_t layer, std::uint64_t p) const {
     std::uint64_t hash = H(21, layer);
@@ -970,14 +982,14 @@ std::int64_t greedy(const sv::LogitsView& view, std::uint64_t* digest) {
   return static_cast<std::int64_t>(best);
 }
 
-// ---- two ranks --------------------------------------------------------------
+// ---- the ranks (threads) ------------------------------------------------------
 
 template <typename Body>
 void run_ranks(World& world, Body&& body) {
   world.reset();
-  std::array<std::exception_ptr, 2> errors{};
-  std::array<std::thread, 2> threads;
-  for (std::uint32_t rank = 0; rank < 2; ++rank)
+  std::vector<std::exception_ptr> errors(world.ranks());
+  std::vector<std::thread> threads(world.ranks());
+  for (std::uint32_t rank = 0; rank < world.ranks(); ++rank)
     threads[rank] = std::thread([&, rank] {
       try {
         body(rank);
@@ -1040,6 +1052,7 @@ sv::PrefillConfig config_for(const Case& item, const Shape& shape) {
   config.sub_chunk_rows = item.sub_chunk;
   config.prefetch_min_rows = item.prefetch_min;
   config.max_positions = shape.max_positions;
+  config.world = shape.world;
   return config;
 }
 
@@ -1154,10 +1167,16 @@ RankRun run_case(const Case& item, std::uint32_t rank, World& world, const Shape
   return run;
 }
 
-void test_case(const Case& item, World& world) {
+Shape shape_for(const World& world) {
   Shape shape;
+  shape.world = world.ranks();
+  return shape;
+}
+
+void test_case(const Case& item, World& world) {
+  auto shape = shape_for(world);
   shape.window = item.window;
-  std::array<RankRun, 2> runs;
+  std::vector<RankRun> runs(world.ranks());
   try {
     run_ranks(world, [&](std::uint32_t rank) { runs[rank] = run_case(item, rank, world, shape); });
   } catch (const std::exception& error) {
@@ -1165,7 +1184,7 @@ void test_case(const Case& item, World& world) {
     return;
   }
   expect(!world.mismatch(), "collective sequences differ: " + describe(item, false));
-  for (std::uint32_t rank = 0; rank < 2; ++rank)
+  for (std::uint32_t rank = 0; rank < world.ranks(); ++rank)
     for (int mode = 1; mode < 3; ++mode) {
       const auto& got = runs[rank].outcomes[mode];
       const auto& want = runs[rank].outcomes[0];
@@ -1177,9 +1196,10 @@ void test_case(const Case& item, World& world) {
       expect(got.tokens == want.tokens && got.steps == want.steps, name + ": next tokens differ");
       expect(got.final_state == want.final_state, name + ": final state differs");
     }
-  for (int mode = 0; mode < 3; ++mode)
-    expect(runs[0].outcomes[mode] == runs[1].outcomes[mode], describe(item, mode == 2) + ": ranks disagree");
-  idle_owner_total += runs[0].idle_owner_layers + runs[1].idle_owner_layers;
+  for (std::uint32_t rank = 1; rank < world.ranks(); ++rank)
+    for (int mode = 0; mode < 3; ++mode)
+      expect(runs[0].outcomes[mode] == runs[rank].outcomes[mode], describe(item, mode == 2) + ": ranks disagree");
+  for (const auto& run : runs) idle_owner_total += run.idle_owner_layers;
   // What the runs exercised (rank 0): rows CED skipped, the Expert policies,
   // Experts called per owner.
   const auto& off = runs[0].stats[0];
@@ -1249,9 +1269,11 @@ void test_equivalence(World& world, const std::string& group) {
     cases.push_back(std::move(item));
   }
   std::size_t tested = 0;
-  for (const auto& item : cases) {
+  for (std::size_t index = 0; index < cases.size(); ++index) {
+    const auto& item = cases[index];
     if (group == "equivalence-plain" && item.overlap) continue;
     if (group == "equivalence-overlap" && !item.overlap) continue;
+    if (group == "world4" && index % 3 != 0) continue;  // a third of both halves at world 4
     test_case(item, world);
     ++tested;
   }
@@ -1261,14 +1283,14 @@ void test_equivalence(World& world, const std::string& group) {
            "arrival order untested: no ready-first block, no out-of-order completion or no launch()");
     expect(speculations_total > 0, "prefill lookahead untested: no speculation issued");
   }
-  std::printf("equivalence: %zu cases x (stepwise, layer-major, CED) x 2 ranks; %llu owner-layers without rows\n",
-              tested, static_cast<unsigned long long>(idle_owner_total));
+  std::printf("equivalence: %zu cases x (stepwise, layer-major, CED) x %u ranks; %llu owner-layers without rows\n",
+              tested, world.ranks(), static_cast<unsigned long long>(idle_owner_total));
 }
 
 // A mutated plan (a shrunk window prefix, a capture moved after a later span,
 // a missing capture) must not pass silently: the toy's strict checks throw.
 void test_mutations(World& world) {
-  Shape shape;
+  const auto shape = shape_for(world);
   const Case item{8, 0, 700, {{300, 2}, {699, 1}}, true, 1024, 64, 16};
   const auto fails = [&](std::function<void(sv::PrefillPlan&)> mutate, const char* what) {
     bool failed = false;
@@ -1332,7 +1354,7 @@ void test_mutations(World& world) {
 // A rank that fails mid-prefill must not leave its peer blocked: the driver
 // discards open checkpoints, releases the store and aborts the collective.
 void test_abort(World& world) {
-  Shape shape;
+  const auto shape = shape_for(world);
   const Case item{8, 0, 300, {{100, 2}, {299, 1}}, true, 128, 32, 16};
   class Failing final : public sv::CheckpointPort {
    public:
@@ -1352,12 +1374,13 @@ void test_abort(World& world) {
    private:
     sv::CheckpointPort& inner_;
   };
-  std::array<bool, 2> threw{}, discarded{};
-  std::array<int, 2> aborts{};
-  std::array<std::size_t, 2> live{};
+  const auto ranks = world.ranks();
+  std::vector<char> threw(ranks), discarded(ranks);
+  std::vector<int> aborts(ranks);
+  std::vector<std::size_t> live(ranks);
   world.reset();
-  std::array<std::thread, 2> threads;
-  for (std::uint32_t rank = 0; rank < 2; ++rank)
+  std::vector<std::thread> threads(ranks);
+  for (std::uint32_t rank = 0; rank < ranks; ++rank)
     threads[rank] = std::thread([&, rank] {
       ToyModel model(shape, rank, item.super_chunk);
       ToyCollective collective(world, rank);
@@ -1377,16 +1400,19 @@ void test_abort(World& world) {
       live[rank] = model.store.live();
     });
   for (auto& thread : threads) thread.join();
-  expect(threw[0] && threw[1], "both ranks fail after one rank's failure");
-  expect(discarded[0] && discarded[1] && aborts[0] == 1 && aborts[1] == 1, "failure path: discard + abort");
-  expect(live[0] == 0 && live[1] == 0, "failure path releases the store's live layers");
+  for (std::uint32_t rank = 0; rank < ranks; ++rank) {
+    const auto name = " (rank " + std::to_string(rank) + " of " + std::to_string(ranks) + ")";
+    expect(threw[rank], "every rank fails after one rank's failure" + name);
+    expect(discarded[rank] && aborts[rank] == 1, "failure path: discard + abort" + name);
+    expect(live[rank] == 0, "failure path releases the store's live layers" + name);
+  }
 }
 
 // The gate probe on the toy (two ranks): scalar, layer and CED agree.
 void test_probe(World& world) {
-  Shape shape;
-  std::array<std::string, 2> outputs;
-  std::array<bool, 2> passed{}, capped_passed{};
+  const auto shape = shape_for(world);
+  std::vector<std::string> outputs(world.ranks());
+  std::vector<char> passed(world.ranks()), capped_passed(world.ranks());
   run_ranks(world, [&](std::uint32_t rank) {
     ToyModel model(shape, rank, 256);
     ToyCollective collective(world, rank);
@@ -1396,6 +1422,7 @@ void test_probe(World& world) {
     config.sub_chunk_rows = 64;
     config.prefetch_min_rows = 32;
     config.max_positions = shape.max_positions;
+    config.world = shape.world;
     sv::PrefillDriver driver(config, model, model.store, collective, model.checkpoints, shape.max_positions, 64);
     driver.set_validate(true);
     std::map<std::uint64_t, Snapshot> scalar_checkpoints;
@@ -1440,8 +1467,10 @@ void test_probe(World& world) {
     const std::vector<sv::ProbeMode> verify_modes{sv::ProbeMode::scalar, sv::ProbeMode::verify};
     capped_passed[rank] = sv::run_prefill_probe(hooks, driver, cases, verify_modes, capped);
   });
-  expect(passed[0] && passed[1], "gate probe on the toy:\n" + outputs[0]);
-  expect(capped_passed[0] && capped_passed[1], "gate probe on the toy (verify, SPEC_FAULT=all cap 2) failed");
+  for (std::uint32_t rank = 0; rank < world.ranks(); ++rank) {
+    expect(passed[rank], "gate probe on the toy (rank " + std::to_string(rank) + "):\n" + outputs[rank]);
+    expect(capped_passed[rank], "gate probe on the toy (verify, SPEC_FAULT=all cap 2) failed");
+  }
   // Ranks print identical lines apart from the timings.
   const auto strip = [](const std::string& text) {
     std::istringstream in(text);
@@ -1454,7 +1483,8 @@ void test_probe(World& world) {
     }
     return result;
   };
-  expect(strip(outputs[0]) == strip(outputs[1]), "probe lines differ between the ranks");
+  for (std::uint32_t rank = 1; rank < world.ranks(); ++rank)
+    expect(strip(outputs[0]) == strip(outputs[rank]), "probe lines differ between the ranks");
   std::printf("%s", outputs[0].c_str());
   expect(sv::default_checkpoints(0, 300).size() == 3, "default checkpoints: odd, even, turn");
   expect(sv::default_checkpoints(0, 20'000).size() == 5, "default checkpoints at 20K: 2 periodic + 3");
@@ -1491,14 +1521,16 @@ struct FakeSession final : st::SessionPort {
 // Small-span mode: the prompt in spans of <= 8 rows (non-verify) equals the
 // stepwise state and logits; verify spans with resident-only rows, invalid rows
 // and rollback_span(e) for every usable e equal e stepwise steps.
-void test_spans(World& world) {
-  Shape shape;
+// `widths`: the verify span widths (DSpark verifies w = 1 + k <= 6 rows).
+void test_spans(World& world, std::span<const std::size_t> widths) {
+  const auto shape = shape_for(world);
+  const auto ranks = world.ranks();
   struct SpanCase {
     std::uint64_t prefix, tokens;
   };
   const std::vector<SpanCase> cases{{0, 1}, {0, 8}, {0, 20}, {3, 5}, {37, 13}, {201, 8}};
   for (const auto& item : cases) {
-    std::array<std::uint64_t, 2> got{}, want{}, logits_got{}, logits_want{};
+    std::vector<std::uint64_t> got(ranks), want(ranks), logits_got(ranks), logits_want(ranks);
     run_ranks(world, [&](std::uint32_t rank) {
       ToyModel model(shape, rank, 256);
       ToyCollective collective(world, rank);
@@ -1507,6 +1539,7 @@ void test_spans(World& world) {
       config.super_chunk_rows = 256;
       config.sub_chunk_rows = 64;
       config.max_positions = shape.max_positions;
+      config.world = shape.world;
       sv::PrefillDriver driver(config, model, model.store, collective, model.checkpoints, shape.max_positions, 64);
       const auto all = sv::synthetic_tokens(static_cast<std::int64_t>(item.tokens * 7 + item.prefix),
                                             item.prefix + item.tokens, 1000);
@@ -1548,14 +1581,15 @@ void test_spans(World& world) {
                                         {sv::SpecFault::all, sv::spec_fault_unlimited, "all"},
                                         {sv::SpecFault::all, 0, "all cap 0"},
                                         {sv::SpecFault::all, 3, "all cap 3"}}};
-  std::uint64_t invalid_seen = 0, accepted_checked = 0, accepted_deep = 0;
+  std::uint64_t invalid_seen = 0, accepted_checked = 0, accepted_deep = 0, verify_spans = 0;
   for (const auto& policy : policies)
   for (const std::uint64_t prefix : {0ULL, 11ULL, 60ULL, 97ULL})
-    for (const std::size_t w : {std::size_t{1}, std::size_t{3}, std::size_t{5}, std::size_t{8}}) {
+    for (const std::size_t w : widths) {
+      ++verify_spans;
       std::size_t usable = 0;
       for (std::size_t accepted = 1; accepted <= w; ++accepted) {
-        std::array<std::uint64_t, 2> got{}, want{}, row_got{}, row_want{};
-        std::array<std::size_t, 2> usable_rows{};
+        std::vector<std::uint64_t> got(ranks), want(ranks), row_got(ranks), row_want(ranks);
+        std::vector<std::size_t> usable_rows(ranks);
         run_ranks(world, [&](std::uint32_t rank) {
           ToyModel model(shape, rank, 256);
           ToyCollective collective(world, rank);
@@ -1564,6 +1598,7 @@ void test_spans(World& world) {
           sv::PrefillConfig config;
           config.window = shape.window;
           config.max_positions = shape.max_positions;
+          config.world = shape.world;
           sv::PrefillDriver driver(config, model, model.store, collective, model.checkpoints, shape.max_positions, 64);
           driver.set_spec_fault(policy.mode, policy.cap);
           const auto all = sv::synthetic_tokens(static_cast<std::int64_t>(prefix * 13 + w), prefix + w, 1000);
@@ -1585,7 +1620,8 @@ void test_spans(World& world) {
           }
           check(model.store.live_sets() == 0, "verify span left sets live");
         });
-        expect(usable_rows[0] == usable_rows[1], "verify: ranks disagree on the usable rows");
+        for (std::uint32_t rank = 1; rank < ranks; ++rank)
+          expect(usable_rows[0] == usable_rows[rank], "verify: ranks disagree on the usable rows");
         usable = usable_rows[0];
         if (policy.mode == sv::SpecFault::all && policy.cap == sv::spec_fault_unlimited)
           expect(usable == w, std::string("verify: SPEC_FAULT=all left an invalid row"));
@@ -1606,14 +1642,14 @@ void test_spans(World& world) {
   // in 8 blocks absent): all leaves no invalid row; a cap never admits more
   // than its misses of rows >= 1, and the store's reads are exactly row 0's
   // plus the admitted misses; cap 0 is row0; a cap above every miss is all.
-  std::uint64_t extra_misses = 0, cap_bound = 0;
+  std::uint64_t extra_misses = 0, cap_bound = 0, accounting_runs = 0;
   for (const std::uint64_t prefix : {0ULL, 23ULL, 71ULL})
     for (const std::size_t w : {std::size_t{2}, std::size_t{5}, std::size_t{8}}) {
       struct Outcome final {
         std::uint64_t reads{};
         std::size_t usable{}, valid{}, cap_misses{}, extra_required{};
       };
-      std::array<std::array<Outcome, 5>, 2> outcomes{};
+      std::vector<std::array<Outcome, 5>> outcomes(ranks);
       const std::array<Policy, 5> accounting{{{sv::SpecFault::row0, sv::spec_fault_unlimited, "row0"},
                                               {sv::SpecFault::all, sv::spec_fault_unlimited, "all"},
                                               {sv::SpecFault::all, 0, "all cap 0"},
@@ -1630,6 +1666,7 @@ void test_spans(World& world) {
           sv::PrefillConfig config;
           config.window = shape.window;
           config.max_positions = shape.max_positions;
+          config.world = shape.world;
           sv::PrefillDriver driver(config, model, model.store, collective, model.checkpoints, shape.max_positions, 64);
           driver.set_spec_fault(accounting[index].mode, accounting[index].cap);
           for (std::uint64_t p = 0; p < prefix; ++p) model.decode(all[p], collective);
@@ -1640,7 +1677,8 @@ void test_spans(World& world) {
           driver.rollback_span(1);
         }
       });
-      for (std::uint32_t rank = 0; rank < 2; ++rank) {
+      for (std::uint32_t rank = 0; rank < ranks; ++rank) {
+        ++accounting_runs;
         const auto& o = outcomes[rank];
         const auto name = "spec fault " + std::to_string(prefix) + "+" + std::to_string(w) + " rank " +
                           std::to_string(rank);
@@ -1660,7 +1698,7 @@ void test_spans(World& world) {
   expect(extra_misses > 0 && cap_bound > 0, "spec fault untested: no miss past row 0 or the cap never bound");
   // Fail closed: a rollback past the usable rows, and any span or run after a
   // verify span that was not rolled back.
-  std::array<int, 2> refused{};
+  std::vector<int> refused(ranks);
   run_ranks(world, [&](std::uint32_t rank) {
     ToyModel model(shape, rank, 256);
     ToyCollective collective(world, rank);
@@ -1669,6 +1707,7 @@ void test_spans(World& world) {
     sv::PrefillConfig config;
     config.window = shape.window;
     config.max_positions = shape.max_positions;
+    config.world = shape.world;
     sv::PrefillDriver driver(config, model, model.store, collective, model.checkpoints, shape.max_positions, 64);
     const auto all = sv::synthetic_tokens(5, 16, 1000);
     check(driver.binding_ready(), "new driver binding ready");
@@ -1698,12 +1737,13 @@ void test_spans(World& world) {
     check(sync_failed && !driver.binding_ready(), "failed rollback cannot bind");
     model.sync_observer = {};
   });
-  expect(refused[0] == 3 && refused[1] == 3, "verify misuse was not refused");
+  for (std::uint32_t rank = 0; rank < ranks; ++rank) expect(refused[rank] == 3, "verify misuse was not refused");
   std::printf("  spans: %zu span cases, verify rollbacks checked %llu (%llu past row 0), verify spans with invalid "
-              "rows %llu of 64 (4 policies); spec fault: misses past row 0 %llu, cap 3 bound %llu of 18\n",
+              "rows %llu of %llu (4 policies); spec fault: misses past row 0 %llu, cap 3 bound %llu of %llu\n",
               cases.size(), static_cast<unsigned long long>(accepted_checked),
               static_cast<unsigned long long>(accepted_deep), static_cast<unsigned long long>(invalid_seen),
-              static_cast<unsigned long long>(extra_misses), static_cast<unsigned long long>(cap_bound));
+              static_cast<unsigned long long>(verify_spans), static_cast<unsigned long long>(extra_misses),
+              static_cast<unsigned long long>(cap_bound), static_cast<unsigned long long>(accounting_runs));
 }
 
 void test_session_checkpoints() {
@@ -1983,12 +2023,12 @@ void test_adapters() {
 // submits the routed Experts of both halves (ascending ids; a prefetched
 // layer's whole set is all 384), reports first_owned 0, and a span's set is
 // the whole routed union. The model port's collectives are its own business.
-void test_colsplit_ownership() {
+void test_colsplit_ownership(std::uint32_t world) {
   struct Collective final : sv::CollectivePort {
-    std::uint32_t owner;
-    explicit Collective(std::uint32_t rank) : owner(rank) {}
+    std::uint32_t owner, size;
+    Collective(std::uint32_t rank, std::uint32_t ranks) : owner(rank), size(ranks) {}
     [[nodiscard]] std::uint32_t rank() const override { return owner; }
-    [[nodiscard]] std::uint32_t world() const override { return 2; }
+    [[nodiscard]] std::uint32_t world() const override { return size; }
     void all_reduce_fp32(void*, std::size_t) override {}
     void all_reduce_bf16(void*, std::size_t) override {}
     void all_gather(void*, std::size_t) override {}
@@ -2109,16 +2149,17 @@ void test_colsplit_ownership() {
   };
   std::vector<std::uint32_t> all(384);
   for (std::uint32_t id = 0; id < 384; ++id) all[id] = id;
-  for (const std::uint32_t rank : {0U, 1U}) {
+  for (std::uint32_t rank = 0; rank < world; ++rank) {
     for (const bool whole_set : {false, true}) {
       sv::PrefillConfig config;
+      config.world = world;
       config.colsplit = true;
       if (whole_set) config.prefetch_min_rows = 1;  // every layer prefetches its whole local set
       expect(config.local_experts() == 384 && config.first_local_expert(rank) == 0, "colsplit: all Experts local");
       Model model;
       model.router = +routes;
       Store store;
-      Collective collective(rank);
+      Collective collective(rank, world);
       Checkpoints checkpoints;
       sv::PrefillDriver driver(config, model, store, collective, checkpoints, 4096, 4);
       std::vector<std::uint32_t> firsts;
@@ -2167,8 +2208,8 @@ void test_colsplit_ownership() {
 int main(int argc, char** argv) {
   const std::string group = argc == 1 ? "all" : argv[1];
   if (argc > 2 || (group != "all" && group != "equivalence-plain" && group != "equivalence-overlap" &&
-                   group != "remaining")) {
-    std::fprintf(stderr, "usage: %s [all|equivalence-plain|equivalence-overlap|remaining]\n", argv[0]);
+                   group != "remaining" && group != "world4")) {
+    std::fprintf(stderr, "usage: %s [all|equivalence-plain|equivalence-overlap|remaining|world4]\n", argv[0]);
     return 1;
   }
   World world;
@@ -2179,10 +2220,22 @@ int main(int argc, char** argv) {
       test_mutations(world);
       test_abort(world);
       test_probe(world);
-      test_spans(world);
+      const std::array<std::size_t, 4> widths{1, 3, 5, 8};
+      test_spans(world, widths);
       test_session_checkpoints();
       test_adapters();
-      test_colsplit_ownership();
+      test_colsplit_ownership(2);
+    }
+    if (group == "all" || group == "world4") {
+      // TP4: four ranks, vocab quarters, EP4 owners of 96 / colsplit4, the
+      // rank-ordered fold and gathers; verify spans of every DSpark width.
+      World world4(4);
+      test_equivalence(world4, "world4");
+      test_abort(world4);
+      test_probe(world4);
+      const std::array<std::size_t, 7> widths{1, 2, 3, 4, 5, 6, 8};
+      test_spans(world4, widths);
+      test_colsplit_ownership(4);
     }
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL: exception %s\n", error.what());
