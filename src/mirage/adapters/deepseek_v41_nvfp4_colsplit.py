@@ -130,16 +130,16 @@ _check()
 # and W2 output rows [1280 r, +1280) (10 tiles) of every expert. Pieces are
 # byte-range copies of the full block (row ranges of row-major tensors are
 # contiguous), so every output column keeps its position inside its 128-row
-# tile and its K order. The block geometry is rank independent: each projection
-# region is sized for the largest rank (640 W1/W3 rows); ranks 2/3 leave the
-# last 128 rows of the W1/W3 weight and scale regions zero. The uniform slot is
-# the largest rank payload rounded up to 4 KiB.
+# tile and its K order. As in module M4's NVFP4 colsplit4, a rank's tensors are
+# packed back to back in the full layout's order (w1, w1 scale, w2, w2 scale,
+# w3, w3 scale), so offsets are rank-dependent; the uniform slot is the largest
+# rank payload rounded up to 4 KiB.
 
 @dataclass(frozen=True)
 class ColumnSplitView:
     role: str
-    offset: int          # in the colsplit block (rank independent)
-    capacity: int        # bytes reserved (largest rank)
+    offset: int          # in the rank-0 (widest) block; see view_offset for others
+    capacity: int        # bytes of the widest rank
     full_offset: int     # tensor offset in the full block
     row_bytes: int       # bytes per output row (weight: K/2, scale: K/32)
     k: int               # logical K
@@ -177,13 +177,18 @@ class ColumnSplit4Layout:
         _require4(projection in ("w1", "w3"), "unknown projection")
         return self.up_row_ranges[rank]
 
+    def view_offset(self, index: int, rank: int) -> int:
+        """Block offset of view ``index`` on ``rank`` (views packed back to back)."""
+        return sum(self.rows(view.role.split("_", 1)[0], rank)[1] * view.row_bytes
+                   for view in self.views[:index])
+
     def pieces(self, rank: int) -> tuple[Piece, ...]:
         """Byte ranges (full block -> colsplit4 block), in destination order."""
         result = []
-        for view in self.views:
+        for index, view in enumerate(self.views):
             begin, count = self.rows(view.role.split("_", 1)[0], rank)
-            result.append(Piece(view.full_offset + begin * view.row_bytes, view.offset,
-                                count * view.row_bytes))
+            result.append(Piece(view.full_offset + begin * view.row_bytes,
+                                self.view_offset(index, rank), count * view.row_bytes))
         return tuple(result)
 
     def useful_bytes(self, rank: int) -> int:
@@ -201,10 +206,11 @@ class ColumnSplit4Layout:
     def view_records(self, rank: int) -> list[tuple[str, int, int, str, list[int]]]:
         """(role, block_offset, length, dtype, shape) of rank r's valid tensors."""
         result = []
-        for view in self.views:
+        for index, view in enumerate(self.views):
             begin, count = self.rows(view.role.split("_", 1)[0], rank)
             shape = [count, view.k // 32] if view.scale else [count, view.k]
-            result.append((view.role, view.offset, count * view.row_bytes, view.dtype, shape))
+            result.append((view.role, self.view_offset(index, rank), count * view.row_bytes,
+                           view.dtype, shape))
         return result
 
     def to_dict(self) -> dict:
@@ -217,9 +223,10 @@ class ColumnSplit4Layout:
             "hidden": self.hidden, "intermediate": self.intermediate,
             "up_row_ranges": [list(item) for item in self.up_row_ranges],
             "down_rows": self.down_rows, "tile_rows": self.tile_rows,
-            "views": [{"role": v.role, "block_offset": v.offset, "capacity": v.capacity,
-                       "full_offset": v.full_offset, "row_bytes": v.row_bytes, "k": v.k,
-                       "dtype": v.dtype} for v in self.views],
+            "views": [{"role": v.role, "full_offset": v.full_offset, "row_bytes": v.row_bytes,
+                       "k": v.k, "dtype": v.dtype,
+                       "rank_offsets": [self.view_offset(i, rank) for rank in range(self.ranks)]}
+                      for i, v in enumerate(self.views)],
             "payload_bytes": self.payload_bytes, "alignment": self.alignment,
             "slot_bytes": self.slot_bytes, "full_block_bytes": self.full_block_bytes,
             "rank_useful_bytes": [self.useful_bytes(rank) for rank in range(self.ranks)],
@@ -294,8 +301,11 @@ def _check4_mxfp4() -> None:
         ("w3_scale_e8m0", 4_945_920, 102_400, 18_432_000)]
     assert (c.payload_bytes, c.slot_bytes) == (5_048_320, 5_050_368)
     assert [c.useful_bytes(rank) for rank in range(4)] == [5_048_320, 5_048_320, 4_352_000, 4_352_000]
+    assert [c.view_offset(i, 2) for i in range(6)] == [0, 1_310_720, 1_392_640, 2_867_200,
+                                                     2_959_360, 4_270_080]
     # Every view keeps the full layout's alignment (all 256-byte aligned).
-    assert all(v.offset % 256 == 0 and v.full_offset % 256 == 0 for v in c.views)
+    assert all(c.view_offset(i, r) % 256 == 0 for i in range(6) for r in range(4))
+    assert all(v.full_offset % 256 == 0 for v in c.views)
 
 
 _check4_mxfp4()
@@ -843,7 +853,7 @@ def derive_colsplit4_mxfp4_blocks(record: Mapping[str, object], full_block, rank
     _require4(len(full) >= COLSPLIT4_MXFP4.full_block_bytes, "EP2 block is truncated")
     blocks = {rank: bytearray(COLSPLIT4_MXFP4.slot_bytes) for rank in ranks}
     records: dict[int, list[dict]] = {rank: [] for rank in ranks}
-    for spec in COLSPLIT4_MXFP4.views:
+    for spec_index, spec in enumerate(COLSPLIT4_MXFP4.views):
         view = views[spec.role]
         name = spec.role.split("_", 1)[0]
         rows_full = _FULL_ROWS_C4[name]
@@ -862,10 +872,11 @@ def derive_colsplit4_mxfp4_blocks(record: Mapping[str, object], full_block, rank
         for rank in ranks:
             begin, count = COLSPLIT4_MXFP4.rows(name, rank)
             part = bytes(payload[begin * spec.row_bytes:(begin + count) * spec.row_bytes])
-            blocks[rank][spec.offset:spec.offset + len(part)] = part
+            destination = COLSPLIT4_MXFP4.view_offset(spec_index, rank)
+            blocks[rank][destination:destination + len(part)] = part
             part_shape = [count, shape[1]]
             records[rank].append({
-                "role": spec.role, "block_offset": spec.offset, "length": len(part),
+                "role": spec.role, "block_offset": destination, "length": len(part),
                 "dtype": spec.dtype, "shape": part_shape, "element_strides": [shape[1], 1],
                 "sha256": _sha(part),
                 "sources": [dict(sources[0], offset=int(sources[0]["offset"]) + begin * spec.row_bytes,

@@ -43,6 +43,9 @@ def test_tp4_build_plan_ranks_pools_and_sources(native):  # noqa: F811
         assert (pool["blocks"], pool["slot_bytes"], pool["pack_bytes"]) == (
             15_360, 5_349_376, 82_166_415_360)
         assert pool["data_bytes"] == 15_360 * (5_345_304 if rank < 2 else 4_608_024)
+        proposal = pool["mxfp4_proposal"]
+        assert (proposal["slot_bytes"], proposal["pack_bytes"]) == (5_050_368, 77_573_652_480)
+        assert proposal["data_bytes"] == 15_360 * (5_048_320 if rank < 2 else 4_352_000)
         assert bool(item["engram_tables"]) == (rank == 0)
     assert [t["layer_id"] for t in plan["ranks"][0]["engram_tables"]] == [1, 14]
     assert len({item["plan_sha256"] for item in plan["ranks"]}) == 4

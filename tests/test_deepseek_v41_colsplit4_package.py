@@ -21,6 +21,7 @@ from test_deepseek_v41_nvfp4_colsplit_package import ep2_packages
 from mirage.adapters import deepseek_v41_nvfp4_colsplit as c
 from mirage.adapters.deepseek_v41_composition_profile import load_native_expert_layout
 from mirage.errors import MirageError
+from mirage.package import verify_execution_package
 
 C4, M4X = c.COLSPLIT4, c.COLSPLIT4_MXFP4
 REPO = Path(__file__).resolve().parents[1]
@@ -67,6 +68,7 @@ def test_nvfp4_rank_packages_are_literal_cuts_with_rank_descriptors(nvfp4):
     for rank in range(4):
         value = results[rank]
         assert json.loads((outputs[rank] / "index.json").read_bytes()) == value
+        verify_execution_package(outputs[rank])  # the generic package verifier (M7's loader)
         assert (value["kernel_id"], value["compiler_id"], value["arena_slot_bytes"], value["owner"]) == (
             C4.kernel_id, C4.compiler_id, C4.slot_bytes, f"rank{rank}")
         assert value["data_bytes"] == len(originals) * C4.useful_bytes(rank)
@@ -187,6 +189,7 @@ def test_mxfp4_proposal_packages_are_literal_cuts(mxfp4, tmp_path):
     for rank in range(4):
         index = results[rank]
         pack = (outputs[rank] / "experts.pack").read_bytes()
+        verify_execution_package(outputs[rank])
         assert (index["kernel_id"], index["arena_slot_bytes"], index["quantization_id"]) == (
             M4X.kernel_id, M4X.slot_bytes, M4X.quantization_id)
         for position, key in enumerate(order):

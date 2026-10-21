@@ -224,8 +224,10 @@ def _tp4_provider_contract(rank: int) -> dict[str, object]:
                                 "group_experts": colsplit.COLSPLIT4.group_experts, "groups": 4},
         "shared_expert": {"storage": "replicated", "prefill": "replicated",
                           "decode": "column-split-in-routed-node",
-                          "decode_w1_w3_rows": [576 * rank, 576],
-                          "decode_w2_rows": [1280 * rank, 1280]},
+                          "decode_w1_w3_rows": [colsplit.shared_up_rows(4) * rank,
+                                                colsplit.shared_up_rows(4)],
+                          "decode_w2_rows": [colsplit.shared_down_rows(4) * rank,
+                                             colsplit.shared_down_rows(4)]},
         "reduction": "r4-rank-ordered-fold-v1",
         "collectives": {
             "embedding": "bf16-r4-all-reduce", "engram_rows": "bf16-rank0-broadcast-plus-zero",

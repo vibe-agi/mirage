@@ -288,6 +288,17 @@ def make_tp4_plan(inspection, contract, *, manifest: dict | None = None) -> dict
                 "source": f"piece copies of full EP2 blocks of {c4.full_kernel_id} "
                           f"({c4.full_block_bytes} B, both owner packs); no such 1017 blocks "
                           "exist yet (the official 1017 packs are MXFP4)",
+                # Not admitted by tp4-assemble until the integrator selects it:
+                # the same row ranges cut from the official MXFP4 EP2 packs.
+                "mxfp4_proposal": {
+                    "kernel_id": colsplit.COLSPLIT4_MXFP4.kernel_id,
+                    "layout_id": colsplit.COLSPLIT4_MXFP4.layout_id,
+                    "layout_sha256": colsplit.colsplit4_mxfp4_kernel_layout()["layout_sha256"],
+                    "slot_bytes": colsplit.COLSPLIT4_MXFP4.slot_bytes,
+                    "pack_bytes": 40 * c4.experts * colsplit.COLSPLIT4_MXFP4.slot_bytes,
+                    "data_bytes": 40 * c4.experts * colsplit.COLSPLIT4_MXFP4.useful_bytes(rank),
+                    "source": "official 1017 EP2 packs (deepseek_v41.fp4_routed_expert.v1, "
+                              "18,800,640 B blocks)"},
             },
             "engram_tables": ([shard_row(item["shard"]) | {"layer_id": layer,
                                                            "table_bytes": item["bytes"]}
