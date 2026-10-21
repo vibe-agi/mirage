@@ -59,6 +59,13 @@ struct ReplicaHooks final {
   // snapshots and a fail-stop callback; legacy protocols remain unchanged.
   bool require_command_completion{false};
   std::function<void()> command_abort;
+  // Memory Rule H4 observation after a slot's run (this rank's MemAvailable
+  // and one health round trip of the link): every multi-token run, and every
+  // Nth single-token step (1: every step; the V4.1 TP group uses 16, so a
+  // peer's cancel is seen at most 16 tokens later while the guards' own
+  // 200 ms sampling covers each host). Per token the round trip sits on rank
+  // 0's critical path.
+  std::uint32_t health_observe_every{1};
   std::function<MemoryGuard::Snapshot()> memory_snapshot;
   std::function<model_service::JointDecodeResult(std::span<const ReplicaJointRow>)> joint_step;
   std::function<void()> joint_abort;
@@ -1148,7 +1155,7 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     if (want_token && tokens.size() == 1)
       if (const auto served = replica_.take_pending(slot_, tokens[0])) {
         if (speculate_) lookup_.append(tokens[0]);
-        observe_memory();
+        observe_memory(tokens.size());
         return *served;
       }
     if (speculate_) lookup_.append(tokens);
@@ -1163,12 +1170,12 @@ class ReplicaSlotModel final : public model_service::SlotModel {
         inputs_.assign(1, tokens[0]);
         inputs_.insert(inputs_.end(), draft_.begin(), draft_.begin() + static_cast<std::ptrdiff_t>(count));
         const auto result = replica_.verify(slot_, inputs_, sampling_);
-        observe_memory();
+        observe_memory(tokens.size());
         return result;
       }
     }
     const auto result = replica_.run(slot_, tokens, want_token, sampling_);
-    observe_memory();
+    observe_memory(tokens.size());
     return result;
   }
   bool supports_sampling() const override { return replica_.can_sample(); }
@@ -1189,18 +1196,22 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   }
 
  private:
-  void observe_memory() {
+  // Memory Rule H4 observation after a run: this rank's MemAvailable and one
+  // health round trip of the link (ReplicaHooks::health_observe_every).
+  void observe_memory(std::size_t tokens) {
     // Query only after the entire run completed on both ranks. A pending
     // verify remains provisional; the engine stops at its normal boundary.
-    if (guard_) {
-      if (const auto local = replica_.local_memory()) guard_->observe_peer(*local);
-      if (const auto peer = replica_.peer_memory()) guard_->observe_peer(*peer);
-    }
+    if (!guard_) return;
+    const auto every = std::max<std::uint32_t>(1, replica_.hooks().health_observe_every);
+    if (tokens == 1 && ++observed_steps_ % every != 0) return;
+    if (const auto local = replica_.local_memory()) guard_->observe_peer(*local);
+    if (const auto peer = replica_.peer_memory()) guard_->observe_peer(*peer);
   }
 
   Replica& replica_;
   std::size_t slot_;
   MemoryGuard* guard_;
+  std::uint64_t observed_steps_{};  // single-token runs since the last observation
   std::optional<SamplingWords> sampling_;
   bool speculate_;
   PromptLookup lookup_;  // the slot's history as fed through run()

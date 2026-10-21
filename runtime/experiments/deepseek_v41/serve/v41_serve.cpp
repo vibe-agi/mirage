@@ -1940,6 +1940,9 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
                                 RouteLog* route_log, prefill::ResidentMetrics* metrics) {
   tp2::ReplicaHooks hooks;
   hooks.label = "V4.1";
+  // exp8: the post-step health round trip of the session star every 16th
+  // decode token instead of every token (~0.5 ms/token on rank 0's path).
+  hooks.health_observe_every = 16;
   hooks.position = [&session] { return session.snapshot().position; };
   hooks.poisoned = [&session, &prefill] { return session.snapshot().poisoned || prefill.joint_failed(); };
   const std::uint64_t fail_at = rank != 0 ? test_fail_step() : 0;

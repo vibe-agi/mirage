@@ -79,7 +79,7 @@ gates() {
   done <<EOF
 mx_decode $B/mirage_deepseek_v41_mxfp4_colsplit4_test --decode
 mx_prefill $B/mirage_deepseek_v41_mxfp4_colsplit4_test --prefill
-fp8_gemv $B/mirage_deepseek_v41_fp8_gemv_test --cubins=$B/resident-aot/cubins
+fp8_gemv $B/mirage_deepseek_v41_fp8_gemv_test --cubins=resident-aot/cubins
 lc_partial8 $B/mirage_deepseek_v41_long_context_test --only=partial8
 twins_tp4 $B/mirage_deepseek_v41_gemvx_storage_twins_test --only-tp4
 tp_group_target $S/mirage_deepseek_v41_tp_group_target_test
