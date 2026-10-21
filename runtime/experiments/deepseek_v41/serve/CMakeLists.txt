@@ -63,6 +63,8 @@ foreach(group IN ITEMS equivalence-plain equivalence-overlap remaining world4)
   set_tests_properties(mirage_deepseek_v41_prefill_driver_test_${group}
     PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 endforeach()
+# Four rank threads per case: ~380 s on an 18-core host, unsanitized.
+set_tests_properties(mirage_deepseek_v41_prefill_driver_test_world4 PROPERTIES TIMEOUT 1800)
 
 # V4.1 session-state layout (v41_session_state.hpp, V11): exact rollback + aux
 # slot; host only. Its sources arrive with V11's patch (either order applies).
