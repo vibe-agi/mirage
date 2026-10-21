@@ -158,6 +158,11 @@ T_SWEEP = list(range(1, 300)) + [
 TREES = ("lanes", "ilp4", "ysplit2", "ysplit4", "ysplit8", "ysplit16")
 
 
+def trees(heads: int) -> tuple:
+    """Candidate trees defined for ``heads`` (a y-split needs at least one head per warp)."""
+    return tuple(o for o in TREES if not o.startswith("ysplit") or int(o[6:]) <= heads)
+
+
 def head_sum_rule(gen, heads: int = 16, trap: float = 2.0**16) -> dict:
     """GPU (relu(einsum) * w).sum(dim=2) of decode-shaped [1, 1, heads, t] scores vs the
     tree model, over many independent draws per t.
@@ -172,7 +177,7 @@ def head_sum_rule(gen, heads: int = 16, trap: float = 2.0**16) -> dict:
     for t in T_SWEEP:
         trials = 256 if t == 1 else 64 if t <= 4096 else 4 if t <= 131072 else 1
         order = indexer_order.index_head_sum_order(t, heads)
-        survivors = set(TREES)
+        survivors = set(trees(heads))
         for _ in range(trials):
             q = bf16_rows(gen, (1, 1, heads, 128))
             q[:, :, heads - 1] = q[:, :, 0]
@@ -231,7 +236,7 @@ def head_sum_trees_distinct(gen, heads: int = 16, trap: float = 2.0**16) -> dict
         values = product[0, 0].float().cpu().numpy()
         matches = [
             o
-            for o in ("lanes", "ilp4", "ysplit2", "ysplit4", "ysplit8", "ysplit16")
+            for o in trees(heads)
             if indexer_order.index_head_sum(values, o).tobytes() == official.tobytes()
         ]
         out[str(t)] = matches
