@@ -995,7 +995,7 @@ class SessionReplica final {
     CompletionScope completion_scope(*this);
     const bool sample = want_token && sampling.has_value();
     const bool traced = step_trace_.enabled();
-    const auto trace_begin = traced ? ReplicaStepTrace::Clock::now() : ReplicaStepTrace::Clock::time_point{};
+    const auto trace_begin = traced ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (link_ || bank_) {
       std::array<std::int64_t, 5> values{token};
       std::size_t count = 1;
@@ -1011,15 +1011,15 @@ class SessionReplica final {
                   position(), std::span<const std::int64_t>(values.data(), count));
     }
     last_token_ = -1;
-    const auto trace_sent = traced ? ReplicaStepTrace::Clock::now() : trace_begin;
+    const auto trace_sent = traced ? std::chrono::steady_clock::now() : trace_begin;
     auto result = hooks_.step(token, want_token);
-    const auto trace_stepped = traced ? ReplicaStepTrace::Clock::now() : trace_begin;
+    const auto trace_stepped = traced ? std::chrono::steady_clock::now() : trace_begin;
     if (sample) result = hooks_.draw(*sampling, position());
     if (want_token) last_token_ = result;
     complete_bank();
     if (want_token && on_token_step) on_token_step();
     ++steps_;
-    if (traced) step_trace_.record(trace_begin, trace_sent, trace_stepped, ReplicaStepTrace::Clock::now());
+    if (traced) step_trace_.record(trace_begin, trace_sent, trace_stepped, std::chrono::steady_clock::now());
     return result;
   }
 
