@@ -1380,6 +1380,13 @@ struct ResidentInstance final {
     const char* value = std::getenv("MIRAGE_V41_DSPARK_GEMV_ROWS");
     return value == nullptr || value[0] != '0';
   }()};
+  // DSpark drafter head (launch_lm_head_local, 5 rows): each rank keeps its own vocab
+  // quarter of every row (all its Markov steps read); MIRAGE_V41_DSPARK_HEAD_GATHER=1
+  // all-gathers the full rows as before M11.
+  bool dspark_head_gather{[] {
+    const char* value = std::getenv("MIRAGE_V41_DSPARK_HEAD_GATHER");
+    return value != nullptr && value[0] == '1';
+  }()};
   // A one-token shared Expert on TP2 computes this rank's column halves and
   // side-gathers the rest (ActivationInput::side_gather_fp32 present; needs
   // the M=1 twins, which accept those halves).
@@ -2514,7 +2521,15 @@ std::int32_t launch_lm_head_local(ResidentInstance& instance, const ResidentLaun
     CUdeviceptr input = reinterpret_cast<CUdeviceptr>(request.inputs[0]);
     CUdeviceptr input_fp32 = reinterpret_cast<CUdeviceptr>(workspace + tp4_lm_head_blas_workspace);
     auto* staging = reinterpret_cast<float*>(workspace);  // the cuBLAS region, after the GEMM
-    float* chunk = rows == 1 ? logits + begin : logits + instance.rank * rows * part;
+    // M11: the drafter's consumers of these logits (its five markov.i steps,
+    // mirage_v41_dspark_markov_local) read only this rank's vocab quarter of each row,
+    // logits[i][begin, begin + part): the batched GEMM writes its column j straight into
+    // row j's quarter (ldc = the row length) and the other quarters are left unwritten,
+    // with no all-gather or copies. Same GEMM call and bits as the chunk layout below
+    // (only ldc differs); MIRAGE_V41_DSPARK_HEAD_GATHER=1 restores the full rows.
+    const bool quarter_rows = rows != 1 && !instance.dspark_head_gather;
+    float* chunk = rows == 1 || quarter_rows ? logits + begin : logits + instance.rank * rows * part;
+    const int chunk_ld = quarter_rows ? 129280 : static_cast<int>(part);
     int elements = static_cast<int>(hidden * rows);
     std::array<void*, 3> convert_arguments{&input, &input_fp32, &elements};
     launched =
@@ -2526,9 +2541,10 @@ std::int32_t launch_lm_head_local(ResidentInstance& instance, const ResidentLaun
                      static_cast<int>(rows), static_cast<int>(hidden), &alpha,
                      request.resident_operands[0], CUDA_R_32F, static_cast<int>(hidden),
                      reinterpret_cast<void*>(input_fp32), CUDA_R_32F, static_cast<int>(hidden), &beta,
-                     chunk, CUDA_R_32F, static_cast<int>(part), CUBLAS_COMPUTE_32F_PEDANTIC,
+                     chunk, CUDA_R_32F, chunk_ld, CUBLAS_COMPUTE_32F_PEDANTIC,
                      CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
     launched = release_blas(instance) && launched;
+    if (quarter_rows) return launched ? tp2_success : tp2_failure;
     if (rows != 1) {
       const auto& activation = instance.activation;
       const std::size_t gathered_bytes = instance.world * rows * part * sizeof(float);

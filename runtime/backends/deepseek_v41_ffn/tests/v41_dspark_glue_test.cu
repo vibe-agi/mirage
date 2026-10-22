@@ -1242,6 +1242,110 @@ void plugin_test() {
   check(cudaStreamDestroy(stream), "stream destroy");
 }
 
+__global__ void fill_f32_kernel(float* out, std::size_t count, std::uint64_t seed) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < count;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    out[i] = static_cast<float>(static_cast<double>(splitmix(seed * 0x100000001b3ULL + i) % 20001) / 250000.0 - 0.04);
+}
+bool no_gather(void*, const void*, void*, std::size_t, void*) noexcept { return true; }  // leaves this rank's chunk
+
+// M11: the drafter's TP4 head over the 5 block rows (deepseek_v41.lm_head.tp4_local.v2 at
+// capacity 5, rank 2) writes this rank's vocab quarter of every row, the bytes of the
+// gathered layout's own quarter (MIRAGE_V41_DSPARK_HEAD_GATHER=1, the pre-M11 path with a
+// no-op gather), and leaves the other quarters unwritten.
+void head_test() {
+  std::printf("-- drafter head (5 rows, rank 2)\n");
+  constexpr int rank = 2;
+  constexpr std::size_t head_workspace = 32U * 1024U * 1024U + static_cast<std::size_t>(kBlock) * kHidden * 4U;
+  NodeHolder n;
+  n.operation = "lm_head";
+  n.kernel = "deepseek_v41.lm_head.tp4_local.v2";
+  n.inputs = {tensor("activation.head.input", ScalarType::bf16, {kBlock, kHidden})};
+  n.outputs = {tensor("activation.logits", ScalarType::fp32, {kBlock, kVocab})};
+  n.operands = {operand("resident.head.weight.rank2", ScalarType::fp32, {kPart, kHidden})};
+  n.finish(head_workspace);
+  const auto& plugin = v41::resident_plugin();
+  const char* reason = nullptr;
+  expect(plugin.validate(&n.descriptor, &reason), "validate admits the drafter head node");
+  CUcontext context{};
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  v41::ActivationInput input{};
+  input.expected_context = context;
+  input.context_owner = std::shared_ptr<const void>(new int(0), [](const void* p) { delete static_cast<const int*>(p); });
+  input.tensor_parallel_opaque = &input;
+  input.all_reduce_bf16 = &no_gather;
+  input.all_reduce_fp32 = &no_gather;
+  input.all_gather_fp32 = &no_gather;
+  input.tensor_parallel_rank = rank;
+  input.tensor_parallel_world = kWorld;
+  Device<float> d_weight(static_cast<std::size_t>(kPart) * kHidden);
+  fill_f32_kernel<<<1024, 256>>>(d_weight.ptr, d_weight.count, 907);
+  Device<std::uint16_t> d_input(static_cast<std::size_t>(kBlock) * kHidden);
+  fill_bf16(d_input, 908, 124, 6);
+  Device<std::uint8_t> d_workspace(head_workspace);
+  Device<float> d_quarter(static_cast<std::size_t>(kBlock) * kVocab), d_gather(static_cast<std::size_t>(kBlock) * kVocab);
+  check(cudaMemset(d_quarter.ptr, 0x7f, d_quarter.count * 4), "sentinel");
+  check(cudaMemset(d_gather.ptr, 0x7f, d_gather.count * 4), "sentinel");
+  check(cudaDeviceSynchronize(), "fills");
+  cudaStream_t stream{};
+  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+  const ResidentNodeDescriptorV1* descriptors[] = {&n.descriptor};
+  auto run = [&](bool gather, Device<float>& out) {
+    if (gather) check(setenv("MIRAGE_V41_DSPARK_HEAD_GATHER", "1", 1) == 0 ? cudaSuccess : cudaErrorUnknown, "setenv");
+    void* instance = plugin.create(&input, descriptors, 1, &reason);
+    if (gather) check(unsetenv("MIRAGE_V41_DSPARK_HEAD_GATHER") == 0 ? cudaSuccess : cudaErrorUnknown, "unsetenv");
+    if (instance == nullptr) {
+      expect(false, reason != nullptr ? reason : "head create");
+      return 0.0F;
+    }
+    ResidentLaunchV1 launch{};
+    launch.descriptor = &n.descriptor;
+    const void* inputs[] = {d_input.ptr};
+    void* outputs[] = {out.ptr};
+    const void* operands[] = {d_weight.ptr};
+    launch.inputs = inputs;
+    launch.outputs = outputs;
+    launch.resident_operands = operands;
+    launch.workspace = d_workspace.ptr;
+    launch.tokens = 3;  // E; the head runs its 5 block rows
+    launch.stream = stream;
+    const auto status = plugin.launch(instance, &launch);
+    check(cudaStreamSynchronize(stream), "head sync");
+    expect(status == 0, gather ? "head launch (gather path)" : "head launch (quarter rows)", status);
+    float ms = 0.0F;
+    if (bench) {
+      cudaEvent_t a{}, b{};
+      check(cudaEventCreate(&a), "event");
+      check(cudaEventCreate(&b), "event");
+      check(cudaEventRecord(a, stream), "record");
+      for (int i = 0; i < 10; ++i) static_cast<void>(plugin.launch(instance, &launch));
+      check(cudaEventRecord(b, stream), "record");
+      check(cudaEventSynchronize(b), "sync");
+      check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+      cudaEventDestroy(a);
+      cudaEventDestroy(b);
+      std::printf("time drafter head %s: %.1f us per launch (no collective)\n", gather ? "gather path" : "quarter rows",
+                  ms * 100.0F);
+    }
+    plugin.destroy(instance);
+    return ms;
+  };
+  run(false, d_quarter);
+  run(true, d_gather);
+  const auto quarter = d_quarter.download(), gathered = d_gather.download();
+  std::size_t own_differ = 0, other_written = 0;
+  std::uint32_t sentinel = 0x7f7f7f7fU;
+  for (int r = 0; r < kBlock; ++r)
+    for (int v = 0; v < kVocab; ++v) {
+      const std::size_t i = static_cast<std::size_t>(r) * kVocab + static_cast<std::size_t>(v);
+      if (v / kPart == rank) own_differ += std::memcmp(&quarter[i], &gathered[i], 4) != 0;
+      else other_written += std::memcmp(&quarter[i], &sentinel, 4) != 0;
+    }
+  expect(own_differ == 0, "head quarter rows == the gathered layout's own quarter (bytes)", static_cast<double>(own_differ));
+  expect(other_written == 0, "head quarter rows leave the other quarters unwritten", static_cast<double>(other_written));
+  check(cudaStreamDestroy(stream), "stream destroy");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1261,6 +1365,7 @@ int main(int argc, char** argv) {
   markov_test();
   confidence_test();
   plugin_test();
+  head_test();
   if (failures != 0) {
     std::printf("V4.1 dspark glue gate FAILED (%d)\n", failures);
     return 1;
