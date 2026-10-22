@@ -12,6 +12,7 @@
 #include "mirage/backends/deepseek_v41_ffn/engram_rows.hpp"
 #include "mirage/backends/deepseek_v41_ffn/indexer_score_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/long_context_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/main_hidden_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -491,6 +492,7 @@ class V41Model final : public JointModelPort {
       if (host) static_cast<void>(cuMemFreeHost(host));
     if (tokens_device_) static_cast<void>(cuMemFree(tokens_device_));
     if (journal_) static_cast<void>(cuMemFree(journal_));
+    if (main_hidden_) static_cast<void>(cuMemFree(main_hidden_));
     if (workspace_) static_cast<void>(cuMemFree(workspace_));
   }
   V41Model(const V41Model&) = delete;
@@ -728,6 +730,25 @@ class V41Model final : public JointModelPort {
     return {result.logits, result.usable_rows, SpanHeadStage::vocab * sizeof(float)};
   }
 
+  // M6: the DSpark target export (prefill_driver.hpp MainHiddenView). The
+  // driver names chunk rows whose hc holds layer `layer`'s attention input;
+  // the decode Plan's main_hidden node runs the same kernel on its own buffers.
+  void export_main_hidden(std::uint32_t layer, RowInterval rows, std::size_t export_row,
+                          std::size_t third) override {
+    check(main_hidden_ != 0 && third < 3 && layer == main_hidden_layers[third] && rows.begin >= chunk_.begin &&
+              rows.end <= chunk_.end && rows.begin < rows.end && export_row + rows.size() <= main_hidden_rows,
+          "main_hidden export rows differ");
+    rt(mirage_v41_main_hidden_mean(array(layout_.hc, rows.begin - chunk_.begin),
+                                   static_cast<long long>(layout_.hc.row_bytes), static_cast<int>(rows.size()),
+                                   reinterpret_cast<std::byte*>(main_hidden_) + export_row * main_hidden_row_bytes,
+                                   static_cast<long long>(main_hidden_row_bytes), static_cast<int>(third), stream_),
+       "main_hidden export failed");
+  }
+  [[nodiscard]] MainHiddenView main_hidden() const override {
+    if (main_hidden_ == 0) return {};
+    return {reinterpret_cast<const void*>(main_hidden_), main_hidden_rows, 0, main_hidden_row_bytes};
+  }
+
   // Prefill lookahead (speculative only): layer + 1's Router over this layer's
   // FFN input and rows (V6 predict: its own stream, one host wait on its Router
   // work; valid between route() and partial(); never touches the layer's state).
@@ -923,6 +944,14 @@ class V41Model final : public JointModelPort {
     check(engram_workspace_bytes_ != 0 && engram_workspace_at_ + engram_workspace_bytes_ <= layout_.phase_bytes,
           "Engram buffers exceed the phase region");
     }
+    // M6: the target export of the last main_hidden_rows rows (3.9 MB, outside
+    // the Package's prefill_workspace term; M5 books it), wherever a target
+    // layer runs on this stage.
+    if (config_.execution_layer_end() > main_hidden_layers[0] && config_.layer_begin <= main_hidden_layers[2]) {
+      cu(cuMemAlloc(&main_hidden_, main_hidden_rows * main_hidden_row_bytes), "main_hidden export allocation failed");
+      cu(cuMemsetD8(main_hidden_, 0, main_hidden_rows * main_hidden_row_bytes),
+         "main_hidden export initialization failed");
+    }
     if(config_.boundary_role!=BoundaryRole::full_model) return;
     // Verify spans: V5's journals of <= max_span_rows rows (one per layer) and
     // the token-cache entries of the span (outside the Rule-H prefill term:
@@ -1033,6 +1062,9 @@ class V41Model final : public JointModelPort {
   CUevent engram_staged_{};
   bool engram_staged_pending_{};
   CUdeviceptr journal_{}, token_cache_save_{};
+  // M6: [main_hidden_rows][15360] BF16 export rows (prefill_driver.hpp).
+  static constexpr std::size_t main_hidden_row_bytes = main_hidden_width * 2;
+  CUdeviceptr main_hidden_{};
   std::array<std::uint64_t, layer_count> journal_at_{}, journal_bytes_{};
   std::array<MirageV41PrefillAttentionV1, layer_count> verify_args_{};
   std::uint64_t verify_position_{};

@@ -183,6 +183,9 @@ bool tp4_windows_enabled() {
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t vocab = 129280;
 constexpr std::size_t top_k = 6;
+// Session output ordinals: 0 final hidden, 1 logits, 2 greedy token and, on
+// the TP4 Plan only (M6), 3 main_hidden (the DSpark target row, bf16 [1, 15360]).
+constexpr std::size_t main_hidden_output = 3;
 constexpr char model_id[] = "deepseek-ai/DeepSeek-V4.1-Flash";
 constexpr std::array<std::uint64_t, 2> table_rows{384'006'168, 384'016'682};
 constexpr std::array<int, 2> table_layers{1, 14};
@@ -1363,6 +1366,11 @@ struct Rank final {
   ~Rank() { shutdown(); }
 };
 
+// The Plan's public outputs: the three head ports, plus main_hidden at TP4.
+std::size_t session_outputs(const Rank& rank) {
+  return rank.activation != nullptr && rank.activation->tensor_parallel_world == tp4::world ? 4 : 3;
+}
+
 std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& manifest,
                                     std::shared_ptr<Context> context,
                                     const Collectives& collectives, bool serving,
@@ -1768,7 +1776,7 @@ GenerateResult run_generation(Rank& rank, std::span<const std::int64_t> prompt,
                               std::size_t new_tokens, std::size_t passes) {
   rank.context->bind();
   auto session = rank.runtime->open_session();
-  require(session.input_count() == 1 && session.output_count() == 3,
+  require(session.input_count() == 1 && session.output_count() == session_outputs(rank),
           "V4.1 session ports differ");
   GenerateResult result;
   for (std::size_t pass = 0; pass < passes; ++pass) {
@@ -2284,9 +2292,18 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   rank.context->bind();
   auto session = rank.runtime->open_session();
   const auto logits = session.output(1);
-  require(session.input_count() == 1 && session.output_count() == 3 && logits.rank == 2 &&
+  require(session.input_count() == 1 && session.output_count() == session_outputs(rank) && logits.rank == 2 &&
               static_cast<std::size_t>(logits.shape[1]) == vocab,
           "V4.1 session service ports differ");
+  if (session.output_count() == 4) {
+    // M6: the TP4 Plan's DSpark target row of the step just run, bf16
+    // [1, 15360] (cat of the three target layers' hc means); M9 reads it
+    // after session.run(1) exactly as the greedy port, before the next step.
+    const auto main_hidden = session.output(main_hidden_output);
+    require(main_hidden.device != nullptr && main_hidden.dtype == mirage::ScalarType::bf16 &&
+                main_hidden.bytes == prefill::main_hidden_width * 2,
+            "V4.1 session main_hidden port differs");
+  }
   const bool resident = session.conversation_state_count() != 0;
   std::unique_ptr<prefill::ResidentSessionPort> resident_port;
   std::unique_ptr<SessionPort> legacy_port;

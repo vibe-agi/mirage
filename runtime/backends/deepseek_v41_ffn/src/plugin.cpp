@@ -5,6 +5,7 @@
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/sparse_attention_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/tp_world_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/main_hidden_v41.h"
 
 #include "deepseek_v41_ffn_fp4_gemv.hpp"
 #include "fp4_gemv_m1.cuh"
@@ -200,6 +201,12 @@ constexpr char ffn_finish_id[] = "deepseek_v41.ffn_finish.v1";
 constexpr char final_norm_id[] = "deepseek_v41.final_norm.v1";
 constexpr char lm_head_id[] = "deepseek_v41.lm_head.v1";
 constexpr char greedy_id[] = "deepseek_v41.greedy_argmax.v1";
+// M6 (docs/plans/deepseek-v41-dspark-drafter.md §1): the DSpark target row
+// main_hidden = cat(mean_hc(h_37), mean_hc(h_38), mean_hc(h_39)) from the hc
+// stream at the three target layers' attention inputs. Replicated at TP4
+// (the hc stream is), so it is a plain resident op like final_norm: no split
+// view, no collective, no workspace (main_hidden_v41.h).
+constexpr char tp4_main_hidden_id[] = "deepseek_v41.main_hidden.tp4_local.v1";
 constexpr char quantization_id[] = "fp4-e2m1-ue8m0-group32-v1";
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t intermediate = 2304;
@@ -442,6 +449,7 @@ enum class ResidentOperation : unsigned {
   final_norm,
   lm_head,
   greedy,
+  main_hidden,
   unsupported
 };
 ResidentOperation operation(const ResidentNodeDescriptorV1& node) noexcept {
@@ -467,6 +475,7 @@ ResidentOperation operation(const ResidentNodeDescriptorV1& node) noexcept {
   if (same(node.kernel_id, lm_head_id) || local == LocalKind::lm_head)
     return ResidentOperation::lm_head;
   if (same(node.kernel_id, greedy_id)) return ResidentOperation::greedy;
+  if (same(node.kernel_id, tp4_main_hidden_id)) return ResidentOperation::main_hidden;
   return ResidentOperation::unsupported;
 }
 
@@ -1059,6 +1068,23 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
                 capacity * 8, capacity)) {
       return reject(reason, "DeepSeek greedy contract differs");
     }
+  } else if (op == ResidentOperation::main_hidden) {
+    // Inputs: the hc stream ([capacity, 4, hidden] BF16) at the attention
+    // input of layers 37, 38, 39 in that order; output: [capacity, 3 hidden].
+    constexpr std::size_t thirds = MIRAGE_V41_MAIN_HIDDEN_THIRDS;
+    if (node->workspace_bytes != 0 || node->input_count != thirds ||
+        node->output_count != 1 || node->mutable_state_count != 0 ||
+        node->resident_operand_count != 0 ||
+        !matrix(node->outputs[0], ScalarType::bf16,
+                capacity * thirds * hidden * 2, capacity, thirds * hidden)) {
+      return reject(reason, "DeepSeek main_hidden contract differs");
+    }
+    for (std::size_t index = 0; index < thirds; ++index) {
+      if (!tensor3(node->inputs[index], ScalarType::bf16,
+                   capacity * 4 * hidden * 2, capacity, 4, hidden)) {
+        return reject(reason, "DeepSeek main_hidden contract differs");
+      }
+    }
   }
   for (std::size_t index = 0; index < node->resident_operand_count; ++index) {
     if (!aligned_operand(node->resident_operands[index])) {
@@ -1470,6 +1496,10 @@ void* create_resident(const void* opaque,
          op == ResidentOperation::streamed_engram || op == ResidentOperation::attention ||
          op == ResidentOperation::lm_head)) {
       reject(reason, "DeepSeek TP execution requires the rank-local Plan");
+      return nullptr;
+    }
+    if (op == ResidentOperation::main_hidden && (!local || world != 4)) {
+      reject(reason, "DeepSeek main_hidden export belongs to the TP4 rank Plan");
       return nullptr;
     }
     // The Plan's positions: a sparse layer's compressed rows times its ratio.
@@ -4249,6 +4279,21 @@ std::int32_t launch_resident(void* opaque,
                ? static_cast<std::int32_t>(KernelStatusV1::success)
                : failure;
   }
+  if (op == ResidentOperation::main_hidden) {
+    // One launch per target layer into its third of the row(s); the inputs
+    // are the Plan's [capacity, 4, hidden] buffers (copies contiguous), the
+    // output the [capacity, 3 hidden] export the serve reads as output 3.
+    constexpr long long hc_row_bytes = static_cast<long long>(4 * hidden * 2);
+    constexpr long long out_row_bytes = static_cast<long long>(MIRAGE_V41_MAIN_HIDDEN_WIDTH) * 2;
+    for (int third = 0; third < MIRAGE_V41_MAIN_HIDDEN_THIRDS; ++third) {
+      if (mirage_v41_main_hidden_mean(request->inputs[static_cast<std::size_t>(third)], hc_row_bytes,
+                                      tokens, request->outputs[0], out_row_bytes, third,
+                                      stream) != cudaSuccess) {
+        return failure;
+      }
+    }
+    return static_cast<std::int32_t>(KernelStatusV1::success);
+  }
   if (op == ResidentOperation::router) {
     const std::lock_guard lock(instance->submission);
     const float alpha = 1.0F, beta = 0.0F;
@@ -5313,7 +5358,7 @@ const ResidentKernelPluginV1& resident_plugin() noexcept {
                                      tp4_embedding_id, tp4_engram_id,
                                      tp4_window_attention_id, tp4_full_attention_id,
                                      tp4_reuse_attention_id, tp4_reindex_attention_id,
-                                     tp4_lm_head_id};
+                                     tp4_lm_head_id, tp4_main_hidden_id};
   static const ResidentKernelPluginV1 plugin{
       kernel_plugin_abi_v1, "mirage.deepseek_v41.layer0_ffn.resident.v1",
       ids, std::size(ids), &validate_resident, &create_resident,

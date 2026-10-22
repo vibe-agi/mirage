@@ -365,6 +365,7 @@ set(v41_long_context_sources
   cuda/sparse_attention_v41.cu cuda/decode_layer_v41.cu)
 add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
   cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu cuda/tp_world_v41.cu
+  cuda/main_hidden_v41.cu
   ${v41_long_context_sources}
   ${generated_headers} src/nvfp4_plugin.cpp
   cuda/mxfp4_colsplit_v41.cu src/mxfp4_colsplit4_plugin.cpp)

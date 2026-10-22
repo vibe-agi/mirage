@@ -135,6 +135,14 @@ PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const st
     model_.synchronize();
   }
   const std::uint32_t request_row = config_.layers;
+  // M6: the run exports its last min(rows, main_hidden_rows, W) rows [tail,
+  // end): the CED cone computes exactly the last W rows at the last layer, so
+  // older rows have no layer-39 input to export (V4.1: W = main_hidden_rows).
+  // The plan's W: its cones decide which rows reach the last layers.
+  const std::uint64_t keep = std::min<std::uint64_t>(
+      plan.end - plan.position, std::min<std::uint64_t>(main_hidden_rows, shape.window));
+  const std::uint64_t tail = plan.end - keep;
+  std::array<std::uint64_t, 3> exported{};
   try {
     bool positioned = false;
     for (const auto& step : plan.steps) {
@@ -171,6 +179,7 @@ PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const st
           if (trace_) book(step.layer, TracePhase::engram, start);
           break;
         case StepKind::attention:
+          export_tail(step, tail, exported);
           model_.attention(step.layer, step.span(), collective_);
           ++result.spans;
           if (trace_) book(step.layer, TracePhase::attention, start);
@@ -205,6 +214,18 @@ PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const st
     if (!positioned) model_.set_position(plan.end);
     result.position = model_.position();
     check(result.position == plan.position + plan.tokens, "the session position after the prefill differs");
+    result.main_hidden = model_.main_hidden();
+    if (result.main_hidden.data != nullptr) {
+      // Every target layer this stage runs must have exported the whole tail
+      // (the CED cones keep the last window rows computed at layers 37..39).
+      for (std::size_t third = 0; third < exported.size(); ++third) {
+        const auto layer = main_hidden_layers[third];
+        const bool runs = layer >= shape.layer_begin && layer < shape.execution_layer_end();
+        check(exported[third] == (runs ? keep : 0), "the main_hidden export misses tail rows");
+      }
+      result.main_hidden.rows = static_cast<std::size_t>(keep);
+      result.main_hidden.first_position = tail;
+    }
   } catch (...) {
     failed_ = true;
     checkpoints_.discard();
@@ -216,6 +237,23 @@ PrefillResult PrefillDriver::execute(const PrefillPlan& plan, std::span<const st
   result.milliseconds =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   return result;
+}
+
+// M6: before a target layer's attention call, the tail rows among the rows
+// whose hc holds this layer's input. Those are [span.window, span.end): the
+// full rows of the previous layer (its cone start equals this layer's window
+// start), so the window-KV rows of the last layer (no full rows in a state-only
+// run) are exported too. Project-only rows [begin, window) carry no input here.
+void PrefillDriver::export_tail(const Step& step, std::uint64_t tail,
+                                std::array<std::uint64_t, 3>& exported) {
+  for (std::size_t third = 0; third < exported.size(); ++third) {
+    if (step.layer != main_hidden_layers[third]) continue;
+    const auto begin = std::max(step.window, tail);
+    if (begin >= step.end) return;
+    model_.export_main_hidden(step.layer, {begin, step.end}, static_cast<std::size_t>(begin - tail), third);
+    exported[third] += step.end - begin;
+    return;
+  }
 }
 
 // Router, then this rank's owned Experts in arrival order (each read once per
@@ -372,6 +410,9 @@ SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const s
         if (trace_) book(layer, TracePhase::engram, start);
       }
       start = mark();
+      // M6: every span row is a full row, so its hc is this layer's input here.
+      for (std::size_t third = 0; third < 3; ++third)
+        if (layer == main_hidden_layers[third]) model_.export_main_hidden(layer, rows, 0, third);
       model_.attention(layer, span, collective_);
       if (trace_) book(layer, TracePhase::attention, start);
       span_ffn(layer, rows, request.verify, valid);
@@ -391,6 +432,11 @@ SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const s
     result.cap_misses = span_cap_misses_;
     result.logits = head.logits;
     result.row_stride_bytes = head.row_stride_bytes;
+    result.main_hidden = model_.main_hidden();
+    if (result.main_hidden.data != nullptr) {
+      result.main_hidden.rows = w;
+      result.main_hidden.first_position = request.position;
+    }
   } catch (...) {
     failed_ = true;
     try {

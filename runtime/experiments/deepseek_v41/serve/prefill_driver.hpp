@@ -110,6 +110,26 @@ struct LogitsView final {
   std::size_t count{};
 };
 
+// M6 (docs/plans/deepseek-v41-dspark-drafter.md §1): the DSpark target export
+// of the rows a run or span computed. Row j holds
+// cat(mean_hc(h_37), mean_hc(h_38), mean_hc(h_39)) BF16 [15360] of position
+// first_position + j, h_L the hc stream at layer L's attention input (the
+// official Transformer.forward's main_hidden). A run exports its last
+// min(N, main_hidden_rows, W) rows (W = PrefillConfig::window, 128 in V4.1: the
+// CED cone computes no older row at the last layer), a span all w rows (rows
+// >= usable are finite garbage). Device memory of the port; valid until the
+// next run or span on the binding. data == nullptr: the port exports nothing
+// (toy ports).
+inline constexpr std::uint32_t main_hidden_layers[3] = {37, 38, 39};
+inline constexpr std::size_t main_hidden_width = 3 * 5120;  // BF16 elements per row
+inline constexpr std::size_t main_hidden_rows = 128;        // the drafter window: rows a run keeps
+struct MainHiddenView final {
+  const void* data{};
+  std::size_t rows{};
+  std::uint64_t first_position{};
+  std::size_t row_stride_bytes{};
+};
+
 class CollectivePort {
  public:
   virtual ~CollectivePort() = default;
@@ -190,6 +210,24 @@ class ModelPort {
   // After the last layer: final norm + LM head over the span rows and ONE
   // all-gather that also carries each rank's valid_rows (V3, §8.1 (B)/(C)).
   virtual SpanHead span_head(RowInterval rows, std::size_t valid_rows, CollectivePort& collective) = 0;
+
+  // ---- M6 DSpark target export (MainHiddenView above) ----
+  // Right before attention(layer, span) of a target layer (main_hidden_layers
+  // [third]): mean over the 4 hc copies of `rows` (chunk rows whose hc holds
+  // this layer's input, i.e. [span.window, span.end) of that call) into export
+  // rows [export_row, export_row + rows.size()), columns [third * 5120, +5120).
+  // Stream-ordered with the port's other work, purely local (no collective).
+  // Default: no export (main_hidden() returns an empty view).
+  virtual void export_main_hidden(std::uint32_t layer, RowInterval rows, std::size_t export_row,
+                                  std::size_t third) {
+    static_cast<void>(layer);
+    static_cast<void>(rows);
+    static_cast<void>(export_row);
+    static_cast<void>(third);
+  }
+  // The export buffer: data (>= main_hidden_rows rows) and its row stride;
+  // rows/first_position are the driver's to fill.
+  [[nodiscard]] virtual MainHiddenView main_hidden() const { return {}; }
 };
 
 struct SpanHead final {
@@ -379,6 +417,11 @@ class PackageStore final : public ExpertStorePort {
 struct PrefillResult final {
   std::uint64_t position{};  // session position afterwards: P + N
   LogitsView logits{};       // the last token's logits (decode_last), else empty
+  // M6: the last min(rows run, main_hidden_rows, window) rows' target export
+  // (the rows this run computed, i.e. without the decode_last token: the
+  // decode Plan exports that one as its output 3). Empty when the port exports
+  // nothing.
+  MainHiddenView main_hidden{};
   std::uint64_t checkpoints{}, spans{}, expert_calls{};
   std::uint64_t prefetched_layers{}, on_demand_layers{};
   std::uint64_t speculated_layers{}, speculated_experts{};  // prefill lookahead
@@ -419,6 +462,7 @@ struct SpanResult final {
   std::size_t usable_rows{};  // min over the ranks (from span_head's all-gather)
   LogitsView logits{};        // [w][vocab], rows < usable_rows meaningful
   std::size_t row_stride_bytes{};
+  MainHiddenView main_hidden{};  // M6: all w rows (row j = position p0 + j); rows < usable meaningful
   double milliseconds{};
   // Verify spans, this rank, all layers: keys of rows >= 1 acquired as required
   // (SpecFault::all), and the misses of rows >= 1 the cap admitted (capped all).
@@ -511,6 +555,9 @@ class PrefillDriver final {
 
  private:
   void run_ffn(const PrefillPlan& plan, const Step& step, PrefillResult& result);
+  // M6: the export of an attention step's rows that lie in the run's exported
+  // tail [tail, end); counts the rows per target layer for the closing check.
+  void export_tail(const Step& step, std::uint64_t tail, std::array<std::uint64_t, 3>& exported);
   void run_arrivals(std::uint32_t layer, PrefillResult& result);
   void speculate_next(const PrefillPlan& plan, const Step& step, PrefillResult& result);
   void span_ffn(std::uint32_t layer, RowInterval rows, bool verify, std::size_t& valid);

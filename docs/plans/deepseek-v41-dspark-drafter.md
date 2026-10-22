@@ -270,5 +270,22 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   `model/dspark/plan-stub.json` lists the Resident operands in pack order and is the Plan contract for M3.
 - **M6/M9:** main_hidden export from verify, decode and prefill rows (last 128); the `session_draft`
   flag and the `dspark` feature bit; drafter state in session checkpoints.
+  *M6 done (branch `dspark/m6-main-hidden`):* kernel `deepseek_v41.main_hidden.tp4_local.v1`
+  (`runtime/backends/deepseek_v41_ffn/cuda/main_hidden_v41.cu`, C ABI `mirage_v41_main_hidden_mean`):
+  per element `bf16_rn(((((0 + a0) + a1) + a2) + a3) * 0.25f)` in FP32 with explicit `add.rn`/`mul.rn`/
+  `cvt.rn.bf16` PTX, the order torch's CUDA `mean(dim=2)` uses for a BF16 [.., 4, 5120] tensor (MeanOps,
+  acc_t float, one thread per output, vt0 accumulators combined in index order, factor 1/4 exact). Decode:
+  the TP4 rank Plan gets node `main_hidden` (inputs `activation.layer.{36,37,38}.output` = the attention
+  inputs of layers 37/38/39, distinct buffers, no ping-pong) writing `output.main_hidden` bf16 [1, 15360]
+  = session output 3 (`outputs` is the schema-2 named list: final_hidden, logits, greedy_token,
+  main_hidden; TP2 Plans unchanged). The plan digest changes: the TP4 stage must be re-bound. Verify spans
+  and prefill runs: `PrefillDriver` calls `ModelPort::export_main_hidden` right before layers 37/38/39's
+  attention on the rows whose hc holds that layer's input ([span.window, span.end) ∩ the last ≤ 128 run
+  rows; all w span rows) and reports `SpanResult::main_hidden` / `PrefillResult::main_hidden`
+  (`MainHiddenView`: device pointer, rows, first_position, stride). The 128 × 15360 BF16 export (3.9 MB
+  per rank) is `V41Model`'s, outside the `prefill_workspace` term (M5 books it). Open gate item: the
+  reduction order is derived from torch's reduce-kernel configuration, not measured; the M1 trace
+  comparison (`rows equal the reference's main_hidden`) is the gate. Not covered: the joint multi-bank
+  decode driver (`joint_prepare` rows), and NaN payloads (`cvt.rn` canonical NaN vs c10's 0x7FC0).
 - **M9 / upstream:** the official confidence head returns a logit; the cap above assumes the reference
   stacks apply a sigmoid before `conf:0.1`. Confirm against SGLang's DSpark scheduler before tuning.
