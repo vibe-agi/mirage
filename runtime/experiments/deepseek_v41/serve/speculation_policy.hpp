@@ -90,6 +90,12 @@ void configure_speculation(tp2_serving::ReplicaHooks& hooks,
     hooks.verify = {};
     hooks.commit = {};
     hooks.max_verify_rows = 0;
+    // A loaded DSpark drafter without speculation is not advertised either (the
+    // drafter hooks need the verify path): no feature bit, no state pairing.
+    hooks.draft = {};
+    hooks.draft_truncate = {};
+    hooks.draft_fork = {};
+    hooks.draft_clear = {};
     return;
   }
   if (!config.controller || !config.adapt.enabled || !hooks.verify || !hooks.commit || hooks.max_verify_rows < 2)
