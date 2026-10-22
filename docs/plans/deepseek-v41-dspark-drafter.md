@@ -266,6 +266,13 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
 
 - **M1:** a trace producer: tokens and per-row `main_hidden` from the world-4 reference (the official
   `Transformer.forward` already returns it) for a code prompt and a prose prompt.
+  *M1 built (branch `dspark/m1-trace`, runbook `deepseek-v41-dspark-m1-trace.md`):* the serve's M6
+  export is the producer. `MIRAGE_V41_MAIN_HIDDEN_TRACE=<dir>` (rank 0) appends one fixed record per
+  committed position (slot, position, fed token, produced token, run begin, kind, bf16 [15360]) from
+  `replica_hooks`' step (session output 3), prefill (`PrefillResult::main_hidden`, last ≤ 128 rows) and
+  verify/commit (`SpanResult::main_hidden`, committed rows); `official_reference/main_hidden_trace.py`
+  converts one request's sequence to `trace.pt` (zeros below the exported tail: the recorder keeps only the
+  last 128 rows). Host steps (enable, prompts, convert, record) are the integrator's; not yet run.
 - **M2:** drafter package scope `dspark`: expert format (source MXFP4 vs NVFP4 colsplit4 blocks), the
   main_proj row split, the Markov head vocab split, the replicated Markov embedding; whether `wo_a` is kept
   FP8 or folded BF16 (+8.4 MB per rank).
