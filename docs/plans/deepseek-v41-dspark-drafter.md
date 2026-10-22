@@ -268,6 +268,40 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   format with the §3 placements (`main_proj` rows, `markov.head` rows, `markov.embed` replicated); `wo_a`
   stays FP8 + UE8M0 (no dtype change in the package; a fold, if wanted, is a kernel-side decision).
   `model/dspark/plan-stub.json` lists the Resident operands in pack order and is the Plan contract for M3.
+- **M3a (the drafter rank Plan, `deepseek_v41_dspark_plan.py`, `compile_deepseek_v41_dspark_rank_plan`).**
+  *Decided:* one Plan execution = one draft step for one slot (`forward_spec` under the §2 rule), 26 nodes:
+  `window.main_proj` → `window.append` → `embedding` → per layer 40..42 `attention`, `ffn_prepare`, `router`,
+  `experts`, `ffn_finish` → `draft_norm` → `lm_head` → `markov.0..4` → `finish`; schema 2 outputs
+  `output.dspark.drafts` i64 [5], `output.dspark.confidence` f32 [5]. **Positions:** no position buffer;
+  `ResidentLaunchV1.position` = the anchor P (the last committed row, the official `start_pos`),
+  `ResidentLaunchV1.tokens` = E = valid rows of `input.main_hidden` (capacity W = 128: prefill seeds its last
+  ≤ 128 rows through the same step; decode/verify commits use E ≤ 6); row i is position P−E+1+i, ring slot
+  q mod 128, `state.dspark.slot_position[s]` = q + 1 (0 = empty, so zero-initialized state is all-invalid);
+  block rows at P+1..P+5. **State:** `state.dspark.kv.{40,41,42}` BF16 [128, 512] + the slot map i64 [128]
+  = 394,240 B per slot, session-state like the target's rings. **Operands:** M2's `plan-stub.json` list in
+  pack order as an exact prefix, then the two shared target views (`resident.embed.weight.rank{r}` BF16,
+  `resident.head.weight.rank{r}` FP32 — the target Plan's descriptors): the Plan validator closes node
+  operands over the list, so they cannot be omitted. **Routed domains:** layers 40..42, experts 0..127,
+  top-3, owned whole, `deepseek_v41.fp4_routed_expert.colsplit4.v1` / `fp4-e2m1-ue8m0-group32-v1` (M2's
+  pool binds by kernel id). **Markov:** five nodes (step index from the node id, as the target's layer
+  ids): each ends in the 8-byte gather anyway, and the token/embed chain is validator-checked; the biased
+  logits are not written back (greedy v1). **Confidence** recomputes `hc_pre` from the last block output
+  (`final_norm.v1` does not expose the pre-norm row) and packs the five tokens into `drafts`.
+  *New kernel contracts (M3b; `kernel_contracts(geo, rank)`):* `deepseek_v41.dspark_embedding.tp4_local.v1`,
+  `dspark_main_proj.tp4_local.v1` (1,280 output rows + BF16 all-gather + main_norm), `dspark_window_append.v1`
+  (three rings + slot map, no outputs), `dspark_attention.tp4_local.v1` (the target's 17 window-attention
+  operands; valid slots + 5 non-causal rows; R4 wo_b), `router_sqrtsoftplus_top3.v1` (128/top-3, ×1.5),
+  `dspark_markov_step.tp4_local.v1`, `dspark_confidence.v1`. *Reused target kernels must additionally admit*
+  (`REUSED_KERNEL_NEEDS`): 5 rows taken from the buffer shapes with `launch.tokens` (= E) not validated as
+  the row count (today `supported_capacity` gates on 1/2/16), node ids `layer.40..42.*` (`ffn_layer` rejects ≥ 40),
+  top-3 route buffers, the six shared-expert operands as this rank's row quarters read at offset 0, the TP4
+  head batched over 5 rows. Workspace bytes are explicit per kernel (plugin formulas at the drafter's rows;
+  provisional until M3b pins them). *Open:* (1) the loader's `set(plan operands) == set(resident views)`
+  check needs a shared-operand carve-out (or the stub list must grow by the two views, changing M2's
+  `plan_sha256`); adopting the M2 pack re-points the index's `plan_sha256` AND `identity.graph_sha256`;
+  (2) `truncate(L)` of the slot map and fork/checkpoint copies are ModelRuntime state operations the Plan
+  cannot express (M9); (3) the native serve's Plan reader must accept schema 2 named outputs and a node
+  without outputs (`window.append`).
 - **M6/M9:** main_hidden export from verify, decode and prefill rows (last 128); the `session_draft`
   flag and the `dspark` feature bit; drafter state in session checkpoints.
 - **M9 / upstream:** the official confidence head returns a logit; the cap above assumes the reference
