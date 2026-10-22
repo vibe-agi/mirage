@@ -110,6 +110,21 @@ def test_check_mode_accepts_the_m6_plan_delta_with_the_m5_rebudget(plans, tmp_pa
     assert "memory_budget.terms[runtime_warmup].bytes" not in report["changed_paths"]
 
 
+def test_check_accepts_the_first_builds_pre_exp7_documents_as_reference(plans, tmp_path, monkeypatch):  # noqa: F811
+    """bc70's /home/null/tp4-pkg stages carry demand_slots 1 (pre-exp7) and the pre-M6 Plan."""
+    stage, snap = tmp_path / "rank2", tmp_path / "pre-m5" / "rank2"
+    with monkeypatch.context() as m:
+        m.setattr(tp, "RESIDENT_STATES", 4)
+        m.setattr(tp, "DEMAND_SLOTS", 1)
+        make_stage(stage, pre_m6(plans[2]), 2, profile_kwargs={"dspark_reserve_bytes": 0})
+    rp.snapshot(stage, snap)
+    make_stage(stage, plans[2], 2)
+    (stage / "activation.json").unlink()  # bc70 has no binding yet: admission is skipped there
+    report = rp.check(stage, snap, target_path=None, mem_total=HOST_MEM_TOTAL)
+    assert report["demand_slots"] == [1, 44] and report["plan"]["changed"] is True
+    assert report["admission"].startswith("skipped")
+
+
 def test_check_refuses_changes_outside_the_m5_allow_list(plans, tmp_path, monkeypatch):  # noqa: F811
     stage, snap = tmp_path / "rank3", tmp_path / "pre-m5" / "rank3"
     with monkeypatch.context() as m:

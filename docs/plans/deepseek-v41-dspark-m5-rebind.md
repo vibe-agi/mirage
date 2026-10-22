@@ -87,16 +87,14 @@ Changed: `model/plan.json` (M6 node/buffer/output, `identity.graph_sha256`), `co
 - `tp4/integration` with `dspark/m5-rebudget` merged; the serve built from that tree (`autoresearch/redeploy.sh
   build` syncs the tree to spark-bc70 and builds `mirage_deepseek_v41_serve`); `redeploy.sh gates` (includes
   `tp_group_target` = the native fixture test, now the M5 documents) and `redeploy.sh tests` green on bc70.
-- The same tree on every host for the Python phases (small patch over the ring, as `redeploy.sh build` does for
-  bc70; `~/dsv41-sglang/ringcopy.py` for bulk). Below `SRC` is that checkout on the host.
-- Per host: the official 1017 copy `SOURCE` (header scan only: `tp4-prepare`, `tp4-reseal-resident` and
-  `tp4-assemble` need `--source`; no payload is read), `official-1017-manifest.json` (`MANIFEST`), the shard
-  receipt of the first build (`RECEIPT`, `verify-official-shards --all-shards`), the `tp4-literals` directory
-  (`LITERALS`) and the frozen TP4 Build plan the stage was built from (`BUILD_PLAN_OLD`): the values of the first
-  build's `build_package.py --phase tp4-resident/tp4-assemble` invocations on that host. **Open item:** confirm
-  spark-2a59 (rank 0) holds an official copy; the notes list copies on spark-33bb (adoption dir), spark-bc70 and
-  spark-c4e4 (`~/models/…`) only. The reseal needs the pack and the source headers on one host, so rank 0's
-  documents cannot be produced elsewhere.
+- The M5 Python code on every host for `tp4-bind` and `rederive_profile.py` (the hosts' `/home/null/tp4-src`
+  trees are older): the 430 KB archive of §5b. Below `SRC` is that checkout on the host.
+- The source-dependent phases (`tp4-prepare`, `tp4-reseal-resident`, `tp4-assemble`: a header scan of the
+  official copy, no payload read) need the official 1017 copy, `official-1017-manifest.json`, the first build's
+  all-shards receipt, the `tp4-literals` directory and the old frozen Build plan. **spark-2a59 (rank 0) holds no
+  official copy**, and spark-bc70 built all four stages and still holds every input (§5b), so §5 steps 3–7 run on
+  bc70 for all four ranks and only the documents travel; §5 as written (every phase on the rank's host) applies
+  to a host that holds everything.
 - Build container image `IMAGE=sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe`
   (`tp4.conf`), run as `null`'s uid with `PYTHONPATH=/src/src:/src`.
 - Drop the page cache before any timing and before production starts (`/data/mirage/dropcache.sh` equivalent:
@@ -228,24 +226,23 @@ Plans), `terms.checkpoints [105349120, 84279296]`, `terms.dspark_drafter_reserve
 here the stages change, so run them explicitly):
 
 1. The new serve to every host as `$REL/serve.new` (`redeploy.sh release` step 1: bc70 build tree → ring → peers).
-2. `tp4_target.py` reads only small files: copy each host's `$STAGE/{control.json,tp4-profile.json,activation.json}`,
-   `$STAGE/model/{plan.json,model.index.json}` and `$STAGE/model/experts/rank$r/index.json` to bc70 under
-   `/home/null/tp4-release/stages-m5/rank$r/` (same relative layout, a few MB), then on bc70:
-
-   ```sh
-   cd /home/null/tp4-agents/main/src && python3 runtime/experiments/deepseek_v41/tp4/tp4_target.py \
-      --stage /home/null/tp4-release/stages-m5/rank0 --stage /home/null/tp4-release/stages-m5/rank1 \
-      --stage /home/null/tp4-release/stages-m5/rank2 --stage /home/null/tp4-release/stages-m5/rank3 \
-      --serve $REL/serve.new --output /home/null/tp4-release/target-m5.json     # targets are immutable: new path
-   ```
-
-3. Copy `target-m5.json` back to every host and re-check each stage against the real target:
+2. `tp4_target.py` reads only small files, and every document it reads was produced on bc70 (§5b):
+   `m5_rebind_bc70.sh target $REL/serve.new` writes `/home/null/tp4-release/target-m5.json` from the four bc70
+   work stages (their `activation.json` = the profile's activation, the very bytes `tp4-bind` writes on the
+   hosts; targets are immutable, so a new path). Compare the three digests each `m5_rebind_host.sh` printed
+   (`activation.json`, `model.index.json`, `profile_sha256`) with the target's `activation_sha256[r]`,
+   `package_sha256[r]`, `profile_sha256[r]` before shipping it. (With every phase run on the hosts, as in §5,
+   copy each host's `control.json`, `tp4-profile.json`, `activation.json`, `model/{plan.json,model.index.json}`,
+   `model/experts/rank$r/index.json` to bc70 instead and run `tp4_target.py` on those.)
+3. Copy `target-m5.json` to every host and re-check each stage against the real target:
    `py $RD check "$STAGE" "$SNAP" --target /home/null/tp4-release/target-m5.json`.
 4. On every host: `mv $REL/serve.new $REL/serve`; `mv $REL/target.json $REL/target.prev.$(date +%s).json`;
-   `cp target-m5.json $REL/target.json`; set `STAGES=(/home/null/tp4-deploy/rank0-m5 … rank3-m5)` in `tp4.conf`.
+   `cp target-m5.json $REL/target.json`; in `tp4.conf`: `STAGES=(/home/null/tp4-deploy/rank0-m5 … rank3-m5)`
+   and `RESIDENT_STATES=3` (tp4/integration a911045: the launcher takes the bank count from the conf; the
+   pre-M5 serve/stages need 4).
 5. Operator session: `tp4.sh "$CONF" remove && tp4.sh "$CONF" prepare && tp4.sh "$CONF" create` (`prepare`
    rewrites the frontend config with `MIRAGE_CURSOR_MAX_ACTIVE=3` and the rank env with
-   `MIRAGE_SESSION_RESIDENT_STATES=3 MIRAGE_V41_RESIDENT_STATES=3` from the M5 `tp4.sh`; `create` mounts the
+   `MIRAGE_SESSION_RESIDENT_STATES=3 MIRAGE_V41_RESIDENT_STATES=3` from `RESIDENT_STATES`; `create` mounts the
    `-m5` stages), drop caches on every host, start followers 3 → 1 then rank 0's unit, wait for `/healthz`
    (`redeploy.sh release` step 3 verbatim).
 
@@ -266,6 +263,154 @@ here the stages change, so run them explicitly):
 - A verify span (W0 prompt-lookup, `MIRAGE_V41_SPECULATE=1` in a test window) now gets three span sets:
   `span_sets()` = 3 (visible in the prefill trace with `MIRAGE_V41_PREFILL_TRACE=1`).
 
+## 5b. The flow for this deployment: bc70 derives, every host binds
+
+Host facts (integrator, 2026-10-23): spark-2a59 (rank 0) has no official 1017 copy and 237 GB free. spark-bc70
+built all four stages and still holds the first build: `/home/null/tp4-pkg/rank{0..3}` (each with
+`model/resident/resident.pack` 4.7 GB, `model/experts/rank$r/index.json`, `control.json`, pre-exp7 documents:
+`demand_slots` 1), `/home/null/tp4-pkg/colsplit4/rank{0..3}/experts.pack` (73 GB each), the official source
+`/home/null/models/DeepSeek-V4.1-Flash-1017` (with Engram shards 47/48), the old frozen Build plan
+`/home/null/tp4-pkg/tp4-build-plan.json` (sha256 `78c86726…` = the deployed `control.json` pins), the all-shards
+receipt `/home/null/tp4-pkg/shards.json`, `/home/null/tp4-pkg/literals`, the manifest
+`/home/null/dsv41-sglang/official-1017-manifest.json`. Deployed `mounts.json` sources: `experts.pack` →
+`/home/null/tp4-deploy/experts/rank$r.pack` on every host; rank 0's Engram shards →
+`/home/null/tp4-deploy/engram/model-0004{7,8}-of-00048.safetensors`. Hosts cannot ssh each other; the ring
+(`ringcopy.py`) carries bulk, the devcontainer link (~10 KB/s up) carries tiny files only.
+
+So: §5 steps 3–7 run **on bc70 for all four ranks** against copies of `/home/null/tp4-pkg/rank$r`
+(`m5_rebind_bc70.sh`), the resulting documents travel to each host, and §5 steps 8–9 run **on each host**
+against a copy of its deployed stage (`m5_rebind_host.sh`). Both scripts are in `runtime/experiments/deepseek_v41/tp4/`,
+fail closed, and never touch `/home/null/tp4-deploy/rank$r` or the service.
+
+### 5b.1 Is bc70's `tp4-pkg/rank$r` the deployed stage's package?
+
+The deployed stages were shipped from bc70 and then re-derived in place by exp7 (`tp4-profile.json`,
+`activation.json` only), so the **package** (`model/`) should be byte-identical and the documents differ only in
+the exp7 fields. Verify, not assume (the bc70 script does all of it when given the deployed `binding.json`):
+
+1. `control.json` of `tp4-pkg/rank$r`: `build_plan_sha256` == `sha256sum tp4-build-plan.json` == `78c86726…` ==
+   the deployed `control.json`'s (`verify_origin`).
+2. Package documents against the deployed `binding.json` (`files[].relative_path` → `content_sha256`): `plan.json`,
+   `resident/index.json`, `model.index.json`, `experts/rank$r/index.json`, rank 0's two Engram descriptors. The
+   deployed `binding.json` is a few KB per rank: fetch it from each host to the devcontainer and push it to bc70 as
+   `/home/null/tp4-pkg/m5/deployed/rank$r/binding.json`. Without it the script refuses (`ALLOW_UNVERIFIED=1`
+   overrides; do not).
+3. The resident pack: `resident/index.json` equal (item 2) pins `pack_sha256`; the reseal on bc70 hashes bc70's
+   pack against it, and the host script requires the bundled (resealed) index's `pack_sha256` to equal the deployed
+   index's and the host `tp4-bind` re-hashes the host's pack against it. The 73 GB Expert packs are not touched:
+   the Expert index is equal (item 2) and the host inherits the pack's identity from its own prior binding.
+4. The old Build plan: `tp4-pkg/tp4-build-plan.json` sha256 must equal every rank's `control.json`
+   `build_plan_sha256` (the script's `--previous-build-plan-sha256`).
+
+### 5b.2 `mounts.json`: what covers `source`, and why no rewrite is needed
+
+Nothing hashes `mounts.json`. It is not a package file (`binding.json` binds the files under `model/`), not in
+`target.json`, not in the profile; the native admission and its Python mirror only require the file to exist;
+`tp4-bind` reads it for `kind` and `model_index_sha256 == root`; `tp4.sh preflight/create` consume `source`
+(must exist with `bytes`; bind-mounted onto `$STAGE/<target>`). The per-mount `bytes`/`sha256` come from the
+Expert index and the frozen Engram tables (host-independent). Rewriting `source` to the host's paths would
+therefore be safe — but it is unnecessary: `tp4-assemble` records `--expert-pack` and `--engram-host-dir`
+verbatim (no existence check), so bc70 assembles with the **deployed hosts' paths**
+(`--expert-pack /home/null/tp4-deploy/experts/rank$r.pack`, rank 0 `--engram-host-dir /home/null/tp4-deploy/engram`),
+and the host script requires the new `mounts.json` to equal the deployed one in `(source, bytes, sha256)` per
+target before binding.
+
+What `tp4-bind` checks (`bind_with_inheritance` with `--prior-binding $OLD/binding.json`): for every package
+file (plan, resident index, resident pack, Expert index, Expert pack, rank 0's Engram descriptors and shards)
+`fstat` size == the index's bytes; files ≤ 64 MiB and the `resident-pack` role are hashed (sha256 == the
+index's); any other large payload (Expert pack 73 GB, Engram shards) must match a `(sha256, bytes,
+LocalFileIdentity(device, inode, size, mtime_ns, ctime_ns))` row of the prior receipt; identities must not
+change during the bind. The prior rows were recorded inside the first bind container on the same host files,
+so bind-mounting the same host paths reproduces them; the resident pack in the `-m5` copy is a new inode and is
+hashed regardless. A refusal "large payload is not a previously verified inode" means a mount source differs
+from the deployed stage's.
+
+### 5b.3 What ships, and the minimal M5 code for the hosts
+
+From bc70 to host r (`m5_rebind_bc70.sh` writes `/home/null/tp4-pkg/m5/ship/rank$r-docs.tgz` + `.sha256`,
+~1–3 MB): `control.json`, `mounts.json`, `memory-budget.json`, `tp4-profile.json`, `model/plan.json`,
+`model/model.index.json`, `model/resident/index.json` (resealed), rank 0's `model/artifacts/engram-layer{1,14}.json`
+(unchanged; the host script compares rather than installs them), `tp4-build-plan-m5.json`, and the sha256
+manifest `rank$r-docs.manifest`. Not shipped: `experts/rank$r/index.json` (unchanged; its digest is checked
+against the bundle's `model.index.json`), `byte-audit.json`, any payload.
+
+Hosts' M5 code: `tp4-bind` imports `runtime.experiments.deepseek_v41.full_target_build.{build_package,plan_build}`,
+`runtime.experiments.deepseek_v41.layer0_ffn.build_package` and a wide slice of `mirage` (model package/binding/
+activation, resident build, rule H, the V4.1 adapters); `rederive_profile.py` adds the admission mirror. Ship the
+whole `src/mirage` plus the three experiment directories (no `__init__.py` is needed; `runtime` is a namespace
+package), from the integrator's checkout of the merged tree:
+
+```sh
+git archive HEAD src/mirage runtime/experiments/deepseek_v41/full_target_build \
+    runtime/experiments/deepseek_v41/layer0_ffn runtime/experiments/deepseek_v41/tp4 | gzip -9 > m5-src.tgz   # ~430 KB
+# on each host: mkdir -p /home/null/tp4-agents/m5/src && tar xzf m5-src.tgz -C /home/null/tp4-agents/m5/src
+```
+
+Transport: bc70 → spark-33bb and spark-c4e4 directly over the ring, → spark-2a59 via spark-c4e4 (the path
+`redeploy.sh release` uses for the serve), `ringcopy.py serve`/`fetch` as for the first deployment, checking
+`sha256sum -c rank$r-docs.tgz.sha256` on arrival; the 430 KB source archive and the few-KB `binding.json`
+files can go over the devcontainer link.
+
+### 5b.4 The commands
+
+**A. Devcontainer (tiny files).** Fetch `/home/null/tp4-deploy/rank$r/binding.json` from each host; push them to bc70
+as `/home/null/tp4-pkg/m5/deployed/rank$r/binding.json` (optionally also each deployed `tp4-profile.json`, ~2 MB,
+as `…/deployed/rank$r/tp4-profile.json`: then bc70's `check` compares against the deployed documents instead of
+the first build's pre-exp7 ones; the host-side `check` compares against the deployed snapshot in any case). Push
+`m5-src.tgz` to every host and unpack it at `/home/null/tp4-agents/m5/src`. bc70's own tree
+`/home/null/tp4-agents/main/src` must be at the merged M5 commit (`redeploy.sh build` syncs it).
+
+**B. bc70 (service may still run; nothing here touches it):**
+
+```sh
+cd /home/null/tp4-agents/main/src && bash runtime/experiments/deepseek_v41/tp4/m5_rebind_bc70.sh 0 1 2 3
+```
+
+Per rank: `verify_origin` (5b.1), `cp -a /home/null/tp4-pkg/rank$r /home/null/tp4-pkg/m5/rank$r` (4 × 4.7 GB on
+bc70), snapshot of the first build's documents under `/home/null/tp4-pkg/m5/snapshots/pre-m5/rank$r`, removal of
+the `put()`-protected documents, `plan_build.py --tp-world 4` (once, `/home/null/tp4-pkg/m5/tp4-build-plan-m5.json`),
+`tp4-prepare`, `tp4-reseal-resident` (`--previous-build-plan-sha256 78c86726… --previous-plan-sha256 <old plan>`),
+`tp4-assemble --expert-pack /home/null/tp4-deploy/experts/rank$r.pack --mem-total 130560000000` (+ rank 0
+`--shard-receipt /home/null/tp4-pkg/shards.json --engram-host-dir /home/null/tp4-deploy/engram`),
+`rederive_profile.py check` (admission skipped: no binding yet), the bundle. Expected `check` output as §5 step 9
+with `demand_slots [1, 44]` when the reference is the first build's documents. Environment overrides:
+`SRC IMAGE PKG WORKROOT SOURCE MANIFEST RECEIPT LITERALS BUILD_PLAN_OLD DEPLOY_PACKS DEPLOY_ENGRAM MEM_TOTAL DEPLOYED`.
+
+**C. Each host (service stopped, §5 step 1 first; rank order 3, 2, 1, 0 or in parallel):**
+
+```sh
+cd /home/null/tp4-agents/m5/src && bash runtime/experiments/deepseek_v41/tp4/m5_rebind_host.sh $r /home/null/tp4-deploy/ship/rank$r-docs.tgz
+```
+
+It snapshots `/home/null/tp4-deploy/rank$r` → `/home/null/mirage-tp4/snapshots/pre-m5/rank$r` (+ `serve`,
+`target.json`), copies the stage to `/home/null/tp4-deploy/rank$r-m5` without the protected documents, verifies
+the bundle (manifest, rank/host, Build plan digest, Expert index pin, resident `pack_sha256` equal to the
+deployed index's, rank 0's Engram descriptors equal), installs the documents, requires the mount sources to exist
+with the recorded sizes and to equal the deployed `mounts.json`, then binds and checks. The bind command it runs
+(rank 0 has three mounts, ranks 1–3 one):
+
+```sh
+docker run --rm --user 1000:1000 --network none -e PYTHONPATH=/src/src:/src -e LANG=C \
+  -v /home/null/tp4-agents/m5/src:/src:ro -v /home/null:/home/null \
+  --mount type=bind,src=/home/null/tp4-deploy/experts/rank$r.pack,dst=/home/null/tp4-deploy/rank$r-m5/model/experts/rank$r/experts.pack,readonly \
+  --mount type=bind,src=/home/null/tp4-deploy/engram/model-00047-of-00048.safetensors,dst=/home/null/tp4-deploy/rank0-m5/model/artifacts/model-00047-of-00048.safetensors,readonly \  # rank 0 only
+  --mount type=bind,src=/home/null/tp4-deploy/engram/model-00048-of-00048.safetensors,dst=/home/null/tp4-deploy/rank0-m5/model/artifacts/model-00048-of-00048.safetensors,readonly \  # rank 0 only
+  -w /src sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe \
+  python3 runtime/experiments/deepseek_v41/full_target_build/build_package.py --phase tp4-bind \
+    --build-plan /home/null/tp4-deploy/tp4-build-plan-m5.json --rank $r --output /home/null/tp4-deploy/rank$r-m5 \
+    --prior-binding /home/null/tp4-deploy/rank$r/binding.json
+```
+
+(The Engram `dst` paths are `$STAGE/<mounts.json target>`; the script derives them from `mounts.json`, as
+`tp4.sh create` does.) Then `rederive_profile.py check $STAGE $SNAP --mem-total <host MemTotal>` — expected as §5
+step 9 (`demand_slots [41, 44]`, admission `expert_slots 15360`, headroom per §2) — and the three digests for the
+target.
+
+**D. bc70, then every host:** `m5_rebind_bc70.sh target $REL/serve.new` → `/home/null/tp4-release/target-m5.json`;
+compare its `activation_sha256[r]`, `package_sha256[r]`, `profile_sha256[r]` with step C's digests; ship the target
+(tiny) to every host; `py $RD check $STAGE $SNAP --target …/target-m5.json` per host; release as §5 step 10.4–10.5
+(`tp4.conf`: `STAGES` → the `-m5` directories, `RESIDENT_STATES=3`); verify as §5 step 11. Rollback as §6.
+
 ## 6. Rollback (binary, stages, launcher env and target together)
 
 The old stages were never modified, so rollback is a pointer flip:
@@ -275,12 +420,10 @@ The old stages were never modified, so rollback is a pointer flip:
 bash runtime/experiments/deepseek_v41/tp4/tp4.sh "$CONF" stop
 # every host: the pre-M5 serve and target from the snapshot
 ssh null@$h "cp -p $SNAP/serve $REL/serve && cp -p $SNAP/target.json $REL/target.json"
-# tp4.conf: STAGES back to /home/null/tp4-deploy/rank{0..3}
-# the pre-M5 launcher (rank env 4 banks, MIRAGE_CURSOR_MAX_ACTIVE 4), materialized from the integrator's
-# checkout (the host trees are patch-synced and need not carry the commit):
-git show 44da6ab:runtime/experiments/deepseek_v41/tp4/tp4.sh > "$SCRATCH/tp4-pre-m5.sh"
-bash "$SCRATCH/tp4-pre-m5.sh" "$CONF" remove && bash "$SCRATCH/tp4-pre-m5.sh" "$CONF" prepare && \
-  bash "$SCRATCH/tp4-pre-m5.sh" "$CONF" create          # then drop caches and start as in step 10.5
+# tp4.conf: STAGES back to /home/null/tp4-deploy/rank{0..3} and RESIDENT_STATES=4 (the pre-M5 serve pins four
+# banks and the pre-M5 frontend config needs MIRAGE_CURSOR_MAX_ACTIVE=4; the launcher reads both from the conf)
+bash runtime/experiments/deepseek_v41/tp4/tp4.sh "$CONF" remove && bash … "$CONF" prepare && bash … "$CONF" create
+# then drop caches and start as in step 10.5
 ```
 
 Do not copy snapshot documents back into `$OLD`: it was never changed (copying would give its small files new
