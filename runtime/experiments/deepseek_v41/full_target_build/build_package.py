@@ -1023,7 +1023,10 @@ def _bind_tp4_stage(stage: Path, args) -> dict:
     if not (stage / "binding.json").exists():
         # A new TP4 stage has no prior binding: every file is hashed now unless
         # a prior binding vouches for the large payloads.
-        hashed = (None if args.hash_large_payloads or not prior else frozenset(("resident-pack",)))
+        # The Expert index (71 MB) is a document copied with the stage (new inode):
+        # hashed like the resident pack; only the Expert pack and Engram shards
+        # (77-101 GB, bind-mounted at the same inode) inherit the prior binding.
+        hashed = (None if args.hash_large_payloads or not prior else frozenset(("resident-pack", "expert-index")))
         bind_with_inheritance(package, stage / "binding.json", root_sha, prior, hash_large=hashed)
     written = write_tp4_activation(stage)
     return {"phase": "tp4-bind", "tp_rank": args.rank, "model_index_sha256": root_sha,
