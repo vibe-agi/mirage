@@ -135,20 +135,22 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
                                term("engram_row_cache", rank == 0 ? tp4::engram_row_cache_bytes : 0, "declared", true),
                                term("cuda_context_collectives", 2'000'000'000, "declared", false),
                                term("runtime_warmup", 1'700'000'000, "measured", false),
-                               term("dspark_drafter_reserve", 0, "declared", false)})}};
+                               term(std::string(tp4::dspark_reserve_term).c_str(), tp4::dspark_reserve_bytes, "declared", false)})}};
   J activation{{"schema_version", 1}, {"runtime_abi", "mirage-model-runtime-v1"}, {"target", plan["identity"]},
                {"model_package_dir", "model"}, {"binding_receipt", "binding.json"}, {"model_index_sha256", ""},
                {"limits", {{"sessions", 1}, {"positions", tp4::positions}, {"cuda_uma_ceiling_bytes", 0}}},
                {"expert_pools", J::array({{{"pool_id", "text-routed"}, {"kernel_id", std::string(format.kernel_id)},
                                             {"quantization_id", std::string(format.quantization_id)}, {"slots", 15360},
-                                            {"stream_slots", 384}, {"demand_slots", 41}, {"prewarm_blocks", 15360}}})},
+                                            {"stream_slots", 384}, {"demand_slots", tp4::demand_slots}, {"prewarm_blocks", 15360}}})},
                {"io", {{"mode", "io-uring-direct"}, {"queue_depth", 15360 + 384}, {"register_files", true}, {"register_buffers", "disabled"}}},
                {"integrity", {{"activation", "verified-model-binding"}, {"fault", "retained-fd"}}}};
   J profile{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-profile"}, {"tp_world", 4}, {"tp_rank", rank},
             {"host", std::string(tp4::hosts[rank])}, {"attention_profile", "flash_1017_v1"}, {"kernel_layout_sha256", layout_sha},
             {"positions", tp4::positions}, {"side_slots", 0}, {"side_positions", 131072}, {"expert_block_count", 15360},
+            {"resident_states", tp4::resident_states},
             {"slot_bytes", format.slot_bytes}, {"slot_count", 15360}, {"stream_slots", 384}, {"full_expert_residency", true},
-            {"derivation_inputs", {{"mem_total_bytes", mem_total}, {"tp_rank", rank}}}};
+            {"derivation_inputs", {{"mem_total_bytes", mem_total}, {"tp_rank", rank},
+                                   {"dspark_reserve_bytes", tp4::dspark_reserve_bytes}}}};
   J control{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-build-control"}, {"model_id", std::string(tp4::model_id)},
             {"revision", std::string(tp4::source_revision)}, {"source_layout_sha256", source_layout}, {"tp_world", 4},
             {"tp_rank", rank}, {"host", std::string(tp4::hosts[rank])}, {"build_plan_sha256", build_plan_sha},
@@ -181,7 +183,8 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
   if (!profile.contains("rule_h")) profile["rule_h"] = rule;
   if (!profile.contains("totals"))
     profile["totals"] = {{"mem_available_floor_bytes", tp4::mem_available_floor_bytes},
-                         {"headroom_bytes", rule["headroom_bytes"]}, {"expert_arena_bytes", (15360 + 384) * format.slot_bytes}};
+                         {"headroom_bytes", rule["headroom_bytes"]}, {"expert_arena_bytes", (15360 + 384) * format.slot_bytes},
+                         {"dspark_reserve_bytes", tp4::dspark_reserve_bytes}};
   profile["activation"] = activation;
   profile["activation_sha256"] = canonical(activation);
   profile["memory_budget"] = budget;
@@ -305,9 +308,21 @@ int main() {
                "collectives term below the R4 staging");
   rejects_rank(root, 1, [](auto, J&, J&, J& b, J&, J&, J&) { b["terms"][6]["bytes"] = 1; }, "Engram cache on a follower");
   rejects_rank(root, 3, [](auto, J&, J&, J&, J&, J& f, J&) { f["side_slots"] = 3; f["side_positions"] = 131072; },
-               "parked side slots instead of four resident banks");
+               "parked side slots instead of three resident banks");
   rejects_rank(root, 2, [](auto, J&, J&, J& b, J&, J&, J&) { b["terms"][2]["name"] = "plan_buffers_main_slot"; },
                "no resident state bank");
+  // M5: the pre-M5 documents (four banks, 41 demand slots, no drafter reserve).
+  rejects_rank(root, 1, [](auto, J&, J&, J&, J&, J& f, J&) { f["resident_states"] = 4; }, "four resident banks");
+  rejects_rank(root, 0, [](auto, J&, J&, J&, J& a, J&, J&) { a["expert_pools"][0]["demand_slots"] = 41; },
+               "41 demand slots (one verify-span set)");
+  rejects_rank(root, 2, [](auto, J&, J&, J& b, J&, J& f, J&) {
+                 b["terms"][9]["bytes"] = 0;
+                 f["derivation_inputs"]["dspark_reserve_bytes"] = 0;
+               }, "no drafter reserve");
+  rejects_rank(root, 3, [](auto, J&, J&, J& b, J&, J&, J&) { b["terms"][9]["bytes"] = tp4::dspark_reserve_bytes - 1; },
+               "drafter reserve below the pin");
+  rejects_rank(root, 3, [](auto, J&, J&, J&, J&, J& f, J&) { f["derivation_inputs"]["dspark_reserve_bytes"] = 0; },
+               "derivation inputs without the drafter reserve");
   rejects_rank(root, 0, [](auto, J&, J&, J& b, J&, J&, J&) { b["external_baseline_bytes"] = 3'000'000'000ULL; },
                "missing 8 GiB host reserve");
   rejects_rank(root, 2, [](auto, J& p, J&, J&, J&, J&, J&) { p["nodes"][1]["kernel_id"] = "deepseek_v41.attention.window.tp2_local_h16x2.v2"; },

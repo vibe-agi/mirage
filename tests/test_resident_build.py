@@ -28,6 +28,7 @@ from mirage.resident_build import (
     ResidentBuildContract,
     ResidentBuildRecipe,
     compile_resident_package,
+    reseal_resident_package,
 )
 
 
@@ -2399,6 +2400,118 @@ class ResidentBuildCorruptionTest(unittest.TestCase):
                         compile_recipe=_FixtureCompiler(calls),
                     )
                 self.assertEqual(calls, [])
+
+
+class ResidentResealTest(unittest.TestCase):
+    """reseal_resident_package: a Plan change without new views re-points the index."""
+
+    def _built(self, root: Path):
+        plan, source, inspection, recipes, _payloads = _fixture(root)
+        output = root / "resident"
+        first = compile_resident_package(
+            plan, inspection, source, output, contract=_contract(), recipes=recipes,
+            compile_recipe=_FixtureCompiler(),
+        )
+        (source / "weights.bin").unlink()  # no source reads from here on
+        return plan, inspection, recipes, output, first
+
+    @staticmethod
+    def _bump_graph(plan_path: Path) -> None:
+        plan = json.loads(plan_path.read_bytes())
+        plan["identity"]["graph_sha256"] = "f" * 64
+        _write_json(plan_path, plan)
+
+    def test_reseal_moves_only_the_plan_pins_and_named_transform_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            plan, inspection, recipes, output, first = self._built(root)
+            old_plan_sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+            pack_before = (output / "resident.pack").read_bytes()
+            self._bump_graph(plan)
+            new_plan_sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+            previous = _contract(transform_contract={"layout": "fixture-row-major-v1", "build": "1" * 64})
+            current = _contract(transform_contract={"layout": "fixture-row-major-v1", "build": "2" * 64})
+            # The recorded index was built by the old contract, not `previous`.
+            with self.assertRaisesRegex(MirageError, "previous build"):
+                reseal_resident_package(plan, inspection, output, contract=current, recipes=recipes,
+                                        previous=previous, previous_plan_sha256=old_plan_sha,
+                                        transform_keys=frozenset({"build"}))
+            resealed = reseal_resident_package(
+                plan, inspection, output, contract=_contract(), recipes=recipes,
+                previous=_contract(), previous_plan_sha256=old_plan_sha, transform_keys=frozenset())
+            self.assertEqual(resealed["plan_sha256"], new_plan_sha)
+            self.assertEqual(resealed["identity"]["graph_sha256"], "f" * 64)
+            self.assertNotEqual(resealed["build_contract_sha256"], first["build_contract_sha256"])
+            unchanged = {k: v for k, v in resealed.items()
+                         if k not in ("plan_sha256", "identity", "build_contract_sha256")}
+            self.assertEqual(unchanged, {k: v for k, v in first.items()
+                                         if k not in ("plan_sha256", "identity", "build_contract_sha256")})
+            self.assertEqual((output / "resident.pack").read_bytes(), pack_before)
+            # Idempotent, and compile_resident_package now accepts the package for the new Plan
+            # without a source reader.
+            again = reseal_resident_package(
+                plan, inspection, output, contract=_contract(), recipes=recipes,
+                previous=_contract(), previous_plan_sha256=old_plan_sha, transform_keys=frozenset())
+            self.assertEqual(again, resealed)
+            calls: list[str] = []
+            repeated = compile_resident_package(
+                plan, inspection, root / "source", output, contract=_contract(), recipes=recipes,
+                compile_recipe=_FixtureCompiler(calls))
+            self.assertEqual((calls, repeated), ([], resealed))
+
+    def test_reseal_accepts_a_named_transform_key_and_refuses_the_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            plan, inspection, recipes, output, _first = self._built(root)
+            old_plan_sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+            self._bump_graph(plan)
+            corrected = _contract(transform_contract={"layout": "fixture-row-major-corrected-v1"})
+            # A transform change is not a reseal: the bytes would differ.
+            with self.assertRaisesRegex(MirageError, "outside the named transform keys"):
+                reseal_resident_package(plan, inspection, output, contract=corrected, recipes=recipes,
+                                        previous=_contract(), previous_plan_sha256=old_plan_sha,
+                                        transform_keys=frozenset())
+            with self.assertRaisesRegex(MirageError, "outside the named transform keys"):
+                reseal_resident_package(plan, inspection, output, contract=_contract(alignment=16),
+                                        recipes=recipes, previous=_contract(),
+                                        previous_plan_sha256=old_plan_sha, transform_keys=frozenset({"layout"}))
+            # A wrong previous Plan digest fails closed.
+            with self.assertRaisesRegex(MirageError, "previous build"):
+                reseal_resident_package(plan, inspection, output, contract=corrected, recipes=recipes,
+                                        previous=_contract(), previous_plan_sha256="0" * 64,
+                                        transform_keys=frozenset({"layout"}))
+            # Naming the key admits it (TP4 names the frozen Build plan digest).
+            resealed = reseal_resident_package(
+                plan, inspection, output, contract=corrected, recipes=recipes, previous=_contract(),
+                previous_plan_sha256=old_plan_sha, transform_keys=frozenset({"layout"}))
+            self.assertEqual(resealed["plan_sha256"], hashlib.sha256(plan.read_bytes()).hexdigest())
+            # A Plan whose identity moved beyond graph_sha256 fails closed.
+            moved = json.loads(plan.read_bytes())
+            moved["identity"]["graph_variant"] = "fixture-moe-other"
+            _write_json(plan, moved)
+            with self.assertRaisesRegex(MirageError, "previous build"):
+                reseal_resident_package(plan, inspection, output, contract=corrected, recipes=recipes,
+                                        previous=corrected,
+                                        previous_plan_sha256=resealed["plan_sha256"],
+                                        transform_keys=frozenset())
+
+    def test_reseal_requires_a_complete_package(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            plan, inspection, recipes, output, _first = self._built(root)
+            old_plan_sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+            self._bump_graph(plan)
+            (output / "receipt.json").write_bytes(b"{}")
+            with self.assertRaisesRegex(MirageError, "complete build"):
+                reseal_resident_package(plan, inspection, output, contract=_contract(), recipes=recipes,
+                                        previous=_contract(), previous_plan_sha256=old_plan_sha,
+                                        transform_keys=frozenset())
+            (output / "receipt.json").unlink()
+            (output / "resident.pack").unlink()
+            with self.assertRaisesRegex(MirageError, "existing index and pack"):
+                reseal_resident_package(plan, inspection, output, contract=_contract(), recipes=recipes,
+                                        previous=_contract(), previous_plan_sha256=old_plan_sha,
+                                        transform_keys=frozenset())
 
 
 if __name__ == "__main__":
