@@ -378,14 +378,16 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   `drafter.bind(slot)` with the target's `bind_state(slot)`, calls `truncate` on session truncate/rollback,
   `fork`/`checkpoint`/`restore` with the target's, and `draft_step` after each commit with the committed
   `MainHiddenView` rows.
-  *Open:* (a) M3b's new kernels must register in a plugin instance of their own or handle mixed capacities:
-  the FFN plugin's `create()` requires one `inputs[0].shape[0]` across its nodes (the reused glue is 5
-  throughout; `embedding` is 1 and `window.main_proj` 128); (b) a second `create()` of the FFN plugin for the
-  drafter's glue (cubin reloads, `mirage_v41_sparse_attention_prepare()` twice) is untested on the GPU; (c)
-  the drafter's bank budget and `cuda_uma_ceiling_bytes` are M5's terms (`--ceiling`,
-  `MIRAGE_V41_DSPARK_BANK_BYTES`); (d) the colsplit4 `validate_node` rejects 128 / top-3 / capacity 5 until
-  M3b-moe lands, so GPU activation of the drafter is gated on it; (e) graph replay (`prepare_device_graph`)
-  is one-token only and does not apply to the 5-row drafter step.
+  *Open:* (a) resolved by M3b-glue: `create_resident` skips the one-capacity rule for `dspark_kind` nodes,
+  so the reused glue (capacity 5 throughout) and the drafter kernels share one FFN plugin instance; (b) a
+  second `create()` of the FFN plugin for the drafter (cubin reloads, `mirage_v41_sparse_attention_prepare()`
+  twice) is untested on the GPU; (c) the drafter's bank budget and `cuda_uma_ceiling_bytes` are M5's terms
+  (`--ceiling`, `MIRAGE_V41_DSPARK_BANK_BYTES`); (d) M3b-moe's colsplit4 Window admits ≤ 8 rows at top-3,
+  so the remaining GPU gate for the drafter's routed nodes is the owner store over its pool (M9, above);
+  (e) graph replay (`prepare_device_graph`) is one-token only and does not apply to the drafter step; (f)
+  the fixed-rows domain mode (`routed_domains[].rows`) is new generic Runtime surface: the Expert node and
+  the Window see `tokens = rows`, every other node the step's `tokens` (= E), and a step's `tokens` is
+  bounded by the largest input capacity — the Plugins own any tighter bound (M3b's `tokens ≤ 128`).
 - **M6/M9:** main_hidden export from verify, decode and prefill rows (last 128); the `session_draft`
   flag and the `dspark` feature bit; drafter state in session checkpoints.
   *M6 done (branch `dspark/m6-main-hidden`):* kernel `deepseek_v41.main_hidden.tp4_local.v1`
