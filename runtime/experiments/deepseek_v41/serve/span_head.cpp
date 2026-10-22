@@ -22,6 +22,15 @@ void cu(CUresult status, const char* what) {
 // torch's F.linear on GB10 runs cuBLAS gemv algo 13 option 75 only with a
 // workspace of at least this size (a 4 MiB workspace selects option 11).
 constexpr std::size_t tp4_blas_workspace = 32U * 1024U * 1024U;
+// MIRAGE_V41_SPAN_HEAD_BATCHED=1: the world-4 span head as one M = rows GEMM
+// (see run()); unset: one GEMM per row, identical to the one-row decode logits.
+bool batched_head() noexcept {
+  static const bool on = [] {
+    const char* value = std::getenv("MIRAGE_V41_SPAN_HEAD_BATCHED");
+    return value != nullptr && std::string_view(value) == "1";
+  }();
+  return on;
+}
 
 void blas(cublasStatus_t status, const char* what) {
   if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string("V4.1 span head: ") + what);
@@ -104,14 +113,28 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
     blas(cublasSetWorkspace(blas_, reinterpret_cast<void*>(blas_workspace_), tp4_blas_workspace),
          "cuBLAS workspace failed");
     const float alpha = 1.0F, beta = 0.0F;
-    for (std::size_t row = 0; row < rows; ++row)
-      blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), 1, static_cast<int>(hidden),
-                        &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
-                        reinterpret_cast<const void*>(final_fp32_ + row * hidden * sizeof(float)), CUDA_R_32F,
-                        static_cast<int>(hidden), &beta,
-                        reinterpret_cast<void*>(own + row * stride * sizeof(float)), CUDA_R_32F,
-                        static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
-           "LM head row failed");
+    if (batched_head() && rows > 1) {
+      // One FP32 GEMM over the w rows: the 662 MB quarter is read once (~2.8 ms)
+      // instead of once per row. Same FP32 math; cuBLAS's M = w accumulation
+      // order differs from the M = 1 call's, so verify-row logits can differ in
+      // the last bits from the one-row decode (DeepSeek's DSpark serving computes
+      // verify logits batched too). Opt-in: MIRAGE_V41_SPAN_HEAD_BATCHED=1.
+      blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), static_cast<int>(rows),
+                        static_cast<int>(hidden), &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
+                        reinterpret_cast<const void*>(final_fp32_), CUDA_R_32F, static_cast<int>(hidden), &beta,
+                        reinterpret_cast<void*>(own), CUDA_R_32F, static_cast<int>(stride), CUBLAS_COMPUTE_32F_PEDANTIC,
+                        CUBLAS_GEMM_DEFAULT),
+           "LM head rows failed");
+    } else {
+      for (std::size_t row = 0; row < rows; ++row)
+        blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), 1, static_cast<int>(hidden),
+                          &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
+                          reinterpret_cast<const void*>(final_fp32_ + row * hidden * sizeof(float)), CUDA_R_32F,
+                          static_cast<int>(hidden), &beta,
+                          reinterpret_cast<void*>(own + row * stride * sizeof(float)), CUDA_R_32F,
+                          static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
+             "LM head row failed");
+    }
   } else {
     rt(mirage_v41_lm_head_bf16_rows(reinterpret_cast<const void*>(final_), static_cast<long long>(hidden), head_,
                                     reinterpret_cast<float*>(own), static_cast<long long>(stride),
