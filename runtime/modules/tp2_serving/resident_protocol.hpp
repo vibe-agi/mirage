@@ -16,7 +16,13 @@ struct ReplicaStateSnapshot final {
 namespace resident_protocol {
 inline constexpr std::int64_t version = 1;
 inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8,
-                               speculate = 16;
+                               speculate = 16, dspark = 32;
+// dspark (32): every rank holds the DSpark drafter (docs/plans/deepseek-v41-
+// dspark-drafter.md §5.5) and runs a draft step when a RUN / PREFILL / COMMIT
+// frame carries session_draft; a VERIFY frame with session_draft carries the
+// drafter's tokens, which every follower checks against its own. Requires
+// speculate. Frames with session_draft (tp2_link.hpp) are refused on a bank
+// without the bit.
 inline void require(bool ok) {
   if (!ok) throw std::runtime_error("TP2 resident protocol differs");
 }
@@ -50,9 +56,10 @@ inline std::size_t bound(std::size_t max_run_tokens) {
 // speculate (16): wire advertisement + VERIFY/COMMIT transitions (provisional
 // rows). SessionReplica still fail-closes hooks until transmit path lands.
 inline void validate_version(const Bank& bank) {
-  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~23ULL) == 0) ||
-          (bank.version == 2 && (bank.features & joint) && (bank.features & ~31ULL) == 0 &&
+  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~55ULL) == 0) ||
+          (bank.version == 2 && (bank.features & joint) && (bank.features & ~63ULL) == 0 &&
            bank.max_joint_rows >= 2 && bank.max_joint_rows <= 8));
+  require(!(bank.features & dspark) || (bank.features & speculate));
 }
 inline std::size_t bound(const Bank& bank) {
   validate_version(bank);
@@ -96,6 +103,12 @@ inline Transition transition(const Bank& before, const Command& command) {
     const auto id = count(value); require(id < bank.states.size()); return static_cast<std::size_t>(id);
   };
   const auto invalidate = [&] { bank.states[bank.active].last_drawn_token = -1; };
+  // session_draft rides only on RUN / PREFILL / VERIFY / COMMIT of a dspark bank.
+  const bool draft = (flags & session_draft) != 0;
+  require(!draft || ((before.features & dspark) &&
+                     (command.opcode == session_run || command.opcode == session_prefill ||
+                      command.opcode == session_verify || command.opcode == session_commit)));
+  const auto base = flags & ~session_draft;  // the opcode's own flags
   const auto reset = [&] {
     auto& state = bank.states[bank.active].snapshot;
     require(state.generation != std::numeric_limits<std::uint64_t>::max());
@@ -111,8 +124,8 @@ inline Transition transition(const Bank& before, const Command& command) {
   switch (command.opcode) {
     case session_joint_run: return joint_transition(before, command);
     case session_run: {
-      const bool check = flags & session_check_greedy, sample = flags & session_sample;
-      require((flags & ~7U) == 0 && (!sample || (flags & session_want_greedy)) &&
+      const bool check = base & session_check_greedy, sample = base & session_sample;
+      require((base & ~7U) == 0 && (!sample || (base & session_want_greedy)) &&
               (!sample || (bank.features & sampling)) &&
               v.size() == 1U + (check ? 1U : 0U) + (sample ? 3U : 0U));
       require(v[0] >= 0 && (!check || v[1] == before.states[before.active].last_drawn_token));
@@ -124,7 +137,7 @@ inline Transition transition(const Bank& before, const Command& command) {
       for (auto token : v) require(token >= 0);
       break;
     case session_prefill: {
-      require(flags == 0 && (bank.features & prefill) && !v.empty());
+      require(base == 0 && (bank.features & prefill) && !v.empty());
       const auto pairs = count(v[0]);
       require(pairs <= (v.size() - 1) / 2);
       const auto prefix = 1 + 2 * static_cast<std::size_t>(pairs);
@@ -170,9 +183,9 @@ inline Transition transition(const Bank& before, const Command& command) {
       invalidate(); break;
     case session_verify: {
       // values = [w, d_0 .. d_{w-1}, (last drawn), (3 sampling words)]
-      const bool check = flags & session_check_greedy, sample = flags & session_sample;
+      const bool check = base & session_check_greedy, sample = base & session_sample;
       require((bank.features & speculate) && !v.empty() &&
-              (flags & ~(session_check_greedy | session_sample)) == 0 &&
+              (base & ~(session_check_greedy | session_sample)) == 0 &&
               (!sample || (bank.features & sampling)));
       const auto rows = count(v[0]);
       require(rows >= 2 && rows <= 8 &&
@@ -186,7 +199,7 @@ inline Transition transition(const Bank& before, const Command& command) {
     }
     case session_commit: {
       // values = [e, t_0 .. t_{e-1}]; rewind provisional w then keep e.
-      require(flags == 0 && !v.empty());
+      require(base == 0 && !v.empty());
       const auto kept = count(v[0]);
       require(kept >= 1 && kept <= before.provisional_rows && v.size() == 1U + kept);
       for (std::size_t i = 1; i <= kept; ++i) require(v[i] >= 0);
