@@ -48,6 +48,15 @@ void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete(
 
 namespace {
 namespace ts = mirage::tp2_serving;
+
+namespace {
+ts::SpeculationConfig speculation(bool enabled) {
+  ts::SpeculationConfig config;
+  config.enabled = enabled;
+  config.draft = {2, 5, 3};
+  return config;
+}
+}  // namespace
 constexpr std::size_t slack = 64 * 1024;
 int failures = 0;
 void expect(bool condition, const char* message) {
@@ -177,6 +186,7 @@ struct State {
   std::optional<Kind> wanted(std::uint64_t) const { return std::nullopt; }
   std::uint64_t next_boundary(std::uint64_t, std::uint64_t to) const { return to; }
   void checkpoint(Kind) {}
+  std::size_t checkpoint_limit(std::size_t) const { return 8; }
   void hint(std::size_t, std::uint64_t, Kind) {}
   void fork(std::size_t target, std::size_t, std::uint64_t at) { positions[target] = at; slot = target; }
 };
@@ -216,8 +226,8 @@ Measurement disabled_run(std::size_t length, bool capable, bool requested) {
   Measurement bytes;
   {
     Window window;
-    ts::ReplicaSlotModel<State> main(replica, 0, nullptr, {requested, {2, 5, 3}});
-    ts::ReplicaSlotModel<State> side(replica, 1, nullptr, {requested, {2, 5, 3}});
+    ts::ReplicaSlotModel<State> main(replica, 0, nullptr, speculation(requested));
+    ts::ReplicaSlotModel<State> side(replica, 1, nullptr, speculation(requested));
     expect(main.run(input, true) == static_cast<std::int64_t>(length), "disabled output equals sequential step");
     bytes.warm = live_bytes;
     expect(side.fork_from(main, length - 10) == length - 10, "disabled fork preserves checkpoint position");
@@ -257,7 +267,7 @@ Measurement disabled_fork(std::size_t length) {
   for (std::size_t i = 0; i < length; ++i) input[i] = static_cast<std::int64_t>(i);
   State state;
   ts::SessionReplica<State> replica(state, nullptr, hooks(state, true));
-  ts::ReplicaSlotModel<State> source(replica, 0, nullptr, ts::SpeculationConfig{.enabled = true, .draft = {2, 5, 3}});
+  ts::ReplicaSlotModel<State> source(replica, 0, nullptr, speculation(true));
   source.run(input, false);  // fixture source history is outside the window
   Measurement bytes;
   {

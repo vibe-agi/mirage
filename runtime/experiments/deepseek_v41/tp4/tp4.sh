@@ -35,6 +35,10 @@ RESIDENT_STATES=${RESIDENT_STATES:-3}
 # them for a whole 32K quantum; "fixed" = the quantum always. QUEUE_S: how long
 # a request waits for a free bank before "queue deadline exceeded".
 PREFILL_SCHEDULING=${PREFILL_SCHEDULING:-adaptive}
+# adaptive only: a fixed chunk while others decode (empty = the frontend's own
+# ~1.5 s / <= 1024-token rule; at long contexts a chunk's fixed cost dominates,
+# so larger chunks keep the long prompt's TTFT close to uncontended).
+PREFILL_CONTENDED_QUANTUM=${PREFILL_CONTENDED_QUANTUM:-}
 QUEUE_S=${QUEUE_S:-600}
 # Optional extra docker --mount specs for every rank container (the only
 # writable path otherwise is the 256 MB /tmp tmpfs). The M1 main_hidden trace
@@ -177,9 +181,9 @@ prepare() {
   # Rank 0: the frontend (today's shape) and its backend wrapper.
   local config
   config=$(python3 - "$RELEASE_DIR" "$FRONTEND_RUNTIME_DIR" "$TOKENIZER" "$API_KEY_FILE" "$SERVER_ADDR" \
-           "$CURSOR_QUANTUM" "$CURSOR_DUTY_PERCENT" "$RESIDENT_STATES" "$PREFILL_SCHEDULING" "$QUEUE_S" <<'PY'
+           "$CURSOR_QUANTUM" "$CURSOR_DUTY_PERCENT" "$RESIDENT_STATES" "$PREFILL_SCHEDULING" "$QUEUE_S" "$PREFILL_CONTENDED_QUANTUM" <<'PY'
 import json, sys
-release, runtime, tokenizer, api_key, address, quantum, duty, banks, scheduling, queue_s = sys.argv[1:11]
+release, runtime, tokenizer, api_key, address, quantum, duty, banks, scheduling, queue_s, contended = sys.argv[1:12]
 print(json.dumps({
     "argv": [runtime + "/ld-linux-aarch64.so.1", "--inhibit-cache", "--library-path", runtime,
              release + "/mirage-model-server"],
@@ -191,7 +195,8 @@ print(json.dumps({
         "MIRAGE_CURSOR_PREFILL_DUTY_PERCENT": duty, "MIRAGE_CURSOR_READY_S": "1800",
         "MIRAGE_CURSOR_QUEUE_S": queue_s, "MIRAGE_CURSOR_OPERATION_S": "3600", "MIRAGE_CURSOR_REQUEST_S": "3600",
         "MIRAGE_CURSOR_CANCEL_S": "3601", "MIRAGE_CURSOR_SHUTDOWN_S": "5",
-        "MIRAGE_API_KEY": {"from_file": api_key}},
+        "MIRAGE_API_KEY": {"from_file": api_key},
+        **({"MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM": contended} if contended and scheduling == "adaptive" else {})},
     "secret_env_names": ["MIRAGE_API_KEY"]}, indent=1, sort_keys=True))
 PY
 )
