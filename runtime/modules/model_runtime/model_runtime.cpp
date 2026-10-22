@@ -1025,8 +1025,13 @@ void validate_plan_shape(const ActivatedModel& model,
                                              "route-ID staging bytes");
     const auto weight_bytes = checked_product(route_count, sizeof(float),
                                               "route-weight payload bytes");
+    // The pool's workspace_max_tokens bounds the host-routed launch. A
+    // fixed-rows domain runs its rows through the store's prepared Window
+    // (from the node's own workspace; the Plugin validates the capacity), so
+    // its rows are bounded by the route buffers alone; a host fallback of more
+    // rows than the pool admits fails at the pool's launch bound (closed).
     if (route_bytes > route_ids.bytes || weight_bytes > route_weights.bytes ||
-        route_tokens > store_contract.workspace_max_tokens) {
+        (domain.fixed_rows == 0 && route_tokens > store_contract.workspace_max_tokens)) {
       throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
                               "routed token capacity exceeds its package bounds");
     }
@@ -1159,10 +1164,13 @@ void build_layout(detail::ModelRuntimeState& state, const ConversationStateConfi
     const auto route_tokens = static_cast<std::size_t>(
         plan.buffers[domain.route_ids_buffer].shape[0]);
     const auto contract = state.stores[domain.expert_pool]->contract();
-    const auto token_capacity =
-        std::min(route_tokens, contract.workspace_max_tokens);
     // A fixed-rows domain routes its buffers' rows whatever the step's tokens
-    // is, so it bounds nothing but its own routes (validated against the store).
+    // is (the pool's host-routed capacity does not bound a Window-run node),
+    // so it bounds nothing but its own routes (validated against the store);
+    // its scratch must hold every one of those rows' routes.
+    const auto token_capacity = domain.fixed_rows != 0
+                                    ? route_tokens
+                                    : std::min(route_tokens, contract.workspace_max_tokens);
     if (domain.fixed_rows == 0) {
       every_domain_fixed = false;
       state.maximum_step_tokens =

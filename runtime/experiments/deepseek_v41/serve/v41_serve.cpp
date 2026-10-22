@@ -67,6 +67,7 @@
 #include "tp_group_target.hpp"
 #include "tp4_expert_format.hpp"
 #include "dspark_drafter.hpp"
+#include "dspark_replay.hpp"
 #include "fail_stop.hpp"
 #include "loopback_collective.hpp"
 #include "main_hidden_trace.hpp"
@@ -738,10 +739,23 @@ const Tp4ExpertKernel& require_tp4_expert_kernel(std::string_view kernel_id) {
 // with the Expert node at activation (before the first Lease seals validation);
 // the bindings launch it through the layer's Window (ResidentExpertWindow::
 // launch admits any validated node of the Window's domain).
+// - TP4 DSpark drafter (M9a; MIRAGE_V41_DSPARK=1): a second OwnerStore over
+//   the drafter's own pool (3 x 128 colsplit4 blocks at layers 40..42, top-3,
+//   the Plan's fixed routed rows = the 5 block rows). Its three domains run
+//   only through the prepared multi-row Windows (M3b-moe, tokens == 5); the
+//   host route path refuses them (the colsplit4 host entry serves target
+//   domains only), so a drafter store without Windows fails closed.
 class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWindowPort {
  public:
   // Host scratch of the store (the Rule-H budget's expert_store_scratch term).
   static constexpr std::size_t additional_allocation_reserve = 64ULL << 20;
+  // The drafter store's host scratch: three Windows (256 KiB bound each), the
+  // route arrays, the Plugin instance (within the M5 dspark_drafter_reserve).
+  static constexpr std::size_t drafter_allocation_reserve = 8ULL << 20;
+  // Routed layer ids this store maps: the target's 0..39 and the drafter's 40..42.
+  static constexpr std::size_t routed_layers = 43;
+  static constexpr std::uint32_t drafter_first_layer = 40;
+  static constexpr std::uint32_t drafter_experts = 128, drafter_top_k = 3;
 
   OwnerStore(std::unique_ptr<mirage::PackageRuntime> pool, const model::PlanSpec& plan,
              std::shared_ptr<const native::ActivationInput> activation)
@@ -750,9 +764,23 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
         rank_(activation_->tensor_parallel_rank),
         begin_(rank_ * native::ep2_experts_per_rank) {
     if(activation_->lookahead_enabled) lookahead_.on=*activation_->lookahead_enabled;
+    require(!plan.routed_domains.empty(), "V4.1 routed store needs routed domains");
+    // One domain shape per store: the target's (layers < 40, 384 experts,
+    // top-6, the step's tokens) or the drafter's (layers 40..42, 128 experts,
+    // top-3, fixed rows); never mixed.
+    drafter_ = plan.routed_domains.front().layer_id >= drafter_first_layer;
     for(const auto& domain:plan.routed_domains) {
       require(domain.layer_id<selected_domains_.size(),"routed global layer exceeds model");
+      require((domain.layer_id >= drafter_first_layer) == drafter_, "V4.1 routed store mixes target and drafter domains");
       selected_domains_[domain.layer_id]=true;
+    }
+    if (drafter_) {
+      top_k_ = drafter_top_k;
+      rows_ = plan.routed_domains.front().fixed_rows;
+      require(rows_ >= 1 && rows_ <= 8, "V4.1 DSpark drafter domains need fixed routed rows (1..8)");
+      for (const auto& domain : plan.routed_domains)
+        require(domain.fixed_rows == rows_, "V4.1 DSpark drafter domains differ in their fixed rows");
+      require(!lookahead_.on, "V4.1 DSpark drafter store does not run lookahead reads");
     }
     const auto contract = local_.contract();
     if (activation_->tensor_parallel_world == tp4::world) {
@@ -777,9 +805,11 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
                             : activation_->all_reduce_fp32 != nullptr)),
             "V4.1 EP store requires one session and a TP2 activation");
     if (colsplit_ || tp4_kernel_) begin_ = 0;
+    require(!drafter_ || tp4_kernel_ != nullptr, "V4.1 DSpark drafter domains need the TP4 colsplit4 store");
     for (const auto& domain : plan.routed_domains)
-      require(domain.expert_id_start == 0 && domain.expert_count == 384 &&
-                  domain.top_k == top_k &&
+      require(domain.expert_id_start == 0 &&
+                  (drafter_ ? domain.expert_count == drafter_experts && domain.top_k == drafter_top_k
+                            : domain.expert_count == 384 && domain.top_k == top_k) &&
                   (colsplit_ || tp4_kernel_ ? domain.owned_expert_start == 0 &&
                                    domain.owned_expert_count == domain.expert_count
                              : (domain.owned_expert_count == domain.expert_count ||
@@ -921,6 +951,9 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     windows_[window_of_layer_[layer]].launch(request, device_status);
     ++span_window_dispatches_;
   }
+  // The drafter store (layers 40..42) and its Windows' row count (the Plan's fixed rows).
+  [[nodiscard]] bool drafter() const noexcept { return drafter_; }
+  [[nodiscard]] std::size_t window_rows() const noexcept { return drafter_ ? rows_ : 1; }
 
   void begin_step(std::size_t, model::StreamHandle stream, bool) override {
     if (log_) log_->begin_step();
@@ -930,11 +963,15 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
   }
   // Decode (one token) through the layer's Window; anything else (spans, the
   // route log, lookahead, a step before the Windows exist) takes the host
-  // route path unchanged.
+  // route path unchanged. The drafter store's rows are its domains' fixed rows
+  // (the Runtime launches the Expert node with tokens = rows = 5): the Window's
+  // multi-row path (M3b-moe); any other count falls to the host path, which
+  // refuses drafter domains (fail closed).
   [[nodiscard]] bool try_dispatch_resident(std::size_t, const mirage::ResidentLaunchV1& launch,
                                            const mirage::RoutedDomainDescriptorV1& domain,
                                            const std::atomic_bool& cancelled) override {
-    if (windows_.empty() || launch.tokens != 1 || log_ != nullptr || (lookahead_.on && lookahead_.cap != 0) ||
+    const std::size_t window_rows = drafter_ ? rows_ : 1;
+    if (windows_.empty() || launch.tokens != window_rows || log_ != nullptr || (lookahead_.on && lookahead_.cap != 0) ||
         domain.layer_id >= window_of_layer_.size() || window_of_layer_[domain.layer_id] == no_window)
       return false;
     const auto index = window_of_layer_[domain.layer_id];
@@ -1080,9 +1117,15 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     const auto& launch = request.launch;
     host_dispatched_ = true;
     collective_timing_.entered();
+    // The drafter's domains have no host route path (the colsplit4 host entry
+    // serves target domains only): a step reaching here ran without its
+    // Window (MIRAGE_V41_TP4_WINDOWS=0, a Window not prepared, or another row
+    // count than the Plan's fixed rows). Reject before any Lease is acquired.
+    require(!drafter_, "V4.1 DSpark drafter routed node has no host route path: its prepared Window is "
+                       "required (MIRAGE_V41_TP4_WINDOWS=0 is not supported with MIRAGE_V41_DSPARK=1)");
     require(request.domain != nullptr && launch.descriptor != nullptr &&
                 launch.inputs != nullptr && launch.outputs != nullptr && launch.tokens != 0 &&
-                request.route_ids.size() == launch.tokens * top_k &&
+                request.route_ids.size() == launch.tokens * top_k_ &&
                 request.route_ids.size() <= bindings_.size(),
             "V4.1 EP dispatch differs");
     const auto layer = request.domain->layer_id;
@@ -1338,7 +1381,13 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
   model::PackageRuntimeExpertStore local_;
   std::shared_ptr<const native::ActivationInput> activation_;
   LookaheadConfig lookahead_;
-  std::array<bool,40> selected_domains_{};
+  std::array<bool, routed_layers> selected_domains_{};
+  // The domain shape of this store (set in the constructor, before any use):
+  // drafter_ = layers 40..42 / 128 / top-3 with fixed rows rows_; else the
+  // target's 384 / top-6 (rows_ = 0: the step's tokens).
+  bool drafter_{};
+  std::size_t top_k_{top_k};
+  std::size_t rows_{0};
   std::vector<mirage::ExpertKey> spec_keys_;  // the speculating thread's only
   std::atomic<std::uint64_t> lookahead_ready_{}, lookahead_late_{}, lookahead_skipped_{};
   std::mutex spec_mutex_;
@@ -1419,8 +1468,8 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
   std::vector<std::unique_ptr<OwnedNode>> span_nodes_;  // M10: one per nodes_ entry (null: none)
   std::uint64_t span_window_dispatches_{};
   std::vector<mirage::ResidentExpertWindow> windows_;
-  std::array<std::size_t, 40> window_of_layer_ = [] {
-    std::array<std::size_t, 40> table{};
+  std::array<std::size_t, routed_layers> window_of_layer_ = [] {
+    std::array<std::size_t, routed_layers> table{};
     table.fill(no_window);
     return table;
   }();
@@ -1462,7 +1511,14 @@ struct Rank final {
   // MIRAGE_V41_DSPARK=1 (world 4): the DSpark drafter, a second ModelRuntime
   // borrowing the target's vocab quarters. Declared after the target runtime,
   // so it is destroyed first (its shared operands also retain the image owner).
+  // Its own Expert pool and OwnerStore (layers 40..42, M9a) go with it: the
+  // store (and its Windows) outlives the drafter runtime as the target's does.
+  mirage::PackageRuntime* drafter_pool{};
+  std::shared_ptr<OwnerStore> drafter_store;
   std::unique_ptr<dspark::DsparkDrafter> drafter;
+  // M9a: the drafter's measured footprint (MemAvailable before activation minus
+  // after its Windows are prepared; 0 when off) against the M5 reserve.
+  std::uint64_t drafter_footprint_bytes{};
   std::optional<TargetManifestV1> target_manifest;
   // World 4: the admitted TP group target (target_manifest stays empty).
   std::optional<prefill::TpGroupTarget> group_target;
@@ -1518,12 +1574,15 @@ model::ResidentImageFactory device_resident_image_factory(std::shared_ptr<Contex
 }
 
 // The drafter's copies between the host and its session buffers (DsparkDrafter):
-// synchronous driver copies; the device-to-device copy is fenced so the next
-// run() on the drafter's (non-blocking) session stream reads the bytes.
+// synchronous driver copies, each fenced by cuCtxSynchronize so the next run()
+// on the drafter's (non-blocking) session stream reads the bytes: a pageable
+// host upload returns once staged, not landed (the serve's session_step fences
+// its token upload the same way; knowledge: the pageable upload race).
 dspark::DeviceCopy cuda_device_copy() noexcept {
   dspark::DeviceCopy copy;
   copy.to_device = [](void*, void* device, const void* host, std::size_t bytes) noexcept {
-    return cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(device), host, bytes) == CUDA_SUCCESS;
+    return cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(device), host, bytes) == CUDA_SUCCESS &&
+           cuCtxSynchronize() == CUDA_SUCCESS;
   };
   copy.to_host = [](void*, void* host, const void* device, std::size_t bytes) noexcept {
     return cuMemcpyDtoH(host, reinterpret_cast<CUdeviceptr>(device), bytes) == CUDA_SUCCESS;
@@ -1535,6 +1594,9 @@ dspark::DeviceCopy cuda_device_copy() noexcept {
   };
   return copy;
 }
+
+// The DSpark drafter's Expert pool: 3 layers x 128 colsplit4 blocks (M2).
+constexpr std::uint64_t dspark_expert_blocks = 3 * 128;
 
 // The Plan's public outputs: the three head ports, plus main_hidden at TP4.
 std::size_t session_outputs(const Rank& rank) {
@@ -1761,33 +1823,72 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // the drafter Plan borrows this rank's embedding and head quarters from the
   // target runtime (export_operand) and keeps one drafter state per resident
   // bank state. Its Expert pool (384 colsplit4 blocks at layers 40..42, top-3)
-  // needs the TP4 owner store generalized beyond the target's 40 layers / 384
-  // experts / top-6 (M9): until then the factory refuses, before any allocation.
-  if (const auto drafter = dspark::drafter_switch_from_environment(); drafter.on) {
+  // gets its own OwnerStore (M9a): the pool is prewarmed whole, then its three
+  // multi-row Windows are prepared (the drafter's routed nodes have no host
+  // route path, so the Windows are required). MemAvailable before and after
+  // is the drafter's real host+device footprint on this UMA host, reported
+  // against the M5 reserve (tp4::dspark_reserve_bytes); Rule H below covers it.
+  if (const auto drafter = dspark::drafter_switch_from_environment(rank); drafter.on) {
     require(group != nullptr && !pipeline, "MIRAGE_V41_DSPARK=1 requires the TP4 group target (world 4)");
+    require(tp4_windows_enabled(), "MIRAGE_V41_DSPARK=1 requires the device-routed Windows (MIRAGE_V41_TP4_WINDOWS=1)");
     const model::ExpertStoreFactory drafter_experts{
-        0, [](std::unique_ptr<mirage::PackageRuntime>, const model::PlanSpec&, std::size_t)
-               -> std::shared_ptr<model::ExpertStorePort> {
-          throw std::runtime_error(
-              "V4.1 DSpark: the drafter's Expert pool (layers 40..42, 128 experts, top-3) has no TP4 "
-              "owner store yet (M9); refusing to serve it with the host-route store");
+        OwnerStore::drafter_allocation_reserve,
+        [raw](std::unique_ptr<mirage::PackageRuntime> value, const model::PlanSpec& plan,
+              std::size_t index) -> std::shared_ptr<model::ExpertStorePort> {
+          require(index == 0 && raw->drafter_pool == nullptr, "V4.1 DSpark drafter requires one routed Expert pool");
+          raw->drafter_pool = value.get();
+          raw->drafter_store = std::make_shared<OwnerStore>(std::move(value), plan, raw->activation);
+          require(raw->drafter_store->drafter(), "V4.1 DSpark drafter package declares target domains");
+          return raw->drafter_store;
         }};
     const auto drafter_facts = package_facts(drafter.activation);
     const std::size_t drafter_device_budget =
         (drafter_facts.resident_bytes + (2ULL << 20) + (1ULL << 20) - 1) & ~((1ULL << 20) - 1);
     const auto drafter_resident = device_resident_image_factory(context, drafter_device_budget, rank, "drafter");
     const auto drafter_started = Clock::now();
+    const auto available_before = tp2::mem_available_bytes();
     auto runtime = dspark::activate_drafter(
         {drafter.activation, rank, dspark::shared_operands_from_target(*result->runtime, rank),
          bank_config.count, drafter.bank_budget_bytes},
         result->registry, result->platform, &drafter_experts, &drafter_resident);
+    require(result->drafter_pool != nullptr && result->drafter_store != nullptr,
+            "V4.1 DSpark drafter Expert pool was not activated");
+    // The whole drafter pool is prewarmed (activation.json prewarm_blocks =
+    // every block); the Windows need it complete.
+    {
+      const auto planned = result->drafter_pool->snapshot().prewarm_planned;
+      require(planned == dspark_expert_blocks,
+              "V4.1 DSpark drafter requires a full Expert prewarm (" + std::to_string(dspark_expert_blocks) +
+                  " blocks), planned " + std::to_string(planned));
+      result->drafter_pool->wait_prewarm();
+      const auto done = result->drafter_pool->snapshot();
+      require(done.prewarm_done && done.activation_prewarm_reads == planned && done.counters.prewarm_reads == planned &&
+                  done.ready_pages >= planned && done.loading_pages == 0 && done.read_failures == 0,
+              "V4.1 DSpark drafter Expert prewarm incomplete: read " + std::to_string(done.activation_prewarm_reads) +
+                  "/" + std::to_string(planned) + " ready=" + std::to_string(done.ready_pages) +
+                  " failures=" + std::to_string(done.read_failures));
+    }
+    result->drafter_store->prepare_windows();
+    require(result->drafter_store->window_count() == 3 && result->drafter_store->window_rows() == 5,
+            "V4.1 DSpark drafter prepared " + std::to_string(result->drafter_store->window_count()) +
+                " Windows of " + std::to_string(result->drafter_store->window_rows()) + " rows, expected 3 of 5");
     result->drafter = std::make_unique<dspark::DsparkDrafter>(std::move(runtime), cuda_device_copy());
+    const auto available_after = tp2::mem_available_bytes();
+    result->drafter_footprint_bytes = available_before > available_after ? available_before - available_after : 0;
     const auto& geometry = result->drafter->geometry();
     std::cerr << "V4.1 rank " << rank << " DSpark drafter activated in "
               << std::chrono::duration<double>(Clock::now() - drafter_started).count()
               << " s: states=" << result->drafter->state_count() << " block=" << geometry.block_size
               << " window=" << geometry.window << " state_bytes=" << geometry.state_bytes
-              << " resident_bytes=" << drafter_facts.resident_bytes << std::endl;
+              << " resident_bytes=" << drafter_facts.resident_bytes
+              << " expert_blocks=" << result->drafter_pool->snapshot().ready_pages
+              << " windows=" << result->drafter_store->window_count() << std::endl;
+    std::cerr << "V4.1 rank " << rank << " DSpark drafter footprint: mem_available_before=" << available_before
+              << " after=" << available_after << " footprint_bytes=" << result->drafter_footprint_bytes
+              << " reserve_bytes=" << tp4::dspark_reserve_bytes
+              << " within_reserve=" << (result->drafter_footprint_bytes <= tp4::dspark_reserve_bytes ? 1 : 0)
+              << " (activation only; the first draft step adds its lazy allocations: see "
+                 "[v41-dspark-replay] mem_available)" << std::endl;
   }
   const auto snapshot = result->pool->snapshot();
   if (group) {
@@ -3244,6 +3345,17 @@ int run_cluster(const Arguments& args) {
       binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
   std::uint64_t proof{};
   try {
+    // M9a: MIRAGE_V41_DSPARK_REPLAY (with the drafter on): every rank replays
+    // the recorded traces through its drafter here, in the real four-rank
+    // group (the draft step's collectives) and before any session exists, then
+    // goes on to its ordinary role. The drafts files are the ≥ 99 % agreement
+    // gate's input (official_reference/dspark_replay.py import, then
+    // dspark_reference.py compare); the log line carries the step cost.
+    if (const auto replay = dspark::replay_switch_from_environment(rank); replay.on) {
+      require(runtime->drafter != nullptr, "MIRAGE_V41_DSPARK_REPLAY needs MIRAGE_V41_DSPARK=1");
+      runtime->context->bind();
+      dspark::run_drafter_replay(*runtime->drafter, replay, rank, std::cerr, tp2::mem_available_bytes);
+    }
     if (args.prefill_gate) {
       proof = run_prefill_gate(*runtime, inputs);
     } else if(args.joint_gate) {

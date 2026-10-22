@@ -235,9 +235,13 @@ constexpr const char* expert_kernel = "deepseek_v41.fp4_routed_expert.colsplit4.
 constexpr const char* expert_quantization = "fp4-e2m1-ue8m0-group32-v1";
 
 // ---- mock Expert store: routed = 0, shared = ffn_input --------------------------
+// The contract is M2's drafter pool (experts/rank<r>/index.json): workspace
+// max_tokens 1, as the TP4 target pools declare. The fixed-rows domains (5 x
+// top-3) are bounded by their route buffers, not by that host-routed capacity
+// (ModelRuntime, M9a); this test runs the real projection against it.
 struct MockStore final : model::ExpertStorePort {
   model::ExpertStoreContract contract() const noexcept override {
-    return {expert_kernel, "sm_121", expert_quantization, 4096, 5'050'368, 91'392, 16, 1, true};
+    return {expert_kernel, "sm_121", expert_quantization, 4096, 5'050'368, 91'392, 1, 1, true};
   }
   void validate_routed_node(const mirage::ResidentNodeDescriptorV1& node,
                             const mirage::RoutedDomainDescriptorV1& domain) const override {

@@ -69,10 +69,10 @@ set_tests_properties(mirage_deepseek_v41_prefill_driver_test_world4 PROPERTIES T
 # The DSpark drafter as a second ModelRuntime per rank (M3c): activation beside
 # the target with shared operands, the draft step driver and per-slot state
 # operations. Host-only; the serve binds the CUDA copies, the test memcpy.
-add_library(mirage_deepseek_v41_dspark_drafter STATIC dspark_drafter.cpp)
+add_library(mirage_deepseek_v41_dspark_drafter STATIC dspark_drafter.cpp dspark_replay.cpp)
 target_compile_features(mirage_deepseek_v41_dspark_drafter PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_dspark_drafter PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(mirage_deepseek_v41_dspark_drafter PUBLIC mirage_model_runtime_candidate)
+target_link_libraries(mirage_deepseek_v41_dspark_drafter PUBLIC mirage_model_runtime_candidate nlohmann_json::nlohmann_json)
 target_compile_options(mirage_deepseek_v41_dspark_drafter PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(mirage_deepseek_v41_dspark_drafter_test tests/dspark_drafter_test.cpp)
 target_link_libraries(mirage_deepseek_v41_dspark_drafter_test PRIVATE
@@ -82,6 +82,14 @@ target_compile_definitions(mirage_deepseek_v41_dspark_drafter_test PRIVATE
   MIRAGE_DSPARK_TINY_PLAN_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../../../tests/fixtures/deepseek_v41_dspark/tiny_rank3_plan.json")
 add_test(NAME mirage_deepseek_v41_dspark_drafter_test COMMAND mirage_deepseek_v41_dspark_drafter_test)
 set_tests_properties(mirage_deepseek_v41_dspark_drafter_test PROPERTIES TIMEOUT 120)
+# M9a: the drafter replay/record driver (flat trace + drafts files, the
+# recorder's step sequence, acceptance summary, env switch) on the CPU.
+add_executable(mirage_deepseek_v41_dspark_replay_test tests/dspark_replay_test.cpp)
+target_link_libraries(mirage_deepseek_v41_dspark_replay_test PRIVATE
+  mirage_deepseek_v41_dspark_drafter nlohmann_json::nlohmann_json)
+target_compile_options(mirage_deepseek_v41_dspark_replay_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_dspark_replay_test COMMAND mirage_deepseek_v41_dspark_replay_test)
+set_tests_properties(mirage_deepseek_v41_dspark_replay_test PROPERTIES TIMEOUT 60)
 
 # V4.1 session-state layout (v41_session_state.hpp, V11): exact rollback + aux
 # slot; host only. Its sources arrive with V11's patch (either order applies).
