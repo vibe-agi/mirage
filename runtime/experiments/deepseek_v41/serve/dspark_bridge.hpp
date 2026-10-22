@@ -31,8 +31,11 @@
 #include "../../../modules/tp2_serving/session_replica.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -53,6 +56,38 @@ class DrafterBridge final {
   static void require(bool condition, const char* what) {
     if (!condition) throw std::runtime_error(std::string("DSpark bridge: ") + what);
   }
+  // M11: MIRAGE_V41_DSPARK_TIMING=1 splits every draft call on this rank (host wall):
+  // the export fence, the drafter's uploads, run(E) (enqueue + completion, including
+  // the waits of its collectives for the other ranks), the readbacks; a
+  // `[v41-dspark-bridge]` line every 64 calls with the means since the start.
+  struct Timing final {
+    using Clock = std::chrono::steady_clock;
+    bool on{[] {
+      const char* value = std::getenv("MIRAGE_V41_DSPARK_TIMING");
+      return value != nullptr && value[0] == '1';
+    }()};
+    std::uint64_t calls{}, rows{};
+    double fence_ms{}, upload_ms{}, run_ms{}, readback_ms{}, total_ms{}, max_total_ms{};
+    void add(Clock::time_point begin, Clock::time_point fenced, const DraftStepTiming& split, std::size_t count) {
+      const auto end = Clock::now();
+      const double total = std::chrono::duration<double, std::milli>(end - begin).count();
+      fence_ms += std::chrono::duration<double, std::milli>(fenced - begin).count();
+      upload_ms += split.upload_ms;
+      run_ms += split.run_ms;
+      readback_ms += split.readback_ms;
+      total_ms += total;
+      max_total_ms = std::max(max_total_ms, total);
+      rows += count;
+      if (++calls % 64 != 0) return;
+      const double n = static_cast<double>(calls);
+      std::fprintf(stderr,
+                   "[v41-dspark-bridge] calls=%llu rows_mean=%.2f fence_ms=%.3f upload_ms=%.3f run_ms=%.3f "
+                   "readback_ms=%.3f draft_ms=%.3f other_ms=%.3f max_ms=%.3f (mean per call since start)\n",
+                   static_cast<unsigned long long>(calls), static_cast<double>(rows) / n, fence_ms / n,
+                   upload_ms / n, run_ms / n, readback_ms / n, total_ms / n,
+                   (total_ms - fence_ms - upload_ms - run_ms - readback_ms) / n, max_total_ms);
+    }
+  };
   template <class Run> auto guarded(const char* what, Run&& run) -> decltype(run()) {
     try {
       return run();
@@ -106,7 +141,9 @@ class DrafterBridge final {
             "the committed rows are not the target's last main_hidden export");
     const auto* base = static_cast<const std::byte*>(last_.data) +
                        static_cast<std::size_t>(first - last_.first_position) * last_.row_stride_bytes;
+    const auto begin = timing_.on ? Timing::Clock::now() : Timing::Clock::time_point{};
     if (fence_) fence_();
+    const auto fenced = timing_.on ? Timing::Clock::now() : begin;
     drafter_.bind(request.slot);
     DraftStepRequest step;
     step.anchor = request.anchor;
@@ -115,7 +152,9 @@ class DrafterBridge final {
     step.rows = rows;
     step.row_stride = last_.row_stride_bytes / 2;
     step.on_host = false;
-    const auto result = drafter_.draft_step(step);
+    DraftStepTiming split;
+    const auto result = drafter_.draft_step(step, timing_.on ? &split : nullptr);
+    if (timing_.on) timing_.add(begin, fenced, split, rows);
     if (!request.want) return reply;  // the window update was the point
     reply.count = std::min<std::size_t>(result.count, tp2_serving::max_draft_rows);
     std::copy_n(result.drafts.begin(), reply.count, reply.drafts.begin());
@@ -155,6 +194,7 @@ class DrafterBridge final {
   std::function<void()> fence_;
   Fail fail_;
   Export last_;
+  Timing timing_;
 };
 
 }  // namespace mirage::experiments::deepseek_v41::serve::dspark
