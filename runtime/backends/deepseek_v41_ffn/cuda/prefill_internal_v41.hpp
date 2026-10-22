@@ -42,6 +42,13 @@ std::size_t fp8_gemm_scratch_bytes(int rows, int k);
 cudaError_t fp8_gemm_rows(const void* a, const void* a_scale, const void* b, const void* b_scale, void* c,
                           long long ldc, int split, long long split_stride, int rows, int n, int k, void* scratch,
                           cudaStream_t stream);
+// Verify-span rows (1 <= rows <= 8) of the attention shapes (prefill_gemv_rows_v41.cu):
+// the decode's M = 1 twin (fp8_gemv_m1) with the rows in the MMA row slots, same
+// layout contract as fp8_gemm_rows. cudaErrorInvalidValue (nothing launched) for
+// another shape / alignment or with MIRAGE_V41_PREFILL_GEMV_ROWS=0.
+cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, const void* b_scale, void* c,
+                          long long ldc, int split, long long split_stride, int rows, int n, int k,
+                          cudaStream_t stream);
 // glue deepseek_v41_hc_pre over rows: out[r] = bf16(sum_c fmul(pre[r][c], x[r][c])).
 cudaError_t hc_pre(const MirageV41Prefill& k, const void* hc, const float* pre, void* out, int rows,
                    cudaStream_t stream);

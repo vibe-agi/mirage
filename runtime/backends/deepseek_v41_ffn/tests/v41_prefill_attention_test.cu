@@ -1587,6 +1587,44 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
         }
       }
     }
+    // TP4 shapes (one rank of world 4: q_b's 16 heads, index_q's 8-head share,
+    // wo_b's K quarter; no cubin of these shapes is admitted): the span rows
+    // (rows <= 8: prefill_gemv_rows_v41.cu) vs the decode's world-4 kernel,
+    // fp8_gemv_m1, per row; plain scales and 0x00 / 0xff / extremes.
+    {
+      const G tp4[] = {{"q_b tp4", nullptr, 8192, 1280}, {"index_q tp4", nullptr, 1024, 1280},
+                       {"wo_b tp4", nullptr, 5120, 2048}, {"q_a", nullptr, 1280, 5120}, {"kv", nullptr, 512, 5120}};
+      constexpr int few = 8;
+      for (const G& gm : tp4) {
+        Buffer a(static_cast<std::size_t>(few) * gm.kk), as(static_cast<std::size_t>(few) * gm.kk / 32),
+            b(static_cast<std::size_t>(gm.n) * gm.kk), bs(static_cast<std::size_t>(gm.n / 32) * (gm.kk / 32)),
+            c(static_cast<std::size_t>(few) * gm.n * 2), c_ref(c.bytes), scratch(pf::fp8_gemm_scratch_bytes(few, gm.kk));
+        rand_fp8(a.p, a.bytes, 161, 448.0F);
+        rand_fp8(b.p, b.bytes, 163, 448.0F);
+        for (int variant = 0; variant < 2; ++variant) {
+          rand_u8(as.p, as.bytes, variant ? 165 : 162, variant ? 0 : 110, variant ? 255 : 130);
+          rand_u8(bs.p, bs.bytes, variant ? 166 : 164, variant ? 100 : 110, variant ? 140 : 125);
+          for (int r = 0; r < few; ++r)
+            d.fp8(a.as<unsigned char>() + static_cast<std::size_t>(r) * gm.kk, b.p,
+                  c_ref.as<unsigned char>() + static_cast<std::size_t>(r) * gm.n * 2,
+                  as.as<unsigned char>() + static_cast<std::size_t>(r) * gm.kk / 32, bs.p, gm.n, gm.kk, s);
+          for (int span = 1; span <= few; ++span) {
+            CK(cudaMemsetAsync(c.p, 0x5a, c.bytes, s));
+            CK(pf::fp8_gemm_rows(a.p, as.p, b.p, bs.p, c.p, gm.n, gm.n, 0, span, gm.n, gm.kk, scratch.p, s));
+            CK(cudaStreamSynchronize(s));
+            g.compare(std::string("fp8 span rows ") + gm.name + (variant ? " (special scales)" : "") + " rows=" +
+                          std::to_string(span) + " vs M=1 twin per row",
+                      c.p, c_ref.p, static_cast<std::size_t>(span) * gm.n * 2);
+            const std::size_t written = static_cast<std::size_t>(span) * gm.n * 2;
+            const auto tail = download(c.as<unsigned char>() + written, c.bytes - written);
+            g.record(std::string("fp8 span rows ") + gm.name + " rows=" + std::to_string(span) + " leaves the tail",
+                     static_cast<std::size_t>(std::count_if(tail.begin(), tail.end(),
+                                                            [](unsigned char v) { return v != 0x5a; })),
+                     tail.size());
+          }
+        }
+      }
+    }
     Buffer x(static_cast<std::size_t>(rows) * 10240), q8(static_cast<std::size_t>(rows) * 5120),
         qs(static_cast<std::size_t>(rows) * 160), q8r(static_cast<std::size_t>(rows) * 5120),
         qsr(static_cast<std::size_t>(rows) * 160);

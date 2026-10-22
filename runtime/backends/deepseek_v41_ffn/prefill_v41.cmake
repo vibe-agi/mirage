@@ -7,6 +7,7 @@ add_library(mirage_deepseek_v41_prefill_attention STATIC
   cuda/prefill_attention_v41.cu
   cuda/prefill_compressor_v41.cu
   cuda/prefill_fp8_gemm_v41.cu
+  cuda/prefill_gemv_rows_v41.cu
   cuda/prefill_gemvx_v41.cu
   cuda/prefill_indexer_v41.cu
   cuda/prefill_mhc_v41.cu

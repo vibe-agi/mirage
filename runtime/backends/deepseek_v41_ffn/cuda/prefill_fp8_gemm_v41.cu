@@ -279,6 +279,10 @@ cudaError_t fp8_gemm_rows(const void* a, const void* a_scale, const void* b, con
                           cudaStream_t stream) {
   if (rows <= 0) return cudaSuccess;
   if (n % kBn != 0 || k % 32 != 0 || split <= 0 || split % 8 != 0 || ldc % 2 != 0) return cudaErrorInvalidValue;
+  // Verify spans: the decode twin's schedule over the rows (B read once).
+  if (const cudaError_t status = fp8_gemv_rows(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, k, stream);
+      status != cudaErrorInvalidValue)
+    return status;
   if (rows <= kSmallRows) {
     static std::once_flag small_once;
     static cudaError_t small_configured = cudaSuccess;
