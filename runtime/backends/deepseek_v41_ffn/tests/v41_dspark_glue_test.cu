@@ -566,6 +566,17 @@ void router_test() {
   expect(weight_over == 0, "router weights within 1e-4 relative", max_rel);
   expect(twin_rows == rows, "twin experts (exact tie) both selected, ascending", static_cast<double>(twin_rows));
   std::printf("router: rows=%d near_ties=%zu\n", rows, near_ties);
+  {
+    // FNV-1a of the ids and weights bytes: equal across MIRAGE_V41_DSPARK_ROUTER_WIDE=0 / 1
+    // runs (M11: the CTA width changes no expert's arithmetic).
+    std::uint64_t digest = 0xcbf29ce484222325ULL;
+    const auto mix = [&](const void* data, std::size_t bytes) {
+      for (std::size_t i = 0; i < bytes; ++i) digest = (digest ^ static_cast<const std::uint8_t*>(data)[i]) * 0x100000001b3ULL;
+    };
+    mix(ids.data(), ids.size() * sizeof(int));
+    mix(weights.data(), weights.size() * sizeof(float));
+    std::printf("router digest %016llx\n", static_cast<unsigned long long>(digest));
+  }
   // A row with fewer than three eligible experts: NaN everywhere but two -> a -1 slot.
   std::vector<float> nan_bias(kExperts, std::numeric_limits<float>::quiet_NaN());
   nan_bias[100] = 0.0F;

@@ -17,6 +17,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -194,11 +195,17 @@ __global__ void __launch_bounds__(512) main_norm_kernel(const unsigned short* __
 }
 
 // ---- router: 128 experts, top-3, ascending expert id ----------------------
-__global__ void __launch_bounds__(256) router_kernel(const unsigned short* __restrict__ x,
-                                                     const unsigned short* __restrict__ gate,
-                                                     const float* __restrict__ bias,
-                                                     int* __restrict__ route_ids,
-                                                     float* __restrict__ route_weights) {
+// One CTA per row; warp w computes experts w, w + Threads / 32, ... (each expert's dot
+// is one warp's lane-strided chain + warp_sum whatever the CTA width, so the width
+// changes only how many experts run concurrently: M11 launches 1,024 threads, 4
+// experts per warp, instead of 256 / 16; MIRAGE_V41_DSPARK_ROUTER_WIDE=0 = 256).
+template <int Threads>
+__global__ void __launch_bounds__(Threads) router_kernel(const unsigned short* __restrict__ x,
+                                                         const unsigned short* __restrict__ gate,
+                                                         const float* __restrict__ bias,
+                                                         int* __restrict__ route_ids,
+                                                         float* __restrict__ route_weights) {
+  static_assert(Threads % 32 == 0 && Threads >= kExperts);
   MIRAGE_V41_PDL_ENTRY();
   __shared__ float xs[kHidden];
   __shared__ float score[kExperts];
@@ -206,11 +213,11 @@ __global__ void __launch_bounds__(256) router_kernel(const unsigned short* __res
   __shared__ int selected[kTopK];
   const int row = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
-  for (int i = tid; i < kHidden; i += 256) xs[i] = bf16_to_f32(x[static_cast<std::size_t>(row) * kHidden + i]);
+  for (int i = tid; i < kHidden; i += Threads) xs[i] = bf16_to_f32(x[static_cast<std::size_t>(row) * kHidden + i]);
   if (tid < kTopK) selected[tid] = -1;
   __syncthreads();
   const int warp = tid >> 5, lane = tid & 31;
-  for (int e = warp; e < kExperts; e += 8) {
+  for (int e = warp; e < kExperts; e += Threads / 32) {
     const unsigned short* g = gate + static_cast<std::size_t>(e) * kHidden;
     float acc = 0.0F;
     for (int k = lane * 8; k < kHidden; k += 256) {
@@ -448,7 +455,15 @@ extern "C" cudaError_t mirage_v41_dspark_router_top3(const void* x_bf16, const v
   if (misaligned(x_bf16, 2) || misaligned(gate_bf16, 16) || misaligned(bias, 4) ||
       misaligned(route_ids, 4) || misaligned(route_weights, 4) || rows < 1 || rows > 65535)
     return cudaErrorInvalidValue;
-  return mirage_v41_pdl_launch(router_kernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
+  static const bool wide = [] {
+    const char* value = std::getenv("MIRAGE_V41_DSPARK_ROUTER_WIDE");
+    return value == nullptr || value[0] != '0';
+  }();
+  if (wide)
+    return mirage_v41_pdl_launch(router_kernel<1024>, dim3(static_cast<unsigned>(rows)), dim3(1024), 0, stream,
+                                 static_cast<const unsigned short*>(x_bf16),
+                                 static_cast<const unsigned short*>(gate_bf16), bias, route_ids, route_weights);
+  return mirage_v41_pdl_launch(router_kernel<256>, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
                                static_cast<const unsigned short*>(x_bf16),
                                static_cast<const unsigned short*>(gate_bf16), bias, route_ids,
                                route_weights);
