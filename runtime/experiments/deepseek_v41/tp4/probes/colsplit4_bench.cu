@@ -8,9 +8,11 @@
 // kernels read on one rank). Random data: the arithmetic is not checked here
 // (the colsplit4 test is the gate); only time.
 //
-//   mirage_deepseek_v41_colsplit4_bench [rank=0] [iterations=200] [rows=1] [k=6] [share=-1]
+//   mirage_deepseek_v41_colsplit4_bench [rank=0] [iterations=200] [rows=1] [k=6] [share=-1] [low=576]
 // share: experts each row repeats from the previous row (-1: every other slot,
 // about k / 2; 0: independent rows, the union near rows x k as in verify spans).
+// low: the multi-row path's shared up split (mxfp4_colsplit_v41.cuh,
+// shared_up_count: ranks 0 / 1 take low W1 / W3 rows, ranks 2 / 3 1152 - low).
 #include "mxfp4_colsplit_v41.cuh"
 #include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
 
@@ -58,11 +60,16 @@ int main(int argc, char** argv) {
   const unsigned rows = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 1U;
   const unsigned top_k = argc > 4 ? static_cast<unsigned>(std::atoi(argv[4])) : 6U;
   const int share = argc > 5 ? std::atoi(argv[5]) : -1;
-  if (rank >= 4 || rows < 1 || rows > k::max_rows || (top_k != 3 && top_k != 6)) {
-    std::fputs("usage: mirage_deepseek_v41_colsplit4_bench [rank=0] [iterations=200] [rows=1..8] [k=3|6]\n", stderr);
+  const unsigned low = argc > 6 ? static_cast<unsigned>(std::atoi(argv[6])) : k::shared_up_quarter;
+  if (rank >= 4 || rows < 1 || rows > k::max_rows || (top_k != 3 && top_k != 6) || !k::shared_split_valid(low)) {
+    std::fputs("usage: mirage_deepseek_v41_colsplit4_bench [rank=0] [iterations=200] [rows=1..8] [k=3|6] [share=-1] "
+               "[low=576: a multiple of 32 in [0, 576]]\n",
+               stderr);
     return 2;
   }
-  const bool one_token = rows == 1 && top_k == 6;  // the production path (up_routed / down_routed)
+  // The production path (up_routed / down_routed) for one target row, unless
+  // COLSPLIT4_BENCH_ROWS=1 forces the multi-row kernels at rows = 1.
+  const bool one_token = rows == 1 && top_k == 6 && std::getenv("COLSPLIT4_BENCH_ROWS") == nullptr;
   std::mt19937_64 rng(1017);
   const std::size_t kExperts = top_k == 6 ? 384 : 128;
   // 64 distinct blocks (320 MB, well past L2) in the expert table; every
@@ -126,8 +133,9 @@ int main(int argc, char** argv) {
                                                  72UL * 160};
   constexpr std::size_t kShared = 8;
   std::vector<k::SharedWeights> shared_sets(kShared), quarter_sets(kShared);
-  const std::array<std::size_t, 6> quarter_offsets{576UL * 5120 * rank, 18UL * 160 * rank, 1280UL * 2304 * rank,
-                                                   40UL * 72 * rank, 576UL * 5120 * rank, 18UL * 160 * rank};
+  const std::size_t up_first = k::shared_up_begin(low, rank);
+  const std::array<std::size_t, 6> quarter_offsets{up_first * 5120, up_first / 32 * 160, 1280UL * 2304 * rank,
+                                                   40UL * 72 * rank, up_first * 5120, up_first / 32 * 160};
   for (std::size_t s = 0; s < kShared; ++s) {
     std::array<void*, 6> operands{};
     std::array<const void*, 6> quarters{};
@@ -163,13 +171,22 @@ int main(int argc, char** argv) {
   const char* const* names = one_token ? one_token_names : rows_names;
   std::array<std::vector<float>, 9> samples{};
   float* target = k::pack(workspace) + rank * k::output_words(true);
+  const auto tag_value = static_cast<std::uint16_t>(low);
   for (int iteration = -20; iteration < iterations; ++iteration) {
     const auto set = static_cast<std::size_t>(iteration + 20);
     const std::int32_t* step_ids = route_ids + (set % kSets) * per_set;
     // One rank only: the peers' staging parts are never gathered, so zero them
     // (the multi-row layout overlays later regions on the staging, and stale
     // bytes there would turn into NaN rows and status bit 2). Not timed.
-    if (!one_token) CHECK(cudaMemsetAsync(workspace, 0, workspace_bytes, stream));
+    if (!one_token) {
+      CHECK(cudaMemsetAsync(workspace, 0, workspace_bytes, stream));
+      // Every rank's staging tag (rows_rebuild checks them; the peers' parts are never gathered here).
+      const std::size_t part = k::rows_staging_words(rows, top_k, low) * 2;  // BF16 elements per rank
+      const std::size_t tag = static_cast<std::size_t>(top_k) * 640 + k::shared_lines(low) * 640 - 1;
+      for (std::size_t r = 0; r < 4; ++r)
+        CHECK(cudaMemcpyAsync(static_cast<std::uint16_t*>(k::rows_staging(workspace, rows, top_k)) + r * part + tag,
+                              &tag_value, 2, cudaMemcpyHostToDevice, stream));
+    }
     CHECK(cudaEventRecord(events[0], stream));
     if (one_token) {
       const k::SharedWeights& shared = shared_sets[set % kShared];
@@ -183,8 +200,8 @@ int main(int argc, char** argv) {
     } else {
       const k::SharedWeights& quarter = quarter_sets[set % kShared];
       const k::RowsRoute route{step_ids, device_table, status, static_cast<unsigned>(kExperts), top_k};
-      CHECK(k::rows_up(hidden, route_weights, rank, rows, quarter, workspace, route, stream, events.data() + 1));
-      CHECK(k::rows_down(rank, rows, quarter, workspace, route, stream, events.data() + 5));
+      CHECK(k::rows_up(hidden, route_weights, rank, rows, quarter, low, workspace, route, stream, events.data() + 1));
+      CHECK(k::rows_down(rank, rows, quarter, low, workspace, route, stream, events.data() + 5));
       CHECK(k::rows_unpack(k::rows_pack(workspace, rows, top_k), rows, partial, shared_output, stream));
     }
     CHECK(cudaEventRecord(events[9], stream));
@@ -204,9 +221,9 @@ int main(int argc, char** argv) {
   const double down_bytes = blocks_read * static_cast<double>(mx::view_bytes(2, rank) + mx::view_bytes(3, rank));
   const std::size_t down_phase = one_token ? 6 : 5;
   double total = 0;
-  std::printf("rank %u, %d iterations, rows %u, k %u, status=%u, MIRAGE_V41_ROUTED_PREFETCH=%s, %s path, "
-              "%.1f blocks per step\n",
-              rank, iterations, rows, top_k, observed,
+  std::printf("rank %u, %d iterations, rows %u, k %u, low %u (shared up rows %u), status=%u, "
+              "MIRAGE_V41_ROUTED_PREFETCH=%s, %s path, %.1f blocks per step\n",
+              rank, iterations, rows, top_k, low, one_token ? 576U : k::shared_up_count(low, rank), observed,
               std::getenv("MIRAGE_V41_ROUTED_PREFETCH") ? std::getenv("MIRAGE_V41_ROUTED_PREFETCH") : "(default 4,3)",
               one_token ? "one-token" : "multi-row", blocks_read);
   for (std::size_t phase = 0; phase < 9; ++phase) {
@@ -215,7 +232,7 @@ int main(int argc, char** argv) {
     std::printf("  %-18s %8.1f us", names[phase], us);
     if (phase == 2) std::printf("  (%.1f MB, %.0f GB/s)", up_bytes / 1e6, up_bytes / us / 1e3);
     if (phase == down_phase) std::printf("  (%.1f MB, %.0f GB/s)", down_bytes / 1e6, down_bytes / us / 1e3);
-    if (phase == 1) std::printf("  (%.1f MB shared)", 2.0 * 576 * 5120 / 1e6);
+    if (phase == 1) std::printf("  (%.1f MB shared)", 2.0 * (one_token ? 576 : k::shared_up_count(low, rank)) * 5120 / 1e6);
     if (phase == 7) std::printf("  (%.1f MB)", 1280.0 * 2304 / 1e6);
     std::printf("\n");
   }

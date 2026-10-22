@@ -26,7 +26,10 @@
 //     down_routed, optional CUDA graphs); w > 1 the multi-row path (rows_up /
 //     rows_down: the union of the rows' experts read once per rank, every
 //     row bit-identical to its one-token result). The verify span (M10)
-//     passes its w consecutive rows in inputs[0..2] rows 0..w-1.
+//     passes its w consecutive rows in inputs[0..2] rows 0..w-1. M13: the
+//     shared Expert's W1 / W3 rows are split per w so ranks 0 / 1 (25 % more
+//     routed up columns) take fewer of them (MIRAGE_V41_SHARED_SPLIT, the
+//     plugin's table; "0" = the even quarters); same bits for every split.
 //   * drafter domains (layers 40..42, 128 experts, top-3; the six shared
 //     operands are THIS RANK's row quarters [576, 5120] / [18, 160] /
 //     [1280, 2304] / [40, 72] / [576, 5120] / [18, 160], read at offset 0):

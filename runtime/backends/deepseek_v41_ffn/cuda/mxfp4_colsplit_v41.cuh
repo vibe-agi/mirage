@@ -24,6 +24,8 @@
 // per step, their experts' blocks read once).
 #pragma once
 
+#include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -118,8 +120,38 @@ cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_
 // [0, expert_count) or repeated within the row (the plan is then empty and no
 // weights are touched; outputs undefined); 2 = a nonfinite group sum.
 // The shared Expert is always fused: `quarter` holds THIS RANK's rows of it
-// (W1 / W3 rows [576 rank, +576), W2 rows [1280 rank, +1280) and their
-// scales), i.e. the operands already offset to the rank.
+// (W1 / W3 rows [shared_up_begin(low, rank), +shared_up_count(low, rank)),
+// W2 rows [1280 rank, +1280) and their scales), i.e. the operands already
+// offset to the rank.
+//
+// Shared up split (M13): the routed W1 / W3 columns are 640 / 640 / 512 / 512
+// per rank (packed), so ranks 0 / 1 read 25 % more routed up bytes. The
+// shared Expert is replicated (the target node holds the whole tensors), so
+// its W1 / W3 rows rebalance that without a repack: ranks 0 / 1 take `low`
+// rows each, ranks 2 / 3 take 1152 - low each, rank-major ([0, low),
+// [low, 2 low), [2 low, 1152 + low), [1152 + low, 2304)). low = 576 is the
+// even quarter (the drafter's quarter operands only allow that). Each shared
+// column's chain is its own W1 / W3 row's (FP8 GEMV twin, 32-column CTAs in
+// one 32-row scale group), so every split computes the same bits. Every rank
+// of a step must use the same `low`: each rank tags its staging part with it
+// and rows_down sets status bit 1 if any rank's tag differs (fail closed).
+inline constexpr unsigned shared_up_quarter = 576;
+constexpr MIRAGE_V41_COLSPLIT_HD bool shared_split_valid(unsigned low) noexcept {
+  return low % 32 == 0 && low <= shared_up_quarter;
+}
+constexpr MIRAGE_V41_COLSPLIT_HD unsigned shared_up_count(unsigned low, unsigned rank) noexcept {
+  return rank < 2 ? low : 1152 - low;
+}
+constexpr MIRAGE_V41_COLSPLIT_HD unsigned shared_up_begin(unsigned low, unsigned rank) noexcept {
+  return rank < 2 ? low * rank : 2 * low + (rank - 2) * (1152 - low);
+}
+// Staging lines of the shared slot per row: 1 while every rank's shared
+// columns fit one 640-column line with a spare column for the tag, else 2.
+constexpr MIRAGE_V41_COLSPLIT_HD unsigned shared_lines(unsigned low) noexcept {
+  return 1152 - low < 640 ? 1 : 2;
+}
+static_assert(shared_up_begin(576, 3) == 1728 && shared_up_begin(0, 3) == 1152 && shared_up_begin(256, 2) == 512 &&
+              shared_lines(576) == 1 && shared_lines(544) == 1 && shared_lines(512) == 2);
 inline constexpr unsigned max_rows = 8;
 struct RowsRoute {
   const std::int32_t* ids;    // device [rows][k] (top-k order)
@@ -132,11 +164,14 @@ struct RowsRoute {
 // rank-major batched regions; <= w * 91,392 for every supported (w, k) (the
 // Plugin's per-token constant), 0 for an unsupported (w, k).
 std::size_t rows_workspace_bytes(unsigned rows, unsigned k) noexcept;
-// The BF16 SwiGLU staging [4][rows][k + 1][640] (slot s < k = route s of the
-// row in (expert id, ordinal) order; slot k = the shared Expert's 576
-// columns), gathered in place: rank r's part at staging + r * words.
+// The BF16 SwiGLU staging [4][rows][k + L][640], L = shared_lines(low)
+// (line s < k = route s of the row in (expert id, ordinal) order; lines k..
+// k + L - 1 = the rank's shared_up_count(low, rank) shared columns, and in
+// row 0 the last column of line k + L - 1 the rank's tag `low`), gathered in
+// place: rank r's part at staging + r * words. The workspace bound holds for
+// every valid low.
 void* rows_staging(void* workspace, unsigned rows, unsigned k) noexcept;
-std::size_t rows_staging_words(unsigned rows, unsigned k) noexcept;
+std::size_t rows_staging_words(unsigned rows, unsigned k, unsigned low) noexcept;
 // The output pack [4][rows][1920] FP32 (per row: this rank's 1280 routed FP32
 // columns, then 640 words holding its 1280 BF16 shared columns), gathered in
 // place: rank r's part at pack + r * words.
@@ -149,13 +184,14 @@ const unsigned* rows_union_count(const void* workspace) noexcept;
 // route_weights [rows][k] FP32. `phases` (profiling, may be null): 4 events,
 // recorded after act_quant + prepare + images, after the shared GEMVs, after
 // the routed up GEMV and after the SwiGLU.
+// `low`: the shared up split (shared_split_valid), the same on every rank.
 cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank, unsigned rows,
-                    const SharedWeights& quarter, void* workspace, const RowsRoute& route, cudaStream_t stream,
-                    cudaEvent_t* phases = nullptr) noexcept;
+                    const SharedWeights& quarter, unsigned low, void* workspace, const RowsRoute& route,
+                    cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
 // Phase 2 (after it): this rank's part of the pack. `phases`: 4 events, after
 // rebuild + quant + images, after the down GEMV, after the fold, after the
 // shared down GEMV.
-cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter, void* workspace,
+cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter, unsigned low, void* workspace,
                       const RowsRoute& route, cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
 // After the output gather: pack -> partial FP32 [rows][5120], shared BF16 [rows][5120].
 cudaError_t rows_unpack(const float* pack, unsigned rows, float* partial, __nv_bfloat16* shared_output,

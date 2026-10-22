@@ -188,13 +188,74 @@ bool shared_operands(const ResidentNodeDescriptorV1& node, bool& quarters) noexc
   }
   return false;
 }
-// This rank's quarter of the shared Expert from the node's operand pointers.
-kernels::SharedWeights shared_quarter(const void* const* operands, bool quarters, std::uint32_t rank) noexcept {
-  const auto at = [&](std::size_t i, std::size_t row_bytes, std::size_t rows_per_rank) {
-    return static_cast<const void*>(static_cast<const std::uint8_t*>(operands[i]) +
-                                    (quarters ? 0 : rank * rows_per_rank * row_bytes));
+// This rank's rows of the shared Expert from the node's operand pointers:
+// W1 / W3 from row kernels::shared_up_begin(low, rank) (a multiple of 32, so
+// the scale rows start at begin / 32), W2 from row 1280 rank; quarter
+// operands (low must then be 576) are this rank's rows already.
+kernels::SharedWeights shared_quarter(const void* const* operands, bool quarters, std::uint32_t rank,
+                                      unsigned low) noexcept {
+  const std::size_t up = quarters ? 0 : kernels::shared_up_begin(low, rank), down = quarters ? 0 : 1280U * rank;
+  const auto at = [&](std::size_t i, std::size_t offset) {
+    return static_cast<const void*>(static_cast<const std::uint8_t*>(operands[i]) + offset);
   };
-  return {at(0, 5120, 576), at(1, 160, 18), at(2, 2304, 1280), at(3, 72, 40), at(4, 5120, 576), at(5, 160, 18)};
+  return {at(0, up * 5120),     at(1, up / 32 * 160), at(2, down * 2304),
+          at(3, down / 32 * 72), at(4, up * 5120),     at(5, up / 32 * 160)};
+}
+
+// M13 MIRAGE_V41_SHARED_SPLIT: the shared up split `low` of a multi-row step
+// of the target (mxfp4_colsplit_v41.cuh, shared_up_count): ranks 0 / 1 read
+// 25 % more routed up bytes than ranks 2 / 3 (the packed 640 / 512 columns),
+// so they take fewer of the replicated shared Expert's W1 / W3 rows. Unset:
+// the table below (rows 2..8, colsplit4 bench on GB10); "0": the even quarter
+// (576, the pre-M13 split) for every row count; else seven comma-separated
+// values for rows 2..8, each a multiple of 32 in [0, 576]. Anything else is
+// refused once (stderr) and runs the even quarter. Every rank must run the
+// same table: a rank whose staging tag differs fails the step closed (status
+// bit 1). Read once. Quarter operands (the drafter) always use 576.
+struct SharedSplit {
+  std::array<unsigned, kernels::max_rows + 1> low{};
+};
+constexpr SharedSplit kSharedSplitDefault{{576, 576, 256, 128, 0, 0, 0, 0, 0}};
+SharedSplit even_split() noexcept {
+  SharedSplit split{};
+  for (auto& value : split.low) value = kernels::shared_up_quarter;
+  return split;
+}
+SharedSplit parse_shared_split(const char* text) noexcept {
+  if (text == nullptr) return kSharedSplitDefault;
+  if (std::string_view(text) == "0") return even_split();
+  SharedSplit parsed = even_split();
+  const char* at = text;
+  bool ok = true;
+  for (unsigned rows = 2; rows <= kernels::max_rows && ok; ++rows) {
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(at, &end, 10);
+    ok = end != at && value <= kernels::shared_up_quarter &&
+         kernels::shared_split_valid(static_cast<unsigned>(value)) &&
+         (rows == kernels::max_rows ? *end == '\0' : *end == ',');
+    if (ok) {
+      parsed.low[rows] = static_cast<unsigned>(value);
+      at = end + 1;
+    }
+  }
+  if (!ok) {
+    std::fprintf(stderr,
+                 "V4.1 colsplit4: MIRAGE_V41_SHARED_SPLIT=%s refused (want 0 or seven multiples of 32 in [0, 576] "
+                 "for rows 2..8); the even quarter runs\n",
+                 text);
+    return even_split();
+  }
+  return parsed;
+}
+const SharedSplit& shared_split() noexcept {
+  static const SharedSplit split = [] {
+    const SharedSplit value = parse_shared_split(std::getenv("MIRAGE_V41_SHARED_SPLIT"));
+    const auto& l = value.low;
+    std::fprintf(stderr, "V4.1 colsplit4 shared up split (rows 2..8, ranks 0/1 rows): %u,%u,%u,%u,%u,%u,%u\n", l[2],
+                 l[3], l[4], l[5], l[6], l[7], l[8]);
+    return value;
+  }();
+  return split;
 }
 
 bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node, const RoutedDomainDescriptorV1* domain,
@@ -489,12 +550,13 @@ struct Window final {
         const double* m = timing.ms[w];
         double total = 0.0;
         for (std::size_t phase = 0; phase < RowsTiming::phases; ++phase) total += m[phase];
+        const unsigned low = quarters ? kernels::shared_up_quarter : shared_split().low[w];
         std::fprintf(stderr,
-                     "[v41-window-rows-trace] rank=%u rows=%u k=%u launches=%llu union=%.2f total=%.4f "
+                     "[v41-window-rows-trace] rank=%u rows=%u k=%u low=%u launches=%llu union=%.2f total=%.4f "
                      "quant_prep_images=%.4f shared_gemvs=%.4f up_gemv=%.4f swiglu=%.4f gather1=%.4f "
                      "rebuild_quant_images=%.4f down_gemv=%.4f fold=%.4f shared_down=%.4f gather2=%.4f "
                      "unpack=%.4f (ms per layer, cumulative mean)\n",
-                     instance->rank, w, top_k, static_cast<unsigned long long>(timing.samples[w]),
+                     instance->rank, w, top_k, low, static_cast<unsigned long long>(timing.samples[w]),
                      timing.blocks[w] / n, total / n, m[0] / n, m[1] / n, m[2] / n, m[3] / n, m[4] / n, m[5] / n,
                      m[6] / n, m[7] / n, m[8] / n, m[9] / n, m[10] / n);
       }
@@ -700,7 +762,9 @@ std::int32_t window_enqueue_kernel_graphs(Window& window, Instance& instance, co
 std::int32_t window_enqueue_rows(Window& window, Instance& instance, const ResidentLaunchV1& launch, unsigned rows,
                                  unsigned* status, cudaStream_t stream) noexcept {
   constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
-  const kernels::SharedWeights quarter = shared_quarter(launch.resident_operands, window.quarters, instance.rank);
+  const unsigned low =
+      window.quarters || rows > kernels::max_rows ? kernels::shared_up_quarter : shared_split().low[rows];
+  const kernels::SharedWeights quarter = shared_quarter(launch.resident_operands, window.quarters, instance.rank, low);
   const kernels::RowsRoute route{static_cast<const std::int32_t*>(launch.inputs[1]), window.table, status,
                                  window.experts, window.top_k};
   void* workspace = launch.workspace;
@@ -715,13 +779,13 @@ std::int32_t window_enqueue_rows(Window& window, Instance& instance, const Resid
   cudaEvent_t* const events = traced ? window.rows_events : nullptr;
   const auto mark = [&](std::size_t at) { return !traced || cudaEventRecord(events[at], stream) == cudaSuccess; };
   if (kernels::rows_up(static_cast<const __nv_bfloat16*>(launch.inputs[0]), static_cast<const float*>(launch.inputs[2]),
-                       instance.rank, rows, quarter, workspace, route, stream, traced ? events + 1 : nullptr) !=
+                       instance.rank, rows, quarter, low, workspace, route, stream, traced ? events + 1 : nullptr) !=
       cudaSuccess)
     return failure;
   std::array<void*, 1> buffers{kernels::rows_staging(workspace, rows, k)};
-  std::array<std::size_t, 1> words{kernels::rows_staging_words(rows, k)};
+  std::array<std::size_t, 1> words{kernels::rows_staging_words(rows, k, low)};
   if (!gather(instance, buffers.data(), words.data(), 1, launch.stream) || !mark(5)) return failure;
-  if (kernels::rows_down(instance.rank, rows, quarter, workspace, route, stream, traced ? events + 6 : nullptr) !=
+  if (kernels::rows_down(instance.rank, rows, quarter, low, workspace, route, stream, traced ? events + 6 : nullptr) !=
       cudaSuccess)
     return failure;
   buffers[0] = kernels::rows_pack(workspace, rows, k);
