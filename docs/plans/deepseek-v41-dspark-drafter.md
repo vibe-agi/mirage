@@ -295,16 +295,78 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   (three rings + slot map, no outputs), `dspark_attention.tp4_local.v1` (the target's 17 window-attention
   operands; valid slots + 5 non-causal rows; R4 wo_b), `router_sqrtsoftplus_top3.v1` (128/top-3, ×1.5),
   `dspark_markov_step.tp4_local.v1`, `dspark_confidence.v1`. *Reused target kernels must additionally admit*
-  (`REUSED_KERNEL_NEEDS`): 5 rows taken from the buffer shapes with `launch.tokens` (= E) not validated as
-  the row count (today `supported_capacity` gates on 1/2/16), node ids `layer.40..42.*` (`ffn_layer` rejects ≥ 40),
-  top-3 route buffers, the six shared-expert operands as this rank's row quarters read at offset 0, the TP4
-  head batched over 5 rows. Workspace bytes are explicit per kernel (plugin formulas at the drafter's rows;
-  provisional until M3b pins them). *Open:* (1) the loader's `set(plan operands) == set(resident views)`
-  check needs a shared-operand carve-out (or the stub list must grow by the two views, changing M2's
-  `plan_sha256`); adopting the M2 pack re-points the index's `plan_sha256` AND `identity.graph_sha256`;
-  (2) `truncate(L)` of the slot map and fork/checkpoint copies are ModelRuntime state operations the Plan
-  cannot express (M9); (3) the native serve's Plan reader must accept schema 2 named outputs and a node
-  without outputs (`window.append`).
+  (`REUSED_KERNEL_NEEDS`): capacity 5 (= buffer rows = `launch.tokens`; `supported_capacity` admitted 1/2/16),
+  node ids `layer.40..42.*` (`ffn_layer` admitted < 40), top-3 route buffers, the six shared-expert operands
+  as this rank's row quarters read at offset 0, the TP4 head batched over 5 rows. Workspace bytes are
+  explicit per kernel (plugin formulas at the drafter's rows; provisional until M3b pins them).
+  *Open items (1)–(3) of the original note are closed by M3c below.*
+- **M3c (the drafter ModelRuntime in the serve; branch `dspark/m3c-runtime`).** *Decided:*
+  - **Shared operands.** A Model Package root may declare `shared_operands: [view ids]`: Plan operands another
+    Package of the same process serves. `verify_model_package` (Python) and `project_model_plan` /
+    `activate_model_package` (native) exclude them from the Resident closure and require one
+    `SharedOperandBinding` per declared view (same dtype/shape/strides/bytes, never also a Resident view,
+    every binding used). `ModelRuntime::export_operand(view_id)` hands a view on with the owner of its bytes;
+    `ResidentOperandSpec.shared` / `ActivatedModel.shared_operands` carry it; the drafter binds
+    `resident.{embed,head}.weight.rank{r}` from the TARGET runtime of the same rank
+    (`dspark::shared_operands_from_target`). The Plan is untouched (its digest ignores the root).
+  - **Package.** `build_package.py --phase tp4-dspark-adopt` writes `<stage>/dspark/model/` beside M2's
+    `model/dspark/`: `plan.json` (M3a compiled against the source; operands must be the stub's pack order +
+    exactly `shared_target_views`), M2's Resident index with `plan_sha256`/`identity` re-pointed (views and
+    `build_contract_sha256` unchanged), hard links to the resident and expert packs, `model.index.json`
+    with `shared_operands`; `--phase tp4-dspark-bind --ceiling <bytes>` writes `binding.json` (every file
+    hashed) and `activation.json` (1 session, the Plan's positions, pool `dspark-routed` = 384 slots
+    prewarmed, demand 15, io-uring depth 384, retained-FD). Module `deepseek_v41_dspark_activation.py`.
+  - **Row contract.** `launch.tokens` = B = 5 for every node; E in `input.window_rows` (above). The plugin
+    admits capacity 5 for the reused glue (`supported_capacity`, small workspace formulas, `ffn_layer` < 43,
+    `output_count == 0` with null `outputs`), and the TP4 head at 5 rows runs one `cublasGemmEx(T, N, 32320,
+    5, 5120)` into a `[4, 5, 32320]` FP32 staging, the in-place all-gather and four 2D copies into the logits
+    (workspace 32 MiB + 5·5120·4 + 4·5·32320·4; the one-row path is byte-for-byte unchanged).
+  - **Runtime API** (`serve/dspark_drafter.hpp`): `activate_drafter({activation.json, rank, shared, bank_states,
+    bank_budget}, registry, platform, experts, resident)` = `activate_model_package` with a conversation bank
+    of one drafter state per resident target slot (394,240 B each); `DsparkDrafter(runtime, DeviceCopy)` opens
+    the one session, derives the geometry from the Plan's ports (by buffer id: `ModelSession::input_id/
+    output_id`), and offers `bind(slot)`, `draft_step({P, t, E rows of main_hidden (device or host, strided)})
+    → drafts[5] + confidence[5]` (sets the session position to P, runs tokens = 5; the position is the anchor,
+    not a history), `recover()` after a failure (the slot's state is zeroed = all-invalid), and the state
+    operations the Plan cannot express: `truncate(slot, L)` (slot-map entries of positions ≥ L → 0, pure host
+    arithmetic in `dspark_window.hpp`), `clear`, `fork(from, to)` (rings + map, device-to-device),
+    `checkpoint(slot)` / `restore(slot, bytes)`, `slot_map(slot)`. `DeviceCopy` is the serve's CUDA driver
+    (`cuMemcpy*`, DtoD fenced by `cuCtxSynchronize`) or memcpy in the CPU tests.
+  - **Serve switch.** `MIRAGE_V41_DSPARK=1` (unset/0: the serve is unchanged) + `MIRAGE_V41_DSPARK_ACTIVATION=
+    <stage>/dspark/activation.json` + `MIRAGE_V41_DSPARK_BANK_BYTES`; world 4 only; activated after the target
+    (and its Windows) and before the Rule H read, with the drafter image placed in device memory like the
+    target's (`package_facts(activation).resident_bytes` budget). `Rank::drafter` is destroyed before the
+    target runtime; `Rank::shutdown` resets it first.
+  - **Tests.** `mirage_deepseek_v41_dspark_drafter_test` (CPU): the committed tiny Plan
+    (`tests/fixtures/deepseek_v41_dspark/tiny_rank3_plan.json`, pinned to the compiler by
+    `test_deepseek_v41_dspark_activation.py`) projected with the two views bound from a mock target runtime,
+    run through the generic ModelRuntime with a mock kernel provider (integer lanes: drafts[i] = t + valid + i
+    + 1, confidence[i] = valid + i/4 where valid = the window slots valid at P) and a mock Expert store (5 rows
+    × top-3): steps, ring wrap, truncate/clear/fork/checkpoint/restore, failure → poisoned → recover, the
+    unbanked case, the env switch. `mirage_model_package_plan_test` / `mirage_model_runtime_candidate_test`
+    cover the shared-operand projection and binding; `test_model_package.py` the Python verifier.
+  *What the OwnerStore / M9 must provide:* the drafter's `ExpertStoreFactory`. Today's `OwnerStore`
+  hard-codes the target (384 experts, top-6, `layer_id < 40` tables, 15,360 Windows) and its constructor
+  rejects the drafter's domains; the serve therefore passes a factory that refuses (before any allocation).
+  M9 needs an owner store over the drafter pool with: `prepare_windows()` for the three domains
+  `layer.{40,41,42}.routed` (128 blocks each, top-3; `window_of_layer_`/`selected_domains_` sized ≥ 43 or
+  keyed by domain), `try_dispatch_resident` at `launch.tokens == 5` (today `!= 1` falls back to the host
+  path) through the multi-row colsplit4 Window (M3b-moe), the host path's route arrays at 5 × 3, the
+  colsplit4 launch with the six shared-expert operands as this rank's quarters at offset 0 (M3b-moe's
+  `validate_node` admits capacity 5 / 128 / top-3), no lookahead, no route log. Step sequencing: draft steps
+  run on the serve thread, strictly serialized with the target's steps (both runtimes share the NCCL
+  communicator; the drafter's collectives are 16 per step), never from the speculator thread; the serve binds
+  `drafter.bind(slot)` with the target's `bind_state(slot)`, calls `truncate` on session truncate/rollback,
+  `fork`/`checkpoint`/`restore` with the target's, and `draft_step` after each commit with the committed
+  `MainHiddenView` rows.
+  *Open:* (a) M3b's new kernels must register in a plugin instance of their own or handle mixed capacities:
+  the FFN plugin's `create()` requires one `inputs[0].shape[0]` across its nodes (the reused glue is 5
+  throughout; `embedding` is 1 and `window.main_proj` 128); (b) a second `create()` of the FFN plugin for the
+  drafter's glue (cubin reloads, `mirage_v41_sparse_attention_prepare()` twice) is untested on the GPU; (c)
+  the drafter's bank budget and `cuda_uma_ceiling_bytes` are M5's terms (`--ceiling`,
+  `MIRAGE_V41_DSPARK_BANK_BYTES`); (d) the colsplit4 `validate_node` rejects 128 / top-3 / capacity 5 until
+  M3b-moe lands, so GPU activation of the drafter is gated on it; (e) graph replay (`prepare_device_graph`)
+  is one-token only and does not apply to the 5-row drafter step.
 - **M6/M9:** main_hidden export from verify, decode and prefill rows (last 128); the `session_draft`
   flag and the `dspark` feature bit; drafter state in session checkpoints.
   *M6 done (branch `dspark/m6-main-hidden`):* kernel `deepseek_v41.main_hidden.tp4_local.v1`
