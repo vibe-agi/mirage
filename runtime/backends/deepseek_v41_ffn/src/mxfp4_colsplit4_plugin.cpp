@@ -25,11 +25,26 @@ namespace kernels = mxfp4_colsplit4;
 constexpr char kPluginId[] = "mirage.deepseek_v41.mxfp4.colsplit4.v1";
 constexpr char kTargetSm[] = "sm_121";
 constexpr std::size_t kTopK = 6, kHidden = 5120, kExperts = 384, kLayers = 40, kMaxTokens = 16;
+// The DSpark drafter's routed domains (deepseek_v41_dspark_plan.py: layer ids
+// 40..42, 128 experts, top-3, five block rows), served by the multi-row Window
+// from the same kernel id and slot format.
+constexpr std::size_t kDrafterTopK = 3, kDrafterExperts = 128, kDrafterFirstLayer = 40, kDrafterLayers = 43;
 constexpr std::size_t kTokenWorkspace = mxfp4_colsplit4_workspace_bytes_per_token;
 static_assert(kTokenWorkspace >= kernels::token_workspace_bytes + 256 && kTokenWorkspace % 256 == 0);
 
-constexpr bool supported_capacity(std::size_t capacity) noexcept {
-  return capacity == 1 || capacity == 2 || capacity == 16;
+// Node capacities (buffer rows): the target's 1 / 2 / 16, the drafter's 5, the
+// verify span's w; the host-routed launch runs any tokens <= capacity, the
+// Window up to kernels::max_rows rows.
+constexpr bool supported_capacity(std::size_t capacity) noexcept { return capacity >= 1 && capacity <= kMaxTokens; }
+// The domain pairs this Plugin serves: (layer < 40, 384 experts, top-6) and
+// (layer 40..42, 128 experts, top-3).
+constexpr bool target_domain(const RoutedDomainDescriptorV1& domain) noexcept {
+  return domain.layer_id < kLayers && domain.expert_id_start == 0 && domain.expert_count == kExperts &&
+         domain.top_k == kTopK;
+}
+constexpr bool drafter_domain(const RoutedDomainDescriptorV1& domain) noexcept {
+  return domain.layer_id >= kDrafterFirstLayer && domain.layer_id < kDrafterLayers && domain.expert_id_start == 0 &&
+         domain.expert_count == kDrafterExperts && domain.top_k == kDrafterTopK;
 }
 bool reject(const char** reason, const char* message) noexcept {
   if (reason != nullptr) *reason = message;
@@ -131,6 +146,35 @@ bool operand(const T& t, ScalarType dtype, std::int64_t rows, std::int64_t colum
          t.bytes == static_cast<std::size_t>(rows * columns);
 }
 
+// The six shared-Expert operands: the whole tensors (the target node; this
+// rank's rows are read at offset 576 r / 1280 r) or this rank's row quarters
+// (the drafter package stores the quarters; read at row offset 0). All six
+// must be of one kind.
+constexpr std::array<std::int64_t, 6> kSharedFullRows{2304, 72, 5120, 160, 2304, 72};
+constexpr std::array<std::int64_t, 6> kSharedQuarterRows{576, 18, 1280, 40, 576, 18};
+constexpr std::array<std::int64_t, 6> kSharedColumns{5120, 160, 2304, 72, 5120, 160};
+bool shared_operands(const ResidentNodeDescriptorV1& node, bool& quarters) noexcept {
+  for (const bool quarter : {false, true}) {
+    bool all = true;
+    for (std::size_t i = 0; i < 6 && all; ++i)
+      all = operand(node.resident_operands[i], i % 2 == 0 ? ScalarType::fp8_e4m3 : ScalarType::uint8,
+                    quarter ? kSharedQuarterRows[i] : kSharedFullRows[i], kSharedColumns[i]);
+    if (all) {
+      quarters = quarter;
+      return true;
+    }
+  }
+  return false;
+}
+// This rank's quarter of the shared Expert from the node's operand pointers.
+kernels::SharedWeights shared_quarter(const void* const* operands, bool quarters, std::uint32_t rank) noexcept {
+  const auto at = [&](std::size_t i, std::size_t row_bytes, std::size_t rows_per_rank) {
+    return static_cast<const void*>(static_cast<const std::uint8_t*>(operands[i]) +
+                                    (quarters ? 0 : rank * rows_per_rank * row_bytes));
+  };
+  return {at(0, 5120, 576), at(1, 160, 18), at(2, 2304, 1280), at(3, 72, 40), at(4, 5120, 576), at(5, 160, 18)};
+}
+
 bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node, const RoutedDomainDescriptorV1* domain,
                    const char** reason) noexcept {
   if (reason != nullptr) *reason = nullptr;
@@ -141,24 +185,22 @@ bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node, const Rou
       std::string_view(node->target_sm) != kTargetSm || node->input_count != 3 || node->inputs == nullptr ||
       node->output_count != 2 || node->outputs == nullptr || node->mutable_state_count != 0 ||
       node->resident_operand_count != 6 || node->resident_operands == nullptr || node->workspace_alignment != 256 ||
-      domain->layer_id >= kLayers || domain->expert_id_start != 0 || domain->expert_count != kExperts ||
-      domain->top_k != kTopK || node->inputs[0].rank != 2 || node->inputs[0].shape[0] <= 0)
+      !(target_domain(*domain) || drafter_domain(*domain)) || node->inputs[0].rank != 2 ||
+      node->inputs[0].shape[0] <= 0)
     return reject(reason, "MXFP4 colsplit4 node/domain differs");
   const auto capacity = static_cast<std::size_t>(node->inputs[0].shape[0]);
   if (!supported_capacity(capacity) || capacity > instance->capacity ||
       node->workspace_bytes != capacity * kTokenWorkspace)
     return reject(reason, "MXFP4 colsplit4 capacity or workspace differs");
+  const std::size_t top_k = domain->top_k;
   if (!matrix(node->inputs[0], ScalarType::bf16, capacity, kHidden, 2) ||
-      !matrix(node->inputs[1], ScalarType::int32, capacity, kTopK, 4) ||
-      !matrix(node->inputs[2], ScalarType::fp32, capacity, kTopK, 4) ||
+      !matrix(node->inputs[1], ScalarType::int32, capacity, top_k, 4) ||
+      !matrix(node->inputs[2], ScalarType::fp32, capacity, top_k, 4) ||
       !matrix(node->outputs[0], ScalarType::fp32, capacity, kHidden, 4) ||
       !matrix(node->outputs[1], ScalarType::bf16, capacity, kHidden, 2))
     return reject(reason, "MXFP4 colsplit4 node ports differ");
-  constexpr std::array<std::int64_t, 6> rows{2304, 72, 5120, 160, 2304, 72}, columns{5120, 160, 2304, 72, 5120, 160};
-  for (std::size_t i = 0; i < 6; ++i)
-    if (!operand(node->resident_operands[i], i % 2 == 0 ? ScalarType::fp8_e4m3 : ScalarType::uint8, rows[i],
-                 columns[i]))
-      return reject(reason, "MXFP4 colsplit4 shared operand differs");
+  bool quarters = false;
+  if (!shared_operands(*node, quarters)) return reject(reason, "MXFP4 colsplit4 shared operand differs");
   return true;
 }
 
@@ -207,9 +249,14 @@ KernelStatusV1 launch_mxfp4_colsplit4(void* opaque, const RoutedColsplitLaunch& 
   auto* instance = static_cast<Instance*>(opaque);
   const auto* domain = request.domain;
   const auto* shared = request.shared;
+  // The host-routed entries serve the target's domains only (top-6 over 384,
+  // whole shared tensors); the drafter's go through the multi-row Window.
   if (instance == nullptr || request.descriptor == nullptr || domain == nullptr || request.routes == nullptr ||
       request.ordinals == nullptr || request.hidden == nullptr || request.route_weights == nullptr ||
       request.partial == nullptr || request.workspace == nullptr || request.stream == nullptr ||
+      !target_domain(*domain) || request.descriptor->resident_operands == nullptr ||
+      request.descriptor->resident_operand_count != 6 ||
+      !operand(request.descriptor->resident_operands[0], ScalarType::fp8_e4m3, kSharedFullRows[0], kSharedColumns[0]) ||
       request.tokens == 0 || request.tokens > kMaxTokens || request.tokens > instance->capacity ||
       request.route_count != request.tokens * kTopK || request.workspace_bytes != request.descriptor->workspace_bytes ||
       request.workspace_bytes < request.tokens * kTokenWorkspace ||
@@ -352,7 +399,9 @@ WindowGraphs window_graphs() noexcept {
 struct Window final {
   Instance* instance{};
   std::uint32_t layer{};
-  const void** table{};  // device [384]
+  std::uint32_t experts{}, top_k{};  // the domain: (384, 6) below layer 40, (128, 3) at 40..42
+  bool quarters{};                   // the node's shared operands are this rank's row quarters
+  const void** table{};              // device [experts]
   cudaEvent_t events[12]{};  // WindowTiming boundaries: 0..5 the runs, 6..11 inside up/down (first use)
   bool pending{};            // events of the previous launch not yet read
   // The captured launch: valid for exactly these argument pointers and stream
@@ -431,12 +480,13 @@ void* window_create(void* opaque, const ResidentRoutedWindowV1* request, const c
     return nullptr;
   }
   if (!validate_node(opaque, request->node, request->domain, reason)) return nullptr;
-  if (request->binding_count != kExperts || request->allocation_limit_bytes < kWindowBound) {
+  const std::size_t experts = request->domain->expert_count;
+  if (request->binding_count != experts || request->allocation_limit_bytes < kWindowBound) {
     static_cast<void>(reject(reason, "MXFP4 colsplit4 Window needs the whole domain within its bound"));
     return nullptr;
   }
   std::array<const void*, kExperts> table{};
-  for (std::size_t expert = 0; expert < kExperts; ++expert) {
+  for (std::size_t expert = 0; expert < experts; ++expert) {
     const auto& binding = request->bindings[expert];
     if (binding.layer_id != request->domain->layer_id || binding.expert_id != expert ||
         binding.expected_generation == 0 || binding.device_block == nullptr || binding.block_bytes != mx::slot_bytes ||
@@ -454,8 +504,12 @@ void* window_create(void* opaque, const ResidentRoutedWindowV1* request, const c
   }
   window->instance = instance;
   window->layer = request->domain->layer_id;
-  if (cudaMalloc(&window->table, kWindowTableBytes) != cudaSuccess ||
-      cudaMemcpy(window->table, table.data(), kWindowTableBytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+  window->experts = static_cast<std::uint32_t>(experts);
+  window->top_k = request->domain->top_k;
+  static_cast<void>(shared_operands(*request->node, window->quarters));
+  const std::size_t table_bytes = experts * sizeof(void*);
+  if (cudaMalloc(&window->table, table_bytes) != cudaSuccess ||
+      cudaMemcpy(window->table, table.data(), table_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
     delete window;
     static_cast<void>(reject(reason, "MXFP4 colsplit4 Window table upload failed"));
     return nullptr;
@@ -554,8 +608,44 @@ std::int32_t window_enqueue_kernel_graphs(Window& window, Instance& instance, co
   return static_cast<std::int32_t>(KernelStatusV1::success);
 }
 
-// One decode token (tokens == 1) through the Window: the captured graph when
-// the arguments match (window_graphs_enabled), else the direct enqueue.
+// ---- Multi-row Window (mxfp4_colsplit_v41.cuh, up_rows / down_rows) ---------------
+// w rows of one step through the layer's Window: up (route + union resolved
+// on the device), activation gather, down, output gather, unpack; the shared
+// Expert fused from the node's operands (whole tensors or this rank's
+// quarters). Direct launches (no graphs, no trace); status bits as the
+// one-token path. Rows 0..w-1 of inputs[0..2] and outputs[0..1].
+std::int32_t window_enqueue_rows(Window& window, Instance& instance, const ResidentLaunchV1& launch, unsigned rows,
+                                 unsigned* status, cudaStream_t stream) noexcept {
+  constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
+  const kernels::SharedWeights quarter = shared_quarter(launch.resident_operands, window.quarters, instance.rank);
+  const kernels::RowsRoute route{static_cast<const std::int32_t*>(launch.inputs[1]), window.table, status,
+                                 window.experts, window.top_k};
+  void* workspace = launch.workspace;
+  const unsigned k = window.top_k;
+  if (kernels::rows_up(static_cast<const __nv_bfloat16*>(launch.inputs[0]), static_cast<const float*>(launch.inputs[2]),
+                       instance.rank, rows, quarter, workspace, route, stream) != cudaSuccess)
+    return failure;
+  std::array<void*, 1> buffers{kernels::rows_staging(workspace, rows, k)};
+  std::array<std::size_t, 1> words{kernels::rows_staging_words(rows, k)};
+  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  if (kernels::rows_down(instance.rank, rows, quarter, workspace, route, stream) != cudaSuccess) return failure;
+  buffers[0] = kernels::rows_pack(workspace, rows, k);
+  words[0] = kernels::rows_output_words(rows);
+  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  if (kernels::rows_unpack(kernels::rows_pack(workspace, rows, k), rows, static_cast<float*>(launch.outputs[0]),
+                           static_cast<__nv_bfloat16*>(launch.outputs[1]), stream) != cudaSuccess)
+    return failure;
+  return static_cast<std::int32_t>(KernelStatusV1::success);
+}
+
+// A step through the Window. Rows: below layer 40 (the target) launch.tokens
+// = the rows (1 <= tokens <= capacity <= kernels::max_rows for tokens > 1);
+// at layers 40..42 (the drafter) the rows are the node's capacity (its five
+// block rows) and launch.tokens carries E, the drafter's valid window rows
+// (1..128), which is not a row count here (deepseek_v41_dspark_plan.py,
+// REUSED_KERNEL_NEEDS). One target token runs the production path (the
+// captured graph when the arguments match, else the direct enqueue); every
+// other shape runs the multi-row path.
 std::int32_t window_launch(void* opaque, const ResidentRoutedLaunchV1* request) noexcept {
   constexpr auto invalid = static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
   constexpr auto failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
@@ -566,21 +656,32 @@ std::int32_t window_launch(void* opaque, const ResidentRoutedLaunchV1* request) 
   const auto& launch = *request->arguments;
   if (launch.descriptor == nullptr || launch.inputs == nullptr || launch.outputs == nullptr ||
       launch.resident_operands == nullptr || launch.workspace == nullptr || launch.stream == nullptr ||
-      launch.tokens != 1 || launch.device_position != nullptr ||
-      launch.descriptor->workspace_bytes < kTokenWorkspace ||
+      launch.tokens == 0 || launch.device_position != nullptr || launch.descriptor->inputs == nullptr ||
+      launch.descriptor->input_count != 3 || launch.descriptor->inputs[0].shape[0] <= 0 ||
       reinterpret_cast<std::uintptr_t>(launch.workspace) % 256 != 0 ||
       reinterpret_cast<std::uintptr_t>(request->device_status) % alignof(std::uint32_t) != 0)
     return invalid;
   Instance& instance = *window->instance;
-  const RoutedDomainDescriptorV1 domain{window->layer, 0, kExperts, kTopK};
+  const RoutedDomainDescriptorV1 domain{window->layer, 0, window->experts, window->top_k};
   if (!validate_node(&instance, launch.descriptor, &domain, nullptr)) return invalid;
   for (std::size_t i = 0; i < 6; ++i)
     if (launch.resident_operands[i] == nullptr) return invalid;
   if (launch.inputs[0] == nullptr || launch.inputs[1] == nullptr || launch.inputs[2] == nullptr ||
       launch.outputs[0] == nullptr || launch.outputs[1] == nullptr)
     return invalid;
+  const auto capacity = static_cast<std::size_t>(launch.descriptor->inputs[0].shape[0]);
+  const bool drafter = window->layer >= kDrafterFirstLayer;
+  const std::size_t rows = drafter ? capacity : launch.tokens;
+  if ((drafter ? launch.tokens > 128 : launch.tokens > capacity) || rows > kernels::max_rows) return invalid;
   const auto stream = static_cast<cudaStream_t>(launch.stream);
   auto* status = static_cast<unsigned*>(request->device_status);
+  if (drafter || rows != 1) {
+    if (launch.descriptor->workspace_bytes < kernels::rows_workspace_bytes(static_cast<unsigned>(rows), window->top_k) ||
+        kernels::rows_workspace_bytes(static_cast<unsigned>(rows), window->top_k) == 0)
+      return invalid;
+    return window_enqueue_rows(*window, instance, launch, static_cast<unsigned>(rows), status, stream);
+  }
+  if (launch.descriptor->workspace_bytes < kTokenWorkspace) return invalid;
   const bool traced = instance.timing.enabled();
   const auto mode = traced ? WindowGraphs::off : window_graphs();
   if (mode != WindowGraphs::off) {

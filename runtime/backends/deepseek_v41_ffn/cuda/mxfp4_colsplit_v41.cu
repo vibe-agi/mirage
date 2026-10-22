@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(const void* a, const void* b, void* c,
                                                        const void* scales_a, const void* scales_b,
@@ -647,6 +648,676 @@ cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_
   if (!phase(1)) return cudaErrorUnknown;
   if (shared == nullptr) return status;
   return shared_down(rank, *shared, base, token_workspace, stream);
+}
+
+// ---- Multi-row device-routed decode (contract: mxfp4_colsplit_v41.cuh) ------------
+namespace {
+
+constexpr unsigned kMaxK = 6, kMaxEntries = max_rows * kMaxK;
+// The twin's staged activation image of one row (stage_activation's layout:
+// E4M3 words in fragment order, then the FP32 scales), here in global memory.
+constexpr std::size_t kImage5120 = act_smem_bytes<5120>, kImage2304 = act_smem_bytes<2304>;
+static_assert(kImage5120 == 5824 && kImage2304 == 2656 && act_quad_stride<5120> % 16 == 0 &&
+              act_quad_stride<2304> % 16 == 0);
+
+// The device plan: written by rows_prepare, read by every later kernel.
+struct RowEntry {
+  const std::uint8_t* block;    // this rank's block of the expert
+  unsigned mask;                // bit i: row i routes to it
+  std::uint8_t slot[max_rows];  // its slot in row i's (expert id, ordinal) order
+};
+struct RowInfo {
+  std::uint8_t group_end[4];    // routes with expert id below (g + 1) * expert_count / 4
+  std::uint8_t ordinal[kMaxK];  // top-k index (route weight) of slot s
+  std::uint8_t pad[6];
+};
+struct RowPlan {
+  unsigned count;  // experts in the union (ascending id); 0 = invalid step
+  unsigned pad[3];
+  RowInfo row[max_rows];
+  RowEntry entry[kMaxEntries];
+};
+static_assert(sizeof(RowEntry) == 24 && sizeof(RowInfo) == 16 && sizeof(RowPlan) == 16 + 8 * 16 + 48 * 24);
+
+// Byte offsets of a w-row step's regions (all 256-aligned; later phases reuse
+// dead regions):
+//   phase 1: x E4M3 [w][5120] + scales [w][160]; their images [w][5824];
+//            gate / up BF16 [w][k][640]; shared gate / up BF16 [w][576];
+//            staging BF16 [4][n][640], n = w (k + 1)
+//   phase 2: the rebuilt BF16 rows [n][2304] over phase 1's regions; h E4M3
+//            [n][2304] + scales [n][72] over the staging; the h images
+//            [n][2656] (the w shared rows first, then [w][k] routed) after
+//            them; the down outputs BF16 [w][k][1280] over the rebuilt rows;
+//            the pack FP32 [4][w][1920] over the routed h images.
+struct RowsLayout {
+  std::size_t plan, x, xs, x_images, gate, up, shared_gate, shared_up, staging, rows, h, hs, h_images, down_out,
+      pack, end;
+  unsigned n;
+};
+constexpr std::size_t align256(std::size_t value) noexcept { return (value + 255) / 256 * 256; }
+constexpr bool rows_supported(unsigned rows, unsigned k) noexcept {
+  return rows >= 1 && rows <= max_rows && (k == 3 || k == 6);
+}
+constexpr RowsLayout rows_layout(unsigned rows, unsigned k) noexcept {
+  RowsLayout l{};
+  const std::size_t w = rows, n = w * (k + 1);
+  l.n = static_cast<unsigned>(n);
+  l.plan = 0;
+  std::size_t at = align256(sizeof(RowPlan));
+  const std::size_t phase1 = at;
+  l.x = at;
+  at += w * 5120;
+  l.xs = at;
+  at = align256(at + w * 160);
+  l.x_images = at;
+  at = align256(at + w * kImage5120);
+  l.gate = at;
+  at += w * k * kStride * 2;
+  l.up = at;
+  at += w * k * kStride * 2;
+  l.shared_gate = at;
+  at += w * kSharedUp * 2;
+  l.shared_up = at;
+  at = align256(at + w * kSharedUp * 2);
+  l.rows = phase1;
+  l.down_out = phase1;
+  const std::size_t rows_end = align256(phase1 + n * 2304 * 2);
+  if (rows_end > at) at = rows_end;
+  l.staging = at;
+  at = align256(at + 4 * n * kStride * 2);
+  l.h = l.staging;
+  l.hs = l.h + n * 2304;
+  l.h_images = align256(l.hs + n * 72);
+  const std::size_t images_end = align256(l.h_images + n * kImage2304);
+  l.pack = align256(l.h_images + w * kImage2304);
+  const std::size_t pack_end = align256(l.pack + 4 * w * 1920 * 4);
+  l.end = pack_end > images_end ? pack_end : images_end;
+  if (at > l.end) l.end = at;
+  return l;
+}
+// Every supported (w, k) fits the Plugin's w * 91,392 B and the overlays hold.
+constexpr bool rows_layout_sound() noexcept {
+  for (unsigned k : {3U, 6U})
+    for (unsigned w = 1; w <= max_rows; ++w) {
+      const RowsLayout l = rows_layout(w, k);
+      const std::size_t n = w * (k + 1);
+      if (l.end > w * (token_workspace_bytes + 256)) return false;
+      if (l.down_out + w * k * 1280 * 2 > l.staging) return false;        // down outputs under the staging
+      if (l.pack < align256(l.hs + n * 72)) return false;                 // the pack after h / hs
+      if (l.pack < l.h_images + w * kImage2304) return false;             // and after the shared h images
+      if (l.staging < align256(l.rows + n * 2304 * 2)) return false;      // h / hs after the rebuilt rows
+      if (l.shared_up + w * kSharedUp * 2 > l.staging) return false;      // phase 1 before the staging
+    }
+  return true;
+}
+static_assert(rows_layout_sound());
+
+// One CTA (64 threads): every row's route in (expert id, ordinal) order, its
+// group ends and ordinals; then the union of the rows' ids (ascending) with
+// each expert's row mask and per-row slot. Any id outside [0, expert_count)
+// or repeated within a row empties the plan and sets status bit 1.
+__global__ void rows_prepare(const std::int32_t* ids, const void* const* table, unsigned* status, unsigned rows,
+                             unsigned k, unsigned expert_count, RowPlan* plan) {
+  __shared__ int sorted[kMaxEntries];
+  __shared__ unsigned char first[kMaxEntries];
+  __shared__ unsigned masks[kMaxEntries];
+  __shared__ unsigned bad;
+  const unsigned tid = threadIdx.x;
+  if (tid == 0) bad = 0;
+  if (tid < kMaxEntries) masks[tid] = 0;
+  __syncthreads();
+  const unsigned pairs = rows * k;
+  if (tid < rows) {
+    int id[kMaxK];
+    unsigned rank_of[kMaxK];
+    bool ok = true;
+#pragma unroll
+    for (unsigned j = 0; j < kMaxK; ++j) id[j] = j < k ? ids[tid * k + j] : 0x7fffffff;  // sentinels rank last
+#pragma unroll
+    for (unsigned i = 0; i < kMaxK; ++i) {
+      unsigned r = 0;
+#pragma unroll
+      for (unsigned j = 0; j < kMaxK; ++j) {
+        r += id[j] < id[i] ? 1U : 0U;
+        ok = ok && (i == j || i >= k || j >= k || id[j] != id[i]);
+      }
+      ok = ok && (i >= k || (id[i] >= 0 && id[i] < static_cast<int>(expert_count)));
+      rank_of[i] = r;
+    }
+    if (!ok) atomicOr(&bad, 1U);
+    const int group = static_cast<int>(expert_count / 4);
+#pragma unroll
+    for (unsigned s = 0; s < kMaxK; ++s) {
+      int value = 0;
+      unsigned ordinal = 0;
+#pragma unroll
+      for (unsigned i = 0; i < kMaxK; ++i) {
+        value = rank_of[i] == s ? id[i] : value;
+        ordinal = rank_of[i] == s ? i : ordinal;
+      }
+      if (s < k) {
+        sorted[tid * k + s] = value;
+        plan->row[tid].ordinal[s] = static_cast<std::uint8_t>(ordinal);
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      unsigned end = 0;
+#pragma unroll
+      for (unsigned i = 0; i < kMaxK; ++i) end += (i < k && id[i] < (g + 1) * group) ? 1U : 0U;
+      plan->row[tid].group_end[g] = static_cast<std::uint8_t>(end);
+    }
+  }
+  __syncthreads();
+  if (bad != 0) {
+    if (tid == 0) {
+      atomicOr(status, status_invalid_route);
+      plan->count = 0;
+    }
+    return;
+  }
+  // Pair p = (row, slot): the first occurrence of its id, then its rank among
+  // the distinct ids (the union index u of every pair with that id).
+  const int mine = tid < pairs ? sorted[tid] : 0;
+  if (tid < pairs) {
+    bool is_first = true;
+    for (unsigned q = 0; q < tid; ++q) is_first = is_first && sorted[q] != mine;
+    first[tid] = is_first ? 1 : 0;
+  }
+  __syncthreads();
+  unsigned u = 0;
+  if (tid < pairs) {
+    for (unsigned q = 0; q < pairs; ++q) u += (first[q] != 0 && sorted[q] < mine) ? 1U : 0U;
+    const unsigned row = tid / k, slot = tid % k;
+    if (first[tid] != 0) plan->entry[u].block = static_cast<const std::uint8_t*>(table[mine]);
+    plan->entry[u].slot[row] = static_cast<std::uint8_t>(slot);
+    atomicOr(&masks[u], 1U << row);
+  }
+  __syncthreads();
+  if (tid < pairs && first[tid] != 0) plan->entry[u].mask = masks[u];
+  if (tid == 0) {
+    unsigned count = 0;
+    for (unsigned q = 0; q < pairs; ++q) count += first[q];
+    plan->count = count;
+  }
+}
+
+// stage_activation's permutation of one E4M3 row and its scales into a global
+// image (exactly the staged bytes the twin reads). h_order: image j < rows is
+// row j's shared slot k, image rows + i k + s is (row i, slot s).
+template <int K>
+__global__ void rows_images(const std::uint8_t* a, const std::uint8_t* sa, std::uint8_t* images, unsigned rows,
+                            unsigned k, bool h_order) {
+  const unsigned image = blockIdx.y;
+  unsigned source = image;
+  if (h_order)
+    source = image < rows ? image * (k + 1) + k : ((image - rows) / k) * (k + 1) + (image - rows) % k;
+  const auto* words = reinterpret_cast<const unsigned*>(a + static_cast<std::size_t>(source) * K);
+  const std::uint8_t* scales = sa + static_cast<std::size_t>(source) * (K / 32);
+  auto* out = images + static_cast<std::size_t>(image) * act_smem_bytes<K>;
+  const int thread = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (thread < K / 4) {
+    const int kb = thread >> 3, within = thread & 7;
+    reinterpret_cast<unsigned*>(out)[(within & 3) * (act_quad_stride<K> / 4) + kb * 2 + (within >> 2)] =
+        __ldg(words + thread);
+  }
+  if (thread < K / 32) reinterpret_cast<float*>(out + 4 * act_quad_stride<K>)[thread] = e8m0(__ldg(scales + thread));
+}
+
+// warp_columns_ring with lane group g's A fragments read from ITS row's image
+// (global, L1-resident: every CTA of the launch reads the same w images)
+// instead of the CTA-staged token in group 0: per (row, column) the same
+// loads, conversions and kb-ordered FMA chain. Inactive groups feed zeros.
+template <int K, int Ahead>
+__device__ __forceinline__ void warp_columns_rows(const WarpTask& task, const std::uint8_t* image, bool active,
+                                                  std::uint8_t* smem, int lane, float& acc0, float& acc1) {
+  constexpr int steps = K / (32 * kKbPerStep);
+  constexpr int row_bytes = K / 2, scale_row = K / 32;
+  static_assert(K % (32 * kKbPerStep) == 0 && steps >= Ahead && Ahead >= 2 && steps % Ahead == 0);
+  float* scratch = reinterpret_cast<float*>(smem + 2 * kSlotBytes);
+  const int group = lane >> 2, quad = lane & 3;
+  const int chunk = lane & 7, copy_row = lane >> 3;
+  const int b_dst = copy_row * kRowStride + chunk * 16;
+  const std::uint8_t* b_src = task.b + copy_row * row_bytes + chunk * 16;
+  const std::uint8_t* s_src = task.sb + copy_row * scale_row + chunk;
+  struct Step {
+    uint4 low, high;
+    unsigned scale_low, scale_high;
+  };
+  auto load = [&](int step) {
+    Step value;
+    value.low = load_stream(b_src + step * 128);
+    value.high = load_stream(b_src + 4 * row_bytes + step * 128);
+    value.scale_low = __ldg(s_src + step * 8);
+    value.scale_high = __ldg(s_src + 4 * scale_row + step * 8);
+    return value;
+  };
+  const int scale_low = (copy_row >> 1) * 16 + chunk * 2 + (copy_row & 1);
+  const int scale_high = ((copy_row + 4) >> 1) * 16 + chunk * 2 + (copy_row & 1);
+  const int b_read = group * kRowStride + 4 * (quad >> 1);
+  const unsigned halves = (quad & 1) ? 0x7632U : 0x5410U;
+  const auto* act_words = reinterpret_cast<const uint4*>(image + quad * act_quad_stride<K>);
+  const auto* act_scales = reinterpret_cast<const float4*>(image + 4 * act_quad_stride<K>);
+  Step ring[Ahead];
+#pragma unroll
+  for (int i = 0; i < Ahead; ++i) ring[i] = load(i);
+  acc0 = 0.0F;
+  acc1 = 0.0F;
+  for (int base = 0; base < steps; base += Ahead) {
+#pragma unroll
+    for (int i = 0; i < Ahead; ++i) {
+      const int step = base + i;
+      __syncwarp();
+      std::uint8_t* slot = smem + (step & 1) * kSlotBytes;
+      *reinterpret_cast<uint4*>(slot + b_dst) = ring[i].low;
+      *reinterpret_cast<uint4*>(slot + b_dst + 4 * kRowStride) = ring[i].high;
+      scratch[scale_low] = e8m0(ring[i].scale_low);
+      scratch[scale_high] = e8m0(ring[i].scale_high);
+      if (step + Ahead < steps) ring[i] = load(step + Ahead);
+      __syncwarp();
+      float4 sb[4], sa[2];
+      uint4 frag[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        sb[j] = reinterpret_cast<const float4*>(scratch)[quad * 4 + j];
+        frag[j] = active ? __ldg(act_words + step * 4 + j) : make_uint4(0U, 0U, 0U, 0U);
+      }
+      sa[0] = active ? __ldg(act_scales + step * 2) : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      sa[1] = active ? __ldg(act_scales + step * 2 + 1) : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      const float scale_a[8]{sa[0].x, sa[0].y, sa[0].z, sa[0].w, sa[1].x, sa[1].y, sa[1].z, sa[1].w};
+      const float scale_b0[8]{sb[0].x, sb[0].z, sb[1].x, sb[1].z, sb[2].x, sb[2].z, sb[3].x, sb[3].z};
+      const float scale_b1[8]{sb[0].y, sb[0].w, sb[1].y, sb[1].w, sb[2].y, sb[2].w, sb[3].y, sb[3].w};
+      const unsigned frag_a0[8]{frag[0].x, frag[0].z, frag[1].x, frag[1].z, frag[2].x, frag[2].z, frag[3].x, frag[3].z};
+      const unsigned frag_a2[8]{frag[0].y, frag[0].w, frag[1].y, frag[1].w, frag[2].y, frag[2].w, frag[3].y, frag[3].w};
+#pragma unroll
+      for (int kb = 0; kb < kKbPerStep; ++kb) {
+        const unsigned first = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16);
+        const unsigned second = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16 + 8);
+        unsigned b0, b1;
+        fp4x8_to_e4m3(__byte_perm(first, second, halves), b0, b1);
+        float d0, d1;
+        mma_row0(d0, d1, frag_a0[kb], frag_a2[kb], b0, b1);
+        acc0 = __fmaf_rn(__fmul_rn(d0, scale_a[kb]), scale_b0[kb], acc0);
+        acc1 = __fmaf_rn(__fmul_rn(d1, scale_a[kb]), scale_b1[kb], acc1);
+      }
+    }
+  }
+}
+
+// The union's GEMVs: CTA -> (matrix, 32 columns) as gemv_batch, matrix m =
+// (union entry m / 2, W1 / W3 half) for the up projection, m = union entry for
+// the down projection. Lane group g computes row g (its own image); the lanes
+// of rows routing to the entry store their 8 columns into the row's slot.
+struct RowsGemvArgs {
+  const RowPlan* plan;
+  const std::uint8_t* images;  // x images [rows] (up) / h images (down)
+  unsigned rows, k;
+  std::uint16_t* gate;  // up: gate [rows][k][kStride]; down: down outputs [rows][k][1280]
+  std::uint16_t* up;    // up: up [rows][k][kStride]
+  std::size_t w1, w1_scale, w3, w3_scale;  // view offsets of this rank (down: w1 = W2, w1_scale = its scales)
+};
+template <int Ahead>
+__global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_up_gemv(RowsGemvArgs p, int n) {
+  constexpr int K = 5120;
+  __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int groups = n / 8;
+  const int matrix = static_cast<int>(blockIdx.x) * kGemvWarps / groups;
+  const auto u = static_cast<unsigned>(matrix >> 1);
+  if (u >= p.plan->count) return;  // uniform across the CTA (count 0: invalid step)
+  const RowEntry* entry = &p.plan->entry[u];
+  const int half = matrix & 1;
+  const int column0 = ((static_cast<int>(blockIdx.x) * kGemvWarps + warp) % groups) * 8;
+  const int g = lane >> 2, quad = lane & 3;
+  const bool active = ((entry->mask >> g) & 1U) != 0U;
+  const std::uint8_t* block = entry->block;
+  const WarpTask task{block + (half ? p.w3 : p.w1) + static_cast<std::size_t>(column0) * (K / 2),
+                      block + (half ? p.w3_scale : p.w1_scale) + static_cast<std::size_t>(column0) * (K / 32)};
+  float acc0, acc1;  // inactive groups point at image 0 (valid) and load nothing
+  warp_columns_rows<K, Ahead>(task, p.images + static_cast<std::size_t>(active ? g : 0) * kImage5120, active,
+                              smem[warp], lane, acc0, acc1);
+  if (active) {
+    const unsigned slot = entry->slot[g];
+    reinterpret_cast<__nv_bfloat162*>((half ? p.up : p.gate) +
+                                      (static_cast<std::size_t>(g) * p.k + slot) * kStride + column0)[quad] =
+        __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
+  }
+}
+template <int Ahead>
+__global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_down_gemv(RowsGemvArgs p) {
+  constexpr int K = 2304, groups = static_cast<int>(down_rows / 8);
+  __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const auto u = static_cast<unsigned>(static_cast<int>(blockIdx.x) * kGemvWarps / groups);
+  if (u >= p.plan->count) return;
+  const RowEntry* entry = &p.plan->entry[u];
+  const int column0 = ((static_cast<int>(blockIdx.x) * kGemvWarps + warp) % groups) * 8;
+  const int g = lane >> 2, quad = lane & 3;
+  const bool active = ((entry->mask >> g) & 1U) != 0U;
+  const unsigned slot = active ? entry->slot[g] : 0U;
+  const std::uint8_t* block = entry->block;
+  const WarpTask task{block + p.w1 + static_cast<std::size_t>(column0) * (K / 2),
+                      block + p.w1_scale + static_cast<std::size_t>(column0) * (K / 32)};
+  const std::size_t image = active ? p.rows + static_cast<std::size_t>(g) * p.k + slot : 0;
+  float acc0, acc1;
+  warp_columns_rows<K, Ahead>(task, p.images + image * kImage2304, active, smem[warp], lane, acc0, acc1);
+  if (active)
+    reinterpret_cast<__nv_bfloat162*>(p.gate + (static_cast<std::size_t>(g) * p.k + slot) * down_rows + column0)[quad] =
+        __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
+}
+
+// Per (row, slot) the weighted SwiGLU of this rank's columns into the row's
+// staging slot; slot k: the shared Expert's plain SwiGLU (576 columns).
+__global__ void rows_swiglu(const RowPlan* plan, unsigned rank, unsigned rows, unsigned k, const float* route_weights,
+                            const __nv_bfloat16* gate, const __nv_bfloat16* up, const __nv_bfloat16* shared_gate,
+                            const __nv_bfloat16* shared_up, __nv_bfloat16* staging) {
+  const unsigned line = blockIdx.y, row = line / (k + 1), slot = line % (k + 1);
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const std::size_t n = static_cast<std::size_t>(rows) * (k + 1);
+  __nv_bfloat16* out = staging + (static_cast<std::size_t>(rank) * n + line) * kStride;
+  if (slot == k) {
+    if (i >= static_cast<int>(kSharedUp)) return;
+    const std::size_t at = static_cast<std::size_t>(row) * kSharedUp + static_cast<std::size_t>(i);
+    out[i] = __float2bfloat16_rn(plain_swiglu(__bfloat162float(shared_gate[at]), __bfloat162float(shared_up[at])));
+    return;
+  }
+  if (plan->count == 0 || i >= static_cast<int>(n::up_rows(4, rank))) return;
+  const unsigned ordinal = plan->row[row].ordinal[slot];
+  const std::size_t at = (static_cast<std::size_t>(row) * k + slot) * kStride + static_cast<std::size_t>(i);
+  out[i] = __float2bfloat16_rn(weighted_swiglu(__bfloat162float(gate[at]), __bfloat162float(up[at]),
+                                               route_weights[static_cast<std::size_t>(row) * k + ordinal]));
+}
+// Full 2304-element rows from every rank's staging parts (rebuild_rows over n lines).
+__global__ void rows_rebuild(const __nv_bfloat16* staging, unsigned n, unsigned k, __nv_bfloat16* out) {
+  const unsigned line = blockIdx.y;
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= 2304) return;
+  std::size_t at;
+  if (line % (k + 1) == k) {
+    at = (static_cast<std::size_t>(i / kSharedUp) * n + line) * kStride + static_cast<std::size_t>(i) % kSharedUp;
+  } else {
+    const auto r = n::up_rank_of(4, static_cast<std::size_t>(i));
+    at = (static_cast<std::size_t>(r) * n + line) * kStride + (static_cast<std::size_t>(i) - n::up_begin(4, r));
+  }
+  out[static_cast<std::size_t>(line) * 2304 + i] = staging[at];
+}
+// Per (row, column): the group sums from +0 over the row's slots in
+// (expert, ordinal) order and their R4 fold (down_fold's epilogue per row).
+__global__ void rows_fold(const RowPlan* plan, const __nv_bfloat16* down_out, unsigned rows, unsigned k,
+                          unsigned* status, float* out) {
+  if (plan->count == 0) return;
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * down_rows) return;
+  const unsigned row = i / down_rows, column = i % down_rows;
+  const RowInfo* info = &plan->row[row];
+  float y = 0.0F;
+  bool bad = false;
+  unsigned begin = 0;
+  for (unsigned g = 0; g < 4; ++g) {
+    const unsigned end = info->group_end[g];
+    float sum = 0.0F;
+    for (unsigned s = begin; s < end; ++s)
+      sum = __fadd_rn(sum, __bfloat162float(down_out[(static_cast<std::size_t>(row) * k + s) * down_rows + column]));
+    begin = end;
+    bad = bad || !isfinite(sum);
+    y = g == 0 ? sum : __fadd_rn(y, sum);
+  }
+  if (bad) atomicOr(status, status_nonfinite);
+  out[static_cast<std::size_t>(row) * 1920 + column] = y;
+}
+__global__ void rows_unpack_kernel(const float* pack, unsigned rows, float* partial, __nv_bfloat16* shared) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * 5120) return;
+  const unsigned row = i / 5120, c = i % 5120, r = c / 1280, cc = c % 1280;
+  const float* part = pack + (static_cast<std::size_t>(r) * rows + row) * 1920;
+  partial[i] = part[cc];
+  shared[i] = reinterpret_cast<const __nv_bfloat16*>(part + 1280)[cc];
+}
+
+// The shared Expert's FP8 GEMV at w rows: fp8_gemv_m1.cu's kernel (Split 1,
+// Stages 3, Chunk 256: the shared_up / shared_down schedule) with lane group
+// g's A fragments read from row g's image instead of the CTA-staged row in
+// group 0, the same instructions (the helpers below are its, verbatim PTX).
+namespace fp8 {
+__device__ __forceinline__ float ue8m0_to_float(unsigned bits) {
+  const unsigned value = bits == 0U ? 0x00400000U : bits == 0xffU ? 0x7fff0000U : bits << 23;
+  return __uint_as_float(value);
+}
+__device__ __forceinline__ float mul_rn(float a, float b) {
+  float d;
+  asm("mul.rn.f32 %0, %1, %2;\n" : "=f"(d) : "f"(a), "f"(b));
+  return d;
+}
+__device__ __forceinline__ float fma_rn(float a, float b, float c) {
+  float d;
+  asm("fma.rn.f32 %0, %1, %2, %3;\n" : "=f"(d) : "f"(a), "f"(b), "f"(c));
+  return d;
+}
+__device__ __forceinline__ unsigned bf16_rn(float value) {
+  unsigned short bits;
+  asm("cvt.rn.bf16.f32 %0, %1;\n" : "=h"(bits) : "f"(value));
+  return bits;
+}
+__device__ __forceinline__ void copy16(void* shared, const void* global) {
+  const auto address = static_cast<unsigned>(__cvta_generic_to_shared(shared));
+  asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(address), "l"(global) : "memory");
+}
+__device__ __forceinline__ void copy4(void* shared, const void* global) {
+  const auto address = static_cast<unsigned>(__cvta_generic_to_shared(shared));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(address), "l"(global) : "memory");
+}
+__device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int Pending>
+__device__ __forceinline__ void wait_pending() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(Pending) : "memory");
+}
+__device__ __forceinline__ void mma_rows(float& d0, float& d1, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
+  [[maybe_unused]] float d2, d3;
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(0U), "r"(a2), "r"(0U), "r"(b0), "r"(b1), "f"(0.0F));
+}
+constexpr int kWarps = 4, kThreads = kWarps * 32, kStages = 3, kChunk = 256;
+}  // namespace fp8
+template <int K>
+__global__ void __launch_bounds__(fp8::kThreads) fp8_rows_gemv(const std::uint8_t* __restrict__ images, unsigned rows,
+                                                             const std::uint8_t* __restrict__ b,
+                                                             const std::uint8_t* __restrict__ scales_b,
+                                                             std::uint16_t* __restrict__ c, unsigned c_stride) {
+  using namespace fp8;
+  constexpr int blocks = K / 32, stage_blocks = kChunk / 32, steps = blocks / stage_blocks;
+  constexpr int row_bytes = kChunk + 16, slot_bytes = 8 * row_bytes, row_chunks = kChunk / 16;
+  constexpr int slot_chunks = 8 * row_chunks;
+  static_assert(K % 128 == 0 && blocks % stage_blocks == 0 && slot_chunks % 32 == 0 && steps >= kStages - 1 &&
+                blocks / 4 <= kThreads);
+  __shared__ __align__(16) std::uint8_t ring[kWarps][kStages][slot_bytes];
+  __shared__ __align__(16) std::uint8_t sb_bytes[blocks];
+  __shared__ float sb_shared[blocks];
+  const int thread = static_cast<int>(threadIdx.x);
+  const int warp = thread >> 5, lane = thread & 31;
+  const int group = lane >> 2, quad = lane & 3;
+  const int cta_column0 = static_cast<int>(blockIdx.x) * kWarps * 8;
+  const int column0 = cta_column0 + warp * 8;
+  const std::uint8_t* weight_rows = b + static_cast<std::size_t>(column0) * K;
+  std::uint8_t* slots = &ring[warp][0][0];
+  auto issue = [&](int step) {
+    std::uint8_t* slot = slots + (step % kStages) * slot_bytes;
+    const std::uint8_t* source = weight_rows + step * kChunk;
+#pragma unroll
+    for (int i = 0; i < slot_chunks / 32; ++i) {
+      const int chunk = lane + 32 * i;
+      const int row = chunk / row_chunks, part = chunk % row_chunks;
+      copy16(slot + row * row_bytes + part * 16, source + static_cast<std::size_t>(row) * K + part * 16);
+    }
+  };
+  issue(0);
+  if (thread < blocks / 4)
+    copy4(sb_bytes + thread * 4, scales_b + static_cast<std::size_t>(cta_column0 / 32) * blocks + thread * 4);
+  commit();
+#pragma unroll
+  for (int step = 1; step < kStages - 1; ++step) {
+    issue(step);
+    commit();
+  }
+  wait_pending<kStages - 2>();
+  __syncthreads();
+  for (int i = thread; i < blocks; i += kThreads) sb_shared[i] = ue8m0_to_float(sb_bytes[i]);
+  __syncthreads();
+  const bool active = group < static_cast<int>(rows);
+  const std::uint8_t* image = images + static_cast<std::size_t>(group) * act_smem_bytes<K>;
+  const auto* a_words = reinterpret_cast<const uint2*>(image + quad * act_quad_stride<K>);  // [kb] = {a0, a2}
+  const auto* a_scales = reinterpret_cast<const float*>(image + 4 * act_quad_stride<K>);
+  float accum0 = 0.0F, accum1 = 0.0F;
+  for (int step = 0; step < steps; ++step) {
+    __syncwarp();
+    if (step + kStages - 1 < steps) issue(step + kStages - 1);
+    commit();
+    wait_pending<kStages - 1>();
+    __syncwarp();
+    const auto* row = reinterpret_cast<const unsigned*>(slots + (step % kStages) * slot_bytes + group * row_bytes);
+#pragma unroll
+    for (int i = 0; i < stage_blocks; ++i) {
+      const int kb = step * stage_blocks + i;
+      const uint2 a = active ? __ldg(a_words + kb) : make_uint2(0U, 0U);
+      float d0, d1;
+      mma_rows(d0, d1, a.x, a.y, row[i * 8 + quad], row[i * 8 + 4 + quad]);
+      const float sa = active ? __ldg(a_scales + kb) : 0.0F;
+      const float sb = sb_shared[kb];
+      accum0 = fma_rn(sb, mul_rn(sa, d0), accum0);
+      accum1 = fma_rn(sb, mul_rn(sa, d1), accum1);
+    }
+  }
+  if (active)
+    reinterpret_cast<unsigned*>(c + static_cast<std::size_t>(group) * c_stride + column0)[quad] =
+        bf16_rn(accum0) | bf16_rn(accum1) << 16;
+}
+
+bool valid_rows(const RowsRoute& route, unsigned rank, unsigned rows, const SharedWeights& quarter,
+                const void* workspace) noexcept {
+  return route.ids != nullptr && route.blocks != nullptr && route.status != nullptr && rank < 4 &&
+         rows_supported(rows, route.k) && (route.expert_count == 384 || route.expert_count == 128) &&
+         quarter.w1 != nullptr && quarter.w1_scale != nullptr && quarter.w2 != nullptr && quarter.w2_scale != nullptr &&
+         quarter.w3 != nullptr && quarter.w3_scale != nullptr && workspace != nullptr &&
+         reinterpret_cast<std::uintptr_t>(workspace) % 256 == 0;
+}
+
+}  // namespace
+
+std::size_t rows_workspace_bytes(unsigned rows, unsigned k) noexcept {
+  return rows_supported(rows, k) ? rows_layout(rows, k).end : 0;
+}
+void* rows_staging(void* workspace, unsigned rows, unsigned k) noexcept {
+  return static_cast<std::uint8_t*>(workspace) + rows_layout(rows, k).staging;
+}
+std::size_t rows_staging_words(unsigned rows, unsigned k) noexcept {
+  return static_cast<std::size_t>(rows) * (k + 1) * kStride / 2;
+}
+float* rows_pack(void* workspace, unsigned rows, unsigned k) noexcept {
+  return reinterpret_cast<float*>(static_cast<std::uint8_t*>(workspace) + rows_layout(rows, k).pack);
+}
+std::size_t rows_output_words(unsigned rows) noexcept { return static_cast<std::size_t>(rows) * 1920; }
+
+cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank, unsigned rows,
+                    const SharedWeights& quarter, void* workspace, const RowsRoute& route, cudaStream_t stream,
+                    cudaEvent_t* phases) noexcept {
+  const auto phase = [&](int k) { return phases == nullptr || cudaEventRecord(phases[k], stream) == cudaSuccess; };
+  if (hidden == nullptr || route_weights == nullptr || !valid_rows(route, rank, rows, quarter, workspace))
+    return cudaErrorInvalidValue;
+  const RowsLayout l = rows_layout(rows, route.k);
+  const unsigned k = route.k;
+  auto* base = static_cast<std::uint8_t*>(workspace);
+  auto* plan = reinterpret_cast<RowPlan*>(base + l.plan);
+  const auto width = static_cast<int>(n::up_rows(4, rank));
+  cudaError_t status = mirage_v41_act_quant(hidden, base + l.x, base + l.xs, static_cast<int>(rows), 5120, stream);
+  if (status != cudaSuccess) return status;
+  rows_prepare<<<1, 64, 0, stream>>>(route.ids, route.blocks, route.status, rows, k, route.expert_count, plan);
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  rows_images<5120><<<dim3(5, rows), 256, 0, stream>>>(base + l.x, base + l.xs, base + l.x_images, rows, k, false);
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(0)) return cudaErrorUnknown;
+  fp8_rows_gemv<5120><<<static_cast<unsigned>(kSharedUp / 32), fp8::kThreads, 0, stream>>>(
+      base + l.x_images, rows, static_cast<const std::uint8_t*>(quarter.w1),
+      static_cast<const std::uint8_t*>(quarter.w1_scale), reinterpret_cast<std::uint16_t*>(base + l.shared_gate),
+      static_cast<unsigned>(kSharedUp));
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  fp8_rows_gemv<5120><<<static_cast<unsigned>(kSharedUp / 32), fp8::kThreads, 0, stream>>>(
+      base + l.x_images, rows, static_cast<const std::uint8_t*>(quarter.w3),
+      static_cast<const std::uint8_t*>(quarter.w3_scale), reinterpret_cast<std::uint16_t*>(base + l.shared_up),
+      static_cast<unsigned>(kSharedUp));
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(1)) return cudaErrorUnknown;
+  const RowsGemvArgs args{plan, base + l.x_images, rows, k, reinterpret_cast<std::uint16_t*>(base + l.gate),
+                          reinterpret_cast<std::uint16_t*>(base + l.up), view_offset(0, rank), view_offset(1, rank),
+                          view_offset(4, rank), view_offset(5, rank)};
+  const auto grid = static_cast<unsigned>(2 * rows * k * (width / 32));
+  switch (routed_prefetch().up) {
+    case 2: rows_up_gemv<2><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    case 5: rows_up_gemv<5><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    case 10: rows_up_gemv<10><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    default: rows_up_gemv<4><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+  }
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(2)) return cudaErrorUnknown;
+  const unsigned columns = static_cast<unsigned>((std::max<int>(width, static_cast<int>(kSharedUp)) + 255) / 256);
+  rows_swiglu<<<dim3(columns, l.n), 256, 0, stream>>>(
+      plan, rank, rows, k, route_weights, reinterpret_cast<const __nv_bfloat16*>(base + l.gate),
+      reinterpret_cast<const __nv_bfloat16*>(base + l.up), reinterpret_cast<const __nv_bfloat16*>(base + l.shared_gate),
+      reinterpret_cast<const __nv_bfloat16*>(base + l.shared_up), reinterpret_cast<__nv_bfloat16*>(base + l.staging));
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(3)) return cudaErrorUnknown;
+  return cudaSuccess;
+}
+
+cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter, void* workspace,
+                      const RowsRoute& route, cudaStream_t stream, cudaEvent_t* phases) noexcept {
+  const auto phase = [&](int k) { return phases == nullptr || cudaEventRecord(phases[k], stream) == cudaSuccess; };
+  if (!valid_rows(route, rank, rows, quarter, workspace)) return cudaErrorInvalidValue;
+  const RowsLayout l = rows_layout(rows, route.k);
+  const unsigned k = route.k;
+  auto* base = static_cast<std::uint8_t*>(workspace);
+  auto* plan = reinterpret_cast<RowPlan*>(base + l.plan);
+  rows_rebuild<<<dim3(9, l.n), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(base + l.staging), l.n, k,
+                                                 reinterpret_cast<__nv_bfloat16*>(base + l.rows));
+  cudaError_t status = cudaGetLastError();
+  if (status == cudaSuccess)
+    status = mirage_v41_act_quant(base + l.rows, base + l.h, base + l.hs, static_cast<int>(l.n), 2304, stream);
+  if (status != cudaSuccess) return status;
+  rows_images<2304><<<dim3(3, l.n), 256, 0, stream>>>(base + l.h, base + l.hs, base + l.h_images, rows, k, true);
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(0)) return cudaErrorUnknown;
+  const RowsGemvArgs args{plan, base + l.h_images, rows, k, reinterpret_cast<std::uint16_t*>(base + l.down_out),
+                          nullptr, view_offset(2, rank), view_offset(3, rank), 0, 0};
+  const auto grid = static_cast<unsigned>(rows * k * (down_rows / 32));
+  switch (routed_prefetch().down) {
+    case 9: rows_down_gemv<9><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args); break;
+    default: rows_down_gemv<3><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args); break;
+  }
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(1)) return cudaErrorUnknown;
+  float* part = rows_pack(workspace, rows, k) + static_cast<std::size_t>(rank) * rows_output_words(rows);
+  rows_fold<<<static_cast<unsigned>((rows * down_rows + 255) / 256), 256, 0, stream>>>(
+      plan, reinterpret_cast<const __nv_bfloat16*>(base + l.down_out), rows, k, route.status, part);
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(2)) return cudaErrorUnknown;
+  fp8_rows_gemv<2304><<<static_cast<unsigned>(kSharedDown / 32), fp8::kThreads, 0, stream>>>(
+      base + l.h_images, rows, static_cast<const std::uint8_t*>(quarter.w2),
+      static_cast<const std::uint8_t*>(quarter.w2_scale), reinterpret_cast<std::uint16_t*>(part + 1280),
+      static_cast<unsigned>(1920 * 2));
+  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  if (!phase(3)) return cudaErrorUnknown;
+  return cudaSuccess;
+}
+
+cudaError_t rows_unpack(const float* packed, unsigned rows, float* partial, __nv_bfloat16* shared_output,
+                        cudaStream_t stream) noexcept {
+  if (packed == nullptr || partial == nullptr || shared_output == nullptr || rows < 1 || rows > max_rows)
+    return cudaErrorInvalidValue;
+  rows_unpack_kernel<<<static_cast<unsigned>((rows * 5120 + 255) / 256), 256, 0, stream>>>(packed, rows, partial,
+                                                                                    shared_output);
+  return cudaGetLastError();
 }
 
 }  // namespace mirage::backends::deepseek_v41_ffn::mxfp4_colsplit4
