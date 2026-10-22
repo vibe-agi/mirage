@@ -464,8 +464,11 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   - **Not done / open**: the prefill tail could feed a verify of the first generated token directly (today:
     window update, then an ordinary step that drafts); `want == false` draft steps run the full block (an
     append-only drafter entry would save ~4 ms per prefill piece: M9a); `session_chunk` is never flagged (the
-    TP4 serve uses layer-major prefill; a chunked serve would leave window holes); `DsparkDrafter::draft_step`
-    reads its outputs with a synchronous `cuMemcpyDtoH` that is not ordered after a non-blocking session
-    stream — M9a to confirm the drafter's stream is blocking or add a synchronize; the real-stack gates
-    (spec on/off token identity greedy + seeded, rollback gate, cancel_continue, tokens/verify) are the
-    integrator's GPU window.
+    TP4 serve uses layer-major prefill; a chunked serve would leave window holes); `MIRAGE_V41_DSPARK=1`
+    with speculation off drops the drafter hooks (no bit 32, no state pairing: the drafter is just loaded)
+    and refuses `MIRAGE_V41_JOINT_ROWS > 0` (joint steps bypass the hooks that note the exports). Checked:
+    `ModelSession::run` returns only after the step's completion event (`complete(slot)` records and waits),
+    so `draft_step`'s host copy of the drafts is ordered after the drafter's non-blocking stream; the target's
+    export is fenced by the bridge before the draft step. The real-stack gates (spec on/off token identity
+    greedy + seeded, rollback gate, cancel_continue, tokens/verify) are the integrator's GPU window, after
+    M9a's OwnerStore makes `activate_drafter` succeed.
