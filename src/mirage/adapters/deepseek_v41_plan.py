@@ -128,6 +128,15 @@ _TP4_EXPERT_QUANTIZATION = colsplit.TP4_EXPERTS.quantization_id
 # colsplit4 node with the folded shared expert declares module M4's
 # mxfp4_colsplit4_workspace_bytes_per_token (mxfp4_colsplit4_plugin.hpp).
 _TP4_EXPERT_WORKSPACE_BYTES = 91_392
+# DSpark target export (module M6, docs/plans/deepseek-v41-dspark-drafter.md
+# §1): main_hidden = cat(mean_hc(h_37), mean_hc(h_38), mean_hc(h_39)), BF16
+# [15,360], h_L the hc stream at layer L's attention input (the official
+# ``main_hiddens.append(h.mean(dim=2))`` before ``layer(h, ...)``). The hc
+# stream is replicated at TP4, so the node is identical on every rank and
+# needs no collective. Decode exports one row per step; the prefill driver
+# runs the same kernel over its span rows outside the Plan.
+_TP4_MAIN_HIDDEN_KERNEL = "deepseek_v41.main_hidden.tp4_local.v1"
+_MAIN_HIDDEN_LAYERS = (37, 38, 39)
 # Resident sources that never enter a rank Package: routed Experts live in the
 # Expert pools, Engram tables are random-access artifacts, bias_vl is vision.
 _NON_RESIDENT_ROLES = frozenset(("engram.embed.weight", "engram.embed.scale", "router.bias_vl"))
@@ -157,6 +166,7 @@ def deepseek_v41_workspace_bytes(*, tp_world: int | None = None) -> dict[str, in
             "deepseek_v41.final_norm.v1": 0,
             _TP4_LM_HEAD_KERNEL: TP4_LM_HEAD_WORKSPACE_BYTES,
             "deepseek_v41.greedy_argmax.v1": 0,
+            _TP4_MAIN_HIDDEN_KERNEL: 0,
         }
     return {
         "deepseek_v41.ngram_hash.v1": 1024,
@@ -684,6 +694,11 @@ def compile_deepseek_v41_rank_plan(
     def latest(sources: tuple[int, ...], layer: int) -> int:
         return max(source for source in sources if source <= layer)
 
+    # TP4: the hc stream at the attention input of each DSpark target layer
+    # (after that layer's Engram, as in the official loop; none of 37..39 is an
+    # Engram layer). Every layer writes its own output buffer, so these three
+    # are distinct buffers that simply stay live until the export node.
+    main_hidden_inputs: list[str] = []
     for layer in range(40):
         prefix = f"layer.{layer}"
         if layer in contract.engram_layer_ids:
@@ -699,6 +714,8 @@ def compile_deepseek_v41_rank_plan(
                          "engram.q_weight", "engram.k_weight")
                  ])
             hidden = engram_hidden
+        if world == 4 and layer in _MAIN_HIDDEN_LAYERS:
+            main_hidden_inputs.append(hidden)
 
         if contract.compress_ratios[layer] == 0:
             attention_kind = "window"
@@ -800,6 +817,19 @@ def compile_deepseek_v41_rank_plan(
          operands=[(local_fp32 if world == 4 else local)(None, "lm_head.weight", 0)])
     greedy = buffer("output.greedy_token", "int64", (token_capacity,), storage="output")
     node("greedy", "deepseek_v41.greedy_argmax.v1", [logits], [greedy])
+    outputs = [final, logits, greedy]
+    if world == 4:
+        # M6: the per-token DSpark target row, appended after the head so the
+        # existing node ordinals and output ordinals 0..2 are unchanged
+        # (main_hidden is output 3). It depends on the last target layer's
+        # input only; the serve reads it after the step, before the next one.
+        if len(main_hidden_inputs) != len(_MAIN_HIDDEN_LAYERS):
+            raise MirageError("DeepSeek TP4 main_hidden source closure differs")
+        main_hidden = buffer("output.main_hidden", "bf16",
+                             (token_capacity, len(_MAIN_HIDDEN_LAYERS) * 5120), storage="output")
+        node("main_hidden", _TP4_MAIN_HIDDEN_KERNEL, main_hidden_inputs, [main_hidden])
+        nodes[-1]["dependencies"] = [f"layer.{_MAIN_HIDDEN_LAYERS[-1] - 1}.ffn_finish"]
+        outputs.append(main_hidden)
 
     if selected:
         raise MirageError(f"DeepSeek text Plan left a resident tensor unbound: {min(selected)}")
@@ -808,7 +838,7 @@ def compile_deepseek_v41_rank_plan(
     if missing or extra:
         raise MirageError(f"DeepSeek workspace map differs; missing={sorted(missing)}, extra={sorted(extra)}")
 
-    buffers = deepseek_v41_buffer_liveness(buffers, nodes, [final, logits, greedy])
+    buffers = deepseek_v41_buffer_liveness(buffers, nodes, outputs)
 
     graph = {
         "config_canonical_sha256": contract.config_canonical_sha256,
@@ -855,5 +885,13 @@ def compile_deepseek_v41_rank_plan(
         "outputs": {"final_hidden_buffer": final, "logits_buffer": logits,
                     "greedy_token_buffer": greedy},
     }
+    if world == 4:
+        # Schema 1 admits exactly the three head outputs; the named-output
+        # list (schema 2, as the pipeline stage Plans use) carries the fourth.
+        # List order is output ordinal order: 0 final_hidden, 1 logits,
+        # 2 greedy_token, 3 main_hidden.
+        plan["schema_version"] = 2
+        plan["outputs"] = [{"name": name, "buffer_id": identifier} for name, identifier in zip(
+            ("final_hidden", "logits", "greedy_token", "main_hidden"), outputs)]
     validate_model_plan(plan)
     return plan

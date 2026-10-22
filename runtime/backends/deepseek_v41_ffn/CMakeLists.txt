@@ -365,6 +365,7 @@ set(v41_long_context_sources
   cuda/sparse_attention_v41.cu cuda/decode_layer_v41.cu)
 add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
   cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu cuda/tp_world_v41.cu
+  cuda/main_hidden_v41.cu cuda/dspark_v41.cu
   ${v41_long_context_sources}
   ${generated_headers} src/nvfp4_plugin.cpp
   cuda/mxfp4_colsplit_v41.cu src/mxfp4_colsplit4_plugin.cpp)
@@ -533,6 +534,30 @@ add_test(NAME mirage_deepseek_v41_tp2_local_test
   COMMAND mirage_deepseek_v41_tp2_local_test)
 set_tests_properties(mirage_deepseek_v41_tp2_local_test PROPERTIES
   LABELS "cuda;sm121" TIMEOUT 600)
+
+# DSpark drafter kernels (module M3b; src/plugin_dspark_*_v41.inc, cuda/dspark_v41.cu)
+# through the resident Plugin: the window append (E rows into the three rings and
+# the slot map; ring rows bit for bit against the per-row C1 composition and against
+# a double host model of the official arithmetic) and the block attention (four
+# emulated TP4 ranks over the loopback collective against a double host model).
+find_package(Threads REQUIRED)
+foreach(dspark_test window_append attention)
+  add_executable(mirage_deepseek_v41_dspark_${dspark_test}_test
+    tests/v41_dspark_${dspark_test}_test.cu)
+  add_dependencies(mirage_deepseek_v41_dspark_${dspark_test}_test mirage_deepseek_v41_ffn_plugin)
+  target_compile_features(mirage_deepseek_v41_dspark_${dspark_test}_test PRIVATE cxx_std_20)
+  target_include_directories(mirage_deepseek_v41_dspark_${dspark_test}_test PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../modules/tp2_serving")
+  target_link_libraries(mirage_deepseek_v41_dspark_${dspark_test}_test PRIVATE
+    mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas Threads::Threads)
+  target_compile_options(mirage_deepseek_v41_dspark_${dspark_test}_test PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+  add_test(NAME mirage_deepseek_v41_dspark_${dspark_test}_test
+    COMMAND mirage_deepseek_v41_dspark_${dspark_test}_test)
+  set_tests_properties(mirage_deepseek_v41_dspark_${dspark_test}_test PROPERTIES
+    LABELS "cuda;sm121" TIMEOUT 900)
+endforeach()
 
 # Engram row service (module V9): CPU n-gram hash twin, bounded row cache and
 # io_uring O_DIRECT reads of the official Engram shards (engram_rows.hpp).

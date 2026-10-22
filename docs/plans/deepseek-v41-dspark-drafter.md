@@ -206,9 +206,16 @@ free; **verify rows must stay row-identical to one-row decode** (spec doc §1).
 
 ### 5.4 Choosing k and the fallback
 
-- k = the largest k ≤ 5 with `∏_{i<k} sigmoid(c_i) ≥ 0.1` (the reference stacks' `conf:0.1` running
-  survival cap); c_i belongs to draft d_{i+1}. Then the replica's caps: `max_verify_rows` (6), slot
-  capacity, next checkpoint boundary.
+- Survival of the prefix of length j: `a_j = ∏_{i<j} sigmoid(c_i)` (the paper's confidence head is a
+  sigmoid of a linear projection over `[h_k ; W_1[x_{k-1}]]`, calibrated per position by Sequential
+  Temperature Scaling at training time; the serve applies the sigmoid only). c_i belongs to draft d_{i+1}.
+- **k rule (updated 2026-10-22 from arXiv 2607.05147 §scheduler, SGLang's production rule):** at batch
+  size 1 choose k ∈ 0..5 maximising the expected tokens per unit time
+  `(1 + Σ_{j≤k} a_j) / T(k)`, where T(0) is the plain decode step time and T(k) the verify-step time at
+  k + 1 rows (drafter step + verify span + protocol), **self-measured** by the serve as an EMA per k from
+  the step trace (seeded from the W0/W1 phase split: T(0) ≈ 30 ms, T(k) ≈ T_verify(k+1 rows) + T_draft).
+  The former `∏ ≥ 0.1` cap stays only as a sanity bound (never draft below it). Then the replica's caps:
+  `max_verify_rows` (6), slot capacity, next checkpoint boundary.
 - k = 0 → the normal one-row decode (no verify), which still appends its row to the drafter.
 - The C′ controller (`adaptive_spec.hpp`) keeps its fault-gate role; its EMA k is replaced by the
   confidence cap (its `observe(accepted, drafted, draft_hit)` stays for reporting).
@@ -304,5 +311,22 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   without outputs (`window.append`).
 - **M6/M9:** main_hidden export from verify, decode and prefill rows (last 128); the `session_draft`
   flag and the `dspark` feature bit; drafter state in session checkpoints.
+  *M6 done (branch `dspark/m6-main-hidden`):* kernel `deepseek_v41.main_hidden.tp4_local.v1`
+  (`runtime/backends/deepseek_v41_ffn/cuda/main_hidden_v41.cu`, C ABI `mirage_v41_main_hidden_mean`):
+  per element `bf16_rn(((((0 + a0) + a1) + a2) + a3) * 0.25f)` in FP32 with explicit `add.rn`/`mul.rn`/
+  `cvt.rn.bf16` PTX, the order torch's CUDA `mean(dim=2)` uses for a BF16 [.., 4, 5120] tensor (MeanOps,
+  acc_t float, one thread per output, vt0 accumulators combined in index order, factor 1/4 exact). Decode:
+  the TP4 rank Plan gets node `main_hidden` (inputs `activation.layer.{36,37,38}.output` = the attention
+  inputs of layers 37/38/39, distinct buffers, no ping-pong) writing `output.main_hidden` bf16 [1, 15360]
+  = session output 3 (`outputs` is the schema-2 named list: final_hidden, logits, greedy_token,
+  main_hidden; TP2 Plans unchanged). The plan digest changes: the TP4 stage must be re-bound. Verify spans
+  and prefill runs: `PrefillDriver` calls `ModelPort::export_main_hidden` right before layers 37/38/39's
+  attention on the rows whose hc holds that layer's input ([span.window, span.end) ∩ the last ≤ 128 run
+  rows; all w span rows) and reports `SpanResult::main_hidden` / `PrefillResult::main_hidden`
+  (`MainHiddenView`: device pointer, rows, first_position, stride). The 128 × 15360 BF16 export (3.9 MB
+  per rank) is `V41Model`'s, outside the `prefill_workspace` term (M5 books it). Open gate item: the
+  reduction order is derived from torch's reduce-kernel configuration, not measured; the M1 trace
+  comparison (`rows equal the reference's main_hidden`) is the gate. Not covered: the joint multi-bank
+  decode driver (`joint_prepare` rows), and NaN payloads (`cvt.rn` canonical NaN vs c10's 0x7FC0).
 - **M9 / upstream:** the official confidence head returns a logit; the cap above assumes the reference
   stacks apply a sigmoid before `conf:0.1`. Confirm against SGLang's DSpark scheduler before tuning.

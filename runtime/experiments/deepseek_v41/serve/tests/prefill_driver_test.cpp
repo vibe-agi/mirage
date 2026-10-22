@@ -618,6 +618,29 @@ class ToyModel final : public sv::ModelPort {
     check(fenced_.erase(layer) == 1, "wait on a fence never recorded");
     store.fence_passed(layer);
   }
+  // M6: the toy main_hidden of a row at a target layer is a hash of the toy hc
+  // stream (row.h) at that layer's input; the export checks the row holds
+  // exactly the previous layer's output, as the real kernel's rows must.
+  [[nodiscard]] static std::uint64_t main_hidden_value(std::uint32_t layer, std::uint64_t h) { return H(27, layer, h); }
+  void export_main_hidden(std::uint32_t layer, sv::RowInterval rows, std::size_t export_row,
+                          std::size_t third) override {
+    check(third < 3 && layer == sv::main_hidden_layers[third] && rows.begin < rows.end &&
+              export_row + rows.size() <= sv::main_hidden_rows,
+          "main_hidden export arguments");
+    for (auto p = rows.begin; p < rows.end; ++p) {
+      const auto& row = at(p);
+      check(row.done == static_cast<std::int32_t>(layer) - 1,
+            "main_hidden export of a row not at layer " + std::to_string(layer) + "'s input");
+      main_hidden_[(export_row + (p - rows.begin)) * 3 + third] = main_hidden_value(layer, row.h);
+    }
+    ++exports;
+  }
+  [[nodiscard]] sv::MainHiddenView main_hidden() const override {
+    return {main_hidden_.data(), sv::main_hidden_rows, 0, 3 * sizeof(std::uint64_t)};
+  }
+  std::uint64_t exports{};
+  std::array<std::uint64_t, 3> last_main{};  // decode(): the step's main_hidden (stepwise reference)
+
   sv::SpanHead span_head(sv::RowInterval rows, std::size_t valid_rows, sv::CollectivePort& collective) override {
     check(rows.begin == chunk_.begin && rows.end == chunk_.end && valid_rows >= 1 && valid_rows <= rows.size(),
           "span head rows");
@@ -704,6 +727,9 @@ class ToyModel final : public sv::ModelPort {
     row.done = -1;
     for (std::uint32_t layer = 0; layer < shape_.layers; ++layer) {
       if (Shape::engram(layer)) row.h = H(22, row.h, engram_value(layer, p));
+      // The official loop records the target layers' attention input here.
+      for (std::size_t third = 0; third < 3; ++third)
+        if (layer == sv::main_hidden_layers[third]) last_main[third] = main_hidden_value(layer, row.h);
       attend(layer, {p, p, p, p + 1}, [&](std::uint64_t) -> Row& { return row; }, collective);
       route_row(layer, row);
       std::vector<std::uint32_t> mine;
@@ -957,6 +983,7 @@ class ToyModel final : public sv::ModelPort {
   std::size_t next_local_{};
   std::vector<const std::uint64_t*> weights_;
   std::vector<std::uint64_t> logits_, span_logits_;
+  std::vector<std::uint64_t> main_hidden_ = std::vector<std::uint64_t>(sv::main_hidden_rows * 3);
   std::set<std::uint32_t> fenced_;
   State verify_state_;
   std::vector<std::int64_t> verify_tokens_;
@@ -1010,8 +1037,29 @@ struct Outcome final {
   std::vector<std::int64_t> tokens;
   std::vector<std::uint64_t> steps;
   std::uint64_t final_state{};
+  std::vector<std::uint64_t> main_hidden;  // M6: the last min(rows, 128) prompt rows x 3 target layers
   bool operator==(const Outcome&) const = default;
 };
+
+// M6: the stepwise reference's main_hidden of the run's exported tail: its
+// last min(rows, 128, W) rows (the CED cone computes exactly the last W rows
+// at the last layer).
+std::uint64_t main_hidden_keep(std::uint64_t rows, std::uint32_t window) {
+  return std::min<std::uint64_t>(rows, std::min<std::uint64_t>(sv::main_hidden_rows, window));
+}
+std::vector<std::uint64_t> tail_main_hidden(const std::map<std::uint64_t, std::array<std::uint64_t, 3>>& stepwise,
+                                            std::uint64_t end, std::uint64_t rows, std::uint32_t window) {
+  const auto keep = main_hidden_keep(rows, window);
+  std::vector<std::uint64_t> result;
+  for (auto p = end - keep; p < end; ++p)
+    for (const auto value : stepwise.at(p)) result.push_back(value);
+  return result;
+}
+std::vector<std::uint64_t> exported_main_hidden(const sv::MainHiddenView& view) {
+  check(view.data != nullptr && view.row_stride_bytes == 3 * sizeof(std::uint64_t), "toy main_hidden view");
+  const auto* rows = static_cast<const std::uint64_t*>(view.data);
+  return {rows, rows + view.rows * 3};
+}
 
 struct Case final {
   std::uint32_t window{8};
@@ -1080,13 +1128,18 @@ RankRun run_case(const Case& item, std::uint32_t rank, World& world, const Shape
     if (mode == 0) {
       std::size_t next_checkpoint = 0;
       sv::LogitsView logits{};
+      std::map<std::uint64_t, std::array<std::uint64_t, 3>> stepwise_main;
       for (std::size_t i = 0; i < prompt.size(); ++i) {
         const auto p = item.prefix + i;
         if (next_checkpoint < item.checkpoints.size() && item.checkpoints[next_checkpoint].position == p)
           outcome.checkpoints[p] = snapshot(model.state), ++next_checkpoint;
         logits = model.decode(prompt[i], collective);
+        stepwise_main[p] = model.last_main;
       }
       const auto end = item.prefix + item.tokens;
+      // The run exports the rows it computes (not the decode_last token).
+      const auto rows = item.tokens - (item.decode_last ? 1 : 0);
+      if (rows != 0) outcome.main_hidden = tail_main_hidden(stepwise_main, item.prefix + rows, rows, item.window);
       if (next_checkpoint < item.checkpoints.size() && item.checkpoints[next_checkpoint].position == end)
         outcome.checkpoints[end] = snapshot(model.state);
       if (item.decode_last)
@@ -1142,6 +1195,15 @@ RankRun run_case(const Case& item, std::uint32_t rank, World& world, const Shape
       }
       run.results[mode - 1] = result;
       run.stats[mode - 1] = driver.last_plan().stats;
+      {
+        // M6: the export covers exactly the last min(rows, 128, W) run rows
+        // (CED on or off); the values are compared with the stepwise record below.
+        const auto rows = item.tokens - (item.decode_last ? 1 : 0);
+        const auto keep = main_hidden_keep(rows, item.window);
+        check(result.main_hidden.rows == keep && result.main_hidden.first_position == item.prefix + rows - keep,
+              "main_hidden export rows differ from the run's tail");
+        if (keep != 0) outcome.main_hidden = exported_main_hidden(result.main_hidden);
+      }
       if (item.decode_last)
         outcome.logits.assign(static_cast<const std::uint64_t*>(result.logits.data),
                               static_cast<const std::uint64_t*>(result.logits.data) + result.logits.count);
@@ -1547,7 +1609,11 @@ void test_spans(World& world, std::span<const std::size_t> widths) {
       const auto start = model.state;
       // Reference: stepwise.
       sv::LogitsView logits{};
-      for (std::uint64_t p = item.prefix; p < item.prefix + item.tokens; ++p) logits = model.decode(all[p], collective);
+      std::map<std::uint64_t, std::array<std::uint64_t, 3>> stepwise_main;
+      for (std::uint64_t p = item.prefix; p < item.prefix + item.tokens; ++p) {
+        logits = model.decode(all[p], collective);
+        stepwise_main[p] = model.last_main;
+      }
       want[rank] = digest(model.state);
       std::uint64_t hash{};
       greedy(logits, &hash);
@@ -1561,6 +1627,11 @@ void test_spans(World& world, std::span<const std::size_t> widths) {
         last = driver.run_span({p, rows, false},
                                std::span<const std::int64_t>(all).subspan(static_cast<std::size_t>(p), rows));
         check(last.valid_rows == rows && last.usable_rows == rows && model.store.live_sets() == 0, "span rows");
+        // M6: every span row's main_hidden equals the stepwise step's.
+        check(last.main_hidden.rows == rows && last.main_hidden.first_position == p &&
+                  exported_main_hidden(last.main_hidden) ==
+                      tail_main_hidden(stepwise_main, p + rows, rows, shape.window),
+              "span main_hidden differs from stepwise");
       }
       got[rank] = digest(model.state);
       greedy(last.row(rows - 1, rows), &hash);

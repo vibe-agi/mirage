@@ -116,11 +116,12 @@ def _fp8_row_bytes(width: int) -> int:
 def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry) -> dict[str, int]:
     """Explicit per-node workspace of every drafter kernel (Memory Rule H1/H3).
 
-    Reused kernels follow the plugin's own formulas at the drafter's row counts.
-    The glue kernels' values are PINNED by M3b's plugin (dspark_glue_plugin.hpp:
-    ``dspark_*_workspace_bytes``; the Plugin rejects any other value at node
-    validation, as for the target); the window kernels' values are provisional
-    until M3b-attn pins them.
+    Reused kernels follow the plugin's own formulas at the drafter's row counts. The
+    Plugin rejects any other value at node validation, as for the target. Pinned by M3b
+    (plugin_dspark_nodes_v41.inc static_asserts): WINDOW_APPEND_KERNEL = 5,718,016 and
+    ATTENTION_KERNEL = 8 MiB (M3b-attn); MAIN_PROJ_KERNEL = 3,338,240, MARKOV_KERNEL = 4,352
+    and 0 for the embedding, router and confidence kernels (M3b-glue, dspark_glue_v41.h
+    MIRAGE_V41_DSPARK_*_WORKSPACE_BYTES), exactly as below.
     """
     rows, window, hidden = geo.block_size, geo.window, geo.hidden
     return {

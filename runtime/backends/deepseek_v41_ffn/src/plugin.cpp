@@ -3,8 +3,10 @@
 #include "mirage/backends/deepseek_v41_ffn/decode_layer_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/dspark_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/sparse_attention_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/tp_world_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/main_hidden_v41.h"
 
 #include "deepseek_v41_ffn_fp4_gemv.hpp"
 #include "fp4_gemv_m1.cuh"
@@ -200,6 +202,12 @@ constexpr char ffn_finish_id[] = "deepseek_v41.ffn_finish.v1";
 constexpr char final_norm_id[] = "deepseek_v41.final_norm.v1";
 constexpr char lm_head_id[] = "deepseek_v41.lm_head.v1";
 constexpr char greedy_id[] = "deepseek_v41.greedy_argmax.v1";
+// M6 (docs/plans/deepseek-v41-dspark-drafter.md §1): the DSpark target row
+// main_hidden = cat(mean_hc(h_37), mean_hc(h_38), mean_hc(h_39)) from the hc
+// stream at the three target layers' attention inputs. Replicated at TP4
+// (the hc stream is), so it is a plain resident op like final_norm: no split
+// view, no collective, no workspace (main_hidden_v41.h).
+constexpr char tp4_main_hidden_id[] = "deepseek_v41.main_hidden.tp4_local.v1";
 constexpr char quantization_id[] = "fp4-e2m1-ue8m0-group32-v1";
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t intermediate = 2304;
@@ -442,6 +450,7 @@ enum class ResidentOperation : unsigned {
   final_norm,
   lm_head,
   greedy,
+  main_hidden,
   unsupported
 };
 ResidentOperation operation(const ResidentNodeDescriptorV1& node) noexcept {
@@ -467,6 +476,7 @@ ResidentOperation operation(const ResidentNodeDescriptorV1& node) noexcept {
   if (same(node.kernel_id, lm_head_id) || local == LocalKind::lm_head)
     return ResidentOperation::lm_head;
   if (same(node.kernel_id, greedy_id)) return ResidentOperation::greedy;
+  if (same(node.kernel_id, tp4_main_hidden_id)) return ResidentOperation::main_hidden;
   return ResidentOperation::unsupported;
 }
 
@@ -603,9 +613,16 @@ bool rank_views(const ResidentNodeDescriptorV1& node, std::uint32_t rank,
   return split == expected;
 }
 
+// DSpark drafter nodes (module M3b): ids, workspace and validate_dspark.
+#include "plugin_dspark_nodes_v41.inc"
+
 bool validate_resident(const ResidentNodeDescriptorV1* node,
                        const char** reason) noexcept {
   if (reason != nullptr) *reason = nullptr;
+  // The drafter's own contracts (row counts from the buffer shapes, not the
+  // token capacity below).
+  if (node != nullptr && dspark_kind(node->kernel_id) != DsparkKind::none)
+    return validate_dspark(node, reason);
   if (node == nullptr || node->operation_id == nullptr ||
       *node->operation_id == '\0' || !same(node->target_sm, "sm_121") ||
       node->workspace_alignment != 256 ||
@@ -1059,6 +1076,23 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
                 capacity * 8, capacity)) {
       return reject(reason, "DeepSeek greedy contract differs");
     }
+  } else if (op == ResidentOperation::main_hidden) {
+    // Inputs: the hc stream ([capacity, 4, hidden] BF16) at the attention
+    // input of layers 37, 38, 39 in that order; output: [capacity, 3 hidden].
+    constexpr std::size_t thirds = MIRAGE_V41_MAIN_HIDDEN_THIRDS;
+    if (node->workspace_bytes != 0 || node->input_count != thirds ||
+        node->output_count != 1 || node->mutable_state_count != 0 ||
+        node->resident_operand_count != 0 ||
+        !matrix(node->outputs[0], ScalarType::bf16,
+                capacity * thirds * hidden * 2, capacity, thirds * hidden)) {
+      return reject(reason, "DeepSeek main_hidden contract differs");
+    }
+    for (std::size_t index = 0; index < thirds; ++index) {
+      if (!tensor3(node->inputs[index], ScalarType::bf16,
+                   capacity * 4 * hidden * 2, capacity, 4, hidden)) {
+        return reject(reason, "DeepSeek main_hidden contract differs");
+      }
+    }
   }
   for (std::size_t index = 0; index < node->resident_operand_count; ++index) {
     if (!aligned_operand(node->resident_operands[index])) {
@@ -1439,10 +1473,23 @@ void* create_resident(const void* opaque,
   bool need_ffn_prepare{}, need_router{}, need_shared{};
   std::array<bool, lookahead_layers> present_routers{};
   bool need_combine{}, need_ffn_finish{}, need_final_norm{}, need_lm_head{}, need_greedy{};
+  bool need_dspark{};
   std::size_t token_capacity{};
   std::array<bool, 2> needed_engram_tables{};
   for (std::size_t index = 0; index < count; ++index) {
     if (!validate_resident(nodes[index], reason)) return nullptr;
+    // DSpark drafter nodes (rank-local TP4 Plan): their rows come from the buffer
+    // shapes; they load the attention-side kernels below.
+    if (const auto dspark = dspark_kind(nodes[index]->kernel_id); dspark != DsparkKind::none) {
+      if (world != 4 ||
+          !rank_views(*nodes[index], activation->tensor_parallel_rank,
+                      dspark == DsparkKind::attention ? 7U : 0U)) {
+        reject(reason, "DeepSeek dspark node needs this rank's TP4 activation and views");
+        return nullptr;
+      }
+      need_dspark = true;
+      continue;
+    }
     const auto capacity = static_cast<std::size_t>(nodes[index]->inputs[0].shape[0]);
     if (token_capacity != 0 && capacity != token_capacity) {
       return reject(reason, "DeepSeek resident capacities differ"), nullptr;
@@ -1470,6 +1517,10 @@ void* create_resident(const void* opaque,
          op == ResidentOperation::streamed_engram || op == ResidentOperation::attention ||
          op == ResidentOperation::lm_head)) {
       reject(reason, "DeepSeek TP execution requires the rank-local Plan");
+      return nullptr;
+    }
+    if (op == ResidentOperation::main_hidden && (!local || world != 4)) {
+      reject(reason, "DeepSeek main_hidden export belongs to the TP4 rank Plan");
       return nullptr;
     }
     // The Plan's positions: a sparse layer's compressed rows times its ratio.
@@ -1521,6 +1572,10 @@ void* create_resident(const void* opaque,
     need_lm_head |= op == ResidentOperation::lm_head;
     need_greedy |= op == ResidentOperation::greedy;
   }
+  // A drafter-only Plan sizes cuBLAS as a C1 node (its attention workspace
+  // starts with the same 4 MiB); the attention-side kernels serve both.
+  if (need_dspark && token_capacity == 0) token_capacity = 1;
+  const bool need_attention_kernels = need_attention || need_dspark;
   // TP: rank 0 reads every Engram row (both tables stay on its host, P1) and
   // the BF16 all-reduce hands them to the other ranks, which bind no row store.
   const bool reads_engram = !local || activation->tensor_parallel_rank == 0;
@@ -1564,7 +1619,7 @@ void* create_resident(const void* opaque,
          mirage_v41_sparse_attention_prepare() != cudaSuccess)) {
       return reject(reason, "DeepSeek TP local-half kernels preload failed"), nullptr;
     }
-    if (world == 4 && need_attention && instance->aot_fp8_gemm) {
+    if (world == 4 && need_attention_kernels && instance->aot_fp8_gemm) {
       return reject(reason, "DeepSeek TP4 wo_b (K 2048) has no admitted cubin: "
                             "unset MIRAGE_V41_AOT_FP8_GEMM"), nullptr;
     }
@@ -1588,7 +1643,7 @@ void* create_resident(const void* opaque,
       return cuModuleGetFunction(&function, instance->modules[0], name) == CUDA_SUCCESS &&
              cuFuncLoad(function) == CUDA_SUCCESS;
     };
-    const bool need_mhc = need_attention || need_ffn_prepare || need_final_norm;
+    const bool need_mhc = need_attention_kernels || need_ffn_prepare || need_final_norm;
     if ((need_embedding &&
          !get(instance->embedding, "deepseek_v41_embedding_expand")) ||
         (need_greedy &&
@@ -1613,7 +1668,7 @@ void* create_resident(const void* opaque,
          (!get(instance->scale_mhc, "deepseek_v41_scale_mhc") ||
           !get(instance->hc_pre, "deepseek_v41_hc_pre") ||
           !get(instance->rmsnorm, "deepseek_v41_rmsnorm"))) ||
-        (need_attention &&
+        (need_attention_kernels &&
          (!get(instance->sum_bf16_pair, "deepseek_v41_sum_bf16_pair") ||
           !get(instance->hc_post, "deepseek_v41_hc_post") ||
           !get(instance->base_rope, "deepseek_v41_base_rope") ||
@@ -1650,7 +1705,7 @@ void* create_resident(const void* opaque,
          cuFuncLoad(instance->c16_candidate_mask) != CUDA_SUCCESS)) {
       return reject(reason, "DeepSeek C16 glue preload failed"), nullptr;
     }
-    if (((need_shared || need_attention) &&
+    if (((need_shared || need_attention_kernels) &&
          !load_function(instance->modules[1], instance->quant_hidden,
                         e::quant_hidden_cubin, "act_quant_kernel__kernel", 2048)) ||
         (need_shared &&
@@ -1662,7 +1717,7 @@ void* create_resident(const void* opaque,
                          e::shared_down_cubin, "fp8_gemm_kernel__kernel", 10240)))) {
       return reject(reason, "DeepSeek shared function preload failed"), nullptr;
     }
-    if (need_attention &&
+    if (need_attention_kernels &&
         (!load_function(instance->modules[5], instance->quant_q_lora,
                         e::quant_q_lora_cubin, "act_quant_kernel__kernel", 2048) ||
          !load_function(instance->modules[6], instance->quant_o_lora,
@@ -1723,7 +1778,7 @@ void* create_resident(const void* opaque,
                        e::mhc_cubin, "hc_split_sinkhorn_kernel__kernel")) {
       return reject(reason, "DeepSeek mHC function preload failed"), nullptr;
     }
-    if ((need_router || need_attention || need_ffn_prepare || need_lm_head) &&
+    if ((need_router || need_attention_kernels || need_ffn_prepare || need_lm_head) &&
         !prepare_blas(*instance)) {
       return reject(reason, "DeepSeek BLAS warmup failed"), nullptr;
     }
@@ -2760,6 +2815,9 @@ std::int32_t launch_attention_local(ResidentInstance& instance,
   return ok ? tp2_success : tp2_failure;
 }
 
+// DSpark drafter nodes (module M3b): launch_dspark.
+#include "plugin_dspark_launch_v41.inc"
+
 std::int32_t launch_resident(void* opaque,
                              const ResidentLaunchV1* request) noexcept {
   constexpr auto invalid = static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
@@ -2770,11 +2828,14 @@ std::int32_t launch_resident(void* opaque,
   if (instance == nullptr || request == nullptr || request->descriptor == nullptr)
     return invalid;
   if (!validate_resident(request->descriptor, nullptr)) return incompatible;
-  if (!launch_shape(*request)) return invalid;
+  // The drafter's nodes: tokens is E (window rows), not a token capacity.
+  const auto dspark = dspark_kind(request->descriptor->kernel_id);
+  if (dspark == DsparkKind::none && !launch_shape(*request)) return invalid;
   CUcontext current{};
   if (cuCtxGetCurrent(&current) != CUDA_SUCCESS ||
       current != instance->activation.expected_context) return failure;
   const auto stream = static_cast<CUstream>(request->stream);
+  if (dspark != DsparkKind::none) return launch_dspark(*instance, *request, dspark, stream);
   const auto op = operation(*request->descriptor);
   const int tokens = static_cast<int>(request->tokens);
   if (instance->local) {
@@ -4249,6 +4310,21 @@ std::int32_t launch_resident(void* opaque,
                ? static_cast<std::int32_t>(KernelStatusV1::success)
                : failure;
   }
+  if (op == ResidentOperation::main_hidden) {
+    // One launch per target layer into its third of the row(s); the inputs
+    // are the Plan's [capacity, 4, hidden] buffers (copies contiguous), the
+    // output the [capacity, 3 hidden] export the serve reads as output 3.
+    constexpr long long hc_row_bytes = static_cast<long long>(4 * hidden * 2);
+    constexpr long long out_row_bytes = static_cast<long long>(MIRAGE_V41_MAIN_HIDDEN_WIDTH) * 2;
+    for (int third = 0; third < MIRAGE_V41_MAIN_HIDDEN_THIRDS; ++third) {
+      if (mirage_v41_main_hidden_mean(request->inputs[static_cast<std::size_t>(third)], hc_row_bytes,
+                                      tokens, request->outputs[0], out_row_bytes, third,
+                                      stream) != cudaSuccess) {
+        return failure;
+      }
+    }
+    return static_cast<std::int32_t>(KernelStatusV1::success);
+  }
   if (op == ResidentOperation::router) {
     const std::lock_guard lock(instance->submission);
     const float alpha = 1.0F, beta = 0.0F;
@@ -5313,7 +5389,8 @@ const ResidentKernelPluginV1& resident_plugin() noexcept {
                                      tp4_embedding_id, tp4_engram_id,
                                      tp4_window_attention_id, tp4_full_attention_id,
                                      tp4_reuse_attention_id, tp4_reindex_attention_id,
-                                     tp4_lm_head_id};
+                                     tp4_lm_head_id, tp4_main_hidden_id,
+                                     dspark_window_append_id, dspark_attention_id};
   static const ResidentKernelPluginV1 plugin{
       kernel_plugin_abi_v1, "mirage.deepseek_v41.layer0_ffn.resident.v1",
       ids, std::size(ids), &validate_resident, &create_resident,
