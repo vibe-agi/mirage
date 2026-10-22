@@ -2439,8 +2439,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   try {
     const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
     const bool cursor_stdio = cursor_env && std::string_view(cursor_env) == "1";
-    require(!cursor_stdio || (resident && !speculation.enabled),
-            "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving and speculation off");
+    require(!cursor_stdio || resident, "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving");
     require(!speculation.enabled || replica.can_speculate(),
             "MIRAGE_V41_SPECULATE=1 needs the verify path (this build has none)");
     if (rank.rank != 0) {

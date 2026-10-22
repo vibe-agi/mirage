@@ -776,6 +776,11 @@ class SessionReplica final {
     verify_rows_ += rows;
     usable_rows_ += pending_->drawn.size();
     if (draft_hit) ++draft_hits_;
+    if (verifies_ % 64 == 0)  // progress while serving (the close line has the totals)
+      std::fprintf(stderr, "[v41-speculation] verifies=%llu rows=%llu kept=%llu usable=%llu draft_hits=%llu\n",
+                   static_cast<unsigned long long>(verifies_), static_cast<unsigned long long>(verify_rows_),
+                   static_cast<unsigned long long>(kept_rows_), static_cast<unsigned long long>(usable_rows_),
+                   static_cast<unsigned long long>(draft_hits_));
     if (hooks_.on_verify_stats) hooks_.on_verify_stats(pending_->bound, rows, draft_hit);
   }
 
@@ -1307,9 +1312,11 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
                            SpeculationConfig speculation = {},
                            SessionStdioMode mode = SessionStdioMode::serial_v2,
                            std::optional<model_service::SessionBackendInfo::Provenance> provenance = {}) {
-  if (mode != SessionStdioMode::serial_v2 &&
-      (!replica.hooks().state_snapshot || speculation.enabled))
-    throw std::invalid_argument("cursor stdio requires resident state and speculation off");
+  // Cursor stdio needs resident state. Speculation is transparent to the
+  // cursor engine (ReplicaSlotModel::run serves accepted drafts from
+  // take_pending without a forward), so it is allowed since W0 (2026-10-22).
+  if (mode != SessionStdioMode::serial_v2 && !replica.hooks().state_snapshot)
+    throw std::invalid_argument("cursor stdio requires resident state");
   std::optional<ReplicaJointExecutor<States>> joint;
   if (mode == SessionStdioMode::cursor_v4) {
     if (!replica.hooks().joint_step || !replica.hooks().joint_abort)
