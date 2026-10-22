@@ -158,7 +158,8 @@ def test_tp4_views_are_the_official_world4_shards(native, plans, rank):
     inspection, contract = native
     plan = plans[rank]
     validation = validate_model_plan(plan)
-    assert (validation.node_count, validation.routed_domain_count) == (207, 40)
+    # 207 target nodes + the M6 main_hidden export node.
+    assert (validation.node_count, validation.routed_domain_count) == (208, 40)
     observed = {v["view_id"]: (v["dtype"], tuple(v["shape"])) for v in plan["resident_operands"]
                 if v["view_id"] not in {"resident.engram.token_map", "resident.engram.primes",
                                         "resident.engram.offsets", "resident.engram.multipliers",
@@ -262,6 +263,54 @@ def test_tp4_kernels_ownership_identity_and_workspace(native, plans, rank):
                              else "peer-contributes-zero-v1"),
         "attention_profile": "flash_1017_v1",
     }
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_tp4_main_hidden_export_node(native, plans, rank):
+    """M6: main_hidden = cat(mean_hc(h_37), mean_hc(h_38), mean_hc(h_39)) as output 3.
+
+    h_L is the hc stream at layer L's attention input, i.e. layer L-1's output
+    buffer (37..39 are not Engram layers). The node is appended after the head
+    so every pre-existing node ordinal and output ordinal is unchanged; the
+    plan carries the fourth output through the schema-2 named list.
+    """
+    _, contract = native
+    plan = plans[rank]
+    assert plan["schema_version"] == 2
+    assert plan["outputs"] == [
+        {"name": "final_hidden", "buffer_id": "output.final_hidden"},
+        {"name": "logits", "buffer_id": "output.logits"},
+        {"name": "greedy_token", "buffer_id": "output.greedy_token"},
+        {"name": "main_hidden", "buffer_id": "output.main_hidden"}]
+    nodes = plan["nodes"]
+    ids = [node["node_id"] for node in nodes]
+    assert ids[-4:] == ["final_norm", "lm_head", "greedy", "main_hidden"]
+    assert ids.index("main_hidden") == 207
+    export = nodes[-1]
+    assert export["kernel_id"] == "deepseek_v41.main_hidden.tp4_local.v1"
+    assert export["kernel_plugin_abi"] == 1 and export["node_kind"] == "resident"
+    assert export["inputs"] == [f"activation.layer.{layer - 1}.output" for layer in (37, 38, 39)]
+    assert export["outputs"] == ["output.main_hidden"]
+    assert export["mutable_state"] == [] and export["resident_views"] == []
+    assert export["dependencies"] == ["layer.38.ffn_finish"]
+    assert (export["workspace_bytes"], export["workspace_alignment"]) == (0, 256)
+    buffers = {b["buffer_id"]: b for b in plan["buffers"]}
+    out = buffers["output.main_hidden"]
+    assert (out["dtype"], out["shape"], out["storage"], out["bytes"]) == (
+        "bf16", [1, 15360], "output", 30720)
+    assert out["element_strides"] == [15360, 1]
+    for layer in (37, 38, 39):
+        source = buffers[f"activation.layer.{layer - 1}.output"]
+        assert (source["dtype"], source["shape"], source["storage"]) == ("bf16", [1, 4, 5120], "scratch")
+        assert source["live_through"] == 207  # kept live until the export node
+    assert contract.dspark_target_layer_ids == (37, 38, 39)
+    assert 37 not in contract.engram_layer_ids and 38 not in contract.engram_layer_ids
+    # The export changes nothing upstream: the 207 target nodes are the same
+    # records a plan without the export would carry (digest impact is the new
+    # buffer, node and liveness only).
+    assert all("main_hidden" not in node["inputs"] for node in nodes[:-1])
+    with pytest.raises(MirageError):
+        validate_model_plan({**plan, "outputs": plan["outputs"][:3]})
 
 
 def test_tp4_ranks_share_the_graph_except_rank_fields(plans):
