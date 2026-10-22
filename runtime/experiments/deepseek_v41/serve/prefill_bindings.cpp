@@ -1114,10 +1114,17 @@ class V41Model final : public JointModelPort {
     const char* reason = nullptr;
     attention_module_ = mirage_v41_prefill_create(&reason);
     check(attention_module_ != nullptr, std::string("V5 create failed: ") + (reason ? reason : "?"));
-    for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer)
+    for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer) {
       check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer), static_cast<int>(config_.sub_chunk_rows)) <=
                 layout_.phase_bytes,
             "V5 span workspace exceeds the phase region at layer " + std::to_string(layer));
+      // Verify spans (<= max_span_rows rows) carve extra scratch for the few-row
+      // kernels (the sparse twin's scores): fail at start, not at the first verify.
+      for (std::size_t rows = 1; rows <= max_span_rows; ++rows)
+        check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer), static_cast<int>(rows)) <=
+                  layout_.phase_bytes,
+              "V5 verify-span workspace exceeds the phase region at layer " + std::to_string(layer));
+    }
     const auto ffn_bytes =
         config_.colsplit
             ? mirage_v41_prefill_ffn_workspace_bytes_colsplit(static_cast<int>(world_), colsplit_block_bytes(world_),
