@@ -2993,6 +2993,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     } else std::cerr << "V4.1 resident diagnostics=aggregate request_stats=off" << std::endl;
     if (rank.group_target)
       std::cerr << "V4.1 TP4 readiness: target " << rank.group_target->sha256
+                << " overlay=" << (rank.group_target->overlay_sha256.empty() ? "none" : rank.group_target->overlay_sha256)
                 << " admitted natively on every rank; no frontend provenance variant exists for a TP group yet"
                 << std::endl;
     std::optional<service::SessionBackendInfo::Provenance> provenance;

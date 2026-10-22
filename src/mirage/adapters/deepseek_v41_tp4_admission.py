@@ -114,7 +114,7 @@ def derive_rule_h_mirror(budget: dict, mem_total: int) -> dict:
 
 
 def validate_target(target: dict) -> None:
-    _require(set(target) == {"schema_version", "kind", "tp_world", "architecture_profile", "model_id",
+    _require(set(target) - {"overlay"} == {"schema_version", "kind", "tp_world", "architecture_profile", "model_id",
                              "source_revision", "source_layout_sha256", "served_model", "build_plan_sha256",
                              "kernel_id", "layout_id", "layout_sha256", "quantization_id", "target_sm",
                              "code_arch", "block_bytes", "package_sha256", "activation_sha256",
@@ -128,6 +128,9 @@ def validate_target(target: dict) -> None:
     _require((target["target_sm"], target["code_arch"]) == ("sm_121", "sm_121a"), "target architecture differs")
     for name in ("package_sha256", "activation_sha256", "profile_sha256"):
         _require(len(target[name]) == WORLD, name + " needs one digest per rank")
+    if "overlay" in target:
+        from mirage.adapters.deepseek_v41_tp4_overlay import validate_overlay
+        validate_overlay(target["overlay"])
 
 
 def _validate_plan(plan: dict, target: dict, rank: int) -> None:
@@ -191,6 +194,13 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
     _require(_sha_file(activation_path) == target["activation_sha256"][rank], "activation bytes differ")
     _require(_sha_file(model_index_path) == target["package_sha256"][rank], "model index bytes differ")
     activation, model = _doc(activation_path), _doc(model_index_path)
+    if "overlay" in target:
+        resident_path = stage / "model/resident/index.json"
+        resident = _doc(resident_path)
+        _require(model["resident"]["relative_path"] == "resident/index.json" and
+                 model["resident"]["index_sha256"] == _sha_file(resident_path) and
+                 resident["pack_sha256"] == target["overlay"]["resident_pack_sha256"][rank],
+                 "overlay resident pack differs from target")
     plan_sha, plan = _sha_file(stage / "model" / "plan.json"), _doc(stage / "model" / "plan.json")
     _validate_plan(plan, target, rank)
     control = _doc(stage / "control.json")

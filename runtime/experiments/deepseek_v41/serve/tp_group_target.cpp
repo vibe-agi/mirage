@@ -64,7 +64,9 @@ std::string file_bytes(const fs::path& path) {
 }
 
 TpGroupTarget target_from_json(const Json& value) {
-  fields(value, {"schema_version", "kind", "tp_world", "architecture_profile", "model_id", "source_revision",
+  auto base = value;
+  base.erase("overlay");
+  fields(base, {"schema_version", "kind", "tp_world", "architecture_profile", "model_id", "source_revision",
                  "source_layout_sha256", "served_model", "build_plan_sha256", "kernel_id", "layout_id",
                  "layout_sha256", "quantization_id", "target_sm", "code_arch", "block_bytes", "package_sha256",
                  "activation_sha256", "profile_sha256", "release_build_id"},
@@ -111,6 +113,22 @@ TpGroupTarget target_from_json(const Json& value) {
               t.quantization_id == format.quantization_id && t.block_bytes == format.slot_bytes,
           "routed Expert format is not the admitted colsplit4 format (" + std::string(format.kernel_id) + ")");
   require(t.target_sm == "sm_121" && t.code_arch == "sm_121a", "target architecture differs");
+  if (value.contains("overlay")) {
+    const auto& overlay = value.at("overlay");
+    fields(overlay, {"model_id", "revision", "filename", "sha256", "resident_pack_sha256"}, "overlay");
+    require(overlay.at("model_id") == "drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated" &&
+                overlay.at("revision") == "1aa2ab915d75d7686ce28274877e764769552662" &&
+                overlay.at("filename") == "wo_b_l10_35_1017.safetensors" &&
+                overlay.at("sha256") == "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864",
+            "overlay is not the pinned 1017 patch");
+    const auto& packs = overlay.at("resident_pack_sha256");
+    require(packs.is_array() && packs.size() == 4, "overlay needs four resident packs");
+    for (const auto& pin : packs) {
+      require(hex64(pin), "overlay resident digest differs");
+      t.overlay_resident_sha256.push_back(pin.get<std::string>());
+    }
+    t.overlay_sha256 = overlay.at("sha256").get<std::string>();
+  }
   t.sha256 = canonical_sha(value);
   return t;
 }
@@ -297,6 +315,13 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
   const auto model_index_path = stage / "model" / "model.index.json";
   require(bytes_sha(model_index_path) == target.package_sha256.at(rank), "model index bytes differ from the target");
   const auto activation = doc(activation_path), model = doc(model_index_path);
+  if (!target.overlay_sha256.empty()) {
+    const auto path = stage / "model/resident/index.json";
+    require(model.at("resident").at("relative_path") == "resident/index.json" &&
+                model.at("resident").at("index_sha256") == bytes_sha(path) &&
+                doc(path).at("pack_sha256") == target.overlay_resident_sha256.at(rank),
+            "overlay resident pack differs from target");
+  }
   const auto plan_sha = bytes_sha(stage / "model" / "plan.json");
   const auto plan = doc(stage / "model" / "plan.json");
   validate_plan(plan, target, rank);

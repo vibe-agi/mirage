@@ -160,8 +160,10 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
   const auto plan_sha = bytes_sha(stage / "model/plan.json");
   const auto expert = "experts/rank" + std::to_string(rank) + "/index.json";
   write(stage / "model" / expert, index);
+  write(stage / "model/resident/index.json", J{{"pack_sha256", std::string(64, char('0' + rank))}});
   J model{{"schema_version", 1}, {"package_kind", "mirage-model-execution-package"}, {"identity", plan["identity"]},
           {"plan", {{"relative_path", "plan.json"}, {"index_sha256", plan_sha}}},
+          {"resident", {{"relative_path", "resident/index.json"}, {"index_sha256", bytes_sha(stage / "model/resident/index.json")}}},
           {"experts", J::array({{{"owner", "rank" + std::to_string(rank)}, {"relative_path", expert},
                                   {"index_sha256", bytes_sha(stage / "model" / expert)}}})},
           {"totals", {{"expert_blocks", 15360}}}};
@@ -288,6 +290,21 @@ int main() {
     check(rewritten, "control.json replaced during registration");
   }
   // Target schema.
+  {
+    auto group = make_group(root);
+    group.target["overlay"] = {{"model_id", "drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated"},
+      {"revision", "1aa2ab915d75d7686ce28274877e764769552662"}, {"filename", "wo_b_l10_35_1017.safetensors"},
+      {"sha256", "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"},
+      {"resident_pack_sha256", J::array({std::string(64,'0'),std::string(64,'1'),std::string(64,'2'),std::string(64,'3')})}};
+    write(group.target_path(), group.target);
+    for (unsigned r=0; r<4; ++r) check(admits(group,r), "patched rank admitted");
+    group.target["overlay"]["resident_pack_sha256"][0] = std::string(64,'f');
+    write(group.target_path(), group.target);
+    check(!admits(group,0), "wrong overlay resident pack rejected");
+    group.target["overlay"]["sha256"] = std::string(64,'0');
+    write(group.target_path(), group.target);
+    check(!admits(group,1), "wrong patch release rejected");
+  }
   // MIRAGE_TP4_FIXTURE_DIR keeps one admitted group (tp4/tp4_target.py
   // must rebuild the same target.json from its stages).
   if (const char* keep = std::getenv("MIRAGE_TP4_FIXTURE_DIR"); keep != nullptr && *keep != '\0')

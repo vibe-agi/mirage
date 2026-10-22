@@ -59,7 +59,7 @@ def build(stages: list[Path], serve: Path) -> dict:
         if same != (first["control"]["build_plan_sha256"], identity["source_layout_sha256"],
                     first["index"]["quantization"]["layout_sha256"], EXPERT_FORMAT["kernel_id"]):
             raise SystemExit("the four stages are not one TP4 build of the admitted Expert format")
-    return {
+    target = {
         "schema_version": 1, "kind": KIND, "tp_world": 4,
         "architecture_profile": "deepseek-v41-flash-1017-mxfp4-sm121a-v1",
         "model_id": identity["model_id"], "source_revision": identity["revision"],
@@ -73,6 +73,18 @@ def build(stages: list[Path], serve: Path) -> dict:
         "profile_sha256": [row["profile"]["profile_sha256"] for row in rows],
         "release_build_id": sha_bytes(serve),
     }
+    overlays = [stage / "overlay.json" for stage in stages]
+    if any(path.exists() for path in overlays):
+        if not all(path.exists() for path in overlays):
+            raise SystemExit("overlay must be present on all four ranks")
+        receipts = [read(path) for path in overlays]
+        patch = receipts[0]["patch"]
+        for rank, receipt in enumerate(receipts):
+            resident = read(stages[rank] / "model/resident/index.json")
+            if receipt["tp_rank"] != rank or receipt["patch"] != patch or receipt["resident_pack_sha256"] != resident["pack_sha256"]:
+                raise SystemExit("overlay receipt differs from the rank resident package")
+        target["overlay"] = {**patch, "resident_pack_sha256": [r["resident_pack_sha256"] for r in receipts]}
+    return target
 
 
 def main() -> None:

@@ -14,6 +14,7 @@
 // package_sha256[tp_world] (model/model.index.json bytes),
 // activation_sha256[tp_world] (activation.json bytes),
 // profile_sha256[tp_world] (tp4-profile.json self digest), release_build_id.
+// Optional overlay pins the 1017 wo_b patch and each resulting resident pack.
 #pragma once
 
 #include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
@@ -33,6 +34,8 @@ struct TpGroupTarget final {
   std::string architecture_profile, model_id, source_revision, source_layout_sha256, served_model;
   std::string build_plan_sha256, kernel_id, layout_id, layout_sha256, quantization_id;
   std::string target_sm, code_arch, release_build_id;
+  std::string overlay_sha256;
+  std::vector<std::string> overlay_resident_sha256;
   std::uint64_t block_bytes{};
   std::vector<std::string> package_sha256, activation_sha256, profile_sha256;
   std::string sha256;  // canonical (sorted, compact) digest of the document
