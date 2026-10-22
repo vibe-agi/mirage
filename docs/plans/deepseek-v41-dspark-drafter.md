@@ -206,9 +206,16 @@ free; **verify rows must stay row-identical to one-row decode** (spec doc §1).
 
 ### 5.4 Choosing k and the fallback
 
-- k = the largest k ≤ 5 with `∏_{i<k} sigmoid(c_i) ≥ 0.1` (the reference stacks' `conf:0.1` running
-  survival cap); c_i belongs to draft d_{i+1}. Then the replica's caps: `max_verify_rows` (6), slot
-  capacity, next checkpoint boundary.
+- Survival of the prefix of length j: `a_j = ∏_{i<j} sigmoid(c_i)` (the paper's confidence head is a
+  sigmoid of a linear projection over `[h_k ; W_1[x_{k-1}]]`, calibrated per position by Sequential
+  Temperature Scaling at training time; the serve applies the sigmoid only). c_i belongs to draft d_{i+1}.
+- **k rule (updated 2026-10-22 from arXiv 2607.05147 §scheduler, SGLang's production rule):** at batch
+  size 1 choose k ∈ 0..5 maximising the expected tokens per unit time
+  `(1 + Σ_{j≤k} a_j) / T(k)`, where T(0) is the plain decode step time and T(k) the verify-step time at
+  k + 1 rows (drafter step + verify span + protocol), **self-measured** by the serve as an EMA per k from
+  the step trace (seeded from the W0/W1 phase split: T(0) ≈ 30 ms, T(k) ≈ T_verify(k+1 rows) + T_draft).
+  The former `∏ ≥ 0.1` cap stays only as a sanity bound (never draft below it). Then the replica's caps:
+  `max_verify_rows` (6), slot capacity, next checkpoint boundary.
 - k = 0 → the normal one-row decode (no verify), which still appends its row to the drafter.
 - The C′ controller (`adaptive_spec.hpp`) keeps its fault-gate role; its EMA k is replaced by the
   confidence cap (its `observe(accepted, drafted, draft_hit)` stays for reporting).
