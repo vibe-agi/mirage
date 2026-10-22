@@ -126,6 +126,13 @@ class ModelRuntime final {
   // (e.g. a layer-major prefill). Read-only; valid for the Runtime's life.
   // Throws ModelRuntimeError(invalid_plan) when the Plan has no such view.
   [[nodiscard]] BufferView resident_view(std::string_view view_id) const;
+  // The same view as a SharedOperandBinding for another ModelRuntime of this
+  // process to borrow (a Package whose root declares it under shared_operands,
+  // e.g. the DSpark drafter's target embedding/head quarters): the Plugins'
+  // pointer, the Plan descriptor, and the owner of the bytes, which the
+  // borrower retains for its whole life. Throws ModelRuntimeError(invalid_plan)
+  // when the Plan has no such view.
+  [[nodiscard]] SharedOperandBinding export_operand(std::string_view view_id) const;
   // Optional, before the first open_session(): each Resident node running one
   // of `kernel_ids` that directly follows a routed node, and shares no Plan
   // buffer with it, is launched on a per-session side stream when the routed

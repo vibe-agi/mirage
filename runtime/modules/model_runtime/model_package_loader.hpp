@@ -59,12 +59,16 @@ struct ModelArtifactFactory {
 // The caller keeps one device/context current through activation and sessions.
 // Optional bank payload admission reserves states.max_reserved_bytes plus
 // physical arena alignment slack; ModelRuntime checks its exact payload.
+// `shared`: the bindings of the Plan operands the root index declares under
+// shared_operands (another ModelRuntime's export_operand of this process);
+// the declared set and the bound set must be equal, descriptors must match.
 [[nodiscard]] std::unique_ptr<ModelRuntime> activate_model_package(
     const std::filesystem::path& activation_manifest, KernelRegistry& kernels,
     std::shared_ptr<ExecutionPlatform> platform,
     const ExpertStoreFactory* expert_store_factory = nullptr,
     const ResidentImageFactory* resident_image_factory = nullptr,
     const ModelArtifactFactory* artifact_factory = nullptr,
-    ConversationStateConfig states = {});
+    ConversationStateConfig states = {},
+    std::span<const SharedOperandBinding> shared = {});
 
 }  // namespace mirage::model_runtime_candidate

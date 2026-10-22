@@ -340,7 +340,8 @@ void validate_graph(const PlanSpec& plan) {
 PlanSpec project_model_plan(const Json& input, const Json& resident,
                            const std::span<const ExpertPoolKey> pools,
                            const std::size_t max_sessions,
-                           const std::uint64_t max_positions) {
+                           const std::uint64_t max_positions,
+                           const std::span<const SharedOperandBinding> shared) {
   fields(input, {"schema_version", "plan_kind", "identity", "limits", "buffers",
                  "resident_operands", "nodes", "routed_domains", "outputs"});
   const auto schema = unsigned_integer(input.at("schema_version"));
@@ -378,7 +379,23 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
   const auto index_ids = ordinals(resident.at("views"), "view_id");
   require(!buffer_ids.empty() && !operand_ids.empty() && !node_ids.empty() &&
               !index_ids.empty(), "Model Package has an empty required record array");
-  require(operand_ids.size() == index_ids.size(), "Plan/Resident view closure differs");
+  // Shared operands: Plan operands another Package's bytes serve. Each binding
+  // names a Plan operand that is not a Resident view; the closure is exact.
+  std::map<std::string, const SharedOperandBinding*> shared_by_id;
+  for (const auto& binding : shared) {
+    require(!binding.view_id.empty() && binding.view_id.find('\0') == std::string::npos &&
+                binding.device != nullptr && binding.bytes != 0 && binding.owner != nullptr &&
+                binding.rank != 0 && binding.rank <= 4,
+            "Model Package shared operand binding is incomplete");
+    require(shared_by_id.emplace(binding.view_id, &binding).second,
+            "Model Package repeats a shared operand binding");
+    require(!index_ids.contains(binding.view_id),
+            "Model Package shared operand is also a Resident view");
+    require(operand_ids.contains(binding.view_id),
+            "Model Package shared operand binding is unused by the Plan");
+  }
+  require(operand_ids.size() == add(index_ids.size(), shared_by_id.size()),
+          "Plan/Resident view closure differs");
   const auto pack_alignment = alignment(resident.at("alignment"));
   const auto pack_bytes = number(resident.at("pack_bytes"));
   const auto data_bytes = number(resident.at("data_bytes"));
@@ -429,7 +446,23 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
   for (const auto& row : input.at("resident_operands")) {
     fields(row, {"view_id", "dtype", "element_bytes", "shape", "element_strides", "bytes"});
     validate_tensor(row, "bytes");
-    const auto& view = resident.at("views").at(index_ids.at(row.at("view_id")));
+    const auto& view_id = identifier(row.at("view_id"));
+    if (const auto found = shared_by_id.find(view_id); found != shared_by_id.end()) {
+      // The borrowing descriptor equals the lender's, field for field.
+      const auto& binding = *found->second;
+      const auto shape = axes(row.at("shape"));
+      const auto strides = axes(row.at("element_strides"));
+      require(dtype(row.at("dtype")) == binding.dtype &&
+                  static_cast<std::uint32_t>(row.at("shape").size()) == binding.rank &&
+                  shape == binding.shape && strides == binding.element_strides &&
+                  number(row.at("bytes")) == binding.bytes,
+              "Plan/shared operand descriptors differ");
+      result.resident_operands.push_back(ResidentOperandSpec{
+          view_id, 0, binding.bytes, binding.dtype, binding.rank, shape, strides, true});
+      continue;
+    }
+    require(index_ids.contains(view_id), "Plan operand has no Resident view or shared binding");
+    const auto& view = resident.at("views").at(index_ids.at(view_id));
     for (const auto* name : {"dtype", "element_bytes", "shape", "element_strides"}) {
       require(row.at(name) == view.at(name), "Plan/Resident tensor descriptors differ");
     }
@@ -438,7 +471,7 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
     result.resident_operands.push_back(ResidentOperandSpec{
         row.at("view_id"), number(view.at("offset")), number(view.at("length")),
         dtype(row.at("dtype")), static_cast<std::uint32_t>(row.at("shape").size()),
-        axes(row.at("shape")), axes(row.at("element_strides"))});
+        axes(row.at("shape")), axes(row.at("element_strides")), false});
   }
   const std::map<std::string, NodeKind> kinds{
       {"resident", NodeKind::resident}, {"router", NodeKind::router},

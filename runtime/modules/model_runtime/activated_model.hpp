@@ -45,6 +45,26 @@ struct ResidentOperandSpec {
   std::uint32_t rank;
   std::array<std::int64_t, 4> shape{};
   std::array<std::int64_t, 4> element_strides{};
+  // Bound outside this Package's Resident image (the root index's
+  // shared_operands): offset is 0 and the Plugins' pointer comes from the
+  // activation's SharedOperandBinding of the same view_id.
+  bool shared{false};
+};
+
+// A Resident view of one ModelRuntime handed to another of the same process
+// (ModelRuntime::export_operand -> activation of the borrowing Package): the
+// pointer exactly as its own Plugins receive it, its Plan descriptor, and the
+// owner that keeps the bytes alive for the borrower's life. The borrowing
+// Plan's operand descriptor must equal this one field for field.
+struct SharedOperandBinding {
+  std::string view_id;
+  const void* device{nullptr};
+  std::size_t bytes{0};
+  ScalarType dtype{ScalarType::unknown};
+  std::uint32_t rank{0};
+  std::array<std::int64_t, 4> shape{};
+  std::array<std::int64_t, 4> element_strides{};
+  std::shared_ptr<const void> owner;
 };
 
 struct NodeSpec {
@@ -106,6 +126,10 @@ struct ResidentImage {
 struct ActivatedModel {
   PlanSpec plan;
   ResidentImage resident;
+  // One binding per Plan operand marked `shared`, none else (validated by
+  // ModelRuntime::activate; the Package loader checks the root declaration).
+  // Defaulted so two-member aggregate initializations stay warning-free.
+  std::vector<SharedOperandBinding> shared_operands{};
 };
 
 }  // namespace mirage::model_runtime_candidate

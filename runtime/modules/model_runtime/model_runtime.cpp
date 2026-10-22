@@ -668,6 +668,8 @@ struct detail::ModelRuntimeState {
   ActivatedModel model;
   std::shared_ptr<ExecutionPlatform> platform;
   std::vector<std::shared_ptr<ExpertStorePort>> stores;
+  // Per Plan operand, the pointer the Plugins receive (bind_operands).
+  std::vector<const void*> operand_pointers;
   std::vector<BufferLocation> locations;
   std::vector<CompiledNode> nodes;
   std::vector<ResidentActivation> resident_activations;
@@ -776,14 +778,41 @@ void validate_plan_shape(const ActivatedModel& model,
     }
   }
 
+  std::vector<bool> binding_used(model.shared_operands.size(), false);
   for (std::size_t index = 0; index < plan.resident_operands.size(); ++index) {
     const auto& operand = plan.resident_operands[index];
     if (operand.view_id.empty() || operand.bytes == 0 || operand.rank == 0 ||
         operand.rank > 4 ||
-        checked_add(operand.offset, operand.bytes, "Resident operand") >
-            model.resident.bytes) {
+        (operand.shared ? operand.offset != 0
+                        : checked_add(operand.offset, operand.bytes, "Resident operand") >
+                              model.resident.bytes)) {
       throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
                               "Resident operand descriptor is invalid");
+    }
+    if (operand.shared) {
+      // Exactly one binding, equal field for field, with live bytes.
+      std::size_t matches = 0;
+      for (std::size_t slot = 0; slot < model.shared_operands.size(); ++slot) {
+        const auto& binding = model.shared_operands[slot];
+        if (binding.view_id != operand.view_id) continue;
+        if (binding_used[slot] || binding.device == nullptr || binding.owner.use_count() == 0 ||
+            binding.bytes != operand.bytes || binding.dtype != operand.dtype ||
+            binding.rank != operand.rank || binding.shape != operand.shape ||
+            binding.element_strides != operand.element_strides ||
+            binding.bytes > UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(binding.device)) {
+          throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                                  "shared operand binding differs from its Plan operand: " +
+                                      operand.view_id);
+        }
+        binding_used[slot] = true;
+        ++matches;
+      }
+      if (matches != 1) {
+        throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                                (matches == 0 ? "shared operand has no binding: "
+                                              : "shared operand has several bindings: ") +
+                                    operand.view_id);
+      }
     }
     for (std::size_t extent = 0; extent < operand.rank; ++extent) {
       if (operand.shape[extent] <= 0 || operand.element_strides[extent] <= 0) {
@@ -810,6 +839,7 @@ void validate_plan_shape(const ActivatedModel& model,
         throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
                                 "Model Plan repeats a Resident view ID");
       }
+      if (operand.shared || candidate.shared) continue;  // not in this image
       const auto operand_end = operand.offset + operand.bytes;
       const auto candidate_end =
           checked_add(candidate.offset, candidate.bytes, "Resident operand");
@@ -819,6 +849,10 @@ void validate_plan_shape(const ActivatedModel& model,
                                 "Resident operand views overlap");
       }
     }
+  }
+  if (std::find(binding_used.begin(), binding_used.end(), false) != binding_used.end()) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                            "shared operand binding is unused by the Plan");
   }
   if (model.resident.bytes != 0 &&
       (model.resident.device_base == nullptr || model.resident.owner.use_count() == 0)) {
@@ -1017,6 +1051,28 @@ void validate_plan_shape(const ActivatedModel& model,
         (plan.nodes[index].kind == NodeKind::routed_expert) != expert_seen[index]) {
       throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
                               "routed node/domain closure differs");
+    }
+  }
+}
+
+// The Plugins' pointer of every Resident operand: this image's base + offset,
+// or the shared binding's pointer (validated above: exactly one per operand).
+void bind_operands(detail::ModelRuntimeState& state) {
+  const auto& plan = state.model.plan;
+  state.operand_pointers.resize(plan.resident_operands.size(), nullptr);
+  for (std::size_t index = 0; index < plan.resident_operands.size(); ++index) {
+    const auto& operand = plan.resident_operands[index];
+    if (!operand.shared) {
+      state.operand_pointers[index] =
+          add_bytes(state.model.resident.device_base, operand.offset);
+      continue;
+    }
+    for (const auto& binding : state.model.shared_operands) {
+      if (binding.view_id == operand.view_id) state.operand_pointers[index] = binding.device;
+    }
+    if (state.operand_pointers[index] == nullptr) {
+      throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                              "shared operand has no binding: " + operand.view_id);
     }
   }
 }
@@ -1398,9 +1454,7 @@ void allocate_slots(detail::ModelRuntimeState& state) {
       for (const auto buffer : source.mutable_state)
         slot.mutable_pointers[mutable_state++] = state.buffer_device(slot, buffer);
       for (const auto operand : source.resident_operands)
-        slot.operand_pointers[operands++] = add_bytes(
-            state.model.resident.device_base,
-            state.model.plan.resident_operands[operand].offset);
+        slot.operand_pointers[operands++] = state.operand_pointers[operand];
     }
   }
 }
@@ -1440,6 +1494,7 @@ std::unique_ptr<ModelRuntime> ModelRuntime::activate(
   validate_plan_shape(model, expert_stores);
   auto state = std::make_shared<detail::ModelRuntimeState>(
       std::move(model), std::move(platform), std::move(expert_stores));
+  bind_operands(*state);
   build_layout(*state, states);
   compile_nodes(*state, kernels);
   try {
@@ -1670,15 +1725,39 @@ std::size_t ModelRuntime::enable_side_forks(const std::span<const std::string> k
 
 BufferView ModelRuntime::resident_view(const std::string_view view_id) const {
   const auto& plan = state_->model.plan;
-  for (const auto& operand : plan.resident_operands) {
+  for (std::size_t index = 0; index < plan.resident_operands.size(); ++index) {
+    const auto& operand = plan.resident_operands[index];
     if (operand.view_id != view_id) continue;
-    BufferView view{const_cast<void*>(add_bytes(state_->model.resident.device_base, operand.offset)),
+    BufferView view{const_cast<void*>(state_->operand_pointers[index]),
                     nullptr, operand.bytes, operand.dtype, operand.rank};
     for (std::size_t axis = 0; axis < 4; ++axis) {
       view.shape[axis] = operand.shape[axis];
       view.element_strides[axis] = operand.element_strides[axis];
     }
     return view;
+  }
+  throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                          "Plan has no Resident view " + std::string(view_id));
+}
+
+SharedOperandBinding ModelRuntime::export_operand(const std::string_view view_id) const {
+  const auto& plan = state_->model.plan;
+  for (std::size_t index = 0; index < plan.resident_operands.size(); ++index) {
+    const auto& operand = plan.resident_operands[index];
+    if (operand.view_id != view_id) continue;
+    std::shared_ptr<const void> owner = state_->model.resident.owner;
+    if (operand.shared) {
+      for (const auto& binding : state_->model.shared_operands) {
+        if (binding.view_id == operand.view_id) owner = binding.owner;
+      }
+    }
+    if (owner == nullptr || state_->operand_pointers[index] == nullptr) {
+      throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                              "Resident view has no retained owner: " + std::string(view_id));
+    }
+    return SharedOperandBinding{operand.view_id, state_->operand_pointers[index], operand.bytes,
+                                operand.dtype, operand.rank, operand.shape,
+                                operand.element_strides, std::move(owner)};
   }
   throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
                           "Plan has no Resident view " + std::string(view_id));

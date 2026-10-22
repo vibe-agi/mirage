@@ -1282,11 +1282,22 @@ def _parse_model_root(
     }
     if isinstance(value, dict) and "artifacts" in value:
         root_fields.add("artifacts")
+    # Optional: Plan operands this Package borrows from another Package of the
+    # same process (the DSpark drafter's target embedding/head quarters). They
+    # are absent from this Resident index; the activation binds them.
+    if isinstance(value, dict) and "shared_operands" in value:
+        root_fields.add("shared_operands")
     manifest = _object(
         value,
         "root index",
         frozenset(root_fields),
     )
+    shared = manifest.get("shared_operands", [])
+    if not isinstance(shared, list) or not shared and "shared_operands" in manifest:
+        raise MirageError("Model Package root.shared_operands must be a non-empty array")
+    shared_ids = [_string(item, f"root.shared_operands[{i}]") for i, item in enumerate(shared)]
+    if len(set(shared_ids)) != len(shared_ids):
+        raise MirageError("Model Package root contains duplicate shared operands")
     if (
         _u64(manifest["schema_version"], "root.schema_version", positive=True) != 1
         or manifest["package_kind"] != MODEL_PACKAGE_KIND_V1
@@ -1693,9 +1704,18 @@ def verify_model_package(
         raise MirageError("Resident Package Plan identity differs")
     plan_operands = plan["operands"]
     resident_views = resident_parsed["views"]
-    if set(plan_operands) != set(resident_views):
+    # Shared operands (root.shared_operands) are Plan operands the activation
+    # binds from another Package: outside this Resident closure, never a view.
+    shared = {str(item) for item in manifest.get("shared_operands", [])}
+    if shared & set(resident_views):
+        raise MirageError("Model Package shared operand is also a Resident view")
+    if not shared <= set(plan_operands):
+        raise MirageError("Model Package shared operand is not a Plan operand")
+    if set(plan_operands) != set(resident_views) | shared:
         raise MirageError("Plan/Resident view ID closure differs")
     for view_id, operand in plan_operands.items():
+        if view_id in shared:
+            continue
         view = resident_views[view_id]
         for field in (
             "dtype",

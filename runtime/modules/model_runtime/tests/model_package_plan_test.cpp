@@ -3,10 +3,14 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cstddef>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -518,10 +522,103 @@ void test_portable_plan_dataflow_and_exact_liveness_are_not_weakened() {
   fixture.plan["routed_domains"][1]["expert_id_start"] = 5;
   expect_rejected(fixture, "same-layer Expert domain overlap accepted", pools);
 }
+// Shared operands: a Plan operand another Package's bytes serve (the DSpark
+// drafter's target embedding/head quarters). It leaves the Resident closure
+// only when a binding of the same id and descriptor is given; everything else
+// about the closure stays exact.
+void test_shared_operands_leave_the_resident_closure() {
+  static const std::array<std::byte, 6> foreign{};
+  const auto owner = std::make_shared<int>(0);
+  const auto binding = [&](const char* id, std::size_t bytes = 6, const char* type = "bf16",
+                           std::int64_t extent = 3) {
+    candidate::SharedOperandBinding value{id, foreign.data(), bytes,
+                                          std::string_view(type) == "bf16" ? mirage::ScalarType::bf16
+                                                                           : mirage::ScalarType::fp32,
+                                          1, {extent, 0, 0, 0}, {1, 0, 0, 0}, owner};
+    return value;
+  };
+  // The index without gamma: pack bytes unchanged, data bytes 6.
+  const auto lender = [] {
+    auto fixture = named_output_fixture();
+    fixture.resident["views"].erase(1);
+    fixture.resident["data_bytes"] = 6;
+    fixture.resident["padding_bytes"] = 90;
+    return fixture;
+  };
+  const auto project = [](const Fixture& fixture, std::span<const candidate::SharedOperandBinding> shared) {
+    return candidate::project_model_plan(fixture.plan, fixture.resident, {}, 2, 128, shared);
+  };
+  {
+    const std::array bindings{binding("gamma")};
+    const auto result = project(lender(), bindings);
+    require(result.resident_operands.size() == 2 && result.resident_operands[0].view_id == "gamma" &&
+                result.resident_operands[0].shared && result.resident_operands[0].offset == 0 &&
+                result.resident_operands[0].bytes == 6 &&
+                result.resident_operands[0].dtype == mirage::ScalarType::bf16 &&
+                result.resident_operands[0].shape[0] == 3 && !result.resident_operands[1].shared &&
+                result.resident_operands[1].offset == 16,
+            "shared operand projection differs");
+  }
+  const auto rejects = [&](const Fixture& fixture, std::span<const candidate::SharedOperandBinding> shared,
+                           const char* message) {
+    try {
+      static_cast<void>(project(fixture, shared));
+    } catch (const std::exception&) {
+      return;
+    }
+    throw std::runtime_error(message);
+  };
+  rejects(lender(), {}, "operand without Resident view or binding accepted");
+  {
+    const std::array bindings{binding("gamma")};
+    rejects(named_output_fixture(), bindings, "binding of a Resident view accepted");
+  }
+  {
+    const std::array bindings{binding("gamma", 8)};
+    rejects(lender(), bindings, "shared operand byte mismatch accepted");
+  }
+  {
+    const std::array bindings{binding("gamma", 6, "fp32")};
+    rejects(lender(), bindings, "shared operand dtype mismatch accepted");
+  }
+  {
+    const std::array bindings{binding("gamma", 6, "bf16", 2)};
+    rejects(lender(), bindings, "shared operand shape mismatch accepted");
+  }
+  {
+    const std::array bindings{binding("gamma"), binding("stranger")};
+    rejects(lender(), bindings, "binding unused by the Plan accepted");
+  }
+  {
+    const std::array bindings{binding("gamma"), binding("gamma")};
+    rejects(lender(), bindings, "duplicate binding accepted");
+  }
+  {
+    auto incomplete = binding("gamma");
+    incomplete.device = nullptr;
+    const std::array bindings{incomplete};
+    rejects(lender(), bindings, "null binding pointer accepted");
+  }
+  {
+    auto incomplete = binding("gamma");
+    incomplete.owner.reset();
+    const std::array bindings{incomplete};
+    rejects(lender(), bindings, "unowned binding accepted");
+  }
+  {
+    // The node closure over shared operands is unchanged: an unused Plan operand
+    // (bound or not) is still rejected.
+    auto fixture = lender();
+    fixture.plan["nodes"][1]["resident_views"] = Json::array();
+    const std::array bindings{binding("gamma")};
+    rejects(fixture, bindings, "unused shared Plan operand accepted");
+  }
+}
 }  // namespace
 
 int main() {
   try {
+    test_shared_operands_leave_the_resident_closure();
     test_named_outputs_preserve_list_order_and_graph();
     test_named_outputs_accept_a_single_produced_output();
     test_named_output_validation();

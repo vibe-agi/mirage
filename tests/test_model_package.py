@@ -662,6 +662,59 @@ class ModelPackageTest(unittest.TestCase):
             with self.assertRaisesRegex(MirageError, "domain/package closure"):
                 verify_model_package(root)
 
+    def test_root_shared_operands_leave_the_resident_closure(self) -> None:
+        """A Plan operand named in root.shared_operands is bound by the activation
+        from another Package: the Resident index must not hold it, every other
+        operand still must, and the list is strict (unique, non-empty, Plan operands)."""
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            fixture = _build_package(root)
+            resident_path = root / "resident" / "index.json"
+            model_path = root / "model.index.json"
+
+            def publish(resident_views: list[dict[str, object]], shared: object) -> None:
+                resident = copy.deepcopy(fixture["resident"])
+                resident["views"] = resident_views
+                resident["data_bytes"] = 4 * len(resident_views)
+                resident["padding_bytes"] = 16 - resident["data_bytes"]
+                resident_sha = _write_json(resident_path, resident)
+                model = copy.deepcopy(fixture["model"])
+                model["resident"]["index_sha256"] = resident_sha
+                if shared is not None:
+                    model["shared_operands"] = shared
+                _write_json(model_path, model)
+
+            views = fixture["resident"]["views"]
+            # The head quarter lives elsewhere: accepted with the declaration ...
+            publish(views[:3], ["lm_head"])
+            self.assertEqual(verify_model_package(root).resident_views, 3)
+            # ... and refused without it, or when the declared view is still a Resident view.
+            publish(views[:3], None)
+            with self.assertRaisesRegex(MirageError, "closure differs"):
+                verify_model_package(root)
+            publish(views, ["lm_head"])
+            with self.assertRaisesRegex(MirageError, "also a Resident view"):
+                verify_model_package(root)
+            # Strictness: not a Plan operand, duplicated, empty, wrong type.
+            publish(views[:3], ["lm_head", "stranger"])
+            with self.assertRaisesRegex(MirageError, "not a Plan operand"):
+                verify_model_package(root)
+            publish(views[:3], ["lm_head", "lm_head"])
+            with self.assertRaisesRegex(MirageError, "duplicate shared operands"):
+                verify_model_package(root)
+            publish(views[:3], [])
+            with self.assertRaisesRegex(MirageError, "non-empty array"):
+                verify_model_package(root)
+            publish(views[:3], "lm_head")
+            with self.assertRaisesRegex(MirageError, "non-empty array"):
+                verify_model_package(root)
+            # Binding works on the declared package: the receipt covers the same files.
+            publish(views[:3], ["lm_head"])
+            model_sha = _sha(model_path.read_bytes())
+            receipt = bind_model_package(root, root.parent / "shared-binding.json",
+                                         expected_model_index_sha256=model_sha)
+            self.assertEqual(len(receipt.files), 6)
+
     def test_root_rejects_duplicate_json_fields(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

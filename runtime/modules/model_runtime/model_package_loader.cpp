@@ -38,7 +38,6 @@ void fields(const Json& value, std::initializer_list<std::string_view> names) {
   for (auto name : names) require(value.contains(name), "Model Package field is missing: " + std::string(name));
 }
 
-#if defined(MIRAGE_HAS_NATIVE_PACKAGE_RUNTIME)
 // Every required field, optional ones allowed, nothing else.
 void fields(const Json& value, std::initializer_list<std::string_view> names,
             std::initializer_list<std::string_view> optional) {
@@ -48,7 +47,6 @@ void fields(const Json& value, std::initializer_list<std::string_view> names,
   for (auto name : optional) present += value.contains(name) ? 1 : 0;
   require(value.size() == names.size() + present, "Model Package fields differ");
 }
-#endif
 
 std::string text(const Json& value) {
   require(value.is_string(), "Model Package value must be a string");
@@ -261,7 +259,8 @@ std::unique_ptr<ModelRuntime> activate(
     const std::filesystem::path& manifest_path, KernelRegistry& kernels,
     std::shared_ptr<ExecutionPlatform> platform,
     const ExpertStoreFactory* factory, const ResidentImageFactory* resident_factory,
-    const ModelArtifactFactory* artifact_factory, ConversationStateConfig states) {
+    const ModelArtifactFactory* artifact_factory, ConversationStateConfig states,
+    const std::span<const SharedOperandBinding> shared) {
   require(platform != nullptr, "Model Package activation platform is absent");
   require(!factory || static_cast<bool>(factory->activate), "Expert store factory is empty");
   require(!resident_factory || static_cast<bool>(resident_factory->activate), "Resident image factory is empty");
@@ -338,11 +337,21 @@ std::unique_ptr<ModelRuntime> activate(
   };
   const auto root = load_index("model-index", "model-index", "model.index.json", root_sha);
   const bool has_artifacts = root.contains("artifacts");
-  if (has_artifacts) {
-    fields(root, {"schema_version", "package_kind", "compiler_id", "identity", "plan", "resident", "experts", "artifacts", "totals"});
-  } else {
-    fields(root, {"schema_version", "package_kind", "compiler_id", "identity", "plan", "resident", "experts", "totals"});
+  fields(root, {"schema_version", "package_kind", "compiler_id", "identity", "plan", "resident", "experts", "totals"},
+         {"artifacts", "shared_operands"});
+  // Shared operands: the root declares the Plan operands another Package of
+  // this process serves; the caller binds exactly those (export_operand).
+  std::set<std::string> declared_shared, bound_shared;
+  if (root.contains("shared_operands")) {
+    const auto& list = root.at("shared_operands");
+    require(list.is_array() && !list.empty(), "Model Package root.shared_operands must be a non-empty array");
+    for (const auto& item : list)
+      require(declared_shared.insert(text(item)).second, "Model Package root repeats a shared operand");
   }
+  for (const auto& binding : shared)
+    require(bound_shared.insert(binding.view_id).second, "Model Package repeats a shared operand binding");
+  require(declared_shared == bound_shared,
+          "Model Package shared operand bindings differ from the root declaration");
   require(number(root.at("schema_version")) == 1 &&
               text(root.at("package_kind")) == "mirage-model-execution-package" &&
               root.at("identity").dump() == manifest.at("target").dump(), "Model Package target/root differs");
@@ -520,7 +529,8 @@ std::unique_ptr<ModelRuntime> activate(
           "Model Expert totals differ");
   PlanSpec plan;
   try {
-    plan = project_model_plan(plan_json, resident, pool_keys, static_cast<std::size_t>(sessions), positions);
+    plan = project_model_plan(plan_json, resident, pool_keys, static_cast<std::size_t>(sessions), positions,
+                              shared);
   } catch (const std::invalid_argument& error) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan, error.what());
   } catch (const std::out_of_range& error) {
@@ -756,7 +766,8 @@ std::unique_ptr<ModelRuntime> activate(
 #endif
   if (artifact_factory) artifact_factory->activate(artifacts);
   auto runtime = ModelRuntime::activate(
-      {std::move(plan), std::move(resident_image)},
+      {std::move(plan), std::move(resident_image),
+       std::vector<SharedOperandBinding>(shared.begin(), shared.end())},
       kernels, std::move(platform), std::move(stores), std::move(states));
   for (const auto& file : *files) {
     require(stat_file(::fileno(file.stream.get())) == file.identity, "bound file changed during activation");
@@ -769,10 +780,11 @@ std::unique_ptr<ModelRuntime> activate_model_package(
     const std::filesystem::path& manifest, KernelRegistry& kernels,
     std::shared_ptr<ExecutionPlatform> platform,
     const ExpertStoreFactory* factory, const ResidentImageFactory* resident_factory,
-    const ModelArtifactFactory* artifact_factory, ConversationStateConfig states) {
+    const ModelArtifactFactory* artifact_factory, ConversationStateConfig states,
+    const std::span<const SharedOperandBinding> shared) {
   try {
     return activate(manifest, kernels, std::move(platform), factory,
-                    resident_factory, artifact_factory, std::move(states));
+                    resident_factory, artifact_factory, std::move(states), shared);
   } catch (const Json::exception& error) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
                             "invalid Model Package JSON: " + std::string(error.what()));

@@ -1190,6 +1190,86 @@ void test_resident_view_resolves_plan_operands() {
                         "test.missing");
 }
 
+// Shared operands: a Plan operand marked shared takes the Plugins' pointer from
+// its SharedOperandBinding (another Runtime's bytes), not from this image; the
+// binding is matched field for field, exactly once, and export_operand hands
+// the view on with the owner that keeps the bytes alive.
+void test_shared_operands_bind_foreign_bytes() {
+  const auto foreign = std::make_shared<std::int32_t>(1);  // the routers require bias 1
+  const auto bind = [&](std::string id, std::size_t bytes = sizeof(std::int32_t),
+                        mirage::ScalarType dtype = mirage::ScalarType::int32) {
+    return candidate::SharedOperandBinding{std::move(id), foreign.get(), bytes, dtype, 1,
+                                           {1, 0, 0, 0}, {1, 0, 0, 0}, foreign};
+  };
+  const auto shared_model = [&](std::vector<candidate::SharedOperandBinding> bindings) {
+    auto model = make_model();
+    // The image byte would steer every synthetic Router to invalid_launch.
+    *static_cast<std::int32_t*>(const_cast<void*>(model.resident.device_base)) = 99;
+    model.plan.resident_operands[0].shared = true;
+    model.shared_operands = std::move(bindings);
+    return model;
+  };
+  {
+    Fixture fixture;
+    const auto before = foreign.use_count();
+    auto runtime = fixture.activate(shared_model({bind("test.bias")}));
+    const auto view = runtime->resident_view("test.bias");
+    require(view.device == foreign.get() && view.bytes == sizeof(std::int32_t) &&
+                view.dtype == mirage::ScalarType::int32,
+            "shared operand view is not the binding's pointer");
+    const auto exported = runtime->export_operand("test.bias");
+    require(exported.view_id == "test.bias" && exported.device == foreign.get() &&
+                exported.bytes == sizeof(std::int32_t) && exported.owner == foreign &&
+                exported.shape[0] == 1 && exported.element_strides[0] == 1,
+            "export_operand of a shared operand differs");
+    require(foreign.use_count() > before, "the Runtime does not retain the binding owner");
+    auto session = runtime->open_session();
+    put_input(session, 10);
+    session.run(1);
+    // The cold-execution pair (10 -> 22): the bias read is the foreign 1, not the image's 99.
+    require(get_output(session) == 22, "a step through the shared operand differs");
+  }
+  {
+    // The image's own operand exports with the image owner and its address.
+    Fixture fixture;
+    auto model = make_model();
+    const auto owner = model.resident.owner;
+    auto runtime = fixture.activate(std::move(model));
+    const auto exported = runtime->export_operand("test.bias");
+    require(exported.owner == owner && exported.device == runtime->resident_view("test.bias").device &&
+                *static_cast<const std::int32_t*>(exported.device) == 1,
+            "export_operand of a Resident operand differs");
+    require_runtime_error([&] { static_cast<void>(runtime->export_operand("test.missing")); },
+                          ModelRuntimeErrorCode::invalid_plan, "export_operand accepted an unknown view",
+                          "test.missing");
+  }
+  const auto rejected = [&](std::vector<candidate::SharedOperandBinding> bindings, const char* message,
+                            const std::string_view expected, const bool shared = true) {
+    Fixture fixture;
+    auto model = shared_model(std::move(bindings));
+    model.plan.resident_operands[0].shared = shared;
+    require_runtime_error([&] { static_cast<void>(fixture.activate(std::move(model))); },
+                          ModelRuntimeErrorCode::invalid_plan, message, expected);
+  };
+  rejected({}, "shared operand without binding activated", "no binding");
+  rejected({bind("test.bias"), bind("test.bias")}, "duplicate binding activated", "several bindings");
+  rejected({bind("test.bias", 8)}, "byte mismatch activated", "differs");
+  rejected({bind("test.bias", sizeof(std::int32_t), mirage::ScalarType::fp32)}, "dtype mismatch activated",
+           "differs");
+  rejected({bind("test.bias"), bind("test.other")}, "unused binding activated", "unused");
+  rejected({bind("test.bias")}, "binding of a Resident operand activated", "unused", false);
+  {
+    auto unowned = bind("test.bias");
+    unowned.owner.reset();
+    rejected({unowned}, "unowned binding activated", "differs");
+  }
+  {
+    auto null_pointer = bind("test.bias");
+    null_pointer.device = nullptr;
+    rejected({null_pointer}, "null binding activated", "differs");
+  }
+}
+
 void test_multi_token_route_order_and_stable_unique_demand() {
   Fixture fixture;
   auto runtime = fixture.activate();
@@ -2918,6 +2998,7 @@ void test_resident_bank_bind_waits_for_run_completion() {
 
 int main() {
   try {
+    test_shared_operands_bind_foreign_bytes();
     test_resident_bank_interleaves_real_histories();
     test_resident_bank_lifecycle();
     test_resident_bank_admission_and_cleanup();
