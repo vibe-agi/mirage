@@ -63,6 +63,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(const void* a, const void* b, void* c,
@@ -864,14 +865,15 @@ std::vector<std::int32_t> rows_ids(const std::vector<std::uint32_t>& pool, unsig
     }
   return ids;
 }
-// This rank's quarter of the fixture's shared Expert (the operands offset by the rank).
-mx::SharedWeights shared_quarter_of(const Fixture& f, int rank) {
-  constexpr std::array<std::size_t, 6> offsets{576UL * 5120, 18UL * 160, 1280UL * 2304, 40UL * 72, 576UL * 5120,
-                                               18UL * 160};
+// This rank's rows of the fixture's shared Expert under the up split `low`
+// (W1 / W3 from mx::shared_up_begin(low, rank), W2 from 1280 rank).
+mx::SharedWeights shared_quarter_of(const Fixture& f, int rank, unsigned low = mx::shared_up_quarter) {
+  const std::size_t up = mx::shared_up_begin(low, static_cast<unsigned>(rank)), down = 1280UL * rank;
+  const std::array<std::size_t, 6> offsets{up * 5120, up / 32 * 160, down * 2304, down / 32 * 72, up * 5120,
+                                           up / 32 * 160};
   std::array<const void*, 6> at{};
   for (std::size_t i = 0; i < 6; ++i)
-    at[i] = static_cast<const unsigned char*>(f.shared_operand(static_cast<int>(i))) +
-            offsets[i] * static_cast<std::size_t>(rank);
+    at[i] = static_cast<const unsigned char*>(f.shared_operand(static_cast<int>(i))) + offsets[i];
   return {at[0], at[1], at[2], at[3], at[4], at[5]};
 }
 // The expected rows: EP2 reference per row (groups of experts / 4) and the shared twins' chain.
@@ -957,21 +959,24 @@ void test_rows(const Fixture& f, Reference& ref) {
     std::vector<std::unique_ptr<RankState>> ranks;
     for (int r = 0; r < kWorld; ++r) ranks.push_back(std::make_unique<RankState>(f, r, experts));
     Exchange exchange;
-    // The multi-row path on every rank for the loaded ids; returns each rank's status word.
-    const auto run_rows = [&](unsigned rows) {
+    // The multi-row path on every rank for the loaded ids under the shared up
+    // split `low` (rank 3 may stage under `low3`: the tag check); returns
+    // each rank's status word.
+    const auto run_rows = [&](unsigned rows, unsigned low = mx::shared_up_quarter, unsigned low3 = ~0U) {
       std::array<unsigned, kWorld> status{};
       std::array<bool, kWorld> ok{};
       const auto rank_thread = [&](int r) {
         RankState& s = *ranks[r];
         const mx::RowsRoute route{s.ids.as<std::int32_t>(), s.table.as<const void*>(), s.status.as<unsigned>(), experts,
                                   k};
-        const auto quarter = shared_quarter_of(f, r);
+        const unsigned mine = r == 3 && low3 != ~0U ? low3 : low;
+        const auto quarter = shared_quarter_of(f, r, mine);
         bool good = mx::rows_up(in.x.as<__nv_bfloat16>(), s.weights.as<float>(), static_cast<unsigned>(r), rows, quarter,
-                                s.workspace.data, route, s.stream) == cudaSuccess;
-        good = good && exchange.gather(r, mx::rows_staging(s.workspace.data, rows, k), mx::rows_staging_words(rows, k),
-                                       s.stream);
-        good = good && mx::rows_down(static_cast<unsigned>(r), rows, quarter, s.workspace.data, route, s.stream) ==
-                           cudaSuccess;
+                                mine, s.workspace.data, route, s.stream) == cudaSuccess;
+        good = good && exchange.gather(r, mx::rows_staging(s.workspace.data, rows, k),
+                                       mx::rows_staging_words(rows, k, mine), s.stream);
+        good = good && mx::rows_down(static_cast<unsigned>(r), rows, quarter, mine, s.workspace.data, route,
+                                     s.stream) == cudaSuccess;
         good = good && exchange.gather(r, mx::rows_pack(s.workspace.data, rows, k), mx::rows_output_words(rows), s.stream);
         good = good && mx::rows_unpack(mx::rows_pack(s.workspace.data, rows, k), rows, s.partial.as<float>(),
                                        s.shared.as<__nv_bfloat16>(), s.stream) == cudaSuccess;
@@ -986,22 +991,51 @@ void test_rows(const Fixture& f, Reference& ref) {
       for (int r = 0; r < kWorld; ++r) expect(ok[r], "rows path launched, rank " + std::to_string(r));
       return status;
     };
-    for (const unsigned rows : {1U, 2U, 5U, 6U, 8U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 8U}) {
       const int cases = quick ? 2 : 5;
       for (int c = 0; c < cases; ++c) {
         const auto ids = rows_ids(pool, rows, k, static_cast<unsigned>(c));
         const std::vector<float> weights(all_weights.begin(), all_weights.begin() + rows * k);
         const auto e = expected_rows(f, ref, in, ids, weights, rows, k, experts);
         expect(!e.nonfinite, "finite reference");
-        for (auto& s : ranks) s->load(ids, weights);
-        const auto status = run_rows(rows);
-        const std::string what = "rows " + std::to_string(rows) + " k " + std::to_string(k) + " case " + std::to_string(c);
-        for (int r = 0; r < kWorld; ++r) {
-          expect(status[r] == 0, what + ": status clear, rank " + std::to_string(r));
-          compare_rows(e, ranks[r]->partial.as<float>(), ranks[r]->shared.as<std::uint16_t>(), rows, false,
-                       what + " rank " + std::to_string(r));
+        // Every shared up split (M13) computes the same bits: the even
+        // quarter, one-line and two-line splits, ranks 0 / 1 without shared rows.
+        for (const unsigned low : {576U, 544U, 512U, 320U, 192U, 64U, 0U}) {
+          for (auto& s : ranks) s->load(ids, weights);
+          const auto status = run_rows(rows, low);
+          const std::string what = "rows " + std::to_string(rows) + " k " + std::to_string(k) + " low " +
+                                   std::to_string(low) + " case " + std::to_string(c);
+          for (int r = 0; r < kWorld; ++r) {
+            expect(status[r] == 0, what + ": status clear, rank " + std::to_string(r));
+            compare_rows(e, ranks[r]->partial.as<float>(), ranks[r]->shared.as<std::uint16_t>(), rows, false,
+                         what + " rank " + std::to_string(r));
+          }
         }
       }
+    }
+    // A rank staging under another split (same line count, so the gathers
+    // still meet): every rank's tag check fails the step closed (bit 1).
+    for (const auto& [low, low3] : {std::pair{192U, 256U}, std::pair{576U, 544U}, std::pair{0U, 32U}}) {
+      constexpr unsigned rows = 4;
+      const auto ids = rows_ids(pool, rows, k, 3);
+      const std::vector<float> weights(all_weights.begin(), all_weights.begin() + rows * k);
+      for (auto& s : ranks) s->load(ids, weights);
+      const auto status = run_rows(rows, low, low3);
+      for (int r = 0; r < kWorld; ++r)
+        expect((status[r] & mx::status_invalid_route) != 0,
+               "split mismatch " + std::to_string(low) + "/" + std::to_string(low3) + " k " + std::to_string(k) +
+                   ": status bit 1, rank " + std::to_string(r));
+    }
+    // Invalid splits are refused before anything is enqueued.
+    {
+      RankState& s = *ranks[0];
+      const mx::RowsRoute route{s.ids.as<std::int32_t>(), s.table.as<const void*>(), s.status.as<unsigned>(), experts, k};
+      const auto quarter = shared_quarter_of(f, 0);
+      for (const unsigned low : {577U, 608U, 100U})
+        expect(mx::rows_up(in.x.as<__nv_bfloat16>(), s.weights.as<float>(), 0, 2, quarter, low, s.workspace.data, route,
+                           s.stream) == cudaErrorInvalidValue &&
+                   mx::rows_down(0, 2, quarter, low, s.workspace.data, route, s.stream) == cudaErrorInvalidValue,
+               "split " + std::to_string(low) + " refused");
     }
     // Invalid routes (status bit 1, nothing else checked): an id repeated
     // within a row, one at expert_count, a negative one.

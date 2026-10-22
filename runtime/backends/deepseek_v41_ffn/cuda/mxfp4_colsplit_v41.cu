@@ -682,8 +682,9 @@ static_assert(sizeof(RowEntry) == 24 && sizeof(RowInfo) == 16 && sizeof(RowPlan)
 // Byte offsets of a w-row step's regions (all 256-aligned; later phases reuse
 // dead regions):
 //   phase 1: x E4M3 [w][5120] + scales [w][160]; their images [w][5824];
-//            gate / up BF16 [w][k][640]; shared gate / up BF16 [w][576];
-//            staging BF16 [4][n][640], n = w (k + 1)
+//            gate / up BF16 [w][k][640]; shared gate / up BF16 [w][count]
+//            (count = shared_up_count(low, rank) <= 1152); staging BF16
+//            [4][w (k + L)][640] (L = shared_lines(low), sized for L = 2)
 //   phase 2: the rebuilt BF16 rows [n][2304] over phase 1's regions; h E4M3
 //            [n][2304] + scales [n][72] over the staging; the h images
 //            [n][2656] (the w shared rows first, then [w][k] routed) after
@@ -698,9 +699,10 @@ constexpr std::size_t align256(std::size_t value) noexcept { return (value + 255
 constexpr bool rows_supported(unsigned rows, unsigned k) noexcept {
   return rows >= 1 && rows <= max_rows && (k == 3 || k == 6);
 }
+constexpr std::size_t kSharedUpMax = 1152;  // shared_up_count's largest value (low = 0)
 constexpr RowsLayout rows_layout(unsigned rows, unsigned k) noexcept {
   RowsLayout l{};
-  const std::size_t w = rows, n = w * (k + 1);
+  const std::size_t w = rows, n = w * (k + 1), staging_lines = w * (k + 2);
   l.n = static_cast<unsigned>(n);
   l.plan = 0;
   std::size_t at = align256(sizeof(RowPlan));
@@ -716,15 +718,15 @@ constexpr RowsLayout rows_layout(unsigned rows, unsigned k) noexcept {
   l.up = at;
   at += w * k * kStride * 2;
   l.shared_gate = at;
-  at += w * kSharedUp * 2;
+  at += w * kSharedUpMax * 2;
   l.shared_up = at;
-  at = align256(at + w * kSharedUp * 2);
+  at = align256(at + w * kSharedUpMax * 2);
   l.rows = phase1;
   l.down_out = phase1;
   const std::size_t rows_end = align256(phase1 + n * 2304 * 2);
   if (rows_end > at) at = rows_end;
   l.staging = at;
-  at = align256(at + 4 * n * kStride * 2);
+  at = align256(at + 4 * staging_lines * kStride * 2);
   l.h = l.staging;
   l.hs = l.h + n * 2304;
   l.h_images = align256(l.hs + n * 72);
@@ -746,7 +748,8 @@ constexpr bool rows_layout_sound() noexcept {
       if (l.pack < align256(l.hs + n * 72)) return false;                 // the pack after h / hs
       if (l.pack < l.h_images + w * kImage2304) return false;             // and after the shared h images
       if (l.staging < align256(l.rows + n * 2304 * 2)) return false;      // h / hs after the rebuilt rows
-      if (l.shared_up + w * kSharedUp * 2 > l.staging) return false;      // phase 1 before the staging
+      if (l.shared_up + w * kSharedUpMax * 2 > l.staging) return false;   // phase 1 before the staging
+      if (l.staging + 4 * w * (k + 2) * kStride * 2 > l.end) return false;  // the staging at L = 2
     }
   return true;
 }
@@ -1009,17 +1012,25 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_down_gemv(Ro
 }
 
 // Per (row, slot) the weighted SwiGLU of this rank's columns into the row's
-// staging slot; slot k: the shared Expert's plain SwiGLU (576 columns).
-__global__ void rows_swiglu(const RowPlan* plan, unsigned rank, unsigned rows, unsigned k, const float* route_weights,
-                            const __nv_bfloat16* gate, const __nv_bfloat16* up, const __nv_bfloat16* shared_gate,
-                            const __nv_bfloat16* shared_up, __nv_bfloat16* staging) {
+// staging slot; slot k: the shared Expert's plain SwiGLU (this rank's
+// shared_up_count(low, rank) columns, over L = shared_lines(low) lines) and,
+// in row 0, the rank's tag `low` in the last column of its shared lines.
+__global__ void rows_swiglu(const RowPlan* plan, unsigned rank, unsigned rows, unsigned k, unsigned low,
+                            const float* route_weights, const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                            const __nv_bfloat16* shared_gate, const __nv_bfloat16* shared_up, __nv_bfloat16* staging) {
   const unsigned line = blockIdx.y, row = line / (k + 1), slot = line % (k + 1);
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  const std::size_t n = static_cast<std::size_t>(rows) * (k + 1);
-  __nv_bfloat16* out = staging + (static_cast<std::size_t>(rank) * n + line) * kStride;
+  const unsigned lines = shared_lines(low);
+  const std::size_t part = static_cast<std::size_t>(rows) * (k + lines);
+  __nv_bfloat16* out = staging + (static_cast<std::size_t>(rank) * part + row * (k + lines) + slot) * kStride;
   if (slot == k) {
-    if (i >= static_cast<int>(kSharedUp)) return;
-    const std::size_t at = static_cast<std::size_t>(row) * kSharedUp + static_cast<std::size_t>(i);
+    const int count = static_cast<int>(shared_up_count(low, rank));
+    if (row == 0 && i == static_cast<int>(lines * kStride) - 1) {
+      out[i] = __ushort_as_bfloat16(static_cast<unsigned short>(low));
+      return;
+    }
+    if (i >= count) return;
+    const std::size_t at = static_cast<std::size_t>(row) * count + static_cast<std::size_t>(i);
     out[i] = __float2bfloat16_rn(plain_swiglu(__bfloat162float(shared_gate[at]), __bfloat162float(shared_up[at])));
     return;
   }
@@ -1029,17 +1040,31 @@ __global__ void rows_swiglu(const RowPlan* plan, unsigned rank, unsigned rows, u
   out[i] = __float2bfloat16_rn(weighted_swiglu(__bfloat162float(gate[at]), __bfloat162float(up[at]),
                                                route_weights[static_cast<std::size_t>(row) * k + ordinal]));
 }
-// Full 2304-element rows from every rank's staging parts (rebuild_rows over n lines).
-__global__ void rows_rebuild(const __nv_bfloat16* staging, unsigned n, unsigned k, __nv_bfloat16* out) {
-  const unsigned line = blockIdx.y;
+// Full 2304-element rows from every rank's staging parts (rebuild_rows over
+// the n = rows (k + 1) rebuilt lines; the shared row's columns rank-major
+// under the split `low`). The first thread also checks every rank's tag: a
+// rank that staged under another split sets status bit 1.
+__global__ void rows_rebuild(const __nv_bfloat16* staging, unsigned rows, unsigned k, unsigned low, unsigned* status,
+                             __nv_bfloat16* out) {
+  const unsigned line = blockIdx.y, row = line / (k + 1), slot = line % (k + 1);
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const unsigned lines = shared_lines(low);
+  const std::size_t part = static_cast<std::size_t>(rows) * (k + lines);
+  if (line == 0 && i == 0) {
+    bool same = true;
+    for (unsigned r = 0; r < 4; ++r)
+      same = same && __bfloat16_as_ushort(staging[(r * part + k) * kStride + lines * kStride - 1]) == low;
+    if (!same) atomicOr(status, status_invalid_route);
+  }
   if (i >= 2304) return;
   std::size_t at;
-  if (line % (k + 1) == k) {
-    at = (static_cast<std::size_t>(i / kSharedUp) * n + line) * kStride + static_cast<std::size_t>(i) % kSharedUp;
+  if (slot == k) {
+    const unsigned c = static_cast<unsigned>(i);
+    const unsigned r = c < 2 * low ? c / low : 2 + (c - 2 * low) / (1152 - low);
+    at = (r * part + row * (k + lines) + k) * kStride + (c - shared_up_begin(low, r));
   } else {
     const auto r = n::up_rank_of(4, static_cast<std::size_t>(i));
-    at = (static_cast<std::size_t>(r) * n + line) * kStride + (static_cast<std::size_t>(i) - n::up_begin(4, r));
+    at = (r * part + row * (k + lines) + slot) * kStride + (static_cast<std::size_t>(i) - n::up_begin(4, r));
   }
   out[static_cast<std::size_t>(line) * 2304 + i] = staging[at];
 }
@@ -1122,12 +1147,20 @@ __device__ __forceinline__ void mma_rows(float& d0, float& d1, unsigned a0, unsi
 }
 constexpr int kWarps = 4, kThreads = kWarps * 32, kStages = 3, kChunk = 256;
 }  // namespace fp8
+// Up to two matrices per launch (blockIdx.y selects b / scales_b / c of
+// matrix y: the shared W1 and W3 in one grid); each CTA's work is unchanged.
+struct Fp8RowsMatrices {
+  const std::uint8_t* b[2];
+  const std::uint8_t* scales_b[2];
+  std::uint16_t* c[2];
+};
 template <int K>
 __global__ void __launch_bounds__(fp8::kThreads) fp8_rows_gemv(const std::uint8_t* __restrict__ images, unsigned rows,
-                                                             const std::uint8_t* __restrict__ b,
-                                                             const std::uint8_t* __restrict__ scales_b,
-                                                             std::uint16_t* __restrict__ c, unsigned c_stride) {
+                                                             Fp8RowsMatrices m, unsigned c_stride) {
   using namespace fp8;
+  const std::uint8_t* __restrict__ b = m.b[blockIdx.y];
+  const std::uint8_t* __restrict__ scales_b = m.scales_b[blockIdx.y];
+  std::uint16_t* __restrict__ c = m.c[blockIdx.y];
   constexpr int blocks = K / 32, stage_blocks = kChunk / 32, steps = blocks / stage_blocks;
   constexpr int row_bytes = kChunk + 16, slot_bytes = 8 * row_bytes, row_chunks = kChunk / 16;
   constexpr int slot_chunks = 8 * row_chunks;
@@ -1212,8 +1245,8 @@ std::size_t rows_workspace_bytes(unsigned rows, unsigned k) noexcept {
 void* rows_staging(void* workspace, unsigned rows, unsigned k) noexcept {
   return static_cast<std::uint8_t*>(workspace) + rows_layout(rows, k).staging;
 }
-std::size_t rows_staging_words(unsigned rows, unsigned k) noexcept {
-  return static_cast<std::size_t>(rows) * (k + 1) * kStride / 2;
+std::size_t rows_staging_words(unsigned rows, unsigned k, unsigned low) noexcept {
+  return static_cast<std::size_t>(rows) * (k + shared_lines(low)) * kStride / 2;
 }
 float* rows_pack(void* workspace, unsigned rows, unsigned k) noexcept {
   return reinterpret_cast<float*>(static_cast<std::uint8_t*>(workspace) + rows_layout(rows, k).pack);
@@ -1226,10 +1259,11 @@ const unsigned* rows_union_count(const void* workspace) noexcept {
 }
 
 cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank, unsigned rows,
-                    const SharedWeights& quarter, void* workspace, const RowsRoute& route, cudaStream_t stream,
-                    cudaEvent_t* phases) noexcept {
+                    const SharedWeights& quarter, unsigned low, void* workspace, const RowsRoute& route,
+                    cudaStream_t stream, cudaEvent_t* phases) noexcept {
   const auto phase = [&](int k) { return phases == nullptr || cudaEventRecord(phases[k], stream) == cudaSuccess; };
-  if (hidden == nullptr || route_weights == nullptr || !valid_rows(route, rank, rows, quarter, workspace))
+  if (hidden == nullptr || route_weights == nullptr || !shared_split_valid(low) ||
+      !valid_rows(route, rank, rows, quarter, workspace))
     return cudaErrorInvalidValue;
   const RowsLayout l = rows_layout(rows, route.k);
   const unsigned k = route.k;
@@ -1243,16 +1277,16 @@ cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, uns
   rows_images<5120><<<dim3(5, rows), 256, 0, stream>>>(base + l.x, base + l.xs, base + l.x_images, rows, k, false);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(0)) return cudaErrorUnknown;
-  fp8_rows_gemv<5120><<<static_cast<unsigned>(kSharedUp / 32), fp8::kThreads, 0, stream>>>(
-      base + l.x_images, rows, static_cast<const std::uint8_t*>(quarter.w1),
-      static_cast<const std::uint8_t*>(quarter.w1_scale), reinterpret_cast<std::uint16_t*>(base + l.shared_gate),
-      static_cast<unsigned>(kSharedUp));
-  if ((status = cudaGetLastError()) != cudaSuccess) return status;
-  fp8_rows_gemv<5120><<<static_cast<unsigned>(kSharedUp / 32), fp8::kThreads, 0, stream>>>(
-      base + l.x_images, rows, static_cast<const std::uint8_t*>(quarter.w3),
-      static_cast<const std::uint8_t*>(quarter.w3_scale), reinterpret_cast<std::uint16_t*>(base + l.shared_up),
-      static_cast<unsigned>(kSharedUp));
-  if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  // This rank's shared W1 / W3 rows (gate / up [rows][count]) in one grid.
+  const unsigned count = shared_up_count(low, rank);
+  if (count != 0) {
+    const Fp8RowsMatrices shared{
+        {static_cast<const std::uint8_t*>(quarter.w1), static_cast<const std::uint8_t*>(quarter.w3)},
+        {static_cast<const std::uint8_t*>(quarter.w1_scale), static_cast<const std::uint8_t*>(quarter.w3_scale)},
+        {reinterpret_cast<std::uint16_t*>(base + l.shared_gate), reinterpret_cast<std::uint16_t*>(base + l.shared_up)}};
+    fp8_rows_gemv<5120><<<dim3(count / 32, 2), fp8::kThreads, 0, stream>>>(base + l.x_images, rows, shared, count);
+    if ((status = cudaGetLastError()) != cudaSuccess) return status;
+  }
   if (!phase(1)) return cudaErrorUnknown;
   const RowsGemvArgs args{plan, base + l.x_images, rows, k, reinterpret_cast<std::uint16_t*>(base + l.gate),
                           reinterpret_cast<std::uint16_t*>(base + l.up), view_offset(0, rank), view_offset(1, rank),
@@ -1266,9 +1300,11 @@ cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, uns
   }
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(2)) return cudaErrorUnknown;
-  const unsigned columns = static_cast<unsigned>((std::max<int>(width, static_cast<int>(kSharedUp)) + 255) / 256);
+  // Columns up to the tag (the last column of the shared lines).
+  const int span = std::max<int>(width, static_cast<int>(shared_lines(low) * kStride));
+  const unsigned columns = static_cast<unsigned>((span + 255) / 256);
   rows_swiglu<<<dim3(columns, l.n), 256, 0, stream>>>(
-      plan, rank, rows, k, route_weights, reinterpret_cast<const __nv_bfloat16*>(base + l.gate),
+      plan, rank, rows, k, low, route_weights, reinterpret_cast<const __nv_bfloat16*>(base + l.gate),
       reinterpret_cast<const __nv_bfloat16*>(base + l.up), reinterpret_cast<const __nv_bfloat16*>(base + l.shared_gate),
       reinterpret_cast<const __nv_bfloat16*>(base + l.shared_up), reinterpret_cast<__nv_bfloat16*>(base + l.staging));
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
@@ -1276,16 +1312,16 @@ cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, uns
   return cudaSuccess;
 }
 
-cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter, void* workspace,
+cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter, unsigned low, void* workspace,
                       const RowsRoute& route, cudaStream_t stream, cudaEvent_t* phases) noexcept {
   const auto phase = [&](int k) { return phases == nullptr || cudaEventRecord(phases[k], stream) == cudaSuccess; };
-  if (!valid_rows(route, rank, rows, quarter, workspace)) return cudaErrorInvalidValue;
+  if (!shared_split_valid(low) || !valid_rows(route, rank, rows, quarter, workspace)) return cudaErrorInvalidValue;
   const RowsLayout l = rows_layout(rows, route.k);
   const unsigned k = route.k;
   auto* base = static_cast<std::uint8_t*>(workspace);
   auto* plan = reinterpret_cast<RowPlan*>(base + l.plan);
-  rows_rebuild<<<dim3(9, l.n), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(base + l.staging), l.n, k,
-                                                 reinterpret_cast<__nv_bfloat16*>(base + l.rows));
+  rows_rebuild<<<dim3(9, l.n), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(base + l.staging), rows, k,
+                                                 low, route.status, reinterpret_cast<__nv_bfloat16*>(base + l.rows));
   cudaError_t status = cudaGetLastError();
   if (status == cudaSuccess)
     status = mirage_v41_act_quant(base + l.rows, base + l.h, base + l.hs, static_cast<int>(l.n), 2304, stream);
@@ -1307,10 +1343,11 @@ cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter
       plan, reinterpret_cast<const __nv_bfloat16*>(base + l.down_out), rows, k, route.status, part);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(2)) return cudaErrorUnknown;
-  fp8_rows_gemv<2304><<<static_cast<unsigned>(kSharedDown / 32), fp8::kThreads, 0, stream>>>(
-      base + l.h_images, rows, static_cast<const std::uint8_t*>(quarter.w2),
-      static_cast<const std::uint8_t*>(quarter.w2_scale), reinterpret_cast<std::uint16_t*>(part + 1280),
-      static_cast<unsigned>(1920 * 2));
+  const Fp8RowsMatrices down{{static_cast<const std::uint8_t*>(quarter.w2), nullptr},
+                             {static_cast<const std::uint8_t*>(quarter.w2_scale), nullptr},
+                             {reinterpret_cast<std::uint16_t*>(part + 1280), nullptr}};
+  fp8_rows_gemv<2304><<<dim3(static_cast<unsigned>(kSharedDown / 32), 1), fp8::kThreads, 0, stream>>>(
+      base + l.h_images, rows, down, static_cast<unsigned>(1920 * 2));
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(3)) return cudaErrorUnknown;
   return cudaSuccess;
