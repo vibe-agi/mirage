@@ -15,6 +15,32 @@
 // in-place activation all_gather (BF16 SwiGLU parts, 2,240 words per rank)
 // and one output all_gather (1,920 words per rank), grouped across tokens
 // through side_gather_fp32 when present.
+//
+// Resident Windows (the `resident` extension; PackageRuntime::
+// prepare_resident_window binds the domain's expert_count blocks): a
+// ResidentRoutedLaunchV1 runs w rows of one step with the routes resolved on
+// the device (no host route read), two all-gathers per layer whatever w:
+//   * target domains (layer < 40, 384 experts, top-6; whole shared tensors as
+//     operands): rows w = launch.tokens, 1 <= w <= min(cap, 8). w = 1 is the
+//     production decode path (cuda/mxfp4_colsplit_v41.cuh up_routed /
+//     down_routed, optional CUDA graphs); w > 1 the multi-row path (rows_up /
+//     rows_down: the union of the rows' experts read once per rank, every
+//     row bit-identical to its one-token result). The verify span (M10)
+//     passes its w consecutive rows in inputs[0..2] rows 0..w-1.
+//   * drafter domains (layers 40..42, 128 experts, top-3; the six shared
+//     operands are THIS RANK's row quarters [576, 5120] / [18, 160] /
+//     [1280, 2304] / [40, 72] / [576, 5120] / [18, 160], read at offset 0):
+//     rows = the node's capacity (the drafter's 5 block rows, <= 8);
+//     launch.tokens carries E (1..128, the drafter's valid window rows) and is
+//     not a row count (deepseek_v41_dspark_plan.py, REUSED_KERNEL_NEEDS).
+//     Fold groups are 32 experts wide (the official EP4 partials of 128).
+// The device status word (zero at step start) gets bit 1 for an id outside
+// the domain or repeated within a row (no weights touched; outputs undefined)
+// and bit 2 for a nonfinite group sum. The node's workspace (cap x 91,392 B)
+// covers every w <= cap. Node capacities 1..16 are admitted up to
+// max(package workspace_max_tokens, 8): the package's capacity bounds the
+// host-routed launch (tokens <= it), Windows run from the node's workspace.
+// The host-routed launch() entries serve target domains only.
 #include "mirage/kernel_plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"

@@ -20,6 +20,14 @@
 //   --prefill rows 1, 2, 8, 16, 17, 513 (every row) and 4096 (sampled) of the
 //             V6 colsplit4 context (mxfp4 backend): gathered y == decode
 //             reference row (contract R) and finish() == bf16(y + shared).
+//   --rows    the device-routed Windows: the one-token production path and the
+//             multi-row path (rows 1, 2, 5, 6, 8; top-6 over 384 experts and
+//             the drafter's top-3 over 128 with 32-expert groups; experts
+//             repeated across rows; invalid ids -> status bit 1; NaN -> bit 2),
+//             every row against the EP2 reference row, at the kernel level
+//             and through the Plugin's resident Window extension (target
+//             nodes at tokens 1 / 2 / 6, the drafter node at 5 rows with
+//             quarter-shaped shared operands).
 //   --checkpoint DIR --layer L: the experts and shared Expert of layer L of
 //             the official checkpoint (DIR: DeepSeek-V4.1-Flash-1017, read
 //             from its safetensors) instead of random blocks.
@@ -28,6 +36,7 @@
 #include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit4_plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mxfp4_colsplit_v41.cuh"
 #include "prefill_colsplit_waves_v41.hpp"
 #include "prefill_ffn_v41.cuh"
 
@@ -280,15 +289,22 @@ struct Reference {
   // One token: hidden BF16 [5120], its 6 route weights and expert ids.
   std::vector<float> run(const Fixture& f, const void* x, const float* route_weights,
                          const std::array<std::uint32_t, 6>& experts, bool& nonfinite) {
+    return run(f, x, route_weights, std::vector<std::uint32_t>(experts.begin(), experts.end()), 96, nonfinite);
+  }
+  // k routes (top-k order) with the EP4 groups `group` experts wide (96 for
+  // the target's 384 experts, 32 for the drafter's 128).
+  std::vector<float> run(const Fixture& f, const void* x, const float* route_weights,
+                         const std::vector<std::uint32_t>& experts, std::uint32_t group, bool& nonfinite) {
+    const auto k = static_cast<std::uint32_t>(experts.size());
     check(cudaMemcpyAsync(hidden.data, x, kHidden * 2, cudaMemcpyDeviceToDevice, stream), "hidden");
-    check(cudaMemcpyAsync(weights.data, route_weights, 24, cudaMemcpyDeviceToDevice, stream), "weights");
+    check(cudaMemcpyAsync(weights.data, route_weights, k * 4, cudaMemcpyDeviceToDevice, stream), "weights");
     float* p = partials.as<float>();
     for (std::uint32_t g = 0; g < kWorld; ++g) {
       std::array<mirage::RoutedExpertBindingV1, 6> routes{};
       std::array<std::uint32_t, 6> ordinals{}, ids{};
       std::size_t count = 0;
-      for (std::uint32_t o = 0; o < 6; ++o) {  // ascending ordinals
-        if (experts[o] / 96 != g) continue;
+      for (std::uint32_t o = 0; o < k; ++o) {  // ascending ordinals
+        if (experts[o] / group != g) continue;
         routes[count] = {0, experts[o], static_cast<std::size_t>(experts[o]), 1, f.full_block(experts[o]), kFullBlock};
         ordinals[count] = o;
         ids[count] = experts[o];
@@ -302,7 +318,7 @@ struct Reference {
       request.expected_expert_ids = ids.data();
       request.route_count = count;
       request.tokens = 1;
-      request.owner = g / 2;
+      request.owner = g * group / 192;  // the EP2 owner of the group's experts (g / 2 for 96-groups, 0 for 32-groups)
       request.hidden = hidden.data;
       request.route_weights = weights.data;
       request.partial = p + g * kHidden;
@@ -467,15 +483,20 @@ struct DecodeNode {
   std::array<mirage::RuntimeTensorDescriptorV1, 2> outputs{};
   std::array<mirage::ResidentOperandDescriptorV1, 6> operands{};
   mirage::ResidentNodeDescriptorV1 node{};
-  explicit DecodeNode(std::size_t capacity) {
+  // top_k routes per row; `quarters`: the shared operands are this rank's row
+  // quarters (the drafter package) instead of the whole tensors.
+  explicit DecodeNode(std::size_t capacity, std::int64_t top_k = 6, bool quarters = false) {
     using mirage::ScalarType;
     const auto rows = static_cast<std::int64_t>(capacity);
+    const auto k = static_cast<std::size_t>(top_k);
     inputs[0] = {"ffn_input", capacity * kHidden * 2, ScalarType::bf16, 2, {rows, kHidden, 0, 0}, {kHidden, 1, 0, 0}};
-    inputs[1] = {"route_ids", capacity * 24, ScalarType::int32, 2, {rows, 6, 0, 0}, {6, 1, 0, 0}};
-    inputs[2] = {"route_weights", capacity * 24, ScalarType::fp32, 2, {rows, 6, 0, 0}, {6, 1, 0, 0}};
+    inputs[1] = {"route_ids", capacity * k * 4, ScalarType::int32, 2, {rows, top_k, 0, 0}, {top_k, 1, 0, 0}};
+    inputs[2] = {"route_weights", capacity * k * 4, ScalarType::fp32, 2, {rows, top_k, 0, 0}, {top_k, 1, 0, 0}};
     outputs[0] = {"routed", capacity * kHidden * 4, ScalarType::fp32, 2, {rows, kHidden, 0, 0}, {kHidden, 1, 0, 0}};
     outputs[1] = {"shared", capacity * kHidden * 2, ScalarType::bf16, 2, {rows, kHidden, 0, 0}, {kHidden, 1, 0, 0}};
-    constexpr std::array<std::int64_t, 6> r{2304, 72, 5120, 160, 2304, 72}, c{5120, 160, 2304, 72, 5120, 160};
+    constexpr std::array<std::int64_t, 6> full{2304, 72, 5120, 160, 2304, 72}, quarter{576, 18, 1280, 40, 576, 18},
+        c{5120, 160, 2304, 72, 5120, 160};
+    const auto& r = quarters ? quarter : full;
     for (std::size_t i = 0; i < 6; ++i)
       operands[i] = {"layer.0.shared", 0, static_cast<std::size_t>(r[i] * c[i]),
                      i % 2 == 0 ? ScalarType::fp8_e4m3 : ScalarType::uint8, 2, {r[i], c[i], 0, 0}, {c[i], 1, 0, 0}};
@@ -809,26 +830,394 @@ void test_prefill(const Fixture& f, Reference& ref) {
   if (!quick) prefill_case(f, ref, 4096, 16384, 0, ++seed);
 }
 
+// ---- device-routed Windows ----------------------------------------------------------
+// The one-token production path (up_routed / down_routed) and the multi-row
+// path (rows_up / rows_down), driven at the kernel level by four rank threads
+// with the loopback gathers, then through the Plugin's resident extension.
+// Every row's routed output must equal the EP2 reference row (the admitted
+// cubins) bit for bit, every shared row the replicated twins' chain.
+struct Pools {
+  std::vector<std::uint32_t> target, drafter;  // used ids (384-domain), used ids below 128 (128-domain)
+  Pools() {
+    target = used_experts();
+    for (const auto id : target)
+      if (id < 128) drafter.push_back(id);
+  }
+};
+// Case c of w rows x k routes from `pool`: distinct within a row; row i
+// shares about half its experts with row i - 1 (repeats across rows), in a
+// top-k order unlike id order.
+std::vector<std::int32_t> rows_ids(const std::vector<std::uint32_t>& pool, unsigned rows, unsigned k, unsigned c) {
+  std::mt19937_64 random(0x5eedULL + c * 977ULL + rows * 31ULL + k);
+  std::vector<std::int32_t> ids(static_cast<std::size_t>(rows) * k);
+  for (unsigned i = 0; i < rows; ++i)
+    for (unsigned j = 0; j < k; ++j) {
+      auto* first = ids.data() + static_cast<std::size_t>(i) * k;
+      for (unsigned attempt = 0;; ++attempt) {  // one copy attempt, then random picks
+        const std::int32_t id = i > 0 && j % 2 == 1 && attempt == 0
+                                    ? ids[(i - 1) * k + (j + c) % k]
+                                    : static_cast<std::int32_t>(pool[random() % pool.size()]);
+        if (std::find(first, first + j, id) != first + j) continue;
+        first[j] = id;
+        break;
+      }
+    }
+  return ids;
+}
+// This rank's quarter of the fixture's shared Expert (the operands offset by the rank).
+mx::SharedWeights shared_quarter_of(const Fixture& f, int rank) {
+  constexpr std::array<std::size_t, 6> offsets{576UL * 5120, 18UL * 160, 1280UL * 2304, 40UL * 72, 576UL * 5120,
+                                               18UL * 160};
+  std::array<const void*, 6> at{};
+  for (std::size_t i = 0; i < 6; ++i)
+    at[i] = static_cast<const unsigned char*>(f.shared_operand(static_cast<int>(i))) +
+            offsets[i] * static_cast<std::size_t>(rank);
+  return {at[0], at[1], at[2], at[3], at[4], at[5]};
+}
+// The expected rows: EP2 reference per row (groups of experts / 4) and the shared twins' chain.
+struct Expected {
+  std::vector<std::vector<float>> partial;
+  std::vector<std::vector<std::uint16_t>> shared;
+  bool nonfinite{};
+};
+Expected expected_rows(const Fixture& f, Reference& ref, const Inputs& in, const std::vector<std::int32_t>& ids,
+                       const std::vector<float>& weights, unsigned rows, unsigned k, unsigned experts) {
+  Expected e;
+  Device device_weights(static_cast<std::size_t>(rows) * k * 4);
+  check(cudaMemcpy(device_weights.data, weights.data(), static_cast<std::size_t>(rows) * k * 4, cudaMemcpyHostToDevice),
+        "weights");
+  for (unsigned i = 0; i < rows; ++i) {
+    std::vector<std::uint32_t> row(k);
+    for (unsigned j = 0; j < k; ++j) row[j] = static_cast<std::uint32_t>(ids[i * k + j]);
+    bool bad = false;
+    e.partial.push_back(ref.run(f, in.x.as<__nv_bfloat16>() + i * kHidden, device_weights.as<float>() + i * k, row,
+                                experts / 4, bad));
+    e.nonfinite = e.nonfinite || bad;
+    e.shared.push_back(ref.shared(f, in.x.as<__nv_bfloat16>() + i * kHidden));
+  }
+  return e;
+}
+void compare_rows(const Expected& e, const float* partial, const std::uint16_t* shared, unsigned rows, bool nan_aware,
+                  const std::string& what) {
+  for (unsigned i = 0; i < rows; ++i) {
+    std::vector<float> row(kHidden);
+    std::vector<std::uint16_t> shared_row(kHidden);
+    check(cudaMemcpy(row.data(), partial + i * kHidden, kHidden * 4, cudaMemcpyDeviceToHost), "row");
+    check(cudaMemcpy(shared_row.data(), shared + i * kHidden, kHidden * 2, cudaMemcpyDeviceToHost), "shared row");
+    const std::string label = what + " row " + std::to_string(i);
+    if (nan_aware) same_values(row.data(), e.partial[i].data(), kHidden, label);
+    else same_bits(row.data(), e.partial[i].data(), kHidden * 4, label);
+    expect(shared_row == e.shared[i], label + ": shared == replicated");
+  }
+}
+
+// Per rank: the Window table of `experts` entries (unused experts point at a
+// used block: never routed), a status word and the buffers of 8 rows.
+struct RankState {
+  int rank;
+  Device table, status, ids, weights, workspace, partial, shared, one_token_workspace;
+  cudaStream_t stream{};
+  RankState(const Fixture& f, int r, unsigned experts)
+      : rank(r), table(experts * sizeof(void*)), status(4), ids(8 * 6 * 4), weights(8 * 6 * 4),
+        workspace(mx::rows_workspace_bytes(8, 6)), partial(8 * kHidden * 4), shared(8 * kHidden * 2),
+        one_token_workspace(kTokenWorkspace) {
+    std::vector<const void*> host(experts);
+    const auto used = used_experts();
+    for (unsigned e = 0; e < experts; ++e) host[e] = f.part_block(r, f.index.count(e) != 0 ? e : used[0]);
+    check(cudaMemcpy(table.data, host.data(), experts * sizeof(void*), cudaMemcpyHostToDevice), "table");
+    check(cudaStreamCreate(&stream), "stream");
+  }
+  ~RankState() { cudaStreamDestroy(stream); }
+  void load(const std::vector<std::int32_t>& id_values, const std::vector<float>& weight_values) {
+    check(cudaMemset(status.data, 0, 4), "status");
+    check(cudaMemset(partial.data, 0x5a, 8 * kHidden * 4), "partial");
+    check(cudaMemset(shared.data, 0x5a, 8 * kHidden * 2), "shared");
+    check(cudaMemcpy(ids.data, id_values.data(), id_values.size() * 4, cudaMemcpyHostToDevice), "ids");
+    check(cudaMemcpy(weights.data, weight_values.data(), weight_values.size() * 4, cudaMemcpyHostToDevice), "weights");
+  }
+  unsigned status_word() {
+    unsigned value{};
+    check(cudaMemcpy(&value, status.data, 4, cudaMemcpyDeviceToHost), "status");
+    return value;
+  }
+};
+
+void test_rows(const Fixture& f, Reference& ref) {
+  const Pools pools;
+  Inputs in;
+  in.set(Inputs::random_x);
+  const std::vector<float> all_weights = [] {
+    std::vector<float> w(8 * 6);
+    for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.05F + 0.35F * static_cast<float>((i * 7919) % 101) / 100.0F;
+    return w;
+  }();
+  for (const unsigned k : {6U, 3U}) {
+    const unsigned experts = k == 6 ? 384 : 128;
+    const auto& pool = k == 6 ? pools.target : pools.drafter;
+    std::vector<std::unique_ptr<RankState>> ranks;
+    for (int r = 0; r < kWorld; ++r) ranks.push_back(std::make_unique<RankState>(f, r, experts));
+    Exchange exchange;
+    // The multi-row path on every rank for the loaded ids; returns each rank's status word.
+    const auto run_rows = [&](unsigned rows) {
+      std::array<unsigned, kWorld> status{};
+      std::array<bool, kWorld> ok{};
+      const auto rank_thread = [&](int r) {
+        RankState& s = *ranks[r];
+        const mx::RowsRoute route{s.ids.as<std::int32_t>(), s.table.as<const void*>(), s.status.as<unsigned>(), experts,
+                                  k};
+        const auto quarter = shared_quarter_of(f, r);
+        bool good = mx::rows_up(in.x.as<__nv_bfloat16>(), s.weights.as<float>(), static_cast<unsigned>(r), rows, quarter,
+                                s.workspace.data, route, s.stream) == cudaSuccess;
+        good = good && exchange.gather(r, mx::rows_staging(s.workspace.data, rows, k), mx::rows_staging_words(rows, k),
+                                       s.stream);
+        good = good && mx::rows_down(static_cast<unsigned>(r), rows, quarter, s.workspace.data, route, s.stream) ==
+                           cudaSuccess;
+        good = good && exchange.gather(r, mx::rows_pack(s.workspace.data, rows, k), mx::rows_output_words(rows), s.stream);
+        good = good && mx::rows_unpack(mx::rows_pack(s.workspace.data, rows, k), rows, s.partial.as<float>(),
+                                       s.shared.as<__nv_bfloat16>(), s.stream) == cudaSuccess;
+        good = good && cudaStreamSynchronize(s.stream) == cudaSuccess;
+        ok[r] = good;
+        status[r] = s.status_word();
+      };
+      std::vector<std::thread> threads;
+      for (int r = 1; r < kWorld; ++r) threads.emplace_back(rank_thread, r);
+      rank_thread(0);
+      for (auto& thread : threads) thread.join();
+      for (int r = 0; r < kWorld; ++r) expect(ok[r], "rows path launched, rank " + std::to_string(r));
+      return status;
+    };
+    for (const unsigned rows : {1U, 2U, 5U, 6U, 8U}) {
+      const int cases = quick ? 2 : 5;
+      for (int c = 0; c < cases; ++c) {
+        const auto ids = rows_ids(pool, rows, k, static_cast<unsigned>(c));
+        const std::vector<float> weights(all_weights.begin(), all_weights.begin() + rows * k);
+        const auto e = expected_rows(f, ref, in, ids, weights, rows, k, experts);
+        expect(!e.nonfinite, "finite reference");
+        for (auto& s : ranks) s->load(ids, weights);
+        const auto status = run_rows(rows);
+        const std::string what = "rows " + std::to_string(rows) + " k " + std::to_string(k) + " case " + std::to_string(c);
+        for (int r = 0; r < kWorld; ++r) {
+          expect(status[r] == 0, what + ": status clear, rank " + std::to_string(r));
+          compare_rows(e, ranks[r]->partial.as<float>(), ranks[r]->shared.as<std::uint16_t>(), rows, false,
+                       what + " rank " + std::to_string(r));
+        }
+      }
+    }
+    // Invalid routes (status bit 1, nothing else checked): an id repeated
+    // within a row, one at expert_count, a negative one.
+    for (const int variant : {0, 1, 2}) {
+      constexpr unsigned rows = 5;
+      auto ids = rows_ids(pool, rows, k, 11);
+      if (variant == 0) ids[3 * k + 1] = ids[3 * k + 0];
+      if (variant == 1) ids[1 * k + 2] = static_cast<std::int32_t>(experts);
+      if (variant == 2) ids[4 * k + 0] = -1;
+      const std::vector<float> weights(all_weights.begin(), all_weights.begin() + rows * k);
+      for (auto& s : ranks) s->load(ids, weights);
+      const auto status = run_rows(rows);
+      for (int r = 0; r < kWorld; ++r)
+        expect(status[r] == mx::status_invalid_route,
+               "invalid route variant " + std::to_string(variant) + " k " + std::to_string(k) +
+                   ": status bit 1 only, rank " + std::to_string(r));
+    }
+    // A NaN in row 0 (Inputs::nan_x): bit 2 iff the reference's group sums
+    // are nonfinite; the other rows stay exact.
+    {
+      constexpr unsigned rows = 5;
+      in.set(Inputs::nan_x);
+      const auto ids = rows_ids(pool, rows, k, 23);
+      const std::vector<float> weights(all_weights.begin(), all_weights.begin() + rows * k);
+      const auto e = expected_rows(f, ref, in, ids, weights, rows, k, experts);
+      for (auto& s : ranks) s->load(ids, weights);
+      const auto status = run_rows(rows);
+      for (int r = 0; r < kWorld; ++r) {
+        expect(status[r] == (e.nonfinite ? mx::status_nonfinite : 0U),
+               "NaN row: status bit 2 agrees with the reference, k " + std::to_string(k) + " rank " + std::to_string(r));
+        compare_rows(e, ranks[r]->partial.as<float>(), ranks[r]->shared.as<std::uint16_t>(), rows, true,
+                     "NaN row k " + std::to_string(k) + " rank " + std::to_string(r));
+      }
+      in.set(Inputs::random_x);
+    }
+    // The one-token production path (up_routed / down_routed) on the same
+    // harness: its first kernel-level gate.
+    if (k == 6) {
+      for (int c = 0; c < (quick ? 2 : 6); ++c) {
+        const auto ids = rows_ids(pool, 1, 6, static_cast<unsigned>(c));
+        const std::vector<float> weights(all_weights.begin(), all_weights.begin() + 6);
+        const auto e = expected_rows(f, ref, in, ids, weights, 1, 6, 384);
+        for (auto& s : ranks) s->load(ids, weights);
+        std::array<unsigned, kWorld> status{};
+        const auto rank_thread = [&](int r) {
+          RankState& s = *ranks[r];
+          const mx::RoutedIds route{s.ids.as<std::int32_t>(), s.table.as<const void*>(), s.status.as<unsigned>()};
+          const mx::SharedWeights shared{f.shared_operand(0), f.shared_operand(1), f.shared_operand(2),
+                                         f.shared_operand(3), f.shared_operand(4), f.shared_operand(5)};
+          void* ws = s.one_token_workspace.data;
+          bool good = mx::up_routed(in.x.as<__nv_bfloat16>(), s.weights.as<float>(), static_cast<unsigned>(r), &shared, ws,
+                                    route, s.stream) == cudaSuccess;
+          good = good && exchange.gather(r, mx::staging(ws), mx::staging_words(true), s.stream);
+          good = good && mx::down_routed(static_cast<unsigned>(r), &shared, ws,
+                                         mx::pack(ws) + static_cast<std::size_t>(r) * mx::output_words(true), route,
+                                         s.stream) == cudaSuccess;
+          good = good && exchange.gather(r, mx::pack(ws), mx::output_words(true), s.stream);
+          good = good && mx::unpack(mx::pack(ws), s.partial.as<float>(), s.shared.as<__nv_bfloat16>(), s.stream) ==
+                             cudaSuccess;
+          good = good && cudaStreamSynchronize(s.stream) == cudaSuccess;
+          expect(good, "one-token device-routed path launched");
+          status[r] = s.status_word();
+        };
+        std::vector<std::thread> threads;
+        for (int r = 1; r < kWorld; ++r) threads.emplace_back(rank_thread, r);
+        rank_thread(0);
+        for (auto& thread : threads) thread.join();
+        for (int r = 0; r < kWorld; ++r) {
+          expect(status[r] == 0, "one-token device-routed: status clear");
+          compare_rows(e, ranks[r]->partial.as<float>(), ranks[r]->shared.as<std::uint16_t>(), 1, false,
+                       "one-token device-routed case " + std::to_string(c) + " rank " + std::to_string(r));
+        }
+      }
+    }
+  }
+}
+
+// The Plugin's resident extension: Windows of the target node (layer 0,
+// top-6, capacity 8; tokens 1 = the production path, 2 and 6 = rows) and of
+// the drafter node (layer 40, top-3 over 128, capacity 5 = its rows, quarter
+// shared operands, launch.tokens = E not a row count), and the admission.
+void test_window(const Fixture& f, Reference& ref) {
+  const auto& plugin = nv::mxfp4_colsplit4_routed_plugin();
+  const Pools pools;
+  Inputs in;
+  in.set(Inputs::random_x);
+  std::vector<float> all_weights(8 * 6);
+  for (std::size_t i = 0; i < all_weights.size(); ++i) all_weights[i] = 0.05F + static_cast<float>((i * 31) % 37) / 100.0F;
+  Exchange exchange;
+  std::array<Peer, kWorld> peers{{{&exchange, 0}, {&exchange, 1}, {&exchange, 2}, {&exchange, 3}}};
+  std::array<nv::ActivationInput, kWorld> activations{};
+  std::array<void*, kWorld> instances{};
+  std::vector<std::unique_ptr<RankState>> ranks;
+  for (int r = 0; r < kWorld; ++r) {
+    activations[r].tensor_parallel_world = 4;
+    activations[r].tensor_parallel_rank = static_cast<std::uint32_t>(r);
+    activations[r].tensor_parallel_opaque = &peers[r];
+    activations[r].all_gather_fp32 = &plugin_gather;
+    const auto package = nv::mxfp4_colsplit4_package_descriptor(static_cast<std::uint32_t>(r), 16);
+    const char* reason = nullptr;
+    instances[r] = plugin.create(&activations[r], &package, &reason);
+    if (instances[r] == nullptr) std::exit(5);
+    ranks.push_back(std::make_unique<RankState>(f, r, 384));
+  }
+  struct Case {
+    std::uint32_t layer, experts, top_k;
+    std::size_t capacity, tokens;
+    unsigned rows;
+  };
+  const Case cases[]{{0, 384, 6, 8, 1, 1}, {0, 384, 6, 8, 2, 2}, {0, 384, 6, 8, 6, 6}, {40, 128, 3, 5, 3, 5}};
+  for (const auto& c : cases) {
+    const bool drafter = c.layer >= 40;
+    const DecodeNode node(c.capacity, c.top_k, drafter);
+    const mirage::RoutedDomainDescriptorV1 domain{c.layer, 0, c.experts, c.top_k};
+    const auto ids = rows_ids(drafter ? pools.drafter : pools.target, c.rows, c.top_k, 5 + c.rows);
+    const std::vector<float> weights(all_weights.begin(), all_weights.begin() + c.rows * c.top_k);
+    const auto e = expected_rows(f, ref, in, ids, weights, c.rows, c.top_k, c.experts);
+    const std::string what = "Window layer " + std::to_string(c.layer) + " tokens " + std::to_string(c.tokens);
+    std::array<unsigned, kWorld> status{};
+    std::array<std::int32_t, kWorld> results{};
+    const auto rank_thread = [&](int r) {
+      RankState& s = *ranks[r];
+      s.load(ids, weights);
+      const char* reason = nullptr;
+      expect(plugin.validate_node(instances[r], &node.node, &domain, &reason), what + ": node admitted");
+      std::vector<mirage::RoutedExpertBindingV1> bindings(c.experts);
+      const auto used = used_experts();
+      for (std::uint32_t expert = 0; expert < c.experts; ++expert)
+        bindings[expert] = {c.layer, expert, expert, 1, f.part_block(r, f.index.count(expert) != 0 ? expert : used[0]),
+                            mx::slot_bytes};
+      const mirage::ResidentRoutedWindowV1 request{&node.node, &domain, bindings.data(), bindings.size(), nullptr, 0,
+                                                   256U * 1024U};
+      void* window = plugin.resident.create(instances[r], &request, &reason);
+      expect(window != nullptr, what + ": Window created" + (reason ? std::string(": ") + reason : ""));
+      if (window == nullptr) return;
+      Device workspace(c.capacity * kTokenWorkspace);
+      const void* inputs[] = {in.x.data, s.ids.data, s.weights.data};
+      void* outputs[] = {s.partial.data, s.shared.data};
+      const void* operands[6];
+      const auto quarter = shared_quarter_of(f, r);
+      const void* quarters[6] = {quarter.w1, quarter.w1_scale, quarter.w2, quarter.w2_scale, quarter.w3, quarter.w3_scale};
+      for (int i = 0; i < 6; ++i) operands[i] = drafter ? quarters[i] : f.shared_operand(i);
+      const mirage::ResidentLaunchV1 launch{&node.node, inputs, outputs, nullptr, operands, workspace.data, c.tokens, 0, 0,
+                                            s.stream, nullptr};
+      const mirage::ResidentRoutedLaunchV1 routed{&launch, s.status.data};
+      results[r] = plugin.resident.launch(window, &routed);
+      check(cudaStreamSynchronize(s.stream), "window launch");
+      status[r] = s.status_word();
+      if (!drafter && c.tokens == 1) {  // rows beyond the capacity / the Window's limit are refused before enqueue
+        const mirage::ResidentLaunchV1 too_many{&node.node, inputs, outputs, nullptr, operands, workspace.data, 9, 0, 0,
+                                                s.stream, nullptr};
+        const mirage::ResidentRoutedLaunchV1 bad{&too_many, s.status.data};
+        expect(plugin.resident.launch(window, &bad) == static_cast<std::int32_t>(mirage::KernelStatusV1::invalid_launch),
+               what + ": 9 tokens refused");
+      }
+      plugin.resident.destroy(window);
+    };
+    std::vector<std::thread> threads;
+    for (int r = 1; r < kWorld; ++r) threads.emplace_back(rank_thread, r);
+    rank_thread(0);
+    for (auto& thread : threads) thread.join();
+    for (int r = 0; r < kWorld; ++r) {
+      expect(results[r] == 0, what + ": launch status, rank " + std::to_string(r));
+      expect(status[r] == 0, what + ": device status clear, rank " + std::to_string(r));
+      compare_rows(e, ranks[r]->partial.as<float>(), ranks[r]->shared.as<std::uint16_t>(), c.rows, false,
+                   what + " rank " + std::to_string(r));
+    }
+  }
+  // Admission: the drafter pairing is exact; layer 43 and mixed pairs are refused; capacity 5 is admitted.
+  {
+    const char* reason = nullptr;
+    const DecodeNode drafter_node(5, 3, true), target_node(16), five(5);
+    const mirage::RoutedDomainDescriptorV1 good{42, 0, 128, 3}, late{43, 0, 128, 3}, mixed{40, 0, 384, 6},
+        mixed2{0, 0, 128, 3}, target{0, 0, 384, 6};
+    expect(plugin.validate_node(instances[0], &drafter_node.node, &good, &reason), "drafter node at layer 42 admitted");
+    expect(!plugin.validate_node(instances[0], &drafter_node.node, &late, &reason), "layer 43 refused");
+    expect(!plugin.validate_node(instances[0], &target_node.node, &mixed, &reason), "384 experts at layer 40 refused");
+    expect(!plugin.validate_node(instances[0], &drafter_node.node, &mixed2, &reason), "128 experts at layer 0 refused");
+    expect(plugin.validate_node(instances[0], &five.node, &target, &reason), "capacity 5 admitted");
+    // The TP4 expert pools declare workspace max_tokens 1: Windows up to 8
+    // rows are still admitted (they run from the node's workspace), 16 is not.
+    const auto package1 = nv::mxfp4_colsplit4_package_descriptor(0, 1);
+    void* small = plugin.create(&activations[0], &package1, &reason);
+    expect(small != nullptr, "max_tokens 1 package instance");
+    if (small != nullptr) {
+      const DecodeNode eight(8);
+      expect(plugin.validate_node(small, &drafter_node.node, &good, &reason), "drafter node admitted on a max_tokens 1 pool");
+      expect(plugin.validate_node(small, &eight.node, &target, &reason), "capacity 8 admitted on a max_tokens 1 pool");
+      expect(!plugin.validate_node(small, &target_node.node, &target, &reason), "capacity 16 refused on a max_tokens 1 pool");
+      plugin.destroy(small);
+    }
+  }
+  for (int r = 0; r < kWorld; ++r) plugin.destroy(instances[r]);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool decode = false, prefill = false;
+  bool decode = false, prefill = false, rows = false;
   std::string checkpoint_dir;
   int layer = 3;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--decode") decode = true;
     else if (arg == "--prefill") prefill = true;
+    else if (arg == "--rows") rows = true;
     else if (arg == "--quick") quick = true;
     else if (arg == "--checkpoint" && i + 1 < argc) checkpoint_dir = argv[++i];
     else if (arg == "--layer" && i + 1 < argc) layer = std::atoi(argv[++i]);
     else {
-      std::fputs("usage: mirage_deepseek_v41_mxfp4_colsplit4_test [--decode] [--prefill] [--quick] "
+      std::fputs("usage: mirage_deepseek_v41_mxfp4_colsplit4_test [--decode] [--prefill] [--rows] [--quick] "
                  "[--checkpoint DIR [--layer L]]\n", stderr);
       return 2;
     }
   }
-  if (!decode && !prefill) decode = prefill = true;
+  if (!decode && !prefill && !rows) decode = prefill = rows = true;
   check(cudaSetDevice(0), "device");
   check(cudaFree(nullptr), "context");
   std::unique_ptr<Checkpoint> checkpoint;
@@ -838,11 +1227,15 @@ int main(int argc, char** argv) {
   Reference reference;
   if (decode) test_decode(fixture, reference);
   if (prefill) test_prefill(fixture, reference);
+  if (rows) {
+    test_rows(fixture, reference);
+    test_window(fixture, reference);
+  }
   if (failures != 0) {
     std::fprintf(stderr, "mirage_deepseek_v41_mxfp4_colsplit4_test: %d failures (%s)\n", failures, fixture.source.c_str());
     return 1;
   }
-  std::printf("mirage_deepseek_v41_mxfp4_colsplit4_test: PASS (%s%s%s%s)\n", fixture.source.c_str(),
-              decode ? ", decode" : "", prefill ? ", prefill" : "", quick ? ", quick" : "");
+  std::printf("mirage_deepseek_v41_mxfp4_colsplit4_test: PASS (%s%s%s%s%s)\n", fixture.source.c_str(),
+              decode ? ", decode" : "", prefill ? ", prefill" : "", rows ? ", rows" : "", quick ? ", quick" : "");
   return 0;
 }

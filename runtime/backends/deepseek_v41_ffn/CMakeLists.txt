@@ -891,8 +891,11 @@ add_test(NAME mirage_deepseek_v41_mxfp4_colsplit4_test_decode
   COMMAND mirage_deepseek_v41_mxfp4_colsplit4_test --decode)
 add_test(NAME mirage_deepseek_v41_mxfp4_colsplit4_test_prefill
   COMMAND mirage_deepseek_v41_mxfp4_colsplit4_test --prefill)
+add_test(NAME mirage_deepseek_v41_mxfp4_colsplit4_test_rows
+  COMMAND mirage_deepseek_v41_mxfp4_colsplit4_test --rows)
 set_tests_properties(mirage_deepseek_v41_mxfp4_colsplit4_test_decode
-  mirage_deepseek_v41_mxfp4_colsplit4_test_prefill PROPERTIES LABELS "cuda;sm121" TIMEOUT 3600)
+  mirage_deepseek_v41_mxfp4_colsplit4_test_prefill mirage_deepseek_v41_mxfp4_colsplit4_test_rows
+  PROPERTIES LABELS "cuda;sm121" TIMEOUT 3600)
 
 # CPU gate of the colsplit2 / colsplit4 layouts (include/.../nvfp4_colsplit.hpp):
 # plan numbers, piece copies of whole tiles, world 2 == colsplit2, and the
