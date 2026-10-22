@@ -495,7 +495,8 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
     exports are consumed by the commit before the switch; the window per slot is a bank state).
   - **Fix (carry)**: on a switch the verify's slot keeps every row its request will consume: row j ≥ 1 if
     j < bound, j < `remaining` and none of t_0 .. t_{j−1} is an EOS, from the engine's new
-    `SlotModel::set_stop_rule(eos_ids, remaining)` (before every token run). Those rows are committed (the
+    `SlotModel::set_stop_rule(eos_ids, remaining)` (before every run that wants a token, the run-ahead
+    feed included; state-only runs get none). Those rows are committed (the
     COMMIT frame is unchanged; followers replay it as before) and the unserved ones are served later by
     `take_pending` without a forward. Rows a request leaves unconsumed (cancel) settle when the engine
     diverges: restore the best checkpoint ≤ the consumed position and replay the slot's fed tokens
@@ -512,3 +513,12 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
     rule chose (not the first step after a prefill or a slot without drafts). Followers report their own
     T(k)/draft walls in the periodic `[v41-speculation]` line (T(0) stays the seed there), plus
     `carries / carried_rows / settles / concurrent_caps`.
+  - **Engine (exp15b follow-up)**: a request that ends after an unconsumed run-ahead step (cancel after the
+    yield) left the model one position past the committed history; a continuation keeping the whole history
+    then ran one position late (silent wrong output, speculation on or off; reproduced in the CPU test). The
+    slot is now marked and the next request truncates to its kept prefix (its `reused` is the restored
+    length then). Gate: cancel_continue.
+  - **Costs to watch**: a settle replays from the best checkpoint at or below the consumed position (with
+    interval 8192 usually the turn checkpoint: up to the whole generated turn, uncancellable, on the next
+    request's TTFT); it happens only after a cancel with carried rows plus a continuation keeping the whole
+    history. `dspark_kept` counts carried rows a settle later drops (`settles` is the correction).
