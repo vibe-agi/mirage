@@ -71,6 +71,7 @@ void SessionEngine::History::reserve_input(std::uint64_t max_positions) {
 SessionEngine::SessionEngine(std::vector<SlotModel*> slots, std::uint64_t vocab_size)
     : slots_(std::move(slots)), histories_(slots_.size()),
       writers_(slots_.size()), readers_(slots_.size()), needs_recovery_(slots_.size()),
+      ran_ahead_(slots_.size()),
       vocab_size_(vocab_size) {
   if (slots_.empty() || vocab_size_ == 0 ||
       vocab_size_ > std::numeric_limits<std::uint32_t>::max() ||
@@ -127,6 +128,9 @@ void SessionEngine::commit_inputs(Cursor& cursor, std::span<const std::int64_t> 
 GenerateResult SessionEngine::finish(RequestCursorId id, SessionStopReason stop) {
   const auto& cursor = cursors_.at(id);
   const auto& history = histories_[cursor.command.slot];
+  // A run-ahead feed this request never consumed (a cancel after the yield):
+  // the model holds one position past the committed history.
+  if (cursor.fed_ahead) ran_ahead_[cursor.command.slot] = true;
   auto result = cursor.result;
   result.stop = stop;
   result.position = history.tokens.size();
@@ -193,6 +197,7 @@ void SessionEngine::recover(std::size_t slot) {
   needs_recovery_[slot] = true;
   sampling_cursor_ = 0;
   history.truncate(0);
+  ran_ahead_[slot] = false;
   slots_[slot]->reset();
   needs_recovery_[slot] = false;
 }
@@ -323,7 +328,10 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
         cursor.replay_offset = length;
         cursor.result.reused = length;
         release_source(cursor);
-      } else if (model.state_lost() || command.keep < history.tokens.size()) {
+        ran_ahead_[slot] = false;
+      } else if (model.state_lost() || command.keep < history.tokens.size() || ran_ahead_[slot]) {
+        // ran_ahead_: keep may equal the history; the model is one position
+        // past it (SlotModel::truncate), so the kept prefix is restored too.
         cursor.replay.assign(history.tokens.begin(),
                              history.tokens.begin() + static_cast<std::ptrdiff_t>(command.keep));
         std::uint64_t restored = 0;
@@ -338,6 +346,7 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
         history.truncate(length);
         cursor.replay_offset = length;
         cursor.result.reused = length;
+        ran_ahead_[slot] = false;
       }
       cursor.prepared = true;
       if (cancelled()) return finish(SessionStopReason::cancelled);
@@ -350,6 +359,7 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       if (cancelled()) return finish(SessionStopReason::cancelled);
       model.reset();
       history.truncate(0);
+      ran_ahead_[slot] = false;
       cursor.replay = std::move(replay);
       cursor.replay_offset = 0;
       cursor.result.reused = 0;
@@ -397,6 +407,7 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       const auto tokens = std::span<const std::int64_t>(command.append).subspan(cursor.append_offset, count);
       const bool last = cursor.append_offset + count == command.append.size();
       if (cancelled()) return finish(SessionStopReason::cancelled);
+      if (last) model.set_stop_rule(command.eos_ids, command.max_new_tokens - cursor.result.completion_tokens);
       const auto next = model.run(tokens, last);
       commit_inputs(cursor, tokens);
       cursor.append_offset += count;
@@ -408,7 +419,10 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       if (budget.yield_before_draw) return yield();
       const auto feed = *cursor.pending_feed;
       if (cancelled()) return finish(SessionStopReason::cancelled);
-      if (!cursor.fed_ahead) cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
+      if (!cursor.fed_ahead) {
+        model.set_stop_rule(command.eos_ids, command.max_new_tokens - cursor.result.completion_tokens);
+        cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
+      }
       // A run-ahead step commits here, where the yield's snapshot may move.
       commit_inputs(cursor, std::span<const std::int64_t>(&feed, 1));
       cursor.pending_feed.reset();
@@ -444,6 +458,7 @@ bool SessionEngine::run_ahead(RequestCursorId id) {
     return false;
   const auto feed = *cursor.pending_feed;
   try {
+    model.set_stop_rule(cursor.command.eos_ids, cursor.command.max_new_tokens - cursor.result.completion_tokens);
     cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
     cursor.fed_ahead = true;  // committed by the advance that consumes it
   } catch (...) {

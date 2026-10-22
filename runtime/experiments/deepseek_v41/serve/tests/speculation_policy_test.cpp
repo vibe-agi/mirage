@@ -99,7 +99,8 @@ void resident_hello_cases() {
 struct Environment {
   static constexpr std::array names{"MIRAGE_V41_SPECULATE", "MIRAGE_V41_SPEC_ADAPT", "MIRAGE_V41_SPEC_K",
                                     "MIRAGE_V41_SPEC_NMIN", "MIRAGE_V41_SPEC_FAULT", "MIRAGE_V41_SPEC_FAULT_MAX",
-                                    "MIRAGE_V41_DSPARK", "MIRAGE_V41_DRAFTER", "MIRAGE_V41_DSPARK_K"};
+                                    "MIRAGE_V41_DSPARK", "MIRAGE_V41_DRAFTER", "MIRAGE_V41_DSPARK_K",
+                                    "MIRAGE_V41_DSPARK_CONCURRENT_K", "MIRAGE_V41_SPEC_CARRY"};
   std::array<std::optional<std::string>, names.size()> saved;
   Environment() {
     for (std::size_t i = 0; i < names.size(); ++i) {
@@ -120,6 +121,23 @@ void drafter_environment_cases() {
   auto config = serve::speculation_from_environment();
   expect(config.drafter == tp2::DrafterKind::lookup && config.dspark.k_max == 5,
          "without the DSpark drafter the lookup drafter is the default");
+  expect(config.dspark.concurrent_k == 5 && config.carry, "M9c defaults: no concurrent cap, carry on");
+  setenv("MIRAGE_V41_DSPARK_CONCURRENT_K", "0", 1);
+  setenv("MIRAGE_V41_SPEC_CARRY", "0", 1);
+  config = serve::speculation_from_environment();
+  expect(config.dspark.concurrent_k == 0 && !config.carry, "DSPARK_CONCURRENT_K=0 and SPEC_CARRY=0");
+  for (const char* bad : {"6", "x", "-1"}) {
+    setenv("MIRAGE_V41_DSPARK_CONCURRENT_K", bad, 1);
+    bool refused = false;
+    try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { refused = true; }
+    expect(refused, "a malformed DSPARK_CONCURRENT_K fails closed");
+  }
+  unsetenv("MIRAGE_V41_DSPARK_CONCURRENT_K");
+  setenv("MIRAGE_V41_SPEC_CARRY", "2", 1);
+  bool carry_refused = false;
+  try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { carry_refused = true; }
+  expect(carry_refused, "a malformed SPEC_CARRY fails closed");
+  unsetenv("MIRAGE_V41_SPEC_CARRY");
   setenv("MIRAGE_V41_DSPARK", "1", 1);
   config = serve::speculation_from_environment();
   expect(config.drafter == tp2::DrafterKind::dspark && !config.enabled,

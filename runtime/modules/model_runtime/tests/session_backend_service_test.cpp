@@ -120,6 +120,13 @@ class FakeSlot final : public service::SlotModel {
   }
   bool supports_sampling() const override { return sampling_; }
   bool supports_fork() const override { return forks; }
+  void set_stop_rule(std::span<const std::int64_t> eos, std::size_t remaining) override {
+    stop_eos.assign(eos.begin(), eos.end());
+    stop_rules.push_back({remaining, runs});
+  }
+  // (remaining, runs before the call) per set_stop_rule, the last EOS set.
+  std::vector<std::pair<std::size_t, std::uint64_t>> stop_rules;
+  std::vector<std::int64_t> stop_eos;
   // A fork restores the source's largest snapshot at or below `position`
   // (snapshot targets), its exact prefix (exact targets) or nothing.
   std::uint64_t fork_from(service::SlotModel& source, std::uint64_t position) override {
@@ -273,6 +280,65 @@ void cursor_budget_yields() {
   engine.generate(command("legacy-chunk", 0, digest({}, 0), std::vector<std::int64_t>(513, 2), 1),
                   output.observer(), cancel);
   require(slot.extents == std::vector<std::size_t>({512, 1}), "legacy prefill chunk shrank");
+}
+
+// SlotModel::set_stop_rule before every run that wants a token (the prompt's
+// last chunk, each pending feed, the run-ahead feed): the request's EOS ids and
+// the results it may still emit, counting that run's.
+void cursor_stop_rule() {
+  for (const bool ahead : {false, true}) {
+    FakeSlot slot(1024, true, 4);
+    service::SessionEngine engine({&slot}, 128);
+    std::atomic_bool cancel{false};
+    auto request = command("stop-rule", 0, digest({}, 0), {0, 5, 6, 8, 9, 4}, 3);
+    request.eos_ids = {1, 120};  // the fake never draws 120
+    const auto id = engine.begin(request);
+    Collector output;
+    std::optional<service::GenerateResult> result;
+    for (std::size_t bound = 0; !result && bound < 32; ++bound) {
+      result = engine.advance(id, {4}, output.observer(), cancel);
+      if (ahead && !result) static_cast<void>(engine.run_ahead(id));
+    }
+    require(result && output.tokens.size() == 3, "stop-rule request completes");
+    const std::vector<std::pair<std::size_t, std::uint64_t>> expected{{3, 1}, {2, 2}, {1, 3}};
+    require(slot.stop_rules == expected && slot.stop_eos == std::vector<std::int64_t>({1, 120}),
+            "set_stop_rule precedes every token run with the remaining results");
+  }
+}
+
+// A cancel after a run-ahead step leaves the model one feed past the committed
+// history; a continuation that keeps the whole history must drop it first
+// (the engine truncates to keep == history), else the prompt lands one
+// position late.
+void cursor_run_ahead_cancel_continue() {
+  FakeSlot slot(1024, true, 4), reference(1024, true, 4);
+  service::SessionEngine engine({&slot}, 128), plain({&reference}, 128);
+  std::atomic_bool cancel{false};
+  const auto first = command("first", 0, digest({}, 0), {0, 5, 6}, 20);
+  Collector output;
+  const auto id = engine.begin(first);
+  std::optional<service::GenerateResult> result;
+  for (std::size_t step = 0; !result && step < 64; ++step) {
+    if (output.tokens.size() == 4) engine.cancel(id);
+    result = engine.advance(id, {4}, output.observer(), cancel);
+    if (!result) require(engine.run_ahead(id), "run-ahead runs the pending feed");
+  }
+  require(result && result->stop == service::SessionStopReason::cancelled &&
+              slot.state.size() == engine.history(0).size() + 1,
+          "the cancelled request left one run-ahead feed in the model");
+  // The reference: the same committed history without a run-ahead.
+  const std::vector<std::int64_t> kept(engine.history(0).begin(), engine.history(0).end());
+  Collector ignored;
+  plain.generate(command("replay", 0, digest({}, 0), kept, 1), ignored.observer(), cancel);
+  auto next = command("next", kept.size(), engine.digest(0), {7, 8}, 3);
+  auto twin = command("next", kept.size(), plain.digest(0), {7, 8}, 3);
+  Collector got, want;
+  engine.generate(next, got.observer(), cancel);
+  // The reference engine holds the same kept prefix (its sampled token is unfed).
+  plain.generate(twin, want.observer(), cancel);
+  require(got.tokens == want.tokens && slot.state == reference.state &&
+              std::vector<std::int64_t>(engine.history(0).begin(), engine.history(0).end()) == slot.state,
+          "the continuation after a run-ahead cancel runs at the committed position");
 }
 
 void cursor_interleaved_matches_isolated() {
@@ -1565,6 +1631,8 @@ int main(int argc, char** argv) {
   try {
     nvfp4_provenance_emission();
     cursor_budget_yields();
+    cursor_stop_rule();
+    cursor_run_ahead_cancel_continue();
     cursor_interleaved_matches_isolated();
     cursor_sampled_interleaving();
     cursor_cancel_pending_output();

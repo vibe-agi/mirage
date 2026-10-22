@@ -79,6 +79,15 @@ struct ReplicaDraft final {
   std::array<float, max_draft_rows> confidence{};
 };
 
+// The running request's stop rule as the engine states it before a run that
+// wants a token (SlotModel::set_stop_rule): from that run's result on at most
+// `remaining` more results are consumed, none after the first in `eos`. The
+// default consumes everything (no stop known).
+struct DecodeReach final {
+  std::span<const std::int64_t> eos{};
+  std::size_t remaining{std::numeric_limits<std::size_t>::max()};
+};
+
 struct ReplicaHooks final {
   // Pipeline opt-in: one reply after the follower's complete local + remote
   // work, owned exclusively by complete_bank(). Requires resident four-bank
@@ -171,7 +180,8 @@ class SessionReplica final {
 
   // `link`: rank 0's link to the followers (null on a follower and on a single rank).
   SessionReplica(States& states, ControlLink* link, ReplicaHooks hooks)
-      : states_(states), link_(link), hooks_(std::move(hooks)), drafts_(states.slot_count()) {
+      : states_(states), link_(link), hooks_(std::move(hooks)), drafts_(states.slot_count()),
+        ahead_(states.slot_count()), activity_(states.slot_count()) {
     require(static_cast<bool>(hooks_.position) && static_cast<bool>(hooks_.poisoned) &&
                 static_cast<bool>(hooks_.step) && hooks_.max_run_tokens >= 1 &&
                 (hooks_.max_run_tokens == 1 || static_cast<bool>(hooks_.chunk) ||
@@ -256,8 +266,31 @@ class SessionReplica final {
     out << "] agree=[";
     for (std::size_t j = 1; j <= DsparkSchedule::max_k; ++j)
       out << (j > 1 ? "," : "") << dspark_agree_[j] << '/' << dspark_tested_[j];
-    out << ']';
+    out << "] carries=" << carries_ << " carried_rows=" << carried_rows_ << " settles=" << settles_
+        << " concurrent_caps=" << concurrent_caps_;
     if (schedule_) { out << ' '; schedule_->describe(out); }
+  }
+  // Rank 0: a pending verify of one slot keeps every row its request will
+  // consume (DecodeReach) when another slot's work commits it, instead of only
+  // the rows served so far; the slot model serves the rest without a forward
+  // (take_pending) or settles them (settle). Off: every switch commits the
+  // served rows (the behaviour before M9c). Default on.
+  void set_carry(bool on) noexcept { carry_ = on; }
+  [[nodiscard]] bool carry() const noexcept { return carry_; }
+  // Carried rows of `slot` the engine has not consumed yet (0: in sync).
+  [[nodiscard]] std::size_t carried(std::size_t slot) const {
+    const auto& ahead = ahead_.at(slot);
+    return ahead ? ahead->inputs.size() - ahead->next : 0;
+  }
+  [[nodiscard]] std::uint64_t carries() const noexcept { return carries_; }
+  [[nodiscard]] std::uint64_t settles() const noexcept { return settles_; }
+  // Rank 0: another slot did token work within the schedule's concurrency
+  // window (DsparkScheduleConfig::concurrent_window events).
+  [[nodiscard]] bool concurrent(std::size_t slot) const {
+    const auto window = schedule_ ? schedule_->config().concurrent_window : DsparkScheduleConfig{}.concurrent_window;
+    for (std::size_t other = 0; other < activity_.size(); ++other)
+      if (other != slot && activity_[other] != 0 && events_ - activity_[other] < window) return true;
+    return false;
   }
   // With chunked prefill a run of up to the chunk capacity is one state-only
   // chunk (plus the last token as an ordinary step when a token is due).
@@ -374,7 +407,7 @@ class SessionReplica final {
 
   void select(std::size_t slot) {
     CompletionScope completion_scope(*this);
-    resolve();
+    resolve_for(slot);
     if (slot == states_.active()) { complete_bank(); return; }
     send(session_select, 0, {static_cast<std::int64_t>(slot)});
     states_.select(slot);
@@ -386,7 +419,8 @@ class SessionReplica final {
   // session is healthy.
   void reset(std::size_t slot, bool zero_all = false) {
     CompletionScope completion_scope(*this);
-    resolve();
+    resolve_for(slot);
+    ahead_.at(slot).reset();
     const bool full = zero_all || hooks_.poisoned();
     send(session_reset, full ? session_full_reset : 0U, {static_cast<std::int64_t>(slot)});
     states_.reset(slot, full);
@@ -400,7 +434,9 @@ class SessionReplica final {
   // that position; the engine replays the source's history above it.
   std::uint64_t fork(std::size_t target, std::size_t source, std::uint64_t position) {
     CompletionScope completion_scope(*this);
-    resolve();
+    resolve_for(target);
+    ahead_.at(target).reset();
+    require(position <= consumed_limit(source), "fork position exceeds the source's consumed rows");
     const auto from = states_.lost(source) ? 0 : states_.best(source, position);
     send(session_fork, 0,
          {static_cast<std::int64_t>(target), static_cast<std::int64_t>(source), static_cast<std::int64_t>(from)});
@@ -415,9 +451,10 @@ class SessionReplica final {
   // replays the rest). Returns the restored position (0: the slot was emptied).
   std::uint64_t truncate(std::size_t slot, std::uint64_t position) {
     CompletionScope completion_scope(*this);
-    resolve();
+    resolve_for(slot);
     select(slot);
-    require(position < this->position(), "rollback target differs");
+    require(position < this->position() && position <= consumed_limit(slot), "rollback target differs");
+    ahead_.at(slot).reset();  // the carried rows lie above the target
     const auto restored = states_.best(slot, position);
     send(session_truncate, 0, {static_cast<std::int64_t>(restored)});
     states_.restore(restored);
@@ -433,8 +470,9 @@ class SessionReplica final {
   std::int64_t run(std::size_t slot, std::span<const std::int64_t> tokens, bool want_token,
                    const std::optional<SamplingWords>& sampling) {
     CompletionScope completion_scope(*this);
-    resolve();
+    resolve_for(slot);
     select(slot);
+    require(!ahead_.at(slot), "session run on a slot with carried rows (settle first)");
     require(!tokens.empty() && tokens.size() <= max_run_tokens() &&
                 position() <= states_.capacity(slot) && tokens.size() <= states_.capacity(slot) - position(),
             "session run exceeds its slot");
@@ -513,12 +551,14 @@ class SessionReplica final {
   // committed (with the unused rows dropped) by the first other call.
   // `dspark`: the inputs are the drafts dspark_inputs() returned for this slot
   // and token (the VERIFY frame then carries session_draft and every follower
-  // checks them against its own drafter's).
+  // checks them against its own drafter's). `reach`: the request's stop rule
+  // (the rows another slot's work may commit beyond the served ones: carry).
   std::int64_t verify(std::size_t slot, std::span<const std::int64_t> inputs,
-                      const std::optional<SamplingWords>& sampling, bool dspark = false) {
+                      const std::optional<SamplingWords>& sampling, bool dspark = false, DecodeReach reach = {}) {
     CompletionScope completion_scope(*this);
     const auto begin = Clock::now();
     select(slot);
+    require(!ahead_.at(slot), "speculative verify on a slot with carried rows (settle first)");
     require(can_speculate() && inputs.size() >= 2 && position() + 1 <= states_.capacity(slot),
             "speculative verify differs");
     require(!dspark || dspark_on_, "DSpark verify without DSpark enabled");
@@ -550,6 +590,8 @@ class SessionReplica final {
     pending_.emplace(Pending{slot, std::vector<std::int64_t>(used.begin(), used.end()), std::move(drawn), 0, 1,
                              dspark, 0.0});
     observe_verify();
+    pending_->reach = reach_rows(*pending_, reach);
+    note_activity(slot);
     ++steps_;
     complete_bank();
     pending_->ms = ms_since(begin);
@@ -568,6 +610,8 @@ class SessionReplica final {
     inputs.clear();
     if (!dspark_on_) return 0;
     select(slot);
+    require(!ahead_.at(slot), "DSpark inputs on a slot with carried rows (settle first)");
+    plain_choice_.reset();
     const auto at = position();
     const auto& drafts = drafts_.at(slot);
     if (!drafts || drafts->anchor + 1 != at || drafts->token != token || drafts->count == 0 ||
@@ -577,10 +621,21 @@ class SessionReplica final {
                                  drafts->count + 1});
     rows = std::min<std::size_t>(rows, states_.next_boundary(at, at + rows) - at);
     if (rows < 2) return 0;
-    const auto k = schedule_->choose({drafts->drafts.data(), drafts->count},
-                                     {drafts->confidence.data(), drafts->count}, rows - 1);
+    // M9c: while another slot interleaves, k is capped (concurrent_k; 0 = the
+    // plain step, the draft steps still run so the window stays complete).
+    auto k_cap = rows - 1;
+    if (schedule_->config().concurrent_k < k_cap && concurrent(slot)) {
+      k_cap = schedule_->config().concurrent_k;
+      ++concurrent_caps_;
+    }
+    const auto k = k_cap == 0 ? 0
+                              : schedule_->choose({drafts->drafts.data(), drafts->count},
+                                                  {drafts->confidence.data(), drafts->count}, k_cap);
     ++dspark_k_hist_.at(k);
-    if (k == 0) return 0;
+    if (k == 0) {
+      plain_choice_ = std::pair{slot, at};  // T(0) times this plain step (step())
+      return 0;
+    }
     inputs.push_back(token);
     inputs.insert(inputs.end(), drafts->drafts.begin(), drafts->drafts.begin() + static_cast<std::ptrdiff_t>(k));
     return inputs.size();
@@ -588,15 +643,72 @@ class SessionReplica final {
   // The token a sequential step would return for `token` at the slot's
   // position, when it is the next drafted input the last verify already ran
   // and accepted (the caller fed exactly t_{served-1}); nullopt otherwise.
+  // Carried rows of the slot (committed when another slot's work resolved the
+  // verify) are served the same way, in order.
   [[nodiscard]] std::optional<std::int64_t> take_pending(std::size_t slot, std::int64_t token) {
+    if (auto& ahead = ahead_.at(slot)) {
+      if (token != ahead->inputs[ahead->next]) return std::nullopt;
+      const auto result = ahead->drawn[ahead->next++];
+      if (ahead->next == ahead->inputs.size()) ahead.reset();
+      note_activity(slot);
+      if (on_token_step) on_token_step();
+      return result;
+    }
     if (!pending_ || pending_->slot != slot || pending_->served >= pending_->bound ||
         token != pending_->inputs[pending_->served])
       return std::nullopt;
     const auto result = pending_->drawn[pending_->served++];
+    note_activity(slot);
     if (on_token_step) on_token_step();
     return result;
   }
+  // Rank 0: the engine diverged from the slot's carried rows (another token, a
+  // multi-token run, a state-only run): restore the slot to the rows it
+  // consumed. `history`: the slot's tokens as fed by the engine (its length is
+  // the consumed position). The best checkpoint at or below it is restored and
+  // the rest replayed as state-only runs: exact, as the engine's own rollback.
+  // A no-op without carried rows.
+  void settle(std::size_t slot, std::span<const std::int64_t> history) {
+    CompletionScope completion_scope(*this);
+    if (!ahead_.at(slot)) return;
+    const auto at = consumed_limit(slot);
+    require(history.size() == at, "carried rows: the slot history differs from the consumed rows");
+    ahead_.at(slot).reset();
+    ++settles_;
+    const auto restored = truncate(slot, at);
+    for (auto offset = static_cast<std::size_t>(restored); offset < at;) {
+      const auto count = std::min<std::size_t>(max_run_tokens(), at - offset);
+      static_cast<void>(run(slot, history.subspan(offset, count), false, std::nullopt));
+      offset += count;
+    }
+  }
   // Commit the last verify's served rows (rank 1 replays it); a no-op without one.
+  // resolve_for(slot): the work that follows concerns `slot`; when the pending
+  // verify belongs to another slot (an interleaved request) and carry is on,
+  // every row its request will consume is committed (DecodeReach) and the
+  // unserved ones are kept for take_pending: a switch then costs no accepted
+  // rows (M9c: committing only the served rows dropped ~all of them when the
+  // engine interleaved requests token by token).
+  void resolve_for(std::size_t slot) {
+    if (pending_ && carry_ && pending_->slot != slot && max_joint_rows() == 0 &&
+        pending_->reach > pending_->served) {
+      const auto owner = pending_->slot;
+      const auto first = pending_->served, end = pending_->reach;
+      Ahead ahead;
+      ahead.inputs.assign(pending_->inputs.begin() + static_cast<std::ptrdiff_t>(first),
+                          pending_->inputs.begin() + static_cast<std::ptrdiff_t>(end));
+      ahead.drawn.assign(pending_->drawn.begin() + static_cast<std::ptrdiff_t>(first),
+                         pending_->drawn.begin() + static_cast<std::ptrdiff_t>(end));
+      pending_->served = end;
+      resolve();
+      ahead.end = position();
+      ahead_.at(owner) = std::move(ahead);
+      ++carries_;
+      carried_rows_ += end - first;
+      return;
+    }
+    resolve();
+  }
   void resolve() {
     CompletionScope completion_scope(*this);
     require_negotiated();
@@ -664,6 +776,9 @@ class SessionReplica final {
                   command.position == 0 && command.values == hello, "resident hello differs");
       link.reply(session_bank_hello_reply, 0, 0, hello);
       bank_ = std::move(bank);
+      // This rank's own T(k) and draft-step walls for the periodic report
+      // (measurement only: k is rank 0's choice).
+      if (dspark_available() && !schedule_) schedule_.emplace(DsparkScheduleConfig{});
     }
     for (;;) {
       complete_bank();
@@ -825,10 +940,11 @@ class SessionReplica final {
           std::copy_n(values.begin() + static_cast<std::ptrdiff_t>(1 + rows + (vcheck ? 1 : 0)), 3, words->begin());
         }
         last_token_ = -1;
+        const auto verify_begin = Clock::now();
         auto drawn = hooks_.verify(inputs, words);
         require(!drawn.empty() && drawn.size() <= rows, "verify returned no rows");
         pending_.emplace(Pending{states_.active(), std::vector<std::int64_t>(inputs.begin(), inputs.end()),
-                                 std::move(drawn), 0, 0, vdraft, 0.0});
+                                 std::move(drawn), 0, 0, vdraft, ms_since(verify_begin)});
         observe_verify();
         ++steps_;
         complete_bank();
@@ -845,10 +961,16 @@ class SessionReplica final {
                 "TP2 ranks drew different tokens");
         const auto last = pending_->drawn[kept - 1];
         const bool dspark = pending_->dspark;
+        const auto k = pending_->inputs.size() - 1;
+        const auto verify_ms = pending_->ms;
+        const auto commit_begin = Clock::now();
         pending_.reset();
         hooks_.commit(kept);
         kept_rows_ += kept;
-        if (dspark) dspark_kept_ += kept;
+        if (dspark) {
+          dspark_kept_ += kept;
+          if (schedule_) schedule_->observe_step(k, verify_ms + ms_since(commit_begin));
+        }
         last_token_ = last;
         if (command.flags & session_draft) run_draft(last, kept, true);
         complete_bank();
@@ -965,6 +1087,15 @@ class SessionReplica final {
     if (hooks_.on_verify_stats) hooks_.on_verify_stats(pending_->bound, rows, draft_hit);
   }
 
+  void note_activity(std::size_t slot) {
+    activity_.at(slot) = ++events_;
+  }
+  // The consumed position of a slot with carried rows (no limit without).
+  [[nodiscard]] std::uint64_t consumed_limit(std::size_t slot) const {
+    const auto& ahead = ahead_.at(slot);
+    if (!ahead) return std::numeric_limits<std::uint64_t>::max();
+    return ahead->end - (ahead->inputs.size() - ahead->next);
+  }
   // ---- DSpark draft steps and the paired drafter state operations (both ranks)
   using Clock = std::chrono::steady_clock;
   static double ms_since(Clock::time_point begin) {
@@ -1231,6 +1362,14 @@ class SessionReplica final {
     const bool traced = step_trace_.enabled();
     const bool draft = dspark_on_;
     const auto trace_begin = traced || draft ? Clock::now() : Clock::time_point{};
+    // T(0) is the plain step the k rule chose over a verify (M9c: not the
+    // first step after a prefill, a capped boundary or a slot without drafts,
+    // whose walls are not what choosing k = 0 costs).
+    bool time_plain = false;
+    if (draft && want_token && schedule_ && plain_choice_) {
+      time_plain = plain_choice_->first == states_.active() && plain_choice_->second == position();
+      plain_choice_.reset();
+    }
     if (link_ || bank_) {
       std::array<std::int64_t, 5> values{token};
       std::size_t count = 1;
@@ -1252,9 +1391,10 @@ class SessionReplica final {
     const auto trace_stepped = traced ? Clock::now() : trace_begin;
     if (sample) result = hooks_.draw(*sampling, position());
     if (want_token) last_token_ = result;
+    if (want_token) note_activity(states_.active());
     if (draft) {
       // T(0) of the k rule: the plain decode step (the draft step is timed on its own).
-      if (want_token && schedule_) schedule_->observe_step(0, ms_since(trace_begin));
+      if (time_plain) schedule_->observe_step(0, ms_since(trace_begin));
       run_draft(want_token ? result : token, 1, want_token);
     }
     complete_bank();
@@ -1317,7 +1457,8 @@ class SessionReplica final {
     std::vector<std::int64_t> inputs, drawn;
     std::size_t bound{}, served{};
     bool dspark{};  // the inputs were DSpark drafts (session_draft on the VERIFY)
-    double ms{};    // rank 0: the verify's wall, for the k rule's T(k)
+    double ms{};    // the verify's wall, for T(k) (rank 0: the k rule; followers: the report)
+    std::size_t reach{1};  // rank 0: rows its request consumes at most (DecodeReach; >= served)
     // drawn, padded to the input count (rows >= J are never compared: J bounds the rule).
     [[nodiscard]] std::vector<std::int64_t> drawn_padded() const {
       auto result = drawn;
@@ -1326,6 +1467,17 @@ class SessionReplica final {
     }
   };
   std::optional<Pending> pending_;
+  // Rows of `pending` its request consumes at most: row 0 always; row j >= 1
+  // only if j < bound, j < remaining and none of t_0 .. t_{j-1} is an EOS (the
+  // engine stops at an EOS result and after `remaining` results).
+  [[nodiscard]] static std::size_t reach_rows(const Pending& pending, DecodeReach reach) {
+    std::size_t rows = 1;
+    while (rows < pending.bound && rows < reach.remaining &&
+           std::find(reach.eos.begin(), reach.eos.end(), pending.drawn[rows - 1]) == reach.eos.end())
+      ++rows;
+    return rows;
+  }
+
   std::uint64_t verifies_{}, verify_rows_{}, kept_rows_{}, usable_rows_{}, draft_hits_{};
   // DSpark: the last draft step's output per slot, valid while the slot's
   // position is anchor + 1 (any state change of the slot resets it).
@@ -1337,6 +1489,23 @@ class SessionReplica final {
     std::array<float, max_draft_rows> confidence{};
   };
   std::vector<std::optional<Drafts>> drafts_;
+  // Rank 0 (M9c carry): rows of a slot's last verify committed when another
+  // slot's work resolved it, not yet consumed by the engine: row j fed
+  // inputs[j] and drew drawn[j]; the slot's position is `end`, the engine's is
+  // end - (rows - next).
+  struct Ahead final {
+    std::vector<std::int64_t> inputs, drawn;
+    std::size_t next{};
+    std::uint64_t end{};
+  };
+  std::vector<std::optional<Ahead>> ahead_;
+  bool carry_{true};
+  std::uint64_t carries_{}, carried_rows_{}, settles_{}, concurrent_caps_{};
+  // Rank 0: per slot the event count of its last token work (0: none yet).
+  std::vector<std::uint64_t> activity_;
+  std::uint64_t events_{};
+  // Rank 0: the k rule chose the plain step for (slot, position): T(0) times it.
+  std::optional<std::pair<std::size_t, std::uint64_t>> plain_choice_;
   bool dspark_on_{};                      // rank 0: enable_dspark()
   std::optional<DsparkSchedule> schedule_;  // rank 0: the k rule and its T(k)
   std::uint64_t dspark_verifies_{}, dspark_kept_{};
@@ -1357,6 +1526,9 @@ struct SpeculationConfig final {
   AdaptiveSpecConfig adapt{};
   std::shared_ptr<AdaptiveSpec> controller;
   DsparkScheduleConfig dspark{};
+  // SessionReplica::set_carry (MIRAGE_V41_SPEC_CARRY): an interleaved
+  // request's switch keeps the verify rows the other request will consume.
+  bool carry{true};
 };
 
 // One executor shared by every bank of a replica. Admission precedes all
@@ -1428,12 +1600,14 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   std::size_t max_run_tokens() const override { return replica_.max_run_tokens(); }
   void reset() override {
     replica_.reset(slot_);
+    history_.clear();
     if (speculate_) lookup_.reset();
   }
   // Exact rollback: restore the best checkpoint <= position; the engine
   // replays the kept tokens above it (prefill contract R makes that exact).
   std::uint64_t truncate(std::uint64_t position) override {
     const auto restored = replica_.truncate(slot_, position);
+    if (restored < history_.size()) history_.resize(static_cast<std::size_t>(restored));
     if (speculate_) lookup_.truncate(static_cast<std::size_t>(restored));
     return restored;
   }
@@ -1452,6 +1626,11 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     if (origin == nullptr || &origin->replica_ != &replica_)
       throw std::runtime_error(replica_.hooks().label + " fork source is not a slot of this session");
     const auto restored = replica_.fork(slot_, origin->slot_, position);
+    if (speculating()) {
+      if (restored > origin->history_.size())
+        throw std::runtime_error(replica_.hooks().label + " fork beyond the source's fed history");
+      history_.assign(origin->history_.begin(), origin->history_.begin() + static_cast<std::ptrdiff_t>(restored));
+    }
     if (speculate_) {
       lookup_.reset();
       lookup_.append(origin->lookup_.tokens().first(std::min<std::size_t>(restored, origin->lookup_.size())));
@@ -1461,14 +1640,18 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   std::int64_t run(std::span<const std::int64_t> tokens, bool want_token) override {
     if (want_token && tokens.size() == 1)
       if (const auto served = replica_.take_pending(slot_, tokens[0])) {
+        if (speculating()) history_.push_back(tokens[0]);
         if (speculate_) lookup_.append(tokens[0]);
         observe_memory(tokens.size());
         return *served;
       }
+    // The engine left the rows carried for this slot (M9c): back to its history.
+    if (replica_.carried(slot_) != 0) replica_.settle(slot_, history_);
+    if (speculating()) history_.insert(history_.end(), tokens.begin(), tokens.end());
     if (speculate_) lookup_.append(tokens);
     if (dspark_ && want_token && tokens.size() == 1 &&
         replica_.dspark_inputs(slot_, tokens[0], inputs_) >= 2) {
-      const auto result = replica_.verify(slot_, inputs_, sampling_, true);
+      const auto result = replica_.verify(slot_, inputs_, sampling_, true, reach());
       observe_memory(tokens.size());
       return result;
     }
@@ -1482,7 +1665,7 @@ class ReplicaSlotModel final : public model_service::SlotModel {
       if (count != 0) {
         inputs_.assign(1, tokens[0]);
         inputs_.insert(inputs_.end(), draft_.begin(), draft_.begin() + static_cast<std::ptrdiff_t>(count));
-        const auto result = replica_.verify(slot_, inputs_, sampling_);
+        const auto result = replica_.verify(slot_, inputs_, sampling_, false, reach());
         observe_memory(tokens.size());
         return result;
       }
@@ -1503,9 +1686,15 @@ class ReplicaSlotModel final : public model_service::SlotModel {
       if (const auto peer = replica_.peer_memory(); peer && peer->refuse)
         throw model_service::RequestRejected("Memory Rule H4: Worker refuses new work");
     }
-    replica_.resolve();  // an admitted request ends any verify still serving tokens
+    // An admitted request or a switch to this one ends any verify still serving
+    // tokens: another slot's keeps the rows its request consumes (carry).
+    replica_.resolve_for(slot_);
     const auto& encode = replica_.hooks().encode;
     sampling_ = encode ? encode(sampling) : std::nullopt;
+  }
+  void set_stop_rule(std::span<const std::int64_t> eos_ids, std::size_t remaining) override {
+    eos_.assign(eos_ids.begin(), eos_ids.end());
+    remaining_ = remaining;
   }
 
  private:
@@ -1521,10 +1710,18 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     if (const auto peer = replica_.peer_memory()) guard_->observe_peer(*peer);
   }
 
+  [[nodiscard]] bool speculating() const noexcept { return speculate_ || dspark_; }
+  [[nodiscard]] DecodeReach reach() const noexcept { return DecodeReach{eos_, remaining_}; }
+
   Replica& replica_;
   std::size_t slot_;
   MemoryGuard* guard_;
   std::uint64_t observed_steps_{};  // single-token runs since the last observation
+  // With speculation: the tokens fed through run() (the engine's history plus a
+  // run-ahead feed), for settle(); the last stop rule (DecodeReach).
+  std::vector<std::int64_t> history_;
+  std::vector<std::int64_t> eos_;
+  std::size_t remaining_{std::numeric_limits<std::size_t>::max()};
   std::optional<SamplingWords> sampling_;
   bool speculate_;  // the prompt-lookup drafter
   bool dspark_;     // the DSpark drafter (SessionReplica::dspark_inputs)
@@ -1599,6 +1796,7 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
     slots.push_back(models.back().get());
     positions.push_back(replica.states().capacity(slot));
   }
+  replica.set_carry(speculation.carry);
   model_service::SessionEngine engine(slots, vocab);
   if (ready_line) ready_line(log, positions);
   model_service::SessionBackendInfo info{model_id, vocab, positions,
