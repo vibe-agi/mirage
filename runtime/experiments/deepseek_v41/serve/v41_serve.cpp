@@ -2824,8 +2824,10 @@ int run_cluster(const Arguments& args) {
               << " collectives=" << b.collectives_bytes << " (R4 staging " << tp4::r4_staging_bytes << ")"
               << std::endl;
     require_tp4_nccl();
-    require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == 4,
-            "V4.1 TP4 serves four resident banks (MIRAGE_SESSION_RESIDENT_STATES=4, side slots 0)");
+    require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == tp4::resident_states,
+            "V4.1 TP4 serves " + std::to_string(tp4::resident_states) +
+                " resident banks (MIRAGE_SESSION_RESIDENT_STATES=" + std::to_string(tp4::resident_states) +
+                ", side slots 0)");
     for (auto& endpoint : endpoints) {
       const auto nonce = endpoint.connection;
       endpoint.connection = prefill::tp_group_connection(nonce, *group_target);

@@ -21,10 +21,22 @@ inline constexpr std::uint32_t layers = 40;
 inline constexpr std::uint32_t experts = 384;
 inline constexpr std::uint64_t expert_blocks = std::uint64_t{layers} * experts;  // 15,360
 inline constexpr std::uint64_t stream_slots = experts;                            // one layer
-// Demand slots: the decode's own plus one per layer for the prepared
-// device-routed Expert Windows (v41_serve.cpp OwnerStore::prepare_windows).
-inline constexpr std::uint64_t demand_slots = 1 + layers;
+// Demand slots: the decode's own, one per layer for the prepared device-routed
+// Expert Windows (v41_serve.cpp OwnerStore::prepare_windows) and the verify-span
+// Lease sets: prefill_bindings.cpp span_sets() = (demand_slots - windows) - 1,
+// the -1 being the decode's own slot, so three pipelined span sets need 44 (M5).
+inline constexpr std::uint64_t verify_span_sets = 3;
+inline constexpr std::uint64_t demand_slots = 1 + layers + verify_span_sets;
 inline constexpr std::uint64_t positions = 1'048'576;
+// Resident 1,048,576-position banks (the cursor frontend's histories): three
+// since M5 (four before), the fourth bank's memory re-budgeted to the DSpark
+// drafter reserve below (deepseek_v41_tp_profile.py RESIDENT_STATES).
+inline constexpr std::uint64_t resident_states = 3;
+// The budget's dspark_drafter_reserve term, one value for every rank
+// (deepseek_v41_tp_profile.py TP4_DSPARK_RESERVE_BYTES, derived by
+// deepseek_v41_dspark_plan.deepseek_v41_dspark_reserve_bytes at 3 banks).
+inline constexpr std::string_view dspark_reserve_term = "dspark_drafter_reserve";
+inline constexpr std::uint64_t dspark_reserve_bytes = 2'368'809'576;
 
 // Ring order (cabling A-B-C-D); rank 2 has no cable to rank 0.
 inline constexpr std::array<std::string_view, world> hosts{"spark-2a59", "spark-33bb", "spark-bc70",

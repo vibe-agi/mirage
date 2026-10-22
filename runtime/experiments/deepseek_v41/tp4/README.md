@@ -34,8 +34,11 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
   running serve executable.
 - The rank stage: TP4 graph `...-tp4-rank{r}` with the tp4 rank-local kernels,
   40 colsplit4 domains, the rank's 15,360-block Expert index, Engram row
-  stores on rank 0 only, four resident 1M banks, and the rank's Rule H
-  recomputed in C++ (every block resident, 8 GiB OS floor + 8 GiB reserve).
+  stores on rank 0 only, three resident 1M banks (M5; four before), the
+  2,368,809,576 B DSpark drafter reserve, 44 Expert demand slots, and the
+  rank's Rule H recomputed in C++ (every block resident, 8 GiB OS floor +
+  8 GiB reserve). Re-deriving a deployed stage after a profile-code change:
+  `rederive_profile.py` and `docs/plans/deepseek-v41-dspark-m5-rebind.md`.
 - NCCL: exactly one `libnccl.so.2.30.7` mapped, version 23007, and the ring
   settings of `tp4-ring.env`.
 - Rule H: CUDA context + NCCL connections + R4 staging (4 x 8 MiB) measured
