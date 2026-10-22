@@ -118,8 +118,10 @@ def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry) -> dict[str,
     """Explicit per-node workspace of every drafter kernel (Memory Rule H1/H3).
 
     Reused kernels follow the plugin's own formulas at the drafter's row counts;
-    new kernels declare rows x per-row scratch. Provisional until M3b's plugin pins
-    them: the Plugin rejects any other value at node validation, as for the target.
+    new kernels declare rows x per-row scratch. The Plugin rejects any other value at
+    node validation, as for the target. Pinned by M3b (plugin_dspark_nodes_v41.inc
+    static_asserts): WINDOW_APPEND_KERNEL = 5,718,016 and ATTENTION_KERNEL = 8 MiB
+    exactly as below; the other new kernels stay provisional until their modules land.
     """
     rows, window, hidden = geo.block_size, geo.window, geo.hidden
     return {
