@@ -43,6 +43,9 @@ inline constexpr std::string_view ring_state_prefix = "state.dspark.kv.";
 inline constexpr std::string_view drafts_output = "output.dspark.drafts";
 inline constexpr std::string_view confidence_output = "output.dspark.confidence";
 inline constexpr std::size_t max_block_rows = 8;
+// The anchor token is a V4.1 vocab id; checked on the host before its upload (the
+// embedding node reads it on the device only, M11).
+inline constexpr std::int64_t anchor_vocab = 129280;
 
 // Synchronous copies against the Runtime's buffers: every call has completed
 // (host and device) when it returns, so a following run() reads the bytes and

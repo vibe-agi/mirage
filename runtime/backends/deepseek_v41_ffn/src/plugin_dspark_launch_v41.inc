@@ -394,18 +394,24 @@ bool dspark_glue_pointers(const ResidentLaunchV1& launch) noexcept {
 }
 
 // deepseek_v41.dspark_embedding.tp4_local.v1: rows [anchor, noise x 4] from this rank's
-// vocab quarter (+0 off the rank), the BF16 R4 all-reduce, pre_mix [1, 0, 0, 0]. The
-// anchor is read once to the host (a vocab id is required), as the target's tp4_local
-// embedding does.
+// vocab quarter (+0 off the rank), the BF16 R4 all-reduce, pre_mix [1, 0, 0, 0].
+// M11: the anchor stays on the device (no host read, no mid-step stream drain): the
+// kernel bounds every read (an id outside this rank's rows gives the official +0 row)
+// and an anchor outside the vocab fails closed downstream (markov.0 emits -1, a
+// negative draft the replica cuts; the serve's anchor is a sampled id, and the drafter
+// checks it on the host before the upload). MIRAGE_V41_DSPARK_EMBED_HOST_CHECK=1 reads
+// the anchor here and rejects an invalid id, as before M11.
 std::int32_t launch_dspark_embedding(ResidentInstance& instance, const ResidentLaunchV1& request,
                                      CUstream stream) noexcept {
   const std::lock_guard lock(instance.submission);
   const auto* anchor = static_cast<const long long*>(request.inputs[0]);
-  long long token{};
-  if (cuMemcpyDtoHAsync(&token, reinterpret_cast<CUdeviceptr>(anchor), sizeof(token), stream) != CUDA_SUCCESS ||
-      cuStreamSynchronize(stream) != CUDA_SUCCESS)
-    return dspark_failure;
-  if (token < 0 || token >= dspark_vocab) return dspark_invalid;
+  if (instance.dspark_embed_host_check) {
+    long long token{};
+    if (cuMemcpyDtoHAsync(&token, reinterpret_cast<CUdeviceptr>(anchor), sizeof(token), stream) != CUDA_SUCCESS ||
+        cuStreamSynchronize(stream) != CUDA_SUCCESS)
+      return dspark_failure;
+    if (token < 0 || token >= dspark_vocab) return dspark_invalid;
+  }
   auto* hidden_output = request.outputs[0];
   if (mirage_v41_dspark_embedding(anchor, MIRAGE_V41_DSPARK_NOISE_TOKEN, request.resident_operands[0],
                                   static_cast<long long>(instance.rank) * dspark_vocab_part, dspark_vocab_part,

@@ -1387,6 +1387,12 @@ struct ResidentInstance final {
     const char* value = std::getenv("MIRAGE_V41_DSPARK_HEAD_GATHER");
     return value != nullptr && value[0] == '1';
   }()};
+  // DSpark drafter embedding: MIRAGE_V41_DSPARK_EMBED_HOST_CHECK=1 reads the anchor to
+  // the host (one stream drain per draft step) as before M11.
+  bool dspark_embed_host_check{[] {
+    const char* value = std::getenv("MIRAGE_V41_DSPARK_EMBED_HOST_CHECK");
+    return value != nullptr && value[0] == '1';
+  }()};
   // A one-token shared Expert on TP2 computes this rank's column halves and
   // side-gathers the rest (ActivationInput::side_gather_fp32 present; needs
   // the M=1 twins, which accept those halves).

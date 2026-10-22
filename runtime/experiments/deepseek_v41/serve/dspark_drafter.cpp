@@ -187,6 +187,8 @@ DraftStepResult DsparkDrafter::draft_step(const DraftStepRequest& request, Draft
           "anchor + window rows exceed the Plan's positions");
   require(request.main_hidden != nullptr && request.row_stride >= g.main_hidden_width,
           "main_hidden rows are absent or narrower than the Plan's width");
+  require(request.anchor_token >= 0 && request.anchor_token < anchor_vocab,
+          "the anchor token is not a vocab id: " + std::to_string(request.anchor_token));
   // The session's position is the anchor (the Plan reads launch.position = P)
   // and tokens is E (the window nodes' row count; the routed domains fix their
   // rows to B); run() then commits P + E, which the next set_position overrides.
