@@ -2,9 +2,9 @@
 // (module M3b-glue; cuda/dspark_glue_v41.cu; contracts in
 // src/mirage/adapters/deepseek_v41_dspark_plan.py kernel_contracts()). Each
 // entry is ONE rank's local piece of a drafter node; the collective between
-// the pieces (ActivationInput hooks) is the caller's, so the Plugin
-// (src/dspark_glue_plugin.cpp) composes them and the GPU test emulates the
-// four ranks in one process. Asynchronous on `stream`, allocation-free,
+// the pieces (ActivationInput hooks) is the caller's, so plugin.cpp's resident
+// Plugin (src/plugin_dspark_nodes_v41.inc / plugin_dspark_launch_v41.inc)
+// composes them and the GPU test emulates the four ranks in one process. Asynchronous on `stream`, allocation-free,
 // programmatic dependent launches (cuda/pdl_v41.cuh). Every entry returns
 // cudaErrorInvalidValue before launching anything when it declines an
 // argument. Drafts are not bit-gated: the arithmetic follows the official
@@ -34,6 +34,24 @@ extern "C" {
 #define MIRAGE_V41_DSPARK_WORLD 4
 /* Markov step: per-block (max, index) partials (505 blocks of 64 vocab rows). */
 #define MIRAGE_V41_DSPARK_MARKOV_BLOCKS 505
+
+/* The five nodes' kernel ids (the Plan's kernel_contracts), served by plugin.cpp's
+ * resident_plugin() next to the window / attention kernels. */
+#define MIRAGE_V41_DSPARK_EMBEDDING_KERNEL_ID "deepseek_v41.dspark_embedding.tp4_local.v1"
+#define MIRAGE_V41_DSPARK_MAIN_PROJ_KERNEL_ID "deepseek_v41.dspark_main_proj.tp4_local.v1"
+#define MIRAGE_V41_DSPARK_ROUTER_KERNEL_ID "deepseek_v41.router_sqrtsoftplus_top3.v1"
+#define MIRAGE_V41_DSPARK_MARKOV_KERNEL_ID "deepseek_v41.dspark_markov_step.tp4_local.v1"
+#define MIRAGE_V41_DSPARK_CONFIDENCE_KERNEL_ID "deepseek_v41.dspark_confidence.v1"
+/* Pinned workspace bytes (the Plan's deepseek_v41_dspark_workspace_bytes must equal
+ * them). main_proj: act_quant of the 128 input rows (FP8 [128][15360] + UE8M0 bytes
+ * [128][480]) + the gathered BF16 [4][128][1280] staging = 3,338,240. Markov: 505 x 8 B
+ * (max, index) partials padded to 4,096 + the 4 x 8 B gather slots padded to 256. */
+#define MIRAGE_V41_DSPARK_EMBEDDING_WORKSPACE_BYTES 0
+#define MIRAGE_V41_DSPARK_MAIN_PROJ_WORKSPACE_BYTES 3338240
+#define MIRAGE_V41_DSPARK_ROUTER_WORKSPACE_BYTES 0
+#define MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES 4352
+#define MIRAGE_V41_DSPARK_MARKOV_PAIRS_OFFSET 4096
+#define MIRAGE_V41_DSPARK_CONFIDENCE_WORKSPACE_BYTES 0
 
 /* Embedding (forward_embed): rows 0..rows-1 of hidden BF16 [rows][4][5120] get
  * the 4 hc copies of embed[ids[j]] with ids = [anchor[0], noise, noise, ...],

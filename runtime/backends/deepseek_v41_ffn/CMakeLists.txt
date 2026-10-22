@@ -942,17 +942,17 @@ target_link_libraries(mirage_deepseek_v41_lm_head_order_probe PRIVATE CUDA::cuda
 target_compile_options(mirage_deepseek_v41_lm_head_order_probe PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract=off>")
 
-# Module M3b-glue: the DSpark drafter's glue kernels (cuda/dspark_glue_v41.cu)
-# and their Resident Plugin (src/dspark_glue_plugin.cpp, a second
-# ResidentKernelPluginV1 next to resident_plugin()); gated by
-# tests/v41_dspark_glue_test.cu (four ranks in one process, host collectives,
-# official-formula references; --bench prints per-launch timings).
-target_sources(mirage_deepseek_v41_ffn_plugin PRIVATE
-  cuda/dspark_glue_v41.cu src/dspark_glue_plugin.cpp)
+# Module M3b-glue: the DSpark drafter's five small glue nodes (cuda/dspark_glue_v41.cu,
+# include/.../dspark_glue_v41.h), served by the resident Plugin through the shared
+# src/plugin_dspark_*_v41.inc; gated by tests/v41_dspark_glue_test.cu (four ranks in one
+# process, host collectives, official-formula references, the Plugin through record /
+# replay hooks; --bench prints per-launch timings).
+target_sources(mirage_deepseek_v41_ffn_plugin PRIVATE cuda/dspark_glue_v41.cu)
 add_executable(mirage_deepseek_v41_dspark_glue_test tests/v41_dspark_glue_test.cu)
+add_dependencies(mirage_deepseek_v41_dspark_glue_test mirage_deepseek_v41_ffn_plugin)
 target_compile_features(mirage_deepseek_v41_dspark_glue_test PRIVATE cxx_std_20)
 target_link_libraries(mirage_deepseek_v41_dspark_glue_test PRIVATE
-  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver)
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
 target_compile_options(mirage_deepseek_v41_dspark_glue_test PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
 add_test(NAME mirage_deepseek_v41_dspark_glue_test COMMAND mirage_deepseek_v41_dspark_glue_test)

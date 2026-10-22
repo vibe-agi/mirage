@@ -1,5 +1,5 @@
 // GPU gate of the DSpark drafter glue kernels (cuda/dspark_glue_v41.cu) and
-// their Resident Plugin (src/dspark_glue_plugin.cpp), module M3b-glue.
+// their nodes in the resident Plugin (src/plugin_dspark_*_v41.inc), module M3b-glue.
 // The four TP4 ranks run in one process: every rank's kernel pieces execute
 // on this GPU and the official collective between them is emulated on the
 // host (R4 BF16 fold, rank-ordered gather), as tests/v41_tp2_local_test.cu
@@ -24,7 +24,6 @@
 // inputs are final), whose outputs must be rank-identical and equal to the
 // direct kernel + host-collective path bit for bit. --bench adds per-launch
 // timings.
-#include "mirage/backends/deepseek_v41_ffn/dspark_glue_plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/dspark_glue_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -61,7 +60,7 @@ constexpr int kVocab = MIRAGE_V41_DSPARK_VOCAB, kPart = MIRAGE_V41_DSPARK_VOCAB_
 constexpr int kExperts = MIRAGE_V41_DSPARK_EXPERTS, kTopK = MIRAGE_V41_DSPARK_TOPK;
 constexpr int kRank = MIRAGE_V41_DSPARK_MARKOV_RANK, kNoise = MIRAGE_V41_DSPARK_NOISE_TOKEN;
 constexpr int kWorld = MIRAGE_V41_DSPARK_WORLD, kMainRows = kHidden / kWorld, kScaleColumns = kMainWidth / 32;
-constexpr std::size_t kMarkovPairs = 4096;  // the pair slots' workspace offset
+constexpr std::size_t kMarkovPairs = MIRAGE_V41_DSPARK_MARKOV_PAIRS_OFFSET;  // the pair slots' workspace offset
 
 int failures = 0;
 bool bench = false;
@@ -615,7 +614,7 @@ void markov_test() {
   }
   Device<long long> d_token(1), d_next(1);
   Device<std::uint16_t> d_embed_out(kRank);
-  Device<std::uint8_t> d_workspace(v41::dspark_markov_workspace_bytes);
+  Device<std::uint8_t> d_workspace(MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES);
   Device<Pair> d_pairs(kWorld);
   Timer timer;
   long long token = 4242;
@@ -832,33 +831,33 @@ Nodes plan_nodes(int rank) {
     return *nodes.back();
   };
   {
-    auto& n = add("window.main_proj", v41::dspark_main_proj_kernel_id);
+    auto& n = add("window.main_proj", MIRAGE_V41_DSPARK_MAIN_PROJ_KERNEL_ID);
     n.inputs = {tensor("input.main_hidden", ScalarType::bf16, {kWindow, kMainWidth})};
     n.outputs = {tensor("activation.window.main_x", ScalarType::bf16, {kWindow, kHidden})};
     n.operands = {operand(n.name("resident.mtp.0.main_proj.weight" + suffix), ScalarType::fp8_e4m3, {kMainRows, kMainWidth}),
                   operand(n.name("resident.mtp.0.main_proj.scale" + suffix), ScalarType::uint8, {kMainRows / 32, kScaleColumns}),
                   operand("resident.mtp.0.main_norm.weight", ScalarType::bf16, {kHidden})};
-    n.finish(v41::dspark_main_proj_workspace_bytes);
+    n.finish(MIRAGE_V41_DSPARK_MAIN_PROJ_WORKSPACE_BYTES);
   }
   {
-    auto& n = add("embedding", v41::dspark_embedding_kernel_id);
+    auto& n = add("embedding", MIRAGE_V41_DSPARK_EMBEDDING_KERNEL_ID);
     n.inputs = {tensor("input.anchor_token", ScalarType::int64, {1})};
     n.outputs = {tensor("activation.embedding", ScalarType::bf16, {kBlock, kHc, kHidden}),
                  tensor("activation.pre_mix.initial", ScalarType::fp32, {kBlock, kHc})};
     n.operands = {operand(n.name("resident.embed.weight" + suffix), ScalarType::bf16, {kPart, kHidden})};
-    n.finish(v41::dspark_embedding_workspace_bytes);
+    n.finish(MIRAGE_V41_DSPARK_EMBEDDING_WORKSPACE_BYTES);
   }
   {
-    auto& n = add("layer.40.router", v41::dspark_router_kernel_id);
+    auto& n = add("layer.40.router", MIRAGE_V41_DSPARK_ROUTER_KERNEL_ID);
     n.inputs = {tensor("activation.layer.40.ffn_input", ScalarType::bf16, {kBlock, kHidden})};
     n.outputs = {tensor("activation.layer.40.route_ids", ScalarType::int32, {kBlock, kTopK}),
                  tensor("activation.layer.40.route_weights", ScalarType::fp32, {kBlock, kTopK})};
     n.operands = {operand("resident.mtp.0.ffn.gate.weight", ScalarType::bf16, {kExperts, kHidden}),
                   operand("resident.mtp.0.ffn.gate.bias", ScalarType::fp32, {kExperts})};
-    n.finish(v41::dspark_router_workspace_bytes);
+    n.finish(MIRAGE_V41_DSPARK_ROUTER_WORKSPACE_BYTES);
   }
   for (int step = 0; step < kBlock; ++step) {
-    auto& n = add("markov." + std::to_string(step), v41::dspark_markov_kernel_id);
+    auto& n = add("markov." + std::to_string(step), MIRAGE_V41_DSPARK_MARKOV_KERNEL_ID);
     n.inputs = {tensor("activation.logits", ScalarType::fp32, {kBlock, kVocab}),
                 tensor(n.name(step == 0 ? std::string("input.anchor_token")
                                         : "activation.markov." + std::to_string(step) + ".token"),
@@ -867,10 +866,10 @@ Nodes plan_nodes(int rank) {
                  tensor(n.name("activation.markov." + std::to_string(step) + ".embed"), ScalarType::bf16, {1, kRank})};
     n.operands = {operand("resident.mtp.2.markov_head.embed.weight", ScalarType::bf16, {kVocab, kRank}),
                   operand(n.name("resident.mtp.2.markov_head.head.weight" + suffix), ScalarType::bf16, {kPart, kRank})};
-    n.finish(v41::dspark_markov_workspace_bytes);
+    n.finish(MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES);
   }
   {
-    auto& n = add("finish", v41::dspark_confidence_kernel_id);
+    auto& n = add("finish", MIRAGE_V41_DSPARK_CONFIDENCE_KERNEL_ID);
     n.inputs = {tensor("activation.layer.42.output", ScalarType::bf16, {kBlock, kHc, kHidden}),
                 tensor("activation.layer.42.ffn_pre", ScalarType::fp32, {kBlock, kHc})};
     for (int i = 0; i < kBlock; ++i)
@@ -880,7 +879,7 @@ Nodes plan_nodes(int rank) {
     n.outputs = {tensor("output.dspark.drafts", ScalarType::int64, {kBlock}),
                  tensor("output.dspark.confidence", ScalarType::fp32, {kBlock})};
     n.operands = {operand("resident.mtp.2.confidence_head.proj.weight", ScalarType::bf16, {1, kHidden + kRank})};
-    n.finish(v41::dspark_confidence_workspace_bytes);
+    n.finish(MIRAGE_V41_DSPARK_CONFIDENCE_WORKSPACE_BYTES);
   }
   return nodes;
 }
@@ -944,8 +943,16 @@ struct FakeWorld {
 
 void plugin_test() {
   std::printf("-- plugin\n");
-  const auto& plugin = v41::dspark_glue_resident_plugin();
-  expect(std::string(plugin.plugin_id) == v41::dspark_glue_plugin_id && plugin.kernel_count == 5, "plugin identity");
+  const auto& plugin = v41::resident_plugin();
+  {
+    int advertised = 0;
+    for (const char* id : {MIRAGE_V41_DSPARK_EMBEDDING_KERNEL_ID, MIRAGE_V41_DSPARK_MAIN_PROJ_KERNEL_ID,
+                           MIRAGE_V41_DSPARK_ROUTER_KERNEL_ID, MIRAGE_V41_DSPARK_MARKOV_KERNEL_ID,
+                           MIRAGE_V41_DSPARK_CONFIDENCE_KERNEL_ID})
+      for (std::size_t i = 0; i < plugin.kernel_count; ++i)
+        advertised += std::strcmp(plugin.kernel_ids[i], id) == 0;
+    expect(advertised == 5, "resident plugin advertises the five glue kernel ids", advertised);
+  }
   // validate: every contract node accepted; mutations rejected.
   {
     const auto nodes = plan_nodes(2);
@@ -962,7 +969,7 @@ void plugin_test() {
     broken[1]->outputs[0].shape[0] = 4;             // embedding rows
     broken[2]->outputs[0].shape[1] = 6;             // router top-6
     broken[3]->operation = "markov.5";              // step out of range
-    broken[3]->finish(v41::dspark_markov_workspace_bytes);
+    broken[3]->finish(MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES);
     broken[8]->descriptor.input_count = 11;         // confidence inputs
     int rejected = 0;
     for (const std::size_t index : {0U, 1U, 2U, 3U, 8U}) rejected += plugin.validate(&broken[index]->descriptor, nullptr) ? 0 : 1;
@@ -1061,7 +1068,7 @@ void plugin_test() {
       pre[i] = static_cast<float>(static_cast<double>(splitmix(909 + i) % 4001) / 2000.0 - 1.0);
     d_pre42.upload(pre);
   }
-  Device<std::uint8_t> d_workspace(v41::dspark_main_proj_workspace_bytes);
+  Device<std::uint8_t> d_workspace(MIRAGE_V41_DSPARK_MAIN_PROJ_WORKSPACE_BYTES);
   cudaStream_t stream{};
   check(cudaStreamCreate(&stream), "stream");
   const auto fill_rank = [&](int rank) {
@@ -1192,7 +1199,7 @@ void plugin_test() {
     check(cudaDeviceSynchronize(), "router sync");
     expect(same(plugin_outputs[2][0], d_ids.ptr) && same(plugin_outputs[2][1], d_weights.ptr), "plugin router == direct kernel");
     // Markov chain
-    Device<std::uint8_t> markov_ws(v41::dspark_markov_workspace_bytes);
+    Device<std::uint8_t> markov_ws(MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES);
     Device<Pair> pairs(kWorld);
     Device<long long> token(1), next(1);
     Device<std::uint16_t> embed_out(kRank);
