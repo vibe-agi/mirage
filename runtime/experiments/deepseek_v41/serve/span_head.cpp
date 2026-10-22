@@ -26,12 +26,14 @@ void cu(CUresult status, const char* what) {
 // torch's F.linear on GB10 runs cuBLAS gemv algo 13 option 75 only with a
 // workspace of at least this size (a 4 MiB workspace selects option 11).
 constexpr std::size_t tp4_blas_workspace = 32U * 1024U * 1024U;
-// MIRAGE_V41_SPAN_HEAD_BATCHED=1: the world-4 span head as one M = rows GEMM
-// (see run()); unset: one GEMM per row, identical to the one-row decode logits.
+// World-4 span head as one M = rows FP32 GEMM (default since W1, 2026-10-22:
+// 276 verify rows compared against the per-row order: max |diff| 1.1e-5,
+// relative 2.2e-7, no local argmax change). MIRAGE_V41_SPAN_HEAD_BATCHED=0
+// restores the per-row call (the decode node's exact summation order).
 bool batched_head() noexcept {
   static const bool on = [] {
     const char* value = std::getenv("MIRAGE_V41_SPAN_HEAD_BATCHED");
-    return value != nullptr && std::string_view(value) == "1";
+    return value == nullptr || !(value[0] == '0' && value[1] == '\0');
   }();
   return on;
 }
@@ -183,7 +185,7 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
       // instead of once per row. Same FP32 math; cuBLAS's M = w accumulation
       // order differs from the M = 1 call's, so verify-row logits can differ in
       // the last bits from the one-row decode (DeepSeek's DSpark serving computes
-      // verify logits batched too). Opt-in: MIRAGE_V41_SPAN_HEAD_BATCHED=1.
+      // verify logits batched too). Opt-out: MIRAGE_V41_SPAN_HEAD_BATCHED=0.
       blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), static_cast<int>(rows),
                         static_cast<int>(hidden), &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
                         reinterpret_cast<const void*>(final_fp32_), CUDA_R_32F, static_cast<int>(hidden), &beta,
