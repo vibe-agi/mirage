@@ -105,11 +105,26 @@ def cancel_continue_check():
     c.request("POST", "/v1/messages", json.dumps(dict(model="deepseek-v4.1-flash", max_tokens=32, temperature=0,
                                                      messages=[dict(role="user", content=u1), dict(role="assistant", content=text or "Paris"),
                                                                dict(role="user", content="Continue the list.")])), {**HDR, "X-Session-Id": sess})
-    r = c.getresponse(); r.read()
+    history = [dict(role="user", content=u1), dict(role="assistant", content=text or "Paris"),
+               dict(role="user", content="Continue the list.")]
+    r = c.getresponse(); body = r.read()
+    def text_of(raw):
+        try: return "".join(b.get("text", "") for b in json.loads(raw).get("content", []))
+        except Exception: return None
+    continued = text_of(body)
+    # The same history in a fresh session (no cancel, no reuse): greedy outputs must be identical,
+    # otherwise the cancelled session's state is off (exp15 / M9c run-ahead class).
+    c = http.client.HTTPConnection(HOST, PORT, timeout=300)
+    c.request("POST", "/v1/messages", json.dumps(dict(model="deepseek-v4.1-flash", max_tokens=32, temperature=0,
+                                                     messages=history)), {**HDR, "X-Session-Id": str(uuid.uuid4())})
+    f = c.getresponse(); fresh = text_of(f.read())
     try:
         h = http.client.HTTPConnection(HOST, PORT, timeout=30); h.request("GET", "/healthz"); health = json.loads(h.getresponse().read())["status"]
     except Exception: health = "unknown"
-    return {"aborted_after": deltas, "status": r.status, "health": health, "pass": r.status == 200 and health == "ok"}
+    same = continued is not None and continued == fresh
+    return {"aborted_after": deltas, "status": r.status, "health": health, "continuation_equals_fresh": same,
+            "continued": (continued or "")[:60], "fresh": (fresh or "")[:60],
+            "pass": r.status == 200 and f.status == 200 and health == "ok" and same}
 
 
 def main():
