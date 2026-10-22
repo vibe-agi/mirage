@@ -262,6 +262,12 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
 - **M2:** drafter package scope `dspark`: expert format (source MXFP4 vs NVFP4 colsplit4 blocks), the
   main_proj row split, the Markov head vocab split, the replicated Markov embedding; whether `wo_a` is kept
   FP8 or folded BF16 (+8.4 MB per rank).
+  *Decided (M2, `deepseek_v41_dspark_package.py`, `build_package.py --phase tp4-dspark`):* experts in the
+  source MXFP4 colsplit4 slot format (the target's `derive_tp4_expert_packages`, keys `(40 + stage, expert)`,
+  384 blocks of 5,050,368 B); every other tensor a byte-exact Resident view in the target's Resident Package
+  format with the §3 placements (`main_proj` rows, `markov.head` rows, `markov.embed` replicated); `wo_a`
+  stays FP8 + UE8M0 (no dtype change in the package; a fold, if wanted, is a kernel-side decision).
+  `model/dspark/plan-stub.json` lists the Resident operands in pack order and is the Plan contract for M3.
 - **M6/M9:** main_hidden export from verify, decode and prefill rows (last 128); the `session_draft`
   flag and the `dspark` feature bit; drafter state in session checkpoints.
 - **M9 / upstream:** the official confidence head returns a logit; the cap above assumes the reference

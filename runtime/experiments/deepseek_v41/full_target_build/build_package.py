@@ -579,6 +579,9 @@ def run(args):
 #   tp4-assemble  colsplit4 Expert index + placeholder, Engram descriptors (rank 0),
 #                 model.index.json, mounts.json, memory-budget.json, tp4-profile.json
 #   tp4-bind      inside a container with mounts.json applied: binding.json, activation.json
+#   tp4-dspark    CPU: the rank's DSpark drafter package (model/dspark/: plan-stub.json,
+#                 resident/, experts/rank<r>/, byte-audit.json) from the official mtp.*
+#                 shards; no target Build plan (docs/plans/deepseek-v41-dspark-integration.md M2)
 
 TP4_LITERAL_VIEWS = ("resident.engram.token_map", "resident.engram.primes",
                      "resident.engram.offsets", "resident.engram.multipliers",
@@ -856,6 +859,9 @@ def run_tp4(args):
     if args.phase == "tp4-bind":
         # Needs only the assembled stage (rank hosts need not hold the checkpoint).
         return _bind_tp4_stage(stage, args)
+    if args.phase == "tp4-dspark":
+        # The drafter package has its own Plan stub; no target Build plan needed.
+        return _build_tp4_dspark_stage(stage, args)
     require(args.source is not None, "--source (the official 1017 copy) is required")
     rank, source = args.rank, args.source.resolve()
     raw_build_plan, build_plan, inspection, contract, plan, recipes = _tp4_definition(
@@ -931,6 +937,48 @@ def run_tp4(args):
     require(False, "unknown TP4 phase")
 
 
+def _build_tp4_dspark_stage(stage: Path, args) -> dict:
+    """tp4-dspark: rank r's DSpark drafter package under <stage>/model/dspark/
+    (plan-stub.json, resident/, experts/rank<r>/, byte-audit.json), cut from the
+    official ``mtp.*`` tensors with the target's TP4 conventions (adapter
+    ``deepseek_v41_dspark_package``). Independent of the target Build plan; when
+    the stage was tp4-prepared, control.json must name the same rank and source."""
+    from mirage.adapters import deepseek_v41_dspark as dspark
+    from mirage.adapters import deepseek_v41_dspark_package as dp
+    from mirage.adapters.deepseek_v41_nvfp4_colsplit import TP4_EXPERTS
+    from mirage.adapters.deepseek_v41_plan import deepseek_v41_workspace_bytes
+    from runtime.experiments.deepseek_v41.full_target_build.plan_build import load_tp4_source
+    require(args.source is not None and args.shard_receipt is not None and args.manifest is not None,
+            "--source, --shard-receipt and --manifest are required")
+    source = args.source.resolve()
+    inspection, contract = load_tp4_source(source)
+    inv = dspark.load_inventory(source)
+    records = dp.select_records(inspection.tensor_records, inv)
+    identity = {"model_id": inspection.model_id, "revision": inspection.revision,
+                "source_layout_sha256": inspection.layout_sha256,
+                "source_manifest_sha256": digest(read(args.manifest, limit=1 << 30)),
+                "config_sha256": contract.config_canonical_sha256}
+    if (stage / "control.json").exists():
+        control = json.loads(read(stage / "control.json"))
+        require(control.get("kind") == "deepseek-v41-tp4-rank-build-control" and
+                control.get("tp_rank") == args.rank and
+                all(control.get(key) == identity[key]
+                    for key in ("model_id", "revision", "source_layout_sha256")),
+                "the stage belongs to another TP4 rank or source")
+    shard_receipt = json.loads(read(args.shard_receipt))
+
+    def progress(state: dict) -> None:
+        print(json.dumps({"phase": "tp4-dspark", "tp_rank": args.rank, **state}), file=sys.stderr, flush=True)
+
+    result = dp.build_dspark_package(
+        source, stage / "model" / "dspark", args.rank, inv=inv, records=records, identity=identity,
+        shard_receipt=shard_receipt,
+        workspace_bytes=deepseek_v41_workspace_bytes(tp_world=4)[TP4_EXPERTS.kernel_id],
+        tokenizer_sha256=TP4_TOKENIZER_SHA256, workers=args.workers, direct_io=not args.buffered_io,
+        progress=progress)
+    return {"phase": "tp4-dspark", **result}
+
+
 def _bind_tp4_stage(stage: Path, args) -> dict:
     """tp4-bind: binding.json and activation.json of an assembled stage, inside
     a container with mounts.json applied (the payloads at their targets)."""
@@ -960,7 +1008,13 @@ def main() -> None:
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--phase", required=True,
                         choices=("rope", "prepare", "resident", "assemble", "bind", "tp4-prepare",
-                                 "tp4-literals", "tp4-resident", "tp4-assemble", "tp4-bind"))
+                                 "tp4-literals", "tp4-resident", "tp4-assemble", "tp4-bind",
+                                 "tp4-dspark"))
+    parser.add_argument("--manifest", type=Path,
+                        help="TP4 tp4-dspark: official-1017-manifest.json (Expert index identity)")
+    parser.add_argument("--workers", type=int, default=8, help="TP4 tp4-dspark: expert cut threads")
+    parser.add_argument("--buffered-io", action="store_true",
+                        help="TP4 tp4-dspark: buffered writes instead of O_DIRECT")
     parser.add_argument("--literals", type=Path,
                         help="TP4: tp4-literals output directory (written by tp4-literals)")
     parser.add_argument("--rope-device", default="cuda",
@@ -990,7 +1044,9 @@ def main() -> None:
     parser.add_argument("--no-device-copy", action="store_true",
                         help="budget a mapped Resident instead of a device copy")
     args = parser.parse_args()
-    if args.phase not in ("rope", "tp4-literals"):
+    if args.phase == "tp4-dspark":
+        require(args.rank is not None and args.output is not None, "--rank and --output are required")
+    elif args.phase not in ("rope", "tp4-literals"):
         require(args.build_plan is not None and args.rank is not None and
                 args.output is not None, "--build-plan, --rank and --output are required")
     if args.phase == "tp4-literals":
