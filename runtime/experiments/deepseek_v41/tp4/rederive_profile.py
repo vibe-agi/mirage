@@ -182,7 +182,8 @@ def profile_delta(old: dict, new: dict) -> dict:
             old["resident_states"] == new["resident_states"] == RESIDENT_STATES,
             f"resident_states must go 4 -> {RESIDENT_STATES}")
     slots = [old["activation"]["expert_pools"][0]["demand_slots"], new["activation"]["expert_pools"][0]["demand_slots"]]
-    require(slots[1] == DEMAND_SLOTS and slots[0] in (41, DEMAND_SLOTS), f"demand_slots must go 41 -> {DEMAND_SLOTS}")
+    # 1: the first build's documents (pre-exp7, e.g. bc70's /home/null/tp4-pkg); 41: the deployed exp7 stages.
+    require(slots[1] == DEMAND_SLOTS and slots[0] in (1, 41, DEMAND_SLOTS), f"demand_slots must go 1|41 -> {DEMAND_SLOTS}")
     reserve = [old["derivation_inputs"]["dspark_reserve_bytes"], new["derivation_inputs"]["dspark_reserve_bytes"]]
     require(reserve[1] == TP4_DSPARK_RESERVE_BYTES and reserve[0] in (0, TP4_DSPARK_RESERVE_BYTES),
             f"dspark_reserve_bytes must go 0 -> {TP4_DSPARK_RESERVE_BYTES}")
