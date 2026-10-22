@@ -8,7 +8,9 @@
 // kernels read on one rank). Random data: the arithmetic is not checked here
 // (the colsplit4 test is the gate); only time.
 //
-//   mirage_deepseek_v41_colsplit4_bench [rank=0] [iterations=200] [rows=1] [k=6]
+//   mirage_deepseek_v41_colsplit4_bench [rank=0] [iterations=200] [rows=1] [k=6] [share=-1]
+// share: experts each row repeats from the previous row (-1: every other slot,
+// about k / 2; 0: independent rows, the union near rows x k as in verify spans).
 #include "mxfp4_colsplit_v41.cuh"
 #include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
 
@@ -55,6 +57,7 @@ int main(int argc, char** argv) {
   const int iterations = argc > 2 ? std::atoi(argv[2]) : 200;
   const unsigned rows = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 1U;
   const unsigned top_k = argc > 4 ? static_cast<unsigned>(std::atoi(argv[4])) : 6U;
+  const int share = argc > 5 ? std::atoi(argv[5]) : -1;
   if (rank >= 4 || rows < 1 || rows > k::max_rows || (top_k != 3 && top_k != 6)) {
     std::fputs("usage: mirage_deepseek_v41_colsplit4_bench [rank=0] [iterations=200] [rows=1..8] [k=3|6]\n", stderr);
     return 2;
@@ -93,7 +96,9 @@ int main(int argc, char** argv) {
       std::set<std::int32_t> chosen;
       for (unsigned j = 0; j < top_k; ++j) {
         std::int32_t id;
-        if (row > 0 && j % 2 == 0) id = ids[set * per_set + (row - 1) * top_k + j];
+        const bool repeat = share < 0 ? j % 2 == 0 : static_cast<int>(j) < share;
+        if (row > 0 && repeat) id = ids[set * per_set + (row - 1) * top_k + j];
+        else if (share == 0) id = static_cast<std::int32_t>(rng() % kExperts);
         else id = static_cast<std::int32_t>((set * 37 + row * 11 + j * 7 + rng() % 5) % kExperts);
         while (!chosen.insert(id).second) id = static_cast<std::int32_t>((id + 1) % kExperts);
         ids[set * per_set + row * top_k + j] = id;

@@ -76,6 +76,27 @@ struct WindowTiming final {
   }
 };
 
+// M10-3: the same switch splits the multi-row Window (verify spans, the
+// drafter's 5 rows) per row count: 11 phases (quant + prepare + images, shared
+// GEMVs, union up GEMV, SwiGLU, activation gather, rebuild + quant + images,
+// union down GEMV, fold, shared down, output gather, unpack) and the step's
+// union size (the device plan's count, copied to pinned memory after the
+// step). Sums restart when the switch flips; a line every 1,280 samples of a
+// row count (32 spans x 40 layers).
+struct RowsTiming final {
+  static constexpr std::size_t phases = 11;
+  std::uint64_t samples[kernels::max_rows + 1]{};
+  double ms[kernels::max_rows + 1][phases]{};
+  double blocks[kernels::max_rows + 1]{};
+  bool on{};
+  void reset() noexcept {
+    for (auto& value : samples) value = 0;
+    for (auto& row : ms)
+      for (auto& value : row) value = 0.0;
+    for (auto& value : blocks) value = 0.0;
+  }
+};
+
 struct Instance final {
   std::size_t capacity{};
   std::uint32_t rank{};
@@ -84,6 +105,7 @@ struct Instance final {
   bool (*side_gather_fp32)(void*, void* const*, const std::size_t*, std::size_t, void*) noexcept {};
   int* nonfinite{};
   WindowTiming timing{};
+  RowsTiming rows_timing{};
   ~Instance() {
     if (nonfinite != nullptr) static_cast<void>(cudaFree(nonfinite));
   }
@@ -425,13 +447,70 @@ struct Window final {
   cudaGraphExec_t runs[3]{};    // "kernels": prepare+up, down, unpack
   GraphKey key{};
   bool graph_refused{};  // a capture failed once: direct launches from then on
+  // Multi-row split (RowsTiming): 12 boundaries + the union copy's, the union count (pinned) and
+  // the row count of the launch whose events are not yet read (0: none).
+  cudaEvent_t rows_events[13]{};
+  unsigned* rows_union{};
+  unsigned rows_pending{};
   ~Window() {
+    if (rows_union != nullptr) static_cast<void>(cudaFreeHost(rows_union));
+    for (auto event : rows_events)
+      if (event != nullptr) static_cast<void>(cudaEventDestroy(event));
     if (graph != nullptr) static_cast<void>(cudaGraphExecDestroy(graph));
     for (auto run : runs)
       if (run != nullptr) static_cast<void>(cudaGraphExecDestroy(run));
     if (table != nullptr) static_cast<void>(cudaFree(table));
     for (auto event : events)
       if (event != nullptr) static_cast<void>(cudaEventDestroy(event));
+  }
+  // Multi-row split: the previous launch's phases (if its last event passed),
+  // then this launch's first event. False: profiling resources unavailable
+  // (the launch then runs untraced).
+  bool rows_begin(cudaStream_t stream) noexcept {
+    if (rows_events[0] == nullptr) {
+      for (auto& event : rows_events)
+        if (cudaEventCreateWithFlags(&event, cudaEventDefault) != cudaSuccess) return false;
+      if (cudaMallocHost(&rows_union, sizeof(unsigned)) != cudaSuccess) {
+        rows_union = nullptr;
+        return false;
+      }
+    }
+    auto& timing = instance->rows_timing;
+    if (rows_pending != 0 && cudaEventQuery(rows_events[12]) == cudaSuccess) {
+      const unsigned w = rows_pending;
+      for (std::size_t phase = 0; phase < RowsTiming::phases; ++phase) {
+        float elapsed{};
+        if (cudaEventElapsedTime(&elapsed, rows_events[phase], rows_events[phase + 1]) == cudaSuccess)
+          timing.ms[w][phase] += elapsed;
+      }
+      timing.blocks[w] += static_cast<double>(*rows_union);
+      if (++timing.samples[w] % 1280 == 0) {
+        const auto n = static_cast<double>(timing.samples[w]);
+        const double* m = timing.ms[w];
+        double total = 0.0;
+        for (std::size_t phase = 0; phase < RowsTiming::phases; ++phase) total += m[phase];
+        std::fprintf(stderr,
+                     "[v41-window-rows-trace] rank=%u rows=%u k=%u launches=%llu union=%.2f total=%.4f "
+                     "quant_prep_images=%.4f shared_gemvs=%.4f up_gemv=%.4f swiglu=%.4f gather1=%.4f "
+                     "rebuild_quant_images=%.4f down_gemv=%.4f fold=%.4f shared_down=%.4f gather2=%.4f "
+                     "unpack=%.4f (ms per layer, cumulative mean)\n",
+                     instance->rank, w, top_k, static_cast<unsigned long long>(timing.samples[w]),
+                     timing.blocks[w] / n, total / n, m[0] / n, m[1] / n, m[2] / n, m[3] / n, m[4] / n, m[5] / n,
+                     m[6] / n, m[7] / n, m[8] / n, m[9] / n, m[10] / n);
+      }
+    }
+    rows_pending = 0;
+    return cudaEventRecord(rows_events[0], stream) == cudaSuccess;
+  }
+  // After the step's last kernel: the end event, then the union count (outside the timed range).
+  bool rows_end(unsigned rows, const void* workspace, cudaStream_t stream) noexcept {
+    if (cudaEventRecord(rows_events[11], stream) != cudaSuccess ||
+        cudaMemcpyAsync(rows_union, kernels::rows_union_count(workspace), sizeof(unsigned), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess ||
+        cudaEventRecord(rows_events[12], stream) != cudaSuccess)
+      return false;
+    rows_pending = rows;
+    return true;
   }
   // The previous launch's split, then this launch's event k on `stream`.
   bool mark(std::size_t k, cudaStream_t stream) noexcept {
@@ -626,19 +705,32 @@ std::int32_t window_enqueue_rows(Window& window, Instance& instance, const Resid
                                  window.experts, window.top_k};
   void* workspace = launch.workspace;
   const unsigned k = window.top_k;
+  // Profiling (/dev/shm/mirage-window-trace, RowsTiming): events only, no host wait.
+  const bool switched = instance.timing.enabled();
+  if (switched != instance.rows_timing.on) {
+    instance.rows_timing.reset();
+    instance.rows_timing.on = switched;
+  }
+  const bool traced = switched && window.rows_begin(stream);
+  cudaEvent_t* const events = traced ? window.rows_events : nullptr;
+  const auto mark = [&](std::size_t at) { return !traced || cudaEventRecord(events[at], stream) == cudaSuccess; };
   if (kernels::rows_up(static_cast<const __nv_bfloat16*>(launch.inputs[0]), static_cast<const float*>(launch.inputs[2]),
-                       instance.rank, rows, quarter, workspace, route, stream) != cudaSuccess)
+                       instance.rank, rows, quarter, workspace, route, stream, traced ? events + 1 : nullptr) !=
+      cudaSuccess)
     return failure;
   std::array<void*, 1> buffers{kernels::rows_staging(workspace, rows, k)};
   std::array<std::size_t, 1> words{kernels::rows_staging_words(rows, k)};
-  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
-  if (kernels::rows_down(instance.rank, rows, quarter, workspace, route, stream) != cudaSuccess) return failure;
+  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream) || !mark(5)) return failure;
+  if (kernels::rows_down(instance.rank, rows, quarter, workspace, route, stream, traced ? events + 6 : nullptr) !=
+      cudaSuccess)
+    return failure;
   buffers[0] = kernels::rows_pack(workspace, rows, k);
   words[0] = kernels::rows_output_words(rows);
-  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream)) return failure;
+  if (!gather(instance, buffers.data(), words.data(), 1, launch.stream) || !mark(10)) return failure;
   if (kernels::rows_unpack(kernels::rows_pack(workspace, rows, k), rows, static_cast<float*>(launch.outputs[0]),
                            static_cast<__nv_bfloat16*>(launch.outputs[1]), stream) != cudaSuccess)
     return failure;
+  if (traced && !window.rows_end(rows, workspace, stream)) return failure;
   return static_cast<std::int32_t>(KernelStatusV1::success);
 }
 

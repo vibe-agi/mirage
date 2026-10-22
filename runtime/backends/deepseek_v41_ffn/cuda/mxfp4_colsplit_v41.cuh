@@ -142,6 +142,9 @@ std::size_t rows_staging_words(unsigned rows, unsigned k) noexcept;
 // place: rank r's part at pack + r * words.
 float* rows_pack(void* workspace, unsigned rows, unsigned k) noexcept;
 std::size_t rows_output_words(unsigned rows) noexcept;
+// The device plan's union size (experts read once by the step; 0 = invalid
+// step), valid from rows_up until the workspace's next step (profiling).
+const unsigned* rows_union_count(const void* workspace) noexcept;
 // Phase 1 (before the activation gather). hidden [rows][5120] BF16,
 // route_weights [rows][k] FP32. `phases` (profiling, may be null): 4 events,
 // recorded after act_quant + prepare + images, after the shared GEMVs, after

@@ -1219,6 +1219,11 @@ float* rows_pack(void* workspace, unsigned rows, unsigned k) noexcept {
   return reinterpret_cast<float*>(static_cast<std::uint8_t*>(workspace) + rows_layout(rows, k).pack);
 }
 std::size_t rows_output_words(unsigned rows) noexcept { return static_cast<std::size_t>(rows) * 1920; }
+const unsigned* rows_union_count(const void* workspace) noexcept {
+  // The plan sits at offset 0 of every layout and no later region overlays it.
+  static_assert(rows_layout(4, 6).plan == 0 && offsetof(RowPlan, count) == 0);
+  return reinterpret_cast<const unsigned*>(static_cast<const std::uint8_t*>(workspace) + rows_layout(4, 6).plan);
+}
 
 cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank, unsigned rows,
                     const SharedWeights& quarter, void* workspace, const RowsRoute& route, cudaStream_t stream,
