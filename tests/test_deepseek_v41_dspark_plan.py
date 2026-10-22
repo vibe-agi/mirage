@@ -281,8 +281,12 @@ def test_kernel_contracts_describe_the_plan_nodes(inventory, plans, rank):
     for node in plan["nodes"]:
         assert node["workspace_bytes"] == workspace[node["kernel_id"]]
     assert workspace[GLUE["experts"]] == 5 * 91_392                     # colsplit4 bytes per token x rows
-    assert workspace[pl.ROUTER_KERNEL] == 4 * 1024**2 + 5 * 4_608        # the plugin's router formula
     assert workspace[GLUE["lm_head"]] == 32 * 1024**2 + 5 * 5120 * 4     # the TP4 head at five rows
+    # M3b-glue's pinned values (runtime/backends/deepseek_v41_ffn/include/.../dspark_glue_plugin.hpp).
+    assert workspace[pl.ROUTER_KERNEL] == 0                              # fused FP32 Gate + top-3, no cuBLAS
+    assert workspace[pl.MAIN_PROJ_KERNEL] == 128 * 15360 + 128 * 480 + 4 * 128 * 1280 * 2 == 3_338_240
+    assert workspace[pl.MARKOV_KERNEL] == 4_096 + 256
+    assert workspace[pl.EMBEDDING_KERNEL] == workspace[pl.CONFIDENCE_KERNEL] == 0
     contracts = pl.kernel_contracts(geo, rank)
     assert set(contracts) == set(pl.NEW_KERNELS)
     assert set(pl.REUSED_KERNEL_NEEDS) == set(workspace) - set(pl.NEW_KERNELS)

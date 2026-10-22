@@ -1,4 +1,5 @@
-// DSpark drafter resident kernels, launches (module M3b). Included by plugin.cpp
+// DSpark drafter resident kernels, launches (module M3b: M3b-attn's window append and
+// block attention, M3b-glue's five small nodes at the end). Included by plugin.cpp
 // inside its anonymous namespace after launch_attention_local, whose helpers
 // (launch_kernel, launch_act_quant, launch_fp8_gemm, launch_hc_pre, the cuBLAS
 // handle) and device twins (act_quant, wo_a gemvx, fp8 gemv M = 1, sparse
@@ -309,9 +310,151 @@ std::int32_t launch_dspark_attention(ResidentInstance& instance, const ResidentL
   return ok ? dspark_success : dspark_failure;
 }
 
+// ---- M3b-glue launches (cuda/dspark_glue_v41.cu; contracts in plugin_dspark_nodes_v41.inc)
+// Each composes this rank's kernel pieces with the official collective through the
+// ActivationInput hooks (BF16 R4 all-reduce; all_gather_fp32 carrying BF16 row quarters
+// as packed words and the 8-byte (max, index) pairs), in the same stream order on every
+// rank. launch_shape is skipped for drafter nodes, so the pointers are checked here.
+bool dspark_glue_pointers(const ResidentLaunchV1& launch) noexcept {
+  const auto& node = *launch.descriptor;
+  const auto aligned = [](const void* pointer, std::uintptr_t alignment) {
+    return pointer != nullptr && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0;
+  };
+  if (launch.inputs == nullptr || launch.outputs == nullptr ||
+      reinterpret_cast<std::uintptr_t>(launch.stream) <= 2 ||
+      (node.workspace_bytes != 0 && !aligned(launch.workspace, 256)) ||
+      (node.resident_operand_count != 0 && launch.resident_operands == nullptr))
+    return false;
+  for (std::size_t index = 0; index < node.input_count; ++index)
+    if (!aligned(launch.inputs[index], 16)) return false;
+  for (std::size_t index = 0; index < node.output_count; ++index)
+    if (!aligned(launch.outputs[index], 16)) return false;
+  for (std::size_t index = 0; index < node.resident_operand_count; ++index)
+    if (!aligned(launch.resident_operands[index], 16)) return false;
+  return true;
+}
+
+// deepseek_v41.dspark_embedding.tp4_local.v1: rows [anchor, noise x 4] from this rank's
+// vocab quarter (+0 off the rank), the BF16 R4 all-reduce, pre_mix [1, 0, 0, 0]. The
+// anchor is read once to the host (a vocab id is required), as the target's tp4_local
+// embedding does.
+std::int32_t launch_dspark_embedding(ResidentInstance& instance, const ResidentLaunchV1& request,
+                                     CUstream stream) noexcept {
+  const std::lock_guard lock(instance.submission);
+  const auto* anchor = static_cast<const long long*>(request.inputs[0]);
+  long long token{};
+  if (cuMemcpyDtoHAsync(&token, reinterpret_cast<CUdeviceptr>(anchor), sizeof(token), stream) != CUDA_SUCCESS ||
+      cuStreamSynchronize(stream) != CUDA_SUCCESS)
+    return dspark_failure;
+  if (token < 0 || token >= dspark_vocab) return dspark_invalid;
+  auto* hidden_output = request.outputs[0];
+  if (mirage_v41_dspark_embedding(anchor, MIRAGE_V41_DSPARK_NOISE_TOKEN, request.resident_operands[0],
+                                  static_cast<long long>(instance.rank) * dspark_vocab_part, dspark_vocab_part,
+                                  hidden_output, static_cast<float*>(request.outputs[1]),
+                                  static_cast<int>(dspark_block),
+                                  reinterpret_cast<cudaStream_t>(stream)) != cudaSuccess)
+    return dspark_failure;
+  const auto& activation = instance.activation;
+  return activation.all_reduce_bf16(activation.tensor_parallel_opaque, hidden_output, hidden_output,
+                                    dspark_block * 4 * hidden, stream)
+             ? dspark_success
+             : dspark_failure;
+}
+
+// deepseek_v41.dspark_main_proj.tp4_local.v1: tokens is E (1..128 valid rows). act_quant
+// of the E rows (the admitted twin), this rank's 1,280 output rows (own FP8 GEMM), the
+// BF16 row quarters all-gathered in place (rank-major staging), then main_norm.
+std::int32_t launch_dspark_main_proj(ResidentInstance& instance, const ResidentLaunchV1& request,
+                                     CUstream stream) noexcept {
+  if (request.tokens < 1 || request.tokens > dspark_window) return dspark_invalid;
+  const int rows = static_cast<int>(request.tokens);
+  auto* workspace = static_cast<std::byte*>(request.workspace);
+  auto* fp8 = workspace;
+  auto* scales = workspace + dspark_main_fp8_bytes;
+  auto* gathered = workspace + dspark_main_gather_offset;
+  const std::size_t quarter_words =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(dspark_main_rows) / 2;  // BF16 pairs
+  auto* quarter = gathered + static_cast<std::size_t>(instance.rank) * quarter_words * 4;
+  const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  if (mirage_v41_act_quant(request.inputs[0], fp8, scales, rows, static_cast<int>(dspark_main_width),
+                           cuda_stream) != cudaSuccess ||
+      mirage_v41_dspark_main_proj_rows(fp8, scales, request.resident_operands[0], request.resident_operands[1],
+                                       quarter, rows, cuda_stream) != cudaSuccess)
+    return dspark_failure;
+  const auto& activation = instance.activation;
+  if (!activation.all_gather_fp32(activation.tensor_parallel_opaque, quarter, gathered, quarter_words, stream))
+    return dspark_failure;
+  return mirage_v41_dspark_main_norm_gathered(gathered, request.resident_operands[2], request.outputs[0], rows,
+                                              cuda_stream) == cudaSuccess
+             ? dspark_success
+             : dspark_failure;
+}
+
+// deepseek_v41.router_sqrtsoftplus_top3.v1: the drafter Gate over the 5 block rows.
+std::int32_t launch_dspark_router(const ResidentLaunchV1& request, CUstream stream) noexcept {
+  return mirage_v41_dspark_router_top3(request.inputs[0], request.resident_operands[0],
+                                       static_cast<const float*>(request.resident_operands[1]),
+                                       static_cast<int*>(request.outputs[0]),
+                                       static_cast<float*>(request.outputs[1]), static_cast<int>(dspark_block),
+                                       reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess
+             ? dspark_success
+             : dspark_failure;
+}
+
+// deepseek_v41.dspark_markov_step.tp4_local.v1 (markov.{i}): the embed row, this rank's
+// head quarter + local argmax of logits[i] + bias, the 8-byte pair all-gather, the
+// global argmax (ties: the lowest vocab id).
+std::int32_t launch_dspark_markov(ResidentInstance& instance, const ResidentLaunchV1& request,
+                                  CUstream stream) noexcept {
+  const int step = dspark_markov_step(request.descriptor->operation_id);
+  if (step < 0) return dspark_invalid;
+  const auto* logits_row = static_cast<const float*>(request.inputs[0]) +
+                           static_cast<std::size_t>(step) * static_cast<std::size_t>(dspark_vocab);
+  auto* workspace = static_cast<std::byte*>(request.workspace);
+  auto* pairs = workspace + dspark_markov_pairs_offset;
+  auto* slot = pairs + static_cast<std::size_t>(instance.rank) * 8;
+  const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  if (mirage_v41_dspark_markov_local(logits_row, static_cast<const long long*>(request.inputs[1]),
+                                     request.resident_operands[0], request.resident_operands[1],
+                                     static_cast<long long>(instance.rank) * dspark_vocab_part,
+                                     request.outputs[1], workspace, slot, cuda_stream) != cudaSuccess)
+    return dspark_failure;
+  const auto& activation = instance.activation;
+  if (!activation.all_gather_fp32(activation.tensor_parallel_opaque, slot, pairs, 2, stream)) return dspark_failure;
+  return mirage_v41_dspark_markov_select(pairs, 4, static_cast<long long*>(request.outputs[0]), cuda_stream) ==
+                 cudaSuccess
+             ? dspark_success
+             : dspark_failure;
+}
+
+// deepseek_v41.dspark_confidence.v1: inputs [output, ffn_pre, embed.0..4, token.1..5].
+std::int32_t launch_dspark_confidence(const ResidentLaunchV1& request, CUstream stream) noexcept {
+  MirageV41DsparkConfidenceInputs inputs{};
+  for (std::size_t i = 0; i < dspark_block; ++i) {
+    inputs.embed_bf16[i] = request.inputs[2 + i];
+    inputs.token[i] = static_cast<const long long*>(request.inputs[2 + dspark_block + i]);
+  }
+  return mirage_v41_dspark_confidence(request.inputs[0], static_cast<const float*>(request.inputs[1]), &inputs,
+                                      request.resident_operands[0], static_cast<long long*>(request.outputs[0]),
+                                      static_cast<float*>(request.outputs[1]),
+                                      reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess
+             ? dspark_success
+             : dspark_failure;
+}
+
 std::int32_t launch_dspark(ResidentInstance& instance, const ResidentLaunchV1& request,
                            DsparkKind kind, CUstream stream) noexcept {
   if (!instance.local || instance.world != 4) return dspark_invalid;
-  return kind == DsparkKind::window_append ? launch_dspark_window_append(instance, request, stream)
-                                           : launch_dspark_attention(instance, request, stream);
+  if (dspark_glue(kind) && !dspark_glue_pointers(request)) return dspark_invalid;
+  switch (kind) {
+    case DsparkKind::window_append: return launch_dspark_window_append(instance, request, stream);
+    case DsparkKind::attention: return launch_dspark_attention(instance, request, stream);
+    case DsparkKind::embedding: return launch_dspark_embedding(instance, request, stream);
+    case DsparkKind::main_proj: return launch_dspark_main_proj(instance, request, stream);
+    case DsparkKind::router: return launch_dspark_router(request, stream);
+    case DsparkKind::markov: return launch_dspark_markov(instance, request, stream);
+    case DsparkKind::confidence: return launch_dspark_confidence(request, stream);
+    case DsparkKind::none: break;
+  }
+  return dspark_invalid;
 }
