@@ -38,7 +38,7 @@ PREFILL_SCHEDULING=${PREFILL_SCHEDULING:-adaptive}
 # adaptive only: a fixed chunk while others decode (empty = the frontend's own
 # ~1.5 s / <= 1024-token rule; at long contexts a chunk's fixed cost dominates,
 # so larger chunks keep the long prompt's TTFT close to uncontended).
-PREFILL_CONTENDED_QUANTUM=${PREFILL_CONTENDED_QUANTUM:-}
+PREFILL_CONTENDED_QUANTUM=${PREFILL_CONTENDED_QUANTUM:-4096}
 QUEUE_S=${QUEUE_S:-600}
 # Optional extra docker --mount specs for every rank container (the only
 # writable path otherwise is the 256 MB /tmp tmpfs). The M1 main_hidden trace
