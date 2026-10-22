@@ -29,6 +29,19 @@ void fields(const Json& value, const std::initializer_list<std::string_view> nam
   }
 }
 
+// Every required field, any of the optional ones, nothing else.
+void fields(const Json& value, const std::initializer_list<std::string_view> names,
+            const std::initializer_list<std::string_view> optional) {
+  require(value.is_object(), "Model Package object has missing or unknown fields");
+  std::size_t present = 0;
+  for (const auto name : names) {
+    require(value.contains(name), "Model Package object has missing or unknown fields");
+  }
+  for (const auto name : optional) present += value.contains(name) ? 1 : 0;
+  require(value.size() == names.size() + present,
+          "Model Package object has missing or unknown fields");
+}
+
 const std::string& identifier(const Json& value) {
   require(value.is_string(), "Model Package string has an invalid type");
   const auto& result = value.get_ref<const std::string&>();
@@ -320,6 +333,9 @@ void validate_graph(const PlanSpec& plan) {
                 ids.element_strides[0] == static_cast<std::int64_t>(domain.top_k) &&
                 ids.element_strides[1] == 1 && ids.element_strides == weights.element_strides,
             "Model Package routed buffers violate dense [tokens, top_k] v1 ABI");
+    require(domain.fixed_rows == 0 ||
+                static_cast<std::int64_t>(domain.fixed_rows) == ids.shape[0],
+            "Model Package fixed routed rows differ from the route buffers' rows");
     const auto end = static_cast<std::uint64_t>(domain.expert_id_start) + domain.expert_count;
     for (std::size_t prior = 0; prior < index; ++prior) {
       const auto& other = plan.routed_domains[prior];
@@ -340,7 +356,8 @@ void validate_graph(const PlanSpec& plan) {
 PlanSpec project_model_plan(const Json& input, const Json& resident,
                            const std::span<const ExpertPoolKey> pools,
                            const std::size_t max_sessions,
-                           const std::uint64_t max_positions) {
+                           const std::uint64_t max_positions,
+                           const std::span<const SharedOperandBinding> shared) {
   fields(input, {"schema_version", "plan_kind", "identity", "limits", "buffers",
                  "resident_operands", "nodes", "routed_domains", "outputs"});
   const auto schema = unsigned_integer(input.at("schema_version"));
@@ -378,7 +395,23 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
   const auto index_ids = ordinals(resident.at("views"), "view_id");
   require(!buffer_ids.empty() && !operand_ids.empty() && !node_ids.empty() &&
               !index_ids.empty(), "Model Package has an empty required record array");
-  require(operand_ids.size() == index_ids.size(), "Plan/Resident view closure differs");
+  // Shared operands: Plan operands another Package's bytes serve. Each binding
+  // names a Plan operand that is not a Resident view; the closure is exact.
+  std::map<std::string, const SharedOperandBinding*> shared_by_id;
+  for (const auto& binding : shared) {
+    require(!binding.view_id.empty() && binding.view_id.find('\0') == std::string::npos &&
+                binding.device != nullptr && binding.bytes != 0 && binding.owner != nullptr &&
+                binding.rank != 0 && binding.rank <= 4,
+            "Model Package shared operand binding is incomplete");
+    require(shared_by_id.emplace(binding.view_id, &binding).second,
+            "Model Package repeats a shared operand binding");
+    require(!index_ids.contains(binding.view_id),
+            "Model Package shared operand is also a Resident view");
+    require(operand_ids.contains(binding.view_id),
+            "Model Package shared operand binding is unused by the Plan");
+  }
+  require(operand_ids.size() == add(index_ids.size(), shared_by_id.size()),
+          "Plan/Resident view closure differs");
   const auto pack_alignment = alignment(resident.at("alignment"));
   const auto pack_bytes = number(resident.at("pack_bytes"));
   const auto data_bytes = number(resident.at("data_bytes"));
@@ -429,7 +462,23 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
   for (const auto& row : input.at("resident_operands")) {
     fields(row, {"view_id", "dtype", "element_bytes", "shape", "element_strides", "bytes"});
     validate_tensor(row, "bytes");
-    const auto& view = resident.at("views").at(index_ids.at(row.at("view_id")));
+    const auto& view_id = identifier(row.at("view_id"));
+    if (const auto found = shared_by_id.find(view_id); found != shared_by_id.end()) {
+      // The borrowing descriptor equals the lender's, field for field.
+      const auto& binding = *found->second;
+      const auto shape = axes(row.at("shape"));
+      const auto strides = axes(row.at("element_strides"));
+      require(dtype(row.at("dtype")) == binding.dtype &&
+                  static_cast<std::uint32_t>(row.at("shape").size()) == binding.rank &&
+                  shape == binding.shape && strides == binding.element_strides &&
+                  number(row.at("bytes")) == binding.bytes,
+              "Plan/shared operand descriptors differ");
+      result.resident_operands.push_back(ResidentOperandSpec{
+          view_id, 0, binding.bytes, binding.dtype, binding.rank, shape, strides, true});
+      continue;
+    }
+    require(index_ids.contains(view_id), "Plan operand has no Resident view or shared binding");
+    const auto& view = resident.at("views").at(index_ids.at(view_id));
     for (const auto* name : {"dtype", "element_bytes", "shape", "element_strides"}) {
       require(row.at(name) == view.at(name), "Plan/Resident tensor descriptors differ");
     }
@@ -438,7 +487,7 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
     result.resident_operands.push_back(ResidentOperandSpec{
         row.at("view_id"), number(view.at("offset")), number(view.at("length")),
         dtype(row.at("dtype")), static_cast<std::uint32_t>(row.at("shape").size()),
-        axes(row.at("shape")), axes(row.at("element_strides"))});
+        axes(row.at("shape")), axes(row.at("element_strides")), false});
   }
   const std::map<std::string, NodeKind> kinds{
       {"resident", NodeKind::resident}, {"router", NodeKind::router},
@@ -468,19 +517,25 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
   }
   std::vector<bool> pool_used(pools.size(), false);
   for (const auto& domain : input.at("routed_domains")) {
-    // Optional Expert-parallel ownership (both fields or neither).
+    // Optional Expert-parallel ownership (both fields or neither) and fixed
+    // routed rows (`rows`, the DSpark drafter: see RoutedDomainSpec).
     const bool owned = domain.is_object() && domain.contains("owned_expert_start");
     if (owned)
       fields(domain, {"domain_id", "layer_id", "router_node_id", "expert_node_id",
                       "route_ids_buffer", "route_weights_buffer", "expert_id_start",
                       "expert_count", "top_k", "expert_kernel_id",
                       "expert_kernel_plugin_abi", "quantization_id",
-                      "owned_expert_start", "owned_expert_count"});
+                      "owned_expert_start", "owned_expert_count"}, {"rows"});
     else
       fields(domain, {"domain_id", "layer_id", "router_node_id", "expert_node_id",
                       "route_ids_buffer", "route_weights_buffer", "expert_id_start",
                       "expert_count", "top_k", "expert_kernel_id",
-                      "expert_kernel_plugin_abi", "quantization_id"});
+                      "expert_kernel_plugin_abi", "quantization_id"}, {"rows"});
+    std::size_t fixed_rows = 0;
+    if (domain.contains("rows")) {
+      fixed_rows = number(domain.at("rows"));
+      require(fixed_rows != 0, "Model Package fixed routed rows must be positive");
+    }
     require(unsigned_integer(domain.at("expert_kernel_plugin_abi")) == kernel_plugin_abi_v1,
             "Model Package domain Kernel Plugin ABI is unsupported");
     const auto start = number32(domain.at("expert_id_start"));
@@ -504,7 +559,7 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
         buffer_ids.at(domain.at("route_ids_buffer")),
         buffer_ids.at(domain.at("route_weights_buffer")),
         start, count, top_k, domain.at("expert_kernel_id"),
-        domain.at("quantization_id"), pool, owned_start, owned_count});
+        domain.at("quantization_id"), pool, owned_start, owned_count, fixed_rows});
   }
   require(std::find(pool_used.begin(), pool_used.end(), false) == pool_used.end(),
           "Model Package has an unused Expert pool");

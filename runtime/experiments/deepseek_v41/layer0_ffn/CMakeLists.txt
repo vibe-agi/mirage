@@ -188,7 +188,7 @@ if(MIRAGE_V4_NCCL_ROOT)
   target_include_directories(mirage_deepseek_v41_serve SYSTEM PRIVATE
     "${MIRAGE_V4_NCCL_ROOT}/include")
   target_link_libraries(mirage_deepseek_v41_serve PRIVATE
-    mirage_deepseek_v41_target_manifest
+    mirage_deepseek_v41_target_manifest mirage_deepseek_v41_dspark_drafter
     mirage_deepseek_v41_ffn_plugin mirage_deepseek_v41_engram_rows mirage_model_runtime_candidate
     mirage_tp2_serving mirage_full_target_token_driver mirage_cuda_execution_platform
     mirage_cuda_runtime_api mirage_package_runtime mirage_sha256 mirage_token_sampler

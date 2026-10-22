@@ -124,6 +124,8 @@ def test_routed_domains_are_128_experts_top3_at_layers_40_to_42(inventory, plans
         layer = dom["layer_id"]
         assert (dom["expert_id_start"], dom["expert_count"], dom["owned_expert_start"],
                 dom["owned_expert_count"], dom["top_k"]) == (0, 128, 0, 128, 3)
+        # Fixed routed rows (M3c): the Runtime reads B x top-3 route ids whatever E is.
+        assert dom["rows"] == B == buffers[dom["route_ids_buffer"]]["shape"][0]
         assert dom["expert_count"] == pool["experts_per_layer"]
         assert dom["expert_kernel_id"] == pool["kernel_id"] == GLUE["experts"]
         assert dom["quantization_id"] == pool["quantization_id"] == "fp4-e2m1-ue8m0-group32-v1"
@@ -281,7 +283,9 @@ def test_kernel_contracts_describe_the_plan_nodes(inventory, plans, rank):
     for node in plan["nodes"]:
         assert node["workspace_bytes"] == workspace[node["kernel_id"]]
     assert workspace[GLUE["experts"]] == 5 * 91_392                     # colsplit4 bytes per token x rows
-    assert workspace[GLUE["lm_head"]] == 32 * 1024**2 + 5 * 5120 * 4     # the TP4 head at five rows
+    # The TP4 head at five rows (plugin.cpp tp4_lm_head_workspace_for(5)): the batched call's
+    # gather staging reuses the cuBLAS region after the GEMM, so no extra bytes (M5's pin).
+    assert workspace[GLUE["lm_head"]] == 32 * 1024**2 + 5 * 5120 * 4
     # M3b-glue's pinned values (runtime/backends/deepseek_v41_ffn/include/.../dspark_glue_plugin.hpp).
     assert workspace[pl.ROUTER_KERNEL] == 0                              # fused FP32 Gate + top-3, no cuBLAS
     assert workspace[pl.MAIN_PROJ_KERNEL] == 128 * 15360 + 128 * 480 + 4 * 128 * 1280 * 2 == 3_338_240

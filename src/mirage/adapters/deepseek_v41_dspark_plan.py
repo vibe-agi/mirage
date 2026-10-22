@@ -27,11 +27,17 @@ holds ``q + 1`` (0 = empty, so the zero-initialized session state is all-invalid
 ``truncate(L)`` can invalidate entries). Block row i sits at position P + 1 + i. The
 ModelRuntime passes ONE ``tokens`` per step, so only the two window nodes read it as a row
 count: every node after ``window.append`` takes its row count B = 5 from its buffer shapes
-and must not validate ``launch.tokens`` as its row count (today's plugin gates launches on
-``supported_capacity(launch.tokens)`` in {1, 2, 16}; see ``REUSED_KERNEL_NEEDS``). A ring
-slot s is valid for the draft iff ``slot_position[s] == q + 1`` for the unique
-q in (P - W, P] with ``q mod W == s`` (the official ``get_dspark_topk_idxs`` list with
-the reference's -1 for invalid slots).
+and must not validate ``launch.tokens`` as its row count (the plugin admits capacity 5 and
+runs the 5 buffer rows; see ``REUSED_KERNEL_NEEDS``). **Routed rows (M3c):** the
+ModelRuntime reads ``tokens x top_k`` route ids of a routed node and caps a step at the
+route buffers' rows, so every drafter domain declares ``rows = B`` (``routed_domains[].rows``,
+the fixed-rows domain mode): the Runtime reads B x top_k route ids and launches the Expert
+node with ``tokens = B`` whatever E is, and a step's ``tokens`` is bounded by the largest
+input capacity (W) instead of the route rows. A ring slot s is valid for the draft iff
+``slot_position[s] == q + 1`` for the unique q in (P - W, P] with ``q mod W == s`` (the
+official ``get_dspark_topk_idxs`` list with the reference's -1 for invalid slots). The
+ModelSession's position is the anchor, not a history: the runtime sets it to P before
+each step (M3c, ``DsparkDrafter``).
 
 **Operands.** ``resident_operands`` is M2's ``plan-stub.json`` list (the views of
 ``resident.pack`` in pack order) followed by the two shared target views
@@ -142,6 +148,9 @@ def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry) -> dict[str,
         EXPERT_KERNEL: rows * _EXPERT_PER_ROW,
         FFN_FINISH_KERNEL: 0,
         HEAD_NORM_KERNEL: 0,
+        # M3c: the batched TP4 head: FP32 input rows, then the [WORLD, rows, vocab / WORLD]
+        # FP32 gather staging (this rank's chunk is the GEMM output; NCCL in-place), as
+        # plugin.cpp's tp4_lm_head_workspace_for(rows) pins it.
         LM_HEAD_KERNEL: _LM_HEAD_BLAS + rows * hidden * 4,
         # M3b-glue: 505 x 8 B (max, index) block partials padded to 4,096 + the
         # WORLD x 8 B gather slots padded to 256 (4,352 B).
@@ -192,6 +201,8 @@ def deepseek_v41_dspark_provider_contract(rank: int, geo: dspark.DsparkGeometry)
         "positions": {"launch_position": "anchor P: the last committed row's position",
                       "launch_tokens": "E: valid rows of input.main_hidden, 1..window; nodes after "
                                        "window.append take B rows from their buffer shapes",
+                      "routed_rows": "fixed at block_size per routed domain (routed_domains[].rows): "
+                                     "the ModelRuntime reads B x top_k route ids whatever tokens is",
                       "row_position": "P - E + 1 + i", "ring_slot": "position mod window",
                       "slot_position": "position + 1; 0 = empty", "block_rows": "P + 1 .. P + block_size"},
         "sampling": "greedy-argmax-lowest-index",
@@ -258,7 +269,8 @@ def kernel_contracts(geo: dspark.DsparkGeometry, rank: int) -> dict[str, dict]:
                     (f"resident.mtp.{s}.attn.kv_norm.weight", "bf16", [geo.head_dim]))],
             "collectives": [],
             "semantics": (
-                "For each valid row i < E at position q = P - E + 1 + i and each drafter layer s: "
+                "For each valid row i < E (E = launch.tokens) at position q = P - E + 1 + i and "
+                "each drafter layer s: "
                 "main_kv = act_quant(rope(kv_norm_s(wkv_s(main_x[i])), q)) (RoPE on the last "
                 f"{geo.rope_dim} dims at position q, window rope_theta, no YaRN; act_quant = the "
                 "FP8 E4M3 round trip with UE8M0 32-blocks, values kept BF16 as the official "
@@ -360,16 +372,20 @@ def kernel_contracts(geo: dspark.DsparkGeometry, rank: int) -> dict[str, dict]:
 
 
 # What the reused target kernels must admit beyond today's contract (plugin.cpp facts).
-# Row-count rule for all of them: B = 5 rows from the node's buffer shapes; launch.tokens
-# carries E (the window rows, 1..128) and must not be gated by supported_capacity.
+# Row-count rule for all of them: 5 rows from the node's buffer shapes (capacity 5, which
+# no target Plan carries); launch.tokens carries E (the window rows, 1..128) and is not
+# a row count: the plugin admits capacity 5 and runs the 5 buffer rows (M3c,
+# dspark_glue_node / launch_shape).
 _ROWS_RULE = "5 rows from the buffer shapes, launch.tokens (= E) not validated as the row count"
 REUSED_KERNEL_NEEDS = {
-    FFN_PREPARE_KERNEL: f"{_ROWS_RULE} (supported_capacity admits 1, 2, 16 today); layer ids "
-                        "40..42 in the node id (ffn_layer rejects >= 40); workspace at 5 rows to pin",
+    FFN_PREPARE_KERNEL: f"{_ROWS_RULE} (supported_capacity admits 1, 2, 5, 16); layer ids 40..42 in "
+                        "the node id (ffn_layer admits < 43); workspace at 5 rows = the small formula",
     FFN_FINISH_KERNEL: f"{_ROWS_RULE}; layer ids 40..42 in the node id",
     HEAD_NORM_KERNEL: f"{_ROWS_RULE}; operand resident.mtp.2.norm.weight",
-    LM_HEAD_KERNEL: f"{_ROWS_RULE} (one batched FP32 cublasGemmEx over the 5 rows: drafts are not "
-                    "bit-gated); workspace 32 MiB + 5 x 5120 x 4",
+    LM_HEAD_KERNEL: f"{_ROWS_RULE} (rank-local kernels admit capacity 5 for the head only; one batched "
+                    "FP32 cublasGemmEx over the 5 rows into a temporary [4, 5, 32,320] layout of the "
+                    "logits buffer, NCCL in-place all-gather, a copy into the cuBLAS region, 2D copies "
+                    "back into the logits rows: drafts are not bit-gated); workspace 32 MiB + 5 x 5120 x 4",
     EXPERT_KERNEL: f"{_ROWS_RULE}; route buffers [5, 3] (top-3) over expert ids 0..127 at layer ids "
                    "40..42 of the dspark Expert pool (M2, kernel id unchanged so the pool binds); "
                    "the six shared-expert operands are this rank's row QUARTERS ([576, 5120] / "
@@ -551,7 +567,7 @@ def compile_deepseek_v41_dspark_rank_plan(
                         "route_ids_buffer": route_ids, "route_weights_buffer": route_weights,
                         "expert_id_start": 0, "expert_count": geo.experts,
                         "owned_expert_start": 0, "owned_expert_count": geo.experts,
-                        "top_k": geo.topk, "expert_kernel_id": EXPERT_KERNEL,
+                        "top_k": geo.topk, "rows": B, "expert_kernel_id": EXPERT_KERNEL,
                         "expert_kernel_plugin_abi": 1, "quantization_id": EXPERT_QUANTIZATION})
         hidden, pre_mix = next_hidden, next_pre
 
