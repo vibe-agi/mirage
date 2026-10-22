@@ -112,7 +112,9 @@ rank() {
       [ -f "$work/$f" ] && { mkdir -p "$snap/$(dirname "$f")"; cp -p "$work/$f" "$snap/$f"; }
     done
   fi
-  [ -f "$snap/control.json" ] && [ -f "$snap/model/plan.json" ] && [ -f "$snap/tp4-profile.json" ] || die "rank $r: snapshot lacks control.json/model/plan.json/tp4-profile.json"
+  [ -f "$snap/control.json" ] && [ -f "$snap/model/plan.json" ] || die "rank $r: snapshot lacks control.json/model/plan.json"
+  [ -f "$snap/tp4-profile.json" ] || [ -f "$DEPLOYED/rank$r/tp4-profile.json" ] || \
+    die "rank $r: no tp4-profile.json in the first build; fetch the deployed one to $DEPLOYED/rank$r/ for the check"
   local old_plan_sha; old_plan_sha=$(sha "$snap/model/plan.json")
   if [ ! -f "$work/tp4-profile.json" ] || [ "$(sha "$work/model/plan.json")" = "$old_plan_sha" ]; then
     # Not re-prepared yet (or a retry before prepare): remove what put() refuses to replace.
