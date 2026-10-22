@@ -1471,12 +1471,15 @@ model::ResidentImageFactory device_resident_image_factory(std::shared_ptr<Contex
 }
 
 // The drafter's copies between the host and its session buffers (DsparkDrafter):
-// synchronous driver copies; the device-to-device copy is fenced so the next
-// run() on the drafter's (non-blocking) session stream reads the bytes.
+// synchronous driver copies, each fenced by cuCtxSynchronize so the next run()
+// on the drafter's (non-blocking) session stream reads the bytes: a pageable
+// host upload returns once staged, not landed (the serve's session_step fences
+// its token upload the same way; knowledge: the pageable upload race).
 dspark::DeviceCopy cuda_device_copy() noexcept {
   dspark::DeviceCopy copy;
   copy.to_device = [](void*, void* device, const void* host, std::size_t bytes) noexcept {
-    return cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(device), host, bytes) == CUDA_SUCCESS;
+    return cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(device), host, bytes) == CUDA_SUCCESS &&
+           cuCtxSynchronize() == CUDA_SUCCESS;
   };
   copy.to_host = [](void*, void* host, const void* device, std::size_t bytes) noexcept {
     return cuMemcpyDtoH(host, reinterpret_cast<CUdeviceptr>(device), bytes) == CUDA_SUCCESS;

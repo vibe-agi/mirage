@@ -160,14 +160,25 @@ log, in order:
 6. The ready line; the service serves as before (M9b not merged: no draft steps during serving).
 Failures to expect first: `V4.1 DSpark drafter Expert prewarm incomplete`, `MXFP4 colsplit4 Window ...`
 (the Plugin refused the drafter node), `routed token capacity exceeds its package bounds` (an old
-Runtime), `known Model Package allocations exceed ceiling` (the loader's bound: the drafter outgrew M5).
+Runtime). Two admission failures are decision points, not bugs: (a) `known Model Package allocations
+exceed ceiling` — the loader's bound (image ~263 MB + arena 1,939 MB + bank 95 MB + 8 MiB store scratch +
+ledger; ~60 MB under the M5 pin): the drafter does not fit M5 as pinned; remedy for the window is `rm -rf
+/home/null/tp4-dspark/rank<r>/dspark` and `m9a_dspark_bind_host.sh` with a larger ceiling
+(`CEILING` is read from the bundle's `m9a-terms.json`; edit `ceiling_bytes` there), but the M5 pin must
+then be re-derived (its runbook §9); (b) `conversation bank ceiling is below Plan payload minimum` (or
+another bank admission error) — raise `MIRAGE_V41_DSPARK_BANK_BYTES` (it counts toward the ceiling).
+After the gate run: drop the two `MIRAGE_V41_DSPARK_REPLAY*` entries (the replay runs on every start and
+overwrites its files — atomically, never partially) and `MIRAGE_RUNTIME_STEP_TIMING` (it drains after
+every node of the target's steps too) from `EXTRA_RANK_ENV`; keep `MIRAGE_V41_DSPARK=1` + `_ACTIVATION` +
+`_BANK_BYTES` for M9b.
 
 The gate, on bc70 (CPU torch; the reference drafts `/home/null/dspark-ref/{code,prose}-drafts.pt`):
 
 ```
 cd /home/null/tp4-agents/m9a/src/runtime/experiments/deepseek_v41/official_reference
 P=/home/null/pyenv-cpu/bin/python; T=/home/null/mirage-tp4/trace
-$P dspark_replay.py check $T/code-trace.native-rank0.bin $T/code-trace.native-rank2.bin   # rank identity (rank 2's file is local; fetch the others)
+# each rank's file lands on its own host (rank 0 on 2a59, rank 2 on bc70, ...): fetch rank 0's two files to bc70 first
+$P dspark_replay.py check $T/code-trace.native-rank0.bin $T/code-trace.native-rank2.bin   # rank identity: exit 0 iff identical
 $P dspark_replay.py import $T/code-trace.native-rank0.bin $T/native-code-drafts.pt --trace /home/null/dspark-ref/code-trace.pt
 $P dspark_replay.py import $T/prose-trace.native-rank0.bin $T/native-prose-drafts.pt --trace /home/null/dspark-ref/prose-trace.pt
 $P dspark_reference.py compare /home/null/dspark-ref/code-drafts.pt $T/native-code-drafts.pt     # exit 0 iff agreement >= 0.99
