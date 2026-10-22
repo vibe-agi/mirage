@@ -53,7 +53,7 @@ release() {
   done
   ring_serve spark-c4e4 "10.10.14.41"
   got=$(ring_fetch spark-2a59 10.10.14.41); [ "$got" = "$sha" ] || { echo "serve copy to spark-2a59 differs ($got)" >&2; exit 1; }
-  for h in spark-bc70 spark-c4e4; do ssh -o BatchMode=yes null@$h "pkill -f 'http.server 47811' || true"; done
+  for h in spark-bc70 spark-c4e4; do ssh -o BatchMode=yes null@$h "pkill -f 'http.server 4781[1]' || true"; done
   echo "serve on every host $sha" >&2
   # 2. new target from the four stages (activations unchanged) and the new serve
   # The target's stage documents: since the M5 re-bind (2026-10-22) the live stages are
