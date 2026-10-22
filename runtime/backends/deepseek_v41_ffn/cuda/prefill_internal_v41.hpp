@@ -206,6 +206,12 @@ struct WoArgs {
       mirage::backends::deepseek_v41_ffn::V41AttentionProfile::september_v1};
 };
 cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
+// M10-3: wo_a at 2..8 rows with the x chunks staged in shared memory
+// (cuda/prefill_wo_a_rows_v41.cuh; bits = mirage_v41_wo_a_fp8_rows_groups,
+// layout as that call). cudaErrorInvalidValue (nothing launched) for another
+// shape / alignment or with MIRAGE_V41_PREFILL_WO_A_STAGED=0.
+cudaError_t wo_a_rows_staged(const void* x_bf16, const void* w_fp8, const void* scale_e8m0, void* y_bf16, int rows,
+                             int groups, cudaStream_t stream);
 
 // ---- misc per-row copies --------------------------------------------------------
 cudaError_t bf16_to_fp32(const void* in, float* out, long long count, cudaStream_t stream);

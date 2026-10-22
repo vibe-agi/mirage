@@ -24,6 +24,19 @@ target_link_libraries(mirage_deepseek_v41_prefill_attention PUBLIC
 target_compile_options(mirage_deepseek_v41_prefill_attention PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
 
+# M10-3: the x-staged wo_a rows copy == the decode's rows kernel and the
+# single-token twin, bit for bit; --time compares their speed.
+add_executable(mirage_deepseek_v41_prefill_wo_a_rows_test tests/v41_prefill_wo_a_rows_test.cu)
+target_compile_features(mirage_deepseek_v41_prefill_wo_a_rows_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_prefill_wo_a_rows_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_prefill_wo_a_rows_test PRIVATE
+  mirage_deepseek_v41_prefill_attention mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_prefill_wo_a_rows_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_prefill_wo_a_rows_test COMMAND mirage_deepseek_v41_prefill_wo_a_rows_test)
+set_tests_properties(mirage_deepseek_v41_prefill_wo_a_rows_test PROPERTIES LABELS "cuda;sm121" TIMEOUT 300)
+
 # Zero-tolerance gates: every M-row kernel against the decode kernel it twins
 # (per row), and the whole attention side (two emulated TP ranks, Indexer query
 # split on) against M C1 decode steps (outputs + every state byte). --bench

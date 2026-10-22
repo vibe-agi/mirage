@@ -23,7 +23,10 @@
 #include "prefill_common_v41.cuh"
 #include "prefill_internal_v41.hpp"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
+#include "pdl_launch_v41.hpp"
+#include "prefill_wo_a_rows_v41.cuh"
 
+#include <cstdint>
 #include <cstdlib>
 
 // Decode twin (cuda/decode_gemvx_v41.cu); linked via mirage_deepseek_v41_ffn_plugin.
@@ -49,7 +52,47 @@ __global__ void narrow(const float* __restrict__ in, __nv_bfloat16* __restrict__
   if (i < count) out[i] = __float2bfloat16_rn(in[i]);
 }
 
+// Per-instantiation launch state of wo_a_rows_staged (rows 2..8); one rank's
+// prefill launches are serialized on its stream thread.
+int wo_a_staged_configured[9] = {};
+
 }  // namespace
+
+cudaError_t wo_a_rows_staged(const void* x_bf16, const void* w_fp8, const void* scale_e8m0, void* y_bf16, int rows,
+                             int groups, cudaStream_t stream) {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_PREFILL_WO_A_STAGED");
+    return value == nullptr || value[0] != '0';
+  }();
+  constexpr int outputs = 1024, k = 4096, kc = 512, stages = 3;
+  if (!enabled || x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || y_bf16 == nullptr || rows < 2 ||
+      rows > 8 || (groups != 4 && groups != 2) || reinterpret_cast<std::uintptr_t>(x_bf16) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(w_fp8) % 16 != 0)
+    return cudaErrorInvalidValue;
+  const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
+  const auto* scale = static_cast<const std::uint8_t*>(scale_e8m0);
+  auto* y = static_cast<__nv_bfloat16*>(y_bf16);
+  auto& configured = wo_a_staged_configured[rows];
+  const bool pdl = mirage_v41_pdl_enabled();
+  const long long w_stride = static_cast<long long>(outputs) * k;
+  namespace g = mirage_v41_gemvx;
+  switch (rows) {
+#define MIRAGE_V41_WO_A_STAGED(T)                                                                              \
+  case T:                                                                                                    \
+    return g::launch_wo_a_rows_staged<kc, stages, T>(configured, outputs, rows, groups, stream, pdl, x, w_fp8, \
+                                                     w_stride, scale, y, k);
+    MIRAGE_V41_WO_A_STAGED(2)
+    MIRAGE_V41_WO_A_STAGED(3)
+    MIRAGE_V41_WO_A_STAGED(4)
+    MIRAGE_V41_WO_A_STAGED(5)
+    MIRAGE_V41_WO_A_STAGED(6)
+    MIRAGE_V41_WO_A_STAGED(7)
+    MIRAGE_V41_WO_A_STAGED(8)
+#undef MIRAGE_V41_WO_A_STAGED
+    default:
+      return cudaErrorInvalidValue;
+  }
+}
 
 cudaError_t bf16_to_fp32(const void* in, float* out, long long count, cudaStream_t stream) {
   if (count <= 0) return cudaSuccess;
@@ -89,8 +132,11 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
   if (a.rows >= 1 && a.rows <= 8) {
     const char* disable = std::getenv("MIRAGE_V41_PREFILL_WO_A_FP8");
     if (disable == nullptr || disable[0] != '0') {
+      // Rows 2..8: the x-staged copy (M10-3), else the decode's rows kernel (same bits).
       status = a.rows == 1 ? mirage_v41_wo_a_fp8_groups(o, wo_a, wo_a_scale, o_lora, a.groups, stream)
-                           : mirage_v41_wo_a_fp8_rows_groups(o, wo_a, wo_a_scale, o_lora, a.rows, a.groups, stream);
+                           : wo_a_rows_staged(o, wo_a, wo_a_scale, o_lora, a.rows, a.groups, stream);
+      if (status == cudaErrorInvalidValue && a.rows > 1)
+        status = mirage_v41_wo_a_fp8_rows_groups(o, wo_a, wo_a_scale, o_lora, a.rows, a.groups, stream);
       if (status == cudaSuccess)
         wo_a_done = true;
       else if (status != cudaErrorInvalidValue)
