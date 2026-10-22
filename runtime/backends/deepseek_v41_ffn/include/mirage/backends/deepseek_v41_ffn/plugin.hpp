@@ -128,7 +128,7 @@ struct ActivationInput final {
                           void*) noexcept{};
   std::uint32_t tensor_parallel_rank{};
   std::uint32_t tensor_parallel_world{1};
-  // Optional (MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=1): in-place all-gathers on a side
+  // Optional (MIRAGE_V41_SHARED_SPLIT=1): in-place all-gathers on a side
   // communicator, outputs[i] receiving 2*counts[i] floats with this rank's
   // half at rank*counts[i], as one group on the launch stream. When present,
   // a one-token shared Expert computes only this rank's column halves of
