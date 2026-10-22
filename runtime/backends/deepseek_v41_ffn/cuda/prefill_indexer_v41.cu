@@ -23,6 +23,7 @@
 #include "prefill_internal_v41.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace mirage_v41_prefill {
 namespace {
@@ -36,6 +37,26 @@ __global__ void pad_rows(int* rows, int width, const int* counts, int count_rows
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (row >= count_rows || i >= width) return;
   if (i >= counts[row]) rows[static_cast<std::size_t>(row) * width + i] = -1;
+}
+
+// Rows that do not select (c = (p + 1) / ratio <= 512 visible compressed rows,
+// the decode's `select` false): the list is every visible row ascending, as
+// index_topk emits it at k = c (and the decode's topk_prefix_kernel), -1 after;
+// layer 20's candidate blocks are every block ascending (candidate_blocks at
+// k = ceil(c / 8) <= 64), -1 after. Row r of `lists` / `blocks` is position p0 + r.
+__global__ void prefix_lists_kernel(int* lists, long long p0, int ratio) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= kTopK) return;
+  const long long c = (p0 + row + 1) / ratio;
+  lists[static_cast<std::size_t>(row) * kTopK + i] = i < c ? i : -1;
+}
+__global__ void prefix_blocks_kernel(int* blocks, long long p0, int ratio) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= kBlocks) return;
+  const long long c = (p0 + row + 1) / ratio;
+  blocks[static_cast<std::size_t>(row) * kBlocks + i] = i < (c + kBlockSize - 1) / kBlockSize ? i : -1;
 }
 
 __global__ void count_blocks_kernel(const int* blocks, int rows, int* counts) {
@@ -577,6 +598,34 @@ cudaError_t indexer(const MirageV41Prefill& k, const IndexerArgs& a, cudaStream_
   if (a.rows <= 0) return cudaSuccess;
   if ((a.world != 2 && a.world != 4) || a.owned < indexer_owned_rows(a.rows, a.world))
     return cudaErrorInvalidValue;
+  // No row selects (the last row sees c = (p0 + rows) / ratio <= 512): the
+  // decode runs no Indexer at such a step (decode_layer_v41.cu, select false),
+  // and the lists are the visible prefix on every rank without scores, top-k or
+  // the lists all-gather (the condition is rank-uniform). Layer 20's candidate
+  // blocks of the rows this rank scores (every row without hooks) are written
+  // as candidate_blocks would. MIRAGE_V41_PREFILL_INDEXER_PREFIX=0: score anyway.
+  static const bool prefix_enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_PREFILL_INDEXER_PREFIX");
+    return value == nullptr || value[0] != '0';
+  }();
+  if (prefix_enabled && (static_cast<long long>(a.p0) + a.rows) / a.ratio <= kTopK) {
+    prefix_lists_kernel<<<dim3((kTopK + 255) / 256, static_cast<unsigned>(a.rows)), 256, 0, stream>>>(
+        a.lists, a.p0, a.ratio);
+    cudaError_t status = cudaGetLastError();
+    if (a.candidate_source) {
+      for (int owner = 0; owner < a.world && status == cudaSuccess; ++owner) {
+        if (a.all_gather != nullptr && owner != a.rank) continue;
+        for_each_run(a.p0, a.rows, owner, a.world, [&](int b, int e) {
+          if (status != cudaSuccess) return;
+          prefix_blocks_kernel<<<dim3((kBlocks + 255) / 256, static_cast<unsigned>(e - b)), 256, 0, stream>>>(
+              a.candidates + static_cast<std::size_t>(b) * kBlocks, static_cast<long long>(a.p0) + b, a.ratio);
+          status = cudaGetLastError();
+        });
+      }
+    }
+    if (status == cudaSuccess) mark_stage("indexer_prefix", stream);
+    return status;
+  }
   if (a.all_gather == nullptr) {  // one GPU: it scores the rows of every owner
     for (int owner = 0; owner < a.world; ++owner)
       if (const cudaError_t status = score_owner(k, a, owner, stream); status != cudaSuccess) return status;
