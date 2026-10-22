@@ -30,6 +30,12 @@ EXTRA_RANK_ENV=("${EXTRA_RANK_ENV[@]:-}")  # optional per-rank env (autoresearch
 # serve pins the count (M5: 3; the pre-M5 serve/stages: 4), so the conf names the
 # deployment's value; default = the M5 stages.
 RESIDENT_STATES=${RESIDENT_STATES:-3}
+# Prefill scheduling: "adaptive" shrinks a prefill's chunk while other sessions
+# decode (~1.5 s of work, <= 1024 tokens) so a cold long prompt does not stall
+# them for a whole 32K quantum; "fixed" = the quantum always. QUEUE_S: how long
+# a request waits for a free bank before "queue deadline exceeded".
+PREFILL_SCHEDULING=${PREFILL_SCHEDULING:-adaptive}
+QUEUE_S=${QUEUE_S:-600}
 # Optional extra docker --mount specs for every rank container (the only
 # writable path otherwise is the 256 MB /tmp tmpfs). The M1 main_hidden trace
 # (docs/plans/deepseek-v41-dspark-m1-trace.md) uses one writable bind mount:
@@ -171,9 +177,9 @@ prepare() {
   # Rank 0: the frontend (today's shape) and its backend wrapper.
   local config
   config=$(python3 - "$RELEASE_DIR" "$FRONTEND_RUNTIME_DIR" "$TOKENIZER" "$API_KEY_FILE" "$SERVER_ADDR" \
-           "$CURSOR_QUANTUM" "$CURSOR_DUTY_PERCENT" "$RESIDENT_STATES" <<'PY'
+           "$CURSOR_QUANTUM" "$CURSOR_DUTY_PERCENT" "$RESIDENT_STATES" "$PREFILL_SCHEDULING" "$QUEUE_S" <<'PY'
 import json, sys
-release, runtime, tokenizer, api_key, address, quantum, duty, banks = sys.argv[1:9]
+release, runtime, tokenizer, api_key, address, quantum, duty, banks, scheduling, queue_s = sys.argv[1:11]
 print(json.dumps({
     "argv": [runtime + "/ld-linux-aarch64.so.1", "--inhibit-cache", "--library-path", runtime,
              release + "/mirage-model-server"],
@@ -181,9 +187,9 @@ print(json.dumps({
         "LANG": "C", "PATH": "/usr/bin:/bin", "SERVER_ADDR": address, "MIRAGE_FRONTEND": "deepseek-v4.1",
         "MIRAGE_BACKEND": release + "/attach-tp4", "MIRAGE_TOKENIZER": tokenizer,
         "MIRAGE_CURSOR_BACKEND": "1", "MIRAGE_CURSOR_MAX_ACTIVE": banks, "MIRAGE_CURSOR_JOINT_ROWS": "0",
-        "MIRAGE_CURSOR_PREFILL_SCHEDULING": "fixed", "MIRAGE_CURSOR_QUANTUM": quantum,
+        "MIRAGE_CURSOR_PREFILL_SCHEDULING": scheduling, "MIRAGE_CURSOR_QUANTUM": quantum,
         "MIRAGE_CURSOR_PREFILL_DUTY_PERCENT": duty, "MIRAGE_CURSOR_READY_S": "1800",
-        "MIRAGE_CURSOR_QUEUE_S": "5", "MIRAGE_CURSOR_OPERATION_S": "3600", "MIRAGE_CURSOR_REQUEST_S": "3600",
+        "MIRAGE_CURSOR_QUEUE_S": queue_s, "MIRAGE_CURSOR_OPERATION_S": "3600", "MIRAGE_CURSOR_REQUEST_S": "3600",
         "MIRAGE_CURSOR_CANCEL_S": "3601", "MIRAGE_CURSOR_SHUTDOWN_S": "5",
         "MIRAGE_API_KEY": {"from_file": api_key}},
     "secret_env_names": ["MIRAGE_API_KEY"]}, indent=1, sort_keys=True))

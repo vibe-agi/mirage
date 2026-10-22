@@ -257,7 +257,7 @@ Measurement disabled_fork(std::size_t length) {
   for (std::size_t i = 0; i < length; ++i) input[i] = static_cast<std::int64_t>(i);
   State state;
   ts::SessionReplica<State> replica(state, nullptr, hooks(state, true));
-  ts::ReplicaSlotModel<State> source(replica, 0, nullptr, {true, {2, 5, 3}});
+  ts::ReplicaSlotModel<State> source(replica, 0, nullptr, ts::SpeculationConfig{.enabled = true, .draft = {2, 5, 3}});
   source.run(input, false);  // fixture source history is outside the window
   Measurement bytes;
   {
