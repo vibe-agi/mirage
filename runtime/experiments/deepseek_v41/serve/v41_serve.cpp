@@ -66,6 +66,7 @@
 #include "target_manifest.hpp"
 #include "tp_group_target.hpp"
 #include "tp4_expert_format.hpp"
+#include "dspark_drafter.hpp"
 #include "fail_stop.hpp"
 #include "loopback_collective.hpp"
 #include "memory_guard.hpp"
@@ -142,6 +143,7 @@ namespace v4st = mirage::experiments::deepseek_v4_state;
 namespace v41st = mirage::experiments::deepseek_v41_state;
 namespace v4s = mirage::experiments::deepseek_v4;
 namespace prefill = mirage::experiments::deepseek_v41::serve;
+namespace dspark = mirage::experiments::deepseek_v41::serve::dspark;
 namespace wire = mirage::expert_transport;
 
 namespace {
@@ -1353,18 +1355,82 @@ struct Rank final {
   std::optional<prefill::AdmittedPipelineRank> pipeline_admission;
   std::shared_ptr<OwnerStore> store;
   std::unique_ptr<model::ModelRuntime> runtime;
+  // MIRAGE_V41_DSPARK=1 (world 4): the DSpark drafter, a second ModelRuntime
+  // borrowing the target's vocab quarters. Declared after the target runtime,
+  // so it is destroyed first (its shared operands also retain the image owner).
+  std::unique_ptr<dspark::DsparkDrafter> drafter;
   std::optional<TargetManifestV1> target_manifest;
   // World 4: the admitted TP group target (target_manifest stays empty).
   std::optional<prefill::TpGroupTarget> group_target;
 
   // Releases the runtime (and its pool) after the Engram row service lost its
-  // pressure target.
+  // pressure target; the drafter (which borrows the target's bytes) first.
   void shutdown() {
     pressure_pool.store(nullptr);
+    drafter.reset();
     runtime.reset();
   }
   ~Rank() { shutdown(); }
 };
+
+// Device placement of a verified Resident image (the target's and, with
+// MIRAGE_V41_DSPARK=1, the drafter's): a byte-identical copy in device memory,
+// the mapped source released afterwards; `device_budget` is the profile's
+// resident_device_image term for that image.
+model::ResidentImageFactory device_resident_image_factory(std::shared_ptr<Context> context,
+                                                          const std::size_t device_budget,
+                                                          const std::uint32_t rank, const char* label) {
+  model::ResidentImageFactory factory;
+  factory.additional_allocation_bytes = device_budget;
+  factory.release_source_after_placement = true;
+  factory.activate = [context, device_budget, rank, label](std::span<const std::byte> bytes,
+                                                           std::size_t alignment) {
+    CUcontext current{};
+    require(cuCtxGetCurrent(&current) == CUDA_SUCCESS && current == context->context,
+            "V4.1 device Resident placement requires the owned context");
+    require(alignment != 0 && (alignment & (alignment - 1)) == 0 &&
+                bytes.size() <= device_budget - alignment,
+            "V4.1 device Resident image exceeds its budget");
+    auto owner = std::make_shared<DeviceResidentImage>();
+    owner->context = context;
+    cuda(cuMemAlloc(&owner->base, bytes.size() + alignment - 1),
+         "device Resident allocation failed");
+    const auto address =
+        (owner->base + alignment - 1) & ~static_cast<CUdeviceptr>(alignment - 1);
+    cuda(cuMemcpyHtoD(address, bytes.data(), bytes.size()), "device Resident upload failed");
+    std::vector<std::byte> observed(64ULL << 20);
+    for (std::size_t offset = 0; offset < bytes.size(); offset += observed.size()) {
+      const auto count = std::min(observed.size(), bytes.size() - offset);
+      cuda(cuMemcpyDtoH(observed.data(), address + offset, count),
+           "device Resident readback failed");
+      require(std::memcmp(observed.data(), bytes.data() + offset, count) == 0,
+              "V4.1 device Resident copy differs");
+    }
+    std::cerr << "V4.1 rank " << rank << ' ' << label << " Resident image placed in device memory: "
+              << bytes.size() << " bytes, read back byte-identical\n";
+    return model::ResidentImage{reinterpret_cast<const void*>(address), bytes.size(), owner};
+  };
+  return factory;
+}
+
+// The drafter's copies between the host and its session buffers (DsparkDrafter):
+// synchronous driver copies; the device-to-device copy is fenced so the next
+// run() on the drafter's (non-blocking) session stream reads the bytes.
+dspark::DeviceCopy cuda_device_copy() noexcept {
+  dspark::DeviceCopy copy;
+  copy.to_device = [](void*, void* device, const void* host, std::size_t bytes) noexcept {
+    return cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(device), host, bytes) == CUDA_SUCCESS;
+  };
+  copy.to_host = [](void*, void* host, const void* device, std::size_t bytes) noexcept {
+    return cuMemcpyDtoH(host, reinterpret_cast<CUdeviceptr>(device), bytes) == CUDA_SUCCESS;
+  };
+  copy.device_to_device = [](void*, void* destination, const void* source, std::size_t bytes) noexcept {
+    return cuMemcpyDtoD(reinterpret_cast<CUdeviceptr>(destination), reinterpret_cast<CUdeviceptr>(source),
+                        bytes) == CUDA_SUCCESS &&
+           cuCtxSynchronize() == CUDA_SUCCESS;
+  };
+  return copy;
+}
 
 // The Plan's public outputs: the three head ports, plus main_hidden at TP4.
 std::size_t session_outputs(const Rank& rank) {
@@ -1487,38 +1553,9 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
       (facts.resident_bytes + (2ULL << 20) + (1ULL << 20) - 1) & ~((1ULL << 20) - 1);
   // The TP4 profile budgets the device image (resident_device_image).
   const bool device_resident = pipeline || group || std::getenv("MIRAGE_V41_RESIDENT_DEVICE_COPY") != nullptr;
-  model::ResidentImageFactory resident_factory;
-  if (device_resident) {
-    resident_factory.additional_allocation_bytes = device_budget;
-    resident_factory.release_source_after_placement = true;
-    resident_factory.activate = [context, device_budget, rank](std::span<const std::byte> bytes,
-                                                              std::size_t alignment) {
-      CUcontext current{};
-      require(cuCtxGetCurrent(&current) == CUDA_SUCCESS && current == context->context,
-              "V4.1 device Resident placement requires the owned context");
-      require(alignment != 0 && (alignment & (alignment - 1)) == 0 &&
-                  bytes.size() <= device_budget - alignment,
-              "V4.1 device Resident image exceeds its budget");
-      auto owner = std::make_shared<DeviceResidentImage>();
-      owner->context = context;
-      cuda(cuMemAlloc(&owner->base, bytes.size() + alignment - 1),
-           "device Resident allocation failed");
-      const auto address =
-          (owner->base + alignment - 1) & ~static_cast<CUdeviceptr>(alignment - 1);
-      cuda(cuMemcpyHtoD(address, bytes.data(), bytes.size()), "device Resident upload failed");
-      std::vector<std::byte> observed(64ULL << 20);
-      for (std::size_t offset = 0; offset < bytes.size(); offset += observed.size()) {
-        const auto count = std::min(observed.size(), bytes.size() - offset);
-        cuda(cuMemcpyDtoH(observed.data(), address + offset, count),
-             "device Resident readback failed");
-        require(std::memcmp(observed.data(), bytes.data() + offset, count) == 0,
-                "V4.1 device Resident copy differs");
-      }
-      std::cerr << "V4.1 rank " << rank << " Resident image placed in device memory: "
-                << bytes.size() << " bytes, read back byte-identical\n";
-      return model::ResidentImage{reinterpret_cast<const void*>(address), bytes.size(), owner};
-    };
-  }
+  const model::ResidentImageFactory resident_factory =
+      device_resident ? device_resident_image_factory(context, device_budget, rank, "target")
+                      : model::ResidentImageFactory{};
   const auto started = Clock::now();
   result->runtime = model::activate_model_package(
       manifest, result->registry, result->platform, &factory,
@@ -1612,6 +1649,40 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
     std::cerr << "V4.1 rank " << rank << " prepared " << result->store->window_count()
               << " device-routed Expert Windows in "
               << std::chrono::duration<double>(Clock::now() - window_started).count() << " s" << std::endl;
+  }
+  // MIRAGE_V41_DSPARK=1: the DSpark drafter (plan docs/plans/deepseek-v41-dspark-
+  // integration.md §1) as a second ModelRuntime per rank, before Rule H is read
+  // so the floor covers it. Off (unset or 0): nothing below runs. World 4 only;
+  // the drafter Plan borrows this rank's embedding and head quarters from the
+  // target runtime (export_operand) and keeps one drafter state per resident
+  // bank state. Its Expert pool (384 colsplit4 blocks at layers 40..42, top-3)
+  // needs the TP4 owner store generalized beyond the target's 40 layers / 384
+  // experts / top-6 (M9): until then the factory refuses, before any allocation.
+  if (const auto drafter = dspark::drafter_switch_from_environment(); drafter.on) {
+    require(group != nullptr && !pipeline, "MIRAGE_V41_DSPARK=1 requires the TP4 group target (world 4)");
+    const model::ExpertStoreFactory drafter_experts{
+        0, [](std::unique_ptr<mirage::PackageRuntime>, const model::PlanSpec&, std::size_t)
+               -> std::shared_ptr<model::ExpertStorePort> {
+          throw std::runtime_error(
+              "V4.1 DSpark: the drafter's Expert pool (layers 40..42, 128 experts, top-3) has no TP4 "
+              "owner store yet (M9); refusing to serve it with the host-route store");
+        }};
+    const auto drafter_facts = package_facts(drafter.activation);
+    const std::size_t drafter_device_budget =
+        (drafter_facts.resident_bytes + (2ULL << 20) + (1ULL << 20) - 1) & ~((1ULL << 20) - 1);
+    const auto drafter_resident = device_resident_image_factory(context, drafter_device_budget, rank, "drafter");
+    const auto drafter_started = Clock::now();
+    auto runtime = dspark::activate_drafter(
+        {drafter.activation, rank, dspark::shared_operands_from_target(*result->runtime, rank),
+         bank_config.count, drafter.bank_budget_bytes},
+        result->registry, result->platform, &drafter_experts, &drafter_resident);
+    result->drafter = std::make_unique<dspark::DsparkDrafter>(std::move(runtime), cuda_device_copy());
+    const auto& geometry = result->drafter->geometry();
+    std::cerr << "V4.1 rank " << rank << " DSpark drafter activated in "
+              << std::chrono::duration<double>(Clock::now() - drafter_started).count()
+              << " s: states=" << result->drafter->state_count() << " block=" << geometry.block_size
+              << " window=" << geometry.window << " state_bytes=" << geometry.state_bytes
+              << " resident_bytes=" << drafter_facts.resident_bytes << std::endl;
   }
   const auto snapshot = result->pool->snapshot();
   if (group) {

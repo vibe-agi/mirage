@@ -1826,6 +1826,22 @@ BufferView ModelSession::output(const std::size_t ordinal) const {
                      state_->model.plan.output_buffers[ordinal]);
 }
 
+const std::string& ModelSession::input_id(const std::size_t ordinal) const {
+  if (state_ == nullptr || ordinal >= state_->input_buffers.size()) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                            "ModelSession input ordinal is invalid");
+  }
+  return state_->model.plan.buffers[state_->input_buffers[ordinal]].buffer_id;
+}
+
+const std::string& ModelSession::output_id(const std::size_t ordinal) const {
+  if (state_ == nullptr || ordinal >= state_->model.plan.output_buffers.size()) {
+    throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                            "ModelSession output ordinal is invalid");
+  }
+  return state_->model.plan.buffers[state_->model.plan.output_buffers[ordinal]].buffer_id;
+}
+
 std::size_t ModelSession::state_count() const noexcept {
   return state_ == nullptr ? 0 : state_->state_buffers.size();
 }

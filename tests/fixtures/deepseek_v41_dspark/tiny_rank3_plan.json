@@ -1,0 +1,1606 @@
+{
+ "buffers": [
+  {
+   "alignment": 256,
+   "buffer_id": "input.anchor_token",
+   "bytes": 8,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "caller",
+   "live_from": 0,
+   "live_through": 10,
+   "shape": [
+    1
+   ],
+   "storage": "input"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "input.main_hidden",
+   "bytes": 81920,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "initialization": "caller",
+   "live_from": 0,
+   "live_through": 0,
+   "shape": [
+    8,
+    5120
+   ],
+   "storage": "input"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "input.window_rows",
+   "bytes": 8,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "caller",
+   "live_from": 0,
+   "live_through": 1,
+   "shape": [
+    1
+   ],
+   "storage": "input"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "state.dspark.kv.2",
+   "bytes": 8192,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    512,
+    1
+   ],
+   "initialization": "zero",
+   "live_from": 0,
+   "live_through": 3,
+   "shape": [
+    8,
+    512
+   ],
+   "storage": "session-state"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "state.dspark.slot_position",
+   "bytes": 64,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "zero",
+   "live_from": 0,
+   "live_through": 3,
+   "shape": [
+    8
+   ],
+   "storage": "session-state"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.window.main_x",
+   "bytes": 81920,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 0,
+   "live_through": 1,
+   "shape": [
+    8,
+    5120
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.embedding",
+   "bytes": 204800,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    20480,
+    5120,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 2,
+   "live_through": 3,
+   "shape": [
+    5,
+    4,
+    5120
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.pre_mix.initial",
+   "bytes": 80,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    4,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 2,
+   "live_through": 3,
+   "shape": [
+    5,
+    4
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.attention",
+   "bytes": 204800,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    20480,
+    5120,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 3,
+   "live_through": 7,
+   "shape": [
+    5,
+    4,
+    5120
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.attention_pre",
+   "bytes": 80,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    4,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 3,
+   "live_through": 4,
+   "shape": [
+    5,
+    4
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.ffn_input",
+   "bytes": 51200,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 4,
+   "live_through": 6,
+   "shape": [
+    5,
+    5120
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.ffn_pre",
+   "bytes": 80,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    4,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 4,
+   "live_through": 15,
+   "shape": [
+    5,
+    4
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.ffn_post",
+   "bytes": 80,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    4,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 4,
+   "live_through": 7,
+   "shape": [
+    5,
+    4
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.ffn_comb",
+   "bytes": 320,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    16,
+    4,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 4,
+   "live_through": 7,
+   "shape": [
+    5,
+    4,
+    4
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.route_ids",
+   "bytes": 60,
+   "dtype": "int32",
+   "element_bytes": 4,
+   "element_strides": [
+    3,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 5,
+   "live_through": 6,
+   "shape": [
+    5,
+    3
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.route_weights",
+   "bytes": 60,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    3,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 5,
+   "live_through": 6,
+   "shape": [
+    5,
+    3
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.routed",
+   "bytes": 102400,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 6,
+   "live_through": 7,
+   "shape": [
+    5,
+    5120
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.shared",
+   "bytes": 51200,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 6,
+   "live_through": 7,
+   "shape": [
+    5,
+    5120
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.layer.2.output",
+   "bytes": 204800,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    20480,
+    5120,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 7,
+   "live_through": 15,
+   "shape": [
+    5,
+    4,
+    5120
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.head.input",
+   "bytes": 51200,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 8,
+   "live_through": 9,
+   "shape": [
+    5,
+    5120
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.logits",
+   "bytes": 20480,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    1024,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 9,
+   "live_through": 14,
+   "shape": [
+    5,
+    1024
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.1.token",
+   "bytes": 8,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 10,
+   "live_through": 15,
+   "shape": [
+    1
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.0.embed",
+   "bytes": 16,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    8,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 10,
+   "live_through": 15,
+   "shape": [
+    1,
+    8
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.2.token",
+   "bytes": 8,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 11,
+   "live_through": 15,
+   "shape": [
+    1
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.1.embed",
+   "bytes": 16,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    8,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 11,
+   "live_through": 15,
+   "shape": [
+    1,
+    8
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.3.token",
+   "bytes": 8,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 12,
+   "live_through": 15,
+   "shape": [
+    1
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.2.embed",
+   "bytes": 16,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    8,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 12,
+   "live_through": 15,
+   "shape": [
+    1,
+    8
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.4.token",
+   "bytes": 8,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 13,
+   "live_through": 15,
+   "shape": [
+    1
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.3.embed",
+   "bytes": 16,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    8,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 13,
+   "live_through": 15,
+   "shape": [
+    1,
+    8
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.5.token",
+   "bytes": 8,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 14,
+   "live_through": 15,
+   "shape": [
+    1
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "activation.markov.4.embed",
+   "bytes": 16,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    8,
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 14,
+   "live_through": 15,
+   "shape": [
+    1,
+    8
+   ],
+   "storage": "scratch"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "output.dspark.drafts",
+   "bytes": 40,
+   "dtype": "int64",
+   "element_bytes": 8,
+   "element_strides": [
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 15,
+   "live_through": 16,
+   "shape": [
+    5
+   ],
+   "storage": "output"
+  },
+  {
+   "alignment": 256,
+   "buffer_id": "output.dspark.confidence",
+   "bytes": 20,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    1
+   ],
+   "initialization": "undefined",
+   "live_from": 15,
+   "live_through": 16,
+   "shape": [
+    5
+   ],
+   "storage": "output"
+  }
+ ],
+ "identity": {
+  "accumulation_dtype": "fp32",
+  "checkpoint_storage_dtype": "fp8-fp4-mixed",
+  "compute_dtype": "bf16",
+  "graph_sha256": "cc108b291d1385e8fcdf4f5c23c25929184cae64d5f3d99d96d118979cb3167a",
+  "graph_variant": "deepseek-v41-flash-1017-dspark-draft-tp4-rank3",
+  "kernel_plugin_abi": 1,
+  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+  "router_scoring_dtype": "fp32",
+  "source_layout_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target_sm": "sm_121",
+  "tokenizer_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+ },
+ "limits": {
+  "max_positions": 65536,
+  "max_sessions": 1,
+  "vocab_size": 1024
+ },
+ "nodes": [
+  {
+   "dependencies": [],
+   "inputs": [
+    "input.main_hidden",
+    "input.window_rows"
+   ],
+   "kernel_id": "deepseek_v41.dspark_main_proj.tp4_local.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "window.main_proj",
+   "node_kind": "resident",
+   "operation_id": "window.main_proj",
+   "outputs": [
+    "activation.window.main_x"
+   ],
+   "resident_views": [
+    "resident.mtp.0.main_proj.weight.rank3",
+    "resident.mtp.0.main_proj.scale.rank3",
+    "resident.mtp.0.main_norm.weight"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 4322304
+  },
+  {
+   "dependencies": [
+    "window.main_proj"
+   ],
+   "inputs": [
+    "activation.window.main_x",
+    "input.window_rows"
+   ],
+   "kernel_id": "deepseek_v41.dspark_window_append.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [
+    "state.dspark.kv.2",
+    "state.dspark.slot_position"
+   ],
+   "node_id": "window.append",
+   "node_kind": "resident",
+   "operation_id": "window.append",
+   "outputs": [],
+   "resident_views": [
+    "resident.mtp.0.attn.wkv.weight",
+    "resident.mtp.0.attn.wkv.scale",
+    "resident.mtp.0.attn.kv_norm.weight"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 4256768
+  },
+  {
+   "dependencies": [
+    "window.append"
+   ],
+   "inputs": [
+    "input.anchor_token"
+   ],
+   "kernel_id": "deepseek_v41.dspark_embedding.tp4_local.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "embedding",
+   "node_kind": "resident",
+   "operation_id": "embedding",
+   "outputs": [
+    "activation.embedding",
+    "activation.pre_mix.initial"
+   ],
+   "resident_views": [
+    "resident.embed.weight.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 0
+  },
+  {
+   "dependencies": [
+    "embedding"
+   ],
+   "inputs": [
+    "activation.embedding",
+    "activation.pre_mix.initial"
+   ],
+   "kernel_id": "deepseek_v41.dspark_attention.tp4_local.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [
+    "state.dspark.kv.2",
+    "state.dspark.slot_position"
+   ],
+   "node_id": "layer.2.attention",
+   "node_kind": "resident",
+   "operation_id": "layer.2.attention",
+   "outputs": [
+    "activation.layer.2.attention",
+    "activation.layer.2.attention_pre"
+   ],
+   "resident_views": [
+    "resident.mtp.0.hc_attn_fn",
+    "resident.mtp.0.hc_attn_scale",
+    "resident.mtp.0.hc_attn_base",
+    "resident.mtp.0.attn_norm.weight",
+    "resident.mtp.0.attn.wq_a.weight",
+    "resident.mtp.0.attn.wq_a.scale",
+    "resident.mtp.0.attn.q_norm.weight",
+    "resident.mtp.0.attn.wq_b.weight.rank3",
+    "resident.mtp.0.attn.wq_b.scale.rank3",
+    "resident.mtp.0.attn.wkv.weight",
+    "resident.mtp.0.attn.wkv.scale",
+    "resident.mtp.0.attn.kv_norm.weight",
+    "resident.mtp.0.attn.attn_sink.rank3",
+    "resident.mtp.0.attn.wo_a.weight.rank3",
+    "resident.mtp.0.attn.wo_a.scale.rank3",
+    "resident.mtp.0.attn.wo_b.weight.rank3",
+    "resident.mtp.0.attn.wo_b.scale.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 8388608
+  },
+  {
+   "dependencies": [
+    "layer.2.attention"
+   ],
+   "inputs": [
+    "activation.layer.2.attention",
+    "activation.layer.2.attention_pre"
+   ],
+   "kernel_id": "deepseek_v41.ffn_prepare.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "layer.2.ffn_prepare",
+   "node_kind": "resident",
+   "operation_id": "layer.2.ffn_prepare",
+   "outputs": [
+    "activation.layer.2.ffn_input",
+    "activation.layer.2.ffn_pre",
+    "activation.layer.2.ffn_post",
+    "activation.layer.2.ffn_comb"
+   ],
+   "resident_views": [
+    "resident.mtp.0.hc_ffn_fn",
+    "resident.mtp.0.hc_ffn_scale",
+    "resident.mtp.0.hc_ffn_base",
+    "resident.mtp.0.ffn_norm.weight"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 5242880
+  },
+  {
+   "dependencies": [
+    "layer.2.ffn_prepare"
+   ],
+   "inputs": [
+    "activation.layer.2.ffn_input"
+   ],
+   "kernel_id": "deepseek_v41.router_sqrtsoftplus_top3.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "layer.2.router",
+   "node_kind": "router",
+   "operation_id": "layer.2.router",
+   "outputs": [
+    "activation.layer.2.route_ids",
+    "activation.layer.2.route_weights"
+   ],
+   "resident_views": [
+    "resident.mtp.0.ffn.gate.weight",
+    "resident.mtp.0.ffn.gate.bias"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 4217344
+  },
+  {
+   "dependencies": [
+    "layer.2.router"
+   ],
+   "inputs": [
+    "activation.layer.2.ffn_input",
+    "activation.layer.2.route_ids",
+    "activation.layer.2.route_weights"
+   ],
+   "kernel_id": "deepseek_v41.fp4_routed_expert.colsplit4.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "layer.2.experts",
+   "node_kind": "routed-expert",
+   "operation_id": "layer.2.experts",
+   "outputs": [
+    "activation.layer.2.routed",
+    "activation.layer.2.shared"
+   ],
+   "resident_views": [
+    "resident.mtp.0.ffn.shared_experts.w1.weight.rank3",
+    "resident.mtp.0.ffn.shared_experts.w1.scale.rank3",
+    "resident.mtp.0.ffn.shared_experts.w2.weight.rank3",
+    "resident.mtp.0.ffn.shared_experts.w2.scale.rank3",
+    "resident.mtp.0.ffn.shared_experts.w3.weight.rank3",
+    "resident.mtp.0.ffn.shared_experts.w3.scale.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 456960
+  },
+  {
+   "dependencies": [
+    "layer.2.experts"
+   ],
+   "inputs": [
+    "activation.layer.2.attention",
+    "activation.layer.2.routed",
+    "activation.layer.2.shared",
+    "activation.layer.2.ffn_post",
+    "activation.layer.2.ffn_comb"
+   ],
+   "kernel_id": "deepseek_v41.ffn_finish.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "layer.2.ffn_finish",
+   "node_kind": "resident",
+   "operation_id": "layer.2.ffn_finish",
+   "outputs": [
+    "activation.layer.2.output"
+   ],
+   "resident_views": [],
+   "workspace_alignment": 256,
+   "workspace_bytes": 0
+  },
+  {
+   "dependencies": [
+    "layer.2.ffn_finish"
+   ],
+   "inputs": [
+    "activation.layer.2.output",
+    "activation.layer.2.ffn_pre"
+   ],
+   "kernel_id": "deepseek_v41.final_norm.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "draft_norm",
+   "node_kind": "resident",
+   "operation_id": "draft_norm",
+   "outputs": [
+    "activation.head.input"
+   ],
+   "resident_views": [
+    "resident.mtp.0.norm.weight"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 0
+  },
+  {
+   "dependencies": [
+    "draft_norm"
+   ],
+   "inputs": [
+    "activation.head.input"
+   ],
+   "kernel_id": "deepseek_v41.lm_head.tp4_local.v2",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "lm_head",
+   "node_kind": "resident",
+   "operation_id": "lm_head",
+   "outputs": [
+    "activation.logits"
+   ],
+   "resident_views": [
+    "resident.head.weight.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 33677312
+  },
+  {
+   "dependencies": [
+    "lm_head"
+   ],
+   "inputs": [
+    "activation.logits",
+    "input.anchor_token"
+   ],
+   "kernel_id": "deepseek_v41.dspark_markov_step.tp4_local.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "markov.0",
+   "node_kind": "resident",
+   "operation_id": "markov.0",
+   "outputs": [
+    "activation.markov.1.token",
+    "activation.markov.0.embed"
+   ],
+   "resident_views": [
+    "resident.mtp.0.markov_head.embed.weight",
+    "resident.mtp.0.markov_head.head.weight.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 4194400
+  },
+  {
+   "dependencies": [
+    "markov.0"
+   ],
+   "inputs": [
+    "activation.logits",
+    "activation.markov.1.token"
+   ],
+   "kernel_id": "deepseek_v41.dspark_markov_step.tp4_local.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "markov.1",
+   "node_kind": "resident",
+   "operation_id": "markov.1",
+   "outputs": [
+    "activation.markov.2.token",
+    "activation.markov.1.embed"
+   ],
+   "resident_views": [
+    "resident.mtp.0.markov_head.embed.weight",
+    "resident.mtp.0.markov_head.head.weight.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 4194400
+  },
+  {
+   "dependencies": [
+    "markov.1"
+   ],
+   "inputs": [
+    "activation.logits",
+    "activation.markov.2.token"
+   ],
+   "kernel_id": "deepseek_v41.dspark_markov_step.tp4_local.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "markov.2",
+   "node_kind": "resident",
+   "operation_id": "markov.2",
+   "outputs": [
+    "activation.markov.3.token",
+    "activation.markov.2.embed"
+   ],
+   "resident_views": [
+    "resident.mtp.0.markov_head.embed.weight",
+    "resident.mtp.0.markov_head.head.weight.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 4194400
+  },
+  {
+   "dependencies": [
+    "markov.2"
+   ],
+   "inputs": [
+    "activation.logits",
+    "activation.markov.3.token"
+   ],
+   "kernel_id": "deepseek_v41.dspark_markov_step.tp4_local.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "markov.3",
+   "node_kind": "resident",
+   "operation_id": "markov.3",
+   "outputs": [
+    "activation.markov.4.token",
+    "activation.markov.3.embed"
+   ],
+   "resident_views": [
+    "resident.mtp.0.markov_head.embed.weight",
+    "resident.mtp.0.markov_head.head.weight.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 4194400
+  },
+  {
+   "dependencies": [
+    "markov.3"
+   ],
+   "inputs": [
+    "activation.logits",
+    "activation.markov.4.token"
+   ],
+   "kernel_id": "deepseek_v41.dspark_markov_step.tp4_local.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "markov.4",
+   "node_kind": "resident",
+   "operation_id": "markov.4",
+   "outputs": [
+    "activation.markov.5.token",
+    "activation.markov.4.embed"
+   ],
+   "resident_views": [
+    "resident.mtp.0.markov_head.embed.weight",
+    "resident.mtp.0.markov_head.head.weight.rank3"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 4194400
+  },
+  {
+   "dependencies": [
+    "markov.4"
+   ],
+   "inputs": [
+    "activation.layer.2.output",
+    "activation.layer.2.ffn_pre",
+    "activation.markov.0.embed",
+    "activation.markov.1.embed",
+    "activation.markov.2.embed",
+    "activation.markov.3.embed",
+    "activation.markov.4.embed",
+    "activation.markov.1.token",
+    "activation.markov.2.token",
+    "activation.markov.3.token",
+    "activation.markov.4.token",
+    "activation.markov.5.token"
+   ],
+   "kernel_id": "deepseek_v41.dspark_confidence.v1",
+   "kernel_plugin_abi": 1,
+   "mutable_state": [],
+   "node_id": "finish",
+   "node_kind": "resident",
+   "operation_id": "finish",
+   "outputs": [
+    "output.dspark.drafts",
+    "output.dspark.confidence"
+   ],
+   "resident_views": [
+    "resident.mtp.0.confidence_head.proj.weight"
+   ],
+   "workspace_alignment": 256,
+   "workspace_bytes": 0
+  }
+ ],
+ "outputs": [
+  {
+   "buffer_id": "output.dspark.drafts",
+   "name": "drafts"
+  },
+  {
+   "buffer_id": "output.dspark.confidence",
+   "name": "confidence"
+  }
+ ],
+ "plan_kind": "mirage-model-execution-plan",
+ "resident_operands": [
+  {
+   "bytes": 4,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    1
+   ],
+   "view_id": "resident.mtp.0.attn.attn_sink.rank3"
+  },
+  {
+   "bytes": 655360,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "shape": [
+    128,
+    5120
+   ],
+   "view_id": "resident.mtp.0.attn.wq_a.weight"
+  },
+  {
+   "bytes": 640,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    160,
+    1
+   ],
+   "shape": [
+    4,
+    160
+   ],
+   "view_id": "resident.mtp.0.attn.wq_a.scale"
+  },
+  {
+   "bytes": 256,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    128
+   ],
+   "view_id": "resident.mtp.0.attn.q_norm.weight"
+  },
+  {
+   "bytes": 65536,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    128,
+    1
+   ],
+   "shape": [
+    512,
+    128
+   ],
+   "view_id": "resident.mtp.0.attn.wq_b.weight.rank3"
+  },
+  {
+   "bytes": 64,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    4,
+    1
+   ],
+   "shape": [
+    16,
+    4
+   ],
+   "view_id": "resident.mtp.0.attn.wq_b.scale.rank3"
+  },
+  {
+   "bytes": 2621440,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "shape": [
+    512,
+    5120
+   ],
+   "view_id": "resident.mtp.0.attn.wkv.weight"
+  },
+  {
+   "bytes": 2560,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    160,
+    1
+   ],
+   "shape": [
+    16,
+    160
+   ],
+   "view_id": "resident.mtp.0.attn.wkv.scale"
+  },
+  {
+   "bytes": 1024,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    512
+   ],
+   "view_id": "resident.mtp.0.attn.kv_norm.weight"
+  },
+  {
+   "bytes": 32768,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    512,
+    1
+   ],
+   "shape": [
+    64,
+    512
+   ],
+   "view_id": "resident.mtp.0.attn.wo_a.weight.rank3"
+  },
+  {
+   "bytes": 32,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    16,
+    1
+   ],
+   "shape": [
+    2,
+    16
+   ],
+   "view_id": "resident.mtp.0.attn.wo_a.scale.rank3"
+  },
+  {
+   "bytes": 327680,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    64,
+    1
+   ],
+   "shape": [
+    5120,
+    64
+   ],
+   "view_id": "resident.mtp.0.attn.wo_b.weight.rank3"
+  },
+  {
+   "bytes": 320,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    2,
+    1
+   ],
+   "shape": [
+    160,
+    2
+   ],
+   "view_id": "resident.mtp.0.attn.wo_b.scale.rank3"
+  },
+  {
+   "bytes": 10240,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    5120
+   ],
+   "view_id": "resident.mtp.0.attn_norm.weight"
+  },
+  {
+   "bytes": 10240,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    5120
+   ],
+   "view_id": "resident.mtp.0.ffn_norm.weight"
+  },
+  {
+   "bytes": 1966080,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    20480,
+    1
+   ],
+   "shape": [
+    24,
+    20480
+   ],
+   "view_id": "resident.mtp.0.hc_attn_fn"
+  },
+  {
+   "bytes": 96,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    24
+   ],
+   "view_id": "resident.mtp.0.hc_attn_base"
+  },
+  {
+   "bytes": 12,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    3
+   ],
+   "view_id": "resident.mtp.0.hc_attn_scale"
+  },
+  {
+   "bytes": 1966080,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    20480,
+    1
+   ],
+   "shape": [
+    24,
+    20480
+   ],
+   "view_id": "resident.mtp.0.hc_ffn_fn"
+  },
+  {
+   "bytes": 96,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    24
+   ],
+   "view_id": "resident.mtp.0.hc_ffn_base"
+  },
+  {
+   "bytes": 12,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    3
+   ],
+   "view_id": "resident.mtp.0.hc_ffn_scale"
+  },
+  {
+   "bytes": 40960,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "shape": [
+    4,
+    5120
+   ],
+   "view_id": "resident.mtp.0.ffn.gate.weight"
+  },
+  {
+   "bytes": 16,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    4
+   ],
+   "view_id": "resident.mtp.0.ffn.gate.bias"
+  },
+  {
+   "bytes": 2949120,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "shape": [
+    576,
+    5120
+   ],
+   "view_id": "resident.mtp.0.ffn.shared_experts.w1.weight.rank3"
+  },
+  {
+   "bytes": 2880,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    160,
+    1
+   ],
+   "shape": [
+    18,
+    160
+   ],
+   "view_id": "resident.mtp.0.ffn.shared_experts.w1.scale.rank3"
+  },
+  {
+   "bytes": 2949120,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    2304,
+    1
+   ],
+   "shape": [
+    1280,
+    2304
+   ],
+   "view_id": "resident.mtp.0.ffn.shared_experts.w2.weight.rank3"
+  },
+  {
+   "bytes": 2880,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    72,
+    1
+   ],
+   "shape": [
+    40,
+    72
+   ],
+   "view_id": "resident.mtp.0.ffn.shared_experts.w2.scale.rank3"
+  },
+  {
+   "bytes": 2949120,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "shape": [
+    576,
+    5120
+   ],
+   "view_id": "resident.mtp.0.ffn.shared_experts.w3.weight.rank3"
+  },
+  {
+   "bytes": 2880,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    160,
+    1
+   ],
+   "shape": [
+    18,
+    160
+   ],
+   "view_id": "resident.mtp.0.ffn.shared_experts.w3.scale.rank3"
+  },
+  {
+   "bytes": 6553600,
+   "dtype": "fp8_e4m3",
+   "element_bytes": 1,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "shape": [
+    1280,
+    5120
+   ],
+   "view_id": "resident.mtp.0.main_proj.weight.rank3"
+  },
+  {
+   "bytes": 6400,
+   "dtype": "uint8",
+   "element_bytes": 1,
+   "element_strides": [
+    160,
+    1
+   ],
+   "shape": [
+    40,
+    160
+   ],
+   "view_id": "resident.mtp.0.main_proj.scale.rank3"
+  },
+  {
+   "bytes": 10240,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    5120
+   ],
+   "view_id": "resident.mtp.0.main_norm.weight"
+  },
+  {
+   "bytes": 10240,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    1
+   ],
+   "shape": [
+    5120
+   ],
+   "view_id": "resident.mtp.0.norm.weight"
+  },
+  {
+   "bytes": 16384,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    8,
+    1
+   ],
+   "shape": [
+    1024,
+    8
+   ],
+   "view_id": "resident.mtp.0.markov_head.embed.weight"
+  },
+  {
+   "bytes": 4096,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    8,
+    1
+   ],
+   "shape": [
+    256,
+    8
+   ],
+   "view_id": "resident.mtp.0.markov_head.head.weight.rank3"
+  },
+  {
+   "bytes": 10256,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    5128,
+    1
+   ],
+   "shape": [
+    1,
+    5128
+   ],
+   "view_id": "resident.mtp.0.confidence_head.proj.weight"
+  },
+  {
+   "bytes": 2621440,
+   "dtype": "bf16",
+   "element_bytes": 2,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "shape": [
+    256,
+    5120
+   ],
+   "view_id": "resident.embed.weight.rank3"
+  },
+  {
+   "bytes": 5242880,
+   "dtype": "fp32",
+   "element_bytes": 4,
+   "element_strides": [
+    5120,
+    1
+   ],
+   "shape": [
+    256,
+    5120
+   ],
+   "view_id": "resident.head.weight.rank3"
+  }
+ ],
+ "routed_domains": [
+  {
+   "domain_id": "layer.2.routed",
+   "expert_count": 4,
+   "expert_id_start": 0,
+   "expert_kernel_id": "deepseek_v41.fp4_routed_expert.colsplit4.v1",
+   "expert_kernel_plugin_abi": 1,
+   "expert_node_id": "layer.2.experts",
+   "layer_id": 2,
+   "owned_expert_count": 4,
+   "owned_expert_start": 0,
+   "quantization_id": "fp4-e2m1-ue8m0-group32-v1",
+   "route_ids_buffer": "activation.layer.2.route_ids",
+   "route_weights_buffer": "activation.layer.2.route_weights",
+   "router_node_id": "layer.2.router",
+   "top_k": 3
+  }
+ ],
+ "schema_version": 2
+}

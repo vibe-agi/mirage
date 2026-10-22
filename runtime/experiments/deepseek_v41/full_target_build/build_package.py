@@ -582,6 +582,11 @@ def run(args):
 #   tp4-dspark    CPU: the rank's DSpark drafter package (model/dspark/: plan-stub.json,
 #                 resident/, experts/rank<r>/, byte-audit.json) from the official mtp.*
 #                 shards; no target Build plan (docs/plans/deepseek-v41-dspark-integration.md M2)
+#   tp4-dspark-adopt  CPU: <stage>/dspark/model/ = the loadable drafter package (M3a's rank
+#                 Plan as plan.json, M2's Resident index re-pointed, hard-linked packs,
+#                 root with shared_operands) + adoption.json (M3c)
+#   tp4-dspark-bind   <stage>/dspark/{binding.json,activation.json} (--ceiling: the drafter's
+#                 cuda_uma_ceiling_bytes from the M5 budget)
 
 TP4_LITERAL_VIEWS = ("resident.engram.token_map", "resident.engram.primes",
                      "resident.engram.offsets", "resident.engram.multipliers",
@@ -862,6 +867,10 @@ def run_tp4(args):
     if args.phase == "tp4-dspark":
         # The drafter package has its own Plan stub; no target Build plan needed.
         return _build_tp4_dspark_stage(stage, args)
+    if args.phase == "tp4-dspark-adopt":
+        return _adopt_tp4_dspark_stage(stage, args)
+    if args.phase == "tp4-dspark-bind":
+        return _bind_tp4_dspark_stage(stage, args)
     require(args.source is not None, "--source (the official 1017 copy) is required")
     rank, source = args.rank, args.source.resolve()
     raw_build_plan, build_plan, inspection, contract, plan, recipes = _tp4_definition(
@@ -979,6 +988,48 @@ def _build_tp4_dspark_stage(stage: Path, args) -> dict:
     return {"phase": "tp4-dspark", **result}
 
 
+def _dspark_identity(source: Path, manifest: Path) -> tuple[dict, dict, object]:
+    """(identity, HF config, inventory) of the drafter at the official source."""
+    from mirage.adapters import deepseek_v41_dspark as dspark
+    from runtime.experiments.deepseek_v41.full_target_build.plan_build import load_tp4_source
+    inspection, contract = load_tp4_source(source)
+    identity = {"model_id": inspection.model_id, "revision": inspection.revision,
+                "source_layout_sha256": inspection.layout_sha256,
+                "source_manifest_sha256": digest(read(manifest, limit=1 << 30)),
+                "config_sha256": contract.config_canonical_sha256}
+    config = json.loads(read(source / "config.json", limit=1 << 24))
+    return identity, config, dspark.load_inventory(source)
+
+
+def _adopt_tp4_dspark_stage(stage: Path, args) -> dict:
+    """tp4-dspark-adopt: the loadable drafter package <stage>/dspark/model/ from
+    <stage>/model/dspark (tp4-dspark) and M3a's rank Plan compiled here against the
+    official source (``compile_deepseek_v41_dspark_rank_plan``, ROPE_POSITIONS)."""
+    from mirage.adapters import deepseek_v41_dspark_activation as da
+    from mirage.adapters.deepseek_v41_dspark_plan import compile_deepseek_v41_dspark_rank_plan
+    require(args.source is not None and args.manifest is not None, "--source and --manifest are required")
+    source = args.source.resolve()
+    identity, config, inventory = _dspark_identity(source, args.manifest)
+    plan = compile_deepseek_v41_dspark_rank_plan(config, args.rank, inventory, identity=identity,
+                                                 tokenizer_sha256=TP4_TOKENIZER_SHA256,
+                                                 max_positions=ROPE_POSITIONS)
+    record = da.adopt_dspark_package(stage / "model" / "dspark", stage / "dspark", plan)
+    return {"phase": "tp4-dspark-adopt", **record}
+
+
+def _bind_tp4_dspark_stage(stage: Path, args) -> dict:
+    """tp4-dspark-bind: <stage>/dspark/{binding.json,activation.json}. --ceiling is the
+    drafter's cuda_uma_ceiling_bytes (the M5 budget's dspark term); every file is hashed."""
+    from mirage.adapters import deepseek_v41_dspark_activation as da
+    require(args.ceiling is not None and args.ceiling > 0, "--ceiling (bytes) is required")
+    record = json.loads(read(stage / "dspark" / "adoption.json"))
+    require(record.get("kind") == da.ADOPTION_KIND and record.get("tp_rank") == args.rank,
+            "the adopted drafter package belongs to another rank")
+    bound = da.bind_dspark_package(stage / "dspark", cuda_uma_ceiling_bytes=args.ceiling)
+    return {"phase": "tp4-dspark-bind", "tp_rank": args.rank, **bound,
+            "model_executed": False, "numeric_comparison_passed": False}
+
+
 def _bind_tp4_stage(stage: Path, args) -> dict:
     """tp4-bind: binding.json and activation.json of an assembled stage, inside
     a container with mounts.json applied (the payloads at their targets)."""
@@ -1009,9 +1060,11 @@ def main() -> None:
     parser.add_argument("--phase", required=True,
                         choices=("rope", "prepare", "resident", "assemble", "bind", "tp4-prepare",
                                  "tp4-literals", "tp4-resident", "tp4-assemble", "tp4-bind",
-                                 "tp4-dspark"))
+                                 "tp4-dspark", "tp4-dspark-adopt", "tp4-dspark-bind"))
     parser.add_argument("--manifest", type=Path,
-                        help="TP4 tp4-dspark: official-1017-manifest.json (Expert index identity)")
+                        help="TP4 tp4-dspark*: official-1017-manifest.json (Expert index identity)")
+    parser.add_argument("--ceiling", type=int,
+                        help="TP4 tp4-dspark-bind: the drafter's cuda_uma_ceiling_bytes (M5 budget)")
     parser.add_argument("--workers", type=int, default=8, help="TP4 tp4-dspark: expert cut threads")
     parser.add_argument("--buffered-io", action="store_true",
                         help="TP4 tp4-dspark: buffered writes instead of O_DIRECT")
@@ -1044,7 +1097,7 @@ def main() -> None:
     parser.add_argument("--no-device-copy", action="store_true",
                         help="budget a mapped Resident instead of a device copy")
     args = parser.parse_args()
-    if args.phase == "tp4-dspark":
+    if args.phase in ("tp4-dspark", "tp4-dspark-adopt", "tp4-dspark-bind"):
         require(args.rank is not None and args.output is not None, "--rank and --output are required")
     elif args.phase not in ("rope", "tp4-literals"):
         require(args.build_plan is not None and args.rank is not None and

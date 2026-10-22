@@ -274,10 +274,13 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   `experts`, `ffn_finish` → `draft_norm` → `lm_head` → `markov.0..4` → `finish`; schema 2 outputs
   `output.dspark.drafts` i64 [5], `output.dspark.confidence` f32 [5]. **Positions:** no position buffer;
   `ResidentLaunchV1.position` = the anchor P (the last committed row, the official `start_pos`),
-  `ResidentLaunchV1.tokens` = E = valid rows of `input.main_hidden` (capacity W = 128: prefill seeds its last
-  ≤ 128 rows through the same step; decode/verify commits use E ≤ 6); row i is position P−E+1+i, ring slot
-  q mod 128, `state.dspark.slot_position[s]` = q + 1 (0 = empty, so zero-initialized state is all-invalid);
-  block rows at P+1..P+5. **State:** `state.dspark.kv.{40,41,42}` BF16 [128, 512] + the slot map i64 [128]
+  `ResidentLaunchV1.tokens` = B = 5 for every node (*changed by M3c*: the ModelRuntime reads `tokens × top_k`
+  route ids of each routed node and caps a step at the route buffers' rows, so `tokens` is the block row
+  count, as in the target's Plans); E = valid rows of `input.main_hidden` (capacity W = 128: prefill seeds
+  its last ≤ 128 rows through the same step; decode/verify commits use E ≤ 6) travels in the input buffer
+  `input.window_rows` (i64 [1]), read by `window.main_proj` and `window.append` only; row i is position
+  P−E+1+i, ring slot q mod 128, `state.dspark.slot_position[s]` = q + 1 (0 = empty, so zero-initialized
+  state is all-invalid); block rows at P+1..P+5. **State:** `state.dspark.kv.{40,41,42}` BF16 [128, 512] + the slot map i64 [128]
   = 394,240 B per slot, session-state like the target's rings. **Operands:** M2's `plan-stub.json` list in
   pack order as an exact prefix, then the two shared target views (`resident.embed.weight.rank{r}` BF16,
   `resident.head.weight.rank{r}` FP32 — the target Plan's descriptors): the Plan validator closes node

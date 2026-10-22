@@ -167,6 +167,11 @@ class ModelSession final {
   [[nodiscard]] BufferView input(std::size_t ordinal) const;
   [[nodiscard]] std::size_t output_count() const noexcept;
   [[nodiscard]] BufferView output(std::size_t ordinal) const;
+  // The Plan buffer IDs behind the input/output ordinals (inputs in Plan buffer
+  // order; outputs in the Plan's public output order), for callers that bind
+  // ports by name rather than by position.
+  [[nodiscard]] const std::string& input_id(std::size_t ordinal) const;
+  [[nodiscard]] const std::string& output_id(std::size_t ordinal) const;
   // Session-state buffers (Plan storage session_state) in Plan buffer order,
   // with their Plan buffer IDs. For callers that save and restore
   // model-specific parts of the state (rollback snapshots, several logical

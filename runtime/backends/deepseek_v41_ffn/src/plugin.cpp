@@ -236,7 +236,14 @@ constexpr std::size_t c16_blas_workspace = 32U * 1024U * 1024U;
 // 4 MiB workspace selects option 11, whose bits differ) plus one token's FP32
 // input row. Must equal the Plan's TP4_LM_HEAD_WORKSPACE_BYTES.
 constexpr std::size_t tp4_lm_head_blas_workspace = 32U * 1024U * 1024U;
-constexpr std::size_t tp4_lm_head_workspace = tp4_lm_head_blas_workspace + 5120U * 4U;
+// Capacity 1 (the target's decode): the one-row call in place. Capacity 5 (the
+// DSpark drafter's block, M3c): the rows' FP32 inputs and a [world, rows,
+// part] FP32 gather staging (this rank's chunk is the GEMM output; NCCL
+// in-place all-gather). Must equal the Plans' lm_head workspace bytes.
+constexpr std::size_t tp4_lm_head_workspace_for(const std::int64_t rows) noexcept {
+  return tp4_lm_head_blas_workspace + static_cast<std::size_t>(rows) * 5120U * 4U +
+         (rows == 1 ? 0U : 4U * static_cast<std::size_t>(rows) * 32'320U * 4U);
+}
 constexpr std::size_t engram_rows = 24;
 constexpr std::size_t max_tokens = 16;
 constexpr std::size_t prefill16_topk_bytes =
@@ -258,12 +265,18 @@ constexpr std::array<std::uint64_t, 2> engram_table_rows{384'006'168, 384'016'68
 
 bool same(const char* left, const char* right) noexcept;
 
+// Capacities: 1 (decode), 2 (joint rows), 16 (C16 prefill) for the target's
+// Plans; 5 = the DSpark drafter's block rows (its reused glue nodes: mHC,
+// norms, ffn_finish, the TP4 head; docs/plans/deepseek-v41-dspark-drafter.md
+// REUSED_KERNEL_NEEDS). No target Plan carries capacity 5.
+constexpr std::int64_t dspark_block_rows = 5;
 constexpr bool supported_capacity(const std::int64_t tokens) noexcept {
-  return tokens == 1 || tokens == 2 || tokens == 16;
+  return tokens == 1 || tokens == 2 || tokens == dspark_block_rows || tokens == 16;
 }
 constexpr std::size_t blas_workspace_for(const std::int64_t tokens) noexcept {
   return tokens == 16 ? c16_blas_workspace
-                      : tokens == 1 || tokens == 2 ? small_blas_workspace : 0;
+                      : tokens == 1 || tokens == 2 || tokens == dspark_block_rows
+                            ? small_blas_workspace : 0;
 }
 constexpr std::size_t engram_hash_workspace_for(
     const std::int64_t tokens) noexcept {
@@ -275,7 +288,7 @@ constexpr std::size_t engram_hash_workspace_for(
 constexpr std::size_t ffn_prepare_workspace_for(
     const std::int64_t tokens) noexcept {
   return tokens == 16 ? 34'866'688U
-                      : tokens == 1 || tokens == 2
+                      : tokens == 1 || tokens == 2 || tokens == dspark_block_rows
                             ? small_ffn_prepare_workspace
                             : 0;
 }
@@ -335,8 +348,12 @@ int ffn_layer(const ResidentNodeDescriptorV1& node,
                                    value.size() - prefix.size() - suffix.size());
   int result{-1};
   const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), result);
+  // Layers 0..39 are the target's; 40..42 the DSpark drafter's blocks (their
+  // mHC/norm/ffn_finish glue nodes reuse these kernels). Every per-layer trace
+  // or lookahead table below is additionally bounded by its own row count.
+  constexpr int layers_with_dspark = 40 + 3;
   return parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size() &&
-                 result >= 0 && result < 40
+                 result >= 0 && result < layers_with_dspark
              ? result
              : -1;
 }
@@ -619,7 +636,8 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
       *node->operation_id == '\0' || !same(node->target_sm, "sm_121") ||
       node->workspace_alignment != 256 ||
       operation(*node) == ResidentOperation::unsupported ||
-      node->inputs == nullptr || node->outputs == nullptr) {
+      node->inputs == nullptr || node->input_count == 0 ||
+      (node->outputs == nullptr && node->output_count != 0)) {
     return reject(reason, "DeepSeek layer0 resident identity differs");
   }
   const auto op = operation(*node);
@@ -630,7 +648,11 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
   const LocalKernel local_id = local_kernel(node->kernel_id);
   const bool local = local_id.kind != LocalKind::none;
   const TpShard shard = tp_shard(local ? local_id.world : 2);
-  if (local && capacity != 1) {
+  // Rank-local kernels run one row, except the TP4 head over the drafter's
+  // block rows (one batched FP32 GEMM; drafts are not bit-gated).
+  const bool dspark_head = local_id.kind == LocalKind::lm_head && local_id.world == 4 &&
+                           capacity == dspark_block_rows;
+  if (local && capacity != 1 && !dspark_head) {
     return reject(reason, "DeepSeek rank-local TP kernels admit only C1");
   }
   // ParallelEmbedding / ParallelHead: a rank-local Plan holds one vocab part.
@@ -1044,7 +1066,8 @@ bool validate_resident(const ResidentNodeDescriptorV1* node,
     const auto weight_type = head_fp32 ? ScalarType::fp32 : ScalarType::bf16;
     const std::size_t weight_width = head_fp32 ? 4U : 2U;
     const std::size_t head_workspace =
-        !local ? lm_head_workspace_for(capacity) : local_id.world == 4 ? tp4_lm_head_workspace : 0U;
+        !local ? lm_head_workspace_for(capacity)
+               : local_id.world == 4 ? tp4_lm_head_workspace_for(capacity) : 0U;
     if (node->workspace_bytes != head_workspace ||
         node->input_count != 1 ||
         node->output_count != 1 || node->mutable_state_count != 0 ||
@@ -2424,25 +2447,54 @@ std::int32_t launch_lm_head_local(ResidentInstance& instance, const ResidentLaun
   bool launched{};
   if (instance.world == 4) {
     // torch's F.linear(x.float(), W) on the FP32 quarter: cublasGemmEx(T, N,
-    // 32320, 1, 5120) with a 32 MiB workspace, one call per row so every row
-    // is the one-row call (row-invariant by construction).
+    // 32320, rows, 5120) with a 32 MiB workspace. rows = 1 (the target's
+    // decode): the one-row call in place at logits + begin, row-invariant by
+    // construction. rows = 5 (the DSpark drafter's block, M3c): one batched
+    // GEMM into this rank's chunk of the [world][rows][part] FP32 staging
+    // (column j of the column-major result = row j, ldc = part), the in-place
+    // all-gather of the chunks, then one 2D copy per rank into the logits
+    // rows (drafts are not bit-gated; the one-row path is unchanged).
+    const std::size_t rows = request.tokens;
+    if (rows != 1 && rows != static_cast<std::size_t>(dspark_block_rows)) return tp2_invalid;
     const float alpha = 1.0F, beta = 0.0F;
     auto* workspace = static_cast<std::byte*>(request.workspace);
     CUdeviceptr input = reinterpret_cast<CUdeviceptr>(request.inputs[0]);
     CUdeviceptr input_fp32 = reinterpret_cast<CUdeviceptr>(workspace + tp4_lm_head_blas_workspace);
-    int elements = static_cast<int>(hidden);
+    auto* staging = reinterpret_cast<float*>(workspace + tp4_lm_head_blas_workspace + rows * hidden * 4);
+    float* chunk = rows == 1 ? logits + begin : staging + instance.rank * rows * part;
+    int elements = static_cast<int>(hidden * rows);
     std::array<void*, 3> convert_arguments{&input, &input_fp32, &elements};
     launched =
         cublasSetStream(instance.blas, reinterpret_cast<cudaStream_t>(stream)) == CUBLAS_STATUS_SUCCESS &&
         cublasSetWorkspace(instance.blas, workspace, tp4_lm_head_blas_workspace) == CUBLAS_STATUS_SUCCESS &&
         launch_kernel(instance.bf16_to_fp32, (elements + 255) / 256, 1, 1, 256, 1, 1, 0, stream,
                       convert_arguments.data(), nullptr) == CUDA_SUCCESS &&
-        cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(part), 1,
-                     static_cast<int>(hidden), &alpha, request.resident_operands[0], CUDA_R_32F,
-                     static_cast<int>(hidden), reinterpret_cast<void*>(input_fp32), CUDA_R_32F,
-                     static_cast<int>(hidden), &beta, logits + begin, CUDA_R_32F, static_cast<int>(part),
-                     CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+        cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(part),
+                     static_cast<int>(rows), static_cast<int>(hidden), &alpha,
+                     request.resident_operands[0], CUDA_R_32F, static_cast<int>(hidden),
+                     reinterpret_cast<void*>(input_fp32), CUDA_R_32F, static_cast<int>(hidden), &beta,
+                     chunk, CUDA_R_32F, static_cast<int>(part), CUBLAS_COMPUTE_32F_PEDANTIC,
+                     CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
     launched = release_blas(instance) && launched;
+    if (rows != 1) {
+      const auto& activation = instance.activation;
+      launched = launched &&
+                 activation.all_gather_fp32(activation.tensor_parallel_opaque, chunk, staging,
+                                            rows * part, stream);
+      for (std::uint32_t source = 0; launched && source < instance.world; ++source) {
+        CUDA_MEMCPY2D copy{};
+        copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        copy.srcDevice = reinterpret_cast<CUdeviceptr>(staging + source * rows * part);
+        copy.srcPitch = part * sizeof(float);
+        copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        copy.dstDevice = reinterpret_cast<CUdeviceptr>(logits + source * part);
+        copy.dstPitch = 129280U * sizeof(float);
+        copy.WidthInBytes = part * sizeof(float);
+        copy.Height = rows;
+        launched = cuMemcpy2DAsync(&copy, stream) == CUDA_SUCCESS;
+      }
+      return launched ? tp2_success : tp2_failure;
+    }
   } else {
     launched =
         mirage_v41_lm_head_bf16(request.inputs[0], request.resident_operands[0], logits + begin,
