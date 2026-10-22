@@ -12,6 +12,7 @@
 #include "deepseek_v41_ffn_fp4_gemv.hpp"
 #include "fp4_gemv_m1.cuh"
 #include "pdl_launch_v41.hpp"
+#include "prefill_internal_v41.hpp"  // fp8_gemv_rows: the DSpark drafter's few-row FP8 GEMMs
 #include "deepseek_v41_ffn_gemm_down.hpp"
 #include "deepseek_v41_ffn_gemm_up.hpp"
 #include "deepseek_v41_ffn_glue.hpp"
@@ -1371,6 +1372,14 @@ struct ResidentInstance final {
   CUfunction index_rope{}, reindex_topk{};
   // MIRAGE_V41_AOT_FP8_GEMM keeps every fp8_gemm launch on the admitted cubin.
   bool aot_fp8_gemm{std::getenv("MIRAGE_V41_AOT_FP8_GEMM") != nullptr};
+  // DSpark drafter (plugin_dspark_launch_v41.inc): its few-row (2..8) FP8 GEMMs on
+  // the decode M = 1 twin's schedule (cuda/prefill_gemv_rows_v41.cu, bit-equal to
+  // the admitted cubin row by row) instead of the cubin's N / 128 CTAs.
+  // MIRAGE_V41_DSPARK_GEMV_ROWS=0 keeps the cubin (and the 5 x M = 1 wo_b loop).
+  bool dspark_gemv_rows{[] {
+    const char* value = std::getenv("MIRAGE_V41_DSPARK_GEMV_ROWS");
+    return value == nullptr || value[0] != '0';
+  }()};
   // A one-token shared Expert on TP2 computes this rank's column halves and
   // side-gathers the rest (ActivationInput::side_gather_fp32 present; needs
   // the M=1 twins, which accept those halves).

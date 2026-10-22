@@ -279,7 +279,7 @@ void time_steps(Fixture& f) {
   cudaEvent_t begin{}, end{};
   check(cudaEventCreate(&begin), "event");
   check(cudaEventCreate(&end), "event");
-  for (const int rows : {1, 6, 128}) {
+  for (const int rows : {1, 3, 6, 128}) {
     constexpr int iterations = 20;
     for (int i = 0; i < 3; ++i) f.launch(static_cast<std::size_t>(rows), 1000);
     check(cudaStreamSynchronize(f.stream), "warm");
@@ -310,8 +310,10 @@ int main(int argc, char** argv) {
     Rng rng(0x5eed0dd5ULL);
     Fixture f(rng);
     Gates g;
+    // E = 2..8 run the few-row FP8 GEMM (M11), E = 1 the M = 1 twin, E > 8 the cubin;
+    // every row is checked against the per-row M = 1 composition bit for bit.
     for (const Scenario sc : {Scenario{0, 1}, Scenario{5, 6}, Scenario{127, 128}, Scenario{131, 2}, Scenario{300, 6},
-                              Scenario{1000, 128}})
+                              Scenario{1000, 128}, Scenario{700, 5}, Scenario{4095, 8}, Scenario{60, 9}})
       run_scenario(g, f, sc, rng);
     run_rejections(g, f);
     if (timing) time_steps(f);

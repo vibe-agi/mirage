@@ -366,6 +366,9 @@ set(v41_long_context_sources
 add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
   cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu cuda/tp_world_v41.cu
   cuda/main_hidden_v41.cu cuda/dspark_v41.cu
+  # The verify span's few-row FP8 GEMMs (prefill_v41.cmake's library links this
+  # one): also the DSpark drafter's 5-row attention GEMMs (M11).
+  cuda/prefill_gemv_rows_v41.cu
   ${v41_long_context_sources}
   ${generated_headers} src/nvfp4_plugin.cpp
   cuda/mxfp4_colsplit_v41.cu src/mxfp4_colsplit4_plugin.cpp)

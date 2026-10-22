@@ -12,8 +12,10 @@
 //      (an older position's map entry) hold poison rows that would dominate the
 //      softmax if attended; the boundary slots (newest / oldest) carry emphasised
 //      keys so dropping one is visible;
-//   4. contract rejections (a target layer id, 16 operands, a wrong state shape).
-// --time prints the step time on one rank with a no-op collective.
+//   4. contract rejections (a target layer id, 16 operands, a wrong state shape);
+//   5. (M11) the few-row FP8 GEMM path (default) against the admitted-cubin path
+//      (MIRAGE_V41_DSPARK_GEMV_ROWS=0 at instance creation): byte-identical outputs.
+// --time prints the step time on one rank with a no-op collective (both paths).
 #include "v41_dspark_reference.hpp"
 
 #include "loopback_collective.hpp"
@@ -381,7 +383,7 @@ void make_state(const Scenario& sc, Rng& rng, std::vector<float>& ring, std::vec
   }
 }
 
-void run_scenario(Gates& g, Ranks& ranks, const Weights& w, Device& ring_device, Device& map_device,
+void run_scenario(Gates& g, Ranks& ranks, Ranks& cubin, const Weights& w, Device& ring_device, Device& map_device,
                   const Scenario& sc, Rng& rng) {
   const std::string tag = std::string("attention ") + sc.name + " P=" + std::to_string(sc.anchor);
   std::vector<float> ring;
@@ -414,6 +416,17 @@ void run_scenario(Gates& g, Ranks& ranks, const Weights& w, Device& ring_device,
   for (int r = 1; r < kWorld; ++r)
     identical = identical && outs[0] == outs[static_cast<std::size_t>(r)] && pres[0] == pres[static_cast<std::size_t>(r)];
   g.record(tag + " ranks bit-identical", identical);
+  // M11: the admitted-cubin path over the same inputs and state (the node only reads
+  // the ring and the map) gives the same bytes on every rank.
+  const auto cubin_status = cubin.launch(hidden, pre, static_cast<std::uint64_t>(sc.anchor), 6);
+  bool same_as_cubin = true;
+  for (int r = 0; r < kWorld; ++r) {
+    const auto i = static_cast<std::size_t>(r);
+    same_as_cubin = same_as_cubin && cubin_status[i] == 0 &&
+                    cubin.out_hidden[i].get<std::uint16_t>(static_cast<std::size_t>(kBlock) * kHc * kHidden) == outs[i] &&
+                    cubin.out_pre[i].get<float>(static_cast<std::size_t>(kBlock) * kHc) == pres[i];
+  }
+  g.record(tag + " few-row GEMMs == admitted cubin path (bytes)", same_as_cubin);
   const auto reference = host_model(w, as_float(hidden_bf16), pre_mix, ring, map, sc.anchor);
   const auto stats = compare(as_float(outs[0]), reference.attention);
   // BF16 outputs of an FP8 chain: the host model and the kernels differ by accumulation
@@ -447,7 +460,7 @@ void run_rejections(Gates& g, Ranks& ranks) {
   g.record("validate rejects one block row", !plugin.validate(&rows.desc, &reason), reason ? reason : "");
 }
 
-void time_step(const Weights& w, void* ring, void* slot_map, Rng& rng) {
+void time_step(const Weights& w, void* ring, void* slot_map, Rng& rng, const char* label) {
   // One rank, a no-op collective (the R4 all-reduce is ~55 us on NCCL): GPU time of the kernels.
   CUcontext context{};
   check(cuCtxGetCurrent(&context), "context");
@@ -503,9 +516,25 @@ void time_step(const Weights& w, void* ring, void* slot_map, Rng& rng) {
     check(cudaEventSynchronize(end), "sync");
     float ms = 0.0F;
     check(cudaEventElapsedTime(&ms, begin, end), "elapsed");
-    std::printf("TIME attention P=%llu (list %d): %.1f us per step on one rank, collective excluded (%d iterations)\n",
-                static_cast<unsigned long long>(anchor), mirage_v41_dspark_window_list_length(static_cast<long long>(anchor), kBlock),
+    std::printf("TIME attention [%s] P=%llu (list %d): %.1f us per step on one rank, collective excluded (%d iterations)\n",
+                label, static_cast<unsigned long long>(anchor),
+                mirage_v41_dspark_window_list_length(static_cast<long long>(anchor), kBlock),
                 ms * 1000.0F / iterations, iterations);
+    // L2-cold: a 64 MiB write between timed launches (in a draft step the stage's
+    // weights follow 40+ MB of other weights; GB10 L2 holds far less).
+    Device flush(64U << 20);
+    float cold_ms = 0.0F;
+    for (int i = 0; i < iterations; ++i) {
+      check(cudaMemsetAsync(flush.p, i & 0xff, flush.bytes, stream), "flush");
+      check(cudaEventRecord(begin, stream), "record");
+      launch(anchor);
+      check(cudaEventRecord(end, stream), "record");
+      check(cudaEventSynchronize(end), "sync");
+      check(cudaEventElapsedTime(&ms, begin, end), "elapsed");
+      cold_ms += ms;
+    }
+    std::printf("TIME attention [%s] P=%llu L2-cold: %.1f us per step\n", label,
+                static_cast<unsigned long long>(anchor), cold_ms * 1000.0F / iterations);
   }
   cudaEventDestroy(begin);
   cudaEventDestroy(end);
@@ -528,6 +557,10 @@ int main(int argc, char** argv) {
     Gates g;
     {
       Ranks ranks(w, ring.p, slot_map.p);
+      // The plugin reads the switch at instance creation.
+      check(setenv("MIRAGE_V41_DSPARK_GEMV_ROWS", "0", 1) == 0 ? cudaSuccess : cudaErrorUnknown, "setenv");
+      Ranks cubin(w, ring.p, slot_map.p);
+      check(unsetenv("MIRAGE_V41_DSPARK_GEMV_ROWS") == 0 ? cudaSuccess : cudaErrorUnknown, "unsetenv");
       const std::vector<Scenario> scenarios{
           {"first-row", 0, {}, {}},
           {"filling", 3, {}, {}},
@@ -535,10 +568,15 @@ int main(int argc, char** argv) {
           {"wrapped-with-holes", 300, {10, 44 + 7}, {50, 99}},
           {"wrapped-full", 1000, {}, {}},
       };
-      for (const auto& sc : scenarios) run_scenario(g, ranks, w, ring, slot_map, sc, rng);
+      for (const auto& sc : scenarios) run_scenario(g, ranks, cubin, w, ring, slot_map, sc, rng);
       run_rejections(g, ranks);
     }
-    if (timing) time_step(w, ring.p, slot_map.p, rng);
+    if (timing) {
+      time_step(w, ring.p, slot_map.p, rng, "few-row GEMMs");
+      check(setenv("MIRAGE_V41_DSPARK_GEMV_ROWS", "0", 1) == 0 ? cudaSuccess : cudaErrorUnknown, "setenv");
+      time_step(w, ring.p, slot_map.p, rng, "admitted cubins (MIRAGE_V41_DSPARK_GEMV_ROWS=0)");
+      check(unsetenv("MIRAGE_V41_DSPARK_GEMV_ROWS") == 0 ? cudaSuccess : cudaErrorUnknown, "unsetenv");
+    }
     return g.summary("dspark attention");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "error: %s\n", error.what());

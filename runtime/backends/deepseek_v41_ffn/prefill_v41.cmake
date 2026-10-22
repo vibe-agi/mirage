@@ -7,7 +7,8 @@ add_library(mirage_deepseek_v41_prefill_attention STATIC
   cuda/prefill_attention_v41.cu
   cuda/prefill_compressor_v41.cu
   cuda/prefill_fp8_gemm_v41.cu
-  cuda/prefill_gemv_rows_v41.cu
+  # cuda/prefill_gemv_rows_v41.cu is built into mirage_deepseek_v41_ffn_plugin
+  # (linked PUBLIC below), which the DSpark drafter's launches share.
   cuda/prefill_gemvx_v41.cu
   cuda/prefill_indexer_v41.cu
   cuda/prefill_mhc_v41.cu

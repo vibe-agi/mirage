@@ -18,7 +18,9 @@
 // Every projection is the target's kernel over 5 (or E) rows: the fp8_gemm
 // cubins are row-invariant (grid.y covers 32 rows each), the glue kernels take
 // a row grid, the twins take a row count. Drafts are not bit-gated against the
-// official stack; every row is nevertheless the target's C1 arithmetic.
+// official stack; every row is nevertheless the target's C1 arithmetic. M11: at 2..8
+// rows the FP8 GEMMs (q_a, q_b, kv, wo_b, the append's kv) run the few-row twin of
+// the verify span (same bits, B read once; MIRAGE_V41_DSPARK_GEMV_ROWS=0 = the cubin).
 
 constexpr auto dspark_invalid = static_cast<std::int32_t>(KernelStatusV1::invalid_launch);
 constexpr auto dspark_failure = static_cast<std::int32_t>(KernelStatusV1::launch_failure);
@@ -37,6 +39,45 @@ bool launch_dspark_fp8_gemm(const ResidentInstance& instance, CUfunction functio
   std::array<void*, 6> arguments{&input, &weight, &output, &input_scale, &weight_scale, &rows};
   return launch_kernel(function, tiles, static_cast<unsigned>((rows + 31) / 32), 1, 128, 1, 1,
                        10240, stream, arguments.data(), nullptr) == CUDA_SUCCESS;
+}
+
+// M11: 2..8 rows of an attention FP8 GEMM (n = tiles x 128 columns, K = k) on the decode
+// M = 1 twin's schedule with the rows in the MMA row slots (cuda/prefill_gemv_rows_v41.cu:
+// per element the cubin's chain, so every row equals the cubin's and fp8_gemv_m1's bits;
+// B is read once by n / 32 CTAs instead of the cubin's n / 128). Output row r at
+// output + r * ldc (BF16 elements). Returns false with nothing launched when the
+// instance keeps the cubin (MIRAGE_V41_DSPARK_GEMV_ROWS=0), for one row (the M = 1
+// twin's path) and for a shape / alignment the kernel declines; `failed` is set when
+// a launch was attempted and failed.
+bool launch_dspark_gemv_rows(const ResidentInstance& instance, CUdeviceptr input, CUdeviceptr weight,
+                             CUdeviceptr output, CUdeviceptr input_scale, CUdeviceptr weight_scale,
+                             int n, std::size_t k, long long ldc, int rows, CUstream stream,
+                             bool& failed) noexcept {
+  failed = false;
+  if (!instance.dspark_gemv_rows || instance.aot_fp8_gemm || rows < 2 || rows > 8) return false;
+  const cudaError_t status = mirage_v41_prefill::fp8_gemv_rows(
+      reinterpret_cast<const void*>(input), reinterpret_cast<const void*>(input_scale),
+      reinterpret_cast<const void*>(weight), reinterpret_cast<const void*>(weight_scale),
+      reinterpret_cast<void*>(output), ldc, n, 0, rows, n, static_cast<int>(k),
+      reinterpret_cast<cudaStream_t>(stream));
+  if (status == cudaErrorInvalidValue) return false;  // declined before any launch
+  failed = status != cudaSuccess;
+  return !failed;
+}
+
+// The drafter's dense [rows][tiles x 128] FP8 GEMM: the few-row twin when it takes the
+// shape, else the cubin / M = 1 path above (identical bits).
+bool launch_dspark_gemm(const ResidentInstance& instance, CUfunction function, CUdeviceptr input,
+                        CUdeviceptr weight, CUdeviceptr output, CUdeviceptr input_scale,
+                        CUdeviceptr weight_scale, unsigned tiles, std::size_t k, int rows,
+                        CUstream stream) noexcept {
+  const int n = static_cast<int>(tiles * 128U);
+  bool failed = false;
+  if (launch_dspark_gemv_rows(instance, input, weight, output, input_scale, weight_scale, n, k, n, rows,
+                              stream, failed))
+    return true;
+  return !failed && launch_dspark_fp8_gemm(instance, function, input, weight, output, input_scale,
+                                           weight_scale, tiles, k, rows, stream);
 }
 
 // glue deepseek_v41_rmsnorm, one 512-thread CTA per row (any row count; in place allowed).
@@ -111,8 +152,8 @@ std::int32_t launch_dspark_window_append(ResidentInstance& instance, const Resid
                              static_cast<unsigned>(hidden / 32), stream, count);
   for (std::size_t stage = 0; ok && stage < dspark_stages; ++stage) {
     const CUdeviceptr ring = reinterpret_cast<CUdeviceptr>(request.mutable_state[stage]);
-    ok = launch_dspark_fp8_gemm(instance, instance.kv, input_fp8, operand(3 * stage), kv_rows,
-                                input_scale, operand(3 * stage + 1), 4, hidden, count, stream) &&
+    ok = launch_dspark_gemm(instance, instance.kv, input_fp8, operand(3 * stage), kv_rows, input_scale,
+                            operand(3 * stage + 1), 4, hidden, count, stream) &&
          launch_dspark_rmsnorm(instance, kv_rows, operand(3 * stage + 2), kv_rows,
                                static_cast<int>(dspark_head_dim), count, stream) &&
          mirage_v41_dspark_rope_rows(reinterpret_cast<void*>(kv_rows),
@@ -218,9 +259,40 @@ std::int32_t launch_dspark_attention(ResidentInstance& instance, const ResidentL
   const CUdeviceptr ring = reinterpret_cast<CUdeviceptr>(request.mutable_state[0]);
   const auto* slot_position = static_cast<const long long*>(request.mutable_state[1]);
   const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-  const auto compact_q = [&] {
+  // q_b: the few-row twin writes the dense [rows][16][512] q directly (row stride =
+  // its N); else the cubin into the TP2-stride staging and the compaction copy.
+  const auto q_b_rows = [&] {
+    bool failed = false;
+    if (launch_dspark_gemv_rows(instance, q_fp8, operand(at.wq_b), q, q_scale, operand(at.wq_b_scale),
+                                heads * 512, 1280, static_cast<long long>(heads) * 512, rows, stream, failed))
+      return true;
+    if (failed) return false;
     const CUDA_MEMCPY2D copy = q_compaction(q, q_wide, heads, q_b_row_stride, rows);
-    return cuMemcpy2DAsync(&copy, stream) == CUDA_SUCCESS;
+    return launch_dspark_fp8_gemm(instance, instance.q_b, q_fp8, operand(at.wq_b), q_wide, q_scale,
+                                  operand(at.wq_b_scale), static_cast<unsigned>(heads * 4), 1280, rows,
+                                  stream) &&
+           cuMemcpy2DAsync(&copy, stream) == CUDA_SUCCESS;
+  };
+  // wo_b over this rank's K slice (2,048; no admitted cubin bakes it, aot/tp4_shapes.md):
+  // the few-row twin (B read once) or each row on the bit-exact M = 1 twin.
+  const auto wo_b_rows = [&] {
+    bool failed = false;
+    if (launch_dspark_gemv_rows(instance, o_fp8, operand(at.wo_b), partial, o_scale, operand(at.wo_b_scale),
+                                static_cast<int>(hidden), o_rows, static_cast<long long>(hidden), rows, stream,
+                                failed))
+      return true;
+    if (failed) return false;
+    for (int row = 0; row < rows; ++row) {
+      if (mirage_deepseek_v41_fp8_gemv_m1(
+              reinterpret_cast<const void*>(o_fp8 + static_cast<CUdeviceptr>(row) * o_rows),
+              reinterpret_cast<const void*>(operand(at.wo_b)),
+              reinterpret_cast<void*>(partial + static_cast<CUdeviceptr>(row) * hidden * 2),
+              reinterpret_cast<const void*>(o_scale + static_cast<CUdeviceptr>(row) * (o_rows / 32)),
+              reinterpret_cast<const void*>(operand(at.wo_b_scale)), static_cast<int>(hidden),
+              static_cast<int>(o_rows), reinterpret_cast<cudaStream_t>(stream)) != cudaSuccess)
+        return false;
+    }
+    return true;
   };
   ok = ok &&
        launch_dspark_mhc(instance, hidden_input, operand(0), operand(1), operand(2), flat, mixes,
@@ -230,16 +302,13 @@ std::int32_t launch_dspark_attention(ResidentInstance& instance, const ResidentL
                              static_cast<int>(hidden), rows, stream) &&
        launch_act_quant(instance.quant_hidden, attention_norm, input_fp8, input_scale, 160, stream,
                         rows) &&
-       launch_dspark_fp8_gemm(instance, instance.q_a, input_fp8, operand(4), q_a, input_scale,
-                              operand(5), 10, hidden, rows, stream) &&
+       launch_dspark_gemm(instance, instance.q_a, input_fp8, operand(4), q_a, input_scale, operand(5), 10,
+                          hidden, rows, stream) &&
        launch_dspark_rmsnorm(instance, q_a, operand(6), q_norm, 1280, rows, stream) &&
        launch_act_quant(instance.quant_q_lora, q_norm, q_fp8, q_scale, 40, stream, rows) &&
-       launch_dspark_fp8_gemm(instance, instance.q_b, q_fp8, operand(at.wq_b), q_wide, q_scale,
-                              operand(at.wq_b_scale), static_cast<unsigned>(heads * 4), 1280, rows,
-                              stream) &&
-       compact_q() &&
-       launch_dspark_fp8_gemm(instance, instance.kv, input_fp8, operand(at.wkv), kv_block,
-                              input_scale, operand(at.wkv_scale), 4, hidden, rows, stream) &&
+       q_b_rows() &&
+       launch_dspark_gemm(instance, instance.kv, input_fp8, operand(at.wkv), kv_block, input_scale,
+                          operand(at.wkv_scale), 4, hidden, rows, stream) &&
        launch_dspark_rmsnorm(instance, kv_block, operand(at.kv_norm), kv_block,
                              static_cast<int>(dspark_head_dim), rows, stream) &&
        mirage_v41_dspark_rope_rows(reinterpret_cast<void*>(q), static_cast<long long>(heads) * 512,
@@ -270,18 +339,8 @@ std::int32_t launch_dspark_attention(ResidentInstance& instance, const ResidentL
                                        reinterpret_cast<void*>(o_lora), rows,
                                        static_cast<int>(shard.groups), cuda_stream) == cudaSuccess &&
        launch_act_quant(instance.quant_o_lora, o_lora, o_fp8, o_scale,
-                        static_cast<unsigned>(o_rows / 32), stream, rows);
-  // wo_b over this rank's K slice: no admitted cubin bakes K = 2,048 (aot/tp4_shapes.md),
-  // so each row runs the bit-exact M = 1 twin.
-  for (int row = 0; ok && row < rows; ++row) {
-    ok = mirage_deepseek_v41_fp8_gemv_m1(
-             reinterpret_cast<const void*>(o_fp8 + static_cast<CUdeviceptr>(row) * o_rows),
-             reinterpret_cast<const void*>(operand(at.wo_b)),
-             reinterpret_cast<void*>(partial + static_cast<CUdeviceptr>(row) * hidden * 2),
-             reinterpret_cast<const void*>(o_scale + static_cast<CUdeviceptr>(row) * (o_rows / 32)),
-             reinterpret_cast<const void*>(operand(at.wo_b_scale)), static_cast<int>(hidden),
-             static_cast<int>(o_rows), cuda_stream) == cudaSuccess;
-  }
+                        static_cast<unsigned>(o_rows / 32), stream, rows) &&
+       wo_b_rows();
   // RowParallelLinear at world 4: widen, the FP32 R4 all-reduce, narrow (the target's
   // wo_b fold), then hc_post over the 5 rows.
   auto* partial_fp32 = reinterpret_cast<float*>(partial32);
