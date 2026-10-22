@@ -804,6 +804,129 @@ def _cleanup_recovery(output_dir: Path, *paths: Path) -> None:
         _fsync_directory(output_dir)
 
 
+def reseal_resident_package(
+    plan_path: Path,
+    inspection: ModelInspection,
+    output_dir: Path,
+    *,
+    contract: ResidentBuildContract,
+    recipes: tuple[ResidentBuildRecipe, ...],
+    previous: ResidentBuildContract,
+    previous_plan_sha256: str,
+    transform_keys: frozenset[str],
+) -> dict[str, object]:
+    """Re-point a complete Resident Package at a Plan whose views it already holds.
+
+    A Plan change that adds no Resident operand (DeepSeek-V4.1 TP4 M6: the
+    ``main_hidden`` export node) changes ``plan_sha256`` and
+    ``identity.graph_sha256``, which the index pins directly and through
+    ``build_contract_sha256``; rebuilding the pack would re-read every source
+    shard for identical bytes.  This rewrites ``index.json`` only, after proving
+
+    * that the existing index is exactly the build of ``previous`` at
+      ``previous_plan_sha256`` with these recipes (its recorded
+      ``build_contract_sha256`` is re-derived, so the recipes, sources and
+      inspection are the ones that built the pack);
+    * that ``contract`` differs from ``previous`` only in the
+      ``transform_contract`` keys named by ``transform_keys`` (TP4: the frozen
+      Build plan digest that moves with the Plan), the Plan identity differs in
+      ``graph_sha256`` alone, and every view descriptor, source provenance and
+      alignment matches the new Plan's operands;
+    * that the pack verifies before and after the rewrite.
+
+    Any other difference fails closed; a package already sealed for this Plan
+    and contract is verified and returned unchanged.
+    """
+
+    _validate_contract(contract)
+    _validate_contract(previous)
+    _digest(previous_plan_sha256, "previous_plan_sha256")
+    plan_payload, plan, operands = _load_plan(plan_path.expanduser().resolve())
+    _validate_inputs(plan, operands, inspection, recipes)
+    plan_sha256 = hashlib.sha256(plan_payload).hexdigest()
+    contract_sha256 = _build_identity(plan_sha256, inspection, contract, recipes)
+    output_dir = output_dir.expanduser().resolve()
+    index_path = output_dir / "index.json"
+    data_path = output_dir / "resident.pack"
+    for stray in ("resident.pack.partial", "views.jsonl.partial", "receipt.json"):
+        if (output_dir / stray).exists():
+            raise MirageError(f"Resident Package reseal requires a complete build (found {stray})")
+    if not index_path.exists() or not data_path.exists():
+        raise MirageError("Resident Package reseal requires an existing index and pack")
+    _payload, existing = _read_json(index_path, "index")
+    shared = dict(
+        compiler_id=contract.compiler_id,
+        operands=operands,
+        recipes=recipes,
+        alignment=contract.alignment,
+    )
+    if _index_matches(
+        existing,
+        identity=plan["identity"],
+        plan_sha256=plan_sha256,
+        build_contract_sha256=contract_sha256,
+        **shared,
+    ):
+        verification = verify_resident_package(output_dir)
+        if verification.verified_views != len(operands):
+            raise MirageError("existing Resident Package verification differs")
+        return existing
+    old_contract, new_contract = asdict(previous), asdict(contract)
+    old_transform = old_contract.pop("transform_contract")
+    new_transform = new_contract.pop("transform_contract")
+    if (
+        old_contract != new_contract
+        or not isinstance(old_transform, dict)
+        or not isinstance(new_transform, dict)
+        or set(old_transform) != set(new_transform)
+        or any(
+            old_transform[key] != new_transform[key]
+            for key in new_transform
+            if key not in transform_keys
+        )
+    ):
+        raise MirageError(
+            "Resident Package reseal: the contract changes outside the named transform keys"
+        )
+    old_identity = existing.get("identity")
+    previous_contract_sha256 = _build_identity(
+        previous_plan_sha256, inspection, previous, recipes
+    )
+    if not (
+        isinstance(old_identity, dict)
+        and set(old_identity) == set(plan["identity"])
+        and all(
+            old_identity[key] == plan["identity"][key]
+            for key in plan["identity"]
+            if key != "graph_sha256"
+        )
+        and _index_matches(
+            existing,
+            identity=old_identity,
+            plan_sha256=previous_plan_sha256,
+            build_contract_sha256=previous_contract_sha256,
+            **shared,
+        )
+    ):
+        raise MirageError(
+            "Resident Package reseal: the existing package is not the previous build of exactly "
+            "the new Plan's views"
+        )
+    before = verify_resident_package(output_dir)
+    if before.verified_views != len(operands) or before.pack_sha256 != existing.get("pack_sha256"):
+        raise MirageError("Resident Package reseal: existing pack verification differs")
+    resealed = dict(existing)
+    resealed["identity"] = dict(plan["identity"])
+    resealed["plan_sha256"] = plan_sha256
+    resealed["build_contract_sha256"] = contract_sha256
+    _write_json_atomic(index_path, resealed)
+    _fsync_directory(output_dir)
+    after = verify_resident_package(output_dir)
+    if after.verified_views != len(operands) or after.pack_sha256 != before.pack_sha256:
+        raise MirageError("Resident Package reseal: verification differs after the rewrite")
+    return resealed
+
+
 def compile_resident_package(
     plan_path: Path,
     inspection: ModelInspection,
