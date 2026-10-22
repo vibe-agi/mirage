@@ -229,7 +229,7 @@ constexpr std::array<const char*, 12> kernel_ids{
     "deepseek_v41.dspark_main_proj.tp4_local.v1", "deepseek_v41.dspark_window_append.v1",
     "deepseek_v41.dspark_embedding.tp4_local.v1", "deepseek_v41.dspark_attention.tp4_local.v1",
     "deepseek_v41.ffn_prepare.v1", "deepseek_v41.router_sqrtsoftplus_top3.v1", "deepseek_v41.ffn_finish.v1",
-    "deepseek_v41.final_norm.v1", "deepseek_v41.lm_head.tp4_local.v2",
+    "deepseek_v41.final_norm.v1", "deepseek_v41.dspark_lm_head.tp4_local_bf16.v1",
     "deepseek_v41.dspark_markov_step.tp4_local.v1", "deepseek_v41.dspark_confidence.v1", "test.target.head"};
 constexpr const char* expert_kernel = "deepseek_v41.fp4_routed_expert.colsplit4.v1";
 constexpr const char* expert_quantization = "fp4-e2m1-ue8m0-group32-v1";
@@ -308,7 +308,8 @@ struct Harness {
                                        kernel_ids.size(), validate_mock, create_mock, destroy_mock, launch_mock, false},
         trace);
   }
-  // A "target" Runtime holding the two vocab quarters, to export them.
+  // A "target" Runtime holding the embedding vocab quarter, to export it (M12: the
+  // drafter's head quarter is its own pack view).
   std::unique_ptr<model::ModelRuntime> target() {
     model::PlanSpec spec;
     spec.target_sm = "sm_121";
@@ -321,7 +322,7 @@ struct Harness {
     std::size_t offset = 0;
     for (const auto& operand : plan.at("resident_operands")) {
       const auto id = operand.at("view_id").get<std::string>();
-      if (id != "resident.embed.weight" + suffix && id != "resident.head.weight" + suffix) continue;
+      if (id != "resident.embed.weight" + suffix) continue;
       model::ResidentOperandSpec view{id, offset, operand.at("bytes").get<std::size_t>(),
                                       scalar(operand.at("dtype")), 2, {}, {}, false};
       for (std::size_t axis = 0; axis < 2; ++axis) {
@@ -331,19 +332,19 @@ struct Harness {
       spec.resident_operands.push_back(view);
       offset = (offset + view.bytes + 4095) / 4096 * 4096;
     }
-    check(spec.resident_operands.size() == 2, "target fixture lacks the two quarters");
+    check(spec.resident_operands.size() == 1, "target fixture lacks the embedding quarter");
     spec.nodes = {model::NodeSpec{"target.head", model::NodeKind::resident, "target.head", "test.target.head",
-                                  {}, {0}, {1}, {}, {0, 1}, 0, 256}};
+                                  {}, {0}, {1}, {}, {0}, 0, 256}};
     spec.output_buffers = {1};
     target_image = std::make_shared<std::vector<std::byte>>(offset);
     model::ResidentImage image{target_image->data(), offset, target_image};
     return model::ModelRuntime::activate({std::move(spec), image}, registry, platform, {});
   }
-  // The index leaves out the two target views (as the adopted package does);
-  // `shared` binds them (or not: the negative case).
+  // The index leaves out the target view (as the adopted package does); `shared`
+  // binds it (or not: the negative case).
   std::unique_ptr<model::ModelRuntime> drafter(std::span<const model::SharedOperandBinding> shared,
                                                const std::size_t states) {
-    const std::set<std::string> ids{"resident.embed.weight" + suffix, "resident.head.weight" + suffix};
+    const std::set<std::string> ids{"resident.embed.weight" + suffix};
     std::size_t pack_bytes = 0;
     const auto resident = synthetic_resident(plan, ids, pack_bytes);
     const std::array pools{model::ExpertPoolKey{expert_kernel, expert_quantization}};
@@ -399,9 +400,8 @@ void test_projection_needs_the_shared_bindings() {
   rejects([&] { static_cast<void>(h.drafter({}, 0)); }, "drafter Plan projected without its target views");
   auto target = h.target();
   const auto shared = dspark::shared_operands_from_target(*target, 3);
-  check(shared.size() == 2 && shared[0].view_id == "resident.embed.weight.rank3" &&
-            shared[1].view_id == "resident.head.weight.rank3" && shared[0].dtype == mirage::ScalarType::bf16 &&
-            shared[1].dtype == mirage::ScalarType::fp32 && shared[0].shape[0] == 256 && shared[0].shape[1] == 5120,
+  check(shared.size() == 1 && shared[0].view_id == "resident.embed.weight.rank3" &&
+            shared[0].dtype == mirage::ScalarType::bf16 && shared[0].shape[0] == 256 && shared[0].shape[1] == 5120,
         "shared operands exported from the target differ");
   rejects([&] { static_cast<void>(dspark::shared_operands_from_target(*target, 2)); },
           "another rank's views exported");
@@ -427,9 +427,15 @@ void test_draft_steps_follow_the_window_contract() {
             g.ring_ids == std::vector<std::string>{"state.dspark.kv.2"} && g.state_bytes == 8 * 512 * 2 + 8 * 8 &&
             g.max_positions == 65536 && drafter.state_count() == 3 && drafter.bound() == 0,
         "drafter geometry differs from the tiny Plan");
-  // The shared operands are the target's bytes, not the drafter image's.
-  check(drafter.runtime().resident_view("resident.head.weight.rank3").device == shared[1].device,
-        "the drafter does not read the target's head quarter");
+  // The shared embedding is the target's bytes; the head quarter (M12) is the drafter image's own BF16 view.
+  check(drafter.runtime().resident_view("resident.embed.weight.rank3").device == shared[0].device,
+        "the drafter does not read the target's embedding quarter");
+  {
+    const auto head = drafter.runtime().resident_view("resident.head.weight.rank3");
+    check(head.dtype == mirage::ScalarType::bf16 && head.shape[0] == 256 && head.shape[1] == 5120 &&
+              head.bytes == 256U * 5120U * 2U && head.device != nullptr && head.device != shared[0].device,
+          "the drafter's head quarter is not its own BF16 pack view");
+  }
 
   // Step 1: positions 0..3 join the window (E = 4, P = 3); every row is valid.
   std::vector<std::int64_t> expected(8, 0);

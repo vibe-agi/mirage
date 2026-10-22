@@ -6,8 +6,9 @@ tp4-profile.json, memory-budget.json, control.json, mounts.json, binding.json,
 model/) was derived by ``deepseek_v41_tp_profile.derive_tp4_rank_profile`` from the
 ``derivation_inputs`` the profile records. When the profile code changes (exp7:
 ``demand_slots`` 1 -> 41; M5: resident banks 4 -> 3, ``demand_slots`` 41 -> 44,
-the ``dspark_drafter_reserve`` term) the stage is re-derived in place; this tool
-makes that cascade explicit and fail-closed:
+the ``dspark_drafter_reserve`` term; M12: that term re-pinned M5 -> M12 for the
+drafter's own BF16 head quarter, docs/plans/deepseek-v41-dspark-m12-bf16-head.md) the
+stage is re-derived in place; this tool makes that cascade explicit and fail-closed:
 
     rederive_profile.py snapshot STAGE SNAPSHOT_DIR
         copy every stage document (never a payload) into SNAPSHOT_DIR; refuses to
@@ -50,6 +51,7 @@ from mirage.adapters.deepseek_v41_tp_profile import (  # noqa: E402
     DEMAND_SLOTS,
     RESIDENT_STATES,
     TP4_DSPARK_RESERVE_BYTES,
+    TP4_DSPARK_RESERVE_BYTES_M5,
     derive_tp4_rank_profile,
     validate_tp4_rank_profile,
 )
@@ -195,9 +197,11 @@ def profile_delta(old: dict, new: dict) -> dict:
     slots = [old["activation"]["expert_pools"][0]["demand_slots"], new["activation"]["expert_pools"][0]["demand_slots"]]
     # 1: the first build's documents (pre-exp7, e.g. bc70's /home/null/tp4-pkg); 41: the deployed exp7 stages.
     require(slots[1] == DEMAND_SLOTS and slots[0] in (1, 41, DEMAND_SLOTS), f"demand_slots must go 1|41 -> {DEMAND_SLOTS}")
+    # 0: pre-M5 stages; the M5 pin: the stages deployed by the M5 re-bind (M12 re-pins).
     reserve = [old["derivation_inputs"]["dspark_reserve_bytes"], new["derivation_inputs"]["dspark_reserve_bytes"]]
-    require(reserve[1] == TP4_DSPARK_RESERVE_BYTES and reserve[0] in (0, TP4_DSPARK_RESERVE_BYTES),
-            f"dspark_reserve_bytes must go 0 -> {TP4_DSPARK_RESERVE_BYTES}")
+    require(reserve[1] == TP4_DSPARK_RESERVE_BYTES and
+            reserve[0] in (0, TP4_DSPARK_RESERVE_BYTES_M5, TP4_DSPARK_RESERVE_BYTES),
+            f"dspark_reserve_bytes must go 0|{TP4_DSPARK_RESERVE_BYTES_M5} -> {TP4_DSPARK_RESERVE_BYTES}")
     for key in ("mem_total_bytes", "resident_pack_bytes", "resident_device_copy"):
         require(old["derivation_inputs"][key] == new["derivation_inputs"][key], f"derivation input moved: {key}")
     terms = lambda profile: {t["name"]: t["bytes"] for t in profile["memory_budget"]["terms"]}  # noqa: E731

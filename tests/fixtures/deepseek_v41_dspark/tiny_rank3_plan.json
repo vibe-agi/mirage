@@ -603,7 +603,7 @@
   "accumulation_dtype": "fp32",
   "checkpoint_storage_dtype": "fp8-fp4-mixed",
   "compute_dtype": "bf16",
-  "graph_sha256": "0868a8fc3359437068b01a381a99f1d32879ac705c8f095cbe9e8527162ff4c0",
+  "graph_sha256": "e42af40546eb273cec08528ae5d5ae554076e0f111aac5caa9e234990f77d6cd",
   "graph_variant": "deepseek-v41-flash-1017-dspark-draft-tp4-rank3",
   "kernel_plugin_abi": 1,
   "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -869,7 +869,7 @@
    "inputs": [
     "activation.head.input"
    ],
-   "kernel_id": "deepseek_v41.lm_head.tp4_local.v2",
+   "kernel_id": "deepseek_v41.dspark_lm_head.tp4_local_bf16.v1",
    "kernel_plugin_abi": 1,
    "mutable_state": [],
    "node_id": "lm_head",
@@ -882,7 +882,7 @@
     "resident.head.weight.rank3"
    ],
    "workspace_alignment": 256,
-   "workspace_bytes": 33656832
+   "workspace_bytes": 0
   },
   {
    "dependencies": [
@@ -1548,12 +1548,12 @@
     256,
     5120
    ],
-   "view_id": "resident.embed.weight.rank3"
+   "view_id": "resident.head.weight.rank3"
   },
   {
-   "bytes": 5242880,
-   "dtype": "fp32",
-   "element_bytes": 4,
+   "bytes": 2621440,
+   "dtype": "bf16",
+   "element_bytes": 2,
    "element_strides": [
     5120,
     1
@@ -1562,7 +1562,7 @@
     256,
     5120
    ],
-   "view_id": "resident.head.weight.rank3"
+   "view_id": "resident.embed.weight.rank3"
   }
  ],
  "routed_domains": [

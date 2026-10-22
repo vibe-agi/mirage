@@ -1,7 +1,8 @@
 """The drafter rank Plan (mirage.adapters.deepseek_v41_dspark_plan, module M3a).
 
 Real inventory (pinned index fixture, no payloads): the Plan validates, its operands are
-M2's stub in pack order plus the two shared target views, the routed domains are the
+M2's stub in pack order (since M12 ending with the drafter's own BF16 head quarter) plus the
+shared target embedding view, the routed domains are the
 dspark Expert pool's, the buffers/state/outputs are the drafter's, and the node sequence
 is the official forward_spec step by step. A reduced geometry compiles too.
 """
@@ -30,7 +31,7 @@ IDENTITY = {"model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
 TOKENIZER = "d" * 64
 B, W = 5, 128
 GLUE = {"ffn_prepare": "deepseek_v41.ffn_prepare.v1", "ffn_finish": "deepseek_v41.ffn_finish.v1",
-        "draft_norm": "deepseek_v41.final_norm.v1", "lm_head": "deepseek_v41.lm_head.tp4_local.v2",
+        "draft_norm": "deepseek_v41.final_norm.v1",
         "experts": "deepseek_v41.fp4_routed_expert.colsplit4.v1"}
 
 
@@ -68,18 +69,19 @@ def test_plan_validates_and_lists_the_stub_operands_in_order(inventory, plans, r
     assert (validation.node_count, validation.routed_domain_count, validation.buffer_count) == (26, 3, 56)
     stub = dp.plan_stub(inventory, rank, identity=IDENTITY, tokenizer_sha256=TOKENIZER)
     count = len(stub["resident_operands"])
-    # M2's pack order is an exact prefix; the two shared target views follow (the
-    # validator closes node operands over this list, so they cannot be left out).
+    # M2's pack order is an exact prefix (its last view the drafter's own BF16 head quarter,
+    # M12); the shared target embedding follows (the validator closes node operands over
+    # this list, so it cannot be left out).
     assert plan["resident_operands"][:count] == stub["resident_operands"]
+    head = stub["resident_operands"][-1]
+    assert (head["view_id"], head["dtype"], head["shape"], head["element_bytes"]) == (
+        f"resident.head.weight.rank{rank}", "bf16", [32320, 5120], 2)
     trailing = plan["resident_operands"][count:]
     assert [view["view_id"] for view in trailing] == stub["shared_target_views"] == [
-        f"resident.embed.weight.rank{rank}", f"resident.head.weight.rank{rank}"]
-    # The target TP4 Plan's own descriptors (test_deepseek_v41_tp4_plan): BF16 embedding
-    # quarter, FP32-widened head quarter.
-    assert [(v["dtype"], v["shape"], v["element_bytes"]) for v in trailing] == [
-        ("bf16", [32320, 5120], 2), ("fp32", [32320, 5120], 4)]
-    assert validation.resident_operand_bytes == (
-        sum(v["bytes"] for v in stub["resident_operands"]) + 32320 * 5120 * (2 + 4))
+        f"resident.embed.weight.rank{rank}"]
+    # The target TP4 Plan's own descriptor (test_deepseek_v41_tp4_plan): the BF16 embedding quarter.
+    assert [(v["dtype"], v["shape"], v["element_bytes"]) for v in trailing] == [("bf16", [32320, 5120], 2)]
+    assert validation.resident_operand_bytes == sum(v["bytes"] for v in stub["resident_operands"]) + 32320 * 5120 * 2
     # Identity: M2's graph variant, the target's digest recipe over the drafter contract.
     identity = plan["identity"]
     assert identity["graph_variant"] == stub["identity"]["graph_variant"] == \
@@ -243,13 +245,14 @@ def test_node_sequence_matches_forward_spec(inventory, plans, rank):
             GLUE["ffn_finish"], [f"activation.{p}.attention", f"activation.{p}.routed", f"activation.{p}.shared",
                                  f"activation.{p}.ffn_post", f"activation.{p}.ffn_comb"], [f"activation.{p}.output"])
         hidden, pre_mix = f"activation.{p}.output", f"activation.{p}.ffn_pre"
-    # (c) forward_head: hc_pre + mtp.2.norm, the target's head quarter over the five rows.
+    # (c) forward_head: hc_pre + mtp.2.norm, the drafter's own BF16 head quarter over the five rows.
     norm = nodes["draft_norm"]
     assert (norm["kernel_id"], norm["inputs"], norm["outputs"], norm["resident_views"]) == (
         GLUE["draft_norm"], [hidden, pre_mix], ["activation.head.input"], ["resident.mtp.2.norm.weight"])
     head = nodes["lm_head"]
     assert (head["kernel_id"], head["inputs"], head["outputs"], head["resident_views"]) == (
-        GLUE["lm_head"], ["activation.head.input"], ["activation.logits"], [f"resident.head.weight{r}"])
+        pl.LM_HEAD_KERNEL, ["activation.head.input"], ["activation.logits"], [f"resident.head.weight{r}"])
+    assert pl.LM_HEAD_KERNEL == "deepseek_v41.dspark_lm_head.tp4_local_bf16.v1"
     # (d) five sequential Markov steps: tok_0 = t, step i consumes tok_i, emits tok_{i+1}.
     token = "input.anchor_token"
     for i in range(B):
@@ -283,9 +286,8 @@ def test_kernel_contracts_describe_the_plan_nodes(inventory, plans, rank):
     for node in plan["nodes"]:
         assert node["workspace_bytes"] == workspace[node["kernel_id"]]
     assert workspace[GLUE["experts"]] == 5 * 91_392                     # colsplit4 bytes per token x rows
-    # The TP4 head at five rows (plugin.cpp tp4_lm_head_workspace_for(5)): the batched call's
-    # gather staging reuses the cuBLAS region after the GEMM, so no extra bytes (M5's pin).
-    assert workspace[GLUE["lm_head"]] == 32 * 1024**2 + 5 * 5120 * 4
+    # M12: the BF16 rows twin reads the BF16 input rows directly (no cuBLAS, no collective).
+    assert workspace[pl.LM_HEAD_KERNEL] == 0
     # M3b-glue's pinned values (runtime/backends/deepseek_v41_ffn/include/.../dspark_glue_plugin.hpp).
     assert workspace[pl.ROUTER_KERNEL] == 0                              # fused FP32 Gate + top-3, no cuBLAS
     assert workspace[pl.MAIN_PROJ_KERNEL] == 128 * 15360 + 128 * 480 + 4 * 128 * 1280 * 2 == 3_338_240
@@ -298,7 +300,8 @@ def test_kernel_contracts_describe_the_plan_nodes(inventory, plans, rank):
         assert {"inputs", "outputs", "resident_operands", "collectives", "semantics"} <= set(contract)
     # Untemplated contracts name the plan's buffers and operands exactly.
     for node_id, kernel in (("embedding", pl.EMBEDDING_KERNEL), ("window.main_proj", pl.MAIN_PROJ_KERNEL),
-                            ("window.append", pl.WINDOW_APPEND_KERNEL), ("finish", pl.CONFIDENCE_KERNEL)):
+                            ("window.append", pl.WINDOW_APPEND_KERNEL), ("lm_head", pl.LM_HEAD_KERNEL),
+                            ("finish", pl.CONFIDENCE_KERNEL)):
         contract, node = contracts[kernel], nodes[node_id]
         assert [c[0] for c in contract["inputs"]] == node["inputs"]
         assert [c[0] for c in contract["outputs"]] == node["outputs"]
@@ -387,17 +390,21 @@ def test_drafter_reserve_derivation_equals_the_tp4_pin(inventory, plans, rank):
     views = dp.resident_views(inventory, rank)
     pack = sum(-(-v.bytes // 4096) * 4096 for v in views)
     assert reserve["expert_arena"] == pool["pack_bytes"] == 3 * 128 * 5_050_368 == 1_939_341_312
-    assert reserve["resident_device_image"] == -(-(pack + 2 * 1024**2) // 1024**2) * 1024**2 == 263_192_576
+    # M12: the M2 pack (260,677,632) + the drafter's own BF16 head quarter (330,956,800, no padding).
+    assert pack == 260_677_632 + 32320 * 5120 * 2
+    assert reserve["resident_device_image"] == -(-(pack + 2 * 1024**2) // 1024**2) * 1024**2 == 594_542_592
     assert reserve["main_hidden_export"] == 128 * 15360 * 2 == 3_932_160
     assert reserve["expert_page_table"] == 384 * 24
     # The bank holds RESIDENT_STATES x 394,240 B of rings + the shared buffers + 2 x the
-    # LM head workspace (32 MiB + 5 x 5120 x 4) + 16 MiB metadata.
+    # largest workspace (M12: the attention's 8 MiB; the head needs none) + 16 MiB metadata.
     state = validate_model_plan(plans[rank]).session_state_bytes
     assert state == 394_240
-    assert reserve["runtime_state_bank"] > RESIDENT_STATES * state + 2 * (32 * 1024**2) + 16 * 1024**2
+    assert validate_model_plan(plans[rank]).maximum_workspace_bytes == 8 * 1024**2
+    assert reserve["runtime_state_bank"] > RESIDENT_STATES * state + 2 * (8 * 1024**2) + 16 * 1024**2
+    assert reserve["runtime_state_bank"] == 44_686_450
     assert reserve["scratch_margin"] == pl.DSPARK_SCRATCH_MARGIN_BYTES == 64 * 1024**2
     assert reserve["total"] == sum(v for k, v in reserve.items() if k != "total")
-    assert reserve["total"] == TP4_DSPARK_RESERVE_BYTES == 2_368_809_576
+    assert reserve["total"] == TP4_DSPARK_RESERVE_BYTES == 2_649_623_144
     # Two banks is the fallback: the reserve shrinks by one slot's state (+ alignment).
     two = pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, rank, resident_states=2)
     assert 0 < reserve["total"] - two["total"] < state + 2 * 4096

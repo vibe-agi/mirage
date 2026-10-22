@@ -2,7 +2,8 @@
 
 The pre-M5 stage is derived with the pre-M5 constants (four banks, 41 demand slots,
 no drafter reserve) and, for the M6 case, the Plan without the main_hidden export;
-the tool must accept exactly the M5 (+ M6) delta and refuse anything else.
+the tool must accept exactly the M5 (+ M6) delta and refuse anything else. An M5 stage
+(the deployed one since 2026-10-22) re-derives to the M12 drafter reserve and nothing else.
 """
 
 from __future__ import annotations
@@ -69,9 +70,9 @@ def test_derive_mode_rebudgets_a_stage_whose_plan_is_unchanged(plans, tmp_path, 
     assert report["resident_states"] == [4, 3] and report["demand_slots"] == [41, 44]
     assert report["dspark_reserve_bytes"] == [0, tp.TP4_DSPARK_RESERVE_BYTES]
     assert report["plan"] == {"changed": False}
-    assert report["terms"]["dspark_drafter_reserve"] == [0, 2_368_809_576]
+    assert report["terms"]["dspark_drafter_reserve"] == [0, 2_649_623_144]
     assert report["terms"]["runtime_state_bank"][0] > report["terms"]["runtime_state_bank"][1] > 0
-    assert 0.9e9 < report["headroom_delta_bytes"] < 1.2e9  # ~3.39 GB freed - 2.37 GB reserved
+    assert 0.6e9 < report["headroom_delta_bytes"] < 0.9e9  # ~3.39 GB freed - 2.65 GB reserved
     assert report["written"] == ["memory-budget.json", "tp4-profile.json"]
     assert report["admission"].startswith("skipped")
     new = json.loads((stage / "tp4-profile.json").read_bytes())
@@ -87,6 +88,40 @@ def test_derive_mode_rebudgets_a_stage_whose_plan_is_unchanged(plans, tmp_path, 
     # A second derive has nothing to re-derive against (the snapshot no longer equals the stage).
     with pytest.raises(MirageError, match="snapshot must hold"):
         rp.derive(stage, snap, target_path=None, mem_total=HOST_MEM_TOTAL)
+
+
+def test_derive_mode_repins_an_m5_stage_to_the_m12_reserve(plans, tmp_path, monkeypatch):  # noqa: F811
+    """M12: the deployed M5 stage (3 banks, 44 demand slots, the M5 reserve, M6 Plan)
+    re-derives with only the drafter reserve moved: no Plan change, -280,813,568 B of
+    headroom, the activation's ceiling and the digests."""
+    stage, snap = tmp_path / "rank2", tmp_path / "pre-m12" / "rank2"
+    make_stage(stage, plans[2], 2, profile_kwargs={"dspark_reserve_bytes": tp.TP4_DSPARK_RESERVE_BYTES_M5})
+    rp.snapshot(stage, snap)
+    (stage / "activation.json").unlink()
+    report = rp.derive(stage, snap, target_path=None, mem_total=HOST_MEM_TOTAL)
+    assert tp.TP4_DSPARK_RESERVE_BYTES_M5 == 2_368_809_576
+    assert report["dspark_reserve_bytes"] == [2_368_809_576, 2_649_623_144]
+    assert report["resident_states"] == [3, 3] and report["demand_slots"] == [44, 44]
+    assert report["plan"] == {"changed": False}
+    assert report["terms"]["dspark_drafter_reserve"] == [2_368_809_576, 2_649_623_144]
+    assert report["terms"]["runtime_state_bank"][0] == report["terms"]["runtime_state_bank"][1]
+    assert report["headroom_delta_bytes"] == -(2_649_623_144 - 2_368_809_576) == -280_813_568
+    assert set(report["changed_paths"]) <= {
+        *(p for p in report["changed_paths"] if p.startswith(("rule_h.", "totals."))),
+        "profile_sha256", "activation_sha256", "memory_budget_sha256", "activation.limits.cuda_uma_ceiling_bytes",
+        "memory_budget.terms[dspark_drafter_reserve].bytes", "derivation_inputs.dspark_reserve_bytes"}
+    assert "activation.limits.cuda_uma_ceiling_bytes" in report["changed_paths"]
+    new = json.loads((stage / "tp4-profile.json").read_bytes())
+    (stage / "activation.json").write_bytes((json.dumps(new["activation"], sort_keys=True, indent=2) + "\n").encode())
+    checked = rp.check(stage, snap, target_path=None, mem_total=HOST_MEM_TOTAL)
+    assert checked["admission"]["expert_slots"] == 15360 and checked["admission"]["headroom_bytes"] > 0
+    # Any other previous reserve is not a cascade this tool knows.
+    other, other_snap = tmp_path / "rank1", tmp_path / "pre-m12" / "rank1"
+    make_stage(other, plans[1], 1, profile_kwargs={"dspark_reserve_bytes": tp.TP4_DSPARK_RESERVE_BYTES_M5 + 4096})
+    rp.snapshot(other, other_snap)
+    (other / "activation.json").unlink()
+    with pytest.raises(MirageError, match="dspark_reserve_bytes must go"):
+        rp.derive(other, other_snap, target_path=None, mem_total=HOST_MEM_TOTAL)
 
 
 def test_check_mode_accepts_the_m6_plan_delta_with_the_m5_rebudget(plans, tmp_path, monkeypatch):  # noqa: F811

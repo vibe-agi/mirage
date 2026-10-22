@@ -35,8 +35,10 @@ inline constexpr std::uint64_t resident_states = 3;
 // The budget's dspark_drafter_reserve term, one value for every rank
 // (deepseek_v41_tp_profile.py TP4_DSPARK_RESERVE_BYTES, derived by
 // deepseek_v41_dspark_plan.deepseek_v41_dspark_reserve_bytes at 3 banks).
+// M12: the drafter's own BF16 head quarter (+331 MB image) and the head's
+// zero workspace (-51 MB bank); M5's value was 2,368,809,576.
 inline constexpr std::string_view dspark_reserve_term = "dspark_drafter_reserve";
-inline constexpr std::uint64_t dspark_reserve_bytes = 2'368'809'576;
+inline constexpr std::uint64_t dspark_reserve_bytes = 2'649'623'144;
 
 // Ring order (cabling A-B-C-D); rank 2 has no cable to rank 0.
 inline constexpr std::array<std::string_view, world> hosts{"spark-2a59", "spark-33bb", "spark-bc70",

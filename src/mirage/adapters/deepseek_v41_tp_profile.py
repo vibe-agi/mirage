@@ -49,11 +49,16 @@ RESIDENT_STATES = 3
 # M5: the budget's dspark_drafter_reserve term, one value for every rank, pinned
 # here and in the admissions; deepseek_v41_dspark_plan.deepseek_v41_dspark_reserve_bytes
 # derives it (the drafter Plan at RESIDENT_STATES slots over the 1017 inventory) and
-# tests tie the pin to that derivation. Breakdown (B): resident device image
-# 263,192,576 + Expert arena 384 x 5,050,368 = 1,939,341,312 + page table 9,216 +
-# runtime state bank 95,222,898 + bank alignment 2,550 + main_hidden export
-# 3,932,160 + scratch margin 67,108,864.
-TP4_DSPARK_RESERVE_BYTES = 2_368_809_576
+# tests tie the pin to that derivation. M12 breakdown (B): resident device image
+# 594,542,592 (the M2 pack 260,677,632 + the drafter's own BF16 head quarter
+# 330,956,800, + 2 MiB slack, MiB-rounded) + Expert arena 384 x 5,050,368 =
+# 1,939,341,312 + page table 9,216 + runtime state bank 44,686,450 (2 x the largest
+# workspace: attention 8 MiB; the M12 head needs none) + bank alignment 2,550 +
+# main_hidden export 3,932,160 + scratch margin 67,108,864.
+TP4_DSPARK_RESERVE_BYTES = 2_649_623_144
+# The previous pin (M5: the drafter head borrowed the target's FP32 quarter): the only
+# value a re-derivation may move from (rederive_profile.py).
+TP4_DSPARK_RESERVE_BYTES_M5 = 2_368_809_576
 # Pinned MemTotal for every rank: below any value the four hosts have reported
 # (127,598,768-127,598,772 kB; a host's MemTotal moves by a few KB between boots,
 # and admission requires host MemTotal >= the profile's). Costs ~96 MB of Rule H
