@@ -29,8 +29,10 @@ BUILD_PLAN_OLD=${BUILD_PLAN_OLD:-$PKG/tp4-build-plan.json}
 BUILD_PLAN=${BUILD_PLAN:-$WORKROOT/tp4-build-plan-m5.json}
 DEPLOY_PACKS=${DEPLOY_PACKS:-/home/null/tp4-deploy/experts}   # every host: rank$r.pack (deployed mounts.json)
 DEPLOY_ENGRAM=${DEPLOY_ENGRAM:-/home/null/tp4-deploy/engram}  # spark-2a59: model-0004{7,8}-of-00048.safetensors
-MEM_TOTAL=${MEM_TOTAL:-130560000000}                 # the deployed profiles' TP4_MEM_TOTAL_BYTES pin
-DEPLOYED=${DEPLOYED:-$WORKROOT/deployed}             # optional: deployed/rank$r/{binding.json,tp4-profile.json}
+# Required per rank: the deployed stage's binding.json and tp4-profile.json (fetched from the host; rank 2's are
+# local under /home/null/tp4-deploy/rank2). The profile's derivation_inputs (mem_total_bytes, resident_pack_bytes,
+# resident_device_copy) are the re-derivation's inputs; the binding's digests prove tp4-pkg is the deployed package.
+DEPLOYED=${DEPLOYED:-$WORKROOT/deployed}
 TARGET_OUT=${TARGET_OUT:-/home/null/tp4-release/target-m5.json}
 BP=runtime/experiments/deepseek_v41/full_target_build/build_package.py
 PB=runtime/experiments/deepseek_v41/full_target_build/plan_build.py
@@ -77,6 +79,10 @@ verify_origin() {
   [ "$(jget "$old/control.json" build_plan_sha256)" = "$OLD_BUILD_PLAN_SHA" ] || die "rank $r: $old/control.json is not a build of $BUILD_PLAN_OLD"
   [ "$(jget "$old/control.json" tp_rank)" = "$r" ] || die "rank $r: $old/control.json names another rank"
   local binding=$DEPLOYED/rank$r/binding.json
+  [ -f "$DEPLOYED/rank$r/tp4-profile.json" ] || die "rank $r: fetch the deployed tp4-profile.json to $DEPLOYED/rank$r/ (its derivation_inputs drive the re-derivation)"
+  [ "$(jget "$DEPLOYED/rank$r/tp4-profile.json" tp_rank)" = "$r" ] || die "rank $r: $DEPLOYED/rank$r/tp4-profile.json is another rank's"
+  # Only placeholders and documents besides the resident pack: a real Expert pack or shard would be copied (73 GB).
+  find "$old" -type f -size +64M ! -path "$old/model/resident/resident.pack" | grep -q . && die "rank $r: $old holds a payload beyond the resident pack (not a shipped stage)"
   if [ -f "$binding" ]; then
     python3 - "$old" "$binding" <<'PY' || die "rank $r: $old differs from the deployed package (see above)"
 import hashlib, json, sys
@@ -113,9 +119,18 @@ rank() {
     done
   fi
   [ -f "$snap/control.json" ] && [ -f "$snap/model/plan.json" ] || die "rank $r: snapshot lacks control.json/model/plan.json"
-  [ -f "$snap/tp4-profile.json" ] || [ -f "$DEPLOYED/rank$r/tp4-profile.json" ] || \
-    die "rank $r: no tp4-profile.json in the first build; fetch the deployed one to $DEPLOYED/rank$r/ for the check"
   local old_plan_sha; old_plan_sha=$(sha "$snap/model/plan.json")
+  # The deployed profile's derivation inputs (exp7 re-derived from them verbatim; the hosts' MemTotal may differ
+  # from the pin and from each other), checked against this package.
+  local deployed=$DEPLOYED/rank$r/tp4-profile.json mem_total pack_bytes device_copy
+  mem_total=$(jget "$deployed" derivation_inputs.mem_total_bytes)
+  pack_bytes=$(jget "$deployed" derivation_inputs.resident_pack_bytes)
+  device_copy=$(jget "$deployed" derivation_inputs.resident_device_copy)
+  [ "$(jget "$deployed" derivation_inputs.plan_sha256)" = "$old_plan_sha" ] || die "rank $r: the deployed profile was derived from another Plan than $old's"
+  [ "$(jget "$work/model/resident/index.json" pack_bytes)" = "$pack_bytes" ] || die "rank $r: resident pack_bytes differ from the deployed profile's"
+  local -a device=()
+  [ "$device_copy" = True ] || device=(--no-device-copy)
+  say "rank $r: deployed derivation inputs: mem_total_bytes $mem_total, resident_pack_bytes $pack_bytes, device copy $device_copy"
   if [ ! -f "$work/tp4-profile.json" ] || [ "$(sha "$work/model/plan.json")" = "$old_plan_sha" ]; then
     # Not re-prepared yet (or a retry before prepare): remove what put() refuses to replace.
     for f in "${PROTECTED[@]}"; do rm -f "$work/$f"; done
@@ -132,14 +147,11 @@ rank() {
   say "rank $r: tp4-assemble (mounts.json: $DEPLOY_PACKS/rank$r.pack${engram:+, Engram $DEPLOY_ENGRAM})"
   py $BP --phase tp4-assemble --build-plan "$BUILD_PLAN" --rank "$r" --output "$work" --source "$SOURCE" \
      --expert-index "$work/model/experts/rank$r/index.json" --expert-pack "$DEPLOY_PACKS/rank$r.pack" \
-     --mem-total "$MEM_TOTAL" "${engram[@]}" >&2
-  # Check against the deployed profile when fetched (the authority), else the first build's.
-  ref=$snap
-  if [ -f "$DEPLOYED/rank$r/tp4-profile.json" ]; then
-    ref=$WORKROOT/reference/rank$r; mkdir -p "$ref"; cp -p "$DEPLOYED/rank$r/tp4-profile.json" "$ref/"
-  fi
-  say "rank $r: rederive_profile.py check against $ref"
-  py $RD check "$work" "$ref" --mem-total "$MEM_TOTAL" >&2
+     --mem-total "$mem_total" "${device[@]}" "${engram[@]}" >&2
+  # Check against the deployed profile (the authority; admission is skipped here: no binding on bc70).
+  ref=$WORKROOT/reference/rank$r; mkdir -p "$ref"; cp -p "$deployed" "$ref/tp4-profile.json"
+  say "rank $r: rederive_profile.py check against the deployed profile"
+  py $RD check "$work" "$ref" --mem-total "$mem_total" >&2
   # The bundle for the host: the small documents + the new Build plan + their digests.
   local bundle=$WORKROOT/ship/rank$r-docs.tgz
   local -a ship=("${SHIP[@]}")

@@ -37,7 +37,7 @@ py() { docker run --rm --user "$(id -u):$(id -g)" --network none -e PYTHONPATH=/
          -v "$SRC:/src:ro" -v /home/null:/home/null -w /src "$@"; }
 
 # 0. Sanity: this host is the rank's, the M5 tree and image are here, the service is stopped.
-[ "$(hostname)" = "${HOSTS[$r]}" ] || die "rank $r belongs to ${HOSTS[$r]}, this is $(hostname)"
+[ "$(hostname -s)" = "${HOSTS[$r]}" ] || [ "${HOST_OK:-0}" = 1 ] || die "rank $r belongs to ${HOSTS[$r]}, this is $(hostname -s) (HOST_OK=1 if the machine name differs from the rank map)"
 [ -f "$SRC/$BP" ] && grep -q "tp4-reseal-resident" "$SRC/$BP" || die "$SRC is not the M5 tree"
 grep -q "TP4_DSPARK_RESERVE_BYTES = 2_368_809_576" "$SRC/src/mirage/adapters/deepseek_v41_tp_profile.py" || die "M5 reserve pin missing in $SRC"
 docker image inspect "$IMAGE" >/dev/null 2>&1 || die "build image $IMAGE missing"
@@ -90,17 +90,22 @@ rm -rf "$tmp"
 
 # 4. mounts.json names this host's payloads (assembled on bc70 with --expert-pack/--engram-host-dir = the
 #    deployed paths); every source must exist with the recorded size, as tp4.sh preflight checks.
-MOUNTS=()
-while IFS= read -r line; do MOUNTS+=("--mount" "$line"); done < <(python3 - "$STAGE" <<'PY'
+mount_lines=$(python3 - "$STAGE" <<'PY'
 import json, os, sys
 stage = sys.argv[1]
-for m in json.load(open(os.path.join(stage, "mounts.json")))["mounts"]:
+mounts = json.load(open(os.path.join(stage, "mounts.json")))["mounts"]
+if not mounts:
+    sys.exit("mounts.json names no mounts")
+for m in mounts:
     if not os.path.isfile(m["source"]) or os.path.getsize(m["source"]) != m["bytes"]:
         sys.exit("mount source differs: %s" % m["source"])
     print("type=bind,src=%s,dst=%s/%s,readonly" % (m["source"], stage, m["target"]))
 PY
-)
-[ ${#MOUNTS[@]} -ge 2 ] || die "mounts.json names no mounts"
+) || die "mounts.json: $mount_lines"
+MOUNTS=()
+while IFS= read -r line; do MOUNTS+=("--mount" "$line"); done <<<"$mount_lines"
+expected_mounts=$([ "$r" = 0 ] && echo 3 || echo 1)
+[ ${#MOUNTS[@]} -eq $((2 * expected_mounts)) ] || die "mounts.json names ${#MOUNTS[@]} mount words, expected $expected_mounts mounts"
 # The deployed mounts.json must name the same sources (the prior binding's inode identities are theirs).
 python3 - "$OLD/mounts.json" "$STAGE/mounts.json" <<'PY' || die "mount sources differ from the deployed stage's"
 import json, sys

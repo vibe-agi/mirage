@@ -186,7 +186,7 @@ ENGRAM=()
 MEM_TOTAL=$(python3 -c "import json;print(json.load(open('$SNAP/tp4-profile.json'))['derivation_inputs']['mem_total_bytes'])")
 py $BP --phase tp4-assemble --build-plan "$BUILD_PLAN" --rank $r --output "$STAGE" --source "$SOURCE" \
    --expert-index "$STAGE/model/experts/rank$r/index.json" --expert-pack "$PACK" \
-   --mem-total "$MEM_TOTAL" "${ENGRAM[@]}"          # the deployed pin (130560000000); --dspark-reserve defaults to the M5 pin
+   --mem-total "$MEM_TOTAL" "${ENGRAM[@]}"          # the deployed profile's value (exp7 kept derivation_inputs verbatim); --dspark-reserve defaults to the M5 pin
 py $RD check "$STAGE" "$SNAP"                       # profile delta; admission "skipped" until step 8
 ```
 
@@ -353,12 +353,17 @@ files can go over the devcontainer link.
 
 ### 5b.4 The commands
 
-**A. Devcontainer (tiny files).** Fetch `/home/null/tp4-deploy/rank$r/binding.json` from each host; push them to bc70
-as `/home/null/tp4-pkg/m5/deployed/rank$r/binding.json` (optionally also each deployed `tp4-profile.json`, ~2 MB,
-as `…/deployed/rank$r/tp4-profile.json`: then bc70's `check` compares against the deployed documents instead of
-the first build's pre-exp7 ones; the host-side `check` compares against the deployed snapshot in any case). Push
-`m5-src.tgz` to every host and unpack it at `/home/null/tp4-agents/m5/src`. bc70's own tree
-`/home/null/tp4-agents/main/src` must be at the merged M5 commit (`redeploy.sh build` syncs it).
+**A. Devcontainer (tiny files).** For ranks 0, 1, 3 fetch `/home/null/tp4-deploy/rank$r/{binding.json,tp4-profile.json}`
+from the host (down is fast) and push them to bc70 as `/home/null/tp4-pkg/m5/deployed/rank$r/` (binding.json a few
+KB; tp4-profile.json ~2 MB, a few minutes each at 10 KB/s — or over the ring); rank 2's are local on bc70:
+`cp -p /home/null/tp4-deploy/rank2/{binding.json,tp4-profile.json} /home/null/tp4-pkg/m5/deployed/rank2/`. Both are
+**required**: the profile's `derivation_inputs` (`mem_total_bytes`, `resident_pack_bytes`, `resident_device_copy`)
+are what bc70 re-derives from — exp7 re-derived from them verbatim and the hosts' MemTotal may not be the pin,
+or equal across hosts — and `check` compares against the deployed profile; the binding's digests prove
+`tp4-pkg/rank$r` is the deployed package (5b.1). Push `m5-src.tgz` to every host and unpack it at
+`/home/null/tp4-agents/m5/src` (verified locally: `rederive_profile.py check` and `build_package.py --phase
+tp4-bind` import and run from exactly that archive). bc70's own tree `/home/null/tp4-agents/main/src` must be at
+the merged M5 commit (`redeploy.sh build` syncs it).
 
 **B. bc70 (service may still run; nothing here touches it):**
 
@@ -370,11 +375,14 @@ Per rank: `verify_origin` (5b.1), `cp -a /home/null/tp4-pkg/rank$r /home/null/tp
 bc70), snapshot of the first build's documents under `/home/null/tp4-pkg/m5/snapshots/pre-m5/rank$r`, removal of
 the `put()`-protected documents, `plan_build.py --tp-world 4` (once, `/home/null/tp4-pkg/m5/tp4-build-plan-m5.json`),
 `tp4-prepare`, `tp4-reseal-resident` (`--previous-build-plan-sha256 78c86726… --previous-plan-sha256 <old plan>`),
-`tp4-assemble --expert-pack /home/null/tp4-deploy/experts/rank$r.pack --mem-total 130560000000` (+ rank 0
-`--shard-receipt /home/null/tp4-pkg/shards.json --engram-host-dir /home/null/tp4-deploy/engram`),
-`rederive_profile.py check` (admission skipped: no binding yet), the bundle. Expected `check` output as §5 step 9
-with `demand_slots [1, 44]` when the reference is the first build's documents. Environment overrides:
-`SRC IMAGE PKG WORKROOT SOURCE MANIFEST RECEIPT LITERALS BUILD_PLAN_OLD DEPLOY_PACKS DEPLOY_ENGRAM MEM_TOTAL DEPLOYED`.
+`tp4-assemble --expert-pack /home/null/tp4-deploy/experts/rank$r.pack --mem-total <deployed derivation_inputs.mem_total_bytes>`
+(+ `--no-device-copy` if the deployed profile says so; + rank 0 `--shard-receipt /home/null/tp4-pkg/shards.json
+--engram-host-dir /home/null/tp4-deploy/engram`), `rederive_profile.py check` against the deployed profile
+(admission skipped: no binding on bc70; the host's `check` is the decisive one), the bundle. Expected `check`
+output as §5 step 9. The script refuses a `tp4-pkg/rank$r` holding any file above 64 MiB other than the
+resident pack (a real pack would be copied), and a deployed profile derived from another Plan than
+`tp4-pkg/rank$r`'s. Environment overrides:
+`SRC IMAGE PKG WORKROOT SOURCE MANIFEST RECEIPT LITERALS BUILD_PLAN_OLD DEPLOY_PACKS DEPLOY_ENGRAM DEPLOYED`.
 
 **C. Each host (service stopped, §5 step 1 first; rank order 3, 2, 1, 0 or in parallel):**
 
