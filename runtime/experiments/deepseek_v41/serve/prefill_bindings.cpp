@@ -1693,6 +1693,7 @@ SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verif
     // The decode steps before this span are on the ModelRuntime's stream.
     cu(cuCtxSynchronize(), "decode work before the span failed");
     const auto result = impl_->driver.run_span(SpanRequest{impl_->port.position(), tokens.size(), verify}, tokens);
+    if (impl_->trace) impl_->trace->print(std::cerr, impl_->rank, tokens.size(), result.milliseconds);
     impl_->external_busy = false;
     return result;
   } catch (...) {
