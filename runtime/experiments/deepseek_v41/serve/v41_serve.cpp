@@ -1821,8 +1821,8 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // MIRAGE_V41_DSPARK=1: the DSpark drafter (plan docs/plans/deepseek-v41-dspark-
   // integration.md §1) as a second ModelRuntime per rank, before Rule H is read
   // so the floor covers it. Off (unset or 0): nothing below runs. World 4 only;
-  // the drafter Plan borrows this rank's embedding and head quarters from the
-  // target runtime (export_operand) and keeps one drafter state per resident
+  // the drafter Plan borrows this rank's embedding quarter from the target
+  // runtime (export_operand; M12: the head quarter is the drafter's own BF16 view) and keeps one drafter state per resident
   // bank state. Its Expert pool (384 colsplit4 blocks at layers 40..42, top-3)
   // gets its own OwnerStore (M9a): the pool is prewarmed whole, then its three
   // multi-row Windows are prepared (the drafter's routed nodes have no host

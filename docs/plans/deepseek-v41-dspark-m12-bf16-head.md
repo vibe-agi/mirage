@@ -67,6 +67,11 @@ Tree `/home/null/tp4-agents/m12/src` (= this branch), build `/home/null/tp4-agen
   (reading the live `rank2-m5` stage): drafter adopt+bind, target derive + `tp4-bind --prior-binding` + `check`
   (admission expert_slots 15360, headroom 6,211,408,753) and the digests equal bc70's. Rehearsal output removed.
 
+What ships is each rank's whole drafter package (~2.5 GB), not only the 331 MB view: the new pack must be
+bound in a NEW tree, and hard-linking the unchanged Expert pack out of the live, bound `/home/null/tp4-dspark`
+tree would change those inodes' ctime and break the live binding (the rollback); over the ring the extra 2.2 GB
+per host costs seconds. The Expert index is byte-equal to the live one and the bind re-hashes every file.
+
 Re-run any of these (idempotent; `dspark` refuses a bound tree) with
 `cd /home/null/tp4-agents/m12/src && bash runtime/experiments/deepseek_v41/tp4/m12_bc70.sh <cmd>`. If the
 branch changes before the window, refresh the tree and re-run `src` (and `dspark`/`stages` if Python changed).
@@ -76,10 +81,12 @@ branch changes before the window, refresh the tree and re-run `src` (and `dspark
 Shell: `ROOT=<checkout of this branch (or tp4/integration with it merged)>`, `AR=$ROOT/runtime/experiments/deepseek_v41/tp4/autoresearch`,
 `TP4=$ROOT/runtime/experiments/deepseek_v41/tp4`, `CONF=<tp4.conf>`.
 
-1. **Snapshot + stop.** `bash $AR/redeploy.sh snapshot pre-m12` (per host: activation/profile of the deployed
-   stage dirs, serve, target), record `tp4.sh $CONF status`, then `bash $TP4/tp4.sh $CONF stop`.
+1. **Stop.** Record `tp4.sh $CONF status` (rank 0 MemAvailable), then `bash $TP4/tp4.sh $CONF stop`. (No
+   `redeploy.sh snapshot`: it copies the pre-M5 `rank$r` dirs; `m12_host.sh` snapshots the live `rank$r-m5`
+   documents + the release's serve/target into `/home/null/mirage-tp4/snapshots/pre-m12/rank$r` before it writes.)
 2. **Build the serve** (service stopped; the M12 plugin + native pin): `BUILD_TARGETS="mirage_deepseek_v41_dspark_glue_test mirage_deepseek_v41_dspark_drafter_test mirage_deepseek_v41_dspark_replay_test mirage_deepseek_v41_tp_group_target_test" bash $AR/redeploy.sh build`
-   then `bash $AR/redeploy.sh gates` (tp_group_target now carries the M12 pin) and
+   then `bash $AR/redeploy.sh gates` (tp_group_target now carries the M12 pin; `twins_tp4` FAIL is the known
+   pre-existing LM-head twin case, not M12) and
    `ssh null@spark-bc70 /home/null/tp4-agents/main/gpu_gate.sh dspark_glue backends/deepseek_v41_ffn/mirage_deepseek_v41_dspark_glue_test`
    (expect `BF16 head rows == five one-row decode-head calls`, `V4.1 dspark glue gate passed`).
 3. **Ship** (operator machine; ring HTTP, sha-checked, unpacks the M12 tree on the three other hosts):
@@ -108,7 +115,9 @@ Shell: `ROOT=<checkout of this branch (or tp4/integration with it merged)>`, `AR
    lines above and `MOUNTS_DS` to `/home/null/tp4-dspark-m12` before using it.) Keep the M11 replay outputs for
    comparison: per host `cd /home/null/mirage-tp4/trace && mkdir -p prev-m11 && cp -p *-trace.native-rank*.* prev-m11/`
    (the replay overwrites them atomically).
-6. **Release** with the M12 target views: `TARGET_STAGES=/home/null/tp4-agents/m12/target-stages bash $AR/redeploy.sh release`
+6. **Release** with the M12 target views — **`TARGET_STAGES` is required** (without it the target is built from
+   the M5 views and the M12 serve's admission refuses every rank):
+   `TARGET_STAGES=/home/null/tp4-agents/m12/target-stages bash $AR/redeploy.sh release`
    (step 2 builds the target from those views + the new serve; every host's `activation.json` equals its view's,
    checked in step 4). Optional cross-check: `ssh null@spark-bc70 'cd /home/null/tp4-agents/m12/src && bash runtime/experiments/deepseek_v41/tp4/m12_bc70.sh target /home/null/mirage-tp4/tp4-20261022-v1/serve'`
    writes `/home/null/tp4-release/target-m12.json`; it must be byte-equal to the released `target.json` (same views, same serve).

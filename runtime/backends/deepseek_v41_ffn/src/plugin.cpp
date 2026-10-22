@@ -240,8 +240,9 @@ constexpr std::size_t c16_blas_workspace = 32U * 1024U * 1024U;
 // input row. Must equal the Plan's TP4_LM_HEAD_WORKSPACE_BYTES.
 constexpr std::size_t tp4_lm_head_blas_workspace = 32U * 1024U * 1024U;
 // The cuBLAS workspace plus the rows' FP32 inputs: capacity 1 (the target's
-// decode) and 5 (the DSpark drafter's block, M3c). Must equal the Plans'
-// lm_head workspace bytes (the drafter's is pinned into the M5 reserve). The
+// decode) and 5 (the DSpark drafter's block, M3c-M11; since M12 the drafter runs
+// deepseek_v41.dspark_lm_head.tp4_local_bf16.v1, no workspace, and this capacity-5
+// path is kept for the pre-M12 package). Must equal the Plans' lm_head workspace bytes. The
 // batched call's [world, rows, part] FP32 gather staging reuses the cuBLAS
 // region after the GEMM has run (stream order), so it adds no bytes.
 constexpr std::size_t tp4_lm_head_workspace_for(const std::int64_t rows) noexcept {
