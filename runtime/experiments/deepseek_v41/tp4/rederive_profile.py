@@ -129,9 +129,20 @@ def plan_delta(old: dict, new: dict) -> dict:
         return {"changed": False}
     require(set(old) == set(new), "Plan field set differs")
     for key in old:
-        if key in ("identity", "nodes", "buffers", "outputs"):
+        if key in ("identity", "nodes", "buffers", "outputs", "schema_version"):
             continue
         require(old[key] == new[key], f"Plan field differs outside the M6 export: {key}")
+    # Schema 1 admits exactly the three head outputs as a closed object; the fourth
+    # output needs the schema-2 named list (deepseek_v41_plan.py), same buffers, same order.
+    require((old["schema_version"], new["schema_version"]) in ((1, 2), (2, 2)), "Plan schema_version differs beyond 1 -> 2")
+    if old["schema_version"] == 1:
+        old_outputs = [{"name": "final_hidden", "buffer_id": old["outputs"]["final_hidden_buffer"]},
+                       {"name": "logits", "buffer_id": old["outputs"]["logits_buffer"]},
+                       {"name": "greedy_token", "buffer_id": old["outputs"]["greedy_token_buffer"]}]
+        require(set(old["outputs"]) == {"final_hidden_buffer", "logits_buffer", "greedy_token_buffer"},
+                "schema-1 Plan outputs differ")
+    else:
+        old_outputs = old["outputs"]
     require({k: v for k, v in old["identity"].items() if k != "graph_sha256"} ==
             {k: v for k, v in new["identity"].items() if k != "graph_sha256"},
             "Plan identity differs beyond graph_sha256")
@@ -156,7 +167,7 @@ def plan_delta(old: dict, new: dict) -> dict:
             require(same_record and (source or output), f"Plan buffer differs beyond the export's liveness: {buffer_id}")
             if source:
                 extended.append(buffer_id)
-    require(new["outputs"] == old["outputs"] + [{"name": MAIN_HIDDEN_NODE, "buffer_id": MAIN_HIDDEN_BUFFER}],
+    require(new["outputs"] == old_outputs + [{"name": MAIN_HIDDEN_NODE, "buffer_id": MAIN_HIDDEN_BUFFER}],
             "Plan outputs differ beyond main_hidden")
     return {"changed": True, "appended_node": {"node_id": MAIN_HIDDEN_NODE, "ordinal": len(new["nodes"]) - 1,
                                                "kernel_id": MAIN_HIDDEN_KERNEL},

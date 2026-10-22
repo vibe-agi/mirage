@@ -30,7 +30,11 @@ def pre_m6(plan: dict) -> dict:
     export = old["nodes"].pop()
     assert export["node_id"] == "main_hidden"
     old["buffers"] = [b for b in old["buffers"] if b["buffer_id"] != "output.main_hidden"]
-    old["outputs"] = old["outputs"][:-1]
+    # The deployed Plans are schema 1: the three head outputs as a closed object.
+    old["schema_version"] = 1
+    old["outputs"] = {"final_hidden_buffer": old["outputs"][0]["buffer_id"],
+                      "logits_buffer": old["outputs"][1]["buffer_id"],
+                      "greedy_token_buffer": old["outputs"][2]["buffer_id"]}
     for buffer in old["buffers"]:
         if buffer["buffer_id"] in export["inputs"]:
             uses = [i for i, node in enumerate(old["nodes"])
