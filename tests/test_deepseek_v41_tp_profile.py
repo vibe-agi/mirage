@@ -10,7 +10,11 @@ from test_deepseek_v41_tp4_plan import native, plans  # noqa: F401  (fixtures)
 
 from mirage.adapters import deepseek_v41_nvfp4_colsplit as colsplit
 from mirage.adapters.deepseek_v41_tp_profile import (
+    DEMAND_SLOTS,
+    RESIDENT_STATES,
+    TP4_DSPARK_RESERVE_BYTES,
     TP4_HOSTS,
+    VERIFY_SPAN_SETS,
     derive_tp4_group_profiles,
     derive_tp4_rank_profile,
     validate_tp4_rank_profile,
@@ -40,7 +44,8 @@ def test_group_profiles_hold_every_expert_block_on_every_rank(plans):  # noqa: F
                                             colsplit.TP4_EXPERTS.quantization_id, 15360, 384, 15360)
         assert profile["activation"]["io"]["queue_depth"] == 15360 + 384
         assert profile["activation"]["limits"]["positions"] == 1_048_576
-        assert profile["side_slots"] == 0 and profile["resident_states"] == 4
+        assert profile["side_slots"] == 0 and profile["resident_states"] == 3
+        assert pool["demand_slots"] == 44 == 1 + 40 + 3  # decode's own + Windows + 3 span sets
         assert {t["name"]: t["bytes"] for t in profile["memory_budget"]["terms"]}["runtime_state_bank"] > 0
         totals = profile["totals"]
         assert totals["expert_arena_bytes"] == (15360 + 384) * colsplit.TP4_EXPERTS.slot_bytes
@@ -64,3 +69,26 @@ def test_profile_fails_closed_when_experts_do_not_all_fit(plans):  # noqa: F811
         validate_tp4_rank_profile(forged)
     with pytest.raises(MirageError):
         derive_tp4_group_profiles(_inputs(plans)[:3])
+
+
+def test_m5_pins_three_banks_three_span_sets_and_the_drafter_reserve(plans):  # noqa: F811
+    """M5 (docs/plans/deepseek-v41-dspark-m5-rebind.md): 3 resident banks, 44 demand
+    slots (serve/prefill_bindings.cpp span_sets: free = 44 - 40 Windows = 4, sets =
+    free - 1 = 3) and the drafter reserve as the default of every TP4 profile."""
+    assert (RESIDENT_STATES, VERIFY_SPAN_SETS, DEMAND_SLOTS) == (3, 3, 44)
+    free = DEMAND_SLOTS - 40
+    assert (free - 1 if free > 2 else 1) == 3
+    for rank, plan in enumerate(plans):
+        profile = derive_tp4_rank_profile(**{k: v for k, v in _inputs(plans)[rank].items()})
+        terms = {t["name"]: t["bytes"] for t in profile["memory_budget"]["terms"]}
+        assert terms["dspark_drafter_reserve"] == TP4_DSPARK_RESERVE_BYTES == 2_368_809_576
+        assert profile["derivation_inputs"]["dspark_reserve_bytes"] == TP4_DSPARK_RESERVE_BYTES
+        assert profile["totals"]["dspark_reserve_bytes"] == TP4_DSPARK_RESERVE_BYTES
+        assert profile["resident_states"] == 3
+        # 3 banks: the bank term is 3/4 of the four-bank term up to alignment slack;
+        # checkpoints 8 + 4 x 2 instead of 8 + 4 x 3.
+        checkpoint = {t["name"]: t["bytes"] for t in profile["memory_budget"]["terms"]}["checkpoints"]
+        assert checkpoint % 16 == 0 and terms["runtime_state_bank"] > 10 * 10**9
+        assert validate_tp4_rank_profile(profile) == profile
+    group = derive_tp4_group_profiles(_inputs(plans))
+    assert all(p["totals"]["headroom_bytes"] > 0 for p in group["ranks"])

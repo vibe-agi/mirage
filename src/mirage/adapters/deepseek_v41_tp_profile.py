@@ -6,8 +6,8 @@ all 40 layers on its world-4 shard, so this is separate from
 
 Per rank, exactly what the native TP group admission reads
 (runtime/experiments/deepseek_v41/serve/tp_group_target.cpp): the Rule H
-budget of the TP4 rank Plan (four resident 1,048,576-position banks, no side
-slots, DSpark reserve, colsplit4 slots), the H1 derivation on that host's
+budget of the TP4 rank Plan (three resident 1,048,576-position banks, no side
+slots, the DSpark drafter reserve, colsplit4 slots), the H1 derivation on that host's
 MemTotal, and the activation with every one of the 15,360 colsplit4 blocks
 resident and prewarmed, plus the one-layer stream ring (384 slots): the native
 store write-combines the Arena only for a streaming pool (package_runtime.cpp
@@ -34,11 +34,26 @@ TP4_HOSTS = ("spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4")  # ring ord
 POSITIONS = 1_048_576
 EXPERT_BLOCKS = 40 * colsplit.EXPERTS
 STREAM_SLOTS = TP4_LAYER_BLOCKS  # one-layer ring: keeps the write-combined Arena
-# Demand slots: the decode's own plus one per layer held by the serve's prepared
-# device-routed Expert Windows (serve/tp4_expert_format.hpp demand_slots).
-DEMAND_SLOTS = 1 + 40
+# Demand slots (serve/tp4_expert_format.hpp demand_slots): the decode's own, one
+# per layer held by the serve's prepared device-routed Expert Windows, and the
+# verify-span Lease sets. serve/prefill_bindings.cpp span_sets(): free = demand -
+# windows, sets = free - 1 (the decode's own slot), so 3 pipelined span sets need
+# 44 (M5; 41 gave one set).
+VERIFY_SPAN_SETS = 3
+DEMAND_SLOTS = 1 + 40 + VERIFY_SPAN_SETS
 MINIMUM_SLOTS = TP4_LAYER_BLOCKS  # Rule H floor: one layer
-RESIDENT_STATES = 4  # four resident 1M banks (the cursor frontend's histories)
+# Resident 1M banks (the cursor frontend's histories): 4 until M5; 3 frees ~3.4 GB
+# per rank for the DSpark drafter (docs/plans/deepseek-v41-dspark-integration.md
+# decision 2: main session + one subagent + one spare).
+RESIDENT_STATES = 3
+# M5: the budget's dspark_drafter_reserve term, one value for every rank, pinned
+# here and in the admissions; deepseek_v41_dspark_plan.deepseek_v41_dspark_reserve_bytes
+# derives it (the drafter Plan at RESIDENT_STATES slots over the 1017 inventory) and
+# tests tie the pin to that derivation. Breakdown (B): resident device image
+# 263,192,576 + Expert arena 384 x 5,050,368 = 1,939,341,312 + page table 9,216 +
+# runtime state bank 95,222,898 + bank alignment 2,550 + main_hidden export
+# 3,932,160 + scratch margin 67,108,864.
+TP4_DSPARK_RESERVE_BYTES = 2_368_809_576
 # Pinned MemTotal for every rank: below any value the four hosts have reported
 # (127,598,768-127,598,772 kB; a host's MemTotal moves by a few KB between boots,
 # and admission requires host MemTotal >= the profile's). Costs ~96 MB of Rule H
@@ -61,11 +76,13 @@ def _digest(value) -> str:
 
 def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str, plan_sha256: str,
                             resident_pack_bytes: int, mem_total_bytes: int | None = None,
-                            dspark_reserve_bytes: int = 0, resident_device_copy: bool = True) -> dict:
+                            dspark_reserve_bytes: int = TP4_DSPARK_RESERVE_BYTES,
+                            resident_device_copy: bool = True) -> dict:
     """One rank's ledger and activation; deterministic in its inputs.
 
     ``mem_total_bytes`` defaults to TP4_MEM_TOTAL_BYTES, a pin below every host's
-    MemTotal; the serve requires its host to have at least it.
+    MemTotal; the serve requires its host to have at least it. ``dspark_reserve_bytes``
+    defaults to the M5 pin; the admissions accept only that value.
     """
     if mem_total_bytes is None:
         mem_total_bytes = TP4_MEM_TOTAL_BYTES

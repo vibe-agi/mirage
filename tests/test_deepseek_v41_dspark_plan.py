@@ -367,3 +367,33 @@ def test_reduced_geometry_compiles():
     assert [n["node_id"] for n in plan["nodes"]] == pl.draft_step_node_sequence(geo)
     stub = dp.plan_stub(inv, 3, identity=IDENTITY, tokenizer_sha256=TOKENIZER)
     assert plan["resident_operands"][:len(stub["resident_operands"])] == stub["resident_operands"]
+
+
+# ---- M5: the TP4 budget's dspark_drafter_reserve term ------------------------------------
+
+@pytest.mark.parametrize("rank", range(4))
+def test_drafter_reserve_derivation_equals_the_tp4_pin(inventory, plans, rank):
+    from mirage.adapters.deepseek_v41_tp_profile import RESIDENT_STATES, TP4_DSPARK_RESERVE_BYTES
+    reserve = pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, rank, resident_states=RESIDENT_STATES)
+    pool = dp.expert_pool(inventory, rank)
+    views = dp.resident_views(inventory, rank)
+    pack = sum(-(-v.bytes // 4096) * 4096 for v in views)
+    assert reserve["expert_arena"] == pool["pack_bytes"] == 3 * 128 * 5_050_368 == 1_939_341_312
+    assert reserve["resident_device_image"] == -(-(pack + 2 * 1024**2) // 1024**2) * 1024**2 == 263_192_576
+    assert reserve["main_hidden_export"] == 128 * 15360 * 2 == 3_932_160
+    assert reserve["expert_page_table"] == 384 * 24
+    # The bank holds RESIDENT_STATES x 394,240 B of rings + the shared buffers + 2 x the
+    # LM head workspace (32 MiB + 5 x 5120 x 4) + 16 MiB metadata.
+    state = validate_model_plan(plans[rank]).session_state_bytes
+    assert state == 394_240
+    assert reserve["runtime_state_bank"] > RESIDENT_STATES * state + 2 * (32 * 1024**2) + 16 * 1024**2
+    assert reserve["scratch_margin"] == pl.DSPARK_SCRATCH_MARGIN_BYTES == 64 * 1024**2
+    assert reserve["total"] == sum(v for k, v in reserve.items() if k != "total")
+    assert reserve["total"] == TP4_DSPARK_RESERVE_BYTES == 2_368_809_576
+    # Two banks is the fallback: the reserve shrinks by one slot's state (+ alignment).
+    two = pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, rank, resident_states=2)
+    assert 0 < reserve["total"] - two["total"] < state + 2 * 4096
+    with pytest.raises(MirageError):
+        pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, (rank + 1) % 4, resident_states=3)
+    with pytest.raises(MirageError):
+        pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, rank, resident_states=0)
