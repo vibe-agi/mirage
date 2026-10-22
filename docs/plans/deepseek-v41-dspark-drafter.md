@@ -485,3 +485,40 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
     export is fenced by the bridge before the draft step. The real-stack gates (spec on/off token identity
     greedy + seeded, rollback gate, cancel_continue, tokens/verify) are the integrator's GPU window, after
     M9a's OwnerStore makes `activate_drafter` succeed.
+- **M9c (concurrency; branch `dspark/m9c-concurrency`).** *Done in code + CPU gates; live A/B pending.*
+  - **Root cause of the interleaved collapse** (1.13 tokens/verify live, 1.04 in the CPU replay): the replica
+    has one pending verify, and every call that concerns another slot committed it with only the rows served
+    so far (`select()` → `resolve()`, and `ReplicaSlotModel::set_sampling()` → `resolve()`, which the engine
+    calls on every cursor switch). The cursor frontend advances requests round-robin, one token each, and
+    with run-ahead the verify is even started by the run-ahead step, so at the switch exactly one row (t_0)
+    had been served: kept = 1 whatever k was. Drafter, bridge and per-slot window state were correct (their
+    exports are consumed by the commit before the switch; the window per slot is a bank state).
+  - **Fix (carry)**: on a switch the verify's slot keeps every row its request will consume: row j ≥ 1 if
+    j < bound, j < `remaining` and none of t_0 .. t_{j−1} is an EOS, from the engine's new
+    `SlotModel::set_stop_rule(eos_ids, remaining)` (before every run that wants a token, the run-ahead
+    feed included; state-only runs get none). Those rows are committed (the
+    COMMIT frame is unchanged; followers replay it as before) and the unserved ones are served later by
+    `take_pending` without a forward. Rows a request leaves unconsumed (cancel) settle when the engine
+    diverges: restore the best checkpoint ≤ the consumed position and replay the slot's fed tokens
+    (`ReplicaSlotModel` keeps them), the engine's own rollback contract. Joint banks never carry.
+    `MIRAGE_V41_SPEC_CARRY=0` restores the old behaviour (rank 0 only).
+  - **Policy**: under round-robin each request's rate is 1 / (Σ of every request's time per token), so the
+    per-request k rule is also optimal while interleaved (batching rows of several requests in one forward
+    would change that: joint decode, not available with DSpark). `MIRAGE_V41_DSPARK_CONCURRENT_K` (0..5,
+    default 5 = no cap) caps k while another slot did token work within the last 8 events (0: plain steps,
+    draft steps continue so the window stays complete). An append-only window update needs a separate
+    drafter Plan entry (the Plan has one execution: block + head + chain), still open.
+  - **k rule**: an unobserved verify k is estimated from the nearest observed verify k (never from T(0):
+    T(1) was 2 × T(0) after a tie went to k = 0, so k = 1 never ran); T(0) times only the plain steps the
+    rule chose (not the first step after a prefill or a slot without drafts). Followers report their own
+    T(k)/draft walls in the periodic `[v41-speculation]` line (T(0) stays the seed there), plus
+    `carries / carried_rows / settles / concurrent_caps`.
+  - **Engine (exp15b follow-up)**: a request that ends after an unconsumed run-ahead step (cancel after the
+    yield) left the model one position past the committed history; a continuation keeping the whole history
+    then ran one position late (silent wrong output, speculation on or off; reproduced in the CPU test). The
+    slot is now marked and the next request truncates to its kept prefix (its `reused` is the restored
+    length then). Gate: cancel_continue.
+  - **Costs to watch**: a settle replays from the best checkpoint at or below the consumed position (with
+    interval 8192 usually the turn checkpoint: up to the whole generated turn, uncancellable, on the next
+    request's TTFT); it happens only after a cancel with carried rows plus a continuation keeping the whole
+    history. `dspark_kept` counts carried rows a settle later drops (`settles` is the correction).

@@ -62,7 +62,9 @@ class SlotModel {
   // Discard all state; the next run() starts at position zero.
   virtual void reset() = 0;
   // Roll the state back to (at most) `position`, called only with `position`
-  // below the committed history length. Return the length R <= `position` of
+  // below the committed history length, or equal to it after a run-ahead
+  // step the request never consumed left the state one position past it
+  // (SessionEngine::run_ahead). Return the length R <= `position` of
   // the history prefix the state holds afterwards: R == position for an exact
   // in-place truncation; R < position when the target restored an earlier
   // snapshot of its own, and the engine then replays history[R, position)
@@ -104,6 +106,16 @@ class SlotModel {
   // sampling mutation; the engine preserves history and allows a fresh retry.
   // Other failures require recovery, including errors after partial mutation.
   virtual void set_sampling(const SamplingParams& sampling) { static_cast<void>(sampling); }
+  // The running request's stop rule, right before every run() that wants a
+  // token: from this run's result on, the engine emits at most `remaining`
+  // more tokens (>= 1) and stops at the first result in `eos_ids` (never fed
+  // back). A target that computes rows ahead of the history (speculative
+  // verify) may use it to bound what it keeps across another request's work;
+  // the span is valid only during the call. The default ignores it.
+  virtual void set_stop_rule(std::span<const std::int64_t> eos_ids, std::size_t remaining) {
+    static_cast<void>(eos_ids);
+    static_cast<void>(remaining);
+  }
   // Whether fork_from() starts this slot from another slot's state instead of
   // recomputing (advertised as backend_ready "fork" when every slot does; the
   // frontend asks for forks only then).
@@ -287,6 +299,10 @@ class SessionEngine final {
   std::vector<RequestCursorId> writers_;
   std::vector<std::size_t> readers_;
   std::vector<bool> needs_recovery_;
+  // The slot's model ran a run-ahead feed its request never consumed (the
+  // request ended, e.g. cancelled, after the yield): the next request on the
+  // slot truncates to its kept prefix even when that is the whole history.
+  std::vector<bool> ran_ahead_;
   RequestCursorId next_cursor_{1}, sampling_cursor_{};
   std::uint64_t vocab_size_{};
 };

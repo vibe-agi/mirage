@@ -41,6 +41,14 @@ struct DsparkScheduleConfig final {
   double ema_alpha{0.1};
   // false: T(k) stays at the seeds (observations are dropped; deterministic tests).
   bool measure{true};
+  // M9c: while another slot did token work within the last `concurrent_window`
+  // token events (the engine interleaves requests), k <= concurrent_k (0: the
+  // plain step). Round-robin interleaving makes each request's rate
+  // 1 / (sum of every request's time per token), so the per-request optimum
+  // (this rule) is also the interleaved optimum once switches keep accepted
+  // rows (carry): the default does not cap.
+  std::size_t concurrent_k{5};
+  std::size_t concurrent_window{8};
 };
 
 class DsparkSchedule final {
@@ -58,6 +66,8 @@ class DsparkSchedule final {
     for (auto& seed : config_.step_seed_ms)
       if (!std::isfinite(seed) || seed <= 0.0) seed = 30.0;
     if (!std::isfinite(config_.draft_seed_ms) || config_.draft_seed_ms < 0.0) config_.draft_seed_ms = 5.0;
+    if (config_.concurrent_k > max_k) config_.concurrent_k = max_k;
+    if (config_.concurrent_window == 0) config_.concurrent_window = 1;
     draft_ms_ = config_.draft_seed_ms;
   }
 
@@ -71,9 +81,10 @@ class DsparkSchedule final {
   }
 
   // The step time estimate at k + 1 rows (ms), draft step included. Unobserved
-  // k: the nearest observed k's estimate scaled by the seeds' ratio (the slope
-  // correction; a ratio, so a uniformly faster or slower serve keeps the
-  // seeds' shape and the rule still explores), else the seed.
+  // k >= 1: the nearest observed verify k's estimate scaled by the seeds' ratio
+  // (the slope correction; a ratio, so a uniformly faster or slower serve keeps
+  // the seeds' shape and the rule still explores), else the seed; unobserved
+  // k = 0: the seed (the plain step is another Plan).
   [[nodiscard]] double time_ms(std::size_t k) const noexcept {
     if (k > max_k) k = max_k;
     return step_ms(k) + draft_ms_;
@@ -129,15 +140,19 @@ class DsparkSchedule final {
  private:
   [[nodiscard]] double step_ms(std::size_t k) const noexcept {
     if (observed_[k] != 0) return step_ms_[k];
-    // Nearest observed k (the lower one on a tie), scaled by the seed ratio.
-    std::size_t nearest = max_k + 1;
-    for (std::size_t j = 0; j <= max_k; ++j) {
+    // Nearest observed k of the same kind, scaled by the seed ratio: a verify
+    // (k >= 1, the span path) only from verifies (the lower one on a tie), the
+    // plain decode step (k = 0, another Plan) only from itself. M9c: T(1) was
+    // taken from T(0) x 60/30 (the tie with k = 2 went to the lower k), twice
+    // the plain step, so k = 1 never won and never got measured.
+    if (k == 0) return config_.step_seed_ms[0];
+    std::size_t nearest = 0;
+    for (std::size_t j = 1; j <= max_k; ++j) {
       if (observed_[j] == 0) continue;
       const auto distance = j > k ? j - k : k - j;
-      const auto best = nearest > max_k ? max_k + 1 : (nearest > k ? nearest - k : k - nearest);
-      if (distance < best) nearest = j;
+      if (nearest == 0 || distance < (nearest > k ? nearest - k : k - nearest)) nearest = j;
     }
-    if (nearest > max_k) return config_.step_seed_ms[k];
+    if (nearest == 0) return config_.step_seed_ms[k];
     return step_ms_[nearest] * (config_.step_seed_ms[k] / config_.step_seed_ms[nearest]);
   }
 

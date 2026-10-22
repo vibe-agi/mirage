@@ -2238,7 +2238,7 @@ void dspark_schedule_rule() {
   partial.observe_step(2, 50.0);
   check(std::abs(partial.time_ms(2) - 55.0) < 1e-9, "observed T(2)");
   check(std::abs(partial.time_ms(3) - (50.0 * 72.0 / 66.0 + 5.0)) < 1e-9, "unobserved T(3) = T(2) x the seed ratio");
-  check(std::abs(partial.time_ms(0) - (50.0 * 30.0 / 66.0 + 5.0)) < 1e-9, "unobserved T(0) from the nearest observed k");
+  check(std::abs(partial.time_ms(0) - 35.0) < 1e-9, "unobserved T(0) stays the seed (the plain step is another path)");
   partial.observe_step(2, 60.0);
   check(std::abs(partial.time_ms(2) - 56.0) < 1e-9, "EMA alpha 0.1");
   partial.observe_step(2, -1.0);
@@ -2251,6 +2251,286 @@ void dspark_schedule_rule() {
   partial.describe(out);
   check(out.str().rfind("T_ms=[", 0) == 0, "describe starts with the T(k) list: " + out.str());
   std::cout << "dspark schedule rule\n";
+}
+
+// M9c: the T(k) estimate of an unobserved k comes from the nearest observed
+// verify k (the span path) by the seeds' ratio, never from the plain step
+// T(0): the live curve T_ms = [45.6, ?, 64.6, 68.7, 74.8, 80.3] (T_n = [60, 0,
+// 170, 165, 24, 88], draft step 8.6 ms) estimated T(1) as (45.6 - 8.6) x 60/30
+// + 8.6 = 82.6 ms (a tie between k = 0 and k = 2 went to k = 0), so k = 1
+// never won and was never measured.
+void dspark_schedule_unobserved_k() {
+  tp2::DsparkSchedule schedule;
+  const double draft = 8.6;
+  const std::array<double, 6> curve{45.6, 0.0, 64.6, 68.7, 74.8, 80.3};
+  const std::array<int, 6> counts{60, 0, 170, 165, 24, 88};
+  for (int i = 0; i < 10; ++i) schedule.observe_draft(draft);
+  for (std::size_t k = 0; k <= 5; ++k)
+    for (int i = 0; i < counts[k]; ++i) schedule.observe_step(k, curve[k] - draft);
+  for (std::size_t k = 0; k <= 5; ++k)
+    if (counts[k] != 0) check(std::abs(schedule.time_ms(k) - curve[k]) < 1e-9, "observed T(" + std::to_string(k) + ")");
+  check(schedule.observations(1) == 0, "k = 1 unobserved");
+  const auto expected = (64.6 - draft) * (60.0 / 66.0) + draft;
+  check(std::abs(schedule.time_ms(1) - expected) < 1e-9,
+        "unobserved T(1) = T(2) x 60/66: " + std::to_string(schedule.time_ms(1)) + " vs " + std::to_string(expected));
+  check(schedule.time_ms(1) < schedule.time_ms(2) && schedule.time_ms(1) > schedule.time_ms(0),
+        "T(0) < T(1) < T(2)");
+  // One confident draft then doubt: k = 1 now pays (before the fix k = 0 won).
+  const std::array<std::int64_t, 5> drafts{1, 2, 3, 4, 5};
+  const std::array<float, 5> one{3.0F, -4.0F, -4.0F, -4.0F, -4.0F};
+  check(schedule.choose(drafts, one, 5) == 1, "a single confident draft verifies at k = 1");
+  // Only the plain step observed: verifies keep their seeds.
+  tp2::DsparkSchedule plain;
+  plain.observe_step(0, 40.0);
+  check(std::abs(plain.time_ms(3) - (72.0 + 5.0)) < 1e-9, "no verify observed: T(3) is the seed");
+  std::cout << "dspark schedule unobserved k\n";
+}
+
+// M9c: two requests interleaved token by token through the real SessionEngine
+// (cursor advances in round-robin, optionally the cursor service's run-ahead
+// after each yield) on a leader + follower with the mock DSpark drafter on
+// both ranks. The drafts are a deterministic function of the slot's history,
+// so each slot's verify sequence must not depend on what the other slot does.
+struct Interleaved {
+  std::array<std::vector<std::int64_t>, 2> tokens, history, model_history;
+  std::uint64_t verifies{}, kept{}, dspark_verifies{}, dspark_kept{}, forwards{}, carries{}, settles{};
+  std::array<std::uint64_t, 6> k_hist{};
+  bool windows{true};
+  std::string error, report;
+};
+struct InterleavedMode {
+  bool speculative{true};
+  bool interleave{true};
+  bool run_ahead{false};
+  bool sampled{false};
+  bool carry{true};
+  // Round 1 cancels slot 1 after 9 tokens; round 2 continues both slots with
+  // keep = the history (the carried rows of a cancelled request settle).
+  bool cancel_continue{false};
+  std::size_t concurrent_k{5};
+};
+Interleaved interleaved_session(InterleavedMode mode) {
+  Interleaved result;
+  tp2::LoopbackLink link;
+  CopyModel leader_model, follower_model;
+  CopyStates leader_states{leader_model}, follower_states{follower_model};
+  MockDrafter leader_drafter{leader_model}, follower_drafter{follower_model};
+  tp2::SessionReplica<CopyStates> leader(leader_states, &link.end(0),
+                                         copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter));
+  tp2::SessionReplica<CopyStates> follower(
+      follower_states, nullptr, copy_hooks(follower_model, mode.speculative, &follower_states, &follower_drafter));
+  std::string follower_error;
+  std::thread thread([&] {
+    try {
+      static_cast<void>(follower.follow(link.end(1)));
+    } catch (const std::exception& error) {
+      follower_error = std::string("follower: ") + error.what();
+      link.abort();
+    }
+  });
+  try {
+    leader.negotiate();
+    tp2::SpeculationConfig config;
+    config.enabled = mode.speculative;
+    config.dspark.measure = false;
+    config.dspark.concurrent_k = mode.concurrent_k;
+    if (mode.speculative) {
+      config.drafter = tp2::DrafterKind::dspark;
+      leader.enable_dspark(config.dspark);
+    }
+    leader.set_carry(mode.carry);
+    tp2::ReplicaSlotModel<CopyStates> slot0(leader, 0, nullptr, config), slot1(leader, 1, nullptr, config);
+    service::SessionEngine engine({&slot0, &slot1}, 50001);
+    service::SamplingParams params;
+    if (mode.sampled) {
+      params.temperature = 1.0F;
+      params.seed = 91;
+    }
+    const std::atomic_bool never{false};
+    struct Live {
+      service::RequestCursorId id{};
+      std::size_t slot{}, emitted{}, cancel_after{};
+      bool done{};
+    };
+    const auto request = [&](std::size_t slot, std::vector<std::int64_t> append, std::size_t max_new) {
+      service::GenerateCommand command;
+      command.request_id = "r" + std::to_string(slot);
+      command.slot = slot;
+      command.keep = engine.history(slot).size();
+      command.keep_digest = engine.digest(slot);
+      command.append = std::move(append);
+      command.eos_ids = {50000};
+      command.max_new_tokens = max_new;
+      command.sampling = params;
+      return engine.begin(command);
+    };
+    const auto drive = [&](std::array<Live, 2> live) {
+      const auto step = [&](Live& cursor) {
+        service::GenerateObserver observer;
+        observer.token = [&](std::int64_t token) {
+          result.tokens[cursor.slot].push_back(token);
+          ++cursor.emitted;
+          return true;
+        };
+        if (cursor.cancel_after != 0 && cursor.emitted >= cursor.cancel_after) engine.cancel(cursor.id);
+        const auto done = engine.advance(cursor.id, {9, false}, observer, never);
+        if (done) cursor.done = true;
+        else if (mode.run_ahead) static_cast<void>(engine.run_ahead(cursor.id));
+      };
+      if (mode.interleave) {
+        while (!live[0].done || !live[1].done)
+          for (auto& cursor : live)
+            if (!cursor.done) step(cursor);
+      } else {
+        for (auto& cursor : live)
+          while (!cursor.done) step(cursor);
+      }
+    };
+    std::array<Live, 2> round1{};
+    round1[0] = {request(0, sequence(30, 5), 70), 0, 0, 0, false};
+    round1[1] = {request(1, sequence(30, 7), 60), 1, 0, mode.cancel_continue ? 9U : 0U, false};
+    drive(round1);
+    if (mode.cancel_continue) {
+      std::array<Live, 2> round2{};
+      round2[0] = {request(0, sequence(3, 9), 25), 0, 0, 0, false};
+      round2[1] = {request(1, sequence(4, 2), 30), 1, 0, 0, false};
+      drive(round2);
+    }
+    leader.resolve();
+    for (std::size_t slot = 0; slot < 2; ++slot) {
+      const auto history = engine.history(slot);
+      result.history[slot].assign(history.begin(), history.end());
+      result.model_history[slot] = leader_states.history(slot);
+      if (mode.speculative && !leader_drafter.matches(slot, leader_states.history(slot), false))
+        result.windows = false;
+    }
+    std::ostringstream report;
+    if (mode.speculative) leader.describe_dspark(report);
+    result.report = report.str();
+    leader.close();
+  } catch (const std::exception& error) {
+    result.error = std::string("leader: ") + error.what();
+    link.abort();
+  }
+  thread.join();
+  if (!follower_error.empty()) result.error = follower_error + (result.error.empty() ? "" : "; " + result.error);
+  if (result.error.empty() && (leader_model.tokens != follower_model.tokens ||
+                               leader_states.parked != follower_states.parked || leader.steps() != follower.steps()))
+    result.error = "the ranks' histories or step counts differ";
+  result.verifies = leader.verifies();
+  result.kept = leader.kept_rows();
+  result.dspark_verifies = leader.dspark_verifies();
+  result.dspark_kept = leader.dspark_kept();
+  result.k_hist = leader.dspark_k_histogram();
+  result.forwards = leader_model.forwards;
+  result.carries = leader.carries();
+  result.settles = leader.settles();
+  return result;
+}
+
+void dspark_interleaved() {
+  const auto per = [](const Interleaved& run) {
+    return run.dspark_verifies ? static_cast<double>(run.dspark_kept) / static_cast<double>(run.dspark_verifies)
+                               : 0.0;
+  };
+  for (const bool sampled : {false, true})
+    for (const bool run_ahead : {false, true}) {
+      const std::string name = std::string(sampled ? "sampled" : "greedy") + (run_ahead ? " run-ahead" : "");
+      InterleavedMode mode;
+      mode.sampled = sampled;
+      mode.run_ahead = run_ahead;
+      auto plain_mode = mode;
+      plain_mode.speculative = false;
+      auto alone_mode = mode;
+      alone_mode.interleave = false;
+      auto old_mode = mode;
+      old_mode.carry = false;
+      const auto plain = interleaved_session(plain_mode);
+      const auto alone = interleaved_session(alone_mode);
+      const auto mixed = interleaved_session(mode);
+      const auto old = interleaved_session(old_mode);
+      for (const auto* run : {&plain, &alone, &mixed, &old})
+        check(run->error.empty(), "dspark interleaved " + name + ": " + run->error);
+      for (const auto* run : {&plain, &alone, &mixed, &old}) {
+        check(run->tokens == plain.tokens && run->history == plain.history,
+              "dspark interleaved " + name + ": the token streams and histories equal the plain ones");
+        check(run->model_history == run->history && run->windows,
+              "dspark interleaved " + name + ": the model and the drafter hold exactly the engine's history");
+      }
+      check(alone.dspark_verifies > 0 && alone.carries == 0, "dspark interleaved " + name + ": the lone run verifies");
+      // The acceptance of interleaved requests equals the lone requests' exactly
+      // (same verifies, same kept rows, same k choices): switches lose nothing.
+      check(mixed.dspark_verifies == alone.dspark_verifies && mixed.dspark_kept == alone.dspark_kept &&
+                mixed.k_hist == alone.k_hist && mixed.forwards == alone.forwards,
+            "dspark interleaved " + name + ": acceptance equals the single-slot case (verifies " +
+                std::to_string(mixed.dspark_verifies) + " vs " + std::to_string(alone.dspark_verifies) + ", kept " +
+                std::to_string(mixed.dspark_kept) + " vs " + std::to_string(alone.dspark_kept) + ")");
+      check(mixed.carries > 0 && mixed.settles == 0, "dspark interleaved " + name + ": switches carried rows");
+      // Without carry (the code before M9c) every switch committed only the
+      // served rows: the acceptance collapsed towards one token per verify.
+      check(old.dspark_verifies > alone.dspark_verifies && per(old) < per(alone),
+            "dspark interleaved " + name + ": without carry the acceptance drops");
+      std::printf("dspark interleaved %s: tokens/verify alone %.2f, interleaved %.2f, without carry %.2f; "
+                  "forwards plain %llu alone %llu interleaved %llu without carry %llu\n",
+                  name.c_str(), per(alone), per(mixed), per(old), static_cast<unsigned long long>(plain.forwards),
+                  static_cast<unsigned long long>(alone.forwards), static_cast<unsigned long long>(mixed.forwards),
+                  static_cast<unsigned long long>(old.forwards));
+    }
+  // A cancelled request leaves carried rows: the continuation (keep = the
+  // history) settles them (restore + replay), exactly.
+  {
+    InterleavedMode mode;
+    mode.cancel_continue = true;
+    auto plain_mode = mode;
+    plain_mode.speculative = false;
+    const auto plain = interleaved_session(plain_mode);
+    const auto mixed = interleaved_session(mode);
+    check(plain.error.empty() && mixed.error.empty(), "dspark cancel-continue: " + plain.error + mixed.error);
+    check(mixed.tokens == plain.tokens && mixed.history == plain.history && mixed.model_history == mixed.history &&
+              plain.model_history == plain.history && mixed.windows,
+          "dspark cancel-continue: streams, histories and the drafter window equal the plain run");
+    check(mixed.settles > 0, "dspark cancel-continue: the cancelled request's carried rows settled");
+    std::printf("dspark cancel-continue: settles %llu carries %llu\n",
+                static_cast<unsigned long long>(mixed.settles), static_cast<unsigned long long>(mixed.carries));
+  }
+  // Run-ahead + cancel + a continuation that keeps the whole history: the
+  // run-ahead step computed one feed past the committed history, which the
+  // next request must drop (SessionEngine ran_ahead_; before M9c the model
+  // stayed one position ahead and the continuation's outputs were wrong).
+  for (const bool speculative : {false, true}) {
+    InterleavedMode mode;
+    mode.cancel_continue = true;
+    mode.run_ahead = true;
+    mode.speculative = speculative;
+    InterleavedMode reference_mode;
+    reference_mode.cancel_continue = true;
+    reference_mode.speculative = false;
+    const auto reference = interleaved_session(reference_mode);
+    const auto ahead = interleaved_session(mode);
+    const std::string name = speculative ? "dspark" : "plain";
+    check(reference.error.empty() && ahead.error.empty(), "run-ahead cancel-continue " + name + ": " + ahead.error);
+    check(ahead.tokens == reference.tokens && ahead.history == reference.history &&
+              ahead.model_history == ahead.history && ahead.windows,
+          "run-ahead cancel-continue " + name + ": streams and state equal the reference");
+  }
+  // The concurrency cap: 0 = plain steps while the other request interleaves;
+  // outputs never change.
+  {
+    InterleavedMode mode;
+    mode.concurrent_k = 0;
+    auto plain_mode = mode;
+    plain_mode.speculative = false;
+    const auto plain = interleaved_session(plain_mode);
+    const auto capped = interleaved_session(mode);
+    check(plain.error.empty() && capped.error.empty(), "dspark concurrent cap: " + plain.error + capped.error);
+    check(capped.tokens == plain.tokens && capped.history == plain.history, "dspark concurrent cap: outputs unchanged");
+    check(capped.report.find("concurrent_caps=0 ") == std::string::npos,
+          "dspark concurrent cap: the cap engaged: " + capped.report);
+    std::printf("dspark concurrent cap 0: verifies %llu, forwards %llu (plain %llu)\n",
+                static_cast<unsigned long long>(capped.dspark_verifies),
+                static_cast<unsigned long long>(capped.forwards), static_cast<unsigned long long>(plain.forwards));
+  }
+  std::cout << "dspark interleaved\n";
 }
 
 int main(int argc, char** argv) {
@@ -2296,6 +2576,8 @@ int main(int argc, char** argv) {
   dspark_negotiation();
   dspark_follower_mismatch();
   dspark_scenarios();
+  dspark_schedule_unobserved_k();
+  dspark_interleaved();
   if (failures != 0) return 1;
   std::printf("tp2 session replica test passed\n");
   return 0;
