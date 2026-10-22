@@ -578,6 +578,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   mark_stage("mhc_attn", stream);
   // (2) x = attn_norm(hc_pre(hc, pre)) for every row (glue hc_pre + rmsnorm).
   V5_TRY(hc_pre(k, hc, a->pre, x, M, stream));
+  mark_stage("hc_pre", stream);
   V5_TRY(rmsnorm(k, x, a->attn_norm, x, 5120, M, stream));
   mark_stage("hc_pre_norm", stream);
   // (3) act_quant of the rows with window KV or queries (quant_hidden).
@@ -589,9 +590,11 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   copy_rows<<<static_cast<unsigned>((128 * 64 + 255) / 256), 256, 0, stream>>>(
       static_cast<const uint4*>(a->window), reinterpret_cast<uint4*>(combined), 128 * 64);
   V5_TRY(cudaGetLastError());
+  mark_stage("window_kv.ring_copy", stream);
   __nv_bfloat16* window_rows = combined + static_cast<std::size_t>(128 + P) * 512;
   V5_TRY(fp8_gemm_rows(x_fp8 + static_cast<std::size_t>(P) * 5120, x_scale + static_cast<std::size_t>(P) * 160,
                        a->wkv, a->wkv_scale, window_rows, 512, 512, 0, M - P, 512, 5120, gemm_scratch, stream));
+  mark_stage("window_kv.gemm", stream);
   V5_TRY(rmsnorm(k, window_rows, a->kv_norm, window_rows, 512, M - P, stream));
   V5_TRY(rope_rows(window_rows, 512, 0, window_rows, 512, 0, 1, rope, p0 + P, 1, M - P, false, stream));
   V5_TRY(act_quant(k.act_kv_inplace, window_rows, window_rows, kv_scale, 16, M - P, stream));
@@ -625,12 +628,15 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   if (F > 0) {
     V5_TRY(fp8_gemm_rows(x_fp8 + static_cast<std::size_t>(W) * 5120, x_scale + static_cast<std::size_t>(W) * 160,
                          a->wq_a, a->wq_a_scale, q_a, 1280, 1280, 0, F, 1280, 5120, gemm_scratch, stream));
+    mark_stage("q.q_a", stream);
     V5_TRY(rmsnorm(k, q_a, a->q_norm, q_a, 1280, F, stream));
     V5_TRY(act_quant(k.act_q_lora, q_a, q_fp8, q_scale, 40, F, stream));
+    mark_stage("q.norm_quant", stream);
     // WQ-B straight into the chunk-major layout of the sparse attention
     // ([chunks][F][16 heads][512]), then the query RoPE in place.
     V5_TRY(fp8_gemm_rows(q_fp8, q_scale, a->wq_b, a->wq_b_scale, qc, 8192, 8192, static_cast<long long>(F) * 8192, F,
                          heads * 512, 1280, gemm_scratch, stream));
+    mark_stage("q.q_b", stream);
     V5_TRY(rope_rows(qc, 8192, static_cast<long long>(F) * 8192, qc, 8192, static_cast<long long>(F) * 8192, heads,
                      rope, pf, 1, F, false, stream));
     mark_stage("q", stream);

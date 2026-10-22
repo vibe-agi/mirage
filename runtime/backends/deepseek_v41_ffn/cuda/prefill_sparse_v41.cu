@@ -23,8 +23,11 @@
 
 #include <math_constants.h>
 
+#include "mirage/backends/deepseek_v41_ffn/sparse_attention_v41.h"
+
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 
 // The cubin source's float literals (-1e30 and 512^-0.5 written with double
@@ -300,15 +303,16 @@ __global__ void __launch_bounds__(256, 1)
 
 // Per query p = p0 + r: the decode's list in the twin's index space
 // ([0, window_rows) window rows, then compressed row j at window_rows + j).
-__global__ void __launch_bounds__(256) build_lists(int* lists, int* lengths, int p0, int ratio, int window_position0,
-                                                   int window_rows, const int* compressed_lists) {
+__global__ void __launch_bounds__(256) build_lists(int* lists, int width, int* lengths, int p0, int ratio,
+                                                   int window_position0, int window_rows,
+                                                   const int* compressed_lists) {
   const int query = static_cast<int>(blockIdx.x);
   const int p = p0 + query;
-  int* out = lists + static_cast<std::size_t>(query) * kWidth;
+  int* out = lists + static_cast<std::size_t>(query) * width;
   const int window = p == 0 ? 1 : 128;
   const int compressed = compressed_count(p, ratio);
   if (threadIdx.x == 0) lengths[query] = window + compressed;
-  for (int e = static_cast<int>(threadIdx.x); e < kWidth; e += 256) {
+  for (int e = static_cast<int>(threadIdx.x); e < width; e += 256) {
     int value = -1;
     if (e < window) {
       const int qpos = p == 0 ? 0 : p - 127 + e;
@@ -321,10 +325,29 @@ __global__ void __launch_bounds__(256) build_lists(int* lists, int* lengths, int
   }
 }
 
+// Verify spans (rows <= kSplitRows) run the decode's multi-CTA twin of the same
+// cubin (sparse_attention_v41.h, mirage_v41_sparse_attention_split_heads: the
+// kernel the one-token attention runs) with queries = rows: one list width for
+// all rows, the span's longest (its last row's), the shorter rows padded with
+// -1 entries (key -inf, p = 0: scale expf(0) = 1, l and O unchanged, as in the
+// cubin's own padded last block). Its fp32 score scratch follows the lists.
+constexpr int kSplitRows = 8;
+std::size_t lists_bytes(int rows) {
+  return static_cast<std::size_t>(rows) * kWidth * sizeof(int) + ((static_cast<std::size_t>(rows) * 4 + 255) & ~std::size_t{255});
+}
+bool split_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_PREFILL_SPARSE_SPLIT");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+
 }  // namespace
 
 std::size_t sparse_scratch_bytes(int rows) {
-  return static_cast<std::size_t>(rows) * kWidth * sizeof(int) + ((static_cast<std::size_t>(rows) * 4 + 255) & ~std::size_t{255});
+  return lists_bytes(rows) +
+         (rows <= kSplitRows ? mirage_v41_sparse_attention_scratch_bytes(rows, MIRAGE_V41_SPARSE_MAX_TOPK) + 256 : 0);
 }
 
 cudaError_t sparse_attention(const MirageV41Prefill&, const SparseArgs& a, cudaStream_t stream) {
@@ -341,7 +364,26 @@ cudaError_t sparse_attention(const MirageV41Prefill&, const SparseArgs& a, cudaS
     return cudaErrorInvalidValue;
   int* lengths = reinterpret_cast<int*>(reinterpret_cast<unsigned char*>(a.indices) +
                                         static_cast<std::size_t>(a.rows) * kWidth * sizeof(int));
-  build_lists<<<static_cast<unsigned>(a.rows), 256, 0, stream>>>(a.indices, lengths, a.p0, a.ratio,
+  if (a.rows <= kSplitRows && split_enabled()) {
+    const int last = a.p0 + a.rows - 1;
+    const int topk = (last == 0 ? 1 : 128) + compressed_count(last, a.ratio);
+    build_lists<<<static_cast<unsigned>(a.rows), 256, 0, stream>>>(a.indices, topk, lengths, a.p0, a.ratio,
+                                                                     a.window_position0, window_rows, a.lists);
+    if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+    void* scratch = reinterpret_cast<unsigned char*>(a.indices) + lists_bytes(a.rows);
+    const unsigned long long scratch_bytes = mirage_v41_sparse_attention_scratch_bytes(a.rows, MIRAGE_V41_SPARSE_MAX_TOPK);
+    const std::size_t chunk_elements = static_cast<std::size_t>(a.rows) * 16 * 512;
+    for (int chunk = 0; chunk < a.chunks; ++chunk)
+      if (const cudaError_t status = mirage_v41_sparse_attention_split_heads(
+              16, a.sink + chunk * 16, a.window, window_rows, a.ratio == 0 ? nullptr : a.kv_cache,
+              a.ratio == 0 ? 0 : a.capacity, static_cast<__nv_bfloat16*>(a.out) + chunk * chunk_elements,
+              static_cast<const __nv_bfloat16*>(a.q) + chunk * chunk_elements, a.indices, topk, a.rows, scratch,
+              scratch_bytes, stream);
+          status != cudaSuccess)
+        return status;
+    return cudaSuccess;
+  }
+  build_lists<<<static_cast<unsigned>(a.rows), 256, 0, stream>>>(a.indices, kWidth, lengths, a.p0, a.ratio,
                                                                    a.window_position0, window_rows, a.lists);
   sparse_rows<<<dim3(static_cast<unsigned>(a.rows), static_cast<unsigned>(a.chunks)), 256, kSmem, stream>>>(
       a.sink, static_cast<const __nv_bfloat16*>(a.window), window_rows,

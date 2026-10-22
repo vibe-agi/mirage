@@ -188,9 +188,12 @@ cudaError_t mhc_mixes(const MirageV41Prefill& k, const void* hc, const float* fn
   float* mixes = scratch + static_cast<std::size_t>(rows) * 24 * kHcBlocks;
   const dim3 grid(kHcBlocks, 24 / kHcOutputs, static_cast<unsigned>((rows + kHcRowsPerCta - 1) / kHcRowsPerCta));
   mhc_dot_rows<<<grid, 128, 0, stream>>>(static_cast<const __nv_bfloat16*>(hc), fn, partial, rows);
+  mark_stage("mhc.dot", stream);
   const long long outputs = static_cast<long long>(rows) * 24;
   mhc_reduce_rows<<<static_cast<unsigned>((outputs + 255) / 256), 256, 0, stream>>>(partial, mixes, outputs);
+  mark_stage("mhc.reduce", stream);
   mhc_scale_rows<<<static_cast<unsigned>(rows), 512, 0, stream>>>(static_cast<const __nv_bfloat16*>(hc), mixes);
+  mark_stage("mhc.scale", stream);
   if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
   CUdeviceptr comb_arg = reinterpret_cast<CUdeviceptr>(comb), base_arg = reinterpret_cast<CUdeviceptr>(base),
               scale_arg = reinterpret_cast<CUdeviceptr>(scale), mixes_arg = reinterpret_cast<CUdeviceptr>(mixes),
