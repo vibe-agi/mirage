@@ -49,6 +49,9 @@ struct DsparkScheduleConfig final {
   // rows (carry): the default does not cap.
   std::size_t concurrent_k{5};
   std::size_t concurrent_window{8};
+  // Tuning A/B (2026-10-22): > 0 drafts exactly min(fixed_k, cap) tokens every
+  // step (no throughput rule, no survival bound); 0 = the rule.
+  std::size_t fixed_k{0};
 };
 
 class DsparkSchedule final {
@@ -101,6 +104,7 @@ class DsparkSchedule final {
     auto limit = std::min({k_cap, config_.k_max, drafts.size(), confidence.size()});
     for (std::size_t i = 0; i < limit; ++i)
       if (drafts[i] < 0) { limit = i; break; }
+    if (config_.fixed_k > 0) return std::min(limit, config_.fixed_k);
     std::size_t best = 0;
     double best_rate = 1.0 / time_ms(0), survival = 1.0, expected = 1.0;
     for (std::size_t k = 1; k <= limit; ++k) {
