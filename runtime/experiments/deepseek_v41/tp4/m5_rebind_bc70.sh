@@ -82,7 +82,8 @@ verify_origin() {
   [ -f "$DEPLOYED/rank$r/tp4-profile.json" ] || die "rank $r: fetch the deployed tp4-profile.json to $DEPLOYED/rank$r/ (its derivation_inputs drive the re-derivation)"
   [ "$(jget "$DEPLOYED/rank$r/tp4-profile.json" tp_rank)" = "$r" ] || die "rank $r: $DEPLOYED/rank$r/tp4-profile.json is another rank's"
   # Only placeholders and documents besides the resident pack: a real Expert pack or shard would be copied (73 GB).
-  find "$old" -type f -size +64M ! -path "$old/model/resident/resident.pack" | grep -q . && die "rank $r: $old holds a payload beyond the resident pack (not a shipped stage)"
+  # (the Expert index.json is a 71 MB document, so the bound is 512 MiB)
+  find "$old" -type f -size +512M ! -path "$old/model/resident/resident.pack" | grep -q . && die "rank $r: $old holds a payload beyond the resident pack (not a shipped stage)"
   if [ -f "$binding" ]; then
     python3 - "$old" "$binding" <<'PY' || die "rank $r: $old differs from the deployed package (see above)"
 import hashlib, json, sys
