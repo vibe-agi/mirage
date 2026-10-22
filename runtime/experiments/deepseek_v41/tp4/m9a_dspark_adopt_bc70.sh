@@ -47,6 +47,7 @@ for r in "$@"; do
   stage=$PKG/rank$r
   [ -f "$stage/model/dspark/plan-stub.json" ] || die "M2 package missing: $stage/model/dspark"
   say "rank $r: tp4-dspark-adopt (compile the Plan against $SOURCE)"
+  mkdir -p "$stage/dspark"
   py $BP --phase tp4-dspark-adopt --rank "$r" --output "$stage" --source "$SOURCE" --manifest "$MANIFEST" \
     | tee "$stage/dspark/adopt-bc70.log" >&2
   [ -f "$stage/dspark/model/plan.json" ] && [ -f "$stage/dspark/adoption.json" ] || die "adoption wrote no plan.json"

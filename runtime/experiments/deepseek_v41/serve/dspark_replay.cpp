@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <type_traits>
 
 namespace mirage::experiments::deepseek_v41::serve::dspark {
 namespace {
