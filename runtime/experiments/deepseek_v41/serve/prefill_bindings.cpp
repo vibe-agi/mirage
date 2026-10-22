@@ -14,6 +14,7 @@
 #include "mirage/backends/deepseek_v41_ffn/long_context_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/main_hidden_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
+#include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit4_plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_colsplit.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/prefill_engram_v41.h"
@@ -87,6 +88,16 @@ void cu(CUresult status, const char* what) {
 void rt(cudaError_t status, const char* what) {
   if (status != cudaSuccess)
     throw std::runtime_error(std::string("V4.1 prefill binding: ") + what + ": " + cudaGetErrorString(status));
+}
+
+// M10: MIRAGE_V41_SPAN_WINDOWS (unset or 1: the span's FFN runs through the
+// serve's prepared Windows where the serve offers them; 0: the Lease-set path
+// unchanged); anything else fails closed.
+bool span_windows_from_environment() {
+  const char* text = std::getenv("MIRAGE_V41_SPAN_WINDOWS");
+  const std::string_view value = text ? text : "";
+  check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_SPAN_WINDOWS must be 0 or 1");
+  return value != "0";
 }
 
 int ratio_of(std::uint32_t layer) { return layer < 2 ? 0 : layer < 20 ? 2 : 1; }
@@ -361,6 +372,13 @@ class V41Model final : public JointModelPort {
     check(inputs.activation != nullptr && native::valid_attention_profile(inputs.activation->attention_profile),
           "prefill attention profile differs");
     bind_layers(views, inputs.activation->attention_profile);
+    // M10: the span mode's FFN through the serve's TP4 Windows (full-model
+    // colsplit4 ranks only; MIRAGE_V41_SPAN_WINDOWS=0 keeps the set path).
+    if (inputs.span_windows != nullptr && config_.boundary_role == BoundaryRole::full_model && world_ == 4 &&
+        config_.colsplit && span_windows_from_environment()) {
+      span_windows_ = inputs.span_windows;
+      bind_span_windows(views);
+    }
     if(config_.boundary_role!=BoundaryRole::consumer) {
     embed_table_ = views.resident("resident.embed.weight.rank" + std::to_string(rank_), local_vocab() * hidden * 2);
     token_map_.resize(vocab);
@@ -493,6 +511,7 @@ class V41Model final : public JointModelPort {
     if (tokens_device_) static_cast<void>(cuMemFree(tokens_device_));
     if (journal_) static_cast<void>(cuMemFree(journal_));
     if (main_hidden_) static_cast<void>(cuMemFree(main_hidden_));
+    if (span_scratch_) static_cast<void>(cuMemFree(span_scratch_));
     if (workspace_) static_cast<void>(cuMemFree(workspace_));
   }
   V41Model(const V41Model&) = delete;
@@ -535,6 +554,7 @@ class V41Model final : public JointModelPort {
   void begin_chunk(RowInterval rows) override {
     check(rows.size() >= 1 && rows.size() <= config_.super_chunk_rows, "super-chunk exceeds the workspace");
     chunk_ = rows;
+    span_status_armed_ = false;   // a new span zeroes the Windows' status word at its first layer
     journaling_ = verify_armed_;  // only the verify span begin_verify announced
     verify_armed_ = false;
     check(!journaling_ || (rows.begin == verify_position_ && rows.size() == verify_rows_), "verify span rows differ");
@@ -717,6 +737,74 @@ class V41Model final : public JointModelPort {
     cu(cuEventSynchronize(fences_[layer]), "fence wait failed (the layer's device work failed)");
   }
 
+  // ---- M10: the span's FFN through the serve's prepared TP4 Windows ----
+  // route_device: the decode Router (V6's router_rows: the same gemvx twin and
+  // top-6 kernel as route_span) into device [w][6] ids / weights, no
+  // publication, no host wait; window: the w-row device-routed Expert launch
+  // of the layer's Window (the decode's kernels: union of the rows' blocks
+  // read once, two gathers) into partial FP32 [w][5120] + shared BF16
+  // [w][5120]; finish_window: V6's finish over those rows (bf16(partial +
+  // shared), hc_post). The span's status word is zeroed at its first layer
+  // and read by end_span after the driver's synchronize.
+  [[nodiscard]] bool window_layer(std::uint32_t layer) const override {
+    return span_windows_ != nullptr && layer < layer_count && span_nodes_[layer] != nullptr;
+  }
+  void route_device(std::uint32_t layer, RowInterval rows) override {
+    check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end &&
+              rows.size() <= max_span_rows,
+          "span Window route rows differ");
+    if (!span_status_armed_) {
+      cu(cuMemsetD8Async(span_scratch_ + span_status_at_, 0, sizeof(std::uint32_t), stream_),
+         "span Window status clear failed");
+      span_status_armed_ = true;
+    }
+    const auto& f = ffn_weights_[layer];
+    rt(mirage_v41_prefill_router_rows(array(layout_.ffn_input, 0), f.router_weight, f.router_bias,
+                                      static_cast<int>(rows.size()), span_ptr<float>(span_logits_at_),
+                                      span_ptr<std::int32_t>(span_ids_at_), span_ptr<float>(span_weights_at_), stream_),
+       "span Router failed");
+  }
+  void window(std::uint32_t layer, RowInterval rows) override {
+    check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end &&
+              rows.size() <= max_span_rows && span_status_armed_,
+          "span Window rows differ");
+    const void* inputs[3] = {array(layout_.ffn_input, 0), span_ptr<const void>(span_ids_at_),
+                             span_ptr<const void>(span_weights_at_)};
+    void* outputs[2] = {span_ptr<void>(span_partial_at_), span_ptr<void>(span_shared_at_)};
+    mirage::ResidentLaunchV1 launch{};
+    launch.descriptor = span_nodes_[layer];
+    launch.inputs = inputs;
+    launch.outputs = outputs;
+    launch.mutable_state = nullptr;
+    launch.resident_operands = span_operands_[layer].data();
+    launch.workspace = span_ptr<void>(span_workspace_at_);
+    launch.tokens = rows.size();
+    launch.session_id = 0;
+    launch.position = rows.begin;
+    launch.stream = stream_;
+    launch.device_position = nullptr;
+    span_windows_->launch(layer, launch, span_ptr<void>(span_status_at_));
+  }
+  void finish_window(std::uint32_t layer, RowInterval rows) override {
+    check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end &&
+              rows.size() <= max_span_rows,
+          "span Window finish rows differ");
+    const MirageV41PrefillHc hc{array(layout_.hc, 0), static_cast<const float*>(array(layout_.ffn_post, 0)),
+                                static_cast<const float*>(array(layout_.ffn_comb, 0)), array(layout_.hc, 0)};
+    rt(mirage_v41_prefill_ffn_finish_rows(span_ptr<const float>(span_partial_at_), span_ptr<const void>(span_shared_at_),
+                                          static_cast<int>(rows.size()), &hc, stream_),
+       "span Window finish failed");
+  }
+  void end_span() override {
+    if (!span_status_armed_) return;  // no Window layer ran in this span
+    span_status_armed_ = false;
+    std::uint32_t observed{};
+    // After the driver's synchronize of the span's stream.
+    cu(cuMemcpyDtoH(&observed, span_scratch_ + span_status_at_, sizeof(observed)), "span Window status read failed");
+    check((observed & 1U) == 0, "span Window saw an invalid device route");
+    check(observed == 0, "span Window produced a nonfinite routed partial");
+  }
+
   // V3 (§8.1 (B)/(C)): final_rows + the w-row LM head + the one all-gather with
   // the world ranks' valid rows. Until V3's span-head stage is linked, spans fail
   // closed here (after their layers; the driver unwinds the sets).
@@ -818,6 +906,43 @@ class V41Model final : public JointModelPort {
   }
   [[nodiscard]] void* array(const ChunkArray& item, std::uint64_t row) const {
     return reinterpret_cast<std::byte*>(workspace_) + item.offset + row * item.row_bytes;
+  }
+  template <typename T>
+  [[nodiscard]] T* span_ptr(std::uint64_t offset) const {
+    return reinterpret_cast<T*>(reinterpret_cast<std::byte*>(span_scratch_) + offset);
+  }
+
+  // M10: the serve's span node of every target layer this rank runs, and its
+  // six shared-Expert operand pointers from the node's Resident view ids (the
+  // same views bind_layers read; the Plugin validated their shapes).
+  void bind_span_windows(const Views& views) {
+    const auto cap = max_span_rows;
+    std::size_t layers = 0;
+    for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer) {
+      const auto* node = span_windows_->span_node(layer);
+      if (node == nullptr) continue;
+      check(node->input_count == 3 && node->inputs != nullptr && node->output_count == 2 &&
+                node->resident_operand_count == 6 && node->resident_operands != nullptr &&
+                node->inputs[0].rank == 2 && node->inputs[0].shape[0] == static_cast<std::int64_t>(cap) &&
+                node->inputs[0].shape[1] == static_cast<std::int64_t>(hidden) &&
+                node->inputs[0].bytes == cap * hidden * 2 && node->inputs[1].bytes == cap * 6 * sizeof(std::int32_t) &&
+                node->inputs[2].bytes == cap * 6 * sizeof(float) && node->outputs[0].bytes == cap * hidden * sizeof(float) &&
+                node->outputs[1].bytes == cap * hidden * 2 &&
+                node->workspace_bytes == cap * native::mxfp4_colsplit4_workspace_bytes_per_token &&
+                node->workspace_alignment == 256,
+            "span Window node of layer " + std::to_string(layer) + " differs");
+      for (std::size_t i = 0; i < 6; ++i) {
+        const auto& operand = node->resident_operands[i];
+        check(operand.view_id != nullptr, "span Window operand without a view id");
+        const auto view = views.resident_view(operand.view_id);
+        check(view.device != nullptr && view.bytes == operand.bytes,
+              std::string("span Window operand ") + operand.view_id + " differs from its Resident view");
+        span_operands_[layer][i] = view.device;
+      }
+      span_nodes_[layer] = node;
+      ++layers;
+    }
+    check(layers != 0, "the span Windows offer no layer");
   }
 
   void bind_layers(const Views& views, native::V41AttentionProfile attention_profile) {
@@ -966,6 +1091,23 @@ class V41Model final : public JointModelPort {
     const auto save_at = journal_total;
     cu(cuMemAlloc(&journal_, save_at + max_span_rows * sizeof(std::int64_t)), "verify journal allocation failed");
     token_cache_save_ = journal_ + save_at;
+    // M10: the span Window path's device scratch (Router logits, ids and
+    // weights, the Window's two outputs, its status word, the node's
+    // workspace): ~1.0 MB, outside the Package's prefill_workspace term like
+    // the journal above.
+    if (span_windows_ != nullptr) {
+      const auto rows = max_span_rows;
+      span_logits_at_ = 0;
+      span_ids_at_ = align(span_logits_at_ + rows * 384 * sizeof(float));
+      span_weights_at_ = align(span_ids_at_ + rows * 6 * sizeof(std::int32_t));
+      span_partial_at_ = align(span_weights_at_ + rows * 6 * sizeof(float));
+      span_shared_at_ = align(span_partial_at_ + rows * hidden * sizeof(float));
+      span_status_at_ = align(span_shared_at_ + rows * hidden * 2);
+      span_workspace_at_ = align(span_status_at_ + 256);
+      const auto total = span_workspace_at_ + rows * native::mxfp4_colsplit4_workspace_bytes_per_token;
+      cu(cuMemAlloc(&span_scratch_, total), "span Window scratch allocation failed");
+      cu(cuMemsetD8(span_scratch_, 0, total), "span Window scratch initialization failed");
+    }
   }
 
   void create_modules(const PrefillGateInputs& inputs) {
@@ -1070,6 +1212,16 @@ class V41Model final : public JointModelPort {
   std::uint64_t verify_position_{};
   std::size_t verify_rows_{};
   bool verify_armed_{}, journaling_{}, joint_head_{};
+  // M10: the span's FFN through the serve's Windows (SpanWindowPort; null: the
+  // set path). Per target layer the admitted span node and its operand
+  // pointers; one device scratch (allocate()).
+  SpanWindowPort* span_windows_{};
+  std::array<const mirage::ResidentNodeDescriptorV1*, layer_count> span_nodes_{};
+  std::array<std::array<const void*, 6>, layer_count> span_operands_{};
+  CUdeviceptr span_scratch_{};
+  std::uint64_t span_logits_at_{}, span_ids_at_{}, span_weights_at_{}, span_partial_at_{}, span_shared_at_{},
+      span_status_at_{}, span_workspace_at_{};
+  bool span_status_armed_{};
 };
 
 // Lease sets the span mode may hold at once: the Activation's Demand slots

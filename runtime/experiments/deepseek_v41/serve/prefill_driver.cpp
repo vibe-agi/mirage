@@ -422,6 +422,7 @@ SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const s
     if (trace_) book(config_.layers, TracePhase::decode, start);
     release_sets(0);
     model_.synchronize();
+    model_.end_span();  // M10: the Windows' status word (throws: fail closed)
     model_.set_position(request.position + w);
     check(head.usable_rows >= 1 && head.usable_rows <= valid && head.logits.data != nullptr,
           "the span head's usable rows differ");
@@ -469,6 +470,20 @@ SpanResult PrefillDriver::run_span(const SpanRequest& request, std::span<const s
 void PrefillDriver::span_ffn(std::uint32_t layer, RowInterval rows, bool verify, std::size_t& valid) {
   const std::size_t w = rows.size();
   auto start = mark();
+  if (model_.window_layer(layer)) {
+    // M10: the layer through the serve's prepared Window. Router on the
+    // device, the w-row device-routed Expert launch (every block pinned: no
+    // set, no miss, no fence), the decode's finish. Three stream enqueues.
+    model_.route_device(layer, rows);
+    if (trace_) book(layer, TracePhase::route, start);
+    start = mark();
+    model_.window(layer, rows);
+    if (trace_) book(layer, TracePhase::expert, start);
+    start = mark();
+    model_.finish_window(layer, rows);
+    if (trace_) book(layer, TracePhase::combine, start);
+    return;
+  }
   const RowInterval interval[1] = {rows};
   std::fill(counts_.begin(), counts_.end(), 0U);
   span_ids_.resize(w * 6);

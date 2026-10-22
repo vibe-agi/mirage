@@ -1542,7 +1542,8 @@ __global__ void __launch_bounds__(256) mx_colsplit_quant_kernel(const uint16_t* 
 // branch = bf16(y + shared) (deepseek_v41_combine / ffn_finish); with hc the
 // ffn_finish hc_post of all four copies of the thread's columns (in place ok).
 // part_rows 0: y is [rows][5120]; else the column split's gathered rank-major
-// parts [world][part_rows][part] (part = 5120 / world columns).
+// parts [world][part_rows][part] (part = 5120 / world columns). row_ids null:
+// compact row i is super-chunk row i (the span's Window path).
 __global__ void __launch_bounds__(256) finish_kernel(const float* __restrict__ y,
                                                      const uint16_t* __restrict__ shared,
                                                      const int32_t* __restrict__ row_ids,
@@ -1551,7 +1552,7 @@ __global__ void __launch_bounds__(256) finish_kernel(const float* __restrict__ y
   const int compact = static_cast<int>(blockIdx.y);
   const int column = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) * 2;
   if (column >= kHidden) return;
-  const std::size_t row = static_cast<std::size_t>(row_ids[compact]);
+  const std::size_t row = row_ids != nullptr ? static_cast<std::size_t>(row_ids[compact]) : static_cast<std::size_t>(compact);
   const float* routed_at =
       part_rows == 0 ? y + static_cast<std::size_t>(compact) * kHidden + column
                      : y + static_cast<std::size_t>(column / part) * part_rows * part +
@@ -3457,6 +3458,22 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_finish(MirageV41PrefillFfn* f, con
   }
   reset_layer(f);
   return cudaSuccess;
+}
+
+// The same finish over rows computed elsewhere (M10: the verify span's layer
+// through the TP4 decode Window): partial FP32 [rows][5120] (the folded routed
+// sum of every rank's columns) and shared BF16 [rows][5120], compact row i =
+// super-chunk row i. Touches no context state.
+extern "C" cudaError_t mirage_v41_prefill_ffn_finish_rows(const float* partial, const void* shared, int rows,
+                                                          const MirageV41PrefillHc* hc, cudaStream_t stream) {
+  using namespace v41_prefill;
+  if (rows <= 0) return rows == 0 ? cudaSuccess : cudaErrorInvalidValue;
+  if (partial == nullptr || shared == nullptr || hc == nullptr || hc->residual == nullptr || hc->post == nullptr ||
+      hc->comb == nullptr || hc->output == nullptr)
+    return cudaErrorInvalidValue;
+  finish_kernel<<<dim3(kHidden / 2 / 256, static_cast<unsigned>(rows)), 256, 0, stream>>>(
+      partial, static_cast<const uint16_t*>(shared), nullptr, *hc, nullptr, 0, 0);
+  return cudaGetLastError();
 }
 
 extern "C" cudaError_t mirage_v41_prefill_ffn_debug(const MirageV41PrefillFfn* f, MirageV41PrefillFfnDebug* out) {

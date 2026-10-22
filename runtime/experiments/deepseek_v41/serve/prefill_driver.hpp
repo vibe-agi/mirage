@@ -211,6 +211,35 @@ class ModelPort {
   // all-gather that also carries each rank's valid_rows (V3, §8.1 (B)/(C)).
   virtual SpanHead span_head(RowInterval rows, std::size_t valid_rows, CollectivePort& collective) = 0;
 
+  // ---- M10: the span's FFN through the serve's prepared device-routed
+  // Windows (TP4 decode Windows: every block of the layer pinned, the routes
+  // resolved on the device). When window_layer(layer) is true the driver runs
+  // the layer's FFN as route_device, window, finish_window (each a stream
+  // enqueue, no host sync, no Expert set, no fence) instead of route_span /
+  // acquire_set / expert / launch / combine / fence; rows >= 1 cannot miss
+  // (nothing is resident-only), so valid stays w. Same bits as the set path:
+  // the Window IS the decode's Expert node (the span's row identity gate).
+  // end_span() runs after the span's synchronize (every span): the port
+  // checks the Windows' status word and throws on an invalid route or a
+  // nonfinite group sum (fail closed). Defaults: no Windows. ----
+  [[nodiscard]] virtual bool window_layer(std::uint32_t layer) const {
+    static_cast<void>(layer);
+    return false;
+  }
+  virtual void route_device(std::uint32_t layer, RowInterval rows) {
+    static_cast<void>(layer);
+    static_cast<void>(rows);
+  }
+  virtual void window(std::uint32_t layer, RowInterval rows) {
+    static_cast<void>(layer);
+    static_cast<void>(rows);
+  }
+  virtual void finish_window(std::uint32_t layer, RowInterval rows) {
+    static_cast<void>(layer);
+    static_cast<void>(rows);
+  }
+  virtual void end_span() {}
+
   // ---- M6 DSpark target export (MainHiddenView above) ----
   // Right before attention(layer, span) of a target layer (main_hidden_layers
   // [third]): mean over the 4 hc copies of `rows` (chunk rows whose hc holds
@@ -524,7 +553,9 @@ class PrefillDriver final {
   // Router, ONE acquire_set (row 0's Experts required, the rest resident-only
   // for verify), the Experts (absent ones skipped: their rows are invalid from
   // that layer on), combine, a fence; a layer's set is released behind its
-  // fence when the store needs the slot (no end-of-layer synchronize).
+  // fence when the store needs the slot (no end-of-layer synchronize). A layer
+  // the model serves through a prepared Window (ModelPort::window_layer, M10)
+  // runs route_device / window / finish_window instead: no set, no fence.
   // Leaves the session position at p0 + w.
   SpanResult run_span(const SpanRequest& request, std::span<const std::int64_t> tokens);
   // Mandatory after every verify span (also for accepted == w, a no-op then):

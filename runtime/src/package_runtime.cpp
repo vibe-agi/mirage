@@ -468,14 +468,37 @@ ResidentExpertWindow& ResidentExpertWindow::operator=(ResidentExpertWindow&&) no
 ResidentExpertWindow::ResidentExpertWindow(std::unique_ptr<detail::ResidentWindowState> state) noexcept
     : state_(std::move(state)) {}
 bool ResidentExpertWindow::empty() const noexcept { return !state_; }
+// The launch carries an admitted node of the Window's domain: the node the
+// Window was prepared with, or another validated node of that domain (the
+// verify span's w-row node over the decode's Window: same domain, same pinned
+// blocks, its own buffers and workspace). The token bound is the package's
+// max_tokens or that node's row capacity (inputs[0].shape[0]), whichever is
+// larger: a Window runs from the node's workspace, not the pool's.
 void ResidentExpertWindow::launch(const ResidentLaunchV1& launch, void* device_status) const {
   if (!state_ || !launch.descriptor || !device_status ||
       (launch.device_position && !state_->runtime->catalog.kernel.resident_routed.supports_device_position) ||
       reinterpret_cast<std::uintptr_t>(device_status) % alignof(std::uint32_t) != 0 ||
       reinterpret_cast<std::uintptr_t>(device_status) > UINTPTR_MAX - sizeof(std::uint32_t) ||
-      !launch.tokens || launch.tokens > state_->runtime->catalog.kernel.max_tokens || !launch.stream ||
-      !matches(state_->runtime->validated_routed_nodes[state_->validation_index],
-               *launch.descriptor, state_->domain)) {
+      !launch.tokens || !launch.stream) {
+    throw RuntimeError(RuntimeErrorCode::unsupported_kernel,
+                       "Resident Window launch differs from its admitted contract");
+  }
+  const auto& descriptor = *launch.descriptor;
+  std::size_t capacity = 0;
+  if (descriptor.input_count != 0 && descriptor.inputs != nullptr && descriptor.inputs[0].rank >= 1 &&
+      descriptor.inputs[0].shape[0] > 0)
+    capacity = static_cast<std::size_t>(descriptor.inputs[0].shape[0]);
+  bool admitted = false;
+  {
+    std::lock_guard validation_lock(state_->runtime->routed_validation_mutex);
+    const auto& nodes = state_->runtime->validated_routed_nodes;
+    admitted = (state_->validation_index < nodes.size() &&
+                matches(nodes[state_->validation_index], descriptor, state_->domain)) ||
+               std::any_of(nodes.begin(), nodes.end(), [&](const auto& accepted) {
+                 return matches(accepted, descriptor, state_->domain);
+               });
+  }
+  if (!admitted || launch.tokens > std::max(state_->runtime->catalog.kernel.max_tokens, capacity)) {
     throw RuntimeError(RuntimeErrorCode::unsupported_kernel,
                        "Resident Window launch differs from its admitted contract");
   }

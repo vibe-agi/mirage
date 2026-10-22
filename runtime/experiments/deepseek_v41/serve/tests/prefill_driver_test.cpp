@@ -618,6 +618,40 @@ class ToyModel final : public sv::ModelPort {
     check(fenced_.erase(layer) == 1, "wait on a fence never recorded");
     store.fence_passed(layer);
   }
+  // M10: the span's FFN through "Windows" (the decode's Expert node: every
+  // block of the layer at hand, no set). Toy: window_layers picks the layers;
+  // route_device is the Router, window applies every routed owned Expert from
+  // the store's block (never acquired) and launches, finish_window combines
+  // through window_collective, end_span counts.
+  std::function<bool(std::uint32_t)> window_layers;
+  sv::CollectivePort* window_collective{};
+  std::uint64_t window_launches{}, span_ends{};
+  [[nodiscard]] bool window_layer(std::uint32_t layer) const override {
+    return window_layers && window_layers(layer);
+  }
+  void route_device(std::uint32_t layer, sv::RowInterval rows) override {
+    check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end, "route_device rows");
+    const sv::RowInterval interval[1] = {rows};
+    std::vector<std::uint32_t> counts(shape_.owned());
+    route(layer, std::span<const sv::RowInterval>(interval, 1), counts);
+  }
+  void window(std::uint32_t layer, sv::RowInterval rows) override {
+    check(ffn_layer_ == static_cast<std::int32_t>(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end,
+          "window of an unrouted layer");
+    for (std::size_t local = 0; local < counts_.size(); ++local) {
+      if (counts_[local] == 0) continue;
+      const auto id = static_cast<std::uint32_t>(rank_ * shape_.owned() + local);
+      expert(layer, id, store.token(layer, id));
+    }
+    launch(layer);
+    ++window_launches;
+  }
+  void finish_window(std::uint32_t layer, sv::RowInterval rows) override {
+    check(window_collective != nullptr, "toy window needs the collective");
+    const sv::RowInterval interval[1] = {rows};
+    combine(layer, std::span<const sv::RowInterval>(interval, 1), *window_collective);
+  }
+  void end_span() override { ++span_ends; }
   // M6: the toy main_hidden of a row at a target layer is a hash of the toy hc
   // stream (row.h) at that layer's input; the export checks the row holds
   // exactly the previous layer's output, as the real kernel's rows must.
@@ -1817,6 +1851,113 @@ void test_spans(World& world, std::span<const std::size_t> widths) {
               static_cast<unsigned long long>(cap_bound), static_cast<unsigned long long>(accounting_runs));
 }
 
+// M10: the span's FFN through Windows on part of the layers (the rest through
+// Lease sets, with resident-only misses): non-verify spans and verify spans
+// with every rollback equal stepwise; a Window layer acquires no set; end_span
+// runs once per span.
+void test_span_windows(World& world, std::span<const std::size_t> widths) {
+  const auto shape = shape_for(world);
+  const auto ranks = world.ranks();
+  const auto window_layer = [](std::uint32_t layer) { return layer % 3 != 1; };
+  std::uint32_t window_layers = 0;
+  for (std::uint32_t layer = 0; layer < shape.layers; ++layer) window_layers += window_layer(layer) ? 1 : 0;
+  const auto configure = [&](sv::PrefillConfig& config) {
+    config.window = shape.window;
+    config.super_chunk_rows = 256;
+    config.sub_chunk_rows = 64;
+    config.max_positions = shape.max_positions;
+    config.world = shape.world;
+  };
+  {
+    constexpr std::uint64_t prefix = 3, tokens = 21;
+    std::vector<std::uint64_t> got(ranks), want(ranks), logits_got(ranks), logits_want(ranks);
+    run_ranks(world, [&](std::uint32_t rank) {
+      ToyModel model(shape, rank, 256);
+      ToyCollective collective(world, rank);
+      model.window_collective = &collective;
+      model.window_layers = window_layer;
+      sv::PrefillConfig config;
+      configure(config);
+      sv::PrefillDriver driver(config, model, model.store, collective, model.checkpoints, shape.max_positions, 64);
+      const auto all = sv::synthetic_tokens(77, prefix + tokens, 1000);
+      for (std::uint64_t p = 0; p < prefix; ++p) model.decode(all[p], collective);
+      const auto start = model.state;
+      sv::LogitsView logits{};
+      for (std::uint64_t p = prefix; p < prefix + tokens; ++p) logits = model.decode(all[p], collective);
+      want[rank] = digest(model.state);
+      greedy(logits, &logits_want[rank]);
+      model.state = start;
+      sv::SpanResult last{};
+      std::size_t rows = 0, spans = 0;
+      const auto sets_before = model.store.set_acquires;
+      for (std::uint64_t p = prefix; p < prefix + tokens; p += rows) {
+        rows = std::min<std::size_t>(sv::max_span_rows, prefix + tokens - p);
+        last = driver.run_span({p, rows, false},
+                               std::span<const std::int64_t>(all).subspan(static_cast<std::size_t>(p), rows));
+        check(last.valid_rows == rows && last.usable_rows == rows && model.store.live_sets() == 0, "window span rows");
+        ++spans;
+      }
+      got[rank] = digest(model.state);
+      greedy(last.row(rows - 1, rows), &logits_got[rank]);
+      check(model.window_launches == spans * window_layers && model.span_ends == spans,
+            "window spans: launches or end_span calls differ");
+      check(model.store.set_acquires - sets_before <= spans * (shape.layers - window_layers),
+            "window spans: a Window layer acquired a set");
+    });
+    expect(got == want, "window spans: state differs from stepwise");
+    expect(logits_got == logits_want, "window spans: last-row logits differ from stepwise");
+  }
+  std::uint64_t checked = 0;
+  for (const std::uint64_t prefix : {0ULL, 11ULL, 97ULL})
+    for (const std::size_t w : widths)
+      for (std::size_t accepted = 1; accepted <= w; ++accepted) {
+        std::vector<std::uint64_t> got(ranks), want(ranks), row_got(ranks), row_want(ranks);
+        std::vector<std::size_t> usable_rows(ranks);
+        run_ranks(world, [&](std::uint32_t rank) {
+          ToyModel model(shape, rank, 256);
+          ToyCollective collective(world, rank);
+          model.rollback_collective = &collective;
+          model.window_collective = &collective;
+          model.window_layers = window_layer;
+          model.store.absent_one_in = 400;
+          sv::PrefillConfig config;
+          configure(config);
+          sv::PrefillDriver driver(config, model, model.store, collective, model.checkpoints, shape.max_positions, 64);
+          const auto all = sv::synthetic_tokens(static_cast<std::int64_t>(prefix * 13 + w + 5), prefix + w, 1000);
+          for (std::uint64_t p = 0; p < prefix; ++p) model.decode(all[p], collective);
+          const auto start = model.state;
+          const auto result = driver.run_span({prefix, w, true}, std::span<const std::int64_t>(all).subspan(prefix, w));
+          usable_rows[rank] = result.usable_rows;
+          check(model.window_launches == window_layers && model.span_ends == 1 && model.store.live_sets() == 0,
+                "window verify span: launches or end_span differ");
+          if (accepted <= result.usable_rows) {
+            greedy(result.row(accepted - 1, w), &row_got[rank]);
+            driver.rollback_span(accepted);
+            got[rank] = digest(model.state);
+            model.state = start;
+            sv::LogitsView logits{};
+            for (std::size_t i = 0; i < accepted; ++i) logits = model.decode(all[prefix + i], collective);
+            greedy(logits, &row_want[rank]);
+            want[rank] = digest(model.state);
+          } else {
+            driver.rollback_span(result.usable_rows);
+          }
+        });
+        for (std::uint32_t rank = 1; rank < ranks; ++rank)
+          expect(usable_rows[0] == usable_rows[rank], "window verify: ranks disagree on the usable rows");
+        if (accepted <= usable_rows[0]) {
+          ++checked;
+          const auto name = "window verify " + std::to_string(prefix) + "+" + std::to_string(w) + " accepted " +
+                            std::to_string(accepted);
+          expect(got == want, name + ": state differs from stepwise");
+          expect(row_got == row_want, name + ": the row's logits differ from the stepwise step's");
+        }
+      }
+  expect(checked > 0, "window verify untested");
+  std::printf("  span windows: %u of %u layers through Windows, verify rollbacks checked %llu\n", window_layers,
+              shape.layers, static_cast<unsigned long long>(checked));
+}
+
 void test_session_checkpoints() {
   FakeSession session;
   // Two V4.1-like layers: rings [4 rows], a ratio-2 tail, an append-only array
@@ -2293,6 +2434,7 @@ int main(int argc, char** argv) {
       test_probe(world);
       const std::array<std::size_t, 4> widths{1, 3, 5, 8};
       test_spans(world, widths);
+      test_span_windows(world, widths);
       test_session_checkpoints();
       test_adapters();
       test_colsplit_ownership(2);
@@ -2306,6 +2448,7 @@ int main(int argc, char** argv) {
       test_probe(world4);
       const std::array<std::size_t, 7> widths{1, 2, 3, 4, 5, 6, 8};
       test_spans(world4, widths);
+      test_span_windows(world4, widths);
       test_colsplit_ownership(4);
     }
   } catch (const std::exception& error) {

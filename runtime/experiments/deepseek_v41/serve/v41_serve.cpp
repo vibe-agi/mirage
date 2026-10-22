@@ -720,7 +720,14 @@ const Tp4ExpertKernel& require_tp4_expert_kernel(std::string_view kernel_id) {
 //   Tp4ExpertKernel launch completes every token's partial row (four group
 //   sums folded in rank order, then the column all-gather), with the shared
 //   Expert's rows fused in (its six operands are the routed node's).
-class OwnerStore final : public model::ExpertStorePort {
+// M10 (prefill::SpanWindowPort): the verify span's FFN runs through these same
+// Windows at w <= max_span_rows rows. Per target domain the store derives from
+// the Plan's capacity-1 Expert node a span node of max_span_rows rows (its own
+// buffer ids, the same six shared operands, workspace x rows) and validates it
+// with the Expert node at activation (before the first Lease seals validation);
+// the bindings launch it through the layer's Window (ResidentExpertWindow::
+// launch admits any validated node of the Window's domain).
+class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWindowPort {
  public:
   // Host scratch of the store (the Rule-H budget's expert_store_scratch term).
   static constexpr std::size_t additional_allocation_reserve = 64ULL << 20;
@@ -835,6 +842,10 @@ class OwnerStore final : public model::ExpertStorePort {
                      node->operands.data(), node->operands.size()};
       node->domain = {domain.layer_id, domain.expert_id_start, domain.expert_count, domain.top_k};
       nodes_.push_back(std::move(node));
+      // M10: the target domains' span nodes (the Windows are prepared later).
+      std::unique_ptr<OwnedNode> span;
+      if (tp4_kernel_ != nullptr && domain.layer_id < window_of_layer_.size()) span = derive_span_node(*nodes_.back());
+      span_nodes_.push_back(std::move(span));
     }
     keys_.reserve(bindings_.size());
     spec_keys_.reserve(12);
@@ -875,6 +886,22 @@ class OwnerStore final : public model::ExpertStorePort {
   }
   [[nodiscard]] std::size_t window_count() const noexcept { return windows_.size(); }
   [[nodiscard]] std::uint64_t window_dispatches() const noexcept { return window_dispatches_; }
+  [[nodiscard]] std::uint64_t span_window_dispatches() const noexcept { return span_window_dispatches_; }
+
+  // ---- prefill::SpanWindowPort (M10) ----
+  [[nodiscard]] const mirage::ResidentNodeDescriptorV1* span_node(std::uint32_t layer) const noexcept override {
+    if (windows_.empty() || layer >= window_of_layer_.size() || window_of_layer_[layer] == no_window) return nullptr;
+    const auto& span = span_nodes_[window_of_layer_[layer]];
+    return span ? &span->value : nullptr;
+  }
+  void launch(std::uint32_t layer, const mirage::ResidentLaunchV1& request, void* device_status) override {
+    const auto* node = span_node(layer);
+    require(node != nullptr && request.descriptor == node && request.tokens >= 1 &&
+                request.tokens <= prefill::max_span_rows && device_status != nullptr,
+            "V4.1 span Window launch differs from the admitted span node");
+    windows_[window_of_layer_[layer]].launch(request, device_status);
+    ++span_window_dispatches_;
+  }
 
   void begin_step(std::size_t, model::StreamHandle stream, bool) override {
     if (log_) log_->begin_step();
@@ -962,6 +989,17 @@ class OwnerStore final : public model::ExpertStorePort {
     const char* reason{};
     require(plugin().validate_node(instance_.get(), &node, &domain, &reason),
             reason == nullptr ? "V4.1 EP routed node rejected" : reason);
+    // M10: the domain's span node (the same Window, max_span_rows rows) is
+    // admitted together with the Plan's Expert node, while validation is open.
+    for (std::size_t index = 0; index < nodes_.size(); ++index) {
+      const auto& span = span_nodes_[index];
+      if (span == nullptr || nodes_[index]->domain.layer_id != domain.layer_id || node.operation_id == nullptr ||
+          std::string_view(nodes_[index]->operation_id) != std::string_view(node.operation_id))
+        continue;
+      local_.validate_routed_node(span->value, span->domain);
+      require(plugin().validate_node(instance_.get(), &span->value, &span->domain, &reason),
+              reason == nullptr ? "V4.1 span Window node rejected" : reason);
+    }
   }
 
   // MIRAGE_V41_COLLECTIVE_TIMING=1: GPU time of each decode routed FP32
@@ -1314,7 +1352,53 @@ class OwnerStore final : public model::ExpertStorePort {
   // Per Window: PackageRuntime's owner + 384 keys/bindings (~22 KB) and the
   // Plugin's bound (its host owner; the 3 KB address table is device memory).
   static constexpr std::size_t window_budget = 256U * 1024U;
+  // M10: the span node of a target domain from the Plan's Expert node: the
+  // ports' row dimension scaled from the node's capacity to max_span_rows
+  // (bytes with it), the workspace likewise, its own operation and buffer ids
+  // (suffix ".m10span"), the operands (Resident view ids) and domain unchanged.
+  static std::unique_ptr<OwnedNode> derive_span_node(const OwnedNode& source) {
+    constexpr std::string_view suffix = ".m10span";
+    auto span = std::make_unique<OwnedNode>();
+    const auto capacity = source.inputs.empty() || source.inputs[0].rank < 1 ? 0 : source.inputs[0].shape[0];
+    require(capacity >= 1 && static_cast<std::size_t>(capacity) <= prefill::max_span_rows &&
+                source.value.workspace_bytes % static_cast<std::size_t>(capacity) == 0,
+            "V4.1 span Window node needs a row-capacity Expert node");
+    const auto rows = static_cast<std::int64_t>(prefill::max_span_rows);
+    const auto scale = [&](const mirage::RuntimeTensorDescriptorV1& tensor) {
+      require(tensor.rank >= 1 && tensor.shape[0] == capacity && tensor.bytes % static_cast<std::size_t>(capacity) == 0,
+              "V4.1 span Window node port is not row-major by capacity");
+      auto scaled = tensor;
+      scaled.shape[0] = rows;
+      scaled.bytes = tensor.bytes / static_cast<std::size_t>(capacity) * static_cast<std::size_t>(rows);
+      return scaled;
+    };
+    const std::size_t ports = source.inputs.size() + source.outputs.size() + source.state.size();
+    require(source.ids.size() == ports + source.operands.size(), "V4.1 span Window node ids differ");
+    for (std::size_t id = 0; id < source.ids.size(); ++id)
+      span->ids.push_back(id < ports ? source.ids[id] + std::string(suffix) : source.ids[id]);
+    for (const auto& tensor : source.inputs) span->inputs.push_back(scale(tensor));
+    for (const auto& tensor : source.outputs) span->outputs.push_back(scale(tensor));
+    for (const auto& tensor : source.state) span->state.push_back(scale(tensor));
+    span->operands = source.operands;
+    std::size_t id = 0;
+    for (auto& tensor : span->inputs) tensor.buffer_id = span->ids[id++].c_str();
+    for (auto& tensor : span->outputs) tensor.buffer_id = span->ids[id++].c_str();
+    for (auto& tensor : span->state) tensor.buffer_id = span->ids[id++].c_str();
+    for (auto& operand : span->operands) operand.view_id = span->ids[id++].c_str();
+    span->operation_id = source.operation_id + std::string(suffix);
+    span->kernel_id = source.kernel_id;
+    span->target_sm = source.target_sm;
+    span->value = {span->operation_id.c_str(), span->kernel_id.c_str(), span->target_sm.c_str(),
+                   source.value.workspace_bytes / static_cast<std::size_t>(capacity) * static_cast<std::size_t>(rows),
+                   source.value.workspace_alignment, span->inputs.data(), span->inputs.size(),
+                   span->outputs.data(), span->outputs.size(), span->state.data(), span->state.size(),
+                   span->operands.data(), span->operands.size()};
+    span->domain = source.domain;
+    return span;
+  }
   std::vector<std::unique_ptr<OwnedNode>> nodes_;
+  std::vector<std::unique_ptr<OwnedNode>> span_nodes_;  // M10: one per nodes_ entry (null: none)
+  std::uint64_t span_window_dispatches_{};
   std::vector<mirage::ResidentExpertWindow> windows_;
   std::array<std::size_t, 40> window_of_layer_ = [] {
     std::array<std::size_t, 40> table{};
@@ -2816,6 +2900,8 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
                                     activation};
   // The decode Windows hold their Demand slots for the store's lifetime.
   inputs.reserved_demand_slots = rank.store ? rank.store->window_count() : 0;
+  // M10: the span mode runs its FFN through those Windows when they exist.
+  inputs.span_windows = rank.store && rank.store->window_count() != 0 ? rank.store.get() : nullptr;
   return inputs;
 }
 

@@ -290,6 +290,14 @@ cudaError_t mirage_v41_prefill_ffn_partial(MirageV41PrefillFfn* ffn, float** y, 
 cudaError_t mirage_v41_prefill_ffn_finish(MirageV41PrefillFfn* ffn, const MirageV41PrefillHc* hc,
                                           void* branch, cudaStream_t stream);
 
+// finish() of a layer computed outside the context (M10: a verify span's layer
+// through the TP4 decode Window): partial FP32 [rows][5120] = the complete
+// routed sum (every rank's columns, the official fold), shared BF16 [rows]
+// [5120]; compact row i is super-chunk row i of hc. The same kernel and bits
+// as finish(); no context state is read or ended.
+cudaError_t mirage_v41_prefill_ffn_finish_rows(const float* partial, const void* shared, int rows,
+                                               const MirageV41PrefillHc* hc, cudaStream_t stream);
+
 // Test / diagnostic view of the current layer's device buffers (compact rows;
 // pairs ordered by (owned Expert, row); h / h_scale hold the last launch in
 // launch-local rows, pair_out is the ring: pair p in slot p % max_wave_pairs).

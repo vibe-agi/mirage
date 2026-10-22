@@ -38,6 +38,8 @@
 
 namespace mirage {
 class PackageRuntime;
+struct ResidentNodeDescriptorV1;  // mirage/kernel_plugin.hpp
+struct ResidentLaunchV1;
 }
 namespace mirage::model_runtime_candidate {
 class ModelRuntime;
@@ -83,6 +85,31 @@ struct CollectiveHooks final {
   bool (*broadcast)(void*, const void*, void*, std::size_t, std::uint32_t, void*) noexcept {};
 };
 
+// M10: the serve's prepared device-routed Expert Windows of the TP4 target
+// (v41_serve OwnerStore, layers 0..39), offered to the span mode. Per target
+// layer the serve admits, next to the decode's capacity-1 Expert node, a
+// span node of max_span_rows rows over the same domain and operands:
+//   inputs  [0] ffn_input BF16 [cap, 5120], [1] route_ids INT32 [cap, 6],
+//           [2] route_weights FP32 [cap, 6]   (rows 0..w-1 used, tokens = w)
+//   outputs [0] routed partial FP32 [cap, 5120] (the complete fold of every
+//           rank's columns), [1] shared BF16 [cap, 5120]
+//   resident operands: the layer's six shared-Expert tensors in the node's
+//           order, each named by its Resident view id (the bindings resolve
+//           the pointers from the view ids; no order is assumed)
+//   workspace cap x mxfp4_colsplit4_workspace_bytes_per_token, 256-aligned.
+// launch() enqueues the w-row launch through the layer's Window on
+// launch.stream (two in-place all-gathers on the TP collective: every rank
+// calls it in the same order); `device_status` is a device uint32, zero at
+// the span's start, that the kernels OR failure bits into (1 invalid route, 2
+// nonfinite group sum); the caller reads it after the span.
+class SpanWindowPort {
+ public:
+  virtual ~SpanWindowPort() = default;
+  // The admitted span node of target layer `layer`; nullptr: no Window there.
+  [[nodiscard]] virtual const mirage::ResidentNodeDescriptorV1* span_node(std::uint32_t layer) const noexcept = 0;
+  virtual void launch(std::uint32_t layer, const mirage::ResidentLaunchV1& launch, void* device_status) = 0;
+};
+
 struct PrefillGateInputs final {
   std::uint32_t rank{};                                       // TP rank = Expert owner
   model_runtime_candidate::ModelRuntime* runtime{};           // this rank's activated Plan
@@ -96,6 +123,9 @@ struct PrefillGateInputs final {
   // Demand slots the decode's prepared Windows hold permanently (TP4): the
   // span mode's Lease sets come out of the remainder.
   std::size_t reserved_demand_slots{};
+  // M10: the serve's Windows for the span mode (nullptr: the Lease-set path).
+  // Outlives the binding. MIRAGE_V41_SPAN_WINDOWS=0 ignores it.
+  SpanWindowPort* span_windows{};
 };
 
 // Serving (v41_serve --serve-session): this rank's layer-major prefill over an
