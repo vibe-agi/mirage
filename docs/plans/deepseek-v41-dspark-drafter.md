@@ -321,5 +321,14 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   reduction order is derived from torch's reduce-kernel configuration, not measured; the M1 trace
   comparison (`rows equal the reference's main_hidden`) is the gate. Not covered: the joint multi-bank
   decode driver (`joint_prepare` rows), and NaN payloads (`cvt.rn` canonical NaN vs c10's 0x7FC0).
+- **M5 (memory, branch `dspark/m5-rebudget`):** *done in code; host procedure in
+  `docs/plans/deepseek-v41-dspark-m5-rebind.md`.* Three resident banks, 44 demand slots (three verify-span
+  Lease sets), `dspark_drafter_reserve` 2,368,809,576 B per rank derived by
+  `deepseek_v41_dspark_plan.deepseek_v41_dspark_reserve_bytes` from this Plan (394,240 B of session state per
+  slot × 3, the M2 pack and arena, the M6 export, 64 MiB margin) and pinned in the profile and both
+  admissions. The drafter ModelRuntime must fit the reserve; M9 measures the real footprint (the margin is
+  thin against CUDA graphs per (e, k) shape and the 16 collectives per draft step) and the cascade is repeated
+  with a larger pin if it does not. The M6 Plan change re-points the target's Resident index
+  (`build_package.py --phase tp4-reseal-resident`), as anticipated above for the drafter's own pack.
 - **M9 / upstream:** the official confidence head returns a logit; the cap above assumes the reference
   stacks apply a sigmoid before `conf:0.1`. Confirm against SGLang's DSpark scheduler before tuning.
