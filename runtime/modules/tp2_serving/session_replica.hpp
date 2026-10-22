@@ -43,6 +43,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -55,6 +56,28 @@ enum class SessionStdioMode { serial_v2, cursor_v3, cursor_v4 };
 
 // Checkpoint kinds on the link (the state store's enum values).
 inline constexpr std::int64_t checkpoint_turn = 1, checkpoint_shared_prefix = 2;
+
+// The DSpark drafter's view of one committed row set (ReplicaHooks::draft;
+// docs/plans/deepseek-v41-dspark-drafter.md §5.1): the rows at positions
+// [anchor - rows + 1, anchor] of `slot` were just committed (the model clamps
+// rows to its window and takes the last ones). `token` is the token the target
+// drew at the anchor (the next input) when `want`; otherwise the token fed at
+// the anchor, a stand-in: only the window update matters then and the drafts
+// are discarded. The reply holds the drafts for anchor + 2, anchor + 3, ... and
+// their confidence logits c_i (for drafts[i]); count 0 = no drafts.
+inline constexpr std::size_t max_draft_rows = 8;
+struct ReplicaDraftRequest final {
+  std::size_t slot{};
+  std::uint64_t anchor{};
+  std::int64_t token{};
+  std::size_t rows{};
+  bool want{};
+};
+struct ReplicaDraft final {
+  std::size_t count{};
+  std::array<std::int64_t, max_draft_rows> drafts{};
+  std::array<float, max_draft_rows> confidence{};
+};
 
 struct ReplicaHooks final {
   // Pipeline opt-in: one reply after the follower's complete local + remote
@@ -122,6 +145,17 @@ struct ReplicaHooks final {
   // (accepted bound before caller stop/truncation, verify rows, first draft hit).
   // Inputs must be rank-invariant; AdaptiveSpec uses them for k / SPEC_FAULT.
   std::function<void(std::size_t accepted, std::size_t rows, bool draft_hit)> on_verify_stats;
+  // The DSpark drafter (optional; all four or none; needs verify/commit). Every
+  // rank runs them on the frames rank 0 flags with session_draft and on the
+  // paired state operations, so its drafter state follows the target's.
+  // draft: the draft step over a committed row set (ReplicaDraftRequest).
+  std::function<ReplicaDraft(const ReplicaDraftRequest&)> draft;
+  // Positions >= `position` leave `slot`'s window (truncate, rollback; 0 empties it).
+  std::function<void(std::size_t slot, std::uint64_t position)> draft_truncate;
+  // `to` takes `from`'s window below `position` (fork; 0 empties it).
+  std::function<void(std::size_t from, std::size_t to, std::uint64_t position)> draft_fork;
+  // `slot`'s window empties (reset).
+  std::function<void(std::size_t slot)> draft_clear;
   // Model-defined commands (session_model): rank 0 calls
   // SessionReplica::send_model and acts locally; rank 1 runs `extension` with
   // the assembled command.
@@ -137,15 +171,21 @@ class SessionReplica final {
 
   // `link`: rank 0's link to the followers (null on a follower and on a single rank).
   SessionReplica(States& states, ControlLink* link, ReplicaHooks hooks)
-      : states_(states), link_(link), hooks_(std::move(hooks)) {
+      : states_(states), link_(link), hooks_(std::move(hooks)), drafts_(states.slot_count()) {
     require(static_cast<bool>(hooks_.position) && static_cast<bool>(hooks_.poisoned) &&
                 static_cast<bool>(hooks_.step) && hooks_.max_run_tokens >= 1 &&
                 (hooks_.max_run_tokens == 1 || static_cast<bool>(hooks_.chunk) ||
                  static_cast<bool>(hooks_.prefill)),
             "session replica hooks differ");
+    const auto draft_hooks = static_cast<int>(static_cast<bool>(hooks_.draft)) +
+                             static_cast<int>(static_cast<bool>(hooks_.draft_truncate)) +
+                             static_cast<int>(static_cast<bool>(hooks_.draft_fork)) +
+                             static_cast<int>(static_cast<bool>(hooks_.draft_clear));
+    require(draft_hooks == 0 || (draft_hooks == 4 && can_speculate() && hooks_.state_snapshot),
+            "DSpark drafter hooks require all four, the verify path and a resident bank");
     if (hooks_.require_command_completion)
       require(hooks_.state_snapshot && hooks_.command_abort && states_.slot_count() == 4 &&
-                  !hooks_.max_joint_rows && !hooks_.verify && !hooks_.commit,
+                  !hooks_.max_joint_rows && !hooks_.verify && !hooks_.commit && !hooks_.draft,
               "command completion requires four resident banks and scalar execution");
     if (hooks_.max_joint_rows || hooks_.joint_step || hooks_.joint_abort)
       require(hooks_.state_snapshot && hooks_.joint_step && hooks_.joint_abort &&
@@ -173,6 +213,52 @@ class SessionReplica final {
   [[nodiscard]] std::uint64_t usable_rows() const noexcept { return usable_rows_; }
   [[nodiscard]] std::uint64_t draft_hits() const noexcept { return draft_hits_; }
   [[nodiscard]] const ReplicaHooks& hooks() const noexcept { return hooks_; }
+  // DSpark (docs/plans/deepseek-v41-dspark-drafter.md §5): this rank holds the
+  // drafter; the negotiated bank says every rank does (feature bit dspark); rank
+  // 0 turned drafting on (enable_dspark after negotiate()).
+  [[nodiscard]] bool can_draft() const noexcept {
+    return static_cast<bool>(hooks_.draft) && static_cast<bool>(hooks_.draft_truncate) &&
+           static_cast<bool>(hooks_.draft_fork) && static_cast<bool>(hooks_.draft_clear);
+  }
+  [[nodiscard]] bool dspark_available() const noexcept {
+    return bank_ && (bank_->features & resident_protocol::dspark) != 0 && can_draft();
+  }
+  [[nodiscard]] bool dspark_enabled() const noexcept { return dspark_on_; }
+  // Rank 0, after negotiate(): from now on every RUN / PREFILL / COMMIT carries
+  // session_draft (every rank runs the draft step over the committed rows) and
+  // dspark_inputs() offers the drafts; fails closed unless every rank
+  // advertised the drafter and the verify path.
+  void enable_dspark(const DsparkScheduleConfig& config) {
+    require(bank_.has_value(), "DSpark needs a negotiated resident bank");
+    require(dspark_available() && can_speculate(),
+            "DSpark needs the drafter and the verify path on every rank (feature bit dspark)");
+    require(!dspark_on_, "DSpark already enabled");
+    schedule_.emplace(config);
+    dspark_on_ = true;
+  }
+  [[nodiscard]] const DsparkSchedule* dspark_schedule() const noexcept {
+    return schedule_ ? &*schedule_ : nullptr;
+  }
+  [[nodiscard]] std::uint64_t dspark_verifies() const noexcept { return dspark_verifies_; }
+  [[nodiscard]] std::uint64_t dspark_kept() const noexcept { return dspark_kept_; }
+  [[nodiscard]] std::array<std::uint64_t, DsparkSchedule::max_k + 1> dspark_k_histogram() const noexcept {
+    return dspark_k_hist_;
+  }
+  // DSpark counters: verifies drafted by DSpark, committed tokens per such
+  // verify, the chosen k histogram (k = 0: the drafts were not worth a verify),
+  // per draft position the agreement of d_j with t_{j-1} (tested until the
+  // first mismatch), and the T(k) estimates (rank 0).
+  void describe_dspark(std::ostream& out) const {
+    out << "dspark_verifies=" << dspark_verifies_ << " dspark_kept=" << dspark_kept_ << " tokens_per_verify="
+        << (dspark_verifies_ ? static_cast<double>(dspark_kept_) / static_cast<double>(dspark_verifies_) : 0.0)
+        << " k_hist=[";
+    for (std::size_t k = 0; k < dspark_k_hist_.size(); ++k) out << (k ? "," : "") << dspark_k_hist_[k];
+    out << "] agree=[";
+    for (std::size_t j = 1; j <= DsparkSchedule::max_k; ++j)
+      out << (j > 1 ? "," : "") << dspark_agree_[j] << '/' << dspark_tested_[j];
+    out << ']';
+    if (schedule_) { out << ' '; schedule_->describe(out); }
+  }
   // With chunked prefill a run of up to the chunk capacity is one state-only
   // chunk (plus the last token as an ordinary step when a token is due).
   [[nodiscard]] std::size_t max_run_tokens() const {
@@ -304,6 +390,7 @@ class SessionReplica final {
     const bool full = zero_all || hooks_.poisoned();
     send(session_reset, full ? session_full_reset : 0U, {static_cast<std::int64_t>(slot)});
     states_.reset(slot, full);
+    draft_reset(slot);
     last_token_ = -1;
     complete_bank();
   }
@@ -318,6 +405,7 @@ class SessionReplica final {
     send(session_fork, 0,
          {static_cast<std::int64_t>(target), static_cast<std::int64_t>(source), static_cast<std::int64_t>(from)});
     states_.fork(target, source, from);
+    draft_fork(source, target, from);
     last_token_ = -1;
     complete_bank();
     return from;
@@ -333,6 +421,7 @@ class SessionReplica final {
     const auto restored = states_.best(slot, position);
     send(session_truncate, 0, {static_cast<std::int64_t>(restored)});
     states_.restore(restored);
+    draft_truncate(slot, restored);
     last_token_ = -1;
     complete_bank();
     return restored;
@@ -422,12 +511,17 @@ class SessionReplica final {
   // Returns t_0; the rows the acceptance rule keeps are served by
   // take_pending() while the caller feeds exactly the drafted inputs, and are
   // committed (with the unused rows dropped) by the first other call.
+  // `dspark`: the inputs are the drafts dspark_inputs() returned for this slot
+  // and token (the VERIFY frame then carries session_draft and every follower
+  // checks them against its own drafter's).
   std::int64_t verify(std::size_t slot, std::span<const std::int64_t> inputs,
-                      const std::optional<SamplingWords>& sampling) {
+                      const std::optional<SamplingWords>& sampling, bool dspark = false) {
     CompletionScope completion_scope(*this);
+    const auto begin = Clock::now();
     select(slot);
     require(can_speculate() && inputs.size() >= 2 && position() + 1 <= states_.capacity(slot),
             "speculative verify differs");
+    require(!dspark || dspark_on_, "DSpark verify without DSpark enabled");
     if (const auto kind = states_.wanted(position())) {
       send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
       states_.checkpoint(*kind);
@@ -438,6 +532,7 @@ class SessionReplica final {
     rows = std::min<std::size_t>(rows, states_.next_boundary(at, at + rows) - at);
     if (rows < 2) return step(inputs[0], true, sampling);
     const auto used = inputs.first(rows);
+    if (dspark) require(drafts_match(slot, at, used), "DSpark drafts differ from the slot's draft step");
     const bool sample = sampling.has_value();
     const bool check = last_token_ >= 0;
     payload_.assign(1, static_cast<std::int64_t>(rows));
@@ -445,17 +540,50 @@ class SessionReplica final {
     if (check) payload_.push_back(last_token_);
     if (sample) payload_.insert(payload_.end(), sampling->begin(), sampling->end());
     // Resident banks must envelope VERIFY; legacy peers still get the raw opcode.
-    transmit(session_verify, (check ? session_check_greedy : 0U) | (sample ? session_sample : 0U), at,
-             payload_);
+    transmit(session_verify,
+             (check ? session_check_greedy : 0U) | (sample ? session_sample : 0U) | (dspark ? session_draft : 0U),
+             at, payload_);
     last_token_ = -1;
+    drafts_.at(slot).reset();  // the slot's state moves: provisional rows
     auto drawn = hooks_.verify(used, sampling);
     require(!drawn.empty() && drawn.size() <= rows, "verify returned no rows");
-    pending_.emplace(Pending{slot, std::vector<std::int64_t>(used.begin(), used.end()), std::move(drawn), 0, 1});
+    pending_.emplace(Pending{slot, std::vector<std::int64_t>(used.begin(), used.end()), std::move(drawn), 0, 1,
+                             dspark, 0.0});
     observe_verify();
     ++steps_;
     complete_bank();
+    pending_->ms = ms_since(begin);
     if (on_token_step) on_token_step();
     return pending_->drawn[0];
+  }
+  // Rank 0 with DSpark on: the verify inputs [token, d_1 .. d_k] for the slot's
+  // next step when `token` (the token the engine feeds next) is the one the
+  // slot's last draft step anchored on, k by the throughput rule under the
+  // replica's caps (max_verify_rows, the slot's capacity, the next checkpoint
+  // boundary). Returns the input count (0: no verify; the ordinary step, which
+  // still runs the draft step). A pending verify of the slot is committed first
+  // (its draft step then produced the drafts this call reads).
+  std::size_t dspark_inputs(std::size_t slot, std::int64_t token, std::vector<std::int64_t>& inputs) {
+    CompletionScope completion_scope(*this);
+    inputs.clear();
+    if (!dspark_on_) return 0;
+    select(slot);
+    const auto at = position();
+    const auto& drafts = drafts_.at(slot);
+    if (!drafts || drafts->anchor + 1 != at || drafts->token != token || drafts->count == 0 ||
+        at + 1 > states_.capacity(slot))
+      return 0;
+    std::size_t rows = std::min({hooks_.max_verify_rows, static_cast<std::size_t>(states_.capacity(slot) - at),
+                                 drafts->count + 1});
+    rows = std::min<std::size_t>(rows, states_.next_boundary(at, at + rows) - at);
+    if (rows < 2) return 0;
+    const auto k = schedule_->choose({drafts->drafts.data(), drafts->count},
+                                     {drafts->confidence.data(), drafts->count}, rows - 1);
+    ++dspark_k_hist_.at(k);
+    if (k == 0) return 0;
+    inputs.push_back(token);
+    inputs.insert(inputs.end(), drafts->drafts.begin(), drafts->drafts.begin() + static_cast<std::ptrdiff_t>(k));
+    return inputs.size();
   }
   // The token a sequential step would return for `token` at the slot's
   // position, when it is the next drafted input the last verify already ran
@@ -473,16 +601,26 @@ class SessionReplica final {
     CompletionScope completion_scope(*this);
     require_negotiated();
     if (!pending_) return;
+    const auto begin = Clock::now();
     const auto kept = pending_->served;
     payload_.assign(1, static_cast<std::int64_t>(kept));
     payload_.insert(payload_.end(), pending_->drawn.begin(),
                     pending_->drawn.begin() + static_cast<std::ptrdiff_t>(kept));
-    transmit(session_commit, 0, position(), payload_);
+    const bool draft = dspark_on_;
+    transmit(session_commit, draft ? session_draft : 0U, position(), payload_);
     const auto last = pending_->drawn[kept - 1];
+    const bool dspark = pending_->dspark;
+    const auto k = pending_->inputs.size() - 1;
+    const auto verify_ms = pending_->ms;
     pending_.reset();
     hooks_.commit(kept);
     kept_rows_ += kept;
     last_token_ = last;
+    if (dspark) {
+      dspark_kept_ += kept;
+      if (schedule_) schedule_->observe_step(k, verify_ms + ms_since(begin));
+    }
+    if (draft) run_draft(last, kept, true);
     complete_bank();
   }
 
@@ -494,6 +632,7 @@ class SessionReplica final {
     resolve();
     transmit(session_model, flags, position(), values);
     last_token_ = -1;
+    drafts_.at(states_.active()).reset();
   }
 
   // Synchronous extension boundary: the caller may capture a local result.
@@ -505,6 +644,7 @@ class SessionReplica final {
     resolve();
     transmit(session_model, flags, position(), values);
     last_token_ = -1;
+    drafts_.at(states_.active()).reset();
     local();
     complete_bank();
   }
@@ -576,6 +716,7 @@ class SessionReplica final {
                 "session reset differs");
         states_.reset(static_cast<std::size_t>(values[0]),
                       (command.flags & session_full_reset) != 0);
+        draft_reset(static_cast<std::size_t>(values[0]));
         last_token_ = -1;
         complete_bank();
         continue;
@@ -607,6 +748,8 @@ class SessionReplica final {
                 "session fork differs");
         states_.fork(static_cast<std::size_t>(values[0]), static_cast<std::size_t>(values[1]),
                      static_cast<std::uint64_t>(values[2]));
+        draft_fork(static_cast<std::size_t>(values[1]), static_cast<std::size_t>(values[0]),
+                   static_cast<std::uint64_t>(values[2]));
         last_token_ = -1;
         complete_bank();
         continue;
@@ -615,6 +758,7 @@ class SessionReplica final {
         require(values.size() == 1 && values[0] >= 0 && command.flags == 0,
                 "session truncate differs");
         states_.restore(static_cast<std::uint64_t>(values[0]));
+        draft_truncate(states_.active(), static_cast<std::uint64_t>(values[0]));
         last_token_ = -1;
         complete_bank();
         continue;
@@ -632,22 +776,25 @@ class SessionReplica final {
         require(static_cast<bool>(hooks_.extension), "session model command has no handler");
         hooks_.extension(command);
         last_token_ = -1;
+        drafts_.at(states_.active()).reset();
         complete_bank();
         continue;
       }
       if (command.opcode == session_prefill) {
         require(static_cast<bool>(hooks_.prefill) && !values.empty() && values[0] >= 0 &&
                     static_cast<std::uint64_t>(values[0]) * 2 + 1 < values.size() &&
-                    command.flags == 0,
+                    (command.flags & ~session_draft) == 0,
                 "session prefill differs (both ranks need the same prefill setting)");
         const auto count = static_cast<std::size_t>(values[0]);
         checkpoints_.clear();
         for (std::size_t index = 0; index < count; ++index)
           checkpoints_.emplace_back(static_cast<std::uint64_t>(values[1 + 2 * index]),
                                     values[2 + 2 * index]);
-        hooks_.prefill(std::span<const std::int64_t>(values).subspan(1 + 2 * count),
-                       checkpoints_);
+        const auto body = std::span<const std::int64_t>(values).subspan(1 + 2 * count);
+        drafts_.at(states_.active()).reset();
+        hooks_.prefill(body, checkpoints_);
         last_token_ = -1;
+        if (command.flags & session_draft) run_draft(body.back(), body.size(), false);
         ++steps_;
         complete_bank();
         continue;
@@ -655,15 +802,23 @@ class SessionReplica final {
       if (command.opcode == session_verify) {
         const bool vcheck = (command.flags & session_check_greedy) != 0;
         const bool vsample = (command.flags & session_sample) != 0;
+        const bool vdraft = (command.flags & session_draft) != 0;
         require(can_speculate() && !values.empty() && values[0] >= 2 &&
                     static_cast<std::size_t>(values[0]) <= hooks_.max_verify_rows &&
                     values.size() == 1U + static_cast<std::size_t>(values[0]) + (vcheck ? 1U : 0U) +
                                          (vsample ? 3U : 0U) &&
-                    (command.flags & ~(session_check_greedy | session_sample)) == 0 && !pending_,
+                    (command.flags & ~(session_check_greedy | session_sample | session_draft)) == 0 && !pending_,
                 "session verify differs (both ranks need the same speculation setting)");
         const auto rows = static_cast<std::size_t>(values[0]);
         const auto inputs = std::span<const std::int64_t>(values).subspan(1, rows);
         if (vcheck) require(values[1 + rows] == last_token_, "TP2 ranks drew different tokens");
+        // DSpark: rank 0's drafts must equal this rank's (rank-identical inputs
+        // and arithmetic); k is rank 0's choice (its own step times).
+        if (vdraft) {
+          require(dspark_available(), "session verify carries DSpark drafts without the drafter");
+          require(drafts_match(states_.active(), command.position, inputs), "DSpark drafts differ between ranks");
+        }
+        drafts_.at(states_.active()).reset();
         std::optional<SamplingWords> words;
         if (vsample) {
           words.emplace();
@@ -673,7 +828,7 @@ class SessionReplica final {
         auto drawn = hooks_.verify(inputs, words);
         require(!drawn.empty() && drawn.size() <= rows, "verify returned no rows");
         pending_.emplace(Pending{states_.active(), std::vector<std::int64_t>(inputs.begin(), inputs.end()),
-                                 std::move(drawn), 0, 0});
+                                 std::move(drawn), 0, 0, vdraft, 0.0});
         observe_verify();
         ++steps_;
         complete_bank();
@@ -682,16 +837,20 @@ class SessionReplica final {
       if (command.opcode == session_commit) {
         require(pending_.has_value() && !values.empty() && values[0] >= 1 &&
                     static_cast<std::size_t>(values[0]) <= pending_->bound &&
-                    values.size() == 1U + static_cast<std::size_t>(values[0]) && command.flags == 0,
+                    values.size() == 1U + static_cast<std::size_t>(values[0]) &&
+                    (command.flags & ~session_draft) == 0,
                 "session commit differs");
         const auto kept = static_cast<std::size_t>(values[0]);
         require(std::equal(values.begin() + 1, values.end(), pending_->drawn.begin()),
                 "TP2 ranks drew different tokens");
         const auto last = pending_->drawn[kept - 1];
+        const bool dspark = pending_->dspark;
         pending_.reset();
         hooks_.commit(kept);
         kept_rows_ += kept;
+        if (dspark) dspark_kept_ += kept;
         last_token_ = last;
+        if (command.flags & session_draft) run_draft(last, kept, true);
         complete_bank();
         continue;
       }
@@ -707,12 +866,14 @@ class SessionReplica final {
       const bool check = (command.flags & session_check_greedy) != 0;
       const bool sample = (command.flags & session_sample) != 0;
       const bool want = (command.flags & session_want_greedy) != 0;
-      require(command.opcode == session_run && (command.flags & ~7U) == 0 &&
+      const bool draft = (command.flags & session_draft) != 0;
+      require(command.opcode == session_run && (command.flags & ~15U) == 0 &&
                   values.size() == 1U + (check ? 1U : 0U) + (sample ? 3U : 0U) &&
                   (!sample || want),
               "session follower command differs");
       if (check) require(values[1] == last_token_, "TP2 ranks drew different tokens");
       require(!sample || can_sample(), "session follower cannot sample");
+      drafts_.at(states_.active()).reset();
       auto token = hooks_.step(values[0], want);
       if (sample) {
         SamplingWords words{};
@@ -720,6 +881,7 @@ class SessionReplica final {
         token = hooks_.draw(words, position());
       }
       last_token_ = want ? token : -1;
+      if (draft) run_draft(want ? token : values[0], 1, want);
       ++steps_;
       complete_bank();
     }
@@ -776,12 +938,72 @@ class SessionReplica final {
     verify_rows_ += rows;
     usable_rows_ += pending_->drawn.size();
     if (draft_hit) ++draft_hits_;
-    if (verifies_ % 64 == 0)  // progress while serving (the close line has the totals)
-      std::fprintf(stderr, "[v41-speculation] verifies=%llu rows=%llu kept=%llu usable=%llu draft_hits=%llu\n",
+    if (pending_->dspark) {
+      // Draft position j (input d_j) against t_{j-1}, until the first mismatch
+      // (rows past it saw a wrong input) or the first unusable row.
+      ++dspark_verifies_;
+      const auto usable = pending_->drawn.size();
+      for (std::size_t j = 1; j < rows && j <= usable && j <= DsparkSchedule::max_k; ++j) {
+        ++dspark_tested_[j];
+        if (pending_->inputs[j] != pending_->drawn[j - 1]) break;
+        ++dspark_agree_[j];
+      }
+    }
+    if (verifies_ % 64 == 0) {  // progress while serving (the close line has the totals)
+      std::fprintf(stderr, "[v41-speculation] verifies=%llu rows=%llu kept=%llu usable=%llu draft_hits=%llu",
                    static_cast<unsigned long long>(verifies_), static_cast<unsigned long long>(verify_rows_),
                    static_cast<unsigned long long>(kept_rows_), static_cast<unsigned long long>(usable_rows_),
                    static_cast<unsigned long long>(draft_hits_));
+      if (dspark_verifies_ != 0) {
+        std::ostringstream line;
+        line << ' ';
+        describe_dspark(line);
+        std::fputs(line.str().c_str(), stderr);
+      }
+      std::fputc('\n', stderr);
+    }
     if (hooks_.on_verify_stats) hooks_.on_verify_stats(pending_->bound, rows, draft_hit);
+  }
+
+  // ---- DSpark draft steps and the paired drafter state operations (both ranks)
+  using Clock = std::chrono::steady_clock;
+  static double ms_since(Clock::time_point begin) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+  }
+  // The draft step over the `rows` just committed on the active slot: the
+  // drafter's window update and, when a token was drawn (`want`), the drafts
+  // the slot's next step may verify. Rank 0 times it for the k rule.
+  void run_draft(std::int64_t token, std::size_t rows, bool want) {
+    require(dspark_available(), "session draft without the DSpark drafter on every rank");
+    const auto slot = states_.active();
+    const auto at = position();
+    require(rows >= 1 && at >= rows, "session draft rows differ");
+    const auto begin = Clock::now();
+    const auto result = hooks_.draft({slot, at - 1, token, rows, want});
+    if (schedule_) schedule_->observe_draft(ms_since(begin));
+    require(result.count <= max_draft_rows, "draft step returned too many rows");
+    auto& drafts = drafts_.at(slot);
+    drafts.reset();
+    if (want && result.count != 0) drafts = Drafts{at - 1, token, result.count, result.drafts, result.confidence};
+  }
+  // The drafts for `slot` at position `at` with inputs [t, d_1 .. d_k]?
+  [[nodiscard]] bool drafts_match(std::size_t slot, std::uint64_t at, std::span<const std::int64_t> inputs) const {
+    const auto& drafts = drafts_.at(slot);
+    return drafts && drafts->anchor + 1 == at && !inputs.empty() && inputs[0] == drafts->token &&
+           inputs.size() - 1 <= drafts->count &&
+           std::equal(inputs.begin() + 1, inputs.end(), drafts->drafts.begin());
+  }
+  void draft_reset(std::size_t slot) {
+    drafts_.at(slot).reset();
+    if (dspark_available()) hooks_.draft_clear(slot);
+  }
+  void draft_truncate(std::size_t slot, std::uint64_t at) {
+    drafts_.at(slot).reset();
+    if (dspark_available()) hooks_.draft_truncate(slot, at);
+  }
+  void draft_fork(std::size_t source, std::size_t target, std::uint64_t at) {
+    drafts_.at(target).reset();
+    if (dspark_available()) hooks_.draft_fork(source, target, at);
   }
 
   void require(bool condition, const std::string& why) const {
@@ -815,6 +1037,7 @@ class SessionReplica final {
                     (hooks_.chunk ? resident_protocol::chunk : 0) |
                     (hooks_.draw ? resident_protocol::sampling : 0);
     if (want_spec) bank.features |= resident_protocol::speculate;
+    if (can_draft()) bank.features |= resident_protocol::dspark;
     if (hooks_.max_joint_rows) {
       bank.version = 2;
       bank.max_joint_rows = hooks_.max_joint_rows;
@@ -987,10 +1210,13 @@ class SessionReplica final {
         payload_.push_back(kind);
       }
       payload_.insert(payload_.end(), body.begin(), body.end());
-      transmit(session_prefill, 0, begin, payload_);
+      transmit(session_prefill, dspark_on_ ? session_draft : 0U, begin, payload_);
     }
+    drafts_.at(states_.active()).reset();
     hooks_.prefill(body, checkpoints_);
     last_token_ = -1;
+    // The window update of the body's last rows (no token drawn: no drafts).
+    if (dspark_on_) run_draft(body.back(), body.size(), false);
     complete_bank();
     ++steps_;
     return body.size();
@@ -1003,7 +1229,8 @@ class SessionReplica final {
     CompletionScope completion_scope(*this);
     const bool sample = want_token && sampling.has_value();
     const bool traced = step_trace_.enabled();
-    const auto trace_begin = traced ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool draft = dspark_on_;
+    const auto trace_begin = traced || draft ? Clock::now() : Clock::time_point{};
     if (link_ || bank_) {
       std::array<std::int64_t, 5> values{token};
       std::size_t count = 1;
@@ -1015,15 +1242,21 @@ class SessionReplica final {
       }
       transmit(session_run,
                   (want_token ? session_want_greedy : 0U) | (check ? session_check_greedy : 0U) |
-                      (sample ? session_sample : 0U),
+                      (sample ? session_sample : 0U) | (draft ? session_draft : 0U),
                   position(), std::span<const std::int64_t>(values.data(), count));
     }
     last_token_ = -1;
-    const auto trace_sent = traced ? std::chrono::steady_clock::now() : trace_begin;
+    drafts_.at(states_.active()).reset();
+    const auto trace_sent = traced ? Clock::now() : trace_begin;
     auto result = hooks_.step(token, want_token);
-    const auto trace_stepped = traced ? std::chrono::steady_clock::now() : trace_begin;
+    const auto trace_stepped = traced ? Clock::now() : trace_begin;
     if (sample) result = hooks_.draw(*sampling, position());
     if (want_token) last_token_ = result;
+    if (draft) {
+      // T(0) of the k rule: the plain decode step (the draft step is timed on its own).
+      if (want_token && schedule_) schedule_->observe_step(0, ms_since(trace_begin));
+      run_draft(want_token ? result : token, 1, want_token);
+    }
     complete_bank();
     if (want_token && on_token_step) on_token_step();
     ++steps_;
@@ -1083,6 +1316,8 @@ class SessionReplica final {
     std::size_t slot{};
     std::vector<std::int64_t> inputs, drawn;
     std::size_t bound{}, served{};
+    bool dspark{};  // the inputs were DSpark drafts (session_draft on the VERIFY)
+    double ms{};    // rank 0: the verify's wall, for the k rule's T(k)
     // drawn, padded to the input count (rows >= J are never compared: J bounds the rule).
     [[nodiscard]] std::vector<std::int64_t> drawn_padded() const {
       auto result = drawn;
@@ -1092,16 +1327,36 @@ class SessionReplica final {
   };
   std::optional<Pending> pending_;
   std::uint64_t verifies_{}, verify_rows_{}, kept_rows_{}, usable_rows_{}, draft_hits_{};
+  // DSpark: the last draft step's output per slot, valid while the slot's
+  // position is anchor + 1 (any state change of the slot resets it).
+  struct Drafts final {
+    std::uint64_t anchor{};
+    std::int64_t token{};
+    std::size_t count{};
+    std::array<std::int64_t, max_draft_rows> drafts{};
+    std::array<float, max_draft_rows> confidence{};
+  };
+  std::vector<std::optional<Drafts>> drafts_;
+  bool dspark_on_{};                      // rank 0: enable_dspark()
+  std::optional<DsparkSchedule> schedule_;  // rank 0: the k rule and its T(k)
+  std::uint64_t dspark_verifies_{}, dspark_kept_{};
+  std::array<std::uint64_t, DsparkSchedule::max_k + 1> dspark_k_hist_{}, dspark_tested_{}, dspark_agree_{};
 };
 
 // Output-invariant speculative decoding of a slot (speculation.hpp; off by
-// default): k draft tokens from prompt lookup over the slot's history.
-// Optional AdaptiveSpec (C′): shared controller adjusts k and FAULT=all.
+// default) with one of two drafters: k draft tokens from prompt lookup over
+// the slot's history (rank 0's host), or the DSpark drafter every rank runs
+// (SessionReplica::enable_dspark; k by DsparkSchedule). Optional AdaptiveSpec
+// (C′): shared controller adjusts the lookup's k and FAULT=all (with DSpark
+// only the fault gate; the k rule owns k).
+enum class DrafterKind { lookup, dspark };
 struct SpeculationConfig final {
   bool enabled{false};
+  DrafterKind drafter{DrafterKind::lookup};
   DraftConfig draft{2, 5, 3};
   AdaptiveSpecConfig adapt{};
   std::shared_ptr<AdaptiveSpec> controller;
+  DsparkScheduleConfig dspark{};
 };
 
 // One executor shared by every bank of a replica. Admission precedes all
@@ -1153,11 +1408,15 @@ class ReplicaSlotModel final : public model_service::SlotModel {
                    SpeculationConfig speculation = {},
                    ReplicaJointExecutor<States>* joint = nullptr)
       : replica_(replica), slot_(slot), guard_(guard),
-        speculate_(speculation.enabled && replica.can_speculate()),
+        speculate_(speculation.enabled && speculation.drafter == DrafterKind::lookup && replica.can_speculate()),
+        dspark_(speculation.enabled && speculation.drafter == DrafterKind::dspark && replica.can_speculate()),
         lookup_(speculation.draft),
         controller_(speculation.controller && speculation.adapt.enabled ? speculation.controller
                                                                         : nullptr),
-        joint_(joint) {}
+        joint_(joint) {
+    if (dspark_ && !replica.dspark_enabled())
+      throw std::invalid_argument(replica.hooks().label + " DSpark drafter selected without enable_dspark()");
+  }
 
   std::optional<model_service::JointStateSnapshot> joint_state() const override {
     return replica_.joint_state(slot_);
@@ -1207,6 +1466,12 @@ class ReplicaSlotModel final : public model_service::SlotModel {
         return *served;
       }
     if (speculate_) lookup_.append(tokens);
+    if (dspark_ && want_token && tokens.size() == 1 &&
+        replica_.dspark_inputs(slot_, tokens[0], inputs_) >= 2) {
+      const auto result = replica_.verify(slot_, inputs_, sampling_, true);
+      observe_memory(tokens.size());
+      return result;
+    }
     if (speculate_ && want_token && tokens.size() == 1) {
       // Lookup indexes with k_max; AdaptiveSpec may use a shorter prefix.
       const std::size_t k_cap =
@@ -1261,7 +1526,8 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   MemoryGuard* guard_;
   std::uint64_t observed_steps_{};  // single-token runs since the last observation
   std::optional<SamplingWords> sampling_;
-  bool speculate_;
+  bool speculate_;  // the prompt-lookup drafter
+  bool dspark_;     // the DSpark drafter (SessionReplica::dspark_inputs)
   PromptLookup lookup_;  // the slot's history as fed through run()
   std::shared_ptr<AdaptiveSpec> controller_;
   std::vector<std::int64_t> draft_, inputs_;

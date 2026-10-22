@@ -1,8 +1,12 @@
 // Host-testable serving policy shared by resident and legacy sessions.
 // Both ranks must use identical environment settings, including the fault cap
 // and lock. SPECULATE and SPEC_ADAPT default off; SPEC_K (1..7, default 3)
-// is the fixed depth or adaptive ceiling, and SPEC_NMIN (1..5, default 2)
-// is the shortest lookup n-gram. Malformed values fail closed.
+// is the lookup drafter's fixed depth or adaptive ceiling, and SPEC_NMIN
+// (1..5, default 2) is the shortest lookup n-gram. DRAFTER (lookup|dspark)
+// picks the drafter: dspark by default when MIRAGE_V41_DSPARK=1 loads the
+// DSpark drafter (docs/plans/deepseek-v41-dspark-drafter.md §5), lookup
+// otherwise; dspark without the drafter fails closed. DSPARK_K (1..5, default
+// 5) caps the DSpark k rule. Malformed values fail closed.
 #pragma once
 
 #include "../../../modules/tp2_serving/session_replica.hpp"
@@ -33,6 +37,16 @@ inline tp2_serving::SpeculationConfig speculation_from_environment() {
   config.draft.k = speculation_number("MIRAGE_V41_SPEC_K", 3, 1, 7);
   config.draft.nmin = speculation_number("MIRAGE_V41_SPEC_NMIN", 2, 1, 5);
   config.draft.nmax = 5;
+  const bool dspark_loaded = speculation_number("MIRAGE_V41_DSPARK", 0, 0, 1) == 1;
+  if (const char* drafter = std::getenv("MIRAGE_V41_DRAFTER"); drafter != nullptr && *drafter != '\0') {
+    const std::string_view name(drafter);
+    if (name == "dspark") config.drafter = tp2_serving::DrafterKind::dspark;
+    else if (name == "lookup") config.drafter = tp2_serving::DrafterKind::lookup;
+    else throw std::runtime_error("MIRAGE_V41_DRAFTER must be lookup or dspark");
+  } else config.drafter = dspark_loaded ? tp2_serving::DrafterKind::dspark : tp2_serving::DrafterKind::lookup;
+  if (config.enabled && config.drafter == tp2_serving::DrafterKind::dspark && !dspark_loaded)
+    throw std::runtime_error("MIRAGE_V41_DRAFTER=dspark needs MIRAGE_V41_DSPARK=1 (the drafter on every rank)");
+  config.dspark.k_max = speculation_number("MIRAGE_V41_DSPARK_K", 5, 1, 5);
   const bool adapt = speculation_number("MIRAGE_V41_SPEC_ADAPT", 0, 0, 1) == 1;
   config.adapt.enabled = config.enabled && adapt;
   if (config.adapt.enabled) {
@@ -76,6 +90,12 @@ void configure_speculation(tp2_serving::ReplicaHooks& hooks,
     hooks.verify = {};
     hooks.commit = {};
     hooks.max_verify_rows = 0;
+    // A loaded DSpark drafter without speculation is not advertised either (the
+    // drafter hooks need the verify path): no feature bit, no state pairing.
+    hooks.draft = {};
+    hooks.draft_truncate = {};
+    hooks.draft_fork = {};
+    hooks.draft_clear = {};
     return;
   }
   if (!config.controller || !config.adapt.enabled || !hooks.verify || !hooks.commit || hooks.max_verify_rows < 2)

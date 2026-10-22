@@ -66,6 +66,7 @@
 #include "target_manifest.hpp"
 #include "tp_group_target.hpp"
 #include "tp4_expert_format.hpp"
+#include "dspark_bridge.hpp"
 #include "dspark_drafter.hpp"
 #include "dspark_replay.hpp"
 #include "fail_stop.hpp"
@@ -2332,11 +2333,14 @@ struct MainHiddenSink final {
 // forward or prefill is fatal (`fail`): the peer may wait in a collective
 // this rank never reaches, while the session engine would report a request
 // error and go on serving. `sink` (M1, optional): the main_hidden trace.
+// `bridge` (M9b, optional): the DSpark drafter; it is told about every
+// main_hidden export (step, prefill tail, verify span) at the sink's attach
+// points and installs the replica's draft hooks (dspark_bridge.hpp).
 tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session,
                                 prefill::PrefillSession& prefill, v4s::TokenSampler& sampler,
                                 std::vector<prefill::CheckpointTarget>& targets, const Fail& fail,
                                 RouteLog* route_log, prefill::ResidentMetrics* metrics,
-                                MainHiddenSink* sink = nullptr) {
+                                MainHiddenSink* sink = nullptr, dspark::DrafterBridge* bridge = nullptr) {
   tp2::ReplicaHooks hooks;
   hooks.label = "V4.1";
   // exp8: the post-step health round trip of the session star every 16th
@@ -2351,23 +2355,24 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   hooks.position = [&session] { return session.snapshot().position; };
   hooks.poisoned = [&session, &prefill] { return session.snapshot().poisoned || prefill.joint_failed(); };
   const std::uint64_t fail_at = rank != 0 ? test_fail_step() : 0;
-  hooks.step = [&session, &fail, fail_at, metrics, sink, forwards = std::make_shared<std::uint64_t>(0)](
+  hooks.step = [&session, &fail, fail_at, metrics, sink, bridge, forwards = std::make_shared<std::uint64_t>(0)](
                    std::int64_t token, bool want) {
     try {
       if (fail_at != 0 && ++*forwards == fail_at)
         throw std::runtime_error("test failure at forward " + std::to_string(fail_at) +
                                  " (MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP)");
-      if (sink == nullptr) {
+      if (sink == nullptr && bridge == nullptr) {
         if (metrics)
           return metrics->one_row_forward([&] { return session_step(session, token, want); });
         return session_step(session, token, want);
       }
-      // M1: the position before the forward is the row session output 3
+      // M1 / M9b: the position before the forward is the row session output 3
       // holds afterwards; `produced` is its greedy token when one was read.
       const auto at = session.snapshot().position;
       const auto produced = metrics ? metrics->one_row_forward([&] { return session_step(session, token, want); })
                                     : session_step(session, token, want);
-      sink->step(at, token, produced, session.output(main_hidden_output));
+      if (sink) sink->step(at, token, produced, session.output(main_hidden_output));
+      if (bridge) bridge->note_step(at, session.output(main_hidden_output));
       return produced;
     } catch (const std::exception& error) {
       fail(std::string("forward failed: ") + error.what());
@@ -2379,7 +2384,7 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
                                            std::span<const std::uint32_t> counts, bool on_demand) {
       route_log->prefill_layer(layer, first_owned, counts, on_demand);
     });
-  hooks.prefill = [&prefill, &targets, &fail, &session, route_log, metrics, sink](
+  hooks.prefill = [&prefill, &targets, &fail, &session, route_log, metrics, sink, bridge](
                       std::span<const std::int64_t> tokens,
                       std::span<const std::pair<std::uint64_t, std::int64_t>> checkpoints) {
     try {
@@ -2389,19 +2394,20 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
         require(kind >= 0 && kind <= 2, "V4.1 checkpoint kind differs");
         targets.push_back({position, static_cast<std::uint8_t>(kind)});
       }
-      if (sink == nullptr) {
+      if (sink == nullptr && bridge == nullptr) {
         if (metrics) metrics->prefill(tokens.size(), [&] { prefill.run(tokens, targets); });
         else prefill.run(tokens, targets);
         return;
       }
-      // M1: the run's exported tail rows (valid until the next run or span)
-      // with the tokens fed at their positions P + j.
+      // M1 / M9b: the run's exported tail rows (valid until the next run or
+      // span) with the tokens fed at their positions P + j.
       const auto at = session.snapshot().position;
       prefill::PrefillResult result;
       const auto execute = [&] { result = prefill.run(tokens, targets); };
       if (metrics) metrics->prefill(tokens.size(), execute);
       else execute();
-      sink->run(at, tokens, result.main_hidden);
+      if (sink) sink->run(at, tokens, result.main_hidden);
+      if (bridge) bridge->note_rows(result.main_hidden);
     } catch (const std::exception& error) {
       fail(std::string("prefill failed: ") + error.what());
       throw;
@@ -2425,8 +2431,8 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   // position p0 + j + 1 (greedy: the sampler's greedy rule, the decode's greedy
   // node's order); commit = V8 rollback_span (journal restore of rows >= e).
   hooks.max_verify_rows = prefill::max_span_rows;
-  hooks.verify = [&prefill, &sampler, &session, &fail, sink](std::span<const std::int64_t> inputs,
-                                                            const std::optional<tp2::SamplingWords>& words) {
+  hooks.verify = [&prefill, &sampler, &session, &fail, sink, bridge](std::span<const std::int64_t> inputs,
+                                                                    const std::optional<tp2::SamplingWords>& words) {
     try {
       const auto p0 = session.snapshot().position;
       const auto result = prefill.span(inputs, true);
@@ -2448,6 +2454,8 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
       }
       // M1: the span's rows stay on the host until commit() names the kept ones.
       if (sink) sink->verify(p0, inputs, drawn, result.main_hidden);
+      // M9b: the drafter reads rows 0 .. kept-1 of this export after the commit.
+      if (bridge) bridge->note_rows(result.main_hidden);
       return drawn;
     } catch (const std::exception& error) {
       fail(std::string("verify failed: ") + error.what());
@@ -2463,6 +2471,10 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
       throw;
     }
   };
+  // ---- M9b: the DSpark drafter's hooks (draft / draft_truncate / draft_fork /
+  // draft_clear): every rank with the drafter advertises feature bit dspark;
+  // rank 0 turns drafting on after the hello (run_session).
+  if (bridge) bridge->install(hooks);
   return hooks;
 }
 
@@ -2795,8 +2807,23 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     std::cerr << "V4.1 main_hidden trace: rank " << rank.rank << " records -> " << sink->writer.records_path()
               << " tokens -> " << sink->writer.tokens_path() << std::endl;
   }
+  // ---- M9b: the DSpark drafter behind the replica's draft hooks (dspark_bridge.hpp).
+  // Present whenever MIRAGE_V41_DSPARK=1 loaded it (M3c); drafting itself is
+  // MIRAGE_V41_SPECULATE=1 with MIRAGE_V41_DRAFTER=dspark (the default then).
+  // The fence completes the target's export before the drafter's stream reads it.
+  std::unique_ptr<dspark::DrafterBridge> bridge;
+  if (rank.drafter) {
+    require(session.output_count() == 4, "MIRAGE_V41_DSPARK=1 needs the TP4 Plan's main_hidden output (M6)");
+    require(joint_limit == 0, "MIRAGE_V41_DSPARK=1 does not cover joint decode (set MIRAGE_V41_JOINT_ROWS=0)");
+    require(rank.drafter->state_count() == session.conversation_state_count(),
+            "V4.1 DSpark drafter states differ from the resident banks");
+    bridge = std::make_unique<dspark::DrafterBridge>(
+        *rank.drafter, [] { cuda(cuCtxSynchronize(), "DSpark draft fence failed"); }, fail);
+  }
+  require(!(speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark) || bridge != nullptr,
+          "MIRAGE_V41_DRAFTER=dspark needs the DSpark drafter (MIRAGE_V41_DSPARK=1) on this rank");
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
-                             rank.route_log.get(), metrics.get(), sink.get());
+                             rank.route_log.get(), metrics.get(), sink.get(), bridge.get());
   prefill::configure_speculation(hooks, speculation, spec_fault,
                                  [&prefill](bool all) { prefill.set_spec_fault_all(all); });
   if (resident) {
@@ -2866,7 +2893,12 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       std::cerr << " adapt_k=" << speculation.controller->k()
                 << " adapt_ema_accept=" << speculation.controller->ema_accept()
                 << " adapt_probe=" << speculation.controller->probing();
-    std::cerr << " spec_fault=" << prefill.spec_fault() << " spec_fault_locked=" << spec_fault.locked << std::endl;
+    std::cerr << " spec_fault=" << prefill.spec_fault() << " spec_fault_locked=" << spec_fault.locked;
+    if (replica.dspark_verifies() != 0) {
+      std::cerr << ' ';
+      replica.describe_dspark(std::cerr);
+    }
+    std::cerr << std::endl;
   };
   // This host's MemAvailable with every session buffer allocated, before the
   // warm-up (rank 1 replays it as its first commands).
@@ -2897,6 +2929,10 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       return proof;
     }
     replica.negotiate();
+    // M9b: DSpark drafting on (every rank advertised the drafter, else this
+    // fails closed); the warm-up then also runs the drafter's first steps.
+    if (speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark)
+      replica.enable_dspark(speculation.dspark);
     warm_up_session(replica);
     if (rank.group_target) {
       // Rule H at readiness: every host of the group keeps 16 GiB available
@@ -2978,9 +3014,13 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
               << " spec_adapt=" << speculation.adapt.enabled
               << " spec_fault=" << prefill.spec_fault() << " spec_fault_locked=" << spec_fault.locked;
           if (speculation.enabled) {
-            log << " spec_k=" << speculation.draft.k << " spec_nmin=" << speculation.draft.nmin;
+            log << " drafter=" << (speculation.drafter == tp2::DrafterKind::dspark ? "dspark" : "lookup")
+                << " spec_k=" << speculation.draft.k << " spec_nmin=" << speculation.draft.nmin;
             if (speculation.controller) log << " spec_k_now=" << speculation.controller->k();
+            if (speculation.drafter == tp2::DrafterKind::dspark)
+              log << " dspark_k=" << speculation.dspark.k_max << " dspark_on=" << replica.dspark_enabled();
           }
+          log << " dspark_drafter=" << replica.can_draft();
           log << std::endl;
         },
         std::cin, std::cout, std::cerr, guard, begin_stats, end_stats, speculation,

@@ -134,6 +134,12 @@ inline constexpr std::uint32_t session_full_reset = 1;
 // session_run flags. session_sample: the values end with three sampling words.
 inline constexpr std::uint32_t session_want_greedy = 1, session_check_greedy = 2,
                                session_sample = 4;
+// session_draft (resident banks with the dspark feature only): on RUN, PREFILL
+// and COMMIT, every rank runs the DSpark draft step over the rows this frame
+// committed once its state update is done; on VERIFY, the inputs d_1 .. d_{w-1}
+// are the drafter's tokens and every follower checks them against its own
+// (docs/plans/deepseek-v41-dspark-drafter.md §5.1, §5.5).
+inline constexpr std::uint32_t session_draft = 8;
 // A frame holds up to 16384 values (128 KiB): a whole prefill chunk. Longer
 // commands (send_long) span frames; every frame but the last carries
 // session_continued in its flags.

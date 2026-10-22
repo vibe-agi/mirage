@@ -6,11 +6,147 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <ostream>
+#include <span>
 
 namespace mirage::tp2_serving {
+
+// ---- DSpark k rule (docs/plans/deepseek-v41-dspark-drafter.md §5.4) ----------
+// Throughput-optimal draft length at batch size 1, DeepInfer's MTPVarlen::
+// schedule being the reference shape: the drafter's confidence logits c_i (for
+// draft d_{i+1}) give the acceptance probabilities p_i = sigmoid(clamp(c_i / T,
+// ±60)) and the survival of the prefix of j drafts a_j = prod_{i<j} p_i; the
+// rule picks k in 0..k_max maximising the expected committed tokens per unit of
+// time, (1 + sum_{j<=k} a_j) / T(k), with T(k) the serve's own step time at
+// k + 1 rows (k = 0: the plain decode step), self-measured per k as an EMA and
+// seeded from constants until observed. T(k) always includes the draft step
+// that follows the committed rows. k never includes a draft whose prefix
+// survival is below `min_survival` (the former 0.1 cap as a sanity bound), nor
+// a draft at or beyond the first negative one (the Markov kernel emits -1 on
+// an invalid token). Rank 0 only: T(k) is wall time, so followers never
+// recompute k; they check the drafted tokens rank 0 sends.
+struct DsparkScheduleConfig final {
+  std::size_t k_max{5};
+  double min_survival{0.1};
+  double confidence_clamp{60.0};
+  double temperature{1.0};
+  // T(k) seeds in ms (k = 0..5): the W0/W1 phase split of 2026-10-22 (decode
+  // step ~30 ms, verify span 60-85 ms at 2..6 rows) plus the draft step seed.
+  std::array<double, 6> step_seed_ms{30.0, 60.0, 66.0, 72.0, 79.0, 85.0};
+  double draft_seed_ms{5.0};
+  double ema_alpha{0.1};
+  // false: T(k) stays at the seeds (observations are dropped; deterministic tests).
+  bool measure{true};
+};
+
+class DsparkSchedule final {
+ public:
+  static constexpr std::size_t max_k = 5;
+
+  explicit DsparkSchedule(DsparkScheduleConfig config = {}) : config_(config) {
+    if (config_.k_max > max_k) config_.k_max = max_k;
+    if (!std::isfinite(config_.min_survival) || config_.min_survival < 0.0 || config_.min_survival > 1.0)
+      config_.min_survival = 0.1;
+    if (!std::isfinite(config_.confidence_clamp) || config_.confidence_clamp <= 0.0) config_.confidence_clamp = 60.0;
+    if (!std::isfinite(config_.temperature) || config_.temperature <= 0.0) config_.temperature = 1.0;
+    if (!std::isfinite(config_.ema_alpha) || config_.ema_alpha <= 0.0 || config_.ema_alpha > 1.0)
+      config_.ema_alpha = 0.1;
+    for (auto& seed : config_.step_seed_ms)
+      if (!std::isfinite(seed) || seed <= 0.0) seed = 30.0;
+    if (!std::isfinite(config_.draft_seed_ms) || config_.draft_seed_ms < 0.0) config_.draft_seed_ms = 5.0;
+    draft_ms_ = config_.draft_seed_ms;
+  }
+
+  [[nodiscard]] const DsparkScheduleConfig& config() const noexcept { return config_; }
+
+  // p_i of one confidence logit.
+  [[nodiscard]] double accept_probability(double logit) const noexcept {
+    if (!std::isfinite(logit)) return 0.0;
+    const auto x = std::clamp(logit / config_.temperature, -config_.confidence_clamp, config_.confidence_clamp);
+    return 1.0 / (1.0 + std::exp(-x));
+  }
+
+  // The step time estimate at k + 1 rows (ms), draft step included. Unobserved
+  // k: the nearest observed k's estimate scaled by the seeds' ratio (the slope
+  // correction; a ratio, so a uniformly faster or slower serve keeps the
+  // seeds' shape and the rule still explores), else the seed.
+  [[nodiscard]] double time_ms(std::size_t k) const noexcept {
+    if (k > max_k) k = max_k;
+    return step_ms(k) + draft_ms_;
+  }
+  [[nodiscard]] double draft_ms() const noexcept { return draft_ms_; }
+  [[nodiscard]] std::uint64_t observations(std::size_t k) const noexcept {
+    return k <= max_k ? observed_[k] : 0;
+  }
+
+  // k for the drafts `drafts` with confidences `confidence` (c_i belongs to
+  // drafts[i]), capped at `k_cap` (the replica's row caps minus one).
+  [[nodiscard]] std::size_t choose(std::span<const std::int64_t> drafts, std::span<const float> confidence,
+                                   std::size_t k_cap) const noexcept {
+    auto limit = std::min({k_cap, config_.k_max, drafts.size(), confidence.size()});
+    for (std::size_t i = 0; i < limit; ++i)
+      if (drafts[i] < 0) { limit = i; break; }
+    std::size_t best = 0;
+    double best_rate = 1.0 / time_ms(0), survival = 1.0, expected = 1.0;
+    for (std::size_t k = 1; k <= limit; ++k) {
+      survival *= accept_probability(confidence[k - 1]);
+      if (survival < config_.min_survival) break;
+      expected += survival;
+      const auto rate = expected / time_ms(k);
+      if (rate > best_rate) { best_rate = rate; best = k; }
+    }
+    return best;
+  }
+
+  // Rank 0's measurements: the wall of one step at k + 1 rows (verify + its
+  // commit, or the plain decode step at k = 0), without the draft step; and
+  // the wall of one draft step.
+  void observe_step(std::size_t k, double ms) noexcept {
+    if (!config_.measure || k > max_k || !std::isfinite(ms) || ms <= 0.0) return;
+    if (observed_[k] == 0) step_ms_[k] = ms;
+    else step_ms_[k] = (1.0 - config_.ema_alpha) * step_ms_[k] + config_.ema_alpha * ms;
+    ++observed_[k];
+  }
+  void observe_draft(double ms) noexcept {
+    if (!config_.measure || !std::isfinite(ms) || ms < 0.0) return;
+    if (drafts_observed_ == 0) draft_ms_ = ms;
+    else draft_ms_ = (1.0 - config_.ema_alpha) * draft_ms_ + config_.ema_alpha * ms;
+    ++drafts_observed_;
+  }
+
+  void describe(std::ostream& out) const {
+    out << "T_ms=[";
+    for (std::size_t k = 0; k <= max_k; ++k) out << (k ? "," : "") << time_ms(k);
+    out << "] T_n=[";
+    for (std::size_t k = 0; k <= max_k; ++k) out << (k ? "," : "") << observed_[k];
+    out << "] draft_ms=" << draft_ms_;
+  }
+
+ private:
+  [[nodiscard]] double step_ms(std::size_t k) const noexcept {
+    if (observed_[k] != 0) return step_ms_[k];
+    // Nearest observed k (the lower one on a tie), scaled by the seed ratio.
+    std::size_t nearest = max_k + 1;
+    for (std::size_t j = 0; j <= max_k; ++j) {
+      if (observed_[j] == 0) continue;
+      const auto distance = j > k ? j - k : k - j;
+      const auto best = nearest > max_k ? max_k + 1 : (nearest > k ? nearest - k : k - nearest);
+      if (distance < best) nearest = j;
+    }
+    if (nearest > max_k) return config_.step_seed_ms[k];
+    return step_ms_[nearest] * (config_.step_seed_ms[k] / config_.step_seed_ms[nearest]);
+  }
+
+  DsparkScheduleConfig config_;
+  std::array<double, max_k + 1> step_ms_{};
+  std::array<std::uint64_t, max_k + 1> observed_{};
+  double draft_ms_{};
+  std::uint64_t drafts_observed_{};
+};
 
 struct AdaptiveSpecConfig final {
   bool enabled{false};

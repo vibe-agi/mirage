@@ -71,9 +71,20 @@ void resident_hello_cases() {
     invalid(legacy, [version](auto& b) { b.version = version; }, "hello rejects unsupported versions");
   invalid(legacy, [](auto& b) { b.max_joint_rows = 2; }, "v1 hello rejects joint row bounds");
   invalid(legacy, [](auto& b) { b.features |= 8; }, "v1 hello rejects the joint feature");
-  for (const auto feature : {32ULL, 1ULL << 63}) {
+  for (const auto feature : {64ULL, 1ULL << 63}) {
     invalid(legacy, [feature](auto& b) { b.features |= feature; }, "v1 hello rejects unknown feature bits");
     invalid(joint, [feature](auto& b) { b.features |= feature; }, "v2 hello rejects unknown feature bits");
+  }
+  // dspark (32, M9b) is known on both versions and requires speculate (16).
+  invalid(legacy, [](auto& b) { b.features = 23 | rp::dspark; b.features &= ~rp::speculate; },
+          "v1 hello rejects dspark without speculate");
+  invalid(joint, [](auto& b) { b.features = (31 | rp::dspark) & ~rp::speculate; },
+          "v2 hello rejects dspark without speculate");
+  {
+    auto dspark = legacy; dspark.features = 23 | rp::dspark;
+    expect(rp::bits(rp::hello(dspark)[3]) == (23 | rp::dspark), "v1 hello carries the dspark feature bit");
+    auto joint_dspark = joint; joint_dspark.features = 31 | rp::dspark;
+    expect(rp::bits(rp::hello(joint_dspark)[3]) == (31 | rp::dspark), "v2 hello carries the dspark feature bit");
   }
   invalid(joint, [](auto& b) { b.features &= ~8ULL; }, "v2 hello requires the joint feature");
   for (const auto rows : {std::size_t{0}, std::size_t{1}, std::size_t{9}})
@@ -87,7 +98,8 @@ void resident_hello_cases() {
 
 struct Environment {
   static constexpr std::array names{"MIRAGE_V41_SPECULATE", "MIRAGE_V41_SPEC_ADAPT", "MIRAGE_V41_SPEC_K",
-                                    "MIRAGE_V41_SPEC_NMIN", "MIRAGE_V41_SPEC_FAULT", "MIRAGE_V41_SPEC_FAULT_MAX"};
+                                    "MIRAGE_V41_SPEC_NMIN", "MIRAGE_V41_SPEC_FAULT", "MIRAGE_V41_SPEC_FAULT_MAX",
+                                    "MIRAGE_V41_DSPARK", "MIRAGE_V41_DRAFTER", "MIRAGE_V41_DSPARK_K"};
   std::array<std::optional<std::string>, names.size()> saved;
   Environment() {
     for (std::size_t i = 0; i < names.size(); ++i) {
@@ -102,6 +114,41 @@ struct Environment {
     }
   }
 };
+
+void drafter_environment_cases() {
+  Environment environment;
+  auto config = serve::speculation_from_environment();
+  expect(config.drafter == tp2::DrafterKind::lookup && config.dspark.k_max == 5,
+         "without the DSpark drafter the lookup drafter is the default");
+  setenv("MIRAGE_V41_DSPARK", "1", 1);
+  config = serve::speculation_from_environment();
+  expect(config.drafter == tp2::DrafterKind::dspark && !config.enabled,
+         "MIRAGE_V41_DSPARK=1 selects the DSpark drafter but speculation stays off by default");
+  setenv("MIRAGE_V41_SPECULATE", "1", 1);
+  setenv("MIRAGE_V41_DSPARK_K", "3", 1);
+  config = serve::speculation_from_environment();
+  expect(config.enabled && config.drafter == tp2::DrafterKind::dspark && config.dspark.k_max == 3,
+         "SPECULATE=1 + DSPARK=1 speculate with DSpark drafts under DSPARK_K");
+  setenv("MIRAGE_V41_DRAFTER", "lookup", 1);
+  config = serve::speculation_from_environment();
+  expect(config.enabled && config.drafter == tp2::DrafterKind::lookup, "DRAFTER=lookup keeps the A/B drafter");
+  setenv("MIRAGE_V41_DRAFTER", "dspark", 1);
+  setenv("MIRAGE_V41_DSPARK", "0", 1);
+  bool rejected = false;
+  try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { rejected = true; }
+  expect(rejected, "DRAFTER=dspark without the drafter fails closed");
+  unsetenv("MIRAGE_V41_SPECULATE");
+  config = serve::speculation_from_environment();
+  expect(!config.enabled && config.drafter == tp2::DrafterKind::dspark,
+         "DRAFTER=dspark without speculation only records the choice");
+  for (const char* bad : {"prompt", "0", "6"}) {
+    setenv("MIRAGE_V41_DRAFTER", bad, 1);
+    setenv("MIRAGE_V41_DSPARK_K", bad, 1);
+    rejected = false;
+    try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { rejected = true; }
+    expect(rejected, "malformed drafter settings fail closed");
+  }
+}
 
 void environment_cases() {
   Environment environment;
@@ -429,6 +476,7 @@ int main() {
   try {
     resident_hello_cases();
     environment_cases();
+    drafter_environment_cases();
     failed_verify_cases();
     verify_width_cases();
     for (bool resident : {false, true})

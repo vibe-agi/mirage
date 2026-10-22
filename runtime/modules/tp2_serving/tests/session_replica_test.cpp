@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -864,6 +865,7 @@ struct CopyStates {
   std::size_t active_slot{};
   std::vector<std::vector<std::int64_t>> parked{{}, {}};
   std::vector<std::map<std::uint64_t, std::vector<std::int64_t>>> saved{{}, {}};
+  std::vector<std::uint64_t> generations{1, 1};  // resident bank snapshots
   [[nodiscard]] std::size_t slot_count() const { return 2; }
   [[nodiscard]] std::uint64_t capacity(std::size_t) const { return 4000; }
   [[nodiscard]] std::size_t active() const { return active_slot; }
@@ -881,6 +883,7 @@ struct CopyStates {
     active_slot = slot;
   }
   void reset(std::size_t slot, bool) {
+    ++generations.at(slot);
     select(slot);
     model.tokens.clear();
     saved.at(slot).clear();
@@ -890,6 +893,10 @@ struct CopyStates {
     for (const auto& [at, tokens] : saved.at(slot))
       if (at <= position) result = at;
     return result;
+  }
+  // The slot's history as the bank sees it (active: the model's).
+  [[nodiscard]] const std::vector<std::int64_t>& history(std::size_t slot) const {
+    return slot == active_slot ? model.tokens : parked.at(slot);
   }
   void restore(std::uint64_t position) {
     if (position == 0) {
@@ -914,13 +921,89 @@ struct CopyStates {
     const auto state = position == 0 ? std::vector<std::int64_t>{} : saved.at(source).at(position);
     if (active_slot != target) parked.at(active_slot) = model.tokens;
     active_slot = target;
+    ++generations.at(target);
     model.tokens = state;
     saved.at(target).clear();
     if (position != 0) saved.at(target)[position] = state;
   }
 };
 
-tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative) {
+// A mock DSpark drafter for one rank (ReplicaHooks::draft*): its "window"
+// per slot maps committed positions to the rows' main_hidden stand-in (the
+// token fed there, read from the rank's model history, which the replica
+// guarantees holds exactly the committed rows when draft() runs). Drafts are
+// the CopyModel's own sequential predictions (an oracle) with deterministic
+// corruptions: a wrong second draft at some anchors (a rejection the accept
+// rule must catch), a negative third draft at others (the Markov kernel's
+// invalid token: the k rule must cut there) and a low confidence at others
+// (the k rule must stop short). `corrupt` makes this rank's drafts differ from
+// the other rank's (the follower mismatch must fail closed).
+struct MockDrafter {
+  explicit MockDrafter(CopyModel& m) : model(m) {}
+  CopyModel& model;
+  std::size_t window{16};
+  std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;
+  bool corrupt{};
+  std::uint64_t draft_calls{}, window_calls{}, truncates{}, forks{}, clears{};
+  std::uint64_t last_anchor{};
+
+  tp2::ReplicaDraft draft(const tp2::ReplicaDraftRequest& request) {
+    if (request.rows == 0 || request.anchor + 1 != model.position() || request.slot >= rings.size())
+      throw std::runtime_error("mock drafter: the committed rows are not the model's history");
+    ++draft_calls;
+    last_anchor = request.anchor;
+    auto& ring = rings[request.slot];
+    const auto rows = std::min<std::size_t>(request.rows, window);
+    for (std::uint64_t q = request.anchor + 1 - rows; q <= request.anchor; ++q) ring[q] = model.tokens[q];
+    for (auto item = ring.begin(); item != ring.end();)
+      item = item->first + window <= request.anchor ? ring.erase(item) : std::next(item);
+    tp2::ReplicaDraft reply;
+    if (!request.want) { ++window_calls; return reply; }
+    CopyModel oracle;
+    oracle.tokens = model.tokens;
+    oracle.tokens.push_back(request.token);
+    reply.count = 5;
+    for (std::size_t i = 0; i < 5; ++i) {
+      reply.drafts[i] = oracle.next();
+      reply.confidence[i] = 4.0F;
+      oracle.tokens.push_back(reply.drafts[i]);
+    }
+    if (request.anchor % 7 == 3) reply.drafts[1] = (reply.drafts[1] + 1) % 50;
+    if (request.anchor % 11 == 5) reply.drafts[2] = -1;
+    if (request.anchor % 5 == 0) reply.confidence[3] = -3.0F;
+    if (corrupt) reply.drafts[0] = (reply.drafts[0] + 1) % 50;
+    return reply;
+  }
+  void truncate(std::size_t slot, std::uint64_t position) {
+    ++truncates;
+    auto& ring = rings.at(slot);
+    for (auto item = ring.begin(); item != ring.end();)
+      item = item->first >= position ? ring.erase(item) : std::next(item);
+  }
+  void fork(std::size_t from, std::size_t to, std::uint64_t position) {
+    ++forks;
+    rings.at(to) = rings.at(from);
+    truncate(to, position);
+  }
+  void clear(std::size_t slot) { ++clears; rings.at(slot).clear(); }
+  // Every window entry is a committed row of `history` within its last
+  // `window` positions (a truncate or fork may leave the window incomplete:
+  // rows evicted from the ring are not recomputed, the plan's "drafts degrade
+  // for <= W tokens"); `complete`: the window holds all of the last ones.
+  [[nodiscard]] bool matches(std::size_t slot, const std::vector<std::int64_t>& history, bool complete) const {
+    const auto& ring = rings.at(slot);
+    if (complete && ring.size() != std::min<std::size_t>(window, history.size())) return false;
+    for (const auto& [position, token] : ring)
+      if (position + window < history.size() || position >= history.size() || history[position] != token) return false;
+    return true;
+  }
+};
+
+// `states` (optional): a resident bank (state snapshots) with layer-major
+// prefill instead of chunks; `drafter` (optional, needs `states`): the DSpark
+// drafter hooks.
+tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative, CopyStates* states = nullptr,
+                             MockDrafter* drafter = nullptr) {
   tp2::ReplicaHooks value;
   value.label = "copy";
   value.position = [&model] { return model.position(); };
@@ -934,6 +1017,27 @@ tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative) {
     model.tokens.insert(model.tokens.end(), tokens.begin(), tokens.end());
   };
   value.max_run_tokens = 9;
+  if (states) {
+    value.state_snapshot = [&model, states](std::size_t slot) {
+      return tp2::ReplicaStateSnapshot{states->generations.at(slot), states->history(slot).size(),
+                                       states->capacity(slot)};
+    };
+    value.chunk = {};
+    value.prefill = [&model, states](std::span<const std::int64_t> tokens,
+                                     std::span<const std::pair<std::uint64_t, std::int64_t>> checkpoints) {
+      model.tokens.insert(model.tokens.end(), tokens.begin(), tokens.end());
+      ++model.forwards;
+      for (const auto& [at, kind] : checkpoints)
+        states->saved.at(states->active_slot)[at] =
+            std::vector<std::int64_t>(model.tokens.begin(), model.tokens.begin() + static_cast<std::ptrdiff_t>(at));
+    };
+  }
+  if (drafter && speculative) {  // as configure_speculation: no drafter hooks without the verify path
+    value.draft = [drafter](const tp2::ReplicaDraftRequest& request) { return drafter->draft(request); };
+    value.draft_truncate = [drafter](std::size_t slot, std::uint64_t at) { drafter->truncate(slot, at); };
+    value.draft_fork = [drafter](std::size_t from, std::size_t to, std::uint64_t at) { drafter->fork(from, to, at); };
+    value.draft_clear = [drafter](std::size_t slot) { drafter->clear(slot); };
+  }
   value.draw = [&model](const tp2::SamplingWords& words, std::uint64_t) { return model.draw(words); };
   value.encode = [](const service::SamplingParams& params) -> std::optional<tp2::SamplingWords> {
     if (params.greedy()) return std::nullopt;
@@ -941,7 +1045,7 @@ tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative) {
                               static_cast<std::int64_t>(params.seed)};
   };
   if (speculative) {
-    value.max_verify_rows = 4;
+    value.max_verify_rows = drafter ? 8 : 4;  // the TP4 serve's cap: DSpark's k <= 5 fits
     value.verify = [&model](std::span<const std::int64_t> inputs, const std::optional<tp2::SamplingWords>& words) {
       std::vector<std::int64_t> drawn;
       model.pending = inputs.size();
@@ -1146,30 +1250,66 @@ struct Stream {
   std::vector<std::int64_t> history;
   std::uint64_t steps{}, follower_steps{}, forwards{};
   std::uint64_t verifies{}, rows{}, usable{}, kept{}, draft_hits{};
-  std::string error;
+  std::uint64_t dspark_verifies{}, dspark_kept{}, draft_calls{}, window_calls{};
+  std::uint64_t drafter_truncates{}, drafter_forks{}, drafter_clears{};
+  std::array<std::uint64_t, 6> k_hist{};
+  std::string error, dspark_report;
+};
+
+// resident: a resident bank with layer-major prefill (the TP4 serve's shape);
+// dspark: the DSpark drafter on both ranks (implies resident; with
+// `speculative` the slot models verify its drafts); corrupt_follower: the
+// follower's drafter disagrees with the leader's.
+struct CopyMode {
+  bool resident{};
+  bool dspark{};
+  bool corrupt_follower{};
+  // The drafter present and negotiated but the prompt-lookup drafter selected
+  // (MIRAGE_V41_DRAFTER=lookup with MIRAGE_V41_DSPARK=1): no draft steps, no
+  // flags, the drafter's state operations still paired.
+  bool lookup_drafter{};
 };
 
 // One sequence of requests through the slot models (the engine's call pattern:
 // set_sampling, run(prompt), run(feed) per token, truncate, fork) on a leader
 // with a following rank.
-Stream copy_session(bool speculative, bool sampled, bool truncating) {
+Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mode = {}) {
   Stream result;
   tp2::LoopbackLink link;
   CopyModel leader_model, follower_model;
   leader_model.truncating = follower_model.truncating = truncating;
   CopyStates leader_states{leader_model}, follower_states{follower_model};
-  tp2::SessionReplica<CopyStates> leader(leader_states, &link.end(0), copy_hooks(leader_model, speculative));
-  tp2::SessionReplica<CopyStates> follower(follower_states, nullptr, copy_hooks(follower_model, speculative));
+  MockDrafter leader_drafter{leader_model}, follower_drafter{follower_model};
+  follower_drafter.corrupt = mode.corrupt_follower;
+  const bool resident = mode.resident || mode.dspark;
+  tp2::SessionReplica<CopyStates> leader(
+      leader_states, &link.end(0),
+      copy_hooks(leader_model, speculative, resident ? &leader_states : nullptr, mode.dspark ? &leader_drafter : nullptr));
+  tp2::SessionReplica<CopyStates> follower(
+      follower_states, nullptr,
+      copy_hooks(follower_model, speculative, resident ? &follower_states : nullptr,
+                 mode.dspark ? &follower_drafter : nullptr));
+  std::string follower_error;  // the follower thread's; merged after the join
   std::thread thread([&] {
     try {
       result.follower_steps = follower.follow(link.end(1));
     } catch (const std::exception& error) {
-      result.error = std::string("follower: ") + error.what();
+      follower_error = std::string("follower: ") + error.what();
+      link.abort();
     }
   });
   try {
+    if (resident) leader.negotiate();
     tp2::SpeculationConfig config;
     config.enabled = speculative;
+    config.dspark.measure = false;  // the mock's wall times are noise: keep the seeds (deterministic k)
+    if (mode.dspark) {
+      config.drafter = tp2::DrafterKind::dspark;
+      check(leader.dspark_available() == speculative && !leader.dspark_enabled(),
+            "dspark negotiated with the verify path, off until enabled");
+      if (speculative && !mode.lookup_drafter) leader.enable_dspark(config.dspark);
+      else config.drafter = tp2::DrafterKind::lookup;
+    }
     tp2::ReplicaSlotModel<CopyStates> main_slot(leader, 0, nullptr, config), side_slot(leader, 1, nullptr, config);
     service::SamplingParams params;
     if (sampled) {
@@ -1193,24 +1333,64 @@ Stream copy_session(bool speculative, bool sampled, bool truncating) {
         next = slot.run(std::span<const std::int64_t>(&feed, 1), true);
       }
     };
+    // The drafter's window must follow the target's state operations exactly
+    // (docs/plans/deepseek-v41-dspark-drafter.md §5.3): checked after each.
+    const auto windows_follow = [&](const char* what, bool complete) {
+      if (!leader.dspark_enabled()) return;
+      leader.resolve();  // a pending verify's rows are not committed history yet
+      for (std::size_t slot = 0; slot < 2; ++slot)
+        check(leader_drafter.matches(slot, leader_states.history(slot), complete && slot == leader_states.active()),
+              std::string("dspark window of slot ") + std::to_string(slot) + " follows the target after " + what);
+    };
     generate(main_slot, sequence(30, 5), 60);
+    windows_follow("a request", true);
     generate(main_slot, sequence(3, 9), 17);              // a continuation
-    static_cast<void>(main_slot.truncate(40));            // rollback, then replay to 41
+    const auto restored = main_slot.truncate(40);         // rollback, then replay to 41
+    windows_follow("a rollback", false);
+    if (leader.dspark_available()) {
+      check(restored == 39 && leader_drafter.truncates != 0, "dspark truncate paired with the rollback");
+      for (const auto& [position, token] : leader_drafter.rings[0])
+        check(position < restored, "dspark truncate removed the rolled-back rows");
+    }
     const auto replay = sequence(1, 4);
     generate(main_slot, replay, 25);
+    windows_follow("a replay", true);
+    // A prompt-only run (no token wanted): the PREFILL pieces update the window.
+    main_slot.set_sampling(params);
+    static_cast<void>(main_slot.run(sequence(9, 11), false));
+    if (leader.dspark_enabled())
+      check(leader_drafter.matches(0, leader_states.history(0), true) && leader_drafter.window_calls > 0,
+            "dspark window complete after prefill-only pieces");
     static_cast<void>(side_slot.fork_from(main_slot, 39));  // a fork, then the side slot generates
+    windows_follow("a fork", false);
+    if (leader.dspark_available()) check(leader_drafter.forks == 1, "dspark fork paired with the fork");
     generate(side_slot, sequence(4, 2), 33);
+    windows_follow("the forked slot's request", true);
     generate(main_slot, sequence(2, 8), 9);                // back to the main slot
+    windows_follow("a slot switch", true);
     check(main_slot.truncate(0) == 0, "slot truncate(0) empties checkpoint and lookup history");
+    windows_follow("an emptying rollback", true);
+    if (leader.dspark_enabled()) check(leader_drafter.rings[0].empty(), "dspark window emptied with the slot");
     generate(main_slot, sequence(30, 6), 40);
     check(side_slot.fork_from(main_slot, 0) == 0, "slot fork at zero empties prior lookup history");
+    windows_follow("an emptying fork", true);
     generate(side_slot, sequence(30, 7), 40);
+    windows_follow("the last request", true);
+    side_slot.reset();
+    windows_follow("a reset", true);
+    if (leader.dspark_available()) check(leader_drafter.clears != 0 && leader_drafter.rings[1].empty(), "dspark clear paired with the reset");
+    if (mode.dspark) {
+      std::ostringstream report;
+      leader.describe_dspark(report);
+      result.dspark_report = report.str();
+    }
     leader.close();
   } catch (const std::exception& error) {
     result.error = std::string("leader: ") + error.what();
     link.abort();
   }
   thread.join();
+  if (!follower_error.empty()) result.error = follower_error + (result.error.empty() ? "" : "; " + result.error);
   result.history = leader_model.tokens;
   result.steps = leader.steps();
   result.forwards = leader_model.forwards;
@@ -1219,8 +1399,20 @@ Stream copy_session(bool speculative, bool sampled, bool truncating) {
   result.usable = leader.usable_rows();
   result.kept = leader.kept_rows();
   result.draft_hits = leader.draft_hits();
+  result.dspark_verifies = leader.dspark_verifies();
+  result.dspark_kept = leader.dspark_kept();
+  result.k_hist = leader.dspark_k_histogram();
+  result.draft_calls = leader_drafter.draft_calls;
+  result.window_calls = leader_drafter.window_calls;
+  result.drafter_truncates = leader_drafter.truncates;
+  result.drafter_forks = leader_drafter.forks;
+  result.drafter_clears = leader_drafter.clears;
   if (result.error.empty() && (leader_model.tokens != follower_model.tokens || result.steps != result.follower_steps))
     result.error = "the ranks' histories or step counts differ";
+  if (result.error.empty() && mode.dspark &&
+      (leader_drafter.rings != follower_drafter.rings || leader_drafter.draft_calls != follower_drafter.draft_calls ||
+       follower.dspark_verifies() != leader.dspark_verifies() || follower.dspark_kept() != leader.dspark_kept()))
+    result.error = "the ranks' drafter windows or draft counts differ";
   return result;
 }
 
@@ -1850,6 +2042,217 @@ void resident_output_and_post_checks() {
   assert(rejected);
 }
 
+// DSpark drafts under the output-invariance contract: the token streams and
+// histories of the resident session with DSpark speculation equal the plain
+// ones (legacy and resident), greedy and sampled, with and without unusable
+// rows; both ranks run every draft step and agree; the drafter's windows
+// follow every state operation; the k rule skips negative and low-confidence
+// drafts; the counters are consistent.
+void dspark_scenarios() {
+  for (const bool sampled : {false, true})
+    for (const bool truncating : {false, true}) {
+      const std::string mode = std::string(sampled ? "sampled" : "greedy") + (truncating ? " truncating" : "");
+      const auto plain = copy_session(false, sampled, truncating);
+      const auto resident = copy_session(false, sampled, truncating, {true, false, false});
+      const auto fast = copy_session(true, sampled, truncating, {true, true, false});
+      check(plain.error.empty(), "dspark off " + mode + ": " + plain.error);
+      check(resident.error.empty(), "dspark off resident " + mode + ": " + resident.error);
+      check(fast.error.empty(), "dspark on " + mode + ": " + fast.error);
+      check(resident.tokens == plain.tokens && resident.history == plain.history,
+            "dspark " + mode + ": the resident session streams what the legacy one does");
+      check(fast.tokens == plain.tokens, "dspark " + mode + ": the token streams are identical");
+      check(fast.history == plain.history, "dspark " + mode + ": the final histories are identical");
+      check(resident.verifies == 0 && fast.verifies > 0 && fast.dspark_verifies == fast.verifies,
+            "dspark " + mode + ": every verify is a DSpark verify");
+      check(fast.dspark_kept == fast.kept && fast.kept >= fast.verifies && fast.kept <= fast.usable,
+            "dspark " + mode + ": kept rows are counted per DSpark verify");
+      check(fast.k_hist[0] + fast.k_hist[1] + fast.k_hist[2] + fast.k_hist[3] + fast.k_hist[4] + fast.k_hist[5] >=
+                    fast.verifies &&
+                fast.k_hist[2] > 0 && fast.k_hist[3] > 0 && fast.k_hist[5] > 0,
+            "dspark " + mode + ": the k rule chose 2 (negative draft), 3 (low confidence) and 5 (all confident)");
+      check(fast.window_calls > 0 && fast.draft_calls > fast.verifies,
+            "dspark " + mode + ": draft steps after prefill pieces (window only) and after every commit/step");
+      check(fast.forwards < resident.forwards, "dspark " + mode + ": fewer forwards (" +
+                                                   std::to_string(fast.forwards) + " vs " +
+                                                   std::to_string(resident.forwards) + ")");
+      check(fast.dspark_report.find("tokens_per_verify=") != std::string::npos &&
+                fast.dspark_report.find("T_ms=[") != std::string::npos,
+            "dspark " + mode + ": the report has the counters and the T(k) estimates");
+      std::printf("dspark %s: %zu tokens, forwards %llu -> %llu, %s\n", mode.c_str(), fast.tokens.size(),
+                  static_cast<unsigned long long>(resident.forwards), static_cast<unsigned long long>(fast.forwards),
+                  fast.dspark_report.c_str());
+    }
+  // The drafter present and negotiated but the lookup drafter selected (A/B):
+  // lookup verifies, no draft steps, the state operations still paired, outputs unchanged.
+  const auto plain = copy_session(false, false, false);
+  const auto lookup = copy_session(true, false, false, {true, true, false, true});
+  check(lookup.error.empty() && lookup.tokens == plain.tokens && lookup.history == plain.history,
+        "dspark A/B lookup: " + lookup.error);
+  check(lookup.verifies > 0 && lookup.dspark_verifies == 0 && lookup.draft_calls == 0 && lookup.window_calls == 0,
+        "dspark A/B lookup: lookup verifies only, no draft steps");
+  check(lookup.drafter_truncates > 0 && lookup.drafter_forks > 0 && lookup.drafter_clears > 0,
+        "dspark A/B lookup: the drafter's state operations stay paired with the target's");
+  // Speculation off with the drafter loaded (configure_speculation drops the
+  // drafter hooks with the verify path): no verifies, no drafter calls.
+  const auto off = copy_session(false, false, false, {true, true, false});
+  check(off.error.empty() && off.tokens == plain.tokens && off.verifies == 0 && off.draft_calls == 0 &&
+            off.drafter_truncates == 0,
+        "dspark off with the drafter loaded: " + off.error);
+}
+
+// A follower whose drafter disagrees with rank 0's must fail closed on the
+// first DSpark VERIFY (rank-identical drafts are the contract).
+void dspark_follower_mismatch() {
+  const auto result = copy_session(true, false, false, {true, true, true});
+  check(!result.error.empty() && result.error.find("DSpark drafts differ") != std::string::npos,
+        "dspark follower mismatch fails closed: " + result.error);
+  std::cout << "dspark follower mismatch: " << result.error << '\n';
+}
+
+// The dspark feature bit: advertised iff the draft hooks exist; a rank without
+// them makes the hello differ (no mixed sessions); enable_dspark needs the bit.
+void dspark_negotiation() {
+  for (const bool follower_has_drafter : {true, false}) {
+    tp2::LoopbackLink link;
+    CopyModel lm, fm;
+    CopyStates ls{lm}, fs{fm};
+    MockDrafter ld{lm}, fd{fm};
+    tp2::SessionReplica<CopyStates> leader(ls, &link.end(0), copy_hooks(lm, true, &ls, &ld));
+    tp2::SessionReplica<CopyStates> follower(fs, nullptr, copy_hooks(fm, true, &fs, follower_has_drafter ? &fd : nullptr));
+    std::string follower_error;
+    std::thread thread([&] {
+      try { follower.follow(link.end(1)); }
+      catch (const std::exception& error) { follower_error = error.what(); link.abort(); }
+    });
+    std::string leader_error;
+    try {
+      bool early = false;
+      try { leader.enable_dspark({}); } catch (const std::runtime_error&) { early = true; }
+      check(early, "enable_dspark before negotiation is refused");
+      leader.negotiate();
+      check(leader.dspark_available(), "dspark advertised by both ranks");
+      leader.enable_dspark({});
+      check(leader.dspark_enabled(), "dspark enabled after negotiation");
+      leader.close();
+    } catch (const std::exception& error) {
+      leader_error = error.what();
+      link.abort();
+    }
+    thread.join();
+    if (follower_has_drafter) {
+      check(leader_error.empty() && follower_error.empty(), "dspark negotiation: " + leader_error + follower_error);
+    } else {
+      check(!leader_error.empty() && !follower_error.empty(), "a rank without the drafter fails the hello on both sides");
+    }
+  }
+  // Draft hooks without the verify path or without a bank are refused at construction.
+  {
+    CopyModel m; CopyStates st{m}; MockDrafter d{m};
+    bool rejected = false;
+    try {
+      auto hooks = copy_hooks(m, true, &st, &d);
+      hooks.verify = {}; hooks.commit = {}; hooks.max_verify_rows = 0;
+      tp2::SessionReplica<CopyStates> r(st, nullptr, std::move(hooks));
+    } catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "draft hooks without verify hooks are refused");
+    rejected = false;
+    try { auto hooks = copy_hooks(m, true, &st, &d); hooks.draft_clear = {}; tp2::SessionReplica<CopyStates> r(st, nullptr, std::move(hooks)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "a partial set of draft hooks is refused");
+  }
+  std::cout << "dspark negotiation\n";
+}
+
+// session_draft on the resident wire: admitted on RUN / PREFILL / VERIFY /
+// COMMIT of a dspark bank only; refused on other opcodes and on banks without
+// the bit (an old hello without bit 32 keeps every frame as before).
+void dspark_protocol_flags() {
+  ToyModel model;
+  ToyStates states{model};
+  bank_size(states, 2);
+  auto plain = bank_context(states);
+  plain.features |= rp::speculate;
+  auto dspark = plain;
+  dspark.features |= rp::dspark;
+  const auto accepted = [](const rp::Bank& bank, const tp2::Command& command) {
+    try { static_cast<void>(rp::encode(bank, command)); return true; }
+    catch (const std::runtime_error&) { return false; }
+  };
+  const tp2::Command run{tp2::session_run, tp2::session_want_greedy | tp2::session_draft, 0, {7}};
+  const tp2::Command prefill{tp2::session_prefill, tp2::session_draft, 0, {0, 7, 8}};
+  const tp2::Command verify{tp2::session_verify, tp2::session_draft, 0, {3, 10, 11, 12}};
+  check(accepted(dspark, run) && accepted(dspark, prefill) && accepted(dspark, verify),
+        "session_draft admitted on RUN, PREFILL and VERIFY of a dspark bank");
+  const auto after_verify = rp::transition(dspark, verify).post;
+  check(accepted(after_verify, {tp2::session_commit, tp2::session_draft, 3, {2, 20, 21}}),
+        "session_draft admitted on COMMIT of a dspark bank");
+  check(!accepted(plain, run) && !accepted(plain, prefill) && !accepted(plain, verify),
+        "session_draft refused on a bank without the dspark feature");
+  check(!accepted(rp::transition(plain, {tp2::session_verify, 0, 0, {3, 10, 11, 12}}).post,
+                  {tp2::session_commit, tp2::session_draft, 3, {2, 20, 21}}),
+        "session_draft refused on COMMIT without the dspark feature");
+  for (const auto opcode : {tp2::session_select, tp2::session_checkpoint, tp2::session_truncate, tp2::session_health})
+    check(!accepted(dspark, {opcode, tp2::session_draft, 0, opcode == tp2::session_health ? std::vector<std::int64_t>{} : std::vector<std::int64_t>{1}}),
+          "session_draft refused on other opcodes");
+  check(!accepted(dspark, {tp2::session_reset, tp2::session_draft, 0, {0}}), "session_draft refused on RESET");
+  auto no_speculate = dspark;
+  no_speculate.features &= ~rp::speculate;
+  bool rejected = false;
+  try { static_cast<void>(rp::hello(no_speculate)); } catch (const std::runtime_error&) { rejected = true; }
+  check(rejected, "the dspark feature requires speculate");
+  check(rp::bits(rp::hello(dspark)[3]) == dspark.features, "the hello carries the dspark bit");
+  std::cout << "dspark protocol flags\n";
+}
+
+// The k rule (DsparkSchedule): survival from sigmoid(clamp(c, +-60)), the
+// expected tokens per step time against T(k), the 0.1 sanity bound, negative
+// drafts, the caps, and the T(k) estimates (seeds, EMA, slope fallback).
+void dspark_schedule_rule() {
+  tp2::DsparkSchedule schedule;
+  const std::array<std::int64_t, 5> drafts{1, 2, 3, 4, 5};
+  const std::array<float, 5> high{10.0F, 10.0F, 10.0F, 10.0F, 10.0F};
+  const std::array<float, 5> low{-10.0F, -10.0F, -10.0F, -10.0F, -10.0F};
+  check(schedule.choose(drafts, high, 5) == 5, "all-confident drafts: k = 5");
+  check(schedule.choose(drafts, high, 3) == 3, "the caps bound k");
+  check(schedule.choose(drafts, high, 0) == 0 && schedule.choose(drafts, high, 100) == 5, "k_cap 0 and k_max");
+  check(schedule.choose(drafts, low, 5) == 0, "no confident draft: k = 0 (the plain step)");
+  const std::array<float, 5> mixed{10.0F, 10.0F, -3.0F, 10.0F, 10.0F};
+  check(schedule.choose(drafts, mixed, 5) == 2, "a low-confidence draft stops the prefix (survival < 0.1)");
+  const std::array<std::int64_t, 5> negative{1, 2, -1, 4, 5};
+  check(schedule.choose(negative, high, 5) == 2, "a negative draft cuts the candidates");
+  // sigmoid(0) = 0.5: survival 0.5, 0.25, 0.125, 0.0625 -> a_4 < 0.1 so k <= 3;
+  // expected 1.875 at k = 3 over T(3) = 77 ms vs 1 / 35 ms: k = 0 wins (0.0286 vs 0.0244);
+  // but k = 1: 1.5 / 65 = 0.0231, k = 2: 1.75 / 71 = 0.0246 -> still k = 0.
+  const std::array<float, 5> half{0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+  check(schedule.choose(drafts, half, 5) == 0, "coin-flip drafts do not pay at the seed step times");
+  // Faster verify steps change the choice: T(k) = 36 ms for every k.
+  tp2::DsparkSchedule fast;
+  for (std::size_t k = 0; k <= 5; ++k)
+    for (int i = 0; i < 3; ++i) fast.observe_step(k, 31.0);
+  for (int i = 0; i < 3; ++i) fast.observe_draft(5.0);
+  check(fast.choose(drafts, half, 5) == 3, "cheap verifies make coin-flip drafts pay up to the sanity bound");
+  check(std::abs(fast.time_ms(2) - 36.0) < 1e-9, "T(k) = step EMA + draft EMA");
+  // Seeds and the slope fallback for unobserved k.
+  tp2::DsparkSchedule partial;
+  check(std::abs(partial.time_ms(0) - 35.0) < 1e-9 && std::abs(partial.time_ms(5) - 90.0) < 1e-9, "seeded T(k)");
+  partial.observe_step(2, 50.0);
+  check(std::abs(partial.time_ms(2) - 55.0) < 1e-9, "observed T(2)");
+  check(std::abs(partial.time_ms(3) - (50.0 * 72.0 / 66.0 + 5.0)) < 1e-9, "unobserved T(3) = T(2) x the seed ratio");
+  check(std::abs(partial.time_ms(0) - (50.0 * 30.0 / 66.0 + 5.0)) < 1e-9, "unobserved T(0) from the nearest observed k");
+  partial.observe_step(2, 60.0);
+  check(std::abs(partial.time_ms(2) - 56.0) < 1e-9, "EMA alpha 0.1");
+  partial.observe_step(2, -1.0);
+  partial.observe_step(9, 10.0);
+  check(std::abs(partial.time_ms(2) - 56.0) < 1e-9, "invalid observations are ignored");
+  check(schedule.accept_probability(1e9F) == 1.0 / (1.0 + std::exp(-60.0)) &&
+            schedule.accept_probability(std::numeric_limits<float>::quiet_NaN()) == 0.0,
+        "confidence logits are clamped to +-60 and NaN never survives");
+  std::ostringstream out;
+  partial.describe(out);
+  check(out.str().rfind("T_ms=[", 0) == 0, "describe starts with the T(k) list: " + out.str());
+  std::cout << "dspark schedule rule\n";
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "checkpoint-budget") { checkpoint_budget_prefill(); return failures ? 1 : 0; }
   if (argc > 1 && std::string(argv[1]) == "resident-gate") { resident_gate_all_supported_counts(); return 0; }
@@ -1888,6 +2291,11 @@ int main(int argc, char** argv) {
   memory_admission_retry();
   worker_memory_cancellation();
   speculation_scenarios();
+  dspark_protocol_flags();
+  dspark_schedule_rule();
+  dspark_negotiation();
+  dspark_follower_mismatch();
+  dspark_scenarios();
   if (failures != 0) return 1;
   std::printf("tp2 session replica test passed\n");
   return 0;
