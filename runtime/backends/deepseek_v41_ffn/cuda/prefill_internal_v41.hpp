@@ -81,6 +81,14 @@ cudaError_t gemvx(const void* x, int ldx, const void* w, bool w_fp32, void* y, i
 // result equals gemvx on the folded BF16 W bit for bit (W is read once, as E4M3).
 cudaError_t gemvx_fp8(const void* x, int ldx, const void* w, const void* scale, int scale_ld, void* y, int ldy,
                       int rows, int outputs, int k, cudaStream_t stream);
+// M10-3: gemvx of 1..8 rows (the verify span's compressor) on one or two W
+// [outputs][k] that share x: (Tx 32, fp32 W, fp32 y) or (Tx 16, bf16 W, bf16
+// y); the same chains and tree as gemvx (bits equal), a weight-streaming
+// schedule of 4 / 8 outputs per CTA with the rows' x staged per chunk.
+// w1 / y1 null: one matrix. cudaErrorInvalidValue (nothing launched) for
+// another shape / alignment or with MIRAGE_V41_PREFILL_GEMVX_ROWS=0.
+cudaError_t gemvx_rows(const void* x, int ldx, const void* w0, const void* w1, bool w_fp32, void* y0, void* y1,
+                       int ldy, bool y_bf16, int rows, int outputs, int k, int tx, cudaStream_t stream);
 // The index wk kernel (Tx 32 chains of V = 16 contiguous elements, K = 512), bf16 out.
 cudaError_t gemvx_v16(const void* x, int ldx, const void* w, void* y, int ldy, int rows, int outputs, int k,
                       cudaStream_t stream);

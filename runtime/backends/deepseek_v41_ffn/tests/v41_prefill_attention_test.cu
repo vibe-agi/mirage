@@ -1207,6 +1207,29 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
       g.compare(std::string(sh.name) + " rows=" + std::to_string(rows), y.p, y_ref.p,
                 static_cast<std::size_t>(rows) * sh.outputs * (sh.y16 ? 2 : 4), sh.y16 ? 2 : 4);
     }
+    // M10-3: the compressor's few-row gemvx (1..8 rows; one matrix, and the
+    // ratio-2 pair: the same W twice, both outputs) vs the same cuBLAS rows.
+    if (sh.outputs == 512 && max_rows >= 8) {
+      Buffer y2(ybytes);
+      for (int rows = 1; rows <= 8; ++rows) {
+        CK(cudaMemsetAsync(y.p, 0xff, ybytes, s));
+        CK(cudaMemsetAsync(y2.p, 0xee, ybytes, s));
+        CK(pf::gemvx_rows(x.p, sh.k, w.p, nullptr, sh.w32, y.p, nullptr, sh.outputs, sh.y16, rows, sh.outputs, sh.k,
+                          sh.tx, s));
+        CK(cudaStreamSynchronize(s));
+        const auto bytes = static_cast<std::size_t>(rows) * sh.outputs * (sh.y16 ? 2 : 4);
+        g.compare(std::string(sh.name) + " gemvx_rows rows=" + std::to_string(rows), y.p, y_ref.p, bytes,
+                  sh.y16 ? 2 : 4);
+        CK(cudaMemsetAsync(y.p, 0xff, ybytes, s));
+        CK(pf::gemvx_rows(x.p, sh.k, w.p, w.p, sh.w32, y.p, y2.p, sh.outputs, sh.y16, rows, sh.outputs, sh.k, sh.tx,
+                          s));
+        CK(cudaStreamSynchronize(s));
+        g.compare(std::string(sh.name) + " gemvx_rows pair[0] rows=" + std::to_string(rows), y.p, y_ref.p, bytes,
+                  sh.y16 ? 2 : 4);
+        g.compare(std::string(sh.name) + " gemvx_rows pair[1] rows=" + std::to_string(rows), y2.p, y_ref.p, bytes,
+                  sh.y16 ? 2 : 4);
+      }
+    }
   }
   // wo_a: the decode's exact call (plugin launch_bf16_grouped_gemv, tokens == 1:
   // strided-batched n = 1 over the 4 local groups, COMPUTE_32F) per token vs

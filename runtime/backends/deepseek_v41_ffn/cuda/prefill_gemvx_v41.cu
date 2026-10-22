@@ -684,4 +684,186 @@ cudaError_t gemvx_v16(const void* x, int ldx, const void* w, void* y, int ldy, i
   return cudaGetLastError();
 }
 
+// ---- M10-3: few-row gemvx (the verify span's compressor) ----------------------
+// gemvx_fast's tile is 32 outputs x 32 tokens per CTA: at the span's 1..8 rows
+// a 512-output GEMV is 16 CTAs and reads 5-10 MB of weights at 40-100 GB/s.
+// Here a CTA owns R outputs (8 lanes each; lane l keeps chains [l CPT, l CPT +
+// CPT), CPT = Tx / 8, as gemv_staged) for all T rows; KC-element chunks of the
+// R weight rows and of the T x rows ride one cp.async ring (STAGES deep), so
+// every period reads both from shared memory. Per (row, output): chain t
+// accumulates fma(w[j], x[j], acc) for j = t, t + Tx, .. ascending from +0, the
+// halving tree s[t] += s[t + w], w = Tx / 2 .. 1, y = fma(1, s, 0) + 0 — the
+// gemvx order (KC and STAGES only partition the ascending loop). Two matrices
+// that share x (the ratio-2 wkv / wgate) run in one launch (blockIdx.y).
+namespace {
+namespace gx = mirage_v41_gemvx;
+
+template <int TX, bool WFp32>
+struct RowsW {
+  static constexpr int kLanes = 8, CPT = TX / kLanes, kElem = WFp32 ? 4 : 2;
+  static_assert((WFp32 && TX == 32) || (!WFp32 && TX == 16), "the compressor's two gemvx shapes");
+  static constexpr int kLaneBytes = CPT * kElem;  // 16 (fp32) or 4 (bf16) bytes per lane per period
+};
+
+template <int TX, bool WFp32, bool YBf16, int KC, int STAGES, int R, int T>
+struct RowsGeometry {
+  using W = RowsW<TX, WFp32>;
+  static constexpr int kThreads = R * W::kLanes;
+  static constexpr int kRowBytes = KC * W::kElem;
+  // bf16: 4 rows of a warp read 64 B each per period; a 64-byte shift puts
+  // rows 0/2 and 1/3 in different bank halves (2-way at most).
+  static constexpr int kStride = kRowBytes + (WFp32 ? 16 : 64);
+  static constexpr int kWStage = R * kStride;
+  static constexpr int kXStage = T * KC * 2;
+  static constexpr int kStage = kWStage + kXStage;
+  static constexpr int kWVec = R * kRowBytes / 16, kXVec = kXStage / 16;
+  static constexpr int kPeriods = KC / TX;
+  static constexpr std::size_t kSmem = static_cast<std::size_t>(STAGES) * kStage;
+  static_assert(KC % TX == 0 && kRowBytes % 16 == 0 && kXStage % 16 == 0 && kWStage % 16 == 0, "chunk shape");
+  static_assert(R % 4 == 0, "whole warps of 4 outputs");
+};
+
+template <int TX, bool WFp32, bool YBf16, int KC, int STAGES, int R, int T>
+__global__ void __launch_bounds__(R * 8) gemvx_rows_kernel(const __nv_bfloat16* __restrict__ x, int ldx,
+                                                           const void* __restrict__ w0, const void* __restrict__ w1,
+                                                           void* __restrict__ y0, void* __restrict__ y1, int ldy,
+                                                           int k) {
+  using G = RowsGeometry<TX, WFp32, YBf16, KC, STAGES, R, T>;
+  using W = typename G::W;
+  extern __shared__ __align__(16) unsigned char rows_smem[];
+  const int tid = static_cast<int>(threadIdx.x);
+  const bool second = blockIdx.y != 0;
+  const int out0 = static_cast<int>(blockIdx.x) * R;
+  const auto* wbase = static_cast<const unsigned char*>(second ? w1 : w0) +
+                      static_cast<std::size_t>(out0) * static_cast<std::size_t>(k) * W::kElem;
+  const std::size_t w_row_bytes = static_cast<std::size_t>(k) * W::kElem;
+  const auto* xbase = reinterpret_cast<const unsigned char*>(x);
+  const std::size_t x_row_bytes = static_cast<std::size_t>(ldx) * 2;
+  const int chunks = k / KC;
+  const auto issue = [&](int chunk) {
+    if (chunk < chunks) {
+      unsigned char* stage = rows_smem + (chunk % STAGES) * G::kStage;
+      for (int v = tid; v < G::kWVec; v += G::kThreads) {
+        const int r = v / (G::kRowBytes / 16), c = v % (G::kRowBytes / 16);
+        gx::cp_async16(stage + r * G::kStride + c * 16,
+                       wbase + static_cast<std::size_t>(r) * w_row_bytes +
+                           static_cast<std::size_t>(chunk) * G::kRowBytes + c * 16);
+      }
+      unsigned char* xs = stage + G::kWStage;
+      for (int v = tid; v < G::kXVec; v += G::kThreads) {
+        const int t = v / (KC * 2 / 16), c = v % (KC * 2 / 16);
+        gx::cp_async16(xs + t * KC * 2 + c * 16, xbase + static_cast<std::size_t>(t) * x_row_bytes +
+                                                     static_cast<std::size_t>(chunk) * KC * 2 + c * 16);
+      }
+    }
+    gx::cp_async_commit();  // possibly empty: keeps the group count uniform
+  };
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) issue(s);
+  const int l = tid % W::kLanes, r = tid / W::kLanes;
+  float acc[T][W::CPT];
+#pragma unroll
+  for (int t = 0; t < T; ++t)
+#pragma unroll
+    for (int c = 0; c < W::CPT; ++c) acc[t][c] = 0.0F;
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    issue(chunk + STAGES - 1);
+    gx::cp_async_wait<STAGES - 1>();
+    __syncthreads();
+    const unsigned char* stage = rows_smem + (chunk % STAGES) * G::kStage;
+    const unsigned char* wrow = stage + r * G::kStride;
+    const auto* xs = reinterpret_cast<const __nv_bfloat16*>(stage + G::kWStage);
+#pragma unroll
+    for (int p = 0; p < G::kPeriods; ++p) {
+      const int e = p * TX + l * W::CPT;  // first of this lane's chains in the chunk
+      float wv[W::CPT];
+      if constexpr (WFp32) {
+        const float4 v = *reinterpret_cast<const float4*>(wrow + e * 4);
+        wv[0] = v.x; wv[1] = v.y; wv[2] = v.z; wv[3] = v.w;
+      } else {
+        const unsigned v = *reinterpret_cast<const unsigned*>(wrow + e * 2);
+        wv[0] = gx::bf_lo(v); wv[1] = gx::bf_hi(v);
+      }
+#pragma unroll
+      for (int t = 0; t < T; ++t) {
+        if constexpr (WFp32) {
+          const uint2 xx = *reinterpret_cast<const uint2*>(xs + t * KC + e);
+          acc[t][0] = gx::fma_rn(wv[0], gx::bf_lo(xx.x), acc[t][0]);
+          acc[t][1] = gx::fma_rn(wv[1], gx::bf_hi(xx.x), acc[t][1]);
+          acc[t][2] = gx::fma_rn(wv[2], gx::bf_lo(xx.y), acc[t][2]);
+          acc[t][3] = gx::fma_rn(wv[3], gx::bf_hi(xx.y), acc[t][3]);
+        } else {
+          const unsigned xx = *reinterpret_cast<const unsigned*>(xs + t * KC + e);
+          acc[t][0] = gx::fma_rn(wv[0], gx::bf_lo(xx), acc[t][0]);
+          acc[t][1] = gx::fma_rn(wv[1], gx::bf_hi(xx), acc[t][1]);
+        }
+      }
+    }
+    __syncthreads();  // the stage is refilled next
+  }
+  gx::cp_async_wait<0>();
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    gx::halving_tree<TX / 2, W::CPT, W::kLanes>(acc[t], l);
+    if (l == 0) {
+      const float result = gx::add_rn(gx::fma_rn(1.0F, acc[t][0], 0.0F), 0.0F);
+      const std::size_t at = static_cast<std::size_t>(t) * static_cast<std::size_t>(ldy) + out0 + r;
+      if constexpr (YBf16) static_cast<__nv_bfloat16*>(second ? y1 : y0)[at] = __float2bfloat16_rn(result);
+      else static_cast<float*>(second ? y1 : y0)[at] = result;
+    }
+  }
+}
+
+template <int TX, bool WFp32, bool YBf16, int KC, int STAGES, int R, int T>
+cudaError_t launch_rows(const void* x, int ldx, const void* w0, const void* w1, void* y0, void* y1, int ldy,
+                        int outputs, int k, cudaStream_t stream) {
+  using G = RowsGeometry<TX, WFp32, YBf16, KC, STAGES, R, T>;
+  const auto kernel = gemvx_rows_kernel<TX, WFp32, YBf16, KC, STAGES, R, T>;
+  static_assert(G::kSmem <= 48 * 1024, "no dynamic shared memory opt-in needed");
+  if (outputs % R != 0 || k % KC != 0) return cudaErrorInvalidValue;
+  const dim3 grid(static_cast<unsigned>(outputs / R), w1 != nullptr ? 2U : 1U);
+  kernel<<<grid, G::kThreads, G::kSmem, stream>>>(static_cast<const __nv_bfloat16*>(x), ldx, w0, w1, y0, y1, ldy, k);
+  return cudaGetLastError();
+}
+
+template <int TX, bool WFp32, bool YBf16, int KC, int STAGES, int R>
+cudaError_t dispatch_rows(const void* x, int ldx, const void* w0, const void* w1, void* y0, void* y1, int ldy,
+                          int rows, int outputs, int k, cudaStream_t stream) {
+  switch (rows) {
+#define MIRAGE_V41_GEMVX_ROWS(T) \
+  case T: return launch_rows<TX, WFp32, YBf16, KC, STAGES, R, T>(x, ldx, w0, w1, y0, y1, ldy, outputs, k, stream);
+    MIRAGE_V41_GEMVX_ROWS(1)
+    MIRAGE_V41_GEMVX_ROWS(2)
+    MIRAGE_V41_GEMVX_ROWS(3)
+    MIRAGE_V41_GEMVX_ROWS(4)
+    MIRAGE_V41_GEMVX_ROWS(5)
+    MIRAGE_V41_GEMVX_ROWS(6)
+    MIRAGE_V41_GEMVX_ROWS(7)
+    MIRAGE_V41_GEMVX_ROWS(8)
+#undef MIRAGE_V41_GEMVX_ROWS
+    default:
+      return cudaErrorInvalidValue;
+  }
+}
+
+}  // namespace
+
+cudaError_t gemvx_rows(const void* x, int ldx, const void* w0, const void* w1, bool w_fp32, void* y0, void* y1,
+                       int ldy, bool y_bf16, int rows, int outputs, int k, int tx, cudaStream_t stream) {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_PREFILL_GEMVX_ROWS");
+    return value == nullptr || value[0] != '0';
+  }();
+  const auto misaligned = [](const void* pointer) { return reinterpret_cast<std::uintptr_t>(pointer) % 16 != 0; };
+  if (!enabled || rows < 1 || rows > 8 || outputs <= 0 || k <= 0 || ldx % 8 != 0 || ldy < outputs || x == nullptr ||
+      w0 == nullptr || y0 == nullptr || (w1 == nullptr) != (y1 == nullptr) || misaligned(x) || misaligned(w0) ||
+      (w1 != nullptr && misaligned(w1)))
+    return cudaErrorInvalidValue;
+  if (tx == 32 && w_fp32 && !y_bf16)  // ratio-2 compressor: fp32 W, fp32 y
+    return dispatch_rows<32, true, false, 128, 4, 8>(x, ldx, w0, w1, y0, y1, ldy, rows, outputs, k, stream);
+  if (tx == 16 && !w_fp32 && y_bf16)  // ratio-1 wkv: bf16 W, bf16 y
+    return dispatch_rows<16, false, true, 256, 4, 4>(x, ldx, w0, w1, y0, y1, ldy, rows, outputs, k, stream);
+  return cudaErrorInvalidValue;
+}
+
 }  // namespace mirage_v41_prefill

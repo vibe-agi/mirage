@@ -96,10 +96,14 @@ cudaError_t compressor(const MirageV41Prefill& k, const CompressorArgs& a, cudaS
   if (a.ratio == 2) {
     float* kv_rows = a.scratch;
     float* score_rows = a.scratch + static_cast<std::size_t>(a.rows) * 512;
-    if ((status = gemvx(a.x, 5120, a.wkv, true, kv_rows, 512, false, a.rows, 512, 5120, 32, stream)) != cudaSuccess ||
-        (status = gemvx(a.x, 5120, a.wgate, true, score_rows, 512, false, a.rows, 512, 5120, 32, stream)) !=
-            cudaSuccess)
-      return status;
+    // Span rows (<= 8): both GEMVs in one few-row launch (M10-3, same bits), else the tiles.
+    status = gemvx_rows(a.x, 5120, a.wkv, a.wgate, true, kv_rows, score_rows, 512, false, a.rows, 512, 5120, 32,
+                        stream);
+    if (status == cudaErrorInvalidValue &&
+        ((status = gemvx(a.x, 5120, a.wkv, true, kv_rows, 512, false, a.rows, 512, 5120, 32, stream)) ==
+         cudaSuccess))
+      status = gemvx(a.x, 5120, a.wgate, true, score_rows, 512, false, a.rows, 512, 5120, 32, stream);
+    if (status != cudaSuccess) return status;
     if (a.journal_projections != nullptr &&
         (status = cudaMemcpyAsync(a.journal_projections, a.scratch, static_cast<std::size_t>(a.rows) * 2 * 512 * 4,
                                   cudaMemcpyDeviceToDevice, stream)) != cudaSuccess)
@@ -116,7 +120,10 @@ cudaError_t compressor(const MirageV41Prefill& k, const CompressorArgs& a, cudaS
     first = a.p0;
     count = a.rows;
     __nv_bfloat16* rows = kv_cache + static_cast<std::size_t>(first) * 512;
-    if ((status = gemvx(a.x, 5120, a.wkv, false, rows, 512, true, a.rows, 512, 5120, 16, stream)) != cudaSuccess ||
+    status = gemvx_rows(a.x, 5120, a.wkv, nullptr, false, rows, nullptr, 512, true, a.rows, 512, 5120, 16, stream);
+    if (status == cudaErrorInvalidValue)
+      status = gemvx(a.x, 5120, a.wkv, false, rows, 512, true, a.rows, 512, 5120, 16, stream);
+    if (status != cudaSuccess ||
         (status = rmsnorm(k, rows, a.norm, rows, 512, a.rows, stream)) != cudaSuccess)
       return status;
   }
