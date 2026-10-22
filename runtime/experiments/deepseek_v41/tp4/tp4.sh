@@ -26,6 +26,13 @@ COMMAND=$2
 # shellcheck source=/dev/null
 source "$CONF"
 EXTRA_RANK_ENV=("${EXTRA_RANK_ENV[@]:-}")  # optional per-rank env (autoresearch: e.g. MIRAGE_RUNTIME_STEP_TIMING=2)
+# Optional extra docker --mount specs for every rank container (the only
+# writable path otherwise is the 256 MB /tmp tmpfs). The M1 main_hidden trace
+# (docs/plans/deepseek-v41-dspark-m1-trace.md) uses one writable bind mount:
+#   EXTRA_RANK_MOUNTS=("type=bind,src=/home/null/mirage-tp4/trace,dst=/home/null/mirage-tp4/trace")
+# The source directory must exist on every host (docker create refuses a
+# missing bind source) and be writable by uid 1000.
+EXTRA_RANK_MOUNTS=("${EXTRA_RANK_MOUNTS[@]:-}")
 for name in GENERATION RELEASE_DIR IMAGE NCCL_LIB_DIR NCCL_LIB_SHA256 PORT SERVER_ADDR UNIT \
             FRONTEND_RUNTIME_DIR TOKENIZER API_KEY_FILE CURRENT_UNIT CURRENT_FRONTEND; do
   [ -n "${!name:-}" ] || { echo "tp4: $name is not set in $CONF" >&2; exit 2; }
@@ -230,6 +237,7 @@ for m in json.load(open(os.path.join(stage, "mounts.json")))["mounts"]:
              /usr/lib/aarch64-linux-gnu/libnl-route-3.so.200 /usr/lib/aarch64-linux-gnu/libmlx5.so.1.24.50.0; do
     argv+=(--mount "type=bind,src=$lib,dst=$lib,readonly")
   done
+  for mount in "${EXTRA_RANK_MOUNTS[@]}"; do [ -n "$mount" ] && argv+=(--mount "$mount"); done
   argv+=(--device=/dev/infiniband/rdma_cm --device=/dev/infiniband/uverbs0 --device=/dev/infiniband/uverbs1
          --device=/dev/infiniband/uverbs2 --device=/dev/infiniband/uverbs3
          "--env-file=$RELEASE_DIR/tp4-ring.env")
