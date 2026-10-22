@@ -2677,8 +2677,10 @@ AheadScript ahead_script(bool ahead, AfterVerify op) {
   std::vector<std::unique_ptr<CopyFollower>> ranks;
   for (std::size_t rank = 0; rank < 4; ++rank) {
     auto& value = *ranks.emplace_back(std::make_unique<CopyFollower>());
-    value.replica.emplace(value.states, rank == 0 ? &link.end(0) : nullptr,
-                          copy_hooks(value.model, true, &value.states, &value.drafter, ahead));
+    auto hooks = copy_hooks(value.model, true, &value.states, &value.drafter, ahead);
+    // HEALTH while the verify (and its early draft step) is pending.
+    hooks.memory_snapshot = [rank] { return tp2::MemoryGuard::Snapshot{(64ULL << 30) - rank, false, false}; };
+    value.replica.emplace(value.states, rank == 0 ? &link.end(0) : nullptr, std::move(hooks));
   }
   auto& leader = *ranks[0]->replica;
   std::vector<std::thread> threads;
@@ -2724,6 +2726,9 @@ AheadScript ahead_script(bool ahead, AfterVerify op) {
       return false;
     };
     check(generate(slot0, sequence(30, 5), 200, 4), "the script reached its 4th verify");
+    const auto health = leader.peer_memory();  // the Memory Rule H4 probe of every 16th token
+    check(health && health->available == (64ULL << 30) - 3 && !health->refuse && !health->cancel,
+          "HEALTH while the verify's early draft step is pending");
     switch (op) {
       case AfterVerify::close: break;
       case AfterVerify::sampling:
