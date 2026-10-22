@@ -2931,8 +2931,11 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     replica.negotiate();
     // M9b: DSpark drafting on (every rank advertised the drafter, else this
     // fails closed); the warm-up then also runs the drafter's first steps.
-    if (speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark)
+    if (speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark) {
       replica.enable_dspark(speculation.dspark);
+      // M14: the negotiated bank (every rank agreed in the hello).
+      std::cerr << "V4.1 DSpark: follower_ahead=" << (replica.draft_ahead() ? 1 : 0) << std::endl;
+    }
     warm_up_session(replica);
     if (rank.group_target) {
       // Rule H at readiness: every host of the group keeps 16 GiB available

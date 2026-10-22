@@ -26,6 +26,7 @@
 #include <exception>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -944,11 +945,23 @@ struct MockDrafter {
   std::size_t window{16};
   std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;
   bool corrupt{};
-  std::uint64_t draft_calls{}, window_calls{}, truncates{}, forks{}, clears{};
+  std::uint64_t draft_calls{}, window_calls{}, truncates{}, forks{}, clears{}, saves{}, restores{};
   std::uint64_t last_anchor{};
+  // M14: the entries a draft step over [first, first + rows) may overwrite or
+  // evict (positions [first - window, first + rows)), until draft_restore.
+  struct Saved {
+    std::size_t slot{};
+    std::uint64_t lo{}, hi{};
+    std::map<std::uint64_t, std::int64_t> entries;
+  };
+  std::optional<Saved> saved;
 
   tp2::ReplicaDraft draft(const tp2::ReplicaDraftRequest& request) {
-    if (request.rows == 0 || request.anchor + 1 != model.position() || request.slot >= rings.size())
+    // The rows are committed history, or (an early draft step, M14) the
+    // accepted rows of the pending verify: the anchor then lies below the
+    // provisional position.
+    if (request.rows == 0 || request.anchor + 1 > model.position() ||
+        (request.anchor + 1 != model.position() && model.pending == 0) || request.slot >= rings.size())
       throw std::runtime_error("mock drafter: the committed rows are not the model's history");
     ++draft_calls;
     last_anchor = request.anchor;
@@ -960,7 +973,7 @@ struct MockDrafter {
     tp2::ReplicaDraft reply;
     if (!request.want) { ++window_calls; return reply; }
     CopyModel oracle;
-    oracle.tokens = model.tokens;
+    oracle.tokens.assign(model.tokens.begin(), model.tokens.begin() + static_cast<std::ptrdiff_t>(request.anchor + 1));
     oracle.tokens.push_back(request.token);
     reply.count = 5;
     for (std::size_t i = 0; i < 5; ++i) {
@@ -986,6 +999,22 @@ struct MockDrafter {
     truncate(to, position);
   }
   void clear(std::size_t slot) { ++clears; rings.at(slot).clear(); }
+  void save(std::size_t slot, std::uint64_t first, std::size_t rows) {
+    ++saves;
+    Saved value{slot, first >= window ? first - window : 0, first + rows, {}};
+    for (const auto& [position, token] : rings.at(slot))
+      if (position >= value.lo && position < value.hi) value.entries.emplace(position, token);
+    saved = std::move(value);
+  }
+  void restore(std::size_t slot) {
+    if (!saved || saved->slot != slot) throw std::runtime_error("mock drafter: no saved rows for this slot");
+    ++restores;
+    auto& ring = rings.at(slot);
+    for (auto item = ring.begin(); item != ring.end();)
+      item = item->first >= saved->lo && item->first < saved->hi ? ring.erase(item) : std::next(item);
+    ring.insert(saved->entries.begin(), saved->entries.end());
+    saved.reset();
+  }
   // Every window entry is a committed row of `history` within its last
   // `window` positions (a truncate or fork may leave the window incomplete:
   // rows evicted from the ring are not recomputed, the plan's "drafts degrade
@@ -1002,8 +1031,9 @@ struct MockDrafter {
 // `states` (optional): a resident bank (state snapshots) with layer-major
 // prefill instead of chunks; `drafter` (optional, needs `states`): the DSpark
 // drafter hooks.
+// `ahead` (M14): the early draft steps (ReplicaHooks::draft_ahead).
 tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative, CopyStates* states = nullptr,
-                             MockDrafter* drafter = nullptr) {
+                             MockDrafter* drafter = nullptr, bool ahead = false) {
   tp2::ReplicaHooks value;
   value.label = "copy";
   value.position = [&model] { return model.position(); };
@@ -1037,6 +1067,11 @@ tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative, CopyStates* sta
     value.draft_truncate = [drafter](std::size_t slot, std::uint64_t at) { drafter->truncate(slot, at); };
     value.draft_fork = [drafter](std::size_t from, std::size_t to, std::uint64_t at) { drafter->fork(from, to, at); };
     value.draft_clear = [drafter](std::size_t slot) { drafter->clear(slot); };
+    value.draft_save = [drafter](std::size_t slot, std::uint64_t first, std::size_t rows) {
+      drafter->save(slot, first, rows);
+    };
+    value.draft_restore = [drafter](std::size_t slot) { drafter->restore(slot); };
+    value.draft_ahead = ahead;
   }
   value.draw = [&model](const tp2::SamplingWords& words, std::uint64_t) { return model.draw(words); };
   value.encode = [](const service::SamplingParams& params) -> std::optional<tp2::SamplingWords> {
@@ -1252,7 +1287,9 @@ struct Stream {
   std::uint64_t verifies{}, rows{}, usable{}, kept{}, draft_hits{};
   std::uint64_t dspark_verifies{}, dspark_kept{}, draft_calls{}, window_calls{};
   std::uint64_t drafter_truncates{}, drafter_forks{}, drafter_clears{};
+  std::uint64_t early_drafts{}, redrafts{}, saves{}, restores{};
   std::array<std::uint64_t, 6> k_hist{};
+  std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;  // the leader drafter's final windows
   std::string error, dspark_report;
 };
 
@@ -1268,6 +1305,23 @@ struct CopyMode {
   // (MIRAGE_V41_DRAFTER=lookup with MIRAGE_V41_DSPARK=1): no draft steps, no
   // flags, the drafter's state operations still paired.
   bool lookup_drafter{};
+  // M14: the early draft steps on every rank (MIRAGE_V41_FOLLOWER_AHEAD=1).
+  bool ahead{};
+  // Following ranks (1: TP2; 3: the TP4 group).
+  std::size_t followers{1};
+  // One follower's verify keeps all its rows while the others truncate
+  // (`truncating`): its acceptance bound differs from rank 0's.
+  bool diverge_follower{};
+};
+
+// One following rank of copy_session / interleaved_session.
+struct CopyFollower {
+  CopyModel model;
+  CopyStates states{model};
+  MockDrafter drafter{model};
+  std::optional<tp2::SessionReplica<CopyStates>> replica;
+  std::string error;
+  std::uint64_t steps{};
 };
 
 // One sequence of requests through the slot models (the engine's call pattern:
@@ -1275,29 +1329,37 @@ struct CopyMode {
 // with a following rank.
 Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mode = {}) {
   Stream result;
-  tp2::LoopbackLink link;
-  CopyModel leader_model, follower_model;
-  leader_model.truncating = follower_model.truncating = truncating;
-  CopyStates leader_states{leader_model}, follower_states{follower_model};
-  MockDrafter leader_drafter{leader_model}, follower_drafter{follower_model};
-  follower_drafter.corrupt = mode.corrupt_follower;
+  tp2::LoopbackLink link(static_cast<std::uint32_t>(mode.followers + 1));
+  CopyModel leader_model;
+  leader_model.truncating = truncating;
+  CopyStates leader_states{leader_model};
+  MockDrafter leader_drafter{leader_model};
   const bool resident = mode.resident || mode.dspark;
   tp2::SessionReplica<CopyStates> leader(
       leader_states, &link.end(0),
-      copy_hooks(leader_model, speculative, resident ? &leader_states : nullptr, mode.dspark ? &leader_drafter : nullptr));
-  tp2::SessionReplica<CopyStates> follower(
-      follower_states, nullptr,
-      copy_hooks(follower_model, speculative, resident ? &follower_states : nullptr,
-                 mode.dspark ? &follower_drafter : nullptr));
-  std::string follower_error;  // the follower thread's; merged after the join
-  std::thread thread([&] {
-    try {
-      result.follower_steps = follower.follow(link.end(1));
-    } catch (const std::exception& error) {
-      follower_error = std::string("follower: ") + error.what();
-      link.abort();
-    }
-  });
+      copy_hooks(leader_model, speculative, resident ? &leader_states : nullptr, mode.dspark ? &leader_drafter : nullptr,
+                 mode.ahead));
+  std::vector<std::unique_ptr<CopyFollower>> followers;
+  for (std::size_t index = 0; index < mode.followers; ++index) {
+    auto& rank = *followers.emplace_back(std::make_unique<CopyFollower>());
+    rank.model.truncating = truncating && !(mode.diverge_follower && index + 1 == mode.followers);
+    rank.drafter.corrupt = mode.corrupt_follower && index + 1 == mode.followers;
+    rank.replica.emplace(rank.states, nullptr,
+                         copy_hooks(rank.model, speculative, resident ? &rank.states : nullptr,
+                                    mode.dspark ? &rank.drafter : nullptr, mode.ahead));
+  }
+  // The followers' threads; their errors are merged after the join.
+  std::vector<std::thread> threads;
+  for (std::size_t index = 0; index < followers.size(); ++index)
+    threads.emplace_back([&, index] {
+      auto& rank = *followers[index];
+      try {
+        rank.steps = rank.replica->follow(link.end(static_cast<std::uint32_t>(index + 1)));
+      } catch (const std::exception& error) {
+        rank.error = "follower " + std::to_string(index + 1) + ": " + error.what();
+        link.abort();
+      }
+    });
   try {
     if (resident) leader.negotiate();
     tp2::SpeculationConfig config;
@@ -1389,8 +1451,10 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
     result.error = std::string("leader: ") + error.what();
     link.abort();
   }
-  thread.join();
-  if (!follower_error.empty()) result.error = follower_error + (result.error.empty() ? "" : "; " + result.error);
+  for (auto& thread : threads) thread.join();
+  for (const auto& rank : followers)
+    if (!rank->error.empty()) result.error = rank->error + (result.error.empty() ? "" : "; " + result.error);
+  result.follower_steps = followers.front()->steps;
   result.history = leader_model.tokens;
   result.steps = leader.steps();
   result.forwards = leader_model.forwards;
@@ -1407,12 +1471,22 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
   result.drafter_truncates = leader_drafter.truncates;
   result.drafter_forks = leader_drafter.forks;
   result.drafter_clears = leader_drafter.clears;
-  if (result.error.empty() && (leader_model.tokens != follower_model.tokens || result.steps != result.follower_steps))
-    result.error = "the ranks' histories or step counts differ";
-  if (result.error.empty() && mode.dspark &&
-      (leader_drafter.rings != follower_drafter.rings || leader_drafter.draft_calls != follower_drafter.draft_calls ||
-       follower.dspark_verifies() != leader.dspark_verifies() || follower.dspark_kept() != leader.dspark_kept()))
-    result.error = "the ranks' drafter windows or draft counts differ";
+  result.early_drafts = leader.early_drafts();
+  result.redrafts = leader.redrafts();
+  result.saves = leader_drafter.saves;
+  result.restores = leader_drafter.restores;
+  result.rings = leader_drafter.rings;
+  for (const auto& rank : followers) {
+    if (result.error.empty() && (leader_model.tokens != rank->model.tokens || result.steps != rank->steps))
+      result.error = "the ranks' histories or step counts differ";
+    const auto& follower = *rank->replica;
+    if (result.error.empty() && mode.dspark &&
+        (leader_drafter.rings != rank->drafter.rings || leader_drafter.draft_calls != rank->drafter.draft_calls ||
+         follower.dspark_verifies() != leader.dspark_verifies() || follower.dspark_kept() != leader.dspark_kept() ||
+         follower.early_drafts() != leader.early_drafts() || follower.redrafts() != leader.redrafts() ||
+         rank->drafter.restores != leader_drafter.restores))
+      result.error = "the ranks' drafter windows or draft counts differ";
+  }
   return result;
 }
 
@@ -2294,7 +2368,9 @@ void dspark_schedule_unobserved_k() {
 struct Interleaved {
   std::array<std::vector<std::int64_t>, 2> tokens, history, model_history;
   std::uint64_t verifies{}, kept{}, dspark_verifies{}, dspark_kept{}, forwards{}, carries{}, settles{};
+  std::uint64_t early_drafts{}, redrafts{};
   std::array<std::uint64_t, 6> k_hist{};
+  std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;  // the leader drafter's final windows
   bool windows{true};
   std::string error, report;
 };
@@ -2308,6 +2384,7 @@ struct InterleavedMode {
   // keep = the history (the carried rows of a cancelled request settle).
   bool cancel_continue{false};
   std::size_t concurrent_k{5};
+  bool ahead{false};  // M14: the early draft steps on both ranks
 };
 Interleaved interleaved_session(InterleavedMode mode) {
   Interleaved result;
@@ -2315,10 +2392,12 @@ Interleaved interleaved_session(InterleavedMode mode) {
   CopyModel leader_model, follower_model;
   CopyStates leader_states{leader_model}, follower_states{follower_model};
   MockDrafter leader_drafter{leader_model}, follower_drafter{follower_model};
-  tp2::SessionReplica<CopyStates> leader(leader_states, &link.end(0),
-                                         copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter));
+  tp2::SessionReplica<CopyStates> leader(
+      leader_states, &link.end(0),
+      copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter, mode.ahead));
   tp2::SessionReplica<CopyStates> follower(
-      follower_states, nullptr, copy_hooks(follower_model, mode.speculative, &follower_states, &follower_drafter));
+      follower_states, nullptr,
+      copy_hooks(follower_model, mode.speculative, &follower_states, &follower_drafter, mode.ahead));
   std::string follower_error;
   std::thread thread([&] {
     try {
@@ -2417,6 +2496,13 @@ Interleaved interleaved_session(InterleavedMode mode) {
   if (result.error.empty() && (leader_model.tokens != follower_model.tokens ||
                                leader_states.parked != follower_states.parked || leader.steps() != follower.steps()))
     result.error = "the ranks' histories or step counts differ";
+  if (result.error.empty() && mode.speculative &&
+      (leader_drafter.rings != follower_drafter.rings || leader_drafter.draft_calls != follower_drafter.draft_calls ||
+       leader.redrafts() != follower.redrafts()))
+    result.error = "the ranks' drafter windows or draft counts differ";
+  result.early_drafts = leader.early_drafts();
+  result.redrafts = leader.redrafts();
+  result.rings = leader_drafter.rings;
   result.verifies = leader.verifies();
   result.kept = leader.kept_rows();
   result.dspark_verifies = leader.dspark_verifies();
@@ -2533,6 +2619,319 @@ void dspark_interleaved() {
   std::cout << "dspark interleaved\n";
 }
 
+// ---- M14: early draft steps (MIRAGE_V41_FOLLOWER_AHEAD=1) -------------------
+// Every rank runs a DSpark verify's draft step right after the verify over
+// its accepted bound (no wait for rank 0's COMMIT); a shorter COMMIT restores
+// the drafter rows and drafts again. Leader + three followers (the TP4
+// group): outputs, histories, step counts, verify/k decisions and the
+// drafter windows of every rank equal the flag-off run's exactly.
+void dspark_follower_ahead() {
+  for (const bool sampled : {false, true})
+    for (const bool truncating : {false, true}) {
+      const std::string mode = std::string(sampled ? "sampled" : "greedy") + (truncating ? " truncating" : "");
+      CopyMode off_mode{true, true, false};
+      off_mode.followers = 3;
+      auto on_mode = off_mode;
+      on_mode.ahead = true;
+      const auto off = copy_session(true, sampled, truncating, off_mode);
+      const auto on = copy_session(true, sampled, truncating, on_mode);
+      check(off.error.empty() && on.error.empty(), "dspark ahead " + mode + ": " + off.error + " | " + on.error);
+      check(on.tokens == off.tokens && on.history == off.history && on.steps == off.steps &&
+                on.follower_steps == off.follower_steps,
+            "dspark ahead " + mode + ": streams, histories and step counts equal the flag-off run");
+      check(on.rings == off.rings, "dspark ahead " + mode + ": the drafter windows equal the flag-off run's");
+      check(on.verifies == off.verifies && on.dspark_kept == off.dspark_kept && on.k_hist == off.k_hist &&
+                on.forwards == off.forwards,
+            "dspark ahead " + mode + ": the same verifies, kept rows and k choices");
+      check(off.early_drafts == 0 && off.redrafts == 0 && on.early_drafts == on.dspark_verifies &&
+                on.dspark_verifies > 0,
+            "dspark ahead " + mode + ": every DSpark verify drafted early, none without the flag");
+      check(on.redrafts > 0 && on.restores == on.redrafts && on.saves >= on.redrafts &&
+                on.draft_calls == off.draft_calls + on.redrafts,
+            "dspark ahead " + mode + ": shorter commits (request ends, rollbacks, forks) redrafted after a restore");
+      check(on.dspark_report.find(" early_drafts=") != std::string::npos &&
+                on.dspark_report.find(" redrafts=") != std::string::npos,
+            "dspark ahead " + mode + ": the report counts early drafts and redrafts");
+      std::printf("dspark ahead %s: verifies %llu early %llu redrafts %llu draft steps %llu -> %llu\n", mode.c_str(),
+                  static_cast<unsigned long long>(on.dspark_verifies), static_cast<unsigned long long>(on.early_drafts),
+                  static_cast<unsigned long long>(on.redrafts), static_cast<unsigned long long>(off.draft_calls),
+                  static_cast<unsigned long long>(on.draft_calls));
+    }
+}
+
+// What rank 0 may do right after a verify that a follower cannot predict.
+enum class AfterVerify { close, sampling, truncate, switch_carry, switch_drop, reset, fork };
+struct AheadScript {
+  std::vector<std::int64_t> tokens;
+  std::array<std::vector<std::int64_t>, 2> history;
+  std::vector<std::array<std::map<std::uint64_t, std::int64_t>, 2>> rings;  // every rank's
+  std::uint64_t steps{}, redrafts_at_op{}, redrafts{};
+  std::string error;
+};
+// Leader + three followers: a request decodes until its 4th verify (rows > 1
+// accepted, only the first served), then `op` happens at once, then the
+// session goes on (except close). `ahead`: the early draft steps.
+AheadScript ahead_script(bool ahead, AfterVerify op) {
+  AheadScript result;
+  tp2::LoopbackLink link(4);
+  std::vector<std::unique_ptr<CopyFollower>> ranks;
+  for (std::size_t rank = 0; rank < 4; ++rank) {
+    auto& value = *ranks.emplace_back(std::make_unique<CopyFollower>());
+    value.replica.emplace(value.states, rank == 0 ? &link.end(0) : nullptr,
+                          copy_hooks(value.model, true, &value.states, &value.drafter, ahead));
+  }
+  auto& leader = *ranks[0]->replica;
+  std::vector<std::thread> threads;
+  for (std::size_t rank = 1; rank < 4; ++rank)
+    threads.emplace_back([&, rank] {
+      try {
+        ranks[rank]->steps = ranks[rank]->replica->follow(link.end(static_cast<std::uint32_t>(rank)));
+      } catch (const std::exception& error) {
+        ranks[rank]->error = "follower " + std::to_string(rank) + ": " + error.what();
+        link.abort();
+      }
+    });
+  try {
+    leader.negotiate();
+    check(leader.draft_ahead() == ahead, "the bank negotiated draft_ahead as configured");
+    tp2::SpeculationConfig config;
+    config.enabled = true;
+    config.drafter = tp2::DrafterKind::dspark;
+    config.dspark.measure = false;
+    leader.enable_dspark(config.dspark);
+    leader.set_carry(op != AfterVerify::switch_drop && op != AfterVerify::fork);  // fork: no carry, an undo
+    tp2::ReplicaSlotModel<CopyStates> slot0(leader, 0, nullptr, config), slot1(leader, 1, nullptr, config);
+    service::SamplingParams params;
+    // Feeds the engine's pattern (prompt in pieces, then each token); stops
+    // right after the `stop_after`-th verify of this call when nonzero.
+    const auto generate = [&](tp2::ReplicaSlotModel<CopyStates>& slot, std::span<const std::int64_t> prompt,
+                              std::size_t count, std::uint64_t stop_after) {
+      slot.set_sampling(params);
+      std::int64_t next = -1;
+      for (std::size_t offset = 0; offset < prompt.size();) {
+        const auto chunk = std::min<std::size_t>(9, prompt.size() - offset);
+        next = slot.run(prompt.subspan(offset, chunk), offset + chunk == prompt.size());
+        offset += chunk;
+      }
+      const auto verifies = leader.verifies();
+      for (std::size_t index = 0; index < count; ++index) {
+        result.tokens.push_back(next);
+        if (stop_after != 0 && leader.verifies() == verifies + stop_after) return true;
+        if (index + 1 == count) break;
+        const std::int64_t feed = next;
+        next = slot.run(std::span<const std::int64_t>(&feed, 1), true);
+      }
+      return false;
+    };
+    check(generate(slot0, sequence(30, 5), 200, 4), "the script reached its 4th verify");
+    switch (op) {
+      case AfterVerify::close: break;
+      case AfterVerify::sampling:
+        params.temperature = 1.0F;
+        params.seed = 3;
+        generate(slot0, sequence(2, 8), 20, 0);
+        break;
+      case AfterVerify::truncate:
+        static_cast<void>(slot0.truncate(25));
+        generate(slot0, sequence(5, 4), 20, 0);
+        break;
+      case AfterVerify::switch_carry:
+      case AfterVerify::switch_drop:
+        generate(slot1, sequence(12, 6), 15, 0);
+        generate(slot0, sequence(3, 2), 20, 0);
+        break;
+      case AfterVerify::reset:
+        slot0.reset();
+        generate(slot0, sequence(20, 9), 20, 0);
+        break;
+      case AfterVerify::fork:
+        static_cast<void>(slot1.fork_from(slot0, 26));
+        generate(slot1, sequence(6, 3), 20, 0);
+        break;
+    }
+    result.redrafts_at_op = leader.redrafts();
+    leader.close();
+  } catch (const std::exception& error) {
+    result.error = std::string("leader: ") + error.what();
+    link.abort();
+  }
+  for (auto& thread : threads) thread.join();
+  for (const auto& rank : ranks)
+    if (!rank->error.empty()) result.error += (result.error.empty() ? "" : "; ") + rank->error;
+  result.redrafts = leader.redrafts();
+  result.steps = leader.steps();
+  for (std::size_t slot = 0; slot < 2; ++slot) result.history[slot] = ranks[0]->states.history(slot);
+  for (const auto& rank : ranks) {
+    result.rings.push_back(rank->drafter.rings);
+    if (result.error.empty() && rank.get() != ranks[0].get() &&
+        (rank->model.tokens != ranks[0]->model.tokens || rank->states.parked != ranks[0]->states.parked ||
+         rank->steps != result.steps || rank->replica->redrafts() != result.redrafts))
+      result.error = "the ranks' histories, step counts or redrafts differ";
+  }
+  return result;
+}
+
+// Every unpredictable operation right after a verify: the early step is undone
+// (restore + redraft over the kept rows) and every rank's state equals the
+// flag-off run's; a switch that carries every accepted row needs no undo.
+void dspark_ahead_undo() {
+  const std::array<std::pair<AfterVerify, const char*>, 7> ops{{{AfterVerify::close, "close"},
+                                                                 {AfterVerify::sampling, "sampling change"},
+                                                                 {AfterVerify::truncate, "truncate"},
+                                                                 {AfterVerify::switch_carry, "switch (carry)"},
+                                                                 {AfterVerify::switch_drop, "switch (no carry)"},
+                                                                 {AfterVerify::reset, "reset"},
+                                                                 {AfterVerify::fork, "fork"}}};
+  for (const auto& [op, name] : ops) {
+    const auto off = ahead_script(false, op);
+    const auto on = ahead_script(true, op);
+    const std::string what = std::string("dspark ahead undo after ") + name + ": ";
+    check(off.error.empty() && on.error.empty(), what + off.error + " | " + on.error);
+    check(on.tokens == off.tokens && on.history == off.history && on.steps == off.steps,
+          what + "streams, histories and step counts equal the flag-off run");
+    check(on.rings == off.rings, what + "every rank's drafter windows equal the flag-off run's");
+    check(off.redrafts == 0 && (op == AfterVerify::switch_carry || on.redrafts > 0), what + "redrafts only with the flag");
+    // The op itself resolves the verify with one served row (a redraft),
+    // except a carrying switch, which commits every accepted row.
+    check(op == AfterVerify::switch_carry || op == AfterVerify::close || on.redrafts_at_op > 0,
+          what + "the op undid the early step");
+  }
+  std::cout << "dspark ahead undo\n";
+}
+
+// The early steps under the real engine with interleaved requests, the
+// cursor service's run-ahead, carries, cancel + continuation and sampling.
+void dspark_ahead_interleaved() {
+  std::vector<std::pair<std::string, InterleavedMode>> modes;
+  InterleavedMode base;
+  modes.emplace_back("interleaved", base);
+  auto run_ahead = base;
+  run_ahead.run_ahead = true;
+  modes.emplace_back("run-ahead", run_ahead);
+  auto sampled = run_ahead;
+  sampled.sampled = true;
+  modes.emplace_back("sampled run-ahead", sampled);
+  auto drop = base;
+  drop.carry = false;
+  modes.emplace_back("no carry", drop);
+  auto cancel = base;
+  cancel.cancel_continue = true;
+  modes.emplace_back("cancel-continue", cancel);
+  auto cancel_ahead = cancel;
+  cancel_ahead.run_ahead = true;
+  modes.emplace_back("run-ahead cancel-continue", cancel_ahead);
+  for (const auto& [name, mode] : modes) {
+    auto on_mode = mode;
+    on_mode.ahead = true;
+    const auto off = interleaved_session(mode);
+    const auto on = interleaved_session(on_mode);
+    const std::string what = "dspark ahead " + name + ": ";
+    check(off.error.empty() && on.error.empty(), what + off.error + " | " + on.error);
+    check(on.tokens == off.tokens && on.history == off.history && on.model_history == on.history && on.windows,
+          what + "streams, histories and the drafter window equal the flag-off run");
+    check(on.rings == off.rings, what + "the drafter windows equal the flag-off run's");
+    check(on.dspark_verifies == off.dspark_verifies && on.dspark_kept == off.dspark_kept && on.k_hist == off.k_hist &&
+              on.forwards == off.forwards && on.carries == off.carries && on.settles == off.settles,
+          what + "the same verifies, kept rows, k choices, carries and settles");
+    check(on.early_drafts == on.dspark_verifies && on.redrafts > 0 && off.early_drafts == 0,
+          what + "every DSpark verify drafted early; request ends redrafted");
+    std::printf("dspark ahead %s: verifies %llu redrafts %llu carries %llu settles %llu\n", name.c_str(),
+                static_cast<unsigned long long>(on.dspark_verifies), static_cast<unsigned long long>(on.redrafts),
+                static_cast<unsigned long long>(on.carries), static_cast<unsigned long long>(on.settles));
+  }
+}
+
+// Fail closed: a follower whose drafts differ (VERIFY check), a follower whose
+// acceptance bound differs from rank 0's (its early step covered other rows:
+// the COMMIT's session_redraft disagrees; the contract is a rank-identical
+// bound, the span head's all-gathered usable rows), and a flag set on some
+// ranks only (the hello).
+void dspark_ahead_fail_closed() {
+  CopyMode corrupt{true, true, true};
+  corrupt.ahead = true;
+  corrupt.followers = 3;
+  const auto drafts = copy_session(true, false, false, corrupt);
+  check(drafts.error.find("DSpark drafts differ") != std::string::npos,
+        "dspark ahead: a follower's differing drafts fail closed: " + drafts.error);
+  CopyMode diverge{true, true, false};
+  diverge.followers = 3;
+  diverge.diverge_follower = true;
+  const auto tolerated = copy_session(true, false, true, diverge);
+  check(tolerated.error.empty(), "without the flag a larger follower bound is not visible: " + tolerated.error);
+  diverge.ahead = true;
+  const auto bound = copy_session(true, false, true, diverge);
+  check(bound.error.find("session_redraft") != std::string::npos,
+        "dspark ahead: a follower's differing acceptance bound fails closed at the COMMIT: " + bound.error);
+  std::cout << "dspark ahead bound divergence: " << bound.error << '\n';
+  for (const bool leader_ahead : {true, false}) {
+    tp2::LoopbackLink link;
+    CopyModel lm, fm;
+    CopyStates ls{lm}, fs{fm};
+    MockDrafter ld{lm}, fd{fm};
+    tp2::SessionReplica<CopyStates> leader(ls, &link.end(0), copy_hooks(lm, true, &ls, &ld, leader_ahead));
+    tp2::SessionReplica<CopyStates> follower(fs, nullptr, copy_hooks(fm, true, &fs, &fd, !leader_ahead));
+    std::string follower_error, leader_error;
+    std::thread thread([&] {
+      try { follower.follow(link.end(1)); }
+      catch (const std::exception& error) { follower_error = error.what(); link.abort(); }
+    });
+    try {
+      leader.negotiate();
+      leader.close();
+    } catch (const std::exception& error) {
+      leader_error = error.what();
+      link.abort();
+    }
+    thread.join();
+    check(!leader_error.empty() && !follower_error.empty(),
+          "dspark ahead on one rank only fails the hello on both sides");
+  }
+  // draft_ahead without save/restore is refused at construction.
+  {
+    CopyModel m; CopyStates st{m}; MockDrafter d{m};
+    bool rejected = false;
+    try {
+      auto hooks = copy_hooks(m, true, &st, &d, true);
+      hooks.draft_restore = {};
+      tp2::SessionReplica<CopyStates> r(st, nullptr, std::move(hooks));
+    } catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "draft_ahead without draft_restore is refused");
+  }
+  std::cout << "dspark ahead fail closed\n";
+}
+
+// session_redraft and the draft_ahead bit on the resident wire.
+void dspark_ahead_protocol() {
+  ToyModel model;
+  ToyStates states{model};
+  bank_size(states, 2);
+  auto dspark = bank_context(states);
+  dspark.features |= rp::speculate | rp::dspark;
+  auto ahead = dspark;
+  ahead.features |= rp::draft_ahead;
+  const auto accepted = [](const rp::Bank& bank, const tp2::Command& command) {
+    try { static_cast<void>(rp::encode(bank, command)); return true; }
+    catch (const std::runtime_error&) { return false; }
+  };
+  const tp2::Command verify{tp2::session_verify, tp2::session_draft, 0, {3, 10, 11, 12}};
+  const tp2::Command redraft{tp2::session_commit, tp2::session_draft | tp2::session_redraft, 3, {2, 20, 21}};
+  check(accepted(rp::transition(ahead, verify).post, redraft), "session_redraft admitted on a drafting COMMIT");
+  check(!accepted(rp::transition(dspark, verify).post, redraft), "session_redraft refused without draft_ahead");
+  check(!accepted(rp::transition(ahead, verify).post, {tp2::session_commit, tp2::session_redraft, 3, {2, 20, 21}}),
+        "session_redraft refused without session_draft");
+  check(!accepted(ahead, {tp2::session_run, tp2::session_want_greedy | tp2::session_draft | tp2::session_redraft, 0, {7}}),
+        "session_redraft refused on RUN");
+  check(!accepted(ahead, {tp2::session_verify, tp2::session_draft | tp2::session_redraft, 0, {3, 10, 11, 12}}),
+        "session_redraft refused on VERIFY");
+  check(rp::bits(rp::hello(ahead)[3]) == ahead.features, "the hello carries the draft_ahead bit");
+  auto no_dspark = ahead;
+  no_dspark.features &= ~rp::dspark;
+  bool rejected = false;
+  try { static_cast<void>(rp::hello(no_dspark)); } catch (const std::runtime_error&) { rejected = true; }
+  check(rejected, "draft_ahead requires dspark");
+  std::cout << "dspark ahead protocol\n";
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "checkpoint-budget") { checkpoint_budget_prefill(); return failures ? 1 : 0; }
   if (argc > 1 && std::string(argv[1]) == "resident-gate") { resident_gate_all_supported_counts(); return 0; }
@@ -2578,6 +2977,11 @@ int main(int argc, char** argv) {
   dspark_scenarios();
   dspark_schedule_unobserved_k();
   dspark_interleaved();
+  dspark_ahead_protocol();
+  dspark_ahead_fail_closed();
+  dspark_follower_ahead();
+  dspark_ahead_undo();
+  dspark_ahead_interleaved();
   if (failures != 0) return 1;
   std::printf("tp2 session replica test passed\n");
   return 0;

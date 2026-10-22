@@ -2,6 +2,7 @@
 
 #include "dspark_window.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -288,6 +289,51 @@ void DsparkDrafter::restore(const std::size_t slot, const std::span<const std::b
   }
 }
 
+std::size_t DsparkDrafter::saved_row_bytes(const std::size_t rows) const {
+  require(rows >= 1 && rows <= geometry_.window, "saved rows must be in [1, window]");
+  std::size_t bytes = 0;
+  for (std::size_t ordinal = 0; ordinal < session_.state_count(); ++ordinal) {
+    const auto view = session_.state(ordinal);
+    bytes += ordinal == slot_position_ordinal_ ? view.bytes : view.bytes / geometry_.window * rows;
+  }
+  return bytes;
+}
+void DsparkDrafter::copy_rows(const std::size_t slot, const std::uint64_t first, const std::size_t rows,
+                              std::byte* host, const bool save) {
+  require(rows >= 1 && rows <= geometry_.window, "saved rows must be in [1, window]");
+  bind(slot);
+  const auto window = geometry_.window;
+  const auto begin = ring_slot(first, window);
+  const auto head = std::min(rows, window - begin);  // ring slots begin .. begin + head - 1, then 0 ..
+  for (std::size_t ordinal = 0; ordinal < session_.state_count(); ++ordinal) {
+    const auto view = session_.state(ordinal);
+    auto* device = static_cast<std::byte*>(view.device);
+    const auto move = [&](std::byte* at, std::size_t bytes) {
+      if (save) copy_to_host(host, at, bytes);
+      else copy_to_device(at, host, bytes);
+      host += bytes;
+    };
+    if (ordinal == slot_position_ordinal_) {
+      move(device, view.bytes);
+      continue;
+    }
+    require(view.bytes % window == 0, "ring state bytes are not whole rows");
+    const auto row_bytes = view.bytes / window;
+    move(device + begin * row_bytes, head * row_bytes);
+    if (head < rows) move(device, (rows - head) * row_bytes);
+  }
+}
+std::vector<std::byte> DsparkDrafter::save_rows(const std::size_t slot, const std::uint64_t first,
+                                                const std::size_t rows) {
+  std::vector<std::byte> bytes(saved_row_bytes(rows));
+  copy_rows(slot, first, rows, bytes.data(), true);
+  return bytes;
+}
+void DsparkDrafter::restore_rows(const std::size_t slot, const std::uint64_t first, const std::size_t rows,
+                                 const std::span<const std::byte> bytes) {
+  require(bytes.size() == saved_row_bytes(rows), "saved drafter rows differ in size");
+  copy_rows(slot, first, rows, const_cast<std::byte*>(bytes.data()), false);
+}
 std::vector<std::int64_t> DsparkDrafter::slot_map(const std::size_t slot) {
   bind(slot);
   const auto view = state_view(slot_position_state);

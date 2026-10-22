@@ -10,7 +10,11 @@
 // cap) caps it while requests interleave (0: plain steps then). SPEC_CARRY
 // (0/1, default 1): a switch to another request keeps the verify rows the
 // interrupted request will consume (SessionReplica::set_carry; rank 0 only,
-// the wire is unchanged). Malformed values fail closed.
+// the wire is unchanged). FOLLOWER_AHEAD (0/1, default 0; M14): every rank
+// runs a DSpark verify's draft step right after the verify instead of after
+// rank 0's COMMIT (ReplicaHooks::draft_ahead, bank feature draft_ahead: every
+// rank must set it alike or the hello fails closed); needs the DSpark drafter
+// when speculation is on. Malformed values fail closed.
 #pragma once
 
 #include "../../../modules/tp2_serving/session_replica.hpp"
@@ -58,6 +62,9 @@ inline tp2_serving::SpeculationConfig speculation_from_environment() {
   config.dspark.temperature = static_cast<double>(speculation_number("MIRAGE_V41_DSPARK_TEMP_PCT", 100, 10, 1000)) / 100.0;
   config.dspark.min_survival = static_cast<double>(speculation_number("MIRAGE_V41_DSPARK_MIN_SURV_PCT", 10, 0, 100)) / 100.0;
   config.carry = speculation_number("MIRAGE_V41_SPEC_CARRY", 1, 0, 1) == 1;
+  config.follower_ahead = speculation_number("MIRAGE_V41_FOLLOWER_AHEAD", 0, 0, 1) == 1;
+  if (config.enabled && config.follower_ahead && !dspark_loaded)
+    throw std::runtime_error("MIRAGE_V41_FOLLOWER_AHEAD=1 needs the DSpark drafter (MIRAGE_V41_DSPARK=1)");
   const bool adapt = speculation_number("MIRAGE_V41_SPEC_ADAPT", 0, 0, 1) == 1;
   config.adapt.enabled = config.enabled && adapt;
   if (config.adapt.enabled) {
@@ -107,8 +114,15 @@ void configure_speculation(tp2_serving::ReplicaHooks& hooks,
     hooks.draft_truncate = {};
     hooks.draft_fork = {};
     hooks.draft_clear = {};
+    hooks.draft_save = {};
+    hooks.draft_restore = {};
+    hooks.draft_ahead = false;
     return;
   }
+  // M14: early draft steps need the drafter's hooks (DrafterBridge::install).
+  hooks.draft_ahead = config.follower_ahead;
+  if (hooks.draft_ahead && !(hooks.draft && hooks.draft_save && hooks.draft_restore))
+    throw std::runtime_error("MIRAGE_V41_FOLLOWER_AHEAD=1 needs the DSpark drafter's hooks on this rank");
   if (!config.controller || !config.adapt.enabled || !hooks.verify || !hooks.commit || hooks.max_verify_rows < 2)
     return;
   const auto adapt = config.controller;

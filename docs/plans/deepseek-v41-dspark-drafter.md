@@ -235,6 +235,33 @@ free; **verify rows must stay row-identical to one-row decode** (spec doc §1).
   four ranks; otherwise DSpark is off for the session (fail closed, no mixed sessions).
 - VERIFY values: `[w, d_0 .. d_{w−1}, (last drawn), (sampling)]` as today; COMMIT `[e, t_0 .. t_{e−1}]`.
 
+### 5.6 Early draft steps (M14, `MIRAGE_V41_FOLLOWER_AHEAD=1`, default 0)
+
+Without it, followers start the draft step only when rank 0's COMMIT arrives (0.3–1 ms command hop on
+the ring), and rank 0 waits for them in the drafter's first collective (6.4 ms in service vs 5.2 ms in
+replay). With it, **every rank** (rank 0 included) runs the draft step right after a DSpark VERIFY over
+the verify's `bound` accepted rows (anchor `p0 + bound − 1`, token `t_{bound−1}`, main_hidden rows
+0 .. bound−1 of the verify's export); all ranks leave the verify's last collective together, so the
+drafter's collectives start in step. The target's state is untouched (its COMMIT stays rank 0's):
+`bound` is rank-identical (same drawn tokens, span head's all-gathered usable rows, shared rule), so
+the collectives pair on every rank.
+
+- Wait cases: everything rank 0 does that a follower cannot predict (frontend cancel, EOS / budget stop,
+  session switch with or without carry, truncate / fork / reset, sampling change, close) resolves the
+  pending verify first, so the next non-HEALTH frame after a VERIFY is always its COMMIT; the
+  unpredictable part is `e ≤ bound` only. VERIFY (k is rank 0's), RUN (followers already draft
+  immediately after the step) and joint banks are unchanged.
+- Undo: before the early step each rank saves what it overwrites (drafter slot map + the ring rows at
+  slots `(p0 .. p0 + bound − 1) mod W`; `DsparkDrafter::save_rows`). COMMIT with `e = bound`: the early
+  drafts are the slot's. `e < bound`: COMMIT carries **`session_redraft` (16)**; every rank restores the
+  saved rows (exactly the pre-step state) and runs the draft step over the `e` kept rows, as without the
+  flag. Followers check the flag against their own decision before any collective.
+- Bank feature **`draft_ahead` (64)** (requires `dspark`); the hello must match on all ranks (a mixed
+  session would unbalance the drafter's collectives), else negotiate fails closed.
+- Nothing protocol-visible changes: positions, steps (close proof), digests, emitted tokens; T(k)
+  keeps its parts (verify + commit; the draft step is timed on its own). Counters: `early_drafts`,
+  `redrafts` in the `[v41-speculation]` line.
+
 ## 6. Gates
 
 1. **Drafter agreement (this module's gate):** the native TP4 drafter against

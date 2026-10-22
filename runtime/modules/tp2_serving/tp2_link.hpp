@@ -140,6 +140,13 @@ inline constexpr std::uint32_t session_want_greedy = 1, session_check_greedy = 2
 // are the drafter's tokens and every follower checks them against its own
 // (docs/plans/deepseek-v41-dspark-drafter.md §5.1, §5.5).
 inline constexpr std::uint32_t session_draft = 8;
+// session_redraft (COMMIT with session_draft, banks with the draft_ahead
+// feature only; resident_protocol.hpp): every rank ran the draft step of the
+// preceding DSpark VERIFY early over its `bound` accepted rows (M14); this
+// COMMIT keeps fewer rows, so every rank restores the drafter rows that step
+// overwrote and drafts again over the e kept rows. Rank 0 sets it, every
+// follower checks it against its own early step before any collective.
+inline constexpr std::uint32_t session_redraft = 16;
 // A frame holds up to 16384 values (128 KiB): a whole prefill chunk. Longer
 // commands (send_long) span frames; every frame but the last carries
 // session_continued in its flags.

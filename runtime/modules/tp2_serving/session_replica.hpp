@@ -165,6 +165,20 @@ struct ReplicaHooks final {
   std::function<void(std::size_t from, std::size_t to, std::uint64_t position)> draft_fork;
   // `slot`'s window empties (reset).
   std::function<void(std::size_t slot)> draft_clear;
+  // M14 (MIRAGE_V41_FOLLOWER_AHEAD=1; optional, needs the four draft hooks):
+  // the draft step of a DSpark verify runs on every rank right after the
+  // verify, over its `bound` accepted rows, instead of after rank 0's COMMIT
+  // (followers then never wait for that frame before the drafter's
+  // collectives). Advertised as the bank feature draft_ahead; every rank must
+  // agree (the hello). A COMMIT keeping fewer rows (a stop, cancel, switch,
+  // truncate, sampling change, close) undoes it: draft_save(slot, first, rows)
+  // runs before the early step and keeps what a draft step over positions
+  // [first, first + rows) of `slot` overwrites in the drafter state (ring rows
+  // and slot map entries); draft_restore(slot) puts it back exactly (then the
+  // draft step over the kept rows runs as without the flag).
+  bool draft_ahead{false};
+  std::function<void(std::size_t slot, std::uint64_t first, std::size_t rows)> draft_save;
+  std::function<void(std::size_t slot)> draft_restore;
   // Model-defined commands (session_model): rank 0 calls
   // SessionReplica::send_model and acts locally; rank 1 runs `extension` with
   // the assembled command.
@@ -193,6 +207,10 @@ class SessionReplica final {
                              static_cast<int>(static_cast<bool>(hooks_.draft_clear));
     require(draft_hooks == 0 || (draft_hooks == 4 && can_speculate() && hooks_.state_snapshot),
             "DSpark drafter hooks require all four, the verify path and a resident bank");
+    require(static_cast<bool>(hooks_.draft_save) == static_cast<bool>(hooks_.draft_restore) &&
+                (!hooks_.draft_save || draft_hooks == 4) &&
+                (!hooks_.draft_ahead || static_cast<bool>(hooks_.draft_save)),
+            "DSpark early draft steps need the draft hooks and draft_save/draft_restore");
     if (hooks_.require_command_completion)
       require(hooks_.state_snapshot && hooks_.command_abort && states_.slot_count() == 4 &&
                   !hooks_.max_joint_rows && !hooks_.verify && !hooks_.commit && !hooks_.draft,
@@ -234,6 +252,15 @@ class SessionReplica final {
     return bank_ && (bank_->features & resident_protocol::dspark) != 0 && can_draft();
   }
   [[nodiscard]] bool dspark_enabled() const noexcept { return dspark_on_; }
+  // M14: every rank runs a DSpark verify's draft step right after the verify
+  // (the negotiated bank's feature draft_ahead; ReplicaHooks::draft_ahead).
+  [[nodiscard]] bool draft_ahead() const noexcept {
+    return dspark_available() && (bank_->features & resident_protocol::draft_ahead) != 0 &&
+           static_cast<bool>(hooks_.draft_save);
+  }
+  // Early draft steps run, and those a shorter COMMIT undid (restore + redraft).
+  [[nodiscard]] std::uint64_t early_drafts() const noexcept { return early_drafts_; }
+  [[nodiscard]] std::uint64_t redrafts() const noexcept { return redrafts_; }
   // Rank 0, after negotiate(): from now on every RUN / PREFILL / COMMIT carries
   // session_draft (every rank runs the draft step over the committed rows) and
   // dspark_inputs() offers the drafts; fails closed unless every rank
@@ -267,6 +294,7 @@ class SessionReplica final {
     for (std::size_t j = 1; j <= DsparkSchedule::max_k; ++j)
       out << (j > 1 ? "," : "") << dspark_agree_[j] << '/' << dspark_tested_[j];
     out << "] carries=" << carries_ << " carried_rows=" << carried_rows_ << " settles=" << settles_
+        << " early_drafts=" << early_drafts_ << " redrafts=" << redrafts_
         << " concurrent_caps=" << concurrent_caps_;
     if (schedule_) { out << ' '; schedule_->describe(out); }
   }
@@ -594,7 +622,8 @@ class SessionReplica final {
     note_activity(slot);
     ++steps_;
     complete_bank();
-    pending_->ms = ms_since(begin);
+    pending_->ms = ms_since(begin);  // T(k)'s step part: the draft step is timed on its own
+    if (dspark && draft_ahead()) draft_early();
     if (on_token_step) on_token_step();
     return pending_->drawn[0];
   }
@@ -719,7 +748,11 @@ class SessionReplica final {
     payload_.insert(payload_.end(), pending_->drawn.begin(),
                     pending_->drawn.begin() + static_cast<std::ptrdiff_t>(kept));
     const bool draft = dspark_on_;
-    transmit(session_commit, draft ? session_draft : 0U, position(), payload_);
+    const auto early = std::move(pending_->early);
+    require(!early || (draft && states_.active() == pending_->slot), "DSpark early draft step without DSpark");
+    const bool redraft = early && kept != early->rows;
+    transmit(session_commit, (draft ? session_draft : 0U) | (redraft ? session_redraft : 0U), position(),
+             payload_);
     const auto last = pending_->drawn[kept - 1];
     const bool dspark = pending_->dspark;
     const auto k = pending_->inputs.size() - 1;
@@ -732,7 +765,8 @@ class SessionReplica final {
       dspark_kept_ += kept;
       if (schedule_) schedule_->observe_step(k, verify_ms + ms_since(begin));
     }
-    if (draft) run_draft(last, kept, true);
+    if (early) finish_early(*early, last, kept);
+    else if (draft) run_draft(last, kept, true);
     complete_bank();
   }
 
@@ -946,6 +980,9 @@ class SessionReplica final {
         pending_.emplace(Pending{states_.active(), std::vector<std::int64_t>(inputs.begin(), inputs.end()),
                                  std::move(drawn), 0, 0, vdraft, ms_since(verify_begin)});
         observe_verify();
+        // M14: the draft step now, over the bound this rank computed (rank 0
+        // does the same in verify()); the COMMIT is checked against it.
+        if (vdraft && draft_ahead()) draft_early();
         ++steps_;
         complete_bank();
         continue;
@@ -954,11 +991,19 @@ class SessionReplica final {
         require(pending_.has_value() && !values.empty() && values[0] >= 1 &&
                     static_cast<std::size_t>(values[0]) <= pending_->bound &&
                     values.size() == 1U + static_cast<std::size_t>(values[0]) &&
-                    (command.flags & ~session_draft) == 0,
+                    (command.flags & ~(session_draft | session_redraft)) == 0,
                 "session commit differs");
         const auto kept = static_cast<std::size_t>(values[0]);
         require(std::equal(values.begin() + 1, values.end(), pending_->drawn.begin()),
                 "TP2 ranks drew different tokens");
+        // M14: rank 0 ran the same early draft step (its bound is this rank's:
+        // same drawn tokens, same rule) and undoes it exactly when this rank
+        // does; checked before the commit and any drafter collective.
+        const auto early = std::move(pending_->early);
+        require(!early || (command.flags & session_draft) != 0,
+                "DSpark early draft step without a drafting COMMIT");
+        require(((command.flags & session_redraft) != 0) == (early && kept != early->rows),
+                "DSpark early draft step differs between ranks (session_redraft)");
         const auto last = pending_->drawn[kept - 1];
         const bool dspark = pending_->dspark;
         const auto k = pending_->inputs.size() - 1;
@@ -972,7 +1017,8 @@ class SessionReplica final {
           if (schedule_) schedule_->observe_step(k, verify_ms + ms_since(commit_begin));
         }
         last_token_ = last;
-        if (command.flags & session_draft) run_draft(last, kept, true);
+        if (early) finish_early(*early, last, kept);
+        else if (command.flags & session_draft) run_draft(last, kept, true);
         complete_bank();
         continue;
       }
@@ -1014,6 +1060,21 @@ class SessionReplica final {
   }
 
  private:
+  // DSpark: the last draft step's output per slot, valid while the slot's
+  // position is anchor + 1 (any state change of the slot resets it).
+  struct Drafts final {
+    std::uint64_t anchor{};
+    std::int64_t token{};
+    std::size_t count{};
+    std::array<std::int64_t, max_draft_rows> drafts{};
+    std::array<float, max_draft_rows> confidence{};
+  };
+  // M14: a verify's early draft step (draft_early) over its first `rows`
+  // (= bound) rows and the drafts it produced, until the COMMIT.
+  struct Early final {
+    std::size_t rows{};
+    std::optional<Drafts> drafts{};
+  };
   void fail_command() noexcept {
     if (!hooks_.require_command_completion || command_failed_) return;
     command_failed_ = true;
@@ -1110,12 +1171,52 @@ class SessionReplica final {
     const auto at = position();
     require(rows >= 1 && at >= rows, "session draft rows differ");
     const auto begin = Clock::now();
-    const auto result = hooks_.draft({slot, at - 1, token, rows, want});
+    drafts_.at(slot) = draft_rows(slot, at - 1, token, rows, want, begin);
+  }
+  // The draft step over rows [anchor - rows + 1, anchor] of `slot`, timed from
+  // `begin`; the drafts when a token was drawn.
+  std::optional<Drafts> draft_rows(std::size_t slot, std::uint64_t anchor, std::int64_t token, std::size_t rows,
+                                   bool want, Clock::time_point begin) {
+    const auto result = hooks_.draft({slot, anchor, token, rows, want});
     if (schedule_) schedule_->observe_draft(ms_since(begin));
     require(result.count <= max_draft_rows, "draft step returned too many rows");
-    auto& drafts = drafts_.at(slot);
-    drafts.reset();
-    if (want && result.count != 0) drafts = Drafts{at - 1, token, result.count, result.drafts, result.confidence};
+    if (!want || result.count == 0) return std::nullopt;
+    return Drafts{anchor, token, result.count, result.drafts, result.confidence};
+  }
+  // M14, every rank right after a DSpark verify on a draft_ahead bank: the
+  // draft step the COMMIT would run if it keeps all `bound` accepted rows
+  // (the verify's provisional rows 0 .. bound-1, whose main_hidden export is
+  // the verify's; the target's state is not touched). Its drafts wait in the
+  // pending verify until the COMMIT (finish_early); the drafter rows it
+  // overwrites are saved first when a shorter COMMIT is possible (bound >= 2).
+  void draft_early() {
+    auto& pending = *pending_;
+    const auto rows = pending.bound;
+    require(dspark_available() && pending.dspark && rows >= 1 && rows <= pending.drawn.size() &&
+                position() >= pending.inputs.size() && states_.active() == pending.slot && !pending.early,
+            "DSpark early draft step differs");
+    const auto start = position() - pending.inputs.size();  // the verify's first row
+    const auto begin = Clock::now();
+    if (rows >= 2) hooks_.draft_save(pending.slot, start, rows);
+    auto drafts = draft_rows(pending.slot, start + rows - 1, pending.drawn[rows - 1], rows, true, begin);
+    pending.early = Early{rows, std::move(drafts)};
+    ++early_drafts_;
+  }
+  // After the COMMIT's hooks_.commit(kept) (every rank, the same frame): the
+  // early step's drafts become the slot's when it kept every accepted row;
+  // else the drafter rows are restored and the draft step runs over the kept
+  // rows, exactly as without the early step.
+  void finish_early(const Early& early, std::int64_t last, std::size_t kept) {
+    const auto slot = states_.active();
+    drafts_.at(slot).reset();
+    if (kept == early.rows) {
+      drafts_.at(slot) = early.drafts;
+      return;
+    }
+    require(kept < early.rows && early.rows >= 2, "DSpark early draft step: the kept rows differ");
+    hooks_.draft_restore(slot);
+    ++redrafts_;
+    run_draft(last, kept, true);
   }
   // The drafts for `slot` at position `at` with inputs [t, d_1 .. d_k]?
   [[nodiscard]] bool drafts_match(std::size_t slot, std::uint64_t at, std::span<const std::int64_t> inputs) const {
@@ -1169,6 +1270,7 @@ class SessionReplica final {
                     (hooks_.draw ? resident_protocol::sampling : 0);
     if (want_spec) bank.features |= resident_protocol::speculate;
     if (can_draft()) bank.features |= resident_protocol::dspark;
+    if (can_draft() && hooks_.draft_ahead) bank.features |= resident_protocol::draft_ahead;
     if (hooks_.max_joint_rows) {
       bank.version = 2;
       bank.max_joint_rows = hooks_.max_joint_rows;
@@ -1459,6 +1561,7 @@ class SessionReplica final {
     bool dspark{};  // the inputs were DSpark drafts (session_draft on the VERIFY)
     double ms{};    // the verify's wall, for T(k) (rank 0: the k rule; followers: the report)
     std::size_t reach{1};  // rank 0: rows its request consumes at most (DecodeReach; >= served)
+    std::optional<Early> early{};  // M14: every rank, a DSpark verify on a draft_ahead bank
     // drawn, padded to the input count (rows >= J are never compared: J bounds the rule).
     [[nodiscard]] std::vector<std::int64_t> drawn_padded() const {
       auto result = drawn;
@@ -1479,15 +1582,7 @@ class SessionReplica final {
   }
 
   std::uint64_t verifies_{}, verify_rows_{}, kept_rows_{}, usable_rows_{}, draft_hits_{};
-  // DSpark: the last draft step's output per slot, valid while the slot's
-  // position is anchor + 1 (any state change of the slot resets it).
-  struct Drafts final {
-    std::uint64_t anchor{};
-    std::int64_t token{};
-    std::size_t count{};
-    std::array<std::int64_t, max_draft_rows> drafts{};
-    std::array<float, max_draft_rows> confidence{};
-  };
+  std::uint64_t early_drafts_{}, redrafts_{};
   std::vector<std::optional<Drafts>> drafts_;
   // Rank 0 (M9c carry): rows of a slot's last verify committed when another
   // slot's work resolved it, not yet consumed by the engine: row j fed
@@ -1529,6 +1624,9 @@ struct SpeculationConfig final {
   // SessionReplica::set_carry (MIRAGE_V41_SPEC_CARRY): an interleaved
   // request's switch keeps the verify rows the other request will consume.
   bool carry{true};
+  // M14 (MIRAGE_V41_FOLLOWER_AHEAD): ReplicaHooks::draft_ahead
+  // (configure_speculation sets it on every rank).
+  bool follower_ahead{false};
 };
 
 // One executor shared by every bank of a replica. Admission precedes all

@@ -100,7 +100,8 @@ struct Environment {
   static constexpr std::array names{"MIRAGE_V41_SPECULATE", "MIRAGE_V41_SPEC_ADAPT", "MIRAGE_V41_SPEC_K",
                                     "MIRAGE_V41_SPEC_NMIN", "MIRAGE_V41_SPEC_FAULT", "MIRAGE_V41_SPEC_FAULT_MAX",
                                     "MIRAGE_V41_DSPARK", "MIRAGE_V41_DRAFTER", "MIRAGE_V41_DSPARK_K",
-                                    "MIRAGE_V41_DSPARK_CONCURRENT_K", "MIRAGE_V41_SPEC_CARRY"};
+                                    "MIRAGE_V41_DSPARK_CONCURRENT_K", "MIRAGE_V41_SPEC_CARRY",
+                                    "MIRAGE_V41_FOLLOWER_AHEAD"};
   std::array<std::optional<std::string>, names.size()> saved;
   Environment() {
     for (std::size_t i = 0; i < names.size(); ++i) {
@@ -488,6 +489,65 @@ void failed_verify_cases() {
   expect(!port.verify && !port.commit && port.max_verify_rows == 0 && trace.setters == 0,
          "disabled speculation removes verify capability without changing fault policy");
 }
+// M14: MIRAGE_V41_FOLLOWER_AHEAD (0/1, default 0) -> ReplicaHooks::draft_ahead
+// through configure_speculation; needs the DSpark drafter (its hooks).
+void follower_ahead_cases() {
+  Environment environment;
+  auto config = serve::speculation_from_environment();
+  expect(!config.follower_ahead, "FOLLOWER_AHEAD defaults off");
+  setenv("MIRAGE_V41_SPECULATE", "1", 1);
+  setenv("MIRAGE_V41_FOLLOWER_AHEAD", "1", 1);
+  bool rejected = false;
+  try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { rejected = true; }
+  expect(rejected, "FOLLOWER_AHEAD=1 with speculation needs the DSpark drafter");
+  setenv("MIRAGE_V41_DSPARK", "1", 1);
+  config = serve::speculation_from_environment();
+  expect(config.enabled && config.follower_ahead, "FOLLOWER_AHEAD=1 with DSpark speculation");
+  for (const char* bad : {"2", "x", "-1"}) {
+    setenv("MIRAGE_V41_FOLLOWER_AHEAD", bad, 1);
+    rejected = false;
+    try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { rejected = true; }
+    expect(rejected, "a malformed FOLLOWER_AHEAD fails closed");
+  }
+  const auto draft_hooks = [](tp2::ReplicaHooks& port) {
+    port.draft = [](const tp2::ReplicaDraftRequest&) { return tp2::ReplicaDraft{}; };
+    port.draft_truncate = [](std::size_t, std::uint64_t) {};
+    port.draft_fork = [](std::size_t, std::size_t, std::uint64_t) {};
+    port.draft_clear = [](std::size_t) {};
+    port.draft_save = [](std::size_t, std::uint64_t, std::size_t) {};
+    port.draft_restore = [](std::size_t) {};
+  };
+  tp2::SpeculationConfig on;
+  on.enabled = true;
+  on.follower_ahead = true;
+  {
+    States states;
+    Trace trace;
+    auto port = hooks(states, trace, on, true);
+    draft_hooks(port);
+    serve::configure_speculation(port, on, {}, [](bool) {});
+    expect(port.draft_ahead && port.draft_save && port.draft_restore, "configure_speculation sets draft_ahead");
+  }
+  {
+    States states;
+    Trace trace;
+    auto port = hooks(states, trace, on, true);
+    rejected = false;
+    try { serve::configure_speculation(port, on, {}, [](bool) {}); } catch (const std::runtime_error&) { rejected = true; }
+    expect(rejected, "draft_ahead without the drafter's hooks fails closed");
+  }
+  {
+    States states;
+    Trace trace;
+    auto off = on;
+    off.enabled = false;
+    auto port = hooks(states, trace, off, true);
+    draft_hooks(port);
+    serve::configure_speculation(port, off, {}, [](bool) {});
+    expect(!port.draft_ahead && !port.draft_save && !port.draft_restore && !port.draft,
+           "speculation off drops the early-draft hooks with the drafter's");
+  }
+}
 }  // namespace
 
 int main() {
@@ -495,6 +555,7 @@ int main() {
     resident_hello_cases();
     environment_cases();
     drafter_environment_cases();
+    follower_ahead_cases();
     failed_verify_cases();
     verify_width_cases();
     for (bool resident : {false, true})

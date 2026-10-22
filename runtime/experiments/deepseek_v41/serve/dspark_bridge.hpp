@@ -37,8 +37,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace mirage::experiments::deepseek_v41::serve::dspark {
 
@@ -172,9 +174,31 @@ class DrafterBridge final {
     static_cast<void>(drafter_.truncate(to, position));
   }
   void clear(std::size_t slot) { drafter_.clear(slot); }
+  // ReplicaHooks::draft_save / draft_restore (M14): one saved row set at a
+  // time; a restore names the saved slot and consumes it (fails closed
+  // otherwise). The rows are clamped to the window as draft() clamps them.
+  void save(std::size_t slot, std::uint64_t first, std::size_t rows) {
+    require(rows >= 1, "saved drafter rows differ");
+    rows = std::min(rows, drafter_.geometry().window);
+    saved_ = Saved{slot, first, rows, drafter_.save_rows(slot, first, rows)};
+  }
+  void restore(std::size_t slot) {
+    require(saved_.has_value() && saved_->slot == slot, "no saved drafter rows for this slot");
+    const auto saved = std::move(*saved_);
+    saved_.reset();
+    drafter_.restore_rows(saved.slot, saved.first, saved.rows, saved.bytes);
+  }
 
-  // The four hooks, each failing fatally (`fail`) before its error propagates.
+  // The hooks, each failing fatally (`fail`) before its error propagates,
+  // including M14's save/restore (used only when configure_speculation sets
+  // ReplicaHooks::draft_ahead: MIRAGE_V41_FOLLOWER_AHEAD=1).
   void install(tp2_serving::ReplicaHooks& hooks) {
+    hooks.draft_save = [this](std::size_t slot, std::uint64_t first, std::size_t rows) {
+      guarded("DSpark drafter save failed: ", [&] { save(slot, first, rows); return 0; });
+    };
+    hooks.draft_restore = [this](std::size_t slot) {
+      guarded("DSpark drafter restore failed: ", [&] { restore(slot); return 0; });
+    };
     hooks.draft = [this](const tp2_serving::ReplicaDraftRequest& request) {
       return guarded("DSpark draft step failed: ", [&] { return draft(request); });
     };
@@ -195,6 +219,13 @@ class DrafterBridge final {
   Fail fail_;
   Export last_;
   Timing timing_;
+  struct Saved final {
+    std::size_t slot{};
+    std::uint64_t first{};
+    std::size_t rows{};
+    std::vector<std::byte> bytes;
+  };
+  std::optional<Saved> saved_;
 };
 
 }  // namespace mirage::experiments::deepseek_v41::serve::dspark

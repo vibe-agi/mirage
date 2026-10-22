@@ -16,13 +16,20 @@ struct ReplicaStateSnapshot final {
 namespace resident_protocol {
 inline constexpr std::int64_t version = 1;
 inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8,
-                               speculate = 16, dspark = 32;
+                               speculate = 16, dspark = 32, draft_ahead = 64;
 // dspark (32): every rank holds the DSpark drafter (docs/plans/deepseek-v41-
 // dspark-drafter.md §5.5) and runs a draft step when a RUN / PREFILL / COMMIT
 // frame carries session_draft; a VERIFY frame with session_draft carries the
 // drafter's tokens, which every follower checks against its own. Requires
 // speculate. Frames with session_draft (tp2_link.hpp) are refused on a bank
 // without the bit.
+// draft_ahead (64, M14, MIRAGE_V41_FOLLOWER_AHEAD=1): after a VERIFY with
+// session_draft every rank runs the draft step at once over the verify's
+// accepted rows (the acceptance bound every rank computes from the same drawn
+// tokens), before rank 0's COMMIT names the kept rows; a COMMIT keeping fewer
+// carries session_redraft (tp2_link.hpp). Requires dspark. The hello must
+// agree on every rank (a mixed session would unbalance the drafter's
+// collectives).
 inline void require(bool ok) {
   if (!ok) throw std::runtime_error("TP2 resident protocol differs");
 }
@@ -56,10 +63,11 @@ inline std::size_t bound(std::size_t max_run_tokens) {
 // speculate (16): wire advertisement + VERIFY/COMMIT transitions (provisional
 // rows). SessionReplica still fail-closes hooks until transmit path lands.
 inline void validate_version(const Bank& bank) {
-  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~55ULL) == 0) ||
-          (bank.version == 2 && (bank.features & joint) && (bank.features & ~63ULL) == 0 &&
+  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~119ULL) == 0) ||
+          (bank.version == 2 && (bank.features & joint) && (bank.features & ~127ULL) == 0 &&
            bank.max_joint_rows >= 2 && bank.max_joint_rows <= 8));
   require(!(bank.features & dspark) || (bank.features & speculate));
+  require(!(bank.features & draft_ahead) || (bank.features & dspark));
 }
 inline std::size_t bound(const Bank& bank) {
   validate_version(bank);
@@ -108,7 +116,10 @@ inline Transition transition(const Bank& before, const Command& command) {
   require(!draft || ((before.features & dspark) &&
                      (command.opcode == session_run || command.opcode == session_prefill ||
                       command.opcode == session_verify || command.opcode == session_commit)));
-  const auto base = flags & ~session_draft;  // the opcode's own flags
+  // session_redraft rides only on a COMMIT with session_draft of a draft_ahead bank.
+  const bool redraft = (flags & session_redraft) != 0;
+  require(!redraft || (draft && command.opcode == session_commit && (before.features & draft_ahead)));
+  const auto base = flags & ~(session_draft | session_redraft);  // the opcode's own flags
   const auto reset = [&] {
     auto& state = bank.states[bank.active].snapshot;
     require(state.generation != std::numeric_limits<std::uint64_t>::max());

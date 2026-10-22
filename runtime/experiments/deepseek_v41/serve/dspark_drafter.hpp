@@ -139,6 +139,14 @@ class DsparkDrafter final {
   void fork(std::size_t from, std::size_t to);  // to := from (rings + slot map)
   [[nodiscard]] std::vector<std::byte> checkpoint(std::size_t slot);  // state_bytes
   void restore(std::size_t slot, std::span<const std::byte> bytes);
+  // M14: what a draft step over positions [first, first + rows) of `slot`
+  // overwrites (the rings' rows at ring slots q mod W and the slot map), and
+  // its exact restore: 1 <= rows <= W. restore_rows needs the bytes of
+  // save_rows with the same slot, first and rows (fails closed otherwise).
+  // Synchronous host copies: the slot map and per ring one or two segments.
+  [[nodiscard]] std::vector<std::byte> save_rows(std::size_t slot, std::uint64_t first, std::size_t rows);
+  void restore_rows(std::size_t slot, std::uint64_t first, std::size_t rows, std::span<const std::byte> bytes);
+  [[nodiscard]] std::size_t saved_row_bytes(std::size_t rows) const;
   [[nodiscard]] std::vector<std::int64_t> slot_map(std::size_t slot);  // host copy
 
   [[nodiscard]] model::ModelRuntime& runtime() noexcept { return *runtime_; }
@@ -152,6 +160,8 @@ class DsparkDrafter final {
   [[nodiscard]] model::BufferView state_view(std::string_view id) const;
   void copy_to_device(void* device, const void* host, std::size_t bytes) const;
   void copy_to_host(void* host, const void* device, std::size_t bytes) const;
+  // save_rows / restore_rows: every state's affected bytes in session order.
+  void copy_rows(std::size_t slot, std::uint64_t first, std::size_t rows, std::byte* host, bool save);
 
   std::unique_ptr<model::ModelRuntime> runtime_;
   model::ModelSession session_;

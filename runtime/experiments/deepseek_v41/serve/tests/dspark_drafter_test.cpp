@@ -527,6 +527,43 @@ void test_state_operations() {
   rejects([&] { static_cast<void>(drafter.checkpoint(3)); }, "checkpoint of a state outside the bank");
 }
 
+// M14: save_rows / restore_rows undo a draft step over [first, first + rows)
+// exactly (rings + slot map), including a ring wrap; the step over fewer rows
+// afterwards leaves the state a run without the early step leaves.
+void test_saved_rows_undo_a_step() {
+  Harness h;
+  auto target = h.target();
+  const auto shared = dspark::shared_operands_from_target(*target, 3);
+  dspark::DsparkDrafter drafter(h.drafter(shared, 3), dspark::host_memcpy_copy());
+  const auto width = drafter.geometry().main_hidden_width;
+  static_cast<void>(drafter.draft_step(request(9, 20, rows_of(8, width, 1), width)));  // positions 2..9
+  for (const auto& [first, rows] : {std::pair<std::uint64_t, std::size_t>{10, 3}, {14, 4}}) {
+    // Reference: state 1 = state 0, then only the one-row step (the kept row).
+    drafter.fork(0, 1);
+    drafter.bind(1);
+    const auto kept = drafter.draft_step(request(first, 7, rows_of(1, width, 40), width));
+    const auto before = drafter.checkpoint(0);
+    const auto saved = drafter.save_rows(0, first, rows);
+    check(saved.size() == drafter.saved_row_bytes(rows) && saved.size() == 8 * 8 + rows * 512 * 2,
+          "saved rows are the slot map and the rows' ring entries");
+    drafter.bind(0);
+    static_cast<void>(drafter.draft_step(request(first + rows - 1, 9, rows_of(rows, width, 40), width)));
+    check(drafter.checkpoint(0) != before, "the early step changed the state");
+    drafter.restore_rows(0, first, rows, saved);
+    check(drafter.checkpoint(0) == before, "restore_rows differs from the state before the step");
+    drafter.bind(0);
+    const auto redraft = drafter.draft_step(request(first, 7, rows_of(1, width, 40), width));
+    check(drafter.checkpoint(0) == drafter.checkpoint(1) && redraft.drafts == kept.drafts &&
+              redraft.confidence == kept.confidence,
+          "the redraft after the restore differs from the run without the early step");
+    rejects([&] { drafter.restore_rows(0, first, rows, std::span<const std::byte>(saved.data(), saved.size() - 2)); },
+            "short saved rows restored");
+  }
+  rejects([&] { static_cast<void>(drafter.save_rows(0, 3, 0)); }, "zero saved rows accepted");
+  rejects([&] { static_cast<void>(drafter.save_rows(0, 3, 9)); }, "saved rows beyond the window accepted");
+  rejects([&] { static_cast<void>(drafter.save_rows(3, 3, 2)); }, "saved rows of a state outside the bank");
+}
+
 void test_failure_poisons_until_recover() {
   Harness h;
   auto target = h.target();
@@ -608,6 +645,7 @@ int main() {
     test_projection_needs_the_shared_bindings();
     test_draft_steps_follow_the_window_contract();
     test_state_operations();
+    test_saved_rows_undo_a_step();
     test_failure_poisons_until_recover();
     test_unbanked_single_state();
     test_environment_switch();
