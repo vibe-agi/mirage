@@ -28,7 +28,10 @@ build() {
       | ssh -o BatchMode=yes $BC "cd $SRC && zcat | git apply --whitespace=nowarn && echo $head > .synced-head && echo synced-to-$head"
   fi
   # CPU test fixtures (tests/ is not part of the diff sync): whole tree, small.
-  git -C "$ROOT" archive "$head" tests/fixtures | gzip -9 | ssh -o BatchMode=yes $BC "cd $SRC && rm -rf tests/fixtures && tar xzf - && echo fixtures-synced"
+  local fix; fix=$(git -C "$ROOT" rev-parse "$head:tests/fixtures")
+  if [ "$(ssh -o BatchMode=yes $BC "cat $SRC/.fixtures-tree 2>/dev/null")" != "$fix" ]; then
+    git -C "$ROOT" archive "$head" tests/fixtures | gzip -9 | ssh -o BatchMode=yes $BC "cd $SRC && rm -rf tests/fixtures && tar xzf - && echo $fix > .fixtures-tree && echo fixtures-synced"
+  fi
   ssh -o BatchMode=yes $BC "/home/null/tp4-agents/main/build.sh mirage_deepseek_v41_serve ${BUILD_TARGETS:-}" | tail -3
 }
 
