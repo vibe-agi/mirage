@@ -1724,11 +1724,13 @@ void cursor_stdio_opt_in() {
                           tp2::SessionStdioMode::cursor_v4);
       } catch (const std::invalid_argument& error) {
         const std::string reason(error.what());
-        joint_refused = reason.find("resident state and speculation off") != std::string::npos ||
-                        (resident && !speculate && reason == "joint hooks unavailable");
+        joint_refused = reason.find("cursor stdio requires resident state") != std::string::npos ||
+                        (resident && reason == "joint hooks unavailable");
       }
-      check(joint_refused && joint_output.str().empty(), "cursor_v4 rejects missing resident/joint hooks or speculation before output");
-      check(refused == (!resident || speculate), "cursor requires resident and speculation off");
+      check(joint_refused && joint_output.str().empty(), "cursor_v4 rejects missing resident/joint hooks before output");
+      // Speculation is transparent to the cursor engine (W0, 2026-10-22): only
+      // resident state is required.
+      check(refused == !resident, "cursor requires resident state");
       if (refused)
         check(output.str().empty(), "invalid cursor mode wrote ready");
       else

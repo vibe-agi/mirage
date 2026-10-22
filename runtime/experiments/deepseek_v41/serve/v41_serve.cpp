@@ -2656,9 +2656,8 @@ Arguments parse(int argc, char** argv) {
       args[1] == "--serve-session" && prefill::resident_state_count() != 0, 0, tp2::kPairTpWorld));
   const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
   if (cursor_env && std::string_view(cursor_env) == "1")
-    require(args[1] == "--serve-session" && prefill::resident_state_count() != 0 &&
-                !prefill::speculation_from_environment().enabled,
-            "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving and speculation off");
+    require(args[1] == "--serve-session" && prefill::resident_state_count() != 0,
+            "MIRAGE_V41_CURSOR_STDIO=1 requires resident serving");
   static_cast<void>(prefill::joint_rows_configuration(prefill::resident_state_count(),
       args[1]=="--serve-session" && cursor_env && std::string_view(cursor_env)=="1",
       prefill::speculation_from_environment().enabled));
