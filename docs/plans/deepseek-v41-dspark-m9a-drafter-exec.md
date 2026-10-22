@@ -101,8 +101,14 @@ ssh null@spark-c4e4 'bash .../m9a_dspark_bind_host.sh 3'
 
 `--ceiling` = `TP4_DSPARK_RESERVE_BYTES` = 2,368,809,576 (the loader's known-allocation bound: device image
 + pool + bank + the 8 MiB store scratch must fit the M5 reserve, else the rank fails at start — the
-intended gate). `MIRAGE_V41_DSPARK_BANK_BYTES` = the Plan's `runtime_state_bank` term (3 states) from
-`m9a-terms.json` (printed by the bind script's last line; fill in §5 after the run).
+intended gate). `MIRAGE_V41_DSPARK_BANK_BYTES` = the Plan's `runtime_state_bank` term at 3 states = **95,222,898 B**
+(`m9a-terms.json`; the script asserts the terms' total equals the M5 pin 2,368,809,576).
+
+*Done 2026-10-22 (bc70):* `m9a_dspark_adopt_bc70.sh 0 1 2 3` adopted all four (26-node Plans, 384 blocks,
+resident pack 260,677,632 B each; plan_sha256 rank 2 `bc3ff6d5…`); `m9a_dspark_bind_host.sh 2` bound rank 2:
+activation.json `286629f5…`, binding.json `194fd09f…`, pool `dspark-routed` 384 slots / demand 15 / prewarm
+384, limits 1 session × 1,048,576 positions, ceiling 2,368,809,576. Ranks 0, 1, 3: bundles + `m9a-src.tgz`
+shipped to their hosts (`/home/null/tp4-dspark/ship`, `/home/null/tp4-agents/m9a`); bind status in §5.
 
 ## 4. The GPU runs (integrator's window)
 
@@ -120,7 +126,9 @@ EXTRA_RANK_MOUNTS=("type=bind,src=/home/null/tp4-dspark,dst=/home/null/tp4-dspar
                    "type=bind,src=/home/null/mirage-tp4/trace,dst=/home/null/mirage-tp4/trace")
 ```
 
-Before the window: `redeploy.sh build` from this branch (new serve = new `target.json`
+The traces are exported (bc70, 2026-10-22): `/home/null/mirage-tp4/trace/code-trace.bin` (N = 333, L = 78,
+256 anchors, sha256 `05507260…`) and `prose-trace.bin` (N = 307, L = 52, 256 anchors, `45602963…`);
+`traces.sha256` beside them. Before the window: `redeploy.sh build` from this branch (new serve = new `target.json`
 `release_build_id`; the stages are untouched); the traces exported on bc70 and copied to the same path on
 every host (10 MB each):
 
@@ -172,7 +180,24 @@ b["drafts"][:, 0]).float().mean()`, `(a["confidence"] - b["confidence"]).abs().m
 
 ## 5. Results
 
-To be filled by the integrator's window: footprint F per rank (vs 2,368,809,576), first-step lazy
+**CPU (2026-10-22, bc70 build of 501b25b+e18d2f5, g++ 13 -Werror):** `mirage_deepseek_v41_serve`,
+`mirage_deepseek_v41_ffn_plugin` built; `mirage_deepseek_v41_dspark_drafter_test` (max_tokens 1 contract),
+`mirage_deepseek_v41_dspark_replay_test`, `mirage_model_package_plan_test`,
+`mirage_model_runtime_candidate_test` PASS; Python: `test_deepseek_v41_dspark_activation.py` +
+`test_deepseek_v41_dspark_plan.py` 27 passed, `test_dspark_replay.py` 3 passed (+ the torch case run by hand
+on bc70's pyenv-cpu: export of the real code trace round-trips bit-exactly, an oracle drafts file imports
+and `dspark_reference.py compare` reads it: agreement 1.0).
+
+**Host adoption (2026-10-22, all four bound; `MIRAGE_V41_DSPARK_BANK_BYTES=95222898`, ceiling
+2,368,809,576):** rank 0 (2a59, `--plan`) activation `2d42e6ab…` binding `eb687aa1…` plan `3c6299af…`;
+rank 1 (33bb, `--plan`) activation `21a5bc0f…` binding `a369f296…` plan `8f42b7dd…`; rank 2 (bc70)
+activation `286629f5…` binding `194fd09f…` plan `bc3ff6d5…`; rank 3 (c4e4, `--plan`) activation
+`998ba8d3…` binding `ee8a4b81…` plan `1dc60186…`. The M9a tree is at `/home/null/tp4-agents/m9a/src` on
+every host (`m9a-src.tgz` sha256 `5184bb49…`). Traces at `/home/null/mirage-tp4/trace/{code,prose}-trace.bin` on all four hosts
+(sha256 `05507260…` / `45602963…`), shipped over the ring (`python3 -m http.server` on the link IPs, as
+`redeploy.sh release` does).
+
+**GPU (the integrator's window), to be filled:** footprint F per rank (vs 2,368,809,576), first-step lazy
 allocation, Rule H after warm-up, step cost (seed / one-row mean / median / split), agreement (code,
 prose), row-0 agreement, confidence max-abs.
 
