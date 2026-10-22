@@ -680,9 +680,12 @@ std::int32_t window_launch(void* opaque, const ResidentRoutedLaunchV1* request) 
   const auto stream = static_cast<cudaStream_t>(launch.stream);
   auto* status = static_cast<unsigned*>(request->device_status);
   if (drafter || rows != 1) {
+    bool quarters = false;  // the launch's node decides the operand kind (validated above), not the create-time node
     if (launch.descriptor->workspace_bytes < kernels::rows_workspace_bytes(static_cast<unsigned>(rows), window->top_k) ||
-        kernels::rows_workspace_bytes(static_cast<unsigned>(rows), window->top_k) == 0)
+        kernels::rows_workspace_bytes(static_cast<unsigned>(rows), window->top_k) == 0 ||
+        !shared_operands(*launch.descriptor, quarters))
       return invalid;
+    window->quarters = quarters;
     return window_enqueue_rows(*window, instance, launch, static_cast<unsigned>(rows), status, stream);
   }
   if (launch.descriptor->workspace_bytes < kTokenWorkspace) return invalid;
