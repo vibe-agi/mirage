@@ -500,11 +500,13 @@ cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int own
     packed += n;
   });
   if (status != cudaSuccess) return status;
+  mark_stage("indexer_q", stream);
   packed = 0;
   for_each_run(a.p0, a.rows, owner, a.world, [&](int b, int e) {
     if (status == cudaSuccess) status = score_run(a, b, e, packed, stream);
     packed += e - b;
   });
+  if (status == cudaSuccess) mark_stage("indexer_scores_topk", stream);
   return status;
 }
 
@@ -581,7 +583,9 @@ cudaError_t indexer(const MirageV41Prefill& k, const IndexerArgs& a, cudaStream_
     return cudaSuccess;
   }
   if (const cudaError_t status = score_owner(k, a, a.rank, stream); status != cudaSuccess) return status;
-  return gather_lists(a, stream);
+  const cudaError_t status = gather_lists(a, stream);
+  if (status == cudaSuccess) mark_stage("indexer_gather", stream);
+  return status;
 }
 
 }  // namespace mirage_v41_prefill

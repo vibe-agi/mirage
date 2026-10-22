@@ -22,12 +22,26 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
 
 namespace mirage_v41_prefill {
 namespace e = mirage::backends::deepseek_v41_ffn::embedded;
+
+namespace {
+std::atomic<StageMarker> stage_marker{nullptr};
+std::atomic<void*> stage_marker_user{nullptr};
+}  // namespace
+void set_stage_marker(StageMarker marker, void* user) noexcept {
+  stage_marker_user.store(user, std::memory_order_relaxed);
+  stage_marker.store(marker, std::memory_order_release);
+}
+void mark_stage(const char* stage, cudaStream_t stream) noexcept {
+  if (const StageMarker marker = stage_marker.load(std::memory_order_acquire))
+    marker(stage_marker_user.load(std::memory_order_relaxed), stage, stream);
+}
 
 // ------------------------------------------------------------ cubin launchers
 cudaError_t act_quant(CUfunction function, const void* input, void* output, void* scale, int groups, int rows,
@@ -556,16 +570,20 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   if (a->journal != nullptr) {
     if (!journal_valid(*a, kind)) return cudaErrorInvalidValue;
     V5_TRY(launch_journal(journal_args(*a, kind), false, stream));
+    mark_stage("journal", stream);
   }
   // (1) Attention mHC of the full rows (launch_mhc: pre -> the FFN hc_pre, post/comb -> hc_post).
   V5_TRY(mhc_mixes(k, hc + static_cast<std::size_t>(W) * 20480, a->hc_attn_fn, a->hc_attn_scale, a->hc_attn_base,
                    mhc, attn_pre, attn_post, attn_comb, F, stream));
+  mark_stage("mhc_attn", stream);
   // (2) x = attn_norm(hc_pre(hc, pre)) for every row (glue hc_pre + rmsnorm).
   V5_TRY(hc_pre(k, hc, a->pre, x, M, stream));
   V5_TRY(rmsnorm(k, x, a->attn_norm, x, 5120, M, stream));
+  mark_stage("hc_pre_norm", stream);
   // (3) act_quant of the rows with window KV or queries (quant_hidden).
   V5_TRY(act_quant(k.act_hidden, x + static_cast<std::size_t>(P) * 5120, x_fp8 + static_cast<std::size_t>(P) * 5120,
                    x_scale + static_cast<std::size_t>(P) * 160, 160, M - P, stream));
+  mark_stage("act_quant_x", stream);
   // (4) Window KV of rows [P, M): kv GEMM (twin of the kv cubin), kv_norm, RoPE, quant_kv_inplace;
   //     the ring's previous rows first (the queries' window reaches back).
   copy_rows<<<static_cast<unsigned>((128 * 64 + 255) / 256), 256, 0, stream>>>(
@@ -577,6 +595,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   V5_TRY(rmsnorm(k, window_rows, a->kv_norm, window_rows, 512, M - P, stream));
   V5_TRY(rope_rows(window_rows, 512, 0, window_rows, 512, 0, 1, rope, p0 + P, 1, M - P, false, stream));
   V5_TRY(act_quant(k.act_kv_inplace, window_rows, window_rows, kv_scale, 16, M - P, stream));
+  mark_stage("window_kv", stream);
   // (5) Compressor + index keys of every span row (KV sources).
   if (kind.kv_source) {
     CompressorArgs c{};
@@ -600,6 +619,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
       c.journal_projections = reinterpret_cast<float*>(static_cast<unsigned char*>(a->journal) +
                                                        journal_layout(2, true, M).projections);
     V5_TRY(compressor(k, c, stream));
+    mark_stage("compressor", stream);
   }
   // (6) Queries of the full rows: q_a, q_norm, quant_q_lora, q_b, RoPE (-> chunk-major).
   if (F > 0) {
@@ -613,6 +633,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
                          heads * 512, 1280, gemm_scratch, stream));
     V5_TRY(rope_rows(qc, 8192, static_cast<long long>(F) * 8192, qc, 8192, static_cast<long long>(F) * 8192, heads,
                      rope, pf, 1, F, false, stream));
+    mark_stage("q", stream);
   }
   // (7) Indexer (index sources): lists of the full rows (+ layer-20 candidates).
   int* lists = a->lists != nullptr ? a->lists + static_cast<std::size_t>(W) * 512 : nullptr;
@@ -669,9 +690,11 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     s.out = o;
     s.indices = reinterpret_cast<int*>(base + l.indices);
     V5_TRY(sparse_attention(k, s, stream));
+    mark_stage("sparse", stream);
     // (9) Inverse RoPE of the output, WO-A, WO-B, FP32 all-reduce, bf16.
     V5_TRY(rope_rows(o, 8192, static_cast<long long>(F) * 8192, o, 8192, static_cast<long long>(F) * 8192, heads,
                      rope, pf, 1, F, true, stream));
+    mark_stage("o_rope", stream);
     WoArgs w{};
     w.rows = F;
     w.groups = groups;
@@ -695,20 +718,24 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     //      next pre / post / comb, ffn_input = ffn_norm(hc_pre(residual, attention pre)).
     __nv_bfloat16* full_hc = hc + static_cast<std::size_t>(W) * 20480;
     V5_TRY(hc_post_inplace(attention_out, full_hc, attn_post, attn_comb, F, stream));
+    mark_stage("hc_post", stream);
     V5_TRY(mhc_mixes(k, full_hc, a->hc_ffn_fn, a->hc_ffn_scale, a->hc_ffn_base, mhc,
                      a->pre + static_cast<std::size_t>(W) * 4, a->ffn_post + static_cast<std::size_t>(W) * 4,
                      a->ffn_comb + static_cast<std::size_t>(W) * 16, F, stream));
+    mark_stage("mhc_ffn", stream);
     auto* ffn_input = static_cast<__nv_bfloat16*>(a->ffn_input) + static_cast<std::size_t>(W) * 5120;
     V5_TRY(hc_pre(k, full_hc, attn_pre, ffn_input, F, stream));
     V5_TRY(rmsnorm(k, ffn_input, a->ffn_norm, ffn_input, 5120, F, stream));
     if (a->ffn_fp8 != nullptr && a->ffn_scale != nullptr)
       V5_TRY(act_quant(k.act_hidden, ffn_input, static_cast<unsigned char*>(a->ffn_fp8) + static_cast<std::size_t>(W) * 5120,
                        static_cast<unsigned char*>(a->ffn_scale) + static_cast<std::size_t>(W) * 160, 160, F, stream));
+    mark_stage("ffn_input", stream);
   }
   // (11) Ring commit: each slot takes the newest span row with window KV.
   commit_ring<<<128, 64, 0, stream>>>(reinterpret_cast<const uint4*>(combined), static_cast<uint4*>(a->window), p0, P,
                                       M);
   V5_TRY(cudaGetLastError());
+  mark_stage("ring_commit", stream);
 #undef V5_TRY
   return cudaSuccess;
 }

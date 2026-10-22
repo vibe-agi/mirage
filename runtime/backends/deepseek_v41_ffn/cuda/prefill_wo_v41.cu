@@ -76,6 +76,7 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
   cudaError_t status = mirage_v41_attention_input_quant_heads(
       a.o, a.o_fp8, a.rows, a.groups * 8, static_cast<std::uint32_t>(a.attention_profile), stream);
   if (status != cudaSuccess) return status;
+  mark_stage("wo_o_quant", stream);
   const auto* o = static_cast<const __nv_bfloat16*>(a.o);
   const auto* wo_a = static_cast<const std::uint8_t*>(a.wo_a);
   const auto* wo_a_scale = static_cast<const std::uint8_t*>(a.wo_a_scale);
@@ -105,13 +106,16 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
       if (status != cudaSuccess) return status;
     }
   }
+  mark_stage("wo_a", stream);
   status = a.groups == 4
                ? act_quant(k.act_o_lora, a.o_lora, a.o_fp8, a.o_scale, 128, a.rows, stream)
                : mirage_v41_act_quant(a.o_lora, a.o_fp8, a.o_scale, a.rows, o_rows, stream);
+  if (status == cudaSuccess) mark_stage("wo_lora_quant", stream);
   if (status != cudaSuccess ||
       (status = fp8_gemm_rows(a.o_fp8, a.o_scale, a.wo_b, a.wo_b_scale, a.partial, 5120, 5120, 0, a.rows, 5120, o_rows,
                               a.gemm_scratch, stream)) != cudaSuccess)
     return status;
+  mark_stage("wo_b", stream);
   const long long count = static_cast<long long>(a.rows) * 5120;
   const char* force_fp32 = std::getenv("MIRAGE_V41_PREFILL_WO_B_FP32");
   const bool use_fp32 =
@@ -129,7 +133,9 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
   if (a.all_reduce != nullptr &&
       !a.all_reduce(a.collective, a.partial32, static_cast<std::size_t>(count), 1, stream))
     return cudaErrorLaunchFailure;
-  return fp32_to_bf16(a.partial32, a.out, count, stream);
+  status = fp32_to_bf16(a.partial32, a.out, count, stream);
+  if (status == cudaSuccess) mark_stage("wo_reduce", stream);
+  return status;
 }
 
 }  // namespace mirage_v41_prefill

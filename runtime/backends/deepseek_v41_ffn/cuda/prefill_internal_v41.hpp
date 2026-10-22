@@ -204,4 +204,12 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
 cudaError_t bf16_to_fp32(const void* in, float* out, long long count, cudaStream_t stream);
 cudaError_t fp32_to_bf16(const float* in, void* out, long long count, cudaStream_t stream);
 
+// ---- microbench stage marks (tests only; prefill_attention_v41.cu) ----------------
+// mirage_v41_prefill_attention and its steps call mark_stage(name, stream)
+// after each step; an installed marker records it (the bench: a CUDA event per
+// mark). No marker (the default, and always in serving): one relaxed load.
+using StageMarker = void (*)(void* user, const char* stage, cudaStream_t stream);
+void set_stage_marker(StageMarker marker, void* user) noexcept;
+void mark_stage(const char* stage, cudaStream_t stream) noexcept;
+
 }  // namespace mirage_v41_prefill

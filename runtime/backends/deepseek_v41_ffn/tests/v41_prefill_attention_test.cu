@@ -37,6 +37,7 @@
 // Usage: v41_prefill_attention_test [--quick] [--components] [--anchor] [--layers]
 //        [--chain=20,21,24] [--p0=0,1000] [--rows=1,17] [--bench]
 //        [--bench-null-scorer] [--workspace]
+//        [--bench-span [--span-rank=0] [--span-p0=300,16384] [--span-w=1,4,6]]  (TP4 verify spans)
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -2710,6 +2711,191 @@ void bench_small(const MirageV41Prefill* k) {
     }
 }
 
+// Verify-span attention at TP world 4 (M10-2): one rank (`rank`), no-op
+// collectives, one span of w full rows per layer at p0, per layer kind. Per
+// (layer, p0, w): the call's stream time as launched (eager, host launch gaps
+// included) and replayed as a CUDA graph (launch overhead removed), median of
+// 20, and the eager time per step (the attention entry's stage marks; median
+// per stage). Timing only: the state is rewritten in place each repetition.
+struct StageEvents {
+  std::vector<std::pair<const char*, cudaEvent_t>> marks;
+  std::vector<cudaEvent_t> pool;
+  std::size_t used = 0;
+  static void mark(void* user, const char* stage, cudaStream_t stream) {
+    auto* self = static_cast<StageEvents*>(user);
+    if (self->used == self->pool.size()) {
+      cudaEvent_t e{};
+      CK(cudaEventCreate(&e));
+      self->pool.push_back(e);
+    }
+    cudaEvent_t e = self->pool[self->used++];
+    CK(cudaEventRecord(e, stream));
+    self->marks.emplace_back(stage, e);
+  }
+  void reset() {
+    marks.clear();
+    used = 0;
+  }
+  ~StageEvents() {
+    for (cudaEvent_t e : pool) cudaEventDestroy(e);
+  }
+};
+
+void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& positions_in,
+                const std::vector<int>& widths_in) {
+  constexpr int world = 4;
+  const std::vector<std::vector<int>> chains = {{0}, {2, 3}, {20, 21, 24}};
+  const std::vector<int> positions = positions_in.empty() ? std::vector<int>{300, 16384, 18432} : positions_in;
+  const std::vector<int> widths = widths_in.empty() ? std::vector<int>{1, 2, 4, 6} : widths_in;
+  const MirageV41IndexerOps& ops = test_ops();
+  static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                  mirage_v41_indexer_scores_candidates_world};
+  std::map<std::tuple<int, int, int>, std::pair<double, double>> result;  // (p0, w, layer) -> (eager, graph) us
+  StageEvents events;
+  for (const auto& chain : chains) {
+    const int ratio = kind_of(chain.front()).ratio;
+    std::vector<LayerWeights> weights;
+    for (int l : chain) weights.push_back(make_weights(l, 99 + l));
+    const int max_position = *std::max_element(positions.begin(), positions.end()) + 16;
+    Buffer rope = make_rope_table(max_position + 2);
+    ChainState st;
+    st.init(chain, ratio == 0 ? 0 : max_position / ratio + 8, 3);
+    std::size_t workspace_bytes = 0;
+    for (int l : chain)
+      workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, 8));
+    RankRows rows;
+    rows.hc = Buffer(8ULL * 40960 * chain.size());
+    rows.pre = Buffer(8ULL * 16 * chain.size());
+    rows.ffn_input = Buffer(8ULL * 10240);
+    rows.ffn_post = Buffer(8ULL * 16);
+    rows.ffn_comb = Buffer(8ULL * 64);
+    rows.lists = Buffer(8ULL * 2048);
+    rows.cand = Buffer(8ULL * 8192);
+    rows.workspace = Buffer(workspace_bytes);
+    // Verify spans journal every layer (step 0 of the call), as in service.
+    std::size_t journal_bytes = 0;
+    for (int l : chain) journal_bytes = std::max<std::size_t>(journal_bytes, mirage_v41_prefill_journal_bytes(l, 8));
+    Buffer journal(journal_bytes);
+    rand_bf16(rows.hc.p, rows.hc.bytes / 2, 5, -1.0F, 1.0F);
+    rand_f32(rows.pre.p, rows.pre.bytes / 4, 6, 0.1F, 0.9F);
+    CK(cudaMemset(rows.cand.p, 0xff, rows.cand.bytes));
+    CK(cudaDeviceSynchronize());
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    auto median = [](std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      return v.empty() ? 0.0 : v[v.size() / 2];
+    };
+    for (int p0 : positions)
+      for (int w : widths)
+        for (std::size_t li = 0; li < chain.size(); ++li) {
+          MirageV41PrefillAttentionV1 args =
+              attention_args(weights[li], 0, st, rope.as<float>(), rows, 0, p0, w, rows.workspace.p, workspace_bytes);
+          // One rank of world 4: 16 heads (the first 8,192 wq_b rows), 2 o-groups
+          // (wo_a rows 0..2,047, wo_b read as [5120][2048]), every index share.
+          args.world = world;
+          args.rank = rank;
+          args.hc = rows.hc.as<unsigned char>() + li * 8ULL * 40960;
+          args.pre = rows.pre.as<float>() + li * 8ULL * 4;
+          args.indexer = &ops;
+          args.indexer_world = &world_ops;
+          args.all_reduce = no_all_reduce;
+          args.all_gather = no_all_gather;
+          args.journal = journal.p;
+          args.journal_bytes = journal_bytes;
+          for (int warm = 0; warm < 2; ++warm) CK(mirage_v41_prefill_attention(k, &args, s));
+          std::vector<double> eager, plain, graphed;
+          for (int rep = 0; rep < 20; ++rep) {  // eager without the stage marks
+            CK(cudaStreamSynchronize(s));
+            CK(cudaEventRecord(a, s));
+            CK(mirage_v41_prefill_attention(k, &args, s));
+            CK(cudaEventRecord(b, s));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            plain.push_back(ms * 1000.0);
+          }
+          std::map<std::string, std::vector<double>> stage_us;
+          std::vector<std::string> stage_order;
+          for (int rep = 0; rep < 20; ++rep) {
+            CK(cudaStreamSynchronize(s));
+            events.reset();
+            pf::set_stage_marker(&StageEvents::mark, &events);
+            CK(cudaEventRecord(a, s));
+            const cudaError_t launched = mirage_v41_prefill_attention(k, &args, s);
+            CK(cudaEventRecord(b, s));
+            pf::set_stage_marker(nullptr, nullptr);
+            CK(launched);
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            eager.push_back(ms * 1000.0);
+            cudaEvent_t previous = a;
+            std::map<std::string, double> this_rep;
+            for (auto& [name, e] : events.marks) {
+              float step = 0;
+              CK(cudaEventElapsedTime(&step, previous, e));
+              if (rep == 0 && this_rep.find(name) == this_rep.end()) stage_order.emplace_back(name);
+              this_rep[name] += step * 1000.0;
+              previous = e;
+            }
+            float tail = 0;
+            CK(cudaEventElapsedTime(&tail, previous, b));
+            if (rep == 0) stage_order.emplace_back("tail");
+            this_rep["tail"] += tail * 1000.0;
+            for (auto& [name, us] : this_rep) stage_us[name].push_back(us);
+          }
+          cudaGraph_t graph{};
+          cudaGraphExec_t exec{};
+          CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+          const cudaError_t captured = mirage_v41_prefill_attention(k, &args, s);
+          CK(cudaStreamEndCapture(s, &graph));
+          CK(captured);
+          std::size_t nodes = 0;
+          CK(cudaGraphGetNodes(graph, nullptr, &nodes));
+          CK(cudaGraphInstantiate(&exec, graph, 0));
+          for (int rep = 0; rep < 22; ++rep) {
+            CK(cudaEventRecord(a, s));
+            CK(cudaGraphLaunch(exec, s));
+            CK(cudaEventRecord(b, s));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            if (rep >= 2) graphed.push_back(ms * 1000.0);
+          }
+          CK(cudaGraphExecDestroy(exec));
+          CK(cudaGraphDestroy(graph));
+          const auto key = std::make_tuple(p0, w, chain[li]);
+          result[key] = {median(plain), median(graphed)};
+          std::printf("bench-span rank %d layer %2d p0=%6d w=%d: eager %7.1f us (marked %7.1f), graph %7.1f us, %zu "
+                      "graph nodes |",
+                      rank, chain[li], p0, w, result[key].first, median(eager), result[key].second, nodes);
+          for (const auto& name : stage_order) std::printf(" %s %.1f", name.c_str(), median(stage_us[name]));
+          std::printf("\n");
+          std::fflush(stdout);
+        }
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    CK(cudaStreamDestroy(s));
+  }
+  // The 40-layer mix: 0 (x2), 2 (x3: 2/8/14), 3 (x15), 20 (x1), 24 (x4), 21 (x15).
+  const std::array<std::pair<int, int>, 6> mix{{{0, 2}, {2, 3}, {3, 15}, {20, 1}, {24, 4}, {21, 15}}};
+  for (int p0 : positions)
+    for (int w : widths) {
+      double eager = 0, graphed = 0;
+      for (auto [layer, count] : mix) {
+        eager += result[std::make_tuple(p0, w, layer)].first * count;
+        graphed += result[std::make_tuple(p0, w, layer)].second * count;
+      }
+      std::printf("bench-span 40 layers (rank %d of TP4, collectives excluded) p0=%6d w=%d: eager %.2f ms, graph "
+                  "%.2f ms\n",
+                  rank, p0, w, eager / 1000.0, graphed / 1000.0);
+    }
+}
+
 std::vector<int> parse_list(const std::string& s) {
   std::vector<int> v;
   std::stringstream in(s);
@@ -2722,7 +2908,9 @@ std::vector<int> parse_list(const std::string& s) {
 
 int main(int argc, char** argv) {
   bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
-       verify = false, small_bench = false;
+       verify = false, small_bench = false, span_bench = false;
+  int span_rank = 0;
+  std::vector<int> span_p0s, span_widths;
   std::vector<std::vector<int>> chains = {{0}, {1}, {2, 3}, {14}, {20, 21, 24}};
   std::vector<int> p0s = {0, 1000, 1001, 20000};
   std::vector<int> rows = {1, 17, 256, 4096};
@@ -2735,6 +2923,10 @@ int main(int argc, char** argv) {
     else if (a == "--anchor") components = layers = false;
     else if (a == "--verify") verify = true, components = layers = anchor = false;
     else if (a == "--bench-small") small_bench = true, components = layers = anchor = false;
+    else if (a == "--bench-span") span_bench = true, components = layers = anchor = false;
+    else if (a.rfind("--span-rank=", 0) == 0) span_rank = std::stoi(a.substr(12));
+    else if (a.rfind("--span-p0=", 0) == 0) span_p0s = parse_list(a.substr(10));
+    else if (a.rfind("--span-w=", 0) == 0) span_widths = parse_list(a.substr(9));
     else if (a == "--bench") run_bench = true, components = layers = anchor = false;
     else if (a == "--bench-null-scorer") run_bench = null_scorer = true, components = layers = anchor = false;
     else if (a.rfind("--chain=", 0) == 0) chains = {parse_list(a.substr(8))};
@@ -2820,6 +3012,7 @@ int main(int argc, char** argv) {
     }
     if (run_bench) bench(k, null_scorer);
     if (small_bench) bench_small(k);
+    if (span_bench) bench_span(k, span_rank, span_p0s, span_widths);
     mirage_v41_prefill_destroy(k);
     std::printf("v41_prefill_attention_test: %d passed, %d failed\n", g.passed, g.failed);
     return g.failed == 0 ? 0 : 1;
