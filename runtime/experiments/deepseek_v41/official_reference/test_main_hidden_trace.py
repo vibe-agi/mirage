@@ -299,23 +299,38 @@ def test_reused_prefix_is_stitched_from_the_preceding_sequence(tmp_path):
     assert [(s.index, s.first_position, s.last_position) for s in sequences] == [(0, 0, 31), (1, 20, 37)]
     with pytest.raises(mt.TraceError, match="reused prefix"):
         mt.convert(trace, sequences[1])
-    converted = mt.convert(trace, sequences[1], previous=sequences[0])
+    converted = mt.convert(trace, sequences[1], earlier=sequences)
     assert converted.prefill == 36 and len(converted.rows) == 38 and converted.first_hidden_row == 0
-    assert converted.meta["stitched_rows"] == [0, 20]
+    assert converted.meta["stitched_rows"] == [0, 20] and converted.meta["stitched_from"] == {"slot": 0, "sequence": 0}
     assert converted.rows[5] == row_bytes(5) and converted.rows[25] == row_bytes(25, 9)
     assert converted.tokens[:36] == [prompt_token(q) for q in range(36)]
     assert converted.tokens[36:] == [generated(0), generated(1), generated(2)]
-    # A long prompt needs nothing from before: the preceding sequence is ignored.
+    # A fork: the replay lands on another slot (2); the most recent earlier sequence holding the
+    # rows is used (slot 0's request, not the warm-up, which stops at 3).
+    forked = (b"".join(record(2, q, prompt_token(q), -1, 20, mt.KIND_PREFILL_TAIL, salt=5) for q in range(20, 35)) +
+              record(2, 35, prompt_token(35), generated(0), 35, mt.KIND_STEP, salt=5),
+              token_records(2, 20, [prompt_token(q) for q in range(20, 35)]))
+    (tmp_path / "fork").mkdir()
+    trace = mt.read_trace(write_trace(tmp_path / "fork", [warm_up(), first, forked]))
+    sequences = mt.split_sequences(trace.records)
+    assert [(s.slot, s.first_position) for s in sequences] == [(0, 0), (0, 0), (2, 20)]
+    converted = mt.convert(trace, sequences[2], earlier=sequences)
+    assert converted.meta["stitched_from"] == {"slot": 0, "sequence": 1} and converted.rows[10] == row_bytes(10)
+    assert converted.tokens[:36] == [prompt_token(q) for q in range(36)]
+    # No earlier sequence holds the rows: an error naming the gap.
+    (tmp_path / "orphan").mkdir()
+    trace = mt.read_trace(write_trace(tmp_path / "orphan", [warm_up(), forked]))
+    sequences = mt.split_sequences(trace.records)
+    with pytest.raises(mt.TraceError, match="no earlier sequence holds rows 0..19"):
+        mt.convert(trace, sequences[1], earlier=sequences)
+    # A long prompt needs nothing from before: earlier sequences are ignored.
     long_first = request(slot=0, prompt=300, steps=1)
     long_second = request(slot=0, prompt=400, steps=1)
     (tmp_path / "long").mkdir()
     trace = mt.read_trace(write_trace(tmp_path / "long", [long_first, long_second]))
     sequences = mt.split_sequences(trace.records)
-    converted = mt.convert(trace, sequences[1], previous=sequences[0])
+    converted = mt.convert(trace, sequences[1], earlier=sequences)
     assert converted.meta["stitched_rows"] is None and converted.first_hidden_row == 399 - 128
-    # Only the immediately preceding sequence of the same slot may be stitched.
-    with pytest.raises(mt.TraceError, match="immediately preceding"):
-        mt.convert(trace, sequences[0], previous=sequences[1])
 
 
 def test_write_pt_feeds_the_recorder(tmp_path):

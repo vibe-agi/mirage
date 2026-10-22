@@ -289,11 +289,12 @@ def select_sequence(sequences: list[Sequence], slot: int | None, index: int | No
     require(bool(candidates), "no sequence" + (f" on slot {slot}" if slot is not None else "") + " in the trace")
     if index is None:
         return candidates[-1]
+    slots = {s.slot for s in candidates}
+    require(slot is not None or len(slots) == 1, "--sequence needs --slot when the trace holds several slots")
     for sequence in candidates:
-        if sequence.index == index and (slot is not None or len({s.slot for s in candidates}) == 1):
+        if sequence.index == index:
             return sequence
-    require(slot is not None, "--sequence needs --slot when the trace holds several slots")
-    raise TraceError(f"slot {slot} has no sequence {index} (it has {len(candidates)})")
+    raise TraceError(f"slot {slot if slot is not None else slots.pop()} has no sequence {index} (it has {len(candidates)})")
 
 
 # ---- conversion -------------------------------------------------------------------------------
@@ -321,12 +322,13 @@ def prompt_tokens(trace: Trace, sequence: Sequence) -> dict[int, int]:
 
 def convert(trace: Trace, sequence: Sequence, positions: int | None = None, last_token: int | None = None,
             prefill: int | None = None, allow_sampled: bool = False,
-            previous: Sequence | None = None) -> Converted:
-    """`previous` (the same slot's sequence right before this one): when this sequence starts above
-    the recorder's window because the engine reused a prefix (rollback to a checkpoint T, replay
-    from T), rows and tokens below the start are stitched from it: the engine only replays above a
-    checkpoint whose prefix tokens match, so the earlier request's rows at those positions are the
-    same rows. Reported in meta["stitched_rows"]."""
+            earlier: list[Sequence] | None = None) -> Converted:
+    """`earlier` (the trace's sequences, any slot): when this sequence starts above the recorder's
+    window because the engine reused a prefix (rollback to a checkpoint T and replay from T, or a
+    fork from another slot's checkpoint), rows and tokens below the start are stitched from the
+    most recent sequence written before this one that holds every missing row: the engine only
+    replays above a checkpoint whose prefix tokens match, so that request's rows at those positions
+    are the same rows. Reported in meta["stitched_rows"] / meta["stitched_from"]."""
     records = sequence.records
     by_position = {record.position: record for record in records}
     require(len(by_position) == len(records), "duplicate positions inside one sequence")
@@ -342,28 +344,33 @@ def convert(trace: Trace, sequence: Sequence, positions: int | None = None, last
     # The recorder's window: rows L - min(L, 128) .. L - 1 must be real.
     window_from = prefill - min(prefill, WINDOW)
     stitched: list[int] = []
+    stitched_from: tuple[int, int] | None = None
     stitched_tokens: dict[int, int] = {}
-    if previous is not None:
-        require(previous.slot == sequence.slot and previous.index == sequence.index - 1,
-                "stitching needs the same slot's immediately preceding sequence")
-    if first > window_from and previous is not None:
-        earlier = {record.position: record for record in previous.records}
-        earlier_tokens = prompt_tokens(trace, previous)
-        for q in range(window_from, first):
-            require(q in earlier, f"position {q} is in neither this sequence nor the preceding one (slot "
-                                  f"{sequence.slot}): the reused prefix's rows were never exported")
-            by_position[q] = earlier[q]
-            stitched.append(q)
-        for q in range(0, window_from):
-            if q in earlier:
-                stitched_tokens[q] = earlier[q].token
-            elif q in earlier_tokens:
-                stitched_tokens[q] = earlier_tokens[q]
-        first = window_from
+    if first > window_from and earlier:
+        start = sequence.records[0].index
+        candidates = sorted((s for s in earlier if s.records[0].index < start), key=lambda s: -s.records[0].index)
+        for candidate in candidates:  # the most recent one holding every missing row
+            rows = {record.position: record for record in candidate.records}
+            if all(q in rows for q in range(window_from, first)):
+                for q in range(window_from, first):
+                    by_position[q] = rows[q]
+                    stitched.append(q)
+                candidate_tokens = prompt_tokens(trace, candidate)
+                for q in range(0, window_from):
+                    if q in rows:
+                        stitched_tokens[q] = rows[q].token
+                    elif q in candidate_tokens:
+                        stitched_tokens[q] = candidate_tokens[q]
+                stitched_from = (candidate.slot, candidate.index)
+                first = window_from
+                break
+        require(stitched_from is not None,
+                f"the sequence starts at {first} (a reused prefix) and no earlier sequence holds rows "
+                f"{window_from}..{first - 1}: the prefix's rows were never exported")
     require(first <= window_from,
             f"the trace's first row is position {first} but the recorder's window needs rows from "
-            f"{window_from} (prefill {prefill}): the prefill tail is incomplete (a reused prefix: pass the "
-            f"preceding sequence, see --no-stitch)")
+            f"{window_from} (prefill {prefill}): the prefill tail is incomplete (a reused prefix needs the "
+            f"earlier sequences, see --no-stitch)")
     for q in range(first, n):
         require(q in by_position, f"position {q} missing from the sequence")
     # Prompt rows produce nothing; every row from the last prompt token on produces a token (the
@@ -407,6 +414,7 @@ def convert(trace: Trace, sequence: Sequence, positions: int | None = None, last
         "zero_rows": first, "prefill_runs": sequence.prefill_runs, "kinds": sequence.describe()["kinds"],
         "truncated_from": available, "greedy_consistent": not mismatches, "schema": SCHEMA,
         "stitched_rows": [stitched[0], stitched[-1] + 1] if stitched else None,
+        "stitched_from": {"slot": stitched_from[0], "sequence": stitched_from[1]} if stitched_from else None,
     }
     return Converted(tokens, rows, prefill, first, tokens_known_from, meta)
 
@@ -454,10 +462,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(sequence.describe()))
         return 0
     sequence = select_sequence(sequences, ns.slot, ns.sequence)
-    previous = None
-    if not ns.no_stitch:
-        previous = next((s for s in sequences if s.slot == sequence.slot and s.index == sequence.index - 1), None)
-    converted = convert(trace, sequence, ns.positions, ns.last_token, ns.prefill, ns.allow_sampled, previous)
+    converted = convert(trace, sequence, ns.positions, ns.last_token, ns.prefill, ns.allow_sampled,
+                        None if ns.no_stitch else sequences)
     write_pt(converted, ns.output)
     print(json.dumps({"output": str(ns.output), **converted.meta}))
     return 0

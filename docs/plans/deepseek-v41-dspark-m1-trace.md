@@ -59,10 +59,13 @@ recorder's `append_main(main_hidden[:L], 0)` keeps only the last `window` = 128 
 the converter requires rows `L − min(L, 128) .. L − 1` and fails otherwise. The prefill tail gives
 `L−129 .. L−2`, the last prompt token's step `L−1`: a 129-row margin. Prompt tokens below the tail
 come from the sidecar (else 0; the recorder reads `tokens[q]` for q ≥ L only). A reused prefix
-(the engine rolled back to a checkpoint T and replayed from T, so the sequence starts at T > 0) is
-stitched from the same slot's preceding sequence by default (`--no-stitch` disables;
-`meta["stitched_rows"]` reports it). The `run_ahead_decode` step after the last served token shows
-up as one extra row (one more anchor); `--positions N` drops it when N = L + generated is wanted.
+(the engine rolled back to a checkpoint T and replayed from T, or forked another slot's checkpoint,
+so the sequence starts at T > 0) is stitched by default from the most recent earlier sequence of any
+slot that holds every missing row (`--no-stitch` disables; `meta["stitched_rows"]` /
+`meta["stitched_from"]` report it). This matters for the probe prompts: both are short (L < 128 +
+template), so the converter needs every row from 0, and both share the chat-template prefix. The
+`run_ahead_decode` step after the last served token shows up as one extra row (one more anchor);
+`--positions N` drops it when N = L + generated is wanted.
 
 **Tests.** `serve/tests/main_hidden_trace_test.cpp` (CMake target
 `mirage_deepseek_v41_main_hidden_trace_test`, host only) and
@@ -143,9 +146,12 @@ PYTHONPATH=<torch deps> python3 main_hidden_trace.py convert main_hidden-rank0.b
 (`--positions L+256` to drop the run-ahead row; `--slot`/`--sequence` from the `list` lines; both
 prompts may land on the same slot as sequences 1 and 2, or on different slots as sequence 0 each.)
 The command prints the meta it saved (`prefill`, `positions`, `first_hidden_row`, `zero_rows`,
-`greedy_consistent: true`, `stitched_rows`). A `sampled`/`--allow-sampled` error means the request
-was not greedy; a `window needs rows from` error means the prefill tail is incomplete (a reused
-prefix without its preceding sequence, or a pre-M6 export).
+`greedy_consistent: true`, `stitched_rows`, `stitched_from`). A `sampled`/`--allow-sampled` error
+means the request was not greedy; a `window needs rows from` / `no earlier sequence holds rows`
+error means the prefill tail is incomplete (a reused prefix whose rows no earlier sequence exported,
+or a pre-M6 export). When either trace reports `stitched_rows: [0, T]`, check the stitch:
+`code["tokens"][:T]` must equal `prose["tokens"][:T]` (the shared chat-template prefix; both
+`tokens` tensors are in the .pt files).
 
 ## 5. Record the reference drafts (one Spark, service stopped, ≈ 12 GB)
 
