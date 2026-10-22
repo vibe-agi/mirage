@@ -7,8 +7,9 @@
 //     (tp4-dspark-adopt/-bind) with the target's two vocab quarters bound as
 //     shared operands (ModelRuntime::export_operand),
 //   * the draft step driver: anchor P, the anchor token t and E rows of
-//     main_hidden in, drafts[B] + confidence[B] out (one Plan execution,
-//     tokens = B, session position = P),
+//     main_hidden in, drafts[B] + confidence[B] out (one Plan execution with
+//     tokens = E and the session position = P; the Plan's routed domains fix
+//     their rows to B, so the Runtime routes the block whatever E is),
 //   * the per-slot state operations the Plan cannot express: truncate(L),
 //     clear, fork, checkpoint/restore (spec doc §5.3), on a conversation bank
 //     with one drafter state per resident target slot.
@@ -36,7 +37,6 @@ namespace model = mirage::model_runtime_candidate;
 // The drafter Plan's ports (deepseek_v41_dspark_plan.py).
 inline constexpr std::string_view anchor_token_input = "input.anchor_token";
 inline constexpr std::string_view main_hidden_input = "input.main_hidden";
-inline constexpr std::string_view window_rows_input = "input.window_rows";
 inline constexpr std::string_view slot_position_state = "state.dspark.slot_position";
 inline constexpr std::string_view ring_state_prefix = "state.dspark.kv.";
 inline constexpr std::string_view drafts_output = "output.dspark.drafts";
@@ -104,8 +104,9 @@ class DsparkDrafter final {
 
   // One draft step on the bound slot (plan drafter.md §2): the E rows join the
   // window at P - E + 1 .. P, then the block [t, noise x 4] at P + 1 .. P + B
-  // is drafted. Requires 1 <= E <= W, E - 1 <= P, P + B <= max_positions.
-  // A ModelRuntimeError poisons the session: recover() before the next step.
+  // is drafted (run(E) at position P). Requires 1 <= E <= W, E - 1 <= P,
+  // P + E <= max_positions. A ModelRuntimeError poisons the session: recover()
+  // before the next step.
   [[nodiscard]] DraftStepResult draft_step(const DraftStepRequest& request);
   // After a failed step: reset the session (the bound slot's drafter state is
   // zeroed = all-invalid; drafts degrade for <= W tokens, outputs never do).
@@ -139,7 +140,7 @@ class DsparkDrafter final {
   std::size_t states_{1};
   std::size_t bound_{0};
   bool banked_{false};
-  Port anchor_, main_hidden_, window_rows_, drafts_, confidence_;
+  Port anchor_, main_hidden_, drafts_, confidence_;
   std::vector<std::size_t> ring_ordinals_;
   std::size_t slot_position_ordinal_{};
 };

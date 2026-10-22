@@ -91,10 +91,10 @@ std::int32_t launch_mock(void* instance, const mirage::ResidentLaunchV1* launch)
   trace.operations.emplace_back(op);
   const auto rows = [&](const mirage::RuntimeTensorDescriptorV1& t) { return static_cast<std::size_t>(t.shape[0]); };
   if (op == "window.main_proj") {
-    // main_x[i][j] = main_hidden[i][j] for the first d lanes of the E rows.
+    // main_x[i][j] = main_hidden[i][j] for the first d lanes of the E = tokens rows.
     const auto width = static_cast<std::size_t>(d.inputs[0].shape[1]);
     const auto hidden = static_cast<std::size_t>(d.outputs[0].shape[1]);
-    const auto e = static_cast<std::size_t>(*at<std::int64_t>(launch->inputs[1]));
+    const auto e = launch->tokens;
     if (e == 0 || e > rows(d.inputs[0])) return 3;
     for (std::size_t i = 0; i < e; ++i)
       std::memcpy(at<std::uint16_t>(launch->outputs[0]) + i * hidden,
@@ -102,7 +102,7 @@ std::int32_t launch_mock(void* instance, const mirage::ResidentLaunchV1* launch)
     return 0;
   }
   if (op == "window.append") {
-    const auto e = static_cast<std::size_t>(*at<std::int64_t>(launch->inputs[1]));
+    const auto e = launch->tokens;  // E, the window rows (M3a's contract)
     const auto hidden = static_cast<std::size_t>(d.inputs[0].shape[1]);
     const auto slots = d.mutable_state_count - 1;
     const auto window = rows(d.mutable_state[slots]);
@@ -245,6 +245,8 @@ struct MockStore final : model::ExpertStorePort {
   }
   void dispatch_routed(std::size_t, const model::RoutedDispatch& request, const std::atomic_bool&) override {
     const auto& d = *request.launch.descriptor;
+    // The fixed-rows domain: the Expert node sees B rows whatever E the step ran.
+    check(request.launch.tokens == 5 && request.route_ids.size() == 15, "routed launch is not 5 rows x top-3");
     ++dispatches;
     routes += request.route_ids.size();
     std::memset(request.launch.outputs[0], 0, d.outputs[0].bytes);
@@ -468,7 +470,8 @@ void test_draft_steps_follow_the_window_contract() {
           "E > W accepted");
   rejects([&] { static_cast<void>(drafter.draft_step(request(2, 1, rows4, g.main_hidden_width))); },
           "rows before position 0 accepted");
-  rejects([&] { static_cast<void>(drafter.draft_step(request(65532, 1, rows4, g.main_hidden_width))); },
+  // P + E must stay within the Plan's positions (run(E) commits P + E).
+  rejects([&] { static_cast<void>(drafter.draft_step(request(65533, 1, rows4, g.main_hidden_width))); },
           "anchor past the positions accepted");
   rejects([&] { drafter.bind(3); }, "a state outside the bank bound");
 }

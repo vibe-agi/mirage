@@ -59,8 +59,8 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<model::ModelRuntime> runtime, const
   states_ = banked_ ? session_.conversation_state_count() : 1;
   geometry_.max_positions = session_.snapshot().max_positions;
 
-  // Inputs by id: the anchor token, the window rows, the main_hidden rows.
-  bool anchor = false, rows = false, hidden = false;
+  // Inputs by id: the anchor token and the main_hidden rows (E = run(tokens)).
+  bool anchor = false, hidden = false;
   for (std::size_t ordinal = 0; ordinal < session_.input_count(); ++ordinal) {
     const auto& id = session_.input_id(ordinal);
     const auto view = session_.input(ordinal);
@@ -69,11 +69,6 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<model::ModelRuntime> runtime, const
               "input.anchor_token is not int64 [1]");
       anchor_ = {ordinal, view};
       anchor = true;
-    } else if (id == window_rows_input) {
-      require(view.dtype == mirage::ScalarType::int64 && view.rank == 1 && view.shape[0] == 1,
-              "input.window_rows is not int64 [1]");
-      window_rows_ = {ordinal, view};
-      rows = true;
     } else if (id == main_hidden_input) {
       require(view.dtype == mirage::ScalarType::bf16 && view.rank == 2 && view.shape[0] > 0 &&
                   view.shape[1] > 0 && view.element_strides[1] == 1 &&
@@ -87,7 +82,7 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<model::ModelRuntime> runtime, const
       require(false, "unexpected drafter Plan input: " + id);
     }
   }
-  require(anchor && rows && hidden, "the drafter Plan lacks an input port");
+  require(anchor && hidden, "the drafter Plan lacks an input port");
 
   // Outputs by id: drafts int64 [B], confidence fp32 [B].
   bool drafts = false, confidence = false;
@@ -149,7 +144,6 @@ DsparkDrafter::~DsparkDrafter() {
 
 void DsparkDrafter::refresh_views() {
   anchor_.view = session_.input(anchor_.ordinal);
-  window_rows_.view = session_.input(window_rows_.ordinal);
   main_hidden_.view = session_.input(main_hidden_.ordinal);
   drafts_.view = session_.output(drafts_.ordinal);
   confidence_.view = session_.output(confidence_.ordinal);
@@ -183,16 +177,15 @@ DraftStepResult DsparkDrafter::draft_step(const DraftStepRequest& request) {
   require(request.rows >= 1 && request.rows <= g.window,
           "window rows must be in [1, " + std::to_string(g.window) + "], got " + std::to_string(request.rows));
   require(request.anchor + 1 >= request.rows, "the window rows start before position 0");
-  require(request.anchor <= g.max_positions - g.block_size,
-          "anchor + block exceeds the Plan's positions");
+  require(request.anchor <= g.max_positions - request.rows,
+          "anchor + window rows exceed the Plan's positions");
   require(request.main_hidden != nullptr && request.row_stride >= g.main_hidden_width,
           "main_hidden rows are absent or narrower than the Plan's width");
-  // The session's position is the anchor (the Plan reads launch.position = P);
-  // run() then commits P + B, which the next step's set_position overrides.
+  // The session's position is the anchor (the Plan reads launch.position = P)
+  // and tokens is E (the window nodes' row count; the routed domains fix their
+  // rows to B); run() then commits P + E, which the next set_position overrides.
   session_.set_position(request.anchor);
-  const std::int64_t rows = static_cast<std::int64_t>(request.rows);
   copy_to_device(anchor_.view.device, &request.anchor_token, sizeof(request.anchor_token));
-  copy_to_device(window_rows_.view.device, &rows, sizeof(rows));
   const std::size_t row_bytes = g.main_hidden_width * 2;
   auto* destination = static_cast<std::byte*>(main_hidden_.view.device);
   const auto* source = static_cast<const std::byte*>(request.main_hidden);
@@ -208,7 +201,7 @@ DraftStepResult DsparkDrafter::draft_step(const DraftStepRequest& request) {
       else require(copy_.device_to_device(copy_.context, to, from, row_bytes), "main_hidden device copy failed");
     }
   }
-  session_.run(g.block_size);
+  session_.run(request.rows);
   DraftStepResult result;
   result.count = g.block_size;
   copy_to_host(result.drafts.data(), drafts_.view.device, g.block_size * sizeof(std::int64_t));

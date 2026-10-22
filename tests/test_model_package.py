@@ -662,6 +662,19 @@ class ModelPackageTest(unittest.TestCase):
             with self.assertRaisesRegex(MirageError, "domain/package closure"):
                 verify_model_package(root)
 
+    def test_plan_fixed_routed_rows(self) -> None:
+        """routed_domains[].rows fixes a domain's routed row count to its route
+        buffers' rows (the DSpark drafter); absent keeps the step's tokens."""
+        plan = _plan()
+        plan["routed_domains"][0]["rows"] = 1
+        self.assertEqual(validate_model_plan(plan).routed_domain_count, 1)
+        plan["routed_domains"][0]["rows"] = 2
+        with self.assertRaisesRegex(MirageError, "rows differs"):
+            validate_model_plan(plan)
+        plan["routed_domains"][0]["rows"] = 0
+        with self.assertRaisesRegex(MirageError, "rows"):
+            validate_model_plan(plan)
+
     def test_root_shared_operands_leave_the_resident_closure(self) -> None:
         """A Plan operand named in root.shared_operands is bound by the activation
         from another Package: the Resident index must not hold it, every other

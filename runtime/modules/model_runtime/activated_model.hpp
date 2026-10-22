@@ -100,6 +100,11 @@ struct RoutedDomainSpec {
   // owned subset may run a partially owned domain.
   std::uint32_t owned_expert_start{};
   std::uint32_t owned_expert_count{};
+  // Fixed routed rows (the Plan's routed_domains[].rows, = the route buffers'
+  // rows): the Runtime reads rows x top_k route ids and launches the Expert
+  // node with tokens = rows whatever the step's tokens is; 0 = the step's
+  // tokens (every target Plan). Defaulted: existing aggregate inits stay.
+  std::size_t fixed_rows{0};
 };
 
 struct PlanSpec {

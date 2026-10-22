@@ -475,6 +475,10 @@ struct detail::ModelRuntimeState {
       // Include any intervening Resident nodes before touching mapped memory.
       const auto& domain = state->model.plan.routed_domains[node.domain];
       auto& store = *state->stores[domain.expert_pool];
+      // A fixed-rows domain routes its buffers' rows; the Expert node (and the
+      // store's Window) see that count as their tokens.
+      const auto rows = domain.fixed_rows != 0 ? domain.fixed_rows : tokens;
+      launch.tokens = rows;
       const auto window_begin = mark();
       if (store.try_dispatch_resident(slot_index, launch, node.routed_domain, slot.cancelled)) {
         // A prepared Window already owns all possible Blocks and validates
@@ -504,7 +508,7 @@ struct detail::ModelRuntimeState {
       }
       if (timed) timing.drain_ns += StepTiming::since(drain_begin);
       const auto route_begin = mark();
-      const auto route_count = checked_product(domain.top_k, tokens, "demand");
+      const auto route_count = checked_product(domain.top_k, rows, "demand");
       const auto* route_bytes = static_cast<const std::byte*>(
           state->buffer_host(slot, domain.route_ids_buffer));
       if (route_bytes == nullptr) {
@@ -1011,6 +1015,10 @@ void validate_plan_shape(const ActivatedModel& model,
           "routed buffers are not row-major [tokens, top_k]");
     }
     const auto route_tokens = static_cast<std::size_t>(route_ids.shape[0]);
+    if (domain.fixed_rows != 0 && domain.fixed_rows != route_tokens) {
+      throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,
+                              "fixed routed rows differ from the route buffers' rows");
+    }
     const auto route_count =
         checked_product(domain.top_k, route_tokens, "maximum route count");
     const auto route_bytes = checked_product(route_count, sizeof(std::uint32_t),
@@ -1146,14 +1154,20 @@ void build_layout(detail::ModelRuntimeState& state, const ConversationStateConfi
     state.total_node_operands = checked_add(
         state.total_node_operands, node.resident_operands.size(), "node operand pointers");
   }
+  bool every_domain_fixed = !plan.routed_domains.empty();
   for (const auto& domain : plan.routed_domains) {
     const auto route_tokens = static_cast<std::size_t>(
         plan.buffers[domain.route_ids_buffer].shape[0]);
     const auto contract = state.stores[domain.expert_pool]->contract();
     const auto token_capacity =
         std::min(route_tokens, contract.workspace_max_tokens);
-    state.maximum_step_tokens =
-        std::min(state.maximum_step_tokens, token_capacity);
+    // A fixed-rows domain routes its buffers' rows whatever the step's tokens
+    // is, so it bounds nothing but its own routes (validated against the store).
+    if (domain.fixed_rows == 0) {
+      every_domain_fixed = false;
+      state.maximum_step_tokens =
+          std::min(state.maximum_step_tokens, token_capacity);
+    }
     const auto routes =
         checked_product(domain.top_k, token_capacity, "session routes");
     state.maximum_routes = std::max(state.maximum_routes, routes);
@@ -1170,6 +1184,14 @@ void build_layout(detail::ModelRuntimeState& state, const ConversationStateConfi
           state.maximum_step_tokens,
           static_cast<std::size_t>(plan.buffers[buffer_index].shape[0]));
     }
+  } else if (every_domain_fixed) {
+    // The step's tokens is a Plugin-interpreted count (the drafter's window
+    // rows) bounded by the largest input capacity; the Plugins check their own.
+    std::size_t capacity = 0;
+    for (const auto buffer_index : state.input_buffers) {
+      capacity = std::max(capacity, static_cast<std::size_t>(plan.buffers[buffer_index].shape[0]));
+    }
+    state.maximum_step_tokens = std::min(state.maximum_step_tokens, capacity);
   }
   if (state.maximum_step_tokens == 0) {
     throw ModelRuntimeError(ModelRuntimeErrorCode::invalid_plan,

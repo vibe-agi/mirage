@@ -238,14 +238,16 @@ constexpr std::size_t c16_blas_workspace = 32U * 1024U * 1024U;
 // 4 MiB workspace selects option 11, whose bits differ) plus one token's FP32
 // input row. Must equal the Plan's TP4_LM_HEAD_WORKSPACE_BYTES.
 constexpr std::size_t tp4_lm_head_blas_workspace = 32U * 1024U * 1024U;
-// Capacity 1 (the target's decode): the one-row call in place. Capacity 5 (the
-// DSpark drafter's block, M3c): the rows' FP32 inputs and a [world, rows,
-// part] FP32 gather staging (this rank's chunk is the GEMM output; NCCL
-// in-place all-gather). Must equal the Plans' lm_head workspace bytes.
+// The cuBLAS workspace plus the rows' FP32 inputs: capacity 1 (the target's
+// decode) and 5 (the DSpark drafter's block, M3c). Must equal the Plans'
+// lm_head workspace bytes (the drafter's is pinned into the M5 reserve). The
+// batched call's [world, rows, part] FP32 gather staging reuses the cuBLAS
+// region after the GEMM has run (stream order), so it adds no bytes.
 constexpr std::size_t tp4_lm_head_workspace_for(const std::int64_t rows) noexcept {
-  return tp4_lm_head_blas_workspace + static_cast<std::size_t>(rows) * 5120U * 4U +
-         (rows == 1 ? 0U : 4U * static_cast<std::size_t>(rows) * 32'320U * 4U);
+  return tp4_lm_head_blas_workspace + static_cast<std::size_t>(rows) * 5120U * 4U;
 }
+static_assert(4U * 5U * 32'320U * 4U <= tp4_lm_head_blas_workspace,
+              "the drafter head's gather staging must fit the cuBLAS region");
 constexpr std::size_t engram_rows = 24;
 constexpr std::size_t max_tokens = 16;
 constexpr std::size_t prefill16_topk_bytes =
@@ -270,8 +272,15 @@ bool same(const char* left, const char* right) noexcept;
 // Capacities: 1 (decode), 2 (joint rows), 16 (C16 prefill) for the target's
 // Plans; 5 = the DSpark drafter's block rows (its reused glue nodes: mHC,
 // norms, ffn_finish, the TP4 head; docs/plans/deepseek-v41-dspark-drafter.md
-// REUSED_KERNEL_NEEDS). No target Plan carries capacity 5.
+// REUSED_KERNEL_NEEDS). No target Plan carries capacity 5. A drafter launch
+// carries E, the window rows (1..128), in ResidentLaunchV1::tokens; the glue
+// nodes run their 5 buffer rows regardless (rows_from_capacity below).
 constexpr std::int64_t dspark_block_rows = 5;
+constexpr std::size_t dspark_window_rows = 128;
+constexpr bool dspark_glue_node(const ResidentNodeDescriptorV1& node) noexcept {
+  return node.inputs != nullptr && node.input_count != 0 &&
+         node.inputs[0].shape[0] == dspark_block_rows;
+}
 constexpr bool supported_capacity(const std::int64_t tokens) noexcept {
   return tokens == 1 || tokens == 2 || tokens == dspark_block_rows || tokens == 16;
 }
@@ -1945,9 +1954,14 @@ void launch_lookahead(ResidentInstance& instance, const ResidentLaunchV1& reques
 }
 
 bool launch_shape(const ResidentLaunchV1& launch) noexcept {
-  return supported_capacity(static_cast<std::int64_t>(launch.tokens)) &&
-         launch.tokens <=
-             static_cast<std::size_t>(launch.descriptor->inputs[0].shape[0]) &&
+  // The drafter's glue (capacity 5): tokens is E, the window rows, not a row
+  // count (the node runs its 5 buffer rows); every other node runs tokens rows.
+  const bool rows = dspark_glue_node(*launch.descriptor)
+                        ? launch.tokens >= 1 && launch.tokens <= dspark_window_rows
+                        : supported_capacity(static_cast<std::int64_t>(launch.tokens)) &&
+                              launch.tokens <=
+                                  static_cast<std::size_t>(launch.descriptor->inputs[0].shape[0]);
+  return rows &&
          launch.inputs != nullptr &&
          launch.outputs != nullptr &&
          reinterpret_cast<std::uintptr_t>(launch.stream) > 2 &&
@@ -2475,19 +2489,23 @@ std::int32_t launch_lm_head_local(ResidentInstance& instance, const ResidentLaun
     // torch's F.linear(x.float(), W) on the FP32 quarter: cublasGemmEx(T, N,
     // 32320, rows, 5120) with a 32 MiB workspace. rows = 1 (the target's
     // decode): the one-row call in place at logits + begin, row-invariant by
-    // construction. rows = 5 (the DSpark drafter's block, M3c): one batched
-    // GEMM into this rank's chunk of the [world][rows][part] FP32 staging
+    // construction. rows = 5 (the DSpark drafter's block, M3c; tokens is E,
+    // the node's capacity is its row count): one batched GEMM into this rank's
+    // chunk of a temporary [world][rows][part] layout inside the logits buffer
     // (column j of the column-major result = row j, ldc = part), the in-place
-    // all-gather of the chunks, then one 2D copy per rank into the logits
-    // rows (drafts are not bit-gated; the one-row path is unchanged).
-    const std::size_t rows = request.tokens;
+    // all-gather of the chunks, one copy of the gathered block into the cuBLAS
+    // region (free once the GEMM has run), then one 2D copy per rank into the
+    // logits rows (drafts are not bit-gated; the one-row path is unchanged).
+    const std::size_t rows = dspark_glue_node(*request.descriptor)
+                                 ? static_cast<std::size_t>(dspark_block_rows)
+                                 : request.tokens;
     if (rows != 1 && rows != static_cast<std::size_t>(dspark_block_rows)) return tp2_invalid;
     const float alpha = 1.0F, beta = 0.0F;
     auto* workspace = static_cast<std::byte*>(request.workspace);
     CUdeviceptr input = reinterpret_cast<CUdeviceptr>(request.inputs[0]);
     CUdeviceptr input_fp32 = reinterpret_cast<CUdeviceptr>(workspace + tp4_lm_head_blas_workspace);
-    auto* staging = reinterpret_cast<float*>(workspace + tp4_lm_head_blas_workspace + rows * hidden * 4);
-    float* chunk = rows == 1 ? logits + begin : staging + instance.rank * rows * part;
+    auto* staging = reinterpret_cast<float*>(workspace);  // the cuBLAS region, after the GEMM
+    float* chunk = rows == 1 ? logits + begin : logits + instance.rank * rows * part;
     int elements = static_cast<int>(hidden * rows);
     std::array<void*, 3> convert_arguments{&input, &input_fp32, &elements};
     launched =
@@ -2504,9 +2522,13 @@ std::int32_t launch_lm_head_local(ResidentInstance& instance, const ResidentLaun
     launched = release_blas(instance) && launched;
     if (rows != 1) {
       const auto& activation = instance.activation;
+      const std::size_t gathered_bytes = instance.world * rows * part * sizeof(float);
       launched = launched &&
-                 activation.all_gather_fp32(activation.tensor_parallel_opaque, chunk, staging,
-                                            rows * part, stream);
+                 activation.all_gather_fp32(activation.tensor_parallel_opaque, chunk, logits,
+                                            rows * part, stream) &&
+                 cuMemcpyDtoDAsync(reinterpret_cast<CUdeviceptr>(staging),
+                                   reinterpret_cast<CUdeviceptr>(logits), gathered_bytes,
+                                   stream) == CUDA_SUCCESS;
       for (std::uint32_t source = 0; launched && source < instance.world; ++source) {
         CUDA_MEMCPY2D copy{};
         copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
@@ -2890,11 +2912,15 @@ std::int32_t launch_resident(void* opaque,
   const auto stream = static_cast<CUstream>(request->stream);
   if (dspark != DsparkKind::none) return launch_dspark(*instance, *request, dspark, stream);
   const auto op = operation(*request->descriptor);
-  const int tokens = static_cast<int>(request->tokens);
+  // The drafter's glue nodes (capacity 5) run their 5 buffer rows; tokens is E.
+  const bool drafter_glue = dspark_glue_node(*request->descriptor);
+  const int tokens = drafter_glue ? static_cast<int>(dspark_block_rows)
+                                  : static_cast<int>(request->tokens);
   if (instance->local) {
-    // Rank-local execution: one token per launch; the ops without a split
-    // (Engram hash, FFN, final norm, greedy) run replicated below.
-    if (tokens != 1) return invalid;
+    // Rank-local execution: one token per launch (the drafter's 5-row glue
+    // apart); the ops without a split (Engram hash, FFN, final norm, greedy)
+    // run replicated below.
+    if (tokens != 1 && !drafter_glue) return invalid;
     if (op == ResidentOperation::embedding)
       return launch_embedding_local(*instance, *request, stream);
     if (op == ResidentOperation::attention)

@@ -29,6 +29,19 @@ void fields(const Json& value, const std::initializer_list<std::string_view> nam
   }
 }
 
+// Every required field, any of the optional ones, nothing else.
+void fields(const Json& value, const std::initializer_list<std::string_view> names,
+            const std::initializer_list<std::string_view> optional) {
+  require(value.is_object(), "Model Package object has missing or unknown fields");
+  std::size_t present = 0;
+  for (const auto name : names) {
+    require(value.contains(name), "Model Package object has missing or unknown fields");
+  }
+  for (const auto name : optional) present += value.contains(name) ? 1 : 0;
+  require(value.size() == names.size() + present,
+          "Model Package object has missing or unknown fields");
+}
+
 const std::string& identifier(const Json& value) {
   require(value.is_string(), "Model Package string has an invalid type");
   const auto& result = value.get_ref<const std::string&>();
@@ -320,6 +333,9 @@ void validate_graph(const PlanSpec& plan) {
                 ids.element_strides[0] == static_cast<std::int64_t>(domain.top_k) &&
                 ids.element_strides[1] == 1 && ids.element_strides == weights.element_strides,
             "Model Package routed buffers violate dense [tokens, top_k] v1 ABI");
+    require(domain.fixed_rows == 0 ||
+                static_cast<std::int64_t>(domain.fixed_rows) == ids.shape[0],
+            "Model Package fixed routed rows differ from the route buffers' rows");
     const auto end = static_cast<std::uint64_t>(domain.expert_id_start) + domain.expert_count;
     for (std::size_t prior = 0; prior < index; ++prior) {
       const auto& other = plan.routed_domains[prior];
@@ -501,19 +517,25 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
   }
   std::vector<bool> pool_used(pools.size(), false);
   for (const auto& domain : input.at("routed_domains")) {
-    // Optional Expert-parallel ownership (both fields or neither).
+    // Optional Expert-parallel ownership (both fields or neither) and fixed
+    // routed rows (`rows`, the DSpark drafter: see RoutedDomainSpec).
     const bool owned = domain.is_object() && domain.contains("owned_expert_start");
     if (owned)
       fields(domain, {"domain_id", "layer_id", "router_node_id", "expert_node_id",
                       "route_ids_buffer", "route_weights_buffer", "expert_id_start",
                       "expert_count", "top_k", "expert_kernel_id",
                       "expert_kernel_plugin_abi", "quantization_id",
-                      "owned_expert_start", "owned_expert_count"});
+                      "owned_expert_start", "owned_expert_count"}, {"rows"});
     else
       fields(domain, {"domain_id", "layer_id", "router_node_id", "expert_node_id",
                       "route_ids_buffer", "route_weights_buffer", "expert_id_start",
                       "expert_count", "top_k", "expert_kernel_id",
-                      "expert_kernel_plugin_abi", "quantization_id"});
+                      "expert_kernel_plugin_abi", "quantization_id"}, {"rows"});
+    std::size_t fixed_rows = 0;
+    if (domain.contains("rows")) {
+      fixed_rows = number(domain.at("rows"));
+      require(fixed_rows != 0, "Model Package fixed routed rows must be positive");
+    }
     require(unsigned_integer(domain.at("expert_kernel_plugin_abi")) == kernel_plugin_abi_v1,
             "Model Package domain Kernel Plugin ABI is unsupported");
     const auto start = number32(domain.at("expert_id_start"));
@@ -537,7 +559,7 @@ PlanSpec project_model_plan(const Json& input, const Json& resident,
         buffer_ids.at(domain.at("route_ids_buffer")),
         buffer_ids.at(domain.at("route_weights_buffer")),
         start, count, top_k, domain.at("expert_kernel_id"),
-        domain.at("quantization_id"), pool, owned_start, owned_count});
+        domain.at("quantization_id"), pool, owned_start, owned_count, fixed_rows});
   }
   require(std::find(pool_used.begin(), pool_used.end(), false) == pool_used.end(),
           "Model Package has an unused Expert pool");

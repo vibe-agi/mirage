@@ -798,6 +798,10 @@ def _validate_model_plan_internal(
     # the domain its Router selects from. Both fields or neither; absent means
     # the whole domain is owned (every pre-EP Plan keeps its exact bytes).
     owned_fields = frozenset(("owned_expert_start", "owned_expert_count"))
+    # Fixed routed rows (the DSpark drafter): the domain always routes `rows`
+    # rows (= its route buffers' rows) whatever the step's token count is; absent
+    # means the step's tokens, as every target Plan.
+    rows_field = frozenset(("rows",))
     for index, raw_value in enumerate(raw_domains):
         location = f"plan.routed_domains[{index}]"
         present = (
@@ -809,7 +813,10 @@ def _validate_model_plan_internal(
             raise MirageError(
                 f"Model Package {location} owned Expert range needs both fields"
             )
-        raw = _object(raw_value, location, domain_fields | present)
+        fixed = (
+            frozenset(raw_value) & rows_field if isinstance(raw_value, dict) else frozenset()
+        )
+        raw = _object(raw_value, location, domain_fields | present | fixed)
         domain_id = _string(raw["domain_id"], f"{location}.domain_id")
         if domain_id in domains:
             raise MirageError(f"Model Package duplicate routed domain: {domain_id}")
@@ -891,6 +898,13 @@ def _validate_model_plan_internal(
             raise MirageError(
                 f"Model Package {location} routed buffers are not dense [tokens, top_k]"
             )
+        fixed_rows = 0
+        if fixed:
+            fixed_rows = _u64(raw["rows"], f"{location}.rows", positive=True)
+            if fixed_rows != route_id_shape[0]:
+                raise MirageError(
+                    f"Model Package {location}.rows differs from its route buffers' rows"
+                )
         expert_kernel_id = _string(
             raw["expert_kernel_id"], f"{location}.expert_kernel_id"
         )
@@ -929,6 +943,7 @@ def _validate_model_plan_internal(
             "owned_expert_start": owned_start,
             "owned_expert_count": owned_count,
             "top_k": top_k,
+            "rows": fixed_rows,
             "expert_kernel_id": expert_kernel_id,
             "quantization_id": _string(
                 raw["quantization_id"], f"{location}.quantization_id"

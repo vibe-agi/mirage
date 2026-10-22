@@ -65,7 +65,7 @@ def _buffers(plan):
 def test_plan_validates_and_lists_the_stub_operands_in_order(inventory, plans, rank):
     plan = plans[rank]
     validation = validate_model_plan(plan)
-    assert (validation.node_count, validation.routed_domain_count, validation.buffer_count) == (26, 3, 57)
+    assert (validation.node_count, validation.routed_domain_count, validation.buffer_count) == (26, 3, 56)
     stub = dp.plan_stub(inventory, rank, identity=IDENTITY, tokenizer_sha256=TOKENIZER)
     count = len(stub["resident_operands"])
     # M2's pack order is an exact prefix; the two shared target views follow (the
@@ -124,6 +124,8 @@ def test_routed_domains_are_128_experts_top3_at_layers_40_to_42(inventory, plans
         layer = dom["layer_id"]
         assert (dom["expert_id_start"], dom["expert_count"], dom["owned_expert_start"],
                 dom["owned_expert_count"], dom["top_k"]) == (0, 128, 0, 128, 3)
+        # Fixed routed rows (M3c): the Runtime reads B x top-3 route ids whatever E is.
+        assert dom["rows"] == B == buffers[dom["route_ids_buffer"]]["shape"][0]
         assert dom["expert_count"] == pool["experts_per_layer"]
         assert dom["expert_kernel_id"] == pool["kernel_id"] == GLUE["experts"]
         assert dom["quantization_id"] == pool["quantization_id"] == "fp4-e2m1-ue8m0-group32-v1"
@@ -140,11 +142,8 @@ def test_buffers_inputs_state_and_outputs(plans):
     by_storage = {}
     for buf in plan["buffers"]:
         by_storage.setdefault(buf["storage"], []).append(buf["buffer_id"])
-    assert by_storage["input"] == ["input.anchor_token", "input.main_hidden", "input.window_rows"]
+    assert by_storage["input"] == ["input.anchor_token", "input.main_hidden"]
     assert (buffers["input.anchor_token"]["dtype"], buffers["input.anchor_token"]["shape"]) == ("int64", [1])
-    # E (the valid rows of main_hidden) travels in a buffer: launch.tokens is B for every
-    # node (the ModelRuntime reads tokens x top_k route ids and caps a step at 5 rows).
-    assert (buffers["input.window_rows"]["dtype"], buffers["input.window_rows"]["shape"]) == ("int64", [1])
     # Capacity = the window: more rows of an append can never be read (prefill seeds
     # the last <= 128 rows; decode/verify commits use E <= 6 of them).
     assert (buffers["input.main_hidden"]["dtype"], buffers["input.main_hidden"]["shape"]) == ("bf16", [W, 15360])
@@ -193,12 +192,12 @@ def test_node_sequence_matches_forward_spec(inventory, plans, rank):
     # (a) append_main: main_proj rows + gather + main_norm, then the three rings + slot map.
     main_proj = nodes["window.main_proj"]
     assert (main_proj["kernel_id"], main_proj["inputs"], main_proj["outputs"]) == (
-        pl.MAIN_PROJ_KERNEL, ["input.main_hidden", "input.window_rows"], ["activation.window.main_x"])
+        pl.MAIN_PROJ_KERNEL, ["input.main_hidden"], ["activation.window.main_x"])
     assert main_proj["resident_views"] == [f"resident.mtp.0.main_proj.weight{r}", f"resident.mtp.0.main_proj.scale{r}",
                                            "resident.mtp.0.main_norm.weight"]
     append = nodes["window.append"]
     assert (append["kernel_id"], append["inputs"], append["outputs"]) == (
-        pl.WINDOW_APPEND_KERNEL, ["activation.window.main_x", "input.window_rows"], [])
+        pl.WINDOW_APPEND_KERNEL, ["activation.window.main_x"], [])
     assert append["mutable_state"] == ["state.dspark.kv.40", "state.dspark.kv.41", "state.dspark.kv.42",
                                        "state.dspark.slot_position"]
     assert append["resident_views"] == [f"resident.mtp.{s}.attn.{role}" for s in range(3)
@@ -284,9 +283,9 @@ def test_kernel_contracts_describe_the_plan_nodes(inventory, plans, rank):
     for node in plan["nodes"]:
         assert node["workspace_bytes"] == workspace[node["kernel_id"]]
     assert workspace[GLUE["experts"]] == 5 * 91_392                     # colsplit4 bytes per token x rows
-    # M3c: the TP4 head at five rows: FP32 input rows + the [4, 5, 32,320] FP32 gather staging
-    # (plugin.cpp tp4_lm_head_workspace_for(5)).
-    assert workspace[GLUE["lm_head"]] == 32 * 1024**2 + 5 * 5120 * 4 + 4 * 5 * 32_320 * 4
+    # The TP4 head at five rows (plugin.cpp tp4_lm_head_workspace_for(5)): the batched call's
+    # gather staging reuses the cuBLAS region after the GEMM, so no extra bytes (M5's pin).
+    assert workspace[GLUE["lm_head"]] == 32 * 1024**2 + 5 * 5120 * 4
     # M3b-glue's pinned values (runtime/backends/deepseek_v41_ffn/include/.../dspark_glue_plugin.hpp).
     assert workspace[pl.ROUTER_KERNEL] == 0                              # fused FP32 Gate + top-3, no cuBLAS
     assert workspace[pl.MAIN_PROJ_KERNEL] == 128 * 15360 + 128 * 480 + 4 * 128 * 1280 * 2 == 3_338_240

@@ -449,8 +449,19 @@ void test_owned_expert_ranges() {
   auto fixture = routed_fixture();
   auto result = candidate::project_model_plan_v1(fixture.plan, fixture.resident, pools, 1, 64);
   require(result.routed_domains[0].owned_expert_start == 4 &&
-              result.routed_domains[0].owned_expert_count == 3,
+              result.routed_domains[0].owned_expert_count == 3 &&
+              result.routed_domains[0].fixed_rows == 0,
           "an undeclared owned range differs from the whole domain");
+  // Fixed routed rows (routed_domains[].rows): the route buffers' rows, or nothing.
+  fixture.plan["routed_domains"][0]["rows"] = 1;
+  result = candidate::project_model_plan_v1(fixture.plan, fixture.resident, pools, 1, 64);
+  require(result.routed_domains[0].fixed_rows == 1 && result.routed_domains[1].fixed_rows == 0,
+          "fixed routed rows were not projected");
+  fixture.plan["routed_domains"][0]["rows"] = 2;
+  expect_rejected(fixture, "fixed rows differing from the route buffers accepted", pools);
+  fixture.plan["routed_domains"][0]["rows"] = 0;
+  expect_rejected(fixture, "zero fixed rows accepted", pools);
+  fixture = routed_fixture();
   fixture.plan["routed_domains"][0]["owned_expert_start"] = 5;
   fixture.plan["routed_domains"][0]["owned_expert_count"] = 2;
   result = candidate::project_model_plan_v1(fixture.plan, fixture.resident, pools, 1, 64);

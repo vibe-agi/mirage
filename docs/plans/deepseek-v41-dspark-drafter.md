@@ -288,13 +288,14 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   `experts`, `ffn_finish` → `draft_norm` → `lm_head` → `markov.0..4` → `finish`; schema 2 outputs
   `output.dspark.drafts` i64 [5], `output.dspark.confidence` f32 [5]. **Positions:** no position buffer;
   `ResidentLaunchV1.position` = the anchor P (the last committed row, the official `start_pos`),
-  `ResidentLaunchV1.tokens` = B = 5 for every node (*changed by M3c*: the ModelRuntime reads `tokens × top_k`
-  route ids of each routed node and caps a step at the route buffers' rows, so `tokens` is the block row
-  count, as in the target's Plans); E = valid rows of `input.main_hidden` (capacity W = 128: prefill seeds
-  its last ≤ 128 rows through the same step; decode/verify commits use E ≤ 6) travels in the input buffer
-  `input.window_rows` (i64 [1]), read by `window.main_proj` and `window.append` only; row i is position
-  P−E+1+i, ring slot q mod 128, `state.dspark.slot_position[s]` = q + 1 (0 = empty, so zero-initialized
-  state is all-invalid); block rows at P+1..P+5. **State:** `state.dspark.kv.{40,41,42}` BF16 [128, 512] + the slot map i64 [128]
+  `ResidentLaunchV1.tokens` = E = valid rows of `input.main_hidden` (capacity W = 128: prefill seeds its last
+  ≤ 128 rows through the same step; decode/verify commits use E ≤ 6); row i is position P−E+1+i, ring slot
+  q mod 128, `state.dspark.slot_position[s]` = q + 1 (0 = empty, so zero-initialized state is all-invalid);
+  block rows at P+1..P+5. *M3c:* the ModelRuntime reads `tokens × top_k` route ids of a routed node and caps
+  a step at the route buffers' rows, so every drafter domain declares `routed_domains[].rows = 5` (the
+  fixed-rows domain mode, Plan schema 2 optional field): the Runtime routes 5 × 3 ids and launches the
+  Expert node (and the store's Window) with `tokens = 5` whatever E is, and bounds a step's `tokens` by the
+  largest input capacity (W). **State:** `state.dspark.kv.{40,41,42}` BF16 [128, 512] + the slot map i64 [128]
   = 394,240 B per slot, session-state like the target's rings. **Operands:** M2's `plan-stub.json` list in
   pack order as an exact prefix, then the two shared target views (`resident.embed.weight.rank{r}` BF16,
   `resident.head.weight.rank{r}` FP32 — the target Plan's descriptors): the Plan validator closes node
@@ -330,11 +331,15 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
     with `shared_operands`; `--phase tp4-dspark-bind --ceiling <bytes>` writes `binding.json` (every file
     hashed) and `activation.json` (1 session, the Plan's positions, pool `dspark-routed` = 384 slots
     prewarmed, demand 15, io-uring depth 384, retained-FD). Module `deepseek_v41_dspark_activation.py`.
-  - **Row contract.** `launch.tokens` = B = 5 for every node; E in `input.window_rows` (above). The plugin
-    admits capacity 5 for the reused glue (`supported_capacity`, small workspace formulas, `ffn_layer` < 43,
-    `output_count == 0` with null `outputs`), and the TP4 head at 5 rows runs one `cublasGemmEx(T, N, 32320,
-    5, 5120)` into a `[4, 5, 32320]` FP32 staging, the in-place all-gather and four 2D copies into the logits
-    (workspace 32 MiB + 5·5120·4 + 4·5·32320·4; the one-row path is byte-for-byte unchanged).
+  - **Row contract.** M3a's: `launch.tokens` = E for every node; the routed domains declare `rows = 5`
+    (above), so M3b's kernels (host-side E from `tokens`) and M5's reserve pin (no new buffer, no new
+    workspace) stand. The plugin admits capacity 5 for the reused glue and runs its 5 buffer rows whatever
+    `tokens` is (`dspark_glue_node`: `supported_capacity`, `launch_shape` with 1 ≤ E ≤ 128, the local-mode
+    one-token rule, small workspace formulas, `ffn_layer` < 43, `output_count == 0` with null `outputs`);
+    the TP4 head at 5 rows runs one `cublasGemmEx(T, N, 32320, 5, 5120)` into a temporary `[4, 5, 32320]`
+    layout of the logits buffer, the in-place all-gather, one copy into the cuBLAS region (free after the
+    GEMM) and four 2D copies back into the logits rows (workspace unchanged at 32 MiB + 5·5120·4; the
+    one-row path is byte-for-byte unchanged).
   - **Runtime API** (`serve/dspark_drafter.hpp`): `activate_drafter({activation.json, rank, shared, bank_states,
     bank_budget}, registry, platform, experts, resident)` = `activate_model_package` with a conversation bank
     of one drafter state per resident target slot (394,240 B each); `DsparkDrafter(runtime, DeviceCopy)` opens
