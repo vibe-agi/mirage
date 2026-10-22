@@ -202,7 +202,7 @@ kernels::SharedWeights shared_quarter(const void* const* operands, bool quarters
           at(3, down / 32 * 72), at(4, up * 5120),     at(5, up / 32 * 160)};
 }
 
-// M13 MIRAGE_V41_SHARED_SPLIT: the shared up split `low` of a multi-row step
+// M13 MIRAGE_V41_COLSPLIT4_SHARED_SPLIT: the shared up split `low` of a multi-row step
 // of the target (mxfp4_colsplit_v41.cuh, shared_up_count): ranks 0 / 1 read
 // 25 % more routed up bytes than ranks 2 / 3 (the packed 640 / 512 columns),
 // so they take fewer of the replicated shared Expert's W1 / W3 rows. Unset:
@@ -240,7 +240,7 @@ SharedSplit parse_shared_split(const char* text) noexcept {
   }
   if (!ok) {
     std::fprintf(stderr,
-                 "V4.1 colsplit4: MIRAGE_V41_SHARED_SPLIT=%s refused (want 0 or seven multiples of 32 in [0, 576] "
+                 "V4.1 colsplit4: MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=%s refused (want 0 or seven multiples of 32 in [0, 576] "
                  "for rows 2..8); the even quarter runs\n",
                  text);
     return even_split();
@@ -249,7 +249,7 @@ SharedSplit parse_shared_split(const char* text) noexcept {
 }
 const SharedSplit& shared_split() noexcept {
   static const SharedSplit split = [] {
-    const SharedSplit value = parse_shared_split(std::getenv("MIRAGE_V41_SHARED_SPLIT"));
+    const SharedSplit value = parse_shared_split(std::getenv("MIRAGE_V41_COLSPLIT4_SHARED_SPLIT"));
     const auto& l = value.low;
     std::fprintf(stderr, "V4.1 colsplit4 shared up split (rows 2..8, ranks 0/1 rows): %u,%u,%u,%u,%u,%u,%u\n", l[2],
                  l[3], l[4], l[5], l[6], l[7], l[8]);

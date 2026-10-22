@@ -28,7 +28,7 @@
 //     row bit-identical to its one-token result). The verify span (M10)
 //     passes its w consecutive rows in inputs[0..2] rows 0..w-1. M13: the
 //     shared Expert's W1 / W3 rows are split per w so ranks 0 / 1 (25 % more
-//     routed up columns) take fewer of them (MIRAGE_V41_SHARED_SPLIT, the
+//     routed up columns) take fewer of them (MIRAGE_V41_COLSPLIT4_SHARED_SPLIT, the
 //     plugin's table; "0" = the even quarters); same bits for every split.
 //   * drafter domains (layers 40..42, 128 experts, top-3; the six shared
 //     operands are THIS RANK's row quarters [576, 5120] / [18, 160] /

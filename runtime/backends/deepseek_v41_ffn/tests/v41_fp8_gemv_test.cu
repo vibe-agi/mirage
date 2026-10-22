@@ -419,7 +419,7 @@ void run_case(const Shape& shape, CUfunction aot, const Case& item, std::uint64_
   check(cudaMemsetAsync(got.data, 0x5a, out_bytes, stream), "memset got");
   launch_aot(aot, shape, a.ptr(), b.ptr(), ref.ptr(), sa.ptr(), sb.ptr(), stream);
   // shared_up / shared_down also run as the two TP2 column halves the
-  // MIRAGE_V41_SHARED_SPLIT path launches (B rows and B scale rows offset,
+  // MIRAGE_V41_COLSPLIT4_SHARED_SPLIT path launches (B rows and B scale rows offset,
   // C offset); their concatenation must equal the cubin's full output too.
   const bool split = (shape.k == 5120 && shape.n == 2304) || (shape.k == 2304 && shape.n == 5120);
   if (split && (seed & 1) != 0) {
