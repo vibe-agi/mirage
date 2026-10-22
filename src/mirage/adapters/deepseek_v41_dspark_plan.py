@@ -92,10 +92,9 @@ NEW_KERNELS = (EMBEDDING_KERNEL, MAIN_PROJ_KERNEL, WINDOW_APPEND_KERNEL, ATTENTI
                ROUTER_KERNEL, MARKOV_KERNEL, CONFIDENCE_KERNEL)
 
 # The plugin's workspace formulas (runtime/backends/deepseek_v41_ffn/src/plugin.cpp):
-# small_blas_workspace, router_workspace_for(tokens) = blas + tokens * 4,608,
-# mxfp4_colsplit4_workspace_bytes_per_token, TP4 lm_head = 32 MiB cuBLAS + FP32 rows.
+# small_blas_workspace, mxfp4_colsplit4_workspace_bytes_per_token, TP4 lm_head =
+# 32 MiB cuBLAS + FP32 rows. The glue kernels (dspark_glue_plugin.hpp) use no cuBLAS.
 _SMALL_BLAS = 4 * 1024**2
-_ROUTER_PER_ROW = 4_608
 _EXPERT_PER_ROW = 91_392
 _LM_HEAD_BLAS = 32 * 1024**2
 _ATTENTION_WORKSPACE = 8 * 1024**2        # the target's window attention value (tokens 1, 2)
@@ -117,28 +116,34 @@ def _fp8_row_bytes(width: int) -> int:
 def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry) -> dict[str, int]:
     """Explicit per-node workspace of every drafter kernel (Memory Rule H1/H3).
 
-    Reused kernels follow the plugin's own formulas at the drafter's row counts;
-    new kernels declare rows x per-row scratch. Provisional until M3b's plugin pins
-    them: the Plugin rejects any other value at node validation, as for the target.
+    Reused kernels follow the plugin's own formulas at the drafter's row counts.
+    The glue kernels' values are PINNED by M3b's plugin (dspark_glue_plugin.hpp:
+    ``dspark_*_workspace_bytes``; the Plugin rejects any other value at node
+    validation, as for the target); the window kernels' values are provisional
+    until M3b-attn pins them.
     """
     rows, window, hidden = geo.block_size, geo.window, geo.hidden
     return {
         EMBEDDING_KERNEL: 0,
-        # act_quant of the E <= W input rows + the gathered BF16 [W, hidden] staging.
-        MAIN_PROJ_KERNEL: _SMALL_BLAS + window * _fp8_row_bytes(geo.main_hidden_width)
-        + window * hidden * 2,
+        # M3b-glue: act_quant of the W input rows (FP8 values + one UE8M0 byte per
+        # 32-block, the admitted twin's layout) + the gathered BF16 [WORLD, W, hidden/4]
+        # staging of the row quarters (3,338,240 B). No cuBLAS: the FP8 GEMM is its own.
+        MAIN_PROJ_KERNEL: window * geo.main_hidden_width + window * (geo.main_hidden_width // _FP8_BLOCK)
+        + WORLD * window * (hidden // WORLD) * 2,
         # act_quant of main_x rows + FP32 kv rows of every stage before their act_quant.
         WINDOW_APPEND_KERNEL: _SMALL_BLAS + window * _fp8_row_bytes(hidden)
         + geo.stages * window * geo.head_dim * 4,
         ATTENTION_KERNEL: _ATTENTION_WORKSPACE,
         FFN_PREPARE_KERNEL: _FFN_PREPARE_WORKSPACE,
-        ROUTER_KERNEL: _SMALL_BLAS + rows * _ROUTER_PER_ROW,
+        # M3b-glue: the FP32 Gate GEMV and the top-3 are one kernel (no cuBLAS logits).
+        ROUTER_KERNEL: 0,
         EXPERT_KERNEL: rows * _EXPERT_PER_ROW,
         FFN_FINISH_KERNEL: 0,
         HEAD_NORM_KERNEL: 0,
         LM_HEAD_KERNEL: _LM_HEAD_BLAS + rows * hidden * 4,
-        # FP32 embed row, the FP32 bias partials' argmax tree and the 4 x 16 B gather.
-        MARKOV_KERNEL: _SMALL_BLAS + geo.markov_rank * 4 + WORLD * 16,
+        # M3b-glue: 505 x 8 B (max, index) block partials padded to 4,096 + the
+        # WORLD x 8 B gather slots padded to 256 (4,352 B).
+        MARKOV_KERNEL: 4_096 + 256,
         CONFIDENCE_KERNEL: 0,
     }
 
