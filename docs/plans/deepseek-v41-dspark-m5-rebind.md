@@ -123,7 +123,8 @@ RD=runtime/experiments/deepseek_v41/tp4/rederive_profile.py
 ## 5. Procedure
 
 Steps 2–9 run on every host in parallel (rank 0 last to start, as the frontend host). The service is stopped in
-step 1 and started in step 11; expect 20–30 min of downtime (two 5 GB hashes of the resident pack per host).
+step 1 and started in step 11; expect 20–30 min of downtime (three 5 GB hashes of the resident pack per host,
+one header scan of the source per phase, plus the ~4 min restart).
 
 **1. Stop the service** (operator session): `bash runtime/experiments/deepseek_v41/tp4/tp4.sh "$CONF" stop`
 (rank 0's user unit and the three follower containers; the TP2×PP2 rollback containers stay untouched).
@@ -165,7 +166,8 @@ rm "$STAGE"/{control.json,mounts.json,memory-budget.json,tp4-profile.json,activa
 py $BP --phase tp4-prepare --build-plan "$BUILD_PLAN" --rank $r --output "$STAGE" --source "$SOURCE"
 ```
 
-**6. Reseal the Resident Package** (no source payload reads; hashes the 5 GB pack once):
+**6. Reseal the Resident Package** (no source payload reads; hashes the 5 GB pack twice, before and after the
+index rewrite; step 8 hashes it a third time — ~15 GB of local reads per host in all):
 
 ```sh
 py $BP --phase tp4-reseal-resident --build-plan "$BUILD_PLAN" --rank $r --output "$STAGE" --source "$SOURCE" \
@@ -183,14 +185,21 @@ identically, model.index.json, mounts.json, memory-budget.json, tp4-profile.json
 PACK=$(python3 -c "import json;print([m for m in json.load(open('$SNAP/mounts.json'))['mounts'] if m['target'].endswith('experts.pack')][0]['source'])")
 ENGRAM=()
 [ $r = 0 ] && ENGRAM=(--shard-receipt "$RECEIPT" --engram-host-dir "$(python3 -c "import json,os;print(os.path.dirname([m for m in json.load(open('$SNAP/mounts.json'))['mounts'] if 'artifacts/' in m['target']][0]['source']))")")
+MEM_TOTAL=$(python3 -c "import json;print(json.load(open('$SNAP/tp4-profile.json'))['derivation_inputs']['mem_total_bytes'])")
 py $BP --phase tp4-assemble --build-plan "$BUILD_PLAN" --rank $r --output "$STAGE" --source "$SOURCE" \
    --expert-index "$STAGE/model/experts/rank$r/index.json" --expert-pack "$PACK" \
-   --mem-total 130560000000 "${ENGRAM[@]}"          # --dspark-reserve defaults to the M5 pin
+   --mem-total "$MEM_TOTAL" "${ENGRAM[@]}"          # the deployed pin (130560000000); --dspark-reserve defaults to the M5 pin
 py $RD check "$STAGE" "$SNAP"                       # profile delta; admission "skipped" until step 8
 ```
 
-**8. Re-bind inside a container with mounts.json applied** (the Expert pack and Engram shards are accepted by
-inode identity from the old binding; the resident pack is re-hashed; writes binding.json and activation.json):
+**8. Re-bind inside a container with mounts.json applied** (writes binding.json and activation.json). The
+Expert pack and rank 0's Engram shards (77 GB+) are not re-hashed: `--prior-binding` takes the (sha256, bytes,
+inode identity) rows out of the old receipt's `files` list (`_prior_records`: no re-stat of the old stage, no
+root check) and `bind_with_inheritance` accepts a large payload only if its current identity equals such a row.
+The identities match because the same host files are bind-mounted (same device, inode, mtime, ctime); the
+resident pack is a new inode in the copied stage and is re-hashed (its role is always hashed anyway). Small
+files are hashed. A "large payload is not a previously verified inode" refusal means a mount source differs
+from the deployed stage's mounts.json: stop and compare.
 
 ```sh
 MOUNTS=$(python3 -c "
@@ -244,6 +253,11 @@ here the stages change, so run them explicitly):
 
 - Each rank's start log: `V4.1 TP4 rank r Rule H: mem_total=130560000000 … fixed_steady=28385634447` (rank 0;
   `27314256015` ranks 1–3) `… expert_slots=15360+384 … headroom=4420843889` (rank 0; `6492222321` ranks 1–3).
+- What `check` cannot see and the serve/frontend verify at start: the serve accepts `MIRAGE_SESSION_RESIDENT_STATES=3`
+  (fails: "V4.1 TP4 serves 3 resident banks …"), the session has four outputs (M6 serve on M6 stages; an old
+  serve or an old stage fails "V4.1 session service ports differ"), and the frontend starts with
+  `MIRAGE_CURSOR_MAX_ACTIVE=3` accepted (`resolve_active_limit` rejects a limit above the bank count: a stale
+  `frontend-config.json` from before `tp4.sh prepare` fails here). `/healthz` ok implies all three.
 - `tp4.sh "$CONF" status`: MemAvailable ≥ 16 GiB on every rank after the first warm prompt; compare rank 0 with
   the value recorded in step 1 (expected ≈ +1.0 GB).
 - `autoresearch/harness.py measure --label m5-rebind` (output identity vs `reference_outputs.json`, tool call,
@@ -257,13 +271,16 @@ here the stages change, so run them explicitly):
 The old stages were never modified, so rollback is a pointer flip:
 
 ```sh
-tp4.sh "$CONF" stop
-# every host: pre-M5 serve and target from the snapshot
-cp -p "$SNAP/serve" "$REL/serve" && cp -p "$SNAP/target.json" "$REL/target.json"
+# operator session (tp4.sh runs locally, as redeploy.sh runs it)
+bash runtime/experiments/deepseek_v41/tp4/tp4.sh "$CONF" stop
+# every host: the pre-M5 serve and target from the snapshot
+ssh null@$h "cp -p $SNAP/serve $REL/serve && cp -p $SNAP/target.json $REL/target.json"
 # tp4.conf: STAGES back to /home/null/tp4-deploy/rank{0..3}
-# the pre-M5 launcher (env 4 banks, MAX_ACTIVE 4): tp4.sh from the pre-M5 commit (44da6ab), e.g. a checkout of it
-git -C "$SRC" show 44da6ab:runtime/experiments/deepseek_v41/tp4/tp4.sh > /home/null/mirage-tp4/tp4-pre-m5.sh
-bash /home/null/mirage-tp4/tp4-pre-m5.sh "$CONF" remove; bash … prepare; bash … create; start as in step 10
+# the pre-M5 launcher (rank env 4 banks, MIRAGE_CURSOR_MAX_ACTIVE 4), materialized from the integrator's
+# checkout (the host trees are patch-synced and need not carry the commit):
+git show 44da6ab:runtime/experiments/deepseek_v41/tp4/tp4.sh > "$SCRATCH/tp4-pre-m5.sh"
+bash "$SCRATCH/tp4-pre-m5.sh" "$CONF" remove && bash "$SCRATCH/tp4-pre-m5.sh" "$CONF" prepare && \
+  bash "$SCRATCH/tp4-pre-m5.sh" "$CONF" create          # then drop caches and start as in step 10.5
 ```
 
 Do not copy snapshot documents back into `$OLD`: it was never changed (copying would give its small files new
