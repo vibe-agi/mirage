@@ -26,6 +26,17 @@ COMMAND=$2
 # shellcheck source=/dev/null
 source "$CONF"
 EXTRA_RANK_ENV=("${EXTRA_RANK_ENV[@]:-}")  # optional per-rank env (autoresearch: e.g. MIRAGE_RUNTIME_STEP_TIMING=2)
+# Resident 1M-position banks per rank = the frontend's concurrent sessions. The
+# serve pins the count (M5: 3; the pre-M5 serve/stages: 4), so the conf names the
+# deployment's value; default = the M5 stages.
+RESIDENT_STATES=${RESIDENT_STATES:-3}
+# Optional extra docker --mount specs for every rank container (the only
+# writable path otherwise is the 256 MB /tmp tmpfs). The M1 main_hidden trace
+# (docs/plans/deepseek-v41-dspark-m1-trace.md) uses one writable bind mount:
+#   EXTRA_RANK_MOUNTS=("type=bind,src=/home/null/mirage-tp4/trace,dst=/home/null/mirage-tp4/trace")
+# The source directory must exist on every host (docker create refuses a
+# missing bind source) and be writable by uid 1000.
+EXTRA_RANK_MOUNTS=("${EXTRA_RANK_MOUNTS[@]:-}")
 for name in GENERATION RELEASE_DIR IMAGE NCCL_LIB_DIR NCCL_LIB_SHA256 PORT SERVER_ADDR UNIT \
             FRONTEND_RUNTIME_DIR TOKENIZER API_KEY_FILE CURRENT_UNIT CURRENT_FRONTEND; do
   [ -n "${!name:-}" ] || { echo "tp4: $name is not set in $CONF" >&2; exit 2; }
@@ -160,16 +171,16 @@ prepare() {
   # Rank 0: the frontend (today's shape) and its backend wrapper.
   local config
   config=$(python3 - "$RELEASE_DIR" "$FRONTEND_RUNTIME_DIR" "$TOKENIZER" "$API_KEY_FILE" "$SERVER_ADDR" \
-           "$CURSOR_QUANTUM" "$CURSOR_DUTY_PERCENT" <<'PY'
+           "$CURSOR_QUANTUM" "$CURSOR_DUTY_PERCENT" "$RESIDENT_STATES" <<'PY'
 import json, sys
-release, runtime, tokenizer, api_key, address, quantum, duty = sys.argv[1:8]
+release, runtime, tokenizer, api_key, address, quantum, duty, banks = sys.argv[1:9]
 print(json.dumps({
     "argv": [runtime + "/ld-linux-aarch64.so.1", "--inhibit-cache", "--library-path", runtime,
              release + "/mirage-model-server"],
     "environment": {
         "LANG": "C", "PATH": "/usr/bin:/bin", "SERVER_ADDR": address, "MIRAGE_FRONTEND": "deepseek-v4.1",
         "MIRAGE_BACKEND": release + "/attach-tp4", "MIRAGE_TOKENIZER": tokenizer,
-        "MIRAGE_CURSOR_BACKEND": "1", "MIRAGE_CURSOR_MAX_ACTIVE": "4", "MIRAGE_CURSOR_JOINT_ROWS": "0",
+        "MIRAGE_CURSOR_BACKEND": "1", "MIRAGE_CURSOR_MAX_ACTIVE": banks, "MIRAGE_CURSOR_JOINT_ROWS": "0",
         "MIRAGE_CURSOR_PREFILL_SCHEDULING": "fixed", "MIRAGE_CURSOR_QUANTUM": quantum,
         "MIRAGE_CURSOR_PREFILL_DUTY_PERCENT": duty, "MIRAGE_CURSOR_READY_S": "1800",
         "MIRAGE_CURSOR_QUEUE_S": "5", "MIRAGE_CURSOR_OPERATION_S": "3600", "MIRAGE_CURSOR_REQUEST_S": "3600",
@@ -230,12 +241,13 @@ for m in json.load(open(os.path.join(stage, "mounts.json")))["mounts"]:
              /usr/lib/aarch64-linux-gnu/libnl-route-3.so.200 /usr/lib/aarch64-linux-gnu/libmlx5.so.1.24.50.0; do
     argv+=(--mount "type=bind,src=$lib,dst=$lib,readonly")
   done
+  for mount in "${EXTRA_RANK_MOUNTS[@]}"; do [ -n "$mount" ] && argv+=(--mount "$mount"); done
   argv+=(--device=/dev/infiniband/rdma_cm --device=/dev/infiniband/uverbs0 --device=/dev/infiniband/uverbs1
          --device=/dev/infiniband/uverbs2 --device=/dev/infiniband/uverbs3
          "--env-file=$RELEASE_DIR/tp4-ring.env")
   local env
   for env in "MIRAGE_V41_TP_WORLD=4" "MIRAGE_V41_TP_RANK=$r" "MIRAGE_TARGET_MANIFEST=$RELEASE_DIR/target.json" \
-             MIRAGE_SESSION_RESIDENT_STATES=4 MIRAGE_V41_RESIDENT_STATES=4 MIRAGE_SESSION_SIDE_SLOTS=0 \
+             "MIRAGE_SESSION_RESIDENT_STATES=$RESIDENT_STATES" "MIRAGE_V41_RESIDENT_STATES=$RESIDENT_STATES" MIRAGE_SESSION_SIDE_SLOTS=0 \
              MIRAGE_SESSION_AUX_POSITIONS=0 MIRAGE_V41_CURSOR_STDIO=1 MIRAGE_V4_SAMPLER_EAGER=1 \
              MIRAGE_V41_LOOKAHEAD=0 MIRAGE_V41_PREFILL_LOOKAHEAD=0 MIRAGE_V41_CED=1 MIRAGE_V41_PREFILL_OVERLAP=1 \
              MIRAGE_V41_JOINT_ROWS=0 MIRAGE_V41_SPECULATE=0 MIRAGE_V41_NVFP4_PAIRED_GATHERED_QUANT=0 \

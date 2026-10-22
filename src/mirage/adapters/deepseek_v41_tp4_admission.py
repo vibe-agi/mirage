@@ -16,8 +16,12 @@ from ..errors import MirageError
 WORLD, LAYERS, EXPERTS = 4, 40, 384
 EXPERT_BLOCKS = LAYERS * EXPERTS
 STREAM_SLOTS = EXPERTS  # tp4::stream_slots: one layer (keeps the write-combined Arena)
-DEMAND_SLOTS = 1 + LAYERS  # tp4::demand_slots: the decode's own + one per prepared Expert Window
+VERIFY_SPAN_SETS = 3  # tp4::verify_span_sets: pipelined verify-span Lease sets (span_sets = free - 1)
+DEMAND_SLOTS = 1 + LAYERS + VERIFY_SPAN_SETS  # tp4::demand_slots: decode's own + Windows + span sets
 MINIMUM_SLOTS = EXPERTS  # one layer (the C++ check compares minimum_slots with stream_slots)
+RESIDENT_STATES = 3  # tp4::resident_states: three resident 1M banks (M5)
+DSPARK_RESERVE_BYTES = 2_368_809_576  # tp4::dspark_reserve_bytes (deepseek_v41_tp_profile.TP4_DSPARK_RESERVE_BYTES)
+DSPARK_RESERVE_TERM = "dspark_drafter_reserve"
 POSITIONS = 1_048_576
 HOSTS = ("spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4")
 KERNEL_ID = "deepseek_v41.fp4_routed_expert.colsplit4.v1"
@@ -235,7 +239,13 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
              collectives["bytes"] >= R4_STAGING_BYTES, "budget must declare cuda_context_collectives")
     bank = _term(budget, "runtime_state_bank")
     _require(bank is not None and bank["steady_state"] is True and bank["bytes"] > 0 and
-             profile["side_slots"] == 0, "TP4 serves four resident banks (runtime_state_bank, side_slots=0)")
+             profile["side_slots"] == 0 and profile["resident_states"] == RESIDENT_STATES,
+             f"TP4 serves {RESIDENT_STATES} resident banks (runtime_state_bank, resident_states, side_slots=0)")
+    reserve = _term(budget, DSPARK_RESERVE_TERM)
+    _require(reserve is not None and reserve["steady_state"] is True and
+             reserve["bytes"] == DSPARK_RESERVE_BYTES ==
+             profile["derivation_inputs"]["dspark_reserve_bytes"] == profile["totals"]["dspark_reserve_bytes"],
+             f"TP4 budget must reserve {DSPARK_RESERVE_BYTES} B for the DSpark drafter ({DSPARK_RESERVE_TERM})")
     engram = _term(budget, "engram_row_cache")
     _require(engram is not None and engram["bytes"] == (ENGRAM_ROW_CACHE_BYTES if rank == 0 else 0),
              "Engram row cache term differs (rank 0 only)")

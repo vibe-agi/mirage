@@ -368,13 +368,27 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
   require(collectives != nullptr && collectives->at("steady_state") == true &&
               u64(collectives->at("bytes"), "collectives") >= tp4::r4_staging_bytes,
           "memory budget must declare cuda_context_collectives covering the R4 staging (world x 8 MiB)");
-  // Four resident 1,048,576-position banks (the cursor frontend's four
-  // histories; world 4 has no parked side-slot mode).
+  // tp4::resident_states resident 1,048,576-position banks (the cursor
+  // frontend's histories; world 4 has no parked side-slot mode).
   const auto* bank = term(budget, "runtime_state_bank");
   // (side_positions stays positive: deepseek_v41_memory_budget requires it.)
   require(bank != nullptr && bank->at("steady_state") == true && u64(bank->at("bytes"), "runtime_state_bank") > 0 &&
-              u64(profile.at("side_slots"), "side_slots") == 0,
-          "TP4 serves four resident banks: the budget needs runtime_state_bank (resident_states=4) and side_slots=0");
+              u64(profile.at("side_slots"), "side_slots") == 0 &&
+              u64(profile.at("resident_states"), "resident_states") == tp4::resident_states,
+          "TP4 serves " + std::to_string(tp4::resident_states) +
+              " resident banks: the budget needs runtime_state_bank, resident_states=" +
+              std::to_string(tp4::resident_states) + " and side_slots=0");
+  // M5: the DSpark drafter reserve, the pinned value, recorded consistently in
+  // the budget, the derivation inputs and the totals.
+  const auto* reserve = term(budget, tp4::dspark_reserve_term);
+  require(reserve != nullptr && reserve->at("steady_state") == true &&
+              u64(reserve->at("bytes"), "dspark_drafter_reserve") == tp4::dspark_reserve_bytes &&
+              u64(profile.at("derivation_inputs").at("dspark_reserve_bytes"), "dspark_reserve_bytes") ==
+                  tp4::dspark_reserve_bytes &&
+              u64(profile.at("totals").at("dspark_reserve_bytes"), "totals dspark_reserve_bytes") ==
+                  tp4::dspark_reserve_bytes,
+          "TP4 budget must reserve " + std::to_string(tp4::dspark_reserve_bytes) + " B for the DSpark drafter (" +
+              std::string(tp4::dspark_reserve_term) + ")");
   const auto* engram_term = term(budget, "engram_row_cache");
   require(engram_term != nullptr &&
               u64(engram_term->at("bytes"), "engram_row_cache") == (rank == 0 ? tp4::engram_row_cache_bytes : 0),

@@ -116,6 +116,15 @@ target_include_directories(mirage_deepseek_v41_span_head_layout_test PRIVATE ${C
 target_compile_options(mirage_deepseek_v41_span_head_layout_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_deepseek_v41_span_head_layout_test COMMAND mirage_deepseek_v41_span_head_layout_test)
 
+# M1 DSpark target trace writer (main_hidden_trace.hpp): header, record and
+# token-record byte layout, rotation, fail-closed prefix checks; host only.
+add_executable(mirage_deepseek_v41_main_hidden_trace_test tests/main_hidden_trace_test.cpp)
+target_compile_features(mirage_deepseek_v41_main_hidden_trace_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_main_hidden_trace_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(mirage_deepseek_v41_main_hidden_trace_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_main_hidden_trace_test COMMAND mirage_deepseek_v41_main_hidden_trace_test)
+set_tests_properties(mirage_deepseek_v41_main_hidden_trace_test PROPERTIES TIMEOUT 30)
+
 add_executable(mirage_deepseek_v41_joint_decode_driver_test tests/joint_decode_driver_test.cpp)
 target_link_libraries(mirage_deepseek_v41_joint_decode_driver_test PRIVATE mirage_deepseek_v41_prefill_driver)
 target_compile_options(mirage_deepseek_v41_joint_decode_driver_test PRIVATE -Wall -Wextra -Wpedantic -Werror)

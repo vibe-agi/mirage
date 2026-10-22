@@ -65,6 +65,20 @@ Re-derive the four rank profiles and re-bind the stages: `RESIDENT_STATES` 4 →
 `demand_slots` change (snapshots first). Rank 0 must stay ≥ 16 GiB MemAvailable after warm-up with the
 drafter loaded.
 
+*Decided and coded (M5, branch `dspark/m5-rebudget`; runbook `deepseek-v41-dspark-m5-rebind.md`):* 3 banks;
+`DEMAND_SLOTS` 44 (= 1 + 40 Windows + 3 verify-span sets: `span_sets()` = free − 1); `dspark_drafter_reserve`
+= **2,368,809,576 B on every rank** (`deepseek_v41_dspark_reserve_bytes`: M2 pack device image 263.2 MB +
+384-block arena 1,939.3 MB + page table + the drafter ModelRuntime's bank at 3 slots 95.2 MB + the M6
+`main_hidden` export 3.9 MB + 64 MiB margin; rank-identical because the arena is slot-padded and every dense
+view is an even quarter), pinned as `TP4_DSPARK_RESERVE_BYTES` / `tp4::dspark_reserve_bytes` and required by
+both admissions together with `resident_states` = 3. Rule H ledger: rank 0 headroom 3.40 → 4.42 GB, ranks 1–3
+5.47 → 6.49 GB (+1.02 GB each: one bank frees 3.39 GB); projected rank-0 MemAvailable ≈ 16 GiB + 1.8 GB after
+warm-up (calibrated on today's 0.8 GiB), 2 banks would give ≈ +5.2 GB. The `equal(...)` checks in
+`pipeline_environment` are the TP2×PP2 pipeline's and stay at 4; the TP4 check is `tp4::resident_states`. The
+M6 Plan change forces a Resident index reseal (`build_package.py --phase tp4-reseal-resident`, no payload
+reads) and a new frozen Build plan; the stages are re-bound as copies so the deployed ones stay intact for
+rollback.
+
 ## 3. Work breakdown
 
 | id | work | depends on | gate |

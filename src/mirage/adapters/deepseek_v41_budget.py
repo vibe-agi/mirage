@@ -465,7 +465,11 @@ def deepseek_v41_memory_budget(
     if world == 4 or dspark_reserve_bytes:
         terms.append(budget_term(
             "dspark_drafter_reserve", dspark_reserve_bytes, source="declared", loader_ledger=False,
-            note="DSpark drafter package (T-B): 384 colsplit4 blocks + dense; 0 until M8 sizes it"))
+            note="DSpark drafter (T-B, M5): the dspark package's resident device image + its "
+            "384-block colsplit4 Expert arena (no stream ring) + page table + the drafter "
+            "ModelRuntime's resident state bank (per-slot rings x resident states, 2 x max node "
+            "workspace, 16 MiB metadata) + the target's main_hidden export (128 x 15360 BF16) + "
+            "an explicit scratch margin; deepseek_v41_dspark_plan.deepseek_v41_dspark_reserve_bytes"))
     budget = {
         "schema_version": 1,
         "kind": MEMORY_BUDGET_KIND_V1,

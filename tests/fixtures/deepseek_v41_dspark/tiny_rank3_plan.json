@@ -620,7 +620,7 @@
   "accumulation_dtype": "fp32",
   "checkpoint_storage_dtype": "fp8-fp4-mixed",
   "compute_dtype": "bf16",
-  "graph_sha256": "cc108b291d1385e8fcdf4f5c23c25929184cae64d5f3d99d96d118979cb3167a",
+  "graph_sha256": "ece27bdf3ce027719ee82af38b14e708eb12136710cb7e7fa3cde3abf4ed2a8f",
   "graph_variant": "deepseek-v41-flash-1017-dspark-draft-tp4-rank3",
   "kernel_plugin_abi": 1,
   "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -657,7 +657,7 @@
     "resident.mtp.0.main_norm.weight"
    ],
    "workspace_alignment": 256,
-   "workspace_bytes": 4322304
+   "workspace_bytes": 124160
   },
   {
    "dependencies": [
@@ -802,7 +802,7 @@
     "resident.mtp.0.ffn.gate.bias"
    ],
    "workspace_alignment": 256,
-   "workspace_bytes": 4217344
+   "workspace_bytes": 0
   },
   {
    "dependencies": [
@@ -926,7 +926,7 @@
     "resident.mtp.0.markov_head.head.weight.rank3"
    ],
    "workspace_alignment": 256,
-   "workspace_bytes": 4194400
+   "workspace_bytes": 4352
   },
   {
    "dependencies": [
@@ -951,7 +951,7 @@
     "resident.mtp.0.markov_head.head.weight.rank3"
    ],
    "workspace_alignment": 256,
-   "workspace_bytes": 4194400
+   "workspace_bytes": 4352
   },
   {
    "dependencies": [
@@ -976,7 +976,7 @@
     "resident.mtp.0.markov_head.head.weight.rank3"
    ],
    "workspace_alignment": 256,
-   "workspace_bytes": 4194400
+   "workspace_bytes": 4352
   },
   {
    "dependencies": [
@@ -1001,7 +1001,7 @@
     "resident.mtp.0.markov_head.head.weight.rank3"
    ],
    "workspace_alignment": 256,
-   "workspace_bytes": 4194400
+   "workspace_bytes": 4352
   },
   {
    "dependencies": [
@@ -1026,7 +1026,7 @@
     "resident.mtp.0.markov_head.head.weight.rank3"
    ],
    "workspace_alignment": 256,
-   "workspace_bytes": 4194400
+   "workspace_bytes": 4352
   },
   {
    "dependencies": [

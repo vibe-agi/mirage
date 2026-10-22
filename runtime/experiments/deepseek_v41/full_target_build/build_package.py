@@ -54,7 +54,7 @@ from mirage.model_package import (
     describe_model_runtime_package,
     verify_model_package,
 )
-from mirage.resident_build import ResidentBuildContract, compile_resident_package
+from mirage.resident_build import ResidentBuildContract, compile_resident_package, reseal_resident_package
 from mirage.rule_h import derive_rule_h, read_mem_total
 from runtime.experiments.deepseek_v41.full_target_build.plan_build import (
     OWNERS,
@@ -579,6 +579,12 @@ def run(args):
 #   tp4-assemble  colsplit4 Expert index + placeholder, Engram descriptors (rank 0),
 #                 model.index.json, mounts.json, memory-budget.json, tp4-profile.json
 #   tp4-bind      inside a container with mounts.json applied: binding.json, activation.json
+#   tp4-reseal-resident
+#                 CPU, no source payload reads: re-point an existing model/resident/ at a
+#                 re-prepared Plan that added no Resident operand (M6 main_hidden), proving
+#                 the index is the previous Build plan's build of exactly the new Plan's views
+#                 (--previous-build-plan-sha256, --previous-plan-sha256); the pack is
+#                 verified, not rebuilt (docs/plans/deepseek-v41-dspark-m5-rebind.md)
 #   tp4-dspark    CPU: the rank's DSpark drafter package (model/dspark/: plan-stub.json,
 #                 resident/, experts/rank<r>/, byte-audit.json) from the official mtp.*
 #                 shards; no target Build plan (docs/plans/deepseek-v41-dspark-integration.md M2)
@@ -854,9 +860,8 @@ def write_tp4_activation(stage: Path) -> dict:
 
 
 def run_tp4(args):
-    from mirage.adapters import deepseek_v41_nvfp4_colsplit as colsplit
     from mirage.adapters.deepseek_v41_tp4_audit import audit_tp4_rank_resident
-    from mirage.adapters.deepseek_v41_tp_profile import derive_tp4_rank_profile
+    from mirage.adapters.deepseek_v41_tp_profile import TP4_DSPARK_RESERVE_BYTES
     stage = args.output.absolute()
     require(stage.parent.is_dir() and ".." not in stage.parts and
             all(not item.is_symlink() for item in (stage, *stage.parents)),
@@ -892,7 +897,7 @@ def run_tp4(args):
     require(json.loads(read(stage / "control.json")) == control and
             read(package / "plan.json") == encoded(plan), "TP4 prepare admission is missing or differs")
     headers = [(item.name, item.dtype, item.shape) for item in inspection.tensor_records]
-    if args.phase == "tp4-resident":
+    if args.phase in ("tp4-resident", "tp4-reseal-resident"):
         require(args.literals is not None and args.shard_receipt is not None,
                 "--literals and --shard-receipt are required")
         from mirage.adapters.deepseek_v41_tp4_experts import check_shard_receipt
@@ -903,20 +908,40 @@ def run_tp4(args):
                     for row in build_plan["sources"]["resident_shards"]),
                 "shard receipt and Build plan manifest pins differ")
         literals, literal_pins = load_tp4_literals(args.literals, plan)
-        result = compile_resident_package(
-            package / "plan.json", inspection, source, package / "resident",
-            contract=ResidentBuildContract(
-                compiler_id="mirage.deepseek_v41.rank_resident.v1",
-                config_sha256=contract.config_canonical_sha256,
-                transform_contract={"source_layout_sha256": inspection.layout_sha256,
-                                    "transform": f"official-tp4-rank{rank}-shard-v1",
-                                    "build_plan_sha256": digest(raw_build_plan),
-                                    "shard_receipt_sha256": digest(read(args.shard_receipt)),
-                                    "literals": literal_pins}),
-            recipes=recipes,
-            compile_recipe=DeepseekV41ResidentCompiler({item.recipe_id: item for item in recipes},
-                                                       literals),
-            checkpoint_recipes=8)
+        resident_contract = ResidentBuildContract(
+            compiler_id="mirage.deepseek_v41.rank_resident.v1",
+            config_sha256=contract.config_canonical_sha256,
+            transform_contract={"source_layout_sha256": inspection.layout_sha256,
+                                "transform": f"official-tp4-rank{rank}-shard-v1",
+                                "build_plan_sha256": digest(raw_build_plan),
+                                "shard_receipt_sha256": digest(read(args.shard_receipt)),
+                                "literals": literal_pins})
+        if args.phase == "tp4-reseal-resident":
+            # The existing pack was built under the previous frozen Build plan (the
+            # snapshot's control.json build_plan_sha256) for the previous Plan (the
+            # snapshot's model/plan.json); only those two digests may move.
+            previous_plan_sha = args.previous_plan_sha256
+            require(args.previous_build_plan_sha256 is not None and previous_plan_sha is not None,
+                    "--previous-build-plan-sha256 and --previous-plan-sha256 are required")
+            require(args.previous_build_plan_sha256 != digest(raw_build_plan) and
+                    previous_plan_sha != digest(encoded(plan)),
+                    "the previous Build plan and Plan digests must differ from the current ones")
+            result = reseal_resident_package(
+                package / "plan.json", inspection, package / "resident",
+                contract=resident_contract, recipes=recipes,
+                previous=ResidentBuildContract(
+                    compiler_id=resident_contract.compiler_id,
+                    config_sha256=resident_contract.config_sha256,
+                    transform_contract={**resident_contract.transform_contract,
+                                        "build_plan_sha256": args.previous_build_plan_sha256}),
+                previous_plan_sha256=previous_plan_sha, transform_keys=frozenset({"build_plan_sha256"}))
+        else:
+            result = compile_resident_package(
+                package / "plan.json", inspection, source, package / "resident",
+                contract=resident_contract, recipes=recipes,
+                compile_recipe=DeepseekV41ResidentCompiler({item.recipe_id: item for item in recipes},
+                                                           literals),
+                checkpoint_recipes=8)
         audit = audit_tp4_rank_resident(headers, result["views"], tp_rank=rank,
                                         compress_ratios=contract.compress_ratios)
         require(len(result["views"]) == frozen["resident_views"] and
@@ -924,8 +949,10 @@ def run_tp4(args):
                 audit == frozen["byte_audit"], "TP4 rank Resident Package closure differs")
         check_shard_receipt(source, shard_receipt, resident_shards)
         put(stage / "byte-audit.json", audit)
-        return {"phase": "tp4-resident", "views": len(result["views"]),
-                "data_bytes": result["data_bytes"], "pack_bytes": result["pack_bytes"]}
+        return {"phase": args.phase, "views": len(result["views"]),
+                "data_bytes": result["data_bytes"], "pack_bytes": result["pack_bytes"],
+                "plan_sha256": result["plan_sha256"],
+                "build_contract_sha256": result["build_contract_sha256"]}
     if args.phase == "tp4-assemble":
         require(args.expert_index is not None and args.expert_pack is not None,
                 "--expert-index and --expert-pack are required")
@@ -941,7 +968,9 @@ def run_tp4(args):
         return assemble_tp4_stage(
             stage, plan=plan, frozen=frozen, rank=rank, index_raw=read(args.expert_index, limit=1 << 30),
             expert_pack=args.expert_pack, engram=engram, engram_host_dir=args.engram_host_dir or source,
-            mem_total_bytes=args.mem_total, dspark_reserve_bytes=args.dspark_reserve,
+            mem_total_bytes=args.mem_total,
+            dspark_reserve_bytes=(TP4_DSPARK_RESERVE_BYTES if args.dspark_reserve is None
+                                  else args.dspark_reserve),
             resident_device_copy=not args.no_device_copy)
     require(False, "unknown TP4 phase")
 
@@ -1059,8 +1088,12 @@ def main() -> None:
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--phase", required=True,
                         choices=("rope", "prepare", "resident", "assemble", "bind", "tp4-prepare",
-                                 "tp4-literals", "tp4-resident", "tp4-assemble", "tp4-bind",
-                                 "tp4-dspark", "tp4-dspark-adopt", "tp4-dspark-bind"))
+                                 "tp4-literals", "tp4-resident", "tp4-reseal-resident", "tp4-assemble",
+                                 "tp4-bind", "tp4-dspark", "tp4-dspark-adopt", "tp4-dspark-bind"))
+    parser.add_argument("--previous-build-plan-sha256",
+                        help="TP4 tp4-reseal-resident: the snapshot control.json build_plan_sha256")
+    parser.add_argument("--previous-plan-sha256",
+                        help="TP4 tp4-reseal-resident: sha256 of the snapshot model/plan.json")
     parser.add_argument("--manifest", type=Path,
                         help="TP4 tp4-dspark*: official-1017-manifest.json (Expert index identity)")
     parser.add_argument("--ceiling", type=int,
@@ -1074,8 +1107,9 @@ def main() -> None:
                         help="TP4 tp4-literals: torch device for the RoPE table (pinned result)")
     parser.add_argument("--shard-receipt", type=Path,
                         help="TP4: colsplit verify-official-shards receipt (--all-shards)")
-    parser.add_argument("--dspark-reserve", type=int, default=0,
-                        help="TP4: DSpark drafter reserve in bytes (Rule H term)")
+    parser.add_argument("--dspark-reserve", type=int,
+                        help="TP4: DSpark drafter reserve in bytes (Rule H term; default: the M5 pin "
+                             "deepseek_v41_tp_profile.TP4_DSPARK_RESERVE_BYTES, the only admitted value)")
     parser.add_argument("--build-plan", type=Path)
     parser.add_argument("--rank", type=int, choices=(0, 1, 2, 3), help="TP2: 0/1; TP4: 0..3")
     parser.add_argument("--output", type=Path, help="this rank's new stage directory")

@@ -17,6 +17,11 @@
 //   -- all-gather of the output pack [4][1280 FP32 | 1280 BF16] --
 // Every output column's chain depends only on its own weight row, so the
 // rank's rows compute the full block's bits.
+//
+// Three entries share this arithmetic: the host-routed Token (up / down), the
+// device-routed one-token Window (up_routed / down_routed: the production
+// decode) and the multi-row Window (rows_up / rows_down, below: w <= 8 rows
+// per step, their experts' blocks read once).
 #pragma once
 
 #include <cuda_bf16.h>
@@ -91,5 +96,66 @@ cudaError_t up_routed(const __nv_bfloat16* hidden, const float* route_weights, u
                       cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
 cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_workspace, float* routed,
                         const RoutedIds& route, cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
+
+// ---- Multi-row device-routed decode (w rows, k routes per row) ------------------
+// The same per-(row, column) chains for w <= 8 rows of one step: the DSpark
+// drafter's five block rows (top-3 over 128 experts, layers 40..42) and the
+// target's verify-span rows (top-6 over 384). Every row's outputs are
+// bit-identical to the one-token path on that row: act_quant per row; the FP4
+// and FP8 GEMV twins with row i in MMA A row i (an MMA output element depends
+// only on its own A row and B column -- the fact the admitted prefill rows path
+// rests on -- so each (row, column) sees the twin's products in the same k
+// slots and the same kb-ordered FMA chain); weighted SwiGLU per (row, route);
+// G_g FADD order ascending (expert, ordinal) per row; the R4 fold per row.
+// What differs is the schedule: a one-CTA prepare kernel resolves every row's
+// route and the UNION of the rows' experts (ascending id) into a device plan
+// in the workspace; each expert's W1 / W3 / W2 rows are then read ONCE per
+// rank for all rows routing to it (<= w k blocks per rank), and the per-row
+// activations are read from pre-permuted per-row images (the twin's staged
+// layout) in global memory. Fold groups are expert_count / 4 experts wide (96
+// for 384 experts, 32 for 128: the official EP4 partials of each domain).
+// Status bits as the one-token path: 1 = some row has an id outside
+// [0, expert_count) or repeated within the row (the plan is then empty and no
+// weights are touched; outputs undefined); 2 = a nonfinite group sum.
+// The shared Expert is always fused: `quarter` holds THIS RANK's rows of it
+// (W1 / W3 rows [576 rank, +576), W2 rows [1280 rank, +1280) and their
+// scales), i.e. the operands already offset to the rank.
+inline constexpr unsigned max_rows = 8;
+struct RowsRoute {
+  const std::int32_t* ids;    // device [rows][k] (top-k order)
+  const void* const* blocks;  // device [expert_count]: this rank's block of every expert
+  unsigned* status;           // device
+  unsigned expert_count;      // 384 or 128
+  unsigned k;                 // 6 or 3
+};
+// Workspace of a w-row step (256-aligned base): the device plan, then
+// rank-major batched regions; <= w * 91,392 for every supported (w, k) (the
+// Plugin's per-token constant), 0 for an unsupported (w, k).
+std::size_t rows_workspace_bytes(unsigned rows, unsigned k) noexcept;
+// The BF16 SwiGLU staging [4][rows][k + 1][640] (slot s < k = route s of the
+// row in (expert id, ordinal) order; slot k = the shared Expert's 576
+// columns), gathered in place: rank r's part at staging + r * words.
+void* rows_staging(void* workspace, unsigned rows, unsigned k) noexcept;
+std::size_t rows_staging_words(unsigned rows, unsigned k) noexcept;
+// The output pack [4][rows][1920] FP32 (per row: this rank's 1280 routed FP32
+// columns, then 640 words holding its 1280 BF16 shared columns), gathered in
+// place: rank r's part at pack + r * words.
+float* rows_pack(void* workspace, unsigned rows, unsigned k) noexcept;
+std::size_t rows_output_words(unsigned rows) noexcept;
+// Phase 1 (before the activation gather). hidden [rows][5120] BF16,
+// route_weights [rows][k] FP32. `phases` (profiling, may be null): 4 events,
+// recorded after act_quant + prepare + images, after the shared GEMVs, after
+// the routed up GEMV and after the SwiGLU.
+cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, unsigned rank, unsigned rows,
+                    const SharedWeights& quarter, void* workspace, const RowsRoute& route, cudaStream_t stream,
+                    cudaEvent_t* phases = nullptr) noexcept;
+// Phase 2 (after it): this rank's part of the pack. `phases`: 4 events, after
+// rebuild + quant + images, after the down GEMV, after the fold, after the
+// shared down GEMV.
+cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter, void* workspace,
+                      const RowsRoute& route, cudaStream_t stream, cudaEvent_t* phases = nullptr) noexcept;
+// After the output gather: pack -> partial FP32 [rows][5120], shared BF16 [rows][5120].
+cudaError_t rows_unpack(const float* pack, unsigned rows, float* partial, __nv_bfloat16* shared_output,
+                        cudaStream_t stream) noexcept;
 
 }  // namespace mirage::backends::deepseek_v41_ffn::mxfp4_colsplit4

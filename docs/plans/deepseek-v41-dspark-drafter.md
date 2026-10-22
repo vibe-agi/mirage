@@ -206,9 +206,16 @@ free; **verify rows must stay row-identical to one-row decode** (spec doc §1).
 
 ### 5.4 Choosing k and the fallback
 
-- k = the largest k ≤ 5 with `∏_{i<k} sigmoid(c_i) ≥ 0.1` (the reference stacks' `conf:0.1` running
-  survival cap); c_i belongs to draft d_{i+1}. Then the replica's caps: `max_verify_rows` (6), slot
-  capacity, next checkpoint boundary.
+- Survival of the prefix of length j: `a_j = ∏_{i<j} sigmoid(c_i)` (the paper's confidence head is a
+  sigmoid of a linear projection over `[h_k ; W_1[x_{k-1}]]`, calibrated per position by Sequential
+  Temperature Scaling at training time; the serve applies the sigmoid only). c_i belongs to draft d_{i+1}.
+- **k rule (updated 2026-10-22 from arXiv 2607.05147 §scheduler, SGLang's production rule):** at batch
+  size 1 choose k ∈ 0..5 maximising the expected tokens per unit time
+  `(1 + Σ_{j≤k} a_j) / T(k)`, where T(0) is the plain decode step time and T(k) the verify-step time at
+  k + 1 rows (drafter step + verify span + protocol), **self-measured** by the serve as an EMA per k from
+  the step trace (seeded from the W0/W1 phase split: T(0) ≈ 30 ms, T(k) ≈ T_verify(k+1 rows) + T_draft).
+  The former `∏ ≥ 0.1` cap stays only as a sanity bound (never draft below it). Then the replica's caps:
+  `max_verify_rows` (6), slot capacity, next checkpoint boundary.
 - k = 0 → the normal one-row decode (no verify), which still appends its row to the drafter.
 - The C′ controller (`adaptive_spec.hpp`) keeps its fault-gate role; its EMA k is replaced by the
   confidence cap (its `observe(accepted, drafted, draft_hit)` stays for reporting).
@@ -259,6 +266,13 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
 
 - **M1:** a trace producer: tokens and per-row `main_hidden` from the world-4 reference (the official
   `Transformer.forward` already returns it) for a code prompt and a prose prompt.
+  *M1 built (branch `dspark/m1-trace`, runbook `deepseek-v41-dspark-m1-trace.md`):* the serve's M6
+  export is the producer. `MIRAGE_V41_MAIN_HIDDEN_TRACE=<dir>` (rank 0) appends one fixed record per
+  committed position (slot, position, fed token, produced token, run begin, kind, bf16 [15360]) from
+  `replica_hooks`' step (session output 3), prefill (`PrefillResult::main_hidden`, last ≤ 128 rows) and
+  verify/commit (`SpanResult::main_hidden`, committed rows); `official_reference/main_hidden_trace.py`
+  converts one request's sequence to `trace.pt` (zeros below the exported tail: the recorder keeps only the
+  last 128 rows). Host steps (enable, prompts, convert, record) are the integrator's; not yet run.
 - **M2:** drafter package scope `dspark`: expert format (source MXFP4 vs NVFP4 colsplit4 blocks), the
   main_proj row split, the Markov head vocab split, the replicated Markov embedding; whether `wo_a` is kept
   FP8 or folded BF16 (+8.4 MB per rank).
@@ -386,5 +400,14 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   reduction order is derived from torch's reduce-kernel configuration, not measured; the M1 trace
   comparison (`rows equal the reference's main_hidden`) is the gate. Not covered: the joint multi-bank
   decode driver (`joint_prepare` rows), and NaN payloads (`cvt.rn` canonical NaN vs c10's 0x7FC0).
+- **M5 (memory, branch `dspark/m5-rebudget`):** *done in code; host procedure in
+  `docs/plans/deepseek-v41-dspark-m5-rebind.md`.* Three resident banks, 44 demand slots (three verify-span
+  Lease sets), `dspark_drafter_reserve` 2,368,809,576 B per rank derived by
+  `deepseek_v41_dspark_plan.deepseek_v41_dspark_reserve_bytes` from this Plan (394,240 B of session state per
+  slot × 3, the M2 pack and arena, the M6 export, 64 MiB margin) and pinned in the profile and both
+  admissions. The drafter ModelRuntime must fit the reserve; M9 measures the real footprint (the margin is
+  thin against CUDA graphs per (e, k) shape and the 16 collectives per draft step) and the cascade is repeated
+  with a larger pin if it does not. The M6 Plan change re-points the target's Resident index
+  (`build_package.py --phase tp4-reseal-resident`), as anticipated above for the drafter's own pack.
 - **M9 / upstream:** the official confidence head returns a logit; the cap above assumes the reference
   stacks apply a sigmoid before `conf:0.1`. Confirm against SGLang's DSpark scheduler before tuning.

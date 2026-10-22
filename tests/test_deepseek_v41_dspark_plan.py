@@ -284,9 +284,14 @@ def test_kernel_contracts_describe_the_plan_nodes(inventory, plans, rank):
     for node in plan["nodes"]:
         assert node["workspace_bytes"] == workspace[node["kernel_id"]]
     assert workspace[GLUE["experts"]] == 5 * 91_392                     # colsplit4 bytes per token x rows
-    assert workspace[pl.ROUTER_KERNEL] == 4 * 1024**2 + 5 * 4_608        # the plugin's router formula
-    # The TP4 head at five rows: FP32 input rows + the [4, 5, 32,320] FP32 gather staging.
+    # M3c: the TP4 head at five rows: FP32 input rows + the [4, 5, 32,320] FP32 gather staging
+    # (plugin.cpp tp4_lm_head_workspace_for(5)).
     assert workspace[GLUE["lm_head"]] == 32 * 1024**2 + 5 * 5120 * 4 + 4 * 5 * 32_320 * 4
+    # M3b-glue's pinned values (runtime/backends/deepseek_v41_ffn/include/.../dspark_glue_plugin.hpp).
+    assert workspace[pl.ROUTER_KERNEL] == 0                              # fused FP32 Gate + top-3, no cuBLAS
+    assert workspace[pl.MAIN_PROJ_KERNEL] == 128 * 15360 + 128 * 480 + 4 * 128 * 1280 * 2 == 3_338_240
+    assert workspace[pl.MARKOV_KERNEL] == 4_096 + 256
+    assert workspace[pl.EMBEDDING_KERNEL] == workspace[pl.CONFIDENCE_KERNEL] == 0
     contracts = pl.kernel_contracts(geo, rank)
     assert set(contracts) == set(pl.NEW_KERNELS)
     assert set(pl.REUSED_KERNEL_NEEDS) == set(workspace) - set(pl.NEW_KERNELS)
@@ -371,3 +376,33 @@ def test_reduced_geometry_compiles():
     assert [n["node_id"] for n in plan["nodes"]] == pl.draft_step_node_sequence(geo)
     stub = dp.plan_stub(inv, 3, identity=IDENTITY, tokenizer_sha256=TOKENIZER)
     assert plan["resident_operands"][:len(stub["resident_operands"])] == stub["resident_operands"]
+
+
+# ---- M5: the TP4 budget's dspark_drafter_reserve term ------------------------------------
+
+@pytest.mark.parametrize("rank", range(4))
+def test_drafter_reserve_derivation_equals_the_tp4_pin(inventory, plans, rank):
+    from mirage.adapters.deepseek_v41_tp_profile import RESIDENT_STATES, TP4_DSPARK_RESERVE_BYTES
+    reserve = pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, rank, resident_states=RESIDENT_STATES)
+    pool = dp.expert_pool(inventory, rank)
+    views = dp.resident_views(inventory, rank)
+    pack = sum(-(-v.bytes // 4096) * 4096 for v in views)
+    assert reserve["expert_arena"] == pool["pack_bytes"] == 3 * 128 * 5_050_368 == 1_939_341_312
+    assert reserve["resident_device_image"] == -(-(pack + 2 * 1024**2) // 1024**2) * 1024**2 == 263_192_576
+    assert reserve["main_hidden_export"] == 128 * 15360 * 2 == 3_932_160
+    assert reserve["expert_page_table"] == 384 * 24
+    # The bank holds RESIDENT_STATES x 394,240 B of rings + the shared buffers + 2 x the
+    # LM head workspace (32 MiB + 5 x 5120 x 4) + 16 MiB metadata.
+    state = validate_model_plan(plans[rank]).session_state_bytes
+    assert state == 394_240
+    assert reserve["runtime_state_bank"] > RESIDENT_STATES * state + 2 * (32 * 1024**2) + 16 * 1024**2
+    assert reserve["scratch_margin"] == pl.DSPARK_SCRATCH_MARGIN_BYTES == 64 * 1024**2
+    assert reserve["total"] == sum(v for k, v in reserve.items() if k != "total")
+    assert reserve["total"] == TP4_DSPARK_RESERVE_BYTES == 2_368_809_576
+    # Two banks is the fallback: the reserve shrinks by one slot's state (+ alignment).
+    two = pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, rank, resident_states=2)
+    assert 0 < reserve["total"] - two["total"] < state + 2 * 4096
+    with pytest.raises(MirageError):
+        pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, (rank + 1) % 4, resident_states=3)
+    with pytest.raises(MirageError):
+        pl.deepseek_v41_dspark_reserve_bytes(plans[rank], inventory, rank, resident_states=0)

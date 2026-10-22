@@ -61,6 +61,7 @@ import math
 from collections.abc import Mapping
 
 from ..errors import MirageError
+from ..model_activation import MODEL_PAGE_TABLE_ENTRY_BYTES_V1
 from ..model_package import MODEL_PLAN_KIND_V1, validate_model_plan
 from . import deepseek_v41_dspark as dspark
 from . import deepseek_v41_dspark_package as dp
@@ -94,10 +95,9 @@ NEW_KERNELS = (EMBEDDING_KERNEL, MAIN_PROJ_KERNEL, WINDOW_APPEND_KERNEL, ATTENTI
                ROUTER_KERNEL, MARKOV_KERNEL, CONFIDENCE_KERNEL)
 
 # The plugin's workspace formulas (runtime/backends/deepseek_v41_ffn/src/plugin.cpp):
-# small_blas_workspace, router_workspace_for(tokens) = blas + tokens * 4,608,
-# mxfp4_colsplit4_workspace_bytes_per_token, TP4 lm_head = 32 MiB cuBLAS + FP32 rows.
+# small_blas_workspace, mxfp4_colsplit4_workspace_bytes_per_token, TP4 lm_head =
+# 32 MiB cuBLAS + FP32 rows. The glue kernels (dspark_glue_plugin.hpp) use no cuBLAS.
 _SMALL_BLAS = 4 * 1024**2
-_ROUTER_PER_ROW = 4_608
 _EXPERT_PER_ROW = 91_392
 _LM_HEAD_BLAS = 32 * 1024**2
 _ATTENTION_WORKSPACE = 8 * 1024**2        # the target's window attention value (tokens 1, 2)
@@ -119,30 +119,38 @@ def _fp8_row_bytes(width: int) -> int:
 def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry) -> dict[str, int]:
     """Explicit per-node workspace of every drafter kernel (Memory Rule H1/H3).
 
-    Reused kernels follow the plugin's own formulas at the drafter's row counts;
-    new kernels declare rows x per-row scratch. Provisional until M3b's plugin pins
-    them: the Plugin rejects any other value at node validation, as for the target.
+    Reused kernels follow the plugin's own formulas at the drafter's row counts. The
+    Plugin rejects any other value at node validation, as for the target. Pinned by M3b
+    (plugin_dspark_nodes_v41.inc static_asserts): WINDOW_APPEND_KERNEL = 5,718,016 and
+    ATTENTION_KERNEL = 8 MiB (M3b-attn); MAIN_PROJ_KERNEL = 3,338,240, MARKOV_KERNEL = 4,352
+    and 0 for the embedding, router and confidence kernels (M3b-glue, dspark_glue_v41.h
+    MIRAGE_V41_DSPARK_*_WORKSPACE_BYTES), exactly as below.
     """
     rows, window, hidden = geo.block_size, geo.window, geo.hidden
     return {
         EMBEDDING_KERNEL: 0,
-        # act_quant of the E <= W input rows + the gathered BF16 [W, hidden] staging.
-        MAIN_PROJ_KERNEL: _SMALL_BLAS + window * _fp8_row_bytes(geo.main_hidden_width)
-        + window * hidden * 2,
+        # M3b-glue: act_quant of the W input rows (FP8 values + one UE8M0 byte per
+        # 32-block, the admitted twin's layout) + the gathered BF16 [WORLD, W, hidden/4]
+        # staging of the row quarters (3,338,240 B). No cuBLAS: the FP8 GEMM is its own.
+        MAIN_PROJ_KERNEL: window * geo.main_hidden_width + window * (geo.main_hidden_width // _FP8_BLOCK)
+        + WORLD * window * (hidden // WORLD) * 2,
         # act_quant of main_x rows + FP32 kv rows of every stage before their act_quant.
         WINDOW_APPEND_KERNEL: _SMALL_BLAS + window * _fp8_row_bytes(hidden)
         + geo.stages * window * geo.head_dim * 4,
         ATTENTION_KERNEL: _ATTENTION_WORKSPACE,
         FFN_PREPARE_KERNEL: _FFN_PREPARE_WORKSPACE,
-        ROUTER_KERNEL: _SMALL_BLAS + rows * _ROUTER_PER_ROW,
+        # M3b-glue: the FP32 Gate GEMV and the top-3 are one kernel (no cuBLAS logits).
+        ROUTER_KERNEL: 0,
         EXPERT_KERNEL: rows * _EXPERT_PER_ROW,
         FFN_FINISH_KERNEL: 0,
         HEAD_NORM_KERNEL: 0,
-        # The batched TP4 head: FP32 input rows, then the [WORLD, rows, vocab / WORLD]
-        # FP32 gather staging (this rank's chunk is the GEMM output; NCCL in-place).
+        # M3c: the batched TP4 head: FP32 input rows, then the [WORLD, rows, vocab / WORLD]
+        # FP32 gather staging (this rank's chunk is the GEMM output; NCCL in-place), as
+        # plugin.cpp's tp4_lm_head_workspace_for(rows) pins it.
         LM_HEAD_KERNEL: _LM_HEAD_BLAS + rows * hidden * 4 + WORLD * rows * (geo.vocab // WORLD) * 4,
-        # FP32 embed row, the FP32 bias partials' argmax tree and the 4 x 16 B gather.
-        MARKOV_KERNEL: _SMALL_BLAS + geo.markov_rank * 4 + WORLD * 16,
+        # M3b-glue: 505 x 8 B (max, index) block partials padded to 4,096 + the
+        # WORLD x 8 B gather slots padded to 256 (4,352 B).
+        MARKOV_KERNEL: 4_096 + 256,
         CONFIDENCE_KERNEL: 0,
     }
 
@@ -610,6 +618,83 @@ def compile_deepseek_v41_dspark_rank_plan(
         provider_contract=deepseek_v41_dspark_provider_contract(rank, geo))
     validate_model_plan(plan)
     return plan
+
+
+# ---- Memory Rule H: the TP4 rank budget's dspark_drafter_reserve term (M5) ------------------
+
+# Explicit scratch of the drafter ModelRuntime beyond its ledger terms (its CUDA
+# graphs, cuBLAS handle state for the batched head call, launch arrays).
+DSPARK_SCRATCH_MARGIN_BYTES = 64 * 1024**2
+_MIB = 1024**2
+
+
+def deepseek_v41_dspark_reserve_bytes(plan: Mapping, inventory: dspark.DsparkInventory, tp_rank: int, *,
+                                      resident_states: int,
+                                      scratch_margin_bytes: int = DSPARK_SCRATCH_MARGIN_BYTES) -> dict[str, int]:
+    """The bytes the TP4 rank budget reserves for the drafter (``dspark_drafter_reserve``).
+
+    Every term mirrors how the target budgets the same object
+    (``deepseek_v41_budget.deepseek_v41_memory_budget``), applied to the M2 package
+    and this drafter Plan:
+
+    * ``resident_device_image``: the M2 Resident pack (every view 4 KiB aligned, as
+      ``deepseek_v41_dspark_package.write_resident_package`` writes it) placed on the
+      device: round_up(pack + 2 MiB alignment slack, 1 MiB);
+    * ``expert_arena``: the drafter's Expert pool, 3 x 128 colsplit4 blocks in the
+      target's slot format, all resident, no stream ring (the target's Windows route
+      them); ``expert_page_table`` as the target's page table term;
+    * ``runtime_state_bank`` / ``runtime_state_bank_alignment``: the drafter
+      ModelRuntime's bank for ``resident_states`` slots: the per-slot session state
+      (three 128-position rings + the slot map, 394,240 B) x slots, the shared
+      buffers x 1, 2 x the largest node workspace and the 16 MiB native metadata
+      reserve, with the target's alignment bound;
+    * ``main_hidden_export``: the target serve's per-rank export of the last W rows
+      (M6, ``prefill_driver.hpp`` ``main_hidden_rows`` x ``main_hidden_width`` BF16),
+      allocated outside the budget's ``prefill_workspace`` term;
+    * ``scratch_margin``: the explicit margin above.
+
+    Returns the breakdown with ``total``. Rank-identical for the 1017 drafter (every
+    dense view is an even quarter and the slot padding absorbs the 5/5/4/4 tile
+    difference), but derived per rank.
+    """
+    _require(type(tp_rank) is int and 0 <= tp_rank < WORLD, f"tp_rank must be in [0, {WORLD})")
+    _require(type(resident_states) is int and 1 <= resident_states <= 8,
+             "resident_states must be an integer from 1 through 8")
+    _require(type(scratch_margin_bytes) is int and 0 <= scratch_margin_bytes < 1 << 40,
+             "scratch margin is malformed")
+    _require(isinstance(inventory, dspark.DsparkInventory), "inventory must be a DsparkInventory")
+    validation = validate_model_plan(plan)
+    _require(validation.identity.graph_variant == deepseek_v41_dspark_graph_variant(tp_rank),
+             "plan is not the drafter Plan of this rank")
+    views = dp.resident_views(inventory, tp_rank)
+    pool = dp.expert_pool(inventory, tp_rank)
+    _require(sum(view.bytes for view in views) + pool["data_bytes"] ==
+             dspark.rank_bytes(inventory, WORLD)[tp_rank]["bytes"],
+             "resident views and Expert pool do not close the rank's drafter bytes")
+    _require([op["view_id"] for op in plan["resident_operands"]][:len(views)] == [v.view_id for v in views],
+             "plan operands do not start with the M2 pack views")
+    pack = sum(-(-view.bytes // dp.ALIGNMENT) * dp.ALIGNMENT for view in views)
+    image = -(-(pack + 2 * _MIB) // _MIB) * _MIB
+    buffers, nodes = plan["buffers"], plan["nodes"]
+    buffer_payload = sum((item["bytes"] + item["alignment"] - 1)
+                         * (resident_states if item["storage"] == "session-state" else 1)
+                         for item in buffers)
+    buffer_alignment = max(item["alignment"] for item in buffers)
+    workspace_alignment = max(node["workspace_alignment"] for node in nodes)
+    bank = (buffer_payload + 2 * (validation.maximum_workspace_bytes + workspace_alignment - 1)
+            + 16 * _MIB)
+    alignment = 2 * (resident_states + 1) * (buffer_alignment - 1) + 2 * (workspace_alignment - 1)
+    geo = inventory.geometry
+    terms = {
+        "resident_device_image": image,
+        "expert_arena": pool["pack_bytes"],
+        "expert_page_table": pool["blocks"] * MODEL_PAGE_TABLE_ENTRY_BYTES_V1,
+        "runtime_state_bank": bank,
+        "runtime_state_bank_alignment": alignment,
+        "main_hidden_export": geo.window * geo.main_hidden_width * 2,
+        "scratch_margin": scratch_margin_bytes,
+    }
+    return {**terms, "total": sum(terms.values())}
 
 
 def draft_step_node_sequence(geo: dspark.DsparkGeometry) -> list[str]:

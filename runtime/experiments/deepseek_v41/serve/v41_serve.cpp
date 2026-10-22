@@ -69,6 +69,7 @@
 #include "dspark_drafter.hpp"
 #include "fail_stop.hpp"
 #include "loopback_collective.hpp"
+#include "main_hidden_trace.hpp"
 #include "memory_guard.hpp"
 #include "prefill_bindings.hpp"
 #include "pipeline_session.hpp"
@@ -2016,17 +2017,121 @@ std::uint64_t test_fail_step() {
   return step;
 }
 
+// ---- M1: the DSpark target trace sink (main_hidden_trace.hpp) ----------------
+// MIRAGE_V41_MAIN_HIDDEN_TRACE=<dir> (off by default: every hook then tests
+// one null pointer) on the ranks MIRAGE_V41_MAIN_HIDDEN_TRACE_RANKS names
+// (default 0; the hc stream is rank-identical). After every committed
+// position the M6 main_hidden row is copied device->host (synchronously:
+// trace mode, perf irrelevant) and appended with the token fed there. Attach
+// points, all in replica_hooks: `step` (session output 3 after session_step),
+// `prefill` (PrefillResult::main_hidden: the run's last <= 128 rows, plus every
+// fed token to the tokens sidecar), `verify` + `commit` (SpanResult::main_hidden
+// rows 0 .. accepted-1, buffered on the host at verify time, written at
+// commit: rows >= accepted are rolled back and fed again later). Nothing on
+// the link changes (no frames, no cancel-path edits); the model's work is
+// untouched, the copies only add host waits on the tracing rank. The joint
+// multi-bank decode (MIRAGE_V41_JOINT_ROWS > 0) is not traced: run_session
+// refuses the combination.
+struct MainHiddenSink final {
+  using Kind = prefill::MainHiddenTraceKind;
+  static constexpr std::size_t payload = prefill::main_hidden_trace_payload_bytes;
+
+  prefill::MainHiddenTraceWriter writer;
+  std::function<std::size_t()> active_slot;
+  std::vector<std::byte> staging;
+  // The last verify span's drawn rows until its commit.
+  struct PendingSpan final {
+    std::int64_t slot{};
+    std::uint64_t position{};
+    std::vector<std::int64_t> inputs, drawn;
+    std::vector<std::byte> rows;  // drawn.size() x payload
+  };
+  std::optional<PendingSpan> pending;
+
+  MainHiddenSink(const fs::path& dir, std::uint32_t rank, std::function<std::size_t()> slot)
+      : writer(dir, rank), active_slot(std::move(slot)) {}
+
+  static std::int64_t i64(std::uint64_t value) {
+    require(value <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
+            "main_hidden trace: position exceeds the record range");
+    return static_cast<std::int64_t>(value);
+  }
+  [[nodiscard]] std::int64_t slot() const {
+    const auto value = active_slot();
+    require(value != SIZE_MAX, "main_hidden trace: active slot unknown");
+    return i64(value);
+  }
+  static std::span<const std::byte> row(const std::vector<std::byte>& rows, std::size_t j) {
+    return {rows.data() + j * payload, payload};
+  }
+  // Rows [0, rows) of a device export (row stride `stride` bytes) as contiguous
+  // host rows; waits for every stream first (the export is stream-ordered).
+  static void download(const void* device, std::size_t rows, std::size_t stride, std::vector<std::byte>& out) {
+    require(device != nullptr && rows != 0 && stride >= payload, "main_hidden trace: export view differs");
+    cuda(cuCtxSynchronize(), "main_hidden trace synchronization failed");
+    out.resize(rows * payload);
+    for (std::size_t j = 0; j < rows; ++j)
+      cuda(cuMemcpyDtoH(out.data() + j * payload, reinterpret_cast<CUdeviceptr>(device) + j * stride, payload),
+           "main_hidden trace download failed");
+  }
+
+  // One decode forward at `position` fed `token`; `produced` its greedy token (-1: not read).
+  void step(std::uint64_t position, std::int64_t token, std::int64_t produced, model::BufferView view) {
+    require(view.device != nullptr && view.bytes == payload && view.dtype == mirage::ScalarType::bf16,
+            "main_hidden trace: session main_hidden port differs");
+    download(view.device, 1, payload, staging);
+    writer.append({slot(), i64(position), token, produced, i64(position), static_cast<std::uint32_t>(Kind::step), 0},
+                  row(staging, 0));
+  }
+  // A layer-major run of `tokens` at `position` that exported `view` (its tail).
+  void run(std::uint64_t position, std::span<const std::int64_t> tokens, const prefill::MainHiddenView& view) {
+    require(view.data != nullptr && view.rows >= 1 && view.first_position >= position &&
+                view.first_position + view.rows == position + tokens.size(),
+            "main_hidden trace: the run exported no tail");
+    const auto at_slot = slot();
+    writer.append_tokens(at_slot, position, tokens);
+    download(view.data, view.rows, view.row_stride_bytes, staging);
+    for (std::size_t j = 0; j < view.rows; ++j) {
+      const auto at = view.first_position + j;
+      writer.append({at_slot, i64(at), tokens[static_cast<std::size_t>(at - position)], -1, i64(position),
+                     static_cast<std::uint32_t>(Kind::prefill_tail), 0},
+                    row(staging, j));
+    }
+  }
+  // A verify span at `position`: row j fed inputs[j], drew drawn[j] (j < usable).
+  void verify(std::uint64_t position, std::span<const std::int64_t> inputs, std::span<const std::int64_t> drawn,
+              const prefill::MainHiddenView& view) {
+    require(!pending, "main_hidden trace: a verify span is still pending");
+    require(view.data != nullptr && view.first_position == position && !drawn.empty() &&
+                drawn.size() <= view.rows && drawn.size() <= inputs.size(),
+            "main_hidden trace: the span exported no rows");
+    PendingSpan span{slot(), position, {inputs.begin(), inputs.end()}, {drawn.begin(), drawn.end()}, {}};
+    download(view.data, drawn.size(), view.row_stride_bytes, span.rows);
+    pending = std::move(span);
+  }
+  void commit(std::size_t accepted) {
+    require(pending && accepted >= 1 && accepted <= pending->drawn.size(),
+            "main_hidden trace: commit without a matching verify");
+    for (std::size_t j = 0; j < accepted; ++j)
+      writer.append({pending->slot, i64(pending->position + j), pending->inputs[j], pending->drawn[j],
+                     i64(pending->position), static_cast<std::uint32_t>(Kind::span), 0},
+                    row(pending->rows, j));
+    pending.reset();
+  }
+};
+
 // The model behind the session replica: the decode step, V8's layer-major
 // prefill of every prompt body (the last prompt token stays a decode step),
 // and the M7 sampler on the all-gathered FP32 logits (both ranks draw the
 // same token from identical logits with the request's parameters). A failed
 // forward or prefill is fatal (`fail`): the peer may wait in a collective
 // this rank never reaches, while the session engine would report a request
-// error and go on serving.
+// error and go on serving. `sink` (M1, optional): the main_hidden trace.
 tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session,
                                 prefill::PrefillSession& prefill, v4s::TokenSampler& sampler,
                                 std::vector<prefill::CheckpointTarget>& targets, const Fail& fail,
-                                RouteLog* route_log, prefill::ResidentMetrics* metrics) {
+                                RouteLog* route_log, prefill::ResidentMetrics* metrics,
+                                MainHiddenSink* sink = nullptr) {
   tp2::ReplicaHooks hooks;
   hooks.label = "V4.1";
   // exp8: the post-step health round trip of the session star every 16th
@@ -2041,15 +2146,24 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   hooks.position = [&session] { return session.snapshot().position; };
   hooks.poisoned = [&session, &prefill] { return session.snapshot().poisoned || prefill.joint_failed(); };
   const std::uint64_t fail_at = rank != 0 ? test_fail_step() : 0;
-  hooks.step = [&session, &fail, fail_at, metrics, forwards = std::make_shared<std::uint64_t>(0)](
+  hooks.step = [&session, &fail, fail_at, metrics, sink, forwards = std::make_shared<std::uint64_t>(0)](
                    std::int64_t token, bool want) {
     try {
       if (fail_at != 0 && ++*forwards == fail_at)
         throw std::runtime_error("test failure at forward " + std::to_string(fail_at) +
                                  " (MIRAGE_V41_TEST_FAIL_RANK1_AT_STEP)");
-      if (metrics)
-        return metrics->one_row_forward([&] { return session_step(session, token, want); });
-      return session_step(session, token, want);
+      if (sink == nullptr) {
+        if (metrics)
+          return metrics->one_row_forward([&] { return session_step(session, token, want); });
+        return session_step(session, token, want);
+      }
+      // M1: the position before the forward is the row session output 3
+      // holds afterwards; `produced` is its greedy token when one was read.
+      const auto at = session.snapshot().position;
+      const auto produced = metrics ? metrics->one_row_forward([&] { return session_step(session, token, want); })
+                                    : session_step(session, token, want);
+      sink->step(at, token, produced, session.output(main_hidden_output));
+      return produced;
     } catch (const std::exception& error) {
       fail(std::string("forward failed: ") + error.what());
       throw;
@@ -2060,7 +2174,7 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
                                            std::span<const std::uint32_t> counts, bool on_demand) {
       route_log->prefill_layer(layer, first_owned, counts, on_demand);
     });
-  hooks.prefill = [&prefill, &targets, &fail, &session, route_log, metrics](
+  hooks.prefill = [&prefill, &targets, &fail, &session, route_log, metrics, sink](
                       std::span<const std::int64_t> tokens,
                       std::span<const std::pair<std::uint64_t, std::int64_t>> checkpoints) {
     try {
@@ -2070,8 +2184,19 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
         require(kind >= 0 && kind <= 2, "V4.1 checkpoint kind differs");
         targets.push_back({position, static_cast<std::uint8_t>(kind)});
       }
-      if (metrics) metrics->prefill(tokens.size(), [&] { prefill.run(tokens, targets); });
-      else prefill.run(tokens, targets);
+      if (sink == nullptr) {
+        if (metrics) metrics->prefill(tokens.size(), [&] { prefill.run(tokens, targets); });
+        else prefill.run(tokens, targets);
+        return;
+      }
+      // M1: the run's exported tail rows (valid until the next run or span)
+      // with the tokens fed at their positions P + j.
+      const auto at = session.snapshot().position;
+      prefill::PrefillResult result;
+      const auto execute = [&] { result = prefill.run(tokens, targets); };
+      if (metrics) metrics->prefill(tokens.size(), execute);
+      else execute();
+      sink->run(at, tokens, result.main_hidden);
     } catch (const std::exception& error) {
       fail(std::string("prefill failed: ") + error.what());
       throw;
@@ -2095,8 +2220,8 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   // position p0 + j + 1 (greedy: the sampler's greedy rule, the decode's greedy
   // node's order); commit = V8 rollback_span (journal restore of rows >= e).
   hooks.max_verify_rows = prefill::max_span_rows;
-  hooks.verify = [&prefill, &sampler, &session, &fail](std::span<const std::int64_t> inputs,
-                                                      const std::optional<tp2::SamplingWords>& words) {
+  hooks.verify = [&prefill, &sampler, &session, &fail, sink](std::span<const std::int64_t> inputs,
+                                                            const std::optional<tp2::SamplingWords>& words) {
     try {
       const auto p0 = session.snapshot().position;
       const auto result = prefill.span(inputs, true);
@@ -2116,15 +2241,18 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
         view.element_strides[1] = 1;
         drawn.push_back(sampler.draw(view, settings, p0 + row + 1));
       }
+      // M1: the span's rows stay on the host until commit() names the kept ones.
+      if (sink) sink->verify(p0, inputs, drawn, result.main_hidden);
       return drawn;
     } catch (const std::exception& error) {
       fail(std::string("verify failed: ") + error.what());
       throw;
     }
   };
-  hooks.commit = [&prefill, &fail](std::size_t accepted) {
+  hooks.commit = [&prefill, &fail, sink](std::size_t accepted) {
     try {
       prefill.commit(accepted);
+      if (sink) sink->commit(accepted);
     } catch (const std::exception& error) {
       fail(std::string("verify commit failed: ") + error.what());
       throw;
@@ -2448,8 +2576,22 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   const auto spec_fault = prefill::spec_fault_from_environment();
   const auto joint_limit=prefill::joint_rows_configuration(session.conversation_state_count(),
       joint_cursor && std::string_view(joint_cursor)=="1",speculation.enabled);
+  // M1: the DSpark target trace (MainHiddenSink above). Off unless the
+  // directory is set and this rank is selected; needs the M6 TP4 Plan (output
+  // 3) and the scalar decode path (no joint rows).
+  std::unique_ptr<MainHiddenSink> sink;
+  if (const char* trace_dir = std::getenv("MIRAGE_V41_MAIN_HIDDEN_TRACE");
+      trace_dir != nullptr && *trace_dir != '\0' &&
+      prefill::main_hidden_trace_rank_selected(rank.rank, std::getenv("MIRAGE_V41_MAIN_HIDDEN_TRACE_RANKS"))) {
+    require(session.output_count() == 4,
+            "MIRAGE_V41_MAIN_HIDDEN_TRACE needs the TP4 Plan's main_hidden output (M6)");
+    require(joint_limit == 0, "MIRAGE_V41_MAIN_HIDDEN_TRACE does not cover joint decode (set MIRAGE_V41_JOINT_ROWS=0)");
+    sink = std::make_unique<MainHiddenSink>(fs::path(trace_dir), rank.rank, [&states] { return states.active(); });
+    std::cerr << "V4.1 main_hidden trace: rank " << rank.rank << " records -> " << sink->writer.records_path()
+              << " tokens -> " << sink->writer.tokens_path() << std::endl;
+  }
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
-                             rank.route_log.get(), metrics.get());
+                             rank.route_log.get(), metrics.get(), sink.get());
   prefill::configure_speculation(hooks, speculation, spec_fault,
                                  [&prefill](bool all) { prefill.set_spec_fault_all(all); });
   if (resident) {
@@ -2895,8 +3037,10 @@ int run_cluster(const Arguments& args) {
               << " collectives=" << b.collectives_bytes << " (R4 staging " << tp4::r4_staging_bytes << ")"
               << std::endl;
     require_tp4_nccl();
-    require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == 4,
-            "V4.1 TP4 serves four resident banks (MIRAGE_SESSION_RESIDENT_STATES=4, side slots 0)");
+    require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == tp4::resident_states,
+            "V4.1 TP4 serves " + std::to_string(tp4::resident_states) +
+                " resident banks (MIRAGE_SESSION_RESIDENT_STATES=" + std::to_string(tp4::resident_states) +
+                ", side slots 0)");
     for (auto& endpoint : endpoints) {
       const auto nonce = endpoint.connection;
       endpoint.connection = prefill::tp_group_connection(nonce, *group_target);
