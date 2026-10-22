@@ -423,3 +423,49 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   (`build_package.py --phase tp4-reseal-resident`), as anticipated above for the drafter's own pack.
 - **M9 / upstream:** the official confidence head returns a logit; the cap above assumes the reference
   stacks apply a sigmoid before `conf:0.1`. Confirm against SGLang's DSpark scheduler before tuning.
+  *Settled (DeepInfer review, 2026-10-22):* `sigmoid(clamp(logit / T, ±60))`, T = 1.0; the k rule of §5.4.
+- **M9b (speculation integration; branch `dspark/m9b-spec`).** *Done in code, host gates pending:*
+  - **Wire** (`tp2_link.hpp`, `resident_protocol.hpp`): feature bit **`dspark` (32)**, set by a rank whose
+    `ReplicaHooks` carry the four drafter hooks, requires `speculate`; a rank without it makes the hello
+    differ (the pair fails at negotiation: no mixed sessions). Flag **`session_draft` (8)** on RUN / PREFILL /
+    COMMIT = "every rank runs the draft step over the rows this frame committed once its state update is
+    done", on VERIFY = "the inputs d_1 .. d_{w−1} are the drafter's: every follower checks them against its
+    own and fails closed". The flag is admitted only on those four opcodes of a bank with the bit; an old
+    bank hello (no bit 32) refuses flagged frames and otherwise behaves exactly as before. No new frame.
+  - **Hooks** (`session_replica.hpp`): `draft({slot, anchor, token, rows, want}) → {count, drafts[8],
+    confidence[8]}` (`want`: the token the target drew at the anchor = the next input and drafts are wanted;
+    else the token fed at the anchor as a stand-in and only the window update matters), `draft_truncate(slot,
+    position)`, `draft_fork(from, to, position)`, `draft_clear(slot)`; all four or none, need verify/commit
+    and a resident bank. The replica names committed rows only; the serve's `dspark_bridge.hpp` maps them to
+    the last export it was told about (session output 3 after a step, `PrefillResult::main_hidden` after a
+    prefill piece, `SpanResult::main_hidden` rows 0 .. kept−1 after a commit), fails closed when the committed
+    rows are not the exported ones, fences with `cuCtxSynchronize`, binds the slot and calls `draft_step`.
+  - **Sequencing**: rank 0 flags every RUN / PREFILL / COMMIT once `enable_dspark()` ran (after `negotiate()`,
+    before the warm-up, so the drafter's lazy allocations land before the ready line); both ranks run
+    `hooks.draft` after the state update (anchor = position − 1, E = 1 / the piece's rows / kept). Drafts are
+    kept per slot while its position stays anchor + 1 (any state change of the slot drops them). Drafter
+    state operations are paired with reset / truncate / fork whenever the bit is negotiated (also with the
+    lookup drafter selected: the window then just stays empty). A truncate keeps the ring rows below the
+    restored position (no drafter checkpoints: the window is incomplete for ≤ 128 tokens after a rollback,
+    outputs unaffected). Rows ≥ accepted never reach the drafter (the commit's draft step uses `kept`).
+  - **k rule** (`DsparkSchedule`, `adaptive_spec.hpp`, rank 0 only): k ∈ 0..5 maximising
+    (1 + Σ_{j≤k} a_j) / T(k); T(k) = EMA of the measured verify + commit wall at k + 1 rows (k = 0: the plain
+    step) + the draft step's EMA, seeded 30/60/66/72/79/85 ms + 5 ms, unobserved k scaled from the nearest
+    observed one by the seeds' ratio; `∏ ≥ 0.1` as the sanity bound; candidates cut at the first negative
+    draft; then the replica's caps (`max_verify_rows`, slot capacity, next checkpoint boundary). k = 0 → the
+    ordinary step (still drafting). Followers never recompute k (T is rank-local wall time): they check the
+    draft tokens rank 0 sent. Counters (`[v41-speculation]` every 64 verifies and the close line): DSpark
+    verifies, committed tokens per verify, k histogram, agreement per draft position (tested until the first
+    mismatch), T(k), draft ms.
+  - **Switches**: speculation stays off by default; `MIRAGE_V41_SPECULATE=1` with `MIRAGE_V41_DSPARK=1`
+    speculates with DSpark drafts (`MIRAGE_V41_DRAFTER` defaults to `dspark` then, `lookup` keeps the
+    prompt-lookup drafter for A/B; `dspark` without the drafter fails closed); `MIRAGE_V41_DSPARK_K` (1..5,
+    default 5) caps k. `MIRAGE_V41_SPEC_K` stays the lookup drafter's depth.
+  - **Not done / open**: the prefill tail could feed a verify of the first generated token directly (today:
+    window update, then an ordinary step that drafts); `want == false` draft steps run the full block (an
+    append-only drafter entry would save ~4 ms per prefill piece: M9a); `session_chunk` is never flagged (the
+    TP4 serve uses layer-major prefill; a chunked serve would leave window holes); `DsparkDrafter::draft_step`
+    reads its outputs with a synchronous `cuMemcpyDtoH` that is not ordered after a non-blocking session
+    stream — M9a to confirm the drafter's stream is blocking or add a synchronize; the real-stack gates
+    (spec on/off token identity greedy + seeded, rollback gate, cancel_continue, tokens/verify) are the
+    integrator's GPU window.

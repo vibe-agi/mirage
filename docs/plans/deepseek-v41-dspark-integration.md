@@ -90,7 +90,7 @@ rollback.
 | M3 | drafter kernels + plan nodes (attention/mHC/MoE/Markov/confidence), the drafter ModelRuntime | M2 | ≥ 99 % draft agreement vs `dspark_reference.py record` on the M1 trace |
 | M5 | memory re-budget, 3 banks, drafter reserve, re-bind, re-admit | decision 2 | Rule H after warm-up ≥ 16 GiB on every rank |
 | M6 | `main_hidden` export from decode / verify / prefill rows | – | rows equal the reference's `main_hidden` on the M1 trace |
-| M9 | serve: draft step sequencing, `session_draft`, k from confidence, feature bit, drafter state in truncate/fork/checkpoints | M3, M6, W1 | spec on/off token identity (greedy + seeded), rollback gate, cancel_continue, tokens/verify report |
+| M9 | serve: draft step sequencing, `session_draft`, k from confidence, feature bit, drafter state in truncate/fork/checkpoints. *M9a:* the drafter's OwnerStore / activation; *M9b (`dspark/m9b-spec`, coded):* frames, hooks, replica sequencing, k rule, `dspark_bridge.hpp` (drafter.md §8 "M9b") | M3, M6, W1 | spec on/off token identity (greedy + seeded), rollback gate, cancel_continue, tokens/verify report |
 | M10 | verify-span speed at tiny M (expert kernels at w rows via the Window, attention twins) | W0 numbers | kernel gates (row identity), harness |
 
 Parallelizable now: M2 (Python), M6 (plugin + driver), M1 (needs a GPU slot: the reference recorder uses
