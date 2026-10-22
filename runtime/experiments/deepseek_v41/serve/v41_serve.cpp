@@ -182,6 +182,17 @@ bool tp4_windows_enabled() {
   const char* value = std::getenv("MIRAGE_V41_TP4_WINDOWS");
   return value == nullptr || std::string_view(value) != "0";
 }
+// MIRAGE_V41_SPAN_WINDOWS (M10; unset or 1: the store admits a span node per
+// target layer and the span mode runs its FFN through the Windows; 0: no span
+// node is derived or validated and the bindings keep the Lease-set path, i.e.
+// the activation and the spans of the serve before M10). Anything else fails
+// closed; the bindings read the same switch.
+bool span_windows_enabled() {
+  const char* text = std::getenv("MIRAGE_V41_SPAN_WINDOWS");
+  const std::string_view value = text ? text : "";
+  require(value.empty() || value == "0" || value == "1", "MIRAGE_V41_SPAN_WINDOWS must be 0 or 1");
+  return value != "0";
+}
 
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t vocab = 129280;
@@ -842,9 +853,11 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
                      node->operands.data(), node->operands.size()};
       node->domain = {domain.layer_id, domain.expert_id_start, domain.expert_count, domain.top_k};
       nodes_.push_back(std::move(node));
-      // M10: the target domains' span nodes (the Windows are prepared later).
+      // M10: the target domains' span nodes (the Windows are prepared later;
+      // MIRAGE_V41_SPAN_WINDOWS=0: none, the activation of the serve before M10).
       std::unique_ptr<OwnedNode> span;
-      if (tp4_kernel_ != nullptr && domain.layer_id < window_of_layer_.size()) span = derive_span_node(*nodes_.back());
+      if (tp4_kernel_ != nullptr && domain.layer_id < window_of_layer_.size() && span_windows_enabled())
+        span = derive_span_node(*nodes_.back());
       span_nodes_.push_back(std::move(span));
     }
     keys_.reserve(bindings_.size());
@@ -2908,8 +2921,10 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
                                     activation};
   // The decode Windows hold their Demand slots for the store's lifetime.
   inputs.reserved_demand_slots = rank.store ? rank.store->window_count() : 0;
-  // M10: the span mode runs its FFN through those Windows when they exist.
-  inputs.span_windows = rank.store && rank.store->window_count() != 0 ? rank.store.get() : nullptr;
+  // M10: the span mode runs its FFN through those Windows when they exist and
+  // the store admitted span nodes (MIRAGE_V41_SPAN_WINDOWS).
+  inputs.span_windows =
+      rank.store && rank.store->window_count() != 0 && rank.store->span_node_count() != 0 ? rank.store.get() : nullptr;
   return inputs;
 }
 

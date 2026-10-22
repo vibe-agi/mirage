@@ -93,6 +93,13 @@ rollback.
 | M9 | serve: draft step sequencing, `session_draft`, k from confidence, feature bit, drafter state in truncate/fork/checkpoints | M3, M6, W1 | spec on/off token identity (greedy + seeded), rollback gate, cancel_continue, tokens/verify report |
 | M10 | verify-span speed at tiny M (expert kernels at w rows via the Window, attention twins) | W0 numbers | kernel gates (row identity), harness |
 
+*M10-1 (branch `dspark/m10-verify-span`):* the span's FFN runs through the decode's prepared Windows: the
+Router on the device, the multi-row colsplit4 Window launch (every block pinned: no Lease set, no miss, no
+fence, no host wait), V6's finish over the Window's rows. The OwnerStore admits, per target layer, a span node
+of `max_span_rows` rows next to the capacity-1 Expert node (`ResidentExpertWindow::launch` admits any
+validated node of its domain); `MIRAGE_V41_SPAN_WINDOWS=0` restores the set path and the pre-M10 activation.
+Rows ≥ 1 can no longer be resident-only: `span_sets` / `SpecFault` only matter with the switch off.
+
 Parallelizable now: M2 (Python), M6 (plugin + driver), M1 (needs a GPU slot: the reference recorder uses
 ~12 GB on one Spark with the service stopped on that host). Serial on the integrator: W0, M5, W1, M9,
 gates, measurements. Every mutation goes through the autoresearch harness (`redeploy.sh build|tests|gates|
