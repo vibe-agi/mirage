@@ -25,6 +25,7 @@
 // direct kernel + host-collective path bit for bit. --bench adds per-launch
 // timings.
 #include "mirage/backends/deepseek_v41_ffn/dspark_glue_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
 
@@ -959,10 +960,11 @@ void plugin_test() {
     int advertised = 0;
     for (const char* id : {MIRAGE_V41_DSPARK_EMBEDDING_KERNEL_ID, MIRAGE_V41_DSPARK_MAIN_PROJ_KERNEL_ID,
                            MIRAGE_V41_DSPARK_ROUTER_KERNEL_ID, MIRAGE_V41_DSPARK_MARKOV_KERNEL_ID,
-                           MIRAGE_V41_DSPARK_CONFIDENCE_KERNEL_ID})
+                           MIRAGE_V41_DSPARK_CONFIDENCE_KERNEL_ID, MIRAGE_V41_DSPARK_LM_HEAD_KERNEL_ID})
       for (std::size_t i = 0; i < plugin.kernel_count; ++i)
         advertised += std::strcmp(plugin.kernel_ids[i], id) == 0;
-    expect(advertised == 5, "resident plugin advertises the five glue kernel ids", advertised);
+    expect(advertised == 6, "resident plugin advertises the six glue kernel ids (M12: + the BF16 head)",
+           advertised);
   }
   // validate: every contract node accepted; mutations rejected.
   {
@@ -1357,6 +1359,174 @@ void head_test() {
   check(cudaStreamDestroy(stream), "stream destroy");
 }
 
+__global__ void widen_bf16_kernel(const std::uint16_t* in, float* out, std::size_t count) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < count;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    out[i] = __uint_as_float(static_cast<unsigned>(in[i]) << 16);
+}
+
+// M12: the drafter's own head (deepseek_v41.dspark_lm_head.tp4_local_bf16.v1, rank 2) on the
+// BF16 vocab quarter: validate (exact contract, mutations rejected), this rank's quarter of
+// every row == five one-row mirage_v41_lm_head_bf16 calls byte for byte (the decode's chain),
+// the other quarters unwritten, and against the pre-M12 FP32 cuBLAS head over the widened
+// rows (the same math; only the summation order differs): max relative error reported.
+void head_bf16_test() {
+  std::printf("-- drafter BF16 head (M12; 5 rows, rank 2)\n");
+  constexpr int rank = 2;
+  const auto& plugin = v41::resident_plugin();
+  auto make = [](NodeHolder& n, ScalarType weight, std::size_t workspace, const char* operation) {
+    n.operation = operation;
+    n.kernel = MIRAGE_V41_DSPARK_LM_HEAD_KERNEL_ID;
+    n.inputs = {tensor("activation.head.input", ScalarType::bf16, {kBlock, kHidden})};
+    n.outputs = {tensor("activation.logits", ScalarType::fp32, {kBlock, kVocab})};
+    n.operands = {operand("resident.head.weight.rank2", weight, {kPart, kHidden})};
+    n.finish(workspace);
+  };
+  NodeHolder n;
+  make(n, ScalarType::bf16, MIRAGE_V41_DSPARK_LM_HEAD_WORKSPACE_BYTES, "lm_head");
+  const char* reason = nullptr;
+  expect(plugin.validate(&n.descriptor, &reason), reason != nullptr ? reason : "validate admits the BF16 head node");
+  {
+    NodeHolder fp32, workspace, renamed;
+    make(fp32, ScalarType::fp32, 0, "lm_head");
+    make(workspace, ScalarType::bf16, 256, "lm_head");
+    make(renamed, ScalarType::bf16, 0, "head");
+    expect(!plugin.validate(&fp32.descriptor, &reason), "BF16 head rejects an FP32 quarter");
+    expect(!plugin.validate(&workspace.descriptor, &reason), "BF16 head rejects a workspace");
+    expect(!plugin.validate(&renamed.descriptor, &reason), "BF16 head rejects another operation id");
+  }
+  CUcontext context{};
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  v41::ActivationInput input{};
+  input.expected_context = context;
+  input.context_owner = std::shared_ptr<const void>(new int(0), [](const void* p) { delete static_cast<const int*>(p); });
+  input.tensor_parallel_opaque = &input;
+  input.all_reduce_bf16 = &no_gather;
+  input.all_reduce_fp32 = &no_gather;
+  input.all_gather_fp32 = &no_gather;
+  input.tensor_parallel_rank = rank;
+  input.tensor_parallel_world = kWorld;
+  Device<std::uint16_t> d_weight(static_cast<std::size_t>(kPart) * kHidden);
+  fill_bf16(d_weight, 1907, 118, 6);
+  Device<float> d_wide(d_weight.count);
+  widen_bf16_kernel<<<1024, 256>>>(d_weight.ptr, d_wide.ptr, d_weight.count);
+  Device<std::uint16_t> d_input(static_cast<std::size_t>(kBlock) * kHidden);
+  fill_bf16(d_input, 1908, 124, 6);
+  Device<float> d_logits(static_cast<std::size_t>(kBlock) * kVocab), d_rows(static_cast<std::size_t>(kBlock) * kPart),
+      d_fp32(static_cast<std::size_t>(kBlock) * kVocab);
+  check(cudaMemset(d_logits.ptr, 0x7f, d_logits.count * 4), "sentinel");
+  check(cudaDeviceSynchronize(), "fills");
+  cudaStream_t stream{};
+  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+  const ResidentNodeDescriptorV1* descriptors[] = {&n.descriptor};
+  void* instance = plugin.create(&input, descriptors, 1, &reason);
+  expect(instance != nullptr, reason != nullptr ? reason : "BF16 head create");
+  if (instance == nullptr) return;
+  ResidentLaunchV1 launch{};
+  launch.descriptor = &n.descriptor;
+  const void* inputs[] = {d_input.ptr};
+  void* outputs[] = {d_logits.ptr};
+  const void* operands[] = {d_weight.ptr};
+  launch.inputs = inputs;
+  launch.outputs = outputs;
+  launch.resident_operands = operands;
+  launch.workspace = nullptr;
+  launch.tokens = 3;  // E; the head runs its 5 block rows
+  launch.stream = stream;
+  const auto status = plugin.launch(instance, &launch);
+  check(cudaStreamSynchronize(stream), "BF16 head sync");
+  expect(status == 0, "BF16 head launch", status);
+  if (bench) {
+    cudaEvent_t a{}, b{};
+    check(cudaEventCreate(&a), "event");
+    check(cudaEventCreate(&b), "event");
+    for (int i = 0; i < 3; ++i) static_cast<void>(plugin.launch(instance, &launch));
+    check(cudaEventRecord(a, stream), "record");
+    for (int i = 0; i < 20; ++i) static_cast<void>(plugin.launch(instance, &launch));
+    check(cudaEventRecord(b, stream), "record");
+    check(cudaEventSynchronize(b), "sync");
+    float ms = 0.0F;
+    check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+    const double us = ms * 1000.0 / 20.0;
+    std::printf("time drafter BF16 head: %.1f us per launch (%.0f GB/s of the %zu-byte quarter)\n", us,
+                static_cast<double>(d_weight.count) * 2.0 / (us * 1e3), d_weight.count * 2);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+  }
+  plugin.destroy(instance);
+  // Five one-row calls of the decode's kernel: the per-row reference bits.
+  for (int r = 0; r < kBlock; ++r)
+    check(mirage_v41_lm_head_bf16(d_input.ptr + static_cast<std::size_t>(r) * kHidden, d_weight.ptr,
+                                  d_rows.ptr + static_cast<std::size_t>(r) * kPart, kPart, kHidden, stream),
+          "one-row head");
+  // The pre-M12 FP32 head (deepseek_v41.lm_head.tp4_local.v2, quarter rows) over the widened rows.
+  {
+    constexpr std::size_t head_workspace = 32U * 1024U * 1024U + static_cast<std::size_t>(kBlock) * kHidden * 4U;
+    NodeHolder old;
+    old.operation = "lm_head";
+    old.kernel = "deepseek_v41.lm_head.tp4_local.v2";
+    old.inputs = {tensor("activation.head.input", ScalarType::bf16, {kBlock, kHidden})};
+    old.outputs = {tensor("activation.logits", ScalarType::fp32, {kBlock, kVocab})};
+    old.operands = {operand("resident.head.weight.rank2", ScalarType::fp32, {kPart, kHidden})};
+    old.finish(head_workspace);
+    const ResidentNodeDescriptorV1* old_descriptors[] = {&old.descriptor};
+    void* old_instance = plugin.create(&input, old_descriptors, 1, &reason);
+    expect(old_instance != nullptr, reason != nullptr ? reason : "FP32 head create");
+    if (old_instance == nullptr) return;
+    Device<std::uint8_t> d_workspace(head_workspace);
+    ResidentLaunchV1 old_launch = launch;
+    old_launch.descriptor = &old.descriptor;
+    void* old_outputs[] = {d_fp32.ptr};
+    const void* old_operands[] = {d_wide.ptr};
+    old_launch.outputs = old_outputs;
+    old_launch.resident_operands = old_operands;
+    old_launch.workspace = d_workspace.ptr;
+    expect(plugin.launch(old_instance, &old_launch) == 0, "FP32 head launch");
+    check(cudaStreamSynchronize(stream), "FP32 head sync");
+    if (bench) {
+      cudaEvent_t a{}, b{};
+      check(cudaEventCreate(&a), "event");
+      check(cudaEventCreate(&b), "event");
+      check(cudaEventRecord(a, stream), "record");
+      for (int i = 0; i < 20; ++i) static_cast<void>(plugin.launch(old_instance, &old_launch));
+      check(cudaEventRecord(b, stream), "record");
+      check(cudaEventSynchronize(b), "sync");
+      float ms = 0.0F;
+      check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+      std::printf("time drafter FP32 head (pre-M12): %.1f us per launch\n", ms * 1000.0 / 20.0);
+      cudaEventDestroy(a);
+      cudaEventDestroy(b);
+    }
+    plugin.destroy(old_instance);
+  }
+  check(cudaStreamSynchronize(stream), "references");
+  const auto logits = d_logits.download(), rows = d_rows.download(), fp32 = d_fp32.download();
+  std::size_t own_differ = 0, other_written = 0;
+  double max_rel = 0.0, max_abs = 0.0, scale = 0.0;
+  const std::uint32_t sentinel = 0x7f7f7f7fU;
+  for (int r = 0; r < kBlock; ++r)
+    for (int v = 0; v < kVocab; ++v) {
+      const std::size_t i = static_cast<std::size_t>(r) * kVocab + static_cast<std::size_t>(v);
+      if (v / kPart != rank) {
+        other_written += std::memcmp(&logits[i], &sentinel, 4) != 0;
+        continue;
+      }
+      const std::size_t local = static_cast<std::size_t>(r) * kPart + static_cast<std::size_t>(v - rank * kPart);
+      own_differ += std::memcmp(&logits[i], &rows[local], 4) != 0;
+      const double diff = std::fabs(static_cast<double>(logits[i]) - static_cast<double>(fp32[i]));
+      max_abs = std::max(max_abs, diff);
+      scale = std::max(scale, std::fabs(static_cast<double>(fp32[i])));
+      max_rel = std::max(max_rel, diff / std::max(1e-3, std::fabs(static_cast<double>(fp32[i]))));
+    }
+  expect(own_differ == 0, "BF16 head rows == five one-row decode-head calls (bytes)", static_cast<double>(own_differ));
+  expect(other_written == 0, "BF16 head leaves the other quarters unwritten", static_cast<double>(other_written));
+  std::printf("BF16 head vs the pre-M12 FP32 cuBLAS head (same math, other order): max abs %.3g, max rel %.3g\n",
+              max_abs, max_rel);
+  expect(max_abs <= 1e-4 * scale, "BF16 head agrees with the FP32 head within FP32 summation noise",
+         max_abs / std::max(scale, 1e-30));
+  check(cudaStreamDestroy(stream), "stream destroy");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1377,6 +1547,7 @@ int main(int argc, char** argv) {
   confidence_test();
   plugin_test();
   head_test();
+  head_bf16_test();
   if (failures != 0) {
     std::printf("V4.1 dspark glue gate FAILED (%d)\n", failures);
     return 1;

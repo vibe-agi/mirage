@@ -14,8 +14,10 @@ The TP-N layout (plan docs/plans/deepseek-v41-tp4-dspark.md §3, §6 and the des
 docs/plans/deepseek-v41-dspark-drafter.md §3) follows the target at world N: heads, wo_a groups
 and the wo_b K range split like ``ColumnParallelLinear``/``RowParallelLinear``; routed experts
 in colsplit-N (W1/W3 rows in whole 128-row tiles, 5/5/4/4 at N = 4; W2 rows N-way); the
-shared expert split N ways in 32-row blocks; the embedding and LM head are the target's
-vocab shards (no drafter bytes). Mirage-specific choices for the rest are documented on
+shared expert split N ways in 32-row blocks; the embedding is the target's vocab shard (no
+drafter bytes) and the LM head is the drafter's OWN copy of the target's vocab shard in the
+checkpoint's BF16 (M12: the target holds the same rows widened to FP32 for its bit-exact cuBLAS
+head; the drafter's head reads half those bytes). Mirage-specific choices for the rest are documented on
 ``_PLACEMENT``. Drafts never change an output byte, so none of these placements is bit-gated.
 """
 from __future__ import annotations
@@ -242,6 +244,12 @@ class DsparkInventory:
     def total_bytes(self) -> int:
         return sum(t.bytes for t in self.tensors)
 
+    @property
+    def owned(self) -> tuple[DsparkTensor, ...]:
+        """The tensors the drafter package holds bytes of: every ``mtp.*`` tensor, then the
+        shared target tensors whose placement is not ``target`` (M12: ``head.weight``)."""
+        return self.tensors + tuple(t for t in self.shared if placement(t) != "target")
+
     def bytes_by_component(self) -> dict[str, int]:
         out: dict[str, int] = {}
         for tensor in self.tensors:
@@ -343,6 +351,11 @@ def load_inventory(checkpoint: Path, *, with_headers: bool = False) -> DsparkInv
 #   main_norm, draft_norm, q/kv norms, mHC, router, wq_a, wkv: replicated, as the target.
 #   shared expert  rows (W1/W3, 32-row blocks) / rows (W2): four ways, fused into the routed
 #                            colsplit gathers like the target's SHARED_SPLIT.
+#   lm_head        rows   -- M12: the drafter's own copy of the target's vocab quarter (the
+#                            official ParallelHead split), checkpoint BF16 bytes (the target
+#                            widens the same rows to FP32): 331 MB instead of 662 MB read per
+#                            rank per draft step. The FP32 math over the widened rows is the
+#                            official head's, so the reference needs no change.
 _PLACEMENT = {
     "attention.sink": "rows",
     "attention.wq_a": "replicated", "attention.q_norm": "replicated",
@@ -356,13 +369,20 @@ _PLACEMENT = {
     "expert.w1": "tiles", "expert.w3": "tiles", "expert.w2": "rows",
     "main_proj": "rows", "main_norm": "replicated", "draft_norm": "replicated",
     "markov.embedding": "replicated", "markov.head": "rows", "confidence.weight": "replicated",
-    "embedding.weight": "target", "lm_head.weight": "target",
+    "embedding.weight": "target", "lm_head.weight": "rows",
 }
 
 
 def _base_role(role: str) -> str:
     return role.rsplit(".", 1)[0] if role.endswith((".weight", ".scale")) and \
         role.rsplit(".", 1)[0] in _PLACEMENT else role
+
+
+def placement(tensor: DsparkTensor) -> str:
+    """The TP placement of ``tensor`` (``_PLACEMENT`` by role)."""
+    value = _PLACEMENT.get(_base_role(tensor.role))
+    _require(value is not None, f"no TP placement for role {tensor.role}")
+    return value
 
 
 def tile_rows(rows: int, world: int, rank: int, tile: int = EXPERT_TILE_ROWS) -> tuple[int, int]:
@@ -388,17 +408,16 @@ class DsparkShard:
 
 
 def _shard(tensor: DsparkTensor, world: int, rank: int) -> DsparkShard:
-    placement = _PLACEMENT.get(_base_role(tensor.role))
-    _require(placement is not None, f"no TP placement for role {tensor.role}")
+    placement_ = placement(tensor)
     shape = tensor.shape
-    if placement in ("replicated", "excluded") or world == 1:
-        size = 0 if placement == "excluded" else tensor.bytes
-        return DsparkShard(tensor.name, placement, None, 0, shape[0], shape, size)
-    axis = 1 if placement == "columns" else 0
+    if placement_ in ("replicated", "excluded") or world == 1:
+        size = 0 if placement_ == "excluded" else tensor.bytes
+        return DsparkShard(tensor.name, placement_, None, 0, shape[0], shape, size)
+    axis = 1 if placement_ == "columns" else 0
     is_scale = tensor.dtype == "F8_E8M0" and tensor.component != "routed_expert"
     block = FP8_BLOCK if is_scale else 1  # FP8 scale rows/columns cover 32 weight rows/columns
     logical = shape[axis] * block
-    if placement == "tiles":
+    if placement_ == "tiles":
         start, length = tile_rows(logical, world, rank)
     else:
         _require(logical % world == 0, f"{tensor.name} does not split {world} ways")
@@ -408,7 +427,7 @@ def _shard(tensor: DsparkTensor, world: int, rank: int) -> DsparkShard:
              f"{tensor.name} split is not whole {block}-blocks")
     start, length = start // block, length // block
     new_shape = tuple(length if a == axis else d for a, d in enumerate(shape))
-    return DsparkShard(tensor.name, placement, axis, start, length, new_shape,
+    return DsparkShard(tensor.name, placement_, axis, start, length, new_shape,
                        math.prod(new_shape) * ELEMENT_BYTES[tensor.dtype])
 
 
@@ -428,12 +447,14 @@ def rank_layout(inv: DsparkInventory, world: int = 4, rank: int = 0) -> tuple[Ds
 
 
 def rank_bytes(inv: DsparkInventory, world: int = 4) -> list[dict]:
-    """Drafter bytes resident per rank (target-shared tensors excluded), by component."""
+    """Drafter bytes resident per rank (the ``owned`` tensors: the target-placed shared
+    embedding excluded, the drafter's own head quarter included), by component."""
     out = []
     for rank in range(world):
         by: dict[str, int] = {}
-        for tensor, shard in zip(inv.tensors, rank_layout(inv, world, rank)):
-            by[tensor.component] = by.get(tensor.component, 0) + shard.bytes
+        shards = {shard.name: shard for shard in rank_layout(inv, world, rank)}
+        for tensor in inv.owned:
+            by[tensor.component] = by.get(tensor.component, 0) + shards[tensor.name].bytes
         out.append({"rank": rank, "bytes": sum(by.values()), "by_component": by})
     return out
 

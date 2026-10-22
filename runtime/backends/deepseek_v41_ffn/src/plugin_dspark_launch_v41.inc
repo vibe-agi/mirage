@@ -510,6 +510,23 @@ std::int32_t launch_dspark_confidence(const ResidentLaunchV1& request, CUstream 
              : dspark_failure;
 }
 
+// deepseek_v41.dspark_lm_head.tp4_local_bf16.v1 (M12): logits[i][32,320 r + v] for the 5 block
+// rows = the BF16 gemvx rows twin over the drafter's own BF16 vocab quarter (one weight read;
+// each row is the decode's one-row chain, FP32 over the exact widening of the checkpoint's
+// BF16 rows, i.e. the official ParallelHead math). The other quarters of every row are left
+// unwritten: the markov.i steps read only this rank's quarter (as M11's FP32 head).
+std::int32_t launch_dspark_lm_head(ResidentInstance& instance, const ResidentLaunchV1& request,
+                                   CUstream stream) noexcept {
+  auto* logits = static_cast<float*>(request.outputs[0]) +
+                 static_cast<std::size_t>(instance.rank) * static_cast<std::size_t>(dspark_vocab_part);
+  return mirage_v41_lm_head_bf16_rows(request.inputs[0], static_cast<long long>(hidden),
+                                      request.resident_operands[0], logits, static_cast<long long>(dspark_vocab),
+                                      static_cast<int>(dspark_vocab_part), static_cast<int>(dspark_block),
+                                      static_cast<int>(hidden), reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess
+             ? dspark_success
+             : dspark_failure;
+}
+
 std::int32_t launch_dspark(ResidentInstance& instance, const ResidentLaunchV1& request,
                            DsparkKind kind, CUstream stream) noexcept {
   if (!instance.local || instance.world != 4) return dspark_invalid;
@@ -522,6 +539,7 @@ std::int32_t launch_dspark(ResidentInstance& instance, const ResidentLaunchV1& r
     case DsparkKind::router: return launch_dspark_router(request, stream);
     case DsparkKind::markov: return launch_dspark_markov(instance, request, stream);
     case DsparkKind::confidence: return launch_dspark_confidence(request, stream);
+    case DsparkKind::lm_head: return launch_dspark_lm_head(instance, request, stream);
     case DsparkKind::none: break;
   }
   return dspark_invalid;

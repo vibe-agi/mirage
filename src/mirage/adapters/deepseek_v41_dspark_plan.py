@@ -10,8 +10,9 @@ One Plan execution is ONE draft step for ONE slot, the official ``forward_spec``
 2. **Draft block**: the target's embedding of ``[t, noise x 4]`` expanded to the hc copies,
    identity pre-mix, three ``DSparkBlock``s (mHC, attention over the valid window entries
    plus the five block rows, non-causal inside the block, MoE over 128 experts top-3 with
-   the fused shared expert), ``hc_pre`` + ``mtp.2.norm`` and the TARGET head over the five
-   rows (FP32 quarter, batched: drafts are not bit-gated).
+   the fused shared expert), ``hc_pre`` + ``mtp.2.norm`` and the head over the five rows
+   (M12: the drafter's own BF16 copy of the target's vocab quarter, one weight read for the
+   five rows; each rank keeps its quarter of every row: drafts are not bit-gated).
 3. **Markov**: five sequential steps, each a rank-256 bias over this rank's vocab quarter,
    a local argmax and an 8-byte ``(value, index)`` all-gather (greedy drafts, v1).
 4. **Confidence**: ``proj_fp32(cat(x_i, markov.embed(tok_i)))`` per row, packed with the
@@ -40,16 +41,18 @@ ModelSession's position is the anchor, not a history: the runtime sets it to P b
 each step (M3c, ``DsparkDrafter``).
 
 **Operands.** ``resident_operands`` is M2's ``plan-stub.json`` list (the views of
-``resident.pack`` in pack order) followed by the two shared target views
-(``resident.embed.weight.rank{r}`` BF16 and ``resident.head.weight.rank{r}`` FP32, the
-target TP4 Plan's own descriptors): the Plan validator closes node operands over the
-operand list, so the embedding and head nodes cannot name views outside it. Adopting the
-M2 pack therefore means re-pointing the Resident index's ``plan_sha256`` and
-``identity.graph_sha256`` to this Plan and binding the two trailing operands from the
-target package (a loader extension; see §8 of the drafter design).
+``resident.pack`` in pack order; since M12 its last view is the drafter's own BF16 head
+quarter ``resident.head.weight.rank{r}``, the checkpoint's rows) followed by the shared
+target view ``resident.embed.weight.rank{r}`` (BF16, the target TP4 Plan's own
+descriptor): the Plan validator closes node operands over the operand list, so the
+embedding node cannot name views outside it. Adopting the M2 pack therefore means
+re-pointing the Resident index's ``plan_sha256`` and ``identity.graph_sha256`` to this
+Plan and binding the trailing operand from the target package (a loader extension; see
+§8 of the drafter design). Before M12 the head also borrowed the target's FP32 quarter
+(662 MB read per draft step, 2.87 ms of ~6.5 ms).
 
 **Kernels.** Target kernels are reused where their contract fits (glue norms/mHC, the
-colsplit4 routed experts with the fused shared expert, the TP4 LM head); every new kernel
+colsplit4 routed experts with the fused shared expert); every new kernel
 id ``deepseek_v41.dspark_*`` carries a ``kernel_contract`` in ``kernel_contracts`` — the
 specification module M3b implements. ``REUSED_KERNEL_NEEDS`` lists what the reused
 kernels must additionally admit (5 block rows, layer ids 40..42, top-3 routes, shared
@@ -82,7 +85,6 @@ WORLD = dp.WORLD
 FFN_PREPARE_KERNEL = "deepseek_v41.ffn_prepare.v1"
 FFN_FINISH_KERNEL = "deepseek_v41.ffn_finish.v1"
 HEAD_NORM_KERNEL = "deepseek_v41.final_norm.v1"          # hc_pre(last ffn_pre) + mtp.2.norm
-LM_HEAD_KERNEL = "deepseek_v41.lm_head.tp4_local.v2"      # the target's FP32 quarter, batched rows
 EXPERT_KERNEL = colsplit.TP4_EXPERTS.kernel_id            # deepseek_v41.fp4_routed_expert.colsplit4.v1
 EXPERT_QUANTIZATION = colsplit.TP4_EXPERTS.quantization_id
 # The target's router family with the drafter Gate's parameters (128 experts, top-3):
@@ -95,15 +97,18 @@ WINDOW_APPEND_KERNEL = "deepseek_v41.dspark_window_append.v1"
 ATTENTION_KERNEL = "deepseek_v41.dspark_attention.tp4_local.v1"
 MARKOV_KERNEL = "deepseek_v41.dspark_markov_step.tp4_local.v1"
 CONFIDENCE_KERNEL = "deepseek_v41.dspark_confidence.v1"
+# M12: the head over the B block rows on the drafter's own BF16 vocab quarter (one weight
+# read, each rank keeps its quarter of every row). Before M12: the target's
+# deepseek_v41.lm_head.tp4_local.v2 at capacity 5 on the target's FP32 quarter.
+LM_HEAD_KERNEL = "deepseek_v41.dspark_lm_head.tp4_local_bf16.v1"
 NEW_KERNELS = (EMBEDDING_KERNEL, MAIN_PROJ_KERNEL, WINDOW_APPEND_KERNEL, ATTENTION_KERNEL,
-               ROUTER_KERNEL, MARKOV_KERNEL, CONFIDENCE_KERNEL)
+               ROUTER_KERNEL, LM_HEAD_KERNEL, MARKOV_KERNEL, CONFIDENCE_KERNEL)
 
 # The plugin's workspace formulas (runtime/backends/deepseek_v41_ffn/src/plugin.cpp):
-# small_blas_workspace, mxfp4_colsplit4_workspace_bytes_per_token, TP4 lm_head =
-# 32 MiB cuBLAS + FP32 rows. The glue kernels (dspark_glue_plugin.hpp) use no cuBLAS.
+# small_blas_workspace, mxfp4_colsplit4_workspace_bytes_per_token. The glue kernels
+# (dspark_glue_plugin.hpp) and the M12 head use no cuBLAS.
 _SMALL_BLAS = 4 * 1024**2
 _EXPERT_PER_ROW = 91_392
-_LM_HEAD_BLAS = 32 * 1024**2
 _ATTENTION_WORKSPACE = 8 * 1024**2        # the target's window attention value (tokens 1, 2)
 _FFN_PREPARE_WORKSPACE = 5 * 1024**2      # the target's small_ffn_prepare_workspace
 _FP8_BLOCK = dspark.FP8_BLOCK
@@ -148,10 +153,8 @@ def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry) -> dict[str,
         EXPERT_KERNEL: rows * _EXPERT_PER_ROW,
         FFN_FINISH_KERNEL: 0,
         HEAD_NORM_KERNEL: 0,
-        # M3c: the batched TP4 head: FP32 input rows, then the [WORLD, rows, vocab / WORLD]
-        # FP32 gather staging (this rank's chunk is the GEMM output; NCCL in-place), as
-        # plugin.cpp's tp4_lm_head_workspace_for(rows) pins it.
-        LM_HEAD_KERNEL: _LM_HEAD_BLAS + rows * hidden * 4,
+        # M12: the BF16 gemvx rows twin reads the BF16 input rows directly, no collective.
+        LM_HEAD_KERNEL: 0,
         # M3b-glue: 505 x 8 B (max, index) block partials padded to 4,096 + the
         # WORLD x 8 B gather slots padded to 256 (4,352 B).
         MARKOV_KERNEL: 4_096 + 256,
@@ -191,12 +194,14 @@ def deepseek_v41_dspark_provider_contract(rank: int, geo: dspark.DsparkGeometry)
         "main_proj": {"placement": "output-rows", "rows": [geo.hidden // WORLD * rank,
                                                             geo.hidden // WORLD]},
         "markov_head": {"embed": "replicated", "head_rows": [vocab_part * rank, vocab_part]},
+        "lm_head": {"storage": "drafter-bf16-checkpoint-rows", "rows": [vocab_part * rank, vocab_part],
+                    "logits": "rank-local-quarter-of-every-row"},
         "reduction": target["reduction"],
         "collectives": {
             "embedding": "bf16-r4-all-reduce", "main_proj": "bf16-all-gather-rows",
             "wo_b": "fp32-r4-all-reduce", "routed_experts": "fp32-all-gather-columns",
             "routed_activation": "bf16-all-gather-columns",
-            "shared_expert": "fused-into-routed-gathers", "lm_head": "fp32-all-gather",
+            "shared_expert": "fused-into-routed-gathers", "lm_head": "none",
             "markov_step": "argmax-value-index-all-gather-8b"},
         "positions": {"launch_position": "anchor P: the last committed row's position",
                       "launch_tokens": "E: valid rows of input.main_hidden, 1..window; nodes after "
@@ -334,6 +339,19 @@ def kernel_contracts(geo: dspark.DsparkGeometry, rank: int) -> dict[str, dict]:
                 "normalized by (sum + 1e-20), x route_scale 1.5; bias_vl never read (text). "
                 "A parameter change of the target kernel (384/6 -> 128/3), new id."),
         },
+        LM_HEAD_KERNEL: {
+            "inputs": [("activation.head.input", "bf16", [B, d])],
+            "outputs": [("activation.logits", "fp32", [B, geo.vocab])],
+            "resident_operands": [(f"resident.head.weight{r}", "bf16", [vocab_part, d])],
+            "collectives": [],
+            "semantics": (
+                "logits[i, 32,320 r + v] = dot(float(W_quarter[v]), float(x_i)) for the B block rows "
+                "and this rank's vocab rows v < 32,320 (the official ParallelHead's FP32 math: its "
+                "FP32 parameter is the exact widening of these BF16 checkpoint rows), one weight "
+                "read for the B rows (the decode's BF16 gemvx chain, mirage_v41_lm_head_bf16_rows); "
+                "the other ranks' quarters of each row are left unwritten (the Markov steps read only "
+                "this rank's quarter). Row count B from the buffer shapes."),
+        },
         MARKOV_KERNEL: {
             "inputs": [("activation.logits", "fp32", [B, geo.vocab]),
                        ("tok_i: input.anchor_token (i = 0) | activation.markov.{i}.token", "int64", [1])],
@@ -382,10 +400,6 @@ REUSED_KERNEL_NEEDS = {
                         "the node id (ffn_layer admits < 43); workspace at 5 rows = the small formula",
     FFN_FINISH_KERNEL: f"{_ROWS_RULE}; layer ids 40..42 in the node id",
     HEAD_NORM_KERNEL: f"{_ROWS_RULE}; operand resident.mtp.2.norm.weight",
-    LM_HEAD_KERNEL: f"{_ROWS_RULE} (rank-local kernels admit capacity 5 for the head only; one batched "
-                    "FP32 cublasGemmEx over the 5 rows into a temporary [4, 5, 32,320] layout of the "
-                    "logits buffer, NCCL in-place all-gather, a copy into the cuBLAS region, 2D copies "
-                    "back into the logits rows: drafts are not bit-gated); workspace 32 MiB + 5 x 5120 x 4",
     EXPERT_KERNEL: f"{_ROWS_RULE}; route buffers [5, 3] (top-3) over expert ids 0..127 at layer ids "
                    "40..42 of the dspark Expert pool (M2, kernel id unchanged so the pool binds); "
                    "the six shared-expert operands are this rank's row QUARTERS ([576, 5120] / "
@@ -464,7 +478,8 @@ def compile_deepseek_v41_dspark_rank_plan(
         buffers.append(value)
         return identifier
 
-    # Operands: M2's pack order first (the stub), then the two shared target views.
+    # Operands: M2's pack order first (the stub; its last view is the drafter's own BF16
+    # head quarter), then the shared target view(s) (placement "target": the embedding).
     views = dp.resident_views(inventory, rank)
     operands = [v.operand() for v in views]
     by_name = {v.name: v.view_id for v in views}
@@ -472,12 +487,16 @@ def compile_deepseek_v41_dspark_rank_plan(
     shared_ids: dict[str, str] = {}
     for tensor in inventory.shared:
         shard = shards[tensor.name]
-        _require(shard.placement == "target" and tensor.dtype == "BF16", f"shared view differs: {tensor.name}")
-        # The target TP4 Plan's descriptors: BF16 embedding quarter, FP32-widened head quarter.
-        dtype = "fp32" if tensor.component == "target_head" else "bf16"
+        if shard.placement != "target":
+            continue
+        _require(tensor.component == "target_embed" and tensor.dtype == "BF16",
+                 f"shared view differs: {tensor.name}")
+        # The target TP4 Plan's descriptor: the BF16 embedding quarter.
         view_id = f"resident.{tensor.name}.rank{rank}"
-        operands.append(descriptor(view_id, dtype, shard.shape, operand=True))
+        operands.append(descriptor(view_id, "bf16", shard.shape, operand=True))
         shared_ids[tensor.component] = view_id
+    _require(list(shared_ids.values()) == dp.shared_target_views(inventory, rank),
+             "shared target views differ from the stub's")
 
     def ref(name: str) -> str:
         view_id = by_name.get(name)
@@ -571,12 +590,12 @@ def compile_deepseek_v41_dspark_rank_plan(
                         "expert_kernel_plugin_abi": 1, "quantization_id": EXPERT_QUANTIZATION})
         hidden, pre_mix = next_hidden, next_pre
 
-    # -- (c) head: hc_pre + mtp.2.norm, the target's FP32 head quarter over the B rows -----
+    # -- (c) head: hc_pre + mtp.2.norm, the drafter's BF16 head quarter over the B rows ----
     head_input = buffer("activation.head.input", "bf16", (B, d))
     node("draft_norm", HEAD_NORM_KERNEL, [hidden, pre_mix], [head_input],
          operands_=[stage_ref(geo.stages - 1, "norm.weight")])
     logits = buffer("activation.logits", "fp32", (B, geo.vocab))
-    node("lm_head", LM_HEAD_KERNEL, [head_input], [logits], operands_=[shared_ids["target_head"]])
+    node("lm_head", LM_HEAD_KERNEL, [head_input], [logits], operands_=[ref("head.weight")])
 
     # -- (d) Markov: B sequential steps, tok_0 = the anchor token ---------------------------
     tokens = [anchor]

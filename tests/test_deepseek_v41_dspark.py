@@ -169,7 +169,10 @@ def test_tp4_shards_follow_the_target_layout():
         assert s["mtp.2.markov_head.embed.weight"].placement == "replicated"
         assert s["mtp.2.confidence_head.proj.weight"].placement == "replicated"
         assert s["mtp.0.ffn.gate.bias_vl"].bytes == 0
-        assert s["head.weight"].placement == "target" and s["head.weight"].shape == (32320, 5120)
+        # M12: the drafter's own BF16 copy of the target's vocab quarter (the embedding stays shared).
+        assert s["head.weight"].placement == "rows" and s["head.weight"].shape == (32320, 5120)
+        assert s["head.weight"].start == 32320 * rank and s["head.weight"].bytes == 32320 * 5120 * 2
+        assert s["embed.weight"].placement == "target"
         assert s["embed.weight"].start == 32320 * rank
 
 
@@ -187,11 +190,14 @@ def test_split_shards_cover_each_tensor_exactly():
 
 def test_rank_bytes():
     out = d.rank_bytes(_inv())
-    assert [r["bytes"] for r in out] == [2_199_094_920, 2_199_094_920, 1_931_708_040,
-                                         1_931_708_040]
+    head = 32320 * 5120 * 2  # M12: the drafter's own BF16 head quarter
+    assert [r["bytes"] for r in out] == [2_199_094_920 + head, 2_199_094_920 + head, 1_931_708_040 + head,
+                                         1_931_708_040 + head]
+    assert all(r["by_component"]["target_head"] == head and "target_embed" not in r["by_component"] for r in out)
+    assert [t.name for t in _inv().owned][-1] == "head.weight" and len(_inv().owned) == len(_inv().tensors) + 1
     assert [d.expert_rank_bytes(_inv(), 4, r) for r in range(4)] == [5_048_320] * 2 + [4_352_000] * 2
     assert d.expert_rank_bytes(_inv(), 1, 0) == 18_800_640
-    assert d.rank_bytes(_inv(), 1)[0]["bytes"] == 7_932_874_632 - 3 * 512
+    assert d.rank_bytes(_inv(), 1)[0]["bytes"] == 7_932_874_632 - 3 * 512 + 129280 * 5120 * 2
 
 
 def test_draft_step_cost_model():

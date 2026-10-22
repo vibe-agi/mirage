@@ -81,7 +81,7 @@ def test_m5_pins_three_banks_three_span_sets_and_the_drafter_reserve(plans):  # 
     for rank, plan in enumerate(plans):
         profile = derive_tp4_rank_profile(**{k: v for k, v in _inputs(plans)[rank].items()})
         terms = {t["name"]: t["bytes"] for t in profile["memory_budget"]["terms"]}
-        assert terms["dspark_drafter_reserve"] == TP4_DSPARK_RESERVE_BYTES == 2_368_809_576
+        assert terms["dspark_drafter_reserve"] == TP4_DSPARK_RESERVE_BYTES == 2_649_623_144  # M12
         assert profile["derivation_inputs"]["dspark_reserve_bytes"] == TP4_DSPARK_RESERVE_BYTES
         assert profile["totals"]["dspark_reserve_bytes"] == TP4_DSPARK_RESERVE_BYTES
         assert profile["resident_states"] == 3

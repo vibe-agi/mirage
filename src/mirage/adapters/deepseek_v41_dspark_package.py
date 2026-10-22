@@ -17,6 +17,11 @@ The drafter runs as a second Mirage model package and ModelRuntime per rank
   a byte-exact copy of the official tensor (replicated) or of this rank's row /
   column quarter (the very ``tp4-rank{r}-rows|columns`` transforms of
   ``deepseek_v41_resident``), checkpoint dtype kept (``wo_a`` stays FP8 + UE8M0).
+* **The LM head** (M12): the drafter's own copy of the target's vocab quarter of
+  ``head.weight``, the checkpoint's BF16 rows ``[32,320 r, +32,320)`` (the
+  ``tp4-rank{r}-rows`` transform, no widening: the target widens the same rows to FP32
+  for its bit-exact head). It is the pack's LAST view, so the pack up to it is the
+  pre-M12 pack byte for byte. The embedding stays the target's view (shared operand).
 
 **Layer ids.** Drafter stage s is layer id ``geometry.target_layers + s`` (40, 41, 42
 for the 1017 checkpoint): the ids the official model gives ``DSparkBlock`` and the
@@ -83,11 +88,11 @@ def layer_id(geo: dspark.DsparkGeometry, stage: int) -> int:
 
 def select_records(records: Iterable[TensorRecord], inv: dspark.DsparkInventory,
                    ) -> dict[str, TensorRecord]:
-    """The inventory's drafter tensors out of ``records`` (a header scan), checked
-    against the inventory's dtype, shape, byte count and shard."""
+    """The inventory's owned tensors (``mtp.*`` + the drafter's head) out of ``records``
+    (a header scan), checked against the inventory's dtype, shape, byte count and shard."""
     by_name = {record.name: record for record in records}
     out: dict[str, TensorRecord] = {}
-    for tensor in inv.tensors:
+    for tensor in inv.owned:
         record = by_name.get(tensor.name)
         _require(record is not None, f"source record is missing: {tensor.name}")
         _require(record.dtype == tensor.dtype and tuple(record.shape) == tensor.shape and
@@ -98,14 +103,14 @@ def select_records(records: Iterable[TensorRecord], inv: dspark.DsparkInventory,
 
 
 def tensor_records(checkpoint: Path, inv: dspark.DsparkInventory) -> dict[str, TensorRecord]:
-    """Header-only scan of the drafter shards: name -> record with the absolute
-    payload offset (8 + header length + data_offsets[0]); never reads a payload."""
+    """Header-only scan of the drafter shards (and the head's shard): name -> record with
+    the absolute payload offset (8 + header length + data_offsets[0]); never reads a payload."""
     root = Path(checkpoint)
     geo = inv.geometry
     experts = {t.name: (layer_id(geo, t.stage), t.expert_id) for t in inv.tensors
                if t.component == "routed_expert"}
     records: list[TensorRecord] = []
-    for file in sorted(set(inv.shards[t.name] for t in inv.tensors)):
+    for file in sorted(set(inv.shards[t.name] for t in inv.owned)):
         with (root / file).open("rb") as stream:
             (length,) = struct.unpack("<Q", stream.read(8))
             _require(0 < length < 1 << 28, f"header length of {file} is implausible")
@@ -170,7 +175,7 @@ class ResidentView:
 
     view_id: str
     name: str              # checkpoint tensor
-    stage: int
+    stage: int | None      # None: the shared head.weight
     component: str
     transform: str         # identity | tp4-rank{r}-rows | tp4-rank{r}-columns
     dtype: str             # Mirage dtype name (bf16, fp32, fp8_e4m3, uint8)
@@ -196,11 +201,14 @@ class ResidentView:
 
 def resident_views(inv: dspark.DsparkInventory, rank: int, world: int = WORLD,
                    ) -> tuple[ResidentView, ...]:
-    """Rank's Resident views in inventory (= pack) order: every drafter tensor that is
-    not a routed expert and not excluded, with the placement's rank transform."""
+    """Rank's Resident views in ``inv.owned`` (= pack) order: every drafter tensor that is
+    not a routed expert and not excluded, with the placement's rank transform, then the
+    drafter's head quarter (M12)."""
     _require(world == WORLD and 0 <= rank < world, "rank differs")
     views = []
-    for tensor, shard in zip(inv.tensors, dspark.rank_layout(inv, world, rank)):
+    shards = {shard.name: shard for shard in dspark.rank_layout(inv, world, rank)}
+    for tensor in inv.owned:
+        shard = shards[tensor.name]
         if tensor.component == "routed_expert" or shard.placement == "excluded":
             continue
         _require(shard.placement in ("replicated", "rows", "columns"),
@@ -340,6 +348,12 @@ def plan_identity(identity: Mapping, rank: int, *, tokenizer_sha256: str, graph:
             "tokenizer_sha256": tokenizer_sha256}
 
 
+def shared_target_views(inv: dspark.DsparkInventory, rank: int) -> list[str]:
+    """The target views the drafter Plan borrows (placement ``target``): since M12 only the
+    embedding quarter; the head quarter is the drafter's own view."""
+    return [f"resident.{t.name}.rank{rank}" for t in inv.shared if dspark.placement(t) == "target"]
+
+
 def plan_stub(inv: dspark.DsparkInventory, rank: int, *, identity: Mapping, tokenizer_sha256: str,
               views: tuple[ResidentView, ...] | None = None) -> dict:
     """The drafter Plan's operand contract: Resident operands in pack order, the Expert
@@ -355,7 +369,7 @@ def plan_stub(inv: dspark.DsparkInventory, rank: int, *, identity: Mapping, toke
         "config_sha256": identity["config_sha256"], **graph,
         "resident": {"relative_path": "resident/index.json", "compiler_id": RESIDENT_COMPILER_ID,
                      "alignment": ALIGNMENT, "transforms": sorted({v.transform for v in views})},
-        "shared_target_views": [f"resident.embed.weight.rank{rank}", f"resident.head.weight.rank{rank}"],
+        "shared_target_views": shared_target_views(inv, rank),
         "geometry": {"stages": geo.stages, "experts": geo.experts, "topk": geo.topk,
                      "block_size": geo.block_size, "window": geo.window, "noise_token_id": geo.noise_token_id,
                      "hidden_sources": list(geo.hidden_sources), "markov_rank": geo.markov_rank},
@@ -412,7 +426,7 @@ def build_dspark_package(source: Path, output: Path, rank: int, *, inv: dspark.D
     source, output = Path(source).resolve(), Path(output).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     views = resident_views(inv, rank)
-    shards = sorted({records[t.name].shard for t in inv.tensors})
+    shards = sorted({records[t.name].shard for t in inv.owned})
     tx.check_shard_receipt(source, shard_receipt, shards)
 
     stub = plan_stub(inv, rank, identity=identity, tokenizer_sha256=tokenizer_sha256, views=views)

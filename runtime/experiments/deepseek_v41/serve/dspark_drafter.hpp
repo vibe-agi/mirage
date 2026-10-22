@@ -167,9 +167,10 @@ class DsparkDrafter final {
 
 // ---- activation beside the target ------------------------------------------
 
-// The two target views the drafter Plan lists after M2's operands, exported
-// from the target ModelRuntime of this rank: BF16 embedding quarter and FP32
-// head quarter, both named ".rank<r>"; fail closed on anything else.
+// The target view the drafter Plan lists after M2's operands, exported from the
+// target ModelRuntime of this rank: the BF16 embedding quarter, named ".rank<r>";
+// fail closed on anything else. (M12: the head quarter is the drafter's own BF16
+// pack view; before M12 the drafter also borrowed the target's FP32 head quarter.)
 [[nodiscard]] std::vector<model::SharedOperandBinding> shared_operands_from_target(
     const model::ModelRuntime& target, std::uint32_t rank);
 

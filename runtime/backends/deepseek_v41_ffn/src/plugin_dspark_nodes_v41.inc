@@ -37,9 +37,10 @@ constexpr char dspark_main_proj_id[] = MIRAGE_V41_DSPARK_MAIN_PROJ_KERNEL_ID;
 constexpr char dspark_router_id[] = MIRAGE_V41_DSPARK_ROUTER_KERNEL_ID;
 constexpr char dspark_markov_id[] = MIRAGE_V41_DSPARK_MARKOV_KERNEL_ID;
 constexpr char dspark_confidence_id[] = MIRAGE_V41_DSPARK_CONFIDENCE_KERNEL_ID;
+constexpr char dspark_lm_head_id[] = MIRAGE_V41_DSPARK_LM_HEAD_KERNEL_ID;  // M12
 
 enum class DsparkKind : unsigned {
-  none, window_append, attention, embedding, main_proj, router, markov, confidence
+  none, window_append, attention, embedding, main_proj, router, markov, confidence, lm_head
 };
 DsparkKind dspark_kind(const char* kernel) noexcept {
   if (same(kernel, dspark_window_append_id)) return DsparkKind::window_append;
@@ -49,20 +50,22 @@ DsparkKind dspark_kind(const char* kernel) noexcept {
   if (same(kernel, dspark_router_id)) return DsparkKind::router;
   if (same(kernel, dspark_markov_id)) return DsparkKind::markov;
   if (same(kernel, dspark_confidence_id)) return DsparkKind::confidence;
+  if (same(kernel, dspark_lm_head_id)) return DsparkKind::lm_head;
   return DsparkKind::none;
 }
 bool dspark_glue(DsparkKind kind) noexcept {
   return kind == DsparkKind::embedding || kind == DsparkKind::main_proj || kind == DsparkKind::router ||
-         kind == DsparkKind::markov || kind == DsparkKind::confidence;
+         kind == DsparkKind::markov || kind == DsparkKind::confidence || kind == DsparkKind::lm_head;
 }
 // The number of this rank's split views per node kind (create_resident's rank_views):
 // attention 7 (the target's TP4 shards), embedding 1 (the vocab quarter), main_proj 2
-// (output rows + their scales), markov 1 (the head's vocab quarter); the rest replicated.
+// (output rows + their scales), markov 1 (the head's vocab quarter), lm_head 1 (M12: the
+// drafter's BF16 vocab quarter); the rest replicated.
 std::size_t dspark_split_views(DsparkKind kind) noexcept {
   switch (kind) {
     case DsparkKind::attention: return 7;
     case DsparkKind::main_proj: return 2;
-    case DsparkKind::embedding: case DsparkKind::markov: return 1;
+    case DsparkKind::embedding: case DsparkKind::markov: case DsparkKind::lm_head: return 1;
     default: return 0;
   }
 }
@@ -80,6 +83,7 @@ constexpr std::size_t dspark_main_proj_workspace = MIRAGE_V41_DSPARK_MAIN_PROJ_W
 constexpr std::size_t dspark_router_workspace = MIRAGE_V41_DSPARK_ROUTER_WORKSPACE_BYTES;
 constexpr std::size_t dspark_markov_workspace = MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES;
 constexpr std::size_t dspark_confidence_workspace = MIRAGE_V41_DSPARK_CONFIDENCE_WORKSPACE_BYTES;
+constexpr std::size_t dspark_lm_head_workspace = MIRAGE_V41_DSPARK_LM_HEAD_WORKSPACE_BYTES;
 // main_proj workspace layout (256-byte regions): FP8 rows, UE8M0 scale bytes, the gather.
 constexpr std::size_t dspark_main_fp8_bytes = dspark_window * static_cast<std::size_t>(dspark_main_width);
 constexpr std::size_t dspark_main_scale_bytes = dspark_window * static_cast<std::size_t>(dspark_main_width / 32);
@@ -162,6 +166,15 @@ bool validate_dspark_glue(const ResidentNodeDescriptorV1* node, DsparkKind kind,
           !matrix(op[1], ScalarType::bf16, sz(dspark_vocab_part * dspark_markov_rank * 2), dspark_vocab_part,
                   dspark_markov_rank))
         return reject(reason, "DeepSeek dspark markov step contract differs");
+      break;
+    case DsparkKind::lm_head:
+      // M12: BF16 head input rows [5, 5120] -> FP32 logits [5, 129280] (this rank's quarter of
+      // each row written), the drafter's own BF16 vocab quarter [32320, 5120].
+      if (!same(node->operation_id, "lm_head") || !counts(1, 1, 1, dspark_lm_head_workspace) ||
+          !matrix(in[0], ScalarType::bf16, sz(rows * h * 2), rows, h) ||
+          !matrix(out[0], ScalarType::fp32, sz(rows * dspark_vocab * 4), rows, dspark_vocab) ||
+          !matrix(op[0], ScalarType::bf16, sz(dspark_vocab_part * h * 2), dspark_vocab_part, h))
+        return reject(reason, "DeepSeek dspark lm_head contract differs");
       break;
     case DsparkKind::confidence: {
       bool ok = counts(2 + 2 * dspark_block, 2, 1, dspark_confidence_workspace) &&

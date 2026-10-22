@@ -5535,7 +5535,7 @@ const ResidentKernelPluginV1& resident_plugin() noexcept {
                                      tp4_lm_head_id, tp4_main_hidden_id,
                                      dspark_window_append_id, dspark_attention_id,
                                      dspark_embedding_id, dspark_main_proj_id, dspark_router_id,
-                                     dspark_markov_id, dspark_confidence_id};
+                                     dspark_markov_id, dspark_confidence_id, dspark_lm_head_id};
   static const ResidentKernelPluginV1 plugin{
       kernel_plugin_abi_v1, "mirage.deepseek_v41.layer0_ffn.resident.v1",
       ids, std::size(ids), &validate_resident, &create_resident,

@@ -145,10 +145,15 @@ def test_resident_views_follow_the_drafter_layout(rank):
         totals[view.component] = totals.get(view.component, 0) + view.bytes
     assert totals == {k: v for k, v in expected["by_component"].items() if k != "routed_expert"}
     assert sum(totals.values()) + 384 * LAYOUT.useful_bytes(rank) == expected["bytes"]
-    assert expected["bytes"] == (2_199_094_920 if rank < 2 else 1_931_708_040)
-    assert len(views) == 2401 - 3 * 128 * 6 - 3            # every non-expert tensor but bias_vl
+    head = 32320 * 5120 * 2   # M12: the drafter's own BF16 head quarter, the pack's last view
+    assert expected["bytes"] == (2_199_094_920 if rank < 2 else 1_931_708_040) + head
+    assert len(views) == 2401 - 3 * 128 * 6 - 3 + 1        # every non-expert tensor but bias_vl, + the head
     assert [v.name for v in views] == [t.name for t in inv.tensors
-                                       if t.component != "routed_expert" and t.used]
+                                       if t.component != "routed_expert" and t.used] + ["head.weight"]
+    last = views[-1]
+    assert (last.view_id, last.transform, last.dtype, last.shape, last.stage, last.component) == (
+        f"resident.head.weight.rank{rank}", f"tp4-rank{rank}-rows", "bf16", (32320, 5120), None, "target_head")
+    assert last.bytes == head and head % 4096 == 0          # no padding: the pre-M12 pack is its prefix
     assert by[f"resident.mtp.0.attn.wq_b.weight.rank{rank}"].shape == (8192, 1280)
     assert by[f"resident.mtp.0.attn.wq_b.weight.rank{rank}"].transform == f"tp4-rank{rank}-rows"
     assert by[f"resident.mtp.2.attn.wo_b.weight.rank{rank}"].transform == f"tp4-rank{rank}-columns"
@@ -176,7 +181,7 @@ def test_expert_grid_is_stage_major_over_layer_ids_40_to_42():
     from mirage.model import ExpertKey
     inv = _real_inventory()
     records, cursor = {}, 0
-    for tensor in inv.tensors:
+    for tensor in inv.owned:
         expert = (ExpertKey(dp.layer_id(inv.geometry, tensor.stage), tensor.expert_id)
                   if tensor.component == "routed_expert" else None)
         records[tensor.name] = TensorRecord(tensor.name, inv.shards[tensor.name], cursor, tensor.bytes,
@@ -206,7 +211,10 @@ def test_plan_stub_and_expert_pool_on_the_real_inventory():
     assert (pool["blocks"], pool["slot_bytes"], pool["useful_bytes"], pool["pack_bytes"]) == (
         384, 5_050_368, 4_352_000, 384 * 5_050_368)
     assert pool["layer_ids"] == [40, 41, 42] and pool["kernel_id"] == LAYOUT.kernel_id
-    assert stub["shared_target_views"] == ["resident.embed.weight.rank2", "resident.head.weight.rank2"]
+    assert stub["shared_target_views"] == ["resident.embed.weight.rank2"]   # M12: the head is a pack view
+    assert stub["resident_operands"][-1] == {"view_id": "resident.head.weight.rank2", "dtype": "bf16",
+                                             "element_bytes": 2, "shape": [32320, 5120],
+                                             "element_strides": [5120, 1], "bytes": 330_956_800}
     assert stub["resident"]["transforms"] == ["identity", "tp4-rank2-columns", "tp4-rank2-rows"]
     # The stub is a function of its inputs only (deterministic plan_sha256).
     assert dp.plan_stub(inv, 2, identity=IDENTITY, tokenizer_sha256=TOKENIZER) == stub
@@ -247,6 +255,10 @@ def checkpoint(tmp_path_factory):
         payloads[spec.name] = data
     for name in d.SHARED_TARGET_TENSORS:
         weight_map[name] = "model-00001-of-00048.safetensors"
+    # M12: the drafter cuts its own head quarter out of the target shard (the embedding is not read).
+    head = next(t for t in d.shared_specs(geo) if t.name == "head.weight")
+    payloads[head.name] = _pattern(head.bytes, 7_777)
+    shards["model-00001-of-00048.safetensors"] = {head.name: (head.dtype, head.shape, payloads[head.name])}
     manifest = {}
     for shard, tensors in shards.items():
         _write_safetensors(root / shard, tensors)
@@ -263,8 +275,8 @@ def checkpoint(tmp_path_factory):
 def test_tensor_records_read_only_headers_and_check_the_inventory(checkpoint):
     root, inv, payloads, _ = checkpoint
     records = dp.tensor_records(root, inv)
-    assert set(records) == {t.name for t in inv.tensors}
-    for tensor in inv.tensors:
+    assert set(records) == {t.name for t in inv.owned} == {t.name for t in inv.tensors} | {"head.weight"}
+    for tensor in inv.owned:
         record = records[tensor.name]
         assert (record.dtype, record.shape, record.storage_bytes, record.shard) == (
             tensor.dtype, tensor.shape, tensor.bytes, inv.shards[tensor.name])

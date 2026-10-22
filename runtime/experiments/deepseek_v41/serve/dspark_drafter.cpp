@@ -302,8 +302,7 @@ std::vector<model::SharedOperandBinding> shared_operands_from_target(const model
                                                                     const std::uint32_t rank) {
   const std::string suffix = ".rank" + std::to_string(rank);
   std::vector<model::SharedOperandBinding> result;
-  for (const auto& [name, dtype] : {std::pair{"resident.embed.weight", mirage::ScalarType::bf16},
-                                    std::pair{"resident.head.weight", mirage::ScalarType::fp32}}) {
+  for (const auto& [name, dtype] : {std::pair{"resident.embed.weight", mirage::ScalarType::bf16}}) {
     auto binding = target.export_operand(name + suffix);
     require(binding.dtype == dtype && binding.rank == 2 && binding.shape[0] > 0 && binding.shape[1] > 0 &&
                 binding.element_strides[1] == 1 && binding.element_strides[0] == binding.shape[1] &&
@@ -320,7 +319,7 @@ std::unique_ptr<model::ModelRuntime> activate_drafter(const DrafterActivation& a
                                                       const model::ExpertStoreFactory* experts,
                                                       const model::ResidentImageFactory* resident) {
   require(!activation.activation_manifest.empty(), "the drafter activation manifest path is empty");
-  require(activation.shared.size() == 2, "the drafter borrows exactly two target views");
+  require(activation.shared.size() == 1, "the drafter borrows exactly one target view (the embedding quarter)");
   const std::string suffix = ".rank" + std::to_string(activation.rank);
   for (const auto& binding : activation.shared)
     require(binding.view_id.ends_with(suffix), "shared view belongs to another rank: " + binding.view_id);

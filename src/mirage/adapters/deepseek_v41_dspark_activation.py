@@ -14,7 +14,8 @@ that package as a sibling tree -- ``<stage>/dspark/model/`` -- without touching 
   ``build_contract_sha256`` stays M2's build provenance);
 * ``resident/resident.pack`` and ``experts/rank<r>/*`` are hard links to M2's files (the
   binding records inode identities; the packs are never copied or rewritten);
-* ``model.index.json`` declares the two target views under ``shared_operands``: the loader
+* ``model.index.json`` declares the target view(s) under ``shared_operands`` (since M12 only the
+  embedding quarter; the head quarter is the drafter's own pack view): the loader
   excludes them from the Resident closure and the serve binds them from the TARGET
   ModelRuntime of the same rank (``ModelRuntime::export_operand``).
 

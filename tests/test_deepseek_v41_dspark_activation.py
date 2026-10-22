@@ -58,6 +58,9 @@ def stage(tmp_path_factory):
         weight_map[spec.name] = shard
     for name in d.SHARED_TARGET_TENSORS:
         weight_map[name] = "model-00001-of-00048.safetensors"
+    # M12: the drafter's own head quarter is cut from the target shard (the embedding stays shared).
+    head = next(t for t in d.shared_specs(geo) if t.name == "head.weight")
+    shards["model-00001-of-00048.safetensors"] = {head.name: (head.dtype, head.shape, _pattern(head.bytes, 9_999))}
     manifest = {}
     for shard, tensors in shards.items():
         _write_safetensors(source / shard, tensors)
@@ -86,7 +89,9 @@ def test_adopt_bind_and_activate(stage):
     record = da.adopt_dspark_package(m2, out / "dspark", plan)
     package = out / "dspark" / "model"
     assert record["kind"] == da.ADOPTION_KIND and record["tp_rank"] == RANK
-    assert record["shared_operands"] == [f"resident.embed.weight.rank{RANK}", f"resident.head.weight.rank{RANK}"]
+    assert record["shared_operands"] == [f"resident.embed.weight.rank{RANK}"]   # M12: the head is a pack view
+    assert plan["resident_operands"][-2]["view_id"] == f"resident.head.weight.rank{RANK}"
+    assert plan["resident_operands"][-2]["dtype"] == "bf16"
     assert record["nodes"] == 16 and record["expert_blocks"] == 4
     # plan.json is the compiled Plan; the Resident index is M2's re-pointed to it.
     assert json.loads((package / "plan.json").read_bytes()) == plan
@@ -104,7 +109,7 @@ def test_adopt_bind_and_activate(stage):
     assert root["shared_operands"] == record["shared_operands"] and root["compiler_id"] == da.COMPILER_ID
     assert root["totals"] == {"resident_pack_bytes": resident["pack_bytes"],
                               "expert_pack_bytes": record["expert_pack_bytes"], "expert_blocks": 4, "expert_packages": 1}
-    # The target's verifier accepts the package with the two views outside the closure.
+    # The target's verifier accepts the package with the shared view outside the closure.
     verification = verify_model_package(package)
     assert verification.resident_views == len(resident["views"]) and verification.expert_block_count == 4
     assert verification.model_index_sha256 == record["model_index_sha256"]

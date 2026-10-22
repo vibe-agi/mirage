@@ -35,7 +35,7 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
 - The rank stage: TP4 graph `...-tp4-rank{r}` with the tp4 rank-local kernels,
   40 colsplit4 domains, the rank's 15,360-block Expert index, Engram row
   stores on rank 0 only, three resident 1M banks (M5; four before), the
-  2,368,809,576 B DSpark drafter reserve, 44 Expert demand slots, and the
+  2,649,623,144 B DSpark drafter reserve (M12; M5: 2,368,809,576), 44 Expert demand slots, and the
   rank's Rule H recomputed in C++ (every block resident, 8 GiB OS floor +
   8 GiB reserve). Re-deriving a deployed stage after a profile-code change:
   `rederive_profile.py` and `docs/plans/deepseek-v41-dspark-m5-rebind.md`.
