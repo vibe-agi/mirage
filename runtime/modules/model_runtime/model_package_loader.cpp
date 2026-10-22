@@ -635,8 +635,12 @@ std::unique_ptr<ModelRuntime> activate(
 #if defined(MIRAGE_HAS_NATIVE_PACKAGE_RUNTIME)
   std::uint64_t max_routes = 0, max_demand = 0, max_experts = 0;
   for (const auto& domain : plan.routed_domains) {
-    const auto tokens = std::min<std::uint64_t>(plan.buffers[domain.route_ids_buffer].shape[0],
-                                               catalogs[domain.expert_pool].kernel.max_tokens);
+    // Fixed-rows domains route their buffers' rows whatever the pool's
+    // host-routed capacity (ModelRuntime sizes its scratch the same way).
+    const std::uint64_t rows = plan.buffers[domain.route_ids_buffer].shape[0];
+    const auto tokens = domain.fixed_rows != 0
+                            ? rows
+                            : std::min<std::uint64_t>(rows, catalogs[domain.expert_pool].kernel.max_tokens);
     const auto routes = multiply(tokens, domain.top_k);
     max_routes = std::max(max_routes, routes);
     max_demand = std::max(max_demand, std::min<std::uint64_t>(routes, domain.expert_count));

@@ -1032,18 +1032,31 @@ def _dspark_identity(source: Path, manifest: Path) -> tuple[dict, dict, object]:
 
 def _adopt_tp4_dspark_stage(stage: Path, args) -> dict:
     """tp4-dspark-adopt: the loadable drafter package <stage>/dspark/model/ from
-    <stage>/model/dspark (tp4-dspark) and M3a's rank Plan compiled here against the
-    official source (``compile_deepseek_v41_dspark_rank_plan``, ROPE_POSITIONS)."""
+    <stage>/model/dspark (tp4-dspark) and M3a's rank Plan, either compiled here against
+    the official source (``--source --manifest``: ``compile_deepseek_v41_dspark_rank_plan``,
+    ROPE_POSITIONS) or taken from ``--plan <plan.json>`` (M9a: a serving host without the
+    official checkpoint adopts the Plan compiled on bc70 for its rank; the adoption
+    verifies the Plan against the local package's stub -- operand order, identity, routed
+    domains -- so a Plan of another rank or source is refused)."""
     from mirage.adapters import deepseek_v41_dspark_activation as da
     from mirage.adapters.deepseek_v41_dspark_plan import compile_deepseek_v41_dspark_rank_plan
-    require(args.source is not None and args.manifest is not None, "--source and --manifest are required")
-    source = args.source.resolve()
-    identity, config, inventory = _dspark_identity(source, args.manifest)
-    plan = compile_deepseek_v41_dspark_rank_plan(config, args.rank, inventory, identity=identity,
-                                                 tokenizer_sha256=TP4_TOKENIZER_SHA256,
-                                                 max_positions=ROPE_POSITIONS)
+    from mirage.model_package import validate_model_plan
+    if args.plan is not None:
+        require(args.source is None and args.manifest is None, "--plan excludes --source/--manifest")
+        plan = json.loads(read(args.plan, limit=1 << 28))
+        validation = validate_model_plan(plan)
+        require(validation.identity.graph_variant.endswith(f"-rank{args.rank}"),
+                f"--plan is not the drafter Plan of rank {args.rank}: {validation.identity.graph_variant}")
+    else:
+        require(args.source is not None and args.manifest is not None,
+                "--source and --manifest are required (or --plan <plan.json>)")
+        source = args.source.resolve()
+        identity, config, inventory = _dspark_identity(source, args.manifest)
+        plan = compile_deepseek_v41_dspark_rank_plan(config, args.rank, inventory, identity=identity,
+                                                     tokenizer_sha256=TP4_TOKENIZER_SHA256,
+                                                     max_positions=ROPE_POSITIONS)
     record = da.adopt_dspark_package(stage / "model" / "dspark", stage / "dspark", plan)
-    return {"phase": "tp4-dspark-adopt", **record}
+    return {"phase": "tp4-dspark-adopt", "plan_source": "file" if args.plan is not None else "compiled", **record}
 
 
 def _bind_tp4_dspark_stage(stage: Path, args) -> dict:
@@ -1101,6 +1114,9 @@ def main() -> None:
                         help="TP4 tp4-dspark*: official-1017-manifest.json (Expert index identity)")
     parser.add_argument("--ceiling", type=int,
                         help="TP4 tp4-dspark-bind: the drafter's cuda_uma_ceiling_bytes (M5 budget)")
+    parser.add_argument("--plan", type=Path,
+                        help="TP4 tp4-dspark-adopt: an already compiled drafter plan.json for this rank "
+                             "(hosts without the official source; excludes --source/--manifest)")
     parser.add_argument("--workers", type=int, default=8, help="TP4 tp4-dspark: expert cut threads")
     parser.add_argument("--buffered-io", action="store_true",
                         help="TP4 tp4-dspark: buffered writes instead of O_DIRECT")

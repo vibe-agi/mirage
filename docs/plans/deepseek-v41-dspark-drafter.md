@@ -393,6 +393,19 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
   the fixed-rows domain mode (`routed_domains[].rows`) is new generic Runtime surface: the Expert node and
   the Window see `tokens = rows`, every other node the step's `tokens` (= E), and a step's `tokens` is
   bounded by the largest input capacity — the Plugins own any tighter bound (M3b's `tokens ≤ 128`).
+- **M9a (drafter execution in the serve; branch `dspark/m9a-drafter-exec`, runbook
+  `deepseek-v41-dspark-m9a-drafter-exec.md`).** *Done in code:* the OwnerStore generalized to the drafter's
+  domain shape (layers 40..42 / 128 / top-3 / fixed rows 5; `try_dispatch_resident` at `tokens == 5` through
+  the M3b-moe multi-row Window; the host route path refuses drafter domains; the target's one-token path
+  unchanged), the drafter's pool prewarm + three Windows + footprint log at rank start, `{rank}` in
+  `MIRAGE_V41_DSPARK_ACTIVATION`, the replay/record mode (`MIRAGE_V41_DSPARK_REPLAY` + `_OUT`: the recorder's
+  step sequence on all four ranks, flat drafts files -> `dspark_replay.py import` -> `dspark_reference.py
+  compare`), `DraftStepTiming` for the step cost, host adoption with `--plan` for the hosts without the
+  official source. *Generic Runtime fix:* a fixed-rows domain is no longer bounded by its pool's
+  `workspace.max_tokens` (M2's pools declare 1): the Runtime and the loader size its routes by the route
+  buffers (the M3c design's "the Plugins own the bound"); the M3c CPU test now runs over a `max_tokens` 1
+  contract. *Open until the GPU window:* the measured footprint vs the M5 reserve, the agreement numbers,
+  the step cost (runbook §5).
 - **M6/M9:** main_hidden export from verify, decode and prefill rows (last 128); the `session_draft`
   flag and the `dspark` feature bit; drafter state in session checkpoints.
   *M6 done (branch `dspark/m6-main-hidden`):* kernel `deepseek_v41.main_hidden.tp4_local.v1`

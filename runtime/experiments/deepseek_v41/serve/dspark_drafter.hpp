@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -81,8 +82,19 @@ struct DraftStepRequest {
 
 struct DraftStepResult {
   std::size_t count{};  // B
-  std::array<std::int64_t, max_block_rows> drafts{};  // guesses for P + 2 + i
+  std::array<std::int64_t, max_block_rows> drafts{};  // guesses for P + 2 + i; -1 = the Markov step saw an invalid token
   std::array<float, max_block_rows> confidence{};     // logits (no sigmoid), c_i for drafts[i]
+};
+
+// Host wall split of one draft_step (M9a step-cost measurement; every copy is
+// synchronous, run() returns after the step completed on the device):
+// set_position + the anchor/main_hidden uploads, run(E) (enqueue + completion
+// of the 26-node Plan including its 16 collectives), the two output readbacks.
+struct DraftStepTiming {
+  double upload_ms{};
+  double run_ms{};
+  double readback_ms{};
+  [[nodiscard]] double total_ms() const noexcept { return upload_ms + run_ms + readback_ms; }
 };
 
 class DsparkDrafter final {
@@ -106,8 +118,13 @@ class DsparkDrafter final {
   // window at P - E + 1 .. P, then the block [t, noise x 4] at P + 1 .. P + B
   // is drafted (run(E) at position P). Requires 1 <= E <= W, E - 1 <= P,
   // P + E <= max_positions. A ModelRuntimeError poisons the session: recover()
-  // before the next step.
-  [[nodiscard]] DraftStepResult draft_step(const DraftStepRequest& request);
+  // before the next step. `timing` (optional) receives the host wall split.
+  // M9b: call on the serve thread only, strictly serialized with the target's
+  // steps (both runtimes share the NCCL communicator; the step runs 16
+  // collectives), never from the speculator thread; one call per commit with
+  // the committed MainHiddenView rows (E = kept rows, P = the last kept
+  // position, t = the token drawn at P).
+  [[nodiscard]] DraftStepResult draft_step(const DraftStepRequest& request, DraftStepTiming* timing = nullptr);
   // After a failed step: reset the session (the bound slot's drafter state is
   // zeroed = all-invalid; drafts degrade for <= W tokens, outputs never do).
   void recover();
@@ -173,11 +190,18 @@ struct DrafterActivation {
 // MIRAGE_V41_DSPARK=1 turns the drafter on (unset or 0: the serve runs
 // unchanged); then MIRAGE_V41_DSPARK_ACTIVATION names the drafter stage's
 // activation.json and MIRAGE_V41_DSPARK_BANK_BYTES the bank payload ceiling.
+// The launcher (tp4.sh EXTRA_RANK_ENV) gives every rank the same environment,
+// so the activation path may hold the placeholder `{rank}`, expanded to the
+// TP rank (`/home/null/tp4-dspark/rank{rank}/dspark/activation.json`); a
+// placeholder without a rank to expand it fails closed.
 struct DrafterSwitch {
   bool on{false};
   std::filesystem::path activation;
   std::size_t bank_budget_bytes{};
 };
-[[nodiscard]] DrafterSwitch drafter_switch_from_environment();
+[[nodiscard]] DrafterSwitch drafter_switch_from_environment(std::optional<std::uint32_t> rank = std::nullopt);
+// `{rank}` -> the decimal rank, every occurrence; fails closed on a
+// placeholder without a rank.
+[[nodiscard]] std::string expand_rank_placeholder(std::string_view text, std::optional<std::uint32_t> rank);
 
 }  // namespace mirage::experiments::deepseek_v41::serve::dspark

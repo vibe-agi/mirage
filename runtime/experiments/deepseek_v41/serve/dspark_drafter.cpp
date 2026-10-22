@@ -3,6 +3,7 @@
 #include "dspark_window.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -172,7 +173,12 @@ void DsparkDrafter::bind(const std::size_t slot) {
   refresh_views();
 }
 
-DraftStepResult DsparkDrafter::draft_step(const DraftStepRequest& request) {
+DraftStepResult DsparkDrafter::draft_step(const DraftStepRequest& request, DraftStepTiming* timing) {
+  using Clock = std::chrono::steady_clock;
+  const auto ms = [](Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  const auto t0 = timing != nullptr ? Clock::now() : Clock::time_point{};
   const auto& g = geometry_;
   require(request.rows >= 1 && request.rows <= g.window,
           "window rows must be in [1, " + std::to_string(g.window) + "], got " + std::to_string(request.rows));
@@ -201,11 +207,19 @@ DraftStepResult DsparkDrafter::draft_step(const DraftStepRequest& request) {
       else require(copy_.device_to_device(copy_.context, to, from, row_bytes), "main_hidden device copy failed");
     }
   }
+  const auto t1 = timing != nullptr ? Clock::now() : t0;
   session_.run(request.rows);
+  const auto t2 = timing != nullptr ? Clock::now() : t0;
   DraftStepResult result;
   result.count = g.block_size;
   copy_to_host(result.drafts.data(), drafts_.view.device, g.block_size * sizeof(std::int64_t));
   copy_to_host(result.confidence.data(), confidence_.view.device, g.block_size * sizeof(float));
+  if (timing != nullptr) {
+    const auto t3 = Clock::now();
+    timing->upload_ms = ms(t0, t1);
+    timing->run_ms = ms(t1, t2);
+    timing->readback_ms = ms(t2, t3);
+  }
   return result;
 }
 
@@ -320,7 +334,23 @@ std::unique_ptr<model::ModelRuntime> activate_drafter(const DrafterActivation& a
                                        resident, nullptr, std::move(states), activation.shared);
 }
 
-DrafterSwitch drafter_switch_from_environment() {
+std::string expand_rank_placeholder(const std::string_view text, const std::optional<std::uint32_t> rank) {
+  static constexpr std::string_view placeholder = "{rank}";
+  std::string result;
+  std::size_t from = 0;
+  for (;;) {
+    const auto at = text.find(placeholder, from);
+    if (at == std::string_view::npos) break;
+    require(rank.has_value(), "the path holds {rank} but no rank is known to expand it: " + std::string(text));
+    result.append(text.substr(from, at - from));
+    result.append(std::to_string(*rank));
+    from = at + placeholder.size();
+  }
+  result.append(text.substr(from));
+  return result;
+}
+
+DrafterSwitch drafter_switch_from_environment(const std::optional<std::uint32_t> rank) {
   DrafterSwitch result;
   const char* on = std::getenv("MIRAGE_V41_DSPARK");
   if (on == nullptr || *on == '\0' || std::string_view(on) == "0") return result;
@@ -328,7 +358,7 @@ DrafterSwitch drafter_switch_from_environment() {
   const char* activation = std::getenv("MIRAGE_V41_DSPARK_ACTIVATION");
   require(activation != nullptr && *activation != '\0',
           "MIRAGE_V41_DSPARK=1 needs MIRAGE_V41_DSPARK_ACTIVATION=<drafter stage>/activation.json");
-  result.activation = activation;
+  result.activation = expand_rank_placeholder(activation, rank);
   if (const char* budget = std::getenv("MIRAGE_V41_DSPARK_BANK_BYTES"); budget != nullptr && *budget != '\0') {
     const std::string_view text(budget);
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result.bank_budget_bytes);

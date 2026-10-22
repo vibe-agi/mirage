@@ -91,6 +91,7 @@ rollback.
 | M5 | memory re-budget, 3 banks, drafter reserve, re-bind, re-admit | decision 2 | Rule H after warm-up ≥ 16 GiB on every rank |
 | M6 | `main_hidden` export from decode / verify / prefill rows | – | rows equal the reference's `main_hidden` on the M1 trace |
 | M9 | serve: draft step sequencing, `session_draft`, k from confidence, feature bit, drafter state in truncate/fork/checkpoints | M3, M6, W1 | spec on/off token identity (greedy + seeded), rollback gate, cancel_continue, tokens/verify report |
+| M9a | drafter execution: OwnerStore over the drafter pool, Windows, activation, replay/record gate, step cost, host adoption (`deepseek-v41-dspark-m9a-drafter-exec.md`) | M3c, M5, M2 packages shipped | ≥ 99 % draft agreement (replay vs recorder); footprint ≤ reserve; rank 0 ≥ 16 GiB after warm-up |
 | M10 | verify-span speed at tiny M (expert kernels at w rows via the Window, attention twins) | W0 numbers | kernel gates (row identity), harness |
 
 Parallelizable now: M2 (Python), M6 (plugin + driver), M1 (needs a GPU slot: the reference recorder uses
