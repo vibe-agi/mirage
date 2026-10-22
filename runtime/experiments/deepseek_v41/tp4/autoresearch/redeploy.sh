@@ -35,11 +35,21 @@ release() {
   [ -n "$serve" ] || { echo "serve binary not found in the bc70 build tree" >&2; exit 1; }
   local sha; sha=$(ssh -o BatchMode=yes $BC "sha256sum $serve | cut -d' ' -f1")
   echo "serve $sha" >&2
-  # 1. serve binary to every host (12 MB; bc70 -> ring -> peers, 2a59 via c4e4)
+  # 1. serve binary to every host over the ring (the devcontainer's Tailscale
+  #    uplink runs at ~10 KB/s): bc70 serves $REL over HTTP on its two ring
+  #    links, 33bb and c4e4 fetch, then c4e4 relays to 2a59; sha256 checked.
   ssh -o BatchMode=yes $BC "cp $serve $REL/serve.new && chmod 755 $REL/serve.new"
-  for h in spark-33bb spark-c4e4 spark-2a59; do
-    ssh -o BatchMode=yes $BC "cat $serve" | ssh -o BatchMode=yes null@$h "cat > $REL/serve.new && chmod 755 $REL/serve.new && sha256sum $REL/serve.new | cut -c1-16"
+  ring_serve() { ssh -o BatchMode=yes null@$1 "cd $REL && for ip in $2; do nohup timeout 900 python3 -m http.server 47811 --bind \$ip >/dev/null 2>&1 & done; sleep 1"; }
+  ring_fetch() { ssh -o BatchMode=yes null@$1 "curl -sf --noproxy '*' -m 600 -o $REL/serve.new http://$2:47811/serve.new && chmod 755 $REL/serve.new && sha256sum $REL/serve.new | cut -d' ' -f1"; }
+  ring_serve spark-bc70 "10.10.23.31 10.10.34.31"
+  local got
+  for spec in "spark-33bb 10.10.23.31" "spark-c4e4 10.10.34.31"; do set -- $spec
+    got=$(ring_fetch $1 $2); [ "$got" = "$sha" ] || { echo "serve copy to $1 differs ($got)" >&2; exit 1; }
   done
+  ring_serve spark-c4e4 "10.10.14.41"
+  got=$(ring_fetch spark-2a59 10.10.14.41); [ "$got" = "$sha" ] || { echo "serve copy to spark-2a59 differs ($got)" >&2; exit 1; }
+  for h in spark-bc70 spark-c4e4; do ssh -o BatchMode=yes null@$h "pkill -f 'http.server 47811' || true"; done
+  echo "serve on every host $sha" >&2
   # 2. new target from the four stages (activations unchanged) and the new serve
   ssh -o BatchMode=yes $BC "set -e; R=/home/null/tp4-release; mv \$R/target.json \$R/target.prev.\$(date +%s).json 2>/dev/null || true; cd /home/null/tp4-src; python3 runtime/experiments/deepseek_v41/tp4/tp4_target.py --stage \$R/stages/rank0 --stage \$R/stages/rank1 --stage \$R/stages/rank2 --stage \$R/stages/rank3 --serve $REL/serve.new --output \$R/target.json >&2; cat \$R/target.json" > /tmp/ar-target.json; python3 -c "import json,sys; json.load(open('/tmp/ar-target.json'))" || { echo "bad target" >&2; exit 1; }
   # 3. stop, swap serve + target on every host, env file, recreate, start
