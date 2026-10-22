@@ -101,6 +101,47 @@ Known gap: the frontend has no TP-group provenance variant yet, so the TP4
 frontend runs without `MIRAGE_TARGET_MANIFEST`; the target is admitted
 natively on every rank (and the serve logs its digest at readiness).
 
+## 1017 abliteration overlay (deployed 2026-10-23)
+
+The TP4 target optionally carries `overlay`: the pinned drowzeys 1017 patch
+(`wo_b_l10_35_1017.safetensors`, SHA-256 `88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864`)
+and the four resulting resident-pack digests. Base model identity still names
+the official 1017 source; the overlay records its replacement tensors separately.
+Every native rank checks its resident index against these pins. Startup logs
+print the overlay digest; the existing frontend health response has no TP-group
+provenance field, so use the target and native readiness log to identify it.
+
+To prepare a new stage while keeping the original intact:
+
+```sh
+PYTHONPATH=src python3 -m mirage.adapters.deepseek_v41_tp4_overlay \
+  --stage ORIGINAL_STAGE --output NEW_STAGE --patch wo_b_l10_35_1017.safetensors --rank 0
+```
+
+Repeat for ranks 0–3. This replaces only the FP8 `wo_b.weight` and E8M0 scales
+of layers 10–35, split into row-wise column quarters without conversion.
+Bind the new stage with the existing `tp4-bind --prior-binding ORIGINAL_STAGE/binding.json`
+flow and its original payload mounts, then generate the target with `tp4_target.py`.
+Expert packs, Engram shards, DSpark packages, kernel arithmetic and memory budgets
+are unchanged. The prior bindings avoid rehashing unchanged large payloads.
+
+Live stages are `/home/null/tp4-overlay-1017-20261022/rank{r}` on their rank hosts;
+the existing persistent unit and container names remain in use. The directory's
+`rollback/` contains the previous serve, target, nonce and launch records.
+Stopped original containers have suffix `-official-before-overlay`; restore the
+matching old release files and launch records before starting them. Never combine
+old containers with the new target. No reboot is required for this cutover.
+
+Same code prompt, greedy 128-token streaming test: official checkpoint
+49.98/49.74/50.00 tok/s; patched checkpoint 52.73/50.07/49.90 tok/s. These short
+runs show approximately 50 tok/s is retained; they do not establish a speedup.
+DSpark remains enabled, all 15,360 expert blocks per rank are preloaded, and the
+existing three 1M histories and adaptive-prefill settings are retained.
+The patched service also passed the tool-call round trip, the 18K prompt's three
+needle lookups (9.49 s first token), and cancel/continue against a fresh session;
+health reported zero failed requests, desyncs or sampling mismatches. Full 1M input
+execution was not repeated for this weight-only overlay.
+
 ## Persistence (installed 2026-10-22)
 
 The deployment survives a power cycle without operator steps:
