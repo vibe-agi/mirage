@@ -383,8 +383,8 @@ void make_state(const Scenario& sc, Rng& rng, std::vector<float>& ring, std::vec
   }
 }
 
-void run_scenario(Gates& g, Ranks& ranks, Ranks& cubin, const Weights& w, Device& ring_device, Device& map_device,
-                  const Scenario& sc, Rng& rng) {
+void run_scenario(Gates& g, Ranks& ranks, Ranks& cubin, Ranks& mhc_rows, const Weights& w, Device& ring_device,
+                  Device& map_device, const Scenario& sc, Rng& rng) {
   const std::string tag = std::string("attention ") + sc.name + " P=" + std::to_string(sc.anchor);
   std::vector<float> ring;
   std::vector<long long> map;
@@ -436,6 +436,35 @@ void run_scenario(Gates& g, Ranks& ranks, Ranks& cubin, const Weights& w, Device
   g.record(tag + " attention vs host model", ok, stats_text(stats));
   const auto pre_stats = compare(pres[0], reference.pre);
   g.record(tag + " attention_pre vs host model", pre_stats.max_abs <= 1e-4, stats_text(pre_stats));
+  // M11 opt-in MIRAGE_V41_DSPARK_MHC_ROWS=1 (the decode's one-row mHC order per row): the
+  // same gates; the bytes it changes against the default are reported, not gated.
+  const auto mhc_status = mhc_rows.launch(hidden, pre, static_cast<std::uint64_t>(sc.anchor), 6);
+  bool mhc_launched = true;
+  for (int r = 0; r < kWorld; ++r) mhc_launched = mhc_launched && mhc_status[static_cast<std::size_t>(r)] == 0;
+  g.record(tag + " [mhc rows] launch status", mhc_launched);
+  if (!mhc_launched) return;
+  std::array<std::vector<std::uint16_t>, kWorld> mhc_outs;
+  std::array<std::vector<float>, kWorld> mhc_pres;
+  for (int r = 0; r < kWorld; ++r) {
+    const auto i = static_cast<std::size_t>(r);
+    mhc_outs[i] = mhc_rows.out_hidden[i].get<std::uint16_t>(static_cast<std::size_t>(kBlock) * kHc * kHidden);
+    mhc_pres[i] = mhc_rows.out_pre[i].get<float>(static_cast<std::size_t>(kBlock) * kHc);
+  }
+  bool mhc_identical = true;
+  for (int r = 1; r < kWorld; ++r)
+    mhc_identical = mhc_identical && mhc_outs[0] == mhc_outs[static_cast<std::size_t>(r)] &&
+                    mhc_pres[0] == mhc_pres[static_cast<std::size_t>(r)];
+  g.record(tag + " [mhc rows] ranks bit-identical", mhc_identical);
+  const auto mhc_stats = compare(as_float(mhc_outs[0]), reference.attention);
+  g.record(tag + " [mhc rows] attention vs host model",
+           mhc_stats.relative_rms() <= 5e-3 && mhc_stats.max_abs <= 0.1 * mhc_stats.rms_reference + 1e-3,
+           stats_text(mhc_stats));
+  const auto mhc_pre_stats = compare(mhc_pres[0], reference.pre);
+  g.record(tag + " [mhc rows] attention_pre vs host model", mhc_pre_stats.max_abs <= 1e-4, stats_text(mhc_pre_stats));
+  std::size_t changed = 0;
+  for (std::size_t e = 0; e < outs[0].size(); ++e) changed += outs[0][e] != mhc_outs[0][e];
+  std::printf("INFO %s [mhc rows] %zu of %zu BF16 outputs differ from the default (n = 5 cuBLAS) path\n", tag.c_str(),
+              changed, outs[0].size());
 }
 
 void run_rejections(Gates& g, Ranks& ranks) {
@@ -561,6 +590,9 @@ int main(int argc, char** argv) {
       check(setenv("MIRAGE_V41_DSPARK_GEMV_ROWS", "0", 1) == 0 ? cudaSuccess : cudaErrorUnknown, "setenv");
       Ranks cubin(w, ring.p, slot_map.p);
       check(unsetenv("MIRAGE_V41_DSPARK_GEMV_ROWS") == 0 ? cudaSuccess : cudaErrorUnknown, "unsetenv");
+      check(setenv("MIRAGE_V41_DSPARK_MHC_ROWS", "1", 1) == 0 ? cudaSuccess : cudaErrorUnknown, "setenv");
+      Ranks mhc_rows(w, ring.p, slot_map.p);
+      check(unsetenv("MIRAGE_V41_DSPARK_MHC_ROWS") == 0 ? cudaSuccess : cudaErrorUnknown, "unsetenv");
       const std::vector<Scenario> scenarios{
           {"first-row", 0, {}, {}},
           {"filling", 3, {}, {}},
@@ -568,7 +600,7 @@ int main(int argc, char** argv) {
           {"wrapped-with-holes", 300, {10, 44 + 7}, {50, 99}},
           {"wrapped-full", 1000, {}, {}},
       };
-      for (const auto& sc : scenarios) run_scenario(g, ranks, cubin, w, ring, slot_map, sc, rng);
+      for (const auto& sc : scenarios) run_scenario(g, ranks, cubin, mhc_rows, w, ring, slot_map, sc, rng);
       run_rejections(g, ranks);
     }
     if (timing) {
@@ -576,6 +608,9 @@ int main(int argc, char** argv) {
       check(setenv("MIRAGE_V41_DSPARK_GEMV_ROWS", "0", 1) == 0 ? cudaSuccess : cudaErrorUnknown, "setenv");
       time_step(w, ring.p, slot_map.p, rng, "admitted cubins (MIRAGE_V41_DSPARK_GEMV_ROWS=0)");
       check(unsetenv("MIRAGE_V41_DSPARK_GEMV_ROWS") == 0 ? cudaSuccess : cudaErrorUnknown, "unsetenv");
+      check(setenv("MIRAGE_V41_DSPARK_MHC_ROWS", "1", 1) == 0 ? cudaSuccess : cudaErrorUnknown, "setenv");
+      time_step(w, ring.p, slot_map.p, rng, "few-row GEMMs + mhc rows (MIRAGE_V41_DSPARK_MHC_ROWS=1)");
+      check(unsetenv("MIRAGE_V41_DSPARK_MHC_ROWS") == 0 ? cudaSuccess : cudaErrorUnknown, "unsetenv");
     }
     return g.summary("dspark attention");
   } catch (const std::exception& error) {

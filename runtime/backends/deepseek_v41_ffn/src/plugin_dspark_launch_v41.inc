@@ -100,12 +100,15 @@ bool launch_dspark_mhc(ResidentInstance& instance, CUdeviceptr hidden_rows, CUde
                     256, 1, 1, 0, stream, convert_arguments.data(), nullptr) != CUDA_SUCCESS)
     return false;
   const float alpha = 1.0F, beta = 0.0F;
-  if (cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, 24, rows, 20480, &alpha,
-                   reinterpret_cast<const void*>(function_weight), CUDA_R_32F, 20480,
-                   reinterpret_cast<const void*>(flat), CUDA_R_32F, 20480, &beta,
-                   reinterpret_cast<void*>(mixes), CUDA_R_32F, 24, CUBLAS_COMPUTE_32F_PEDANTIC,
-                   CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+  if (dspark_mhc_rows_on(instance)) {  // M11 opt-in: the decode's one-row order per row
+    if (!launch_dspark_mhc_dot_rows(instance, function_weight, flat, mixes, rows, stream)) return false;
+  } else if (cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, 24, rows, 20480, &alpha,
+                          reinterpret_cast<const void*>(function_weight), CUDA_R_32F, 20480,
+                          reinterpret_cast<const void*>(flat), CUDA_R_32F, 20480, &beta,
+                          reinterpret_cast<void*>(mixes), CUDA_R_32F, 24, CUBLAS_COMPUTE_32F_PEDANTIC,
+                          CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
     return false;
+  }
   int flat_elements = 20480;
   std::array<void*, 3> scale_arguments{&flat, &mixes, &flat_elements};
   if (launch_kernel(instance.scale_mhc, static_cast<unsigned>(rows), 1, 1, 512, 1, 1, 0, stream,

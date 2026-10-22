@@ -1389,6 +1389,13 @@ struct ResidentInstance final {
   }()};
   // DSpark drafter embedding: MIRAGE_V41_DSPARK_EMBED_HOST_CHECK=1 reads the anchor to
   // the host (one stream drain per draft step) as before M11.
+  // DSpark drafter mHC projections (ffn_prepare at capacity 5, dspark attention):
+  // MIRAGE_V41_DSPARK_MHC_ROWS=1 runs them row by row on the decode's one-row twin
+  // (launch_dspark_mhc_dot_rows; alters drafts at near ties, opt-in).
+  bool dspark_mhc_rows{[] {
+    const char* value = std::getenv("MIRAGE_V41_DSPARK_MHC_ROWS");
+    return value != nullptr && value[0] == '1';
+  }()};
   bool dspark_embed_host_check{[] {
     const char* value = std::getenv("MIRAGE_V41_DSPARK_EMBED_HOST_CHECK");
     return value != nullptr && value[0] == '1';
@@ -2090,6 +2097,29 @@ bool release_blas(ResidentInstance& instance) noexcept {
          cublasSetWorkspace(instance.blas, nullptr, 0) == CUBLAS_STATUS_SUCCESS;
 }
 
+// M11 (opt-in, MIRAGE_V41_DSPARK_MHC_ROWS=1): the DSpark drafter's 5-row mHC projection
+// row by row on the decode's one-row twin (mirage_v41_mhc_dot = cuBLAS's n = 1 order),
+// instead of one cublasGemmEx at n = 5 (gemmSN_TN, 3 CTAs over 2 MB of fn: ~157 us
+// L2-cold). Every drafter row then carries the target decode's mHC bits; the n = 5
+// cuBLAS order differs in the last bits (104 of 120 values on random data), so the
+// drafts may change at near ties: gate by the replay's acceptance before the default.
+bool dspark_mhc_rows_on(const ResidentInstance& instance) noexcept {
+  return instance.dspark_mhc_rows && instance.mhc_scratch != 0;
+}
+bool launch_dspark_mhc_dot_rows(const ResidentInstance& instance, CUdeviceptr function_weight,
+                                CUdeviceptr flat, CUdeviceptr mixes, int rows, CUstream stream) noexcept {
+  for (int row = 0; row < rows; ++row) {
+    if (mirage_v41_mhc_dot(reinterpret_cast<const float*>(function_weight),
+                           reinterpret_cast<const float*>(flat) + static_cast<std::size_t>(row) * 20480,
+                           reinterpret_cast<float*>(instance.mhc_scratch),
+                           reinterpret_cast<float*>(mixes) + static_cast<std::size_t>(row) * 24,
+                           reinterpret_cast<unsigned*>(instance.mhc_scratch + mhc_counter_offset),
+                           reinterpret_cast<cudaStream_t>(stream)) != cudaSuccess)
+      return false;
+  }
+  return true;
+}
+
 bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
                 CUdeviceptr function_weight, CUdeviceptr scale,
                 CUdeviceptr base, CUdeviceptr flat, CUdeviceptr mixes,
@@ -2113,6 +2143,9 @@ bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
                            reinterpret_cast<unsigned*>(instance.mhc_scratch + mhc_counter_offset),
                            reinterpret_cast<cudaStream_t>(stream)) != cudaSuccess)
       return false;
+  } else if (tokens == dspark_block_rows && dspark_mhc_rows_on(instance)) {
+    // Only the DSpark drafter's Plans carry capacity 5 (its reused ffn_prepare).
+    if (!launch_dspark_mhc_dot_rows(instance, function_weight, flat, mixes, tokens, stream)) return false;
   } else if (cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, 24, tokens, 20480,
                    &alpha, reinterpret_cast<const void*>(function_weight),
                    CUDA_R_32F, 20480,
