@@ -113,7 +113,7 @@ REL=/home/null/mirage-tp4/tp4-20261022-v1
 SOURCE=FILL MANIFEST=FILL RECEIPT=FILL LITERALS=FILL BUILD_PLAN_OLD=FILL
 BUILD_PLAN=/home/null/tp4-deploy/tp4-build-plan-m5.json
 py() { docker run --rm --user 1000:1000 --network none -e PYTHONPATH=/src/src:/src -e LANG=C \
-         -v "$SRC:/src:ro" -v /home/null:/home/null -w /src "$IMAGE" python3 "$@"; }
+         -v "$SRC:/src:ro" -v /home/null:/home/null -w /src --entrypoint python3 "$IMAGE" "$@"; }
 BP=runtime/experiments/deepseek_v41/full_target_build/build_package.py
 RD=runtime/experiments/deepseek_v41/tp4/rederive_profile.py
 ```
@@ -204,7 +204,7 @@ MOUNTS=$(python3 -c "
 import json; s='$STAGE'
 for m in json.load(open(s+'/mounts.json'))['mounts']: print('--mount type=bind,src=%s,dst=%s/%s,readonly' % (m['source'], s, m['target']))")
 docker run --rm --user 1000:1000 --network none -e PYTHONPATH=/src/src:/src -e LANG=C \
-  -v "$SRC:/src:ro" -v /home/null:/home/null $MOUNTS -w /src "$IMAGE" python3 $BP --phase tp4-bind \
+  -v "$SRC:/src:ro" -v /home/null:/home/null $MOUNTS -w /src --entrypoint python3 "$IMAGE" $BP --phase tp4-bind \
   --build-plan "$BUILD_PLAN" --rank $r --output "$STAGE" --prior-binding "$OLD/binding.json"
 ```
 

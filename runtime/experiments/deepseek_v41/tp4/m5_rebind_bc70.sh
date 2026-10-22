@@ -46,7 +46,7 @@ SHIP=(control.json mounts.json memory-budget.json tp4-profile.json model/plan.js
 say() { echo "[m5-bc70] $*" >&2; }
 die() { say "ERROR: $*"; exit 1; }
 py() { docker run --rm --user "$(id -u):$(id -g)" --network none -e PYTHONPATH=/src/src:/src -e LANG=C \
-         -v "$SRC:/src:ro" -v /home/null:/home/null -w /src "$IMAGE" python3 "$@"; }
+         -v "$SRC:/src:ro" -v /home/null:/home/null -w /src --entrypoint python3 "$IMAGE" "$@"; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 jget() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))
 for k in sys.argv[2].split("."): v=v[int(k)] if k.isdigit() else v[k]

@@ -34,7 +34,7 @@ jget() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))
 for k in sys.argv[2].split("."): v=v[int(k)] if k.isdigit() else v[k]
 print(v)' "$1" "$2"; }
 py() { docker run --rm --user "$(id -u):$(id -g)" --network none -e PYTHONPATH=/src/src:/src -e LANG=C \
-         -v "$SRC:/src:ro" -v /home/null:/home/null -w /src "$@"; }
+         -v "$SRC:/src:ro" -v /home/null:/home/null -w /src --entrypoint python3 "$@"; }
 
 # 0. Sanity: this host is the rank's, the M5 tree and image are here, the service is stopped.
 [ "$(hostname -s)" = "${HOSTS[$r]}" ] || [ "${HOST_OK:-0}" = 1 ] || die "rank $r belongs to ${HOSTS[$r]}, this is $(hostname -s) (HOST_OK=1 if the machine name differs from the rank map)"
@@ -49,7 +49,7 @@ docker ps --format '{{.Names}}' | grep -q "^mirage-tp4-" && die "a TP4 rank cont
 
 # 1. Snapshot (documents only, never a payload) + the release's serve and target.
 mkdir -p "$SNAP"
-py "$IMAGE" python3 $RD snapshot "$OLD" "$SNAP" >&2
+py "$IMAGE" $RD snapshot "$OLD" "$SNAP" >&2
 for f in serve target.json; do [ -e "$SNAP/$f" ] || cp -p "$REL/$f" "$SNAP/$f"; done
 OLD_MEMAVAIL=$(awk '/MemAvailable/{print $2*1024}' /proc/meminfo)
 say "snapshot $SNAP; MemAvailable now (service stopped) $OLD_MEMAVAIL"
@@ -116,11 +116,11 @@ PY
 
 # 5. tp4-bind inside the build container with the payloads mounted at their stage targets.
 say "tp4-bind (resident pack re-hashed; Expert pack and Engram shards inherited from $OLD/binding.json)"
-py "${MOUNTS[@]}" "$IMAGE" python3 $BP --phase tp4-bind --build-plan "$BUILD_PLAN" --rank "$r" --output "$STAGE" \
+py "${MOUNTS[@]}" "$IMAGE" $BP --phase tp4-bind --build-plan "$BUILD_PLAN" --rank "$r" --output "$STAGE" \
    --prior-binding "$OLD/binding.json" >&2
 
 # 6. Check: allow-listed delta against the deployed documents, complete re-derivation, admission mirror.
-py "$IMAGE" python3 $RD check "$STAGE" "$SNAP" --mem-total "$(awk '/MemTotal/{print $2*1024}' /proc/meminfo)"
+py "$IMAGE" $RD check "$STAGE" "$SNAP" --mem-total "$(awk '/MemTotal/{print $2*1024}' /proc/meminfo)"
 say "activation.json $(sha "$STAGE/activation.json")"
 say "model.index.json $(sha "$STAGE/model/model.index.json")"
 say "profile_sha256 $(jget "$STAGE/tp4-profile.json" profile_sha256)"
