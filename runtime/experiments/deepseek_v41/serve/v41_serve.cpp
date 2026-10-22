@@ -887,6 +887,12 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
   [[nodiscard]] std::size_t window_count() const noexcept { return windows_.size(); }
   [[nodiscard]] std::uint64_t window_dispatches() const noexcept { return window_dispatches_; }
   [[nodiscard]] std::uint64_t span_window_dispatches() const noexcept { return span_window_dispatches_; }
+  // Target layers whose span node the Windows serve (M10).
+  [[nodiscard]] std::size_t span_node_count() const noexcept {
+    std::size_t count = 0;
+    for (std::uint32_t layer = 0; layer < window_of_layer_.size(); ++layer) count += span_node(layer) != nullptr ? 1 : 0;
+    return count;
+  }
 
   // ---- prefill::SpanWindowPort (M10) ----
   [[nodiscard]] const mirage::ResidentNodeDescriptorV1* span_node(std::uint32_t layer) const noexcept override {
@@ -1733,7 +1739,8 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
     result->store->prepare_windows();
     std::cerr << "V4.1 rank " << rank << " prepared " << result->store->window_count()
               << " device-routed Expert Windows in "
-              << std::chrono::duration<double>(Clock::now() - window_started).count() << " s" << std::endl;
+              << std::chrono::duration<double>(Clock::now() - window_started).count() << " s; span nodes (M10) "
+              << result->store->span_node_count() << std::endl;
   }
   // MIRAGE_V41_DSPARK=1: the DSpark drafter (plan docs/plans/deepseek-v41-dspark-
   // integration.md §1) as a second ModelRuntime per rank, before Rule H is read
@@ -2739,7 +2746,8 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     if (!replica.verifies()) return;
     std::cerr << "V4.1 speculation: rank=" << rank.rank << " verifies=" << replica.verifies()
               << " rows=" << replica.verify_rows() << " kept=" << replica.kept_rows()
-              << " usable=" << replica.usable_rows() << " draft_hits=" << replica.draft_hits();
+              << " usable=" << replica.usable_rows() << " draft_hits=" << replica.draft_hits()
+              << " span_window_layers=" << (rank.store ? rank.store->span_window_dispatches() : 0);
     if (speculation.controller)
       std::cerr << " adapt_k=" << speculation.controller->k()
                 << " adapt_ema_accept=" << speculation.controller->ema_accept()
