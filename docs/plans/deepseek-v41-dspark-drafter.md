@@ -214,7 +214,12 @@ free; **verify rows must stay row-identical to one-row decode** (spec doc §1).
   `(1 + Σ_{j≤k} a_j) / T(k)`, where T(0) is the plain decode step time and T(k) the verify-step time at
   k + 1 rows (drafter step + verify span + protocol), **self-measured** by the serve as an EMA per k from
   the step trace (seeded from the W0/W1 phase split: T(0) ≈ 30 ms, T(k) ≈ T_verify(k+1 rows) + T_draft).
-  The former `∏ ≥ 0.1` cap stays only as a sanity bound (never draft below it). Then the replica's caps:
+  The former `∏ ≥ 0.1` cap stays only as a sanity bound (never draft below it). Reference implementation:
+  DeepSeek's DeepInfer (`csrc/engine/mtp_varlen.hpp`, `MTPVarlen::schedule`): a measured decode-time curve
+  per row count, a median-tracked slope correction, candidate tokens ranked by cumulative confidence,
+  the row budget maximising expected tokens / step time; confidence = `sigmoid(clamp(logit / T, ±60))`
+  with T = 1.0 per position by default (`DEEPINFER_DFLASH_CONFIDENCE_HEAD_TEMPERATURE`), max 5 drafts
+  (`DEEPINFER_USE_NEXTN_DECODE`). Then the replica's caps:
   `max_verify_rows` (6), slot capacity, next checkpoint boundary.
 - k = 0 → the normal one-row decode (no verify), which still appends its row to the drafter.
 - The C′ controller (`adaptive_spec.hpp`) keeps its fault-gate role; its EMA k is replaced by the
