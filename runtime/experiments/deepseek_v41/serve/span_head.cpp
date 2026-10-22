@@ -6,6 +6,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 #include <stdexcept>
 #include <string>
 
@@ -28,6 +32,18 @@ bool batched_head() noexcept {
   static const bool on = [] {
     const char* value = std::getenv("MIRAGE_V41_SPAN_HEAD_BATCHED");
     return value != nullptr && std::string_view(value) == "1";
+  }();
+  return on;
+}
+
+// MIRAGE_V41_SPAN_HEAD_COMPARE=1 (trace only, with the batched head): the
+// per-row call runs too, into a scratch buffer, and every verify prints the
+// max |batched - per-row| logit, that gap relative to the row's max |logit|,
+// and how many rows' local argmax differ between the two orders.
+bool compare_head() noexcept {
+  static const bool on = [] {
+    const char* value = std::getenv("MIRAGE_V41_SPAN_HEAD_COMPARE");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
   }();
   return on;
 }
@@ -57,6 +73,8 @@ SpanHeadStage::SpanHeadStage(const MirageV41Prefill* prefill, const void* norm_w
       blas(cublasCreate(&blas_), "cuBLAS handle failed");
       blas(cublasSetMathMode(blas_, CUBLAS_PEDANTIC_MATH), "cuBLAS math mode failed");
       blas(cublasSetAtomicsMode(blas_, CUBLAS_ATOMICS_NOT_ALLOWED), "cuBLAS atomics mode failed");
+      if (batched_head() && compare_head())
+        cu(cuMemAlloc(&compare_, max_rows * layout_.local_vocab() * sizeof(float)), "compare rows allocation failed");
     }
     void* host{};
     cu(cuMemHostAlloc(&host, layout_.pinned_bytes(), 0), "pinned word allocation failed");
@@ -75,7 +93,7 @@ void SpanHeadStage::release() noexcept {
     static_cast<void>(cublasDestroy(blas_));
     blas_ = nullptr;
   }
-  for (auto* pointer : {&final_, &staging_, &logits_, &final_fp32_, &blas_workspace_})
+  for (auto* pointer : {&final_, &staging_, &logits_, &final_fp32_, &blas_workspace_, &compare_})
     if (*pointer) {
       static_cast<void>(cuMemFree(*pointer));
       *pointer = 0;
@@ -84,6 +102,43 @@ void SpanHeadStage::release() noexcept {
     static_cast<void>(cuMemFreeHost(pinned_));
     pinned_ = nullptr;
   }
+}
+
+// Trace only: the per-row order into compare_, then both slices on the host.
+void SpanHeadStage::compare_rows(CUdeviceptr batched, std::size_t rows) {
+  const auto local_vocab = layout_.local_vocab();
+  const auto stride = layout_.stride();
+  const float alpha = 1.0F, beta = 0.0F;
+  for (std::size_t row = 0; row < rows; ++row)
+    blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), 1, static_cast<int>(hidden),
+                      &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
+                      reinterpret_cast<const void*>(final_fp32_ + row * hidden * sizeof(float)), CUDA_R_32F,
+                      static_cast<int>(hidden), &beta,
+                      reinterpret_cast<void*>(compare_ + row * local_vocab * sizeof(float)), CUDA_R_32F,
+                      static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
+         "LM head compare row failed");
+  cu(cuStreamSynchronize(stream_), "span head compare failed");
+  std::vector<float> a(local_vocab), b(local_vocab);
+  double max_abs = 0.0, max_rel = 0.0;
+  unsigned argmax_differ = 0, rows_differ = 0;
+  for (std::size_t row = 0; row < rows; ++row) {
+    cu(cuMemcpyDtoH(a.data(), batched + row * stride * sizeof(float), local_vocab * sizeof(float)), "compare copy");
+    cu(cuMemcpyDtoH(b.data(), compare_ + row * local_vocab * sizeof(float), local_vocab * sizeof(float)), "compare copy");
+    double row_abs = 0.0, row_scale = 0.0;
+    std::size_t arg_a = 0, arg_b = 0;
+    for (std::size_t i = 0; i < local_vocab; ++i) {
+      row_abs = std::max(row_abs, static_cast<double>(std::fabs(a[i] - b[i])));
+      row_scale = std::max(row_scale, static_cast<double>(std::fabs(b[i])));
+      if (a[i] > a[arg_a]) arg_a = i;
+      if (b[i] > b[arg_b]) arg_b = i;
+    }
+    max_abs = std::max(max_abs, row_abs);
+    if (row_scale > 0.0) max_rel = std::max(max_rel, row_abs / row_scale);
+    rows_differ += row_abs > 0.0;
+    argmax_differ += arg_a != arg_b;
+  }
+  std::fprintf(stderr, "[v41-span-head] rank=%u rows=%zu rows_differ=%u max_abs=%.3e max_rel=%.3e local_argmax_differ=%u\n",
+               rank_, rows, rows_differ, max_abs, max_rel, argmax_differ);
 }
 
 SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::size_t rows,
@@ -113,6 +168,16 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
     blas(cublasSetWorkspace(blas_, reinterpret_cast<void*>(blas_workspace_), tp4_blas_workspace),
          "cuBLAS workspace failed");
     const float alpha = 1.0F, beta = 0.0F;
+    const auto per_row = [&](CUdeviceptr out, std::size_t out_stride) {
+      for (std::size_t row = 0; row < rows; ++row)
+        blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), 1, static_cast<int>(hidden),
+                          &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
+                          reinterpret_cast<const void*>(final_fp32_ + row * hidden * sizeof(float)), CUDA_R_32F,
+                          static_cast<int>(hidden), &beta,
+                          reinterpret_cast<void*>(out + row * out_stride * sizeof(float)), CUDA_R_32F,
+                          static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
+             "LM head row failed");
+    };
     if (batched_head() && rows > 1) {
       // One FP32 GEMM over the w rows: the 662 MB quarter is read once (~2.8 ms)
       // instead of once per row. Same FP32 math; cuBLAS's M = w accumulation
@@ -125,15 +190,9 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
                         reinterpret_cast<void*>(own), CUDA_R_32F, static_cast<int>(stride), CUBLAS_COMPUTE_32F_PEDANTIC,
                         CUBLAS_GEMM_DEFAULT),
            "LM head rows failed");
+      if (compare_ != 0) compare_rows(own, rows);
     } else {
-      for (std::size_t row = 0; row < rows; ++row)
-        blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), 1, static_cast<int>(hidden),
-                          &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
-                          reinterpret_cast<const void*>(final_fp32_ + row * hidden * sizeof(float)), CUDA_R_32F,
-                          static_cast<int>(hidden), &beta,
-                          reinterpret_cast<void*>(own + row * stride * sizeof(float)), CUDA_R_32F,
-                          static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
-             "LM head row failed");
+      per_row(own, stride);
     }
   } else {
     rt(mirage_v41_lm_head_bf16_rows(reinterpret_cast<const void*>(final_), static_cast<long long>(hidden), head_,

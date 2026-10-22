@@ -57,13 +57,14 @@ class SpanHeadStage final {
 
  private:
   void release() noexcept;
+  void compare_rows(CUdeviceptr batched, std::size_t rows);
   const MirageV41Prefill* prefill_;
   const void* norm_weight_;
   const void* head_;
   std::uint32_t rank_;
   SpanHeadLayout layout_;
   CUstream stream_;
-  CUdeviceptr final_fp32_{}, blas_workspace_{};
+  CUdeviceptr final_fp32_{}, blas_workspace_{}, compare_{};
   cublasHandle_t blas_{};
   CUdeviceptr final_{}, staging_{}, logits_{};
   std::uint32_t* pinned_{};
