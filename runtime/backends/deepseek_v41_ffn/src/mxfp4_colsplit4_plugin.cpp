@@ -188,8 +188,12 @@ bool validate_node(void* opaque, const ResidentNodeDescriptorV1* node, const Rou
       !(target_domain(*domain) || drafter_domain(*domain)) || node->inputs[0].rank != 2 ||
       node->inputs[0].shape[0] <= 0)
     return reject(reason, "MXFP4 colsplit4 node/domain differs");
+  // The package's workspace_max_tokens bounds the host-routed launch (the
+  // pool's workspace); a Window runs up to kernels::max_rows rows from the
+  // node's own workspace, so nodes up to that capacity are admitted with any
+  // package (the TP4 expert pools declare max_tokens 1).
   const auto capacity = static_cast<std::size_t>(node->inputs[0].shape[0]);
-  if (!supported_capacity(capacity) || capacity > instance->capacity ||
+  if (!supported_capacity(capacity) || capacity > std::max<std::size_t>(instance->capacity, kernels::max_rows) ||
       node->workspace_bytes != capacity * kTokenWorkspace)
     return reject(reason, "MXFP4 colsplit4 capacity or workspace differs");
   const std::size_t top_k = domain->top_k;

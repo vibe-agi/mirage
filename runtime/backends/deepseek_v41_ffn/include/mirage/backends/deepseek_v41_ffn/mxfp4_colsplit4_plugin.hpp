@@ -37,8 +37,10 @@
 // The device status word (zero at step start) gets bit 1 for an id outside
 // the domain or repeated within a row (no weights touched; outputs undefined)
 // and bit 2 for a nonfinite group sum. The node's workspace (cap x 91,392 B)
-// covers every w <= cap. Capacities 1..16 are admitted. The host-routed
-// launch() entries serve target domains only.
+// covers every w <= cap. Node capacities 1..16 are admitted up to
+// max(package workspace_max_tokens, 8): the package's capacity bounds the
+// host-routed launch (tokens <= it), Windows run from the node's workspace.
+// The host-routed launch() entries serve target domains only.
 #include "mirage/kernel_plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/nvfp4_plugin.hpp"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
