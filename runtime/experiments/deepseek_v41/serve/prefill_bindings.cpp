@@ -62,6 +62,9 @@ extern "C" cudaError_t mirage_v41_bindings_embed_rows(const long long* tokens, i
 extern "C" cudaError_t mirage_v41_bindings_expand_rows(const void* in, int rows, void* hc, float* pre,
                                                        cudaStream_t stream);
 extern "C" cudaError_t mirage_v41_bindings_r4_single_bf16(void* data, long long n, cudaStream_t stream);
+extern "C" cudaError_t mirage_v41_span_router_rows(const void* x, const void* weight, const float* bias, int rows,
+                                                   float* logits, std::int32_t* route_ids, float* route_weights,
+                                                   cudaStream_t stream);
 
 namespace mirage::experiments::deepseek_v41::serve {
 
@@ -115,6 +118,19 @@ bool span_windows_from_environment() {
   const std::string_view value = text ? text : "";
   check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_SPAN_WINDOWS must be 0 or 1");
   return value != "0";
+}
+
+// V3: MIRAGE_V41_SPAN_ROUTER_ROWS (unset or 1: the span Router's logits on the
+// few-row gemvx twin, span_router_kernels.cu; 0: mirage_v41_prefill_router_rows);
+// anything else fails closed. Same bits either way.
+bool span_router_rows() {
+  static const bool on = [] {
+    const char* text = std::getenv("MIRAGE_V41_SPAN_ROUTER_ROWS");
+    const std::string_view value = text ? text : "";
+    check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_SPAN_ROUTER_ROWS must be 0 or 1");
+    return value != "0";
+  }();
+  return on;
 }
 
 // J2: MIRAGE_V41_JOINT_ATTENTION_BANKS (unset or 1: a joint verify span's
@@ -1249,9 +1265,10 @@ class V41Model final : public JointModelPort {
       span_status_armed_ = true;
     }
     const auto& f = ffn_weights_[layer];
-    rt(mirage_v41_prefill_router_rows(array(layout_.ffn_input, 0), f.router_weight, f.router_bias,
-                                      static_cast<int>(rows.size()), span_ptr<float>(span_logits_at_),
-                                      span_ptr<std::int32_t>(span_ids_at_), span_ptr<float>(span_weights_at_), stream_),
+    const auto router = span_router_rows() ? mirage_v41_span_router_rows : mirage_v41_prefill_router_rows;
+    rt(router(array(layout_.ffn_input, 0), f.router_weight, f.router_bias, static_cast<int>(rows.size()),
+              span_ptr<float>(span_logits_at_), span_ptr<std::int32_t>(span_ids_at_),
+              span_ptr<float>(span_weights_at_), stream_),
        "span Router failed");
     span_timing_.mark(SpanTiming::route);
   }

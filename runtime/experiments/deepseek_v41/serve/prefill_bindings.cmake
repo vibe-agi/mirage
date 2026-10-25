@@ -18,7 +18,8 @@ endforeach()
 add_library(mirage_deepseek_v41_prefill_bindings STATIC
   ${CMAKE_CURRENT_LIST_DIR}/prefill_bindings.cpp
   ${CMAKE_CURRENT_LIST_DIR}/span_head.cpp
-  ${CMAKE_CURRENT_LIST_DIR}/prefill_bindings_kernels.cu)
+  ${CMAKE_CURRENT_LIST_DIR}/prefill_bindings_kernels.cu
+  ${CMAKE_CURRENT_LIST_DIR}/span_router_kernels.cu)
 target_compile_features(mirage_deepseek_v41_prefill_bindings PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_prefill_bindings PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(mirage_deepseek_v41_prefill_bindings
@@ -37,10 +38,13 @@ target_link_libraries(mirage_deepseek_v41_serve PRIVATE mirage_deepseek_v41_pref
 # P1: the bindings' CUDA helpers against their references (GPU).
 add_executable(mirage_deepseek_v41_prefill_bindings_kernels_test
   ${CMAKE_CURRENT_LIST_DIR}/tests/prefill_bindings_kernels_test.cu
-  ${CMAKE_CURRENT_LIST_DIR}/prefill_bindings_kernels.cu)
+  ${CMAKE_CURRENT_LIST_DIR}/prefill_bindings_kernels.cu
+  ${CMAKE_CURRENT_LIST_DIR}/span_router_kernels.cu)
 target_compile_features(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE cxx_std_20)
 target_include_directories(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/../../../modules/tp2_serving)
-target_link_libraries(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE CUDA::cudart)
+# V3: the span Router twin against mirage_v41_prefill_router_rows (V6).
+target_link_libraries(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE
+  mirage_deepseek_v41_prefill_ffn CUDA::cudart)
 target_compile_options(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
