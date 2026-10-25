@@ -28,6 +28,7 @@
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
+#include "mirage/backends/deepseek_v4_ffn/sampler.hpp"  // V2 coupled drafts: the target's sampler
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -1527,6 +1528,406 @@ void head_bf16_test() {
   check(cudaStreamDestroy(stream), "stream destroy");
 }
 
+// ---- V2 coupled drafts: the sampled Markov step ---------------------------------
+// The claim of coupled drafts: a sampled Markov step draws EXACTLY the token the
+// target's sampler (mirage_deepseek_v4_sample, the full-vocab definition the serve's
+// verify rows use) draws from the same full logits at the same position and words,
+// whenever the M7b exchange resolves (path 0) or scans (path 1); the full-exchange
+// fallback (path 2) keeps the greedy token. Ranks are emulated in one process: every
+// rank's block is written straight into its slot of the shared receive buffer (the
+// in-place all-gather's layout), so the "gathers" are free.
+using SamplerParamsV4 = mirage::backends::deepseek_v4_ffn::SamplerParams;
+using SamplerDecisionV4 = mirage::backends::deepseek_v4_ffn::SamplerDecision;
+struct CoupledDirect {
+  long long token{-1}, reference{-1}, greedy{-1};
+  std::uint32_t path{};
+};
+struct CoupledRig {
+  std::size_t block_bytes{mirage_deepseek_v4_sampler_tp_block_bytes(kWorld)};
+  Device<float> full{static_cast<std::size_t>(kVocab)};
+  std::array<std::unique_ptr<Device<float>>, kWorld> m7b;               // [64 + part] per rank
+  std::array<std::unique_ptr<Device<std::uint8_t>>, kWorld> tp_ws, markov_ws;
+  Device<std::uint8_t> blocks{4 * block_bytes};
+  Device<long long> slots{kWorld}, token{1}, out{1}, reference{1};
+  Device<Pair> pairs{kWorld};
+  Device<SamplerParamsV4> params{1};
+  Device<SamplerDecisionV4> decision{1};
+  Device<std::uint8_t> full_ws{mirage_deepseek_v4_sampler_workspace_bytes(kVocab) + 256};
+  Device<std::uint16_t> embed_out{static_cast<std::size_t>(kRank)};
+  CoupledRig() {
+    for (int r = 0; r < kWorld; ++r) {
+      m7b[r] = std::make_unique<Device<float>>(64 + static_cast<std::size_t>(kPart));
+      tp_ws[r] = std::make_unique<Device<std::uint8_t>>(mirage_deepseek_v4_sampler_tp_workspace_bytes(kPart) + 256);
+      markov_ws[r] = std::make_unique<Device<std::uint8_t>>(MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES);
+    }
+  }
+  // The biased full logits of one row for `token` (rank r's quarter at r * part) and the
+  // gathered pairs; checks the values variant against the greedy kernel's bits.
+  bool prepare(const float* logits_row, long long tok, const void* embed,
+               const std::array<std::unique_ptr<Device<std::uint16_t>>, kWorld>& heads) {
+    token.upload({tok});
+    std::vector<Pair> host(kWorld);
+    bool same = true;
+    Device<std::uint8_t> greedy_ws(MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES);
+    Device<std::uint16_t> greedy_embed(kRank);
+    for (int r = 0; r < kWorld; ++r) {
+      auto& ws = *markov_ws[r];
+      check(mirage_v41_dspark_markov_local_values(logits_row, token.ptr, embed, heads[r]->ptr,
+                                                  static_cast<long long>(r) * kPart, embed_out.ptr, ws.ptr,
+                                                  ws.ptr + kMarkovPairs, full.ptr + static_cast<std::size_t>(r) * kPart,
+                                                  nullptr),
+            "markov local values");
+      check(mirage_v41_dspark_markov_local(logits_row, token.ptr, embed, heads[r]->ptr, static_cast<long long>(r) * kPart,
+                                           greedy_embed.ptr, greedy_ws.ptr, greedy_ws.ptr + kMarkovPairs, nullptr),
+            "markov local");
+      check(cudaDeviceSynchronize(), "markov local sync");
+      same = same && dump(ws.ptr + kMarkovPairs, 8) == dump(greedy_ws.ptr + kMarkovPairs, 8) &&
+             dump(embed_out.ptr, kRank * 2) == dump(greedy_embed.ptr, kRank * 2);
+      check(cudaMemcpy(&host[r], ws.ptr + kMarkovPairs, sizeof(Pair), cudaMemcpyDeviceToHost), "pair");
+    }
+    pairs.upload(host);
+    // The pair is the max of the stored quarter (value bits and id).
+    const auto values = full.download();
+    for (int r = 0; r < kWorld && tok >= 0; ++r) {
+      int best = -1;
+      for (int v = 0; v < kPart; ++v) {
+        const float x = values[static_cast<std::size_t>(r) * kPart + v];
+        if (best < 0 || x > values[static_cast<std::size_t>(r) * kPart + best]) best = v;
+      }
+      const float top = values[static_cast<std::size_t>(r) * kPart + best];
+      same = same && std::memcmp(&top, &host[r].value, 4) == 0 && host[r].index == r * kPart + best;
+    }
+    return same;
+  }
+  // One coupled draw over the prepared row (the plugin's sequence) and the reference.
+  CoupledDirect draw(const MirageV41DsparkSampling& sampling, unsigned long long position) {
+    CoupledDirect result;
+    check(mirage_v41_dspark_markov_select(pairs.ptr, kWorld, out.ptr, nullptr), "select");
+    check(cudaDeviceSynchronize(), "select sync");
+    result.greedy = out.download()[0];
+    for (int r = 0; r < kWorld; ++r) {
+      check(mirage_v41_dspark_markov_sample_prepare(pairs.ptr, kWorld, m7b[r]->ptr, &sampling, position, params.ptr,
+                                                    nullptr),
+            "sample prepare");
+      check(cudaMemcpy(m7b[r]->ptr + 64, full.ptr + static_cast<std::size_t>(r) * kPart, kPart * 4,
+                       cudaMemcpyDeviceToDevice),
+            "shard copy");
+      check(static_cast<cudaError_t>(mirage_deepseek_v4_sample_tp_local(
+                m7b[r]->ptr, 64, kPart, r, kWorld, params.ptr, tp_ws[r]->ptr,
+                blocks.ptr + static_cast<std::size_t>(r) * block_bytes, nullptr)),
+            "tp local");
+    }
+    check(static_cast<cudaError_t>(mirage_deepseek_v4_sample_tp_merge(blocks.ptr, kWorld, params.ptr, decision.ptr, nullptr)),
+          "tp merge");
+    if (!(sampling.top_p < 1.0F)) {
+      for (int r = 0; r < kWorld; ++r)
+        check(static_cast<cudaError_t>(mirage_deepseek_v4_sample_tp_scan(decision.ptr, 64, kPart, r, tp_ws[r]->ptr,
+                                                                         slots.ptr + r, nullptr)),
+              "tp scan");
+      check(static_cast<cudaError_t>(mirage_deepseek_v4_sample_tp_finish(slots.ptr, decision.ptr, nullptr)), "tp finish");
+    }
+    check(mirage_v41_dspark_markov_sample_finish(decision.ptr, out.ptr, nullptr), "sample finish");
+    // The target's full-vocab draw from the same logits, words and position.
+    check(static_cast<cudaError_t>(mirage_deepseek_v4_sample(full.ptr, kVocab, params.ptr, full_ws.ptr, reference.ptr,
+                                                             nullptr, nullptr)),
+          "reference sample");
+    check(cudaDeviceSynchronize(), "coupled sync");
+    result.token = out.download()[0];
+    result.reference = reference.download()[0];
+    result.path = decision.download()[0].path;
+    return result;
+  }
+};
+
+void coupled_markov_test() {
+  std::printf("-- coupled Markov step (V2)\n");
+  std::vector<float> logits(static_cast<std::size_t>(kBlock) * kVocab);
+  for (std::size_t i = 0; i < logits.size(); ++i) {
+    const std::uint64_t h = splitmix(70 + i);  // as markov_test: 2^0..2^4, sparse spikes 2^5..2^9
+    const std::uint32_t exponent = 127U + static_cast<std::uint32_t>(h % 5U) + ((h >> 40) % 2048U == 0U ? 5U : 0U);
+    const std::uint32_t bits =
+        ((h >> 3) & 0x80000000U) | (exponent << 23) | static_cast<std::uint32_t>((h >> 8) & 0x7fffffU);
+    std::memcpy(&logits[i], &bits, 4);
+  }
+  // Row 1: mild logits (|x| < 4) so that the nucleus spans many tokens.
+  for (int v = 0; v < kVocab; ++v)
+    logits[static_cast<std::size_t>(kVocab) + v] =
+        static_cast<float>(static_cast<double>(splitmix(5000 + static_cast<std::uint64_t>(v)) % 8001) / 2000.0 - 2.0);
+  Device<float> d_logits(logits.size());
+  d_logits.upload(logits);
+  Device<std::uint16_t> d_embed(static_cast<std::size_t>(kVocab) * kRank);
+  fill_bf16(d_embed, 201, 120, 7);
+  std::array<std::unique_ptr<Device<std::uint16_t>>, kWorld> heads;
+  for (int r = 0; r < kWorld; ++r) {
+    heads[r] = std::make_unique<Device<std::uint16_t>>(static_cast<std::size_t>(kPart) * kRank);
+    fill_bf16(*heads[r], 310 + r, 120, 7);
+  }
+  CoupledRig rig;
+  const std::array<MirageV41DsparkSampling, 7> settings{{
+      {1U, 1.0F, 0.95F, 0U, 7ULL},     // the DeepSeek recipe default (Claude CLI)
+      {1U, 0.8F, 0.95F, 0U, 11ULL},
+      {1U, 1.0F, 1.0F, 0U, 3ULL},      // no nucleus cut: resolved or owner scan
+      {1U, 1.0F, 0.95F, 40U, 5ULL},    // top-k
+      {1U, 0.6F, 0.5F, 0U, 1ULL << 40},
+      {1U, 30.0F, 1.0F, 0U, 9ULL},     // flat: every token positive -> owner scan
+      {1U, 30.0F, 0.95F, 0U, 13ULL},   // flat with a cut -> the full fallback (greedy)
+  }};
+  std::array<std::size_t, 3> paths{};
+  std::size_t draws = 0, mismatched = 0, fallback_not_greedy = 0, distinct = 0;
+  bool bits_ok = true;
+  for (int row = 0; row < 2; ++row) {
+    const long long tok = row == 0 ? 4242 : 3 * kPart + 17;
+    bits_ok = rig.prepare(d_logits.ptr + static_cast<std::size_t>(row) * kVocab, tok, d_embed.ptr, heads) && bits_ok;
+    for (const auto& sampling : settings)
+      for (unsigned long long position : {2ULL, 77ULL, 1002ULL, 65537ULL, (1ULL << 33) + 5ULL}) {
+        const auto result = rig.draw(sampling, position);
+        ++draws;
+        ++paths.at(std::min<std::uint32_t>(result.path, 2U));
+        distinct += result.token != result.greedy;
+        if (result.path <= 1U) mismatched += result.token != result.reference;
+        else fallback_not_greedy += result.token != result.greedy;
+      }
+  }
+  std::printf("coupled draws %zu: resolved %zu, owner scan %zu, full fallback %zu; not the greedy token %zu\n", draws,
+              paths[0], paths[1], paths[2], distinct);
+  expect(bits_ok, "values variant: pair + embed bits == the greedy kernel's; the pair is the stored quarter's max");
+  expect(mismatched == 0, "coupled draw == the target sampler's full-vocab draw (same logits, words, position)",
+         static_cast<double>(mismatched));
+  expect(fallback_not_greedy == 0, "full-exchange fallback keeps the greedy token", static_cast<double>(fallback_not_greedy));
+  expect(paths[0] > 0 && paths[1] > 0 && paths[2] > 0 && distinct > 0,
+         "the cases cover resolved, owner-scan and fallback draws, and draws other than the argmax");
+  // Invalid token: every pair (-inf, INT_MAX) -> degenerate -> the greedy -1 survives.
+  {
+    rig.prepare(d_logits.ptr, -3, d_embed.ptr, heads);
+    const auto result = rig.draw(settings[0], 9);
+    expect(result.token == -1 && result.greedy == -1, "coupled step with an invalid token emits -1 (fail closed)");
+  }
+  // Argument checks: greedy mode / no temperature are refused before any launch.
+  {
+    MirageV41DsparkSampling greedy{0U, 1.0F, 1.0F, 0U, 0ULL}, cold{1U, 0.0F, 1.0F, 0U, 0ULL};
+    expect(mirage_v41_dspark_markov_sample_prepare(rig.pairs.ptr, kWorld, rig.m7b[0]->ptr, &greedy, 0, rig.params.ptr,
+                                                   nullptr) == cudaErrorInvalidValue &&
+               mirage_v41_dspark_markov_sample_prepare(rig.pairs.ptr, kWorld, rig.m7b[0]->ptr, &cold, 0,
+                                                       rig.params.ptr, nullptr) == cudaErrorInvalidValue,
+           "sample_prepare refuses mode 0 and temperature 0");
+  }
+  if (bench) {
+    Timer timer;
+    rig.prepare(d_logits.ptr, 4242, d_embed.ptr, heads);
+    const double us = timer.us([&] {
+      check(mirage_v41_dspark_markov_local_values(d_logits.ptr, rig.token.ptr, d_embed.ptr, heads[0]->ptr, 0,
+                                                  rig.embed_out.ptr, rig.markov_ws[0]->ptr,
+                                                  rig.markov_ws[0]->ptr + kMarkovPairs, rig.full.ptr, nullptr),
+            "bench values");
+      check(mirage_v41_dspark_markov_sample_prepare(rig.pairs.ptr, kWorld, rig.m7b[0]->ptr, &settings[0], 1002,
+                                                    rig.params.ptr, nullptr),
+            "bench prepare");
+      check(static_cast<cudaError_t>(mirage_deepseek_v4_sample_tp_local(rig.m7b[0]->ptr, 64, kPart, 0, kWorld,
+                                                                        rig.params.ptr, rig.tp_ws[0]->ptr,
+                                                                        rig.blocks.ptr, nullptr)),
+            "bench local");
+      check(static_cast<cudaError_t>(mirage_deepseek_v4_sample_tp_merge(rig.blocks.ptr, kWorld, rig.params.ptr,
+                                                                        rig.decision.ptr, nullptr)),
+            "bench merge");
+      check(mirage_v41_dspark_markov_sample_finish(rig.decision.ptr, rig.out.ptr, nullptr), "bench finish");
+    });
+    std::printf("time coupled Markov step kernels (one rank, no collectives): %.1f us\n", us);
+  }
+}
+
+// The coupled Markov nodes through the Plugin: MIRAGE_V41_DSPARK_COUPLED=1 instances
+// with a shared ActivationInput::dspark_sampling, the five markov.i launches through a
+// multi-pass record / replay of the collectives (3-4 gathers per node), rank-identical
+// outputs equal to the direct sequence at position launch.position + 2 + i, mode 0 ==
+// the greedy chain bytes, and a sampled launch on an instance without the scratch fails.
+void coupled_plugin_test() {
+  std::printf("-- coupled Markov nodes through the Plugin (V2)\n");
+  const auto& plugin = v41::resident_plugin();
+  CUcontext context{};
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  auto world = std::make_shared<FakeWorld>();
+  auto channel = std::make_shared<v41::DsparkSampling>();
+  const auto activation = [&](int rank) {
+    v41::ActivationInput value{};
+    value.expected_context = context;
+    value.context_owner = std::shared_ptr<const void>(new int(0), [](const void* p) { delete static_cast<const int*>(p); });
+    value.tensor_parallel_opaque = world.get();
+    value.all_reduce_bf16 = &FakeWorld::all_reduce_bf16;
+    value.all_reduce_fp32 = &FakeWorld::all_reduce_fp32;
+    value.all_gather_fp32 = &FakeWorld::all_gather_fp32;
+    value.tensor_parallel_rank = static_cast<std::uint32_t>(rank);
+    value.tensor_parallel_world = kWorld;
+    value.dspark_sampling = channel;
+    return value;
+  };
+  std::array<Nodes, kWorld> rank_nodes;
+  std::array<std::vector<const ResidentNodeDescriptorV1*>, kWorld> descriptors;
+  for (int rank = 0; rank < kWorld; ++rank) {
+    rank_nodes[rank] = plan_nodes(rank);
+    for (const auto& node : rank_nodes[rank]) descriptors[rank].push_back(&node->descriptor);
+  }
+  std::array<void*, kWorld> instances{};
+  setenv("MIRAGE_V41_DSPARK_COUPLED", "1", 1);
+  bool created = true;
+  for (int rank = 0; rank < kWorld; ++rank) {
+    const auto input = activation(rank);
+    const char* reason = nullptr;
+    instances[rank] = plugin.create(&input, descriptors[rank].data(), descriptors[rank].size(), &reason);
+    if (instances[rank] == nullptr) {
+      std::printf("  create rank %d: %s\n", rank, reason == nullptr ? "(null)" : reason);
+      created = false;
+    }
+  }
+  unsetenv("MIRAGE_V41_DSPARK_COUPLED");
+  void* plain = nullptr;  // created without the switch: no scratch
+  {
+    const auto input = activation(0);
+    plain = plugin.create(&input, descriptors[0].data(), descriptors[0].size(), nullptr);
+  }
+  expect(created && plain != nullptr, "create with and without MIRAGE_V41_DSPARK_COUPLED");
+  if (!created || plain == nullptr) return;
+  // Data (rank-specific Markov head quarters refilled per rank, as plugin_test).
+  Device<float> d_logits(static_cast<std::size_t>(kBlock) * kVocab);
+  {
+    // A flat floor plus ~130 spikes per row within ~3 logits of each other: the
+    // nucleus is a few dozen spikes (the resolved path) and draws differ from the argmax.
+    std::vector<float> logits(d_logits.count);
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      const std::uint64_t h = splitmix(1902 + i);
+      logits[i] = static_cast<float>(static_cast<double>(h % 6001) / 1000.0 - 3.0) +
+                  ((h >> 32) % 997U == 0U ? 14.0F + static_cast<float>((h >> 44) % 3001U) / 1000.0F : 0.0F);
+    }
+    d_logits.upload(logits);
+  }
+  Device<std::uint16_t> d_markov_embed(static_cast<std::size_t>(kVocab) * kRank), d_head(static_cast<std::size_t>(kPart) * kRank);
+  fill_bf16(d_markov_embed, 1906, 120, 7);
+  std::array<std::unique_ptr<Device<std::uint16_t>>, kWorld> heads;
+  for (int r = 0; r < kWorld; ++r) {
+    heads[r] = std::make_unique<Device<std::uint16_t>>(static_cast<std::size_t>(kPart) * kRank);
+    fill_bf16(*heads[r], 1940 + static_cast<std::uint64_t>(r), 120, 7);
+  }
+  const auto fill_rank = [&](int rank) {
+    check(cudaMemcpy(d_head.ptr, heads[rank]->ptr, d_head.count * 2, cudaMemcpyDeviceToDevice), "head copy");
+  };
+  std::array<std::unique_ptr<Device<long long>>, kBlock + 1> d_tokens;
+  std::array<std::unique_ptr<Device<std::uint16_t>>, kBlock> d_embeds;
+  for (int i = 0; i <= kBlock; ++i) d_tokens[i] = std::make_unique<Device<long long>>(1);
+  for (int i = 0; i < kBlock; ++i) d_embeds[i] = std::make_unique<Device<std::uint16_t>>(kRank);
+  Device<std::uint8_t> d_workspace(MIRAGE_V41_DSPARK_MARKOV_WORKSPACE_BYTES);
+  cudaStream_t stream{};
+  check(cudaStreamCreate(&stream), "stream");
+  constexpr unsigned long long anchor = 1000;
+  // Runs markov.0..4 on every rank; returns false on a launch failure.
+  const auto run_chain = [&](long long first, std::array<long long, kBlock>& tokens) {
+    d_tokens[0]->upload({first});
+    bool identical = true;
+    for (int step = 0; step < kBlock; ++step) {
+      world->base = world->stash.size();
+      std::vector<std::uint8_t> reference;
+      std::vector<std::uint8_t> previous;
+      constexpr int passes = 5;  // the node's 3-4 sequential gathers need as many replays
+      for (int pass = 0; pass < passes; ++pass) {
+        world->replay = pass > 0;
+        for (int rank = 0; rank < kWorld; ++rank) {
+          world->rank = rank;
+          world->calls[static_cast<std::size_t>(rank)] = world->base;
+          fill_rank(rank);
+          const auto& node = *rank_nodes[rank][3 + static_cast<std::size_t>(step)];
+          const std::array<const void*, 2> inputs{d_logits.ptr, d_tokens[step]->ptr};
+          const std::array<void*, 2> outputs{d_tokens[step + 1]->ptr, d_embeds[step]->ptr};
+          const std::array<const void*, 2> operands{d_markov_embed.ptr, d_head.ptr};
+          ResidentLaunchV1 launch{};
+          launch.descriptor = &node.descriptor;
+          launch.inputs = inputs.data();
+          launch.outputs = outputs.data();
+          launch.resident_operands = operands.data();
+          launch.workspace = d_workspace.ptr;
+          launch.tokens = 1;
+          launch.position = anchor;
+          launch.stream = stream;
+          if (plugin.launch(instances[rank], &launch) != 0) return false;
+          check(cudaStreamSynchronize(stream), "plugin stream");
+          if (pass >= passes - 2) {
+            auto bytes = dump(d_tokens[step + 1]->ptr, 8);
+            const auto embed = dump(d_embeds[step]->ptr, kRank * 2);
+            bytes.insert(bytes.end(), embed.begin(), embed.end());
+            if (pass == passes - 2) {
+              if (rank == 0) previous = bytes;
+              identical = identical && bytes == previous;
+            } else {
+              if (rank == 0) reference = bytes;
+              identical = identical && bytes == reference && bytes == previous;  // stable and rank-identical
+            }
+          }
+        }
+      }
+      std::memcpy(&tokens[step], reference.data(), 8);
+      check(cudaMemcpy(d_tokens[step + 1]->ptr, reference.data(), 8, cudaMemcpyHostToDevice), "token");
+    }
+    return identical;
+  };
+  CoupledRig rig;
+  const MirageV41DsparkSampling sampling{1U, 1.0F, 0.95F, 0U, 7ULL};
+  *channel = v41::DsparkSampling{1U, sampling.temperature, sampling.top_p, sampling.top_k, sampling.seed};
+  std::array<long long, kBlock> coupled{};
+  const long long first = 2LL * kPart + 77;
+  const bool coupled_ok = run_chain(first, coupled);
+  expect(coupled_ok, "plugin coupled markov.0..4: rank-identical and stable over the replays");
+  bool direct_ok = coupled_ok;
+  long long previous = first;
+  std::size_t resolved = 0, not_greedy = 0;
+  for (int step = 0; step < kBlock && coupled_ok; ++step) {
+    rig.prepare(d_logits.ptr + static_cast<std::size_t>(step) * kVocab, previous, d_markov_embed.ptr, heads);
+    const auto direct = rig.draw(sampling, anchor + 2 + static_cast<unsigned long long>(step));
+    std::printf("coupled step %d: token %lld (direct %lld, target sampler %lld, greedy %lld, path %u)\n", step,
+                coupled[step], direct.token, direct.reference, direct.greedy, direct.path);
+    direct_ok = direct_ok && coupled[step] == direct.token && (direct.path > 1U || direct.token == direct.reference);
+    resolved += direct.path == 0U;
+    not_greedy += direct.token != direct.greedy;
+    previous = coupled[step];
+  }
+  expect(direct_ok, "plugin coupled chain == direct sequence == the target sampler at anchor + 2 + i");
+  expect(resolved == kBlock && not_greedy > 0, "the plugin chain resolved every draw and drew other than the argmax",
+         static_cast<double>(not_greedy));
+  // Mode 0 on a coupled instance: the greedy chain, byte for byte.
+  *channel = v41::DsparkSampling{};
+  std::array<long long, kBlock> greedy{};
+  const bool greedy_ok = run_chain(first, greedy);
+  bool greedy_chain = greedy_ok;
+  previous = first;
+  for (int step = 0; step < kBlock && greedy_ok; ++step) {
+    rig.prepare(d_logits.ptr + static_cast<std::size_t>(step) * kVocab, previous, d_markov_embed.ptr, heads);
+    check(mirage_v41_dspark_markov_select(rig.pairs.ptr, kWorld, rig.out.ptr, nullptr), "select");
+    check(cudaDeviceSynchronize(), "select sync");
+    greedy_chain = greedy_chain && greedy[step] == rig.out.download()[0];
+    previous = greedy[step];
+  }
+  expect(greedy_chain, "mode 0 on a coupled instance == the greedy argmax chain");
+  // A sampled launch on an instance created without the switch fails closed.
+  {
+    *channel = v41::DsparkSampling{1U, 1.0F, 0.95F, 0U, 7ULL};
+    fill_rank(0);
+    d_tokens[0]->upload({first});
+    const std::array<const void*, 2> inputs{d_logits.ptr, d_tokens[0]->ptr};
+    const std::array<void*, 2> outputs{d_tokens[1]->ptr, d_embeds[0]->ptr};
+    const std::array<const void*, 2> operands{d_markov_embed.ptr, d_head.ptr};
+    ResidentLaunchV1 launch{};
+    launch.descriptor = &rank_nodes[0][3]->descriptor;
+    launch.inputs = inputs.data();
+    launch.outputs = outputs.data();
+    launch.resident_operands = operands.data();
+    launch.workspace = d_workspace.ptr;
+    launch.tokens = 1;
+    launch.position = anchor;
+    launch.stream = stream;
+    expect(plugin.launch(plain, &launch) != 0, "a sampled Markov launch without the coupled scratch fails closed");
+    *channel = v41::DsparkSampling{};
+  }
+  for (auto* instance : instances) plugin.destroy(instance);
+  plugin.destroy(plain);
+  check(cudaStreamDestroy(stream), "stream destroy");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1548,6 +1949,8 @@ int main(int argc, char** argv) {
   plugin_test();
   head_test();
   head_bf16_test();
+  coupled_markov_test();
+  coupled_plugin_test();
   if (failures != 0) {
     std::printf("V4.1 dspark glue gate FAILED (%d)\n", failures);
     return 1;

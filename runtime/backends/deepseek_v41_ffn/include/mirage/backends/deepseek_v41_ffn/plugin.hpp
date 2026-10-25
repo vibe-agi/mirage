@@ -56,6 +56,22 @@ struct EngramTableInput final {
 
 class EngramRowService;  // engram_rows.hpp (module V9)
 
+// V2 coupled drafts (MIRAGE_V41_DSPARK_COUPLED=1; docs/plans/deepseek-v41-dspark-
+// drafter.md §5.7): the sampling of the DSpark draft step being run. The serve's
+// drafter bridge writes it on the serve thread right before DsparkDrafter::
+// draft_step and resets it to greedy right after (draft steps are strictly
+// serialized with every other launch of the rank); the drafter's markov.i
+// launches read it on that thread. mode 0: the greedy argmax chain (unchanged);
+// 1: each Markov step draws with the target's sampler definition (temperature,
+// top-p, top-k, Philox keyed by `seed` at the draft's absolute position).
+struct DsparkSampling final {
+  std::uint32_t mode{0};
+  float temperature{0.0F};
+  float top_p{1.0F};
+  std::uint32_t top_k{0};
+  std::uint64_t seed{0};
+};
+
 struct ActivationInput final {
   void* expected_context{};
   std::shared_ptr<const void> context_owner;
@@ -141,6 +157,11 @@ struct ActivationInput final {
     return lookahead_enabled.value_or(legacy_environment);
   }
   V41AttentionProfile attention_profile{V41AttentionProfile::september_v1};
+  // V2 coupled drafts (DsparkSampling above): shared with the serve (null: every
+  // Markov step is greedy). The coupled exchange's scratch exists only in an
+  // instance created with MIRAGE_V41_DSPARK_COUPLED=1; a sampled draw without it
+  // fails the launch (fail closed).
+  std::shared_ptr<DsparkSampling> dspark_sampling;
 };
 
 // Official ParallelEmbedding / ParallelHead vocabulary part per TP rank

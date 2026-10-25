@@ -472,10 +472,74 @@ std::int32_t launch_dspark_router(const ResidentLaunchV1& request, CUstream stre
 // deepseek_v41.dspark_markov_step.tp4_local.v1 (markov.{i}): the embed row, this rank's
 // head quarter + local argmax of logits[i] + bias, the 8-byte pair all-gather, the
 // global argmax (ties: the lowest vocab id).
+// V2 coupled drafts (MIRAGE_V41_DSPARK_COUPLED=1, ActivationInput::dspark_sampling mode 1):
+// the same embed row, bias and greedy pair (+ this rank's biased quarter kept in the
+// instance scratch), the 8-byte pair gather, the greedy select (the fallback token), then
+// the target's sampler over the drafter's logits through the M7b candidate exchange:
+// header + SamplerParams (position = anchor P + 2 + i, the draft's absolute position, as
+// the target draws the token at P + 2 + i) -> tp_local -> block gather -> tp_merge
+// [-> owner scan + 8-byte slot gather when top_p >= 1, the only case with that path] ->
+// the decision's token. Rank-identical: every decision is a function of gathered bytes.
+std::int32_t launch_dspark_markov_coupled(ResidentInstance& instance, const ResidentLaunchV1& request, int step,
+                                          const DsparkSampling& sampling, CUstream stream) noexcept {
+  if (instance.dspark_coupled == 0 || sampling.mode != 1U || !(sampling.temperature > 0.0F)) return dspark_invalid;
+  const auto& layout = instance.dspark_coupled_layout;
+  const auto* logits_row = static_cast<const float*>(request.inputs[0]) +
+                           static_cast<std::size_t>(step) * static_cast<std::size_t>(dspark_vocab);
+  auto* workspace = static_cast<std::byte*>(request.workspace);
+  auto* pairs = workspace + dspark_markov_pairs_offset;
+  auto* pair_slot = pairs + static_cast<std::size_t>(instance.rank) * 8;
+  auto* scratch = reinterpret_cast<std::byte*>(instance.dspark_coupled);
+  auto* m7b_logits = reinterpret_cast<float*>(scratch);
+  auto* params = scratch + layout.params + static_cast<std::size_t>(step) * sizeof(mirage::backends::deepseek_v4_ffn::SamplerParams);
+  auto* decision = scratch + layout.decision;
+  auto* slots = scratch + layout.slots;
+  auto* blocks = scratch + layout.blocks;
+  auto* sampler_workspace = scratch + layout.workspace;
+  auto* token_out = static_cast<long long*>(request.outputs[0]);
+  const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  const auto& activation = instance.activation;
+  const int rank = static_cast<int>(instance.rank);
+  const int part = static_cast<int>(dspark_vocab_part);
+  const MirageV41DsparkSampling draw{sampling.mode, sampling.temperature, sampling.top_p, sampling.top_k, sampling.seed};
+  if (mirage_v41_dspark_markov_local_values(logits_row, static_cast<const long long*>(request.inputs[1]),
+                                            request.resident_operands[0], request.resident_operands[1],
+                                            static_cast<long long>(instance.rank) * dspark_vocab_part,
+                                            request.outputs[1], workspace, pair_slot,
+                                            m7b_logits + dspark_coupled_shard_offset, cuda_stream) != cudaSuccess ||
+      !activation.all_gather_fp32(activation.tensor_parallel_opaque, pair_slot, pairs, 2, stream) ||
+      mirage_v41_dspark_markov_select(pairs, 4, token_out, cuda_stream) != cudaSuccess ||
+      mirage_v41_dspark_markov_sample_prepare(pairs, 4, m7b_logits, &draw, request.position + 2U + static_cast<unsigned>(step),
+                                              params, cuda_stream) != cudaSuccess ||
+      mirage_deepseek_v4_sample_tp_local(m7b_logits, dspark_coupled_shard_offset, part, rank, 4, params,
+                                         sampler_workspace, blocks + static_cast<std::size_t>(rank) * layout.block_bytes,
+                                         stream) != 0 ||
+      !activation.all_gather_fp32(activation.tensor_parallel_opaque,
+                                  blocks + static_cast<std::size_t>(rank) * layout.block_bytes, blocks,
+                                  layout.block_bytes / 4, stream) ||
+      mirage_deepseek_v4_sample_tp_merge(blocks, 4, params, decision, stream) != 0)
+    return dspark_failure;
+  // The owner scan is reachable only when tau == the total mass: top-k off and top_p >= 1
+  // (sampler.hpp step 6; at top_p < 1, tau < the total, which is at least 2^40). The rule
+  // reads only the request's parameters, so every rank runs the same collectives.
+  if (!(sampling.top_p < 1.0F)) {
+    auto* own_slot = slots + static_cast<std::size_t>(instance.rank) * 8;
+    if (mirage_deepseek_v4_sample_tp_scan(decision, dspark_coupled_shard_offset, part, rank, sampler_workspace,
+                                          own_slot, stream) != 0 ||
+        !activation.all_gather_fp32(activation.tensor_parallel_opaque, own_slot, slots, 2, stream) ||
+        mirage_deepseek_v4_sample_tp_finish(slots, decision, stream) != 0)
+      return dspark_failure;
+  }
+  return mirage_v41_dspark_markov_sample_finish(decision, token_out, cuda_stream) == cudaSuccess ? dspark_success
+                                                                                                 : dspark_failure;
+}
+
 std::int32_t launch_dspark_markov(ResidentInstance& instance, const ResidentLaunchV1& request,
                                   CUstream stream) noexcept {
   const int step = dspark_markov_step(request.descriptor->operation_id);
   if (step < 0) return dspark_invalid;
+  if (const auto* sampling = instance.activation.dspark_sampling.get(); sampling != nullptr && sampling->mode != 0U)
+    return launch_dspark_markov_coupled(instance, request, step, *sampling, stream);
   const auto* logits_row = static_cast<const float*>(request.inputs[0]) +
                            static_cast<std::size_t>(step) * static_cast<std::size_t>(dspark_vocab);
   auto* workspace = static_cast<std::byte*>(request.workspace);
