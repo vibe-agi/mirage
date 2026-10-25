@@ -908,7 +908,8 @@ void test_topk() {
   // Queries 1 and 2 (multi-CTA passes per query, L1: up to 8 queries) and 9
   // (one CTA per query, the prefill tiles' schedule).
   constexpr int kQueries = 9;
-  Buffer<unsigned char> scratch(mirage_v41_index_topk_scratch_bytes(kQueries, max_rows));
+  Buffer<unsigned char> scratch(std::max(mirage_v41_index_topk_scratch_bytes(kQueries, max_rows),
+                                         mirage_v41_index_topk_scratch_bytes(2, max_rows)));
   Buffer<int> topk(kQueries * 512), counts(kQueries);
   Buffer<std::uint16_t> sd(static_cast<std::size_t>(kQueries) * (max_rows + 1));
   for (int c : counts_all) {
@@ -1005,7 +1006,8 @@ void test_blocks() {
                                                        1048000, 1048001};
   const int max_rows = 1048001;
   constexpr int kQueries = 9;  // as test_topk: 1, 2 (multi-CTA), 9 (one CTA per query)
-  Buffer<unsigned char> scratch(mirage_v41_candidate_scratch_bytes(kQueries, max_rows));
+  Buffer<unsigned char> scratch(std::max(mirage_v41_candidate_scratch_bytes(kQueries, max_rows),
+                                         mirage_v41_candidate_scratch_bytes(2, max_rows)));
   Buffer<int> blocks(kQueries * 2048), counts(kQueries);
   Buffer<std::uint16_t> sd(static_cast<std::size_t>(kQueries) * (max_rows + 1));
   for (int c : cs) {
