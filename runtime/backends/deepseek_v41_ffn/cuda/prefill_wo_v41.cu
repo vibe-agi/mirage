@@ -4,7 +4,10 @@
 //             BF16 the package stored before the S5 storage pair (the decode's
 //             mirage_v41_wo_a_fp8 widens every element the same way); the gemvx
 //             tile dequantizes the E4M3 blocks while staging (gemvx_fp8), so
-//             wo_a is read once as E4M3 and never widened in memory
+//             wo_a is read once as E4M3 and never widened in memory. P2: the
+//             tile stages its UE8M0 scales in shared memory once per CTA
+//             (4,096 rows: 7.29 -> 5.58 ms, same bits; opt-out
+//             MIRAGE_V41_PREFILL_WO_A_SMEM_SCALES=0)
 //   o_lora  = cublasGemmStridedBatchedEx(T, N, 1024, 1, 4096, wo_a[g], o[g]) per
 //             local group g (G = 4 at world 2, 2 at world 4; bf16 out,
 //             COMPUTE_32F): the decode's batch-G call

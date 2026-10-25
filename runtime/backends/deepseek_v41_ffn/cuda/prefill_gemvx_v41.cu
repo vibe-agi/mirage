@@ -389,7 +389,18 @@ __device__ __forceinline__ void tma_2d(unsigned dst, const CUtensorMap* map, uns
       : "memory");
 }
 
-template <class T, bool YBf16>
+// SS (P2, F8 only; the wo_a prefill tile): the tile's UE8M0 scales are
+// widened once into shared memory before the k loop. Without SS the W
+// conversion reads them from global memory per chunk: four dependent loads
+// per W lane on the critical path of every chunk's barrier. The same floats
+// reach the same decode, so the bits are the same.
+constexpr int kMaxScaleBlocks = 256;  // k <= 8192 for SS
+template <class T>
+constexpr int scale_bytes() {
+  return T::F8 ? T::OUT / 32 * kMaxScaleBlocks * 4 : 0;
+}
+
+template <class T, bool YBf16, bool SS = false>
 __global__ void __launch_bounds__(T::kThreads, 1)
     tile_kernel(int rows, int k, int outputs, void* __restrict__ y, int ldy, int token_tiles, int out_tiles,
                 Scales scales, const __grid_constant__ Maps maps) {
@@ -410,6 +421,19 @@ __global__ void __launch_bounds__(T::kThreads, 1)
   const int chunks = k / KC;
   const unsigned char* const ring = reinterpret_cast<const unsigned char*>(smem) + T::kRingOffset;
   const unsigned bars = smem_base + T::kBarOffset;
+  float* const sscale = smem + (T::kBarOffset + 16) / 4;  // SS: [OUT / 32][kMaxScaleBlocks]
+  if constexpr (T::F8 && SS) {
+    static_assert(T::OUT % 32 == 0, "SS: tiles cover whole 32-row scale blocks");
+    const int blocks = k / 32, scale_rows = T::OUT / 32;
+    for (int i = tid; i < scale_rows * blocks; i += T::kThreads) {
+      const int rb = i / blocks, b = i % blocks, row = out0 + 32 * rb;
+      sscale[rb * kMaxScaleBlocks + b] =
+          row < outputs ? mirage_v41_gemvx::e8m0_to_float(__ldg(
+                              scales.scale + static_cast<std::size_t>(row / 32) * scales.scale_ld + b))
+                        : 1.0F;  // blocks past `outputs`: zero-filled box, never stored
+    }
+    // Published by the __syncthreads after the barrier init below.
+  }
 
   // Conversion slot of this thread (warps >= SWX + SWW only wait).
   const bool converts = warp < T::SWX + T::SWW;
@@ -444,6 +468,15 @@ __global__ void __launch_bounds__(T::kThreads, 1)
     if constexpr (T::F8) {
       if (!is_x) {  // warp-uniform: 8 E4M3 of each of the quad's 4 rows, one scale block
         float w[4][8];
+        if constexpr (SS) {  // the quad's four rows share one 32-row scale block
+          const float s =
+              sscale[((4 * quad) / 32) * kMaxScaleBlocks + (chunk * KC + 8 * static_cast<int>(kv)) / 32];
+#pragma unroll
+          for (int r = 0; r < 4; ++r)
+            mirage_v41_gemvx::Fp8W<8>::decode(*reinterpret_cast<const uint2*>(box + r * 64 + 8 * kv), s, w[r]);
+          store_rows(w, smem + (chunk & 1) * T::kStage + dst, WP);
+          return;
+        }
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
           const int row = out0 + 4 * quad + r;
@@ -584,14 +617,17 @@ bool encode(CUtensorMap* map, const void* pointer, int k, int rows, int ld, int 
                                 CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-template <class T, bool YBf16>
+template <class T, bool YBf16, bool SS = false>
 cudaError_t launch(const void* x, int ldx, const void* w, void* y, int ldy, int rows, int outputs, int k,
                    cudaStream_t stream, Scales scales = {}) {
+  constexpr int smem_bytes = T::kSmemBytes + (SS ? scale_bytes<T>() : 0);
+  static_assert(smem_bytes <= 101376, "shared memory");
+  if (SS && k / 32 > kMaxScaleBlocks) return cudaErrorInvalidValue;
   static std::once_flag once;
   static cudaError_t configured = cudaSuccess;
   std::call_once(once, [] {
-    configured = cudaFuncSetAttribute(tile_kernel<T, YBf16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      T::kSmemBytes);
+    configured = cudaFuncSetAttribute(tile_kernel<T, YBf16, SS>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      smem_bytes);
   });
   if (configured != cudaSuccess) return configured;
   const int token_tiles = (rows + T::TOK - 1) / T::TOK, out_tiles = (outputs + T::OUT - 1) / T::OUT;
@@ -600,7 +636,7 @@ cudaError_t launch(const void* x, int ldx, const void* w, void* y, int ldy, int 
   Maps maps{};
   if (!encode(&maps.x, x, k, rows, ldx, T::TOK) || !encode(&maps.w, w, k, outputs, k, T::OUT, T::F8))
     return cudaErrorInvalidValue;
-  tile_kernel<T, YBf16><<<static_cast<unsigned>(blocks), T::kThreads, T::kSmemBytes, stream>>>(
+  tile_kernel<T, YBf16, SS><<<static_cast<unsigned>(blocks), T::kThreads, smem_bytes, stream>>>(
       rows, k, outputs, y, ldy, token_tiles, out_tiles, scales, maps);
   return cudaGetLastError();
 }
@@ -668,8 +704,13 @@ cudaError_t gemvx_fp8(const void* x, int ldx, const void* w, const void* scale, 
   if (outputs <= 0 || k <= 0 || k % 64 != 0 || ldx % 8 != 0 || scale_ld < k / 32 || scale == nullptr ||
       reinterpret_cast<std::uintptr_t>(x) % 16 != 0 || reinterpret_cast<std::uintptr_t>(w) % 16 != 0)
     return cudaErrorInvalidValue;
-  return tma::launch<tma::Tile32F8, true>(x, ldx, w, y, ldy, rows, outputs, k, stream,
-                                         tma::Scales{static_cast<const std::uint8_t*>(scale), scale_ld});
+  const tma::Scales scales{static_cast<const std::uint8_t*>(scale), scale_ld};
+  // P2: MIRAGE_V41_PREFILL_WO_A_SMEM_SCALES unset or 1 = staged scales (SS), 0 = the
+  // P1 tile (read per call so a gate can compare both; the same bits).
+  const char* tile2 = std::getenv("MIRAGE_V41_PREFILL_WO_A_SMEM_SCALES");
+  if ((tile2 == nullptr || tile2[0] != '0') && k / 32 <= tma::kMaxScaleBlocks)
+    return tma::launch<tma::Tile32F8, true, true>(x, ldx, w, y, ldy, rows, outputs, k, stream, scales);
+  return tma::launch<tma::Tile32F8, true>(x, ldx, w, y, ldy, rows, outputs, k, stream, scales);
 }
 
 cudaError_t gemvx_v16(const void* x, int ldx, const void* w, void* y, int ldy, int rows, int outputs, int k,
