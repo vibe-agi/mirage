@@ -8,6 +8,7 @@
 #include "mirage/backends/deepseek_v41_ffn/dspark_glue_v41.h"
 #include "pdl_launch_v41.hpp"
 #include "pdl_v41.cuh"
+#include "mirage/backends/deepseek_v4_ffn/sampler.hpp"  // SamplerParams / SamplerDecision (V2 coupled drafts)
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -21,6 +22,8 @@
 
 namespace {
 
+using mirage::backends::deepseek_v4_ffn::SamplerDecision;
+using mirage::backends::deepseek_v4_ffn::SamplerParams;
 constexpr int kHidden = MIRAGE_V41_DSPARK_HIDDEN;
 constexpr int kHc = MIRAGE_V41_DSPARK_HC;
 constexpr int kBlock = MIRAGE_V41_DSPARK_BLOCK;
@@ -275,13 +278,17 @@ __global__ void __launch_bounds__(Threads) router_kernel(const unsigned short* _
 __device__ __forceinline__ bool better(float v, int i, float best, int best_i) {
   return v > best || (v == best && i < best_i);
 }
+// kStoreValues (V2 coupled drafts): also writes every candidate to values_out[v]; the
+// greedy instantiation (false) is the M3b-glue kernel unchanged.
+template <bool kStoreValues>
 __global__ void __launch_bounds__(256) markov_local_kernel(const float* __restrict__ logits_row,
                                                            const long long* token,
                                                            const unsigned short* __restrict__ embed,
                                                            const unsigned short* __restrict__ head,
                                                            long long begin,
                                                            unsigned short* __restrict__ embed_out,
-                                                           int2* __restrict__ partials) {
+                                                           int2* __restrict__ partials,
+                                                           float* __restrict__ values_out) {
   MIRAGE_V41_PDL_ENTRY();
   __shared__ float emb[kRank];
   __shared__ int2 warp_best[8];
@@ -315,6 +322,9 @@ __global__ void __launch_bounds__(256) markov_local_kernel(const float* __restri
       const int v = v0 + j;
       const int gid = static_cast<int>(begin) + v;
       const float candidate = logits_row[gid] + bias;
+      if constexpr (kStoreValues) {
+        if (lane == 0) values_out[v] = candidate;
+      }
       if (better(candidate, gid, best, best_i)) {
         best = candidate;
         best_i = gid;
@@ -365,6 +375,25 @@ __global__ void markov_select_kernel(const int2* __restrict__ pairs, int world,
     if (better(__int_as_float(candidate.x), candidate.y, __int_as_float(best.x), best.y)) best = candidate;
   }
   token_out[0] = best.y >= 0 && best.y < kVocab ? static_cast<long long>(best.y) : -1LL;
+}
+// V2 coupled drafts: the M7b header and the draw's device SamplerParams (sampler.hpp).
+__global__ void markov_sample_prepare_kernel(const int2* __restrict__ pairs, int world,
+                                             float* __restrict__ header, SamplerParams params,
+                                             SamplerParams* __restrict__ params_out) {
+  MIRAGE_V41_PDL_ENTRY();
+  const int r = static_cast<int>(threadIdx.x);
+  if (r < world) {
+    const int2 pair = pairs[r];
+    header[2 * r] = __int_as_float(pair.x);
+    header[2 * r + 1] = pair.y >= 0 && pair.y < kVocab ? static_cast<float>(pair.y) : -1.0F;
+  }
+  if (r == 0) *params_out = params;
+}
+__global__ void markov_sample_finish_kernel(const SamplerDecision* __restrict__ decision,
+                                            long long* __restrict__ token_out) {
+  MIRAGE_V41_PDL_ENTRY();
+  const SamplerDecision d = *decision;
+  if ((d.path == 0U || d.path == 1U) && d.token >= 0 && d.token < kVocab) token_out[0] = d.token;
 }
 
 // ---- confidence head + draft pack -------------------------------------------
@@ -479,13 +508,59 @@ extern "C" cudaError_t mirage_v41_dspark_markov_local(const float* logits_row, c
       misaligned(pair_out, 8) || begin < 0 || begin + kPart > kVocab || begin % kPart != 0)
     return cudaErrorInvalidValue;
   const cudaError_t status = mirage_v41_pdl_launch(
-      markov_local_kernel, dim3(MIRAGE_V41_DSPARK_MARKOV_BLOCKS), dim3(256), 0, stream, logits_row, token,
+      markov_local_kernel<false>, dim3(MIRAGE_V41_DSPARK_MARKOV_BLOCKS), dim3(256), 0, stream, logits_row, token,
       static_cast<const unsigned short*>(embed_bf16), static_cast<const unsigned short*>(head_bf16), begin,
-      static_cast<unsigned short*>(embed_out_bf16), static_cast<int2*>(partials));
+      static_cast<unsigned short*>(embed_out_bf16), static_cast<int2*>(partials), static_cast<float*>(nullptr));
   if (status != cudaSuccess) return status;
   return mirage_v41_pdl_launch(markov_reduce_kernel, dim3(1), dim3(512), 0, stream,
                                static_cast<const int2*>(partials), MIRAGE_V41_DSPARK_MARKOV_BLOCKS,
                                static_cast<int2*>(pair_out));
+}
+
+extern "C" cudaError_t mirage_v41_dspark_markov_local_values(const float* logits_row, const long long* token,
+                                                             const void* embed_bf16, const void* head_bf16,
+                                                             long long begin, void* embed_out_bf16,
+                                                             void* partials, void* pair_out, float* values_out,
+                                                             cudaStream_t stream) {
+  if (misaligned(logits_row, 4) || misaligned(token, 8) || misaligned(embed_bf16, 2) ||
+      misaligned(head_bf16, 16) || misaligned(embed_out_bf16, 2) || misaligned(partials, 8) ||
+      misaligned(pair_out, 8) || misaligned(values_out, 16) || begin < 0 || begin + kPart > kVocab ||
+      begin % kPart != 0)
+    return cudaErrorInvalidValue;
+  const cudaError_t status = mirage_v41_pdl_launch(
+      markov_local_kernel<true>, dim3(MIRAGE_V41_DSPARK_MARKOV_BLOCKS), dim3(256), 0, stream, logits_row, token,
+      static_cast<const unsigned short*>(embed_bf16), static_cast<const unsigned short*>(head_bf16), begin,
+      static_cast<unsigned short*>(embed_out_bf16), static_cast<int2*>(partials), values_out);
+  if (status != cudaSuccess) return status;
+  return mirage_v41_pdl_launch(markov_reduce_kernel, dim3(1), dim3(512), 0, stream,
+                               static_cast<const int2*>(partials), MIRAGE_V41_DSPARK_MARKOV_BLOCKS,
+                               static_cast<int2*>(pair_out));
+}
+
+extern "C" cudaError_t mirage_v41_dspark_markov_sample_prepare(const void* pairs, int world, float* header,
+                                                               const MirageV41DsparkSampling* sampling,
+                                                               unsigned long long position, void* params_out,
+                                                               cudaStream_t stream) {
+  if (misaligned(pairs, 8) || misaligned(header, 4) || misaligned(params_out, 8) || sampling == nullptr ||
+      sampling->mode != 1U || !(sampling->temperature > 0.0F) || world < 2 || world > 32)
+    return cudaErrorInvalidValue;
+  SamplerParams params{};
+  params.mode = 1U;
+  params.temperature = sampling->temperature;
+  params.top_p = sampling->top_p;
+  params.top_k = sampling->top_k;
+  params.seed = sampling->seed;
+  params.position = position;
+  return mirage_v41_pdl_launch(markov_sample_prepare_kernel, dim3(1), dim3(32), 0, stream,
+                               static_cast<const int2*>(pairs), world, header, params,
+                               static_cast<SamplerParams*>(params_out));
+}
+
+extern "C" cudaError_t mirage_v41_dspark_markov_sample_finish(const void* decision, long long* token_out,
+                                                              cudaStream_t stream) {
+  if (misaligned(decision, 8) || misaligned(token_out, 8)) return cudaErrorInvalidValue;
+  return mirage_v41_pdl_launch(markov_sample_finish_kernel, dim3(1), dim3(1), 0, stream,
+                               static_cast<const SamplerDecision*>(decision), token_out);
 }
 
 extern "C" cudaError_t mirage_v41_dspark_markov_select(const void* pairs, int world, long long* token_out,

@@ -8,7 +8,17 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <new>
+
+// The few-row twin of the admitted fp8_gemm cubins (cuda/prefill_gemv_rows_v41.cu,
+// compiled into mirage_deepseek_v41_ffn_plugin; prefill_internal_v41.hpp):
+// cudaErrorInvalidValue = not launched (shape, alignment or its switch).
+namespace mirage_v41_prefill {
+cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, const void* b_scale, void* c,
+                          long long ldc, int split, long long split_stride, int rows, int n, int k,
+                          cudaStream_t stream);
+}  // namespace mirage_v41_prefill
 
 namespace {
 namespace e = mirage::backends::deepseek_v41_ffn::embedded;
@@ -18,6 +28,20 @@ constexpr int kScaleBlocks = kColumns / 32;
 constexpr int kKv = 5 * 5120;           // 4 keys + value
 constexpr unsigned kWkvTiles = kKv / 128;
 constexpr int kMaxRows = 65'535;        // gridDim.y of the dequant launch
+
+// V1: up to 8 rows (verify spans) the wkv GEMM runs as the few-row twin of the
+// admitted cubin (fp8_gemv_m1's schedule with the rows in the MMA row slots:
+// per element the cubin's chain, bit for bit; the 157 MB weight is read once at
+// ~230 GB/s instead of the cubin's 200 CTAs at ~114 GB/s, 1.38 -> ~0.7 ms).
+// MIRAGE_V41_SPAN_ENGRAM_GEMV=0 keeps the cubin.
+constexpr int kGemvMaxRows = 8;
+bool gemv_rows_enabled() noexcept {
+  static const bool on = [] {
+    const char* value = std::getenv("MIRAGE_V41_SPAN_ENGRAM_GEMV");
+    return value == nullptr || !(value[0] == '0' && value[1] == '\0');
+  }();
+  return on;
+}
 
 constexpr unsigned long long align256(unsigned long long value) { return (value + 255) & ~255ULL; }
 
@@ -141,12 +165,22 @@ extern "C" cudaError_t mirage_v41_prefill_engram_gate(const MirageV41PrefillEngr
   std::array<void*, 6> wkv_arguments{&quantized, &wkv, &kv, &scales, &wkv_scale, &m};
   // gate: one (row, copy) per block at the C1 geometry; x and output alias.
   std::array<void*, 6> gate_arguments{&hc, &kv, &q, &k, &gates, &hc};
-  const bool ok =
-      cuLaunchKernel(engram->quant, (rows + 31) / 32, kScaleBlocks, 1, 128, 1, 1, 2048,
-                     launch_stream, quant_arguments.data(), nullptr) == CUDA_SUCCESS &&
-      cuLaunchKernel(engram->wkv, kWkvTiles, (rows + 31) / 32, 1, 128, 1, 1, 10240,
-                     launch_stream, wkv_arguments.data(), nullptr) == CUDA_SUCCESS &&
-      cuLaunchKernel(engram->gate, 4 * rows, 1, 1, 128, 1, 1, 0, launch_stream,
-                     gate_arguments.data(), nullptr) == CUDA_SUCCESS;
-  return ok ? cudaSuccess : cudaErrorLaunchFailure;
+  if (cuLaunchKernel(engram->quant, (rows + 31) / 32, kScaleBlocks, 1, 128, 1, 1, 2048, launch_stream,
+                     quant_arguments.data(), nullptr) != CUDA_SUCCESS)
+    return cudaErrorLaunchFailure;
+  // kv [rows][25600] = quantized [rows][6144] x wkv^T (row-major scales [rows][192]).
+  cudaError_t twin = cudaErrorInvalidValue;
+  if (args->rows <= kGemvMaxRows && gemv_rows_enabled())
+    twin = mirage_v41_prefill::fp8_gemv_rows(
+        reinterpret_cast<const void*>(quantized), reinterpret_cast<const void*>(scales), args->wkv,
+        args->wkv_scale, reinterpret_cast<void*>(kv), kKv, kKv, 0, args->rows, kKv, kColumns, stream);
+  if (twin != cudaSuccess && twin != cudaErrorInvalidValue) return twin;
+  if (twin == cudaErrorInvalidValue &&
+      cuLaunchKernel(engram->wkv, kWkvTiles, (rows + 31) / 32, 1, 128, 1, 1, 10240, launch_stream,
+                     wkv_arguments.data(), nullptr) != CUDA_SUCCESS)
+    return cudaErrorLaunchFailure;
+  return cuLaunchKernel(engram->gate, 4 * rows, 1, 1, 128, 1, 1, 0, launch_stream, gate_arguments.data(),
+                        nullptr) == CUDA_SUCCESS
+             ? cudaSuccess
+             : cudaErrorLaunchFailure;
 }

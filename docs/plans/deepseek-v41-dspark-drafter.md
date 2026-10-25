@@ -156,8 +156,9 @@ At the measured 230–250 GB/s: ≈ 3.0–3.6 ms of reads. Ranks 2/3 read 787 MB
 | **Total** | | **16** | **≈ 500** |
 
 The five Markov steps are a serial chain: each is a 16.5 MB GEMV over the rank's vocab quarter, a local
-argmax and an 8-byte all-gather (≈ 70 + 22 µs), ≈ 0.45 ms in all. Coupled sampling (§5.4) replaces the
-8-byte gathers by FP32 logits gathers of 129,280 B per rank (≈ 60 µs each).
+argmax and an 8-byte all-gather (≈ 70 + 22 µs), ≈ 0.45 ms in all. Coupled sampling (§5.7) adds M7b's
+candidate exchange to each sampled step (one 8,256-byte block gather, + one 8-byte slot gather at
+top_p = 1) instead of a full FP32 logits gather.
 
 **Estimate:** ≈ 4–5 ms per draft step including ~0.5 ms collectives and launch overhead (CUDA graph per
 (e, k) shape), against T-A's ≤ 34 ms one-row target step. Levers, in order: a drafter-only FP8 twin of the
@@ -224,9 +225,10 @@ free; **verify rows must stay row-identical to one-row decode** (spec doc §1).
 - k = 0 → the normal one-row decode (no verify), which still appends its row to the drafter.
 - The C′ controller (`adaptive_spec.hpp`) keeps its fault-gate role; its EMA k is replaced by the
   confidence cap (its `observe(accepted, drafted, draft_hit)` stays for reporting).
-- Sampled requests: start with greedy drafts (correct, lower acceptance). Optional later: **coupled
-  drafts**, i.e. the M7 sampler applied to the drafter's logits with the request's sampling words at the
-  draft's own position, so the drafter's and target's draws share the same Philox uniform.
+- Sampled requests: greedy drafts by default (correct, lower acceptance); **coupled drafts** (V2, §5.7,
+  `MIRAGE_V41_DSPARK_COUPLED=1`): the M7 sampler applied to the drafter's logits with the request's
+  sampling words at the draft's own position, so the drafter's and target's draws share the same Philox
+  uniform.
 
 ### 5.5 Feature bits and frames
 
@@ -261,6 +263,50 @@ the collectives pair on every rank.
 - Nothing protocol-visible changes: positions, steps (close proof), digests, emitted tokens; T(k)
   keeps its parts (verify + commit; the draft step is timed on its own). Counters: `early_drafts`,
   `redrafts` in the `[v41-speculation]` line.
+
+### 5.7 Coupled drafts for sampled requests (V2, `MIRAGE_V41_DSPARK_COUPLED=1`, default 0)
+
+A sampled request's draft d_{i+1} (position P + 2 + i) is drawn with the request's sampling rule over the
+drafter's biased logits of row i, with the Philox uniform of that absolute position: the **target's own
+sampler definition** (`backends/deepseek_v4_ffn/.../sampler.hpp`), so when the drafter's distribution
+equals the target's at that position the two draws coincide. The drafted token feeds the next step's
+Markov bias (the chain is the coupled one). Output invariance is unchanged: acceptance is still equality
+with the target's draw (§5.2). Greedy requests keep the argmax chain byte for byte.
+
+- **Exchange (cheapest exact one):** M7b's TP candidate exchange, reused unchanged
+  (`mirage_deepseek_v4_sample_tp_local/merge/scan/finish`, `mirage_token_sampler`). Per sampled Markov
+  step on every rank: the local kernel also stores this rank's biased quarter (`markov_local_values`,
+  same pair/embed bits) → the 8-byte pair gather (it IS M7b's all-reduced local-argmax header) → the
+  greedy select (fallback token) → header + device SamplerParams (`markov_sample_prepare`, position
+  P + 2 + i) → `tp_local` (keys, ≤ 1,024 listed candidates + exact rest mass) → one block gather
+  (8,256 B per rank) → `tp_merge` → [`tp_scan` + 8-byte slot gather + `tp_finish`, only when top_p ≥ 1,
+  the only case with an owner-scan decision; host rule on the request's words, so every rank runs the
+  same collectives] → `markov_sample_finish`. Resolved and owner-scan draws are **exactly** the
+  target sampler's full-vocab draw from the same logits (glue test); the full-exchange fallback (a
+  nucleus reaching below the listed prefix: flat distributions with top_p < 1) keeps the greedy token
+  instead of the 517 KB per-step gather M11 removed (drafts are not bit-gated). +2 collectives per
+  sampled step (+3 at top_p = 1), ≈ +0.2–0.3 ms per draft step; greedy steps unchanged.
+- **Scratch:** the Plan's Markov workspace (4,352 B) is pinned, so the exchange uses an instance-owned
+  ≈ 0.55 MB device scratch allocated by the plugin's `create` when the env is set (no Plan / package
+  change, no re-bind). One per instance: draft steps are serialized on the serve thread.
+- **Sampling channel:** `ActivationInput::dspark_sampling` (shared with the serve). The drafter bridge
+  writes the request's words (v4_sampler's decoding) right before `draft_step` and resets to greedy
+  right after (RAII); `markov.i` reads it at launch (the draft step is not graph-captured). A sampled
+  launch on an instance without the scratch fails closed.
+- **Words on every rank (wire unchanged):** `ReplicaDraftRequest::sampling` carries the words of the
+  frame that drew the anchor token: rank 0's `step()` argument / the follower's RUN words; a VERIFY's
+  words are kept in the pending verify for the COMMIT's draft step, M14's early step and its redraft.
+  `want == false` (prefill pieces) never carries words. Bank feature **`dspark_coupled` (128)**
+  (requires dspark + sampling), set from `ReplicaHooks::draft_coupled`: a mixed configuration fails the
+  hello (a coupled Markov step runs other collectives). Followers still check rank 0's VERIFY drafts.
+  Counter: `coupled_drafts=` in the `[v41-speculation]` line; ready line `V4.1 DSpark: ... coupled=1`.
+- **Measurement:** `MIRAGE_V41_DSPARK_REPLAY_SAMPLING=<T>,<top_p>,<top_k>,<seed>` replays a trace with
+  coupled drafts (outputs `<stem>.coupled.native-rank<r>.*`); on an M1 trace recorded from a request
+  sampled with the same parameters and seed, its `accepted_k5` is that request's coupled acceptance
+  exactly (without the variable: greedy drafts against the same sampled stream). The offline model
+  `tp4/dspark_coupled_estimate.py` (the M1 traces are greedy and carry no target logits: the target is
+  modelled) predicts on code (T = 1, top_p = 0.95) accepted drafts at k = 5 2.27 → 2.46 (greedy request
+  2.51), prose 1.19 → 1.24 (1.35); T = 0.6: code 2.45 → 2.53, prose 1.31 → 1.34.
 
 ## 6. Gates
 
@@ -564,7 +610,7 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
     on the token it feeds next, budget left). Per bank k by the throughput rule capped at 8 / banks - 1 rows
     (k ≤ 3 for 2 banks, ≤ 1 for 3). Every bank keeps the accepted rows its request consumes (reach) and the
     rows are carried (M9c `take_pending`), so the engine and frontend are unchanged (cursor_v3, run-ahead).
-    Wire: bank frames JOINT_VERIFY / JOINT_COMMIT (feature bit `joint_verify` = 128, needs dspark; the hello
+    Wire: bank frames JOINT_VERIFY / JOINT_COMMIT (feature bit `joint_verify` = 256, needs dspark; the hello
     must agree), followers check every bank's drafts and acceptance bound; the draft steps of every bank run
     at the JOINT_COMMIT (M14's early step stays for single verifies). Model: `JointVerifyDriver` (embed, per
     layer the Engram rows, the main_hidden export, each bank's V5 attention on its own state with its own

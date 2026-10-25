@@ -117,6 +117,47 @@ cudaError_t mirage_v41_dspark_markov_local(const float* logits_row, const long l
 cudaError_t mirage_v41_dspark_markov_select(const void* pairs, int world, long long* token_out,
                                             cudaStream_t stream);
 
+/* ---- V2 coupled drafts (MIRAGE_V41_DSPARK_COUPLED=1; docs/plans/deepseek-v41-dspark-
+ * drafter.md §5.7). A sampled request's Markov step i draws its token with the TARGET's
+ * sampler definition (backends/deepseek_v4_ffn/.../sampler.hpp: temperature, top-k,
+ * top-p, Philox4x32-10 keyed by the request's seed at the draft's absolute position
+ * P + 2 + i) over the drafter's biased logits, through the M7b TP candidate exchange
+ * (mirage_deepseek_v4_sample_tp_*), so a draft equals the target's draw whenever the two
+ * distributions agree. The greedy chain above is unchanged. */
+struct MirageV41DsparkSampling {
+  unsigned mode;        /* 1: sample (temperature > 0); anything else is refused here */
+  float temperature;
+  float top_p;
+  unsigned top_k;
+  unsigned long long seed;
+};
+
+/* mirage_v41_dspark_markov_local plus values_out[v] = the biased candidate of this rank's
+ * vocab row v (logits_row[begin + v] + bias[v], v < 32,320; the values the pair is the
+ * maximum of), fp32, 16-byte aligned. Same pair, embed row and partials bits as
+ * mirage_v41_dspark_markov_local. values_out is not written for an invalid token. */
+cudaError_t mirage_v41_dspark_markov_local_values(const float* logits_row, const long long* token,
+                                                  const void* embed_bf16, const void* head_bf16,
+                                                  long long begin, void* embed_out_bf16, void* partials,
+                                                  void* pair_out, float* values_out, cudaStream_t stream);
+
+/* After the pair gather: header[2r] = rank r's value, header[2r + 1] = (float) its id
+ * (the M7b all-reduced local-argmax header, 2 * world floats; a sentinel id outside the
+ * vocab becomes -1) and the device SamplerParams (32 bytes, 8-byte aligned) of the draw
+ * {mode 1, temperature, top_p, top_k, seed, position}. `sampling` is read on the host. */
+cudaError_t mirage_v41_dspark_markov_sample_prepare(const void* pairs, int world, float* header,
+                                                    const struct MirageV41DsparkSampling* sampling,
+                                                    unsigned long long position, void* params_out,
+                                                    cudaStream_t stream);
+
+/* After mirage_deepseek_v4_sample_tp_merge (and the owner scan when it ran): token_out[0]
+ * = the decision's token when its path is resolved (0) or owner-scan (1) with a vocab id;
+ * otherwise (the full-exchange fallback, degenerate logits) token_out keeps the greedy
+ * token mirage_v41_dspark_markov_select wrote (drafts are not bit-gated; every rank takes
+ * the same branch from the same gathered bytes). */
+cudaError_t mirage_v41_dspark_markov_sample_finish(const void* decision, long long* token_out,
+                                                   cudaStream_t stream);
+
 /* Confidence head + draft pack. hidden BF16 [5][4][5120] and pre_mix FP32
  * [5][4] (the last block's output and ffn_pre): x_i = BF16(sum_c pre[i][c] *
  * hidden[i][c]) (hc_pre, the glue's sequential FP32 fold); confidence[i] =

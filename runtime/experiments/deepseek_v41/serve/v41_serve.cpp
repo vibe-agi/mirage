@@ -195,6 +195,15 @@ bool span_windows_enabled() {
   require(value.empty() || value == "0" || value == "1", "MIRAGE_V41_SPAN_WINDOWS must be 0 or 1");
   return value != "0";
 }
+// MIRAGE_V41_SPAN_HEAD_BF16 (V1; unset or 1: with the DSpark drafter active,
+// the verify span's head reads the drafter's BF16 head quarter; 0: the FP32
+// quarter as before). Anything else fails closed.
+bool span_head_bf16_from_environment() {
+  const char* text = std::getenv("MIRAGE_V41_SPAN_HEAD_BF16");
+  const std::string_view value = text ? text : "";
+  require(value.empty() || value == "0" || value == "1", "MIRAGE_V41_SPAN_HEAD_BF16 must be 0 or 1");
+  return value != "0";
+}
 
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t vocab = 129280;
@@ -1642,6 +1651,10 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   activation.side_gather_fp32 = collectives.side_gather_fp32;
   activation.tensor_parallel_rank = rank;
   activation.tensor_parallel_world = collectives.world;
+  // V2 coupled drafts (MIRAGE_V41_DSPARK_COUPLED=1): the sampling channel the
+  // drafter bridge writes around each draft step (the plugin's markov.i read it).
+  if (prefill::dspark_coupled_from_environment())
+    activation.dspark_sampling = std::make_shared<native::DsparkSampling>();
   if (!pipeline && rank == 0) result->route_log = RouteLog::from_env();
   const auto facts = package_facts(manifest);
   if (target_manifest) {
@@ -2882,9 +2895,26 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     require(joint_limit == 0, "MIRAGE_V41_DSPARK=1 does not cover joint decode (set MIRAGE_V41_JOINT_ROWS=0)");
     require(rank.drafter->state_count() == session.conversation_state_count(),
             "V4.1 DSpark drafter states differ from the resident banks");
+    // V2 coupled drafts: the request's words -> the plugin's sampling channel
+    // (v4_sampler's decoding, so the drafter draws with the target's parameters).
+    dspark::DrafterBridge::SetSampling set_sampling;
+    if (auto channel = rank.activation->dspark_sampling)
+      set_sampling = [channel](const std::optional<tp2::SamplingWords>& words) {
+        if (!words) {
+          *channel = native::DsparkSampling{};
+          return;
+        }
+        const auto settings = v4s::decode_sampling(words->data());
+        *channel = native::DsparkSampling{settings.greedy() ? 0U : 1U, settings.temperature, settings.top_p,
+                                          settings.top_k, settings.seed};
+      };
     bridge = std::make_unique<dspark::DrafterBridge>(
-        *rank.drafter, [] { cuda(cuCtxSynchronize(), "DSpark draft fence failed"); }, fail);
+        *rank.drafter, [] { cuda(cuCtxSynchronize(), "DSpark draft fence failed"); }, fail, std::move(set_sampling));
+    std::cerr << "V4.1 rank " << rank.rank << " DSpark coupled drafts: " << (bridge->can_couple() ? 1 : 0)
+              << std::endl;
   }
+  require(!(speculation.enabled && speculation.dspark_coupled) || (bridge != nullptr && bridge->can_couple()),
+          "MIRAGE_V41_DSPARK_COUPLED=1 needs the DSpark drafter's coupled sampling channel on this rank");
   require(!(speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark) || bridge != nullptr,
           "MIRAGE_V41_DRAFTER=dspark needs the DSpark drafter (MIRAGE_V41_DSPARK=1) on this rank");
   // J1 (MIRAGE_V41_JOINT_VERIFY=2|3, default 0): joint verifies of the
@@ -3012,7 +3042,8 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     if (speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark) {
       replica.enable_dspark(speculation.dspark);
       // M14: the negotiated bank (every rank agreed in the hello).
-      std::cerr << "V4.1 DSpark: follower_ahead=" << (replica.draft_ahead() ? 1 : 0) << std::endl;
+      std::cerr << "V4.1 DSpark: follower_ahead=" << (replica.draft_ahead() ? 1 : 0)
+                << " coupled=" << (replica.draft_coupled() ? 1 : 0) << std::endl;
       // J1: fails closed unless every rank advertised the joint verify hooks.
       if (joint_verify_banks != 0) replica.enable_joint_verify(joint_verify_banks);
       std::cerr << "V4.1 J1 joint verify: banks=" << replica.joint_verify_banks() << std::endl;
@@ -3151,6 +3182,22 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
   // the store admitted span nodes (MIRAGE_V41_SPAN_WINDOWS).
   inputs.span_windows =
       rank.store && rank.store->window_count() != 0 && rank.store->span_node_count() != 0 ? rank.store.get() : nullptr;
+  // V1: with the DSpark drafter active, the verify span's head reads the
+  // drafter's own BF16 head quarter (M12: the checkpoint's bytes; the target's
+  // FP32 quarter is their widening, checked on the device by SpanHeadStage):
+  // a shared operand from the drafter runtime, no new memory.
+  // MIRAGE_V41_SPAN_HEAD_BF16=0 keeps the FP32 quarter.
+  if (rank.drafter && span_head_bf16_from_environment()) {
+    const auto view = "resident.head.weight.rank" + std::to_string(rank.rank);
+    auto binding = rank.drafter->runtime().export_operand(view);
+    require(binding.view_id == view && binding.dtype == mirage::ScalarType::bf16 && binding.rank == 2 &&
+                binding.shape[0] == 129280 / 4 && binding.shape[1] == 5120 && binding.element_strides[1] == 1 &&
+                binding.element_strides[0] == 5120 && binding.bytes >= std::size_t{129280 / 4} * 5120 * 2 &&
+                binding.device != nullptr && binding.owner != nullptr,
+            "the DSpark drafter's head view is not this rank's BF16 quarter: " + binding.view_id);
+    inputs.span_head_bf16 = binding.device;
+    inputs.span_head_bf16_owner = std::move(binding.owner);
+  }
   return inputs;
 }
 
@@ -3479,7 +3526,15 @@ int run_cluster(const Arguments& args) {
     if (const auto replay = dspark::replay_switch_from_environment(rank); replay.on) {
       require(runtime->drafter != nullptr, "MIRAGE_V41_DSPARK_REPLAY needs MIRAGE_V41_DSPARK=1");
       runtime->context->bind();
-      dspark::run_drafter_replay(*runtime->drafter, replay, rank, std::cerr, tp2::mem_available_bytes);
+      // V2: MIRAGE_V41_DSPARK_REPLAY_SAMPLING replays with coupled drafts.
+      dspark::ReplaySetSampling set_sampling;
+      if (auto channel = runtime->activation->dspark_sampling)
+        set_sampling = [channel](const std::optional<dspark::ReplaySampling>& sampling) {
+          *channel = sampling ? native::DsparkSampling{1U, sampling->temperature, sampling->top_p, sampling->top_k,
+                                                       sampling->seed}
+                              : native::DsparkSampling{};
+        };
+      dspark::run_drafter_replay(*runtime->drafter, replay, rank, std::cerr, tp2::mem_available_bytes, set_sampling);
     }
     if (args.prefill_gate) {
       proof = run_prefill_gate(*runtime, inputs);

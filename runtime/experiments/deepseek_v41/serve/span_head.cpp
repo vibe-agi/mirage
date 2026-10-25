@@ -9,12 +9,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 #include <stdexcept>
 #include <string>
 
 extern "C" cudaError_t mirage_v41_bindings_finite_head(const float*,int,int,int,unsigned*,cudaStream_t);
 extern "C" cudaError_t mirage_v41_bindings_bf16_to_fp32(const void*,float*,long long,cudaStream_t);
+extern "C" cudaError_t mirage_v41_bindings_widening_mismatches(const void*,const float*,long long,unsigned long long*,
+                                                               cudaStream_t);
 
 namespace mirage::experiments::deepseek_v41::serve {
 
@@ -61,9 +64,12 @@ void rt(cudaError_t status, const char* what) {
 }  // namespace
 
 SpanHeadStage::SpanHeadStage(const MirageV41Prefill* prefill, const void* norm_weight, const void* head,
-                             std::uint32_t rank, std::uint32_t world, CUstream stream)
-    : prefill_(prefill), norm_weight_(norm_weight), head_(head), rank_(rank), layout_(world), stream_(stream) {
-  if (prefill_ == nullptr || norm_weight_ == nullptr || head_ == nullptr || rank_ >= layout_.world())
+                             std::uint32_t rank, std::uint32_t world, CUstream stream, const void* head_bf16,
+                             std::shared_ptr<const void> head_bf16_owner)
+    : prefill_(prefill), norm_weight_(norm_weight), head_(head), head_bf16_(head_bf16),
+      head_bf16_owner_(std::move(head_bf16_owner)), rank_(rank), layout_(world), stream_(stream) {
+  if (prefill_ == nullptr || norm_weight_ == nullptr || head_ == nullptr || rank_ >= layout_.world() ||
+      (head_bf16_ != nullptr && layout_.world() != 4))
     throw std::invalid_argument("V4.1 span head inputs differ");
   try {
     cu(cuMemAlloc(&final_, max_rows * hidden * 2), "final rows allocation failed");
@@ -81,10 +87,38 @@ SpanHeadStage::SpanHeadStage(const MirageV41Prefill* prefill, const void* norm_w
     void* host{};
     cu(cuMemHostAlloc(&host, layout_.pinned_bytes(), 0), "pinned word allocation failed");
     pinned_ = static_cast<std::uint32_t*>(host);
+    if (head_bf16_ != nullptr) check_bf16_storage();
   } catch (...) {
     release();
     throw;
   }
+}
+
+// V1: the BF16 quarter must be the FP32 quarter's source, element for element
+// (its exact widening), and resident in device memory; fails closed otherwise.
+void SpanHeadStage::check_bf16_storage() {
+  unsigned memory_type{};
+  cu(cuPointerGetAttribute(&memory_type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                           reinterpret_cast<CUdeviceptr>(head_bf16_)),
+     "BF16 head quarter pointer query failed");
+  if (memory_type != CU_MEMORYTYPE_DEVICE)
+    throw std::runtime_error("V4.1 span head: the BF16 head quarter is not in device memory");
+  const auto elements = static_cast<long long>(layout_.local_vocab() * hidden);
+  // The gather staging is free until the first run(); its first 8 bytes hold the count.
+  auto* count = reinterpret_cast<unsigned long long*>(staging_);
+  const auto stream = reinterpret_cast<cudaStream_t>(stream_);
+  rt(mirage_v41_bindings_widening_mismatches(head_bf16_, static_cast<const float*>(head_), elements, count, stream),
+     "BF16 head quarter check failed");
+  unsigned long long mismatches{};
+  cu(cuMemcpyDtoHAsync(&mismatches, staging_, sizeof(mismatches), stream_), "BF16 head check readback failed");
+  cu(cuStreamSynchronize(stream_), "BF16 head quarter check failed");
+  if (mismatches != 0)
+    throw std::runtime_error("V4.1 span head: the BF16 head quarter is not the FP32 quarter's source (" +
+                             std::to_string(mismatches) + " of " + std::to_string(elements) + " elements differ)");
+  std::fprintf(stderr,
+               "[v41-span-head] rank=%u BF16 storage: %lld elements, widening == FP32 quarter, device memory; "
+               "spans of >= 2 rows read the BF16 quarter\n",
+               rank_, elements);
 }
 
 SpanHeadStage::~SpanHeadStage() { release(); }
@@ -106,25 +140,36 @@ void SpanHeadStage::release() noexcept {
   }
 }
 
-// Trace only: the per-row order into compare_, then both slices on the host.
-void SpanHeadStage::compare_rows(CUdeviceptr batched, std::size_t rows) {
+// Trace only: the reference into compare_ (the per-row order = the decode's
+// call, or the batched FP32 GEMM), then the candidate's and the reference's
+// slices on the host. final_fp32_ must hold the rows.
+void SpanHeadStage::compare_rows(CUdeviceptr candidate, std::size_t rows, bool reference_batched, const char* label) {
   const auto local_vocab = layout_.local_vocab();
   const auto stride = layout_.stride();
   const float alpha = 1.0F, beta = 0.0F;
-  for (std::size_t row = 0; row < rows; ++row)
-    blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), 1, static_cast<int>(hidden),
-                      &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
-                      reinterpret_cast<const void*>(final_fp32_ + row * hidden * sizeof(float)), CUDA_R_32F,
-                      static_cast<int>(hidden), &beta,
-                      reinterpret_cast<void*>(compare_ + row * local_vocab * sizeof(float)), CUDA_R_32F,
-                      static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
-         "LM head compare row failed");
+  if (reference_batched) {
+    blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), static_cast<int>(rows),
+                      static_cast<int>(hidden), &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
+                      reinterpret_cast<const void*>(final_fp32_), CUDA_R_32F, static_cast<int>(hidden), &beta,
+                      reinterpret_cast<void*>(compare_), CUDA_R_32F, static_cast<int>(local_vocab),
+                      CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
+         "LM head compare rows failed");
+  } else {
+    for (std::size_t row = 0; row < rows; ++row)
+      blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(local_vocab), 1, static_cast<int>(hidden),
+                        &alpha, head_, CUDA_R_32F, static_cast<int>(hidden),
+                        reinterpret_cast<const void*>(final_fp32_ + row * hidden * sizeof(float)), CUDA_R_32F,
+                        static_cast<int>(hidden), &beta,
+                        reinterpret_cast<void*>(compare_ + row * local_vocab * sizeof(float)), CUDA_R_32F,
+                        static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
+           "LM head compare row failed");
+  }
   cu(cuStreamSynchronize(stream_), "span head compare failed");
   std::vector<float> a(local_vocab), b(local_vocab);
   double max_abs = 0.0, max_rel = 0.0;
   unsigned argmax_differ = 0, rows_differ = 0;
   for (std::size_t row = 0; row < rows; ++row) {
-    cu(cuMemcpyDtoH(a.data(), batched + row * stride * sizeof(float), local_vocab * sizeof(float)), "compare copy");
+    cu(cuMemcpyDtoH(a.data(), candidate + row * stride * sizeof(float), local_vocab * sizeof(float)), "compare copy");
     cu(cuMemcpyDtoH(b.data(), compare_ + row * local_vocab * sizeof(float), local_vocab * sizeof(float)), "compare copy");
     double row_abs = 0.0, row_scale = 0.0;
     std::size_t arg_a = 0, arg_b = 0;
@@ -139,8 +184,11 @@ void SpanHeadStage::compare_rows(CUdeviceptr batched, std::size_t rows) {
     rows_differ += row_abs > 0.0;
     argmax_differ += arg_a != arg_b;
   }
-  std::fprintf(stderr, "[v41-span-head] rank=%u rows=%zu rows_differ=%u max_abs=%.3e max_rel=%.3e local_argmax_differ=%u\n",
-               rank_, rows, rows_differ, max_abs, max_rel, argmax_differ);
+  std::fprintf(stderr,
+               "[v41-span-head] rank=%u head=%s ref=%s rows=%zu rows_differ=%u max_abs=%.3e max_rel=%.3e "
+               "local_argmax_differ=%u\n",
+               rank_, label, reference_batched ? "fp32_batched" : "fp32_per_row", rows, rows_differ, max_abs, max_rel,
+               argmax_differ);
 }
 
 SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::size_t rows,
@@ -158,7 +206,26 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
      "final rows failed");
   // This rank's vocab slice per row into its own chunk of the staging.
   const CUdeviceptr own = staging_ + layout_.chunk_offset(rank_, rows) * sizeof(float);
-  if (layout_.world() == 4) {
+  if (layout_.world() == 4 && head_bf16_ != nullptr && batched_head() && rows > 1) {
+    // V1: one read of the BF16 quarter for the w rows (BF16 final rows in, the
+    // gemvx Tx 16 chain, FP32 accumulation of the same products as the FP32
+    // GEMM): another summation order than the batched GEMM, same inputs.
+    rt(mirage_v41_lm_head_bf16_rows(reinterpret_cast<const void*>(final_), static_cast<long long>(hidden), head_bf16_,
+                                    reinterpret_cast<float*>(own), static_cast<long long>(stride),
+                                    static_cast<int>(local_vocab), w, static_cast<int>(hidden), stream),
+       "LM head BF16 rows failed");
+    if (compare_ != 0) {
+      rt(mirage_v41_bindings_bf16_to_fp32(reinterpret_cast<const void*>(final_),
+                                          reinterpret_cast<float*>(final_fp32_),
+                                          static_cast<long long>(rows * hidden), stream),
+         "FP32 final rows failed");
+      blas(cublasSetStream(blas_, stream), "cuBLAS stream failed");
+      blas(cublasSetWorkspace(blas_, reinterpret_cast<void*>(blas_workspace_), tp4_blas_workspace),
+           "cuBLAS workspace failed");
+      compare_rows(own, rows, true, "bf16_rows");
+      compare_rows(own, rows, false, "bf16_rows");
+    }
+  } else if (layout_.world() == 4) {
     // World 4: per row, torch's F.linear(x.float(), W) on the FP32 quarter —
     // the decode node's call (plugin.cpp launch_lm_head_local), so every
     // verify row equals the one-row decode logits.
@@ -192,7 +259,7 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
                         reinterpret_cast<void*>(own), CUDA_R_32F, static_cast<int>(stride), CUBLAS_COMPUTE_32F_PEDANTIC,
                         CUBLAS_GEMM_DEFAULT),
            "LM head rows failed");
-      if (compare_ != 0) compare_rows(own, rows);
+      if (compare_ != 0) compare_rows(own, rows, false, "fp32_batched");
     } else {
       per_row(own, stride);
     }

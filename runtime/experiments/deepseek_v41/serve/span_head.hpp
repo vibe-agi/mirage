@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 struct MirageV41Prefill;
 
@@ -37,8 +38,21 @@ class SpanHeadStage final {
   // its buffers once for `world` (Rule H2): [8][5120] bf16 + world x [8][vocab /
   // world + 1] + [8][129280] fp32 (SpanHeadLayout::device_bytes(): 8,355,904 B
   // at world 2) and world words of pinned host memory.
+  //
+  // head_bf16 (world 4 only, optional; V1): the same quarter in the
+  // checkpoint's BF16 (bf16 [32320][5120], device memory: the DSpark drafter's
+  // own M12 head view), retained through `head_bf16_owner`. The constructor
+  // checks on the device that its exact widening equals `head` element for
+  // element and fails closed otherwise; then spans of >= 2 rows run
+  // mirage_v41_lm_head_bf16_rows over it (one 331 MB read instead of 662 MB;
+  // FP32 accumulation of the same FP32 products in another summation order
+  // than the batched GEMM: the same admitted class). One-row spans keep the
+  // decode's per-row FP32 call. MIRAGE_V41_SPAN_HEAD_BF16=0 (the serve) or
+  // MIRAGE_V41_SPAN_HEAD_BATCHED=0 keeps the FP32 quarter.
   SpanHeadStage(const MirageV41Prefill* prefill, const void* norm_weight, const void* head, std::uint32_t rank,
-                std::uint32_t world, CUstream stream);
+                std::uint32_t world, CUstream stream, const void* head_bf16 = nullptr,
+                std::shared_ptr<const void> head_bf16_owner = {});
+  [[nodiscard]] bool bf16_storage() const noexcept { return head_bf16_ != nullptr; }
   [[nodiscard]] const SpanHeadLayout& layout() const noexcept { return layout_; }
   ~SpanHeadStage();
   SpanHeadStage(const SpanHeadStage&) = delete;
@@ -57,10 +71,13 @@ class SpanHeadStage final {
 
  private:
   void release() noexcept;
-  void compare_rows(CUdeviceptr batched, std::size_t rows);
+  void check_bf16_storage();
+  void compare_rows(CUdeviceptr candidate, std::size_t rows, bool reference_batched, const char* label);
   const MirageV41Prefill* prefill_;
   const void* norm_weight_;
   const void* head_;
+  const void* head_bf16_;
+  std::shared_ptr<const void> head_bf16_owner_;
   std::uint32_t rank_;
   SpanHeadLayout layout_;
   CUstream stream_;

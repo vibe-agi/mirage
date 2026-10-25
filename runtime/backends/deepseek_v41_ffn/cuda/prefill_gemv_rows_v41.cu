@@ -265,6 +265,18 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
     return launch<4096, 4, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   if (k == 2048 && n == 5120)  // wo_b (world 4)
     return launch<2048, 4, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
+  if (k == 6144 && n == 25600) {  // Engram wkv (V1: the verify span's layers 1 / 14)
+    // fp8_gemv_m1's schedule up to 4 rows; 5..8 rows without the K split (its
+    // promoted terms would need 133 KB of shared memory; Split only moves the
+    // ascending FFMA chain to one thread per element, the arithmetic is equal).
+    if (rows <= 2)
+      return launch_rows<6144, 4, 3, 256, 256, 2>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n,
+                                                  stream);
+    if (rows <= 4)
+      return launch_rows<6144, 4, 3, 256, 256, 4>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n,
+                                                  stream);
+    return launch_rows<6144, 1, 3, 256, 256, 8>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
+  }
   return cudaErrorInvalidValue;
 }
 

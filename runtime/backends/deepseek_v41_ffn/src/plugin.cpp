@@ -8,6 +8,7 @@
 #include "mirage/backends/deepseek_v41_ffn/sparse_attention_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/tp_world_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/main_hidden_v41.h"
+#include "mirage/backends/deepseek_v4_ffn/sampler.hpp"  // V2 coupled drafts: the M7b TP exchange
 
 #include "deepseek_v41_ffn_fp4_gemv.hpp"
 #include "fp4_gemv_m1.cuh"
@@ -1408,6 +1409,11 @@ struct ResidentInstance final {
   // The mHC twin's 24 x 18 partials and its counter (zeroed; each launch
   // leaves it zeroed), when the decode twins are on.
   CUdeviceptr mhc_scratch{};
+  // V2 coupled drafts (plugin_dspark_nodes_v41.inc DsparkCoupledLayout): allocated by
+  // create for an instance with markov.i nodes when MIRAGE_V41_DSPARK_COUPLED=1; 0
+  // otherwise (a sampled Markov step is then refused).
+  CUdeviceptr dspark_coupled{};
+  DsparkCoupledLayout dspark_coupled_layout{};
   void* engram_host{};
   CUdeviceptr engram_rows_device{};
   std::array<std::array<std::int64_t, max_tokens * engram_rows>, 2>
@@ -1438,6 +1444,7 @@ struct ResidentInstance final {
       lookahead.reset();
     }
     if (mhc_scratch != 0 && cuMemFree(mhc_scratch) != CUDA_SUCCESS) std::terminate();
+    if (dspark_coupled != 0 && cuMemFree(dspark_coupled) != CUDA_SUCCESS) std::terminate();
     if (engram_rows_device != 0 && cuMemFree(engram_rows_device) != CUDA_SUCCESS)
       std::terminate();
     if (engram_host != nullptr && cuMemFreeHost(engram_host) != CUDA_SUCCESS)
@@ -1536,7 +1543,7 @@ void* create_resident(const void* opaque,
   bool need_ffn_prepare{}, need_router{}, need_shared{};
   std::array<bool, lookahead_layers> present_routers{};
   bool need_combine{}, need_ffn_finish{}, need_final_norm{}, need_lm_head{}, need_greedy{};
-  bool need_dspark{};
+  bool need_dspark{}, need_dspark_markov{};
   std::size_t token_capacity{};
   std::array<bool, 2> needed_engram_tables{};
   for (std::size_t index = 0; index < count; ++index) {
@@ -1551,6 +1558,7 @@ void* create_resident(const void* opaque,
         return nullptr;
       }
       need_dspark = true;
+      need_dspark_markov = need_dspark_markov || dspark == DsparkKind::markov;
       continue;
     }
     const auto capacity = static_cast<std::size_t>(nodes[index]->inputs[0].shape[0]);
@@ -1699,6 +1707,13 @@ void* create_resident(const void* opaque,
         (cuMemAlloc(&instance->mhc_scratch, mhc_scratch_bytes) != CUDA_SUCCESS ||
          cuMemsetD8(instance->mhc_scratch, 0, mhc_scratch_bytes) != CUDA_SUCCESS)) {
       return reject(reason, "DeepSeek mHC twin scratch allocation failed"), nullptr;
+    }
+    if (need_dspark_markov && dspark_coupled_enabled()) {
+      instance->dspark_coupled_layout = dspark_coupled_layout();
+      if (instance->dspark_coupled_layout.block_bytes == 0 ||
+          cuMemAlloc(&instance->dspark_coupled, instance->dspark_coupled_layout.total) != CUDA_SUCCESS ||
+          cuMemsetD8(instance->dspark_coupled, 0, instance->dspark_coupled_layout.total) != CUDA_SUCCESS)
+        return reject(reason, "DeepSeek DSpark coupled-draft scratch allocation failed"), nullptr;
     }
     if (cuModuleLoadData(&instance->modules[0], e::glue_cubin) != CUDA_SUCCESS)
       return reject(reason, "DeepSeek glue cubin load failed"), nullptr;

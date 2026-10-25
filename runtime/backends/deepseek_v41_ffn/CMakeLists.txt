@@ -384,9 +384,12 @@ target_compile_features(mirage_deepseek_v41_ffn_plugin PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_ffn_plugin
   PUBLIC include ${CMAKE_CURRENT_SOURCE_DIR}/../../include
   PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+if(NOT TARGET mirage_token_sampler)
+  message(FATAL_ERROR "the V4.1 FFN plugin needs mirage_token_sampler (DSpark coupled drafts: the M7b TP draw)")
+endif()
 target_link_libraries(mirage_deepseek_v41_ffn_plugin
   PUBLIC mirage_kernel_registry
-  PRIVATE CUDA::cuda_driver CUDA::cublas CUDA::cudart)
+  PRIVATE CUDA::cuda_driver CUDA::cublas CUDA::cudart mirage_token_sampler)
 target_compile_options(mirage_deepseek_v41_ffn_plugin PRIVATE
   "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Werror>"
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
@@ -622,7 +625,9 @@ target_compile_features(mirage_deepseek_v41_prefill_engram PUBLIC cxx_std_20)
 target_include_directories(mirage_deepseek_v41_prefill_engram
   PUBLIC include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(mirage_deepseek_v41_prefill_engram
-  PUBLIC CUDA::cudart PRIVATE CUDA::cuda_driver)
+  PUBLIC CUDA::cudart PRIVATE CUDA::cuda_driver
+  # V1: the wkv GEMM's few-row twin (cuda/prefill_gemv_rows_v41.cu) up to 8 rows.
+  PRIVATE mirage_deepseek_v41_ffn_plugin)
 target_compile_options(mirage_deepseek_v41_prefill_engram PRIVATE
   -Wall -Wextra -Wpedantic -Werror)
 
@@ -958,8 +963,20 @@ add_executable(mirage_deepseek_v41_dspark_glue_test tests/v41_dspark_glue_test.c
 add_dependencies(mirage_deepseek_v41_dspark_glue_test mirage_deepseek_v41_ffn_plugin)
 target_compile_features(mirage_deepseek_v41_dspark_glue_test PRIVATE cxx_std_20)
 target_link_libraries(mirage_deepseek_v41_dspark_glue_test PRIVATE
-  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+  mirage_deepseek_v41_ffn_plugin mirage_token_sampler CUDA::cudart CUDA::cuda_driver CUDA::cublas)
 target_compile_options(mirage_deepseek_v41_dspark_glue_test PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
 add_test(NAME mirage_deepseek_v41_dspark_glue_test COMMAND mirage_deepseek_v41_dspark_glue_test)
 set_tests_properties(mirage_deepseek_v41_dspark_glue_test PROPERTIES LABELS "cuda;sm121" TIMEOUT 900)
+
+# V1 (verify span) measurements on one GPU, synthetic TP4-shaped weights: the
+# BF16-storage span head vs the batched FP32 GEMM (times, relative gap, argmax)
+# and the Engram gate split (kv + apply == gate, byte for byte; kv overlap).
+add_executable(mirage_deepseek_v41_span_v1_bench tests/v41_span_v1_bench.cu)
+add_dependencies(mirage_deepseek_v41_span_v1_bench mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_span_v1_bench PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_span_v1_bench PRIVATE include)
+target_link_libraries(mirage_deepseek_v41_span_v1_bench PRIVATE
+  mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+target_compile_options(mirage_deepseek_v41_span_v1_bench PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")

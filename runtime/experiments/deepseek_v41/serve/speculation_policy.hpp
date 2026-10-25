@@ -14,7 +14,12 @@
 // runs a DSpark verify's draft step right after the verify instead of after
 // rank 0's COMMIT (ReplicaHooks::draft_ahead, bank feature draft_ahead: every
 // rank must set it alike or the hello fails closed); needs the DSpark drafter
-// when speculation is on. Malformed values fail closed.
+// when speculation is on. DSPARK_COUPLED (0/1, default 0; V2): a sampled
+// request's DSpark drafts are drawn with the request's sampling rule at the
+// draft's own position (coupled drafts; ReplicaHooks::draft_coupled, bank
+// feature dspark_coupled: every rank must set it alike or the hello fails
+// closed); needs the DSpark drafter when speculation is on. Malformed values
+// fail closed.
 #pragma once
 
 #include "../../../modules/tp2_serving/session_replica.hpp"
@@ -37,6 +42,12 @@ inline std::size_t speculation_number(const char* name, std::size_t fallback,
     throw std::runtime_error(std::string(name) + " must be an integer in [" + std::to_string(lo) + ", " +
                              std::to_string(hi) + "]");
   return value;
+}
+
+// MIRAGE_V41_DSPARK_COUPLED (0/1, default 0): also read by the FFN plugin (the
+// coupled exchange's scratch) and by the serve (the drafter's sampling channel).
+inline bool dspark_coupled_from_environment() {
+  return speculation_number("MIRAGE_V41_DSPARK_COUPLED", 0, 0, 1) == 1;
 }
 
 inline tp2_serving::SpeculationConfig speculation_from_environment() {
@@ -65,6 +76,10 @@ inline tp2_serving::SpeculationConfig speculation_from_environment() {
   config.follower_ahead = speculation_number("MIRAGE_V41_FOLLOWER_AHEAD", 0, 0, 1) == 1;
   if (config.enabled && config.follower_ahead && !dspark_loaded)
     throw std::runtime_error("MIRAGE_V41_FOLLOWER_AHEAD=1 needs the DSpark drafter (MIRAGE_V41_DSPARK=1)");
+  config.dspark_coupled = dspark_coupled_from_environment();
+  if (config.enabled && config.dspark_coupled &&
+      !(dspark_loaded && config.drafter == tp2_serving::DrafterKind::dspark))
+    throw std::runtime_error("MIRAGE_V41_DSPARK_COUPLED=1 needs DSpark drafts (MIRAGE_V41_DSPARK=1, drafter dspark)");
   const bool adapt = speculation_number("MIRAGE_V41_SPEC_ADAPT", 0, 0, 1) == 1;
   config.adapt.enabled = config.enabled && adapt;
   if (config.adapt.enabled) {
@@ -117,12 +132,17 @@ void configure_speculation(tp2_serving::ReplicaHooks& hooks,
     hooks.draft_save = {};
     hooks.draft_restore = {};
     hooks.draft_ahead = false;
+    hooks.draft_coupled = false;
     return;
   }
   // M14: early draft steps need the drafter's hooks (DrafterBridge::install).
   hooks.draft_ahead = config.follower_ahead;
   if (hooks.draft_ahead && !(hooks.draft && hooks.draft_save && hooks.draft_restore))
     throw std::runtime_error("MIRAGE_V41_FOLLOWER_AHEAD=1 needs the DSpark drafter's hooks on this rank");
+  // V2: coupled drafts need the drafter's hooks and the sampler.
+  hooks.draft_coupled = config.dspark_coupled;
+  if (hooks.draft_coupled && !(hooks.draft && hooks.draw))
+    throw std::runtime_error("MIRAGE_V41_DSPARK_COUPLED=1 needs the DSpark drafter's hooks and the sampler on this rank");
   if (!config.controller || !config.adapt.enabled || !hooks.verify || !hooks.commit || hooks.max_verify_rows < 2)
     return;
   const auto adapt = config.controller;

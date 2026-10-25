@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <string>
 
 namespace mirage_v41_prefill {
 namespace {
@@ -377,17 +378,34 @@ const MirageV41IndexerOps kReferenceOps{op_scores, op_scores_candidates, op_scra
                                         op_candidate_blocks, op_scratch_bytes, op_index_topk};
 
 // ------------------------------------------------------- query split (S5)
-// owner(p) = (p / 2048) % world: a pure function of the absolute position
-// (layer 24 reads the candidates its own rank computed at layer 20).
-constexpr int kOwnerBlock = 2048;
+// owner(p) = (p / B) % world: a pure function of the absolute position (layer
+// 24 reads the candidates its own rank computed at layer 20). B = 2048 at
+// world 2; at world 4 B = 1024 (P1: a 4,096-row span gives every rank 1,024
+// rows instead of two ranks 2,048 and two none; the owner only decides which
+// rank computes a row, never its arithmetic). MIRAGE_V41_PREFILL_INDEXER_BLOCK=
+// 512|1024|2048 overrides B at world 4 (2048: the pre-P1 split); it must be
+// equal on every rank. Anything else fails closed.
+int owner_block(int world) {
+  if (world != 4) return 2048;
+  static const int block = [] {
+    const char* text = std::getenv("MIRAGE_V41_PREFILL_INDEXER_BLOCK");
+    if (text == nullptr || text[0] == '\0') return 1024;
+    const std::string value = text;
+    if (value == "512") return 512;
+    if (value == "1024") return 1024;
+    if (value == "2048") return 2048;
+    return 0;
+  }();
+  return block;
+}
 int owner_of(long long position, int world) {
-  return static_cast<int>((position / kOwnerBlock) % world);
+  return static_cast<int>((position / owner_block(world)) % world);
 }
 // f(begin, end) for each run [begin, end) of the rows 0 .. rows - 1 (positions
 // p0 + i) that `owner` owns, in row order.
 template <class F>
 void for_each_run(long long p0, int rows, int owner, int world, F&& f) {
-  constexpr long long block = kOwnerBlock;
+  const long long block = owner_block(world);
   for (int i = 0; i < rows;) {
     const long long position = p0 + i;
     const int end = static_cast<int>(std::min<long long>(rows, (position / block + 1) * block - p0));
@@ -583,8 +601,10 @@ cudaError_t count_blocks(const int* blocks, int rows, int* counts, cudaStream_t 
 
 int indexer_owned_rows(int rows, int world) {
   if (rows <= 0 || (world != 2 && world != 4)) return 0;
-  const int period = world * kOwnerBlock;
-  return rows / period * kOwnerBlock + std::min(rows % period, kOwnerBlock);
+  const int block = owner_block(world);
+  if (block == 0) return 0;
+  const int period = world * block;
+  return rows / period * block + std::min(rows % period, block);
 }
 
 std::size_t indexer_scores_bytes(int rows) {
@@ -596,7 +616,7 @@ std::size_t indexer_scores_bytes(int rows) {
 
 cudaError_t indexer(const MirageV41Prefill& k, const IndexerArgs& a, cudaStream_t stream) {
   if (a.rows <= 0) return cudaSuccess;
-  if ((a.world != 2 && a.world != 4) || a.owned < indexer_owned_rows(a.rows, a.world))
+  if ((a.world != 2 && a.world != 4) || owner_block(a.world) == 0 || a.owned < indexer_owned_rows(a.rows, a.world))
     return cudaErrorInvalidValue;
   // No row selects (the last row sees c = (p0 + rows) / ratio <= 512): the
   // decode runs no Indexer at such a step (decode_layer_v41.cu, select false),

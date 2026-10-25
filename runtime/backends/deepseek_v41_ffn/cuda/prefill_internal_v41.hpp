@@ -42,7 +42,7 @@ std::size_t fp8_gemm_scratch_bytes(int rows, int k);
 cudaError_t fp8_gemm_rows(const void* a, const void* a_scale, const void* b, const void* b_scale, void* c,
                           long long ldc, int split, long long split_stride, int rows, int n, int k, void* scratch,
                           cudaStream_t stream);
-// Verify-span rows (1 <= rows <= 8) of the attention shapes (prefill_gemv_rows_v41.cu):
+// Verify-span rows (1 <= rows <= 8) of the attention shapes and the Engram wkv (prefill_gemv_rows_v41.cu):
 // the decode's M = 1 twin (fp8_gemv_m1) with the rows in the MMA row slots, same
 // layout contract as fp8_gemm_rows. cudaErrorInvalidValue (nothing launched) for
 // another shape / alignment or with MIRAGE_V41_PREFILL_GEMV_ROWS=0.
@@ -162,8 +162,9 @@ struct IndexerArgs {
   void* collective;
 };
 // The most full rows one rank owns among `rows` consecutive positions
-// (owner(p) = (p / 2048) % world): 2,048 for spans of 4,096 rows; at most the
-// world-2 count.
+// (owner(p) = (p / B) % world, B = owner_block(world)): 2,048 (world 2) / 1,024
+// (world 4) for spans of 4,096 rows; at most the world-2 count. 0 for an
+// invalid MIRAGE_V41_PREFILL_INDEXER_BLOCK.
 int indexer_owned_rows(int rows, int world);
 // The Indexer's score region: the capped score tile, or the lists gather staging
 // [world][owned][512] int32 if that is larger (the maximum over worlds 2 and 4).
@@ -212,7 +213,18 @@ struct WoArgs {
   void* collective;
   mirage::backends::deepseek_v41_ffn::V41AttentionProfile attention_profile{
       mirage::backends::deepseek_v41_ffn::V41AttentionProfile::september_v1};
+  // P1 BF16 partial gather (world 4, rows > kWoGatherMinRows; see wo()): the
+  // in-place all-gather hook, this rank, and scratch for one chunk's
+  // rank-major [4][n][5120] BF16 partials (nullptr: the FP32 R4 all-reduce).
+  MirageV41AllGather all_gather{};
+  int rank{};
+  void* gather_staging{};
+  std::size_t gather_staging_bytes{};
+  int gather_chunk_rows{};  // rows per gather (0: all rows)
 };
+// The smallest span that gathers (verify spans of <= 8 rows keep the FP32
+// all-reduce).
+inline constexpr int kWoGatherMinRows = 9;
 cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
 // M10-3: wo_a at 2..8 rows with the x chunks staged in shared memory
 // (cuda/prefill_wo_a_rows_v41.cuh; bits = mirage_v41_wo_a_fp8_rows_groups,

@@ -126,6 +126,13 @@ struct PrefillGateInputs final {
   // M10: the serve's Windows for the span mode (nullptr: the Lease-set path).
   // Outlives the binding. MIRAGE_V41_SPAN_WINDOWS=0 ignores it.
   SpanWindowPort* span_windows{};
+  // V1 (world 4): this rank's head quarter in the checkpoint's BF16 (bf16
+  // [32320][5120], device memory), the DSpark drafter's own M12 view
+  // resident.head.weight.rank<r>, kept alive by the owner. The span head reads
+  // it for >= 2-row spans after checking that its widening equals the FP32
+  // quarter (SpanHeadStage). nullptr: the FP32 quarter only.
+  const void* span_head_bf16{};
+  std::shared_ptr<const void> span_head_bf16_owner{};
 };
 
 // Serving (v41_serve --serve-session): this rank's layer-major prefill over an
