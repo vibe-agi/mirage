@@ -57,6 +57,7 @@ extern "C" cudaError_t mirage_v41_bindings_embed_rows(const long long* tokens, i
                                                       cudaStream_t stream);
 extern "C" cudaError_t mirage_v41_bindings_expand_rows(const void* in, int rows, void* hc, float* pre,
                                                        cudaStream_t stream);
+extern "C" cudaError_t mirage_v41_bindings_r4_single_bf16(void* data, long long n, cudaStream_t stream);
 
 namespace mirage::experiments::deepseek_v41::serve {
 
@@ -88,6 +89,18 @@ void cu(CUresult status, const char* what) {
 void rt(cudaError_t status, const char* what) {
   if (status != cudaSuccess)
     throw std::runtime_error(std::string("V4.1 prefill binding: ") + what + ": " + cudaGetErrorString(status));
+}
+
+// P1: MIRAGE_V41_PREFILL_ENGRAM_BROADCAST (unset or 1: prefill Engram rows
+// reach the ranks by broadcast at world > 2; 0: the R4 all-reduce).
+bool engram_broadcast() {
+  static const bool on = [] {
+    const char* text = std::getenv("MIRAGE_V41_PREFILL_ENGRAM_BROADCAST");
+    const std::string_view value = text ? text : "";
+    check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_PREFILL_ENGRAM_BROADCAST must be 0 or 1");
+    return value != "0";
+  }();
+  return on;
 }
 
 // M10: MIRAGE_V41_SPAN_WINDOWS (unset or 1: the span's FFN runs through the
@@ -273,6 +286,17 @@ class HookCollective final : public CollectivePort {
     check(hooks_.all_gather_fp32(hooks_.opaque, output + rank_ * bytes, output, bytes / 4, s),
           "TP2 all-gather failed");
     if (trace_) trace_->end(mark, s);
+  }
+  // P1: root's `bytes` at data to every rank, bit-preserving (false: no
+  // broadcast hook, the caller reduces instead).
+  bool broadcast_on(void* data, std::size_t bytes, std::uint32_t root, CUstream stream) {
+    if (hooks_.broadcast == nullptr || bytes == 0 || root >= world_) return false;
+    const CUstream s = stream != nullptr ? stream : stream_;
+    const long mark = trace_ ? trace_->begin(CollectiveTrace::broadcast, bytes, s) : -1;
+    check(hooks_.broadcast(hooks_.opaque, rank_ == root ? data : nullptr, data, bytes, root, s),
+          "TP broadcast failed");
+    if (trace_) trace_->end(mark, s);
+    return true;
   }
   // Grouped in-place gathers on the side communicator when the harness
   // provided side_gather_fp32 (MIRAGE_V41_SHARED_SPLIT=1).
@@ -723,7 +747,18 @@ class V41Model final : public JointModelPort {
       cu(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(table_rows), 0, count * engram_elements * 2, stream_),
          "Engram +0 rows failed");
     }
-    collective.all_reduce_bf16(table_rows, count * engram_elements);
+    // P1 (world > 2, prefill spans of > 8 rows; verify spans unchanged): only
+    // rank 0 has rows (the others +0), so the R4 sum is
+    // rank 0's rows with -0 -> +0 and NaN -> 0x7fff: a broadcast (a third of
+    // the ring bytes of the R4 all-gather) and that canonicalization.
+    // MIRAGE_V41_PREFILL_ENGRAM_BROADCAST=0: the R4 all-reduce.
+    auto* hooks = dynamic_cast<HookCollective*>(&collective);
+    if (world_ > 2 && count > max_span_rows && engram_broadcast() && hooks != nullptr &&
+        hooks->broadcast_on(table_rows, count * engram_elements * 2, 0, stream_))
+      rt(mirage_v41_bindings_r4_single_bf16(table_rows, static_cast<long long>(count * engram_elements), stream_),
+         "Engram rows canonicalization failed");
+    else
+      collective.all_reduce_bf16(table_rows, count * engram_elements);
     auto args = engram_[static_cast<std::size_t>(table)];
     args.rows = static_cast<int>(count);
     args.table_rows = table_rows;
