@@ -905,33 +905,38 @@ void test_topk() {
                                                                1000, 4096, 16392, 65540, 131000,
                                                                524288, 1048001};
   const int max_rows = 1048001;
-  Buffer<unsigned char> scratch(mirage_v41_index_topk_scratch_bytes(2, max_rows) +
-                                mirage_v41_index_topk_scratch_bytes(1, max_rows));
-  Buffer<int> topk(2 * 512), counts(2);
-  Buffer<std::uint16_t> sd(static_cast<std::size_t>(2) * (max_rows + 1));
+  // Queries 1 and 2 (multi-CTA passes per query, L1: up to 8 queries) and 9
+  // (one CTA per query, the prefill tiles' schedule).
+  constexpr int kQueries = 9;
+  Buffer<unsigned char> scratch(std::max(mirage_v41_index_topk_scratch_bytes(kQueries, max_rows),
+                                         mirage_v41_index_topk_scratch_bytes(2, max_rows)));
+  Buffer<int> topk(kQueries * 512), counts(kQueries);
+  Buffer<std::uint16_t> sd(static_cast<std::size_t>(kQueries) * (max_rows + 1));
   for (int c : counts_all) {
     for (int kind = 0; kind < 6; ++kind) {
       if (c > 200000 && kind % 2) continue;
-      // Query 0 at position c - 1 (ratio 1), query 1 at c.
+      // Query q at position c - 1 + q (ratio 1) sees min(c + q, c + 1) rows.
       auto s = scores_of(r, c + 1, kind);
-      std::vector<std::uint16_t> both(static_cast<std::size_t>(2) * (c + 1));
-      std::copy(s.begin(), s.end(), both.begin());
-      std::copy(s.begin(), s.end(), both.begin() + (c + 1));
+      std::vector<std::uint16_t> both(static_cast<std::size_t>(kQueries) * (c + 1));
+      for (int q = 0; q < kQueries; ++q)
+        std::copy(s.begin(), s.end(), both.begin() + static_cast<std::ptrdiff_t>(q) * (c + 1));
       CUDA_OK(cudaMemcpy(sd.ptr, both.data(), both.size() * 2, cudaMemcpyHostToDevice));
-      for (int queries : {1, 2}) {
+      for (int queries : {1, 2, kQueries}) {
+        if (queries == kQueries && c > 200000) continue;
         const unsigned long long bytes = mirage_v41_index_topk_scratch_bytes(queries, c + 1);
         CUDA_OK(mirage_v41_index_topk(sd.ptr, c + 1, nullptr, 0, nullptr, queries, c + 1, 1,
                                       nullptr, c - 1, scratch.ptr, bytes, topk.ptr, 512,
                                       counts.ptr, nullptr));
         CUDA_OK(cudaDeviceSynchronize());
-        const auto got = topk.download(2 * 512);
-        const auto got_counts = counts.download(2);
+        const auto got = topk.download(kQueries * 512);
+        const auto got_counts = counts.download(kQueries);
         for (int q = 0; q < queries; ++q) {
-          const int cq = c + q;
+          const int cq = std::min(c + q, c + 1);
           const auto ref = cpu_topk(keys_of(s.data(), cq), std::min(512, cq));
           bool ok = got_counts[q] == static_cast<int>(ref.size());
           for (std::size_t i = 0; ok && i < ref.size(); ++i) ok = got[q * 512 + i] == ref[i];
-          expect(ok, queries == 1 ? "dense top-k (multi-CTA)" : "dense top-k (batch)",
+          expect(ok, queries == 1 ? "dense top-k (multi-CTA)"
+                     : queries == 2 ? "dense top-k (batch, multi-CTA)" : "dense top-k (batch, one CTA)",
                  static_cast<long long>(cq) * 10 + kind);
         }
       }
@@ -1000,33 +1005,36 @@ void test_blocks() {
                                                        16392, 20000, 65540, 131000, 524288,
                                                        1048000, 1048001};
   const int max_rows = 1048001;
-  Buffer<unsigned char> scratch(mirage_v41_candidate_scratch_bytes(2, max_rows) +
-                                mirage_v41_candidate_scratch_bytes(1, max_rows));
-  Buffer<int> blocks(2 * 2048), counts(2);
-  Buffer<std::uint16_t> sd(static_cast<std::size_t>(2) * (max_rows + 1));
+  constexpr int kQueries = 9;  // as test_topk: 1, 2 (multi-CTA), 9 (one CTA per query)
+  Buffer<unsigned char> scratch(std::max(mirage_v41_candidate_scratch_bytes(kQueries, max_rows),
+                                         mirage_v41_candidate_scratch_bytes(2, max_rows)));
+  Buffer<int> blocks(kQueries * 2048), counts(kQueries);
+  Buffer<std::uint16_t> sd(static_cast<std::size_t>(kQueries) * (max_rows + 1));
   for (int c : cs) {
     for (int kind = 0; kind < 6; ++kind) {
       if (c > 200000 && kind % 2) continue;
       auto s = scores_of(r, c + 1, kind);
       if (kind == 4 && c > 64)  // whole -inf blocks, and a NaN block
         for (int i = 0; i < 64; ++i) s[i] = i < 32 ? 0xff80 : 0x7fc0;
-      std::vector<std::uint16_t> both(static_cast<std::size_t>(2) * (c + 1));
-      std::copy(s.begin(), s.end(), both.begin());
-      std::copy(s.begin(), s.end(), both.begin() + (c + 1));
+      std::vector<std::uint16_t> both(static_cast<std::size_t>(kQueries) * (c + 1));
+      for (int q = 0; q < kQueries; ++q)
+        std::copy(s.begin(), s.end(), both.begin() + static_cast<std::ptrdiff_t>(q) * (c + 1));
       CUDA_OK(cudaMemcpy(sd.ptr, both.data(), both.size() * 2, cudaMemcpyHostToDevice));
-      for (int queries : {1, 2}) {
+      for (int queries : {1, 2, kQueries}) {
+        if (queries == kQueries && c > 200000) continue;
         const unsigned long long bytes = mirage_v41_candidate_scratch_bytes(queries, c + 1);
         CUDA_OK(mirage_v41_candidate_blocks(sd.ptr, c + 1, queries, c + 1, 1, nullptr, c - 1,
                                             scratch.ptr, bytes, blocks.ptr, 2048, counts.ptr,
                                             nullptr));
         CUDA_OK(cudaDeviceSynchronize());
-        const auto got = blocks.download(2 * 2048);
-        const auto got_counts = counts.download(2);
+        const auto got = blocks.download(kQueries * 2048);
+        const auto got_counts = counts.download(kQueries);
         for (int q = 0; q < queries; ++q) {
-          const auto ref = cpu_blocks(s.data(), c + q);
+          const auto ref = cpu_blocks(s.data(), std::min(c + q, c + 1));
           bool ok = got_counts[q] == static_cast<int>(ref.size());
           for (std::size_t i = 0; ok && i < ref.size(); ++i) ok = got[q * 2048 + i] == ref[i];
-          expect(ok, queries == 1 ? "candidate blocks (multi-CTA)" : "candidate blocks (batch)",
+          expect(ok, queries == 1 ? "candidate blocks (multi-CTA)"
+                     : queries == 2 ? "candidate blocks (batch, multi-CTA)" : "candidate blocks (batch, one CTA)",
                  static_cast<long long>(c + q) * 10 + kind);
         }
       }

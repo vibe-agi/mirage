@@ -24,13 +24,14 @@ constexpr std::uint64_t kRingBytes = static_cast<std::uint64_t>(kWindow) * 512 *
 constexpr std::uint64_t kTailBytes = 2 * 512 * 4;                                    // 4096
 constexpr int kKvSources[4] = {2, 8, 14, 20};
 
-int select_ctas(int queries, long long max_elements) {
-  if (queries != 1) return 1;
+// Scratch is sized for the multi-CTA schedule (>= the one-CTA layout).
+int select_ctas(int queries, long long max_elements, int few = kFewQueries) {
+  if (queries > few) return 1;
   const long long ctas = (max_elements + 4095) / 4096;
   return ctas < 1 ? 1 : (ctas > kMaxSelectCtas ? kMaxSelectCtas : static_cast<int>(ctas));
 }
-SelectLayout topk_layout(int queries, long long max_elements) {
-  return select_layout(kIndexTopK, select_ctas(queries, max_elements), 0, false);
+SelectLayout topk_layout(int queries, long long max_elements, int few = kFewQueries) {
+  return select_layout(kIndexTopK, select_ctas(queries, max_elements, few), 0, false);
 }
 constexpr long long kCompactElements = static_cast<long long>(kTopBlocks) * kBlockSize;
 
@@ -150,6 +151,8 @@ extern "C" cudaError_t mirage_v41_index_topk(const void* scores, int score_strid
   if (queries < 0 || rows < 0 || (ratio != 1 && ratio != 2) || position < 0 || queries > 65535)
     return cudaErrorInvalidValue;
   if (queries == 0) return cudaSuccess;
+  const int few = few_query_limit();
+  if (few < 0) return cudaErrorInvalidValue;
   const bool compact = blocks != nullptr;
   const long long elements = compact ? kCompactElements : rows;
   if (!topk || !counts || !scratch || topk_stride < kIndexTopK || (rows > 0 && !scores) ||
@@ -168,12 +171,12 @@ extern "C" cudaError_t mirage_v41_index_topk(const void* scores, int score_strid
   a.cursor = static_cast<const std::uint64_t*>(cursor);
   a.position = position;
   a.scratch = static_cast<unsigned char*>(scratch);
-  a.layout = topk_layout(queries, elements);
+  a.layout = topk_layout(queries, elements, few);
   a.query_scratch = a.layout.total;
   a.kmax = kIndexTopK;
   if (scratch_bytes < static_cast<unsigned long long>(a.layout.total) * queries)
     return cudaErrorInvalidValue;
-  const int ctas = select_ctas(queries, elements);
+  const int ctas = select_ctas(queries, elements, few);
   return compact ? launch_select<SelectMode::kCompact>(a, queries, elements, ctas,
                                                        static_cast<int*>(topk), topk_stride,
                                                        static_cast<int*>(counts), stream)

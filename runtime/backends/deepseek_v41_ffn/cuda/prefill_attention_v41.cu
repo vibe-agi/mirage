@@ -188,13 +188,15 @@ __global__ void rope_kernel(const __nv_bfloat16* in, long long ld_in, long long 
 }
 
 // glue deepseek_v41_index_rope: dims 64..127 of heads of 128.
-__global__ void index_rope_kernel(__nv_bfloat16* values, int heads, const float* table, int p0, int step) {
+__global__ void index_rope_kernel(__nv_bfloat16* values, int heads, const float* table, int p0, int step,
+                                  int period, long long period_stride) {
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= heads * 32) return;
   const int row = static_cast<int>(blockIdx.y);
   const int head = index / 32, pair = index % 32;
-  const int position = p0 + row * step;
-  const std::size_t offset = static_cast<std::size_t>(row) * heads * 128 + head * 128 + 64 + pair * 2;
+  const int position = p0 + row % period * step;
+  const std::size_t offset = static_cast<std::size_t>(row / period) * static_cast<std::size_t>(period_stride) +
+                             static_cast<std::size_t>(row % period) * heads * 128 + head * 128 + 64 + pair * 2;
   const float real = __bfloat162float(values[offset]);
   const float imag = __bfloat162float(values[offset + 1]);
   const float cosine = table[(static_cast<std::size_t>(position) * 32 + pair) * 2];
@@ -229,10 +231,13 @@ cudaError_t rope_rows(const void* in, long long ld_in, long long chunk_in, void*
 }
 
 cudaError_t index_rope_rows(void* values, int heads, const float* table, int p0, int step, int rows,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, int period, long long period_stride) {
   if (rows <= 0) return cudaSuccess;
+  if (period <= 0) period = rows;
+  if (period_stride <= 0) period_stride = static_cast<long long>(period) * heads * 128;
   const dim3 grid(static_cast<unsigned>((heads * 32 + 255) / 256), static_cast<unsigned>(rows));
-  index_rope_kernel<<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), heads, table, p0, step);
+  index_rope_kernel<<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), heads, table, p0, step, period,
+                                              period_stride);
   return cudaGetLastError();
 }
 
@@ -863,6 +868,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     ia.gemm_scratch = gemm_scratch;
     ia.all_gather = a->all_gather;
     ia.collective = a->collective;
+    ia.span_rows = M;
     V5_TRY(indexer(k, ia, stream));
   }
   if (F > 0) {

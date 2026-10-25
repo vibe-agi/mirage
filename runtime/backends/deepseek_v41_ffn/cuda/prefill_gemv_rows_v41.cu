@@ -259,7 +259,7 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
     return launch<5120, 1, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   if (k == 1280 && (n == 16384 || n == 8192))  // q_b (world 2 / 4)
     return launch<1280, 1, 4, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
-  if (k == 1280 && (n == 2048 || n == 1024))  // index_q (world 2 / 4 share)
+  if (k == 1280 && (n == 2048 || n == 1024 || n == 4096))  // index_q (world 2 / 4 share; L1: all four TP4 shares)
     return launch<1280, 1, 4, 128, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   if (k == 4096 && n == 5120)  // wo_b (world 2)
     return launch<4096, 4, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
