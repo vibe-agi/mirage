@@ -1436,6 +1436,26 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
       g.compare("mHC post" + tag, post.p, post_r.p, static_cast<std::size_t>(rows) * 16, 4);
       g.compare("mHC comb" + tag, comb.p, comb_r.p, static_cast<std::size_t>(rows) * 64, 4);
     }
+    // P2: the fused mixes (MIRAGE_V41_PREFILL_MHC_FUSED, default) vs the three
+    // kernels, bit for bit, at row counts around the 32-row group and 8-row batch.
+    Buffer pre2(max_rows * 16), post2(max_rows * 16), comb2(max_rows * 64);
+    for (int rows : {1, 7, 8, 9, 31, 32, 33, 41, max_rows}) {
+      if (rows > max_rows) continue;
+      for (int fused = 0; fused < 2; ++fused) {
+        if (setenv("MIRAGE_V41_PREFILL_MHC_FUSED", fused ? "1" : "0", 1) != 0) throw std::runtime_error("setenv");
+        CK(cudaMemsetAsync(fused ? pre2.p : pre.p, fused ? 0x00 : 0xff, pre.bytes, s));
+        CK(cudaMemsetAsync(scratch.p, 0x7f, scratch.bytes, s));
+        CK(pf::mhc_mixes(*k, hc.p, fn.as<float>(), sc.as<float>(), base.as<float>(), scratch.as<float>(),
+                         (fused ? pre2 : pre).as<float>(), (fused ? post2 : post).as<float>(),
+                         (fused ? comb2 : comb).as<float>(), rows, s));
+      }
+      unsetenv("MIRAGE_V41_PREFILL_MHC_FUSED");
+      CK(cudaStreamSynchronize(s));
+      const std::string tag = " fused vs three kernels rows=" + std::to_string(rows);
+      g.compare("mHC pre" + tag, pre2.p, pre.p, static_cast<std::size_t>(rows) * 16, 4);
+      g.compare("mHC post" + tag, post2.p, post.p, static_cast<std::size_t>(rows) * 16, 4);
+      g.compare("mHC comb" + tag, comb2.p, comb.p, static_cast<std::size_t>(rows) * 64, 4);
+    }
   }
   // RoPE twins vs glue per row (q copy to chunk-major + inverse in place, kv, index heads).
   {
