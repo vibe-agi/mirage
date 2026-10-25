@@ -168,6 +168,20 @@ class PrefillSession final {
   SpanResult span(std::span<const std::int64_t> tokens, bool verify);
   void commit(std::size_t accepted);
   SpanHead joint(std::span<const JointModelRow> rows);
+  // J1 (MIRAGE_V41_JOINT_VERIFY=2|3, TP4 span Windows): ONE verify span over
+  // the rows of 2.. banks (bank b: rows [offset, offset + rows) of `tokens` at
+  // its session position; JointVerifyDriver). Afterwards every bank's position
+  // is position + rows, provisional until joint_span_commit (mandatory, next).
+  // head: logits [total][vocab]; exports[b]: bank b's main_hidden rows.
+  struct JointSpanResult final {
+    SpanHead head{};
+    std::array<MainHiddenView, max_span_rows> exports{};
+  };
+  JointSpanResult joint_span(std::span<const JointSpanBank> banks, std::span<const std::int64_t> tokens);
+  // Bank b keeps rows < kept[b] (the span's order): position + kept[b].
+  void joint_span_commit(std::span<const std::size_t> kept);
+  // 0: joint verify spans are off.
+  [[nodiscard]] std::size_t joint_verify_banks() const noexcept;
   void poison_joint() noexcept;
   [[nodiscard]] bool joint_failed() const noexcept;
   [[nodiscard]] const JointDecodeStats& joint_stats() const noexcept;

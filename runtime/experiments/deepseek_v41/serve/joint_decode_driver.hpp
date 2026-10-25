@@ -33,6 +33,23 @@ struct JointModelRow final {
   std::uint64_t generation{}, position{};
   std::int64_t token{};
 };
+// J1 (MIRAGE_V41_JOINT_VERIFY=2|3): banks of a joint verify span, 0 off.
+// Every rank must use the same value (the hello's joint_verify bit).
+inline std::size_t joint_verify_configuration(std::size_t banks, const char* text = std::getenv("MIRAGE_V41_JOINT_VERIFY")) {
+  if (!text) return 0;
+  const std::string_view value(text);
+  if (value == "0") return 0;
+  if (value.size() != 1 || value[0] < '2' || value[0] > '3' || static_cast<std::size_t>(value[0] - '0') > banks)
+    throw std::runtime_error("MIRAGE_V41_JOINT_VERIFY must be 0, 2 or 3 (at most the resident banks)");
+  return static_cast<std::size_t>(value[0] - '0');
+}
+// J1: one bank's rows [offset, offset + rows) of a joint verify span: the
+// bank's inputs at its session position (generation: its native handle's).
+struct JointSpanBank final {
+  std::size_t slot{};
+  std::uint64_t generation{}, position{};
+  std::size_t rows{}, offset{};
+};
 // The service owns one mutable sequence. Copy/release BOTH raw table rows
 // before the caller submits the next history. Each table is weights then scales.
 template<class Service>
@@ -55,6 +72,23 @@ class JointModelPort : public ModelPort {
   virtual void joint_engram(std::uint32_t layer, RowInterval rows, CollectivePort&) = 0;
   virtual void joint_attention(std::uint32_t layer, std::size_t compact_row,
                                const JointModelRow&, CollectivePort&) = 0;
+  // ---- J1 joint verify span (JointVerifyDriver; defaults: unsupported) ----
+  // Before the span: per bank its journal (the attention calls save what its
+  // rows overwrite), its token-cache entries (saved, then the span's
+  // compressed tokens) and (rank 0) its Engram rows staged for joint_engram;
+  // the chunk is the compact rows [0, total).
+  virtual void joint_span_prepare(std::span<const JointSpanBank>, std::span<const std::int64_t>) {
+    throw std::runtime_error("joint verify spans are not supported by this port");
+  }
+  // Bank `index`'s attention of `layer` over its rows, on its own state.
+  virtual void joint_span_attention(std::uint32_t, std::size_t, CollectivePort&) {
+    throw std::runtime_error("joint verify spans are not supported by this port");
+  }
+  // After the span: bank b keeps rows < accepted[b] (journal restore of the
+  // rest and of its token-cache entries).
+  virtual void joint_span_rollback(std::span<const std::size_t>) {
+    throw std::runtime_error("joint verify spans are not supported by this port");
+  }
 };
 struct JointDecodeStats final {
   std::uint64_t calls{}, rows{}, failures{}, attention_calls{}, router_calls{}, router_rows{};
@@ -82,6 +116,39 @@ class JointDecodeDriver final {
   JointDecodeStats stats_{};
   bool failed_{};
   void release_oldest();
+};
+// J1: one verify forward over several banks' rows (each bank's rows at its
+// own position; the span's FFN through the serve's Windows, every layer):
+// embed, per layer the Engram rows of every row, the main_hidden export, each
+// bank's attention on its own state, then the w-row Window FFN of all rows,
+// and the span head over all rows. Every row is computed exactly (usable ==
+// w). run() leaves every bank's rows provisional; rollback() is mandatory
+// (nothing else may run on the banks in between). The banks' session
+// positions are the caller's (PrefillSession). Fails closed: any failure
+// aborts the collective and poisons the driver.
+struct JointVerifyStats final {
+  std::uint64_t calls{}, banks{}, rows{}, failures{};
+};
+class JointVerifyDriver final {
+ public:
+  JointVerifyDriver(const PrefillConfig&, JointModelPort&, CollectivePort&, std::size_t max_banks);
+  SpanHead run(std::span<const JointSpanBank> banks, std::span<const std::int64_t> tokens);
+  void rollback(std::span<const std::size_t> accepted);
+  [[nodiscard]] bool pending() const noexcept { return pending_; }
+  [[nodiscard]] bool healthy() const noexcept { return !failed_; }
+  [[nodiscard]] std::size_t max_banks() const noexcept { return max_banks_; }
+  [[nodiscard]] std::span<const JointSpanBank> banks() const noexcept { return {banks_.data(), count_}; }
+  [[nodiscard]] const JointVerifyStats& stats() const noexcept { return stats_; }
+ private:
+  const PrefillConfig& config_;
+  JointModelPort& model_;
+  CollectivePort& collective_;
+  std::size_t max_banks_;
+  std::array<JointSpanBank, max_span_rows> banks_{};
+  std::size_t count_{};
+  bool pending_{}, failed_{};
+  JointVerifyStats stats_{};
+  void fail() noexcept;
 };
 // Sampling owns the stable head until every draw succeeds; a last-row failure
 // poisons the whole exchange and cannot publish an earlier row's token.

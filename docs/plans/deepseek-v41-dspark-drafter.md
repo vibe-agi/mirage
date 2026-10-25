@@ -549,3 +549,48 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
     interval 8192 usually the turn checkpoint: up to the whole generated turn, uncancellable, on the next
     request's TTFT); it happens only after a cancel with carried rows plus a continuation keeping the whole
     history. `dspark_kept` counts carried rows a settle later drops (`settles` is the correction).
+- **J1 (joint verify across banks; branch `perf/j1-joint-tp4`).** *Done in code + CPU gates; 4-rank runs pending.*
+  - **Assessment of the TP2-era joint path** (`MIRAGE_V41_JOINT_ROWS`, `JointDecodeDriver`, cursor_v4
+    `advance_joint`): plain decode of one row per bank in one forward through the prefill kernels — one
+    V5 attention call per bank per layer (rows = 1, each re-reading the attention weights), the Lease-set
+    Expert path (not the M10 Windows), one shared head. Off at TP4 because `joint_rows_configuration`
+    refuses it with speculation on (DSpark refuses `JOINT_ROWS > 0`), `--joint-decode-gate` still requires
+    four banks (M5: three), and cursor_v4 disables run-ahead and M9c carry. At TP4 it would cost ~2 x 15 ms
+    attention + ~13 ms Window/head + ~10 ms glue ≈ 50-55 ms for 2 tokens (≈ 19 + 19 tok/s): below DSpark +
+    carry's 22 + 22. Dominated; not revived.
+  - **Joint verify (this stage)**: the replica (not the frontend) runs, for the slot whose step needs a
+    forward, ONE verify span over its DSpark rows and every other concurrently decoding slot's (passengers:
+    a live request with token work in the last `concurrent_window` events, drafts at its position anchored
+    on the token it feeds next, budget left). Per bank k by the throughput rule capped at 8 / banks - 1 rows
+    (k ≤ 3 for 2 banks, ≤ 1 for 3). Every bank keeps the accepted rows its request consumes (reach) and the
+    rows are carried (M9c `take_pending`), so the engine and frontend are unchanged (cursor_v3, run-ahead).
+    Wire: bank frames JOINT_VERIFY / JOINT_COMMIT (feature bit `joint_verify` = 128, needs dspark; the hello
+    must agree), followers check every bank's drafts and acceptance bound; the draft steps of every bank run
+    at the JOINT_COMMIT (M14's early step stays for single verifies). Model: `JointVerifyDriver` (embed, per
+    layer the Engram rows, the main_hidden export, each bank's V5 attention on its own state with its own
+    journal set, then the w-row Window FFN of all rows, one span head), `PrefillSession::joint_span /
+    joint_span_commit` (per-bank journal restore, token-cache restore, positions); the bridge serves each
+    bank's draft step from its rows of the span export. No kernel changes.
+  - **Exactness**: each bank's rows are bit-identical to a single-bank verify span of the same rows: its
+    attention runs with that span's arguments (state, position, rows; only the compact row offset differs),
+    and every other kernel is row-independent (Router rows, the multi-row Window — the M3b-moe gate's
+    per-row bit identity for w ∈ {1..8} —, finish, export, the BF16 head rows kernel: per-row FMA order
+    independent of the row count T ≥ 2); each row is drawn with its bank's sampling parameters at its
+    absolute position; acceptance and carry are the single-slot rules. CPU gate: interleaved joint sessions equal the
+    plain run's token streams, histories and drafter windows on every rank (greedy/sampled, run-ahead,
+    truncating, world 4 with M14, cancel + continue). The 4-rank identity run is the GPU gate.
+  - **Switch**: `MIRAGE_V41_JOINT_VERIFY=2|3` on every rank (default 0 = unchanged; needs SPECULATE=1 +
+    DSPARK=1, the span Windows, JOINT_ROWS=0, no MAIN_HIDDEN_TRACE). Ready log: `V4.1 J1 joint verify:
+    banks=N`, `v41_joint_verify_memory ... extra_device_bytes=` (one V5 journal set per extra bank); the
+    speculation summary adds `joint_verifies / joint_banks / joint_rows / joint_passenger_kept / joint_ms`.
+  - **Projection** (T(k) 38.9/47.8/53.0/55.4/69.6/64.3 ms incl. ~6 ms draft; span attention ~15 ms per bank,
+    fixed; Window at Σw = 8 independent rows ≈ 1.0 ms/layer): 2 sessions, k ≤ 3 each: ≈ 49 (w=4 verify) +
+    16 (union to w=8) + 15 (second bank's attention) + 2 (head/Engram) + 12 (two draft steps) ≈ 94 ms per
+    joint step for ~2.8 tokens per bank ⇒ ≈ 30 tok/s per session, ≈ 60 aggregate (today 22 + 22). Three
+    sessions with banks = 2 ≈ 20 each (≈ 60 aggregate; today 13 each); banks = 3 (k ≤ 1) ≈ 17 each.
+    One session: unchanged (no passenger).
+  - **Costs to watch**: every passenger holds carried rows, so a cancel + whole-history continuation on that
+    slot settles (replay from the best checkpoint ≤ consumed) — `settles` counts it. The per-bank attention
+    (one V5 launch set per bank per layer) is the remaining structural cost: a multi-bank attention launch
+    (per-row KV/position) would remove ~15 ms per extra bank; joint draft steps would save ~5 ms; a k rule
+    over T_joint(Σw) instead of each bank's own T(k).

@@ -22,6 +22,86 @@ void JointDecodeDriver::release_oldest() {
   std::move(live_.begin()+1,live_.begin()+live_count_,live_.begin());
   --live_count_;
 }
+JointVerifyDriver::JointVerifyDriver(const PrefillConfig& c, JointModelPort& m, CollectivePort& p,
+                                     std::size_t max_banks)
+    : config_(c), model_(m), collective_(p), max_banks_(max_banks) {
+  require(c.layers == 40 && c.layer_begin == 0 && c.boundary_role == BoundaryRole::full_model &&
+              c.world == p.world() && max_banks >= 2 && max_banks <= max_span_rows,
+          "joint verify driver configuration differs");
+}
+void JointVerifyDriver::fail() noexcept {
+  failed_ = true;
+  pending_ = false;
+  ++stats_.failures;
+  collective_.abort();  // the peers may wait in a collective this rank never reaches
+  try {
+    model_.synchronize();
+  } catch (...) {
+  }
+}
+SpanHead JointVerifyDriver::run(std::span<const JointSpanBank> banks, std::span<const std::int64_t> tokens) {
+  require(!failed_ && !pending_, "joint verify driver failed or has a provisional span");
+  require(banks.size() >= 2 && banks.size() <= max_banks_, "joint verify bank count differs");
+  std::size_t total = 0;
+  for (std::size_t b = 0; b < banks.size(); ++b) {
+    const auto& bank = banks[b];
+    require(bank.rows >= 1 && bank.offset == total && bank.generation != 0 &&
+                bank.position + bank.rows <= config_.max_positions,
+            "joint verify bank rows differ");
+    for (std::size_t j = 0; j < b; ++j) require(banks[j].slot != bank.slot, "duplicate joint verify bank");
+    total += bank.rows;
+  }
+  require(total == tokens.size() && total <= max_span_rows, "joint verify rows differ");
+  for (const auto token : tokens) require(token >= 0, "joint verify token invalid");
+  for (std::uint32_t layer = 0; layer < config_.layers; ++layer)
+    require(model_.window_layer(layer), "joint verify needs the span Windows at every layer");
+  ++stats_.calls;
+  stats_.banks += banks.size();
+  stats_.rows += total;
+  try {
+    model_.joint_span_prepare(banks, tokens);
+    const RowInterval compact{0, total};
+    model_.embed(compact, tokens, collective_);
+    for (std::uint32_t layer = 0; layer < config_.layers; ++layer) {
+      if (std::find(config_.engram_layers.begin(), config_.engram_layers.end(), layer) != config_.engram_layers.end())
+        model_.joint_engram(layer, compact, collective_);
+      // M6: every row is a full row; its hc is this layer's attention input here.
+      for (std::size_t third = 0; third < 3; ++third)
+        if (layer == main_hidden_layers[third]) model_.export_main_hidden(layer, compact, 0, third);
+      for (std::size_t b = 0; b < banks.size(); ++b) model_.joint_span_attention(layer, b, collective_);
+      model_.route_device(layer, compact);
+      model_.window(layer, compact);
+      model_.finish_window(layer, compact);
+    }
+    const auto head = model_.span_head(compact, total, collective_);
+    model_.synchronize();
+    model_.end_span();  // the Windows' status word (throws: fail closed)
+    require(head.usable_rows == total && head.logits.data != nullptr && head.logits.count != 0 &&
+                head.logits.count % total == 0 &&
+                head.row_stride_bytes >= head.logits.count / total * sizeof(float),
+            "joint verify head rows differ");
+    std::copy(banks.begin(), banks.end(), banks_.begin());
+    count_ = banks.size();
+    pending_ = true;
+    return head;
+  } catch (...) {
+    fail();
+    throw;
+  }
+}
+void JointVerifyDriver::rollback(std::span<const std::size_t> accepted) {
+  require(!failed_ && pending_ && accepted.size() == count_, "joint verify rollback without its span");
+  for (std::size_t b = 0; b < count_; ++b)
+    require(accepted[b] >= 1 && accepted[b] <= banks_[b].rows, "joint verify accepted rows differ");
+  try {
+    model_.joint_span_rollback(accepted);
+    model_.synchronize();
+  } catch (...) {
+    fail();
+    throw;
+  }
+  pending_ = false;
+}
 SpanHead JointDecodeDriver::run(std::span<const JointModelRow> rows) {
   require(!failed_ && !live_count_, "joint driver failed or has unfinished leases");
   require(!rows.empty() && rows.size() <= max_span_rows, "joint width differs");

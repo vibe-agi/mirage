@@ -40,6 +40,7 @@ static_assert(mirage::experiments::deepseek_v41::serve::max_span_rows == MIRAGE_
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <iostream>
 #include <ostream>
 #include <span>
@@ -379,6 +380,12 @@ class V41Model final : public JointModelPort {
       span_windows_ = inputs.span_windows;
       bind_span_windows(views);
     }
+    // J1 (MIRAGE_V41_JOINT_VERIFY=2|3): joint verify spans need the span
+    // Windows (full-model colsplit4 ranks); their extra journal sets come
+    // from allocate(). Without the Windows the switch fails closed here.
+    joint_verify_banks_ = joint_verify_configuration(session_.conversation_state_count());
+    check(joint_verify_banks_ == 0 || span_windows_ != nullptr,
+          "MIRAGE_V41_JOINT_VERIFY needs the span Windows (TP4 colsplit4, MIRAGE_V41_SPAN_WINDOWS != 0)");
     if(config_.boundary_role!=BoundaryRole::consumer) {
     embed_table_ = views.resident("resident.embed.weight.rank" + std::to_string(rank_), local_vocab() * hidden * 2);
     token_map_.resize(vocab);
@@ -497,6 +504,121 @@ class V41Model final : public JointModelPort {
     launch_attention(args);
   }
 
+  // ---- J1: the joint verify span (JointVerifyDriver) ----
+  [[nodiscard]] std::size_t joint_verify_banks() const noexcept { return joint_verify_banks_; }
+  void joint_span_prepare(std::span<const JointSpanBank> banks, std::span<const std::int64_t> tokens) override {
+    joint_head_ = false;
+    check(joint_verify_banks_ >= 2 && banks.size() >= 2 && banks.size() <= joint_verify_banks_ &&
+              !tokens.empty() && tokens.size() <= max_span_rows && !joint_journaling_ && !journaling_ &&
+              !verify_armed_,
+          "joint verify span differs from the configured banks");
+    std::size_t total = 0;
+    for (const auto& bank : banks) {
+      check(bank.slot < joint_bindings_.size() && bank.offset == total && bank.rows >= 1, "joint verify bank missing");
+      const auto native = session_.conversation_state(bank.slot);
+      check(native.handle.generation == bank.generation && native.position == bank.position &&
+                bank.position + bank.rows <= joint_bindings_[bank.slot].max_positions,
+            "joint verify bank descriptor stale or invalid");
+      total += bank.rows;
+    }
+    check(total == tokens.size(), "joint verify rows differ");
+    for (const auto token : tokens)
+      check(token >= 0 && static_cast<std::size_t>(token) < vocab, "token outside the vocabulary");
+    // The pinned staging (token cache, Engram) is reused: its last uploads landed.
+    if (engram_staged_pending_) cu(cuEventSynchronize(engram_staged_), "joint verify staging still in use");
+    cu(cuStreamSynchronize(stream_), "prefill stream failed");
+    for (std::size_t b = 0; b < banks.size(); ++b) {
+      const auto& bank = banks[b];
+      const auto& record = joint_bindings_[bank.slot];  // immutable record, never copied
+      for (std::size_t j = 0; j < bank.rows; ++j) {
+        const auto token = tokens[bank.offset + j];
+        pinned_cache_[bank.offset + j] = token_map_[static_cast<std::size_t>(token)];
+        tokens32_[bank.offset + j] = static_cast<std::int32_t>(token);
+      }
+      std::array<std::int64_t, 3> context{};
+      const auto look_back = static_cast<std::size_t>(std::min<std::uint64_t>(bank.position, 3));
+      if (record.token_cache != nullptr) {
+        if (look_back != 0)
+          cu(cuMemcpyDtoH(context.data(), reinterpret_cast<CUdeviceptr>(record.token_cache + (bank.position - look_back)),
+                          look_back * sizeof(std::int64_t)),
+             "joint verify token-cache look-back failed");
+        // The verify journal of the bank's token-cache entries, then the span's.
+        cu(cuMemcpyDtoDAsync(token_cache_save_ + bank.offset * sizeof(std::int64_t),
+                             reinterpret_cast<CUdeviceptr>(record.token_cache + bank.position),
+                             bank.rows * sizeof(std::int64_t), stream_),
+           "joint verify token-cache save failed");
+        cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(record.token_cache + bank.position),
+                             pinned_cache_ + bank.offset, bank.rows * sizeof(std::int64_t), stream_),
+           "joint verify token-cache upload failed");
+      }
+      if (service_ == nullptr) continue;  // ranks other than 0 add +0 to the rows
+      // Rank 0: the bank's Engram rows of both tables into the joint staging
+      // ([table][total weights | total scales]); the service holds one
+      // mutable sequence, so both tables are copied and released before the
+      // next bank's history is submitted.
+      std::string reason;
+      const std::span<const std::int32_t> ids(tokens32_.data() + bank.offset, bank.rows);
+      check(record.token_cache != nullptr
+                ? service_->submit_compressed(bank.position, std::span<const std::int64_t>(context).first(look_back),
+                                              ids, &reason)
+                : service_->submit(bank.position, {}, ids, &reason),
+            "joint verify Engram submit failed: " + reason);
+      for (std::size_t table = 0; table < 2; ++table) {
+        auto* base = pinned_engram_ + table * total * engram_raw_bytes;
+        check(service_->fill(table, bank.position, bank.rows, base + bank.offset * 6144,
+                             base + total * 6144 + bank.offset * 192, &reason),
+              "joint verify Engram fill failed: " + reason);
+        service_->release(table, bank.position + bank.rows);
+      }
+    }
+    begin_chunk({0, total});
+    std::copy(banks.begin(), banks.end(), joint_span_banks_.begin());
+    joint_span_count_ = banks.size();
+    joint_journaling_ = true;
+  }
+  void joint_span_attention(std::uint32_t layer, std::size_t index, CollectivePort& collective) override {
+    check(joint_journaling_ && index < joint_span_count_ && layer < layer_count, "joint verify attention differs");
+    const auto& bank = joint_span_banks_[index];
+    const auto& state = joint_bindings_[bank.slot].layers[layer];
+    auto args = attention_[layer];
+    args.window = state.window; args.kv_cache = state.kv_cache; args.index_cache = state.index_cache;
+    args.kv_tail = state.kv_tail; args.score_tail = state.score_tail; args.capacity = state.capacity;
+    args.position = static_cast<int>(bank.position);  // query owners derive from absolute P
+    args.rows = static_cast<int>(bank.rows);
+    args.project_rows = 0;
+    args.window_end = 0;
+    args = prepare_attention_rows(args, bank.offset, collective);
+    // V5 v5c: the call saves what the bank's rows overwrite; the same args roll it back.
+    args.journal = reinterpret_cast<void*>(joint_journal(index) + journal_at_[layer]);
+    args.journal_bytes = journal_bytes_[layer];
+    joint_verify_args_.at(index)[layer] = args;
+    launch_attention(args);
+  }
+  void joint_span_rollback(std::span<const std::size_t> accepted) override {
+    check(joint_journaling_ && accepted.size() == joint_span_count_, "joint verify rollback without its span");
+    for (std::size_t b = 0; b < joint_span_count_; ++b) {
+      const auto& bank = joint_span_banks_[b];
+      const auto kept = accepted[b];
+      check(kept >= 1 && kept <= bank.rows, "joint verify kept rows differ");
+      for (std::uint32_t layer = 0; layer < layer_count; ++layer)
+        rt(mirage_v41_prefill_journal_restore(&joint_verify_args_[b][layer], static_cast<int>(kept), stream_),
+           "V5 joint verify journal restore failed");
+      const auto& record = joint_bindings_[bank.slot];
+      if (record.token_cache != nullptr && kept < bank.rows)
+        cu(cuMemcpyDtoDAsync(reinterpret_cast<CUdeviceptr>(record.token_cache + bank.position + kept),
+                             token_cache_save_ + (bank.offset + kept) * sizeof(std::int64_t),
+                             (bank.rows - kept) * sizeof(std::int64_t), stream_),
+           "joint verify token-cache restore failed");
+    }
+    joint_journaling_ = false;
+    joint_span_count_ = 0;
+  }
+  [[nodiscard]] CUdeviceptr joint_journal(std::size_t index) const {
+    check(index < joint_verify_banks_ && (index == 0 || index - 1 < joint_journals_.size()),
+          "joint verify journal differs");
+    return index == 0 ? journal_ : joint_journals_[index - 1];
+  }
+
   ~V41Model() override {
     if (stream_) static_cast<void>(cuStreamSynchronize(stream_));
     for (auto* event : fences_)
@@ -510,6 +632,7 @@ class V41Model final : public JointModelPort {
       if (host) static_cast<void>(cuMemFreeHost(host));
     if (tokens_device_) static_cast<void>(cuMemFree(tokens_device_));
     if (journal_) static_cast<void>(cuMemFree(journal_));
+    for (const auto set : joint_journals_) static_cast<void>(cuMemFree(set));
     if (main_hidden_) static_cast<void>(cuMemFree(main_hidden_));
     if (span_scratch_) static_cast<void>(cuMemFree(span_scratch_));
     if (workspace_) static_cast<void>(cuMemFree(workspace_));
@@ -1091,6 +1214,19 @@ class V41Model final : public JointModelPort {
     const auto save_at = journal_total;
     cu(cuMemAlloc(&journal_, save_at + max_span_rows * sizeof(std::int64_t)), "verify journal allocation failed");
     token_cache_save_ = journal_ + save_at;
+    // J1: one more journal set per joint verify bank beyond the first (bank 0
+    // uses journal_; a joint span never overlaps a single verify span). The
+    // token-cache save above holds the joint span's <= max_span_rows rows.
+    joint_verify_args_.resize(joint_verify_banks_);
+    for (std::size_t bank = 1; bank < joint_verify_banks_; ++bank) {
+      CUdeviceptr set{};
+      cu(cuMemAlloc(&set, save_at), "joint verify journal allocation failed");
+      joint_journals_.push_back(set);
+    }
+    if (joint_verify_banks_ != 0)
+      std::cerr << "v41_joint_verify_memory rank=" << rank_ << " banks=" << joint_verify_banks_
+                << " journal_set_bytes=" << save_at << " extra_device_bytes=" << save_at * joint_journals_.size()
+                << std::endl;
     // M10: the span Window path's device scratch (Router logits, ids and
     // weights, the Window's two outputs, its status word, the node's
     // workspace): ~1.0 MB, outside the Package's prefill_workspace term like
@@ -1219,6 +1355,14 @@ class V41Model final : public JointModelPort {
   std::uint64_t verify_position_{};
   std::size_t verify_rows_{};
   bool verify_armed_{}, journaling_{}, joint_head_{};
+  // J1: the joint verify span's banks, their attention args per layer (the
+  // rollback's) and the journal sets of banks 1.. (bank 0: journal_).
+  std::size_t joint_verify_banks_{};
+  std::vector<CUdeviceptr> joint_journals_;
+  std::vector<std::array<MirageV41PrefillAttentionV1, layer_count>> joint_verify_args_;
+  std::array<JointSpanBank, max_span_rows> joint_span_banks_{};
+  std::size_t joint_span_count_{};
+  bool joint_journaling_{};
   // M10: the span's FFN through the serve's Windows (SpanWindowPort; null: the
   // set path). Per target layer the admitted span node and its operand
   // pointers; one device scratch (allocate()).
@@ -1774,6 +1918,7 @@ struct PrefillSession::Impl final {
       port.publish_state(bindings[0]);
     }
     if(!inputs.pipeline) port.cache_joint_bindings(bindings);
+    if(port.joint_verify_banks() >= 2) joint_verify.emplace(config, port, collective, port.joint_verify_banks());
     // Lever 1 (MIRAGE_V41_PREFILL_OVERLAP=1): Experts in arrival order; off by
     // default until measured (same bits either way).
     driver.set_overlap(inputs.pipeline?inputs.pipeline->activation().profile.at("scheduling").at("prefill_overlap").get<bool>():environment_switch("MIRAGE_V41_PREFILL_OVERLAP"));
@@ -1813,6 +1958,7 @@ struct PrefillSession::Impl final {
   SessionCheckpoints checkpoints;
   PrefillDriver driver;
   JointDecodeDriver joint_driver;
+  std::optional<JointVerifyDriver> joint_verify;  // J1: MIRAGE_V41_JOINT_VERIFY=2|3
   std::uint32_t rank;
   std::unique_ptr<PrefillTrace> trace;
   model::ModelSession& session;
@@ -1915,6 +2061,76 @@ SpanHead PrefillSession::joint(std::span<const JointModelRow> rows) {
     return result;
   } catch (...) { poison_joint(); throw; }
 }
+namespace {
+// J1: every bank of a joint verify span at `position(b)` (the native session
+// positions; the replica's bank snapshots follow them). Selection binds each
+// bank in turn; the incoming active bank is restored.
+template <class Position>
+void set_joint_positions(bool& busy, v4st::SessionStates& states, model::ModelSession& session,
+                         std::span<const JointSpanBank> banks, Position&& position) {
+  const auto incoming = states.active();
+  busy = false;  // private completion boundary: selection requires a ready binding
+  for (std::size_t b = 0; b < banks.size(); ++b) {
+    states.select(banks[b].slot);
+    session.set_position(position(b));
+  }
+  states.select(incoming);
+}
+}  // namespace
+
+std::size_t PrefillSession::joint_verify_banks() const noexcept {
+  return impl_->joint_verify ? impl_->joint_verify->max_banks() : 0;
+}
+
+PrefillSession::JointSpanResult PrefillSession::joint_span(std::span<const JointSpanBank> banks,
+                                                           std::span<const std::int64_t> tokens) {
+  check(impl_->config.boundary_role == BoundaryRole::full_model && impl_->joint_verify.has_value(),
+        "joint verify spans are not configured (MIRAGE_V41_JOINT_VERIFY)");
+  check(binding_ready() && !impl_->joint_verify->pending(), "joint verify binding is not ready");
+  for (const auto& bank : banks) {
+    check(bank.slot < impl_->bindings.size(), "joint verify slot invalid");
+    const auto state = impl_->session.conversation_state(bank.slot);
+    check(bank.generation == state.handle.generation && bank.position == state.position &&
+              bank.position + bank.rows <= state.max_positions,
+          "joint verify descriptor invalid");
+  }
+  impl_->external_busy = true;
+  try {
+    // The decode steps before this span are on the ModelRuntime's stream.
+    cu(cuCtxSynchronize(), "decode work before the joint verify span failed");
+    JointSpanResult result;
+    result.head = impl_->joint_verify->run(banks, tokens);
+    set_joint_positions(impl_->external_busy, impl_->states, impl_->session, banks,
+                        [&](std::size_t b) { return banks[b].position + banks[b].rows; });
+    const auto exported = impl_->port.main_hidden();
+    if (exported.data != nullptr)
+      for (std::size_t b = 0; b < banks.size(); ++b)
+        result.exports[b] = {static_cast<const std::byte*>(exported.data) + banks[b].offset * exported.row_stride_bytes,
+                             banks[b].rows, banks[b].position, exported.row_stride_bytes};
+    return result;
+  } catch (...) {
+    impl_->external_failed = true;
+    throw;
+  }
+}
+
+void PrefillSession::joint_span_commit(std::span<const std::size_t> kept) {
+  check(impl_->joint_verify.has_value() && impl_->joint_verify->pending(), "joint verify commit without its span");
+  const auto span = impl_->joint_verify->banks();
+  std::array<JointSpanBank, max_span_rows> banks{};
+  std::copy(span.begin(), span.end(), banks.begin());
+  check(kept.size() == span.size(), "joint verify commit bank count differs");
+  impl_->external_busy = true;
+  try {
+    impl_->joint_verify->rollback(kept);
+    set_joint_positions(impl_->external_busy, impl_->states, impl_->session, {banks.data(), span.size()},
+                        [&](std::size_t b) { return banks[b].position + kept[b]; });
+  } catch (...) {
+    impl_->external_failed = true;
+    throw;
+  }
+}
+
 void PrefillSession::poison_joint() noexcept {
   impl_->external_failed=true;
   impl_->collective.abort();

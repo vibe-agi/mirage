@@ -2340,7 +2340,8 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
                                 prefill::PrefillSession& prefill, v4s::TokenSampler& sampler,
                                 std::vector<prefill::CheckpointTarget>& targets, const Fail& fail,
                                 RouteLog* route_log, prefill::ResidentMetrics* metrics,
-                                MainHiddenSink* sink = nullptr, dspark::DrafterBridge* bridge = nullptr) {
+                                MainHiddenSink* sink = nullptr, dspark::DrafterBridge* bridge = nullptr,
+                                std::size_t joint_verify_banks = 0) {
   tp2::ReplicaHooks hooks;
   hooks.label = "V4.1";
   // exp8: the post-step health round trip of the session star every 16th
@@ -2471,6 +2472,70 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
       throw;
     }
   };
+  // ---- J1 (MIRAGE_V41_JOINT_VERIFY=2|3): one verify span over several banks'
+  // DSpark rows (PrefillSession::joint_span); every row's token drawn by the
+  // M7 sampler with its bank's parameters at its absolute position; each
+  // bank's main_hidden rows noted for the JOINT_COMMIT's draft steps. Every
+  // rank installs them (feature bit joint_verify; rank 0 enables it).
+  if (joint_verify_banks >= 2) {
+    require(bridge != nullptr && sink == nullptr, "J1 joint verify needs the DSpark drafter and no main_hidden trace");
+    hooks.joint_verify = [&prefill, &sampler, &session, &fail, bridge](
+                             std::span<const tp2::ReplicaJointVerifyBank> banks) {
+      try {
+        require(banks.size() >= 2 && banks.size() <= prefill::max_span_rows, "J1 joint verify bank count differs");
+        std::array<prefill::JointSpanBank, prefill::max_span_rows> spans{};
+        std::array<std::int64_t, prefill::max_span_rows> tokens{};
+        std::size_t total = 0;
+        for (std::size_t b = 0; b < banks.size(); ++b) {
+          const auto& bank = banks[b];
+          require(!bank.inputs.empty() && total + bank.inputs.size() <= prefill::max_span_rows,
+                  "J1 joint verify rows exceed the span");
+          spans[b] = {bank.slot, session.conversation_state(bank.slot).handle.generation, bank.position,
+                      bank.inputs.size(), total};
+          std::copy(bank.inputs.begin(), bank.inputs.end(), tokens.begin() + static_cast<std::ptrdiff_t>(total));
+          total += bank.inputs.size();
+        }
+        const auto result = prefill.joint_span({spans.data(), banks.size()}, {tokens.data(), total});
+        const auto& head = result.head;
+        require(head.usable_rows == total && head.logits.count == total * vocab &&
+                    head.row_stride_bytes == vocab * sizeof(float),
+                "J1 joint verify logits differ");
+        std::vector<std::vector<std::int64_t>> drawn(banks.size());
+        for (std::size_t b = 0; b < banks.size(); ++b) {
+          const auto settings =
+              banks[b].sampling ? v4s::decode_sampling(banks[b].sampling->data()) : v4s::SamplingSettings{};
+          for (std::size_t j = 0; j < spans[b].rows; ++j) {
+            model::BufferView view{};
+            view.device = const_cast<std::byte*>(static_cast<const std::byte*>(head.logits.data) +
+                                                 (spans[b].offset + j) * head.row_stride_bytes);
+            view.bytes = vocab * sizeof(float);
+            view.dtype = mirage::ScalarType::fp32;
+            view.rank = 2;
+            view.shape[0] = 1;
+            view.shape[1] = static_cast<std::int64_t>(vocab);
+            view.element_strides[0] = static_cast<std::int64_t>(vocab);
+            view.element_strides[1] = 1;
+            drawn[b].push_back(sampler.draw(view, settings, spans[b].position + j + 1));
+          }
+        }
+        // M9b: the drafter reads each bank's rows 0 .. kept-1 after the JOINT_COMMIT.
+        bridge->note_joint_begin();
+        for (std::size_t b = 0; b < banks.size(); ++b) bridge->note_joint(banks[b].slot, result.exports[b]);
+        return drawn;
+      } catch (const std::exception& error) {
+        fail(std::string("joint verify failed: ") + error.what());
+        throw;
+      }
+    };
+    hooks.joint_commit = [&prefill, &fail](std::span<const std::size_t> kept) {
+      try {
+        prefill.joint_span_commit(kept);
+      } catch (const std::exception& error) {
+        fail(std::string("joint verify commit failed: ") + error.what());
+        throw;
+      }
+    };
+  }
   // ---- M9b: the DSpark drafter's hooks (draft / draft_truncate / draft_fork /
   // draft_clear): every rank with the drafter advertises feature bit dspark;
   // rank 0 turns drafting on after the hello (run_session).
@@ -2822,8 +2887,21 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   }
   require(!(speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark) || bridge != nullptr,
           "MIRAGE_V41_DRAFTER=dspark needs the DSpark drafter (MIRAGE_V41_DSPARK=1) on this rank");
+  // J1 (MIRAGE_V41_JOINT_VERIFY=2|3, default 0): joint verifies of the
+  // concurrently decoding banks' DSpark rows; needs DSpark drafting, the span
+  // Windows (the prefill session configured the journals), no joint decode,
+  // no main_hidden trace. Every rank must agree (the hello's feature bit).
+  const auto joint_verify_banks = prefill::joint_verify_configuration(session.conversation_state_count());
+  if (joint_verify_banks != 0) {
+    require(speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark && bridge != nullptr,
+            "MIRAGE_V41_JOINT_VERIFY needs MIRAGE_V41_SPECULATE=1 with the DSpark drafter (MIRAGE_V41_DSPARK=1)");
+    require(joint_limit == 0 && sink == nullptr && resident,
+            "MIRAGE_V41_JOINT_VERIFY excludes MIRAGE_V41_JOINT_ROWS and MIRAGE_V41_MAIN_HIDDEN_TRACE");
+    require(prefill.joint_verify_banks() == joint_verify_banks,
+            "MIRAGE_V41_JOINT_VERIFY: the prefill session has no joint verify driver (span Windows)");
+  }
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
-                             rank.route_log.get(), metrics.get(), sink.get(), bridge.get());
+                             rank.route_log.get(), metrics.get(), sink.get(), bridge.get(), joint_verify_banks);
   prefill::configure_speculation(hooks, speculation, spec_fault,
                                  [&prefill](bool all) { prefill.set_spec_fault_all(all); });
   if (resident) {
@@ -2935,6 +3013,9 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
       replica.enable_dspark(speculation.dspark);
       // M14: the negotiated bank (every rank agreed in the hello).
       std::cerr << "V4.1 DSpark: follower_ahead=" << (replica.draft_ahead() ? 1 : 0) << std::endl;
+      // J1: fails closed unless every rank advertised the joint verify hooks.
+      if (joint_verify_banks != 0) replica.enable_joint_verify(joint_verify_banks);
+      std::cerr << "V4.1 J1 joint verify: banks=" << replica.joint_verify_banks() << std::endl;
     }
     warm_up_session(replica);
     if (rank.group_target) {

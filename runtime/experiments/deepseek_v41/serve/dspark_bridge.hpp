@@ -31,6 +31,7 @@
 #include "../../../modules/tp2_serving/session_replica.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -113,9 +114,11 @@ class DrafterBridge final {
     require(view.device != nullptr && view.dtype == mirage::ScalarType::bf16 && view.bytes == width * 2,
             "the session's main_hidden port differs from the drafter's width");
     last_ = Export{view.device, 1, position, width * 2};
+    joint_.fill(Export{});
   }
   // A prefill run or verify span exported `view` (its first_position and rows set).
   void note_rows(const MainHiddenView& view) {
+    joint_.fill(Export{});
     if (view.data == nullptr || view.rows == 0) {
       last_ = Export{};
       return;
@@ -124,6 +127,20 @@ class DrafterBridge final {
     require(view.row_stride_bytes % 2 == 0 && view.row_stride_bytes >= width * 2,
             "the exported main_hidden row stride differs from the drafter's width");
     last_ = Export{view.data, view.rows, view.first_position, view.row_stride_bytes};
+  }
+  // J1: a joint verify span exported bank `slot`'s rows (`view`, its first
+  // position the bank's); the JOINT_COMMIT's draft step of that slot reads
+  // them (once). Call note_joint_begin() first: the span replaced every export.
+  void note_joint_begin() {
+    last_ = Export{};
+    joint_.fill(Export{});
+  }
+  void note_joint(std::size_t slot, const MainHiddenView& view) {
+    require(slot < joint_.size() && view.data != nullptr && view.rows != 0, "joint main_hidden export differs");
+    const auto width = drafter_.geometry().main_hidden_width;
+    require(view.row_stride_bytes % 2 == 0 && view.row_stride_bytes >= width * 2,
+            "the exported main_hidden row stride differs from the drafter's width");
+    joint_[slot] = Export{view.data, view.rows, view.first_position, view.row_stride_bytes};
   }
   [[nodiscard]] bool has_export() const noexcept { return last_.data != nullptr; }
 
@@ -138,11 +155,15 @@ class DrafterBridge final {
     // Near the Plan's last positions the window cannot take the rows: skip
     // (deterministic on every rank; the drafts are never bit-gated).
     if (request.anchor > geometry.max_positions - rows) return reply;
-    require(last_.data != nullptr && last_.first_position <= first &&
-                first - last_.first_position < last_.rows && first + rows <= last_.first_position + last_.rows,
+    // J1: a joint verify's bank reads its own rows of the span's export.
+    const bool joint = request.slot < joint_.size() && joint_[request.slot].data != nullptr;
+    const Export source = joint ? joint_[request.slot] : last_;
+    if (joint) joint_[request.slot] = Export{};
+    require(source.data != nullptr && source.first_position <= first &&
+                first - source.first_position < source.rows && first + rows <= source.first_position + source.rows,
             "the committed rows are not the target's last main_hidden export");
-    const auto* base = static_cast<const std::byte*>(last_.data) +
-                       static_cast<std::size_t>(first - last_.first_position) * last_.row_stride_bytes;
+    const auto* base = static_cast<const std::byte*>(source.data) +
+                       static_cast<std::size_t>(first - source.first_position) * source.row_stride_bytes;
     const auto begin = timing_.on ? Timing::Clock::now() : Timing::Clock::time_point{};
     if (fence_) fence_();
     const auto fenced = timing_.on ? Timing::Clock::now() : begin;
@@ -152,7 +173,7 @@ class DrafterBridge final {
     step.anchor_token = request.token;
     step.main_hidden = base;
     step.rows = rows;
-    step.row_stride = last_.row_stride_bytes / 2;
+    step.row_stride = source.row_stride_bytes / 2;
     step.on_host = false;
     DraftStepTiming split;
     const auto result = drafter_.draft_step(step, timing_.on ? &split : nullptr);
@@ -218,6 +239,7 @@ class DrafterBridge final {
   std::function<void()> fence_;
   Fail fail_;
   Export last_;
+  std::array<Export, 8> joint_{};  // J1: per slot, the joint verify span's rows
   Timing timing_;
   struct Saved final {
     std::size_t slot{};
