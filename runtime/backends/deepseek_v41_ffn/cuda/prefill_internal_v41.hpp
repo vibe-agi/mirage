@@ -212,7 +212,18 @@ struct WoArgs {
   void* collective;
   mirage::backends::deepseek_v41_ffn::V41AttentionProfile attention_profile{
       mirage::backends::deepseek_v41_ffn::V41AttentionProfile::september_v1};
+  // P1 BF16 partial gather (world 4, rows > kWoGatherMinRows; see wo()): the
+  // in-place all-gather hook, this rank, and scratch for one chunk's
+  // rank-major [4][n][5120] BF16 partials (nullptr: the FP32 R4 all-reduce).
+  MirageV41AllGather all_gather{};
+  int rank{};
+  void* gather_staging{};
+  std::size_t gather_staging_bytes{};
+  int gather_chunk_rows{};  // rows per gather (0: all rows)
 };
+// The smallest span that gathers (verify spans of <= 8 rows keep the FP32
+// all-reduce).
+inline constexpr int kWoGatherMinRows = 9;
 cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
 // M10-3: wo_a at 2..8 rows with the x chunks staged in shared memory
 // (cuda/prefill_wo_a_rows_v41.cuh; bits = mirage_v41_wo_a_fp8_rows_groups,

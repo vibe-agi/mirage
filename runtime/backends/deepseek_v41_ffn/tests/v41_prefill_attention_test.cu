@@ -2772,6 +2772,174 @@ void bench_small(const MirageV41Prefill* k) {
     }
 }
 
+// P1 gate: WO-A / WO-B of four TP4 ranks (host threads, loopback hooks) with
+// the BF16 partial gather (MIRAGE_V41_PREFILL_WO_B_GATHER=1, the prefill
+// default at world 4) against the FP32 R4 all-reduce path (=0): every rank's
+// output bytes equal, and equal across ranks. The R4 hook folds on the host
+// (acc = x0, acc += x_r in rank order, IEEE round to nearest: r4_fold.hpp).
+struct Loop4 {
+  std::mutex mutex;
+  std::condition_variable changed;
+  void* data[4]{};
+  int arrived{};
+  std::uint64_t round{};
+  std::atomic<int> gathers{0}, reduces{0};
+  void meet(std::unique_lock<std::mutex>& lock) {
+    const auto current = round;
+    if (++arrived == 4) {
+      arrived = 0;
+      ++round;
+      changed.notify_all();
+      return;
+    }
+    changed.wait(lock, [&] { return round != current; });
+  }
+};
+struct Loop4Rank {
+  Loop4* loop;
+  int rank;
+};
+bool loop4_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream_t stream) {
+  auto& self = *static_cast<Loop4Rank*>(opaque);
+  ++self.loop->gathers;
+  if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+  std::unique_lock lock(self.loop->mutex);
+  self.loop->data[self.rank] = data;
+  self.loop->meet(lock);
+  void* sources[4];
+  for (int r = 0; r < 4; ++r) sources[r] = self.loop->data[r];
+  lock.unlock();
+  bool ok = true;
+  for (int r = 0; r < 4; ++r)
+    if (r != self.rank)
+      ok = ok && cudaMemcpyAsync(static_cast<unsigned char*>(data) + r * part_bytes,
+                                 static_cast<const unsigned char*>(sources[r]) + r * part_bytes, part_bytes,
+                                 cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+  ok = cudaStreamSynchronize(stream) == cudaSuccess && ok;
+  lock.lock();
+  self.loop->meet(lock);
+  return ok;
+}
+bool loop4_reduce(void* opaque, void* data, std::size_t count, int dtype, cudaStream_t stream) {
+  auto& self = *static_cast<Loop4Rank*>(opaque);
+  ++self.loop->reduces;
+  if (dtype != 1 || cudaStreamSynchronize(stream) != cudaSuccess) return false;
+  std::unique_lock lock(self.loop->mutex);
+  self.loop->data[self.rank] = data;
+  self.loop->meet(lock);
+  void* sources[4];
+  for (int r = 0; r < 4; ++r) sources[r] = self.loop->data[r];
+  lock.unlock();
+  std::vector<float> parts(4 * count), sum(count);
+  bool ok = true;
+  for (int r = 0; r < 4; ++r)
+    ok = ok && cudaMemcpy(parts.data() + r * count, sources[r], count * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+  for (std::size_t i = 0; i < count; ++i) {
+    volatile float acc = parts[i];
+    for (int r = 1; r < 4; ++r) acc = acc + parts[r * count + i];
+    sum[i] = acc;
+  }
+  lock.lock();
+  self.loop->meet(lock);  // every rank read every partial
+  lock.unlock();
+  ok = ok && cudaMemcpy(data, sum.data(), count * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+  lock.lock();
+  self.loop->meet(lock);
+  return ok;
+}
+
+void wo_gather_gates(Gates& g, const MirageV41Prefill* k) {
+  using mirage::backends::deepseek_v41_ffn::V41AttentionProfile;
+  constexpr int max_rows = 1100;
+  struct RankBuffers {
+    Buffer wo_a{2ULL * 1024 * 4096}, wo_a_scale{64 * 128}, wo_b{5120ULL * 2048}, wo_b_scale{160 * 64};
+    Buffer input{max_rows * 8192ULL * 2}, o{max_rows * 8192ULL * 2};
+    Buffer lora{max_rows * 2048ULL * 2}, fp8{max_rows * 2048ULL}, scale{max_rows * 64ULL};
+    Buffer partial{max_rows * 5120ULL * 2}, partial32{max_rows * 5120ULL * 4};
+    Buffer gemm{pf::fp8_gemm_scratch_bytes(max_rows, 4096)}, staging{max_rows * 65536ULL};
+    Buffer out_fp32{max_rows * 5120ULL * 2}, out_gather{max_rows * 5120ULL * 2};
+  };
+  std::vector<std::unique_ptr<RankBuffers>> ranks;
+  for (int r = 0; r < 4; ++r) {
+    ranks.push_back(std::make_unique<RankBuffers>());
+    auto& b = *ranks.back();
+    rand_fp8(b.wo_a.p, b.wo_a.bytes, 911 + r, 2.0F);
+    rand_u8(b.wo_a_scale.p, b.wo_a_scale.bytes, 921 + r, 118, 121);
+    rand_fp8(b.wo_b.p, b.wo_b.bytes, 931 + r, 2.0F);
+    rand_u8(b.wo_b_scale.p, b.wo_b_scale.bytes, 941 + r, 118, 121);
+    rand_bf16(b.input.p, max_rows * 8192ULL, 951 + r, -2.0F, 2.0F);
+  }
+  for (const auto profile : {V41AttentionProfile::flash_1017_v1, V41AttentionProfile::september_v1})
+    for (const int rows : {9, 17, 300, 512, 513, 1100})
+    for (const bool whole : {false, true}) {
+      const int chunk_rows = whole ? rows : 512;
+      for (const int gather : {0, 1}) {
+        setenv("MIRAGE_V41_PREFILL_WO_B_GATHER", gather ? "1" : "0", 1);
+        Loop4 loop;
+        std::array<Loop4Rank, 4> hooks{{{&loop, 0}, {&loop, 1}, {&loop, 2}, {&loop, 3}}};
+        std::array<cudaError_t, 4> status{};
+        auto run = [&](int r) {
+          CK(cudaSetDevice(0));
+          auto& b = *ranks[r];
+          cudaStream_t s{};
+          CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+          CK(cudaMemcpyAsync(b.o.p, b.input.p, static_cast<std::size_t>(rows) * 8192 * 2, cudaMemcpyDeviceToDevice, s));
+          CK(cudaMemsetAsync(b.staging.p, 0x5a, b.staging.bytes, s));
+          pf::WoArgs a{};
+          a.rows = rows;
+          a.groups = 2;
+          a.o = b.o.p;
+          a.wo_a = b.wo_a.p;
+          a.wo_a_scale = b.wo_a_scale.p;
+          a.wo_b = b.wo_b.p;
+          a.wo_b_scale = b.wo_b_scale.p;
+          a.o_lora = b.lora.p;
+          a.o_fp8 = b.fp8.p;
+          a.o_scale = b.scale.p;
+          a.partial = b.partial.p;
+          a.partial32 = b.partial32.as<float>();
+          a.gemm_scratch = b.gemm.p;
+          a.out = gather ? b.out_gather.p : b.out_fp32.p;
+          a.all_reduce = loop4_reduce;
+          a.all_gather = loop4_gather;
+          a.collective = &hooks[r];
+          a.rank = r;
+          a.gather_staging = b.staging.p;
+          a.gather_staging_bytes = static_cast<std::size_t>(rows) * 65536;
+          a.gather_chunk_rows = whole ? 0 : 512;
+          a.attention_profile = profile;
+          status[r] = pf::wo(*k, a, s);
+          CK(cudaStreamSynchronize(s));
+          CK(cudaStreamDestroy(s));
+        };
+        std::vector<std::thread> threads;
+        for (int r = 1; r < 4; ++r) threads.emplace_back(run, r);
+        run(0);
+        for (auto& t : threads) t.join();
+        for (int r = 0; r < 4; ++r)
+          g.record("wo gather=" + std::to_string(gather) + " rows=" + std::to_string(rows) + " rank " +
+                       std::to_string(r) + " status",
+                   status[r] == cudaSuccess ? 0 : 1, 1);
+        // The path under test ran: gathers only (4 ranks x chunks) or reductions only.
+        const int chunks = (rows + chunk_rows - 1) / chunk_rows;
+        g.record("wo gather=" + std::to_string(gather) + " rows=" + std::to_string(rows) + " path",
+                 gather ? (loop.gathers == 4 * chunks && loop.reduces == 0 ? 0 : 1)
+                        : (loop.reduces == 4 && loop.gathers == 0 ? 0 : 1),
+                 1);
+      }
+      unsetenv("MIRAGE_V41_PREFILL_WO_B_GATHER");
+      const auto bytes = static_cast<std::size_t>(rows) * 5120 * 2;
+      const std::string label = "wo TP4 profile=" + std::to_string(static_cast<std::uint32_t>(profile)) +
+                                " rows=" + std::to_string(rows) + (whole ? " whole" : " chunks of 512");
+      for (int r = 0; r < 4; ++r) {
+        g.compare(label + " rank " + std::to_string(r) + " BF16 gather == FP32 R4", ranks[r]->out_gather.p,
+                  ranks[r]->out_fp32.p, bytes);
+        if (r != 0) g.compare(label + " rank " + std::to_string(r) + " == rank 0", ranks[r]->out_gather.p,
+                              ranks[0]->out_gather.p, bytes);
+      }
+    }
+}
+
 // Verify-span attention at TP world 4 (M10-2): one rank (`rank`), no-op
 // collectives, one span of w full rows per layer at p0, per layer kind. Per
 // (layer, p0, w): the call's stream time as launched (eager, host launch gaps
@@ -3082,6 +3250,7 @@ int main(int argc, char** argv) {
   bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
        verify = false, small_bench = false, span_bench = false, prefill_bench = false;
   int prefill_rows = 4096;
+  bool wo_gather = false;
   std::vector<int> prefill_ranks{0, 1, 2, 3};
   int span_rank = 0;
   std::vector<int> span_p0s, span_widths;
@@ -3099,6 +3268,7 @@ int main(int argc, char** argv) {
     else if (a == "--bench-small") small_bench = true, components = layers = anchor = false;
     else if (a == "--bench-span") span_bench = true, components = layers = anchor = false;
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
+    else if (a == "--wo-gather") wo_gather = true, components = layers = anchor = false;
     else if (a.rfind("--prefill-rows=", 0) == 0) prefill_rows = std::stoi(a.substr(15));
     else if (a.rfind("--prefill-ranks=", 0) == 0) prefill_ranks = parse_list(a.substr(16));
     else if (a.rfind("--span-rank=", 0) == 0) span_rank = std::stoi(a.substr(12));
@@ -3138,6 +3308,7 @@ int main(int argc, char** argv) {
     Gates g;
     std::printf("Indexer ops: %s\n", kOpsName);
     if (components) component_gates(g, k, d, quick);
+    if (components || wo_gather) wo_gather_gates(g, k);
     if(joint_components) {
       // Joint attention is intentionally one row per history with one reused
       // workspace. Exercise distinct synthetic banks at both parity/owner

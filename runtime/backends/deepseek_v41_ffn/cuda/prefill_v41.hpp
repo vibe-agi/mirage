@@ -212,6 +212,9 @@ typedef struct MirageV41PrefillAttentionV1 {
       mirage::backends::deepseek_v41_ffn::V41AttentionProfile::september_v1};
   // The world-4 fused scorers (required at world 4 index sources with full rows).
   const MirageV41IndexerWorldOps* indexer_world{};
+  // P1 (world 4): rows per all-gather of the BF16 WO-B partials (0: the whole
+  // span in one gather; the caller bounds it by its collective's capacity).
+  int wo_gather_rows{};
 } MirageV41PrefillAttentionV1;
 
 // Workspace bytes of one span of <= max_rows rows at `layer` (O(1) in the

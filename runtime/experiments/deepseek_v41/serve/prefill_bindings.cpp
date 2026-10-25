@@ -363,7 +363,13 @@ class V41Model final : public JointModelPort {
         world_(config.world),
         stream_(stream),
         config_(config),
-        layout_(chunk_layout(config, workspace_model)) {
+        layout_(chunk_layout(config, workspace_model)),
+        // P1: a gathered WO-B chunk's per-rank part must fit one call of the
+        // collective (max_words, 0 = unbounded: the whole span at once).
+        wo_gather_rows_(inputs.collectives.max_words == 0
+                            ? 0
+                            : static_cast<int>(std::max<std::size_t>(
+                                  32, inputs.collectives.max_words * 4 / (hidden * 2) / 32 * 32))) {
     check(config_.layers == layer_count && config_.super_chunk_rows <= MIRAGE_V41_PREFILL_MAX_ROWS &&
               config_.sub_chunk_rows <= config_.super_chunk_rows && world_ >= 1 && vocab % world_ == 0 &&
               rank_ < world_,
@@ -660,6 +666,7 @@ class V41Model final : public JointModelPort {
     args.collective = &collective;
     args.indexer = &indexer_;
     args.indexer_world = world_ == 2 ? nullptr : &indexer_world_;
+    args.wo_gather_rows = wo_gather_rows_;
     return args;
   }
 
@@ -1182,6 +1189,7 @@ class V41Model final : public JointModelPort {
   CUstream stream_;
   PrefillConfig config_;
   ChunkLayout layout_;
+  int wo_gather_rows_{};
   RowInterval chunk_{};
   CUdeviceptr workspace_{}, tokens_device_{};
   std::int64_t* pinned_tokens_{};
