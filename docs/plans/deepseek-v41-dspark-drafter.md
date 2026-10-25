@@ -640,3 +640,22 @@ python3 dspark_reference.py compare drafts.pt native_drafts.pt
     (one V5 launch set per bank per layer) is the remaining structural cost: a multi-bank attention launch
     (per-row KV/position) would remove ~15 ms per extra bank; joint draft steps would save ~5 ms; a k rule
     over T_joint(Σw) instead of each bank's own T(k).
+- **J2 (multi-bank span attention; branch `perf/j2-multibank-attention`).** *Done in code + GPU/CPU gates; 4-rank run pending.*
+  - `mirage_v41_prefill_attention_banks` (prefill_v41.hpp) runs a joint span's layer as one call. mHC, wkv, q_a,
+    q_b, wo_a, wo_b and the compressor projections run once over the concatenated rows, with one WO-B all-reduce
+    (the P1 gather above 8 rows). Each bank keeps its own journal, ring assembly and commit, RoPE positions,
+    compressor state, Indexer (keys, owner runs, prefix rule, lists gather) and sparse attention.
+    `JointModelPort::joint_span_attention_banks` is used by `JointVerifyDriver` when the port offers it.
+  - Exactness: every bank's rows, state, journal and restore are bit-identical to its single-bank call.
+    Gate: `v41_prefill_attention_test --multibank`, one GPU plus four Loop4 TP4 ranks, totals 2..16 rows
+    (3007/0). The quick subset also runs under `--components`. `--verify` disables `--components`, so it does
+    not run this gate.
+  - Bench, rank 0, 2 banks x 4 rows, 40-layer mix, prefix regime: 29.3 -> 16.6 ms. Predicted joint_ms 90 -> ~76
+    (also one fewer FP32 all-reduce per layer) and ~27 tok/s per session (was 23.5).
+  - Switch: on by default with joint verify. `MIRAGE_V41_JOINT_ATTENTION_BANKS=0` restores J1's per-bank calls.
+    The value must be the same on every rank, because it changes the collective sequence. Each rank logs
+    `V4.1 J2 joint attention: rank=r banks_call=1`. No extra device memory: the workspace lives in the phase
+    region and is checked at start.
+  - Not done: index_q and the lists gather are still per bank at index sources (8 layers, long context). Row
+    cap above 8 is not worth it: 12-16 rows cost ~+115 us/layer in attention (the few-row kernels fall back),
+    and the Window is bounded at w <= 8 at ~55-60 us/row. Against that, the cap costs only ~0.35 tokens per bank.
