@@ -18,7 +18,8 @@
 // Without CED project_rows = window_end = 0 (every row full).
 //
 // Indexer query split (S5, docs/plans/deepseek-v41-long-context.md section 10):
-// the full row at absolute position p is scored by rank owner(p) = (p / 2048) % world
+// the full row at absolute position p is scored by rank owner(p) = (p / B) % world
+// (B = 2048 at world 2, 1024 at world 4: MIRAGE_V41_PREFILL_INDEXER_BLOCK)
 // at every index source, every span and with CED or not. The owner computes the index q and weights of all 32
 // index heads (every rank's share, each with that rank's decode arithmetic), the
 // official all-reduced score with V4's fused scorer, layer 20's candidate blocks

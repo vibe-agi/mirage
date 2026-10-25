@@ -162,8 +162,9 @@ struct IndexerArgs {
   void* collective;
 };
 // The most full rows one rank owns among `rows` consecutive positions
-// (owner(p) = (p / 2048) % world): 2,048 for spans of 4,096 rows; at most the
-// world-2 count.
+// (owner(p) = (p / B) % world, B = owner_block(world)): 2,048 (world 2) / 1,024
+// (world 4) for spans of 4,096 rows; at most the world-2 count. 0 for an
+// invalid MIRAGE_V41_PREFILL_INDEXER_BLOCK.
 int indexer_owned_rows(int rows, int world);
 // The Indexer's score region: the capped score tile, or the lists gather staging
 // [world][owned][512] int32 if that is larger (the maximum over worlds 2 and 4).

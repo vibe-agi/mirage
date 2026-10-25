@@ -3236,6 +3236,73 @@ void bench_prefill(const MirageV41Prefill* k, const std::vector<int>& ranks, con
   }
 }
 
+// P1 owner-block probe (--owner-dump): world-4 geometry on one GPU (no hooks:
+// the one-GPU Indexer scores the rows of every owner, run by run in the
+// owner's grouping), index-source chains [2, 3] and [20, 21, 24] over spans of
+// 4,096 rows at p0 where the 2,048- and 1,024-row owner blocks group the rows
+// differently. Prints one FNV-1a digest per output / state array; run once
+// with MIRAGE_V41_PREFILL_INDEXER_BLOCK=2048 and once with 1024 (default):
+// equal digest lines mean the per-row results do not depend on the owner
+// grouping (tiles and selection batches follow the runs).
+void owner_dump(const MirageV41Prefill* k) {
+  const std::vector<std::vector<int>> chains = {{2, 3}, {20, 21, 24}};
+  const int span_rows = 4096;
+  const auto r = static_cast<std::size_t>(span_rows);
+  for (const auto& chain : chains)
+    for (const int p0 : {17408, 34816}) {
+      const int ratio = kind_of(chain.front()).ratio;
+      std::vector<LayerWeights> weights;
+      for (int l : chain) weights.push_back(make_weights(l, 99 + l));
+      const int max_position = p0 + span_rows + 16;
+      Buffer rope = make_rope_table(max_position + 2);
+      ChainState st;
+      st.init(chain, ratio == 0 ? 0 : max_position / ratio + 8, 3);
+      std::size_t workspace_bytes = 0;
+      for (int l : chain)
+        workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, span_rows));
+      RankRows rows;
+      rows.hc = Buffer(r * 40960);
+      rows.pre = Buffer(r * 16);
+      rows.ffn_input = Buffer(r * 10240);
+      rows.ffn_post = Buffer(r * 16);
+      rows.ffn_comb = Buffer(r * 64);
+      rows.lists = Buffer(r * 2048);
+      rows.cand = Buffer(r * 8192);
+      rows.workspace = Buffer(workspace_bytes);
+      rand_bf16(rows.hc.p, rows.hc.bytes / 2, 5, -1.0F, 1.0F);
+      rand_f32(rows.pre.p, rows.pre.bytes / 4, 6, 0.1F, 0.9F);
+      CK(cudaMemset(rows.cand.p, 0xff, rows.cand.bytes));
+      CK(cudaMemset(rows.lists.p, 0xff, rows.lists.bytes));
+      CK(cudaDeviceSynchronize());
+      static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                      mirage_v41_indexer_scores_candidates_world};
+      for (std::size_t li = 0; li < chain.size(); ++li) {
+        MirageV41PrefillAttentionV1 args = attention_args(weights[li], 0, st, rope.as<float>(), rows, 0, p0,
+                                                          span_rows, rows.workspace.p, workspace_bytes);
+        args.world = 4;
+        args.rank = 0;
+        args.attention_profile = mirage::backends::deepseek_v41_ffn::V41AttentionProfile::flash_1017_v1;
+        args.indexer = &test_ops();
+        args.indexer_world = &world_ops;
+        args.all_reduce = nullptr;
+        args.all_gather = nullptr;
+        CK(mirage_v41_prefill_attention(k, &args, nullptr));
+        CK(cudaDeviceSynchronize());
+        auto digest = [](const Buffer& b) { return joint_hash(download(b.p, b.bytes)); };
+        std::printf("owner-dump chain %d p0=%d layer %d: hc %016llx ffn_input %016llx lists %016llx cand %016llx",
+                    chain.front(), p0, chain[li], static_cast<unsigned long long>(digest(rows.hc)),
+                    static_cast<unsigned long long>(digest(rows.ffn_input)),
+                    static_cast<unsigned long long>(digest(rows.lists)),
+                    static_cast<unsigned long long>(digest(rows.cand)));
+        if (st.kv.bytes != 0)
+          std::printf(" kv %016llx index %016llx", static_cast<unsigned long long>(digest(st.kv)),
+                      static_cast<unsigned long long>(digest(st.index)));
+        std::printf(" ring %016llx\n", static_cast<unsigned long long>(digest(st.rings.at(chain[li]))));
+        std::fflush(stdout);
+      }
+    }
+}
+
 std::vector<int> parse_list(const std::string& s) {
   std::vector<int> v;
   std::stringstream in(s);
@@ -3250,7 +3317,7 @@ int main(int argc, char** argv) {
   bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
        verify = false, small_bench = false, span_bench = false, prefill_bench = false;
   int prefill_rows = 4096;
-  bool wo_gather = false;
+  bool wo_gather = false, owner = false;
   std::vector<int> prefill_ranks{0, 1, 2, 3};
   int span_rank = 0;
   std::vector<int> span_p0s, span_widths;
@@ -3269,6 +3336,7 @@ int main(int argc, char** argv) {
     else if (a == "--bench-span") span_bench = true, components = layers = anchor = false;
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
     else if (a == "--wo-gather") wo_gather = true, components = layers = anchor = false;
+    else if (a == "--owner-dump") owner = true, components = layers = anchor = false;
     else if (a.rfind("--prefill-rows=", 0) == 0) prefill_rows = std::stoi(a.substr(15));
     else if (a.rfind("--prefill-ranks=", 0) == 0) prefill_ranks = parse_list(a.substr(16));
     else if (a.rfind("--span-rank=", 0) == 0) span_rank = std::stoi(a.substr(12));
@@ -3309,6 +3377,7 @@ int main(int argc, char** argv) {
     std::printf("Indexer ops: %s\n", kOpsName);
     if (components) component_gates(g, k, d, quick);
     if (components || wo_gather) wo_gather_gates(g, k);
+    if (owner) owner_dump(k);
     if(joint_components) {
       // Joint attention is intentionally one row per history with one reused
       // workspace. Exercise distinct synthetic banks at both parity/owner
