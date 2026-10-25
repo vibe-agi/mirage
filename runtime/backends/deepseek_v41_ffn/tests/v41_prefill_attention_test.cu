@@ -1149,6 +1149,88 @@ void tp4_wo_gates(Gates& g, const MirageV41Prefill* k, cudaStream_t s) {
   }
 }
 
+// P2 wo_a prefill tile (gemvx_fp8, MIRAGE_V41_PREFILL_WO_A_SMEM_SCALES): the
+// staged-scale tile against the P1 tile bit for bit in both serving layouts (world 4: 2
+// groups of o chunk 0, ldx 8192; world 2: 4 groups, ldx 16384), scales covering
+// UE8M0 0 / 1 / 254 / 255 (NaN), rows around the 48-row tile and the
+// 32-output scale block; bench (rows list): both tiles, the serving pair of
+// launches (world 4), median of 9.
+void wo_a_tile_gates(Gates* g, const std::vector<int>& bench_rows) {
+  cudaStream_t s;
+  CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  const std::vector<int> gate_rows = {9, 17, 47, 48, 49, 97, 300, 1000, 4096};
+  int max_rows = 4096;
+  for (int r : bench_rows) max_rows = std::max(max_rows, r);
+  Buffer w8(4096ULL * 4096), ws(128 * 128), x(static_cast<std::size_t>(max_rows) * 16384 * 2);
+  const std::size_t ybytes = static_cast<std::size_t>(max_rows) * 4096 * 2;
+  Buffer y_old(ybytes), y_new(ybytes);
+  rand_fp8(w8.p, 4096ULL * 4096, 41, 2.0F);
+  rand_u8(ws.p, 128 * 128, 42, 100, 140);
+  {
+    std::vector<unsigned char> special(128 * 128);
+    CK(cudaMemcpy(special.data(), ws.p, special.size(), cudaMemcpyDeviceToHost));
+    special[5] = 0;
+    special[128 * 31 + 127] = 1;
+    special[128 * 77 + 3] = 254;
+    if (g != nullptr) special[128 * 40 + 7] = 255;  // a NaN block (gates only)
+    CK(cudaMemcpy(ws.p, special.data(), special.size(), cudaMemcpyHostToDevice));
+  }
+  rand_bf16(x.p, static_cast<std::size_t>(max_rows) * 16384, 43, -2.0F, 2.0F);
+  auto run = [&](bool tile2, int groups, int rows, void* y) {
+    if (setenv("MIRAGE_V41_PREFILL_WO_A_SMEM_SCALES", tile2 ? "1" : "0", 1) != 0) throw std::runtime_error("setenv");
+    const int ldx = groups == 2 ? 8192 : 16384, ldy = groups * 1024;
+    for (int gidx = 0; gidx < groups; ++gidx)
+      CK(pf::gemvx_fp8(x.as<__nv_bfloat16>() + gidx * 4096, ldx,
+                       w8.as<unsigned char>() + static_cast<std::size_t>(gidx) * 1024 * 4096,
+                       ws.as<unsigned char>() + static_cast<std::size_t>(gidx) * 32 * 128, 128,
+                       static_cast<__nv_bfloat16*>(y) + gidx * 1024, ldy, rows, 1024, 4096, s));
+  };
+  if (g != nullptr)
+    for (int groups : {2, 4})
+      for (int rows : gate_rows) {
+        CK(cudaMemsetAsync(y_old.p, 0xff, ybytes, s));
+        CK(cudaMemsetAsync(y_new.p, 0x00, ybytes, s));
+        run(false, groups, rows, y_old.p);
+        run(true, groups, rows, y_new.p);
+        CK(cudaStreamSynchronize(s));
+        g->compare("wo_a staged-scale tile vs P1 tile groups=" + std::to_string(groups) +
+                       " rows=" + std::to_string(rows),
+                   y_new.p, y_old.p, static_cast<std::size_t>(rows) * groups * 1024 * 2);
+      }
+  cudaEvent_t a, b;
+  CK(cudaEventCreate(&a));
+  CK(cudaEventCreate(&b));
+  for (int rows : bench_rows) {
+    double ms[2]{};
+    for (int tile2 = 0; tile2 < 2; ++tile2) {
+      run(tile2 != 0, 2, rows, tile2 ? y_new.p : y_old.p);
+      std::vector<double> t;
+      for (int rep = 0; rep < 9; ++rep) {
+        CK(cudaEventRecord(a, s));
+        run(tile2 != 0, 2, rows, tile2 ? y_new.p : y_old.p);
+        CK(cudaEventRecord(b, s));
+        CK(cudaEventSynchronize(b));
+        float v = 0;
+        CK(cudaEventElapsedTime(&v, a, b));
+        t.push_back(v);
+      }
+      std::sort(t.begin(), t.end());
+      ms[tile2] = t[t.size() / 2];
+    }
+    const double gflop = 2.0 * rows * 2048 * 4096 * 1e-9;
+    const auto ya = download(y_old.p, static_cast<std::size_t>(rows) * 2048 * 2),
+               yb = download(y_new.p, static_cast<std::size_t>(rows) * 2048 * 2);
+    std::printf("bench-wo-a rows=%d (world 4, 2 x 1024 x 4096): P1 tile %.3f ms (%.2f TFLOPS), staged scales %.3f ms "
+                "(%.2f TFLOPS), x%.2f, outputs %s\n",
+                rows, ms[0], gflop / ms[0], ms[1], gflop / ms[1], ms[0] / ms[1], ya == yb ? "equal" : "DIFFER");
+    std::fflush(stdout);
+  }
+  unsetenv("MIRAGE_V41_PREFILL_WO_A_SMEM_SCALES");
+  CK(cudaEventDestroy(a));
+  CK(cudaEventDestroy(b));
+  CK(cudaStreamDestroy(s));
+}
+
 void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick) {
   cudaStream_t s;
   CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
@@ -3318,6 +3400,7 @@ int main(int argc, char** argv) {
        verify = false, small_bench = false, span_bench = false, prefill_bench = false;
   int prefill_rows = 4096;
   bool wo_gather = false, owner = false;
+  std::vector<int> wo_a_bench_rows;
   std::vector<int> prefill_ranks{0, 1, 2, 3};
   int span_rank = 0;
   std::vector<int> span_p0s, span_widths;
@@ -3337,6 +3420,9 @@ int main(int argc, char** argv) {
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
     else if (a == "--wo-gather") wo_gather = true, components = layers = anchor = false;
     else if (a == "--owner-dump") owner = true, components = layers = anchor = false;
+    else if (a == "--bench-wo-a") wo_a_bench_rows = {512, 4096, 32768}, components = layers = anchor = false;
+    else if (a.rfind("--bench-wo-a=", 0) == 0)
+      wo_a_bench_rows = parse_list(a.substr(13)), components = layers = anchor = false;
     else if (a.rfind("--prefill-rows=", 0) == 0) prefill_rows = std::stoi(a.substr(15));
     else if (a.rfind("--prefill-ranks=", 0) == 0) prefill_ranks = parse_list(a.substr(16));
     else if (a.rfind("--span-rank=", 0) == 0) span_rank = std::stoi(a.substr(12));
@@ -3377,6 +3463,8 @@ int main(int argc, char** argv) {
     std::printf("Indexer ops: %s\n", kOpsName);
     if (components) component_gates(g, k, d, quick);
     if (components || wo_gather) wo_gather_gates(g, k);
+    if (components && !joint_components) wo_a_tile_gates(&g, {});
+    if (!wo_a_bench_rows.empty()) wo_a_tile_gates(nullptr, wo_a_bench_rows);
     if (owner) owner_dump(k);
     if(joint_components) {
       // Joint attention is intentionally one row per history with one reused
