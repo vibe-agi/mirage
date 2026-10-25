@@ -105,3 +105,18 @@ extern "C" cudaError_t mirage_v41_bindings_widening_mismatches(const void* bf16,
       static_cast<const unsigned short*>(bf16), reinterpret_cast<const unsigned*>(fp32), n, mismatches);
   return cudaGetLastError();
 }
+// P1: R4 of one rank's BF16 rows and +0 everywhere else, applied to that
+// rank's broadcast rows: ((x + 0) + 0) + 0 in r4_fold.hpp's bf16_sum (RN of
+// the FP32 sum) is x except -0 -> +0 and any NaN -> 0x7fff.
+__global__ void r4_single_bf16(unsigned short* data, long long n) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const unsigned short v = data[i];
+  if (v == 0x8000U) data[i] = 0;
+  else if ((v & 0x7fffU) > 0x7f80U) data[i] = 0x7fffU;
+}
+extern "C" cudaError_t mirage_v41_bindings_r4_single_bf16(void* data, long long n, cudaStream_t stream) {
+  if (n <= 0) return n == 0 ? cudaSuccess : cudaErrorInvalidValue;
+  r4_single_bf16<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(static_cast<unsigned short*>(data), n);
+  return cudaGetLastError();
+}

@@ -26,6 +26,7 @@
 #include "pdl_launch_v41.hpp"
 #include "prefill_wo_a_rows_v41.cuh"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 
@@ -50,6 +51,40 @@ __global__ void widen(const __nv_bfloat16* __restrict__ in, float* __restrict__ 
 __global__ void narrow(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, long long count) {
   const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) out[i] = __float2bfloat16_rn(in[i]);
+}
+
+// P1: the R4 FP32 fold of four gathered BF16 partials, then BF16 RN. Per
+// element exactly widen (exact) -> acc = x0, acc = __fadd_rn(acc, x_r) for r =
+// 1..3 (r4_fold.hpp r4_element_fp32) -> __float2bfloat16_rn (narrow above).
+// parts: rank-major [4][count]; 8 elements per thread.
+__global__ void fold_bf16_partials(const uint4* __restrict__ parts, uint4* __restrict__ out, long long vectors) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= vectors) return;
+  uint4 v[4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r) v[r] = parts[r * vectors + i];
+  const auto* p0 = reinterpret_cast<const __nv_bfloat16*>(&v[0]);
+  const auto* p1 = reinterpret_cast<const __nv_bfloat16*>(&v[1]);
+  const auto* p2 = reinterpret_cast<const __nv_bfloat16*>(&v[2]);
+  const auto* p3 = reinterpret_cast<const __nv_bfloat16*>(&v[3]);
+  uint4 result;
+  auto* o = reinterpret_cast<__nv_bfloat16*>(&result);
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    float acc = __bfloat162float(p0[e]);
+    acc = __fadd_rn(acc, __bfloat162float(p1[e]));
+    acc = __fadd_rn(acc, __bfloat162float(p2[e]));
+    acc = __fadd_rn(acc, __bfloat162float(p3[e]));
+    o[e] = __float2bfloat16_rn(acc);
+  }
+  out[i] = result;
+}
+
+// MIRAGE_V41_PREFILL_WO_B_GATHER: unset or 1 = the BF16 partial gather, 0 =
+// the FP32 R4 all-reduce (read per call so a gate can compare both paths).
+bool wo_b_gather_enabled() {
+  const char* value = std::getenv("MIRAGE_V41_PREFILL_WO_B_GATHER");
+  return value == nullptr || value[0] != '0';
 }
 
 // Per-instantiation launch state of wo_a_rows_staged (rows 2..8); one rank's
@@ -157,6 +192,40 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
                ? act_quant(k.act_o_lora, a.o_lora, a.o_fp8, a.o_scale, 128, a.rows, stream)
                : mirage_v41_act_quant(a.o_lora, a.o_fp8, a.o_scale, a.rows, o_rows, stream);
   if (status == cudaSuccess) mark_stage("wo_lora_quant", stream);
+  // P1 (world 4, prefill spans): every rank's partial is BF16 out of the wo_b
+  // chain, so the ring carries those BF16 partials (half the bytes of the FP32
+  // R4 all-reduce of their widened copies) and fold_bf16_partials does the
+  // widen + R4 + narrow: the same bytes as the FP32 path below. Per chunk of
+  // <= kWoGatherChunkRows rows: wo_b straight into this rank's slot of the
+  // rank-major staging, the in-place all-gather, the fold into out (one chunk
+  // = the whole span unless the caller's collective bounds the gather).
+  if (status == cudaSuccess && a.groups == 2 && a.rows >= kWoGatherMinRows && a.all_gather != nullptr &&
+      a.all_reduce != nullptr && a.gather_staging != nullptr && a.out != a.partial && wo_b_gather_enabled()) {
+    const int chunk = a.gather_chunk_rows > 0 ? std::min(a.rows, a.gather_chunk_rows) : a.rows;
+    if (static_cast<std::size_t>(chunk) * 4 * 5120 * sizeof(__nv_bfloat16) > a.gather_staging_bytes ||
+        reinterpret_cast<std::uintptr_t>(a.gather_staging) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(a.out) % 16 != 0 || a.rank < 0 || a.rank >= 4)
+      return cudaErrorInvalidValue;
+    auto* staging = static_cast<__nv_bfloat16*>(a.gather_staging);
+    for (int c = 0; c < a.rows; c += chunk) {
+      const int n = std::min(chunk, a.rows - c);
+      const std::size_t count = static_cast<std::size_t>(n) * 5120;
+      if ((status = fp8_gemm_rows(static_cast<const std::uint8_t*>(a.o_fp8) + static_cast<std::size_t>(c) * o_rows,
+                                  static_cast<const std::uint8_t*>(a.o_scale) + static_cast<std::size_t>(c) * (o_rows / 32),
+                                  a.wo_b, a.wo_b_scale, staging + static_cast<std::size_t>(a.rank) * count, 5120, 5120,
+                                  0, n, 5120, o_rows, a.gemm_scratch, stream)) != cudaSuccess)
+        return status;
+      if (!a.all_gather(a.collective, staging, count * sizeof(__nv_bfloat16), stream)) return cudaErrorLaunchFailure;
+      const long long vectors = static_cast<long long>(count / 8);
+      fold_bf16_partials<<<static_cast<unsigned>((vectors + 255) / 256), 256, 0, stream>>>(
+          reinterpret_cast<const uint4*>(staging),
+          reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(a.out) + static_cast<std::size_t>(c) * 5120), vectors);
+      if ((status = cudaGetLastError()) != cudaSuccess) return status;
+    }
+    mark_stage("wo_b", stream);
+    mark_stage("wo_reduce", stream);
+    return cudaSuccess;
+  }
   if (status != cudaSuccess ||
       (status = fp8_gemm_rows(a.o_fp8, a.o_scale, a.wo_b, a.wo_b_scale, a.partial, 5120, 5120, 0, a.rows, 5120, o_rows,
                               a.gemm_scratch, stream)) != cudaSuccess)

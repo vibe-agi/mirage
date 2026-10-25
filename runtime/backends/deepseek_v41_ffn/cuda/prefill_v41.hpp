@@ -18,7 +18,8 @@
 // Without CED project_rows = window_end = 0 (every row full).
 //
 // Indexer query split (S5, docs/plans/deepseek-v41-long-context.md section 10):
-// the full row at absolute position p is scored by rank owner(p) = (p / 2048) % world
+// the full row at absolute position p is scored by rank owner(p) = (p / B) % world
+// (B = 2048 at world 2, 1024 at world 4: MIRAGE_V41_PREFILL_INDEXER_BLOCK)
 // at every index source, every span and with CED or not. The owner computes the index q and weights of all 32
 // index heads (every rank's share, each with that rank's decode arithmetic), the
 // official all-reduced score with V4's fused scorer, layer 20's candidate blocks
@@ -212,6 +213,9 @@ typedef struct MirageV41PrefillAttentionV1 {
       mirage::backends::deepseek_v41_ffn::V41AttentionProfile::september_v1};
   // The world-4 fused scorers (required at world 4 index sources with full rows).
   const MirageV41IndexerWorldOps* indexer_world{};
+  // P1 (world 4): rows per all-gather of the BF16 WO-B partials (0: the whole
+  // span in one gather; the caller bounds it by its collective's capacity).
+  int wo_gather_rows{};
 } MirageV41PrefillAttentionV1;
 
 // Workspace bytes of one span of <= max_rows rows at `layer` (O(1) in the

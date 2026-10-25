@@ -719,6 +719,13 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     w.all_reduce = a->all_reduce;
     w.collective = a->collective;
     w.attention_profile = a->attention_profile;
+    // P1: q / qc are dead after WO-A (o = q was its input); their 64 KB per
+    // row hold one gathered chunk's [4][n][5120] BF16 partials.
+    w.all_gather = a->all_gather;
+    w.rank = a->rank;
+    w.gather_staging = base + l.q;
+    w.gather_staging_bytes = l.index_q - l.q;
+    w.gather_chunk_rows = a->wo_gather_rows;
     V5_TRY(wo(k, w, stream));
     // (10) hc_post into the HC stream (in place), then the FFN-side mHC:
     //      next pre / post / comb, ffn_input = ffn_norm(hc_pre(residual, attention pre)).

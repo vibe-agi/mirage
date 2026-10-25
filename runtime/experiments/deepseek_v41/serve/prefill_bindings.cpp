@@ -57,6 +57,7 @@ extern "C" cudaError_t mirage_v41_bindings_embed_rows(const long long* tokens, i
                                                       cudaStream_t stream);
 extern "C" cudaError_t mirage_v41_bindings_expand_rows(const void* in, int rows, void* hc, float* pre,
                                                        cudaStream_t stream);
+extern "C" cudaError_t mirage_v41_bindings_r4_single_bf16(void* data, long long n, cudaStream_t stream);
 
 namespace mirage::experiments::deepseek_v41::serve {
 
@@ -88,6 +89,18 @@ void cu(CUresult status, const char* what) {
 void rt(cudaError_t status, const char* what) {
   if (status != cudaSuccess)
     throw std::runtime_error(std::string("V4.1 prefill binding: ") + what + ": " + cudaGetErrorString(status));
+}
+
+// P1: MIRAGE_V41_PREFILL_ENGRAM_BROADCAST (unset or 1: prefill Engram rows
+// reach the ranks by broadcast at world > 2; 0: the R4 all-reduce).
+bool engram_broadcast() {
+  static const bool on = [] {
+    const char* text = std::getenv("MIRAGE_V41_PREFILL_ENGRAM_BROADCAST");
+    const std::string_view value = text ? text : "";
+    check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_PREFILL_ENGRAM_BROADCAST must be 0 or 1");
+    return value != "0";
+  }();
+  return on;
 }
 
 // M10: MIRAGE_V41_SPAN_WINDOWS (unset or 1: the span's FFN runs through the
@@ -130,13 +143,108 @@ struct AttentionSlice final {
   [[nodiscard]] std::size_t wo_b_scale_bytes() const { return 160 * (k / 32); }     // ue8m0 [160][k / 32]
 };
 
+// ---- P1 collective timing (MIRAGE_V41_PREFILL_COLLECTIVE_TRACE=1) -----------
+// CUDA events around every prefill collective of a run (attention WO-B
+// reductions, the S5 list gathers, embedding / Engram reductions, the FFN's
+// wave and output gathers), recorded on the collective's stream: nothing in the
+// run waits on the host, so the run keeps its overlap (unlike
+// MIRAGE_V41_PREFILL_TRACE). Time inside a collective includes waiting for the
+// slowest peer. One "v41_prefill_collectives" line per run on stderr. The event
+// pool is created once (activation); records past it are counted as dropped.
+class CollectiveTrace final {
+ public:
+  enum Kind : std::uint8_t { reduce_fp32, reduce_bf16, gather_attention, gather_ffn, broadcast, kinds };
+  CollectiveTrace() {
+    events_.resize(2 * capacity);
+    for (auto& event : events_) cu(cuEventCreate(&event, CU_EVENT_DEFAULT), "collective trace event failed");
+    records_.reserve(capacity);
+  }
+  ~CollectiveTrace() {
+    for (auto event : events_) static_cast<void>(cuEventDestroy(event));
+  }
+  CollectiveTrace(const CollectiveTrace&) = delete;
+  CollectiveTrace& operator=(const CollectiveTrace&) = delete;
+  static CollectiveTrace* instance() {
+    static const bool on = [] {
+      const char* text = std::getenv("MIRAGE_V41_PREFILL_COLLECTIVE_TRACE");
+      const std::string_view value = text ? text : "";
+      check(value.empty() || value == "0" || value == "1",
+            "MIRAGE_V41_PREFILL_COLLECTIVE_TRACE must be 0 or 1");
+      return value == "1";
+    }();
+    if (!on) return nullptr;
+    static CollectiveTrace trace;
+    return &trace;
+  }
+  void reset() {
+    const std::lock_guard lock(mutex_);
+    records_.clear();
+    dropped_ = 0;
+  }
+  // Returns the record index (or -1 when the pool is exhausted).
+  long begin(Kind kind, std::size_t bytes, CUstream stream) {
+    const std::lock_guard lock(mutex_);
+    if (records_.size() == capacity) {
+      ++dropped_;
+      return -1;
+    }
+    const auto index = records_.size();
+    records_.push_back({kind, bytes, events_[2 * index], events_[2 * index + 1]});
+    cu(cuEventRecord(records_.back().begin, stream), "collective trace record failed");
+    return static_cast<long>(index);
+  }
+  void end(long index, CUstream stream) {
+    if (index < 0) return;
+    const std::lock_guard lock(mutex_);
+    cu(cuEventRecord(records_[static_cast<std::size_t>(index)].end, stream), "collective trace record failed");
+  }
+  void print(std::ostream& out, std::uint32_t rank, std::uint64_t rows, double wall_ms) {
+    const std::lock_guard lock(mutex_);
+    static constexpr const char* names[kinds] = {"reduce_fp32", "reduce_bf16", "gather_attention", "gather_ffn",
+                                                 "broadcast"};
+    std::array<double, kinds> ms{}, megabytes{};
+    std::array<std::size_t, kinds> calls{};
+    double total = 0;
+    for (const auto& record : records_) {
+      cu(cuEventSynchronize(record.end), "collective trace wait failed");
+      float elapsed = 0;
+      cu(cuEventElapsedTime(&elapsed, record.begin, record.end), "collective trace time failed");
+      ms[record.kind] += elapsed;
+      megabytes[record.kind] += static_cast<double>(record.bytes) / 1e6;
+      ++calls[record.kind];
+      total += elapsed;
+    }
+    out << "v41_prefill_collectives rank=" << rank << " rows=" << rows << " wall_ms=" << wall_ms
+        << " collective_ms=" << total << " calls=" << records_.size() << " dropped=" << dropped_;
+    for (std::size_t kind = 0; kind < kinds; ++kind)
+      if (calls[kind] != 0)
+        out << ' ' << names[kind] << "_calls=" << calls[kind] << ' ' << names[kind] << "_mb=" << megabytes[kind]
+            << ' ' << names[kind] << "_ms=" << ms[kind];
+    out << '\n';
+    out.flush();
+  }
+
+ private:
+  static constexpr std::size_t capacity = 16384;
+  struct Record {
+    Kind kind;
+    std::size_t bytes;
+    CUevent begin, end;
+  };
+  std::mutex mutex_;
+  std::vector<CUevent> events_;
+  std::vector<Record> records_;
+  std::size_t dropped_{};
+};
+
 // ---- TP-N collective over the harness's C hooks -----------------------------
 // all_reduce_* are the hooks' rank-ordered reductions (world 2: x0 + x1; world
 // 4: R4, ((x0 + x1) + x2) + x3); all_gather is rank-ordered and in place.
 class HookCollective final : public CollectivePort {
  public:
-  HookCollective(const CollectiveHooks& hooks, std::uint32_t rank, CUstream stream)
-      : hooks_(hooks), rank_(rank), world_(hooks.world ? hooks.world : 2), stream_(stream) {
+  HookCollective(const CollectiveHooks& hooks, std::uint32_t rank, CUstream stream, bool ffn = false)
+      : hooks_(hooks), rank_(rank), world_(hooks.world ? hooks.world : 2), stream_(stream), ffn_(ffn),
+        trace_(CollectiveTrace::instance()) {
     check(hooks_.all_reduce_bf16 && hooks_.all_reduce_fp32 && hooks_.all_gather_fp32 &&
               world_ >= 2 && rank_ < world_,
           "collective hooks are missing");
@@ -172,8 +280,23 @@ class HookCollective final : public CollectivePort {
     if (bytes == 0) return;
     auto* output = static_cast<unsigned char*>(data);
     const CUstream s = stream != nullptr ? stream : stream_;
+    const long mark = trace_ ? trace_->begin(ffn_ ? CollectiveTrace::gather_ffn : CollectiveTrace::gather_attention,
+                                            bytes * world_, s)
+                             : -1;
     check(hooks_.all_gather_fp32(hooks_.opaque, output + rank_ * bytes, output, bytes / 4, s),
           "TP2 all-gather failed");
+    if (trace_) trace_->end(mark, s);
+  }
+  // P1: root's `bytes` at data to every rank, bit-preserving (false: no
+  // broadcast hook, the caller reduces instead).
+  bool broadcast_on(void* data, std::size_t bytes, std::uint32_t root, CUstream stream) {
+    if (hooks_.broadcast == nullptr || bytes == 0 || root >= world_) return false;
+    const CUstream s = stream != nullptr ? stream : stream_;
+    const long mark = trace_ ? trace_->begin(CollectiveTrace::broadcast, bytes, s) : -1;
+    check(hooks_.broadcast(hooks_.opaque, rank_ == root ? data : nullptr, data, bytes, root, s),
+          "TP broadcast failed");
+    if (trace_) trace_->end(mark, s);
+    return true;
   }
   // Grouped in-place gathers on the side communicator when the harness
   // provided side_gather_fp32 (MIRAGE_V41_SHARED_SPLIT=1).
@@ -201,17 +324,24 @@ class HookCollective final : public CollectivePort {
     const std::size_t step = hooks_.max_words ? hooks_.max_words : count;
     auto* bytes = static_cast<unsigned char*>(data);
     const CUstream s = stream != nullptr ? stream : stream_;
+    const long mark =
+        trace_ ? trace_->begin(element == 4 ? CollectiveTrace::reduce_fp32 : CollectiveTrace::reduce_bf16,
+                               count * element * world_, s)
+               : -1;
     for (std::size_t at = 0; at < count; at += step) {
       auto* piece = bytes + at * element;
       check(function(hooks_.opaque, piece, piece, std::min(step, count - at), s),
             std::string("TP2 ") + what + " failed");
     }
+    if (trace_) trace_->end(mark, s);
   }
 
   CollectiveHooks hooks_;
   std::uint32_t rank_;
   std::uint32_t world_;
   CUstream stream_;
+  bool ffn_{};
+  CollectiveTrace* trace_{};
 };
 
 // V5's collective hooks: honor the caller's stream (WO-B / list AG on the
@@ -363,7 +493,13 @@ class V41Model final : public JointModelPort {
         world_(config.world),
         stream_(stream),
         config_(config),
-        layout_(chunk_layout(config, workspace_model)) {
+        layout_(chunk_layout(config, workspace_model)),
+        // P1: a gathered WO-B chunk's per-rank part must fit one call of the
+        // collective (max_words, 0 = unbounded: the whole span at once).
+        wo_gather_rows_(inputs.collectives.max_words == 0
+                            ? 0
+                            : static_cast<int>(std::max<std::size_t>(
+                                  32, inputs.collectives.max_words * 4 / (hidden * 2) / 32 * 32))) {
     check(config_.layers == layer_count && config_.super_chunk_rows <= MIRAGE_V41_PREFILL_MAX_ROWS &&
               config_.sub_chunk_rows <= config_.super_chunk_rows && world_ >= 1 && vocab % world_ == 0 &&
               rank_ < world_,
@@ -612,7 +748,18 @@ class V41Model final : public JointModelPort {
       cu(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(table_rows), 0, count * engram_elements * 2, stream_),
          "Engram +0 rows failed");
     }
-    collective.all_reduce_bf16(table_rows, count * engram_elements);
+    // P1 (world > 2, prefill spans of > 8 rows; verify spans unchanged): only
+    // rank 0 has rows (the others +0), so the R4 sum is
+    // rank 0's rows with -0 -> +0 and NaN -> 0x7fff: a broadcast (a third of
+    // the ring bytes of the R4 all-gather) and that canonicalization.
+    // MIRAGE_V41_PREFILL_ENGRAM_BROADCAST=0: the R4 all-reduce.
+    auto* hooks = dynamic_cast<HookCollective*>(&collective);
+    if (world_ > 2 && count > max_span_rows && engram_broadcast() && hooks != nullptr &&
+        hooks->broadcast_on(table_rows, count * engram_elements * 2, 0, stream_))
+      rt(mirage_v41_bindings_r4_single_bf16(table_rows, static_cast<long long>(count * engram_elements), stream_),
+         "Engram rows canonicalization failed");
+    else
+      collective.all_reduce_bf16(table_rows, count * engram_elements);
     auto args = engram_[static_cast<std::size_t>(table)];
     args.rows = static_cast<int>(count);
     args.table_rows = table_rows;
@@ -661,6 +808,7 @@ class V41Model final : public JointModelPort {
     args.collective = &collective;
     args.indexer = &indexer_;
     args.indexer_world = world_ == 2 ? nullptr : &indexer_world_;
+    args.wo_gather_rows = wo_gather_rows_;
     return args;
   }
 
@@ -1138,7 +1286,7 @@ class V41Model final : public JointModelPort {
       check(config_.expert_backend == (world_ == 2 ? native::V41ExpertBackend::nvfp4_v1
                                                    : native::V41ExpertBackend::mxfp4_v1),
             "the column split's Expert backend differs from its world");
-      ffn_collective_ = std::make_unique<HookCollective>(inputs.collectives, rank_, stream_);
+      ffn_collective_ = std::make_unique<HookCollective>(inputs.collectives, rank_, stream_, true);
       MirageV41PrefillColsplit split{};
       split.rank = static_cast<int>(rank_);
       split.opaque = static_cast<CollectivePort*>(ffn_collective_.get());
@@ -1149,6 +1297,21 @@ class V41Model final : public JointModelPort {
       rt(mirage_v41_prefill_ffn_create_colsplit(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, &split,
                                                 array_base(layout_.phase), layout_.phase_bytes, &ffn_),
          "V6 create failed");
+      // P1 (world 4): the shared Expert's column split and the BF16 branch
+      // gather (same bits; MIRAGE_V41_PREFILL_BRANCH_GATHER=0: the replicated
+      // shared Expert and the FP32 y gather).
+      if (world_ == 4) {
+        const char* text = std::getenv("MIRAGE_V41_PREFILL_BRANCH_GATHER");
+        const std::string_view value = text ? text : "";
+        check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_PREFILL_BRANCH_GATHER must be 0 or 1");
+        rt(mirage_v41_prefill_ffn_branch_gather(ffn_, value != "0" ? 1 : 0), "V6 branch gather failed");
+        // P1: E4M3 wave parts (same h bytes; MIRAGE_V41_PREFILL_PARTS_FP8=0:
+        // the BF16 parts quantized after the gather).
+        const char* parts_text = std::getenv("MIRAGE_V41_PREFILL_PARTS_FP8");
+        const std::string_view parts = parts_text ? parts_text : "";
+        check(parts.empty() || parts == "0" || parts == "1", "MIRAGE_V41_PREFILL_PARTS_FP8 must be 0 or 1");
+        rt(mirage_v41_prefill_ffn_parts_fp8(ffn_, parts != "0" ? 1 : 0), "V6 E4M3 parts failed");
+      }
     } else {
       rt(mirage_v41_prefill_ffn_create_for(
              config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs, 0,
@@ -1183,6 +1346,7 @@ class V41Model final : public JointModelPort {
   CUstream stream_;
   PrefillConfig config_;
   ChunkLayout layout_;
+  int wo_gather_rows_{};
   RowInterval chunk_{};
   CUdeviceptr workspace_{}, tokens_device_{};
   std::int64_t* pinned_tokens_{};
@@ -1837,8 +2001,11 @@ PrefillResult PrefillSession::run(std::span<const std::int64_t> tokens,
     // The decode steps before this run are on the ModelRuntime's stream.
     cu(cuCtxSynchronize(), "decode work before the prefill failed");
     const PrefillRequest request{impl_->port.position(), tokens.size(), false, checkpoints};
+    auto* collectives = CollectiveTrace::instance();
+    if (collectives) collectives->reset();
     const auto result = impl_->driver.run(request, tokens);
     if (impl_->trace) impl_->trace->print(std::cerr, impl_->rank, tokens.size(), result.milliseconds);
+    if (collectives) collectives->print(std::cerr, impl_->rank, tokens.size(), result.milliseconds);
     impl_->external_busy = false;
     return result;
   } catch (...) {

@@ -33,3 +33,14 @@ target_compile_options(mirage_deepseek_v41_prefill_bindings PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
 target_link_libraries(mirage_deepseek_v41_serve PRIVATE mirage_deepseek_v41_prefill_bindings)
+
+# P1: the bindings' CUDA helpers against their references (GPU).
+add_executable(mirage_deepseek_v41_prefill_bindings_kernels_test
+  ${CMAKE_CURRENT_LIST_DIR}/tests/prefill_bindings_kernels_test.cu
+  ${CMAKE_CURRENT_LIST_DIR}/prefill_bindings_kernels.cu)
+target_compile_features(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}/../../../modules/tp2_serving)
+target_link_libraries(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE CUDA::cudart)
+target_compile_options(mirage_deepseek_v41_prefill_bindings_kernels_test PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)

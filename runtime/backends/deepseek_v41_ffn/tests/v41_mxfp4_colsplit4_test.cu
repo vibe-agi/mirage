@@ -178,7 +178,9 @@ struct Fixture {
   std::string source = "random";
   const void* full_block(std::uint32_t expert) const { return full.at(index.at(expert))->data; }
   const void* part_block(int rank, std::uint32_t expert) const { return part[rank].at(index.at(expert))->data; }
-  Fixture(const Checkpoint* checkpoint, int layer) {
+  // parts_only: the rank cuts without the full blocks (the P1 branch gate,
+  // whose reference is the default prefill path, not the EP2 owner entry).
+  Fixture(const Checkpoint* checkpoint, int layer, bool parts_only = false) {
     std::vector<unsigned char> host(kFullBlock);
     for (const std::uint32_t expert : used_experts()) {
       const std::size_t b = full.size();
@@ -201,8 +203,8 @@ struct Fixture {
                                                             : static_cast<unsigned char>(r);
           }
       }
-      full.push_back(std::make_unique<Device>(kFullBlock));
-      check(cudaMemcpy(full[b]->data, host.data(), kFullBlock, cudaMemcpyHostToDevice), "full block");
+      full.push_back(std::make_unique<Device>(parts_only ? 0 : kFullBlock));
+      if (!parts_only) check(cudaMemcpy(full[b]->data, host.data(), kFullBlock, cudaMemcpyHostToDevice), "full block");
       for (std::uint32_t r = 0; r < kWorld; ++r) {
         const auto cut = mx::cut(host.data(), r);
         part[r].push_back(std::make_unique<Device>(mx::slot_bytes));
@@ -820,6 +822,113 @@ void prefill_case(const Fixture& f, Reference& ref, int rows, int ring, int targ
   expect(nonzero, what + ": nontrivial y");
 }
 
+// P1 gate: the shared-Expert column split + BF16 branch gather
+// (mirage_v41_prefill_ffn_branch_gather) against the default path (replicated
+// shared Expert, FP32 y parts), four ranks, the fixture's shared Expert (random
+// or the checkpoint's): finish()'s branch rows and its hc_post rows equal
+// byte for byte on every rank.
+struct BranchOut {
+  std::vector<std::uint16_t> branch, hc;
+  cudaError_t status{cudaSuccess};
+};
+void prefill_branch_case(const Fixture& f, int rows, int ring, std::uint64_t seed, bool skip = false) {
+  const PrefillLayer layer(rows, seed);
+  MirageV41PrefillFfnWeights weights{};
+  weights.shared_w1 = f.shared_operand(0);
+  weights.shared_w1_scale = f.shared_operand(1);
+  weights.shared_w2 = f.shared_operand(2);
+  weights.shared_w2_scale = f.shared_operand(3);
+  weights.shared_w3 = f.shared_operand(4);
+  weights.shared_w3_scale = f.shared_operand(5);
+  Device residual(static_cast<std::size_t>(rows) * 4 * kHidden * 2), post(static_cast<std::size_t>(rows) * 16),
+      comb(static_cast<std::size_t>(rows) * 64);
+  {
+    std::mt19937_64 random(seed ^ 0x9e37ULL);
+    std::vector<__nv_bfloat16> r(static_cast<std::size_t>(rows) * 4 * kHidden);
+    for (auto& v : r) v = __float2bfloat16_rn((static_cast<float>(random() % 2001) - 1000.0F) / 500.0F);
+    std::vector<float> p(static_cast<std::size_t>(rows) * 4), c(static_cast<std::size_t>(rows) * 16);
+    for (auto& v : p) v = static_cast<float>(random() % 1000) / 700.0F;
+    for (auto& v : c) v = static_cast<float>(random() % 1000) / 1500.0F;
+    check(cudaMemcpy(residual.data, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+    check(cudaMemcpy(post.data, p.data(), p.size() * 4, cudaMemcpyHostToDevice), "post");
+    check(cudaMemcpy(comb.data, c.data(), c.size() * 4, cudaMemcpyHostToDevice), "comb");
+  }
+  std::array<std::array<BranchOut, kWorld>, 4> outs;
+  for (const int mode : {0, 1, 2, 3}) {
+    Exchange exchange;
+    std::array<Peer, kWorld> peers{{{&exchange, 0}, {&exchange, 1}, {&exchange, 2}, {&exchange, 3}}};
+    const auto run_rank = [&](int r) {
+      check(cudaSetDevice(0), "device");
+      cudaStream_t stream{};
+      check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+      const auto bytes = mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, mx::slot_bytes, rows, ring);
+      Device workspace(bytes), branch(static_cast<std::size_t>(rows) * kHidden * 2),
+          hc_out(static_cast<std::size_t>(rows) * 4 * kHidden * 2);
+      const MirageV41PrefillColsplit split{r, &peers[r], prefill_gather, nullptr, kWorld, mx::slot_bytes};
+      MirageV41PrefillFfn* ffn{};
+      check(mirage_v41_prefill_ffn_create_colsplit(rows, ring, 0, &split, workspace.data, bytes, &ffn), "create");
+      check(mirage_v41_prefill_ffn_branch_gather(ffn, mode == 1 || mode == 2 ? 1 : 0), "branch_gather");
+      check(mirage_v41_prefill_ffn_parts_fp8(ffn, mode >= 2 ? 1 : 0), "parts_fp8");
+      const MirageV41RowInterval interval{0, rows};
+      for (const int pass : {0, 1}) {  // pass 0: branch rows, pass 1: hc_post rows
+        std::vector<std::uint32_t> counts(MIRAGE_V41_PREFILL_MAX_OWNED);
+        check(mirage_v41_prefill_ffn_route_with(ffn, &weights, layer.x.data, &interval, 1,
+                                                reinterpret_cast<const std::int32_t*>(layer.d_ids.data),
+                                                reinterpret_cast<const float*>(layer.d_weights.data), counts.data(),
+                                                stream),
+              "route");
+        bool skipped = false;
+        for (std::uint32_t e = 0; e < 384; ++e)
+          if (counts[e] != 0) {
+            // skip: the first routed Expert is absent (expert(id, nullptr): +0 parts).
+            const void* block = skip && !skipped ? nullptr : f.part_block(r, e);
+            skipped = true;
+            check(mirage_v41_prefill_ffn_expert(ffn, e, block, stream), "expert");
+          }
+        float* y{};
+        std::size_t count{};
+        outs[mode][r].status = mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream);
+        if (outs[mode][r].status != cudaSuccess) break;
+        // The path under test ran: the branch mode publishes no y above 16 rows.
+        if ((y == nullptr) != ((mode == 1 || mode == 2) && rows > 16)) outs[mode][r].status = cudaErrorUnknown;
+        const MirageV41PrefillHc hc{residual.data, post.as<float>(), comb.as<float>(), hc_out.data};
+        check(mirage_v41_prefill_ffn_finish(ffn, pass == 1 ? &hc : nullptr, pass == 0 ? branch.data : nullptr, stream),
+              "finish");
+        check(cudaStreamSynchronize(stream), "finish sync");
+      }
+      outs[mode][r].branch.resize(static_cast<std::size_t>(rows) * kHidden);
+      outs[mode][r].hc.resize(static_cast<std::size_t>(rows) * 4 * kHidden);
+      check(cudaMemcpy(outs[mode][r].branch.data(), branch.data, outs[mode][r].branch.size() * 2,
+                       cudaMemcpyDeviceToHost),
+            "branch");
+      check(cudaMemcpy(outs[mode][r].hc.data(), hc_out.data, outs[mode][r].hc.size() * 2, cudaMemcpyDeviceToHost),
+            "hc");
+      check(cudaDeviceSynchronize(), "drain");
+      mirage_v41_prefill_ffn_destroy(ffn);
+      cudaStreamDestroy(stream);
+    };
+    std::vector<std::thread> threads;
+    for (int r = 1; r < kWorld; ++r) threads.emplace_back(run_rank, r);
+    run_rank(0);
+    for (auto& thread : threads) thread.join();
+  }
+  const std::string what =
+      "branch gather rows " + std::to_string(rows) + " ring " + std::to_string(ring) + (skip ? " skip" : "");
+  bool nonzero = false;
+  for (const auto v : outs[0][0].branch) nonzero |= (v & 0x7fffU) != 0;
+  expect(nonzero, what + ": nontrivial branch");
+  static constexpr const char* modes[4] = {"default", "branch", "branch+fp8 parts", "fp8 parts"};
+  for (int m = 1; m < 4; ++m)
+    for (int r = 0; r < kWorld; ++r) {
+      const std::string label = what + " " + modes[m] + ": rank " + std::to_string(r);
+      expect(outs[0][r].status == cudaSuccess && outs[m][r].status == cudaSuccess, label + " partial");
+      expect(outs[m][r].branch == outs[0][r].branch, label + " branch == default");
+      expect(outs[m][r].hc == outs[0][r].hc, label + " hc_post == default");
+      expect(outs[m][r].branch == outs[m][0].branch, label + " == rank 0");
+    }
+  std::printf("%s: %s\n", what.c_str(), failures == 0 ? "PASS" : "FAIL so far");
+}
+
 void test_prefill(const Fixture& f, Reference& ref) {
   std::uint64_t seed = 71;
   for (const int rows : {1, 2, 8}) prefill_case(f, ref, rows, 1024, 0, ++seed);  // rows kernels (small layers)
@@ -829,6 +938,10 @@ void test_prefill(const Fixture& f, Reference& ref) {
   }
   prefill_case(f, ref, 4096, 1024, 300, ++seed);  // ring wrap
   if (!quick) prefill_case(f, ref, 4096, 16384, 0, ++seed);
+  // P1: shared split + branch gather (16 rows: below the threshold, both modes default).
+  for (const int rows : {16, 17, 513}) prefill_branch_case(f, rows, 1024, ++seed);
+  prefill_branch_case(f, 4096, 1024, ++seed);   // several shared chunks of the 1,024-pair ring
+  if (!quick) prefill_branch_case(f, 4096, 16384, ++seed);
 }
 
 // ---- device-routed Windows ----------------------------------------------------------
@@ -1233,6 +1346,132 @@ void test_window(const Fixture& f, Reference& ref) {
 
 }  // namespace
 
+// ---- P1 bench (timing only): one rank of the V6 colsplit4 prefill FFN over
+// `rows` rows with uniform random top-6 routes over all 384 experts, the
+// collectives replaced by no-ops (each rank's own work; the ring gathers are
+// measured separately). 96 distinct random rank blocks serve the 384 ids
+// (e -> e % 96: every launch still streams its weights from DRAM). Prints the
+// stream time of route, routed waves (expert submission .. partial) and
+// shared + finish, median of 5.
+int bench_gather(void*, void*, std::size_t, cudaStream_t) { return 1; }
+void bench_prefill(int rank, const std::vector<int>& sizes, int branch_mode) {
+  constexpr int kDistinct = 96;
+  std::vector<unsigned char> host(kFullBlock);
+  std::uint64_t state = 0x31337ULL;
+  for (std::size_t v = 0; v < 6; ++v)
+    for (std::size_t i = 0; i < mx::full_view_bytes(v); ++i) {
+      const auto r = mix(state++);
+      host[mx::full_offset(v) + i] =
+          mx::view_scale(v) ? static_cast<unsigned char>(116 + r % 8) : static_cast<unsigned char>(r & 0x77);
+    }
+  const auto cut = mx::cut(host.data(), static_cast<std::uint32_t>(rank));
+  Device blocks(kDistinct * mx::slot_bytes);
+  for (int b = 0; b < kDistinct; ++b)
+    check(cudaMemcpy(blocks.data + static_cast<std::size_t>(b) * mx::slot_bytes, cut.data(), cut.size(),
+                     cudaMemcpyHostToDevice),
+          "bench block");
+  Device shared_w(static_cast<std::size_t>(kHidden) * kInter * 3), shared_s(160 * 72 * 3);
+  {
+    std::vector<unsigned char> bytes(shared_w.bytes);
+    for (auto& byte : bytes) byte = static_cast<unsigned char>(mix(state++) & 0x77);
+    check(cudaMemcpy(shared_w.data, bytes.data(), bytes.size(), cudaMemcpyHostToDevice), "bench shared");
+    check(cudaMemset(shared_s.data, 120, shared_s.bytes), "bench shared scales");
+  }
+  MirageV41PrefillFfnWeights weights{};
+  weights.shared_w1 = shared_w.data;
+  weights.shared_w3 = shared_w.data + static_cast<std::size_t>(kHidden) * kInter;
+  weights.shared_w2 = shared_w.data + 2 * static_cast<std::size_t>(kHidden) * kInter;
+  weights.shared_w1_scale = shared_s.data;
+  weights.shared_w3_scale = shared_s.data + 160 * 72;
+  weights.shared_w2_scale = shared_s.data + 2 * 160 * 72;
+  for (const int rows : sizes) {
+    std::mt19937_64 random(static_cast<std::uint64_t>(rows));
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(rows) * 6);
+    std::vector<float> route_weights(ids.size());
+    std::vector<__nv_bfloat16> x(static_cast<std::size_t>(rows) * kHidden);
+    for (auto& v : x) v = __float2bfloat16_rn((static_cast<float>(random() % 2001) - 1000.0F) / 1000.0F);
+    for (int row = 0; row < rows; ++row)
+      for (int k = 0; k < 6;) {
+        const auto id = static_cast<std::int32_t>(random() % 384);
+        auto* first = ids.data() + static_cast<std::size_t>(row) * 6;
+        if (std::find(first, first + k, id) != first + k) continue;
+        first[k] = id;
+        route_weights[static_cast<std::size_t>(row) * 6 + k] = 0.1F;
+        ++k;
+      }
+    Device d_x(x.size() * 2), d_ids(ids.size() * 4), d_weights(ids.size() * 4);
+    check(cudaMemcpy(d_x.data, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "bench x");
+    check(cudaMemcpy(d_ids.data, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "bench ids");
+    check(cudaMemcpy(d_weights.data, route_weights.data(), ids.size() * 4, cudaMemcpyHostToDevice), "bench w");
+    constexpr int ring = 16384;  // the serve's V6 max_wave_pairs
+    const auto bytes = mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, mx::slot_bytes, rows, ring);
+    Device workspace(bytes), hc_rows(static_cast<std::size_t>(rows) * 4 * kHidden * 2),
+        post(static_cast<std::size_t>(rows) * 16), comb(static_cast<std::size_t>(rows) * 64);
+    const MirageV41PrefillColsplit split{rank, nullptr, bench_gather, nullptr, kWorld, mx::slot_bytes};
+    cudaStream_t stream{};
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "bench stream");
+    MirageV41PrefillFfn* ffn{};
+    check(mirage_v41_prefill_ffn_create_colsplit(rows, ring, 0, &split, workspace.data, bytes, &ffn), "bench create");
+    check(mirage_v41_prefill_ffn_branch_gather(ffn, branch_mode & 1), "bench branch_gather");
+    check(mirage_v41_prefill_ffn_parts_fp8(ffn, branch_mode >> 1), "bench parts_fp8");
+    const MirageV41RowInterval interval{0, rows};
+    const MirageV41PrefillHc hc{hc_rows.data, post.as<float>(), comb.as<float>(), hc_rows.data};
+    std::vector<std::uint32_t> counts(MIRAGE_V41_PREFILL_MAX_OWNED);
+    cudaEvent_t e0, e1, e2, e3;
+    for (auto* e : {&e0, &e1, &e2, &e3}) check(cudaEventCreate(e), "bench event");
+    std::vector<double> route_ms, routed_ms, finish_ms, total_ms, host_ms;
+    for (int rep = 0; rep < 6; ++rep) {
+      check(cudaStreamSynchronize(stream), "bench sync");
+      const auto started = std::chrono::steady_clock::now();
+      check(cudaEventRecord(e0, stream), "e0");
+      check(mirage_v41_prefill_ffn_route_with(ffn, &weights, d_x.data, &interval, 1, d_ids.as<std::int32_t>(),
+                                              d_weights.as<float>(), counts.data(), stream),
+            "bench route");
+      check(cudaEventRecord(e1, stream), "e1");
+      for (std::uint32_t e = 0; e < 384; ++e)
+        if (counts[e] != 0)
+          check(mirage_v41_prefill_ffn_expert(ffn, e,
+                                              blocks.data + static_cast<std::size_t>(e % kDistinct) * mx::slot_bytes,
+                                              stream),
+                "bench expert");
+      float* y{};
+      std::size_t count{};
+      check(mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream), "bench partial");
+      check(cudaEventRecord(e2, stream), "e2");
+      check(mirage_v41_prefill_ffn_finish(ffn, &hc, nullptr, stream), "bench finish");
+      check(cudaEventRecord(e3, stream), "e3");
+      check(cudaEventSynchronize(e3), "bench e3");
+      const double host_elapsed =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+      if (rep == 0) continue;
+      float a = 0, b = 0, c = 0, t = 0;
+      check(cudaEventElapsedTime(&a, e0, e1), "t");
+      check(cudaEventElapsedTime(&b, e1, e2), "t");
+      check(cudaEventElapsedTime(&c, e2, e3), "t");
+      check(cudaEventElapsedTime(&t, e0, e3), "t");
+      route_ms.push_back(a);
+      routed_ms.push_back(b);
+      finish_ms.push_back(c);
+      total_ms.push_back(t);
+      host_ms.push_back(host_elapsed);
+    }
+    auto median = [](std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    const double flops = 2.0 * rows * (6.0 * 3 * kHidden * kInter / 4 + 3.0 * kHidden * kInter);
+    std::printf("bench-prefill-ffn branch=%d rank %d rows=%d: total %.2f ms (%.2f us/row, %.1f TFLOPS incl. replicated shared) "
+                "route %.2f routed %.2f shared+finish %.2f host %.2f\n",
+                branch_mode, rank, rows, median(total_ms), median(total_ms) * 1000.0 / rows,
+                flops / median(total_ms) / 1e9,
+                median(route_ms), median(routed_ms), median(finish_ms), median(host_ms));
+    std::fflush(stdout);
+    for (auto* e : {&e0, &e1, &e2, &e3}) cudaEventDestroy(*e);
+    mirage_v41_prefill_ffn_destroy(ffn);
+    cudaStreamDestroy(stream);
+  }
+}
+
 int main(int argc, char** argv) {
   bool decode = false, prefill = false, rows = false;
   std::string checkpoint_dir;
@@ -1245,7 +1484,33 @@ int main(int argc, char** argv) {
     else if (arg == "--quick") quick = true;
     else if (arg == "--checkpoint" && i + 1 < argc) checkpoint_dir = argv[++i];
     else if (arg == "--layer" && i + 1 < argc) layer = std::atoi(argv[++i]);
-    else {
+    else if (arg == "--branch") {
+      // P1 gate alone (parts-only fixture, < 2 GB): branch gather == default path.
+      check(cudaSetDevice(0), "device");
+      check(cudaFree(nullptr), "context");
+      std::unique_ptr<Checkpoint> branch_checkpoint;
+      for (int j = i + 1; j + 1 < argc; ++j)
+        if (std::string(argv[j]) == "--checkpoint") branch_checkpoint = std::make_unique<Checkpoint>(argv[j + 1]);
+      const Fixture parts(branch_checkpoint.get(), layer, true);
+      std::uint64_t seed = 171;
+      for (const int rows : {16, 17, 513, 2048, 4096}) prefill_branch_case(parts, rows, 1024, ++seed);
+      for (const int rows : {17, 513}) prefill_branch_case(parts, rows, 1024, ++seed, true);
+      if (failures != 0) {
+        std::fprintf(stderr, "mirage_deepseek_v41_mxfp4_colsplit4_test --branch: %d failures\n", failures);
+        return 1;
+      }
+      std::printf("mirage_deepseek_v41_mxfp4_colsplit4_test --branch: PASS (%s)\n", parts.source.c_str());
+      return 0;
+    }
+    else if (arg.rfind("--bench-prefill=", 0) == 0) {
+      std::vector<int> sizes;
+      std::stringstream in(arg.substr(16));
+      for (std::string item; std::getline(in, item, ',');) sizes.push_back(std::stoi(item));
+      check(cudaSetDevice(0), "device");
+      for (const int branch_mode : {0, 1, 3})
+        for (const int rank : {0, 2}) bench_prefill(rank, sizes, branch_mode);
+      return 0;
+    } else {
       std::fputs("usage: mirage_deepseek_v41_mxfp4_colsplit4_test [--decode] [--prefill] [--rows] [--quick] "
                  "[--checkpoint DIR [--layer L]]\n", stderr);
       return 2;
