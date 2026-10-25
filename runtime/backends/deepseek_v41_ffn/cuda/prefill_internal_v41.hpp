@@ -64,6 +64,11 @@ std::size_t mhc_scratch_floats(int rows);
 cudaError_t mhc_mixes(const MirageV41Prefill& k, const void* hc, const float* fn, const float* scale,
                       const float* base, float* scratch, float* pre, float* post, float* comb, int rows,
                       cudaStream_t stream);
+// P2: glue hc_pre then rmsnorm (5120 elements) of rows of hc (bf16 [rows][4][5120],
+// pre fp32 [rows][4], weight bf16 [5120]) into out (bf16 [rows][5120]) in one
+// pass, bit for bit the two glue kernels; out must not overlap hc.
+cudaError_t hc_pre_norm(const void* hc, const float* pre, const void* weight, void* out, int rows,
+                        cudaStream_t stream);
 // glue hc_post, in place on hc (one thread per column holds the 4 copies).
 cudaError_t hc_post_inplace(const void* branch, void* hc, const float* post, const float* comb, int rows,
                             cudaStream_t stream);

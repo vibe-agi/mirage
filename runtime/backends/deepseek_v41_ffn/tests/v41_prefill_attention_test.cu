@@ -1609,6 +1609,30 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
                 static_cast<std::size_t>(w) * 10240);
     }
   }
+  // P2: hc_pre_norm (hc_pre + rmsnorm in one pass) vs the glue pair per row
+  // (the decode's tokens == 1 calls), incl. an all-zero row and a wide-range row.
+  {
+    const int rows = max_rows;
+    Buffer hc(static_cast<std::size_t>(rows) * 40960), pre(rows * 16), weight(5120 * 2),
+        out(static_cast<std::size_t>(rows) * 10240), ref(static_cast<std::size_t>(rows) * 10240);
+    rand_bf16(hc.p, static_cast<std::size_t>(rows) * 20480, 71, -3.0F, 3.0F);
+    rand_f32(pre.p, rows * 4, 72, -1.0F, 2.0F);
+    rand_bf16(weight.p, 5120, 73, -1.5F, 1.5F);
+    CK(cudaMemsetAsync(hc.p, 0, 40960, s));  // row 0: all zero
+    if (rows > 1) rand_bf16(hc.as<unsigned char>() + 40960, 20480, 74, -3.0e4F, 3.0e4F);
+    for (int r = 0; r < rows; ++r) {
+      void* row = ref.as<unsigned char>() + static_cast<std::size_t>(r) * 10240;
+      d.pre(hc.as<unsigned char>() + static_cast<std::size_t>(r) * 40960, pre.as<float>() + r * 4, row, s);
+      d.norm(row, weight.p, row, 5120, s);
+    }
+    for (int n : row_counts) {
+      CK(cudaMemsetAsync(out.p, 0xff, out.bytes, s));
+      CK(pf::hc_pre_norm(hc.p, pre.as<float>(), weight.p, out.p, n, s));
+      CK(cudaStreamSynchronize(s));
+      g.compare("hc_pre_norm vs glue hc_pre + rmsnorm rows=" + std::to_string(n), out.p, ref.p,
+                static_cast<std::size_t>(n) * 10240);
+    }
+  }
   // hc_post in place vs the glue kernel per row.
   {
     const int rows = std::min(max_rows, 300);

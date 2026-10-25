@@ -37,6 +37,7 @@
 #include "prefill_internal_v41.hpp"
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 
 namespace mirage_v41_prefill {
@@ -314,6 +315,79 @@ bool mhc_fused_enabled() {
   return value == nullptr || value[0] != '0';
 }
 
+// P2: glue deepseek_v41_hc_pre then deepseek_v41_rmsnorm (5120 elements, the
+// decode's one CTA of 512 x 1 threads per row) in one pass: thread t computes
+// the hc_pre columns of its rmsnorm vectors (4 (t + 512 i) .. + 3) with
+// hc_pre's arithmetic, keeps the BF16 row in shared memory for the output loop
+// and sums the squares of exactly the values rmsnorm reads back, in rmsnorm's
+// order; tree, scale and output are rmsnorm's. hc is read once and the
+// unnormalized row never goes to memory.
+__global__ void __launch_bounds__(512) hc_pre_norm_rows(const __nv_bfloat16* __restrict__ hc,
+                                                        const float* __restrict__ pre,
+                                                        const __nv_bfloat16* __restrict__ weight,
+                                                        __nv_bfloat16* __restrict__ out) {
+  constexpr int kElements = 5120, kVectors = kElements / 4;
+  __shared__ __align__(16) __nv_bfloat16 row_x[kElements];
+  __shared__ float partial[512];
+  __shared__ float scale;
+  const int row = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(threadIdx.x);
+  const __nv_bfloat16* in = hc + static_cast<std::size_t>(row) * 4 * kElements;
+  float p[4];
+#pragma unroll
+  for (int copy = 0; copy < 4; ++copy) p[copy] = pre[row * 4 + copy];
+  float sums[4]{};
+  for (int index = t; index < kVectors; index += 512) {
+    uint2 v[4];
+#pragma unroll
+    for (int copy = 0; copy < 4; ++copy)
+      v[copy] = *reinterpret_cast<const uint2*>(in + copy * kElements + 4 * index);
+    unsigned short bits[4];
+#pragma unroll
+    for (int lane = 0; lane < 4; ++lane) {
+      float sum = 0.0F;
+#pragma unroll
+      for (int copy = 0; copy < 4; ++copy) {
+        const unsigned word = lane < 2 ? v[copy].x : v[copy].y;
+        sum = add_rn(sum, mul_rn(p[copy], (lane & 1) ? bf_hi(word) : bf_lo(word)));
+      }
+      bits[lane] = bf16_bits(sum);
+      const float value = bf(bits[lane]);
+      sums[lane] = add_rn(sums[lane], mul_rn(value, value));
+    }
+    *reinterpret_cast<uint2*>(row_x + 4 * index) =
+        make_uint2(static_cast<unsigned>(bits[0]) | (static_cast<unsigned>(bits[1]) << 16),
+                   static_cast<unsigned>(bits[2]) | (static_cast<unsigned>(bits[3]) << 16));
+  }
+  float square_sum = add_rn(add_rn(add_rn(sums[0], sums[1]), sums[2]), sums[3]);
+  partial[t] = square_sum;
+  for (int offset = 256; offset >= 32; offset /= 2) {
+    __syncthreads();
+    if (t < offset) {
+      square_sum = add_rn(square_sum, partial[t + offset]);
+      partial[t] = square_sum;
+    }
+  }
+  __syncthreads();
+  if (t < 32) {
+    for (int offset = 16; offset != 0; offset /= 2)
+      square_sum = add_rn(square_sum, __shfl_down_sync(0xffffffffU, square_sum, offset));
+  }
+  if (t == 0) scale = rsqrtf(add_rn(mul_rn(square_sum, 0x1.99999ap-13F), 1e-20F));
+  __syncthreads();  // also publishes row_x
+  const float s = scale;
+  __nv_bfloat16* o = out + static_cast<std::size_t>(row) * kElements;
+  for (int index = t; index < kVectors; index += 512) {
+    const uint2 x = *reinterpret_cast<const uint2*>(row_x + 4 * index);
+    const uint2 w = *reinterpret_cast<const uint2*>(weight + 4 * index);
+    const float n0 = mul_rn(bf_lo(x.x), s), n1 = mul_rn(bf_hi(x.x), s), n2 = mul_rn(bf_lo(x.y), s),
+                n3 = mul_rn(bf_hi(x.y), s);
+    *reinterpret_cast<uint2*>(o + 4 * index) =
+        make_uint2(pack_bf16(mul_rn(bf_lo(w.x), n0), mul_rn(bf_hi(w.x), n1)),
+                   pack_bf16(mul_rn(bf_lo(w.y), n2), mul_rn(bf_hi(w.y), n3)));
+  }
+}
+
 // glue deepseek_v41_hc_post per element; one thread owns a column of all four
 // copies, so the update can be in place.
 __global__ void __launch_bounds__(256) hc_post_rows(const __nv_bfloat16* __restrict__ branch_in,
@@ -380,6 +454,18 @@ cudaError_t mhc_mixes(const MirageV41Prefill& k, const void* hc, const float* fn
                         reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
              ? cudaSuccess
              : cudaErrorLaunchFailure;
+}
+
+cudaError_t hc_pre_norm(const void* hc, const float* pre, const void* weight, void* out, int rows,
+                        cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  if (reinterpret_cast<std::uintptr_t>(hc) % 8 != 0 || reinterpret_cast<std::uintptr_t>(weight) % 8 != 0 ||
+      reinterpret_cast<std::uintptr_t>(out) % 8 != 0)
+    return cudaErrorInvalidValue;
+  hc_pre_norm_rows<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(hc), pre, static_cast<const __nv_bfloat16*>(weight),
+      static_cast<__nv_bfloat16*>(out));
+  return cudaGetLastError();
 }
 
 cudaError_t hc_post_inplace(const void* branch, void* hc, const float* post, const float* comb, int rows,

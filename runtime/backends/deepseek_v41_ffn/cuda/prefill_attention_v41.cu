@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 
 namespace mirage_v41_prefill {
@@ -81,6 +82,28 @@ cudaError_t hc_pre(const MirageV41Prefill& k, const void* hc, const float* pre, 
                         reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
              ? cudaSuccess
              : cudaErrorLaunchFailure;
+}
+
+// x = rmsnorm(hc_pre(hc, pre)) (5120 elements): P2's one-pass twin, or the glue
+// pair with MIRAGE_V41_PREFILL_HC_PRE_NORM=0 (read per call; the same bits).
+cudaError_t rmsnorm(const MirageV41Prefill& k, const void* in, const void* weight, void* out, int elements,
+                    int rows, cudaStream_t stream);
+cudaError_t hc_pre_norm(const MirageV41Prefill& k, const void* hc, const float* pre, const void* weight, void* out,
+                        int rows, cudaStream_t stream) {
+  const char* fused = std::getenv("MIRAGE_V41_PREFILL_HC_PRE_NORM");
+  if (fused == nullptr || fused[0] != '0') {
+    const cudaError_t status = hc_pre_norm(hc, pre, weight, out, rows, stream);
+    if (status != cudaErrorInvalidValue) {
+      mark_stage("hc_pre_norm", stream);
+      return status;
+    }
+  }
+  cudaError_t status = hc_pre(k, hc, pre, out, rows, stream);
+  if (status != cudaSuccess) return status;
+  mark_stage("hc_pre", stream);
+  status = rmsnorm(k, out, weight, out, 5120, rows, stream);
+  if (status == cudaSuccess) mark_stage("hc_pre_norm", stream);
+  return status;
 }
 
 cudaError_t rmsnorm(const MirageV41Prefill& k, const void* in, const void* weight, void* out, int elements,
@@ -577,10 +600,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
                    mhc, attn_pre, attn_post, attn_comb, F, stream));
   mark_stage("mhc_attn", stream);
   // (2) x = attn_norm(hc_pre(hc, pre)) for every row (glue hc_pre + rmsnorm).
-  V5_TRY(hc_pre(k, hc, a->pre, x, M, stream));
-  mark_stage("hc_pre", stream);
-  V5_TRY(rmsnorm(k, x, a->attn_norm, x, 5120, M, stream));
-  mark_stage("hc_pre_norm", stream);
+  V5_TRY(hc_pre_norm(k, hc, a->pre, a->attn_norm, x, M, stream));
   // (3) act_quant of the rows with window KV or queries (quant_hidden).
   V5_TRY(act_quant(k.act_hidden, x + static_cast<std::size_t>(P) * 5120, x_fp8 + static_cast<std::size_t>(P) * 5120,
                    x_scale + static_cast<std::size_t>(P) * 160, 160, M - P, stream));
@@ -737,8 +757,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
                      a->ffn_comb + static_cast<std::size_t>(W) * 16, F, stream));
     mark_stage("mhc_ffn", stream);
     auto* ffn_input = static_cast<__nv_bfloat16*>(a->ffn_input) + static_cast<std::size_t>(W) * 5120;
-    V5_TRY(hc_pre(k, full_hc, attn_pre, ffn_input, F, stream));
-    V5_TRY(rmsnorm(k, ffn_input, a->ffn_norm, ffn_input, 5120, F, stream));
+    V5_TRY(hc_pre_norm(k, full_hc, attn_pre, a->ffn_norm, ffn_input, F, stream));
     if (a->ffn_fp8 != nullptr && a->ffn_scale != nullptr)
       V5_TRY(act_quant(k.act_hidden, ffn_input, static_cast<unsigned char*>(a->ffn_fp8) + static_cast<std::size_t>(W) * 5120,
                        static_cast<unsigned char*>(a->ffn_scale) + static_cast<std::size_t>(W) * 160, 160, F, stream));
