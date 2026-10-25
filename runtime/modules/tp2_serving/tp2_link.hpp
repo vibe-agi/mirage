@@ -113,7 +113,18 @@ inline constexpr std::uint32_t session_reset = 1, session_run = 2, session_trunc
                                session_joint_run = 65536, session_joint_reply = 131072,
                                session_joint_ready = 262144,
                                session_command_complete = 524288,
-                               session_pipeline_agree = 1048576, session_pipeline_agreed = 2097152;
+                               session_pipeline_agree = 1048576, session_pipeline_agreed = 2097152,
+                               session_joint_verify = 4194304, session_joint_commit = 8388608;
+// J1 (resident banks with the joint_verify feature only; resident_protocol.hpp):
+// JOINT_VERIFY (4194304, flag session_draft): ONE verify forward over the rows
+// of n = 2..8 banks at their own positions (bank b's rows: its next input,
+// then its DSpark drafts); values = [n, then per bank: slot, rows, check
+// (0/1), the bank's last drawn token or -1, sample (0/1), 3 sampling words
+// (0 without), the rows' inputs]; every bank's rows stay provisional.
+// JOINT_COMMIT (8388608, flag session_draft): values = [n, then per bank (the
+// JOINT_VERIFY's order): slot, e, t_0 .. t_{e-1}]: bank b keeps rows 0 .. e-1
+// (every follower checks e against its own acceptance bound and the drawn
+// tokens), then every rank runs the draft step of each bank over its kept rows.
 // Model-private 128-byte descriptor preceded by version1. Header position is
 // the agreement sequence; this is independent of generic command completion.
 inline constexpr std::size_t session_pipeline_agreement_words = 17;

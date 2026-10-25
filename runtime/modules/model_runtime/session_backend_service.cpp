@@ -115,6 +115,7 @@ void SessionEngine::retire(RequestCursorId id) noexcept {
   if (found == cursors_.end()) return;
   release_source(found->second);
   writers_[found->second.command.slot] = 0;
+  slots_[found->second.command.slot]->end_request();
   if (sampling_cursor_ == id) sampling_cursor_ = 0;
   cursors_.erase(found);
 }

@@ -116,6 +116,11 @@ class SlotModel {
     static_cast<void>(eos_ids);
     static_cast<void>(remaining);
   }
+  // The engine retired the slot's running request (done, cancelled, failed or
+  // recovered): no run of it follows. A target computing rows ahead for a
+  // concurrently decoding request (J1 joint verify) stops treating it as one.
+  // Must not throw; the default does nothing.
+  virtual void end_request() noexcept {}
   // Whether fork_from() starts this slot from another slot's state instead of
   // recomputing (advertised as backend_ready "fork" when every slot does; the
   // frontend asks for forks only then).

@@ -843,8 +843,9 @@ void peer_close_probe() {
 // sampled, across requests, rollbacks and forks, and rank 1 must replay it all.
 struct CopyModel {
   std::vector<std::int64_t> tokens;
-  std::uint64_t forwards{}, verify_calls{};
+  std::uint64_t forwards{}, verify_calls{}, joint_calls{};
   std::size_t pending{};  // provisional rows of the last verify
+  std::vector<std::pair<std::size_t, std::size_t>> joint_rows;  // J1: (slot, rows) of the last joint verify
   bool truncating{};
   [[nodiscard]] std::uint64_t position() const { return tokens.size(); }
   [[nodiscard]] std::int64_t next() const {
@@ -939,9 +940,14 @@ struct CopyStates {
 // invalid token: the k rule must cut there) and a low confidence at others
 // (the k rule must stop short). `corrupt` makes this rank's drafts differ from
 // the other rank's (the follower mismatch must fail closed).
+struct CopyStates;
+const std::vector<std::int64_t>& slot_history(const CopyStates& states, std::size_t slot);
 struct MockDrafter {
   explicit MockDrafter(CopyModel& m) : model(m) {}
   CopyModel& model;
+  // J1: the bank, so a draft step may name a slot that is not active (the
+  // joint commit's passengers); without it the active slot's history.
+  const CopyStates* states{};
   std::size_t window{16};
   std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;
   bool corrupt{};
@@ -960,20 +966,21 @@ struct MockDrafter {
     // The rows are committed history, or (an early draft step, M14) the
     // accepted rows of the pending verify: the anchor then lies below the
     // provisional position.
-    if (request.rows == 0 || request.anchor + 1 > model.position() ||
-        (request.anchor + 1 != model.position() && model.pending == 0) || request.slot >= rings.size())
+    const auto& history = states ? slot_history(*states, request.slot) : model.tokens;
+    if (request.rows == 0 || request.anchor + 1 > history.size() ||
+        (request.anchor + 1 != history.size() && model.pending == 0) || request.slot >= rings.size())
       throw std::runtime_error("mock drafter: the committed rows are not the model's history");
     ++draft_calls;
     last_anchor = request.anchor;
     auto& ring = rings[request.slot];
     const auto rows = std::min<std::size_t>(request.rows, window);
-    for (std::uint64_t q = request.anchor + 1 - rows; q <= request.anchor; ++q) ring[q] = model.tokens[q];
+    for (std::uint64_t q = request.anchor + 1 - rows; q <= request.anchor; ++q) ring[q] = history[q];
     for (auto item = ring.begin(); item != ring.end();)
       item = item->first + window <= request.anchor ? ring.erase(item) : std::next(item);
     tp2::ReplicaDraft reply;
     if (!request.want) { ++window_calls; return reply; }
     CopyModel oracle;
-    oracle.tokens.assign(model.tokens.begin(), model.tokens.begin() + static_cast<std::ptrdiff_t>(request.anchor + 1));
+    oracle.tokens.assign(history.begin(), history.begin() + static_cast<std::ptrdiff_t>(request.anchor + 1));
     oracle.tokens.push_back(request.token);
     reply.count = 5;
     for (std::size_t i = 0; i < 5; ++i) {
@@ -1028,12 +1035,17 @@ struct MockDrafter {
   }
 };
 
+const std::vector<std::int64_t>& slot_history(const CopyStates& states, std::size_t slot) {
+  return states.history(slot);
+}
+
 // `states` (optional): a resident bank (state snapshots) with layer-major
 // prefill instead of chunks; `drafter` (optional, needs `states`): the DSpark
-// drafter hooks.
+// drafter hooks; `joint` (J1, needs both): the joint verify hooks (one
+// forward over several slots' rows, each slot's tokens in its own history).
 // `ahead` (M14): the early draft steps (ReplicaHooks::draft_ahead).
 tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative, CopyStates* states = nullptr,
-                             MockDrafter* drafter = nullptr, bool ahead = false) {
+                             MockDrafter* drafter = nullptr, bool ahead = false, bool joint = false) {
   tp2::ReplicaHooks value;
   value.label = "copy";
   value.position = [&model] { return model.position(); };
@@ -1097,6 +1109,45 @@ tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative, CopyStates* sta
       // The verify pushed `rows` provisional tokens: keep the first `accepted` of them.
       model.tokens.resize(model.tokens.size() - model.pending + accepted);
       model.pending = 0;
+    };
+  }
+  if (speculative && states && drafter && joint) {
+    // J1: each bank's rows appended to its own history at its position, drawn
+    // as the verify mock draws (row j sees rows <= j of its bank only); the
+    // active slot is restored.
+    value.joint_verify = [&model, states](std::span<const tp2::ReplicaJointVerifyBank> banks) {
+      if (!model.joint_rows.empty() || model.pending != 0)
+        throw std::runtime_error("mock joint verify: rows still provisional");
+      const auto incoming = states->active_slot;
+      std::vector<std::vector<std::int64_t>> result;
+      for (const auto& bank : banks) {
+        states->select(bank.slot);
+        if (model.position() != bank.position) throw std::runtime_error("mock joint verify: bank position differs");
+        std::vector<std::int64_t> drawn;
+        for (const auto token : bank.inputs) {
+          model.tokens.push_back(token);
+          drawn.push_back(bank.sampling ? model.draw(*bank.sampling) : model.next());
+        }
+        if (model.truncating && ++model.verify_calls % 3 == 0) drawn.resize(1);
+        model.joint_rows.emplace_back(bank.slot, bank.inputs.size());
+        result.push_back(std::move(drawn));
+      }
+      states->select(incoming);
+      ++model.forwards;
+      ++model.joint_calls;
+      return result;
+    };
+    value.joint_commit = [&model, states](std::span<const std::size_t> kept) {
+      if (kept.size() != model.joint_rows.size()) throw std::runtime_error("mock joint commit: bank count differs");
+      const auto incoming = states->active_slot;
+      for (std::size_t b = 0; b < kept.size(); ++b) {
+        const auto [slot, rows] = model.joint_rows[b];
+        if (kept[b] == 0 || kept[b] > rows) throw std::runtime_error("mock joint commit: kept rows differ");
+        states->select(slot);
+        model.tokens.resize(model.tokens.size() - rows + kept[b]);
+      }
+      states->select(incoming);
+      model.joint_rows.clear();
     };
   }
   return value;
@@ -2369,6 +2420,7 @@ struct Interleaved {
   std::array<std::vector<std::int64_t>, 2> tokens, history, model_history;
   std::uint64_t verifies{}, kept{}, dspark_verifies{}, dspark_kept{}, forwards{}, carries{}, settles{};
   std::uint64_t early_drafts{}, redrafts{};
+  std::uint64_t joint_verifies{}, passenger_rows{};
   std::array<std::uint64_t, 6> k_hist{};
   std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;  // the leader drafter's final windows
   bool windows{true};
@@ -2385,28 +2437,44 @@ struct InterleavedMode {
   bool cancel_continue{false};
   std::size_t concurrent_k{5};
   bool ahead{false};  // M14: the early draft steps on both ranks
+  bool joint{false};  // J1: joint verifies of both slots (both ranks hold the hooks)
+  bool truncating{false};  // every third verify keeps only its first row valid
+  std::size_t followers{1};
 };
 Interleaved interleaved_session(InterleavedMode mode) {
   Interleaved result;
-  tp2::LoopbackLink link;
-  CopyModel leader_model, follower_model;
-  CopyStates leader_states{leader_model}, follower_states{follower_model};
-  MockDrafter leader_drafter{leader_model}, follower_drafter{follower_model};
+  tp2::LoopbackLink link(static_cast<std::uint32_t>(mode.followers + 1));
+  CopyModel leader_model;
+  leader_model.truncating = mode.truncating;
+  CopyStates leader_states{leader_model};
+  MockDrafter leader_drafter{leader_model};
+  leader_drafter.states = &leader_states;
   tp2::SessionReplica<CopyStates> leader(
       leader_states, &link.end(0),
-      copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter, mode.ahead));
-  tp2::SessionReplica<CopyStates> follower(
-      follower_states, nullptr,
-      copy_hooks(follower_model, mode.speculative, &follower_states, &follower_drafter, mode.ahead));
-  std::string follower_error;
-  std::thread thread([&] {
-    try {
-      static_cast<void>(follower.follow(link.end(1)));
-    } catch (const std::exception& error) {
-      follower_error = std::string("follower: ") + error.what();
-      link.abort();
-    }
-  });
+      copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter, mode.ahead, mode.joint));
+  std::vector<std::unique_ptr<CopyFollower>> followers;
+  for (std::size_t index = 0; index < mode.followers; ++index) {
+    auto& rank = *followers.emplace_back(std::make_unique<CopyFollower>());
+    rank.model.truncating = mode.truncating;
+    rank.drafter.states = &rank.states;
+    rank.replica.emplace(rank.states, nullptr,
+                         copy_hooks(rank.model, mode.speculative, &rank.states, &rank.drafter, mode.ahead, mode.joint));
+  }
+  auto& follower_model = followers[0]->model;
+  auto& follower_states = followers[0]->states;
+  auto& follower_drafter = followers[0]->drafter;
+  auto& follower = *followers[0]->replica;
+  std::vector<std::thread> threads;
+  for (std::size_t index = 0; index < followers.size(); ++index)
+    threads.emplace_back([&, index] {
+      auto& rank = *followers[index];
+      try {
+        rank.steps = rank.replica->follow(link.end(static_cast<std::uint32_t>(index + 1)));
+      } catch (const std::exception& error) {
+        rank.error = "follower " + std::to_string(index + 1) + ": " + error.what();
+        link.abort();
+      }
+    });
   try {
     leader.negotiate();
     tp2::SpeculationConfig config;
@@ -2416,6 +2484,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
     if (mode.speculative) {
       config.drafter = tp2::DrafterKind::dspark;
       leader.enable_dspark(config.dspark);
+      if (mode.joint) leader.enable_joint_verify(2);
     }
     leader.set_carry(mode.carry);
     tp2::ReplicaSlotModel<CopyStates> slot0(leader, 0, nullptr, config), slot1(leader, 1, nullptr, config);
@@ -2491,15 +2560,24 @@ Interleaved interleaved_session(InterleavedMode mode) {
     result.error = std::string("leader: ") + error.what();
     link.abort();
   }
-  thread.join();
-  if (!follower_error.empty()) result.error = follower_error + (result.error.empty() ? "" : "; " + result.error);
-  if (result.error.empty() && (leader_model.tokens != follower_model.tokens ||
-                               leader_states.parked != follower_states.parked || leader.steps() != follower.steps()))
-    result.error = "the ranks' histories or step counts differ";
-  if (result.error.empty() && mode.speculative &&
-      (leader_drafter.rings != follower_drafter.rings || leader_drafter.draft_calls != follower_drafter.draft_calls ||
-       leader.redrafts() != follower.redrafts()))
-    result.error = "the ranks' drafter windows or draft counts differ";
+  for (auto& thread : threads) thread.join();
+  for (const auto& rank : followers)
+    if (!rank->error.empty()) result.error = rank->error + (result.error.empty() ? "" : "; " + result.error);
+  for (const auto& rank : followers) {
+    if (result.error.empty() && (leader_model.tokens != rank->model.tokens ||
+                                 leader_states.parked != rank->states.parked || leader.steps() != rank->steps))
+      result.error = "the ranks' histories or step counts differ";
+    if (result.error.empty() && mode.speculative &&
+        (leader_drafter.rings != rank->drafter.rings || leader_drafter.draft_calls != rank->drafter.draft_calls ||
+         leader.redrafts() != rank->replica->redrafts() || leader.joint_verifies() != rank->replica->joint_verifies()))
+      result.error = "the ranks' drafter windows, draft or joint counts differ";
+  }
+  static_cast<void>(follower_model);
+  static_cast<void>(follower_states);
+  static_cast<void>(follower_drafter);
+  static_cast<void>(follower);
+  result.joint_verifies = leader.joint_verifies();
+  result.passenger_rows = leader.joint_passenger_rows();
   result.early_drafts = leader.early_drafts();
   result.redrafts = leader.redrafts();
   result.rings = leader_drafter.rings;
@@ -2937,6 +3015,220 @@ void dspark_ahead_protocol() {
   std::cout << "dspark ahead protocol\n";
 }
 
+// ---- J1: joint verifies (MIRAGE_V41_JOINT_VERIFY) --------------------------
+// Two requests interleaved through the real SessionEngine; each step that
+// needs a forward runs the active slot's rows with the other decoding slot's
+// rows in ONE joint verify; the passenger's kept rows are carried. Every
+// slot's tokens, history and drafter window equal the plain (no speculation)
+// run's exactly, on every rank, and the joint run needs fewer forwards.
+void joint_verify_interleaved() {
+  for (const bool sampled : {false, true})
+    for (const bool run_ahead : {false, true})
+      for (const bool truncating : {false, true}) {
+        const std::string name = std::string(sampled ? "sampled" : "greedy") + (run_ahead ? " run-ahead" : "") +
+                                 (truncating ? " truncating" : "");
+        InterleavedMode mode;
+        mode.sampled = sampled;
+        mode.run_ahead = run_ahead;
+        mode.truncating = truncating;
+        auto plain_mode = mode;
+        plain_mode.speculative = false;
+        auto joint_mode = mode;
+        joint_mode.joint = true;
+        const auto plain = interleaved_session(plain_mode);
+        const auto mixed = interleaved_session(mode);
+        const auto joint = interleaved_session(joint_mode);
+        for (const auto* run : {&plain, &mixed, &joint})
+          check(run->error.empty(), "joint verify " + name + ": " + run->error);
+        check(joint.tokens == plain.tokens && joint.history == plain.history,
+              "joint verify " + name + ": the token streams and histories equal the plain ones");
+        check(joint.model_history == joint.history && joint.windows,
+              "joint verify " + name + ": the model and the drafter hold exactly the engine's history");
+        check(joint.joint_verifies > 0 && joint.passenger_rows > 0,
+              "joint verify " + name + ": joint verifies ran and passengers kept rows (" +
+                  std::to_string(joint.joint_verifies) + ")");
+        check(joint.forwards < mixed.forwards,
+              "joint verify " + name + ": fewer forwards than interleaved single verifies (" +
+                  std::to_string(joint.forwards) + " vs " + std::to_string(mixed.forwards) + ")");
+        check(joint.settles == 0, "joint verify " + name + ": nothing to settle");
+        std::printf("joint verify %s: forwards plain %llu interleaved %llu joint %llu, joint verifies %llu, "
+                    "passenger rows %llu\n",
+                    name.c_str(), static_cast<unsigned long long>(plain.forwards),
+                    static_cast<unsigned long long>(mixed.forwards), static_cast<unsigned long long>(joint.forwards),
+                    static_cast<unsigned long long>(joint.joint_verifies),
+                    static_cast<unsigned long long>(joint.passenger_rows));
+      }
+  // The TP4 group: three followers, M14's early draft steps on (single verifies
+  // still use them; joint verifies draft at their JOINT_COMMIT).
+  for (const bool ahead : {false, true}) {
+    InterleavedMode mode;
+    mode.followers = 3;
+    mode.ahead = ahead;
+    mode.run_ahead = true;
+    auto plain_mode = mode;
+    plain_mode.speculative = false;
+    auto joint_mode = mode;
+    joint_mode.joint = true;
+    const auto plain = interleaved_session(plain_mode);
+    const auto joint = interleaved_session(joint_mode);
+    check(plain.error.empty() && joint.error.empty(), "joint verify world 4: " + plain.error + joint.error);
+    check(joint.tokens == plain.tokens && joint.history == plain.history && joint.model_history == joint.history &&
+              joint.windows && joint.joint_verifies > 0,
+          std::string("joint verify world 4") + (ahead ? " ahead" : "") + ": streams, state and counts equal");
+  }
+  // One request alone: no passenger, no joint verify, the single-slot path.
+  {
+    InterleavedMode mode;
+    mode.joint = true;
+    mode.interleave = false;
+    auto plain_mode = mode;
+    plain_mode.speculative = false;
+    plain_mode.joint = false;
+    const auto plain = interleaved_session(plain_mode);
+    const auto alone = interleaved_session(mode);
+    check(plain.error.empty() && alone.error.empty(), "joint verify alone: " + plain.error + alone.error);
+    check(alone.tokens == plain.tokens && alone.history == plain.history && alone.joint_verifies == 0 &&
+              alone.dspark_verifies > 0,
+          "joint verify alone: sequential requests never ride along");
+  }
+  // A cancelled request with carried passenger rows; continuations keep the
+  // whole history (the carried rows settle exactly), with and without run-ahead.
+  for (const bool run_ahead : {false, true}) {
+    InterleavedMode mode;
+    mode.cancel_continue = true;
+    mode.run_ahead = run_ahead;
+    mode.joint = true;
+    auto plain_mode = mode;
+    plain_mode.speculative = false;
+    plain_mode.joint = false;
+    const auto plain = interleaved_session(plain_mode);
+    const auto joint = interleaved_session(mode);
+    check(plain.error.empty() && joint.error.empty(), "joint verify cancel-continue: " + plain.error + joint.error);
+    check(joint.tokens == plain.tokens && joint.history == plain.history && joint.model_history == joint.history &&
+              joint.windows && joint.joint_verifies > 0,
+          std::string("joint verify cancel-continue") + (run_ahead ? " run-ahead" : "") +
+              ": streams and state equal the plain run");
+    std::printf("joint verify cancel-continue%s: joint verifies %llu settles %llu\n", run_ahead ? " run-ahead" : "",
+                static_cast<unsigned long long>(joint.joint_verifies), static_cast<unsigned long long>(joint.settles));
+  }
+  std::cout << "joint verify interleaved\n";
+}
+
+// The joint_verify feature bit: advertised iff the joint hooks exist (with the
+// drafter); a rank without them makes the hello differ; enable_joint_verify
+// needs DSpark on and the bit; the hooks come in pairs.
+void joint_verify_negotiation() {
+  for (const bool follower_joint : {true, false}) {
+    tp2::LoopbackLink link;
+    CopyModel lm, fm;
+    CopyStates ls{lm}, fs{fm};
+    MockDrafter ld{lm}, fd{fm};
+    tp2::SessionReplica<CopyStates> leader(ls, &link.end(0), copy_hooks(lm, true, &ls, &ld, false, true));
+    tp2::SessionReplica<CopyStates> follower(fs, nullptr, copy_hooks(fm, true, &fs, &fd, false, follower_joint));
+    std::string follower_error;
+    std::thread thread([&] {
+      try { follower.follow(link.end(1)); }
+      catch (const std::exception& error) { follower_error = error.what(); link.abort(); }
+    });
+    std::string leader_error;
+    try {
+      leader.negotiate();
+      check(leader.joint_verify_available(), "joint verify advertised by both ranks");
+      bool early = false;
+      try { leader.enable_joint_verify(2); } catch (const std::runtime_error&) { early = true; }
+      check(early, "enable_joint_verify before enable_dspark is refused");
+      leader.enable_dspark({});
+      bool wide = false;
+      try { leader.enable_joint_verify(3); } catch (const std::runtime_error&) { wide = true; }
+      check(wide, "more joint banks than slots is refused");
+      leader.enable_joint_verify(2);
+      check(leader.joint_verify_banks() == 2, "joint verify enabled");
+      leader.close();
+    } catch (const std::exception& error) {
+      leader_error = error.what();
+      link.abort();
+    }
+    thread.join();
+    if (follower_joint)
+      check(leader_error.empty() && follower_error.empty(), "joint verify negotiation: " + leader_error + follower_error);
+    else
+      check(!leader_error.empty() && !follower_error.empty(), "a rank without the joint hooks fails the hello");
+  }
+  {
+    CopyModel m; CopyStates st{m}; MockDrafter d{m};
+    bool rejected = false;
+    try { auto hooks = copy_hooks(m, true, &st, &d, false, true); hooks.joint_commit = {}; tp2::SessionReplica<CopyStates> r(st, nullptr, std::move(hooks)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "a joint verify hook without its commit is refused");
+    rejected = false;
+    try {
+      auto hooks = copy_hooks(m, true, &st, &d, false, true);
+      hooks.draft = {}; hooks.draft_truncate = {}; hooks.draft_fork = {}; hooks.draft_clear = {};
+      hooks.draft_save = {}; hooks.draft_restore = {};
+      tp2::SessionReplica<CopyStates> r(st, nullptr, std::move(hooks));
+    } catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "joint verify hooks without the drafter hooks are refused");
+  }
+  std::cout << "joint verify negotiation\n";
+}
+
+// The JOINT_VERIFY / JOINT_COMMIT transitions: per-bank provisional rows, the
+// commit's kept rows and order, and every other opcode refused in between.
+void joint_verify_protocol() {
+  ToyModel model;
+  ToyStates states{model};
+  bank_size(states, 3);
+  auto bank = bank_context(states);
+  bank.features |= rp::speculate | rp::dspark;
+  const auto accepted = [](const rp::Bank& b, const tp2::Command& command) {
+    try { static_cast<void>(rp::encode(b, command)); return true; }
+    catch (const std::runtime_error&) { return false; }
+  };
+  // [n, per bank: slot, rows, check, last, sample, 3 words, inputs]
+  const tp2::Command verify{tp2::session_joint_verify, tp2::session_draft, 0,
+                            {2, 0, 3, 0, -1, 0, 0, 0, 0, 10, 11, 12, 1, 2, 0, -1, 0, 0, 0, 0, 20, 21}};
+  check(!accepted(bank, verify), "JOINT_VERIFY refused without the joint_verify feature");
+  auto joint = bank;
+  joint.features |= rp::joint_verify;
+  check(rp::bits(rp::hello(joint)[3]) == joint.features, "the hello carries the joint_verify bit");
+  auto no_dspark = joint;
+  no_dspark.features &= ~rp::dspark;
+  bool rejected = false;
+  try { static_cast<void>(rp::hello(no_dspark)); } catch (const std::runtime_error&) { rejected = true; }
+  check(rejected, "the joint_verify feature requires dspark");
+  check(accepted(joint, verify), "JOINT_VERIFY admitted on a joint_verify bank");
+  check(!accepted(joint, {tp2::session_joint_verify, 0, 0, verify.values}), "JOINT_VERIFY needs session_draft");
+  auto bad = verify.values;
+  bad[10] = -1;
+  check(!accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0, bad}), "negative inputs refused");
+  bad = verify.values;
+  bad[12] = 0;  // the second bank's slot equals the first's
+  check(!accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0, bad}), "duplicate banks refused");
+  bad = verify.values;
+  bad[3] = 1;  // a check without a drawn token
+  check(!accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0, bad}), "a check of no drawn token refused");
+  check(!accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0,
+                          {2, 0, 7, 0, -1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 0, -1, 0, 0, 0, 0, 1, 2}}),
+        "more than eight rows in all refused");
+  const auto post = rp::transition(joint, verify).post;
+  check(post.states[0].snapshot.position == 3 && post.states[1].snapshot.position == 2 && post.joint_banks == 2,
+        "JOINT_VERIFY advances every bank provisionally");
+  check(!accepted(post, {tp2::session_select, 0, 3, {1}}) && !accepted(post, verify),
+        "only the JOINT_COMMIT may follow a JOINT_VERIFY");
+  const tp2::Command commit{tp2::session_joint_commit, tp2::session_draft, 3, {2, 0, 2, 30, 31, 1, 1, 40}};
+  check(accepted(post, commit), "JOINT_COMMIT admitted after its JOINT_VERIFY");
+  const auto done = rp::transition(post, commit).post;
+  check(done.states[0].snapshot.position == 2 && done.states[1].snapshot.position == 1 && done.joint_banks == 0,
+        "JOINT_COMMIT keeps each bank's rows");
+  check(!accepted(post, {tp2::session_joint_commit, tp2::session_draft, 3, {2, 1, 1, 40, 0, 2, 30, 31}}),
+        "JOINT_COMMIT in another bank order refused");
+  check(!accepted(post, {tp2::session_joint_commit, tp2::session_draft, 3, {2, 0, 4, 1, 2, 3, 4, 1, 1, 40}}),
+        "JOINT_COMMIT keeping more rows than verified refused");
+  check(!accepted(joint, commit), "JOINT_COMMIT without a JOINT_VERIFY refused");
+  check(accepted(post, {tp2::session_health, 0, 3, {}}), "health probes are allowed while provisional");
+  std::cout << "joint verify protocol\n";
+}
+
 int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "checkpoint-budget") { checkpoint_budget_prefill(); return failures ? 1 : 0; }
   if (argc > 1 && std::string(argv[1]) == "resident-gate") { resident_gate_all_supported_counts(); return 0; }
@@ -2987,6 +3279,9 @@ int main(int argc, char** argv) {
   dspark_follower_ahead();
   dspark_ahead_undo();
   dspark_ahead_interleaved();
+  joint_verify_protocol();
+  joint_verify_negotiation();
+  joint_verify_interleaved();
   if (failures != 0) return 1;
   std::printf("tp2 session replica test passed\n");
   return 0;

@@ -88,6 +88,17 @@ struct DecodeReach final {
   std::size_t remaining{std::numeric_limits<std::size_t>::max()};
 };
 
+// J1 (docs/plans/deepseek-v41-dspark-drafter.md, J1): one bank's rows of a joint
+// verify (ReplicaHooks::joint_verify): `inputs` = [t, d_1 .. d_k] at the
+// bank's session position `position` (k >= 0), drawn with `sampling`
+// (nullopt: greedy) at positions position + j + 1.
+struct ReplicaJointVerifyBank final {
+  std::size_t slot{};
+  std::uint64_t position{};
+  std::span<const std::int64_t> inputs;
+  std::optional<SamplingWords> sampling;
+};
+
 struct ReplicaHooks final {
   // Pipeline opt-in: one reply after the follower's complete local + remote
   // work, owned exclusively by complete_bank(). Requires resident four-bank
@@ -179,6 +190,17 @@ struct ReplicaHooks final {
   bool draft_ahead{false};
   std::function<void(std::size_t slot, std::uint64_t first, std::size_t rows)> draft_save;
   std::function<void(std::size_t slot)> draft_restore;
+  // J1 (MIRAGE_V41_JOINT_VERIFY=2|3; optional, both or none, needs the DSpark
+  // drafter hooks and a resident bank; advertised as the bank feature
+  // joint_verify, which every rank must agree on): joint_verify runs ONE
+  // verify forward over the rows of 2.. banks (at most max_verify_rows rows in
+  // all), each bank's rows provisional at its own position (the bank's
+  // position is then position + rows), and returns per bank the tokens drawn
+  // from its rows 0 .. J_b - 1 (J_b >= 1, as verify); the active bank is not
+  // changed. joint_commit: bank b (the last joint_verify's order) keeps rows
+  // 0 .. kept[b] - 1 (position + kept[b]), the rest are dropped.
+  std::function<std::vector<std::vector<std::int64_t>>(std::span<const ReplicaJointVerifyBank>)> joint_verify;
+  std::function<void(std::span<const std::size_t> kept)> joint_commit;
   // Model-defined commands (session_model): rank 0 calls
   // SessionReplica::send_model and acts locally; rank 1 runs `extension` with
   // the assembled command.
@@ -195,7 +217,7 @@ class SessionReplica final {
   // `link`: rank 0's link to the followers (null on a follower and on a single rank).
   SessionReplica(States& states, ControlLink* link, ReplicaHooks hooks)
       : states_(states), link_(link), hooks_(std::move(hooks)), drafts_(states.slot_count()),
-        ahead_(states.slot_count()), activity_(states.slot_count()) {
+        ahead_(states.slot_count()), activity_(states.slot_count()), live_(states.slot_count()) {
     require(static_cast<bool>(hooks_.position) && static_cast<bool>(hooks_.poisoned) &&
                 static_cast<bool>(hooks_.step) && hooks_.max_run_tokens >= 1 &&
                 (hooks_.max_run_tokens == 1 || static_cast<bool>(hooks_.chunk) ||
@@ -211,6 +233,9 @@ class SessionReplica final {
                 (!hooks_.draft_save || draft_hooks == 4) &&
                 (!hooks_.draft_ahead || static_cast<bool>(hooks_.draft_save)),
             "DSpark early draft steps need the draft hooks and draft_save/draft_restore");
+    require(static_cast<bool>(hooks_.joint_verify) == static_cast<bool>(hooks_.joint_commit) &&
+                (!hooks_.joint_verify || (draft_hooks == 4 && hooks_.state_snapshot)),
+            "J1 joint verify hooks need both, the DSpark drafter hooks and a resident bank");
     if (hooks_.require_command_completion)
       require(hooks_.state_snapshot && hooks_.command_abort && states_.slot_count() == 4 &&
                   !hooks_.max_joint_rows && !hooks_.verify && !hooks_.commit && !hooks_.draft,
@@ -296,6 +321,10 @@ class SessionReplica final {
     out << "] carries=" << carries_ << " carried_rows=" << carried_rows_ << " settles=" << settles_
         << " early_drafts=" << early_drafts_ << " redrafts=" << redrafts_
         << " concurrent_caps=" << concurrent_caps_;
+    if (joint_verifies_ != 0 || joint_banks_ != 0)
+      out << " joint_verifies=" << joint_verifies_ << " joint_banks=" << joint_bank_count_
+          << " joint_rows=" << joint_rows_ << " joint_passenger_kept=" << joint_passenger_kept_
+          << " joint_ms=" << (joint_verifies_ ? joint_ms_ / static_cast<double>(joint_verifies_) : 0.0);
     if (schedule_) { out << ' '; schedule_->describe(out); }
   }
   // Rank 0: a pending verify of one slot keeps every row its request will
@@ -449,6 +478,7 @@ class SessionReplica final {
     CompletionScope completion_scope(*this);
     resolve_for(slot);
     ahead_.at(slot).reset();
+    end_decode(slot);
     const bool full = zero_all || hooks_.poisoned();
     send(session_reset, full ? session_full_reset : 0U, {static_cast<std::int64_t>(slot)});
     states_.reset(slot, full);
@@ -464,6 +494,7 @@ class SessionReplica final {
     CompletionScope completion_scope(*this);
     resolve_for(target);
     ahead_.at(target).reset();
+    end_decode(target);
     require(position <= consumed_limit(source), "fork position exceeds the source's consumed rows");
     const auto from = states_.lost(source) ? 0 : states_.best(source, position);
     send(session_fork, 0,
@@ -483,6 +514,7 @@ class SessionReplica final {
     select(slot);
     require(position < this->position() && position <= consumed_limit(slot), "rollback target differs");
     ahead_.at(slot).reset();  // the carried rows lie above the target
+    end_decode(slot);
     const auto restored = states_.best(slot, position);
     send(session_truncate, 0, {static_cast<std::int64_t>(restored)});
     states_.restore(restored);
@@ -668,6 +700,132 @@ class SessionReplica final {
     inputs.push_back(token);
     inputs.insert(inputs.end(), drafts->drafts.begin(), drafts->drafts.begin() + static_cast<std::ptrdiff_t>(k));
     return inputs.size();
+  }
+  // ---- J1: joint verify (rank 0) -------------------------------------------
+  // Every rank holds the joint verify hooks (feature bit joint_verify).
+  [[nodiscard]] bool joint_verify_available() const noexcept {
+    return dspark_available() && (bank_->features & resident_protocol::joint_verify) != 0 &&
+           static_cast<bool>(hooks_.joint_verify) && static_cast<bool>(hooks_.joint_commit);
+  }
+  // Rank 0, after enable_dspark(): joint verifies of up to `banks` banks
+  // (2 .. min(slots, max_verify_rows)); fails closed unless every rank
+  // advertised the feature.
+  void enable_joint_verify(std::size_t banks) {
+    require(dspark_on_, "J1 joint verify needs DSpark enabled first");
+    require(joint_verify_available(), "J1 joint verify needs the joint verify hooks on every rank (feature bit 128)");
+    require(banks >= 2 && banks <= states_.slot_count() && banks <= hooks_.max_verify_rows,
+            "J1 joint verify bank count differs");
+    joint_banks_ = banks;
+  }
+  [[nodiscard]] std::size_t joint_verify_banks() const noexcept { return joint_banks_; }
+  [[nodiscard]] std::uint64_t joint_verifies() const noexcept { return joint_verifies_; }
+  [[nodiscard]] std::uint64_t joint_passenger_rows() const noexcept { return joint_passenger_kept_; }
+  // Rank 0 (ReplicaSlotModel): the slot's request just received `result` from
+  // a run that wanted a token, under the stop rule `reach` (set for that run)
+  // and `sampling`: the request may consume reach.remaining - 1 more results
+  // and feeds `result` next, unless it ended (an EOS, the budget). Such a
+  // slot can ride along another slot's verify (a passenger: its rows are
+  // computed in the same forward and carried, M9c).
+  void note_decode(std::size_t slot, const std::optional<SamplingWords>& sampling, DecodeReach reach,
+                   std::int64_t result) {
+    auto& live = live_.at(slot);
+    live.reset();
+    if (result < 0 || reach.remaining <= 1 ||
+        std::find(reach.eos.begin(), reach.eos.end(), result) != reach.eos.end())
+      return;
+    live = Live{sampling, std::vector<std::int64_t>(reach.eos.begin(), reach.eos.end()), reach.remaining - 1, result};
+  }
+  // The slot's request ended or its state changes otherwise (no passenger).
+  void end_decode(std::size_t slot) noexcept {
+    if (slot < live_.size()) live_[slot].reset();
+  }
+  // One joint verify for `slot`'s next step (the engine feeds `token`, under
+  // `sampling` and `reach`) with every other slot whose request decodes
+  // concurrently and has drafts at its position (passengers, at most
+  // joint_verify_banks() - 1): each bank's rows are [its next input, its
+  // drafts]; per bank k by the throughput rule capped at max_verify_rows /
+  // banks - 1 (the row budget of the span). Every bank keeps the accepted rows
+  // its request consumes (reach): `slot` returns t_0 and carries the rest,
+  // each passenger carries all of its kept rows; take_pending serves them
+  // without a forward. Returns nullopt (nothing sent) without a passenger.
+  std::optional<std::int64_t> joint_verify(std::size_t slot, std::int64_t token,
+                                           const std::optional<SamplingWords>& sampling, DecodeReach reach) {
+    CompletionScope completion_scope(*this);
+    if (joint_banks_ < 2 || !dspark_on_) return std::nullopt;
+    select(slot);  // commits a pending verify (another slot's: carried)
+    require(!ahead_.at(slot), "J1 joint verify on a slot with carried rows (settle first)");
+    if (position() + 1 > states_.capacity(slot)) return std::nullopt;
+    // Passengers in slot order.
+    std::array<std::size_t, joint_bank_limit> order{};
+    std::size_t banks = 1;
+    order[0] = slot;
+    for (std::size_t other = 0; other < states_.slot_count() && banks < joint_banks_; ++other)
+      if (other != slot && passenger(other)) order[banks++] = other;
+    if (banks < 2) return std::nullopt;
+    const auto begin = Clock::now();
+    const auto cap = hooks_.max_verify_rows / banks;  // rows per bank
+    std::array<JointBank, joint_bank_limit> rows{};
+    // Passengers first (each selected for its checkpoint and boundary), the
+    // primary last: the JOINT_VERIFY runs with `slot` active.
+    for (std::size_t b = 1; b < banks; ++b) {
+      const auto other = order[b];
+      select(other);
+      const auto& live = *live_.at(other);
+      const auto& carried = ahead_.at(other);
+      rows[b] = joint_bank(other, carried ? carried->drawn.back() : live.next, live.sampling, cap);
+      const auto used = carried ? carried->inputs.size() - carried->next : 0;
+      rows[b].reach = DecodeReach{live.eos, live.remaining - used};
+    }
+    select(slot);
+    rows[0] = joint_bank(slot, token, sampling, cap);
+    rows[0].reach = reach;
+    // [n, per bank: slot, rows, check, last, sample, 3 words, inputs]
+    payload_.assign(1, static_cast<std::int64_t>(banks));
+    std::array<ReplicaJointVerifyBank, joint_bank_limit> calls{};
+    for (std::size_t b = 0; b < banks; ++b) {
+      const auto& r = rows[b];
+      const auto last = r.slot == slot ? last_token_ : bank_->states[r.slot].last_drawn_token;
+      const auto words = r.sampling.value_or(SamplingWords{});
+      payload_.insert(payload_.end(), {static_cast<std::int64_t>(r.slot), static_cast<std::int64_t>(r.inputs.size()),
+                                       last >= 0 ? 1 : 0, last >= 0 ? last : -1, r.sampling ? 1 : 0, words[0],
+                                       words[1], words[2]});
+      payload_.insert(payload_.end(), r.inputs.begin(), r.inputs.end());
+    }
+    transmit(session_joint_verify, session_draft, position(), payload_);
+    last_token_ = -1;
+    for (std::size_t b = 0; b < banks; ++b) {
+      drafts_.at(rows[b].slot).reset();
+      calls[b] = {rows[b].slot, rows[b].position, rows[b].inputs, rows[b].sampling};
+    }
+    auto drawn = hooks_.joint_verify({calls.data(), banks});
+    require(drawn.size() == banks, "J1 joint verify returned another bank count");
+    for (std::size_t b = 0; b < banks; ++b) {
+      rows[b].drawn = std::move(drawn[b]);
+      rows[b].bound = observe_joint(rows[b].inputs, rows[b].drawn);
+      rows[b].kept = reach_rows(rows[b].bound, rows[b].drawn, rows[b].reach);
+    }
+    ++steps_;
+    complete_bank();
+    commit_joint({rows.data(), banks}, true);
+    // Carry: the primary returns t_0 now, every other kept row waits for the
+    // engine's matching feed (take_pending); a passenger's rows extend its own.
+    for (std::size_t b = 0; b < banks; ++b) {
+      auto& r = rows[b];
+      const auto first = b == 0 ? 1U : 0U;
+      if (r.kept <= first) continue;
+      auto& carried = ahead_.at(r.slot);
+      if (!carried) carried.emplace();
+      carried->inputs.insert(carried->inputs.end(), r.inputs.begin() + first, r.inputs.begin() + r.kept);
+      carried->drawn.insert(carried->drawn.end(), r.drawn.begin() + first, r.drawn.begin() + r.kept);
+      carried->end = r.position + r.kept;
+      if (b != 0) joint_passenger_kept_ += r.kept;
+    }
+    ++joint_verifies_;
+    joint_bank_count_ += banks;
+    joint_ms_ += ms_since(begin);
+    note_activity(slot);
+    if (on_token_step) on_token_step();
+    return rows[0].drawn[0];
   }
   // The token a sequential step would return for `token` at the slot's
   // position, when it is the next drafted input the last verify already ran
@@ -1022,6 +1180,63 @@ class SessionReplica final {
         complete_bank();
         continue;
       }
+      if (command.opcode == session_joint_verify) {
+        // J1: the forward over every listed bank's rows (rank 0's inputs; the
+        // drafts checked against this rank's drafter; the transition checked
+        // each bank's last drawn token), provisional until the JOINT_COMMIT;
+        // the acceptance bounds as rank 0 computes them.
+        require(joint_verify_available() && !pending_ && !joint_pending_ && command.flags == session_draft,
+                "session joint verify differs (every rank needs the joint verify feature)");
+        std::array<resident_protocol::JointVerifyBank, joint_bank_limit> decoded{};
+        const auto n = resident_protocol::decode_joint_verify(values, states_.slot_count(), decoded);
+        JointPending pending;
+        pending.count = n;
+        std::array<ReplicaJointVerifyBank, joint_bank_limit> calls{};
+        for (std::size_t b = 0; b < n; ++b) {
+          const auto& d = decoded[b];
+          auto& r = pending.rows[b];
+          r.slot = d.slot;
+          r.position = hooks_.state_snapshot(d.slot).position;
+          r.inputs.assign(d.inputs.begin(), d.inputs.end());
+          if (d.sample) r.sampling = SamplingWords{d.words[0], d.words[1], d.words[2]};
+          require(!d.sample || can_sample(), "session follower cannot sample");
+          if (r.inputs.size() >= 2)
+            require(drafts_match(d.slot, r.position, r.inputs), "DSpark drafts differ between ranks (joint verify)");
+          drafts_.at(d.slot).reset();
+          calls[b] = {r.slot, r.position, r.inputs, r.sampling};
+        }
+        last_token_ = -1;
+        auto drawn = hooks_.joint_verify({calls.data(), n});
+        require(drawn.size() == n, "J1 joint verify returned another bank count");
+        for (std::size_t b = 0; b < n; ++b) {
+          pending.rows[b].drawn = std::move(drawn[b]);
+          pending.rows[b].bound = observe_joint(pending.rows[b].inputs, pending.rows[b].drawn);
+        }
+        joint_pending_.emplace(std::move(pending));
+        ++joint_verifies_;
+        joint_bank_count_ += n;
+        ++steps_;
+        complete_bank();
+        continue;
+      }
+      if (command.opcode == session_joint_commit) {
+        require(joint_pending_.has_value() && command.flags == session_draft, "session joint commit differs");
+        std::array<resident_protocol::JointCommitBank, joint_bank_limit> decoded{};
+        const auto n = resident_protocol::decode_joint_commit(values, states_.slot_count(), decoded);
+        auto pending = std::move(*joint_pending_);
+        joint_pending_.reset();
+        require(n == pending.count, "session joint commit differs");
+        for (std::size_t b = 0; b < n; ++b) {
+          auto& r = pending.rows[b];
+          const auto& d = decoded[b];
+          require(d.slot == r.slot && d.kept <= r.bound && d.kept <= r.drawn.size() &&
+                      std::equal(d.drawn.begin(), d.drawn.end(), r.drawn.begin()),
+                  "TP2 ranks drew different tokens (joint commit)");
+          r.kept = d.kept;
+        }
+        commit_joint({pending.rows.data(), n}, false);
+        continue;
+      }
       if (command.opcode == session_chunk) {
         require(static_cast<bool>(hooks_.chunk) && !values.empty() && command.flags == 0,
                 "session chunk differs (both ranks need the same prefill chunk setting)");
@@ -1060,6 +1275,16 @@ class SessionReplica final {
   }
 
  private:
+  // J1: one bank of a joint verify (both ranks; reach rank 0 only).
+  static constexpr std::size_t joint_bank_limit = 8;
+  struct JointBank final {
+    std::size_t slot{};
+    std::uint64_t position{};
+    std::vector<std::int64_t> inputs, drawn;
+    std::optional<SamplingWords> sampling;
+    DecodeReach reach{};
+    std::size_t bound{}, kept{};
+  };
   // DSpark: the last draft step's output per slot, valid while the slot's
   // position is anchor + 1 (any state change of the slot resets it).
   struct Drafts final {
@@ -1150,6 +1375,115 @@ class SessionReplica final {
 
   void note_activity(std::size_t slot) {
     activity_.at(slot) = ++events_;
+  }
+  // ---- J1 helpers (both ranks unless noted) ----
+  // Rank 0: `other` decodes concurrently (a live request with recent token
+  // work), its drafts sit at its position and anchor on the token its request
+  // feeds next, and it may consume at least one more result.
+  [[nodiscard]] bool passenger(std::size_t other) const {
+    const auto& live = live_.at(other);
+    const auto& drafts = drafts_.at(other);
+    const auto window = schedule_ ? schedule_->config().concurrent_window : DsparkScheduleConfig{}.concurrent_window;
+    if (!live || !drafts || activity_.at(other) == 0 || events_ - activity_.at(other) >= window) return false;
+    const auto at = hooks_.state_snapshot(other).position;
+    if (drafts->anchor + 1 != at || at + 1 > states_.capacity(other)) return false;
+    const auto& carried = ahead_.at(other);
+    const auto used = carried ? carried->inputs.size() - carried->next : 0;
+    if (used + 1 > live->remaining) return false;
+    if (carried && (carried->end != at || std::find(live->eos.begin(), live->eos.end(), carried->drawn.back()) !=
+                                               live->eos.end()))
+      return false;
+    return drafts->token == (carried ? carried->drawn.back() : live->next);
+  }
+  // Rank 0: the active slot's rows of a joint verify: a checkpoint wanted at
+  // its position first, then [token, d_1 .. d_k], k by the throughput rule
+  // under `cap` rows, the slot's capacity and the next checkpoint boundary
+  // (k = 0 without drafts anchored on `token`).
+  JointBank joint_bank(std::size_t slot, std::int64_t token, const std::optional<SamplingWords>& sampling,
+                       std::size_t cap) {
+    require(states_.active() == slot && cap >= 1, "J1 joint bank differs");
+    if (const auto kind = states_.wanted(position())) {
+      send(session_checkpoint, 0, {static_cast<std::int64_t>(*kind)});
+      states_.checkpoint(*kind);
+      complete_bank();
+    }
+    JointBank bank;
+    bank.slot = slot;
+    bank.position = position();
+    bank.inputs.assign(1, token);
+    bank.sampling = sampling;
+    const auto at = bank.position;
+    require(at + 1 <= states_.capacity(slot), "J1 joint bank exceeds its slot");
+    const auto& drafts = drafts_.at(slot);
+    std::size_t rows = 1;
+    if (drafts && drafts->anchor + 1 == at && drafts->token == token && drafts->count != 0)
+      rows = std::min({cap, static_cast<std::size_t>(states_.capacity(slot) - at), drafts->count + 1});
+    rows = std::min<std::size_t>(rows, states_.next_boundary(at, at + rows) - at);
+    const auto k = rows < 2 ? 0
+                            : schedule_->choose({drafts->drafts.data(), drafts->count},
+                                                {drafts->confidence.data(), drafts->count}, rows - 1);
+    ++dspark_k_hist_.at(k);
+    if (k != 0)
+      bank.inputs.insert(bank.inputs.end(), drafts->drafts.begin(),
+                         drafts->drafts.begin() + static_cast<std::ptrdiff_t>(k));
+    return bank;
+  }
+  // The acceptance bound of one bank's rows (the verify rule) and the
+  // counters (rows >= 2: DSpark agreement per draft position).
+  std::size_t observe_joint(const std::vector<std::int64_t>& inputs, const std::vector<std::int64_t>& drawn) {
+    require(!drawn.empty() && drawn.size() <= inputs.size(), "J1 joint verify returned no rows");
+    auto padded = drawn;
+    padded.resize(inputs.size(), -1);
+    const auto bound = accepted_rows(inputs, padded, drawn.size());
+    joint_rows_ += inputs.size();
+    usable_rows_ += drawn.size();
+    if (inputs.size() >= 2) {
+      ++dspark_verifies_;
+      if (inputs[1] == drawn[0]) ++draft_hits_;
+      for (std::size_t j = 1; j < inputs.size() && j <= drawn.size() && j <= DsparkSchedule::max_k; ++j) {
+        ++dspark_tested_[j];
+        if (inputs[j] != drawn[j - 1]) break;
+        ++dspark_agree_[j];
+      }
+    }
+    return bound;
+  }
+  [[nodiscard]] static std::size_t reach_rows(std::size_t bound, const std::vector<std::int64_t>& drawn,
+                                              DecodeReach reach) {
+    std::size_t rows = 1;
+    while (rows < bound && rows < reach.remaining &&
+           std::find(reach.eos.begin(), reach.eos.end(), drawn[rows - 1]) == reach.eos.end())
+      ++rows;
+    return rows;
+  }
+  // Every rank: the JOINT_COMMIT (rank 0 sends it) of `banks`' kept rows, the
+  // drawn token each bank's request feeds next, then each bank's draft step
+  // over its kept rows (the JOINT_VERIFY's order).
+  void commit_joint(std::span<JointBank> banks, bool leader) {
+    if (leader) {
+      payload_.assign(1, static_cast<std::int64_t>(banks.size()));
+      for (const auto& bank : banks) {
+        payload_.insert(payload_.end(), {static_cast<std::int64_t>(bank.slot), static_cast<std::int64_t>(bank.kept)});
+        payload_.insert(payload_.end(), bank.drawn.begin(), bank.drawn.begin() + static_cast<std::ptrdiff_t>(bank.kept));
+      }
+      transmit(session_joint_commit, session_draft, position(), payload_);
+    }
+    std::array<std::size_t, joint_bank_limit> kept{};
+    for (std::size_t b = 0; b < banks.size(); ++b) kept[b] = banks[b].kept;
+    hooks_.joint_commit({kept.data(), banks.size()});
+    for (const auto& bank : banks) {
+      const auto last = bank.drawn[bank.kept - 1];
+      if (bank.slot == states_.active()) last_token_ = last;
+      else bank_->states[bank.slot].last_drawn_token = last;
+      kept_rows_ += bank.kept;
+      if (bank.inputs.size() >= 2) dspark_kept_ += bank.kept;
+    }
+    for (const auto& bank : banks) {
+      const auto last = bank.drawn[bank.kept - 1];
+      drafts_.at(bank.slot) =
+          draft_rows(bank.slot, bank.position + bank.kept - 1, last, bank.kept, true, Clock::now());
+    }
+    complete_bank();
   }
   // The consumed position of a slot with carried rows (no limit without).
   [[nodiscard]] std::uint64_t consumed_limit(std::size_t slot) const {
@@ -1271,6 +1605,7 @@ class SessionReplica final {
     if (want_spec) bank.features |= resident_protocol::speculate;
     if (can_draft()) bank.features |= resident_protocol::dspark;
     if (can_draft() && hooks_.draft_ahead) bank.features |= resident_protocol::draft_ahead;
+    if (can_draft() && hooks_.joint_verify) bank.features |= resident_protocol::joint_verify;
     if (hooks_.max_joint_rows) {
       bank.version = 2;
       bank.max_joint_rows = hooks_.max_joint_rows;
@@ -1599,6 +1934,24 @@ class SessionReplica final {
   // Rank 0: per slot the event count of its last token work (0: none yet).
   std::vector<std::uint64_t> activity_;
   std::uint64_t events_{};
+  // J1 (rank 0): per slot the decoding request's context after its last
+  // result (note_decode), the passenger test's input.
+  struct Live final {
+    std::optional<SamplingWords> sampling;
+    std::vector<std::int64_t> eos;
+    std::size_t remaining{};  // results it may still consume after `next`'s
+    std::int64_t next{-1};    // the token it feeds next
+  };
+  std::vector<std::optional<Live>> live_;
+  std::size_t joint_banks_{};  // rank 0: enable_joint_verify (0: off)
+  // Followers: the JOINT_VERIFY until its JOINT_COMMIT.
+  struct JointPending final {
+    std::array<JointBank, joint_bank_limit> rows{};
+    std::size_t count{};
+  };
+  std::optional<JointPending> joint_pending_;
+  std::uint64_t joint_verifies_{}, joint_bank_count_{}, joint_rows_{}, joint_passenger_kept_{};
+  double joint_ms_{};
   // Rank 0: the k rule chose the plain step for (slot, position): T(0) times it.
   std::optional<std::pair<std::size_t, std::uint64_t>> plain_choice_;
   bool dspark_on_{};                      // rank 0: enable_dspark()
@@ -1735,7 +2088,19 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     }
     return restored;
   }
+  // J1: every run that wants a token records the request's decode context
+  // (SessionReplica::note_decode: a passenger of another slot's joint verify).
   std::int64_t run(std::span<const std::int64_t> tokens, bool want_token) override {
+    replica_.end_decode(slot_);
+    const auto result = run_tokens(tokens, want_token);
+    if (want_token) replica_.note_decode(slot_, sampling_, reach(), result);
+    return result;
+  }
+  // The engine retired the slot's request (done, cancelled, failed).
+  void end_request() noexcept override { replica_.end_decode(slot_); }
+
+ private:
+  std::int64_t run_tokens(std::span<const std::int64_t> tokens, bool want_token) {
     if (want_token && tokens.size() == 1)
       if (const auto served = replica_.take_pending(slot_, tokens[0])) {
         if (speculating()) history_.push_back(tokens[0]);
@@ -1747,6 +2112,12 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     if (replica_.carried(slot_) != 0) replica_.settle(slot_, history_);
     if (speculating()) history_.insert(history_.end(), tokens.begin(), tokens.end());
     if (speculate_) lookup_.append(tokens);
+    // J1: one forward with the other decoding requests' rows (passengers).
+    if (dspark_ && want_token && tokens.size() == 1 && replica_.joint_verify_banks() >= 2)
+      if (const auto result = replica_.joint_verify(slot_, tokens[0], sampling_, reach())) {
+        observe_memory(tokens.size());
+        return *result;
+      }
     if (dspark_ && want_token && tokens.size() == 1 &&
         replica_.dspark_inputs(slot_, tokens[0], inputs_) >= 2) {
       const auto result = replica_.verify(slot_, inputs_, sampling_, true, reach());
@@ -1772,6 +2143,8 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     observe_memory(tokens.size());
     return result;
   }
+
+ public:
   bool supports_sampling() const override { return replica_.can_sample(); }
   // The engine's first call of every request, before it touches the slot:
   // Memory Rule H4 refuses new work here.
