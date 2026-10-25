@@ -100,12 +100,19 @@ class DrafterBridge final {
   }
 
  public:
+  // V2 coupled drafts: sets the drafter's sampling for the next draft step
+  // (the request's words) and, with nullopt, back to greedy. The serve binds
+  // the plugin's ActivationInput::dspark_sampling (MIRAGE_V41_DSPARK_COUPLED=1).
+  using SetSampling = std::function<void(const std::optional<tp2_serving::SamplingWords>&)>;
 
   // `fence`: completes every stream's device work (may be empty). `fail`: the
   // serve's fatal-error path (the peer may wait in a collective this rank
   // never reaches); run before the error propagates (may be empty).
-  DrafterBridge(DsparkDrafter& drafter, std::function<void()> fence, Fail fail = {})
-      : drafter_(drafter), fence_(std::move(fence)), fail_(std::move(fail)) {}
+  // `set_sampling`: empty = coupled drafts unavailable (a request carrying
+  // sampling words then fails closed).
+  DrafterBridge(DsparkDrafter& drafter, std::function<void()> fence, Fail fail = {}, SetSampling set_sampling = {})
+      : drafter_(drafter), fence_(std::move(fence)), fail_(std::move(fail)), set_sampling_(std::move(set_sampling)) {}
+  [[nodiscard]] bool can_couple() const noexcept { return static_cast<bool>(set_sampling_); }
 
   // The decode step at `position` exported its row (session output 3, bf16 [1, width]).
   void note_step(std::uint64_t position, const model::BufferView& view) {
@@ -155,6 +162,20 @@ class DrafterBridge final {
     step.row_stride = last_.row_stride_bytes / 2;
     step.on_host = false;
     DraftStepTiming split;
+    // V2: a sampled request's draft step draws coupled drafts; the drafter is
+    // back to greedy afterwards whatever happens (the words never outlive the call).
+    require(!request.sampling || (request.want && set_sampling_),
+            "coupled drafts requested without the coupled drafter (MIRAGE_V41_DSPARK_COUPLED=1 on every rank)");
+    struct Coupled final {
+      const SetSampling* set{};
+      ~Coupled() {
+        if (set != nullptr) (*set)(std::nullopt);
+      }
+    } coupled;
+    if (request.sampling) {
+      coupled.set = &set_sampling_;
+      set_sampling_(request.sampling);
+    }
     const auto result = drafter_.draft_step(step, timing_.on ? &split : nullptr);
     if (timing_.on) timing_.add(begin, fenced, split, rows);
     if (!request.want) return reply;  // the window update was the point
@@ -217,6 +238,7 @@ class DrafterBridge final {
   DsparkDrafter& drafter_;
   std::function<void()> fence_;
   Fail fail_;
+  SetSampling set_sampling_;
   Export last_;
   Timing timing_;
   struct Saved final {

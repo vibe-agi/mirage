@@ -97,6 +97,42 @@ constexpr std::size_t dspark_markov_pairs_offset = MIRAGE_V41_DSPARK_MARKOV_PAIR
 static_assert(MIRAGE_V41_DSPARK_MARKOV_BLOCKS * 8U <= dspark_markov_pairs_offset);
 static_assert(dspark_markov_pairs_offset + 4U * 8U <= dspark_markov_workspace && dspark_markov_workspace == 4'352U);
 
+// V2 coupled drafts (MIRAGE_V41_DSPARK_COUPLED=1): one instance-owned scratch for the
+// M7b candidate exchange of a sampled Markov step (the Plan's 4,352-byte workspace is
+// pinned, so it is not used for this). 256-byte regions: the M7b logits buffer (the
+// 2 x 4-float local-argmax header at 0, this rank's biased quarter at float 64), the
+// five steps' device SamplerParams, the SamplerDecision, the owner-scan slots (4 x 8 B,
+// in-place gather), the exchange blocks (4 x tp_block_bytes, in-place gather) and the
+// sampler's TP workspace. One per instance is enough: draft steps are serialized on the
+// serve thread and a step's markov.0..4 run in stream order.
+bool dspark_coupled_enabled() noexcept {
+  const char* value = std::getenv("MIRAGE_V41_DSPARK_COUPLED");
+  return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+constexpr int dspark_coupled_shard_offset = 64;  // floats; >= the 8-float header
+struct DsparkCoupledLayout final {
+  std::size_t params{}, decision{}, slots{}, blocks{}, workspace{}, total{};
+  std::size_t block_bytes{};
+};
+constexpr std::size_t dspark_align256(std::size_t value) noexcept { return (value + 255U) & ~std::size_t{255}; }
+DsparkCoupledLayout dspark_coupled_layout() noexcept {
+  DsparkCoupledLayout layout;
+  layout.block_bytes = mirage_deepseek_v4_sampler_tp_block_bytes(4);
+  std::size_t at = dspark_align256((dspark_coupled_shard_offset + static_cast<std::size_t>(dspark_vocab_part)) * 4U);
+  layout.params = at;
+  at += dspark_align256(dspark_block * sizeof(mirage::backends::deepseek_v4_ffn::SamplerParams));
+  layout.decision = at;
+  at += dspark_align256(sizeof(mirage::backends::deepseek_v4_ffn::SamplerDecision));
+  layout.slots = at;
+  at += dspark_align256(4U * 8U);
+  layout.blocks = at;
+  at += dspark_align256(4U * layout.block_bytes);
+  layout.workspace = at;
+  at += dspark_align256(mirage_deepseek_v4_sampler_tp_workspace_bytes(static_cast<int>(dspark_vocab_part)));
+  layout.total = at;
+  return layout;
+}
+
 // markov.{i} -> i in [0, 5), else -1 (the step selects the logits row).
 int dspark_markov_step(const char* operation_id) noexcept {
   if (operation_id == nullptr) return -1;

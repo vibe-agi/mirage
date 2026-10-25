@@ -101,7 +101,7 @@ struct Environment {
                                     "MIRAGE_V41_SPEC_NMIN", "MIRAGE_V41_SPEC_FAULT", "MIRAGE_V41_SPEC_FAULT_MAX",
                                     "MIRAGE_V41_DSPARK", "MIRAGE_V41_DRAFTER", "MIRAGE_V41_DSPARK_K",
                                     "MIRAGE_V41_DSPARK_CONCURRENT_K", "MIRAGE_V41_SPEC_CARRY",
-                                    "MIRAGE_V41_FOLLOWER_AHEAD"};
+                                    "MIRAGE_V41_FOLLOWER_AHEAD", "MIRAGE_V41_DSPARK_COUPLED"};
   std::array<std::optional<std::string>, names.size()> saved;
   Environment() {
     for (std::size_t i = 0; i < names.size(); ++i) {
@@ -548,6 +548,78 @@ void follower_ahead_cases() {
            "speculation off drops the early-draft hooks with the drafter's");
   }
 }
+// V2: MIRAGE_V41_DSPARK_COUPLED (0/1, default 0) -> ReplicaHooks::draft_coupled
+// through configure_speculation; needs DSpark drafts, the drafter's hooks and draw.
+void coupled_cases() {
+  Environment environment;
+  auto config = serve::speculation_from_environment();
+  expect(!config.dspark_coupled && !serve::dspark_coupled_from_environment(), "DSPARK_COUPLED defaults off");
+  setenv("MIRAGE_V41_SPECULATE", "1", 1);
+  setenv("MIRAGE_V41_DSPARK_COUPLED", "1", 1);
+  bool rejected = false;
+  try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { rejected = true; }
+  expect(rejected, "DSPARK_COUPLED=1 with speculation needs the DSpark drafter");
+  setenv("MIRAGE_V41_DSPARK", "1", 1);
+  setenv("MIRAGE_V41_DRAFTER", "lookup", 1);
+  rejected = false;
+  try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { rejected = true; }
+  expect(rejected, "DSPARK_COUPLED=1 with the lookup drafter fails closed");
+  unsetenv("MIRAGE_V41_DRAFTER");
+  config = serve::speculation_from_environment();
+  expect(config.enabled && config.dspark_coupled && serve::dspark_coupled_from_environment(),
+         "DSPARK_COUPLED=1 with DSpark speculation");
+  for (const char* bad : {"2", "x", "-1", "1x"}) {
+    setenv("MIRAGE_V41_DSPARK_COUPLED", bad, 1);
+    rejected = false;
+    try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { rejected = true; }
+    expect(rejected, "a malformed DSPARK_COUPLED fails closed");
+  }
+  const auto draft_hooks = [](tp2::ReplicaHooks& port) {
+    port.draft = [](const tp2::ReplicaDraftRequest&) { return tp2::ReplicaDraft{}; };
+    port.draft_truncate = [](std::size_t, std::uint64_t) {};
+    port.draft_fork = [](std::size_t, std::size_t, std::uint64_t) {};
+    port.draft_clear = [](std::size_t) {};
+  };
+  tp2::SpeculationConfig on;
+  on.enabled = true;
+  on.dspark_coupled = true;
+  {
+    States states;
+    Trace trace;
+    auto port = hooks(states, trace, on, true);
+    draft_hooks(port);
+    serve::configure_speculation(port, on, {}, [](bool) {});
+    expect(port.draft_coupled, "configure_speculation sets draft_coupled");
+  }
+  {
+    States states;
+    Trace trace;
+    auto port = hooks(states, trace, on, true);
+    rejected = false;
+    try { serve::configure_speculation(port, on, {}, [](bool) {}); } catch (const std::runtime_error&) { rejected = true; }
+    expect(rejected, "draft_coupled without the drafter's hooks fails closed");
+  }
+  {
+    States states;
+    Trace trace;
+    auto port = hooks(states, trace, on, true);
+    draft_hooks(port);
+    port.draw = {};
+    rejected = false;
+    try { serve::configure_speculation(port, on, {}, [](bool) {}); } catch (const std::runtime_error&) { rejected = true; }
+    expect(rejected, "draft_coupled without the sampler fails closed");
+  }
+  {
+    States states;
+    Trace trace;
+    auto off = on;
+    off.enabled = false;
+    auto port = hooks(states, trace, off, true);
+    draft_hooks(port);
+    serve::configure_speculation(port, off, {}, [](bool) {});
+    expect(!port.draft_coupled && !port.draft, "speculation off drops coupled drafts with the drafter's hooks");
+  }
+}
 }  // namespace
 
 int main() {
@@ -556,6 +628,7 @@ int main() {
     environment_cases();
     drafter_environment_cases();
     follower_ahead_cases();
+    coupled_cases();
     failed_verify_cases();
     verify_width_cases();
     for (bool resident : {false, true})
