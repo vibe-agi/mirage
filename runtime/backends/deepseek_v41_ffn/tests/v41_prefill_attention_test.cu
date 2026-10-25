@@ -2957,6 +2957,117 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
     }
 }
 
+// Layer-major prefill attention at TP world 4 (P1): one rank, no-op
+// collectives (the rank scores only the rows it owns, as in serving), one span
+// of `rows` full rows per layer at each p0. Per (rank, layer, p0): the call's
+// stream time (median of 5) and the per-stage split. Timing only.
+void bench_prefill(const MirageV41Prefill* k, const std::vector<int>& ranks, const std::vector<int>& positions_in,
+                   int span_rows, const std::vector<std::vector<int>>& chains_in) {
+  constexpr int world = 4;
+  const std::vector<std::vector<int>> chains =
+      chains_in.empty() ? std::vector<std::vector<int>>{{0}, {2, 3}, {20, 21, 24}} : chains_in;
+  const std::vector<int> positions = positions_in.empty() ? std::vector<int>{0, 16384, 32768, 57344} : positions_in;
+  const MirageV41IndexerOps& ops = test_ops();
+  static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                  mirage_v41_indexer_scores_candidates_world};
+  StageEvents events;
+  for (const auto& chain : chains) {
+    const int ratio = kind_of(chain.front()).ratio;
+    std::vector<LayerWeights> weights;
+    for (int l : chain) weights.push_back(make_weights(l, 99 + l));
+    const int max_position = *std::max_element(positions.begin(), positions.end()) + span_rows + 16;
+    Buffer rope = make_rope_table(max_position + 2);
+    ChainState st;
+    st.init(chain, ratio == 0 ? 0 : max_position / ratio + 8, 3);
+    std::size_t workspace_bytes = 0;
+    for (int l : chain)
+      workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, span_rows));
+    RankRows rows;
+    const auto r = static_cast<std::size_t>(span_rows);
+    rows.hc = Buffer(r * 40960 * chain.size());
+    rows.pre = Buffer(r * 16 * chain.size());
+    rows.ffn_input = Buffer(r * 10240);
+    rows.ffn_post = Buffer(r * 16);
+    rows.ffn_comb = Buffer(r * 64);
+    rows.lists = Buffer(r * 2048);
+    rows.cand = Buffer(r * 8192);
+    rows.workspace = Buffer(workspace_bytes);
+    rand_bf16(rows.hc.p, rows.hc.bytes / 2, 5, -1.0F, 1.0F);
+    rand_f32(rows.pre.p, rows.pre.bytes / 4, 6, 0.1F, 0.9F);
+    CK(cudaMemset(rows.cand.p, 0xff, rows.cand.bytes));
+    CK(cudaDeviceSynchronize());
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    auto median = [](std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      return v.empty() ? 0.0 : v[v.size() / 2];
+    };
+    for (int rank : ranks)
+      for (int p0 : positions)
+        for (std::size_t li = 0; li < chain.size(); ++li) {
+          MirageV41PrefillAttentionV1 args = attention_args(weights[li], 0, st, rope.as<float>(), rows, 0, p0,
+                                                            span_rows, rows.workspace.p, workspace_bytes);
+          args.world = world;
+          args.rank = rank;
+          args.attention_profile = mirage::backends::deepseek_v41_ffn::V41AttentionProfile::flash_1017_v1;
+          args.hc = rows.hc.as<unsigned char>() + li * r * 40960;
+          args.pre = rows.pre.as<float>() + li * r * 4;
+          args.indexer = &ops;
+          args.indexer_world = &world_ops;
+          args.all_reduce = no_all_reduce;
+          args.all_gather = no_all_gather;
+          CK(mirage_v41_prefill_attention(k, &args, s));
+          std::vector<double> plain;
+          std::map<std::string, std::vector<double>> stage_us;
+          std::vector<std::string> stage_order;
+          for (int rep = 0; rep < 5; ++rep) {
+            CK(cudaStreamSynchronize(s));
+            CK(cudaEventRecord(a, s));
+            CK(mirage_v41_prefill_attention(k, &args, s));
+            CK(cudaEventRecord(b, s));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            plain.push_back(ms);
+            CK(cudaStreamSynchronize(s));
+            events.reset();
+            pf::set_stage_marker(&StageEvents::mark, &events);
+            CK(cudaEventRecord(a, s));
+            const cudaError_t launched = mirage_v41_prefill_attention(k, &args, s);
+            CK(cudaEventRecord(b, s));
+            pf::set_stage_marker(nullptr, nullptr);
+            CK(launched);
+            CK(cudaEventSynchronize(b));
+            cudaEvent_t previous = a;
+            std::map<std::string, double> this_rep;
+            for (auto& [name, e] : events.marks) {
+              float step = 0;
+              CK(cudaEventElapsedTime(&step, previous, e));
+              if (rep == 0 && this_rep.find(name) == this_rep.end()) stage_order.emplace_back(name);
+              this_rep[name] += step;
+              previous = e;
+            }
+            float tail = 0;
+            CK(cudaEventElapsedTime(&tail, previous, b));
+            if (rep == 0) stage_order.emplace_back("tail");
+            this_rep["tail"] += tail;
+            for (auto& [name, ms_] : this_rep) stage_us[name].push_back(ms_);
+          }
+          std::printf("bench-prefill rank %d layer %2d p0=%6d M=%d: %8.2f ms (%.2f us/row) |", rank, chain[li], p0,
+                      span_rows, median(plain), median(plain) * 1000.0 / span_rows);
+          for (const auto& name : stage_order) std::printf(" %s %.2f", name.c_str(), median(stage_us[name]));
+          std::printf("\n");
+          std::fflush(stdout);
+        }
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    CK(cudaStreamDestroy(s));
+  }
+}
+
 std::vector<int> parse_list(const std::string& s) {
   std::vector<int> v;
   std::stringstream in(s);
@@ -2969,7 +3080,9 @@ std::vector<int> parse_list(const std::string& s) {
 
 int main(int argc, char** argv) {
   bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
-       verify = false, small_bench = false, span_bench = false;
+       verify = false, small_bench = false, span_bench = false, prefill_bench = false;
+  int prefill_rows = 4096;
+  std::vector<int> prefill_ranks{0, 1, 2, 3};
   int span_rank = 0;
   std::vector<int> span_p0s, span_widths;
   std::vector<std::vector<int>> chains = {{0}, {1}, {2, 3}, {14}, {20, 21, 24}};
@@ -2985,6 +3098,9 @@ int main(int argc, char** argv) {
     else if (a == "--verify") verify = true, components = layers = anchor = false;
     else if (a == "--bench-small") small_bench = true, components = layers = anchor = false;
     else if (a == "--bench-span") span_bench = true, components = layers = anchor = false;
+    else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
+    else if (a.rfind("--prefill-rows=", 0) == 0) prefill_rows = std::stoi(a.substr(15));
+    else if (a.rfind("--prefill-ranks=", 0) == 0) prefill_ranks = parse_list(a.substr(16));
     else if (a.rfind("--span-rank=", 0) == 0) span_rank = std::stoi(a.substr(12));
     else if (a.rfind("--span-p0=", 0) == 0) span_p0s = parse_list(a.substr(10));
     else if (a.rfind("--span-w=", 0) == 0) span_widths = parse_list(a.substr(9));
@@ -3074,6 +3190,11 @@ int main(int argc, char** argv) {
     if (run_bench) bench(k, null_scorer);
     if (small_bench) bench_small(k);
     if (span_bench) bench_span(k, span_rank, span_p0s, span_widths);
+    if (prefill_bench)
+      bench_prefill(k, prefill_ranks, span_p0s, prefill_rows,
+                    chains == std::vector<std::vector<int>>{{0}, {1}, {2, 3}, {14}, {20, 21, 24}}
+                        ? std::vector<std::vector<int>>{}
+                        : chains);
     mirage_v41_prefill_destroy(k);
     std::printf("v41_prefill_attention_test: %d passed, %d failed\n", g.passed, g.failed);
     return g.failed == 0 ? 0 : 1;

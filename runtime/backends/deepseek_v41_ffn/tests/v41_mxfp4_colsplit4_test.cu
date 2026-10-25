@@ -1233,6 +1233,129 @@ void test_window(const Fixture& f, Reference& ref) {
 
 }  // namespace
 
+// ---- P1 bench (timing only): one rank of the V6 colsplit4 prefill FFN over
+// `rows` rows with uniform random top-6 routes over all 384 experts, the
+// collectives replaced by no-ops (each rank's own work; the ring gathers are
+// measured separately). 96 distinct random rank blocks serve the 384 ids
+// (e -> e % 96: every launch still streams its weights from DRAM). Prints the
+// stream time of route, routed waves (expert submission .. partial) and
+// shared + finish, median of 5.
+int bench_gather(void*, void*, std::size_t, cudaStream_t) { return 1; }
+void bench_prefill(int rank, const std::vector<int>& sizes) {
+  constexpr int kDistinct = 96;
+  std::vector<unsigned char> host(kFullBlock);
+  std::uint64_t state = 0x31337ULL;
+  for (std::size_t v = 0; v < 6; ++v)
+    for (std::size_t i = 0; i < mx::full_view_bytes(v); ++i) {
+      const auto r = mix(state++);
+      host[mx::full_offset(v) + i] =
+          mx::view_scale(v) ? static_cast<unsigned char>(116 + r % 8) : static_cast<unsigned char>(r & 0x77);
+    }
+  const auto cut = mx::cut(host.data(), static_cast<std::uint32_t>(rank));
+  Device blocks(kDistinct * mx::slot_bytes);
+  for (int b = 0; b < kDistinct; ++b)
+    check(cudaMemcpy(blocks.data + static_cast<std::size_t>(b) * mx::slot_bytes, cut.data(), cut.size(),
+                     cudaMemcpyHostToDevice),
+          "bench block");
+  Device shared_w(static_cast<std::size_t>(kHidden) * kInter * 3), shared_s(160 * 72 * 3);
+  {
+    std::vector<unsigned char> bytes(shared_w.bytes);
+    for (auto& byte : bytes) byte = static_cast<unsigned char>(mix(state++) & 0x77);
+    check(cudaMemcpy(shared_w.data, bytes.data(), bytes.size(), cudaMemcpyHostToDevice), "bench shared");
+    check(cudaMemset(shared_s.data, 120, shared_s.bytes), "bench shared scales");
+  }
+  MirageV41PrefillFfnWeights weights{};
+  weights.shared_w1 = shared_w.data;
+  weights.shared_w3 = shared_w.data + static_cast<std::size_t>(kHidden) * kInter;
+  weights.shared_w2 = shared_w.data + 2 * static_cast<std::size_t>(kHidden) * kInter;
+  weights.shared_w1_scale = shared_s.data;
+  weights.shared_w3_scale = shared_s.data + 160 * 72;
+  weights.shared_w2_scale = shared_s.data + 2 * 160 * 72;
+  for (const int rows : sizes) {
+    std::mt19937_64 random(static_cast<std::uint64_t>(rows));
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(rows) * 6);
+    std::vector<float> route_weights(ids.size());
+    std::vector<__nv_bfloat16> x(static_cast<std::size_t>(rows) * kHidden);
+    for (auto& v : x) v = __float2bfloat16_rn((static_cast<float>(random() % 2001) - 1000.0F) / 1000.0F);
+    for (int row = 0; row < rows; ++row)
+      for (int k = 0; k < 6;) {
+        const auto id = static_cast<std::int32_t>(random() % 384);
+        auto* first = ids.data() + static_cast<std::size_t>(row) * 6;
+        if (std::find(first, first + k, id) != first + k) continue;
+        first[k] = id;
+        route_weights[static_cast<std::size_t>(row) * 6 + k] = 0.1F;
+        ++k;
+      }
+    Device d_x(x.size() * 2), d_ids(ids.size() * 4), d_weights(ids.size() * 4);
+    check(cudaMemcpy(d_x.data, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "bench x");
+    check(cudaMemcpy(d_ids.data, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "bench ids");
+    check(cudaMemcpy(d_weights.data, route_weights.data(), ids.size() * 4, cudaMemcpyHostToDevice), "bench w");
+    constexpr int ring = 16384;  // the serve's V6 max_wave_pairs
+    const auto bytes = mirage_v41_prefill_ffn_workspace_bytes_colsplit(kWorld, mx::slot_bytes, rows, ring);
+    Device workspace(bytes), hc_rows(static_cast<std::size_t>(rows) * 4 * kHidden * 2),
+        post(static_cast<std::size_t>(rows) * 16), comb(static_cast<std::size_t>(rows) * 64);
+    const MirageV41PrefillColsplit split{rank, nullptr, bench_gather, nullptr, kWorld, mx::slot_bytes};
+    cudaStream_t stream{};
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "bench stream");
+    MirageV41PrefillFfn* ffn{};
+    check(mirage_v41_prefill_ffn_create_colsplit(rows, ring, 0, &split, workspace.data, bytes, &ffn), "bench create");
+    const MirageV41RowInterval interval{0, rows};
+    const MirageV41PrefillHc hc{hc_rows.data, post.as<float>(), comb.as<float>(), hc_rows.data};
+    std::vector<std::uint32_t> counts(MIRAGE_V41_PREFILL_MAX_OWNED);
+    cudaEvent_t e0, e1, e2, e3;
+    for (auto* e : {&e0, &e1, &e2, &e3}) check(cudaEventCreate(e), "bench event");
+    std::vector<double> route_ms, routed_ms, finish_ms, total_ms, host_ms;
+    for (int rep = 0; rep < 6; ++rep) {
+      check(cudaStreamSynchronize(stream), "bench sync");
+      const auto started = std::chrono::steady_clock::now();
+      check(cudaEventRecord(e0, stream), "e0");
+      check(mirage_v41_prefill_ffn_route_with(ffn, &weights, d_x.data, &interval, 1, d_ids.as<std::int32_t>(),
+                                              d_weights.as<float>(), counts.data(), stream),
+            "bench route");
+      check(cudaEventRecord(e1, stream), "e1");
+      for (std::uint32_t e = 0; e < 384; ++e)
+        if (counts[e] != 0)
+          check(mirage_v41_prefill_ffn_expert(ffn, e,
+                                              blocks.data + static_cast<std::size_t>(e % kDistinct) * mx::slot_bytes,
+                                              stream),
+                "bench expert");
+      float* y{};
+      std::size_t count{};
+      check(mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream), "bench partial");
+      check(cudaEventRecord(e2, stream), "e2");
+      check(mirage_v41_prefill_ffn_finish(ffn, &hc, nullptr, stream), "bench finish");
+      check(cudaEventRecord(e3, stream), "e3");
+      check(cudaEventSynchronize(e3), "bench e3");
+      const double host_elapsed =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+      if (rep == 0) continue;
+      float a = 0, b = 0, c = 0, t = 0;
+      check(cudaEventElapsedTime(&a, e0, e1), "t");
+      check(cudaEventElapsedTime(&b, e1, e2), "t");
+      check(cudaEventElapsedTime(&c, e2, e3), "t");
+      check(cudaEventElapsedTime(&t, e0, e3), "t");
+      route_ms.push_back(a);
+      routed_ms.push_back(b);
+      finish_ms.push_back(c);
+      total_ms.push_back(t);
+      host_ms.push_back(host_elapsed);
+    }
+    auto median = [](std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    const double flops = 2.0 * rows * (6.0 * 3 * kHidden * kInter / 4 + 3.0 * kHidden * kInter);
+    std::printf("bench-prefill-ffn rank %d rows=%d: total %.2f ms (%.2f us/row, %.1f TFLOPS incl. replicated shared) "
+                "route %.2f routed %.2f shared+finish %.2f host %.2f\n",
+                rank, rows, median(total_ms), median(total_ms) * 1000.0 / rows, flops / median(total_ms) / 1e9,
+                median(route_ms), median(routed_ms), median(finish_ms), median(host_ms));
+    std::fflush(stdout);
+    for (auto* e : {&e0, &e1, &e2, &e3}) cudaEventDestroy(*e);
+    mirage_v41_prefill_ffn_destroy(ffn);
+    cudaStreamDestroy(stream);
+  }
+}
+
 int main(int argc, char** argv) {
   bool decode = false, prefill = false, rows = false;
   std::string checkpoint_dir;
@@ -1245,7 +1368,14 @@ int main(int argc, char** argv) {
     else if (arg == "--quick") quick = true;
     else if (arg == "--checkpoint" && i + 1 < argc) checkpoint_dir = argv[++i];
     else if (arg == "--layer" && i + 1 < argc) layer = std::atoi(argv[++i]);
-    else {
+    else if (arg.rfind("--bench-prefill=", 0) == 0) {
+      std::vector<int> sizes;
+      std::stringstream in(arg.substr(16));
+      for (std::string item; std::getline(in, item, ',');) sizes.push_back(std::stoi(item));
+      check(cudaSetDevice(0), "device");
+      for (const int rank : {0, 2}) bench_prefill(rank, sizes);
+      return 0;
+    } else {
       std::fputs("usage: mirage_deepseek_v41_mxfp4_colsplit4_test [--decode] [--prefill] [--rows] [--quick] "
                  "[--checkpoint DIR [--layer L]]\n", stderr);
       return 2;
