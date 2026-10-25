@@ -195,6 +195,15 @@ bool span_windows_enabled() {
   require(value.empty() || value == "0" || value == "1", "MIRAGE_V41_SPAN_WINDOWS must be 0 or 1");
   return value != "0";
 }
+// MIRAGE_V41_SPAN_HEAD_BF16 (V1; unset or 1: with the DSpark drafter active,
+// the verify span's head reads the drafter's BF16 head quarter; 0: the FP32
+// quarter as before). Anything else fails closed.
+bool span_head_bf16_from_environment() {
+  const char* text = std::getenv("MIRAGE_V41_SPAN_HEAD_BF16");
+  const std::string_view value = text ? text : "";
+  require(value.empty() || value == "0" || value == "1", "MIRAGE_V41_SPAN_HEAD_BF16 must be 0 or 1");
+  return value != "0";
+}
 
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t vocab = 129280;
@@ -3070,6 +3079,22 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
   // the store admitted span nodes (MIRAGE_V41_SPAN_WINDOWS).
   inputs.span_windows =
       rank.store && rank.store->window_count() != 0 && rank.store->span_node_count() != 0 ? rank.store.get() : nullptr;
+  // V1: with the DSpark drafter active, the verify span's head reads the
+  // drafter's own BF16 head quarter (M12: the checkpoint's bytes; the target's
+  // FP32 quarter is their widening, checked on the device by SpanHeadStage):
+  // a shared operand from the drafter runtime, no new memory.
+  // MIRAGE_V41_SPAN_HEAD_BF16=0 keeps the FP32 quarter.
+  if (rank.drafter && span_head_bf16_from_environment()) {
+    const auto view = "resident.head.weight.rank" + std::to_string(rank.rank);
+    auto binding = rank.drafter->runtime().export_operand(view);
+    require(binding.view_id == view && binding.dtype == mirage::ScalarType::bf16 && binding.rank == 2 &&
+                binding.shape[0] == 129280 / 4 && binding.shape[1] == 5120 && binding.element_strides[1] == 1 &&
+                binding.element_strides[0] == 5120 && binding.bytes >= std::size_t{129280 / 4} * 5120 * 2 &&
+                binding.device != nullptr && binding.owner != nullptr,
+            "the DSpark drafter's head view is not this rank's BF16 quarter: " + binding.view_id);
+    inputs.span_head_bf16 = binding.device;
+    inputs.span_head_bf16_owner = std::move(binding.owner);
+  }
   return inputs;
 }
 

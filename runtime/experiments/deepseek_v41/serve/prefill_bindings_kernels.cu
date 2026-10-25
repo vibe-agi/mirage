@@ -85,3 +85,23 @@ extern "C" cudaError_t mirage_v41_bindings_bf16_to_fp32(const void* in, float* o
   mirage_v41_bindings_bf16_to_fp32_kernel<<<blocks, 256, 0, stream>>>(static_cast<const unsigned short*>(in), out, n);
   return cudaGetLastError();
 }
+
+// V1: how many elements of the FP32 quarter differ (bitwise) from the exact
+// widening of the BF16 quarter (the span head's BF16-storage check at bind).
+__global__ void mirage_v41_bindings_widening_mismatches_kernel(const unsigned short* narrow, const unsigned* wide,
+                                                               long long n, unsigned long long* mismatches) {
+  unsigned long long local = 0;
+  for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<long long>(gridDim.x) * blockDim.x)
+    local += (static_cast<unsigned>(narrow[i]) << 16) != wide[i];
+  if (local != 0) atomicAdd(mismatches, local);
+}
+extern "C" cudaError_t mirage_v41_bindings_widening_mismatches(const void* bf16, const float* fp32, long long n,
+                                                               unsigned long long* mismatches, cudaStream_t stream) {
+  if (bf16 == nullptr || fp32 == nullptr || mismatches == nullptr || n <= 0) return cudaErrorInvalidValue;
+  const cudaError_t cleared = cudaMemsetAsync(mismatches, 0, sizeof(unsigned long long), stream);
+  if (cleared != cudaSuccess) return cleared;
+  mirage_v41_bindings_widening_mismatches_kernel<<<1024, 256, 0, stream>>>(
+      static_cast<const unsigned short*>(bf16), reinterpret_cast<const unsigned*>(fp32), n, mismatches);
+  return cudaGetLastError();
+}
