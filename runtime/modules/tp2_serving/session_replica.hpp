@@ -1450,7 +1450,9 @@ class SessionReplica final {
     const auto k = rows < 2 ? 0
                             : schedule_->choose({drafts->drafts.data(), drafts->count},
                                                 {drafts->confidence.data(), drafts->count}, rows - 1);
-    ++dspark_k_hist_.at(k);
+    // k_hist[0] counts the rule's choices only (not a bank without drafts here).
+    if (rows >= 2 || (drafts && drafts->anchor + 1 == at && drafts->token == token && drafts->count != 0))
+      ++dspark_k_hist_.at(k);
     if (k != 0)
       bank.inputs.insert(bank.inputs.end(), drafts->drafts.begin(),
                          drafts->drafts.begin() + static_cast<std::ptrdiff_t>(k));

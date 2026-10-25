@@ -868,7 +868,13 @@ struct CopyStates {
   std::vector<std::vector<std::int64_t>> parked{{}, {}};
   std::vector<std::map<std::uint64_t, std::vector<std::int64_t>>> saved{{}, {}};
   std::vector<std::uint64_t> generations{1, 1};  // resident bank snapshots
-  [[nodiscard]] std::size_t slot_count() const { return 2; }
+  // J1: more banks (before the replica is built); two by default.
+  void resize(std::size_t slots) {
+    parked.resize(slots);
+    saved.resize(slots);
+    generations.resize(slots, 1);
+  }
+  [[nodiscard]] std::size_t slot_count() const { return parked.size(); }
   [[nodiscard]] std::uint64_t capacity(std::size_t) const { return 4000; }
   [[nodiscard]] std::size_t active() const { return active_slot; }
   [[nodiscard]] bool exact_rollback() const { return true; }
@@ -949,7 +955,7 @@ struct MockDrafter {
   // joint commit's passengers); without it the active slot's history.
   const CopyStates* states{};
   std::size_t window{16};
-  std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;
+  std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;
   bool corrupt{};
   std::uint64_t draft_calls{}, window_calls{}, truncates{}, forks{}, clears{}, saves{}, restores{};
   std::uint64_t last_anchor{};
@@ -1355,7 +1361,7 @@ struct Stream {
   std::uint64_t early_drafts{}, redrafts{}, saves{}, restores{};
   std::uint64_t coupled_calls{}, replica_coupled{};  // V2: the leader drafter's / replica's counts
   std::array<std::uint64_t, 6> k_hist{};
-  std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;  // the leader drafter's final windows
+  std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
   std::string error, dspark_report;
 };
 
@@ -2443,12 +2449,12 @@ void dspark_schedule_unobserved_k() {
 // both ranks. The drafts are a deterministic function of the slot's history,
 // so each slot's verify sequence must not depend on what the other slot does.
 struct Interleaved {
-  std::array<std::vector<std::int64_t>, 2> tokens, history, model_history;
+  std::array<std::vector<std::int64_t>, 3> tokens, history, model_history;
   std::uint64_t verifies{}, kept{}, dspark_verifies{}, dspark_kept{}, forwards{}, carries{}, settles{};
   std::uint64_t early_drafts{}, redrafts{};
   std::uint64_t joint_verifies{}, passenger_rows{};
   std::array<std::uint64_t, 6> k_hist{};
-  std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;  // the leader drafter's final windows
+  std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
   bool windows{true};
   std::string error, report;
 };
@@ -2466,6 +2472,8 @@ struct InterleavedMode {
   bool joint{false};  // J1: joint verifies of both slots (both ranks hold the hooks)
   bool truncating{false};  // every third verify keeps only its first row valid
   std::size_t followers{1};
+  std::size_t slots{2};        // J1: three concurrent requests on three banks
+  std::size_t joint_banks{2};  // J1: enable_joint_verify(joint_banks)
 };
 Interleaved interleaved_session(InterleavedMode mode) {
   Interleaved result;
@@ -2473,6 +2481,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
   CopyModel leader_model;
   leader_model.truncating = mode.truncating;
   CopyStates leader_states{leader_model};
+  leader_states.resize(mode.slots);
   MockDrafter leader_drafter{leader_model};
   leader_drafter.states = &leader_states;
   tp2::SessionReplica<CopyStates> leader(
@@ -2482,6 +2491,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
   for (std::size_t index = 0; index < mode.followers; ++index) {
     auto& rank = *followers.emplace_back(std::make_unique<CopyFollower>());
     rank.model.truncating = mode.truncating;
+    rank.states.resize(mode.slots);
     rank.drafter.states = &rank.states;
     rank.replica.emplace(rank.states, nullptr,
                          copy_hooks(rank.model, mode.speculative, &rank.states, &rank.drafter, mode.ahead, false, mode.joint));
@@ -2510,11 +2520,16 @@ Interleaved interleaved_session(InterleavedMode mode) {
     if (mode.speculative) {
       config.drafter = tp2::DrafterKind::dspark;
       leader.enable_dspark(config.dspark);
-      if (mode.joint) leader.enable_joint_verify(2);
+      if (mode.joint) leader.enable_joint_verify(mode.joint_banks);
     }
     leader.set_carry(mode.carry);
-    tp2::ReplicaSlotModel<CopyStates> slot0(leader, 0, nullptr, config), slot1(leader, 1, nullptr, config);
-    service::SessionEngine engine({&slot0, &slot1}, 50001);
+    std::vector<std::unique_ptr<tp2::ReplicaSlotModel<CopyStates>>> slot_models;
+    std::vector<service::SlotModel*> slot_pointers;
+    for (std::size_t slot = 0; slot < mode.slots; ++slot) {
+      slot_models.push_back(std::make_unique<tp2::ReplicaSlotModel<CopyStates>>(leader, slot, nullptr, config));
+      slot_pointers.push_back(slot_models.back().get());
+    }
+    service::SessionEngine engine(slot_pointers, 50001);
     service::SamplingParams params;
     if (mode.sampled) {
       params.temperature = 1.0F;
@@ -2538,7 +2553,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
       command.sampling = params;
       return engine.begin(command);
     };
-    const auto drive = [&](std::array<Live, 2> live) {
+    const auto drive = [&](std::vector<Live> live) {
       const auto step = [&](Live& cursor) {
         service::GenerateObserver observer;
         observer.token = [&](std::int64_t token) {
@@ -2552,7 +2567,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
         else if (mode.run_ahead) static_cast<void>(engine.run_ahead(cursor.id));
       };
       if (mode.interleave) {
-        while (!live[0].done || !live[1].done)
+        while (std::any_of(live.begin(), live.end(), [](const Live& cursor) { return !cursor.done; }))
           for (auto& cursor : live)
             if (!cursor.done) step(cursor);
       } else {
@@ -2560,18 +2575,20 @@ Interleaved interleaved_session(InterleavedMode mode) {
           while (!cursor.done) step(cursor);
       }
     };
-    std::array<Live, 2> round1{};
+    std::vector<Live> round1(mode.slots);
     round1[0] = {request(0, sequence(30, 5), 70), 0, 0, 0, false};
     round1[1] = {request(1, sequence(30, 7), 60), 1, 0, mode.cancel_continue ? 9U : 0U, false};
+    if (mode.slots > 2) round1[2] = {request(2, sequence(30, 11), 50), 2, 0, 0, false};
     drive(round1);
     if (mode.cancel_continue) {
-      std::array<Live, 2> round2{};
+      std::vector<Live> round2(mode.slots);
       round2[0] = {request(0, sequence(3, 9), 25), 0, 0, 0, false};
       round2[1] = {request(1, sequence(4, 2), 30), 1, 0, 0, false};
+      if (mode.slots > 2) round2[2] = {request(2, sequence(5, 3), 20), 2, 0, 0, false};
       drive(round2);
     }
     leader.resolve();
-    for (std::size_t slot = 0; slot < 2; ++slot) {
+    for (std::size_t slot = 0; slot < mode.slots; ++slot) {
       const auto history = engine.history(slot);
       result.history[slot].assign(history.begin(), history.end());
       result.model_history[slot] = leader_states.history(slot);
@@ -2866,7 +2883,7 @@ enum class AfterVerify { close, sampling, truncate, switch_carry, switch_drop, r
 struct AheadScript {
   std::vector<std::int64_t> tokens;
   std::array<std::vector<std::int64_t>, 2> history;
-  std::vector<std::array<std::map<std::uint64_t, std::int64_t>, 2>> rings;  // every rank's
+  std::vector<std::array<std::map<std::uint64_t, std::int64_t>, 3>> rings;  // every rank's
   std::uint64_t steps{}, redrafts_at_op{}, redrafts{};
   std::string error;
 };
@@ -3200,6 +3217,40 @@ void joint_verify_interleaved() {
               joint.windows && joint.joint_verifies > 0,
           std::string("joint verify world 4") + (ahead ? " ahead" : "") + ": streams, state and counts equal");
   }
+  // Three requests on three banks: joint verifies of two (=2: the third
+  // waits for the next step) or of all three (=3: two passengers, k <= 1).
+  for (const std::size_t banks : {2U, 3U})
+    for (const bool sampled : {false, true})
+      for (const bool cancel : {false, true}) {
+        InterleavedMode mode;
+        mode.slots = 3;
+        mode.joint_banks = banks;
+        mode.sampled = sampled;
+        mode.cancel_continue = cancel;
+        mode.run_ahead = true;
+        mode.followers = 3;
+        auto plain_mode = mode;
+        plain_mode.speculative = false;
+        auto mixed_mode = mode;
+        auto joint_mode = mode;
+        joint_mode.joint = true;
+        const auto plain = interleaved_session(plain_mode);
+        const auto mixed = interleaved_session(mixed_mode);
+        const auto joint = interleaved_session(joint_mode);
+        const std::string name = "joint verify 3 slots banks=" + std::to_string(banks) + (sampled ? " sampled" : "") +
+                                 (cancel ? " cancel-continue" : "");
+        check(plain.error.empty() && mixed.error.empty() && joint.error.empty(),
+              name + ": " + plain.error + mixed.error + joint.error);
+        check(joint.tokens == plain.tokens && joint.history == plain.history && joint.model_history == joint.history &&
+                  joint.windows && joint.joint_verifies > 0 && joint.passenger_rows > 0,
+              name + ": streams, histories and drafter windows equal the plain run");
+        check(joint.forwards < mixed.forwards, name + ": fewer forwards (" + std::to_string(joint.forwards) + " vs " +
+                                                   std::to_string(mixed.forwards) + ")");
+        std::printf("%s: forwards plain %llu interleaved %llu joint %llu, joint verifies %llu\n", name.c_str(),
+                    static_cast<unsigned long long>(plain.forwards), static_cast<unsigned long long>(mixed.forwards),
+                    static_cast<unsigned long long>(joint.forwards),
+                    static_cast<unsigned long long>(joint.joint_verifies));
+      }
   // One request alone: no passenger, no joint verify, the single-slot path.
   {
     InterleavedMode mode;
