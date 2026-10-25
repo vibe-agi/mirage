@@ -977,6 +977,7 @@ add_dependencies(mirage_deepseek_v41_span_v1_bench mirage_deepseek_v41_ffn_plugi
 target_compile_features(mirage_deepseek_v41_span_v1_bench PRIVATE cxx_std_20)
 target_include_directories(mirage_deepseek_v41_span_v1_bench PRIVATE include)
 target_link_libraries(mirage_deepseek_v41_span_v1_bench PRIVATE
-  mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+  mirage_deepseek_v41_prefill_engram mirage_deepseek_v41_prefill_ffn mirage_deepseek_v41_ffn_plugin CUDA::cudart
+  CUDA::cuda_driver CUDA::cublas)
 target_compile_options(mirage_deepseek_v41_span_v1_bench PRIVATE
   "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")

@@ -265,7 +265,11 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
     return launch<4096, 4, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   if (k == 2048 && n == 5120)  // wo_b (world 4)
     return launch<2048, 4, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
-  if (k == 6144 && n == 25600) {  // Engram wkv (V1: the verify span's layers 1 / 14)
+  // Engram wkv (V1: the verify span's layers 1 / 14; V3: also one rank's
+  // column part [n0, n0 + n) of the 25,600 columns, b / b_scale / c offset by the
+  // caller: every output element's chain is its column's, so a part is the
+  // corresponding columns of the whole call, bit for bit).
+  if (k == 6144 && n >= 32 && n <= 25600 && n % 32 == 0) {
     // fp8_gemv_m1's schedule up to 4 rows; 5..8 rows without the K split (its
     // promoted terms would need 133 KB of shared memory; Split only moves the
     // ascending FFMA chain to one thread per element, the arithmetic is equal).
@@ -278,6 +282,30 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
     return launch_rows<6144, 1, 3, 256, 256, 8>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   }
   return cudaErrorInvalidValue;
+}
+
+namespace {
+// 16-byte copies: (part, row) per block; bf16 [world][rows][part] -> [rows][world * part].
+__global__ void kv_parts_to_rows(const uint4* __restrict__ staging, int rows, int part_vectors,
+                                 uint4* __restrict__ kv) {
+  const int index = static_cast<int>(blockIdx.x);
+  const int p = index / rows, r = index % rows;
+  const int world = static_cast<int>(gridDim.x) / rows;
+  const uint4* source = staging + static_cast<std::size_t>(index) * part_vectors;
+  uint4* target = kv + (static_cast<std::size_t>(r) * world + p) * part_vectors;
+  for (int v = static_cast<int>(threadIdx.x); v < part_vectors; v += static_cast<int>(blockDim.x)) target[v] = source[v];
+}
+}  // namespace
+
+cudaError_t engram_kv_parts(const void* staging, int rows, int world, void* kv, cudaStream_t stream) {
+  constexpr int columns = 25600;
+  if (staging == nullptr || kv == nullptr || rows < 1 || rows > kMaxRows || world < 1 ||
+      columns % (32 * world) != 0 || misaligned(staging, 16) || misaligned(kv, 16))
+    return cudaErrorInvalidValue;
+  const int part_vectors = columns / world * 2 / 16;
+  kv_parts_to_rows<<<static_cast<unsigned>(world * rows), 256, 0, stream>>>(static_cast<const uint4*>(staging), rows,
+                                                                            part_vectors, static_cast<uint4*>(kv));
+  return cudaGetLastError();
 }
 
 }  // namespace mirage_v41_prefill

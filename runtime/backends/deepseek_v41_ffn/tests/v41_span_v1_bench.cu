@@ -31,6 +31,10 @@
 #include <string>
 #include <vector>
 
+extern "C" cudaError_t mirage_v41_prefill_router_rows(const void* x, const void* weight, const float* bias, int rows,
+                                                      float* logits, int32_t* route_ids, float* route_weights,
+                                                      cudaStream_t stream);
+
 namespace {
 
 [[noreturn]] void die(const std::string& message) { throw std::runtime_error(message); }
@@ -234,6 +238,51 @@ void engram_bench(cudaStream_t s) {
     return a;
   };
   Timer timer;
+  // V3: the column-split gate (every rank's wkv part written into one staging,
+  // as the all-gather leaves it) == the replicated twin, byte for byte.
+  const auto split_ws_bytes = mirage_v41_prefill_engram_workspace(max_rows) + max_rows * 51200ULL;
+  auto* ws_c = device<std::uint8_t>(split_ws_bytes);
+  auto* hc_c = device<__nv_bfloat16>(host_hc.size());
+  std::printf("engram_split: w world twin_gate_ms part_ms(rank 0 wkv_part + gate_parts) saved_ms equal(kv,gates,hc)\n");
+  for (const int world : {2, 4}) {
+    for (int w = 1; w <= 8; ++w) {
+      rt(cudaMemcpy(hc_a, host_hc.data(), host_hc.size() * 2, cudaMemcpyHostToDevice), "hc");
+      rt(cudaMemcpy(hc_c, host_hc.data(), host_hc.size() * 2, cudaMemcpyHostToDevice), "hc");
+      rt(cudaMemset(ws_a, 0, ws_bytes), "ws");
+      rt(cudaMemset(ws_c, 0x5A, split_ws_bytes), "ws");
+      auto twin = args(w, hc_a, ws_a), split = args(w, hc_c, ws_c);
+      split.workspace_bytes = split_ws_bytes;
+      rt(mirage_v41_prefill_engram_gate(engram, &twin, s), "twin gate");
+      for (int rank = 0; rank < world; ++rank)
+        rt(mirage_v41_prefill_engram_wkv_part(engram, &split, rank, world, s), "wkv part");
+      rt(mirage_v41_prefill_engram_gate_parts(engram, &split, world, s), "gate parts");
+      rt(cudaStreamSynchronize(s), "split sync");
+      const std::size_t hc_bytes = static_cast<std::size_t>(w) * 4 * hidden * 2;
+      std::vector<std::uint8_t> ha(hc_bytes), hc(hc_bytes);
+      rt(cudaMemcpy(ha.data(), hc_a, hc_bytes, cudaMemcpyDeviceToHost), "hc a");
+      rt(cudaMemcpy(hc.data(), hc_c, hc_bytes, cudaMemcpyDeviceToHost), "hc c");
+      void *kv_a{}, *kv_c{};
+      float *g_a{}, *g_c{};
+      mirage_v41_prefill_engram_views(ws_a, w, &kv_a, &g_a);
+      mirage_v41_prefill_engram_views(ws_c, w, &kv_c, &g_c);
+      std::vector<std::uint8_t> ka(static_cast<std::size_t>(w) * 25600 * 2), kc(ka.size()), ga(w * 16ULL), gc(ga.size());
+      rt(cudaMemcpy(ka.data(), kv_a, ka.size(), cudaMemcpyDeviceToHost), "kv a");
+      rt(cudaMemcpy(kc.data(), kv_c, kc.size(), cudaMemcpyDeviceToHost), "kv c");
+      rt(cudaMemcpy(ga.data(), g_a, ga.size(), cudaMemcpyDeviceToHost), "g a");
+      rt(cudaMemcpy(gc.data(), g_c, gc.size(), cudaMemcpyDeviceToHost), "g c");
+      const bool equal = ka == kc && ga == gc && ha == hc;
+      expect(equal, "engram split != twin at w=" + std::to_string(w) + " world=" + std::to_string(world));
+      const double t_twin = timer.ms(s, [&] { rt(mirage_v41_prefill_engram_gate(engram, &twin, s), "gate"); }, 20);
+      const double t_part = timer.ms(s, [&] {
+        rt(mirage_v41_prefill_engram_wkv_part(engram, &split, 0, world, s), "part");
+        rt(mirage_v41_prefill_engram_gate_parts(engram, &split, world, s), "parts");
+      }, 20);
+      std::printf("engram_split: w=%d world=%d %.3f %.3f %.3f %s\n", w, world, t_twin, t_part, t_twin - t_part,
+                  equal ? "yes" : "NO");
+    }
+  }
+  cudaFree(ws_c);
+  cudaFree(hc_c);
   std::printf("engram: w twin_gate_ms cubin_gate_ms(16 rows) saved_ms equal(kv,gates,hc)\n");
   for (int w = 1; w <= 8; ++w) {
     rt(cudaMemcpy(hc_a, host_hc.data(), host_hc.size() * 2, cudaMemcpyHostToDevice), "hc");
@@ -274,19 +323,53 @@ void engram_bench(cudaStream_t s) {
   mirage_v41_prefill_engram_destroy(engram);
 }
 
+// V3: the span's Router (route_device: gemvx + top-6, device only) per layer at
+// w rows on synthetic weights; the time a trace-off span spends routing.
+void router_bench(cudaStream_t s) {
+  std::mt19937 rng(41);
+  std::normal_distribution<float> dist(0.0F, 0.02F);
+  std::vector<__nv_bfloat16> host_w(384ULL * hidden), host_x(static_cast<std::size_t>(max_rows) * hidden);
+  for (auto& v : host_w) v = __float2bfloat16(dist(rng));
+  for (auto& v : host_x) v = __float2bfloat16(50.0F * dist(rng));
+  std::vector<float> host_bias(384);
+  for (auto& v : host_bias) v = dist(rng);
+  auto* w = device<__nv_bfloat16>(host_w.size());
+  auto* x = device<__nv_bfloat16>(host_x.size());
+  auto* bias = device<float>(384);
+  auto* logits = device<float>(static_cast<std::size_t>(max_rows) * 384);
+  auto* ids = device<std::int32_t>(max_rows * 6);
+  auto* weights = device<float>(max_rows * 6);
+  rt(cudaMemcpy(w, host_w.data(), host_w.size() * 2, cudaMemcpyHostToDevice), "w");
+  rt(cudaMemcpy(x, host_x.data(), host_x.size() * 2, cudaMemcpyHostToDevice), "x");
+  rt(cudaMemcpy(bias, host_bias.data(), 384 * 4, cudaMemcpyHostToDevice), "bias");
+  Timer timer;
+  std::printf("router: w route_ms(gemvx + top6, per layer) x40_ms\n");
+  for (int rows = 1; rows <= max_rows; ++rows) {
+    const double t = timer.ms(s, [&] {
+      rt(mirage_v41_prefill_router_rows(x, w, bias, rows, logits, ids, weights, s), "router");
+    }, 200);
+    std::printf("router: w=%d %.4f %.3f\n", rows, t, 40 * t);
+  }
+  for (void* p : {static_cast<void*>(w), static_cast<void*>(x), static_cast<void*>(bias), static_cast<void*>(logits),
+                  static_cast<void*>(ids), static_cast<void*>(weights)})
+    cudaFree(p);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
-  bool head = true, engram = true;
+  bool head = true, engram = true, router = true;
   for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--head") == 0) engram = false;
-    else if (std::strcmp(argv[i], "--engram") == 0) head = false;
-    else die(std::string("usage: v41_span_v1_bench [--head|--engram]; unknown ") + argv[i]);
+    if (std::strcmp(argv[i], "--head") == 0) engram = router = false;
+    else if (std::strcmp(argv[i], "--engram") == 0) head = router = false;
+    else if (std::strcmp(argv[i], "--router") == 0) head = engram = false;
+    else die(std::string("usage: v41_span_v1_bench [--head|--engram|--router]; unknown ") + argv[i]);
   }
   rt(cudaSetDevice(0), "device");
   rt(cudaFree(nullptr), "context");
   cudaStream_t s{};
   rt(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+  if (router) router_bench(s);
   if (engram) engram_bench(s);
   if (head) head_bench(s);
   cudaStreamDestroy(s);

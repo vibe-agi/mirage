@@ -291,7 +291,8 @@ int main(int argc, char** argv) try {
   const std::size_t hc_elements = static_cast<std::size_t>(max_rows) * 4 * 5120;
   CUdeviceptr row_weight{}, row_scale{}, values{}, hc{}, hc_input{}, workspace{};
   CUdeviceptr ref_out{}, ref_embed{}, ref_kv{}, ref_gates{};
-  const auto workspace_bytes = mirage_v41_prefill_engram_workspace(max_rows);
+  // + the V3 split's parts staging (rows <= 8: <= 8 x 51,200 B after the views).
+  const auto workspace_bytes = mirage_v41_prefill_engram_workspace(max_rows) + 8ull * 51200;
   cu(cuMemAlloc(&row_weight, static_cast<std::size_t>(max_rows) * 6144), "row weight");
   cu(cuMemAlloc(&row_scale, static_cast<std::size_t>(max_rows) * 192), "row scale");
   cu(cuMemAlloc(&values, static_cast<std::size_t>(max_rows) * 6144 * 2), "values");
@@ -404,6 +405,25 @@ int main(int argc, char** argv) try {
         entry["joint_hashes"]={hash(m_values),hash(m_kv),hash(m_gates),hash(m_hc)};
         entry["joint_nonfinite"]=nonfinite;entry["independent_histories"]=true;
         pass=pass && nonfinite==0;
+      }
+      // V3: the column-split gate (every rank's wkv part into one staging, as
+      // the rank-ordered all-gather leaves it) == the M-row gate, byte for byte.
+      if (rows <= 8) {
+        for (const int world : {2, 4}) {
+          cu(cuMemcpyDtoD(hc, hc_input, n * 4 * 5120 * 2), "hc copy");
+          cu(cuMemsetD8(workspace, 0xA5, workspace_bytes), "workspace poison");
+          for (int rank = 0; rank < world; ++rank)
+            rt(mirage_v41_prefill_engram_wkv_part(engram, &args, rank, world, nullptr), "split wkv part");
+          rt(mirage_v41_prefill_engram_gate_parts(engram, &args, world, nullptr), "split gate");
+          cu(cuCtxSynchronize(), "split sync");
+          mirage_v41_prefill_engram_views(reinterpret_cast<void*>(workspace), rows, &kv_view, &gates_view);
+          const auto s_hc = download<std::uint16_t>(hc, n * 4 * 5120);
+          const auto s_kv = download<std::uint16_t>(reinterpret_cast<CUdeviceptr>(kv_view), n * 25600);
+          const auto s_gates = download<std::uint32_t>(reinterpret_cast<CUdeviceptr>(gates_view), n * 4);
+          const auto d_split = differences(s_hc, m_hc) + differences(s_kv, m_kv) + differences(s_gates, m_gates);
+          entry[world == 2 ? "split2_vs_mrow" : "split4_vs_mrow"] = d_split;
+          pass = pass && d_split == 0;
+        }
       }
       entry["hc_elements_changed"] = changed;
       summary["cases"].push_back(entry);

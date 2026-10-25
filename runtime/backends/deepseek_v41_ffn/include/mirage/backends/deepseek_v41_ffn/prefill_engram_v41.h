@@ -59,6 +59,29 @@ cudaError_t mirage_v41_prefill_engram_gate(const MirageV41PrefillEngram* engram,
                                            const MirageV41PrefillEngramV1* args,
                                            cudaStream_t stream);
 
+// V3 (verify spans, rows <= 8, world >= 2): the gate with the wkv GEMM split
+// by output columns over the TP ranks; per element the same chain as
+// mirage_v41_prefill_engram_gate (the few-row twin, a column's chain does not
+// depend on the other columns), so kv, gates and hc are bit-identical:
+//   wkv_part(rank, world)   act_quant + this rank's kv columns
+//                           [rank * 25600 / world, +25600 / world) into the
+//                           parts staging (mirage_v41_prefill_engram_parts)
+//   (caller) rank-ordered in-place all-gather of the staging, part bytes
+//            rows * (25600 / world) * 2 (a copy, no arithmetic)
+//   gate_parts(world)       the parts -> kv [rows][25600], then the gate.
+// The workspace needs mirage_v41_prefill_engram_workspace(rows) +
+// rows * 51,200 bytes. cudaErrorInvalidValue = not admitted, nothing launched
+// (MIRAGE_V41_SPAN_ENGRAM_SPLIT=0, the twin switched off, > 8 rows, a world not
+// dividing 800, a short workspace): the caller runs the replicated gate.
+cudaError_t mirage_v41_prefill_engram_wkv_part(const MirageV41PrefillEngram* engram,
+                                               const MirageV41PrefillEngramV1* args, int rank, int world,
+                                               cudaStream_t stream);
+cudaError_t mirage_v41_prefill_engram_gate_parts(const MirageV41PrefillEngram* engram,
+                                                 const MirageV41PrefillEngramV1* args, int world,
+                                                 cudaStream_t stream);
+// The parts staging of a call with `rows` rows inside its workspace.
+void* mirage_v41_prefill_engram_parts(void* workspace, int rows);
+
 // Diagnostics: where a call with `rows` rows left kv (bf16 [rows][25600]) and
 // the gates (fp32 [rows][4]) in its workspace.
 void mirage_v41_prefill_engram_views(void* workspace, int rows, void** kv, float** gates);

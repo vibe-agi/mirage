@@ -7,6 +7,7 @@
 #include <cuda.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <new>
@@ -18,6 +19,7 @@ namespace mirage_v41_prefill {
 cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, const void* b_scale, void* c,
                           long long ldc, int split, long long split_stride, int rows, int n, int k,
                           cudaStream_t stream);
+cudaError_t engram_kv_parts(const void* staging, int rows, int world, void* kv, cudaStream_t stream);
 }  // namespace mirage_v41_prefill
 
 namespace {
@@ -44,6 +46,20 @@ bool gemv_rows_enabled() noexcept {
 }
 
 constexpr unsigned long long align256(unsigned long long value) { return (value + 255) & ~255ULL; }
+
+// V3: the wkv GEMM split by output columns over the TP ranks (rows <= 8, the
+// few-row twin): each rank reads 157 MB / world of the weight instead of all
+// of it; the parts are all-gathered (a copy) and laid out as kv. Needs the twin
+// (MIRAGE_V41_SPAN_ENGRAM_GEMV and MIRAGE_V41_PREFILL_GEMV_ROWS not 0);
+// MIRAGE_V41_SPAN_ENGRAM_SPLIT=0 keeps the replicated GEMM.
+bool split_enabled() noexcept {
+  static const bool on = [] {
+    const char* split = std::getenv("MIRAGE_V41_SPAN_ENGRAM_SPLIT");
+    const char* rows = std::getenv("MIRAGE_V41_PREFILL_GEMV_ROWS");
+    return (split == nullptr || !(split[0] == '0' && split[1] == '\0')) && (rows == nullptr || rows[0] != '0');
+  }();
+  return on && gemv_rows_enabled();
+}
 
 struct Views {
   CUdeviceptr quantized, scales, kv, gates;
@@ -132,6 +148,26 @@ extern "C" unsigned long long mirage_v41_prefill_engram_workspace(int max_rows) 
   return max_rows < 1 ? 0 : views(0, max_rows).bytes;
 }
 
+namespace {
+// The split's gather staging, bf16 [world][rows][25600 / world], right after
+// the call's views (the workspace a prefill binding sizes for its sub-chunk
+// rows has room for it at <= 8 rows).
+constexpr unsigned long long parts_bytes(int rows) { return static_cast<unsigned long long>(rows) * kKv * 2; }
+bool split_admitted(const MirageV41PrefillEngramV1* args, int rank, int world) {
+  return args != nullptr && split_enabled() && args->rows >= 1 && args->rows <= kGemvMaxRows && world >= 2 &&
+         rank >= 0 && rank < world && kKv % (32 * world) == 0 && args->workspace != nullptr &&
+         reinterpret_cast<std::uintptr_t>(args->workspace) % 256 == 0 &&
+         args->workspace_bytes >= views(0, args->rows).bytes + parts_bytes(args->rows) &&
+         reinterpret_cast<std::uintptr_t>(args->wkv) % 16 == 0 &&
+         reinterpret_cast<std::uintptr_t>(args->wkv_scale) % 4 == 0;
+}
+}  // namespace
+
+extern "C" void* mirage_v41_prefill_engram_parts(void* workspace, int rows) {
+  if (workspace == nullptr || rows < 1) return nullptr;
+  return static_cast<unsigned char*>(workspace) + views(0, rows).bytes;
+}
+
 extern "C" void mirage_v41_prefill_engram_views(void* workspace, int rows, void** kv, float** gates) {
   const Views v = views(reinterpret_cast<CUdeviceptr>(workspace), rows < 1 ? 1 : rows);
   if (kv != nullptr) *kv = reinterpret_cast<void*>(v.kv);
@@ -183,4 +219,71 @@ extern "C" cudaError_t mirage_v41_prefill_engram_gate(const MirageV41PrefillEngr
                         nullptr) == CUDA_SUCCESS
              ? cudaSuccess
              : cudaErrorLaunchFailure;
+}
+
+namespace {
+cudaError_t engram_quant(const MirageV41PrefillEngram* engram, const MirageV41PrefillEngramV1* args, const Views& v,
+                         CUstream stream) {
+  auto embed = reinterpret_cast<CUdeviceptr>(args->table_rows);
+  auto quantized = v.quantized, scales = v.scales;
+  int m = args->rows;
+  std::array<void*, 4> quant_arguments{&scales, &embed, &quantized, &m};
+  return cuLaunchKernel(engram->quant, (static_cast<unsigned>(m) + 31) / 32, kScaleBlocks, 1, 128, 1, 1, 2048, stream,
+                        quant_arguments.data(), nullptr) == CUDA_SUCCESS
+             ? cudaSuccess
+             : cudaErrorLaunchFailure;
+}
+cudaError_t engram_gate_only(const MirageV41PrefillEngram* engram, const MirageV41PrefillEngramV1* args,
+                             const Views& v, CUstream stream) {
+  auto hc = reinterpret_cast<CUdeviceptr>(args->hc);
+  auto kv = v.kv, gates = v.gates;
+  auto q = reinterpret_cast<CUdeviceptr>(args->q_weight);
+  auto k = reinterpret_cast<CUdeviceptr>(args->k_weight);
+  std::array<void*, 6> gate_arguments{&hc, &kv, &q, &k, &gates, &hc};
+  return cuLaunchKernel(engram->gate, 4 * static_cast<unsigned>(args->rows), 1, 1, 128, 1, 1, 0, stream,
+                        gate_arguments.data(), nullptr) == CUDA_SUCCESS
+             ? cudaSuccess
+             : cudaErrorLaunchFailure;
+}
+bool gate_args_valid(const MirageV41PrefillEngram* engram, const MirageV41PrefillEngramV1* args) {
+  return engram != nullptr && args != nullptr && args->table_rows != nullptr && args->hc != nullptr &&
+         args->wkv != nullptr && args->wkv_scale != nullptr && args->q_weight != nullptr &&
+         args->k_weight != nullptr;
+}
+}  // namespace
+
+extern "C" cudaError_t mirage_v41_prefill_engram_wkv_part(const MirageV41PrefillEngram* engram,
+                                                          const MirageV41PrefillEngramV1* args, int rank, int world,
+                                                          cudaStream_t stream) {
+  // Everything checked before the first launch: cudaErrorInvalidValue means
+  // nothing ran (the caller keeps the replicated gate; the inputs that decide
+  // are equal on every rank, so the ranks decide alike).
+  if (!gate_args_valid(engram, args) || !split_admitted(args, rank, world)) return cudaErrorInvalidValue;
+  const Views v = views(reinterpret_cast<CUdeviceptr>(args->workspace), args->rows);
+  if (const auto status = engram_quant(engram, args, v, reinterpret_cast<CUstream>(stream)); status != cudaSuccess)
+    return status;
+  const int part = kKv / world;
+  const auto* wkv = static_cast<const unsigned char*>(args->wkv) + static_cast<std::size_t>(rank) * part * kColumns;
+  const auto* wkv_scale =
+      static_cast<const unsigned char*>(args->wkv_scale) + static_cast<std::size_t>(rank) * (part / 32) * kScaleBlocks;
+  auto* staging = static_cast<unsigned char*>(mirage_v41_prefill_engram_parts(args->workspace, args->rows)) +
+                  static_cast<std::size_t>(rank) * args->rows * part * 2;
+  const cudaError_t twin = mirage_v41_prefill::fp8_gemv_rows(
+      reinterpret_cast<const void*>(v.quantized), reinterpret_cast<const void*>(v.scales), wkv, wkv_scale, staging,
+      part, part, 0, args->rows, part, kColumns, stream);
+  // Admitted above: an InvalidValue here is a contract break, not a fallback.
+  return twin == cudaErrorInvalidValue ? cudaErrorLaunchFailure : twin;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_engram_gate_parts(const MirageV41PrefillEngram* engram,
+                                                            const MirageV41PrefillEngramV1* args, int world,
+                                                            cudaStream_t stream) {
+  if (!gate_args_valid(engram, args) || !split_admitted(args, 0, world)) return cudaErrorInvalidValue;
+  const Views v = views(reinterpret_cast<CUdeviceptr>(args->workspace), args->rows);
+  if (const auto status = mirage_v41_prefill::engram_kv_parts(
+          mirage_v41_prefill_engram_parts(args->workspace, args->rows), args->rows, world,
+          reinterpret_cast<void*>(v.kv), stream);
+      status != cudaSuccess)
+    return status == cudaErrorInvalidValue ? cudaErrorLaunchFailure : status;
+  return engram_gate_only(engram, args, v, reinterpret_cast<CUstream>(stream));
 }

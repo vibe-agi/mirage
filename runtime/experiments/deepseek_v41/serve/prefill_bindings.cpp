@@ -760,7 +760,32 @@ class V41Model final : public JointModelPort {
     auto args=engram_[table];
     args.rows=static_cast<int>(count); args.table_rows=table_rows; args.hc=array(layout_.hc,0);
     args.workspace=phase+engram_workspace_at_; args.workspace_bytes=engram_workspace_bytes_;
-    rt(mirage_v41_prefill_engram_gate(engram_module_,&args,stream_),"joint Engram gate failed");
+    engram_gate(args,collective,"joint Engram gate failed");
+  }
+  // V3 (<= 8 rows, world >= 2): the wkv GEMM split by output columns over the
+  // ranks (each reads 157 MB / world instead of all of it) + one rank-ordered
+  // all-gather of the parts (a copy): kv, gates and hc keep their bits
+  // (prefill_engram_v41.h; gates: prefill_engram_gate, v41_span_v1_bench).
+  // Not admitted (MIRAGE_V41_SPAN_ENGRAM_SPLIT=0, the twin off, > 8 rows):
+  // nothing launched, the replicated gate. The deciding inputs are equal on
+  // every rank, so all ranks take the same branch (same collectives).
+  void engram_gate(MirageV41PrefillEngramV1& args, CollectivePort& collective, const char* what) {
+    if (world_ >= 2 && args.rows >= 1 && static_cast<std::size_t>(args.rows) <= max_span_rows) {
+      const auto status = mirage_v41_prefill_engram_wkv_part(engram_module_, &args, static_cast<int>(rank_),
+                                                             static_cast<int>(world_), stream_);
+      if (status == cudaSuccess) {
+        span_timing_.mark(SpanTiming::engram_wkv);
+        collective.all_gather(mirage_v41_prefill_engram_parts(args.workspace, args.rows),
+                              static_cast<std::size_t>(args.rows) * (25600 / world_) * 2);
+        span_timing_.mark(SpanTiming::engram_gather);
+        rt(mirage_v41_prefill_engram_gate_parts(engram_module_, &args, static_cast<int>(world_), stream_), what);
+        span_timing_.mark(SpanTiming::engram_gate);
+        return;
+      }
+      if (status != cudaErrorInvalidValue) rt(status, what);
+    }
+    rt(mirage_v41_prefill_engram_gate(engram_module_, &args, stream_), what);
+    span_timing_.mark(SpanTiming::engram_wkv);
   }
   void joint_attention(std::uint32_t layer, std::size_t compact_row, const JointModelRow& row,
                        CollectivePort& collective) override {
@@ -1081,8 +1106,7 @@ class V41Model final : public JointModelPort {
     args.hc = array(layout_.hc, rows.begin - chunk_.begin);
     args.workspace = phase + engram_workspace_at_;
     args.workspace_bytes = engram_workspace_bytes_;
-    rt(mirage_v41_prefill_engram_gate(engram_module_, &args, stream_), "Engram gate failed");
-    span_timing_.mark(SpanTiming::engram_wkv);
+    engram_gate(args, collective, "Engram gate failed");
   }
 
   void attention(std::uint32_t layer, const AttentionSpan& span, CollectivePort& collective) override {
