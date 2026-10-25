@@ -125,10 +125,11 @@ cudaError_t rope_rows(const void* in, long long ld_in, long long chunk_in, void*
                       long long chunk_out, int heads, const float* table, int p0, int step, int rows, bool inverse,
                       cudaStream_t stream);
 // glue deepseek_v41_index_rope on dims 64..127 of `heads` heads of 128, row r at
-// position p0 + (r % period) * step (period 0: rows; L1 passes the span's rows
-// to rotate the four TP4 index shares [share][rows][heads][128] in one launch).
+// position p0 + (r % period) * step at values + (r / period) * period_stride +
+// (r % period) * heads * 128 (period 0: rows; period_stride 0: period * heads *
+// 128, contiguous; L1 rotates the TP4 index shares, share stride period_stride).
 cudaError_t index_rope_rows(void* values, int heads, const float* table, int p0, int step, int rows,
-                            cudaStream_t stream, int period = 0);
+                            cudaStream_t stream, int period = 0, long long period_stride = 0);
 
 // ---- compressor (prefill_compressor_v41.cu) -----------------------------------
 struct CompressorArgs {
@@ -183,6 +184,7 @@ struct IndexerArgs {
   void* gemm_scratch;         // fp8_gemm_scratch_bytes(owned, 1280)
   MirageV41AllGather all_gather;  // nullptr: one GPU scores every owner's rows
   void* collective;
+  int span_rows;              // the call's rows M (equal for every layer of a span; 0: unknown, the block rule)
 };
 // The most full rows one rank owns among `rows` consecutive positions
 // (owner(p) = (p / B) % world, B = owner_block(world)): 2,048 (world 2) / 1,024
