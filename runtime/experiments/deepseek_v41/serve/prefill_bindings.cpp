@@ -1269,6 +1269,12 @@ class V41Model final : public JointModelPort {
         const std::string_view value = text ? text : "";
         check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_PREFILL_BRANCH_GATHER must be 0 or 1");
         rt(mirage_v41_prefill_ffn_branch_gather(ffn_, value != "0" ? 1 : 0), "V6 branch gather failed");
+        // P1: E4M3 wave parts (same h bytes; MIRAGE_V41_PREFILL_PARTS_FP8=0:
+        // the BF16 parts quantized after the gather).
+        const char* parts_text = std::getenv("MIRAGE_V41_PREFILL_PARTS_FP8");
+        const std::string_view parts = parts_text ? parts_text : "";
+        check(parts.empty() || parts == "0" || parts == "1", "MIRAGE_V41_PREFILL_PARTS_FP8 must be 0 or 1");
+        rt(mirage_v41_prefill_ffn_parts_fp8(ffn_, parts != "0" ? 1 : 0), "V6 E4M3 parts failed");
       }
     } else {
       rt(mirage_v41_prefill_ffn_create_for(

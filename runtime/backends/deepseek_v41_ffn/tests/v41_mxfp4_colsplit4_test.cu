@@ -831,7 +831,7 @@ struct BranchOut {
   std::vector<std::uint16_t> branch, hc;
   cudaError_t status{cudaSuccess};
 };
-void prefill_branch_case(const Fixture& f, int rows, int ring, std::uint64_t seed) {
+void prefill_branch_case(const Fixture& f, int rows, int ring, std::uint64_t seed, bool skip = false) {
   const PrefillLayer layer(rows, seed);
   MirageV41PrefillFfnWeights weights{};
   weights.shared_w1 = f.shared_operand(0);
@@ -853,8 +853,8 @@ void prefill_branch_case(const Fixture& f, int rows, int ring, std::uint64_t see
     check(cudaMemcpy(post.data, p.data(), p.size() * 4, cudaMemcpyHostToDevice), "post");
     check(cudaMemcpy(comb.data, c.data(), c.size() * 4, cudaMemcpyHostToDevice), "comb");
   }
-  std::array<std::array<BranchOut, kWorld>, 2> outs;
-  for (const int mode : {0, 1}) {
+  std::array<std::array<BranchOut, kWorld>, 4> outs;
+  for (const int mode : {0, 1, 2, 3}) {
     Exchange exchange;
     std::array<Peer, kWorld> peers{{{&exchange, 0}, {&exchange, 1}, {&exchange, 2}, {&exchange, 3}}};
     const auto run_rank = [&](int r) {
@@ -867,7 +867,8 @@ void prefill_branch_case(const Fixture& f, int rows, int ring, std::uint64_t see
       const MirageV41PrefillColsplit split{r, &peers[r], prefill_gather, nullptr, kWorld, mx::slot_bytes};
       MirageV41PrefillFfn* ffn{};
       check(mirage_v41_prefill_ffn_create_colsplit(rows, ring, 0, &split, workspace.data, bytes, &ffn), "create");
-      check(mirage_v41_prefill_ffn_branch_gather(ffn, mode), "branch_gather");
+      check(mirage_v41_prefill_ffn_branch_gather(ffn, mode == 1 || mode == 2 ? 1 : 0), "branch_gather");
+      check(mirage_v41_prefill_ffn_parts_fp8(ffn, mode >= 2 ? 1 : 0), "parts_fp8");
       const MirageV41RowInterval interval{0, rows};
       for (const int pass : {0, 1}) {  // pass 0: branch rows, pass 1: hc_post rows
         std::vector<std::uint32_t> counts(MIRAGE_V41_PREFILL_MAX_OWNED);
@@ -876,14 +877,20 @@ void prefill_branch_case(const Fixture& f, int rows, int ring, std::uint64_t see
                                                 reinterpret_cast<const float*>(layer.d_weights.data), counts.data(),
                                                 stream),
               "route");
+        bool skipped = false;
         for (std::uint32_t e = 0; e < 384; ++e)
-          if (counts[e] != 0) check(mirage_v41_prefill_ffn_expert(ffn, e, f.part_block(r, e), stream), "expert");
+          if (counts[e] != 0) {
+            // skip: the first routed Expert is absent (expert(id, nullptr): +0 parts).
+            const void* block = skip && !skipped ? nullptr : f.part_block(r, e);
+            skipped = true;
+            check(mirage_v41_prefill_ffn_expert(ffn, e, block, stream), "expert");
+          }
         float* y{};
         std::size_t count{};
         outs[mode][r].status = mirage_v41_prefill_ffn_partial(ffn, &y, &count, stream);
         if (outs[mode][r].status != cudaSuccess) break;
         // The path under test ran: the branch mode publishes no y above 16 rows.
-        if ((y == nullptr) != (mode == 1 && rows > 16)) outs[mode][r].status = cudaErrorUnknown;
+        if ((y == nullptr) != ((mode == 1 || mode == 2) && rows > 16)) outs[mode][r].status = cudaErrorUnknown;
         const MirageV41PrefillHc hc{residual.data, post.as<float>(), comb.as<float>(), hc_out.data};
         check(mirage_v41_prefill_ffn_finish(ffn, pass == 1 ? &hc : nullptr, pass == 0 ? branch.data : nullptr, stream),
               "finish");
@@ -905,16 +912,20 @@ void prefill_branch_case(const Fixture& f, int rows, int ring, std::uint64_t see
     run_rank(0);
     for (auto& thread : threads) thread.join();
   }
-  const std::string what = "branch gather rows " + std::to_string(rows) + " ring " + std::to_string(ring);
+  const std::string what =
+      "branch gather rows " + std::to_string(rows) + " ring " + std::to_string(ring) + (skip ? " skip" : "");
   bool nonzero = false;
   for (const auto v : outs[0][0].branch) nonzero |= (v & 0x7fffU) != 0;
   expect(nonzero, what + ": nontrivial branch");
-  for (int r = 0; r < kWorld; ++r) {
-    expect(outs[0][r].status == cudaSuccess && outs[1][r].status == cudaSuccess, what + ": partial");
-    expect(outs[1][r].branch == outs[0][r].branch, what + ": rank " + std::to_string(r) + " branch == default");
-    expect(outs[1][r].hc == outs[0][r].hc, what + ": rank " + std::to_string(r) + " hc_post == default");
-    expect(outs[1][r].branch == outs[1][0].branch, what + ": rank " + std::to_string(r) + " == rank 0");
-  }
+  static constexpr const char* modes[4] = {"default", "branch", "branch+fp8 parts", "fp8 parts"};
+  for (int m = 1; m < 4; ++m)
+    for (int r = 0; r < kWorld; ++r) {
+      const std::string label = what + " " + modes[m] + ": rank " + std::to_string(r);
+      expect(outs[0][r].status == cudaSuccess && outs[m][r].status == cudaSuccess, label + " partial");
+      expect(outs[m][r].branch == outs[0][r].branch, label + " branch == default");
+      expect(outs[m][r].hc == outs[0][r].hc, label + " hc_post == default");
+      expect(outs[m][r].branch == outs[m][0].branch, label + " == rank 0");
+    }
   std::printf("%s: %s\n", what.c_str(), failures == 0 ? "PASS" : "FAIL so far");
 }
 
@@ -1401,7 +1412,8 @@ void bench_prefill(int rank, const std::vector<int>& sizes, int branch_mode) {
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "bench stream");
     MirageV41PrefillFfn* ffn{};
     check(mirage_v41_prefill_ffn_create_colsplit(rows, ring, 0, &split, workspace.data, bytes, &ffn), "bench create");
-    check(mirage_v41_prefill_ffn_branch_gather(ffn, branch_mode), "bench branch_gather");
+    check(mirage_v41_prefill_ffn_branch_gather(ffn, branch_mode & 1), "bench branch_gather");
+    check(mirage_v41_prefill_ffn_parts_fp8(ffn, branch_mode >> 1), "bench parts_fp8");
     const MirageV41RowInterval interval{0, rows};
     const MirageV41PrefillHc hc{hc_rows.data, post.as<float>(), comb.as<float>(), hc_rows.data};
     std::vector<std::uint32_t> counts(MIRAGE_V41_PREFILL_MAX_OWNED);
@@ -1482,6 +1494,7 @@ int main(int argc, char** argv) {
       const Fixture parts(branch_checkpoint.get(), layer, true);
       std::uint64_t seed = 171;
       for (const int rows : {16, 17, 513, 2048, 4096}) prefill_branch_case(parts, rows, 1024, ++seed);
+      for (const int rows : {17, 513}) prefill_branch_case(parts, rows, 1024, ++seed, true);
       if (failures != 0) {
         std::fprintf(stderr, "mirage_deepseek_v41_mxfp4_colsplit4_test --branch: %d failures\n", failures);
         return 1;
@@ -1494,7 +1507,7 @@ int main(int argc, char** argv) {
       std::stringstream in(arg.substr(16));
       for (std::string item; std::getline(in, item, ',');) sizes.push_back(std::stoi(item));
       check(cudaSetDevice(0), "device");
-      for (const int branch_mode : {0, 1})
+      for (const int branch_mode : {0, 1, 3})
         for (const int rank : {0, 2}) bench_prefill(rank, sizes, branch_mode);
       return 0;
     } else {

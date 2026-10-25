@@ -1284,8 +1284,11 @@ __global__ void __launch_bounds__(RowsShape<K, Fp4, Up, R>::kThreads)
       const unsigned word = act_quant4(v, byte, scale_float);
       if (valid) {
         const std::size_t h_row = static_cast<std::size_t>(h0 + r);
-        *reinterpret_cast<unsigned*>(args.h + h_row * kInter + col0 + 4 * quarter) = word;
-        if (quarter == 0) args.h_scale[h_row * (kInter / 32) + col0 / 32] = scale_float;
+        const std::size_t row_bytes = args.h_row_bytes != 0 ? static_cast<std::size_t>(args.h_row_bytes) : kInter;
+        const std::size_t scale_row =
+            args.h_scale_row != 0 ? static_cast<std::size_t>(args.h_scale_row) : kInter / 32;
+        *reinterpret_cast<unsigned*>(args.h + h_row * row_bytes + col0 + 4 * quarter) = word;
+        if (quarter == 0) args.h_scale[h_row * scale_row + col0 / 32] = scale_float;
         const std::size_t o = static_cast<std::size_t>(p) * kInter + col0 + 4 * quarter;  // debug: absolute pair
         auto bits = [](float a, float b) { return (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000U); };
         if (args.debug_gate != nullptr) {
@@ -1545,6 +1548,45 @@ __global__ void __launch_bounds__(256) mx_colsplit_quant_kernel(const uint16_t* 
   if (!active) return;
   *reinterpret_cast<unsigned*>(h + static_cast<std::size_t>(pair) * kInter + column) = word;
   if ((quad & 7) == 0) h_scale[static_cast<std::size_t>(pair) * (kInter / 32) + quad / 8] = scale_float;
+}
+
+// P1 E4M3 parts (mirage_v41_prefill_ffn_parts_fp8): each rank quantizes its
+// own SwiGLU columns in the up epilogue (a 32-wide block never straddles
+// ranks, so act_quant4 sees the same 32 BF16 values as
+// mx_colsplit_quant_kernel) into its slot of [4][pairs][kMxPart]: E4M3 [640]
+// then the float scales [20] (ranks 2 / 3: 512 and 16). After the gather the
+// full h rows are rebuilt byte for byte.
+constexpr int kMxPart = 640 + 20 * 4;  // 720
+static_assert(kMxPart % 16 == 0);
+__global__ void __launch_bounds__(256) mx_parts_unpack_kernel(const uint8_t* __restrict__ parts, int pairs,
+                                                              uint8_t* __restrict__ h, float* __restrict__ h_scale) {
+  namespace n = mirage::backends::deepseek_v41_ffn::colsplit_n;
+  const int pair = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
+  if (t < 144) {  // 16-byte E4M3 chunks of the 2304 columns (128-column tiles never straddle ranks)
+    const std::size_t column = static_cast<std::size_t>(t) * 16;
+    const auto r = n::up_rank_of(4, column);
+    const auto* src = parts + (static_cast<std::size_t>(r) * pairs + pair) * kMxPart + (column - n::up_begin(4, r));
+    *reinterpret_cast<uint4*>(h + static_cast<std::size_t>(pair) * kInter + column) =
+        *reinterpret_cast<const uint4*>(src);
+  } else if (t < 216) {  // the 72 block scales
+    const std::size_t block = static_cast<std::size_t>(t - 144), column = block * 32;
+    const auto r = n::up_rank_of(4, column);
+    const auto* scales =
+        reinterpret_cast<const float*>(parts + (static_cast<std::size_t>(r) * pairs + pair) * kMxPart + 640);
+    h_scale[static_cast<std::size_t>(pair) * (kInter / 32) + block] = scales[(column - n::up_begin(4, r)) / 32];
+  }
+}
+// Parts of skipped Experts' pairs: act_quant of a +0 block (E4M3 +0, the
+// clamped amax's scale), as the BF16 path's +0 parts quantize after the gather.
+__global__ void __launch_bounds__(256) mx_parts_zero_kernel(uint8_t* __restrict__ mine, int width) {
+  const int pair = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
+  const float zero[4]{0.0F, 0.0F, 0.0F, 0.0F};
+  unsigned byte;
+  float scale_float;
+  const unsigned word = act_quant4(zero, byte, scale_float);  // whole warp (shuffles)
+  uint8_t* row = mine + static_cast<std::size_t>(pair) * kMxPart;
+  for (int c = t; c < width / 4; c += 256) reinterpret_cast<unsigned*>(row)[c] = word;
+  for (int b = t; b < width / 32; b += 256) reinterpret_cast<float*>(row + 640)[b] = scale_float;
 }
 
 // branch = bf16(y + shared) (deepseek_v41_combine / ffn_finish); with hc the
@@ -1912,6 +1954,9 @@ struct MirageV41PrefillFfn {
   // branch parts instead of the FP32 y parts; branch_layer: this layer does.
   bool branch_gather{};
   bool branch_layer{};
+  // P1 (mirage_v41_prefill_ffn_parts_fp8): the MXFP4 colsplit4 waves gather
+  // E4M3 + scale parts instead of BF16 SwiGLU parts.
+  bool parts_fp8{};
 
   template <class T>
   T* ptr(std::size_t offset) const {
@@ -2833,6 +2878,9 @@ cudaError_t launch_mx_colsplit_wave(MirageV41PrefillFfn* f, int wave_index, cuda
   constexpr int kStride = 640;
   auto* parts = f->ptr<uint16_t>(f->at.mx_parts);
   auto* mine = parts + static_cast<std::size_t>(rank) * pairs * kStride;
+  const bool fp8 = f->parts_fp8;
+  auto* parts8 = f->ptr<uint8_t>(f->at.mx_parts);
+  auto* mine8 = parts8 + static_cast<std::size_t>(rank) * pairs * kMxPart;
   auto* ring_out = f->ptr<uint16_t>(f->at.pair_out);
   GemmArgs up{}, down{};
   for (int v = 0; v < 6; ++v) up.fp4_views[v] = down.fp4_views[v] = static_cast<uint32_t>(mx::view_offset(v, rank));
@@ -2841,8 +2889,15 @@ cudaError_t launch_mx_colsplit_wave(MirageV41PrefillFfn* f, int wave_index, cuda
   up.a_row = f->ptr<int32_t>(f->at.pair_row);
   up.pair_weight = f->ptr<float>(f->at.pair_weight);
   up.n_columns = width;
-  up.h_bf16 = mine;
-  up.h_stride = kStride;
+  if (fp8) {
+    up.h = mine8;
+    up.h_scale = reinterpret_cast<float*>(mine8 + 640);
+    up.h_row_bytes = kMxPart;
+    up.h_scale_row = kMxPart / 4;
+  } else {
+    up.h_bf16 = mine;
+    up.h_stride = kStride;
+  }
   down.a = f->ptr<uint8_t>(f->at.h);
   down.a_scale = f->ptr<float>(f->at.h_scale);
   down.a_local = 1;
@@ -2855,6 +2910,11 @@ cudaError_t launch_mx_colsplit_wave(MirageV41PrefillFfn* f, int wave_index, cuda
   std::vector<Wave> launches;
   std::vector<int> launch_pairs;
   const auto zero_rows = [&](int begin, int end, bool second) -> cudaError_t {
+    if (!second && fp8) {
+      mx_parts_zero_kernel<<<static_cast<unsigned>(end - begin), 256, 0, stream>>>(
+          mine8 + static_cast<std::size_t>(begin - p0) * kMxPart, width);
+      return cudaGetLastError();
+    }
     if (!second)
       return cudaMemsetAsync(mine + static_cast<std::size_t>(begin - p0) * kStride, 0,
                              static_cast<std::size_t>(end - begin) * kStride * 2, stream);
@@ -2914,11 +2974,18 @@ cudaError_t launch_mx_colsplit_wave(MirageV41PrefillFfn* f, int wave_index, cuda
     if (cudaError_t status = zero_rows(begin, end, false); status != cudaSuccess) return status;
   if (cudaError_t status = run(true); status != cudaSuccess) return status;
   // Every rank's SwiGLU parts of every pair: FP32 words, this rank's at mine.
-  if (f->split_gather(f->split_opaque, parts, static_cast<size_t>(pairs) * kStride / 2, stream) == 0)
-    return cudaErrorLaunchFailure;
-  const long long quads = static_cast<long long>(pairs) * (kInter / 4);
-  mx_colsplit_quant_kernel<<<static_cast<unsigned>((quads + 255) / 256), 256, 0, stream>>>(
-      parts, pairs, f->ptr<uint8_t>(f->at.h), f->ptr<float>(f->at.h_scale));
+  if (fp8) {
+    if (f->split_gather(f->split_opaque, parts8, static_cast<size_t>(pairs) * kMxPart / 4, stream) == 0)
+      return cudaErrorLaunchFailure;
+    mx_parts_unpack_kernel<<<static_cast<unsigned>(pairs), 256, 0, stream>>>(parts8, pairs, f->ptr<uint8_t>(f->at.h),
+                                                                            f->ptr<float>(f->at.h_scale));
+  } else {
+    if (f->split_gather(f->split_opaque, parts, static_cast<size_t>(pairs) * kStride / 2, stream) == 0)
+      return cudaErrorLaunchFailure;
+    const long long quads = static_cast<long long>(pairs) * (kInter / 4);
+    mx_colsplit_quant_kernel<<<static_cast<unsigned>((quads + 255) / 256), 256, 0, stream>>>(
+        parts, pairs, f->ptr<uint8_t>(f->at.h), f->ptr<float>(f->at.h_scale));
+  }
   if (cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
   // The previous wave's side-stream combine still reads its ring slots.
   if (!f->one_stream)
@@ -3709,6 +3776,14 @@ extern "C" cudaError_t mirage_v41_prefill_ffn_branch_gather(MirageV41PrefillFfn*
   if (enabled != 0 && !(f->colsplit && f->split_world == 4 && f->backend == V41ExpertBackend::mxfp4_v1))
     return cudaErrorInvalidValue;
   f->branch_gather = enabled != 0;
+  return cudaSuccess;
+}
+
+extern "C" cudaError_t mirage_v41_prefill_ffn_parts_fp8(MirageV41PrefillFfn* f, int enabled) {
+  if (f == nullptr || (enabled != 0 && enabled != 1) || f->pending || f->routed) return cudaErrorInvalidValue;
+  if (enabled != 0 && !(f->colsplit && f->split_world == 4 && f->backend == V41ExpertBackend::mxfp4_v1))
+    return cudaErrorInvalidValue;
+  f->parts_fp8 = enabled != 0;
   return cudaSuccess;
 }
 

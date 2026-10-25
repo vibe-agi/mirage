@@ -196,6 +196,12 @@ int mirage_v41_prefill_ffn_colsplit(const MirageV41PrefillFfn* ffn);
 // parts bf16(y + shared) instead of the FP32 y parts. Same bits; partial()
 // then returns y = NULL, count 0 (finish() has the result). 0: the default.
 cudaError_t mirage_v41_prefill_ffn_branch_gather(MirageV41PrefillFfn* ffn, int enabled);
+// P1 (MXFP4 colsplit4 contexts only; between layers): 1 = every wave's up
+// epilogue quantizes this rank's SwiGLU columns (act_quant of whole 32-wide
+// blocks) and the wave gathers E4M3 + float-scale parts (720 B per pair and
+// rank) instead of BF16 parts (1,280 B) that were quantized after the gather.
+// Same h bytes and scales. 0: the default.
+cudaError_t mirage_v41_prefill_ffn_parts_fp8(MirageV41PrefillFfn* ffn, int enabled);
 void mirage_v41_prefill_ffn_destroy(MirageV41PrefillFfn* ffn);
 
 // Starts a layer: x is the FFN input (ffn_norm output), BF16 [super-chunk
