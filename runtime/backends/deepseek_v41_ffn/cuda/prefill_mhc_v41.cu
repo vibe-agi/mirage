@@ -310,10 +310,6 @@ __global__ void __launch_bounds__(256) mhc_reduce_scale_rows(const float* __rest
   m[j] = mul_rn(add_rn(fma_rn(sum, 1.0F, 0.0F), 0.0F), scale);
 }
 
-bool mhc_fused_enabled() {
-  const char* value = std::getenv("MIRAGE_V41_PREFILL_MHC_FUSED");
-  return value == nullptr || value[0] != '0';
-}
 
 // P2: glue deepseek_v41_hc_pre then deepseek_v41_rmsnorm (5120 elements, the
 // decode's one CTA of 512 x 1 threads per row) in one pass: thread t computes
@@ -421,30 +417,61 @@ __global__ void __launch_bounds__(256) hc_post_rows(const __nv_bfloat16* __restr
 
 std::size_t mhc_scratch_floats(int rows) { return static_cast<std::size_t>(rows) * 24 * (kHcBlocks + 1); }
 
+bool mhc_fused_enabled() {
+  const char* value = std::getenv("MIRAGE_V41_PREFILL_MHC_FUSED");
+  return value == nullptr || value[0] != '0';
+}
+
+cudaError_t mhc_mix_part(const void* hc, const float* fn, float* scratch, int rows, int row0, int count,
+                         cudaStream_t stream) {
+  if (count <= 0) return cudaSuccess;
+  if (row0 < 0 || row0 + count > rows) return cudaErrorInvalidValue;
+  float* partial = scratch + static_cast<std::size_t>(row0) * 24 * kHcBlocks;
+  float* mixes = scratch + static_cast<std::size_t>(rows) * 24 * kHcBlocks + static_cast<std::size_t>(row0) * 24;
+  const unsigned groups = static_cast<unsigned>((count + kHcRowsPerCta - 1) / kHcRowsPerCta);
+  mhc_mix_rows<<<dim3(kHcBlocks + kMixSquareCtas, 24 / kMixOutputs, groups), 128, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(hc) + static_cast<std::size_t>(row0) * kHcK, fn, partial, mixes, count);
+  return cudaGetLastError();
+}
+
+cudaError_t mhc_mix_finish(const MirageV41Prefill& k, const float* scale, const float* base, float* scratch,
+                           float* pre, float* post, float* comb, int rows, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  float* partial = scratch;
+  float* mixes = scratch + static_cast<std::size_t>(rows) * 24 * kHcBlocks;
+  mhc_reduce_scale_rows<<<static_cast<unsigned>((rows + 7) / 8), 256, 0, stream>>>(partial, mixes, rows);
+  mark_stage("mhc.reduce", stream);
+  if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+  return mhc_split(k, scale, base, mixes, pre, post, comb, rows, stream);
+}
+
 cudaError_t mhc_mixes(const MirageV41Prefill& k, const void* hc, const float* fn, const float* scale,
                       const float* base, float* scratch, float* pre, float* post, float* comb, int rows,
                       cudaStream_t stream) {
   if (rows <= 0) return cudaSuccess;
+  if (mhc_fused_enabled()) {
+    const cudaError_t status = mhc_mix_part(hc, fn, scratch, rows, 0, rows, stream);
+    mark_stage("mhc.mix", stream);
+    return status != cudaSuccess ? status : mhc_mix_finish(k, scale, base, scratch, pre, post, comb, rows, stream);
+  }
   float* partial = scratch;
   float* mixes = scratch + static_cast<std::size_t>(rows) * 24 * kHcBlocks;
   const unsigned groups = static_cast<unsigned>((rows + kHcRowsPerCta - 1) / kHcRowsPerCta);
-  if (mhc_fused_enabled()) {
-    mhc_mix_rows<<<dim3(kHcBlocks + kMixSquareCtas, 24 / kMixOutputs, groups), 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(hc), fn, partial, mixes, rows);
-    mark_stage("mhc.mix", stream);
-    mhc_reduce_scale_rows<<<static_cast<unsigned>((rows + 7) / 8), 256, 0, stream>>>(partial, mixes, rows);
-    mark_stage("mhc.reduce", stream);
-  } else {
-    mhc_dot_rows<<<dim3(kHcBlocks, 24 / kHcOutputs, groups), 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(hc), fn, partial, rows);
-    mark_stage("mhc.dot", stream);
-    const long long outputs = static_cast<long long>(rows) * 24;
-    mhc_reduce_rows<<<static_cast<unsigned>((outputs + 255) / 256), 256, 0, stream>>>(partial, mixes, outputs);
-    mark_stage("mhc.reduce", stream);
-    mhc_scale_rows<<<static_cast<unsigned>(rows), 512, 0, stream>>>(static_cast<const __nv_bfloat16*>(hc), mixes);
-    mark_stage("mhc.scale", stream);
-  }
+  mhc_dot_rows<<<dim3(kHcBlocks, 24 / kHcOutputs, groups), 128, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(hc), fn, partial, rows);
+  mark_stage("mhc.dot", stream);
+  const long long outputs = static_cast<long long>(rows) * 24;
+  mhc_reduce_rows<<<static_cast<unsigned>((outputs + 255) / 256), 256, 0, stream>>>(partial, mixes, outputs);
+  mark_stage("mhc.reduce", stream);
+  mhc_scale_rows<<<static_cast<unsigned>(rows), 512, 0, stream>>>(static_cast<const __nv_bfloat16*>(hc), mixes);
+  mark_stage("mhc.scale", stream);
   if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
+  return mhc_split(k, scale, base, mixes, pre, post, comb, rows, stream);
+}
+
+// The admitted Sinkhorn cubin (one CTA per row) on the scaled mixes.
+cudaError_t mhc_split(const MirageV41Prefill& k, const float* scale, const float* base, const float* mixes,
+                      float* pre, float* post, float* comb, int rows, cudaStream_t stream) {
   CUdeviceptr comb_arg = reinterpret_cast<CUdeviceptr>(comb), base_arg = reinterpret_cast<CUdeviceptr>(base),
               scale_arg = reinterpret_cast<CUdeviceptr>(scale), mixes_arg = reinterpret_cast<CUdeviceptr>(mixes),
               post_arg = reinterpret_cast<CUdeviceptr>(post), pre_arg = reinterpret_cast<CUdeviceptr>(pre);

@@ -88,10 +88,24 @@ cudaError_t hc_pre(const MirageV41Prefill& k, const void* hc, const float* pre, 
 // pair with MIRAGE_V41_PREFILL_HC_PRE_NORM=0 (read per call; the same bits).
 cudaError_t rmsnorm(const MirageV41Prefill& k, const void* in, const void* weight, void* out, int elements,
                     int rows, cudaStream_t stream);
+bool hc_pre_norm_enabled() {
+  const char* fused = std::getenv("MIRAGE_V41_PREFILL_HC_PRE_NORM");
+  return fused == nullptr || fused[0] != '0';
+}
+// P2: rows per mHC chunk (MIRAGE_V41_PREFILL_MHC_CHUNK, default 256, rounded
+// down to the mixes' 32-row group; 0 = the whole span at once). Each side of
+// the layer runs its row-local mHC kernels chunk by chunk, so the kernels after
+// the first one read the chunk's ~10 MB of hc from L2 (24 MB) instead of DRAM.
+// Only with both fused paths on (the opt-outs restore the unchunked sequence).
+int mhc_chunk_rows(int rows) {
+  if (!mhc_fused_enabled() || !hc_pre_norm_enabled()) return 0;
+  const char* value = std::getenv("MIRAGE_V41_PREFILL_MHC_CHUNK");
+  const int chunk = value == nullptr ? 256 : std::atoi(value) / 32 * 32;
+  return chunk <= 0 || chunk >= rows ? 0 : chunk;
+}
 cudaError_t hc_pre_norm(const MirageV41Prefill& k, const void* hc, const float* pre, const void* weight, void* out,
                         int rows, cudaStream_t stream) {
-  const char* fused = std::getenv("MIRAGE_V41_PREFILL_HC_PRE_NORM");
-  if (fused == nullptr || fused[0] != '0') {
+  if (hc_pre_norm_enabled()) {
     const cudaError_t status = hc_pre_norm(hc, pre, weight, out, rows, stream);
     if (status != cudaErrorInvalidValue) {
       mark_stage("hc_pre_norm", stream);
@@ -596,11 +610,27 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     mark_stage("journal", stream);
   }
   // (1) Attention mHC of the full rows (launch_mhc: pre -> the FFN hc_pre, post/comb -> hc_post).
-  V5_TRY(mhc_mixes(k, hc + static_cast<std::size_t>(W) * 20480, a->hc_attn_fn, a->hc_attn_scale, a->hc_attn_base,
-                   mhc, attn_pre, attn_post, attn_comb, F, stream));
-  mark_stage("mhc_attn", stream);
   // (2) x = attn_norm(hc_pre(hc, pre)) for every row (glue hc_pre + rmsnorm).
-  V5_TRY(hc_pre_norm(k, hc, a->pre, a->attn_norm, x, M, stream));
+  // Independent of (1) (a->pre is the previous layer's); P2 chunks interleave
+  // them so (2) reads each chunk of hc from L2 after (1)'s read.
+  if (const int chunk = mhc_chunk_rows(M); chunk != 0) {
+    for (int c0 = 0; c0 < M; c0 += chunk) {
+      const int c1 = std::min(M, c0 + chunk), f0 = std::max(c0, W) - W, f1 = c1 - W;
+      if (f1 > f0)
+        V5_TRY(mhc_mix_part(hc + static_cast<std::size_t>(W) * 20480, a->hc_attn_fn, mhc, F, f0, f1 - f0, stream));
+      mark_stage("mhc.mix", stream);
+      V5_TRY(hc_pre_norm(hc + static_cast<std::size_t>(c0) * 20480, a->pre + static_cast<std::size_t>(c0) * 4,
+                         a->attn_norm, x + static_cast<std::size_t>(c0) * 5120, c1 - c0, stream));
+      mark_stage("hc_pre_norm", stream);
+    }
+    V5_TRY(mhc_mix_finish(k, a->hc_attn_scale, a->hc_attn_base, mhc, attn_pre, attn_post, attn_comb, F, stream));
+    mark_stage("mhc_attn", stream);
+  } else {
+    V5_TRY(mhc_mixes(k, hc + static_cast<std::size_t>(W) * 20480, a->hc_attn_fn, a->hc_attn_scale,
+                     a->hc_attn_base, mhc, attn_pre, attn_post, attn_comb, F, stream));
+    mark_stage("mhc_attn", stream);
+    V5_TRY(hc_pre_norm(k, hc, a->pre, a->attn_norm, x, M, stream));
+  }
   // (3) act_quant of the rows with window KV or queries (quant_hidden).
   V5_TRY(act_quant(k.act_hidden, x + static_cast<std::size_t>(P) * 5120, x_fp8 + static_cast<std::size_t>(P) * 5120,
                    x_scale + static_cast<std::size_t>(P) * 160, 160, M - P, stream));
@@ -750,14 +780,37 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     // (10) hc_post into the HC stream (in place), then the FFN-side mHC:
     //      next pre / post / comb, ffn_input = ffn_norm(hc_pre(residual, attention pre)).
     __nv_bfloat16* full_hc = hc + static_cast<std::size_t>(W) * 20480;
-    V5_TRY(hc_post_inplace(attention_out, full_hc, attn_post, attn_comb, F, stream));
-    mark_stage("hc_post", stream);
-    V5_TRY(mhc_mixes(k, full_hc, a->hc_ffn_fn, a->hc_ffn_scale, a->hc_ffn_base, mhc,
-                     a->pre + static_cast<std::size_t>(W) * 4, a->ffn_post + static_cast<std::size_t>(W) * 4,
-                     a->ffn_comb + static_cast<std::size_t>(W) * 16, F, stream));
-    mark_stage("mhc_ffn", stream);
     auto* ffn_input = static_cast<__nv_bfloat16*>(a->ffn_input) + static_cast<std::size_t>(W) * 5120;
-    V5_TRY(hc_pre_norm(k, full_hc, attn_pre, a->ffn_norm, ffn_input, F, stream));
+    float* next_pre = a->pre + static_cast<std::size_t>(W) * 4;
+    if (const int chunk = mhc_chunk_rows(F); chunk != 0) {
+      // P2: hc_post, the FFN mixes' read and ffn_input per chunk (the last two
+      // read the chunk hc_post just wrote from L2); the mixes finish once.
+      // ffn_input depends on (1)'s attn_pre only, next_pre is written last.
+      for (int c0 = 0; c0 < F; c0 += chunk) {
+        const int n = std::min(chunk, F - c0);
+        V5_TRY(hc_post_inplace(attention_out + static_cast<std::size_t>(c0) * 5120,
+                               full_hc + static_cast<std::size_t>(c0) * 20480, attn_post + c0 * 4,
+                               attn_comb + c0 * 16, n, stream));
+        mark_stage("hc_post", stream);
+        V5_TRY(mhc_mix_part(full_hc, a->hc_ffn_fn, mhc, F, c0, n, stream));
+        mark_stage("ffn.mix", stream);
+        V5_TRY(hc_pre_norm(full_hc + static_cast<std::size_t>(c0) * 20480, attn_pre + c0 * 4, a->ffn_norm,
+                           ffn_input + static_cast<std::size_t>(c0) * 5120, n, stream));
+        mark_stage("ffn.hc_pre_norm", stream);
+      }
+      V5_TRY(mhc_mix_finish(k, a->hc_ffn_scale, a->hc_ffn_base, mhc, next_pre,
+                            a->ffn_post + static_cast<std::size_t>(W) * 4,
+                            a->ffn_comb + static_cast<std::size_t>(W) * 16, F, stream));
+      mark_stage("mhc_ffn", stream);
+    } else {
+      V5_TRY(hc_post_inplace(attention_out, full_hc, attn_post, attn_comb, F, stream));
+      mark_stage("hc_post", stream);
+      V5_TRY(mhc_mixes(k, full_hc, a->hc_ffn_fn, a->hc_ffn_scale, a->hc_ffn_base, mhc, next_pre,
+                       a->ffn_post + static_cast<std::size_t>(W) * 4, a->ffn_comb + static_cast<std::size_t>(W) * 16,
+                       F, stream));
+      mark_stage("mhc_ffn", stream);
+      V5_TRY(hc_pre_norm(k, full_hc, attn_pre, a->ffn_norm, ffn_input, F, stream));
+    }
     if (a->ffn_fp8 != nullptr && a->ffn_scale != nullptr)
       V5_TRY(act_quant(k.act_hidden, ffn_input, static_cast<unsigned char*>(a->ffn_fp8) + static_cast<std::size_t>(W) * 5120,
                        static_cast<unsigned char*>(a->ffn_scale) + static_cast<std::size_t>(W) * 160, 160, F, stream));

@@ -69,6 +69,19 @@ cudaError_t mhc_mixes(const MirageV41Prefill& k, const void* hc, const float* fn
 // pass, bit for bit the two glue kernels; out must not overlap hc.
 cudaError_t hc_pre_norm(const void* hc, const float* pre, const void* weight, void* out, int rows,
                         cudaStream_t stream);
+// P2 pieces of mhc_mixes' fused path (MIRAGE_V41_PREFILL_MHC_FUSED, default
+// on), so a caller can run the one-read mixes of rows [row0, row0 + count) of
+// a span right after it writes or reads those rows (L2), then finish once:
+// mhc_mix_part's hc is the span's row 0 (as mhc_mixes' hc), scratch the
+// span's mhc_scratch_floats(rows); mhc_mix_finish = reduce x scale + Sinkhorn
+// of all rows. mhc_mixes(rows) == mhc_mix_part(0, rows) + mhc_mix_finish.
+bool mhc_fused_enabled();
+cudaError_t mhc_mix_part(const void* hc, const float* fn, float* scratch, int rows, int row0, int count,
+                         cudaStream_t stream);
+cudaError_t mhc_mix_finish(const MirageV41Prefill& k, const float* scale, const float* base, float* scratch,
+                           float* pre, float* post, float* comb, int rows, cudaStream_t stream);
+cudaError_t mhc_split(const MirageV41Prefill& k, const float* scale, const float* base, const float* mixes,
+                      float* pre, float* post, float* comb, int rows, cudaStream_t stream);
 // glue hc_post, in place on hc (one thread per column holds the 4 copies).
 cudaError_t hc_post_inplace(const void* branch, void* hc, const float* post, const float* comb, int rows,
                             cudaStream_t stream);
