@@ -268,6 +268,30 @@ void test_environment_switch() {
   unsetenv("MIRAGE_V41_DSPARK_ACTIVATION");
 }
 
+// V2: MIRAGE_V41_DSPARK_REPLAY_SAMPLING=<temperature>,<top_p>,<top_k>,<seed>, and a
+// sampled replay without the coupled drafter's channel fails closed.
+void test_replay_sampling() {
+  check(!dspark::parse_replay_sampling("").has_value(), "empty sampling parsed");
+  const auto value = dspark::parse_replay_sampling("1,0.95,0,77");
+  check(value && value->temperature == 1.0F && value->top_p == 0.95F && value->top_k == 0 && value->seed == 77,
+        "sampling fields differ");
+  const auto big = dspark::parse_replay_sampling("0.6,1,40,18446744073709551615");
+  check(big && big->top_k == 40 && big->seed == 18446744073709551615ULL, "seed / top_k fields differ");
+  for (const char* bad : {"1,0.95,0", "1,0.95,0,7,1", "0,0.95,0,7", "1,0,0,7", "1,1.5,0,7", "x,1,0,7", "1,1,-1,7",
+                          "1,1,0,", "inf,1,0,7"})
+    rejects([bad] { static_cast<void>(dspark::parse_replay_sampling(bad)); }, bad);
+  unsetenv("MIRAGE_V41_DSPARK_REPLAY_SAMPLING");
+  setenv("MIRAGE_V41_DSPARK_REPLAY", "/traces/code.bin", 1);
+  setenv("MIRAGE_V41_DSPARK_REPLAY_OUT", "/out", 1);
+  check(!dspark::replay_switch_from_environment(0).sampling, "sampling on by default");
+  setenv("MIRAGE_V41_DSPARK_REPLAY_SAMPLING", "1,0.95,0,5", 1);
+  const auto replay = dspark::replay_switch_from_environment(0);
+  check(replay.sampling && replay.sampling->seed == 5, "the switch carries the sampling");
+  unsetenv("MIRAGE_V41_DSPARK_REPLAY_SAMPLING");
+  unsetenv("MIRAGE_V41_DSPARK_REPLAY");
+  unsetenv("MIRAGE_V41_DSPARK_REPLAY_OUT");
+}
+
 }  // namespace
 
 int main() {
@@ -277,6 +301,7 @@ int main() {
     test_summary_and_cap();
     test_drafts_round_trip_and_json();
     test_environment_switch();
+    test_replay_sampling();
     std::cout << "dspark replay tests passed\n";
     return 0;
   } catch (const std::exception& error) {

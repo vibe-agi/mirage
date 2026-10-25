@@ -137,11 +137,26 @@ struct ReplayDrafts {
 // + .json (the directory must be writable on every host: a bind mount, as the
 // M1 trace sink's). MIRAGE_V41_DSPARK_REPLAY_LIMIT (optional) caps the steps per
 // trace (smoke runs). Paths may hold `{rank}`. Unset: nothing runs.
+// V2: MIRAGE_V41_DSPARK_REPLAY_SAMPLING=<temperature>,<top_p>,<top_k>,<seed>
+// (optional, with MIRAGE_V41_DSPARK_COUPLED=1 on every rank) replays with
+// coupled drafts: every draft step draws with these parameters at the draft's
+// absolute position, so on a trace recorded from a request sampled with the
+// same parameters and seed the acceptance summary is the coupled acceptance of
+// that request exactly (without it: greedy drafts against the sampled stream).
+struct ReplaySampling {
+  float temperature{};
+  float top_p{1.0F};
+  std::uint32_t top_k{};
+  std::uint64_t seed{};
+};
+[[nodiscard]] std::optional<ReplaySampling> parse_replay_sampling(std::string_view text);
+
 struct ReplaySwitch {
   bool on{false};
   std::vector<std::filesystem::path> traces;
   std::filesystem::path output_dir;
   std::size_t limit{0};
+  std::optional<ReplaySampling> sampling;
 };
 [[nodiscard]] ReplaySwitch replay_switch_from_environment(std::optional<std::uint32_t> rank = std::nullopt);
 
@@ -150,7 +165,12 @@ struct ReplaySwitch {
 // summary line `[v41-dspark-replay] ...` to `log`. `mem_available` (optional)
 // reports MemAvailable before the first step and after the first and last
 // steps (the drafter's lazy allocations). Throws on any failure.
+// `set_sampling` (V2): sets the drafter's coupled-draft sampling (nullopt: back
+// to greedy); required when the switch carries MIRAGE_V41_DSPARK_REPLAY_SAMPLING
+// (the outputs are then <stem>.coupled.native-rank<r>.*).
+using ReplaySetSampling = std::function<void(const std::optional<ReplaySampling>&)>;
 void run_drafter_replay(DsparkDrafter& drafter, const ReplaySwitch& replay, std::uint32_t rank, std::ostream& log,
-                        const std::function<std::uint64_t()>& mem_available = {});
+                        const std::function<std::uint64_t()>& mem_available = {},
+                        const ReplaySetSampling& set_sampling = {});
 
 }  // namespace mirage::experiments::deepseek_v41::serve::dspark

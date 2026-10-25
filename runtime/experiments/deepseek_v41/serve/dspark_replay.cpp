@@ -384,6 +384,33 @@ void write_replay_summary(const fs::path& json, const ReplayResult& result, cons
 
 // ---- the serve's switch and run ---------------------------------------------------
 
+std::optional<ReplaySampling> parse_replay_sampling(const std::string_view text) {
+  if (text.empty()) return std::nullopt;
+  std::array<std::string_view, 4> fields{};
+  std::size_t from = 0;
+  for (std::size_t index = 0; index < fields.size(); ++index) {
+    const auto at = text.find(',', from);
+    require((at == std::string_view::npos) == (index + 1 == fields.size()),
+            "MIRAGE_V41_DSPARK_REPLAY_SAMPLING must be <temperature>,<top_p>,<top_k>,<seed>");
+    fields[index] = text.substr(from, at == std::string_view::npos ? std::string_view::npos : at - from);
+    from = at + 1;
+  }
+  const auto parse = [](std::string_view field, auto& value) {
+    const auto parsed = std::from_chars(field.data(), field.data() + field.size(), value);
+    require(!field.empty() && parsed.ec == std::errc{} && parsed.ptr == field.data() + field.size(),
+            "MIRAGE_V41_DSPARK_REPLAY_SAMPLING field is not a number: " + std::string(field));
+  };
+  ReplaySampling sampling;
+  parse(fields[0], sampling.temperature);
+  parse(fields[1], sampling.top_p);
+  parse(fields[2], sampling.top_k);
+  parse(fields[3], sampling.seed);
+  require(sampling.temperature > 0.0F && std::isfinite(sampling.temperature) && sampling.top_p > 0.0F &&
+              sampling.top_p <= 1.0F,
+          "MIRAGE_V41_DSPARK_REPLAY_SAMPLING needs temperature > 0 and 0 < top_p <= 1");
+  return sampling;
+}
+
 ReplaySwitch replay_switch_from_environment(const std::optional<std::uint32_t> rank) {
   ReplaySwitch result;
   const char* traces = std::getenv("MIRAGE_V41_DSPARK_REPLAY");
@@ -408,13 +435,33 @@ ReplaySwitch replay_switch_from_environment(const std::optional<std::uint32_t> r
     require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size(),
             "MIRAGE_V41_DSPARK_REPLAY_LIMIT must be a step count");
   }
+  if (const char* sampling = std::getenv("MIRAGE_V41_DSPARK_REPLAY_SAMPLING"); sampling != nullptr)
+    result.sampling = parse_replay_sampling(sampling);
   result.on = true;
   return result;
 }
 
 void run_drafter_replay(DsparkDrafter& drafter, const ReplaySwitch& replay, const std::uint32_t rank,
-                        std::ostream& log, const std::function<std::uint64_t()>& mem_available) {
+                        std::ostream& log, const std::function<std::uint64_t()>& mem_available,
+                        const ReplaySetSampling& set_sampling) {
   require(replay.on && !replay.traces.empty(), "replay is not configured");
+  require(!replay.sampling || static_cast<bool>(set_sampling),
+          "MIRAGE_V41_DSPARK_REPLAY_SAMPLING needs the coupled drafter (MIRAGE_V41_DSPARK_COUPLED=1 on every rank)");
+  // The drafter samples for the whole replay and is greedy again afterwards.
+  struct Restore final {
+    const ReplaySetSampling* set{};
+    ~Restore() {
+      if (set != nullptr) (*set)(std::nullopt);
+    }
+  } restore;
+  if (replay.sampling) {
+    restore.set = &set_sampling;
+    set_sampling(replay.sampling);
+    log << "[v41-dspark-replay] rank " << rank << " coupled drafts: temperature=" << replay.sampling->temperature
+        << " top_p=" << replay.sampling->top_p << " top_k=" << replay.sampling->top_k
+        << " seed=" << replay.sampling->seed << std::endl;
+  }
+  const std::string suffix = replay.sampling ? ".coupled" : "";
   const auto& g = drafter.geometry();
   std::error_code error;
   require(fs::is_directory(replay.output_dir, error),
@@ -426,7 +473,7 @@ void run_drafter_replay(DsparkDrafter& drafter, const ReplaySwitch& replay, cons
             "trace row width " + std::to_string(trace.width) + " differs from the drafter's " +
                 std::to_string(g.main_hidden_width));
     require(trace.positions + g.block_size + 1 <= g.max_positions, "trace exceeds the drafter Plan's positions");
-    const auto stem = path.stem().string();
+    const auto stem = path.stem().string() + suffix;
     const auto bin = replay.output_dir / (stem + ".native-rank" + std::to_string(rank) + ".bin");
     const auto json = replay.output_dir / (stem + ".native-rank" + std::to_string(rank) + ".json");
     log << "[v41-dspark-replay] rank " << rank << " trace=" << path.string() << " positions=" << trace.positions
